@@ -2253,13 +2253,14 @@ pub fn run(listener: Option<single::Listener>, select: Option<u64>, grants: crat
 mod tests {
     /// The haptics `play` sends exist in this AppKit: the class, its shared performer and the method it calls.
     #[test]
-    fn haptic_feedback_api_exists() {
+    fn haptic_feedback_api_exists() -> Result<(), String> {
         use objc2::runtime::{AnyClass, Sel};
-        let class = AnyClass::get(c"NSHapticFeedbackManager").expect("AppKit has no NSHapticFeedbackManager");
+        let class = AnyClass::get(c"NSHapticFeedbackManager").ok_or("AppKit has no NSHapticFeedbackManager")?;
         assert!(class.class_method(Sel::register(c"defaultPerformer")).is_some(), "no +[NSHapticFeedbackManager defaultPerformer]");
         let performer = objc2_app_kit::NSHapticFeedbackManager::defaultPerformer();
         let performer: &objc2::runtime::AnyObject = performer.as_ref();
         let sel = Sel::register(c"performFeedbackPattern:performanceTime:");
         assert!(performer.class().responds_to(sel), "the default performer does not take performFeedbackPattern:performanceTime:");
+        Ok(())
     }
 }

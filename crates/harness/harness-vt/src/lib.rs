@@ -159,14 +159,11 @@ pub struct Rows<'a> {
     rows: cap::Vec<Row<'a>>,
 }
 
-impl<'a> core::ops::Deref for Rows<'a> {
-    type Target = [Row<'a>];
-    fn deref(&self) -> &Self::Target {
+impl<'a> Rows<'a> {
+    pub fn as_slice(&self) -> &[Row<'a>] {
         self.rows.as_slice()
     }
-}
 
-impl<'a> Rows<'a> {
     pub fn take(mut self, index: usize) -> Option<Row<'a>> {
         (index < self.rows.len()).then(|| self.rows.remove_shift(index))
     }

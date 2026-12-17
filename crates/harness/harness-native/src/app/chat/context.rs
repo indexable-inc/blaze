@@ -26,7 +26,7 @@ pub(super) fn fill_context_pop(
     let on = |m: View<'_>| {
         let (m, p) = (m.id(), pop.id());
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
-        hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == m || *n.id() == p))
+        hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == m || n.id().0 == p))
             // Open, it stays open while the pointer crosses the gap from the ring onto its window.
             || pop.part("plate").is_some_and(|plate| view::bridged(w.entity_from_id(m), plate.entity()))
     };

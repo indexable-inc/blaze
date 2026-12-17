@@ -262,7 +262,7 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
                 }
                 let mut segs = Scratch::with_capacity(commands.len(), alloc);
                 segs.extend_from_iter(commands.iter().map(seg));
-                let key = shape_key(&segs);
+                let key = shape_key(segs.as_slice());
                 Item::Path { at: [to_f32(*x), to_f32(*y)], segs, fill: *fill, ink: ink(*color), key }
             }
         });
@@ -341,31 +341,34 @@ mod tests {
     /// A fraction is its numerator over its denominator with a rule between: glyphs and a rule, reaching above and
     /// below the baseline.
     #[test]
-    fn a_fraction_typesets_to_glyphs_over_a_rule() {
-        let set = formulas().typeset("\\frac{a}{b}", true).unwrap();
+    fn a_fraction_typesets_to_glyphs_over_a_rule() -> Result<(), MathError<'static>> {
+        let set = formulas().typeset("\\frac{a}{b}", true)?;
         let rules = || set.items.iter().filter_map(|i| if let Item::Rule { rect, .. } = i { Some(*rect) } else { None });
         assert_eq!(rules().count(), 1, "one bar: {:?}", set.items);
-        let bar = rules().next().unwrap();
         let at = |c: char| {
-            set.items.iter().find_map(|i| if let Item::Glyph { ch, at, .. } = i { (*ch == c).then_some(*at) } else { None }).unwrap()
+            set.items.iter().find_map(|i| if let Item::Glyph { ch, at, .. } = i { (*ch == c).then_some(*at) } else { None })
         };
-        let rules = [bar];
-        assert!(at('a')[1] < rules[0][1] && rules[0][1] < at('b')[1], "a above the bar above b (y runs down): {:?}", set.items);
+        assert!(matches!(
+            (at('a'), rules().next(), at('b')),
+            (Some(a), Some(bar), Some(b)) if a[1] < bar[1] && bar[1] < b[1]
+        ), "a above the bar above b (y runs down): {:?}", set.items);
         assert!(set.width > 0.0 && set.height > 0.0 && set.depth > 0.0);
+        Ok(())
     }
 
     /// Display style sets a sum's limits above and below it, text style beside it; a stretchy arrow and tall delimiters
     /// draw outlines (a radical is glyphs from KaTeX's Size fonts and a rule, at any height).
     #[test]
-    fn display_style_stacks_limits_and_a_root_draws_an_outline() {
+    fn display_style_stacks_limits_and_a_root_draws_an_outline() -> Result<(), MathError<'static>> {
         let mut f = formulas();
         let src = "\\sum_{i=1}^{n} i";
-        let (d, t) = (f.typeset(src, true).unwrap(), f.typeset(src, false).unwrap());
+        let (d, t) = (f.typeset(src, true)?, f.typeset(src, false)?);
         assert!(d.height + d.depth > t.height + t.depth, "stacked limits make it taller: {d:?} against {t:?}");
         for src in ["\\xrightarrow{abc}", "\\left(\\begin{matrix}a\\\\b\\\\c\\\\d\\\\e\\end{matrix}\\right)"] {
-            let set = f.typeset(src, true).unwrap();
+            let set = f.typeset(src, true)?;
             assert!(set.items.iter().any(|i| matches!(i, Item::Path { .. })), "{src}: {set:?}");
         }
+        Ok(())
     }
 
     #[test]
@@ -378,19 +381,20 @@ mod tests {
     /// The same source is the same formula, remembered (a streaming reply asks for it every frame); the one used longest
     /// ago is forgotten first when the memory is full.
     #[test]
-    fn a_formula_is_remembered_and_the_oldest_is_forgotten_first() {
+    fn a_formula_is_remembered_and_the_oldest_is_forgotten_first() -> Result<(), MathError<'static>> {
         use blaze_text::Writes;
         let mut f = formulas();
-        let (a, b) = (f.typeset(" x^2 ", false).unwrap(), f.typeset("x^2", false).unwrap());
+        let (a, b) = (f.typeset(" x^2 ", false)?, f.typeset("x^2", false)?);
         assert!(Rc::ptr_eq(&a, &b), "trimmed, then remembered");
-        assert_ne!(*f.typeset("x^2", true).unwrap(), *a, "display style is another formula");
-        let old = f.typeset("b", false).unwrap();
+        assert_ne!(*f.typeset("x^2", true)?, *a, "display style is another formula");
+        let old = f.typeset("b", false)?;
         for i in 0..MEMO_CAP {
             let src = blaze_text::text_in(blaze_own::testing::heap().alloc(), |o| o.str("x_{").int(i).str("}"));
-            f.typeset(&src, false).unwrap();
-            assert!(Rc::ptr_eq(&a, &f.typeset("x^2", false).unwrap()), "the formula in use is kept as {i} more come");
+            f.typeset(&src, false)?;
+            assert!(Rc::ptr_eq(&a, &f.typeset("x^2", false)?), "the formula in use is kept as {i} more come");
         }
-        assert!(!Rc::ptr_eq(&old, &f.typeset("b", false).unwrap()), "the one not used since went");
+        assert!(!Rc::ptr_eq(&old, &f.typeset("b", false)?), "the one not used since went");
+        Ok(())
     }
 
     #[test]

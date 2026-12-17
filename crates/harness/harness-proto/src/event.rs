@@ -368,7 +368,7 @@ impl<A: Allocator + Clone> Event<A> {
             let error = Event { ts: self.ts, body: Body::Error { text } };
             payload = crate::cbor::encode(&error, alloc.clone());
         }
-        crate::frame::frame(crate::frame::T_EVENT, &payload, alloc)
+        crate::frame::frame(crate::frame::T_EVENT, payload.as_slice(), alloc)
     }
 }
 
@@ -642,7 +642,7 @@ impl<A: Allocator> Body<A> {
             Self::Choice { model, effort } => _ = o.some("model", model).some("effort", effort),
             Self::Context(c) => c.put(o),
             Self::Plan { windows } => _ = o.field("windows", windows),
-            Self::User { text, images } => _ = o.field("text", text).list_unless_empty("images", images),
+            Self::User { text, images } => _ = o.field("text", text).list_unless_empty("images", images.as_slice()),
             Self::Busy { busy } => _ = o.field("busy", busy),
             Self::BlockStart { block, kind } => _ = o.field("block", block).field("kind", kind),
             Self::Delta { block, text } => _ = o.field("block", block).field("text", text),
@@ -677,7 +677,7 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Body<A> {
 
 impl<A: Allocator> ContextUse<A> {
     fn put<B: Allocator + Clone>(&self, o: &mut Out<B>) {
-        o.field("used", &self.used).field("window", &self.window).some("last", &self.last).list_unless_empty("parts", &self.parts);
+        o.field("used", &self.used).field("window", &self.window).some("last", &self.last).list_unless_empty("parts", self.parts.as_slice());
     }
 }
 

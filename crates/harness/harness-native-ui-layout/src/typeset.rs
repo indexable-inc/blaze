@@ -87,7 +87,7 @@ pub fn wanted(world: WorldRef<'_>) -> Vec<Wanted> {
         let pad = e.try_cloned::<&Padding>().map_or(0.0, |p| p.l + p.r);
         let one = e.has(OneLine::id()) || e.has(Truncate::id());
         out.push(Wanted {
-            id: *e.id(),
+            id: e.id().0,
             // A one-line node is measured as it draws: its first line only (`harness_native_ui_text_api::first_line`).
             text: if one {
                 let first = harness_native_ui_text_api::first_line(t.s.as_str());

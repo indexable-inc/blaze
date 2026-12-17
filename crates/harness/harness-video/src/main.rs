@@ -359,7 +359,7 @@ impl Stage {
         let mut found = None;
         world.new_query::<&Video>().each_entity(|e, v| {
             paths.push(diagnostic(alloc, |o| o.show(&e.path())));
-            found = Some((*e.id(), *v));
+            found = Some((e.id().0, *v));
         });
         if paths.values.len() > 1 {
             return Err(VideoError::ManyVideos { scene, paths });
@@ -427,7 +427,7 @@ impl Stage {
         let mut bad = None;
         self.world.new_query::<(&Sound, &Onset)>().each_entity(|e, (s, o)| {
             // Only the video's own: the app's scene has sounds too (its cues, `hn.sound`).
-            if !core::iter::successors(e.parent(), |p| p.parent()).any(|p| *p.id() == self.root) {
+            if !core::iter::successors(e.parent(), |p| p.parent()).any(|p| p.id().0 == self.root) {
                 return;
             }
             let dur = e.try_get::<&Lasts>(|l| l.dur).unwrap_or(0.0);
@@ -929,15 +929,16 @@ mod tests {
     /// The shipped video loads into the app's scene: a token or prim it names that the app renamed fails here, not at
     /// render. `blaze test crates/harness/harness-video`.
     #[test]
-    fn launch_loads() {
-        let stage = Stage::load("launch", heap()).unwrap_or_else(|e| panic!("{}", Shown(&e)));
-        assert!(stage.sound(8_000).unwrap_or_else(|e| panic!("{}", Shown(&e))).is_some(), "the mark has a soundtrack");
+    fn launch_loads() -> Result<(), Shown<VideoError<'static>>> {
+        let stage = Stage::load("launch", heap()).map_err(Shown)?;
+        assert!(stage.sound(8_000).map_err(Shown)?.is_some(), "the mark has a soundtrack");
+        Ok(())
     }
 
     /// A video is made of what the app is: an app widget (`hn.*`) on the app's tokens, moved by a shared `cue.*`, with a
     /// shared `voice.*` sounding. The soundtrack is the video's own sound alone, none of the app's (`hn.sound`'s cues).
     #[test]
-    fn app_parts_in_a_video() {
+    fn app_parts_in_a_video() -> Result<(), Shown<VideoError<'static>>> {
         use harness_native_ui_look_api::Fill;
         use harness_native_ui_timeline_api::Onset;
         let load = |with_bell: bool| {
@@ -958,22 +959,22 @@ mod tests {
                 }
                 Ok(())
             })
-            .unwrap_or_else(|e| panic!("{}", Shown(&e)))
         };
-        let silent = load(false);
-        assert!(silent.sound(8_000).unwrap_or_else(|e| panic!("{}", Shown(&e))).is_none(), "the app's own sounds are not the video's");
-        let mut rings = load(true);
-        let sound = rings.sound(8_000).unwrap_or_else(|e| panic!("{}", Shown(&e))).unwrap_or_else(|| panic!("the bell is silent"));
+        let silent = load(false).map_err(Shown)?;
+        assert!(silent.sound(8_000).map_err(Shown)?.is_none(), "the app's own sounds are not the video's");
+        let mut rings = load(true).map_err(Shown)?;
+        let sound = rings.sound(8_000).map_err(Shown)?.ok_or(Shown(VideoError::NoSoundtrack { scene: "parts" }))?;
         assert!(sound.iter().any(|s| s[0] != 0.0 || s[1] != 0.0), "the bell is silent");
         // The cue moves the app's widget: faded out before it starts, there after it ends.
-        let fade = |stage: &mut Stage, i: u32| {
-            stage.frame(i, 0.1, &mut |_, _, _, _, _| {}).unwrap_or_else(|e| panic!("{}", Shown(&e)));
+        let fade = |stage: &mut Stage, i: u32| -> Result<_, Shown<VideoError<'static>>> {
+            stage.frame(i, 0.1, &mut |_, _, _, _, _| {}).map_err(Shown)?;
             let badge = stage.world.world_ref().lookup("clip::badge");
-            badge.try_get::<&harness_native_ui_motion_api::Pose>(|p| p.fade).unwrap_or_else(|| panic!("clip.badge has no Pose"))
+            Ok(badge.try_get::<&harness_native_ui_motion_api::Pose>(|p| p.fade))
         };
-        assert_eq!(fade(&mut rings, 0), 1.0);
-        assert_eq!(fade(&mut rings, 9), 0.0);
+        assert_eq!(fade(&mut rings, 0)?, Some(1.0), "clip.badge Pose");
+        assert_eq!(fade(&mut rings, 9)?, Some(0.0), "clip.badge Pose");
         rings.video.seconds = 3600.0;
         assert!(matches!(rings.sound(48_000), Err(VideoError::MixTooLong { .. })));
+        Ok(())
     }
 }

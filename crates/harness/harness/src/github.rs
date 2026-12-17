@@ -567,9 +567,9 @@ mod tests {
     /// Each check run and status as a check (GitHub's shape, from a real answer), a running job's step the one in
     /// progress; a pull request the answer lacks is its error, by name; an issue or a bad repository is never asked.
     #[test]
-    fn checks_one_by_one() {
+    fn checks_one_by_one() -> Result<(), String> {
         let r = pr("indexable-inc/blaze", 1872);
-        let doc = checks_query(&r).expect("a pull request");
+        let doc = checks_query(&r)?;
         assert!(doc.contains("repository(owner: \"indexable-inc\", name: \"blaze\") { pullRequest(number: 1872)"));
         assert!(doc.contains(&format!("contexts(first: {CHECKS_MAX})")) && doc.contains(&format!("steps(first: {STEPS_MAX})")));
         assert!(checks_query(&issue("o/a", 1)).is_err());
@@ -591,15 +591,16 @@ mod tests {
             ]}}}}]}}}}});
         let c = parse_checks(&r, &answer, a());
         assert_eq!((c.total, c.checks.len(), c.error.as_str()), (60, 5, ""));
-        let run = &c.checks[0];
+        let [run, queued, _, _, status] = c.checks.as_slice() else { return Err("expected five checks".to_owned()) };
         assert_eq!((run.state, run.step.as_str(), run.workflow.as_str()), (GhCheckState::Running, "Perform CodeQL Analysis", "CodeQL"));
         assert_eq!((run.started, run.completed), (1_794_010_534, 0));
         let states: Vec<GhCheckState> = c.checks.iter().map(|c| c.state).collect();
         assert_eq!(states, [GhCheckState::Running, GhCheckState::Queued, GhCheckState::Failed, GhCheckState::Skipped, GhCheckState::Running]);
-        assert_eq!((c.checks[1].step.as_str(), c.checks[4].name.as_str(), c.checks[4].started), ("", "ci/ext", 60));
+        assert_eq!((queued.step.as_str(), status.name.as_str(), status.started), ("", "ci/ext", 60));
         assert!(c.unfinished());
         let gone = parse_checks(&r, &value!(in a(); {"data": {"repository": {"pullRequest": null}}, "errors": [{"message": "Could not resolve"}]}), a());
         assert_eq!(gone.error.as_str(), "indexable-inc/blaze#1872: Could not resolve");
+        Ok(())
     }
 
     /// GitHub's times as Unix seconds; anything else is 0.

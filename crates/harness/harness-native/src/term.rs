@@ -396,7 +396,7 @@ pub struct Snapshot {
 /// The terminal's allocator refused the viewport's rows.
 pub fn snapshot(term: &mut harness_vt::Term, theme: &Theme) -> Result<Snapshot, harness_vt::TermError> {
     let (rows, cursor) = term.rows()?;
-    let out = rows
+    let out = rows.as_slice()
         .iter()
         .map(|row| {
             row.cells()

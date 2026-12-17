@@ -342,7 +342,7 @@ mod tests {
     /// The light sweeps the whole shape: on every row it comes in from nothing at the start and leaves to nothing at the
     /// end (never popping on or off), and the rows below are lit after the ones above.
     #[test]
-    fn the_light_crosses_every_row_from_nothing_to_nothing() {
+    fn the_light_crosses_every_row_from_nothing_to_nothing() -> Result<(), &'static str> {
         let l = look(false);
         let rows = [Plate::of(0.0, 0.0, 200.0, 20.0), Plate::of(0.0, 20.0, 200.0, 20.0), Plate::of(0.0, 40.0, 120.0, 20.0)];
         let lit = |age: f32, at: (f32, f32)| {
@@ -356,21 +356,23 @@ mod tests {
         }
         // Where the band's middle is on the top row a moment in, the row below is still dark.
         let first = (0u8..60).map(f32::from).find(|&x| lit(0.2, (x, 0.0)) > 0.99);
-        let x = first.expect("the band is on the top row at 200 ms");
+        let x = first.ok_or("the band is on the top row at 200 ms")?;
         assert!(lit(0.2, (x, 50.0)) < lit(0.2, (x, 0.0)), "the bottom row lights after the top");
+        Ok(())
     }
 
     /// Under Reduce Motion nothing grows or moves: the whole shape glows at once and fades back.
     #[test]
-    fn reduce_motion_glows_in_place() {
+    fn reduce_motion_glows_in_place() -> Result<(), &'static str> {
         let l = look(true);
         let mut f = l.kick();
         assert_eq!(f.secs, 0.3, "the glow lasts the grow's time");
         f.age = 0.15;
         let p = Pulse::of(&[Plate::of(0.0, 0.0, 100.0, 20.0)], &l, Some(f), true);
         assert_eq!(p.grow, None, "nothing grows");
-        let light = p.light.expect("lit halfway");
+        let light = p.light.ok_or("lit halfway")?;
         assert_eq!((light.at((0.0, 0.0)), light.at((100.0, 20.0))), (1.0, 1.0), "lit everywhere at once");
         assert!((light.a - 0.4).abs() < 1e-3, "at the look's full strength halfway");
+        Ok(())
     }
 }

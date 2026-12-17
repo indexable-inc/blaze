@@ -146,7 +146,7 @@ impl App {
         if let Some(e) = candidate {
             e.get::<&Tooltip>(|t| {
                 let words = t.text.as_str().trim();
-                self.hover_help.dwell.observe((!words.is_empty()).then_some((*e.id(), words)), dt);
+                self.hover_help.dwell.observe((!words.is_empty()).then_some((e.id().0, words)), dt);
             });
         } else {
             self.hover_help.dwell.observe(None, dt);
@@ -184,12 +184,12 @@ mod tests {
     /// Property: a resting source opens once after its deadline; movement, replacement,
     /// click/key/blur and obsolete callbacks cannot open it early or resurrect dismissed help.
     #[test]
-    fn hover_help_dwell_and_stale_deadlines() {
+    fn hover_help_dwell_and_stale_deadlines() -> Result<(), String> {
         // Deterministic virtual-frame schedules exercise the same core as the native one-shot.
         for frames in 1_u8..128 {
             let mut d = Dwell::default();
             d.observe(Some((1, "Title\nDetail")), 0.0);
-            let (old, _) = d.arm().expect("one dwell deadline");
+            let (old, _) = d.arm().ok_or("missing dwell deadline")?;
             assert!(d.arm().is_none(), "idle must not poll or rearm");
             for _ in 0..frames {
                 d.observe(Some((1, "Title\nDetail")), DWELL * 0.9 / f32::from(frames));
@@ -197,7 +197,7 @@ mod tests {
             }
             d.observe(Some((1, "Changed detail")), 0.0);
             assert!(!d.expired(old), "a stale timer opened replaced text");
-            let (current, _) = d.arm().unwrap();
+            let (current, _) = d.arm().ok_or("missing replacement dwell deadline")?;
             assert!(d.expired(current));
             d.observe(Some((1, "Changed detail")), 0.0);
             assert!(d.visible);
@@ -212,13 +212,14 @@ mod tests {
             d.observe(None, 1.0);
             assert!(!d.visible && d.arm().is_none(), "leaving the source closes help");
         }
+        Ok(())
     }
 
     /// Property: help uses the app's wrapping typography and never becomes an input target;
     /// its actual scene layout flips and clamps against the screen, or the viewport without one.
     #[test]
-    fn hover_help_scene_places_without_intercepting_the_source() {
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+    fn hover_help_scene_places_without_intercepting_the_source() -> Result<(), String> {
+        let world = scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -230,10 +231,11 @@ mod tests {
             .set(Laid { x: 200.0, y: 120.0, w: 0.0, h: 0.0 });
         let card = View::root(w, "hn.HoverHelp").anchored(anchor.id());
         fill(card, "Model\nSupporting context");
-        card.part("title").unwrap().set(Intrinsic { w: 160.0, h: 16.0, ..Intrinsic::default() });
-        card.part("detail").unwrap().set(Intrinsic { w: 190.0, h: 32.0, ..Intrinsic::default() });
+        let title = card.part("title").ok_or("missing tooltip title")?;
+        title.set(Intrinsic { w: 160.0, h: 16.0, ..Intrinsic::default() });
+        card.part("detail").ok_or("missing tooltip detail")?.set(Intrinsic { w: 190.0, h: 32.0, ..Intrinsic::default() });
         assert!(card.entity().has(Windowed::id()));
-        assert!(card.part("title").unwrap().entity().try_cloned::<&TextStyle>().unwrap().bold > 0);
+        assert!(title.entity().try_cloned::<&TextStyle>().is_some_and(|style| style.bold > 0));
         fn passive(e: EntityView<'_>) {
             assert!(!e.has(Hoverable::id()) && !e.has(Pressable::id()), "hover help intercepted its source");
             e.each_child(passive);
@@ -243,14 +245,14 @@ mod tests {
         for screen in [None, Some([-100.0, -80.0, 360.0, 260.0])] {
             if let Some([x, y, sw, sh]) = screen { world.set(Screen { x, y, w: sw, h: sh }); }
             world.progress_time(0.0);
-            let l = card.entity().try_cloned::<&Laid>().expect("tooltip laid out");
+            let l = card.entity().try_cloned::<&Laid>().ok_or("missing tooltip layout")?;
             let [x, y, sw, sh] = screen.unwrap_or([0.0, 0.0, 240.0, 160.0]);
             assert!(l.x >= x && l.y >= y && l.x + l.w <= x + sw + 0.01 && l.y + l.h <= y + sh + 0.01, "tooltip escaped room: {l:?}");
             // Even when a screen clamp places the card over a control, its words and plate never steal that control.
             world.set(PointerState { x: l.x + 1.0, y: l.y + 1.0, ..PointerState::default() });
             world.progress_time(0.0);
-            assert_eq!(w.entity_named(APP).target(Hovered::id(), 0).map(|e| *e.id()), Some(control.id()));
-            assert_eq!(source(w).map(|e| *e.id()), Some(control.id()));
+            assert_eq!(w.entity_named(APP).target(Hovered::id(), 0).map(|e| e.id().0), Some(control.id()));
+            assert_eq!(source(w).map(|e| e.id().0), Some(control.id()));
         }
         let help = floats::finish(w, vec![(card.id(), Draw::default())], 2.0);
         assert!(help[0].ignores_mouse, "the native hover panel must pass pointer events through");
@@ -259,5 +261,6 @@ mod tests {
         assert!(!menu_draw[0].ignores_mouse, "model/context popovers retain native input");
         // The point anchor itself has no input role either.
         assert!(anchor.entity().has(Node::id()) && !anchor.entity().has(Hoverable::id()));
+        Ok(())
     }
 }

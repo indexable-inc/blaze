@@ -219,25 +219,30 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
-    fn area(d: &str) -> f64 {
-        parse(d, alloc()).unwrap().iter().map(|c| slug::signed_area(c.as_slice())).sum::<f64>() * VIEW * VIEW
+    fn area(d: &str) -> Result<f64, PathError> {
+        Ok(parse(d, alloc())?.as_slice().iter().map(|c| slug::signed_area(c.as_slice())).sum::<f64>() * VIEW * VIEW)
     }
 
     #[test]
-    fn path_data_parses_every_command_absolute_and_relative() {
+    fn path_data_parses_every_command_absolute_and_relative() -> Result<(), PathError> {
         // A 10 square, absolute (H V Z) and relative (h v z, packed numbers): same area either way.
-        assert!((area("M2 2H12V12H2Z").abs() - 100.0).abs() < 1e-3);
-        assert!((area("m2 2h10v10h-10z").abs() - 100.0).abs() < 1e-3);
+        assert!((area("M2 2H12V12H2Z")?.abs() - 100.0).abs() < 1e-3);
+        assert!((area("m2 2h10v10h-10z")?.abs() - 100.0).abs() < 1e-3);
         // Implicit lineto after a moveto, and numbers that run together ("-.5.5" is -0.5 then 0.5).
-        assert!((area("M0 0 10 0 10 10 0 10z").abs() - 100.0).abs() < 1e-3);
-        assert_eq!(parse("M1-.5.5 2z", alloc()).unwrap()[0].len(), 2);
+        assert!((area("M0 0 10 0 10 10 0 10z")?.abs() - 100.0).abs() < 1e-3);
+        assert_eq!(parse("M1-.5.5 2z", alloc())?.as_slice().first().map(|row| row.len()), Some(2));
         // A circle of radius 5 from two half arcs (flags packed with no separators) comes out at pi r^2.
-        let circle = area("M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z").abs();
+        let circle = area("M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z")?.abs();
         assert!((circle - core::f64::consts::PI * 25.0).abs() < 0.05, "{circle}");
         // S reflects the last cubic's control point; T the last quadratic's; both close up.
         assert!(parse("M0 0C1 2 3 2 4 0S7-2 8 0Q9 2 10 0T12 0Z", alloc()).is_ok());
-        // Every vendored mark parses and packs.
-        assert_eq!(Marks::new(alloc(), alloc()).unwrap().marks.len(), SOURCES.len());
         assert!(parse("M0 0X1 1", alloc()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn every_vendored_mark_parses_and_packs() -> Result<(), MarkError> {
+        assert_eq!(Marks::new(alloc(), alloc())?.marks.len(), SOURCES.len());
+        Ok(())
     }
 }

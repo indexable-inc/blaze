@@ -287,7 +287,7 @@ fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bo
                 Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
                 Value::List(a) => a
                     .iter()
-                    .flat_map(|p| p.as_list().unwrap_or_else(|| std::slice::from_ref(p)))
+                    .flat_map(|p| p.as_list().unwrap_or_else(|| core::slice::from_ref(p)))
                     .filter_map(Value::as_f64)
                     .map(scalar)
                     .collect(),

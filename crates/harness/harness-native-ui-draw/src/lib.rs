@@ -41,7 +41,7 @@ pub fn install(world: WorldRef<'_>) {
         let level = e.try_cloned::<&Layer>().map_or_else(Default::default, |l| l.level);
         let z = e.try_cloned::<&Z>().map_or(0.0, |z| z.z);
         // Only the entity index participates in root order, excluding the generation.
-        let [a, b, c, d, ..] = e.id().to_le_bytes();
+        let [a, b, c, d, ..] = e.id().0.to_le_bytes();
         let stack = Stack { frame, level, z, root: u32::from_le_bytes([a, b, c, d]), window: 0 };
         walk(e, 1.0, Affine::ID, (None, [0.0; 2]), 0, stack, &mut 0);
     });
@@ -142,7 +142,7 @@ fn walk(
         Some(_) | None => (stack, clip, fade),
     };
     // A windowed float is drawn, with all in it, into a window of its own (the host's), which no clip of the main one cuts.
-    let (stack, clip, fade) = if e.has(Windowed::id()) { (Stack { window: *e.id(), ..stack }, None, [0.0; 2]) } else { (stack, clip, fade) };
+    let (stack, clip, fade) = if e.has(Windowed::id()) { (Stack { window: e.id().0, ..stack }, None, [0.0; 2]) } else { (stack, clip, fade) };
     // Mid-slide (MatchedGeometry) it is drawn at its Drawn frame and its children move with it.
     let drawn = e.try_cloned::<&Drawn>();
     let frame = drawn.map_or(laid, |d| Laid { x: d.x, y: d.y, w: d.w, h: d.h });
@@ -243,7 +243,7 @@ pub fn painted_in(world: WorldRef<'_>) -> Result<cap::Vec<(u64, Painted)>, Alloc
     let mut failure = None;
     world.new_query::<&Painted>().each_entity(|e, p| {
         if failure.is_none() && p.frame == frame {
-            let pushed = with alloc = alloc { out.try_push((*e.id(), *p)) };
+            let pushed = with alloc = alloc { out.try_push((e.id().0, *p)) };
             if let Err(refused) = pushed {
                 failure = Some(refused.why);
             }

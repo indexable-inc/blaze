@@ -69,7 +69,7 @@ impl Pick {
 /// the daemon (`kept`).
 fn models_of<'a>(t: &'a Transcript, kind: &str, kept: &'a BTreeMap<String, Vec<ModelChoice>>) -> &'a [ModelChoice] {
     if !t.models.is_empty() {
-        return &t.models;
+        return t.models.as_slice();
     }
     let kind = if t.agent.is_empty() { kind } else { t.agent.as_str() };
     kept.get(kind).map_or(&[], Vec::as_slice)
@@ -543,7 +543,7 @@ impl App {
         let w = self.world.world_ref();
         if let Some(e) = self.entity_of(sid) {
             for parent in core::iter::successors(w.entity_from_id(e).parent(), |p| p.parent()).take(64) {
-                if parent.has(model::Device::id()) { model::set_folded(w, *parent.id(), false); break; }
+                if parent.has(model::Device::id()) { model::set_folded(w, parent.id().0, false); break; }
             }
         }
         self.side_open = true;
@@ -708,7 +708,7 @@ impl App {
         let menus = [view::prefab(w, "ui.Menu"), view::prefab(w, "ui.SearchMenu"), view::prefab(w, "hn.ChatPickMenu")];
         let ours = |n: EntityView<'_>| {
             n.try_cloned::<&Action>().is_some_and(|a| ["chat:pick:", "chat:set:", "chat:spawn:", "chat:older:"].iter().any(|p| a.name.as_str().starts_with(p)))
-                || menus.iter().flatten().any(|m| n.owns((flecs::IsA::ID, *m.id())))
+                || menus.iter().flatten().any(|m| n.owns((flecs::IsA::ID, m.id().0)))
         };
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
         let inside = hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(ours));
@@ -720,7 +720,7 @@ impl App {
     /// The effort's slider under a press: the stop nearest the pointer, held until let go (then sent once it rests).
     fn step_effort_drag(&mut self) {
         let w = self.world.world_ref();
-        let pressed = w.entity_named(APP).target(Pressed::id(), 0).map(|e| *e.id());
+        let pressed = w.entity_named(APP).target(Pressed::id(), 0).map(|e| e.id().0);
         let mut moves = Vec::new(); // alloc: at most one open menu's slider, once a frame
         for (sid, st) in self.chat.borrow_mut().iter_mut() {
             if !self.pointer.down {

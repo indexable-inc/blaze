@@ -86,15 +86,15 @@ pub fn install(world: WorldRef<'_>) {
         // A HitBox narrows it to its part of its rectangle.
         let laid = e.try_cloned::<&HitBox>().map_or(*laid, |b| Laid { x: laid.x + b.x, y: laid.y + b.y, w: b.w, h: b.h });
         sink.borrow_mut().push(Hit {
-            id: *e.id(),
+            id: e.id().0,
             laid: laid.within(clip),
-            key: (level, z, depth, *e.id()),
+            key: (level, z, depth, e.id().0),
             pressable: e.has(Pressable::id()),
             focusable: e.has(Focusable::id()),
             cursor,
         });
     });
-    let app = *world.lookup(APP).id();
+    let app = world.lookup(APP).id().0;
     // The shape a press holds until its release (None: the press was on no node), while the button is down.
     let held: Cell<Option<Option<Pointer>>> = Cell::new(None);
     // The topmost hit this pass, for the scrollers after it.
@@ -273,7 +273,7 @@ fn shape(w: WorldRef<'_>, held: &Cell<Option<Option<Pointer>>>, over: Option<Poi
 
 fn apply(app: EntityView<'_>, top: Option<Top>, p: PointerState) {
     let now = top.map(|t| t.id);
-    let was = app.target(Hovered::id(), 0).map(|e| *e.id());
+    let was = app.target(Hovered::id(), 0).map(|e| e.id().0);
     // What the chrome that is not yet nodes has under the pointer is its own: only a node's hover is taken off here.
     let was_node = app.target(Hovered::id(), 0).is_some_and(|e| e.has(Node::id()));
     if now != was && (now.is_some() || was_node) {
@@ -290,10 +290,10 @@ fn apply(app: EntityView<'_>, top: Option<Top>, p: PointerState) {
     // which came last. The press's `(Pressed, node)` is deferred until the system ends, so a release after it in the same
     // frame is given the node pressed rather than reading the pair back.
     if p.went_down && p.went_up && p.down {
-        release(app, now, app.target(Pressed::id(), 0).map(|e| *e.id()));
+        release(app, now, app.target(Pressed::id(), 0).map(|e| e.id().0));
         press(app, top);
     } else {
-        let pressed = if p.went_down { press(app, top) } else { app.target(Pressed::id(), 0).map(|e| *e.id()) };
+        let pressed = if p.went_down { press(app, top) } else { app.target(Pressed::id(), 0).map(|e| e.id().0) };
         if p.went_up {
             release(app, now, pressed);
         }
@@ -334,7 +334,7 @@ fn release(app: EntityView<'_>, now: Option<u64>, pressed: Option<u64>) {
 pub fn end_frame_in(world: WorldRef<'_>, alloc: Alloc<'_>) {
     let mut done = LinearGuard::new(cap::Vec::new(), |ids: cap::Vec<u64>| ids.drop_with(alloc));
     world.new_query::<&Activated>().each_entity(|e, _| {
-        with alloc = alloc { done.push(*e.id()) }
+        with alloc = alloc { done.push(e.id().0) }
     });
     for &id in done.as_slice() {
         let e = world.entity_from_id(id);
@@ -354,12 +354,12 @@ pub fn end_frame_in(world: WorldRef<'_>, alloc: Alloc<'_>) {
 /// nothing focused, or a focus that is not a Focusable node, forward takes the first and back the last.
 pub fn cycle_focus(world: WorldRef<'_>, forward: bool) {
     let app = world.lookup(APP);
-    let focused = app.target(Focused::id(), 0).map(|f| *f.id());
+    let focused = app.target(Focused::id(), 0).map(|f| f.id().0);
     let (mut least, mut most) = (None::<u64>, None::<u64>);
     let (mut above, mut below) = (None::<u64>, None::<u64>);
     let mut member = false;
     world.new_query::<(&Node, &Focusable)>().each_entity(|e, _| {
-        let id = *e.id();
+        let id = e.id().0;
         least = Some(least.map_or(id, |l| l.min(id)));
         most = Some(most.map_or(id, |m| m.max(id)));
         if let Some(f) = focused {

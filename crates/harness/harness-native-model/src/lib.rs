@@ -79,7 +79,7 @@ impl<'a, T> Scratch<'a, T> {
         Self { values: cap::Vec::new(), grant }
     }
 
-    fn as_slice(&self) -> &[T] {
+    pub fn as_slice(&self) -> &[T] {
         self.values.as_slice()
     }
 
@@ -88,14 +88,6 @@ impl<'a, T> Scratch<'a, T> {
         T: Ord,
     {
         self.values.as_mut_slice().sort_unstable();
-        self.as_slice()
-    }
-}
-
-impl<T> core::ops::Deref for Scratch<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &Self::Target {
         self.as_slice()
     }
 }
@@ -404,12 +396,12 @@ pub enum PaneKind {
 #[must_use]
 pub fn pane_kind(e: EntityView<'_>) -> PaneKind {
     let w = e.world();
-    let k = e.target(Kind::id(), 0).map_or(0, |t| *t.id());
-    if k == *w.component_id::<ArchiveView>() {
+    let k = e.target(Kind::id(), 0).map_or(0, |t| t.id().0);
+    if k == w.component_id::<ArchiveView>().0 {
         PaneKind::Archive
     } else if e.has(ChatMode::id()) {
         PaneKind::Chat
-    } else if k == *w.component_id::<Stage>() || (k == *w.component_id::<Proc>() && !e.has(Object::id())) {
+    } else if k == w.component_id::<Stage>().0 || (k == w.component_id::<Proc>().0 && !e.has(Object::id())) {
         PaneKind::Run
     } else {
         PaneKind::Term
@@ -739,12 +731,12 @@ fn for_tags(world: &World) {
 /// The kind tag's id for the daemon's kind string.
 fn kind_id(w: WorldRef<'_>, kind: &str) -> u64 {
     match kind {
-        "claude" => *w.component_id::<Claude>(),
-        "codex" => *w.component_id::<Codex>(),
-        "cursor" | "cursor-agent" => *w.component_id::<CursorAgent>(),
-        "shell" | "sh" | "zsh" | "bash" | "fish" | "nu" => *w.component_id::<Shell>(),
-        "stage" => *w.component_id::<Stage>(),
-        _ => *w.component_id::<Proc>(),
+        "claude" => w.component_id::<Claude>().0,
+        "codex" => w.component_id::<Codex>().0,
+        "cursor" | "cursor-agent" => w.component_id::<CursorAgent>().0,
+        "shell" | "sh" | "zsh" | "bash" | "fish" | "nu" => w.component_id::<Shell>().0,
+        "stage" => w.component_id::<Stage>().0,
+        _ => w.component_id::<Proc>().0,
     }
 }
 
@@ -801,13 +793,13 @@ fn install_with(
     let dev = world.entity_named(LOCAL);
     dev.set(Device { host: host.into(), sock: sock.into() });
     dev.add((Link::id(), Connecting::id()));
-    let dev = *dev.id();
+    let dev = dev.id().0;
     let terms: Terms = Rc::default();
     let run_terms: Terms = Rc::default();
     let chats: Chats = Rc::default();
     let parsers = (terms.clone(), run_terms.clone(), chats.clone());
     let view = world.entity_named(ARCHIVE);
-    view.add((Kind::id(), *world.component_id::<ArchiveView>()));
+    view.add((Kind::id(), world.component_id::<ArchiveView>().0));
     view.set(Name { s: "Archive".into() });
     install_rule(world, now);
     let mut idx = Index::new(heap, look);
@@ -839,14 +831,14 @@ fn install_with(
             let mut list_fingerprint = None;
             match &mail {
                 Mail::List(s) => {
-                    let f = fingerprint(s, LIST_KEYS, &[]);
+                    let f = fingerprint(s.as_slice(), LIST_KEYS, &[]);
                     if last_list == Some(f) {
                         continue;
                     }
                     list_fingerprint = Some(f);
                 }
                 Mail::Runs(r) => {
-                    let f = fingerprint(r, RUN_KEYS, STAGE_KEYS);
+                    let f = fingerprint(r.as_slice(), RUN_KEYS, STAGE_KEYS);
                     if last_runs == Some(f) {
                         continue;
                     }
@@ -938,12 +930,12 @@ pub fn now_ms() -> u64 {
 ///
 /// One level a frame: a session archived this frame takes its runs with it the next.
 fn install_rule(world: WorldRef<'_>, now_ms: impl Fn() -> u64 + 'static) {
-    let running = *world.component_id::<Running>();
+    let running = world.component_id::<Running>().0;
     world.system_named::<&Created>("ArchiveRule").with((Status::id(), flecs::Wildcard::ID)).without(StageNo::id()).each_entity(move |e, _| {
         if !e.has(Object::id()) && !e.has(Run::id()) {
             return;
         }
-        let is_running = |x: EntityView<'_>| x.target(Status::id(), 0).is_some_and(|t| *t.id() == running);
+        let is_running = |x: EntityView<'_>| x.target(Status::id(), 0).is_some_and(|t| t.id().0 == running);
         let want = if e.has(Closed::id()) {
             true
         } else if e.has(Pinned::id()) || is_running(e) {
@@ -1012,26 +1004,26 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, parsers: &(Terms, Terms, Ch
     let alloc = idx.alloc;
     match mail {
         Mail::Plain(msg) => apply_plain(w, dev, idx, parsers, msg),
-        Mail::List(sessions) => reconcile(w, dev, &mut idx.sessions, &sessions, alloc)?,
+        Mail::List(sessions) => reconcile(w, dev, &mut idx.sessions, sessions.as_slice(), alloc)?,
         Mail::Runs(runs) => {
             // Polls can move the initial cursor but must never overwrite an older page or a pending retry.
             let paging = w.try_get::<&History>(|h| h.0).unwrap_or_default();
             if matches!(paging, Paging::AwaitingPoll | Paging::Recent(_)) {
-                let next = Paging::Recent(runs.last().and_then(run_number).filter(|&n| n > 1));
+                let next = Paging::Recent(runs.as_slice().last().and_then(run_number).filter(|&n| n > 1));
                 if paging != next {
                     w.set(History(next));
                 }
             }
-            reconcile_runs(w, dev, idx, &runs, false);
+            reconcile_runs(w, dev, idx, runs.as_slice(), false);
         }
         Mail::RunsPage { runs, full } => {
-            reconcile_runs(w, dev, idx, &runs, true);
-            w.set(History(match runs.last().and_then(run_number) {
+            reconcile_runs(w, dev, idx, runs.as_slice(), true);
+            w.set(History(match runs.as_slice().last().and_then(run_number) {
                 Some(n) if full && n > 1 => Paging::Ready(n),
                 Some(_) | None => Paging::Exhausted,
             }));
         }
-        Mail::RunsFound(runs) => reconcile_runs(w, dev, idx, &runs, true),
+        Mail::RunsFound(runs) => reconcile_runs(w, dev, idx, runs.as_slice(), true),
     }
     Ok(())
 }
@@ -1047,10 +1039,10 @@ fn apply_plain(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, ch
         }
         Msg::Link(s) => {
             let tag = match s {
-                LinkState::Up => *w.component_id::<Up>(),
-                LinkState::Connecting => *w.component_id::<Connecting>(),
-                LinkState::Down => *w.component_id::<Down>(),
-                LinkState::Refused => *w.component_id::<Refused>(),
+                LinkState::Up => w.component_id::<Up>().0,
+                LinkState::Connecting => w.component_id::<Connecting>().0,
+                LinkState::Down => w.component_id::<Down>().0,
+                LinkState::Refused => w.component_id::<Refused>().0,
             };
             let d = w.entity_from_id(dev);
             d.add((Link::id(), tag));
@@ -1132,7 +1124,7 @@ fn apply_plain(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, ch
                 e.set(LinkError { text: "run terminal is busy; could not apply the stream frame".into() });
                 return;
             };
-            let key = *e.id();
+            let key = e.id().0;
             let p = match map.entry(key) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => match idx.term(&t) {
@@ -1144,7 +1136,7 @@ fn apply_plain(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, ch
                     Err(harness_vt::TermError::Alloc(_)) => return refuse_term(e),
                 },
             };
-            p.feed(&plain_output(&bytes, err, alloc));
+            p.feed(plain_output(&bytes, err, alloc).as_slice());
             drop(map);
             t.seq = t.seq.wrapping_add(1);
             e.set(t);
@@ -1175,7 +1167,7 @@ fn plain_output<'a>(bytes: &[u8], err: bool, alloc: Alloc<'a>) -> Scratch<'a, u8
 
 /// Set the exclusive `(rel, tag)` when it is not already the target.
 fn set_pair(e: EntityView<'_>, rel: u64, tag: u64) {
-    if e.target(rel, 0).map_or(true, |t| *t.id() != tag) {
+    if e.target(rel, 0).map_or(true, |t| t.id().0 != tag) {
         e.add((rel, tag));
     }
 }
@@ -1224,16 +1216,16 @@ fn set_code(e: EntityView<'_>, code: Option<i64>) {
 /// device), its stages children of it when it was split into more than one. A `paged` answer (older history) only adds:
 /// runs it does not name stay, and the runs it brings are [`Paged`], kept when the poll's window does not name them.
 fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], paged: bool) {
-    let (kind, status) = (*w.component_id::<Kind>(), *w.component_id::<Status>());
-    let proc_ = *w.component_id::<Proc>();
-    let stage_kind = *w.component_id::<Stage>();
+    let (kind, status) = (w.component_id::<Kind>().0, w.component_id::<Status>().0);
+    let proc_ = w.component_id::<Proc>().0;
+    let stage_kind = w.component_id::<Stage>().0;
     let tag = |s: &str| match s {
-        "running" => *w.component_id::<Running>(),
-        "killed" => *w.component_id::<Killed>(),
-        "lost" | "unknown" => *w.component_id::<Lost>(),
-        "pending" => *w.component_id::<Pending>(),
-        "skipped" => *w.component_id::<Skipped>(),
-        _ => *w.component_id::<Exited>(),
+        "running" => w.component_id::<Running>().0,
+        "killed" => w.component_id::<Killed>().0,
+        "lost" | "unknown" => w.component_id::<Lost>().0,
+        "pending" => w.component_id::<Pending>().0,
+        "skipped" => w.component_id::<Skipped>().0,
+        _ => w.component_id::<Exited>().0,
     };
     let mut seen: IdSet<u64> = id_set(idx.alloc);
     let mut seen_stages: IdSet<(u64, u32)> = id_set(idx.alloc);
@@ -1245,7 +1237,7 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
             None => {
                 let e = w.entity();
                 e.set(Run { n });
-                idx.runs.insert(n, *e.id());
+                idx.runs.insert(n, e.id().0);
                 e
             }
         };
@@ -1273,7 +1265,7 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
                 e.remove(Orphan::id());
             }
         }
-        if e.parent().map_or(true, |p| *p.id() != parent) {
+        if e.parent().map_or(true, |p| p.id().0 != parent) {
             e.child_of(parent);
         }
         let stages = field(r, "stages").and_then(Value::as_list).unwrap_or(&[]);
@@ -1287,8 +1279,8 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
                 None => {
                     let c = w.entity();
                     c.set(StageNo { k });
-                    c.child_of(*e.id());
-                    idx.stages.insert((n, k), *c.id());
+                    c.child_of(e.id().0);
+                    idx.stages.insert((n, k), c.id().0);
                     c
                 }
             };
@@ -1362,22 +1354,22 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             None => {
                 let e = w.entity();
                 e.set(Object { id });
-                by_id.insert(id, *e.id());
+                by_id.insert(id, e.id().0);
                 e
             }
         };
         let kind = kind_id(w, text(s, "kind").unwrap_or(""));
-        if e.target(Kind::id(), 0).map_or(true, |t| *t.id() != kind) {
+        if e.target(Kind::id(), 0).map_or(true, |t| t.id().0 != kind) {
             e.add((Kind::id(), kind));
         }
         let status = match (text(s, "status"), int(s, "exit")) {
-            (Some("lost"), _) => *w.component_id::<Lost>(),
-            (Some("killed"), _) => *w.component_id::<Killed>(),
-            (_, Some(_)) => *w.component_id::<Exited>(),
-            (Some("exited"), _) => *w.component_id::<Exited>(),
-            (Some(_) | None, None) => *w.component_id::<Running>(),
+            (Some("lost"), _) => w.component_id::<Lost>().0,
+            (Some("killed"), _) => w.component_id::<Killed>().0,
+            (_, Some(_)) => w.component_id::<Exited>().0,
+            (Some("exited"), _) => w.component_id::<Exited>().0,
+            (Some(_) | None, None) => w.component_id::<Running>().0,
         };
-        if e.target(Status::id(), 0).map_or(true, |t| *t.id() != status) {
+        if e.target(Status::id(), 0).map_or(true, |t| t.id().0 != status) {
             e.add((Status::id(), status));
         }
         if let Some(code) = int(s, "exit") {
@@ -1435,8 +1427,8 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
     }
     for s in sessions {
         let Some(e) = uint(s, "id").and_then(|id| by_id.get(&id)).map(|&e| w.entity_from_id(e)) else { continue };
-        let parent = uint(s, "parent").and_then(|p| by_id.get(&p).copied()).filter(|&p| p != *e.id()).unwrap_or(dev);
-        if e.parent().map_or(true, |p| *p.id() != parent) {
+        let parent = uint(s, "parent").and_then(|p| by_id.get(&p).copied()).filter(|&p| p != e.id().0).unwrap_or(dev);
+        if e.parent().map_or(true, |p| p.id().0 != parent) {
             e.child_of(parent);
         }
     }
@@ -1504,7 +1496,7 @@ pub fn tree_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> Result<Scratch<'b, 
         let mut status = Ok(());
         each_live_kid(e, &mut |c| {
             if c.has(Object::id()) {
-                status = kids.try_push((c.try_cloned::<&Created>().map_or(0, |c| c.ms), *c.id()));
+                status = kids.try_push((c.try_cloned::<&Created>().map_or(0, |c| c.ms), c.id().0));
             }
             status.is_ok()
         });
@@ -1517,7 +1509,7 @@ pub fn tree_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> Result<Scratch<'b, 
     }
     let mut out = Scratch::empty(alloc);
     let dev = world.lookup(LOCAL);
-    if dev.is_alive() && *dev.id() != 0 {
+    if dev.is_alive() && dev.id().0 != 0 {
         walk(world, dev, 0, &mut out)?;
     }
     Ok(out)
@@ -1537,21 +1529,21 @@ impl<'a> Walk<'a> {
         let sel = selected(world);
         Walk {
             w: world,
-            sel: sel.map(|s| *s.id()),
-            sel_parent: sel.and_then(|s| s.parent()).map(|p| *p.id()),
-            running: *world.component_id::<Running>(),
+            sel: sel.map(|s| s.id().0),
+            sel_parent: sel.and_then(|s| s.parent()).map(|p| p.id().0),
+            running: world.component_id::<Running>().0,
             since: now_ms.saturating_sub(linger(world)),
         }
     }
     fn running(&self, c: EntityView<'_>) -> bool {
-        c.target(Status::id(), 0).is_some_and(|t| *t.id() == self.running)
+        c.target(Status::id(), 0).is_some_and(|t| t.id().0 == self.running)
     }
     /// Running, or something under it is.
     fn active(&self, c: EntityView<'_>) -> bool {
         self.running(c) || any_live_kid(c, |k| self.active(k))
     }
     fn live(&self, c: EntityView<'_>) -> bool {
-        let id = *c.id();
+        let id = c.id().0;
         self.sel == Some(id)
             || self.sel_parent == Some(id)
             || self.active(c)
@@ -1566,7 +1558,7 @@ impl<'a> Walk<'a> {
         let mut kids = Scratch::empty(out.grant);
         let mut status = Ok(());
         each_live_kid(e, &mut |c| {
-            let id = Some(*c.id());
+            let id = Some(c.id().0);
             let shown = if folded { self.sel == id || self.sel_parent == id } else { all || self.live(c) };
             if shown {
                 let key = match c.try_cloned::<&StageNo>() {
@@ -1574,7 +1566,7 @@ impl<'a> Walk<'a> {
                     None => c.try_cloned::<&Created>().map_or(0, |c| c.ms),
                 };
                 // A sub-agent that is up but idle ([`sleeping`]) goes after the ones at work.
-                status = kids.try_push((u8::from(depth > 0 && sleeping(c, self.running)), key, *c.id()));
+                status = kids.try_push((u8::from(depth > 0 && sleeping(c, self.running)), key, c.id().0));
             }
             status.is_ok()
         });
@@ -1607,7 +1599,7 @@ pub fn rows_in<'b>(world: WorldRef<'_>, now_ms: u64, alloc: Alloc<'b>) -> Result
     let walk = Walk::new(world, now_ms);
     let mut out = Scratch::empty(alloc);
     let dev = world.lookup(LOCAL);
-    if dev.is_alive() && *dev.id() != 0 {
+    if dev.is_alive() && dev.id().0 != 0 {
         walk.walk(dev, 0, &mut out)?;
     }
     Ok(out)
@@ -1615,7 +1607,7 @@ pub fn rows_in<'b>(world: WorldRef<'_>, now_ms: u64, alloc: Alloc<'b>) -> Result
 
 /// A session that is up (running) but not at work (no [`Busy`]): a sub-agent done with its turn, waiting.
 fn sleeping(c: EntityView<'_>, running: u64) -> bool {
-    c.has(Object::id()) && !c.has(Run::id()) && c.target(Status::id(), 0).is_some_and(|t| *t.id() == running) && !c.has(Busy::id())
+    c.has(Object::id()) && !c.has(Run::id()) && c.target(Status::id(), 0).is_some_and(|t| t.id().0 == running) && !c.has(Busy::id())
 }
 
 /// The [`Linger`] the scene set (ms).
@@ -1674,7 +1666,7 @@ pub fn archived_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> Result<Scratch<
     let mut status = Ok(());
     world.query::<&Created>().with(Archived::id()).build().each_entity(|e, c| {
         if status.is_ok() && (e.has(Object::id()) || e.has(Run::id())) {
-            status = by_end.try_push((e.try_cloned::<&Ended>().map_or(c.ms, |t| t.ms), *e.id()));
+            status = by_end.try_push((e.try_cloned::<&Ended>().map_or(c.ms, |t| t.ms), e.id().0));
         }
     });
     status?;
@@ -1692,7 +1684,7 @@ pub fn when(e: EntityView<'_>) -> u64 {
 /// The Archive pane's entity.
 #[must_use]
 pub fn archive_view(world: WorldRef<'_>) -> u64 {
-    *world.lookup(ARCHIVE).id()
+    world.lookup(ARCHIVE).id().0
 }
 
 /// Fold `e` or open it. A device fold hides its entire group, independent of descendant folds; sessions and runs
@@ -1733,7 +1725,7 @@ pub fn hidden_active_at(world: WorldRef<'_>, e: u64, now_ms: u64) -> usize {
     let walk = Walk::new(world, now_ms);
     let mut count = 0;
     each_live_kid(o, &mut |c| {
-        let id = Some(*c.id());
+        let id = Some(c.id().0);
         let at_work = (walk.running(c) && !sleeping(c, walk.running)) || any_live_kid(c, |k| walk.active(k));
         if walk.sel != id && walk.sel_parent != id && at_work {
             count += 1;
@@ -1773,7 +1765,7 @@ pub fn shows(world: WorldRef<'_>, pane: u64) -> Option<EntityView<'_>> {
 pub fn show(world: WorldRef<'_>, pane: u64, obj: Option<u64>) {
     let p = world.entity_from_id(pane);
     match obj {
-        Some(o) if p.target(Shows::id(), 0).map_or(true, |t| *t.id() != o) => {
+        Some(o) if p.target(Shows::id(), 0).map_or(true, |t| t.id().0 != o) => {
             p.add((Shows::id(), o));
         }
         None if p.target(Shows::id(), 0).is_some() => {
@@ -1800,7 +1792,7 @@ pub fn select(world: WorldRef<'_>, obj: Option<u64>) {
 #[must_use]
 pub fn kind_name(e: EntityView<'_>) -> &'static str {
     let w = e.world();
-    let k = e.target(Kind::id(), 0).map_or(0, |t| *t.id());
-    [(*w.component_id::<Claude>(), "claude"), (*w.component_id::<Codex>(), "codex"), (*w.component_id::<CursorAgent>(), "cursor"), (*w.component_id::<Shell>(), "shell"), (*w.component_id::<Stage>(), "stage")].into_iter().find(|(id, _)| *id == k).map_or("proc", |(_, n)| n)
+    let k = e.target(Kind::id(), 0).map_or(0, |t| t.id().0);
+    [(w.component_id::<Claude>().0, "claude"), (w.component_id::<Codex>().0, "codex"), (w.component_id::<CursorAgent>().0, "cursor"), (w.component_id::<Shell>().0, "shell"), (w.component_id::<Stage>().0, "stage")].into_iter().find(|(id, _)| *id == k).map_or("proc", |(_, n)| n)
 }
 

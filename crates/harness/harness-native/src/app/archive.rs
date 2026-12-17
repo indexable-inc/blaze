@@ -188,7 +188,7 @@ impl App {
     /// Where the focused pane's back affordance goes, if anywhere.
     pub(super) fn back_target(&self) -> Option<u64> {
         let p = self.focused_pane()?;
-        self.world.entity_from_id(p).target(Back::id(), 0).filter(|t| t.is_alive()).map(|t| *t.id())
+        self.world.entity_from_id(p).target(Back::id(), 0).filter(|t| t.is_alive()).map(|t| t.id().0)
     }
 
     /// Go back (cmd+[, the title bar's chevron): whether there was somewhere to go.
@@ -261,6 +261,7 @@ impl App {
                 return (Vec::new(), Some("Could not load the archive"));
             }
         };
+        let items = items.as_slice();
         let set: HashSet<u64> = items.iter().copied().collect();
         let is_session = |e: u64| w.entity_from_id(e).has(model::Object::id());
         let nested = q.is_empty() && chip <= 1;
@@ -268,7 +269,7 @@ impl App {
             w.entity_from_id(e)
                 .parent()
                 .filter(|p| p.has(model::Object::id()))
-                .map(|p| *p.id())
+                .map(|p| p.id().0)
                 .filter(|p| set.contains(p))
         };
         let chip_ok = |e: u64| match chip {
@@ -506,7 +507,7 @@ impl App {
                 (Some(_), 0) => o
                     .parent()
                     .filter(|p| p.has(model::Object::id()))
-                    .map(|p| format!("in {}", self.name_of(*p.id())))
+                    .map(|p| format!("in {}", self.name_of(p.id().0)))
                     .unwrap_or_default(),
                 (None, _) if kids > 0 => format!("{kids} run{}", if kids == 1 { "" } else { "s" }),
                 (Some(_), _) | (None, _) => String::new(),
@@ -555,7 +556,7 @@ impl App {
     /// many of them show.
     pub(super) fn archive_subtitle(&self) -> String {
         let n = match model::archived_in(self.world.world_ref(), self.alloc) {
-            Ok(items) => items.len(),
+            Ok(items) => items.as_slice().len(),
             Err(cause) => return format!("Cannot count archived objects: {cause}"),
         };
         let all = format!("{n} archived");

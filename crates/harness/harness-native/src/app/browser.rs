@@ -294,7 +294,7 @@ impl Browser {
     /// Send `m` to the host; a refused send breaks the link, naming what was sent and why.
     fn up(&mut self, m: &AppUp) {
         let Conn::Linked { host, handshake: Handshake::Accepted, .. } = &self.conn else { return };
-        if let Err(e) = host.send(&proto::encode(m, self.shared), &[], self.alloc) {
+        if let Err(e) = host.send(proto::encode(m, self.shared).as_slice(), &[], self.alloc) {
             self.fail(format!("the harness browser's link broke sending {}: {e}", what(m)));
         }
     }
@@ -393,7 +393,7 @@ impl Browser {
         self.watched.clear();
         self.sized.clear();
         self.ui_reset();
-        host.send(&proto::encode(&AppUp::Hello { schema: harness_proto::SCHEMA }, a), &[&mine], alloc)
+        host.send(proto::encode(&AppUp::Hello { schema: harness_proto::SCHEMA }, a).as_slice(), &[&mine], alloc)
             .map_err(|e| format!("sending hello to {service}: {e}"))?;
         self.conn = Conn::Linked { _source: source, host: Rc::new(host), inbox, handshake: Handshake::AwaitingHello };
         Ok(())
@@ -828,7 +828,7 @@ impl App {
     /// ui.Browser node's picture key, pointer shape and plate (and a card's title, address and hairline).
     pub(super) fn browser_frame_start(&mut self, dt: f32) {
         let mut nodes: Vec<(u64, BrowserView)> = Vec::new(); // alloc: this frame's browser nodes
-        self.world.new_query::<&BrowserView>().each_entity(|e, bv| nodes.push((*e.id(), bv.clone())));
+        self.world.new_query::<&BrowserView>().each_entity(|e, bv| nodes.push((e.id().0, bv.clone())));
         if core::mem::take(&mut self.browser.lost) {
             // The host that held the pane's page is gone, and another's views are numbered from one again.
             let s = self.web();
@@ -901,7 +901,7 @@ impl App {
             if inbox.borrow().broke.is_some() {
                 return;
             }
-            if let Err(e) = h.send(&proto::encode(&AppUp::Latched { view, generation, slot }, a), &[], alloc) {
+            if let Err(e) = h.send(proto::encode(&AppUp::Latched { view, generation, slot }, a).as_slice(), &[], alloc) {
                 inbox.borrow_mut().broke = Some(format!("the harness browser's link broke sending latched for view {view}: {e}"));
                 wake();
             }
@@ -1212,7 +1212,7 @@ impl App {
         let v = View::of(e);
         // The pane's page and a UI view's node draw the page at their own box (the page is resized to it, and takes
         // the pointer); a card shows a page at the page's size, scaled to it.
-        let own = Some(*e.id()) == self.web_page() || view.is_some_and(|v| self.browser.is_ui(v));
+        let own = Some(e.id().0) == self.web_page() || view.is_some_and(|v| self.browser.is_ui(v));
         if let Some(pic) = v.part("pic") {
             set_if(pic.entity(), Surface { key: view.map_or(0, mb::key), cover: i32::from(!own) });
             let shape = view.and_then(|v| self.browser.cursors.get(&v).copied()).unwrap_or(Pointer::Arrow);
@@ -1310,7 +1310,7 @@ impl App {
         let hovered: Vec<u64> = w
             .entity_named(APP)
             .target(Hovered::id(), 0)
-            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(4).map(|n| *n.id()).collect())
+            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(4).map(|n| n.id().0).collect())
             .unwrap_or_default();
         view::for_each_of(holder, floats, |f, view, _| {
             if view == 0 {
@@ -1377,7 +1377,7 @@ impl App {
         let mut shown: BTreeSet<u64> = BTreeSet::new();
         let mut boxes: Vec<(u64, Laid)> = Vec::new(); // alloc: this frame's sized views, the pane's and the UI views'
         let mut nodes = Vec::new();
-        w.new_query::<&BrowserView>().each_entity(|e, _| nodes.push(*e.id()));
+        w.new_query::<&BrowserView>().each_entity(|e, _| nodes.push(e.id().0));
         for n in nodes {
             let e = w.entity_from_id(n);
             let Some(view) = self.node_view(e).filter(|v| *v != 0) else { continue };
@@ -1422,7 +1422,7 @@ impl App {
         let w = self.world.world_ref();
         let hit = w.entity_named(APP).target(Hovered::id(), 0)?;
         let node = core::iter::successors(Some(hit), |n| n.parent()).take(4).find(|n| n.has(BrowserView::id()))?;
-        let id = *node.id();
+        let id = node.id().0;
         let live = Some(id) == self.web_page()
             || node.has(BrowserFocus::id())
             || self.node_view(node).is_some_and(|v| self.browser.popup == Some(v) || self.browser.is_ui(v));
@@ -1492,7 +1492,7 @@ impl App {
             let Some(target) = pane.part(part).map(|p| p.id()) else { return false };
             w.entity_named(APP)
                 .target(Hovered::id(), 0)
-                .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(12).any(|n| *n.id() == target))
+                .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(12).any(|n| n.id().0 == target))
         };
         let (on_menu, on_bar) = (on("menu"), on("bar"));
         if !on_menu && !on_bar {

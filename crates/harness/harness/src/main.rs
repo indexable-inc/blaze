@@ -130,7 +130,7 @@ async fn main() -> Result<()> {
         Some("ls") => {
             let all = args.get(1).is_some_and(|a| a == "--all" || a == "-a");
             let sessions = client::Ctl::connect(a).await?.list(all, false).await?;
-            for (_, line, _) in client::tree_lines(&sessions) {
+            for (_, line, _) in client::tree_lines(sessions.as_slice()) {
                 println!("{line}");
             }
             Ok(())

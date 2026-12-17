@@ -271,8 +271,8 @@ mod tests {
     }
 
     #[test]
-    fn nerd_default_and_stretch() {
-        let c = nerd(0xEA61).unwrap();
+    fn nerd_default_and_stretch() -> Result<(), &'static str> {
+        let c = nerd(0xEA61).ok_or("missing constraint for 0xEA61")?;
         assert_eq!(
             (c.size, c.height, c.align_x, c.align_y),
             (Size::FitCover1, Height::Icon, Align::Center1, Align::Center1)
@@ -283,11 +283,12 @@ mod tests {
             Rect { w: 7.2125, h: 10.4125, x: 0.8125, y: 5.950695224719102 },
         );
         close(c.constrain(g, &M, 2), Rect { w: g.w, h: g.h, x: 1.015625, y: 4.7483690308988775 });
-        let s = nerd(0xE0C0).unwrap();
+        let s = nerd(0xE0C0).ok_or("missing constraint for 0xE0C0")?;
         let g = Rect { w: 16.796875, h: 16.46875, x: -0.796875, y: 1.7109375 };
         close(s.constrain(g, &M, 1), Rect { w: 10.0, h: 22.0, x: 0.0, y: 0.0 });
         close(s.constrain(g, &M, 2), Rect { w: 20.0, h: 22.0, x: 0.0, y: 0.0 });
         assert!(nerd(u32::from('A')).is_none());
+        Ok(())
     }
 
     #[test]

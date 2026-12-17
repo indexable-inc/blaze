@@ -18,9 +18,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod group;
 
 use core::alloc::{Allocator, AllocatorClone};
@@ -421,7 +418,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                 }
                 bytes = rest;
             }
-            let Some(prefix) = self.buf.get(..frame::HEAD) else { break };
+            let Some(prefix) = self.buf.as_slice().get(..frame::HEAD) else { break };
             let Ok(header) = <&[u8; frame::HEAD]>::try_from(prefix) else { break };
             let (t, len) = match frame::check(header) {
                 Ok(head) => head,
@@ -444,7 +441,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                 break;
             }
             if t == frame::T_EVENT {
-                let Some(payload) = self.buf.get(frame::HEAD..) else { break };
+                let Some(payload) = self.buf.as_slice().get(frame::HEAD..) else { break };
                 match cbor::decode::<Event<A>, A>(payload, self.allocator()) {
                     Ok(e) => self.apply(&e),
                     Err(e) => {
@@ -677,6 +674,7 @@ pub fn main_arg<B: Allocator>(input: &Value<B>) -> impl core::fmt::Display + '_ 
 mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
+    use bstd::test::expect_ok;
 
     fn s(text: &str) -> String<TestHeap> {
         String::from_str_in(text, TestHeap)
@@ -684,8 +682,8 @@ mod tests {
 
     /// One event from its JSON line (the NDJSON shape the reducer read before schema 1, which `from_json` reads).
     fn event(line: &str) -> Event<TestHeap> {
-        let v = blaze_json::read_in(line.as_bytes(), blaze_json::Limits::SHIPPED, TestHeap).unwrap();
-        Event::from_json(&v, TestHeap).unwrap()
+        let v = expect_ok(blaze_json::read_in(line.as_bytes(), blaze_json::Limits::SHIPPED, TestHeap));
+        expect_ok(Event::from_json(&v, TestHeap).ok_or("invalid event fixture"))
     }
 
     /// A title is the first line with words, its spaces folded, cut between words with an ellipsis and never mid-word
@@ -708,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn partials_grow_and_the_final_replaces_them() {
+    fn partials_grow_and_the_final_replaces_them() -> Result<(), &'static str> {
         let lines = [
             r#"{"ev":"user","text":"hi"}"#,
             r#"{"ev":"busy","busy":true}"#,
@@ -725,44 +723,46 @@ mod tests {
         ];
         let mut all = frame::Bytes::new_in(TestHeap);
         for l in lines {
-            all.extend_from_slice(&event(l).frame(TestHeap).unwrap());
+            all.extend_from_slice(expect_ok(event(l).frame(TestHeap)).as_slice());
         }
         // Fed in two pieces cut mid-frame.
         let mut t = Transcript::new_in(TestHeap);
-        let (a, b) = all.split_at(57);
+        let (a, b) = all.as_slice().split_at_checked(57).ok_or("fixture shorter than the split")?;
         assert!(t.feed(a).is_clean());
         assert!(t.feed(b).is_clean());
         assert_eq!(t.items.len(), 4);
-        assert!(t.items[1] == Item::Text { block: s("m:0"), text: s("Hello!"), done: true });
-        assert!(matches!(&t.items[2], Item::Tool { result: Some(r), done: true, .. } if r.text == "2"));
+        assert!(t.items.get(1) == Some(&Item::Text { block: s("m:0"), text: s("Hello!"), done: true }));
+        assert!(matches!(t.items.get(2), Some(Item::Tool { result: Some(r), done: true, .. }) if r.text == "2"));
         assert!(!t.busy);
-        assert_eq!(t.details["t1"].effects[0].done, "Read a");
+        assert_eq!(t.details.get("t1").and_then(|d| d.effects.first()).map(|e| e.done.as_str()), Some("Read a"));
         use blaze_text::PutDisplay;
         let input = blaze_data::value!(in TestHeap; {"code": "1 +\n 1"});
         assert_eq!(text_in(TestHeap, |out| out.put_display(&main_arg(&input))), "1 + 1");
+        Ok(())
     }
 
     #[test]
     fn attach_discards_partial_buffer_on_allocation_failure() {
-        let bytes = frame::frame(frame::T_DATA, &[1; 1024], TestHeap).unwrap();
+        let bytes = expect_ok(frame::frame(frame::T_DATA, &[1; 1024], TestHeap));
         for fail_at in [0, 1] {
             let failing = blaze_own::testing::FailAt::at(TestHeap, fail_at);
             let mut transcript = Transcript::new_in(&failing);
-            let fed = transcript.feed(&bytes);
+            let fed = transcript.feed(bytes.as_slice());
             assert!(matches!(fed.dropped, Some(FrameError::Allocation(AllocFailure::Refused { .. }))));
             assert!(transcript.buf.is_empty());
-            assert!(transcript.feed(&bytes).is_clean());
+            assert!(transcript.feed(bytes.as_slice()).is_clean());
         }
     }
 
     #[test]
     fn attach_handles_split_headers_and_empty_frames() {
-        let mut bytes = frame::frame(frame::T_DATA, &[], TestHeap).unwrap();
-        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap).unwrap());
+        let mut bytes = expect_ok(frame::frame(frame::T_DATA, &[], TestHeap));
+        bytes.extend_from_slice(expect_ok(event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap)).as_slice());
         for cut in 0..=bytes.len() {
             let mut t = Transcript::new_in(TestHeap);
-            assert!(t.feed(&bytes[..cut]).is_clean());
-            assert!(t.feed(&bytes[cut..]).is_clean());
+            let (prefix, rest) = bytes.as_slice().split_at(cut);
+            assert!(t.feed(prefix).is_clean());
+            assert!(t.feed(rest).is_clean());
             assert_eq!(t.items.len(), 1);
             assert!(t.buf.is_empty());
         }
@@ -772,10 +772,10 @@ mod tests {
     /// protocol drops the rest.
     #[test]
     fn a_bad_frame_is_reported_not_printed() {
-        let mut bytes = frame::frame(frame::T_EVENT, &[0xff], TestHeap).unwrap();
-        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap).unwrap());
+        let mut bytes = expect_ok(frame::frame(frame::T_EVENT, &[0xff], TestHeap));
+        bytes.extend_from_slice(expect_ok(event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap)).as_slice());
         let mut t = Transcript::new_in(TestHeap);
-        let fed = t.feed(&bytes);
+        let fed = t.feed(bytes.as_slice());
         assert!(fed.skipped.len() == 1 && fed.dropped.is_none());
         assert_eq!(t.items.len(), 1, "the event after the bad frame stands");
         let fed = t.feed(&[1, 0, 0, 0, 0]);

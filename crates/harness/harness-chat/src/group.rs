@@ -355,7 +355,7 @@ impl<A: Allocator> Call<A> {
     /// A shell call: a command (Claude's Bash, Codex's shell) or a cell that ran one.
     #[must_use]
     pub fn shell(&self) -> bool {
-        self.acts.contains(&Act::Shell) || self.fails.contains(&Act::Shell)
+        self.acts.as_slice().contains(&Act::Shell) || self.fails.as_slice().contains(&Act::Shell)
     }
 
     /// Its names as [`told_named`] takes them.
@@ -400,7 +400,7 @@ pub fn call<A: Allocator + Copy, B: Allocator + Copy>(t: &Transcript<A>, i: usiz
             if d.status == "error" {
                 // A cell that threw: its own error, said once (a step's failure it rethrew is said already).
                 let msg = plain(d.value.get("message").and_then(Value::as_str).unwrap_or(""), alloc);
-                if !msg.is_empty() && !why.contains(&msg) {
+                if !msg.is_empty() && !why.as_slice().contains(&msg) {
                     why.push(msg);
                 }
                 if fails.is_empty() {
@@ -524,7 +524,7 @@ impl<A: Allocator> Run<A> {
     pub fn why<B: Allocator>(&self, alloc: B) -> OwnedVec<&str, B> {
         let mut out = OwnedVec::new_in(alloc);
         for w in self.calls.iter().flat_map(|(_, c)| c.why.iter()) {
-            if !out.contains(&w.as_str()) {
+            if !out.as_slice().contains(&w.as_str()) {
                 out.push(w.as_str());
             }
         }
@@ -614,7 +614,7 @@ mod tests {
     fn transcript(groups: &[&[Value<TestHeap>]]) -> Transcript<TestHeap> {
         let mut t = Transcript::new_in(H);
         for l in groups.iter().copied().flatten() {
-            t.apply(&Event::from_json(l, H).unwrap());
+            t.apply(&bstd::test::expect_ok(Event::from_json(l, H).ok_or("invalid event fixture")));
         }
         t
     }
@@ -633,7 +633,7 @@ mod tests {
     /// Calls with only reasoning between them are one run, summed up in words by kind in the order each came, what
     /// failed said as what could not be done; prose ends a run; a lone call is no run.
     #[test]
-    fn runs_group_and_say_what_failed() {
+    fn runs_group_and_say_what_failed() -> Result<(), &'static str> {
         let t = transcript(&[
             &[value!(in H; {"ev": "user", "text": "go"})],
             &tool("a", "Read", value!(in H; {"file_path": "x"}), "x", false),
@@ -649,7 +649,7 @@ mod tests {
         ]);
         let g = Grouped::of(&t, H);
         let mut rs = runs(&g);
-        let (r0, r1) = (rs.next().unwrap(), rs.next().unwrap());
+        let (r0, r1) = (rs.next().ok_or("missing first run")?, rs.next().ok_or("missing second run")?);
         assert!(rs.next().is_none(), "two runs");
         assert_eq!(r0.summary(H), "Read x and y, couldn't run 1 shell command", "what it was done to, by name");
         assert!(r0.why(H) == ["boom"]);
@@ -658,13 +658,14 @@ mod tests {
         assert_eq!(r0.key(H), "run:a");
         assert_eq!(r1.summary(H), "Edited a and b, ran ls");
         // The lone Grep between two prose blocks is an item of its own.
-        assert!(g.pieces.contains(&Piece::Item(6)));
+        assert!(g.pieces.as_slice().contains(&Piece::Item(6)));
+        Ok(())
     }
 
     /// A harness REPL cell counts its steps by how each went; one that draws a view stands alone, between runs, and
     /// never folds into one; a wait is said only when it is all that was done.
     #[test]
-    fn cells_count_steps_by_outcome_and_views_stand_alone() {
+    fn cells_count_steps_by_outcome_and_views_stand_alone() -> Result<(), &'static str> {
         let cell = |id: &str, effects: Value<TestHeap>, ui: Value<TestHeap>| {
             let [made, returned] = tool(id, "ts", value!(in H; {"code": "x"}), "", false);
             let detail = value!(in H; {"ev": "tool_detail", "block": id, "status": "done", "ms": 3, "code": "x",
@@ -694,14 +695,15 @@ mod tests {
         ]);
         let g = Grouped::of(&t, H);
         let mut rs = runs(&g);
-        let (r0, r1) = (rs.next().unwrap(), rs.next().unwrap());
+        let (r0, r1) = (rs.next().ok_or("missing first run")?, rs.next().ok_or("missing second run")?);
         assert!(rs.next().is_none(), "two runs");
         assert_eq!(r0.summary(H), "Ran 2 shell commands, couldn't run 1 shell command");
         assert!(r0.why(H) == ["Exited with code 1"]);
-        assert!(g.pieces.contains(&Piece::Item(3)), "the view stands alone");
+        assert!(g.pieces.as_slice().contains(&Piece::Item(3)), "the view stands alone");
         assert_eq!(r1.summary(H), "Searched once, ran 1 cell, couldn't fetch 1 page");
         assert!(r1.why(H) == ["No browser is connected"]);
         assert_eq!(told([Act::Wait], [], H), "Waited for 1 cell");
+        Ok(())
     }
 
     /// The REPL's typed calls count as what they did: reads, searches, listings and builds, never shell commands; what

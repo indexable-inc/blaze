@@ -2357,17 +2357,21 @@ mod math_tests {
     /// A bundled KaTeX font loads once and has its letters (and not what it lacks); an outline rasterises into the atlas
     /// solid inside, standing on its origin, and is remembered.
     #[test]
-    fn a_math_font_loads_and_an_outline_rasterises_with_coverage() {
+    fn a_math_font_loads_and_an_outline_rasterises_with_coverage() -> Result<(), &'static str> {
         let mut f = Fonts::default();
-        let id = f.math_font(Katex::MainRegular).expect("the bundled font loads");
+        let id = f.math_font(Katex::MainRegular).ok_or("missing bundled font")?;
         assert!(f.math_glyph(id, 'x').is_some() && f.math_glyph(id, '\u{4e2d}').is_none(), "it has x and has no Han");
         assert_eq!(f.math_font(Katex::MainRegular), Some(id), "loaded once");
         let mut cache = GlyphCache::new(256);
         let square = [PathSeg::Move([0.0, -1.0]), PathSeg::Line([1.0, -1.0]), PathSeg::Line([1.0, 0.0]), PathSeg::Line([0.0, 0.0]), PathSeg::Close];
         let mut got = (0, 0, 0u8);
-        let e = cache.outline(7, &square, true, 0.0, 10.0, 0, &mut |_, _, w, h, b| got = (w, h, b.iter().copied().max().unwrap_or(0))).unwrap();
+        let e = cache.outline(7, &square, true, 0.0, 10.0, 0, &mut |_, _, w, h, b| got = (w, h, b.iter().copied().max().unwrap_or(0)))
+            .ok_or("missing outline")?;
         assert!(e.w >= 10 && e.h >= 10 && e.top >= 10, "a ten-pixel square standing on its origin: {e:?}");
         assert_eq!(got.2, 255, "solid inside");
-        assert!(cache.outline(7, &square, true, 0.0, 10.0, 0, &mut |_, _, _, _, _| panic!("remembered")).is_some());
+        let mut uploaded_again = false;
+        assert!(cache.outline(7, &square, true, 0.0, 10.0, 0, &mut |_, _, _, _, _| uploaded_again = true).is_some());
+        assert!(!uploaded_again, "remembered outline should not upload again");
+        Ok(())
     }
 }

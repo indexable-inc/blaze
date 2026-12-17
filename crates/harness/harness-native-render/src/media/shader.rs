@@ -331,7 +331,8 @@ impl Shaders {
         let built: Built = Arc::default();
         let (out, dev) = (built.clone(), self.dev.clone());
         let handler = RcBlock::new(move |lib: *mut ProtocolObject<dyn MTLLibrary>, err: *mut NSError| {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A missing result after a panic is reported by the normal build timeout.
+            crate::gpu::metal_callback(|| {
                 // SAFETY: Metal passes a live library or null, and a live error or null, for the handler's duration; retaining
                 // keeps them.
                 let (lib, err) = unsafe { (Retained::retain(lib), Retained::retain(err)) };
@@ -343,12 +344,7 @@ impl Shaders {
                     )),
                 };
                 *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(made);
-            }));
-            if let Err(payload) = result {
-                // A user panic payload can itself panic on drop. The normal build timeout
-                // reports a missing result without further fallible work in this block.
-                core::mem::forget(payload);
-            }
+            });
         });
         let opts = MTLCompileOptions::new();
         // SAFETY: Metal copies this block before returning. It captures an owned thread-safe

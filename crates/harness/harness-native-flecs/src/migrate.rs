@@ -952,24 +952,26 @@ mod tests {
 
     /// A component value as a scene writes it today (`{"spacing": 2.5, "old": 1}` under a type renamed to `gap`).
     #[test]
-    fn json_in_the_scene_shape_is_renamed_dropped_and_defaulted() {
+    fn json_in_the_scene_shape_is_renamed_dropped_and_defaulted() -> Result<(), Box<dyn core::error::Error>> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut v = blaze_json::read_in(br#"{"spacing":2.5,"old":1}"#, blaze_json::Limits::SHIPPED, alloc).unwrap();
-        let report = convert_json(&FLEX, &[("gap", "spacing")], &mut v, alloc).unwrap();
-        assert!(report.renamed.len() == 1 && report.renamed[0].0 == "spacing" && report.renamed[0].1 == "gap");
-        assert!(report.dropped.len() == 1 && report.dropped[0] == "old");
-        assert!(report.defaulted.len() == 1 && report.defaulted[0] == "grow");
+        let mut v = blaze_json::read_in(br#"{"spacing":2.5,"old":1}"#, blaze_json::Limits::SHIPPED, alloc)?;
+        let report = convert_json(&FLEX, &[("gap", "spacing")], &mut v, alloc)?;
+        assert!(matches!(report.renamed.as_slice(), [(old, new)] if old.as_str() == "spacing" && new.as_str() == "gap"));
+        assert!(matches!(report.dropped.as_slice(), [name] if name.as_str() == "old"));
+        assert!(matches!(report.defaulted.as_slice(), [name] if name.as_str() == "grow"));
         assert_eq!(v.get("gap").and_then(Value::as_f64), Some(2.5));
         let line = text_in(alloc, |o| o.show(&report));
         assert_eq!(line.as_str(), "renamed spacing -> gap; new, defaulted: grow; dropped: old");
+        Ok(())
     }
 
     #[test]
-    fn json_of_the_wrong_kind_names_the_field() {
+    fn json_of_the_wrong_kind_names_the_field() -> Result<(), blaze_json::Error> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut v = blaze_json::read_in(br#"{"gap":"wide"}"#, blaze_json::Limits::SHIPPED, alloc).unwrap();
-        let Err(p) = convert_json(&FLEX, &[], &mut v, alloc) else { panic!("a text in a number field converted") };
-        assert_eq!(text_in(alloc, |o| o.show(&p)).as_str(), "gap: expected f32, found text");
+        let mut v = blaze_json::read_in(br#"{"gap":"wide"}"#, blaze_json::Limits::SHIPPED, alloc)?;
+        let issue = convert_json(&FLEX, &[], &mut v, alloc).err().map(|p| text_in(alloc, |o| o.show(&p)));
+        assert_eq!(issue.as_ref().map(|s| s.as_str()), Some("gap: expected f32, found text"));
+        Ok(())
     }
 
     #[test]
@@ -988,14 +990,15 @@ mod tests {
     }
 
     #[test]
-    fn bytes_widen_a_field_and_drop_another() {
+    fn bytes_widen_a_field_and_drop_another() -> Result<(), Problem<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut old = [0u8; 8];
         old[..4].copy_from_slice(&1.5f32.to_ne_bytes());
-        let (bytes, report) = convert(&FLEX, &FLEX2, &[], &[], &[0; 8], &old, alloc).unwrap();
+        let (bytes, report) = convert(&FLEX, &FLEX2, &[], &[], &[0; 8], &old, alloc)?;
         let bytes = LinearGuard::new(bytes, |v| v.drop_with(alloc));
-        assert_eq!(f64::from_ne_bytes(bytes[..8].try_into().unwrap()), 1.5);
-        assert!(report.widened.len() == 1 && report.widened[0] == "gap: f32 -> f64");
-        assert!(report.dropped.len() == 1 && report.dropped[0] == "grow");
+        assert_eq!(bytes.as_slice(), &1.5f64.to_ne_bytes());
+        assert!(matches!(report.widened.as_slice(), [name] if name.as_str() == "gap: f32 -> f64"));
+        assert!(matches!(report.dropped.as_slice(), [name] if name.as_str() == "grow"));
+        Ok(())
     }
 }

@@ -832,26 +832,27 @@ mod tests {
 
     /// The windows of the one `plan` event a line came to, field by field (SharedAlloc has no `PartialEq`, so the events
     /// do not compare).
-    fn windows(out: &[Body]) -> Vec<(String, f64, Option<u64>, bool, bool)> {
-        let [Body::Plan { windows }] = out else { panic!("not one plan event: {}", out.len()) };
-        windows.iter().map(|w| (w.name.as_str().to_owned(), w.used, w.resets_at, w.warn, w.limited)).collect()
+    fn windows(out: &[Body]) -> Result<Vec<(String, f64, Option<u64>, bool, bool)>, String> {
+        let [Body::Plan { windows }] = out else { return Err(format!("not one plan event: {}", out.len())) };
+        Ok(windows.iter().map(|w| (w.name.as_str().to_owned(), w.used, w.resets_at, w.warn, w.limited)).collect())
     }
 
     /// `account/rateLimits/updated` (asked for: not opted out) is the `plan` event: the five-hour window then the weekly
     /// one, `usedPercent` as a share, the weekly one warned past [`PlanWindow::WARN`]; the core protocol's snake_case and
     /// a window with nothing used read too, and a snapshot that says no use is none.
     #[test]
-    fn rate_limits_are_the_plan() {
+    fn rate_limits_are_the_plan() -> Result<(), String> {
         assert!(!OPT_OUT.contains(&"account/rateLimits/updated"));
         let line = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1794253800},"secondary":{"usedPercent":81.5,"windowDurationMins":10080,"resetsAt":1794470400},"credits":{"hasCredits":false,"unlimited":false,"balance":null},"planType":"plus","someFutureField":1}}}"#;
         assert_eq!(
-            windows(&Codex::new("/tmp", h()).events(line, h())),
+            windows(&Codex::new("/tmp", h()).events(line, h()))?,
             [("5h".to_owned(), 0.42, Some(1_794_253_800), false, false), ("week".to_owned(), 0.815, Some(1_794_470_400), true, false)]
         );
         let snake = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"used_percent":100.0,"window_minutes":1440,"resets_at":null},"secondary":null}}}"#;
-        assert_eq!(windows(&Codex::new("/tmp", h()).events(snake, h())), [("day".to_owned(), 1.0, None, true, true)]);
+        assert_eq!(windows(&Codex::new("/tmp", h()).events(snake, h()))?, [("day".to_owned(), 1.0, None, true, true)]);
         let none = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":null,"secondary":null,"planType":"free"}}}"#;
         assert!(Codex::new("/tmp", h()).events(none, h()).is_empty());
         assert_eq!((span_name(300), span_name(10_080), span_name(4_320), span_name(90)), ("5h".into(), "week".into(), "3d".into(), "90m".into()));
+        Ok(())
     }
 }

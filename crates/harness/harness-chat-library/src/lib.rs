@@ -47,16 +47,12 @@ impl<T> Drop for Scratch<'_, T> {
     }
 }
 
-impl<T> core::ops::Deref for Scratch<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
+impl<T> Scratch<'_, T> {
+    fn as_slice(&self) -> &[T] {
         self.values.as_slice()
     }
-}
 
-impl<T> core::ops::DerefMut for Scratch<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
+    fn as_mut_slice(&mut self) -> &mut [T] {
         self.values.as_mut_slice()
     }
 }

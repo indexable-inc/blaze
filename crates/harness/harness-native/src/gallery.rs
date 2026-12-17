@@ -33,7 +33,7 @@ pub fn load_genui(app: &App, strip: f32) -> Result<u64, String> {
     root.entity().set(SafeAreaInset { l: 0.0, r: 0.0, t: strip, b: 0.0 });
     let root_id = root.id();
     w.system_named::<&Node>("GalleryOnly").without(Offscreen::id()).each_entity(move |e, _| {
-        if *e.id() != root_id && !e.parent().is_some_and(|p| p.has(Node::id())) {
+        if e.id().0 != root_id && !e.parent().is_some_and(|p| p.has(Node::id())) {
             e.add(Offscreen::id());
         }
     });
@@ -103,10 +103,10 @@ pub fn load(app: &App, strip: f32, prims: bool) -> Result<(), String> {
     let root = w.try_lookup(root).ok_or_else(|| format!("the gallery scene has no {root}"))?;
     root.set(SafeAreaInset { l: 0.0, r: 0.0, t: strip, b: 0.0 });
     root.set(GalleryStep::default());
-    let root_id = *root.id();
+    let root_id = root.id().0;
     // Only the gallery draws: every other root (the window, the title bar, a palette) is out of the frame.
     w.system_named::<&Node>("GalleryOnly").without(Offscreen::id()).each_entity(move |e, _| {
-        if *e.id() != root_id && !e.parent().is_some_and(|p| p.has(Node::id())) {
+        if e.id().0 != root_id && !e.parent().is_some_and(|p| p.has(Node::id())) {
             e.add(Offscreen::id());
         }
     });

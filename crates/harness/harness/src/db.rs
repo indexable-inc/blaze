@@ -555,25 +555,26 @@ mod tests {
     /// A session's label (a rename) round-trips through its index row: set, read back as the row a restart restores the
     /// session from, kept when a resume writes the row again with the meta it read, and gone when taken away.
     #[test]
-    fn a_label_round_trips_through_the_index() {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(SCHEMA).unwrap();
+    fn a_label_round_trips_through_the_index() -> Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(SCHEMA)?;
         let a = blaze_own::testing::heap().shared();
-        let row = |c: &Connection| c.query_row(&format!("{SESSION_COLS} and id = ?1"), ["s7"], |r| session_row(r, a)).unwrap();
+        let row = |c: &Connection| c.query_row(&format!("{SESSION_COLS} and id = ?1"), ["s7"], |r| session_row(r, a));
         let start = |c: &Connection, meta: Value| {
-            put_obj(c, &Obj { id: "s7", kind: "claude", status: Some("running"), meta, ..Default::default() }, a).unwrap();
+            put_obj(c, &Obj { id: "s7", kind: "claude", status: Some("running"), meta, ..Default::default() }, a)
         };
-        start(&c, value!(in a; {"mode": "chat", "title": "count the files"}));
-        assert_eq!(row(&c).label, None, "a session nobody renamed has no label");
-        set_meta_in(&c, "s7", "label", &value!(in a; "tidy the build"), a).unwrap();
-        let back = row(&c);
+        start(&c, value!(in a; {"mode": "chat", "title": "count the files"}))?;
+        assert_eq!(row(&c)?.label, None, "a session nobody renamed has no label");
+        set_meta_in(&c, "s7", "label", &value!(in a; "tidy the build"), a)?;
+        let back = row(&c)?;
         assert_eq!(back.label.as_deref(), Some("tidy the build"));
         assert_eq!(back.title, "count the files", "the automatic title stays beside it");
         // A resume starts the row again with the meta it read (daemon.rs `resume`).
-        let meta: String = c.query_row("select meta from objects where id = 's7'", [], |r| r.get(0)).unwrap();
-        start(&c, json::read(&meta, a).unwrap());
-        assert_eq!(row(&c).label.as_deref(), Some("tidy the build"), "a resume keeps the label");
-        set_meta_in(&c, "s7", "label", &Value::Null, a).unwrap();
-        assert_eq!(row(&c).label, None, "taken away, the session has its automatic name again");
+        let meta: String = c.query_row("select meta from objects where id = 's7'", [], |r| r.get(0))?;
+        start(&c, json::read(&meta, a)?)?;
+        assert_eq!(row(&c)?.label.as_deref(), Some("tidy the build"), "a resume keeps the label");
+        set_meta_in(&c, "s7", "label", &Value::Null, a)?;
+        assert_eq!(row(&c)?.label, None, "taken away, the session has its automatic name again");
+        Ok(())
     }
 }

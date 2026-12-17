@@ -10,13 +10,6 @@ use core::cell::RefCell;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Entity(pub u64);
 
-impl core::ops::Deref for Entity {
-    type Target = u64;
-    fn deref(&self) -> &u64 {
-        &self.0
-    }
-}
-
 impl From<u64> for Entity {
     fn from(id: u64) -> Self {
         Self(id)

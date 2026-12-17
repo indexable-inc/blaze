@@ -159,7 +159,7 @@ impl<'a> Drawings<'a> {
         } else {
             own
         };
-        self.arts.get(index).ok_or("missing drawing for known name")?.as_ref().map(Some).map_err(String::as_str)
+        self.arts.as_slice().get(index).ok_or("missing drawing for known name")?.as_ref().map(Some).map_err(String::as_str)
     }
 }
 
@@ -183,20 +183,20 @@ impl Art<'_> {
         let tol = 0.25 / sc.max(0.1);
         let mut budget = MAX_POINTS;
         for layer in self.layers.iter() {
-            let (rings, cut) = crate::vector::flatten(&layer.segs, to, tol, budget, scratch);
+            let (rings, cut) = crate::vector::flatten(layer.segs.as_slice(), to, tol, budget, scratch);
             if cut {
                 return Err(format!("a drawing flattens to more than {MAX_POINTS} points"));
             }
             budget -= rings.iter().map(|r| r.pts.len()).sum::<usize>();
             if let Some(inst) = layer.fill.and_then(|ink| {
-                PathInst::fill(&rings, layer.even_odd, (ink, ink), alpha, &mut d.edges)
+                PathInst::fill(rings.as_slice(), layer.even_odd, (ink, ink), alpha, &mut d.edges)
             }) {
                 d.path(inst);
             }
             if let Some((ink, w)) = layer.stroke {
                 let w = to_f32(w * s);
                 for r in rings.iter() {
-                    LineInst::stroke(&r.pts, r.closed, w, (ink, ink), alpha, |l| d.line(l));
+                    LineInst::stroke(r.pts.as_slice(), r.closed, w, (ink, ink), alpha, |l| d.line(l));
                 }
             }
         }
@@ -444,19 +444,20 @@ mod tests {
     }
 
     #[test]
-    fn every_drawing_reads_and_draws_on_its_grid() {
+    fn every_drawing_reads_and_draws_on_its_grid() -> Result<(), String> {
         let set = Drawings::new(alloc());
         for &(name, _) in SOURCES {
-            let art = set.get(name, false).unwrap_or_else(|| panic!("{name}"));
+            let art = set.lookup(name, false)?.ok_or(name)?;
             assert!(!art.layers.is_empty(), "{name} draws something");
             let mut d = Draw::default();
-            art.emit(&mut d, [0.0, 0.0, 16.0, 16.0], 1.0, 2.0, alloc()).unwrap();
+            art.emit(&mut d, [0.0, 0.0, 16.0, 16.0], 1.0, 2.0, alloc())?;
             assert!(!d.paths.is_empty() || !d.lines.is_empty(), "{name} paints");
             // All of it lands in its box (a stroke's half width past it at most).
             for e in &d.edges {
                 assert!(e.iter().all(|v| (-1.0..=17.0).contains(v)), "{name}: edge {e:?} is off its box");
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -477,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn shapes_inherit_the_root_fill_and_keep_their_own_paint() {
+    fn shapes_inherit_the_root_fill_and_keep_their_own_paint() -> Result<(), String> {
         let art = parse(
             r##"<!-- a comment's <tags> are skipped -->
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -486,29 +487,31 @@ mod tests {
             <path fill-rule="evenodd" d="M0 0H4V4Z" fill="white" opacity="0.5"/>
             </svg>"##,
             alloc(),
-        )
-        .unwrap();
+        )?;
         assert_eq!(art.view, [0.0, 0.0, 16.0, 16.0]);
-        let [rect, circle, path] = &art.layers[..] else { panic!("three layers: {}", art.layers.len()) };
+        let [rect, circle, path] = art.layers.as_slice() else {
+            return Err(format!("expected three layers, got {}", art.layers.len()));
+        };
         assert_eq!(rect.fill, Some([245.0 / 255.0, 248.0 / 255.0, 254.0 / 255.0, 1.0]));
         assert_eq!(rect.stroke.map(|s| s.1), Some(1.0), "a stroke is one unit unless it says");
         assert_eq!(circle.fill, None, "the root's fill=none is inherited");
         assert_eq!(circle.stroke, Some(([0.2, 0.4, 1.0, 1.0], 1.2)));
         assert!(path.even_odd && path.stroke.is_none());
         assert_eq!(path.fill, Some([1.0, 1.0, 1.0, 0.5]));
+        Ok(())
     }
 
     #[test]
     fn what_it_cannot_draw_is_refused_by_name() {
         let refused = |body: &str| {
             let svg = blaze_text::text_in(alloc(), |out| out.str(r#"<svg viewBox="0 0 16 16">"#).str(body).str("</svg>"));
-            parse(&svg, alloc()).err().unwrap()
+            parse(&svg, alloc()).err()
         };
-        assert!(refused(r#"<g clip-path="url(#c)"><path d="M0 0H1V1Z"/></g>"#).contains("clip-path"));
-        assert!(refused(r#"<rect width="1" height="1" transform="rotate(90)"/>"#).contains("transform"));
-        assert!(refused(r#"<g><path d="M0 0H1V1Z"/></g>"#).contains("<g>"));
-        assert!(refused(r#"<path d="M0 0H1V1Z" fill="url(#grad)"/>"#).contains("url(#grad)"));
-        assert!(parse(r#"<path d="M0 0H1V1Z"/>"#, alloc()).err().unwrap().contains("no <svg>"));
+        assert!(refused(r#"<g clip-path="url(#c)"><path d="M0 0H1V1Z"/></g>"#).is_some_and(|e| e.contains("clip-path")));
+        assert!(refused(r#"<rect width="1" height="1" transform="rotate(90)"/>"#).is_some_and(|e| e.contains("transform")));
+        assert!(refused(r#"<g><path d="M0 0H1V1Z"/></g>"#).is_some_and(|e| e.contains("<g>")));
+        assert!(refused(r#"<path d="M0 0H1V1Z" fill="url(#grad)"/>"#).is_some_and(|e| e.contains("url(#grad)")));
+        assert!(parse(r#"<path d="M0 0H1V1Z"/>"#, alloc()).is_err_and(|e| e.contains("no <svg>")));
     }
 
     #[test]
@@ -521,12 +524,12 @@ mod tests {
                 let n = pts.len();
                 (0..n).map(|i| f64::from(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1])).sum::<f64>() * 0.5
             };
-            rings.iter().map(|r| ring(&r.pts)).sum::<f64>().abs()
+            rings.iter().map(|r| ring(r.pts.as_slice())).sum::<f64>().abs()
         };
         let rounded = |rx: f64, ry: f64| {
             let mut segs = Scratch::new(alloc());
             rect(0.0, 0.0, 10.0, 6.0, rx, ry, &mut segs);
-            area(&segs)
+            area(segs.as_slice())
         };
         let pi = core::f64::consts::PI;
         assert!((rounded(0.0, 0.0) - 60.0).abs() < 1e-3);

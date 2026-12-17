@@ -414,24 +414,25 @@ mod tests {
 
     /// An ICO's largest PNG image; an ICO of bitmaps or what is no ICO gives none.
     #[test]
-    fn takes_the_png_out_of_an_ico() {
+    fn takes_the_png_out_of_an_ico() -> Result<(), core::num::TryFromIntError> {
         let png = |n: u8| [b"\x89PNG\r\n\x1a\n".as_slice(), &[n; 4][..]].concat();
-        let entry = |w: u8, size: usize, offset: usize| {
+        let entry = |w: u8, size: usize, offset: usize| -> Result<Vec<u8>, core::num::TryFromIntError> {
             let mut e = vec![w, w, 0, 0, 1, 0, 32, 0];
-            e.extend(u32::try_from(size).expect("ICO fixture size").to_le_bytes());
-            e.extend(u32::try_from(offset).expect("ICO fixture offset").to_le_bytes());
-            e
+            e.extend(u32::try_from(size)?.to_le_bytes());
+            e.extend(u32::try_from(offset)?.to_le_bytes());
+            Ok(e)
         };
         let (small, big, bmp) = (png(1), png(2), vec![40u8, 0, 0, 0, 9, 9]);
         let base = 6 + 16 * 3;
         let mut ico = vec![0, 0, 1, 0, 3, 0];
-        ico.extend(entry(16, small.len(), base));
-        ico.extend(entry(0, big.len(), base + small.len()));
-        ico.extend(entry(48, bmp.len(), base + small.len() + big.len()));
+        ico.extend(entry(16, small.len(), base)?);
+        ico.extend(entry(0, big.len(), base + small.len())?);
+        ico.extend(entry(48, bmp.len(), base + small.len() + big.len())?);
         ico.extend([small.clone(), big.clone(), bmp].concat());
         assert_eq!(ico_png(&ico), Some(big.as_slice()));
         assert_eq!(ico_png(&ico[..base + small.len()]), Some(small.as_slice()), "a cut entry is passed over");
         assert_eq!(ico_png(b"\x89PNG\r\n\x1a\n"), None);
+        Ok(())
     }
 
     #[test]

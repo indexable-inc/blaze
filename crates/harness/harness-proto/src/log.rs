@@ -176,28 +176,29 @@ mod tests {
     use blaze_own::{DropWith, LinearGuard, String, cap};
 
     #[test]
-    fn records_and_a_torn_tail() {
+    fn records_and_a_torn_tail() -> Result<(), LogError> {
         let h = TestHeap;
-        let a = Event { ts: 1, body: Body::User { text: String::from_str_in("hi", h), images: OwnedVec::new_in(h) } }.frame(h).unwrap();
-        let b = Event::<TestHeap> { ts: 2, body: Body::Busy { busy: true } }.frame(h).unwrap();
+        let a = Event { ts: 1, body: Body::User { text: String::from_str_in("hi", h), images: OwnedVec::new_in(h) } }.frame(h).map_err(LogError::Frame)?;
+        let b = Event::<TestHeap> { ts: 2, body: Body::Busy { busy: true } }.frame(h).map_err(LogError::Frame)?;
         let alloc = heap().alloc();
         let mut log = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
         with alloc = alloc {
             log.extend_from_slice(MAGIC);
-            log.extend_from_slice(&a);
-            log.extend_from_slice(&b);
+            log.extend_from_slice(a.as_slice());
+            log.extend_from_slice(b.as_slice());
         };
         let log = log.as_slice();
-        let whole = read(log, h).unwrap();
+        let whole = read(log, h)?;
         assert_eq!((whole.records.len(), whole.torn, whole.end), (2, None, log.len()));
-        assert_eq!(whole.records[1].frame, &b[..]);
+        assert_eq!(whole.records.get(1).map(|r| r.frame), Some(b.as_slice()));
         let cut = &log[..log.len() - 1];
-        let torn = read(cut, h).unwrap();
+        let torn = read(cut, h)?;
         assert_eq!(
             (torn.records.len(), torn.torn, torn.end),
             (1, Some((MAGIC.len() + a.len(), b.len() - 1)), MAGIC.len() + a.len())
         );
         assert_eq!(read(b"{\"ev\":\"user\"}\n", h).err(), Some(LogError::Ndjson));
-        assert!(read(&MAGIC[..4], h).unwrap().records.is_empty());
+        assert!(read(&MAGIC[..4], h)?.records.is_empty());
+        Ok(())
     }
 }

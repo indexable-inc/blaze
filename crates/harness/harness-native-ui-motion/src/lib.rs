@@ -183,14 +183,14 @@ fn rescaled(st: &mut Matched, room: (f32, f32), now: f32) -> bool {
 /// Install systems in the module scope; deleting that scope removes all callbacks before unloading.
 pub fn install(world: WorldRef<'_>) {
     // Scene springs: toward the host's Target when it set one, else 1 while the app is in any (ShownWhen, state).
-    let app_id = *world.lookup(harness_native_api::APP).id();
+    let app_id = world.lookup(harness_native_api::APP).id().0;
     world.system_named::<(&Motion, &mut Shown)>("Show").each_iter(move |it, row, (m, sh)| {
         let (e, w, dt) = (it.entity(row), it.world(), it.delta_time());
         let app = w.entity_from_id(app_id);
         let target = e.try_cloned::<&Target>().map_or_else(
             || {
                 let mut on = false;
-                e.each_target(ShownWhen::id(), |t| on |= app.has((flecs::Wildcard::ID, *t.id())));
+                e.each_target(ShownWhen::id(), |t| on |= app.has((flecs::Wildcard::ID, t.id().0)));
                 f32::from(u8::from(on))
             },
             |t| t.0,
@@ -286,8 +286,8 @@ pub fn install(world: WorldRef<'_>) {
                 return;
             }
             let k = m.id.as_str().to_owned();
-            if by.get(&k).map_or(true, |(id, _, _)| *e.id() > *id) {
-                by.insert(k, (*e.id(), e.try_cloned::<&Laid>(), m.jump));
+            if by.get(&k).map_or(true, |(id, _, _)| e.id().0 > *id) {
+                by.insert(k, (e.id().0, e.try_cloned::<&Laid>(), m.jump));
             }
         });
         let mut still = false;
@@ -596,17 +596,17 @@ mod tests {
     /// A width written mid-way is a new target: the eased value starts from where it was, reaches the target, and a
     /// target rewritten with the same value does not restart it.
     #[test]
-    fn ease_retargets_from_where_it_was() {
+    fn ease_retargets_from_where_it_was() -> Result<(), &'static str> {
         let tune = Some(Tune { omega: 30.0, zeta: 1.0 });
         let p = |l: f32| Padding { l, r: 0.0, t: 0.0, b: 0.0 };
         let (tw, w, _) = ease(p(0.0), None, tune, 1.0 / 60.0);
         assert!(w.is_none());
         let (tw, w, going) = ease(p(100.0), Some(tw), tune, 1.0 / 60.0);
-        let first = w.expect("eases").l;
+        let first = w.ok_or("expected easing to start")?.l;
         assert!(going && first > 0.0 && first < 50.0, "{first}");
         // The host writes the target again (as View setters do while the value differs): the ease goes on.
         let (tw, w, _) = ease(p(100.0), Some(tw), tune, 1.0 / 60.0);
-        assert!(w.expect("goes on").l > first);
+        assert!(w.is_some_and(|next| next.l > first));
         let mut tw = tw;
         let mut cur = p(100.0);
         for _ in 0..240 {
@@ -617,5 +617,6 @@ mod tests {
             }
         }
         assert_eq!(cur, p(100.0));
+        Ok(())
     }
 }

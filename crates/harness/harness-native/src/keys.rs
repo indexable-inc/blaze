@@ -346,10 +346,10 @@ impl Keymap {
                     (mi.bar.as_str().to_owned(), mi.title.as_str().to_owned(), mi.sep != 0)
                 });
                 let selector = a.try_cloned::<&Selector>().map(|s| s.sel.as_str().to_owned());
-                m.acts.push(Act { id: *a.id(), names, menu, selector });
+                m.acts.push(Act { id: a.id().0, names, menu, selector });
             });
         }
-        let act_root = w.try_lookup("act").map(|a| *a.id());
+        let act_root = w.try_lookup("act").map(|a| a.id().0);
         if let Some(keys) = w.try_lookup("key") {
             keys.each_child(|k| {
                 let Some(kb) = k.try_cloned::<&Keybind>() else { return };
@@ -358,20 +358,20 @@ impl Keymap {
                     problems.push(format!("key.{name} does nothing (no (Does, act.X))"));
                     return;
                 };
-                if action.parent().map(|p| *p.id()) != act_root {
+                if action.parent().map(|p| p.id().0) != act_root {
                     problems
                         .push(format!("key.{name} does {}, which is not an act.X", action.name()));
                     return;
                 }
                 let mut ctxs = Vec::new();
-                k.each_target(When::id(), |c| ctxs.push(*c.id()));
+                k.each_target(When::id(), |c| ctxs.push(c.id().0));
                 ctxs.sort_unstable();
                 let seq = m.binds.len();
                 m.binds.push(Bind {
                     name,
                     chord: Chord::of_bind(&kb),
                     ctxs,
-                    action: *action.id(),
+                    action: action.id().0,
                     seq,
                 });
             });
@@ -439,50 +439,52 @@ impl Keymap {
 mod tests {
     use super::*;
 
-    fn b(seq: usize, chord: &str, ctxs: &[u64], action: u64) -> Bind {
-        Bind {
+    fn b(seq: usize, chord: &str, ctxs: &[u64], action: u64) -> Result<Bind, String> {
+        Ok(Bind {
             name: format!("b{seq}"),
-            chord: Chord::parse(chord).unwrap(),
+            chord: Chord::parse(chord).ok_or_else(|| format!("invalid chord {chord}"))?,
             ctxs: ctxs.to_vec(),
             action,
             seq,
-        }
+        })
     }
 
     #[test]
-    fn matcher_context_precedence_and_override_order() {
+    fn matcher_context_precedence_and_override_order() -> Result<(), String> {
         const TREE: u64 = 10;
         const TERM: u64 = 11;
         const PAL: u64 = 12;
         let binds = vec![
-            b(0, "cmd+n", &[], 1),
-            b(1, "up", &[TREE], 2),
-            b(2, "opt+left", &[TERM], 3),
-            b(3, "opt+left", &[TREE], 4),
-            b(4, "escape", &[PAL], 5),
+            b(0, "cmd+n", &[], 1)?,
+            b(1, "up", &[TREE], 2)?,
+            b(2, "opt+left", &[TERM], 3)?,
+            b(3, "opt+left", &[TREE], 4)?,
+            b(4, "escape", &[PAL], 5)?,
             // A user override after the defaults: same keys, same (no) context; it wins.
-            b(5, "cmd+n", &[], 6),
+            b(5, "cmd+n", &[], 6)?,
         ];
         let at = |c: &str, active: &[u64]| {
-            find(&binds, &Chord::parse(c).unwrap(), active).map(|b| b.action)
+            let chord = Chord::parse(c).ok_or_else(|| format!("invalid chord {c}"))?;
+            Ok::<_, String>(find(&binds, &chord, active).map(|b| b.action))
         };
         // Later wins a tie.
-        assert_eq!(at("cmd+n", &[TERM]), Some(6));
+        assert_eq!(at("cmd+n", &[TERM])?, Some(6));
         assert!(shadowed(&binds, &binds[0]));
         assert!(!shadowed(&binds, &binds[5]));
         // A context binding holds only while its context is active.
-        assert_eq!(at("up", &[TERM]), None);
-        assert_eq!(at("up", &[TREE, TERM]), Some(2));
+        assert_eq!(at("up", &[TERM])?, None);
+        assert_eq!(at("up", &[TREE, TERM])?, Some(2));
         // The innermost active context wins over an outer one, whatever their order in the file.
-        assert_eq!(at("opt+left", &[TREE, TERM]), Some(4));
-        assert_eq!(at("opt+left", &[TERM]), Some(3));
-        assert_eq!(at("escape", &[PAL]), Some(5));
-        assert_eq!(at("escape", &[TREE, TERM]), None);
+        assert_eq!(at("opt+left", &[TREE, TERM])?, Some(4));
+        assert_eq!(at("opt+left", &[TERM])?, Some(3));
+        assert_eq!(at("escape", &[PAL])?, Some(5));
+        assert_eq!(at("escape", &[TREE, TERM])?, None);
         // Modifiers match exactly.
-        assert_eq!(at("cmd+shift+n", &[TERM]), None);
-        assert_eq!(Chord::parse("cmd+shift+t").unwrap().hint(), "\u{21E7}\u{2318}T");
+        assert_eq!(at("cmd+shift+n", &[TERM])?, None);
+        assert_eq!(Chord::parse("cmd+shift+t").ok_or("invalid shortcut")?.hint(), "\u{21E7}\u{2318}T");
         assert_eq!(caret("^[b"), b"\x1bb");
         assert_eq!(caret("^[^?"), b"\x1b\x7f");
         assert_eq!(caret("^_"), b"\x1f");
+        Ok(())
     }
 }

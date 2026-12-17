@@ -625,41 +625,41 @@ mod tests {
     }
 
     #[test]
-    fn a_message_crosses_a_port_with_a_right() {
+    fn a_message_crosses_a_port_with_a_right() -> Result<(), Error> {
         let alloc = blaze_own::testing::heap().alloc();
-        let a = RecvPort::new().unwrap();
-        let b = RecvPort::new().unwrap();
-        let to_a = a.make_send().unwrap();
-        let to_b = b.make_send().unwrap();
-        to_a.send(b"hello", &[&to_b], alloc).unwrap();
-        let m = with alloc = alloc { a.recv(1000) }.unwrap().expect("the message");
-        let m = LinearGuard::new(m, move |msg: Msg| msg.drop_with(alloc));
-        assert_eq!(m.body.as_slice(), b"hello");
-        assert_eq!(m.ports.len(), 1);
-        m.ports[0].send(b"back", &[], alloc).unwrap();
-        let reply = with alloc = alloc { b.recv(1000) }.unwrap().expect("the reply");
-        let reply = LinearGuard::new(reply, move |msg: Msg| msg.drop_with(alloc));
-        assert_eq!(reply.body.as_slice(), b"back");
-        if let Some(extra) = (with alloc = alloc { a.recv(0) }).unwrap() {
-            extra.drop_with(alloc);
-            panic!("unexpected message");
-        }
+        let a = RecvPort::new()?;
+        let b = RecvPort::new()?;
+        let to_a = a.make_send()?;
+        let to_b = b.make_send()?;
+        assert_eq!(to_a.send(b"hello", &[&to_b], alloc), Ok(()));
+        let guard = |m| LinearGuard::new(m, move |msg: Msg| msg.drop_with(alloc));
+        let message = (with alloc = alloc { a.recv(1000) })?.map(guard);
+        assert_eq!(message.as_ref().map(|m| m.body.as_slice()), Some(b"hello".as_slice()));
+        let ports = message.as_ref().map(|m| m.ports.as_slice());
+        assert!(matches!(ports, Some([_])));
+        assert_eq!(ports.and_then(|p| p.first()).map(|port| port.send(b"back", &[], alloc)), Some(Ok(())));
+        let reply = (with alloc = alloc { b.recv(1000) })?.map(guard);
+        assert_eq!(reply.as_ref().map(|m| m.body.as_slice()), Some(b"back".as_slice()));
+        assert!((with alloc = alloc { a.recv(0) })?.map(guard).is_none(), "unexpected message");
+        Ok(())
     }
 
     #[test]
-    fn a_dead_receiver_is_dead() {
+    fn a_dead_receiver_is_dead() -> Result<(), Error> {
         let alloc = blaze_own::testing::heap().alloc();
-        let a = RecvPort::new().unwrap();
-        let to_a = a.make_send().unwrap();
+        let a = RecvPort::new()?;
+        let to_a = a.make_send()?;
         drop(a);
         assert_eq!(to_a.send(b"x", &[], alloc), Err(SendError::Dead));
+        Ok(())
     }
 
     #[test]
-    fn a_service_name_is_refused_by_what_is_wrong() {
+    fn a_service_name_is_refused_by_what_is_wrong() -> Result<(), core::str::Utf8Error> {
         assert!(matches!(RecvPort::check_in("a\0b"), Err(Error::NameNul { at: 1 })));
         let long = [b'x'; BOOTSTRAP_MAX_NAME_LEN];
-        let long = core::str::from_utf8(&long).unwrap();
+        let long = core::str::from_utf8(&long)?;
         assert!(matches!(SendRight::look_up(long), Err(Error::NameTooLong { len: BOOTSTRAP_MAX_NAME_LEN })));
+        Ok(())
     }
 }

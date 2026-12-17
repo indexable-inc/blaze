@@ -280,25 +280,24 @@ mod tests {
     }
 
     #[test]
-    fn round_trips() {
+    fn round_trips() -> Result<(), SendError> {
         let alloc = blaze_own::testing::heap().alloc();
         let long = [1u8; 1001];
         let cases: [(&[u32], &[u8]); 3] = [(&[], &[]), (&[5], b"x"), (&[7, 9, 11], &long)];
         for (ports, body) in cases {
-            let (sent, size) = with alloc = alloc { encode_for_send(3, ports, body) }.unwrap();
+            let (sent, size) = with alloc = alloc { encode_for_send(3, ports, body) }?;
             let sent = LinearGuard::new(sent, move |v: Vec<u32>| v.drop_with(alloc));
             let mut renamed: FixedVec<u32, MAX_PORTS> = FixedVec::new();
             for p in ports {
-                renamed.push(p + 100).unwrap();
+                assert!(renamed.push(p + 100).is_ok());
             }
             let received = with alloc = alloc { as_received(&sent, &renamed) };
             let received = LinearGuard::new(received, move |v: Vec<u8>| v.drop_with(alloc));
             assert_eq!(sent.len() * 4, idx(size));
-            assert_eq!(word(&received, 4).unwrap(), size);
-            let d = decode(&received).unwrap();
-            assert_eq!(d.body, body);
-            assert_eq!(d.ports.as_slice(), renamed.as_slice());
+            assert_eq!(word(&received, 4), Ok(size));
+            assert_eq!(decode(&received).map(|d| (d.body, d.ports)), Ok((body, renamed)));
         }
+        Ok(())
     }
 
     #[test]
@@ -314,40 +313,43 @@ mod tests {
     }
 
     #[test]
-    fn refuses_null_and_dead_send_rights() {
+    fn refuses_null_and_dead_send_rights() -> Result<(), SendError> {
         let alloc = blaze_own::testing::heap().alloc();
-        let sent = with alloc = alloc { encode(3, &[5], b"") }.unwrap();
+        let sent = with alloc = alloc { encode(3, &[5], b"") }?;
         let sent = LinearGuard::new(sent, move |v: Vec<u32>| v.drop_with(alloc));
         for name in [crate::MACH_PORT_NULL, u32::MAX] {
             let bytes = with alloc = alloc { as_received(&sent, &[name]) };
             let bytes = LinearGuard::new(bytes, move |v: Vec<u8>| v.drop_with(alloc));
             assert_eq!(decode(&bytes).err(), Some(DecodeError::InvalidName { i: 0, name }));
         }
+        Ok(())
     }
 
     #[test]
-    fn padding_is_inside_the_message_and_the_trailer_is_outside() {
+    fn padding_is_inside_the_message_and_the_trailer_is_outside() -> Result<(), SendError> {
         let alloc = blaze_own::testing::heap().alloc();
-        let sent = with alloc = alloc { encode(3, &[], b"hi") }.unwrap();
+        let (sent, wire_size) = with alloc = alloc { encode_for_send(3, &[], b"hi") }?;
         let mut bytes = with alloc = alloc { as_received(&sent, &[]) };
         sent.drop_with(alloc);
         let expected = bytes.len();
+        assert_eq!(idx(wire_size), expected);
         with alloc = alloc { bytes.extend_from_slice(&[0, 0, 0, 0, 8, 0, 0, 0]) };
         let mut b = LinearGuard::new(bytes, move |v: Vec<u8>| v.drop_with(alloc));
-        assert_eq!(decode(&b).unwrap().body, b"hi");
+        assert_eq!(decode(&b).map(|d| d.body), Ok(b"hi".as_slice()));
         b[expected - 1] = 1;
         assert_eq!(decode(&b).err(), Some(DecodeError::Padding { at: expected - 1 }));
         b[expected - 1] = 0;
-        for size in [expected - 1, expected + 4] {
-            b[4..8].copy_from_slice(&u32::try_from(size).unwrap().to_ne_bytes());
-            assert_eq!(decode(&b).err(), Some(DecodeError::Size { expected, size }));
+        for size in [wire_size - 1, wire_size + 4] {
+            b[4..8].copy_from_slice(&size.to_ne_bytes());
+            assert_eq!(decode(&b).err(), Some(DecodeError::Size { expected, size: idx(size) }));
         }
+        Ok(())
     }
 
     #[test]
-    fn refuses_what_is_not_ours() {
+    fn refuses_what_is_not_ours() -> Result<(), SendError> {
         let alloc = blaze_own::testing::heap().alloc();
-        let sent = with alloc = alloc { encode(3, &[], b"hi") }.unwrap();
+        let sent = with alloc = alloc { encode(3, &[], b"hi") }?;
         let bytes = with alloc = alloc { as_received(&sent, &[]) };
         let mut b = LinearGuard::new(bytes, move |v: Vec<u8>| v.drop_with(alloc));
         sent.drop_with(alloc);
@@ -356,5 +358,6 @@ mod tests {
         b[20] ^= 1;
         b[HEADER + BODY_COUNT] = 200;
         assert!(matches!(decode(&b), Err(DecodeError::BodyPast { len: 200, .. })));
+        Ok(())
     }
 }

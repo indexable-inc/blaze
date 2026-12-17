@@ -170,7 +170,7 @@ mod tests {
     /// Typing a character snaps (no sweep); a jump past the caret's height sweeps from where it was, eased into the
     /// new place, and is done after `glide`.
     #[test]
-    fn a_jump_sweeps_and_a_step_snaps() {
+    fn a_jump_sweeps_and_a_step_snaps() -> Result<(), &'static str> {
         let mut g = Glide::default();
         g.track([0.0, 0.0, 1.5, 16.0], 0.0, 0.2);
         assert_eq!(g.from, None);
@@ -179,8 +179,9 @@ mod tests {
         g.track([7.0, 40.0, 1.5, 16.0], 0.2, 0.2);
         assert_eq!(g.from, Some([7.0, 0.0, 1.5, 16.0]));
         assert!(g.active(0.3, 0.2));
-        let mid = g.tail(0.3, 0.2).unwrap();
+        let mid = g.tail(0.3, 0.2).ok_or("missing tail during jump")?;
         assert!(mid[1] > 20.0 && mid[1] < 40.0, "ease-out: past halfway at half the time ({mid:?})");
         assert!(!g.active(0.41, 0.2));
+        Ok(())
     }
 }

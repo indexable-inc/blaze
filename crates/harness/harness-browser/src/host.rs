@@ -437,7 +437,7 @@ fn json_text(v: &Value<Al>, alloc: Al) -> Text {
 /// Send to the app. A dead port clears it (and posts [`Cmd::AppGone`] for the watches it had).
 fn send_app(app: &mut Option<SendRight>, poster: &Poster, msg: &AppDown<Al>, ports: &[&SendRight], alloc: Al) -> Result<(), ToAppError> {
     let Some(port) = app.as_ref() else { return Err(ToAppError::NoApp) };
-    let r = port.send(&cbor::encode(msg, alloc), ports, alloc.local());
+    let r = port.send(cbor::encode(msg, alloc).as_slice(), ports, alloc.local());
     if let Err(SendError::Dead) = r {
         *app = None;
         poster.post(Cmd::AppGone);
@@ -477,7 +477,7 @@ impl Host {
         let f = kernel::frame(msg, None, self.alloc);
         for tx in peers {
             tx.send(match &f {
-                Ok(bytes) => frame::Bytes::try_from_slice_in(bytes, self.alloc).map_err(frame::FrameError::Allocation),
+                Ok(bytes) => frame::Bytes::try_from_slice_in(bytes.as_slice(), self.alloc).map_err(frame::FrameError::Allocation),
                 Err(error) => Err(*error),
             });
         }
@@ -610,7 +610,7 @@ pub fn start(cfg: Config) {
 fn try_start(config: Config) -> Result<(), StartError> {
     let Config { service, dir, daemon_pid, alloc } = config;
     let gpu = Gpu::new().map_err(StartError::Gpu)?;
-    let (listener, socket) = kernel::bind(&dir).map_err(StartError::Kernel)?;
+    let (listener, socket) = kernel::bind(dir.as_slice()).map_err(StartError::Kernel)?;
     let poster = Poster::new(alloc);
     HOST.with(|h| {
         *h.try_borrow_mut().map_err(StartError::Borrowed)? = Some(Host {
@@ -958,7 +958,7 @@ fn kernel_msg(conn: u64, msg: KernelUp<Al>) {
             });
         }
         KernelUp::Extensions { req } => {
-            with("extensions", |h| match crate::extensions::list(&mut StdDisk, &h.dir, h.alloc) {
+            with("extensions", |h| match crate::extensions::list(&mut StdDisk, h.dir.as_slice(), h.alloc) {
                 Ok(extensions) => h.to_conn(conn, &KernelDown::Extensions { req, extensions }),
                 Err(e) => h.to_conn(conn, &KernelDown::Error { req: Some(req), error: h.shown(&e) }),
             });
@@ -1074,7 +1074,7 @@ fn app_gone() {
         h.app = None;
         h.reset_watches()
     });
-    for bh in hosts.as_deref().into_iter().flatten() {
+    for bh in hosts.iter().flatten() {
         bh.set_windowless_frame_rate(FPS_IDLE);
     }
 }
@@ -1686,7 +1686,7 @@ pub fn exists(view: u64) -> bool {
 /// # Errors
 /// The profile's extension directories or manifests could not be read, naming the path; the host is not running.
 pub fn extensions() -> Option<Result<OwnedVec<harness_proto::browser::Extension<Al>, Al>, crate::extensions::ListError<Al, crate::disk::DiskError>>> {
-    with("listing the extensions", |h| crate::extensions::list(&mut StdDisk, &h.dir, h.alloc))
+    with("listing the extensions", |h| crate::extensions::list(&mut StdDisk, h.dir.as_slice(), h.alloc))
 }
 
 // ---------------------------------------------------------------- UI views (README.md, "UI views")

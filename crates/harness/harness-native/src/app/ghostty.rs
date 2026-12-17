@@ -99,8 +99,8 @@ pub(super) fn fill_of<A: core::alloc::Allocator>(v: &blaze_data::Value<A>) -> Op
 /// Every entity with a Fill, prefabs too, by id.
 fn fills(w: WorldRef<'_>) -> Vec<(u64, Fill)> {
     let mut all = Vec::new();
-    w.new_query::<&Fill>().each_entity(|e, f| all.push((*e.id(), *f)));
-    w.query::<&Fill>().with(flecs::Prefab::ID).build().each_entity(|e, f| all.push((*e.id(), *f)));
+    w.new_query::<&Fill>().each_entity(|e, f| all.push((e.id().0, *f)));
+    w.query::<&Fill>().with(flecs::Prefab::ID).build().each_entity(|e, f| all.push((e.id().0, *f)));
     all.sort_unstable_by_key(|&(e, _)| e);
     all.dedup_by_key(|&mut (e, _)| e);
     all
@@ -130,12 +130,12 @@ pub(super) fn retint(w: WorldRef<'_>, token: &str, f: Fill) -> bool {
     let mut copies: Vec<(u64, u64)> = Vec::new();
     for &(e, _) in &before {
         let v = w.entity_from_id(e);
-        v.each_target(flecs::IsA::ID, |base| copies.push((*base.id(), e)));
+        v.each_target(flecs::IsA::ID, |base| copies.push((base.id().0, e)));
         if let Some(parent) = v.parent() {
             let name = v.name();
             parent.each_target(flecs::IsA::ID, |base| {
                 if let Some(src) = base.lookup_child(&name) {
-                    copies.push((*src.id(), e));
+                    copies.push((src.id().0, e));
                 }
             });
         }
@@ -172,7 +172,7 @@ impl App {
         let (top, bottom) = py.unwrap_or((top, bottom));
         let pad = [left, right, top, bottom];
         let names = |f: &harness_ghostty_config::config::Families<'static>| {
-            f.iter().map(|s| s.as_str().to_owned()).collect::<Vec<String>>()
+            f.as_slice().iter().map(|s| s.as_str().to_owned()).collect::<Vec<String>>()
         };
         let families = crate::text::TermFamilies {
             regular: names(&cfg.font_family),

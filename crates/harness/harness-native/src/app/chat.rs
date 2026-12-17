@@ -1837,7 +1837,7 @@ impl App {
         if model::pane_kind(o) != model::PaneKind::Chat {
             return None;
         }
-        let e = *o.id();
+        let e = o.id().0;
         Some((p, e, self.session_of(e)?))
     }
 
@@ -2191,7 +2191,7 @@ impl App {
         let chats = self.chats.borrow();
         let mut watch: Vec<u64> = Vec::new(); // alloc: a few sub-agents, a frame
         o.each_child(|c| {
-            let id = *c.id();
+            let id = c.id().0;
             let status = self.status_of(id);
             let start = c.try_cloned::<&model::Created>().map(|c| c.ms).filter(|&m| m > 0);
             let end = c.try_cloned::<&model::Ended>().map(|c| c.ms);
@@ -2389,7 +2389,7 @@ impl App {
             if model::pane_kind(o) != model::PaneKind::Chat {
                 continue;
             }
-            let Some(sid) = self.session_of(*o.id()) else { continue };
+            let Some(sid) = self.session_of(o.id().0) else { continue };
             let Some(list) = View::of(w.entity_from_id(p)).part("list") else { continue };
             let Some(stack) = list.part("rows") else { continue };
             let Some(l) = list.entity().try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { continue };
@@ -2424,7 +2424,7 @@ impl App {
             .panes()
             .into_iter()
             .filter_map(|p| model::shows(w, p).filter(|o| model::pane_kind(*o) == model::PaneKind::Chat))
-            .filter_map(|o| self.session_of(*o.id()))
+            .filter_map(|o| self.session_of(o.id().0))
             .collect();
         let mut back = HashSet::new();
         {
@@ -2448,7 +2448,7 @@ impl App {
             if model::pane_kind(o) != model::PaneKind::Chat {
                 continue;
             }
-            let Some(sid) = self.session_of(*o.id()) else { continue };
+            let Some(sid) = self.session_of(o.id().0) else { continue };
             let Some(list) = View::of(w.entity_from_id(p)).part("list") else { continue };
             let Some(l) = list.entity().try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { continue };
             let mut states = self.chat.borrow_mut();
@@ -2578,7 +2578,7 @@ impl App {
             if model::pane_kind(o) != model::PaneKind::Chat {
                 continue;
             }
-            let Some(sid) = self.session_of(*o.id()) else { continue };
+            let Some(sid) = self.session_of(o.id().0) else { continue };
             let Some(area) = composer_area(View::of(w.entity_from_id(p))) else {
                 continue;
             };
@@ -2604,7 +2604,7 @@ impl App {
             }
             let area = composer_area(View::of(w.entity_from_id(p)))?;
             area.entity().try_cloned::<&Laid>()?.contains(x, y).then_some(())?;
-            Some((self.session_of(*o.id())?, area.entity()))
+            Some((self.session_of(o.id().0)?, area.entity()))
         });
         if let Some((sid, area)) = input {
             let took = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).input_scroll.wheel(
@@ -2625,7 +2625,7 @@ impl App {
                 return None;
             }
             let l = View::of(w.entity_from_id(p)).part("list")?.entity().try_cloned::<&Laid>()?;
-            l.contains(x, y).then(|| (self.session_of(*o.id()), l)).and_then(|(s, l)| s.map(|s| (s, l)))
+            l.contains(x, y).then(|| (self.session_of(o.id().0), l)).and_then(|(s, l)| s.map(|s| (s, l)))
         }) else {
             return false;
         };
@@ -3126,15 +3126,15 @@ impl App {
                 if let Some(list) = list {
                     let root = list.id();
                     w.new_query::<&TextEdit>().each_entity(|e, te| {
-                        if te.anchor != te.caret && core::iter::successors(e.parent(), |n| n.parent()).take(32).any(|n| *n.id() == root) {
-                            hit.push(*e.id());
+                        if te.anchor != te.caret && core::iter::successors(e.parent(), |n| n.parent()).take(32).any(|n| n.id().0 == root) {
+                            hit.push(e.id().0);
                         }
                     });
                 }
             }
             Copied::TableRow(key, r) => {
                 if let Some(row) = list.and_then(|l| l.part(key)) {
-                    hit.extend(view::table::row_node(row.entity(), *r).map(|n| *n.id()));
+                    hit.extend(view::table::row_node(row.entity(), *r).map(|n| n.id().0));
                 }
             }
         }
@@ -3911,9 +3911,9 @@ fn fill_activity_pop<'v>(pop: View<'v>, strip: View<'v>, chips: &[Chip], item: O
     let w = pop.entity().world();
     let hovered = w.entity_named(APP).target(Hovered::id(), 0);
     let plate = pop.part("plate");
-    let under = |id: u64| hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == id));
+    let under = |id: u64| hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == id));
     // The chip its card is open on, while the pointer is on the card.
-    let held = plate.filter(|p| under(p.id())).and_then(|p| p.entity().target(harness_native_ui_layout_api::AnchoredTo::id(), 0)).map(|t| *t.id());
+    let held = plate.filter(|p| under(p.id())).and_then(|p| p.entity().target(harness_native_ui_layout_api::AnchoredTo::id(), 0)).map(|t| t.id().0);
     let on = |chip: View<'_>| {
         let id = chip.id();
         under(id) || held == Some(id) || plate.is_some_and(|p| view::bridged(w.entity_from_id(id), p.entity()))
@@ -4089,7 +4089,7 @@ fn fill_row(row: View<'_>, r: &Row, ctx: &RowCtx<'_>, measure: &mut Measure<'_>)
                 tooltip(b, if *code { "Hide code" } else { "" });
                 if let Some(i) = b.part("icon") {
                     i.icon(if *code { CODE_ICON } else { "" });
-                    crate::look::hover_show(i.entity(), *row.entity().id(), true);
+                    crate::look::hover_show(i.entity(), row.entity().id().0, true);
                 }
             }
         }
@@ -4403,14 +4403,14 @@ mod tests {
     use super::*;
 
     /// A transcript of the events of before schema 1 `lines` (JSON, as a log held them), in the test heap.
-    fn transcript_of(lines: &[Value]) -> Transcript {
+    fn transcript_of(lines: &[Value]) -> Result<Transcript, String> {
         let a = wire::test_al();
         let mut t = Transcript::new_in(a);
         for l in lines {
             let e = wire::Event::from_json(l, a);
-            t.apply(&e.unwrap_or_else(|| panic!("no event: {l:?}")));
+            t.apply(&e.ok_or_else(|| format!("no event: {l:?}"))?);
         }
-        t
+        Ok(t)
     }
 
     /// What of a block still streaming may show: whole words, never a bold run or code span still open, never a line that
@@ -4464,7 +4464,7 @@ mod tests {
     /// words say what failed; opened, its cells' outputs show (the table as a one-line preview, folded); a cell that drew
     /// is its view, no line over it.
     #[test]
-    fn runs_fold_to_one_line_and_open_only_when_asked() {
+    fn runs_fold_to_one_line_and_open_only_when_asked() -> Result<(), String> {
         let a = wire::test_al();
         let cell = |id: &str, exec: Value, value: Value, ui: Value| {
             vec![
@@ -4489,7 +4489,7 @@ mod tests {
             "value": {"t": "text", "v": ""}}), Value::Null, view));
         lines.push(blaze_data::value!(in a; {"ev": "block", "block": "m", "kind": "text", "text": "Done."}));
         lines.push(blaze_data::value!(in a; {"ev": "turn_end", "ok": true, "stop": "end_turn"}));
-        let t = transcript_of(&lines);
+        let t = transcript_of(&lines)?;
         let (fold, cut) = (HashMap::new(), HashMap::new());
         let (rows, nested) = rows_nested(&t, Shows { fold: &fold, cut: &cut, all: true, fx: memo().cx() });
         let kinds: Vec<(&str, &str)> = rows.iter().map(|(k, r)| (k.as_str(), r.prefab())).collect();
@@ -4528,12 +4528,13 @@ mod tests {
         assert_eq!(all.iter().filter(|(_, r)| matches!(r, Row::Steps(_))).count(), 1, "opened, one line: {:?}", all.iter().map(|(_, r)| r.prefab()).collect::<Vec<_>>());
         assert!(all.iter().any(|(k, r)| matches!(r, Row::Out(_)) && nested.contains(k)), "opened, its run's outputs show nested");
         assert_eq!(all.last().map(|(_, r)| r.prefab()), Some("hn.ChatProse"), "the answer stays last");
+        Ok(())
     }
 
     /// How long something ran reads as a person says it, and the turn's chip names the step its cell is on (a command
     /// by what it runs), never the tool, with how long that step has run.
     #[test]
-    fn the_turn_chip_names_the_step_and_its_time() {
+    fn the_turn_chip_names_the_step_and_its_time() -> Result<(), String> {
         let a = wire::test_al();
         assert_eq!([ran_for(12_000), ran_for(80_000), ran_for(360_000), ran_for(3_900_000)], ["12 s", "1 min 20 s", "6 min", "1 h 5 min"]);
         let lines = [
@@ -4547,7 +4548,7 @@ mod tests {
             blaze_data::value!(in a; {"ev": "user", "text": "and then land it", "ts": 5_000}),
             blaze_data::value!(in a; {"ev": "busy", "busy": true, "ts": 5_000}),
         ];
-        let t = transcript_of(&lines);
+        let t = transcript_of(&lines)?;
         let home = "/home/t";
         let c = turn_chip(&t, 4_000 + 360_000, home);
         assert_eq!((c.words.as_str(), c.took.as_str()), ("blaze check", "6 min"));
@@ -4565,6 +4566,7 @@ mod tests {
         let (fold, cut) = (HashMap::new(), HashMap::new());
         let shown = rows(&t, Shows { fold: &fold, cut: &cut, all: false, fx: memo().cx() });
         assert!(!shown.iter().any(|(_, r)| matches!(r, Row::User(s, ..) if s == "and then land it")));
+        Ok(())
     }
 
     /// A pull request or issue said alone, as its own paragraph once its words are whole, is its card; in a sentence, or
@@ -4625,14 +4627,14 @@ mod tests {
     /// A markdown table becomes one table row: typed cells, its alignment, numbers at the end; while it streams, its last
     /// line (maybe cut) waits, and a table still on its header shows as nothing yet.
     #[test]
-    fn markdown_tables_become_tables() {
+    fn markdown_tables_become_tables() -> Result<(), String> {
         use view::table::{Align, Kind};
         let src = "Here:\n\n| name | `a|b` | n |\n|:-|:-:|-|\n| **x** | y \\| z | 12 |\n| [w](https://w.io) | | 3.5 |\n\nafter";
         let mut out = Vec::new();
         blocks(src, false, &mut out, memo().cx());
         let kinds: Vec<&str> = out.iter().map(Row::prefab).collect();
         assert_eq!(kinds, ["hn.ChatProse", "hn.ChatTable", "hn.ChatProse"]);
-        let Row::Table(t) = &out[1] else { panic!("not a table: {:?}", out[1].prefab()) };
+        let Some(Row::Table(t)) = out.get(1) else { return Err(format!("missing table in {kinds:?}")) };
         assert_eq!(t.cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["name", "a|b", "n"]);
         assert_eq!(t.cols.iter().map(|c| c.align).collect::<Vec<_>>(), [Align::Start, Align::Center, Align::Auto]);
         assert_eq!(t.rows.len(), 2);
@@ -4643,18 +4645,19 @@ mod tests {
         // Streaming: the cut last line waits; a header alone shows nothing.
         let mut live = Vec::new();
         blocks("| a | b |\n|---|---|\n| 1 | 2 |\n| 3", true, &mut live, memo().cx());
-        let Some(Row::Table(t)) = live.first() else { panic!("no table while streaming") };
+        let Some(Row::Table(t)) = live.first() else { return Err("no table while streaming".into()) };
         assert_eq!(t.rows.len(), 1);
         let mut head = Vec::new();
         blocks("Hi\n\n| a | b |", true, &mut head, memo().cx());
         assert_eq!(head.iter().map(Row::prefab).collect::<Vec<_>>(), ["hn.ChatProse"]);
+        Ok(())
     }
 
     /// Property: a mention is one thing. The caret steps over it, erasing back takes it whole, typing before it
     /// moves it, it is sent and saved as `@<path>` and comes back an atom, and the painter sets the composer's words
     /// as the draft's own text, so a caret's units mean the same place in both.
     #[test]
-    fn a_mention_is_one_atom() {
+    fn a_mention_is_one_atom() -> Result<(), String> {
         let mut d = Draft::default();
         d.insert("see ");
         d.insert_atom("crates/harness/src/main.rs");
@@ -4665,10 +4668,10 @@ mod tests {
         // Over it in one step each way, never inside.
         let end = 4 + chip.len();
         (d.caret, d.anchor) = (end, end);
-        let to = d.target(Move::Left).unwrap();
+        let to = d.target(Move::Left).ok_or("missing caret target")?;
         d.go(Move::Left, to, false);
         assert_eq!(d.caret, 4);
-        let to = d.target(Move::Right).unwrap();
+        let to = d.target(Move::Right).ok_or("missing caret target")?;
         d.go(Move::Right, to, false);
         assert_eq!(d.caret, end);
         // A press in it lands on its nearer edge; a word pressed in it is all of it.
@@ -4691,30 +4694,33 @@ mod tests {
         // Erased back from its end, it goes whole; a pasted hole is a space.
         let end = d.atoms[0].at + d.atoms[0].len;
         (d.caret, d.anchor) = (end, end);
-        d.erase(d.target(Move::Left).unwrap());
+        d.erase(d.target(Move::Left).ok_or("missing caret target")?);
         assert_eq!((d.text.as_str(), d.atoms.len()), ("do see  now", 0));
         d.insert(&format!("a{HOLE}b"));
         assert!(!d.text.contains(HOLE));
+        Ok(())
     }
 
     #[test]
-    fn draft_edits_like_a_mac_text_field() {
-        let step = |d: &mut Draft, m: Move, select: bool| {
-            let to = d.target(m).unwrap();
+    fn draft_edits_like_a_mac_text_field() -> Result<(), String> {
+        let step = |d: &mut Draft, m: Move, select: bool| -> Result<(), String> {
+            let to = d.target(m).ok_or("missing caret target")?;
             d.go(m, to, select);
+            Ok(())
         };
         let mut d = Draft::default();
         d.insert("hello world");
-        step(&mut d, Move::WordLeft, false);
+        step(&mut d, Move::WordLeft, false)?;
         assert_eq!(d.caret, 6);
-        step(&mut d, Move::WordRight, true);
+        step(&mut d, Move::WordRight, true)?;
         assert_eq!(d.selected(), "world");
         d.insert("there");
         assert_eq!(d.text, "hello there");
-        d.erase(d.target(Move::WordLeft).unwrap());
+        d.erase(d.target(Move::WordLeft).ok_or("missing caret target")?);
         assert_eq!(d.text, "hello ");
         assert_eq!(d.span(2, Unit::Word), (0, 5));
         assert_eq!(word_around("a \u{e9}t\u{e9} b", 4), (2, 7));
+        Ok(())
     }
 
     /// A copy across the transcript takes the rows it covers whole as markdown, and the cut ones as they show (the

@@ -606,48 +606,54 @@ mod tests {
     /// Claude's `rate_limit_event` lines (as a real session wrote them) are `plan` events: both windows, five-hour first,
     /// the weekly one warned past its threshold; a line that names no window's use is none; a rejected window is limited.
     #[test]
-    fn rate_limit_events_are_the_plan() {
+    fn rate_limit_events_are_the_plan() -> Result<(), &'static str> {
         let warned = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1794470400,"rateLimitType":"seven_day","utilization":0.78,"overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"surpassedThreshold":0.75,"unifiedWindows":{"seven_day":{"utilization":0.78,"resetsAt":1794470400,"status":"allowed_warning","surpassedThreshold":0.75},"five_hour":{"utilization":0.05,"resetsAt":1794253800,"status":"allowed"}},"overageEnabled":false},"uuid":"2b7f270b-d730-4f58-9f26-5aa2a2df9756","session_id":"f088ac1a-54ed-4adf-bd6d-ca98cd560259"}"#;
         let out = Claude::blank(h()).events(warned, h());
-        let [Body::Plan { windows }] = out.as_slice() else { panic!("not one plan event") };
+        let [Body::Plan { windows }] = out.as_slice() else { return Err("not one plan event") };
         assert_eq!(
             windows.iter().map(|w| (w.name.as_str(), w.used, w.resets_at, w.warn, w.limited)).collect::<Vec<_>>(),
             [("5h", 0.05, Some(1_794_253_800), false, false), ("week", 0.78, Some(1_794_470_400), true, false)]
         );
         // An `allowed` line: no top-level utilization, its windows' own (an integer 0 among them).
         let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1793884800,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.01,"resetsAt":1793884800,"status":"allowed"},"seven_day":{"utilization":0,"resetsAt":1794470400,"status":"allowed"}}},"uuid":"fc0a6cc1-c225-4c68-935e-0271756090f5","session_id":"fe41695e-d6e4-4b78-ab47-6e966dfd33f6"}"#;
-        let Body::Plan { windows } = &Claude::blank(h()).events(allowed, h())[0] else { panic!("not a plan event") };
+        let out = Claude::blank(h()).events(allowed, h());
+        let [Body::Plan { windows }] = out.as_slice() else { return Err("not one plan event") };
         assert_eq!(windows.iter().map(|w| (w.name.as_str(), w.used, w.warn)).collect::<Vec<_>>(), [("5h", 0.01, false), ("week", 0.0, false)]);
         // Without windows, the one it is about; with no use named, nothing.
         let one = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1794253800,"rateLimitType":"five_hour","utilization":1.0}}"#;
-        let Body::Plan { windows } = &Claude::blank(h()).events(one, h())[0] else { panic!("not a plan event") };
-        assert_eq!((windows.len(), windows[0].name.as_str(), windows[0].limited, windows[0].warn), (1, "5h", true, true));
+        let out = Claude::blank(h()).events(one, h());
+        let [Body::Plan { windows }] = out.as_slice() else { return Err("not one plan event") };
+        let [window] = windows.as_slice() else { return Err("not one plan window") };
+        assert_eq!((window.name.as_str(), window.limited, window.warn), ("5h", true, true));
         assert!(Claude::blank(h()).events(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#, h()).is_empty());
         assert_eq!(window_name("seven_day_opus"), "Opus week");
+        Ok(())
     }
 
     /// A message with a picture is one user line whose content is the picture's bytes as an image block, then the words.
     #[test]
-    fn a_picture_rides_as_an_image_block() {
+    fn a_picture_rides_as_an_image_block() -> crate::err::Result<()> {
         let dir = std::env::temp_dir().join(format!("harness-claude-image-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let png = dir.join("shot.png");
         let bytes = b"\x89PNG\r\n\x1a\nrest of the picture";
-        std::fs::write(&png, bytes).unwrap();
+        std::fs::write(&png, bytes)?;
         let path = png.to_string_lossy().into_owned();
         let lines = Claude::blank(h()).user("what is this?", core::slice::from_ref(&path));
-        let v = json::read(&lines[0], h()).unwrap();
+        let v = json::read(lines.first().ok_or_else(|| crate::err::Error::msg("missing image line"))?, h())?;
         let content = J::of(&v).k("message").k("content");
         assert!(content.i(0).k("type").is("image"));
         assert!(content.i(0).k("source").k("media_type").is("image/png"));
         assert!(content.i(0).k("source").k("data").is("iVBORw0KGgpyZXN0IG9mIHRoZSBwaWN0dXJl"));
         assert_eq!(content.i(1).text(h()), r#"{"text":"what is this?","type":"text"}"#);
         // A picture gone by the time it is sent says so, naming it, rather than vanishing from the message.
-        std::fs::remove_file(&png).unwrap();
-        let gone = json::read(&Claude::blank(h()).user("", core::slice::from_ref(&path))[0], h()).unwrap();
+        std::fs::remove_file(&png)?;
+        let lines = Claude::blank(h()).user("", core::slice::from_ref(&path));
+        let gone = json::read(lines.first().ok_or_else(|| crate::err::Error::msg("missing error line"))?, h())?;
         let gone = J::of(&gone).k("message").k("content");
-        assert!(gone.i(0).k("text").str().unwrap().contains(&path));
+        assert!(gone.i(0).k("text").str().is_some_and(|s| s.contains(&path)));
         assert_eq!(gone.list().len(), 1);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

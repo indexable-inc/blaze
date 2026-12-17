@@ -231,8 +231,8 @@ mod tests {
     /// Reading loosely is serde_json's indexing: nothing past a missing key or a list's end, a later duplicate wins, an
     /// integer reads as the float it is, and a line comes back compact with its keys sorted.
     #[test]
-    fn reads_as_serde_json_indexed() {
-        let v = read(r#"{"b":{"n":42,"l":[1,"x"]},"a":true,"b2":1,"b2":2}"#, h()).unwrap();
+    fn reads_as_serde_json_indexed() -> Result<(), blaze_json::Error> {
+        let v = read(r#"{"b":{"n":42,"l":[1,"x"]},"a":true,"b2":1,"b2":2}"#, h())?;
         let j = J::of(&v);
         assert_eq!(j.k("b").k("n").u64(), Some(42));
         assert_eq!(j.k("b").k("n").f64(), Some(42.0));
@@ -245,5 +245,6 @@ mod tests {
         assert!(j.k("nope").list().is_empty());
         assert_eq!(line(&v, h()), r#"{"a":true,"b":{"l":[1,"x"],"n":42},"b2":2}"#);
         assert!(read("not json", h()).is_err());
+        Ok(())
     }
 }

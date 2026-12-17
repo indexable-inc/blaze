@@ -1666,7 +1666,7 @@ impl WorldCore {
             let merged = bag.clone();
             (apply, merged, refused, more)
         };
-        // Mark the instance with the template tag so `e.has(*template.id())` is true (used by `view::made_from`).
+        // Mark the instance with the template tag so `e.has(template.id())` is true (used by `view::made_from`).
         Self::add_id(ptr, entity, ResolvedId::Entity(template));
         let view = EntityView::new(ptr, entity);
         apply(view, &merged);

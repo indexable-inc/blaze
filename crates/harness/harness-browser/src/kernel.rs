@@ -34,7 +34,7 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Result<fr
         blaze_text::text_in(alloc, |out| out.str("DevTools response refused: ").show(&FrameError::TooLong { len: cdp_len }))
     } else {
         let payload = cbor::encode(msg, alloc);
-        match frame::frame(frame::T_CBOR, &payload, alloc) {
+        match frame::frame(frame::T_CBOR, payload.as_slice(), alloc) {
             Ok(bytes) => return Ok(bytes),
             Err(error @ FrameError::Allocation(_)) => return Err(error),
             Err(error) => blaze_text::text_in(alloc, |out| out.str("browser response refused: ").show(&error)),
@@ -52,7 +52,7 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Result<fr
         },
         KernelDown::Hello { .. } => KernelDown::Error { req: None, error },
     };
-    frame::frame(frame::T_CBOR, &cbor::encode(&refusal, alloc), alloc)
+    frame::frame(frame::T_CBOR, cbor::encode(&refusal, alloc).as_slice(), alloc)
 }
 
 /// What the socket refused, naming the path or connection.
@@ -234,15 +234,16 @@ impl Drop for ConnectionPermit {
 
 #[cfg(test)]
 #[test]
-fn connection_limit_recovers_exactly_one_slot_on_drop() {
-    let mut slots: [Option<ConnectionPermit>; MAX_CONNECTIONS] = core::array::from_fn(|i| {
-        let conn = u64::try_from(i).unwrap() + 1;
-        Some(ConnectionPermit::acquire(conn).unwrap_or_else(|e| panic!("{}", blaze_text::Shown(&e))))
-    });
+fn connection_limit_recovers_exactly_one_slot_on_drop() -> Result<(), blaze_text::Shown<KernelError>> {
+    let mut slots: [Option<ConnectionPermit>; MAX_CONNECTIONS] = core::array::from_fn(|_| None);
+    for (conn, slot) in (1_u64..).zip(&mut slots) {
+        *slot = Some(ConnectionPermit::acquire(conn).map_err(blaze_text::Shown)?);
+    }
     assert!(matches!(ConnectionPermit::acquire(100), Err(KernelError::AtCapacity { conn: 100, active: MAX_CONNECTIONS })));
     drop(slots[0].take());
-    let _replacement = ConnectionPermit::acquire(101).unwrap_or_else(|e| panic!("{}", blaze_text::Shown(&e)));
+    let _replacement = ConnectionPermit::acquire(101).map_err(blaze_text::Shown)?;
     assert!(matches!(ConnectionPermit::acquire(102), Err(KernelError::AtCapacity { conn: 102, active: MAX_CONNECTIONS })));
+    Ok(())
 }
 
 struct Peer {
@@ -318,7 +319,7 @@ fn start(conn: u64, stream: UnixStream, poster: &Poster, alloc: Al) -> Result<()
                 if peer.closed.load(Ordering::Relaxed) {
                     break;
                 }
-                let result = w.write_all(&f).and_then(|()| w.flush());
+                let result = w.write_all(f.as_slice()).and_then(|()| w.flush());
                 drop(f);
                 peer.queued.fetch_sub(charge, Ordering::Relaxed);
                 if let Err(error) = result {
@@ -364,7 +365,7 @@ impl Frames {
             // Compact once per read, not once per message in a batch of small frames.
             if self.start != 0 {
                 let remaining = rest.len();
-                self.buf.copy_within(self.start.., 0);
+                self.buf.as_mut_slice().copy_within(self.start.., 0);
                 self.buf.truncate(remaining);
                 self.start = 0;
             }

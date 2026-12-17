@@ -42,8 +42,8 @@ impl App {
         }
         let w = self.world.world_ref();
         let kind = match session.agent.as_str() {
-            "claude" => *w.component_id::<model::Claude>(),
-            "codex" => *w.component_id::<model::Codex>(),
+            "claude" => w.component_id::<model::Claude>().0,
+            "codex" => w.component_id::<model::Codex>().0,
             agent => {
                 eprintln!("harness-native: external chat {}: provider {agent:?} has no transcript view", session.key);
                 return;
@@ -65,7 +65,7 @@ impl App {
                 let e = w.entity().set(model::Object { id: sid }).child_of(w.lookup(model::LOCAL));
                 e.add(model::ChatMode::id()).add(model::Pinned::id());
                 e.add((model::Status::id(), model::Exited::id()));
-                (sid, *e.id())
+                (sid, e.id().0)
             }
         };
         let e = w.entity_from_id(entity);
@@ -139,7 +139,7 @@ impl App {
                 card.entity().add(harness_native_ui_node_api::Offscreen::id());
                 card.entity().add(harness_native_ui_node_api::Hidden::id());
             } else {
-                for tag in [*w.component_id::<harness_native_ui_node_api::Clip>(), *w.component_id::<harness_native_ui_node_api::Placed>(), *w.component_id::<harness_native_ui_node_api::Offscreen>(), *w.component_id::<harness_native_ui_node_api::Hidden>()] {
+                for tag in [w.component_id::<harness_native_ui_node_api::Clip>().0, w.component_id::<harness_native_ui_node_api::Placed>().0, w.component_id::<harness_native_ui_node_api::Offscreen>().0, w.component_id::<harness_native_ui_node_api::Hidden>().0] {
                     if card.entity().has(tag) {
                         card.entity().remove(tag);
                     }
@@ -186,12 +186,12 @@ impl App {
     pub(super) fn external_inert_cell(row: View<'_>) {
         fn clear(e: EntityView<'_>, depth: usize) {
             if depth > 64 {
-                eprintln!("harness-native: external chat cell {} exceeds the read-only view depth of 64", *e.id());
+                eprintln!("harness-native: external chat cell {} exceeds the read-only view depth of 64", e.id().0);
                 e.add(harness_native_ui_node_api::Hidden::id());
                 return;
             }
             let w = e.world();
-            for tag in [*w.component_id::<harness_native_ui_input_api::Action>(), *w.component_id::<harness_native_ui_input_api::Pressable>(), *w.component_id::<harness_native_ui_input_api::Focusable>(), *w.component_id::<chat::GenOn>()] {
+            for tag in [w.component_id::<harness_native_ui_input_api::Action>().0, w.component_id::<harness_native_ui_input_api::Pressable>().0, w.component_id::<harness_native_ui_input_api::Focusable>().0, w.component_id::<chat::GenOn>().0] {
                 if e.has(tag) {
                     e.remove(tag);
                 }

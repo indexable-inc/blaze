@@ -917,36 +917,38 @@ mod tests {
     }
 
     #[test]
-    fn messages_round_trip() {
+    fn messages_round_trip() -> Result<(), crate::cbor::Error<TestHeap>> {
         let a = TestHeap;
         let up: AppUp<TestHeap> = AppUp::Pointer {
             view: 3,
             ev: Pointer { kind: PointerKind::Down, x: 1.5, y: 2.0, button: 0, clicks: 2, dx: 0.0, dy: 0.0, mods: mods::SHIFT },
         };
-        assert!(decode::<AppUp<_>, _>(&encode(&up, a), a).unwrap() == up);
+        assert!(decode::<AppUp<_>, _>(encode(&up, a).as_slice(), a)? == up);
         let down = KernelDown::Opened {
             req: 1,
             view: ViewInfo { view: 7, target: s("T"), size: [1280, 800], scale: 2.0, ..ViewInfo::default_in(a) },
         };
-        assert!(decode::<KernelDown<_>, _>(&encode(&down, a), a).unwrap() == down);
+        assert!(decode::<KernelDown<_>, _>(encode(&down, a).as_slice(), a)? == down);
         let ring: AppDown<TestHeap> = AppDown::Ring { view: 7, generation: 2, w: 2560, h: 1600, slots: 3 };
-        assert!(decode::<AppDown<_>, _>(&encode(&ring, a), a).unwrap() == ring);
+        assert!(decode::<AppDown<_>, _>(encode(&ring, a).as_slice(), a)? == ring);
         let open = AppUp::Open { req: 4, url: s("file:///a/index.html"), ui: true };
-        assert!(decode::<AppUp<_>, _>(&encode(&open, a), a).unwrap() == open);
+        assert!(decode::<AppUp<_>, _>(encode(&open, a).as_slice(), a)? == open);
         let msg = AppDown::Message { view: 7, msg: s(r#"{"t":"ready"}"#) };
-        assert!(decode::<AppDown<_>, _>(&encode(&msg, a), a).unwrap() == msg);
+        assert!(decode::<AppDown<_>, _>(encode(&msg, a).as_slice(), a)? == msg);
+        Ok(())
     }
 
     #[test]
-    fn a_view_that_is_not_ui_writes_no_ui_field() {
+    fn a_view_that_is_not_ui_writes_no_ui_field() -> Result<(), crate::cbor::Error<TestHeap>> {
         // The kernel's fixtures (KernelDown::Opened, Views) stay byte for byte what they were.
         let a = TestHeap;
         let plain = ViewInfo { view: 1, ..ViewInfo::default_in(a) };
         let ui = ViewInfo { ui: true, ..plain.clone() };
         let plain_bytes = encode(&plain, a);
-        assert!(!plain_bytes.windows(2).any(|w| w == b"ui"));
+        assert!(!plain_bytes.as_slice().windows(2).any(|w| w == b"ui"));
         assert!(encode(&ui, a) != plain_bytes);
-        assert!(decode::<ViewInfo<_>, _>(&encode(&ui, a), a).unwrap() == ui);
+        assert!(decode::<ViewInfo<_>, _>(encode(&ui, a).as_slice(), a)? == ui);
+        Ok(())
     }
 
     /// The exact names: the same FNV-1a 64 the inline loop computed before (offset 0xcbf29ce484222325, prime

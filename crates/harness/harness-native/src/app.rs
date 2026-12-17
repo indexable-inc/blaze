@@ -526,7 +526,7 @@ impl App {
         crate::look::install(w);
         harness_native_ui_draw::install(w);
         // den-native-hover: each hoverable's hover spring toward whether the pointer is on it.
-        let app_id = *app.id();
+        let app_id = app.id().0;
         world.system_named::<&mut HoverAmt>("Hover").each_iter(move |it, row, h| {
             let (e, w) = (it.entity(row), it.world());
             // On it, or on a part of it that takes the pointer itself (a row's disclosure chevron, a control deep in a
@@ -822,7 +822,7 @@ impl App {
     }
 
     fn selected(&self) -> Option<u64> {
-        model::selected(self.world.world_ref()).map(|e| *e.id())
+        model::selected(self.world.world_ref()).map(|e| e.id().0)
     }
 
     fn session_of(&self, e: u64) -> Option<u64> {
@@ -833,7 +833,7 @@ impl App {
         let mut found = None;
         self.world.new_query::<&model::Object>().each_entity(|e, o| {
             if o.id == sid {
-                found = Some(*e.id());
+                found = Some(e.id().0);
             }
         });
         found
@@ -841,16 +841,16 @@ impl App {
 
     fn status_of(&self, e: u64) -> &'static str {
         let w = self.world.world_ref();
-        let t = w.entity_from_id(e).target(model::Status::id(), 0).map_or(0, |t| *t.id());
-        if t == *w.component_id::<model::Exited>() {
+        let t = w.entity_from_id(e).target(model::Status::id(), 0).map_or(0, |t| t.id().0);
+        if t == w.component_id::<model::Exited>().0 {
             "exited"
-        } else if t == *w.component_id::<model::Lost>() {
+        } else if t == w.component_id::<model::Lost>().0 {
             "lost"
-        } else if t == *w.component_id::<model::Killed>() {
+        } else if t == w.component_id::<model::Killed>().0 {
             "killed"
-        } else if t == *w.component_id::<model::Pending>() {
+        } else if t == w.component_id::<model::Pending>().0 {
             "pending"
-        } else if t == *w.component_id::<model::Skipped>() {
+        } else if t == w.component_id::<model::Skipped>().0 {
             "skipped"
         } else {
             "running"
@@ -908,7 +908,7 @@ impl App {
             for v in events {
                 let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
                     .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a)))?;
-                bytes.extend_from_slice(&ev.frame(a).map_err(|e| format!("framing fixture event: {e}"))?);
+                bytes.extend_from_slice(ev.frame(a).map_err(|e| format!("framing fixture event: {e}"))?.as_slice());
             }
             // Reject a bad recording while the fixture loader can still stop the shot.
             let mut transcript = chat::wire::Transcript::new_in(a);
@@ -1017,7 +1017,7 @@ impl App {
         let up = w
             .lookup(model::LOCAL)
             .target(model::Link::id(), 0)
-            .is_some_and(|t| *t.id() == *w.component_id::<model::Up>());
+            .is_some_and(|t| t.id().0 == w.component_id::<model::Up>().0);
         self.sync_marks(up);
         let w = self.world.world_ref();
         let rows = match model::tree_in(w, self.alloc) {
@@ -1027,6 +1027,7 @@ impl App {
                 return;
             }
         };
+        let rows = rows.as_slice();
         // Learn's tutor is plumbing, never a row: a session by the name the app gives its tutor (app/learn.rs) is closed
         // out of the tree, running or ended.
         // Closed as cmd+W closes (in `closed`, which the marks are kept from every frame): a tag alone would be taken off
@@ -1103,7 +1104,7 @@ impl App {
             let mut found = None;
             self.world.new_query::<&model::Run>().each_entity(|e, r| {
                 if r.n == n {
-                    found = Some(*e.id());
+                    found = Some(e.id().0);
                 }
             });
             let found = match (found, k) {
@@ -1111,7 +1112,7 @@ impl App {
                     let mut stage = None;
                     w.entity_from_id(run).each_child(|c| {
                         if c.try_cloned::<&model::StageNo>().is_some_and(|s| s.k == k) {
-                            stage = Some(*c.id());
+                            stage = Some(c.id().0);
                         }
                     });
                     stage
@@ -1131,18 +1132,18 @@ impl App {
             .try_cloned::<&model::Device>()
             .map(|d| d.host.as_str().to_owned())
             .unwrap_or_default();
-        let link = dev.target(model::Link::id(), 0).map_or(0, |t| *t.id());
-        let link_word = if link == *w.component_id::<model::Up>() {
+        let link = dev.target(model::Link::id(), 0).map_or(0, |t| t.id().0);
+        let link_word = if link == w.component_id::<model::Up>().0 {
             format!("{}", rows.len())
-        } else if link == *w.component_id::<model::Down>() {
+        } else if link == w.component_id::<model::Down>().0 {
             "offline".to_owned()
-        } else if link == *w.component_id::<model::Refused>() {
+        } else if link == w.component_id::<model::Refused>().0 {
             "refused".to_owned()
         } else {
             "connecting".to_owned()
         };
         let collapsed = model::folded(dev);
-        device.action(&format!("device:toggle:{}", *dev.id()));
+        device.action(&format!("device:toggle:{}", dev.id().0));
         device.set(harness_native_ui_input_api::Tooltip { text: format!("{} {host} · {} this device's sessions and agents", if collapsed { "Expand" } else { "Collapse" }, if collapsed { "Show" } else { "Hide" }).as_str().into() });
         if let Some(disclosure) = device.part("disclosure") {
             disclosure.icon(if collapsed { "" } else { "" });
@@ -1152,7 +1153,7 @@ impl App {
         }
         if let Some(n) = device.part("count") {
             // How many objects, on the header's hover; the link's trouble (offline, refused, connecting) always.
-            crate::look::hover_show(n.text(&link_word).entity(), 0, link != *w.component_id::<model::Up>());
+            crate::look::hover_show(n.text(&link_word).entity(), 0, link != w.component_id::<model::Up>().0);
         }
         // The refusal in words (which daemon, `harness stop`), in place of a spinner that never ends.
         let why = dev.try_cloned::<&model::LinkError>().map(|e| e.text.as_str().to_owned()).unwrap_or_default();
@@ -1172,7 +1173,7 @@ impl App {
                 return;
             }
         };
-        let info: Vec<(String, &str, model::Row)> = visible.iter().copied()
+        let info: Vec<(String, &str, model::Row)> = visible.as_slice().iter().copied()
             // A chat nothing was ever asked in is no row: it says nothing a person would come back to (only the one in
             // front shows).
             .filter(|r| {
@@ -1372,7 +1373,7 @@ impl App {
         let sel = self.selected();
         let (title, _subtitle) = match sel.map(|e| w.entity_from_id(e)) {
             Some(o) => {
-                let e = *o.id();
+                let e = o.id().0;
                 let kind = model::kind_name(o);
                 let name = o
                     .try_cloned::<&model::Name>()
@@ -1461,17 +1462,17 @@ impl App {
             .new_query::<&model::Object>()
             .each_entity(|e, o| {
                 if self.external_session(o.id).is_none() {
-                    objs.push((*e.id(), format!("s{}", o.id)));
+                    objs.push((e.id().0, format!("s{}", o.id)));
                 }
             });
         self.world
             .new_query::<&model::Run>()
-            .each_entity(|e, r| objs.push((*e.id(), format!("r{}", r.n))));
+            .each_entity(|e, r| objs.push((e.id().0, format!("r{}", r.n))));
         for (e, key) in &objs {
             let e = w.entity_from_id(*e);
             for (on, tag) in [
-                (self.closed.contains(key), *w.component_id::<model::Closed>()),
-                (self.pinned.contains(key), *w.component_id::<model::Pinned>()),
+                (self.closed.contains(key), w.component_id::<model::Closed>().0),
+                (self.pinned.contains(key), w.component_id::<model::Pinned>().0),
             ] {
                 if e.has(tag) != on {
                     if on {
@@ -1663,7 +1664,7 @@ impl App {
             })
             .collect();
         let Some(objects) = self.objects() else { return out };
-        for (i, &(e, _)) in objects.iter().enumerate() {
+        for (i, &(e, _)) in objects.as_slice().iter().enumerate() {
             let o = w.entity_from_id(e);
             let name =
                 o.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).unwrap_or_default();
@@ -1692,7 +1693,7 @@ impl App {
                 return out;
             }
         };
-        for e in archived.iter().rev().copied() {
+        for e in archived.as_slice().iter().rev().copied() {
             let o = w.entity_from_id(e);
             let name = o
                 .try_cloned::<&model::Name>()
@@ -1717,7 +1718,7 @@ impl App {
             let mut runs: Vec<(u64, u64)> = Vec::new();
             self.world.new_query::<&model::Run>().each_entity(|e, r| {
                 if !e.has(model::Archived::id()) {
-                    runs.push((r.n, *e.id()));
+                    runs.push((r.n, e.id().0));
                 }
             });
             runs.sort_unstable_by(|a, b| b.cmp(a));
@@ -1901,7 +1902,7 @@ impl App {
     /// Every act.Spawn action (scene/20-keys.flecs and the user's keys.flecs), in their order.
     fn spawns(&self) -> Vec<Pick> {
         let w = self.world.world_ref();
-        let ctx = w.try_lookup(crate::keys::PICKER).map(|e| *e.id());
+        let ctx = w.try_lookup(crate::keys::PICKER).map(|e| e.id().0);
         self.keymap
             .acts
             .iter()
@@ -2255,7 +2256,7 @@ impl App {
         // attach, so their `busy` flags are not completion evidence. A lost link or vanished session is silent.
         {
             let w = self.world.world_ref();
-            let up = w.lookup(model::LOCAL).target(model::Link::id(), 0).is_some_and(|s| *s.id() == *w.component_id::<model::Up>());
+            let up = w.lookup(model::LOCAL).target(model::Link::id(), 0).is_some_and(|s| s.id().0 == w.component_id::<model::Up>().0);
             let chats = self.chats.borrow();
             let mut snapshot = Vec::new(); // alloc: this frame's complete daemon chat snapshot
             if up {
@@ -2263,7 +2264,7 @@ impl App {
                     if !e.has(model::ChatMode::id()) || self.external_session(object.id).is_some() {
                         return;
                     }
-                    let status = self.status_of(*e.id());
+                    let status = self.status_of(e.id().0);
                     if !matches!(status, "running" | "exited" | "killed") {
                         return;
                     }
@@ -2541,7 +2542,7 @@ impl App {
     /// `await on.click(this)` wakes, and what it asks for (`hn.act`) runs with the actions.
     fn forward_clicks(&mut self) {
         let mut hit = Vec::new();
-        self.world.new_query::<&Activated>().each_entity(|e, _| hit.push(*e.id()));
+        self.world.new_query::<&Activated>().each_entity(|e, _| hit.push(e.id().0));
         for e in hit {
             script::click(&self.world, e, self.press.1.alt);
         }
@@ -2681,7 +2682,7 @@ impl App {
     // ---- drawing ----
 
     fn emit(&mut self, main: &mut Draw, sc: f32, upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8])) {
-        let held = self.world.lookup(APP).target(Pressed::id(), 0).map(|t| *t.id());
+        let held = self.world.lookup(APP).target(Pressed::id(), 0).map(|t| t.id().0);
         let alloc = self.alloc;
         let painted = with alloc = alloc { harness_native_ui_draw::painted_in(self.world.world_ref()) };
         let painted = match painted {
@@ -2865,6 +2866,7 @@ impl App {
                 return;
             }
         };
+        let rows = rows.as_slice();
         if rows.is_empty() {
             return;
         }
@@ -2939,7 +2941,7 @@ impl App {
                 .entity_from_id(e)
                 .parent()
                 .filter(|p| p.has(model::Object::id()))
-                .map(|p| *p.id());
+                .map(|p| p.id().0);
             self.archive_object(e);
             self.select(up);
             return;
@@ -2947,6 +2949,7 @@ impl App {
         let Some(sid) = self.session_of(e) else { return };
         // The next object takes its place.
         let Some(objs) = self.objects() else { return };
+        let objs = objs.as_slice();
         let next = objs
             .iter()
             .position(|&(o, _)| o == e)
@@ -3391,43 +3394,44 @@ mod tests {
     /// Property: a device fold hides every descendant, including a selected agent, without changing runtime,
     /// selection or individual session folds. Restoring the device restores the exact row list; devices are independent.
     #[test]
-    fn device_header_fold_hides_agents_and_restores_the_group() {
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+    fn device_header_fold_hides_agents_and_restores_the_group() -> Result<(), String> {
+        let world = scene_world()?;
         let w = world.world_ref();
         let local = w.entity_named(model::LOCAL).set(model::Device { host: "local".into(), sock: "/local.sock".into() });
         let other = w.entity().set(model::Device { host: "server".into(), sock: "/server.sock".into() });
         let session = w.entity().child_of(local).set(model::Object { id: 1 }).add((model::Kind::id(), model::Claude::id())).add((model::Status::id(), model::Running::id()));
         let agent = w.entity().child_of(session).set(model::Object { id: 2 }).add((model::Kind::id(), model::Codex::id())).add((model::Status::id(), model::Running::id()));
-        model::set_folded(w, *session.id(), false);
-        model::select(w, Some(*agent.id()));
+        model::set_folded(w, session.id().0, false);
+        model::select(w, Some(agent.id().0));
         let a = blaze_own::testing::heap().alloc();
-        let visible = || model::rows_in(w, model::now_ms(), a).expect("sidebar rows");
-        let objects = || model::tree_in(w, a).expect("object tree");
-        let rows = visible();
-        let inventory = objects();
-        assert_eq!(rows.iter().map(|r| r.e).collect::<Vec<_>>(), [*session.id(), *agent.id()]);
+        let visible = || model::rows_in(w, model::now_ms(), a).map_err(|e| format!("sidebar rows: {e}"));
+        let objects = || model::tree_in(w, a).map_err(|e| format!("object tree: {e}"));
+        let rows = visible()?;
+        let inventory = objects()?;
+        assert_eq!(rows.as_slice().iter().map(|r| r.e).collect::<Vec<_>>(), [session.id().0, agent.id().0]);
         assert!(!model::folded(local) && !model::folded(other), "device groups start expanded");
-        model::set_folded(w, *local.id(), true);
-        assert!(visible().is_empty(), "the selected agent cannot escape its collapsed device");
-        assert_eq!(objects()[..], inventory[..], "folding affects presentation, not inventory");
-        assert_eq!(model::selected(w).map(|e| *e.id()), Some(*agent.id()));
+        model::set_folded(w, local.id().0, true);
+        assert!(visible()?.as_slice().is_empty(), "the selected agent cannot escape its collapsed device");
+        assert_eq!(objects()?.as_slice(), inventory.as_slice(), "folding affects presentation, not inventory");
+        assert_eq!(model::selected(w).map(|e| e.id().0), Some(agent.id().0));
         assert!(!model::folded(session), "the session's own disclosure stays open");
         for e in [session, agent] {
-            assert!(e.is_alive() && e.target(model::Status::id(), 0).is_some_and(|s| *s.id() == *w.component_id::<model::Running>()));
+            assert!(e.is_alive() && e.target(model::Status::id(), 0).is_some_and(|s| s.id().0 == w.component_id::<model::Running>().0));
         }
         assert!(!model::folded(other));
-        model::set_folded(w, *local.id(), false);
-        assert_eq!(visible()[..], rows[..]);
-        model::set_folded(w, *other.id(), true);
-        assert_eq!(visible()[..], rows[..], "another device's fold leaves this group alone");
+        model::set_folded(w, local.id().0, false);
+        assert_eq!(visible()?.as_slice(), rows.as_slice());
+        model::set_folded(w, other.id().0, true);
+        assert_eq!(visible()?.as_slice(), rows.as_slice(), "another device's fold leaves this group alone");
         assert!(!model::folded(local));
+        Ok(())
     }
 
     /// List metadata covers all agents without attaching any transcript; a legacy daemon's absent field stays unknown.
     #[test]
-    fn list_context_updates_every_agent_without_transcript_subscriptions() {
+    fn list_context_updates_every_agent_without_transcript_subscriptions() -> Result<(), String> {
         let a = blaze_own::testing::heap().shared();
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = scene_world()?;
         let mail = model::Mailbox::default();
         let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         let rows = |used: u64| blaze_data::value!(in a; [
@@ -3454,22 +3458,22 @@ mod tests {
         // The list fingerprint must cover every field reconciliation reads, including nested context and unrelated
         // metadata-only edits. Keep the rest identical so no other field can accidentally invalidate the cache for it.
         let mut changed = rows(12000);
-        blaze_data::pointer::set(&mut changed, "/0/context/updated_ms", blaze_data::value!(in a; 101u64), a).unwrap();
+        blaze_data::pointer::set(&mut changed, "/0/context/updated_ms", blaze_data::value!(in a; 101u64), a).map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.updated_ms), Some(101));
-        blaze_data::pointer::set(&mut changed, "/0/context/window", blaze_data::value!(in a; 240000u64), a).unwrap();
+        blaze_data::pointer::set(&mut changed, "/0/context/window", blaze_data::value!(in a; 240000u64), a).map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1).map(|c| c.window), Some(240000));
         let mut first = None;
-        world.new_query::<&model::Object>().each_entity(|e, o| { if o.id == 1 { first = Some(*e.id()); } });
-        let first = world.entity_from_id(first.expect("the first agent remains listed"));
-        blaze_data::pointer::set(&mut changed, "/0/effort", blaze_data::value!(in a; "high"), a).unwrap();
+        world.new_query::<&model::Object>().each_entity(|e, o| { if o.id == 1 { first = Some(e.id().0); } });
+        let first = world.entity_from_id(first.ok_or("first agent missing from list")?);
+        blaze_data::pointer::set(&mut changed, "/0/effort", blaze_data::value!(in a; "high"), a).map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed.clone()));
         world.progress_time(1.0 / 60.0);
         assert_eq!(first.try_cloned::<&model::AgentModel>().map(|m| m.effort.as_str().to_owned()).as_deref(), Some("high"));
-        blaze_data::pointer::set(&mut changed, "/0/label", blaze_data::value!(in a; "Renamed chat"), a).unwrap();
+        blaze_data::pointer::set(&mut changed, "/0/label", blaze_data::value!(in a; "Renamed chat"), a).map_err(|e| format!("{e:?}"))?;
         mail.send(list_msg(changed));
         world.progress_time(1.0 / 60.0);
         assert_eq!(first.try_cloned::<&model::Name>().map(|n| n.s.as_str().to_owned()).as_deref(), Some("Renamed chat"));
@@ -3477,6 +3481,7 @@ mod tests {
         world.progress_time(1.0 / 60.0);
         assert_eq!(context(1), None, "old daemons omit usage, rather than reporting zero percent");
         assert!(chats.borrow().is_empty());
+        Ok(())
     }
 
     /// Property `stalled-inbox-holds-one-tree`: while no frame takes the mail (a window out of sight, so its display link
@@ -3485,9 +3490,9 @@ mod tests {
     /// app to 176 GB); and the frame that comes after applies the newest of each, so the world's entities are the same
     /// as after a frame per change.
     #[test]
-    fn stalled_inbox_holds_one_tree() {
+    fn stalled_inbox_holds_one_tree() -> Result<(), String> {
         let a = blaze_own::testing::heap().shared();
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = scene_world()?;
         let mail = model::Mailbox::default();
         let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail.send(model::Msg::Link(model::LinkState::Up));
@@ -3510,7 +3515,7 @@ mod tests {
         assert_eq!(title.as_deref(), Some(format!("t{}", changes - 1).as_str()), "the newest list was applied");
 
         // The same changes, a frame after each: the world ends with as many entities.
-        let world2 = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world2 = scene_world()?;
         let mail2 = model::Mailbox::default();
         let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone(), a, model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail2.send(model::Msg::Link(model::LinkState::Up));
@@ -3521,6 +3526,7 @@ mod tests {
             world2.progress_time(1.0 / 60.0);
         }
         assert_eq!(world2.world_ref().alive_count(), stalled, "a stalled inbox ends with the same world");
+        Ok(())
     }
 
     /// Zoom is a uniform scale with nothing sliding: a MatchedGeometry pill (the test's own: the picker's highlight
@@ -3530,9 +3536,9 @@ mod tests {
     /// matched geometry runs before layout in a pass (flecs orders a phase by recycled entity ids: it read the last pass's
     /// places) or slides across a change of room. Headless (the scene world, layout and motion; no window, Metal or daemon).
     #[test]
-    fn zoom_lands_the_pill_on_its_row() {
+    fn zoom_lands_the_pill_on_its_row() -> Result<(), String> {
         use harness_native_ui_motion_api::Drawn;
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_motion::install(w);
@@ -3547,7 +3553,7 @@ mod tests {
             world.progress_time(1.0 / 60.0);
         };
         let picker = View::root(w, "hn.Picker");
-        let items = picker.part("card").and_then(|c| c.part("items")).expect("hn.Picker's card.items");
+        let items = picker.part("card").and_then(|c| c.part("items")).ok_or("missing hn.Picker card.items")?;
         let rows: Vec<View<'_>> = (0..3).map(|_| items.child("hn.PickRowLook")).collect();
         fn pill_on<'a>(row: View<'a>) -> View<'a> {
             let pill = row.child("hn.PickPill");
@@ -3563,17 +3569,17 @@ mod tests {
         let pill = pill_on(rows[1]);
         frame(1.0);
         frame(1.0);
-        let drawn = |p: View<'_>| p.entity().try_cloned::<&Drawn>().expect("the pill is drawn");
-        let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().expect("laid out");
-        assert!((drawn(pill).y - laid(rows[1]).y).abs() > 1.0, "mid-slide before the zoom");
-        let card = picker.part("card").expect("card");
-        let at1 = laid(card);
+        let drawn = |p: View<'_>| p.entity().try_cloned::<&Drawn>().ok_or("undrawn pill");
+        let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().ok_or("missing layout");
+        assert!((drawn(pill)?.y - laid(rows[1])?.y).abs() > 1.0, "mid-slide before the zoom");
+        let card = picker.part("card").ok_or("missing card")?;
+        let at1 = laid(card)?;
         // cmd+= to 1.25: the room shrinks, the card recentres, the pill lands on its row in this frame.
         let z = 1.25;
         frame(z);
-        let (d, r) = (drawn(pill), laid(rows[1]));
+        let (d, r) = (drawn(pill)?, laid(rows[1])?);
         assert_eq!((d.x, d.y, d.w, d.h), (r.x, r.y, r.w, r.h), "the pill slid across the zoom");
-        let at = laid(card);
+        let at = laid(card)?;
         assert_eq!((at.w, at.h), (at1.w, at1.h), "the card keeps its size in view points (z times it in window points)");
         assert!(((at.x + at.w * 0.5) * z - win_w * 0.5).abs() < 1e-2, "centred in the window at the zoom");
         // The next frame, in the same room, moving the selection slides again.
@@ -3581,7 +3587,8 @@ mod tests {
         let pill = pill_on(rows[2]);
         frame(z);
         frame(z);
-        assert!((drawn(pill).y - laid(rows[2]).y).abs() > 1.0, "a selection still slides");
+        assert!((drawn(pill)?.y - laid(rows[2])?.y).abs() > 1.0, "a selection still slides");
+        Ok(())
     }
 
     /// A step's own share is read from its words; a path or a date is not one.
@@ -3595,9 +3602,9 @@ mod tests {
 
     /// The scene's sound reads whole: every step item has a cue, `ready` and `done` ring, and every mood of the ladder is there.
     #[test]
-    fn the_scenes_sound_reads() {
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
-        let (level, music, ambient, rain, cues, moods, songs) = scene_sound(world.world_ref()).unwrap_or_else(|e| panic!("{e}"));
+    fn the_scenes_sound_reads() -> Result<(), String> {
+        let world = scene_world()?;
+        let (level, music, ambient, rain, cues, moods, songs) = scene_sound(world.world_ref())?;
         assert!(songs.len() >= 5 && songs.iter().all(|s| s.bars >= 16 && s.scale.len() >= 5 && s.chords.len() >= 4), "the songs: {:?}", songs.iter().map(|s| &s.name).collect::<Vec<_>>());
         // A song's own part stands in for a mood's part of that name, so every one must be a part some mood has.
         for s in &songs {
@@ -3613,6 +3620,7 @@ mod tests {
         for mood in ["rest", "calm", "flow", "drive", "battle"] {
             assert!(moods.get(mood).is_some_and(|m| m.tempo > 0.0 && m.parts.len() >= 2 && m.parts.iter().all(|p| p.level > 0.0 && !p.instrument.partials.is_empty() || p.instrument.noise > 0.0)), "mood {mood} is missing or has no parts");
         }
+        Ok(())
     }
 
     /// Every scene script loads, headless (no window, Metal or daemon): the tokens, the primitives, the harness scene and
@@ -3620,8 +3628,8 @@ mod tests {
     /// component it sets, or an entity named by a script keyword, fails here with flecs's error instead of at launch.
     /// `cargo test -p harness-native scenes_load`.
     #[test]
-    fn scenes_load() {
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+    fn scenes_load() -> Result<(), String> {
+        let world = scene_world()?;
         for root in crate::keys::ROOTS {
             world.entity_named(root).add(flecs::OrderedChildren::ID);
         }
@@ -3632,7 +3640,7 @@ mod tests {
         for prefab in ["hn.Tree", "hn.Terminal", "ui.TextArea", "ui.field.GrowingTextArea"] {
             let v = View::root(world.world_ref(), prefab);
             for part in ["track_y", "knob_y", "track_x", "knob_x"] {
-                let p = v.part(part).unwrap_or_else(|| panic!("{prefab} has no scroller part {part}"));
+                let p = v.part(part).ok_or_else(|| format!("{prefab} has no scroller part {part}"))?;
                 assert!(p.entity().has(harness_native_ui_layout_api::ScrollerPart::id()), "{prefab}.{part} is no ScrollerPart");
             }
             let c = v.entity().try_cloned::<&harness_native_ui_layout_api::Scroller>();
@@ -3675,7 +3683,7 @@ mod tests {
         // The scene's modules are modules, and the inline vocabulary has what the painter and a press read
         // (harness_native_render::inline).
         let w = world.world_ref();
-        let module = w.try_lookup("flecs::core::Module").expect("flecs has no flecs.core.Module");
+        let module = w.try_lookup("flecs::core::Module").ok_or("flecs has no flecs.core.Module")?;
         for m in ["ui::inline", "hn::chat_status", "hn::tree"] {
             assert!(w.try_lookup(m).is_some_and(|e| e.has(module)), "{m} is not a module");
         }
@@ -3699,6 +3707,7 @@ mod tests {
         ] {
             let _ = crate::look::tone(w, role);
         }
+        Ok(())
     }
 
     /// The colour of a brace `{...}` at the start of `s` when it is a colour literal: four plain numbers (`{0.1, 0.1,
@@ -3722,7 +3731,7 @@ mod tests {
     /// no Rust in this crate builds an `Rgba` from numbers: each names a role (`Fill: $tone_card`, `look::tone(w, "card")`).
     /// `cargo test -p harness-native no_raw_colours`.
     #[test]
-    fn no_raw_colours() {
+    fn no_raw_colours() -> Result<(), String> {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let roots = [
             here.join("src"),
@@ -3737,9 +3746,9 @@ mod tests {
         let mut files = Vec::new();
         let mut dirs: Vec<std::path::PathBuf> = roots.to_vec();
         while let Some(d) = dirs.pop() {
-            let entries = std::fs::read_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+            let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
             for entry in entries {
-                let p = entry.unwrap_or_else(|e| panic!("{}: {e}", d.display())).path();
+                let p = entry.map_err(|e| format!("{}: {e}", d.display()))?.path();
                 if p.is_dir() {
                     dirs.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") {
@@ -3751,7 +3760,7 @@ mod tests {
         assert!(files.iter().any(|f| f.ends_with("src/scene/widgets/frame.rs")), "found no scene modules under {roots:?}");
         let mut bad = Vec::new();
         for f in files.iter().filter(|f| !allowed.iter().any(|a| f.ends_with(a))) {
-            let src = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+            let src = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
             for (i, line) in src.lines().enumerate() {
                 // A Rust file's tests (at its end) may build what they check.
                 if line.trim_start().starts_with("#[cfg(test)]") {
@@ -3770,6 +3779,7 @@ mod tests {
              role to src/scene/tokens.rs and hn.Theme if none fits):\n{}",
             bad.join("\n")
         );
+        Ok(())
     }
 
     /// The raw-colour check sees both literal shapes and lets a Padding by.
@@ -3787,11 +3797,11 @@ mod tests {
     /// a stand-in at the flow's start and writes that corner into its `Laid`: its window jumped to the pane's top-left as
     /// it faded. A row in a flow still folds away as it goes (the control).
     #[test]
-    fn leaving_overlay_stays_out_of_the_flow() {
+    fn leaving_overlay_stays_out_of_the_flow() -> Result<(), String> {
         use harness_native_ui_layout_api::Collapse;
         use harness_native_ui_motion_api::{Leaving, Transition};
         use harness_native_ui_node_api::{Clip, Placed};
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = scene_world()?;
         let slot = View::root(world.world_ref(), "ui.Node");
         // The app's own overlays have no Transition (they are gone at once); the test gives the card one, as a placed
         // overlay that fades out would have.
@@ -3804,5 +3814,6 @@ mod tests {
         let row = slot.child("ui.Row").set(Transition::default());
         view::leave(row);
         assert!(row.entity().has(Collapse::id()), "a leaving row in a flow no longer folds away");
+        Ok(())
     }
 }

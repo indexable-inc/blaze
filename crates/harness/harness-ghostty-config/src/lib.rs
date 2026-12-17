@@ -54,12 +54,8 @@ impl<'a, T> OwnedVec<'a, T> {
     pub fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
         with alloc = self.alloc { self.values.try_push(value).map_err(|r| r.why) }
     }
-}
 
-impl<T> core::ops::Deref for OwnedVec<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
+    pub fn as_slice(&self) -> &[T] {
         self.values.as_slice()
     }
 }
@@ -88,6 +84,7 @@ impl<T: Eq> Eq for OwnedVec<'_, T> {}
 #[cfg(test)]
 mod tests {
     use blaze_own::HostPath;
+    use bstd::test::expect_ok;
 
     use super::*;
     use crate::load::{Event, Load, Loaded, Need, Warning};
@@ -111,13 +108,13 @@ mod tests {
     }
 
     fn bytes<'a>(p: &str, alloc: Alloc<'a>) -> config::PathBytes<'a> {
-        OwnedVec::try_from_bytes(p.as_bytes(), alloc).expect("path")
+        expect_ok(OwnedVec::try_from_bytes(p.as_bytes(), alloc))
     }
 
     fn list<'a>(ps: &[&str], alloc: Alloc<'a>) -> OwnedVec<'a, config::PathBytes<'a>> {
         let mut v = OwnedVec::new(alloc);
         for p in ps {
-            v.try_push(bytes(p, alloc)).expect("path list");
+            expect_ok(v.try_push(bytes(p, alloc)));
         }
         v
     }
@@ -129,13 +126,13 @@ mod tests {
     fn run<'a>(src: &Sources<'a>, files: &Files<'_>, alloc: Alloc<'a>) -> Loaded<'a> {
         let mut m = Load::new(src, alloc);
         loop {
-            let got = match m.next_effect().ok().expect("next_effect") {
+            let got = match expect_ok(m.next_effect()) {
                 Some(Need::Read(path)) => files.get(path),
                 None => break,
             };
-            m.step(Event::Read(got)).ok().expect("step");
+            expect_ok(m.step(Event::Read(got)));
         }
-        m.finish().ok().expect("finish")
+        expect_ok(m.finish())
     }
 
     #[test]
@@ -154,10 +151,9 @@ mod tests {
         ]);
         let src = sources(&["/d/config"], &["/d/themes"], &["/d/override"], alloc);
         let Loaded { config: c, warnings } = run(&src, &files, alloc);
-        assert!(warnings.is_empty(), "`?missing` is optional");
+        assert!(warnings.as_slice().is_empty(), "`?missing` is optional");
         assert!(c.found);
-        assert_eq!(c.font_family.len(), 1);
-        assert!(c.font_family[0].as_str() == "Berkeley Mono");
+        assert!(matches!(c.font_family.as_slice(), [family] if family.as_str() == "Berkeley Mono"));
         assert_eq!(c.font_size, Some(13.0));
         assert_eq!(c.padding_x, Some((5.0, 5.0)));
         assert_eq!(c.padding_y, Some((3.0, 7.0)));
@@ -197,20 +193,20 @@ mod tests {
         let files = Files(&[("/d/config", "config-file = gone\ntheme = nowhere\n")]);
         let src = sources(&["/d/config"], &["/d/themes"], &[], alloc);
         let warnings = run(&src, &files, alloc).warnings;
-        assert!(matches!(&warnings[0], Warning::MissingInclude { path, .. } if &path[..] == b"/d/gone"));
-        assert!(matches!(&warnings[1], Warning::ThemeNotFound { name } if name.as_str() == "nowhere"));
-        assert_eq!(warnings.len(), 3, "the dark and the light half each looked: {}", warnings.len());
+        assert!(matches!(warnings.as_slice().first(), Some(Warning::MissingInclude { path, .. }) if path.as_slice() == b"/d/gone"));
+        assert!(matches!(warnings.as_slice().get(1), Some(Warning::ThemeNotFound { name }) if name.as_str() == "nowhere"));
+        assert_eq!(warnings.as_slice().len(), 3, "the dark and the light half each looked: {}", warnings.as_slice().len());
     }
 
     #[test]
     fn standard_places_follow_the_environment() {
         let alloc = blaze_own::testing::heap().alloc();
         let places = Places { home: b"/Users/u", xdg_config_home: None, harness_home: Some(b"/h"), ghostty_resources_dir: None };
-        let s = Sources::standard(&places, alloc).ok().expect("alloc");
-        assert!(&s.configs[0][..] == b"/Users/u/.config/ghostty/config.ghostty");
-        assert!(&s.configs[3][..] == b"/Users/u/Library/Application Support/com.mitchellh.ghostty/config");
-        assert!(&s.overrides[0][..] == b"/h/theme");
-        assert_eq!(s.theme_dirs.len(), 2);
+        let s = expect_ok(Sources::standard(&places, alloc));
+        assert!(s.configs.as_slice().first().is_some_and(|path| path.as_slice() == b"/Users/u/.config/ghostty/config.ghostty"));
+        assert!(s.configs.as_slice().get(3).is_some_and(|path| path.as_slice() == b"/Users/u/Library/Application Support/com.mitchellh.ghostty/config"));
+        assert!(s.overrides.as_slice().first().is_some_and(|path| path.as_slice() == b"/h/theme"));
+        assert_eq!(s.theme_dirs.as_slice().len(), 2);
     }
 
     /// The places come from the `Env` grant handed in: an empty `$XDG_CONFIG_HOME` is unset, a
@@ -222,7 +218,7 @@ mod tests {
         use bstd::env::{Env, Vars};
         let shared = blaze_own::testing::heap().shared();
         let env = Env::from_vars(Vars::from_pairs_in(&[("HOME", "/Users/u"), ("XDG_CONFIG_HOME", ""), ("HARNESS_HOME", "/h")], shared));
-        let places = places_from(&env).ok().expect("every variable may be read");
+        let places = expect_ok(places_from(&env));
         assert!(places.home == b"/Users/u");
         assert!(places.xdg_config_home.is_none(), "an empty $XDG_CONFIG_HOME is unset");
         assert!(places.harness_home == Some(&b"/h"[..]));
@@ -232,7 +228,7 @@ mod tests {
         let narrowed = env.only(&[bstd::var!("HOME")]);
         assert!(matches!(places_from(&narrowed), Err(EnvError::NotAllowed { var: Var::XdgConfigHome })));
         let dark = Env::from_vars(Vars::from_pairs_in(&[("HARNESS_NATIVE_APPEARANCE", "dark")], shared));
-        let mut appearance = Appearance::from_grant(&dark).ok().expect("may read the appearance");
+        let mut appearance = expect_ok(Appearance::from_grant(&dark));
         assert_eq!(appearance.dark(0).ok(), Some(true));
     }
 

@@ -340,7 +340,7 @@ impl<'a> Config<'a> {
 
     /// Every file read or looked for.
     pub fn watched(&self) -> impl Iterator<Item = &HostPath> + '_ {
-        self.watched.iter().map(|p| HostPath::from_bytes(p))
+        self.watched.as_slice().iter().map(|p| HostPath::from_bytes(p.as_slice()))
     }
 }
 
@@ -422,7 +422,7 @@ impl<'a> Sources<'a> {
         let home = places.home;
         let xdg = match places.xdg_config_home {
             Some(x) => join_in(x, b"ghostty", alloc)?,
-            None => join_in(&join_in(home, b".config", alloc)?, b"ghostty", alloc)?,
+            None => join_in(join_in(home, b".config", alloc)?.as_slice(), b"ghostty", alloc)?,
         };
         let app = join_in(home, b"Library/Application Support/com.mitchellh.ghostty", alloc)?;
         let harness = match places.harness_home {
@@ -430,18 +430,18 @@ impl<'a> Sources<'a> {
             None => join_in(home, b".harness", alloc)?,
         };
         let mut theme_dirs = OwnedVec::try_with_capacity(3, alloc)?;
-        theme_dirs.try_push(join_in(&xdg, b"themes", alloc)?)?;
+        theme_dirs.try_push(join_in(xdg.as_slice(), b"themes", alloc)?)?;
         if let Some(r) = places.ghostty_resources_dir {
             theme_dirs.try_push(join_in(r, b"themes", alloc)?)?;
         }
         theme_dirs.try_push(join_in(b"", b"/Applications/Ghostty.app/Contents/Resources/ghostty/themes", alloc)?)?;
         let mut configs = OwnedVec::try_with_capacity(4, alloc)?;
-        configs.try_push(join_in(&xdg, b"config.ghostty", alloc)?)?;
-        configs.try_push(join_in(&xdg, b"config", alloc)?)?;
-        configs.try_push(join_in(&app, b"config.ghostty", alloc)?)?;
-        configs.try_push(join_in(&app, b"config", alloc)?)?;
+        configs.try_push(join_in(xdg.as_slice(), b"config.ghostty", alloc)?)?;
+        configs.try_push(join_in(xdg.as_slice(), b"config", alloc)?)?;
+        configs.try_push(join_in(app.as_slice(), b"config.ghostty", alloc)?)?;
+        configs.try_push(join_in(app.as_slice(), b"config", alloc)?)?;
         let mut overrides = OwnedVec::try_with_capacity(1, alloc)?;
-        overrides.try_push(join_in(&harness, b"theme", alloc)?)?;
+        overrides.try_push(join_in(harness.as_slice(), b"theme", alloc)?)?;
         Ok(Sources { configs, theme_dirs, overrides, home: join_in(b"", home, alloc)? })
     }
 }

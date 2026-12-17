@@ -439,20 +439,6 @@ unsafe extern "C" {
     fn AudioQueueDispose(queue: *mut c_void, immediate: u8) -> i32;
 }
 
-/// Owns the queue and its buffers until the last fallible startup operation.
-struct PendingQueue(*mut c_void);
-
-impl Drop for PendingQueue {
-    fn drop(&mut self) {
-        // SAFETY: the unpublished queue has one owner. Synchronous disposal on
-        // the setup thread stops callbacks and frees all allocated buffers.
-        let status = unsafe { AudioQueueDispose(self.0, 1) };
-        if status != 0 {
-            OUTPUT_STATUS.store(status, Ordering::Release);
-        }
-    }
-}
-
 /// # Safety
 /// The context is null. The mixer and all shared state live for the process.
 // SAFETY: AudioQueue must supply its own live queue and exclusive completed buffer.
@@ -651,7 +637,14 @@ fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource],
     if status != 0 || queue.is_null() {
         return Err(format!("AudioQueueNewOutput: status {status}"));
     }
-    let pending = PendingQueue(queue);
+    let pending = blaze_own::LinearGuard::new(queue, |queue| {
+        // SAFETY: the unpublished queue has one owner. Synchronous disposal on
+        // the setup thread stops callbacks and frees all allocated buffers.
+        let status = unsafe { AudioQueueDispose(queue, 1) };
+        if status != 0 {
+            OUTPUT_STATUS.store(status, Ordering::Release);
+        }
+    });
     for _ in 0..3 {
         let mut b = core::ptr::null_mut();
         // SAFETY: the pending queue is live and b is writable for the returned pointer.
@@ -693,8 +686,7 @@ fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource],
         return Err(String::from("audio callback failed during startup"));
     }
     // Transfer to process-lifetime ownership only after startup succeeds.
-    core::mem::forget(pending);
-    QUEUE.store(queue, Ordering::Release);
+    QUEUE.store(blaze_own::LinearGuard::dismiss(pending), Ordering::Release);
     Ok(())
 }
 
@@ -835,12 +827,12 @@ mod live {
     /// By hand (`--ignored`): opens the real output, plays one cue, then the band for a few seconds.
     #[test]
     #[ignore]
-    fn plays_out_loud() {
+    fn plays_out_loud() -> Result<(), String> {
         let n = |at: f32, hz: f32| Note { voice: Voice::Mallet, at, dur: 1.0, freq: hz, amp: 0.05, pan: 0.0, sweep: 0.0 };
         let inst = |hold: bool| Arc::new(music::Instrument { partials: vec![(1.0, 1.0), (2.0, 0.4)], attack: if hold { 1.0 } else { 0.003 }, decay: if hold { 1.4 } else { 3.0 }, hold, damp: 1.2, room: 0.3, ..music::Instrument::default() });
         let part = |name: &str, role, steps: &[u8], level, hold| music::Part { name: name.to_owned(), instrument: inst(hold), role, steps: steps.to_vec(), octave: 1, level, pan: 0.0, chance: 1.0, beats: 4.0, hz: 60.0 };
         let flow = music::Mood { tempo: 84.0, scale: vec![0, 2, 4, 7, 9], night: vec![], chords: vec![0, 3, 2, 4], parts: vec![part("pad", music::Role::Chord, &[0], 0.08, true), part("lead", music::Role::Motif, &[], 0.15, false)] };
-        start(1.0, 0.6, 0.08, &[], vec![Cue("done".into(), 0.3, vec![n(0.0, 440.0), n(0.15, 554.37), n(0.3, 659.25)])], HashMap::from([("flow".to_owned(), flow)]), Vec::new()).unwrap();
+        start(1.0, 0.6, 0.08, &[], vec![Cue("done".into(), 0.3, vec![n(0.0, 440.0), n(0.15, 554.37), n(0.3, 659.25)])], HashMap::from([("flow".to_owned(), flow)]), Vec::new())?;
         std::thread::sleep(core::time::Duration::from_millis(1500));
         cue("done");
         for _ in 0..80 {
@@ -849,5 +841,6 @@ mod live {
             std::thread::sleep(core::time::Duration::from_millis(100));
         }
         println!("clock {} paused {} band {}", RT_CLOCK.load(Ordering::Relaxed), PAUSED.load(Ordering::Relaxed), RT_BAND_PLAYING.load(Ordering::Relaxed));
+        Ok(())
     }
 }

@@ -710,44 +710,45 @@ mod tests {
         Mood { tempo, scale: vec![0, 2, 4, 7, 9], night: vec![0, 2, 3, 7, 8], chords: vec![0, 3, 2, 4], parts }
     }
 
-    fn seconds(b: &mut Band, s: f32) -> (f32, f32) {
+    fn seconds(b: &mut Band, s: f32) -> Result<(f32, f32), String> {
         let frames = crate::whole(f64::from(s * SR));
-        let mut out = vec![[0.0f32; 2]; usize::try_from(frames).expect("test audio fits in memory")];
+        let mut out = vec![[0.0f32; 2]; usize::try_from(frames).map_err(|e| e.to_string())?];
         b.render(&mut out);
         let peak = out.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs()));
         let rms = (out.iter().flatten().map(|x| x * x).sum::<f32>() / crate::unsigned_f32(frames * 2)).sqrt();
-        (peak, rms)
+        Ok((peak, rms))
     }
 
     /// The band plays a mood under full scale, a fuller mood is louder, a change of mood glides (no step in level
     /// within its first second), a part the new mood lacks leaves, and with no mood it fades out, rings out and rests.
     #[test]
-    fn the_band_follows_its_mood_and_rests() {
+    fn the_band_follows_its_mood_and_rests() -> Result<(), String> {
         let calm = mood(66.0, vec![part("pad", Role::Chord, &[0], 0.06, true), part("lead", Role::Motif, &[], 0.06, false)]);
         let all: Vec<u8> = (0..16).collect();
         let battle = mood(132.0, vec![part("lead", Role::Motif, &[], 0.12, false), part("arp", Role::Arp, &all, 0.12, false), part("kick", Role::Hit, &[0, 8], 0.3, false)]);
         let mut b = Band::new(7);
         assert!(!b.playing());
         b.set(Some(&calm), false);
-        let (peak, quiet) = seconds(&mut b, 12.0);
+        let (peak, quiet) = seconds(&mut b, 12.0)?;
         assert!(peak > 0.01 && peak < 0.9, "calm peaks at {peak}");
         b.set(Some(&battle), false);
-        let (_, first) = seconds(&mut b, 1.0);
+        let (_, first) = seconds(&mut b, 1.0)?;
         assert!(first < quiet * 6.0, "the change jumped: {quiet} to {first} within a second");
-        let (peak, loud) = seconds(&mut b, 12.0);
+        let (peak, loud) = seconds(&mut b, 12.0)?;
         assert!(peak < 0.98 && loud > quiet * 1.5, "battle peaks at {peak}, rms {loud} over calm's {quiet}");
         assert!(b.players.iter().all(|p| p.part.name != "pad"), "the pad, which battle lacks, never left");
         b.set(None, false);
-        seconds(&mut b, 30.0);
+        seconds(&mut b, 30.0)?;
         assert!(!b.playing(), "it never came to rest");
-        let (peak, _) = seconds(&mut b, 1.0);
+        let (peak, _) = seconds(&mut b, 1.0)?;
         assert!(peak == 0.0, "at rest it still sounds: {peak}");
+        Ok(())
     }
 
     /// With songs, the band plays one for its bars, goes quiet between, and comes in again on another, in that song's
     /// key and with its own part in the mood's place.
     #[test]
-    fn the_band_moves_from_song_to_song() {
+    fn the_band_moves_from_song_to_song() -> Result<(), String> {
         let song = |name: &str, transpose: i32, lead: Option<Part>| Song { name: name.to_owned(), transpose, tempo: 1.0, bars: 2, scale: vec![0, 2, 4, 7, 9], night: vec![], chords: vec![0, 3], bridge: vec![], parts: lead.into_iter().collect() };
         let own = part("lead", Role::Root, &[0, 4, 8, 12], 1.0, true);
         let mut m = mood(240.0, vec![part("lead", Role::Root, &[0, 8], 0.1, false)]);
@@ -759,7 +760,7 @@ mod tests {
         let mut heard = vec![first];
         let mut hushed = false;
         for _ in 0..40 {
-            seconds(&mut b, 1.0);
+            seconds(&mut b, 1.0)?;
             hushed |= b.quiet > 0;
             if heard.last() != Some(&b.song) {
                 heard.push(b.song);
@@ -769,18 +770,19 @@ mod tests {
         assert!(heard.len() >= 3 && heard.windows(2).all(|w| w[0] != w[1]), "the songs it played: {heard:?}");
         // In song b the lead is b's own part (it holds its notes), at the mood's level.
         while b.song != 1 || b.quiet > 0 {
-            seconds(&mut b, 0.5);
+            seconds(&mut b, 0.5)?;
         }
-        let lead = b.players.iter().find(|p| p.part.name == "lead").expect("a lead");
+        let lead = b.players.iter().find(|p| p.part.name == "lead").ok_or("missing lead")?;
         assert!(lead.part.instrument.hold && (lead.want - 0.1).abs() < 1e-6, "song b's lead is not its own part at the mood's level");
+        Ok(())
     }
 
     /// Rain comes in, stays under its level, and goes; a source at the left is louder and earlier in the left ear, one
     /// overhead the same in both.
     #[test]
-    fn rain_falls_where_it_is_placed() {
+    fn rain_falls_where_it_is_placed() -> Result<(), String> {
         let on = |azimuth: f32, elevation: f32| RainSource { azimuth, elevation, distance: 1.5, gain: 1.0, hiss: 0.5, rate: 20.0, low: 800.0, high: 3000.0, ring: 60.0, bend: 0.0 };
-        let rate = usize::try_from(crate::whole(f64::from(SR))).expect("sample rate fits usize");
+        let rate = usize::try_from(crate::whole(f64::from(SR))).map_err(|e| e.to_string())?;
         let ears = |src: RainSource| {
             let mut r = Rain::new(&[src]);
             r.set(0.1);
@@ -801,5 +803,6 @@ mod tests {
         r.set(0.0);
         r.render(&mut vec![[0.0f32; 2]; 20 * rate]);
         assert!(!r.playing());
+        Ok(())
     }
 }

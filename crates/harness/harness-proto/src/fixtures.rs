@@ -10,6 +10,7 @@ use blaze_data::{Map, Value};
 use blaze_own::testing::TestHeap;
 use blaze_own::{BTreeMap, DefaultIn, String};
 use crate::OwnedVec;
+use blaze_text::{PutDisplay, Writes, text_in};
 
 use crate::event::{Body, ContextCall, ContextPart, ContextUse, Detail, Effect, Event, Kind, ModelChoice, PlanWindow};
 use crate::msg::{Down, Reply, Request, RunReq, SessionInfo, Up};
@@ -26,9 +27,9 @@ fn list<T, const N: usize>(items: [T; N]) -> OwnedVec<T, TestHeap> {
     list
 }
 
-fn map(v: Value<TestHeap>) -> Map<TestHeap> {
+fn map(v: Value<TestHeap>) -> Result<Map<TestHeap>, String<TestHeap>> {
     // `Value` has a `Drop` (a drop without recursion), so the map is taken out with `into_map`.
-    v.into_map().expect("a fixture's open record is written as a map")
+    v.into_map().ok_or_else(|| s("expected a map for an open record"))
 }
 
 /// One fixture: its name, its bytes, its value (what the JSON file holds).
@@ -103,7 +104,7 @@ fn info() -> SessionInfo<TestHeap> {
 }
 
 /// Every fixture, in [`FILES`]' order.
-fn all() -> [Fixture; FILES.len()] {
+fn all() -> Result<[Fixture; FILES.len()], String<TestHeap>> {
     let mut models = BTreeMap::new_in(H);
     models.insert(
         s("claude"),
@@ -116,7 +117,7 @@ fn all() -> [Fixture; FILES.len()] {
             effort: None,
         }]),
     );
-    [
+    Ok([
         one("up-hello", &Up::<TestHeap>::Hello { schema: crate::SCHEMA }),
         one("up-list", &Up::<TestHeap>::Req(Request::List { all: false, chats: true })),
         one("up-attach", &Up::<TestHeap>::Req(Request::Attach { id: 7, cols: Some(80), rows: Some(24), events: true })),
@@ -136,7 +137,7 @@ fn all() -> [Fixture; FILES.len()] {
             &Up::Req(Request::ReplTask {
                 task: map(blaze_data::value!(in H; {"id": "t3", "repl": "r", "status": "done", "started_ms": 1_762_300_000_000u64,
                     "ended_ms": 1_762_300_000_125u64, "value": {"t": "scalar", "type": "number", "v": 0.5},
-                    "effects": [], "neg": -40000i64, "big": 4_294_967_296u64})),
+                    "effects": [], "neg": -40000i64, "big": 4_294_967_296u64}))?,
             }),
         ),
         one("up-resize", &Up::<TestHeap>::Resize { cols: 300, rows: 70 }),
@@ -151,7 +152,7 @@ fn all() -> [Fixture; FILES.len()] {
         one("down-aside", &Down::Reply(Reply::Aside { text: s("A token named like its entity **does not resolve**.") })),
         one(
             "down-record",
-            &Down::Reply(Reply::Record(map(blaze_data::value!(in H; {"id": "r12", "exit_code": 0u64, "signal": null})))),
+            &Down::Reply(Reply::Record(map(blaze_data::value!(in H; {"id": "r12", "exit_code": 0u64, "signal": null}))?)),
         ),
         one("down-error", &Down::Error { error: s("no session 99") }),
         one("down-changed", &Down::<TestHeap>::Changed { generation: 70_000 }),
@@ -275,76 +276,83 @@ fn all() -> [Fixture; FILES.len()] {
                 },
             },
         ),
-    ]
+    ])
 }
 
 /// `v` as the JSON file holds it: two-space indent, keys sorted, a newline at the end.
-fn json(v: &Value<TestHeap>) -> String<TestHeap> {
-    let mut text = blaze_json::to_string_in(v, blaze_json::WriteOptions::PRETTY, H).expect("a fixture is JSON");
+fn json(v: &Value<TestHeap>) -> Result<String<TestHeap>, blaze_json::WriteError<TestHeap>> {
+    let mut text = blaze_json::to_string_in(v, blaze_json::WriteOptions::PRETTY, H)?;
     text.push_str("\n");
-    text
+    Ok(text)
+}
+
+fn decode<T: blaze_data::FromValue<TestHeap>>(name: &str, bytes: &[u8]) -> Result<T, String<TestHeap>> {
+    crate::cbor::decode(bytes, H).map_err(|e| text_in(H, |o| o.str(name).str(": ").show(&e)))
 }
 
 /// The checked-in fixtures are exactly what this crate writes (and decode back to the value).
 #[test]
-fn fixtures_are_current() {
-    let all = all();
+fn fixtures_are_current() -> Result<(), String<TestHeap>> {
+    let all = all()?;
     // Each stale fixture's JSON now, printed in the failure (the test writes nothing itself).
     let mut now = String::new_in(H);
     for (f, &(name, cbor, text)) in all.iter().zip(FILES) {
         assert_eq!(f.name, name, "fixtures and files in the same order");
-        let want = json(&f.value);
-        let bytes: &[u8] = &f.cbor;
+        let want = json(&f.value).map_err(|e| text_in(H, |o| o.str(name).str(": ").put_display(&e)))?;
+        let bytes = f.cbor.as_slice();
         if bytes != cbor || want.as_str() != text {
             now.push_str("stale fixture ");
             now.push_str(name);
             now.push_str("; its JSON now:\n");
             now.push_str(want.as_str());
         }
-        let back = crate::cbor::read(bytes, H).unwrap();
+        let back = crate::cbor::read(bytes, H).map_err(|e| text_in(H, |o| o.str(name).str(": ").show(&e)))?;
         assert!(crate::cbor::encode(&back, H).as_slice() == bytes, "{name}: decoded and encoded again, the same bytes");
     }
     assert!(now.is_empty(), "stale fixtures: write the printed files and commit them\n{}", now.as_str());
+    Ok(())
 }
 
 /// Older list rows omit context; a new row round-trips its bounded summary without transcript details.
 #[test]
-fn session_context_summary_is_optional_and_round_trips() {
+fn session_context_summary_is_optional_and_round_trips() -> Result<(), crate::cbor::Error<TestHeap>> {
     let old = SessionInfo::default_in(H);
     let encoded = crate::cbor::encode(&old, H);
-    assert!(crate::cbor::decode::<SessionInfo<_>, _>(&encoded, H).unwrap().context.is_none());
+    assert!(crate::cbor::decode::<SessionInfo<_>, _>(encoded.as_slice(), H)?.context.is_none());
     let value: Value<TestHeap> = blaze_data::ToValue::to_value(&old, H);
     assert!(value.get("context").is_none());
     let summary = crate::msg::ContextSummary { used: 12000, window: 200000, updated_ms: 42 };
     let row = SessionInfo { context: Some(summary), ..old };
     let encoded = crate::cbor::encode(&row, H);
-    assert!(crate::cbor::decode::<SessionInfo<_>, _>(&encoded, H).unwrap() == row);
+    assert!(crate::cbor::decode::<SessionInfo<_>, _>(encoded.as_slice(), H)? == row);
     let value: Value<TestHeap> = blaze_data::ToValue::to_value(&row, H);
     assert!(value.get("context") == Some(&blaze_data::value!(in H; {"used": 12000u64, "window": 200000u64, "updated_ms": 42u64})));
+    Ok(())
 }
 
 /// Each typed message decodes back to itself, and an `op` no request has reads as a run request (serde's untagged
 /// variant), refused naming both lists when it is neither.
 #[test]
-fn typed_round_trip() {
+fn typed_round_trip() -> Result<(), String<TestHeap>> {
     let up = Up::Req(Request::Runs(RunReq::Runs { session: None, limit: Some(100), before: None, q: Some(s("x")) }));
-    assert!(crate::cbor::decode::<Up<_>, _>(&crate::cbor::encode(&up, H), H).unwrap() == up);
-    let task = Up::Req(Request::ReplTask { task: map(blaze_data::value!(in H; {"id": "t1", "status": "running"})) });
-    assert!(crate::cbor::decode::<Up<_>, _>(&crate::cbor::encode(&task, H), H).unwrap() == task);
+    assert!(decode::<Up<_>>("up", crate::cbor::encode(&up, H).as_slice())? == up);
+    let task = Up::Req(Request::ReplTask { task: map(blaze_data::value!(in H; {"id": "t1", "status": "running"}))? });
+    assert!(decode::<Up<_>>("task", crate::cbor::encode(&task, H).as_slice())? == task);
     let nothing = blaze_data::value!(in H; {"t": "req", "op": "no_such_op"});
-    assert!(crate::cbor::decode::<Up<_>, _>(&crate::cbor::encode(&nothing, H), H).is_err());
-    for f in all().iter() {
+    assert!(crate::cbor::decode::<Up<_>, _>(crate::cbor::encode(&nothing, H).as_slice(), H).is_err());
+    for f in all()?.iter() {
         let name = f.name;
-        let bytes: &[u8] = &f.cbor;
+        let bytes = f.cbor.as_slice();
         if name.starts_with("event-") {
-            let e: Event<TestHeap> = crate::cbor::decode(bytes, H).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let e: Event<TestHeap> = decode(name, bytes)?;
             assert!(crate::cbor::encode(&e, H).as_slice() == bytes, "{name}");
         } else if name.starts_with("down-") {
-            let d: Down<TestHeap> = crate::cbor::decode(bytes, H).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let d: Down<TestHeap> = decode(name, bytes)?;
             assert!(crate::cbor::encode(&d, H).as_slice() == bytes, "{name}");
         } else {
-            let u: Up<TestHeap> = crate::cbor::decode(bytes, H).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let u: Up<TestHeap> = decode(name, bytes)?;
             assert!(crate::cbor::encode(&u, H).as_slice() == bytes, "{name}");
         }
     }
+    Ok(())
 }

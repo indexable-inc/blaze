@@ -483,8 +483,8 @@ fn login_shell() -> Result<String> {
     // Concurrent launches must not borrow the same static passwd record.
     let mut buf = vec![0u8; 4096];
     loop {
-        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut result = std::ptr::null_mut();
+        let mut record = core::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = core::ptr::null_mut();
         // SAFETY: getuid has no preconditions. The aligned passwd slot, result
         // pointer and buf.len() writable bytes are disjoint and live throughout
         // getpwuid_r. It retains none of them. Only the success path reads record.
@@ -511,7 +511,7 @@ fn login_shell() -> Result<String> {
             if shell.is_null() {
                 break;
             }
-            let bytes = buf.iter().position(|byte| std::ptr::eq(byte, shell.cast::<u8>()))
+            let bytes = buf.iter().position(|byte| core::ptr::eq(byte, shell.cast::<u8>()))
                 .and_then(|offset| buf.get(offset..))
                 .ok_or_else(|| Error::msg("login shell outside passwd buffer"))?;
             let name = std::ffi::CStr::from_bytes_until_nul(bytes)?;

@@ -44,14 +44,14 @@ fn read(e: EntityView<'_>) -> Item {
         let mut cols: Vec<(u64, GridColumn)> = Vec::new();
         e.each_child(|c| {
             if let Some(col) = c.try_cloned::<&GridColumn>() {
-                cols.push((*c.id(), col));
+                cols.push((c.id().0, col));
             }
         });
         cols.sort_by_key(|(id, _)| *id);
         GridSpec { hgap: g.hgap, vgap: g.vgap, align: g.align, valign: g.valign, cols: cols.into_iter().map(|(_, c)| (c.align, c.w)).collect() }
     });
     Item {
-        id: *e.id(),
+        id: e.id().0,
         size: [size.w, size.h],
         flex: e.try_cloned::<&Flex>().unwrap_or_default(),
         pad: [pad.l, pad.r, pad.t, pad.b],
@@ -104,7 +104,7 @@ fn gather<'a>(e: EntityView<'a>, items: &mut Vec<Item>, ghosts: &mut Vec<(usize,
             let i = items.len();
             ghosts.push((i, l));
             children.push(i);
-            items.push(Item { id: *c.id(), size, ..Item::default() });
+            items.push(Item { id: c.id().0, size, ..Item::default() });
             continue;
         }
         let i = gather(c, items, ghosts, bars)?;
@@ -330,7 +330,7 @@ pub fn install(world: WorldRef<'_>) {
         let side = anchor.map(|a| (a, e.try_cloned::<&Side>().unwrap_or_default()));
         let corner = [ax, ay].map(|v| u64::from(v.to_bits()));
         let key = mix(mix(inputs(&items, room, given, side), corner), bars.iter().flat_map(Bar::words));
-        if solved.get(&*e.id()) == Some(&key) {
+        if solved.get(&e.id().0) == Some(&key) {
             return;
         }
         solve(&mut items, root, room);
@@ -378,7 +378,7 @@ pub fn install(world: WorldRef<'_>) {
         if solved.len() > 4096 {
             solved.clear();
         }
-        solved.insert(*e.id(), key);
+        solved.insert(e.id().0, key);
     });
 }
 

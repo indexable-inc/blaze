@@ -5,9 +5,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_math::{expf, sin_cosf, sqrtf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, harness_native_flecs::Layout)]

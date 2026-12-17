@@ -412,21 +412,26 @@ fn sp_dash_makes_n_dashes() {
         };
         let gap = want.min(w / (2 * n));
         let y = (h - t).max(0) / 2;
-        let mut runs = Vec::new();
-        let mut prev = false;
-        for x in 0..w {
-            let on = sp_dash(ivec2(x, y), w, h, t, u32::from(dashes), b);
-            if on && !prev {
-                runs.push(0);
+        let mut runs = 0;
+        let mut total = 0;
+        let mut shortest = w;
+        let mut longest = 0;
+        let mut len = 0;
+        // Count a run ending at the last pixel by treating x == w as a gap.
+        for x in 0..=w {
+            if x < w && sp_dash(ivec2(x, y), w, h, t, u32::from(dashes), b) {
+                len += 1;
+            } else if len > 0 {
+                runs += 1;
+                total += len;
+                shortest = shortest.min(len);
+                longest = longest.max(len);
+                len = 0;
             }
-            if on {
-                *runs.last_mut().unwrap() += 1;
-            }
-            prev = on;
         }
-        assert_eq!(runs.len(), usize::from(dashes), "{runs:?}");
-        assert_eq!(runs.iter().sum::<i32>(), w - n * gap);
-        assert!(runs.iter().max().unwrap() - runs.iter().min().unwrap() <= 1, "{runs:?}");
+        assert_eq!(runs, n);
+        assert_eq!(total, w - n * gap);
+        assert!(longest - shortest <= 1, "{shortest}..={longest}");
     });
 }
 
@@ -437,7 +442,7 @@ fn sp_braille_dots_are_disjoint_squares() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let (w, h) = (i(tape, 4, 40, "w"), i(tape, 8, 60, "h"));
         assert_eq!(count(w, h, |p| sp_braille(p, w, h, 0)), 0);
-        let each: Vec<i32> = (0..8).map(|b| count(w, h, |p| sp_braille(p, w, h, 1 << b))).collect();
+        let each: [i32; 8] = core::array::from_fn(|b| count(w, h, |p| sp_braille(p, w, h, 1 << b)));
         let side = each[0].isqrt();
         assert!(each.iter().all(|&c| c == side * side), "{each:?}");
         assert_eq!(count(w, h, |p| sp_braille(p, w, h, 0xFF)), each.iter().sum::<i32>());
@@ -502,7 +507,7 @@ fn panel_fs_fills_a_plain_plate() {
 fn line_vs_boxes_the_capsule() {
     let fr = frame();
     let l = LineInst { seg: vec4(10.0, 10.0, 30.0, 10.0), shape: vec4(2.0, 0.0, 0.0, 1.0), ..LineInst::default() };
-    let corners: Vec<Vec2> = (0..4).map(|v| line_vs(VertexIndex(v), InstanceIndex(0), &fr, &[l]).pt).collect();
+    let corners = [0, 1, 2, 3].map(|v| line_vs(VertexIndex(v), InstanceIndex(0), &fr, &[l]).pt);
     assert_eq!(corners, [vec2(7.0, 7.0), vec2(33.0, 7.0), vec2(7.0, 13.0), vec2(33.0, 13.0)]);
 }
 

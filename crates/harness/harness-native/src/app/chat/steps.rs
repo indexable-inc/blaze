@@ -246,7 +246,7 @@ pub(super) fn run_line(key: &str, run: &wire::Run, t: &Transcript, open: bool) -
     let words = now.unwrap_or_else(|| run.summary(t.allocator()).as_str().to_owned());
     let ms: Vec<u64> = details().filter_map(|d| d.ms).collect();
     let tip = if run.running() || ms.is_empty() { String::new() } else { took(Some(ms.iter().sum())) };
-    let why = run.why(t.allocator()).join("\n");
+    let why = run.why(t.allocator()).as_slice().join("\n");
     Line { key: key.to_owned(), tally: tally(run.calls.iter().map(|(_, c)| c)), live: run.running().then(|| now_kind(run.calls.iter().map(|(_, c)| c))), words, why, tip, open }
 }
 

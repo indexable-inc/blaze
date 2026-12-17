@@ -25,9 +25,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod course;
 pub mod intent;
 pub mod memory;
@@ -58,6 +55,30 @@ impl<T, A: Allocator> OwnedVec<T, A> {
         self.values.as_slice()
     }
 
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.as_slice().get(index)
+    }
+
+    pub fn first(&self) -> Option<&T> {
+        self.as_slice().first()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
+        self.values.as_mut_slice().iter_mut()
+    }
+
     pub fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
         let storage = Erased::new(&self.alloc);
         with alloc = storage.handle() { self.values.try_push(value) }.map_err(|r| r.why)
@@ -75,20 +96,6 @@ impl<T, A: Allocator> OwnedVec<T, A> {
             out.push(item);
         }
         out
-    }
-}
-
-impl<T, A: Allocator> core::ops::Deref for OwnedVec<T, A> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, A: Allocator> core::ops::DerefMut for OwnedVec<T, A> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.values.as_mut_slice()
     }
 }
 

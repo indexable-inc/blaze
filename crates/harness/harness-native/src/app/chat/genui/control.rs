@@ -1255,7 +1255,7 @@ impl App {
         let a = self.shared;
         let focused = app.target(Focused::id(), 0).and_then(|e| Spec::of(e, a)).filter(|s| s.k.typed());
         let pressed = app.target(Pressed::id(), 0).and_then(|e| Spec::of(e, a)).filter(|s| s.k.drags());
-        let hovered = app.target(Hovered::id(), 0).map(|e| *e.id());
+        let hovered = app.target(Hovered::id(), 0).map(|e| e.id().0);
         let (now, down, went_down) = (self.time, self.pointer.down, self.pointer.went_down);
         let at = pressed.as_ref().filter(|_| down).and_then(|s| self.drag_at(s));
         let mut out = Vec::new();
@@ -1314,7 +1314,7 @@ impl App {
             // A press off an open select (and off its list) closes it.
             if let Some(sel) = live.open.filter(|_| went_down) {
                 let inside = hovered.is_some_and(|h| {
-                    core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(8).any(|n| *n.id() == sel)
+                    core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(8).any(|n| n.id().0 == sel)
                 });
                 if !inside {
                     live.open = None;
@@ -1325,7 +1325,7 @@ impl App {
             prune(w, &mut live);
             if went_down {
                 let inside = |el: u64| {
-                    hovered.is_some_and(|h| core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(64).any(|n| *n.id() == el))
+                    hovered.is_some_and(|h| core::iter::successors(Some(w.entity_from_id(h)), |n| n.parent()).take(64).any(|n| n.id().0 == el))
                 };
                 let off: Vec<u64> = live.floats.iter().filter(|(el, f)| !f.modal && !inside(**el)).map(|(el, _)| *el).collect();
                 for el in off {
@@ -1354,7 +1354,7 @@ impl App {
         let out = {
             let mut live = self.genui.borrow_mut();
             prune(w, &mut live);
-            let found = core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| live.regions.get(&*n.id()).map(|r| (n, r.clone())));
+            let found = core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| live.regions.get(&n.id().0).map(|r| (n, r.clone())));
             let Some((region, r)) = found else { return false };
             let at = region.try_cloned::<&Laid>().unwrap_or_default();
             live.context.insert(r.menu, [x - at.x, y - at.y]);
@@ -1415,7 +1415,7 @@ impl App {
         let Some(h) = w.entity_named(APP).target(Hovered::id(), 0) else { return false };
         let (down, across) = (view::prefab(w, "hn.GenScroll"), view::prefab(w, "hn.GenScrollAcross"));
         let question = view::prefab(w, "hn.GenQuestionOptions");
-        let is = |e: EntityView<'_>, p: Option<EntityView<'_>>| p.is_some_and(|p| e.owns((flecs::IsA::ID, *p.id())));
+        let is = |e: EntityView<'_>, p: Option<EntityView<'_>>| p.is_some_and(|p| e.owns((flecs::IsA::ID, p.id().0)));
         for e in core::iter::successors(Some(h), |n| n.parent()).take(64) {
             let sideways = is(e, across);
             if !sideways && !is(e, down) && !is(e, question) {
@@ -1642,9 +1642,9 @@ mod tests {
     /// The native dispatch core is driven synchronously: editing, a Send press before the debounce, losing focus,
     /// an older onChange echo and an explicit recommendation. Its output oracle uses the editor's words, never props.
     #[test]
-    fn question_submit_flushes_live_words_across_focus_and_old_echoes() {
+    fn question_submit_flushes_live_words_across_focus_and_old_echoes() -> Result<(), String> {
         let a = super::super::wire::test_al();
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         let row = View::root(w, "hn.ChatUi");
         let mut ui = blaze_data::value!(in a; {"type":"Question", "props": {
@@ -1654,9 +1654,9 @@ mod tests {
         }, "children":[]});
         let live = core::cell::RefCell::new(Live::default());
         fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
-        let question = row.part("body").unwrap().part("g0").unwrap();
-        let response = question.part("response").unwrap();
-        let spec = Spec::of(response.part("body").unwrap().entity(), a).expect("the shared editor action");
+        let question = row.part("body").ok_or("missing body")?.part("g0").ok_or("missing g0")?;
+        let response = question.part("response").ok_or("missing response")?;
+        let spec = Spec::of(response.part("body").ok_or("missing body")?.entity(), a).ok_or("the shared editor action")?;
         let decode = |events: Vec<Out>| events.into_iter().map(|e| (e.handler, e.value)).collect::<Vec<_>>();
         let mut draft = Draft { text: "old".to_owned(), caret: 3, anchor: 3, ..Draft::default() };
         draft.insert(" + current 🐉");
@@ -1673,17 +1673,17 @@ mod tests {
         // words; neither the original tree nor an intermediate debounced echo may overwrite them.
         let blur = {
             let mut live = live.borrow_mut();
-            let field = live.field.take().unwrap();
+            let field = live.field.take().ok_or("missing live field")?;
             retire_field(&mut live, field, a)
         };
         assert_eq!(decode(blur.into_iter().collect()), vec![("change".to_owned(), text_val(&expected))]);
         for value in ["old", "intermediate"] {
-            blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; value), a).unwrap();
+            blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; value), a).map_err(|e| e.to_string())?;
             fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
             assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle, "old echo {value:?}");
-            assert_eq!(text_node(w, &spec).unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str(), expected);
+            assert_eq!(text_node(w, &spec).ok_or("missing text node")?.entity().try_cloned::<&Text>().ok_or("missing Text")?.s.as_str(), expected);
         }
-        blaze_data::pointer::set(&mut ui, "/props/value", text_val(&expected), a).unwrap();
+        blaze_data::pointer::set(&mut ui, "/props/value", text_val(&expected), a).map_err(|e| e.to_string())?;
         fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
         assert!(!live.borrow().pending_text.contains_key(&spec.node), "the latest echo releases the retained binding");
         assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle);
@@ -1695,38 +1695,39 @@ mod tests {
             ("submit".to_owned(), text_val("Staging")),
         ], "an explicit confirmation may use the recommendation");
         assert!(live.borrow().pending.is_empty(), "drawing a recommendation never auto-answers");
-        blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; ""), a).unwrap();
-        ui.get_mut("props").and_then(Value::as_map_mut).unwrap().remove("recommended");
+        blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; ""), a).map_err(|e| e.to_string())?;
+        ui.get_mut("props").and_then(Value::as_map_mut).ok_or("missing props")?.remove("recommended");
         fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
-        assert!(question.part("actions").unwrap().part("submit").unwrap().entity().try_cloned::<&Action>().is_none(), "empty answer has a disabled primary action");
+        assert!(question.part("actions").ok_or("missing actions")?.part("submit").ok_or("missing submit")?.entity().try_cloned::<&Action>().is_none(), "empty answer has a disabled primary action");
+        Ok(())
     }
 
 
     /// The same pending-value owner serves ordinary Input/TextArea and Question. A rapid blur/refocus cannot revive
     /// the old kernel value; numeric fields retain their existing parse/bound/canonicalize behavior.
     #[test]
-    fn typed_fields_keep_pending_words_until_the_latest_echo() {
+    fn typed_fields_keep_pending_words_until_the_latest_echo() -> Result<(), String> {
         let a = super::super::wire::test_al();
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         let row = View::root(w, "hn.ChatUi");
         let live = core::cell::RefCell::new(Live::default());
         for kind in ["Input", "TextArea"] {
             let mut ui = blaze_data::value!(in a; {"type":kind, "props":{"value":"old", "onChange":"change"}, "children":[]});
             fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
-            let input = row.part("body").unwrap().part("g0").unwrap();
-            let spec = Spec::of(input.part("body").unwrap().entity(), a).unwrap();
+            let input = row.part("body").ok_or("missing body")?.part("g0").ok_or("missing g0")?;
+            let spec = Spec::of(input.part("body").ok_or("missing body")?.entity(), a).ok_or("missing input spec")?;
             let mut editing = Field::begin(spec.clone(), "old".to_owned(), 1.0);
             editing.draft.insert(" + unsent");
             let expected = editing.draft.text.clone();
-            let out = retire_field(&mut live.borrow_mut(), editing, a).unwrap();
+            let out = retire_field(&mut live.borrow_mut(), editing, a).ok_or("missing field output")?;
             assert_eq!(out.value, Value::Text(crate::proto::text(&expected, a)));
             fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
-            let shown = text_node(w, &spec).unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str().to_owned();
+            let shown = text_node(w, &spec).ok_or("missing text node")?.entity().try_cloned::<&Text>().ok_or("missing Text")?.s.as_str().to_owned();
             let refocused = Field::begin(spec.clone(), shown, 2.0);
             assert_eq!(refocused.draft.text, expected, "{kind} refocus before echo");
             assert!(commit(&refocused, a).is_none(), "blur already flushed these words");
-            blaze_data::pointer::set(&mut ui, "/props/value", Value::Text(crate::proto::text(&expected, a)), a).unwrap();
+            blaze_data::pointer::set(&mut ui, "/props/value", Value::Text(crate::proto::text(&expected, a)), a).map_err(|e| e.to_string())?;
             fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
             assert!(!live.borrow().pending_text.contains_key(&spec.node), "{kind} echo releases its pending binding");
         }
@@ -1734,8 +1735,9 @@ mod tests {
             submit: None, recommendation: None, min: 0.0, max: 3.0, step: 1.0 };
         let mut editing = Field::begin(numeric, "1".to_owned(), 3.0);
         editing.draft.text = "100".to_owned();
-        assert_eq!(retire_field(&mut live.borrow_mut(), editing, a).unwrap().value, blaze_data::value!(in a; 3));
+        assert_eq!(retire_field(&mut live.borrow_mut(), editing, a).ok_or("missing field output")?.value, blaze_data::value!(in a; 3));
         assert!(!live.borrow().pending_text.contains_key(&123), "a number commits its bounded value rather than retaining unparsed text");
+        Ok(())
     }
 
 }

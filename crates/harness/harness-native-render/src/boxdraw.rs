@@ -141,17 +141,17 @@ mod tests {
     #[test]
     fn sextants_skip_the_halves() {
         // 1FB13 is the 20th pattern; 1FB14 skips 21 (the left half, bits tl ml bl).
-        assert_eq!(shape('\u{1FB00}').unwrap().a, 0b000001);
-        assert_eq!(shape('\u{1FB13}').unwrap().a, 20);
-        assert_eq!(shape('\u{1FB14}').unwrap().a, 22);
-        assert_eq!(shape('\u{1FB3B}').unwrap().a, 62);
+        assert_eq!(shape('\u{1FB00}').map(|s| s.a), Some(0b000001));
+        assert_eq!(shape('\u{1FB13}').map(|s| s.a), Some(20));
+        assert_eq!(shape('\u{1FB14}').map(|s| s.a), Some(22));
+        assert_eq!(shape('\u{1FB3B}').map(|s| s.a), Some(62));
     }
 
     #[test]
     fn dashes() {
-        assert_eq!(shape('\u{2504}').unwrap(), Shape { kind: kind::DASH, a: 3, b: 0 });
-        assert_eq!(shape('\u{2505}').unwrap(), Shape { kind: kind::DASH, a: 3, b: 2 });
-        assert_eq!(shape('\u{2506}').unwrap(), Shape { kind: kind::DASH, a: 3, b: 1 });
-        assert_eq!(shape('\u{250B}').unwrap(), Shape { kind: kind::DASH, a: 4, b: 3 });
+        assert_eq!(shape('\u{2504}'), Some(Shape { kind: kind::DASH, a: 3, b: 0 }));
+        assert_eq!(shape('\u{2505}'), Some(Shape { kind: kind::DASH, a: 3, b: 2 }));
+        assert_eq!(shape('\u{2506}'), Some(Shape { kind: kind::DASH, a: 3, b: 1 }));
+        assert_eq!(shape('\u{250B}'), Some(Shape { kind: kind::DASH, a: 4, b: 3 }));
     }
 }

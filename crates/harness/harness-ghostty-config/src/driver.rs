@@ -200,7 +200,7 @@ pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveE
         machine.step(Event::Read(bytes.as_deref()))?;
     }
     let Loaded { config, warnings } = machine.finish()?;
-    for w in warnings.iter() {
+    for w in warnings.as_slice() {
         let _ = writeln!(std::io::stderr(), "{}", Shown(w));
     }
     Ok(config)
@@ -220,7 +220,7 @@ type Prints<'a> = OwnedVec<'a, Option<Stat<'a>>>;
 fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, AllocFailure> {
     use std::os::unix::ffi::OsStrExt;
     let mut out = OwnedVec::new(alloc);
-    with alloc = alloc { out.values.try_reserve_exact(config.watched.len().min(1024)) }?;
+    with alloc = alloc { out.values.try_reserve_exact(config.watched.as_slice().len().min(1024)) }?;
     for p in config.watched() {
         let stat = match std::fs::canonicalize(host(p)) {
             Ok(real) => match std::fs::metadata(&real).and_then(|m| Ok((m.modified()?, m.len()))) {

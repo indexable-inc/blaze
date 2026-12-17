@@ -13,7 +13,7 @@ use crate::proto::{Bytes, H};
 /// # Errors
 /// The writer's, or an oversized payload (`InvalidInput`).
 pub fn write<W: Write + ?Sized>(w: &mut W, t: u8, payload: &[u8], alloc: H) -> io::Result<()> {
-    w.write_all(&encode(t, payload, alloc)?)
+    w.write_all(encode(t, payload, alloc)?.as_slice())
 }
 
 /// Validate before allocating a frame, including when batching the hello with a request.

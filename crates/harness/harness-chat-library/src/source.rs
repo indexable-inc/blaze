@@ -474,14 +474,14 @@ pub fn discover<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<Owned
         let root = join_in(root, under, alloc);
         walk(&root, provider, 0, &mut out, alloc)?;
     }
-    out.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+    out.as_mut_slice().sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
     // Overlapping roots can name the same transcript. Keep the first stamp in each run.
     let mut kept = 0;
     let mut read = 0;
     while let Some(run) = out.get(read..).and_then(|rest| key_runs(rest, |s| s.path.as_str()).next()) {
         let first = read;
         read += run.len();
-        out.swap(kept, first);
+        out.as_mut_slice().swap(kept, first);
         kept += 1;
     }
     out.truncate(kept);
@@ -609,7 +609,7 @@ fn read_jsonl<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io
         if read > MAX_RECORD {
             return Err(fail(path, SourceWhy::RecordTooLarge { line: n + 1, read, most: MAX_RECORD }, alloc));
         }
-        if !state.json_line(&line, n)? {
+        if !state.json_line(line.as_slice(), n)? {
             break;
         }
         n += 1;
@@ -647,12 +647,12 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
             return Err(fail(path, SourceWhy::GrewPast { at: Place::Byte(at), most: MAX_SOURCE }, alloc));
         }
         with alloc = erased.handle() { payload.values.resize(len, 0) }
-        match reader.read_exact(&mut payload) {
+        match reader.read_exact(payload.as_mut_slice()) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
         }
-        state.harness_event(ty, &payload, at)?;
+        state.harness_event(ty, payload.as_slice(), at)?;
         at = next;
     }
     state.finish().map_err(SourceError::from)

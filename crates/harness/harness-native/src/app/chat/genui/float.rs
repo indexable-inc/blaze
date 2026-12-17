@@ -66,7 +66,7 @@ fn over_pane(v: View<'_>, pane: Laid, shown: bool) {
 fn pointer_on(part: View<'_>) -> bool {
     let w = part.entity().world();
     let Some(h) = w.try_lookup(harness_native_api::APP).and_then(|app| app.target(Hovered::id(), 0)) else { return false };
-    core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == part.id())
+    core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == part.id())
 }
 
 /// A Popover or a Menu: its trigger inline (its first child; a press on it sends onToggle), and while it is open its plate

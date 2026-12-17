@@ -15,10 +15,8 @@ pub struct Payload {
     alloc: H,
 }
 
-impl core::ops::Deref for Payload {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
+impl Payload {
+    pub fn as_slice(&self) -> &[u8] {
         self.bytes.as_slice()
     }
 }
@@ -38,7 +36,7 @@ pub async fn write<W: AsyncWrite + Unpin>(w: &mut W, t: u8, payload: &[u8], allo
         let kind = if matches!(e, frame::FrameError::Allocation(_)) { io::ErrorKind::OutOfMemory } else { io::ErrorKind::InvalidInput };
         io::Error::new(kind, e)
     })?;
-    write_frames(w, &bytes).await
+    write_frames(w, bytes.as_slice()).await
 }
 
 /// Write bytes that are already whole frames (a chat's history, its live events) as they are, then flush.
@@ -66,8 +64,8 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Optio
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // A peer can send a valid header and then stall. Grow only as the body arrives.
     let mut payload = Payload { bytes: Vec::new(), alloc };
-    while payload.len() < len {
-        let start = payload.len();
+    while payload.bytes.len() < len {
+        let start = payload.bytes.len();
         let chunk = (len - start).min(64 * 1024);
         with alloc = alloc.local() { payload.bytes.try_resize(start + chunk, 0) }
             .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;

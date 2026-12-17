@@ -193,16 +193,13 @@ mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
 
-    fn of(url: &str) -> Origin<TestHeap> {
-        match Origin::of(url, TestHeap) {
-            Ok(o) => o,
-            Err(e) => panic!("{}", blaze_text::Shown(e)),
-        }
+    fn of(url: &'static str) -> Result<Origin<TestHeap>, OfError<'static>> {
+        Origin::of(url, TestHeap)
     }
 
     #[test]
-    fn a_file_page_is_its_own_file() {
-        let o = of("file:///Users/a/web/dist/index.html");
+    fn a_file_page_is_its_own_file() -> Result<(), OfError<'static>> {
+        let o = of("file:///Users/a/web/dist/index.html")?;
         assert!(o.admits("file:///Users/a/web/dist/index.html#lesson"));
         assert!(o.admits("file:///Users/a/web/dist/index.html?mock=start"));
         assert!(o.admits("file://localhost/Users/a/web/dist/index.html"));
@@ -211,33 +208,34 @@ mod tests {
         assert!(!o.admits("file:///etc/passwd"));
         assert!(!o.admits("https://example.com/"));
         assert!(!o.admits("about:blank"));
+        Ok(())
     }
 
     #[test]
-    fn an_http_page_is_its_scheme_host_and_port() {
-        let o = of("http://localhost:5173/?mock=start");
+    fn an_http_page_is_its_scheme_host_and_port() -> Result<(), OfError<'static>> {
+        let o = of("http://localhost:5173/?mock=start")?;
         assert!(o.admits("http://localhost:5173/"));
         assert!(o.admits("http://LOCALHOST:5173/lesson/2#x"));
         assert!(!o.admits("http://localhost:5174/"));
         assert!(!o.admits("https://localhost:5173/"));
         assert!(!o.admits("http://127.0.0.1:5173/"));
-        let d = of("https://example.com");
+        let d = of("https://example.com")?;
         assert!(d.admits("https://example.com:443/a"), "the port the scheme implies");
         assert!(d.admits("https://user@example.com/"));
         assert!(!d.admits("http://example.com/"));
-        let Origin::Http { https, host, port } = of("http://[::1]:8080/") else { panic!("an http origin") };
-        assert_eq!((https, host.as_str(), port), (false, "::1", 8080));
-        let Origin::Http { host, .. } = of("http://Example.COM/") else { panic!("an http origin") };
-        assert_eq!(host.as_str(), "example.com", "the host is kept lowercased");
+        assert!(matches!(of("http://[::1]:8080/")?, Origin::Http { https: false, host, port: 8080 } if host.as_str() == "::1"));
+        assert!(matches!(of("http://Example.COM/")?, Origin::Http { host, .. } if host.as_str() == "example.com"), "the host is kept lowercased");
+        Ok(())
     }
 
     #[test]
-    fn other_schemes_and_broken_urls_are_refused() {
+    fn other_schemes_and_broken_urls_are_refused() -> Result<(), &'static str> {
         for url in ["about:blank", "chrome://extensions", "data:text/html,x", "file://host/p", "file://", "http://", "http://h:99999/", "http://[::1/"] {
-            let Err(OfError::Url(e)) = Origin::of(url, TestHeap) else { panic!("{url} is refused") };
+            let Err(OfError::Url(e)) = Origin::of(url, TestHeap) else { return Err(url) };
             assert_eq!(e.url, url);
             let text = blaze_text::Shown(e).to_string();
             assert!(text.contains(url), "{text}");
         }
+        Ok(())
     }
 }
