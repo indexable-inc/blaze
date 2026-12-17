@@ -7,7 +7,7 @@ use blaze_expand::{
     ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place,
     PlaceOf, ProcCall, Produced, TokenStream,
 };
-use blaze_id::ItemKey;
+use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::{Alloc, Bump};
 use crate::guarded::{Buffer, Text};
 use blaze_hash::{FixedState, Map, MapOpts};
@@ -295,6 +295,7 @@ pub(crate) struct BodyHost<'s, 'a> {
     sources: &'s dyn SourceTexts<'a>,
     extra_envs: &'s ExtraCrateEnvs<'a>,
     krate: usize,
+    world: &'a Names<'a>,
     names: &'a CrateNames<'a>,
     module: ItemKey,
     location: Option<(Loc, bool)>,
@@ -320,6 +321,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
             sources,
             extra_envs,
             krate,
+            world: names,
             names: names.krate(krate),
             module,
             location,
@@ -385,6 +387,10 @@ fn refused(ask: HostAsk) -> HostError {
 impl ExpandCx for BodyHost<'_, '_> {
     fn blaze_edition(&self) -> Option<blaze_expand::BlazeEdition> {
         self.names.implicit.std.blaze_edition()
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.world.allows_library_macros(krate)
     }
 
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {

@@ -14,12 +14,12 @@ use blaze_expand::{
     ProcCall, Produced, TokenStream,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_id::ItemKey as ScopeItemKey;
+use blaze_id::{CrateItemKey, ItemKey as ScopeItemKey};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::{FnAttrs, Inline};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_scope::names::{PathError, Resolved, Why, Written};
-use blaze_scope::resolve::Names;
+use blaze_scope::resolve::{CrateNames, Names};
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind};
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver};
 use blaze_typeck::zir::{Refused, parse_pattern_type, pattern_type};
@@ -2140,7 +2140,7 @@ pub fn lower_type_ref<'n>(
                 None => &scoped,
             };
             let caller = names.krate(krate);
-            let host = TypeHost { cfg: &caller.cfg, blaze_edition: caller.implicit.std.blaze_edition(), alloc };
+            let host = TypeHost { names, caller, alloc };
             let mut expand = blaze_zir::body::by_name::ByName::with_names(lookup, host, alloc);
             let mut cfg = crate::front::CrateCfg(&caller.cfg);
             let edition = caller.edition;
@@ -2181,23 +2181,27 @@ pub fn lower_type_ref<'n>(
 }
 
 /// Signature lowering has the caller's cfg and edition but no file or environment capabilities.
-struct TypeHost<'a> {
-    cfg: &'a blaze_scope::task::Cfg<'a, 'a>,
-    blaze_edition: Option<blaze_expand::BlazeEdition>,
+struct TypeHost<'n, 'a> {
+    names: &'n Names<'n>,
+    caller: &'n CrateNames<'n>,
     alloc: Alloc<'a>,
 }
 
-impl ExpandCx for TypeHost<'_> {
+impl ExpandCx for TypeHost<'_, '_> {
     fn blaze_edition(&self) -> Option<blaze_expand::BlazeEdition> {
-        self.blaze_edition
+        self.caller.implicit.std.blaze_edition()
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.names.allows_library_macros(krate)
     }
 
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        blaze_zir::body::cfg_outcome(predicate, &mut crate::front::CrateCfg(self.cfg), self.alloc)
+        blaze_zir::body::cfg_outcome(predicate, &mut crate::front::CrateCfg(&self.caller.cfg), self.alloc)
     }
 
     fn cfg_version_enabled(&self) -> bool {
-        self.cfg.cfg_version_enabled()
+        self.caller.cfg.cfg_version_enabled()
     }
 
     fn env(&self, _: &str) -> Result<Option<&str>, HostError> {

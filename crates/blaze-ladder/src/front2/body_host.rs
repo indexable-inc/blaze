@@ -36,7 +36,7 @@ use core::cell::{Cell, OnceCell};
 pub use blaze_consteval::code_id::{CrateInputs, HashedEnvironment};
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
-use blaze_id::ItemKey as LibKey;
+use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 use blaze_scope::resolve::{At, SourceTexts};
@@ -400,7 +400,7 @@ impl<T: Copy, F: FnOnce() -> Option<T>> Lookup<T, F> {
 }
 
 /// The expansion host of one body: see the module's doc.
-pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Placed<'h>>> {
+pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Placed<'h>>, L = fn(CrateItemKey) -> bool> {
     includes: Option<&'h IncludeFiles<'h>>,
     sources: Option<&'h dyn BodySources>,
     krate: usize,
@@ -412,8 +412,14 @@ pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Pl
     shown_file: OnceCell<Option<Covariant<'h, String>>>,
     module_path: Option<&'h str>,
     blaze_edition: Option<edition::BlazeEdition>,
+    library_macros: L,
     cfg: CrateCfg<'h>,
     alloc: Alloc<'h>,
+}
+
+pub(super) fn library_macros<'n>(names: impl NamesSource<'n>, key: CrateItemKey) -> bool {
+    // crate_of indexes by prefix. Confirm the full key before trusting the slot.
+    names.crate_of(LibKey(key.0)).is_some_and(|i| names.crate_key(i) == Some(key) && names.library_macros(i))
 }
 
 impl<'h> BodyHost<'h> {
@@ -455,7 +461,7 @@ impl<'h> BodyHost<'h> {
 
     fn from_file_lookup<'n: 'h, S: NamesSource<'n>, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>>(
         names: S, sources: Option<&'h dyn BodySources>, krate: usize, module: LibKey, alloc: Alloc<'h>, file: F, placed: G,
-    ) -> BodyHost<'h, F, G> {
+    ) -> BodyHost<'h, F, G, impl Fn(CrateItemKey) -> bool> {
         BodyHost {
             includes: None,
             sources,
@@ -465,6 +471,7 @@ impl<'h> BodyHost<'h> {
             shown_file: OnceCell::new(),
             module_path: names.module_path(module),
             blaze_edition: names.blaze_edition(krate),
+            library_macros: move |key| library_macros(names, key),
             cfg: CrateCfg::of(names, krate, names.cfg_atoms(krate).unwrap_or(&[])),
             alloc,
         }
@@ -476,7 +483,7 @@ impl<'h> BodyHost<'h> {
     }
 }
 
-impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>> ExpandCx for BodyHost<'h, F, G> {
+impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>, L: Fn(CrateItemKey) -> bool> ExpandCx for BodyHost<'h, F, G, L> {
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         let sources = self.sources.ok_or(refused(HostAsk::Env))?;
         let value = sources.env(self.krate, name)?;
@@ -502,6 +509,10 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
 
     fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
         self.blaze_edition
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        (self.library_macros)(krate)
     }
 
     fn include(&self, written: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {
@@ -703,6 +714,7 @@ mod tests {
             shown_file: OnceCell::new(),
             module_path: Some("tempo_node::rpc"),
             blaze_edition: None,
+            library_macros: |_| false,
             cfg: super::CrateCfg::atoms_only(&[("unix", None)]),
             alloc: blaze_own::testing::heap().alloc(),
         }
