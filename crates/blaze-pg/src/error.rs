@@ -330,6 +330,10 @@ pub enum AuthError {
     ChannelBindingOnly,
     /// Byte `at` of the password is not printable ASCII.
     PasswordNotPrintable { at: usize },
+    /// Invalid input to the SCRAM client-first encoder.
+    ClientFirst { what: &'static str },
+    /// Invalid input to the SCRAM client-final encoder.
+    ClientFinal { what: &'static str },
     /// The server-first-message is not one: what is wrong with it.
     ServerFirst { what: &'static str },
     /// The server's nonce does not extend ours.
@@ -371,6 +375,8 @@ impl fmt::Display for AuthError {
                 "byte {at} of the password is not printable ASCII (0x20 to 0x7e): SASLprep (RFC \
                  4013), which a password outside it needs, is not implemented"
             ),
+            AuthError::ClientFirst { what } => write!(f, "SCRAM's client-first-message {what}"),
+            AuthError::ClientFinal { what } => write!(f, "SCRAM's client-final-message {what}"),
             AuthError::ServerFirst { what } => write!(f, "SCRAM's server-first-message {what}"),
             AuthError::Nonce => f.write_str(
                 "SCRAM's server-first-message has a nonce that does not extend the client's (RFC 5802)",
@@ -407,7 +413,7 @@ pub enum Refused {
     TextHasNul { at: usize },
     /// More parameters than the protocol's `int16` count holds.
     TooManyParams { count: usize },
-    /// More result columns than the protocol's `int16` count holds.
+    /// More result columns than PostgreSQL can return in a tuple.
     TooManyColumns { count: usize },
     /// Parameter `index` (from 0; `$index+1` in the text) cannot be bound.
     Param { index: usize, why: EncodeError },
@@ -451,7 +457,11 @@ impl fmt::Display for Refused {
                 write!(f, "it binds {count} parameters, past the protocol's 65535")
             }
             Refused::TooManyColumns { count } => {
-                write!(f, "it expects {count} columns, past the protocol's 65535")
+                write!(
+                    f,
+                    "it expects {count} columns, past PostgreSQL's {}",
+                    crate::conn::COLUMNS_MOST
+                )
             }
             Refused::Param {
                 index,
@@ -490,8 +500,7 @@ impl fmt::Display for Refused {
             ),
             Refused::NamesTooLong { len } => write!(
                 f,
-                "its expected columns' names come to {len} bytes, more than a RowDescription holds ({})",
-                crate::MESSAGE_MOST
+                "its expected column names ({len} bytes) and metadata exceed a RowDescription"
             ),
         }
     }
@@ -689,6 +698,8 @@ impl fmt::Display for Fatal<'_> {
                 | AuthError::NoScram
                 | AuthError::ChannelBindingOnly
                 | AuthError::PasswordNotPrintable { .. }
+                | AuthError::ClientFirst { .. }
+                | AuthError::ClientFinal { .. }
                 | AuthError::ServerFirst { .. }
                 | AuthError::Nonce
                 | AuthError::Iterations { .. }

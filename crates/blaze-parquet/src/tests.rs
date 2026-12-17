@@ -502,6 +502,49 @@ fn dictionary_indices_must_name_entries() {
 }
 
 #[test]
+fn page_totals_and_index_offsets_must_match_real_page_boundaries() {
+    let options = Options { encoding: Encoding::Dictionary, compression: Compression::None, ..Options::DEFAULT };
+    let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    for (delta, wrong_index) in [(-1, false), (1, false), (0, true)] {
+        let (mut footer, end) = crate::read::footer(&data, TestHeap).unwrap();
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size += delta;
+        let chunk = group.columns.get_mut(2).unwrap().meta.as_mut().unwrap();
+        chunk.total_uncompressed_size += delta;
+        if wrong_index {
+            chunk.index_page_offset = Some(chunk.data_page_offset + 1);
+        }
+        let mut file = Vec::from_slice_in(data.get(..end).unwrap(), TestHeap);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
+        let size = u32::try_from(file.len() - end).unwrap();
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(&crate::MAGIC);
+        let read = File::open(&file, TestHeap).unwrap();
+        assert!(matches!(read.read_group(0, &[2]), Err(ParquetError::Corrupt { .. })));
+    }
+}
+
+#[test]
+fn dictionary_size_is_validated_before_decompression() {
+    let options = Options { encoding: Encoding::Dictionary, compression: Compression::Lz4, ..Options::DEFAULT };
+    let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    let file = File::open(&data, TestHeap).unwrap();
+    let group = file.meta().row_groups.first().unwrap();
+    let chunk = group.columns.get(2).unwrap().meta.as_ref().unwrap();
+    let at = usize::try_from(chunk.dictionary_page_offset.unwrap()).unwrap();
+    let (mut page, len, _) = crate::meta::read_page_header(data.get(at..).unwrap(), "x").unwrap();
+    page.dictionary.as_mut().unwrap().0 += 1;
+    let mut bad = Vec::from_slice_in(data.get(..at).unwrap(), TestHeap);
+    crate::meta::write_page_header(&mut bad, &page).unwrap();
+    assert_eq!(bad.len(), at + len);
+    bad.extend_from_slice(data.get(at + len..).unwrap());
+    let read = File::open(&bad, TestHeap).unwrap();
+    assert!(matches!(read.read_group(0, &[2]), Err(ParquetError::Corrupt {
+        what: "plain value count disagrees with page size", ..
+    })));
+}
+
+#[test]
 fn only_index_pages_may_follow_the_last_chunk_value() {
     use crate::meta::{encoding, page};
     let options = Options { encoding: Encoding::Plain, compression: Compression::None, ..Options::DEFAULT };
@@ -528,6 +571,9 @@ fn only_index_pages_may_follow_the_last_chunk_value() {
         let chunk = footer.row_groups[0].columns[column].meta.as_mut().unwrap();
         chunk.total_compressed_size += i64::try_from(extra.len()).unwrap();
         chunk.total_uncompressed_size += i64::try_from(extra.len()).unwrap();
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size += i64::try_from(extra.len()).unwrap();
+        *group.total_compressed_size.as_mut().unwrap() += i64::try_from(extra.len()).unwrap();
         let mut file = Vec::from_slice_in(&data[..end], TestHeap);
         file.extend_from_slice(&extra);
         let start = file.len();
@@ -576,6 +622,10 @@ fn v2_levels_only_page_checks_rows_nulls_and_sizes() {
         let end = file.len();
         chunk.total_compressed_size = i64::try_from(end - at).unwrap();
         chunk.total_uncompressed_size = i64::try_from(header.len()).unwrap() + i64::from(size);
+        let (raw, stored) = (chunk.total_uncompressed_size, chunk.total_compressed_size);
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size = raw;
+        group.total_compressed_size = Some(stored);
         crate::meta::write_file_meta(&mut file, &footer).unwrap();
         let footer_len = u32::try_from(file.len() - end).unwrap();
         file.extend_from_slice(&footer_len.to_le_bytes());
@@ -636,6 +686,10 @@ fn tiny_runs_cannot_expand_into_oversized_levels_indices_or_values() {
         let end = file.len();
         chunk.total_compressed_size = i64::try_from(end).unwrap() - chunk.start();
         chunk.total_uncompressed_size = chunk.total_compressed_size;
+        let stored = chunk.total_compressed_size;
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size = stored;
+        group.total_compressed_size = Some(stored);
         crate::meta::write_file_meta(&mut file, &footer).unwrap();
         let size = u32::try_from(file.len() - end).unwrap();
         file.extend_from_slice(&size.to_le_bytes());
@@ -684,6 +738,9 @@ fn hybrid_and_delta_sections_reject_trailing_runs() {
         bad.extend_from_slice(&data[insert..end]);
         chunk.total_compressed_size += 2;
         chunk.total_uncompressed_size += 2;
+        let group = footer.row_groups.first_mut().unwrap();
+        group.total_byte_size += 2;
+        *group.total_compressed_size.as_mut().unwrap() += 2;
         for later in footer.row_groups[0].columns.iter_mut().skip(column + 1) {
             let meta = later.meta.as_mut().unwrap();
             meta.data_page_offset += 2;

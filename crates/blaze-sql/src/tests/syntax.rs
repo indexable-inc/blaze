@@ -17,7 +17,10 @@ use crate::ast::{
 };
 use crate::desc::Storage;
 use crate::lex::keyword;
-use crate::parse::{MAX_DEPTH, SyntaxErrorKind, TEXT_MOST, parse, parse_query};
+use crate::parse::{
+    MAX_DEPTH, MAX_STATEMENTS, MAX_TOKENS, SyntaxErrorKind, TEXT_MOST, parse, parse_query,
+    parse_script,
+};
 use crate::print;
 use crate::same::same;
 #[cfg(target_thread_local)]
@@ -732,6 +735,28 @@ fn the_printer_refuses_nul_in_hand_built_literals_and_names() {
 }
 
 #[test]
+fn nested_ctes_and_exists_share_the_query_and_expression_budget() {
+    // The innermost SELECT 1 costs two units for the query and one for its expression.
+    // A WITH wrapper adds a query, EXISTS adds both a query and an expression.
+    let remaining = 2 * MAX_DEPTH + 1 - 3;
+    for (prefix, suffix, cost) in [
+        ("with t as (", ") select 1", 2),
+        ("select exists (", ")", 3),
+    ] {
+        let mut sql = String::from("select 1");
+        for _ in 0..remaining / cost {
+            sql = format!("{prefix}{sql}{suffix}");
+        }
+        assert!(parse_query(&sql, TestHeap).is_ok());
+        let over = format!("{prefix}{sql}{suffix}");
+        assert!(matches!(
+            parse_query(&over, TestHeap),
+            Err(error) if matches!(error.kind, SyntaxErrorKind::NestedTooDeeply)
+        ));
+    }
+}
+
+#[test]
 fn analytic_joins_and_set_operations_share_a_depth_bound() {
     for suffix in [" cross join t", " union select 1"] {
         let mut sql = String::from("select 1 from t");
@@ -1016,6 +1041,40 @@ fn text_over_text_most_is_refused() {
     let most = TEXT_MOST.to_string();
     assert!(message.contains(&bytes) && message.contains(&most), "{message}");
     assert!(parse(&long[..TEXT_MOST], TestHeap).is_ok());
+    assert!(parse_query(&long[..TEXT_MOST], TestHeap).is_ok());
+    assert!(parse_script(&long[..TEXT_MOST], TestHeap).is_ok());
+    assert!(matches!(
+        parse_query(&long, TestHeap),
+        Err(error) if matches!(error.kind, SyntaxErrorKind::TextTooLong { .. })
+    ));
+    assert!(matches!(
+        parse_script(&long, TestHeap),
+        Err(error) if matches!(error.kind, SyntaxErrorKind::TextTooLong { .. })
+    ));
+}
+
+#[test]
+fn script_token_limit_counts_separators_but_skips_comments_and_eof() {
+    let mut text = format!("select 1{} /* done */", ";".repeat(MAX_TOKENS - 2));
+    assert!(parse_script(&text, TestHeap).is_ok());
+    text.push(';');
+    assert!(matches!(
+        parse_script(&text, TestHeap),
+        Err(error) if matches!(error.kind, SyntaxErrorKind::TooManyTokens)
+            && text.get(error.span.range()) == Some(";")
+    ));
+}
+
+#[test]
+fn script_statement_limit_counts_only_nonempty_statements() {
+    let mut text = "select 1;;".repeat(MAX_STATEMENTS);
+    assert!(matches!(parse_script(&text, TestHeap), Ok(items) if items.len() == MAX_STATEMENTS));
+    text.push_str("select 2");
+    assert!(matches!(
+        parse_script(&text, TestHeap),
+        Err(error) if matches!(error.kind, SyntaxErrorKind::TooManyStatements)
+            && text.get(error.span.range()) == Some("select")
+    ));
 }
 
 /// Texts of trees exactly [`MAX_DEPTH`] deep, one of each way of nesting: chains inside

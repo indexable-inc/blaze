@@ -74,6 +74,18 @@
         "crates/blaze-semver/src/lib.rs",
         "crates/blaze-semver/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H480",
+      "summary": "Bound each prerelease and build list separately and cap comparator allocation with expanded caller budgets.",
+      "mechanism": "Stop at 128 identifiers or 1024 bytes per list before copying, including discarded comparator metadata. Limit requirements to 1024 comparators while retaining the default 32. Test exact boundaries, controls, invalid byte values, leading zeros, u64 overflow and numeric prereleases above u64.",
+      "files": [
+        "crates/blaze-semver/src/ident.rs",
+        "crates/blaze-semver/src/lib.rs",
+        "crates/blaze-semver/src/req.rs",
+        "crates/blaze-semver/src/tests.rs",
+        "crates/blaze-semver/src/version.rs"
+      ]
     }
   ],
   "open": [],

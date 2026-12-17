@@ -84,6 +84,17 @@
         "crates/blaze-url/src/lib.rs",
         "crates/blaze-url/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H480",
+      "summary": "Bound URL copies and host-port scans, reject escaped ASCII controls and backslashes, and offer explicit dot-segment normalization.",
+      "mechanism": "Enforce 64 KiB before copying URLs, schemes or error input and 259 bytes before scanning host:port. Inspect escaped octets without a decode buffer. Keep target() verbatim and resolve absolute path dots in normalized_target() with bounded output and no recursion. Cover limits, IP and authority syntax, escapes, queries and root clipping.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/lib.rs",
+        "crates/blaze-url/src/tests.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
     }
   ],
   "open": [],

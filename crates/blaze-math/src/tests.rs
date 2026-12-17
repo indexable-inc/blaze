@@ -177,6 +177,33 @@ fn odd_powers_widen_asymmetric_endpoints_independently() {
 }
 
 #[test]
+fn pow_rounds_after_applying_the_exponent_tail() {
+    // The nearest f64 to -1075/3 is slightly greater than the exact quotient.
+    // The high part of y ln 8 alone rounds below the tie at -1075 ln 2.
+    let y = -1075.0_f64 / 3.0;
+    let xs = [8.0, 8.0, 2.0, -2.0];
+    let ys = [y, next_down(y), -1075.0, -1075.0];
+    let expected = [1, 0, 0, (-0.0_f64).to_bits()];
+    for ((x, y), bits) in xs.into_iter().zip(ys).zip(expected) {
+        assert_eq!(pow(x, y).to_bits(), bits);
+    }
+    assert_eq!(pow(Simd::from_array(xs), Simd::from_array(ys)).to_array().map(f64::to_bits), expected);
+}
+
+#[test]
+fn frobenius_preserves_range_and_special_values() {
+    use crate::{Mat3, Vec3};
+
+    let norm = |x: f64| Mat3::diagonal(Vec3::new(0.0, -x, 0.0)).frobenius();
+    for x in [0.0, f64::from_bits(1), 1e-200, 1e200, f64::MAX, f64::INFINITY] {
+        assert_eq!(norm(x), x);
+    }
+    assert!(norm(f64::NAN).is_nan());
+    let scale = f64::from_bits((1023 + 600) << 52);
+    assert_eq!(Mat3::diagonal(Vec3::new(3.0 * scale, 0.0, -4.0 * scale)).frobenius(), 5.0 * scale);
+}
+
+#[test]
 fn extreme_vector_lengths_and_directions() {
     use crate::{Vec2, Vec3};
 

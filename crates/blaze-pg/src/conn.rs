@@ -83,6 +83,12 @@ const OUTBOX_START: usize = 128;
 /// A `DataRow`'s value count, an `int16`, before its values.
 const COUNT_BYTES: usize = size_of::<u16>();
 
+/// PostgreSQL's MaxTupleAttributeNumber limits the width of a result tuple.
+pub(crate) const COLUMNS_MOST: usize = 1664;
+
+/// Name terminator, table, attribute, type, size, modifier and format.
+const COLUMN_BYTES: usize = 1 + 3 * INT32_BYTES + 3 * COUNT_BYTES;
+
 /// The secret of protocol 3.0's `BackendKeyData`.
 const SECRET_BYTES: usize = 4;
 
@@ -127,7 +133,7 @@ pub struct Config<'a> {
     pub user: &'a str,
     pub database: &'a str,
     /// Printable ASCII: SASLprep is not implemented, and a password it would change is refused
-    /// when the server asks for it.
+    /// when the server asks for it. Must fit a startup PasswordMessage without internal NULs.
     pub password: &'a str,
     /// When startup (authentication to the first `ReadyForQuery`) must have ended, on the
     /// driver's clock.
@@ -532,6 +538,72 @@ fn body_of(inbox: &[u8], body: Range<usize>) -> &[u8] {
     inbox.get(body).unwrap_or(&[])
 }
 
+/// Reject impossible frames as soon as their header or count arrives. The prefix may
+/// include subsequent messages, so read a count only when this body declares room.
+fn frame_prefix(tag: u8, body: usize, prefix: &[u8], state: State) -> Result<(), What> {
+    match tag {
+        b'1' | b'2' | b'3' | b'I' | b'n' if body != 0 => Err(What::Trailing { bytes: body }),
+        b'K' if body != KEY_BYTES => Err(What::KeyLength { len: body }),
+        b'Z' if body > 1 => Err(What::Trailing { bytes: body - 1 }),
+        b'R' if body < INT32_BYTES => Err(What::Truncated { field: "authentication code" }),
+        b'R' if matches!(state, State::Starting | State::Idle | State::Round { .. }) => {
+            Err(What::NotAllowed)
+        }
+        b'C' if !matches!(state, State::Round { stage: Stage::Rows | Stage::Skipping, .. }) => {
+            Err(What::NotAllowed)
+        }
+        b't' | b'T' | b'D' => {
+            if body < COUNT_BYTES {
+                return Err(What::Truncated { field: "count" });
+            }
+            if !matches!(
+                (tag, state),
+                (_, State::Round { stage: Stage::Skipping, .. })
+                    | (b'D', State::Round { stage: Stage::Rows, .. })
+                    | (b'T', State::Round { stage: Stage::RowDescription, .. })
+                    | (b't', State::Round { stage: Stage::ParameterDescription, .. })
+            ) {
+                return Err(What::NotAllowed);
+            }
+            let available = body - COUNT_BYTES;
+            let width = if tag == b'T' { COLUMN_BYTES } else { INT32_BYTES };
+            // Zero fields leave no bytes. Parameter OIDs are fixed-width, so
+            // even without the count a partial word cannot be valid.
+            if available != 0 && available < width {
+                return Err(What::Truncated { field: "fields" });
+            }
+            if tag == b't'
+                && (available > usize::from(u16::MAX) * INT32_BYTES || available % INT32_BYTES != 0)
+            {
+                return Err(What::NotAllowed);
+            }
+            let Ok(count) = Reader::new(prefix).u16("count") else { return Ok(()) };
+            let count = usize::from(count);
+            if tag != b't' && count > COLUMNS_MOST {
+                return Err(What::NotAllowed);
+            }
+            let minimum = count * width;
+            if available < minimum {
+                return Err(What::Truncated { field: "fields" });
+            }
+            if (tag == b't' || count == 0) && available > minimum {
+                return Err(What::Trailing { bytes: available - minimum });
+            }
+            Ok(())
+        }
+        b'R' | b'S' | b'K' | b'Z' | b'N' | b'E' | b'1' | b'2' | b'3' | b'I' | b'n' | b'C' => Ok(()),
+        // No COPY, notifications or other extensions. Never buffer their declared bodies.
+        _ => Err(What::NotAllowed),
+    }
+}
+
+fn command_count(body: &[u8]) -> Result<Option<u64>, What> {
+    let mut reader = Reader::new(body);
+    let command = reader.cstr("command tag")?;
+    reader.end()?;
+    changed_of(command)
+}
+
 /// A `ReadyForQuery` body: one byte of transaction status.
 fn ready_status(body: &[u8]) -> Result<Transaction, What> {
     let mut reader = Reader::new(body);
@@ -596,7 +668,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
     #[blaze::nonblocking]
     pub fn new(config: Config<'_>, nonce: [u8; NONCE_BYTES], alloc: A) -> Connection<A> {
         let mut password = Vec::new_in(alloc);
-        password.extend_from_slice(config.password.as_bytes());
+        if config.password.len() <= scram::PASSWORD_MOST {
+            password.extend_from_slice(config.password.as_bytes());
+        }
         let mut connection = Connection {
             alloc,
             now: 0,
@@ -620,7 +694,13 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             #[cfg(test)]
             plant: None,
         };
-        let refused = if config.user.as_bytes().contains(&0) {
+        let refused = if config.password.len() > scram::PASSWORD_MOST {
+            Some(StoredFatal::StartupTooLong {
+                len: config.password.len().saturating_add(INT32_BYTES + 1),
+            })
+        } else if config.password.as_bytes().contains(&0) {
+            Some(StoredFatal::Nul { field: "password" })
+        } else if config.user.as_bytes().contains(&0) {
             Some(StoredFatal::Nul { field: USER })
         } else if config.database.as_bytes().contains(&0) {
             Some(StoredFatal::Nul { field: DATABASE })
@@ -909,13 +989,21 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             Expect::Rows(columns) => columns,
             Expect::Count => &[],
         };
-        let Ok(column_count) = u16::try_from(columns.len()) else {
+        if columns.len() > COLUMNS_MOST {
             return Err(Refused::TooManyColumns { count: columns.len() });
-        };
+        }
+        let column_count = u16::try_from(columns.len())
+            .map_err(|_| Refused::TooManyColumns { count: columns.len() })?;
         let names_len =
             columns.iter().fold(0usize, |sum, (name, _)| sum.saturating_add(name.len()));
-        if names_len > MESSAGE_MOST {
+        let overhead = INT32_BYTES + COUNT_BYTES + columns.len() * COLUMN_BYTES;
+        if names_len > MESSAGE_MOST - overhead {
             return Err(Refused::NamesTooLong { len: names_len });
+        }
+        for (name, _) in columns {
+            if let Some(at) = name.bytes().position(|b| b == 0) {
+                return Err(Refused::TextHasNul { at });
+            }
         }
         let mark = self.outbox.len();
         if let Err(refused) = write_prepare(&mut self.outbox, statement, text, param_count, params) {
@@ -1176,7 +1264,8 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         while !matches!(self.phase, Phase::Closed) {
             let avail = self.inbox.get(self.parsed..).unwrap_or(&[]);
             let Some((&tag, rest)) = avail.split_first() else { break };
-            let Ok(len) = Reader::new(rest).u32("message length") else { break };
+            let mut header = Reader::new(rest);
+            let Ok(len) = header.u32("message length") else { break };
             let size = idx(len);
             let from = self.read_to();
             let most = if matches!(self.phase, Phase::Ready(_)) {
@@ -1189,7 +1278,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             } else if size > most {
                 Some(What::TooLong { len, most })
             } else {
-                None
+                frame_prefix(tag, size - INT32_BYTES, header.rest(), self.state()).err()
             };
             if let Some(what) = what {
                 let error = ProtocolError { message: tag, state: self.state(), what };
@@ -1284,6 +1373,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 len: value.len(),
             };
             match field {
+                b'S' if severity.is_some() => return Err(What::NotAllowed),
+                b'C' if code.is_some() => return Err(What::NotAllowed),
+                b'M' if message.is_some() => return Err(What::NotAllowed),
                 b'S' => severity = Some(span),
                 b'C' => code = Some(span),
                 b'M' => message = Some(span),
@@ -1346,10 +1438,6 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             }
             (Auth::Request, 3) => {
                 reader.end()?;
-                let len = self.password.len().saturating_add(INT32_BYTES + 1);
-                if len > STARTUP_MESSAGE_MOST {
-                    return Err(Fail::Fatal(StoredFatal::StartupTooLong { len }));
-                }
                 let (mark, at) = self.begin_password()?;
                 let out = &mut self.outbox;
                 put_cstr(out, &self.password);
@@ -1366,6 +1454,8 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                     let mechanism = reader.cstr("SASL mechanism")?;
                     match mechanism {
                         b"" => break,
+                        b"SCRAM-SHA-256" if scram => return Err(What::NotAllowed.into()),
+                        b"SCRAM-SHA-256-PLUS" if plus => return Err(What::NotAllowed.into()),
                         b"SCRAM-SHA-256" => scram = true,
                         b"SCRAM-SHA-256-PLUS" => plus = true,
                         _ => {}
@@ -1465,6 +1555,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
         match tag {
             b'S' => self.parameter_status(start..end)?,
             b'K' => {
+                if self.key.is_some() {
+                    return Err(What::NotAllowed.into());
+                }
                 let body = body_of(&self.inbox, start..end);
                 if body.len() != KEY_BYTES {
                     return Err(What::KeyLength { len: body.len() }.into());
@@ -1532,10 +1625,28 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 self.answered(index);
                 return Ok(());
             }
-            (
-                Stage::Skipping,
-                b'1' | b't' | b'T' | b'n' | b'2' | b'D' | b'C' | b'I' | b'3' | b'E',
-            ) => {
+            (Stage::Skipping, _) => {
+                // Drain until Sync without allowing a failed round to hide corrupt framing.
+                let held = self.statement(key).ok_or(What::NotAllowed)?;
+                match tag {
+                    b'1' | b'n' | b'2' | b'I' | b'3' => Reader::new(body).end()?,
+                    b't' => {
+                        let _ = parameter_description(held, body)?;
+                    }
+                    b'T' => {
+                        let _ = row_description(held, from, body)?;
+                    }
+                    b'D' => {
+                        let _ = data_row(held, body)?;
+                    }
+                    b'C' => {
+                        let _ = command_count(body)?;
+                    }
+                    b'E' => {
+                        self.fields(from, start..end)?;
+                    }
+                    _ => return Err(What::NotAllowed.into()),
+                }
                 return Ok(());
             }
             (
@@ -1545,8 +1656,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 | Stage::BindComplete
                 | Stage::CloseComplete
                 | Stage::Rows
-                | Stage::ReadyForQuery
-                | Stage::Skipping,
+                | Stage::ReadyForQuery,
                 _,
             ) => {}
         }
@@ -1685,6 +1795,9 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 self.set_stage(index, Stage::Rows);
             }
             (Stage::Rows, b'D') => {
+                if !held.rows {
+                    return Err(What::NotAllowed.into());
+                }
                 if let Some(error) = data_row(held, body)? {
                     self.fail(index, from, error);
                 } else {
@@ -1697,10 +1810,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 }
             }
             (Stage::Rows, b'C') => {
-                let mut reader = Reader::new(body);
-                let command = reader.cstr("command tag")?;
-                reader.end()?;
-                let changed = changed_of(command)?;
+                let changed = command_count(body)?;
                 if let Some(flight) = self.rounds.get_mut(index) {
                     flight.changed = changed;
                     flight.stage = Stage::ReadyForQuery;
@@ -1912,6 +2022,8 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 | AuthError::NoScram
                 | AuthError::ChannelBindingOnly
                 | AuthError::PasswordNotPrintable { .. }
+                | AuthError::ClientFirst { .. }
+                | AuthError::ClientFinal { .. }
                 | AuthError::ServerFirst { .. }
                 | AuthError::Nonce
                 | AuthError::Iterations { .. }
@@ -2168,18 +2280,24 @@ fn data_row<A: Allocator>(held: &Statement<A>, body: &[u8]) -> Result<Option<Sto
     let count = reader.u16("value count")?;
     let mut rest = reader.rest();
     let expected = held.column_count;
-    if count != expected {
-        return Ok(Some(Stored::RowWidth { expected, got: count }));
-    }
-    for (index, &storage) in (0..count).zip(held.storages.iter()) {
-        let checked =
-            codec::split_value(&mut rest, VALUE).and_then(|value| codec::decode(storage, value));
-        if let Err(error) = checked {
-            return Ok(Some(Stored::Value { index, error }));
+    let mut mismatch = (count != expected).then_some(Stored::RowWidth { expected, got: count });
+    for index in 0..count {
+        let value = codec::split_value(&mut rest, VALUE).map_err(|error| {
+            if matches!(error, ValueError::NegativeLength { .. }) {
+                What::NotAllowed
+            } else {
+                What::Truncated { field: VALUE }
+            }
+        })?;
+        if mismatch.is_none() {
+            let storage = held.storages.get(usize::from(index)).ok_or(What::NotAllowed)?;
+            if let Err(error) = codec::decode(*storage, value) {
+                mismatch = Some(Stored::Value { index, error });
+            }
         }
     }
     if !rest.is_empty() {
         return Err(What::Trailing { bytes: rest.len() });
     }
-    Ok(None)
+    Ok(mismatch)
 }

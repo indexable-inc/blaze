@@ -354,6 +354,21 @@ fn too_large(what: &'static str) -> ParquetError {
     ParquetError::TooLarge { column: column_name(""), what }
 }
 
+#[test]
+fn text_limit_counts_earlier_pages_before_appending() {
+    use blaze_own::testing::TestHeap;
+
+    let storage = Erased::new(&TestHeap);
+    let mut chunk = Chunk::new(Leaf::of(Type::One(Scalar::Text), false), TestHeap);
+    chunk.chunk_text_bytes = crate::compress::MOST_PAGE - 1;
+    with alloc = storage.handle() {
+        chunk.text("a", false).unwrap();
+        assert!(matches!(chunk.text("b", false), Err(ParquetError::TooLarge { .. })));
+    }
+    assert_eq!(chunk.text.as_slice(), b"a");
+    assert_eq!(chunk.ends.len(), 1);
+}
+
 fn checked_size<T: TryFrom<usize>>(count: usize, what: &'static str) -> Result<T, ParquetError> {
     let Ok(size) = T::try_from(count) else { return Err(too_large(what)) };
     Ok(size)
@@ -520,6 +535,9 @@ impl<A: Allocator + Copy> Chunk<A> {
 
     fn text(&mut self, text: &str, stats: bool) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         let end = self.text.len().checked_add(text.len()).ok_or_else(|| too_large("text offset overflow"))?;
+        if self.chunk_text_bytes.checked_add(end).is_none_or(|n| n > crate::compress::MOST_PAGE) {
+            return Err(too_large("expanded chunk text past 1 GiB"));
+        }
         let end: i32 = checked_size(end, "page text past 2 GiB")?;
         self.text.try_extend_from_slice(text.as_bytes()).map_err(refused_alloc)?;
         self.ends.try_push(u32::from_ne_bytes(end.to_ne_bytes())).map_err(|r| refused_alloc(r.why))?;
@@ -550,7 +568,7 @@ impl<A: Allocator + Copy> Chunk<A> {
                     if present {
                         self.put(values, row)?;
                     } else {
-                        self.stats.nulls += 1;
+                        self.stats.nulls = self.stats.nulls.checked_add(1).ok_or_else(|| too_large("null count overflow"))?;
                     }
                     self.page_values += 1;
                     self.end_row(options)?;
@@ -562,11 +580,14 @@ impl<A: Allocator + Copy> Chunk<A> {
                         self.defs.try_push(0).map_err(|r| refused_alloc(r.why))?;
                         self.reps.try_push(0).map_err(|r| refused_alloc(r.why))?;
                         self.page_values += 1;
-                        self.stats.nulls += 1;
+                        self.stats.nulls = self.stats.nulls.checked_add(1).ok_or_else(|| too_large("null count overflow"))?;
                     } else {
                         let Some(&[start, end, ..]) = offsets.get(row..) else {
                             return Err(ParquetError::Field { column: column_name(""), why: "missing list offsets" });
                         };
+                        if end < start {
+                            return Err(ParquetError::Field { column: column_name(""), why: "decreasing list offsets" });
+                        }
                         let elements = start.widen_to::<usize>()..end.widen_to::<usize>();
                         let room = crate::read::MOST_EXPANDED_VALUES.checked_sub(elements.len())
                             .ok_or_else(|| too_large("a single list exceeds the page level limit"))?;
@@ -639,7 +660,8 @@ impl<A: Allocator + Copy> Chunk<A> {
                         })
                         .map_err(refused_alloc)?;
                     if self.text_dict.distinct() > known {
-                        self.dict_bytes = self.dict_bytes.checked_add(4 + bytes.len()).ok_or_else(|| too_large("dictionary overflow"))?;
+                        self.dict_bytes = self.dict_bytes.checked_add(4).and_then(|n| n.checked_add(bytes.len()))
+                            .ok_or_else(|| too_large("dictionary overflow"))?;
                     }
                 }
                 Ok(before)
@@ -921,7 +943,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         meta::write_page_header(out, &header)?;
         let head = out.byte_len() - at;
         out.append_bytes(stored).map_err(refused_alloc)?;
-        Ok(head + self.body.len())
+        head.checked_add(self.body.len()).ok_or_else(|| too_large("dictionary size overflow"))
     }
 
     /// Ready for the next row group's chunk.
@@ -1095,9 +1117,10 @@ impl<A: Allocator + Copy> WriteState<A> {
             let data_offset = out.byte_len();
             out.append_bytes(&chunk.pages).map_err(refused_alloc)?;
             chunk.pages.clear();
-            let size = i64::from_ne_bytes((out.byte_len() - offset).widen_to::<u64>().to_ne_bytes());
+            let size = checked_size(out.byte_len() - offset, "compressed chunk size overflow")?;
+            let offset = checked_size(offset, "chunk offset overflow")?;
             let uncompressed = checked_size::<i64>(chunk.uncompressed, "chunk size overflow")?
-                .checked_add(i64::from_ne_bytes(dictionary.widen_to::<u64>().to_ne_bytes())).ok_or_else(|| too_large("chunk size overflow"))?;
+                .checked_add(checked_size(dictionary, "dictionary size overflow")?).ok_or_else(|| too_large("chunk size overflow"))?;
             group_uncompressed = group_uncompressed.checked_add(uncompressed).ok_or_else(|| too_large("group size overflow"))?;
             let leaf = chunk.leaf;
             let statistics = chunk.stats.finish(leaf, self.alloc)?;
@@ -1124,7 +1147,7 @@ impl<A: Allocator + Copy> WriteState<A> {
             };
             columns.try_push(ColumnChunk {
                 file_path: None,
-                file_offset: i64::from_ne_bytes(offset.widen_to::<u64>().to_ne_bytes()),
+                file_offset: offset,
                 meta: Some(ColumnMeta {
                     alloc: self.alloc,
                     ty: leaf.physical(),
@@ -1134,15 +1157,15 @@ impl<A: Allocator + Copy> WriteState<A> {
                     num_values: chunk.chunk_values,
                     total_uncompressed_size: uncompressed,
                     total_compressed_size: size,
-                    data_page_offset: i64::from_ne_bytes(data_offset.widen_to::<u64>().to_ne_bytes()),
+                    data_page_offset: checked_size(data_offset, "data page offset overflow")?,
                     index_page_offset: None,
-                    dictionary_page_offset: chunk.dict_used.then(|| i64::from_ne_bytes(offset.widen_to::<u64>().to_ne_bytes())),
+                    dictionary_page_offset: chunk.dict_used.then_some(offset),
                     statistics: (!leaf.list).then_some(statistics),
                 }),
             }).map_err(|r| refused_alloc(r.why))?;
             chunk.reset();
         }
-        let size = i64::from_ne_bytes((out.byte_len() - group_start).widen_to::<u64>().to_ne_bytes());
+        let size = checked_size(out.byte_len() - group_start, "compressed group size overflow")?;
         // The optional ordinal is omitted for groups beyond the signed i16 range.
         let ordinal = (self.groups.len() <= 32767).then(|| self.groups.len().truncate_to::<i16>());
         let rows = checked_size(self.group_rows, "row count overflow")?;
@@ -1151,7 +1174,7 @@ impl<A: Allocator + Copy> WriteState<A> {
             columns,
             total_byte_size: group_uncompressed,
             num_rows: rows,
-            file_offset: Some(i64::from_ne_bytes(group_start.widen_to::<u64>().to_ne_bytes())),
+            file_offset: Some(checked_size(group_start, "group offset overflow")?),
             total_compressed_size: Some(size),
             ordinal,
         }).map_err(|r| refused_alloc(r.why))?;

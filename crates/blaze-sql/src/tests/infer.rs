@@ -183,6 +183,39 @@ fn literals_are_their_storage_and_non_null() {
 }
 
 #[test]
+fn minimum_integer_magnitude_counts_toward_inference_depth() {
+    use alloc::boxed::Box;
+    use crate::ast::{Expr, ExprKind, ResultColumn, Span, Statement, UnaryOp};
+    use crate::parse::MAX_DEPTH;
+
+    // Build the unary chain after parsing so inference sees even the over-limit tree.
+    let literal = Span { start: 7, end: 26 };
+    let tree = |height: u32| {
+        let mut statement = parse("select 9223372036854775808 as m", TestHeap).unwrap();
+        let Statement::Select(select) = &mut statement else {
+            panic!("expected select");
+        };
+        let Some(ResultColumn::Expr { expr, .. }) = select.columns.first_mut() else {
+            panic!("expected an integer expression");
+        };
+        let mut node = Expr { kind: ExprKind::Integer(i64::MIN.unsigned_abs()), span: literal };
+        for _ in 1..height {
+            node = Expr {
+                kind: ExprKind::Unary { op: UnaryOp::Neg, operand: Box::new_in(node, TestHeap) },
+                span: Span { start: 6, end: literal.end },
+            };
+        }
+        *expr = node;
+        statement
+    };
+    let d = infer(&SCHEMA, &tree(MAX_DEPTH), TestHeap).unwrap();
+    assert_eq!(rows(&d), [col("m", ty(Storage::Integer, I64, false))]);
+    let error = infer(&SCHEMA, &tree(MAX_DEPTH + 1), TestHeap).unwrap_err();
+    assert!(matches!(error.kind, TypeErrorKind::TooDeep { limit: MAX_DEPTH }));
+    assert_eq!(error.span, literal);
+}
+
+#[test]
 fn neg_takes_a_number_and_not_a_boolean() {
     let d = describe(
         "select -age as n, -total as t, not active as a from person join orders on orders.person = person.id",

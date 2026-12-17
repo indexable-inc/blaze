@@ -57,15 +57,15 @@ fn scratch<'a, T: 'a>(storage: Alloc<'a>) -> LinearGuard<cap::Vec<T>, impl FnOnc
 // Grow only after a run has been decoded. A short page can claim the full expansion limit.
 fn decode_hybrid<T>(
     out: &mut cap::Vec<T>, bytes: &[u8], width: u8, count: usize, name: &str,
-    what: &'static str, mut convert: impl FnMut(u32) -> T,
+    what: &'static str, mut convert: impl FnMut(u32) -> Result<T, ParquetError>,
 ) -> Result<usize, ParquetError> using alloc: Alloc<'_> {
-    let mut allocation = Ok(());
+    let mut result = Ok(());
     let used = levels::decode(bytes, width, count, |value| {
-        if allocation.is_ok() && out.try_push(convert(value)).is_err() {
-            allocation = Err(ParquetError::TooLarge { column: column_name(name), what: "cannot allocate levels or dictionary indices" });
+        if result.is_ok() {
+            result = convert(value).and_then(|it| out.try_push(it).map_err(|r| allocation(name, r.why)));
         }
     });
-    allocation?;
+    result?;
     let Ok(used) = used else { return Err(corrupt(name, what)) };
     Ok(used)
 }
@@ -88,6 +88,24 @@ struct Leaf {
 }
 
 impl Leaf {
+    // Fixed-width values consume the whole section. A BYTE_ARRAY needs at
+    // least its length prefix, with the remaining payload checked by Plain.
+    fn plain_size(self, name: &str, count: usize, size: usize) -> Result<(), ParquetError> {
+        let required = match self.physical {
+            physical::BOOLEAN => Some(count.div_ceil(8)),
+            physical::INT32 | physical::FLOAT | physical::BYTE_ARRAY => count.checked_mul(4),
+            physical::INT64 | physical::DOUBLE => count.checked_mul(8),
+            other => return Err(unsupported(name, "unknown PLAIN physical type", other.into())),
+        }.ok_or_else(|| corrupt(name, "plain values past memory"))?;
+        if size < required || (count == 0 && size != 0) {
+            return Err(corrupt(name, "plain value count disagrees with page size"));
+        }
+        if self.physical != physical::BYTE_ARRAY && size > required {
+            return Err(corrupt(name, "trailing bytes in plain values"));
+        }
+        Ok(())
+    }
+
     /// The definition level of an empty list (and one below it, a null list).
     fn list_def(self) -> u8 {
         u8::from(self.nullable)
@@ -448,9 +466,15 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
             return Err(corrupt(name, "a chunk count inconsistent with the row group"));
         }
         let Ok(data_start) = usize::try_from(meta.data_page_offset) else { return Err(corrupt(name, "an invalid data page offset")) };
-        if entries > 0 && !(start..end).contains(&data_start) {
+        if !(start..end).contains(&data_start) && !(entries == 0 && data_start == end) {
             return Err(corrupt(name, "a data page outside its chunk"));
         }
+        let mut index_start = meta.index_page_offset.map(usize::try_from).transpose()
+            .map_err(|_| corrupt(name, "an invalid index page offset"))?;
+        if index_start.is_some_and(|offset| !(start..end).contains(&offset)) {
+            return Err(corrupt(name, "an index page outside its chunk"));
+        }
+        let mut remaining = meta.total_uncompressed_size;
         let room = decoded_room(name, leaf.scalar, entries, rows, leaf.list)?;
         let mut state = State::new(name, leaf, rows, room, self.schema.alloc)?;
         let storage = Erased::new(self.schema.alloc);
@@ -465,12 +489,24 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
             let page = bytes.get(at..).ok_or_else(|| corrupt(name, "a page past its chunk"))?;
             let (header, header_len, counts) = meta::read_page_header(page, name)?;
             let Ok(body_len) = header.compressed_page_size.narrow::<usize>() else { return Err(corrupt(name, "a page of negative size")) };
-            let page_start = start + at;
+            let page_start = start.checked_add(at).ok_or_else(|| corrupt(name, "page offset overflow"))?;
+            let size = usize::try_from(header.uncompressed_page_size).map_err(|_| corrupt(name, "a page of negative size"))?;
+            if size > crate::compress::MOST_PAGE {
+                return Err(ParquetError::TooLarge { column: column_name(name), what: "a page past 1 GiB uncompressed" });
+            }
+            // The chunk's uncompressed total includes each serialized header,
+            // including those of dictionary and index pages.
+            let head = i64::try_from(header_len).map_err(|_| corrupt(name, "header length overflow"))?;
+            remaining = remaining.checked_sub(head)
+                .and_then(|n| n.checked_sub(i64::from(header.uncompressed_page_size)))
+                .filter(|&n| n >= 0)
+                .ok_or_else(|| corrupt(name, "pages exceed the uncompressed chunk size"))?;
             let body_start = at.checked_add(header_len).ok_or_else(|| corrupt(name, "a header past memory"))?;
             let body_end = body_start.checked_add(body_len).ok_or_else(|| corrupt(name, "a page past memory"))?;
+            let body_offset = start.checked_add(body_start).ok_or_else(|| corrupt(name, "page body offset overflow"))?;
             let stored = bytes
                 .get(body_start..body_end)
-                .ok_or(ParquetError::Truncated { what: "a page", at: start + body_start })?;
+                .ok_or(ParquetError::Truncated { what: "a page", at: body_offset })?;
             at = body_end;
             match header.ty {
                 page::DICTIONARY_PAGE => {
@@ -482,11 +518,9 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
                         return Err(unsupported(name, "a dictionary of another encoding than PLAIN", how.into()));
                     }
                     let Ok(count) = count.narrow::<usize>() else { return Err(corrupt(name, "a dictionary of negative values")) };
+                    leaf.plain_size(name, count, size)?;
                     let dict_room = decoded_room(name, leaf.scalar, count, 0, false)?;
-                    let body = self.inflate(name, meta.codec, &header, stored, &mut inflated)?;
-                    if count > body.len().saturating_mul(8) {
-                        return Err(corrupt(name, "a dictionary of more values than its bytes hold"));
-                    }
+                    let body = self.inflate(name, meta.codec, &header, size, stored, &mut inflated)?;
                     let mut sink = Sink::new(name, leaf.scalar, count, dict_room, self.schema.alloc)?;
                     let mut cursor = Plain { bytes: body, at: 0, bit: 0 };
                     for _ in 0..count {
@@ -505,22 +539,32 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
                     }
                     saw_data = true;
                     let Ok(count) = usize::try_from(data.num_values) else { return Err(corrupt(name, "a negative page count")) };
-                    if count > entries - state.entries {
+                    if state.entries.checked_add(count).is_none_or(|next| next > entries) {
                         return Err(corrupt(name, "more page entries than the chunk declares"));
                     }
                     if count > MOST_EXPANDED_VALUES && (leaf.max_def > 0 || leaf.max_rep > 0 || data.encoding != encoding::PLAIN) {
                         return Err(ParquetError::TooLarge { column: column_name(name), what: "too many expanded values in one page" });
                     }
-                    let body = self.inflate(name, meta.codec, &header, stored, &mut inflated)?;
+                    if data.encoding == encoding::PLAIN && leaf.max_def == 0 {
+                        leaf.plain_size(name, count, size)?;
+                    }
+                    let body = self.inflate(name, meta.codec, &header, size, stored, &mut inflated)?;
                     with alloc = storage.handle() {
                         state.page(body, &data, counts, dict.as_ref(), &mut defs, &mut reps)?;
                     }
                 }
-                page::INDEX_PAGE => {}
+                page::INDEX_PAGE => {
+                    if index_start == Some(page_start) {
+                        index_start = None;
+                    }
+                }
                 other => return Err(unsupported(name, "a page of an unknown type", other.into())),
             }
         }
-        if state.entries < entries {
+        if remaining != 0 || index_start.is_some() || dict.is_some() != meta.dictionary_page_offset.is_some() {
+            return Err(corrupt(name, "chunk size or page offsets disagree with its pages"));
+        }
+        if state.entries != entries {
             return Err(corrupt(name, "a chunk whose pages hold fewer values than it says"));
         }
         state.finish()
@@ -534,10 +578,10 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         name: &str,
         codec: i32,
         header: &meta::PageHeader,
+        size: usize,
         stored: &'p [u8],
         inflated: &'p mut Vec<u8, A>,
     ) -> Result<&'p [u8], ParquetError> {
-        let Ok(size) = header.uncompressed_page_size.narrow::<usize>() else { return Err(corrupt(name, "a page of negative size")) };
         let v2 = header.data.as_ref().filter(|_| header.ty == page::DATA_PAGE_V2);
         let codec = if v2.is_some_and(|data| !data.is_compressed) { codec::UNCOMPRESSED } else { codec };
         let levels = if let Some(data) = v2 {
@@ -558,9 +602,6 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         {
             crate::compress::decompress(name, codec::UNCOMPRESSED, stored, size, inflated)?;
             return Ok(stored);
-        }
-        if size > crate::compress::MOST_PAGE {
-            return Err(ParquetError::TooLarge { column: column_name(name), what: "a page past 1 GiB uncompressed" });
         }
         if inflated.try_reserve_exact(levels).is_err() {
             return Err(ParquetError::TooLarge { column: column_name(name), what: "cannot allocate a page's levels" });
@@ -1041,17 +1082,18 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
     /// `count` levels of at most `max` into `out`, from the hybrid in `bytes`.
     fn levels(&self, bytes: &[u8], max: u8, count: usize, out: &mut cap::Vec<u8>) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         out.clear();
-        let mut over = false;
         let used = decode_hybrid(out, bytes, levels::bit_width(max.into()), count, self.name,
             "levels that end early or say too much", |level| {
-                over |= level > u32::from(max);
-                level.truncate_to::<u8>()
+                if level > u32::from(max) {
+                    return Err(corrupt(self.name, "a level past its maximum"));
+                }
+                Ok(level.truncate_to::<u8>())
             })?;
         if used != bytes.len() {
             return Err(corrupt(self.name, "trailing bytes in levels"));
         }
-        if over || out.len() != count {
-            return Err(corrupt(self.name, "levels past their maximum, or fewer than the page's values"));
+        if out.len() != count {
+            return Err(corrupt(self.name, "fewer levels than the page's values"));
         }
         Ok(())
     }
@@ -1127,8 +1169,14 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
             encoding::RLE_DICTIONARY | encoding::PLAIN_DICTIONARY => {
                 let dict = dict.ok_or_else(|| corrupt(name, "dictionary indices before a dictionary page"))?;
                 let (&width, packed) = values.split_first().ok_or_else(|| corrupt(name, "a page of no indices' width"))?;
+                let limit = dict.len();
                 let used = decode_hybrid(&mut indices, packed, width, present, name,
-                    "dictionary indices that end early or say too much", |it| it)?;
+                    "dictionary indices that end early or say too much", |it| {
+                        if it.widen_to::<usize>() >= limit {
+                            return Err(corrupt(name, "a dictionary index past its dictionary"));
+                        }
+                        Ok(it)
+                    })?;
                 if used != packed.len() {
                     return Err(corrupt(name, "trailing bytes in dictionary indices"));
                 }

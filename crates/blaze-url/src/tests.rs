@@ -187,3 +187,66 @@ fn hostile_urls_are_refused_by_name() {
     assert_eq!((ok.scheme().as_str(), ok.target()), ("https", "/crates/serde/serde-1.0.0.crate"));
     assert_eq!(ok.origin().map(|it| (it.at().host(), it.at().port())), Some(("static.crates.io", 443)));
 }
+
+#[test]
+fn size_budget_includes_query_fragment_and_error_input() {
+    use crate::url::URL_MOST;
+    for prefix in ["https://h/", "https://h?", "https://h/#", "data:,"] {
+        let mut raw = format!("{prefix}{}", "a".repeat(URL_MOST - prefix.len()));
+        assert!(Url::parse(&raw).is_ok());
+        raw.push('x');
+        let error = Url::parse(&raw).unwrap_err();
+        assert_eq!(error.why, UrlWhy::TooLong);
+        assert!(error.url.is_empty());
+    }
+    let scheme = "x".repeat(URL_MOST + 1);
+    let error = crate::Scheme::new(&scheme).unwrap_err();
+    assert_eq!(error.why, UrlWhy::TooLong);
+    assert!(error.url.is_empty());
+    assert_eq!(Url::parse(&scheme).unwrap_err().why, UrlWhy::TooLong);
+}
+
+#[test]
+fn authority_length_and_ip_boundaries() {
+    let label = "x".repeat(63);
+    let host = format!("{label}.{label}.{label}.{}", "y".repeat(61));
+    assert_eq!(host.len(), crate::HOST_MOST);
+    assert!(HostPort::parse(&format!("{host}:65535")).is_ok());
+    assert_eq!(HostPort::new(&format!("{host}z"), 1).unwrap_err().why, HostPortWhy::HostTooLong);
+    assert_eq!(HostPort::new(&format!("{label}z"), 1).unwrap_err().why, HostPortWhy::BadLabel);
+    let oversized = format!("h:{}", "0".repeat(1000));
+    assert_eq!(crate::host::refused(&oversized), Some(HostPortWhy::AddressTooLong));
+    assert_eq!(HostPort::parse(&oversized).unwrap_err().given.needed(), oversized.len());
+    for host in ["[1:2:3:4:5:6::192.0.2.1]", "[::1]x", "127.0.0.1.", "h%40x", "h%3f", "h%23"] {
+        assert_eq!(Url::parse(&format!("https://{host}/")).unwrap_err().why, UrlWhy::BadAuthority);
+    }
+}
+
+#[test]
+fn escaped_controls_and_backslashes_are_forbidden_without_decoding_delimiters() {
+    for escape in ["%00", "%09", "%0a", "%0D%0A", "%1f", "%7F", "%5c", "%5C", "%+1"] {
+        for prefix in ["https://h/", "https://h?", "https://h/#"] {
+            assert_eq!(Url::parse(&format!("{prefix}{escape}")).unwrap_err().why, UrlWhy::Forbidden);
+        }
+    }
+    let url = Url::parse("https://h/%3F%23%2f%40?%250a#%25").expect("escaped data");
+    assert_eq!(url.target(), "/%3F%23%2f%40?%250a");
+}
+
+#[test]
+fn normalize_only_absolute_path_segments() {
+    for (raw, target) in [
+        ("https://h/a/../%2e./b?@x", "/b?@x"),
+        ("https://h/../a/%2E%2e/../.", "/"),
+        ("https://h/a/字/.%2E?x=/../#frag", "/a/?x=/../"),
+        ("https://h/a//../b/./", "/a/b/"),
+        ("https://h//a/%2E", "//a/"),
+        ("https://h/.../%2F../%252e?", "/.../%2F../%252e?"),
+        ("file:///a/b/..", "/a/"),
+        ("mailto:user/../x", "user/../x"),
+    ] {
+        let url = Url::parse(raw).expect("valid URL");
+        assert_eq!(url.normalized_target().as_ref(), target, "{raw}");
+        assert_eq!(url.as_str(), raw);
+    }
+}

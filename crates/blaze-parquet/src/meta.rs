@@ -2,7 +2,7 @@
 //! writes and reads: each struct encoded and decoded by hand in the compact protocol. A field
 //! a reader has no use for is skipped; a field of a known id and another type is refused.
 
-use core::alloc::Allocator;
+use core::{alloc::Allocator, mem::size_of};
 
 use blaze_int::Int;
 use blaze_own::{DropWith, Erased, String, Vec, cap, replace_linear};
@@ -562,6 +562,9 @@ fn owned<A: Allocator>(text: &str, alloc: A) -> Result<String<A>, ParquetError> 
 fn read_unit(input: &mut In<'_>) -> Result<TimeUnit, ParquetError> {
     let mut unit = None;
     input.strukt(|input, id, ty| {
+        if unit.is_some() {
+            return Err(ParquetError::Thrift { what: "multiple time unit arms", at: input.read() });
+        }
         input.require_type(ty, STRUCT, "a time unit's arm is not a struct")?;
         unit = Some(match id {
             1 => TimeUnit::Millis,
@@ -578,6 +581,9 @@ fn read_unit(input: &mut In<'_>) -> Result<TimeUnit, ParquetError> {
 fn read_logical(input: &mut In<'_>) -> Result<Option<Logical>, ParquetError> {
     let mut out = None;
     input.strukt(|input, id, ty| {
+        if out.is_some() {
+            return Err(ParquetError::Thrift { what: "multiple logical type arms", at: input.read() });
+        }
         input.require_type(ty, STRUCT, "a logical type's arm is not a struct")?;
         let logical = match id {
             5 => {
@@ -748,6 +754,7 @@ fn read_statistics<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<
 
 fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<ColumnMeta<A>, ParquetError> {
     let storage = Erased::new(&alloc);
+    let mut has_encodings = false;
     let mut it = ColumnMeta {
         alloc,
         ty: -1,
@@ -767,7 +774,9 @@ fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result
             1 => it.ty = i32_field(input, ty, "a column's type is not an i32")?,
             2 => {
                 input.require_type(ty, LIST, "a column's encodings are not a list")?;
+                has_encodings = true;
                 input.list(I32, "a column's encodings are not i32s", |input| {
+                    input.charge(size_of::<i32>())?;
                     let encoding = input.i32()?;
                     let pushed = with alloc = storage.handle() { it.encodings.try_push(encoding) };
                     pushed.map_err(|_| ParquetError::TooLarge {
@@ -778,6 +787,7 @@ fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result
             3 => {
                 input.require_type(ty, LIST, "a column's path is not a list")?;
                 input.list(BINARY, "a column's path is not strings", |input| {
+                    input.charge(size_of::<String<A>>())?;
                     it.path.try_push(owned(input.string()?, alloc)?).map_err(|_| ParquetError::TooLarge {
                         column: crate::column_name(""), what: "column path allocation refused",
                     })
@@ -801,16 +811,30 @@ fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result
         }
         Ok(true)
     })?;
-    if it.ty < 0 || it.codec < 0 || it.num_values < 0 || it.total_compressed_size < 0
+    if !has_encodings || it.ty < 0 || it.codec < 0 || it.num_values < 0 || it.total_compressed_size < 0 || it.path.is_empty()
         || it.total_uncompressed_size < 0 || it.data_page_offset < 0
         || it.index_page_offset.is_some_and(|n| n < 0) || it.dictionary_page_offset.is_some_and(|n| n < 0)
     {
         return Err(ParquetError::Thrift { what: "a missing or negative column field", at: input.read() });
     }
+    if it.start().checked_add(it.total_compressed_size).is_none()
+        || it.dictionary_page_offset.is_some_and(|n| n >= it.data_page_offset || (n == 0 && it.num_values > 0))
+    {
+        return Err(ParquetError::Thrift { what: "invalid column page offsets", at: input.read() });
+    }
+    if let Some(stats) = &it.statistics {
+        let valid = 0..=it.num_values;
+        if stats.null_count.is_some_and(|n| !valid.contains(&n))
+            || stats.distinct_count.is_some_and(|n| !valid.contains(&n))
+        {
+            return Err(ParquetError::Thrift { what: "column statistics outside value count", at: input.read() });
+        }
+    }
     Ok(it)
 }
 
 fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<RowGroup<A>, ParquetError> {
+    let mut has_columns = false;
     let mut it = RowGroup {
         columns: Vec::new_in(alloc),
         total_byte_size: -1,
@@ -823,7 +847,9 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
         match id {
             1 => {
                 input.require_type(ty, LIST, "a row group's columns are not a list")?;
+                has_columns = true;
                 input.list(STRUCT, "a row group's columns are not structs", |input| {
+                    input.charge(size_of::<ColumnChunk<A>>())?;
                     let mut chunk = ColumnChunk { file_path: None, file_offset: -1, meta: None };
                     input.strukt(|input, id, ty| {
                         match id {
@@ -860,10 +886,32 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
         }
         Ok(true)
     })?;
-    if it.num_rows < 0 || it.total_byte_size < 0 || it.file_offset.is_some_and(|n| n < 0)
+    if !has_columns || it.num_rows < 0 || it.total_byte_size < 0 || it.file_offset.is_some_and(|n| n < 0)
+        || it.ordinal.is_some_and(|n| n < 0)
         || it.total_compressed_size.is_some_and(|n| n < 0)
     {
         return Err(ParquetError::Thrift { what: "a missing or negative row group field", at: input.read() });
+    }
+    let mut stored = 0i64;
+    let mut decoded = 0i64;
+    let mut complete = true;
+    let overflow = || ParquetError::Thrift { what: "row group size overflow", at: input.read() };
+    for chunk in it.columns.iter() {
+        if let Some(meta) = &chunk.meta {
+            stored = stored.checked_add(meta.total_compressed_size).ok_or_else(overflow)?;
+            decoded = decoded.checked_add(meta.total_uncompressed_size).ok_or_else(overflow)?;
+        } else {
+            // Metadata may be stored outside the footer.
+            complete = false;
+        }
+    }
+    if it.file_offset.zip(it.total_compressed_size).is_some_and(|(start, size)| start.checked_add(size).is_none()) {
+        return Err(overflow());
+    }
+    if decoded > it.total_byte_size || (complete && decoded != it.total_byte_size)
+        || it.total_compressed_size.is_some_and(|size| stored > size || (complete && stored != size))
+    {
+        return Err(ParquetError::Thrift { what: "column sizes disagree with row group", at: input.read() });
     }
     Ok(it)
 }
@@ -873,6 +921,7 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
 pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<FileMeta<A>, ParquetError> {
     let storage = Erased::new(&alloc);
     let mut input = In::new(bytes);
+    let mut has_groups = false;
     let mut it = FileMeta {
         alloc,
         version: 0,
@@ -889,6 +938,7 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
             2 => {
                 input.require_type(ty, LIST, "the footer's schema is not a list")?;
                 input.list(STRUCT, "the footer's schema is not structs", |input| {
+                    input.charge(size_of::<SchemaElement<A>>())?;
                     let element = read_schema_element(input, alloc)?;
                     let pushed = with alloc = storage.handle() { it.schema.try_push(element) };
                     pushed.map_err(|_| ParquetError::TooLarge {
@@ -899,7 +949,9 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
             3 => it.num_rows = i64_field(input, ty, "the footer's rows are not an i64")?,
             4 => {
                 input.require_type(ty, LIST, "the footer's row groups are not a list")?;
+                has_groups = true;
                 input.list(STRUCT, "the footer's row groups are not structs", |input| {
+                    input.charge(size_of::<RowGroup<A>>())?;
                     let group = read_row_group(input, alloc)?;
                     it.row_groups.try_push(group).map_err(|_| ParquetError::TooLarge {
                         column: crate::column_name(""), what: "row group allocation refused",
@@ -909,12 +961,15 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
             5 => {
                 input.require_type(ty, LIST, "the footer's key-value metadata is not a list")?;
                 input.list(STRUCT, "the footer's key-value metadata is not structs", |input| {
+                    input.charge(size_of::<KeyValue<A>>())?;
+                    let mut has_key = false;
                     let mut kv = KeyValue { key: String::new_in(alloc), value: None };
                     input.strukt(|input, id, ty| {
                         match id {
                             1 => {
                                 input.require_type(ty, BINARY, "a key is not a string")?;
                                 kv.key = owned(input.string()?, alloc)?;
+                                has_key = true;
                             }
                             2 => {
                                 input.require_type(ty, BINARY, "a value is not a string")?;
@@ -924,6 +979,9 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
                         }
                         Ok(true)
                     })?;
+                    if !has_key {
+                        return Err(ParquetError::Thrift { what: "metadata without a key", at: input.read() });
+                    }
                     it.key_value.try_push(kv).map_err(|_| ParquetError::TooLarge {
                         column: crate::column_name(""), what: "key-value metadata allocation refused",
                     })
@@ -950,8 +1008,11 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
         }
         Ok(true)
     })?;
-    if it.num_rows < 0 || it.schema.is_empty() {
-        return Err(ParquetError::Thrift { what: "a footer with no rows or no schema", at: input.read() });
+    if input.read() != bytes.len() {
+        return Err(ParquetError::Thrift { what: "trailing footer bytes", at: input.read() });
+    }
+    if it.version <= 0 || !has_groups || it.num_rows < 0 || it.schema.is_empty() {
+        return Err(ParquetError::Thrift { what: "missing or invalid required footer field", at: input.read() });
     }
     let rows = it.row_groups.iter().try_fold(0i64, |sum, group| sum.checked_add(group.num_rows));
     if rows != Some(it.num_rows) {
@@ -1007,9 +1068,6 @@ pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader
             2 => it.uncompressed_page_size = i32_field(input, ty, "a page's size is not an i32")?,
             3 => it.compressed_page_size = i32_field(input, ty, "a page's size is not an i32")?,
             4 => {
-                if checksum.is_some() {
-                    return Err(ParquetError::Thrift { what: "duplicate page checksum", at: input.read() });
-                }
                 let signed = i32_field(input, ty, "a page's checksum is not an i32")?;
                 checksum = Some(u32::from_ne_bytes(signed.to_ne_bytes()));
             }
@@ -1068,6 +1126,14 @@ pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader
                 }
                 it.data = Some(data);
             }
+            6 => {
+                input.require_type(ty, STRUCT, "an index page header is not a struct")?;
+                if kind.is_some() {
+                    return Err(ParquetError::Thrift { what: "multiple page subheaders", at: input.read() });
+                }
+                kind = Some(page::INDEX_PAGE);
+                input.skip(STRUCT)?;
+            }
             7 => {
                 input.require_type(ty, STRUCT, "a dictionary page header is not a struct")?;
                 if kind.is_some() {
@@ -1095,9 +1161,18 @@ pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader
     if it.ty < 0 || it.uncompressed_page_size < 0 || it.compressed_page_size < 0 {
         return Err(ParquetError::Thrift { what: "invalid or missing page type or size", at: input.read() });
     }
-    if kind.is_some() || matches!(it.ty, page::DATA_PAGE | page::DATA_PAGE_V2 | page::DICTIONARY_PAGE) {
-        if kind != Some(it.ty) {
-            return Err(ParquetError::Thrift { what: "page subheader disagrees with page type", at: input.read() });
+    if kind != Some(it.ty) {
+        return Err(ParquetError::Thrift { what: "page subheader disagrees with page type", at: input.read() });
+    }
+    if !usize::try_from(it.uncompressed_page_size).is_ok_and(|n| n <= crate::compress::MOST_PAGE) {
+        return Err(ParquetError::TooLarge { column: crate::column_name(column), what: "page exceeds 1 GiB" });
+    }
+    if let Some(data) = it.data {
+        let levels = data.definition_levels_byte_length.checked_add(data.repetition_levels_byte_length);
+        if !levels.is_some_and(|n| n <= it.compressed_page_size && n <= it.uncompressed_page_size)
+            || (!data.is_compressed && it.compressed_page_size != it.uncompressed_page_size)
+        {
+            return Err(ParquetError::Thrift { what: "inconsistent data page lengths", at: input.read() });
         }
     }
     if let Some(expected) = checksum {
@@ -1109,5 +1184,63 @@ pub(crate) fn read_page_header(bytes: &[u8], column: &str) -> Result<(PageHeader
         }
     }
     Ok((it, input.read(), counts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn row_group_sizes_cover_exactly_the_chunks() {
+        for (size, total, stored, encodings) in [
+            (2, 4, 2, true), (2, 5, 2, true), (2, 4, 1, true), (i64::MAX, i64::MAX, 2, true), (2, 4, 2, false),
+        ] {
+            let mut bytes = Vec::new_in(TestHeap);
+            let mut group = Struct::new(&mut bytes);
+            group.repeated(1, 2, |chunk| {
+                chunk.i64(2, 0);
+                chunk.strukt(3, |column| {
+                    column.i32(1, 0);
+                    if encodings {
+                        column.i32s(2, [0].into_iter());
+                    }
+                    column.binaries(3, [b"x".as_slice()].into_iter());
+                    column.i32(4, 0);
+                    column.i64(5, 1);
+                    column.i64(6, size);
+                    column.i64(7, 1);
+                    column.i64(9, 4);
+                });
+            });
+            group.i64(2, total);
+            group.i64(3, 1);
+            group.i64(6, stored);
+            group.end().unwrap();
+            let result = read_row_group(&mut In::new(&bytes), TestHeap);
+            assert_eq!(result.is_ok(), encodings && total == 4 && stored == 2);
+        }
+    }
+
+    #[test]
+    fn v2_levels_fit_both_page_sizes_without_overflow() {
+        for (rep, def, stored, raw) in [(1, 1, 2, 2), (2, 1, 2, 3), (1, 2, 3, 2), (i32::MAX, 1, 2, 2)] {
+            let mut bytes = Vec::new_in(TestHeap);
+            let mut header = Struct::new(&mut bytes);
+            header.i32(1, page::DATA_PAGE_V2);
+            header.i32(2, raw);
+            header.i32(3, stored);
+            header.strukt(8, |data| {
+                data.i32(1, 1);
+                data.i32(2, 1);
+                data.i32(3, 1);
+                data.i32(4, encoding::PLAIN);
+                data.i32(5, def);
+                data.i32(6, rep);
+            });
+            header.end().unwrap();
+            assert_eq!(read_page_header(&bytes, "x").is_ok(), rep == 1 && def == 1);
+        }
+    }
 }
 

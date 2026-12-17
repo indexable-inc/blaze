@@ -192,7 +192,7 @@ impl<A: Allocator> Ident<A> {
         if text.is_empty() {
             return Ok(Self::EMPTY);
         }
-        let mut cursor = crate::Cursor::new(text, crate::Limits::CARGO)?;
+        let mut cursor = crate::Cursor::new(text, crate::Limits::CARGO, part)?;
         cursor.identifiers(part)?;
         match cursor.at == text.len() {
             true => Ok(Self::from_valid(text, alloc)),

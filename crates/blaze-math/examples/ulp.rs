@@ -21,8 +21,12 @@ impl Draw {
 
     /// Uniform in `lo..hi`.
     fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
-        // The high 53 bits and the power-of-two denominator are exact in f64.
-        let u = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
+        // Put the high 52 bits in the fraction of a number in [1, 2).
+        // Subtracting one first leaves room for the 53rd bit exactly.
+        let bits = self.next();
+        let fraction = f64::from_bits(1.0_f64.to_bits() | (bits >> 12)) - 1.0;
+        let low = if bits & (1 << 11) == 0 { 0.0 } else { f64::EPSILON / 2.0 };
+        let u = fraction + low;
         lo + (hi - lo) * u
     }
 

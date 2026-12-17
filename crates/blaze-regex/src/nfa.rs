@@ -786,10 +786,16 @@ enum CompileFrame {
 /// Compile a parsed [`Ast`] into a Thompson [`Nfa`] iteratively (zero recursion).
 pub(crate) fn compile_ast<A: Allocator + Copy>(
     ast: &mut Ast<A>,
-    limits: RegexLimits,
+    mut limits: RegexLimits,
     storage: A,
     plant: RegexPlant,
 ) -> Result<Nfa<A>, RegexError> using alloc: Alloc<'_> {
+    // Each list admits at most one thread per state. Bound the product
+    // before expanding repeats, even for captures hidden inside {0}.
+    let slots_per_thread = ast.num_groups.saturating_mul(2).max(1);
+    limits.most_states = limits.most_states
+        .min(crate::MAX_STATES)
+        .min(crate::MAX_THREAD_SLOTS / slots_per_thread);
     let mut states = LinearGuard::new(Vec::<Inst>::new(), move |v| v.drop_with_fn(&storage, drop));
     let mut frames = LinearGuard::new(Vec::<CompileFrame>::new(), move |v| v.drop_with_fn(&storage, drop));
     let mut results = LinearGuard::new(Vec::<StateId>::new(), move |v| v.drop_with_fn(&storage, drop));

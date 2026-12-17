@@ -242,11 +242,21 @@ pub(crate) struct In<'a> {
     bytes: &'a [u8],
     at: usize,
     depth: u32,
+    metadata_left: usize,
 }
 
 impl<'a> In<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> In<'a> {
-        In { bytes, at: 0, depth: 0 }
+        In { bytes, at: 0, depth: 0, metadata_left: 1 << 30 }
+    }
+
+    // Bound decoded bytes across the entire footer, including lists of tiny
+    // wire records whose in-memory representation can be much larger.
+    pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), ParquetError> {
+        self.metadata_left = self.metadata_left.checked_sub(bytes).ok_or_else(|| ParquetError::TooLarge {
+            column: crate::column_name(""), what: "decoded Thrift metadata exceeds 1 GiB",
+        })?;
+        Ok(())
     }
 
     /// How many bytes were read.
@@ -270,7 +280,7 @@ impl<'a> In<'a> {
 
     /// A LEB128 value (blaze-leb128, the one home); an overlong one is named at its first byte.
     pub(crate) fn varint(&mut self) -> Result<u64, ParquetError> {
-        blaze_leb128::read_u64(self.bytes, &mut self.at).map_err(|error| match error {
+        blaze_leb128::read_u64_shortest(self.bytes, &mut self.at).map_err(|error| match error {
             blaze_leb128::LebError::Truncated => ParquetError::Truncated { what: "thrift", at: self.bytes.len() },
             blaze_leb128::LebError::Overflow => self.bad("a varint past 64 bits"),
             blaze_leb128::LebError::NotShortest { .. } => self.bad("a nonminimal varint"),
@@ -315,6 +325,7 @@ impl<'a> In<'a> {
         let len = self.size()?;
         let end = self.at.checked_add(len).ok_or_else(|| self.bad("a binary past memory"))?;
         let out = self.bytes.get(self.at..end).ok_or(ParquetError::Truncated { what: "a thrift binary", at: self.at })?;
+        self.charge(len)?;
         self.at = end;
         Ok(out)
     }
@@ -334,6 +345,9 @@ impl<'a> In<'a> {
             return Ok(None);
         }
         let ty = byte & 0x0F;
+        if !(TRUE..=STRUCT).contains(&ty) {
+            return Err(self.bad("an unknown thrift field type"));
+        }
         let delta = byte >> 4;
         let id = if delta == 0 {
             self.i16()?
@@ -349,6 +363,9 @@ impl<'a> In<'a> {
     pub(crate) fn list_head(&mut self) -> Result<(u8, usize), ParquetError> {
         let byte = self.byte()?;
         let ty = byte & 0x0F;
+        if !(TRUE..=STRUCT).contains(&ty) {
+            return Err(self.bad("an unknown thrift element type"));
+        }
         let len = match byte >> 4 {
             15 => self.size()?,
             short => usize::from(short),
@@ -422,15 +439,7 @@ impl<'a> In<'a> {
                 self.leave();
                 Ok(())
             }
-            STRUCT => {
-                self.enter()?;
-                let mut last = 0;
-                while let Some((_, ty)) = self.field(&mut last)? {
-                    self.skip(ty)?;
-                }
-                self.leave();
-                Ok(())
-            }
+            STRUCT => self.strukt(|_, _, _| Ok(false)),
             _ => Err(self.bad("an unknown thrift type")),
         }
     }
@@ -454,7 +463,18 @@ impl<'a> In<'a> {
     ) -> Result<(), ParquetError> {
         self.enter()?;
         let mut last = 0;
+        // Every field understood by Parquet fits this mask. In particular,
+        // do not allow a second length or count to overwrite a rejected one.
+        let mut seen = 0u64;
         while let Some((id, ty)) = self.field(&mut last)? {
+            if let Ok(shift) = u32::try_from(id) {
+                if let Some(bit) = 1u64.checked_shl(shift) {
+                    if seen & bit != 0 {
+                        return Err(self.bad("duplicate thrift field"));
+                    }
+                    seen |= bit;
+                }
+            }
             if !field(self, id, ty)? {
                 self.skip(ty)?;
             }
@@ -485,5 +505,36 @@ impl<'a> In<'a> {
         }
         self.leave();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_varints_reject_padding_and_tenth_byte_overflow() {
+        let invalid: [&[u8]; 3] = [
+            &[0x80, 0],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2],
+            &[0x80; 10],
+        ];
+        for bytes in invalid {
+            let mut input = In::new(bytes);
+            assert!(matches!(input.varint(), Err(ParquetError::Thrift { at: 0, .. })));
+            assert_eq!(input.read(), 0);
+        }
+    }
+
+    #[test]
+    fn malformed_compact_collections_and_duplicate_fields_fail() {
+        assert!(In::new(&[0x0f]).skip(LIST).is_err());
+        assert!(In::new(&[0xf5, 0x80, 0x80, 0x80, 0x80, 8]).skip(LIST).is_err());
+        assert!(In::new(&[0x19; 34]).skip(LIST).is_err());
+        assert!(In::new(&[0x15, 1, 0x05, 2, 0, 0]).strukt(|_, _, _| Ok(false)).is_err());
+        assert!(In::new(&[0x15, 1, 0x05, 2, 0, 0]).skip(STRUCT).is_err());
+        let mut input = In::new(&[1, 42]);
+        input.charge(1 << 30).unwrap();
+        assert!(matches!(input.binary(), Err(ParquetError::TooLarge { .. })));
     }
 }

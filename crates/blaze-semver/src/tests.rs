@@ -7,7 +7,7 @@ use core::{cmp::Ordering, fmt};
 use blaze_own::{Alloc, String, format_in, format_into};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
-use crate::{Error, INLINE, Limits, Op, Part, Prerelease, SemverPlant, Version, VersionReq, What};
+use crate::{BuildMetadata, Error, INLINE, Limits, Op, Part, Prerelease, SemverPlant, Version, VersionReq, What};
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 fn heap() -> Alloc<'static> {
@@ -55,6 +55,82 @@ fn req_err(text: &str) -> Error {
     match Req::parse_in(text, Limits::SHIPPED, heap()) {
         Ok(req) => panic!("{text:?} parsed as {req}"),
         Err(error) => error,
+    }
+}
+
+#[test]
+fn dotted_lists_bound_each_suffix_even_when_build_is_discarded() {
+    let list = joined(&["a"; Limits::LIST_SEGMENTS], ".");
+    let extra = format_in!(heap(), "{list}.b");
+    let both = format_in!(heap(), "1.2.3-{list}+{list}");
+    assert_eq!(v(&both).build.as_str(), list.as_str());
+    assert!(req(&both).matches(&v(&both)));
+    for (delimiter, part) in [('-', Part::Pre), ('+', Part::Build)] {
+        let text = format_in!(heap(), "1.2.3{delimiter}{extra}");
+        let error = Error { at: 6 + list.len(), part, what: What::Unexpected('.') };
+        assert_eq!(version_err(&text), error);
+        assert_eq!(req_err(&text), error);
+    }
+    assert_eq!(Prerelease::new_in(&extra, heap()).unwrap_err().at, list.len());
+    assert_eq!(BuildMetadata::new_in(&extra, heap()).unwrap_err().at, list.len());
+}
+
+#[test]
+fn expanded_text_budget_still_bounds_each_identifier_list() {
+    let limits = Limits { most_len: usize::MAX, ..Limits::SHIPPED };
+    let most = Limits::LIST_BYTES;
+    let list = format_in!(heap(), "{:a>most$}", "");
+    for (delimiter, part) in [('-', Part::Pre), ('+', Part::Build)] {
+        let text = format_in!(heap(), "1.2.3{delimiter}{list}");
+        assert!(V::parse_in(&text, limits, heap()).is_ok());
+        assert!(Req::parse_in(&text, limits, heap()).is_ok());
+        for tail in ["b", ".b"] {
+            let over = format_in!(heap(), "{text}{tail}");
+            let error = Error { at: 6 + most, part, what: What::TooLong { len: most + 1, most } };
+            assert_eq!(V::parse_in(&over, limits, heap()).unwrap_err(), error);
+            assert_eq!(Req::parse_in(&over, limits, heap()).unwrap_err(), error);
+        }
+    }
+    let over = format_in!(heap(), "{list}b");
+    assert_eq!(Prerelease::new_in(&over, heap()).unwrap_err().part, Part::Pre);
+    assert_eq!(BuildMetadata::new_in(&over, heap()).unwrap_err().part, Part::Build);
+}
+
+#[test]
+fn comparator_allocation_has_a_ceiling_even_for_unbounded_callers() {
+    let limits = Limits { most_len: usize::MAX, most_comparators: usize::MAX };
+    let mut text = joined(&["1"; Limits::COMPARATORS], ",");
+    let most = Limits::COMPARATORS;
+    assert_eq!(Req::parse_in(&text, limits, heap()).unwrap().comparators.len(), most);
+    text.push_str(",1");
+    assert_eq!(
+        Req::parse_in(&text, limits, heap()).unwrap_err(),
+        Error { at: 2 * most, part: Part::Requirement, what: What::TooManyComparators { most } }
+    );
+}
+
+#[test]
+fn strict_numbers_and_text_in_versions_and_comparators() {
+    for (text, part, what) in [
+        ("01.2.3", Part::Major, What::LeadingZero),
+        ("1.02.3", Part::Minor, What::LeadingZero),
+        ("1.2.03", Part::Patch, What::LeadingZero),
+        ("1.2.3-rc.00", Part::Pre, What::LeadingZero),
+        ("18446744073709551616.2.3", Part::Major, What::Overflow),
+        ("1.18446744073709551616.3", Part::Minor, What::Overflow),
+        ("1.2.18446744073709551616", Part::Patch, What::Overflow),
+    ] {
+        let error = version_err(text);
+        assert_eq!((error.part, error.what), (part, what));
+        assert_eq!(req_err(text), error);
+    }
+    assert!(req(">1.2.3-18446744073709551615").matches(&v("1.2.3-18446744073709551616+00")));
+    for ch in ['\0', '\r', '\n', '\t', '\u{7f}', '\u{85}', 'é', '\u{fffd}'] {
+        for prefix in ["1.2.3", "1.2.3-rc", "1.2.3+b"] {
+            let text = format_in!(heap(), "{prefix}{ch}");
+            assert_eq!(version_err(&text).at, prefix.len());
+            assert_eq!(req_err(&text).at, prefix.len());
+        }
     }
 }
 
@@ -134,6 +210,12 @@ fn versions_and_requirements_are_their_text_as_values() {
     // Strict: only text, and only text that parses.
     let number = Value::Int(blaze_data::Int::from_i64(1));
     assert!(matches!(read(&number).unwrap_err().shape, Shape::Expected { .. }));
+    // The parser takes &str. Invalid UTF-8 can arrive only as bytes at this boundary.
+    let mut bytes = blaze_own::Vec::new_in(heap());
+    bytes.extend_from_slice(b"1.2.3-\xff");
+    let invalid = Value::Bytes(bytes);
+    assert!(matches!(read(&invalid).unwrap_err().shape, Shape::Expected { .. }));
+    assert!(matches!(read_req(&invalid).unwrap_err().shape, Shape::Expected { .. }));
     let bad = "1.x.3".to_value(heap());
     let error = read(&bad).unwrap_err();
     assert_eq!(error.shape, Shape::Invalid { ty: "version" });

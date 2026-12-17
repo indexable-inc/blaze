@@ -409,6 +409,90 @@ fn bind_refuses_a_nan() {
 }
 
 #[test]
+fn mid_script_error_rolls_back_only_new_tables() -> Result<(), Error> {
+    let connection = Connection::open_memory()?;
+    connection.create(&Schema { tables: &[&MAYBE] })?;
+    // "kinds" succeeds before the collision on "maybe".
+    assert!(matches!(connection.create(&SCHEMA), Err(Error::Sqlite { .. })));
+    connection.verify(&Schema { tables: &[&MAYBE] })?;
+    connection.create(&Schema { tables: &[&KINDS] })?;
+    connection.verify(&SCHEMA)
+}
+
+#[test]
+fn quoted_schema_names_and_literal_data_remain_distinct() -> Result<(), Error> {
+    let table = Table { name: "a\"; drop table pair; --", columns: &PAIR_COLUMNS };
+    let schema = Schema { tables: &[&PAIR, &table] };
+    let connection = Connection::open_memory()?;
+    connection.create(&schema)?;
+    connection.verify(&schema)?;
+    let mut raw = crate::Raw::prepare(&connection, crate::Text::of("select ?1, 'it''s'"), 0)?;
+    let value = "';\0 drop table pair; --";
+    raw.bind(1, ValueRef::Text(value))?;
+    assert!(raw.step()?);
+    assert_eq!(raw.text_at(0)?, value);
+    assert_eq!(raw.text_at(1)?, "it's");
+    assert!(!raw.step()?);
+    connection.verify(&schema)
+}
+
+#[test]
+fn malformed_text_and_nul_are_rejected_at_string_boundaries() -> Result<(), Error> {
+    assert!(matches!(Connection::open("bad\0path"), Err(Error::Nul { at: 3, .. })));
+    assert!(matches!(Connection::open(""), Err(Error::Open { .. })));
+    assert!(matches!(Connection::open(":memory:"), Err(Error::Open { .. })));
+    let connection = Connection::open_memory()?;
+    let invalid = Table { name: "bad\0name", columns: &PAIR_COLUMNS };
+    assert!(matches!(
+        connection.create(&Schema { tables: &[&PAIR, &invalid] }),
+        Err(Error::Ddl { .. })
+    ));
+    assert!(matches!(
+        connection.execute_script("create table partial(x);\0select 1;"),
+        Err(Error::Nul { .. })
+    ));
+    connection.verify(&Schema { tables: &[] })?;
+    assert!(matches!(
+        connection.query_text("select cast(x'80' as text)"),
+        Err(Error::NotUtf8 { index: 0, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rebind_and_reset_charge_only_live_copies() -> Result<(), Error> {
+    let connection = created(&SCHEMA);
+    let insert = checked(&SCHEMA, INSERT_KINDS);
+    let mut statement = connection.prepare(&insert, &[])?;
+    let label = placeholder(&statement, &insert, "label");
+    let data = placeholder(&statement, &insert, "data");
+    statement.bind(label, ValueRef::Text("ab"))?;
+    statement.bind(data, ValueRef::Blob(b"123"))?;
+    assert_eq!(statement.bound_bytes, 5);
+    assert!(matches!(statement.bind(label, ValueRef::Null), Err(Error::BindType { .. })));
+    assert_eq!(statement.bound_bytes, 5);
+    statement.bind(label, ValueRef::Text("x"))?;
+    assert_eq!(statement.bound_bytes, 4);
+    statement.reset()?;
+    assert_eq!(statement.bound_bytes, 0);
+    assert!(matches!(statement.step(), Err(Error::Unbound { .. })));
+    Ok(())
+}
+
+#[test]
+fn payload_budget_accounts_for_replacements_and_overflow() -> Result<(), Error> {
+    use crate::{MAX_PAYLOAD_BYTES, payload_bytes};
+
+    let full = payload_bytes(0, 0, MAX_PAYLOAD_BYTES)?;
+    assert_eq!(payload_bytes(full, 8, 8)?, full);
+    assert_eq!(payload_bytes(full, full, 0)?, 0);
+    assert!(matches!(payload_bytes(full, 0, 1), Err(Error::Limit { .. })));
+    assert!(matches!(payload_bytes(1, 0, usize::MAX), Err(Error::Limit { .. })));
+    assert!(matches!(payload_bytes(0, 1, 0), Err(Error::Limit { .. })));
+    Ok(())
+}
+
+#[test]
 fn create_does_not_roll_back_an_existing_transaction() {
     let connection = ok(Connection::open_memory());
     ok(connection.execute_script("begin; create table pending (id integer);"));

@@ -6,6 +6,16 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H480",
+      "severity": "P1",
+      "summary": "Bound SQLite SQL and payload sizes and prepare schema changes before opening a transaction",
+      "mechanism": "Limit SQL to 16 MiB and aggregate text and blob bytes to 64 MiB per binding set or result row. Account for replaced bindings and failed resets, validate file targets and page sizes, and prepare the complete DDL script before BEGIN with a static rollback command for execution failures.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs",
+        "crates/blaze-sqlite/src/tests/driver.rs"
+      ]
+    },
+    {
       "pr": 3909,
       "lane": "H49",
       "severity": "P0",

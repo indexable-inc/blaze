@@ -37,7 +37,7 @@ use crate::lex::{Grammar, Keyword, Lexer, Punct, Tok, Token};
 ///
 /// A run of one level's left-associative operators is one [`ExprKind::Chain`], one level above
 /// its deepest operand however long it is, and the parser takes it in a loop: a chain's length
-/// costs neither depth nor stack (only [`TEXT_MOST`] bounds it). Depth comes only from operands
+/// costs neither depth nor stack ([`TEXT_MOST`] and [`MAX_TOKENS`] bound it). Depth comes from operands
 /// inside operands: prefixes, parentheses, comparisons, `case`, `cast` and calls.
 ///
 /// The bound is set by stack: a statement at it parses, prints and compares within
@@ -49,10 +49,14 @@ use crate::lex::{Grammar, Keyword, Lexer, Punct, Tok, Token};
 /// is drop glue of a few tens of bytes a level and is not measured by the probe.
 pub const MAX_DEPTH: u32 = 32;
 
-/// The longest text [`parse`] takes, in bytes; longer is refused first, as
-/// [`SyntaxErrorKind::TextTooLong`]. With [`MAX_DEPTH`] bounding nesting, this is what bounds
-/// the length of a chain, an `in` list or a list of columns.
+/// Maximum input bytes for either grammar, including whitespace and comments.
 pub const TEXT_MOST: usize = 1 << 20;
+
+/// Bound flat lists and chains independently of spelling. Separators count, EOF does not.
+pub const MAX_TOKENS: usize = 1 << 17;
+
+/// Maximum nonempty statements retained by [`parse_script`] in one call.
+pub const MAX_STATEMENTS: usize = 4096;
 
 /// The stack, in bytes, that parsing, printing or comparing ([`crate::same`]) one statement
 /// at [`MAX_DEPTH`] may use in an unoptimized build: a thread that runs them needs this much
@@ -88,6 +92,10 @@ pub struct SyntaxError<'s> {
 pub enum SyntaxErrorKind<'s> {
     /// The text is longer than [`TEXT_MOST`] bytes.
     TextTooLong { bytes: usize },
+    /// The input exceeds [`MAX_TOKENS`] across all statements.
+    TooManyTokens,
+    /// The script exceeds [`MAX_STATEMENTS`].
+    TooManyStatements,
     /// `--` or `/*`: comments are not part of the subset.
     Comment(&'s str),
     /// A byte that starts no token of the subset.
@@ -173,7 +181,13 @@ impl fmt::Display for SyntaxError<'_> {
         let at = self.span.start;
         match self.kind {
             SyntaxErrorKind::TextTooLong { bytes } => {
-                write!(f, "the text is {bytes} bytes: a statement is at most {TEXT_MOST} bytes")
+                write!(f, "the text is {bytes} bytes: SQL input is at most {TEXT_MOST} bytes")
+            }
+            SyntaxErrorKind::TooManyTokens => {
+                write!(f, "SQL input exceeds {MAX_TOKENS} tokens at byte {at}")
+            }
+            SyntaxErrorKind::TooManyStatements => {
+                write!(f, "SQL script exceeds {MAX_STATEMENTS} statements at byte {at}")
             }
             SyntaxErrorKind::Comment(token) => {
                 write!(f, "comment `{token}` at byte {at}: comments are not part of the subset")

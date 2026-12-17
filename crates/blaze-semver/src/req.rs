@@ -69,7 +69,8 @@ impl<A: Allocator> VersionReq<A> {
     where
         A: Clone,
     {
-        let mut cursor = Cursor::new(text, limits)?;
+        let mut cursor = Cursor::new(text, limits, Part::Requirement)?;
+        let most = limits.most_comparators.min(Limits::COMPARATORS);
         let mut comparators = Vec::new_in(alloc.clone());
         cursor.spaces();
         if let Some(b'*' | b'x' | b'X') = cursor.peek() {
@@ -82,8 +83,7 @@ impl<A: Allocator> VersionReq<A> {
             };
         }
         loop {
-            if comparators.len() == limits.most_comparators {
-                let most = limits.most_comparators;
+            if comparators.len() == most {
                 return Err(cursor.err(Part::Requirement, What::TooManyComparators { most }));
             }
             comparators.push(comparator(&mut cursor, alloc.clone())?);

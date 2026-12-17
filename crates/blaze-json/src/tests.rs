@@ -109,6 +109,16 @@ fn big_numbers_are_exact_or_refused() {
 }
 
 #[test]
+fn extreme_exponents_and_long_fractions_respect_the_token_budget() {
+    assert_eq!(refused(b"[1e99999999999999999999]"), Error { at: 1, what: What::FloatOutOfRange });
+    assert_eq!(read("-1e-99999999999999999999").as_f64().map(f64::to_bits), Some((-0.0f64).to_bits()));
+    let mut text = String::from_str_in("[0.", heap());
+    text.extend(repeat_n('9', 8192));
+    text.push(']');
+    assert_eq!(refused(text.as_bytes()), Error { at: 1, what: What::NumberTooLong { most: 100 } });
+}
+
+#[test]
 fn number_limits_stop_each_run_and_errors_are_terminal() {
     let limits = Limits { most_number_len: 4, ..Limits::SHIPPED };
     for text in ["12345.", "1.234e", "1e+23"] {
@@ -140,12 +150,38 @@ fn escapes_and_surrogate_pairs() {
     assert_eq!(refused(br#""\udc00""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(br#""\udc00\ud800""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(br#""\x""#), Error { at: 2, what: What::BadEscape { found: 'x' } });
-    assert_eq!(refused(br#""\u12g4""#), Error { at: 3, what: What::Unexpected { found: '1', expected: Expected::Hex } });
     for byte in 0u8..=0x1f {
         let raw = [b'"', b'a', byte, b'b', b'"'];
         assert_eq!(refused(&raw), Error { at: 2, what: What::Control { byte } });
     }
     assert_eq!(refused(b"\"abc"), Error { at: 4, what: What::End { expected: Expected::Quote } });
+}
+
+#[test]
+fn malformed_unicode_escapes_identify_the_first_bad_digit() {
+    for (text, at, found) in [(r#""\u12g4""#, 5, 'g'), (r#"{"\u123é":0}"#, 7, 'é'), (r#""\u1""#, 4, '"')] {
+        assert_eq!(refused(text.as_bytes()), Error { at, what: What::Unexpected { found, expected: Expected::Hex } });
+    }
+    assert_eq!(refused(br#""\u123"#), Error { at: 6, what: What::End { expected: Expected::Hex } });
+}
+
+#[test]
+fn escaped_keys_compare_after_decoding_beyond_the_reservation_cap() {
+    let mut text = String::from_str_in("{\"", heap());
+    text.extend(repeat_n('a', 4097));
+    text.push_str("\":0,");
+    let at = text.len();
+    text.push('"');
+    for _ in 0..4097 {
+        text.push_str(r"\u0061");
+    }
+    text.push_str("\":1}");
+    assert_eq!(refused(text.as_bytes()), Error { at, what: What::DuplicateKey });
+    let last = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+    let value = read_in(text.as_bytes(), last, heap()).unwrap();
+    let map = value.as_map().unwrap();
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.iter().next().map(|(key, v)| (key.len(), v.as_u64())), Some((4097, Some(1))));
 }
 
 #[test]

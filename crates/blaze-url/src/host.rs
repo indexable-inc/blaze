@@ -80,6 +80,8 @@ fn inline_host(host: &str) -> Result<FixedString<HOST_MOST>, HostPortWhy> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HostPortWhy {
     EmptyHost,
+    /// The combined input exceeds even a maximum-length host, colon and five port digits.
+    AddressTooLong,
     /// More than [`HOST_MOST`] bytes.
     HostTooLong,
     /// A DNS label is malformed or a numeric host is not dotted-decimal IPv4.
@@ -100,6 +102,7 @@ impl HostPortWhy {
     pub const fn says(self) -> &'static str {
         match self {
             HostPortWhy::EmptyHost => "has no host",
+            HostPortWhy::AddressTooLong => "exceeds 259 bytes including the port",
             HostPortWhy::HostTooLong => "has a host longer than 253 bytes",
             HostPortWhy::BadLabel => {
                 "has a malformed DNS label or a noncanonical IPv4 address"
@@ -332,6 +335,10 @@ const fn port_of(mut digits: &[u8]) -> Result<u16, HostPortWhy> {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 const fn checked_parts(raw: &str) -> Result<(&str, u16), HostPortWhy> {
+    // Bound the reverse search even for a missing colon or millions of port digits.
+    if raw.len() > HOST_MOST + 1 + 5 {
+        return Err(HostPortWhy::AddressTooLong);
+    }
     let colon = match split(raw) {
         Ok(colon) => colon,
         Err(why) => return Err(why),

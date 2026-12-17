@@ -266,6 +266,39 @@ pub(super) fn mask_parity(bytes: &[u8], got: ByteMask, predicate: impl Fn(u8) ->
 }
 
 #[test]
+fn mask_callbacks_never_wrap_offsets() {
+    for mask in [native::ByteChunk::splat(0xff).to_mask(), swar::ByteChunk::splat(0xff).to_mask()] {
+        let base = usize::MAX - 1;
+        let mut visited = Vec::new();
+        mask.for_each_set(base, |at| visited.push(at));
+        assert_eq!(visited, [base, usize::MAX]);
+
+        visited.clear();
+        let result = mask.try_for_each_set(base, |at| {
+            visited.push(at);
+            Ok::<(), ()>(())
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(visited, [base, usize::MAX]);
+    }
+}
+
+#[test]
+fn newline_errors_stop_in_the_vector_and_the_tail() {
+    let width = native::simd_width();
+    let bytes = vec![b'\n'; width + 3];
+    for stop in [width - 1, width, width + 1] {
+        let mut visited = Vec::new();
+        let result = native::try_for_each_newline(&bytes, |at| {
+            visited.push(at);
+            if at == stop { Err(at) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(stop));
+        assert!(visited.into_iter().eq(0..=stop));
+    }
+}
+
+#[test]
 fn chunk_and_mask_operations_preserve_lane_order() {
     let bytes = core::array::from_fn::<_, 287, _>(|offset| offset.truncate_to::<u8>());
     for start in 0..256 {

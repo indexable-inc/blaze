@@ -558,6 +558,35 @@ fn state_schema_hash_matches_runtime_and_root_queries_roundtrip() {
 }
 
 #[test]
+fn archive_collision_leaves_the_original_generation_restorable() {
+    let h = heap();
+    let alloc = h.alloc();
+    let s1 = AppStateV1::schema_desc(alloc).expect("v1");
+    let s2 = AppStateV2::schema_desc(alloc).expect("v2");
+    let MigrationPlan::AutoMigratable(plan) = diff_schemas(&s1, &s2, alloc).expect("diff") else {
+        panic!("expected automatic migration");
+    };
+    let mut root = StateRoot::with_committed(sample_v1(), mk_committed(7, 2), alloc);
+    // The final drop cannot archive the live tag over a different, older tag.
+    let _ = root.preserved_unknown_mut().insert(
+        OwnString::from_str_in("legacy_tag", alloc),
+        Value::Int(Int::from_u64(42)),
+    );
+    let snap = root.snapshot_cbor(CborLimits::SHIPPED).expect("v1 snapshot");
+    assert_eq!(
+        migrate_auto(snap.cbor(), &plan, CborLimits::SHIPPED, alloc).expect_err("occupied"),
+        StateError::migration_failed("legacy_tag", "archive slot occupied"),
+    );
+    let restored = StateRoot::<AppStateV1, _>::restore_cbor_verified(
+        snap.cbor(), snap.digest, CborLimits::SHIPPED, alloc,
+    ).expect("restore original after failed migration");
+    assert_eq!(restored.generation(), 7);
+    assert_eq!(restored.committed(), root.committed());
+    assert_eq!(restored.get(), root.get());
+    assert_eq!(restored.preserved_unknown(), root.preserved_unknown());
+}
+
+#[test]
 fn diff_schemas_auto_and_breaking_classification_is_exact() {
     let h = heap();
     let alloc = h.alloc();
@@ -875,6 +904,33 @@ impl<'a> Handler<VfsTxEffect<blaze_own::Alloc<'a>>> for MockTxDriver<'a> {
         };
         Ok(deliver(Perform::Answered(ev)))
     }
+}
+
+#[test]
+fn exhausted_generation_aborts_the_lease_exactly_once() {
+    let h = heap();
+    let alloc = h.alloc();
+    let base = mk_committed(u64::MAX, 5);
+    let next = mk_committed(u64::MAX, 6);
+    let schema = AppStateV1::schema_desc(alloc).expect("v1");
+    let sample = sample_v1().to_state_value(alloc).expect("sample");
+    let gate = VfsTxGate::new(100, Some(base), schema, sample, next.work_tree_b3, 4, alloc);
+    let mut driver = MockTxDriver {
+        alloc,
+        next_schema: AppStateV2::schema_desc(alloc).expect("v2"),
+        next_gen: next,
+        committed_count: 0,
+        aborted_count: 0,
+    };
+    let result = drive(
+        &mut driver,
+        &mut (),
+        CompiledMachine::new(gate),
+        DriveOpts { max_steps: 32 },
+    ).expect("abort acknowledged");
+    assert!(matches!(result, Err(StateError::InvalidCommitProvenance { .. })));
+    assert_eq!(driver.committed_count, 0);
+    assert_eq!(driver.aborted_count, 1);
 }
 
 #[test]

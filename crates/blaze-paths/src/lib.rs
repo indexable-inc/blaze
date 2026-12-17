@@ -15,11 +15,13 @@
 
 use core::fmt;
 
-/// Maximum byte length of a compile-time [`ConstPath`].
+/// Maximum byte length of a compile-time [`ConstPath`]. Nonempty components
+/// separated by one slash bound the depth to 48 without a second counter.
 pub const MAX_LEN: usize = 96;
 
 /// Compile-time validated relative path (POSIX `/` separators, no leading `/`, no trailing `/`,
-/// no empty `//` segments, no `.` or `..` traversal, no NUL bytes).
+/// no empty `//` segments, no `.` or `..` traversal, no control characters,
+/// colons or Windows trailing-dot/space aliases).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConstPath {
     buf: [u8; MAX_LEN],
@@ -30,7 +32,7 @@ impl ConstPath {
     /// Constructs a validated single-segment or multi-segment relative [`ConstPath`] at compile time.
     ///
     /// Panics at compile time if `raw` is empty, exceeds [`MAX_LEN`], starts/ends with `/`,
-    /// contains `//`, `\0`, `\`, a `.`/`..` segment or a drive-prefixed segment.
+    /// contains `//`, a control character, `\`, `:`, or a segment ending in a dot or space.
     /// Use [`Self::try_new`] for runtime input.
     pub const fn new(raw: &str) -> Self {
         match Self::try_new(raw) {
@@ -179,6 +181,9 @@ pub enum ConstPathError {
     Current,
     Parent,
     Drive,
+    Control,
+    Colon,
+    TrailingDotOrSpace,
 }
 
 impl ConstPathError {
@@ -194,9 +199,20 @@ impl ConstPathError {
             Self::Current => "ConstPath cannot contain `.` segment",
             Self::Parent => "ConstPath cannot contain `..` segment",
             Self::Drive => "ConstPath cannot contain a drive prefix",
+            Self::Control => "ConstPath cannot contain a control character",
+            Self::Colon => "ConstPath cannot contain a colon",
+            Self::TrailingDotOrSpace => "ConstPath component cannot end with a dot or space",
         }
     }
 }
+
+impl fmt::Display for ConstPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl core::error::Error for ConstPathError {}
 
 const fn validate_relative_bytes(bytes: &[u8]) -> Result<(), ConstPathError> {
     if matches!(bytes, [b'/', ..]) {
@@ -212,8 +228,19 @@ const fn validate_relative_bytes(bytes: &[u8]) -> Result<(), ConstPathError> {
             if byte == 0 {
                 return Err(ConstPathError::Nul);
             }
+            // In UTF-8, C1 controls are exactly C2 80..9F.
+            if byte.is_ascii_control() || matches!(rest, [0xc2, 0x80..=0x9f, ..]) {
+                return Err(ConstPathError::Control);
+            }
             if byte == b'\\' {
                 return Err(ConstPathError::Backslash);
+            }
+            if byte == b':' {
+                return Err(if matches!(segment, [drive, b':', ..] if drive.is_ascii_alphabetic()) {
+                    ConstPathError::Drive
+                } else {
+                    ConstPathError::Colon
+                });
             }
             if byte != b'/' {
                 rest = tail;
@@ -225,7 +252,7 @@ const fn validate_relative_bytes(bytes: &[u8]) -> Result<(), ConstPathError> {
             [] => return Err(ConstPathError::EmptySegment),
             [b'.'] => return Err(ConstPathError::Current),
             [b'.', b'.'] => return Err(ConstPathError::Parent),
-            [drive, b':', ..] if drive.is_ascii_alphabetic() => return Err(ConstPathError::Drive),
+            [.., b'.' | b' '] => return Err(ConstPathError::TrailingDotOrSpace),
             _ => {}
         }
         let Some((_, tail)) = rest.split_first() else { break };
@@ -456,30 +483,64 @@ pub const FACT_SHIM_BIN: &str = if cfg!(windows) { "blaze-fact-shim.exe" } else 
 /// Canonical Blaze home folder name under `%LOCALAPPDATA%` on Windows (`%LOCALAPPDATA%\blaze`).
 pub const WINDOWS_LOCAL_APP_DATA_DIR: &str = "blaze";
 
+// Match blaze_core::FileName::JOINED_MOST without a dependency on blaze-core.
+// A bounded scan sees at most 2048 nonempty components, with no recursion.
+const HOST_PATH_BYTES: usize = 4096;
+
+fn valid_host_text(path: &str) -> bool {
+    path.len() <= HOST_PATH_BYTES && !path.chars().any(char::is_control)
+}
+
+fn after_drive(path: &str) -> Option<&str> {
+    match path.as_bytes() {
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => path.get(3..),
+        _ => None,
+    }
+}
+
+fn valid_windows_tail(path: &str) -> bool {
+    // Leave explicit dot segments visible to the caller for diagnostics.
+    !path.contains(':') && path.split(['/', '\\']).all(|part| {
+        matches!(part, "." | "..") || !part.ends_with(['.', ' '])
+    })
+}
+
 /// Splits a host path at its last separator, excluding that separator even at a root.
 /// The parent of `/blaze` is `""` and the parent of `C:\blaze.exe` is `"C:"`.
-/// Rejects NUL, missing separators, and empty or dotted final components.
+/// Rejects paths over 4096 bytes, controls, parent traversal, missing separators,
+/// and empty or dotted final components.
 /// UNC paths must name a child of a share. Verbatim paths require a drive or UNC root.
 pub fn split_parent(path: &str) -> Option<(&str, &str)> {
-    if path.contains('\0') {
+    if !valid_host_text(path) {
         return None;
     }
     let (parent, file) = if !cfg!(windows) && path.starts_with('/') {
+        if path.split('/').any(|part| part == "..") {
+            return None;
+        }
         path.rsplit_once('/')?
     } else {
         let separators = ['/', '\\'];
-        let unc = if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if path.split(separators).any(|part| part == "..") {
+            return None;
+        }
+        let (unc, tail) = if let Some(rest) = path.strip_prefix(r"\\?\") {
             if rest.contains('/') {
                 return None;
             }
-            if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
-                None
+            if let Some(tail) = after_drive(rest) {
+                (None, tail)
             } else {
-                Some(rest.strip_prefix(r"UNC\")?)
+                let unc = rest.strip_prefix(r"UNC\")?;
+                (Some(unc), unc)
             }
         } else {
-            path.strip_prefix(separators).and_then(|rest| rest.strip_prefix(separators))
+            let unc = path.strip_prefix(separators).and_then(|rest| rest.strip_prefix(separators));
+            (unc, after_drive(path).unwrap_or(path))
         };
+        if !valid_windows_tail(tail) {
+            return None;
+        }
         if let Some(unc) = unc {
             let (server, rest) = unc.split_once(separators)?;
             let (share, _) = rest.split_once(separators)?;
@@ -496,22 +557,28 @@ pub fn split_parent(path: &str) -> Option<(&str, &str)> {
 }
 
 /// Strips a leading absolute root prefix from `path`, accepting POSIX `/` and Windows drive roots
-/// (`C:\...` or `C:/...`). Returns `None` if `path` is relative.
+/// (`C:\...` or `C:/...`). Rejects controls and paths over 4096 bytes.
+/// This is a lexical root test. Callers must validate `.` and `..` in the
+/// returned suffix before joining it, e.g. via [`ConstPath::try_join`].
 pub fn strip_absolute_prefix(path: &str) -> Option<&str> {
-    if path.contains('\0') {
+    if !valid_host_text(path) {
         return None;
     }
     if let Some(rest) = path.strip_prefix('/') {
-        return Some(if cfg!(windows) {
-            rest.trim_start_matches(['/', '\\'])
-        } else {
-            rest.trim_start_matches('/')
-        });
+        if !cfg!(windows) {
+            return Some(rest.trim_start_matches('/'));
+        }
+        // Do not turn a UNC or device namespace into a local path.
+        if let Some(host) = rest.strip_prefix(['/', '\\']) {
+            if !host.is_empty() && !host.starts_with(['/', '\\']) {
+                return None;
+            }
+        }
+        let tail = rest.trim_start_matches(['/', '\\']);
+        return valid_windows_tail(tail).then_some(tail);
     }
-    if matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
-        return Some(path.get(3..)?.trim_start_matches(['/', '\\']));
-    }
-    None
+    let tail = after_drive(path)?.trim_start_matches(['/', '\\']);
+    valid_windows_tail(tail).then_some(tail)
 }
 
 /// Returns the separator to use when appending a name. Backslashes in absolute
@@ -576,6 +643,62 @@ mod tests {
         let suffix = text.split_at(MAX_LEN - ROOT_PATH.len() - 1).0;
         assert_eq!(ROOT_PATH.try_join(suffix).map(|p| p.len()), Ok(MAX_LEN));
         assert_eq!(ROOT_PATH.try_join(text.split_at(suffix.len() + 1).0), Err(ConstPathError::TooLong));
+    }
+
+    #[test]
+    fn controls_and_windows_aliases_cannot_enter_a_join() {
+        for raw in ["x/\t", "x/\r\nleaf", "x/\u{1b}", "x/\u{7f}", "x/\u{80}", "x/\u{9f}"] {
+            assert_eq!(ConstPath::try_new(raw), Err(ConstPathError::Control));
+            assert_eq!(ROOT_PATH.try_join(raw), Err(ConstPathError::Control));
+            assert_eq!(split_parent(raw), None);
+        }
+        for raw in [
+            "/abs", "//server/share", r"\\server\share", r"\\?\C:\a", "x/C:/b",
+            "x/.. /b", "x/leaf.", "x/file:stream", "x/../b", "x/./b",
+        ] {
+            assert!(ConstPath::try_new(raw).is_err());
+            assert!(ROOT_PATH.try_join(raw).is_err());
+        }
+        assert!(ROOT_PATH.try_join("..hidden/a b").is_ok());
+    }
+
+    #[test]
+    fn deepest_relative_path_is_bounded_by_bytes() {
+        extern crate alloc;
+        let deep = "x/".repeat(MAX_LEN / 2 - 1);
+        let path = ConstPath::try_new(&alloc::format!("{deep}xy"));
+        assert_eq!(path.map(|p| p.len()), Ok(MAX_LEN));
+        assert_eq!(path.and_then(|p| p.try_join("z")), Err(ConstPathError::TooLong));
+        assert_eq!(ConstPath::try_new(&alloc::format!("{deep}x/y")), Err(ConstPathError::TooLong));
+    }
+
+    #[test]
+    fn host_helpers_reject_unbounded_and_ambiguous_inputs() {
+        extern crate alloc;
+        let deep = "/x".repeat(HOST_PATH_BYTES / 2);
+        assert!(split_parent(&deep).is_some());
+        assert!(strip_absolute_prefix(&deep).is_some());
+        let oversized = alloc::format!("{deep}a");
+        for raw in [
+            oversized.as_str(), "/a\r/b", "/a\n/b", "/a\u{85}/b", r"C:\a\D:\leaf",
+            r"C:\a\leaf:stream", r"C:\a\.. \leaf", r"C:relative\leaf",
+        ] {
+            assert_eq!(split_parent(raw), None);
+            assert_eq!(strip_absolute_prefix(raw), None);
+        }
+        for raw in [
+            r"\\server\share\..\leaf", r"\\?\UNC\server\share\D:leaf",
+            r"\\server\C:\leaf", r"C:\a\..\b", "/a/../b",
+        ] {
+            assert_eq!(split_parent(raw), None);
+        }
+        // HomeRoot needs to distinguish a dotted absolute path from a relative one.
+        assert_eq!(strip_absolute_prefix("/a/../b"), Some("a/../b"));
+        assert_eq!(split_parent("/a/..hidden/b"), Some(("/a/..hidden", "b")));
+        if cfg!(windows) {
+            assert_eq!(strip_absolute_prefix("//server/share/leaf"), None);
+            assert_eq!(strip_absolute_prefix(r"/\?\C:\leaf"), None);
+        }
     }
 
     #[test]

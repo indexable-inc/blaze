@@ -8,7 +8,7 @@ use core::fmt;
 
 use blaze_cbor::Limits as CborLimits;
 use blaze_data::pointer::{self, PathLimits};
-use blaze_data::{Cursor, Int, Map, Shape, Step, Value};
+use blaze_data::{Cursor, Int, Map, Order, Shape, Step, Value, Visit, Walk};
 use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
 use blaze_own::{
@@ -68,6 +68,58 @@ mod snapshot_tests {
         ).expect("restore");
         assert_eq!(&snap.preserved_unknown, restored.preserved_unknown());
         assert_ne!(&snap.preserved_unknown, root.preserved_unknown());
+    }
+
+    #[test]
+    fn snapshot_limits_include_archive_and_envelope() {
+        let h = heap();
+        let alloc = h.alloc();
+        let mut root = StateRoot::new(Sample { ratio: 0.5 }, 24, alloc);
+        let mut list = OwnVec::new_in(alloc);
+        list.push(Value::Text(OwnString::from_str_in("a\0é", alloc)));
+        let _ = root.preserved_unknown_mut().insert(
+            OwnString::from_str_in("archived", alloc), Value::List(list),
+        );
+        let snap = root.snapshot_cbor(CborLimits::SHIPPED).expect("snapshot");
+        let len = snap.cbor().len();
+        let exact = CborLimits { most_bytes: len, most_depth: 3 };
+        assert_eq!(root.snapshot_cbor(exact).expect("exact size"), snap);
+        let restored = StateRoot::<Sample, _>::restore_cbor(snap.cbor(), exact, alloc)
+            .expect("exact limits");
+        assert_eq!(root.preserved_unknown(), restored.preserved_unknown());
+
+        let short = CborLimits { most_bytes: len - 1, ..exact };
+        let oversized = StateError::SnapshotTooLarge { len, limit: short.most_bytes };
+        assert_eq!(root.snapshot_cbor(short).err(), Some(oversized));
+        assert_eq!(
+            StateRoot::<Sample, _>::restore_cbor(snap.cbor(), short, alloc).err(),
+            Some(oversized),
+        );
+        let shallow = CborLimits { most_depth: 2, ..exact };
+        assert_eq!(
+            root.snapshot_cbor(shallow).err(),
+            Some(StateError::WalkLimitExceeded { limit: 2 }),
+        );
+        assert!(matches!(
+            StateRoot::<Sample, _>::restore_cbor(snap.cbor(), shallow, alloc),
+            Err(StateError::Cbor(e)) if e.why == blaze_cbor::why::TOO_DEEP
+        ));
+    }
+
+    #[test]
+    fn restore_enforces_wire_limits_and_utf8() {
+        let h = heap();
+        let alloc = h.alloc();
+        let raised = CborLimits { most_bytes: usize::MAX, most_depth: usize::MAX };
+        assert_eq!(snapshot_limits(raised), CborLimits::SHIPPED);
+        assert!(matches!(
+            StateRoot::<Sample, _>::restore_cbor(&[0x61, 0xff], raised, alloc),
+            Err(StateError::Cbor(e)) if e.why == blaze_cbor::why::NOT_UTF8
+        ));
+        assert!(matches!(
+            StateRoot::<Sample, _>::restore_cbor(&[0x58, 0x20], raised, alloc),
+            Err(StateError::Cbor(e)) if e.why == blaze_cbor::why::BYTES_PAST_INPUT
+        ));
     }
 
     // Deliberately permissive reader exercising the restore boundary.
@@ -183,6 +235,88 @@ fn validate_snapshot_commit(generation: u64, committed: &CommittedGen) -> Result
     Ok(())
 }
 
+// Restored values can outlive the decoder and enter schema and migration walks.
+// Keep the same ceiling on both sides of the checkpoint boundary.
+fn snapshot_limits(limits: CborLimits) -> CborLimits {
+    CborLimits {
+        most_bytes: limits.most_bytes.min(CborLimits::SHIPPED.most_bytes),
+        most_depth: limits.most_depth.min(CborLimits::SHIPPED.most_depth),
+    }
+}
+
+// Size borrowed entries before copying the archive, sorting keys or allocating
+// the output. Map order affects the digest but never the size. Let the codec
+// choose the canonical width of each integer and float.
+fn snapshot_size<A: Allocator + Copy>(
+    env: &Map<A>,
+    archive: &Map<A>,
+    limits: CborLimits,
+    alloc: A,
+) -> Result<usize, StateError> {
+    let head = |n: usize| -> Result<usize, StateError> {
+        let width = u64::try_from(n).map_err(|_| StateError::SnapshotTooLarge {
+            len: n, limit: limits.most_bytes,
+        })?;
+        Ok(blaze_cbor::head_len(width))
+    };
+    let archived = usize::from(!archive.is_empty());
+    let mut size = head(env.len().saturating_add(archived))?;
+    let mut values = 1 + archived;
+    if archived != 0 {
+        size += head("unknown".len())? + "unknown".len() + head(archive.len())?;
+    }
+    let mut scalar = OwnVec::try_with_capacity_in(9, alloc)?;
+    for (map, depth) in [(env, 1usize), (archive, 2usize)] {
+        if !map.is_empty() && depth > limits.most_depth {
+            return Err(StateError::WalkLimitExceeded { limit: limits.most_depth });
+        }
+        for (key, value) in map.iter() {
+            size = size.saturating_add(head(key.len())?).saturating_add(key.len());
+            let mut walk = Walk::new_in(value, Order::Insertion, alloc);
+            while let Some(visit) = walk.next() {
+                if walk.depth().saturating_add(depth) > limits.most_depth {
+                    return Err(StateError::WalkLimitExceeded { limit: limits.most_depth });
+                }
+                let bytes = match visit {
+                    Visit::Item(_) | Visit::EndMap(_) | Visit::EndList(_) => continue,
+                    Visit::Key(_, key) => {
+                        size = size.saturating_add(head(key.len())?).saturating_add(key.len());
+                        continue;
+                    }
+                    Visit::StartMap(m) | Visit::Leaf(Value::Map(m)) => head(m.len())?,
+                    Visit::StartList(list) => head(list.len())?,
+                    Visit::Leaf(Value::List(list)) => head(list.len())?,
+                    Visit::Leaf(Value::Null | Value::Bool(_)) => 1,
+                    Visit::Leaf(Value::Text(t)) => {
+                        let len = t.as_str().len();
+                        head(len)?.saturating_add(len)
+                    }
+                    Visit::Leaf(Value::Bytes(b)) => head(b.len())?.saturating_add(b.len()),
+                    Visit::Leaf(Value::Int(n)) => {
+                        scalar.clear();
+                        blaze_cbor::int(&mut scalar, *n);
+                        scalar.len()
+                    }
+                    Visit::Leaf(Value::Float(x)) => {
+                        scalar.clear();
+                        blaze_cbor::float(&mut scalar, *x);
+                        scalar.len()
+                    }
+                };
+                values += 1;
+                if values > CborLimits::MOST_VALUES {
+                    return Err(StateError::WalkLimitExceeded { limit: CborLimits::MOST_VALUES });
+                }
+                size = size.saturating_add(bytes);
+            }
+        }
+    }
+    if size > limits.most_bytes {
+        return Err(StateError::SnapshotTooLarge { len: size, limit: limits.most_bytes });
+    }
+    Ok(size)
+}
+
 /// Encode a canonical CBOR snapshot envelope (`schema_hash`, `generation`, `value`, optional
 /// `unknown`, optional `committed`) and compute its [`ContentId`] under [`SNAPSHOT_DOMAIN`].
 pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
@@ -194,6 +328,7 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
     limits: CborLimits,
     alloc: A,
 ) -> Result<StateSnapshot<A>, StateError> {
+    let limits = snapshot_limits(limits);
     let mut env = Map::new_in(alloc);
 
     let mut hash_bytes = OwnVec::try_with_capacity_in(32, alloc)?;
@@ -227,6 +362,8 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
         let _ = env.insert(OwnString::try_from_str_in("committed", alloc)?, Value::Map(cm));
     }
 
+    let _ = env.insert(OwnString::try_from_str_in("value", alloc)?, value);
+    let size = snapshot_size(&env, preserved_unknown, limits, alloc)?;
     if !preserved_unknown.is_empty() {
         let _ = env.insert(
             OwnString::try_from_str_in("unknown", alloc)?,
@@ -234,12 +371,11 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
         );
     }
 
-    let _ = env.insert(OwnString::try_from_str_in("value", alloc)?, value);
-
     let mut root_val = Value::Map(env);
-    let cbor = blaze_cbor::to_vec_in(&root_val, alloc);
-    if cbor.len() > limits.most_bytes {
-        return Err(StateError::SnapshotTooLarge { len: cbor.len(), limit: limits.most_bytes });
+    let mut cbor = OwnVec::try_with_capacity_in(size, alloc)?;
+    blaze_cbor::write_into(&root_val, &mut cbor, alloc);
+    if cbor.len() != size {
+        return Err(StateError::invariant("snapshot size differs from canonical CBOR"));
     }
     // The envelope itself adds nesting. A checkpoint must reopen under the same limits.
     blaze_cbor::check(cbor.as_slice(), limits, alloc)?;
@@ -307,6 +443,7 @@ pub(crate) fn decode_snapshot_envelope<A: Allocator + Copy>(
     limits: CborLimits,
     alloc: A,
 ) -> Result<DecodedEnvelope<A>, StateError> {
+    let limits = snapshot_limits(limits);
     if bytes.len() > limits.most_bytes {
         return Err(StateError::SnapshotTooLarge { len: bytes.len(), limit: limits.most_bytes });
     }
@@ -520,7 +657,8 @@ impl<S: StateSchema, A: Allocator + Copy> StateRoot<S, A> {
     }
 
     /// Capture a deterministic canonical CBOR [`StateSnapshot`] (`(schema_hash, generation,
-    /// committed, unknown, value)`) plus its BLAKE3 [`ContentId`].
+    /// committed, unknown, value)`) plus its BLAKE3 [`ContentId`]. Snapshot and restore
+    /// accept tighter limits than [`CborLimits::SHIPPED`] but never exceed those ceilings.
     pub fn snapshot_cbor(&self, limits: CborLimits) -> Result<StateSnapshot<A>, StateError> {
         self.state.check_invariants()?;
         let val = self.state.to_state_value(self.alloc)?;

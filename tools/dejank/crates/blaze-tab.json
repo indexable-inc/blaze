@@ -89,6 +89,17 @@
         "crates/blaze-tab/src/typed.rs",
         "crates/blaze-tab/src/write.rs"
       ]
+    },
+    {
+      "lane": "H480",
+      "summary": "Bound table dimensions and document value counts, reject hidden ASCII controls and lone CR, and stop scanning oversized numeric tokens early.",
+      "mechanism": "Check raw header length during lookahead before allocating names. Limit columns before parsing each key and rows and checked cell products before building each row. Share dimension limits with the writer, which uses ordinary maps for oversized tables and escapes DEL. Test column boundaries, fallback, overflow, CRLF, controls, UTF-8 diagnostics and numeric limits.",
+      "files": [
+        "crates/blaze-tab/src/lib.rs",
+        "crates/blaze-tab/src/read.rs",
+        "crates/blaze-tab/src/tests.rs",
+        "crates/blaze-tab/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -98,6 +109,7 @@
     "notes": "Self-contained #![no_std] tabular text codec; Wave-2 hardening complete across H43 (#3925) and H92 (#3947) with zero remaining P0/P1 issues."
   },
   "conclusions": [
+    "H480 source review only. What::TooMany has no exhaustive workspace consumer. WriteWhat remains unchanged for blaze-cli. Writer output is still subject to read-side byte and value limits on reparse. No builds or tests run.",
     "H447 static review found no #4279 caller mismatches. blaze-state supplies alloc and a guarded cap::String to write_into and reads WriteError::path(). Only local code calls write_typed_pretty and write_typed_with, with guarded or explicitly released output. Already on blaze-2026.11.",
     "Copied column-key expansion is bounded by 16x input (clamped 64 KiB..=256 MiB) and the writer falls back to ordinary maps so valid written output always round-trips within reader limits (#3947, H92).",
     "Cross-crate seam audit with blaze-json and blaze-toml confirmed consistent blaze-data::Value handling and zero P0/P1 mismatches (#3947, H92).",

@@ -6,6 +6,23 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H480",
+      "severity": "P1",
+      "summary": "Bound Thrift metadata and decoded values and reconcile page sizes and offsets with chunk totals",
+      "mechanism": "Reject malformed compact integers and duplicate fields, charge retained metadata against a 1 GiB budget, validate LZ4 output before allocation, and cap hybrid and delta expansion before emitting values. Check PLAIN lengths, page offsets, chunk sizes and row group totals with checked arithmetic.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    },
+    {
       "lane": "H447",
       "summary": "Removed test-only extern crate alloc. Unit tests use blaze_own buffers on TestHeap, borrowed slices and fixed arrays. Assert empty delta output directly without a cast.",
       "files": [

@@ -242,13 +242,13 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
     storage: A,
     plant: RegexPlant,
 ) -> Result<Ast<A>, RegexError> {
-    if pattern.len() > limits.most_pattern_bytes {
+    // Classes are flat. Even the largest shorthand (\W) emits only five
+    // ranges for two bytes, and ASCII case folding adds at most two per atom.
+    let limit = limits.most_pattern_bytes.min(crate::MAX_PATTERN_BYTES);
+    if pattern.len() > limit {
         return Err(RegexError::new(
             0,
-            RegexErrorKind::PatternTooLarge {
-                bytes: pattern.len(),
-                limit: limits.most_pattern_bytes,
-            },
+            RegexErrorKind::PatternTooLarge { bytes: pattern.len(), limit },
         ));
     }
 
@@ -294,6 +294,14 @@ fn parse_with_stacks<A: Allocator + Copy>(
     while let Some((offset, ch)) = cursor.next_char() {
         match ch {
             '(' => {
+                // Frame zero holds the root alternation. Check before allocating
+                // a group frame or interning a named capture.
+                if frames.len() > crate::MAX_GROUP_DEPTH {
+                    return Err(RegexError::new(
+                        offset,
+                        RegexErrorKind::NestingTooDeep { limit: crate::MAX_GROUP_DEPTH },
+                    ));
+                }
                 let open_flags = flags;
                 if cursor.eat('?') {
                     match cursor.peek() {
@@ -801,21 +809,24 @@ fn parse_counted_repeat(
     open_offset: usize,
     limits: RegexLimits,
 ) -> Result<(u32, Option<u32>, bool), RegexError> {
+    // Both repeat bounds are stored as u32 in the AST. Report the effective
+    // limit even when a wider caller budget would admit the decimal value.
+    let limit = limits.most_repeat.min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
     let repeat_count = |count: usize| {
         let Ok(value) = u32::try_from(count) else {
             return Err(RegexError::new(
                 open_offset,
-                RegexErrorKind::RepeatTooLarge { count, limit: limits.most_repeat },
+                RegexErrorKind::RepeatTooLarge { count, limit },
             ));
         };
         Ok(value)
     };
-    let min_usize = parse_decimal_digits(cursor, open_offset, limits.most_repeat)?;
+    let min_usize = parse_decimal_digits(cursor, open_offset, limit)?;
     let max_opt = if cursor.eat(',') {
         if cursor.peek() == Some('}') {
             None
         } else {
-            let max_usize = parse_decimal_digits(cursor, open_offset, limits.most_repeat)?;
+            let max_usize = parse_decimal_digits(cursor, open_offset, limit)?;
             if max_usize < min_usize {
                 return Err(RegexError::new(open_offset, RegexErrorKind::InvalidQuantifier));
             }

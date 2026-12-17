@@ -797,6 +797,153 @@ fn a_length_past_the_bound_is_refused_before_its_body() {
     assert_eq!(closed, Some(What::TooLong { len, most: MESSAGE_MOST }));
 }
 
+#[test]
+fn startup_rejects_bad_passwords_and_impossible_lengths() {
+    let oversized = "a".repeat(scram::PASSWORD_MOST + 1);
+    for password in ["secret\0suffix", oversized.as_str()] {
+        let mut connection = Connection::new(config(password), [7; 18], Global);
+        assert!(connection.next_send().is_none());
+        assert!(matches!(
+            connection.next_event(),
+            Some(Event::Close { why: Fatal::Nul { .. } | Fatal::StartupTooLong { .. } })
+        ));
+    }
+    let past = u32::try_from(crate::STARTUP_MESSAGE_MOST + 1).unwrap();
+    for len in [0, 3, 7, past, u32::MAX] {
+        let mut connection = Connection::new(config("secret"), [7; 18], Global);
+        sends(&mut connection);
+        connection.received(b"R");
+        connection.received(&len.to_be_bytes());
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn duplicate_auth_mechanisms_and_backend_keys_are_rejected() {
+    for duplicate_key in [true, false] {
+        let mut connection = Connection::new(config("secret"), [7; 18], Global);
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        if duplicate_key {
+            authentication(&mut stream, 0, &[]);
+            message(&mut stream, b'K', &[1; 8]);
+            message(&mut stream, b'K', &[2; 8]);
+        } else {
+            authentication(&mut stream, 10, b"SCRAM-SHA-256\0SCRAM-SHA-256\0\0");
+        }
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+        assert!(connection.next_send().is_none());
+    }
+}
+
+#[test]
+fn unsupported_copy_and_malformed_backend_frames_close_at_the_header() {
+    for tag in *b"GHWdc" {
+        let mut connection = ready();
+        connection.received(&[tag]);
+        connection.received(&1_000_000u32.to_be_bytes());
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+    for tag in *b"TD" {
+        for len in [3u32, 5, u32::MAX] {
+            let mut connection = ready();
+            connection.received(&[tag]);
+            connection.received(&len.to_be_bytes());
+            assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+        }
+    }
+}
+
+#[test]
+fn result_names_and_column_counts_are_bounded_before_parse() {
+    let mut connection = ready();
+    let names = [("a\0b", Storage::Text)];
+    assert_eq!(
+        connection.prepare(StatementId(1), "select 1", &[], Expect::Rows(&names), 100),
+        Err(Refused::TextHasNul { at: 1 })
+    );
+    let count = crate::conn::COLUMNS_MOST + 1;
+    let wide = vec![("a", Storage::Text); count];
+    assert_eq!(
+        connection.prepare(StatementId(1), "select 1", &[], Expect::Rows(&wide), 100),
+        Err(Refused::TooManyColumns { count })
+    );
+    assert!(connection.next_send().is_none());
+}
+
+#[test]
+fn impossible_description_lengths_close_before_the_count_arrives() {
+    for (tag, len) in [(b't', 11u32), (b'T', 24u32)] {
+        let mut connection = ready();
+        connection.prepare(StatementId(1), "select 1", &[], Expect::Rows(&INTEGER_N), 100).unwrap();
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        message(&mut stream, b'1', &[]);
+        if tag == b'T' {
+            parameter_description(&mut stream, &[]);
+        }
+        stream.push(tag);
+        stream.extend_from_slice(&len.to_be_bytes());
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::PrepareFailed { .. })));
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn split_excessive_result_count_stops_before_the_first_field() {
+    let statement = StatementId(1);
+    for tag in *b"TD" {
+        let mut stream = Vec::new();
+        let mut connection = if tag == b'T' {
+            let mut connection = ready();
+            connection.prepare(statement, "select 1", &[], Expect::Rows(&INTEGER_N), 100).unwrap();
+            message(&mut stream, b'1', &[]);
+            parameter_description(&mut stream, &[]);
+            connection
+        } else {
+            let mut connection = prepared(statement);
+            let values = [Bound::Value(ValueRef::Integer(1))];
+            connection.query(QueryId(1), statement, &values, 100).unwrap();
+            message(&mut stream, b'2', &[]);
+            connection
+        };
+        sends(&mut connection);
+        stream.push(tag);
+        stream.extend_from_slice(&1_000_000u32.to_be_bytes());
+        connection.received(&stream);
+        assert!(connection.next_event().is_none());
+        connection.received(&u16::try_from(crate::conn::COLUMNS_MOST + 1).unwrap().to_be_bytes());
+        assert!(matches!(connection.next_event(), Some(Event::Failed { .. } | Event::PrepareFailed { .. })));
+        assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+    }
+}
+
+#[test]
+fn malformed_value_lengths_are_fatal_even_while_draining_a_failed_query() {
+    for failed in [true, false] {
+        for length in [-2i32, i32::MAX] {
+            let statement = StatementId(1);
+            let mut connection = prepared(statement);
+            let values = [Bound::Value(ValueRef::Integer(1))];
+            connection.query(QueryId(1), statement, &values, 100).unwrap();
+            sends(&mut connection);
+            let mut stream = Vec::new();
+            message(&mut stream, b'2', &[]);
+            if failed {
+                report(&mut stream, b'E', "ERROR", "22000", "bad data");
+            }
+            let mut body = 1u16.to_be_bytes().to_vec();
+            body.extend_from_slice(&length.to_be_bytes());
+            message(&mut stream, b'D', &body);
+            connection.received(&stream);
+            assert!(matches!(connection.next_event(), Some(Event::Failed { .. })));
+            assert!(matches!(connection.next_event(), Some(Event::Close { why: Fatal::Protocol(_) })));
+        }
+    }
+}
+
 /// The server's answer to a prepare: `ParseComplete`, the parameters' types, the columns (or
 /// `NoData`), `ReadyForQuery`.
 fn prepare_answer(stream: &mut Vec<u8>, params: &[u32], columns: Option<&[(&str, u32)]>) {

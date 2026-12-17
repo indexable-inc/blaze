@@ -17,8 +17,8 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use super::{
-    ADD, MAX_DEPTH, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError, SyntaxErrorKind, TEXT_MOST,
-    cover, error,
+    ADD, MAX_DEPTH, MAX_STATEMENTS, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError,
+    SyntaxErrorKind, TEXT_MOST, cover, error,
 };
 use crate::ast::{CallArgs, ExprKind, Name, ResultColumn, Span, UnaryOp};
 use crate::lex::{Keyword, Lexer, Punct, Tok};
@@ -72,6 +72,9 @@ pub fn parse_script<'s, A: Allocator + Copy>(
         while parser.eat_punct(Punct::Semicolon)?.is_some() {}
         if parser.at_end() {
             return Ok(statements);
+        }
+        if statements.len() >= MAX_STATEMENTS {
+            return Err(error(SyntaxErrorKind::TooManyStatements, parser.tok.span));
         }
         statements.push(parser.query_statement()?);
         if parser.eat_punct(Punct::Semicolon)?.is_none() && !parser.at_end() {

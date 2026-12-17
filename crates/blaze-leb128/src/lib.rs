@@ -11,8 +11,9 @@
 //! or a 10th byte carrying more than bit 63), or for [`read_u32`] and [`read_i32`] past 32 bits
 //! or 5 bytes, as the wasm spec does. A longer-than-needed encoding (`0x80 0x00` for 0) is read
 //! as its value, which DWARF, Mach-O and wasm's padded relocations need; a format with one
-//! spelling per value (a key, a record compared as bytes) reads with [`read_u64_shortest`] and
-//! [`read_i64_shortest`], which refuse it as [`LebError::NotShortest`].
+//! spelling per value (a key, a record compared as bytes) reads with [`read_u64_shortest`],
+//! [`read_i64_shortest`], [`read_u32_shortest`] or [`read_i32_shortest`], which refuse it as
+//! [`LebError::NotShortest`].
 //!
 //! The decode has no loop past the first byte: with 8 bytes left, one load finds the last
 //! byte from the clear top bits (`trailing_zeros`) and packs the 7-bit groups by three
@@ -251,16 +252,6 @@ const fn padded(value: u64) -> [u8; PADDED] {
     [a, b, c, d, e]
 }
 
-/// The padded bytes of the value whose bits `bits` gives at each 7-bit step.
-fn put_padded(place: &mut [u8], bits: impl Fn(usize) -> u64) {
-    let last = place.len() - 1;
-    for (at, byte) in place.iter_mut().enumerate() {
-        let [low, ..] = bits(7 * at).to_le_bytes();
-        let group = low & 0x7f;
-        *byte = if at == last { group } else { group | 0x80 };
-    }
-}
-
 /// Writes `value` unsigned in exactly `place.len()` bytes, 1 to [`MAX_LEN`]: the padded form a
 /// patched field keeps its size with. [`LebError::Overflow`] when it takes more, and then
 /// nothing is written.
@@ -268,8 +259,8 @@ pub fn put_padded_u64(place: &mut [u8], value: u64) -> Result<(), LebError> {
     if place.is_empty() || place.len() > MAX_LEN || len_u64(value) > place.len() {
         return Err(LebError::Overflow);
     }
-    put_padded(place, |shift| value >> shift);
-    Ok(())
+    let len = place.len();
+    put(place, &encode(value, len, false), len).map(|_| ())
 }
 
 /// Writes `value` signed in exactly `place.len()` bytes, as [`put_padded_u64`].
@@ -277,8 +268,9 @@ pub fn put_padded_i64(place: &mut [u8], value: i64) -> Result<(), LebError> {
     if place.is_empty() || place.len() > MAX_LEN || len_i64(value) > place.len() {
         return Err(LebError::Overflow);
     }
-    put_padded(place, |shift| u64::from_ne_bytes((value >> shift).to_ne_bytes()));
-    Ok(())
+    let len = place.len();
+    let bits = u64::from_ne_bytes(value.to_ne_bytes());
+    put(place, &encode(bits, len, true), len).map(|_| ())
 }
 
 /// Load a full word only when all eight bytes are present.
@@ -396,16 +388,21 @@ pub fn read_i64(bytes: &[u8], at: &mut usize) -> Result<i64, LebError> {
     Ok(value)
 }
 
+#[inline]
+fn require_shortest(len: usize, shortest: usize) -> Result<(), LebError> {
+    if len != shortest {
+        return Err(LebError::NotShortest { len, shortest });
+    }
+    Ok(())
+}
+
 /// Reads an unsigned value as [`read_u64`], refusing any spelling longer than its shortest
 /// ([`LebError::NotShortest`]): one byte string per value, for keys and records compared as
 /// bytes.
 #[inline]
 pub fn read_u64_shortest(bytes: &[u8], at: &mut usize) -> Result<u64, LebError> {
     let (value, len) = decode_u64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let shortest = len_u64(value);
-    if len != shortest {
-        return Err(LebError::NotShortest { len, shortest });
-    }
+    require_shortest(len, len_u64(value))?;
     *at += len;
     Ok(value)
 }
@@ -414,10 +411,7 @@ pub fn read_u64_shortest(bytes: &[u8], at: &mut usize) -> Result<u64, LebError> 
 #[inline]
 pub fn read_i64_shortest(bytes: &[u8], at: &mut usize) -> Result<i64, LebError> {
     let (value, len) = decode_i64(bytes.get(*at..).ok_or(LebError::Truncated)?)?;
-    let shortest = len_i64(value);
-    if len != shortest {
-        return Err(LebError::NotShortest { len, shortest });
-    }
+    require_shortest(len, len_i64(value))?;
     *at += len;
     Ok(value)
 }
@@ -461,6 +455,26 @@ pub fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
         return Err(LebError::Overflow);
     };
     *at += len;
+    Ok(value)
+}
+
+/// Reads a 32-bit unsigned value as [`read_u32`], refusing redundant zero groups.
+#[inline]
+pub fn read_u32_shortest(bytes: &[u8], at: &mut usize) -> Result<u32, LebError> {
+    let mut end = *at;
+    let value = read_u32(bytes, &mut end)?;
+    require_shortest(end - *at, len_u64(u64::from(value)))?;
+    *at = end;
+    Ok(value)
+}
+
+/// Reads a 32-bit signed value as [`read_i32`], refusing redundant sign groups.
+#[inline]
+pub fn read_i32_shortest(bytes: &[u8], at: &mut usize) -> Result<i32, LebError> {
+    let mut end = *at;
+    let value = read_i32(bytes, &mut end)?;
+    require_shortest(end - *at, len_i64(i64::from(value)))?;
+    *at = end;
     Ok(value)
 }
 

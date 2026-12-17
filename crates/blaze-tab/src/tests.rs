@@ -764,3 +764,73 @@ fn malformed_unicode_reports_the_first_bad_scalar() {
     }
     round_trip(&parse(r#"[["é\n😀"];["中\tβ"]]"#));
 }
+
+#[test]
+fn table_dimensions_include_absent_fields_and_reject_overflow() {
+    assert_eq!(Limits::table_cells(Limits::MOST_ROWS, 4), Ok(Limits::MOST_CELLS));
+    assert_eq!(
+        Limits::table_cells(Limits::MOST_ROWS + 1, 1),
+        Err(What::TooMany { kind: "table rows", most: Limits::MOST_ROWS })
+    );
+    for (rows, cols) in [(Limits::MOST_ROWS, 5), (2, usize::MAX)] {
+        assert_eq!(
+            Limits::table_cells(rows, cols),
+            Err(What::TooMany { kind: "table cells", most: Limits::MOST_CELLS })
+        );
+    }
+}
+
+#[test]
+fn oversized_headers_are_refused_and_wide_maps_stay_maps() {
+    let a = heap();
+    let mut row = Map::new_in(a);
+    let mut header = String::from_str_in("[[", a);
+    for index in 0..Limits::MOST_COLUMNS {
+        let key = format_in!(a, "c{index}");
+        header.push_str(key.as_str());
+        header.push(' ');
+        row.insert(key, V::Null);
+    }
+    header.push_str("];]");
+    assert!(read(header.as_bytes(), Limits::SHIPPED, a).is_ok());
+    header.truncate(header.len() - 3);
+    let at = header.len();
+    header.push_str("extra];]");
+    let error = refuse(header.as_bytes());
+    assert_eq!(error.at, at);
+    assert_eq!(error.what, What::TooMany { kind: "table columns", most: Limits::MOST_COLUMNS });
+
+    row.insert(String::from_str_in("extra", a), V::Null);
+    let mut rows = Vec::new_in(a);
+    rows.push(V::Map(row));
+    let value = V::List(rows);
+    let text = write(&value, a).unwrap();
+    assert!(text.as_str().starts_with("[{"));
+    assert_eq!(parse(text.as_str()), value);
+}
+
+#[test]
+fn controls_cannot_hide_in_comments_strings_or_continuations() {
+    for bad in [
+        "1 #\0ignored", "#bad\u{1f}\n1", "1 #bad\r2", "[1\r2]", "0x[ab\rcd]",
+        "\"a\u{7f}\"", "\"\"\"a\rb\"\"\"", "\"a\\\r\n\rb\"", "[[\"a\0\"];[1]]",
+    ] {
+        assert!(read(bad.as_bytes(), Limits::SHIPPED, heap()).is_err(), "{bad:?}");
+    }
+    let err = refuse(b"1 #\r\n#\xff");
+    assert_eq!((err.what, err.at, err.line, err.col), (What::Utf8, 6, 2, 2));
+    let value = parse("# valid\r\n[[a b];\r\n[\"x\\\r\n y\" 0x[ab\r\ncd]]]");
+    assert_eq!(value, parse("[[a b];[xy 0x[abcd]]]"));
+    let escaped = parse(r#""\0\u{7f}\r\n""#);
+    assert_eq!(round_trip(&escaped).as_str(), r#""\0\u{7f}\r\n""#);
+}
+
+#[test]
+fn number_budget_stops_before_malformed_tail() {
+    let limits = Limits { most_number_len: 4, ..Limits::SHIPPED };
+    for number in ["12345_", "-1.23_", "1e+23_"] {
+        let err = read(number.as_bytes(), limits, heap()).unwrap_err();
+        assert_eq!((err.at, err.what), (0, What::NumberTooLong { most: 4 }));
+    }
+    assert!(read(b"1e+2", limits, heap()).is_ok());
+}

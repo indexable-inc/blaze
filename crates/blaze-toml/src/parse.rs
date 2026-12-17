@@ -505,13 +505,19 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         self.add(Kind::Table, Origin::Header, array, element, span, 0, branded)
     }
 
+    fn require_node_room(&self, at: usize) -> Result<(), Error> {
+        let most = self.limits.most_nodes.min(widen(NONE));
+        if self.doc.nodes.len() >= most {
+            return Err(self.err(at, What::TooManyNodes { most }));
+        }
+        Ok(())
+    }
+
     /// A node under `parent`, last among its children.
     fn add<A: Allocator>(&mut self, kind: Kind, origin: Origin, parent: u32, key: Part, span: Span, payload: u64, branded: &BrandedAlloc<'id, A>) -> Result<u32, Error> using alloc: Alloc<'_> {
+        self.require_node_room(widen(span.start))?;
+        let bound = self.node_bound();
         let nodes = &mut self.doc.nodes;
-        let most = self.limits.most_nodes.min(widen(NONE));
-        if nodes.len() >= most {
-            return Err(Error { at: widen(span.start), what: What::TooManyNodes { most } });
-        }
         let id = narrow(nodes.len());
         nodes
             .try_push(
@@ -531,7 +537,6 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                 },
             )
             .map_err(|refused| Error { at: widen(span.start), what: What::Memory(refused.why) })?;
-        let bound = Error { at: widen(span.start), what: What::TooManyNodes { most } };
         let parent = widen(parent);
         let row = nodes.get(parent).ok_or(bound)?;
         let keyed = *row.kind == Kind::Table;
@@ -640,6 +645,9 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
     /// eaten, its node added with its span's end still to set).
     fn begin<A: Allocator>(&mut self, parent: u32, key: Part, branded: &BrandedAlloc<'id, A>) -> Result<Began, Error> using alloc: Alloc<'_> {
         let start = self.at;
+        // A scalar may fill the string arena or datetime column before add sees it.
+        // Refuse it before scanning or allocating if it cannot enter the tree.
+        self.require_node_room(start)?;
         let (kind, payload) = match self.peek() {
             Some(b'"') => {
                 let multi = self.b.get(start..).is_some_and(|tail| tail.starts_with(b"\"\"\""));
@@ -1019,10 +1027,15 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             Some(_) | None => None,
         };
         let negative = sign == Some(b'-');
+        let most = self.limits.most_float_len.min(MOST_FLOAT_LEN);
         // Pin the quiet NaN payload and sign even on targets with a different default NaN.
         for (word, bits) in [("inf", f64::INFINITY.to_bits()), ("nan", 0x7ff8_0000_0000_0000)] {
             if self.b.get(i..).is_some_and(|tail| tail.starts_with(word.as_bytes())) {
-                self.at = i + 3;
+                let end = i + word.len();
+                if end - start > most {
+                    return Err(self.err(start, What::NumberTooLong { most }));
+                }
+                self.at = end;
                 let sign_bit = if negative { 1u64 << 63 } else { 0 };
                 return Ok((Kind::Float, bits | sign_bit));
             }
@@ -1076,7 +1089,6 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         self.at = end;
         if float {
             let mut buf = [0u8; MOST_FLOAT_LEN];
-            let most = self.limits.most_float_len.min(MOST_FLOAT_LEN);
             let invalid = self.err(start, What::FloatOutOfRange);
             let number = self.b.get(start..end).ok_or(invalid)?;
             let mut slots = buf.iter_mut().take(most);

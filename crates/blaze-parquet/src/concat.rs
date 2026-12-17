@@ -79,7 +79,7 @@ enum Progress {
 fn recode<A: Allocator + Copy>(
     name: &str,
     raw: &[u8],
-    codec: i32,
+    source: &meta::ColumnMeta<A>,
     to: Compression,
     out: &mut cap::Vec<u8>,
     storage: Alloc<'_>,
@@ -89,6 +89,10 @@ fn recode<A: Allocator + Copy>(
     let mut at = 0;
     let (mut data, mut dictionary) = (None, None);
     let mut uncompressed = 0i64;
+    let mut bytes_left = source.total_uncompressed_size;
+    let mut values_left = source.num_values;
+    let data_at = source.data_page_offset.checked_sub(source.start())
+        .ok_or_else(|| corrupt("data page offset overflow"))?;
     while at < raw.len() {
         let (mut header, header_len, _) = meta::read_page_header(raw.get(at..).ok_or_else(|| corrupt("invalid page offset"))?, name)?;
         if !matches!(header.ty, meta::page::DATA_PAGE | meta::page::DICTIONARY_PAGE) {
@@ -104,36 +108,63 @@ fn recode<A: Allocator + Copy>(
         let start = at.checked_add(header_len).ok_or_else(|| corrupt("page header offset overflow"))?;
         let end = start.checked_add(len).ok_or_else(|| corrupt("page body offset overflow"))?;
         let stored = raw.get(start..end).ok_or_else(|| corrupt("a page past its chunk"))?;
-        at = end;
         let Ok(size) = header.uncompressed_page_size.narrow::<usize>() else {
             return Err(corrupt("a page of negative size"));
         };
+        let Ok(head) = i64::try_from(header_len) else {
+            return Err(corrupt("page header size overflow"));
+        };
+        bytes_left = bytes_left.checked_sub(head)
+            .and_then(|n| n.checked_sub(i64::from(header.uncompressed_page_size)))
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| corrupt("pages exceed declared uncompressed chunk size"))?;
+        if header.ty == meta::page::DICTIONARY_PAGE {
+            if at != 0 || source.dictionary_page_offset != Some(source.start()) {
+                return Err(corrupt("a duplicate or misplaced dictionary page"));
+            }
+            dictionary = Some(out.len());
+        } else {
+            if data.is_none() {
+                if usize::try_from(data_at) != Ok(at) || dictionary.is_some() != source.dictionary_page_offset.is_some() {
+                    return Err(corrupt("page offsets disagree with the chunk"));
+                }
+                data = Some(out.len());
+            } else if values_left == 0 {
+                return Err(corrupt("a data page after the chunk's last value"));
+            }
+            let count = header.data.ok_or_else(|| corrupt("missing data page header"))?.num_values;
+            values_left = values_left.checked_sub(i64::from(count)).filter(|&n| n >= 0)
+                .ok_or_else(|| corrupt("pages exceed declared chunk value count"))?;
+        }
+        at = end;
         plain.clear();
-        let body: &[u8] = if compress::decompress(name, codec, stored, size, plain)? { plain } else { stored };
+        let body: &[u8] = if compress::decompress(name, source.codec, stored, size, plain)? { plain } else { stored };
         packed.clear();
         let body: &[u8] = if to.compress(body, packed)? { packed } else { body };
         let Ok(compressed) = body.len().narrow::<i32>() else {
             return Err(ParquetError::TooLarge { column: crate::column_name(name), what: "a page past 2 GiB" });
         };
         header.compressed_page_size = compressed;
-        if header.ty == meta::page::DICTIONARY_PAGE {
-            if dictionary.is_some() || data.is_some() {
-                return Err(corrupt("a duplicate or misplaced dictionary page"));
-            }
-            dictionary = Some(out.len());
-        } else {
-            data.get_or_insert(out.len());
-        }
         let header_start = out.len();
         meta::write_page_header(&mut (&mut *out, storage), &header)?;
         // The compressed size varint can change width, and page statistics are omitted.
-        uncompressed = uncompressed.checked_add(i64::from_ne_bytes((out.len() - header_start).widen_to::<u64>().to_ne_bytes()))
+        let Ok(written) = i64::try_from(out.len() - header_start) else {
+            return Err(corrupt("rewritten page header size overflow"));
+        };
+        uncompressed = uncompressed.checked_add(written)
             .and_then(|n| n.checked_add(i64::from(header.uncompressed_page_size)))
             .ok_or_else(|| corrupt("uncompressed chunk size overflow"))?;
         let copied = with alloc = storage { out.try_extend_from_slice(body) };
         if copied.is_err() {
             return Err(ParquetError::TooLarge { column: crate::column_name(name), what: "recompressed page allocation refused" });
         }
+    }
+    // A real index page would have taken the unsupported-page branch above.
+    if source.index_page_offset.is_some() {
+        return Err(corrupt("an index page offset without an index page"));
+    }
+    if bytes_left != 0 || values_left != 0 {
+        return Err(corrupt("pages fall short of declared chunk totals"));
     }
     Ok((data.ok_or_else(|| corrupt("a column chunk of no data page"))?, dictionary, uncompressed))
 }
@@ -262,7 +293,8 @@ impl<'i, B: AsRef<[u8]>, A: Allocator + Copy> Concat<'i, B, A> {
                     .filter(|_| start >= MAGIC.len())
                     .ok_or_else(|| corrupt("a chunk past the input's data"))?;
                 let new_start = offset(self.out.len())?;
-                let mut column = column.try_clone_in(self.alloc)
+                let source = column;
+                let mut column = source.try_clone_in(self.alloc)
                     .map_err(|error| failed("copying column metadata", error))?;
                 let base = column.start();
                 let chunk_size = column.total_compressed_size;
@@ -285,7 +317,7 @@ impl<'i, B: AsRef<[u8]>, A: Allocator + Copy> Concat<'i, B, A> {
                     let (data, dictionary, size) = recode(
                         name,
                         raw,
-                        column.codec,
+                        source,
                         self.compression,
                         &mut self.out,
                         storage.handle(),
@@ -328,7 +360,7 @@ impl<'i, B: AsRef<[u8]>, A: Allocator + Copy> Concat<'i, B, A> {
     }
 
     fn hand_out(&mut self) -> Result<(), Failed> {
-        self.handed = self.handed.checked_add(self.out.len()).ok_or_else(|| Failed {
+        self.handed = self.handed.checked_add(self.out.len()).filter(|&n| i64::try_from(n).is_ok()).ok_or_else(|| Failed {
             input: None, doing: "ending an output piece",
             error: ParquetError::TooLarge { column: crate::column_name(""), what: "output offset overflow" },
         })?;
@@ -397,5 +429,31 @@ impl<'i, B: AsRef<[u8]>, A: Allocator + Copy> Concat<'i, B, A> {
         let alloc = self.alloc;
         let out = replace_linear(&mut self.out, cap::Vec::new());
         Ok(LinearGuard::new(out, move |bytes| bytes.drop_with_fn(&alloc, drop)))
+    }
+}
+
+#[test]
+fn recoding_rejects_inconsistent_source_totals_and_page_offsets() {
+    use blaze_columns::{Batch, Column, Field, Scalar, Type};
+    use blaze_own::testing::TestHeap;
+
+    let field = Field::new("x", Type::One(Scalar::I32), false);
+    let column = Column::values([1i32, 2], TestHeap);
+    let batch = Batch::try_new(Vec::from_iter_in([field], TestHeap), Vec::from_iter_in([column], TestHeap)).unwrap();
+    let options = crate::Options { encoding: crate::Encoding::Dictionary, page_rows: 1, ..crate::Options::DEFAULT };
+    let bytes = crate::write(batch.fields(), core::slice::from_ref(&batch), &[], options, TestHeap).unwrap();
+    for (count, size, offset) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, 0)] {
+        let mut input = Input::open(bytes.as_slice(), &TestHeap).unwrap();
+        let group = input.meta.row_groups.first_mut().unwrap();
+        let meta = group.columns.first_mut().unwrap().meta.as_mut().unwrap();
+        meta.num_values += count;
+        meta.total_uncompressed_size += size;
+        meta.data_page_offset += offset;
+        if (count, size, offset) == (0, 0, 0) {
+            meta.index_page_offset = Some(meta.data_page_offset);
+        }
+        let inputs = [input];
+        let result = Concat::new(&inputs, "rows", 1, Compression::Lz4, TestHeap).unwrap().all();
+        assert!(matches!(result, Err(Failed { error: ParquetError::Corrupt { .. }, .. })));
     }
 }

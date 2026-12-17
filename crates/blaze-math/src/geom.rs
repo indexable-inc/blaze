@@ -336,9 +336,19 @@ impl Mat3 {
     /// The Frobenius norm.
     pub fn frobenius(&self) -> f64 {
         let mut s = 0.0;
-        for row in &self.rows {
-            for v in row {
-                s += v * v;
+        for &v in self.rows.iter().flatten() {
+            s += v * v;
+        }
+        // As for vector lengths, squaring can lose range even when the norm fits.
+        if s < f64::MIN_POSITIVE || s == f64::INFINITY {
+            let scale = self.rows.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+            if scale > 0.0 && scale.is_finite() {
+                let mut scaled = 0.0;
+                for &v in self.rows.iter().flatten() {
+                    let x = v / scale;
+                    scaled += x * x;
+                }
+                return crate::sqrt(scaled) * scale;
             }
         }
         crate::sqrt(s)
