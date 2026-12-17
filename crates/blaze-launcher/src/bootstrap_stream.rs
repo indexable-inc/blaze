@@ -24,7 +24,8 @@ pub use blaze_remote::store_bundle::{
 use blaze_sha256::Sha256;
 
 /// Target page alignment (16 KiB) for unpacked `BLPS` store segments.
-pub const PAGE_SIZE: usize = blaze_ids::extent::STORE_EXTENT_ALIGNMENT as usize;
+pub const PAGE_SIZE: usize = 16 * 1024;
+const _: () = assert!(PAGE_SIZE as u64 == blaze_ids::extent::STORE_EXTENT_ALIGNMENT);
 
 /// Maximum accepted byte length for `$BLAZE_HOME` or any validated relative path.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -98,7 +99,9 @@ impl<A: Allocator> PageAlignedSegment<A> {
     /// exact canonical `BLPS` segment (`file_offset % PAGE_SIZE == 0`, `(bytes.as_ptr() as usize) % PAGE_SIZE == 0`).
     #[inline]
     pub fn chunks(&self) -> PageChunks<'_> {
-        PageChunks { pages: self.storage.as_slice()[self.prefix..].chunks(PAGE_SIZE), offset: 0 }
+        // The private constructor fills the entire prefix before appending bytes.
+        let (_, data) = self.storage.as_slice().split_at(self.prefix);
+        PageChunks { pages: data.chunks(PAGE_SIZE), offset: 0 }
     }
 }
 
@@ -114,7 +117,7 @@ impl<'a> Iterator for PageChunks<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let page = self.pages.next()?;
         let offset = self.offset;
-        self.offset += page.len() as u64;
+        self.offset = offset.checked_add(page.len() as u64)?;
         Some((offset, page))
     }
 }
@@ -298,19 +301,15 @@ pub fn validate_home_path(home: &str) -> Result<(), BootstrapError> {
         }
     }
     let bytes = home.as_bytes();
-    if bytes.len() >= 2
-        && matches!(bytes[0], b'/' | b'\\')
-        && matches!(bytes[1], b'/' | b'\\')
-    {
+    if matches!(bytes, [b'/' | b'\\', b'/' | b'\\', ..]) {
         return Err(BootstrapError::PathEscape { why: "home path must not be a UNC network path" });
     }
-    let rest = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        if bytes.len() < 3 || (bytes[2] != b'/' && bytes[2] != b'\\') {
-            return Err(BootstrapError::PathEscape {
+    let rest = if matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic()) {
+        home.get(2..)
+            .and_then(|tail| tail.strip_prefix('/').or_else(|| tail.strip_prefix('\\')))
+            .ok_or(BootstrapError::PathEscape {
                 why: "Windows drive-relative home path is forbidden (expected drive root like C:\\...)",
-            });
-        }
-        &home[3..]
+            })?
     } else if let Some(stripped) = home.strip_prefix('/') {
         stripped
     } else if home.starts_with('\\') {
@@ -820,17 +819,17 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             return Ok(self.progress_snapshot());
         }
 
-        let mut cursor = 0usize;
+        let mut remaining = chunk;
         let mut last_progress = self.progress_snapshot();
 
         // Phase 1: feed up to the exact BZEX01 header boundary before allocating directory.
         if self.header_digest.is_none() {
             let hdr_len_u64 = BUNDLE_HEADER_LEN as u64;
             let need_u64 = hdr_len_u64.saturating_sub(self.decoder.bytes_fed());
-            let need = need_u64 as usize;
-            let take = need.min(chunk.len().saturating_sub(cursor));
+            let need = usize::try_from(need_u64).unwrap_or(usize::MAX);
+            let take = need.min(remaining.len());
             if take > 0 {
-                let slice = &chunk[cursor..cursor + take];
+                let (slice, tail) = remaining.split_at(take);
                 self.sha256.update(slice);
                 match self.decoder.feed_raw_segments(slice, |_, _| Ok(())) {
                     Ok(prog) => last_progress = prog,
@@ -839,7 +838,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
                         return Err(BootstrapError::Bundle(err));
                     }
                 }
-                cursor = cursor.saturating_add(take);
+                remaining = tail;
             }
             if let Some(hdr) = self.decoder.header() {
                 if hdr.segment_count == 0 {
@@ -854,7 +853,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         // `local_store` and check for colliding segment IDs BEFORE buffering any segment payload.
         if self.header_digest.is_some()
             && self.directory_plan.is_none()
-            && cursor < chunk.len()
+            && !remaining.is_empty()
         {
             let header = self.decoder.header().ok_or(StoreBundleError::Malformed {
                 what: "missing header for extent directory",
@@ -863,9 +862,9 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             let dir_end_u64 = bundle_prefix_len(header)?;
             let need_u64 = dir_end_u64.saturating_sub(self.decoder.bytes_fed());
             let need = usize::try_from(need_u64).unwrap_or(usize::MAX);
-            let take = need.min(chunk.len().saturating_sub(cursor));
+            let take = need.min(remaining.len());
             if take > 0 {
-                let slice = &chunk[cursor..cursor + take];
+                let (slice, tail) = remaining.split_at(take);
                 self.sha256.update(slice);
                 match self.decoder.feed_raw_segments(slice, |_, _| Ok(())) {
                     Ok(prog) => last_progress = prog,
@@ -874,7 +873,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
                         return Err(BootstrapError::Bundle(err));
                     }
                 }
-                cursor = cursor.saturating_add(take);
+                remaining = tail;
             }
             if self.decoder.directory().is_some() {
                 if let Err(err) = self.build_directory_plan(local_store) {
@@ -886,8 +885,8 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
 
         // Phase 3: stream wire segments, skipping already-cached segments (0 redundant writes)
         // and decoding missing segments directly into 16 KiB page-aligned verified BLPS segments.
-        if cursor < chunk.len() {
-            let slice = &chunk[cursor..];
+        if !remaining.is_empty() {
+            let slice = remaining;
             self.sha256.update(slice);
             let Some(bundle_digest) = self.header_digest else {
                 self.failed = true;
@@ -1199,19 +1198,17 @@ fn push_u64_decimal<A: Allocator>(
     mut value: u64,
 ) -> Result<(), AllocFailure> {
     let mut digits = [0u8; 20];
-    let mut len = 0usize;
-    loop {
-        let rem = u8::try_from(value % 10).unwrap_or(0);
-        digits[len] = b'0'.saturating_add(rem);
-        len = len.saturating_add(1);
+    // A u64 has at most 20 decimal digits. Unused leading slots stay NUL.
+    for digit in digits.iter_mut().rev() {
+        let [remainder, ..] = (value % 10).to_le_bytes();
+        *digit = b'0' + remainder;
         value /= 10;
         if value == 0 {
             break;
         }
     }
-    while len > 0 {
-        len = len.saturating_sub(1);
-        out.try_push(digits[len]).map_err(|rej| rej.why)?;
+    for &digit in digits.iter().skip_while(|&&byte| byte == 0) {
+        out.try_push(digit).map_err(|rej| rej.why)?;
     }
     Ok(())
 }
@@ -1225,7 +1222,7 @@ fn encode_release_manifest<A: Allocator>(
     let ns_hex = blaze_hex::encode_u64(header.namespace.0);
 
     let est = 256usize.saturating_add(entries.len().saturating_mul(112));
-    let mut out = OwnVec::try_with_capacity_in(est, alloc)?;
+    let mut out = OwnVec::try_with_capacity_in(est.min(512 * 1024), alloc)?;
     out.try_extend_from_slice(b"format=BZEX01\n")?;
     out.try_extend_from_slice(b"digest=")?;
     out.try_extend_from_slice(&digest_hex)?;

@@ -73,7 +73,7 @@ fn off32(at: u64) -> Result<u32, UnwindInfoError> {
 /// What the rows make: checked once, before anything is written.
 struct Shape {
     personalities: [u32; MOST_PERSONALITIES as usize],
-    count: u32,
+    count: usize,
     entries: usize,
     lsdas: usize,
     end: u32,
@@ -85,7 +85,7 @@ impl Shape {
     }
 
     fn lsda_base(&self) -> usize {
-        HEADER_LEN + 4 * self.count as usize + INDEX_ENTRY_LEN * (self.pages() + 1)
+        HEADER_LEN + 4 * self.count + INDEX_ENTRY_LEN * (self.pages() + 1)
     }
 
     fn pages_base(&self) -> usize {
@@ -97,23 +97,21 @@ impl Shape {
     // any section offsets, including on a 32-bit host.
     fn len(&self) -> Result<usize, UnwindInfoError> {
         let pages = self.pages() as u64;
-        let bytes = HEADER_LEN as u64 + 4 * u64::from(self.count)
+        let bytes = HEADER_LEN as u64 + 4 * self.count as u64
             + INDEX_ENTRY_LEN as u64 * (pages + 1)
             + LSDA_ENTRY_LEN as u64 * self.lsdas as u64
             + PAGE_HEADER_LEN as u64 * pages
             + PAGE_ENTRY_LEN as u64 * self.entries as u64;
         off32(bytes)?;
-        isize::try_from(bytes).map(|n| n as usize).map_err(|_| UnwindInfoError::Unsorted { at: bytes })
+        isize::try_from(bytes).and_then(usize::try_from).map_err(|_| UnwindInfoError::Unsorted { at: bytes })
     }
 
     /// The 1-based index of personality cell `cell`, as the encoding's two bits hold it.
     fn personality(&self, cell: u32) -> u32 {
-        let mut i = 0;
-        while i < self.count as usize {
-            if self.personalities[i] == cell {
-                return i as u32 + 1;
+        for (index, &value) in (1..=MOST_PERSONALITIES).zip(self.personalities.iter().take(self.count)) {
+            if value == cell {
+                return index;
             }
-            i += 1;
         }
         0
     }
@@ -144,10 +142,8 @@ fn shape(rows: &[Row]) -> Result<Shape, UnwindInfoError> {
         s.entries += 1;
         if let Some(cell) = personality {
             if s.personality(cell) == 0 {
-                if s.count == MOST_PERSONALITIES {
-                    return Err(UnwindInfoError::TooManyPersonalities { most: MOST_PERSONALITIES });
-                }
-                s.personalities[s.count as usize] = cell;
+                *s.personalities.get_mut(s.count)
+                    .ok_or(UnwindInfoError::TooManyPersonalities { most: MOST_PERSONALITIES })? = cell;
                 s.count += 1;
             }
         }
@@ -167,20 +163,20 @@ struct Entries<'r> {
 }
 
 impl Iterator for Entries<'_> {
-    type Item = (u32, Option<Row>);
+    type Item = (u64, Option<Row>);
 
-    fn next(&mut self) -> Option<(u32, Option<Row>)> {
+    fn next(&mut self) -> Option<Self::Item> {
         while self.rows.get(self.next)?.length == 0 {
             self.next += 1;
         }
         let row = *self.rows.get(self.next)?;
         if let Some(end) = self.prev_end.filter(|&end| row.start > end) {
             self.prev_end = None;
-            return Some((end as u32, None));
+            return Some((end, None));
         }
         self.next += 1;
         self.prev_end = Some(row.start + u64::from(row.length));
-        Some((row.start as u32, Some(row)))
+        Some((row.start, Some(row)))
     }
 }
 
@@ -210,24 +206,22 @@ pub fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(),
     let pages_base = s.pages_base();
     // unwind_info_section_header
     put32(UNWIND_SECTION_VERSION);
-    put32(HEADER_LEN as u32); // commonEncodingsArraySectionOffset
+    put32(off32(HEADER_LEN as u64)?); // commonEncodingsArraySectionOffset
     put32(0); // commonEncodingsArrayCount
-    put32(HEADER_LEN as u32); // personalityArraySectionOffset
-    put32(s.count);
-    put32((HEADER_LEN + 4 * s.count as usize) as u32); // indexSectionOffset
-    put32((pages + 1) as u32); // indexCount
-    let mut i = 0;
-    while i < s.count as usize {
-        put32(s.personalities[i]);
-        i += 1;
+    put32(off32(HEADER_LEN as u64)?); // personalityArraySectionOffset
+    put32(off32(s.count as u64)?);
+    put32(off32((HEADER_LEN + 4 * s.count) as u64)?); // indexSectionOffset
+    put32(off32((pages + 1) as u64)?); // indexCount
+    for &cell in s.personalities.iter().take(s.count) {
+        put32(cell);
     }
     // The first-level index: a page's first function and the LSDA entries before it.
     let mut lsdas_before = 0usize;
     for (k, (start, row)) in entries(rows).enumerate() {
         if k % PAGE_ENTRIES == 0 {
-            put32(start);
-            put32((pages_base + (k / PAGE_ENTRIES) * PAGE_LEN) as u32);
-            put32((lsda_base + LSDA_ENTRY_LEN * lsdas_before) as u32);
+            put32(off32(start)?);
+            put32(off32((pages_base + (k / PAGE_ENTRIES) * PAGE_LEN) as u64)?);
+            put32(off32((lsda_base + LSDA_ENTRY_LEN * lsdas_before) as u64)?);
         }
         if row.is_some_and(|r| r.lsda.is_some()) {
             lsdas_before += 1;
@@ -235,12 +229,12 @@ pub fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(),
     }
     put32(s.end);
     put32(0);
-    put32((lsda_base + LSDA_ENTRY_LEN * s.lsdas) as u32);
+    put32(off32(pages_base as u64)?);
     // The LSDA index, in function order.
     for row in rows.iter().filter(|row| row.length != 0) {
         if let Some(lsda) = row.lsda {
-            put32(row.start as u32);
-            put32(lsda as u32);
+            put32(off32(row.start)?);
+            put32(off32(lsda)?);
         }
     }
     // The regular second-level pages.
@@ -249,20 +243,20 @@ pub fn write_unwind_info(rows: &[Row], mut put32: impl FnMut(u32)) -> Result<(),
             let here = (s.entries - k).min(PAGE_ENTRIES);
             put32(UNWIND_SECOND_LEVEL_REGULAR);
             // Two little-endian u16 fields, entryPageOffset followed by entryCount.
-            put32(PAGE_HEADER_LEN as u32 | ((here as u32) << 16));
+            put32(off32(PAGE_HEADER_LEN as u64)? | (off32(here as u64)? << 16));
         }
         let encoding = match row {
             None => 0,
             Some(r) => {
                 let personality = match r.personality {
-                    Some(cell) => s.personality(cell as u32),
+                    Some(cell) => s.personality(off32(cell)?),
                     None => 0,
                 };
                 let lsda = if r.lsda.is_some() { UNWIND_HAS_LSDA } else { 0 };
                 (r.encoding & !(UNWIND_PERSONALITY_MASK | UNWIND_HAS_LSDA)) | (personality << 28) | lsda
             }
         };
-        put32(start);
+        put32(off32(start)?);
         put32(encoding);
     }
     Ok(())
@@ -394,10 +388,10 @@ fn read_cie(b: &[u8], cie: usize, error: UnwindInfoError) -> Result<Cie, UnwindI
     } else {
         blaze_leb128::read_u64(b, &mut at).map_err(|_| error)?;
     }
-    if aug.is_empty() {
+    let Some((&prefix, flags)) = aug.split_first() else {
         return Ok(Cie { encoding: DW_EH_PE_ABSPTR, augmentation: None });
-    }
-    if aug[0] != b'z' {
+    };
+    if prefix != b'z' {
         return Err(error);
     }
     let len = usize::try_from(blaze_leb128::read_u64(b, &mut at).map_err(|_| error)?).map_err(|_| error)?;
@@ -405,12 +399,11 @@ fn read_cie(b: &[u8], cie: usize, error: UnwindInfoError) -> Result<Cie, UnwindI
     let b = b.get(..limit).ok_or(error)?;
     let mut encoding = DW_EH_PE_ABSPTR;
     let mut lsda = None;
-    let mut i = 1;
-    while i < aug.len() {
-        if aug[..i].contains(&aug[i]) {
+    for (i, &flag) in flags.iter().enumerate() {
+        if flags.get(..i).ok_or(error)?.contains(&flag) {
             return Err(error);
         }
-        match aug[i] {
+        match flag {
             b'R' => {
                 encoding = *b.get(at).ok_or(error)?;
                 at += 1;
@@ -430,7 +423,6 @@ fn read_cie(b: &[u8], cie: usize, error: UnwindInfoError) -> Result<Cie, UnwindI
             b'S' | b'B' | b'G' | b'N' => {}
             _ => return Err(error),
         }
-        i += 1;
     }
     if at != b.len() {
         return Err(error);
@@ -447,7 +439,10 @@ fn pc_begin(b: &[u8], at: usize, enc: u8, eh_frame_at: u64) -> Option<u64> {
     let raw = match enc & 0x0f {
         DW_EH_PE_ABSPTR | DW_EH_PE_UDATA8 | DW_EH_PE_SDATA8 => read64(b, at)?,
         DW_EH_PE_UDATA4 => u64::from(read32(b, at)?),
-        DW_EH_PE_SDATA4 => read32(b, at)? as i32 as i64 as u64,
+        DW_EH_PE_SDATA4 => {
+            let signed = i32::from_le_bytes(read32(b, at)?.to_le_bytes());
+            u64::from_le_bytes(i64::from(signed).to_le_bytes())
+        }
         _ => return None,
     };
     match enc & 0xf0 {
@@ -455,7 +450,7 @@ fn pc_begin(b: &[u8], at: usize, enc: u8, eh_frame_at: u64) -> Option<u64> {
         DW_EH_PE_PCREL => {
             let base = eh_frame_at.checked_add(at as u64)?;
             match enc & 0x0f {
-                DW_EH_PE_SDATA4 | DW_EH_PE_SDATA8 => base.checked_add_signed(raw as i64),
+                DW_EH_PE_SDATA4 | DW_EH_PE_SDATA8 => base.checked_add_signed(i64::from_le_bytes(raw.to_le_bytes())),
                 _ => base.checked_add(raw),
             }
         }
@@ -472,7 +467,8 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
     while at < eh_frame.len() {
         let length = read32(eh_frame, at).ok_or(bad(eh_frame_at, at))?;
         if length == 0 {
-            if eh_frame[at + 4..].iter().any(|&byte| byte != 0) {
+            let padding = eh_frame.get(at + 4..).ok_or(bad(eh_frame_at, at))?;
+            if padding.iter().any(|&byte| byte != 0) {
                 return Err(bad(eh_frame_at, at + 4));
             }
             break; // terminator followed only by padding
@@ -482,11 +478,11 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
         }
         let length = usize::try_from(length).map_err(|_| bad(eh_frame_at, at))?;
         let end = (at + 4).checked_add(length).ok_or(bad(eh_frame_at, at))?;
-        if length < 4 || end > eh_frame.len() {
+        if length < 4 {
             return Err(bad(eh_frame_at, at));
         }
-        let id = read32(eh_frame, at + 4).ok_or(bad(eh_frame_at, at))?;
-        let record = &eh_frame[..end];
+        let record = eh_frame.get(..end).ok_or(bad(eh_frame_at, at))?;
+        let id = read32(record, at + 4).ok_or(bad(eh_frame_at, at))?;
         if id == 0 {
             let cie = read_cie(record, at, bad(eh_frame_at, at));
             // Diagnose a bad reference at the FDE as before, but also
@@ -516,7 +512,7 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
                     if cur != offset {
                         return Err(error);
                     }
-                    read_cie(&eh_frame[..pos], offset, error)
+                    read_cie(eh_frame.get(..pos).ok_or(error)?, offset, error)
                 }
                 Some(_) | None => return Err(error),
             }?;
@@ -527,7 +523,7 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
             // pc_range uses only the format bits, never the application base.
             let range = pc_begin(record, range_at, enc & 0x0f, 0).ok_or(error)?;
             if initial.checked_add(range).is_none()
-                || (enc & 0x08 != 0 && range > i64::MAX as u64)
+                || (enc & 0x08 != 0 && i64::try_from(range).is_err())
             {
                 return Err(error);
             }
@@ -566,7 +562,7 @@ pub fn eh_frame_hdr_len(eh_frame: &[u8], eh_frame_at: u64) -> Result<usize, Unwi
         count = count.checked_add(1).ok_or(bad(eh_frame_at, at))?;
         Ok(())
     })?;
-    isize::try_from(header_size(count)).map(|n| n as usize).map_err(|_| bad(eh_frame_at, 0))
+    isize::try_from(header_size(count)).and_then(usize::try_from).map_err(|_| bad(eh_frame_at, 0))
 }
 
 /// Appends `.eh_frame_hdr` for the relocated `eh_frame` placed at `eh_frame_at`, the header to
@@ -578,7 +574,7 @@ pub fn eh_frame_hdr(eh_frame: &[u8], eh_frame_at: u64, hdr_at: u64, out: &mut Ve
     let start = out.len();
     hdr_at.checked_add(HDR_LEN as u64).ok_or(bad(hdr_at, 0))?;
     let ptr = i32::try_from(i128::from(eh_frame_at) - i128::from(hdr_at) - 4).map_err(|_| UnwindInfoError::BadFde { at: eh_frame_at })?;
-    let available = (isize::MAX as usize - start) as u64;
+    let available = (isize::MAX as usize).checked_sub(start).ok_or(bad(hdr_at, 0))? as u64;
     if available < HDR_LEN as u64 {
         return Err(bad(hdr_at, 0));
     }
@@ -602,9 +598,20 @@ pub fn eh_frame_hdr(eh_frame: &[u8], eh_frame_at: u64, hdr_at: u64, out: &mut Ve
         out.truncate(start);
         return Err(error);
     }
-    out[start + 8..start + 12].copy_from_slice(&count.to_le_bytes());
-    let (table, _) = out[start + HDR_LEN..].as_chunks_mut::<8>();
-    table.sort_unstable_by_key(|pair| (i32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]), i32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]])));
+    let bytes: &mut [u8] = out;
+    let Some(count_bytes) = bytes.get_mut(start + 8..start + HDR_LEN) else {
+        out.truncate(start);
+        return Err(bad(hdr_at, 0));
+    };
+    count_bytes.copy_from_slice(&count.to_le_bytes());
+    let Some(entries) = bytes.get_mut(start + HDR_LEN..) else {
+        out.truncate(start);
+        return Err(bad(hdr_at, 0));
+    };
+    let (table, _) = entries.as_chunks_mut::<8>();
+    table.sort_unstable_by_key(|&[a, b, c, d, e, f, g, h]| {
+        (i32::from_le_bytes([a, b, c, d]), i32::from_le_bytes([e, f, g, h]))
+    });
     Ok(())
 }
 

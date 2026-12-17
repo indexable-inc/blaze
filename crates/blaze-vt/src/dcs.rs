@@ -109,8 +109,8 @@ impl<'h> Iterator for Keys<'h> {
         let rest = self.rest;
         match rest.iter().position(|&b| b == b';') {
             Some(i) => {
-                self.rest = &rest[i + 1..];
-                Some(&rest[..i])
+                self.rest = rest.get(i + 1..)?;
+                rest.get(..i)
             }
             None => {
                 self.rest = &[];
@@ -211,8 +211,8 @@ impl<'a> DcsHandler<'a> {
                 None
             }
             State::Decrqss { data, len } => {
-                if usize::from(*len) < data.len() {
-                    data[usize::from(*len)] = byte;
+                if let Some(slot) = data.get_mut(usize::from(*len)) {
+                    *slot = byte;
                     *len += 1;
                 } else {
                     // A third byte: no setting is that long; dropped, as ghostty's buffer
@@ -235,7 +235,7 @@ impl<'a> DcsHandler<'a> {
                 Some(DcsCommand::XtGetTcap(XtGetTcap { data: &self.buf }))
             }
             State::Decrqss { data, len } => {
-                Some(DcsCommand::Decrqss(match &data[..usize::from(len)] {
+                Some(DcsCommand::Decrqss(match data.get(..usize::from(len))? {
                     b"m" => Decrqss::Sgr,
                     b"r" => Decrqss::Decstbm,
                     b"s" => Decrqss::Decslrm,

@@ -98,7 +98,8 @@ impl Cell {
 
     /// The codepoint, 0 for none (the first of a grapheme's codepoints).
     pub const fn codepoint(self) -> u32 {
-        (self.0 & ((1 << CP_BITS) - 1)) as u32
+        let [a, b, c, ..] = self.0.to_le_bytes();
+        u32::from_le_bytes([a, b, c & 0x1f, 0])
     }
 
     pub fn set_codepoint(&mut self, cp: u32) {
@@ -106,7 +107,8 @@ impl Cell {
     }
 
     pub const fn style_id(self) -> u16 {
-        (self.0 >> STYLE_SHIFT) as u16
+        let [a, b, ..] = (self.0 >> STYLE_SHIFT).to_le_bytes();
+        u16::from_le_bytes([a, b])
     }
 
     pub fn set_style_id(&mut self, id: u16) {
@@ -170,7 +172,8 @@ impl Cell {
 
     /// The id of the cell's out-of-line entry, 0 for none.
     pub const fn ext(self) -> u32 {
-        (self.0 >> EXT_SHIFT) as u32
+        let [a, b, c, ..] = (self.0 >> EXT_SHIFT).to_le_bytes();
+        u32::from_le_bytes([a, b, c, 0])
     }
 
     pub fn set_ext(&mut self, id: u32) {
@@ -267,18 +270,19 @@ struct Page<'a> {
 impl<'a> Page<'a> {
     fn new(page_rows: usize, cols: usize, alloc: Alloc<'a>) -> Result<Page<'a>, AllocFailure> {
         // Every row offset must fit the packed u32 header on every host.
+        let overflow = AllocFailure::CapacityOverflow {
+            what: "blaze_vt::page::Page::cells",
+            len: page_rows,
+            additional: cols,
+        };
         let count = page_rows.checked_mul(cols)
-            .filter(|&n| n > 0 && n <= u32::MAX as usize)
-            .ok_or(AllocFailure::CapacityOverflow {
-                what: "blaze_vt::page::Page::cells",
-                len: page_rows,
-                additional: cols,
-            })?;
+            .filter(|&n| n > 0 && u32::try_from(n).is_ok())
+            .ok_or(overflow)?;
         let mut cells = Vec::try_with_capacity_in(count, alloc)?;
         cells.resize(count, Cell::BLANK);
         let mut rows = Vec::try_with_capacity_in(page_rows, alloc)?;
         for i in 0..page_rows {
-            rows.push(Row::at((i * cols) as u32));
+            rows.push(Row::at(u32::try_from(i * cols).map_err(|_| overflow)?));
         }
         Ok(Page { cells, rows })
     }
@@ -359,10 +363,8 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             .and_then(|n| n.checked_add(size_of::<Row>()))
             .and_then(|n| n.checked_mul(page_rows))
             .and_then(|n| n.checked_mul(pages));
-        if cols > u32::MAX as usize / page_rows
-            || pages >= MAX_PAGES
-            || bytes.map_or(true, |n| n > MAX_ACTIVE_BYTES)
-        {
+        // The active byte cap also keeps every page's cell count within u32.
+        if pages >= MAX_PAGES || bytes.map_or(true, |n| n > MAX_ACTIVE_BYTES) {
             return Err(overflow);
         }
         Ok(())
@@ -423,21 +425,16 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     }
 
     pub fn row(&self, r: usize) -> &Row {
+        const OUTSIDE: Row = Row::at(0);
         if r >= self.total {
-            const OUTSIDE: Row = Row::at(0);
             return &OUTSIDE;
         }
         let (p, i) = self.locate(r);
-        &self.pages[p].rows[i]
+        self.pages.get(p).and_then(|page| page.rows.get(i)).unwrap_or(&OUTSIDE)
     }
 
     pub fn row_mut(&mut self, r: usize) -> &mut Row {
-        if r >= self.total {
-            self.outside = Row::at(0);
-            return &mut self.outside;
-        }
-        let (p, i) = self.locate(r);
-        &mut self.pages[p].rows[i]
+        self.row_and_cells_mut(r).0
     }
 
     pub fn cells(&self, r: usize) -> &[Cell] {
@@ -445,8 +442,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             return &[];
         }
         let (p, i) = self.locate(r);
-        let page = &self.pages[p];
-        let at = page.rows[i].cells as usize;
+        let Some(page) = self.pages.get(p) else { return &[] };
+        let Some(row) = page.rows.get(i) else { return &[] };
+        let Ok(at) = usize::try_from(row.cells) else { return &[] };
         page.cells.get(at..at.saturating_add(self.cols)).unwrap_or(&[])
     }
 
@@ -456,15 +454,19 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
 
     /// The row's header and cells, both writable.
     pub fn row_and_cells_mut(&mut self, r: usize) -> (&mut Row, &mut [Cell]) {
-        if r >= self.total {
-            return (self.row_mut(r), &mut []);
+        if r < self.total {
+            let (p, i) = self.locate(r);
+            if let Some(page) = self.pages.get_mut(p) {
+                if let Some(row) = page.rows.get_mut(i) {
+                    let Ok(at) = usize::try_from(row.cells) else { return (row, &mut []) };
+                    let cells = page.cells.get_mut(at..at.saturating_add(self.cols))
+                        .unwrap_or(&mut []);
+                    return (row, cells);
+                }
+            }
         }
-        let (p, i) = self.locate(r);
-        let cols = self.cols;
-        let page = &mut self.pages[p];
-        let at = page.rows[i].cells as usize;
-        let cells = page.cells.get_mut(at..at.saturating_add(cols)).unwrap_or(&mut []);
-        (&mut page.rows[i], cells)
+        self.outside = Row::at(0);
+        (&mut self.outside, &mut [])
     }
 
     pub fn cell(&self, r: usize, x: usize) -> Cell {
@@ -500,7 +502,10 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             pa == pb
         };
         if same {
-            self.pages[pa].rows.swap(ia, ib);
+            if let Some(page) = self.pages.get_mut(pa) {
+                // Both offsets are remainders modulo the fixed page height.
+                page.rows.swap(ia, ib);
+            }
             return;
         }
         let (ra, rb) = (*self.row(a), *self.row(b));

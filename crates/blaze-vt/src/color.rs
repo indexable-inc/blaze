@@ -88,15 +88,26 @@ fn from_intensity(value: &[u8]) -> Result<u8, InvalidFormat> {
     if i.is_nan() || !(0.0..=1.0).contains(&i) {
         return Err(InvalidFormat);
     }
-    // In 0.0..=255.0 after the check, so the cast truncates as Zig's @intFromFloat does.
-    Ok((i * 255.0) as u8)
+    // Truncate only the fractional part, as Zig's @intFromFloat does.
+    Ok((i * 255.0).clamp(0.0, f64::from(u8::MAX)) as u8)
 }
 
 /// `std.mem.trim`: strip any of `set` from both ends.
 pub(crate) fn trim<'a>(s: &'a [u8], set: &[u8]) -> &'a [u8] {
-    let start = s.iter().position(|c| !set.contains(c)).unwrap_or(s.len());
-    let end = s.iter().rposition(|c| !set.contains(c)).map_or(start, |e| e + 1);
-    &s[start..end]
+    let mut rest = s;
+    while let Some((first, tail)) = rest.split_first() {
+        if !set.contains(first) {
+            break;
+        }
+        rest = tail;
+    }
+    while let Some((last, head)) = rest.split_last() {
+        if !set.contains(last) {
+            break;
+        }
+        rest = head;
+    }
+    rest
 }
 
 /// Zig's `std.fmt.parseUnsigned(T, buf, base)` with `T`'s maximum as `max`: no sign, `_`
@@ -124,10 +135,10 @@ pub(crate) fn zig_parse_unsigned(buf: &[u8], base: u32, max: u64) -> Option<u64>
 /// [`zig_parse_unsigned`]. For an unsigned `T` (`min == 0`), `-0` is 0 and any other negative
 /// is an overflow.
 pub(crate) fn zig_parse_int(buf: &[u8], min: i64, max: i64) -> Option<i64> {
-    let (neg, digits) = match buf.first() {
-        Some(b'+') => (false, &buf[1..]),
-        Some(b'-') => (true, &buf[1..]),
-        Some(_) | None => (false, buf),
+    let (neg, digits) = match buf {
+        [b'+', digits @ ..] => (false, digits),
+        [b'-', digits @ ..] => (true, digits),
+        _ => (false, buf),
     };
     let bound = if neg { min.unsigned_abs() } else { max.unsigned_abs() };
     let mag = zig_parse_unsigned(digits, 10, bound)?;
@@ -143,10 +154,9 @@ pub(crate) fn zig_parse_int(buf: &[u8], min: i64, max: i64) -> Option<i64> {
 /// (`"medium spring green"` and `"MediumSpringGreen"` are both names; `"Forest Green"` is one
 /// because rgb.txt lists `forest green`).
 pub fn x11(name: &[u8]) -> Option<Rgb> {
-    X11.binary_search_by(|(n, ..)| cmp_lower(n, name)).ok().map(|i| {
-        let (_, r, g, b) = X11[i];
-        Rgb { r, g, b }
-    })
+    let Ok(i) = X11.binary_search_by(|(n, ..)| cmp_lower(n, name)) else { return None };
+    let &(_, r, g, b) = X11.get(i)?;
+    Some(Rgb { r, g, b })
 }
 
 /// `table` (already lower case) against `key` lowered.
@@ -406,28 +416,21 @@ impl Dynamic {
     }
 }
 
-fn hex2(out: &mut [u8], v: u8) {
-    out[..2].copy_from_slice(&blaze_hex::byte(v));
-}
-
 /// `rgb:rr/gg/bb` (color.zig:519 `encodeRgb8`), what an OSC 21 reply carries.
 pub fn rgb8(c: Rgb) -> [u8; 12] {
-    let mut o = *b"rgb:00/00/00";
-    hex2(&mut o[4..6], c.r);
-    hex2(&mut o[7..9], c.g);
-    hex2(&mut o[10..12], c.b);
-    o
+    let [r, rr] = blaze_hex::byte(c.r);
+    let [g, gg] = blaze_hex::byte(c.g);
+    let [b, bb] = blaze_hex::byte(c.b);
+    [b'r', b'g', b'b', b':', r, rr, b'/', g, gg, b'/', b, bb]
 }
 
 /// `rgb:rrrr/gggg/bbbb`, each channel × 257 (color.zig:526 `encodeRgb16`), what an OSC 4 and
 /// OSC 10–12 reply carries.
 pub fn rgb16(c: Rgb) -> [u8; 18] {
-    let mut o = *b"rgb:0000/0000/0000";
-    for (at, v) in [(4, c.r), (9, c.g), (14, c.b)] {
-        hex2(&mut o[at..at + 2], v);
-        hex2(&mut o[at + 2..at + 4], v);
-    }
-    o
+    let [r, rr] = blaze_hex::byte(c.r);
+    let [g, gg] = blaze_hex::byte(c.g);
+    let [b, bb] = blaze_hex::byte(c.b);
+    [b'r', b'g', b'b', b':', r, rr, r, rr, b'/', g, gg, g, gg, b'/', b, bb, b, bb]
 }
 
 /// Every name in X11's rgb.txt (as ghostty ships it, src/terminal/res/rgb.txt, 782 names),

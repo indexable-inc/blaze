@@ -248,11 +248,12 @@ pub struct Record<'a> {
 
 /// A signed number as an unsigned one whose size follows its magnitude.
 const fn zigzag(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
+    u64::from_le_bytes(((value << 1) ^ (value >> 63)).to_le_bytes())
 }
 
 const fn unzigzag(value: u64) -> i64 {
-    ((value >> 1) as i64) ^ -((value & 1) as i64)
+    let magnitude = i64::from_le_bytes((value >> 1).to_le_bytes());
+    if value & 1 == 0 { magnitude } else { !magnitude }
 }
 
 /// An array's head, which must have exactly `want` items.

@@ -64,10 +64,12 @@ impl ScreenStats {
 
 /// FNV-1a over what `Hash` writes: the styles table's hash (no seed is needed: a style's bytes
 /// come from SGR parameters, at most 65535 live).
-fn style_hash(s: &Style) -> u64 {
+fn style_hash(s: &Style) -> usize {
     let mut h = blaze_hash::Fnv1a64::new();
     s.hash(&mut h);
-    h.finish()
+    // Only low bits participate in probing (at most 2^17 slots for u16 IDs).
+    let [a, b, c, d, ..] = h.finish().to_le_bytes();
+    u32::from_le_bytes([a, b, c, d]) as usize
 }
 
 #[derive(Clone, Copy)]
@@ -106,47 +108,46 @@ impl<'a> StyleSet<'a> {
 
     /// References held on `id`, capped at u32::MAX for the public counter.
     pub fn refs(&self, id: u16) -> u32 {
-        self.entries.get(usize::from(id)).map_or(0, |e| e.refs.min(u64::from(u32::MAX)) as u32)
-    }
-
-    fn mask(&self) -> usize {
-        self.table.len() - 1
+        self.entries.get(usize::from(id)).map_or(0, |e| u32::try_from(e.refs).unwrap_or(u32::MAX))
     }
 
     fn find(&self, style: &Style) -> Option<u16> {
-        if self.table.is_empty() {
-            return None;
-        }
-        let mut i = style_hash(style) as usize & self.mask();
+        let mask = self.table.len().checked_sub(1)?;
+        let mut i = style_hash(style) & mask;
         loop {
-            let id = self.table[i];
+            let id = *self.table.get(i)?;
             if id == 0 {
                 return None;
             }
-            if self.entries[usize::from(id)].style == *style {
+            if self.entries.get(usize::from(id))?.style == *style {
                 return Some(id);
             }
-            i = (i + 1) & self.mask();
+            i = (i + 1) & mask;
         }
     }
 
-    fn place(&mut self, id: u16) {
-        let mut i = style_hash(&self.entries[usize::from(id)].style) as usize & self.mask();
-        while self.table[i] != 0 {
-            i = (i + 1) & self.mask();
+    fn place(table: &mut [u16], id: u16, style: &Style) {
+        // acquire keeps the table at most half full.
+        let mask = table.len().saturating_sub(1);
+        let mut i = style_hash(style) & mask;
+        while let Some(slot) = table.get_mut(i) {
+            if *slot == 0 {
+                *slot = id;
+                return;
+            }
+            i = (i + 1) & mask;
         }
-        self.table[i] = id;
     }
 
     fn rehash(&mut self, size: usize) -> Result<(), AllocFailure> {
         let mut table = Vec::try_with_capacity_in(size, *self.table_alloc())?;
         table.resize(size, 0u16);
-        self.table = table;
-        for id in 1..self.entries.len() {
-            if self.entries[id].refs > 0 {
-                self.place(id as u16);
+        for (id, entry) in (1..=u16::MAX).zip(self.entries.iter().skip(1)) {
+            if entry.refs > 0 {
+                Self::place(&mut table, id, &entry.style);
             }
         }
+        self.table = table;
         Ok(())
     }
 
@@ -164,7 +165,7 @@ impl<'a> StyleSet<'a> {
             self.entries.push(StyleEntry { style: Style::default(), refs: 0 });
         }
         if let Some(id) = self.find(style) {
-            let entry = &mut self.entries[usize::from(id)];
+            let entry = self.entries.get_mut(usize::from(id)).ok_or(Refused::Styles)?;
             entry.refs = entry.refs.checked_add(u64::from(n)).ok_or(Refused::Styles)?;
             return Ok(id);
         }
@@ -173,21 +174,20 @@ impl<'a> StyleSet<'a> {
         }
         let id = match self.free.pop() {
             Some(id) => {
-                self.entries[usize::from(id)] = StyleEntry { style: *style, refs: u64::from(n) };
+                let entry = self.entries.get_mut(usize::from(id)).ok_or(Refused::Styles)?;
+                *entry = StyleEntry { style: *style, refs: u64::from(n) };
                 id
             }
             None => {
-                if self.entries.len() > usize::from(u16::MAX) {
-                    return Err(Refused::Styles);
-                }
+                let id = u16::try_from(self.entries.len()).map_err(|_| Refused::Styles)?;
                 self.free.try_reserve(self.entries.len())?;
                 let entry = StyleEntry { style: *style, refs: u64::from(n) };
                 self.entries.try_push(entry).map_err(|refused| refused.why)?;
-                (self.entries.len() - 1) as u16
+                id
             }
         };
         self.live += 1;
-        self.place(id);
+        Self::place(&mut self.table, id, style);
         Ok(id)
     }
 
@@ -215,24 +215,31 @@ impl<'a> StyleSet<'a> {
             return;
         }
         // Remove from the table by backward shift.
-        let mask = self.mask();
-        let mut i = style_hash(&self.entries[usize::from(id)].style) as usize & mask;
-        while self.table[i] != id {
+        let Some(mask) = self.table.len().checked_sub(1) else { return };
+        let mut i = style_hash(&e.style) & mask;
+        loop {
+            let Some(slot) = self.table.get_mut(i) else { return };
+            if *slot == id {
+                *slot = 0;
+                break;
+            }
+            if *slot == 0 {
+                return;
+            }
             i = (i + 1) & mask;
         }
-        self.table[i] = 0;
         let mut j = i;
         loop {
             j = (j + 1) & mask;
-            let other = self.table[j];
+            let Some(&other) = self.table.get(j) else { return };
             if other == 0 {
                 break;
             }
-            let k = style_hash(&self.entries[usize::from(other)].style) as usize & mask;
+            let Some(entry) = self.entries.get(usize::from(other)) else { return };
+            let k = style_hash(&entry.style) & mask;
             let movable = if i <= j { k <= i || k > j } else { k <= i && k > j };
             if movable {
-                self.table[i] = other;
-                self.table[j] = 0;
+                self.table.swap(i, j);
                 i = j;
             }
         }
@@ -278,7 +285,7 @@ impl<'a> ExtTable<'a> {
         self.live
     }
 
-    fn take(&mut self) -> Result<u32, Refused> {
+    fn take(&mut self, link: u32) -> Result<u32, Refused> {
         if self.entries.is_empty() {
             self.entries.try_reserve(1)?;
             self.entries.push(Ext::default());
@@ -286,16 +293,18 @@ impl<'a> ExtTable<'a> {
         let id = match self.free.pop() {
             Some(id) => id,
             None => {
-                if self.entries.len() > MAX_EXT as usize {
+                let id = u32::try_from(self.entries.len()).map_err(|_| Refused::Ext)?;
+                if id > MAX_EXT {
                     return Err(Refused::Ext);
                 }
                 self.free.try_reserve(self.entries.len())?;
                 self.entries.try_reserve(1)?;
                 self.entries.push(Ext::default());
-                (self.entries.len() - 1) as u32
+                id
             }
         };
-        self.entries[id as usize] = Ext { occupied: true, ..Ext::default() };
+        let slot = self.entries.get_mut(id as usize).ok_or(Refused::Ext)?;
+        *slot = Ext { occupied: true, link, ..Ext::default() };
         self.live += 1;
         Ok(id)
     }
@@ -313,7 +322,7 @@ impl<'a> ExtTable<'a> {
 
     pub fn graphemes(&self, id: u32) -> &[u32] {
         let Some(e) = self.entries.get(id as usize) else { return &[] };
-        &self.cps[e.start..e.start + usize::from(e.len)]
+        self.cps.get(e.start..e.start.saturating_add(usize::from(e.len))).unwrap_or(&[])
     }
 
     pub fn link(&self, id: u32) -> u32 {
@@ -321,7 +330,7 @@ impl<'a> ExtTable<'a> {
     }
 
     fn push_cp(&mut self, id: u32, cp: u32) -> Result<(), Refused> {
-        let e = *self.entries.get(id as usize).ok_or(Refused::Ext)?;
+        let e = self.entries.get_mut(id as usize).ok_or(Refused::Ext)?;
         if !e.occupied || e.len == u16::MAX {
             return Err(Refused::Ext);
         }
@@ -332,17 +341,18 @@ impl<'a> ExtTable<'a> {
                 return Err(Refused::Ext);
             }
             self.cps.try_reserve(usize::from(cap))?;
-            for i in 0..usize::from(e.len) {
-                let v = self.cps[e.start + i];
-                self.cps.push(v);
+            let end = e.start.checked_add(usize::from(e.len)).ok_or(Refused::Ext)?;
+            if end > start {
+                return Err(Refused::Ext);
             }
             self.cps.resize(start + usize::from(cap), 0);
+            self.cps.copy_within(e.start..end, start);
             self.dead += usize::from(e.cap);
-            self.entries[id as usize].start = start;
-            self.entries[id as usize].cap = cap;
+            e.start = start;
+            e.cap = cap;
         }
-        let e = &mut self.entries[id as usize];
-        self.cps[e.start + usize::from(e.len)] = cp;
+        let index = e.start.checked_add(usize::from(e.len)).ok_or(Refused::Ext)?;
+        *self.cps.get_mut(index).ok_or(Refused::Ext)? = cp;
         e.len += 1;
         Ok(())
     }
@@ -361,16 +371,22 @@ impl<'a> ExtTable<'a> {
             return Ok(());
         }
         let mut cps = Vec::try_with_capacity_in(self.cps.len() - self.dead, *self.cps.allocator())?;
-        for e in self.entries.iter_mut() {
-            if e.cap == 0 {
-                continue;
-            }
-            let start = cps.len();
-            for i in 0..usize::from(e.len) {
-                cps.push(self.cps[e.start + i]);
-            }
+        for e in self.entries.iter().filter(|e| e.cap != 0) {
+            let len = usize::from(e.len);
+            let span = self.cps.get(e.start..e.start.saturating_add(len))
+                .ok_or(AllocFailure::CapacityOverflow {
+                    what: "blaze_vt::screen::ExtTable::compact",
+                    len: e.start,
+                    additional: len,
+                })?;
+            cps.extend_from_slice(span);
+        }
+        // Publish offsets only after every source span has been copied.
+        let mut start = 0;
+        for e in self.entries.iter_mut().filter(|e| e.cap != 0) {
             e.start = start;
             e.cap = e.len;
+            start += usize::from(e.len);
         }
         self.cps = cps;
         self.dead = 0;
@@ -464,7 +480,7 @@ impl<'a> LinkTable<'a> {
         let link = Link { uri: u, explicit, implicit: self.next_implicit, refs: 1 };
         let index = match self.free.pop() {
             Some(i) => {
-                self.links[i as usize] = Some(link);
+                *self.links.get_mut(i as usize).ok_or(Refused::Ext)? = Some(link);
                 i
             }
             None => {
@@ -651,11 +667,11 @@ pub enum KittySet {
 
 impl KittyFlagStack {
     pub fn current(&self) -> KittyFlags {
-        self.flags[usize::from(self.idx)]
+        self.flags[usize::from(self.idx & 7)]
     }
     /// `CSI = v ; mode u`, `v` the protocol's integer.
     pub fn set(&mut self, mode: KittySet, v: u8) {
-        let f = &mut self.flags[usize::from(self.idx)];
+        let f = &mut self.flags[usize::from(self.idx & 7)];
         let cur = f.bits();
         *f = KittyFlags::from_bits(match mode {
             KittySet::Set => v,
@@ -666,7 +682,7 @@ impl KittyFlagStack {
     /// `CSI > v u`.
     pub fn push(&mut self, v: u8) {
         self.idx = (self.idx + 1) & 7;
-        self.flags[usize::from(self.idx)] = KittyFlags::from_bits(v);
+        self.flags[usize::from(self.idx & 7)] = KittyFlags::from_bits(v);
     }
     pub fn pop(&mut self, n: usize) {
         if n >= 8 {
@@ -674,7 +690,7 @@ impl KittyFlagStack {
             return;
         }
         for _ in 0..n {
-            self.flags[usize::from(self.idx)] = KittyFlags::DISABLED;
+            self.flags[usize::from(self.idx & 7)] = KittyFlags::DISABLED;
             self.idx = self.idx.wrapping_sub(1) & 7;
         }
     }
@@ -971,7 +987,11 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             return Cell::BLANK;
         }
         let bg = Style { bg: self.cursor.style.bg, ..Style::default() };
-        match self.styles.acquire(&bg, n as u32) {
+        let Ok(n) = u32::try_from(n) else {
+            self.note(Refused::Styles);
+            return Cell::BLANK;
+        };
+        match self.styles.acquire(&bg, n) {
             Ok(id) => Cell::bg(id),
             Err(why) => {
                 self.note(why);
@@ -1160,9 +1180,8 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         new.set_protected(self.cursor.protected);
         new.set_semantic(self.cursor.semantic);
         if self.cursor.hyperlink != 0 {
-            match self.ext.take() {
+            match self.ext.take(self.cursor.hyperlink) {
                 Ok(id) => {
-                    self.ext.entries[id as usize].link = self.cursor.hyperlink;
                     self.links.add(self.cursor.hyperlink);
                     new.set_ext(id);
                     new.set_hyperlink(true);
@@ -1198,7 +1217,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
         let mut cell = self.pages.cell(r, x);
         if cell.ext() == 0 {
-            match self.ext.take() {
+            match self.ext.take(0) {
                 Ok(id) => cell.set_ext(id),
                 Err(why) => {
                     self.note(why);
@@ -1262,7 +1281,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         if from.has_hyperlink() {
             // Transfer the full grapheme span. Link ownership stays on each cell.
             let dest = if to.ext() == 0 {
-                match self.ext.take() {
+                match self.ext.take(0) {
                     Ok(index) => index,
                     Err(why) => {
                         self.note(why);
@@ -1273,10 +1292,15 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 self.ext.clear_graphemes(to.ext());
                 to.ext()
             };
-            let span = self.ext.entries[id as usize];
-            self.ext.entries[id as usize] = Ext { occupied: true, link: span.link, ..Ext::default() };
-            let link = self.ext.link(dest);
-            self.ext.entries[dest as usize] = Ext { link, ..span };
+            let Some(source) = self.ext.entries.get_mut(id as usize) else {
+                return self.note(Refused::Ext);
+            };
+            let span = *source;
+            *source = Ext { occupied: true, link: span.link, ..Ext::default() };
+            let Some(target) = self.ext.entries.get_mut(dest as usize) else {
+                return self.note(Refused::Ext);
+            };
+            *target = Ext { link: target.link, ..span };
             from.set_grapheme(false);
             to.set_ext(dest);
             to.set_grapheme(true);
@@ -1291,7 +1315,10 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             // `to` holds a link entry: move the link into the grapheme entry.
             let link_id = self.ext.link(to.ext());
             self.ext.give(to.ext());
-            self.ext.entries[id as usize].link = link_id;
+            let Some(entry) = self.ext.entries.get_mut(id as usize) else {
+                return self.note(Refused::Ext);
+            };
+            entry.link = link_id;
         }
         to.set_ext(id);
         to.set_grapheme(true);
@@ -1559,17 +1586,17 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             self.clear_prompt_for_redraw(opts.prompt_redraw);
         }
         pins.push(Pin { r: self.cursor_r(), x: self.cursor.x, moved: false });
-        pins.push(Pin { r: usize::MAX, x: 0, moved: false });
-        if let Some(sc) = self.saved {
-            if sc.x < self.cols() && sc.y < self.rows() {
-                pins[1] = Pin { r: self.r(sc.y), x: sc.x, moved: false };
+        pins.push(match self.saved {
+            Some(sc) if sc.x < self.cols() && sc.y < self.rows() => {
+                Pin { r: self.r(sc.y), x: sc.x, moved: false }
             }
-        }
+            Some(_) | None => Pin { r: usize::MAX, x: 0, moved: false },
+        });
         for p in self.pins.iter() {
             let r = if p.r == LOST { usize::MAX } else { p.r };
             pins.push(Pin { r, x: p.x, moved: false });
         }
-        let pins = &mut pins[..];
+        let pins = pins.as_mut_slice();
         let cursor_y = self.cursor.y;
         if !opts.reflow || opts.cols == self.cols() {
             self.resize_without_reflow(opts.cols, opts.rows, pins);
@@ -1608,7 +1635,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         let total = self.pages.total();
         // The cursor from its pin, or the top left if it left the active area.
         let top = self.pages.active_top();
-        let c = pins[0];
+        let [c, saved, tracked @ ..] = pins else { return };
         if c.r != usize::MAX && c.r != usize::MAX - 1 && c.r >= top && c.r < self.pages.total() {
             self.cursor.y = c.r - top;
             self.cursor.x = c.x.min(cols - 1);
@@ -1618,7 +1645,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             self.cursor.pending_wrap = false;
         }
         if let Some(sc) = self.saved.as_mut() {
-            let p = pins[1];
+            let p = *saved;
             if p.r != usize::MAX && p.r != usize::MAX - 1 && p.r >= top && p.r < total {
                 sc.x = p.x.min(cols - 1);
                 sc.y = p.r - top;
@@ -1632,7 +1659,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 sc.pending_wrap = false;
             }
         }
-        for (t, p) in self.pins.iter_mut().zip(&pins[2..]) {
+        for (t, p) in self.pins.iter_mut().zip(tracked.iter()) {
             if p.r < total {
                 t.r = p.r;
                 t.x = p.x.min(cols - 1);
@@ -1718,7 +1745,8 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             }
             self.pages.set_rows(rows);
         } else if rows > old_rows {
-            let cursor_y = pins[0].r.wrapping_sub(self.pages.active_top());
+            let Some(cursor) = pins.first() else { return };
+            let cursor_y = cursor.r.wrapping_sub(self.pages.active_top());
             let old_total = self.pages.total();
             let count = if cursor_y < old_rows - 1 {
                 rows - old_rows
@@ -1763,7 +1791,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             self.zero_cells(r, n, old_cols);
             let row = *self.pages.row(r);
             let (dst_row, dst) = list.row_and_cells_mut(r - pruned);
-            dst[..n].copy_from_slice(&self.pages.cells(r)[..n]);
+            for (slot, cell) in dst.iter_mut().zip(self.pages.cells(r)).take(n) {
+                *slot = *cell;
+            }
             copy_row_flags(dst_row, &row);
         }
         self.pages = list;
@@ -1779,6 +1809,11 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     ) -> Result<(), AllocFailure> {
         // Keep both the old pins and ownership of every source cell until all
         // destination rows exist. An allocation failure can discard the draft.
+        let missing_cursor = AllocFailure::CapacityOverflow {
+            what: "blaze_vt::screen::resize_cols cursor pin",
+            len: original.len(),
+            additional: 1,
+        };
         let mut pins = Vec::try_with_capacity_in(original.len(), self.alloc)?;
         pins.extend_from_slice(original);
         let mut dropped = Vec::new_in(self.alloc);
@@ -1792,7 +1827,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         let rows = self.rows();
         // The wraps above the cursor in the active area, before.
         let (remaining, wrapped_before) = {
-            let c = pins[0];
+            let c = pins.first().ok_or(missing_cursor)?;
             let top = self.pages.active_top();
             let wrapped = if c.r >= top && c.r < self.pages.total() {
                 (top..=c.r).filter(|&r| self.pages.row(r).wrap_continuation).count()
@@ -1830,14 +1865,15 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             // A full line may already need several destination rows.
             let offset = if dst.new_rows > 0 || dst.pending_wrap { 0 } else { dst.x };
             let last = (cols - 1 - offset).max(cols_len).min(old_cols - 1);
-            for p in pins[1..].iter_mut() {
+            let (cursor, others) = pins.split_first_mut().ok_or(missing_cursor)?;
+            for p in others {
                 if p.r == r && !p.moved {
                     p.x = p.x.min(last);
                     cols_len = cols_len.max(p.x + 1);
                 }
             }
-            if pins[0].r == r && !pins[0].moved {
-                cols_len = cols_len.max(pins[0].x.min(old_cols - 1) + 1);
+            if cursor.r == r && !cursor.moved {
+                cols_len = cols_len.max(cursor.x.min(old_cols - 1) + 1);
             }
             if cols_len == 0 {
                 // Even an erased continuation can end a logical line.
@@ -1850,7 +1886,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 continue;
             }
             while dst.new_rows > 0 {
-                dst.scroll(&mut pins[..], &mut discard)?;
+                dst.scroll(pins.as_mut_slice(), &mut discard)?;
                 dst.new_rows -= 1;
             }
             dst.row_mut().prompt = src_row.prompt;
@@ -1858,7 +1894,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             while x < cols_len {
                 if dst.pending_wrap {
                     dst.row_mut().wrap = true;
-                    dst.scroll(&mut pins[..], &mut discard)?;
+                    dst.scroll(pins.as_mut_slice(), &mut discard)?;
                     dst.row_mut().prompt = src_row.prompt;
                     dst.row_mut().wrap_continuation = true;
                 }
@@ -1917,7 +1953,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             dst.list.grow_unpruned()?;
         }
         // Keep the rows below the cursor (PageList.zig:1450).
-        let c = pins[0];
+        let c = pins.first().ok_or(missing_cursor)?;
         let top = dst.list.active_top();
         if c.r >= top && c.r < dst.list.total() {
             let wrapped_after =
@@ -1927,7 +1963,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             for _ in 0..remaining.saturating_sub(current) {
                 // The draft can already be at the hard page limit. Recycle
                 // history and shift pins just as for a wrapped text row.
-                dst.scroll(&mut pins[..], &mut discard)?;
+                dst.scroll(pins.as_mut_slice(), &mut discard)?;
             }
         }
         self.pages = dst.list;
@@ -1941,11 +1977,8 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     /// The text of active row `y`, trailing blanks trimmed, each cell's codepoints.
     pub fn row_text(&self, r: usize, out: &mut impl core::fmt::Write) -> core::fmt::Result {
         let cells = self.pages.cells(r);
-        let mut end = cells.len();
-        while end > 0 && !cells[end - 1].has_text() {
-            end -= 1;
-        }
-        for &c in &cells[..end] {
+        let Some(last) = cells.iter().rposition(|c| c.has_text()) else { return Ok(()) };
+        for &c in cells.iter().take(last + 1) {
             match c.wide() {
                 Wide::SpacerTail | Wide::SpacerHead => continue,
                 Wide::Wide | Wide::Narrow => {}

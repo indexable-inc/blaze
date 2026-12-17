@@ -62,10 +62,15 @@ use blaze_sys::{
 /// Receipt prefix for versioned pkg-config reply digests in the native fact log.
 pub const REPLY_V1: &str = "pkg-config-reply-v1\n";
 
+const PROBE_READ_LIMIT: usize = 4 * 1024 * 1024;
 /// Maximum byte length accepted for a `rustc` probe snippet (stdin or file).
-pub const MAX_PROBE_SNIPPET_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_PROBE_SNIPPET_BYTES: u64 = PROBE_READ_LIMIT as u64;
 #[cfg(unix)]
 const RPC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(unix)]
+const NONBLOCK_CLOEXEC: core::ffi::c_int = core::ffi::c_int::from_ne_bytes(
+    OpenFlags::NONBLOCK.with(OpenFlags::CLOSE_ON_EXEC).bits().to_ne_bytes(),
+);
 
 /// Returns whether `subject` is a `pkg-config` fact subject.
 pub fn pkg_config(subject: &str) -> bool {
@@ -76,18 +81,17 @@ pub fn pkg_config(subject: &str) -> bool {
 pub fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
     // Keep v1 receipts byte-identical. Saturating either delimiter would
     // make distinct stdout/stderr splits share the same hash input.
-    if stdout.len() > u32::MAX as usize || stderr.len() > u32::MAX as usize {
+    let (Ok(out_len), Ok(err_len)) = (u32::try_from(stdout.len()), u32::try_from(stderr.len())) else {
         let mut hash = blaze_ids::Hasher::new("blaze build-script spawn reply wide 1");
         hash.update(&code.to_le_bytes());
         for part in [stdout, stderr] {
             hash.update(&(part.len() as u64).to_le_bytes()).update(part);
         }
         return hash.finish();
-    }
+    };
     let mut hash = blaze_ids::Hasher::new(blaze_build_script::c_tasks_probe::REPLY_DOMAIN);
     hash.update(&code.to_le_bytes());
-    for part in [stdout, stderr] {
-        let len = part.len() as u32;
+    for (len, part) in [(out_len, stdout), (err_len, stderr)] {
         hash.update(&len.to_le_bytes()).update(part);
     }
     hash.finish()
@@ -126,8 +130,7 @@ pub fn open_fifo_rw_nonblock(path: &str) -> io::Result<std::fs::File> {
 
 #[cfg(unix)]
 fn open_fifo(path: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
-    let flags = OpenFlags::NONBLOCK | OpenFlags::CLOSE_ON_EXEC;
-    let file = options.custom_flags(flags.bits() as core::ffi::c_int).open(path)?;
+    let file = options.custom_flags(NONBLOCK_CLOEXEC).open(path)?;
     if !file.metadata()?.file_type().is_fifo() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -161,7 +164,7 @@ pub fn read_file_capped<'a>(path: &Path, cap: usize, alloc: Alloc<'a>) -> io::Re
 /// Reads a regular file up to [`MAX_PROBE_SNIPPET_BYTES`] into `alloc`, refusing larger inputs
 /// with `InvalidData`.
 pub fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<ProbeBytes<'a>> {
-    read_file_capped(path, MAX_PROBE_SNIPPET_BYTES as usize, alloc)
+    read_file_capped(path, PROBE_READ_LIMIT, alloc)
 }
 
 fn open_regular(path: &Path) -> io::Result<std::fs::File> {
@@ -171,7 +174,7 @@ fn open_regular(path: &Path) -> io::Result<std::fs::File> {
 fn open_regular_with(path: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
     // A blocking open on a FIFO would never reach the regular-file check.
     #[cfg(unix)]
-    options.custom_flags((OpenFlags::NONBLOCK | OpenFlags::CLOSE_ON_EXEC).bits() as core::ffi::c_int);
+    options.custom_flags(NONBLOCK_CLOEXEC);
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -358,7 +361,7 @@ pub fn rpc_ask_rustc_probe<'a>(
         let candidate = format!("{pid}-{seq}");
         let path = rpc_dir.join(format!("q-{candidate}.req"));
         let mut options = std::fs::OpenOptions::new();
-        options.custom_flags(OpenFlags::CLOSE_ON_EXEC.bits() as core::ffi::c_int);
+        options.custom_flags(core::ffi::c_int::from_ne_bytes(OpenFlags::CLOSE_ON_EXEC.bits().to_ne_bytes()));
         match options.write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(req_bytes.as_slice()) {
@@ -594,13 +597,12 @@ pub fn shim_main(heap: &Heap) -> i32 {
                     Err(e) => return say_err("", &e.to_string()),
                 };
                 let mut snippet = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
-                let limit = MAX_PROBE_SNIPPET_BYTES as usize;
                 let (label, read) = match compile.input {
                     Snippet::Stdin => ("reading probe stdin", with alloc = alloc {
-                        read_probe(io::stdin().lock(), limit, &mut snippet)
+                        read_probe(io::stdin().lock(), PROBE_READ_LIMIT, &mut snippet)
                     }),
                     Snippet::File(path) => (path, open_regular(Path::new(path)).and_then(|file| {
-                        with alloc = alloc { read_probe(file, limit, &mut snippet) }
+                        with alloc = alloc { read_probe(file, PROBE_READ_LIMIT, &mut snippet) }
                     })),
                 };
                 if let Err(e) = read {

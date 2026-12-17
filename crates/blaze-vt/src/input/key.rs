@@ -1003,7 +1003,10 @@ fn ctrl_seq(
         if unset != Mods::CTRL {
             return None;
         }
-        cp as u8
+        let Ok(byte) = u8::try_from(u32::from(cp)) else {
+            return None;
+        };
+        byte
     } else {
         return None;
     };

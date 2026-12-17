@@ -571,9 +571,14 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
         self.unwound
     }
 
+    fn top(&self) -> Option<(usize, ShadowEntry)> {
+        let top = self.len.checked_sub(1)?;
+        Some((top, *self.entries.get(top)?))
+    }
+
     pub fn current_span(&self) -> SpanId {
-        match self.len.checked_sub(1) {
-            Some(top) => self.entries[top].span,
+        match self.top() {
+            Some((_, entry)) => entry.span,
             None => SpanId::NONE,
         }
     }
@@ -582,8 +587,7 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
     /// an unwind), invoking `on_unwound` for each.
     fn heal(&mut self, sp: u64, ts_ns: u64, on_unwound: &mut impl FnMut(UnwoundSpan)) {
         let heal_equal = self.plant.has(ShadowPlant::HealOnEqualSp);
-        while let Some(top) = self.len.checked_sub(1) {
-            let entry = self.entries[top];
+        while let Some((top, entry)) = self.top() {
             let stale = if heal_equal { entry.caller_sp <= sp } else { entry.caller_sp < sp };
             if !stale {
                 break;
@@ -625,12 +629,15 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
         } else {
             self.len
         };
+        let Some(entry) = self.entries.get_mut(index) else {
+            self.overflows = self.overflows.saturating_add(1);
+            return EnterOutcome::Overflow;
+        };
         let span = SpanId(self.next_span);
         if !self.plant.has(ShadowPlant::ReuseSpanId) {
             self.next_span = next_span;
         }
-        self.entries[index] =
-            ShadowEntry { slot, real_lr, caller_sp, start_ns: ts_ns, span, parent };
+        *entry = ShadowEntry { slot, real_lr, caller_sp, start_ns: ts_ns, span, parent };
         self.len = index + 1;
         EnterOutcome::Hooked { span, parent }
     }
@@ -643,10 +650,7 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
         mut on_unwound: impl FnMut(UnwoundSpan),
     ) -> Result<LeftSpan, ShadowError> {
         self.heal(current_sp, ts_ns, &mut on_unwound);
-        let Some(top) = self.len.checked_sub(1) else {
-            return Err(ShadowError::Empty { current_sp });
-        };
-        let entry = self.entries[top];
+        let (top, entry) = self.top().ok_or(ShadowError::Empty { current_sp })?;
         self.len = top;
         Ok(LeftSpan {
             slot: entry.slot,
@@ -660,8 +664,7 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
     /// Drains every active entry top-to-bottom when unwinding begins (`_Unwind_RaiseException`),
     /// so the driver can restore every `span_exit` saved on the machine stack back to `real_lr`.
     pub fn unwind_all(&mut self, ts_ns: u64, mut on_unwound: impl FnMut(UnwoundSpan)) {
-        while let Some(top) = self.len.checked_sub(1) {
-            let entry = self.entries[top];
+        while let Some((top, entry)) = self.top() {
             self.len = top;
             self.unwound = self.unwound.saturating_add(1);
             on_unwound(UnwoundSpan {

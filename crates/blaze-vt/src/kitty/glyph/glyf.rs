@@ -73,15 +73,10 @@ impl core::fmt::Debug for Outline<'_> {
 impl Outline<'_> {
     /// The points of contour `index`, empty for an absent contour.
     pub fn contour(&self, index: usize) -> &[Point] {
-        if index >= self.contours.len() {
-            return &[];
-        }
-        let start = match index {
-            0 => 0,
-            i => usize::from(self.contours[i - 1]) + 1,
-        };
-        let end = usize::from(self.contours[index]) + 1;
-        &self.points[start..end]
+        let Some(prefix) = self.contours.get(..=index) else { return &[] };
+        let Some((&end, earlier)) = prefix.split_last() else { return &[] };
+        let start = earlier.last().map_or(0, |&prev| usize::from(prev) + 1);
+        self.points.get(start..=usize::from(end)).unwrap_or_default()
     }
 }
 
@@ -138,7 +133,7 @@ impl Reader<'_> {
     }
 
     fn i16(&mut self) -> Result<i16, GlyfError> {
-        Ok(self.u16()? as i16)
+        Ok(i16::from_be_bytes([self.byte()?, self.byte()?]))
     }
 
     fn skip(&mut self, n: usize) -> Result<(), GlyfError> {
@@ -163,7 +158,7 @@ impl<'d> Entry<'d> {
             x_max: r.i16()?,
             y_max: r.i16()?,
         };
-        Ok(Entry { header, data: &data[Header::SIZE..] })
+        Ok(Entry { header, data: data.get(r.pos..).ok_or(GlyfError::EndOfStream)? })
     }
 
     pub fn is_composite(&self) -> bool {
@@ -172,10 +167,8 @@ impl<'d> Entry<'d> {
 
     /// The bytes the entry takes, header included (`size`).
     pub fn size(&self) -> Result<usize, GlyfError> {
-        if self.is_composite() {
-            return Err(GlyfError::CompositeNotSupported);
-        }
-        let num_contours = self.header.number_of_contours as usize;
+        let num_contours = usize::try_from(self.header.number_of_contours)
+            .map_err(|_| GlyfError::CompositeNotSupported)?;
         if num_contours == 0 && self.data.len() < 2 {
             return Ok(Header::SIZE);
         }
@@ -224,11 +217,9 @@ impl<'d> Entry<'d> {
     }
 
     fn decode_outline<'a>(&self) -> Result<Outline<'a>, GlyfError> using alloc: Alloc<'a> {
-        if self.is_composite() {
-            return Err(GlyfError::CompositeNotSupported);
-        }
+        let num_contours = usize::try_from(self.header.number_of_contours)
+            .map_err(|_| GlyfError::CompositeNotSupported)?;
         let oom = |_| GlyfError::OutOfMemory;
-        let num_contours = self.header.number_of_contours as usize;
         fn release(#[blaze::consumes] (data, alloc): (OutlineData, Alloc<'_>)) {
             data.points.drop_with(alloc);
             data.contours.drop_with(alloc);
@@ -257,7 +248,7 @@ impl<'d> Entry<'d> {
             prev = i64::from(index);
             contours.try_push(index).map_err(|_| GlyfError::OutOfMemory)?;
         }
-        let point_count = usize::from(contours[num_contours - 1]) + 1;
+        let point_count = usize::from(*contours.last().ok_or(GlyfError::EndOfStream)?) + 1;
         if r.u16()? > 0 {
             return Err(GlyfError::InstructionsNotSupported);
         }

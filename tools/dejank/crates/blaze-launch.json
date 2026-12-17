@@ -115,6 +115,26 @@
         "crates/blaze-launch/src/wire/hot_patch.rs",
         "crates/blaze-launch/src/wire/tier_up.rs"
       ]
+    },
+    {
+      "lane": "H320",
+      "severity": "P1",
+      "summary": "Guard launch layouts, frame sizes, patch widths and observation buffers.",
+      "mechanism": "Check page, body, slot, epoch and grant bounds, validate environment names at compile time, bound image table reservations and check zigzag encoding, fault and completion frames, observations and shadow-stack access.",
+      "files": [
+        "crates/blaze-launch/src/area.rs",
+        "crates/blaze-launch/src/frame.rs",
+        "crates/blaze-launch/src/grants.rs",
+        "crates/blaze-launch/src/image.rs",
+        "crates/blaze-launch/src/launch.rs",
+        "crates/blaze-launch/src/lib.rs",
+        "crates/blaze-launch/src/observe.rs",
+        "crates/blaze-launch/src/place.rs",
+        "crates/blaze-launch/src/record.rs",
+        "crates/blaze-launch/src/telemetry.rs",
+        "crates/blaze-launch/src/wire/fault.rs",
+        "crates/blaze-launch/src/wire/run.rs"
+      ]
     }
   ],
   "open": [],
@@ -130,6 +150,7 @@
     "Miri-grade unsafe audit upgraded crate root to #![forbid(unsafe_code)] and verified all 4 macro FFI sites in wire/run.rs with explicit // SAFETY: invariants (#3987).",
     "H218 statically checked wire and image bounds, slot publication order and page accounting. Added an undeclared-slot regression test. No build or test execution.",
     "H264 static review against origin/main found no signature mismatches with blaze-own, blaze-cbor, blaze-leb128, blaze-hex, blaze-blake3 or blaze-sim. Replaced one div_ceil, five next_multiple_of, three is_none_or and two is_multiple_of calls. No requested Stage-0 constructs remain. No builds or tests ran.",
-    "H289 static audit. Verified deterministic CBOR with BE u32 length up to 16 MiB, patch 3, run 7, tier-up 4, hot-patch reply 1 and BT\\x01 tags 0/1/2 with BE u16 payload up to 4096. Checked launch-rt heat (16384 LE u32 pairs) against CLI BPG1 in BPG3 (12-byte header, 104-byte contexts), bztelem1 v2 (64-byte events, alignment 8), blazeimg v1 and record layout 1 tags 0..14 distinct from tier bzcode10 (104-byte header, 19 sections aligned to 8). BZBA01\\0\\0 v1 uses 80-byte header, 112-byte rows, 8-byte alignment, native kinds 0..2, eager bit 0, 64 natives, 512 MiB image and 256 MiB native budget. Entry flags use bits 3..5. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran."
+    "H289 static audit. Verified deterministic CBOR with BE u32 length up to 16 MiB, patch 3, run 7, tier-up 4, hot-patch reply 1 and BT\\x01 tags 0/1/2 with BE u16 payload up to 4096. Checked launch-rt heat (16384 LE u32 pairs) against CLI BPG1 in BPG3 (12-byte header, 104-byte contexts), bztelem1 v2 (64-byte events, alignment 8), blazeimg v1 and record layout 1 tags 0..14 distinct from tier bzcode10 (104-byte header, 19 sections aligned to 8). BZBA01\\0\\0 v1 uses 80-byte header, 112-byte rows, 8-byte alignment, native kinds 0..2, eager bit 0, 64 natives, 512 MiB image and 256 MiB native budget. Entry flags use bits 3..5. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
+    "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran."
   ]
 }

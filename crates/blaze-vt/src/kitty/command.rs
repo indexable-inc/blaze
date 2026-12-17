@@ -66,14 +66,20 @@ impl Kv {
         Kv { values: [0; 256], present: [0; 4] }
     }
 
-    fn put(&mut self, key: u8, value: u32) {
-        self.values[usize::from(key)] = value;
-        self.present[usize::from(key >> 6)] |= 1 << (key & 63);
+    fn put(&mut self, key: u8, value: u32) -> Result<(), CommandError> {
+        let slot = self.values.get_mut(usize::from(key)).ok_or(CommandError::Overflow)?;
+        let word = self.present.get_mut(usize::from(key >> 6)).ok_or(CommandError::Overflow)?;
+        *slot = value;
+        *word |= 1 << (key & 63);
+        Ok(())
     }
 
     fn get(&self, key: u8) -> Option<u32> {
-        let set = self.present[usize::from(key >> 6)] & (1 << (key & 63)) != 0;
-        set.then(|| self.values[usize::from(key)])
+        let word = *self.present.get(usize::from(key >> 6))?;
+        if word & (1 << (key & 63)) == 0 {
+            return None;
+        }
+        self.values.get(usize::from(key)).copied()
     }
 }
 
@@ -114,7 +120,7 @@ impl<'a> Parser<'a> {
                         self.state = State::ControlValueIgnore;
                         self.temp_len = 0;
                     } else {
-                        self.current = self.temp[0];
+                        self.current = *self.temp.first().ok_or(CommandError::Overflow)?;
                         self.temp_len = 0;
                         self.state = State::ControlValue;
                     }
@@ -173,31 +179,29 @@ impl<'a> Parser<'a> {
     }
 
     fn accumulate(&mut self, c: u8, overflow: State) {
-        if self.temp_len >= KV_TEMP {
+        let Some(slot) = self.temp.get_mut(self.temp_len) else {
             self.state = overflow;
             self.temp_len = 0;
             return;
-        }
-        self.temp[self.temp_len] = c;
+        };
+        *slot = c;
         self.temp_len += 1;
     }
 
     fn finish_value(&mut self, next: State) -> Result<(), CommandError> {
         self.state = next;
-        let text = &self.temp[..self.temp_len];
+        let text = self.temp.get(..self.temp_len).ok_or(CommandError::Overflow)?;
         self.temp_len = 0;
         if let [c] = *text {
             if !c.is_ascii_digit() {
-                self.kv.put(self.current, u32::from(c));
-                return Ok(());
+                return self.kv.put(self.current, u32::from(c));
             }
         }
         let value = match self.current {
-            b'z' | b'H' | b'V' => parse_i32(text)? as u32,
+            b'z' | b'H' | b'V' => u32::from_le_bytes(parse_i32(text)?.to_le_bytes()),
             _ => parse_u32(text)?,
         };
-        self.kv.put(self.current, value);
-        Ok(())
+        self.kv.put(self.current, value)
     }
 
     /// The command (`Parser.complete`): the keys checked, the payload base64-decoded.
@@ -558,15 +562,15 @@ impl Display {
             };
         }
         if let Some(v) = kv.get(b'z') {
-            r.z = v as i32;
+            r.z = i32::from_le_bytes(v.to_le_bytes());
         }
         set(b'P', &mut r.parent_id);
         set(b'Q', &mut r.parent_placement_id);
         if let Some(v) = kv.get(b'H') {
-            r.horizontal_offset = v as i32;
+            r.horizontal_offset = i32::from_le_bytes(v.to_le_bytes());
         }
         if let Some(v) = kv.get(b'V') {
-            r.vertical_offset = v as i32;
+            r.vertical_offset = i32::from_le_bytes(v.to_le_bytes());
         }
         Ok(r)
     }
@@ -772,7 +776,8 @@ impl Delete {
             b'f' | b'F' => Delete::AnimationFrames(free),
             b'p' | b'P' => Delete::IntersectCell { free, x: get(b'x'), y: get(b'y') },
             b'q' | b'Q' => {
-                Delete::IntersectCellZ { free, x: get(b'x'), y: get(b'y'), z: get(b'z') as i32 }
+                let z = i32::from_le_bytes(get(b'z').to_le_bytes());
+                Delete::IntersectCellZ { free, x: get(b'x'), y: get(b'y'), z }
             }
             b'r' | b'R' => {
                 let x = kv.get(b'x').ok_or(CommandError::InvalidFormat)?;
@@ -784,7 +789,7 @@ impl Delete {
             }
             b'x' | b'X' => Delete::Column { free, x: get(b'x') },
             b'y' | b'Y' => Delete::Row { free, y: get(b'y') },
-            b'z' | b'Z' => Delete::Z { free, z: get(b'z') as i32 },
+            b'z' | b'Z' => Delete::Z { free, z: i32::from_le_bytes(get(b'z').to_le_bytes()) },
             _ => return Err(CommandError::InvalidFormat),
         })
     }

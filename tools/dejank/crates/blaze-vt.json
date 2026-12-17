@@ -101,6 +101,46 @@
       "files": [
         "crates/blaze-vt/src/kitty/unicode.rs"
       ]
+    },
+    {
+      "lane": "H320",
+      "severity": "P1",
+      "summary": "Check terminal input, screen and snapshot bounds and remove lossy integer casts.",
+      "mechanism": "Use checked slices and iterators for parser, DCS/tmux, OSC, SGR, Kitty graphics and glyphs, screen reflow, snapshot replay, input encoding and replies. Check or clamp numeric conversions, extract packed fields explicitly and enumerate OSC color variants.",
+      "files": [
+        "crates/blaze-vt/src/color.rs",
+        "crates/blaze-vt/src/dcs.rs",
+        "crates/blaze-vt/src/dcs/tmux.rs",
+        "crates/blaze-vt/src/input/function_keys.rs",
+        "crates/blaze-vt/src/input/key.rs",
+        "crates/blaze-vt/src/input/mod.rs",
+        "crates/blaze-vt/src/input/mouse.rs",
+        "crates/blaze-vt/src/input/paste.rs",
+        "crates/blaze-vt/src/kitty/apc.rs",
+        "crates/blaze-vt/src/kitty/command.rs",
+        "crates/blaze-vt/src/kitty/glyph/glyf.rs",
+        "crates/blaze-vt/src/kitty/glyph/request.rs",
+        "crates/blaze-vt/src/kitty/glyph/response.rs",
+        "crates/blaze-vt/src/kitty/image.rs",
+        "crates/blaze-vt/src/kitty/mod.rs",
+        "crates/blaze-vt/src/kitty/num.rs",
+        "crates/blaze-vt/src/kitty/storage.rs",
+        "crates/blaze-vt/src/kitty/unicode.rs",
+        "crates/blaze-vt/src/osc.rs",
+        "crates/blaze-vt/src/page.rs",
+        "crates/blaze-vt/src/parser.rs",
+        "crates/blaze-vt/src/reply.rs",
+        "crates/blaze-vt/src/screen.rs",
+        "crates/blaze-vt/src/sgr.rs",
+        "crates/blaze-vt/src/snapshot.rs",
+        "crates/blaze-vt/src/terminal/dispatch.rs",
+        "crates/blaze-vt/src/terminal/kitty.rs",
+        "crates/blaze-vt/src/terminal/mod.rs",
+        "crates/blaze-vt/src/terminal/modes.rs",
+        "crates/blaze-vt/src/terminal/ops.rs",
+        "crates/blaze-vt/src/terminal/osc.rs",
+        "crates/blaze-vt/src/terminal/print.rs"
+      ]
     }
   ],
   "open": [],
@@ -116,6 +156,7 @@
     "H218 static review found no shared atomics or OS-level PTY, descriptor, process or signal handling in this sans-IO crate. Kitty returns host IO requests as data.",
     "H218 bounds active pages at 64 MiB, page storage at 128 MiB, grapheme and hyperlink payloads at 16 MiB each, and snapshot streams at 64 MiB per screen. Public signatures and crate attributes are unchanged. Verification was static only.",
     "H264 reviewed all 60 Rust files against origin/main. No signature mismatches found in blaze-own, blaze-unicode, blaze-deflate, blaze-base64, blaze-hash, blaze-hex or blaze-sim, including test-only APIs. Static verification only. No public API changes.",
-    "H289 static audit. Checked primary and alternate snapshot streams, 64 MiB per stream, 4-bit row metadata, padding, modes and truncation. No shared launcher frame. Current mblaze supports repeat_n. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran."
+    "H289 static audit. Checked primary and alternate snapshot streams, 64 MiB per stream, 4-bit row metadata, padding, modes and truncation. No shared launcher frame. Current mblaze supports repeat_n. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
+    "H320 reviewed all 42 production Rust files. Allocation caps, deterministic ordering, no_std, forbid(unsafe_code) and public signatures are preserved. No explicit panic sites, unchecked input indexing, partial_cmp unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No builds or tests ran."
   ]
 }

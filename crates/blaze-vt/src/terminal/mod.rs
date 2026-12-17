@@ -34,11 +34,28 @@ pub use kitty::{KittyCells, KittyScreen};
 pub use modes::{Mode, ModeState, MouseEvents, MouseFormat};
 pub(crate) use print::cp_width;
 
+fn clamp_u16(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
 /// Bytes of an [`Effects`] list's buffer ([`Effects::bytes`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Span {
     pub start: u32,
     pub len: u32,
+}
+
+impl Span {
+    fn checked(start: usize, len: usize, cap: usize) -> Option<Self> {
+        if start.checked_add(len)? > cap {
+            return None;
+        }
+        let (Ok(start), Ok(len)) = (u32::try_from(start), u32::try_from(len)) else {
+            return None;
+        };
+        start.checked_add(len)?;
+        Some(Self { start, len })
+    }
 }
 
 /// What the host is asked to do. Text is a [`Span`] of the [`Effects`] the effect came in.
@@ -117,20 +134,20 @@ impl<'a> Effects<'a> {
 
     /// The bytes a span of one of these effects names.
     pub fn bytes(&self, span: Span) -> &[u8] {
-        let start = span.start as usize;
-        self.bytes.get(start..).and_then(|tail| tail.get(..span.len as usize)).unwrap_or_default()
+        let (Ok(start), Ok(len)) = (usize::try_from(span.start), usize::try_from(span.len)) else {
+            return &[];
+        };
+        self.bytes.get(start..).and_then(|tail| tail.get(..len)).unwrap_or_default()
     }
 
     /// Copies `bytes` into the buffer, if they fit under `cap`.
     fn stash(&mut self, bytes: &[u8], cap: usize) -> Option<Span> {
-        let start = self.bytes.len();
-        if start.checked_add(bytes.len())? > cap.min(u32::MAX as usize)
-            || self.bytes.try_reserve(bytes.len()).is_err()
-        {
+        let span = Span::checked(self.bytes.len(), bytes.len(), cap)?;
+        if self.bytes.try_reserve(bytes.len()).is_err() {
             return None;
         }
         self.bytes.extend_from_slice(bytes);
-        Some(Span { start: start as u32, len: bytes.len() as u32 })
+        Some(span)
     }
 
     /// Queues `e`, if the list is under `cap`.
@@ -584,7 +601,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     /// Replay starts with fresh parser, screens and counters, but keeps the live host's
     /// configuration. The constructor dimensions can be stale after a resize.
     pub(crate) fn draft_for_restore(&self) -> Result<Self, AllocFailure> {
-        let opts = Opts { cols: self.cols as u16, rows: self.rows as u16, ..self.opts };
+        let opts = Opts { cols: clamp_u16(self.cols), rows: clamp_u16(self.rows), ..self.opts };
         let mut draft = Self::new_planted(opts, self.alloc, self.plant)?;
         // A snapshot can omit the alternate. If the host resized it independently,
         // its pages cannot be reused to retain lost pin handles at commit.
@@ -725,13 +742,14 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         while !text.is_char_boundary(n) {
             n -= 1;
         }
+        let Some(title) = title.get(..n) else { return self.unsupported() };
         let additional = n.saturating_sub(self.title.len());
         if let Err(f) = self.title.try_reserve(additional) {
             self.primary.note(crate::screen::Refused::Alloc(f));
             return;
         }
         self.title.clear();
-        self.title.extend_from_slice(&title[..n]);
+        self.title.extend_from_slice(title);
         self.effect(Effect::TitleChanged);
     }
 
@@ -1048,7 +1066,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             }
             let y = self.scr().cursor.y;
             // ghostty passes the 0-based row as the 1-based one (graphics_exec.zig `display`).
-            self.set_cursor_pos(y, c.col_1based as usize);
+            self.set_cursor_pos(y, usize::try_from(c.col_1based).unwrap_or(usize::MAX));
         }
         if waits_on_host {
             self.effect(Effect::KittyIo);

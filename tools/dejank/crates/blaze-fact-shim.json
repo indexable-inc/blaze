@@ -43,6 +43,15 @@
       "files": [
         "crates/blaze-fact-shim/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H320",
+      "severity": "P1",
+      "summary": "Check receipt lengths and remove narrowing casts from probe limits and Unix flags.",
+      "mechanism": "Use checked u32 lengths for v1 receipts and retain wide framing for larger replies. Keep the 4 MiB read limit in usize and preserve Unix flag bits with native-endian conversion.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -57,6 +66,7 @@
     "Zero open P0/P1 issues remain after Wave-2 and cross-crate seam audit (#3966).",
     "H218 static review covered all three source files. Files are RAII-owned, the shim starts no child processes, and there are no shared-memory atomics or listed stage-0 constructs in production.",
     "H264 static audit. Reviewed all three source files against origin/main, including fact pins, probe RPCs, allocator guards, digest formatting and platform-specific FIFO and wait APIs. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran.",
-    "H289 static audit. Checked BLAZE_FACT_SHIM_RUN, pins, receipt digest, rpc/ready v1, 16-byte token, LE u64 timeout, req.fifo, BLZP_REQ1 (8 MiB) and BLZP_RES1 (2 MiB), LE u32 lengths and 32-byte key and digest against blaze-build-script and blaze-proc-macro native_facts. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran."
+    "H289 static audit. Checked BLAZE_FACT_SHIM_RUN, pins, receipt digest, rpc/ready v1, 16-byte token, LE u64 timeout, req.fifo, BLZP_REQ1 (8 MiB) and BLZP_RES1 (2 MiB), LE u32 lengths and 32-byte key and digest against blaze-build-script and blaze-proc-macro native_facts. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
+    "H320 static audit of all six safe-by-default rules. Reviewed all three production files. RPC environment reservations are limited to 256 entries and cfg output uses ordered collections. No builds or tests ran."
   ]
 }

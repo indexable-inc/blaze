@@ -68,6 +68,17 @@
       "files": [
         "crates/blaze-launcher/src/unix.rs"
       ]
+    },
+    {
+      "lane": "H320",
+      "severity": "P1",
+      "summary": "Bound bootstrap reads and reservations and handle invalid launcher inputs.",
+      "mechanism": "Bound stream and path splits, check page offsets and timeout conversions, emit decimal digits by iteration and cap initial manifest capacity at 512 KiB. Route invalid C strings through launcher errors, read viewer arguments with args_os and preserve Darwin device ID bits.",
+      "files": [
+        "crates/blaze-launcher/src/bootstrap_stream.rs",
+        "crates/blaze-launcher/src/comptime.rs",
+        "crates/blaze-launcher/src/unix.rs"
+      ]
     }
   ],
   "open": [],
@@ -83,6 +94,7 @@
     "Miri-grade line-by-line unsafe audit verified all 32 launcher sites (2 eliminated, 1 split for null-environ safety, 0 remaining findings) with explicit // SAFETY: invariants (#3987).",
     "H218 statically reviewed descriptor ownership and close-on-exec, process handling and sandbox setup. The relaxed nonce counter publishes no payload. No build or test execution.",
     "H264 static audit. Reviewed all five source files against origin/main, including bootstrap decoding, Unix launch and bundle APIs, hosted execution, comptime transport, telemetry and inline tests. No workspace signature mismatches or listed Stage-0 constructs remain. No builds or tests ran.",
-    "H289 static audit. Checked export BZBUNDL1 (32 bytes, LE u64 offset and length, 8-byte BLAKE3 prefix), BZBUNDL1-LAUNCHER-CAPABILITY-V03 byte 31 patched to !, BZEX01 and BZWC01 v1 (56-byte header). CLI mode=run and mode=jit-exec v2 agree on BZSTUB_SLOT_0001, UNPATCHED_CFG_01 to PATCHED_STUB_001, 16 KiB slot, LE u32 length at 32 and payload at 36. Verified fd 3, image and digest environment, four LE u32 test coordinates and completion socket. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran."
+    "H289 static audit. Checked export BZBUNDL1 (32 bytes, LE u64 offset and length, 8-byte BLAKE3 prefix), BZBUNDL1-LAUNCHER-CAPABILITY-V03 byte 31 patched to !, BZEX01 and BZWC01 v1 (56-byte header). CLI mode=run and mode=jit-exec v2 agree on BZSTUB_SLOT_0001, UNPATCHED_CFG_01 to PATCHED_STUB_001, 16 KiB slot, LE u32 length at 32 and payload at 36. Verified fd 3, image and digest environment, four LE u32 test coordinates and completion socket. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
+    "H320 static audit of all six safe-by-default rules. Reviewed all five production files, including the unchanged bootstrap and main entry points. No builds or tests ran."
   ]
 }

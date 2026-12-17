@@ -28,48 +28,92 @@ const HEAD: usize = 8 + 32 + 4 + 4;
 const NOTE_LEN_AT: usize = 8 + 32;
 const COUNT_AT: usize = 8 + 32 + 4;
 
-fn len32(len: usize) -> [u8; 4] {
-    u32::try_from(len).expect("read-list length exceeds the u32 wire format").to_le_bytes()
-}
-
 /// Appends to `out` the read-list of `base` whose reads are named `reads`, in that order.
-/// Panics if a note length, name length or read count exceeds the u32 wire format.
+/// If a length or count exceeds u32 or allocation fails, the appended bytes are
+/// shorter than a header, so [`ListRef::open`] refuses them with [`ListError::Short`].
 pub fn write_list<A: Allocator, R: AsRef<[u8]>>(
     out: &mut OwnVec<u8, A>,
     base: &ContentId,
     note: &[u8],
     reads: impl IntoIterator<Item = R>,
 ) {
-    write_list_with(out, base, |out| out.extend_from_slice(note), reads);
+    append_list(out, base, |out| {
+        u32::try_from(note.len()).is_ok() && out.try_extend_from_slice(note).is_ok()
+    }, reads);
 }
 
 /// As [`write_list`], for a note that is not bytes yet: `note` appends it to `out` (and does
 /// nothing else to `out`), so it is encoded once, in place.
-/// Panics on the same limits as [`write_list`] or if the note truncates the header.
+/// The same failure convention as [`write_list`] applies if the note truncates the header.
 pub fn write_list_with<A: Allocator, R: AsRef<[u8]>>(
     out: &mut OwnVec<u8, A>,
     base: &ContentId,
     note: impl FnOnce(&mut OwnVec<u8, A>),
     reads: impl IntoIterator<Item = R>,
 ) {
+    append_list(out, base, |out| {
+        note(out);
+        true
+    }, reads);
+}
+
+fn append_list<A: Allocator, R: AsRef<[u8]>>(
+    out: &mut OwnVec<u8, A>,
+    base: &ContentId,
+    note: impl FnOnce(&mut OwnVec<u8, A>) -> bool,
+    reads: impl IntoIterator<Item = R>,
+) {
     let start = out.len();
-    // alloc: the caller's buffer, which it reuses or keeps as the list
-    out.reserve(HEAD);
-    out.extend_from_slice(&LAYOUT.to_le_bytes());
-    out.extend_from_slice(&base.0);
-    out.extend_from_slice(&[0; 8]);
-    note(out);
-    let note_len = out.len().checked_sub(start + HEAD).expect("note truncated read-list header");
-    out[start + NOTE_LEN_AT..start + COUNT_AT].copy_from_slice(&len32(note_len));
+    // Publish the layout word only after the last name fits. Leave a short
+    // suffix on failure so a previous complete list cannot stand for this one.
+    if out.try_extend_from_slice(&[0; HEAD]).is_err() {
+        return;
+    }
+    let body = out.len();
+    let short = start + 1; // the placeholder already occupies HEAD bytes
+    if !note(out) {
+        out.truncate(short);
+        return;
+    }
+    let Some(len) = out.len().checked_sub(body) else {
+        out.truncate(short);
+        return;
+    };
+    let Ok(note_len) = u32::try_from(len) else {
+        out.truncate(short);
+        return;
+    };
     let mut count = 0_u32;
     for read in reads {
-        count = count.checked_add(1).expect("read count exceeds the u32 wire format");
         let read = read.as_ref();
-        // alloc: as above
-        out.extend_from_slice(&len32(read.len()));
-        out.extend_from_slice(read);
+        let (Some(next), Ok(len)) = (count.checked_add(1), u32::try_from(read.len())) else {
+            out.truncate(short);
+            return;
+        };
+        if out.try_extend_from_slice(&len.to_le_bytes()).is_err()
+            || out.try_extend_from_slice(read).is_err()
+        {
+            out.truncate(short);
+            return;
+        }
+        count = next;
     }
-    out[start + COUNT_AT..start + HEAD].copy_from_slice(&count.to_le_bytes());
+    let mut bytes = empty_list(base);
+    let Some(length) = bytes.get_mut(NOTE_LEN_AT..COUNT_AT) else {
+        out.truncate(short);
+        return;
+    };
+    length.copy_from_slice(&note_len.to_le_bytes());
+    let Some(read_count) = bytes.get_mut(COUNT_AT..) else {
+        out.truncate(short);
+        return;
+    };
+    read_count.copy_from_slice(&count.to_le_bytes());
+    if let Some(header) = out.as_mut_slice().get_mut(start..body) {
+        header.copy_from_slice(&bytes);
+    } else {
+        out.truncate(short);
+    }
 }
 
 /// The read-list of `base` with no note and no reads, as [`write_list`] writes it. Its bytes

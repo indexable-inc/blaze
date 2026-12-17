@@ -89,16 +89,19 @@ impl Wire {
     /// Append `n` in decimal.
     pub fn put_decimal(&mut self, mut n: u64) {
         let mut digits = [0u8; 20];
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
+        let mut start = digits.len();
+        for (at, digit) in digits.iter_mut().enumerate().rev() {
+            let [units, ..] = (n % 10).to_le_bytes();
+            *digit = b'0' + units;
+            start = at;
             n /= 10;
             if n == 0 {
                 break;
             }
         }
-        self.put(&digits[at..]);
+        if let Some(encoded) = digits.get(start..) {
+            self.put(encoded);
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8] {

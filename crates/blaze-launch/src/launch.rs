@@ -292,7 +292,8 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
 
     /// How many slots are declared.
     pub fn declared(&self) -> u32 {
-        self.slots.len() as u32
+        // Only declare grows this table, bounded by config.slots.
+        u32::try_from(self.slots.len()).unwrap_or(u32::MAX)
     }
 
     /// The staged edit, when there is one.
@@ -313,7 +314,9 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// What `slot`'s word names once every write the core handed out is done.
     pub fn target(&self, slot: Slot) -> Result<Target, Error> {
         match self.slots.get(slot.0 as usize) {
-            Some(Some(body)) => Ok(Target::Body(self.bodies[*body as usize].range)),
+            Some(Some(body)) => self.bodies.get(*body as usize)
+                .map(|placed| Target::Body(placed.range))
+                .ok_or(Error::Config { what: "slot points outside body table", value: u64::from(*body) }),
             Some(None) => Ok(Target::Stub),
             None => Err(Error::NoSlot { slot, declared: self.declared() }),
         }
@@ -332,7 +335,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         let found = [Some(nearest), nearest.checked_sub(1)]
             .into_iter()
             .flatten()
-            .map(|it| &self.bodies[it])
+            .filter_map(|it| self.bodies.get(it))
             .find(|it| it.range.holds(frame))?;
         match found.life {
             Life::Bound | Life::Retired => Some(Placed {
@@ -354,6 +357,9 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         let end = declared.checked_add(count)
             .filter(|&all| all <= self.config.slots)
             .ok_or(Error::Slots { asked: count, declared, most: self.config.slots })?;
+        self.slots.try_reserve(count as usize).map_err(|_| Error::Config {
+            what: "cannot reserve declared slots", value: u64::from(count),
+        })?;
         for slot in declared..end {
             self.slots.push(None);
             out.push(Write::Slot { slot: Slot(slot), to: Target::Stub });
@@ -394,9 +400,8 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         };
         for bind in edit.binds {
             let slot = bind.slot;
-            if slot.0 >= self.declared() {
-                return Err(Error::NoSlot { slot, declared: self.declared() });
-            }
+            // Check the slot and its old target before emitting any writes.
+            self.target(slot)?;
             if bind.len == 0 {
                 return Err(Error::Code { txn, slot, what: "the code has no length", value: 0 });
             }
@@ -423,8 +428,12 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             }
         }
         self.scratch.sort_unstable();
-        if let Some(pair) = self.scratch.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(Error::Twice { txn, slot: Slot(pair[0]) });
+        for pair in self.scratch.windows(2) {
+            if let [a, b] = pair {
+                if a == b {
+                    return Err(Error::Twice { txn, slot: Slot(*a) });
+                }
+            }
         }
         let gate_len = if edit.together && count > 1 {
             let len = u64::from(count)
@@ -440,14 +449,18 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             None
         };
 
-        let total = (self.bodies.len() as u64).saturating_add(u64::from(count));
-        if total > u64::from(u32::MAX) {
-            return Err(Error::Config { what: "the body count exceeds 32 bits", value: total });
-        }
+        let first = u32::try_from(self.bodies.len()).map_err(|_| Error::Config {
+            what: "the body count exceeds 32 bits", value: self.bodies.len() as u64,
+        })?;
+        first.checked_add(count).ok_or(Error::Config {
+            what: "the body count exceeds 32 bits", value: u64::from(first) + u64::from(count),
+        })?;
+        self.bodies.try_reserve(edit.binds.len()).map_err(|_| Error::Config {
+            what: "cannot reserve staged bodies", value: u64::from(count),
+        })?;
         self.area.reserve_counts(end)?;
         // Nothing below refuses: every range was planned above from the same end.
-        let first = self.bodies.len() as u32;
-        for (index, bind) in edit.binds.iter().enumerate() {
+        for (index, bind) in (0..count).zip(edit.binds) {
             let range = self.area.append(bind.len, bind.align)?;
             self.bodies.push(Body {
                 range,
@@ -457,18 +470,18 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
                 code: bind.code,
                 life: Life::Staged,
             });
-            out.push(Write::Place { bind: index as u32, range });
+            out.push(Write::Place { bind: index, range });
         }
         let gate = match gate_len {
             Some(len) => {
                 let gate = self.area.append(len, self.config.gate_align)?;
                 out.push(Write::Gate { range: gate, entries: count });
-                for (index, bind) in edit.binds.iter().enumerate() {
+                for (entry, body) in (0..count).zip(self.bodies.iter().skip(first as usize)) {
                     out.push(Write::GateEntry {
                         gate,
-                        entry: index as u32,
-                        old: self.target(bind.slot)?,
-                        new: self.bodies[first as usize + index].range,
+                        entry,
+                        old: self.target(body.slot)?,
+                        new: body.range,
                     });
                 }
                 Some(gate)
@@ -500,24 +513,27 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// through a gate runs the new), every word to its new body. The epoch comes last, so a
     /// thread that loads it loaded it after every unlinking store.
     pub fn commit<O: Items<Write>>(&mut self, txn: Txn, out: &mut O) -> Result<Committed, Error> {
+        let epoch = self.epoch.checked_add(1).ok_or(Error::Config {
+            what: "no more publication epochs", value: self.epoch,
+        })?;
         let staged = self.take_staged(txn)?;
-        let epoch = self.epoch + 1;
-        self.epoch = epoch;
         let first = staged.first as usize;
-        let last = first + staged.count as usize;
-
+        let declared = self.declared();
+        let bodies = self.bodies.get_mut(first..).ok_or(Error::Config {
+            what: "missing staged bodies", value: u64::from(staged.first),
+        })?;
         let epoch_first = self.plant.has(LaunchPlant::EpochFirst);
         if epoch_first {
             out.push(Write::Epoch { epoch });
         }
         if let Some(gate) = staged.gate.filter(|_| !self.plant.has(LaunchPlant::NoGate)) {
-            for (entry, body) in self.bodies[first..last].iter().enumerate() {
-                let to = Target::Gate { gate, entry: entry as u32 };
+            for (entry, body) in (0..staged.count).zip(bodies.iter()) {
+                let to = Target::Gate { gate, entry };
                 out.push(Write::Slot { slot: body.slot, to });
             }
             out.push(Write::Commit { gate });
         }
-        for body in &self.bodies[first..last] {
+        for body in bodies.iter() {
             out.push(Write::Slot { slot: body.slot, to: Target::Body(body.range) });
         }
         if !epoch_first {
@@ -530,16 +546,28 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             gate: staged.gate,
             waiting: Vec::new_in(self.alloc),
         };
-        for new in first..last {
-            let slot = self.bodies[new].slot.0 as usize;
-            if let Some(old) = self.slots[slot].replace(new as u32) {
-                self.bodies[old as usize].life = Life::Retired;
+        // The staged suffix ends at the checked body count. An old body always
+        // precedes that suffix, so it is safe to retire the batch in a second pass.
+        let mut unlinked = u32::from(batch.gate.is_some());
+        for (new, body) in (staged.first..u32::MAX).zip(bodies.iter_mut()) {
+            let slot = self.slots.get_mut(body.slot.0 as usize)
+                .ok_or(Error::NoSlot { slot: body.slot, declared })?;
+            if let Some(old) = slot.replace(new) {
                 batch.bodies.push(old);
+                // Every replacement needs both an old and a new body, so even
+                // with the gate the count fits the u32 body table limit.
+                unlinked += 1;
             }
-            self.bodies[new].entry_gate = staged.gate;
-            self.bodies[new].life = Life::Bound;
+            body.entry_gate = staged.gate;
+            body.life = Life::Bound;
         }
-        let unlinked = batch.bodies.len() as u32 + u32::from(batch.gate.is_some());
+        for &old in &batch.bodies {
+            let body = self.bodies.get_mut(old as usize).ok_or(Error::Config {
+                what: "missing retired body", value: u64::from(old),
+            })?;
+            body.life = Life::Retired;
+        }
+        self.epoch = epoch;
         if unlinked > 0 {
             batch.waiting.extend(self.threads.iter().map(|it| it.thread));
             self.batches.push(batch);
@@ -551,12 +579,14 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// them. The table is as it was before [`Launch::stage`].
     pub fn abort<O: Items<Write>>(&mut self, txn: Txn, out: &mut O) -> Result<(), Error> {
         let staged = self.take_staged(txn)?;
-        let first = staged.first as usize;
-        for index in first..first + staged.count as usize {
-            self.free_body(index, out);
+        let bodies = self.bodies.get_mut(staged.first as usize..).ok_or(Error::Config {
+            what: "missing staged bodies", value: u64::from(staged.first),
+        })?;
+        for body in bodies {
+            Self::free_body(&mut self.area, body, out);
         }
         if let Some(gate) = staged.gate {
-            self.free_range(gate, out);
+            Self::free_range(&mut self.area, gate, out);
         }
         Ok(())
     }
@@ -663,8 +693,11 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
             };
             let held = batch.gate.is_some_and(holds)
                 || batch.bodies.iter().any(|index| {
-                    let body = &bodies[*index as usize];
-                    holds(body.range) || body.entry_gate.is_some_and(holds)
+                    // A missing body cannot prove that this batch is clear.
+                    match bodies.get(*index as usize) {
+                        Some(body) => holds(body.range) || body.entry_gate.is_some_and(holds),
+                        None => true,
+                    }
                 });
             if !held {
                 batch.waiting.remove_swap(at);
@@ -678,34 +711,38 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// freed. The driver calls [`Launch::thread_began`] for every announced birth first.
     pub fn collect<O: Items<Write>>(&mut self, out: &mut O) -> usize {
         // Emit frees in unlink order and compact survivors in the same pass.
-        let mut kept = 0;
-        for at in 0..self.batches.len() {
-            if !self.batches[at].waiting.is_empty() && !self.plant.has(LaunchPlant::FreeEarly) {
-                self.batches.swap(kept, at);
-                kept += 1;
-                continue;
+        let before = self.batches.len();
+        let bodies = &mut self.bodies;
+        let area = &mut self.area;
+        let early = self.plant.has(LaunchPlant::FreeEarly);
+        self.batches.retain(|batch| {
+            if !early && !batch.waiting.is_empty() {
+                return true;
             }
-            for i in 0..self.batches[at].bodies.len() {
-                let body = self.batches[at].bodies[i];
-                self.free_body(body as usize, out);
+            // Keep the whole batch if a body cannot be accounted for. Never
+            // emit a partial set of frees that could be repeated later.
+            if batch.bodies.iter().any(|&index| index as usize >= bodies.len()) {
+                return true;
             }
-            if let Some(gate) = self.batches[at].gate {
-                self.free_range(gate, out);
+            for &index in &batch.bodies {
+                let Some(body) = bodies.get_mut(index as usize) else { return true };
+                Self::free_body(area, body, out);
             }
-        }
-        let freed = self.batches.len() - kept;
-        self.batches.truncate(kept);
-        freed
+            if let Some(gate) = batch.gate {
+                Self::free_range(area, gate, out);
+            }
+            false
+        });
+        before - self.batches.len()
     }
 
-    fn free_body<O: Items<Write>>(&mut self, index: usize, out: &mut O) {
-        self.bodies[index].life = Life::Freed;
-        let range = self.bodies[index].range;
-        self.free_range(range, out);
+    fn free_body<O: Items<Write>>(area: &mut Area<A>, body: &mut Body, out: &mut O) {
+        body.life = Life::Freed;
+        Self::free_range(area, body.range, out);
     }
 
-    fn free_range<O: Items<Write>>(&mut self, range: Range, out: &mut O) {
+    fn free_range<O: Items<Write>>(area: &mut Area<A>, range: Range, out: &mut O) {
         out.push(Write::Forget { range });
-        self.area.free(range, |pages| out.push(Write::Decommit { range: pages }));
+        area.free(range, |pages| out.push(Write::Decommit { range: pages }));
     }
 }

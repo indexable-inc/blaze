@@ -151,7 +151,7 @@ pub struct Around {
 
 impl Around {
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len).min(AROUND)]
+        self.bytes.get(..usize::from(self.len)).unwrap_or(&self.bytes)
     }
 
     fn check_range(&self, at: usize) -> Result<(), WireError> {
@@ -240,12 +240,12 @@ impl Callers {
 
     /// The return addresses taken, innermost first.
     pub fn rets(&self) -> &[u64] {
-        &self.ret[..usize::from(self.len).min(MOST_CALLERS)]
+        self.ret.get(..usize::from(self.len)).unwrap_or(&self.ret)
     }
 
     /// The spots sent: one per return address, up to [`NAMED_CALLERS`].
     pub fn spots(&self) -> &[Option<Spot>] {
-        &self.at[..usize::from(self.len).min(NAMED_CALLERS)]
+        self.at.get(..usize::from(self.len)).unwrap_or(&self.at)
     }
 }
 
@@ -318,18 +318,21 @@ fn read_callers(from: &mut Reader<'_>) -> Result<Option<Callers>, WireError> {
     let end = WalkEnd::of(from.text()?).ok_or(WireError::Variant { at: named })?;
     from.key("ret")?;
     let rets_at = from.at();
-    let len = from.array()?;
-    if len > MOST_CALLERS {
-        return Err(WireError::Range { at: rets_at, what: "a fault carries at most 32 return addresses" });
-    }
-    if spots != len.min(NAMED_CALLERS) {
+    let len = match u8::try_from(from.array()?) {
+        Ok(len) if usize::from(len) <= MOST_CALLERS => len,
+        Ok(_) | Err(_) => return Err(WireError::Range {
+            at: rets_at,
+            what: "a fault carries at most 32 return addresses",
+        }),
+    };
+    if spots != usize::from(len).min(NAMED_CALLERS) {
         return Err(WireError::Range { at: spots_at, what: "one spot per return address, up to 8" });
     }
     let mut ret = [0u64; MOST_CALLERS];
-    for word in ret.iter_mut().take(len) {
+    for word in ret.iter_mut().take(usize::from(len)) {
         *word = from.uint()?;
     }
-    Ok(Some(Callers { len: len as u8, ret, at, end }))
+    Ok(Some(Callers { len, ret, at, end }))
 }
 
 fn write_around<O: Bytes>(to: &mut Writer<'_, O>, around: Option<Around>) {
@@ -352,15 +355,14 @@ fn read_around(from: &mut Reader<'_>) -> Result<Option<Around>, WireError> {
     from.key("bytes")?;
     let at = from.at();
     let read = from.bytes()?;
-    if read.len() > AROUND {
-        return Err(WireError::Range { at, what: "the code around the pc is at most 32 bytes" });
-    }
+    let too_long = WireError::Range { at, what: "the code around the pc is at most 32 bytes" };
+    let len = u8::try_from(read.len()).map_err(|_| too_long)?;
     let mut bytes = [0u8; AROUND];
-    bytes[..read.len()].copy_from_slice(read);
+    bytes.get_mut(..read.len()).ok_or(too_long)?.copy_from_slice(read);
     from.key("start")?;
     let start_at = from.at();
     let start = from.uint()?;
-    let code = Around { start, len: read.len() as u8, bytes };
+    let code = Around { start, len, bytes };
     code.check_range(start_at)?;
     Ok(Some(code))
 }

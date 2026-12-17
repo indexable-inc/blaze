@@ -75,33 +75,28 @@ impl W<'_, '_> {
         self.bytes(&[b]);
     }
 
-    fn dec(&mut self, mut v: u64) {
-        let mut digits = [0u8; 20];
-        let mut i = digits.len();
-        loop {
-            i -= 1;
-            digits[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        self.bytes(&digits[i..]);
+    fn dec(&mut self, v: u64) {
+        self.bytes(decimal(v, &mut [0; 20]));
     }
 
     /// Upper-case hex of each byte.
     fn hex_upper(&mut self, b: u8) {
         self.bytes(&blaze_hex::byte_upper(b));
     }
+}
 
-    /// Lower-case hex, zero-padded to `width` digits.
-    fn hex_lower(&mut self, v: u32, width: usize) {
-        let mut buf = [0u8; 8];
-        for (i, slot) in buf[8 - width..].iter_mut().enumerate() {
-            *slot = blaze_hex::digit(((v >> (4 * (width - 1 - i))) & 0xF) as u8);
+/// A u64 needs at most 20 decimal digits, including the single digit for zero.
+pub(crate) fn decimal(mut v: u64, digits: &mut [u8; 20]) -> &[u8] {
+    let mut start = 0;
+    for (i, slot) in digits.iter_mut().enumerate().rev() {
+        *slot = b'0' + (v % 10).to_le_bytes()[0];
+        start = i;
+        v /= 10;
+        if v == 0 {
+            break;
         }
-        self.bytes(&buf[8 - width..]);
     }
+    digits.get(start..).unwrap_or_default()
 }
 
 // --- device attributes ---
@@ -413,18 +408,7 @@ fn xtgettcap_entry(w: &mut W<'_, '_>, name: &str, cap: &Cap) {
         Cap::Bool => {}
         Cap::Num(n) => {
             w.byte(b'=');
-            let mut digits = [0u8; 10];
-            let mut i = digits.len();
-            let mut v = n;
-            loop {
-                i -= 1;
-                digits[i] = b'0' + (v % 10) as u8;
-                v /= 10;
-                if v == 0 {
-                    break;
-                }
-            }
-            for &d in &digits[i..] {
+            for &d in decimal(u64::from(n), &mut [0; 20]) {
                 w.hex_upper(d);
             }
         }
@@ -486,7 +470,7 @@ pub fn size_report(out: Out<'_, '_>, style: SizeReport, s: Size) -> Result<(), A
     };
     emit(out, |w| {
         w.bytes(b"\x1b[");
-        for (i, &f) in fields[..n].iter().enumerate() {
+        for (i, &f) in fields.iter().take(n).enumerate() {
             if i > 0 {
                 w.byte(b';');
             }
@@ -579,15 +563,9 @@ pub fn osc_color(
 }
 
 fn rgb_spec(w: &mut W<'_, '_>, c: Rgb, format: RgbFormat) {
-    w.bytes(b"rgb:");
-    for (i, ch) in [c.r, c.g, c.b].into_iter().enumerate() {
-        if i > 0 {
-            w.byte(b'/');
-        }
-        match format {
-            RgbFormat::Bits16 => w.hex_lower(u32::from(ch) * 257, 4),
-            RgbFormat::Bits8 => w.hex_lower(u32::from(ch), 2),
-        }
+    match format {
+        RgbFormat::Bits16 => w.bytes(&crate::color::rgb16(c)),
+        RgbFormat::Bits8 => w.bytes(&crate::color::rgb8(c)),
     }
 }
 

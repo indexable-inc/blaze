@@ -106,7 +106,9 @@ impl RngProvider for SeededRng {
         let tail = chunks.into_remainder();
         if !tail.is_empty() {
             let word = self.rng.next_u64().to_le_bytes();
-            tail.copy_from_slice(&word[..tail.len()]);
+            for (dst, byte) in tail.iter_mut().zip(word) {
+                *dst = byte;
+            }
         }
         Ok(())
     }
@@ -283,15 +285,15 @@ impl<C, R, S: LogSink> ReplayEnv<'_, '_, C, R, S> {
                 };
                 match rec.event {
                     BoundaryEvent::NetRecv { conn_id, payload } => {
-                        if payload.len() > out.len() {
+                        let Some(target) = out.get_mut(..payload.len()) else {
                             **reader = saved;
                             return Err(ReplayError::PayloadLengthMismatch {
                                 seq: rec.seq,
                                 expected: out.len(),
                                 found: payload.len(),
                             });
-                        }
-                        out[..payload.len()].copy_from_slice(payload);
+                        };
+                        target.copy_from_slice(payload);
                         Ok((conn_id, payload.len()))
                     }
                     BoundaryEvent::ActorIngress { .. }
@@ -340,15 +342,15 @@ impl<C, R, S: LogSink> ReplayEnv<'_, '_, C, R, S> {
                 };
                 match rec.event {
                     BoundaryEvent::ActorIngress { dst, payload } => {
-                        if payload.len() > out.len() {
+                        let Some(target) = out.get_mut(..payload.len()) else {
                             **reader = saved;
                             return Err(ReplayError::PayloadLengthMismatch {
                                 seq: rec.seq,
                                 expected: out.len(),
                                 found: payload.len(),
                             });
-                        }
-                        out[..payload.len()].copy_from_slice(payload);
+                        };
+                        target.copy_from_slice(payload);
                         Ok((dst, payload.len()))
                     }
                     BoundaryEvent::NetRecv { .. }

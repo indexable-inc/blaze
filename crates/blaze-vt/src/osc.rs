@@ -153,10 +153,9 @@ fn kind(number: &[u8]) -> Option<Kind> {
 /// Parse one OSC payload: the bytes between `ESC ]` and the terminator, which the request's
 /// replies reuse.
 pub fn parse(payload: &[u8], terminator: Terminator) -> Option<Command<'_>> {
-    let semi = payload.iter().position(|&b| b == b';');
-    let number = &payload[..semi.unwrap_or(payload.len())];
+    let (number, data) = split_field(payload, b';');
     let kind = kind(number)?;
-    let Some(semi) = semi else {
+    let Some(data) = data else {
         // No `;`: only the colour operations run, on no data.
         return match kind {
             Kind::Color(op) => {
@@ -180,7 +179,6 @@ pub fn parse(payload: &[u8], terminator: Terminator) -> Option<Command<'_>> {
             | Kind::BlazeTermApi => None,
         };
     };
-    let data = &payload[semi + 1..];
     let bounded = !matches!(
         kind,
         Kind::Clipboard | Kind::TextSizing | Kind::Dnd | Kind::KittyClipboard | Kind::BlazeTermApi
@@ -216,27 +214,21 @@ pub fn parse(payload: &[u8], terminator: Terminator) -> Option<Command<'_>> {
         Kind::Context => ContextSignal::parse(data).map(Command::ContextSignal),
         Kind::TextSizing => TextSizing::parse(data).map(Command::KittyTextSizing),
         Kind::Dnd => {
-            let (metadata, payload) = split_payload(data);
+            let (metadata, payload) = split_field(data, b';');
             Some(Command::KittyDndProtocol(KittyDnd { metadata, payload, terminator }))
         }
         Kind::KittyClipboard => {
-            let (metadata, payload) = split_payload(data);
+            let (metadata, payload) = split_field(data, b';');
             Some(Command::KittyClipboardProtocol(KittyClipboard { metadata, payload, terminator }))
         }
         Kind::BlazeTermApi => (!data.is_empty()).then_some(Command::BlazeTermApi(data)),
     }
 }
 
-fn find(s: &[u8], b: u8) -> Option<usize> {
-    s.iter().position(|&c| c == b)
-}
-
-/// `metadata;payload`, the payload absent without a `;`.
-fn split_payload(data: &[u8]) -> (&[u8], Option<&[u8]>) {
-    match find(data, b';') {
-        Some(i) => (&data[..i], Some(&data[i + 1..])),
-        None => (data, None),
-    }
+/// The first field and the remaining bytes, absent if there was no separator.
+fn split_field(data: &[u8], separator: u8) -> (&[u8], Option<&[u8]>) {
+    let mut parts = data.splitn(2, |&b| b == separator);
+    (parts.next().unwrap_or_default(), parts.next())
 }
 
 /// clipboard_operation.zig:15.
@@ -278,35 +270,26 @@ impl Clipboard {
 
 /// rxvt_extension.zig:16: `notify;title;body`, the only extension ghostty takes.
 fn rxvt(data: &[u8]) -> Option<Command<'_>> {
-    let k = find(data, b';')?;
-    if &data[..k] != b"notify" {
-        return None;
-    }
-    let rest = &data[k + 1..];
-    let t = find(rest, b';')?;
-    Some(Command::ShowDesktopNotification { title: &rest[..t], body: &rest[t + 1..] })
+    let rest = data.strip_prefix(b"notify;")?;
+    let (title, body) = split_field(rest, b';');
+    Some(Command::ShowDesktopNotification { title, body: body? })
 }
 
 /// hyperlink.zig:15: `params;uri`, params `:`-separated `key=value`, only `id` read.
 fn hyperlink(data: &[u8]) -> Option<Command<'_>> {
-    let s = find(data, b';')?;
-    let uri = &data[s + 1..];
-    // ghostty turns each `:` in the params, and the `;`, into a NUL and walks the pieces.
-    let is_sep = |i: usize| i == s || data[i] == b':';
+    let (mut params, uri) = split_field(data, b';');
+    let uri = uri?;
     let mut id = None;
-    let mut kv_start = 0;
-    while kv_start < s + 1 {
-        let Some(kv_end) = (kv_start + 1..=s).find(|&i| is_sep(i)) else { break };
-        let kv = &data[kv_start..kv_end];
-        let Some(v) = find(kv, b'=') else { break };
-        // A piece that starts at a separator (two in a row) has it as its first byte, as
-        // ghostty's NUL, so its key never matches.
-        let key = if is_sep(kv_start) { &[0u8][..] } else { &kv[..v] };
-        let value = &kv[v + 1..];
+    // A leading or repeated colon belongs to the next key in ghostty, so that
+    // key cannot match. Search for the separator after the first byte.
+    while let Some((_, tail)) = params.split_first() {
+        let (field, remaining) = split_field(tail, b':');
+        let end = field.len().checked_add(1)?;
+        let (key, Some(value)) = split_field(params.get(..end)?, b'=') else { break };
         if key == b"id" && !value.is_empty() {
             id = Some(value);
         }
-        kv_start = kv_end + 1;
+        params = remaining.unwrap_or_default();
     }
     if uri.is_empty() {
         return if id.is_some() { None } else { Some(Command::HyperlinkEnd) };
@@ -357,7 +340,7 @@ fn conemu<'a>(data: &'a [u8], room: bool) -> Option<Option<Command<'a>>> {
             b';' => {
                 let ms = zig_parse_unsigned(value, 10, u64::from(u16::MAX))
                     .map_or(100, |n| n.min(10_000));
-                Some(Some(Command::ConemuSleep { duration_ms: ms as u16 }))
+                Some(Some(Command::ConemuSleep { duration_ms: u16::try_from(ms).ok()? }))
             }
             b'0' => {
                 if data.len() == 2 {
@@ -366,10 +349,10 @@ fn conemu<'a>(data: &'a [u8], room: bool) -> Option<Option<Command<'a>>> {
                         output: Some(true),
                     }));
                 }
-                if data.len() < 4 || data[2] != b';' {
+                if data.get(2) != Some(&b';') {
                     return None;
                 }
-                let (keyboard, output) = match data[3] {
+                let (keyboard, output) = match *data.get(3)? {
                     b'0' => (Some(false), Some(false)),
                     b'1' => (Some(true), Some(true)),
                     b'2' => (None, Some(false)),
@@ -378,12 +361,7 @@ fn conemu<'a>(data: &'a [u8], room: bool) -> Option<Option<Command<'a>>> {
                 };
                 Some(Some(Command::ConemuXtermEmulation { keyboard, output }))
             }
-            b'1' => {
-                if data.len() < 3 || data[2] != b';' {
-                    return None;
-                }
-                with_nul(Command::ConemuComment(&data[3..]))
-            }
+            b'1' => with_nul(Command::ConemuComment(value.strip_prefix(b";")?)),
             b'2' => Some(Some(Command::SemanticPrompt(SemanticPrompt {
                 action: PromptAction::FreshLineNewPrompt,
                 options: b"",
@@ -410,7 +388,8 @@ fn conemu<'a>(data: &'a [u8], room: bool) -> Option<Option<Command<'a>>> {
             if matches!(state, ProgressState::Set | ProgressState::Error | ProgressState::Pause)
                 && data.get(3) == Some(&b';')
             {
-                progress = zig_parse_unsigned(&data[4..], 10, u64::MAX).map(|n| n.min(100) as u8);
+                progress = zig_parse_unsigned(data.get(4..)?, 10, u64::MAX)
+                    .and_then(|n| u8::try_from(n.min(100)).ok());
             }
             Some(Some(Command::ConemuProgressReport(ProgressReport { state, progress })))
         }
@@ -426,10 +405,7 @@ fn conemu<'a>(data: &'a [u8], room: bool) -> Option<Option<Command<'a>>> {
 /// iterm2.zig:66: `Key=value`, the key ASCII case-insensitive. Only `Copy=:b64` and
 /// `CurrentDir=path` act; every other iTerm2 key, and any unknown one, is invalid.
 fn iterm2(data: &[u8]) -> Option<Command<'_>> {
-    let (key, value) = match find(data, b'=') {
-        Some(i) => (&data[..i], Some(&data[i + 1..])),
-        None => (data, None),
-    };
+    let (key, value) = split_field(data, b'=');
     if !ITERM2_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key)) {
         return None;
     }
@@ -728,7 +704,8 @@ impl KittyKey {
         if let Some(s) = KittySpecial::ALL.iter().find(|s| s.name() == key) {
             return Some(KittyKey::Special(*s));
         }
-        zig_parse_unsigned(key, 10, 255).map(|n| KittyKey::Palette(n as u8))
+        let index = zig_parse_unsigned(key, 10, 255)?;
+        Some(KittyKey::Palette(u8::try_from(index).ok()?))
     }
 
     /// Whether a query for it is answered even when the colour is unset (with an empty value).
@@ -787,15 +764,12 @@ impl<'a> KittyColor<'a> {
 
 /// kitty_color.zig:40: `key=value`, `key` reset, `key=?` query. Bad keys and specs are skipped.
 fn kitty_request(kv: &[u8]) -> Option<KittyRequest> {
-    let (k, rest) = match find(kv, b'=') {
-        Some(i) => (&kv[..i], &kv[i + 1..]),
-        None => (kv, &b""[..]),
-    };
+    let (k, rest) = split_field(kv, b'=');
     if k.is_empty() {
         return None;
     }
     let key = KittyKey::parse(k)?;
-    let value = color::trim(rest, b" ");
+    let value = color::trim(rest.unwrap_or_default(), b" ");
     Some(if value.is_empty() {
         KittyRequest::Reset(key)
     } else if value == b"?" {
@@ -818,9 +792,9 @@ impl Decimal {
     fn new(mut n: u64) -> Self {
         let mut buf = [0u8; 20];
         let mut start = buf.len();
-        loop {
-            start -= 1;
-            buf[start] = b'0' + (n % 10) as u8;
+        for (index, digit) in buf.iter_mut().enumerate().rev() {
+            start = index;
+            *digit = b'0' + (n % 10).to_le_bytes()[0];
             n /= 10;
             if n == 0 {
                 break;
@@ -829,7 +803,7 @@ impl Decimal {
         Self { buf, start }
     }
     fn as_bytes(&self) -> &[u8] {
-        &self.buf[self.start..]
+        self.buf.get(self.start..).unwrap_or_default()
     }
 }
 
@@ -837,11 +811,20 @@ impl Decimal {
 /// cursor falls back to the foreground; special and the other dynamic colours have none.
 pub fn color_for_xterm(colors: &Colors, target: Target) -> Option<Rgb> {
     match target {
-        Target::Palette(i) => Some(colors.palette.current[usize::from(i)]),
+        Target::Palette(i) => colors.palette.current.get(usize::from(i)).copied(),
         Target::Dynamic(Dynamic::Foreground) => colors.foreground.get(),
         Target::Dynamic(Dynamic::Background) => colors.background.get(),
         Target::Dynamic(Dynamic::Cursor) => colors.cursor.get().or(colors.foreground.get()),
-        Target::Dynamic(_) | Target::Special(_) => None,
+        Target::Dynamic(
+            Dynamic::PointerForeground
+            | Dynamic::PointerBackground
+            | Dynamic::TektronixForeground
+            | Dynamic::TektronixBackground
+            | Dynamic::HighlightBackground
+            | Dynamic::TektronixCursor
+            | Dynamic::HighlightForeground,
+        )
+        | Target::Special(_) => None,
     }
 }
 
@@ -849,11 +832,17 @@ pub fn color_for_xterm(colors: &Colors, target: Target) -> Option<Rgb> {
 /// fallback.
 pub fn color_for_kitty(colors: &Colors, key: KittyKey) -> Option<Rgb> {
     match key {
-        KittyKey::Palette(i) => Some(colors.palette.current[usize::from(i)]),
+        KittyKey::Palette(i) => colors.palette.current.get(usize::from(i)).copied(),
         KittyKey::Special(KittySpecial::Foreground) => colors.foreground.get(),
         KittyKey::Special(KittySpecial::Background) => colors.background.get(),
         KittyKey::Special(KittySpecial::Cursor) => colors.cursor.get(),
-        KittyKey::Special(_) => None,
+        KittyKey::Special(
+            KittySpecial::SelectionForeground
+            | KittySpecial::SelectionBackground
+            | KittySpecial::CursorText
+            | KittySpecial::VisualBell
+            | KittySpecial::SecondTransparentBackground,
+        ) => None,
     }
 }
 
@@ -1216,8 +1205,8 @@ impl<'a> SemanticPrompt<'a> {
     /// The raw value of the first option named `key` (semantic_prompt.zig:147 `Option.read`).
     pub fn option(&self, key: &[u8]) -> Option<&'a [u8]> {
         self.options.split(|&b| b == b';').find_map(|full| {
-            let eq = find(full, b'=')?;
-            (&full[..eq] == key).then(|| &full[eq + 1..])
+            let (name, value) = split_field(full, b'=');
+            if name == key { value } else { None }
         })
     }
 
@@ -1288,7 +1277,8 @@ impl<'a> SemanticPrompt<'a> {
             return None;
         }
         let first = self.options.split(|&b| b == b';').next()?;
-        zig_parse_int(first, i64::from(i32::MIN), i64::from(i32::MAX)).map(|n| n as i32)
+        zig_parse_int(first, i64::from(i32::MIN), i64::from(i32::MAX))
+            .and_then(|n| i32::try_from(n).ok())
     }
 
     /// The command line, decoded (semantic_prompt.zig:50 `writeCommandLine`): `cmdline` as
@@ -1307,27 +1297,18 @@ impl<'a> SemanticPrompt<'a> {
 
 /// Undo bash's `printf %q` (os/string_encoding.zig:6 `printfQDecode`).
 pub fn printf_q_decode(buf: &[u8], out: &mut impl FnMut(u8)) -> Result<(), DecodeError> {
-    let data = if buf.starts_with(b"$'") {
-        if buf.len() < 3 || !buf.ends_with(b"'") {
-            return Err(DecodeError);
-        }
-        &buf[2..buf.len() - 1]
-    } else if buf.starts_with(b"'") {
-        if buf.len() < 2 || !buf.ends_with(b"'") {
-            return Err(DecodeError);
-        }
-        &buf[1..buf.len() - 1]
+    let data = if let Some(quoted) = buf.strip_prefix(b"$'").or_else(|| buf.strip_prefix(b"'")) {
+        quoted.strip_suffix(b"'").ok_or(DecodeError)?
     } else {
         buf
     };
-    let mut src = 0;
-    while src < data.len() {
-        if data[src] != b'\\' {
-            out(data[src]);
-            src += 1;
+    let mut bytes = data.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            out(byte);
             continue;
         }
-        let c = *data.get(src + 1).ok_or(DecodeError)?;
+        let c = bytes.next().ok_or(DecodeError)?;
         out(match c {
             b' ' | b'\\' | b'"' | b'\'' | b'$' => c,
             b'e' => 0x1b,
@@ -1337,27 +1318,22 @@ pub fn printf_q_decode(buf: &[u8], out: &mut impl FnMut(u8)) -> Result<(), Decod
             b'v' => 0x0b,
             _ => return Err(DecodeError),
         });
-        src += 2;
     }
     Ok(())
 }
 
 /// Undo URL percent-encoding (os/string_encoding.zig:164 `urlPercentDecode`).
 pub fn url_percent_decode(buf: &[u8], out: &mut impl FnMut(u8)) -> Result<(), DecodeError> {
-    let mut src = 0;
-    while src < buf.len() {
-        if buf[src] != b'%' {
-            out(buf[src]);
-            src += 1;
+    let mut bytes = buf.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            out(byte);
             continue;
         }
-        if src + 2 >= buf.len() {
-            return Err(DecodeError);
-        }
-        let hex = |c: u8| blaze_hex::nibble(c).ok_or(DecodeError);
-        let (hi, lo) = (hex(buf[src + 1])?, hex(buf[src + 2])?);
+        let mut hex = || bytes.next().and_then(blaze_hex::nibble).ok_or(DecodeError);
+        let hi = hex()?;
+        let lo = hex()?;
         out(hi << 4 | lo);
-        src += 3;
     }
     Ok(())
 }
@@ -1400,8 +1376,8 @@ pub struct TextSizing<'a> {
 
 impl<'a> TextSizing<'a> {
     fn parse(data: &'a [u8]) -> Option<Self> {
-        let at = find(data, b';')?;
-        let text = &data[at + 1..];
+        let (fields, text) = split_field(data, b';');
+        let text = text?;
         if text.len() > MAX_TEXT_SIZING_PAYLOAD || !is_safe_utf8(text) {
             return None;
         }
@@ -1414,8 +1390,8 @@ impl<'a> TextSizing<'a> {
             halign: HAlign::Left,
             text,
         };
-        if at > 0 {
-            for kv in data[..at].split(|&b| b == b':') {
+        if !fields.is_empty() {
+            for kv in fields.split(|&b| b == b':') {
                 let mut it = kv.split(|&b| b == b'=');
                 let k = it.next().unwrap_or_default();
                 let (Some(value), [k]) = (it.next(), k) else { continue };
@@ -1427,7 +1403,9 @@ impl<'a> TextSizing<'a> {
 
     /// One `k=v`; an unknown key or a bad value is skipped.
     fn update(&mut self, key: u8, value: &[u8]) {
-        let Some(v) = zig_parse_int(value, 0, 15).map(|v| v as u8) else { return };
+        let Some(v) = zig_parse_int(value, 0, 15).and_then(|v| u8::try_from(v).ok()) else {
+            return;
+        };
         match key {
             b's' if (1..=7).contains(&v) => self.scale = v,
             b'w' if v <= 7 => self.width = v,
@@ -1459,42 +1437,18 @@ pub fn is_safe_utf8(s: &[u8]) -> bool {
 // ---------------------------------------------------------------------------------------------
 // OSC 72 and 5522 (kitty_dnd_protocol.zig, kitty_clipboard_protocol.zig)
 
-/// Zig's `std.ascii.whitespace`: space, tab, LF, CR, VT, FF.
-fn is_zig_space(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
-}
-
 /// The value of `name=` in `:`-separated kitty metadata (both protocols' `Option.read`).
 fn kitty_option<'a>(metadata: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
-    let mut pos = 0;
-    while pos < metadata.len() {
-        while pos < metadata.len() && is_zig_space(metadata[pos]) {
-            pos += 1;
-        }
-        if pos >= metadata.len() {
-            return None;
-        }
-        if !metadata[pos..].starts_with(name) {
-            pos += find(&metadata[pos..], b':')? + 1;
-            continue;
-        }
-        pos += name.len();
-        while pos < metadata.len() && is_zig_space(metadata[pos]) {
-            pos += 1;
-        }
-        if metadata.get(pos) != Some(&b'=') {
-            return None;
-        }
-        let end = find(&metadata[pos..], b':').map_or(metadata.len(), |e| e + pos);
-        return Some(trim_zig_space(&metadata[pos + 1..end]));
+    for field in metadata.split(|&b| b == b':') {
+        let Some(rest) = trim_zig_space(field).strip_prefix(name) else { continue };
+        let value = trim_zig_space(rest).strip_prefix(b"=")?;
+        return Some(trim_zig_space(value));
     }
     None
 }
 
 fn trim_zig_space(s: &[u8]) -> &[u8] {
-    let start = s.iter().position(|&c| !is_zig_space(c)).unwrap_or(s.len());
-    let end = s.iter().rposition(|&c| !is_zig_space(c)).map_or(start, |e| e + 1);
-    &s[start..end]
+    color::trim(s, b" \t\n\r\x0b\x0c")
 }
 
 /// OSC 72 `t=` (kitty_dnd_protocol.zig:28 `EventType`).
@@ -1574,7 +1528,8 @@ impl<'a> KittyDnd<'a> {
 
     pub fn int(&self, key: DndInt) -> Option<i32> {
         let v = kitty_option(self.metadata, key.name())?;
-        zig_parse_int(v, i64::from(i32::MIN), i64::from(i32::MAX)).map(|n| n as i32)
+        zig_parse_int(v, i64::from(i32::MIN), i64::from(i32::MAX))
+            .and_then(|n| i32::try_from(n).ok())
     }
 }
 
@@ -1751,20 +1706,19 @@ impl<'a> ContextSignal<'a> {
         } else {
             (ContextAction::End, data.strip_prefix(b"end=")?)
         };
-        let id_end = find(rest, b';').unwrap_or(rest.len());
-        let id = &rest[..id_end];
+        let (id, metadata) = split_field(rest, b';');
         if id.is_empty() || id.len() > 64 || id.iter().any(|&c| !(0x20..=0x7e).contains(&c)) {
             return None;
         }
-        let metadata = rest.get(id_end + 1..).unwrap_or_default();
+        let metadata = metadata.unwrap_or_default();
         Some(Self { action, id, metadata })
     }
 
     /// The raw value of the first field named `key`.
     fn field(&self, key: &[u8]) -> Option<&'a [u8]> {
         self.metadata.split(|&b| b == b';').find_map(|full| {
-            let eq = find(full, b'=')?;
-            (&full[..eq] == key).then(|| &full[eq + 1..])
+            let (name, value) = split_field(full, b'=');
+            if name == key { value } else { None }
         })
     }
 

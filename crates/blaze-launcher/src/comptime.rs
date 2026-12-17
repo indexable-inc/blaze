@@ -165,7 +165,10 @@ impl Transport for Pipe {
             let Some(left) = deadline.checked_sub(now).filter(|&left| left > 0) else {
                 return Err(io(Errno::TimedOut));
             };
-            let left = Timespec { sec: (left / 1_000_000_000) as i64, nsec: (left % 1_000_000_000) as i64 };
+            let left = Timespec {
+                sec: i64::try_from(left / 1_000_000_000).map_err(|_| io(Errno::Inval))?,
+                nsec: i64::try_from(left % 1_000_000_000).map_err(|_| io(Errno::Inval))?,
+            };
             let mut fds = [PollFd::new(self.fd, PollEvents::IN)];
             match poll(&mut fds, Some(left)) {
                 // The time ran out or a signal came: the loop checks the deadline again.

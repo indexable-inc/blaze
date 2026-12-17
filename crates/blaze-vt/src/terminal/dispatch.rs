@@ -202,10 +202,10 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let shape = s.cursor.shape;
         let state = reply::DecrqssState {
             style: &style,
-            top: region.top as u32,
-            bottom: region.bottom as u32,
-            left: region.left as u32,
-            right: region.right as u32,
+            top: u32::from(super::clamp_u16(region.top)),
+            bottom: u32::from(super::clamp_u16(region.bottom)),
+            left: u32::from(super::clamp_u16(region.left)),
+            right: u32::from(super::clamp_u16(region.right)),
             left_right_margins: lr,
             cursor_shape: shape,
             cursor_blink: blink,
@@ -467,7 +467,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                 }
                 [b'>'] => match params {
                     [f] if *f > 31 => self.unsupported(),
-                    [f] => self.scr().kitty.push(*f as u8),
+                    [f] => self.scr().kitty.push(f.to_le_bytes()[0]),
                     _ => self.scr().kitty.push(0),
                 },
                 [b'<'] => {
@@ -485,7 +485,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                         3 => KittySet::Not,
                         _ => return self.unsupported(),
                     };
-                    self.scr().kitty.set(how, flags as u8);
+                    self.scr().kitty.set(how, flags.to_le_bytes()[0]);
                 }
                 _ => self.unsupported(),
             },
@@ -533,11 +533,11 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                     ([6], false) => {
                         let c = self.scr().cursor;
                         let r = reply::CursorReport {
-                            x: c.x as u32,
-                            y: c.y as u32,
+                            x: u32::from(super::clamp_u16(c.x)),
+                            y: u32::from(super::clamp_u16(c.y)),
                             origin: self.modes.get(Mode::Origin),
-                            left: self.region.left as u32,
-                            top: self.region.top as u32,
+                            left: u32::from(super::clamp_u16(self.region.left)),
+                            top: u32::from(super::clamp_u16(self.region.top)),
                         };
                         self.reply(|o| reply::cursor_position(o, r));
                     }

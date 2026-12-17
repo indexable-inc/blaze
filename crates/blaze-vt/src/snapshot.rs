@@ -172,16 +172,17 @@ pub fn capture<A: Allocator + Clone, P: Planted<VtPlant>>(
     term: &Terminal<'_, P>,
     alloc: A,
 ) -> Result<VtSnapshot<A>, AllocFailure> {
+    let invalid_geometry = || AllocFailure::CapacityOverflow {
+        what: "blaze_vt::snapshot::capture invalid screen geometry",
+        len: term.primary().pages.total(),
+        additional: term.rows(),
+    };
     if !term.valid_geometry() {
-        return Err(AllocFailure::CapacityOverflow {
-            what: "blaze_vt::snapshot::capture invalid screen geometry",
-            len: term.primary().pages.total(),
-            additional: term.rows(),
-        });
+        return Err(invalid_geometry());
     }
     let plant = term.plant();
-    let cols = term.cols() as u16;
-    let rows = term.rows() as u16;
+    let cols = u16::try_from(term.cols()).map_err(|_| invalid_geometry())?;
+    let rows = u16::try_from(term.rows()).map_err(|_| invalid_geometry())?;
     let active_alt = term.active() == Which::Alternate;
 
     let mut primary_w = Writer::new(alloc.clone());
@@ -212,7 +213,7 @@ pub fn capture<A: Allocator + Clone, P: Planted<VtPlant>>(
         PromptRedraw::False => non_replay_modes |= NR_CUSTOM_REDRAW,
         PromptRedraw::Last => {
             non_replay_modes |= NR_CUSTOM_REDRAW;
-            primary_soft_wraps[0] |= PRIMARY_REDRAW_LAST;
+            *primary_soft_wraps.first_mut().ok_or_else(invalid_geometry)? |= PRIMARY_REDRAW_LAST;
         }
     }
 
@@ -233,7 +234,7 @@ pub fn capture<A: Allocator + Clone, P: Planted<VtPlant>>(
 // Unlike the live parser, snapshot replay must not saturate or drop a parameter.
 fn snapshot_number(digits: &[u8]) -> Result<u16, RestoreError> {
     let invalid = RestoreError::InvalidSnapshot("invalid CSI number");
-    if digits.is_empty() || digits.len() > 5 || (digits.len() > 1 && digits[0] == b'0') {
+    if digits.is_empty() || digits.len() > 5 || matches!(digits, [b'0', _, ..]) {
         return Err(invalid);
     }
     let mut value = 0u16;
@@ -255,23 +256,23 @@ fn validate_snapshot_sgr(params: &[u8]) -> Result<(), RestoreError> {
     let mut colons = 0u32;
     for group in params.split(|&b| b == b';') {
         if let [b'4', b':', kind @ b'2'..=b'5'] = group {
-            if count + 2 > fields.len() {
+            let [code, style, ..] = fields.get_mut(count..).ok_or(invalid)? else {
                 return Err(invalid);
-            }
+            };
             colons |= 1 << count;
-            fields[count] = 4;
-            fields[count + 1] = u16::from(*kind - b'0');
+            *code = 4;
+            *style = u16::from(*kind - b'0');
             count += 2;
         } else {
             let n = snapshot_number(group)?;
-            if n > 255 || count == fields.len() {
+            if n > 255 {
                 return Err(invalid);
             }
-            fields[count] = n;
+            *fields.get_mut(count).ok_or(invalid)? = n;
             count += 1;
         }
     }
-    for attr in crate::sgr::Parser::from_parts(&fields[..count], colons) {
+    for attr in crate::sgr::Parser::from_parts(fields.get(..count).ok_or(invalid)?, colons) {
         if matches!(attr, crate::sgr::Attribute::Unknown { .. }) {
             return Err(invalid);
         }
@@ -301,27 +302,24 @@ fn validate_stream<'a>(
     let mut replay = ReplayStream { through_save: None, live: stream };
     while !bytes.is_empty() {
         let n = bytes.iter().position(|&b| b == 0x1b).unwrap_or(bytes.len());
-        let text = &bytes[..n];
+        let (text, escape) = bytes.split_at(n);
         if core::str::from_utf8(text).is_err()
             || text.iter().any(|&b| b < 0x10 && !matches!(b, b'\r' | b'\n' | 14 | 15))
         {
             return Err(InvalidSnapshot("invalid ground text"));
         }
-        if n == bytes.len() {
-            break;
-        }
-        bytes = match &bytes[n + 1..] {
+        let Some((_, sequence)) = escape.split_first() else { break };
+        bytes = match sequence {
             [b']', body @ ..] => {
                 let end = body.iter().position(|&b| b < 0x20)
                     .ok_or(InvalidSnapshot("unterminated OSC"))?;
-                let osc = &body[..end];
+                let (osc, terminator) = body.split_at(end);
                 if osc.len() > caps.osc {
                     return Err(InvalidSnapshot("OSC exceeds capture limit"));
                 }
-                let sep = osc.iter().position(|&b| b == b';')
-                    .ok_or(InvalidSnapshot("missing OSC separator"))?;
-                let code = &osc[..sep];
-                let data = &osc[sep + 1..];
+                let mut parts = osc.splitn(2, |&b| b == b';');
+                let code = parts.next().ok_or(InvalidSnapshot("missing OSC code"))?;
+                let data = parts.next().ok_or(InvalidSnapshot("missing OSC separator"))?;
                 if code == b"2" && (data.len() > caps.title || core::str::from_utf8(data).is_err()) {
                     return Err(InvalidSnapshot("invalid or oversized title"));
                 }
@@ -334,13 +332,14 @@ fn validate_stream<'a>(
                 if crate::osc::parse(osc, crate::parser::Terminator::St).is_none() {
                     return Err(InvalidSnapshot("invalid OSC payload"));
                 }
-                body[end..].strip_prefix(b"\x1b\\").ok_or(InvalidSnapshot("invalid OSC terminator"))?
+                terminator.strip_prefix(b"\x1b\\").ok_or(InvalidSnapshot("invalid OSC terminator"))?
             }
             [b'[', body @ ..] => {
                 let end = body.iter().position(|&b| !(0x20..=0x3f).contains(&b))
                     .ok_or(InvalidSnapshot("unterminated CSI"))?;
-                let params = &body[..end];
-                match body[end] {
+                let (params, tail) = body.split_at(end);
+                let (&command, rest) = tail.split_first().ok_or(InvalidSnapshot("unterminated CSI"))?;
+                match command {
                     b'h' | b'l' => {
                         let ansi = !params.starts_with(b"?");
                         let digits = params.strip_prefix(b"?").unwrap_or(params);
@@ -353,7 +352,8 @@ fn validate_stream<'a>(
                     }
                     b'q' if matches!(params, [b'1'..=b'6', b' '] | [b'1' | b'2', b'"']) => {}
                     b'u' if params.starts_with(b">") => {
-                        if snapshot_number(&params[1..])? > 31 {
+                        let digits = params.strip_prefix(b">").ok_or(InvalidSnapshot("invalid keyboard flags"))?;
+                        if snapshot_number(digits)? > 31 {
                             return Err(InvalidSnapshot("keyboard flags out of range"));
                         }
                     }
@@ -375,10 +375,10 @@ fn validate_stream<'a>(
                         }
                     }
                     command @ (b'H' | b'r' | b's') => {
-                        let sep = params.iter().position(|&b| b == b';')
-                            .ok_or(InvalidSnapshot("missing CSI coordinate"))?;
-                        let first = snapshot_number(&params[..sep])?;
-                        let second = snapshot_number(&params[sep + 1..])?;
+                        let mut coords = params.splitn(2, |&b| b == b';');
+                        let missing = InvalidSnapshot("missing CSI coordinate");
+                        let first = snapshot_number(coords.next().ok_or(missing)?)?;
+                        let second = snapshot_number(coords.next().ok_or(missing)?)?;
                         let first_max = if command == b's' { cols } else { rows };
                         let second_max = if command == b'r' { rows } else { cols };
                         if !(1..=first_max).contains(&first) || !(1..=second_max).contains(&second)
@@ -389,14 +389,16 @@ fn validate_stream<'a>(
                     }
                     _ => return Err(InvalidSnapshot("unexpected CSI command")),
                 }
-                &body[end + 1..]
+                rest
             }
             [b'(' | b')' | b'*' | b'+', b'B' | b'A' | b'0', rest @ ..] => rest,
             [b'7', rest @ ..] => {
                 if replay.through_save.is_some() {
                     return Err(InvalidSnapshot("duplicate saved cursor"));
                 }
-                replay.through_save = Some(&stream[..stream.len() - rest.len()]);
+                let invalid = InvalidSnapshot("invalid saved cursor offset");
+                let saved_end = stream.len().checked_sub(rest.len()).ok_or(invalid)?;
+                replay.through_save = Some(stream.get(..saved_end).ok_or(invalid)?);
                 replay.live = rest;
                 rest
             }
@@ -564,9 +566,16 @@ fn row_flags_get(bytes: &[u8], r: usize) -> u8 {
     bytes.get(r / 2).map_or(0, |&b| (b >> shift) & 0x0F)
 }
 
-fn row_flags_set(bytes: &mut [u8], r: usize, flags: u8) {
+fn row_flags_set(bytes: &mut [u8], r: usize, flags: u8) -> Result<(), AllocFailure> {
     let shift = (r & 1) * 4;
-    bytes[r / 2] |= (flags & 0x0F) << shift;
+    let len = bytes.len();
+    let byte = bytes.get_mut(r / 2).ok_or(AllocFailure::CapacityOverflow {
+        what: "blaze_vt::snapshot::row_flags_set",
+        len,
+        additional: 1,
+    })?;
+    *byte |= (flags & 0x0F) << shift;
+    Ok(())
 }
 
 fn pack_zero_wraps<A: Allocator>(total_rows: usize, alloc: A) -> Result<Vec<u8, A>, AllocFailure> {
@@ -596,7 +605,7 @@ fn pack_soft_wraps<A: Allocator, P: Planted<VtPlant>>(
             flags |= ROW_SPACER_HEAD;
         }
         if flags != 0 {
-            row_flags_set(&mut out, r, flags);
+            row_flags_set(&mut out, r, flags)?;
         }
     }
     Ok(out)
@@ -704,18 +713,8 @@ impl<A: Allocator> Writer<A> {
         self.bytes(&[b]);
     }
 
-    fn dec(&mut self, mut v: usize) {
-        let mut digits = [0u8; 20];
-        let mut i = digits.len();
-        loop {
-            i -= 1;
-            digits[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        self.bytes(&digits[i..]);
+    fn dec(&mut self, v: usize) {
+        self.bytes(crate::reply::decimal(v as u64, &mut [0; 20]));
     }
 
     fn utf8(&mut self, cp: u32) {
@@ -992,7 +991,14 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
 
         let mut x = 0usize;
         while x < cols {
-            let cell = cells[x];
+            let Some(&cell) = cells.get(x) else {
+                w.failed = Some(AllocFailure::CapacityOverflow {
+                    what: "blaze_vt::snapshot::emit_screen short row",
+                    len: cells.len(),
+                    additional: cols.saturating_sub(cells.len()),
+                });
+                return;
+            };
             match cell.wide() {
                 Wide::SpacerTail => {
                     x += 1;
@@ -1022,7 +1028,7 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
             if cell.is_bg() {
                 let style_id = cell.style_id();
                 let mut end = x + 1;
-                while end < cols && cells[end].is_bg() && cells[end].style_id() == style_id {
+                while end < cols && cells.get(end).is_some_and(|c| c.is_bg() && c.style_id() == style_id) {
                     end += 1;
                 }
                 move_x(w, &mut cur_x, &mut cur_pending_wrap, x);
@@ -1225,12 +1231,12 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
     // Per-screen charsets, kitty keyboard flags, protected mode, cursor shape.
     emit_charsets(w, &mut cur_charset, screen.charset);
 
-    let frames = keyboard_frames(screen.kitty);
-    if let Some(first) = frames.iter().position(|&bits| bits != 0) {
+    let mut frames = keyboard_frames(screen.kitty).into_iter();
+    if let Some(first) = frames.find(|&bits| bits != 0) {
         w.bytes(b"\x1b[=");
-        w.dec(usize::from(frames[first]));
+        w.dec(usize::from(first));
         w.bytes(b";1u");
-        for &bits in &frames[first + 1..] {
+        for bits in frames {
             w.bytes(b"\x1b[>");
             w.dec(usize::from(bits));
             w.byte(b'u');
@@ -1464,15 +1470,15 @@ fn emit_charsets<A: Allocator>(
         return;
     }
     let slots = [b'(', b')', b'*', b'+'];
-    for (i, &inter) in slots.iter().enumerate() {
-        if cur.sets[i] != target.sets[i] {
-            let fin = match target.sets[i] {
+    for ((current, &next), &inter) in cur.sets.iter_mut().zip(target.sets.iter()).zip(slots.iter()) {
+        if *current != next {
+            let fin = match next {
                 Charset::Utf8 | Charset::Ascii => b'B',
                 Charset::British => b'A',
                 Charset::DecSpecial => b'0',
             };
             w.bytes(&[0x1B, inter, fin]);
-            cur.sets[i] = target.sets[i];
+            *current = next;
         }
     }
     if cur.gl != target.gl {
@@ -1636,7 +1642,7 @@ impl<'w, A: Allocator> SgrBatch<'w, A> {
         match c {
             Color::None => self.code(reset),
             Color::Palette(i) if base != 0 && i < 8 => self.code(base + usize::from(i)),
-            Color::Palette(i) if bright != 0 && i < 16 => self.code(bright + usize::from(i - 8)),
+            Color::Palette(i @ 8..=15) if bright != 0 => self.code(bright + usize::from(i - 8)),
             Color::Palette(i) => {
                 self.prepare(3);
                 self.w.dec(ext);

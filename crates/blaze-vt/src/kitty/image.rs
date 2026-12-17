@@ -287,10 +287,10 @@ impl<'a> LoadingImage<'a> {
             Medium::File => Unlink::No,
             Medium::Direct | Medium::SharedMemory => return Err(ImageError::InvalidData),
         };
-        let most = match self.size {
-            0 => MAX_SIZE,
-            s if s as usize <= MAX_SIZE => s as usize,
-            _ => return Err(ImageError::InvalidData),
+        let most = match usize::try_from(self.size) {
+            Ok(0) => MAX_SIZE,
+            Ok(s) if s <= MAX_SIZE => s,
+            Ok(_) | Err(_) => return Err(ImageError::InvalidData),
         };
         Ok(FileRead { offset: u64::from(self.offset), most, unlink })
     }
@@ -299,7 +299,7 @@ impl<'a> LoadingImage<'a> {
     pub fn file_read(&mut self, read: FileRead, bytes: &[u8]) -> Result<(), ImageError> {
         if bytes.len() > read.most.min(MAX_SIZE)
             || (self.size == 0 && bytes.len() == read.most.min(MAX_SIZE))
-            || (self.size != 0 && bytes.len() != self.size as usize)
+            || (self.size != 0 && usize::try_from(self.size) != Ok(bytes.len()))
         {
             return Err(ImageError::InvalidData);
         }
@@ -311,10 +311,14 @@ impl<'a> LoadingImage<'a> {
     pub fn shared_memory(&mut self, segment: &[u8]) -> Result<(), ImageError> {
         // O is a byte offset, S a length relative to it. Only raw pixels have
         // a known wire length independent of the mapping's page padding.
-        let tail = segment.get(self.offset as usize..).ok_or(ImageError::InvalidData)?;
+        let offset = usize::try_from(self.offset).map_err(|_| ImageError::InvalidData)?;
+        let tail = segment.get(offset..).ok_or(ImageError::InvalidData)?;
         let available = match self.size {
             0 => tail,
-            s => tail.get(..s as usize).ok_or(ImageError::InvalidData)?,
+            s => {
+                let len = usize::try_from(s).map_err(|_| ImageError::InvalidData)?;
+                tail.get(..len).ok_or(ImageError::InvalidData)?
+            }
         };
         let bytes = match (self.image.format.bpp(), self.image.compression) {
             (Some(bpp), Compression::None) => {
@@ -415,10 +419,11 @@ fn pixel_bytes(width: u32, height: u32, bpp: u32) -> Result<usize, ImageError> {
         return Err(ImageError::DimensionsTooLarge);
     }
     let len = u64::from(width) * u64::from(height) * u64::from(bpp);
-    if len > MAX_SIZE as u64 {
+    let len = usize::try_from(len).map_err(|_| ImageError::DimensionsTooLarge)?;
+    if len > MAX_SIZE {
         return Err(ImageError::DimensionsTooLarge);
     }
-    Ok(len as usize)
+    Ok(len)
 }
 
 /// Kitty accepts a zlib prefix, including when a PNG's inflated size is unknown.
@@ -427,7 +432,8 @@ fn inflate_payload<'a>(
     input: &[u8],
     max_out: usize,
 ) -> Result<Payload<'a>, ImageError> using alloc: Alloc<'a> {
-    let limits = InflateLimits { most_out: max_out as u64, most_ratio: MAX_RATIO, most_header: 0 };
+    let most_out = u64::try_from(max_out).map_err(|_| ImageError::DimensionsTooLarge)?;
+    let limits = InflateLimits { most_out, most_ratio: MAX_RATIO, most_header: 0 };
     let mut out = Payload::new(alloc);
     let mut size = input.len().clamp(8, 64 * 1024).min(max_out);
     loop {
@@ -435,13 +441,15 @@ fn inflate_payload<'a>(
         let mut decoder = ZlibInto::new(limits);
         if let Err(error) = decoder.feed(input, out.storage.bytes.as_mut_slice()) {
             if matches!(error.why, Why::OutputOver { .. }) && size < max_out {
-                size = (size * 2).min(max_out);
+                size = size.saturating_mul(2).min(max_out);
                 continue;
             }
             return Err(ImageError::DecompressionFailed);
         }
         decoder.finish().map_err(|_| ImageError::DecompressionFailed)?;
-        out.storage.bytes.truncate(decoder.written() as usize);
+        let written =
+            usize::try_from(decoder.written()).map_err(|_| ImageError::DecompressionFailed)?;
+        out.storage.bytes.truncate(written);
         return Ok(out);
     }
 }
