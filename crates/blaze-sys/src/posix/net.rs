@@ -374,14 +374,32 @@ const fn cmsg_align(len: usize) -> Option<usize> {
 
 /// Both ABIs already pad the header to the control message alignment.
 const CMSG_HEADER: usize = size_of::<cmsghdr>();
-const _: () = assert!(CMSG_HEADER <= c_uint::MAX as usize && CMSG_HEADER % CMSG_ALIGNMENT == 0);
+const _: () = assert!(CMSG_HEADER <= crate::u32_to_usize(c_uint::MAX) && CMSG_HEADER % CMSG_ALIGNMENT == 0);
+
+#[cfg(target_os = "linux")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn control_bytes(len: size_t) -> usize { len }
+
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn control_bytes(len: socklen_t) -> usize { crate::u32_to_usize(len) }
+
+// Callers bound the length to c_uint::MAX before extracting the low word.
+#[blaze::noalloc]
+#[blaze::nopanic]
+const fn control_word(len: usize) -> c_uint {
+    let [a, b, c, d, ..] = len.to_le_bytes();
+    c_uint::from_le_bytes([a, b, c, d])
+}
 
 /// `CMSG_LEN(len)`: a control message's `cmsg_len` for `len` bytes of data.
 /// replaces libc::CMSG_LEN
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn CMSG_LEN(len: c_uint) -> c_uint {
-    (CMSG_HEADER as c_uint).saturating_add(len)
+    control_word(CMSG_HEADER).saturating_add(len)
 }
 
 /// `CMSG_SPACE(len)`: the bytes of control buffer a message of `len` bytes of data takes,
@@ -390,11 +408,11 @@ pub const fn CMSG_LEN(len: c_uint) -> c_uint {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
-    let Some(aligned) = cmsg_align(len as usize) else {
+    let Some(aligned) = cmsg_align(crate::u32_to_usize(len)) else {
         return c_uint::MAX;
     };
     match CMSG_HEADER.checked_add(aligned) {
-        Some(space) if space <= c_uint::MAX as usize => space as c_uint,
+        Some(space) if space <= crate::u32_to_usize(c_uint::MAX) => control_word(space),
         Some(_) | None => c_uint::MAX,
     }
 }
@@ -406,7 +424,7 @@ pub const fn CMSG_SPACE(len: c_uint) -> c_uint {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn CMSG_FIRSTHDR(mhdr: &msghdr) -> *mut cmsghdr {
-    if (mhdr.msg_controllen as usize) >= size_of::<cmsghdr>() {
+    if control_bytes(mhdr.msg_controllen) >= size_of::<cmsghdr>() {
         mhdr.msg_control.cast()
     } else {
         ptr::null_mut()
@@ -443,16 +461,16 @@ pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
         return CMSG_FIRSTHDR(mhdr);
     }
     let base = mhdr.msg_control.cast::<u8>();
-    let Some(offset) = (cmsg as usize).checked_sub(base as usize) else {
+    let Some(offset) = cmsg.addr().checked_sub(base.addr()) else {
         return ptr::null_mut();
     };
-    let remaining = (mhdr.msg_controllen as usize).saturating_sub(offset);
+    let remaining = control_bytes(mhdr.msg_controllen).saturating_sub(offset);
     if base.is_null() || remaining < CMSG_HEADER {
         return ptr::null_mut();
     }
     let current = base.wrapping_add(offset).cast::<cmsghdr>();
     // SAFETY: a whole header fits above and its length is initialized by contract.
-    let len = unsafe { ptr::addr_of!((*current).cmsg_len).read_unaligned() } as usize;
+    let len = control_bytes(unsafe { ptr::addr_of!((*current).cmsg_len).read_unaligned() });
     if len < size_of::<cmsghdr>() {
         return ptr::null_mut();
     }
@@ -465,7 +483,7 @@ pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
     }
     let next_header = current.cast::<u8>().wrapping_add(step).cast::<cmsghdr>();
     // SAFETY: the next header fits and its length is initialized even during construction.
-    let next_len = unsafe { ptr::addr_of!((*next_header).cmsg_len).read_unaligned() } as usize;
+    let next_len = control_bytes(unsafe { ptr::addr_of!((*next_header).cmsg_len).read_unaligned() });
     // A final control message need not include trailing alignment padding.
     if next_len <= available { next_header } else { ptr::null_mut() }
 }
@@ -964,7 +982,7 @@ const _: () = {
 #[blaze::noalloc]
 #[blaze::nopanic]
 const fn within_storage(len: socklen_t) -> Result<socklen_t, Errno> {
-    if len as usize > size_of::<sockaddr_storage>() { Err(Errno::Inval) } else { Ok(len) }
+    if crate::u32_to_usize(len) > size_of::<sockaddr_storage>() { Err(Errno::Inval) } else { Ok(len) }
 }
 
 /// `socket`: a new socket of `domain` (`AF_*`) and `kind` (`SOCK_*`, on Linux with
@@ -1039,7 +1057,7 @@ pub fn socketpair(domain: c_int, kind: c_int, protocol: c_int) -> Result<[Fd; 2]
 #[blaze::nopanic]
 fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::SockAddr, Errno> {
     use crate::linux::SockAddr;
-    let len = within_storage(len)? as usize;
+    let len = crate::u32_to_usize(within_storage(len)?);
     match c_int::from(at.ss_family) {
         AF_INET => {
             if len < size_of::<sockaddr_in>() {
@@ -1047,7 +1065,7 @@ fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::Soc
             }
             // SAFETY: a `sockaddr_storage` is larger and more aligned than a `sockaddr_in`,
             // and every bit pattern of its plain integer fields is one.
-            let v4 = unsafe { &*(at as *const sockaddr_storage).cast::<sockaddr_in>() };
+            let v4 = unsafe { &*ptr::from_ref(at).cast::<sockaddr_in>() };
             Ok(SockAddr::v4(v4.sin_addr.s_addr.to_ne_bytes(), u16::from_be(v4.sin_port)))
         }
         AF_INET6 => {
@@ -1056,7 +1074,7 @@ fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::Soc
             }
             // SAFETY: storage has 128 initialized bytes aligned to 8. IPv6 needs
             // 28 aligned to 4 and consists entirely of integers and byte arrays.
-            let v6 = unsafe { &*(at as *const sockaddr_storage).cast::<sockaddr_in6>() };
+            let v6 = unsafe { &*ptr::from_ref(at).cast::<sockaddr_in6>() };
             if v6.sin6_flowinfo != 0 {
                 return Err(Errno::Inval);
             }
@@ -1101,7 +1119,7 @@ pub fn bind(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), Err
         let len = within_storage(len)?;
         // SAFETY: `at` is a live `sockaddr_storage` of which the call reads `len` bytes, at
         // most all of it, and keeps nothing.
-        said(unsafe { c::bind(socket.raw(), (at as *const sockaddr_storage).cast(), len) }).map(|_| ())
+        said(unsafe { c::bind(socket.raw(), ptr::from_ref(at).cast(), len) }).map(|_| ())
     }
 }
 
@@ -1121,7 +1139,7 @@ pub fn connect(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), 
     {
         let len = within_storage(len)?;
         // SAFETY: the checked length fits the initialized storage borrowed until connect returns.
-        said(unsafe { c::connect(socket.raw(), (at as *const sockaddr_storage).cast(), len) }).map(|_| ())
+        said(unsafe { c::connect(socket.raw(), ptr::from_ref(at).cast(), len) }).map(|_| ())
     }
 }
 
@@ -1147,7 +1165,8 @@ fn unix_sockaddr(path: &[u8]) -> Result<(sockaddr_storage, socklen_t), Errno> {
         }
         i = i.wrapping_add(1);
     }
-    un.sun_family = sa_family_t::try_from(AF_UNIX).map_err(|_| Errno::AfNoSupport)?;
+    let Ok(family) = sa_family_t::try_from(AF_UNIX) else { return Err(Errno::AfNoSupport) };
+    un.sun_family = family;
     let addr_len = SUN_PATH_OFFSET.wrapping_add(path.len()).wrapping_add(1);
     #[cfg(target_os = "macos")]
     {
@@ -1262,7 +1281,7 @@ pub fn listen(socket: Fd, backlog: c_int) -> Result<(), Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, socklen_t), Errno> {
-    let capacity = socklen_t::try_from(size_of::<sockaddr_storage>()).map_err(|_| Errno::Overflow)?;
+    let capacity = socklen_t::try_from(size_of::<sockaddr_storage>()).map_err(crate::overflow)?;
     #[cfg(target_os = "linux")]
     let (at, len) = crate::linux::sock::getsockname(socket)?;
     #[cfg(target_os = "macos")]
@@ -1357,7 +1376,7 @@ const fn byte_option(level: c_int, name: c_int) -> Result<(), Errno> {
 // SAFETY: callers establish the option's read extent and lifetime.
 unsafe fn set_raw(socket: Fd, level: c_int, name: c_int, value: *const u8, len: usize) -> Result<(), Errno> {
     #[cfg(target_os = "linux")]
-    if len > c_int::MAX as usize {
+    if len > crate::u32_to_usize(c_int::MAX.unsigned_abs()) {
         return Err(Errno::Inval);
     }
     let Ok(len) = socklen_t::try_from(len) else {
@@ -1387,7 +1406,7 @@ unsafe fn set_raw(socket: Fd, level: c_int, name: c_int, value: *const u8, len: 
 // SAFETY: callers establish the option's write extent, exclusivity and lifetime.
 unsafe fn get_raw(socket: Fd, level: c_int, name: c_int, into: *mut u8, len: usize) -> Result<usize, Errno> {
     #[cfg(target_os = "linux")]
-    if len > c_int::MAX as usize {
+    if len > crate::u32_to_usize(c_int::MAX.unsigned_abs()) {
         return Err(Errno::Inval);
     }
     let Ok(mut got) = socklen_t::try_from(len) else {
@@ -1404,7 +1423,8 @@ unsafe fn get_raw(socket: Fd, level: c_int, name: c_int, into: *mut u8, len: usi
         // The option uses only this extent and retains neither pointer.
         said(unsafe { c::getsockopt(socket.raw(), level, name, into.cast(), ptr::addr_of_mut!(got)) })?;
     }
-    if got as usize > len { Err(Errno::Inval) } else { Ok(got as usize) }
+    let got = crate::u32_to_usize(got);
+    if got > len { Err(Errno::Inval) } else { Ok(got) }
 }
 
 /// `setsockopt` of an `int` option. (On Linux the options blaze's TCP sockets set have the
@@ -1517,7 +1537,7 @@ pub fn peer_pid(socket: Fd) -> Result<pid_t, Errno> {
 // SAFETY: the caller establishes the inline ABI and initialization of the representation.
 pub unsafe fn setsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, value: &T) -> Result<(), Errno> {
     // SAFETY: the shared borrow covers the caller-certified readable representation.
-    unsafe { set_raw(socket, level, name, (value as *const T).cast(), size_of::<T>()) }
+    unsafe { set_raw(socket, level, name, ptr::from_ref(value).cast(), size_of::<T>()) }
 }
 
 /// `getsockopt` of a value of the option's own C type. [`Errno::Inval`] when the system
@@ -1534,7 +1554,7 @@ pub unsafe fn setsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, v
 // SAFETY: the caller establishes the option's byte ABI and validity of partial writes.
 pub unsafe fn getsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, into: &mut T) -> Result<(), Errno> {
     // SAFETY: the exclusive borrow covers the caller-certified output representation.
-    let got = unsafe { get_raw(socket, level, name, (into as *mut T).cast(), size_of::<T>()) }?;
+    let got = unsafe { get_raw(socket, level, name, ptr::from_mut(into).cast(), size_of::<T>()) }?;
     if got != size_of::<T>() {
         return Err(Errno::Inval);
     }
@@ -1727,7 +1747,7 @@ mod tests {
 
     macro_rules! same_value {
         ($($name:ident),* $(,)?) => {
-            $(assert_eq!(i64::from(super::$name), libc::$name as i64, stringify!($name));)*
+            $(assert_eq!(i64::from(super::$name), crate::posix::abi_number(libc::$name), stringify!($name));)*
         };
     }
 
@@ -1776,12 +1796,12 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             same_value!(SOCK_NONBLOCK);
-            assert_eq!(crate::linux::SockFlags::NONBLOCK.bits() as c_int, libc::SOCK_NONBLOCK);
+            assert_eq!(i32::from_ne_bytes(crate::linux::SockFlags::NONBLOCK.bits().to_ne_bytes()), libc::SOCK_NONBLOCK);
         }
         #[cfg(target_os = "linux")]
         {
             same_value!(MSG_CMSG_CLOEXEC, SO_PEERCRED);
-            assert_eq!(MsgFlags::CMSG_CLOSE_ON_EXEC.bits() as c_int, libc::MSG_CMSG_CLOEXEC);
+            assert_eq!(i32::from_ne_bytes(MsgFlags::CMSG_CLOSE_ON_EXEC.bits().to_ne_bytes()), libc::MSG_CMSG_CLOEXEC);
         }
         #[cfg(target_os = "macos")]
         same_value!(LOCAL_PEERTOKEN);
@@ -1799,10 +1819,10 @@ mod tests {
             IP_DONTFRAG,
         );
         // The typed flags are the constants' bits.
-        assert_eq!(MsgFlags::NO_SIGNAL.bits() as c_int, libc::MSG_NOSIGNAL);
-        assert_eq!(MsgFlags::DONT_WAIT.bits() as c_int, libc::MSG_DONTWAIT);
-        assert_eq!(MsgFlags::PEEK.bits() as c_int, libc::MSG_PEEK);
-        assert_eq!(MsgFlags::WAIT_ALL.bits() as c_int, libc::MSG_WAITALL);
+        assert_eq!(i32::from_ne_bytes(MsgFlags::NO_SIGNAL.bits().to_ne_bytes()), libc::MSG_NOSIGNAL);
+        assert_eq!(i32::from_ne_bytes(MsgFlags::DONT_WAIT.bits().to_ne_bytes()), libc::MSG_DONTWAIT);
+        assert_eq!(i32::from_ne_bytes(MsgFlags::PEEK.bits().to_ne_bytes()), libc::MSG_PEEK);
+        assert_eq!(i32::from_ne_bytes(MsgFlags::WAIT_ALL.bits().to_ne_bytes()), libc::MSG_WAITALL);
     }
 
     /// macOS's C declarations (the module `c` exists on macOS only; Linux declares none).
@@ -1868,12 +1888,13 @@ mod tests {
         message.msg_iov = ptr::from_mut(&mut part).cast();
         message.msg_iovlen = 1;
         message.msg_control = control.0.as_mut_ptr().cast();
-        message.msg_controllen = CMSG_SPACE(size_of::<c_int>() as c_uint) as usize;
+        let int_size = c_uint::try_from(size_of::<c_int>()).expect("int size");
+        message.msg_controllen = crate::u32_to_usize(CMSG_SPACE(int_size));
         let header = CMSG_FIRSTHDR(&message);
         assert!(!header.is_null());
         // SAFETY: control is 8-aligned and CMSG_SPACE covers the header and its int.
         unsafe {
-            (*header).cmsg_len = CMSG_LEN(size_of::<c_int>() as c_uint) as usize;
+            (*header).cmsg_len = crate::u32_to_usize(CMSG_LEN(int_size));
             (*header).cmsg_level = SOL_SOCKET;
             (*header).cmsg_type = SCM_RIGHTS;
             CMSG_DATA(header).cast::<c_int>().write_unaligned(a.raw());
@@ -1894,7 +1915,7 @@ mod tests {
         let header = CMSG_FIRSTHDR(&got);
         assert!(!header.is_null());
         assert_eq!(got.msg_flags & MSG_CTRUNC, 0);
-        let expected = CMSG_LEN(size_of::<c_int>() as c_uint) as usize;
+        let expected = crate::u32_to_usize(CMSG_LEN(int_size));
         assert!(got.msg_controllen >= expected && got.msg_controllen <= got_control.0.len());
         // SAFETY: the 8-aligned initialized buffer covers the header and one int.
         // A complete SCM_RIGHTS payload transfers a fresh descriptor to this test.
@@ -1930,14 +1951,14 @@ mod tests {
         let used: u32 = data_lens.iter().map(|&len| CMSG_SPACE(len)).sum();
         let mut ours = msghdr::ZERO;
         ours.msg_control = buffer.0.as_mut_ptr().cast();
-        ours.msg_controllen = used as _;
+        ours.msg_controllen = used.try_into().expect("control length");
         // SAFETY: the buffer is 8-aligned and zeroed. Each step preserves target
         // alignment and the three CMSG_SPACE slots fit within 256 bytes.
         unsafe {
             let mut at = CMSG_FIRSTHDR(&ours);
             for &len in &data_lens {
                 assert!(!at.is_null());
-                (*at).cmsg_len = CMSG_LEN(len) as _;
+                (*at).cmsg_len = CMSG_LEN(len).try_into().expect("control length");
                 (*at).cmsg_level = IPPROTO_IP;
                 (*at).cmsg_type = IP_TOS;
                 at = CMSG_NXTHDR(&ours, at);
@@ -1947,13 +1968,13 @@ mod tests {
         // SAFETY: an all-zero `msghdr` is one; its control is set to the same buffer.
         let mut theirs: libc::msghdr = unsafe { core::mem::zeroed() };
         theirs.msg_control = ours.msg_control;
-        theirs.msg_controllen = used as _;
+        theirs.msg_controllen = used.try_into().expect("control length");
         // SAFETY: both walks share one pointer to the aligned, initialized headers above.
         unsafe {
             let (mut a, mut b) = (CMSG_FIRSTHDR(&ours), libc::CMSG_FIRSTHDR(&theirs));
             while !b.is_null() {
-                assert_eq!(a as usize, b as usize);
-                assert_eq!(CMSG_DATA(a) as usize, libc::CMSG_DATA(b.cast()) as usize);
+                assert_eq!(a.addr(), b.addr());
+                assert_eq!(CMSG_DATA(a).addr(), libc::CMSG_DATA(b.cast()).addr());
                 a = CMSG_NXTHDR(&ours, a);
                 b = libc::CMSG_NXTHDR(&theirs, b);
             }
@@ -1968,19 +1989,19 @@ mod tests {
         let mut buffer = Buffer([0; 65]);
         let mut message = msghdr::ZERO;
         message.msg_control = buffer.0[1..].as_mut_ptr().cast();
-        message.msg_controllen = (2 * CMSG_HEADER) as _;
+        message.msg_controllen = (2 * CMSG_HEADER).try_into().expect("control length");
         let first = CMSG_FIRSTHDR(&message);
         let second = first.wrapping_add(1);
         // SAFETY: two contiguous headers fit in the initialized bytes at offset one.
         unsafe {
-            (&raw mut (*first).cmsg_len).write_unaligned(CMSG_HEADER as _);
+            (&raw mut (*first).cmsg_len).write_unaligned(CMSG_HEADER.try_into().expect("control length"));
             assert_eq!(CMSG_NXTHDR(&message, first), second);
             assert!(CMSG_NXTHDR(&message, second).is_null());
-            (&raw mut (*second).cmsg_len).write_unaligned(CMSG_HEADER as _);
+            (&raw mut (*second).cmsg_len).write_unaligned(CMSG_HEADER.try_into().expect("control length"));
             assert_eq!(CMSG_NXTHDR(&message, first), second);
-            (&raw mut (*second).cmsg_len).write_unaligned((CMSG_HEADER + 1) as _);
+            (&raw mut (*second).cmsg_len).write_unaligned((CMSG_HEADER + 1).try_into().expect("control length"));
             assert!(CMSG_NXTHDR(&message, first).is_null());
-            message.msg_controllen = (2 * CMSG_HEADER + 1) as _;
+            message.msg_controllen = (2 * CMSG_HEADER + 1).try_into().expect("control length");
             assert_eq!(CMSG_NXTHDR(&message, first), second, "final payload without padding");
             (&raw mut (*first).cmsg_len).write_unaligned(!0);
             assert!(CMSG_NXTHDR(&message, first).is_null());
@@ -2003,13 +2024,13 @@ mod tests {
         assert!(getsockopt_int(a, SOL_SOCKET, SO_SNDBUF).expect("SO_SNDBUF") >= 65536);
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(peer_pid(b), Ok(std::process::id() as pid_t));
+            assert_eq!(peer_pid(b), Ok(i32::from_ne_bytes(std::process::id().to_ne_bytes())));
             // SAFETY: `geteuid` has no preconditions.
             assert_eq!(peer_ids(b).map(|(uid, _)| uid), Ok(unsafe { libc::geteuid() }));
             assert!(peer_token(b).is_ok());
         }
         #[cfg(target_os = "linux")]
-        assert_eq!(peer_cred(b).map(|cred| cred.pid as u32), Ok(std::process::id()));
+        assert_eq!(peer_cred(b).map(|cred| u32::from_ne_bytes(cred.pid.to_ne_bytes())), Ok(std::process::id()));
     }
 
     /// A datagram socket bound to the loopback's port 0 reads back an address of its family
@@ -2026,15 +2047,15 @@ mod tests {
             let v4 = unsafe { &mut *ptr::from_mut(&mut at).cast::<sockaddr_in>() };
             #[cfg(target_os = "macos")]
             {
-                v4.sin_len = size_of::<sockaddr_in>() as u8;
+                v4.sin_len = u8::try_from(size_of::<sockaddr_in>()).expect("address length");
             }
-            v4.sin_family = AF_INET as sa_family_t;
+            v4.sin_family = sa_family_t::try_from(AF_INET).expect("address family");
             v4.sin_addr = in_addr { s_addr: u32::from_ne_bytes([127, 0, 0, 1]) };
         }
-        bind(socket, &at, size_of::<sockaddr_in>() as socklen_t).expect("the bind");
+        bind(socket, &at, socklen_t::try_from(size_of::<sockaddr_in>()).expect("address length")).expect("the bind");
         let (named, len) = getsockname(socket).expect("its name");
-        assert_eq!(len as usize, size_of::<sockaddr_in>());
-        assert_eq!(named.ss_family as c_int, AF_INET);
+        assert_eq!(crate::u32_to_usize(len), size_of::<sockaddr_in>());
+        assert_eq!(c_int::from(named.ss_family), AF_INET);
         // SAFETY: initialized storage covers the 16-byte, 4-aligned integer prefix.
         let v4 = unsafe { &*ptr::from_ref(&named).cast::<sockaddr_in>() };
         assert_eq!(v4.sin_addr.s_addr.to_ne_bytes(), [127, 0, 0, 1]);

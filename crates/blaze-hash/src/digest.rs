@@ -83,12 +83,11 @@ pub const fn digest_word<const N: usize>(digest: &[u8; N]) -> u64 {
         const CHECK: () = assert!(M >= 8, "a digest's word is read from its first eight bytes");
     }
     let () = Width::<N>::CHECK;
-    // The width proof guarantees eight rounds, even in a const context.
     let mut remaining: &[u8] = digest;
     let mut word = 0u64;
     let mut shift = 0;
     while let [byte, rest @ ..] = remaining {
-        word |= (*byte as u64) << shift;
+        word |= u64::from_le_bytes([*byte, 0, 0, 0, 0, 0, 0, 0]) << shift;
         shift += 8;
         if shift == 64 {
             break;
@@ -110,6 +109,7 @@ pub const fn fold_part(word: u64, part: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::bounded;
     use core::fmt;
     use std::{collections::BTreeMap, vec::Vec};
 
@@ -309,8 +309,8 @@ mod tests {
         let mut tags = [0usize; 128];
         for at in 0..IDS {
             let word = id_word(&family_id(family, seed, at), plant);
-            buckets[(word & (BUCKETS as u64 - 1)) as usize] += 1;
-            tags[(word >> 57) as usize] += 1;
+            buckets[bounded::<usize>(word & (crate::word64(BUCKETS) - 1))] += 1;
+            tags[bounded::<usize>(word >> 57)] += 1;
         }
         let most = buckets.iter().copied().max().unwrap_or(0);
         if most > MOST_IN_BUCKET {

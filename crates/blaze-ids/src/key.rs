@@ -32,7 +32,7 @@ use blaze_int::Int;
 #[cfg(feature = "roots")]
 use blaze_roots::RelPath;
 
-use crate::producer::{Producer, ProducerId, Row};
+use crate::producer::{Producer, ProducerId};
 use crate::{ContentId, Domain, Fingerprint, b3, hashed};
 
 /// Every form's tag byte (the spec's table, in the same order). A tag is never reused.
@@ -627,30 +627,13 @@ impl KeyPart for Fingerprint {
     }
 }
 
-/// A row's byte in a producer id's part: its `repr(u8)` value, spelled out.
-const fn row_byte(row: Row) -> u8 {
-    match row {
-        Row::Expander => 0,
-        Row::Lowering => 1,
-        Row::BodyChecker => 2,
-        Row::Names => 3,
-        Row::CodeBuilder => 4,
-        Row::Whole => 5,
-        Row::FileItems => 6,
-        Row::Heads => 7,
-        Row::Units => 8,
-        Row::Scripts => 9,
-        Row::Lint => 10,
-        Row::Native => 11,
-    }
-}
-
 impl<P: Producer> KeyPart for ProducerId<P> {
     fn put(&self, w: &mut PartWriter<'_>) {
         let mut b = [0u8; 34];
         let [tag_byte, row, body @ ..] = &mut b;
         *tag_byte = tag::PRODUCER;
-        *row = row_byte(P::ROW);
+        // Row indices are the u8 tags of the producer table.
+        *row = P::ROW.index().narrow_or_stop::<u8>();
         *body = self.id().0;
         w.feed(&b);
     }

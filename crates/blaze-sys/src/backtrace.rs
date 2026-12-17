@@ -63,10 +63,11 @@ pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
     {
         use crate::posix::thread::{KERN_SUCCESS, mach_task_self};
         let mut copied = 0;
+        let dest = crate::usize_to_u64(bytes.as_mut_ptr().expose_provenance());
         // SAFETY: Mach validates the source in this task. The distinct 16-byte
         // destination and size output stay writable throughout the synchronous copy.
         let status = unsafe {
-            crate::macos::cold::mach_vm_read_overwrite()(mach_task_self(), at, 16, bytes.as_mut_ptr() as u64, &mut copied)
+            crate::macos::cold::mach_vm_read_overwrite()(mach_task_self(), at, 16, dest, &mut copied)
         };
         if status != KERN_SUCCESS || copied != 16 {
             return None;
@@ -174,7 +175,7 @@ mod tests {
                 assert_eq!(libc::pthread_attr_destroy(attr.as_mut_ptr()), 0);
                 assert_eq!(status, 0);
             }
-            let low = low as usize;
+            let low = low.addr();
             StackRange { low, high: low + size }
         }
     }
@@ -182,7 +183,7 @@ mod tests {
     #[test]
     fn out_of_stack_frame_is_rejected_even_when_kernel_reads_are_denied() {
         let stack = own_stack();
-        let bounds = Stack { low: stack.low as u64, high: stack.high as u64 };
+        let bounds = Stack { low: crate::usize_to_u64(stack.low), high: crate::usize_to_u64(stack.high) };
         assert_eq!(read_frame(bounds, u64::MAX - 31), None);
         assert_eq!(read_frame(bounds, bounds.high), None);
     }

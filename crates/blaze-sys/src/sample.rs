@@ -19,7 +19,7 @@ use core::{
 
 /// The return addresses a sample keeps past its `pc`: 16 frames, 128 bytes.
 pub const FRAMES: usize = 16;
-const _: () = assert!(FRAMES <= u8::MAX as usize);
+const _: () = assert!(FRAMES < (1usize << u8::BITS));
 
 /// The samples a ring keeps.
 pub const RING: usize = 1024;
@@ -590,7 +590,8 @@ mod tests {
 
     impl Fake<'_> {
         fn read(&self, at: u64) -> u64 {
-            match at.checked_sub(self.base).map(|off| off / 8).and_then(|i| self.words.get(i as usize)) {
+            let index = at.checked_sub(self.base).and_then(|off| usize::try_from(off / 8).ok());
+            match index.and_then(|i| self.words.get(i)) {
                 Some(word) if at % 8 == 0 => *word,
                 Some(_) | None => {
                     self.outside.set(self.outside.get().wrapping_add(1));
@@ -600,7 +601,7 @@ mod tests {
         }
 
         fn stack(&self) -> Stack {
-            Stack { low: self.base, high: self.base + 8 * self.words.len() as u64 }
+            Stack { low: self.base, high: self.base + 8 * crate::usize_to_u64(self.words.len()) }
         }
     }
 
@@ -661,7 +662,7 @@ mod tests {
     fn a_ring_halves_and_stays_uniform() {
         let mut slot = Slot::new();
         let ring: &mut Ring = slot.ring_mut();
-        let n = 5 * super::RING as u64;
+        let n = 5 * crate::usize_to_u64(super::RING);
         for tick in 0..n {
             super::take(ring, false, super::Regs { pc: tick, fp: 0, sp: 0 }, 0, 0, tick, |_| 0, SamplePlant::None);
         }
@@ -669,7 +670,7 @@ mod tests {
         let stride = ring.stride();
         assert!(stride.is_power_of_two() && ring.samples().len() <= super::RING);
         for (k, sample) in ring.samples().iter().enumerate() {
-            assert_eq!(sample.tick, k as u64 * stride, "kept sample {k} is not on the stride");
+            assert_eq!(sample.tick, crate::usize_to_u64(k) * stride, "kept sample {k} is not on the stride");
         }
     }
 

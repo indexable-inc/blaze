@@ -9,7 +9,7 @@
 use core::mem::size_of;
 
 use crate::fs_watch::{WatchEvent, WatchEventKind, WatchToken};
-use crate::{CoreTicks, Errno, Timespec};
+use crate::{CoreTicks, Errno, Timespec, u32_to_usize, u128_from_u64, usize_to_u64};
 
 /// 4 KiB page size used for WHPX guest-physical address and host RAM alignment.
 pub const WHPX_PAGE_SIZE: u64 = 4096;
@@ -215,13 +215,6 @@ pub const fn qpc_to_timespec(ticks: i64, freq: i64) -> Option<Timespec> {
     Some(Timespec { sec, nsec })
 }
 
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn u128_from_u64(v: u64) -> u128 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
-    u128::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0])
-}
-
 /// Converts Win32 `GetSystemTimes` 100 ns counters into [`CoreTicks`].
 ///
 /// On Windows, `lpKernelTime` INCLUDES `lpIdleTime` (processthreadsapi.h), so `system` is
@@ -253,20 +246,6 @@ pub const fn map_windows_file_action(action: u32) -> (WatchEventKind, bool) {
         4 => (WatchEventKind::RENAME, true),             // FILE_ACTION_RENAMED_OLD_NAME
         5 => (WatchEventKind::RENAME, false),            // FILE_ACTION_RENAMED_NEW_NAME
         _ => (WatchEventKind::ATTRIB, false),
-    }
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn u32_to_usize(v: u32) -> usize {
-    let [b0, b1, b2, b3] = v.to_le_bytes();
-    #[cfg(target_pointer_width = "64")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        usize::from_le_bytes([b0, b1, b2, b3])
     }
 }
 
@@ -373,20 +352,6 @@ pub const fn whpx_validate_gpa_mapping(
         return Err(WhvMapRangeError::OutOfBounds);
     }
     Ok(())
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-const fn usize_to_u64(v: usize) -> u64 {
-    #[cfg(target_pointer_width = "64")]
-    {
-        u64::from_le_bytes(v.to_le_bytes())
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-        let [b0, b1, b2, b3] = v.to_le_bytes();
-        u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-    }
 }
 
 // ---- UTF-16 to UTF-8 (zero-alloc, nopanic) ---------------------------------------------------
@@ -965,20 +930,24 @@ mod tests {
         assert!(validate_beneath_relative_utf16(&utf16(".")).is_err());
         assert!(validate_beneath_relative_utf16(&utf16("a\\\\b")).is_err());
         assert!(validate_beneath_relative_utf16(&utf16("a\\")).is_err());
-        let with_nul = [b'a' as u16, 0, b'b' as u16];
+        let with_nul = [u16::from(b'a'), 0, u16::from(b'b')];
         assert!(validate_beneath_relative_utf16(&with_nul).is_err());
     }
 
     #[test]
     fn filetime_and_qpc_conversions_are_exact() {
         // Unix epoch 1970-01-01T00:00:00Z = 11_644_473_600 * 10_000_000 ticks.
+        let convert = |ticks: u64| {
+            let [a, b, c, d, e, f, g, h] = ticks.to_le_bytes();
+            filetime_to_unix_timespec(u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
+        };
         let unix_epoch_ticks = WINDOWS_TO_UNIX_EPOCH_SECS * FILETIME_TICKS_PER_SEC;
-        let ts = filetime_to_unix_timespec(unix_epoch_ticks as u32, (unix_epoch_ticks >> 32) as u32);
+        let ts = convert(unix_epoch_ticks);
         assert_eq!(ts, Timespec { sec: 0, nsec: 0 });
 
         // 1970-01-01T00:00:01.234567800Z
         let t1 = unix_epoch_ticks + FILETIME_TICKS_PER_SEC + 2_345_678;
-        let ts1 = filetime_to_unix_timespec(t1 as u32, (t1 >> 32) as u32);
+        let ts1 = convert(t1);
         assert_eq!(ts1, Timespec { sec: 1, nsec: 234_567_800 });
 
         // QPC: 10 MHz clock, 15_000_000 ticks = 1.5s.

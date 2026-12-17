@@ -289,8 +289,8 @@ impl TermiosGuard {
         &self.saved
     }
 
-    /// Restores the saved `termios` settings immediately; subsequent calls and [`Drop`] become
-    /// no-ops.
+    /// Restores the saved settings immediately, retrying one interrupted ioctl.
+    /// Subsequent calls and Drop are no-ops.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn restore(&mut self) -> Result<(), TtyError> {
@@ -298,16 +298,17 @@ impl TermiosGuard {
             return Ok(());
         }
         self.restored = true;
-        set_termios(self.fd, &self.saved)
+        match set_termios(self.fd, &self.saved) {
+            Err(TtyError::Os { errno: Errno::Intr, .. }) => set_termios(self.fd, &self.saved),
+            result => result,
+        }
     }
 }
 
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
-        if !self.restored {
-            self.restored = true;
-            let _ = set_termios(self.fd, &self.saved);
-        }
+        // Only explicit restore can report an OS failure to the caller.
+        let _ = self.restore();
     }
 }
 
@@ -609,7 +610,8 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
         // SAFETY: `TIOCGPTPEER` interprets its third argument as `open(2)` flags (an integer,
         // not a pointer) and returns a newly opened slave file descriptor.
         let slave_raw = unsafe {
-            fdctl::ioctl(master.fd(), TIOCGPTPEER, open_flags.bits() as usize as *mut core::ffi::c_void)
+            let flags = crate::u32_to_usize(open_flags.bits());
+            fdctl::ioctl(master.fd(), TIOCGPTPEER, core::ptr::without_provenance_mut::<core::ffi::c_void>(flags))
         }
         .map_err(|errno| TtyError::Os { op: "TIOCGPTPEER", errno })?;
         // SAFETY: `TIOCGPTPEER` returned a newly opened owned descriptor.
@@ -638,12 +640,12 @@ mod tests {
     #[test]
     fn darwin_termios_layout_and_ioctls_match_libc() {
         assert_eq!(core::mem::size_of::<Termios>(), core::mem::size_of::<libc::termios>());
-        assert_eq!(0x8008_7467u64, u64::from(libc::TIOCSWINSZ as u32));
-        assert_eq!(0x4048_7413u64, u64::from(libc::TIOCGETA as u32));
-        assert_eq!(0x8048_7414u64, u64::from(libc::TIOCSETA as u32));
-        assert_eq!(0x2000_7452u64, u64::from(libc::TIOCPTYUNLK as u32));
-        assert_eq!(0x4080_7453u64, u64::from(libc::TIOCPTYGNAME as u32));
-        assert_eq!(0x2000_7454u64, u64::from(libc::TIOCPTYGRANT as u32));
+        assert_eq!(0x8008_7467u64, u64::from(libc::TIOCSWINSZ));
+        assert_eq!(0x4048_7413u64, u64::from(libc::TIOCGETA));
+        assert_eq!(0x8048_7414u64, u64::from(libc::TIOCSETA));
+        assert_eq!(0x2000_7452u64, u64::from(libc::TIOCPTYUNLK));
+        assert_eq!(0x4080_7453u64, u64::from(libc::TIOCPTYGNAME));
+        assert_eq!(0x2000_7454u64, u64::from(libc::TIOCPTYGRANT));
     }
 
     /// Real OS PTY allocation (`/dev/ptmx`) requires device access outside the default Seatbelt

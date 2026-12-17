@@ -621,7 +621,7 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     let me = pthread_self();
     // SAFETY: `me` is the calling thread, alive for the call; both read its own record.
     let (top, size) = unsafe { (pthread_get_stackaddr_np(me), pthread_get_stacksize_np(me)) };
-    let high = top as usize;
+    let high = top.addr();
     let low = high.checked_sub(size).ok_or(Errno::Range)?;
     if low == high { return Err(Errno::Range); }
     Ok(StackRange { low, high })
@@ -681,7 +681,7 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     use crate::linux::{CWD, OpenFlags, openat, read};
 
     let local = 0u8;
-    let sp = core::hint::black_box(core::ptr::addr_of!(local)) as usize;
+    let sp = core::hint::black_box(core::ptr::addr_of!(local)).addr();
     let file = openat(
         CWD,
         crate::Path::new(cstr!("/proc/self/maps")),
@@ -766,7 +766,7 @@ pub fn stack_high_water() -> Result<usize, Errno> {
     let range = this_thread_stack()?;
     let mut words = [0usize; 256];
     let mut copied = 0u64;
-    let below = (words.as_ptr() as usize).min(core::ptr::addr_of!(copied) as usize);
+    let below = words.as_ptr().addr().min(core::ptr::addr_of!(copied).addr());
     if below < range.low || below >= range.high {
         return Err(Errno::Range);
     }
@@ -774,15 +774,15 @@ pub fn stack_high_water() -> Result<usize, Errno> {
     let mut at = range.low;
     while below.saturating_sub(at) >= word {
         let count = (below.saturating_sub(at) / word).min(words.len());
-        let bytes = count.saturating_mul(word) as u64;
+        let bytes = crate::usize_to_u64(count.saturating_mul(word));
         copied = 0;
         // SAFETY: Mach samples numeric VM addresses, including dead or uninitialized
         // stack slots, without a Rust load. Both outputs are exclusive and above the
         // source. The bounded copy must fill every inspected word before use.
         let status = unsafe {
             crate::macos::cold::mach_vm_read_overwrite()(
-                super::mach_task_self(), at as u64, bytes,
-                words.as_mut_ptr() as usize as u64, core::ptr::addr_of_mut!(copied),
+                super::mach_task_self(), crate::usize_to_u64(at), bytes,
+                crate::usize_to_u64(words.as_mut_ptr().expose_provenance()), core::ptr::addr_of_mut!(copied),
             )
         };
         if status != 0 || copied != bytes {
@@ -816,6 +816,6 @@ pub fn thread_id() -> u64 {
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux::sample::gettid() as u64
+        u64::from_ne_bytes(i64::from(crate::linux::sample::gettid()).to_ne_bytes())
     }
 }

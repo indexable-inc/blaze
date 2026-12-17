@@ -66,7 +66,7 @@ const PR_GET_AUXV: usize = 0x4155_5856;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn prctl_get_auxv(into: &mut [u8]) -> Result<usize, crate::Errno> {
-    let dst = if into.is_empty() { 0 } else { into.as_mut_ptr() as usize };
+    let dst = if into.is_empty() { 0 } else { into.as_mut_ptr().expose_provenance() };
     // SAFETY: null with zero length queries the size. Otherwise `into` is writable for the
     // supplied length and lives through this call. In either case the
     // kernel copies at most that many and keeps no pointer. The fourth and fifth arguments are
@@ -210,7 +210,7 @@ mod tests {
             libc::AT_SYSINFO_EHDR,
         ];
         for (ours, libcs) in ours.into_iter().zip(libcs) {
-            assert_eq!(ours, libcs as u64);
+            assert_eq!(ours, u64::from(libcs));
         }
     }
 
@@ -226,7 +226,7 @@ mod tests {
         };
         for &key in keys {
             // SAFETY: `getauxval` takes a number and reads the C library's saved vector.
-            let libcs = unsafe { libc::getauxval(key as libc::c_ulong) } as u64;
+            let libcs = unsafe { libc::getauxval(key) };
             // `getauxval` says 0 for a key the vector lacks.
             assert_eq!(table.get(key).unwrap_or(0), libcs, "key {key}");
         }
@@ -245,9 +245,9 @@ mod tests {
         let mut torn = bytes_of(&[(AT_PAGESZ, 4096)]);
         torn.extend_from_slice(&[0; 8]);
         assert_eq!(Auxv::from_bytes(&torn), Err(AuxvError::Malformed));
-        let full: std::vec::Vec<(u64, u64)> = (0..CAP as u64).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
+        let full: std::vec::Vec<(u64, u64)> = (0..super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
         assert_eq!(Auxv::from_bytes(&bytes_of(&full)).unwrap().pairs().len(), CAP);
-        let over: std::vec::Vec<(u64, u64)> = (0..=CAP as u64).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
+        let over: std::vec::Vec<(u64, u64)> = (0..=super::super::raw::wide(CAP)).map(|at| (at + 100, at)).chain([(AT_NULL, 0)]).collect();
         assert_eq!(Auxv::from_bytes(&bytes_of(&over)), Err(AuxvError::TooLong));
         // Bytes past the end are not read.
         let mut tail = bytes_of(&[(AT_PAGESZ, 4096), (AT_NULL, 0)]);

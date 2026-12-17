@@ -330,7 +330,7 @@ const fn local_flush(class: usize) -> u8 {
 const fn batch_size(class: usize) -> usize {
     let size = class_size(class);
     let n = 8192 / size;
-    let max = local_flush(class) as usize;
+    let max = crate::index(u32::from_le_bytes([local_flush(class), 0, 0, 0]));
     if n < 4 {
         4
     } else if n > max {
@@ -639,7 +639,7 @@ impl LargeState {
         if idx >= self.node_cap {
             crate::sync::abort();
         }
-        base.as_ptr().wrapping_add(idx as usize)
+        base.as_ptr().wrapping_add(crate::index(idx))
     }
 
     #[inline]
@@ -1247,7 +1247,7 @@ const _: () = {
     let mut c = 0;
     while c < LOCAL_CLASSES {
         assert!(local_flush(c) < local_high_water(c));
-        assert!(batch_size(c) <= local_flush(c) as usize);
+        assert!(batch_size(c) <= crate::index(u32::from_le_bytes([local_flush(c), 0, 0, 0])));
         c += 1;
     }
 };
@@ -1284,14 +1284,14 @@ impl Root {
         let region = Region::reserve(small_req, opts.tag)?;
         let large_region = Region::reserve(large_req, opts.tag)?;
         assert!(
-            crate::align::is_aligned(region.base().as_ptr() as usize, MAX_ALIGN),
+            crate::align::is_aligned(region.base().as_ptr().addr(), MAX_ALIGN),
             "blaze_mem::Root ({}): the kernel's small reservation at {:p} is not aligned to {MAX_ALIGN} bytes, which \
              every region's granule is: offsets would not be aligned as addresses",
             opts.tag,
             region.base()
         );
         assert!(
-            crate::align::is_aligned(large_region.base().as_ptr() as usize, MAX_ALIGN),
+            crate::align::is_aligned(large_region.base().as_ptr().addr(), MAX_ALIGN),
             "blaze_mem::Root ({}): the kernel's large reservation at {:p} is not aligned to {MAX_ALIGN} bytes, which \
              every region's granule is: offsets would not be aligned as addresses",
             opts.tag,
@@ -1479,10 +1479,17 @@ impl Root {
                 *head.get_mut() = 0;
             }
         }
-        if small_committed != 0 {
-            // A refused discard leaves the pages committed: memory held, nothing broken.
-            let _ = self.region.discard_after(0);
-        }
+        // A refused discard restores the old prefix. A placement failure after
+        // remapping leaves it empty. Count pages by the actual outcome in either case.
+        let discard = |region: &mut Region, before: usize| {
+            if before != 0 {
+                if let Err(error) = region.discard_after(0) {
+                    let after = region.committed();
+                    debug_assert!(after == before || after == 0, "partial discard: {error}");
+                }
+            }
+        };
+        discard(&mut self.region, small_committed);
         *self.large.0.meta_committed.get_mut() = 0;
         if let Some(mut meta) = core::mem::replace(
             &mut self.large.0.meta,
@@ -1490,13 +1497,9 @@ impl Root {
         )
         .into_inner()
         {
-            if meta.committed() != 0 {
-                let _ = meta.discard_after(0);
-            }
-            *self.large.0.meta_committed.get_mut() = meta.committed();
-            let _ = crate::sync::once_value(
-                self.large.0.meta.get_or_try_init(|| Ok::<Region, core::convert::Infallible>(meta)),
-            );
+            discard(&mut meta, meta_committed);
+            let installed = crate::sync::set_once(&self.large.0.meta, meta);
+            *self.large.0.meta_committed.get_mut() = installed.committed();
         }
         (small_committed - self.region.committed())
             + (large_committed - self.large_region.committed())
@@ -1517,11 +1520,11 @@ impl Root {
     /// blocks, `[reserved/2, reserved)` for large extents), if it is in it: the same on every run
     /// of the same calls on one thread (see the module).
     pub fn offset_of(&self, ptr: NonNull<u8>) -> Option<usize> {
-        let small_at = (ptr.as_ptr() as usize).wrapping_sub(self.region.base().as_ptr() as usize);
+        let small_at = ptr.as_ptr().addr().wrapping_sub(self.region.base().as_ptr().addr());
         if small_at < self.region.reserved() {
             return Some(small_at);
         }
-        let large_at = (ptr.as_ptr() as usize).wrapping_sub(self.large_region.base().as_ptr() as usize);
+        let large_at = ptr.as_ptr().addr().wrapping_sub(self.large_region.base().as_ptr().addr());
         if large_at < self.large_region.reserved() {
             return Some(self.region.reserved() + large_at);
         }
@@ -1538,7 +1541,7 @@ impl Root {
     /// Offset of a small/medium block inside `self.region`; panics if given to the wrong allocator.
     #[track_caller]
     fn small_block_at(&self, ptr: NonNull<u8>) -> usize {
-        let at = (ptr.as_ptr() as usize).wrapping_sub(self.region.base().as_ptr() as usize);
+        let at = ptr.as_ptr().addr().wrapping_sub(self.region.base().as_ptr().addr());
         if at < self.region.reserved() {
             return at;
         }
@@ -1554,7 +1557,7 @@ impl Root {
     /// Offset of a large extent inside `self.large_region`; panics if given to the wrong allocator.
     #[track_caller]
     fn large_block_at(&self, ptr: NonNull<u8>) -> usize {
-        let at = (ptr.as_ptr() as usize).wrapping_sub(self.large_region.base().as_ptr() as usize);
+        let at = ptr.as_ptr().addr().wrapping_sub(self.large_region.base().as_ptr().addr());
         if at < self.large_region.reserved() {
             return at;
         }
@@ -1940,7 +1943,7 @@ impl Root {
                     idx -= 1;
                     let mut slot = ExtentNode::EMPTY;
                     slot.bin_next = head;
-                    let off = (idx as usize) * size_of::<ExtentNode>();
+                    let off = crate::index(idx) * size_of::<ExtentNode>();
                     // SAFETY: `off + size_of::<ExtentNode>() <= want_bytes <= meta.committed()`,
                     // `meta.base()` is 64 KiB aligned and `size_of::<ExtentNode>()` is a multiple
                     // of `align_of::<ExtentNode>()`, and the state guard excludes other writers.
@@ -2569,7 +2572,7 @@ impl Root {
                 let n = state.node(cur);
                 assert_eq!(n.in_use, 1);
                 assert_eq!(n.purged, 0);
-                assert_eq!(n.bin as usize, b);
+                assert_eq!(usize::from(n.bin), b);
                 assert_eq!(large_bin_of(n.len), b);
                 assert_eq!(n.bin_prev, prev_idx);
                 bin_warm += n.len;
@@ -2586,7 +2589,7 @@ impl Root {
                 let n = state.node(cur);
                 assert_eq!(n.in_use, 1);
                 assert_eq!(n.purged, 1);
-                assert_eq!(n.bin as usize, b);
+                assert_eq!(usize::from(n.bin), b);
                 assert_eq!(large_bin_of(n.len), b);
                 assert_eq!(n.bin_prev, prev_idx);
                 bin_cold += n.len;
@@ -3001,6 +3004,8 @@ mod magazine_tests {
     use core::alloc::{Allocator, Layout};
     use std::{sync::mpsc, thread};
 
+    use blaze_own::{DropWith, LinearGuard, cap};
+
     use super::{LiveAtDrop, Root, RootOpts, SHARDS, Shard, Tag};
 
     #[test]
@@ -3018,8 +3023,9 @@ mod magazine_tests {
         thread::scope(|scope| {
             for tid in 0..WORKERS {
                 scope.spawn(move || {
-                    let mut held: blaze_own::Vec<(core::ptr::NonNull<u8>, Layout, u8), _> =
-                        blaze_own::Vec::with_capacity_in(96, shared);
+                    let local = shared.local();
+                    let items = with alloc = local { cap::Vec::with_capacity(96) };
+                    let mut held = LinearGuard::new(items, |items| items.drop_with(local));
                     for round in 0..5usize {
                         let sz = [16usize, 64, 256, 512, 1024, 2048, 4096][(tid + round) % 7];
                         let layout = Layout::from_size_align(sz, 16).expect("layout");
@@ -3028,15 +3034,19 @@ mod magazine_tests {
                             let fill = u8::try_from((tid.wrapping_add(i).wrapping_add(round)) & 0xff).unwrap_or(0);
                             // SAFETY: `ptr` is uniquely owned and `sz` bytes long.
                             unsafe { core::ptr::write_bytes(ptr.as_ptr(), fill, sz) };
-                            held.push((ptr, layout, fill));
+                            let item = LinearGuard::new((ptr, layout, fill), |(ptr, layout, _)| {
+                                // SAFETY: the guard owns this allocation from shared, even on unwind.
+                                unsafe { shared.deallocate(ptr, layout) };
+                            });
+                            with alloc = local { held.push(item); }
                         }
-                        for (ptr, layout, fill) in held.drain(..) {
+                        for item in held.as_slice() {
+                            let (ptr, layout, fill) = **item;
                             // SAFETY: `ptr` is still live with `layout.size()` initialized bytes.
                             let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), layout.size()) };
                             assert!(bytes.iter().all(|&b| b == fill), "data integrity on thread {tid}");
-                            // SAFETY: `ptr` was allocated from `shared` with `layout`.
-                            unsafe { shared.deallocate(ptr, layout) };
                         }
+                        held.clear();
                     }
                     // Also churn short-lived allocations.
                     let small = Layout::from_size_align(48, 16).expect("layout");

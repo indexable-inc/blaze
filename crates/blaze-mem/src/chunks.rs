@@ -1089,9 +1089,9 @@ pub(crate) mod test_support {
         let check_counts = |mags: &[ChunkMagazine; WORKERS], held: &[Vec<u32>; WORKERS]| {
             let held_n: usize = held.iter().map(Vec::len).sum();
             let mag_n: usize = mags.iter().map(|m| usize::from(m.len.get())).sum();
-            let warm_n = space.warm_count.0.load(Ordering::Relaxed) as usize;
-            let cold_n = space.cold_count.0.load(Ordering::Relaxed) as usize;
-            let carved_n = space.carved.0.load(Ordering::Relaxed) as usize;
+            let warm_n = crate::index(space.warm_count.0.load(Ordering::Relaxed));
+            let cold_n = crate::index(space.cold_count.0.load(Ordering::Relaxed));
+            let carved_n = crate::index(space.carved.0.load(Ordering::Relaxed));
             assert_eq!(
                 held_n + mag_n + warm_n + cold_n,
                 carved_n,
@@ -1100,8 +1100,8 @@ pub(crate) mod test_support {
         };
 
         for step in 0..steps {
-            let w = (rng.next_u64() as usize) % WORKERS;
-            let op = (rng.next_u64() as usize) % 10;
+            let w = crate::tests::low_word(rng.next_u64()) % WORKERS;
+            let op = crate::tests::low_word(rng.next_u64()) % 10;
             match op {
                 0..=4 => {
                     // Take a chunk through worker `w`'s magazine.
@@ -1217,16 +1217,13 @@ pub(crate) mod test_support {
         // down to `keep = 4` in a single batch (`24 - 4 = 20` chunks purged).
         let mut rest = taken[12..].to_vec();
         rest.reverse();
-        let before_other =
-            blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
+        let before = blaze_meter::Meter::now();
         space.give(&rest);
-        let after_other =
-            blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
+        let (purge_calls, _) = before.used().expect("same thread").calls(blaze_meter::Call::Other);
         assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 4);
         assert_eq!(space.cold_count.0.load(Ordering::Relaxed), CHUNKS - 4);
         // 20 contiguous chunks sorted and coalesced into at most a couple of purge syscalls
         // (far fewer than 20 per-chunk madvise calls).
-        let purge_calls = after_other - before_other;
         assert!(
             purge_calls < 20,
             "coalesced purge of 20 chunks made {purge_calls} calls (expected < 20)"
@@ -1331,11 +1328,11 @@ mod tests {
             matches!(space.take(), Err(MemError::Exhausted { .. })),
             "past the space's count a carve is refused"
         );
-        let mut at: Vec<usize> = taken.iter().map(|local| space.segments.at(*local).as_ptr() as usize).collect();
+        let mut at: Vec<usize> = taken.iter().map(|local| space.segments.at(*local).as_ptr().addr()).collect();
         assert!(at.iter().all(|a| a % crate::os::RESERVE_ALIGN == 0));
         for &local in &taken {
             // SAFETY: the chunk is the test's, committed whole: its last byte is written.
-            unsafe { space.segments.at(local).add(CHUNK - 1).write(local as u8) };
+            unsafe { space.segments.at(local).add(CHUNK - 1).write(u8::try_from(local).expect("test chunk")) };
         }
         at.sort_unstable();
         assert!(at.windows(2).all(|w| w[1] - w[0] >= CHUNK), "no two chunks overlap");
@@ -1369,11 +1366,11 @@ mod tests {
         );
         assert_eq!(
             space.cached(),
-            Cached { warm: CHUNK as u64, cold: 0 },
+            Cached { warm: crate::tag::as_u64(CHUNK), cold: 0 },
             "its pages are resident: none of its bytes come off the footprint"
         );
         assert!(space.cache_purged(given, CHUNK), "a purge that gave the chunk back makes it cold");
-        assert_eq!(space.cached(), Cached { warm: CHUNK as u64, cold: CHUNK as u64 });
+        assert_eq!(space.cached(), Cached { warm: crate::tag::as_u64(CHUNK), cold: crate::tag::as_u64(CHUNK) });
         assert_eq!(
             space.take().expect("a chunk"),
             kept,
@@ -1420,7 +1417,7 @@ mod tests {
             give(c3, Tag::Solver);
         });
         assert!(
-            cached().warm >= 3 * (CHUNK as u64) || trim() >= 3,
+            cached().warm >= 3 * (crate::tag::as_u64(CHUNK)) || trim() >= 3,
             "exiting thread must drain its TLS magazine back into Space::warm"
         );
     }

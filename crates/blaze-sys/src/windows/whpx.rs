@@ -560,7 +560,7 @@ impl WhvVirtualProcessor<'_> {
             WHvRunVirtualProcessor(
                 self.partition.0,
                 self.vp_index,
-                (exit as *mut WHV_RUN_VP_EXIT_CONTEXT).cast(),
+                core::ptr::from_mut(exit).cast(),
                 size,
             )
         })

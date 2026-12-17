@@ -485,7 +485,7 @@ mod imp {
 
             let change = io::Kevent {
                 ident: usize::try_from(fd.fd().raw())
-                    .map_err(|_| WatchError::Sys { op: "kevent(descriptor)", errno: Errno::Overflow })?,
+                    .map_err(|cause| WatchError::Sys { op: "kevent(descriptor)", errno: crate::overflow(cause) })?,
                 filter: io::Filter::VNODE,
                 flags: io::KeventFlags::ADD
                     .with(io::KeventFlags::CLEAR)
@@ -493,8 +493,7 @@ mod imp {
                     .with(io::KeventFlags::RECEIPT),
                 fflags: VNODE_NOTES,
                 data: 0,
-                udata: usize::try_from(token.0)
-                    .map_err(|_| WatchError::Sys { op: "kevent(watch token)", errno: Errno::Overflow })?,
+                udata: crate::u32_to_usize(token.0),
             };
             let mut receipt = [MaybeUninit::<io::Kevent>::uninit(); 1];
             let got = io::kevent_uninit(self.kq.fd(), &[change], &mut receipt, Some(Timespec::ZERO))
@@ -509,7 +508,7 @@ mod imp {
             }
             if data != 0 {
                 let code = u16::try_from(data)
-                    .map_err(|_| WatchError::Sys { op: "kevent(receipt errno)", errno: Errno::Overflow })?;
+                    .map_err(|cause| WatchError::Sys { op: "kevent(receipt errno)", errno: crate::overflow(cause) })?;
                 return Err(WatchError::Sys {
                     op: "kevent(EVFILT_VNODE)",
                     errno: Errno::from_raw(code),
@@ -552,7 +551,7 @@ mod imp {
                 }
                 let fflags = ev.fflags;
                 let token = u32::try_from(ev.udata)
-                    .map_err(|_| WatchError::Sys { op: "kevent(watch token)", errno: Errno::Overflow })?;
+                    .map_err(|cause| WatchError::Sys { op: "kevent(watch token)", errno: crate::overflow(cause) })?;
                 let mut kind = WatchEventKind::NONE;
                 if fflags.contains(io::NoteFlags::WRITE) {
                     kind = kind.with(WatchEventKind::WRITE);
@@ -828,7 +827,10 @@ mod imp {
     fn wide_path<'a>(bytes: &[u8], out: &'a mut [u16]) -> Result<WideCStr<'a>, WatchError> {
         let invalid = WatchError::Sys { op: "utf8_to_wide", errno: Errno::Inval };
         let too_long = WatchError::Sys { op: "utf8_to_wide", errno: Errno::NameTooLong };
-        let text = core::str::from_utf8(bytes).map_err(|_| invalid)?;
+        let text = core::str::from_utf8(bytes).map_err(|cause| {
+            let op = if cause.error_len().is_some() { "utf8_to_wide(invalid sequence)" } else { "utf8_to_wide(truncated)" };
+            WatchError::Sys { op, errno: Errno::Inval }
+        })?;
         let mut len = 0usize;
         for unit in text.encode_utf16() {
             *out.get_mut(len).ok_or(too_long)? = unit;
@@ -1248,7 +1250,9 @@ mod tests {
 
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("blaze-sys-fs-watch-test-{pid}"));
-        let _ = fs::remove_dir_all(&dir);
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "remove stale test directory: {error}");
+        }
         fs::create_dir_all(&dir).expect("create temp test dir");
         let file = dir.join("app.rs");
         fs::write(&file, b"fn tick() -> i32 { 1 }\n").expect("write initial file");
@@ -1329,6 +1333,6 @@ mod tests {
         assert!(watcher.unwatch(WatchToken(10)));
         assert_eq!(watcher.len(), 1);
         drop(watcher);
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove watch directory");
     }
 }

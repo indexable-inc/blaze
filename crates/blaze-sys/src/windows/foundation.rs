@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn the_codes_are_winerror_h_s() {
         assert_eq!((ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_HANDLE_EOF), (997, 995, 38));
-        assert_eq!(STATUS_COMMITMENT_LIMIT as u32, 0xC000_012D);
+        assert_eq!(u32::from_ne_bytes(STATUS_COMMITMENT_LIMIT.to_ne_bytes()), 0xC000_012D);
         assert_eq!(WAIT_FAILED, u32::MAX);
     }
 }

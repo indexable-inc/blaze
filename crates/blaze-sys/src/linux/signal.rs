@@ -187,7 +187,7 @@ pub fn get_action(signal: u32) -> Result<SigAction, Errno> {
     // SAFETY: no new action (null); `old` is a live kernel `sigaction` the kernel writes and
     // keeps no pointer to; the set's size is the kernel's own.
     raw::check(unsafe {
-        raw::syscall4(nr::RT_SIGACTION, signal as usize, 0, core::ptr::addr_of_mut!(old) as usize, size_of::<SigSet>())
+        raw::syscall4(nr::RT_SIGACTION, raw::unsigned(signal), 0, core::ptr::addr_of_mut!(old).expose_provenance(), size_of::<SigSet>())
     })?;
     Ok(old)
 }
@@ -217,9 +217,9 @@ pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, E
     raw::check(unsafe {
         raw::syscall4(
             nr::RT_SIGACTION,
-            signal as usize,
-            core::ptr::addr_of!(new) as usize,
-            core::ptr::addr_of_mut!(old) as usize,
+            raw::unsigned(signal),
+            core::ptr::addr_of!(new).expose_provenance(),
+            core::ptr::addr_of_mut!(old).expose_provenance(),
             size_of::<SigSet>(),
         )
     })?;
@@ -234,7 +234,7 @@ pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, E
 pub fn alt_stack() -> Result<Stack, Errno> {
     let mut current = Stack::DISABLED;
     // SAFETY: no new stack (null); `current` is a live `stack_t` the kernel writes.
-    raw::check(unsafe { raw::syscall2(nr::SIGALTSTACK, 0, core::ptr::addr_of_mut!(current) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::SIGALTSTACK, 0, core::ptr::addr_of_mut!(current).expose_provenance()) })?;
     Ok(current)
 }
 
@@ -256,7 +256,7 @@ pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
     // SAFETY: `stack` and `before` are live `stack_t`s, read and written and not kept; the
     // memory `stack` names is the caller's.
     raw::check(unsafe {
-        raw::syscall2(nr::SIGALTSTACK, stack as *const _ as usize, core::ptr::addr_of_mut!(before) as usize)
+        raw::syscall2(nr::SIGALTSTACK, core::ptr::from_ref(stack).expose_provenance(), core::ptr::addr_of_mut!(before).expose_provenance())
     })?;
     Ok(before)
 }
@@ -269,7 +269,7 @@ pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
 #[blaze::nopanic]
 pub fn tgkill(tgid: i32, tid: i32, signal: u32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::TGKILL, tgid as isize as usize, tid as isize as usize, signal as usize) })
+    raw::check(unsafe { raw::syscall3(nr::TGKILL, raw::signed(tgid), raw::signed(tid), raw::unsigned(signal)) })
         .map(|_| ())
 }
 

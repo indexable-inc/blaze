@@ -15,7 +15,7 @@
 use core::alloc::Allocator;
 
 use blaze_int::{Int, idx};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec as OwnVec, cap::Vec as CapVec};
 
 use crate::rng::{SplitMix64, mix};
 
@@ -75,7 +75,7 @@ pub struct Fuse8<A: Allocator> {
     /// Slots the first of a key's three slots falls in: the segment count times its length.
     first_slots: u32,
     /// `first_slots` plus two segments.
-    fingerprints: OwnVec<u8, A>,
+    fingerprints: blaze_own::Box<[u8], A>,
 }
 
 impl<A: Allocator, B: Allocator> PartialEq<Fuse8<B>> for Fuse8<A> {
@@ -83,7 +83,7 @@ impl<A: Allocator, B: Allocator> PartialEq<Fuse8<B>> for Fuse8<A> {
         self.seed == other.seed
             && self.segment_length == other.segment_length
             && self.first_slots == other.first_slots
-            && self.fingerprints.as_slice() == other.fingerprints.as_slice()
+            && *self.fingerprints == *other.fingerprints
     }
 }
 
@@ -103,7 +103,9 @@ impl<A: Allocator + Clone> Fuse8<A> {
     /// Panics if the filter outgrows its 32-bit slot space or addressable storage.
     pub fn of_in(keys: &[u64], alloc: A) -> Fuse8<A> {
         // alloc: a build's scratch, the keys sorted once per build
-        let mut keys = OwnVec::from_slice_in(keys, alloc.clone());
+        let erased = Erased::new(&alloc);
+        let cx = erased.handle();
+        let mut keys = LinearGuard::new(with alloc = cx { CapVec::from_slice(keys) }, |v| v.drop_with(cx));
         keys.sort_unstable();
         keys.dedup();
         let (segment_length, mut segments) =
@@ -118,13 +120,10 @@ impl<A: Allocator + Clone> Fuse8<A> {
                 segment_length,
                 first_slots,
                 // alloc: the filter's fingerprints, once per seed tried
-                fingerprints: OwnVec::from_elem_in(
-                    0,
-                    idx(total_slots),
-                    alloc.clone(),
-                ),
+                fingerprints: crate::boxed_table(idx(total_slots), alloc.clone(), || 0),
             };
-            if filter.fill(&keys, alloc.clone()) {
+            let filled = with alloc = cx { filter.fill(keys.as_slice()) };
+            if filled {
                 return filter;
             }
             failed += 1;
@@ -147,7 +146,8 @@ impl<A: Allocator + Clone> Fuse8<A> {
         let (length, count) = crate::split_prefix::<4>(rest).ok_or(FuseError::ShortHeader)?;
         let seed = u64::from_le_bytes(*seed);
         let segment_length = u32::from_le_bytes(*length);
-        let segments = u32::from_le_bytes(count.try_into().map_err(|_| FuseError::ShortHeader)?);
+        let (count, _) = crate::split_prefix::<4>(count).ok_or(FuseError::ShortHeader)?;
+        let segments = u32::from_le_bytes(*count);
         if !segment_length.is_power_of_two() || segment_length > SEGMENT_MOST {
             return Err(FuseError::SegmentLength);
         }
@@ -157,7 +157,7 @@ impl<A: Allocator + Clone> Fuse8<A> {
             return Err(FuseError::FingerprintLength);
         }
         // alloc: the decoded filter owns its fingerprints, once per filter received
-        let fingerprints = OwnVec::from_slice_in(fingerprints, alloc);
+        let fingerprints = blaze_own::Box::from_slice_in(fingerprints, alloc);
         Ok(Fuse8 { seed, segment_length, first_slots, fingerprints })
     }
 }
@@ -210,11 +210,11 @@ impl<A: Allocator> Fuse8<A> {
     }
 
     /// Sets the fingerprints so each of `keys` (distinct) is in it; false when its hashes
-    /// under this seed do not peel. Its scratch is in `scratch`.
-    fn fill<S: Allocator + Clone>(&mut self, keys: &[u64], scratch: S) -> bool {
+    /// under this seed do not peel.
+    fn fill(&mut self, keys: &[u64]) -> bool using alloc: Alloc<'_> {
         let slots = self.fingerprints.len();
         // alloc: a build's scratch, once per seed tried
-        let mut hashes = OwnVec::with_capacity_in(keys.len(), scratch.clone());
+        let mut hashes = LinearGuard::new(CapVec::with_capacity(keys.len()), |v| v.drop_with(alloc));
         for &key in keys {
             hashes.push(mix(key.wrapping_add(self.seed)));
         }
@@ -223,9 +223,9 @@ impl<A: Allocator> Fuse8<A> {
         // Per slot: the keys hashing to it times four, plus the xor of which of each key's
         // three slots it is; and the xor of their hashes, which is the key's when one is left.
         // alloc: a build's scratch, once per seed tried
-        let mut count = OwnVec::from_elem_in(0u8, slots, scratch.clone());
+        let mut count = LinearGuard::new(CapVec::from_elem(0u8, slots), |v| v.drop_with(alloc));
         // alloc: a build's scratch, once per seed tried
-        let mut xor = OwnVec::from_elem_in(0u64, slots, scratch.clone());
+        let mut xor = LinearGuard::new(CapVec::from_elem(0u64, slots), |v| v.drop_with(alloc));
         for &hash in hashes.iter() {
             for (which, at) in (0u8..).zip(self.slots(hash)) {
                 let Some(degree) = count.get_mut(at) else { return false };
@@ -238,14 +238,14 @@ impl<A: Allocator> Fuse8<A> {
             }
         }
         // alloc: a build's scratch, once per seed tried
-        let mut alone = OwnVec::new_in(scratch.clone());
+        let mut alone = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
         for (at, &degree) in (0..u32::MAX).zip(count.iter()) {
             if degree >> 2 == 1 {
                 alone.push(at);
             }
         }
         // alloc: a build's scratch, once per seed tried
-        let mut peeled: OwnVec<(u64, u8), S> = OwnVec::with_capacity_in(keys.len(), scratch);
+        let mut peeled = LinearGuard::new(CapVec::with_capacity(keys.len()), |v| v.drop_with(alloc));
         while let Some(at) = alone.pop() {
             let Ok(at) = usize::try_from(at) else { return false };
             let Some(&degree) = count.get(at) else { return false };
@@ -315,9 +315,16 @@ fn sizes(keys: usize) -> Result<(u32, u32), core::num::TryFromIntError> {
     // conversion to f64 exact and keeps the rounded room well within u64.
     let size = f64::from(u32::try_from(keys)?);
     let exponent = (size.ln() / 3.33f64.ln() + 2.25).floor().min(18.0);
-    let length = (1u32 << (exponent as u32)).min(SEGMENT_MOST);
+    // The exponent and rounded room are nonnegative integers below 2^35
+    // (size <= u32::MAX, factor < 6). In [2^52, 2^53) binary64 has unit
+    // spacing, so adding 2^52 places the integer exactly in the fraction.
+    fn whole(value: f64) -> u64 {
+        const BASE: f64 = 4_503_599_627_370_496.0;
+        (BASE + value).to_bits() - BASE.to_bits()
+    }
+    let length = 1u32 << whole(exponent);
     let factor = (0.875 + 0.25 * 1e6f64.ln() / size.ln()).max(1.125);
-    let room = (size * factor).round() as u64;
+    let room = whole((size * factor).round());
     let width = u64::from(length);
     let segments = (room / width + u64::from(room % width != 0)).saturating_sub(2).max(1);
     Ok((length, u32::try_from(segments)?))

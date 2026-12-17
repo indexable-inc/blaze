@@ -64,6 +64,22 @@ fn returned(code: core::ffi::c_int) -> Result<(), crate::Errno> {
     if code == 0 {
         return Ok(());
     }
-    let code = u16::try_from(code).map_err(|_| crate::Errno::Overflow)?;
+    let code = u16::try_from(code).map_err(crate::overflow)?;
     Err(crate::Errno::from_raw(code))
+}
+
+#[cfg(test)]
+#[track_caller]
+fn same_shape<A, B>() {
+    assert_eq!(core::mem::size_of::<A>(), core::mem::size_of::<B>());
+    assert_eq!(core::mem::align_of::<A>(), core::mem::align_of::<B>());
+}
+
+#[cfg(test)]
+#[track_caller]
+fn abi_number<T: TryInto<i64>>(value: T) -> i64 {
+    match value.try_into() {
+        Ok(number) => number,
+        Err(_) => panic!("ABI constant outside i64"),
+    }
 }

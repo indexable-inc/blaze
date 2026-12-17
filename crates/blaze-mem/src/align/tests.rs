@@ -56,7 +56,7 @@ fn up_matches_the_copies_and_division() {
             assert_eq!(reference::up(value, align), up);
         }
         if let Ok(align) = usize::try_from(align) {
-            let value = value as usize;
+            let value = crate::tests::low_word(value);
             let expected = reference::round_up(value, align);
             assert_eq!(checked_align_up(value, align), expected);
             if let Some(up) = expected {
@@ -71,7 +71,7 @@ fn up_u32_matches_division() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let value: u32 = tape.int("value");
         let align = power_of_two(tape, 32);
-        let align = align as u32;
+        let align = u32::try_from(align).expect("32-bit alignment");
         let expected = value.checked_add((align - value % align) % align);
         assert_eq!(checked_align_up_u32(value, align), expected);
         if let Some(up) = expected {
@@ -94,11 +94,12 @@ fn down_and_is_aligned(tape: &Tape) {
     assert_eq!(is_aligned_u64(value, align), value % align == 0);
     assert!(is_aligned_u64(down, align));
     if let Ok(align) = usize::try_from(align) {
-        assert_eq!(align_down(value as usize, align), down as usize);
-        assert_eq!(is_aligned(value as usize, align), (value as usize) % align == 0);
+        let value = crate::tests::low_word(value);
+        assert_eq!(align_down(value, align), crate::tests::low_word(down));
+        assert_eq!(is_aligned(value, align), value % align == 0);
     }
     if align <= 1 << 31 {
-        let (small, small_align) = (value as u32, align as u32);
+        let (small, small_align) = (crate::tests::low_u32(value), u32::try_from(align).expect("32-bit alignment"));
         assert_eq!(align_down_u32(small, small_align), small - small % small_align);
         assert_eq!(is_aligned_u32(small, small_align), small % small_align == 0);
     }
@@ -119,10 +120,10 @@ fn padding_reaches(tape: &Tape) {
         assert_eq!(value + padding, up);
     }
     if let Ok(align) = usize::try_from(align) {
-        assert_eq!(padding_for(value as usize, align), padding as usize);
+        assert_eq!(padding_for(crate::tests::low_word(value), align), usize::try_from(padding).expect("fits a word"));
     }
     if align <= 1 << 31 {
-        let (small, small_align) = (value as u32, align as u32);
+        let (small, small_align) = (crate::tests::low_u32(value), u32::try_from(align).expect("32-bit alignment"));
         assert_eq!(
             padding_for_u32(small, small_align),
             (small_align - small % small_align) % small_align
@@ -147,9 +148,9 @@ fn range_covers(tape: &Tape) {
     assert!(covered.start <= range.start && covered.end >= range.end);
     assert!(is_aligned_u64(covered.start, align) && is_aligned_u64(covered.end, align));
     // Leave room for rounding even on 32-bit targets.
-    let start = start as usize & (usize::MAX >> 2);
-    let end = start + len as usize;
-    let align = align as usize;
+    let start = crate::tests::low_word(start) & (usize::MAX >> 2);
+    let end = start + usize::try_from(len).expect("fits a word");
+    let align = usize::try_from(align).expect("fits a word");
     let rounded = end + (align - end % align) % align;
     assert_eq!(align_range(start..end, align), start - start % align..rounded);
 }

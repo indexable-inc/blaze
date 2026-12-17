@@ -2,7 +2,7 @@
 //! records, waits, fibers, thread-pool waits, NUMA, and the job objects a child runs in.
 
 use core::ffi::c_void;
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, size_of, size_of_val};
 
 use super::{
     Bool, Handle, PCWSTR, PWSTR, WinError,
@@ -813,7 +813,7 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
     let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = if use_inherit {
         for handle in spec.inherit_handles {
             // Exclude null and the reserved process, thread and token pseudo-handles (-6..=-1).
-            if handle.is_null() || handle.raw() as usize >= usize::MAX - 5 {
+            if handle.is_null() || handle.raw().addr() >= usize::MAX - 5 {
                 return Err(WinError(super::foundation::ERROR_INVALID_HANDLE));
             }
         }

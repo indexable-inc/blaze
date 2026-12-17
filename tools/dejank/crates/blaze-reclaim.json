@@ -43,6 +43,16 @@
       "files": [
         "crates/blaze-reclaim/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H369",
+      "severity": "P2",
+      "summary": "Preserve the provenance of parked slots and remove pointer casts.",
+      "mechanism": "Expose the slot address when parking and recover the pointer with exposed provenance on resume or teardown. Use addresses for alignment assertions. Source counts including tests cover eligible internal legacy containers 0→0, numeric and pointer as casts 7→0, macro_rules! definitions 0→0, allow attributes including conditional ones 0→0, map_err(|_| ...) sites 0→0, ignored Result sites using let _ = 0→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": [
+        "crates/blaze-reclaim/src/lib.rs",
+        "crates/blaze-reclaim/src/model.rs"
+      ]
     }
   ],
   "open": [

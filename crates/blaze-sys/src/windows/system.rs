@@ -3,7 +3,7 @@
 //! `Win32::System::ProcessStatus` (a process's modules), declared from the Win32 API reference
 //! (libloaderapi.h, sysinfoapi.h, psapi.h) as windows-sys 0.61.2 has them.
 
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, size_of, size_of_val};
 
 use super::foundation::{FARPROC, FILETIME, HMODULE};
 use super::{Bool, Handle, PCSTR, PCWSTR, PWSTR, WinError};
@@ -292,8 +292,12 @@ pub fn monotonic_nanos() -> Result<u64, WinError> {
     if ticks < 0 || freq <= 0 {
         return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
     }
-    let nanos = (ticks as u128).saturating_mul(1_000_000_000u128) / (freq as u128);
-    u64::try_from(nanos).map_err(|_| WinError(super::foundation::ERROR_INVALID_FUNCTION))
+    let nanos = u128::from(u64::from_ne_bytes(ticks.to_ne_bytes())).saturating_mul(1_000_000_000u128)
+        / u128::from(u64::from_ne_bytes(freq.to_ne_bytes()));
+    let Ok(nanos) = u64::try_from(nanos) else {
+        return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
+    };
+    Ok(nanos)
 }
 
 /// `GetSystemTimePreciseAsFileTime`: high-precision UTC wall clock in 100 ns intervals since
@@ -354,7 +358,7 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
                     core::ptr::addr_of_mut!(pinned),
                 )
             };
-            ok.is_true().then(|| ptr as usize)
+            ok.is_true().then(|| ptr.expose_provenance())
         });
         // SAFETY: release only the temporary reference, leaving the process pin intact.
         if !unsafe { FreeLibrary(held) }.is_true() {

@@ -209,7 +209,7 @@ pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
 #[cfg(windows)]
 pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
     use blaze_sys::windows::memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-    if bytes == 0 || bytes > isize::MAX as usize {
+    if bytes == 0 || bytes > (usize::MAX >> 1) {
         return Err(OsError::Overflow { bytes });
     }
     // SAFETY: a fresh reservation at an address the kernel picks, committed whole.
@@ -230,7 +230,7 @@ pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
 fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     // Every offset into the raw mapping, including its alignment padding, must fit isize.
     let padded = bytes.checked_add(RESERVE_ALIGN).ok_or(OsError::Overflow { bytes })?;
-    if bytes == 0 || padded > isize::MAX as usize {
+    if bytes == 0 || padded > (usize::MAX >> 1) {
         return Err(OsError::Overflow { bytes });
     }
     // Own the mapping before the trailing timing hook or subsequent advice can unwind.
@@ -241,7 +241,7 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     })
     .map_err(|code| refused_reservation(padded, prot, code))?;
     let raw = res.raw_base.as_ptr();
-    let padding = crate::align::padding_for(raw as usize, RESERVE_ALIGN);
+    let padding = crate::align::padding_for(raw.addr(), RESERVE_ALIGN);
     res.base = NonNull::new(raw.wrapping_add(padding)).ok_or(OsError::Overflow { bytes })?;
     #[cfg(target_os = "linux")]
     {
@@ -458,7 +458,7 @@ pub(crate) fn opt_out_unadvised(_pages: crate::huge::Pages) -> crate::huge::Thp 
 #[cfg(windows)]
 pub(crate) fn reserve(bytes: usize, _huge: bool) -> OsResult<Reservation> {
     use blaze_sys::windows::memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
-    if bytes == 0 || bytes > isize::MAX as usize {
+    if bytes == 0 || bytes > (usize::MAX >> 1) {
         return Err(OsError::Overflow { bytes });
     }
     // SAFETY: a fresh reservation at an address the kernel picks.
@@ -503,7 +503,7 @@ pub(crate) fn reserve_on(bytes: usize, _huge: bool, node: u32) -> OsResult<Reser
         memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAllocExNuma},
         threading::GetCurrentProcess,
     };
-    if bytes == 0 || bytes > isize::MAX as usize {
+    if bytes == 0 || bytes > (usize::MAX >> 1) {
         return Err(OsError::Overflow { bytes });
     }
     // SAFETY: a fresh reservation in this process at an address the kernel picks; the node is a
@@ -544,9 +544,8 @@ pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> OsResult<Reserv
 pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> OsResult<()> {
     /// The nodes a mask names: 1024.
     const MASK_WORDS: usize = 16;
-    let bits = u64::BITS as usize;
-    let at = usize::try_from(node)
-        .map_err(|_| OsError::NumaPastMask { node, most: MASK_WORDS * bits })?;
+    let bits = crate::index(u64::BITS);
+    let at = crate::index(node);
     let mut mask = [0u64; MASK_WORDS];
     let Some(word) = mask.get_mut(at / bits) else {
         return Err(OsError::NumaPastMask { node, most: MASK_WORDS * bits });
@@ -730,7 +729,7 @@ pub(crate) unsafe fn commit_reserved(
         publish();
         return Ok(());
     }
-    debug_assert!(ptr.as_ptr() as usize % crate::HUGE_PAGE == 0 && bytes % crate::HUGE_PAGE == 0);
+    debug_assert!(ptr.as_ptr().addr() % crate::HUGE_PAGE == 0 && bytes % crate::HUGE_PAGE == 0);
 
     // Establish ownership inside the timed call, before its trailing hook.
     let mapping = timed(Kind::Reserve, || {
@@ -999,7 +998,7 @@ pub(crate) unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
             return Ok(());
         }
         let page = page_size();
-        let head = crate::align::padding_for(slice.as_ptr() as usize, page).min(slice.len());
+        let head = crate::align::padding_for(slice.as_ptr().addr(), page).min(slice.len());
         let (prefix, rest) = slice.split_at_mut(head);
         let body_len = crate::align::align_down(rest.len(), page);
         let (body, suffix) = rest.split_at_mut(body_len);
@@ -1146,7 +1145,7 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
         let Some(entries) = iov.get_mut(..batch.len()) else { break };
         let mut want = 0usize;
         for (slot, range) in entries.iter_mut().zip(batch) {
-            let Some(addr) = (base.as_ptr() as usize).checked_add(range.start) else { return };
+            let Some(addr) = base.as_ptr().addr().checked_add(range.start) else { return };
             *slot = [addr, range.len()];
             let Some(total) = want.checked_add(range.len()) else { return };
             want = total;

@@ -109,12 +109,7 @@ impl SealedRoMap {
         {
             let file = openat(dir, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
                 .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
-            let stat = stat_fd(file.fd()).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?;
-            let size = u64::try_from(stat.st_size).map_err(|_| BulkError::InvalidArg {
-                op: BulkOp::Stat,
-                what: "negative file length",
-            })?;
-            let len = checked_len(size)?;
+            let len = checked_len(file_size(file.fd())?)?;
             // SAFETY: caller upholds the immutable backing-file contract.
             unsafe { Self::from_fd(file.fd(), len, stats) }
         }
@@ -144,15 +139,10 @@ impl SealedRoMap {
             if len == 0 {
                 return Ok(Self::empty());
             }
-            if len > isize::MAX as usize {
+            if len > usize::from_ne_bytes(isize::MAX.to_ne_bytes()) {
                 return Err(BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" });
             }
-            let stat = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?;
-            let file_size = u64::try_from(stat.st_size).map_err(|_| BulkError::InvalidArg {
-                op: BulkOp::Stat,
-                what: "negative file length",
-            })?;
-            if (len as u64) > file_size {
+            if crate::usize_to_u64(len) > file_size(fd)? {
                 return Err(BulkError::InvalidArg {
                     op: BulkOp::RoMap,
                     what: "mapping length exceeds file size",
@@ -161,6 +151,7 @@ impl SealedRoMap {
             // SAFETY: mmap chooses a fresh range and the caller guarantees stable backing bytes.
             let base = unsafe { mmap(None, len, Prot::READ, MapFlags::PRIVATE, Some(fd), 0) }
                 .map_err(|errno| BulkError::Os { op: BulkOp::RoMap, errno })?;
+            // These are optional performance hints. A refusal leaves the mapping usable.
             #[cfg(target_os = "linux")]
             // SAFETY: base and len describe the live mapping.
             let _ = unsafe { madvise(base, len, Advice::HugePage) };
@@ -214,9 +205,22 @@ impl SealedRoMap {
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
 fn checked_len(size: u64) -> Result<usize, BulkError> {
-    usize::try_from(size).ok().filter(|&len| len <= isize::MAX as usize).ok_or(
+    usize::try_from(size).ok().filter(|&len| len <= usize::from_ne_bytes(isize::MAX.to_ne_bytes())).ok_or(
         BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" },
     )
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+#[blaze::noalloc]
+fn file_size(fd: Fd) -> Result<u64, BulkError> {
+    let size = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?.st_size;
+    if size < 0 {
+        return Err(BulkError::InvalidArg { op: BulkOp::Stat, what: "negative file length" });
+    }
+    Ok(u64::from_ne_bytes(size.to_ne_bytes()))
 }
 
 impl AsRef<[u8]> for SealedRoMap {

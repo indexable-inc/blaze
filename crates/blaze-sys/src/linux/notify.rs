@@ -78,7 +78,7 @@ pub struct Watch(pub i32);
 #[blaze::nopanic]
 pub fn inotify_init1(flags: InotifyFlags) -> Result<OwnedFd, Errno> {
     // SAFETY: the call takes a number and no memory.
-    owned(unsafe { raw::syscall1(nr::INOTIFY_INIT1, flags.bits() as usize) })
+    owned(unsafe { raw::syscall1(nr::INOTIFY_INIT1, raw::unsigned(flags.bits())) })
 }
 
 /// `inotify_add_watch`: `path` (from the current directory, or absolute: inotify takes no
@@ -89,9 +89,14 @@ pub fn inotify_init1(flags: InotifyFlags) -> Result<OwnedFd, Errno> {
 pub fn inotify_add_watch(inotify: Fd, path: Path<'_>, mask: InotifyMask) -> Result<Watch, Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     let watch = raw::check(unsafe {
-        raw::syscall3(nr::INOTIFY_ADD_WATCH, arg(inotify), path.as_ptr() as usize, mask.bits() as usize)
+        raw::syscall3(
+            nr::INOTIFY_ADD_WATCH,
+            arg(inotify),
+            path.as_ptr().expose_provenance(),
+            raw::unsigned(mask.bits()),
+        )
     })?;
-    i32::try_from(watch).map(Watch).map_err(|_| Errno::Overflow)
+    i32::try_from(watch).map(Watch).map_err(raw::overflow)
 }
 
 /// `inotify_rm_watch`: the watch removed; an [`InotifyMask::IGNORED`] event follows.
@@ -99,7 +104,7 @@ pub fn inotify_add_watch(inotify: Fd, path: Path<'_>, mask: InotifyMask) -> Resu
 #[blaze::nopanic]
 pub fn inotify_rm_watch(inotify: Fd, watch: Watch) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall2(nr::INOTIFY_RM_WATCH, arg(inotify), watch.0 as isize as usize) })
+    raw::check(unsafe { raw::syscall2(nr::INOTIFY_RM_WATCH, arg(inotify), raw::signed(watch.0)) })
         .map(|_| ())
 }
 
@@ -149,7 +154,7 @@ impl<'a> Iterator for InotifyEvents<'a> {
         let watch = i32::from_ne_bytes([w0, w1, w2, w3]);
         let mask = u32::from_ne_bytes([m0, m1, m2, m3]);
         let cookie = u32::from_ne_bytes([c0, c1, c2, c3]);
-        let len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
+        let len = raw::unsigned(u32::from_ne_bytes([l0, l1, l2, l3]));
         let end = INOTIFY_EVENT_HEADER.checked_add(len)?;
         let padded = self.left.get(INOTIFY_EVENT_HEADER..end)?;
         let mut name_len = 0usize;
@@ -311,7 +316,7 @@ flag_set! {
 #[blaze::nopanic]
 pub fn fanotify_init(flags: FanInit, events: OpenFlags) -> Result<OwnedFd, Errno> {
     // SAFETY: the call takes numbers and no memory.
-    owned(unsafe { raw::syscall2(nr::FANOTIFY_INIT, flags.bits() as usize, events.bits() as usize) })
+    owned(unsafe { raw::syscall2(nr::FANOTIFY_INIT, raw::unsigned(flags.bits()), raw::unsigned(events.bits())) })
 }
 
 /// `fanotify_mark`: `path` (in `dir`; [`Path::EMPTY`] marks `dir` itself) marked, as `flags`
@@ -323,11 +328,18 @@ pub fn fanotify_init(flags: FanInit, events: OpenFlags) -> Result<OwnedFd, Errno
 #[blaze::nopanic]
 pub fn fanotify_mark(fanotify: Fd, flags: FanMark, mask: FanMask, dir: Fd, path: Path<'_>) -> Result<(), Errno> {
     // `Path::EMPTY` is passed as a null pointer: fanotify marks `dir` itself only then.
-    let name = if path.bytes().is_empty() { 0 } else { path.as_ptr() as usize };
+    let name = if path.bytes().is_empty() { 0 } else { path.as_ptr().expose_provenance() };
     // SAFETY: `path` is a live NUL-terminated string (or null) the kernel reads and does not
     // keep; the mask is one 64-bit argument on both 64-bit targets.
     raw::check(unsafe {
-        raw::syscall5(nr::FANOTIFY_MARK, arg(fanotify), flags.bits() as usize, mask.bits() as usize, arg(dir), name)
+        raw::syscall5(
+            nr::FANOTIFY_MARK,
+            arg(fanotify),
+            raw::unsigned(flags.bits()),
+            raw::word(mask.bits()),
+            arg(dir),
+            name,
+        )
     })
     .map(|_| ())
 }
@@ -405,9 +417,9 @@ impl<'a> Iterator for FanEvents<'a> {
             }
             return None;
         };
-        let event_len = u32::from_ne_bytes(super::take::<4>(head, 0)?) as usize;
+        let event_len = raw::unsigned(u32::from_ne_bytes(super::take::<4>(head, 0)?));
         let version = *head.get(4)?;
-        let metadata_len = u16::from_ne_bytes(super::take::<2>(head, 6)?) as usize;
+        let metadata_len = usize::from(u16::from_ne_bytes(super::take::<2>(head, 6)?));
         if version != FAN_METADATA_VERSION
             || metadata_len < FAN_HEAD
             || event_len < metadata_len
@@ -433,7 +445,7 @@ fn fanotify_truncation_is_not_end_of_input() {
     let mut head = [0u8; FAN_HEAD];
     head[..4].copy_from_slice(&28u32.to_ne_bytes());
     head[4] = FAN_METADATA_VERSION;
-    head[6..8].copy_from_slice(&(FAN_HEAD as u16).to_ne_bytes());
+    head[6..8].copy_from_slice(&u16::try_from(FAN_HEAD).unwrap().to_ne_bytes());
     for len in 1..=FAN_HEAD {
         let mut events = FanEvents::new(&head[..len]);
         assert_eq!(events.next(), None);

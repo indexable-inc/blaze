@@ -56,10 +56,13 @@ pub(crate) fn group_limit(groups: u32) -> Result<u32, AllocFailure> {
 
 /// Zero-cost lossless widening from `u32` to `usize` without an `as` cast.
 #[inline(always)]
-pub(crate) fn u32_usize(v: u32) -> usize {
-    match usize::try_from(v) {
-        Ok(n) => n,
-        Err(_) => fail(AllocFailure::CapacityOverflow { what: WHAT, len: usize::MAX, additional: 1 }),
+pub(crate) const fn u32_usize(v: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_ne_bytes(v.to_ne_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = v.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
     }
 }
 
@@ -1579,7 +1582,7 @@ impl<K, V, S> OrderMap<K, V, S> {
         let room = group_limit(groups32)?;
         // Reject an impossible dense layout before requesting the index slab.
         let needed = self.len().checked_add(additional).ok_or(overflow)?;
-        Layout::array::<OrderSlot<K, V>>(needed).map_err(|_| overflow)?;
+        raw::layout_for(Layout::array::<OrderSlot<K, V>>(needed), overflow)?;
         let (ctrl, _) = raw::allocate::<u32, _>(&alloc, groups)?;
         let pending = DropGuard::new(ctrl, |fresh| {
             // SAFETY: the fresh index is empty and unpublished until dense growth succeeds.
@@ -2362,8 +2365,10 @@ pub mod shared {
 
     #[inline]
     fn shards_layout<K, V, S>() -> Result<Layout, AllocFailure> {
-        Layout::array::<Shard<K, V, S>>(SHARDS)
-            .map_err(|_| AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: SHARDS })
+        raw::layout_for(
+            Layout::array::<Shard<K, V, S>>(SHARDS),
+            AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: SHARDS },
+        )
     }
 
     impl<K, V> Map<K, V, FixedState> {
@@ -2413,7 +2418,7 @@ pub mod shared {
             let layout = shards_layout::<K, V, S>()?;
             let block = alloc
                 .allocate(layout)
-                .map_err(|_| AllocFailure::Refused { what: WHAT, layout })?;
+                .map_err(|core::alloc::AllocError| AllocFailure::Refused { what: WHAT, layout })?;
             let shards: NonNull<Shard<K, V, S>> = block.cast();
             let mut initialized = DropGuard::new(0usize, |count| {
                 // SAFETY: this unpublished array belongs to alloc. Only the counted prefix
@@ -2918,6 +2923,7 @@ pub mod shared {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::bounded;
     use core::{cell::Cell, mem::size_of};
 
     use blaze_own::{
@@ -2933,12 +2939,12 @@ mod tests {
     fn run_map_roundtrip() -> (bool, usize, u32) using alloc: Alloc<'_> {
         let mut map: Map<u64, u32> = Map::with_capacity(8);
         for i in 0u64..128 {
-            assert_eq!(map.insert(i, (i * 3) as u32), None);
+            assert_eq!(map.insert(i, bounded::<u32>(i * 3)), None);
         }
         for i in 0u64..128 {
-            assert_eq!(map.get(&i), Some(&((i * 3) as u32)));
+            assert_eq!(map.get(&i), Some(&bounded::<u32>(i * 3)));
             if i % 2 == 0 {
-                assert_eq!(map.insert(i, (i * 7) as u32), Some((i * 3) as u32));
+                assert_eq!(map.insert(i, bounded::<u32>(i * 7)), Some(bounded::<u32>(i * 3)));
             }
         }
         // Entry API: existing + vacant.
@@ -2997,7 +3003,7 @@ mod tests {
     fn run_fallible_growth() -> Result<usize, AllocFailure> using alloc: Alloc<'_> {
         let mut map: Map<u64, u32> = Map::new();
         for i in 0u64..48 {
-            if let Err(refused) = map.try_insert(i, i as u32) {
+            if let Err(refused) = map.try_insert(i, bounded::<u32>(i)) {
                 map.free();
                 return Err(refused.why);
             }
@@ -3260,7 +3266,7 @@ mod tests {
             with alloc = handle {
                 let map = crate::cap::shared::Map::<u64, u32>::with_capacity(128);
                 for i in 0u64..200 {
-                    assert_eq!(map.insert(i, (i * 4) as u32), None);
+                    assert_eq!(map.insert(i, bounded::<u32>(i * 4)), None);
                 }
                 assert_eq!(map.len(), 200);
                 assert_eq!(map.approx_len(), 200);

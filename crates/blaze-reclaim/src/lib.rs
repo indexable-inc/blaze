@@ -285,7 +285,7 @@ pub unsafe fn park() -> Option<NonZeroUsize> {
         let slot = local.slot.take()?;
         local.depth.set(0);
         slot.parked.store(depth, Ordering::Relaxed);
-        NonZeroUsize::new(slot as *const Slot as usize)
+        NonZeroUsize::new(core::ptr::from_ref(slot).expose_provenance())
     })
 }
 
@@ -346,7 +346,7 @@ pub unsafe fn end_parked(parked: NonZeroUsize) {
 unsafe fn parked_slot(parked: NonZeroUsize) -> &'static Slot {
     // SAFETY: park exposed the provenance of this aligned Slot in FIRST or a
     // permanently linked Block. It remains initialized and shared only via atomics.
-    unsafe { &*(parked.get() as *const Slot) }
+    unsafe { &*core::ptr::with_exposed_provenance::<Slot>(parked.get()) }
 }
 
 /// Whether this thread is in a task.
@@ -641,7 +641,7 @@ mod scale_128_tests {
         assert_eq!(SLOTS, 128);
         assert_eq!(align_of::<PaddedEpoch>(), 128);
         assert_eq!(align_of::<Slot>(), 128);
-        assert_eq!((&EPOCH as *const PaddedEpoch as usize) % 128, 0);
+        assert_eq!(core::ptr::from_ref(&EPOCH).addr() % 128, 0);
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(96));
         let mut handles = Vec::with_capacity(96);

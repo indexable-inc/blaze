@@ -16,7 +16,7 @@ struct Table(Vec<AtomicU32>);
 
 impl Links for Table {
     fn link(&self, index: u32) -> &AtomicU32 {
-        &self.0[index as usize]
+        &self.0[crate::index(index)]
     }
 }
 

@@ -56,6 +56,32 @@
         "crates/blaze-ids/src/many.rs",
         "crates/blaze-ids/src/std_hash.rs"
       ]
+    },
+    {
+      "lane": "H369",
+      "severity": "P2",
+      "summary": "Use capability-backed scratch storage and fixed-size tables for filters, interning and batch hashing.",
+      "mechanism": "Ten buffer sites use cap or branded vectors, including the interner table builders. Fuse fingerprints use a fixed boxed slice built with a guarded cap vector. Replace the three AVX2 macros and row_slot with functions. Four type and implementation generators remain. Source counts including tests cover eligible internal legacy containers 11→0, numeric and pointer as casts 107→0, macro_rules! definitions 8→4, allow attributes including conditional ones 0→0, map_err(|_| ...) sites 8→0, ignored Result sites using let _ = 0→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": [
+        "crates/blaze-ids/src/b3.rs",
+        "crates/blaze-ids/src/b3/tests.rs",
+        "crates/blaze-ids/src/bits.rs",
+        "crates/blaze-ids/src/bits/tests.rs",
+        "crates/blaze-ids/src/crc32c.rs",
+        "crates/blaze-ids/src/data.rs",
+        "crates/blaze-ids/src/each.rs",
+        "crates/blaze-ids/src/extent.rs",
+        "crates/blaze-ids/src/fuse.rs",
+        "crates/blaze-ids/src/fuse/tests.rs",
+        "crates/blaze-ids/src/key.rs",
+        "crates/blaze-ids/src/keyed.rs",
+        "crates/blaze-ids/src/lib.rs",
+        "crates/blaze-ids/src/many.rs",
+        "crates/blaze-ids/src/many/tests.rs",
+        "crates/blaze-ids/src/names.rs",
+        "crates/blaze-ids/src/producer.rs",
+        "crates/blaze-ids/src/std_hash.rs"
+      ]
     }
   ],
   "open": [],

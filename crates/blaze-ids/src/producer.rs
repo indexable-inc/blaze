@@ -151,7 +151,20 @@ impl Row {
 
     /// The row's place in the table.
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Row::Expander => 0,
+            Row::Lowering => 1,
+            Row::BodyChecker => 2,
+            Row::Names => 3,
+            Row::CodeBuilder => 4,
+            Row::Whole => 5,
+            Row::FileItems => 6,
+            Row::Heads => 7,
+            Row::Units => 8,
+            Row::Scripts => 9,
+            Row::Lint => 10,
+            Row::Native => 11,
+        }
     }
 }
 
@@ -162,34 +175,11 @@ const fn reachable_rows(root: Row, edges: &[u16; Row::COUNT]) -> u16 {
     while pending != 0 {
         // Only Row bits enter the worklist, so the low bit is below Row::COUNT.
         // Stage-0 has no const slice::get.
-        let i = pending.trailing_zeros() as usize;
+        let i = blaze_int::idx(pending.trailing_zeros());
         seen |= 1u16 << i;
         pending = (pending | edges[i]) & !seen;
     }
     seen
-}
-
-// Select either a shared or a mutable slot. The pattern checks the table width,
-// and exhaustiveness requires a slot for every producer, including Whole.
-macro_rules! row_slot {
-    ($table:expr, $row:expr) => {{
-        let [expander, lowering, body, names, code, whole, files, heads, units, scripts, lint, native] =
-            $table;
-        match $row {
-            Row::Expander => expander,
-            Row::Lowering => lowering,
-            Row::BodyChecker => body,
-            Row::Names => names,
-            Row::CodeBuilder => code,
-            Row::Whole => whole,
-            Row::FileItems => files,
-            Row::Heads => heads,
-            Row::Units => units,
-            Row::Scripts => scripts,
-            Row::Lint => lint,
-            Row::Native => native,
-        }
-    }};
 }
 
 /// A producer's marker: names its [`Row`]. Sealed: the rows are this file's.
@@ -306,7 +296,7 @@ impl SubsystemCodeIds {
         let index = row.index();
         let bit = 1u16 << index;
         // Every Row discriminant fits this table. Stage-0 const functions
-        // cannot take a mutable reference to the array for row_slot!.
+        // cannot use slice::get_mut.
         self.entries[index] = if index == Row::Whole.index() || is_zero_digest(&code_id) {
             self.present_mask &= !bit;
             [0u8; 32]
@@ -320,7 +310,7 @@ impl SubsystemCodeIds {
     /// The supplied identity for a single subsystem, independent of its dependencies.
     pub const fn get(&self, row: Row) -> Option<[u8; 32]> {
         if self.present_mask & (1u16 << row.index()) != 0 {
-            Some(*row_slot!(&self.entries, row))
+            Some(self.entries[row.index()])
         } else {
             None
         }
@@ -400,7 +390,7 @@ impl Producers {
     pub fn of_code(build_id: &[u8], entries: &[(Row, [u8; 32])]) -> Producers {
         let mut rows = Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id));
         for &(row, code_id) in entries {
-            *row_slot!(&mut rows, row) = row_digest(CODE_DOMAIN, row, &code_id);
+            rows[row.index()] = row_digest(CODE_DOMAIN, row, &code_id);
         }
         Producers { rows }
     }
@@ -414,7 +404,7 @@ impl Producers {
     /// This table with `row` alone made from `seed`: the causal test's one moved producer.
     pub fn planted_for_tests(self, row: Row, seed: &[u8]) -> Producers {
         let mut rows = self.rows;
-        *row_slot!(&mut rows, row) = row_digest(TEST_DOMAIN, row, seed);
+        rows[row.index()] = row_digest(TEST_DOMAIN, row, seed);
         Producers { rows }
     }
 
@@ -426,7 +416,7 @@ impl Producers {
     /// The id of `row`, untyped: for a table that maps another key space onto rows (the drive's
     /// kinds), never for a key of one producer (take [`Producers::get`] there).
     pub fn row(&self, row: Row) -> &ContentId {
-        row_slot!(&self.rows, row)
+        &self.rows[row.index()]
     }
 
     /// The whole table as one digest, rows in order: for a key that every producer's change

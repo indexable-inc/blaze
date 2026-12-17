@@ -173,7 +173,12 @@ impl<'f, T> FrameTable<'f, T> {
         if index >= self.most {
             return Err(self.refused(index.saturating_add(1), None));
         }
-        let row = u32::try_from(index).map_err(|_| self.refused(index.saturating_add(1), None))?;
+        // The constructor bounds most by u32::MAX. Preserve the offending
+        // index if the table's invariant is ever violated.
+        let row = u32::try_from(index).map_err(|_overflow| {
+            let error = MemError::TooLarge { tag: self.rows.tag(), what: "a frame table's index", wanted: index };
+            self.refused(index.saturating_add(1), Some(error))
+        })?;
         match self.rows.try_push(value) {
             Ok(index) => {
                 self.peak = self.peak.max(index + 1);

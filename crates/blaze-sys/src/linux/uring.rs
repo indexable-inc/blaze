@@ -107,7 +107,7 @@ pub fn io_uring_setup(entries: u32, params: &mut UringParams) -> Result<OwnedFd,
     }
     // SAFETY: `params` is a live `io_uring_params` the kernel reads and writes.
     owned(unsafe {
-        raw::syscall2(nr::IO_URING_SETUP, entries as usize, params as *mut _ as usize)
+        raw::syscall2(nr::IO_URING_SETUP, raw::unsigned(entries), core::ptr::from_mut(params).expose_provenance())
     })
 }
 
@@ -204,16 +204,16 @@ pub unsafe fn io_uring_enter(
         None => (flags.bits(), 0, 0),
         Some(wait) => {
             argument = GeteventsArg {
-                sigmask: wait.mask.as_ref().map_or(0, |it| it as *const _ as u64),
+                sigmask: wait.mask.as_ref().map_or(0, |it| raw::wide(core::ptr::from_ref(it).expose_provenance())),
                 sigmask_sz: if wait.mask.is_some() {
-                    u32::try_from(size_of::<SigSet>()).map_err(|_| Errno::Overflow)?
+                    u32::try_from(size_of::<SigSet>()).map_err(raw::overflow)?
                 } else {
                     0
                 },
                 pad: 0,
-                ts: wait.left.as_ref().map_or(0, |it| it as *const _ as u64),
+                ts: wait.left.as_ref().map_or(0, |it| raw::wide(core::ptr::from_ref(it).expose_provenance())),
             };
-            (flags.bits() | ENTER_EXT_ARG, core::ptr::addr_of!(argument) as usize, size_of::<GeteventsArg>())
+            (flags.bits() | ENTER_EXT_ARG, core::ptr::addr_of!(argument).expose_provenance(), size_of::<GeteventsArg>())
         }
     };
     // SAFETY: the argument (null for none) is a live `io_uring_getevents_arg` of the size
@@ -223,14 +223,14 @@ pub unsafe fn io_uring_enter(
         raw::syscall6(
             nr::IO_URING_ENTER,
             arg(ring),
-            to_submit as usize,
-            min_complete as usize,
-            flags as usize,
+            raw::unsigned(to_submit),
+            raw::unsigned(min_complete),
+            raw::unsigned(flags),
             pointer,
             size,
         )
     })
-    .and_then(|taken| u32::try_from(taken).map_err(|_| Errno::Overflow))
+    .and_then(|taken| u32::try_from(taken).map_err(raw::overflow))
 }
 
 /// `ETIME`: what an [`io_uring_enter`] whose time ran out returns (62 on Linux; not
@@ -417,14 +417,14 @@ pub unsafe fn io_uring_enter_reg_wait(
         raw::syscall6(
             nr::IO_URING_ENTER,
             arg(ring),
-            to_submit as usize,
-            min_complete as usize,
-            flags as usize,
+            raw::unsigned(to_submit),
+            raw::unsigned(min_complete),
+            raw::unsigned(flags),
             at,
             size_of::<RegWait>(),
         )
     })
-    .and_then(|taken| u32::try_from(taken).map_err(|_| Errno::Overflow))
+    .and_then(|taken| u32::try_from(taken).map_err(raw::overflow))
 }
 
 /// `IORING_RSRC_REGISTER_SPARSE`: [`RsrcRegister::flags`]'s bit for a table of empty slots
@@ -558,28 +558,28 @@ const _: () = {
 pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), Errno> {
     let mut expected_update = None;
     let (opcode, pointer, count) = match request {
-        Register::Buffers(buffers) => (0, buffers.as_ptr() as usize, buffers.len()),
+        Register::Buffers(buffers) => (0, buffers.as_ptr().expose_provenance(), buffers.len()),
         Register::UnregisterBuffers => (1, 0, 0),
-        Register::Files(files) => (2, files.as_ptr() as usize, files.len()),
+        Register::Files(files) => (2, files.as_ptr().expose_provenance(), files.len()),
         Register::UnregisterFiles => (3, 0, 0),
         Register::Files2(table) => {
-            (13, table as *const _ as usize, size_of::<RsrcRegister>())
+            (13, core::ptr::from_ref(table).expose_provenance(), size_of::<RsrcRegister>())
         }
         Register::FilesUpdate2(update) => {
-            expected_update = Some(update.nr as usize);
-            (14, update as *const _ as usize, size_of::<RsrcUpdate2>())
+            expected_update = Some(raw::unsigned(update.nr));
+            (14, core::ptr::from_ref(update).expose_provenance(), size_of::<RsrcUpdate2>())
         }
-        Register::PbufRing(reg) => (22, reg as *const _ as usize, 1),
-        Register::UnregisterPbufRing(reg) => (23, reg as *const _ as usize, 1),
-        Register::FileAllocRange(range) => (25, range as *const _ as usize, 0),
+        Register::PbufRing(reg) => (22, core::ptr::from_ref(reg).expose_provenance(), 1),
+        Register::UnregisterPbufRing(reg) => (23, core::ptr::from_ref(reg).expose_provenance(), 1),
+        Register::FileAllocRange(range) => (25, core::ptr::from_ref(range).expose_provenance(), 0),
         Register::EnableRings => (12, 0, 0),
-        Register::MemRegion(reg) => (34, reg as *const _ as usize, 1),
+        Register::MemRegion(reg) => (34, core::ptr::from_ref(reg).expose_provenance(), 1),
         Register::ZcrxIfq(reg) => {
-            (IORING_REGISTER_ZCRX_IFQ as usize, reg as *mut _ as usize, 1)
+            (raw::unsigned(IORING_REGISTER_ZCRX_IFQ), core::ptr::from_mut(reg).expose_provenance(), 1)
         }
     };
     // Linux takes an unsigned int nr_args, even on 64-bit targets.
-    if count > u32::MAX as usize {
+    if count > raw::unsigned(u32::MAX) {
         return Err(Errno::Overflow);
     }
     // SAFETY: the matched opcode receives null, an exact live slice or a live ABI struct.
@@ -649,14 +649,14 @@ mod tests {
                 Err(other) => panic!("FILE_ALLOC_RANGE: {other}"),
             }
             let fds = [ring.fd().raw()];
-            let set = RsrcUpdate2 { offset: 0, data: fds.as_ptr() as u64, nr: 1, ..RsrcUpdate2::default() };
+            let set = RsrcUpdate2 { offset: 0, data: raw::wide(fds.as_ptr().expose_provenance()), nr: 1, ..RsrcUpdate2::default() };
             assert_eq!(io_uring_register(ring.fd(), Register::FilesUpdate2(&set)), Err(Errno::BadF), "a ring's own file is refused");
             let empty = [-1i32];
-            let clear = RsrcUpdate2 { offset: 0, data: empty.as_ptr() as u64, nr: 1, ..RsrcUpdate2::default() };
+            let clear = RsrcUpdate2 { offset: 0, data: raw::wide(empty.as_ptr().expose_provenance()), nr: 1, ..RsrcUpdate2::default() };
             assert_eq!(io_uring_register(ring.fd(), Register::FilesUpdate2(&clear)), Ok(()));
             // Linux reports a positive prefix count when the second slot fails.
             let partial = [-1, ring.fd().raw()];
-            let update = RsrcUpdate2 { data: partial.as_ptr() as u64, nr: 2, ..clear };
+            let update = RsrcUpdate2 { data: raw::wide(partial.as_ptr().expose_provenance()), nr: 2, ..clear };
             assert_eq!(io_uring_register(ring.fd(), Register::FilesUpdate2(&update)), Err(Errno::Io));
             let none = BufReg { bgid: 7, ..BufReg::default() };
             let answer = io_uring_register(ring.fd(), Register::UnregisterPbufRing(&none));
@@ -687,8 +687,8 @@ mod tests {
         }
         .unwrap();
         // The kernel writes the descriptor back (its `mmap_offset`): a writable local.
-        let mut desc = RegionDesc { user_addr: region.as_ptr() as u64, size: PAGE as u64, flags: MEM_REGION_TYPE_USER, ..RegionDesc::default() };
-        let reg = MemRegionReg { region_uptr: core::ptr::from_mut(&mut desc) as u64, flags: MEM_REGION_REG_WAIT_ARG, resv: [0; 2] };
+        let mut desc = RegionDesc { user_addr: raw::wide(region.as_ptr().expose_provenance()), size: raw::wide(PAGE), flags: MEM_REGION_TYPE_USER, ..RegionDesc::default() };
+        let reg = MemRegionReg { region_uptr: raw::wide(core::ptr::from_mut(&mut desc).expose_provenance()), flags: MEM_REGION_REG_WAIT_ARG, resv: [0; 2] };
         // SAFETY: desc is an exclusive writable local. Its aligned whole-page region
         // stays mapped until after the ring is closed, below.
         match unsafe { io_uring_register(ring.fd(), Register::MemRegion(&reg)) } {

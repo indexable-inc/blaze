@@ -66,15 +66,15 @@ pub fn waitpid(pid: i32, options: WaitOptions) -> Result<Option<(i32, i32)>, Err
     let reaped = raw::check(unsafe {
         raw::syscall4(
             nr::WAIT4,
-            pid as isize as usize,
-            core::ptr::addr_of_mut!(status) as usize,
-            options.bits() as usize,
+            raw::signed(pid),
+            core::ptr::addr_of_mut!(status).expose_provenance(),
+            raw::unsigned(options.bits()),
             0,
         )
     })?;
     Ok(match reaped {
         0 => None,
-        reaped => Some((i32::try_from(reaped).map_err(|_| Errno::Overflow)?, status)),
+        reaped => Some((i32::try_from(reaped).map_err(raw::overflow)?, status)),
     })
 }
 
@@ -102,7 +102,7 @@ pub unsafe fn fork() -> Result<Cloned, Errno> {
     let pid = raw::check(unsafe { raw::syscall5(nr::CLONE, SIGCHLD, 0, 0, 0, 0) })?;
     Ok(match pid {
         0 => Cloned::Child,
-        pid => Cloned::Parent(i32::try_from(pid).map_err(|_| Errno::Overflow)?),
+        pid => Cloned::Parent(i32::try_from(pid).map_err(raw::overflow)?),
     })
 }
 
@@ -139,7 +139,7 @@ pub unsafe fn execve_raw(
     // SAFETY: the caller's contract for `path`, `argv`, and `envp`; on success this process's
     // memory is replaced by the new program.
     let result = unsafe {
-        raw::syscall5(nr::EXECVEAT, arg(CWD), path as usize, argv as usize, envp as usize, 0)
+        raw::syscall5(nr::EXECVEAT, arg(CWD), path.expose_provenance(), argv.expose_provenance(), envp.expose_provenance(), 0)
     };
     match raw::check(result) {
         Err(errno) => errno,
@@ -156,7 +156,7 @@ pub unsafe fn execve_raw(
 #[blaze::nopanic]
 pub fn chdir(path: Path<'_>) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
-    raw::check(unsafe { raw::syscall1(nr::CHDIR, path.as_ptr() as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall1(nr::CHDIR, path.as_ptr().expose_provenance()) }).map(|_| ())
 }
 
 /// `pause()` as `ppoll` of no descriptor with no time limit and the thread's own mask: sleeps
@@ -195,7 +195,7 @@ flag_set! {
 #[blaze::nopanic]
 pub fn unshare(namespaces: Namespaces) -> Result<(), Errno> {
     // SAFETY: the call takes a number and no memory.
-    raw::check(unsafe { raw::syscall1(nr::UNSHARE, namespaces.bits() as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall1(nr::UNSHARE, raw::unsigned(namespaces.bits())) }).map(|_| ())
 }
 
 /// `struct iovec` (linux/uio.h) over another process's memory: an address there and a length.
@@ -231,10 +231,10 @@ pub fn process_vm_readv(pid: i32, local: &mut [IoSliceMut<'_>], remote: &[Remote
     raw::check(unsafe {
         raw::syscall6(
             nr::PROCESS_VM_READV,
-            pid as isize as usize,
-            local.as_mut_ptr() as usize,
+            raw::signed(pid),
+            local.as_mut_ptr().expose_provenance(),
             local.len(),
-            remote.as_ptr() as usize,
+            remote.as_ptr().expose_provenance(),
             remote.len(),
             0,
         )
@@ -432,9 +432,9 @@ pub fn fstatat(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<Stat, Errno> {
         raw::syscall4(
             nr::NEWFSTATAT,
             arg(dir),
-            path.as_ptr() as usize,
-            core::ptr::addr_of_mut!(status) as usize,
-            flags.bits() as usize,
+            path.as_ptr().expose_provenance(),
+            core::ptr::addr_of_mut!(status).expose_provenance(),
+            raw::unsigned(flags.bits()),
         )
     })?;
     Ok(status)
@@ -459,7 +459,7 @@ pub fn statfs(path: Path<'_>) -> Result<Statfs, Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads; `stat` is a live `struct
     // statfs` (integers only, any bytes valid) it writes; it keeps neither.
     raw::check(unsafe {
-        raw::syscall2(nr::STATFS, path.as_ptr() as usize, core::ptr::addr_of_mut!(stat) as usize)
+        raw::syscall2(nr::STATFS, path.as_ptr().expose_provenance(), core::ptr::addr_of_mut!(stat).expose_provenance())
     })?;
     Ok(stat)
 }
@@ -479,7 +479,7 @@ const S_IFIFO: u32 = 0o010_000;
 pub fn mknodat(dir: Fd, path: Path<'_>, mode: u32, dev: u32) -> Result<(), Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall4(nr::MKNODAT, arg(dir), path.as_ptr() as usize, mode as usize, dev as usize)
+        raw::syscall4(nr::MKNODAT, arg(dir), path.as_ptr().expose_provenance(), raw::unsigned(mode), raw::unsigned(dev))
     })
     .map(|_| ())
 }
@@ -505,10 +505,10 @@ pub fn fchownat(dir: Fd, path: Path<'_>, owner: u32, group: u32, flags: AtFlags)
         raw::syscall5(
             nr::FCHOWNAT,
             arg(dir),
-            path.as_ptr() as usize,
-            owner as usize,
-            group as usize,
-            flags.bits() as usize,
+            path.as_ptr().expose_provenance(),
+            raw::unsigned(owner),
+            raw::unsigned(group),
+            raw::unsigned(flags.bits()),
         )
     })
     .map(|_| ())
@@ -551,8 +551,11 @@ pub fn realpath<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Real
     let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
     let file = super::openat(CWD, path, flags, 0).map_err(RealPathError::Path)?;
     let mut text = [0u8; PROC_FD_ROOM];
-    let fd = u32::try_from(file.fd().raw()).map_err(|_| RealPathError::Proc(Errno::BadF))?;
-    let len = proc_fd_name(fd, &mut text);
+    let fd = file.fd().raw();
+    if fd < 0 {
+        return Err(RealPathError::Proc(Errno::BadF));
+    }
+    let len = proc_fd_name(u32::from_ne_bytes(fd.to_ne_bytes()), &mut text);
     let mut room = [0u8; PROC_FD_ROOM];
     let name = text.get(..len).ok_or(RealPathError::Proc(Errno::Overflow))?;
     let link = Path::in_buffer(name, &mut room).map_err(RealPathError::Proc)?;
@@ -620,11 +623,11 @@ pub fn setxattr(path: Path<'_>, name: &CStr, value: &[u8], flags: XattrFlags) ->
     raw::check(unsafe {
         raw::syscall5(
             nr::SETXATTR,
-            path.as_ptr() as usize,
-            name.as_ptr() as usize,
-            value.as_ptr() as usize,
+            path.as_ptr().expose_provenance(),
+            name.as_ptr().expose_provenance(),
+            value.as_ptr().expose_provenance(),
             value.len(),
-            flags.bits() as usize,
+            raw::unsigned(flags.bits()),
         )
     })
     .map(|_| ())
@@ -638,7 +641,7 @@ pub fn setxattr(path: Path<'_>, name: &CStr, value: &[u8], flags: XattrFlags) ->
 pub fn removexattr(path: Path<'_>, name: &CStr) -> Result<(), Errno> {
     // SAFETY: `path` and `name` are live NUL-terminated strings the kernel reads and does not
     // keep.
-    raw::check(unsafe { raw::syscall2(nr::REMOVEXATTR, path.as_ptr() as usize, name.as_ptr() as usize) })
+    raw::check(unsafe { raw::syscall2(nr::REMOVEXATTR, path.as_ptr().expose_provenance(), name.as_ptr().expose_provenance()) })
         .map(|_| ())
 }
 
@@ -654,7 +657,7 @@ pub fn fgetxattr(fd: Fd, name: &CStr, into: &mut [u8]) -> Result<usize, Errno> {
     // its length it writes at most that many bytes of (none for an empty one); it keeps
     // neither.
     raw::check(unsafe {
-        raw::syscall4(nr::FGETXATTR, arg(fd), name.as_ptr() as usize, into.as_mut_ptr() as usize, into.len())
+        raw::syscall4(nr::FGETXATTR, arg(fd), name.as_ptr().expose_provenance(), into.as_mut_ptr().expose_provenance(), into.len())
     })
 }
 
@@ -703,7 +706,7 @@ impl FileAdvice {
 pub fn fadvise64(fd: Fd, offset: i64, len: i64, advice: FileAdvice) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
     raw::check(unsafe {
-        raw::syscall4(nr::FADVISE64, arg(fd), offset as usize, len as usize, advice.raw() as usize)
+        raw::syscall4(nr::FADVISE64, arg(fd), usize::from_ne_bytes(offset.to_ne_bytes()), usize::from_ne_bytes(len.to_ne_bytes()), raw::unsigned(advice.raw()))
     })
     .map(|_| ())
 }
@@ -745,8 +748,8 @@ pub fn mount(
     flags: MountFlags,
     data: Option<&CStr>,
 ) -> Result<(), Errno> {
-    let source = source.map_or(0, |it| it.as_ptr() as usize);
-    let fstype = fstype.map_or(0, |it| it.as_ptr() as usize);
+    let source = source.map_or(0, |it| it.as_ptr().expose_provenance());
+    let fstype = fstype.map_or(0, |it| it.as_ptr().expose_provenance());
     // copy_mount_options can read PAGE_SIZE bytes even past the first NUL. AArch64
     // kernels support up to 64 KiB pages. Reject strings that could lose their NUL
     // on the smallest supported kernel rather than silently mounting with fewer options.
@@ -763,13 +766,13 @@ pub fn mount(
             for (dst, src) in options.iter_mut().zip(bytes.iter()) {
                 *dst = *src;
             }
-            options.as_ptr() as usize
+            options.as_ptr().expose_provenance()
         }
     };
     // SAFETY: all non-null names are live NUL-terminated strings. Non-null data
     // points to a full initialized page or more. The kernel copies these inputs.
     raw::check(unsafe {
-        raw::syscall5(nr::MOUNT, source, target.as_ptr() as usize, fstype, flags.bits() as usize, data)
+        raw::syscall5(nr::MOUNT, source, target.as_ptr().expose_provenance(), fstype, raw::word(flags.bits()), data)
     })
     .map(|_| ())
 }
@@ -795,7 +798,7 @@ flag_set! {
 #[blaze::nopanic]
 pub fn umount2(target: Path<'_>, flags: UnmountFlags) -> Result<(), Errno> {
     // SAFETY: `target` is a live NUL-terminated string the kernel reads and does not keep.
-    raw::check(unsafe { raw::syscall2(nr::UMOUNT2, target.as_ptr() as usize, flags.bits() as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::UMOUNT2, target.as_ptr().expose_provenance(), raw::unsigned(flags.bits())) }).map(|_| ())
 }
 
 /// `pivot_root(new_root, put_old)`: changes the root mount in the current mount namespace.
@@ -804,7 +807,7 @@ pub fn umount2(target: Path<'_>, flags: UnmountFlags) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn pivot_root(new_root: Path<'_>, put_old: Path<'_>) -> Result<(), Errno> {
     // SAFETY: both paths are live NUL-terminated strings read by the kernel and not kept.
-    raw::check(unsafe { raw::syscall2(nr::PIVOT_ROOT, new_root.as_ptr() as usize, put_old.as_ptr() as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::PIVOT_ROOT, new_root.as_ptr().expose_provenance(), put_old.as_ptr().expose_provenance()) }).map(|_| ())
 }
 
 // ---- priorities and load ------------------------------------------------------------------
@@ -841,11 +844,11 @@ impl PriorityOf {
 #[blaze::nopanic]
 pub fn getpriority(which: PriorityOf, who: u32) -> Result<i32, Errno> {
     // SAFETY: the call takes numbers and no memory.
-    let said = raw::check(unsafe { raw::syscall2(nr::GETPRIORITY, which.raw(), who as usize) })?;
+    let said = raw::check(unsafe { raw::syscall2(nr::GETPRIORITY, which.raw(), raw::unsigned(who)) })?;
     if !(1..=40).contains(&said) {
         return Err(Errno::Overflow);
     }
-    Ok(20i32.wrapping_sub(i32::try_from(said).map_err(|_| Errno::Overflow)?))
+    Ok(20i32.wrapping_sub(i32::try_from(said).map_err(raw::overflow)?))
 }
 
 /// `setpriority(which, who, nice)`: the nice value set (the kernel clamps it to -20..=19).
@@ -855,7 +858,7 @@ pub fn getpriority(which: PriorityOf, who: u32) -> Result<i32, Errno> {
 #[blaze::nopanic]
 pub fn setpriority(which: PriorityOf, who: u32, nice: i32) -> Result<(), Errno> {
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::SETPRIORITY, which.raw(), who as usize, nice as isize as usize) })
+    raw::check(unsafe { raw::syscall3(nr::SETPRIORITY, which.raw(), raw::unsigned(who), raw::signed(nice)) })
         .map(|_| ())
 }
 
@@ -888,10 +891,8 @@ pub struct IoPriority {
 }
 
 impl IoPriority {
-    /// `IOPRIO_CLASS_SHIFT`.
-    const SHIFT: u32 = 13;
-    /// The data's bits.
-    const DATA: u32 = (1 << Self::SHIFT) - 1;
+    /// The high byte carries five data bits below the three class bits.
+    const HIGH_DATA: u8 = 0x1f;
 
     /// The idle class, data 0: what blaze sets for background disk work.
     pub const IDLE: IoPriority = IoPriority { class: IoClass::Idle, data: 0 };
@@ -900,30 +901,30 @@ impl IoPriority {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn raw(self) -> u32 {
-        let class: u32 = match self.class {
+        let class: u8 = match self.class {
             IoClass::None => 0,
             IoClass::RealTime => 1,
             IoClass::BestEffort => 2,
             IoClass::Idle => 3,
-            IoClass::Unlisted(class) => (class & 7) as u32,
+            IoClass::Unlisted(class) => class & 7,
         };
-        // A rotation of a value under 8 by 13 is the shift, with no amount check in it (a
-        // check is a panic path).
-        class.rotate_left(Self::SHIFT) | (self.data as u32 & Self::DATA)
+        let [lo, hi] = self.data.to_le_bytes();
+        u32::from_le_bytes([lo, (hi & Self::HIGH_DATA) | (class << 5), 0, 0])
     }
 
     /// The priority the kernel's word names.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn from_raw(raw: u32) -> IoPriority {
-        let class = match raw.rotate_right(Self::SHIFT) & 7 {
+        let [lo, hi, _, _] = raw.to_le_bytes();
+        let class = match hi >> 5 {
             0 => IoClass::None,
             1 => IoClass::RealTime,
             2 => IoClass::BestEffort,
             3 => IoClass::Idle,
-            other => IoClass::Unlisted(other as u8),
+            other => IoClass::Unlisted(other),
         };
-        IoPriority { class, data: (raw & Self::DATA) as u16 }
+        IoPriority { class, data: u16::from_le_bytes([lo, hi & Self::HIGH_DATA]) }
     }
 }
 
@@ -940,7 +941,7 @@ pub fn ioprio_get() -> Result<IoPriority, Errno> {
     let (which, who) = IOPRIO_WHO_THIS_THREAD;
     // SAFETY: the call takes numbers and no memory.
     let raw = raw::check(unsafe { raw::syscall2(nr::IOPRIO_GET, which, who) })?;
-    let word = u16::try_from(raw).map_err(|_| Errno::Overflow)?;
+    let word = u16::try_from(raw).map_err(raw::overflow)?;
     Ok(IoPriority::from_raw(u32::from(word)))
 }
 
@@ -954,7 +955,7 @@ pub fn ioprio_get() -> Result<IoPriority, Errno> {
 pub fn ioprio_set(priority: IoPriority) -> Result<(), Errno> {
     let (which, who) = IOPRIO_WHO_THIS_THREAD;
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::IOPRIO_SET, which, who, priority.raw() as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall3(nr::IOPRIO_SET, which, who, raw::unsigned(priority.raw())) }).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1055,7 +1056,14 @@ impl Sysinfo {
         /// `1 << SI_LOAD_SHIFT`.
         const SCALE: f64 = 65536.0;
         let [one, five, fifteen] = self.loads;
-        [one as f64 / SCALE, five as f64 / SCALE, fifteen as f64 / SCALE]
+        // Each half is exact in f64. Only their sum rounds.
+        let average = |load: u64| {
+            let [a, b, c, d, e, f, g, h] = load.to_le_bytes();
+            let low = f64::from(u32::from_le_bytes([a, b, c, d]));
+            let high = f64::from(u32::from_le_bytes([e, f, g, h]));
+            high * SCALE + low / SCALE
+        };
+        [average(one), average(five), average(fifteen)]
     }
 }
 
@@ -1070,6 +1078,6 @@ pub fn sysinfo() -> Result<Sysinfo, Errno> {
     let mut info = Sysinfo::ZERO;
     // SAFETY: `info` is a live `struct sysinfo` (the layout asserted above) the kernel writes
     // and does not keep.
-    raw::check(unsafe { raw::syscall1(nr::SYSINFO, core::ptr::addr_of_mut!(info) as usize) })?;
+    raw::check(unsafe { raw::syscall1(nr::SYSINFO, core::ptr::addr_of_mut!(info).expose_provenance()) })?;
     Ok(info)
 }

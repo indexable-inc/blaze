@@ -248,7 +248,7 @@ const _: () = {
     assert!(abi_offset!(RawMachTimebaseInfo, denom) == 4);
 
     assert!(size_of::<RawVmStatistics64Rev1>() == 152);
-    assert!(size_of::<RawVmStatistics64Rev1>() == (HOST_VM_INFO64_REV1_COUNT as usize) * 4);
+    assert!(size_of::<RawVmStatistics64Rev1>() == crate::u32_to_usize(HOST_VM_INFO64_REV1_COUNT) * 4);
     assert!(abi_offset!(RawVmStatistics64Rev1, wire_count) == 12);
     assert!(abi_offset!(RawVmStatistics64Rev1, purgeable_count) == 88);
     assert!(abi_offset!(RawVmStatistics64Rev1, compressor_page_count) == 128);
@@ -517,8 +517,8 @@ pub fn cpu_core_ticks(out: &mut [CpuCoreTicks]) -> Result<usize, Errno> {
         return Err(Errno::Io);
     }
 
-    let total_words = info_cnt as usize;
-    let total_cpus = (num_cpus as usize).min(total_words / CPU_STATE_MAX);
+    let total_words = crate::u32_to_usize(info_cnt);
+    let total_cpus = crate::u32_to_usize(num_cpus).min(total_words / CPU_STATE_MAX);
 
     // SAFETY: Mach returned one private, page-aligned non-null mapping of initialized
     // c_int words. A u32 count fits isize bytes on LP64 even after scaling by four.
@@ -545,7 +545,7 @@ pub fn cpu_core_ticks(out: &mut [CpuCoreTicks]) -> Result<usize, Errno> {
     let byte_len = total_words.saturating_mul(size_of::<c_int>());
     // SAFETY: `info_ptr` was allocated in `task` by `host_processor_info` with `byte_len` bytes,
     // and `slice` is no longer live.
-    let kr = unsafe { ffi::vm_deallocate(task, info_ptr as usize, byte_len) };
+    let kr = unsafe { ffi::vm_deallocate(task, info_ptr.expose_provenance(), byte_len) };
     if kr != KERN_SUCCESS {
         return Err(mach_kern_to_errno(kr));
     }
@@ -587,7 +587,7 @@ pub fn vm_mem_info() -> Result<VmMemInfo, Errno> {
     if page_size_raw == 0 {
         return Err(Errno::Inval);
     }
-    let page_size = page_size_raw as u64;
+    let page_size = crate::usize_to_u64(page_size_raw);
 
     let mut vm = RawVmStatistics64Rev1::default();
     let mut count = HOST_VM_INFO64_REV1_COUNT;
@@ -630,13 +630,21 @@ pub fn vm_mem_info() -> Result<VmMemInfo, Errno> {
     })
 }
 
+// Integer conversion errors carry no payload. The libproc and sysctl
+// entry points report an unrepresentable size or timestamp as ERANGE.
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn range_error(_: core::num::TryFromIntError) -> Errno {
+    Errno::Range
+}
+
 /// System boot timestamp as Unix epoch seconds, from `sysctlbyname("kern.boottime")`.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn boot_time_secs() -> Result<u64, Errno> {
     let mut boot = RawTimeval::default();
     sysctl_pod(SysctlOutput::Boot(&mut boot))?;
-    u64::try_from(boot.tv_sec).map_err(|_| Errno::Range)
+    u64::try_from(boot.tv_sec).map_err(range_error)
 }
 
 /// System 1-, 5-, and 15-minute load averages from `getloadavg(3)`.
@@ -679,19 +687,19 @@ pub fn mach_timebase() -> Result<MachTimebase, Errno> {
     Ok(MachTimebase { numer: raw.numer, denom: raw.denom })
 }
 
-/// Converts Mach absolute ticks to nanoseconds using `u128` intermediate arithmetic.
+/// Converts Mach absolute ticks to nanoseconds without overflowing the intermediate product.
 ///
 /// Returns `ticks` unchanged if `tb.denom == 0`, and saturates at `u64::MAX` on overflow.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn ticks_to_ns(ticks: u64, tb: MachTimebase) -> u64 {
-    if tb.denom == 0 {
-        return ticks;
-    }
-    let Some(ns) = (ticks as u128).wrapping_mul(tb.numer as u128).checked_div(tb.denom as u128) else {
-        return ticks;
-    };
-    if ns > u64::MAX as u128 { u64::MAX } else { ns as u64 }
+    let numer = crate::u32_to_u64(tb.numer);
+    let denom = crate::u32_to_u64(tb.denom);
+    let Some(whole) = ticks.checked_div(denom) else { return ticks };
+    let Some(rem) = ticks.checked_rem(denom) else { return ticks };
+    // Both factors fit u32, so the fractional product fits u64.
+    let Some(frac) = rem.wrapping_mul(numer).checked_div(denom) else { return ticks };
+    whole.saturating_mul(numer).saturating_add(frac)
 }
 
 /// Returns the estimated number of active processes via `proc_listallpids(NULL, 0)`.
@@ -704,7 +712,7 @@ pub fn count_all_pids() -> Result<usize, Errno> {
     if count < 0 {
         return Err(last_errno_or(Errno::Io));
     }
-    usize::try_from(count).map_err(|_| Errno::Io)
+    Ok(crate::u32_to_usize(count.unsigned_abs()))
 }
 
 /// Fills `out` with active process IDs via `proc_listallpids` and returns the count written.
@@ -714,17 +722,17 @@ pub fn list_all_pids(out: &mut [i32]) -> Result<usize, Errno> {
     if out.is_empty() {
         return Ok(0);
     }
-    const MAX_PIDS: usize = (c_int::MAX as usize) / size_of::<i32>();
+    const MAX_PIDS: usize = crate::u32_to_usize(c_int::MAX.unsigned_abs()) / size_of::<i32>();
     let cap = out.len().min(MAX_PIDS);
     let bytes = cap.checked_mul(size_of::<i32>()).ok_or(Errno::Range)?;
-    let buf_bytes = c_int::try_from(bytes).map_err(|_| Errno::Range)?;
+    let buf_bytes = c_int::try_from(bytes).map_err(range_error)?;
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `out` has at least `cap` writable `i32` slots (`buf_bytes` bytes).
     let count = unsafe { ffi::proc_listallpids(out.as_mut_ptr().cast::<c_void>(), buf_bytes) };
     if count < 0 {
         return Err(last_errno_or(Errno::Io));
     }
-    Ok(usize::try_from(count).map_err(|_| Errno::Io)?.min(cap))
+    Ok(crate::u32_to_usize(count.unsigned_abs()).min(cap))
 }
 
 /// BSD process metadata from `proc_pidinfo(PROC_PIDTBSDINFO)`.
@@ -753,7 +761,7 @@ impl ProcBsdInfo {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn proc_bsd_info(pid: i32) -> Result<ProcBsdInfo, Errno> {
-    let size = c_int::try_from(size_of::<RawProcBsdInfo>()).map_err(|_| Errno::Range)?;
+    let size = c_int::try_from(size_of::<RawProcBsdInfo>()).map_err(range_error)?;
     let mut raw = RawProcBsdInfo::default();
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` points to 136 writable bytes matching `PROC_PIDTBSDINFO`.
@@ -815,7 +823,7 @@ pub fn proc_kinfo_basic(pid: i32) -> Result<ProcKinfoBasic, Errno> {
     let rc = unsafe {
         ffi::sysctl(
             mib.as_mut_ptr(),
-            u32::try_from(mib.len()).map_err(|_| Errno::Range)?,
+            u32::try_from(mib.len()).map_err(range_error)?,
             raw.0.as_mut_ptr().cast::<c_void>(),
             core::ptr::addr_of_mut!(len),
             core::ptr::null_mut(),
@@ -856,7 +864,7 @@ pub struct ProcTaskInfo {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn proc_task_info(pid: i32) -> Result<ProcTaskInfo, Errno> {
-    let size = c_int::try_from(size_of::<RawProcTaskInfo>()).map_err(|_| Errno::Range)?;
+    let size = c_int::try_from(size_of::<RawProcTaskInfo>()).map_err(range_error)?;
     let mut raw = RawProcTaskInfo::default();
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` is a live 96-byte `RawProcTaskInfo` matching `PROC_PIDTASKINFO`.
@@ -920,14 +928,14 @@ pub fn proc_exe_path(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
         return Err(Errno::NoMem);
     }
     let cap = buf.len().min(4 * MAXPATHLEN);
-    let buf_len = u32::try_from(cap).map_err(|_| Errno::Range)?;
+    let buf_len = u32::try_from(cap).map_err(range_error)?;
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: The exclusive prefix has 1024..=4096 bytes, the libproc size range.
     let said = unsafe { ffi::proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), buf_len) };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    let len = usize::try_from(said).map_err(|_| Errno::Io)?;
+    let len = crate::u32_to_usize(said.unsigned_abs());
     if len >= cap || buf.get(len) != Some(&0) {
         return Err(Errno::Io);
     }
@@ -941,7 +949,7 @@ pub fn proc_exe_path(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn proc_cwd(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
-    let size = c_int::try_from(size_of::<RawProcVnodePathInfo>()).map_err(|_| Errno::Range)?;
+    let size = c_int::try_from(size_of::<RawProcVnodePathInfo>()).map_err(range_error)?;
     let mut raw = RawProcVnodePathInfo {
         pvi_cdir: RawVnodeInfoPath { vip_vi: MaybeUninit::uninit(), vip_path: [0; MAXPATHLEN] },
         pvi_rdir: MaybeUninit::uninit(),
@@ -984,7 +992,7 @@ pub fn proc_args2_len(pid: i32) -> Result<usize, Errno> {
     let rc = unsafe {
         ffi::sysctl(
             mib.as_mut_ptr(),
-            u32::try_from(mib.len()).map_err(|_| Errno::Range)?,
+            u32::try_from(mib.len()).map_err(range_error)?,
             core::ptr::null_mut(),
             core::ptr::addr_of_mut!(needed),
             core::ptr::null_mut(),
@@ -1015,7 +1023,7 @@ pub fn proc_args2(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
     let rc = unsafe {
         ffi::sysctl(
             mib.as_mut_ptr(),
-            u32::try_from(mib.len()).map_err(|_| Errno::Range)?,
+            u32::try_from(mib.len()).map_err(range_error)?,
             buf.as_mut_ptr().cast::<c_void>(),
             core::ptr::addr_of_mut!(size),
             core::ptr::null_mut(),
@@ -1158,7 +1166,7 @@ mod tests {
 
     #[test]
     fn list_all_pids_contains_self() {
-        let self_pid = std::process::id() as i32;
+        let self_pid = i32::try_from(std::process::id()).unwrap();
         let est = count_all_pids().expect("count_all_pids");
         assert!(est > 0, "expected nonzero process count");
 
@@ -1171,11 +1179,11 @@ mod tests {
 
     #[test]
     fn proc_bsd_task_rusage_exe_cwd_args2_on_self() {
-        let self_pid = std::process::id() as i32;
+        let self_pid = i32::try_from(std::process::id()).unwrap();
 
         // proc_bsd_info
         let bsd = proc_bsd_info(self_pid).expect("proc_bsd_info(self)");
-        assert_eq!(bsd.pid, self_pid as u32);
+        assert_eq!(bsd.pid, u32::from_ne_bytes(self_pid.to_ne_bytes()));
         assert!(bsd.start_time_secs > 1_577_836_800);
         assert!(!bsd.name_bytes().is_empty(), "expected non-empty process name");
 
@@ -1237,7 +1245,7 @@ mod tests {
         assert_eq!(kill_pid(-1, 0), Err(Errno::Inval));
         assert_eq!(kill_pid(i32::MIN, 0), Err(Errno::Inval));
         // Signal 0 checks permission and process existence without sending a signal.
-        let self_pid = std::process::id() as i32;
+        let self_pid = i32::try_from(std::process::id()).unwrap();
         assert_eq!(kill_pid(self_pid, 0), Ok(()));
     }
 
@@ -1251,7 +1259,7 @@ mod tests {
         assert_eq!(launchd.ppid, 0);
         assert_eq!(launchd.name_bytes(), b"launchd");
 
-        let self_pid = std::process::id() as i32;
+        let self_pid = i32::try_from(std::process::id()).unwrap();
         let kinfo = proc_kinfo_basic(self_pid).expect("proc_kinfo_basic(self)");
         let bsd = proc_bsd_info(self_pid).expect("proc_bsd_info(self)");
         assert_eq!(kinfo.pid, bsd.pid);

@@ -360,7 +360,8 @@ pub const PATH_MAX: c_int = 1024;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn major(dev: dev_t) -> c_uint {
-    (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)) as c_uint
+    let [a, b, c, d, ..] = (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)).to_le_bytes();
+    c_uint::from_le_bytes([a, b, c, d])
 }
 
 /// `minor(dev)` (sys/sysmacros.h, glibc): a device number's minor part.
@@ -369,7 +370,8 @@ pub const fn major(dev: dev_t) -> c_uint {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn minor(dev: dev_t) -> c_uint {
-    ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)) as c_uint
+    let [a, b, c, d, ..] = ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)).to_le_bytes();
+    c_uint::from_le_bytes([a, b, c, d])
 }
 
 /// `makedev(major, minor)` (sys/sysmacros.h, glibc): a device number from its parts.
@@ -378,7 +380,7 @@ pub const fn minor(dev: dev_t) -> c_uint {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn makedev(major: c_uint, minor: c_uint) -> dev_t {
-    let (major, minor) = (major as dev_t, minor as dev_t);
+    let (major, minor) = (crate::u32_to_u64(major), crate::u32_to_u64(minor));
     ((major & 0xfff) << 8) | ((major & !0xfff) << 32) | (minor & 0xff) | ((minor & !0xff) << 12)
 }
 
@@ -993,8 +995,10 @@ pub fn advise_will_need(fd: Fd, offset: off_t, len: off_t) -> Result<(), Errno> 
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn allocate(fd: Fd, offset: off_t, len: off_t) -> Result<(), Errno> {
-    let offset = u64::try_from(offset).map_err(|_| Errno::Inval)?;
-    let len = u64::try_from(len).map_err(|_| Errno::Inval)?;
+    if offset < 0 || len < 0 {
+        return Err(Errno::Inval);
+    }
+    let (offset, len) = (offset.unsigned_abs(), len.unsigned_abs());
     if len == 0 {
         return Err(Errno::Inval);
     }

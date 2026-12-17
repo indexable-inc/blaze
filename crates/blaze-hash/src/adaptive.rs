@@ -71,8 +71,16 @@ pub use drawn::switch_key_from;
 pub const fn refused_run(log_slots: u32) -> usize {
     // Even u32::MAX needs fewer than 45 bits before division. Cap an
     // unrepresentable walk at the largest addressable slot count.
-    let run = ((log_slots as u64 + 43) * 3589 + 999) / 1000;
-    if run > usize::MAX as u64 { usize::MAX } else { run as usize }
+    let [a, b, c, d] = log_slots.to_le_bytes();
+    let slots = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
+    let run = ((slots + 43) * 3589 + 999) / 1000;
+    #[cfg(target_pointer_width = "64")]
+    { usize::from_ne_bytes(run.to_ne_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [lo, b, c, hi, 0, 0, 0, 0] = run.to_le_bytes() else { return usize::MAX };
+        usize::from_le_bytes([lo, b, c, hi])
+    }
 }
 
 /// Compares of keys that aren't the one asked for, in one lookup of a hashbrown table, that

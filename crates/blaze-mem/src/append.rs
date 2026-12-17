@@ -52,13 +52,13 @@ impl<T> AppendVec<T> {
 
     /// A column of at most `max` values (at most `u32::MAX`) for `tag`, committing none.
     pub fn new(max: usize, tag: Tag) -> Result<AppendVec<T>, MemError> {
-        let max = max.min(u32::MAX as usize);
+        let max = max.min(crate::index(u32::MAX));
         AppendVec::over(Region::reserve(AppendVec::<T>::bytes(max, tag)?, tag)?, max)
     }
 
     /// As [`AppendVec::new`], on huge pages where the kernel offers them.
     pub fn new_huge(max: usize, tag: Tag) -> Result<AppendVec<T>, MemError> {
-        let max = max.min(u32::MAX as usize);
+        let max = max.min(crate::index(u32::MAX));
         AppendVec::over(Region::reserve_huge(AppendVec::<T>::bytes(max, tag)?, tag)?, max)
     }
 
@@ -155,7 +155,7 @@ impl<T> AppendVec<T> {
     /// The published elements.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        let len = self.len() as usize;
+        let len = crate::index(self.len());
         // SAFETY: the first `len` slots were written before the release store of `len` this
         // load synchronized with, are never written again through `&self`, and stay committed
         // for the column's life. Region bounds the reservation by isize::MAX and supplies
@@ -166,7 +166,7 @@ impl<T> AppendVec<T> {
     /// The element at `index`, once published.
     #[inline]
     pub fn get(&self, index: u32) -> Option<&T> {
-        self.as_slice().get(index as usize)
+        self.as_slice().get(crate::index(index))
     }
 
     pub fn iter(&self) -> slice::Iter<'_, T> {
@@ -175,7 +175,7 @@ impl<T> AppendVec<T> {
 
     /// The elements, to change in place: `&mut self` says no reader is left.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        let len = *self.len.0.get_mut() as usize;
+        let len = crate::index(*self.len.0.get_mut());
         // SAFETY: as for `as_slice`, and `&mut self` makes the borrow unique.
         unsafe { slice::from_raw_parts_mut(self.region.base().as_ptr().cast::<T>(), len) }
     }
@@ -194,7 +194,7 @@ impl<T> Writer<'_, T> {
         // Only the writer changes `len`, and the flag's acquire ordered this after the last
         // writer's store.
         let start = column.len.0.load(Ordering::Relaxed);
-        let len = start as usize;
+        let len = crate::index(start);
         let end = len.checked_add(count).filter(|&end| end <= column.max).ok_or_else(|| {
             MemError::Exhausted {
                 tag: column.tag(),
@@ -218,7 +218,7 @@ impl<T> Writer<'_, T> {
     /// not to overflow (`AppendVec::bytes`), so `index * SIZE` does not wrap, and `Region::at`
     /// holds it inside the reservation.
     fn slot(&self, index: u32) -> *mut T {
-        let index = index as usize;
+        let index = crate::index(index);
         debug_assert!(index <= self.column.max);
         self.column.region.at(index * AppendVec::<T>::SIZE).cast::<T>().as_ptr()
     }

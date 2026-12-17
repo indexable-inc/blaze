@@ -218,8 +218,8 @@ impl TimeValue {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn micros(self) -> u64 {
-        let seconds = if self.seconds < 0 { 0 } else { self.seconds as u64 };
-        let micros = if self.microseconds < 0 { 0 } else { self.microseconds as u64 };
+        let seconds = if self.seconds < 0 { 0 } else { crate::u32_to_u64(self.seconds.unsigned_abs()) };
+        let micros = if self.microseconds < 0 { 0 } else { crate::u32_to_u64(self.microseconds.unsigned_abs()) };
         seconds.saturating_mul(1_000_000).saturating_add(micros)
     }
 }

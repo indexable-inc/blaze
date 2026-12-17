@@ -31,7 +31,7 @@
 
 use core::{alloc::Allocator, fmt, ops::Index};
 
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{AllocFailure, Erased, cap::Vec};
 
 use crate::{DropGuard, Equivalent, KeyHash, cap::u32_usize, raw::RawTable};
 
@@ -45,12 +45,30 @@ struct Slot<K, V> {
 
 /// A map that iterates in the order its keys were first inserted, on the hasher `S`, in the
 /// allocator `A`.
-#[derive(Clone)]
 pub struct OrderMap<K, V, S, A: Allocator + Clone> {
-    entries: Vec<Slot<K, V>, A>,
+    entries: Vec<Slot<K, V>>,
     /// The index in `entries` of each entry, found by the entry's hash.
     table: RawTable<u32, A>,
     hasher: S,
+}
+
+impl<K: Clone, V: Clone, S: Clone, A: Allocator + Clone> Clone for OrderMap<K, V, S, A> {
+    fn clone(&self) -> Self {
+        let hasher = self.hasher.clone();
+        let table = self.table.clone();
+        let erased = Erased::new(table.allocator());
+        let entries = with alloc = erased.handle() { self.entries.clone_in() };
+        Self { entries, table, hasher }
+    }
+}
+
+// SAFETY: the vector owns K and V and only runs their drop glue. The
+// table's allocator stays live throughout teardown, including on unwind.
+unsafe impl<#[may_dangle] K, #[may_dangle] V, S, A: Allocator + Clone> Drop for OrderMap<K, V, S, A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(self.table.allocator());
+        with alloc = erased.handle() { self.entries.clear_and_free() }
+    }
 }
 
 /// The index `at` as the table holds it.
@@ -108,12 +126,10 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     pub fn new(opts: OrderMapOpts<S, A>) -> Self {
         let capacity = opts.capacity.unwrap_or(0);
         check_room(0, capacity);
-        OrderMap {
-            // clone: the allocator's handle, once per map: the entries and the table each hold one.
-            entries: Vec::with_capacity_in(capacity, opts.alloc.clone()),
-            table: RawTable::with_capacity_in(capacity, opts.alloc),
-            hasher: opts.hasher,
-        }
+        let table = RawTable::with_capacity_in(capacity, opts.alloc);
+        let erased = Erased::new(table.allocator());
+        let entries = with alloc = erased.handle() { Vec::with_capacity(capacity) };
+        OrderMap { entries, table, hasher: opts.hasher }
     }
 }
 
@@ -201,7 +217,10 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
             additional,
             entries,
             |entries, &at| linked(entries.get(u32_usize(at))).hash,
-            |entries| entries.try_reserve(additional),
+            |entries, allocator| {
+                let erased = Erased::new(allocator);
+                with alloc = erased.handle() { entries.try_reserve(additional) }
+            },
         ) {
             crate::raw::fail(failure);
         }
@@ -385,7 +404,8 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         let at = entries.len();
         let index = held(at);
         table.insert_unique(hash, index, |&it| linked(entries.get(u32_usize(it))).hash);
-        entries.push(Slot { hash, key, value });
+        let erased = Erased::new(table.allocator());
+        with alloc = erased.handle() { entries.push(Slot { hash, key, value }); }
         at
     }
 
@@ -518,8 +538,15 @@ impl<K, V, S, A: Allocator + Clone> IntoIterator for OrderMap<K, V, S, A> {
     type IntoIter = IntoIter<K, V, A>;
 
     #[inline]
-    fn into_iter(self) -> IntoIter<K, V, A> {
-        IntoIter(self.entries.into_iter())
+    fn into_iter(mut self) -> IntoIter<K, V, A> {
+        let alloc = self.table.take_index_allocator();
+        let entries = core::mem::replace(&mut self.entries, Vec::new());
+        let (ptr, len, cap) = entries.into_raw_parts();
+        // SAFETY: Erased forwarded every request to this exact allocator.
+        // Transfer all initialized slots and the unchanged capacity once to
+        // the owning iterator, which frees the block even on partial walks.
+        let owned = unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, alloc) };
+        IntoIter(owned.into_iter())
     }
 }
 
@@ -736,7 +763,17 @@ impl<T, S, A: Allocator + Clone> OrderSet<T, S, A> {
     /// does. The index table is emptied first, so a drain dropped part way leaves an empty set.
     pub fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
         self.0.table.clear();
-        self.0.entries.drain(..).map(|slot| slot.key)
+        let home = &mut self.0.entries;
+        // Detach the buffer so even a forgotten drain leaves the set empty.
+        let entries = core::mem::replace(home, Vec::new());
+        let mut drain = DropGuard::new(entries, |rest| {
+            // Restore ownership before invoking any remaining destructors.
+            *home = rest;
+            home.reverse();
+            home.clear();
+        });
+        drain.reverse();
+        (0..drain.len()).map(move |_| linked(drain.pop()).key)
     }
 }
 

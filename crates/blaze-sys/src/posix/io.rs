@@ -53,7 +53,7 @@ pub(super) fn said(result: c_int) -> Result<c_int, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub(super) fn counted(result: isize) -> Result<usize, Errno> {
-    if result < 0 { Err(super::signal::errno()) } else { Ok(result as usize) }
+    if result < 0 { Err(super::signal::errno()) } else { Ok(result.unsigned_abs()) }
 }
 
 /// A count of items passed to a C call as its `int`: [`Errno::Inval`] past `c_int::MAX`, which
@@ -62,7 +62,10 @@ pub(super) fn counted(result: isize) -> Result<usize, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn c_count(len: usize) -> Result<c_int, Errno> {
-    c_int::try_from(len).map_err(|_| Errno::Inval)
+    match c_int::try_from(len) {
+        Ok(count) => Ok(count),
+        Err(_) => Err(Errno::Inval),
+    }
 }
 
 #[cfg(test)]

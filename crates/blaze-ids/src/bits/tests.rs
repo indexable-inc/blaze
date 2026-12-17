@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, sync::Arc, thread};
 
+use blaze_int::Int;
 use blaze_sim::Config;
 
 use crate::rng::SplitMix64;
@@ -63,7 +64,7 @@ fn a_set_in_an_allocators_vec_matches_a_bitset() {
     let mut plain = BitSet::<u32>::default();
     for round in 0..if cfg!(miri) { 6 } else { 64 } {
         for _ in 0..if cfg!(miri) { 40 } else { 200 } {
-            let at = rng.index(5000) as u32;
+            let at = rng.index(5000).narrow_or_stop::<u32>();
             assert_eq!(held.insert_growing(at), plain.insert_growing(at));
         }
         assert_eq!(held.words(), plain.words());
@@ -253,14 +254,14 @@ fn bits_are_a_set() {
     let mut rng = SplitMix64::new(0x2545_f491_4f6c_dd1d);
     for len in [0usize, 1, 63, 64, 65, 200] {
         let mut bits = BitSet::<u32>::filled(len);
-        let mut set: BTreeSet<u32> = (0..len as u32).collect();
+        let mut set: BTreeSet<u32> = (0..len.narrow_or_stop::<u32>()).collect();
         assert_eq!(bits.iter().collect::<Vec<_>>(), set.iter().copied().collect::<Vec<_>>());
         if len == 0 {
             assert_eq!(bits.first(), None);
             continue;
         }
         for _ in 0..if cfg!(miri) { 200 } else { 2_000 } {
-            let at = rng.index(len) as u32;
+            let at = rng.index(len).narrow_or_stop::<u32>();
             match rng.index(3) {
                 0 => {
                     assert_eq!(bits.insert(at), set.insert(at));
@@ -430,7 +431,7 @@ fn reads_and_writes_allocate_nothing() {
         for at in (0..1000).step_by(3) {
             a.insert(at);
             b.insert_growing(at + 1);
-            m.insert(at as usize % 4, at);
+            m.insert(blaze_int::idx(at) % 4, at);
         }
         assert!(a.union_with(&b) && a.contains(1) && a.count() > 0);
         assert!(a.iter().sum::<u32>() > 0 && a.first_in(10..20).is_some());

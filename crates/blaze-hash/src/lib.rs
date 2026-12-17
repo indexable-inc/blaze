@@ -106,13 +106,6 @@
     reason = "the table's own memory (`raw`: control words, slots initialized exactly where tagged live, one allocation in the table's allocator; `frame_map`: the same layout in an arena, never freed), a `PlainKey`'s bytes read as `u8`s (`plain`: the trait's contract says none is padding) and libc's `getentropy` for `SipKey::random`; each block names the invariant it relies on"
 )]
 #![cfg_attr(test, feature(hashmap_internals))]
-#![cfg_attr(
-    test,
-    allow(
-        internal_features,
-        reason = "std's SipHasher13, the reference `sip`'s tests check against"
-    )
-)]
 
 // Tests compare against std's tables and hashers and use its processes and clocks; the crate
 // itself sees `core` only.
@@ -122,6 +115,14 @@ extern crate std;
 
 use core::hash::BuildHasher;
 use guard::DropGuard;
+
+#[inline]
+fn word64(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_ne_bytes(value.to_ne_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    { u64::from(u32::from_ne_bytes(value.to_ne_bytes())) }
+}
 
 // Stage-0 lacks core::mem::DropGuard. Keep the payload private so only dismissal
 // or destruction can move it out, including when a table operation unwinds.

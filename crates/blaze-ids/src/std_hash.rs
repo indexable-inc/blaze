@@ -28,6 +28,7 @@ impl Hasher {
 
 #[cfg(test)]
 mod tests {
+    use blaze_int::Int;
     use std::hash::{Hash, Hasher as _};
 
     use blaze_sim::Config;
@@ -115,8 +116,8 @@ mod tests {
             want.extend(c.to_le_bytes());
             want.extend(d.to_le_bytes());
             want.extend(e.to_le_bytes());
-            want.extend((f as u64).to_le_bytes());
-            want.extend((g as i64 as u64).to_le_bytes());
+            want.extend(f.widen_to::<u64>().to_le_bytes());
+            want.extend(g.widen_to::<i64>().to_le_bytes());
             want.extend(s.as_bytes());
             want.push(0xff);
             assert_eq!(bytes(&(a, b, c, d, e, f, g, s.as_str())), want);

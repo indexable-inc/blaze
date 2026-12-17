@@ -122,8 +122,8 @@ impl AnonymousPrivateGuestRam {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn allocate(bytes: usize) -> Result<AnonymousPrivateGuestRam, HvMacosError> {
-        let mask = (HV_PAGE_SIZE_16K - 1) as usize;
-        if bytes == 0 || (bytes & mask) != 0 {
+        let mask = HV_PAGE_SIZE_16K - 1;
+        if bytes == 0 || (crate::usize_to_u64(bytes) & mask) != 0 {
             return Err(HvMacosError::Range(HvMapRangeError::Unaligned));
         }
         Self::map_pages(bytes).map_err(HvMacosError::Os)
@@ -170,30 +170,30 @@ impl HvApi {
     #[blaze::nopanic]
     fn load() -> Result<HvApi, HvMacosError> {
         let framework = Image::open(HV_FRAMEWORK_PATH).ok_or(HvMacosError::FrameworkUnavailable)?;
-        macro_rules! resolve {
-            ($name:literal, $ty:ty) => {{
-                let ptr = framework.symbol(cstr!($name)).ok_or(HvMacosError::FrameworkUnavailable)?;
-                // SAFETY: each non-null Hypervisor symbol below is paired with its
-                // hv_vm.h or hv_vcpu.h C signature. HvApi owns the image through
-                // the final VM call and cannot copy out a detached dispatch table.
-                unsafe { core::mem::transmute::<*mut c_void, $ty>(ptr.as_ptr()) }
-            }};
-        }
-        Ok(HvApi {
-            vm_create: resolve!("hv_vm_create", FnVmCreate),
-            vm_destroy: resolve!("hv_vm_destroy", FnVmDestroy),
-            vm_map: resolve!("hv_vm_map", FnVmMap),
-            vm_unmap: resolve!("hv_vm_unmap", FnVmUnmap),
-            vm_protect: resolve!("hv_vm_protect", FnVmProtect),
-            vcpu_create: resolve!("hv_vcpu_create", FnVcpuCreate),
-            vcpu_destroy: resolve!("hv_vcpu_destroy", FnVcpuDestroy),
-            vcpu_run: resolve!("hv_vcpu_run", FnVcpuRun),
-            vcpu_get_reg: resolve!("hv_vcpu_get_reg", FnVcpuGetReg),
-            vcpu_set_reg: resolve!("hv_vcpu_set_reg", FnVcpuSetReg),
-            vcpu_get_sys_reg: resolve!("hv_vcpu_get_sys_reg", FnVcpuGetSysReg),
-            vcpu_set_sys_reg: resolve!("hv_vcpu_set_sys_reg", FnVcpuSetSysReg),
-            vcpu_set_vtimer_mask: resolve!("hv_vcpu_set_vtimer_mask", FnVcpuSetVtimerMask),
-            _framework: framework,
+        use core::mem::transmute;
+        let resolve = |name: &CStr| {
+            let ptr = framework.symbol(name).ok_or(HvMacosError::FrameworkUnavailable)?;
+            Ok::<*mut c_void, HvMacosError>(ptr.as_ptr())
+        };
+        // SAFETY: Each symbol has its hv_vm.h or hv_vcpu.h signature. HvApi
+        // keeps the image loaded through the final VM call.
+        Ok(unsafe {
+            HvApi {
+                vm_create: transmute::<*mut c_void, FnVmCreate>(resolve(cstr!("hv_vm_create"))?),
+                vm_destroy: transmute::<*mut c_void, FnVmDestroy>(resolve(cstr!("hv_vm_destroy"))?),
+                vm_map: transmute::<*mut c_void, FnVmMap>(resolve(cstr!("hv_vm_map"))?),
+                vm_unmap: transmute::<*mut c_void, FnVmUnmap>(resolve(cstr!("hv_vm_unmap"))?),
+                vm_protect: transmute::<*mut c_void, FnVmProtect>(resolve(cstr!("hv_vm_protect"))?),
+                vcpu_create: transmute::<*mut c_void, FnVcpuCreate>(resolve(cstr!("hv_vcpu_create"))?),
+                vcpu_destroy: transmute::<*mut c_void, FnVcpuDestroy>(resolve(cstr!("hv_vcpu_destroy"))?),
+                vcpu_run: transmute::<*mut c_void, FnVcpuRun>(resolve(cstr!("hv_vcpu_run"))?),
+                vcpu_get_reg: transmute::<*mut c_void, FnVcpuGetReg>(resolve(cstr!("hv_vcpu_get_reg"))?),
+                vcpu_set_reg: transmute::<*mut c_void, FnVcpuSetReg>(resolve(cstr!("hv_vcpu_set_reg"))?),
+                vcpu_get_sys_reg: transmute::<*mut c_void, FnVcpuGetSysReg>(resolve(cstr!("hv_vcpu_get_sys_reg"))?),
+                vcpu_set_sys_reg: transmute::<*mut c_void, FnVcpuSetSysReg>(resolve(cstr!("hv_vcpu_set_sys_reg"))?),
+                vcpu_set_vtimer_mask: transmute::<*mut c_void, FnVcpuSetVtimerMask>(resolve(cstr!("hv_vcpu_set_vtimer_mask"))?),
+                _framework: framework,
+            }
         })
     }
 }
@@ -250,8 +250,7 @@ impl HvVm {
     ) -> Result<(), HvMacosError> {
         hv_validate_gpa_mapping(ram.len(), host_offset, guest_ipa, size_in_bytes, HV_PAGE_SIZE_16K)
             .map_err(HvMacosError::Range)?;
-        let size_usize = usize::try_from(size_in_bytes)
-            .map_err(|_| HvMacosError::Range(HvMapRangeError::OutOfBounds))?;
+        let size_usize = usize::from_ne_bytes(size_in_bytes.to_ne_bytes());
         let src = ram.base.as_ptr().wrapping_add(host_offset);
         // SAFETY: validation bounds the 16 KiB-aligned byte range in private anonymous
         // RW RAM. The caller keeps it live and excludes host slices during guest runs.
@@ -269,8 +268,7 @@ impl HvVm {
         if guest_ipa.checked_add(size_in_bytes).is_none() {
             return Err(HvMacosError::Range(HvMapRangeError::OutOfBounds));
         }
-        let size_usize = usize::try_from(size_in_bytes)
-            .map_err(|_| HvMacosError::Range(HvMapRangeError::OutOfBounds))?;
+        let size_usize = usize::from_ne_bytes(size_in_bytes.to_ne_bytes());
         // SAFETY: the VM is live and the nonempty IPA range is aligned and cannot wrap.
         check_hv(unsafe { (self.api.vm_unmap)(guest_ipa, size_usize) })
     }
@@ -291,8 +289,7 @@ impl HvVm {
         if guest_ipa.checked_add(size_in_bytes).is_none() {
             return Err(HvMacosError::Range(HvMapRangeError::OutOfBounds));
         }
-        let size_usize = usize::try_from(size_in_bytes)
-            .map_err(|_| HvMacosError::Range(HvMapRangeError::OutOfBounds))?;
+        let size_usize = usize::from_ne_bytes(size_in_bytes.to_ne_bytes());
         // SAFETY: the VM is live and the nonempty IPA range is aligned and cannot wrap.
         check_hv(unsafe { (self.api.vm_protect)(guest_ipa, size_usize, access.bits()) })
     }
@@ -309,7 +306,7 @@ impl HvVm {
         })?;
         let Some(exit) = NonNull::new(exit_ptr) else {
             // SAFETY: Clean up the created vCPU if the framework returned a null exit pointer.
-            let _ = unsafe { (self.api.vcpu_destroy)(id) };
+            check_hv(unsafe { (self.api.vcpu_destroy)(id) })?;
             return Err(HvMacosError::NullExitPointer);
         };
         Ok(HvVcpu { vm: self, id, exit })

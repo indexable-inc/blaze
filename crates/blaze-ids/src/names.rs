@@ -23,7 +23,7 @@ pub const fn order_key(bytes: &[u8]) -> u64 {
     let mut shift = 64;
     while let [byte, rest @ ..] = remaining {
         shift -= 8;
-        key |= (*byte as u64) << shift;
+        key |= blaze_int::Cast::<u8, u64>::widen(*byte) << shift;
         if shift == 0 {
             break;
         }
@@ -124,10 +124,10 @@ mod tests {
     fn sorts_indices_by_the_names_they_point_at() {
         for n in [10, 500] {
             let names = names(10, n);
-            let mut ours: Vec<u32> = (0..names.len() as u32).rev().collect();
+            let mut ours: Vec<u32> = (0..u32::try_from(names.len()).unwrap()).rev().collect();
             let mut reference = ours.clone();
-            sort_by_name_in(&mut ours, |&it| names[it as usize].0.as_slice());
-            reference.sort_by(|&a, &b| names[a as usize].0.cmp(&names[b as usize].0));
+            sort_by_name_in(&mut ours, |&it| names[blaze_int::idx(it)].0.as_slice());
+            reference.sort_by(|&a, &b| names[blaze_int::idx(a)].0.cmp(&names[blaze_int::idx(b)].0));
             assert_eq!(ours, reference, "{n} names");
         }
     }

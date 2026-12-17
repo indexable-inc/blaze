@@ -60,6 +60,18 @@
     reason = "blaze's allocators: the kernel's virtual memory (`os`), racy copies of bytes an evictor may drop (`racy`), and the lines of each allocator that turn a committed address into a typed place, each block naming the invariant it relies on"
 )]
 
+/// Slot numbers are u32 even on hosts with a wider address space.
+#[inline]
+pub(crate) const fn index(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
 pub mod align;
 pub mod append;
 pub mod arena;
@@ -91,11 +103,10 @@ pub use blaze_swiss as swiss;
 pub mod syscalls;
 mod sync;
 pub mod tag;
-// `macro_use`: the crate's own code names `format_in!` and `format_into!` by textual scope; a
-// path (`crate::format_in!`) to an exported macro is refused in a crate whose root carries a
-// tool attribute (`blaze::trust`), which rustc treats as expanded.
-#[macro_use]
 pub mod text;
+
+// Preserve the public formatting macros without a second copy of their definitions.
+pub use blaze_own::{format_in, format_into};
 
 pub use append::AppendVec;
 pub use arena::{Arena, ArenaLocal};

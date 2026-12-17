@@ -132,7 +132,9 @@ impl From<AuxvError> for AuxError {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn checked(page_size: u64, clock_ticks: u64) -> Result<(usize, u64), AuxError> {
-    let page_size = usize::try_from(page_size).map_err(|_| AuxError::Invalid { field: "page_size" })?;
+    let Ok(page_size) = usize::try_from(page_size) else {
+        return Err(AuxError::Invalid { field: "page_size" });
+    };
     if !page_size.is_power_of_two() {
         return Err(AuxError::Invalid { field: "page_size" });
     }
@@ -169,7 +171,7 @@ impl Aux {
             // SAFETY: the caller's contract: `AT_RANDOM` is the address of the 16 bytes the
             // kernel wrote above this process's start block, still readable at startup.
             // The array has alignment one and the copy retains no stack reference.
-            unsafe { (at as *const [u8; 16]).read() }
+            unsafe { core::ptr::with_exposed_provenance::<[u8; 16]>(at).read() }
         });
         Ok(Aux {
             page_size,
@@ -324,7 +326,9 @@ impl Aux {
         /// `CLK_TCK` (sys/time.h, macOS): 100.
         const CLK_TCK: u64 = 100;
         use crate::posix::thread::{_SC_PAGESIZE, sysconf};
-        let page_size = u64::try_from(sysconf(_SC_PAGESIZE)).map_err(|_| AuxError::Invalid { field: "page_size" })?;
+        let Ok(page_size) = u64::try_from(sysconf(_SC_PAGESIZE)) else {
+            return Err(AuxError::Invalid { field: "page_size" });
+        };
         let (page_size, clock_ticks) = checked(page_size, CLK_TCK)?;
         Ok(Aux { page_size, clock_ticks, hwcap: 0, hwcap2: 0, vdso: None, phdr: None, random: None })
     }
@@ -371,7 +375,7 @@ impl Aux {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn to_bytes(&self, out: &mut [u8; ENCODED]) {
-        let [a0, a1, a2, a3, a4, a5, a6, a7] = (self.page_size as u64).to_le_bytes();
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = crate::usize_to_u64(self.page_size).to_le_bytes();
         let [b0, b1, b2, b3, b4, b5, b6, b7] = self.clock_ticks.to_le_bytes();
         let [c0, c1, c2, c3, c4, c5, c6, c7] = self.hwcap.to_le_bytes();
         let [d0, d1, d2, d3, d4, d5, d6, d7] = self.hwcap2.to_le_bytes();
@@ -469,7 +473,10 @@ impl Aux {
                         // The executable's read-only table stays mapped for its lifetime.
                         // AT_PHENT was checked at construction, and the checked extent
                         // covers this whole batch. The local buffer cannot overlap it.
-                        unsafe { core::ptr::copy_nonoverlapping(base as *const u8, bytes.as_mut_ptr(), len) };
+                        unsafe {
+                            let source = core::ptr::with_exposed_provenance::<u8>(base);
+                            core::ptr::copy_nonoverlapping(source, bytes.as_mut_ptr(), len);
+                        }
                     }
                     Ok(_) | Err(_) => return None,
                 }
@@ -529,8 +536,8 @@ mod tests {
         let aux = own();
         // SAFETY: `sysconf` takes a number.
         let (page, ticks) = unsafe { (libc::sysconf(libc::_SC_PAGESIZE), libc::sysconf(libc::_SC_CLK_TCK)) };
-        assert_eq!(aux.page_size(), page as usize);
-        assert_eq!(aux.clock_ticks(), ticks as u64);
+        assert_eq!(aux.page_size(), usize::try_from(page).unwrap());
+        assert_eq!(aux.clock_ticks(), u64::try_from(ticks).unwrap());
     }
 
     #[cfg(target_os = "linux")]
@@ -538,18 +545,18 @@ mod tests {
     fn the_proc_files_facts_are_getauxvals() {
         let aux = Aux::from_proc().unwrap();
         // SAFETY: `getauxval` takes a number.
-        let get = |key: libc::c_ulong| unsafe { libc::getauxval(key) } as usize;
+        let get = |key: libc::c_ulong| usize::try_from(unsafe { libc::getauxval(key) }).unwrap();
         assert_eq!(aux.vdso(), Some(get(libc::AT_SYSINFO_EHDR)).filter(|it| *it != 0));
         assert_eq!(aux.program_headers(), Some((get(libc::AT_PHDR), get(libc::AT_PHNUM))));
         let at = get(libc::AT_RANDOM);
         assert_ne!(at, 0);
         // SAFETY: nonzero AT_RANDOM points at 16 readable startup bytes. Alignment is one.
-        let random = unsafe { (at as *const [u8; 16]).read() };
+        let random = unsafe { core::ptr::with_exposed_provenance::<[u8; 16]>(at).read() };
         assert_eq!(aux.random(), Some(random));
-        assert_eq!(aux.hwcap2(), get(libc::AT_HWCAP2) as u64);
+        assert_eq!(aux.hwcap2(), crate::usize_to_u64(get(libc::AT_HWCAP2)));
         // glibc on x86-64 answers `AT_HWCAP` with its own `HWCAP_X86_64`, not the kernel's word.
         #[cfg(target_arch = "aarch64")]
-        assert_eq!(aux.hwcap(), get(libc::AT_HWCAP) as u64);
+        assert_eq!(aux.hwcap(), crate::usize_to_u64(get(libc::AT_HWCAP)));
     }
 
     /// Where the kernel has `PR_GET_AUXV` both top-level sources give the same facts; where it
@@ -607,7 +614,7 @@ mod tests {
             AT_CLKTCK,
             100,
             AT_RANDOM,
-            random.as_ptr() as u64,
+            crate::usize_to_u64(random.as_ptr().expose_provenance()),
             crate::linux::auxv::AT_NULL,
             0,
             0,
@@ -651,11 +658,11 @@ mod tests {
             hwcap: 0,
             hwcap2: 0,
             vdso: None,
-            phdr: Some((table.as_ptr() as usize, 33)),
+            phdr: Some((table.as_ptr().expose_provenance(), 33)),
             random: None,
         };
         assert_eq!(aux.pt_tls(), Some((32, 16)));
-        aux.phdr = Some((table.as_ptr() as usize + 1, 1));
+        aux.phdr = Some((table.as_ptr().expose_provenance() + 1, 1));
         assert_eq!(aux.pt_tls(), None);
         aux.phdr = Some((usize::MAX - 7, 1));
         assert_eq!(aux.pt_tls(), None);

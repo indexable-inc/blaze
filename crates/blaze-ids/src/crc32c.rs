@@ -16,7 +16,7 @@ const TABLES: [[u32; 256]; 8] = tables();
 /// generation, where Stage-0 has no const slice::get.
 #[inline]
 const fn lookup(row: &[u32; 256], byte: u8) -> u32 {
-    row[byte as usize]
+    row[blaze_int::Cast::<u8, usize>::widen(byte)]
 }
 
 const fn tables() -> [[u32; 256]; 8] {
@@ -29,7 +29,7 @@ const fn tables() -> [[u32; 256]; 8] {
             crc = if crc & 1 == 1 { (crc >> 1) ^ POLY } else { crc >> 1 };
             bit += 1;
         }
-        out[0][byte as usize] = crc;
+        out[0][blaze_int::idx(byte)] = crc;
         byte += 1;
     }
     let mut k = 1;
@@ -164,7 +164,7 @@ const fn shift_table(stream: usize) -> Shift {
     while k < 4 {
         let mut byte = 0u32;
         while byte < 256 {
-            out[k][byte as usize] = apply(&columns, byte << (8 * k));
+            out[k][blaze_int::idx(byte)] = apply(&columns, byte << (8 * k));
             byte += 1;
         }
         k += 1;

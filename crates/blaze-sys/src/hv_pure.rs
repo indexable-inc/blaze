@@ -37,8 +37,8 @@ pub const fn hv_validate_gpa_mapping(
         return Err(HvMapRangeError::EmptyRange);
     }
     let mask = page_size.wrapping_sub(1);
-    let host_off_u64 = host_offset as u64;
-    let ram_len_u64 = ram_len as u64;
+    let host_off_u64 = crate::usize_to_u64(host_offset);
+    let ram_len_u64 = crate::usize_to_u64(ram_len);
     if (host_off_u64 & mask) != 0 || (guest_phys_addr & mask) != 0 || (size_in_bytes & mask) != 0 {
         return Err(HvMapRangeError::Unaligned);
     }

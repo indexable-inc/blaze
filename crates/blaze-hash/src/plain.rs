@@ -302,6 +302,7 @@ borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::UnmanagedVecIdx<'_, T, I>);
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::bounded;
     use std::{alloc::Global, collections::BTreeMap, vec::Vec};
 
     use blaze_sim::{Config, Tape};
@@ -324,7 +325,7 @@ mod tests {
         assert_ne!(hash_plain(&7u32), FixedState.hash_one(7u32), "the two paths differ");
         assert_eq!(map.get(&7), Some(&1));
 
-        let key: [u8; 16] = core::array::from_fn(|at| at as u8 * 3);
+        let key: [u8; 16] = core::array::from_fn(|at| bounded::<u8>(at) * 3);
         let mut set: HashSet<[u8; 16], Global> = HashSet::new_in(Global);
         set.insert(key);
         assert_eq!(KeyHash::<[u8]>::hash_key(set.hasher(), &key[..]), hash_plain(&key));
@@ -423,13 +424,13 @@ mod tests {
             let mut v = blaze_own::Vec::new_in(alloc);
             v.extend_from_slice(bytes);
             assert_eq!(KeyHash::<blaze_own::Vec<u8, _>>::hash_key(&FixedState, &v), KeyHash::<[u8]>::hash_key(&FixedState, bytes));
-            vec_map.insert(v, idx as u32);
-            assert_eq!(vec_map.get(bytes), Some(&(idx as u32)), "Vec<u8> slice probe must hit for len {}", bytes.len());
+            vec_map.insert(v, bounded::<u32>(idx));
+            assert_eq!(vec_map.get(bytes), Some(&bounded::<u32>(idx)), "Vec<u8> slice probe must hit for len {}", bytes.len());
 
             let b = blaze_own::Box::from_slice_in(bytes, alloc);
             assert_eq!(KeyHash::<blaze_own::Box<[u8], _>>::hash_key(&FixedState, &b), KeyHash::<[u8]>::hash_key(&FixedState, bytes));
-            box_map.insert(b, idx as u32);
-            assert_eq!(box_map.get(bytes), Some(&(idx as u32)), "Box<[u8]> slice probe must hit for len {}", bytes.len());
+            box_map.insert(b, bounded::<u32>(idx));
+            assert_eq!(box_map.get(bytes), Some(&bounded::<u32>(idx)), "Box<[u8]> slice probe must hit for len {}", bytes.len());
         }
     }
 
@@ -447,7 +448,7 @@ mod tests {
     /// bytes in one write.
     #[test]
     fn a_wide_key_is_fixed_hashers_one_write() {
-        let wide: [u8; 24] = core::array::from_fn(|at| (at as u8).wrapping_mul(37));
+        let wide: [u8; 24] = core::array::from_fn(|at| (bounded::<u8>(at)).wrapping_mul(37));
         let mut fixed = FixedHasher::default();
         fixed.write(&wide);
         assert_eq!(hash_plain(&wide), fixed.finish());
@@ -461,7 +462,7 @@ mod tests {
     /// A uniform key is its first word, as `KeyHasher` takes it; a short key is its word mixed.
     #[test]
     fn the_short_and_uniform_paths() {
-        let digest = Digest(core::array::from_fn(|at| at as u8 + 1));
+        let digest = Digest(core::array::from_fn(|at| bounded::<u8>(at) + 1));
         assert_eq!(hash_plain(&digest), u64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8]));
         assert_eq!(hash_plain(&7u32), mix(7));
         assert_eq!(hash_plain(&[1u8, 2]), mix(0x0201));
@@ -475,8 +476,8 @@ mod tests {
         let (mut index, mut tag) = (vec![0usize; 1 << 12], vec![0usize; 128]);
         for key in keys {
             let hash = mix(key);
-            index[(hash & 0xfff) as usize] += 1;
-            tag[(hash >> 57) as usize] += 1;
+            index[bounded::<usize>(hash & 0xfff)] += 1;
+            tag[bounded::<usize>(hash >> 57)] += 1;
         }
         (index.into_iter().max().unwrap_or(0), tag.into_iter().max().unwrap_or(0))
     }
@@ -503,7 +504,7 @@ mod tests {
         assert_eq!(over_bound(mix), [], "(shift, fullest bucket, fullest tag) over the bound");
         // A `u32` key is its word zero-extended: sequential, and in the top half.
         for shift in [0, 16] {
-            let (index, tag) = spread(|key| hash_plain(&(key as u32)), (0..1 << 15).map(|key| key << shift));
+            let (index, tag) = spread(|key| hash_plain(&bounded::<u32>(key)), (0..1 << 15).map(|key| key << shift));
             assert!(index <= 3 * 8 && tag <= 256 * 3 / 2, "u32 keys << {shift}: {index}, {tag}");
         }
     }
@@ -531,7 +532,7 @@ mod tests {
         let ops = tape.range(0..if cfg!(miri) { 64 } else { 512 }, "ops");
         for _ in 0..ops {
             let key = key(tape);
-            let value = tape.below(1 << 20, "value") as u32;
+            let value = bounded::<u32>(tape.below(1 << 20, "value"));
             match tape.below(4, "op") {
                 0 => assert_eq!(map.insert(key, value), model.insert(key, value), "insert {key:?}"),
                 1 => assert_eq!(map.remove(&key), model.remove(&key), "remove {key:?}"),
@@ -562,7 +563,7 @@ mod tests {
     fn a_hash_map_of_u32_is_a_btree_map() {
         // Keys from a small range, so removes and entries meet held keys.
         blaze_sim::check(Config::cases(CASES), |tape: &Tape| {
-            agrees_with_btree(tape, |tape| tape.below(64, "key") as u32)
+            agrees_with_btree(tape, |tape| bounded::<u32>(tape.below(64, "key")))
         });
     }
 
@@ -571,8 +572,8 @@ mod tests {
         blaze_sim::check(Config::cases(CASES), |tape: &Tape| {
             agrees_with_btree(tape, |tape| {
                 let mut key = [0u8; 16];
-                key[0] = tape.below(64, "key") as u8;
-                key[15] = tape.below(2, "key tail") as u8;
+                key[0] = bounded::<u8>(tape.below(64, "key"));
+                key[15] = bounded::<u8>(tape.below(2, "key tail"));
                 key
             })
         });

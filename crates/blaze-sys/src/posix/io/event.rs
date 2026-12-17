@@ -102,8 +102,8 @@ pub(in crate::posix::io) fn poll_millis(timeout: Option<Timespec>) -> c_int {
     if left.sec < 0 || left.nsec < 0 {
         return 0;
     }
-    let whole = (left.sec as u64).saturating_mul(1_000);
-    let part = (left.nsec as u64).saturating_add(999_999) / 1_000_000;
+    let whole = left.sec.unsigned_abs().saturating_mul(1_000);
+    let part = left.nsec.unsigned_abs().saturating_add(999_999) / 1_000_000;
     let millis = whole.saturating_add(part);
     c_int::try_from(millis).unwrap_or(c_int::MAX)
 }
@@ -129,7 +129,7 @@ pub fn poll(fds: &mut [PollFd], timeout: Option<Timespec>) -> Result<usize, Errn
         // SAFETY: `fds` is `fds.len()` live `struct pollfd`s (the layout asserted above) the
         // call writes `revents` of; it keeps no pointer after it returns.
         let ready = unsafe { sys_event::poll(fds.as_mut_ptr(), count, poll_millis(timeout)) };
-        super::said(ready).map(|ready| ready as usize)
+        super::said(ready).map(|ready| crate::u32_to_usize(ready.unsigned_abs()))
     }
 }
 
@@ -290,7 +290,7 @@ mod kq {
     #[blaze::nopanic]
     pub fn kevent(kq: Fd, changes: &[Kevent], events: &mut [Kevent], timeout: Option<Timespec>) -> Result<usize, Errno> {
         let (changed, room) = (c_count(changes.len())?, c_count(events.len())?);
-        let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| (it as *const Timespec).cast::<c_void>());
+        let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast::<c_void>());
         // SAFETY: `changes` is `changed` live `struct kevent`s the call reads and `events`
         // `room` it writes (the layout asserted above); the timespec, when given, is a live
         // `struct timespec` (two 64-bit integers, as `Timespec`); nothing is kept after the call.
@@ -308,7 +308,7 @@ mod kq {
         if written > room {
             return Err(Errno::Io);
         }
-        Ok(written as usize)
+        Ok(crate::u32_to_usize(written.unsigned_abs()))
     }
 
     /// [`kevent`] into room not yet initialized: the events the call wrote, the first ones of
@@ -324,7 +324,7 @@ mod kq {
         timeout: Option<Timespec>,
     ) -> Result<&'a mut [Kevent], Errno> {
         let (changed, room) = (c_count(changes.len())?, c_count(events.len())?);
-        let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| (it as *const Timespec).cast::<c_void>());
+        let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast::<c_void>());
         // SAFETY: the checked counts match disjoint input and output slices.
         // MaybeUninit preserves Kevent layout and the kernel only writes the
         // output. The optional timespec stays live and no buffer is retained.
@@ -345,7 +345,7 @@ mod kq {
         // SAFETY: success initializes exactly this bounded prefix of integer-only
         // records. The exclusive slice supplies a non-null aligned pointer even
         // when empty, and the returned borrow lasts no longer than the input.
-        Ok(unsafe { core::slice::from_raw_parts_mut(events.as_mut_ptr().cast::<Kevent>(), written as usize) })
+        Ok(unsafe { core::slice::from_raw_parts_mut(events.as_mut_ptr().cast::<Kevent>(), crate::u32_to_usize(written.unsigned_abs())) })
     }
 
     #[cfg(test)]

@@ -300,8 +300,8 @@ fn validate_page_range(ptr: NonNull<u8>, bytes: usize) -> Result<(), HardenedErr
         return Err(HardenedError::ZeroSize);
     }
     let page = os::page_size();
-    let addr = ptr.as_ptr() as usize;
-    if bytes > isize::MAX as usize || addr.checked_add(bytes).is_none() {
+    let addr = ptr.as_ptr().addr();
+    if bytes > (usize::MAX >> 1) || addr.checked_add(bytes).is_none() {
         return Err(HardenedError::Overflow { bytes });
     }
     if !is_aligned(addr, page) || !is_aligned(bytes, page) {
@@ -384,7 +384,7 @@ impl GuardedSpan {
             let total = usable_len
                 .checked_add(page)
                 .and_then(|n| n.checked_add(page))
-                .filter(|&n| n <= isize::MAX as usize)
+                .filter(|&n| n <= (usize::MAX >> 1))
                 .ok_or(HardenedError::Overflow { bytes: usable_bytes })?;
 
             let res = os::reserve(total, false).map_err(HardenedError::Os)?;
@@ -542,7 +542,7 @@ impl RedzoneLayout {
         let Some(total_size) = tail_offset.checked_add(redzone_len) else {
             return Err(HardenedError::Overflow { bytes: payload_len });
         };
-        if total_size > isize::MAX as usize {
+        if total_size > (usize::MAX >> 1) {
             return Err(HardenedError::Overflow { bytes: payload_len });
         }
         Ok(Self {
@@ -576,9 +576,9 @@ pub const fn redzone_canary_byte(
 ) -> u8 {
     let side: u64 = if is_tail { 0xD6E8_FEB8_6659_FD93 } else { 0x9E37_79B9_7F4A_7C15 };
     let mut x = side
-        ^ ((tag as u8 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        ^ ((payload_len as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
-        ^ (offset as u64);
+        ^ (crate::tag::as_u64(tag.index()).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        ^ (crate::tag::as_u64(payload_len).wrapping_mul(0x94D0_49BB_1331_11EB))
+        ^ crate::tag::as_u64(offset);
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
@@ -1058,7 +1058,7 @@ mod tests {
     fn zeroize_bytes_wipes_secret_buffer_and_handles_empty() {
         let mut secret = [0xDEu8; 64];
         for (i, slot) in secret.iter_mut().enumerate() {
-            *slot = (i as u8).wrapping_mul(37).wrapping_add(1);
+            *slot = u8::try_from(i).expect("64-byte buffer").wrapping_mul(37).wrapping_add(1);
         }
         // SAFETY: `secret` is a live, exclusively owned 64-byte buffer.
         unsafe { zeroize_bytes(secret.as_mut_ptr(), secret.len()) };
@@ -1347,7 +1347,7 @@ mod tests {
             validate_page_range(unaligned, crate::page_size()),
             Err(HardenedError::UnalignedRange { .. })
         ));
-        let aligned = NonNull::new(crate::page_size() as *mut u8)
+        let aligned = NonNull::new(core::ptr::without_provenance_mut(crate::page_size()))
             .expect("page size is nonzero");
         assert!(matches!(
             validate_page_range(aligned, 1),
@@ -1363,8 +1363,8 @@ mod tests {
         assert_eq!(span.requested_len(), 128);
         assert_eq!(span.usable_len(), page);
         assert_eq!(span.guard_page_size(), page);
-        assert_eq!(span.as_ptr() as usize - span.head_guard().as_ptr() as usize, page);
-        assert_eq!(span.tail_guard().as_ptr() as usize - span.as_ptr() as usize, page);
+        assert_eq!(span.as_ptr().addr() - span.head_guard().as_ptr().addr(), page);
+        assert_eq!(span.tail_guard().as_ptr().addr() - span.as_ptr().addr(), page);
 
         // Usable pages between head and tail guards are readable and writable.
         let slice = span.as_mut_slice();

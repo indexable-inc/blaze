@@ -59,7 +59,9 @@ const SMALL: usize = BLOCK / 8;
 const NO_CHUNK: u64 = pack(NONE, BLOCKS);
 
 const fn pack(chunk: u32, next_block: u32) -> u64 {
-    ((chunk as u64) << 32) | next_block as u64
+    let [a, b, c, d] = next_block.to_le_bytes();
+    let [e, f, g, h] = chunk.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 fn unpack(cursor: u64) -> (u32, u32) {
@@ -161,9 +163,9 @@ impl Arena {
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        self.taken(n as usize * BLOCK);
+                        self.taken(crate::index(n) * BLOCK);
                         let base = Chunk::from_index(chunk).ptr();
-                        return Ok(offset(base, next as usize * BLOCK));
+                        return Ok(offset(base, crate::index(next) * BLOCK));
                     }
                     Err(now) => {
                         current = now;
@@ -186,7 +188,7 @@ impl Arena {
             if latest_chunk != NONE && n >= latest_next {
                 self.held.push(fresh.index(), &ChunkLinks);
                 self.held_bytes.fetch_add(CHUNK, Ordering::Relaxed);
-                self.taken(n as usize * BLOCK);
+                self.taken(crate::index(n) * BLOCK);
                 return Ok(fresh.ptr());
             }
             match self.current.0.compare_exchange(
@@ -198,7 +200,7 @@ impl Arena {
                 Ok(_) => {
                     self.held.push(fresh.index(), &ChunkLinks);
                     self.held_bytes.fetch_add(CHUNK, Ordering::Relaxed);
-                    self.taken(n as usize * BLOCK);
+                    self.taken(crate::index(n) * BLOCK);
                     return Ok(fresh.ptr());
                 }
                 Err(now) => {
@@ -361,7 +363,7 @@ impl<'a> ArenaLocal<'a> {
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if layout.size() == 0 {
-            return NonNull::new(layout.align() as *mut u8).ok_or(MemError::TooLarge {
+            return NonNull::new(ptr::without_provenance_mut(layout.align())).ok_or(MemError::TooLarge {
                 tag: self.arena.tag,
                 what: "an arena allocation's alignment",
                 wanted: layout.align(),
@@ -369,7 +371,7 @@ impl<'a> ArenaLocal<'a> {
         }
         if let Some(block) = NonNull::new(self.block.get()) {
             let used = self.used.get();
-            let base = block.as_ptr() as usize;
+            let base = block.as_ptr().addr();
             let from = base.checked_add(used)
                 .and_then(|at| crate::align::checked_align_up(at, layout.align()))
                 .and_then(|at| at.checked_sub(base));
@@ -495,8 +497,8 @@ impl<'a> ArenaLocal<'a> {
     /// Whether `[ptr, ptr + size)` is in the local block and ends where its free part begins.
     #[inline]
     fn is_top(&self, ptr: NonNull<u8>, size: usize) -> bool {
-        let block = self.block.get() as usize;
-        let at = ptr.as_ptr() as usize;
+        let block = self.block.get().addr();
+        let at = ptr.as_ptr().addr();
         size != 0
             && block != 0
             && at >= block
@@ -505,7 +507,7 @@ impl<'a> ArenaLocal<'a> {
 
     /// The offset of `ptr`, the top allocation, in the local block.
     fn offset_in_block(&self, ptr: NonNull<u8>) -> usize {
-        ptr.as_ptr() as usize - self.block.get() as usize
+        ptr.as_ptr().addr() - self.block.get().addr()
     }
 }
 
@@ -580,7 +582,7 @@ impl blaze_own::ExtendTop for &ArenaLocal<'_> {
 unsafe impl Allocator for ArenaLocal<'_> {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let ptr = self.try_alloc_layout(layout).map_err(|_| AllocError)?;
+        let ptr = self.try_alloc_layout(layout).map_err(crate::error::alloc_error)?;
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
@@ -605,7 +607,7 @@ unsafe impl Allocator for ArenaLocal<'_> {
                 return Ok(block);
             }
         }
-        let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
+        let to = self.try_alloc_layout(new).map_err(crate::error::alloc_error)?;
         // SAFETY: the caller says `ptr` is a live block of `old.size()` bytes; `to` is fresh
         // and at least as big, so they do not overlap.
         unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), old.size()) };
@@ -636,7 +638,7 @@ unsafe impl Allocator for ArenaLocal<'_> {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         if ptr.as_ptr().align_offset(new.align()) != 0 {
-            let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
+            let to = self.try_alloc_layout(new).map_err(crate::error::alloc_error)?;
             // SAFETY: `ptr` is a live block of at least `new.size()` bytes, `to` a fresh one.
             unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), new.size()) };
             return Ok(NonNull::slice_from_raw_parts(to, new.size()));

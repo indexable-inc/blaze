@@ -15,7 +15,7 @@ use core::ops::Range;
 /// The unit size must be positive.
 #[inline]
 pub(crate) const fn units_for(size: usize, unit: usize) -> usize {
-    size / unit + (size % unit != 0) as usize
+    size / unit + if size % unit == 0 { 0 } else { 1 }
 }
 
 macro_rules! align_fns {

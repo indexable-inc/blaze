@@ -43,7 +43,9 @@ impl<T> Handle<T> {
 
     /// The handle as one `u64`: generation high, index low.
     pub const fn to_bits(self) -> u64 {
-        ((self.generation as u64) << 32) | self.index as u64
+        let [a, b, c, d] = self.index.to_le_bytes();
+        let [e, f, g, h] = self.generation.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, e, f, g, h])
     }
 
     /// The handle [`Handle::to_bits`] gave. Any `u64` is a handle; one no slab issued is just
@@ -131,11 +133,11 @@ pub struct Slab<T> {
 impl<T> Slab<T> {
     /// A slab of at most `max` values for `tag`, reserving their room and committing none.
     pub fn new(max: u32, tag: Tag) -> Result<Slab<T>, MemError> {
-        Ok(Slab { entries: RegionVec::new(max.min(NONE) as usize, tag)?, free: NONE, len: 0 })
+        Ok(Slab { entries: RegionVec::new(crate::index(max.min(NONE)), tag)?, free: NONE, len: 0 })
     }
 
     pub fn len(&self) -> usize {
-        self.len as usize
+        crate::index(self.len)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -159,10 +161,10 @@ impl<T> Slab<T> {
         if self.free != NONE {
             let index = self.free;
             let tag = self.tag();
-            let entry = self.entries.get_mut(index as usize).ok_or(MemError::TooLarge {
+            let entry = self.entries.get_mut(crate::index(index)).ok_or(MemError::TooLarge {
                 tag,
                 what: "a slab's free slot index",
-                wanted: index as usize,
+                wanted: crate::index(index),
             })?;
             let generation = entry.generation + 1;
             let handle = Handle { index, generation, _of: PhantomData };
@@ -206,7 +208,7 @@ impl<T> Slab<T> {
     }
 
     fn entry(&self, handle: Handle<T>) -> Option<&Entry<T>> {
-        self.entries.get(handle.index as usize).filter(|entry| entry.holds(handle))
+        self.entries.get(crate::index(handle.index)).filter(|entry| entry.holds(handle))
     }
 
     /// The value `handle` names, if it is still there.
@@ -220,7 +222,7 @@ impl<T> Slab<T> {
 
     #[inline]
     pub fn get_mut(&mut self, handle: Handle<T>) -> Option<&mut T> {
-        let entry = self.entries.get_mut(handle.index as usize)?;
+        let entry = self.entries.get_mut(crate::index(handle.index))?;
         if !entry.holds(handle) {
             return None;
         }
@@ -235,13 +237,13 @@ impl<T> Slab<T> {
     /// The handle of the value in slot `index`, if the slot holds one: for an owner that names
     /// its values by slot alone, such as an I/O tag that completes exactly once.
     pub fn handle_at(&self, index: u32) -> Option<Handle<T>> {
-        let entry = self.entries.get(index as usize)?;
+        let entry = self.entries.get(crate::index(index))?;
         entry.occupied().then_some(Handle { index, generation: entry.generation, _of: PhantomData })
     }
 
     /// Takes the value `handle` names out; every handle to it is stale from now on.
     pub fn remove(&mut self, handle: Handle<T>) -> Option<T> {
-        let entry = self.entries.get_mut(handle.index as usize)?;
+        let entry = self.entries.get_mut(crate::index(handle.index))?;
         if !entry.holds(handle) {
             return None;
         }
