@@ -46,6 +46,7 @@
     "H114 (#4014) cross-crate seam audit confirmed zero remaining split-brain invariants.",
     "H181 (#4043) enforced #![forbid(unsafe_code)] and verified zero Stage-0 traps, finite-enum wildcards, or runtime untrusted-input panics.",
     "H212 (#4064) re-verified compile-time pin/digest parsing, #![forbid(unsafe_code)], zero untrusted pre-allocations, and zero Stage-0 traps.",
-    "H232 (#4094) closed the same-line member gap in JSON pin parsing. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps."
+    "H232 (#4094) closed the same-line member gap in JSON pin parsing. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
+    "H262 reviewed source only. The pin table retains source order and uses a separately sorted unique host, package and target index. No worker merge or requested Stage-0 replacement was found. The unsafe_code forbid remains intact. No compilation or tests ran."
   ]
 }

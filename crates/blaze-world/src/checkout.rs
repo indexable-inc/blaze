@@ -148,7 +148,7 @@ mod tests {
         // The planted refusal is a name too long for the file system (ENAMETOOLONG): a
         // permission bit would not refuse a run as root. A real file system, because the
         // error's kind is the kernel's fact.
-        let long: std::string::String = core::iter::repeat_n('x', 4096).collect();
+        let long: std::string::String = "x".repeat(4096);
         let checkout = Checkout::new(root.clone());
         assert!(matches!(checkout.source(&long), Found::Unknown(Unread { .. })), "a refused read is unknown");
         assert!(matches!(checkout.source("missing.rs"), Found::Absent));

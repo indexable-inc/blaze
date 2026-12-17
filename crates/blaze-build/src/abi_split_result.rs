@@ -148,7 +148,7 @@ fn hot_field<A: Allocator + Copy>(
         return Ok(true);
     }
     *initialized |= (((1u32 << field.size) - 1) << at) as u16;
-    for lane in at / 8..end.div_ceil(8) {
+    for lane in at / 8..end / 8 + u64::from(end % 8 != 0) {
         let ptr = pointer && (lane == at / 8 || field.pair.is_some_and(|(_, m)| m.prim == Prim::Ptr));
         let ty = if ptr { Ty::PTR } else { Ty::I64 };
         let slot = &mut lanes[lane as usize];
@@ -314,7 +314,7 @@ impl Arm {
         })
     }
 
-    fn addr<A: Allocator + Clone, S: Sink<A>>(self, b: &mut Builder<A, S>, base: Value) -> Value {
+    fn offset_addr<A: Allocator + Clone, S: Sink<A>>(self, b: &mut Builder<A, S>, base: Value) -> Value {
         let offset = b.iconst(Ty::I64, u128::from(self.payload.offset));
         b.ptr_add(Flags::NONE, base, offset)
     }
@@ -397,8 +397,8 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
         let bits = b.load(self.tag_ty, Flags::NONE, result, self.tag_offset, mem);
         self.dispatch(b, bits, false, |b, arm| {
             if arm.coldness != VariantColdness::Hot && arm.payload.size != 0 {
-                let src = arm.addr(b, result);
-                let dst = if split { out } else { arm.addr(b, out) };
+                let src = arm.offset_addr(b, result);
+                let dst = if split { out } else { arm.offset_addr(b, out) };
                 arm.copy(b, dst, src);
             }
             if !split {
@@ -433,7 +433,7 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
         let mem = MemAttrs::default();
         self.dispatch(b, values[0], true, |b, arm| {
             if arm.coldness != VariantColdness::Hot && arm.payload.size != 0 {
-                let dst = arm.addr(b, dest);
+                let dst = arm.offset_addr(b, dest);
                 arm.copy(b, dst, cold_out_ptr);
             }
             for (lane, offset, ty, shift) in arm.chunks(&self.returns) {
@@ -1116,7 +1116,7 @@ mod tests {
             };
             let result = g.adt(key, &[hot, error]);
             let p = plan(SplitColdVariantAbi::Aarch64Fast, &world, &mut g, result).unwrap();
-            assert_eq!(p.returns().len(), 1 + size.div_ceil(8) as usize);
+            assert_eq!(p.returns().len(), 1 + (size / 8 + u64::from(size % 8 != 0)) as usize);
             assert_eq!(p.cold_size, 400);
             round_trip(&p, 1);
         }

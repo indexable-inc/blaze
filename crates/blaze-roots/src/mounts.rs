@@ -109,7 +109,7 @@ impl<'g> Mounts<'g> {
             let covers = inner.is_empty()
                 || out.as_slice() == inner
                 || (out.starts_with(inner) && out.get(inner.len()) == Some(&b'/'));
-            if covers && best.is_none_or(|(len, _)| inner.len() > len) {
+            if covers && best.map_or(true, |(len, _)| inner.len() > len) {
                 best = Some((inner.len(), mount.root));
             }
         }
@@ -159,7 +159,7 @@ fn indexed_distinct(mounts: &[Mount<'_>]) -> Result<(), MountsError> {
         for (&left, &right) in indices.iter().zip(indices.iter().skip(1)) {
             if spelling(left) == spelling(right) {
                 let candidate = (base + usize::from(right), base + usize::from(left));
-                if earliest.is_none_or(|best| candidate < best) {
+                if earliest.map_or(true, |best| candidate < best) {
                     earliest = Some(candidate);
                 }
             }

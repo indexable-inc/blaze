@@ -1255,7 +1255,7 @@ fn stmt_is_concrete<A: Allocator + Copy>(
                 return false;
             }
             let concrete = |e: ExprId| expr_concrete.get(e.ix()).is_some_and(|&flag| flag != 0);
-            init.is_none_or(concrete) && else_.is_none_or(concrete)
+            init.map_or(true, concrete) && else_.map_or(true, concrete)
         }
     }
 }

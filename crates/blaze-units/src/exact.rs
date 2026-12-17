@@ -85,7 +85,7 @@ fn grid_quotient(n: u128, exp: i32, negative: bool, divisor: f64) -> GridResult<
         return Err(OUT_OF_RANGE);
     }
     let (num, den) = if shift >= 0 { (n << shift, d) } else { (n, d << -shift) };
-    let magnitude = num / den + u128::from(num % den >= den.div_ceil(2));
+    let magnitude = num / den + u128::from(num % den >= den / 2 + den % 2);
     signed_grid(magnitude, negative != divisor.is_sign_negative())
 }
 

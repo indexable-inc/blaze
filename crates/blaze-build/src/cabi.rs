@@ -367,7 +367,7 @@ impl State {
 
     fn gprs(&mut self, words: u8, align16: bool) -> Option<Place> {
         if align16 {
-            self.ngrn = self.ngrn.div_ceil(2) * 2;
+            self.ngrn += self.ngrn % 2;
         }
         if self.ngrn + words <= 8 {
             let first = self.ngrn;
@@ -418,7 +418,7 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                     (Platform::Apple, true, false) => Ext::Zext32,
                     (Platform::Aapcs, _, _) | (Platform::Apple, false, _) => Ext::None,
                 };
-                let words = size.div_ceil(8);
+                let words = size / 8 + u8::from(size % 8 != 0);
                 let at = match (on_stack, s.gprs(words, platform == Platform::Aapcs && size == 16)) {
                     (false, Some(at)) => at,
                     (true, _) | (false, None) => s.stack(u64::from(size), size.trailing_zeros(), platform, variadic)?,
@@ -433,7 +433,7 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                 ArgLoc::Indirect { at }
             }
             Class::Composite { size, align } => {
-                let words = size.div_ceil(8) as u8;
+                let words = (size / 8 + u64::from(size % 8 != 0)) as u8;
                 let at = match (on_stack, s.gprs(words, platform == Platform::Aapcs && align == 4)) {
                     (false, Some(at)) => at,
                     (true, _) | (false, None) => s.stack(size, u32::from(align), platform, variadic)?,
@@ -450,11 +450,11 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
 pub fn ret(c: Class) -> RetLoc {
     match c {
         Class::Ignore => RetLoc::Ignore,
-        Class::Int { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size.div_ceil(8) }),
+        Class::Int { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size / 8 + u8::from(size % 8 != 0) }),
         Class::Float { .. } => RetLoc::Direct(Place::Fpr { first: 0, count: 1 }),
         Class::Hfa { count, .. } => RetLoc::Direct(Place::Fpr { first: 0, count }),
         Class::Composite { size, .. } if size > 16 => RetLoc::Indirect,
-        Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: size.div_ceil(8) as u8 }),
+        Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: (size / 8 + u64::from(size % 8 != 0)) as u8 }),
     }
 }
 

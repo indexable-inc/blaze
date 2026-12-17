@@ -347,11 +347,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         Ok(self.b.slot(size, l.align, kind))
     }
 
-    fn addr(&mut self, ptr: Value, off: i32) -> Value {
+    fn offset_addr(&mut self, ptr: Value, off: i32) -> Value {
         if off == 0 {
             return ptr;
         }
-        let delta = self.b.iconst(Ty::I64, u128::from(i64::from(off).cast_unsigned()));
+        let delta = self.b.iconst(Ty::I64, u128::from(i64::from(off) as u64));
         self.b.ptr_add(Flags::NONE, ptr, delta)
     }
 
@@ -429,8 +429,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 if from == ptr && from_off == off {
                     return Ok(());
                 }
-                let dst = self.addr(ptr, off);
-                let src = self.addr(from, from_off);
+                let dst = self.offset_addr(ptr, off);
+                let src = self.offset_addr(from, from_off);
                 let len = self.b.iconst(Ty::I64, u128::from(l.size));
                 self.b.bulk(Op::Memcpy, Flags::NONE, dst, src, len, MemAttrs::aligned(align));
             }
@@ -645,7 +645,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             Pass::Wide { .. } => out.extend(self.wide_values(x)?),
             Pass::Ref | Pass::Memory { .. } => {
                 let (ptr, off) = self.in_memory(x, lay)?;
-                out.push(self.addr(ptr, off));
+                out.push(self.offset_addr(ptr, off));
             }
             Pass::Words { size } => {
                 let align = self.layouts.get(lay).align;
@@ -971,7 +971,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     ) -> Result<Option<blaze_lir::Block>, BuildError> {
         let (inst, may_unwind) = self.lang_drop_in_place(ty)?;
         let r = self.func_ref(inst)?;
-        let ptr = self.addr(p, off);
+        let ptr = self.offset_addr(p, off);
         let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
         self.emit_void_call(ShimTarget::Direct(r), sig, &[ptr], may_unwind, unwinding)
     }
@@ -1344,8 +1344,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     let d = self
                         .layouts
                         .discriminant(lay, v)
-                        .ok_or(self.malformed("an enum variant without a layout discriminant"))?
-                        .cast_unsigned()
+                        .ok_or(self.malformed("an enum variant without a layout discriminant"))? as u128
                         & dmask;
                     let blk = self.b.create_block(BlockKind::Normal);
                     arms.push((d, blk, v, fields));
@@ -1640,7 +1639,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         .field_offset(lay, last_idx)
                         .and_then(|o| i32::try_from(o).ok())
                         .ok_or(self.malformed("a DST slice tail offset past i32"))?;
-                    self.addr(data, off)
+                    self.offset_addr(data, off)
                 }
                 Tail::Sized => {
                     return Err(self.malformed("custom DST drop glue asked of a sized layout"));
@@ -1908,7 +1907,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             }
             FnTrait::FnOnce => {
                 let (ptr, off) = self.in_memory(me, env_lay)?;
-                let addr = self.addr(ptr, off);
+                let addr = self.offset_addr(ptr, off);
                 arg_vals.push(V::One(addr));
                 Some(addr)
             }
@@ -2849,8 +2848,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                             .ok_or(self.malformed("a union field offset past i32"))?;
                         let flay = self.layout(ft)?;
                         let fpass = self.pass_of(ft)?;
-                        let field_ptr = self.addr(at, off);
-                        let dst_field = self.addr(dst, off);
+                        let field_ptr = self.offset_addr(at, off);
+                        let dst_field = self.offset_addr(dst, off);
                         let reuse =
                             matches!(fpass, Pass::Ref | Pass::Memory { .. }).then_some(dst_field);
                         let (cloned, _) =
@@ -2888,8 +2887,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         let d = self
                             .layouts
                             .discriminant(me_lay, v)
-                            .ok_or(self.malformed("an enum variant without a layout discriminant"))?
-                            .cast_unsigned()
+                            .ok_or(self.malformed("an enum variant without a layout discriminant"))? as u128
                             & dmask;
                         let blk = self.b.create_block(BlockKind::Normal);
                         arms.push((d, v, blk));
@@ -2920,8 +2918,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                             .ok_or(self.malformed("a union field offset past i32"))?;
                         let flay = self.layout(ft)?;
                         let fpass = self.pass_of(ft)?;
-                        let field_ptr = self.addr(at, off);
-                        let dst_field = self.addr(dst, off);
+                        let field_ptr = self.offset_addr(at, off);
+                        let dst_field = self.offset_addr(dst, off);
                         let reuse =
                             matches!(fpass, Pass::Ref | Pass::Memory { .. }).then_some(dst_field);
                         let (cloned, _) =
@@ -2970,8 +2968,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             let flay = self.layout(ft)?;
             self.check_field_alignment(me_lay, off, ft)?;
             let fpass = self.pass_of(ft)?;
-            let field_ptr = self.addr(at, off);
-            let dst_field = self.addr(dst, off);
+            let field_ptr = self.offset_addr(at, off);
+            let dst_field = self.offset_addr(dst, off);
             let reuse = matches!(fpass, Pass::Ref | Pass::Memory { .. }).then_some(dst_field);
             let (cloned, pad) =
                 self.call_clone_field(clone, ft, field_ptr, flay, fpass, reuse, !drops.is_empty())?;
@@ -3189,8 +3187,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     let d = self
                         .layouts
                         .discriminant(src_lay, i)
-                        .ok_or(self.malformed("an enum variant without a layout discriminant"))?
-                        .cast_unsigned()
+                        .ok_or(self.malformed("an enum variant without a layout discriminant"))? as u128
                         & dmask;
                     let blk = self.b.create_block(BlockKind::Normal);
                     arms.push((d, blk, i, j, sm));

@@ -3829,7 +3829,7 @@ fn place_native_vt<A: core::alloc::Allocator + Copy>(
             }
             let (_, _, exec) = placed
                 .iter()
-                .find(|(k, a, _)| *k == item && a.is_none_or(|a| a == args))
+                .find(|(k, a, _)| *k == item && a.map_or(true, |a| a == args))
                 .unwrap_or_else(|| panic!("callee {item:?} at {args:?} is not placed before its caller"));
             exec.code_address()
         };

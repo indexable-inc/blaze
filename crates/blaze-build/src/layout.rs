@@ -186,7 +186,7 @@ impl ReprAttrs {
         }
         let Some(p) = prev else { return Ok(0) };
         if self.unsigned128() {
-            p.cast_unsigned().checked_add(1).map(u128::cast_signed).ok_or("a discriminant past u128")
+            (p as u128).checked_add(1).map(|bits| bits as i128).ok_or("a discriminant past u128")
         } else {
             p.checked_add(1).ok_or("a discriminant past i128")
         }
@@ -1542,10 +1542,10 @@ fn fit_int(min: i128, max: i128) -> Prim {
 fn fits(repr: IntRepr, ptr_bits: u8, v: i128) -> bool {
     match repr {
         IntRepr::Signed(i) => {
-            let max = mask(u32::from(i.bit_width(ptr_bits)) - 1).cast_signed();
+            let max = mask(u32::from(i.bit_width(ptr_bits)) - 1) as i128;
             v >= !max && v <= max
         }
-        IntRepr::Unsigned(u) => v.cast_unsigned() <= mask(u32::from(u.bit_width(ptr_bits))),
+        IntRepr::Unsigned(u) => (v as u128) <= mask(u32::from(u.bit_width(ptr_bits))),
     }
 }
 
@@ -1738,7 +1738,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                         let value = if matches!(tag.prim, Prim::Int { signed: true, .. }) {
                             sign_extend(bits, tag.prim.bits())
                         } else {
-                            (bits & m).cast_signed()
+                            (bits & m) as i128
                         };
                         (0..count).find(|&v| self.discriminant(id, v) == Some(value))
                     }
@@ -2961,7 +2961,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 IntRepr::Unsigned(u) => uint_prim_for(u, self.ptr_bytes),
             };
             let valid = if attrs.unsigned128() {
-                ds.iter().copied().map(i128::cast_unsigned).fold(
+                ds.iter().copied().map(|d| d as u128).fold(
                     WrappingRange { start: u128::MAX, end: 0 },
                     |r, d| WrappingRange { start: r.start.min(d), end: r.end.max(d) },
                 )
@@ -2976,7 +2976,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     });
                 }
                 let m = mask(prim.bits());
-                WrappingRange { start: min.cast_unsigned() & m, end: max.cast_unsigned() & m }
+                WrappingRange { start: min as u128 & m, end: max as u128 & m }
             };
             let tag = Scalar { prim, valid };
             let tag_size = prim.size();
@@ -3079,7 +3079,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     continue;
                 }
                 let off = self.offsets[(u.first + i as u32) as usize];
-                if lowest.is_none_or(|(o, _)| off < o) {
+                if lowest.map_or(true, |(o, _)| off < o) {
                     lowest = Some((off, l.align));
                 }
             }

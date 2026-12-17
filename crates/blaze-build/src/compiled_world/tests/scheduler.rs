@@ -63,7 +63,7 @@ fn exercise_dag(tape: &Tape, omit_edge: bool) -> Result<(), Broke> {
             for node in 0..n {
                 if started & (1 << node) == 0 && deps[node] & !done == 0 {
                     count += 1;
-                    if best.is_none_or(|old| priority[node] > priority[old]) {
+                    if best.map_or(true, |old| priority[node] > priority[old]) {
                         best = Some(node);
                     }
                 }

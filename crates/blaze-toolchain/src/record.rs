@@ -381,7 +381,7 @@ impl<'b> ToolchainView<'b> {
         if bytes.len() < HEADER + FOOTER {
             return Err(form("no header"));
         }
-        let magic = bytes.first_chunk::<8>().ok_or(form("no header"))?;
+        let magic: &[u8; 8] = bytes[..8].try_into().map_err(|_| form("no header"))?;
         if magic != MAGIC {
             if magic[..6] == MAGIC[..6] {
                 return Err(RecordRefused::OldForm { found: *magic });
@@ -402,7 +402,7 @@ impl<'b> ToolchainView<'b> {
     fn validate_body(bytes: &'b [u8]) -> Result<Self, RecordRefused> {
         let form = |why| RecordRefused::Form { why };
         let no_value = usize::try_from(NO_VALUE).map_err(|_| RecordRefused::TooLarge)?;
-        let header = bytes.first_chunk::<HEADER>().ok_or(form("no header"))?;
+        let header = bytes.get(..HEADER).ok_or(form("no header"))?;
         let body = bytes.len();
         let mut counts = [0usize; 7];
         for (k, count) in counts.iter_mut().enumerate() {
@@ -581,14 +581,19 @@ impl<'b> ToolchainView<'b> {
 
     fn target_row(&self, triple: &str) -> Option<usize> {
         let rows = &self.bytes[self.at[TARGETS]..self.at[UNITS]];
-        let index = rows.as_chunks::<TARGET>().0.binary_search_by(|row| {
+        let mut low = 0;
+        let mut high = rows.chunks_exact(TARGET).len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let row = &rows[mid * TARGET..][..TARGET];
             let start = self.at[STRINGS] + le32(row, 0);
-            self.bytes[start..start + le32(row, 4)].cmp(triple.as_bytes())
-        });
-        match index {
-            Ok(i) => Some(self.at[TARGETS] + i * TARGET),
-            Err(_) => None,
+            match self.bytes[start..start + le32(row, 4)].cmp(triple.as_bytes()) {
+                core::cmp::Ordering::Less => low = mid + 1,
+                core::cmp::Ordering::Greater => high = mid,
+                core::cmp::Ordering::Equal => return Some(self.at[TARGETS] + mid * TARGET),
+            }
         }
+        None
     }
 
     /// The cfg atoms of `triple` (name, value), sorted: the target's own, before a unit's

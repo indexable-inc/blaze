@@ -1192,7 +1192,7 @@ fn compute_block_liveness(
     const NO_SSA: u32 = u32::MAX;
     let num_blocks = view.blocks.len();
     let num_ssa = ssa_locals.len();
-    let words = num_ssa.div_ceil(64);
+    let words = num_ssa / 64 + usize::from(num_ssa % 64 != 0);
     if num_blocks <= 1 || words == 0 {
         return Ok(Vec::new());
     }
@@ -2241,7 +2241,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let (ssa_locals, live_in_storage, liveness_words) = if ssa_candidates.is_empty() {
             (Vec::new(), Vec::new(), 0)
         } else {
-            let candidate_words = ssa_candidates.len().div_ceil(64);
+            let candidate_words = ssa_candidates.len() / 64 + usize::from(ssa_candidates.len() % 64 != 0);
             let spill_before_liveness = self.plan.is_none()
                 && num_blocks > 1
                 && num_blocks.saturating_mul(candidate_words) > MAX_LIVENESS_WORDS;
@@ -2288,7 +2288,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             return Err(self.unsupported("a variadic entry without a VaList local"));
         }
         if do_machine {
-            if self.plan.is_none_or(|plan| plan.state_param != 0)
+            if self.plan.map_or(true, |plan| plan.state_param != 0)
                 || params.len() != 3 || params.iter().any(|param| param.ty != Ty::PTR)
             {
                 return Err(StageBError::CoroutineLayout);
@@ -4378,8 +4378,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     let address = self.builder.slot_addr(slot);
                     let offset = i32::try_from(layout.pointer_offset).map_err(|_| StageBError::Layout { ty })?;
                     for copy in copies.iter() {
-                        if copy.dest.checked_add(copy.size).is_none_or(|end| end > size)
-                            || copy.source.checked_add(copy.size).is_none_or(|end| end > u64::from(layout.size))
+                        if copy.dest.checked_add(copy.size).map_or(true, |end| end > size)
+                            || copy.source.checked_add(copy.size).map_or(true, |end| end > u64::from(layout.size))
                         {
                             return Err(StageBError::Layout { ty });
                         }

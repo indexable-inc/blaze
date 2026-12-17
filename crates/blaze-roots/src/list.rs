@@ -137,7 +137,7 @@ impl<'a> ReadList<'a> {
         if len > most_path {
             return Err(Full::Text { most: most_path });
         }
-        if at.checked_add(len).is_none_or(|end| end > most_text) {
+        if at.checked_add(len).map_or(true, |end| end > most_text) {
             return Err(Full::Text { most: most_text });
         }
         with alloc = buffers.alloc {

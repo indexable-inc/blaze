@@ -129,6 +129,7 @@ pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsErro
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(git_folders),
         Err(error) => return Err(ProcsError::Store { at: listing, error }),
     };
+    let mut identities = Vec::new();
     for entry in listed {
         let entry = match entry {
             Ok(entry) => entry,
@@ -137,8 +138,12 @@ pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsErro
         if entry.file_name().to_str().is_some_and(|n| n.starts_with('.')) {
             continue;
         }
+        identities.push(entry.path().join("identity"));
+    }
+    // Directory order must not select the first malformed or conflicting identity.
+    identities.sort_unstable();
+    for at in identities {
         // A module folder without an identity file is not a git module's: only those name one.
-        let at = entry.path().join("identity");
         let identity = match fs::read_to_string(&at) {
             Ok(identity) => identity,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,

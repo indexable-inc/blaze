@@ -2361,7 +2361,7 @@ using alloc: Alloc<'a> {
         }
         let facts = self.adts.facts();
         if let Some(value) = facts.discriminant(item, variant).map_err(missing_record)? {
-            return Ok(value.cast_unsigned());
+            return Ok(value as u128);
         }
         let repr = facts.repr(item).map_err(missing_record)?;
         let mut prev = None;
@@ -2369,7 +2369,7 @@ using alloc: Alloc<'a> {
             let written = facts.discriminant(item, i).map_err(missing_record)?;
             prev = Some(repr.next_discriminant(prev, written).map_err(malformed)?);
         }
-        Ok(repr.next_discriminant(prev, None).map_err(malformed)?.cast_unsigned())
+        Ok(repr.next_discriminant(prev, None).map_err(malformed)? as u128)
     }
 
     fn lower_await(
@@ -2760,7 +2760,7 @@ using alloc: Alloc<'a> {
     using alloc: Alloc<'a> {
         let (ty, variants) = self.enum_discriminant_info(expr, item)?;
         let constant = if variants == 1 {
-            Some(self.adts.facts().discriminant(item, 0).map_err(missing_record)?.unwrap_or(0).cast_unsigned())
+            Some(self.adts.facts().discriminant(item, 0).map_err(missing_record)?.unwrap_or(0) as u128)
         } else {
             None
         };

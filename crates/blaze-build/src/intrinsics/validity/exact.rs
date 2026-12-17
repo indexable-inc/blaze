@@ -73,13 +73,13 @@ fn node_of(t: PTy, cx: &LayoutCx<'_, '_>) -> Result<PNode, LayoutError> {
 
 /// Every scalar the record holds (one, or both halves of a pair) holds the fill.
 fn scalars_hold(check: Check, l: &Layout) -> bool {
-    l.scalar.is_none_or(|s| check.holds(s)) && l.pair.is_none_or(|(a, b)| check.holds(a) && check.holds(b))
+    l.scalar.map_or(true, |s| check.holds(s)) && l.pair.map_or(true, |(a, b)| check.holds(a) && check.holds(b))
 }
 
 /// The narrowed scalar (a valid-range struct's or a pattern type's: the one scalar, or a
 /// pair's first half) holds the fill; the rest is its fields'.
 fn narrowed_holds(check: Check, l: &Layout) -> bool {
-    l.scalar.is_none_or(|s| check.holds(s)) && l.pair.is_none_or(|(a, _)| check.holds(a))
+    l.scalar.map_or(true, |s| check.holds(s)) && l.pair.map_or(true, |(a, _)| check.holds(a))
 }
 
 /// The fill checks, over a work list of the types held by value (no recursion).

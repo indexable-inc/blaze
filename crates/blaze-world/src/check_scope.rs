@@ -500,7 +500,7 @@ struct WordSet<'a> {
 
 impl<'a> WordSet<'a> {
     fn new(count: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
-        let words = count.div_ceil(64);
+        let words = count / 64 + usize::from(count % 64 != 0);
         Ok(Self { bits: filled(words, 0)?, touched: ScopeVec::try_with_capacity(words)? })
     }
 

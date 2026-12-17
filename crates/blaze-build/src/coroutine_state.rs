@@ -245,7 +245,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     if env.0 >= u64::from(u32::MAX) || saved.iter().any(|f| f.0 >= u64::from(u32::MAX)) {
         return Err(too_big());
     }
-    let rw = saved.len().div_ceil(64);
+    let rw = saved.len() / 64 + usize::from(saved.len() % 64 != 0);
     if let Some(matrix) = conflicts {
         if saved.len().checked_mul(rw) != Some(matrix.len()) {
             return Err(BuildError::Malformed { what: "a coroutine storage conflict matrix with the wrong dimensions" });

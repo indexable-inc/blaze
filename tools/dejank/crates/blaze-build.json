@@ -208,6 +208,47 @@
         "crates/blaze-build/src/type_name.rs",
         "crates/blaze-build/src/vtable.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H262",
+      "severity": "P1",
+      "summary": "Replace Stage-0 calls in ABI lowering, discriminants, SIMD, bitsets and world readers",
+      "mechanism": "Use quotient and remainder for word and shard counts, explicit same-width casts, map_or, bounded field reads, exact-size ranges and thin pointer casts. Rename private LIR address helpers to offset_addr. Compute test alignment from the remainder.",
+      "files": [
+        "crates/blaze-build/src/abi.rs",
+        "crates/blaze-build/src/abi_split_result.rs",
+        "crates/blaze-build/src/body_layout/const_data.rs",
+        "crates/blaze-build/src/body_lower/control.rs",
+        "crates/blaze-build/src/body_lower/expr.rs",
+        "crates/blaze-build/src/cabi.rs",
+        "crates/blaze-build/src/compiled_world/dense.rs",
+        "crates/blaze-build/src/compiled_world/mod.rs",
+        "crates/blaze-build/src/compiled_world/reloc_image.rs",
+        "crates/blaze-build/src/compiled_world/shards.rs",
+        "crates/blaze-build/src/compiled_world/soa.rs",
+        "crates/blaze-build/src/compiled_world/tests.rs",
+        "crates/blaze-build/src/compiled_world/tests/scheduler.rs",
+        "crates/blaze-build/src/coroutine_state.rs",
+        "crates/blaze-build/src/drop_lower.rs",
+        "crates/blaze-build/src/intrinsics.rs",
+        "crates/blaze-build/src/intrinsics/simd.rs",
+        "crates/blaze-build/src/intrinsics/simd_vec.rs",
+        "crates/blaze-build/src/intrinsics/tests/bytes.rs",
+        "crates/blaze-build/src/intrinsics/validity/exact.rs",
+        "crates/blaze-build/src/l1_tile.rs",
+        "crates/blaze-build/src/layout.rs",
+        "crates/blaze-build/src/layout/tests.rs",
+        "crates/blaze-build/src/lower_lir.rs",
+        "crates/blaze-build/src/mono_outline.rs",
+        "crates/blaze-build/src/read_back.rs",
+        "crates/blaze-build/src/shape_mono.rs",
+        "crates/blaze-build/src/shims.rs",
+        "crates/blaze-build/src/shims/witness.rs",
+        "crates/blaze-build/src/sink_bridge.rs",
+        "crates/blaze-build/src/tests.rs",
+        "crates/blaze-build/src/vtable.rs"
+      ]
     }
   ],
   "open": [],
@@ -374,6 +415,7 @@
     "H181 (#4043) verified zero upward crate:: dependencies in lower_lir.rs (1-PR blaze-air-lower extractable over StageBLowerCx), severed crate::layout::BuildEnv -> blaze_typeck::Places and consolidated Stage A boundary imports in body_lower.rs, enforced unconditional #![deny(unsafe_code)] with Miri-audited l1_tile.rs/read_back.rs expectations, and completed a full Stage-0/wildcard/narrowing/align/panic-free sweep across 58 files.",
     "H212 (#4064) closed deep AIR->LIR lowering, 32-bit niche/trait-object metadata/vtable word width, packed alignment, scrutinee temporary-lifetime & branch cleanup-link, coroutine niche/flag, narrow-cast/fill, read-back, hot_schema, and fallible-reservation bugs across 23 files while preserving all #4043 decoupling and Stage-0 invariants.",
     "Downstream adoption follow-ups (outside blaze-build): blaze-ladder (H82) can adopt VerifiedAbiProjection in front2/poly_canon.rs and accept u128 discriminants > i128::MAX in front2/heads.rs; blaze-consteval can update signed discriminant successor arithmetic in machine.rs; blaze-cli (H98) can adopt SealedShardView::classify_dependency_heads / SealedShardView<'a, DependencyHeads>::from_bytes_with in engine_check/global.rs.",
-    "H232 (#4094) aligned call lowering with typeck and tightened ABI, layout, and cleanup checks. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps."
+    "H232 (#4094) aligned call lowering with typeck and tightened ABI, layout, and cleanup checks. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
+    "H262 reviewed source only. Instance and shape tables use probe slots for lookup. Outlines hash ordered live-ins, vtables follow slot order and shims use structural keys. Shard edits and deltas sort by stable keys, dense writes use phase and item slots, and scheduler ties use node IDs. lower_lir.rs has zero crate:: dependencies. The crate deny and module forbid unsafe_code gates remain intact. No compilation or tests ran."
   ]
 }

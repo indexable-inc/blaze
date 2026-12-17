@@ -10,7 +10,7 @@ use blaze_typeck::ItemKey;
 
 use super::{
     FRAME_LEN, LocalItemIdx, ShardPhase, WorldAdtId, WorldConstId, WorldFnId, WorldFormatError,
-    WorldItemId, WorldOpaqueId, WorldResult, key_hash, open_frame, seal_frame,
+    WorldItemId, WorldOpaqueId, WorldResult, key_hash, open_frame, seal_frame, split_field,
 };
 use WorldFormatError::{Invalid, Overflow};
 
@@ -289,7 +289,7 @@ struct Directory<'a> {
 
 impl<'a> Directory<'a> {
     fn take(&mut self, width: usize, name: &'static str) -> WorldResult<&'a [u8]> {
-        let (count, rest) = self.counts.split_first_chunk::<4>().ok_or(Invalid("world directory"))?;
+        let (count, rest) = split_field::<4>(self.counts).ok_or(Invalid("world directory"))?;
         self.counts = rest;
         let rows = u32::from_le_bytes(*count);
         let len = (rows as usize).checked_mul(width).ok_or(Overflow(name))?;

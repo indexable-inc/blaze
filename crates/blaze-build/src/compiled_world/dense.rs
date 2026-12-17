@@ -18,7 +18,7 @@ use blaze_ids::extent::{
 };
 
 use super::WorldFormatError::{ChecksumMismatch, Invalid, Manifest, Overflow};
-use super::{SHARD_TARGET_ITEMS, ShardId, WorldResult};
+use super::{SHARD_TARGET_ITEMS, ShardId, WorldResult, shards::shard_blocks};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CrateIdx(pub u32);
@@ -93,7 +93,7 @@ impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
         for &count in counts {
             let items = count as usize;
             crates.push(CrateRange { first: total, items });
-            total = total.checked_add(items.div_ceil(SHARD_TARGET_ITEMS))
+            total = total.checked_add(shard_blocks(items))
                 .ok_or(Overflow("dense shard count"))?;
         }
         let mut shards = Vec::new_in(alloc);
@@ -113,7 +113,7 @@ impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
     fn locate(&self, id: DenseShardId) -> Option<(usize, usize)> {
         let range = self.crates.get(id.krate.0 as usize)?;
         let ordinal = id.shard.0 as usize;
-        if ordinal >= range.items.div_ceil(SHARD_TARGET_ITEMS) {
+        if ordinal >= shard_blocks(range.items) {
             return None;
         }
         let count = (range.items - ordinal * SHARD_TARGET_ITEMS).min(SHARD_TARGET_ITEMS);

@@ -1172,7 +1172,7 @@ mod tests {
 
         blaze_sim::controls(Config::cases(128), |tape: &Tape, plant: BridgePlant| {
             let input = tape.int_in(-1_000_000_i64..=1_000_000, "input");
-            let input_bits = u128::from(input.cast_unsigned());
+            let input_bits = u128::from(input as u64);
             let lir = run_in(optimized.view(), &[Val::Int(input_bits)], 64, alloc)
                 .expect("interpret optimized LIR");
             let LirOutcome::Returned(values) = lir else {
@@ -1181,7 +1181,7 @@ mod tests {
             let [Val::Int(bits)] = &values[..] else {
                 panic!("XOR fixture must return one integer")
             };
-            let mut hot_lir = (*bits as u64).cast_signed();
+            let mut hot_lir = *bits as u64 as i64;
             if plant.has(BridgePlant::CorruptHotResult) {
                 hot_lir ^= 1;
             }
@@ -1194,7 +1194,7 @@ mod tests {
             let [Val::Int(bits)] = &rich_values[..] else {
                 panic!("rich XOR fixture must return one integer");
             };
-            let rich_lir = (*bits as u64).cast_signed();
+            let rich_lir = *bits as u64 as i64;
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             let rich_native = (
                 call_rich_fixture(&rich_native.0, input),

@@ -195,7 +195,9 @@ pub fn open_pack<S: Shelf>(shelf: &mut S, id: ToolchainId, krate: &CrateRow<'_>)
     if crate::record::source_pack_kind(krate.pack_kind) != Some(pack.kind()) {
         return Err(error(shelf, Why::Pack(PackRefused::NotTheSource)));
     }
-    let &footer = held.last_chunk::<32>().ok_or_else(|| error(shelf, Why::Pack(PackRefused::Form { why: "missing pack footer" })))?;
+    let footer: [u8; 32] = held[held.len().saturating_sub(32)..]
+        .try_into()
+        .map_err(|_| error(shelf, Why::Pack(PackRefused::Form { why: "missing pack footer" })))?;
     if footer != krate.pack {
         return Err(error(shelf, Why::Digest { found: footer }));
     }
@@ -204,6 +206,7 @@ pub fn open_pack<S: Shelf>(shelf: &mut S, id: ToolchainId, krate: &CrateRow<'_>)
 
 /// The BLAKE3 a pack is named by: its footer, which `PackView::open` checks is its bytes'.
 pub fn pack_digest(pack: &[u8]) -> Option<[u8; 32]> {
-    let (body, &footer) = pack.split_last_chunk::<32>()?;
-    (Blake3::of(body).0 == footer).then_some(footer)
+    let (body, footer) = pack.split_at(pack.len().checked_sub(32)?);
+    let digest = Blake3::of(body).0;
+    (digest.as_slice() == footer).then_some(digest)
 }

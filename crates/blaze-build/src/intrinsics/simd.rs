@@ -551,7 +551,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             let id = s.layout(mt)?;
             let bytes = s.cx.layouts.get(id).size;
-            if bytes < l.count.div_ceil(8) {
+            if bytes < l.count / 8 + u64::from(l.count % 8 != 0) {
                 return Err(shape("a mask of fewer bits than the vector's lanes (`M` must match `simd_bitmask`)"));
             }
             let (yes, no) = (place(1)?, place(2)?);

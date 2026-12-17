@@ -1120,7 +1120,7 @@ using alloc: Alloc<'a> {
                 let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                 let end = index.checked_add(1).ok_or(malformed("an AIR tail field index"))?;
                 if !repr.transparent || adt.kind != AdtKind::Struct
-                    || adt.variants.first().is_none_or(|variant| end != variant.fields.len)
+                    || adt.variants.first().map_or(true, |variant| end != variant.fields.len)
                 {
                     return Ok(None);
                 }
@@ -1475,7 +1475,7 @@ using alloc: Alloc<'a> {
                             let written = self.adts.facts().discriminant(item, i).map_err(missing_record)?;
                             let discr = repr.next_discriminant(prev, written).map_err(malformed)?;
                             prev = Some(discr);
-                            let bits = self.constant(self.operand_type(left_tag)?, ConstKind::Scalar { bits: discr.cast_unsigned() })?;
+                            let bits = self.constant(self.operand_type(left_tag)?, ConstKind::Scalar { bits: discr as u128 })?;
                             let next = self.block(BlockKind::Normal)?;
                             let cond = self.test_value(expr, BinOp::Eq, left_tag, bits)?;
                             self.test_switch(cond, 0, next, span)?;

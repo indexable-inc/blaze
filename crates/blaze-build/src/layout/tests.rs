@@ -1108,12 +1108,12 @@ fn unsigned_discriminants_cross_the_sign_bit_and_round_trip() {
     let mut ls = Layouts::new_in(Global);
     let id = lay(&w, &mut g, &mut ls, ty).unwrap();
     let (_, tag) = ls.read_tag(id).unwrap();
-    let low = i128::MAX.cast_unsigned();
+    let low = i128::MAX as u128;
     assert_eq!(tag.prim, Prim::Int { bytes: 16, signed: false });
     assert_eq!(tag.valid, super::WrappingRange { start: low, end: u128::MAX });
     for (v, bits) in [(0, low), (1, low + 1), (2, u128::MAX)] {
-        assert!(super::fits(IntRepr::Unsigned(UintTy::U128), 64, bits.cast_signed()));
-        assert_eq!(ls.discriminant(id, v), Some(bits.cast_signed()));
+        assert!(super::fits(IntRepr::Unsigned(UintTy::U128), 64, bits as i128));
+        assert_eq!(ls.discriminant(id, v), Some(bits as i128));
         let write = ls.tag_write(id, v).unwrap();
         assert_eq!(write.value, bits);
         assert_eq!(ls.variant_of_tag(id, write.value), Some(v));
@@ -1126,8 +1126,8 @@ fn discriminants_use_declared_bits_even_in_sixteen_byte_storage() {
     let u65 = IntRepr::Unsigned(UintTy::bits(65).unwrap());
     let i65 = IntRepr::Signed(IntTy::bits(65).unwrap());
     for (int, value, accepted) in [
-        (u65, ((1u128 << 65) - 1).cast_signed(), true),
-        (u65, (1u128 << 65).cast_signed(), false),
+        (u65, ((1u128 << 65) - 1) as i128, true),
+        (u65, (1u128 << 65) as i128, false),
         (i65, -(1i128 << 64), true),
         (i65, -(1i128 << 64) - 1, false),
         (i65, (1i128 << 64) - 1, true),

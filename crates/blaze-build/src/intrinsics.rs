@@ -2600,9 +2600,9 @@ pub(crate) fn caller_location_at<LA: Allocator + Clone, S: Sink<LA>, A: Allocato
             .ok_or_else(|| shape("`Location` without its fields (filename, line, col)"))
     };
     let (f, ln, cl) = (offset(0)?, offset(1)?, offset(2)?);
-    if f.checked_add(16).is_none_or(|end| end > l.size)
-        || ln.checked_add(4).is_none_or(|end| end > l.size)
-        || cl.checked_add(4).is_none_or(|end| end > l.size)
+    if f.checked_add(16).map_or(true, |end| end > l.size)
+        || ln.checked_add(4).map_or(true, |end| end > l.size)
+        || cl.checked_add(4).map_or(true, |end| end > l.size)
     {
         return Err(shape("`Location`'s fields are not a wide pointer and two `u32`s"));
     }
