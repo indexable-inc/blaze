@@ -238,9 +238,9 @@ fn draw_step(tape: &Tape) -> (Effect, bool) {
         0 => Effect::Stat { file, tag },
         1 => Effect::Lstat { file, tag },
         2 => Effect::ReadAll { file, tag },
-        3 => Effect::Read { file, at: tape.below(8, "at"), len: tape.below(8, "len") as usize, tag },
-        4 => Effect::Append { file, bytes: vec![b'x'; 1 + tape.below(5, "n") as usize], tag },
-        5 => Effect::WriteAt { file, at: tape.below(10, "at"), bytes: vec![b'y'; 1 + tape.below(4, "n") as usize], tag },
+        3 => Effect::Read { file, at: tape.below(8, "at"), len: tape.index(8, "len"), tag },
+        4 => Effect::Append { file, bytes: vec![b'x'; 1 + tape.index(5, "n")], tag },
+        5 => Effect::WriteAt { file, at: tape.below(10, "at"), bytes: vec![b'y'; 1 + tape.index(4, "n")], tag },
         // A queued effect among them: it keeps its route on both twins.
         _ => Effect::MakeDir { dir: name("made"), tag },
     };
@@ -322,7 +322,7 @@ fn lent_writes(io: &Io) -> Vec<u8> {
     let cx = root(io);
     let fs = io.need_fs().expect("a world with files");
     let file = fs.root().create(&cx, &path("lent.bin")).expect("lent.bin is made");
-    let data: Vec<u8> = (0..200u32).map(|it| (it * 7 % 251) as u8).collect();
+    let data: Vec<u8> = (0..200u32).map(|it| u8::try_from(it * 7 % 251).unwrap()).collect();
     file.append_unsynced(&cx, &data[..100], Unsynced::No).expect("the first half appended");
     file.write_at_unsynced(&cx, 100, &data[100..], Unsynced::No).expect("the second half written at 100");
     let mut into = cx.bytes();
@@ -365,7 +365,7 @@ fn a_whole_read_is_lent_natively_and_equals_the_queued_one() {
     let (queued, lent) = (native(&one), native(&two));
     queued.queued_only(true);
     for (n, len) in [0usize, 1, 4095, 4096, 70_001].into_iter().enumerate() {
-        let data: Vec<u8> = (0..len as u32).map(|it| (it * 13 % 251) as u8).collect();
+        let data: Vec<u8> = (0..len).map(|it| u8::try_from(it * 13 % 251).unwrap()).collect();
         let mut got = Vec::new();
         for io in [&queued, &lent] {
             let cx = root(io);
@@ -392,7 +392,7 @@ fn a_whole_read_is_lent_natively_and_equals_the_queued_one() {
 #[test]
 fn a_lent_append_is_torn_by_a_crash_as_the_model_says() {
     let durable: Vec<u8> = vec![9; 700];
-    let lent: Vec<u8> = (0..1500u32).map(|it| (it % 253) as u8).collect();
+    let lent: Vec<u8> = (0..1500u32).map(|it| u8::try_from(it % 253).unwrap()).collect();
     for seed in 0..64 {
         let io = Io::sim(seed);
         let cx = root(&io);
@@ -436,7 +436,7 @@ fn native_stat_and_facts_of_take_no_world_lock() {
     let root_queued = io_queued.need_fs().expect("fs").root();
 
     for (rel, body) in [
-        ("Cargo.toml", b"[workspace]\n" as &[u8]),
+        ("Cargo.toml", &b"[workspace]\n"[..]),
         ("a/one.rs", b"pub fn one() {}\n"),
         ("a/two.rs", b"pub fn two() -> u32 { 2 }\n"),
         ("b/sub/three.rs", b"pub const X: usize = 3;\n"),
@@ -487,7 +487,7 @@ fn native_stat_and_facts_of_take_no_world_lock() {
     let fast_inline = seen_fast.inline.load(Ordering::Relaxed) - inline_before;
     let queued_locks = seen_queued.locks.load(Ordering::Relaxed) - queued_locks_before;
     assert_eq!(fast_locks, 0, "native stat/looks/facts_of took bstd.io.world lock {fast_locks} times");
-    assert!(fast_inline >= asked.len() as u64 + 2, "expected inline calls >= {}, got {fast_inline}", asked.len() + 2);
+    assert!(fast_inline >= crate::int::Cast::<usize, u64>::widen(asked.len()) + 2, "expected inline calls >= {}, got {fast_inline}", asked.len() + 2);
     assert!(queued_locks > 0, "control failed: queued route must take bstd.io.world lock");
     println!("native stat/looks/facts_of: {fast_locks} world locks ({fast_inline} inline) vs {queued_locks} queued locks");
 }
@@ -504,26 +504,29 @@ fn parallel_facts_of_has_zero_world_lock_contention() {
     let cx_setup = root(&io_fast);
     let root_setup = io_fast.need_fs().expect("fs").root();
 
-    let mut asked = blaze_own::Vec::new_in(cx_setup.frame());
-    for d in 0..16u32 {
-        for f in 0..8u32 {
-            let rel = format!("d{d:02}/f{f:02}.rs");
-            root_setup
-                .publish(&cx_setup, &path(&rel), crate::fs::Content::bytes(b"pub fn f() {}\n"), crate::fs::Durable::No)
-                .expect("write fixture");
-            asked.push(path(&rel));
-        }
-        asked.push(path(&format!("d{d:02}/absent.rs")));
-    }
-    asked.sort_by(|a, b| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
+    const PER_DIR: usize = 9;
+    const PATHS: usize = 16 * PER_DIR;
+    let asked: [Path; PATHS] = core::array::from_fn(|at| {
+        let d = at / PER_DIR;
+        // The absent name sorts before every file in the directory.
+        let Some(f) = (at % PER_DIR).checked_sub(1) else {
+            return path(&format!("d{d:02}/absent.rs"));
+        };
+        let file = path(&format!("d{d:02}/f{f:02}.rs"));
+        root_setup
+            .publish(&cx_setup, &file, crate::fs::Content::bytes(b"pub fn f() {}\n"), crate::fs::Durable::No)
+            .expect("write fixture");
+        file
+    });
 
     // Reference answer from queued control, copied to a `Sync` slice of `Look`s.
     let cx_ref = root(&io_queued);
     let root_ref = io_queued.need_fs().expect("fs").root();
     let expected_facts = root_ref.facts_of(&cx_ref, asked.as_slice(), cx_ref.frame()).expect("queued facts_of");
-    let mut expected_buf = blaze_own::Vec::new_in(cx_ref.frame());
-    expected_buf.extend(expected_facts.iter());
-    let expected_slice: &[crate::fs::Look] = expected_buf.as_slice();
+    assert_eq!(expected_facts.len(), PATHS);
+    let expected: [crate::fs::Look; PATHS] =
+        core::array::from_fn(|at| expected_facts.get(at).expect("one fact per path"));
+    let expected_slice = expected.as_slice();
 
     let running = crate::rt::pool::start(&crate::task::threads::Topology::flat(8), crate::task::threads::Plants::NONE)
         .expect("worker pool starts");

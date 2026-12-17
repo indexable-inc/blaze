@@ -57,7 +57,7 @@ impl Field {
         Field::WaitNs,
     ];
 
-    const fn index(self) -> usize {
+    pub(super) const fn index(self) -> usize {
         self as usize
     }
 

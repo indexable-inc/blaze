@@ -413,8 +413,8 @@ mod tests {
             let choice = match tape.int_in(0..=9u64, "choice") {
                 0..=2 => ActorChoice::Step(0),
                 3..=5 => ActorChoice::Step(1),
-                6 => ActorChoice::Start(0, tape.int_in(1..=8192u64, "len 0") as usize, tape.one_in(4, "refuse 0")),
-                7 => ActorChoice::Start(1, tape.int_in(1..=8192u64, "len 1") as usize, tape.one_in(4, "refuse 1")),
+                6 => ActorChoice::Start(0, tape.int_in(1..=8192usize, "len 0"), tape.one_in(4, "refuse 0")),
+                7 => ActorChoice::Start(1, tape.int_in(1..=8192usize, "len 1"), tape.one_in(4, "refuse 1")),
                 _ => ActorChoice::Crash,
             };
             steps.push(choice);
@@ -426,8 +426,8 @@ mod tests {
     fn payload_of(seq: u8, len: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(len);
         let fill = seq.wrapping_mul(37).wrapping_add(1);
-        for i in 0..len {
-            out.push(fill.wrapping_add((i % 251) as u8));
+        for byte in (0u8..251).cycle().take(len) {
+            out.push(fill.wrapping_add(byte));
         }
         out
     }

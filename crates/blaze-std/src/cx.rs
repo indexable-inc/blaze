@@ -1851,7 +1851,8 @@ mod cx_bound_dst {
     fn cx_bound_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let seed = *tape.one_of(&[1u64, 7, 19, 42, 99, 137], "seed");
         let caller_budget_ms = *tape.one_of(&[20u64, 50, 100, 250], "caller budget ms");
-        let steps = *tape.one_of(&[6usize, 10, 16, 24], "steps");
+        const MAX_STEPS: usize = 24;
+        let steps = *tape.one_of(&[6usize, 10, 16, MAX_STEPS], "steps");
 
         let caller_io = Io::planted(SimWorld::new(seed, Limits::USUAL), plant);
         let secondary_io = Io::planted(SimWorld::new(seed.wrapping_add(1), Limits::USUAL), plant);
@@ -1879,8 +1880,8 @@ mod cx_bound_dst {
         let _ = caller_cx.scope_with(|scope| {
             let bound = scope.cx().bound();
             let mut parent_cancelled = false;
-            let mut active_children: blaze_own::Vec<super::Cx, _> =
-                blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+            // Each step creates at most one child.
+            let mut active_children = blaze_own::FixedVec::<super::Cx, MAX_STEPS>::new();
 
             for _ in 0..steps {
                 let op = *tape.one_of(&[0u8, 1, 2, 3, 4, 5, 6], "cx_bound op");
@@ -2000,7 +2001,7 @@ mod cx_bound_dst {
                                         ).as_str().into()));
                                         return;
                                     }
-                                    active_children.push(child);
+                                    active_children.push(child).expect("one child per step");
                                 }
                                 Err(e) => {
                                     oracle_err = Some(Broke::Oracle(format_in!(

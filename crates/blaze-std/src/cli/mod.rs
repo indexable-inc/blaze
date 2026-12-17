@@ -1540,9 +1540,7 @@ impl<A: Allocator> fmt::Write for TryStringWriter<'_, A> {
 
 #[cfg(test)]
 mod tests {
-    use core::alloc::Allocator;
-
-    use blaze_own::{Vec as OwnVec, format_in, testing::heap};
+    use blaze_own::{format_in, testing::heap};
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     use super::{
@@ -1723,7 +1721,7 @@ mod tests {
         assert_eq!(m.flag_count("verbose"), 1);
         assert_eq!(m.subcommand(), None);
         assert_eq!(m.positionals(), &["--help", "-V", "--unknown", "cache"]);
-        assert_eq!(m.pre_passthrough_positionals(), &[] as &[&str]);
+        assert!(m.pre_passthrough_positionals().is_empty());
         assert_eq!(m.passthrough(), &["--help", "-V", "--unknown", "cache"]);
         assert!(m.saw_passthrough());
 
@@ -2021,7 +2019,7 @@ mod tests {
         assert_eq!(stripped.as_str(), plain.as_str());
     }
 
-    fn draw_argv<A: Allocator>(tape: &Tape, alloc: A) -> OwnVec<&'static str, A> {
+    fn draw_argv<'a>(tape: &Tape, buf: &'a mut [&'static str]) -> &'a [&'static str] {
         const POOL: &[&str] = &[
             "-v",
             "-vvv",
@@ -2049,11 +2047,10 @@ mod tests {
             "pos1",
             "pos2",
         ];
-        let count = tape.int_in(0usize..=10, "argc");
-        let mut argv = OwnVec::new_in(alloc);
-        for _ in 0..count {
-            let pick = tape.index(POOL.len(), "arg");
-            argv.push(POOL[pick]);
+        let count = tape.int_in(0..=buf.len(), "argc");
+        let argv = &mut buf[..count];
+        for arg in argv.iter_mut() {
+            *arg = POOL[tape.index(POOL.len(), "arg")];
         }
         argv
     }
@@ -2063,31 +2060,27 @@ mod tests {
     fn property_random_argv_never_panics_and_double_dash_preserves_tail() {
         let h = heap();
         check(Config::cases(256), |tape| {
-            let argv = draw_argv(tape, h.alloc());
             // Arbitrary argv must never panic.
-            drop(parse_in(&ROOT_SPEC, argv.as_slice(), h.alloc()));
+            drop(parse_in(&ROOT_SPEC, draw_argv(tape, &mut [""; 10]), h.alloc()));
 
             // Any tail after `--` on ROOT_SPEC (with no prior error/help/version) becomes positional.
-            let tail_len = tape.int_in(0usize..=6, "tail_len");
+            let mut args = [""; 8];
+            let tail_len = tape.int_in(0..=args.len() - 2, "tail_len");
             const TAIL_POOL: &[&str] =
                 &["--help", "-V", "-v", "--output=x", "--unknown", "cache", "-z", "--", "file.rs"];
-            let mut full = OwnVec::new_in(h.alloc());
-            let mut expected = OwnVec::new_in(h.alloc());
-            if tape.coin("prefix_verbose") {
-                full.push("-v");
+            args[0] = "-v";
+            args[1] = "--";
+            let start = usize::from(!tape.coin("prefix_verbose"));
+            for arg in &mut args[2..2 + tail_len] {
+                *arg = TAIL_POOL[tape.index(TAIL_POOL.len(), "tail")];
             }
-            full.push("--");
-            for _ in 0..tail_len {
-                let item = TAIL_POOL[tape.index(TAIL_POOL.len(), "tail")];
-                full.push(item);
-                expected.push(item);
-            }
-            let outcome = parse_in(&ROOT_SPEC, full.as_slice(), h.alloc()).expect("after --");
+            let expected = &args[2..2 + tail_len];
+            let outcome = parse_in(&ROOT_SPEC, &args[start..2 + tail_len], h.alloc()).expect("after --");
             let ParseOutcome::Matched(m) = outcome else {
                 panic!("-- must prevent help/version dispatch");
             };
-            assert_eq!(m.positionals(), expected.as_slice());
-            assert_eq!(m.passthrough(), expected.as_slice());
+            assert_eq!(m.positionals(), expected);
+            assert_eq!(m.passthrough(), expected);
         });
     }
 
@@ -2096,16 +2089,13 @@ mod tests {
         let h = heap();
         const TAIL_POOL: &[&str] = &["--help", "-v", "--unknown", "cache", "plain"];
         control(Config::cases(128), false, true, "", |tape, plant| {
-            let tail_len = tape.int_in(1usize..=5, "tail_len");
-            let mut full = OwnVec::new_in(h.alloc());
-            let mut expected = OwnVec::new_in(h.alloc());
-            full.push("--");
-            for _ in 0..tail_len {
-                let item = TAIL_POOL[tape.index(TAIL_POOL.len(), "tail")];
-                full.push(item);
-                expected.push(item);
+            let mut args = ["--"; 6];
+            let tail_len = tape.int_in(1..=args.len() - 1, "tail_len");
+            for arg in &mut args[1..=tail_len] {
+                *arg = TAIL_POOL[tape.index(TAIL_POOL.len(), "tail")];
             }
-            let parsed = parse_in_planted(&ROOT_SPEC, full.as_slice(), h.alloc(), plant)
+            let expected = &args[1..=tail_len];
+            let parsed = parse_in_planted(&ROOT_SPEC, &args[..=tail_len], h.alloc(), plant)
                 .map_err(|e| Broke::Oracle(format_in!(h.alloc(), "unexpected err: {e}").as_str().into()))?;
             let ParseOutcome::Matched(m) = parsed else {
                 return Err(Broke::Oracle(
@@ -2114,12 +2104,12 @@ mod tests {
                         .into(),
                 ));
             };
-            if m.positionals() != expected.as_slice() {
+            if m.positionals() != expected {
                 return Err(Broke::Oracle(
                     format_in!(
                         h.alloc(),
                         "positionals mismatch after --: expected {:?}, got {:?}",
-                        expected.as_slice(),
+                        expected,
                         m.positionals()
                     )
                     .as_str()
@@ -2310,19 +2300,13 @@ mod tests {
         assert!(rp.contains("commands: check, run, clean, completions"), "\n{rp}");
         assert!(rp.contains("run blaze --help for full usage"), "\n{rp}");
         // Every box row has identical visible width when the command fits.
-        let box_lines: OwnVec<&str, _> = {
-            let mut v = OwnVec::new_in(h.alloc());
-            for line in rp.lines() {
-                let t = line.trim_start();
-                if t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰') {
-                    v.push(line);
-                }
-            }
-            v
-        };
-        assert_eq!(box_lines.len(), 3, "expected 3 box lines:\n{rp}");
-        let w0 = crate::ansi::visible_width(box_lines[0]);
-        for line in box_lines.as_slice() {
+        let mut box_lines = rp.lines().filter(|line| {
+            let t = line.trim_start();
+            t.starts_with('╭') || t.starts_with('│') || t.starts_with('╰')
+        });
+        assert_eq!(box_lines.clone().count(), 3, "expected 3 box lines:\n{rp}");
+        let w0 = crate::ansi::visible_width(box_lines.next().expect("first box line"));
+        for line in box_lines {
             assert_eq!(crate::ansi::visible_width(line), w0, "box widths must align:\n{rp}");
         }
 

@@ -44,9 +44,9 @@ fn plan(tape: &Tape) -> Plan {
     let acts = (0..tape.int_in(1..=32u64, "acts"))
         .map(|_| match tape.int_in(0..=9u64, "act") {
             // "never" is never put: a key the store has not.
-            0..=3 => Act::Put(tape.int_in(0..=2u64, "key") as usize, tape.int_in(1..=64u64, "len") as usize),
-            4 => Act::Delete(tape.int_in(0..=3u64, "key") as usize),
-            5 | 6 => Act::Get(tape.int_in(0..=3u64, "key") as usize),
+            0..=3 => Act::Put(tape.int_in(0..=2usize, "key"), tape.int_in(1..=64usize, "len")),
+            4 => Act::Delete(tape.int_in(0..=3usize, "key")),
+            5 | 6 => Act::Get(tape.int_in(0..=3usize, "key")),
             7 => Act::List,
             _ => Act::Crash,
         })

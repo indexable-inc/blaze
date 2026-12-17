@@ -140,7 +140,8 @@ static MANY: Manifest = Manifest::new(&[Param::of::<Many<Dir<ReadOnly>>>("inputs
 fn takes_many(_cx: &Cx, inputs: Many<Dir<ReadOnly>>) -> Status {
     let mut names = inputs.iter().map(|(name, _)| name);
     let ordered = matches!((names.next(), names.next(), names.next()), (Some("a"), Some("b"), None));
-    Status(10 * inputs.len() as u8 + u8::from(ordered))
+    let count = u8::try_from(inputs.len()).expect("at most two test inputs");
+    Status(10 * count + u8::from(ordered))
 }
 
 /// Every `inputs.<member>` grant, in name order (granted b then a, handed a then b); zero is an

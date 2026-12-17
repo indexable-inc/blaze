@@ -21,7 +21,6 @@ crate::id::id! {
 }
 
 blaze_own::soa! {
-    frame
     struct Point, Points, PointRef {
         x: u32 => xs / xs_mut,
         y: u32 => ys / ys_mut,
@@ -125,7 +124,6 @@ fn many_strings_are_one_buffer() {
 fn a_soa_keeps_a_column_a_field() {
     use crate::soa::{Soa, TupleSoa};
     let (_io, cx) = task();
-    let arena = cx.frame().arena();
     let erased = Erased::new(cx.frame());
     with alloc = erased.handle() {
         let mut pairs = TupleSoa::<(u32, u64)>::new();
@@ -136,9 +134,9 @@ fn a_soa_keeps_a_column_a_field() {
         pairs.drop_in_bump();
         plain_soa.drop_in_bump();
     }
-    let mut points = Points::new();
-    points.push(&arena, Point { x: 3, y: 4 });
-    assert_eq!(points.len(), 1);
+    let mut points = Points::new_in(cx.frame());
+    points.push(Point { x: 3, y: 4 });
+    assert_eq!((points.len(), points.xs(), points.ys()), (1, &[3][..], &[4][..]));
 }
 
 #[test]

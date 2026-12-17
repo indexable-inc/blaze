@@ -14,6 +14,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root};
 use crate::{
+    int::Int,
     Cx, Plant,
     fs::{File, ReadWrite},
     io::{Io, Limits, SimWorld},
@@ -41,7 +42,7 @@ fn plan(tape: &Tape) -> Plan {
         .map(|_| Op {
             write: tape.coin("write"),
             at: tape.int_in(0..=48u64, "at"),
-            len: tape.int_in(1..=16u64, "len") as usize,
+            len: tape.int_in(1..=16usize, "len"),
             cancel: tape.coin("cancel"),
         })
         .collect();
@@ -81,9 +82,9 @@ fn contents(io: &Io, file: &File<ReadWrite>) -> Vec<u8> {
 fn ops(plan: &Plan, io: &Io, cx: &Cx, file: &File<ReadWrite>) -> Result<(), String> {
     let mut model: Vec<u8> = Vec::new();
     for (at, &op) in plan.ops.iter().enumerate() {
-        let start = op.at as usize;
+        let start = usize::try_from(op.at).expect("offset at most 48");
         if op.write {
-            let bytes: Vec<u8> = (0..op.len).map(|i| (at * 31 + i) as u8 | 1).collect();
+            let bytes: Vec<u8> = (0..op.len).map(|i| (at * 31 + i).truncate_to::<u8>() | 1).collect();
             let pending = file.write_from(&bytes, op.at);
             let ended = if op.cancel { pending.cancel(cx, give_up(io, cx)) } else { pending.wait(cx) };
             if ended.is_ok() {

@@ -6,7 +6,7 @@
 //!   explicit host grant via [`Gpu::grant_for_host`]; [`Gpu::cpu`] is always available as the
 //!   deterministic CPU provider used by tests and simulations (plus [`Gpu::cpu_discrete`] to model
 //!   discrete host/device dirty-range coherence on the CPU). [`Gpu::token`] mints a zero-byte
-//!   `Copy` proof token ([`GpuToken`]) for `CxBundle` / `using` functions, and [`Gpu::ray_tracing`]
+//!   `Copy` proof token ([`GpuToken`]) for `using` functions, and [`Gpu::ray_tracing`]
 //!   gates hardware ray tracing explicitly via `Option<GpuRayTracing>` with zero silent fallback.
 //!   Hardware video encoding ([`crate::video::Encoder::hardware`]) takes `&Gpu` to prove the
 //!   program was handed a device.
@@ -574,7 +574,7 @@ fn checked_byte_len<T>(len: usize) -> Result<u64, GpuError> {
 /// Zero-byte `Copy` proof token proving the caller holds a [`Gpu`] capability.
 ///
 /// Pure `using {}` code has no `GpuToken` and cannot forge one; it is minted only from a live
-/// [`Gpu`] via [`Gpu::token`]. Fits in zero bytes inside [`crate::context::CxBundle`].
+/// [`Gpu`] via [`Gpu::token`].
 #[blaze::capability]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GpuToken {
@@ -3673,7 +3673,6 @@ mod tests {
     use blaze_sim::Config;
 
     use super::*;
-    use crate::context::CxBundle;
 
     #[repr(C)]
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -3735,12 +3734,8 @@ mod tests {
             .expect("host gpu grant");
         assert_eq!(gpu.limits(), limits);
 
-        // Zero-byte Copy proof token works inside CxBundle.
         let tok: GpuToken = gpu.token();
         assert_eq!(core::mem::size_of_val(&tok), 0);
-        let cx_bundle = CxBundle::pair(&gpu, tok);
-        assert_eq!(*cx_bundle.get::<GpuToken, _>(), tok);
-        assert_eq!(cx_bundle.get::<&Gpu, _>().limits(), limits);
 
         let backend = SimGpuBackend::with_config(limits, 4096, 100, 2, SimGpuPlant::None);
         backend

@@ -50,13 +50,13 @@ const MAX_IDS: usize = 64;
 
 /// A published value, which records its drop count atomically (zero `Mutex`).
 struct Value {
-    id: u32,
+    id: usize,
     dropped: Arc<[AtomicU32; MAX_IDS]>,
 }
 
 impl Drop for Value {
     fn drop(&mut self) {
-        self.dropped[self.id as usize].fetch_add(1, Ordering::SeqCst);
+        self.dropped[self.id].fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -68,9 +68,9 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let made = |id| Value { id, dropped: Arc::clone(&dropped) };
     let swap = Swap::planted("test.swap", made(0), Global, plant);
     let mut tasks: Vec<reclaim::Guard> = Vec::new();
-    let (mut current, mut next) = (0u32, 1u32);
+    let (mut current, mut next) = (0usize, 1usize);
     // Values replaced while this thread was in a task, which it has not left since.
-    let mut guarded: Vec<u32> = Vec::new();
+    let mut guarded: Vec<usize> = Vec::new();
     let mut wrong = None;
     for (step, op) in plan.ops.iter().enumerate() {
         match op {
@@ -102,11 +102,11 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                 }
             }
         }
-        if let Some(&id) = guarded.iter().find(|&&id| dropped[id as usize].load(Ordering::SeqCst) > 0) {
+        if let Some(&id) = guarded.iter().find(|&&id| dropped[id].load(Ordering::SeqCst) > 0) {
             wrong = Some(format!("step {step}: value {id} was dropped while a task in when it was replaced is still in"));
             break;
         }
-        if dropped[current as usize].load(Ordering::SeqCst) > 0 {
+        if dropped[current].load(Ordering::SeqCst) > 0 {
             wrong = Some(format!("step {step}: the published value {current} was dropped"));
             break;
         }
@@ -116,7 +116,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     if let Some(why) = wrong {
         return Err(why);
     }
-    let counts: Vec<u32> = (0..next).map(|id| dropped[id as usize].load(Ordering::SeqCst)).collect();
+    let counts: Vec<u32> = (0..next).map(|id| dropped[id].load(Ordering::SeqCst)).collect();
     match counts.iter().all(|&c| c == 1) {
         true => Ok(()),
         false => Err(format!("{next} values were published and drop counts were {counts:?}, not each once")),

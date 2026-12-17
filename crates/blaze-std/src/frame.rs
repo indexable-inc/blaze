@@ -3207,10 +3207,10 @@ mod tests {
         let mut c6 = Vec::with_capacity(rows);
         let mut flags = Vec::with_capacity(rows);
         for i in 0..rows {
-            let v = i as i64;
+            let v = i64::try_from(i).expect("fixture row");
             ids.push(v % 16);
             scores.push(v);
-            c2.push((v * 3) as f64);
+            c2.push(f64::from(i32::try_from(v * 3).expect("fixture value")));
             c3.push(v + 100);
             c4.push(v + 200);
             c5.push(v + 300);

@@ -1968,7 +1968,7 @@ mod tests {
         ArchiveWriter, ArchivedEnum, LeF64, LeI64, LeU16, LeU32, LeU64, RelPtr, RelSlice, RelStr,
         ValidationCtx, access, to_archive,
     };
-    use crate::enum_int::{EnumInt, InvalidDiscriminant, from_int_contiguous, from_name_table};
+    use crate::enum_int::{EnumInt, InvalidDiscriminant};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum HttpMethod {
@@ -1980,13 +1980,6 @@ mod tests {
 
     impl EnumInt for HttpMethod {
         type Repr = u8;
-        const COUNT: usize = 4;
-        const IS_CONTIGUOUS: bool = true;
-        const MIN: u8 = 0;
-        const MAX: u8 = 3;
-        const VARIANTS: &'static [Self] =
-            &[Self::Get, Self::Post, Self::Put, Self::Delete];
-        const ENUM_NAME: &'static str = "HttpMethod";
 
         fn to_int(self) -> u8 {
             match self {
@@ -1998,20 +1991,10 @@ mod tests {
         }
 
         fn from_int(raw: u8) -> Result<Self, InvalidDiscriminant<u8>> {
-            from_int_contiguous(raw)
-        }
-
-        fn to_name(self) -> &'static str {
-            match self {
-                Self::Get => "Get",
-                Self::Post => "Post",
-                Self::Put => "Put",
-                Self::Delete => "Delete",
-            }
-        }
-
-        fn from_name(name: &str) -> Option<Self> {
-            from_name_table(name)
+            [Self::Get, Self::Post, Self::Put, Self::Delete]
+                .get(usize::from(raw))
+                .copied()
+                .ok_or(InvalidDiscriminant { raw, enum_name: "HttpMethod" })
         }
     }
 

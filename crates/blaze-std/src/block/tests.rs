@@ -133,7 +133,7 @@ struct Room {
 
 impl Room {
     fn new(len: usize, size: BlockSize) -> Room {
-        let n = size.get() as usize;
+        let n = crate::int::idx(size.get());
         let raw = vec![0u8; len + 2 * n];
         let addr = raw.as_ptr().addr();
         let at = (n - addr % n) % n;
@@ -148,9 +148,9 @@ impl Room {
 /// The whole device read unit by unit, and the unit a latent error kept unread.
 fn image<#[blaze::linear] R: Rig>(rig: &mut R, cx: &Cx, unit_blocks: u64, bad: Option<u64>) -> Result<(Vec<u8>, Option<u64>), Broken<Conform>> {
     let facts = rig.block().facts();
-    let unit = (unit_blocks * facts.logical.bytes()) as usize;
+    let unit = usize::try_from(unit_blocks * facts.logical.bytes()).expect("test unit fits");
     let units = facts.size.0 / unit_blocks;
-    let mut image = Vec::with_capacity(units as usize * unit);
+    let mut image = Vec::with_capacity(usize::try_from(units).expect("test device fits") * unit);
     let mut unread = None;
     for u in 0..units {
         let mut room = Room::new(unit, facts.logical);
@@ -241,7 +241,7 @@ fn step_non_crash<#[blaze::linear] R: Rig>(
                 true => 1,
                 false => 1 + count % (units - first).min(4),
             };
-            let mut room = Room::new((count * unit) as usize, logical);
+            let mut room = Room::new(usize::try_from(count * unit).expect("test range fits"), logical);
             // Each byte its own stamp, so a tear is told from a version.
             for byte in room.bytes() {
                 *stamp = stamp.wrapping_add(1) | 1;
@@ -281,7 +281,7 @@ fn step_non_crash<#[blaze::linear] R: Rig>(
             let discarded = rig.block().discard(cx, Lba(first * unit_blocks), Blocks(count * unit_blocks));
             match (discarded, rig.discards()) {
                 (Ok(()), true) => {
-                    let zeros = vec![0u8; (count * unit) as usize];
+                    let zeros = vec![0u8; usize::try_from(count * unit).expect("test range fits")];
                     history.write(first * unit, &zeros, false).map_err(|e| harness("the oracle's discard", format!("{e:?}")))?;
                     clears(bad, first, count);
                 }
@@ -291,16 +291,19 @@ fn step_non_crash<#[blaze::linear] R: Rig>(
             }
         }
         Op::Probe { off, short } => {
-            let n = logical.get() as u64;
+            let n = logical.bytes();
             let (off, short) = match (off % n, short % n) {
                 (0, 0) => (1, 0),
                 pair => pair,
             };
-            let mut room = Room::new(2 * n as usize, logical);
+            let n = crate::int::idx(logical.get());
+            let off = usize::try_from(off).expect("within a block");
+            let short = usize::try_from(short).expect("within a block");
+            let mut room = Room::new(2 * n, logical);
             let bytes = room.bytes();
-            let probe = &bytes[off as usize..off as usize + n as usize - short as usize];
+            let probe = &bytes[off..off + n - short];
             if Aligned::planted(probe, logical, plant).is_ok() {
-                return Err(Broken::Oracle(Conform::AlignmentAccepted { off: off as usize, short: short as usize }));
+                return Err(Broken::Oracle(Conform::AlignmentAccepted { off, short }));
             }
         }
         Op::Crash => {}

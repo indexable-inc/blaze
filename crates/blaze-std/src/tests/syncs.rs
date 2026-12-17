@@ -63,7 +63,7 @@ fn plan(tape: &Tape) -> Plan {
     let latency_us = *tape.one_of(&[0, 50, 2_000], "latency us");
     let calls = (0..tape.int_in(1..=12u64, "calls"))
         .map(|_| {
-            let at = tape.int_in(0..=1u64, "at") as usize;
+            let at = tape.int_in(0..=1usize, "at");
             let durable = *tape.one_of(&DURABLE, "durable");
             match tape.int_in(0..=2u64, "call") {
                 0 => Call::Publish { at, durable },

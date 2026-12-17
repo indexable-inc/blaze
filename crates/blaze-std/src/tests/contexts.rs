@@ -29,22 +29,23 @@ struct Plan {
     seed: u64,
     /// Each context made: how, and from which earlier one (an index into those made so far,
     /// the root first).
-    makes: Vec<(Make, u64)>,
+    makes: Vec<(Make, usize)>,
 }
 
 fn plan(tape: &Tape) -> Plan {
     let seed = tape.next_u64("sim seed");
+    let budget_ms = u64::try_from(super::BUDGET.as_millis()).expect("test budget in milliseconds");
     let makes = (0..tape.int_in(1..=32u64, "makes"))
         .enumerate()
         .map(|(made, _)| {
             let make = match tape.int_in(0..=3u64, "make") {
                 // Up to twice the root's budget: some later than it.
-                0 => Make::Until(tape.int_in(0..=2 * super::BUDGET.as_millis() as u64, "until ms")),
+                0 => Make::Until(tape.int_in(0..=2 * budget_ms, "until ms")),
                 1 => Make::Span,
                 2 => Make::Scope,
                 _ => Make::Task,
             };
-            (make, tape.int_in(0..=made as u64, "from"))
+            (make, tape.int_in(0..=made, "from"))
         })
         .collect();
     Plan { seed, makes }
@@ -55,14 +56,14 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let clock = io.need_clock().map_err(|e| format!("harness: {e}"))?;
     let mut made: Vec<Cx> = vec![root(&io)];
     for (at, &(make, from)) in plan.makes.iter().enumerate() {
-        let parent = &made[from as usize];
+        let parent = &made[from];
         let child = match make {
             Make::Until(ms) => parent.until(clock.after(Duration::from_millis(ms))),
             Make::Span => parent.span("child"),
             Make::Scope => parent.scoped(),
             Make::Task => {
                 let frame = Frame::with_reserve(FRAME, blaze_mem::Tag::Frames).map_err(|e| format!("harness: {e:?}"))?;
-                parent.task("task", frame, at as u32 + 1)
+                parent.task("task", frame, u32::try_from(at).expect("at most 32 contexts") + 1)
             }
         };
         if child.deadline() > parent.deadline() {

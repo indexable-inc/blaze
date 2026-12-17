@@ -745,7 +745,7 @@ mod tests {
             }
             raw.try_extend(&[0]).expect("trailing byte");
             corrupt(raw.as_slice());
-            assert_eq!(cache.stats().misses_corrupt, len as u64 + 4);
+            assert_eq!(cache.stats().misses_corrupt, u64::try_from(len).expect("fixture length") + 4);
             assert_eq!(cache.stats().hits, 0);
         }
     }

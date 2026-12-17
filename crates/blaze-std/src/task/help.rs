@@ -706,7 +706,7 @@ mod tests {
             let mut delivered = 0;
             let mut at = 0;
             while at < self.open.len() {
-                if self.ran[self.open[at] as usize] {
+                if self.ran[crate::int::idx(self.open[at])] {
                     let index = self.open.remove_swap(at);
                     self.delivered.push(index);
                     delivered += 1;
@@ -718,7 +718,7 @@ mod tests {
         }
 
         fn ended(&self) -> u64 {
-            self.ran.iter().filter(|ran| **ran).count() as u64
+            crate::int::Cast::<usize, u64>::widen(self.ran.iter().filter(|ran| **ran).count())
         }
 
         fn help(&mut self) -> Helped {
@@ -831,9 +831,9 @@ mod model {
             let mut delivered = 0;
             let mut at = 0;
             while at < self.open.len() {
-                if self.world.claims[self.open[at] as usize].done() {
+                if self.world.claims[crate::int::idx(self.open[at])].done() {
                     let index = self.open.remove_swap(at);
-                    assert!(self.world.claims[index as usize].done(), "a result was delivered before its task ended");
+                    assert!(self.world.claims[crate::int::idx(index)].done(), "a result was delivered before its task ended");
                     self.delivered.push(index);
                     delivered += 1;
                 } else {
@@ -902,7 +902,7 @@ mod model {
         }
         let mut seen = [0u32; TASKS];
         for index in sim.delivered.iter() {
-            seen[*index as usize] += 1;
+            seen[crate::int::idx(*index)] += 1;
         }
         assert_eq!(seen, [1; TASKS], "an index was delivered other than once");
         sim.helped

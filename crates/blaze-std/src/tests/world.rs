@@ -93,7 +93,7 @@ fn a_write_is_stamped_on_the_wall_clock() {
     clock.sleep(&cx, Duration::from_millis(20)).expect("the sleep");
     let later = clock.wall();
     assert!(later.as_ns() > first.modified_ns.max(first.changed_ns) + 10_000_000, "{later:?} {first:?}");
-    assert_eq!((later.secs(), later.subsec_nanos()), (later.as_ns() / 1_000_000_000, (later.as_ns() % 1_000_000_000) as u32));
+    assert_eq!((later.secs(), later.subsec_nanos()), (later.as_ns() / 1_000_000_000, u32::try_from(later.as_ns() % 1_000_000_000).expect("subsecond nanos")));
     dir.publish(&cx, &super::path("a"), Content::bytes(b"two"), Durable::No).expect("the second write");
     let second = stamp_of();
     assert!(second.modified_ns >= later.as_ns() && second != first, "{first:?} then {second:?}");

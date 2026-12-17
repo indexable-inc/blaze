@@ -1647,7 +1647,7 @@ mod tests {
         for pos in 0..haystack.len() {
             for (p, pat) in patterns.iter().enumerate() {
                 if pat_matches_at_end(pat, haystack, pos) {
-                    out.push((p as u16, pos));
+                    out.push((u16::try_from(p).expect("pattern index"), pos));
                 }
             }
         }
@@ -1735,7 +1735,7 @@ mod tests {
             let p = pat.as_slice();
             for start in 0..syms.len() {
                 if syms[start..].starts_with(p) {
-                    out.push((row as u16, start, start + p.len() - 1));
+                    out.push((u16::try_from(row).expect("pattern row"), start, start + p.len() - 1));
                 }
             }
         }
@@ -1765,7 +1765,7 @@ mod tests {
             let want = naive_token_matches(&OVERLAP_PATS, &syms);
             let mut got = Vec::new();
             OVERLAP_DFA.scan(&syms, |pat, end| {
-                let len = OVERLAP_PATS[pat as usize].len as usize;
+                let len = usize::from(OVERLAP_PATS[usize::from(pat)].len);
                 got.push((pat, end + 1 - len, end));
             });
             got.sort_unstable();
@@ -1786,10 +1786,10 @@ mod tests {
         // crossing 16B and 64B Teddy boundaries.
         const ALPHABET: &[u8] = b"panic!todo0xA9KMGibVecBox:new(_  ....\x80\xFF";
         blaze_sim::check(Config::cases(400), |tape: &Tape| {
-            let idxs: Vec<u8> = tape.vec(0..=160, "idxs", |t| t.below(ALPHABET.len() as u64, "idx") as u8);
+            let idxs: Vec<u8> = tape.vec(0..=160, "idxs", |t| u8::try_from(t.index(ALPHABET.len(), "idx")).expect("short alphabet"));
             let mut bytes = Vec::with_capacity(idxs.len());
             for idx in idxs {
-                bytes.push(ALPHABET[idx as usize]);
+                bytes.push(ALPHABET[usize::from(idx)]);
             }
             let mut scalar = Vec::new();
             BYTE_DFA.find_all_scalar(&bytes, |p, pos| scalar.push((p, pos)));

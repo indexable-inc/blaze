@@ -6,7 +6,7 @@
 
 use crate::{
     cx::Cx,
-    entry::{Error, Outcome, Status, run_in},
+    entry::{Error, Exit, Outcome, Status, run_in},
     io::{Io, Offers},
     out::{HELD, OutError, OutWhy, Stream},
 };
@@ -71,10 +71,15 @@ fn every_entry_shape_and_outcome_runs() {
     fn cx_only(cx: &Cx) -> Result<(), crate::Stopped> {
         cx.check()
     }
+    fn exit_only() -> Exit {
+        Exit(Status(9))
+    }
     let mut said = String::new();
     assert_eq!(run_in(Io::sim(4), &mut said, |_cx, _io| none()), Status::OK);
     assert_eq!(run_in(Io::sim(4), &mut said, |_cx, io| io_only(io)), Status(7));
     assert_eq!(run_in(Io::sim(4), &mut said, |cx, _io| cx_only(cx)), Status::OK);
+    assert_eq!(run_in(Io::sim(4), &mut said, |_cx, _io| exit_only()), Status(9));
+    assert_eq!(Exit(Status::OK).status(&mut said), Status::OK);
     assert_eq!(said, "");
     let nested: Result<Result<(), Error>, Error> = Ok(Err(Error::new("inner")));
     assert_eq!(nested.status(&mut said), Status::FAILED);

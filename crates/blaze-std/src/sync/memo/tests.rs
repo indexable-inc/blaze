@@ -220,7 +220,7 @@ mod plain {
                 assert!(again.is_ok());
             }
             assert_eq!(core.len(), usize::try_from(KEYS).expect("few keys"));
-            computes.iter().map(|count| count.load(Ordering::Relaxed) as usize).sum::<usize>()
+            computes.iter().map(|count| crate::int::idx(count.load(Ordering::Relaxed))).sum::<usize>()
         };
         // Every value made, kept or lost, is dropped once: losers at their race, the kept at
         // the memo's drop.

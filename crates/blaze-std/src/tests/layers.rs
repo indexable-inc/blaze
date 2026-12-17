@@ -85,7 +85,7 @@ impl Step {
 
 fn steps(tape: &Tape) -> Vec<Step> {
     let pick = |what| name(tape.one_of(&NAMES, what));
-    let bytes = |tape: &Tape| (0..tape.below(12, "a length")).map(|at| b'a' + (at % 26) as u8).collect::<Vec<u8>>();
+    let bytes = |tape: &Tape| (0..tape.below(12, "a length")).map(|at| b'a' + u8::try_from(at % 26).expect("remainder below 26")).collect::<Vec<u8>>();
     let mut steps = Vec::new();
     while steps.is_empty() || tape.more(24, "another call") {
         let tag = Tag(0);
@@ -98,7 +98,7 @@ fn steps(tape: &Tape) -> Vec<Step> {
                 steps.push(Step::Clock { which: *tape.one_of(&[wire::clock::MONOTONIC, wire::clock::WALL], "a clock") });
                 continue;
             }
-            2 => Effect::Random { len: 1 + tape.below(8, "random bytes") as usize, tag },
+            2 => Effect::Random { len: 1 + tape.index(8, "random bytes"), tag },
             3 => Effect::Timer { after: Duration::from_micros(tape.below(50, "a sleep")), tag },
             4 => Effect::ReadAll { file: pick("a file read"), tag },
             5 => Effect::Write { file: pick("a file written"), bytes: bytes(tape), tag },
@@ -143,7 +143,7 @@ fn made(hosting: &Hosting, steps: &[Step]) -> Vec<(Answer, Vec<u8>)> {
             hosting.put(0, &[0; 64]);
             let answer = make(hosting, &table, step);
             let back = match step {
-                Step::Escaped { .. } if answer.code == code::OK => hosting.head(answer.value as usize),
+                Step::Escaped { .. } if answer.code == code::OK => hosting.head(usize::try_from(answer.value).expect("exchange length")),
                 Step::Out { .. } | Step::Clock { .. } | Step::Escaped { .. } => Vec::new(),
             };
             (answer, back)

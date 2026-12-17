@@ -602,7 +602,7 @@ mod tests {
         let mut out = Vec::new();
         out.extend_from_slice(b"DIRC");
         out.extend_from_slice(&2u32.to_be_bytes());
-        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        out.extend_from_slice(&u32::try_from(entries.len()).expect("entry count").to_be_bytes());
         for (path, oid, size, mtime_sec, ino) in entries {
             let start = out.len();
             out.extend_from_slice(&mtime_sec.to_be_bytes());
@@ -616,7 +616,7 @@ mod tests {
             out.extend_from_slice(&0u32.to_be_bytes());
             out.extend_from_slice(&size.to_be_bytes());
             out.extend_from_slice(&oid.0);
-            let flags = (path.len().min(0x0fff)) as u16;
+            let flags = u16::try_from(path.len().min(0x0fff)).expect("12-bit path length");
             out.extend_from_slice(&flags.to_be_bytes());
             out.extend_from_slice(path.as_bytes());
             out.push(0);
@@ -630,7 +630,7 @@ mod tests {
             ext.extend_from_slice(format!("{} 0\n", entries.len()).as_bytes());
             ext.extend_from_slice(&rt.0);
             out.extend_from_slice(b"TREE");
-            out.extend_from_slice(&(ext.len() as u32).to_be_bytes());
+            out.extend_from_slice(&u32::try_from(ext.len()).expect("extension size").to_be_bytes());
             out.extend_from_slice(&ext);
         }
         out.extend_from_slice(&[0u8; 20]);
@@ -757,8 +757,8 @@ mod tests {
             put(".git/objects/info/commit-graph", &make_single_commit_graph(commit_oid, tree_oid));
             put(".gitignore", b"*.bak\n");
 
-            let n_tracked = tape.int_in(1..=6, "tracked") as usize;
-            let n_untracked = tape.int_in(0..=4, "untracked") as usize;
+            let n_tracked: usize = tape.int_in(1..=6, "tracked");
+            let n_untracked: usize = tape.int_in(0..=4, "untracked");
             let mut idx_rows: Vec<(String, Oid, u32)> = Vec::new();
             idx_rows.push((String::from(".gitignore"), Oid::of(ObjectKind::Blob, b"*.bak\n"), 6));
 
@@ -768,7 +768,7 @@ mod tests {
                 let name = format!("f{i}.txt");
                 let orig = format!("orig_{i}");
                 let oid = Oid::of(ObjectKind::Blob, orig.as_bytes());
-                idx_rows.push((name.clone(), oid, orig.len() as u32));
+                idx_rows.push((name.clone(), oid, u32::try_from(orig.len()).expect("fixture size")));
                 match tape.below(3, "tracked op") {
                     0 => put(&name, orig.as_bytes()),
                     1 => {

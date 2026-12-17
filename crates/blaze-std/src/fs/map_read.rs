@@ -160,7 +160,7 @@ mod tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
         let fs = io.need_fs().expect("files");
         // alloc: the test's file, once.
-        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0u8..251).cycle().take(300_000).collect();
         let path = Path::new("shelf/pack").expect("a path");
         fs.root().publish(&cx, &path, Content::bytes(&data), Durable::No).expect("write");
         let before = cx.frame().used();
@@ -178,7 +178,7 @@ mod tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
         let fs = io.need_fs().expect("files");
         let path = Path::new("shelf/advised").expect("a path");
-        let data: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0u8..251).cycle().take(16_384).collect();
         fs.root().publish(&cx, &path, Content::bytes(&data), Durable::No).expect("write");
         let mapped = fs.root().map_read_advised(&cx, &path, MapAdvice::Sequential).expect("mapped with advice");
         assert_eq!(mapped.bytes(), &data[..]);

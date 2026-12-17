@@ -67,7 +67,7 @@ struct Plan {
     first: u64,
     last: u64,
     /// Where the answer's bytes are cut into pieces, as fractions of 1000.
-    cuts: Vec<u64>,
+    cuts: Vec<usize>,
 }
 
 fn plan(tape: &Tape) -> Plan {
@@ -77,13 +77,13 @@ fn plan(tape: &Tape) -> Plan {
     // Two bytes at least, so the short server's answer is one; one byte before the end, so the
     // shifted server's is inside the object.
     let last = tape.int_in(first + 1..=OBJECT - 2, "last");
-    let cuts = (0..tape.int_in(0..=4u64, "cuts")).map(|_| tape.int_in(0..=1000u64, "cut")).collect();
+    let cuts = (0..tape.int_in(0..=4u64, "cuts")).map(|_| tape.int_in(0..=1000usize, "cut")).collect();
     Plan { seed, server, first, last, cuts }
 }
 
 /// The object's byte at `at`.
 fn byte(at: u64) -> u8 {
-    (at * 7 % 251) as u8
+    u8::try_from(at * 7 % 251).expect("remainder below 251")
 }
 
 fn bytes(first: u64, last: u64) -> Vec<u8> {
@@ -132,7 +132,7 @@ fn answer(server: Server, first: u64, last: u64) -> Vec<u8> {
         Server::Stalls => b"HTTP/1.1 206 Partial\r\ncontent-ra".to_vec(),
         Server::ClosesEarly => {
             let mut wire = ranged("206 Partial", first, last, len, &bytes(first, last));
-            wire.truncate(wire.len() - crate::chunks_for(len as usize, 2));
+            wire.truncate(wire.len() - crate::chunks_for(usize::try_from(len).expect("small response"), 2));
             wire
         }
         Server::WrongRange => ranged("206 Partial", first + 1, last + 1, len, &bytes(first + 1, last + 1)),
@@ -154,7 +154,7 @@ fn serve(cx: &Cx, conn: &Conn, plan: &Plan) -> Result<(), String> {
         return Err(format!("harness: the client asked {first}-{last}, not the plan's {}-{}", plan.first, plan.last));
     }
     let wire = answer(plan.server, first, last);
-    let mut cuts: Vec<usize> = plan.cuts.iter().map(|&cut| (cut as usize * wire.len()) / 1000).collect();
+    let mut cuts: Vec<usize> = plan.cuts.iter().map(|&cut| (cut * wire.len()) / 1000).collect();
     cuts.sort_unstable();
     let mut from = 0;
     for to in cuts.into_iter().chain([wire.len()]) {
@@ -181,7 +181,7 @@ fn judge(plan: &Plan, answered: &Result<Response, HttpError>, got: &[u8]) -> Res
     match plan.server {
         Server::Honest => {
             let range = ContentRange { first: plan.first, last: plan.last, complete: Some(OBJECT) };
-            let want = Response { status: 206, body: (plan.last - plan.first + 1) as usize, range: Some(range), hops: 0 };
+            let want = Response { status: 206, body: usize::try_from(plan.last - plan.first + 1).expect("small response"), range: Some(range), hops: 0 };
             match answered {
                 Ok(response) if *response == want && got == bytes(plan.first, plan.last) => Ok(()),
                 _ => Err(format!("the honest server: the client said {answered:?} with {} bytes", got.len())),

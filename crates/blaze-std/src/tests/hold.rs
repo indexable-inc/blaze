@@ -170,7 +170,7 @@ fn plan(tape: &Tape) -> (Vec<Step>, usize) {
         let step = match tape.below(5, "an entry") {
             0 => Step::Write {
                 stream: *tape.one_of(&[wire::stream::OUT, wire::stream::ERR], "a stream"),
-                bytes: (0..tape.below(40, "a length")).map(|at| b'a' + (at % 26) as u8).collect(),
+                bytes: (0..tape.below(40, "a length")).map(|at| b'a' + u8::try_from(at % 26).expect("remainder below 26")).collect(),
             },
             1 => Step::Clock { which: *tape.one_of(&[wire::clock::MONOTONIC, wire::clock::WALL], "a clock") },
             2 => Step::Arg { index: tape.below(3, "an index") },
@@ -182,7 +182,7 @@ fn plan(tape: &Tape) -> (Vec<Step>, usize) {
         };
         steps.push(step);
     }
-    let changed = tape.below(steps.len() as u64, "the call a second run changes") as usize;
+    let changed = tape.index(steps.len(), "the call a second run changes");
     (steps, changed)
 }
 
@@ -225,7 +225,7 @@ fn made(hosting: &Hosting, steps: &[Step]) -> Vec<(Answer, Vec<u8>)> {
             hosting.put(0, &[0; 64]);
             let answer = make(hosting, &table, step);
             let back = match step {
-                Step::Arg { .. } | Step::Random { .. } if answer.code == code::OK => hosting.head(answer.value as usize),
+                Step::Arg { .. } | Step::Random { .. } if answer.code == code::OK => hosting.head(usize::try_from(answer.value).expect("exchange length")),
                 _ => Vec::new(),
             };
             (answer, back)

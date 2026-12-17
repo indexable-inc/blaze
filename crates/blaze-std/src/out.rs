@@ -501,7 +501,7 @@ fn chains_say_what_format_says() {
         let n = tape.next_u64("n");
         let x = tape.f64("x");
         let word = *tape.one_of(&["", "a", "naïve", "0123456789abcdef"], "word");
-        let times = tape.below(3 * HELD as u64 / 16, "times");
+        let times = tape.below(3 * u64::try_from(HELD).expect("buffer size") / 16, "times");
         let long = word.repeat(usize::try_from(times).unwrap_or(0));
         let (chain, format) = (Io::sim(1), Io::sim(1));
         let (cx_chain, cx_format) = (chain.cx(core::time::Duration::from_secs(60), crate::mem::TASK_FRAME), format.cx(core::time::Duration::from_secs(60), crate::mem::TASK_FRAME));

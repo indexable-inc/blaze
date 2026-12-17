@@ -2302,7 +2302,7 @@ mod tests {
         assert!(lo <= hi, "inverted interval [{lo}, {hi}]");
 
         for i in 0..=200 {
-            let x = 1.0 + 2.0 * (i as f64) / 200.0;
+            let x = 1.0 + 2.0 * f64::from(i) / 200.0;
             let val = x * x - 2.0 * x + 3.0;
             assert!(lo <= val && val <= hi, "g({x}) = {val} escaped [{lo}, {hi}]");
         }

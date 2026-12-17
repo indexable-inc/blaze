@@ -15,6 +15,7 @@ use blaze_sim::{Config, Tape};
 
 use super::{check, control, path, root, world};
 use crate::{
+    int::Int,
     Cx, Plant,
     audio::{AudioIn, AudioOut, Pcm},
     automation::Automation,
@@ -86,7 +87,7 @@ fn run<N: Narrows>(plan: &Plan, plant: Plant) -> Result<(), String> {
         }
     }
     for (at, &step) in plan.chain.iter().enumerate() {
-        let step = (step % N::STEPS as u64) as usize;
+        let step = usize::try_from(step % N::STEPS.widen_to::<u64>()).expect("step below STEPS");
         cap = N::narrow(&cap, step);
         allowed &= N::keeps(step);
         for thing in 0..N::THINGS {
@@ -166,7 +167,7 @@ impl Narrows for KeysCase {
     }
 
     fn keeps(step: usize) -> u64 {
-        step as u64
+        step.widen_to::<u64>()
     }
 
     fn reaches(cap: &Keys, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
@@ -195,7 +196,7 @@ impl Narrows for RootsCase {
     }
 
     fn keeps(step: usize) -> u64 {
-        step as u64
+        step.widen_to::<u64>()
     }
 
     fn reaches(cap: &Roots, _: &Io, _: &Cx, thing: usize) -> Result<bool, String> {
@@ -218,11 +219,11 @@ impl Narrows for ProcsCase {
     }
 
     fn narrow(cap: &Procs, step: usize) -> Procs {
-        cap.only(ProcId(10 + step as u32))
+        cap.only(ProcId(10 + u32::try_from(step).expect("small test ID")))
     }
 
     fn reaches(cap: &Procs, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
-        reached(cap.inspect(cx, ProcId(10 + thing as u32)), |error| &error.kind)
+        reached(cap.inspect(cx, ProcId(10 + u32::try_from(thing).expect("small test ID"))), |error| &error.kind)
     }
 }
 
@@ -265,11 +266,11 @@ impl Narrows for WindowCase {
     }
 
     fn narrow(cap: &Window, step: usize) -> Window {
-        cap.only(WindowId(step as u32))
+        cap.only(WindowId(u32::try_from(step).expect("small test ID")))
     }
 
     fn reaches(cap: &Window, _: &Io, cx: &Cx, thing: usize) -> Result<bool, String> {
-        reached(cap.surface(cx, WindowId(thing as u32)), |error| &error.kind)
+        reached(cap.surface(cx, WindowId(u32::try_from(thing).expect("small test ID"))), |error| &error.kind)
     }
 }
 
@@ -596,7 +597,7 @@ impl Narrows for ResolverCase {
     fn whole(io: &Io, _: &Cx) -> Result<Resolver, String> {
         scripted(io, |host| {
             for (at, name) in hosts().iter().enumerate() {
-                let ip = std::net::IpAddr::from([10, 0, 0, at as u8 + 1]);
+                let ip = std::net::IpAddr::from([10, 0, 0, u8::try_from(at).expect("three hosts") + 1]);
                 host.names.push((name.host().to_owned(), ip));
             }
         })?;

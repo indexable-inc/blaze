@@ -12,8 +12,7 @@
 //! - On AArch64 (`target_arch = "aarch64"` with mandatory Armv8-A `neon`), [`Neon::detect`] is a
 //!   `const fn` returning `Some(Neon)` — **0 ns, branchless, zero TLS, zero ambient globals**
 //!   (Rule 75). On targets without NEON, it returns `None`.
-//! - Every register SIMD operation takes `self: Neon` (ready for `using cpu: Neon` and
-//!   `bstd::context::CxBundle`) and fixed-size arrays (`&[T; 16]`, `&[T; 4]`), aligned wrappers
+//! - Every register SIMD operation takes `self: Neon` and fixed-size arrays (`&[T; 16]`, `&[T; 4]`), aligned wrappers
 //!   ([`Align16`]), or bounds-checked slices, making user SIMD code **100% safe Rust**
 //!   (`#![forbid(unsafe_code)]`).
 //! - All `unsafe` intrinsic calls are isolated inside the small audited `neon_core` submodule with
@@ -858,7 +857,7 @@ mod tests {
     fn draw_u8x16(tape: &Tape, label: &'static str) -> [u8; 16] {
         let mut out = [0u8; 16];
         for lane in &mut out {
-            *lane = tape.int_in(0..=255, label) as u8;
+            *lane = tape.int_in(0..=255, label);
         }
         out
     }
@@ -872,8 +871,8 @@ mod tests {
                 1 => i32::MAX,
                 2 => 0,
                 3 => -1,
-                4 => tape.int_in(-10_000..=10_000, label) as i32,
-                _ => tape.next_u64(label) as i32,
+                4 => tape.int_in(-10_000..=10_000, label),
+                _ => crate::int::Cast::<u64, i32>::truncate(tape.next_u64(label)),
             };
         }
         out
@@ -887,8 +886,8 @@ mod tests {
                 0 => 0,
                 1 => u32::MAX,
                 2 => 1,
-                3 => tape.int_in(0..=100_000, label) as u32,
-                _ => tape.next_u64(label) as u32,
+                3 => tape.int_in(0..=100_000, label),
+                _ => crate::int::Cast::<u64, u32>::truncate(tape.next_u64(label)),
             };
         }
         out
@@ -898,8 +897,8 @@ mod tests {
         let mut out = [0.0f32; 4];
         for lane in &mut out {
             // Bounded exact-ish rational values covering negatives, zeros, sub-units, and magnitudes.
-            let num = tape.int_in(-2048..=2048, label) as f32;
-            let shift = tape.below(5, label) as i32;
+            let num = f32::from(tape.int_in(-2048i16..=2048, label));
+            let shift = i32::try_from(tape.below(5, label)).expect("shift below five");
             let scale = match shift {
                 0 => 1.0f32,
                 1 => 0.5,
@@ -970,7 +969,7 @@ mod tests {
         assert!(!neon.store_f32x4_slice(&mut short_f32, neon.splat_f32x4(7.0)));
 
         // Unaligned byte buffer offset by 1..3 bytes + aligned `Align16` round trips.
-        let raw_bytes: [u8; 20] = core::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(5));
+        let raw_bytes: [u8; 20] = core::array::from_fn(|i| u8::try_from(i).expect("20 bytes").wrapping_mul(13).wrapping_add(5));
         let v_unaligned = neon.load_u8x16_slice(&raw_bytes[3..]).expect("17 bytes >= 16");
         let mut aligned_u8 = Align16([0u8; 16]);
         neon.store_u8x16_aligned(&mut aligned_u8, v_unaligned);
@@ -1018,7 +1017,7 @@ mod tests {
         let looked = neon.tbl16(lut, idx);
 
         let expected: [u8; 16] = core::array::from_fn(|i| {
-            let k = idx_arr[i] as usize;
+            let k = usize::from(idx_arr[i]);
             if k < 16 { lut_arr[k] } else { 0 }
         });
         assert_eq!(neon.to_array_u8x16(looked), expected);
@@ -1058,7 +1057,7 @@ mod tests {
             let exp_or: [u8; 16] = core::array::from_fn(|i| a[i] | b[i]);
             let exp_xor: [u8; 16] = core::array::from_fn(|i| a[i] ^ b[i]);
             let exp_tbl: [u8; 16] = core::array::from_fn(|i| {
-                let k = b[i] as usize;
+                let k = usize::from(b[i]);
                 if k < 16 { a[k] } else { 0 }
             });
             let mut exp_movemask = 0u16;
@@ -1249,25 +1248,10 @@ mod tests {
     }
 
     #[test]
-    fn neon_works_with_bstd_context_bundle_and_bstd_ghost() {
+    fn neon_works_with_bstd_ghost() {
         let Some(neon) = Neon::detect() else {
             return;
         };
-
-        // Demonstrates capability threading through `bstd::context::HasContext<Neon>` (zero-TLS
-        // portable `using cpu: Neon` bridge) with `#![forbid(unsafe_code)]`.
-        fn dot_with_cx<C: crate::context::HasContext<Neon, S>, S>(
-            cx: &C,
-            a: &[f32; 4],
-            b: &[f32; 4],
-        ) -> f32 {
-            let cpu = *cx.get_context();
-            cpu.dot_f32x4(cpu.load_f32x4(a), cpu.load_f32x4(b))
-        }
-
-        let bundle = crate::context::CxBundle::new(neon);
-        let result = dot_with_cx(&bundle, &[1.0, 2.0, 3.0, 4.0], &[5.0, 6.0, 7.0, 8.0]);
-        assert_eq!(result, 70.0);
 
         // Verify `bstd::ghost` re-export works seamlessly alongside `bstd::cpu::Neon` in safe code.
         crate::ghost::GhostToken::new(|mut tok| {

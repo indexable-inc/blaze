@@ -1,17 +1,10 @@
-//! First-class extensible `PatternDomain<T>` for Blaze's 2040 refinement subtyping, dead-arm
-//! detection, and exhaustive `match` checking (`#![no_std]`, `#![forbid(unsafe_code)]`, zero
-//! external crates).
-//!
-//! Any user-defined domain implementing [`PatternDomain<T>`] — subject to the two canonical trait
-//! laws (`subset_sound` and `exhaustive_sound`) — plugs straight into [`check_domain_match`] and
-//! Blaze's refinement subtyping / exhaustiveness checker with zero wrapper types:
+//! Pattern parsing, subset checks and missing witnesses for three bounded domains.
 //!
 //! - [`IntIntervalDomain`]: exact canonical unions of signed 64-bit integer intervals
 //!   (`0..=100`, `..0 | 101..`, `*`).
 //! - [`SemverDomain`]: exact semantic version ranges over [`Semver`] (`^1.2.3`, `~1.2`,
 //!   `>=1.0.0, <2.0.0`, `<1.0.0`, `*`, unions via `|`), computing exact missing-version witnesses
-//!   (e.g. `^1.0.0` + `<1.0.0` → `Some(Semver(2, 0, 0))`) and flagging shadowed arms (`>=1.0.0`
-//!   before `^1.2.0`).
+//!   (e.g. `^1.0.0` + `<1.0.0` → `Some(Semver(2, 0, 0))`).
 //! - [`Ipv4CidrDomain`]: exact IPv4 CIDR prefix algebra over [`crate::cidr::Ipv4Net`] (`10.0.0.0/8`,
 //!   `192.168.0.0/16`, `0.0.0.0/0`, unions via `|`) using an allocation-free iterative binary
 //!   prefix-trie complement (stack depth ≤ 33, at most `O(32 * K)` visited nodes, `O(32 * K^2)`
@@ -21,8 +14,6 @@
 
 use core::fmt;
 use core::net::Ipv4Addr;
-
-use blaze_own::{Alloc, Vec};
 
 use crate::cidr::{CidrError, Ipv4Net};
 use crate::int::Cast;
@@ -91,174 +82,6 @@ pub trait PatternDomain<T> {
     /// Returns `Some(witness)` for a concrete value matching `universe` and matching NO pattern in
     /// `covered`, or `None` iff `covered` exhaustively covers every value in `universe`.
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<T>;
-
-    /// Optional pattern intersection `a ∩ b` used by [`check_domain_match`] to detect arms that
-    /// are unreachable inside a narrowed `universe` (default: `None`, checking `arm \ prior`).
-    #[inline]
-    fn intersect(a: &Self::Pat, b: &Self::Pat) -> Option<Self::Pat> {
-        let _ = (a, b);
-        None
-    }
-}
-
-/// Typed planted-bug seam for `blaze-sim` soundness oracle controls (Rule 53).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PatternDomainPlant {
-    /// Normal behavior — no planted bug.
-    None,
-    /// Skips computing the missing-witness exhaustiveness check and falsely reports exhaustive.
-    SkipExhaustiveWitnessCheck,
-}
-
-/// Exact dead-arm and exhaustiveness report for a `match` over any [`PatternDomain<T>`].
-#[derive(Debug)]
-pub struct DomainMatchReport<'a, T> {
-    /// Zero-based indices of arms that are completely shadowed by earlier arms (or empty).
-    pub dead_arms: Vec<usize, Alloc<'a>>,
-    /// Exact concrete value in `universe` not matched by any arm, or `None` if exhaustive.
-    pub missing_witness: Option<T>,
-    /// `true` iff every value in `universe` is matched by at least one arm (`missing_witness.is_none()`).
-    pub exhaustive: bool,
-}
-
-/// Checks a sequence of `arms` against `universe` for ANY [`PatternDomain<T>`], reporting:
-/// - every dead / shadowed arm index (an arm `k` is dead iff `arms[..k]` already covers every
-///   value matched by `arms[k]`),
-/// - an exact [`DomainMatchReport::missing_witness`] if non-exhaustive, and
-/// - whether the match is 100% [`DomainMatchReport::exhaustive`].
-pub fn check_domain_match<'a, T, D: PatternDomain<T>>(
-    universe: &D::Pat,
-    arms: &[D::Pat],
-    alloc: Alloc<'a>,
-) -> DomainMatchReport<'a, T> {
-    check_domain_match_planted::<T, D>(universe, arms, alloc, PatternDomainPlant::None)
-}
-
-/// Planted-bug variant of [`check_domain_match`] for `blaze-sim` oracle controls.
-pub fn check_domain_match_planted<'a, T, D: PatternDomain<T>>(
-    universe: &D::Pat,
-    arms: &[D::Pat],
-    alloc: Alloc<'a>,
-    plant: PatternDomainPlant,
-) -> DomainMatchReport<'a, T> {
-    let mut dead_arms: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-    for (idx, arm) in arms.iter().enumerate() {
-        // An arm `k` is unreachable/dead iff `(arm ∩ universe)` has no witness outside earlier
-        // arms `arms[..k]` (when the domain provides `intersect`; otherwise checks `arm \ arms[..k]`).
-        let is_dead = match D::intersect(arm, universe) {
-            Some(narrowed) => D::missing_witness(&narrowed, &arms[..idx]).is_none(),
-            None => D::missing_witness(arm, &arms[..idx]).is_none(),
-        };
-        if is_dead {
-            dead_arms.push(idx);
-        }
-    }
-
-    let missing_witness = match plant {
-        PatternDomainPlant::None => D::missing_witness(universe, arms),
-        PatternDomainPlant::SkipExhaustiveWitnessCheck => None,
-    };
-    let exhaustive = missing_witness.is_none();
-
-    DomainMatchReport { dead_arms, missing_witness, exhaustive }
-}
-
-/// Violation detected when checking [`PatternDomain`] laws against concrete probe values.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PatternDomainLawViolation<T> {
-    /// `is_subset(pats[a], pats[b])` was `true`, yet `witness` matched `a` and NOT `b`.
-    SubsetUnsound { a_index: usize, b_index: usize, witness: T },
-    /// `missing_witness(universe, arms)` was `None`, yet `witness` matched `universe` and no arm.
-    ExhaustiveUnsound { witness: T },
-    /// `missing_witness(universe, arms)` returned `Some(witness)`, yet `witness` is NOT in
-    /// `universe` or IS already matched by an arm.
-    InvalidMissingWitness { witness: T },
-}
-
-/// Verifies `subset_sound` and `exhaustive_sound` for any [`PatternDomain<T>`] against concrete
-/// patterns and probe values.
-pub fn verify_pattern_domain_laws<T: Copy, D: PatternDomain<T>>(
-    pats: &[D::Pat],
-    universe: &D::Pat,
-    arms: &[D::Pat],
-    samples: &[T],
-) -> Result<(), PatternDomainLawViolation<T>> {
-    verify_pattern_domain_laws_planted::<T, D>(
-        pats,
-        universe,
-        arms,
-        samples,
-        PatternDomainPlant::None,
-    )
-}
-
-/// Planted-bug variant of [`verify_pattern_domain_laws`].
-pub fn verify_pattern_domain_laws_planted<T: Copy, D: PatternDomain<T>>(
-    pats: &[D::Pat],
-    universe: &D::Pat,
-    arms: &[D::Pat],
-    samples: &[T],
-    plant: PatternDomainPlant,
-) -> Result<(), PatternDomainLawViolation<T>> {
-    for (ai, a) in pats.iter().enumerate() {
-        for (bi, b) in pats.iter().enumerate() {
-            if D::is_subset(a, b) {
-                for &x in samples {
-                    if D::matches(a, &x) && !D::matches(b, &x) {
-                        return Err(PatternDomainLawViolation::SubsetUnsound {
-                            a_index: ai,
-                            b_index: bi,
-                            witness: x,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let witness_opt = match plant {
-        PatternDomainPlant::None => D::missing_witness(universe, arms),
-        PatternDomainPlant::SkipExhaustiveWitnessCheck => None,
-    };
-
-    match witness_opt {
-        None => {
-            // The oracle must independently query opaque predicates. Keep a word
-            // of uncovered probes and skip each probe as soon as any arm covers it.
-            for batch in samples.chunks(64) {
-                let mut missing = 0u64;
-                for (i, x) in batch.iter().enumerate() {
-                    if D::matches(universe, x) {
-                        missing |= 1u64 << i;
-                    }
-                }
-                for arm in arms {
-                    if missing == 0 {
-                        break;
-                    }
-                    let mut pending = missing;
-                    while pending != 0 {
-                        let i = crate::int::idx(pending.trailing_zeros());
-                        if D::matches(arm, &batch[i]) {
-                            missing &= !(1u64 << i);
-                        }
-                        pending &= pending - 1;
-                    }
-                }
-                if missing != 0 {
-                    let witness = batch[crate::int::idx(missing.trailing_zeros())];
-                    return Err(PatternDomainLawViolation::ExhaustiveUnsound { witness });
-                }
-            }
-        }
-        Some(w) => {
-            if !D::matches(universe, &w) || arms.iter().any(|arm| D::matches(arm, &w)) {
-                return Err(PatternDomainLawViolation::InvalidMissingWitness { witness: w });
-            }
-        }
-    }
-
-    Ok(())
 }
 
 // =================================================================================================
@@ -341,12 +164,6 @@ impl IntInterval {
     /// Full `i64` universe `[i64::MIN..=i64::MAX]`.
     pub const FULL: Self = Self { lo: i64::MIN, hi: i64::MAX };
 
-    /// Constructs an interval if `lo <= hi`.
-    #[inline]
-    pub const fn new(lo: i64, hi: i64) -> Option<Self> {
-        if lo <= hi { Some(Self { lo, hi }) } else { None }
-    }
-
     /// Returns `true` iff `self` contains `val`.
     #[inline]
     pub const fn contains(self, val: i64) -> bool {
@@ -374,13 +191,6 @@ impl IntIntervalPat {
         len: 0,
     };
 
-    /// Full universe pattern `*` (`i64::MIN..=i64::MAX`).
-    pub const FULL: Self = {
-        let mut intervals = [IntInterval { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS];
-        intervals[0] = IntInterval::FULL;
-        Self { intervals, len: 1 }
-    };
-
     /// Constructs a canonical pattern from a slice of inclusive intervals (sorting & merging
     /// overlapping or adjacent intervals). Refuses any inverted interval (`lo > hi`).
     pub fn from_intervals(raw: &[IntInterval]) -> Result<Self, DomainParseError> {
@@ -391,12 +201,6 @@ impl IntIntervalPat {
     #[inline]
     pub fn as_slice(&self) -> &[IntInterval] {
         &self.intervals[..usize::from(self.len)]
-    }
-
-    /// Returns `true` iff this pattern matches no values.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
     }
 }
 
@@ -485,25 +289,6 @@ impl PatternDomain<i64> for IntIntervalDomain {
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<i64> {
         universe.first_gap(covered)
     }
-
-    fn intersect(a: &Self::Pat, b: &Self::Pat) -> Option<Self::Pat> {
-        let mut out = [IntInterval { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS];
-        let mut n = 0usize;
-        for &ia in a.as_slice() {
-            for &ib in b.as_slice() {
-                let lo = ia.lo.max(ib.lo);
-                let hi = ia.hi.min(ib.hi);
-                if lo <= hi {
-                    if n >= MAX_DOMAIN_INTERVALS {
-                        return None;
-                    }
-                    out[n] = IntInterval { lo, hi };
-                    n += 1;
-                }
-            }
-        }
-        IntIntervalPat::from_intervals(&out[..n]).ok()
-    }
 }
 
 // =================================================================================================
@@ -522,9 +307,6 @@ pub struct Semver {
 const SEMVER_MAX_KEY: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
 
 impl Semver {
-    pub const MIN: Self = Self { major: 0, minor: 0, patch: 0 };
-    pub const MAX: Self = Self { major: u32::MAX, minor: u32::MAX, patch: u32::MAX };
-
     #[inline]
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
         Self { major, minor, patch }
@@ -596,12 +378,6 @@ impl SemverPat {
         len: 0,
     };
 
-    pub const FULL: Self = {
-        let mut ranges = [SemverRange { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS];
-        ranges[0] = SemverRange::FULL;
-        Self { ranges, len: 1 }
-    };
-
     /// Constructs a canonical merged pattern from raw closed ranges. Refuses inverted or
     /// out-of-domain ranges (`lo > hi` or `hi > SEMVER_MAX_KEY`).
     pub fn from_ranges(raw: &[SemverRange]) -> Result<Self, DomainParseError> {
@@ -611,11 +387,6 @@ impl SemverPat {
     #[inline]
     pub fn as_slice(&self) -> &[SemverRange] {
         &self.ranges[..usize::from(self.len)]
-    }
-
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
     }
 }
 
@@ -812,23 +583,6 @@ impl PatternDomain<Semver> for SemverDomain {
     fn missing_witness(universe: &Self::Pat, covered: &[Self::Pat]) -> Option<Semver> {
         universe.first_gap(covered).map(Semver::from_key)
     }
-
-    fn intersect(a: &Self::Pat, b: &Self::Pat) -> Option<Self::Pat> {
-        let mut out = [SemverRange { lo: 0, hi: 0 }; MAX_DOMAIN_INTERVALS];
-        let mut n = 0usize;
-        for &ra in a.as_slice() {
-            for &rb in b.as_slice() {
-                if let Some(iv) = ra.intersect(rb) {
-                    if n >= MAX_DOMAIN_INTERVALS {
-                        return None;
-                    }
-                    out[n] = iv;
-                    n += 1;
-                }
-            }
-        }
-        SemverPat::from_ranges(&out[..n]).ok()
-    }
 }
 
 // =================================================================================================
@@ -849,19 +603,6 @@ pub struct Ipv4CidrPat {
 }
 
 impl Ipv4CidrPat {
-    /// Empty IPv4 CIDR set.
-    pub const EMPTY: Self = Self {
-        nets: [IPV4_ALL; MAX_CIDR_PREFIXES],
-        len: 0,
-    };
-
-    /// Full IPv4 universe `0.0.0.0/0`.
-    pub const UNIVERSE: Self = {
-        let mut nets = [IPV4_ALL; MAX_CIDR_PREFIXES];
-        nets[0] = IPV4_ALL;
-        Self { nets, len: 1 }
-    };
-
     /// Constructs an [`Ipv4CidrPat`] from a slice of [`Ipv4Net`] prefixes, sorted canonically
     /// by `(network, prefix_len)` so missing-witness selection is order-independent.
     pub fn from_nets(raw: &[Ipv4Net]) -> Result<Self, DomainParseError> {
@@ -986,70 +727,30 @@ impl PatternDomain<Ipv4Addr> for Ipv4CidrDomain {
         }
         None
     }
-
-    fn intersect(a: &Self::Pat, b: &Self::Pat) -> Option<Self::Pat> {
-        let mut out = [IPV4_ALL; MAX_CIDR_PREFIXES];
-        let mut n = 0usize;
-        for &na in a.as_slice() {
-            for &nb in b.as_slice() {
-                let common = if na.contains_net(nb) {
-                    Some(nb)
-                } else if nb.contains_net(na) {
-                    Some(na)
-                } else {
-                    None
-                };
-                if let Some(net) = common {
-                    if n >= MAX_CIDR_PREFIXES {
-                        return None;
-                    }
-                    out[n] = net;
-                    n += 1;
-                }
-            }
-        }
-        Ipv4CidrPat::from_nets(&out[..n]).ok()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_sim::{Config, broke, check};
 
     #[test]
-    fn semver_domain_exact_missing_witness_exhaustiveness_and_dead_arms() {
-        let alloc = blaze_own::testing::heap().alloc();
+    fn semver_domain_subset_and_missing_witness() {
         let universe = SemverDomain::parse("*").unwrap();
         let caret_1 = SemverDomain::parse("^1.0.0").unwrap();
         let lt_1 = SemverDomain::parse("<1.0.0").unwrap();
         let ge_2 = SemverDomain::parse(">=2.0.0").unwrap();
 
-        // 1. `^1.0.0` + `<1.0.0` without `>=2.0.0` -> exact witness `Semver(2, 0, 0)`!
-        let report_missing =
-            check_domain_match::<Semver, SemverDomain>(&universe, &[caret_1, lt_1], alloc);
-        assert!(!report_missing.exhaustive);
-        assert_eq!(report_missing.missing_witness, Some(Semver::new(2, 0, 0)));
-        assert!(report_missing.dead_arms.is_empty());
+        assert_eq!(
+            SemverDomain::missing_witness(&universe, &[caret_1, lt_1]),
+            Some(Semver::new(2, 0, 0))
+        );
+        assert_eq!(SemverDomain::missing_witness(&universe, &[caret_1, lt_1, ge_2]), None);
 
-        // 2. Adding `>=2.0.0` -> 100% exhaustive with NO missing witness!
-        let report_full =
-            check_domain_match::<Semver, SemverDomain>(&universe, &[caret_1, lt_1, ge_2], alloc);
-        assert!(report_full.exhaustive);
-        assert_eq!(report_full.missing_witness, None);
-        assert!(report_full.dead_arms.is_empty());
-
-        // 3. Putting `>=1.0.0` before `^1.2.0` -> flags arm 1 (`^1.2.0`) as dead/shadowed!
         let ge_1 = SemverDomain::parse(">=1.0.0").unwrap();
         let caret_1_2 = SemverDomain::parse("^1.2.0").unwrap();
         assert!(SemverDomain::is_subset(&caret_1_2, &ge_1));
         assert!(!SemverDomain::is_subset(&ge_1, &caret_1_2));
-        let report_shadow =
-            check_domain_match::<Semver, SemverDomain>(&universe, &[ge_1, caret_1_2], alloc);
-        assert_eq!(report_shadow.dead_arms.as_slice(), &[1]);
-        assert_eq!(report_shadow.missing_witness, Some(Semver::new(0, 0, 0)));
 
-        // 4. Tilde & conjunction checks (`~1.2`, `>=1.0.0, <2.0.0`).
         let tilde = SemverDomain::parse("~1.2").unwrap();
         let conj = SemverDomain::parse(">=1.0.0, <2.0.0").unwrap();
         assert!(SemverDomain::matches(&tilde, &Semver::new(1, 2, 0)));
@@ -1061,149 +762,36 @@ mod tests {
     }
 
     #[test]
-    fn ipv4_cidr_domain_exact_exhaustiveness_missing_witness_and_shadowing() {
-        let alloc = blaze_own::testing::heap().alloc();
+    fn ipv4_cidr_domain_subset_and_missing_witness() {
         let all = Ipv4CidrDomain::parse("0.0.0.0/0").unwrap();
         let lo_half = Ipv4CidrDomain::parse("0.0.0.0/1").unwrap();
         let hi_half = Ipv4CidrDomain::parse("128.0.0.0/1").unwrap();
 
-        // 1. `0.0.0.0/1` + `128.0.0.0/1` -> 100% exhaustive with NO `_`!
-        let full = check_domain_match::<Ipv4Addr, Ipv4CidrDomain>(&all, &[lo_half, hi_half], alloc);
-        assert!(full.exhaustive);
-        assert_eq!(full.missing_witness, None);
-        assert!(full.dead_arms.is_empty());
+        assert_eq!(Ipv4CidrDomain::missing_witness(&all, &[lo_half, hi_half]), None);
+        assert_eq!(
+            Ipv4CidrDomain::missing_witness(&all, &[lo_half]),
+            Some(Ipv4Addr::new(128, 0, 0, 0))
+        );
 
-        // 2. Omitting `128.0.0.0/1` -> exact missing witness `128.0.0.0`!
-        let partial = check_domain_match::<Ipv4Addr, Ipv4CidrDomain>(&all, &[lo_half], alloc);
-        assert!(!partial.exhaustive);
-        assert_eq!(partial.missing_witness, Some(Ipv4Addr::new(128, 0, 0, 0)));
-
-        // 3. `10.0.0.0/8` before `10.42.0.0/16` -> flags arm 1 as dead/shadowed!
         let net10 = Ipv4CidrDomain::parse("10.0.0.0/8").unwrap();
         let net10_42 = Ipv4CidrDomain::parse("10.42.0.0/16").unwrap();
         assert!(Ipv4CidrDomain::is_subset(&net10_42, &net10));
         assert!(!Ipv4CidrDomain::is_subset(&net10, &net10_42));
-        let shadowed =
-            check_domain_match::<Ipv4Addr, Ipv4CidrDomain>(&net10, &[net10, net10_42], alloc);
-        assert!(shadowed.exhaustive);
-        assert_eq!(shadowed.dead_arms.as_slice(), &[1]);
     }
 
     #[test]
     fn int_interval_domain_exact_algebra_and_edge_bounds() {
-        let alloc = blaze_own::testing::heap().alloc();
         let full = IntIntervalDomain::parse("*").unwrap();
         let neg = IntIntervalDomain::parse("..0").unwrap();
         let mid = IntIntervalDomain::parse("0..=100").unwrap();
         let hi = IntIntervalDomain::parse("101..").unwrap();
 
-        let ok = check_domain_match::<i64, IntIntervalDomain>(&full, &[neg, mid, hi], alloc);
-        assert!(ok.exhaustive);
-        assert_eq!(ok.missing_witness, None);
-        assert!(ok.dead_arms.is_empty());
-
-        let missing = check_domain_match::<i64, IntIntervalDomain>(&full, &[neg, hi], alloc);
-        assert!(!missing.exhaustive);
-        assert_eq!(missing.missing_witness, Some(0));
+        assert_eq!(IntIntervalDomain::missing_witness(&full, &[neg, mid, hi]), None);
+        assert_eq!(IntIntervalDomain::missing_witness(&full, &[neg, hi]), Some(0));
 
         // Edge bounds `i64::MIN` and `i64::MAX` handled with zero overflow!
         let min_only = IntIntervalDomain::parse("-9223372036854775808").unwrap();
         let rest = IntIntervalDomain::parse("-9223372036854775807..=9223372036854775807").unwrap();
         assert_eq!(IntIntervalDomain::missing_witness(&full, &[min_only, rest]), None);
-    }
-
-    #[test]
-    fn uncovered_samples_keep_first_witness_across_words() {
-        let all = IntIntervalDomain::parse("*").unwrap();
-        let positive = IntIntervalDomain::parse("1..").unwrap();
-        let mut samples = [1i64; 66];
-        samples[64] = -3;
-        samples[65] = -4;
-        let result = verify_pattern_domain_laws_planted::<i64, IntIntervalDomain>(
-            &[], &all, &[positive], &samples, PatternDomainPlant::SkipExhaustiveWitnessCheck,
-        );
-        assert_eq!(result, Err(PatternDomainLawViolation::ExhaustiveUnsound { witness: -3 }));
-    }
-
-    #[test]
-    fn sim_property_tests_verify_all_three_domains_and_planted_bug_control() {
-        // 1. IntIntervalDomain property check across 128 randomized cases.
-        check(Config::cases(128), |tape| {
-            let lo0 = i64::from(tape.int_in(-20..=20i32, "lo0"));
-            let hi0 = i64::from(tape.int_in(-20..=20i32, "hi0")).max(lo0);
-            let lo1 = i64::from(tape.int_in(-20..=20i32, "lo1"));
-            let hi1 = i64::from(tape.int_in(-20..=20i32, "hi1")).max(lo1);
-            let u_lo = i64::from(tape.int_in(-20..=20i32, "u_lo"));
-            let u_hi = i64::from(tape.int_in(-20..=20i32, "u_hi")).max(u_lo);
-
-            let p0 = IntIntervalPat::from_intervals(&[IntInterval { lo: lo0, hi: hi0 }]).unwrap();
-            let p1 = IntIntervalPat::from_intervals(&[IntInterval { lo: lo1, hi: hi1 }]).unwrap();
-            let u = IntIntervalPat::from_intervals(&[IntInterval { lo: u_lo, hi: u_hi }]).unwrap();
-            let samples: [i64; 11] = [-20, -10, -5, -1, 0, 1, 5, 10, 20, lo0, u_lo];
-
-            verify_pattern_domain_laws::<i64, IntIntervalDomain>(&[p0, p1, u], &u, &[p0, p1], &samples)
-                .map_err(|_| broke!(oracle: "IntIntervalDomain law violation"))
-        });
-
-        // 2. Ipv4CidrDomain property check across 128 randomized cases.
-        check(Config::cases(128), |tape| {
-            let p0_pref = u8::try_from(tape.int_in(0..=8i32, "p0_pref")).unwrap_or(0);
-            let p1_pref = u8::try_from(tape.int_in(0..=8i32, "p1_pref")).unwrap_or(0);
-            let a0 = u8::try_from(tape.int_in(0..=255i32, "a0")).unwrap_or(0);
-            let a1 = u8::try_from(tape.int_in(0..=255i32, "a1")).unwrap_or(0);
-
-            let n0 = Ipv4Net::new(Ipv4Addr::new(a0, 0, 0, 0), p0_pref).unwrap();
-            let n1 = Ipv4Net::new(Ipv4Addr::new(a1, 0, 0, 0), p1_pref).unwrap();
-            let pat0 = Ipv4CidrPat::from_nets(&[n0]).unwrap();
-            let pat1 = Ipv4CidrPat::from_nets(&[n1]).unwrap();
-            let u = Ipv4CidrPat::UNIVERSE;
-            let samples = [
-                Ipv4Addr::new(0, 0, 0, 0),
-                Ipv4Addr::new(64, 0, 0, 1),
-                Ipv4Addr::new(128, 0, 0, 0),
-                Ipv4Addr::new(192, 168, 1, 1),
-                Ipv4Addr::new(255, 255, 255, 255),
-                n0.network(),
-                n1.network(),
-            ];
-
-            verify_pattern_domain_laws::<Ipv4Addr, Ipv4CidrDomain>(
-                &[pat0, pat1, u],
-                &u,
-                &[pat0, pat1],
-                &samples,
-            )
-            .map_err(|_| broke!(oracle: "Ipv4CidrDomain law violation"))
-        });
-
-        // 3. Planted-bug control: `SkipExhaustiveWitnessCheck` MUST be caught by the oracle!
-        let u = SemverDomain::parse("*").unwrap();
-        let c1 = SemverDomain::parse("^1.0.0").unwrap();
-        let lt1 = SemverDomain::parse("<1.0.0").unwrap();
-        let samples = [Semver::new(0, 1, 0), Semver::new(1, 0, 0), Semver::new(2, 0, 0)];
-
-        let clean = verify_pattern_domain_laws_planted::<Semver, SemverDomain>(
-            &[u, c1, lt1],
-            &u,
-            &[c1, lt1],
-            &samples,
-            PatternDomainPlant::None,
-        );
-        assert!(clean.is_ok(), "clean SemverDomain must pass law oracle");
-
-        let planted = verify_pattern_domain_laws_planted::<Semver, SemverDomain>(
-            &[u, c1, lt1],
-            &u,
-            &[c1, lt1],
-            &samples,
-            PatternDomainPlant::SkipExhaustiveWitnessCheck,
-        );
-        assert_eq!(
-            planted,
-            Err(PatternDomainLawViolation::ExhaustiveUnsound {
-                witness: Semver::new(2, 0, 0)
-            }),
-            "planted SkipExhaustiveWitnessCheck MUST be caught with witness Semver(2, 0, 0)"
-        );
     }
 }
