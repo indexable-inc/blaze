@@ -80,6 +80,7 @@ use std::{
     path::Path,
 };
 
+use blaze_own::Int;
 use blaze_script::{
     TempDir, fail,
     input::{self, Fields, Input, InputError},
@@ -528,7 +529,7 @@ fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> 
     let found = affected_with_whole(packages, &code, args.dependents, "")?;
     let count = found.order.len();
     let total = packages.len();
-    let threshold = u128::try_from(args.threshold_pct).map_err(|_| "negative threshold_pct")?;
+    let threshold = u128::try_from(args.threshold_pct).map_err(|e| format!("negative threshold_pct {}: {e}", args.threshold_pct))?;
     let (mode, reason) = if !args.force_full.is_empty() {
         ("full", args.force_full.clone())
     } else if let Some(reason) = trigger {
@@ -537,7 +538,7 @@ fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> 
         ("none", format!("0/{total} workspace crates affected"))
     } else if total <= 1 || count >= total {
         ("full", format!("{count}/{total} workspace crates affected (all members)"))
-    } else if (count as u128) * 100 > (total as u128) * threshold {
+    } else if count.widen_to::<u128>() * 100 > total.widen_to::<u128>() * threshold {
         ("full", format!("{count}/{total} workspace crates affected (>{}% threshold)", args.threshold_pct))
     } else {
         ("scoped", format!("{count}/{total} workspace crates affected (<={}% threshold)", args.threshold_pct))

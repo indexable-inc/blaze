@@ -1,4 +1,5 @@
 use super::*;
+use blaze_int::Int;
 use blaze_own::{Box, testing::TestHeap};
 use blaze_sim::{Config, Tape};
 use core::hint::black_box;
@@ -320,7 +321,6 @@ fn time_runs(mut boxed: impl FnMut(), mut factored: impl FnMut()) -> (f64, f64) 
 }
 
 #[test]
-#[expect(blaze::as_cast, reason = "report byte counts to floating-point precision")]
 fn factored_tree_bench_vs_boxed() {
     let Some(path) = std::env::var_os("SOCAL_BENCH_OUT") else { return };
     let started = Instant::now();
@@ -365,7 +365,8 @@ fn factored_tree_bench_vs_boxed() {
         black_box(black_box(&tree).iter_tags().map(u64::from).sum::<u64>());
     });
 
-    let ratio = boxed_bytes as f64 / factored_bytes as f64;
+    let ratio = crate::rounded_f64(boxed_bytes.widen_to::<u64>())
+        / crate::rounded_f64(factored_bytes.widen_to::<u64>());
     let reduction = 100.0 * (1.0 - 1.0 / ratio);
     let branch_count = tree.skips.len();
     let skip_bytes = branch_count * size_of::<Skip<u16, 2>>()

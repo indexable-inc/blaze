@@ -78,6 +78,7 @@ enum GateError {
     Unread { path: PathBuf, why: String },
     /// A row that is not `name | seconds | base | command`.
     Row { line: usize, what: &'static str },
+    Seconds { line: usize, value: String, cause: std::num::ParseIntError },
     /// Two rows of one name.
     TwoRows { line: usize, name: String },
     /// The list has no row.
@@ -98,6 +99,7 @@ impl fmt::Display for GateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GateError::Unread { path, why } => write!(f, "{}: {why}", path.display()),
+            GateError::Seconds { line, value, cause } => write!(f, "{LIST}:{line}: invalid seconds {value:?}: {cause}"),
             GateError::Row { line, what } => write!(f, "{LIST}:{line}: {what} (a row is `name | seconds | base | command`)"),
             GateError::TwoRows { line, name } => write!(f, "{LIST}:{line}: a second row named {name:?}"),
             GateError::Empty => write!(f, "{LIST} has no row"),
@@ -143,7 +145,7 @@ fn parse_list(text: &str) -> Result<Vec<Row>, GateError> {
         if name.is_empty() || command.is_empty() {
             return Err(GateError::Row { line, what: "an empty name or command" });
         }
-        let seconds: u64 = seconds.trim().parse().map_err(|_| GateError::Row { line, what: "seconds that are no whole number" })?;
+        let seconds: u64 = seconds.trim().parse().map_err(|cause| GateError::Seconds { line, value: seconds.to_owned(), cause })?;
         if seconds == 0 || seconds > MOST_SECONDS {
             return Err(GateError::Row { line, what: "seconds not within 1 to 3600" });
         }

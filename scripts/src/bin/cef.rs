@@ -38,6 +38,7 @@ use std::{
     time::Duration,
 };
 
+use blaze_own::Int;
 use blaze_script::{
     TempDir, expect, fail,
     input::{self, Fields, Input, InputError},
@@ -158,8 +159,8 @@ impl Sha1 {
 
     fn compress(state: &mut [u32; 5], block: &[u8; 64]) -> Result<(), &'static str> {
         let mut w = [0u32; 80];
-        for (slot, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *slot = u32::from_be_bytes(bytes.try_into().map_err(|_| "invalid SHA-1 word length")?);
+        for (slot, &bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(bytes);
         }
         for i in 16..w.len() {
             let word = |index: usize| w.get(index).copied().ok_or("invalid SHA-1 schedule offset");
@@ -193,7 +194,7 @@ impl Sha1 {
     }
 
     fn update(&mut self, mut data: &[u8]) -> Result<(), &'static str> {
-        let bytes = u64::try_from(data.len()).map_err(|_| "SHA-1 input length exceeds u64")?;
+        let bytes = data.len().widen_to::<u64>();
         self.bit_len = bytes.checked_mul(8)
             .and_then(|bits| self.bit_len.checked_add(bits))
             .ok_or("SHA-1 input exceeds the 64-bit bit count")?;
@@ -209,12 +210,10 @@ impl Sha1 {
             Self::compress(&mut self.state, &self.pending)?;
             data = rest;
         }
-        let mut blocks = data.chunks_exact(64);
-        for bytes in &mut blocks {
-            let block = bytes.try_into().map_err(|_| "invalid SHA-1 block length")?;
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
             Self::compress(&mut self.state, block)?;
         }
-        let rest = blocks.remainder();
         self.pending.get_mut(..rest.len()).ok_or("invalid SHA-1 remainder")?.copy_from_slice(rest);
         self.pending_len = rest.len();
         Ok(())

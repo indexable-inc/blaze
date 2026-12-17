@@ -1,6 +1,6 @@
 //! `.blaze/profile.txt` parser, `tools/orc/kpis.tab` ledger writer, and `blaze-tab` formatters.
 //!
-//! Zero `unsafe`, zero panics. Parsing and formatting are pure transforms; only
+//! Zero `unsafe`, zero panics. Only
 //! [`record_kpis_to_file`] performs atomic file I/O.
 
 use std::{
@@ -12,9 +12,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use blaze_own::Int;
 use blaze_script::json::{self, Value};
 
-use super::stats::{AbReport, AmdahlReport, ScalingReport, SelftestCase, finite_or};
+use super::check_format;
+use super::stats::{AbReport, AmdahlReport, ScalingReport, SelftestCase, finite_or, u64_to_f64};
 
 pub(super) const DEFAULT_KPIS_REL: &str = "tools/orc/kpis.tab";
 
@@ -86,7 +88,7 @@ pub(super) fn parse_profile_summary(
     logical_cores: u32,
 ) -> ProfileSummary {
     let mut phases: BTreeMap<String, f64> = BTreeMap::new();
-    let mut rss_mb = (measured_rss_bytes as f64) / (1024.0 * 1024.0);
+    let mut rss_mb = u64_to_f64(measured_rss_bytes) / (1024.0 * 1024.0);
     let mut bodies_max_single_ms = 0.0_f64;
     let mut bodies_lpt_tail_ratio = 0.0_f64;
     let mut fsyncs = 0_u64;
@@ -115,7 +117,7 @@ pub(super) fn parse_profile_summary(
                 let Ok(ns) = ns.trim().parse::<u64>() else { continue };
                 let name = name.trim().replace(' ', "_");
                 if ns > 0 && !name.is_empty() {
-                    let ms = (ns as f64) / 1_000_000.0;
+                    let ms = u64_to_f64(ns) / 1_000_000.0;
                     let slot = phases.entry(name).or_insert(0.0);
                     *slot = slot.max(ms);
                 }
@@ -414,11 +416,11 @@ pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> Result<Str
         if ![r.cold_ms, r.warm_ms, r.inc_ms, r.rss_mb, r.parallelism, r.brier_score]
             .iter().all(|x| x.is_finite())
             || [r.binary_bytes, r.fsyncs, r.inlines, r.ts_epoch_s]
-                .iter().any(|&x| x > i64::MAX as u64)
+                .iter().any(|&x| i64::try_from(x).is_err())
         {
             return Err(format!("invalid KPI measurement for {}", r.crate_name));
         }
-        drop(write!(
+        write!(
             formatted,
             "\n  [{} {} {:.2} {:.2} {:.2} {:.2} {} {} {} {:.2} {:.4} {} {} {} {} {}]",
             tab_atom(&r.revision_id),
@@ -437,7 +439,8 @@ pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> Result<Str
             tab_atom(&r.warm_vs_cold),
             tab_atom(&r.thermal),
             r.ts_epoch_s,
-        ));
+        )
+        .map_err(|err| format!("format KPI row for {}: {err}", r.crate_name))?;
     }
 
     let space = |ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r');
@@ -473,7 +476,8 @@ pub(super) fn record_kpis_to_file(path: &Path, rows: &[KpiRow]) -> Result<(), St
         .map_err(|err| format!("lock {}: {err}", parent.display()))?;
     let existing = match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if !meta.is_file() || meta.len() > MAX_KPI_BYTES as u64 {
+            let max_bytes = MAX_KPI_BYTES.widen_to::<u64>();
+            if !meta.is_file() || meta.len() > max_bytes {
                 return Err(format!("{}: expected a regular KPI file of at most {MAX_KPI_BYTES} bytes", path.display()));
             }
             #[cfg(unix)]
@@ -494,9 +498,9 @@ pub(super) fn record_kpis_to_file(path: &Path, rows: &[KpiRow]) -> Result<(), St
                 }
             }
             let mut text = String::new();
-            file.take(MAX_KPI_BYTES as u64 + 1).read_to_string(&mut text)
+            file.take(max_bytes + 1).read_to_string(&mut text)
                 .map_err(|err| format!("read {}: {err}", path.display()))?;
-            if text.len() > MAX_KPI_BYTES || text.len() as u64 != meta.len() {
+            if text.len() > MAX_KPI_BYTES || text.len().widen_to::<u64>() != meta.len() {
                 return Err(format!("{}: KPI file size changed while reading", path.display()));
             }
             if text.trim().is_empty() {
@@ -547,7 +551,7 @@ pub(super) fn tab_quoted(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            c if c < ' ' => drop(write!(out, "\\u{:04x}", u32::from(c))),
+            c if c < ' ' => check_format(write!(out, "\\u{:04x}", u32::from(c))),
             _ => out.push(ch),
         }
     }
@@ -566,7 +570,7 @@ pub(super) fn format_ladder_tab(total_wall_ms: f64, rungs: &[RungResult]) -> Str
     );
     for r in rungs {
         let p = &r.profile;
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {} {} {:.1} {:.2} {:.1} {:.1} {:.2} {} {} {}]",
             tab_atom(&r.rung),
@@ -607,11 +611,13 @@ pub(super) fn format_scaling_tab(
         tab_quoted(alert),
     );
     if let Some(warn) = &report.residual_warning {
-        drop(writeln!(out, "warning: {}", tab_quoted(warn)));
+        out.push_str("warning: ");
+        out.push_str(&tab_quoted(warn));
+        out.push('\n');
     }
     out.push_str("samples: [[n wall_ms avg_cores rss_mb max_single_ms lpt_tail top_phase];");
     for (n, prof) in measurements {
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {:.1} {:.2} {:.1} {:.1} {:.2} {}]",
             n,
@@ -626,7 +632,7 @@ pub(super) fn format_scaling_tab(
     out.push_str("]\n");
     out.push_str("models: [[class k r2 aicc bic extrap_100k_ms];");
     for m in &report.candidates {
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {} {:.4} {:.2} {:.2} {:.1}]",
             tab_quoted(m.class.label()),
@@ -671,7 +677,7 @@ pub(super) fn format_amdahl_tab(
         .max(1e-6);
     for (workers, prof) in measurements {
         let speedup = t1_obs / prof.wall_ms.max(1e-6);
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {:.1} {:.2} {:.2} {:.1} {}]",
             workers,
@@ -711,7 +717,7 @@ pub(super) fn format_ab_tab(
         ("baseline", baseline_label, &report.baseline),
         ("candidate", candidate_label, &report.candidate),
     ] {
-        drop(write!(
+        check_format(write!(
             out,
             "\n  [{} {} {} {:.1} {:.1} {:.1} {:.1} {:.1} {:.1} {}]",
             arm,
@@ -739,7 +745,7 @@ pub(super) fn format_selftest_tab(cases: &[SelftestCase]) -> String {
         passed == cases.len(),
     );
     for c in cases {
-        drop(write!(out, "\n  [{} {} {}]", tab_atom(c.name), c.passed, tab_quoted(&c.detail)));
+        check_format(write!(out, "\n  [{} {} {}]", tab_atom(c.name), c.passed, tab_quoted(&c.detail)));
     }
     out.push_str("]\n");
     out

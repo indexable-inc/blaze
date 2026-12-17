@@ -47,6 +47,7 @@ pub fn diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
     });
     chunks.unwrap_or_else(|| {
         use std::io::Write;
+        // A closed stderr must not prevent the caller from receiving both inputs intact.
         let _ = writeln!(std::io::stderr().lock(), "invalid diff range, showing full replacement");
         vec![Chunk::Delete(a), Chunk::Insert(b)]
     })

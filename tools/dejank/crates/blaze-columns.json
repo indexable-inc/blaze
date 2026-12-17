@@ -136,6 +136,7 @@
     "H214 (#4071) audited worst-case complexity, overflow/edge cases, and Stage-0 compatibility.",
     "H241 found no workspace signature mismatch in static review. The blaze-kit probing changes preserve the Dict API used by all three dictionary encoders.",
     "H278 source review, 16 files. Allocator, dictionary, LEB128 and deflate interfaces match. No Stage-0 changes needed.",
-    "H317 source-only sign-off across all six rules. Fixed-array and validated ranges retain their bounds proofs. Infallible batch access, tree construction and text insertion retain their index, size and allocation preconditions."
+    "H317 source-only sign-off across all six rules. Fixed-array and validated ranges retain their bounds proofs. Infallible batch access, tree construction and text insertion retain their index, size and allocation preconditions.",
+    "H368 source review. Text and offset growth now distinguish capacity overflow from allocator refusal within the existing ColumnError type."
   ]
 }

@@ -157,8 +157,8 @@ impl<H, S> SlicePtr<H, S> {
     }
 
     #[inline]
-    pub(crate) fn as_ptr(self) -> *const u8 {
-        self.at.as_ptr()
+    pub(crate) fn addr(self) -> usize {
+        self.at.as_ptr().addr()
     }
 }
 
@@ -229,6 +229,8 @@ impl<H: Eq + Sync + 'static, S: Eq + Copy + Sync + 'static> Slices<H, S> {
 
 /// A fat pointer to the `Pointee<H, S>` at `at`, of `len` items.
 fn fat<H, S>(at: NonNull<u8>, len: usize) -> *mut Pointee<H, S> {
+    // Both wide pointers carry the same [S] length. Stage-0's ptr::from_raw_parts
+    // currently drops metadata for non-trait objects, and .cast() requires Sized.
     ptr::slice_from_raw_parts_mut(at.as_ptr().cast::<S>(), len) as *mut Pointee<H, S>
 }
 
@@ -305,7 +307,7 @@ impl Record {
         // SAFETY: `Records::intern` allocates `len` bytes right after the header, in the same
         // allocation, and writes them before publishing it (the invariant); the arena never
         // writes, moves or frees them. A header of another allocation would read its neighbour.
-        unsafe { core::slice::from_raw_parts(after, self.head().len as usize) }
+        unsafe { core::slice::from_raw_parts(after, crate::space::index(self.head().len)) }
     }
 
     /// The record at `at`.
@@ -385,14 +387,15 @@ impl Records {
         unsafe { after.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         if id >= self.first {
             // Release: a reader that loads the slot sees the header and bytes written above.
-            self.column.ensure((id - self.first) as usize).store(at.as_ptr(), Ordering::Release);
+            let slot = self.column.ensure(crate::space::index(id - self.first));
+            slot.store(at.as_ptr(), Ordering::Release);
         }
     }
 
     /// The record of `id`, an ID made by this process; `None` when it never was.
     #[inline]
     pub(crate) fn get(&self, id: u32) -> Option<Record> {
-        let index = id.checked_sub(self.first)? as usize;
+        let index = crate::space::index(id.checked_sub(self.first)?);
         let at = NonNull::new(self.column.get(index)?.load(Ordering::Acquire))?;
         // SAFETY: only `write` sets a slot, to a header it wrote with its bytes before the store
         // published it, never moved or freed.

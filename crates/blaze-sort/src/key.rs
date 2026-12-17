@@ -32,6 +32,8 @@
 use core::cmp::Ordering;
 use core::num::NonZero;
 
+use blaze_own::Int;
+
 use crate::plant::{self, Plant};
 
 /// A type whose values have a fixed-width unsigned image that is one-to-one and preserves the
@@ -91,13 +93,23 @@ macro_rules! unsigned {
             const BYTES: usize = size_of::<$t>();
             #[inline(always)]
             fn image(&self) -> u128 {
-                *self as u128
+                u128::from(*self)
             }
         }
     )*};
 }
 
-unsigned!(u8, u16, u32, u64, u128, usize);
+unsigned!(u8, u16, u32, u64, u128);
+
+// SAFETY: zero-extension preserves the entire unsigned value and its order.
+unsafe impl RadixKey for usize {
+    const BYTES: usize = size_of::<usize>();
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.widen_to::<u128>()
+    }
+}
 
 macro_rules! signed {
     ($($t:ty => $u:ty),*) => {$(
@@ -107,11 +119,11 @@ macro_rules! signed {
             const BYTES: usize = size_of::<$t>();
             #[inline(always)]
             fn image(&self) -> u128 {
-                let bits = *self as $u;
+                let bits = <$u>::from_ne_bytes(self.to_ne_bytes());
                 if plant::on(Plant::SignNotFlipped) {
-                    return bits as u128;
+                    return bits.image();
                 }
-                (bits ^ (1 << (<$u>::BITS - 1))) as u128
+                (bits ^ (1 << (<$u>::BITS - 1))).image()
             }
         }
     )*};
@@ -154,7 +166,7 @@ macro_rules! float {
                 // All ones when the sign is set, else zero; or the sign bit.
                 let sign = bits >> (<$u>::BITS - 1);
                 let flip = sign.wrapping_neg() | (1 << (<$u>::BITS - 1));
-                (bits ^ flip) as u128
+                u128::from(bits ^ flip)
             }
         }
     )*};

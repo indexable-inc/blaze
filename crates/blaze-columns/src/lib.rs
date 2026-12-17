@@ -36,7 +36,7 @@ use core::{
 };
 
 use blaze_int::Int;
-use blaze_own::{String, Vec};
+use blaze_own::{AllocFailure, String, Vec};
 
 pub mod elias_fano;
 pub use elias_fano::{EliasFanoError, EliasFanoView};
@@ -314,10 +314,18 @@ impl<A: Allocator> Texts<A> {
             .ok_or(ColumnError::TextTooLarge { bytes: usize::MAX })?;
         let end = u32::try_from(bytes).map_err(|_| ColumnError::TextTooLarge { bytes })?;
         // Reserve the offset first so a failed append leaves both lengths intact.
-        self.offsets.try_reserve(1)
-            .map_err(|_| ColumnError::Offsets { why: "cannot grow to hold another text offset" })?;
-        self.text.try_push_str(value)
-            .map_err(|_| ColumnError::Offsets { why: "require more text storage than available" })?;
+        self.offsets.try_reserve(1).map_err(|error| ColumnError::Offsets {
+            why: match error {
+                AllocFailure::CapacityOverflow { .. } => "exceed the maximum offset buffer size",
+                AllocFailure::Refused { .. } => "could not grow because the allocator refused the offset buffer",
+            },
+        })?;
+        self.text.try_push_str(value).map_err(|error| ColumnError::Offsets {
+            why: match error {
+                AllocFailure::CapacityOverflow { .. } => "require a text buffer larger than the allocation limit",
+                AllocFailure::Refused { .. } => "could not grow because the allocator refused the text buffer",
+            },
+        })?;
         self.offsets.push(end);
         Ok(())
     }

@@ -106,6 +106,7 @@
     "H214 (#4071) audited ARM64 ordering, worst-case complexity, and Stage-0 compatibility.",
     "H241 found no workspace API drift in allocation counting, RNG or simulation calls.",
     "H278 source review, 4 files. Allocation counters, RNG and simulation APIs match. No Stage-0 changes needed.",
-    "H317 source-only sign-off covered all six rules in both production files. Infallible APIs retain explicit failure guards for invalid CSR inputs, allocation failure and incomplete work. No unordered output, float comparison, enum wildcard or listed Stage-0 issue found."
+    "H317 source-only sign-off covered all six rules in both production files. Infallible APIs retain explicit failure guards for invalid CSR inputs, allocation failure and incomplete work. No unordered output, float comparison, enum wildcard or listed Stage-0 issue found.",
+    "H368 source review. Reviewed explicit conversions for CSR offsets and radix digits. The public CSR parts and scratch APIs retain allocator-generic vectors."
   ]
 }

@@ -110,7 +110,14 @@ pub(super) const HASHES: [&str; 2] = ["HashMap", "HashSet"];
 
 impl Effect {
     const fn column(self) -> usize {
-        FIRST_EFFECT + self as usize
+        FIRST_EFFECT + match self {
+            Self::Fs => 0,
+            Self::Clock => 1,
+            Self::Threads => 2,
+            Self::Env => 3,
+            Self::Random => 4,
+            Self::StdHash => 5,
+        }
     }
 }
 

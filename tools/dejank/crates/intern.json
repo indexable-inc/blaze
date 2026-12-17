@@ -140,6 +140,7 @@
     "H214 (#4071) audited ARM64 weak-memory ordering, rehash degeneracy, and Stage-0 compatibility.",
     "H241 reviewed workspace signatures and found no API drift.",
     "H278 source review, 13 files. No workspace API mismatch. Removed 18 raw pointer addr calls and two calls to the local address helper.",
-    "H317 source-only sign-off across all six rules. Infallible allocation limits, invalid held IDs, stale hashes and internal invariant failures retain fail-fast contracts. Const index conversions are range guarded and declared-symbol array positions are bounded by the generated enum."
+    "H317 source-only sign-off across all six rules. Infallible allocation limits, invalid held IDs, stale hashes and internal invariant failures retain fail-fast contracts. Const index conversions are range guarded and declared-symbol array positions are bounded by the generated enum.",
+    "H368 source review. Restored .addr() for identity hashes, address calculations and alignment checks. Two production casts remain for the generated Declared ordinal in const code and the wide pointer that preserves slice length on Stage-0."
   ]
 }

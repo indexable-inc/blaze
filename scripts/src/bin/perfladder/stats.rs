@@ -15,6 +15,7 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
+use blaze_own::Int;
 use blaze_script::json::{self, Value};
 use super::MAX_QUADRATIC_SAMPLES;
 
@@ -26,6 +27,18 @@ const SUPERLINEAR_CI_LOW_THRESHOLD: f64 = 1.25;
 const JZS_CAUCHY_SCALE: f64 = FRAC_1_SQRT_2;
 const BF10_STRONG_H1: f64 = 10.0;
 const BF10_STRONG_H0: f64 = 0.1;
+
+/// Both halves and the power-of-two scaling are exact. Only the addition rounds.
+pub(super) fn u64_to_f64(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+pub(super) fn count_f64(count: usize) -> f64 {
+    u64_to_f64(count.widen_to::<u64>())
+}
 
 /// Sanitizes non-finite floats so JSON serialization (`blaze-json`) and tabular reports never fail.
 pub(super) fn finite_or(x: f64, fallback: f64) -> f64 {
@@ -55,14 +68,14 @@ impl SplitMix64 {
         if bound <= 1 {
             return 0;
         }
-        let raw = self.next_u64() % (bound as u64);
-        usize::try_from(raw).unwrap_or(0)
+        // The remainder is below a usize bound even on 32-bit hosts.
+        (self.next_u64() % bound.widen_to::<u64>()).truncate_to::<usize>()
     }
 
     /// Uniform in `(0.0, 1.0)` for deterministic synthetic noise in `selftest`.
     pub(super) fn next_unit_f64(&mut self) -> f64 {
         let bits = (self.next_u64() >> 11) | 1;
-        (bits as f64) / ((1_u64 << 53) as f64)
+        u64_to_f64(bits) / u64_to_f64(1_u64 << 53)
     }
 }
 
@@ -147,7 +160,7 @@ pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
     let lo_fence = q1 - 1.5 * iqr;
     let hi_fence = q3 + 1.5 * iqr;
     let outliers = sorted.iter().filter(|&&x| x < lo_fence || x > hi_fence).count();
-    let outlier_fraction = (outliers as f64) / (n as f64);
+    let outlier_fraction = count_f64(outliers) / count_f64(n);
     let p95_over_p50 = if p50 > 0.0 { (p95 / p50).min(f64::MAX) } else { 1.0 };
     let bimodal_or_noisy = p95_over_p50 > 1.5 || outlier_fraction > 0.15;
 
@@ -173,13 +186,23 @@ fn sorted_finite(xs: &[f64]) -> Vec<f64> {
 /// Convert a rank only after rounding and bounding it to an existing sample index.
 /// The upper bound is a slice index or an exact-test count (at most 400).
 fn bounded_rank(rank: f64, max: usize) -> usize {
-    if rank.is_nan() || rank <= 0.0 {
+    if rank.is_nan() || rank < 1.0 {
         return 0;
     }
-    if rank >= max as f64 {
+    if rank >= count_f64(max) {
         return max;
     }
-    rank.floor() as usize
+    // 1 <= rank < 2^64, so the unbiased exponent is in 0..=63.
+    // Moving the binary point to the units place discards the fraction.
+    let bits = rank.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    let significand = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    let whole = if exponent < 52 {
+        significand >> (52 - exponent)
+    } else {
+        significand << (exponent - 52)
+    };
+    usize::try_from(whole).unwrap_or(max)
 }
 
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -190,7 +213,7 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if let &[only] = sorted {
         return only;
     }
-    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let pos = p.clamp(0.0, 1.0) * count_f64(n - 1);
     let lo_f = pos.floor();
     let lo = bounded_rank(lo_f, n - 1);
     let hi = (lo + 1).min(n - 1);
@@ -400,7 +423,7 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     slopes.sort_unstable_by(f64::total_cmp);
     let alpha_theil_sen = median_sorted(&slopes);
 
-    let n_f = pts.len() as f64;
+    let n_f = count_f64(pts.len());
     let (x_corr, x_pairs, x_triples) = tie_variance_correction(&log2_pts, |p| p.0);
     let mut y_sorted: Vec<f64> = log2_pts.iter().map(|p| p.1).collect();
     y_sorted.sort_by(f64::total_cmp);
@@ -413,7 +436,7 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
         .max(0.0);
     let c_alpha = Z_975 * var_s.sqrt();
     let m = slopes.len();
-    let lo_idx = bounded_rank(((m as f64) - c_alpha) * 0.5, (m - 1) / 2);
+    let lo_idx = bounded_rank((count_f64(m) - c_alpha) * 0.5, (m - 1) / 2);
     let hi_idx = (m - 1).saturating_sub(lo_idx);
     let &alpha_ci_low = slopes.get(lo_idx).ok_or("fit_scaling: invalid lower rank")?;
     let &alpha_ci_high = slopes.get(hi_idx).ok_or("fit_scaling: invalid upper rank")?;
@@ -555,7 +578,7 @@ fn tie_variance_correction<T>(sorted: &[T], key: impl Fn(&T) -> f64) -> (f64, f6
 
 fn fit_candidate_class(class: ComplexityClass, pts: &[ScalingPoint]) -> ModelFit {
     let m = pts.len();
-    let m_f = m as f64;
+    let m_f = count_f64(m);
     let log_y: Vec<f64> = pts.iter().map(|p| p.wall_ms.ln()).collect();
     let mean_y = log_y.iter().sum::<f64>() / m_f;
     let tss = log_y.iter().map(|&y| (y - mean_y) * (y - mean_y)).sum::<f64>();
@@ -665,7 +688,7 @@ fn fit_candidate_class(class: ComplexityClass, pts: &[ScalingPoint]) -> ModelFit
 }
 
 fn fit_basis_with_lambda(basis: &[f64], log_y: &[f64], lambda: f64) -> (f64, f64) {
-    let m_f = basis.len().max(1) as f64;
+    let m_f = count_f64(basis.len().max(1));
     let mut sum_diff = 0.0;
     for (&f, &y) in basis.iter().zip(log_y) {
         sum_diff += y - (lambda + f).max(1e-18).ln();
@@ -688,7 +711,7 @@ fn optimize_lambda(basis: &[f64], log_y: &[f64], lo_pos: f64, hi_pos: f64) -> (f
     let mut best_k = 0_usize;
     let mut best_val = f64::INFINITY;
     for k in 0..=steps {
-        let t = (k as f64) / (steps as f64);
+        let t = count_f64(k) / count_f64(steps);
         let lam = (lo_ln + t * (hi_ln - lo_ln)).exp();
         let (_, rss) = fit_basis_with_lambda(basis, log_y, lam);
         if rss < best_val {
@@ -696,8 +719,8 @@ fn optimize_lambda(basis: &[f64], log_y: &[f64], lo_pos: f64, hi_pos: f64) -> (f
             best_k = k;
         }
     }
-    let left_t = (best_k.saturating_sub(1) as f64) / (steps as f64);
-    let right_t = ((best_k + 1).min(steps) as f64) / (steps as f64);
+    let left_t = count_f64(best_k.saturating_sub(1)) / count_f64(steps);
+    let right_t = count_f64((best_k + 1).min(steps)) / count_f64(steps);
     let mut a = lo_ln + left_t * (hi_ln - lo_ln);
     let mut b = lo_ln + right_t * (hi_ln - lo_ln);
     let inv_phi = 0.618_033_988_749_894_9;
@@ -727,8 +750,8 @@ fn optimize_lambda(basis: &[f64], log_y: &[f64], lo_pos: f64, hi_pos: f64) -> (f
 }
 
 fn info_criteria(m: usize, k: usize, rss: f64) -> (f64, f64) {
-    let m_f = m.max(1) as f64;
-    let k_f = k as f64;
+    let m_f = count_f64(m.max(1));
+    let k_f = count_f64(k);
     let sigma2 = (rss / m_f).max(1e-12);
     let ll_term = m_f * sigma2.ln();
     let aic = ll_term + 2.0 * k_f;
@@ -822,7 +845,7 @@ pub(super) fn fit_amdahl(points: &[CorePoint]) -> Result<AmdahlReport, String> {
 
     let log_y: Vec<f64> = pts.iter().map(|p| p.wall_ms.ln()).collect();
     let cores_f: Vec<f64> = pts.iter().map(|p| f64::from(p.cores)).collect();
-    let m_f = pts.len() as f64;
+    let m_f = count_f64(pts.len());
     let mean_y = log_y.iter().sum::<f64>() / m_f;
     let tss = log_y.iter().map(|&y| (y - mean_y) * (y - mean_y)).sum::<f64>();
 
@@ -848,15 +871,15 @@ pub(super) fn fit_amdahl(points: &[CorePoint]) -> Result<AmdahlReport, String> {
     let mut best_k = 0_usize;
     let mut best_rss = f64::INFINITY;
     for k in 0..=grid {
-        let s = (k as f64) / (grid as f64);
+        let s = count_f64(k) / count_f64(grid);
         let (_, rss) = eval_s(s);
         if rss < best_rss {
             best_rss = rss;
             best_k = k;
         }
     }
-    let mut a = (best_k.saturating_sub(1) as f64) / (grid as f64);
-    let mut b = ((best_k + 1).min(grid) as f64) / (grid as f64);
+    let mut a = count_f64(best_k.saturating_sub(1)) / count_f64(grid);
+    let mut b = count_f64((best_k + 1).min(grid)) / count_f64(grid);
     let inv_phi = 0.618_033_988_749_894_9;
     let mut c = b - inv_phi * (b - a);
     let mut d = a + inv_phi * (b - a);
@@ -1103,8 +1126,9 @@ fn bca_bootstrap_ci(
 
     let less = boot.iter().filter(|&&b| b < theta_hat - 1e-12).count();
     let equal = boot.iter().filter(|&&b| (b - theta_hat).abs() <= 1e-12).count();
-    let prop = ((less as f64) + 0.5 * (equal as f64)) / (BOOTSTRAP_RESAMPLES as f64);
-    let prop_clamped = prop.clamp(0.5 / (BOOTSTRAP_RESAMPLES as f64), 1.0 - 0.5 / (BOOTSTRAP_RESAMPLES as f64));
+    let resamples = count_f64(BOOTSTRAP_RESAMPLES);
+    let prop = (count_f64(less) + 0.5 * count_f64(equal)) / resamples;
+    let prop_clamped = prop.clamp(0.5 / resamples, 1.0 - 0.5 / resamples);
     let z0 = normal_inv_cdf(prop_clamped);
 
     // Jackknife leave-one-out acceleration.
@@ -1119,7 +1143,7 @@ fn bca_bootstrap_ci(
         }
         loo.push(walsh_median(&sub, walsh));
     }
-    let mean_loo = loo.iter().sum::<f64>() / (n as f64);
+    let mean_loo = loo.iter().sum::<f64>() / count_f64(n);
     let mut num = 0.0;
     let mut den = 0.0;
     for &th in &loo {
@@ -1160,10 +1184,10 @@ fn rank_sum(sorted: &[(f64, bool)]) -> (f64, f64, bool) {
             count += 1;
             selected += usize::from(marked);
         }
-        let t = count as f64;
+        let t = count_f64(count);
         tie_term += t * t * t - t;
-        let avg_rank = i as f64 + 0.5 * (1.0 + t);
-        sum += selected as f64 * avg_rank;
+        let avg_rank = count_f64(i) + 0.5 * (1.0 + t);
+        sum += count_f64(selected) * avg_rank;
     }
     (sum, tie_term, tie_term > 0.0)
 }
@@ -1188,8 +1212,8 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
 
     let (r1, tie_term, has_ties) = rank_sum(&combined);
 
-    let n1_f = n1 as f64;
-    let n2_f = n2 as f64;
+    let n1_f = count_f64(n1);
+    let n2_f = count_f64(n2);
     let u1 = r1 - 0.5 * n1_f * (n1_f + 1.0);
     let u2 = n1_f * n2_f - u1;
     let u_min = u1.min(u2).max(0.0);
@@ -1199,7 +1223,7 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
         return mann_whitney_exact_two_sided(n1, n2, u_int);
     }
 
-    let n_tot = (total_n as f64).max(2.0);
+    let n_tot = count_f64(total_n).max(2.0);
     let mean_u = 0.5 * n1_f * n2_f;
     let tie_factor = (1.0 - tie_term / (n_tot * (n_tot * n_tot - 1.0))).max(0.0);
     let var_u = (n1_f * n2_f * (n_tot + 1.0) / 12.0) * tie_factor;
@@ -1239,7 +1263,7 @@ fn binomial_f64(n: usize, k: usize) -> f64 {
     let k = k.min(n.saturating_sub(k));
     let mut acc = 1.0_f64;
     for i in 1..=k {
-        acc *= ((n - k + i) as f64) / (i as f64);
+        acc *= count_f64(n - k + i) / count_f64(i);
     }
     acc
 }
@@ -1260,7 +1284,7 @@ fn wilcoxon_signed_rank_p_value(deltas: &[f64]) -> f64 {
     non_zero.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let (w_plus, tie_term, has_ties) = rank_sum(&non_zero);
-    let m_f = m as f64;
+    let m_f = count_f64(m);
     let w_total = 0.5 * m_f * (m_f + 1.0);
     let w_min = w_plus.min(w_total - w_plus).max(0.0);
 
@@ -1296,7 +1320,7 @@ fn jzs_paired_bf10(deltas: &[f64]) -> f64 {
     if n < 2 {
         return 1.0;
     }
-    let n_f = n as f64;
+    let n_f = count_f64(n);
     let nu = n_f - 1.0;
     let mean = deltas.iter().sum::<f64>() / n_f;
     let var = deltas
@@ -1320,12 +1344,12 @@ fn jzs_paired_bf10(deltas: &[f64]) -> f64 {
     // Substitute u = r / sqrt(g) on u in (0, 10] with 128 Simpson intervals (129 nodes).
     let steps = 128_usize;
     let u_max = 10.0_f64;
-    let h = u_max / (steps as f64);
+    let h = u_max / count_f64(steps);
     let mut log_terms = Vec::with_capacity(steps);
     let mut max_log = f64::NEG_INFINITY;
 
     for i in 1..=steps {
-        let u = (i as f64) * h;
+        let u = count_f64(i) * h;
         let w = if i == steps {
             1.0
         } else if i & 1 != 0 {
@@ -1645,21 +1669,21 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
             let eps_a = 1.0 + 0.015 * (rng.next_unit_f64() - 0.5);
             let eps_b = 1.0 + 0.015 * (rng.next_unit_f64() - 0.5);
             let (a_ms, b_ms) = if order_ab {
-                let a = 135.0 * (1.0 + drift_per_run * (step as f64)) * eps_a;
+                let a = 135.0 * (1.0 + drift_per_run * count_f64(step)) * eps_a;
                 step += 1;
-                let b = 100.0 * (1.0 + drift_per_run * (step as f64)) * eps_b;
+                let b = 100.0 * (1.0 + drift_per_run * count_f64(step)) * eps_b;
                 step += 1;
                 (a, b)
             } else {
-                let b = 100.0 * (1.0 + drift_per_run * (step as f64)) * eps_b;
+                let b = 100.0 * (1.0 + drift_per_run * count_f64(step)) * eps_b;
                 step += 1;
-                let a = 135.0 * (1.0 + drift_per_run * (step as f64)) * eps_a;
+                let a = 135.0 * (1.0 + drift_per_run * count_f64(step)) * eps_a;
                 step += 1;
                 (a, b)
             };
             pairs.push(AbPair { pair_index: idx, order_ab, baseline_ms: a_ms, candidate_ms: b_ms });
-            naive_a_sum += 135.0 * (1.0 + drift_per_run * (idx as f64));
-            naive_b_sum += 100.0 * (1.0 + drift_per_run * ((idx + schedule.len()) as f64));
+            naive_a_sum += 135.0 * (1.0 + drift_per_run * count_f64(idx));
+            naive_b_sum += 100.0 * (1.0 + drift_per_run * count_f64(idx + schedule.len()));
         }
         let naive_fooled = naive_b_sum > naive_a_sum;
         let res = compare_ab(&pairs, 3, 42);
@@ -1695,9 +1719,9 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
         let mut step = 0_usize;
         for (idx, &order_ab) in schedule.iter().enumerate() {
             // Symmetric paired noise (+/- delta) under linear thermal drift: exact null effect.
-            let mag = 0.012 + 0.004 * ((idx / 2) % 3) as f64;
+            let mag = 0.012 + 0.004 * count_f64((idx / 2) % 3);
             let eps = if idx & 1 == 0 { mag } else { -mag };
-            let drift = 1.0 + 0.02 * (step as f64);
+            let drift = 1.0 + 0.02 * count_f64(step);
             let a_ms = 100.0 * drift * (1.0 + eps);
             let b_ms = 100.0 * drift * (1.0 - eps);
             step += 2;
@@ -1745,4 +1769,23 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
     }
 
     cases
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bounded_rank, u64_to_f64};
+
+    #[test]
+    fn counters_round_once_and_ranks_truncate_within_bounds() {
+        assert_eq!(u64_to_f64((1_u64 << 32) + 1), 4_294_967_297.0);
+        assert_eq!(u64_to_f64((1_u64 << 53) + 1), 9_007_199_254_740_992.0);
+        assert_eq!(u64_to_f64(u64::MAX), 18_446_744_073_709_551_616.0);
+        assert_eq!(bounded_rank(f64::NAN, 7), 0);
+        assert_eq!(bounded_rank(0.99, 7), 0);
+        assert_eq!(bounded_rank(6.99, 7), 6);
+        assert_eq!(bounded_rank(f64::INFINITY, 7), 7);
+        if let Ok(wide) = usize::try_from(1_u64 << 60) {
+            assert_eq!(bounded_rank(u64_to_f64(1_u64 << 60), usize::MAX), wide);
+        }
+    }
 }

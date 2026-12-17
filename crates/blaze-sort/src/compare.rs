@@ -107,9 +107,8 @@ pub(crate) fn mismatch(a: &[u8], b: &[u8]) -> Option<usize> {
         let first = usize::from(plant::on(Plant::MismatchSkipsVector));
         if (differ[first] | differ[1] | differ[2] | differ[3]).any() {
             for (v, mask) in differ.iter().enumerate().skip(first) {
-                let bits = mask.to_bitmask();
-                if bits != 0 {
-                    return Some(k * 64 + v * 16 + bits.trailing_zeros() as usize);
+                if let Some(lane) = mask.first_set() {
+                    return Some(k * 64 + v * 16 + lane);
                 }
             }
         }
@@ -119,9 +118,8 @@ pub(crate) fn mismatch(a: &[u8], b: &[u8]) -> Option<usize> {
     let vectors_b = rest_b.chunks_exact(16);
     let (tail_a, tail_b) = (vectors_a.remainder(), vectors_b.remainder());
     for (k, (x, y)) in vectors_a.zip(vectors_b).enumerate() {
-        let bits = V::from_slice(x).simd_ne(V::from_slice(y)).to_bitmask();
-        if bits != 0 {
-            return Some(done + k * 16 + bits.trailing_zeros() as usize);
+        if let Some(lane) = V::from_slice(x).simd_ne(V::from_slice(y)).first_set() {
+            return Some(done + k * 16 + lane);
         }
     }
     let done = a.len() - tail_a.len();

@@ -92,7 +92,7 @@ fn read_utf8(root: &Path, rel: &str) -> Result<String, String> {
     let bytes = std::fs::read(&full).map_err(|e| format!("{rel} could not be read: {e}"))?;
     String::from_utf8(bytes)
         .map(universal_newlines)
-        .map_err(|_| format!("{rel} is not valid UTF-8"))
+        .map_err(|e| format!("{rel} is not valid UTF-8: {e}"))
 }
 
 fn push_fmt(out: &mut String, args: fmt::Arguments<'_>) {

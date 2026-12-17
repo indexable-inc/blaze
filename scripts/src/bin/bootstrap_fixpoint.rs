@@ -509,7 +509,7 @@ mod selftest {
     }
 
     fn field32(value: usize) -> Result<u32, String> {
-        u32::try_from(value).map_err(|_| format!("Mach-O fixture field {value} exceeds 32 bits"))
+        u32::try_from(value).map_err(|e| format!("Mach-O fixture field {value} exceeds 32 bits: {e}"))
     }
 
     // MH_EXECUTE with one __TEXT section and one N_SECT symbol. Each optional
@@ -519,7 +519,7 @@ mod selftest {
         let code_limit = (STRTAB + symbol.len() + 2 + 15) & !15;
         let limit = field32(code_limit)?;
         let signature_size = u32::try_from(sign::len(IDENTIFIER, u64::from(limit)))
-            .map_err(|_| "Mach-O signature exceeds 32 bits")?;
+            .map_err(|e| format!("Mach-O signature exceeds 32 bits: {e}"))?;
         let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
         with alloc = alloc { bytes.try_resize(code_limit, 0) }.map_err(|e| format!("allocating Mach-O fixture: {e:?}"))?;
         word(&mut bytes, 0, 0xfeed_facf)?;
@@ -530,9 +530,10 @@ mod selftest {
         word(&mut bytes, segment, 0x19)?; // LC_SEGMENT_64
         word(&mut bytes, segment + 4, 152)?;
         put(&mut bytes, segment + 8, b"__TEXT")?;
-        wide(&mut bytes, segment + 24, TEXT_ADDR - TEXT as u64)?;
+        let base = TEXT_ADDR - u64::from(field32(TEXT)?);
+        wide(&mut bytes, segment + 24, base)?;
         wide(&mut bytes, segment + 32, 4096)?;
-        let file_size = SYMTAB as u64;
+        let file_size = u64::from(field32(SYMTAB)?);
         wide(&mut bytes, segment + 48, file_size)?;
         word(&mut bytes, segment + 56, 5)?;
         word(&mut bytes, segment + 60, 5)?;
@@ -575,7 +576,7 @@ mod selftest {
         word(&mut bytes, command, 0x19)?; // LC_SEGMENT_64
         word(&mut bytes, command + 4, 72)?;
         put(&mut bytes, command + 8, b"__LINKEDIT")?;
-        wide(&mut bytes, command + 24, TEXT_ADDR - TEXT as u64 + 4096)?;
+        wide(&mut bytes, command + 24, base + 4096)?;
         wide(&mut bytes, command + 32, 4096)?;
         wide(&mut bytes, command + 40, file_size)?;
         wide(&mut bytes, command + 48, linkedit_size)?;

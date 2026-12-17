@@ -9,6 +9,8 @@
 //!   and deterministic SGD/Adam trainer over hardware cycle pairs (zero external ML crates).
 //! - [`HardwareBenchHook`]: pluggable hardware cycle-counter calibration interface.
 
+use blaze_own::Int;
+
 use super::ir::{AirSlice, SliceNode, SliceOp, SplitMix64, TargetIsa};
 
 /// Pluggable microarchitectural cost model scoring a straight-line [`AirSlice`] in milli-cycles.
@@ -298,7 +300,7 @@ impl TinyNnueCost {
         for node in &slice.nodes {
             let mut d = 0;
             if let SliceNode::Op { op, args, .. } = node {
-                let idx = (*op as usize).min(26);
+                let idx = usize::from(op.code());
                 if let Some(count) = op_counts.get_mut(idx) {
                     *count = count.saturating_add(1);
                 }
@@ -309,7 +311,7 @@ impl TinyNnueCost {
                 // 64..112: parent-child op-bigram hashes
                 for &a in args {
                     if let Some(SliceNode::Op { op: child_op, .. }) = slice.nodes.get(usize::from(a)) {
-                        let bigram = (idx.wrapping_mul(31) ^ (*child_op as usize)) % 48;
+                        let bigram = (idx.wrapping_mul(31) ^ usize::from(child_op.code())) % 48;
                         feats.push(64 + bigram);
                     }
                 }
@@ -459,7 +461,7 @@ impl TinyNnueCost {
         for cell in &mut w2 {
             *cell = read_i16()?;
         }
-        let b2 = i32::from_le_bytes(weights.try_into().map_err(|_| "invalid NNUE output bias")?);
+        let b2 = i32::from_le_bytes(weights.try_into().map_err(|e| format!("invalid NNUE output bias: {e}"))?);
         Ok(Self { w0, b0, w1, b1, w2, b2 })
     }
 }
@@ -571,7 +573,7 @@ pub(crate) fn train_nnue_deterministic(
             err_sum += u128::from(pred.abs_diff(s.measured_milli_cycles));
         }
         // The average of u32 absolute differences is itself at most u32::MAX.
-        u32::try_from(err_sum / samples.len() as u128).unwrap_or(u32::MAX)
+        (err_sum / samples.len().widen_to::<u128>()).saturate::<u32>()
     };
 
     let initial_mae_milli = eval_mae(model);

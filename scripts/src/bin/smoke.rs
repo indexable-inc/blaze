@@ -20,7 +20,6 @@
 //! the steps after it run only where they still mean something; nothing is retried.
 
 #![forbid(unsafe_code)]
-#![feature(allocator_api)]
 
 /// What the usage error prints.
 const DOC: &str = r#"smoke: a built blaze doing its job on hello-world, as the quote a merge to main carries (rule proof-before-merge).
@@ -66,9 +65,8 @@ The quote:
 "#;
 
 use std::{
-    alloc::Global,
     ffi::{OsStr, OsString},
-    fmt::Write as _,
+    fmt,
     fs::File,
     io::Read as _,
     os::unix::ffi::OsStrExt as _,
@@ -76,6 +74,7 @@ use std::{
     time::Duration,
 };
 
+use blaze_own::FixedVec;
 use blaze_script::{
     child::{self, Ended},
     exit, fail,
@@ -211,6 +210,9 @@ enum Verdict {
     Failed(String),
 }
 
+const MAX_STEPS: usize = PROJECTS.len() * STEPS.len();
+type StepLines = FixedVec<Line, MAX_STEPS>;
+
 /// A smoke quote: what ran, on which tree and binary, and how each step ended.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Quote {
@@ -223,37 +225,30 @@ struct Quote {
     /// `<os>-<arch>`.
     platform: String,
     cores: u32,
-    lines: Vec<Line, Global>,
+    lines: StepLines,
     verdict: Verdict,
 }
 
-impl Quote {
-    /// The quote as text: deterministic but for the times, one fact per line.
-    fn text(&self) -> String {
-        let mut out = String::new();
-        let _ = writeln!(out, "{HEADER}");
+impl fmt::Display for Quote {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "{HEADER}")?;
         match &self.dirty {
-            None => {
-                let _ = writeln!(out, "tree {}", self.tree);
-            }
-            Some(dirty) => {
-                let _ = writeln!(out, "tree {} +dirty {dirty}", self.tree);
-            }
+            None => writeln!(out, "tree {}", self.tree)?,
+            Some(dirty) => writeln!(out, "tree {} +dirty {dirty}", self.tree)?,
         }
-        let _ = writeln!(out, "binary {}", self.binary);
-        let _ = writeln!(out, "host {} {}", self.platform, self.cores);
+        writeln!(out, "binary {}", self.binary)?;
+        writeln!(out, "host {} {}", self.platform, self.cores)?;
         for line in &self.lines {
-            let _ = write!(out, "{:<5} {:<9} {:<7} ", line.project, line.step.word(), line.word.word());
-            let _ = match line.tenths {
-                Some(tenths) => writeln!(out, "{}.{}s", tenths / 10, tenths % 10),
-                None => writeln!(out, "-"),
-            };
+            write!(out, "{:<5} {:<9} {:<7} ", line.project, line.step.word(), line.word.word())?;
+            match line.tenths {
+                Some(tenths) => writeln!(out, "{}.{}s", tenths / 10, tenths % 10)?,
+                None => writeln!(out, "-")?,
+            }
         }
-        let _ = match &self.verdict {
+        match &self.verdict {
             Verdict::Ok => writeln!(out, "verdict ok"),
             Verdict::Failed(why) => writeln!(out, "verdict FAILED {why}"),
-        };
-        out
+        }
     }
 }
 
@@ -278,15 +273,10 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
     if !lines.any(|line| line == HEADER) {
         return Err(format!("no `{HEADER}` line: the text holds no smoke quote"));
     }
-    let mut body_lines = Vec::new_in(Global);
-    for line in lines {
-        if line == HEADER {
-            return Err(format!("more than one `{HEADER}` block: keep only the quote of the tree being merged"));
-        }
-        body_lines.push(line);
+    if lines.clone().any(|line| line == HEADER) {
+        return Err(format!("more than one `{HEADER}` block: keep only the quote of the tree being merged"));
     }
-    let body = body_lines.as_slice();
-    let tree_field = field(body, 0, "tree")?;
+    let tree_field = field(lines.next(), 0, "tree")?;
     let (tree, dirty) = match tree_field.split_once(" +dirty ") {
         Some((tree, dirty)) => (tree, Some(dirty)),
         None => (tree_field, None),
@@ -294,21 +284,20 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
     if !is_hex(tree, &TREE_LENS) || dirty.is_some_and(|it| !is_hex(it, &SHA256_LENS)) {
         return Err(format!("the quote's `tree {tree_field}` is not a git tree hash, with `+dirty <sha256>` or not"));
     }
-    let binary = field(body, 1, "binary")?;
+    let binary = field(lines.next(), 1, "binary")?;
     if !is_hex(binary, &SHA256_LENS) {
         return Err(format!("the quote's `binary {binary}` is not a sha256"));
     }
-    let host = field(body, 2, "host")?;
+    let host = field(lines.next(), 2, "host")?;
     let (platform, cores) = host
         .split_once(' ')
         .and_then(|(platform, cores)| Some((platform, cores.parse::<u32>().ok()?)))
         .filter(|(platform, _)| platform.contains('-'))
         .ok_or_else(|| format!("the quote's `host {host}` is not `<os>-<arch> <cores>`"))?;
-    let mut steps = Vec::new_in(Global);
-    let mut at = 3;
+    let mut steps = StepLines::new();
     // Bounded: one line of the body a turn.
     let verdict = loop {
-        let Some(line) = body.get(at) else { return Err("the quote ends before its `verdict` line".to_owned()) };
+        let Some(line) = lines.next() else { return Err("the quote ends before its `verdict` line".to_owned()) };
         if let Some(verdict) = line.strip_prefix("verdict ") {
             break match verdict.strip_prefix("FAILED ") {
                 None if verdict == "ok" => Verdict::Ok,
@@ -316,23 +305,23 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
                 None | Some(_) => return Err(format!("the quote's `verdict {verdict}` is neither `ok` nor `FAILED <why>`")),
             };
         }
-        steps.push(parse_line(line)?);
-        at += 1;
+        steps.push(parse_line(line)?).map_err(|e| format!("the quote exceeds {} steps", e.cap))?;
     };
     if steps.is_empty() || steps.len() % STEPS.len() != 0 {
         return Err(format!("the quote lists {} steps, not the {} of each project", steps.len(), STEPS.len()));
     }
-    let mut projects = Vec::new_in(Global);
+    let mut projects = FixedVec::<&str, { PROJECTS.len() }>::new();
     for chunk in steps.chunks(STEPS.len()) {
         let project = &chunk.first().ok_or_else(|| "empty project step list".to_owned())?.project;
-        if projects.contains(&project) {
+        if projects.contains(&project.as_str()) {
             return Err(format!("the quote lists project {project} twice"));
         }
-        projects.push(project);
+        projects.push(project.as_str()).map_err(|e| format!("the quote exceeds {} projects", e.cap))?;
         if chunk.iter().map(|line| (line.project == *project, line.step)).ne(STEPS.into_iter().map(|step| (true, step))) {
             return Err(format!("the quote's steps of {project} are not {}, in that order", STEPS.map(Step::word).join(", ")));
         }
     }
+    drop(projects);
     let all_ok = steps.iter().all(|line| line.word == Word::Ok);
     match (&verdict, all_ok) {
         (Verdict::Ok, false) => return Err("the quote says `verdict ok` over a step that is not ok".to_owned()),
@@ -351,8 +340,8 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
 }
 
 /// What follows `<name> ` on the quote's line `at` after its header.
-fn field<'a>(body: &[&'a str], at: usize, name: &str) -> Result<&'a str, String> {
-    let line: &'a str = body.get(at).copied().ok_or_else(|| format!("the quote ends before its `{name}` line"))?;
+fn field<'a>(line: Option<&'a str>, at: usize, name: &str) -> Result<&'a str, String> {
+    let line = line.ok_or_else(|| format!("the quote ends before its `{name}` line"))?;
     line.strip_prefix(name)
         .and_then(|rest| rest.strip_prefix(' '))
         .ok_or_else(|| format!("the quote's line {} is `{line}`, not its `{name} ...` line", at + 2))
@@ -411,7 +400,7 @@ fn verify(text: &str, tree: &str) -> Result<(), String> {
 struct Run {
     blaze: String,
     work: String,
-    projects: Vec<String, Global>,
+    projects: Vec<String>,
     tree: String,
 }
 
@@ -458,9 +447,7 @@ impl Input for Asked {
         if projects.is_empty() || !distinct {
             return Err(InputError(format!("{} names each project at most once, and one at least", f.at("projects"))));
         }
-        let mut named = Vec::new_in(Global);
-        named.extend(projects);
-        Ok(Asked::Run(Run { blaze: f.str("blaze", None)?, work: f.str("work", None)?, projects: named, tree: f.str("tree", Some("."))? }))
+        Ok(Asked::Run(Run { blaze: f.str("blaze", None)?, work: f.str("work", None)?, projects, tree: f.str("tree", Some("."))? }))
     }
 }
 
@@ -674,13 +661,6 @@ impl Smoke {
         ]
     }
 
-    fn argv(&self, words: &[&str]) -> Vec<String, Global> {
-        let mut argv = Vec::new_in(Global);
-        argv.push(self.blaze.display().to_string());
-        argv.extend(words.iter().map(|word| (*word).to_owned()));
-        argv
-    }
-
     fn log(&self, project: &str, what: &str) -> PathBuf {
         self.work.join("logs").join(format!("{project}-{what}"))
     }
@@ -702,13 +682,14 @@ impl Smoke {
 
     /// One step: its child under its deadline, and how it ended against what it must print.
     fn step(&self, project: &str, step: Step, dir: &Path, home: &Path) -> (Outcome, Option<Duration>) {
-        let words: &[&str] = match step {
-            Step::Check => &["check"],
-            Step::Test => &["test"],
-            Step::Cold | Step::NoOp | Step::BodyEdit | Step::Comment => &["run"],
+        let command = match step {
+            Step::Check => "check",
+            Step::Test => "test",
+            Step::Cold | Step::NoOp | Step::BodyEdit | Step::Comment => "run",
         };
+        let argv = [self.blaze.display().to_string(), command.to_owned()];
         let log = self.log(project, step.word());
-        let ran = match child::run_logged(&self.argv(words), dir, &self.env(home), &log, step.limit()) {
+        let ran = match child::run_logged(&argv, dir, &self.env(home), &log, step.limit()) {
             Ok(ended) => ended,
             Err(why) => return (Outcome::Failed(why), None),
         };
@@ -789,7 +770,7 @@ impl Smoke {
 
     /// The six steps of `project`, each one's line pushed to `lines` and each failure's
     /// one-line reason to `failures`. A failure of this script's own setup ends it.
-    fn project(&self, project: &str, lines: &mut Vec<Line, Global>, failures: &mut Vec<String, Global>) {
+    fn project(&self, project: &str, lines: &mut StepLines, failures: &mut FixedVec<String, MAX_STEPS>) {
         let dir = self.work.join(project);
         let home = self.work.join(format!("{project}-home"));
         if let Err(why) = std::fs::create_dir(&home)
@@ -833,7 +814,8 @@ impl Smoke {
                 let why = why.replace(['\n', '\r'], " ");
                 eprintln!("{SCRIPT}: {project} {} FAILED: {why}", step.word());
                 self.diagnose(project, step, &dir, &home);
-                failures.push(format!("{project} {}: {why}", step.word()));
+                failures.push(format!("{project} {}: {why}", step.word()))
+                    .unwrap_or_else(|e| fail(SCRIPT, &format!("recording smoke failure {}: {e}", e.value)));
                 if step.in_chain() && broken.is_none() {
                     broken = Some(step);
                 }
@@ -844,7 +826,8 @@ impl Smoke {
                 Outcome::TimedOut(_) => Word::TimedOut,
                 Outcome::Skipped => Word::Skipped,
             };
-            lines.push(Line { project: project.to_owned(), step, word, tenths: wall.map(tenths) });
+            lines.push(Line { project: project.to_owned(), step, word, tenths: wall.map(tenths) })
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("too many smoke steps: {e}")));
         }
     }
 }
@@ -879,15 +862,12 @@ fn print_tail(path: &Path) {
     }
 }
 
-/// `git <args>` in `root` under [`GIT`]'s deadline: its standard output's bytes.
-fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut argv = Vec::new_in(Global);
-    argv.push("git");
-    argv.extend_from_slice(args);
-    match run_within(&argv, root, GIT)? {
-        None => Err(format!("git {} did not end within {} s in {}", args.join(" "), GIT.as_secs(), root.display())),
+/// Standard output of a Git command in `root` under the [`GIT`] deadline.
+fn git_bytes(root: &Path, argv: &[&str]) -> Result<Vec<u8>, String> {
+    match run_within(argv, root, GIT)? {
+        None => Err(format!("{} did not end within {} s in {}", argv.join(" "), GIT.as_secs(), root.display())),
         Some(ran) if ran.status == 0 => Ok(ran.stdout),
-        Some(ran) => Err(format!("git {} exited {} in {}: {}", args.join(" "), ran.status, root.display(), ran.err().trim())),
+        Some(ran) => Err(format!("{} exited {} in {}: {}", argv.join(" "), ran.status, root.display(), ran.err().trim())),
     }
 }
 
@@ -912,15 +892,15 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
 /// The checkout's tree, and the digest of what differs from it when anything does: `git diff
 /// HEAD --binary`, then each untracked file's path and its own sha256.
 fn named_tree(root: &Path) -> Result<(String, Option<String>), String> {
-    if git_bytes(root, &["rev-parse", "--show-prefix"])?.as_slice() != b"\n" {
+    if git_bytes(root, &["git", "rev-parse", "--show-prefix"])?.as_slice() != b"\n" {
         return Err(format!("{} must be the checkout root", root.display()));
     }
-    let tree = String::from_utf8_lossy(&git_bytes(root, &["rev-parse", "--verify", "HEAD^{tree}"])?).trim().to_owned();
+    let tree = String::from_utf8_lossy(&git_bytes(root, &["git", "rev-parse", "--verify", "HEAD^{tree}"])?).trim().to_owned();
     if !is_hex(&tree, &TREE_LENS) {
         return Err(format!("invalid git tree id {tree:?}"));
     }
-    let diff = git_bytes(root, &["diff", "--no-ext-diff", "--no-textconv", "--binary", &tree, "--"])?;
-    let untracked = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let diff = git_bytes(root, &["git", "diff", "--no-ext-diff", "--no-textconv", "--binary", &tree, "--"])?;
+    let untracked = git_bytes(root, &["git", "ls-files", "--others", "--exclude-standard", "-z"])?;
     if diff.is_empty() && untracked.is_empty() {
         return Ok((tree, None));
     }
@@ -984,7 +964,8 @@ fn smoke(it: &Run) -> ! {
         .unwrap_or_else(|e| fail(SCRIPT, &format!("reading available parallelism: {e}")));
     let cores = u32::try_from(cores.get()).unwrap_or_else(|e| fail(SCRIPT, &format!("core count: {e}")));
     let run = Smoke { blaze, work: work.clone(), root, home_dir, ambient_toolchain_dir, path };
-    let (mut lines, mut failures) = (Vec::new_in(Global), Vec::new_in(Global));
+    let mut lines = StepLines::new();
+    let mut failures = FixedVec::new();
     for project in &it.projects {
         run.project(project, &mut lines, &mut failures);
     }
@@ -1000,6 +981,7 @@ fn smoke(it: &Run) -> ! {
         [only] => Verdict::Failed(only.clone()),
         [first, rest @ ..] => Verdict::Failed(format!("{first} (and {} more)", rest.len())),
     };
+    drop(failures);
     let ok = verdict == Verdict::Ok;
     let quote = Quote {
         tree,
@@ -1010,7 +992,7 @@ fn smoke(it: &Run) -> ! {
         lines,
         verdict,
     };
-    let text = quote.text();
+    let text = quote.to_string();
     print!("{text}");
     let at = work.join("quote.txt");
     if let Err(e) = atomic::write(&at, text.as_bytes()) {
@@ -1021,12 +1003,11 @@ fn smoke(it: &Run) -> ! {
 }
 
 fn main() {
-    let mut args = Vec::new_in(Global);
-    args.extend(std::env::args_os()
+    let mut args = std::env::args_os()
         .skip(1)
-        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))));
-    match args.as_slice() {
-        [one] => match input::parse::<Asked>(one, SCRIPT) {
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))));
+    match (args.next(), args.next()) {
+        (Some(one), None) => match input::parse::<Asked>(&one, SCRIPT) {
             Asked::Run(run) => smoke(&run),
             Asked::Verify(asked) => match verify(&asked.quote, &asked.tree) {
                 Ok(()) => {
@@ -1059,9 +1040,10 @@ mod tests {
     }
 
     fn quote(words: [Word; 6], verdict: Verdict) -> Quote {
-        let mut lines = Vec::new_in(Global);
+        let mut lines = StepLines::new();
         for (step, (word, tenths)) in STEPS.into_iter().zip(words.into_iter().zip([312, 4, 11, 3, 9, 1])) {
-            lines.push(Line { project: "hello".to_owned(), step, word, tenths: (word != Word::Skipped).then_some(tenths) });
+            let line = Line { project: "hello".to_owned(), step, word, tenths: (word != Word::Skipped).then_some(tenths) };
+            assert!(lines.push(line).is_ok());
         }
         Quote { tree: TREE.to_owned(), dirty: None, binary: BINARY.to_owned(), platform: "linux-aarch64".to_owned(), cores: 128, lines, verdict }
     }
@@ -1102,7 +1084,7 @@ mod tests {
                     hello check     ok      0.9s\n\
                     hello test      ok      0.1s\n\
                     verdict ok\n";
-        assert_eq!(all_ok().text(), want);
+        assert_eq!(all_ok().to_string(), want);
     }
 
     #[test]
@@ -1114,16 +1096,29 @@ mod tests {
         let mut dirty = all_ok();
         dirty.dirty = Some(BINARY.to_owned());
         for quote in [all_ok(), failed, dirty] {
-            assert_eq!(parse_quote(&quote.text()), Ok(quote.clone()));
+            assert_eq!(parse_quote(&quote.to_string()), Ok(quote.clone()));
             // As a pull request's body holds it: text around it, in a fence.
-            let body = format!("Merge x: y\n\n- a commit\n\n```\n{}```\n", quote.text());
+            let body = format!("Merge x: y\n\n- a commit\n\n```\n{quote}```\n");
             assert_eq!(parse_quote(&body), Ok(quote));
         }
     }
 
     #[test]
+    fn quote_accepts_every_project_once() {
+        let mut quote = all_ok();
+        for mut line in all_ok().lines {
+            line.project = "six".to_owned();
+            assert!(quote.lines.push(line).is_ok());
+        }
+        let both = quote.to_string();
+        assert_eq!(parse_quote(&both), Ok(quote));
+        let extra = both.replace("verdict ok", "hello cold ok 1.0s\nverdict ok");
+        assert!(parse_quote(&extra).is_err());
+    }
+
+    #[test]
     fn a_malformed_quote_is_refused() {
-        let text = all_ok().text();
+        let text = all_ok().to_string();
         let twice = format!("{text}{text}");
         let ok_over_a_failure = text.replace("hello check     ok      0.9s", "hello check     FAILED  0.9s");
         let missing_step = text.replace("hello test      ok      0.1s\n", "");
@@ -1137,17 +1132,17 @@ mod tests {
 
     #[test]
     fn verify_holds_the_quote_to_the_tree() {
-        assert_eq!(verify(&all_ok().text(), TREE), Ok(()));
+        assert_eq!(verify(&all_ok().to_string(), TREE), Ok(()));
         let other = "1111111111111111111111111111111111111111";
-        assert!(verify(&all_ok().text(), other).is_err_and(|why| why.contains(other)));
+        assert!(verify(&all_ok().to_string(), other).is_err_and(|why| why.contains(other)));
         let mut dirty = all_ok();
         dirty.dirty = Some(BINARY.to_owned());
-        assert!(verify(&dirty.text(), TREE).is_err());
+        assert!(verify(&dirty.to_string(), TREE).is_err());
         let failed = quote(
             [Word::Ok, Word::Failed, Word::Skipped, Word::Skipped, Word::Ok, Word::Ok],
             Verdict::Failed("hello no-op: exited 101".to_owned()),
         );
-        assert!(verify(&failed.text(), TREE).is_err_and(|why| why.contains("exited 101")));
+        assert!(verify(&failed.to_string(), TREE).is_err_and(|why| why.contains("exited 101")));
     }
 
     #[test]

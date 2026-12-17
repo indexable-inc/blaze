@@ -49,7 +49,7 @@ macro_rules! int_case {
         impl Case for $t {
             const NAME: &'static str = stringify!($t);
             fn make(raw: u64, extra: u64) -> $t {
-                ((u128::from(extra) << 64 | u128::from(raw)) as u128) as $t
+                (u128::from(extra) << 64 | u128::from(raw)) as $t
             }
             fn order(a: &$t, b: &$t) -> Ordering {
                 a.cmp(b)
@@ -611,9 +611,9 @@ fn vector_find_equals_scalar_at_every_length_and_alignment() {
             }
         }
     }
-    each(|x| x as u16, search::find_u16);
-    each(|x| x as u32, search::find_u32);
-    each(|x| x, search::find_u64);
+    each(|x| x as u16, search::find_lanes::<u16, 8>);
+    each(|x| x as u32, search::find_lanes::<u32, 4>);
+    each(|x| x, search::find_lanes::<u64, 2>);
 }
 
 #[test]

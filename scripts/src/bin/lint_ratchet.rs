@@ -973,8 +973,8 @@ fn format_magic(bytes: &[u8]) -> String {
             b'"' => out.push_str("\\\""),
             0x20..=0x7E => out.push(char::from(b)),
             _ => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\x{b:02x}");
+                out.push_str("\\x");
+                out.extend(blaze_hex::byte(b).map(char::from));
             }
         }
     }

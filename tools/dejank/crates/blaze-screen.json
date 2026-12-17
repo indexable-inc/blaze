@@ -144,6 +144,7 @@
     "H214 (#4071) audited ANSI/VT escape safety, zero-size terminal geometry, and Stage-0 compatibility.",
     "H241 found no signature drift in blaze-report, blaze-unicode or blaze-sim by static review.",
     "H278 source review, 14 files. Report, Unicode and simulation APIs match. No Stage-0 changes needed.",
-    "H317 source-only sign-off for all 13 production files, excluding dashboard_tests.rs and cfg(test) code. No remaining violations found for panic paths, indexing and narrowing, untrusted Vec capacity, deterministic hash iteration, float ordering, exhaustive enum matches or Stage-0 compatibility. No builds or tests ran."
+    "H317 source-only sign-off for all 13 production files, excluding dashboard_tests.rs and cfg(test) code. No remaining violations found for panic paths, indexing and narrowing, untrusted Vec capacity, deterministic hash iteration, float ordering, exhaustive enum matches or Stage-0 compatibility. No builds or tests ran.",
+    "H368 source review. Top view rendering now propagates formatting errors from summary, row and detail writes."
   ]
 }

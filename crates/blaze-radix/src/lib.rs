@@ -79,6 +79,16 @@ pub trait Key: Copy + Ord + Send + Sync + 'static {
     fn digit(self, shift: u32, mask: usize) -> usize;
 }
 
+/// Copy the low word, zero-extending keys narrower than a pointer.
+#[inline(always)]
+fn low_word<const N: usize>(bytes: [u8; N]) -> usize {
+    let mut word = [0; size_of::<usize>()];
+    for (dst, src) in word.iter_mut().zip(bytes) {
+        *dst = src;
+    }
+    usize::from_le_bytes(word)
+}
+
 macro_rules! key {
     ($($t:ty),*) => {$(
         impl Key for $t {
@@ -99,9 +109,8 @@ macro_rules! key {
             #[inline(always)]
             fn digit(self, shift: u32, mask: usize) -> usize {
                 // Only the masked low bits are requested, even for keys wider than usize.
-                let shifted = self.checked_shr(shift).unwrap_or(0) as u128;
-                // The mask bounds the result by usize::MAX before conversion.
-                (shifted & mask as u128) as usize
+                let shifted = self.checked_shr(shift).unwrap_or(0);
+                low_word(shifted.to_le_bytes()) & mask
             }
         }
     )*};
@@ -121,12 +130,16 @@ pub const fn signed_64(value: i64) -> u64 {
 
 /// `(high, low)` as one `u64` of the same order as the pair.
 pub const fn pack_32(high: u32, low: u32) -> u64 {
-    ((high as u64) << 32) | low as u64
+    let [a, b, c, d] = high.to_be_bytes();
+    let [e, f, g, h] = low.to_be_bytes();
+    u64::from_be_bytes([a, b, c, d, e, f, g, h])
 }
 
 /// `(high, low)` as one `u128` of the same order as the pair.
 pub const fn pack_64(high: u64, low: u64) -> u128 {
-    ((high as u128) << 64) | low as u128
+    let [a, b, c, d, e, f, g, h] = high.to_be_bytes();
+    let [i, j, k, l, m, n, o, p] = low.to_be_bytes();
+    u128::from_be_bytes([a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p])
 }
 
 /// Threads a parallel sort runs its jobs on.
@@ -549,7 +562,7 @@ impl Count for u32 {
     }
     #[inline(always)]
     fn get(self) -> usize {
-        self as usize
+        low_word(self.to_le_bytes())
     }
 }
 
@@ -721,7 +734,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     workers.run(jobs, &|job| {
         if let Some(it) = survey(&items[range(job)], key) {
             // Workers::run invokes each job at most once.
-            let _ = surveys[job].set(it);
+            surveys[job].get_or_init(|| it);
         }
     });
     // Each chunk is nonempty: rounding up costs fewer than MAX_JOBS

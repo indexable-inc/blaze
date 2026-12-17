@@ -183,7 +183,27 @@ type SansRow = [usize; WIDTH];
 
 impl Col {
     const fn at(self) -> usize {
-        self as usize
+        match self {
+            Self::Std => 0,
+            Self::Alloc => 1,
+            Self::Global => 2,
+            Self::GlobalTests => 3,
+            Self::AllocGlobal => 4,
+            Self::AllocGlobalTests => 5,
+            Self::Implicit => 6,
+            Self::Statics => 7,
+            Self::Clock => 8,
+            Self::Env => 9,
+            Self::Random => 10,
+            Self::Io => 11,
+            Self::NoStd => 12,
+            Self::Unmarked => 13,
+            Self::Breaks => 14,
+            Self::Bare => 15,
+            Self::Locks => 16,
+            Self::LocksNoReason => 17,
+            Self::StoredAllocAdts => 18,
+        }
     }
 
     fn slot(self, row: &mut SansRow) -> &mut usize {
