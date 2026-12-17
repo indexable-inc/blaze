@@ -42,7 +42,10 @@ fn partition(target: &dyn VectorTarget, ty: Ty) -> Ty {
 impl Out<'_, '_, '_> {
     pub(super) fn plan(&mut self, target: &dyn VectorTarget) {
         let view = self.view;
-        self.parts.reserve_exact(view.len());
+        if self.parts.try_reserve_exact(view.len()).is_err() {
+            self.bad_layout = Some("unable to reserve the vector partition plan");
+            return;
+        }
         // Borrow the empty output type column to query the actual selector with
         // candidate operand AND result types. No speculative instructions or copies.
         for &bits in view.tys {
@@ -50,9 +53,9 @@ impl Out<'_, '_, '_> {
             self.func.tys.push(ty.0);
         }
         let projected = View { tys: &self.func.tys, ..view };
-        for i in 0..view.len() {
-            let ty = Ty(view.tys[i]);
-            let part = Ty(projected.tys[i]);
+        for (i, (&bits, &part_bits)) in view.tys.iter().zip(projected.tys).enumerate() {
+            let ty = Ty(bits);
+            let part = Ty(part_bits);
             let op = view.op(i);
             let kind = vector::lowering(op);
             let keep = if part != ty {
@@ -75,9 +78,9 @@ impl Out<'_, '_, '_> {
         self.func.tys.clear();
         // Check operand shapes separately. In particular a scalar reduction may consume
         // several registers, and a select may read a mask that cannot live in a register.
-        for i in 0..view.len() {
+        for (i, &bits) in view.tys.iter().enumerate() {
             let op = view.op(i);
-            let ty = Ty(view.tys[i]);
+            let ty = Ty(bits);
             let part = self.part(i);
             let mut keep = self.kept(i);
             view.each_value(i, |v| {
@@ -95,7 +98,11 @@ impl Out<'_, '_, '_> {
                 }
                 keep &= input.is_vector() && (target.packable(input) || self.kept(v as usize));
             });
-            self.parts[i].keep = keep;
+            let Some(plan) = self.parts.get_mut(i) else {
+                self.bad_layout = Some("missing instruction in the vector partition plan");
+                return;
+            };
+            plan.keep = keep;
             if matches!(op, Op::Jump | Op::Br | Op::Switch) {
                 let mut operands = view.operands(i);
                 if op == Op::Jump {
@@ -113,7 +120,10 @@ impl Out<'_, '_, '_> {
                 }
             } else if keep {
                 view.each_value(i, |v| {
-                    let p = &mut self.parts[v as usize];
+                    let Some(p) = self.parts.get_mut(v as usize) else {
+                        self.bad_layout = Some("missing operand in the vector partition plan");
+                        return;
+                    };
                     if p.ty.is_vector() && target.packable(p.ty) {
                         p.pack = true;
                     }
@@ -127,15 +137,25 @@ impl Out<'_, '_, '_> {
     }
 
     pub(super) fn part(&self, inst: usize) -> Ty {
-        self.parts.get(inst).map_or_else(|| Ty(self.view.tys[inst]).lane(), |p| p.ty)
+        self.parts.get(inst).map_or_else(
+            || self.view.tys.get(inst).copied().map_or(Ty::NONE, |bits| Ty(bits).lane()),
+            |p| p.ty,
+        )
     }
 
     /// One producer can feed both register and scalar parameters on different edges.
     fn plan_edge(&mut self, edge: Target<'_>) {
         let first = self.view.block(edge.block).start;
         for (index, &value) in edge.args.0.iter().enumerate() {
-            let (param, _) = self.param_layout(first + index);
-            let src = &mut self.parts[value as usize];
+            let Some(at) = first.checked_add(index).filter(|&at| at < self.parts.len()) else {
+                self.bad_layout = Some("missing block parameter in the vector partition plan");
+                return;
+            };
+            let (param, _) = self.param_layout(at);
+            let Some(src) = self.parts.get_mut(value as usize) else {
+                self.bad_layout = Some("missing edge argument in the vector partition plan");
+                return;
+            };
             if param.is_vector() {
                 src.pack = true;
             } else if src.keep && src.ty.is_vector() {
@@ -147,7 +167,7 @@ impl Out<'_, '_, '_> {
     /// The block prefix and every incoming edge must agree on both type and arity.
     /// A rejected vector parameter may still have a packable register type for local uses.
     pub(super) fn param_layout(&self, inst: usize) -> (Ty, u32) {
-        let ty = Ty(self.view.tys[inst]);
+        let ty = self.view.tys.get(inst).copied().map_or(Ty::NONE, Ty);
         if !ty.is_vector() {
             return (ty, 1);
         }
@@ -176,7 +196,7 @@ impl Out<'_, '_, '_> {
             let src = self.word(inst, 0);
             let input = self.part(src as usize);
             if input != self.ty_of(src) {
-                return self.store(inst, self.view.flags[inst], input);
+                return self.store(inst, self.view.flags(inst).0, input);
             }
         }
         if !ty.is_vector() {
@@ -200,7 +220,7 @@ impl Out<'_, '_, '_> {
                     let mut acc = self.get(self.word(inst, 0), 0);
                     for k in 0..count {
                         let next = self.piece(src, k);
-                        acc = self.emit(op, self.view.flags[inst], ty, 0, &[acc, next]);
+                        acc = self.emit(op, self.view.flags(inst).0, ty, 0, &[acc, next]);
                     }
                     self.set(inst, acc);
                     return Ok(());
@@ -209,7 +229,7 @@ impl Out<'_, '_, '_> {
             return self.copy(inst, op, ty);
         }
         if op == Op::Load && part != ty {
-            return self.load(inst, self.view.flags[inst], ty, part);
+            return self.load(inst, self.view.flags(inst).0, ty, part);
         }
         self.start_parts(inst);
         if op == Op::Insert && part != ty {
@@ -235,22 +255,26 @@ impl Out<'_, '_, '_> {
     /// register representation immediately after them, dominating every native use.
     pub(super) fn pack_result(&mut self, inst: usize) {
         let Some(&Part { ty, keep, pack, scalar_edge }) = self.parts.get(inst) else { return };
+        let (Ok(old), Some(&bits)) = (u32::try_from(inst), self.view.tys.get(inst)) else {
+            self.bad_layout = Some("unrepresentable vector result instruction");
+            return;
+        };
+        let result = Ty(bits);
         // Edge lists are contiguous in extra. Emit scalar arguments at the
         // definition, before writing any branch, even for a forward reference.
         if keep && scalar_edge {
-            let ty = Ty(self.view.tys[inst]);
-            for lane in 0..ty.lanes() {
-                let scalar = self.extract_lane(inst as u32, lane, ty);
+            for lane in 0..result.lanes() {
+                let scalar = self.extract_lane(old, lane, result);
                 self.push_lane(scalar);
             }
         }
         if keep || !pack {
             return;
         }
-        for k in 0..Ty(self.view.tys[inst]).lanes() / ty.lanes() {
+        for k in 0..result.lanes() / ty.lanes() {
             let mut value = self.raw(Op::Uninit, 0, ty, 0, 0);
             for lane in 0..ty.lanes() {
-                let scalar = self.slot(inst as u32, k * ty.lanes() + lane);
+                let scalar = self.slot(old, k * ty.lanes() + lane);
                 value = self.emit(Op::Insert, 0, ty, 0, &[value, scalar, lane]);
             }
             self.push_lane(value);
@@ -286,7 +310,7 @@ impl Out<'_, '_, '_> {
             }
             let a = self.get(self.word(i, 1), lane);
             let b = self.get(self.word(i, 2), lane);
-            let value = self.emit(Op::Icmp, self.view.flags[i], Ty::I1, self.word(i, 0), &[a, b]);
+            let value = self.emit(Op::Icmp, self.view.flags(i).0, Ty::I1, self.word(i, 0), &[a, b]);
             self.mask_lanes.insert((old, lane), value);
             return value;
         }

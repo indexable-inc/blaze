@@ -41,6 +41,7 @@ use super::{
     decode::{BoolMode, IntMode::Narrow, const_i64},
     SimplifyError,
     alias::provably_noalias_bases,
+    counted::{edge_args_in, else_edge_at},
     dce::{
         EdgeEdit, EmitVal, NONE, ValFixup, apply_val_fixups, copy_recording_fixups,
         copy_remapped_with_edges, filled, for_each_use, push_bin_emit,
@@ -213,7 +214,7 @@ fn push_select_emit<A: Allocator>(
 fn push_load<A: Allocator>(func: &mut Func<A>, ty: Ty, ptr: u32, off: i32, attr: u32) -> u32 {
     let at = to_u32(func.extra.len());
     func.extra.push(ptr);
-    func.extra.push(off as u32);
+    func.extra.push(u32::from_le_bytes(off.to_le_bytes()));
     push_inst(func, Op::Load, Flags::NONE, ty, at, attr)
 }
 
@@ -227,7 +228,7 @@ fn push_load_emit<A: Allocator>(
 ) -> u32 {
     let at = to_u32(func.extra.len());
     push_emit_val(func, ptr, fixups);
-    func.extra.push(off as u32);
+    func.extra.push(u32::from_le_bytes(off.to_le_bytes()));
     push_inst(func, Op::Load, Flags::NONE, ty, at, attr)
 }
 
@@ -805,7 +806,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             let bat = to_idx(at_u32(view.data, pre_term));
             let t_blk = at_u32(view.extra, bat + 1);
             let t_argc = to_idx(at_u32(view.extra, bat + 2));
-            let e_at = bat + 3 + t_argc;
+            let e_at = else_edge_at(view, bat, t_argc)?;
             let e_blk = at_u32(view.extra, e_at);
             let e_argc = to_idx(at_u32(view.extra, e_at + 1));
             if t_blk == outer_hdr && e_blk != outer_hdr && t_argc == oh_params.len() {
@@ -839,7 +840,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 let cond_v = to_idx(at_u32(view.extra, bat));
                 let t_blk = at_u32(view.extra, bat + 1);
                 let t_argc = to_idx(at_u32(view.extra, bat + 2));
-                let e_at = bat + 3 + t_argc;
+                let e_at = else_edge_at(view, bat, t_argc)?;
                 let e_blk = at_u32(view.extra, e_at);
                 let e_argc = to_idx(at_u32(view.extra, e_at + 1));
 
@@ -887,7 +888,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 let cond_v = to_idx(at_u32(view.extra, bat));
                 let t_blk = at_u32(view.extra, bat + 1);
                 let t_argc = to_idx(at_u32(view.extra, bat + 2));
-                let e_at = bat + 3 + t_argc;
+                let e_at = else_edge_at(view, bat, t_argc)?;
                 let e_blk = at_u32(view.extra, e_at);
                 let e_argc = to_idx(at_u32(view.extra, e_at + 1));
                 let (back_at, outer_exit, ex_at, ex_argc, cont_on_then) =
@@ -901,10 +902,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 if outer_exit == outer_latch || at_u32(&inst_block, cond_v) != outer_latch {
                     continue;
                 }
-                let mut ex_args: Vec<u32, A> = Vec::with_capacity_in(ex_argc, alloc);
-                for k in 0..ex_argc {
-                    ex_args.push(at_u32(view.extra, ex_at + k));
-                }
+                let ex_args = edge_args_in(view, ex_at, ex_argc, alloc)?;
                 (
                     OuterShape::Rotated { outer_hdr, outer_exit, outer_exit_args: ex_args },
                     back_at,
@@ -994,17 +992,14 @@ fn detect_amac_nest<A: Allocator + Copy>(
             let jat = to_idx(at_u32(view.data, ob_term));
             let ih = at_u32(view.extra, jat);
             let argc = to_idx(at_u32(view.extra, jat + 1));
-            let mut init: Vec<u32, A> = Vec::with_capacity_in(argc, alloc);
-            for k in 0..argc {
-                init.push(at_u32(view.extra, jat + 2 + k));
-            }
+            let init = edge_args_in(view, jat + 2, argc, alloc)?;
             (ih, init, None)
         } else if view.op(ob_term) == Op::Br {
             let bat = to_idx(at_u32(view.data, ob_term));
             let gv = at_u32(view.extra, bat);
             let t_blk = at_u32(view.extra, bat + 1);
             let t_argc = to_idx(at_u32(view.extra, bat + 2));
-            let e_at = bat + 3 + t_argc;
+            let e_at = else_edge_at(view, bat, t_argc)?;
             let e_blk = at_u32(view.extra, e_at);
             let e_argc = to_idx(at_u32(view.extra, e_at + 1));
             let (ih, i_at, i_argc, s_argc, enter_is_then) =
@@ -1018,10 +1013,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             if s_argc != ol_params.len() {
                 continue;
             }
-            let mut init: Vec<u32, A> = Vec::with_capacity_in(i_argc, alloc);
-            for k in 0..i_argc {
-                init.push(at_u32(view.extra, i_at + k));
-            }
+            let init = edge_args_in(view, i_at, i_argc, alloc)?;
             (ih, init, Some((gv, enter_is_then)))
         } else {
             continue;
@@ -1060,7 +1052,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             let ic = at_u32(view.extra, bat);
             let t_blk = at_u32(view.extra, bat + 1);
             let t_argc = to_idx(at_u32(view.extra, bat + 2));
-            let e_at = bat + 3 + t_argc;
+            let e_at = else_edge_at(view, bat, t_argc)?;
             let e_blk = at_u32(view.extra, e_at);
             let e_argc = to_idx(at_u32(view.extra, e_at + 1));
             let (n_at, x_at, inverted) = if t_blk == inner_hdr
@@ -1078,14 +1070,8 @@ fn detect_amac_nest<A: Allocator + Copy>(
             } else {
                 continue;
             };
-            let mut next_a: Vec<u32, A> = Vec::with_capacity_in(ih_params.len(), alloc);
-            for k in 0..ih_params.len() {
-                next_a.push(at_u32(view.extra, n_at + k));
-            }
-            let mut exit_a: Vec<u32, A> = Vec::with_capacity_in(ol_params.len(), alloc);
-            for k in 0..ol_params.len() {
-                exit_a.push(at_u32(view.extra, x_at + k));
-            }
+            let next_a = edge_args_in(view, n_at, ih_params.len(), alloc)?;
+            let exit_a = edge_args_in(view, x_at, ol_params.len(), alloc)?;
             (
                 InnerShape::SingleBlock { inner_hdr, inner_cond: ic, inner_cond_inverted: inverted },
                 next_a,
@@ -1100,7 +1086,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             let ic = at_u32(view.extra, bat);
             let t_blk = at_u32(view.extra, bat + 1);
             let t_argc = to_idx(at_u32(view.extra, bat + 2));
-            let e_at = bat + 3 + t_argc;
+            let e_at = else_edge_at(view, bat, t_argc)?;
             let e_blk = at_u32(view.extra, e_at);
             let e_argc = to_idx(at_u32(view.extra, e_at + 1));
             let (inner_body, x_at, inverted) = if e_blk == outer_latch
@@ -1128,10 +1114,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             {
                 continue;
             }
-            let mut exit_a: Vec<u32, A> = Vec::with_capacity_in(ol_params.len(), alloc);
-            for k in 0..ol_params.len() {
-                exit_a.push(at_u32(view.extra, x_at + k));
-            }
+            let exit_a = edge_args_in(view, x_at, ol_params.len(), alloc)?;
 
             let ib_term = view.terminator(Block(inner_body));
             if inner_back1 == NONE && inner_back0 == inner_body && view.op(ib_term) == Op::Jump {
@@ -1141,10 +1124,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 {
                     continue;
                 }
-                let mut next_a: Vec<u32, A> = Vec::with_capacity_in(ih_params.len(), alloc);
-                for k in 0..ih_params.len() {
-                    next_a.push(at_u32(view.extra, jat + 2 + k));
-                }
+                let next_a = edge_args_in(view, jat + 2, ih_params.len(), alloc)?;
                 (
                     InnerShape::HeaderBody { inner_hdr, inner_body, inner_cond: ic, inner_cond_inverted: inverted },
                     next_a,
@@ -1174,10 +1154,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     {
                         continue;
                     }
-                    let mut na: Vec<u32, A> = Vec::with_capacity_in(ih_params.len(), alloc);
-                    for k in 0..ih_params.len() {
-                        na.push(at_u32(view.extra, mjat + 2 + k));
-                    }
+                    let na = edge_args_in(view, mjat + 2, ih_params.len(), alloc)?;
                     (Some(mb), na)
                 } else {
                     (None, Vec::new_in(alloc))
@@ -1194,10 +1171,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                         if target_argc != join_argc {
                             return None;
                         }
-                        let mut args: Vec<u32, A> = Vec::with_capacity_in(join_argc, alloc);
-                        for k in 0..join_argc {
-                            args.push(at_u32(view.extra, target_args_at + k));
-                        }
+                        let args = edge_args_in(view, target_args_at, join_argc, alloc)?;
                         Some((None, inner_body, args))
                     } else {
                         let arm = target_blk;
@@ -1224,10 +1198,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                         {
                             return None;
                         }
-                        let mut args: Vec<u32, A> = Vec::with_capacity_in(join_argc, alloc);
-                        for k in 0..join_argc {
-                            args.push(at_u32(view.extra, ajat + 2 + k));
-                        }
+                        let args = edge_args_in(view, ajat + 2, join_argc, alloc)?;
                         Some((Some(arm), arm, args))
                     }
                 };
@@ -1236,7 +1207,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 let branch_cond = at_u32(view.extra, b_at);
                 let bt_blk = at_u32(view.extra, b_at + 1);
                 let bt_argc = to_idx(at_u32(view.extra, b_at + 2));
-                let be_at = b_at + 3 + bt_argc;
+                let be_at = else_edge_at(view, b_at, bt_argc)?;
                 let be_blk = at_u32(view.extra, be_at);
                 let be_argc = to_idx(at_u32(view.extra, be_at + 1));
 
@@ -2290,11 +2261,11 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
             if let Some(pf_id) = prefetch_id {
                 for (li, &ld_inst) in wave_loads.iter().enumerate() {
                     let lat = to_idx(at_u32(view.data, ld_inst));
-                    let load_off = at_u32(view.extra, lat + 1) as i32;
+                    let load_off = i32::from_le_bytes(at_u32(view.extra, lat + 1).to_le_bytes());
                     if let Some(safe_ptrs) = safe_ptrs_per_load.get(li) {
                         for &sp in safe_ptrs.iter() {
                             let pf_ptr = if load_off != 0 {
-                                let off_c = push_iconst_full(func, Ty::I64, i64::from(load_off) as u64);
+                                let off_c = push_iconst_full(func, Ty::I64, u64::from_le_bytes(i64::from(load_off).to_le_bytes()));
                                 EmitVal::New(push_bin_emit(
                                     func,
                                     Op::PtrAdd,
@@ -2317,7 +2288,7 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
             // Issue all `K` parallel loads for wave `w` back-to-back!
             for (li, &ld_inst) in wave_loads.iter().enumerate() {
                 let lat = to_idx(at_u32(view.data, ld_inst));
-                let load_off = at_u32(view.extra, lat + 1) as i32;
+                let load_off = i32::from_le_bytes(at_u32(view.extra, lat + 1).to_le_bytes());
                 let ty = Ty(at_u16(view.tys, ld_inst));
                 let attr = at_u32(view.attrs, ld_inst);
                 if let Some(safe_ptrs) = safe_ptrs_per_load.get(li) {
@@ -2663,7 +2634,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 if let OuterIvKind::Pointer { stride } = plan.iv_kind {
                     let lat = to_idx(at_u32(view.data, inst));
                     let orig_ptr = at_u32(view.extra, lat);
-                    let orig_off = at_u32(view.extra, lat + 1) as i32;
+                    let orig_off = i32::from_le_bytes(at_u32(view.extra, lat + 1).to_le_bytes());
                     if orig_ptr == plan.iv_inst {
                         let all_fit = (0..k_width).all(|lane| {
                             let off_bytes = u64::from(to_u32(lane)).saturating_mul(stride);

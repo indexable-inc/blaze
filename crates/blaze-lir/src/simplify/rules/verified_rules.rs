@@ -369,29 +369,22 @@ const _: () = {
         if haystack.len() < prefix.len() {
             return false;
         }
-        let mut i = 0;
-        while i < prefix.len() {
-            if haystack[i] != prefix[i] {
+        let mut rest = haystack;
+        let mut expected = prefix;
+        while let [head, tail @ ..] = expected {
+            let [actual, next @ ..] = rest else { return false };
+            if *head != *actual {
                 return false;
             }
-            i += 1;
+            rest = next;
+            expected = tail;
         }
         true
     }
 
     const fn ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
-        if haystack.len() < suffix.len() {
-            return false;
-        }
-        let off = haystack.len() - suffix.len();
-        let mut i = 0;
-        while i < suffix.len() {
-            if haystack[off + i] != suffix[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        haystack.len() >= suffix.len()
+            && starts_with(haystack.split_at(haystack.len() - suffix.len()).1, suffix)
     }
 
     assert!(VERIFIED_AIR_REWRITE_RULES.len() == VerifiedRuleId::COUNT);
@@ -402,50 +395,57 @@ const _: () = {
 
     // A collision-free hash for this generated table. Fail closed on new collisions.
     let mut seen = [false; 1024];
-    let mut i = 0;
-    while i < VERIFIED_AIR_REWRITE_RULES.len() {
-        let r = &VERIFIED_AIR_REWRITE_RULES[i];
+    let mut remaining = VERIFIED_AIR_REWRITE_RULES;
+    while let [r, rest @ ..] = remaining {
+        remaining = rest;
         assert!(!r.name.is_empty());
         assert!(!r.category.is_empty() && !r.lhs.is_empty() && !r.rhs.is_empty());
         assert!(!r.precond.is_empty() && r.cost_delta > 0);
         assert!(starts_with(r.lean_proof.as_bytes(), b"BlazeSemantics.RewriteVerify.rule_"));
         assert!(ends_with(r.lean_proof.as_bytes(), b"_sound"));
         let mut slot = 0usize;
-        let mut j = 0;
-        while j < r.name.len() {
-            slot = (slot * 31 + r.name.as_bytes()[j] as usize) % seen.len();
-            j += 1;
+        let mut name = r.name.as_bytes();
+        while let [byte, rest @ ..] = name {
+            slot = (slot * 31 + *byte as usize) % seen.len();
+            name = rest;
         }
-        assert!(!seen[slot], "duplicate verified rule name or name hash collision");
-        seen[slot] = true;
-        i += 1;
+        let (_, bucket) = seen.split_at_mut(slot);
+        assert!(matches!(bucket, [false, ..]), "duplicate verified rule name or name hash collision");
+        if let [entry, ..] = bucket {
+            *entry = true;
+        }
     }
 
     // Verify `verified_rules.blzrules` has exactly 30 `rule ` lines in 1-to-1 name order.
-    let bytes = VERIFIED_RULES_BLZRULES.as_bytes();
-    let mut pos = 0;
-    let mut rule_idx = 0;
-    while pos < bytes.len() {
-        let start = pos;
-        while pos < bytes.len() && bytes[pos] != b'\n' {
-            pos += 1;
+    let mut bytes = VERIFIED_RULES_BLZRULES.as_bytes();
+    let mut rules = VERIFIED_AIR_REWRITE_RULES;
+    while !bytes.is_empty() {
+        let mut rest = bytes;
+        while let [byte, next @ ..] = rest {
+            if *byte == b'\n' {
+                break;
+            }
+            rest = next;
         }
-        let end = if pos > start && bytes[pos - 1] == b'\r' { pos - 1 } else { pos };
-        if pos < bytes.len() && bytes[pos] == b'\n' {
-            pos += 1;
-        }
-        let line = bytes.split_at(start).1.split_at(end - start).0;
+        let (line, tail) = bytes.split_at(bytes.len() - rest.len());
+        bytes = match tail {
+            [_, next @ ..] => next,
+            [] => tail,
+        };
+        let line = if let [content @ .., b'\r'] = line { content } else { line };
         if starts_with(line, b"rule ") {
-            assert!(rule_idx < VERIFIED_AIR_REWRITE_RULES.len());
-            let name_bytes = VERIFIED_AIR_REWRITE_RULES[rule_idx].name.as_bytes();
-            let after_prefix = line.split_at(5).1;
-            assert!(starts_with(after_prefix, name_bytes));
-            assert!(after_prefix.len() > name_bytes.len() && after_prefix[name_bytes.len()] == b' ');
-            assert!(ends_with(line, VERIFIED_AIR_REWRITE_RULES[rule_idx].lean_proof.as_bytes()));
-            rule_idx += 1;
+            assert!(!rules.is_empty());
+            if let [rule, next @ ..] = rules {
+                let name = rule.name.as_bytes();
+                let after_prefix = line.split_at(5).1;
+                assert!(starts_with(after_prefix, name));
+                assert!(matches!(after_prefix.split_at(name.len()).1, [b' ', ..]));
+                assert!(ends_with(line, rule.lean_proof.as_bytes()));
+                rules = next;
+            }
         }
     }
-    assert!(rule_idx == VerifiedRuleId::COUNT);
+    assert!(rules.is_empty());
 };
 
 /// Read-only environment supplied by `simplify::rules` so [`apply_verified_rules`] performs
@@ -499,8 +499,9 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
     inst: usize,
     env: &E,
 ) -> Option<VerifiedRewriteHit> {
+    let Ok(inst_id) = u32::try_from(inst) else { return None };
     let op = view.op(inst);
-    let ty = view.ty(Value(inst as u32));
+    let ty = view.ty(Value(inst_id));
     if !ty.is_scalar() || !ty.is_int() {
         return None;
     }
@@ -822,7 +823,7 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
             if let Some(mask_val) = rconst {
                 if let Some((_x, k)) = env.match_binary_const(lhs, Op::Shl) {
                     if k < u128::from(max_verified_shift) {
-                        let expected_mask = (wmask << (k as u32)) & wmask;
+                        let expected_mask = (wmask << k) & wmask;
                         if mask_val == expected_mask {
                             return Some(VerifiedRewriteHit {
                                 rule: VerifiedRuleId::ShlMaskRedundant,
@@ -925,15 +926,18 @@ fn match_verified_rule<E: VerifiedRuleEnv>(
         }
         Op::Not => {
             let inner = env.resolve_alias(o.value().0);
-            let inner_op = view.op(inner as usize);
+            let Ok(inner) = usize::try_from(inner) else { return None };
+            let inner_op = view.op(inner);
             // Rules 17 & 18: De Morgan's laws `~(~x & ~y) => x | y` and `~(~x | ~y) => x & y`.
             if matches!(inner_op, Op::And | Op::Or) {
-                let mut io = view.operands(inner as usize);
+                let mut io = view.operands(inner);
                 let l = env.resolve_alias(io.value().0);
                 let r = env.resolve_alias(io.value().0);
-                if view.op(l as usize) == Op::Not && view.op(r as usize) == Op::Not {
-                    let x = env.resolve_alias(view.operands(l as usize).value().0);
-                    let y = env.resolve_alias(view.operands(r as usize).value().0);
+                let Ok(l) = usize::try_from(l) else { return None };
+                let Ok(r) = usize::try_from(r) else { return None };
+                if view.op(l) == Op::Not && view.op(r) == Op::Not {
+                    let x = env.resolve_alias(view.operands(l).value().0);
+                    let y = env.resolve_alias(view.operands(r).value().0);
                     let (rule, out_op) = if inner_op == Op::And {
                         (VerifiedRuleId::DemorganAnd, Op::Or)
                     } else {
@@ -1014,10 +1018,11 @@ fn match_sub_add_cancel<E: VerifiedRuleEnv>(
     other: u32,
     env: &E,
 ) -> Option<(u32, bool)> {
-    if view.op(sub_cand as usize) != Op::Sub {
+    let Ok(sub_cand) = usize::try_from(sub_cand) else { return None };
+    if view.op(sub_cand) != Op::Sub {
         return None;
     }
-    let mut so = view.operands(sub_cand as usize);
+    let mut so = view.operands(sub_cand);
     let sx = env.resolve_alias(so.value().0);
     let sy = env.resolve_alias(so.value().0);
     let (eq, col) = env.vars_equal(sy, other);
@@ -1040,10 +1045,11 @@ fn match_add_sub_cancel<E: VerifiedRuleEnv>(
             }
         }
     }
-    if view.op(add_cand as usize) != Op::Add {
+    let Ok(add_cand) = usize::try_from(add_cand) else { return None };
+    if view.op(add_cand) != Op::Add {
         return None;
     }
-    let mut ao = view.operands(add_cand as usize);
+    let mut ao = view.operands(add_cand);
     let ax = env.resolve_alias(ao.value().0);
     let ay = env.resolve_alias(ao.value().0);
     let (eq_y, col_y) = env.vars_equal(ay, sub_rhs);
@@ -1063,13 +1069,15 @@ fn match_and_or_not_select<E: VerifiedRuleEnv>(
     b: u32,
     env: &E,
 ) -> Option<(u32, bool)> {
-    if view.op(a as usize) != Op::And || view.op(b as usize) != Op::And {
+    let Ok(a) = usize::try_from(a) else { return None };
+    let Ok(b) = usize::try_from(b) else { return None };
+    if view.op(a) != Op::And || view.op(b) != Op::And {
         return None;
     }
-    let mut ao = view.operands(a as usize);
+    let mut ao = view.operands(a);
     let a0 = env.resolve_alias(ao.value().0);
     let a1 = env.resolve_alias(ao.value().0);
-    let mut bo = view.operands(b as usize);
+    let mut bo = view.operands(b);
     let b0 = env.resolve_alias(bo.value().0);
     let b1 = env.resolve_alias(bo.value().0);
 
@@ -1085,15 +1093,17 @@ fn match_and_or_not_select<E: VerifiedRuleEnv>(
         if !x_eq {
             continue;
         }
-        if view.op(y2 as usize) == Op::Not {
-            let y2_inner = env.resolve_alias(view.operands(y2 as usize).value().0);
+        let Ok(y2_idx) = usize::try_from(y2) else { return None };
+        if view.op(y2_idx) == Op::Not {
+            let y2_inner = env.resolve_alias(view.operands(y2_idx).value().0);
             let (y_eq, y_col) = env.vars_equal(y, y2_inner);
             if y_eq {
                 return Some((x, x_col || y_col));
             }
         }
-        if view.op(y as usize) == Op::Not {
-            let y_inner = env.resolve_alias(view.operands(y as usize).value().0);
+        let Ok(y_idx) = usize::try_from(y) else { return None };
+        if view.op(y_idx) == Op::Not {
+            let y_inner = env.resolve_alias(view.operands(y_idx).value().0);
             let (y_eq, y_col) = env.vars_equal(y2, y_inner);
             if y_eq {
                 return Some((x, x_col || y_col));

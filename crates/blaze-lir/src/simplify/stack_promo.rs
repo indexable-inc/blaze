@@ -60,7 +60,7 @@ enum Edit {
 
 // Layout fields are usize. In particular i8(-1) must not become 255 bytes.
 fn layout_word(view: &View<'_>, value: u32) -> Option<u128> {
-    if Ty(view.tys[to_idx(value)]) != Ty::int(view.head.ptr_bits)? {
+    if Ty(*view.tys.get(to_idx(value))?) != Ty::int(view.head.ptr_bits)? {
         return None;
     }
     constant_of(view, value)
@@ -95,7 +95,7 @@ fn layout(
 // block parameter with one unrelated incoming pointer must retain its free.
 fn matching_free(view: &View<'_>, args: &[u32], ptr_arg: usize, edits: &[Edit]) -> Option<u32> {
     let base = *args.get(ptr_arg)?;
-    let Edit::Slot { size, align, sized_free, .. } = edits[to_idx(base)] else {
+    let Edit::Slot { size, align, sized_free, .. } = *edits.get(to_idx(base))? else {
         return None;
     };
     // The symbol classifier maps both free and __rust_dealloc to Dealloc.
@@ -104,8 +104,8 @@ fn matching_free(view: &View<'_>, args: &[u32], ptr_arg: usize, edits: &[Edit]) 
         return (args.len() == 1).then_some(base);
     }
     if ptr_arg == 0 && args.len() == 3
-        && layout_word(view, args[1]) == Some(u128::from(size))
-        && layout_word(view, args[2]) == Some(1u128 << align)
+        && layout_word(view, *args.get(1)?) == Some(u128::from(size))
+        && layout_word(view, *args.get(2)?) == Some(1u128 << align)
     {
         return Some(base);
     }
@@ -127,7 +127,7 @@ fn analyze<A: Allocator + Copy>(
     edits: &[Edit],
     refused: &mut [Refusal],
     alloc: A,
-) {
+) -> Option<()> {
     // Every block on a cycle lies in the RPO interval of a retreating
     // edge. Overestimate those intervals even for irreducible control flow.
     // Confine a loan created there to its defining block, including its free.
@@ -138,18 +138,24 @@ fn analyze<A: Allocator + Copy>(
         for &succ in cfg.succs(block) {
             earliest = earliest.min(cfg.rpo_num(succ));
         }
-        cyclic[to_idx(block)] = earliest <= rank;
+        *cyclic.get_mut(to_idx(block))? = earliest <= rank;
     }
     if cyclic.contains(&true) {
         let owner = owners(view, &alloc);
         for inst in 0..view.len() {
+            let current = *owner.get(inst)?;
+            let repeated_free = *cyclic.get(to_idx(current))? && matches!(edits.get(inst)?, Edit::Free(_));
+            let mut complete = true;
             for_each_use(view, inst, |v| {
-                let source = owner[to_idx(v)];
-                let repeated_free = cyclic[to_idx(owner[inst])] && matches!(edits[inst], Edit::Free(_));
-                if source != owner[inst] && (cyclic[to_idx(source)] || repeated_free) {
-                    refused[to_idx(v)] = Refusal::Loop;
+                let Some((&source, reason)) = owner.get(to_idx(v)).zip(refused.get_mut(to_idx(v))) else {
+                    complete = false;
+                    return;
+                };
+                if source != current && (cyclic.get(to_idx(source)).copied().unwrap_or(true) || repeated_free) {
+                    *reason = Refusal::Loop;
                 }
             });
+            if !complete { return None; }
         }
     }
     // Verification skips dominance checks in unreachable blocks. Treat any
@@ -157,17 +163,29 @@ fn analyze<A: Allocator + Copy>(
     for b in 0..view.blocks() {
         if !cfg.is_reachable(to_u32(b)) {
             for inst in view.block(Block(to_u32(b))) {
-                refused[inst] = Refusal::Escape;
-                for_each_use(view, inst, |v| refused[to_idx(v)] = Refusal::Escape);
+                *refused.get_mut(inst)? = Refusal::Escape;
+                let mut complete = true;
+                for_each_use(view, inst, |v| {
+                    if let Some(slot) = refused.get_mut(to_idx(v)) {
+                        *slot = Refusal::Escape;
+                    } else {
+                        complete = false;
+                    }
+                });
+                if !complete { return None; }
             }
         }
     }
     for &block in cfg.rpo.iter().rev() {
         for inst in view.block(Block(block)).rev() {
-            let reason = refused[inst];
+            let reason = *refused.get(inst)?;
+            let mut complete = true;
             let mut reject = |v: u32, why: Refusal| {
-                let slot = &mut refused[to_idx(v)];
-                *slot = (*slot).max(why);
+                if let Some(slot) = refused.get_mut(to_idx(v)) {
+                    *slot = (*slot).max(why);
+                } else {
+                    complete = false;
+                }
             };
             let mut operands = view.operands(inst);
             match view.op(inst) {
@@ -187,7 +205,7 @@ fn analyze<A: Allocator + Copy>(
                     let a = operands.value().index();
                     let b = operands.value().index();
                     let null_check = |p: usize, q: usize| {
-                        if !matches!(edits[p], Edit::Slot { .. }) || view.op(q) != Op::Null {
+                        if !matches!(edits.get(p), Some(Edit::Slot { .. })) || view.op(q) != Op::Null {
                             return false;
                         }
                         // A slot always succeeds. Preserve observable OOM
@@ -195,7 +213,7 @@ fn analyze<A: Allocator + Copy>(
                         let mut call = view.operands(p);
                         let _ = call.reference();
                         let sig = view.sig(call.sig());
-                        view.facts(&sig.rets[0]).is_some_and(|facts| {
+                        sig.rets.first().and_then(|ret| view.facts(ret)).is_some_and(|facts| {
                             facts.bits & ParamFactsRec::NONNULL != 0
                         })
                     };
@@ -206,21 +224,34 @@ fn analyze<A: Allocator + Copy>(
                         reject(to_u32(b), Refusal::Escape);
                     }
                 }
-                Op::Call if reason == Refusal::None && matches!(edits[inst], Edit::Free(_)) => {}
+                Op::Call if reason == Refusal::None && matches!(edits.get(inst)?, Edit::Free(_)) => {}
                 Op::Jump | Op::Br | Op::Switch => {
                     // The condition/scrutinee is an integer. Only edge arguments
                     // can carry pointers.
+                    let on_cycle = *cyclic.get(to_idx(block))?;
                     each(view, inst, |item| {
                         if let Item::Edge(edge) = item {
                             if let Some((start, count)) = edge.args {
                                 let first = view.block(Block(edge.block)).start;
-                                for (k, &v) in view.extra[start..start + count].iter().enumerate() {
-                                    let why = if cyclic[to_idx(block)] {
+                                let Some(args) = view.extra.get(start..).and_then(|tail| tail.get(..count)) else {
+                                    complete = false;
+                                    return;
+                                };
+                                for (k, &v) in args.iter().enumerate() {
+                                    let why = if on_cycle {
                                         Refusal::Loop
                                     } else {
-                                        refused[first + k]
+                                        let Some(&why) = first.checked_add(k).and_then(|i| refused.get(i)) else {
+                                            complete = false;
+                                            return;
+                                        };
+                                        why
                                     };
-                                    refused[to_idx(v)] = refused[to_idx(v)].max(why);
+                                    let Some(slot) = refused.get_mut(to_idx(v)) else {
+                                        complete = false;
+                                        return;
+                                    };
+                                    *slot = (*slot).max(why);
                                 }
                             }
                         }
@@ -258,8 +289,10 @@ fn analyze<A: Allocator + Copy>(
                     for_each_use(view, inst, |v| reject(v, Refusal::Escape));
                 }
             }
+            if !complete { return None; }
         }
     }
+    Some(())
 }
 
 /// Promote fixed layouts up to 256 bytes and alignment 16. The classifier
@@ -269,9 +302,12 @@ pub fn stack_promo<A: Allocator + Copy>(
     classify: impl Fn(u32, usize) -> StackAllocRole,
     alloc: A,
 ) -> Result<StackPromoOutput<A>, SimplifyError> {
+    let invalid = |inst| SimplifyError::Refused {
+        inst, what: "stack promotion index outside its column",
+    };
     let mut stats = StackPromoStats::default();
     let mut edits = filled(view.len(), Edit::Keep, &alloc);
-    for inst in 0..view.len() {
+    for (inst, slot) in edits.iter_mut().enumerate() {
         if view.op(inst) != Op::Call {
             continue;
         }
@@ -289,7 +325,8 @@ pub fn stack_promo<A: Allocator + Copy>(
             ) => continue,
         };
         stats.candidates += 1;
-        if Ty(view.tys[inst]) != Ty::PTR
+        if Ty(*view.tys.get(inst).ok_or_else(|| invalid(inst))?) != Ty::PTR
+            || sig.rets.is_empty()
             || sig.bits != 0
             || sig.params.iter().chain(sig.rets).any(|p| p.kind != ParamKind::Value.to_byte())
         {
@@ -297,13 +334,13 @@ pub fn stack_promo<A: Allocator + Copy>(
         } else if let Some(edit @ Edit::Slot { size, align, .. }) =
             layout(&view, args, size, align, zeroed)
         {
-            if view.facts(&sig.rets[0]).is_some_and(|facts| {
+            if sig.rets.first().and_then(|ret| view.facts(ret)).is_some_and(|facts| {
                 facts.align > align || facts.deref > u64::from(size) || facts.range != 0
             }) {
                 stats.refused_escape += 1;
                 continue;
             }
-            edits[inst] = edit;
+            *slot = edit;
         } else {
             stats.refused_size_or_align += 1;
         }
@@ -314,7 +351,7 @@ pub fn stack_promo<A: Allocator + Copy>(
     // Definitions can follow their uses in layout order. Resolve frees only
     // after all candidates have been collected.
     for inst in 0..view.len() {
-        if view.op(inst) != Op::Call || !Ty(view.tys[inst]).is_none() {
+        if view.op(inst) != Op::Call || !Ty(*view.tys.get(inst).ok_or_else(|| invalid(inst))?).is_none() {
             continue;
         }
         let mut operands = view.operands(inst);
@@ -326,22 +363,22 @@ pub fn stack_promo<A: Allocator + Copy>(
                 continue;
             }
             if let Some(base) = matching_free(&view, args, ptr_arg, &edits) {
-                edits[inst] = Edit::Free(base);
+                *edits.get_mut(inst).ok_or_else(|| invalid(inst))? = Edit::Free(base);
             }
         }
     }
 
     let cfg = CfgAnalysis::build(&view, alloc);
     let mut refused = filled(view.len(), Refusal::None, &alloc);
-    analyze(&view, &cfg, &edits, &mut refused, alloc);
+    analyze(&view, &cfg, &edits, &mut refused, alloc).ok_or_else(|| invalid(0))?;
     // A parked coroutine needs frame storage. Naked functions have no prologue.
     let no_slot = view.ops.contains(&Op::Suspend.to_byte()) || view.head.attrs & FnAttrs::NAKED != 0;
-    for (inst, edit) in edits.iter().enumerate() {
+    for (edit, reason) in edits.iter().zip(refused.iter_mut()) {
         if let Edit::Slot { .. } = edit {
             if no_slot {
-                refused[inst] = Refusal::Escape;
+                *reason = Refusal::Escape;
             }
-            match refused[inst] {
+            match *reason {
                 Refusal::None => stats.promoted += 1,
                 Refusal::Escape => stats.refused_escape += 1,
                 Refusal::Loop => stats.refused_loop += 1,
@@ -358,10 +395,10 @@ pub fn stack_promo<A: Allocator + Copy>(
     let mut next = 0u32;
     for (inst, edit) in edits.iter_mut().enumerate() {
         let width = match *edit {
-            Edit::Slot { zeroed, .. } if refused[inst] == Refusal::None => {
+            Edit::Slot { zeroed, .. } if refused.get(inst) == Some(&Refusal::None) => {
                 if zeroed { 4 } else { 1 }
             }
-            Edit::Free(base) if refused[to_idx(base)] == Refusal::None => {
+            Edit::Free(base) if refused.get(to_idx(base)) == Some(&Refusal::None) => {
                 stats.deallocs_elided += 1;
                 continue;
             }
@@ -370,7 +407,7 @@ pub fn stack_promo<A: Allocator + Copy>(
                 1
             }
         };
-        values[inst] = next;
+        *values.get_mut(inst).ok_or_else(|| invalid(inst))? = next;
         next = next.checked_add(width).ok_or(SimplifyError::Refused {
             inst, what: "too many values after stack promotion",
         })?;
@@ -379,9 +416,9 @@ pub fn stack_promo<A: Allocator + Copy>(
     clear_code_columns(&mut func);
     for b in 0..view.blocks() {
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(view.block_kinds[b]);
+        func.block_kinds.push(*view.block_kinds.get(b).ok_or_else(|| invalid(0))?);
         for inst in view.block(Block(to_u32(b))) {
-            match edits[inst] {
+            match *edits.get(inst).ok_or_else(|| invalid(inst))? {
                 Edit::Keep => {
                     copy_remapped_checked(&view, inst, &values, None, &mut func)?;
                 }
@@ -389,7 +426,7 @@ pub fn stack_promo<A: Allocator + Copy>(
                 Edit::Slot { size, align, zeroed, .. } => {
                     let slot = to_u32(func.slots.len());
                     func.slots.push(SlotRec { size, align, kind: SlotKind::Temp as u8, pad: [0; 2] });
-                    let loc = view.locs[inst];
+                    let loc = *view.locs.get(inst).ok_or_else(|| invalid(inst))?;
                     let ptr = push_inst_at(&mut func, Op::SlotAddr, Flags::NONE, Ty::PTR, slot, 0, loc);
                     if zeroed {
                         let bits = view.head.ptr_bits;

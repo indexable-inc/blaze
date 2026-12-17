@@ -299,25 +299,26 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
             return None;
         }
         let mut args = [NONE; 4];
-        for k in 0..argc {
+        for (k, slot) in args.iter_mut().take(argc).enumerate() {
             let v = *view.extra.get(start.checked_add(3)?.checked_add(k)?)?;
             let arg_ty = Ty(at(view.tys, to_idx(v), 0));
             // Exclude pointer & compound arguments so memory stores never invalidate pure call PRE.
             if arg_ty.is_ptr() || (!arg_ty.is_scalar() && !arg_ty.is_vector()) {
                 return None;
             }
-            args[k] = v;
+            *slot = v;
         }
+        let [a, b, c, d] = args;
         return Some(ExprKey {
             op_byte,
             ty_raw,
             argc: u8::try_from(argc).ok()?,
             aux: ref_id,
             aux2: sig_id,
-            a: args[0],
-            b: args[1],
-            c: args[2],
-            d: args[3],
+            a,
+            b,
+            c,
+            d,
         });
     }
 
@@ -638,29 +639,29 @@ impl PhiAlias {
     };
 }
 
-fn resolve_phi(mut value: ExprVal, live: &[bool], aliases: &mut [PhiAlias]) -> ExprVal {
+fn resolve_phi(mut value: ExprVal, live: &[bool], aliases: &mut [PhiAlias]) -> Option<ExprVal> {
     let mut path: ExprVal = value;
     while let ExprVal::Phi(id) = value {
         let i: usize = to_idx(id);
-        if live[i] {
+        if *live.get(i)? {
             break;
         }
-        value = aliases[i].parent;
+        value = aliases.get(i)?.parent;
     }
     while path != value {
         let ExprVal::Phi(id) = path else {
             break;
         };
-        let link: &mut ExprVal = &mut aliases[to_idx(id)].parent;
+        let link: &mut ExprVal = &mut aliases.get_mut(to_idx(id))?.parent;
         path = *link;
         *link = value;
     }
-    value
+    Some(value)
 }
 
 fn phi_depth(value: ExprVal, aliases: &[PhiAlias]) -> usize {
     match value {
-        ExprVal::Phi(id) => aliases[to_idx(id)].depth,
+        ExprVal::Phi(id) => aliases.get(to_idx(id)).map_or(0, |alias| alias.depth),
         ExprVal::Def(_) | ExprVal::Unresolved => 0,
     }
 }
@@ -680,7 +681,8 @@ fn collapse_phis<'a, A: Allocator>(
 ) -> bool {
     aliases.fill(PhiAlias::EMPTY);
     for &n in order {
-        if !live[n] {
+        let Some(&is_live) = live.get(n) else { return false };
+        if !is_live {
             continue;
         }
         for &p in preds(n) {
@@ -690,14 +692,15 @@ fn collapse_phis<'a, A: Allocator>(
                 ExprVal::Unresolved => return false,
                 ExprVal::Phi(_) if depth == 0 => continue,
                 ExprVal::Phi(_) | ExprVal::Def(_) => {
-                    if aliases[n].depth == 0 {
-                        aliases[n].parent = input;
-                        aliases[n].depth = depth.saturating_add(1);
+                    let Some(alias) = aliases.get_mut(n) else { return false };
+                    if alias.depth == 0 {
+                        alias.parent = input;
+                        alias.depth = depth.saturating_add(1);
                     }
                 }
             }
         }
-        if aliases[n].depth == 0 {
+        if !aliases.get(n).is_some_and(|alias| alias.depth != 0) {
             return false;
         }
     }
@@ -711,24 +714,34 @@ fn collapse_phis<'a, A: Allocator>(
     // new phi or ends the search, even for a join with many incoming edges.
     work.clear();
     for &root in order {
-        if !live[root] || aliases[root].started {
+        let Some(&is_live) = live.get(root) else { return false };
+        if !is_live {
             continue;
         }
-        aliases[root].started = true;
+        let Some(alias) = aliases.get_mut(root) else { return false };
+        if alias.started {
+            continue;
+        }
+        alias.started = true;
         work.push(root);
         while let Some(&n) = work.last() {
             let incoming: &[u32] = preds(n);
-            let cursor: usize = aliases[n].cursor;
-            let target: ExprVal = resolve_phi(aliases[n].parent, live, aliases);
+            let Some(&PhiAlias { cursor, parent, .. }) = aliases.get(n) else { return false };
+            let Some(target) = resolve_phi(parent, live, aliases) else { return false };
             if cursor == incoming.len() {
-                aliases[n].parent = target;
-                live[n] = false;
+                let Some(alias) = aliases.get_mut(n) else { return false };
+                let Some(flag) = live.get_mut(n) else { return false };
+                alias.parent = target;
+                *flag = false;
                 let _ = work.pop();
                 continue;
             }
-            let input: ExprVal = resolve_phi(val_out[to_idx(incoming[cursor])], live, aliases);
+            let Some(&pred) = incoming.get(cursor) else { return false };
+            let Some(&out) = val_out.get(to_idx(pred)) else { return false };
+            let Some(input) = resolve_phi(out, live, aliases) else { return false };
             if input == target || input == ExprVal::Phi(u32_of(n)) {
-                aliases[n].cursor = cursor.saturating_add(1);
+                let Some(alias) = aliases.get_mut(n) else { return false };
+                alias.cursor = cursor.saturating_add(1);
                 continue;
             }
             let required: ExprVal = if phi_depth(input, aliases) >= phi_depth(target, aliases) {
@@ -741,10 +754,11 @@ fn collapse_phis<'a, A: Allocator>(
                 ExprVal::Def(_) => work.clear(),
                 ExprVal::Phi(id) => {
                     let next: usize = to_idx(id);
-                    if aliases[next].started {
+                    let Some(alias) = aliases.get_mut(next) else { return false };
+                    if alias.started {
                         work.clear();
                     } else {
-                        aliases[next].started = true;
+                        alias.started = true;
                         work.push(next);
                     }
                 }
@@ -752,7 +766,8 @@ fn collapse_phis<'a, A: Allocator>(
         }
     }
     for slot in val_in.iter_mut().chain(val_out.iter_mut()) {
-        *slot = resolve_phi(*slot, live, aliases);
+        let Some(resolved) = resolve_phi(*slot, live, aliases) else { return false };
+        *slot = resolved;
     }
     true
 }
@@ -770,6 +785,9 @@ fn pre_round<A: Allocator + Copy>(
     }
 
     let cfg = CfgAnalysis::build(&view, alloc);
+    if !cfg.dom_settled {
+        return Err(SimplifyError::Refused { inst: 0, what: "incomplete PRE dominator analysis" });
+    }
 
     // 1. Map every instruction index to its defining block.
     let mut inst_block = filled(view.len(), NONE, &alloc);
@@ -848,7 +866,12 @@ fn pre_round<A: Allocator + Copy>(
         }
     }
 
-    let num_nodes = blocks.saturating_add(virt_edges.len());
+    let too_large = || SimplifyError::Refused { inst: 0, what: "PRE graph exceeds address space" };
+    let invalid = || SimplifyError::Refused { inst: 0, what: "invalid PRE graph index" };
+    let num_nodes = blocks.checked_add(virt_edges.len()).ok_or_else(too_large)?;
+    let offsets = num_nodes.checked_add(1).ok_or_else(too_large)?;
+    u32::try_from(num_nodes).map_err(|_| too_large())?;
+    core::alloc::Layout::array::<usize>(offsets).map_err(|_| too_large())?;
 
     // Build flat CSR adjacency (`g_succ`, `g_pred`) of `G'` (deduplicated per pair).
     let mut g_succ_deg = filled(num_nodes, 0u32, &alloc);
@@ -883,15 +906,15 @@ fn pre_round<A: Allocator + Copy>(
         }
     }
 
-    let mut g_succ_off = Vec::with_capacity_in(num_nodes.saturating_add(1), alloc);
-    let mut g_pred_off = Vec::with_capacity_in(num_nodes.saturating_add(1), alloc);
+    let mut g_succ_off = Vec::with_capacity_in(offsets, alloc);
+    let mut g_pred_off = Vec::with_capacity_in(offsets, alloc);
     let mut s_acc = 0u32;
     let mut p_acc = 0u32;
     g_succ_off.push(0);
     g_pred_off.push(0);
     for n in 0..num_nodes {
-        s_acc = s_acc.saturating_add(at(&g_succ_deg, n, 0));
-        p_acc = p_acc.saturating_add(at(&g_pred_deg, n, 0));
+        s_acc = s_acc.checked_add(at(&g_succ_deg, n, 0)).ok_or_else(too_large)?;
+        p_acc = p_acc.checked_add(at(&g_pred_deg, n, 0)).ok_or_else(too_large)?;
         g_succ_off.push(s_acc);
         g_pred_off.push(p_acc);
     }
@@ -981,14 +1004,12 @@ fn pre_round<A: Allocator + Copy>(
         0
     };
     while cursor < all_keys.len() && expr_keys.len() < max_exprs {
-        let key = all_keys[cursor].0;
-        let mut end = cursor.saturating_add(1);
-        while end < all_keys.len() && all_keys[end].0 == key {
-            end = end.saturating_add(1);
-        }
-        let occ_count = end.saturating_sub(cursor);
+        let remaining = all_keys.get(cursor..).ok_or_else(invalid)?;
+        let key = remaining.first().ok_or_else(invalid)?.0;
+        let occ_count = remaining.iter().take_while(|entry| entry.0 == key).count();
+        let end = cursor.checked_add(occ_count).ok_or_else(too_large)?;
         let mut in_loop = false;
-        for &(_, inst) in &all_keys[cursor..end] {
+        for &(_, inst) in remaining.iter().take(occ_count) {
             let b = at(&inst_block, to_idx(inst), NONE);
             if b != NONE && loops.depth(b) > 0 {
                 in_loop = true;
@@ -1040,7 +1061,10 @@ fn pre_round<A: Allocator + Copy>(
     // Map each instruction index to its candidate `expr_id` (or `NONE`), and record the first
     // occurrence of each `(block, expr_id)` for local CSE and definition lookup.
     let mut inst_expr = filled(view.len(), NONE, &alloc);
-    let mut first_in_block = filled(blocks.saturating_mul(num_exprs), NONE, &alloc);
+    // The largest dense table stores one ExprVal per active expression and node.
+    let cells = num_nodes.checked_mul(num_exprs).ok_or_else(too_large)?;
+    core::alloc::Layout::array::<ExprVal>(cells).map_err(|_| too_large())?;
+    let mut first_in_block = filled(blocks.checked_mul(num_exprs).ok_or_else(too_large)?, NONE, &alloc);
     for &b_u32 in &cfg.rpo {
         let b_i = to_idx(b_u32);
         let range = view.block(Block(b_u32));
@@ -1060,8 +1084,9 @@ fn pre_round<A: Allocator + Copy>(
 
     // 5. Build bit-packed local predicates over `G'`:
     //    `in_ok`, `out_ok`, `comp`, `antloc`, `transp`.
-    let wpn = num_exprs.saturating_add(63) >> 6;
-    let total_words = num_nodes.saturating_mul(wpn);
+    let wpn = num_exprs.checked_add(63).ok_or_else(too_large)? >> 6;
+    let total_words = num_nodes.checked_mul(wpn).ok_or_else(too_large)?;
+    core::alloc::Layout::array::<u64>(total_words).map_err(|_| too_large())?;
     let last_word_mask: u64 = if (num_exprs & 63) == 0 {
         u64::MAX
     } else {
@@ -1385,8 +1410,7 @@ fn pre_round<A: Allocator + Copy>(
     // A virtual edge has exactly one predecessor and can never own a phi.
     let mut phi_alias: Vec<PhiAlias, A> = filled(blocks, PhiAlias::EMPTY, &alloc);
 
-    for e in 0..num_exprs {
-        let key = expr_keys[e];
+    for (e, &key) in expr_keys.iter().enumerate() {
         // Skip if any operand of `key` is already scheduled for replacement in this round.
         let mut operand_replaced = false;
         for_each_key_operand(key, |opnd| {
@@ -1496,8 +1520,8 @@ fn pre_round<A: Allocator + Copy>(
                 for &n in &fwd_order {
                     if at(&need_in, n, false) && at(&val_in, n, ExprVal::Unresolved) == ExprVal::Unresolved {
                         let preds = node_preds(n);
-                        if preds.len() == 1 {
-                            let pv = at(&val_out, to_idx(preds[0]), ExprVal::Unresolved);
+                        if let &[pred] = preds {
+                            let pv = at(&val_out, to_idx(pred), ExprVal::Unresolved);
                             if pv != ExprVal::Unresolved {
                                 set_at(&mut val_in, n, pv);
                                 if !at(&defines_e, n, false) {
@@ -1566,7 +1590,10 @@ fn pre_round<A: Allocator + Copy>(
                                 let p_real = if to_idx(p_u32) < blocks {
                                     p_u32
                                 } else {
-                                    virt_edges[to_idx(p_u32).saturating_sub(blocks)].src
+                                    virt_edges
+                                        .get(to_idx(p_u32).saturating_sub(blocks))
+                                        .ok_or_else(invalid)?
+                                        .src
                                 };
                                 if !cfg.dominates(d, p_real) {
                                     sound = false;
@@ -1577,7 +1604,10 @@ fn pre_round<A: Allocator + Copy>(
                             let p_real = if to_idx(p_u32) < blocks {
                                 p_u32
                             } else {
-                                virt_edges[to_idx(p_u32).saturating_sub(blocks)].src
+                                virt_edges
+                                    .get(to_idx(p_u32).saturating_sub(blocks))
+                                    .ok_or_else(invalid)?
+                                    .src
                             };
                             if !cfg.dominates(pb, p_real) {
                                 sound = false;
@@ -1651,9 +1681,8 @@ fn pre_round<A: Allocator + Copy>(
     }
 
     // 8. Identify which virtual edge blocks actually need materialization!
-    let mut virt_mat_blk = filled(virt_edges.len(), NONE, &alloc);
-    let mut mat_virt_list: Vec<usize, A> = Vec::new_in(alloc);
-    for vi in 0..virt_edges.len() {
+    let mut mat_virt_list = Vec::new_in(alloc);
+    for (vi, edge) in virt_edges.iter().enumerate() {
         let node = blocks.saturating_add(vi);
         let mut needed = false;
         for ai in 0..num_active {
@@ -1663,9 +1692,7 @@ fn pre_round<A: Allocator + Copy>(
             }
         }
         if needed {
-            let new_blk = u32_of(blocks.saturating_add(mat_virt_list.len()));
-            set_at(&mut virt_mat_blk, vi, new_blk);
-            mat_virt_list.push(vi);
+            mat_virt_list.push(((edge.src, edge.ordinal), vi));
         }
     }
 
@@ -1673,16 +1700,12 @@ fn pre_round<A: Allocator + Copy>(
     // Raw edges are collected in block index and then target ordinal order. Both
     // virtual splitting and materialization filter that sequence without reordering.
     let find_mat_virt = |src: u32, ord: u32| -> Option<(usize, u32)> {
-        match mat_virt_list.binary_search_by_key(&(src, ord), |&vi| {
-            let ve: VirtualEdge = virt_edges[vi];
-            (ve.src, ve.ordinal)
-        }) {
-            Ok(index) => {
-                let vi: usize = mat_virt_list[index];
-                Some((vi, virt_mat_blk[vi]))
-            }
-            Err(_) => None,
-        }
+        let index = match mat_virt_list.binary_search_by_key(&(src, ord), |entry| entry.0) {
+            Ok(index) => index,
+            Err(_) => return None,
+        };
+        let vi = mat_virt_list.get(index)?.1;
+        Some((vi, u32::try_from(blocks.checked_add(index)?).ok()?))
     };
 
     // Map each instruction `inst` to its replacement `(active_idx, ExprVal)` if eliminated!
@@ -1837,7 +1860,7 @@ fn pre_round<A: Allocator + Copy>(
                 let phi_idx = u32_of(func.ops.len());
                 func.ops.push(Op::Param.to_byte());
                 func.flags.push(Flags::NONE.0);
-                func.tys.push(expr_keys[e].ty_raw);
+                func.tys.push(expr_keys.get(e).ok_or_else(invalid)?.ty_raw);
                 func.data.push(0);
                 func.attrs.push(0);
                 func.locs.push(term_loc);
@@ -1889,7 +1912,8 @@ fn pre_round<A: Allocator + Copy>(
         for (ai, &e) in active_exprs.iter().enumerate() {
             let slot = ai.saturating_mul(num_nodes).saturating_add(b);
             if at(&act_insert_out, slot, false) {
-                let new_val = emit_expr(&mut func, expr_keys[e], term_loc, &val_map, &mut val_fixups);
+                let key = *expr_keys.get(e).ok_or_else(invalid)?;
+                let new_val = emit_expr(&mut func, key, term_loc, &val_map, &mut val_fixups);
                 set_at(&mut concrete_def, slot, new_val);
                 expressions_inserted = expressions_inserted.saturating_add(1);
             }
@@ -1919,8 +1943,8 @@ fn pre_round<A: Allocator + Copy>(
     }
 
     // 9f. Emit materialized critical-edge trampoline blocks `blocks..blocks + mat_virt_list.len()`.
-    for &vi in &mat_virt_list {
-        let ve = virt_edges[vi];
+    for &(_, vi) in &mat_virt_list {
+        let ve = *virt_edges.get(vi).ok_or_else(invalid)?;
         let v_node = blocks.saturating_add(vi);
         let src_term = view.terminator(Block(ve.src));
         let loc = at(view.locs, src_term, 0);
@@ -1932,7 +1956,8 @@ fn pre_round<A: Allocator + Copy>(
         for (ai, &e) in active_exprs.iter().enumerate() {
             let slot = ai.saturating_mul(num_nodes).saturating_add(v_node);
             if at(&act_insert_out, slot, false) {
-                let new_val = emit_expr(&mut func, expr_keys[e], loc, &val_map, &mut val_fixups);
+                let key = *expr_keys.get(e).ok_or_else(invalid)?;
+                let new_val = emit_expr(&mut func, key, loc, &val_map, &mut val_fixups);
                 set_at(&mut concrete_def, slot, new_val);
                 expressions_inserted = expressions_inserted.saturating_add(1);
             }

@@ -23,7 +23,7 @@ use core::alloc::Allocator;
 
 use super::{EvalError, Memory, Outcome, Run, Val};
 use crate::{
-    Block, Op, Value, View,
+    Block, Op, View,
     arith::{mask, sext},
     func::{RefId, RefKind, SigId},
     op::CallKind,
@@ -86,7 +86,9 @@ pub fn run_calls_in<A: Allocator + Clone>(
     for (inst, &arg) in entry.zip(args) {
         // The verifier checks the function, not these external values. Arithmetic relies
         // on zero high bits and tuple indices can only originate in this run.
-        let ty = view.ty(Value(inst as u32));
+        let ty = view.tys.get(inst).copied().map(crate::Ty).ok_or(EvalError::Unsupported {
+            inst, op: Op::Param, what: "a missing parameter type",
+        })?;
         let valid = match arg {
             Val::Int(bits) => {
                 let width = ty.bits(view.head.ptr_bits);
@@ -101,13 +103,15 @@ pub fn run_calls_in<A: Allocator + Clone>(
             return Err(EvalError::Unsupported { inst, op: Op::Param, what: "an argument outside its parameter type" });
         }
         // Use the same canonical representation as a pointer load or wrapping add.
-        values[inst] = Some(match arg {
+        *values.get_mut(inst).ok_or(EvalError::Unsupported {
+            inst, op: Op::Param, what: "a parameter outside its frame",
+        })? = Some(match arg {
             Val::Ptr { slot, offset } => {
                 let width = view.head.ptr_bits;
                 let offset = if slot == Val::NO_SLOT {
-                    (offset as u128 & mask(width)) as i128
+                    i128::from_ne_bytes((u128::from_ne_bytes(offset.to_ne_bytes()) & mask(width)).to_ne_bytes())
                 } else {
-                    sext(offset as u128, width)
+                    sext(u128::from_ne_bytes(offset.to_ne_bytes()), width)
                 };
                 Val::Ptr { slot, offset }
             }
@@ -115,7 +119,9 @@ pub fn run_calls_in<A: Allocator + Clone>(
         });
     }
     let mut memory = Memory::new_in(alloc.clone());
-    memory.reserve_inputs(args);
+    memory.reserve_inputs(args).ok_or_else(|| EvalError::Unsupported {
+        inst: 0, op: view.op(0), what: "input provenance beyond the evaluator's capacity",
+    })?;
     let Some(base) = memory.open(view) else {
         return Err(EvalError::Unsupported { inst: 0, op: view.op(0), what: "stack slots beyond the evaluator's capacity" });
     };
@@ -149,7 +155,8 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         view: View<'a>,
     ) -> Result<View<'a>, EvalError> {
         match self.verified.binary_search_by_key(&body, |entry| entry.0) {
-            Ok(at) => Ok(self.verified[at].1.view()),
+            Ok(at) => self.verified.get(at).map(|entry| entry.1.view())
+                .ok_or_else(|| self.refuse(inst, "a missing verification record")),
             Err(at) => {
                 let proof = crate::verify_in(view, &self.alloc)
                     .map_err(|error| EvalError::InvalidBody { body, error })?;
@@ -213,8 +220,11 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         }
         let mut values = fresh(view, &self.alloc)?;
         for (param, value) in entry.zip(args.iter()) {
-            values[param] = Some(self.get(inst, value)?);
+            *values.get_mut(param).ok_or_else(|| self.refuse(inst, "a parameter outside its frame"))?
+                = Some(self.get(inst, value)?);
         }
+        self.frames.try_reserve(1)
+            .map_err(|_| self.refuse(inst, "a call stack beyond the evaluator's capacity"))?;
         let Some(base) = self.memory.open(view) else {
             return Err(EvalError::Unsupported { inst, op, what: "callee stack slots beyond the evaluator's capacity" });
         };
@@ -237,11 +247,13 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some(end) = at.checked_add(members.len()) else {
             return Err(self.refuse(inst, "a tuple beyond host address space"));
         };
-        if end > u32::MAX as usize || self.tuples.try_reserve(members.len()).is_err() {
+        if u32::try_from(end).is_err() || self.tuples.try_reserve(members.len()).is_err() {
             return Err(self.refuse(inst, "a tuple beyond the evaluator's capacity"));
         }
+        let at = u32::try_from(at).map_err(|_| self.refuse(inst, "a tuple offset beyond u32"))?;
+        let len = u32::try_from(members.len()).map_err(|_| self.refuse(inst, "a tuple length beyond u32"))?;
         self.tuples.extend_from_slice(members);
-        Ok(Val::Tuple { at: at as u32, len: members.len() as u32 })
+        Ok(Val::Tuple { at, len })
     }
 
     /// Pass the returned values to the waiting caller, or finish the run at the root.
@@ -276,10 +288,13 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
                 what: "a callee returning another number of values than its call's signature",
             });
         }
-        match returned[..] {
+        match returned.as_slice() {
             [] => {}
-            [value] => self.values[call] = Some(value),
-            [_, _, ..] => self.values[call] = Some(self.tuple(call, &returned)?),
+            [value] => self.set(call, *value)?,
+            [_, _, ..] => {
+                let tuple = self.tuple(call, &returned)?;
+                self.set(call, tuple)?;
+            }
         }
         Ok(Resume::At(call + 1))
     }

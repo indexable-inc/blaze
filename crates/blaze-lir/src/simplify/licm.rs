@@ -32,12 +32,6 @@ fn usize_u32(v: usize) -> u32 {
 }
 
 #[inline]
-fn low_u64(v: u128) -> u64 {
-    let b = v.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
-
-#[inline]
 fn get_u32(s: &[u32], i: usize) -> Option<u32> {
     s.get(i).copied()
 }
@@ -220,11 +214,13 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
         // walks consume budget, and body_blocks records every mark to clear.
         let mut discover = |b: u32| -> Result<bool, BodyLimit> {
             let i = u32_ix(b);
-            if in_loop[i] {
+            let marked = in_loop.get_mut(i).ok_or(BodyLimit)?;
+            if *marked {
                 return Ok(false);
             }
-            remaining[i] = remaining[i].checked_sub(1).ok_or(BodyLimit)?;
-            in_loop[i] = true;
+            let budget = remaining.get_mut(i).ok_or(BodyLimit)?;
+            *budget = budget.checked_sub(1).ok_or(BodyLimit)?;
+            *marked = true;
             body_blocks.push(b);
             Ok(true)
         };
@@ -487,7 +483,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                 }
                 let Some(at) = get_u32(view.data, inst).map(u32_ix) else { continue };
                 let Some(words) = view.extra.get(at..at.saturating_add(2)) else { continue };
-                let v64 = low_u64(wide_value(words, 64));
+                let v64 = super::trunc_u64(wide_value(words, 64));
                 if is_expensive_wide_const(v64) {
                     set_at(&mut hoist_to, inst, target);
                     if let Some(list) = hoisted_by_preheader.get_mut(u32_ix(target)) {

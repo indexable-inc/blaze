@@ -169,8 +169,10 @@ impl Predecessors {
 
     fn insert(&mut self, block: usize) {
         let word = block / 64;
-        self.words[word] |= 1u64 << (block % 64);
-        self.occupied |= 1u64 << word;
+        if let Some(bits) = self.words.get_mut(word) {
+            *bits |= 1u64 << (block % 64);
+            self.occupied |= 1u64 << word;
+        }
     }
 }
 
@@ -182,9 +184,10 @@ impl Iterator for Predecessors {
             return None;
         }
         let word = to_idx(self.occupied.trailing_zeros());
-        let bits = self.words[word];
-        self.words[word] = bits & (bits - 1);
-        if self.words[word] == 0 {
+        let slot = self.words.get_mut(word)?;
+        let bits = *slot;
+        *slot = bits & bits.checked_sub(1)?;
+        if *slot == 0 {
             self.occupied &= self.occupied - 1;
         }
         Some(word * 64 + to_idx(bits.trailing_zeros()))
@@ -196,15 +199,16 @@ impl Iterator for Predecessors {
 fn loop_members(preds: &[Predecessors], header: usize) -> [bool; MAX_TRACKED_BLOCKS] {
     let mut inside = [false; MAX_TRACKED_BLOCKS];
     let mut work = [0usize; MAX_TRACKED_BLOCKS];
-    inside[header] = true;
-    work[0] = header;
+    set_at(&mut inside, header, true);
+    set_at(&mut work, 0, header);
     let mut len = 1;
     while len > 0 {
         len -= 1;
-        for p in preds[work[len]] {
-            if p >= header && !inside[p] {
-                inside[p] = true;
-                work[len] = p;
+        let Some(&row) = work.get(len).and_then(|&b| preds.get(b)) else { break };
+        for p in row {
+            if p >= header && !at_bool(&inside, p) {
+                set_at(&mut inside, p, true);
+                set_at(&mut work, len, p);
                 len += 1;
             }
         }
@@ -533,10 +537,14 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
                 if tb < n_tracked {
-                    preds[tb].insert(b);
+                    if let Some(row) = preds.get_mut(tb) {
+                        row.insert(b);
+                    }
                 }
                 if tb <= b {
-                    header_step[tb] = header_step[tb].max(backedge_step(&view, edge));
+                    if let Some(step) = header_step.get_mut(tb) {
+                        *step = (*step).max(backedge_step(&view, edge));
+                    }
                     set_at(&mut has_backedge, tb, true);
                 }
             }
@@ -549,7 +557,7 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
             continue;
         }
         let in_loop = loop_members(&preds, h);
-        let step_k = header_step[h];
+        let step_k = at_u32(&header_step, h);
         for b in h..n_tracked {
             if at_bool(&in_loop, b) {
                 let next_d = at_u8(&depth, b).saturating_add(1);
@@ -565,28 +573,30 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
     //    (e.g., `vec_loop -> vec_reduce -> scalar_tail`, `unroll_loop -> unroll_reduce -> scalar_tail`,
     //    or `memchr_simd -> scalar_tail`).
     let mut fast_input = [false; MAX_TRACKED_BLOCKS];
-    for h in 1..n_tracked {
+    for (h, &row) in preds.iter().take(n_tracked).enumerate().skip(1) {
         let mut via_reduction = false;
-        for p in preds[h] {
+        let mut fast = false;
+        for p in row {
             if p < h {
-                fast_input[h] |= loop_step[p] > 1;
+                fast |= at_u32(&loop_step, p) > 1;
                 // Only a forward, non-loop reduction block may bridge the two loops.
-                via_reduction |= depth[p] == 0 && fast_input[p];
+                via_reduction |= at_u8(&depth, p) == 0 && at_bool(&fast_input, p);
             }
         }
-        if !has_backedge[h] || loop_step[h] > 1 {
+        set_at(&mut fast_input, h, fast);
+        if !at_bool(&has_backedge, h) || at_u32(&loop_step, h) > 1 {
             continue;
         }
-        if fast_input[h] || via_reduction {
+        if fast || via_reduction {
             let in_tail = loop_members(&preds, h);
-            for b in h..n_tracked {
-                is_tail_epilogue[b] |= in_tail[b];
+            for (tail, &member) in is_tail_epilogue.iter_mut().zip(&in_tail).take(n_tracked).skip(h) {
+                *tail |= member;
             }
         }
     }
 
     // 4. Forward block execution probability propagation (fixed-point `BASE_PROB = 1024`).
-    prob[0] = BASE_PROB;
+    set_at(&mut prob, 0, BASE_PROB);
     for b in 0..n_tracked {
         let pb = at_u32(&prob, b);
         if pb == 0 {

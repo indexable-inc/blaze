@@ -168,39 +168,73 @@ pub struct CfgAnalysis<A: Allocator> {
     pub dom_child_off: Vec<u32, A>,
     /// Flat CSR dominator-tree children in RPO order.
     pub dom_child_data: Vec<u32, A>,
-    /// Always true. The exact dominator construction has no iteration cutoff.
+    /// False for an unrepresentable graph or an invalid internal dominator link.
     pub dom_settled: bool,
 }
 
 /// Replay the same ordered rows twice. A row's count at offset i+1 becomes its
 /// write cursor, then its end offset, so filling needs no extra cursor array.
 /// The caller resizes its own storage (including capability-backed columns).
+/// Returns false if the rows exceed the offset or allocation range.
 pub(crate) fn build_csr<T, #[blaze::linear] V: AsMut<[T]>>(
     offsets: &mut [u32],
     data: &mut V,
     mut resize: impl FnMut(&mut V, usize),
     mut visit: impl FnMut(&mut dyn FnMut(usize, T)),
-) {
+) -> bool {
     offsets.fill(0);
+    let mut overflow = false;
     visit(&mut |row, _| {
         if let Some(n) = offsets.get_mut(row.saturating_add(1)) {
-            *n = n.saturating_add(1);
+            match n.checked_add(1) {
+                Some(next) => *n = next,
+                None => overflow = true,
+            }
         }
     });
     let mut total = 0u32;
     for cursor in offsets.iter_mut() {
         let count = *cursor;
         *cursor = total;
-        total = total.saturating_add(count);
+        let Some(next) = total.checked_add(count) else {
+            overflow = true;
+            break;
+        };
+        total = next;
+    }
+    if overflow || core::alloc::Layout::array::<T>(u32_ix(total)).is_err() {
+        offsets.fill(0);
+        resize(data, 0);
+        return false;
     }
     resize(data, u32_ix(total));
-    let entries = data.as_mut();
+    let Some(entries) = data.as_mut().get_mut(..u32_ix(total)) else {
+        offsets.fill(0);
+        resize(data, 0);
+        return false;
+    };
+    let mut remaining = total;
     visit(&mut |row, entry| {
         if let Some(cursor) = offsets.get_mut(row.saturating_add(1)) {
-            set_at(entries, u32_ix(*cursor), entry);
-            *cursor = cursor.saturating_add(1);
+            let Some(next) = remaining.checked_sub(1) else {
+                overflow = true;
+                return;
+            };
+            remaining = next;
+            if let Some(slot) = entries.get_mut(u32_ix(*cursor)) {
+                *slot = entry;
+                *cursor += 1; // The slot index is strictly below total, a u32.
+            } else {
+                overflow = true;
+            }
         }
     });
+    if overflow || remaining != 0 {
+        offsets.fill(0);
+        resize(data, 0);
+        return false;
+    }
+    true
 }
 
 fn block_csr<A: Allocator + Copy>(
@@ -210,7 +244,10 @@ fn block_csr<A: Allocator + Copy>(
 ) -> (Vec<u32, A>, Vec<u32, A>) {
     let mut offsets = Vec::from_elem_in(0u32, blocks.saturating_add(1), alloc);
     let mut data = Vec::new_in(alloc);
-    build_csr(&mut offsets, &mut data, |v, n| v.resize(n, NONE), visit);
+    if !build_csr(&mut offsets, &mut data, |v, n| v.resize(n, NONE), visit) {
+        // Valid CSR offsets always include the initial zero, even for an empty graph.
+        offsets.clear();
+    }
     (offsets, data)
 }
 
@@ -309,35 +346,57 @@ impl DomNode {
 
     /// Iterative EVAL. Stop one edge below the unlinked tree root, then
     /// propagate labels from the top down before bypassing each ancestor.
-    fn eval(nodes: &mut [Self], block: u32, path: &mut [u32]) -> u32 {
+    fn eval(nodes: &mut [Self], block: u32, path: &mut [u32]) -> Option<u32> {
         let mut cursor: u32 = block;
         let mut len: usize = 0;
         loop {
-            let parent: u32 = nodes[u32_ix(cursor)].ancestor;
-            if parent == NONE || nodes[u32_ix(parent)].ancestor == NONE {
+            let parent: u32 = nodes.get(u32_ix(cursor))?.ancestor;
+            if parent == NONE || nodes.get(u32_ix(parent))?.ancestor == NONE {
                 break;
             }
-            path[len] = cursor;
+            *path.get_mut(len)? = cursor;
             len += 1;
             cursor = parent;
         }
         while len > 0 {
             len -= 1;
-            let i: usize = u32_ix(path[len]);
-            let parent: Self = nodes[u32_ix(nodes[i].ancestor)];
-            if nodes[u32_ix(parent.label)].semi < nodes[u32_ix(nodes[i].label)].semi {
-                nodes[i].label = parent.label;
+            let i: usize = u32_ix(*path.get(len)?);
+            let node = *nodes.get(i)?;
+            let parent = *nodes.get(u32_ix(node.ancestor))?;
+            if nodes.get(u32_ix(parent.label))?.semi < nodes.get(u32_ix(node.label))?.semi {
+                nodes.get_mut(i)?.label = parent.label;
             }
-            nodes[i].ancestor = parent.ancestor;
+            nodes.get_mut(i)?.ancestor = parent.ancestor;
         }
-        nodes[u32_ix(block)].label
+        Some(nodes.get(u32_ix(block))?.label)
     }
 }
 
 impl<A: Allocator + Copy> CfgAnalysis<A> {
+    // The final Euler exit time is the reachable block count. NONE denotes unreachable.
+    fn fits(blocks: usize) -> bool {
+        blocks < u32_ix(NONE) && core::alloc::Layout::array::<[u32; 4]>(blocks).is_ok()
+    }
+
+    fn unsettled(alloc: A) -> Self {
+        Self {
+            blocks: 0,
+            rpo: Vec::new_in(alloc),
+            dom_slab: Vec::new_in(alloc),
+            succ_off: Vec::from_elem_in(0, 1, alloc),
+            succ_data: Vec::new_in(alloc),
+            pred_off: Vec::from_elem_in(0, 1, alloc),
+            pred_data: Vec::new_in(alloc),
+            idom: Vec::new_in(alloc),
+            dom_child_off: Vec::from_elem_in(0, 1, alloc),
+            dom_child_data: Vec::new_in(alloc),
+            dom_settled: false,
+        }
+    }
+
     /// Builds the forward CFG and dominator tree for `view` rooted at entry block `0`.
     pub fn build(view: &View<'_>, alloc: A) -> Self {
-        Self::build_from_edges(
+        Self::forward::<false>(
             view.blocks(),
             0,
             |b, emit| for_each_succ(view, b, emit),
@@ -350,11 +409,34 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
     ///
     /// Out-of-bounds targets are ignored, and parallel edges from one source block to the same
     /// target are deduplicated in O(1) via a stamp table while preserving first-seen operand order.
+    /// A bare count must fit a 32-bit byte extent for the four-column dominator slab.
+    /// Larger requests return an empty analysis with `dom_settled == false`.
+    /// The generator runs twice and must replay the same successors per source.
     pub fn build_from_edges<F>(blocks: usize, root: u32, for_each_succ: F, alloc: A) -> Self
     where
         F: FnMut(u32, &mut dyn FnMut(u32)),
     {
+        if blocks > u32_ix(u32::MAX) / core::mem::size_of::<[u32; 4]>() {
+            return Self::unsettled(alloc);
+        }
+        Self::forward::<true>(blocks, root, for_each_succ, alloc)
+    }
+
+    fn forward<const CHECK_REPLAY: bool>(
+        blocks: usize,
+        root: u32,
+        for_each_succ: impl FnMut(u32, &mut dyn FnMut(u32)),
+        alloc: A,
+    ) -> Self {
+        if !Self::fits(blocks) {
+            return Self::unsettled(alloc);
+        }
         let (succ_off, succ_data) = distinct_edges(blocks, EdgeOrder::Forward, for_each_succ, alloc);
+        // A stateful caller can move edges between rows without changing the total.
+        // Overlapping writes then leave at least one untouched sentinel in the slab.
+        if CHECK_REPLAY && (!succ_off.is_sorted() || succ_data.contains(&NONE)) {
+            return Self::unsettled(alloc);
+        }
         Self::finish_from_succ_csr(blocks, root, succ_off, succ_data, alloc)
     }
 
@@ -376,6 +458,9 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
             );
         }
         let total_nodes = orig_blocks.saturating_add(1);
+        if !Self::fits(total_nodes) {
+            return Self::unsettled(alloc);
+        }
         let virtual_exit = usize_u32(orig_blocks);
 
         let (succ_off, succ_data) = distinct_edges(
@@ -396,12 +481,26 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         succ_data: Vec<u32, A>,
         alloc: A,
     ) -> Self {
+        match Self::try_finish(blocks, root, succ_off, succ_data, alloc) {
+            Some(graph) => graph,
+            None => Self::unsettled(alloc),
+        }
+    }
+
+    fn try_finish(
+        blocks: usize,
+        root: u32,
+        succ_off: Vec<u32, A>,
+        succ_data: Vec<u32, A>,
+        alloc: A,
+    ) -> Option<Self> {
+        succ_off.first()?;
         let wave_allocator = blaze_own::Erased::new(alloc);
         let wave_alloc = wave_allocator.handle();
         let root_ix = u32_ix(root);
 
         // Borrow the output slab until the dominator tree is resolved.
-        let mut dom_slab: Vec<u32, A> = Vec::from_elem_in(NONE, blocks.saturating_mul(4), alloc);
+        let mut dom_slab: Vec<u32, A> = Vec::from_elem_in(NONE, blocks.checked_mul(4)?, alloc);
         let (vertex, rest) = dom_slab.split_at_mut(blocks);
         let (parent, rest) = rest.split_at_mut(blocks);
         let (bucket, path) = rest.split_at_mut(blocks);
@@ -416,8 +515,8 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
             move |v: blaze_own::cap::Vec<(u32, usize)>| with alloc = wave_alloc { v.free() },
         );
         if root_ix < blocks {
-            nodes[root_ix] = DomNode::discovered(root, 0);
-            vertex[0] = root;
+            *nodes.get_mut(root_ix)? = DomNode::discovered(root, 0);
+            *vertex.get_mut(0)? = root;
             let mut count: usize = 1;
             with alloc = wave_alloc { stack.push((root, 0)) };
             while let Some((b, next_i)) = stack.pop() {
@@ -425,11 +524,11 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
                 if let Some(&s) = succs.get(next_i) {
                     with alloc = wave_alloc { stack.push((b, next_i.saturating_add(1))) };
                     let si = u32_ix(s);
-                    if si < blocks && nodes[si].semi == NONE {
-                        nodes[si] = DomNode::discovered(s, count);
-                        vertex[count] = s;
+                    if si < blocks && nodes.get(si)?.semi == NONE {
+                        *nodes.get_mut(si)? = DomNode::discovered(s, count);
+                        *vertex.get_mut(count)? = s;
                         count += 1;
-                        parent[si] = b;
+                        *parent.get_mut(si)? = b;
                         with alloc = wave_alloc { stack.push((s, 0)) };
                     }
                 } else {
@@ -450,34 +549,35 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
             }
         });
 
+        pred_off.first()?;
         // Simple Lengauer-Tarjan, O((V + E) log V). Only semi uses DFS
         // ranks. All forest, bucket and predecessor links are block IDs.
         let mut idom: Vec<u32, A> = Vec::from_elem_in(NONE, blocks, alloc);
         if !rpo.is_empty() {
-            idom[root_ix] = root;
+            *idom.get_mut(root_ix)? = root;
         }
-        let preorder: &[u32] = &vertex[..rpo.len()];
+        let preorder = vertex.get(..rpo.len())?;
         for &w in preorder.iter().skip(1).rev() {
             let wi: usize = u32_ix(w);
-            let mut semi: u32 = nodes[wi].semi;
+            let mut semi: u32 = nodes.get(wi)?.semi;
             for &pred in csr_slice(&pred_off, &pred_data, wi) {
-                let best: u32 = DomNode::eval(&mut nodes, pred, path);
-                semi = semi.min(nodes[u32_ix(best)].semi);
+                let best: u32 = DomNode::eval(&mut nodes, pred, path)?;
+                semi = semi.min(nodes.get(u32_ix(best))?.semi);
             }
-            nodes[wi].semi = semi;
+            nodes.get_mut(wi)?.semi = semi;
 
             // Use the pending idom slot as the next link until bucket removal.
-            let si: usize = u32_ix(vertex[u32_ix(semi)]);
-            idom[wi] = bucket[si];
-            bucket[si] = w;
-            let p: u32 = parent[wi];
-            nodes[wi].ancestor = p;
-            let mut v: u32 = core::mem::replace(&mut bucket[u32_ix(p)], NONE);
+            let si: usize = u32_ix(*vertex.get(u32_ix(semi))?);
+            *idom.get_mut(wi)? = *bucket.get(si)?;
+            *bucket.get_mut(si)? = w;
+            let p: u32 = *parent.get(wi)?;
+            nodes.get_mut(wi)?.ancestor = p;
+            let mut v: u32 = core::mem::replace(bucket.get_mut(u32_ix(p))?, NONE);
             while v != NONE {
                 let vi: usize = u32_ix(v);
-                let next: u32 = idom[vi];
-                let best: u32 = DomNode::eval(&mut nodes, v, path);
-                idom[vi] = if nodes[u32_ix(best)].semi < nodes[vi].semi { best } else { p };
+                let next: u32 = *idom.get(vi)?;
+                let best: u32 = DomNode::eval(&mut nodes, v, path)?;
+                *idom.get_mut(vi)? = if nodes.get(u32_ix(best))?.semi < nodes.get(vi)?.semi { best } else { p };
                 v = next;
             }
         }
@@ -485,9 +585,9 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         // earlier in preorder, so one forward pass resolves all candidates.
         for &w in preorder.iter().skip(1) {
             let wi: usize = u32_ix(w);
-            let candidate: u32 = idom[wi];
-            if candidate != vertex[u32_ix(nodes[wi].semi)] {
-                idom[wi] = idom[u32_ix(candidate)];
+            let candidate: u32 = *idom.get(wi)?;
+            if candidate != *vertex.get(u32_ix(nodes.get(wi)?.semi))? {
+                *idom.get_mut(wi)? = *idom.get(u32_ix(candidate))?;
             }
         }
 
@@ -496,7 +596,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         bucket.fill(NONE);
         path.fill(NONE);
         for (rank, &b) in rpo.iter().enumerate() {
-            vertex[u32_ix(b)] = usize_u32(rank);
+            *vertex.get_mut(u32_ix(b))? = usize_u32(rank);
         }
 
         // Build flat CSR dominator-tree children in RPO order.
@@ -509,6 +609,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
             }
         });
 
+        dom_child_off.first()?;
         // Iterative dominator-tree DFS for `dom_level`, `dom_tin`, `dom_tout` -> O(1) `dominates`.
         if !rpo.is_empty() {
             let (_, rest) = dom_slab.split_at_mut(blocks);
@@ -537,7 +638,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
             }
         }
 
-        Self {
+        Some(Self {
             blocks,
             rpo,
             dom_slab,
@@ -549,7 +650,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
             dom_child_off,
             dom_child_data,
             dom_settled: true,
-        }
+        })
     }
 
     /// Computes loop headers, irreducibility flags, and per-block loop nesting depth in `alloc`.
@@ -1076,6 +1177,28 @@ mod tests {
         assert!(irr_loops.depth(2) >= 1);
         assert_eq!(irr_loops.depth(0), 0);
         assert_eq!(irr_loops.depth(3), 0);
+    }
+
+    #[test]
+    fn inconsistent_edge_replay_is_unsettled() {
+        for move_edge in [false, true] {
+            let mut pass = 0;
+            let cfg = CfgAnalysis::build_from_edges(3, 0, |source, emit| {
+                if source == 0 {
+                    pass += 1;
+                    if pass == 2 && move_edge {
+                        emit(1);
+                    }
+                }
+                if source == 1 {
+                    emit(0);
+                }
+                if source == 2 && pass == 1 {
+                    emit(2);
+                }
+            }, TestHeap);
+            assert!(!cfg.dom_settled);
+        }
     }
 
     #[test]

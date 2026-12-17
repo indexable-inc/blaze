@@ -1417,11 +1417,11 @@ impl<'a> Operands<'a> {
     }
 
     pub fn try_offset(&mut self) -> Option<i32> {
-        Some(self.try_word()? as i32)
+        Some(i32::from_ne_bytes(self.try_word()?.to_ne_bytes()))
     }
 
     pub fn offset(&mut self) -> i32 {
-        self.word() as i32
+        i32::from_ne_bytes(self.word().to_ne_bytes())
     }
 
     pub fn try_int_cond(&mut self) -> Option<IntCond> {
@@ -1672,14 +1672,11 @@ fn walk_list<E>(
 ) -> Result<(), WalkError<E>> {
     let n = *words.get(*at).ok_or(WalkError::Short)? as usize;
     *at += 1;
-    if n > words.len() - *at {
-        return Err(WalkError::Short);
-    }
-    for _ in 0..n {
-        let word = words[*at];
-        *at += 1;
+    let list = words.get(*at..).and_then(|tail| tail.get(..n)).ok_or(WalkError::Short)?;
+    for &word in list {
         visit(make(word)).map_err(WalkError::Visit)?;
     }
+    *at += n;
     Ok(())
 }
 
@@ -1691,17 +1688,7 @@ fn walk_target<E>(
     let block = *words.get(*at).ok_or(WalkError::Short)?;
     *at += 1;
     visit(Word::Block(block)).map_err(WalkError::Visit)?;
-    let n = *words.get(*at).ok_or(WalkError::Short)? as usize;
-    *at += 1;
-    if n > words.len() - *at {
-        return Err(WalkError::Short);
-    }
-    for _ in 0..n {
-        let word = words[*at];
-        *at += 1;
-        visit(Word::Value(word)).map_err(WalkError::Visit)?;
-    }
-    Ok(())
+    walk_list(words, at, visit, Word::Value)
 }
 
 /// Why [`walk`] stopped.
@@ -1726,7 +1713,7 @@ pub(crate) trait RewriteSink {
     /// One argument-bearing edge, including a switch default or case.
     fn put_target(&mut self, block: u32, args: &[u32]) -> Result<(), Self::Error> {
         self.put_block(block)?;
-        self.push_word(args.len() as u32);
+        self.push_word(encoded_count(args));
         for &arg in args {
             self.put_value(arg)?;
         }
@@ -1746,23 +1733,16 @@ pub(crate) fn rewrite_fields<S: RewriteSink>(
     tys: &[u16],
     sink: &mut S,
 ) -> Result<(), S::Error> {
-    let mut at = 0;
-    let mut scrutinee = None;
+    let mut input = Operands::from_words(words, tys, ty);
+    let mut scrutinee = Value(crate::func::NONE);
     for &field in fields {
         match field {
             Field::Value => {
-                scrutinee = Some(words[at]);
-                sink.put_value(words[at])?;
-                at += 1;
+                scrutinee = input.value();
+                sink.put_value(scrutinee.0)?;
             }
-            Field::Block => {
-                sink.put_block(words[at])?;
-                at += 1;
-            }
-            Field::Slot => {
-                sink.put_slot(words[at])?;
-                at += 1;
-            }
+            Field::Block => sink.put_block(input.word())?,
+            Field::Slot => sink.put_slot(input.word())?,
             Field::Imm
             | Field::Offset
             | Field::IntCond
@@ -1771,48 +1751,37 @@ pub(crate) fn rewrite_fields<S: RewriteSink>(
             | Field::Ref
             | Field::Sig
             | Field::Intrinsic
-            | Field::Asm => {
-                sink.push_word(words[at]);
-                at += 1;
+            | Field::Asm => sink.push_word(input.word()),
+            Field::Target => {
+                let target = input.target();
+                sink.put_target(target.block.0, target.args.0)?;
             }
-            Field::Target => at = rewrite_target(words, at, sink)?,
             Field::Values => {
-                let count = words[at];
-                sink.push_word(count);
-                at += 1;
-                for _ in 0..count {
-                    sink.put_value(words[at])?;
-                    at += 1;
+                let values = input.list();
+                sink.push_word(encoded_count(values));
+                for &value in values {
+                    sink.put_value(value)?;
                 }
             }
             Field::Blocks => {
-                let count = words[at];
-                sink.push_word(count);
-                at += 1;
-                for _ in 0..count {
-                    sink.put_block(words[at])?;
-                    at += 1;
+                let blocks = input.blocks();
+                sink.push_word(encoded_count(blocks));
+                for &block in blocks {
+                    sink.put_block(block)?;
                 }
             }
             Field::Mask => {
-                let n = words[at] as usize;
-                sink.push_words(&words[at..at + 1 + n]);
-                at += 1 + n;
+                let mask = input.mask();
+                sink.push_word(encoded_count(mask));
+                sink.push_words(mask);
             }
-            Field::Const => {
-                let n = ty.const_words() as usize;
-                sink.push_words(&words[at..at + n]);
-                at += n;
-            }
+            Field::Const => sink.push_words(input.constant()),
             Field::Cases => {
-                let width = scrutinee.map_or(0, |it: u32| Ty(tys[it as usize]).const_words()) as usize;
-                let count = words[at];
-                sink.push_word(count);
-                at += 1;
-                for _ in 0..count {
-                    sink.push_words(&words[at..at + width]);
-                    at += width;
-                    at = rewrite_target(words, at, sink)?;
+                let cases = input.cases(scrutinee);
+                sink.push_word(cases.left);
+                for (value, target) in cases {
+                    sink.push_words(value);
+                    sink.put_target(target.block.0, target.args.0)?;
                 }
             }
         }
@@ -1820,11 +1789,10 @@ pub(crate) fn rewrite_fields<S: RewriteSink>(
     Ok(())
 }
 
-/// Appends the target at `words[at..]` (a block, a count, the arguments); where its words end.
-fn rewrite_target<S: RewriteSink>(words: &[u32], at: usize, sink: &mut S) -> Result<usize, S::Error> {
-    let end = at + 2 + words[at + 1] as usize;
-    sink.put_target(words[at], &words[at + 2..end])?;
-    Ok(end)
+/// These lists are slices selected by a single u32 count in the input, so the
+/// conversion is exact for every operand returned by the cursor.
+fn encoded_count(list: &[u32]) -> u32 {
+    u32::try_from(list.len()).unwrap_or(crate::func::NONE)
 }
 
 #[cfg(test)]

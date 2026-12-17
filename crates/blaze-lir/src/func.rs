@@ -103,9 +103,13 @@ impl BlockKind {
     }
 
     pub const fn from_byte(byte: u8) -> Option<BlockKind> {
-        match (byte as usize) < BlockKind::ALL.len() {
-            true => Some(BlockKind::ALL[byte as usize]),
-            false => None,
+        match byte {
+            0 => Some(BlockKind::Normal),
+            1 => Some(BlockKind::Cold),
+            2 => Some(BlockKind::Cleanup),
+            3 => Some(BlockKind::Catch),
+            4 => Some(BlockKind::Terminate),
+            _ => None,
         }
     }
 
@@ -287,9 +291,18 @@ impl Conv {
     }
 
     pub const fn from_byte(byte: u8) -> Option<Conv> {
-        match (byte as usize) < Conv::ALL.len() {
-            true => Some(Conv::ALL[byte as usize]),
-            false => None,
+        match byte {
+            0 => Some(Conv::C),
+            1 => Some(Conv::SysV64),
+            2 => Some(Conv::Win64),
+            3 => Some(Conv::Aapcs),
+            4 => Some(Conv::PreserveMost),
+            5 => Some(Conv::BlazeResult),
+            6 => Some(Conv::GpuVertex),
+            7 => Some(Conv::GpuFragment),
+            8 => Some(Conv::GpuKernel),
+            9 => Some(Conv::GpuDevice),
+            _ => None,
         }
     }
 
@@ -361,9 +374,11 @@ impl Ext {
     }
 
     pub const fn from_byte(byte: u8) -> Option<Ext> {
-        match (byte as usize) < Ext::ALL.len() {
-            true => Some(Ext::ALL[byte as usize]),
-            false => None,
+        match byte {
+            0 => Some(Ext::None),
+            1 => Some(Ext::Zext),
+            2 => Some(Ext::Sext),
+            _ => None,
         }
     }
 
@@ -401,9 +416,11 @@ impl ParamKind {
     }
 
     pub const fn from_byte(byte: u8) -> Option<ParamKind> {
-        match (byte as usize) < ParamKind::ALL.len() {
-            true => Some(ParamKind::ALL[byte as usize]),
-            false => None,
+        match byte {
+            0 => Some(ParamKind::Value),
+            1 => Some(ParamKind::Sret),
+            2 => Some(ParamKind::Byval),
+            _ => None,
         }
     }
 
@@ -540,9 +557,13 @@ impl RefKind {
     pub const ALL: [RefKind; 5] = [RefKind::Func, RefKind::Static, RefKind::Tls, RefKind::Data, RefKind::Vtable];
 
     pub const fn from_word(word: u32) -> Option<RefKind> {
-        match (word as usize) < RefKind::ALL.len() {
-            true => Some(RefKind::ALL[word as usize]),
-            false => None,
+        match word {
+            0 => Some(RefKind::Func),
+            1 => Some(RefKind::Static),
+            2 => Some(RefKind::Tls),
+            3 => Some(RefKind::Data),
+            4 => Some(RefKind::Vtable),
+            _ => None,
         }
     }
 
@@ -602,9 +623,10 @@ impl PositionField {
     pub const ALL: [PositionField; 2] = [PositionField::Line, PositionField::Col];
 
     pub const fn from_word(word: u32) -> Option<PositionField> {
-        match (word as usize) < PositionField::ALL.len() {
-            true => Some(PositionField::ALL[word as usize]),
-            false => None,
+        match word {
+            0 => Some(PositionField::Line),
+            1 => Some(PositionField::Col),
+            _ => None,
         }
     }
 
@@ -688,9 +710,12 @@ impl SlotKind {
     ];
 
     pub const fn from_byte(byte: u8) -> Option<SlotKind> {
-        match (byte as usize) < SlotKind::ALL.len() {
-            true => Some(SlotKind::ALL[byte as usize]),
-            false => None,
+        match byte {
+            0 => Some(SlotKind::Temp),
+            1 => Some(SlotKind::Named),
+            2 => Some(SlotKind::ArgSpill),
+            3 => Some(SlotKind::WorkgroupShared),
+            _ => None,
         }
     }
 
@@ -804,9 +829,15 @@ impl AsmOperandKind {
     ];
 
     pub const fn from_byte(byte: u8) -> Option<AsmOperandKind> {
-        match (byte as usize) < AsmOperandKind::ALL.len() {
-            true => Some(AsmOperandKind::ALL[byte as usize]),
-            false => None,
+        match byte {
+            0 => Some(AsmOperandKind::In),
+            1 => Some(AsmOperandKind::Out),
+            2 => Some(AsmOperandKind::InOut),
+            3 => Some(AsmOperandKind::LateOut),
+            4 => Some(AsmOperandKind::InLateOut),
+            5 => Some(AsmOperandKind::Sym),
+            6 => Some(AsmOperandKind::Label),
+            _ => None,
         }
     }
 
@@ -1446,7 +1477,7 @@ impl<'a> View<'a> {
     pub fn params(&self, block: Block) -> Range<usize> {
         let range = self.block(block);
         let end = (range.start..range.end)
-            .find(|&inst| self.ops[inst] != Op::Param as u8)
+            .find(|&inst| self.ops.get(inst).copied() != Some(Op::Param.to_byte()))
             .unwrap_or(range.end);
         range.start..end
     }

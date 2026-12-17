@@ -76,9 +76,8 @@ fn facts<A: Allocator>(
         }
         let parent = cfg.idom(block);
         if let [pred] = cfg.preds(block) {
-            let succs = cfg.succs(*pred);
-            if succs.len() == 2 {
-                let ordinal = u32::from(succs[0] != block);
+            if let [first, _] = cfg.succs(*pred) {
+                let ordinal = u32::from(*first != block);
                 if arm_fact(view, view.terminator(Block(*pred)), ordinal).is_some_and(&proves) {
                     return true;
                 }
@@ -186,7 +185,10 @@ impl<A: Allocator + Copy> Plan<A> {
         let mut out = view.to_func_in(alloc);
         dce::clear_code_columns(&mut out);
         out.block_kinds.extend_from_slice(view.block_kinds);
-        let mut map = dce::filled(view.len() + self.insertions.len(), NONE, &alloc);
+        let slots = view.len().checked_add(self.insertions.len())
+            .filter(|&n| n <= to_idx(NONE))
+            .ok_or(SimplifyError::Refused { inst: view.len(), what: "too many carried remainder values" })?;
+        let mut map = dce::filled(slots, NONE, &alloc);
         let mut fixups = Vec::new_in(alloc);
         let mut pending = self.insertions.iter().peekable();
         let mut args = self.args.iter().peekable();
@@ -194,25 +196,30 @@ impl<A: Allocator + Copy> Plan<A> {
         for b in 0..view.blocks() {
             out.block_starts.push(to_u32(out.ops.len()));
             for i in view.block(Block(to_u32(b))) {
+                let missing = SimplifyError::Refused { inst: i, what: "invalid carried remainder index" };
                 while let Some(ins) = pending.next_if(|ins| ins.before == i) {
-                    let ty = Ty(view.tys[to_idx(ins.len)]);
-                    map[to_idx(ins.result)] = ins.emit(ty, &map, &mut out, &mut fixups);
+                    let ty = Ty(*view.tys.get(to_idx(ins.len)).ok_or(missing)?);
+                    let result = ins.emit(ty, &map, &mut out, &mut fixups);
+                    *map.get_mut(to_idx(ins.result)).ok_or(missing)? = result;
                 }
-                if self.replacements[i] != NONE {
+                if *self.replacements.get(i).ok_or(missing)? != NONE {
                     continue;
                 }
                 arms.clear();
                 while let Some(arg) = args.next_if(|arg| arg.term == i) {
                     arms.push((arg.ordinal, arg.value));
                 }
-                map[i] = dce::copy_remapped_with_edges(
+                let copied = dce::copy_remapped_with_edges(
                     &view, i, &map, None, &mut out, &mut fixups, EdgeEdit::AppendByOrdinal(&arms),
                 );
+                *map.get_mut(i).ok_or(missing)? = copied;
             }
         }
         for (i, &rem) in self.replacements.iter().enumerate() {
             if rem != NONE {
-                map[i] = map[to_idx(rem)];
+                let missing = SimplifyError::Refused { inst: i, what: "invalid remainder replacement" };
+                let replacement = *map.get(to_idx(rem)).ok_or(missing)?;
+                *map.get_mut(i).ok_or(missing)? = replacement;
             }
         }
         dce::apply_val_fixups(&mut out, &map, &fixups, "unmapped carried remainder operand")?;
@@ -241,29 +248,35 @@ struct Analysis<'a, 'id, A: Allocator> {
 }
 
 impl<A: Allocator + Copy> Analysis<'_, '_, A> {
+    fn incoming_for(&self, h: usize) -> Option<&[(u32, Edge)]> {
+        let start = *self.offsets.get(h)?;
+        let end = *self.offsets.get(h.checked_add(1)?)?;
+        self.incoming.get(to_idx(start)..to_idx(end))
+    }
+
     /// Build all the incoming arguments together. A single unsupported arm
     /// invalidates the recurrence, including all the insertions it requested.
     fn recurrence(&self, iv: u32, len: u32, plan: &mut Plan<A>, alloc: A) -> Option<u32> {
         let view = &self.view;
         let cfg = self.cfg;
-        let header = self.owner[to_idx(iv)];
+        let header = *self.owner.get(to_idx(iv))?;
         let h = to_idx(header);
-        let pos = to_idx(iv) - view.block(Block(header)).start;
-        let rem = plan.insert(self.param_ends[h], len, Insert::Param);
+        let pos = to_idx(iv).checked_sub(view.block(Block(header)).start)?;
+        let rem = plan.insert(*self.param_ends.get(h)?, len, Insert::Param);
         let mut steps: Map<u32, u32, FixedState, A> =
             Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut entry = false;
         let mut back = false;
-        for &(source, edge) in &self.incoming[to_idx(self.offsets[h])..to_idx(self.offsets[h + 1])] {
-            if !cfg.dominates(self.owner[to_idx(len)], source) {
+        for &(source, edge) in self.incoming_for(h)? {
+            if !cfg.dominates(*self.owner.get(to_idx(len))?, source) {
                 return None;
             }
             let term = view.terminator(Block(source));
             let is_back = cfg.dominates(header, source);
             back |= is_back;
             entry |= !is_back;
-            let (start, _) = edge.args?;
-            let arg = view.extra[start + pos];
+            let (start, count) = edge.args?;
+            let arg = *view.extra.get(start..)?.get(..count)?.get(pos)?;
             let arm = arm_fact(view, term, edge.ordinal);
             let value = if !is_back {
                 // Code inserted above a branch executes on both arms.
@@ -342,7 +355,8 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     for b in 0..view.blocks() {
         let term = view.terminator(Block(to_u32(b)));
         if matches!(view.op(term), Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
-            owner[term] = cfg.succs(to_u32(b))[0];
+            let missing = SimplifyError::Refused { inst: term, what: "missing normal successor" };
+            *owner.get_mut(term).ok_or(missing)? = *cfg.succs(to_u32(b)).first().ok_or(missing)?;
         }
     }
     // Retain each arm, including parallel edges, once. Rescanning a switch
@@ -383,21 +397,33 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
         // Many divisors of one IV would multiply the incoming argument list.
         // Charge failed plans too, before scanning any of their edges.
         let mut remaining = view.extra.len();
-        for group in candidates.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
-            let (iv, len, _) = group[0];
-            let header = owner[to_idx(iv)];
-            if !cfg.strictly_dominates(owner[to_idx(len)], header) {
+        let mut end = 0;
+        while let Some(&(iv, len, inst)) = candidates.get(end) {
+            let start = end;
+            end += 1;
+            while let Some(&(next_iv, next_len, _)) = candidates.get(end) {
+                if (next_iv, next_len) != (iv, len) {
+                    break;
+                }
+                end += 1;
+            }
+            let missing = SimplifyError::Refused { inst, what: "invalid remainder candidate" };
+            let group = candidates.get(start..end).ok_or(missing)?;
+            let header = *owner.get(to_idx(iv)).ok_or(missing)?;
+            let divisor_block = *owner.get(to_idx(len)).ok_or(missing)?;
+            if !cfg.strictly_dominates(divisor_block, header) {
                 continue;
             }
             let mut eligible = group.iter().filter(|&&(_, _, i)| {
-                cfg.dominates(header, owner[i]) && (view.flags(i).contains(Flags::NONZERO)
-                    || nonzero_in(&view, &cfg, &info, owner[i], len))
+                let Some(&block) = owner.get(i) else { return false };
+                cfg.dominates(header, block) && (view.flags(i).contains(Flags::NONZERO)
+                    || nonzero_in(&view, &cfg, &info, block, len))
             }).peekable();
             if eligible.peek().is_none() {
                 continue;
             }
             let h = to_idx(header);
-            let arms = to_idx(offsets[h + 1] - offsets[h]);
+            let arms = analysis.incoming_for(h).ok_or(missing)?.len();
             let Some(left) = remaining.checked_sub(arms) else {
                 continue;
             };
@@ -410,11 +436,12 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
                 continue;
             };
             for &(_, _, i) in eligible {
-                plan.replacements[i] = rem;
+                *plan.replacements.get_mut(i).ok_or(missing)? = rem;
                 stats.rem_reduced += 1;
             }
         }
-    });
+        Ok::<(), SimplifyError>(())
+    })?;
     if stats.rem_reduced == 0 {
         return Ok(unchanged());
     }

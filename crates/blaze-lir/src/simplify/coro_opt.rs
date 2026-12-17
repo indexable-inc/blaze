@@ -159,10 +159,10 @@ fn suspend_depths<A: Allocator + Copy>(
     let mut reach = |b: u32, from: u32, heads: &mut [u32], next: &mut [u32]| {
         let d = from.min(dom.dom_level(b));
         let i = to_idx(b);
-        if d != 0 && depth[i] == 0 {
-            depth[i] = d;
-            next[i] = heads[to_idx(d)];
-            heads[to_idx(d)] = b;
+        if d != 0 && at_u32(&depth, i) == 0 {
+            set_at(&mut depth, i, d);
+            set_at(next, i, at_u32_or(heads, to_idx(d), NONE));
+            set_at(heads, to_idx(d), b);
         }
     };
     for &b in &dom.rpo {
@@ -173,9 +173,11 @@ fn suspend_depths<A: Allocator + Copy>(
         }
     }
     for d in (1..dom.blocks).rev() {
-        while heads[d] != NONE {
-            let b = heads[d];
-            heads[d] = next[to_idx(b)];
+        while let Some(&b) = heads.get(d) {
+            if b == NONE {
+                break;
+            }
+            set_at(&mut heads, d, at_u32_or(&next, to_idx(b), NONE));
             for &s in dom.succs(b) {
                 reach(s, to_u32(d), &mut heads, &mut next);
             }
@@ -252,7 +254,7 @@ fn color_saved_values<A: Allocator + Copy>(
     let len = view.len();
 
     let mut unique_saved = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(saved_insts.len()) },
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(saved_insts.len().min(len)) },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
     let mut saved_ord = filled(len, NONE, &alloc);
@@ -315,13 +317,13 @@ fn color_saved_values<A: Allocator + Copy>(
     let mut def_off = filled(blocks + 1, 0u32, &alloc);
     for (ord, &db) in def_blks.iter().enumerate() {
         let dbi = to_idx(db);
-        if dbi >= blocks {
+        let Some(count) = dbi.checked_add(1).and_then(|index| def_off.get_mut(index)) else {
             return Err(SimplifyError::Refused {
                 inst: to_idx(at_u32(&unique_saved, ord)),
                 what: "saved coroutine value has an invalid defining block",
             });
-        }
-        def_off[dbi + 1] += 1;
+        };
+        *count += 1;
     }
 
     // Deterministic ordering by descending `(align, size)` then ascending `inst` (Rule 25).
@@ -343,10 +345,11 @@ fn color_saved_values<A: Allocator + Copy>(
     for &i in order.iter() {
         let (size, align) = at_pair(&sizes, i);
         let start = align_up(naive_at, align);
-        offsets[i] = u32::try_from(start).map_err(|_| SimplifyError::Refused {
+        let offset = u32::try_from(start).map_err(|_| SimplifyError::Refused {
             inst: to_idx(at_u32(&unique_saved, i)),
             what: "naive coroutine frame offset overflows u32",
         })?;
+        set_at(&mut offsets, i, offset);
         naive_at = start + u64::from(size);
     }
     let naive_bytes = u32::try_from(align_up(naive_at, total_align)).map_err(|_| {
@@ -696,19 +699,20 @@ pub fn pack_coroutine_frame_colored<A: Allocator + Copy>(
     let entry_params = view.params(Block(0));
     let mut is_saved = filled(len, false, &alloc);
     for &b in &dom.rpo {
-        let limit = depth[to_idx(b)];
+        let limit = at_u32(&depth, to_idx(b));
         if limit == 0 {
             continue;
         }
         for inst in view.block(Block(b)) {
             for_each_use(&view, inst, |v| {
                 let i = to_idx(v);
-                if is_saved[i] || entry_params.contains(&i) || is_rematerializable(view.op(i)) {
+                let Some(saved) = is_saved.get_mut(i) else { return };
+                if *saved || entry_params.contains(&i) || is_rematerializable(view.op(i)) {
                     return;
                 }
                 let def = def_block_of(&view, &block_of, i);
                 if dom.dom_level(def) < limit {
-                    is_saved[i] = true;
+                    *saved = true;
                 }
             });
         }

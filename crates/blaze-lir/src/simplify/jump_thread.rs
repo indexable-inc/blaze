@@ -156,7 +156,7 @@ impl<A: Allocator + Copy> Cfg<A> {
             let val = match ps {
                 [] => NONE,
                 [p] => *p,
-                _ => MULTI_PRED,
+                [_, _, ..] => MULTI_PRED,
             };
             set_at(&mut unique_pred, b, val);
         }
@@ -2615,8 +2615,9 @@ impl<A: Allocator + Copy> PostCfg<A> {
         let wave_allocator = blaze_own::Erased::new(alloc);
         let wave_alloc = wave_allocator.handle();
         let q_nodes = scratch.local_to_block.len();
+        let offsets = q_nodes.checked_add(1)?;
         let mut succ_start = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(q_nodes + 1) },
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(offsets) },
             move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
         );
         let mut succs = blaze_own::LinearGuard::new(
@@ -3218,7 +3219,8 @@ impl Round<'_> {
         let Ok(i) = self.renames.binary_search_by_key(&(block, param), |r| (r.block, r.param)) else {
             return param;
         };
-        let def = self.renames[i].definition;
+        let Some(rename) = self.renames.get(i) else { return NONE };
+        let def = rename.definition;
         match self.promotions.binary_search_by_key(&(def, param), |p| (p.succ, p.m_param_inst)) {
             Ok(index) => to_u32(len + index),
             // An inconsistent plan must fail the virtual value fixup.
@@ -3286,13 +3288,7 @@ fn apply_round<A: Allocator + Copy>(
         // 2. Newly promoted parameters for block `b` (`promotions` is sorted by `succ`).
         if !promotions.is_empty() {
             let promo_start = promotions.partition_point(|pr| pr.succ < b_u32);
-            let promo_end = promo_start
-                + promotions
-                    .get(promo_start..)
-                    .unwrap_or(&[])
-                    .partition_point(|pr| pr.succ == b_u32);
-            for promo_idx in promo_start..promo_end {
-                let promo = promotions[promo_idx];
+            for (promo_idx, promo) in promotions.iter().enumerate().skip(promo_start).take_while(|(_, pr)| pr.succ == b_u32) {
                 let new_idx = to_u32(func.ops.len());
                 let src_ty = at(view.tys, to_idx(promo.m_param_inst), 0);
                 func.ops.push(Op::Param.to_byte());
@@ -3490,17 +3486,17 @@ fn emit_target<A: Allocator>(
         args_start: start + 2,
         args_len: to_idx(at(view.extra, start + 1, 0)),
     };
-    let found = round.threaded.binary_search_by_key(&(pred, ordinal), |e| (e.pred, e.ordinal));
+    let found = match round.threaded.binary_search_by_key(&(pred, ordinal), |e| (e.pred, e.ordinal)) {
+        Ok(i) => round.threaded.get(i),
+        Err(_) => None,
+    };
     let (target, params) = match found {
-        Ok(i) => {
-            let edge = round.threaded[i];
-            (edge.target, view.params(Block(edge.m_block)))
-        }
-        Err(_) => (original, 0..0),
+        Some(edge) => (edge.target, view.params(Block(edge.m_block))),
+        None => (original, 0..0),
     };
     let first = round.promotions.partition_point(|pr| pr.succ < target.block);
-    let tail = &round.promotions[first..];
-    let promos = &tail[..tail.partition_point(|pr| pr.succ == target.block)];
+    let tail = round.promotions.get(first..).unwrap_or(&[]);
+    let promos = tail.get(..tail.partition_point(|pr| pr.succ == target.block)).unwrap_or(&[]);
     func.extra.push(target.block);
     func.extra.push(to_u32(target.args_len + promos.len()));
     let incoming = |k: usize| at(view.extra, original.args_start + k, NONE);
@@ -3521,7 +3517,7 @@ fn emit_target<A: Allocator>(
         }
     }
     for promo in promos {
-        let arg = if found.is_ok() { incoming(to_idx(promo.m_param_idx)) } else { promo.m_param_inst };
+        let arg = if found.is_some() { incoming(to_idx(promo.m_param_idx)) } else { promo.m_param_inst };
         fixups.push(Fixup { place: func.extra.len(), in_data: false });
         func.extra.push(round.resolve(pred, arg, view.len()));
     }
@@ -3538,7 +3534,8 @@ fn has_uninit_args(view: &View<'_>) -> bool {
         let mut found = false;
         each(view, view.terminator(Block(to_u32(b))), |item| {
             if let Item::Edge(Edge { args: Some((start, len)), .. }) = item {
-                found |= view.extra[start..start + len].iter().any(|&v| view.op(to_idx(v)) == Op::Uninit);
+                found |= view.extra.get(start..).and_then(|tail| tail.get(..len))
+                    .map_or(true, |args| args.iter().any(|&v| view.op(to_idx(v)) == Op::Uninit));
             }
         });
         found

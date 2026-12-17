@@ -104,7 +104,8 @@ fn needs_frame(view: View<'_>, inst: usize) -> bool {
         | Fneg | Fabs | Sqrt | Floor | Ceil | Ftrunc | Nearest | Fround | Fma
         | Fmuladd | AtomicLoad | AtomicStore | AtomicRmw | Cmpxchg => {
             let wide = |ty: Ty| ty == Ty::I128 || ty == Ty::F128;
-            let mut helper = wide(Ty(view.tys[inst]));
+            let Some(&ty) = view.tys.get(inst) else { return true };
+            let mut helper = wide(Ty(ty));
             view.each_value(inst, |v| helper |= wide(view.ty(Value(v))));
             helper
         }
@@ -178,23 +179,25 @@ fn root(v: View<'_>, mut i: usize) -> usize {
 
 fn flood<A: Allocator + Copy>(
     cfg: &CfgAnalysis<A>, seen: &mut [bool], allowed: &[bool], reverse: bool, alloc: A,
-) {
+) -> Option<()> {
     let mut work = Vec::new_in(alloc);
     for (i, &seed) in seen.iter().enumerate() {
         if seed {
-            work.push(i as u32);
+            work.push(u32::try_from(i).ok()?);
         }
     }
     while let Some(b) = work.pop() {
         let edges = if reverse { cfg.preds(b) } else { cfg.succs(b) };
         for &s in edges {
             let i = s as usize;
-            if !seen[i] && allowed[i] {
-                seen[i] = true;
+            let visited = seen.get_mut(i)?;
+            if !*visited && *allowed.get(i)? {
+                *visited = true;
                 work.push(s);
             }
         }
     }
+    Some(())
 }
 
 struct Partition<A: Allocator> {
@@ -208,71 +211,73 @@ struct Partition<A: Allocator> {
 // Count stores only on the return side, excluding setup shared with the call.
 fn trivial_exit<A: Allocator + Copy>(
     v: View<'_>, cfg: &CfgAnalysis<A>, p: &Partition<A>, alloc: A,
-) -> bool {
+) -> Option<bool> {
     let mut to_rest = filled(v.blocks(), false, &alloc);
     for &t in &p.targets {
-        to_rest[t] = true;
+        *to_rest.get_mut(t)? = true;
     }
-    flood(cfg, &mut to_rest, &p.keep, true, alloc);
+    flood(cfg, &mut to_rest, &p.keep, true, alloc)?;
     let own = v.sig(SigId(v.head.sig)).params;
     let mut stored = false;
     let mut size = 0;
     for b in 0..v.blocks() {
-        let block = Block(b as u32);
-        if p.rest[b] {
+        let block = Block(u32::try_from(b).ok()?);
+        if *p.rest.get(b)? {
             size += v.block(block).len();
         }
-        if !p.keep[b] {
+        if !*p.keep.get(b)? {
             continue;
         }
         let term = v.terminator(block);
         if v.op(term) == Op::Return && v.operands(term).values().iter().any(|x| !trivial(v, x.index(), 4)) {
-            return false;
+            return Some(false);
         }
-        if to_rest[b] || p.rest[b] {
+        if *to_rest.get(b)? || *p.rest.get(b)? {
             continue;
         }
         for i in v.block(block) {
             if matches!(v.op(i), Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::MaskedStore | Op::Scatter) {
-                return false;
+                return Some(false);
             }
             if v.op(i) == Op::Store {
                 let mut o = v.operands(i);
                 let x = o.value().index();
                 let dst = root(v, o.value().index());
-                let Some(param) = own.get(dst) else { return false };
-                let copy = param.kind == ParamKind::Sret as u8 && (trivial(v, x, 4)
+                let Some(param) = own.get(dst) else { return Some(false) };
+                let copy = param.kind == ParamKind::Sret.to_byte() && (trivial(v, x, 4)
                     || (v.op(x) == Op::Load && root(v, v.operands(x).value().index()) < own.len()));
                 if !copy && !constant(v.op(x)) {
-                    return false;
+                    return Some(false);
                 }
                 stored = true;
             }
         }
     }
     if !stored || size > 16 {
-        return true;
+        return Some(true);
     }
     // The small-store exception applies only to an acyclic suffix.
     let mut degree = filled(v.blocks(), 0usize, &alloc);
     let mut work = Vec::new_in(alloc);
     for b in 0..v.blocks() {
-        if p.rest[b] {
-            degree[b] = cfg.preds(b as u32).iter().filter(|&&x| p.rest[x as usize]).count();
-            if degree[b] == 0 {
+        if *p.rest.get(b)? {
+            let d = degree.get_mut(b)?;
+            *d = cfg.preds(u32::try_from(b).ok()?).iter().filter(|&&x| p.rest.get(x as usize) == Some(&true)).count();
+            if *d == 0 {
                 work.push(b);
             }
         }
     }
     while let Some(b) = work.pop() {
-        for &s in cfg.succs(b as u32) {
-            degree[s as usize] -= 1;
-            if degree[s as usize] == 0 {
+        for &s in cfg.succs(u32::try_from(b).ok()?) {
+            let d = degree.get_mut(s as usize)?;
+            *d = d.checked_sub(1)?;
+            if *d == 0 {
                 work.push(s as usize);
             }
         }
     }
-    degree.iter().any(|&d| d != 0)
+    Some(degree.iter().any(|&d| d != 0))
 }
 
 fn partition<A: Allocator + Copy>(
@@ -282,24 +287,24 @@ fn partition<A: Allocator + Copy>(
     let mut clean = filled(n, false, &alloc);
     let mut frame = filled(n, false, &alloc);
     for b in 0..n {
-        let block = Block(b as u32);
-        frame[b] = v.block(block).any(|i| needs_frame(v, i));
-        clean[b] = !frame[b] && v.block_kind(block) == BlockKind::Normal;
+        let block = Block(u32::try_from(b).ok()?);
+        *frame.get_mut(b)? = v.block(block).any(|i| needs_frame(v, i));
+        *clean.get_mut(b)? = !*frame.get(b)? && v.block_kind(block) == BlockKind::Normal;
     }
     let mut keep = filled(n, false, &alloc);
     for round in 0..4 {
-        if !clean[0] {
+        if !*clean.first()? {
             return None;
         }
         keep.fill(false);
-        keep[0] = true;
-        flood(cfg, &mut keep, &clean, false, alloc);
+        *keep.first_mut()? = true;
+        flood(cfg, &mut keep, &clean, false, alloc)?;
         let reachable = keep.clone();
         for b in 0..n {
-            keep[b] &= v.op(v.terminator(Block(b as u32))) == Op::Return;
+            *keep.get_mut(b)? &= v.op(v.terminator(Block(u32::try_from(b).ok()?))) == Op::Return;
         }
-        flood(cfg, &mut keep, &reachable, true, alloc);
-        if !keep[0] {
+        flood(cfg, &mut keep, &reachable, true, alloc)?;
+        if !*keep.first()? {
             return None;
         }
         // Computing an address for the suffix is fine. A kept use would
@@ -307,11 +312,12 @@ fn partition<A: Allocator + Copy>(
         let mut changed = false;
         if !v.slots.is_empty() {
             for b in 0..n {
-                if keep[b] {
-                    for i in v.block(Block(b as u32)) {
+                if *keep.get(b)? {
+                    let eligible = clean.get_mut(b)?;
+                    for i in v.block(Block(u32::try_from(b).ok()?)) {
                         v.each_value(i, |x| {
                             if v.op(x as usize) == Op::SlotAddr {
-                                clean[b] = false;
+                                *eligible = false;
                                 changed = true;
                             }
                         });
@@ -330,10 +336,10 @@ fn partition<A: Allocator + Copy>(
     let mut rest = filled(n, false, &alloc);
     let mut stats = FastpathStats { splits: 1, ..FastpathStats::default() };
     for b in 0..n {
-        let block = Block(b as u32);
-        if keep[b] {
+        let block = Block(u32::try_from(b).ok()?);
+        if *keep.get(b)? {
             stats.kept_insts += v.block(block).len();
-        } else if cfg.preds(b as u32).iter().any(|&x| keep[x as usize]) {
+        } else if cfg.preds(u32::try_from(b).ok()?).iter().any(|&x| keep.get(x as usize) == Some(&true)) {
             if v.block_kind(block).is_landing() {
                 return None;
             }
@@ -342,7 +348,7 @@ fn partition<A: Allocator + Copy>(
                     && v.flags(i).contains(Flags::COLD))
             });
             stats.cold_targets += usize::from(cold);
-            rest[b] = true;
+            *rest.get_mut(b)? = true;
             targets.push(b);
         }
     }
@@ -351,13 +357,13 @@ fn partition<A: Allocator + Copy>(
         return None;
     }
     clean.fill(true);
-    flood(cfg, &mut rest, &clean, false, alloc);
-    if !(0..n).any(|b| rest[b] && frame[b]) {
+    flood(cfg, &mut rest, &clean, false, alloc)?;
+    if !rest.iter().zip(frame.iter()).any(|(&r, &f)| r && f) {
         return None;
     }
     for b in 0..n {
-        if keep[b] && rest[b] {
-            stats.shared_insts += v.block(Block(b as u32)).len();
+        if *keep.get(b)? && *rest.get(b)? {
+            stats.shared_insts += v.block(Block(u32::try_from(b).ok()?)).len();
         }
     }
     if stats.shared_insts > opts.shared_budget || stats.shared_insts > opts.cost_budget - 3 * targets.len() {
@@ -365,7 +371,7 @@ fn partition<A: Allocator + Copy>(
     }
     let p = Partition { keep, rest, targets, stats };
     if opts.target_shrink_wrap && !opts.win64 && stats.cold_targets != stats.targets
-        && trivial_exit(v, cfg, &p, alloc)
+        && trivial_exit(v, cfg, &p, alloc)?
     {
         return None;
     }
@@ -395,7 +401,7 @@ fn fits(params: &[ParamRec], selector: bool, opts: FastpathOpts) -> bool {
     let mut fps = 0;
     for p in params {
         let ty = Ty(p.ty);
-        if p.kind == ParamKind::Byval as u8 || ty == Ty::I128 || ty == Ty::F128
+        if p.kind == ParamKind::Byval.to_byte() || ty == Ty::I128 || ty == Ty::F128
             || !(ty.is_int() || ty.is_float() || ty == Ty::PTR)
             || (ty.is_vector() && (opts.win64 || ty.const_words() == 0 || ty.bits(64) > 128))
         {
@@ -415,8 +421,9 @@ fn layout<A: Allocator + Copy>(
 ) -> Option<Layout<A>> {
     let mut home = filled(v.len(), NONE, &alloc);
     for b in 0..v.blocks() {
-        if p.keep[b] {
-            home[v.block(Block(b as u32))].fill(b as u32);
+        if *p.keep.get(b)? {
+            let id = u32::try_from(b).ok()?;
+            home.get_mut(v.block(Block(id)))?.fill(id);
         }
     }
     // At most 64 distinct candidates, including loop definitions. Stop
@@ -427,50 +434,58 @@ fn layout<A: Allocator + Copy>(
     let mut live = filled(v.blocks(), 0u64, &alloc);
     let mut kill = filled(v.blocks(), 0u64, &alloc);
     for b in 0..v.blocks() {
-        if !p.rest[b] {
+        if !*p.rest.get(b)? {
             continue;
         }
-        for i in v.block(Block(b as u32)) {
-            v.each_value(i, |x| {
-                let x = x as usize;
-                let h = home[x];
+        for i in v.block(Block(u32::try_from(b).ok()?)) {
+            let mut record = |x: usize| -> Option<()> {
+                let h = *home.get(x)?;
                 if h == NONE {
-                    return;
+                    return Some(());
                 }
-                if index[x] == NONE {
+                let k = index.get_mut(x)?;
+                if *k == NONE {
                     if remat(v.op(x)) {
                         rematerialize.push(x);
-                        index[x] = 64;
+                        *k = 64;
                     } else {
-                        index[x] = candidates.len() as u32;
+                        if candidates.len() >= 64 {
+                            return None;
+                        }
+                        *k = u32::try_from(candidates.len()).ok()?;
                         candidates.push(x);
                     }
                 }
-                if index[x] < 64 {
-                    let bit = 1u64 << index[x];
-                    kill[h as usize] |= bit;
+                if *k < 64 {
+                    let bit = 1u64 << *k;
+                    *kill.get_mut(h as usize)? |= bit;
                     if h as usize != b {
-                        live[b] |= bit;
+                        *live.get_mut(b)? |= bit;
                     }
                 }
-            });
-            if candidates.len() > 64 {
+                Some(())
+            };
+            let mut valid = true;
+            v.try_each_value(i, |x| valid = valid && record(x as usize).is_some())?;
+            if !valid {
                 return None;
             }
         }
     }
     let mut work = Vec::new_in(alloc);
     for b in 0..v.blocks() {
-        if live[b] != 0 {
+        if *live.get(b)? != 0 {
             work.push(b);
         }
     }
     while let Some(b) = work.pop() {
-        for &pred in cfg.preds(b as u32) {
+        for &pred in cfg.preds(u32::try_from(b).ok()?) {
             let a = pred as usize;
-            let add = live[b] & !kill[a] & !live[a];
-            if p.rest[a] && add != 0 {
-                live[a] |= add;
+            let source = *live.get(b)?;
+            let dest = live.get_mut(a)?;
+            let add = source & !*kill.get(a)? & !*dest;
+            if *p.rest.get(a)? && add != 0 {
+                *dest |= add;
                 work.push(a);
             }
         }
@@ -483,22 +498,23 @@ fn layout<A: Allocator + Copy>(
     for &block in &p.targets {
         let mut used = filled(params.len(), false, &alloc);
         let mut args = Vec::new_in(alloc);
+        let mask = *live.get(block)?;
         let mine = candidates.iter().enumerate().filter_map(|(k, &x)| {
-            (live[block] & (1u64 << k) != 0).then_some(x)
+            (mask & (1u64 << k) != 0).then_some(x)
         });
         // Entry parameters are the first instructions. Always forward
         // sret, even when the IR does not read the pointer on this edge.
         for x in mine.clone().filter(|&x| x < own.len()) {
-            used[x] = true;
+            *used.get_mut(x)? = true;
             args.push((x, x));
         }
         for (j, param) in own.iter().enumerate() {
-            if param.kind == ParamKind::Sret as u8 && !used[j] {
-                used[j] = true;
+            if param.kind == ParamKind::Sret.to_byte() && !*used.get(j)? {
+                *used.get_mut(j)? = true;
                 args.push((j, j));
             }
         }
-        let xfer = v.params(Block(block as u32));
+        let xfer = v.params(Block(u32::try_from(block).ok()?));
         let count = xfer.len();
         let capacity = if opts.win64 {
             opts.max_int_regs.min(4)
@@ -509,20 +525,20 @@ fn layout<A: Allocator + Copy>(
             return None;
         }
         for x in mine.filter(|&x| x >= own.len()).chain(xfer) {
-            let param = plain(v.tys[x]);
+            let param = plain(*v.tys.get(x)?);
             let free = (own.len()..params.len()).chain(0..own.len())
-                .find(|&j| !used[j] && params[j] == param);
+                .find(|&j| used.get(j) == Some(&false) && params.get(j) == Some(&param));
             let j = free.unwrap_or_else(|| {
                 params.push(param);
                 used.push(false);
                 params.len() - 1
             });
-            used[j] = true;
+            *used.get_mut(j)? = true;
             args.push((x, j));
         }
         bound.resize(params.len(), false);
         for &(_, j) in &args {
-            bound[j] = true;
+            *bound.get_mut(j)? = true;
         }
         ways.push(Way { block, live: args.len() - count, args });
     }
@@ -531,9 +547,9 @@ fn layout<A: Allocator + Copy>(
         let mut renumber = filled(params.len(), 0usize, &alloc);
         let mut kept = Vec::new_in(alloc);
         for (j, &param) in params.iter().enumerate() {
-            if bound[j] {
-                renumber[j] = kept.len();
-                kept.push(if param.kind == ParamKind::Sret as u8 { param } else { plain(param.ty) });
+            if *bound.get(j)? {
+                *renumber.get_mut(j)? = kept.len();
+                kept.push(if param.kind == ParamKind::Sret.to_byte() { param } else { plain(param.ty) });
             }
         }
         if !fits(&kept, selector, opts) {
@@ -541,7 +557,7 @@ fn layout<A: Allocator + Copy>(
         }
         for way in &mut ways {
             for (_, j) in &mut way.args {
-                *j = renumber[*j];
+                *j = *renumber.get(*j)?;
             }
         }
         params = kept;
@@ -553,50 +569,59 @@ fn layout<A: Allocator + Copy>(
     Some(Layout { params, ways, rematerialize, home })
 }
 
+const INVALID_LAYOUT: SimplifyError = SimplifyError::Refused {
+    inst: 0, what: "out-of-range fast path layout index",
+};
+
+fn column_index(index: usize) -> Result<u32, SimplifyError> {
+    u32::try_from(index).map_err(|_| INVALID_LAYOUT)
+}
+
 // Preserve table indices (including self calls with the original signature),
 // but rebuild all instruction columns and the packed extra stream together.
-fn shell<A: Allocator + Copy>(v: View<'_>, layout: &Layout<A>, alloc: A) -> Func<A> {
+fn shell<A: Allocator + Copy>(v: View<'_>, layout: &Layout<A>, alloc: A) -> Result<Func<A>, SimplifyError> {
     let mut f = View {
         ops: &[], flags: &[], tys: &[], data: &[], attrs: &[], locs: &[], extra: &[],
         block_starts: &[], block_kinds: &[], ..v
     }.to_func_in(alloc);
-    let sig = v.sigs[v.head.sig as usize];
+    let sig = *v.sigs.get(v.head.sig as usize).ok_or(INVALID_LAYOUT)?;
     f.sigs.push(SigRec {
-        first: f.sig_params.len() as u32,
-        params: layout.params.len() as u16,
+        first: column_index(f.sig_params.len())?,
+        params: u16::try_from(layout.params.len()).map_err(|_| INVALID_LAYOUT)?,
         ..sig
     });
     f.sig_params.extend_from_slice(&layout.params);
     f.sig_params.extend_from_slice(v.sig(SigId(v.head.sig)).rets);
-    f
+    Ok(f)
 }
 
-fn begin<A: Allocator>(f: &mut Func<A>, kind: BlockKind) {
-    f.block_starts.push(f.ops.len() as u32);
-    f.block_kinds.push(kind as u8);
+fn begin<A: Allocator>(f: &mut Func<A>, kind: BlockKind) -> Result<(), SimplifyError> {
+    f.block_starts.push(column_index(f.ops.len())?);
+    f.block_kinds.push(kind.to_byte());
+    Ok(())
 }
 
-fn emit<A: Allocator>(f: &mut Func<A>, op: Op, ty: Ty, data: u32) -> u32 {
-    let i = f.ops.len() as u32;
+fn emit<A: Allocator>(f: &mut Func<A>, op: Op, ty: Ty, data: u32) -> Result<u32, SimplifyError> {
+    let i = column_index(f.ops.len())?;
     f.ops.push(op.to_byte());
     f.flags.push(Flags::NONE.0);
     f.tys.push(ty.0);
     f.data.push(data);
     f.attrs.push(0);
     f.locs.push(0);
-    i
+    Ok(i)
 }
 
-fn extra<A: Allocator>(f: &mut Func<A>, op: Op, ty: Ty, words: &[u32]) -> u32 {
-    let start = f.extra.len() as u32;
+fn extra<A: Allocator>(f: &mut Func<A>, op: Op, ty: Ty, words: &[u32]) -> Result<u32, SimplifyError> {
+    let start = column_index(f.extra.len())?;
     f.extra.extend_from_slice(words);
     emit(f, op, ty, start)
 }
 
-fn zero<A: Allocator>(f: &mut Func<A>, ty: Ty) -> u32 {
+fn zero<A: Allocator>(f: &mut Func<A>, ty: Ty) -> Result<u32, SimplifyError> {
     if ty.is_vector() || ty == Ty::F64 {
         let op = if ty.is_vector() { Op::Vconst } else { Op::FconstWide };
-        extra(f, op, ty, &[0; 4][..ty.const_words() as usize])
+        extra(f, op, ty, [0; 4].get(..ty.const_words() as usize).ok_or(INVALID_LAYOUT)?)
     } else {
         let op = if ty.is_float() { Op::Fconst } else if ty.is_ptr() { Op::Null } else { Op::Iconst };
         emit(f, op, ty, 0)
@@ -606,33 +631,34 @@ fn zero<A: Allocator>(f: &mut Func<A>, ty: Ty) -> u32 {
 fn fast_half<A: Allocator + Copy>(
     v: View<'_>, p: &Partition<A>, layout: &Layout<A>, sym: u32, alloc: A,
 ) -> Result<(Func<A>, RefId), SimplifyError> {
-    let mut f = shell(v, layout, alloc);
-    let slow_ref = RefId(f.refs.len() as u32);
+    let mut f = shell(v, layout, alloc)?;
+    let slow_ref = RefId(column_index(f.refs.len())?);
     f.refs.push(RefRec { place: sym, kind: RefKind::Func as u32 });
-    let sig = v.sigs.len() as u32;
+    let sig = column_index(v.sigs.len())?;
     let mut blocks = filled(v.blocks(), NONE, &alloc);
-    let mut next = 0;
+    let mut next = 0u32;
     for b in 0..v.blocks() {
-        if p.keep[b] || p.targets.binary_search(&b).is_ok() {
-            blocks[b] = next;
-            next += 1;
+        if *p.keep.get(b).ok_or(INVALID_LAYOUT)? || p.targets.binary_search(&b).is_ok() {
+            *blocks.get_mut(b).ok_or(INVALID_LAYOUT)? = next;
+            next = next.checked_add(1).ok_or(INVALID_LAYOUT)?;
         }
     }
     let mut values = filled(v.len(), NONE, &alloc);
     let mut fixups = OwnVec::new_in(alloc);
     for b in 0..v.blocks() {
-        if blocks[b] == NONE {
+        if *blocks.get(b).ok_or(INVALID_LAYOUT)? == NONE {
             continue;
         }
-        let block = Block(b as u32);
-        begin(&mut f, v.block_kind(block));
-        let range = if p.keep[b] { v.block(block) } else { v.params(block) };
+        let block = Block(column_index(b)?);
+        begin(&mut f, v.block_kind(block))?;
+        let range = if *p.keep.get(b).ok_or(INVALID_LAYOUT)? { v.block(block) } else { v.params(block) };
         for i in range {
             if !matches!(v.op(i), Op::SlotAddr | Op::SlotLive | Op::SlotDead) {
-                values[i] = copy_remapped_with_fixups(&v, i, &values, Some(&blocks), &mut f, &mut fixups);
+                let mapped = copy_remapped_with_fixups(&v, i, &values, Some(&blocks), &mut f, &mut fixups);
+                *values.get_mut(i).ok_or(INVALID_LAYOUT)? = mapped;
             }
         }
-        if p.keep[b] {
+        if *p.keep.get(b).ok_or(INVALID_LAYOUT)? {
             continue;
         }
         let ti = p.targets.binary_search(&b).map_err(|_| SimplifyError::Refused {
@@ -647,22 +673,22 @@ fn fast_half<A: Allocator + Copy>(
         let own = v.sig(SigId(v.head.sig)).params;
         for (j, &param) in layout.params.iter().enumerate() {
             let arg = if layout.ways.len() > 1 && j + 1 == layout.params.len() {
-                EmitVal::New(emit(&mut f, Op::Iconst, Ty::I32, ti as u32))
+                EmitVal::New(emit(&mut f, Op::Iconst, Ty::I32, column_index(ti)?)?)
             } else if let Some(&(x, _)) = way.args.iter().find(|pair| pair.1 == j) {
-                EmitVal::resolve(&values, x as u32)
+                EmitVal::resolve(&values, column_index(x)?)
             } else if own.get(j) == Some(&param) {
-                EmitVal::New(values[j])
+                EmitVal::New(*values.get(j).ok_or(INVALID_LAYOUT)?)
             } else {
-                EmitVal::New(zero(&mut f, Ty(param.ty)))
+                EmitVal::New(zero(&mut f, Ty(param.ty))?)
             };
             args.push(arg);
         }
-        let start = f.extra.len() as u32;
-        f.extra.extend_from_slice(&[slow_ref.0, sig, args.len() as u32]);
+        let start = column_index(f.extra.len())?;
+        f.extra.extend_from_slice(&[slow_ref.0, sig, column_index(args.len())?]);
         for arg in args {
             push_emit_val(&mut f, arg, &mut fixups);
         }
-        emit(&mut f, Op::TailCall, Ty::NONE, start);
+        emit(&mut f, Op::TailCall, Ty::NONE, start)?;
     }
     apply_val_fixups(&mut f, &values, &fixups, "fast path uses an outlined definition")?;
     f.variables.clear();
@@ -673,66 +699,72 @@ fn fast_half<A: Allocator + Copy>(
     Ok((fast, slow_ref))
 }
 
-fn target<A: Allocator>(f: &mut Func<A>, way: &Way<A>, blocks: &[u32]) {
-    f.extra.push(blocks[way.block]);
-    f.extra.push((way.args.len() - way.live) as u32);
-    for &(_, j) in &way.args[way.live..] {
-        f.extra.push(j as u32);
+fn target<A: Allocator>(f: &mut Func<A>, way: &Way<A>, blocks: &[u32]) -> Result<(), SimplifyError> {
+    f.extra.push(*blocks.get(way.block).ok_or(INVALID_LAYOUT)?);
+    let args = way.args.get(way.live..).ok_or(INVALID_LAYOUT)?;
+    f.extra.push(column_index(args.len())?);
+    for &(_, j) in args {
+        f.extra.push(column_index(j)?);
     }
+    Ok(())
 }
 
-fn dispatch<A: Allocator>(f: &mut Func<A>, layout: &Layout<A>, blocks: &[u32], pads: bool) {
+fn dispatch<A: Allocator>(f: &mut Func<A>, layout: &Layout<A>, blocks: &[u32], pads: bool) -> Result<(), SimplifyError> {
     let n = layout.ways.len();
-    let dest = |f: &mut Func<A>, i: usize| {
+    let dest = |f: &mut Func<A>, i: usize| -> Result<(), SimplifyError> {
         if pads {
-            f.extra.extend_from_slice(&[1 + i as u32, 0]);
+            f.extra.extend_from_slice(&[column_index(i)?.checked_add(1).ok_or(INVALID_LAYOUT)?, 0]);
         } else {
-            target(f, &layout.ways[i], blocks);
+            target(f, layout.ways.get(i).ok_or(INVALID_LAYOUT)?, blocks)?;
         }
+        Ok(())
     };
     if n == 1 {
-        let start = f.extra.len() as u32;
-        dest(f, 0);
-        emit(f, Op::Jump, Ty::NONE, start);
+        let start = column_index(f.extra.len())?;
+        dest(f, 0)?;
+        emit(f, Op::Jump, Ty::NONE, start)?;
     } else {
-        let selector = layout.params.len() as u32 - 1;
+        let selector = column_index(layout.params.len())?.checked_sub(1).ok_or(INVALID_LAYOUT)?;
         if n == 2 {
             // Blaze Br takes i1, while the ABI selector is i32.
-            let one = emit(f, Op::Iconst, Ty::I32, 1);
-            let cond = extra(f, Op::Icmp, Ty::I1, &[IntCond::Eq as u32, selector, one]);
-            let start = f.extra.len() as u32;
+            let one = emit(f, Op::Iconst, Ty::I32, 1)?;
+            let cond = extra(f, Op::Icmp, Ty::I1, &[IntCond::Eq as u32, selector, one])?;
+            let start = column_index(f.extra.len())?;
             f.extra.push(cond);
-            dest(f, 1);
-            dest(f, 0);
-            emit(f, Op::Br, Ty::NONE, start);
+            dest(f, 1)?;
+            dest(f, 0)?;
+            emit(f, Op::Br, Ty::NONE, start)?;
         } else {
-            let start = f.extra.len() as u32;
+            let start = column_index(f.extra.len())?;
             f.extra.push(selector);
-            dest(f, n - 1);
-            f.extra.push(n as u32 - 1);
-            for i in 0..n - 1 {
-                f.extra.push(i as u32);
-                dest(f, i);
+            let last = n.checked_sub(1).ok_or(INVALID_LAYOUT)?;
+            dest(f, last)?;
+            f.extra.push(column_index(last)?);
+            for i in 0..last {
+                f.extra.push(column_index(i)?);
+                dest(f, i)?;
             }
-            emit(f, Op::Switch, Ty::NONE, start);
+            emit(f, Op::Switch, Ty::NONE, start)?;
         }
     }
+    Ok(())
 }
 
 fn slow_half<A: Allocator + Copy>(
     v: View<'_>, p: &Partition<A>, layout: &Layout<A>, alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
-    let mut f = shell(v, layout, alloc);
-    f.head.sig = v.sigs.len() as u32;
+    let mut f = shell(v, layout, alloc)?;
+    f.head.sig = column_index(v.sigs.len())?;
     f.head.attrs = FnAttrs(v.head.attrs).with_inline(Inline::Never).0;
-    begin(&mut f, BlockKind::Normal);
+    begin(&mut f, BlockKind::Normal)?;
     for param in &layout.params {
-        emit(&mut f, Op::Param, Ty(param.ty), 0);
+        emit(&mut f, Op::Param, Ty(param.ty), 0)?;
     }
     let mut values = filled(v.len(), NONE, &alloc);
     let mut fixups = OwnVec::new_in(alloc);
     for &x in &layout.rematerialize {
-        values[x] = copy_remapped_with_fixups(&v, x, &values, None, &mut f, &mut fixups);
+        let mapped = copy_remapped_with_fixups(&v, x, &values, None, &mut f, &mut fixups);
+        *values.get_mut(x).ok_or(INVALID_LAYOUT)? = mapped;
     }
 
     // Direct substitution works unless a loop redefines the value or two
@@ -741,90 +773,114 @@ fn slow_half<A: Allocator + Copy>(
     let mut addr = filled(v.len(), NONE, &alloc);
     let mut spills = false;
     for way in &layout.ways {
-        for &(x, j) in &way.args[..way.live] {
-            if addr[x] != NONE {
+        for &(x, j) in way.args.get(..way.live).ok_or(INVALID_LAYOUT)? {
+            if *addr.get(x).ok_or(INVALID_LAYOUT)? != NONE {
                 continue;
             }
-            if !p.rest[layout.home[x] as usize] && (values[x] == NONE || values[x] == j as u32) {
-                values[x] = j as u32;
+            let home = *layout.home.get(x).ok_or(INVALID_LAYOUT)? as usize;
+            let value = values.get_mut(x).ok_or(INVALID_LAYOUT)?;
+            let param = column_index(j)?;
+            if !*p.rest.get(home).ok_or(INVALID_LAYOUT)? && (*value == NONE || *value == param) {
+                *value = param;
             } else {
                 spills = true;
-                let size = crate::arith::ceil_div_u32(Ty(v.tys[x]).bits(v.head.ptr_bits), 8);
-                let slot = f.slots.len() as u32;
+                let size = crate::arith::ceil_div_u32(Ty(*v.tys.get(x).ok_or(INVALID_LAYOUT)?).bits(v.head.ptr_bits), 8);
+                let slot = column_index(f.slots.len())?;
                 f.slots.push(SlotRec {
-                    size, align: size.trailing_zeros() as u8, kind: SlotKind::Temp as u8, pad: [0; 2],
+                    size,
+                    align: u8::try_from(size.trailing_zeros()).map_err(|_| INVALID_LAYOUT)?,
+                    kind: SlotKind::Temp as u8,
+                    pad: [0; 2],
                 });
-                addr[x] = emit(&mut f, Op::SlotAddr, Ty::PTR, slot);
+                *addr.get_mut(x).ok_or(INVALID_LAYOUT)? = emit(&mut f, Op::SlotAddr, Ty::PTR, slot)?;
             }
         }
     }
     let pads = spills && layout.ways.len() > 1;
-    let mut next = if pads { 1 + layout.ways.len() as u32 } else { 1 };
+    let mut next = if pads {
+        column_index(layout.ways.len())?.checked_add(1).ok_or(INVALID_LAYOUT)?
+    } else {
+        1
+    };
     let mut blocks = filled(v.blocks(), NONE, &alloc);
     for b in 0..v.blocks() {
-        if p.rest[b] {
-            blocks[b] = next;
+        if *p.rest.get(b).ok_or(INVALID_LAYOUT)? {
+            *blocks.get_mut(b).ok_or(INVALID_LAYOUT)? = next;
             next = next.checked_add(1).ok_or(SimplifyError::Refused {
-                inst: v.terminator(Block(b as u32)), what: "too many outlined blocks",
+                inst: v.terminator(Block(column_index(b)?)), what: "too many outlined blocks",
             })?;
         }
     }
     if pads {
-        dispatch(&mut f, layout, &blocks, true);
+        dispatch(&mut f, layout, &blocks, true)?;
     }
     if spills {
         for way in &layout.ways {
             if pads {
-                begin(&mut f, v.block_kind(Block(way.block as u32)));
+                begin(&mut f, v.block_kind(Block(column_index(way.block)?)))?;
             }
-            for &(x, j) in &way.args[..way.live] {
-                if addr[x] != NONE {
-                    extra(&mut f, Op::Store, Ty::NONE, &[j as u32, addr[x], 0]);
+            for &(x, j) in way.args.get(..way.live).ok_or(INVALID_LAYOUT)? {
+                let address = *addr.get(x).ok_or(INVALID_LAYOUT)?;
+                if address != NONE {
+                    extra(&mut f, Op::Store, Ty::NONE, &[column_index(j)?, address, 0])?;
                 }
             }
             if pads {
-                let start = f.extra.len() as u32;
-                target(&mut f, way, &blocks);
-                emit(&mut f, Op::Jump, Ty::NONE, start);
+                let start = column_index(f.extra.len())?;
+                target(&mut f, way, &blocks)?;
+                emit(&mut f, Op::Jump, Ty::NONE, start)?;
             }
         }
     }
     if !pads {
-        dispatch(&mut f, layout, &blocks, false);
+        dispatch(&mut f, layout, &blocks, false)?;
     }
 
     for b in 0..v.blocks() {
-        if !p.rest[b] {
+        if !*p.rest.get(b).ok_or(INVALID_LAYOUT)? {
             continue;
         }
-        let block = Block(b as u32);
-        begin(&mut f, v.block_kind(block));
+        let block = Block(column_index(b)?);
+        begin(&mut f, v.block_kind(block))?;
         for i in v.params(block) {
-            values[i] = copy_remapped_with_fixups(&v, i, &values, Some(&blocks), &mut f, &mut fixups);
+            let mapped = copy_remapped_with_fixups(&v, i, &values, Some(&blocks), &mut f, &mut fixups);
+            *values.get_mut(i).ok_or(INVALID_LAYOUT)? = mapped;
         }
         // All parameters precede even the first spill store.
         if spills {
             for i in v.params(block) {
-                if addr[i] != NONE {
-                    extra(&mut f, Op::Store, Ty::NONE, &[values[i], addr[i], 0]);
+                let address = *addr.get(i).ok_or(INVALID_LAYOUT)?;
+                if address != NONE {
+                    extra(&mut f, Op::Store, Ty::NONE, &[*values.get(i).ok_or(INVALID_LAYOUT)?, address, 0])?;
                 }
             }
         }
         for i in v.params(block).end..v.block(block).end {
-            if remat(v.op(i)) && values[i] != NONE {
+            if remat(v.op(i)) && *values.get(i).ok_or(INVALID_LAYOUT)? != NONE {
                 continue;
             }
             if spills {
-                v.each_value(i, |x| {
-                    let x = x as usize;
-                    if addr[x] != NONE {
-                        values[x] = extra(&mut f, Op::Load, Ty(v.tys[x]), &[addr[x], 0]);
+                let mut reload = |x: usize| -> Result<(), SimplifyError> {
+                    let address = *addr.get(x).ok_or(INVALID_LAYOUT)?;
+                    if address != NONE {
+                        let ty = Ty(*v.tys.get(x).ok_or(INVALID_LAYOUT)?);
+                        *values.get_mut(x).ok_or(INVALID_LAYOUT)? = extra(&mut f, Op::Load, ty, &[address, 0])?;
                     }
-                });
+                    Ok(())
+                };
+                let mut result = Ok(());
+                v.try_each_value(i, |x| {
+                    if result.is_ok() {
+                        result = reload(x as usize);
+                    }
+                }).ok_or(INVALID_LAYOUT)?;
+                result?;
             }
-            values[i] = copy_remapped_with_fixups(&v, i, &values, Some(&blocks), &mut f, &mut fixups);
-            if addr[i] != NONE {
-                extra(&mut f, Op::Store, Ty::NONE, &[values[i], addr[i], 0]);
+            let mapped = copy_remapped_with_fixups(&v, i, &values, Some(&blocks), &mut f, &mut fixups);
+            *values.get_mut(i).ok_or(INVALID_LAYOUT)? = mapped;
+            let address = *addr.get(i).ok_or(INVALID_LAYOUT)?;
+            if address != NONE {
+                extra(&mut f, Op::Store, Ty::NONE, &[*values.get(i).ok_or(INVALID_LAYOUT)?, address, 0])?;
             }
         }
     }
@@ -873,6 +929,9 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
         return Ok(None);
     }
     let cfg = CfgAnalysis::build(&view, alloc);
+    if !cfg.dom_settled {
+        return Err(SimplifyError::Refused { inst: 0, what: "incomplete fast path dominator analysis" });
+    }
     let Some(p) = partition(view, &cfg, opts, alloc) else { return Ok(None) };
     let Some(layout) = layout(view, &cfg, &p, opts, alloc) else { return Ok(None) };
     let (fast, slow_ref) = fast_half(view, &p, &layout, slow_ref_sym, alloc)?;
@@ -915,7 +974,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
     let mut splits = OwnVec::new_in(alloc);
     let mut stats = FastpathStats::default();
     for i in 0..orig_len {
-        let parent = &mut bodies[i];
+        let parent = bodies.get_mut(i).ok_or(INVALID_LAYOUT)?;
         let v = parent.func.view();
         let mut sym = 0;
         for rec in v.refs {
@@ -925,7 +984,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         }
         if sym == NONE {
             // Sparse symbol numbers may already include u32::MAX.
-            let mut used = filled(v.refs.len() + 1, false, &alloc);
+            let mut used = filled(v.refs.len().checked_add(1).ok_or(INVALID_LAYOUT)?, false, &alloc);
             for rec in v.refs {
                 if let Some(bit) = used.get_mut(rec.place as usize) {
                     *bit = true;
@@ -942,7 +1001,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         let mut imported_refs = Vec::with_capacity_in(v.refs.len(), alloc);
         for (j, &rec) in v.refs.iter().enumerate() {
             if rec.kind != RefKind::Data as u32 {
-                let caller_ref = RefId(j as u32);
+                let caller_ref = RefId(column_index(j)?);
                 imported_refs.push(ImportedRef {
                     caller_ref, source_body: parent_id, source_ref: caller_ref, rec,
                 });

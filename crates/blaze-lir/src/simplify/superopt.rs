@@ -24,7 +24,7 @@ use super::{
     SimplifyError,
     mach_egraph::{EClass, UnionFind, reindex},
     dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead, filled},
-    at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32,
+    at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32, trunc_u64,
 };
 use crate::{
     Block, Flags, Func, Op, Ty, View,
@@ -107,12 +107,6 @@ pub struct SuperoptOutput<A: Allocator> {
 }
 
 type EId = u32;
-
-#[inline]
-fn trunc_u64(v: u128) -> u64 {
-    let b = v.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
 
 // Only these binary operations can enter the graph. Costing and rewriting
 // both match this closed set, including when a new operation is added.
@@ -850,7 +844,7 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
             func.ops.push(Op::Iconst.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
-            func.data.push(small as u32);
+            func.data.push(u32::from_le_bytes(small.to_le_bytes()));
             func.attrs.push(0);
             func.locs.push(loc);
         }
@@ -1147,7 +1141,9 @@ pub fn superopt_a64<A: Allocator + Copy>(
                 PureOp::IconstWide => {
                     let idx = to_idx(at(view.data, inst));
                     let w = to_idx(ty.const_words());
-                    let v = trunc_u64(wide_value(view.extra.get(idx..idx + w).unwrap_or(&[]), bits)) & mask;
+                    let words = view.extra.get(idx..).and_then(|tail| tail.get(..w))
+                        .ok_or(SimplifyError::Refused { inst, what: "invalid wide constant" })?;
+                    let v = trunc_u64(wide_value(words, bits)) & mask;
                     Some(ENode::Const(v))
                 }
                 PureOp::Unary(op) => {
@@ -1156,8 +1152,9 @@ pub fn superopt_a64<A: Allocator + Copy>(
                 }
                 PureOp::Binary(op) => {
                     let idx = to_idx(at(view.data, inst));
-                    let lhs = at(view.extra, idx);
-                    let rhs = at(view.extra, idx + 1);
+                    let Some(&[lhs, rhs, ..]) = view.extra.get(idx..) else {
+                        return Err(SimplifyError::Refused { inst, what: "invalid binary operands" });
+                    };
                     let a = resolve_operand(&mut eg, &inst_eid, lhs, ty, bits);
                     let b = resolve_operand(&mut eg, &inst_eid, rhs, ty, bits);
                     a.zip(b).map(|(a, b)| ENode::Binary(op, a, b))

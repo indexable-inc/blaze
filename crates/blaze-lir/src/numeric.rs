@@ -165,9 +165,8 @@ pub fn apply_numeric_contract<A: Allocator>(
 ) -> NumericPassStats {
     let mut stats = NumericPassStats::default();
     let contract_flags = contract.to_flags();
-    let len = func.ops.len().min(func.flags.len());
-    for i in 0..len {
-        let Some(op) = Op::from_byte(func.ops[i]) else {
+    for (&byte, flags) in func.ops.iter().zip(func.flags.iter_mut()) {
+        let Some(op) = Op::from_byte(byte) else {
             stats.non_float_ops_skipped = stats.non_float_ops_skipped.saturating_add(1);
             continue;
         };
@@ -175,11 +174,11 @@ pub fn apply_numeric_contract<A: Allocator>(
             stats.non_float_ops_skipped = stats.non_float_ops_skipped.saturating_add(1);
             continue;
         }
-        let before = Flags(func.flags[i]);
+        let before = Flags(*flags);
         let after = before.union(contract_flags);
         let added = after.bits() & !before.bits();
         if added != 0 {
-            func.flags[i] = after.bits();
+            *flags = after.bits();
             stats.float_ops_annotated = stats.float_ops_annotated.saturating_add(1);
             stats.flags_added = stats.flags_added.saturating_add(added.count_ones());
         }
@@ -194,18 +193,17 @@ pub fn apply_numeric_contract<A: Allocator>(
 /// refines the function's semantics. Returns the number of float instructions whose flags changed.
 pub fn strip_fast_math_promises<A: Allocator>(func: &mut Func<A>) -> u32 {
     let mut stripped = 0u32;
-    let len = func.ops.len().min(func.flags.len());
-    for i in 0..len {
-        let Some(op) = Op::from_byte(func.ops[i]) else {
+    for (&byte, flags) in func.ops.iter().zip(func.flags.iter_mut()) {
+        let Some(op) = Op::from_byte(byte) else {
             continue;
         };
         if op.info().flags != FlagClass::Float {
             continue;
         }
-        let before = Flags(func.flags[i]);
+        let before = Flags(*flags);
         let after = before.without(Flags::FAST);
         if after != before {
-            func.flags[i] = after.bits();
+            *flags = after.bits();
             stripped = stripped.saturating_add(1);
         }
     }
@@ -222,18 +220,17 @@ pub fn verify_float_contract(
     allowed: NumericContractMask,
 ) -> Result<(), FloatContractViolation> {
     let allowed_bits = allowed.to_flags().bits();
-    let len = func.ops.len().min(func.flags.len());
-    for i in 0..len {
-        let Some(op) = Op::from_byte(func.ops[i]) else {
+    for (i, (&byte, &flags)) in func.ops.iter().zip(func.flags.iter()).enumerate() {
+        let Some(op) = Op::from_byte(byte) else {
             continue;
         };
         if op.info().flags != FlagClass::Float {
             continue;
         }
-        let forbidden_bits = func.flags[i] & !allowed_bits;
+        let forbidden_bits = flags & !allowed_bits;
         if forbidden_bits != 0 {
             return Err(FloatContractViolation {
-                inst: i as u32,
+                inst: u32::try_from(i).unwrap_or(crate::func::NONE),
                 forbidden: Flags(forbidden_bits),
             });
         }

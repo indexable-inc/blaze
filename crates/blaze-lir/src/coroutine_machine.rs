@@ -178,18 +178,17 @@ pub fn check_durable_frame_with_handles<A: Allocator>(
     // puts equal stamps together and preserves the earliest duplicate diagnostic.
     let ids = &layout.suspend_point_ids;
     let points = idx_u32(layout.points);
-    if ids.len() < points {
-        return Err(DurableViolation::MissingSuspendPointId { point: to_u32(ids.len()) });
-    }
-    let mut stamps = Vec::with_capacity_in(points, ids.allocator());
-    for (index, &id) in ids[..points].iter().enumerate() {
+    let stamped = ids.get(..points)
+        .ok_or(DurableViolation::MissingSuspendPointId { point: to_u32(ids.len()) })?;
+    let mut stamps = Vec::with_capacity_in(stamped.len(), ids.allocator());
+    for (index, &id) in stamped.iter().enumerate() {
         stamps.push((id, to_u32(index)));
     }
     stamps.sort_unstable();
     if let Some((id, point)) = stamps
-        .windows(2)
-        .filter(|pair| pair[0].0 == pair[1].0)
-        .map(|pair| pair[1])
+        .iter()
+        .zip(stamps.iter().skip(1))
+        .filter_map(|(a, b)| (a.0 == b.0).then_some(*b))
         .min_by_key(|&(_, point)| point)
     {
         return Err(DurableViolation::DuplicateSuspendPointId { point, id });
@@ -408,6 +407,9 @@ pub fn split_machine_stamped<A: Allocator + Copy>(
 ) -> Result<MachineSplit<A>, MachineError> {
     let mut split = split_machine_bounded(body, shape, budget, plant, alloc)?;
     split.layout.stamp_suspend_point_ids(fn_identity);
+    if usize::try_from(split.layout.points) != Ok(split.layout.suspend_point_ids.len()) {
+        return Err(CoroutineError::TooLarge.into());
+    }
     Ok(split)
 }
 
@@ -424,7 +426,7 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
 
     let scratch = alloc;
     let in_poll = reach(&body, &[0], false, &scratch)?;
-    let suspends = collect_suspends(&body, &in_poll, scratch);
+    let suspends = collect_suspends(&body, &in_poll, scratch)?;
 
     // 2. Enforce the zero-Pin invariant: no local stack slot's address may survive across any
     //    Op::Suspend without an intervening Op::SlotDead.
@@ -450,14 +452,15 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
     )?;
 
     // Reject any dead Op::Suspend whose resume block is unreachable from entry.
-    let mut drop_roots = Vec::with_capacity_in(suspends.len() + 1, scratch);
+    let roots = suspends.len().checked_add(1).ok_or(CoroutineError::TooLarge)?;
+    let mut drop_roots = Vec::try_with_capacity_in(roots, scratch).map_err(|_| CoroutineError::TooLarge)?;
     drop_roots.push(shape.unresumed.0);
     for s in suspends.iter() {
         drop_roots.push(s.cancel);
     }
     let in_drop = reach(&body, &drop_roots, true, &scratch)?;
     for b in 0..body.blocks() {
-        if in_poll.get(b).copied().unwrap_or(false) || in_drop.get(b).copied().unwrap_or(false) {
+        if *in_poll.get(b).ok_or(CoroutineError::TooLarge)? || *in_drop.get(b).ok_or(CoroutineError::TooLarge)? {
             continue;
         }
         let b_u32 = u32::try_from(b).map_err(|_| MachineError::Inner(CoroutineError::TooLarge))?;
@@ -507,10 +510,14 @@ struct SuspendAt {
     cancel: u32,
 }
 
-fn filled<T: Clone, S: Allocator + Copy>(len: usize, item: T, alloc: S) -> Vec<T, S> {
-    let mut out = Vec::with_capacity_in(len, alloc);
+fn filled<T: Clone, S: Allocator + Copy>(
+    len: usize,
+    item: T,
+    alloc: S,
+) -> Result<Vec<T, S>, CoroutineError> {
+    let mut out = Vec::try_with_capacity_in(len, alloc).map_err(|_| CoroutineError::TooLarge)?;
     out.resize(len, item);
-    out
+    Ok(out)
 }
 
 /// Collects all `Op::Suspend` terminators in `in_poll`, sorted deterministically by `(point, inst)`.
@@ -518,7 +525,7 @@ fn collect_suspends<S: Allocator + Copy>(
     view: &View<'_>,
     in_poll: &[bool],
     alloc: S,
-) -> Vec<SuspendAt, S> {
+) -> Result<Vec<SuspendAt, S>, CoroutineError> {
     let mut suspends = Vec::new_in(alloc);
     for (b, &reachable) in in_poll.iter().enumerate() {
         if !reachable {
@@ -531,11 +538,12 @@ fn collect_suspends<S: Allocator + Copy>(
             let point = o.imm();
             let resume = o.block().0;
             let cancel = o.block().0;
-            suspends.push(SuspendAt { point, inst: to_u32(term), block: b_u32, resume, cancel });
+            suspends.try_push(SuspendAt { point, inst: to_u32(term), block: b_u32, resume, cancel })
+                .map_err(|_| CoroutineError::TooLarge)?;
         }
     }
     suspends.sort_unstable_by_key(|s| (s.point, s.inst));
-    suspends
+    Ok(suspends)
 }
 
 /// Enforces the zero-`Pin` invariant on `view`:
@@ -560,11 +568,14 @@ fn check_no_slot_addr_across_suspend<S: Allocator + Copy>(
     let blocks = view.blocks();
     let words = crate::arith::ceil_div_usize(slots, 64);
 
+    // Use the same per-matrix byte limit as coroutine slot overlap analysis.
+    let cells = crate::coroutine::matrix_words(blocks, words)?;
+
     // Per-block transfer functions: last SlotAddr/SlotDead per slot in the block.
-    let mut gen_bits = filled(blocks * words, 0u64, alloc);
-    let mut kill_bits = filled(blocks * words, 0u64, alloc);
-    let mut at_start = filled(blocks * words, 0u64, alloc);
-    let mut at_end = filled(blocks * words, 0u64, alloc);
+    let mut gen_bits = filled(cells, 0u64, alloc)?;
+    let mut kill_bits = filled(cells, 0u64, alloc)?;
+    let mut at_start = filled(cells, 0u64, alloc)?;
+    let mut at_end = filled(cells, 0u64, alloc)?;
 
     for (b, &reachable) in in_poll.iter().enumerate() {
         if !reachable {
@@ -576,76 +587,78 @@ fn check_no_slot_addr_across_suspend<S: Allocator + Copy>(
             if op != Op::SlotAddr && op != Op::SlotDead {
                 continue;
             }
-            let Some(&slot_raw) = view.data.get(at) else {
-                continue;
-            };
+            let slot_raw = *view.data.get(at).ok_or(CoroutineError::TooLarge)?;
             let slot = idx_u32(slot_raw);
+            if slot >= slots {
+                return Err(CoroutineError::SlotName { slot: slot_raw }.into());
+            }
             let word = b * words + slot / 64;
             let bit = 1u64 << (slot % 64);
-            if let (Some(g), Some(k)) = (gen_bits.get_mut(word), kill_bits.get_mut(word)) {
-                if op == Op::SlotDead {
-                    *g &= !bit;
-                    *k |= bit;
-                } else {
-                    *g |= bit;
-                    *k &= !bit;
-                }
+            let g = gen_bits.get_mut(word).ok_or(CoroutineError::TooLarge)?;
+            let k = kill_bits.get_mut(word).ok_or(CoroutineError::TooLarge)?;
+            if op == Op::SlotDead {
+                *g &= !bit;
+                *k |= bit;
+            } else {
+                *g |= bit;
+                *k &= !bit;
             }
         }
     }
 
     // Least fixed point via bounded iterative worklist (monotone bitset union).
-    let mut queued = filled(blocks, false, alloc);
-    let mut work = Vec::with_capacity_in(blocks, alloc);
+    let mut queued = filled(blocks, false, alloc)?;
+    let mut work = Vec::try_with_capacity_in(blocks, alloc).map_err(|_| CoroutineError::TooLarge)?;
     for (b, &reachable) in in_poll.iter().enumerate().rev() {
         if reachable {
-            queued[b] = true;
+            *queued.get_mut(b).ok_or(CoroutineError::TooLarge)? = true;
             work.push(to_u32(b));
         }
     }
     while let Some(b) = work.pop() {
         let b_idx = idx_u32(b);
-        if let Some(q) = queued.get_mut(b_idx) {
-            *q = false;
-        }
+        *queued.get_mut(b_idx).ok_or(CoroutineError::TooLarge)? = false;
         let base = b_idx * words;
         for w in 0..words {
-            let g = gen_bits.get(base + w).copied().unwrap_or(0);
-            let s = at_start.get(base + w).copied().unwrap_or(0);
-            let k = kill_bits.get(base + w).copied().unwrap_or(0);
-            if let Some(end_w) = at_end.get_mut(base + w) {
-                *end_w = g | (s & !k);
-            }
+            let g = *gen_bits.get(base + w).ok_or(CoroutineError::TooLarge)?;
+            let s = *at_start.get(base + w).ok_or(CoroutineError::TooLarge)?;
+            let k = *kill_bits.get(base + w).ok_or(CoroutineError::TooLarge)?;
+            *at_end.get_mut(base + w).ok_or(CoroutineError::TooLarge)? = g | (s & !k);
         }
+        let output = at_end.get(base..base + words).ok_or(CoroutineError::TooLarge)?;
+        let mut valid = Some(());
         successors(view, view.terminator(Block(b)), |to, cancel| {
             if cancel {
                 return;
             }
-            let to_idx = to.index();
-            if !in_poll.get(to_idx).copied().unwrap_or(false) {
-                return;
-            }
-            let to_base = to_idx * words;
-            let mut grew = false;
-            for w in 0..words {
-                let out = at_end.get(base + w).copied().unwrap_or(0);
-                if let Some(dst) = at_start.get_mut(to_base + w) {
+            valid = valid.and_then(|()| {
+                let to_idx = to.index();
+                if !*in_poll.get(to_idx)? {
+                    return Some(());
+                }
+                let queued = queued.get_mut(to_idx)?;
+                let to_base = to_idx * words;
+                let input = at_start.get_mut(to_base..to_base + words)?;
+                let mut grew = false;
+                for (dst, &out) in input.iter_mut().zip(output) {
                     grew |= (out & !*dst) != 0;
                     *dst |= out;
                 }
-            }
-            if grew && !queued[to_idx] {
-                queued[to_idx] = true;
-                work.push(to.0);
-            }
+                if grew && !*queued {
+                    *queued = true;
+                    work.push(to.0);
+                }
+                Some(())
+            });
         })?;
+        valid.ok_or(CoroutineError::TooLarge)?;
     }
 
     // Check every reachable suspend in deterministic `(point, inst)` order.
     for s in suspends.iter() {
         let base = idx_u32(s.block) * words;
         for w in 0..words {
-            let live = at_end.get(base + w).copied().unwrap_or(0);
+            let live = *at_end.get(base + w).ok_or(CoroutineError::TooLarge)?;
             if live != 0 {
                 let slot = w * 64 + idx_u32(live.trailing_zeros());
                 let slot_u32 = u32::try_from(slot).map_err(|_| MachineError::Inner(CoroutineError::TooLarge))?;
@@ -673,7 +686,8 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
     alloc: S,
 ) -> Result<(), MachineError> {
     let blocks = view.blocks();
-    let mut drop_roots = Vec::with_capacity_in(suspends.len() + 1, alloc);
+    let roots = suspends.len().checked_add(1).ok_or(CoroutineError::TooLarge)?;
+    let mut drop_roots = Vec::try_with_capacity_in(roots, alloc).map_err(|_| CoroutineError::TooLarge)?;
     if shape.unresumed.index() < blocks {
         drop_roots.push(shape.unresumed.0);
     }
@@ -682,19 +696,17 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
     }
     let in_drop = reach(view, &drop_roots, true, &alloc)?;
 
-    let mut block_of = filled(view.len(), NONE, alloc);
+    let mut block_of = filled(view.len(), NONE, alloc)?;
     let mut has_slot_addr = false;
     for b in 0..blocks {
-        let poll_b = in_poll.get(b).copied().unwrap_or(false);
-        let drop_b = in_drop.get(b).copied().unwrap_or(false);
+        let poll_b = *in_poll.get(b).ok_or(CoroutineError::TooLarge)?;
+        let drop_b = *in_drop.get(b).ok_or(CoroutineError::TooLarge)?;
         if !(poll_b || drop_b) {
             continue;
         }
         let b_u32 = u32::try_from(b).map_err(|_| MachineError::Inner(CoroutineError::TooLarge))?;
         for at in view.block(Block(b_u32)) {
-            if let Some(slot) = block_of.get_mut(at) {
-                *slot = b_u32;
-            }
+            *block_of.get_mut(at).ok_or(CoroutineError::TooLarge)? = b_u32;
             if poll_b && view.op(at) == Op::SlotAddr {
                 has_slot_addr = true;
             }
@@ -705,71 +717,76 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
     }
 
     // Associate shared resume and cancel entries with their first suspension.
-    let mut after = filled(blocks, None::<&SuspendAt>, alloc);
+    let mut after = filled(blocks, None::<&SuspendAt>, alloc)?;
     for s in suspends {
         for block in [s.resume, s.cancel] {
-            after[idx_u32(block)].get_or_insert(s);
+            after.get_mut(idx_u32(block)).ok_or(CoroutineError::TooLarge)?.get_or_insert(s);
         }
     }
 
     // Build CSR predecessor table over held blocks.
-    let mut starts = filled(blocks + 1, 0u32, alloc);
+    let mut starts = filled(blocks.checked_add(1).ok_or(CoroutineError::TooLarge)?, 0u32, alloc)?;
     for b in 0..blocks {
-        if !(in_poll.get(b).copied().unwrap_or(false) || in_drop.get(b).copied().unwrap_or(false)) {
+        if !(*in_poll.get(b).ok_or(CoroutineError::TooLarge)? || *in_drop.get(b).ok_or(CoroutineError::TooLarge)?) {
             continue;
         }
         let b_u32 = u32::try_from(b).map_err(|_| MachineError::Inner(CoroutineError::TooLarge))?;
+        let mut valid = Some(());
         successors(view, view.terminator(Block(b_u32)), |to, _| {
-            if let Some(slot) = starts.get_mut(to.index() + 1) {
-                *slot += 1;
-            }
+            valid = valid.and_then(|()| {
+                let slot = starts.get_mut(to.index().checked_add(1)?)?;
+                *slot = slot.checked_add(1)?;
+                Some(())
+            });
         })?;
+        valid.ok_or(CoroutineError::TooLarge)?;
     }
+    let mut total = 0u32;
+    for count in starts.iter_mut() {
+        total = total.checked_add(*count).ok_or(CoroutineError::TooLarge)?;
+        *count = total;
+    }
+    let total_preds = idx_u32(total);
+    let mut preds = filled(total_preds, 0u32, alloc)?;
+    let mut cursor = filled(blocks, 0u32, alloc)?;
+    cursor.copy_from_slice(starts.get(..blocks).ok_or(CoroutineError::TooLarge)?);
     for b in 0..blocks {
-        let prev = starts.get(b).copied().unwrap_or(0);
-        if let Some(next) = starts.get_mut(b + 1) {
-            *next += prev;
-        }
-    }
-    let total_preds = idx_u32(starts.get(blocks).copied().unwrap_or(0));
-    let mut preds = filled(total_preds, 0u32, alloc);
-    let mut cursor = filled(blocks, 0u32, alloc);
-    if let Some(prefix) = starts.get(..blocks) {
-        cursor.copy_from_slice(prefix);
-    }
-    for b in 0..blocks {
-        if !(in_poll.get(b).copied().unwrap_or(false) || in_drop.get(b).copied().unwrap_or(false)) {
+        if !(*in_poll.get(b).ok_or(CoroutineError::TooLarge)? || *in_drop.get(b).ok_or(CoroutineError::TooLarge)?) {
             continue;
         }
         let b_u32 = u32::try_from(b).map_err(|_| MachineError::Inner(CoroutineError::TooLarge))?;
+        let mut valid = Some(());
         successors(view, view.terminator(Block(b_u32)), |to, _| {
-            let idx = to.index();
-            if let Some(cur) = cursor.get_mut(idx) {
-                let pos = idx_u32(*cur);
-                if let Some(dst) = preds.get_mut(pos) {
-                    *dst = b_u32;
-                }
-                *cur += 1;
-            }
+            valid = valid.and_then(|()| {
+                let cur = cursor.get_mut(to.index())?;
+                *preds.get_mut(idx_u32(*cur))? = b_u32;
+                *cur = cur.checked_add(1)?;
+                Some(())
+            });
         })?;
+        valid.ok_or(CoroutineError::TooLarge)?;
     }
 
     // Collect cross-block uses of `Op::SlotAddr` values.
     let mut uses: Vec<(u32, u32), S> = Vec::new_in(alloc);
     for b in 0..blocks {
-        if !(in_poll.get(b).copied().unwrap_or(false) || in_drop.get(b).copied().unwrap_or(false)) {
+        if !(*in_poll.get(b).ok_or(CoroutineError::TooLarge)? || *in_drop.get(b).ok_or(CoroutineError::TooLarge)?) {
             continue;
         }
         let b_u32 = u32::try_from(b).map_err(|_| MachineError::Inner(CoroutineError::TooLarge))?;
         for at in view.block(Block(b_u32)) {
-            view.each_value(at, |val| {
+            let mut complete = true;
+            view.try_each_value(at, |val| {
                 let v_idx = idx_u32(val);
                 if view.op(v_idx) == Op::SlotAddr
                     && block_of.get(v_idx).copied() != Some(b_u32)
                 {
-                    uses.push((val, b_u32));
+                    complete = complete && uses.try_push((val, b_u32)).is_ok();
                 }
-            });
+            }).ok_or(CoroutineError::TooLarge)?;
+            if !complete {
+                return Err(CoroutineError::TooLarge.into());
+            }
         }
     }
     if uses.is_empty() {
@@ -778,18 +795,18 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
     uses.sort_unstable();
     uses.dedup();
 
-    let mut passed = filled(blocks, NONE, alloc);
-    let mut work = Vec::with_capacity_in(blocks, alloc);
+    let mut passed = filled(blocks, NONE, alloc)?;
+    let mut work = Vec::try_with_capacity_in(blocks, alloc).map_err(|_| CoroutineError::TooLarge)?;
     let mut i = 0;
     while let Some(&(val, _)) = uses.get(i) {
-        let made_in = block_of.get(idx_u32(val)).copied().unwrap_or(NONE);
+        let made_in = *block_of.get(idx_u32(val)).ok_or(CoroutineError::TooLarge)?;
         work.clear();
         while let Some(&(u_val, use_b)) = uses.get(i) {
             if u_val != val {
                 break;
             }
             i += 1;
-            let mark = &mut passed[idx_u32(use_b)];
+            let mark = passed.get_mut(idx_u32(use_b)).ok_or(CoroutineError::TooLarge)?;
             if *mark != val {
                 *mark = val;
                 work.push(use_b);
@@ -797,23 +814,21 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
         }
         while let Some(b) = work.pop() {
             let b_idx = idx_u32(b);
-            if let Some(s) = after[b_idx] {
-                let slot_raw = view.data.get(idx_u32(val)).copied().unwrap_or(0);
+            if let Some(s) = *after.get(b_idx).ok_or(CoroutineError::TooLarge)? {
+                let slot_raw = *view.data.get(idx_u32(val)).ok_or(CoroutineError::TooLarge)?;
                 return Err(MachineError::LocalSlotAddrAcrossSuspend {
                     slot: SlotId(slot_raw),
                     point: s.point,
                     inst: s.inst,
                 });
             }
-            let p_start = idx_u32(starts.get(b_idx).copied().unwrap_or(0));
-            let p_end = idx_u32(starts.get(b_idx + 1).copied().unwrap_or(0));
-            if let Some(slice) = preds.get(p_start..p_end) {
-                for &pred in slice {
-                    let mark = &mut passed[idx_u32(pred)];
-                    if pred != made_in && *mark != val {
-                        *mark = val;
-                        work.push(pred);
-                    }
+            let p_start = idx_u32(*starts.get(b_idx).ok_or(CoroutineError::TooLarge)?);
+            let p_end = idx_u32(*starts.get(b_idx + 1).ok_or(CoroutineError::TooLarge)?);
+            for &pred in preds.get(p_start..p_end).ok_or(CoroutineError::TooLarge)? {
+                let mark = passed.get_mut(idx_u32(pred)).ok_or(CoroutineError::TooLarge)?;
+                if pred != made_in && *mark != val {
+                    *mark = val;
+                    work.push(pred);
                 }
             }
         }
@@ -832,15 +847,15 @@ fn extract_edges<S: Allocator + Copy, A: Allocator>(
     out_alloc: A,
 ) -> Result<Vec<MachineEdge, A>, CoroutineError> {
     let blocks = view.blocks();
-    let mut seen = filled(blocks, false, scratch);
-    let mut work = Vec::with_capacity_in(blocks, scratch);
+    let mut seen = filled(blocks, false, scratch)?;
+    let mut work = Vec::try_with_capacity_in(blocks, scratch).map_err(|_| CoroutineError::TooLarge)?;
     let mut edges = Vec::new_in(out_alloc);
 
     // A suspend's point number is its rank in the sorted list. Resolve it once per block,
     // including when several states can step to the same suspension.
-    let mut point_at = filled(blocks, None, scratch);
+    let mut point_at = filled(blocks, None, scratch)?;
     for (rank, s) in suspends.iter().enumerate() {
-        point_at[idx_u32(s.block)] = Some(to_u32(rank));
+        *point_at.get_mut(idx_u32(s.block)).ok_or(CoroutineError::TooLarge)? = Some(to_u32(rank));
     }
     let mut visit = |from, resume, cancel| {
         walk_edges(view, resume, from, Path::Step(&point_at), &mut seen, &mut work, &mut edges)?;
@@ -848,7 +863,8 @@ fn extract_edges<S: Allocator + Copy, A: Allocator>(
     };
     visit(None, 0, shape.unresumed.0)?;
     for s in suspends {
-        visit(point_at[idx_u32(s.block)], s.resume, s.cancel)?;
+        let point = *point_at.get(idx_u32(s.block)).ok_or(CoroutineError::TooLarge)?;
+        visit(point, s.resume, s.cancel)?;
     }
 
     edges.sort_unstable();
@@ -873,7 +889,7 @@ fn walk_edges<S: Allocator, A: Allocator>(
 ) -> Result<(), CoroutineError> {
     // All roots and successors have already passed verification. Keep the visited
     // blocks in the queue so reset work is proportional to this state's walk.
-    seen[idx_u32(start_block)] = true;
+    *seen.get_mut(idx_u32(start_block)).ok_or(CoroutineError::TooLarge)? = true;
     work.push(start_block);
     let mut cursor = 0;
     while let Some(&b) = work.get(cursor) {
@@ -881,7 +897,7 @@ fn walk_edges<S: Allocator, A: Allocator>(
         let term = view.terminator(Block(b));
         let edge = match path {
             Path::Step(point_at) => {
-                if let Some(point) = point_at[idx_u32(b)] {
+                if let Some(point) = *point_at.get(idx_u32(b)).ok_or(CoroutineError::TooLarge)? {
                     Some((MachineEdgeKind::Suspend, Some(point)))
                 } else if view.op(term) == Op::Return {
                     Some((MachineEdgeKind::Return, None))
@@ -894,21 +910,30 @@ fn walk_edges<S: Allocator, A: Allocator>(
             }
         };
         if let Some((kind, to_point)) = edge {
-            edges.push(MachineEdge { from_point, to_point, kind });
+            edges.try_push(MachineEdge { from_point, to_point, kind })
+                .map_err(|_| CoroutineError::TooLarge)?;
         } else {
+            let mut valid = true;
             successors(view, term, |to, cancel| {
                 if cancel && matches!(path, Path::Step(_)) {
                     return;
                 }
-                if !seen[to.index()] {
-                    seen[to.index()] = true;
+                let Some(mark) = seen.get_mut(to.index()) else {
+                    valid = false;
+                    return;
+                };
+                if !*mark {
+                    *mark = true;
                     work.push(to.0);
                 }
             })?;
+            if !valid {
+                return Err(CoroutineError::TooLarge);
+            }
         }
     }
     for &block in work.iter() {
-        seen[idx_u32(block)] = false;
+        *seen.get_mut(idx_u32(block)).ok_or(CoroutineError::TooLarge)? = false;
     }
     work.clear();
     Ok(())

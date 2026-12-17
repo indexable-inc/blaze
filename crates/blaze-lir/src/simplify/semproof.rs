@@ -224,16 +224,8 @@ fn seal_and_mint_bv_proof<'a>(
             let verified = verify_pcc_envelope(&envelope, &effects, alloc)?;
             let wire_text = serialize_envelope(&envelope);
             let env_hash = verified.envelope_blake3();
-            let fingerprint = u64::from_le_bytes([
-                env_hash[0],
-                env_hash[1],
-                env_hash[2],
-                env_hash[3],
-                env_hash[4],
-                env_hash[5],
-                env_hash[6],
-                env_hash[7],
-            ]);
+            let [a, b, c, d, e, f, g, h, ..] = env_hash;
+            let fingerprint = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
             let cert = LirProofCert {
                 pass_name: Guarded::from_str(item_name),
                 export_text: wire_text,
@@ -349,7 +341,7 @@ impl<'a> CertifiedParamProof<'a> {
 
         let mut fact_desc = super::cap_str_writer(alloc, 48);
         let _ = write!(&mut fact_desc, "param[{param_idx}]:bv{width} != 0");
-        let mut spec_desc = super::cap_str_writer(alloc, item_name.len() + 84);
+        let mut spec_desc = super::cap_str_writer(alloc, item_name.len().min(1024) + 84);
         let _ = write!(
             &mut spec_desc,
             "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=NonZero"
@@ -410,8 +402,8 @@ impl<'a> CertifiedParamProof<'a> {
                     "signed range {lo}..={hi} out of bv{width} bounds {min_s}..={max_s} for `{item_name}`"
                 )));
             }
-            let lo_u = lo as u64 & mask;
-            let hi_u = hi as u64 & mask;
+            let lo_u = u64::from_le_bytes(lo.to_le_bytes()) & mask;
+            let hi_u = u64::from_le_bytes(hi.to_le_bytes()) & mask;
             let unsigned_range = if lo >= 0 || hi < 0 { Some((lo_u, hi_u)) } else { None };
             (lo_u, hi_u, BvCmp::Sge, BvCmp::Sle, unsigned_range)
         } else {
@@ -438,7 +430,7 @@ impl<'a> CertifiedParamProof<'a> {
         let sign_tag = if signed { "signed" } else { "unsigned" };
         let mut fact_desc = super::cap_str_writer(alloc, 96);
         let _ = write!(&mut fact_desc, "param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}");
-        let mut spec_desc = super::cap_str_writer(alloc, item_name.len() + 144);
+        let mut spec_desc = super::cap_str_writer(alloc, item_name.len().min(1024) + 144);
         let _ = write!(
             &mut spec_desc,
             "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=Range({sign_tag},{lo}..={hi})"
@@ -928,6 +920,12 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         });
     }
 
+    if core::alloc::Layout::array::<Vec<u32, A>>(blocks).is_err()
+        || core::alloc::Layout::array::<Option<(u64, u64)>>(len).is_err()
+        || core::alloc::Layout::array::<AvailableCall>(len).is_err()
+    {
+        return Err(SimplifyError::Refused { inst: 0, what: "semantic proof tables exceed address space" });
+    }
     let mut stats = SemProofStats::default();
 
     // Map each instruction to its owning block.
@@ -1158,7 +1156,9 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 if at_bool(&hoisted, inst) {
                     continue;
                 }
-                let kind = effects[inst];
+                let &kind = effects.get(inst).ok_or(SimplifyError::Refused {
+                    inst, what: "missing call effect",
+                })?;
                 if matches!(kind, Effect::Other | Effect::Write) {
                     if kind == Effect::Write || op_may_trap_or_diverge(view.op(inst)) {
                         unconditional = false;
@@ -1189,7 +1189,9 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 }
                 set_at(&mut hoisted, inst, true);
                 set_at(&mut effective_block, inst, outside);
-                hoist_into[to_idx(outside)].push(to_u32(inst));
+                hoist_into.get_mut(to_idx(outside)).ok_or(SimplifyError::Refused {
+                    inst, what: "invalid hoist destination",
+                })?.push(to_u32(inst));
             }
         }
     }
@@ -1222,9 +1224,13 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         // Only a Jump can receive hoists. It has no memory effect or result,
         // so processing the insertions after it is equivalent to just before.
         let original = range.filter(|&i| !at_bool(&hoisted, i));
-        let inserted = hoist_into[to_idx(b)].iter().copied().map(to_idx);
+        let inserted = hoist_into.get(to_idx(b)).ok_or(SimplifyError::Refused {
+            inst: to_idx(memory_start), what: "invalid dominator block",
+        })?.iter().copied().map(to_idx);
         for inst in original.chain(inserted) {
-            let span = match effects[inst] {
+            let span = match effects.get(inst).copied().ok_or(SimplifyError::Refused {
+                inst, what: "missing call effect",
+            })? {
                 Effect::Write => {
                     memory_start = to_u32(inst);
                     continue;
@@ -1241,7 +1247,9 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 if link == NONE {
                     break;
                 }
-                let entry = &active[to_idx(link)];
+                let entry = active.get(to_idx(link)).ok_or(SimplifyError::Refused {
+                    inst, what: "invalid available call link",
+                })?;
                 if entry.span == span
                     && same_call_signature_and_args(&view, to_idx(entry.inst), inst, &alias)
                 {

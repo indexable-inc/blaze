@@ -136,6 +136,29 @@ impl fmt::Display for LoopEntryError {
 
 impl core::error::Error for LoopEntryError {}
 
+fn index(value: u32) -> Result<usize, LoopEntryError> {
+    usize::try_from(value).map_err(|_| LoopEntryError::TooLarge)
+}
+
+fn number(index: usize) -> Result<u32, LoopEntryError> {
+    u32::try_from(index).map_err(|_| LoopEntryError::TooLarge)
+}
+
+fn read<T: Copy>(column: &[T], index: usize) -> Result<T, LoopEntryError> {
+    match column.get(index) {
+        Some(value) => Ok(*value),
+        None => Err(LoopEntryError::Output(VerifyError {
+            at: verify::At::Inst { inst: number(index)?, op: "?" },
+            rule: "loop-entry column index out of bounds",
+        })),
+    }
+}
+
+fn write<T>(column: &mut [T], index: usize, value: T) -> Result<(), LoopEntryError> {
+    *column.get_mut(index).ok_or(LoopEntryError::TooLarge)? = value;
+    Ok(())
+}
+
 /// The variant of `view` entered at `header` with the words of `live` (the module's "The
 /// convention"), every buffer in `alloc`. `view` must be verified (`crate::verify`).
 pub fn entry_variant<A: Allocator + Copy>(
@@ -157,23 +180,23 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
 ) -> Result<Func<A>, LoopEntryError> {
     let plant = if cfg!(test) { plant } else { Plant::None };
     let blocks = view.blocks();
-    let h = header.0 as usize;
+    let h = header.index();
     if h == 0 || h >= blocks {
         return Err(LoopEntryError::Header { header: header.0 });
     }
-    if view.head.sig as usize >= view.sigs.len() {
-        return Err(LoopEntryError::Header { header: header.0 });
-    }
-    if view.sigs[view.head.sig as usize].bits & SigRec::VARIADIC != 0 {
+    let own = view.sigs.get(index(view.head.sig)?).ok_or(LoopEntryError::Header { header: header.0 })?;
+    if own.bits & SigRec::VARIADIC != 0 {
         return Err(LoopEntryError::Variadic);
     }
+    let params = u16::try_from(live.len()).map_err(|_| LoopEntryError::TooLarge)?;
     let values = view.len();
-    if values.checked_add(view.slots.len()).map_or(true, |it| it >= NONE as usize) {
+    let limit = index(NONE)?;
+    if values.checked_add(view.slots.len()).map_or(true, |it| it >= limit) {
         return Err(LoopEntryError::TooLarge);
     }
-    let mut def_block = block_of(&view, &alloc);
+    let mut def_block = block_of(&view, &alloc)?;
     let region = reach(&view, header.0, &alloc)?;
-    if region[0] {
+    if read(&region, 0)? {
         return Err(LoopEntryError::EntryReached { header: header.0 });
     }
     let rows = rows(&view, live, &alloc)?;
@@ -185,18 +208,19 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     let mut demoted = filled(values, false, &alloc);
     for row in rows.iter() {
         if let Row::Value(v) = *row {
-            listed[v as usize] = true;
-            let in_header = header_params.contains(&(v as usize));
-            if region[def_block[v as usize] as usize] && !in_header {
-                demoted[v as usize] = true;
+            let at = index(v)?;
+            write(&mut listed, at, true)?;
+            let defined = index(read(&def_block, at)?)?;
+            if read(&region, defined)? && !header_params.contains(&at) {
+                write(&mut demoted, at, true)?;
             }
         }
     }
     // A verified normal return block has exactly one incoming edge. Its first
     // instruction can therefore spill the result without touching unwind or label paths.
     let mut normal_result = filled(blocks, NONE, &alloc);
-    for b in (0..blocks).filter(|&b| region[b]) {
-        let at = view.terminator(Block(b as u32));
+    for (b, _) in region.iter().enumerate().filter(|(_, reached)| **reached) {
+        let at = view.terminator(Block(number(b)?));
         let op = view.op(at);
         if matches!(op, Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
             let mut operands = view.operands(at);
@@ -209,9 +233,9 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
                 // The variant's head would introduce a second predecessor.
                 return Err(LoopEntryError::Header { header: header.0 });
             }
-            if demoted[at] {
-                def_block[at] = normal.0;
-                normal_result[normal.index()] = at as u32;
+            if read(&demoted, at)? {
+                write(&mut def_block, at, normal.0)?;
+                write(&mut normal_result, normal.index(), number(at)?)?;
             }
         }
     }
@@ -233,18 +257,18 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     let mut kept = filled(view.slots.len(), false, &alloc);
     for row in rows.iter() {
         if let Row::Slot(s) = *row {
-            kept[s as usize] = true;
+            write(&mut kept, index(s)?, true)?;
         }
     }
     let mut slot_row = filled(view.slots.len(), NONE, &alloc);
     for (slot, rec) in view.slots.iter().enumerate() {
-        if !kept[slot] {
-            slot_row[slot] = func.slots.len() as u32;
+        if !read(&kept, slot)? {
+            write(&mut slot_row, slot, number(func.slots.len())?)?;
             func.slots.push(*rec);
         }
     }
     for var in view.variables {
-        let row = slot_row[var.slot as usize];
+        let row = read(&slot_row, index(var.slot)?)?;
         if row != NONE {
             let mut var = *var;
             var.slot = row;
@@ -252,26 +276,25 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         }
     }
     // The signature: a word a row, the function's returns.
-    let own = view.sigs[view.head.sig as usize];
     let first = u32::try_from(func.sig_params.len()).map_err(|_| LoopEntryError::TooLarge)?;
-    let params = u16::try_from(rows.len()).map_err(|_| LoopEntryError::TooLarge)?;
-    let word_param = ParamRec { facts: 0, ty: word.0, ext: Ext::None as u8, kind: ParamKind::Value as u8 };
+    let word_param = ParamRec { facts: 0, ty: word.0, ext: Ext::None.to_byte(), kind: ParamKind::Value.to_byte() };
     for _ in 0..rows.len() {
         func.sig_params.push(word_param);
     }
-    let rets_at = own.first as usize + own.params as usize;
-    for i in 0..own.rets as usize {
-        func.sig_params.push(view.sig_params[rets_at + i]);
-    }
+    let rets_at = index(own.first)?.checked_add(usize::from(own.params)).ok_or(LoopEntryError::TooLarge)?;
+    let end = rets_at.checked_add(usize::from(own.rets)).ok_or(LoopEntryError::TooLarge)?;
+    let returns = view.sig_params.get(rets_at..end).ok_or(LoopEntryError::TooLarge)?;
+    func.sig_params.extend_from_slice(returns);
+    number(func.sig_params.len())?;
     func.head.sig = u32::try_from(func.sigs.len()).map_err(|_| LoopEntryError::TooLarge)?;
     func.sigs.push(SigRec { first, params, rets: own.rets, conv: own.conv, bits: 0, pad: [0; 2] });
 
     // Block 0 is the head; then the blocks reached from the header, in the function's order.
     let mut block_map = filled(blocks, NONE, &alloc);
     let mut tail = 1u32;
-    for b in (0..blocks).filter(|&b| region[b]) {
-        block_map[b] = tail;
-        tail += 1;
+    for (b, _) in region.iter().enumerate().filter(|(_, reached)| **reached) {
+        write(&mut block_map, b, tail)?;
+        tail = tail.checked_add(1).ok_or(LoopEntryError::TooLarge)?;
     }
     let mut e = Emit {
         view,
@@ -291,64 +314,69 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     };
 
     // ---- the head ----
-    e.begin(BlockKind::Normal);
+    e.begin(BlockKind::Normal)?;
     let mut words = Vec::with_capacity_in(rows.len(), alloc);
     for _ in 0..rows.len() {
-        words.push(e.raw(Op::Param, 0, word, 0, 0, 0));
+        words.push(e.raw(Op::Param, 0, word, 0, 0, 0)?);
     }
     if plant == Plant::RowsRotated && !words.is_empty() {
         words.rotate_right(1);
     }
-    for (i, row) in rows.iter().enumerate() {
-        let w = words[i];
+    for (row, &w) in rows.iter().zip(words.iter()) {
         match *row {
             Row::Value(v) => {
-                let ty = Ty(view.tys[v as usize]);
+                let at = index(v)?;
+                let ty = Ty(read(view.tys, at)?);
                 let made = e.from_word(w, word, ty, v)?;
-                if e.demoted[v as usize] {
+                if read(&e.demoted, at)? {
                     let addr = e.demote_slot(ty, view.head.ptr_bits)?;
-                    e.demote_addr[v as usize] = addr;
-                    e.store(made, addr, ty);
+                    write(&mut e.demote_addr, at, addr)?;
+                    e.store(made, addr, ty)?;
                 } else {
-                    e.map[v as usize] = made;
+                    write(&mut e.map, at, made)?;
                 }
             }
-            Row::Slot(s) => e.slot_ptr[s as usize] = e.push(Op::FromExposed, Ty::PTR, &[w]),
+            Row::Slot(s) => {
+                let ptr = e.push(Op::FromExposed, Ty::PTR, &[w])?;
+                write(&mut e.slot_ptr, index(s)?, ptr)?;
+            }
         }
     }
     // The header's parameters: the head's value of each listed one, `uninit` for another.
     let mut args = Vec::with_capacity_in(header_params.len(), alloc);
     for at in header_params.start..header_params.end {
-        let arg = match listed[at] {
-            true => e.map[at],
-            false => e.push(Op::Uninit, Ty(view.tys[at]), &[]),
+        let arg = match read(&listed, at)? {
+            true => read(&e.map, at)?,
+            false => e.push(Op::Uninit, Ty(read(view.tys, at)?), &[])?,
         };
         args.push(arg);
     }
-    let start = e.func.extra.len() as u32;
-    e.func.extra.push(e.block_map[h]);
-    e.func.extra.push(args.len() as u32);
-    e.func.extra.extend_from_slice(&args[..]);
-    e.raw(Op::Jump, 0, Ty::NONE, start, 0, 0);
+    let start = number(e.func.extra.len())?;
+    e.func.extra.push(read(&e.block_map, h)?);
+    e.func.extra.push(number(args.len())?);
+    e.func.extra.extend_from_slice(args.as_slice());
+    e.raw(Op::Jump, 0, Ty::NONE, start, 0, 0)?;
     // The header's parameters are the header's own from here on.
     for at in header_params.start..header_params.end {
-        e.map[at] = NONE;
+        write(&mut e.map, at, NONE)?;
     }
 
     // ---- the blocks reached from the header ----
-    for b in (0..blocks).filter(|&b| region[b]) {
-        let block = Block(b as u32);
-        e.begin(view.block_kind(block));
-        e.current = b as u32;
+    for (b, _) in region.iter().enumerate().filter(|(_, reached)| **reached) {
+        let block = Block(number(b)?);
+        e.begin(view.block_kind(block))?;
+        e.current = number(b)?;
         let params = view.params(block);
         for at in params.start..params.end {
-            e.map[at] = e.raw(Op::Param, view.flags[at], Ty(view.tys[at]), 0, view.attrs[at], view.locs[at]);
+            let param = e.raw(Op::Param, read(view.flags, at)?, Ty(read(view.tys, at)?), 0, read(view.attrs, at)?, read(view.locs, at)?)?;
+            write(&mut e.map, at, param)?;
         }
         for at in params.start..params.end {
-            e.spill(at);
+            e.spill(at)?;
         }
-        if normal_result[b] != NONE {
-            e.spill(normal_result[b] as usize);
+        let result = read(&normal_result, b)?;
+        if result != NONE {
+            e.spill(index(result)?)?;
         }
         for at in params.end..view.block(block).end {
             e.inst(at)?;
@@ -359,14 +387,14 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     let Emit { mut func, map, fixups, .. } = e;
     for &(place, in_data) in fixups.iter() {
         let word = match in_data {
-            true => &mut func.data[place as usize],
-            false => &mut func.extra[place as usize],
-        };
+            true => func.data.get_mut(index(place)?),
+            false => func.extra.get_mut(index(place)?),
+        }.ok_or(LoopEntryError::TooLarge)?;
         // Header parameters are never demoted, so every use reaches this
         // fixup. Only an unused parameter can take the head's uninit.
-        let value = *word as usize;
-        let to = map[value];
-        if to == NONE || (header_params.contains(&value) && !listed[value]) {
+        let value = index(*word)?;
+        let to = read(&map, value)?;
+        if to == NONE || (header_params.contains(&value) && !read(&listed, value)?) {
             return Err(LoopEntryError::NotInMap { value: *word });
         }
         *word = to;
@@ -401,15 +429,15 @@ fn rows<A: Allocator + Copy>(view: &View<'_>, live: &[LiveKey], alloc: &A) -> Re
             return Err(LoopEntryError::Unsorted { key });
         }
         last = Some(key);
-        let at = key as usize;
+        let at = index(key)?;
         if at < values {
-            let ty = Ty(view.tys[at]);
+            let ty = Ty(read(view.tys, at)?);
             if word_form(ty, view.head.ptr_bits).is_none() {
                 return Err(LoopEntryError::Unpassable { value: key, ty: ty.0 });
             }
             rows.push(Row::Value(key));
         } else if at - values < view.slots.len() {
-            rows.push(Row::Slot((at - values) as u32));
+            rows.push(Row::Slot(number(at - values)?));
         } else {
             return Err(LoopEntryError::Key { key });
         }
@@ -448,36 +476,37 @@ fn word_form(ty: Ty, ptr_bits: u32) -> Option<WordForm> {
 }
 
 /// Per instruction, its block.
-fn block_of<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<u32, A> {
+fn block_of<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Result<Vec<u32, A>, LoopEntryError> {
     let mut of = filled(view.len(), NONE, alloc);
     for b in 0..view.blocks() {
-        for at in view.block(Block(b as u32)) {
-            of[at] = b as u32;
+        for at in view.block(Block(number(b)?)) {
+            write(&mut of, at, number(b)?)?;
         }
     }
-    of
+    Ok(of)
 }
 
 /// Calls `f` with each block the terminator `at` names (every edge, unwind and label too).
-fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(u32)) -> Result<(), LoopEntryError> {
+fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(u32) -> Result<(), LoopEntryError>) -> Result<(), LoopEntryError> {
+    let inst = number(at)?;
     let op = view.checked_op(at).ok_or(LoopEntryError::Output(VerifyError {
-        at: verify::At::Inst { inst: at as u32, op: "?" },
+        at: verify::At::Inst { inst, op: "?" },
         rule: "invalid terminator opcode",
     }))?;
     let Layout::Extra(fields) = op.info().layout else { return Ok(()) };
     let invalid = |rule: &'static str| LoopEntryError::Output(VerifyError {
-        at: verify::At::Inst { inst: at as u32, op: op.name() },
+        at: verify::At::Inst { inst, op: op.name() },
         rule,
     });
-    let start = *view.data.get(at).ok_or_else(|| invalid("missing terminator data"))? as usize;
+    let start = index(*view.data.get(at).ok_or_else(|| invalid("missing terminator data"))?)?;
     let words = view.extra.get(start..).ok_or_else(|| invalid("invalid terminator operand offset"))?;
     let ty = *view.tys.get(at).ok_or_else(|| invalid("missing terminator type"))?;
     let mut visit = |word: Word| {
         if let Word::Block(block) = word {
-            if block as usize >= view.blocks() {
+            if index(block)? >= view.blocks() {
                 return Err(invalid("successor outside the block table"));
             }
-            f(block);
+            f(block)?;
         }
         Ok(())
     };
@@ -493,7 +522,7 @@ fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(u32)) -> Result<(), 
 fn reach<A: Allocator + Copy>(view: &View<'_>, from: u32, alloc: &A) -> Result<Vec<bool, A>, LoopEntryError> {
     let mut seen = filled(view.blocks(), false, alloc);
     let mut work = Vec::new_in(*alloc);
-    seen[from as usize] = true;
+    write(&mut seen, index(from)?, true)?;
     work.push(from);
     while let Some(b) = work.pop() {
         let block = Block(b);
@@ -501,10 +530,12 @@ fn reach<A: Allocator + Copy>(view: &View<'_>, from: u32, alloc: &A) -> Result<V
             continue;
         }
         successors(view, view.terminator(block), |to| {
-            if !seen[to as usize] {
-                seen[to as usize] = true;
+            let reached = seen.get_mut(index(to)?).ok_or(LoopEntryError::Header { header: to })?;
+            if !*reached {
+                *reached = true;
                 work.push(to);
             }
+            Ok(())
         })?;
     }
     Ok(seen)
@@ -538,30 +569,31 @@ struct Emit<'v, A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> Emit<'_, A> {
-    fn begin(&mut self, kind: BlockKind) {
-        self.func.block_starts.push(self.func.ops.len() as u32);
-        self.func.block_kinds.push(kind as u8);
+    fn begin(&mut self, kind: BlockKind) -> Result<(), LoopEntryError> {
+        self.func.block_starts.push(number(self.func.ops.len())?);
+        self.func.block_kinds.push(kind.to_byte());
+        Ok(())
     }
 
-    fn raw(&mut self, op: Op, flags: u8, ty: Ty, data: u32, attrs: u32, loc: u32) -> u32 {
-        let at = self.func.ops.len() as u32;
-        self.func.ops.push(op as u8);
+    fn raw(&mut self, op: Op, flags: u8, ty: Ty, data: u32, attrs: u32, loc: u32) -> Result<u32, LoopEntryError> {
+        let at = number(self.func.ops.len())?;
+        self.func.ops.push(op.to_byte());
         self.func.flags.push(flags);
         self.func.tys.push(ty.0);
         self.func.data.push(data);
         self.func.attrs.push(attrs);
         self.func.locs.push(loc);
-        at
+        Ok(at)
     }
 
     /// An instruction of the pass's own: no flags, no memory promise (an access of alignment
     /// 1), no location; its operands `words` as its layout has them.
-    fn push(&mut self, op: Op, ty: Ty, words: &[u32]) -> u32 {
+    fn push(&mut self, op: Op, ty: Ty, words: &[u32]) -> Result<u32, LoopEntryError> {
         let data = match op.info().layout {
             Layout::None => 0,
-            Layout::Data(_) => words[0],
+            Layout::Data(_) => read(words, 0)?,
             Layout::Extra(_) => {
-                let start = self.func.extra.len() as u32;
+                let start = number(self.func.extra.len())?;
                 self.func.extra.extend_from_slice(words);
                 start
             }
@@ -574,16 +606,16 @@ impl<A: Allocator + Copy> Emit<'_, A> {
         let form = word_form(ty, self.view.head.ptr_bits).ok_or(LoopEntryError::Unpassable { value: v, ty: ty.0 })?;
         Ok(match form {
             WordForm::Same => w,
-            WordForm::Trunc => self.push(Op::Trunc, ty, &[w]),
-            WordForm::F64 => self.push(Op::Bitcast, Ty::F64, &[w]),
+            WordForm::Trunc => self.push(Op::Trunc, ty, &[w])?,
+            WordForm::F64 => self.push(Op::Bitcast, Ty::F64, &[w])?,
             WordForm::F32 => {
                 let low = match word == Ty::I32 {
                     true => w,
-                    false => self.push(Op::Trunc, Ty::I32, &[w]),
+                    false => self.push(Op::Trunc, Ty::I32, &[w])?,
                 };
-                self.push(Op::Bitcast, Ty::F32, &[low])
+                self.push(Op::Bitcast, Ty::F32, &[low])?
             }
-            WordForm::Ptr => self.push(Op::FromExposed, Ty::PTR, &[w]),
+            WordForm::Ptr => self.push(Op::FromExposed, Ty::PTR, &[w])?,
         })
     }
 
@@ -595,64 +627,69 @@ impl<A: Allocator + Copy> Emit<'_, A> {
             false => crate::arith::ceil_div_u32(ty.bits(ptr_bits), 8),
         };
         let row = u32::try_from(self.func.slots.len()).map_err(|_| LoopEntryError::TooLarge)?;
-        self.func.slots.push(SlotRec { size: bytes, align: bytes.trailing_zeros() as u8, kind: SlotKind::Temp as u8, pad: [0; 2] });
-        Ok(self.push(Op::SlotAddr, Ty::PTR, &[row]))
+        let align = u8::try_from(bytes.trailing_zeros()).map_err(|_| LoopEntryError::TooLarge)?;
+        self.func.slots.push(SlotRec { size: bytes, align, kind: SlotKind::Temp as u8, pad: [0; 2] });
+        self.push(Op::SlotAddr, Ty::PTR, &[row])
     }
 
     /// Stores `value` of `ty` at `addr`: an `i1` as a byte.
-    fn store(&mut self, value: u32, addr: u32, ty: Ty) {
+    fn store(&mut self, value: u32, addr: u32, ty: Ty) -> Result<(), LoopEntryError> {
         let stored = match ty == Ty::I1 {
-            true => self.push(Op::Zext, Ty::I8, &[value]),
+            true => self.push(Op::Zext, Ty::I8, &[value])?,
             false => value,
         };
-        self.push(Op::Store, Ty::NONE, &[stored, addr, 0]);
+        self.push(Op::Store, Ty::NONE, &[stored, addr, 0])?;
+        Ok(())
     }
 
     /// Stores the function's value `at`, made in this block, to its slot if it is demoted. It
     /// is named by a fixup: a normal return block may precede its defining terminator.
-    fn spill(&mut self, at: usize) {
-        if !self.demoted[at] || self.plant == Plant::NoSpill {
-            return;
+    fn spill(&mut self, at: usize) -> Result<(), LoopEntryError> {
+        if !read(&self.demoted, at)? || self.plant == Plant::NoSpill {
+            return Ok(());
         }
-        let (addr, ty) = (self.demote_addr[at], Ty(self.view.tys[at]));
-        let start = self.func.extra.len() as u32;
+        let (addr, ty) = (read(&self.demote_addr, at)?, Ty(read(self.view.tys, at)?));
+        let start = number(self.func.extra.len())?;
         if ty == Ty::I1 {
-            let byte = self.raw(Op::Zext, 0, Ty::I8, at as u32, 0, 0);
+            let byte = self.raw(Op::Zext, 0, Ty::I8, number(at)?, 0, 0)?;
             self.fixups.push((byte, true));
             self.func.extra.push(byte);
         } else {
             self.fixups.push((start, false));
-            self.func.extra.push(at as u32);
+            self.func.extra.push(number(at)?);
         }
         self.func.extra.extend_from_slice(&[addr, 0]);
-        self.raw(Op::Store, 0, Ty::NONE, start, 0, 0);
+        self.raw(Op::Store, 0, Ty::NONE, start, 0, 0)?;
+        Ok(())
     }
 
     /// Makes the demoted `value` usable in the current block: a load, once per block, in any
     /// block but its definition's.
-    fn fetch(&mut self, value: u32) {
-        let at = value as usize;
-        if !self.demoted[at] || self.def_block[at] == self.current || self.fetched_in[at] == self.current {
-            return;
+    fn fetch(&mut self, value: u32) -> Result<(), LoopEntryError> {
+        let at = index(value)?;
+        if !read(&self.demoted, at)? || read(&self.def_block, at)? == self.current || read(&self.fetched_in, at)? == self.current {
+            return Ok(());
         }
-        let (ty, addr) = (Ty(self.view.tys[at]), self.demote_addr[at]);
+        let (ty, addr) = (Ty(read(self.view.tys, at)?), read(&self.demote_addr, at)?);
         let new = match ty == Ty::I1 {
             true => {
-                let byte = self.push(Op::Load, Ty::I8, &[addr, 0]);
-                self.push(Op::Trunc, Ty::I1, &[byte])
+                let byte = self.push(Op::Load, Ty::I8, &[addr, 0])?;
+                self.push(Op::Trunc, Ty::I1, &[byte])?
             }
-            false => self.push(Op::Load, ty, &[addr, 0]),
+            false => self.push(Op::Load, ty, &[addr, 0])?,
         };
-        self.fetched[at] = new;
-        self.fetched_in[at] = self.current;
+        write(&mut self.fetched, at, new)?;
+        write(&mut self.fetched_in, at, self.current)?;
+        Ok(())
     }
 
     /// Appends the operands `fields` of instruction `inst` to `extra`, each value, block and
     /// slot as the variant names it.
     fn rewrite(&mut self, inst: usize, fields: &'static [Field]) -> Result<(), LoopEntryError> {
         let view = self.view;
-        let words = &view.extra[view.data[inst] as usize..];
-        let ty = Ty(view.tys[inst]);
+        let offset = index(read(view.data, inst)?)?;
+        let words = view.extra.get(offset..).ok_or(LoopEntryError::TooLarge)?;
+        let ty = Ty(read(view.tys, inst)?);
         rewrite_fields(words, fields, ty, view.tys, &mut LoopRewrite { emit: self, inst })
     }
 
@@ -660,37 +697,37 @@ impl<A: Allocator + Copy> Emit<'_, A> {
     fn copy(&mut self, at: usize) -> Result<u32, LoopEntryError> {
         let view = self.view;
         let op = view.op(at);
-        let new = self.func.ops.len() as u32;
+        let new = number(self.func.ops.len())?;
         let data = match op.info().layout {
             Layout::None => 0,
             Layout::Data(field) => {
-                let word = view.data[at];
+                let word = read(view.data, at)?;
                 match field {
-                    Field::Value if self.fetched_in[word as usize] == self.current => self.fetched[word as usize],
+                    Field::Value if read(&self.fetched_in, index(word)?)? == self.current => read(&self.fetched, index(word)?)?,
                     Field::Value => {
                         self.fixups.push((new, true));
                         word
                     }
                     Field::Slot => {
-                        let row = self.slot_row[word as usize];
+                        let row = read(&self.slot_row, index(word)?)?;
                         if row == NONE {
-                            return Err(LoopEntryError::RowSlotOperand { inst: at as u32 });
+                            return Err(LoopEntryError::RowSlotOperand { inst: number(at)? });
                         }
                         row
                     }
-                    Field::Block => self.block_map[word as usize],
+                    Field::Block => read(&self.block_map, index(word)?)?,
                     Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
                     | Field::Ref | Field::Sig | Field::Intrinsic | Field::Asm | Field::Target
                     | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases => word,
                 }
             }
             Layout::Extra(fields) => {
-                let start = self.func.extra.len() as u32;
+                let start = number(self.func.extra.len())?;
                 self.rewrite(at, fields)?;
                 start
             }
         };
-        Ok(self.raw(op, view.flags[at], Ty(view.tys[at]), data, view.attrs[at], view.locs[at]))
+        self.raw(op, read(view.flags, at)?, Ty(read(view.tys, at)?), data, read(view.attrs, at)?, read(view.locs, at)?)
     }
 
     /// The function's instruction `at`, not a parameter, as the variant has it.
@@ -698,26 +735,33 @@ impl<A: Allocator + Copy> Emit<'_, A> {
         let view = self.view;
         let op = view.op(at);
         if let Op::SlotAddr | Op::SlotLive | Op::SlotDead = op {
-            let slot = view.data[at] as usize;
+            let slot = index(read(view.data, at)?)?;
             // Recreating an address-taken slot in this frame would lose its
             // contents and break aliases held by pointers from the fast frame.
-            if op == Op::SlotAddr && self.slot_row[slot] != NONE {
-                return Err(LoopEntryError::NotInMap { value: (view.len() + slot) as u32 });
+            if op == Op::SlotAddr && read(&self.slot_row, slot)? != NONE {
+                return Err(LoopEntryError::NotInMap { value: number(view.len().checked_add(slot).ok_or(LoopEntryError::TooLarge)?)? });
             }
-            if self.slot_row[slot] == NONE {
+            if read(&self.slot_row, slot)? == NONE {
                 // A slot the fast frame keeps: its address is the head's pointer, its storage
                 // the fast frame's.
                 if op == Op::SlotAddr {
-                    self.map[at] = self.slot_ptr[slot];
+                    write(&mut self.map, at, read(&self.slot_ptr, slot)?)?;
                 }
                 return Ok(());
             }
         }
-        view.each_value(at, |value| self.fetch(value));
-        self.map[at] = self.copy(at)?;
+        let mut fetched = Ok(());
+        view.try_each_value(at, |value| {
+            if fetched.is_ok() {
+                fetched = self.fetch(value);
+            }
+        }).ok_or(LoopEntryError::TooLarge)?;
+        fetched?;
+        let copied = self.copy(at)?;
+        write(&mut self.map, at, copied)?;
         // A terminator's result is available only on its normal edge.
         if !op.is_terminator() {
-            self.spill(at);
+            self.spill(at)?;
         }
         Ok(())
     }
@@ -733,10 +777,10 @@ impl<A: Allocator + Copy> RewriteSink for LoopRewrite<'_, '_, A> {
 
     fn put_value(&mut self, value: u32) -> Result<(), Self::Error> {
         let e = &mut *self.emit;
-        if e.fetched_in[value as usize] == e.current {
-            e.func.extra.push(e.fetched[value as usize]);
+        if read(&e.fetched_in, index(value)?)? == e.current {
+            e.func.extra.push(read(&e.fetched, index(value)?)?);
         } else {
-            e.fixups.push((e.func.extra.len() as u32, false));
+            e.fixups.push((number(e.func.extra.len())?, false));
             e.func.extra.push(value);
         }
         Ok(())
@@ -744,14 +788,14 @@ impl<A: Allocator + Copy> RewriteSink for LoopRewrite<'_, '_, A> {
 
     fn put_block(&mut self, block: u32) -> Result<(), Self::Error> {
         // Every block a copied block names is reached from the header, so it is copied.
-        self.emit.func.extra.push(self.emit.block_map[block as usize]);
+        self.emit.func.extra.push(read(&self.emit.block_map, index(block)?)?);
         Ok(())
     }
 
     fn put_slot(&mut self, slot: u32) -> Result<(), LoopEntryError> {
-        let row = self.emit.slot_row[slot as usize];
+        let row = read(&self.emit.slot_row, index(slot)?)?;
         if row == NONE {
-            return Err(LoopEntryError::RowSlotOperand { inst: self.inst as u32 });
+            return Err(LoopEntryError::RowSlotOperand { inst: number(self.inst)? });
         }
         self.emit.func.extra.push(row);
         Ok(())

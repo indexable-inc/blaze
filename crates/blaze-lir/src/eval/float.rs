@@ -27,6 +27,12 @@ pub(crate) struct Format {
     frac: u32,
 }
 
+// Field widths, significand lengths and shift counts here are at most 256,
+// and biased exponents have at most 15 bits. All fit signed exponent math.
+const fn exponent_term(bits: u32) -> i32 {
+    i32::from_ne_bytes(bits.to_ne_bytes())
+}
+
 impl Format {
     /// The format of a scalar float type, or `None` for any other type.
     pub(crate) const fn of(ty: Ty) -> Option<Format> {
@@ -69,7 +75,7 @@ impl Format {
 
     /// The exponent of a subnormal's lowest bit, which is also the smallest normal's.
     const fn tiny(self) -> i32 {
-        1 - self.bias() - self.frac as i32
+        1 - self.bias() - exponent_term(self.frac)
     }
 
     pub(crate) fn is_nan(self, bits: u128) -> bool {
@@ -86,7 +92,10 @@ impl Format {
             (b, _) if b == low(self.exp) => Class::Nan,
             (0, 0) => Class::Zero,
             (0, f) => Class::Finite { m: f, e: self.tiny() },
-            (b, f) => Class::Finite { m: f | (1 << self.frac), e: b as i32 - self.bias() - self.frac as i32 },
+            (b, f) => Class::Finite {
+                m: f | (1 << self.frac),
+                e: exponent_term(crate::arith::low_u32(b)) - self.bias() - exponent_term(self.frac),
+            },
         };
         (negative, class)
     }
@@ -98,7 +107,7 @@ impl Format {
 
     /// A key ordering every non-NaN value of the format, -0 and +0 equal.
     const fn key(self, bits: u128) -> i128 {
-        let magnitude = self.magnitude(bits) as i128;
+        let magnitude = i128::from_ne_bytes(self.magnitude(bits).to_ne_bytes());
         match bits & self.sign() != 0 {
             true => -magnitude,
             false => magnitude,
@@ -152,16 +161,16 @@ fn round_pack(format: Format, negative: bool, m: u128, e: i32, sticky: bool) -> 
         // `0 < t < 1` times `2^e`: no caller makes it (`m` is nonzero whenever `sticky` is).
         return sign;
     }
-    let lead = e + n as i32 - 1;
+    let lead = e + exponent_term(n) - 1;
     let emin = 1 - format.bias();
     // The exponent of the result's lowest bit: the precision below the leading bit, or the
     // subnormals' fixed quantum.
-    let mut q = lead.max(emin) - format.frac as i32;
+    let mut q = lead.max(emin) - exponent_term(format.frac);
     let (mut m, round, sticky) = match q > e {
-        true => shr_round(m, (q - e) as u32, sticky),
+        true => shr_round(m, q.abs_diff(e), sticky),
         false => {
             // At most `frac + 1` bits after the shift: `q >= lead - frac`.
-            (m << (e - q) as u32, false, sticky)
+            (m << e.abs_diff(q), false, sticky)
         }
     };
     if round && (sticky || m & 1 == 1) {
@@ -177,13 +186,13 @@ fn round_pack(format: Format, negative: bool, m: u128, e: i32, sticky: bool) -> 
         // smallest normal has bit `frac` set and is packed below).
         return sign | m;
     }
-    let biased = q + format.frac as i32 + format.bias();
-    if biased >= low(format.exp) as i32 {
+    let biased = q + exponent_term(format.frac) + format.bias();
+    if biased >= (1i32 << format.exp) - 1 {
         // "If the true value's magnitude is >= MAX + 2^(MAX_EXP - MANTISSA_DIGITS - 1), the
         // result is inf or -inf (preserving the true value's sign)."
         return format.inf(negative);
     }
-    sign | ((biased as u128) << format.frac) | (m & low(format.frac))
+    sign | (u128::from(biased.unsigned_abs()) << format.frac) | (m & low(format.frac))
 }
 
 /// `a + b` (`b`'s sign already flipped for a subtraction).
@@ -208,7 +217,7 @@ fn add(format: Format, a: u128, b: u128) -> u128 {
             // Three guard bits, the smaller aligned with what falls off jammed in. With an
             // alignment of two or more the result keeps at least `frac + 3` bits, so the jam
             // lies below the round bit; with less nothing is jammed and the sum is exact.
-            let (mx, my) = (mx << 3, shr_jam(my << 3, (ex - ey) as u32));
+            let (mx, my) = (mx << 3, shr_jam(my << 3, ex.abs_diff(ey)));
             let m = match sx == sy {
                 true => mx + my,
                 false => mx - my,
@@ -229,7 +238,7 @@ fn round_wide(format: Format, negative: bool, hi: u128, lo: u128, e: i32) -> u12
         128 => round_pack(format, negative, hi, e + 128, lo != 0),
         k => {
             let m = (lo >> k) | (hi << (128 - k));
-            round_pack(format, negative, m, e + k as i32, lo & low(k) != 0)
+            round_pack(format, negative, m, e + exponent_term(k), lo & low(k) != 0)
         }
     }
 }
@@ -275,7 +284,7 @@ fn div(format: Format, a: u128, b: u128) -> u128 {
                 }
                 r <<= 1;
             }
-            let e = ea - sha as i32 - (eb - shb as i32) - (steps as i32 - 1);
+            let e = ea - exponent_term(sha) - (eb - exponent_term(shb)) - (exponent_term(steps) - 1);
             round_pack(format, negative, q, e, r != 0)
         }
     }
@@ -296,7 +305,7 @@ fn rem(format: Format, a: u128, b: u128) -> u128 {
             // `ea >= eb` here (a larger exponent is a larger magnitude). `(ma * 2^(ea-eb)) mod
             // mb`, one doubling at a time; `r < mb < 2^113`, so `r << 1` never overflows.
             let mut r = ma % mb;
-            for _ in 0..(ea - eb) as u32 {
+            for _ in 0..ea.abs_diff(eb) {
                 r = (r << 1) % mb;
             }
             match r {
@@ -432,7 +441,7 @@ fn fused(format: Format, a: u128, b: u128, c: u128) -> u128 {
     let (hi, lo) = wide_mul(ma, mb);
     let n = if hi == 0 { bit_len(lo) } else { 128 + bit_len(hi) };
     let ep = ea + eb;
-    let e = (ep + n as i32).max(ec + bit_len(mc) as i32) - 255;
+    let e = (ep + exponent_term(n)).max(ec + exponent_term(bit_len(mc))) - 255;
     // At most 226 product bits and 113 addend bits. For leading exponents within
     // one bit, both fit exactly even through total cancellation. Otherwise at most
     // one leading bit cancels and a jammed bit stays strictly below the round bit.
@@ -485,8 +494,8 @@ pub(crate) fn float_to_int(op: Op, from: Ty, bits: u128, width: u32) -> Result<(
         Class::Nan => return Ok((0, false)),
         Class::Zero => return Ok((0, true)),
         Class::Inf => None,
-        Class::Finite { m, e } if e < 0 => Some(shr_round(m, (-e) as u32, false).0),
-        Class::Finite { m, e } if bit_len(m) + e as u32 <= 128 => Some(m << e),
+        Class::Finite { m, e } if e < 0 => Some(shr_round(m, e.unsigned_abs(), false).0),
+        Class::Finite { m, e } if bit_len(m) + e.unsigned_abs() <= 128 => Some(m << e),
         Class::Finite { .. } => None,
     };
     let valid = magnitude.is_some_and(|m| m <= limit);
@@ -530,7 +539,7 @@ fn sqrt(format: Format, mut m: u128, e: i32) -> u128 {
             root |= 1;
         }
     }
-    round_pack(format, false, root, (e >> 1) - (digits - pairs) as i32, rem != 0)
+    round_pack(format, false, root, (e >> 1) - exponent_term(digits - pairs), rem != 0)
 }
 
 pub(crate) fn float_unary(op: Op, ty: Ty, a: u128) -> Result<u128, &'static str> {
@@ -564,7 +573,7 @@ pub(crate) fn float_unary(op: Op, ty: Ty, a: u128) -> Result<u128, &'static str>
         Class::Finite { e, .. } if e >= 0 => return Ok(a),
         Class::Finite { m, e } => (m, e),
     };
-    let (whole, half, sticky) = shr_round(m, (-e) as u32, false);
+    let (whole, half, sticky) = shr_round(m, e.unsigned_abs(), false);
     let increment = match round {
         Round::Down => negative && (half || sticky),
         Round::Up => !negative && (half || sticky),

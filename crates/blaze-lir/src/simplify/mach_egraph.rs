@@ -527,14 +527,14 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
     /// BLAKE3 integrity seal (Rule 25: sorted by digest so output bytes never depend on map order).
     pub fn encode_bytes(&self, alloc: A) -> Vec<u8, A> {
         let mut items: Vec<([u8; 32], CachedRewrite), A> =
-            Vec::with_capacity_in(self.entries.len(), alloc);
+            Vec::with_capacity_in(self.entries.len().min(MAX_CACHE_ENTRIES), alloc);
         for (&digest, &rewrite) in self.entries.iter() {
             items.push((digest, rewrite));
         }
         items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
         let count = to_u32(items.len());
-        let mut out: Vec<u8, A> = Vec::with_capacity_in(44 + items.len().saturating_mul(48), alloc);
+        let mut out: Vec<u8, A> = Vec::with_capacity_in(44 + items.len().min(MAX_CACHE_ENTRIES) * 48, alloc);
         out.extend_from_slice(&CACHE_MAGIC);
         out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
@@ -605,6 +605,10 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
             return Err(CacheDecodeError::TooManyEntries(count_u32));
         }
 
+        // Even a negative entry needs a digest and a one-byte tag.
+        if count > payload.len().saturating_sub(pos) / 33 {
+            return Err(CacheDecodeError::Truncated);
+        }
         let mut entries = Map::new(MapOpts {
             hasher: BuildKeyHasher::default(),
             alloc,
@@ -823,6 +827,7 @@ impl<A: Allocator> UnionFind<A> {
     where
         A: Copy,
     {
+        let cap = cap.min(usize::MAX / 2 / core::mem::size_of::<EId>());
         Self {
             parent: Vec::with_capacity_in(cap, alloc),
             size: Vec::with_capacity_in(cap, alloc),
@@ -1597,7 +1602,7 @@ const fn udiv_exact_magic(c: u64, bits: u32) -> Option<(u64, u64)> {
 /// Every parent still participates in saturation and cost extraction.
 #[inline]
 fn child_candidates(nodes: &[MachENode]) -> &[MachENode] {
-    &nodes[..nodes.len().min(16)]
+    nodes.get(..16).unwrap_or(nodes)
 }
 
 /// Runs one deterministic round of AArch64-aware equality saturation rules over `eg`.
@@ -1610,16 +1615,20 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
 
     // Unions are deferred until the round ends. Newly added classes cannot
     // be children of existing nodes, so share one immutable snapshot.
-    let mut nodes = Vec::with_capacity_in(to_idx(eg.total_nodes), eg.alloc);
-    let mut offsets = Vec::with_capacity_in(num_classes + 1, eg.alloc);
+    let node_cap = to_idx(eg.total_nodes).min(usize::MAX / 2 / core::mem::size_of::<MachENode>());
+    let mut nodes = Vec::with_capacity_in(node_cap, eg.alloc);
+    let offset_cap = num_classes.saturating_add(1).min(usize::MAX / 2 / core::mem::size_of::<usize>());
+    let mut offsets = Vec::with_capacity_in(offset_cap, eg.alloc);
     offsets.push(0usize);
     for class in eg.classes.as_slice() {
         nodes.extend_from_slice(class.nodes.as_slice());
         offsets.push(nodes.len());
     }
     let class_nodes = |id: EId| {
-        let i = to_idx(id);
-        &nodes[offsets[i]..offsets[i + 1]]
+        offsets.get(to_idx(id)..).and_then(|bounds| {
+            let [lo, hi, ..] = bounds else { return None };
+            nodes.get(*lo..*hi)
+        }).unwrap_or(&[])
     };
 
     for cid in 0..num_classes {
@@ -2736,7 +2745,7 @@ fn eval_synth_inst(inst: SynthInst, va: u64, vb: u64, orig_bits: u32, eval_bits:
         SynthOp::Ashr => {
             let sh = trunc_u32(b % u64::from(eval_bits));
             let sa = sext(u128::from(a), eval_bits);
-            trunc_u64((sa >> sh) as u128) & m
+            trunc_u64(u128::from_le_bytes((sa >> sh).to_le_bytes())) & m
         }
         SynthOp::Rotr => {
             let sh = trunc_u32(b % u64::from(eval_bits));
@@ -3247,7 +3256,7 @@ fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
                 let va = at(&d_vals, usize::from(inst.a));
                 let vb = at(&d_vals, usize::from(inst.b));
                 let slot = at(&dag_carry_slot, i);
-                let cin = if slot == u8::MAX { 0 } else { ((carry_bits >> slot) & 1) as u8 };
+                let cin = if slot == u8::MAX { 0 } else { u8::from((carry_bits >> slot) & 1 != 0) };
                 let (out_b, cout) = step_carry_bit(*inst, va, vb, cin, is_bit0, orig_mask);
                 set_at(&mut d_vals, ni + i, out_b);
                 if slot != u8::MAX && cout != 0 {
@@ -3266,7 +3275,7 @@ fn prove_carry_automaton_equiv(dag: &CanonicalDag, cand: &SynthProg) -> bool {
                 let va = at(&c_vals, usize::from(inst.a));
                 let vb = at(&c_vals, usize::from(inst.b));
                 let slot = at(&cand_carry_slot, i);
-                let cin = if slot == u8::MAX { 0 } else { ((carry_bits >> slot) & 1) as u8 };
+                let cin = if slot == u8::MAX { 0 } else { u8::from((carry_bits >> slot) & 1 != 0) };
                 let (out_b, cout) = step_carry_bit(*inst, va, vb, cin, is_bit0, orig_mask);
                 set_at(&mut c_vals, ni + i, out_b);
                 if slot != u8::MAX && cout != 0 {
@@ -3924,7 +3933,7 @@ fn push_const<A: Allocator + Copy>(
             func.ops.push(Op::Iconst.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
-            func.data.push(small as u32);
+            func.data.push(u32::from_le_bytes(small.to_le_bytes()));
             func.attrs.push(0);
             func.locs.push(loc);
         }

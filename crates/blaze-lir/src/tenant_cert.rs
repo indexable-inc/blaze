@@ -516,21 +516,25 @@ impl TenantCert {
     /// Encodes the certificate header + payload (bytes `0..172`) without the trailing digest.
     fn encode_body(&self) -> [u8; 172] {
         let mut buf = [0u8; 172];
-        buf[0..8].copy_from_slice(&CERT_MAGIC);
-        buf[8..12].copy_from_slice(&self.version.to_le_bytes());
-        buf[12..44].copy_from_slice(&self.item_id.0);
-        buf[44..76].copy_from_slice(&self.code_digest.0);
-        buf[76..108].copy_from_slice(&self.schema_digest.0);
-        buf[108..140].copy_from_slice(&self.policy_digest.0);
-        buf[140..144].copy_from_slice(&self.state_bytes.to_le_bytes());
-        buf[144..148].copy_from_slice(&self.max_state_bytes.to_le_bytes());
-        buf[148..152].copy_from_slice(&self.suspend_points.to_le_bytes());
-        buf[152..156].copy_from_slice(&self.fuel_guard_blocks.to_le_bytes());
-        buf[156..160].copy_from_slice(&self.slh_guarded_loads.to_le_bytes());
-        buf[160..168].copy_from_slice(&self.min_fuel_charge.to_le_bytes());
-        buf[168..170].copy_from_slice(&self.invariant_flags.to_le_bytes());
-        buf[170] = self.spectre_policy as u8;
-        buf[171] = 0;
+        let fields: [&[u8]; 14] = [
+            &CERT_MAGIC,
+            &self.version.to_le_bytes(),
+            &self.item_id.0,
+            &self.code_digest.0,
+            &self.schema_digest.0,
+            &self.policy_digest.0,
+            &self.state_bytes.to_le_bytes(),
+            &self.max_state_bytes.to_le_bytes(),
+            &self.suspend_points.to_le_bytes(),
+            &self.fuel_guard_blocks.to_le_bytes(),
+            &self.slh_guarded_loads.to_le_bytes(),
+            &self.min_fuel_charge.to_le_bytes(),
+            &self.invariant_flags.to_le_bytes(),
+            &[self.spectre_policy as u8, 0],
+        ];
+        for (dst, &byte) in buf.iter_mut().zip(fields.into_iter().flatten()) {
+            *dst = byte;
+        }
         buf
     }
 
@@ -544,8 +548,9 @@ impl TenantCert {
     pub fn encode_fixed(&self) -> [u8; CERT_WIRE_BYTES] {
         let body = self.encode_body();
         let mut out = [0u8; CERT_WIRE_BYTES];
-        out[0..172].copy_from_slice(&body);
-        out[172..204].copy_from_slice(&self.cert_digest.0);
+        for (dst, &byte) in out.iter_mut().zip(body.iter().chain(&self.cert_digest.0)) {
+            *dst = byte;
+        }
         out
     }
 
@@ -563,37 +568,42 @@ impl TenantCert {
                 expected: CERT_WIRE_BYTES,
             });
         }
-        if bytes[0..8] != CERT_MAGIC {
+        if !bytes.starts_with(&CERT_MAGIC) {
             return Err(CertDecodeError::BadMagic);
         }
-        let version = read_u32(bytes, 8);
+        let version = u32::from_le_bytes(read_field(bytes, 8)?);
         if version != CERT_VERSION {
             return Err(CertDecodeError::UnsupportedVersion { version });
         }
-        let Some(spectre_policy) = SpectrePolicy::from_byte(bytes[170]) else {
-            return Err(CertDecodeError::InvalidSpectrePolicy { raw: bytes[170] });
+        let [raw, reserved] = read_field::<2>(bytes, 170)?;
+        let Some(spectre_policy) = SpectrePolicy::from_byte(raw) else {
+            return Err(CertDecodeError::InvalidSpectrePolicy { raw });
         };
-        if bytes[171] != 0 {
+        if reserved != 0 {
             return Err(CertDecodeError::NonZeroReservedBytes);
         }
-        let stored_digest = read_id(bytes, 172);
-        let expected_digest = ContentId::of("blaze serverless tenant cert v1", &bytes[0..172]);
+        let stored_digest = ContentId(read_field(bytes, 172)?);
+        let body = bytes.get(..172).ok_or(CertDecodeError::WrongLength {
+            actual: bytes.len(),
+            expected: CERT_WIRE_BYTES,
+        })?;
+        let expected_digest = ContentId::of("blaze serverless tenant cert v1", body);
         if stored_digest != expected_digest {
             return Err(CertDecodeError::DigestMismatch);
         }
         let cert = TenantCert {
             version,
-            item_id: read_id(bytes, 12),
-            code_digest: read_id(bytes, 44),
-            schema_digest: read_id(bytes, 76),
-            policy_digest: read_id(bytes, 108),
-            state_bytes: read_u32(bytes, 140),
-            max_state_bytes: read_u32(bytes, 144),
-            suspend_points: read_u32(bytes, 148),
-            fuel_guard_blocks: read_u32(bytes, 152),
-            slh_guarded_loads: read_u32(bytes, 156),
-            min_fuel_charge: read_u64(bytes, 160),
-            invariant_flags: read_u16(bytes, 168),
+            item_id: ContentId(read_field(bytes, 12)?),
+            code_digest: ContentId(read_field(bytes, 44)?),
+            schema_digest: ContentId(read_field(bytes, 76)?),
+            policy_digest: ContentId(read_field(bytes, 108)?),
+            state_bytes: u32::from_le_bytes(read_field(bytes, 140)?),
+            max_state_bytes: u32::from_le_bytes(read_field(bytes, 144)?),
+            suspend_points: u32::from_le_bytes(read_field(bytes, 148)?),
+            fuel_guard_blocks: u32::from_le_bytes(read_field(bytes, 152)?),
+            slh_guarded_loads: u32::from_le_bytes(read_field(bytes, 156)?),
+            min_fuel_charge: u64::from_le_bytes(read_field(bytes, 160)?),
+            invariant_flags: u16::from_le_bytes(read_field(bytes, 168)?),
             spectre_policy,
             cert_digest: stored_digest,
         };
@@ -759,7 +769,7 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
     }
     verify::verify_in(view, alloc).map_err(TenantViolation::InvalidLir)?;
 
-    let cfg = CfgAnalysis::build(&view, alloc);
+    let cfg = tenant_cfg(&view, alloc)?;
     let blocks = view.blocks();
     let mut is_guard = Vec::from_elem_in(false, blocks, alloc);
     let mut guard_count: u32 = 0;
@@ -776,14 +786,14 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
                 Some(prev) if prev == info.fuel_ptr => {}
                 Some(_) => return Err(TenantViolation::InconsistentFuelPointer { block: b }),
             }
-            is_guard[b as usize] = true;
+            *is_guard.get_mut(b as usize).ok_or(TenantViolation::TooLarge)? = true;
             guard_count = guard_count.saturating_add(1);
             min_charge = min_charge.min(info.cost);
             uses_yield_hook |= info.uses_yield_hook;
         }
     }
 
-    if !is_guard[0] {
+    if is_guard.first() != Some(&true) {
         return Err(TenantViolation::MissingEntryFuelGuard);
     }
 
@@ -796,26 +806,29 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
         Visited,
     }
     let mut color = Vec::from_elem_in(Color::Unvisited, blocks, alloc);
-    let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, alloc);
+    let mut stack: Vec<(u32, usize), A> = Vec::try_with_capacity_in(blocks, alloc)
+        .map_err(|_| TenantViolation::TooLarge)?;
 
     for &start in cfg.rpo.iter() {
         let si = start as usize;
-        if is_guard[si] || color[si] != Color::Unvisited {
+        let state = color.get_mut(si).ok_or(TenantViolation::TooLarge)?;
+        if *is_guard.get(si).ok_or(TenantViolation::TooLarge)? || *state != Color::Unvisited {
             continue;
         }
-        color[si] = Color::Visiting;
+        *state = Color::Visiting;
         stack.push((start, 0));
         while let Some((u, next_i)) = stack.pop() {
             let succs = cfg.succs(u);
             if let Some(&v) = succs.get(next_i) {
                 stack.push((u, next_i.saturating_add(1)));
                 let vi = v as usize;
-                if vi >= blocks || is_guard[vi] {
+                if *is_guard.get(vi).ok_or(TenantViolation::TooLarge)? {
                     continue;
                 }
-                match color[vi] {
+                let state = color.get_mut(vi).ok_or(TenantViolation::TooLarge)?;
+                match *state {
                     Color::Unvisited => {
-                        color[vi] = Color::Visiting;
+                        *state = Color::Visiting;
                         stack.push((v, 0));
                     }
                     Color::Visiting => {
@@ -824,7 +837,7 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
                     Color::Visited => {}
                 }
             } else {
-                color[u as usize] = Color::Visited;
+                *color.get_mut(u as usize).ok_or(TenantViolation::TooLarge)? = Color::Visited;
             }
         }
     }
@@ -835,6 +848,22 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
         min_charge,
         uses_yield_hook,
     })
+}
+
+// Both coverage proofs rely on visiting every reachable block. An incomplete
+// dominator tree must never be mistaken for an empty set of obligations.
+fn tenant_cfg<A: Allocator + Copy>(
+    view: &View<'_>,
+    alloc: A,
+) -> Result<CfgAnalysis<A>, TenantViolation> {
+    let cfg = CfgAnalysis::build(view, alloc);
+    if !cfg.dom_settled {
+        return Err(TenantViolation::InvalidLir(VerifyError {
+            at: verify::At::Func,
+            rule: "incomplete dominator tree for tenant coverage analysis",
+        }));
+    }
+    Ok(cfg)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -906,7 +935,7 @@ fn match_fuel_guard_block(
         return None;
     }
     let cost = fuel_debit(view, debit_blk, fuel_ptr, v_cur, cost)?;
-    let handler = handlers[exhausted_blk.index()]
+    let handler = handlers.get_mut(exhausted_blk.index())?
         .get_or_insert_with(|| exhaustion_handler(view, exhausted_blk));
     let uses_yield_hook = match *handler {
         Exhaustion::Trap => false,
@@ -926,8 +955,8 @@ fn is_fuel_ptr_root(view: &View<'_>, ptr: Value) -> bool {
         return true;
     }
     if view.op(idx) == Op::DataAddr {
-        let ref_id = view.data[idx] as usize;
-        if let Some(rec) = view.refs.get(ref_id) {
+        let Some(&ref_id) = view.data.get(idx) else { return false };
+        if let Some(rec) = view.refs.get(ref_id as usize) {
             return matches!(RefKind::from_word(rec.kind), Some(RefKind::Static | RefKind::Data));
         }
     }
@@ -941,14 +970,15 @@ fn const_u64(view: &View<'_>, val: Value) -> Option<u64> {
     }
     let op = view.op(idx);
     let bits = if op == Op::Iconst {
-        iconst_value(view.data[idx], 64)
+        iconst_value(*view.data.get(idx)?, 64)
     } else if op == Op::IconstWide {
-        let start = view.data[idx] as usize;
+        let start = *view.data.get(idx)? as usize;
         wide_value(view.extra.get(start..)?.get(..2)?, 64)
     } else {
         return None;
     };
-    Some((bits & u128::from(u64::MAX)) as u64)
+    let [a, b, c, d, e, f, g, h, ..] = bits.to_le_bytes();
+    Some(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
 }
 
 /// Report the actual subtraction, which may be smaller than the guard threshold.
@@ -1194,7 +1224,7 @@ fn load_safety<A: Allocator + Copy>(
     view: &View<'_>,
     cfg: &CfgAnalysis<A>,
     alloc: A,
-) -> Vec<(LoadSafety, Option<Value>), A> {
+) -> Result<Vec<(LoadSafety, Option<Value>), A>, TenantViolation> {
     enum Visit {
         Enter(u32),
         Restore(Value, Bound),
@@ -1209,15 +1239,15 @@ fn load_safety<A: Allocator + Copy>(
         let b = match event {
             Visit::Enter(b) => b,
             Visit::Restore(index, old) => {
-                bounds[index.index()] = old;
+                *bounds.get_mut(index.index()).ok_or(TenantViolation::TooLarge)? = old;
                 continue;
             }
         };
         // CFG predecessor rows are deduplicated. Require distinct branch targets
         // and a unique incoming predecessor, excluding the implicit entry edge.
         let preds = cfg.preds(b);
-        if b != 0 && preds.len() == 1 {
-            let term = view.terminator(Block(preds[0]));
+        if let (false, &[pred]) = (b == 0, preds) {
+            let term = view.terminator(Block(pred));
             if view.op(term) == Op::Br {
                 let mut br = view.operands(term);
                 let cond = br.value();
@@ -1225,10 +1255,10 @@ fn load_safety<A: Allocator + Copy>(
                 let no = br.target().block.0;
                 if yes == b && no != b {
                     if let Some(index) = bounded_index(view, cond) {
-                        let old = bounds[index.index()];
+                        let old = *bounds.get(index.index()).ok_or(TenantViolation::TooLarge)?;
                         if !matches!(old, Bound::Assumed) {
                             work.push(Visit::Restore(index, old));
-                            bounds[index.index()] = Bound::TrueEdge(cond);
+                            *bounds.get_mut(index.index()).ok_or(TenantViolation::TooLarge)? = Bound::TrueEdge(cond);
                         }
                     }
                 }
@@ -1238,19 +1268,22 @@ fn load_safety<A: Allocator + Copy>(
             let op = view.op(inst);
             if op == Op::Assume {
                 if let Some(index) = bounded_index(view, view.operands(inst).value()) {
-                    work.push(Visit::Restore(index, bounds[index.index()]));
-                    bounds[index.index()] = Bound::Assumed;
+                    work.push(Visit::Restore(index, *bounds.get(index.index()).ok_or(TenantViolation::TooLarge)?));
+                    *bounds.get_mut(index.index()).ok_or(TenantViolation::TooLarge)? = Bound::Assumed;
                 }
-            } else if op == Op::Select && Ty(view.tys[inst]).is_ptr() {
+            } else if op == Op::Select && Ty(*view.tys.get(inst).ok_or(TenantViolation::TooLarge)?).is_ptr() {
                 let mut args = view.operands(inst);
                 let _cond = args.value();
                 let left = args.value();
                 let right = args.value();
-                pointers[inst] = if view.flags(inst).contains(Flags::UNPREDICTABLE) {
+                let safety = if view.flags(inst).contains(Flags::UNPREDICTABLE) {
                     LoadSafety::SlhHardened
                 } else {
-                    pointers[left.index()].combine(pointers[right.index()])
+                    let lhs = *pointers.get(left.index()).ok_or(TenantViolation::TooLarge)?;
+                    let rhs = *pointers.get(right.index()).ok_or(TenantViolation::TooLarge)?;
+                    lhs.combine(rhs)
                 };
+                *pointers.get_mut(inst).ok_or(TenantViolation::TooLarge)? = safety;
             } else if op == Op::PtrAdd {
                 let mut args = view.operands(inst);
                 let base = args.value();
@@ -1262,13 +1295,14 @@ fn load_safety<A: Allocator + Copy>(
                 } else {
                     LoadSafety::UnprotectedDynamic { base: base.0, index: Some(offset) }
                 };
-                pointers[inst] = pointers[base.index()].combine(delta);
+                let parent = *pointers.get(base.index()).ok_or(TenantViolation::TooLarge)?;
+                *pointers.get_mut(inst).ok_or(TenantViolation::TooLarge)? = parent.combine(delta);
             } else if matches!(op, Op::Load | Op::MaskedLoad | Op::Gather) {
                 let ptr = view.operands(inst).value();
-                let mut safety = pointers[ptr.index()];
+                let mut safety = *pointers.get(ptr.index()).ok_or(TenantViolation::TooLarge)?;
                 let mut clamp = None;
                 if let LoadSafety::UnprotectedDynamic { index: Some(index), .. } = safety {
-                    match bounds[index.index()] {
+                    match *bounds.get(index.index()).ok_or(TenantViolation::TooLarge)? {
                         Bound::Unknown => {}
                         Bound::Assumed => safety = LoadSafety::StaticOrBce,
                         Bound::TrueEdge(cond) => {
@@ -1277,7 +1311,7 @@ fn load_safety<A: Allocator + Copy>(
                                 let mut add = view.operands(ptr.index());
                                 let base = add.value();
                                 if add.value() == index
-                                    && !matches!(pointers[base.index()], LoadSafety::UnprotectedDynamic { .. })
+                                    && !matches!(*pointers.get(base.index()).ok_or(TenantViolation::TooLarge)?, LoadSafety::UnprotectedDynamic { .. })
                                 {
                                     clamp = Some(cond);
                                 }
@@ -1285,14 +1319,14 @@ fn load_safety<A: Allocator + Copy>(
                         }
                     }
                 }
-                loads[inst] = (safety, clamp);
+                *loads.get_mut(inst).ok_or(TenantViolation::TooLarge)? = (safety, clamp);
             }
         }
         for &child in cfg.dom_children(b).iter().rev() {
             work.push(Visit::Enter(child));
         }
     }
-    loads
+    Ok(loads)
 }
 
 fn is_const_int(view: &View<'_>, val: Value) -> bool {
@@ -1319,7 +1353,8 @@ fn is_slh_clamped_index(view: &View<'_>, idx_val: Value) -> bool {
                 return false;
             }
         } else if matches!(op, Op::Zext | Op::Sext | Op::Trunc) {
-            cur = view.data[cur] as usize;
+            let Some(&next) = view.data.get(cur) else { return false };
+            cur = next as usize;
         } else {
             return false;
         }
@@ -1364,8 +1399,8 @@ pub fn harden_spectre<A: Allocator + Copy>(
         PtrClamp { base: u32 },
     }
 
-    let cfg = CfgAnalysis::build(&view, alloc);
-    let loads = load_safety(&view, &cfg, alloc);
+    let cfg = tenant_cfg(&view, alloc)?;
+    let loads = load_safety(&view, &cfg, alloc)?;
     let mut plans = Vec::from_elem_in(ClampPlan::None, view.len(), alloc);
     let mut index_clamps_inserted: u32 = 0;
     let mut ptr_clamps_inserted: u32 = 0;
@@ -1377,7 +1412,7 @@ pub fn harden_spectre<A: Allocator + Copy>(
             if view.op(inst) != Op::Load {
                 continue;
             }
-            match loads[inst].0 {
+            match loads.get(inst).ok_or(TenantViolation::TooLarge)?.0 {
                 LoadSafety::StaticOrBce => {
                     static_or_bce_loads = static_or_bce_loads.saturating_add(1);
                 }
@@ -1385,21 +1420,21 @@ pub fn harden_spectre<A: Allocator + Copy>(
                     already_hardened = already_hardened.saturating_add(1);
                 }
                 LoadSafety::UnprotectedDynamic { base, .. } => {
-                    if let Some(cond) = loads[inst].1 {
+                    if let Some(cond) = loads.get(inst).ok_or(TenantViolation::TooLarge)?.1 {
                         let ptr = view.operands(inst).value();
                         let mut add = view.operands(ptr.index());
                         let p_base = add.value();
                         let p_idx = add.value();
-                        plans[inst] = ClampPlan::IndexClamp {
+                        *plans.get_mut(inst).ok_or(TenantViolation::TooLarge)? = ClampPlan::IndexClamp {
                             base: p_base.0,
                             idx: p_idx.0,
-                            idx_ty: view.tys[p_idx.index()],
+                            idx_ty: *view.tys.get(p_idx.index()).ok_or(TenantViolation::TooLarge)?,
                             cond: cond.0,
                         };
                         index_clamps_inserted = index_clamps_inserted.saturating_add(1);
                         continue;
                     }
-                    plans[inst] = ClampPlan::PtrClamp { base };
+                    *plans.get_mut(inst).ok_or(TenantViolation::TooLarge)? = ClampPlan::PtrClamp { base };
                     ptr_clamps_inserted = ptr_clamps_inserted.saturating_add(1);
                 }
             }
@@ -1451,13 +1486,13 @@ pub fn harden_spectre<A: Allocator + Copy>(
         let b_u32 = u32::try_from(b).map_err(|_| TenantViolation::TooLarge)?;
         let start = u32::try_from(out.ops.len()).map_err(|_| TenantViolation::TooLarge)?;
         out.block_starts.push(start);
-        out.block_kinds.push(view.block_kinds[b]);
+        out.block_kinds.push(*view.block_kinds.get(b).ok_or(TenantViolation::TooLarge)?);
 
         for inst in view.block(Block(b_u32)) {
-            match plans[inst] {
+            match *plans.get(inst).ok_or(TenantViolation::TooLarge)? {
                 ClampPlan::None => {
                     let new_v = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut out, &mut fixups);
-                    val_map[inst] = new_v;
+                    *val_map.get_mut(inst).ok_or(TenantViolation::TooLarge)? = new_v;
                 }
                 ClampPlan::IndexClamp { base, idx, idx_ty, cond } => {
                     // Emit exact branchless index clamp:
@@ -1465,12 +1500,12 @@ pub fn harden_spectre<A: Allocator + Copy>(
                     //   v_clamped_idx = select unpredictable cond, idx, v_zero   (AArch64 csel + csdb)
                     //   v_clamped_ptr = ptr_add base, v_clamped_idx
                     //   load [v_clamped_ptr + off]
-                    let off_bits = view.extra[view.data[inst] as usize + 1];
+                    let off_bits = load_offset(&view, inst)?;
                     let v_zero = push_raw(&mut out, Op::Iconst, Flags::NONE, Ty(idx_ty), 0, 0, 0)?;
 
                     let sel_extra = u32::try_from(out.extra.len()).map_err(|_| TenantViolation::TooLarge)?;
-                    push_mapped_val(&mut out, cond, &val_map, &mut fixups);
-                    push_mapped_val(&mut out, idx, &val_map, &mut fixups);
+                    push_mapped_val(&mut out, cond, &val_map, &mut fixups)?;
+                    push_mapped_val(&mut out, idx, &val_map, &mut fixups)?;
                     out.extra.push(v_zero);
                     let v_clamped_idx = push_raw(
                         &mut out,
@@ -1483,7 +1518,7 @@ pub fn harden_spectre<A: Allocator + Copy>(
                     )?;
 
                     let pa_extra = u32::try_from(out.extra.len()).map_err(|_| TenantViolation::TooLarge)?;
-                    push_mapped_val(&mut out, base, &val_map, &mut fixups);
+                    push_mapped_val(&mut out, base, &val_map, &mut fixups)?;
                     out.extra.push(v_clamped_idx);
                     let v_clamped_ptr =
                         push_raw(&mut out, Op::PtrAdd, Flags::NONE, Ty::PTR, pa_extra, 0, 0)?;
@@ -1494,30 +1529,30 @@ pub fn harden_spectre<A: Allocator + Copy>(
                     let new_load = push_raw(
                         &mut out,
                         Op::Load,
-                        Flags(view.flags[inst]),
-                        Ty(view.tys[inst]),
+                        Flags(*view.flags.get(inst).ok_or(TenantViolation::TooLarge)?),
+                        Ty(*view.tys.get(inst).ok_or(TenantViolation::TooLarge)?),
                         load_extra,
-                        view.attrs[inst],
-                        view.locs[inst],
+                        *view.attrs.get(inst).ok_or(TenantViolation::TooLarge)?,
+                        *view.locs.get(inst).ok_or(TenantViolation::TooLarge)?,
                     )?;
-                    val_map[inst] = new_load;
+                    *val_map.get_mut(inst).ok_or(TenantViolation::TooLarge)? = new_load;
                 }
                 ClampPlan::PtrClamp { base } => {
                     let mut lo = view.operands(inst);
                     let ptr_old = lo.value().0;
-                    let off_bits = view.extra[view.data[inst] as usize + 1];
+                    let off_bits = load_offset(&view, inst)?;
 
                     let v_null = push_raw(&mut out, Op::Null, Flags::NONE, Ty::PTR, 0, 0, 0)?;
                     let icmp_extra = u32::try_from(out.extra.len()).map_err(|_| TenantViolation::TooLarge)?;
                     out.extra.push(IntCond::Ne as u32);
-                    push_mapped_val(&mut out, ptr_old, &val_map, &mut fixups);
+                    push_mapped_val(&mut out, ptr_old, &val_map, &mut fixups)?;
                     out.extra.push(v_null);
                     let v_ok = push_raw(&mut out, Op::Icmp, Flags::NONE, Ty::I1, icmp_extra, 0, 0)?;
 
                     let sel_extra = u32::try_from(out.extra.len()).map_err(|_| TenantViolation::TooLarge)?;
                     out.extra.push(v_ok);
-                    push_mapped_val(&mut out, ptr_old, &val_map, &mut fixups);
-                    push_mapped_val(&mut out, base, &val_map, &mut fixups);
+                    push_mapped_val(&mut out, ptr_old, &val_map, &mut fixups)?;
+                    push_mapped_val(&mut out, base, &val_map, &mut fixups)?;
                     let v_clamped =
                         push_raw(&mut out, Op::Select, Flags::UNPREDICTABLE, Ty::PTR, sel_extra, 0, 0)?;
 
@@ -1527,24 +1562,19 @@ pub fn harden_spectre<A: Allocator + Copy>(
                     let new_load = push_raw(
                         &mut out,
                         Op::Load,
-                        Flags(view.flags[inst]),
-                        Ty(view.tys[inst]),
+                        Flags(*view.flags.get(inst).ok_or(TenantViolation::TooLarge)?),
+                        Ty(*view.tys.get(inst).ok_or(TenantViolation::TooLarge)?),
                         load_extra,
-                        view.attrs[inst],
-                        view.locs[inst],
+                        *view.attrs.get(inst).ok_or(TenantViolation::TooLarge)?,
+                        *view.locs.get(inst).ok_or(TenantViolation::TooLarge)?,
                     )?;
-                    val_map[inst] = new_load;
+                    *val_map.get_mut(inst).ok_or(TenantViolation::TooLarge)? = new_load;
                 }
             }
         }
     }
 
-    for fx in fixups.iter() {
-        match *fx {
-            ValFixup::Data { inst, old_val } => out.data[inst] = val_map[old_val as usize],
-            ValFixup::Extra { pos, old_val } => out.extra[pos] = val_map[old_val as usize],
-        }
-    }
+    resolve_fixups(&mut out, &val_map, &fixups)?;
 
     verify::verify_in(out.view(), alloc).map_err(TenantViolation::InvalidLir)?;
     *func = out;
@@ -1568,8 +1598,8 @@ pub fn verify_slh_coverage<A: Allocator + Copy>(
     }
     verify::verify_in(view, alloc).map_err(TenantViolation::InvalidLir)?;
 
-    let cfg = CfgAnalysis::build(&view, alloc);
-    let loads = load_safety(&view, &cfg, alloc);
+    let cfg = tenant_cfg(&view, alloc)?;
+    let loads = load_safety(&view, &cfg, alloc)?;
     let mut guarded_dynamic_loads: u32 = 0;
     let mut static_or_bce_loads: u32 = 0;
 
@@ -1578,7 +1608,7 @@ pub fn verify_slh_coverage<A: Allocator + Copy>(
             if !matches!(view.op(inst), Op::Load | Op::MaskedLoad | Op::Gather) {
                 continue;
             }
-            match loads[inst].0 {
+            match loads.get(inst).ok_or(TenantViolation::TooLarge)?.0 {
                 LoadSafety::StaticOrBce => {
                     static_or_bce_loads = static_or_bce_loads.saturating_add(1);
                 }
@@ -1618,8 +1648,8 @@ pub fn mark_speculative_load_hardening<A: Allocator + Copy>(
     }
     verify::verify_in(view, alloc).map_err(TenantViolation::InvalidLir)?;
 
-    let cfg = CfgAnalysis::build(&view, alloc);
-    let loads = load_safety(&view, &cfg, alloc);
+    let cfg = tenant_cfg(&view, alloc)?;
+    let loads = load_safety(&view, &cfg, alloc)?;
     let mut to_harden = Vec::from_elem_in(NONE, view.len(), alloc);
     let mut dynamic_loads_hardened: u32 = 0;
     let mut already_hardened: u32 = 0;
@@ -1630,7 +1660,7 @@ pub fn mark_speculative_load_hardening<A: Allocator + Copy>(
             if view.op(inst) != Op::Load {
                 continue;
             }
-            match loads[inst].0 {
+            match loads.get(inst).ok_or(TenantViolation::TooLarge)?.0 {
                 LoadSafety::StaticOrBce => {
                     static_or_bce_loads = static_or_bce_loads.saturating_add(1);
                 }
@@ -1638,7 +1668,7 @@ pub fn mark_speculative_load_hardening<A: Allocator + Copy>(
                     already_hardened = already_hardened.saturating_add(1);
                 }
                 LoadSafety::UnprotectedDynamic { base, .. } => {
-                    to_harden[inst] = base;
+                    *to_harden.get_mut(inst).ok_or(TenantViolation::TooLarge)? = base;
                     dynamic_loads_hardened = dynamic_loads_hardened.saturating_add(1);
                 }
             }
@@ -1684,10 +1714,10 @@ pub fn mark_speculative_load_hardening<A: Allocator + Copy>(
         let b_u32 = u32::try_from(b).map_err(|_| TenantViolation::TooLarge)?;
         let start = u32::try_from(out.ops.len()).map_err(|_| TenantViolation::TooLarge)?;
         out.block_starts.push(start);
-        out.block_kinds.push(view.block_kinds[b]);
+        out.block_kinds.push(*view.block_kinds.get(b).ok_or(TenantViolation::TooLarge)?);
 
         for inst in view.block(Block(b_u32)) {
-            let base_old = to_harden[inst];
+            let base_old = *to_harden.get(inst).ok_or(TenantViolation::TooLarge)?;
             if base_old != NONE {
                 // Emit SLH speculative pointer clamp:
                 //   v_null = null
@@ -1696,20 +1726,20 @@ pub fn mark_speculative_load_hardening<A: Allocator + Copy>(
                 //   load [v_clamped + off]
                 let mut lo = view.operands(inst);
                 let ptr_old = lo.value().0;
-                let off_bits = view.extra[view.data[inst] as usize + 1];
+                let off_bits = load_offset(&view, inst)?;
 
                 let v_null = push_raw(&mut out, Op::Null, Flags::NONE, Ty::PTR, 0, 0, 0)?;
 
                 let icmp_extra = u32::try_from(out.extra.len()).map_err(|_| TenantViolation::TooLarge)?;
                 out.extra.push(IntCond::Ne as u32);
-                push_mapped_val(&mut out, ptr_old, &val_map, &mut fixups);
+                push_mapped_val(&mut out, ptr_old, &val_map, &mut fixups)?;
                 out.extra.push(v_null);
                 let v_ok = push_raw(&mut out, Op::Icmp, Flags::NONE, Ty::I1, icmp_extra, 0, 0)?;
 
                 let sel_extra = u32::try_from(out.extra.len()).map_err(|_| TenantViolation::TooLarge)?;
                 out.extra.push(v_ok);
-                push_mapped_val(&mut out, ptr_old, &val_map, &mut fixups);
-                push_mapped_val(&mut out, base_old, &val_map, &mut fixups);
+                push_mapped_val(&mut out, ptr_old, &val_map, &mut fixups)?;
+                push_mapped_val(&mut out, base_old, &val_map, &mut fixups)?;
                 let v_clamped =
                     push_raw(&mut out, Op::Select, Flags::UNPREDICTABLE, Ty::PTR, sel_extra, 0, 0)?;
 
@@ -1719,30 +1749,46 @@ pub fn mark_speculative_load_hardening<A: Allocator + Copy>(
                 let new_load = push_raw(
                     &mut out,
                     Op::Load,
-                    Flags(view.flags[inst]),
-                    Ty(view.tys[inst]),
+                    Flags(*view.flags.get(inst).ok_or(TenantViolation::TooLarge)?),
+                    Ty(*view.tys.get(inst).ok_or(TenantViolation::TooLarge)?),
                     load_extra,
-                    view.attrs[inst],
-                    view.locs[inst],
+                    *view.attrs.get(inst).ok_or(TenantViolation::TooLarge)?,
+                    *view.locs.get(inst).ok_or(TenantViolation::TooLarge)?,
                 )?;
-                val_map[inst] = new_load;
+                *val_map.get_mut(inst).ok_or(TenantViolation::TooLarge)? = new_load;
             } else {
                 let new_v = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut out, &mut fixups);
-                val_map[inst] = new_v;
+                *val_map.get_mut(inst).ok_or(TenantViolation::TooLarge)? = new_v;
             }
         }
     }
 
-    for fx in fixups.iter() {
-        match *fx {
-            ValFixup::Data { inst, old_val } => out.data[inst] = val_map[old_val as usize],
-            ValFixup::Extra { pos, old_val } => out.extra[pos] = val_map[old_val as usize],
-        }
-    }
+    resolve_fixups(&mut out, &val_map, &fixups)?;
 
     verify::verify_in(out.view(), alloc).map_err(TenantViolation::InvalidLir)?;
     *func = out;
     Ok(SlhMarkReport { dynamic_loads_hardened, already_hardened, static_or_bce_loads })
+}
+
+fn resolve_fixups<A: Allocator>(
+    out: &mut Func<A>,
+    val_map: &[u32],
+    fixups: &[ValFixup],
+) -> Result<(), TenantViolation> {
+    for fx in fixups {
+        let (slot, old_val) = match *fx {
+            ValFixup::Data { inst, old_val } => (out.data.get_mut(inst), old_val),
+            ValFixup::Extra { pos, old_val } => (out.extra.get_mut(pos), old_val),
+        };
+        *slot.ok_or(TenantViolation::TooLarge)? =
+            *val_map.get(old_val as usize).ok_or(TenantViolation::TooLarge)?;
+    }
+    Ok(())
+}
+
+fn load_offset(view: &View<'_>, inst: usize) -> Result<u32, TenantViolation> {
+    let start = *view.data.get(inst).ok_or(TenantViolation::TooLarge)? as usize;
+    view.extra.get(start..).and_then(|words| words.get(1)).copied().ok_or(TenantViolation::TooLarge)
 }
 
 fn push_mapped_val<A: Allocator>(
@@ -1750,8 +1796,8 @@ fn push_mapped_val<A: Allocator>(
     old_val: u32,
     val_map: &[u32],
     fixups: &mut Vec<ValFixup, A>,
-) {
-    let mapped = val_map[old_val as usize];
+) -> Result<(), TenantViolation> {
+    let mapped = *val_map.get(old_val as usize).ok_or(TenantViolation::TooLarge)?;
     let pos = out.extra.len();
     if mapped == NONE {
         fixups.push(ValFixup::Extra { pos, old_val });
@@ -1759,6 +1805,7 @@ fn push_mapped_val<A: Allocator>(
     } else {
         out.extra.push(mapped);
     }
+    Ok(())
 }
 
 fn push_raw<A: Allocator>(
@@ -1781,31 +1828,13 @@ fn push_raw<A: Allocator>(
 }
 
 #[inline]
-fn read_u16(bytes: &[u8], off: usize) -> u16 {
-    let mut b = [0u8; 2];
-    b.copy_from_slice(&bytes[off..off + 2]);
-    u16::from_le_bytes(b)
-}
-
-#[inline]
-fn read_u32(bytes: &[u8], off: usize) -> u32 {
-    let mut b = [0u8; 4];
-    b.copy_from_slice(&bytes[off..off + 4]);
-    u32::from_le_bytes(b)
-}
-
-#[inline]
-fn read_u64(bytes: &[u8], off: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&bytes[off..off + 8]);
-    u64::from_le_bytes(b)
-}
-
-#[inline]
-fn read_id(bytes: &[u8], off: usize) -> ContentId {
-    let mut b = [0u8; 32];
-    b.copy_from_slice(&bytes[off..off + 32]);
-    ContentId(b)
+fn read_field<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N], CertDecodeError> {
+    let wrong_length = || CertDecodeError::WrongLength {
+        actual: bytes.len(),
+        expected: CERT_WIRE_BYTES,
+    };
+    let field = bytes.get(off..).and_then(|tail| tail.get(..N)).ok_or_else(wrong_length)?;
+    field.try_into().map_err(|_| wrong_length())
 }
 
 #[cfg(test)]

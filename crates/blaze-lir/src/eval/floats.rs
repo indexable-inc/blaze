@@ -56,7 +56,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
     pub(super) fn float(&self, inst: usize, op: Op) -> Result<Option<Val>, EvalError> {
         let refuse = |what| EvalError::Unsupported { inst, op, what };
         let mut o = self.view.operands(inst);
-        let ty = self.view.ty(Value(inst as u32));
+        let ty = self.result_ty(inst)?;
         let ptr_bits = self.view.head.ptr_bits;
         if !ty.is_scalar() {
             return Err(refuse("a vector float operation"));

@@ -157,7 +157,7 @@ impl<'a, B: Bodies + ?Sized> WithImported<'a, B> {
             .imported
             .binary_search_by_key(&reference, |imp| imp.caller_ref)
             .ok()?;
-        Some(&self.imported[idx])
+        self.imported.get(idx)
     }
 }
 
@@ -363,7 +363,9 @@ impl InlinePolicy {
             Inline::Never => empty_return(body).is_some(),
             Inline::Always => true,
             Inline::None | Inline::Hint => {
-                body.len() <= self.max_callee_insts.saturating_mul(self.hot_multiplier.max(1)) as usize
+                u32::try_from(body.len()).is_ok_and(|len| {
+                    len <= self.max_callee_insts.saturating_mul(self.hot_multiplier.max(1))
+                })
             }
         }
     }
@@ -474,38 +476,42 @@ fn summary_of<A: Allocator + Copy>(
     summary_of_with_base(id, view, None, summaries, alloc)
 }
 
-/// Hands `f` every reference instruction `at` names.
-fn each_ref(view: View<'_>, at: usize, f: &mut impl FnMut(RefId)) -> Result<(), InlineError> {
-    match view.op(at).info().layout {
-        Layout::Data(Field::Ref) => f(RefId(view.data[at])),
+/// Walk both inline and extra operands with the same column checks.
+fn each_operand_word(view: View<'_>, at: usize, mut visit: impl FnMut(Word)) -> Result<(), InlineError> {
+    let invalid = || InlineError::Refused { inst: at, what: "invalid operand columns" };
+    let data = *view.data.get(at).ok_or_else(invalid)?;
+    match view.checked_op(at).ok_or_else(invalid)?.info().layout {
+        Layout::None => {}
+        Layout::Data(field) => {
+            if field == Field::Block {
+                visit(Word::Block(data));
+            } else if field == Field::Value {
+                visit(Word::Value(data));
+            } else {
+                visit(Word::Of(field, data));
+            }
+        }
         Layout::Extra(fields) => {
-            let words = &view.extra[view.data[at] as usize..];
-            walk(words, fields, Ty(view.tys[at]), view.tys, &mut |word| -> Result<(), Infallible> {
-                if let Word::Of(Field::Ref, reference) = word {
-                    f(RefId(reference));
-                }
+            let start = usize::try_from(data).map_err(|_| invalid())?;
+            let words = view.extra.get(start..).ok_or_else(invalid)?;
+            let ty = Ty(*view.tys.get(at).ok_or_else(invalid)?);
+            walk(words, fields, ty, view.tys, &mut |word| -> Result<(), Infallible> {
+                visit(word);
                 Ok(())
             })
             .map_err(|_| InlineError::Refused { inst: at, what: "operands that run past their words" })?;
         }
-        Layout::None | Layout::Data(_) => {}
     }
     Ok(())
 }
 
 /// Hands `f` every block the terminator `at` leads to.
 fn each_successor(view: View<'_>, at: usize, f: &mut impl FnMut(u32)) -> Result<(), InlineError> {
-    if let Layout::Extra(fields) = view.op(at).info().layout {
-        let words = &view.extra[view.data[at] as usize..];
-        walk(words, fields, Ty(view.tys[at]), view.tys, &mut |word| -> Result<(), Infallible> {
-            if let Word::Block(block) = word {
-                f(block);
-            }
-            Ok(())
-        })
-        .map_err(|_| InlineError::Refused { inst: at, what: "operands that run past their words" })?;
-    }
-    Ok(())
+    each_operand_word(view, at, |word| {
+        if let Word::Block(block) = word {
+            f(block);
+        }
+    })
 }
 
 /// Whether every reference node `n` keeps in the output is carried (used when
@@ -521,7 +527,11 @@ fn closed_with<A: Allocator + Copy>(
     }
     for at in 0..view.len() {
         let mut open = false;
-        each_ref(view, at, &mut |reference| open |= !carried(view, reference))?;
+        each_operand_word(view, at, |word| {
+            if let Word::Of(Field::Ref, reference) = word {
+                open |= !carried(view, RefId(reference));
+            }
+        })?;
         if open && !(matches!(view.op(at), Op::Call | Op::Invoke) && children.contains_key(&(n, at))) {
             return Ok(false);
         }
@@ -541,7 +551,7 @@ fn cleanup_blocks<A: Allocator + Copy>(
     let blocks = view.blocks();
     let mut any = false;
     for b in 0..blocks {
-        let Ok(b_u32) = u32::try_from(b) else { break };
+        let b_u32 = row(b, "cleanup blocks")?;
         if matches!(view.block_kind(Block(b_u32)), BlockKind::Cleanup | BlockKind::Terminate) {
             any = true;
             break;
@@ -553,7 +563,7 @@ fn cleanup_blocks<A: Allocator + Copy>(
     let mut is_cleanup = own_filled(blocks, false, alloc);
     let mut todo: OwnVec<u32, A> = OwnVec::new_in(*alloc);
     for b in 0..blocks {
-        let Ok(b_u32) = u32::try_from(b) else { break };
+        let b_u32 = row(b, "cleanup blocks")?;
         if matches!(view.block_kind(Block(b_u32)), BlockKind::Cleanup | BlockKind::Terminate) {
             if let Some(slot) = is_cleanup.get_mut(b) {
                 *slot = true;
@@ -564,6 +574,7 @@ fn cleanup_blocks<A: Allocator + Copy>(
     while let Some(cb) = todo.pop() {
         let term = view.terminator(Block(cb));
         let op = view.op(term);
+        let mut invalid_target = false;
         let mut visit = |to: u32| {
             if let Some(slot) = usize::try_from(to).ok().and_then(|idx| is_cleanup.get_mut(idx)) {
                 if *slot {
@@ -571,17 +582,22 @@ fn cleanup_blocks<A: Allocator + Copy>(
                 }
                 *slot = true;
                 todo.push(to);
+            } else {
+                invalid_target = true;
             }
         };
         if matches!(op, Op::Invoke | Op::InvokeIndirect) {
-            if let Some(&normal) = view.data.get(term)
+            let &normal = view.data.get(term)
                 .and_then(|&d| usize::try_from(d).ok())
-                .and_then(|start| view.extra.get(start.saturating_add(2)))
-            {
-                visit(normal);
-            }
+                .and_then(|start| start.checked_add(2))
+                .and_then(|idx| view.extra.get(idx))
+                .ok_or(InlineError::Refused { inst: term, what: "missing normal invoke target" })?;
+            visit(normal);
         } else {
             each_successor(view, term, &mut visit)?;
+        }
+        if invalid_target {
+            return Err(InlineError::Refused { inst: term, what: "invalid cleanup successor" });
         }
     }
     Ok(is_cleanup)
@@ -591,7 +607,8 @@ fn cleanup_blocks<A: Allocator + Copy>(
 /// Check the source pads even if a planned splice could eliminate their invokes.
 fn has_inner_eh(view: View<'_>) -> bool {
     (0..view.blocks()).any(|b| {
-        let block = Block(b as u32);
+        let Ok(index) = u32::try_from(b) else { return true };
+        let block = Block(index);
         view.block_kind(block).is_landing()
             || matches!(view.op(view.terminator(block)), Op::Invoke | Op::InvokeIndirect | Op::Resume)
     })
@@ -689,7 +706,19 @@ fn unprojected_uses<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> OwnVec<bo
     let mut used = own_filled(view.len(), false, alloc);
     for at in 0..view.len() {
         if view.op(at) != Op::Project {
-            view.each_value(at, |v| used[v as usize] = true);
+            let mut missing = false;
+            let valid = view.try_each_value(at, |v| {
+                if let Some(slot) = usize::try_from(v).ok().and_then(|i| used.get_mut(i)) {
+                    *slot = true;
+                } else {
+                    missing = true;
+                }
+            });
+            if missing || valid.is_none() {
+                // An incomplete use walk cannot prove a call is only projected.
+                used.fill(true);
+                break;
+            }
         }
     }
     used
@@ -701,7 +730,7 @@ fn features_fit(required: &[u8], available: &[u8]) -> bool {
     if required == available {
         return true;
     }
-    let positive = |token: &[u8]| token.len() > 1 && token[0] == b'+';
+    let positive = |token: &[u8]| token.len() > 1 && token.first() == Some(&b'+');
     let have = available.split(|&b| b == b',');
     have.clone().all(positive) && (required.is_empty()
         || required.split(|&b| b == b',').all(|req| positive(req) && have.clone().any(|f| f == req)))
@@ -914,7 +943,7 @@ fn candidate_trivial<'v, A: Allocator + Copy>(
         return Ok(None);
     }
     if !check_legal(nodes, n, at, cs, id, callee, || {
-        !unprojected.get_or_insert_with(|| unprojected_uses(view, alloc))[at]
+        unprojected.get_or_insert_with(|| unprojected_uses(view, alloc)).get(at) == Some(&false)
     })? {
         return Ok(None);
     }
@@ -951,7 +980,8 @@ fn plan_trivial<'v, A: Allocator + Copy>(
     let mut used = 0u64;
     while let Some(top) = stack.last_mut() {
         let (n, at) = (top.0, top.1);
-        let caller = nodes.get(n as usize).ok_or(InlineError::Refused {
+        let node_idx = usize::try_from(n).map_err(|_| too_large("inlined bodies"))?;
+        let caller = nodes.get(node_idx).ok_or(InlineError::Refused {
             inst: at,
             what: "caller missing from the trivial inline plan",
         })?;
@@ -961,11 +991,13 @@ fn plan_trivial<'v, A: Allocator + Copy>(
             stack.pop();
             if let Some(summary) = callee_summary {
                 if !closed_with(body, summary, n, &children)? {
-                    for node in &nodes[n as usize..] {
-                        used -= trivial_growth(node.view);
+                    for node in nodes.iter().skip(node_idx) {
+                        used = used.checked_sub(trivial_growth(node.view)).ok_or(InlineError::Refused {
+                            inst: at, what: "inconsistent trivial inline growth",
+                        })?;
                         children.remove(&(node.parent, node.site));
                     }
-                    nodes.truncate(n as usize);
+                    nodes.truncate(node_idx);
                 }
             }
             continue;
@@ -982,7 +1014,8 @@ fn plan_trivial<'v, A: Allocator + Copy>(
                 caller.in_cleanup
             } else {
                 block_of_inst(body, at)
-                    .and_then(|block| top.3.get(block as usize))
+                    .and_then(|block| usize::try_from(block).ok())
+                    .and_then(|block| top.3.get(block))
                     .copied()
                     .ok_or(InlineError::Refused { inst: at, what: "call outside the cleanup block map" })?
             };
@@ -990,8 +1023,8 @@ fn plan_trivial<'v, A: Allocator + Copy>(
                 continue;
             }
             let child = row(nodes.len(), "inlined bodies")?;
-            used += trivial_growth(callee);
-            let depth = caller.depth + 1;
+            used = used.checked_add(trivial_growth(callee)).ok_or_else(|| too_large("inline growth"))?;
+            let depth = caller.depth.checked_add(1).ok_or_else(|| too_large("inline depth"))?;
             nodes.push(Node {
                 id,
                 view: callee,
@@ -1030,76 +1063,80 @@ fn block_loops<A: Allocator + Copy>(
     if blocks <= 1 {
         return Ok(loops);
     }
+    let invalid = || InlineError::Refused { inst: 0, what: "invalid inline loop graph" };
+    let offsets = blocks.checked_add(1).ok_or_else(invalid)?;
     let mut edges: OwnVec<(u32, u32), A> = OwnVec::new_in(*alloc);
-    let mut succ_starts = own_filled(blocks + 1, 0usize, alloc);
+    let mut succ_starts = OwnVec::with_capacity_in(offsets, *alloc);
     let mut any_back = false;
-    for b in 0..blocks {
-        loops[b].run = b as u32;
-        succ_starts[b] = edges.len();
-        let term = view.terminator(Block(b as u32));
+    for (b, info) in loops.iter_mut().enumerate() {
+        let source = row(b, "inline loop blocks")?;
+        info.run = source;
+        succ_starts.push(edges.len());
+        let term = view.terminator(Block(source));
+        let mut valid = true;
         each_successor(view, term, &mut |to| {
-            if (to as usize) <= b {
-                any_back = true;
-            }
-            edges.push((b as u32, to));
+            valid &= (to as usize) < blocks;
+            any_back |= to <= source;
+            edges.push((source, to));
         })?;
+        if !valid {
+            return Err(InlineError::Refused { inst: term, what: "invalid inline loop successor" });
+        }
     }
-    succ_starts[blocks] = edges.len();
+    succ_starts.push(edges.len());
     if !any_back && inherited == 0 {
         return Ok(loops);
     }
 
     // Build reverse adjacency (predecessors) in CSR.
-    let mut pred_counts = own_filled(blocks + 1, 0usize, alloc);
+    let mut pred_starts = own_filled(offsets, 0usize, alloc);
     for &(_, to) in edges.iter() {
-        if (to as usize) < blocks {
-            pred_counts[to as usize + 1] += 1;
-        }
+        *pred_starts.get_mut(to as usize + 1).ok_or_else(invalid)? += 1;
     }
-    for b in 0..blocks {
-        pred_counts[b + 1] += pred_counts[b];
+    let mut total = 0usize;
+    for count in pred_starts.iter_mut() {
+        total = total.checked_add(*count).ok_or_else(invalid)?;
+        *count = total;
     }
-    let pred_starts = pred_counts;
     let mut pred_fill = own_filled(blocks, 0usize, alloc);
-    let mut preds = own_filled(pred_starts[blocks], 0u32, alloc);
+    let mut preds = own_filled(edges.len(), 0u32, alloc);
     for &(from, to) in edges.iter() {
         let t = to as usize;
-        if t < blocks {
-            preds[pred_starts[t] + pred_fill[t]] = from;
-            pred_fill[t] += 1;
-        }
+        let fill = pred_fill.get_mut(t).ok_or_else(invalid)?;
+        let pos = pred_starts.get(t).ok_or_else(invalid)?.checked_add(*fill).ok_or_else(invalid)?;
+        *preds.get_mut(pos).ok_or_else(invalid)? = from;
+        *fill += 1;
     }
 
     // Iterative DFS from block 0 to find back-edges `(u -> h)` where `h` is on stack.
     let mut state = own_filled(blocks, 0u8, alloc); // 0=unvisited, 1=on-stack, 2=done
     let mut dfs: OwnVec<(u32, usize), A> = OwnVec::with_capacity_in(blocks, *alloc);
     let mut back_edges: OwnVec<(u32, u32), A> = OwnVec::new_in(*alloc);
-    state[0] = 1;
-    dfs.push((0, succ_starts[0]));
+    *state.first_mut().ok_or_else(invalid)? = 1;
+    dfs.push((0, 0));
     while let Some(top) = dfs.last_mut() {
         let b = top.0 as usize;
-        if top.1 < succ_starts[b + 1] {
-            let to = edges[top.1].1;
+        if top.1 < *succ_starts.get(b + 1).ok_or_else(invalid)? {
+            let to = edges.get(top.1).ok_or_else(invalid)?.1;
             top.1 += 1;
             let t = to as usize;
-            if t >= blocks {
-                continue;
-            }
-            match state[t] {
+            let target = state.get_mut(t).ok_or_else(invalid)?;
+            match *target {
                 0 => {
                     // A jump target post-dominates its source, and the source is the
                     // only way into its target. Neither branches nor joins qualify.
-                    if pred_fill[t] == 1 && view.op(view.terminator(Block(top.0))) == Op::Jump {
-                        loops[t].run = loops[b].run;
+                    if pred_fill.get(t) == Some(&1) && view.op(view.terminator(Block(top.0))) == Op::Jump {
+                        let run = loops.get(b).ok_or_else(invalid)?.run;
+                        loops.get_mut(t).ok_or_else(invalid)?.run = run;
                     }
-                    state[t] = 1;
-                    dfs.push((to, succ_starts[t]));
+                    *target = 1;
+                    dfs.push((to, *succ_starts.get(t).ok_or_else(invalid)?));
                 }
                 1 => back_edges.push((top.0, to)),
                 _ => {}
             }
         } else {
-            state[b] = 2;
+            *state.get_mut(b).ok_or_else(invalid)? = 2;
             dfs.pop();
         }
     }
@@ -1110,30 +1147,32 @@ fn block_loops<A: Allocator + Copy>(
     // Group back-edges by header `h` (sorted deterministically) and mark each natural loop once.
     back_edges.sort_unstable_by_key(|&(u, h)| (h, u));
     let mut seen_stamp = own_filled(blocks, 0u32, alloc);
-    let mut stamp = 0u32;
+    let mut mark = |block: u32, stamp: u32| -> Result<bool, InlineError> {
+        let seen = seen_stamp.get_mut(block as usize).ok_or_else(invalid)?;
+        if *seen == stamp {
+            return Ok(false);
+        }
+        *seen = stamp;
+        let info = loops.get_mut(block as usize).ok_or_else(invalid)?;
+        info.depth = info.depth.saturating_add(1);
+        Ok(true)
+    };
     let mut work: OwnVec<u32, A> = OwnVec::with_capacity_in(blocks, *alloc);
-    let mut i = 0;
-    while i < back_edges.len() {
-        let header = back_edges[i].1;
-        stamp += 1;
-        seen_stamp[header as usize] = stamp;
-        loops[header as usize].depth = loops[header as usize].depth.saturating_add(1);
-        while i < back_edges.len() && back_edges[i].1 == header {
-            let tail = back_edges[i].0;
-            if seen_stamp[tail as usize] != stamp {
-                seen_stamp[tail as usize] = stamp;
-                loops[tail as usize].depth = loops[tail as usize].depth.saturating_add(1);
+    let mut pending = back_edges.iter().copied().peekable();
+    while let Some(&(_, header)) = pending.peek() {
+        let stamp = header.checked_add(1).ok_or_else(invalid)?;
+        mark(header, stamp)?;
+        while let Some((tail, _)) = pending.next_if(|&(_, h)| h == header) {
+            if mark(tail, stamp)? {
                 work.push(tail);
             }
-            i += 1;
         }
         while let Some(x) = work.pop() {
             let xs = x as usize;
-            for &p in &preds[pred_starts[xs]..pred_starts[xs + 1]] {
-                let ps = p as usize;
-                if seen_stamp[ps] != stamp {
-                    seen_stamp[ps] = stamp;
-                    loops[ps].depth = loops[ps].depth.saturating_add(1);
+            let start = *pred_starts.get(xs).ok_or_else(invalid)?;
+            let end = *pred_starts.get(xs + 1).ok_or_else(invalid)?;
+            for &p in preds.get(start..end).ok_or_else(invalid)? {
+                if mark(p, stamp)? {
                     work.push(p);
                 }
             }
@@ -1157,7 +1196,7 @@ impl<T: Ord, A: Allocator + Copy> MaxHeap<T, A> {
         self.data.push(item);
         while idx > 0 {
             let parent = (idx - 1) / 2;
-            if self.data[idx] > self.data[parent] {
+            if self.data.get(idx).zip(self.data.get(parent)).is_some_and(|(a, b)| a > b) {
                 self.data.swap(idx, parent);
                 idx = parent;
             } else {
@@ -1174,15 +1213,15 @@ impl<T: Ord, A: Allocator + Copy> MaxHeap<T, A> {
         self.data.swap(0, last);
         let top = self.data.pop();
         let len = self.data.len();
-        let mut idx = 0;
-        loop {
+        let mut idx = 0usize;
+        while idx < len / 2 {
             let left = 2 * idx + 1;
             let right = left + 1;
             let mut largest = idx;
-            if left < len && self.data[left] > self.data[largest] {
+            if self.data.get(left)? > self.data.get(largest)? {
                 largest = left;
             }
-            if right < len && self.data[right] > self.data[largest] {
+            if right < len && self.data.get(right)? > self.data.get(largest)? {
                 largest = right;
             }
             if largest == idx {
@@ -1279,13 +1318,12 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
     let mut unprojected = None;
     let blocks = view.blocks();
     for b in 0..blocks {
-        let Ok(b_u32) = u32::try_from(b) else {
-            break;
-        };
-        let block = Block(b_u32);
+        let block = Block(row(b, "inline loop blocks")?);
         let block_kind = view.block_kind(block);
         let in_cleanup = (!caller.is_invoke && caller.in_cleanup) || cleanup.get(b).copied().unwrap_or(false);
-        let BlockLoop { depth: loop_depth, run } = loops[b];
+        let BlockLoop { depth: loop_depth, run } = *loops.get(b).ok_or_else(|| InlineError::Refused {
+            inst: view.terminator(block), what: "missing inline loop metadata",
+        })?;
         for at in view.block(block) {
             let Some(cs) = call_site(view, at) else {
                 continue;
@@ -1329,7 +1367,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 }
             }
             if !check_legal(nodes, n, at, cs, id, callee, || {
-                !unprojected.get_or_insert_with(|| unprojected_uses(view, alloc))[at]
+                unprojected.get_or_insert_with(|| unprojected_uses(view, alloc)).get(at) == Some(&false)
             })? {
                 continue;
             }
@@ -1382,9 +1420,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
 
             let base_cost = u64::from(summary.insts)
                 + if summary.has_loops && !always { 16 } else { 0 };
-            let Ok(at_u32) = u32::try_from(at) else {
-                continue;
-            };
+            let at_u32 = row(at, "inline call sites")?;
             let own_weight = weights.weight(caller.id, at_u32);
             let site_weight = if n == 0 {
                 own_weight
@@ -1497,7 +1533,8 @@ fn plan_guided<'v, A: Allocator + Copy>(
     let mut heap = MaxHeap::new_in(alloc);
     enqueue_sites(&raw_nodes, 0, 0, bodies, weights, policy, base, summaries, &mut heap, alloc)?;
 
-    let mut remaining = policy.max_growth as usize;
+    let invalid = || InlineError::Refused { inst: 0, what: "invalid inline planning index" };
+    let mut remaining = usize::try_from(policy.max_growth).map_err(|_| invalid())?;
     let mut repeats: Map<BodyId, ExpensiveCopies, FixedState, A> = new_map(alloc);
     let mut insts = view.len();
     let mut blocks = view.blocks();
@@ -1525,9 +1562,12 @@ fn plan_guided<'v, A: Allocator + Copy>(
             // A literal replaces the call in place, and void removes it entirely.
             0
         } else {
-            body.len() - sig.params.len() + sig.rets.len() + 3 * (invoke + copies)
+            body.len().checked_sub(sig.params.len())
+                .and_then(|n| n.checked_add(sig.rets.len()))
+                .and_then(|n| n.checked_add(3 * (invoke + copies)))
+                .ok_or_else(invalid)?
         };
-        if insts + added > MAX_CALLER_INSTS {
+        if added > MAX_CALLER_INSTS.saturating_sub(insts) {
             continue;
         }
         // Only a surviving unwind target can turn a plain call into an
@@ -1536,7 +1576,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
         let mut parent = cand.parent;
         if !cand.in_cleanup {
             while !inherited && parent != 0 {
-                let ancestor = &raw_nodes[parent as usize];
+                let ancestor = raw_nodes.get(parent as usize).ok_or_else(invalid)?;
                 inherited = ancestor.is_invoke;
                 if ancestor.in_cleanup {
                     break;
@@ -1545,12 +1585,18 @@ fn plan_guided<'v, A: Allocator + Copy>(
             }
         }
         let splits = if inherited {
-            body.ops.iter().filter(|&&op| op == Op::Call as u8 || op == Op::CallIndirect as u8).count()
+            body.ops.iter().filter(|&&op| op == Op::Call.to_byte() || op == Op::CallIndirect.to_byte()).count()
         } else {
             0
         };
-        let added_blocks = if cand.eliminate { 0 } else { body.blocks() + 1 + invoke + splits };
-        if blocks + added_blocks > MAX_CALLER_BLOCKS {
+        let added_blocks = if cand.eliminate {
+            0
+        } else {
+            body.blocks().checked_add(1 + invoke)
+                .and_then(|n| n.checked_add(splits))
+                .ok_or_else(invalid)?
+        };
+        if added_blocks > MAX_CALLER_BLOCKS.saturating_sub(blocks) {
             continue;
         }
         if !cand.always && !tiny_body(body) {
@@ -1559,11 +1605,12 @@ fn plan_guided<'v, A: Allocator + Copy>(
             let limit = if cand.site_weight >= policy.hot_weight_threshold { HOT_COPY_LIMIT } else { 2 };
             // Parent distinguishes identical block numbers in different splices.
             let run = (cand.parent, cand.run);
-            if taken.count >= limit && (cand.loop_depth == 0 || !taken.runs[..taken.count].contains(&run)) {
+            let runs = taken.runs.get(..taken.count).ok_or_else(invalid)?;
+            if taken.count >= limit && (cand.loop_depth == 0 || !runs.contains(&run)) {
                 continue;
             }
             if taken.count < HOT_COPY_LIMIT {
-                taken.runs[taken.count] = run;
+                *taken.runs.get_mut(taken.count).ok_or_else(invalid)? = run;
                 taken.count += 1;
             }
         }
@@ -1620,15 +1667,11 @@ fn plan_guided<'v, A: Allocator + Copy>(
     if (!policy.allow_external_refs || needs_eh_prune) && raw_nodes.len() > 1 {
         let mut node_eh = own_filled(raw_nodes.len(), ResidualEh::default(), alloc);
         for i in (1..raw_nodes.len()).rev() {
-            if !alive.get(i).copied().unwrap_or(false) {
+            if !*alive.get(i).ok_or_else(invalid)? {
                 continue;
             }
-            let Some(&node) = raw_nodes.get(i) else {
-                continue;
-            };
-            let Ok(i_u32) = u32::try_from(i) else {
-                continue;
-            };
+            let node = *raw_nodes.get(i).ok_or_else(invalid)?;
+            let i_u32 = row(i, "inlined bodies")?;
             let mut keep = true;
             if !policy.allow_external_refs {
                 if let Some(Some(summary)) = raw_summaries.get(i).copied() {
@@ -1642,9 +1685,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
             if needs_eh_prune {
                 let cleanup = cleanup_blocks(node.view, alloc)?;
                 let eh = residual_eh_with(node.view, i_u32, &raw_children, &node_eh, &cleanup);
-                if let Some(slot) = node_eh.get_mut(i) {
-                    *slot = eh;
-                }
+                *node_eh.get_mut(i).ok_or_else(invalid)? = eh;
                 if matches!(node.invoke_unwind_kind, Some(BlockKind::Catch | BlockKind::Terminate))
                     && eh.has_inner_eh
                 {
@@ -1655,25 +1696,17 @@ fn plan_guided<'v, A: Allocator + Copy>(
                 }
             }
             if !keep {
-                if let Some(slot) = alive.get_mut(i) {
-                    *slot = false;
-                }
-                if let Some(slot) = node_eh.get_mut(i) {
-                    *slot = ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true };
-                }
+                *alive.get_mut(i).ok_or_else(invalid)? = false;
+                *node_eh.get_mut(i).ok_or_else(invalid)? =
+                    ResidualEh { may_unwind: true, has_inner_eh: true, has_resume: true };
                 raw_children.remove(&(node.parent, node.site));
             }
         }
         // Propagate dead parents downward.
         for i in 1..raw_nodes.len() {
-            let parent_alive = raw_nodes
-                .get(i)
-                .and_then(|node| usize::try_from(node.parent).ok())
-                .and_then(|p| alive.get(p).copied())
-                .unwrap_or(false);
-            if let Some(slot) = alive.get_mut(i) {
-                *slot &= parent_alive;
-            }
+            let parent = raw_nodes.get(i).ok_or_else(invalid)?.parent as usize;
+            let parent_alive = *alive.get(parent).ok_or_else(invalid)?;
+            *alive.get_mut(i).ok_or_else(invalid)? &= parent_alive;
         }
     }
 
@@ -1684,9 +1717,10 @@ fn plan_guided<'v, A: Allocator + Copy>(
         adj.push(OwnVec::new_in(*alloc));
     }
     for i in 1..raw_nodes.len() {
-        if alive[i] {
-            let node = raw_nodes[i];
-            adj[node.parent as usize].push((node.site, i as u32));
+        if *alive.get(i).ok_or_else(invalid)? {
+            let node = raw_nodes.get(i).ok_or_else(invalid)?;
+            adj.get_mut(node.parent as usize).ok_or_else(invalid)?
+                .push((node.site, row(i, "inlined bodies")?));
         }
     }
     for list in adj.iter_mut() {
@@ -1700,14 +1734,14 @@ fn plan_guided<'v, A: Allocator + Copy>(
     stack.push((0, NONE));
     while let Some((raw_idx, new_parent)) = stack.pop() {
         let new_idx = row(ordered.len(), "inlined bodies")?;
-        let mut node = raw_nodes[raw_idx as usize];
+        let mut node = *raw_nodes.get(raw_idx as usize).ok_or_else(invalid)?;
         node.parent = new_parent;
         ordered.push(node);
         if new_parent != NONE {
             children.insert((new_parent, node.site), new_idx);
         }
         // Push children in reverse site order so pop yields ascending site order (DFS preorder).
-        for &(_, child_raw) in adj[raw_idx as usize].iter().rev() {
+        for &(_, child_raw) in adj.get(raw_idx as usize).ok_or_else(invalid)?.iter().rev() {
             stack.push((child_raw, new_idx));
         }
     }
@@ -1857,73 +1891,88 @@ struct Emit<'p, 'v, 'b, A: Allocator + Copy> {
     alloc: A,
 }
 
-fn remap_range(range: u32, off: u32) -> u32 {
+/// Keep the last appended index strictly below the reserved NONE sentinel.
+fn append_offset(current: usize, count: usize, table: &'static str) -> Result<u32, InlineError> {
+    let start = row(current, table)?;
+    start.checked_add(row(count, table)?).ok_or(too_large(table))?;
+    Ok(start)
+}
+
+fn remap_range(range: u32, off: u32) -> Result<u32, InlineError> {
     match range {
-        0 => 0,
-        r => r + off,
+        0 => Ok(0),
+        r => r.checked_add(off).ok_or(too_large("ranges")),
     }
 }
 
+fn missing(inst: usize, what: &'static str) -> InlineError {
+    InlineError::Refused { inst, what }
+}
+
+fn segment<T>(column: &[T], first: u32, len: usize) -> Option<&[T]> {
+    column.get(first as usize..)?.get(..len)
+}
+
 impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
-    fn seed_interners(&mut self) {
+    fn seed_interners(&mut self) -> Result<(), InlineError> {
         let out = &self.out;
         for (i, rec) in out.compounds.iter().enumerate() {
-            let members = &out.compound_tys[rec.first as usize..][..rec.len as usize];
-            self.compound_rows.entry(hash_val(members)).or_insert(i as u32);
+            let members = segment(&out.compound_tys, rec.first, rec.len as usize).ok_or(missing(0, "invalid compound_tys range"))?;
+            self.compound_rows.entry(hash_val(members)).or_insert(row(i, "compounds")?);
         }
         for (i, &rec) in out.param_facts.iter().enumerate() {
-            self.fact_rows.entry(rec).or_insert(i as u32);
+            self.fact_rows.entry(rec).or_insert(row(i, "param_facts")?);
         }
         for (i, rec) in out.sigs.iter().enumerate() {
-            let len = rec.params as usize + rec.rets as usize;
-            let params = &out.sig_params[rec.first as usize..][..len];
+            let len = usize::from(rec.params) + usize::from(rec.rets);
+            let params = segment(&out.sig_params, rec.first, len).ok_or(missing(0, "invalid sig_params range"))?;
             let h = hash_val((rec.conv, rec.bits, rec.params, rec.rets, params));
-            self.sig_rows.entry(h).or_insert(i as u32);
+            self.sig_rows.entry(h).or_insert(row(i, "sigs")?);
         }
         for (i, rec) in out.intrinsics.iter().enumerate() {
-            let name = &out.names[rec.name_first as usize..][..rec.name_len as usize];
+            let name = segment(&out.names, rec.name_first, rec.name_len as usize).ok_or(missing(0, "invalid names range"))?;
             let h = hash_val((rec.sig, name));
-            self.intrinsic_rows.entry(h).or_insert(i as u32);
+            self.intrinsic_rows.entry(h).or_insert(row(i, "intrinsics")?);
         }
-        let root_id = self.nodes[0].id;
+        let root_id = self.nodes.first().ok_or(missing(0, "missing root"))?.id;
         for (i, rec) in out.refs.iter().enumerate() {
             if let Some(kind) = RefKind::from_word(rec.kind) {
                 let k_idx = kind as usize;
                 let next = rec.place.saturating_add(1);
-                if next > self.next_place[k_idx] {
-                    self.next_place[k_idx] = next;
-                }
+                let slot = self.next_place.get_mut(k_idx).ok_or(missing(0, "unknown reference kind"))?;
+                *slot = (*slot).max(next);
                 if kind == RefKind::Data {
                     if let Some(data) = out.datas.get(rec.place as usize)
                         .filter(|data| data.relocs_len == 0 && data.positions_len == 0)
                     {
                         let bytes =
-                            &out.data_bytes[data.bytes_first as usize..][..data.bytes_len as usize];
+                            segment(&out.data_bytes, data.bytes_first, data.bytes_len as usize).ok_or(missing(0, "invalid data_bytes range"))?;
                         let h = hash_val((data.align, bytes));
-                        self.plain_data_ref_rows.entry(h).or_insert(i as u32);
+                        self.plain_data_ref_rows.entry(h).or_insert(row(i, "refs")?);
                     }
                 } else if self.allow_external_refs {
                     if let Some(target) =
-                        resolve_semantic_target(self.bodies, root_id, RefId(i as u32), kind)
+                        resolve_semantic_target(self.bodies, root_id, RefId(row(i, "refs")?), kind)
                     {
-                        self.target_ref_rows.entry((rec.kind, target)).or_insert(i as u32);
+                        self.target_ref_rows.entry((rec.kind, target)).or_insert(row(i, "refs")?);
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn begin(&mut self, kind: BlockKind) -> Result<u32, InlineError> {
-        let number = row(self.out.block_starts.len(), "blocks")?;
+        let number = append_offset(self.out.block_starts.len(), 1, "blocks")?;
         let start = row(self.out.ops.len(), "instructions")?;
         self.out.block_starts.push(start);
-        self.out.block_kinds.push(kind as u8);
+        self.out.block_kinds.push(kind.to_byte());
         Ok(number)
     }
 
     fn raw(&mut self, op: Op, flags: u8, ty: Ty, data: u32, attrs: u32, loc: u32) -> Result<u32, InlineError> {
-        let at = row(self.out.ops.len(), "instructions")?;
-        self.out.ops.push(op as u8);
+        let at = append_offset(self.out.ops.len(), 1, "instructions")?;
+        self.out.ops.push(op.to_byte());
         self.out.flags.push(flags);
         self.out.tys.push(ty.0);
         self.out.data.push(data);
@@ -1933,35 +1982,31 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
     }
 
     fn fix_extra(&mut self, frame: u32, fix: Fix, word: u32) -> Result<(), InlineError> {
-        let place = row(self.out.extra.len(), "extra")?;
+        let place = append_offset(self.out.extra.len(), 1, "extra")?;
         self.fixups.push(Fixup { place, in_data: false, frame, fix });
         self.out.extra.push(word);
         Ok(())
     }
 
-    fn loc(&self, frame: u32, loc: u32) -> u32 {
-        let Some(frame_rec) = usize::try_from(frame).ok().and_then(|i| self.frames.get(i)) else {
-            return 0;
-        };
-        match loc {
-            0 => 0,
-            _ if frame_rec.drop_locs => 0,
-            _ if frame_rec.root => loc,
-            _ => loc + frame_rec.span_off,
+    fn loc(&self, frame: u32, loc: u32) -> Result<u32, InlineError> {
+        let frame = self.frames.get(frame as usize).ok_or(missing(0, "missing location frame"))?;
+        if loc == 0 || frame.drop_locs {
+            return Ok(0);
         }
+        loc.checked_add(frame.span_off).ok_or(too_large("spans"))
     }
 
-    fn attrs(&self, frame: u32, attrs: u32) -> u32 {
-        let frame = &self.frames[frame as usize];
-        match attrs {
-            0 => 0,
-            _ if frame.root => attrs,
-            _ => attrs + frame.mem_off,
+    fn attrs(&self, frame: u32, attrs: u32) -> Result<u32, InlineError> {
+        let frame = self.frames.get(frame as usize).ok_or(missing(0, "missing attributes frame"))?;
+        if attrs == 0 {
+            return Ok(0);
         }
+        attrs.checked_add(frame.mem_off).ok_or(too_large("mem_attrs"))
     }
 
-    fn slot(&self, frame: u32, slot: u32) -> u32 {
-        slot + self.frames[frame as usize].slot_off
+    fn slot(&self, frame: u32, slot: u32) -> Result<u32, InlineError> {
+        let frame = self.frames.get(frame as usize).ok_or(missing(0, "missing slot frame"))?;
+        slot.checked_add(frame.slot_off).ok_or(too_large("slots"))
     }
 
     /// The type `ty` of frame `frame`'s body, as the output names it: a compound by its
@@ -1970,22 +2015,23 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let Some(compound) = ty.compound_row() else {
             return Ok(ty);
         };
-        if self.frames[frame as usize].root {
+        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(ty);
         }
-        let view = self.nodes[frame as usize].view;
-        let rec = view.compounds[compound as usize];
-        let members = &view.compound_tys[rec.first as usize..][..rec.len as usize];
+        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let rec = *view.compounds.get(compound as usize).ok_or(missing(0, "missing compounds row"))?;
+        let members = segment(view.compound_tys, rec.first, rec.len as usize).ok_or(missing(0, "invalid compound_tys range"))?;
         let rows = row(self.out.compounds.len(), "compounds")?;
         let hash = hash_val(members);
         let out = &mut self.out;
         let at = match intern(&mut self.compound_rows, hash, rows, |r| {
-            let it = out.compounds[r as usize];
-            &out.compound_tys[it.first as usize..][..it.len as usize] == members
+            let Some(it) = out.compounds.get(r as usize) else { return false };
+            segment(&out.compound_tys, it.first, it.len as usize) == Some(members)
         }) {
             Ok(at) => at,
             Err(at) => {
-                let first = row(out.compound_tys.len(), "compound_tys")?;
+                append_offset(out.compounds.len(), 1, "compounds")?;
+                let first = append_offset(out.compound_tys.len(), members.len(), "compound_tys")?;
                 out.compounds.push(CompoundRec { first, len: rec.len });
                 out.compound_tys.extend_from_slice(members);
                 at
@@ -1999,92 +2045,99 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         if facts == 0 {
             return Ok(0);
         }
-        let view = self.nodes[frame as usize].view;
-        let mut rec = view.param_facts[facts as usize - 1];
-        rec.range = remap_range(rec.range, self.frames[frame as usize].range_off);
+        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let mut rec = *view.param_facts.get(facts as usize - 1).ok_or(missing(0, "missing param_facts row"))?;
+        rec.range = remap_range(rec.range, self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.range_off)?;
         let at = match self.fact_rows.get(&rec) {
             Some(&at) => at,
             None => {
-                let at = row(self.out.param_facts.len(), "param_facts")?;
+                let at = append_offset(self.out.param_facts.len(), 1, "param_facts")?;
                 self.out.param_facts.push(rec);
                 self.fact_rows.insert(rec, at);
                 at
             }
         };
-        Ok(at + 1)
+        at.checked_add(1).ok_or(too_large("param_facts"))
     }
 
     /// A signature of frame `frame`'s body, as the output names it: found in O(1) or appended.
     fn sig(&mut self, frame: u32, sig: u32) -> Result<u32, InlineError> {
-        if self.frames[frame as usize].root {
+        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(sig);
         }
-        let cached = self.frames[frame as usize].sigs[sig as usize];
+        let cached = *self.frames.get(frame as usize)
+            .and_then(|f| f.sigs.get(sig as usize)).ok_or(missing(0, "invalid frame sigs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
-        let view = self.nodes[frame as usize].view;
-        let rec = view.sigs[sig as usize];
-        let len = rec.params as usize + rec.rets as usize;
+        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let rec = *view.sigs.get(sig as usize).ok_or(missing(0, "missing sigs row"))?;
+        let len = usize::from(rec.params) + usize::from(rec.rets);
+        let source = segment(view.sig_params, rec.first, len).ok_or(missing(0, "invalid sig_params range"))?;
         let mut params: OwnVec<ParamRec, A> = OwnVec::with_capacity_in(len, self.alloc);
-        for param in &view.sig_params[rec.first as usize..][..len] {
+        for param in source {
             let mut param = *param;
             param.ty = self.ty(frame, Ty(param.ty))?.0;
             param.facts = self.facts(frame, param.facts)?;
             params.push(param);
         }
         let rows = row(self.out.sigs.len(), "sigs")?;
-        let hash = hash_val((rec.conv, rec.bits, rec.params, rec.rets, &params[..]));
+        let hash = hash_val((rec.conv, rec.bits, rec.params, rec.rets, params.as_slice()));
         let out = &mut self.out;
         let at = match intern(&mut self.sig_rows, hash, rows, |r| {
-            let it = out.sigs[r as usize];
+            let Some(it) = out.sigs.get(r as usize) else { return false };
             it.conv == rec.conv
                 && it.bits == rec.bits
                 && it.params == rec.params
                 && it.rets == rec.rets
-                && out.sig_params[it.first as usize..][..len] == params[..]
+                && segment(&out.sig_params, it.first, len) == Some(params.as_slice())
         }) {
             Ok(at) => at,
             Err(at) => {
-                let first = row(out.sig_params.len(), "sig_params")?;
+                append_offset(out.sigs.len(), 1, "sigs")?;
+                let first = append_offset(out.sig_params.len(), params.len(), "sig_params")?;
                 out.sigs.push(SigRec { first, ..rec });
                 out.sig_params.extend_from_slice(&params);
                 at
             }
         };
-        self.frames[frame as usize].sigs[sig as usize] = at;
+        *self.frames.get_mut(frame as usize)
+            .and_then(|f| f.sigs.get_mut(sig as usize)).ok_or(missing(0, "invalid frame sigs row"))? = at;
         Ok(at)
     }
 
     /// An intrinsic of frame `frame`'s body, as the output names it: found in O(1) or appended.
     fn intrinsic(&mut self, frame: u32, intrinsic: u32) -> Result<u32, InlineError> {
-        if self.frames[frame as usize].root {
+        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(intrinsic);
         }
-        let cached = self.frames[frame as usize].intrinsics[intrinsic as usize];
+        let cached = *self.frames.get(frame as usize)
+            .and_then(|f| f.intrinsics.get(intrinsic as usize)).ok_or(missing(0, "invalid frame intrinsics row"))?;
         if cached != NONE {
             return Ok(cached);
         }
-        let view = self.nodes[frame as usize].view;
-        let rec = view.intrinsics[intrinsic as usize];
+        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let rec = *view.intrinsics.get(intrinsic as usize).ok_or(missing(0, "missing intrinsics row"))?;
         let name = view.intrinsic_name(IntrinsicId(intrinsic));
         let sig = self.sig(frame, rec.sig)?;
         let rows = row(self.out.intrinsics.len(), "intrinsics")?;
         let hash = hash_val((sig, name));
         let out = &mut self.out;
         let at = match intern(&mut self.intrinsic_rows, hash, rows, |r| {
-            let it = out.intrinsics[r as usize];
-            it.sig == sig && &out.names[it.name_first as usize..][..it.name_len as usize] == name
+            let Some(it) = out.intrinsics.get(r as usize) else { return false };
+            it.sig == sig && segment(&out.names, it.name_first, it.name_len as usize) == Some(name)
         }) {
             Ok(at) => at,
             Err(at) => {
-                let name_first = row(out.names.len(), "names")?;
+                append_offset(out.intrinsics.len(), 1, "intrinsics")?;
+                let name_first = append_offset(out.names.len(), name.len(), "names")?;
                 out.intrinsics.push(IntrinsicRec { name_first, name_len: rec.name_len, sig });
                 out.names.extend_from_slice(name);
                 at
             }
         };
-        self.frames[frame as usize].intrinsics[intrinsic as usize] = at;
+        *self.frames.get_mut(frame as usize)
+            .and_then(|f| f.intrinsics.get_mut(intrinsic as usize)).ok_or(missing(0, "invalid frame intrinsics row"))? = at;
         Ok(at)
     }
 
@@ -2098,14 +2151,15 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         inst: usize,
         reloc_work: &mut OwnVec<(usize, u32), A>,
     ) -> Result<u32, InlineError> {
-        if self.frames[frame as usize].root {
+        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(reference);
         }
-        let cached = self.frames[frame as usize].refs[reference as usize];
+        let cached = *self.frames.get(frame as usize)
+            .and_then(|f| f.refs.get(reference as usize)).ok_or(missing(0, "invalid frame refs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
-        let node = self.nodes[frame as usize];
+        let node = *self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?;
         let view = node.view;
         let rec = view.reference(RefId(reference));
         let Some(kind) = RefKind::from_word(rec.kind) else {
@@ -2114,26 +2168,27 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
         if kind == RefKind::Data {
             let place = rec.place;
-            let data = view.datas[place as usize];
+            let data = *view.datas.get(place as usize).ok_or(missing(0, "missing data row"))?;
             let bytes = view.data_bytes_of(DataId(place));
             if data.relocs_len == 0 && data.positions_len == 0 {
                 let rows = row(self.out.refs.len(), "refs")?;
                 let hash = hash_val((data.align, bytes));
                 let out = &mut self.out;
                 let at = match intern(&mut self.plain_data_ref_rows, hash, rows, |r| {
-                    let it = out.refs[r as usize];
+                    let Some(it) = out.refs.get(r as usize) else { return false };
                     it.kind == RefKind::Data as u32
                         && out.datas.get(it.place as usize).is_some_and(|have| {
                             have.relocs_len == 0
                                 && have.positions_len == 0
                                 && have.align == data.align
-                                && &out.data_bytes[have.bytes_first as usize..][..have.bytes_len as usize] == bytes
+                                && segment(&out.data_bytes, have.bytes_first, have.bytes_len as usize) == Some(bytes)
                         })
                 }) {
                     Ok(at) => at,
                     Err(at) => {
-                        let new_place = row(out.datas.len(), "datas")?;
-                        let bytes_first = row(out.data_bytes.len(), "data_bytes")?;
+                        append_offset(out.refs.len(), 1, "refs")?;
+                        let new_place = append_offset(out.datas.len(), 1, "datas")?;
+                        let bytes_first = append_offset(out.data_bytes.len(), bytes.len(), "data_bytes")?;
                         let relocs_first = row(out.data_relocs.len(), "data_relocs")?;
                         let positions_first = row(out.data_positions.len(), "data_positions")?;
                         out.datas.push(DataRec {
@@ -2150,7 +2205,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                         at
                     }
                 };
-                self.frames[frame as usize].refs[reference as usize] = at;
+                *self.frames.get_mut(frame as usize)
+                    .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = at;
                 return Ok(at);
             }
 
@@ -2163,10 +2219,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             }
             let relocs = view.data_relocs_of(DataId(place));
             let positions = view.data_positions_of(DataId(place));
-            let new_place = row(self.out.datas.len(), "datas")?;
-            let bytes_first = row(self.out.data_bytes.len(), "data_bytes")?;
-            let relocs_first = row(self.out.data_relocs.len(), "data_relocs")?;
-            let positions_first = row(self.out.data_positions.len(), "data_positions")?;
+            let new_place = append_offset(self.out.datas.len(), 1, "datas")?;
+            let bytes_first = append_offset(self.out.data_bytes.len(), bytes.len(), "data_bytes")?;
+            let relocs_first = append_offset(self.out.data_relocs.len(), relocs.len(), "data_relocs")?;
+            let positions_first = append_offset(self.out.data_positions.len(), positions.len(), "data_positions")?;
             self.out.datas.push(DataRec {
                 bytes_first,
                 bytes_len: data.bytes_len,
@@ -2187,9 +2243,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 reloc_work.push((out_reloc_idx, reloc.target));
             }
             self.out.data_positions.extend_from_slice(positions);
-            let at = row(self.out.refs.len(), "refs")?;
+            let at = append_offset(self.out.refs.len(), 1, "refs")?;
             self.out.refs.push(RefRec { place: new_place, kind: RefKind::Data as u32 });
-            self.frames[frame as usize].refs[reference as usize] = at;
+            *self.frames.get_mut(frame as usize)
+                .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = at;
             return Ok(at);
         }
 
@@ -2204,22 +2261,25 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let source_ref = RefId(reference);
         let semantic = resolve_semantic_target(self.bodies, node.id, source_ref, kind);
         if let Some(&existing) = semantic.and_then(|target| self.target_ref_rows.get(&(rec.kind, target))) {
-            self.frames[frame as usize].refs[reference as usize] = existing;
+            *self.frames.get_mut(frame as usize)
+                .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = existing;
             return Ok(existing);
         }
         if let Some(&existing) = self.source_ref_rows.get(&(node.id, source_ref)) {
-            self.frames[frame as usize].refs[reference as usize] = existing;
+            *self.frames.get_mut(frame as usize)
+                .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = existing;
             return Ok(existing);
         }
 
         // Allocate a fresh collision-free `place` in the caller's namespace for this kind.
         let k_idx = kind as usize;
-        let new_place = self.next_place[k_idx];
-        self.next_place[k_idx] = new_place
+        let next = self.next_place.get_mut(k_idx).ok_or(missing(inst, "unknown reference kind"))?;
+        let new_place = *next;
+        *next = new_place
             .checked_add(1)
             .ok_or(too_large("refs"))?;
         let new_rec = RefRec { place: new_place, kind: rec.kind };
-        let at = row(self.out.refs.len(), "refs")?;
+        let at = append_offset(self.out.refs.len(), 1, "refs")?;
         self.out.refs.push(new_rec);
         self.imported_refs.push(ImportedRef {
             caller_ref: RefId(at),
@@ -2231,131 +2291,114 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             self.target_ref_rows.insert((rec.kind, target), at);
         }
         self.source_ref_rows.insert((node.id, source_ref), at);
-        self.frames[frame as usize].refs[reference as usize] = at;
+        *self.frames.get_mut(frame as usize)
+            .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = at;
         Ok(at)
     }
 
     /// A reference of frame `frame`'s body named at its instruction `inst`, as the output
     /// names it.
     fn reference(&mut self, frame: u32, reference: u32, inst: usize) -> Result<u32, InlineError> {
-        if self.frames[frame as usize].root {
+        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(reference);
         }
-        let cached = self.frames[frame as usize].refs[reference as usize];
+        let cached = *self.frames.get(frame as usize)
+            .and_then(|f| f.refs.get(reference as usize)).ok_or(missing(0, "invalid frame refs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
         let mut reloc_work: OwnVec<(usize, u32), A> = OwnVec::new_in(self.alloc);
         let top = self.resolve_ref_step(frame, reference, inst, &mut reloc_work)?;
         let mut cursor = 0;
-        while cursor < reloc_work.len() {
-            let (out_reloc_idx, callee_target) = reloc_work[cursor];
+        while let Some(&(out_reloc_idx, callee_target)) = reloc_work.get(cursor) {
             cursor += 1;
             let mapped = self.resolve_ref_step(frame, callee_target, inst, &mut reloc_work)?;
-            self.out.data_relocs[out_reloc_idx].target = mapped;
+            self.out.data_relocs.get_mut(out_reloc_idx).ok_or(missing(inst, "missing relocation"))?.target = mapped;
         }
         Ok(top)
     }
 
-    /// Appends the target at `words[at..]` of frame `frame`; where its words end.
-    fn target(&mut self, frame: u32, words: &[u32], mut at: usize) -> Result<usize, InlineError> {
-        self.fix_extra(frame, Fix::Block, words[at])?;
-        let n = words[at + 1] as usize;
-        self.out.extra.push(n as u32);
-        at += 2;
+    fn target(&mut self, frame: u32, words: &mut core::slice::Iter<'_, u32>, inst: usize) -> Result<(), InlineError> {
+        let end = || missing(inst, "truncated branch target");
+        self.fix_extra(frame, Fix::Block, *words.next().ok_or_else(end)?)?;
+        let n = *words.next().ok_or_else(end)?;
+        self.out.extra.push(n);
         for _ in 0..n {
-            self.fix_extra(frame, Fix::Value, words[at])?;
-            at += 1;
+            self.fix_extra(frame, Fix::Value, *words.next().ok_or_else(end)?)?;
         }
-        Ok(at)
+        Ok(())
     }
 
-    /// Appends the operands `fields` at `words` of frame `frame`'s instruction `inst` (of
-    /// result type `ty`), each as the output names it. The mirror of [`walk`].
+    /// Appends each operand as the output names it. The mirror of [`walk`].
     fn rewrite(&mut self, frame: u32, inst: usize, words: &[u32], fields: &[Field], ty: Ty) -> Result<(), InlineError> {
-        let tys = self.nodes[frame as usize].view.tys;
-        let mut at = 0;
+        let tys = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view.tys;
+        let mut words = words.iter();
+        let end = || missing(inst, "truncated instruction operands");
         let mut scrutinee = None;
         for &field in fields {
             match field {
                 Field::Value => {
-                    scrutinee = Some(words[at]);
-                    self.fix_extra(frame, Fix::Value, words[at])?;
-                    at += 1;
+                    let value = *words.next().ok_or_else(end)?;
+                    scrutinee = Some(value);
+                    self.fix_extra(frame, Fix::Value, value)?;
                 }
-                Field::Block => {
-                    self.fix_extra(frame, Fix::Block, words[at])?;
-                    at += 1;
-                }
+                Field::Block => self.fix_extra(frame, Fix::Block, *words.next().ok_or_else(end)?)?,
                 Field::Slot => {
-                    let slot = self.slot(frame, words[at]);
+                    let slot = self.slot(frame, *words.next().ok_or_else(end)?)?;
                     self.out.extra.push(slot);
-                    at += 1;
                 }
                 Field::Ref => {
-                    let reference = self.reference(frame, words[at], inst)?;
+                    let reference = self.reference(frame, *words.next().ok_or_else(end)?, inst)?;
                     self.out.extra.push(reference);
-                    at += 1;
                 }
                 Field::Sig => {
-                    let sig = self.sig(frame, words[at])?;
+                    let sig = self.sig(frame, *words.next().ok_or_else(end)?)?;
                     self.out.extra.push(sig);
-                    at += 1;
                 }
                 Field::Intrinsic => {
-                    let intrinsic = self.intrinsic(frame, words[at])?;
+                    let intrinsic = self.intrinsic(frame, *words.next().ok_or_else(end)?)?;
                     self.out.extra.push(intrinsic);
-                    at += 1;
                 }
                 Field::Asm => {
-                    if !self.frames[frame as usize].root {
+                    if !self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
                         return Err(InlineError::Refused { inst, what: "an `asm!` block in a spliced body" });
                     }
-                    self.out.extra.push(words[at]);
-                    at += 1;
+                    self.out.extra.push(*words.next().ok_or_else(end)?);
                 }
                 Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw => {
-                    self.out.extra.push(words[at]);
-                    at += 1;
+                    self.out.extra.push(*words.next().ok_or_else(end)?);
                 }
-                Field::Target => at = self.target(frame, words, at)?,
-                Field::Values => {
-                    let n = words[at] as usize;
-                    self.out.extra.push(n as u32);
-                    at += 1;
+                Field::Target => self.target(frame, &mut words, inst)?,
+                Field::Values | Field::Blocks => {
+                    let n = *words.next().ok_or_else(end)?;
+                    self.out.extra.push(n);
+                    let fix = if matches!(field, Field::Values) { Fix::Value } else { Fix::Block };
                     for _ in 0..n {
-                        self.fix_extra(frame, Fix::Value, words[at])?;
-                        at += 1;
-                    }
-                }
-                Field::Blocks => {
-                    let n = words[at] as usize;
-                    self.out.extra.push(n as u32);
-                    at += 1;
-                    for _ in 0..n {
-                        self.fix_extra(frame, Fix::Block, words[at])?;
-                        at += 1;
+                        self.fix_extra(frame, fix, *words.next().ok_or_else(end)?)?;
                     }
                 }
                 Field::Mask => {
-                    let n = words[at] as usize;
-                    self.out.extra.extend_from_slice(&words[at..at + 1 + n]);
-                    at += 1 + n;
+                    let n = *words.next().ok_or_else(end)?;
+                    self.out.extra.push(n);
+                    for _ in 0..n {
+                        self.out.extra.push(*words.next().ok_or_else(end)?);
+                    }
                 }
                 Field::Const => {
-                    let n = ty.const_words() as usize;
-                    self.out.extra.extend_from_slice(&words[at..at + n]);
-                    at += n;
+                    for _ in 0..ty.const_words() {
+                        self.out.extra.push(*words.next().ok_or_else(end)?);
+                    }
                 }
                 Field::Cases => {
-                    let width = scrutinee.map_or(0, |it: u32| Ty(tys[it as usize]).const_words()) as usize;
-                    let n = words[at] as usize;
-                    self.out.extra.push(n as u32);
-                    at += 1;
+                    let value = scrutinee.ok_or(missing(inst, "missing switch scrutinee"))?;
+                    let width = Ty(*tys.get(value as usize).ok_or(missing(inst, "missing switch type"))?).const_words();
+                    let n = *words.next().ok_or_else(end)?;
+                    self.out.extra.push(n);
                     for _ in 0..n {
-                        self.out.extra.extend_from_slice(&words[at..at + width]);
-                        at += width;
-                        at = self.target(frame, words, at)?;
+                        for _ in 0..width {
+                            self.out.extra.push(*words.next().ok_or_else(end)?);
+                        }
+                        self.target(frame, &mut words, inst)?;
                     }
                 }
             }
@@ -2365,20 +2408,21 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
     /// Copies frame `frame`'s instruction `at`, its operands as the output names them.
     fn copy(&mut self, frame: u32, at: usize) -> Result<(), InlineError> {
-        let view = self.nodes[frame as usize].view;
-        let op = view.op(at);
-        let original = Ty(view.tys[at]);
+        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let op = view.checked_op(at).ok_or(missing(at, "invalid instruction opcode"))?;
+        let original = Ty(*view.tys.get(at).ok_or(missing(at, "missing instruction type"))?);
+        let raw = *view.data.get(at).ok_or(missing(at, "missing instruction data"))?;
         let ty = self.ty(frame, original)?;
         let new = row(self.out.ops.len(), "instructions")?;
         let data = match op.info().layout {
             Layout::None => 0,
             Layout::Data(Field::Value) => {
                 self.fixups.push(Fixup { place: new, in_data: true, frame, fix: Fix::Value });
-                view.data[at]
+                raw
             }
-            Layout::Data(Field::Slot) => self.slot(frame, view.data[at]),
-            Layout::Data(Field::Ref) => self.reference(frame, view.data[at], at)?,
-            Layout::Data(Field::Imm) => view.data[at],
+            Layout::Data(Field::Slot) => self.slot(frame, raw)?,
+            Layout::Data(Field::Ref) => self.reference(frame, raw, at)?,
+            Layout::Data(Field::Imm) => raw,
             Layout::Data(
                 Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
                 | Field::Sig | Field::Intrinsic | Field::Asm | Field::Block
@@ -2387,14 +2431,16 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             ) => return Err(InlineError::Refused { inst: at, what: "an unsupported inline operand layout" }),
             Layout::Extra(fields) => {
                 let start = row(self.out.extra.len(), "extra")?;
-                let words: &[u32] = &view.extra[view.data[at] as usize..];
+                let words: &[u32] = view.extra.get(raw as usize..).ok_or(missing(at, "invalid operand offset"))?;
                 self.rewrite(frame, at, words, fields, original)?;
                 start
             }
         };
-        let (attrs, loc) = (self.attrs(frame, view.attrs[at]), self.loc(frame, view.locs[at]));
-        let made = self.raw(op, view.flags[at], ty, data, attrs, loc)?;
-        self.frames[frame as usize].values[at] = made;
+        let attrs = self.attrs(frame, *view.attrs.get(at).ok_or(missing(at, "missing instruction attrs"))?)?;
+        let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
+        let made = self.raw(op, *view.flags.get(at).ok_or(missing(at, "missing instruction flags"))?, ty, data, attrs, loc)?;
+        *self.frames.get_mut(frame as usize)
+            .and_then(|f| f.values.get_mut(at)).ok_or(missing(0, "invalid frame values row"))? = made;
         Ok(())
     }
 
@@ -2423,8 +2469,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let Some(view) = self.nodes.get(f_idx).map(|n| n.view) else {
             return Err(InlineError::Refused { inst: at, what: "a frame past the plan's nodes" });
         };
-        let op = view.op(at);
-        let original = Ty(view.tys.get(at).copied().unwrap_or(0));
+        let op = view.checked_op(at).ok_or(missing(at, "invalid instruction opcode"))?;
+        let original = Ty(*view.tys.get(at).ok_or(missing(at, "missing instruction tys"))?);
         let ty = self.ty(frame, original)?;
         let Some(extra_start) = view.data.get(at).and_then(|&d| usize::try_from(d).ok()) else {
             return Err(InlineError::Refused { inst: at, what: "call operands past extra table" });
@@ -2472,13 +2518,12 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             self.fix_extra(frame, Fix::Value, arg)?;
         }
 
-        let attrs = self.attrs(frame, view.attrs.get(at).copied().unwrap_or(0));
-        let loc = self.loc(frame, view.locs.get(at).copied().unwrap_or(0));
-        let flags = view.flags.get(at).copied().unwrap_or(0);
+        let attrs = self.attrs(frame, *view.attrs.get(at).ok_or(missing(at, "missing instruction attrs"))?)?;
+        let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
+        let flags = *view.flags.get(at).ok_or(missing(at, "missing instruction flags"))?;
         let made = self.raw(invoke_op, flags, ty, start, attrs, loc)?;
-        if let Some(slot) = self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(at)) {
-            *slot = made;
-        }
+        *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(at))
+            .ok_or(missing(at, "missing output slot"))? = made;
         let cont_kind = match view.block_kind(Block(block)) {
             BlockKind::Normal => BlockKind::Normal,
             BlockKind::Cold | BlockKind::Cleanup | BlockKind::Catch | BlockKind::Terminate => BlockKind::Cold,
@@ -2511,7 +2556,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         self.fix_extra(ut.frame, Fix::ResumeBody, ut.block)?;
         self.out.extra.push(1);
         self.fix_extra(frame, Fix::Value, exc)?;
-        let loc = self.loc(frame, view.locs.get(at).copied().unwrap_or(0));
+        let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
         self.raw(Op::Jump, 0, Ty::NONE, start, 0, loc)?;
         Ok(())
     }
@@ -2542,13 +2587,12 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             }
             let p0 = params.start;
             let landing_num = self.begin(kind)?;
-            if let Some(slot) = self.frames.get_mut(f_idx).and_then(|f| f.blocks.get_mut(b_idx)) {
-                *slot = landing_num;
-            }
-            let p_ty = self.ty(frame, Ty(view.tys.get(p0).copied().unwrap_or(0)))?;
-            let p_flags = view.flags.get(p0).copied().unwrap_or(0);
-            let p_attrs = self.attrs(frame, view.attrs.get(p0).copied().unwrap_or(0));
-            let p_loc = self.loc(frame, view.locs.get(p0).copied().unwrap_or(0));
+            *self.frames.get_mut(f_idx).and_then(|f| f.blocks.get_mut(b_idx))
+                .ok_or(missing(0, "missing output slot"))? = landing_num;
+            let p_ty = self.ty(frame, Ty(*view.tys.get(p0).ok_or(missing(p0, "missing instruction tys"))?))?;
+            let p_flags = *view.flags.get(p0).ok_or(missing(p0, "missing instruction flags"))?;
+            let p_attrs = self.attrs(frame, *view.attrs.get(p0).ok_or(missing(p0, "missing instruction attrs"))?)?;
+            let p_loc = self.loc(frame, *view.locs.get(p0).ok_or(missing(p0, "missing instruction locs"))?)?;
             let lp_param = self.raw(Op::Param, p_flags, p_ty, 0, p_attrs, p_loc)?;
             let body_num = row(self.out.block_starts.len(), "blocks")?;
             let jump_start = row(self.out.extra.len(), "extra")?;
@@ -2561,58 +2605,55 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             if actual_body != body_num {
                 return Err(InlineError::Refused { inst: p0, what: "landing split block id mismatch" });
             }
-            if let Some(slot) = self.frames.get_mut(f_idx).and_then(|f| f.resume_bodies.get_mut(b_idx)) {
-                *slot = actual_body;
-            }
+            *self.frames.get_mut(f_idx).and_then(|f| f.resume_bodies.get_mut(b_idx))
+                .ok_or(missing(0, "missing output slot"))? = actual_body;
             let body_param = self.raw(Op::Param, p_flags, p_ty, 0, p_attrs, p_loc)?;
-            if let Some(slot) = self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(p0)) {
-                *slot = body_param;
-            }
+            *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(p0))
+                .ok_or(missing(p0, "missing output slot"))? = body_param;
             return Ok(params.end);
         }
         let number = self.begin(kind)?;
-        if let Some(slot) = self.frames.get_mut(f_idx).and_then(|f| f.blocks.get_mut(b_idx)) {
-            *slot = number;
-        }
+        *self.frames.get_mut(f_idx).and_then(|f| f.blocks.get_mut(b_idx))
+            .ok_or(missing(0, "missing output slot"))? = number;
         for at in params.start..params.end {
-            let ty = self.ty(frame, Ty(view.tys.get(at).copied().unwrap_or(0)))?;
-            let flags = view.flags.get(at).copied().unwrap_or(0);
-            let attrs = self.attrs(frame, view.attrs.get(at).copied().unwrap_or(0));
-            let loc = self.loc(frame, view.locs.get(at).copied().unwrap_or(0));
+            let ty = self.ty(frame, Ty(*view.tys.get(at).ok_or(missing(at, "missing instruction tys"))?))?;
+            let flags = *view.flags.get(at).ok_or(missing(at, "missing instruction flags"))?;
+            let attrs = self.attrs(frame, *view.attrs.get(at).ok_or(missing(at, "missing instruction attrs"))?)?;
+            let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
             let made = self.raw(Op::Param, flags, ty, 0, attrs, loc)?;
-            if let Some(slot) = self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(at)) {
-                *slot = made;
-            }
+            *self.frames.get_mut(f_idx).and_then(|f| f.values.get_mut(at))
+                .ok_or(missing(at, "missing output slot"))? = made;
         }
         Ok(params.end)
     }
 
     /// Frame `child`, its body's tables appended to the output's.
     fn make_frame(&mut self, child: u32) -> Result<(), InlineError> {
-        let node = self.nodes[child as usize];
+        let node = *self.nodes.get(child as usize).ok_or(missing(0, "missing inline node"))?;
         let view = node.view;
-        let parent = self.nodes[node.parent as usize].view;
-        let call_loc = self.loc(node.parent, parent.locs[node.site]);
+        let parent = self.nodes.get(node.parent as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let call_loc = *parent.locs.get(node.site).ok_or(missing(node.site, "missing call location"))?;
+        let call_loc = self.loc(node.parent, call_loc)?;
         let out = &mut self.out;
-        let slot_off = row(out.slots.len(), "slots")?;
+        let slot_off = append_offset(out.slots.len(), view.slots.len(), "slots")?;
         out.slots.extend_from_slice(view.slots);
-        let range_off = row(out.ranges.len(), "ranges")?;
+        let range_off = append_offset(out.ranges.len(), view.ranges.len(), "ranges")?;
         out.ranges.extend_from_slice(view.ranges);
-        let mem_off = row(out.mem_attrs.len(), "mem_attrs")?;
+        let mem_off = append_offset(out.mem_attrs.len(), view.mem_attrs.len(), "mem_attrs")?;
         for rec in view.mem_attrs {
             let mut rec = *rec;
-            rec.range = remap_range(rec.range, range_off);
+            rec.range = remap_range(rec.range, range_off)?;
             out.mem_attrs.push(rec);
         }
-        let scope_off = row(out.scope_parents.len(), "scope_parents")?;
+        let scope_off = append_offset(out.scope_parents.len(), view.scope_parents.len(), "scope_parents")?;
         for &up in view.scope_parents {
-            out.scope_parents.push(if up == NONE { NONE } else { up + scope_off });
+            out.scope_parents.push(if up == NONE { NONE } else { up.checked_add(scope_off).ok_or(too_large("scope"))? });
         }
         for var in view.variables {
             let mut var = *var;
-            var.slot += slot_off;
+            var.slot = var.slot.checked_add(slot_off).ok_or(too_large("slot"))?;
             if var.scope != NONE {
-                var.scope += scope_off;
+                var.scope = var.scope.checked_add(scope_off).ok_or(too_large("scope"))?;
             }
             out.variables.push(var);
         }
@@ -2627,24 +2668,25 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                     out.span_inlined.resize(out.spans.len(), NONE);
                 }
                 let up = out.span_inlined.get(call_row).copied().unwrap_or(NONE);
-                let instance = row(out.inlined.len(), "inlined")?;
+                let count = view.inlined.len().checked_add(1).ok_or(too_large("inlined"))?;
+                let instance = append_offset(out.inlined.len(), count, "inlined")?;
+                let inlined_off = instance.checked_add(1).ok_or(too_large("inlined"))?;
                 out.inlined.push(InlinedRec { parent: up, call_site });
-                let inlined_off = row(out.inlined.len(), "inlined")?;
                 for rec in view.inlined {
-                    let parent = if rec.parent == NONE { instance } else { rec.parent + inlined_off };
+                    let parent = if rec.parent == NONE { instance } else { rec.parent.checked_add(inlined_off).ok_or(too_large("inlined"))? };
                     out.inlined.push(InlinedRec { parent, call_site: rec.call_site });
                 }
-                span_off = row(out.spans.len(), "spans")?;
+                span_off = append_offset(out.spans.len(), view.spans.len(), "spans")?;
                 for (r, &span) in view.spans.iter().enumerate() {
                     out.spans.push(span);
                     let inlined = match view.span_inlined.get(r) {
                         Some(&NONE) | None => instance,
-                        Some(&it) => it + inlined_off,
+                        Some(&it) => it.checked_add(inlined_off).ok_or(too_large("inlined"))?,
                     };
                     out.span_inlined.push(inlined);
                     if self.scoped {
                         let scope = match view.span_scopes.get(r) {
-                            Some(&it) if it >= SCOPE_IN => it + scope_off,
+                            Some(&it) if it >= SCOPE_IN => it.checked_add(scope_off).ok_or(too_large("scope"))?,
                             Some(&it) => it,
                             None => SCOPE_OUTSIDE,
                         };
@@ -2723,8 +2765,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let Some(cs) = call_site(view, at) else {
             return Err(InlineError::Refused { inst: at, what: "a spliced site that is not a call or invoke" });
         };
-        let loc = self.loc(frame, view.locs.get(at).copied().unwrap_or(0));
-        let body = self.nodes[child as usize].view;
+        let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
+        let body = self.nodes.get(child as usize).ok_or(missing(0, "missing inline node"))?.view;
         let sig = body.sig(SigId(body.head.sig));
         // Byval parameters name independent objects even when two arguments
         // alias. Materialize every copy before executing any callee code.
@@ -2733,7 +2775,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 continue;
             }
             let facts = body.facts(param).ok_or(InlineError::Refused { inst: at, what: "missing byval layout" })?;
-            let slot = row(self.out.slots.len(), "slots")?;
+            let slot = append_offset(self.out.slots.len(), 1, "slots")?;
             self.out.slots.push(crate::func::SlotRec {
                 size: facts.size, align: facts.align, kind: crate::func::SlotKind::Temp as u8, pad: [0; 2],
             });
@@ -2742,27 +2784,30 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             let len = self.raw(Op::Iconst, 0, len_ty, facts.size, 0, loc)?;
             let copy = row(self.out.extra.len(), "extra")?;
             self.out.extra.push(ptr);
-            self.fix_extra(frame, Fix::Value, cs.args[k])?;
+            self.fix_extra(frame, Fix::Value, *cs.args.get(k).ok_or(missing(at, "missing byval argument"))?)?;
             self.out.extra.push(len);
             self.raw(Op::Memcpy, 0, Ty::NONE, copy, 0, loc)?;
-            self.frames[child as usize].values[k] = ptr;
+            *self.frames.get_mut(child as usize)
+                .and_then(|f| f.values.get_mut(k)).ok_or(missing(0, "invalid frame values row"))? = ptr;
         }
         let start = row(self.out.extra.len(), "extra")?;
         self.fix_extra(child, Fix::Block, 0)?;
         self.out.extra.push(0);
         self.raw(Op::Jump, 0, Ty::NONE, start, 0, loc)?;
         let entry = self.begin(body.block_kind(Block(0)))?;
-        self.frames[child as usize].blocks[0] = entry;
+        *self.frames.get_mut(child as usize)
+            .and_then(|f| f.blocks.get_mut(0)).ok_or(missing(0, "invalid frame blocks row"))? = entry;
         // A loop can execute this splice again after SlotDead. Restore the
         // fresh frame's implicit entry lifetime before any callee access.
         if !body.slots.is_empty() && body.ops.contains(&Op::SlotDead.to_byte()) {
             let mut reopened = own_filled(body.slots.len(), false, &self.alloc);
             for inst in 0..body.len() {
                 if body.op(inst) == Op::SlotDead {
-                    let slot = body.data[inst];
-                    if !reopened[slot as usize] {
-                        reopened[slot as usize] = true;
-                        let cloned = self.slot(child, slot);
+                    let slot = *body.data.get(inst).ok_or(missing(inst, "missing dead slot"))?;
+                    let live = reopened.get_mut(slot as usize).ok_or(missing(inst, "invalid dead slot"))?;
+                    if !*live {
+                        *live = true;
+                        let cloned = self.slot(child, slot)?;
                         self.raw(Op::SlotLive, 0, Ty::NONE, cloned, 0, loc)?;
                     }
                 }
@@ -2773,16 +2818,18 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
     /// Frame `frame`'s `return` at `at`: a jump to its continuation.
     fn ret(&mut self, frame: u32, at: usize) -> Result<(), InlineError> {
-        let view = self.nodes[frame as usize].view;
-        let words = &view.extra[view.data[at] as usize..];
-        let count = words[0] as usize;
+        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let data = *view.data.get(at).ok_or(missing(at, "missing return data"))?;
+        let words = view.extra.get(data as usize..).ok_or(missing(at, "invalid return offset"))?;
+        let (&count, values) = words.split_first().ok_or(missing(at, "missing return count"))?;
+        let values = values.get(..count as usize).ok_or(missing(at, "truncated return values"))?;
         let start = row(self.out.extra.len(), "extra")?;
         self.fix_extra(frame, Fix::Cont, 0)?;
-        self.out.extra.push(count as u32);
-        for &value in &words[1..1 + count] {
+        self.out.extra.push(count);
+        for &value in values {
             self.fix_extra(frame, Fix::Value, value)?;
         }
-        let loc = self.loc(frame, view.locs[at]);
+        let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
         self.raw(Op::Jump, 0, Ty::NONE, start, 0, loc)?;
         Ok(())
     }
@@ -2809,21 +2856,18 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             BlockKind::Cold | BlockKind::Cleanup | BlockKind::Catch | BlockKind::Terminate => BlockKind::Cold,
         };
         let number = self.begin(kind)?;
-        if let Some(cf) = self.frames.get_mut(child_idx) {
-            cf.cont = number;
-        }
-        let loc = self.loc(parent, view.locs.get(node.site).copied().unwrap_or(0));
+        self.frames.get_mut(child_idx).ok_or(missing(node.site, "missing child frame"))?.cont = number;
+        let loc = self.loc(parent, *view.locs.get(node.site).ok_or(missing(node.site, "missing instruction locs"))?)?;
         let callee_rets = node.view.sig(SigId(node.view.head.sig)).rets;
         match callee_rets {
             [] => {}
             [_one] => {
-                let site_ty = view.tys.get(node.site).copied().map_or(Ty::NONE, Ty);
+                let site_ty = Ty(*view.tys.get(node.site).ok_or(missing(node.site, "missing call type"))?);
                 let ty = self.ty(parent, site_ty)?;
                 if !ty.is_none() {
                     let made = self.raw(Op::Param, 0, ty, 0, 0, loc)?;
-                    if let Some(slot) = self.frames.get_mut(parent_idx).and_then(|pf| pf.values.get_mut(node.site)) {
-                        *slot = made;
-                    }
+                    *self.frames.get_mut(parent_idx).and_then(|pf| pf.values.get_mut(node.site))
+                        .ok_or(missing(node.site, "missing output slot"))? = made;
                 }
             }
             many => {
@@ -2831,13 +2875,10 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 for (k, ret_rec) in many.iter().enumerate() {
                     let ret_ty = self.ty(child, Ty(ret_rec.ty))?;
                     let made = self.raw(Op::Param, 0, ret_ty, 0, 0, loc)?;
-                    if let Some(slot) = cont_params.get_mut(k) {
-                        *slot = made;
-                    }
+                    *cont_params.get_mut(k)
+                        .ok_or(missing(node.site, "missing output slot"))? = made;
                 }
-                if let Some(cf) = self.frames.get_mut(child_idx) {
-                    cf.cont_params = cont_params;
-                }
+                self.frames.get_mut(child_idx).ok_or(missing(node.site, "missing child frame"))?.cont_params = cont_params;
             }
         }
         if node.is_invoke {
@@ -2862,7 +2903,7 @@ fn emit<A: Allocator + Copy>(
     swap: bool,
     alloc: &A,
 ) -> Result<(Func<A>, Vec<ImportedRef, A>), InlineError> {
-    let view = nodes[0].view;
+    let view = nodes.first().ok_or(missing(0, "missing inline node"))?.view;
     // Planning already verified the root.
     if nodes.len() == 1 {
         return Ok((view.to_func_in(*alloc), Vec::new_in(*alloc)));
@@ -2887,7 +2928,7 @@ fn emit<A: Allocator + Copy>(
     frame_unwind.push(None);
     for node in nodes.iter().skip(1) {
         let p = node.parent;
-        let p_idx = usize::try_from(p).unwrap_or(0);
+        let p_idx = usize::try_from(p).map_err(|_| too_large("parent frame"))?;
         let ut = if node.is_invoke {
             let parent_view = nodes.get(p_idx).map(|n| n.view);
             parent_view
@@ -2945,7 +2986,7 @@ fn emit<A: Allocator + Copy>(
         scoped: !view.span_scopes.is_empty(),
         alloc: *alloc,
     };
-    e.seed_interners();
+    e.seed_interners()?;
     e.frames.push(Frame {
         root: true,
         values: own_filled(view.len(), NONE, alloc),
@@ -2966,9 +3007,9 @@ fn emit<A: Allocator + Copy>(
     let at = e.body_block(0, 0)?;
     stack.push(Cursor { frame: 0, block: 0, at });
     while let Some(&cursor) = stack.last() {
-        let body = nodes[cursor.frame as usize].view;
+        let body = nodes.get(cursor.frame as usize).ok_or(missing(0, "missing inline node"))?.view;
         if cursor.at == body.block(Block(cursor.block)).end {
-            let next = cursor.block + 1;
+            let next = cursor.block.checked_add(1).ok_or(too_large("blocks"))?;
             if (next as usize) < body.blocks() {
                 let at = e.body_block(cursor.frame, next)?;
                 stack.pop();
@@ -2982,22 +3023,24 @@ fn emit<A: Allocator + Copy>(
             continue;
         }
         if let Some(top) = stack.last_mut() {
-            top.at += 1;
+            top.at = top.at.checked_add(1).ok_or(too_large("instructions"))?;
         }
         let at = cursor.at;
-        let op = body.op(at);
+        let op = body.checked_op(at).ok_or(missing(at, "invalid instruction opcode"))?;
         if matches!(op, Op::Call | Op::Invoke) {
             if let Some(&child) = e.children.get(&(cursor.frame, at)) {
                 // Keep this node in the dependency list and frame order, but skip
                 // both jumps and the continuation phi. Copy wide literals through
                 // the regular operand remapper so their extra words move with them.
                 if op == Op::Call {
-                    if let Some(result) = empty_return(nodes[child as usize].view) {
+                    if let Some(result) = empty_return(nodes.get(child as usize).ok_or(missing(0, "missing inline node"))?.view) {
                         e.make_frame(child)?;
                         if let EmptyReturn::Constant(value) = result {
                             e.copy(child, value)?;
-                            let made = e.frames[child as usize].values[value];
-                            e.frames[cursor.frame as usize].values[at] = made;
+                            let made = *e.frames.get(child as usize)
+                                .and_then(|f| f.values.get(value)).ok_or(missing(0, "invalid frame values row"))?;
+                            *e.frames.get_mut(cursor.frame as usize)
+                                .and_then(|f| f.values.get_mut(at)).ok_or(missing(0, "invalid frame values row"))? = made;
                         }
                         continue;
                     }
@@ -3059,9 +3102,8 @@ fn emit<A: Allocator + Copy>(
                 what: "a multi-return projection whose frame index overflows usize",
             });
         };
-        if let Some(slot) = frames.get_mut(frame_idx).and_then(|f| f.values.get_mut(proj_inst)) {
-            *slot = param;
-        }
+        *frames.get_mut(frame_idx).and_then(|f| f.values.get_mut(proj_inst))
+            .ok_or(missing(proj_inst, "missing output slot"))? = param;
     }
     // Verified entries have no incoming edges in the original body. The
     // caller's actuals dominate the splice, so preserve slot addresses and
@@ -3069,26 +3111,37 @@ fn emit<A: Allocator + Copy>(
     // projections, since definitions can follow their uses in layout order.
     for (child, node) in nodes.iter().enumerate().skip(1) {
         let parent = node.parent as usize;
-        let site = call_site(nodes[parent].view, node.site).ok_or(InlineError::Refused {
+        let caller = nodes.get(parent).ok_or(missing(node.site, "missing parent node"))?;
+        let site = call_site(caller.view, node.site).ok_or(InlineError::Refused {
             inst: node.site, what: "missing spliced call arguments",
         })?;
+        if child >= frames.len() {
+            return Err(missing(node.site, "missing child frame"));
+        }
         let (parents, rest) = frames.split_at_mut(child);
-        let values = &mut rest[0].values;
+        let values = &mut rest.first_mut().ok_or(missing(node.site, "missing child frame"))?.values;
         let plant = cfg!(test) && swap && child == 1 && site.args.len() >= 2;
         for (k, &arg) in site.args.iter().enumerate() {
-            if values[k] == NONE {
-                let source = if plant && k < 2 { site.args[1 - k] } else { arg };
-                values[k] = parents[parent].values[source as usize];
+            let value = values.get_mut(k).ok_or(missing(node.site, "missing argument slot"))?;
+            if *value == NONE {
+                let source = if plant && k < 2 {
+                    *site.args.get(1 - k).ok_or(missing(node.site, "missing swapped argument"))?
+                } else {
+                    arg
+                };
+                *value = *parents.get(parent).and_then(|p| p.values.get(source as usize))
+                    .ok_or(missing(node.site, "invalid argument source"))?;
             }
         }
     }
     // Every value and block named in a copied operand becomes its number here.
     for fixup in fixups.iter() {
         let word = match fixup.in_data {
-            true => &mut out.data[fixup.place as usize],
-            false => &mut out.extra[fixup.place as usize],
-        };
-        let frame = &frames[fixup.frame as usize];
+            true => out.data.get_mut(fixup.place as usize),
+            false => out.extra.get_mut(fixup.place as usize),
+        }.ok_or(missing(fixup.place as usize, "missing fixup destination"))?;
+        let frame = frames.get(fixup.frame as usize)
+            .ok_or(missing(fixup.place as usize, "missing fixup frame"))?;
         let to = match fixup.fix {
             Fix::Value => frame.values.get(*word as usize).copied(),
             Fix::Block => frame.blocks.get(*word as usize).copied(),

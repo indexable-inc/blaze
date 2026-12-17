@@ -367,22 +367,17 @@ impl IndirectSiteEntry {
                 *slot = IndirectTargetCount::EMPTY;
             }
         }
-        if self.top_targets[0].count > 0
-            && self.top_targets[1].count > 0
-            && self.top_targets[0].target == self.top_targets[1].target
-        {
-            self.top_targets[0].count =
-                self.top_targets[0].count.saturating_add(self.top_targets[1].count);
-            self.top_targets[1] = IndirectTargetCount::EMPTY;
+        let [a, b] = &mut self.top_targets;
+        if a.count > 0 && b.count > 0 && a.target == b.target {
+            a.count = a.count.saturating_add(b.count);
+            *b = IndirectTargetCount::EMPTY;
         }
-        let a = self.top_targets[0];
-        let b = self.top_targets[1];
         let swap = b.count > a.count || (b.count == a.count && b.count > 0 && b.target < a.target);
         if swap {
-            self.top_targets.swap(0, 1);
+            core::mem::swap(a, b);
         }
-        let first = self.top_targets[0].count;
-        let second = self.top_targets[1].count;
+        let first = a.count;
+        let second = b.count;
         if let Some(sum) = first.checked_add(second) {
             self.total_count = self.total_count.max(sum);
         } else {
@@ -390,8 +385,8 @@ impl IndirectSiteEntry {
             // ratio within the saturated total, assigning the remainder to the leader.
             let sum = u128::from(first) + u128::from(second);
             let runner_up = scale_count(second, u64::MAX, sum).max(1);
-            self.top_targets[0].count = u64::MAX - runner_up;
-            self.top_targets[1].count = runner_up;
+            a.count = u64::MAX - runner_up;
+            b.count = runner_up;
             self.total_count = u64::MAX;
         }
     }
@@ -400,8 +395,7 @@ impl IndirectSiteEntry {
     /// `BPG1` records without silent repair, Rule 3).
     #[inline]
     pub fn is_canonical(&self) -> bool {
-        let t0 = self.top_targets[0];
-        let t1 = self.top_targets[1];
+        let [t0, t1] = &self.top_targets;
         if self.total_count == 0 || t0.count == 0 {
             return false;
         }
@@ -439,9 +433,9 @@ impl IndirectSiteEntry {
     /// Merges `other` (for the same `(caller, site_inst)`) into `self`, preserving the top 2
     /// hottest targets deterministically.
     pub fn merge_with(&mut self, other: &Self) {
-        let mut targets = [
-            self.top_targets[0], self.top_targets[1], other.top_targets[0], other.top_targets[1],
-        ];
+        let [a, b] = self.top_targets;
+        let [c, d] = other.top_targets;
+        let mut targets = [a, b, c, d];
         self.merge_targets(&mut targets, u128::from(self.total_count) + u128::from(other.total_count));
     }
 
@@ -449,26 +443,27 @@ impl IndirectSiteEntry {
     // its observations makes the result depend on the order of equal site keys.
     fn merge_targets(&mut self, targets: &mut [IndirectTargetCount], total: u128) {
         targets.sort_unstable_by_key(|t| t.target);
-        let mut best = [(0u128, BodyId([0; 32])); MAX_INDIRECT_TARGETS];
-        let mut i = 0;
-        while i < targets.len() {
-            let target = targets[i].target;
-            let mut count = 0u128;
-            while i < targets.len() && targets[i].target == target {
-                count += u128::from(targets[i].count);
-                i += 1;
+        let mut first = (0u128, BodyId([0; 32]));
+        let mut second = first;
+        let mut observations = targets.iter().peekable();
+        while let Some(entry) = observations.next() {
+            let target = entry.target;
+            let mut count = u128::from(entry.count);
+            while let Some(next) = observations.next_if(|next| next.target == target) {
+                count += u128::from(next.count);
             }
             // Strict comparisons retain ascending BodyId on ties.
-            if count > best[0].0 {
-                best[1] = best[0];
-                best[0] = (count, target);
-            } else if count > best[1].0 {
-                best[1] = (count, target);
+            if count > first.0 {
+                second = first;
+                first = (count, target);
+            } else if count > second.0 {
+                second = (count, target);
             }
         }
-        let total = total.max(best[0].0 + best[1].0);
+        let top_sum = first.0 + second.0;
+        let total = total.max(top_sum);
         self.total_count = u64::try_from(total).unwrap_or(u64::MAX);
-        for (slot, (count, target)) in self.top_targets.iter_mut().zip(best) {
+        for (slot, (count, target)) in self.top_targets.iter_mut().zip([first, second]) {
             let scaled = if total <= u128::from(u64::MAX) {
                 u64::try_from(count).unwrap_or(u64::MAX)
             } else if let Ok(n) = u64::try_from(count) {
@@ -487,8 +482,9 @@ impl IndirectSiteEntry {
             };
             *slot = IndirectTargetCount { target, count: scaled };
         }
-        if total > u128::from(u64::MAX) && total == best[0].0 + best[1].0 {
-            self.top_targets[0].count = u64::MAX - self.top_targets[1].count;
+        if total > u128::from(u64::MAX) && total == top_sum {
+            let [leader, runner_up] = &mut self.top_targets;
+            leader.count = u64::MAX - runner_up.count;
         }
         self.normalize();
     }
@@ -506,7 +502,8 @@ impl IndirectSiteEntry {
         }
         out.total_count = scale_count(out.total_count, decay_num, den);
         out.normalize();
-        if out.total_count == 0 || out.top_targets[0].count == 0 {
+        let [leader, _] = &out.top_targets;
+        if out.total_count == 0 || leader.count == 0 {
             None
         } else {
             Some(out)
@@ -580,121 +577,127 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
     ) -> PgoSiteTable<A> {
         let mut sites = OwnVec::with_capacity_in(raw_sites.len(), alloc);
         sites.extend_from_slice(raw_sites);
-        sites.sort_unstable_by(|a, b| a.caller.cmp(&b.caller).then_with(|| a.site_inst.cmp(&b.site_inst)));
-        // Coalesce duplicate `(caller, site_inst)` keys in-place.
-        let mut write = 0usize;
-        for read in 0..sites.len() {
-            let entry = sites[read];
-            if write > 0
-                && sites[write - 1].caller == entry.caller
-                && sites[write - 1].site_inst == entry.site_inst
-            {
-                sites[write - 1].weight = sites[write - 1].weight.saturating_add(entry.weight);
-            } else {
-                sites[write] = entry;
-                write += 1;
-            }
-        }
-        sites.truncate(write);
-
-        let mut total_site_weight = 0u64;
-        for e in sites.iter() {
-            total_site_weight = total_site_weight.saturating_add(e.weight);
-        }
-
         let mut bodies = OwnVec::with_capacity_in(raw_bodies.len(), alloc);
         bodies.extend_from_slice(raw_bodies);
-        bodies.sort_unstable_by(|a, b| a.body.cmp(&b.body));
-        let mut bwrite = 0usize;
-        for read in 0..bodies.len() {
-            let entry = bodies[read];
-            if bwrite > 0 && bodies[bwrite - 1].body == entry.body {
-                bodies[bwrite - 1].weight = bodies[bwrite - 1].weight.saturating_add(entry.weight);
-            } else {
-                bodies[bwrite] = entry;
-                bwrite += 1;
-            }
-        }
-        bodies.truncate(bwrite);
-
-        let mut total_body_weight = 0u64;
-        for b in bodies.iter() {
-            total_body_weight = total_body_weight.saturating_add(b.weight);
-        }
-
         let mut indirect_sites = OwnVec::with_capacity_in(raw_indirect.len(), alloc);
         for &(mut entry) in raw_indirect {
             entry.normalize();
-            if entry.total_count > 0 && entry.top_targets[0].count > 0 {
+            let [first, _] = entry.top_targets;
+            if entry.total_count > 0 && first.count > 0 {
                 indirect_sites.push(entry);
             }
         }
-        indirect_sites.sort_unstable_by(|a, b| {
-            a.caller.cmp(&b.caller).then_with(|| a.site_inst.cmp(&b.site_inst))
-        });
-        let mut iwrite = 0usize;
-        let mut candidates = OwnVec::<IndirectTargetCount, A>::new_in(alloc);
-        let mut read = 0;
-        while read < indirect_sites.len() {
-            let mut entry = indirect_sites[read];
-            let start = read;
-            read += 1;
-            while read < indirect_sites.len()
-                && indirect_sites[read].caller == entry.caller
-                && indirect_sites[read].site_inst == entry.site_inst
-            {
-                read += 1;
-            }
-            if read - start == 2 {
-                entry.merge_with(&indirect_sites[start + 1]);
-            } else if read - start > 2 {
-                candidates.clear();
-                let mut total = 0u128;
-                for row in &indirect_sites.as_slice()[start..read] {
-                    total += u128::from(row.total_count);
-                    candidates.extend_from_slice(&row.top_targets);
-                }
-                entry.merge_targets(candidates.as_mut_slice(), total);
-            }
-            indirect_sites[iwrite] = entry;
-            iwrite += 1;
-        }
-        indirect_sites.truncate(iwrite);
-
         let mut identities = OwnVec::with_capacity_in(raw_identities.len(), alloc);
         for &id in raw_identities {
             if id.is_valid() {
                 identities.push(id);
             }
         }
+
+        match Self::canonicalize::<core::convert::Infallible>(
+            sites,
+            bodies,
+            indirect_sites,
+            identities,
+            default_weight,
+            alloc,
+            |candidates, targets| {
+                candidates.extend_from_slice(targets);
+                Ok(())
+            },
+        ) {
+            Ok(table) => table,
+            Err(never) => match never {},
+        }
+    }
+
+    // Both callers supply normalized, nonempty indirect rows and valid identities.
+    // Decode reuses its validated buffers and can report failures growing scratch.
+    fn canonicalize<E>(
+        mut sites: OwnVec<SiteEntry, A>,
+        mut bodies: OwnVec<BodyWeight, A>,
+        mut indirect_sites: OwnVec<IndirectSiteEntry, A>,
+        mut identities: OwnVec<BodyIdentity, A>,
+        default_weight: u64,
+        alloc: A,
+        mut append: impl FnMut(&mut OwnVec<IndirectTargetCount, A>, &[IndirectTargetCount]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        sites.sort_unstable_by(|a, b| a.caller.cmp(&b.caller).then_with(|| a.site_inst.cmp(&b.site_inst)));
+        // Coalesce duplicate `(caller, site_inst)` keys in-place.
+        sites.dedup_by(|entry, kept| {
+            if (entry.caller, entry.site_inst) != (kept.caller, kept.site_inst) {
+                return false;
+            }
+            kept.weight = kept.weight.saturating_add(entry.weight);
+            true
+        });
+
+        let mut total_site_weight = 0u64;
+        for e in sites.iter() {
+            total_site_weight = total_site_weight.saturating_add(e.weight);
+        }
+
+        bodies.sort_unstable_by(|a, b| a.body.cmp(&b.body));
+        bodies.dedup_by(|entry, kept| {
+            if entry.body != kept.body {
+                return false;
+            }
+            kept.weight = kept.weight.saturating_add(entry.weight);
+            true
+        });
+
+        let mut total_body_weight = 0u64;
+        for b in bodies.iter() {
+            total_body_weight = total_body_weight.saturating_add(b.weight);
+        }
+
+        indirect_sites.sort_unstable_by(|a, b| {
+            a.caller.cmp(&b.caller).then_with(|| a.site_inst.cmp(&b.site_inst))
+        });
+        // Rank the whole run in its first row before discarding any candidates.
+        let mut candidates = OwnVec::<IndirectTargetCount, A>::new_in(alloc);
+        let mut rows = indirect_sites.as_mut_slice().iter_mut().peekable();
+        while let Some(entry) = rows.next() {
+            let key = (entry.caller, entry.site_inst);
+            let same_site = |row: &&mut IndirectSiteEntry| (row.caller, row.site_inst) == key;
+            if let Some(second) = rows.next_if(same_site) {
+                if rows.peek().is_some_and(same_site) {
+                    candidates.clear();
+                    append(&mut candidates, &entry.top_targets)?;
+                    append(&mut candidates, &second.top_targets)?;
+                    let mut total = u128::from(entry.total_count) + u128::from(second.total_count);
+                    while let Some(row) = rows.next_if(same_site) {
+                        total += u128::from(row.total_count);
+                        append(&mut candidates, &row.top_targets)?;
+                    }
+                    entry.merge_targets(candidates.as_mut_slice(), total);
+                } else {
+                    entry.merge_with(second);
+                }
+            }
+        }
+        indirect_sites.dedup_by_key(|row| (row.caller, row.site_inst));
+
         identities.sort_unstable_by(|a, b| {
             a.body
                 .cmp(&b.body)
                 .then_with(|| a.item_path_hash.cmp(&b.item_path_hash))
                 .then_with(|| a.cfg_shape_digest.cmp(&b.cfg_shape_digest))
         });
-        let mut id_write = 0usize;
-        for read in 0..identities.len() {
-            let entry = identities[read];
-            if id_write > 0 && identities[id_write - 1].body == entry.body {
-                if identities[id_write - 1].item_path_hash == [0u8; 32]
-                    && entry.item_path_hash != [0u8; 32]
-                {
-                    identities[id_write - 1].item_path_hash = entry.item_path_hash;
-                }
-                if identities[id_write - 1].cfg_shape_digest == [0u8; 32]
-                    && entry.cfg_shape_digest != [0u8; 32]
-                {
-                    identities[id_write - 1].cfg_shape_digest = entry.cfg_shape_digest;
-                }
-            } else {
-                identities[id_write] = entry;
-                id_write += 1;
+        identities.dedup_by(|entry, kept| {
+            if entry.body != kept.body {
+                return false;
             }
-        }
-        identities.truncate(id_write);
+            if kept.item_path_hash == [0u8; 32] {
+                kept.item_path_hash = entry.item_path_hash;
+            }
+            if kept.cfg_shape_digest == [0u8; 32] {
+                kept.cfg_shape_digest = entry.cfg_shape_digest;
+            }
+            true
+        });
 
-        PgoSiteTable {
+        Ok(PgoSiteTable {
             sites,
             bodies,
             indirect_sites,
@@ -702,24 +705,23 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             default_weight,
             total_site_weight,
             total_body_weight,
-        }
+        })
     }
 
     /// Returns the recorded body-level weight of `body`, falling back to the sum of its call-site
     /// weights if no explicit body weight was supplied.
     pub fn body_weight(&self, body: BodyId) -> u64 {
-        if let Ok(idx) = self.bodies.binary_search_by_key(&body, |b| b.body) {
-            return self.bodies[idx].weight;
+        let idx = self.bodies.partition_point(|b| b.body < body);
+        if let Some(entry) = self.bodies.get(idx).filter(|b| b.body == body) {
+            return entry.weight;
         }
         // Sum recorded call-site weights belonging to `body`.
         let start = self.sites.partition_point(|e| e.caller < body);
-        let mut sum = 0u64;
-        let mut i = start;
-        while i < self.sites.len() && self.sites[i].caller == body {
-            sum = sum.saturating_add(self.sites[i].weight);
-            i += 1;
-        }
-        sum
+        self.sites
+            .iter()
+            .skip(start)
+            .take_while(|s| s.caller == body)
+            .fold(0u64, |sum, s| sum.saturating_add(s.weight))
     }
 
     #[inline]
@@ -755,8 +757,8 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
     /// Looks up the recorded [`BodyIdentity`] metadata for `body`, if present.
     #[inline]
     pub fn identity_of(&self, body: BodyId) -> Option<BodyIdentity> {
-        let idx = self.identities.binary_search_by_key(&body, |id| id.body).ok()?;
-        self.identities.get(idx).copied()
+        let idx = self.identities.partition_point(|id| id.body < body);
+        self.identities.get(idx).filter(|id| id.body == body).copied()
     }
 
     /// Deterministic, zero-allocation 2-tier Wax/BOLT-style stale-profile matcher over this
@@ -951,14 +953,11 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
                 continue;
             }
             let s_start = self.sites.partition_point(|e| e.caller < m.matched_body);
-            let mut s_i = s_start;
-            while s_i < self.sites.len() && self.sites[s_i].caller == m.matched_body {
-                let s = self.sites[s_i];
+            for s in self.sites.iter().skip(s_start).take_while(|s| s.caller == m.matched_body) {
                 let w = policy.decay_weight(s.weight, m.confidence);
                 if w > 0 {
                     raw_sites.push(SiteEntry { caller: cur_body, site_inst: s.site_inst, weight: w });
                 }
-                s_i += 1;
             }
 
             let pm = u64::from(policy.permille(m.confidence));
@@ -1013,20 +1012,15 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
     /// Returns the sorted slice of indirect / vtable call-site profiles belonging to `caller`.
     pub fn indirect_sites_for(&self, caller: BodyId) -> &[IndirectSiteEntry] {
         let start = self.indirect_sites.partition_point(|e| e.caller < caller);
-        let mut end = start;
-        while end < self.indirect_sites.len() && self.indirect_sites[end].caller == caller {
-            end += 1;
-        }
-        &self.indirect_sites[start..end]
+        let end = self.indirect_sites.partition_point(|e| e.caller <= caller);
+        self.indirect_sites.get(start..end).unwrap_or_default()
     }
 
     /// Looks up one indirect / vtable call-site observation for `(caller, site_inst)`.
     pub fn indirect_site(&self, caller: BodyId, site_inst: u32) -> Option<&IndirectSiteEntry> {
-        let idx = self
-            .indirect_sites
-            .binary_search_by(|e| e.caller.cmp(&caller).then_with(|| e.site_inst.cmp(&site_inst)))
-            .ok()?;
-        self.indirect_sites.get(idx)
+        let key = (caller, site_inst);
+        let idx = self.indirect_sites.partition_point(|e| (e.caller, e.site_inst) < key);
+        self.indirect_sites.get(idx).filter(|e| (e.caller, e.site_inst) == key)
     }
 
     /// Coarse PGO tier bucket of `body` (for joining into content-addressed JIT/export code keys).
@@ -1073,7 +1067,8 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         alloc: A,
     ) -> PgoSiteTable<A> {
         let den = u128::from(decay_den);
-        let mut merged_sites = OwnVec::with_capacity_in(self.sites.len() + fresh.sites.len(), alloc);
+        let mut merged_sites =
+            OwnVec::with_capacity_in(self.sites.len().saturating_add(fresh.sites.len()), alloc);
         for s in self.sites.iter() {
             let decayed = scale_count(s.weight, decay_num, den);
             if decayed > 0 {
@@ -1082,7 +1077,8 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         }
         merged_sites.extend_from_slice(&fresh.sites);
 
-        let mut merged_bodies = OwnVec::with_capacity_in(self.bodies.len() + fresh.bodies.len(), alloc);
+        let mut merged_bodies =
+            OwnVec::with_capacity_in(self.bodies.len().saturating_add(fresh.bodies.len()), alloc);
         for b in self.bodies.iter() {
             let decayed = scale_count(b.weight, decay_num, den);
             if decayed > 0 {
@@ -1091,8 +1087,10 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         }
         merged_bodies.extend_from_slice(&fresh.bodies);
 
-        let mut merged_indirect =
-            OwnVec::with_capacity_in(self.indirect_sites.len() + fresh.indirect_sites.len(), alloc);
+        let mut merged_indirect = OwnVec::with_capacity_in(
+            self.indirect_sites.len().saturating_add(fresh.indirect_sites.len()),
+            alloc,
+        );
         for ind in self.indirect_sites.iter() {
             if let Some(decayed) = ind.decayed(decay_num, decay_den) {
                 merged_indirect.push(decayed);
@@ -1100,8 +1098,10 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         }
         merged_indirect.extend_from_slice(&fresh.indirect_sites);
 
-        let mut merged_identities =
-            OwnVec::with_capacity_in(self.identities.len() + fresh.identities.len(), alloc);
+        let mut merged_identities = OwnVec::with_capacity_in(
+            self.identities.len().saturating_add(fresh.identities.len()),
+            alloc,
+        );
         merged_identities.extend_from_slice(&fresh.identities);
         for &id in self.identities.iter() {
             if fresh.identity_of(id.body).is_none() {
@@ -1130,11 +1130,11 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         const TRAILER_BYTES: usize = 32;
 
         let total = HEADER_BYTES
-            + self.sites.len() * SITE_BYTES
-            + self.bodies.len() * BODY_BYTES
-            + self.indirect_sites.len() * INDIRECT_BYTES
-            + self.identities.len() * IDENTITY_BYTES
-            + TRAILER_BYTES;
+            .saturating_add(self.sites.len().saturating_mul(SITE_BYTES))
+            .saturating_add(self.bodies.len().saturating_mul(BODY_BYTES))
+            .saturating_add(self.indirect_sites.len().saturating_mul(INDIRECT_BYTES))
+            .saturating_add(self.identities.len().saturating_mul(IDENTITY_BYTES))
+            .saturating_add(TRAILER_BYTES);
         let mut out = OwnVec::with_capacity_in(total, alloc);
         out.extend_from_slice(&PGO_MAGIC);
         out.extend_from_slice(&PGO_VERSION.to_le_bytes());
@@ -1249,20 +1249,23 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             return Err(PgoRecordError::BadDigest);
         }
 
-        let mut raw_sites = OwnVec::with_capacity_in(nsites, alloc);
+        let mut raw_sites = OwnVec::try_with_capacity_in(nsites, alloc)
+            .map_err(|_| PgoRecordError::LimitExceeded)?;
         for _ in 0..nsites {
             let caller = take(&mut input)?;
             let site_inst = u32::from_le_bytes(take(&mut input)?);
             let weight = u64::from_le_bytes(take(&mut input)?);
             raw_sites.push(SiteEntry { caller: BodyId(caller), site_inst, weight });
         }
-        let mut raw_bodies = OwnVec::with_capacity_in(nbodies, alloc);
+        let mut raw_bodies = OwnVec::try_with_capacity_in(nbodies, alloc)
+            .map_err(|_| PgoRecordError::LimitExceeded)?;
         for _ in 0..nbodies {
             let body = take(&mut input)?;
             let weight = u64::from_le_bytes(take(&mut input)?);
             raw_bodies.push(BodyWeight { body: BodyId(body), weight });
         }
-        let mut raw_indirect = OwnVec::with_capacity_in(nindirect, alloc);
+        let mut raw_indirect = OwnVec::try_with_capacity_in(nindirect, alloc)
+            .map_err(|_| PgoRecordError::LimitExceeded)?;
         for _ in 0..nindirect {
             let caller = take(&mut input)?;
             let site_inst = u32::from_le_bytes(take(&mut input)?);
@@ -1284,7 +1287,8 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             }
             raw_indirect.push(entry);
         }
-        let mut raw_identities = OwnVec::with_capacity_in(nidentities, alloc);
+        let mut raw_identities = OwnVec::try_with_capacity_in(nidentities, alloc)
+            .map_err(|_| PgoRecordError::LimitExceeded)?;
         for _ in 0..nidentities {
             let identity = BodyIdentity {
                 body: BodyId(take(&mut input)?),
@@ -1299,14 +1303,17 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         if !input.is_empty() {
             return Err(PgoRecordError::LengthMismatch);
         }
-        Ok(PgoSiteTable::new_with_identities_in(
-            &raw_sites,
-            &raw_bodies,
-            &raw_indirect,
-            &raw_identities,
+        Self::canonicalize(
+            raw_sites,
+            raw_bodies,
+            raw_indirect,
+            raw_identities,
             default_weight,
             alloc,
-        ))
+            |candidates, targets| {
+                candidates.try_extend_from_slice(targets).map_err(|_| PgoRecordError::LimitExceeded)
+            },
+        )
     }
 }
 
@@ -1314,10 +1321,12 @@ impl<A: Allocator> PgoSiteTable<A> {
     /// Weight of a direct call, or the configured default for an unobserved site.
     #[inline]
     pub fn site_weight(&self, caller: BodyId, site_inst: u32) -> u64 {
-        match self.sites.binary_search_by(|e| e.caller.cmp(&caller).then_with(|| e.site_inst.cmp(&site_inst))) {
-            Ok(idx) => self.sites[idx].weight,
-            Err(_) => self.default_weight,
-        }
+        let key = (caller, site_inst);
+        let idx = self.sites.partition_point(|e| (e.caller, e.site_inst) < key);
+        self.sites
+            .get(idx)
+            .filter(|e| (e.caller, e.site_inst) == key)
+            .map_or(self.default_weight, |e| e.weight)
     }
 }
 

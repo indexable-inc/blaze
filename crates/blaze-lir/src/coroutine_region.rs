@@ -30,7 +30,7 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, filled, successors};
+use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, filled, index_word, successors, zero_words};
 use crate::func::{NONE, SlotId};
 use crate::op::MemoryRole;
 use crate::{Block, Op, Ty};
@@ -54,7 +54,7 @@ impl Region {
     /// Named fields are bounded by `end` in `kept_by_name`. Keep the entire tag
     /// after that interval, including any fields without a corresponding LIR slot.
     pub(super) fn validate_tag(self, prefix_size: u32, ty: Ty, tag_align: u8, points: u32) -> Result<(), CoroutineError> {
-        let bytes = 1u32 << tag_align;
+        let bytes = 1u32.checked_shl(u32::from(tag_align)).ok_or(CoroutineError::RegionTag { points })?;
         if self.tag_ty != ty
             || prefix_size > self.start
             || self.start > self.end
@@ -102,7 +102,11 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
     let view = &body.view;
     let blocks = view.blocks();
     let slots = view.slots.len();
-    let held = |b: usize| body.in_poll[b] || body.in_drop[b];
+    let held = |b: usize| -> Result<bool, CoroutineError> {
+        let poll = *body.in_poll.get(b).ok_or(CoroutineError::TooLarge)?;
+        let drop_path = *body.in_drop.get(b).ok_or(CoroutineError::TooLarge)?;
+        Ok(poll || drop_path)
+    };
     let mut out = filled(slots, false, alloc);
     if slots == 0 || body.suspends.is_empty() {
         return Ok(out);
@@ -114,20 +118,28 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
     // the value stored), `memcpy`/`memmove`/`memcmp` through it (operands 0 and 1), and
     // `memset` through it (operand 0) only read or write the slot's bytes and keep it
     // unescaped.
-    for b in (0..blocks).filter(|&b| held(b)) {
-        for at in view.block(Block(b as u32)) {
+    for b in 0..blocks {
+        if !held(b)? {
+            continue;
+        }
+        for at in view.block(Block(index_word(b)?)) {
             let op = view.op(at);
             let mut k = 0usize;
-            view.each_value(at, |v| {
+            let mut escape = Ok(());
+            view.try_each_value(at, |v| {
                 let through = (op == Op::Load && k == 0)
                     || (op == Op::Store && k == 1)
                     || (matches!(op, Op::Memcpy | Op::Memmove | Op::Memcmp) && (k == 0 || k == 1))
                     || (op == Op::Memset && k == 0);
                 if !through && view.op(v as usize) == Op::SlotAddr {
-                    out[view.data[v as usize] as usize] = true;
+                    match view.data.get(v as usize).and_then(|&s| out.get_mut(s as usize)) {
+                        Some(escaped) => *escaped = true,
+                        None => escape = Err(CoroutineError::TooLarge),
+                    }
                 }
-                k += 1;
-            });
+                k = k.saturating_add(1);
+            }).ok_or(CoroutineError::TooLarge)?;
+            escape?;
         }
     }
     // Forward may-reach over unescaped slots from every suspend's resume and cancel block:
@@ -135,16 +147,10 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
     // unoverwritten at entry to block `b`.
     let words = crate::arith::ceil_div_usize(slots, 64);
     let ptr_bits = view.head.ptr_bits;
-    let bit_get = |bits: &[u64], s: usize| bits.get(s / 64).is_some_and(|&w| w & (1u64 << (s % 64)) != 0);
-    let bit_set = |bits: &mut [u64], s: usize| {
-        if let Some(w) = bits.get_mut(s / 64) {
-            *w |= 1u64 << (s % 64);
-        }
-    };
-    let bit_clear = |bits: &mut [u64], s: usize| {
-        if let Some(w) = bits.get_mut(s / 64) {
-            *w &= !(1u64 << (s % 64));
-        }
+    let bit_clear = |bits: &mut [u64], s: usize| -> Result<(), CoroutineError> {
+        let word = bits.get_mut(s / 64).ok_or(CoroutineError::TooLarge)?;
+        *word &= !(1u64 << (s % 64));
+        Ok(())
     };
     let union_into = |dst: &mut [u64], src: &[u64]| {
         let mut grew = false;
@@ -155,72 +161,87 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
         }
         grew
     };
-    let mut unescaped = filled(words, 0u64, alloc);
+    let mut unescaped = zero_words(1, words, alloc)?;
     for (s, &escaped) in out.iter().enumerate() {
         if !escaped {
-            bit_set(&mut unescaped, s);
+            *unescaped.get_mut(s / 64).ok_or(CoroutineError::TooLarge)? |= 1u64 << (s % 64);
         }
     }
-    let mut live_in = filled(blocks * words, 0u64, alloc);
+    let mut live_in = zero_words(blocks, words, alloc)?;
+    let row_range = |b: usize| -> Result<core::ops::Range<usize>, CoroutineError> {
+        let start = b.checked_mul(words).ok_or(CoroutineError::TooLarge)?;
+        let end = start.checked_add(words).ok_or(CoroutineError::TooLarge)?;
+        Ok(start..end)
+    };
     let mut queued = filled(blocks, false, alloc);
     let mut work: blaze_own::Vec<Block, A> = blaze_own::Vec::new_in(*alloc);
-    for s in body.suspends.iter() {
-        for b in [Block(s.resume), Block(s.cancel)] {
-            let bi = b.index();
-            if !held(bi) {
-                continue;
-            }
-            let Some(row) = live_in.get_mut(bi * words..(bi + 1) * words) else {
-                continue;
-            };
-            if union_into(row, &unescaped) && !queued[bi] {
-                queued[bi] = true;
-                work.push(b);
+    let enqueue = |b: Block, src: &[u64], live_in: &mut [u64], queued: &mut [bool],
+                   work: &mut blaze_own::Vec<Block, A>| -> Result<(), CoroutineError> {
+        let bi = b.index();
+        if held(bi)? {
+            let row = live_in.get_mut(row_range(bi)?).ok_or(CoroutineError::TooLarge)?;
+            let pending = queued.get_mut(bi).ok_or(CoroutineError::TooLarge)?;
+            if union_into(row, src) && !*pending {
+                *pending = true;
+                work.try_push(b).map_err(|_| CoroutineError::TooLarge)?;
             }
         }
+        Ok(())
+    };
+    for s in body.suspends.iter() {
+        for b in [Block(s.resume), Block(s.cancel)] {
+            enqueue(b, &unescaped, &mut live_in, &mut queued, &mut work)?;
+        }
     }
-    let mut cur = filled(words, 0u64, alloc);
-    let slot_of = |v: crate::Value| -> Option<usize> {
+    let mut cur = zero_words(1, words, alloc)?;
+    let slot_of = |v: crate::Value| -> Result<Option<usize>, CoroutineError> {
         let ix = v.index();
-        (view.op(ix) == Op::SlotAddr).then(|| view.data.get(ix).copied().and_then(|d| usize::try_from(d).ok())).flatten()
+        if view.op(ix) != Op::SlotAddr {
+            return Ok(None);
+        }
+        let id = *view.data.get(ix).ok_or(CoroutineError::TooLarge)?;
+        let s = SlotId(id).index();
+        if s >= slots {
+            return Err(CoroutineError::SlotName { slot: id });
+        }
+        Ok(Some(s))
     };
     let slot_size = |s: usize| -> Option<u32> { view.slots.get(s).map(|slot| slot.size) };
     let iconst_u32 = |v: crate::Value| -> Option<u32> {
         let ix = v.index();
         (view.op(ix) == Op::Iconst)
-            .then(|| view.data.get(ix).copied().filter(|&n| n <= i32::MAX as u32))
+            .then(|| view.data.get(ix).copied().filter(|&n| i32::try_from(n).is_ok()))
             .flatten()
     };
-    let mark_read = |out: &mut [bool], cur: &[u64], s: usize| {
-        if let Some(slot_out) = out.get_mut(s).filter(|_| bit_get(cur, s)) {
-            *slot_out = true;
-        }
+    let mark_read = |out: &mut [bool], cur: &[u64], s: usize| -> Result<(), CoroutineError> {
+        let word = *cur.get(s / 64).ok_or(CoroutineError::TooLarge)?;
+        let slot = out.get_mut(s).ok_or(CoroutineError::TooLarge)?;
+        *slot |= word & (1u64 << (s % 64)) != 0;
+        Ok(())
     };
     while let Some(b) = work.pop() {
         let bi = b.index();
-        queued[bi] = false;
-        let Some(row) = live_in.get(bi * words..(bi + 1) * words) else {
-            continue;
-        };
+        *queued.get_mut(bi).ok_or(CoroutineError::TooLarge)? = false;
+        let row = live_in.get(row_range(bi)?).ok_or(CoroutineError::TooLarge)?;
         cur.copy_from_slice(row);
         for at in view.block(b) {
             let op = view.op(at);
             match op.memory_role() {
                 MemoryRole::Load => {
                     let mut o = view.operands(at);
-                    if let Some(s) = slot_of(o.value()) {
-                        mark_read(&mut out, &cur, s);
+                    if let Some(s) = slot_of(o.value())? {
+                        mark_read(&mut out, &cur, s)?;
                     }
                 }
                 MemoryRole::Store => {
                     let mut o = view.operands(at);
                     let val = o.value();
                     let ptr = o.value();
-                    let off = o.imm() as i32;
-                    if let (Some(s), Some(&raw_ty)) = (slot_of(ptr), view.tys.get(val.index())) {
+                    let off = o.imm();
+                    if let (Some(s), Some(&raw_ty)) = (slot_of(ptr)?, view.tys.get(val.index())) {
                         let bits = Ty(raw_ty).bits(ptr_bits);
                         if off == 0 && bits >= 8 && slot_size(s).is_some_and(|size| bits / 8 >= size) {
-                            bit_clear(&mut cur, s);
+                            bit_clear(&mut cur, s)?;
                         }
                     }
                 }
@@ -230,27 +251,27 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
                     let src_or_byte = o.value();
                     let len = o.value();
                     if op != Op::Memset {
-                        if let Some(s) = slot_of(src_or_byte) {
-                            mark_read(&mut out, &cur, s);
+                        if let Some(s) = slot_of(src_or_byte)? {
+                            mark_read(&mut out, &cur, s)?;
                         }
                     }
-                    if let (Some(s), Some(n)) = (slot_of(dst), iconst_u32(len)) {
+                    if let (Some(s), Some(n)) = (slot_of(dst)?, iconst_u32(len)) {
                         if slot_size(s).is_some_and(|size| n >= size) {
-                            bit_clear(&mut cur, s);
+                            bit_clear(&mut cur, s)?;
                         }
                     }
                 }
                 MemoryRole::Memcmp => {
                     let mut o = view.operands(at);
                     for p in [o.value(), o.value()] {
-                        if let Some(s) = slot_of(p) {
-                            mark_read(&mut out, &cur, s);
+                        if let Some(s) = slot_of(p)? {
+                            mark_read(&mut out, &cur, s)?;
                         }
                     }
                 }
                 MemoryRole::SlotLifetime => {
                     if op == Op::SlotDead {
-                        bit_clear(&mut cur, view.data[at] as usize);
+                        bit_clear(&mut cur, *view.data.get(at).ok_or(CoroutineError::TooLarge)? as usize)?;
                     }
                 }
                 MemoryRole::None
@@ -272,19 +293,13 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
         if view.op(term) == Op::Suspend {
             continue;
         }
+        let mut result = Ok(());
         successors(view, term, |to, _| {
-            let ti = to.index();
-            if !held(ti) {
-                return;
-            }
-            let Some(row) = live_in.get_mut(ti * words..(ti + 1) * words) else {
-                return;
-            };
-            if union_into(row, &cur) && !queued[ti] {
-                queued[ti] = true;
-                work.push(to);
+            if result.is_ok() {
+                result = enqueue(to, &cur, &mut live_in, &mut queued, &mut work);
             }
         })?;
+        result?;
     }
     Ok(out)
 }
@@ -307,53 +322,63 @@ pub(super) fn kept_by_name<A: Allocator + Copy>(
     let slots = view.slots.len();
     let mut kept = filled(slots, false, alloc);
     let mut at = filled(slots, NONE, alloc);
+    let mut by_offset = Vec::new_in(*alloc);
+    by_offset.try_reserve_exact(names.len().min(slots)).map_err(|_| CoroutineError::TooLarge)?;
     for n in names {
         let i = n.slot.index();
-        if i >= slots || at[i] != NONE {
-            return Err(CoroutineError::SlotName { slot: n.slot.0 });
+        let invalid = CoroutineError::SlotName { slot: n.slot.0 };
+        let offset = at.get_mut(i).ok_or(invalid)?;
+        let keep = kept.get_mut(i).ok_or(invalid)?;
+        if *keep {
+            return Err(invalid);
         }
-        let rec = view.slots[i];
+        let rec = view.slots.get(i).ok_or(invalid)?;
         let end = u64::from(n.offset) + u64::from(rec.size);
         let aligned = rec.align < 32 && n.offset % (1u32 << rec.align) == 0;
         if n.offset < region.start || end > u64::from(region.end) || !aligned {
             return Err(CoroutineError::NameOutside { slot: n.slot.0, offset: n.offset });
         }
-        at[i] = n.offset;
-        kept[i] = true;
+        *offset = n.offset;
+        *keep = true;
+        if rec.size > 0 {
+            by_offset.push((n.offset, n.slot.0, rec.size));
+        }
     }
-    let conflicts = super::overlap::conflicts(body, live, &kept, plant, alloc);
+    let conflicts = super::overlap::conflicts(body, live, &kept, plant, alloc)?;
     let mut ordinal = filled(slots, NONE, alloc);
     let mut n_kept = 0usize;
-    for (slot, &keep) in kept.iter().enumerate() {
+    for (ord, &keep) in ordinal.iter_mut().zip(kept.iter()) {
         if keep {
-            ordinal[slot] = n_kept as u32;
+            *ord = index_word(n_kept)?;
             n_kept += 1;
         }
     }
     let rw = crate::arith::ceil_div_usize(n_kept, 64);
     // Two named slots sharing bytes are allowed only when their LIR storage lifetimes never
     // overlap (`conflicts` bit clear); conflicting slots sharing bytes are refused by name.
-    let mut by_offset: Vec<(u32, u32), A> = Vec::with_capacity_in(names.len(), *alloc);
-    by_offset.extend(names.iter().filter(|n| view.slots[n.slot.index()].size > 0).map(|n| (n.offset, n.slot.0)));
     by_offset.sort_unstable();
-    for i in 0..by_offset.len() {
-        let (off_a, slot_a) = by_offset[i];
-        let end_a = u64::from(off_a) + u64::from(view.slots[slot_a as usize].size);
-        let ord_a = ordinal[slot_a as usize] as usize;
-        for &(off_b, slot_b) in &by_offset[i + 1..] {
+    for (i, &(off_a, slot_a, size)) in by_offset.iter().enumerate() {
+        let end_a = u64::from(off_a) + u64::from(size);
+        let ord_a = *ordinal.get(slot_a as usize).ok_or(CoroutineError::TooLarge)? as usize;
+        let start = ord_a.checked_mul(rw).ok_or(CoroutineError::TooLarge)?;
+        let row = conflicts.get(start..).and_then(|tail| tail.get(..rw)).ok_or(CoroutineError::TooLarge)?;
+        for &(off_b, slot_b, _) in by_offset.iter().skip(i + 1) {
             if u64::from(off_b) >= end_a {
                 break;
             }
-            let ord_b = ordinal[slot_b as usize] as usize;
-            if conflicts[ord_a * rw + ord_b / 64] & (1u64 << (ord_b % 64)) != 0 {
+            let ord_b = *ordinal.get(slot_b as usize).ok_or(CoroutineError::TooLarge)? as usize;
+            if *row.get(ord_b / 64).ok_or(CoroutineError::TooLarge)? & (1u64 << (ord_b % 64)) != 0 {
                 return Err(CoroutineError::NamesOverlap { a: slot_a, b: slot_b });
             }
         }
     }
     let reached = reached_after(body, alloc)?;
-    for i in 0..slots {
-        if lir_kept[i] && at[i] == NONE && reached[i] {
-            return Err(CoroutineError::UnnamedAcrossSuspend { slot: i as u32 });
+    if lir_kept.len() != slots || reached.len() != slots {
+        return Err(CoroutineError::TooLarge);
+    }
+    for (i, ((&live, &named), &read)) in lir_kept.iter().zip(kept.iter()).zip(reached.iter()).enumerate() {
+        if live && !named && read {
+            return Err(CoroutineError::UnnamedAcrossSuspend { slot: index_word(i)? });
         }
     }
     Ok((kept, at, conflicts))

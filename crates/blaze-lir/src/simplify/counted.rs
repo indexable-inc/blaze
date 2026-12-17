@@ -12,6 +12,26 @@ use super::{
 };
 use crate::{Block, Op, View, cfg::CfgAnalysis};
 
+/// Locate both words of the else-edge header after the then arguments.
+pub(super) fn else_edge_at(view: &View<'_>, branch: usize, then_count: usize) -> Option<usize> {
+    let start = branch.checked_add(3)?.checked_add(then_count)?;
+    view.extra.get(start..start.checked_add(2)?)?;
+    Some(start)
+}
+
+/// Validate the full edge payload before allocating from its encoded arity.
+pub(super) fn edge_args_in<A: Allocator>(
+    view: &View<'_>,
+    start: usize,
+    count: usize,
+    alloc: A,
+) -> Option<Vec<u32, A>> {
+    let args = view.extra.get(start..start.checked_add(count)?)?;
+    let mut result = Vec::with_capacity_in(args.len(), alloc);
+    result.extend_from_slice(args);
+    Some(result)
+}
+
 /// Bound CFG, instruction and variable-length operand scans before building
 /// analyses for bounds-check hoisting, fusion or interchange.
 pub(super) fn within_nest_budget(view: &View<'_>) -> bool {

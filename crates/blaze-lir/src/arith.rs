@@ -104,10 +104,15 @@ pub(crate) const fn sext(value: u128, width: u32) -> i128 {
         return 0;
     }
     if width >= 128 {
-        return value as i128;
+        return i128::from_ne_bytes(value.to_ne_bytes());
     }
     let shift = 128 - width;
-    ((value << shift) as i128) >> shift
+    i128::from_ne_bytes((value << shift).to_ne_bytes()) >> shift
+}
+
+/// Preserve the two's-complement bit pattern before masking to the result width.
+const fn signed_bits(value: i128) -> u128 {
+    u128::from_ne_bytes(value.to_ne_bytes())
 }
 
 const fn smin(width: u32) -> i128 {
@@ -139,7 +144,7 @@ pub(crate) const fn wide_mul(a: u128, b: u128) -> (u128, u128) {
 fn mulhi(a: u128, b: u128, width: u32, signed: bool) -> u128 {
     if width <= 64 {
         let product = match signed {
-            true => (sext(a, width) * sext(b, width) >> width) as u128,
+            true => signed_bits((sext(a, width) * sext(b, width)) >> width),
             false => (a * b) >> width,
         };
         return product & mask(width);
@@ -169,8 +174,8 @@ pub(crate) fn binary(op: Op, a: u128, b: u128, width: u32) -> Result<u128, Optio
     let m = mask(width);
     let (a, b) = (a & m, b & m);
     let (sa, sb) = (sext(a, width), sext(b, width));
-    let clamp = |value: i128| value.clamp(smin(width), smax(width)) as u128 & m;
-    let amount = (b % u128::from(width)) as u32;
+    let clamp = |value: i128| signed_bits(value.clamp(smin(width), smax(width))) & m;
+    let amount = low_u32(b % u128::from(width));
     Ok(match op {
         Op::Add => a.wrapping_add(b) & m,
         Op::Sub => a.wrapping_sub(b) & m,
@@ -179,15 +184,15 @@ pub(crate) fn binary(op: Op, a: u128, b: u128, width: u32) -> Result<u128, Optio
         Op::Udiv => a / b,
         Op::Urem => a % b,
         Op::Sdiv if sa == smin(width) && sb == -1 => return Err(Some(Trap::DivOverflow)),
-        Op::Sdiv => sa.wrapping_div(sb) as u128 & m,
+        Op::Sdiv => signed_bits(sa.wrapping_div(sb)) & m,
         // `MIN % -1` is 0, as Cranelift's `srem` gives.
-        Op::Srem => sa.wrapping_rem(sb) as u128 & m,
+        Op::Srem => signed_bits(sa.wrapping_rem(sb)) & m,
         Op::And => a & b,
         Op::Or => a | b,
         Op::Xor => a ^ b,
         Op::Shl => (a << amount) & m,
         Op::Lshr => a >> amount,
-        Op::Ashr => (sa >> amount) as u128 & m,
+        Op::Ashr => signed_bits(sa >> amount) & m,
         Op::Rotl | Op::Rotr if amount == 0 => a,
         Op::Rotl => ((a << amount) | (a >> (width - amount))) & m,
         Op::Rotr => ((a >> amount) | (a << (width - amount))) & m,
@@ -195,12 +200,12 @@ pub(crate) fn binary(op: Op, a: u128, b: u128, width: u32) -> Result<u128, Optio
         Op::Smulhi => mulhi(a, b, width, true),
         Op::Umin => a.min(b),
         Op::Umax => a.max(b),
-        Op::Smin => sa.min(sb) as u128 & m,
-        Op::Smax => sa.max(sb) as u128 & m,
+        Op::Smin => signed_bits(sa.min(sb)) & m,
+        Op::Smax => signed_bits(sa.max(sb)) & m,
         Op::UaddSat => a.saturating_add(b).min(m),
         Op::UsubSat => a.saturating_sub(b),
-        Op::SaddSat if width == 128 => sa.saturating_add(sb) as u128,
-        Op::SsubSat if width == 128 => sa.saturating_sub(sb) as u128,
+        Op::SaddSat if width == 128 => signed_bits(sa.saturating_add(sb)),
+        Op::SsubSat if width == 128 => signed_bits(sa.saturating_sub(sb)),
         Op::SaddSat => clamp(sa + sb),
         Op::SsubSat => clamp(sa - sb),
         int_unary!() | int_overflow!() | Op::Sext | Op::Zext | Op::Trunc | float_ops!() | other_ops!() => {
@@ -285,7 +290,7 @@ pub(crate) fn convert(op: Op, a: u128, from: u32, to: u32) -> Option<u128> {
         return None;
     }
     Some(match op {
-        Op::Sext => sext(a, from) as u128 & mask(to),
+        Op::Sext => signed_bits(sext(a, from)) & mask(to),
         Op::Zext | Op::Trunc => a & mask(to),
         int_binary!() | int_unary!() | int_overflow!() | float_ops!() | other_ops!() => {
             return None;
@@ -298,7 +303,7 @@ pub(crate) fn convert(op: Op, a: u128, from: u32, to: u32) -> Option<u128> {
 pub(crate) fn iconst_value(word: u32, width: u32) -> u128 {
     let value = match width {
         ..=32 => u128::from(word),
-        33.. => (word as i32 as i128) as u128,
+        33.. => signed_bits(i128::from(i32::from_ne_bytes(word.to_ne_bytes()))),
     };
     value & mask(width)
 }
@@ -314,8 +319,8 @@ pub(crate) fn wide_value(words: &[u32], width: u32) -> u128 {
 
 #[inline]
 pub(crate) fn low_u32(v: u128) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    let [a, b, c, d, ..] = v.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 #[inline]

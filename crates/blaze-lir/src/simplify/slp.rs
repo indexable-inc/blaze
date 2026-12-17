@@ -173,7 +173,7 @@ fn packed_input(view: &View<'_>, vals: &[u32], elem_ty: Ty) -> Option<SlpNode> {
     let hi = if ty == Ty::I128 {
         None
     } else if ty == Ty::I64 && vals.len() == 4 {
-        let high = extract(vals[2])?;
+        let high = extract(*vals.get(2)?)?;
         if Ty(at(view.tys, to_idx(high))) != Ty::I64 {
             return None;
         }
@@ -244,7 +244,7 @@ fn build_slp_tree<A: Allocator + Copy>(
                     return None;
                 }
                 let lanes_vals = vals.get(..lanes)?;
-                let v0 = vals[0];
+                let v0 = *lanes_vals.first()?;
                 // 1. All lanes identical -> `Splat`!
                 if lanes_vals.iter().all(|&v| v == v0) {
                     let idx = nodes.len();
@@ -279,12 +279,12 @@ fn build_slp_tree<A: Allocator + Copy>(
                     }
                     let at0 = to_idx(at(view.data, v0_idx));
                     let (base0, off0) =
-                        decompose_ptr_off(view, at(view.extra, at0), at(view.extra, at0 + 1) as i32);
+                        decompose_ptr_off(view, at(view.extra, at0), i32::from_ne_bytes(at(view.extra, at0 + 1).to_ne_bytes()));
                     let off0_i32 = i32::try_from(off0).ok()?;
                     for (k, &vk) in lanes_vals.iter().enumerate().skip(1) {
                         let atk = to_idx(at(view.data, to_idx(vk)));
                         let (bk, ok) =
-                            decompose_ptr_off(view, at(view.extra, atk), at(view.extra, atk + 1) as i32);
+                            decompose_ptr_off(view, at(view.extra, atk), i32::from_ne_bytes(at(view.extra, atk + 1).to_ne_bytes()));
                         let k_i64 = i64::try_from(k).ok()?;
                         if bk != base0 || ok != off0 + k_i64 * elem_bytes {
                             return None;
@@ -403,15 +403,13 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 i += 1;
                 continue;
             }
-            let (base0, off0) = decompose_ptr_off(&view, at(view.extra, at0 + 1), at(view.extra, at0 + 2) as i32);
+            let (base0, off0) = decompose_ptr_off(&view, at(view.extra, at0 + 1), i32::from_ne_bytes(at(view.extra, at0 + 2).to_ne_bytes()));
             let Ok(off0_i32) = i32::try_from(off0) else {
                 i += 1;
                 continue;
             };
-            let mut group = [0usize; 4];
-            let mut vals = [0u32; 4];
-            group[0] = s0;
-            vals[0] = v0;
+            let mut group = [s0, 0, 0, 0];
+            let mut vals = [v0, 0, 0, 0];
             let mut contiguous = true;
             for k in 1..stores {
                 let (sk, _) = at(&st_list, i + k);
@@ -423,7 +421,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 let atk = to_idx(at(view.data, sk));
                 let vk = at(view.extra, atk);
                 let (bk, ok) =
-                    decompose_ptr_off(&view, at(view.extra, atk + 1), at(view.extra, atk + 2) as i32);
+                    decompose_ptr_off(&view, at(view.extra, atk + 1), i32::from_ne_bytes(at(view.extra, atk + 2).to_ne_bytes()));
                 let k_i64 = i64::try_from(k).unwrap_or(0);
                 if Ty(at(view.tys, to_idx(vk))) != store_ty || bk != base0 || ok != off0 + k_i64 * stride {
                     contiguous = false;
@@ -446,19 +444,19 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 elem_ty = Ty::I64;
             }
             if elem_ty == Ty::I64 {
+                let [first, second, ..] = vals;
                 if let (Some([a, b]), Some([c, d])) = (
-                    packed_halves(&view, vals[0], Ty::I32),
-                    packed_halves(&view, vals[1], Ty::I32),
+                    packed_halves(&view, first, Ty::I32),
+                    packed_halves(&view, second, Ty::I32),
                 ) {
                     vals = [a, b, c, d];
                     elem_ty = Ty::I32;
                 }
                 let (count, fp) = if elem_ty == Ty::I32 { (4, Ty::F32) } else { (2, Ty::F64) };
-                let fields = &mut vals[..count];
-                if fields.iter().all(|&v| view.op(to_idx(v)) == Op::Bitcast
+                if vals.iter().take(count).all(|&v| view.op(to_idx(v)) == Op::Bitcast
                     && Ty(at(view.tys, to_idx(at(view.data, to_idx(v))))) == fp)
                 {
-                    for v in fields {
+                    for v in vals.iter_mut().take(count) {
                         *v = at(view.data, to_idx(*v));
                     }
                     elem_ty = fp;
@@ -473,7 +471,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 // Only vectorize if the tree actually contains a vector Load or ALU op (not just trivial splat store)!
                 let has_work = nodes.iter().any(|n| !matches!(n, SlpNode::Splat(_)));
                 if has_work {
-                    for &st in &group[..stores] {
+                    for &st in group.iter().take(stores) {
                         set_at(&mut skip_store, st, true);
                     }
                     with alloc = wave_alloc { plans.push(SlpPlan {
@@ -520,7 +518,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                         SlpNode::Load { base, off, mem_attr } => {
                             let idx = to_u32(func.extra.len());
                             push_mapped_extra(&mut func, &val_map, base, &mut fixups);
-                            func.extra.push(off as u32);
+                            func.extra.push(u32::from_ne_bytes(off.to_ne_bytes()));
                             push_inst(&mut func, Op::Load, Flags::NONE, plan.vec_ty, idx, mem_attr)
                         }
                         SlpNode::Splat(s) => {
@@ -552,7 +550,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 let idx = to_u32(func.extra.len());
                 func.extra.push(at(&emitted_nodes, plan.root));
                 push_mapped_extra(&mut func, &val_map, plan.dst_base, &mut fixups);
-                func.extra.push(plan.dst_off as u32);
+                func.extra.push(u32::from_ne_bytes(plan.dst_off.to_ne_bytes()));
                 set_at(&mut val_map, inst, push_inst(&mut func, Op::Store, Flags::NONE, Ty::NONE, idx, plan.dst_attr));
                 continue;
             }
@@ -626,7 +624,7 @@ fn memchr_extent(view: &View<'_>, ptr: u32, preheader: Block) -> Option<u64> {
     // PtrAdd interprets even an unsigned loop index as a signed offset.
     let Ok(offset) = u64::try_from(offset) else { return None };
     let remaining = bytes.checked_sub(offset)?;
-    Some(remaining.min(i64::MAX as u64))
+    Some(remaining.min(u64::MAX >> 1))
 }
 
 /// Recognizes a scalar `memchr` byte-search loop (`while i < n { if ptr[i] == needle { found(i); } i += 1; }`)
@@ -759,7 +757,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         }
         let lat = to_idx(at(view.data, load_i));
         let ptr_v = to_idx(at(view.extra, lat));
-        let off = at(view.extra, lat + 1) as i32;
+        let off = i32::from_ne_bytes(at(view.extra, lat + 1).to_ne_bytes());
         if off != 0 || view.op(ptr_v) != Op::PtrAdd {
             continue;
         }
@@ -902,7 +900,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
             let ptr_ty = Ty(at(view.tys, to_idx(plan.base_ptr)));
             let p = push_bin(&mut func, Op::PtrAdd, Flags::NONE, ptr_ty, base_ptr, iv);
             let mut hits = [0u32; 4];
-            for u in 0..4usize {
+            for (u, hit) in hits.iter_mut().enumerate() {
                 let lat = to_u32(func.extra.len());
                 func.extra.push(p);
                 func.extra.push(to_u32(u * 16));
@@ -912,10 +910,11 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
                 func.extra.push(vmask);
                 func.extra.push(vff);
                 func.extra.push(vzero);
-                set_at(&mut hits, u, push_inst(&mut func, Op::Select, Flags::NONE, vec_ty, sat, 0));
+                *hit = push_inst(&mut func, Op::Select, Flags::NONE, vec_ty, sat, 0);
             }
-            let h01 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, hits[0], hits[1]);
-            let h23 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, hits[2], hits[3]);
+            let [a, b, c, d] = hits;
+            let h01 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, a, b);
+            let h23 = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, c, d);
             let hall = push_bin(&mut func, Op::Or, Flags::NONE, vec_ty, h01, h23);
             let any = push_inst(&mut func, Op::ReduceUmax, Flags::NONE, Ty::I8, hall, 0);
             let matched = push_icmp(&mut func, IntCond::Ne, any, z8);

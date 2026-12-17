@@ -588,7 +588,6 @@ fn find_if_pattern<A: Allocator + Copy>(
     alloc: A,
 ) -> FindOutcome {
     let blocks = view.blocks();
-    let len = view.len();
     if blocks < 2 {
         return FindOutcome::Done { predictable_preserved: 0 };
     }
@@ -597,14 +596,24 @@ fn find_if_pattern<A: Allocator + Copy>(
     let mut escapes = filled(blocks, false, &alloc);
     let mut first_pred = filled(blocks, NONE, &alloc);
     let mut multiple_preds = filled(blocks, false, &alloc);
-    for inst in 0..len {
-        let owner = inst_block[inst];
+    for (inst, &owner) in inst_block.iter().enumerate() {
+        let mut valid = true;
         for_each_use(view, inst, |v| {
-            let def = inst_block[to_idx(v)];
+            let Some(&def) = inst_block.get(to_idx(v)) else {
+                valid = false;
+                return;
+            };
             if def != owner {
-                escapes[to_idx(def)] = true;
+                if let Some(slot) = escapes.get_mut(to_idx(def)) {
+                    *slot = true;
+                } else {
+                    valid = false;
+                }
             }
         });
+        if !valid {
+            return FindOutcome::Done { predictable_preserved: 0 };
+        }
     }
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -612,16 +621,18 @@ fn find_if_pattern<A: Allocator + Copy>(
         each(view, term, |item| {
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
-                if first_pred[tb] == NONE {
-                    first_pred[tb] = b32;
-                } else if first_pred[tb] != b32 {
-                    multiple_preds[tb] = true;
+                if let Some(pred) = first_pred.get_mut(tb) {
+                    if *pred == NONE {
+                        *pred = b32;
+                    } else if *pred != b32 {
+                        set_at(&mut multiple_preds, tb, true);
+                    }
                 }
             }
         });
     }
 
-    let defined = known_defined(view, |b| first_pred[b] != NONE, alloc);
+    let defined = known_defined(view, |b| first_pred.get(b).copied().unwrap_or(NONE) != NONE, alloc);
     let arm_ok = |head: u32,
                   arm: u32,
                   expected_argc: usize,
@@ -632,7 +643,7 @@ fn find_if_pattern<A: Allocator + Copy>(
             return None;
         }
         let index = to_idx(arm);
-        if escapes[index] || multiple_preds[index] || first_pred[index] != head {
+        if *escapes.get(index)? || *multiple_preds.get(index)? || *first_pred.get(index)? != head {
             return None;
         }
         let arm_params = view.params(Block(arm));
@@ -657,11 +668,11 @@ fn find_if_pattern<A: Allocator + Copy>(
             // An untaken arm must not newly observe unspecified bits. A scalar
             // select forwards a value, but a vector mask reads selected lanes.
             let mut safe = true;
-            strict_operands(view, inst, |v| safe &= defined[to_idx(v)]);
+            strict_operands(view, inst, |v| safe &= defined.get(to_idx(v)).copied().unwrap_or(false));
             if !safe {
                 return None;
             }
-            if op == Op::Select && !defined[inst] {
+            if op == Op::Select && !defined.get(inst).copied().unwrap_or(false) {
                 let cond = at_u32(view.extra, to_idx(at_u32(view.data, inst)));
                 if Ty(at_u16(view.tys, to_idx(cond))).is_vector() {
                     return None;
@@ -709,7 +720,7 @@ fn find_if_pattern<A: Allocator + Copy>(
         if term_op == Op::Switch {
             if let Some(sw) = try_match_switch(view, head, term, target.max_arm_raw_insts, &arm_ok) {
                 return FindOutcome::Matched {
-                    freeze_control: !defined[to_idx(sw.scrut)],
+                    freeze_control: !defined.get(to_idx(sw.scrut)).copied().unwrap_or(false),
                     pat: IfPattern::Switch(sw),
                     predictable_preserved,
                 };
@@ -745,7 +756,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                     && join_args_selectable(join, at + 3, e_at + 2)
                 {
                     return FindOutcome::Matched {
-                        freeze_control: !defined[to_idx(cond)],
+                        freeze_control: !defined.get(to_idx(cond)).copied().unwrap_or(false),
                         pat: IfPattern::DirectSelect { head, cond, join },
                         predictable_preserved,
                     };
@@ -770,7 +781,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
-                        freeze_control: !defined[to_idx(cond)],
+                        freeze_control: !defined.get(to_idx(cond)).copied().unwrap_or(false),
                         pat: IfPattern::Triangle {
                             head,
                             cond,
@@ -800,7 +811,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
-                        freeze_control: !defined[to_idx(cond)],
+                        freeze_control: !defined.get(to_idx(cond)).copied().unwrap_or(false),
                         pat: IfPattern::Triangle {
                             head,
                             cond,
@@ -833,7 +844,7 @@ fn find_if_pattern<A: Allocator + Copy>(
                         continue;
                     }
                     return FindOutcome::Matched {
-                        freeze_control: !defined[to_idx(cond)],
+                        freeze_control: !defined.get(to_idx(cond)).copied().unwrap_or(false),
                         pat: IfPattern::Diamond {
                             head,
                             cond,
@@ -1136,6 +1147,15 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 set_at(&mut val_map, inst, mapped);
             }
 
+            let copy_args = |start: usize, count: usize| -> Result<Vec<u32, A>, SimplifyError> {
+                let args = view.extra.get(start..).and_then(|tail| tail.get(..count))
+                    .ok_or(SimplifyError::Refused { inst: term, what: "truncated if-conversion edge arguments" })?;
+                let mut out = Vec::with_capacity_in(args.len(), alloc);
+                for &arg in args {
+                    out.push(arg);
+                }
+                Ok(out)
+            };
             let (cond_old, join, t_args_old, e_args_old) = match pat {
                 IfPattern::Switch(sw) => {
                     emit_switch_head(view, sw, freeze_control, &mut val_map, &mut fixups, &mut func, alloc)?;
@@ -1146,14 +1166,8 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     let t_argc = to_idx(at_u32(view.extra, at + 2));
                     let e_at = at + 3 + t_argc;
                     let e_argc = to_idx(at_u32(view.extra, e_at + 1));
-                    let mut t_args: Vec<u32, A> = Vec::with_capacity_in(t_argc, alloc);
-                    for k in 0..t_argc {
-                        t_args.push(at_u32(view.extra, at + 3 + k));
-                    }
-                    let mut e_args: Vec<u32, A> = Vec::with_capacity_in(e_argc, alloc);
-                    for k in 0..e_argc {
-                        e_args.push(at_u32(view.extra, e_at + 2 + k));
-                    }
+                    let t_args = copy_args(at + 3, t_argc)?;
+                    let e_args = copy_args(e_at + 2, e_argc)?;
                     (cond, join, t_args, e_args)
                 }
                 IfPattern::Triangle { cond, arm, join, arm_is_then, .. } => {
@@ -1179,20 +1193,12 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     }
                     let jat = to_idx(at_u32(view.data, aterm));
                     let argc = to_idx(at_u32(view.extra, jat + 1));
-                    let mut arm_args: Vec<u32, A> = Vec::with_capacity_in(argc, alloc);
-                    for k in 0..argc {
-                        arm_args.push(at_u32(view.extra, jat + 2 + k));
-                    }
-                    let mut dir_args: Vec<u32, A> = Vec::with_capacity_in(argc, alloc);
+                    let arm_args = copy_args(jat + 2, argc)?;
                     if arm_is_then {
-                        for k in 0..e_argc {
-                            dir_args.push(at_u32(view.extra, e_at + 2 + k));
-                        }
+                        let dir_args = copy_args(e_at + 2, e_argc)?;
                         (cond, join, arm_args, dir_args)
                     } else {
-                        for k in 0..t_argc {
-                            dir_args.push(at_u32(view.extra, at + 3 + k));
-                        }
+                        let dir_args = copy_args(at + 3, t_argc)?;
                         (cond, join, dir_args, arm_args)
                     }
                 }
@@ -1232,16 +1238,10 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     }
                     let tjat = to_idx(at_u32(view.data, tterm));
                     let tlen = to_idx(at_u32(view.extra, tjat + 1));
-                    let mut t_args: Vec<u32, A> = Vec::with_capacity_in(tlen, alloc);
-                    for k in 0..tlen {
-                        t_args.push(at_u32(view.extra, tjat + 2 + k));
-                    }
+                    let t_args = copy_args(tjat + 2, tlen)?;
                     let ejat = to_idx(at_u32(view.data, eterm));
                     let elen = to_idx(at_u32(view.extra, ejat + 1));
-                    let mut e_args: Vec<u32, A> = Vec::with_capacity_in(elen, alloc);
-                    for k in 0..elen {
-                        e_args.push(at_u32(view.extra, ejat + 2 + k));
-                    }
+                    let e_args = copy_args(ejat + 2, elen)?;
                     (cond, join, t_args, e_args)
                 }
             };

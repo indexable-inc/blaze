@@ -147,10 +147,10 @@ fn decompose_iv_int<A: Allocator + Copy>(
                 let (sr, cr) = vals.pop()?;
                 let (sl, cl) = vals.pop()?;
                 if sr == 0 && cr >= 0 {
-                    let factor = cr as u64;
+                    let factor = u64::try_from(cr).ok()?;
                     with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(cr)?)) };
                 } else if sl == 0 && cl >= 0 {
-                    let factor = cl as u64;
+                    let factor = u64::try_from(cl).ok()?;
                     with alloc = wave_alloc { vals.push((sr.checked_mul(factor)?, cr.checked_mul(cl)?)) };
                 } else {
                     return None;
@@ -158,7 +158,7 @@ fn decompose_iv_int<A: Allocator + Copy>(
             }
             IvFrame::CombineShl(factor) => {
                 let (sl, cl) = vals.pop()?;
-                with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(factor as i64)?)) };
+                with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(i64::try_from(factor).ok()?)?)) };
             }
             IvFrame::CombineAdd => {
                 let (sr, cr) = vals.pop()?;
@@ -183,7 +183,8 @@ fn decompose_iv_int<A: Allocator + Copy>(
                 } else {
                     return None;
                 };
-                if field < 0 || !disjoint_field(stride, offset as u64, field as u64) {
+                let offset_bits = u64::from_ne_bytes(offset.to_ne_bytes());
+                if !disjoint_field(stride, offset_bits, u64::try_from(field).ok()?) {
                     return None;
                 }
                 with alloc = wave_alloc { vals.push((stride, offset.checked_add(field)?)) };
@@ -285,12 +286,13 @@ fn find_counted_loops<A: Allocator + Copy>(
         let &[latch] = latches.as_slice() else { continue };
         let Some((initial, _)) = read_header_edge(view, pre, header, params.len(), alloc) else { continue };
         let Some((back, _)) = read_header_edge(view, latch, header, params.len(), alloc) else { continue };
-        for (pos, param) in params.enumerate() {
-            let ty = Ty(view.tys[param]);
-            if (ty != Ty::I64 && ty != Ty::I32) || ZeroIndex.const_u64(view, to_idx(initial[pos])) != Some(0) {
+        for ((param, &init), &step) in params.zip(initial.iter()).zip(back.iter()) {
+            let Some(&ty) = view.tys.get(param) else { break };
+            let ty = Ty(ty);
+            if (ty != Ty::I64 && ty != Ty::I32) || ZeroIndex.const_u64(view, to_idx(init)) != Some(0) {
                 continue;
             }
-            let next = to_idx(back[pos]);
+            let next = to_idx(step);
             if view.op(next) != Op::Add {
                 continue;
             }
@@ -331,21 +333,21 @@ fn column_mem_attr<A: Allocator>(
     orig_attr: u32,
     max_align: u8,
     func: &mut Func<A>,
-) -> u32 {
+) -> Option<u32> {
     let Some(row) = orig_attr.checked_sub(1) else {
-        return 0;
+        return Some(0);
     };
-    let rec = view.mem_attrs[to_idx(row)];
+    let rec = *view.mem_attrs.get(to_idx(row))?;
     if rec.align <= max_align {
-        return orig_attr;
+        return Some(orig_attr);
     }
     let mut capped = rec;
     capped.align = max_align;
     if capped == MemAttrsRec::default() {
-        return 0;
+        return Some(0);
     }
     func.mem_attrs.push(capped);
-    to_u32(func.mem_attrs.len())
+    u32::try_from(func.mem_attrs.len()).ok()
 }
 
 /// One matched strided AoS load or store into a local non-escaping stack slot.
@@ -449,7 +451,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             continue;
         }
         let slot_size = u64::from(slot_rec.size);
-        if slot_size < 32 || (v.head.ptr_bits == 32 && slot_size > u64::from(i32::MAX as u32)) {
+        if slot_size < 32 || (v.head.ptr_bits == 32 && slot_size > u64::from(u32::MAX >> 1)) {
             continue;
         }
         let slot_id = to_u32(slot_idx);
@@ -471,7 +473,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         let mut derived = filled(v_len, false, &alloc);
         let mut has_slot_addr = false;
         for inst in 0..v_len {
-            if v.data[inst] != slot_id {
+            if v.data.get(inst) != Some(&slot_id) {
                 continue;
             }
             let op = v.op(inst);
@@ -479,7 +481,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 continue 'slots;
             }
             if op == Op::SlotAddr {
-                derived[inst] = true;
+                set_at(&mut derived, inst, true);
                 has_slot_addr = true;
             }
         }
@@ -576,12 +578,12 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     break;
                 }
                 let p = at(v.extra, idx + 1);
-                let o = at(v.extra, idx + 2) as i32;
+                let o = i32::from_ne_bytes(at(v.extra, idx + 2).to_ne_bytes());
                 let t = Ty(at(v.tys, to_idx(val)));
                 (p, o, t)
             } else {
                 let p = at(v.extra, idx);
-                let o = at(v.extra, idx + 1) as i32;
+                let o = i32::from_ne_bytes(at(v.extra, idx + 1).to_ne_bytes());
                 let t = Ty(at(v.tys, inst));
                 (p, o, t)
             };
@@ -591,7 +593,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 break;
             };
 
-            let blk = cfg.inst_block[inst];
+            let Some(&blk) = cfg.inst_block.get(inst) else { continue 'slots };
             let mut matched: Option<(u32, u64, u32)> = None;
             for lp in v_loops.iter().rev() {
                 let Some(remaining) = match_work.checked_sub(1) else { break 'slots };
@@ -707,8 +709,10 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         // hot field later. Require an earlier retained access to this row.
         let mut checked_row = filled(v.blocks(), NONE, &alloc);
         for acc in accesses.iter() {
-            let block = to_idx(cfg.inst_block[acc.inst]);
-            if fields[acc.field_idx].loaded {
+            let Some(&blk) = cfg.inst_block.get(acc.inst) else { continue 'slots };
+            let Some(field) = fields.get(acc.field_idx) else { continue 'slots };
+            let block = to_idx(blk);
+            if field.loaded {
                 set_at(&mut checked_row, block, acc.iv_inst);
             } else if at(&checked_row, block) != acc.iv_inst {
                 continue 'slots;
@@ -869,7 +873,11 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     loc,
                     &mut fixups,
                 );
-                let mem_attr = column_mem_attr(&v, v.attrs[inst], col_sizes[to_idx(col_idx)].1, &mut func);
+                let Some((&attr, &(_, align))) = v.attrs.get(inst).zip(col_sizes.get(to_idx(col_idx))) else {
+                    return Err(SimplifyError::Refused { inst, what: "invalid local SoA column" });
+                };
+                let mem_attr = column_mem_attr(&v, attr, align, &mut func)
+                    .ok_or(SimplifyError::Refused { inst, what: "invalid local SoA memory attribute" })?;
                 if acc.is_store {
                     let old_val = at(v.extra, to_idx(at(v.data, inst)));
                     let st_at = to_u32(func.extra.len());

@@ -158,7 +158,7 @@ fn emit_addr_with_off<A: Allocator>(
 
 fn emit_field_addr<A: Allocator>(func: &mut Func<A>, ptr: u32, load_off: i32) -> u32 {
     if load_off != 0 {
-        let extra = push_iconst(func, Ty::I64, i64::from(load_off) as u64);
+        let extra = push_iconst(func, Ty::I64, u64::from_ne_bytes(i64::from(load_off).to_ne_bytes()));
         push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, ptr, extra)
     } else {
         ptr
@@ -405,7 +405,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             }
             let lat = to_idx(at_u32(view.data, inst));
             let ptr_v = to_idx(at_u32(view.extra, lat));
-            let load_off = at_u32(view.extra, lat + 1) as i32;
+            let load_off = i32::from_ne_bytes(at_u32(view.extra, lat.saturating_add(1)).to_ne_bytes());
             // p = phi(..., next), next = load.ptr(p + field). Requiring the same parameter
             // slot on the backedge excludes unrelated pointer-valued fields.
             if links.len() < MAX_PREFETCHES_PER_LOOP
@@ -518,7 +518,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             }
         }
 
-        let mut links = plan.map_or(&[][..], |p| p.links.as_slice()).iter()
+        let mut links = plan.into_iter().flat_map(|p| p.links.iter())
             .take(MAX_PREFETCHES_PER_LOOP - inserted_here);
         let mut next_link = links.next().copied();
         for inst in range {
@@ -527,7 +527,8 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             if next_link == Some(inst) {
                 // Only issue a non-faulting hint. The final successor may be null, so the
                 // offset must not carry INBOUNDS and the successor must not be dereferenced.
-                let off = at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1) as i32;
+                let lat = to_idx(at_u32(view.data, inst));
+                let off = i32::from_ne_bytes(at_u32(view.extra, lat.saturating_add(1)).to_ne_bytes());
                 let addr = emit_field_addr(&mut func, mapped, off);
                 push_prefetch(&mut func, prefetch_id, addr);
                 inserted_here += 1;

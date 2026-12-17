@@ -220,6 +220,11 @@ fn at_u8(s: &[u8], i: usize) -> u8 {
 }
 
 #[inline]
+fn signed_mem_offset(word: u32) -> i64 {
+    i64::from(i32::from_ne_bytes(word.to_ne_bytes()))
+}
+
+#[inline]
 fn at_i64(s: &[i64], i: usize) -> i64 {
     s.get(i).copied().unwrap_or(0)
 }
@@ -515,7 +520,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         let mut slot_escape = filled(nslots, SlotEscape::NonEscaping, &alloc);
         // GPU `WorkgroupShared` slots are shared across workgroup lanes, never lane-private.
         for (s, rec) in view.slots.iter().enumerate() {
-            if rec.kind == crate::func::SlotKind::WorkgroupShared as u8 {
+            if crate::func::SlotKind::from_byte(rec.kind) == Some(crate::func::SlotKind::WorkgroupShared) {
                 set_at(&mut slot_escape, s, SlotEscape::Escaped);
             }
         }
@@ -1026,7 +1031,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
             if view.op(val) == Op::Uninit {
                 return None;
             }
-            let start = checked_ptr_sum(self.ptr_bits, base_off, i64::from(third as i32))?;
+            let start = checked_ptr_sum(self.ptr_bits, base_off, signed_mem_offset(third))?;
             (start, access_bytes(Ty(*view.tys.get(val)?), self.ptr_bits)?)
         } else {
             let Ok(len) = i64::try_from(Fitting.const_u64(view, to_idx(third))?) else {
@@ -1127,7 +1132,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         }
         let at = to_idx(at_u32(view.data, inst));
         let ptr = at_u32(view.extra, at);
-        let off = i64::from(at_u32(view.extra, at.saturating_add(1)) as i32);
+        let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(1)));
         let ty = Ty(at_u16(view.tys, inst));
         if self.decompose_loc(view, ptr, off, ty).is_none() {
             return ReadReorderVerdict::Refused("unanalyzable load location");
@@ -1582,7 +1587,7 @@ fn emit_int_const<A: Allocator>(
     }
     let signed = sext(value, bits);
     if let Ok(small) = i32::try_from(signed) {
-        return push_data_inst(func, iconst_op, ty, small as u32, loc);
+        return push_data_inst(func, iconst_op, ty, u32::from_ne_bytes(small.to_ne_bytes()), loc);
     }
     let start = to_u32(func.extra.len());
     let words = ty.const_words();
@@ -1814,7 +1819,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                     let at = to_idx(at_u32(view.data, inst));
                     let val = at_u32(view.extra, at);
                     let ptr = at_u32(view.extra, at.saturating_add(1));
-                    let off = i64::from(at_u32(view.extra, at.saturating_add(2)) as i32);
+                    let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(2)));
                     let val_ty = Ty(at_u16(view.tys, to_idx(val)));
                     let s = alias.slot_of_val(ptr);
                     if s != NONE && alias.is_non_escaping(s) {
@@ -2270,7 +2275,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     let at = to_idx(at_u32(view.data, inst));
                     let val = at_u32(view.extra, at);
                     let ptr = at_u32(view.extra, at.saturating_add(1));
-                    let off = i64::from(at_u32(view.extra, at.saturating_add(2)) as i32);
+                    let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(2)));
                     let val_ty = Ty(at_u16(view.tys, to_idx(val)));
 
                     if let Some(loc) = alias.decompose_loc(&view, ptr, off, val_ty) {
@@ -2482,7 +2487,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     let load_ty = Ty(at_u16(view.tys, inst));
                     let at = to_idx(at_u32(view.data, inst));
                     let ptr = at_u32(view.extra, at);
-                    let off = i64::from(at_u32(view.extra, at.saturating_add(1)) as i32);
+                    let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(1)));
                     let Some(loc) = alias.decompose_loc(&view, ptr, off, load_ty) else {
                         continue;
                     };
@@ -3118,7 +3123,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                     let at = to_idx(at_u32(view.data, inst));
                     let val_ty = Ty(at_u16(view.tys, to_idx(at_u32(view.extra, at))));
                     let ptr = at_u32(view.extra, at.saturating_add(1));
-                    let off = i64::from(at_u32(view.extra, at.saturating_add(2)) as i32);
+                    let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(2)));
                     let ptr_slot = alias.slot_of_val(ptr);
                     if ptr_slot != NONE && alias.is_non_escaping(ptr_slot) {
                         clear_killed_partition(&mut killed_ivs, Partition::Heap);
@@ -3229,7 +3234,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                     clear_killed_partition(&mut killed_ivs, Partition::Heap);
                     let at = to_idx(at_u32(view.data, inst));
                     let ptr = at_u32(view.extra, at);
-                    let off = i64::from(at_u32(view.extra, at.saturating_add(1)) as i32);
+                    let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(1)));
                     let ptr_slot = alias.slot_of_val(ptr);
                     if ptr_slot != NONE {
                         set_at(&mut slot_live_after, to_idx(ptr_slot), (b32, true));
@@ -3565,7 +3570,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                         let val_ty = Ty(at_u16(view.tys, to_idx(at_u32(view.extra, at))));
                         let ptr = at_u32(view.extra, at.saturating_add(1));
                         let off =
-                            i64::from(at_u32(view.extra, at.saturating_add(2)) as i32);
+                            signed_mem_offset(at_u32(view.extra, at.saturating_add(2)));
                         if let Some(loc) = alias.decompose_loc(&view, ptr, off, val_ty)
                             .filter(|loc| checked_ptr_sum(view.head.ptr_bits, loc.off, loc.size).is_some())
                         {
@@ -3644,7 +3649,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                 }
                 let at = to_idx(at_u32(view.data, inst));
                 let ptr = at_u32(view.extra, at);
-                let off = i64::from(at_u32(view.extra, at.saturating_add(1)) as i32);
+                let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(1)));
                 let mut addr_deps = [0usize; 4];
                 let Some(dep_count) = collect_invariant_addr_deps(
                     &view,
@@ -3993,7 +3998,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
 
     let mut ineligible = filled(nslots, false, &alloc);
     for (s, rec) in view.slots.iter().enumerate() {
-        if rec.kind == crate::func::SlotKind::WorkgroupShared as u8 {
+        if crate::func::SlotKind::from_byte(rec.kind) == Some(crate::func::SlotKind::WorkgroupShared) {
             set_at(&mut ineligible, s, true);
         }
     }
@@ -4191,7 +4196,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                                         && o.trailing_zeros() >= u32::from(src_align)
                                         && view.slots.get(to_idx(src_s)).is_some_and(|rec| {
                                             rec.align >= src_align
-                                                && rec.kind != crate::func::SlotKind::WorkgroupShared as u8
+                                                && crate::func::SlotKind::from_byte(rec.kind) != Some(crate::func::SlotKind::WorkgroupShared)
                                         })
                             );
                         if trap_free_read {
@@ -4661,13 +4666,13 @@ fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFi
         let at = to_idx(at_u32(view.data, inst));
         let (ptr, inline_off, ty) = if op == Op::Load {
             let ptr = at_u32(view.extra, at);
-            let off = i64::from(at_u32(view.extra, at.saturating_add(1)) as i32);
+            let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(1)));
             let ty = Ty(at_u16(view.tys, inst));
             (ptr, off, ty)
         } else {
             let val = at_u32(view.extra, at);
             let ptr = at_u32(view.extra, at.saturating_add(1));
-            let off = i64::from(at_u32(view.extra, at.saturating_add(2)) as i32);
+            let off = signed_mem_offset(at_u32(view.extra, at.saturating_add(2)));
             let ty = Ty(at_u16(view.tys, to_idx(val)));
             (ptr, off, ty)
         };
@@ -4920,7 +4925,7 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
                     let load_attr = attrs.intern(&mut func, chunk_align(src_align, chunk.off), 0);
                     let load_extra = to_u32(func.extra.len());
                     func.extra.push(new_src);
-                    func.extra.push(chunk.off as u32);
+                    func.extra.push(u32::from_ne_bytes(chunk.off.to_ne_bytes()));
                     let load_idx = to_u32(func.ops.len());
                     func.ops.push(load_op);
                     func.flags.push(Flags::NONE.0);
@@ -4937,7 +4942,7 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
                     let store_extra = to_u32(func.extra.len());
                     func.extra.push(load_idx);
                     func.extra.push(new_dst);
-                    func.extra.push(chunk.off as u32);
+                    func.extra.push(u32::from_ne_bytes(chunk.off.to_ne_bytes()));
                     func.ops.push(store_op);
                     func.flags.push(Flags::NONE.0);
                     func.tys.push(Ty::NONE.0);

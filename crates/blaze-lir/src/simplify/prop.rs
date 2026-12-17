@@ -105,6 +105,10 @@ fn propagate_inner<A: Allocator + Copy>(
         return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
     }
     let len = view.len();
+    let invalid = || SimplifyError::Refused { inst: len, what: "invalid propagation table index or edge count" };
+    u32::try_from(len).map_err(|_| invalid())?;
+    core::alloc::Layout::array::<Alias>(len).map_err(|_| invalid())?;
+    core::alloc::Layout::array::<Option<u128>>(len).map_err(|_| invalid())?;
     let mut jump = filled(len, NONE, &alloc);
     let reached = reachable(&view, &jump, &alloc);
     let into = incoming(&view, &reached, &jump, &alloc);
@@ -113,7 +117,7 @@ fn propagate_inner<A: Allocator + Copy>(
     // fact, initialize each eligible block parameter's meet, and seed the worklist.
     let mut param_index = filled(len, NONE, &alloc);
     let mut meets = Vec::new_in(alloc);
-    let mut use_counts = filled(len + 1, 0u32, &alloc);
+    let mut use_counts = filled(len.checked_add(1).ok_or_else(invalid)?, 0u32, &alloc);
     let mut raw_edges = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
@@ -125,13 +129,13 @@ fn propagate_inner<A: Allocator + Copy>(
     let mut queue = Queue::new(len, &alloc);
     let mut in_work = filled(len, false, &alloc);
 
-    for b in (0..view.blocks()).filter(|&b| reached[b]) {
-        let block = Block(b as u32);
+    for b in (0..view.blocks()).filter(|&b| at(&reached, b, false)) {
+        let block = Block(to_u32(b));
         let params = view.params(block);
-        if into.targets_only[b] {
+        if at(&into.targets_only, b, false) {
             let edges = into.edges_into(b);
             for (k, param) in (params.start..params.end).enumerate() {
-                param_index[param] = to_u32(meets.len());
+                *param_index.get_mut(param).ok_or_else(invalid)? = to_u32(meets.len());
                 meets.push(ParamMeet {
                     block: to_u32(b),
                     matched: 0,
@@ -140,11 +144,12 @@ fn propagate_inner<A: Allocator + Copy>(
                     #[cfg(test)]
                     visits: 0,
                 });
-                let p = param as u32;
+                let p = to_u32(param);
                 for &args in edges {
-                    let arg = view.extra[args as usize + k];
+                    let arg = *view.extra.get(to_idx(args).checked_add(k).ok_or_else(invalid)?).ok_or_else(invalid)?;
                     if arg != p {
-                        use_counts[arg as usize + 1] += 1;
+                        let count = use_counts.get_mut(to_idx(arg).saturating_add(1)).ok_or_else(invalid)?;
+                        *count = count.checked_add(1).ok_or_else(invalid)?;
                         with alloc = wave_alloc { raw_edges.push((arg, p)) };
                     }
                 }
@@ -153,15 +158,16 @@ fn propagate_inner<A: Allocator + Copy>(
         }
         for inst in params.end..view.block(block).end {
             if view.op(inst) == Op::CallIndirect {
-                with alloc = wave_alloc { call_indirects.push(inst as u32) };
+                with alloc = wave_alloc { call_indirects.push(to_u32(inst)) };
                 continue;
             }
             let Some((n, deps, seed)) = foldable_deps(&view, inst) else {
                 continue;
             };
-            let u = inst as u32;
-            for &d in &deps[..n as usize] {
-                use_counts[d as usize + 1] += 1;
+            let u = to_u32(inst);
+            for &d in deps.iter().take(usize::from(n)) {
+                let count = use_counts.get_mut(to_idx(d).saturating_add(1)).ok_or_else(invalid)?;
+                *count = count.checked_add(1).ok_or_else(invalid)?;
                 with alloc = wave_alloc { raw_edges.push((d, u)) };
             }
             if seed {
@@ -170,22 +176,27 @@ fn propagate_inner<A: Allocator + Copy>(
         }
     }
 
-    for v in 0..len {
-        use_counts[v + 1] += use_counts[v];
+    let mut total = 0u32;
+    for count in use_counts.iter_mut() {
+        total = total.checked_add(*count).ok_or_else(invalid)?;
+        *count = total;
     }
     let use_start = use_counts;
     let mut fill = filled(len, 0u32, &alloc);
-    let mut use_list = filled(use_start[len] as usize, 0u32, &alloc);
+    core::alloc::Layout::array::<u32>(to_idx(total)).map_err(|_| invalid())?;
+    let mut use_list = filled(to_idx(total), 0u32, &alloc);
     for &(def, user) in raw_edges.iter() {
-        let d = def as usize;
-        use_list[(use_start[d] + fill[d]) as usize] = user;
-        fill[d] += 1;
+        let d = to_idx(def);
+        let cursor = fill.get_mut(d).ok_or_else(invalid)?;
+        let slot = use_start.get(d).ok_or_else(invalid)?.checked_add(*cursor).ok_or_else(invalid)?;
+        *use_list.get_mut(to_idx(slot)).ok_or_else(invalid)? = user;
+        *cursor += 1;
     }
 
     let mut aliases: Vec<Alias, A> = Vec::with_capacity_in(len, alloc);
     for value in 0..len {
         let id = to_u32(value);
-        let uses = use_start[value + 1] - use_start[value];
+        let uses = *fill.get(value).ok_or_else(invalid)?;
         aliases.push(Alias { class: id, next: id, name: id, weight: 1 + u64::from(uses) });
     }
     let mut facts = Facts {
@@ -235,10 +246,10 @@ fn propagate_inner<A: Allocator + Copy>(
     let mut devirt = filled(len, NONE, &alloc);
     let mut any_devirt = false;
     for &ci in call_indirects.iter() {
-        let inst = ci as usize;
+        let inst = to_idx(ci);
         let callee = view.operands(inst).value().0;
         if let Some(target_ref) = facts.func_ref(callee) {
-            devirt[inst] = target_ref;
+            *devirt.get_mut(inst).ok_or_else(invalid)? = target_ref;
             any_devirt = true;
         }
     }
@@ -251,9 +262,9 @@ fn propagate_inner<A: Allocator + Copy>(
     let mut stands = Vec::with_capacity_in(len, alloc);
     let mut constant = filled(len, None, &alloc);
     for value in 0..len {
-        stands.push(facts.resolve(value as u32));
+        stands.push(facts.resolve(to_u32(value)));
         if view.op(value) != Op::Param {
-            if let Known::Int(it) | Known::Float(it) = facts.known[value] {
+            if let Known::Int(it) | Known::Float(it) = at(&facts.known, value, Known::No) {
                 set_at(&mut constant, value, Some(it));
             }
         }
@@ -288,9 +299,11 @@ impl<A: Allocator + Copy> Queue<A> {
 
     #[inline]
     fn push(&mut self, v: u32, in_work: &mut [bool]) {
-        if !in_work[v as usize] {
-            in_work[v as usize] = true;
-            self.buf[self.tail] = v;
+        let Some(flag) = in_work.get_mut(to_idx(v)) else { return };
+        if !*flag {
+            let Some(slot) = self.buf.get_mut(self.tail) else { return };
+            *flag = true;
+            *slot = v;
             self.tail += 1;
             if self.tail == self.buf.len() {
                 self.tail = 0;
@@ -304,30 +317,28 @@ impl<A: Allocator + Copy> Queue<A> {
         if self.count == 0 {
             return None;
         }
-        let v = self.buf[self.head];
+        let v = *self.buf.get(self.head)?;
         self.head += 1;
         if self.head == self.buf.len() {
             self.head = 0;
         }
         self.count -= 1;
-        in_work[v as usize] = false;
+        *in_work.get_mut(to_idx(v))? = false;
         Some(v)
     }
 }
 
 #[inline]
 fn dedup3(c: u32, a: u32, b: u32) -> (u8, [u32; 3]) {
-    let mut out = [c, 0, 0];
-    let mut n = 1u8;
-    if a != c {
-        out[n as usize] = a;
-        n += 1;
+    if a == c && b == c {
+        (1, [c, 0, 0])
+    } else if a == c {
+        (2, [c, b, 0])
+    } else if b == c || b == a {
+        (2, [c, a, 0])
+    } else {
+        (3, [c, a, b])
     }
-    if b != c && b != a {
-        out[n as usize] = b;
-        n += 1;
-    }
-    (n, out)
 }
 
 // Keep non-candidates exhaustive and shared by dependency discovery and folding.
@@ -386,7 +397,7 @@ fn foldable_deps(view: &View<'_>, inst: usize) -> Option<(u8, [u32; 3], bool)> {
         return None;
     }
     let op = view.op(inst);
-    let ty = Ty(view.tys[inst]);
+    let ty = Ty(at(view.tys, inst, 0));
     if !(ty.is_scalar() && ty.is_int()) {
         if ty.is_scalar() && ty.is_float() {
             return match op {
@@ -532,13 +543,14 @@ struct Facts<'v, A: Allocator> {
 
 impl<A: Allocator> Facts<'_, A> {
     fn decided(&self, value: usize) -> bool {
-        self.resolve(to_u32(value)) != to_u32(value) || self.known[value] != Known::No
+        self.resolve(to_u32(value)) != to_u32(value) || at(&self.known, value, Known::No) != Known::No
     }
 
     /// Eager compression during the smaller ring's wake keeps every lookup O(1).
     fn resolve(&self, value: u32) -> u32 {
-        let class = self.aliases[to_idx(value)].class;
-        self.aliases[to_idx(class)].name
+        self.aliases.get(to_idx(value))
+            .and_then(|a| self.aliases.get(to_idx(a.class)))
+            .map_or(value, |a| a.name)
     }
 
     /// The known integer `value` reads, when its type is a scalar integer.
@@ -583,33 +595,35 @@ impl<A: Allocator> Facts<'_, A> {
     /// Retry only the first conflicting argument on each wake.
     fn param(&self, param: usize, meet: &mut ParamMeet, into: &Incoming<A>) -> Fact {
         let block = to_idx(meet.block);
-        let k = param - to_idx(self.view.block_starts[block]);
+        let Some(&start) = self.view.block_starts.get(block) else { return Fact::None };
+        let Some(k) = param.checked_sub(to_idx(start)) else { return Fact::None };
         let edges = into.edges_into(block);
-        let ty = Ty(self.view.tys[param]);
+        let ty = Ty(at(self.view.tys, param, 0));
         if meet.first != NONE {
             meet.first = self.resolve(meet.first);
             if meet.first == to_u32(param) {
                 meet.first = NONE;
             }
         }
-        for &args in &edges[meet.matched..] {
+        for &args in edges.iter().skip(meet.matched) {
             #[cfg(test)]
             {
                 meet.visits += 1;
             }
-            let arg = self.resolve(self.view.extra[args as usize + k]);
+            let Some(&input) = self.view.extra.get(to_idx(args).saturating_add(k)) else { return Fact::None };
+            let arg = self.resolve(input);
             if arg != to_u32(param) {
                 if meet.first == NONE {
                     meet.first = arg;
                 } else if meet.first != arg {
-                    let constant = self.known[to_idx(meet.first)];
+                    let constant = at(&self.known, to_idx(meet.first), Known::No);
                     let supported = match constant {
                         Known::Int(_) => ty.is_scalar() && ty.is_int(),
                         Known::Float(_) => ty.is_scalar() && ty.is_float(),
                         Known::FuncRef(_) => ty == Ty::PTR,
                         Known::No | Known::Pair(..) => false,
                     };
-                    if !supported || self.known[to_idx(arg)] != constant {
+                    if !supported || at(&self.known, to_idx(arg), Known::No) != constant {
                         return Fact::None;
                     }
                     // Distinct definitions of the same immutable constant.
@@ -621,7 +635,7 @@ impl<A: Allocator> Facts<'_, A> {
         if meet.first == NONE {
             Fact::None
         } else if meet.distinct {
-            Fact::Known(self.known[to_idx(meet.first)])
+            Fact::Known(at(&self.known, to_idx(meet.first), Known::No))
         } else {
             Fact::Stands(meet.first)
         }
@@ -634,7 +648,7 @@ impl<A: Allocator> Facts<'_, A> {
             return Fact::None;
         }
         let op = view.op(inst);
-        let ty = Ty(view.tys[inst]);
+        let ty = Ty(at(view.tys, inst, 0));
         let Some(width) = (ty.is_scalar() && ty.is_int()).then(|| ty.bits(view.head.ptr_bits)) else {
             if ty.is_scalar() && ty.is_float() {
                 let mut o = view.operands(inst);
@@ -696,7 +710,7 @@ impl<A: Allocator> Facts<'_, A> {
                 };
             }
             return match op {
-                Op::FuncAddr => Fact::Known(Known::FuncRef(view.data[inst])),
+                Op::FuncAddr => view.data.get(inst).map_or(Fact::None, |&id| Fact::Known(Known::FuncRef(id))),
                 Op::Freeze if ty == Ty::PTR => match self.func_ref(view.operands(inst).value().0) {
                     Some(r) => Fact::Known(Known::FuncRef(r)),
                     None => Fact::None,
@@ -739,7 +753,7 @@ impl<A: Allocator> Facts<'_, A> {
                 if self.plant && op == Op::Sub {
                     return Fact::None;
                 }
-                if view.op(ra as usize) == Op::Uninit || view.op(rb as usize) == Op::Uninit {
+                if view.op(to_idx(ra)) == Op::Uninit || view.op(to_idx(rb)) == Op::Uninit {
                     return Fact::None;
                 }
                 // Safe flag-preserving algebraic identities (flags == Flags::NONE checked above).
@@ -768,7 +782,7 @@ impl<A: Allocator> Facts<'_, A> {
             },
             Op::Project => {
                 let pair = self.resolve(o.value().0);
-                match (self.known[pair as usize], o.imm()) {
+                match (at(&self.known, to_idx(pair), Known::No), o.imm()) {
                     (Known::Pair(value, _), 0) => Fact::Known(Known::Int(value)),
                     (Known::Pair(_, flag), 1) => Fact::Known(Known::Int(u128::from(flag))),
                     (Known::Pair(..), 2..) | (Known::No | Known::Int(_) | Known::Float(_) | Known::FuncRef(_), _) => Fact::None,
@@ -889,60 +903,68 @@ impl<A: Allocator + Copy> Users<A> {
     /// Or, Xor, Select and parameter meets all read both sides of that equality.
     /// Uninit can only disable identities. Every other fold needs a known value.
     fn alias(&mut self, facts: &mut Facts<'_, A>, value: usize, other: u32) {
-        let from = facts.aliases[value].class;
-        let to = facts.aliases[to_idx(other)].class;
-        if facts.known[to_idx(other)] != Known::No {
+        let Some(from) = facts.aliases.get(value).map(|a| a.class) else { return };
+        let Some(to) = facts.aliases.get(to_idx(other)).map(|a| a.class) else { return };
+        if at(&facts.known, to_idx(other), Known::No) != Known::No {
             self.wake(facts, from, to);
             return;
         }
-        let (small, large) = if facts.aliases[to_idx(from)].weight <= facts.aliases[to_idx(to)].weight {
+        let Some(left) = facts.aliases.get(to_idx(from)) else { return };
+        let Some(right) = facts.aliases.get(to_idx(to)) else { return };
+        let (small, large) = if left.weight <= right.weight {
             (from, to)
         } else {
             // A parameter also compares each input to itself. An input in
             // 'from' becomes a self edge, even if 'to' has no explicit uses.
-            if self.param_index[to_idx(other)] != NONE {
+            if at(&self.param_index, to_idx(other), NONE) != NONE {
                 self.queue.push(other, &mut self.in_work);
             }
             (to, from)
         };
         let s = to_idx(small);
         let l = to_idx(large);
-        facts.aliases[l].name = other;
+        let Some(large_alias) = facts.aliases.get_mut(l) else { return };
+        large_alias.name = other;
         self.wake(facts, small, large);
         // Each visited member and use at least doubles its class weight.
-        let weight = facts.aliases[s].weight;
-        facts.aliases[l].weight += weight;
-        let next = facts.aliases[s].next;
-        facts.aliases[s].next = facts.aliases[l].next;
-        facts.aliases[l].next = next;
+        let Some(small_alias) = facts.aliases.get(s) else { return };
+        let (weight, next) = (small_alias.weight, small_alias.next);
+        let Some(large_alias) = facts.aliases.get_mut(l) else { return };
+        large_alias.weight += weight;
+        let old = core::mem::replace(&mut large_alias.next, next);
+        if let Some(alias) = facts.aliases.get_mut(s) {
+            alias.next = old;
+        }
     }
 
     fn publish(&mut self, facts: &mut Facts<'_, A>, value: usize, known: Known) {
-        facts.known[value] = known;
-        let class = facts.aliases[value].class;
+        let Some(class) = facts.aliases.get(value).map(|a| a.class) else { return };
+        set_at(&mut facts.known, value, known);
         self.wake(facts, class, class);
     }
 
     /// A known destination retires the whole source ring after this final
     /// wake. Later copies point directly to it without revisiting old users.
     fn wake(&mut self, facts: &mut Facts<'_, A>, source: u32, dest: u32) {
-        let name = facts.aliases[to_idx(dest)].name;
-        let retire = facts.known[to_idx(name)] != Known::No;
+        let Some(name) = facts.aliases.get(to_idx(dest)).map(|a| a.name) else { return };
+        let retire = at(&facts.known, to_idx(name), Known::No) != Known::No;
         let mut member = source;
         loop {
             let i = to_idx(member);
-            let next = facts.aliases[i].next;
-            facts.aliases[i].class = dest;
+            let Some(alias) = facts.aliases.get_mut(i) else { return };
+            let next = alias.next;
+            alias.class = dest;
             if retire {
-                facts.aliases[i].next = member;
+                alias.next = member;
             }
-            let start = to_idx(self.use_start[i]);
-            let end = to_idx(self.use_start[i + 1]);
+            let Some(&lo) = self.use_start.get(i) else { return };
+            let Some(&hi) = self.use_start.get(i + 1) else { return };
+            let Some(users) = self.use_list.get(to_idx(lo)..to_idx(hi)) else { return };
             #[cfg(test)]
             {
-                self.wake_work += 1 + u64::from(self.use_start[i + 1] - self.use_start[i]);
+                self.wake_work += 1 + u64::from(hi - lo);
             }
-            for &user in &self.use_list[start..end] {
+            for &user in users {
                 if !facts.decided(to_idx(user)) {
                     self.queue.push(user, &mut self.in_work);
                 }
@@ -968,9 +990,9 @@ fn drain_worklist<A: Allocator + Copy>(
         if facts.decided(v) {
             continue;
         }
-        let index = users.param_index[v];
+        let index = at(&users.param_index, v, NONE);
         let fact = if index != NONE {
-            facts.param(v, &mut users.meets[to_idx(index)], into)
+            users.meets.get_mut(to_idx(index)).map_or(Fact::None, |meet| facts.param(v, meet, into))
         } else {
             facts.inst(v)
         };

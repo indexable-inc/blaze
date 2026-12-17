@@ -46,6 +46,9 @@ impl Out<'_, '_, '_> {
         args: &[u32],
     ) -> Result<Option<u32>, LegalizeError> {
         let Some(kind) = float_op(op) else { return Ok(None) };
+        let missing = || LegalizeError::Refused { inst, op, what: "missing floating-point operand" };
+        let first = || args.first().copied().ok_or_else(missing);
+        let second = || args.get(1).copied().ok_or_else(missing);
         let value = match kind {
             FloatOp::Binary(
                 FloatBinary::Fadd | FloatBinary::Fsub | FloatBinary::Fmul | FloatBinary::Fdiv
@@ -59,24 +62,24 @@ impl Out<'_, '_, '_> {
             // "fused or not as the consumer finds faster" (op.rs, `Fmuladd`): not fused, each
             // step rounded to `f16` as the unfused form is.
             FloatOp::Fmuladd => {
-                let product = self.in_f32(Op::Fmul, flags, &args[..2]);
-                self.in_f32(Op::Fadd, flags, &[product, args[2]])
+                let product = self.in_f32(Op::Fmul, flags, args.get(..2).ok_or_else(missing)?);
+                self.in_f32(Op::Fadd, flags, &[product, *args.get(2).ok_or_else(missing)?])
             }
             FloatOp::Fma => {
                 return Err(self.refuse(inst, "an `f16` fused multiply-add (no exact widening and no routine)"));
             }
-            FloatOp::Unary(FloatUnary::Fneg) => self.float_sign(SignWidth::Half, SignOp::Neg, args[0]),
-            FloatOp::Unary(FloatUnary::Fabs) => self.float_sign(SignWidth::Half, SignOp::Abs, args[0]),
+            FloatOp::Unary(FloatUnary::Fneg) => self.float_sign(SignWidth::Half, SignOp::Neg, first()?),
+            FloatOp::Unary(FloatUnary::Fabs) => self.float_sign(SignWidth::Half, SignOp::Abs, first()?),
             FloatOp::Binary(FloatBinary::Fcopysign) => {
-                self.float_sign(SignWidth::Half, SignOp::CopySign(args[1]), args[0])
+                self.float_sign(SignWidth::Half, SignOp::CopySign(second()?), first()?)
             }
             FloatOp::Fcmp => {
-                let a = self.widen(args[0]);
-                let b = self.widen(args[1]);
+                let a = self.widen(first()?);
+                let b = self.widen(second()?);
                 self.emit(Op::Fcmp, flags, ty, cond, &[a, b])
             }
             FloatOp::FptoSi | FloatOp::FptoUi => {
-                let a = self.widen(args[0]);
+                let a = self.widen(first()?);
                 self.emit(op, flags, ty, 0, &[a])
             }
             FloatOp::SitoFp | FloatOp::UitoFp => {
@@ -86,7 +89,7 @@ impl Out<'_, '_, '_> {
             FloatOp::Fpext => match ty.elem().float_format() {
                 Some(FloatFormat { bits: 32, .. }) => return Ok(None),
                 Some(FloatFormat { bits: 64, .. }) => {
-                    let wide = self.widen(args[0]);
+                    let wide = self.widen(first()?);
                     self.emit(Op::Fpext, flags, Ty::F64, 0, &[wide])
                 }
                 Some(_) | None => return Err(self.refuse(inst, "an `fpext` of `f16` to a type that is not a wider float")),
@@ -104,7 +107,8 @@ impl Out<'_, '_, '_> {
             },
             FloatOp::Fconst | FloatOp::FconstWide | FloatOp::Bitcast => return Ok(None),
         };
-        self.stats.widened += 1;
+        self.stats.widened = self.stats.widened.checked_add(1)
+            .ok_or(LegalizeError::Full { table: "widened operations" })?;
         Ok(Some(value))
     }
 
@@ -121,10 +125,14 @@ impl Out<'_, '_, '_> {
     /// `op` over `f16` operands, done in `f32`, truncated back.
     fn in_f32(&mut self, op: Op, flags: u8, args: &[u32]) -> u32 {
         let mut wide = [0u32; 3];
-        for (k, &arg) in args.iter().enumerate() {
-            wide[k] = self.widen(arg);
+        let Some(wide) = wide.get_mut(..args.len()) else {
+            self.bad_layout = Some("too many half-precision operands");
+            return crate::func::NONE;
+        };
+        for (slot, &arg) in wide.iter_mut().zip(args) {
+            *slot = self.widen(arg);
         }
-        let result = self.emit(op, flags, Ty::F32, 0, &wide[..args.len()]);
+        let result = self.emit(op, flags, Ty::F32, 0, wide);
         self.narrow(result)
     }
 

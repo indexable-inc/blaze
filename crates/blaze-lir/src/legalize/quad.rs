@@ -172,6 +172,9 @@ impl Out<'_, '_, '_> {
         args: &[u32],
     ) -> Result<Option<u32>, LegalizeError> {
         let Some(kind) = float_op(op) else { return Ok(None) };
+        let missing = || LegalizeError::Refused { inst, op, what: "missing floating-point operand" };
+        let first = || args.first().copied().ok_or_else(missing);
+        let second = || args.get(1).copied().ok_or_else(missing);
         let value = match kind {
             FloatOp::Binary(FloatBinary::Fadd) => self.routine(inst, SoftFloat::AddTf3, args)?,
             FloatOp::Binary(FloatBinary::Fsub) => self.routine(inst, SoftFloat::SubTf3, args)?,
@@ -180,13 +183,13 @@ impl Out<'_, '_, '_> {
             FloatOp::Binary(FloatBinary::Frem) => self.routine(inst, SoftFloat::FmodF128, args)?,
             // "fused or not as the consumer finds faster" (op.rs, `Fmuladd`): not fused.
             FloatOp::Fmuladd => {
-                let product = self.routine(inst, SoftFloat::MulTf3, &args[..2])?;
-                self.routine(inst, SoftFloat::AddTf3, &[product, args[2]])?
+                let product = self.routine(inst, SoftFloat::MulTf3, args.get(..2).ok_or_else(missing)?)?;
+                self.routine(inst, SoftFloat::AddTf3, &[product, *args.get(2).ok_or_else(missing)?])?
             }
-            FloatOp::Unary(FloatUnary::Fneg) => self.float_sign(SignWidth::Quad, SignOp::Neg, args[0]),
-            FloatOp::Unary(FloatUnary::Fabs) => self.float_sign(SignWidth::Quad, SignOp::Abs, args[0]),
+            FloatOp::Unary(FloatUnary::Fneg) => self.float_sign(SignWidth::Quad, SignOp::Neg, first()?),
+            FloatOp::Unary(FloatUnary::Fabs) => self.float_sign(SignWidth::Quad, SignOp::Abs, first()?),
             FloatOp::Binary(FloatBinary::Fcopysign) => {
-                self.float_sign(SignWidth::Quad, SignOp::CopySign(args[1]), args[0])
+                self.float_sign(SignWidth::Quad, SignOp::CopySign(second()?), first()?)
             }
             FloatOp::Fcmp => self.compare(inst, cond, args)?,
             FloatOp::Fpext => {
@@ -211,8 +214,8 @@ impl Out<'_, '_, '_> {
                 };
                 self.routine(inst, r, args)?
             }
-            FloatOp::FptoSi | FloatOp::FptoUi => self.to_int(inst, op == Op::FptoSi, ty, args[0])?,
-            FloatOp::SitoFp | FloatOp::UitoFp => self.from_int(inst, op == Op::SitoFp, src, args[0])?,
+            FloatOp::FptoSi | FloatOp::FptoUi => self.to_int(inst, op == Op::FptoSi, ty, first()?)?,
+            FloatOp::SitoFp | FloatOp::UitoFp => self.from_int(inst, op == Op::SitoFp, src, first()?)?,
             FloatOp::Unary(FloatUnary::Sqrt) => {
                 return Err(self.refuse(inst, "an `f128` square root (no compiler_builtins routine; libm's `sqrtf128` is not bound)"));
             }

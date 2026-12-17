@@ -203,8 +203,8 @@ pub enum ScanError<E> {
     DerefOfNonPointer { place: PlaceId, ty: AirTy },
     /// A place indexes a value whose type the facts say is no array or slice.
     IndexOfNonArray { place: PlaceId, ty: AirTy },
-    /// The substitution table exceeded u32 indices or alias expansion exceeded
-    /// the per-body work budget. Neither case yields a partial summary.
+    /// A scan table could not be allocated or indexed, or alias expansion
+    /// exceeded the per-body work budget. No partial summary is returned.
     TooManySubs,
 }
 
@@ -237,6 +237,10 @@ const STATIC_ADDRESS: Fact =
 enum Exit<N, E> {
     Need(N),
     Err(ScanError<E>),
+}
+
+impl<N, E> Exit<N, E> {
+    const LIMIT: Self = Self::Err(ScanError::TooManySubs);
 }
 
 type Step<T, F> = Result<T, Exit<<F as EffectFacts>::Need, <F as EffectFacts>::Error>>;
@@ -351,38 +355,44 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
         id
     }
 
-    fn root(&self, mut id: usize) -> usize {
-        while self.slots[id].parent != id {
-            id = self.slots[id].parent;
+    fn root(&self, mut id: usize) -> Step<usize, F> {
+        loop {
+            let parent = self.slots.get(id).ok_or(Exit::LIMIT)?.parent;
+            if parent == id {
+                return Ok(id);
+            }
+            id = parent;
         }
-        id
     }
 
-    fn values(&self, id: usize) -> &[Fact] {
-        &self.slots[self.root(id)].values
+    fn values(&self, id: usize) -> Step<&[Fact], F> {
+        Ok(&self.slots.get(self.root(id)?).ok_or(Exit::LIMIT)?.values)
     }
 
     fn charge(&mut self, count: usize) -> Step<(), F> {
-        self.remaining = self.remaining.checked_sub(count).ok_or(Exit::Err(ScanError::TooManySubs))?;
+        self.remaining = self.remaining.checked_sub(count).ok_or(Exit::LIMIT)?;
         Ok(())
     }
 
     fn insert(&mut self, id: usize, fact: Fact) -> Step<(), F> using alloc: Alloc<'_> {
-        let id = self.root(id);
+        let id = self.root(id)?;
         if self.known.insert((id, fact)) {
-            if self.slots[id].exposure != Exposure::Private {
+            let exposure = self.slots.get(id).ok_or(Exit::LIMIT)?.exposure;
+            if exposure != Exposure::Private {
                 self.charge(1)?;
                 self.pending.push((Flow::Argument(id), fact));
                 if let Fact::Local(_) = fact {
-                    if self.slots[id].exposure == Exposure::HasLocal {
+                    if exposure == Exposure::HasLocal {
                         return Ok(());
                     }
-                    self.slots[id].exposure = Exposure::HasLocal;
+                    self.slots.get_mut(id).ok_or(Exit::LIMIT)?.exposure = Exposure::HasLocal;
                 }
             }
-            self.slots[id].values.push(fact);
-            self.charge(self.slots[id].readers.len())?;
-            for &edge in self.slots[id].readers.iter() {
+            let count = self.slots.get(id).ok_or(Exit::LIMIT)?.readers.len();
+            self.charge(count)?;
+            let slot = self.slots.get_mut(id).ok_or(Exit::LIMIT)?;
+            slot.values.push(fact);
+            for &edge in slot.readers.iter() {
                 self.pending.push((edge, fact));
             }
         }
@@ -390,11 +400,13 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
     }
 
     fn link(&mut self, id: usize, edge: Flow) -> Step<(), F> using alloc: Alloc<'_> {
-        let id = self.root(id);
+        let id = self.root(id)?;
         if self.edges.insert((id, edge)) {
-            self.slots[id].readers.push(edge);
-            self.charge(self.slots[id].values.len())?;
-            for &fact in self.slots[id].values.iter() {
+            let count = self.slots.get(id).ok_or(Exit::LIMIT)?.values.len();
+            self.charge(count)?;
+            let slot = self.slots.get_mut(id).ok_or(Exit::LIMIT)?;
+            slot.readers.push(edge);
+            for &fact in slot.values.iter() {
                 self.pending.push((edge, fact));
             }
         }
@@ -405,25 +417,32 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
     /// Their contents therefore have the same closure. Union by size shares
     /// that closure instead of materializing a local-by-pointer product.
     fn expose(&mut self, pool: usize, local: u32) -> Step<(), F> using alloc: Alloc<'_> {
-        let mut a = self.root(pool);
-        let mut b = self.root(idx(local));
+        let mut a = self.root(pool)?;
+        let mut b = self.root(idx(local))?;
         if a == b {
             return Ok(());
         }
         // Prefer the local on ties so its existing facts precede write-back.
-        if self.slots[a].size <= self.slots[b].size {
+        let size_a = self.slots.get(a).ok_or(Exit::LIMIT)?.size;
+        let size_b = self.slots.get(b).ok_or(Exit::LIMIT)?.size;
+        if size_a <= size_b {
             core::mem::swap(&mut a, &mut b);
         }
-        self.slots[b].parent = a;
-        let size = self.slots[b].size;
-        self.slots[a].size += size;
-        if self.slots[a].exposure == Exposure::Private {
-            self.charge(self.slots[a].values.len())?;
-            for &fact in self.slots[a].values.iter() {
+        let child = self.slots.get_mut(b).ok_or(Exit::LIMIT)?;
+        child.parent = a;
+        let values = child.values.len();
+        let readers = child.readers.len();
+        let parent = self.slots.get_mut(a).ok_or(Exit::LIMIT)?;
+        parent.size = size_a.checked_add(size_b).ok_or(Exit::LIMIT)?;
+        if parent.exposure == Exposure::Private {
+            let count = parent.values.len();
+            self.charge(count)?;
+            let parent = self.slots.get_mut(a).ok_or(Exit::LIMIT)?;
+            for &fact in parent.values.iter() {
                 self.pending.push((Flow::Argument(a), fact));
             }
             let mut exposure = Exposure::NoLocal;
-            self.slots[a].values.retain_mut(|fact| match *fact {
+            parent.values.retain_mut(|fact| match *fact {
                 Fact::Region { .. } => true,
                 Fact::Local(_) if exposure == Exposure::NoLocal => {
                     exposure = Exposure::HasLocal;
@@ -431,18 +450,19 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
                 }
                 Fact::Local(_) => false,
             });
-            self.slots[a].exposure = exposure;
+            parent.exposure = exposure;
         }
-        for i in 0..self.slots[b].values.len() {
-            let fact = self.slots[b].values[i];
+        for i in 0..values {
+            let fact = *self.slots.get(b).and_then(|s| s.values.get(i)).ok_or(Exit::LIMIT)?;
             self.insert(a, fact)?;
         }
-        for i in 0..self.slots[b].readers.len() {
-            let edge = self.slots[b].readers[i];
+        for i in 0..readers {
+            let edge = *self.slots.get(b).and_then(|s| s.readers.get(i)).ok_or(Exit::LIMIT)?;
             self.link(a, edge)?;
         }
-        self.slots[b].values.clear();
-        self.slots[b].readers.clear();
+        let child = self.slots.get_mut(b).ok_or(Exit::LIMIT)?;
+        child.values.clear();
+        child.readers.clear();
         Ok(())
     }
 
@@ -470,7 +490,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
                     }
                 },
                 Flow::Store(from) => match fact {
-                    Fact::Local(m) => self.link(from, Flow::Copy(self.root(idx(m))))?,
+                    Fact::Local(m) => self.link(from, Flow::Copy(self.root(idx(m))?))?,
                     Fact::Region { .. } => self.link(from, Flow::Copy(self.external))?,
                 },
                 Flow::Argument(pool) => {
@@ -497,23 +517,23 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
         let mut path = guard(Vec::new(), alloc);
         let mut at = place;
         let mut loc = loop {
-            if let Some(loc) = self.places[at.index()] {
+            if let Some(loc) = *self.places.get(at.index()).ok_or(Exit::LIMIT)? {
                 break loc;
             }
-            let row = self.body.places[at.index()];
+            let row = *self.body.places.get(at.index()).ok_or(Exit::LIMIT)?;
             match (row.parent, row.projection) {
                 (Some(parent), Some(proj)) => {
-                    path.push((at, self.body.places[parent.index()].ty, proj));
+                    path.push((at, self.body.places.get(parent.index()).ok_or(Exit::LIMIT)?.ty, proj));
                     at = parent;
                 }
                 (None, None) => {
                     let address = self.slot();
                     self.insert(address, Fact::Local(row.local.0))?;
                     let loc = Location { address, value: row.local.index() };
-                    self.places[at.index()] = Some(loc);
+                    *self.places.get_mut(at.index()).ok_or(Exit::LIMIT)? = Some(loc);
                     break loc;
                 }
-                (Some(_), None) | (None, Some(_)) => unreachable!("verified place projection"),
+                (Some(_), None) | (None, Some(_)) => return Err(Exit::LIMIT),
             }
         };
         while let Some((id, ty, proj)) = path.pop() {
@@ -536,7 +556,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
                     loc = Location { address, value };
                 }
             }
-            self.places[id.index()] = Some(loc);
+            *self.places.get_mut(id.index()).ok_or(Exit::LIMIT)? = Some(loc);
         }
         Ok(loc)
     }
@@ -550,7 +570,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
                 self.link(value, Flow::Copy(into))?;
             }
             Operand::Const(c) => {
-                if let ConstKind::StaticAddr(_) = self.body.consts[c.index()].kind {
+                if let ConstKind::StaticAddr(_) = self.body.consts.get(c.index()).ok_or(Exit::LIMIT)?.kind {
                     self.insert(into, STATIC_ADDRESS)?;
                 }
             }
@@ -558,16 +578,17 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
         Ok(())
     }
 
-    fn operand_facts(&self, op: Operand) -> &[Fact] {
+    fn operand_facts(&self, op: Operand) -> Step<&[Fact], F> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => {
-                self.values(self.places[p.index()].expect("settled operand").value)
+                let loc = self.places.get(p.index()).copied().flatten().ok_or(Exit::LIMIT)?;
+                self.values(loc.value)
             }
-            Operand::Const(c) => match self.body.consts[c.index()].kind {
-                ConstKind::StaticAddr(_) => &[STATIC_ADDRESS],
+            Operand::Const(c) => match self.body.consts.get(c.index()).ok_or(Exit::LIMIT)?.kind {
+                ConstKind::StaticAddr(_) => Ok(&[STATIC_ADDRESS]),
                 ConstKind::Scalar { .. } | ConstKind::Item { .. } | ConstKind::Param(_)
                 | ConstKind::Bytes(_) | ConstKind::Promoted(_) | ConstKind::FnItem { .. }
-                | ConstKind::Anon(_) | ConstKind::CStr(_) => &[],
+                | ConstKind::Anon(_) | ConstKind::CStr(_) => Ok(&[]),
             },
         }
     }
@@ -604,7 +625,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
                 let made_up = match kind {
                     CastKind::FromExposedAddr => true,
                     CastKind::Transmute => {
-                        let src = self.shape(operand_ty(self.body, operand))?;
+                        let src = self.shape(operand_ty(self.body, operand).ok_or(Exit::LIMIT)?)?;
                         let dst = self.shape(ty)?;
                         self.makes_pointer_from_nothing(src, dst)?
                     }
@@ -623,7 +644,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
             }
             Value::Aggregate { operands, .. } | Value::FormatArgs { args: operands, .. } => {
                 let body = self.body;
-                for op in body.operands[operands.range()].iter().copied() {
+                for op in self::operands(body, operands)? {
                     self.operand(op, into)?;
                 }
             }
@@ -660,7 +681,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
     ) -> Step<(), F> using alloc: Alloc<'_> {
         let inputs = self.slot();
         if let Some(id) = callee {
-            if let Callee::Value(op) = self.body.callees[id.index()] {
+            if let Callee::Value(op) = *self.body.callees.get(id.index()).ok_or(Exit::LIMIT)? {
                 self.operand(op, inputs)?;
             }
         }
@@ -668,7 +689,7 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
             self.operand(op, inputs)?;
         }
         let pool = self.slot();
-        self.slots[pool].exposure = Exposure::NoLocal;
+        self.slots.get_mut(pool).ok_or(Exit::LIMIT)?.exposure = Exposure::NoLocal;
         self.link(inputs, Flow::Argument(pool))?;
         if let Some(d) = dest {
             self.store(d, pool)?;
@@ -684,12 +705,12 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
         context: Option<Local>,
         style: DropStyle,
     ) -> Step<(), F> using alloc: Alloc<'_> {
-        let ty = self.body.places[place.index()].ty;
+        let ty = self.body.places.get(place.index()).ok_or(Exit::LIMIT)?.ty;
         let target = need_or(self.facts.drop_glue(ty, style))?;
         self.drops.push(target);
         if target.is_some() {
             let pool = self.slot();
-            self.slots[pool].exposure = Exposure::NoLocal;
+            self.slots.get_mut(pool).ok_or(Exit::LIMIT)?.exposure = Exposure::NoLocal;
             self.link(pool, Flow::DropWriteBack(pool))?;
             let address = self.location(place)?.address;
             self.link(address, Flow::Argument(pool))?;
@@ -702,67 +723,72 @@ impl<'b, 'f, F: EffectFacts> Walker<'b, 'f, F> {
 
     fn settle(&mut self, reachable: &[bool]) -> Step<(), F> using alloc: Alloc<'_> {
         let body = self.body;
-        let rows = body.blocks.iter().zip(reachable)
-            .filter(|(_, live)| **live)
-            .flat_map(|(block, _)| &body.statements[block.stmts.range()]);
-        for row in rows {
-            if let Some((dest, value)) = assignment(body, row.kind) {
-                let from = self.slot();
-                self.value_flows(value, from)?;
-                self.store(dest, from)?;
-            } else {
-                match row.kind {
-                    StmtKind::BorrowPlace { dest, place, .. } => {
-                        let address = self.location(place)?.address;
-                        self.store(dest, address)?;
-                    }
-                    StmtKind::CallPoly { callee, witness_args, using_args, args, dest, .. } => {
-                        let args = operands(body, witness_args)
-                            .chain(operands(body, using_args))
-                            .chain(operands(body, args));
-                        self.call_flows(Some(callee), args, dest)?;
-                    }
-                    StmtKind::Intrinsic { callee, args, dest, .. } => {
-                        self.call_flows(Some(callee), operands(body, args), dest)?
-                    }
-                    StmtKind::TailCall { callee, args } => {
-                        self.call_flows(Some(callee), operands(body, args), None)?
-                    }
-                    StmtKind::Suspend { kind: SuspendKind::Do { operand, dest }, .. } => {
-                        self.call_flows(None, core::iter::once(operand), Some(dest))?;
-                    }
-                    StmtKind::DropPlace { place, .. } => {
-                        self.drop_flows(place, None, DropStyle::Ordinary)?;
-                    }
-                    StmtKind::DropWith { place, ctx, is_bump_alloc, needs_drop, .. } => {
-                        let style = DropStyle::Contextual {
-                            context: body.locals[ctx.index()].ty,
-                            is_bump_alloc,
-                            needs_drop,
-                        };
-                        self.drop_flows(place, Some(ctx), style)?;
-                    }
-                    StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::TwoPhaseActivate(_)
-                    | StmtKind::LoadPlace { .. } | StmtKind::StorePlace { .. }
-                    | StmtKind::MovePlace { .. } | StmtKind::StorageLive(_)
-                    | StmtKind::StorageDead(_) | StmtKind::MakeClosure { .. }
-                    | StmtKind::Suspend { kind: SuspendKind::Await, .. }
-                    | StmtKind::SwitchInt { .. } | StmtKind::Goto(_) | StmtKind::Return
-                    | StmtKind::Resume | StmtKind::Unreachable | StmtKind::InlineAsm { .. }
-                    | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
-                    | StmtKind::SetDiscriminant { .. } | StmtKind::Cancelled | StmtKind::Terminate
-                    | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_) => {}
-                }
+        for (block, &live) in body.blocks.iter().zip(reachable) {
+            if !live {
+                continue;
             }
-            // Drain in statement order for deterministic first-seen witnesses.
-            self.drain()?;
+            for row in body.statements.get(block.stmts.range()).ok_or(Exit::LIMIT)? {
+                if let Some((dest, value)) = assignment(body, row.kind)? {
+                    let from = self.slot();
+                    self.value_flows(value, from)?;
+                    self.store(dest, from)?;
+                } else {
+                    match row.kind {
+                        StmtKind::BorrowPlace { dest, place, .. } => {
+                            let address = self.location(place)?.address;
+                            self.store(dest, address)?;
+                        }
+                        StmtKind::CallPoly { callee, witness_args, using_args, args, dest, .. } => {
+                            let args = operands(body, witness_args)?
+                                .chain(operands(body, using_args)?)
+                                .chain(operands(body, args)?);
+                            self.call_flows(Some(callee), args, dest)?;
+                        }
+                        StmtKind::Intrinsic { callee, args, dest, .. } => {
+                            self.call_flows(Some(callee), operands(body, args)?, dest)?
+                        }
+                        StmtKind::TailCall { callee, args } => {
+                            self.call_flows(Some(callee), operands(body, args)?, None)?
+                        }
+                        StmtKind::Suspend { kind: SuspendKind::Do { operand, dest }, .. } => {
+                            self.call_flows(None, core::iter::once(operand), Some(dest))?;
+                        }
+                        StmtKind::DropPlace { place, .. } => {
+                            self.drop_flows(place, None, DropStyle::Ordinary)?;
+                        }
+                        StmtKind::DropWith { place, ctx, is_bump_alloc, needs_drop, .. } => {
+                            let style = DropStyle::Contextual {
+                                context: body.locals.get(ctx.index()).ok_or(Exit::LIMIT)?.ty,
+                                is_bump_alloc,
+                                needs_drop,
+                            };
+                            self.drop_flows(place, Some(ctx), style)?;
+                        }
+                        StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::TwoPhaseActivate(_)
+                        | StmtKind::LoadPlace { .. } | StmtKind::StorePlace { .. }
+                        | StmtKind::MovePlace { .. } | StmtKind::StorageLive(_)
+                        | StmtKind::StorageDead(_) | StmtKind::MakeClosure { .. }
+                        | StmtKind::Suspend { kind: SuspendKind::Await, .. }
+                        | StmtKind::SwitchInt { .. } | StmtKind::Goto(_) | StmtKind::Return
+                        | StmtKind::Resume | StmtKind::Unreachable | StmtKind::InlineAsm { .. }
+                        | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
+                        | StmtKind::SetDiscriminant { .. } | StmtKind::Cancelled | StmtKind::Terminate
+                        | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_) => {}
+                    }
+                }
+                // Drain in statement order for deterministic first-seen witnesses.
+                self.drain()?;
+            }
         }
         Ok(())
     }
 }
 
-fn assignment(body: AirBodyView<'_>, stmt: StmtKind) -> Option<(PlaceId, Value)> {
-    match stmt {
+fn assignment<N, E>(
+    body: AirBodyView<'_>,
+    stmt: StmtKind,
+) -> Result<Option<(PlaceId, Value)>, Exit<N, E>> {
+    Ok(match stmt {
         StmtKind::Assign { dest, value } => Some((dest, value)),
         StmtKind::LoadPlace { dest, place } => Some((dest, Value::Use(Operand::Copy(place)))),
         StmtKind::MovePlace { dest, place } => Some((dest, Value::Use(Operand::Move(place)))),
@@ -771,7 +797,7 @@ fn assignment(body: AirBodyView<'_>, stmt: StmtKind) -> Option<(PlaceId, Value)>
             dest,
             Value::Aggregate {
                 kind: AggregateKind::Closure,
-                ty: body.places[dest.index()].ty,
+                ty: body.places.get(dest.index()).ok_or(Exit::LIMIT)?.ty,
                 operands: captures,
             },
         )),
@@ -784,11 +810,14 @@ fn assignment(body: AirBodyView<'_>, stmt: StmtKind) -> Option<(PlaceId, Value)>
         | StmtKind::SetDiscriminant { .. } | StmtKind::Cancelled | StmtKind::Terminate
         | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_)
         | StmtKind::TailCall { .. } => None,
-    }
+    })
 }
 
-fn operands(body: AirBodyView<'_>, range: Range) -> impl ExactSizeIterator<Item = Operand> + '_ {
-    body.operands[range.range()].iter().copied()
+fn operands<'a, N, E>(
+    body: AirBodyView<'a>,
+    range: Range,
+) -> Result<impl ExactSizeIterator<Item = Operand> + 'a, Exit<N, E>> {
+    Ok(body.operands.get(range.range()).ok_or(Exit::LIMIT)?.iter().copied())
 }
 
 fn opaque(f: Fact) -> Fact {
@@ -800,24 +829,30 @@ fn opaque(f: Fact) -> Fact {
 
 impl<I: Copy> Scan<I> {
     fn word(&mut self, word: EffectSet, w: Witness<I>) {
-        for (i, (_, one)) in EffectSet::WORDS.iter().enumerate() {
+        for (slot, (_, one)) in self.witness.iter_mut().zip(EffectSet::WORDS.iter()) {
             if word.contains(*one) && !self.row.contains(*one) {
                 self.row = self.row.union(*one);
-                self.witness[i] = Some(w);
+                *slot = Some(w);
             }
         }
     }
 
-    fn state_in(&mut self, region: Region, w: Witness<I>, slots: &mut [Option<usize>]) using alloc: Alloc<'_> {
+    fn state_in<N, E>(
+        &mut self,
+        region: Region,
+        w: Witness<I>,
+        slots: &mut [Option<usize>],
+    ) -> Result<(), Exit<N, E>> using alloc: Alloc<'_> {
         match region.root {
             Root::Global => self.word(EffectSet::STATE, w),
             Root::Param(param) => {
                 let v = Via { param, mode: region.mode, witness: w };
-                let slot = &mut slots[idx(param)];
+                let slot = slots.get_mut(idx(param)).ok_or(Exit::LIMIT)?;
                 match *slot {
                     Some(i) => {
-                        if self.via[i].mode < v.mode {
-                            self.via[i] = v;
+                        let current = self.via.get_mut(i).ok_or(Exit::LIMIT)?;
+                        if current.mode < v.mode {
+                            *current = v;
                         }
                     }
                     None => {
@@ -827,6 +862,7 @@ impl<I: Copy> Scan<I> {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -852,19 +888,24 @@ fn scan_inner<F: EffectFacts>(
         .saturating_add(body.cases.len())
         .saturating_add(body.asm_outputs.len())
         .saturating_mul(128);
+    let slot_count = locals.checked_add(1).ok_or(Exit::LIMIT)?;
+    let places = guard(
+        Vec::try_from_elem(None, body.places.len()).map_err(|_| Exit::LIMIT)?,
+        alloc,
+    );
     let mut w = guard(Walker {
         body,
         facts,
-        slots: Vec::with_capacity(locals + 1),
+        slots: Vec::try_with_capacity(slot_count).map_err(|_| Exit::LIMIT)?,
         external: locals,
         remaining: budget,
-        places: Vec::from_elem(None, body.places.len()),
+        places: LinearGuard::dismiss(places),
         known: BTreeSet::new(),
         edges: BTreeSet::new(),
         pending: Vec::new(),
         drops: Vec::new(),
     }, alloc);
-    for _ in 0..=locals {
+    for _ in 0..slot_count {
         w.slot();
     }
 
@@ -902,16 +943,18 @@ fn scan_inner<F: EffectFacts>(
             w.charge(idx(outputs.len()))?;
         }
     }
-    let ssa = guard(build_ssa_consts(body), alloc);
+    let ssa = guard(build_ssa_consts::<F>(body)?, alloc);
     let cfg = guard(compute_reachable(body, facts, &ssa)?, alloc);
     w.settle(&cfg.reachable)?;
 
     let mut drops = w.drops.iter().copied();
-    let mut via_slots = guard(Vec::from_elem(None, hops.len()), alloc);
+    let mut via_slots = guard(Vec::try_from_elem(None, hops.len()).map_err(|_| Exit::LIMIT)?, alloc);
+    let roots = hops.len().checked_add(1).ok_or(Exit::LIMIT)?;
+    let latest = Vec::try_from_elem(0usize, roots).map_err(|_| Exit::LIMIT)?;
     let mut subs = guard(SubBuf {
         remaining: budget,
         rows: Vec::new(),
-        latest: Vec::from_elem(0usize, hops.len() + 1),
+        latest,
     }, alloc);
     let mut out = guard(Scan {
         hops: LinearGuard::dismiss(hops),
@@ -928,9 +971,9 @@ fn scan_inner<F: EffectFacts>(
         if !is_reachable {
             continue;
         }
-        for row in &body.statements[block.stmts.range()] {
+        for row in body.statements.get(block.stmts.range()).ok_or(Exit::LIMIT)? {
             let at = row.span;
-            if let Some((_, value)) = assignment(body, row.kind) {
+            if let Some((_, value)) = assignment(body, row.kind)? {
                 value_events(&w, value, at, &mut out, &mut via_slots, &mut subs.remaining)?;
                 continue;
             }
@@ -952,11 +995,11 @@ fn scan_inner<F: EffectFacts>(
                     call_events(&w, callee, args, at, &mut subs, &mut out)?;
                 }
                 StmtKind::DropPlace { place, .. } => {
-                    let target = drops.next().expect("settled drop");
+                    let target = drops.next().ok_or(Exit::LIMIT)?;
                     drop_events(&w, place, None, target, at, &mut subs, &mut out)?;
                 }
                 StmtKind::DropWith { place, ctx, .. } => {
-                    let target = drops.next().expect("settled contextual drop");
+                    let target = drops.next().ok_or(Exit::LIMIT)?;
                     drop_events(&w, place, Some(ctx), target, at, &mut subs, &mut out)?;
                 }
                 StmtKind::Assert { cond, expected, msg, .. } => {
@@ -964,7 +1007,7 @@ fn scan_inner<F: EffectFacts>(
                     let holds = eval_const_bool(body, facts, &ssa, cond, 0)?
                         .is_some_and(|v| v == expected);
                     if !holds {
-                        for op in operands(body, msg) {
+                        for op in operands(body, msg)? {
                             operand_events(&w, op, at, &mut out)?;
                         }
                         out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Assert) });
@@ -983,7 +1026,7 @@ fn scan_inner<F: EffectFacts>(
                     out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Abort) })
                 }
                 StmtKind::InlineAsm { operands: inputs, .. } => {
-                    for op in operands(body, inputs) {
+                    for op in operands(body, inputs)? {
                         operand_events(&w, op, at, &mut out)?;
                     }
                     let w = Witness { at, cause: Cause::Unseen(Unseen::Asm) };
@@ -1018,7 +1061,7 @@ fn scan_inner<F: EffectFacts>(
         }
     }
 
-    if let Some(at) = first_cycle(body, &cfg) {
+    if let Some(at) = first_cycle::<F>(body, &cfg)? {
         out.word(EffectSet::DIVERGE, Witness { at, cause: Cause::Op(Op::Loop) });
     }
 
@@ -1040,11 +1083,11 @@ fn call_events<F: EffectFacts>(
     subs: &mut SubBuf,
     out: &mut Scan<F::Inst>,
 ) -> Step<(), F> using alloc: Alloc<'_> {
-    let callee = w.body.callees[callee.index()];
+    let callee = *w.body.callees.get(callee.index()).ok_or(Exit::LIMIT)?;
     let target = match callee {
         Callee::Value(op) => {
             operand_events(w, op, at, out)?;
-            need_or(w.facts.callable(operand_ty(w.body, op)))?
+            need_or(w.facts.callable(operand_ty(w.body, op).ok_or(Exit::LIMIT)?))?
         }
         Callee::WitnessMethod { witness, .. } => {
             operand_events(w, witness, at, out)?;
@@ -1054,7 +1097,7 @@ fn call_events<F: EffectFacts>(
             need_or(w.facts.callee(callee))?
         }
     };
-    for op in operands(w.body, args.witness) {
+    for op in operands(w.body, args.witness)? {
         operand_events(w, op, at, out)?;
     }
     subs.rows.clear();
@@ -1065,28 +1108,28 @@ fn call_events<F: EffectFacts>(
     let needs_subs = matches!(target, Target::Body(_) | Target::Allocator(_));
     let mut offsets = 0..=0;
     if let Callee::Value(op) = callee {
-        let ty = w.body.tys.get(operand_ty(w.body, op));
+        let ty = w.body.tys.get(operand_ty(w.body, op).ok_or(Exit::LIMIT)?);
         if needs_subs && !matches!(ty, Some(PortableTy::FnDef { .. } | PortableTy::FnPtr { .. })) {
             let first = u32::from(matches!(ty, Some(PortableTy::Closure { .. })));
             offsets = first..=1;
             arg_subs_of(w, op, 0, subs)?;
         }
     }
-    let contextual = operands(w.body, args.contextual).map(|op| (op, None));
-    let explicit = operands(w.body, args.explicit).zip(0u32..).map(|(op, i)| (op, Some(i)));
+    let contextual = operands(w.body, args.contextual)?.map(|op| (op, None));
+    let explicit = operands(w.body, args.explicit)?.zip(0u32..).map(|(op, i)| (op, Some(i)));
     for (index, (op, explicit_arg)) in contextual.chain(explicit).enumerate() {
         operand_events(w, op, at, out)?;
-        let param = Cast::<usize, u32>::narrow(index).map_err(|_| Exit::Err(ScanError::TooManySubs))?;
+        let param = Cast::<usize, u32>::narrow(index).map_err(|_| Exit::LIMIT)?;
         if needs_subs {
             for offset in offsets.clone() {
-                let arg = param.checked_add(offset).ok_or(Exit::Err(ScanError::TooManySubs))?;
+                let arg = param.checked_add(offset).ok_or(Exit::LIMIT)?;
                 arg_subs_of(w, op, arg, subs)?;
             }
         }
         if let Some(arg) = explicit_arg {
             if !matches!(callee, Callee::Value(_)) {
                 if let Some(bound) = need_or(w.facts.bound(callee, arg))? {
-                    let value = need_or(w.facts.callable(operand_ty(w.body, op)))?;
+                    let value = need_or(w.facts.callable(operand_ty(w.body, op).ok_or(Exit::LIMIT)?))?;
                     out.bound_args.push(BoundArg { at, arg, bound, value });
                 }
             }
@@ -1109,12 +1152,12 @@ fn drop_events<F: EffectFacts>(
         if matches!(target, Target::Row { .. } | Target::Unseen(_)) {
             return record_target(target, at, &[], out).map_err(Exit::Err);
         }
-        let address = w.places[place.index()].expect("settled drop receiver").address;
+        let address = w.places.get(place.index()).copied().flatten().ok_or(Exit::LIMIT)?.address;
         subs.rows.clear();
-        subs_from_facts(w, w.values(address), 0, Some(Mode::Excl), subs)?;
+        subs_from_facts(w, w.values(address)?, 0, Some(Mode::Excl), subs)?;
         if let Some(local) = context {
-            let hop = w.shape(w.body.locals[local.index()].ty)?.hop();
-            subs_from_facts(w, w.values(local.index()), 1, hop, subs)?;
+            let hop = w.shape(w.body.locals.get(local.index()).ok_or(Exit::LIMIT)?.ty)?.hop();
+            subs_from_facts(w, w.values(local.index())?, 1, hop, subs)?;
         }
         subs.rows.sort_unstable();
         record_target(target, at, &subs.rows, out).map_err(Exit::Err)?;
@@ -1154,8 +1197,8 @@ fn arg_subs_of<F: EffectFacts>(
     arg: u32,
     into: &mut SubBuf,
 ) -> Step<(), F> using alloc: Alloc<'_> {
-    let f = w.operand_facts(op);
-    let hop = w.shape(operand_ty(w.body, op))?.hop();
+    let f = w.operand_facts(op)?;
+    let hop = w.shape(operand_ty(w.body, op).ok_or(Exit::LIMIT)?)?.hop();
     subs_from_facts(w, f, arg, hop, into)
 }
 
@@ -1169,21 +1212,21 @@ fn subs_from_facts<F: EffectFacts>(
     hop: Option<Mode>,
     into: &mut SubBuf,
 ) -> Step<(), F> using alloc: Alloc<'_> {
-    into.remaining = into.remaining.checked_sub(facts.len()).ok_or(Exit::Err(ScanError::TooManySubs))?;
+    into.remaining = into.remaining.checked_sub(facts.len()).ok_or(Exit::LIMIT)?;
     let mut local = None;
     let mut external = false;
     for f in facts {
         match *f {
             Fact::Local(m) => {
-                let group = w.root(idx(m));
+                let group = w.root(idx(m))?;
                 if local.is_some_and(|previous| previous != group) {
-                    return Err(Exit::Err(ScanError::TooManySubs));
+                    return Err(Exit::LIMIT);
                 }
                 local = Some(group);
             }
             Fact::Region { root, mode, how: How::Exact | How::Whole } => {
                 external = true;
-                push_sub(into, Sub { arg, root, floor: mode })
+                push_sub(into, Sub { arg, root, floor: mode })?
             }
             Fact::Region { root, mode, how: How::Opaque } => {
                 external = true;
@@ -1193,32 +1236,32 @@ fn subs_from_facts<F: EffectFacts>(
                     Some(h) => mode.join(h),
                     None => mode,
                 };
-                push_sub(into, Sub { arg, root, floor });
+                push_sub(into, Sub { arg, root, floor })?;
             }
         }
     }
     if let Some(m) = local {
         // All transitively reachable locals were unified at this call.
-        let contents = w.values(m);
-        into.remaining = into.remaining.checked_sub(contents.len()).ok_or(Exit::Err(ScanError::TooManySubs))?;
+        let contents = w.values(m)?;
+        into.remaining = into.remaining.checked_sub(contents.len()).ok_or(Exit::LIMIT)?;
         for f in contents {
             if let Fact::Region { root, mode, .. } = *f {
                 external = true;
-                push_sub(into, Sub { arg, root, floor: mode });
+                push_sub(into, Sub { arg, root, floor: mode })?;
             }
         }
     }
     if external {
-        let contents = w.values(w.external);
-        into.remaining = into.remaining.checked_sub(contents.len()).ok_or(Exit::Err(ScanError::TooManySubs))?;
+        let contents = w.values(w.external)?;
+        into.remaining = into.remaining.checked_sub(contents.len()).ok_or(Exit::LIMIT)?;
         let mut reached = None;
         for &fact in contents {
             match fact {
-                Fact::Region { root, mode, .. } => push_sub(into, Sub { arg, root, floor: mode }),
+                Fact::Region { root, mode, .. } => push_sub(into, Sub { arg, root, floor: mode })?,
                 Fact::Local(m) => {
-                    let group = w.root(idx(m));
+                    let group = w.root(idx(m))?;
                     if reached.is_some_and(|previous| previous != group) {
-                        return Err(Exit::Err(ScanError::TooManySubs));
+                        return Err(Exit::LIMIT);
                     }
                     reached = Some(group);
                 }
@@ -1226,11 +1269,11 @@ fn subs_from_facts<F: EffectFacts>(
         }
         if let Some(group) = reached {
             if Some(group) != local {
-                let values = w.values(group);
-                into.remaining = into.remaining.checked_sub(values.len()).ok_or(Exit::Err(ScanError::TooManySubs))?;
+                let values = w.values(group)?;
+                into.remaining = into.remaining.checked_sub(values.len()).ok_or(Exit::LIMIT)?;
                 for &fact in values {
                     if let Fact::Region { root, mode, .. } = fact {
-                        push_sub(into, Sub { arg, root, floor: mode });
+                        push_sub(into, Sub { arg, root, floor: mode })?;
                     }
                 }
             }
@@ -1257,19 +1300,21 @@ impl DropWith<Alloc<'_>> for SubBuf {
 }
 
 /// Validate both keys because clearing rows between calls leaves stale indices.
-fn push_sub(into: &mut SubBuf, s: Sub) using alloc: Alloc<'_> {
+fn push_sub<N, E>(into: &mut SubBuf, s: Sub) -> Result<(), Exit<N, E>> using alloc: Alloc<'_> {
     let slot = match s.root {
         Root::Global => 0,
-        Root::Param(j) => idx(j) + 1,
+        Root::Param(j) => idx(j).checked_add(1).ok_or(Exit::LIMIT)?,
     };
-    if let Some(row) = into.rows.get_mut(into.latest[slot]) {
+    let latest = into.latest.get_mut(slot).ok_or(Exit::LIMIT)?;
+    if let Some(row) = into.rows.get_mut(*latest) {
         if row.arg == s.arg && row.root == s.root {
             row.floor = row.floor.join(s.floor);
-            return;
+            return Ok(());
         }
     }
-    into.latest[slot] = into.rows.len();
+    *latest = into.rows.len();
     into.rows.push(s);
+    Ok(())
 }
 
 fn operand_events<F: EffectFacts>(
@@ -1279,8 +1324,8 @@ fn operand_events<F: EffectFacts>(
     out: &mut Scan<F::Inst>,
 ) -> Step<(), F> {
     if let Operand::Const(c) = op {
-        if let ConstKind::StaticAddr(item) = w.body.consts[c.index()].kind {
-            let key = w.body.refs[item.index()].fingerprint();
+        if let ConstKind::StaticAddr(item) = w.body.consts.get(c.index()).ok_or(Exit::LIMIT)?.kind {
+            let key = w.body.refs.get(item.index()).ok_or(Exit::LIMIT)?.fingerprint();
             let cause = match need_or(w.facts.static_kind(item))? {
                 StaticKind::Frozen => None,
                 StaticKind::Interior => Some(Op::InteriorStatic(key)),
@@ -1310,8 +1355,8 @@ fn value_events<F: EffectFacts>(
             operand_events(w, lhs, at, out)?;
             operand_events(w, rhs, at, out)?;
         }
-        Value::Aggregate { operands, .. } | Value::FormatArgs { args: operands, .. } => {
-            for op in w.body.operands[operands.range()].iter().copied() {
+        Value::Aggregate { operands: args, .. } | Value::FormatArgs { args, .. } => {
+            for op in operands(w.body, args)? {
                 operand_events(w, op, at, out)?;
             }
         }
@@ -1320,7 +1365,7 @@ fn value_events<F: EffectFacts>(
         }
         Value::Cast { kind, operand, ty } => {
             operand_events(w, operand, at, out)?;
-            let src = w.shape(operand_ty(w.body, operand))?;
+            let src = w.shape(operand_ty(w.body, operand).ok_or(Exit::LIMIT)?)?;
             let dst = w.shape(ty)?;
             match kind {
                 CastKind::FromExposedAddr => {
@@ -1330,8 +1375,8 @@ fn value_events<F: EffectFacts>(
                     if src.is_shared_pointer() && dst.is_mut_pointer() =>
                 {
                     // The primitive: memory behind a shared pointer made writable.
-                    let f = w.operand_facts(operand);
-                    *remaining = remaining.checked_sub(f.len()).ok_or(Exit::Err(ScanError::TooManySubs))?;
+                    let f = w.operand_facts(operand)?;
+                    *remaining = remaining.checked_sub(f.len()).ok_or(Exit::LIMIT)?;
                     // The source is a shared pointer (the guard): its hop is `Shared`.
                     let hop = Mode::Shared;
                     let wit = Witness { at, cause: Cause::Op(Op::SharedToMut) };
@@ -1340,10 +1385,10 @@ fn value_events<F: EffectFacts>(
                             // Into this body's own local: memory it owns, not `state`.
                             Fact::Local(_) => {}
                             Fact::Region { root, mode, how: How::Exact | How::Whole } => {
-                                out.state_in(Region { root, mode }, wit, via_slots)
+                                out.state_in(Region { root, mode }, wit, via_slots)?
                             }
                             Fact::Region { root, mode, how: How::Opaque } => {
-                                out.state_in(Region { root, mode: mode.join(hop) }, wit, via_slots);
+                                out.state_in(Region { root, mode: mode.join(hop) }, wit, via_slots)?;
                             }
                         }
                     }
@@ -1371,10 +1416,6 @@ fn value_events<F: EffectFacts>(
     Ok(())
 }
 
-fn terminator(body: AirBodyView<'_>, block: Block) -> StmtKind {
-    body.statements[idx(body.blocks[block.index()].stmts.end) - 1].kind
-}
-
 impl DropWith<Alloc<'_>> for Reachable {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
@@ -1399,24 +1440,31 @@ fn compute_reachable<F: EffectFacts>(
     ssa: &[Option<Option<Value>>],
 ) -> Step<Reachable, F> using alloc: Alloc<'_> {
     let blocks = body.blocks.len();
+    let reachable = guard(Vec::try_from_elem(false, blocks).map_err(|_| Exit::LIMIT)?, alloc);
+    let selected = Vec::try_from_elem(None, blocks).map_err(|_| Exit::LIMIT)?;
     let mut cfg = guard(Reachable {
-        reachable: Vec::from_elem(false, blocks),
-        selected: Vec::from_elem(None, blocks),
+        reachable: LinearGuard::dismiss(reachable),
+        selected,
     }, alloc);
     if blocks == 0 {
         return Ok(LinearGuard::dismiss(cfg));
     }
     let mut work = guard(Vec::new(), alloc);
-    cfg.reachable[0] = true;
+    *cfg.reachable.first_mut().ok_or(Exit::LIMIT)? = true;
     work.push(Block(0));
     while let Some(block) = work.pop() {
-        let term = terminator(body, block);
+        let rows = body.blocks.get(block.index())
+            .and_then(|b| body.statements.get(b.stmts.range()))
+            .ok_or(Exit::LIMIT)?;
+        let term = rows.last().ok_or(Exit::LIMIT)?.kind;
         let selected = match term {
             StmtKind::SwitchInt { on, cases, otherwise } => {
-                eval_const_scalar(body, facts, ssa, on, 0)?.map(|val| {
-                    let cases = &body.cases[cases.range()];
-                    cases.binary_search_by_key(&val, |case| case.value)
-                        .map_or(otherwise, |index| cases[index].target)
+                let cases = body.cases.get(cases.range()).ok_or(Exit::LIMIT)?;
+                eval_const_scalar(body, facts, ssa, on, 0)?.and_then(|val| {
+                    match cases.binary_search_by_key(&val, |case| case.value) {
+                        Ok(index) => cases.get(index).map(|case| case.target),
+                        Err(_) => Some(otherwise),
+                    }
                 })
             }
             StmtKind::Assert { cond, expected, next, .. } => {
@@ -1462,10 +1510,15 @@ fn compute_reachable<F: EffectFacts>(
             | StmtKind::Defer(_)
             | StmtKind::TailCall { .. } => None,
         };
-        cfg.selected[block.index()] = selected;
+        *cfg.selected.get_mut(block.index()).ok_or(Exit::LIMIT)? = selected;
+        let mut status: Step<(), F> = Ok(());
         let mut visit = |to: Block| {
-            if !cfg.reachable[to.index()] {
-                cfg.reachable[to.index()] = true;
+            let Some(seen) = cfg.reachable.get_mut(to.index()) else {
+                status = Err(Exit::LIMIT);
+                return;
+            };
+            if !*seen {
+                *seen = true;
                 work.push(to);
             }
         };
@@ -1474,77 +1527,87 @@ fn compute_reachable<F: EffectFacts>(
         } else {
             air_stmt_succs(body.cases, term, |id, _| visit(Block(id)));
         }
-        for row in &body.statements[body.blocks[block.index()].stmts.range()] {
+        for row in rows {
             if let StmtKind::Defer(target) = row.kind {
                 visit(target);
             }
         }
+        status?;
     }
     Ok(LinearGuard::dismiss(cfg))
 }
 
 /// The first statement of the block a reachable back edge returns to.
 /// Unwinding can loop in cleanup or return through a catch to retry the operation.
-fn first_cycle(body: AirBodyView<'_>, cfg: &Reachable) -> Option<Span> using alloc: Alloc<'_> {
+fn first_cycle<F: EffectFacts>(
+    body: AirBodyView<'_>,
+    cfg: &Reachable,
+) -> Step<Option<Span>, F> using alloc: Alloc<'_> {
     // Iterative depth-first search: 0 unseen, 1 on the path, 2 done.
     let blocks = body.blocks.len();
-    let mut color = guard(Vec::from_elem(0u8, blocks), alloc);
-    let mut succs = LinearGuard::new(Vec::<Vec<usize>>::with_capacity(blocks), |v| {
+    let mut color = guard(Vec::try_from_elem(0u8, blocks).map_err(|_| Exit::LIMIT)?, alloc);
+    let table = Vec::<Vec<usize>>::try_with_capacity(blocks).map_err(|_| Exit::LIMIT)?;
+    let mut succs = LinearGuard::new(table, |v| {
         v.drop_with_alloc_elems(alloc);
     });
     for (b, row) in body.blocks.iter().enumerate() {
-        let mut next = Vec::new();
-        if cfg.reachable[b] {
-            if let Some(chosen) = cfg.selected[b] {
+        let mut next = guard(Vec::new(), alloc);
+        if *cfg.reachable.get(b).ok_or(Exit::LIMIT)? {
+            let rows = body.statements.get(row.stmts.range()).ok_or(Exit::LIMIT)?;
+            if let Some(chosen) = *cfg.selected.get(b).ok_or(Exit::LIMIT)? {
                 next.push(chosen.index());
             } else {
-                let term = body.statements[idx(row.stmts.end) - 1].kind;
+                let term = rows.last().ok_or(Exit::LIMIT)?.kind;
                 air_stmt_succs(body.cases, term, |id, _| next.push(idx(id)));
             }
             // Defer is a nonterminator. Its cleanup can return to the
             // registering block even when the terminator has no successors.
-            for stmt in &body.statements[row.stmts.range()] {
+            for stmt in rows {
                 if let StmtKind::Defer(target) = stmt.kind {
                     next.push(target.index());
                 }
             }
         }
-        succs.push(next);
+        succs.push(LinearGuard::dismiss(next));
     }
     let mut stack = guard(Vec::<(usize, usize)>::new(), alloc);
-    for start in 0..blocks {
-        if !cfg.reachable[start] || color[start] != 0 {
+    for (start, &reachable) in cfg.reachable.iter().enumerate() {
+        let start_color = color.get_mut(start).ok_or(Exit::LIMIT)?;
+        if !reachable || *start_color != 0 {
             continue;
         }
-        color[start] = 1;
+        *start_color = 1;
         stack.push((start, 0));
-        while let Some(&(b, i)) = stack.last() {
-            let next = succs[b].get(i).copied();
+        while let Some((block, cursor)) = stack.last_mut() {
+            let b = *block;
+            let next = succs.get(b).ok_or(Exit::LIMIT)?.get(*cursor).copied();
             match next {
                 Some(to) => {
-                    if let Some(top) = stack.last_mut() {
-                        top.1 += 1;
-                    }
-                    match color[to] {
+                    *cursor += 1;
+                    let target = color.get_mut(to).ok_or(Exit::LIMIT)?;
+                    match *target {
                         0 => {
-                            color[to] = 1;
+                            *target = 1;
                             stack.push((to, 0));
                         }
                         1 => {
-                            let first = body.blocks[to].stmts.start;
-                            return Some(body.statements[idx(first)].span);
+                            let first = body.blocks.get(to)
+                                .and_then(|block| body.statements.get(block.stmts.range()))
+                                .and_then(|rows| rows.first())
+                                .ok_or(Exit::LIMIT)?;
+                            return Ok(Some(first.span));
                         }
                         2.. => {}
                     }
                 }
                 None => {
-                    color[b] = 2;
+                    *color.get_mut(b).ok_or(Exit::LIMIT)? = 2;
                     stack.pop();
                 }
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Maximum recursion depth when folding single-assignment constant assert conditions (rule 18).
@@ -1553,47 +1616,50 @@ const MAX_CONST_ASSERT_DEPTH: usize = 8;
 /// Single-assignment value map for constant-assert folding: `Some(Some(val))` means the local is
 /// assigned whole exactly once, is not a parameter, and never has its address taken; `Some(None)`
 /// means it was assigned more than once or had its address taken (never folded).
-fn build_ssa_consts(
+fn build_ssa_consts<F: EffectFacts>(
     body: AirBodyView<'_>,
-) -> Vec<Option<Option<Value>>> using alloc: Alloc<'_> {
+) -> Step<Vec<Option<Option<Value>>>, F> using alloc: Alloc<'_> {
     let locals = body.locals.len();
-    let mut defs = Vec::from_elem(None, locals);
+    let mut defs = guard(Vec::try_from_elem(None, locals).map_err(|_| Exit::LIMIT)?, alloc);
     // Parameters are caller-provided, never constant.
     for (local, slot) in body.locals.iter().zip(defs.iter_mut()) {
         if matches!(local.kind, LocalKind::Param(_)) {
             *slot = Some(None);
         }
     }
-    let invalidate = |defs: &mut Vec<Option<Option<Value>>>, p: PlaceId| {
-        defs[body.places[p.index()].local.index()] = Some(None);
+    let invalidate = |defs: &mut Vec<Option<Option<Value>>>, p: PlaceId| -> Step<(), F> {
+        let place = body.places.get(p.index()).ok_or(Exit::LIMIT)?;
+        *defs.get_mut(place.local.index()).ok_or(Exit::LIMIT)? = Some(None);
+        Ok(())
     };
     for row in body.statements {
-        if let Some((dest, value)) = assignment(body, row.kind) {
-            let place = body.places[dest.index()];
-            let slot = &mut defs[place.local.index()];
+        if let Some((dest, value)) = assignment(body, row.kind)? {
+            let place = body.places.get(dest.index()).ok_or(Exit::LIMIT)?;
+            let slot = defs.get_mut(place.local.index()).ok_or(Exit::LIMIT)?;
             *slot = if place.parent.is_none() && slot.is_none() {
                 Some(Some(value))
             } else {
                 Some(None)
             };
             if let Value::RawAddress { place, .. } = value {
-                invalidate(&mut defs, place);
+                invalidate(&mut defs, place)?;
             }
             continue;
         }
         match row.kind {
             StmtKind::BorrowPlace { dest, place, .. } => {
-                invalidate(&mut defs, dest);
-                invalidate(&mut defs, place);
+                invalidate(&mut defs, dest)?;
+                invalidate(&mut defs, place)?;
             }
             StmtKind::CallPoly { dest: Some(p), .. }
             | StmtKind::Intrinsic { dest: Some(p), .. }
             | StmtKind::Suspend { kind: SuspendKind::Do { dest: p, .. }, .. }
             | StmtKind::Deinit(p)
-            | StmtKind::SetDiscriminant { place: p, .. } => invalidate(&mut defs, p),
+            | StmtKind::SetDiscriminant { place: p, .. } => invalidate(&mut defs, p)?,
             StmtKind::InlineAsm { outputs, .. } => {
-                for &place in body.asm_outputs[outputs.range()].iter().flatten() {
-                    invalidate(&mut defs, place);
+                let outputs = body.asm_outputs.get(outputs.range()).ok_or(Exit::LIMIT)?;
+                for &place in outputs.iter().flatten() {
+                    invalidate(&mut defs, place)?;
                 }
             }
             StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::TwoPhaseActivate(_)
@@ -1609,13 +1675,13 @@ fn build_ssa_consts(
             | StmtKind::TailCall { .. } => {}
         }
     }
-    defs
+    Ok(LinearGuard::dismiss(defs))
 }
 
-fn operand_ty(body: AirBodyView<'_>, op: Operand) -> AirTy {
+fn operand_ty(body: AirBodyView<'_>, op: Operand) -> Option<AirTy> {
     match op {
-        Operand::Const(c) => body.consts[c.index()].ty,
-        Operand::Copy(p) | Operand::Move(p) => body.places[p.index()].ty,
+        Operand::Const(c) => Some(body.consts.get(c.index())?.ty),
+        Operand::Copy(p) | Operand::Move(p) => Some(body.places.get(p.index())?.ty),
     }
 }
 
@@ -1647,7 +1713,7 @@ fn eval_const_scalar<F: EffectFacts>(
     }
     match op {
         Operand::Const(c) => {
-            let decl = body.consts[c.index()];
+            let decl = body.consts.get(c.index()).ok_or(Exit::LIMIT)?;
             let raw = match decl.kind {
                 ConstKind::Scalar { bits } => Some(bits),
                 ConstKind::Item { item, .. } => need_or(facts.const_item_scalar(item))?,
@@ -1664,9 +1730,9 @@ fn eval_const_scalar<F: EffectFacts>(
             }
         }
         Operand::Copy(p) | Operand::Move(p) => {
-            let row = body.places[p.index()];
+            let row = body.places.get(p.index()).ok_or(Exit::LIMIT)?;
             if let (Some(parent), Some(Proj::Field(1))) = (row.parent, row.projection) {
-                let prow = body.places[parent.index()];
+                let prow = body.places.get(parent.index()).ok_or(Exit::LIMIT)?;
                 if prow.parent.is_some() {
                     return Ok(None);
                 }
@@ -1694,7 +1760,7 @@ fn eval_const_scalar<F: EffectFacts>(
                     else {
                         return Ok(None);
                     };
-                    let ty = operand_ty(body, operand);
+                    let ty = operand_ty(body, operand).ok_or(Exit::LIMIT)?;
                     let out = if let Some((_, bits)) = scalar_width(facts, ty) {
                         let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
                         (!v) & mask
@@ -1711,7 +1777,7 @@ fn eval_const_scalar<F: EffectFacts>(
                     else {
                         return Ok(None);
                     };
-                    let src = operand_ty(body, operand);
+                    let src = operand_ty(body, operand).ok_or(Exit::LIMIT)?;
                     if let Some((signed, bits)) = scalar_width(facts, src) {
                         if signed {
                             v = u128::from_ne_bytes(sign_extend(v, bits).to_ne_bytes());
@@ -1740,7 +1806,7 @@ fn eval_const_scalar<F: EffectFacts>(
                         BinOp::BitXor => l.zip(r).map(|(a, b)| a ^ b),
                         BinOp::Eq | BinOp::Ne => l.zip(r).and_then(|(a, b)| {
                             // Raw bits disagree with float equality for signed zero and NaN.
-                            let ty = operand_ty(body, lhs);
+                            let ty = operand_ty(body, lhs)?;
                             let can_compare_bits = scalar_width(facts, ty).is_some()
                                 || matches!(
                                     body.tys.get(ty),
@@ -1753,23 +1819,23 @@ fn eval_const_scalar<F: EffectFacts>(
                             Some(u128::from(result))
                         }),
                         BinOp::Lt => l.zip(r).and_then(|(a, b)| {
-                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs))?;
+                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs)?)?;
                             Some(u128::from(cmp_ints(a, b, signed, bits).is_lt()))
                         }),
                         BinOp::Le => l.zip(r).and_then(|(a, b)| {
-                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs))?;
+                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs)?)?;
                             Some(u128::from(cmp_ints(a, b, signed, bits).is_le()))
                         }),
                         BinOp::Gt => l.zip(r).and_then(|(a, b)| {
-                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs))?;
+                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs)?)?;
                             Some(u128::from(cmp_ints(a, b, signed, bits).is_gt()))
                         }),
                         BinOp::Ge => l.zip(r).and_then(|(a, b)| {
-                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs))?;
+                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs)?)?;
                             Some(u128::from(cmp_ints(a, b, signed, bits).is_ge()))
                         }),
                         BinOp::Add | BinOp::Sub | BinOp::Mul => l.zip(r).and_then(|(a, b)| {
-                            let (_, bits) = scalar_width(facts, operand_ty(body, lhs))?;
+                            let (_, bits) = scalar_width(facts, operand_ty(body, lhs)?)?;
                             let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
                             let v = if matches!(bop, BinOp::Add) {
                                 a.wrapping_add(b)
@@ -1781,7 +1847,7 @@ fn eval_const_scalar<F: EffectFacts>(
                             Some(v & mask)
                         }),
                         BinOp::Div | BinOp::Rem => l.zip(r).and_then(|(a, b)| {
-                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs))?;
+                            let (signed, bits) = scalar_width(facts, operand_ty(body, lhs)?)?;
                             let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
                             if signed {
                                 let sa = sign_extend(a, bits);
@@ -1847,7 +1913,7 @@ fn eval_checked_overflow<F: EffectFacts>(
     rhs: Operand,
     depth: usize,
 ) -> Step<Option<bool>, F> {
-    let Some((signed, bits)) = scalar_width(facts, operand_ty(body, lhs)) else {
+    let Some((signed, bits)) = operand_ty(body, lhs).and_then(|ty| scalar_width(facts, ty)) else {
         return Ok(None);
     };
     match bop {
@@ -1856,7 +1922,7 @@ fn eval_checked_overflow<F: EffectFacts>(
             let Some(r) = eval_const_scalar(body, facts, ssa, rhs, depth)? else {
                 return Ok(None);
             };
-            let Some((signed, width)) = scalar_width(facts, operand_ty(body, rhs)) else {
+            let Some((signed, width)) = operand_ty(body, rhs).and_then(|ty| scalar_width(facts, ty)) else {
                 return Ok(None);
             };
             if signed && sign_extend(r, width) < 0 {

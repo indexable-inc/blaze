@@ -67,7 +67,8 @@ impl Panics {
 
     /// The blocks by [`FINISHED`]'s order.
     pub(super) fn by_tag(self) -> [(u32, Option<Block>); 2] {
-        [(FINISHED[0], self.returned), (FINISHED[1], self.panicked)]
+        let [returned, panicked] = FINISHED;
+        [(returned, self.returned), (panicked, self.panicked)]
     }
 }
 
@@ -92,7 +93,7 @@ pub(super) fn unwinds<A: Allocator + Copy>(
     let mut landings = Vec::new_in(*alloc);
     let mut invoked = filled(blocks, NONE, alloc);
     for b in 0..blocks {
-        let at = view.terminator(Block(b as u32));
+        let at = view.terminator(Block(super::index_word(b)?));
         let op = view.op(at);
         if !matches!(op, Op::Invoke | Op::InvokeIndirect) {
             continue;
@@ -103,13 +104,13 @@ pub(super) fn unwinds<A: Allocator + Copy>(
         let (normal, unwind) = (o.block(), o.block());
         if view.block_kind(unwind) == BlockKind::Catch {
             return Err(CoroutineError::Refused {
-                inst: at as u32,
+                inst: super::index_word(at)?,
                 op,
                 why: "an unwind edge to a `catch` block: `catch_unwind` in a coroutine body is not built",
             });
         }
-        defined_in[at] = normal.0;
-        invoked[normal.index()] = at as u32;
+        *defined_in.get_mut(at).ok_or(CoroutineError::TooLarge)? = normal.0;
+        *invoked.get_mut(normal.index()).ok_or(CoroutineError::TooLarge)? = super::index_word(at)?;
         landings.push(unwind.0);
     }
     landings.sort_unstable();
@@ -131,8 +132,8 @@ pub(super) fn check_panics(view: &View<'_>, panics: Panics) -> Result<(), Corout
 pub(super) fn poll_roots(panics: Panics) -> ([u32; 3], usize) {
     let mut roots = [0u32; 3];
     let mut n = 1;
-    for block in [panics.returned, panics.panicked].into_iter().flatten() {
-        roots[n] = block.0;
+    for (slot, block) in roots.iter_mut().skip(1).zip([panics.returned, panics.panicked].into_iter().flatten()) {
+        *slot = block.0;
         n += 1;
     }
     (roots, n)
@@ -141,9 +142,9 @@ pub(super) fn poll_roots(panics: Panics) -> ([u32; 3], usize) {
 /// Refuses a suspend in a cleanup block (`cleanup` per block).
 pub(super) fn no_suspend_in_cleanup(view: &View<'_>, cleanup: &[bool]) -> Result<(), CoroutineError> {
     for (b, _) in cleanup.iter().enumerate().filter(|it| *it.1) {
-        let at = view.terminator(Block(b as u32));
+        let at = view.terminator(Block(super::index_word(b)?));
         if view.op(at) == Op::Suspend {
-            return Err(CoroutineError::Refused { inst: at as u32, op: Op::Suspend, why: "a suspension in a cleanup path" });
+            return Err(CoroutineError::Refused { inst: super::index_word(at)?, op: Op::Suspend, why: "a suspension in a cleanup path" });
         }
     }
     Ok(())
@@ -154,23 +155,24 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
     /// the invoke's normal block (the current one). The stored word names the body's value
     /// and is fixed up once every block is copied: the normal block may come before the
     /// invoke's own in the body's order.
-    pub(super) fn spill_invoked(&mut self, invoke: usize) {
-        let home = self.plan.home[invoke];
+    pub(super) fn spill_invoked(&mut self, invoke: usize) -> Result<(), CoroutineError> {
+        let home = *self.plan.home.get(invoke).ok_or(CoroutineError::TooLarge)?;
         if home == DIRECT || home == REMADE {
-            return;
+            return Ok(());
         }
         let view = self.body.view;
-        let (loc, state) = (view.locs[invoke], self.state);
-        if Ty(view.tys[invoke]) == Ty::I1 {
+        let (loc, state) = (*view.locs.get(invoke).ok_or(CoroutineError::TooLarge)?, self.state);
+        if Ty(*view.tys.get(invoke).ok_or(CoroutineError::TooLarge)?) == Ty::I1 {
             // `zext`'s one operand is its `data` word.
-            let byte = self.push(Op::Zext, Ty::I8, &[invoke as u32], loc);
+            let byte = self.push(Op::Zext, Ty::I8, &[super::index_word(invoke)?], loc)?;
             self.fixups.push((byte, true));
-            self.push(Op::Store, Ty::NONE, &[byte, state, home], loc);
+            self.push(Op::Store, Ty::NONE, &[byte, state, home], loc)?;
         } else {
             // `store`'s first operand is the first word it puts in `extra`.
-            let first = self.func.extra.len() as u32;
-            self.push(Op::Store, Ty::NONE, &[invoke as u32, state, home], loc);
+            let first = super::index_word(self.func.extra.len())?;
+            self.push(Op::Store, Ty::NONE, &[super::index_word(invoke)?, state, home], loc)?;
             self.fixups.push((first, false));
         }
+        Ok(())
     }
 }

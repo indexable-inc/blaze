@@ -1163,9 +1163,9 @@ fn is_const_empty_bound(tv: TermVal, ty: Ty, is_signed: bool) -> bool {
         return false;
     }
     if ty == Ty::I32 {
-        (trunc_u32(c) as i32) <= 0
+        i32::from_le_bytes(trunc_u32(c).to_le_bytes()) <= 0
     } else {
-        (c as i64) <= 0
+        i64::from_le_bytes(c.to_le_bytes()) <= 0
     }
 }
 

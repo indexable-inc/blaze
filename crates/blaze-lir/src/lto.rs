@@ -187,23 +187,45 @@ impl<A: Allocator> SccOrder<A> {
 
     #[inline]
     pub fn component(&self, k: usize) -> &[u32] {
-        let start = self.offsets[k] as usize;
-        let end = self.offsets[k + 1] as usize;
-        &self.nodes[start..end]
+        let Some([start, end, ..]) = self.offsets.get(k..) else {
+            return &[];
+        };
+        self.nodes.get(to_idx(*start)..to_idx(*end)).unwrap_or(&[])
     }
 }
 
 /// Deterministic iterative Tarjan SCC decomposition over CSR adjacency lists (`adj_offsets`, `adj`).
 ///
 /// Emits components in **reverse topological order** (sink/leaf SCCs first, root callers last),
-/// with nodes inside each SCC sorted ascending by node index.
+/// with nodes inside each SCC sorted ascending by node index. Invalid CSR input returns
+/// an empty order with no offsets (a valid empty graph has a single zero offset).
 pub fn tarjan_sccs<A: Allocator + Copy>(
     node_count: usize,
     adj_offsets: &[u32],
     adj: &[u32],
     alloc: A,
 ) -> SccOrder<A> {
+    checked_sccs(node_count, adj_offsets, adj, alloc).unwrap_or_else(|| SccOrder {
+        nodes: OwnVec::new_in(alloc),
+        offsets: OwnVec::new_in(alloc),
+    })
+}
+
+fn checked_sccs<A: Allocator + Copy>(
+    node_count: usize,
+    adj_offsets: &[u32],
+    adj: &[u32],
+    alloc: A,
+) -> Option<SccOrder<A>> {
     const UNVISITED: u32 = u32::MAX;
+    u32::try_from(node_count).ok()?;
+    if adj_offsets.len() != node_count.checked_add(1)?
+        || adj_offsets.first() != Some(&0)
+        || adj_offsets.last().copied().map(to_idx) != Some(adj.len())
+    {
+        return None;
+    }
+    core::alloc::Layout::array::<Frame>(node_count).ok()?;
     let mut index = OwnVec::with_capacity_in(node_count, alloc);
     index.resize(node_count, UNVISITED);
     let mut lowlink = OwnVec::with_capacity_in(node_count, alloc);
@@ -219,66 +241,71 @@ pub fn tarjan_sccs<A: Allocator + Copy>(
     let mut dfs: OwnVec<Frame, A> = OwnVec::with_capacity_in(node_count, alloc);
 
     let mut out_nodes: OwnVec<u32, A> = OwnVec::with_capacity_in(node_count, alloc);
-    let mut out_offsets: OwnVec<u32, A> = OwnVec::with_capacity_in(node_count + 1, alloc);
+    let mut out_offsets: OwnVec<u32, A> = OwnVec::with_capacity_in(adj_offsets.len(), alloc);
     out_offsets.push(0);
 
     let mut next_index = 0u32;
 
     for root in 0..node_count {
-        if index[root] != UNVISITED {
+        if *index.get(root)? != UNVISITED {
             continue;
         }
-        let r = root as u32;
-        index[root] = next_index;
-        lowlink[root] = next_index;
+        let r = u32::try_from(root).ok()?;
+        *index.get_mut(root)? = next_index;
+        *lowlink.get_mut(root)? = next_index;
         next_index += 1;
         tarjan_stack.push(r);
-        on_stack[root] = true;
-        dfs.push(Frame { v: r, edge_pos: adj_offsets[root] });
+        *on_stack.get_mut(root)? = true;
+        dfs.push(Frame { v: r, edge_pos: *adj_offsets.get(root)? });
 
         while let Some(top) = dfs.last_mut() {
-            let v = top.v as usize;
-            let end = adj_offsets[v + 1];
+            let v = to_idx(top.v);
+            let end = *adj_offsets.get(v.checked_add(1)?)?;
+            if top.edge_pos > end {
+                return None;
+            }
             if top.edge_pos < end {
-                let w = adj[top.edge_pos as usize] as usize;
+                let target = *adj.get(to_idx(top.edge_pos))?;
+                let w = to_idx(target);
                 top.edge_pos += 1;
-                if index[w] == UNVISITED {
-                    index[w] = next_index;
-                    lowlink[w] = next_index;
+                let discovered = *index.get(w)?;
+                if discovered == UNVISITED {
+                    *index.get_mut(w)? = next_index;
+                    *lowlink.get_mut(w)? = next_index;
                     next_index += 1;
-                    tarjan_stack.push(w as u32);
-                    on_stack[w] = true;
-                    dfs.push(Frame { v: w as u32, edge_pos: adj_offsets[w] });
-                } else if on_stack[w] && index[w] < lowlink[v] {
-                    lowlink[v] = index[w];
+                    tarjan_stack.push(target);
+                    *on_stack.get_mut(w)? = true;
+                    dfs.push(Frame { v: target, edge_pos: *adj_offsets.get(w)? });
+                } else if *on_stack.get(w)? {
+                    let low = lowlink.get_mut(v)?;
+                    *low = (*low).min(discovered);
                 }
             } else {
                 let finished_v = top.v;
-                let finished_low = lowlink[v];
+                let finished_low = *lowlink.get(v)?;
                 dfs.pop();
                 if let Some(parent) = dfs.last() {
-                    let pv = parent.v as usize;
-                    if finished_low < lowlink[pv] {
-                        lowlink[pv] = finished_low;
-                    }
+                    let low = lowlink.get_mut(to_idx(parent.v))?;
+                    *low = (*low).min(finished_low);
                 }
-                if finished_low == index[v] {
+                if finished_low == *index.get(v)? {
                     let comp_start = out_nodes.len();
-                    while let Some(member) = tarjan_stack.pop() {
-                        on_stack[member as usize] = false;
+                    loop {
+                        let member = tarjan_stack.pop()?;
+                        *on_stack.get_mut(to_idx(member))? = false;
                         out_nodes.push(member);
                         if member == finished_v {
                             break;
                         }
                     }
-                    out_nodes[comp_start..].sort_unstable();
-                    out_offsets.push(out_nodes.len() as u32);
+                    out_nodes.get_mut(comp_start..)?.sort_unstable();
+                    out_offsets.push(u32::try_from(out_nodes.len()).ok()?);
                 }
             }
         }
     }
 
-    SccOrder { nodes: out_nodes, offsets: out_offsets }
+    Some(SccOrder { nodes: out_nodes, offsets: out_offsets })
 }
 
 /// Internal `Bodies` overlay that serves the module's latest optimized `Func`s for intra-module
@@ -495,7 +522,11 @@ fn build_module_call_graph<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<(OwnVec<u32, A>, OwnVec<u32, A>), SimplifyError> {
     let n = module.len();
-    let mut adj_offsets: OwnVec<u32, A> = OwnVec::with_capacity_in(n + 1, alloc);
+    let oversized = SimplifyError::Refused { inst: 0, what: "too many LTO nodes" };
+    if u32::try_from(n).is_err() {
+        return Err(oversized);
+    }
+    let mut adj_offsets: OwnVec<u32, A> = OwnVec::with_capacity_in(n.checked_add(1).ok_or(oversized)?, alloc);
     let mut adj: OwnVec<u32, A> = OwnVec::with_capacity_in(n.saturating_mul(2), alloc);
     let mut ext_cache: Map<BodyId, (usize, usize), FixedState, A> = Map::new(MapOpts {
         hasher: FixedState,
@@ -606,7 +637,9 @@ fn build_module_call_graph<A: Allocator + Copy>(
             }
         }
         adj.truncate(w);
-        adj_offsets.push(u32_of(adj.len()));
+        adj_offsets.push(u32::try_from(adj.len()).map_err(|_| SimplifyError::Refused {
+            inst: 0, what: "too many LTO call edges",
+        })?);
     }
     Ok((adj_offsets, adj))
 }
@@ -985,7 +1018,8 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     let (adj_offsets, adj) = build_module_call_graph(module.as_slice(), &id_to_index, external, alloc)?;
 
     // Condense call graph into reverse-topological SCCs (callees before callers).
-    let sccs = tarjan_sccs(n, &adj_offsets, &adj, alloc);
+    let sccs = checked_sccs(n, &adj_offsets, &adj, alloc)
+        .ok_or(SimplifyError::Refused { inst: 0, what: "invalid LTO call graph" })?;
     let mut node_scc: OwnVec<u32, A> = OwnVec::from_elem_in(0u32, n, alloc);
     for scc_idx in 0..sccs.len() {
         let scc_u32 = u32_of(scc_idx);
@@ -1063,7 +1097,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                 let inlined = if let Some(mb) = module.get(idx) {
                     let weights = &InputSiteWeights {
                         input: weights,
-                        valid: |caller: BodyId| caller == body_id && unchanged[idx],
+                        valid: |caller: BodyId| caller == body_id && unchanged.get(idx) == Some(&true),
                     };
                     let caller_policy = if phase1_has_loops {
                         plan_reg_pressure_inline(
@@ -1236,7 +1270,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
             if has_ci {
                 let weights = &InputSiteWeights {
                     input: weights,
-                    valid: |caller: BodyId| caller == body_id && unchanged[idx],
+                    valid: |caller: BodyId| caller == body_id && unchanged.get(idx) == Some(&true),
                 };
                 let caller_policy = if phase1_summary.has_loops {
                     plan_reg_pressure_inline(
@@ -1478,7 +1512,9 @@ pub struct DagReadyHeap<A: Allocator> {
 
 impl<A: Allocator> DagReadyHeap<A> {
     pub fn with_capacity_in(cap: usize, alloc: A) -> Self {
-        Self { entries: OwnVec::with_capacity_in(cap, alloc) }
+        // A caller's capacity hint alone must not trigger a huge allocation.
+        let initial = cap.min(65536 / core::mem::size_of::<(u64, u32)>());
+        Self { entries: OwnVec::with_capacity_in(initial, alloc) }
     }
 
     #[inline]
@@ -1506,7 +1542,7 @@ impl<A: Allocator> DagReadyHeap<A> {
         self.entries.push((priority, id));
         while idx > 0 {
             let parent = (idx - 1) / 2;
-            if Self::higher(self.entries[idx], self.entries[parent]) {
+            if self.entries.get(parent).is_some_and(|&p| Self::higher((priority, id), p)) {
                 self.entries.swap(idx, parent);
                 idx = parent;
             } else {
@@ -1534,10 +1570,10 @@ impl<A: Allocator> DagReadyHeap<A> {
             }
             let right = left.saturating_add(1);
             let mut best = left;
-            if right < new_len && Self::higher(self.entries[right], self.entries[left]) {
+            if right < new_len && Self::higher(*self.entries.get(right)?, *self.entries.get(left)?) {
                 best = right;
             }
-            if Self::higher(self.entries[best], self.entries[idx]) {
+            if Self::higher(*self.entries.get(best)?, *self.entries.get(idx)?) {
                 self.entries.swap(idx, best);
                 idx = best;
             } else {
@@ -1581,14 +1617,39 @@ pub fn run_dag_sequential<T: Send + Sync, F>(
 where
     F: Fn(usize, &dyn DagOutputs<T>, Alloc<'_>) -> T + Sync,
 {
-    if node_count == 0 {
+    if node_count == 0 && deps_count.is_empty() && priorities.is_empty()
+        && dependents.is_empty() && matches!(dependents_offsets, [] | [0])
+    {
         return Ok(OwnVec::new_in(out_alloc));
     }
-    if deps_count.len() != node_count || priorities.len() != node_count || dependents_offsets.len() != node_count + 1 {
+    if deps_count.len() != node_count || priorities.len() != node_count
+        || u32::try_from(node_count).is_err()
+        || node_count.checked_add(1) != Some(dependents_offsets.len())
+        || dependents_offsets.first() != Some(&0)
+        || dependents_offsets.last().copied().map(to_idx) != Some(dependents.len())
+        || core::alloc::Layout::array::<Option<T>>(node_count).is_err()
+    {
         return Err(SimplifyError::Refused { inst: 0, what: "LTO DAG table length mismatch" });
     }
     let mut remaining: OwnVec<u32, SharedAlloc<'static>> = OwnVec::with_capacity_in(node_count, out_alloc);
-    remaining.extend_from_slice(deps_count);
+    // Reject inconsistent indegrees before a ready task can observe an
+    // unpublished dependency. Reuse the counts for the Kahn walk.
+    remaining.resize(node_count, 0u32);
+    if !dependents_offsets.is_sorted() {
+        return Err(SimplifyError::Refused { inst: 0, what: "decreasing LTO DAG offsets" });
+    }
+    for &dependent in dependents {
+        let inst = to_idx(dependent);
+        let count = remaining.get_mut(inst).ok_or(SimplifyError::Refused {
+            inst, what: "invalid LTO DAG dependent",
+        })?;
+        *count = count.checked_add(1).ok_or(SimplifyError::Refused {
+            inst, what: "too many LTO DAG dependencies",
+        })?;
+    }
+    if remaining.as_slice() != deps_count {
+        return Err(SimplifyError::Refused { inst: 0, what: "inconsistent LTO DAG dependency counts" });
+    }
     let mut ready = DagReadyHeap::with_capacity_in(node_count, out_alloc);
     for (u, &deg) in deps_count.iter().enumerate() {
         if deg == 0 {
@@ -1612,18 +1673,16 @@ where
             *slot = Some(val);
         }
         completed += 1;
-        let start = dependents_offsets.get(u).copied().map_or(0, to_idx);
-        let end = dependents_offsets.get(u + 1).copied().map_or(start, to_idx);
-        if let Some(deps) = dependents.get(start..end) {
-            for &v_u32 in deps {
-                let v = to_idx(v_u32);
-                if let Some(rem) = remaining.get_mut(v).filter(|rem| **rem > 0) {
-                    *rem -= 1;
-                    if *rem == 0 {
-                        let prio = priorities.get(v).copied().unwrap_or(0);
-                        ready.push(prio, v_u32);
-                    }
-                }
+        let invalid = || SimplifyError::Refused { inst: u, what: "invalid LTO DAG dependency" };
+        let start = to_idx(*dependents_offsets.get(u).ok_or_else(invalid)?);
+        let end = to_idx(*dependents_offsets.get(u + 1).ok_or_else(invalid)?);
+        for &v_u32 in dependents.get(start..end).ok_or_else(invalid)? {
+            let v = to_idx(v_u32);
+            let rem = remaining.get_mut(v).ok_or_else(invalid)?;
+            *rem = rem.checked_sub(1).ok_or_else(invalid)?;
+            if *rem == 0 {
+                let prio = *priorities.get(v).ok_or_else(invalid)?;
+                ready.push(prio, v_u32);
             }
         }
     }
@@ -1719,7 +1778,11 @@ impl LtoRunner for SequentialLtoRunner {
     where
         F: Fn(usize, Alloc<'_>) -> T + Sync,
     {
-        let mut out = OwnVec::with_capacity_in(count, out_alloc);
+        if core::alloc::Layout::array::<T>(count).is_err() || u32::try_from(count).is_err() {
+            return Err(SimplifyError::Refused { inst: 0, what: "too many sequential LTO tasks" });
+        }
+        let initial = count.min(65536 / core::mem::size_of::<T>().max(1));
+        let mut out = OwnVec::with_capacity_in(initial, out_alloc);
         let scratch = out_alloc.local();
         for idx in 0..count {
             out.push(f(idx, scratch));
@@ -1934,7 +1997,8 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
     let (adj_offsets, adj) = build_module_call_graph(module.as_slice(), &id_to_index, external, alloc)?;
 
     // Condense call graph into reverse-topological SCCs (callees before callers).
-    let sccs = tarjan_sccs(n, &adj_offsets, &adj, alloc);
+    let sccs = checked_sccs(n, &adj_offsets, &adj, alloc)
+        .ok_or(SimplifyError::Refused { inst: 0, what: "invalid LTO call graph" })?;
     let scc_count = sccs.len();
 
     // Phase 0 + Phase 1 (100% intra-procedural): compute initial summary, run pre-inline
@@ -1998,6 +2062,9 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
             scc_enter.push(sole);
             scc_exit.push(sole);
         } else {
+            if next_gate.checked_add(2).and_then(|count| u32::try_from(count).ok()).is_none() {
+                return Err(SimplifyError::Refused { inst: 0, what: "too many LTO DAG tasks" });
+            }
             let enter = u32_of(next_gate);
             let exit = u32_of(next_gate + 1);
             next_gate += 2;
@@ -2061,7 +2128,11 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
         }
     }
 
-    let mut dependents_offsets: OwnVec<u32, SharedAlloc<'static>> = OwnVec::with_capacity_in(total_tasks + 1, alloc);
+    if u32::try_from(dag_edges.len()).is_err() || total_tasks == usize::MAX {
+        return Err(SimplifyError::Refused { inst: 0, what: "LTO DAG exceeds CSR limits" });
+    }
+    let mut dependents_offsets: OwnVec<u32, SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(total_tasks + 1, alloc);
     let mut sum_off = 0usize;
     for &deg in out_deg.iter() {
         dependents_offsets.push(u32_of(sum_off));
@@ -2179,7 +2250,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
             if has_ci {
                 let weights = &InputSiteWeights {
                     input: weights,
-                    valid: |caller: BodyId| caller == body_id && unchanged[task_idx],
+                    valid: |caller: BodyId| caller == body_id && unchanged.get(task_idx) == Some(&true),
                 };
                 let caller_policy = if phase1_has_loops {
                     plan_reg_pressure_inline(
@@ -2650,8 +2721,8 @@ fn u32_of(v: usize) -> u32 {
 
 #[inline]
 fn trunc_u32(v: u64) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    let [a, b, c, d, ..] = v.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 #[inline]
@@ -2741,11 +2812,11 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
                 func.data.push(trunc_u32(const_val));
-            } else if let Ok(v32) = i32::try_from(const_val as i64) {
+            } else if let Ok(v32) = i32::try_from(i64::from_ne_bytes(const_val.to_ne_bytes())) {
                 func.ops.push(Op::Iconst.to_byte());
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
-                func.data.push(v32 as u32);
+                func.data.push(u32::from_ne_bytes(v32.to_ne_bytes()));
             } else {
                 let extra_at = u32_of(func.extra.len());
                 func.extra.push(trunc_u32(const_val));
@@ -2856,7 +2927,11 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Result<bo
                 PtrDerivation::OffsetAdd | PtrDerivation::WithAddr => {
                     at(&taint, view.operands(inst).value().index(), false)
                 }
-                PtrDerivation::Identity => op == Op::Freeze && at(&taint, to_idx(view.data[inst]), false),
+                PtrDerivation::Identity => {
+                    op == Op::Freeze && at(&taint, to_idx(*view.data.get(inst).ok_or(
+                        SimplifyError::Refused { inst, what: "missing freeze operand" },
+                    )?), false)
+                }
                 PtrDerivation::None | PtrDerivation::Root => {
                     if op == Op::Select {
                         let mut o = view.operands(inst);
@@ -2869,22 +2944,31 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Result<bo
                     }
                 }
             };
-            if derived && !taint[inst] {
-                taint[inst] = true;
+            if derived && !at(&taint, inst, false) {
+                set_at(&mut taint, inst, true);
                 changed = true;
             }
 
             if op.is_terminator() {
+                let mut invalid_param = false;
                 let decoded = view.each_plain_target(inst, |target| {
                     let params = view.params(target.block);
                     for (p, arg) in params.zip(target.args.iter()) {
-                        if at(&taint, arg.index(), false) && !taint[p] {
-                            taint[p] = true;
+                        let Some(&source) = taint.get(arg.index()) else {
+                            invalid_param = true;
+                            return;
+                        };
+                        let Some(dest) = taint.get_mut(p) else {
+                            invalid_param = true;
+                            return;
+                        };
+                        if source && !*dest {
+                            *dest = true;
                             changed = true;
                         }
                     }
                 });
-                if !decoded {
+                if !decoded || invalid_param {
                     return Err(SimplifyError::Refused { inst, what: "malformed tail-call branch operands" });
                 }
             }
@@ -3034,102 +3118,73 @@ fn emit_remapped_inst<A: Allocator>(
     val_map: &[u32],
     fixups: &mut OwnVec<TceValFixup, A>,
     func: &mut Func<A>,
-) -> u32 {
+) -> Result<u32, SimplifyError> {
     use crate::{
         Ty,
         op::{Field, Layout},
     };
 
+    let invalid = || SimplifyError::Refused { inst, what: "invalid tail-call remap operand" };
     let op = view.op(inst);
     let new_idx = func.ops.len();
     let data = match op.info().layout {
         Layout::None => 0,
         Layout::Data(Field::Value) => {
-            let old_v = at(view.data, inst, 0);
+            let old_v = *view.data.get(inst).ok_or_else(invalid)?;
             let mapped = at(val_map, to_idx(old_v), crate::func::NONE);
             if mapped == crate::func::NONE {
                 fixups.push(TceValFixup { in_extra: false, pos: new_idx, old_val: old_v });
             }
             mapped
         }
-        Layout::Data(Field::Block) => at(view.data, inst, 0).wrapping_add(blk_shift),
+        Layout::Data(Field::Block) => view.data.get(inst).ok_or_else(invalid)?.checked_add(blk_shift).ok_or_else(invalid)?,
         Layout::Data(
             Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
             | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
             | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
-        ) => at(view.data, inst, 0),
+        ) => *view.data.get(inst).ok_or_else(invalid)?,
         Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst, 0));
-            let dst = u32_of(func.extra.len());
-            let mut p = src;
+            let src = to_idx(*view.data.get(inst).ok_or_else(invalid)?);
+            let dst = u32::try_from(func.extra.len()).map_err(|_| invalid())?;
+            let mut words = view.extra.get(src..).ok_or_else(invalid)?.iter().copied();
+            let mut next = || words.next().ok_or_else(invalid);
             for &f in fields {
                 match f {
                     Field::Value => {
-                        let old_v = at(view.extra, p, 0);
+                        let old_v = next()?;
                         let mapped = at(val_map, to_idx(old_v), crate::func::NONE);
                         let pos = func.extra.len();
                         func.extra.push(mapped);
                         if mapped == crate::func::NONE {
                             fixups.push(TceValFixup { in_extra: true, pos, old_val: old_v });
                         }
-                        p += 1;
                     }
                     Field::Block => {
-                        func.extra.push(at(view.extra, p, 0).wrapping_add(blk_shift));
-                        p += 1;
+                        func.extra.push(next()?.checked_add(blk_shift).ok_or_else(invalid)?);
                     }
-                    Field::Values => {
-                        let n_u32 = at(view.extra, p, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            let old_v = at(view.extra, p + k, 0);
-                            let mapped = at(val_map, to_idx(old_v), crate::func::NONE);
-                            let pos = func.extra.len();
-                            func.extra.push(mapped);
-                            if mapped == crate::func::NONE {
-                                fixups.push(TceValFixup { in_extra: true, pos, old_val: old_v });
+                    Field::Values | Field::Target | Field::Cases => {
+                        // Cases repeat a constant and target. Every item consumes a source
+                        // word before emitting it, even when the encoded count is bogus.
+                        let (repeats, width) = if matches!(f, Field::Cases) {
+                            let count = next()?;
+                            func.extra.push(count);
+                            let scrutinee = *view.extra.get(src).ok_or_else(invalid)?;
+                            let ty = Ty(*view.tys.get(to_idx(scrutinee)).ok_or_else(invalid)?);
+                            (count, ty.const_words())
+                        } else {
+                            (1, 0)
+                        };
+                        for _ in 0..repeats {
+                            for _ in 0..width {
+                                func.extra.push(next()?);
                             }
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(at(view.extra, p, 0).wrapping_add(blk_shift));
-                        let n_u32 = at(view.extra, p + 1, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 2;
-                        for k in 0..n {
-                            let old_v = at(view.extra, p + k, 0);
-                            let mapped = at(val_map, to_idx(old_v), crate::func::NONE);
-                            let pos = func.extra.len();
-                            func.extra.push(mapped);
-                            if mapped == crate::func::NONE {
-                                fixups.push(TceValFixup { in_extra: true, pos, old_val: old_v });
+                            if !matches!(f, Field::Values) {
+                                func.extra.push(next()?.checked_add(blk_shift).ok_or_else(invalid)?);
                             }
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n_u32 = at(view.extra, p, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        let scrutinee = at(view.extra, src, 0);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee), 0)).const_words());
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at(view.extra, p + k, 0));
-                            }
-                            p += w;
-                            func.extra.push(at(view.extra, p, 0).wrapping_add(blk_shift));
-                            let an_u32 = at(view.extra, p + 1, 0);
-                            let an = to_idx(an_u32);
-                            func.extra.push(an_u32);
-                            p += 2;
-                            for k in 0..an {
-                                let old_v = at(view.extra, p + k, 0);
+                            let count = next()?;
+                            func.extra.push(count);
+                            for _ in 0..count {
+                                let old_v = next()?;
                                 let mapped = at(val_map, to_idx(old_v), crate::func::NONE);
                                 let pos = func.extra.len();
                                 func.extra.push(mapped);
@@ -3137,35 +3192,25 @@ fn emit_remapped_inst<A: Allocator>(
                                     fixups.push(TceValFixup { in_extra: true, pos, old_val: old_v });
                                 }
                             }
-                            p += an;
                         }
                     }
-                    Field::Blocks => {
-                        let n_u32 = at(view.extra, p, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k, 0).wrapping_add(blk_shift));
+                    Field::Blocks | Field::Mask => {
+                        let count = next()?;
+                        func.extra.push(count);
+                        for _ in 0..count {
+                            let word = next()?;
+                            func.extra.push(if matches!(f, Field::Blocks) {
+                                word.checked_add(blk_shift).ok_or_else(invalid)?
+                            } else {
+                                word
+                            });
                         }
-                        p += n;
-                    }
-                    Field::Mask => {
-                        let n_u32 = at(view.extra, p, 0);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at(view.extra, p + k, 0));
-                        }
-                        p += n;
                     }
                     Field::Const => {
-                        let w = to_idx(Ty(at(view.tys, inst, 0)).const_words());
-                        for k in 0..w {
-                            func.extra.push(at(view.extra, p + k, 0));
+                        let width = Ty(*view.tys.get(inst).ok_or_else(invalid)?).const_words();
+                        for _ in 0..width {
+                            func.extra.push(next()?);
                         }
-                        p += w;
                     }
                     Field::Imm
                     | Field::Offset
@@ -3177,8 +3222,7 @@ fn emit_remapped_inst<A: Allocator>(
                     | Field::Slot
                     | Field::Intrinsic
                     | Field::Asm => {
-                        func.extra.push(at(view.extra, p, 0));
-                        p += 1;
+                        func.extra.push(next()?);
                     }
                 }
             }
@@ -3191,7 +3235,7 @@ fn emit_remapped_inst<A: Allocator>(
     func.data.push(data);
     func.attrs.push(at(view.attrs, inst, 0));
     func.locs.push(at(view.locs, inst, 0));
-    u32_of(new_idx)
+    u32::try_from(new_idx).map_err(|_| invalid())
 }
 
 fn emit_tail_jump<A: Allocator>(
@@ -3372,13 +3416,13 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
     let tc0 = at(&tail_call_at, 0, crate::func::NONE);
     if tc0 == crate::func::NONE {
         for inst in entry_params.end..entry_range.end {
-            let idx = emit_remapped_inst(&view, inst, 1, &val_map, &mut fixups, &mut func);
+            let idx = emit_remapped_inst(&view, inst, 1, &val_map, &mut fixups, &mut func)?;
             set_at(&mut val_map, inst, idx);
         }
     } else {
         let call_inst = to_idx(tc0);
         for inst in entry_params.end..call_inst {
-            let idx = emit_remapped_inst(&view, inst, 1, &val_map, &mut fixups, &mut func);
+            let idx = emit_remapped_inst(&view, inst, 1, &val_map, &mut fixups, &mut func)?;
             set_at(&mut val_map, inst, idx);
         }
         emit_tail_jump(&view, call_inst, 1, &val_map, &mut fixups, &mut func);
@@ -3392,13 +3436,13 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
         let tc = at(&tail_call_at, b, crate::func::NONE);
         if tc == crate::func::NONE {
             for inst in range {
-                let idx = emit_remapped_inst(&view, inst, 1, &val_map, &mut fixups, &mut func);
+                let idx = emit_remapped_inst(&view, inst, 1, &val_map, &mut fixups, &mut func)?;
                 set_at(&mut val_map, inst, idx);
             }
         } else {
             let call_inst = to_idx(tc);
             for inst in range.start..call_inst {
-                let idx = emit_remapped_inst(&view, inst, 1, &val_map, &mut fixups, &mut func);
+                let idx = emit_remapped_inst(&view, inst, 1, &val_map, &mut fixups, &mut func)?;
                 set_at(&mut val_map, inst, idx);
             }
             emit_tail_jump(&view, call_inst, 1, &val_map, &mut fixups, &mut func);
@@ -3802,7 +3846,10 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
             let op = view.op(inst);
             any_indirect_call |= op.call_kind() == crate::op::CallKind::IndirectCall;
             if op == Op::FuncAddr {
-                record_func(RefId(view.data[inst]));
+                let &word = view.data.get(inst).ok_or(SimplifyError::Refused {
+                    inst, what: "missing function address reference",
+                })?;
+                record_func(RefId(word));
             }
         }
         for reloc in view.data_relocs {
@@ -3983,7 +4030,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     let Some(fp) = sig_fingerprint(view, sig_id) else {
                         continue;
                     };
-                    let t0 = site.top_targets[0];
+                    let [t0, t1, ..] = &site.top_targets;
                     let hit0 = site.hit_percent(0);
                     if t0.count == 0 {
                         continue;
@@ -3993,7 +4040,6 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                         continue;
                     };
                     let second = if hit0 < PIC_DOMINANT_PERCENT {
-                        let t1 = site.top_targets[1];
                         let hit1 = site.hit_percent(1);
                         if t1.count > 0
                             && hit1 > 0
@@ -4090,10 +4136,11 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     let mut ccount = 0usize;
                     for &ve in vtable_slots.iter() {
                         if ve.slot_offset == VtableSlotOffset::Method(method_off) && ve.sig_fp == fp {
-                            if !cands[..ccount].contains(&Some(ve.callee_id)) {
-                                if ccount < 3 {
-                                    cands[ccount] = Some(ve.callee_id);
-                                }
+                            if !cands.contains(&Some(ve.callee_id)) {
+                                let Some(slot) = cands.get_mut(ccount) else {
+                                    break;
+                                };
+                                *slot = Some(ve.callee_id);
                                 ccount += 1;
                                 if ccount > 2 {
                                     break;
@@ -4107,8 +4154,9 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     let candidate = |cid| {
                         cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, cid, fp)
                     };
-                    if let Some(e1) = cands[0].and_then(candidate) {
-                        let e2 = cands[1].and_then(candidate);
+                    let [first, second, _] = cands;
+                    if let Some(e1) = first.and_then(candidate) {
+                        let e2 = second.and_then(candidate);
                         if ccount == 1 || e2.is_some() {
                             pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1, e2 });
                             continue;
@@ -4121,9 +4169,9 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 while impls.get(end).is_some_and(|e| e.sig_fp == fp) {
                     end += 1;
                 }
-                if let [e1] = &impls[start..end] {
+                if let Some([e1]) = impls.get(start..end) {
                     pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1: *e1, e2: None });
-                } else if let [e1, e2] = &impls[start..end] {
+                } else if let Some([e1, e2]) = impls.get(start..end) {
                     pending_guarded.push(PendingGuarded {
                         inst_u32,
                         sig_id,
@@ -4229,7 +4277,9 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     }
                     let count = end.saturating_sub(start);
                     if (2..=MAX_WHOLE_PROG_DEFUNC_TARGETS).contains(&count) {
-                        for &entry in &impls[start..end] {
+                        for &entry in impls.get(start..end).ok_or(SimplifyError::Refused {
+                            inst, what: "invalid CHA implementation range",
+                        })? {
                             pending_entries.push(entry);
                         }
                     }
@@ -4250,10 +4300,14 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
             for p in pending_defunc.iter() {
                 let ref_start = resolved_refs.len();
                 let mut all_ok = true;
-                for &entry in &pending_entries[p.cand_start..p.cand_start + p.cand_len] {
+                let invalid = || SimplifyError::Refused {
+                    inst: to_idx(p.inst_u32), what: "invalid CHA candidate range",
+                };
+                let end = p.cand_start.checked_add(p.cand_len).ok_or_else(invalid)?;
+                for &entry in pending_entries.get(p.cand_start..end).ok_or_else(invalid)? {
                     if let Some(r) = ensure_cha_callee_ref(mb.id, &mut mb.func, entry, external, imps)
                     {
-                        if !resolved_refs[ref_start..].contains(&r) {
+                        if !resolved_refs.get(ref_start..).ok_or_else(invalid)?.contains(&r) {
                             resolved_refs.push(r);
                         }
                     } else {
@@ -4276,7 +4330,10 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                         DefuncSite::from_callee_set(
                             inst_u32,
                             sig_id,
-                            &resolved_refs[start..start + len],
+                            start.checked_add(len).and_then(|end| resolved_refs.get(start..end))
+                                .ok_or(SimplifyError::Refused {
+                                    inst: to_idx(inst_u32), what: "invalid CHA reference range",
+                                })?,
                         )
                         .with_default_policy(ClosedDefault::ColdIndirectFallback),
                     );
@@ -4408,7 +4465,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                 }
             }
             if ob.imported_refs.len() > existing_len {
-                ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
+                ob.imported_refs.sort_unstable_by_key(|r| (r.caller_ref.0, r.source_body, r.source_ref.0, r.rec.kind, r.rec.place));
                 ob.imported_refs.dedup_by_key(|r| r.caller_ref.0);
             }
         }
@@ -4466,7 +4523,9 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                         external,
                     };
                     inline_guided_with_cache(
-                        lto.bodies[idx].func.view(),
+                        lto.bodies.get(idx).ok_or(SimplifyError::Refused {
+                            inst: 0, what: "missing post-inline body",
+                        })?.func.view(),
                         body_id,
                         &overlay,
                         // Both inlining and defunctionalization changed the site numbering.
@@ -4504,7 +4563,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                         }
                     }
                     if ob.imported_refs.len() > existing_len {
-                        ob.imported_refs.sort_unstable_by_key(|r| r.caller_ref.0);
+                        ob.imported_refs.sort_unstable_by_key(|r| (r.caller_ref.0, r.source_body, r.source_ref.0, r.rec.kind, r.rec.place));
                         ob.imported_refs.dedup_by_key(|r| r.caller_ref.0);
                     }
                     ob.summary = FnSummary::try_compute(ob.func.view(), &alloc)?;
@@ -4516,10 +4575,11 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
 
     // Propagate verified `FnAttrs::PURE` from callees -> `Flags::PURE` on direct `Op::Call` sites!
     for idx in 0..lto.bodies.len() {
-        let Some(body_id) = lto.bodies.get(idx).map(|b| b.id) else {
-            continue;
-        };
-        let mut cloned = lto.bodies[idx].func.view().to_func_in(alloc);
+        let body = lto.bodies.get(idx).ok_or(SimplifyError::Refused {
+            inst: 0, what: "missing body during purity propagation",
+        })?;
+        let body_id = body.id;
+        let mut cloned = body.func.view().to_func_in(alloc);
         let stamped = {
             let overlay = OptimizedBodies {
                 bodies: &lto.bodies,
@@ -6031,6 +6091,14 @@ mod tests {
         assert_eq!(heap.pop(), Some((25, 2)));
         assert_eq!(heap.pop(), Some((10, 3)));
         assert_eq!(heap.pop(), None);
+
+        let invalid = run_dag_sequential(0, &[], &[0], &[0], &[], shared, |u, _, _| u);
+        assert!(invalid.is_err());
+        let invalid = run_dag_sequential(
+            2, &[0, 0], &[0, 1, 1], &[1], &[0, 1], shared,
+            |_, _, _| -> usize { panic!("task ran before dependency validation") },
+        );
+        assert!(invalid.is_err());
 
         // Diamond DAG: 0 -> {1, 2} -> 3; priority(2) > priority(1) so 2 runs before 1.
         let deps_count = [0u32, 1, 1, 2];
