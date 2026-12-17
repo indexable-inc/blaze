@@ -246,12 +246,6 @@ pub fn settings_entries(payload: &[u8]) -> impl Iterator<Item = SettingEntry> + 
     })
 }
 
-/// A big-endian u32 at `at`, or zero if the four bytes are incomplete.
-/// Frame parsers use the checked read to distinguish truncation from a zero word.
-pub fn be32(payload: &[u8], at: usize) -> u32 {
-    checked_be32(payload, at).unwrap_or(0)
-}
-
 pub(crate) fn checked_be32(payload: &[u8], at: usize) -> Result<u32, Rule> {
     let Some(&[a, b, c, d, ..]) = payload.get(at..) else {
         return Err(Rule::Length { len: u32::try_from(payload.len()).unwrap_or(u32::MAX) });
@@ -270,10 +264,9 @@ pub(crate) fn framed_len(payload: usize, max_frame: usize) -> Result<usize, Allo
 }
 
 fn payload_len(bytes: usize) -> Result<u32, AllocFailure> {
-    let overflow = AllocFailure::CapacityOverflow { what: "HTTP/2 frame payload", len: 0, additional: bytes };
-    let len = u32::try_from(bytes).map_err(|_| overflow)?;
+    let len = crate::wire_len("HTTP/2 frame payload", bytes)?;
     if len > MOST_FRAME {
-        return Err(overflow);
+        return Err(AllocFailure::CapacityOverflow { what: "HTTP/2 frame payload", len: 0, additional: bytes });
     }
     Ok(len)
 }

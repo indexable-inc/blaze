@@ -125,7 +125,8 @@ pub(crate) struct Singletons {
 }
 
 impl Singletons {
-    pub(crate) fn record(&mut self, name: &[u8]) -> Result<(), Why> {
+    /// Record a header, identifying the repeated singleton on a duplicate.
+    pub(crate) fn record(&mut self, name: &[u8]) -> Option<Why> {
         let (slot, why) = if name.eq_ignore_ascii_case(b"etag") {
             (&mut self.etag, Why::HeaderLine)
         } else if name.eq_ignore_ascii_case(b"location") {
@@ -137,13 +138,9 @@ impl Singletons {
         } else if name.eq_ignore_ascii_case(b"range") {
             (&mut self.range, Why::HeaderLine)
         } else {
-            return Ok(());
+            return None;
         };
-        if *slot {
-            return Err(why);
-        }
-        *slot = true;
-        Ok(())
+        core::mem::replace(slot, true).then_some(why)
     }
 }
 
@@ -426,7 +423,7 @@ impl<A: Allocator> Response<A> {
     fn head_line(&mut self, line_start: usize, input: &[u8], at: &mut usize) -> Result<bool, Why> {
         let most = self.limits.most_head;
         let malformed = if line_start == 0 { Why::StatusLine } else { Why::HeaderLine };
-        let limit = usize::try_from(most).map_err(|_| Why::HeadOver { most })?
+        let limit = usize::try_from(most).map_err(Why::Size)?
             .checked_sub(self.interim_bytes).ok_or(Why::HeadOver { most })?;
         if !read_line(&mut self.head, input, at, limit, Why::HeadOver { most }, malformed)? {
             return Ok(false);
@@ -499,7 +496,7 @@ impl<A: Allocator> Response<A> {
         let n = rest.len().min(usize::try_from(left).unwrap_or(usize::MAX));
         let bytes = rest.get(..n).ok_or(Why::AfterEnd)?;
         let end = at.checked_add(n).ok_or(Why::AfterEnd)?;
-        let remaining = left.checked_sub(u64::try_from(n).map_err(|_| Why::AfterEnd)?).ok_or(Why::AfterEnd)?;
+        let remaining = left.checked_sub(u64::try_from(n).map_err(Why::Size)?).ok_or(Why::AfterEnd)?;
         self.emit(bytes, out)?;
         *at = end;
         Ok(remaining)
@@ -511,7 +508,7 @@ impl<A: Allocator> Response<A> {
     }
 
     fn emit<O: Out + ?Sized>(&mut self, bytes: &[u8], out: &mut O) -> Result<(), Why> {
-        let amount = u64::try_from(bytes.len()).map_err(|_| Why::BodyOver { most: self.limits.most_body })?;
+        let amount = u64::try_from(bytes.len()).map_err(Why::Size)?;
         let body = self.body_after(amount)?;
         out.try_put(bytes).map_err(Why::Alloc)?;
         self.body = body;
@@ -570,7 +567,7 @@ impl<A: Allocator> Response<A> {
             Chunk::Trailer { fields, bytes, etag } => {
                 let most = self.limits.most_head;
                 let room = most.checked_sub(bytes).ok_or(Why::HeadOver { most })?;
-                let limit = usize::try_from(room).map_err(|_| Why::HeadOver { most })?;
+                let limit = usize::try_from(room).map_err(Why::Size)?;
                 if !read_line(&mut self.line, input, at, limit, Why::HeadOver { most }, Why::HeaderLine)? {
                     return Ok(());
                 }
@@ -593,7 +590,7 @@ impl<A: Allocator> Response<A> {
                 if etag && is_etag {
                     return Err(Why::HeaderLine);
                 }
-                let line_len = u32::try_from(self.line.len()).map_err(|_| Why::HeadOver { most })?;
+                let line_len = u32::try_from(self.line.len()).map_err(Why::Size)?;
                 let bytes = bytes.checked_add(line_len).ok_or(Why::HeadOver { most })?;
                 self.line.clear();
                 let fields = fields.checked_add(1).ok_or(Why::HeadersOver { most: self.limits.most_headers })?;
@@ -612,7 +609,7 @@ impl<A: Allocator> Response<A> {
         let first = lines.next().ok_or(Why::StatusLine)?;
         let (version, status) = status_line(first.strip_suffix(b"\r\n").ok_or(Why::StatusLine)?)?;
         let most = self.limits.most_head;
-        let field_offset = |n: usize| u32::try_from(n).map_err(|_| Why::HeadOver { most });
+        let field_offset = |n: usize| u32::try_from(n).map_err(Why::Size);
         let mut offset = first.len();
         for raw_line in lines {
             let start = offset;
@@ -684,8 +681,8 @@ impl<A: Allocator> Response<A> {
                     return Err(Why::ContentLength);
                 }
                 length = Some(n);
-            } else {
-                seen.record(name)?;
+            } else if let Some(why) = seen.record(name) {
+                return Err(why);
             }
         }
         let forbidden = status < 200 || status == 204;
@@ -768,7 +765,7 @@ fn field_parts(line: &[u8]) -> Result<(&[u8], &[u8]), Why> {
     let colon = line.iter().position(|&b| b == b':').ok_or(Why::HeaderLine)?;
     let name = line.get(..colon).ok_or(Why::HeaderLine)?;
     let raw = line.get(colon..).and_then(|s| s.strip_prefix(b":")).ok_or(Why::HeaderLine)?;
-    if !core::str::from_utf8(name).is_ok_and(is_token) {
+    if !is_token(name) {
         return Err(Why::HeaderLine);
     }
     Ok((name, raw))
@@ -790,7 +787,7 @@ fn strip_trailing_ows(mut rest: &[u8]) -> &[u8] {
 
 fn after_token(rest: &[u8]) -> Result<&[u8], Why> {
     let end = rest.iter().position(|&b| matches!(b, b';' | b'=' | b' ' | b'\t')).unwrap_or(rest.len());
-    if !core::str::from_utf8(rest.get(..end).ok_or(Why::ChunkSize)?).is_ok_and(is_token) {
+    if !is_token(rest.get(..end).ok_or(Why::ChunkSize)?) {
         return Err(Why::ChunkSize);
     }
     rest.get(end..).ok_or(Why::ChunkSize)
@@ -838,7 +835,7 @@ fn status_line(line: &[u8]) -> Result<(Version, u16), Why> {
     };
     let code = digits(&[*a, *b, *c]).ok_or(Why::StatusLine)?;
     let version = if *minor == b'1' { Version::Http11 } else { Version::Http10 };
-    Ok((version, u16::try_from(code).map_err(|_| Why::StatusLine)?))
+    Ok((version, u16::try_from(code).map_err(Why::Size)?))
 }
 
 /// Decimal digits only, including all representable 20-digit lengths.

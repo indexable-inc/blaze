@@ -157,9 +157,7 @@ impl<'a> Encoder<'a> {
             Strings::Shorter => coded <= bytes.len(),
         };
         let len = if use_huffman { coded } else { bytes.len() };
-        let length = u32::try_from(len).map_err(|_| AllocFailure::CapacityOverflow {
-            what: "HPACK string length", len: 0, additional: len,
-        })?;
+        let length = crate::wire_len("HPACK string length", len)?;
         put_int(out, if use_huffman { 0x80 } else { 0 }, 7, length)?;
         if use_huffman {
             huffman::encode(bytes, out)

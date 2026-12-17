@@ -322,7 +322,9 @@ impl ServerName {
         let name = bytes.get_mut(..trimmed.len()).ok_or(TlsError::InvalidServerName)?;
         name.copy_from_slice(trimmed.as_bytes());
         name.make_ascii_lowercase();
-        let len = u8::try_from(trimmed.len()).map_err(|_| TlsError::InvalidServerName)?;
+        let Ok(len) = u8::try_from(trimmed.len()) else {
+            return Err(TlsError::InvalidServerName);
+        };
         Ok(Self::DnsName { bytes, len })
     }
 
@@ -381,14 +383,8 @@ impl OwnedPublicKey {
     pub fn from_borrowed(pk: PublicKey<'_>) -> Result<Self, X509Error> {
         match pk {
             PublicKey::Ed25519(k) => Ok(Self::Ed25519(k)),
-            PublicKey::EcdsaP256(bytes) => {
-                let arr: [u8; 65] = bytes.try_into().map_err(|_| X509Error::InvalidPublicKey)?;
-                Ok(Self::EcdsaP256(arr))
-            }
-            PublicKey::EcdsaP384(bytes) => {
-                let arr: [u8; 97] = bytes.try_into().map_err(|_| X509Error::InvalidPublicKey)?;
-                Ok(Self::EcdsaP384(arr))
-            }
+            PublicKey::EcdsaP256(bytes) => Ok(Self::EcdsaP256(bytes.try_into()?)),
+            PublicKey::EcdsaP384(bytes) => Ok(Self::EcdsaP384(bytes.try_into()?)),
             PublicKey::Rsa(bytes) => {
                 let mut der = [0u8; MAX_RSA_SPKI_LEN];
                 der.get_mut(..bytes.len()).ok_or(X509Error::InvalidPublicKey)?.copy_from_slice(bytes);
@@ -717,9 +713,9 @@ fn parse_spki<'a>(cursor: &mut DerCursor<'a>) -> Result<PublicKey<'a>, X509Error
 
     if oid == OID_ED25519 {
         alg_seq.expect_empty()?;
-        let arr: [u8; 32] = key_bits.try_into().map_err(|_| X509Error::InvalidPublicKey)?;
+        let arr: [u8; 32] = key_bits.try_into()?;
         // Validate canonical Ed25519 key once at parse time.
-        let _ = blaze_ed25519::VerifyingKey::decode(&arr).map_err(|_| X509Error::InvalidPublicKey)?;
+        blaze_ed25519::VerifyingKey::decode(&arr).map_err(X509Error::Ed25519Key)?;
         Ok(PublicKey::Ed25519(arr))
     } else if oid == OID_EC_PUBLIC_KEY {
         let curve_oid = alg_seq.read_oid()?;
@@ -952,8 +948,9 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
     }
     // Only the start can be clamped to the unsigned clock's epoch. An earlier
     // expiration would otherwise make an expired certificate valid at second zero.
-    let not_before = u64::try_from(not_before.max(0)).map_err(|_| X509Error::InvalidValidityTime)?;
-    let not_after = u64::try_from(not_after).map_err(|_| X509Error::InvalidValidityTime)?;
+    let (Ok(not_before), Ok(not_after)) = (u64::try_from(not_before.max(0)), u64::try_from(not_after)) else {
+        return Err(X509Error::InvalidValidityTime);
+    };
 
     // subject (raw DER SEQUENCE)
     let (_, subject_raw) = tbs.read_sequence()?;
@@ -963,10 +960,10 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
 
     // Optional [1] issuerUniqueID and [2] subjectUniqueID (v2/v3).
     if tbs.peek_tag() == Some(0x81) {
-        let _ = tbs.expect_tag(0x81)?;
+        tbs.expect_tag(0x81)?;
     }
     if tbs.peek_tag() == Some(0x82) {
-        let _ = tbs.expect_tag(0x82)?;
+        tbs.expect_tag(0x82)?;
     }
 
     // Optional [3] EXPLICIT extensions (v3 only).
@@ -1221,7 +1218,9 @@ fn verify_path_recursive(
 
     // 2. Try stepping through an unused intermediate CA certificate.
     for (idx, inter) in intermediates.iter().enumerate() {
-        let shift = u32::try_from(idx).map_err(|_| X509Error::ChainTooDeep)?;
+        let Ok(shift) = u32::try_from(idx) else {
+            return Err(X509Error::ChainTooDeep);
+        };
         let bit = 1u32.checked_shl(shift).ok_or(X509Error::ChainTooDeep)?;
         if (used_mask & bit) != 0 {
             continue;

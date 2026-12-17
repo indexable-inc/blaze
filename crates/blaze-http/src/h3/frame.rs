@@ -189,7 +189,7 @@ fn read_payload(bytes: &[u8], ty: u64, a: usize) -> Result<Option<Frame<'_>>, Fr
     if len > MOST_FRAME {
         return Err(too_long);
     }
-    let size = usize::try_from(len).map_err(|_| too_long)?;
+    let Ok(size) = usize::try_from(len) else { return Err(too_long) };
     let start = a.checked_add(b).ok_or(too_long)?;
     let end = start.checked_add(size).ok_or(too_long)?;
     let Some(payload) = bytes.get(start..end) else { return Ok(None) };

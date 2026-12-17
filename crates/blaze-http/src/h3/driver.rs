@@ -53,16 +53,14 @@
 //!
 //! # What it names outside core
 //!
-//! Driver: `std` is named by path where blaze-core or quinn-proto hands it over and nowhere
-//! else: blaze-core's effects and completions in its `Driver::submit` and `Driver::poll`
+//! The driver uses `std` for blaze-core's effects and completions in its `Driver::submit` and `Driver::poll`
 //! vectors, the root path its native driver is made with, an effect's errno read as an
-//! `io::ErrorKind`, the loop's thread, and quinn-proto's clock (`Instant`). It reads no clock:
+//! `io::ErrorKind`, the loop's thread, and its epoch (`Instant`). It reads no clock:
 //! [`Driver::spawn`] and [`Wired::bind`] take the epoch from their caller. Everything of its
 //! own (its tables, the handles' shared state, what they carry) is in the `SharedAlloc` its
 //! maker names; the handles' is `'static`, as the loop's thread outlives no borrow.
 
 use core::{fmt, net::SocketAddr, time::Duration};
-// Driver: quinn-proto's clock.
 use std::time::Instant;
 
 use blaze_core::{
@@ -70,27 +68,18 @@ use blaze_core::{
     chan::{self, Receiver, Sender},
     dgram::{BATCH_MOST, Batch, Ecn, Options, RUN_MOST, SEGMENTS_MOST, Slots},
 };
-use blaze_own::{Arc, BTreeMap, SharedAlloc, String, Vec, VecDeque, format_in};
+use blaze_own::{Arc, BTreeMap, SharedAlloc, String, Vec, VecDeque};
 
 use super::{
     ClientConfig, Closed, Direction, Endpoint, Error, Event, Identity, ServerConfig, SessionId,
-    SessionRequest, Step, StreamRef, Transmit, Waited, Wire, endpoint, frame, qpack,
+    SessionRequest, Step, StreamRef, Transmit, Waited, Wire, config::config_error,
+    endpoint::{self, error as error_in}, frame, qpack,
 };
-use crate::{NetDone, mailbox::{self, Latch, Setter, Unanswered}};
+use crate::{NetDone, mailbox::{self, Latch, Setter, Unanswered, deliver, try_deliver}};
 
 /// The allocator of the handles and the loop on its own thread: a `SharedAlloc` (the handles
 /// cross threads) that lives as long as the thread may.
 type Shared = SharedAlloc<'static>;
-
-/// An error at `step` with `peer`, its words in `alloc`.
-fn error_in<'a>(
-    alloc: SharedAlloc<'a>,
-    peer: Option<SocketAddr>,
-    step: Step,
-    why: fmt::Arguments<'_>,
-) -> Error<'a> {
-    Error { peer, step, why: format_in!(alloc, "{why}") }
-}
 
 /// Whether an effect's errno is an ICMP error a peer's datagram caused (refused or reset).
 fn refused_by_peer(errno: Option<i32>) -> bool {
@@ -112,9 +101,9 @@ const RECV_BYTES: usize = RECV_SLOTS * RUN_MOST;
 fn receive_slots<'a>(alloc: SharedAlloc<'a>) -> Result<Slots, Error<'a>> {
     Ok(Slots {
         most: u16::try_from(RECV_SLOTS)
-            .map_err(|_| error_in(alloc, None, Step::Config, format_args!("too many UDP slots")))?,
+            .map_err(|why| config_error(alloc, format_args!("UDP slot count {RECV_SLOTS}: {why}")))?,
         size: u32::try_from(RUN_MOST)
-            .map_err(|_| error_in(alloc, None, Step::Config, format_args!("UDP slot too large")))?,
+            .map_err(|why| config_error(alloc, format_args!("UDP slot size {RUN_MOST}: {why}")))?,
     })
 }
 
@@ -523,8 +512,8 @@ impl Opening {
         // An asker that went away wants no answer; the one slot is empty, so the loop never
         // waits here.
         match self {
-            Opening::Bi(reply) => _ = reply.try_send(Err(closed)),
-            Opening::Uni(reply) => _ = reply.try_send(Err(closed)),
+            Opening::Bi(reply) => try_deliver(&reply, Err(closed)),
+            Opening::Uni(reply) => try_deliver(&reply, Err(closed)),
         }
     }
 }
@@ -637,11 +626,6 @@ pub struct Driver {
     alloc: Shared,
 }
 
-/// A config error, its words in `alloc`.
-fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) -> Error<'a> {
-    error_in(alloc, None, Step::Config, why)
-}
-
 /// The sessions peers ask for, as they come.
 pub type Requests = Receiver<Request>;
 
@@ -655,11 +639,8 @@ impl Driver {
     /// receiver gone or 256 requests queued) is refused with 503. A server that takes plain requests
     /// ([`ServerConfig::requests`]) is refused: these handles serve WebTransport only.
     ///
-    /// `epoch` is the instant the loop's clock counts from (quinn-proto's clock is an
-    /// `Instant`), read by the caller just before: the native driver's clock starts on the
-    /// thread a moment after it, so the endpoint's time runs that moment behind the epoch's,
-    /// the same for every instant it gives quinn-proto. Everything of the driver's and its
-    /// handles' is in `alloc`.
+    /// The caller supplies the `epoch`. QUIC sees elapsed durations from the driver's
+    /// clock, which starts on the new thread. The driver and handles use `alloc`.
     pub fn spawn(
         at: SocketAddr,
         server: Option<ServerConfig>,
@@ -684,7 +665,7 @@ impl Driver {
                 let mut driver = match effects::native(std::path::Path::new("/"), 1) {
                     Ok(it) => it,
                     Err(why) => {
-                        _ = ready_to.send(Err(config_error(
+                        deliver(&ready_to, Err(config_error(
                             alloc,
                             format_args!("blaze-core's native driver: {why}"),
                         )));
@@ -692,7 +673,7 @@ impl Driver {
                     }
                 };
                 let Some(waker) = driver.waker() else {
-                    _ = ready_to.send(Err(config_error(
+                    deliver(&ready_to, Err(config_error(
                         alloc,
                         format_args!(
                             "blaze-core's native driver gives no waker: a handle could not end its wait"
@@ -703,7 +684,7 @@ impl Driver {
                 let endpoint = match Endpoint::new(epoch, server, client, alloc) {
                     Ok(it) => it,
                     Err(error) => {
-                        _ = ready_to.send(Err(error));
+                        deliver(&ready_to, Err(error));
                         return;
                     }
                 };
@@ -717,11 +698,11 @@ impl Driver {
                         break local;
                     }
                     if let Some(error) = core.failed() {
-                        _ = ready_to.send(Err(error.clone()));
+                        deliver(&ready_to, Err(error.clone()));
                         return;
                     }
                     if driver.now() >= START_WAIT {
-                        _ = ready_to.send(Err(config_error(
+                        deliver(&ready_to, Err(config_error(
                             alloc,
                             format_args!(
                                 "binding the UDP socket at {at}: not bound in {START_WAIT:?}"
@@ -1256,7 +1237,7 @@ fn serve(
         }
         if !routes.closing.is_empty() && core.endpoint().all_closed() {
             for closed in routes.closing.drain(..) {
-                _ = closed.send(());
+                deliver(&closed, ());
             }
         }
         driver.submit(&mut effects);
@@ -1285,7 +1266,7 @@ impl Routes {
     /// Ends every session and handle with `error`, as the loop stops.
     fn fail_all(&mut self, error: &Error<'static>) {
         while let Some((_, reply)) = self.connects.pop_first() {
-            _ = reply.send(Err(Closed::Failed(error.clone())));
+            deliver(&reply, Err(Closed::Failed(error.clone())));
         }
         while let Some((_, session)) = self.sessions.pop_first() {
             session.closed.set(Closed::Failed(error.clone()));
@@ -1300,7 +1281,7 @@ impl Routes {
         match message {
             Message::Connect { to, url, headers, reply } => {
                 if self.connects.len() >= endpoint::MOST_CONNECTIONS {
-                    _ = reply.send(Err(Closed::Failed(error_in(
+                    deliver(&reply, Err(Closed::Failed(error_in(
                         self.alloc, Some(to), Step::Connect, format_args!("too many pending connections"),
                     ))));
                     return;
@@ -1313,22 +1294,18 @@ impl Routes {
                     Ok(session) => {
                         self.connects.insert(session, reply);
                     }
-                    Err(error) => _ = reply.send(Err(Closed::Failed(error))),
+                    Err(error) => deliver(&reply, Err(Closed::Failed(error))),
                 }
             }
-            Message::Accept { session, reply } => match endpoint.accept(session) {
-                Ok(()) => match self.session(endpoint, session) {
-                    Some(handle) => _ = reply.send(Ok(handle)),
-                    None => {
-                        _ = endpoint.close(session, 0, "");
-                        _ = reply.send(Err(gone_session(self.alloc, endpoint, session)));
-                    }
-                },
-                Err(error) => _ = reply.send(Err(Closed::Failed(error))),
-            },
+            Message::Accept { session, reply } => {
+                let accepted = endpoint.accept(session).map_err(Closed::Failed)
+                    .and_then(|()| self.session(endpoint, session));
+                deliver(&reply, accepted);
+            }
             Message::Refuse { session, status } => {
-                // A session already gone (its connection closed) needs no answer.
-                _ = endpoint.refuse(session, status);
+                if let Err(error) = endpoint.refuse(session, status) {
+                    self.closed(session, Closed::Failed(error));
+                }
             }
             Message::Open { session, open } => match self.sessions.get_mut(&session) {
                 Some(tx) if tx.opening.len() >= ACCEPT_BACKLOG => {
@@ -1345,42 +1322,40 @@ impl Routes {
                 None => open.fail(gone_session(self.alloc, endpoint, session)),
             },
             Message::Send { stream, bytes, reply } => match self.streams.get_mut(&stream) {
-                None => _ = reply.send(Err(StreamError::Gone)),
+                None => deliver(&reply, Err(StreamError::Gone)),
                 // A timed-out write can still have a StreamSent event pending.
                 Some(tx) if tx.sent.is_some() => {
-                    _ = reply.send(Err(StreamError::Refused(error_in(
+                    deliver(&reply, Err(StreamError::Refused(error_in(
                         self.alloc, endpoint.peer(stream.conn), Step::Stream,
                         format_args!("a previous write on stream {} is still pending", stream.stream),
                     ))));
                 }
                 Some(tx) => match endpoint.send(stream, &bytes) {
                     Ok(()) => tx.sent = Some(reply),
-                    Err(error) => _ = reply.send(Err(StreamError::Refused(error))),
+                    Err(error) => deliver(&reply, Err(StreamError::Refused(error))),
                 },
             },
-            Message::Finish { stream } => {
-                // A stream already reset, stopped or gone has nothing to finish.
-                _ = endpoint.finish(stream);
-                self.send_over(stream);
-            }
-            Message::Reset { stream, code } => {
-                _ = endpoint.reset(stream, code);
-                self.send_over(stream);
-            }
+            Message::Finish { stream } => self.send_over(stream, endpoint.finish(stream)),
+            Message::Reset { stream, code } => self.send_over(stream, endpoint.reset(stream, code)),
             Message::Stop { stream, code } => {
-                _ = endpoint.stop(stream, code);
                 if let Some(tx) = self.streams.get_mut(&stream) {
                     tx.pieces = None;
                 }
-                self.forget(stream);
+                // A receive handle can only stop a receiving stream. If it is gone,
+                // any outstanding write on its other half is gone too.
+                match endpoint.stop(stream, code) {
+                    Ok(()) => self.forget(stream),
+                    Err(error) => self.send_over(stream, Err(error)),
+                }
             }
             Message::Consumed { stream, bytes } => endpoint.consumed(stream, bytes),
-            Message::Datagram { session, bytes, reply } => _ = reply.send(endpoint.send_datagram(session, &bytes)),
+            Message::Datagram { session, bytes, reply } => deliver(&reply, endpoint.send_datagram(session, &bytes)),
             Message::Close { session, code, reason } => {
-                // A session already gone needs no close.
-                _ = endpoint.close(session, code, &reason);
+                if let Err(error) = endpoint.close(session, code, &reason) {
+                    self.closed(session, Closed::Failed(error));
+                }
             }
-            Message::SetIdentity { identity, reply } => _ = reply.send(endpoint.set_identity(identity)),
+            Message::SetIdentity { identity, reply } => deliver(&reply, endpoint.set_identity(identity)),
             Message::CloseAll { code, reason, reply } => {
                 endpoint.close_all(code, &reason);
                 self.closing.push(reply);
@@ -1389,14 +1364,16 @@ impl Routes {
         }
     }
 
-    /// The handle of a session that just opened, and the loop's side of it; `None` when its
-    /// connection is gone.
-    fn session(&mut self, endpoint: &Endpoint<'static>, id: SessionId) -> Option<Session> {
-        if self.sessions.len() >= endpoint::MOST_CONNECTIONS {
-            return None;
-        }
+    /// The handle of a session that just opened, and the loop's side of it.
+    fn session(&mut self, endpoint: &mut Endpoint<'static>, id: SessionId) -> Result<Session, Closed<'static>> {
         let alloc = self.alloc;
-        let peer = endpoint.peer(id.conn)?;
+        let peer = endpoint.peer(id.conn).ok_or_else(|| gone_session(alloc, endpoint, id))?;
+        if self.sessions.len() >= endpoint::MOST_CONNECTIONS {
+            endpoint.close(id, 0, "").map_err(Closed::Failed)?;
+            return Err(Closed::Failed(error_in(
+                alloc, Some(peer), Step::Session, format_args!("too many open sessions"),
+            )));
+        }
         let (bi, bi_rx) = chan::bounded(ACCEPT_BACKLOG);
         let (uni, uni_rx) = chan::bounded(ACCEPT_BACKLOG);
         let (datagrams, datagrams_rx) = chan::bounded(DATAGRAMS_HELD);
@@ -1413,7 +1390,19 @@ impl Routes {
             closed: closed_rx,
             alloc,
         };
-        Some(Session { inner: Arc::new_in(inner, alloc) })
+        Ok(Session { inner: Arc::new_in(inner, alloc) })
+    }
+
+    fn closed(&mut self, session: SessionId, closed: Closed<'static>) {
+        if let Some(reply) = self.connects.remove(&session) {
+            deliver(&reply, Err(closed.clone()));
+        }
+        if let Some(tx) = self.sessions.remove(&session) {
+            for open in tx.opening {
+                open.fail(closed.clone());
+            }
+            tx.closed.set(closed);
+        }
     }
 
     /// The handles of a stream, and the loop's side of it: a [`SendStream`] unless it is the
@@ -1456,18 +1445,27 @@ impl Routes {
             let Some(open) = tx.opening.pop_front() else { return };
             match endpoint.open(session, open.direction()) {
                 Ok(Some(stream)) => match (open, self.stream(stream, Opener::Here)) {
-                    (Opening::Bi(reply), (Some(send), Some(recv))) => _ = reply.send(Ok((send, recv))),
-                    (Opening::Uni(reply), (Some(send), Some(_) | None)) => _ = reply.send(Ok(send)),
+                    (Opening::Bi(reply), (Some(send), Some(recv))) => deliver(&reply, Ok((send, recv))),
+                    (Opening::Uni(reply), (Some(send), Some(_) | None)) => deliver(&reply, Ok(send)),
                     (open @ Opening::Bi(_), (Some(_), None))
                     | (open @ (Opening::Bi(_) | Opening::Uni(_)), (None, Some(_) | None)) => {
-                        _ = endpoint.reset(stream, 0);
-                        if stream.direction() == Direction::Bi {
-                            _ = endpoint.stop(stream, 0);
-                        }
-                        open.fail(Closed::Failed(error_in(
-                            self.alloc, endpoint.peer(stream.conn), Step::Stream,
-                            format_args!("no handles available for stream {}", stream.stream),
-                        )));
+                        let reset = endpoint.reset(stream, 0);
+                        let stop = match stream.direction() {
+                            Direction::Bi => endpoint.stop(stream, 0),
+                            Direction::Uni => Ok(()),
+                        };
+                        let failure = match (reset, stop) {
+                            (Err(reset), Err(stop)) => error_in(
+                                self.alloc, endpoint.peer(stream.conn), Step::Stream,
+                                format_args!("reset failed: {reset}, stop failed: {stop}"),
+                            ),
+                            (Err(error), Ok(())) | (Ok(()), Err(error)) => error,
+                            (Ok(()), Ok(())) => error_in(
+                                self.alloc, endpoint.peer(stream.conn), Step::Stream,
+                                format_args!("no handles available for stream {}", stream.stream),
+                            ),
+                        };
+                        open.fail(Closed::Failed(failure));
                     }
                 },
                 Ok(None) => {
@@ -1482,9 +1480,14 @@ impl Routes {
     }
 
     /// This side's half of `stream` is over: no `stopped` to tell.
-    fn send_over(&mut self, stream: StreamRef) {
+    fn send_over(&mut self, stream: StreamRef, outcome: Result<(), Error<'static>>) {
         if let Some(tx) = self.streams.get_mut(&stream) {
             tx.stopped = None;
+            if let Err(error) = outcome {
+                if let Some(sent) = tx.sent.take() {
+                    deliver(&sent, Err(StreamError::Refused(error)));
+                }
+            }
         }
         self.forget(stream);
     }
@@ -1506,35 +1509,14 @@ impl Routes {
                     if let Err(error) = self.incoming.try_send(request) {
                         let mut unsent = error.into_inner();
                         unsent.answered = true;
-                        _ = endpoint.refuse(session, 503);
+                        self.ask(endpoint, Message::Refuse { session, status: 503 });
                     }
                 }
                 Event::SessionOpened { session } => {
                     let Some(reply) = self.connects.remove(&session) else { continue };
-                    match self.session(endpoint, session) {
-                        Some(handle) => {
-                            if reply.send(Ok(handle)).is_err() {
-                                // The asker went away: the session is not wanted (the handle
-                                // handed back closes it as it drops).
-                            }
-                        }
-                        None => {
-                            _ = endpoint.close(session, 0, "");
-                            _ = reply.send(Err(gone_session(self.alloc, endpoint, session)));
-                        }
-                    }
+                    deliver(&reply, self.session(endpoint, session));
                 }
-                Event::SessionClosed { session, closed } => {
-                    if let Some(reply) = self.connects.remove(&session) {
-                        _ = reply.send(Err(closed.clone()));
-                    }
-                    if let Some(tx) = self.sessions.remove(&session) {
-                        for open in tx.opening {
-                            open.fail(closed.clone());
-                        }
-                        tx.closed.set(closed);
-                    }
-                }
+                Event::SessionClosed { session, closed } => self.closed(session, closed),
                 Event::StreamOpened { session, stream } => {
                     if !self.sessions.contains_key(&session) {
                         continue;
@@ -1582,7 +1564,7 @@ impl Routes {
                 Event::StreamStopped { stream, code } => {
                     if let Some(tx) = self.streams.get_mut(&stream) {
                         if let Some(sent) = tx.sent.take() {
-                            _ = sent.send(Err(StreamError::Stopped(code)));
+                            deliver(&sent, Err(StreamError::Stopped(code)));
                         }
                         if let Some(stopped) = tx.stopped.take() {
                             stopped.set(code);
@@ -1592,7 +1574,7 @@ impl Routes {
                 }
                 Event::StreamSent { stream } => {
                     if let Some(sent) = self.streams.get_mut(&stream).and_then(|it| it.sent.take()) {
-                        _ = sent.send(Ok(()));
+                        deliver(&sent, Ok(()));
                     }
                 }
                 // A handle's `finish` promises the FIN handed to QUIC, not its acknowledgement:
@@ -1602,7 +1584,7 @@ impl Routes {
                 Event::Datagram { session, bytes } => {
                     if let Some(tx) = self.sessions.get(&session) {
                         // Full (the reader is behind) or gone: dropped, as datagrams may be.
-                        _ = tx.datagrams.try_send(bytes);
+                        try_deliver(&tx.datagrams, bytes);
                     }
                 }
                 // The core answered it; the explorer's peers are browsers, whose errors are
@@ -1628,7 +1610,7 @@ impl Routes {
 
     fn recv_end(&mut self, stream: StreamRef, piece: Piece) {
         if let Some(pieces) = self.streams.get_mut(&stream).and_then(|tx| tx.pieces.take()) {
-            _ = pieces.send(piece);
+            deliver(&pieces, piece);
         }
         self.forget(stream);
     }
@@ -1682,10 +1664,8 @@ pub struct Wired<'a, D: effects::Driver> {
 
 impl<'a> Wired<'a, effects::Native> {
     /// A wire on the native driver, its socket bound at `at` (port 0: one the system picks,
-    /// [`Wired::local`]). `epoch` is the instant its clock counts from (quinn-proto's clock is
-    /// an `Instant`), read by the caller just before: the native driver's clock starts a moment
-    /// after it, so the wire's time runs that moment behind the epoch's, the same for every
-    /// instant. Its own tables are in `alloc`.
+    /// [`Wired::local`]). Read `epoch` just before binding. Elapsed time starts when
+    /// the native driver starts. The wire's tables are in `alloc`.
     pub fn bind(
         at: SocketAddr,
         epoch: Instant,

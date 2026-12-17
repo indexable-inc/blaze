@@ -213,7 +213,7 @@ impl AeadEngine {
             Self::Aes256(a) => a.open_in_place(nonce, aad, buf, tag),
             Self::ChaCha20(a) => a.open_in_place(nonce, aad, buf, tag),
         };
-        res.map_err(|_| RecordError::DecryptionFailed)
+        res.map_err(|blaze_pqc::aes_gcm::AesGcmAuthError| RecordError::DecryptionFailed)
     }
 }
 
@@ -269,10 +269,9 @@ impl RecordCipher {
         let inner_len = plaintext.len().checked_add(1).ok_or(RecordError::OutputBufferFull)?;
         let ct_len = inner_len.checked_add(AEAD_TAG_LEN).ok_or(RecordError::OutputBufferFull)?;
         let total_len = RECORD_HEADER_LEN.checked_add(ct_len).ok_or(RecordError::OutputBufferFull)?;
-        let ct_len_u16 = u16::try_from(ct_len).map_err(|_| RecordError::OversizedCiphertext {
-            len: ct_len,
-            max: MAX_CIPHERTEXT_LEN,
-        })?;
+        let Ok(ct_len_u16) = u16::try_from(ct_len) else {
+            return Err(RecordError::OversizedCiphertext { len: ct_len, max: MAX_CIPHERTEXT_LEN });
+        };
         let [len_hi, len_lo] = ct_len_u16.to_be_bytes();
         let header = [ContentType::ApplicationData.to_u8(), 0x03, 0x03, len_hi, len_lo];
 
@@ -319,10 +318,8 @@ impl RecordCipher {
         let len = payload.len();
         let body_len = len.checked_sub(AEAD_TAG_LEN)
             .ok_or(RecordError::TruncatedCiphertext { len })?;
-        let tag: [u8; AEAD_TAG_LEN] = payload.get(body_len..)
-            .ok_or(RecordError::TruncatedCiphertext { len })?
-            .try_into()
-            .map_err(|_| RecordError::TruncatedCiphertext { len })?;
+        let mut tag = [0; AEAD_TAG_LEN];
+        tag.copy_from_slice(payload.get(body_len..).ok_or(RecordError::TruncatedCiphertext { len })?);
         let body = payload.get_mut(..body_len).ok_or(RecordError::TruncatedCiphertext { len })?;
         if body.is_empty() {
             return Err(RecordError::TruncatedCiphertext { len });
@@ -377,10 +374,9 @@ pub fn write_plaintext_record(
         });
     }
     let total = RECORD_HEADER_LEN.checked_add(payload.len()).ok_or(RecordError::OutputBufferFull)?;
-    let len_u16 = u16::try_from(payload.len()).map_err(|_| RecordError::OversizedPlaintext {
-        len: payload.len(),
-        max: MAX_PLAINTEXT_LEN,
-    })?;
+    let Ok(len_u16) = u16::try_from(payload.len()) else {
+        return Err(RecordError::OversizedPlaintext { len: payload.len(), max: MAX_PLAINTEXT_LEN });
+    };
     let [v_hi, v_lo] = legacy_version.to_be_bytes();
     let [l_hi, l_lo] = len_u16.to_be_bytes();
     let wire = out.get_mut(..total).ok_or(RecordError::OutputBufferFull)?;

@@ -2,13 +2,13 @@
 //! owns no socket, runtime, thread, timer or clock, and its driver on blaze-core's effects
 //! ([`driver`]), which does the IO for it on the native driver (io_uring, kqueue) or the
 //! simulation; and, behind the `h3` feature, HTTP/3 with WebTransport (`h3`), a core of the
-//! same shape over quinn-proto with its own driver contract and driver on the same effects.
+//! same shape over blaze-quic with its own driver contract and driver on the same effects.
 //! No runtime is under either: each driver's thread runs one plain blocking loop over its
 //! machine, and a caller waits for an answer with one timed receive ([`mailbox::answer`]).
 //!
 //! # The core
 //!
-//! [`Client`] speaks HTTP/1.1 over TLS (rustls's own sans-IO connection) or plain TCP: it writes
+//! [`Client`] speaks HTTP/1.1 over TLS (blaze-tls) or plain TCP: it writes
 //! requests and reads answers with blaze-h1 (heads and bodies framed by `Content-Length`,
 //! `chunked` or the connection's close, ambiguous framing refused), asks only the addresses
 //! blaze-url checks (ASCII hosts, no user part), decodes gzip where it asked for it,
@@ -26,8 +26,7 @@
 //!
 //! 1. **Clock.** Before handing the core anything, and whenever [`Client::next_deadline`]
 //!    passes, call [`Client::advance_clock`] with the time since the driver started, from a
-//!    monotonic clock. The core never reads a clock; a deadline that is never reached is a
-//!    request that never ends.
+//!    monotonic clock. Request timeouts depend on these updates.
 //! 2. **Asks.** [`Client::request`] with a [`RequestId`] the driver picks, unique among the
 //!    requests in flight; [`Client::consumed`] as the asker takes each [`Event::Body`] (the
 //!    core asks for no more of that body than [`WINDOW`] bytes ahead of the asker);
@@ -63,9 +62,7 @@
 //!
 //! # What the core reads that is not its input
 //!
-//! rustls checks a server's certificate against the wall clock through its own
-//! `TimeProvider`; that is the one clock read under the core, and it is rustls's.
-//!
+//! TLS startup draws OS randomness for handshakes and reads Unix time to check certificates.
 //! [`roots`] reads the machine's root certificates, outside the core, once per client;
 //! [`proxy_env`] the proxy variables, the same way.
 //!
@@ -74,32 +71,15 @@
 //! A queued HTTP/1.1 request (head and body combined) is limited to 64 MiB. TLS drains
 //! the encrypted request in batches of at most [`WINDOW`] bytes per send.
 //!
-//! Everything the core keeps or hands out is in the allocator its [`Config`] names
-//! ([`Config::alloc`], a `SharedAlloc`: the client crosses to its driver's thread), never the
-//! global heap: requests, events, IO and the core's own tables.
-//!
-//! # Where `std` is, and why
-//!
-//! The crate is `#![no_std]`; every core module (marked `#![blaze::sans_io]`) names core and
-//! blaze-own only. `std` is named, by path, in two kinds of module and nowhere else:
-//!
-//! - **The drivers**: the shared thread builder here, [`driver`], [`mailbox`], [`proxy_env`]
-//!   and `h3::driver`. They run on
-//!   blaze-core's effects, whose payloads (`Effect`'s byte vectors, its threads and channels)
-//!   are std's until blaze-core's effects take a named allocator.
-//! - **The third-party boundary**: `tls` and [`roots`] (rustls: its `Arc`'d configs, its
-//!   `io::Read`/`Write` connection), and `h3::config` and `h3::endpoint` (quinn-proto and
-//!   `bytes`: its `Instant` clock, `Bytes`, `Arc`'d configs). Whether blaze keeps the vendored
-//!   TLS and QUIC or owns them is the owner's open decision; until then these files are the one
-//!   place their types are named, and the cores reach them only through `tls::Session`,
-//!   [`Tls`] and the h3 endpoint.
+//! The HTTP/1.1 client's queues and buffers use [`Config::alloc`]. Drivers use `std` for
+//! threads, channels and effect payloads. TLS and QUIC use it for shared configuration,
+//! trust storage and clocks.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes, allocator_api, btreemap_alloc)]
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
-// The drivers' and the third-party boundary's (above); no core module names it.
 extern crate std;
 
 /// Completions used by the HTTP drivers. Keep the original completion for

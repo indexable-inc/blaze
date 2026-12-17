@@ -39,7 +39,14 @@ extern crate std;
 use core::ops::{Deref, DerefMut};
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
+
+fn wire_len(what: &'static str, additional: usize) -> Result<u32, AllocFailure> {
+    let Ok(len) = u32::try_from(additional) else {
+        return Err(AllocFailure::CapacityOverflow { what, len: 0, additional });
+    };
+    Ok(len)
+}
 
 // Connection state and queued events outlive individual calls. Keep the originating grant
 // for teardown, including when a stream is removed or a partially built event is discarded.
@@ -54,9 +61,7 @@ impl<'a, T> Buffer<'a, T> {
         fn release<T>(#[blaze::consumes] (buf, alloc): (Vec<T>, Alloc<'_>)) {
             buf.drop_with(alloc);
         }
-        Self {
-            inner: LinearGuard::new((Vec::new(), alloc), release::<T> as for<'b> fn((Vec<T>, Alloc<'b>))),
-        }
+        Self { inner: LinearGuard::new((Vec::new(), alloc), release::<T>) }
     }
 
     fn alloc(&self) -> Alloc<'a> {

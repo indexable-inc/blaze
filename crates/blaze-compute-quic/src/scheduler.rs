@@ -1,4 +1,4 @@
-//! Pure `#![blaze::sans_io]` [`ComputeCluster`] (aliased [`ClusterScheduler`]) state machine for
+//! Pure `#![blaze::sans_io]` [`ComputeCluster`] state machine for
 //! stateless QUIC Merkle-task compute shipping.
 //!
 //! - Zero OS sockets, zero threads, zero ambient clock (takes explicit `now_ms: u64`).
@@ -32,7 +32,7 @@ use crate::protocol::{
     WireFrame, ct_eq_32, verify_slice_response_planted,
 };
 use crate::unmanaged::{
-    remove_shift, retain_copy, sorted_map_get, sorted_map_try_insert,
+    sorted_map_get, sorted_map_try_insert,
     sorted_set_contains, sorted_set_try_insert, try_push_linear,
 };
 
@@ -507,9 +507,6 @@ pub struct ComputeCluster {
     stats: ClusterStats,
 }
 
-/// Alias for [`ComputeCluster`].
-pub type ClusterScheduler = ComputeCluster;
-
 impl<'a> DropWith<Alloc<'a>> for ComputeCluster {
     #[inline]
     #[blaze::consumes]
@@ -572,12 +569,6 @@ impl ComputeCluster {
                 blobs_dedup_saved: 0,
             },
         }
-    }
-
-    /// Returns the normalized cluster configuration.
-    #[inline]
-    pub const fn config(&self) -> ClusterConfig {
-        self.config
     }
 
     /// Returns the cluster's current outcome (`Running`, `Completed`, or `Failed`).
@@ -897,7 +888,7 @@ impl ComputeCluster {
                 }
                 indexed.sort_unstable();
                 let mut last = None;
-                retain_copy(&mut indexed, |&(digest, _)| last.replace(digest) != Some(digest));
+                indexed.retain_mut(|(digest, _)| last.replace(*digest) != Some(*digest));
                 indexed.sort_unstable_by_key(|&(_, pos)| pos);
                 blobs.truncate(indexed.len());
                 for (dest, &(digest, _)) in blobs.iter_mut().zip(indexed.iter()) {
@@ -1008,7 +999,7 @@ impl ComputeCluster {
             *moved_pos = pos;
         }
         let _retired = self.slice_positions.remove(&slice_id);
-        remove_shift(&mut self.slices, tail)
+        self.slices.pop()
     }
 
     fn all_task_slices_stalled(&self, task: &TaskSlot, now_ms: u64) -> bool {
@@ -1230,6 +1221,7 @@ impl ComputeCluster {
                 | ProtocolError::BlobTooLarge { .. }
                 | ProtocolError::BlobDigestMismatch { .. }
                 | ProtocolError::OutputDigestMismatch { .. }
+                | ProtocolError::LengthConversion(_)
                 | ProtocolError::LengthOverflow,
             ))) => {
                 return self.quarantine_peer(
@@ -1324,7 +1316,7 @@ impl ComputeCluster {
             }
             for &task_idx in finished_slice.task_indices.as_slice() {
                 if let Some(task) = self.tasks.get_mut_at(task_idx) {
-                    retain_copy(&mut task.active_slices, |&id| id != slice_id);
+                    task.active_slices.retain_mut(|id| *id != slice_id);
                 }
             }
             finished_slice.drop_with(alloc);
@@ -1398,7 +1390,7 @@ impl ComputeCluster {
         }
         for &task_idx in slice.task_indices.as_slice() {
             if let Some(task) = self.tasks.get_mut_at(task_idx) {
-                retain_copy(&mut task.active_slices, |&id| id != slice_id);
+                task.active_slices.retain_mut(|id| *id != slice_id);
             }
         }
         slice.drop_with(alloc);
@@ -1444,7 +1436,7 @@ impl ComputeCluster {
                 let Some(removed) = self.retire_slice(pos) else { break };
                 for &task_idx in removed.task_indices.as_slice() {
                     if let Some(task) = self.tasks.get_mut_at(task_idx) {
-                        retain_copy(&mut task.active_slices, |&id| id != removed.slice_id);
+                        task.active_slices.retain_mut(|id| *id != removed.slice_id);
                         if task.completed.is_none() && task.active_slices.is_empty() {
                             self.pending.push((Reverse(task.spec.estimated_cost), task.spec.task_id, task_idx));
                         }
@@ -1536,7 +1528,7 @@ impl ComputeCluster {
     fn select_best_peer_for_task(&self, task_idx: usize) -> Option<usize> {
         let mut best_idx: Option<usize> = None;
         let mut best_idle = false;
-        let mut best_score = 0u64;
+        let mut best_score = 0usize;
         let mut best_peer_id = PeerId(u32::MAX);
 
         for (idx, peer) in self.peers.as_slice().iter().enumerate() {
@@ -1546,10 +1538,8 @@ impl ComputeCluster {
                 && !self.peer_running_task(peer.desc.peer_id, task_idx)
             {
                 let is_idle = peer.in_flight == 0;
-                let Ok(free_slots) = u64::try_from(cap.saturating_sub(peer.in_flight)) else {
-                    return None;
-                };
-                let score = u64::from(peer.desc.kind.effective_cores()).saturating_mul(free_slots);
+                let free_slots = cap - peer.in_flight;
+                let score = usize::from(peer.desc.kind.effective_cores()) * free_slots;
                 let better = match best_idx {
                     None => true,
                     Some(_) => {

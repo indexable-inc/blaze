@@ -23,7 +23,7 @@ use blaze_pqc::nist_ecc::{
     P256SigningKey, P384SigningKey, p256_ecdh, p256_public_key, p256_scalar_from_random, p384_ecdh,
     p384_public_key, p384_scalar_from_random,
 };
-use blaze_pqc::x25519::{x25519_checked, x25519_public_key};
+use blaze_pqc::x25519::x25519_public_key;
 use blaze_pqc::zeroize_bytes;
 
 use crate::error::{AlertDescription, HandshakeError, RecordError, TlsError};
@@ -786,33 +786,24 @@ pub(crate) fn server_key_agreement(
     let peer_share = parsed.peer_key_share.ok_or(HandshakeError::MissingExtension(EXT_SUPPORTED_GROUPS))?;
     match parsed.group {
         NamedGroup::X25519 => {
-            let client_pk: [u8; 32] =
-                peer_share.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
+            let ss = crate::handshake::x25519_secret(&entropy.x25519_sk, peer_share)?;
             let server_pk = x25519_public_key(entropy.x25519_sk);
-            let ss = ZeroizeArray(
-                x25519_checked(entropy.x25519_sk, client_pk)
-                    .map_err(|_| HandshakeError::InvalidKeyShare)?,
-            );
             copy_prefix(share_out, &server_pk)?;
             copy_prefix(secret_out, &ss.0)?;
             Ok((server_pk.len(), ss.0.len()))
         }
         NamedGroup::Secp256r1 => {
             let sk = ZeroizeArray(p256_scalar_from_random(entropy.p256_seed));
-            let server_pk = p256_public_key(&sk.0).map_err(|_| HandshakeError::InvalidKeyShare)?;
-            let ss = ZeroizeArray(
-                p256_ecdh(&sk.0, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
-            );
+            let server_pk = p256_public_key(&sk.0)?;
+            let ss = ZeroizeArray(p256_ecdh(&sk.0, peer_share)?);
             copy_prefix(share_out, &server_pk)?;
             copy_prefix(secret_out, &ss.0)?;
             Ok((server_pk.len(), ss.0.len()))
         }
         NamedGroup::Secp384r1 => {
             let sk = ZeroizeArray(p384_scalar_from_random(entropy.p384_seed));
-            let server_pk = p384_public_key(&sk.0).map_err(|_| HandshakeError::InvalidKeyShare)?;
-            let ss = ZeroizeArray(
-                p384_ecdh(&sk.0, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
-            );
+            let server_pk = p384_public_key(&sk.0)?;
+            let ss = ZeroizeArray(p384_ecdh(&sk.0, peer_share)?);
             copy_prefix(share_out, &server_pk)?;
             copy_prefix(secret_out, &ss.0)?;
             Ok((server_pk.len(), ss.0.len()))
@@ -823,17 +814,11 @@ pub(crate) fn server_key_agreement(
             }
             let ek_bytes = peer_share.get(..MLKEM768_EK_LEN).ok_or(HandshakeError::InvalidKeyShare)?;
             let x_bytes = peer_share.get(MLKEM768_EK_LEN..).ok_or(HandshakeError::InvalidKeyShare)?;
-            let ek = MlKem768EncapKey::from_bytes(ek_bytes)
-                .map_err(|_| HandshakeError::InvalidKeyShare)?;
-            let client_x: [u8; 32] =
-                x_bytes.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
+            let ek = MlKem768EncapKey::from_bytes(ek_bytes).map_err(HandshakeError::MlKem)?;
+            let x_ss = crate::handshake::x25519_secret(&entropy.hybrid_x25519_sk, x_bytes)?;
 
             let (ct, ml_ss) = ek.encapsulate(entropy.mlkem_m);
             let server_x_pk = x25519_public_key(entropy.hybrid_x25519_sk);
-            let x_ss = ZeroizeArray(
-                x25519_checked(entropy.hybrid_x25519_sk, client_x)
-                    .map_err(|_| HandshakeError::InvalidKeyShare)?,
-            );
 
             // draft-ietf-tls-ecdhe-mlkem: server share = ct (1088) || x25519_pk (32)
             let mut share = Writer::new(share_out);
@@ -864,9 +849,7 @@ pub(crate) fn build_server_hello(
 
     w.push_u16(LEGACY_VERSION_TLS12)?;
     w.push_slice(server_random)?;
-    let sid_len = u8::try_from(legacy_session_id.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-    w.push_u8(sid_len)?;
-    w.push_slice(legacy_session_id)?;
+    w.push_vec_u8(legacy_session_id)?;
     w.push_u16(suite.wire_code())?;
     w.push_u8(0)?; // legacy_compression_method
 
@@ -881,9 +864,7 @@ pub(crate) fn build_server_hello(
     w.push_u16(EXT_KEY_SHARE)?;
     let ks_at = w.reserve_u16()?;
     w.push_u16(group.wire_code())?;
-    let share_len = u16::try_from(server_share.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-    w.push_u16(share_len)?;
-    w.push_slice(server_share)?;
+    w.push_vec_u16(server_share)?;
     w.patch_u16(ks_at)?;
 
     // Optional pre_shared_key (selected_identity)
@@ -914,9 +895,7 @@ pub(crate) fn build_encrypted_extensions(
         w.push_u16(EXT_ALPN)?;
         let ext_at = w.reserve_u16()?;
         let list_at = w.reserve_u16()?;
-        let plen = u8::try_from(proto.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-        w.push_u8(plen)?;
-        w.push_slice(proto)?;
+        w.push_vec_u8(proto)?;
         w.patch_u16(list_at)?;
         w.patch_u16(ext_at)?;
     }
@@ -928,9 +907,7 @@ pub(crate) fn build_encrypted_extensions(
 
     if let Some(tp) = quic_transport_params {
         w.push_u16(EXT_QUIC_TRANSPORT_PARAMETERS)?;
-        let tp_len = u16::try_from(tp.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-        w.push_u16(tp_len)?;
-        w.push_slice(tp)?;
+        w.push_vec_u16(tp)?;
     }
 
     w.patch_u16(exts_at)?;
@@ -972,9 +949,7 @@ pub(crate) fn build_certificate_verify_msg(
     w.push_u8(HT_CERTIFICATE_VERIFY)?;
     let body_at = w.reserve_u24()?;
     w.push_u16(key.scheme().wire_code())?;
-    let slen = u16::try_from(sig_len).map_err(|_| HandshakeError::BufferTooSmall)?;
-    w.push_u16(slen)?;
-    w.push_slice(sig_buf.get(..sig_len).ok_or(HandshakeError::InvalidCertificateVerify)?)?;
+    w.push_vec_u16(sig_buf.get(..sig_len).ok_or(HandshakeError::InvalidCertificateVerify)?)?;
     w.patch_u24(body_at)?;
     Ok(w.written().len())
 }

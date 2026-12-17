@@ -92,7 +92,7 @@ fn chunked(tape: &Tape, body: &[u8]) -> StdVec<u8> {
 enum SplitBroken {
     /// Cut at `cut` (or, `None`, at many places), the body read is not the body sent: refused
     /// for `refused`, or other bytes.
-    Differs { cut: Option<usize>, refused: Option<Why> },
+    Differs { cut: Option<usize>, refused: Option<Error> },
 }
 
 impl fmt::Display for SplitBroken {
@@ -103,7 +103,7 @@ impl fmt::Display for SplitBroken {
             None => f.write_str("the chunked body differs when cut in many places")?,
         }
         match refused {
-            Some(why) => write!(f, ": refused: {}", Error { at: 0, why: *why }),
+            Some(error) => write!(f, ": refused: {error}"),
             None => Ok(()),
         }
     }
@@ -135,7 +135,7 @@ fn every_split(tape: &Tape, plant: impl Planted<H1Plant>) -> Result<(), Broken<S
     let differs = |cut, refused| Broken::Oracle(SplitBroken::Differs { cut, refused });
     for cut in 0..=response.len() {
         let (status, got) = parse_planted(LIMITS, &response, &[cut], false, plant)
-            .map_err(|e| differs(Some(cut), Some(e.why)))?;
+            .map_err(|e| differs(Some(cut), Some(e)))?;
         if status != 200 || got != body {
             return Err(differs(Some(cut), None));
         }
@@ -145,7 +145,7 @@ fn every_split(tape: &Tape, plant: impl Planted<H1Plant>) -> Result<(), Broken<S
         cuts.sort_unstable();
         cuts
     };
-    let (_, got) = parse_planted(LIMITS, &response, &cuts, false, plant).map_err(|e| differs(None, Some(e.why)))?;
+    let (_, got) = parse_planted(LIMITS, &response, &cuts, false, plant).map_err(|e| differs(None, Some(e)))?;
     if got != body {
         return Err(differs(None, None));
     }
@@ -204,7 +204,7 @@ blaze_sim::points! {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CapBroken {
     /// The parser's answer is not the one the caps say.
-    Disagrees { expected: Result<StdVec<u8>, Why>, got: Result<StdVec<u8>, Why> },
+    Disagrees { expected: Result<StdVec<u8>, Why>, got: Result<StdVec<u8>, Error> },
     /// The redirect at `hop` was answered other than the policy's count says.
     Redirect { hop: u8, most: u8, got: Result<bool, Why> },
 }
@@ -246,21 +246,19 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
     bytes.extend_from_slice(&data);
     bytes.extend_from_slice(b"\r\n0\r\n\r\n");
     let line_most = usize::from(limits.most_chunk_line);
-    let (expected, point) = if head.len() as u64 > u64::from(limits.most_head) {
+    let (expected, point) = if usize::try_from(limits.most_head).is_ok_and(|most| head.len() > most) {
         (Err(Why::HeadOver { most: limits.most_head }), CapPoint::HeadOver)
     } else if headers + 1 > usize::from(limits.most_headers) {
         (Err(Why::HeadersOver { most: limits.most_headers }), CapPoint::HeadersOver)
     } else if size_line.len() > line_most {
         (Err(Why::ChunkLineOver { most: limits.most_chunk_line }), CapPoint::ChunkLineOver)
-    } else if data.len() as u64 > limits.most_body {
+    } else if usize::try_from(limits.most_body).is_ok_and(|most| data.len() > most) {
         (Err(Why::BodyOver { most: limits.most_body }), CapPoint::BodyOver)
-    } else if b"0\r\n".len() > line_most {
-        (Err(Why::ChunkLineOver { most: limits.most_chunk_line }), CapPoint::ChunkLineOver)
     } else {
         (Ok(data.to_vec()), CapPoint::Read)
     };
-    let got = parse_planted(limits, &bytes, &[], false, NoPlant).map(|(_, body)| body).map_err(|e| e.why);
-    if got != expected {
+    let got = parse_planted(limits, &bytes, &[], false, NoPlant).map(|(_, body)| body);
+    if got.as_ref().map_err(|e| &e.why) != expected.as_ref() {
         return Err(Broken::Oracle(CapBroken::Disagrees { expected, got }));
     }
     tape.reach(point);
@@ -495,6 +493,7 @@ fn redirects_validate_each_destination_before_counting_a_hop() {
     let from = Origin { scheme: "https", authority: "example.test" };
     let policy = Redirects { most: 2, cross_scheme: true, cross_origin: true };
     let mut follow = Follow::new(policy);
+    assert!(matches!(follow.next(from, 302, Some(b"/\xff")), Err(Why::LocationEncoding(e)) if e.valid_up_to() == 1));
     for bad in ["ftp://host/", "//user:pw@host/", "//host:65536/", "//[broken]/", "/\\host/", "///host/"] {
         assert_eq!(follow.next(from, 302, at(bad)), Err(Why::Location));
     }

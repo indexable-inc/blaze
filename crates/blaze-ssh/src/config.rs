@@ -476,8 +476,7 @@ impl<'a> ConfigLoader<'a> {
     }
 
     /// Supply one batch per request. Only the loader determines nesting depth.
-    pub fn feed_files(&mut self, contents: &[&str], next_depth: u8) {
-        let _ = next_depth;
+    pub fn feed_files(&mut self, contents: &[&str], _next_depth: u8) {
         with alloc = self.queue.alloc() {
             if self.try_feed(contents).is_err() {
                 *self = Self::empty(self.limits);

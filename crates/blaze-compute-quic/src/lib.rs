@@ -7,7 +7,7 @@
 //!   deduplication (`HaveBlobsOffer` / `WantBlobsReply` / self-verifying `BlobChunk`),
 //!   [`protocol::TaskSpec`], [`TaskResultRecord`], [`SignedSliceResponse`], [`ResponseVerifier`], and
 //!   the verify-once proof type [`VerifiedSliceResponse`].
-//! - [`scheduler`]: pure `#![blaze::sans_io]` [`ComputeCluster`] (aliased [`ClusterScheduler`])
+//! - [`scheduler`]: pure `#![blaze::sans_io]` [`ComputeCluster`]
 //!   state machine with deterministic LPT (Largest-Processing-Time-First) scheduling, per-peer
 //!   known-blob filters, bounded timeouts and straggler hedging, zero-trust verification barrier
 //!   with immediate peer quarantine, and typed failure without silent fallback.
@@ -42,6 +42,6 @@ pub use protocol::{
 };
 pub use scheduler::{
     ClusterAction, ClusterConfig, ClusterError, ClusterEvent, ClusterOutcome, ClusterPlant,
-    ClusterScheduler, ClusterStats, ComputeCluster, PeerDescriptor, PeerId, PeerKind, PeerState,
+    ClusterStats, ComputeCluster, PeerDescriptor, PeerId, PeerKind, PeerState,
     QuarantineReason, TaskSubmission,
 };

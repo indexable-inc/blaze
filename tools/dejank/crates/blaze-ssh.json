@@ -1,9 +1,9 @@
 {
   "crate": "blaze-ssh",
   "status": "clean",
-  "lane": "H332",
+  "lane": "H339",
   "wave": 4,
-  "last_pr": 4165,
+  "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
@@ -59,6 +59,18 @@
       "summary": "Found 0 production numeric, char or raw-pointer as casts. No source changes required.",
       "mechanism": "Checked bare, qualified and parenthesized cast targets and raw pointers against blaze::blaze_edition_as_cast = Deny.",
       "files": []
+    },
+    {
+      "lane": "H339",
+      "severity": "P1",
+      "summary": "Return typed BSH1 encoding failures and preserve decode errors.",
+      "mechanism": "Share fixed-width reads, retain allocation and UTF-8 causes, distinguish invalid cursors and check error propagation in the in-source tests.",
+      "files": [
+        "crates/blaze-ssh/src/config.rs",
+        "crates/blaze-ssh/src/lib.rs",
+        "crates/blaze-ssh/src/proto.rs",
+        "crates/blaze-ssh/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -74,6 +86,7 @@
     "H229 covers OpenSSH config and known_hosts plus BSH1 framing. This crate has no SSH transport KEX or AEAD layer.",
     "H276 static audit. Reviewed configuration, known hosts, BSH1 framing, allocator calls and simulation imports, including bstd test helpers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static review. Cursor::take preserves FrameError::Truncated on short reads and advances only on success. No compilation or tests ran.",
-    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
+    "H339 static audit. All five encode calls handle the result. The shell-facing config and host suggestion APIs retain their documented allocation failure behavior. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran."
   ]
 }

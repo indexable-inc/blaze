@@ -1,9 +1,9 @@
 {
   "crate": "blaze-quic",
   "status": "clean",
-  "lane": "H332",
+  "lane": "H339",
   "wave": 4,
-  "last_pr": 4165,
+  "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
@@ -90,6 +90,18 @@
       "summary": "Found 0 production numeric, char or raw-pointer as casts. No source changes required.",
       "mechanism": "Checked bare, qualified and parenthesized cast targets and raw pointers against blaze::blaze_edition_as_cast = Deny.",
       "files": []
+    },
+    {
+      "lane": "H339",
+      "summary": "Distinguish resource failures from protocol errors and consolidate QUIC frame handling.",
+      "mechanism": "Retain allocation, cached parameter and packet authentication causes. Keep the public frame decoder code mapping, share frame length checks and replace the custom close-reason writer with TextHead. Remove the import-only ALPN test.",
+      "files": [
+        "crates/blaze-quic/src/conn.rs",
+        "crates/blaze-quic/src/endpoint.rs",
+        "crates/blaze-quic/src/tests.rs",
+        "crates/blaze-quic/src/types.rs",
+        "crates/blaze-quic/src/wire.rs"
+      ]
     }
   ],
   "open": [],
@@ -106,6 +118,7 @@
     "H229 accounts for ACKs, probes and closes within the pre-validation send limit.",
     "H276 static audit. Packet sealing handles try_seal_in_place errors. No external TransportParams literals or exhaustive event matches need changes. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static sign-off. No production panic sites, unchecked indexing or splits, lossy casts, unbounded wire reservations, unordered wire iteration, partial comparisons or finite-enum wildcards found. Unsafe code is forbidden. No listed Stage-0 traps in production or tests. No compilation or tests run.",
-    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
+    "H339 static audit only. No legacy allocation wrappers, allow attributes, map_err(|_| ...) sites or discarded Results found after cleanup. No production as casts, unwrap/expect calls or finite-enum wildcard arms found. Checked workspace callers and error matches. No compilation or tests ran."
   ]
 }

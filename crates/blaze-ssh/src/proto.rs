@@ -2,7 +2,7 @@
 //! `blaze-shell` agent uploaded/bootstrapped over SSH so interactive typing stays local-speed
 //! while structured pipelines, completions, and git prompt snapshots stream back over SSH stdio.
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
 use blaze_own::cap::Vec;
 
 use crate::{List, Text};
@@ -27,12 +27,15 @@ pub enum FrameError {
     /// Invalid magic or unsupported BSH protocol version.
     BadMagic,
     /// A payload, receive backlog, or completion count exceeded its limit.
-    /// On allocation refusal, max is the existing capacity.
     PayloadTooLarge { len: usize, max: usize },
     /// Payload does not match the exact field layout (including flag values).
     Truncated,
     UnknownTag(u8),
-    InvalidUtf8,
+    InvalidUtf8(core::str::Utf8Error),
+    InvalidCursor(u32),
+    IntegerRange(core::num::TryFromIntError),
+    Allocation(AllocFailure),
+    LengthOverflow,
 }
 
 /// Remote completion suggestion streamed from the remote `blaze-shell` agent.
@@ -117,7 +120,7 @@ impl<'a> FrameCodec<'a> {
         let mut input = Cursor { data: bytes };
         // Allow space for both the backlog and a consumed prefix of at most its size.
         let wire_max = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
-        let frame_max = isize::MAX.unsigned_abs().checked_div(4).ok_or(FrameError::Truncated)?;
+        let frame_max = isize::MAX.unsigned_abs() / 4;
         let max = self.limits.max_payload_bytes.min(wire_max).min(frame_max.saturating_sub(HEADER));
         let backlog = HEADER.checked_add(max)
             .and_then(|n| n.checked_mul(2))
@@ -164,11 +167,9 @@ impl<'a> FrameCodec<'a> {
             let need = target.checked_sub(have).ok_or(FrameError::Truncated)?;
             let n = need.min(input.data.len()).min(room);
             let part = input.take(n)?;
-            let result = with alloc = self.rx.alloc() { self.rx.data_mut().try_extend_from_slice(part) };
-            result.map_err(|_| FrameError::PayloadTooLarge {
-                len: self.rx.len().saturating_add(n),
-                max: self.rx.capacity(),
-            })?;
+            with alloc = self.rx.alloc() {
+                self.rx.data_mut().try_extend_from_slice(part).map_err(FrameError::Allocation)?;
+            }
         }
     }
 
@@ -211,25 +212,24 @@ impl<'a> FrameCodec<'a> {
     }
 
     /// Encode `msg` into `out` as a `BSH1` wire frame. Success always grows `out`.
-    /// Invalid versions, cursors, completion counts and unrepresentable lengths leave it unchanged.
-    pub fn encode(msg: &Message<'_>, out: &mut Vec<u8>) using alloc: Alloc<'_> {
+    /// Validation and allocation failures leave the existing bytes unchanged.
+    pub fn encode(msg: &Message<'_>, out: &mut Vec<u8>) -> Result<(), FrameError>
+    using alloc: Alloc<'_> {
         let mut size = Payload { out: None, len: Some(0) };
-        let Some(tag) = encode_payload(msg, &mut size) else { return };
-        let Some(measured) = size.len else { return };
-        let Ok(len) = u32::try_from(measured) else { return };
-        let Some(frame_len) = measured.checked_add(HEADER) else { return };
-        if frame_len > isize::MAX.unsigned_abs().saturating_sub(out.len())
-            || out.try_reserve(frame_len).is_err()
-        {
-            return;
-        }
+        let tag = encode_payload(msg, &mut size)?;
+        let measured = size.len.ok_or(FrameError::LengthOverflow)?;
+        let len = u32::try_from(measured).map_err(FrameError::IntegerRange)?;
+        let frame_len = measured.checked_add(HEADER).ok_or(FrameError::LengthOverflow)?;
+        out.try_reserve(frame_len).map_err(FrameError::Allocation)?;
         let start = out.len();
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&len.to_le_bytes());
         out.push(tag);
-        if encode_payload(msg, &mut Payload { out: Some(&mut *out), len: Some(0) }).is_none() {
+        if let Err(error) = encode_payload(msg, &mut Payload { out: Some(&mut *out), len: Some(0) }) {
             out.truncate(start);
+            return Err(error);
         }
+        Ok(())
     }
 }
 
@@ -253,36 +253,36 @@ impl Payload<'_> {
         self.extend_from_slice(&[byte]);
     }
 
-    fn push_field(&mut self, bytes: &[u8]) -> Option<()> using alloc: Alloc<'_> {
-        let Ok(len) = u32::try_from(bytes.len()) else { return None };
+    fn push_field(&mut self, bytes: &[u8]) -> Result<(), FrameError> using alloc: Alloc<'_> {
+        let len = u32::try_from(bytes.len()).map_err(FrameError::IntegerRange)?;
         self.extend_from_slice(&len.to_le_bytes());
         self.extend_from_slice(bytes);
-        Some(())
+        Ok(())
     }
 }
 
-fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using alloc: Alloc<'_> {
-    Some(match msg {
+fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Result<u8, FrameError> using alloc: Alloc<'_> {
+    Ok(match msg {
         Message::Hello { version, client_id } => {
             if *version != PROTOCOL_VERSION {
-                return None;
+                return Err(FrameError::BadMagic);
             }
             buf.extend_from_slice(&version.to_le_bytes());
-            buf.push_field(client_id.as_str().as_bytes())?;
+            buf.push_field(client_id.as_bytes())?;
             TAG_HELLO
         }
         Message::Welcome { version, remote_host, cwd } => {
             if *version != PROTOCOL_VERSION {
-                return None;
+                return Err(FrameError::BadMagic);
             }
             buf.extend_from_slice(&version.to_le_bytes());
-            buf.push_field(remote_host.as_str().as_bytes())?;
-            buf.push_field(cwd.as_str().as_bytes())?;
+            buf.push_field(remote_host.as_bytes())?;
+            buf.push_field(cwd.as_bytes())?;
             TAG_WELCOME
         }
         Message::Exec { job_id, command } => {
             buf.extend_from_slice(&job_id.to_le_bytes());
-            buf.push_field(command.as_str().as_bytes())?;
+            buf.push_field(command.as_bytes())?;
             TAG_EXEC
         }
         Message::ExecOutput { job_id, is_stderr, chunk } => {
@@ -302,25 +302,25 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using 
             TAG_CANCEL
         }
         Message::CompleteReq { req_id, line, cursor } => {
-            let Ok(offset) = usize::try_from(*cursor) else { return None };
+            let offset = usize::try_from(*cursor).map_err(FrameError::IntegerRange)?;
             if !line.as_str().is_char_boundary(offset) {
-                return None;
+                return Err(FrameError::InvalidCursor(*cursor));
             }
             buf.extend_from_slice(&req_id.to_le_bytes());
-            buf.push_field(line.as_str().as_bytes())?;
+            buf.push_field(line.as_bytes())?;
             buf.extend_from_slice(&cursor.to_le_bytes());
             TAG_COMPLETE_REQ
         }
         Message::CompleteResp { req_id, items } => {
             if items.len() > MAX_ITEMS {
-                return None;
+                return Err(FrameError::PayloadTooLarge { len: items.len(), max: MAX_ITEMS });
             }
             buf.extend_from_slice(&req_id.to_le_bytes());
-            let Ok(count) = u32::try_from(items.len()) else { return None };
+            let count = u32::try_from(items.len()).map_err(FrameError::IntegerRange)?;
             buf.extend_from_slice(&count.to_le_bytes());
             for item in items.iter() {
-                buf.push_field(item.label.as_str().as_bytes())?;
-                buf.push_field(item.detail.as_str().as_bytes())?;
+                buf.push_field(item.label.as_bytes())?;
+                buf.push_field(item.detail.as_bytes())?;
                 buf.push(u8::from(item.is_dir));
             }
             TAG_COMPLETE_RESP
@@ -331,8 +331,8 @@ fn encode_payload(msg: &Message<'_>, buf: &mut Payload<'_>) -> Option<u8> using 
         }
         Message::PromptResp { req_id, summary } => {
             buf.extend_from_slice(&req_id.to_le_bytes());
-            buf.push_field(summary.cwd.as_str().as_bytes())?;
-            buf.push_field(summary.branch.as_str().as_bytes())?;
+            buf.push_field(summary.cwd.as_bytes())?;
+            buf.push_field(summary.branch.as_bytes())?;
             buf.extend_from_slice(&summary.dirty_count.to_le_bytes());
             buf.extend_from_slice(&summary.stashed.to_le_bytes());
             TAG_PROMPT_RESP
@@ -354,18 +354,19 @@ struct Cursor<'b> {
 
 impl<'b> Cursor<'b> {
     fn take(&mut self, n: usize) -> Result<&'b [u8], FrameError> {
-        let data = self.data;
-        let s = data.get(..n).ok_or(FrameError::Truncated)?;
-        self.data = data.get(n..).ok_or(FrameError::Truncated)?;
-        Ok(s)
+        let bytes = self.data.get(..n).ok_or(FrameError::Truncated)?;
+        self.data = self.data.get(n..).ok_or(FrameError::Truncated)?;
+        Ok(bytes)
     }
 
-    fn u8(&mut self) -> Result<u8, FrameError> {
-        self.take(1)?.first().copied().ok_or(FrameError::Truncated)
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], FrameError> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N)?);
+        Ok(bytes)
     }
 
     fn flag(&mut self) -> Result<bool, FrameError> {
-        match self.u8()? {
+        match u8::from_le_bytes(self.bytes()?) {
             0 => Ok(false),
             1 => Ok(true),
             2..=255 => Err(FrameError::Truncated),
@@ -373,37 +374,21 @@ impl<'b> Cursor<'b> {
     }
 
     fn version(&mut self) -> Result<u16, FrameError> {
-        let b = self.take(2)?;
-        if u16::from_le_bytes(b.try_into().map_err(|_| FrameError::Truncated)?) != PROTOCOL_VERSION {
+        if u16::from_le_bytes(self.bytes()?) != PROTOCOL_VERSION {
             return Err(FrameError::BadMagic);
         }
         Ok(PROTOCOL_VERSION)
     }
 
-    fn u32(&mut self) -> Result<u32, FrameError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes(b.try_into().map_err(|_| FrameError::Truncated)?))
-    }
-
     fn length(&mut self) -> Result<usize, FrameError> {
-        usize::try_from(self.u32()?).map_err(|_| FrameError::Truncated)
-    }
-
-    fn i32(&mut self) -> Result<i32, FrameError> {
-        let b = self.take(4)?;
-        Ok(i32::from_le_bytes(b.try_into().map_err(|_| FrameError::Truncated)?))
-    }
-
-    fn u64(&mut self) -> Result<u64, FrameError> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes(b.try_into().map_err(|_| FrameError::Truncated)?))
+        usize::try_from(u32::from_le_bytes(self.bytes()?)).map_err(FrameError::IntegerRange)
     }
 
     fn string<'a>(&mut self) -> Result<Text<'a>, FrameError> using alloc: Alloc<'a> {
         let n = self.length()?;
         let b = self.take(n)?;
-        let s = core::str::from_utf8(b).map_err(|_| FrameError::InvalidUtf8)?;
-        Text::try_from_str(s).map_err(|_| FrameError::PayloadTooLarge { len: n, max: 0 })
+        let s = core::str::from_utf8(b).map_err(FrameError::InvalidUtf8)?;
+        Text::try_from_str(s).map_err(FrameError::Allocation)
     }
 }
 
@@ -413,41 +398,40 @@ fn decode_payload<'a>(
 ) -> Result<Message<'a>, FrameError> using alloc: Alloc<'a> {
     let mut c = Cursor { data: payload };
     let message = match tag {
-        TAG_HELLO => Ok(Message::Hello { version: c.version()?, client_id: c.string()? }),
-        TAG_WELCOME => Ok(Message::Welcome {
+        TAG_HELLO => Message::Hello { version: c.version()?, client_id: c.string()? },
+        TAG_WELCOME => Message::Welcome {
             version: c.version()?,
             remote_host: c.string()?,
             cwd: c.string()?,
-        }),
-        TAG_EXEC => Ok(Message::Exec { job_id: c.u64()?, command: c.string()? }),
+        },
+        TAG_EXEC => Message::Exec { job_id: u64::from_le_bytes(c.bytes()?), command: c.string()? },
         TAG_EXEC_OUTPUT => {
-            let job_id = c.u64()?;
+            let job_id = u64::from_le_bytes(c.bytes()?);
             let is_stderr = c.flag()?;
             let len = c.length()?;
             let bytes = c.take(len)?;
-            let data = Vec::try_from_slice(bytes)
-                .map_err(|_| FrameError::PayloadTooLarge { len, max: 0 })?;
+            let data = Vec::try_from_slice(bytes).map_err(FrameError::Allocation)?;
             let chunk = List::guard(data);
-            Ok(Message::ExecOutput { job_id, is_stderr, chunk })
+            Message::ExecOutput { job_id, is_stderr, chunk }
         }
-        TAG_EXEC_DONE => Ok(Message::ExecDone {
-            job_id: c.u64()?,
-            exit_code: c.i32()?,
-            duration_ms: c.u64()?,
-        }),
-        TAG_CANCEL => Ok(Message::Cancel { job_id: c.u64()? }),
+        TAG_EXEC_DONE => Message::ExecDone {
+            job_id: u64::from_le_bytes(c.bytes()?),
+            exit_code: i32::from_le_bytes(c.bytes()?),
+            duration_ms: u64::from_le_bytes(c.bytes()?),
+        },
+        TAG_CANCEL => Message::Cancel { job_id: u64::from_le_bytes(c.bytes()?) },
         TAG_COMPLETE_REQ => {
-            let req_id = c.u64()?;
+            let req_id = u64::from_le_bytes(c.bytes()?);
             let line = c.string()?;
-            let cursor = c.u32()?;
-            let offset = usize::try_from(cursor).map_err(|_| FrameError::InvalidUtf8)?;
+            let cursor = u32::from_le_bytes(c.bytes()?);
+            let offset = usize::try_from(cursor).map_err(FrameError::IntegerRange)?;
             if !line.as_str().is_char_boundary(offset) {
-                return Err(FrameError::InvalidUtf8);
+                return Err(FrameError::InvalidCursor(cursor));
             }
-            Ok(Message::CompleteReq { req_id, line, cursor })
+            Message::CompleteReq { req_id, line, cursor }
         }
         TAG_COMPLETE_RESP => {
-            let req_id = c.u64()?;
+            let req_id = u64::from_le_bytes(c.bytes()?);
             let count = c.length()?;
             if count > MAX_ITEMS {
                 return Err(FrameError::PayloadTooLarge { len: count, max: MAX_ITEMS });
@@ -457,7 +441,7 @@ fn decode_payload<'a>(
                 return Err(FrameError::Truncated);
             }
             let storage = Vec::<RemoteCompletion<'a>>::try_with_capacity(count)
-                .map_err(|_| FrameError::PayloadTooLarge { len: count, max: 0 })?;
+                .map_err(FrameError::Allocation)?;
             let mut items = List::guard(storage);
             for _ in 0..count {
                 items.push(RemoteCompletion {
@@ -466,22 +450,22 @@ fn decode_payload<'a>(
                     is_dir: c.flag()?,
                 });
             }
-            Ok(Message::CompleteResp { req_id, items })
+            Message::CompleteResp { req_id, items }
         }
-        TAG_PROMPT_QUERY => Ok(Message::PromptQuery { req_id: c.u64()? }),
-        TAG_PROMPT_RESP => Ok(Message::PromptResp {
-            req_id: c.u64()?,
+        TAG_PROMPT_QUERY => Message::PromptQuery { req_id: u64::from_le_bytes(c.bytes()?) },
+        TAG_PROMPT_RESP => Message::PromptResp {
+            req_id: u64::from_le_bytes(c.bytes()?),
             summary: RemoteGitSummary {
                 cwd: c.string()?,
                 branch: c.string()?,
-                dirty_count: c.u32()?,
-                stashed: c.u32()?,
+                dirty_count: u32::from_le_bytes(c.bytes()?),
+                stashed: u32::from_le_bytes(c.bytes()?),
             },
-        }),
-        TAG_PING => Ok(Message::Ping { seq: c.u64()? }),
-        TAG_PONG => Ok(Message::Pong { seq: c.u64()? }),
-        other => Err(FrameError::UnknownTag(other)),
-    }?;
+        },
+        TAG_PING => Message::Ping { seq: u64::from_le_bytes(c.bytes()?) },
+        TAG_PONG => Message::Pong { seq: u64::from_le_bytes(c.bytes()?) },
+        other => return Err(FrameError::UnknownTag(other)),
+    };
     if !c.data.is_empty() {
         return Err(FrameError::Truncated);
     }

@@ -1,9 +1,9 @@
 {
   "crate": "blaze-http",
   "status": "clean",
-  "lane": "H332",
+  "lane": "H339",
   "wave": 4,
-  "last_pr": 4165,
+  "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
@@ -137,6 +137,32 @@
         "crates/blaze-http/src/h3/frame.rs",
         "crates/blaze-http/src/h3/qpack.rs"
       ]
+    },
+    {
+      "lane": "H339",
+      "summary": "Remove unused proxy_env::from_view and TlsStart, share QUIC handshake setup and mailbox delivery, and preserve error causes.",
+      "mechanism": "Carry typed TLS, trust-store allocation, certificate and UTF-8 errors. Handle closed streams, disconnected callers and full notification queues explicitly. Share HTTP/3 error construction and simplify QPACK encoding.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/driver.rs",
+        "crates/blaze-http/src/gzip.rs",
+        "crates/blaze-http/src/h3/config.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/driver/tests.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/huffman.rs",
+        "crates/blaze-http/src/h3/mod.rs",
+        "crates/blaze-http/src/h3/qpack.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/lib.rs",
+        "crates/blaze-http/src/mailbox.rs",
+        "crates/blaze-http/src/proxy.rs",
+        "crates/blaze-http/src/proxy_env.rs",
+        "crates/blaze-http/src/roots.rs",
+        "crates/blaze-http/src/tls.rs"
+      ]
     }
   ],
   "open": [],
@@ -153,6 +179,7 @@
     "H229 rejects oversized HTTP/3 DATA before its first fragment reaches the caller.",
     "H276 static audit. Reviewed H1, TLS, QUIC, core driver, allocator, simulation and codec calls, including the optional h3 path. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static sign-off. All 21 production modules passed the six checks. No explicit panic sites, unchecked indexing or splits, lossy casts, unbounded wire reservations, unordered wire output, partial_cmp unwraps or finite-enum wildcards found. The crate forbids unsafe code. All 27 source files, including tests, were clear of listed Stage-0 traps. No compilation or tests ran.",
-    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
+    "H339 static audit of 27 source files, including tests. Found no allow attributes, map_err(|_| ...) conversions or let _ = assignments. Production code in the default and h3 paths has no as casts, unwrap() or expect() calls, finite-enum wildcard arms or legacy allocator wrappers. No compilation or tests ran."
   ]
 }

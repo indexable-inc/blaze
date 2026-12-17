@@ -124,24 +124,20 @@ pub(crate) const STATIC: [(&str, &str); 99] = [
 pub(crate) fn encode<A: Allocator>(fields: &[(&str, &str)], out: &mut Vec<u8, A>) {
     out.extend_from_slice(&[0, 0]);
     for &(name, value) in fields {
-        let pair = STATIC.iter().position(|&(n, v)| n == name && v == value);
-        let named = STATIC.iter().position(|&(n, _)| n == name);
-        match (pair, named) {
+        if let Some(at) = STATIC.iter().position(|&pair| pair == (name, value)) {
             // Indexed field line, static: 1 1 index(6).
-            (Some(at), None | Some(_)) => {
-                put_int(out, 6, 0b1100_0000, u64::try_from(at).unwrap_or(u64::MAX));
-            }
-            // Literal with name reference, static, may be indexed: 0 1 0 1 index(4).
-            (None, Some(at)) => {
+            put_int(out, 6, 0b1100_0000, u64::try_from(at).unwrap_or(u64::MAX));
+        } else {
+            if let Some(at) = STATIC.iter().position(|&(n, _)| n == name) {
+                // Literal with name reference, static: 0 1 0 1 index(4).
                 put_int(out, 4, 0b0101_0000, u64::try_from(at).unwrap_or(u64::MAX));
-                put_string(out, value.as_bytes());
-            }
-            // Literal with literal name, no Huffman: 0 0 1 0 0 length(3).
-            (None, None) => {
+            } else {
+                // Literal with literal name, no Huffman: 0 0 1 0 0 length(3).
                 put_int(out, 3, 0b0010_0000, u64::try_from(name.len()).unwrap_or(u64::MAX));
                 out.extend_from_slice(name.as_bytes());
-                put_string(out, value.as_bytes());
             }
+            put_int(out, 7, 0, u64::try_from(value.len()).unwrap_or(u64::MAX));
+            out.extend_from_slice(value.as_bytes());
         }
     }
 }
@@ -168,7 +164,9 @@ pub(crate) enum QpackError {
     /// Field line `line`'s literal name has uppercase letters (RFC 9114, 4.2).
     UppercaseName { line: usize },
     /// A string of field line `line` is not UTF-8.
-    NotUtf8 { line: usize },
+    NotUtf8 { line: usize, why: str::Utf8Error },
+    /// A decoded string range does not address the section's text.
+    InvalidRange { line: usize },
     /// A Huffman-coded string is not one.
     Huffman(HuffmanError),
 }
@@ -222,7 +220,8 @@ impl fmt::Display for QpackError {
             QpackError::UppercaseName { line } => {
                 write!(f, "field line {line}'s name has uppercase letters (RFC 9114, 4.2)")
             }
-            QpackError::NotUtf8 { line } => write!(f, "field line {line} is not UTF-8"),
+            QpackError::NotUtf8 { line, why } => write!(f, "field line {line} is not UTF-8: {why}"),
+            QpackError::InvalidRange { line } => write!(f, "invalid decoded range on field line {line}"),
             QpackError::Huffman(why) => write!(f, "a field's string: {why}"),
         }
     }
@@ -290,7 +289,7 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
     block: &'b [u8],
     alloc: A,
 ) -> Result<Section<'b, A>, QpackError> {
-    let limit = usize::try_from(MOST_FRAME).map_err(|_| QpackError::SectionTooLarge)?;
+    let Ok(limit) = usize::try_from(MOST_FRAME) else { return Err(QpackError::SectionTooLarge) };
     if block.len() > limit {
         return Err(QpackError::SectionTooLarge);
     }
@@ -307,6 +306,7 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
     let mut remaining = limit;
     let mut strings = Strings {
         block,
+        limit,
         // A Huffman string's bytes before they are checked as UTF-8: reused for each.
         scratch: Vec::new_in(alloc.clone()),
         decoded: String::new_in(alloc.clone()),
@@ -335,7 +335,7 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
             (Text::Borrowed(name), value)
         } else if first & 0b0010_0000 != 0 {
             let name = strings.get(&mut at, 3, line)?;
-            let text = name.of(&strings.decoded).ok_or(QpackError::NotUtf8 { line })?;
+            let text = name.of(&strings.decoded).ok_or(QpackError::InvalidRange { line })?;
             if text.bytes().any(|it| it.is_ascii_uppercase()) {
                 return Err(QpackError::UppercaseName { line });
             }
@@ -345,8 +345,8 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
             return Err(QpackError::Dynamic(DynamicRef::PostBase));
         };
         // RFC 9114 §4.2.2 counts both decoded strings and 32 bytes per field.
-        let name = field.0.of(&strings.decoded).ok_or(QpackError::NotUtf8 { line })?;
-        let value = field.1.of(&strings.decoded).ok_or(QpackError::NotUtf8 { line })?;
+        let name = field.0.of(&strings.decoded).ok_or(QpackError::InvalidRange { line })?;
+        let value = field.1.of(&strings.decoded).ok_or(QpackError::InvalidRange { line })?;
         remaining = remaining
             .checked_sub(32)
             .and_then(|left| left.checked_sub(name.len()))
@@ -358,8 +358,9 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
 }
 
 fn entry(index: u64) -> Result<(&'static str, &'static str), QpackError> {
-    let at = usize::try_from(index).map_err(|_| QpackError::StaticIndex { index })?;
-    STATIC.get(at).copied().ok_or(QpackError::StaticIndex { index })
+    let past = QpackError::StaticIndex { index };
+    let Ok(at) = usize::try_from(index) else { return Err(past) };
+    STATIC.get(at).copied().ok_or(past)
 }
 
 /// Appends `value` as an integer with an `n`-bit prefix (RFC 7541, 5.1), `flags` in the
@@ -380,12 +381,6 @@ fn put_int<A: Allocator>(out: &mut Vec<u8, A>, n: u32, flags: u8, value: u64) {
     }
     let [low, ..] = rest.to_le_bytes();
     out.push(low);
-}
-
-/// A string with a 7-bit length prefix and no Huffman.
-fn put_string<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
-    put_int(out, 7, 0, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-    out.extend_from_slice(bytes);
 }
 
 /// The integer with an `n`-bit prefix at `*at`, and its first byte's bits above the prefix.
@@ -421,6 +416,7 @@ fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError
 /// where the Huffman-coded ones go.
 struct Strings<'b, A: Allocator> {
     block: &'b [u8],
+    limit: usize,
     scratch: Vec<u8, A>,
     decoded: String<A>,
 }
@@ -432,21 +428,21 @@ impl<'b, A: Allocator> Strings<'b, A> {
     fn get(&mut self, at: &mut usize, n: u32, line: usize) -> Result<Text<'b>, QpackError> {
         let block = self.block;
         let (flags, len) = get_int(block, at, n)?;
-        let size = usize::try_from(len).map_err(|_| QpackError::StringPastSection { len })?;
-        let end = at.checked_add(size).ok_or(QpackError::StringPastSection { len })?;
-        let raw = block.get(*at..end).ok_or(QpackError::StringPastSection { len })?;
+        let past = QpackError::StringPastSection { len };
+        let Ok(size) = usize::try_from(len) else { return Err(past) };
+        let end = at.checked_add(size).ok_or(past)?;
+        let raw = block.get(*at..end).ok_or(past)?;
         *at = end;
+        let invalid = |why| QpackError::NotUtf8 { line, why };
         if flags & 1 == 0 {
-            return str::from_utf8(raw).map(Text::Borrowed).map_err(|_| QpackError::NotUtf8 { line });
+            return str::from_utf8(raw).map(Text::Borrowed).map_err(invalid);
         }
         self.scratch.clear();
         // Each symbol takes at least five bits. Grow scratch only for emitted symbols.
         huffman::decode(raw, &mut self.scratch).map_err(QpackError::Huffman)?;
-        let text =
-            str::from_utf8(self.scratch.as_slice()).map_err(|_| QpackError::NotUtf8 { line })?;
+        let text = str::from_utf8(self.scratch.as_slice()).map_err(invalid)?;
         let start = self.decoded.len();
-        let limit = usize::try_from(MOST_FRAME).map_err(|_| QpackError::SectionTooLarge)?;
-        if text.len() > limit.saturating_sub(start) {
+        if text.len() > self.limit.saturating_sub(start) {
             return Err(QpackError::SectionTooLarge);
         }
         self.decoded.push_str(text);

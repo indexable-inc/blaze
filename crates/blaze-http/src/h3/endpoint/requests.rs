@@ -1,4 +1,4 @@
-//! Third-party boundary: plain HTTP/3 requests on the endpoint, over quinn-proto's streams:
+//! Plain HTTP/3 requests on the endpoint, over blaze-quic's streams:
 //! the asks ([`Endpoint::connect_requests`], [`Endpoint::request`], [`Endpoint::request_early`],
 //! [`Endpoint::cancel`], [`Endpoint::consumed_response`], [`Endpoint::respond`],
 //! [`Endpoint::go_away`], [`Endpoint::add_ticket`]) and what each connection does for them.
@@ -409,28 +409,7 @@ impl<'a> Endpoint<'a> {
             return Err(error(alloc, Some(to), Step::Connect,
                 format_args!("endpoint or server name limit exceeded")));
         }
-        let (quic_cfg, ticket) = match self.client.as_mut() {
-            Some(client) => (client.quic.clone(), client.tickets.take(server_name)),
-            None => {
-                return Err(error(
-                    alloc,
-                    Some(to),
-                    Step::Config,
-                    format_args!("this endpoint was made without a ClientConfig"),
-                ));
-            }
-        };
-        let seed = crate::roots::os_handshake_seed().map_err(|()| {
-            error(alloc, Some(to), Step::Handshake, format_args!("OS random generation failed"))
-        })?;
-        let now_unix_secs = crate::roots::wall_clock_unix_secs().map_err(|()| {
-            error(alloc, Some(to), Step::Handshake, format_args!("system clock before Unix epoch"))
-        })?;
-        let (handle, conn) = self
-            .quic
-            .connect(self.now, quic_cfg, to, server_name, ticket.as_deref(), seed, now_unix_secs)
-            .map_err(|why| error(alloc, Some(to), Step::Handshake, format_args!("{why}")))?;
-        let id = self.add(handle, conn, to, server_name, Side::Client, None);
+        let id = self.connect_quic(to, server_name, None)?;
         self.drive(id);
         Ok(id)
     }
@@ -567,14 +546,13 @@ impl<'a> Endpoint<'a> {
 
     /// Says `bytes` of a request's [`Event::ResponseData`] were taken, so more may be read.
     pub fn consumed_response(&mut self, request: RequestId, bytes: usize) {
-        _ = self.with(request.conn, |conn, cx| {
+        self.with_or(request.conn, || (), |conn, cx| {
             if let Some(id) = conn.reqs.gets.get(&request.n).and_then(|it| it.stream) {
                 if let Some(stream) = conn.streams.get_mut(&id) {
                     stream.unconsumed = stream.unconsumed.saturating_sub(bytes);
                     conn.read(id, cx);
                 }
             }
-            Ok(())
         });
     }
 
@@ -611,7 +589,7 @@ impl<'a> Endpoint<'a> {
             chunks.next(1).err(),
             Some(blaze_quic::ReadError::Reset(h3_code(code::H3_MESSAGE_ERROR)))
         );
-        _ = chunks.finalize();
+        chunks.finalize();
     }
 
     /// Answers a request this server was handed ([`Event::Request`]): `status`, `headers`
@@ -788,7 +766,7 @@ impl<'a> Conn<'a> {
         }
     }
 
-    /// The handshake completed. If the server refused this client's early data, quinn-proto
+    /// The handshake completed. If the server refused this client's early data, blaze-quic
     /// has discarded every stream this side opened and will hand their IDs out again: each
     /// request that went early loses its stream and is sent again, once. This is QUIC's own
     /// rule for rejected 0-RTT (RFC 9001, 4.6.2: the client resends what the server never
@@ -816,10 +794,10 @@ impl<'a> Conn<'a> {
         if let Some((id, stream)) = get.stream.and_then(|id| self.streams.remove(&id).map(|s| (id, s))) {
             let cancelled = h3_code(reason);
             if stream.recv_open {
-                _ = self.quic.recv_stream(id).stop(cancelled);
+                self.stop_recv(id, cancelled);
             }
             if !stream.finished || stream.out_at < stream.out.len() {
-                _ = self.quic.send_stream(id).reset(cancelled);
+                self.reset_send(id, cancelled);
             }
         }
         cx.events.push_back(Event::RequestEnded { request: RequestId { conn: cx.id, n }, end });
@@ -1181,10 +1159,7 @@ impl<'a> Conn<'a> {
             return false;
         };
         if self.reqs.goaway_sent.is_some_and(|last| u64::from(id) >= last) {
-            let rejected = h3_code(code::H3_REQUEST_REJECTED);
-            _ = self.quic.recv_stream(id).stop(rejected);
-            _ = self.quic.send_stream(id).reset(rejected);
-            self.streams.remove(&id);
+            self.reject_stream(id, code::H3_REQUEST_REJECTED);
             return true;
         }
         let n = self.reqs.next;
@@ -1231,10 +1206,7 @@ impl<'a> Conn<'a> {
     }
 
     fn reject_message(&mut self, id: StreamId, n: u64, cx: &mut Cx<'_, 'a>) {
-        let malformed = h3_code(code::H3_MESSAGE_ERROR);
-        _ = self.quic.recv_stream(id).stop(malformed);
-        _ = self.quic.send_stream(id).reset(malformed);
-        self.streams.remove(&id);
+        self.reject_stream(id, code::H3_MESSAGE_ERROR);
         self.reqs.served.remove(&n);
         let error = self.error(Step::Request, format_args!("malformed request on stream {id}"));
         cx.events.push_back(Event::Refused { peer: self.peer, error });
@@ -1250,7 +1222,7 @@ impl<'a> Conn<'a> {
         let Some(stream) = self.streams.get(&id) else { return };
         let Some(end) = stream.ended else { return };
         if let End::Reset(_) = end {
-            _ = self.quic.send_stream(id).reset(h3_code(code::H3_REQUEST_CANCELLED));
+            self.reset_send(id, h3_code(code::H3_REQUEST_CANCELLED));
             self.reqs.served.remove(&n);
             self.streams.remove(&id);
             return;

@@ -1,9 +1,9 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
-  "lane": "H332",
+  "lane": "H339",
   "wave": 4,
-  "last_pr": 4165,
+  "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
@@ -112,6 +112,20 @@
       "summary": "Found 0 production numeric, char or raw-pointer as casts. No source changes required.",
       "mechanism": "Checked bare, qualified and parenthesized cast targets and raw pointers against blaze::blaze_edition_as_cast = Deny.",
       "files": []
+    },
+    {
+      "lane": "H339",
+      "summary": "Share TLS vector encoding, fixed-width reads and client key agreement. Preserve Ed25519 and ML-KEM rejection details.",
+      "mechanism": "Use checked slices, typed conversions and shared X25519 and hybrid key handling. QUIC maps the new error variants to the existing certificate and key-share alerts.",
+      "files": [
+        "crates/blaze-tls/src/error.rs",
+        "crates/blaze-tls/src/handshake.rs",
+        "crates/blaze-tls/src/lib.rs",
+        "crates/blaze-tls/src/quic_keys.rs",
+        "crates/blaze-tls/src/record.rs",
+        "crates/blaze-tls/src/server.rs",
+        "crates/blaze-tls/src/x509.rs"
+      ]
     }
   ],
   "open": [],
@@ -129,6 +143,7 @@
     "H229 rejects exhausted record sequences without touching buffers and preserves inclusive certificate validity endpoints.",
     "H276 static audit. Reviewed PQC, Ed25519 and SHA-256 calls. Repo-wide searches found no stale QuicPacketKeys sealing or packet_nonce callers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static sign-off. All six safe-by-default rules passed production review. The crate forbids unsafe code. No listed Stage-0 traps were found in production or test sources. No compilation or tests ran.",
-    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
+    "H339 static audit only. No legacy allocation wrappers, allow attributes, map_err(|_| ...) sites or discarded Results found after cleanup. No production as casts, unwrap/expect calls or finite-enum wildcard arms found. Checked workspace callers and error matches. No compilation or tests ran."
   ]
 }

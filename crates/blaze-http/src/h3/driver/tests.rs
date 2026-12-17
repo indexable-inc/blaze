@@ -9,7 +9,6 @@ use core::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
-// Third-party boundary: quinn-proto counts from an `Instant`.
 use std::time::Instant;
 
 use blaze_core::{
@@ -108,8 +107,10 @@ impl Served {
                     let Some((len, i)) = asked.split_once('/') else {
                         return Err(why(format_args!("the server was asked {asked:?}")));
                     };
-                    let (len, i): (usize, usize) =
-                        (len.parse().map_err(|_| shown(asked))?, i.parse().map_err(|_| shown(asked))?);
+                    let parse = |part: &str| part.parse::<usize>().map_err(|error| {
+                        why(format_args!("invalid {part:?} in {asked:?}: {error}"))
+                    });
+                    let (len, i) = (parse(len)?, parse(i)?);
                     let answer = body(len, i);
                     if !answer.is_empty() {
                         endpoint.send(stream, &answer).map_err(shown)?;

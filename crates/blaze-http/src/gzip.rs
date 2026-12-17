@@ -45,7 +45,7 @@ impl<'a> Gunzip<'a> {
         let extra = bytes.len().checked_sub(fed.consumed)
             .and_then(|left| left.checked_add(self.decoder.over().len()))
             .ok_or_else(too_big)?;
-        let extra = u64::try_from(extra).map_err(|_| too_big())?;
+        let Ok(extra) = u64::try_from(extra) else { return Err(too_big()) };
         if extra > 0 {
             let at = self.decoder.stream_len();
             return Err(Kind::Gzip(Error { format: Format::Gzip, at, why: Why::AfterEnd { extra } }));

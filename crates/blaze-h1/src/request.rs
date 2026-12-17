@@ -55,7 +55,7 @@ pub enum HeaderFault {
 /// Whether `name: value` can be one of a [`Request`]'s headers: the writer's own check, for a
 /// client that refuses a request before it is sent.
 pub fn check_header(name: &str, value: &str) -> Result<(), HeaderFault> {
-    if !is_token(name) {
+    if !is_token(name.as_bytes()) {
         return Err(HeaderFault::NotToken);
     }
     if OWN.iter().any(|own| own.eq_ignore_ascii_case(name)) {
@@ -71,7 +71,7 @@ pub fn check_header(name: &str, value: &str) -> Result<(), HeaderFault> {
 /// fit the same size types used by the reader.
 pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Result<(), Error> {
     let fail = |why| Error { at: 0, why };
-    if !is_token(request.method) {
+    if !is_token(request.method.as_bytes()) {
         return Err(fail(Why::Method));
     }
     let t = request.target.as_bytes();
@@ -93,16 +93,14 @@ pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Res
             return Err(fail(Why::Target));
         }
     }
-    let too_many = fail(Why::HeadersOver { most: u16::MAX });
     if request.headers.len() > usize::from(u16::MAX) {
-        return Err(too_many);
+        return Err(fail(Why::HeadersOver { most: u16::MAX }));
     }
     let mut seen = crate::response::Singletons::default();
-    for (i, &(name, value)) in request.headers.iter().enumerate() {
-        let index = u16::try_from(i).map_err(|_| too_many)?;
+    for (index, &(name, value)) in (0..u16::MAX).zip(request.headers) {
         match check_header(name, value) {
-            Ok(()) => seen.record(name.as_bytes()).map_err(|_| fail(Why::HeaderName { index }))?,
-            Err(HeaderFault::NotToken | HeaderFault::Owned) => return Err(fail(Why::HeaderName { index })),
+            Ok(()) if seen.record(name.as_bytes()).is_none() => {}
+            Ok(()) | Err(HeaderFault::NotToken | HeaderFault::Owned) => return Err(fail(Why::HeaderName { index })),
             Err(HeaderFault::ControlByte) => return Err(fail(Why::HeaderValue { index })),
         }
     }
@@ -136,59 +134,46 @@ pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Res
         return Err(fail(Why::HeadOver { most }));
     }
     out.try_reserve_more(len).map_err(|e| fail(Why::Alloc(e)))?;
-    // Within the room just reserved: a failure here is the allocator's after all, and the head
-    // is cut short; the caller sees the error of the first.
-    let mut failed = None;
-    let mut put = |bytes: &[u8]| {
-        if failed.is_none() {
-            if let Err(e) = out.try_put(bytes) {
-                failed = Some(e);
-            }
-        }
-    };
-    put(request.method.as_bytes());
-    put(b" ");
-    put(t);
-    put(b" HTTP/1.1\r\nHost: ");
-    put(h);
-    put(b"\r\n");
+    let mut put = |bytes: &[u8]| out.try_put(bytes).map_err(|e| fail(Why::Alloc(e)));
+    put(request.method.as_bytes())?;
+    put(b" ")?;
+    put(t)?;
+    put(b" HTTP/1.1\r\nHost: ")?;
+    put(h)?;
+    put(b"\r\n")?;
     let mut digits = [0u8; 20];
     if let Some(range) = request.range {
-        put(b"Range: bytes=");
-        put(decimal(range.first, &mut digits));
-        put(b"-");
+        put(b"Range: bytes=")?;
+        put(decimal(range.first, &mut digits))?;
+        put(b"-")?;
         if let Some(last) = range.last {
-            put(decimal(last, &mut digits));
+            put(decimal(last, &mut digits))?;
         }
-        put(b"\r\n");
+        put(b"\r\n")?;
     }
     for (name, value) in request.headers {
-        put(name.as_bytes());
-        put(b": ");
-        put(value.as_bytes());
-        put(b"\r\n");
+        put(name.as_bytes())?;
+        put(b": ")?;
+        put(value.as_bytes())?;
+        put(b"\r\n")?;
     }
     if let Some(n) = request.body_len {
-        put(b"Content-Length: ");
-        put(decimal(n, &mut digits));
-        put(b"\r\n");
+        put(b"Content-Length: ")?;
+        put(decimal(n, &mut digits))?;
+        put(b"\r\n")?;
     }
     if request.close {
-        put(b"Connection: close\r\n");
+        put(b"Connection: close\r\n")?;
     }
-    put(b"\r\n");
-    match failed {
-        None => Ok(()),
-        Some(e) => Err(fail(Why::Alloc(e))),
-    }
+    put(b"\r\n")
 }
 
 /// A token (RFC 9110 section 5.6.2): one or more of the bytes a field name or method may hold.
-pub(crate) fn is_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+pub(crate) fn is_token(s: &[u8]) -> bool {
+    !s.is_empty() && s.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
 }
 
-pub(crate) fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
+fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
     // Every u64 fits in 20 decimal digits. NUL marks unused slots, distinct from ASCII '0'.
     buf.fill(0);
     for slot in buf.iter_mut().rev() {

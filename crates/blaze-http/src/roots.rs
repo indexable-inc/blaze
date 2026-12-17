@@ -16,6 +16,24 @@ use crate::tls::{Tls, TlsInner};
 pub use blaze_core::trust::Places;
 pub use blaze_tls::TlsPolicy;
 
+/// Why a certificate could not be added to the trust store.
+#[derive(Debug)]
+pub enum RootError {
+    Certificate(X509Error),
+    Storage(std::collections::TryReserveError),
+}
+
+impl fmt::Display for RootError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Certificate(why) => fmt::Display::fmt(why, f),
+            Self::Storage(why) => write!(f, "trust store allocation failed: {why}"),
+        }
+    }
+}
+
+impl core::error::Error for RootError {}
+
 /// Parsed X.509 trust anchors with subject names and keys in one contiguous byte slab.
 #[derive(Clone, Debug)]
 pub struct RootCertStore {
@@ -49,28 +67,29 @@ impl RootCertStore {
 
     /// Validate and append a single DER-encoded X.509 root certificate.
     /// Explicit stores use the same per-root size and count limits as system roots.
-    pub fn add_der(&mut self, der: &[u8]) -> Result<(), X509Error> {
+    pub fn add_der(&mut self, der: &[u8]) -> Result<(), RootError> {
         use blaze_core::trust::{MOST_DER, MOST_ROOTS};
 
         if der.len() > MOST_DER {
-            return Err(X509Error::InvalidDerLength);
+            return Err(RootError::Certificate(X509Error::InvalidDerLength));
         }
-        if u32::try_from(self.anchors.len()).map_err(|_| X509Error::RootStoreFull)? >= MOST_ROOTS {
-            return Err(X509Error::RootStoreFull);
+        if !u32::try_from(self.anchors.len()).is_ok_and(|n| n < MOST_ROOTS) {
+            return Err(RootError::Certificate(X509Error::RootStoreFull));
         }
-        let anchor = parse_trust_anchor(der)?;
+        let anchor = parse_trust_anchor(der).map_err(RootError::Certificate)?;
         // The leaf verifier's fixed-size RSA buffer is narrower than parse_trust_anchor.
         // Keep the parsed bytes so adding a root preserves the parser's acceptance set.
         let key: &[u8] = match anchor.public_key {
             PublicKey::Ed25519(_) => &[],
             PublicKey::EcdsaP256(k) | PublicKey::EcdsaP384(k) | PublicKey::Rsa(k) => k,
         };
-        let extra = anchor.subject_raw.len().checked_add(key.len()).ok_or(X509Error::RootStoreFull)?;
+        let extra = anchor.subject_raw.len().checked_add(key.len())
+            .ok_or(RootError::Certificate(X509Error::RootStoreFull))?;
         if extra > der.len() {
-            return Err(X509Error::InvalidDerLength);
+            return Err(RootError::Certificate(X509Error::InvalidDerLength));
         }
-        self.anchors.try_reserve(1).map_err(|_| X509Error::RootStoreFull)?;
-        self.bytes.try_reserve(extra).map_err(|_| X509Error::RootStoreFull)?;
+        self.anchors.try_reserve(1).map_err(RootError::Storage)?;
+        self.bytes.try_reserve(extra).map_err(RootError::Storage)?;
         let start = self.bytes.len();
         self.bytes.extend_from_slice(anchor.subject_raw);
         let subject = start..self.bytes.len();
@@ -140,8 +159,8 @@ pub enum TlsSetup {
     NoRoots,
     /// The machine's store gave no root, or would not read: every place looked.
     Untrusted(blaze_core::trust::TrustError),
-    /// The root at `at` of the list given was refused by `blaze-tls`: why.
-    BadRoot { at: usize, why: X509Error },
+    /// Validation or storage failed for the root at index `at`.
+    BadRoot { at: usize, why: RootError },
 }
 
 impl fmt::Display for TlsSetup {
@@ -167,22 +186,19 @@ pub fn system(places: blaze_core::trust::Places<'_>, alloc: Alloc<'_>) -> Result
     // roots alongside modern SHA-256/384/512 RSA/ECDSA/Ed25519 roots; accept all valid modern
     // roots. Report malformed DER and storage failures even in a mixed bundle.
     let mut store = RootCertStore::empty();
-    let mut last_err: Option<(usize, X509Error)> = None;
+    let mut last_err = TlsSetup::NoRoots;
     for (at, der) in roots.each().enumerate() {
         match store.add_der(der) {
             Ok(()) => {}
-            Err(why @ (X509Error::UnsupportedSignatureAlgorithm
+            Err(why @ RootError::Certificate(X509Error::UnsupportedSignatureAlgorithm
                 | X509Error::UnsupportedPublicKey
                 | X509Error::UnsupportedVersion(_)
-                | X509Error::UnsupportedCriticalExtension)) => last_err = Some((at, why)),
+                | X509Error::UnsupportedCriticalExtension)) => last_err = TlsSetup::BadRoot { at, why },
             Err(why) => return Err(TlsSetup::BadRoot { at, why }),
         }
     }
     if store.is_empty() {
-        return match last_err {
-            Some((at, why)) => Err(TlsSetup::BadRoot { at, why }),
-            None => Err(TlsSetup::NoRoots),
-        };
+        return Err(last_err);
     }
     with_roots(store)
 }
@@ -224,24 +240,14 @@ pub fn with_roots_policy(roots: RootCertStore, policy: TlsPolicy) -> Result<Tls,
     Ok(Tls(std::sync::Arc::new(TlsInner { roots, client, alpn })))
 }
 
-/// Host OS boundary: gather 32 bytes of CSPRNG entropy (CID seed / ephemeral ticket key).
-pub(crate) fn os_random_32() -> Result<[u8; 32], ()> {
-    let mut bytes = [0u8; 32];
-    blaze_sys::fill_os_random(&mut bytes).map_err(|_| ())?;
+/// Draw entropy for a TLS handshake, QUIC connection ID or ticket key.
+pub(crate) fn os_random<const N: usize>() -> Result<[u8; N], blaze_sys::Errno> {
+    let mut bytes = [0; N];
+    blaze_sys::fill_os_random(&mut bytes)?;
     Ok(bytes)
 }
 
-/// Host OS boundary: gather 64 bytes of CSPRNG entropy for a TLS 1.3 client handshake.
-pub(crate) fn os_handshake_seed() -> Result<[u8; 64], ()> {
-    let mut seed = [0u8; 64];
-    blaze_sys::fill_os_random(&mut seed).map_err(|_| ())?;
-    Ok(seed)
-}
-
-/// Host OS boundary: current UTC Unix timestamp in seconds for X.509 certificate validity checks.
-pub(crate) fn wall_clock_unix_secs() -> Result<u64, ()> {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|_| ())
+/// Current Unix timestamp for X.509 validity checks.
+pub(crate) fn wall_clock_unix_secs() -> Result<u64, std::time::SystemTimeError> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs())
 }

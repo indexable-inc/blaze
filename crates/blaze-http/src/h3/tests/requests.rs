@@ -3,14 +3,11 @@
 //! reorders and delays datagrams, on one virtual clock; and the first-flight and refused-early
 //! data cases on a clean network. No socket, no thread, no sleep.
 //!
-//! The network is the test's own: blaze-core's `sim::Sim` models datagrams too, but no h3
-//! driver runs on its effects yet, so the two endpoints are joined here directly, as the
-//! WebTransport tests above join them. A seed fixes the network, the objects and the workload;
+//! The network joins the two endpoints directly. A seed fixes the network, objects and workload;
 //! TLS draws its own randomness, so a replayed seed repeats the run's shape, not its bytes.
 //! Everything of the test's own is in the test heap's `SharedAlloc`.
 
 use core::{net::SocketAddr, time::Duration};
-// Third-party boundary: quinn-proto counts from an `Instant`.
 use std::time::Instant;
 
 use blaze_core::sim::Rng;
@@ -18,7 +15,7 @@ use blaze_own::{BTreeMap, String, Vec, format_in};
 
 use super::{
     super::{
-        ClientConfig, ConnId, Early, Endpoint, Event, Identity, Length, Range, Request,
+        ClientConfig, ConnId, Early, Endpoint, Error, Event, Identity, Length, Range, Request,
         RequestEnd, RequestId, ServerConfig, Ticket, Transport, endpoint::Plant, frame, qpack, varint,
     },
     CLIENT, SERVER, Shared, Why, alloc, identity, pinned, why,
@@ -184,7 +181,8 @@ struct World {
     cancels: Vec<(Duration, RequestId), Shared>,
     /// Each request the server was handed: its method and whether it came early.
     served: Vec<(String<Shared>, bool), Shared>,
-    refused: Option<super::super::Error<'static>>,
+    refused: Option<Error<'static>>,
+    answer_errors: Vec<(RequestId, Error<'static>), Shared>,
     tickets: Vec<Ticket<'static>, Shared>,
     /// Every datagram the current client sent, and whether a server datagram had reached it
     /// by then.
@@ -236,6 +234,7 @@ impl World {
             cancels: Vec::new_in(alloc()),
             served: Vec::new_in(alloc()),
             refused: None,
+            answer_errors: Vec::new_in(alloc()),
             tickets: Vec::new_in(alloc()),
             client_sent: Vec::new_in(alloc()),
             heard_server: false,
@@ -274,7 +273,11 @@ impl World {
         while let Some(event) = self.server.next_event() {
             if let Event::Request { request, served } = event {
                 self.served.push((served.method.clone(), served.early));
-                self.answer(request, &served.method, &served.path, served.range.as_deref());
+                if let Err(error) = self.answer(request, &served.method, &served.path, served.range.as_deref()) {
+                    // Cancellation can remove the stream before this answer. Keep the
+                    // refusal for diagnostics while the oracle checks the client outcome.
+                    self.answer_errors.push((request, error));
+                }
             } else if let Event::Refused { error, .. } = event {
                 self.refused = Some(error);
             }
@@ -315,27 +318,24 @@ impl World {
         }
     }
 
-    /// The server's answer. A request whose client cancelled has no stream left to answer
-    /// on, so a failed `respond` is not the test's error.
-    fn answer(&mut self, request: RequestId, method: &str, path: &str, range: Option<&str>) {
+    fn answer(
+        &mut self, request: RequestId, method: &str, path: &str, range: Option<&str>,
+    ) -> Result<(), Error<'static>> {
         if self.serving == Serving::Hold {
             self.held = Some(request);
-            return;
+            return Ok(());
         }
         let Some(object) = self.objects.get(path) else {
-            _ = self.server.respond(request, 404, &[], &[]);
-            return;
+            return self.server.respond(request, 404, &[], &[]);
         };
         let etag = format_in!(alloc(), "\"{}\"", object.len());
         if method == "HEAD" {
             let len = format_in!(alloc(), "{}", object.len());
             let headers = [("content-length", len.as_str()), ("etag", etag.as_str())];
-            _ = self.server.respond(request, 200, &headers, &[]);
-            return;
+            return self.server.respond(request, 200, &headers, &[]);
         }
         if method != "GET" {
-            _ = self.server.respond(request, 405, &[], &[]);
-            return;
+            return self.server.respond(request, 405, &[], &[]);
         }
         let range = range.map(|it| Range::parse(it).expect("the client sends one closed range"));
         let (status, bytes) = match range {
@@ -346,15 +346,14 @@ impl World {
             }
             None => (200, object.as_slice()),
         };
-        let mut body = Vec::from_slice_in(bytes, alloc());
         if self.serving == Serving::OneByteMore {
+            let mut body = Vec::from_slice_in(bytes, alloc());
             body.push(0xa5);
-            _ = self.server.respond(request, status, &[("etag", etag.as_str())], &body);
-            return;
+            return self.server.respond(request, status, &[("etag", etag.as_str())], &body);
         }
-        let length = format_in!(alloc(), "{}", body.len());
+        let length = format_in!(alloc(), "{}", bytes.len());
         let headers = [("content-length", length.as_str()), ("etag", etag.as_str())];
-        _ = self.server.respond(request, status, &headers, &body);
+        self.server.respond(request, status, &headers, bytes)
     }
 
     /// Lands what is due, makes the cancels due, then moves the clock to the next thing due
@@ -375,7 +374,9 @@ impl World {
         self.cancels.retain(|it| it.0 > now);
         for request in due {
             // One already ended stays as it ended; its connection may be gone.
-            _ = self.client.cancel(request);
+            if let Err(error) = self.client.cancel(request) {
+                assert!(self.client.peer(request.conn).is_none(), "cancel {request:?}: {error}");
+            }
         }
         self.exchange();
         let next = [
@@ -485,8 +486,8 @@ impl World {
             let expected: &[u8] = match (bytes.filter(|_| !asked.head), asked.range) {
                 (None, Some(_) | None) => &[],
                 (Some(bytes), Some(range)) => {
-                    let at = usize::try_from(range.at).map_err(|_| why(format_args!("invalid range start {range:?}")))?;
-                    let len = usize::try_from(range.len).map_err(|_| why(format_args!("invalid range length {range:?}")))?;
+                    let at = usize::try_from(range.at).map_err(|e| why(format_args!("invalid range start {range:?}: {e}")))?;
+                    let len = usize::try_from(range.len).map_err(|e| why(format_args!("invalid range length {range:?}: {e}")))?;
                     bytes.as_slice().get(at..).and_then(|tail| tail.get(..len))
                         .ok_or_else(|| why(format_args!("range {range:?} exceeds {object}")))?
                 }
@@ -684,7 +685,7 @@ fn requests_over_a_lossy_network_end_once_with_their_bytes() {
     for seed in 0..SEEDS {
         let world = run(seed, true, Serving::Honest, Plant::None);
         if let Err(why) = world.check() {
-            panic!("seed {seed}: {why}");
+            panic!("seed {seed}: {why}, server answer failures: {:?}", world.answer_errors);
         }
         early += world.served.iter().filter(|it| it.1).count();
     }

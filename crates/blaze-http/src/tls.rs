@@ -9,7 +9,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::{Box, SharedAlloc, Vec};
+use blaze_own::{AllocFailure, Box, SharedAlloc, Vec};
 use blaze_tls::{ClientEntropy, RECORD_HEADER_LEN, ServerName, TlsClientConfig, TlsClientConnection};
 
 use crate::roots::RootCertStore;
@@ -42,20 +42,20 @@ pub enum TlsError {
     /// Native `blaze-tls` protocol, record, handshake, or X.509 error.
     Tls(blaze_tls::TlsError),
     /// Operating system CSPRNG failed to supply handshake entropy.
-    RandomFailed,
+    RandomFailed(blaze_sys::Errno),
     /// Wall clock was before the Unix epoch.
-    ClockBeforeEpoch,
-    /// Outgoing wire buffer refused to grow.
-    OutOfMemory,
+    ClockBeforeEpoch(core::time::Duration),
+    /// TLS session or buffer allocation failed.
+    OutOfMemory(AllocFailure),
 }
 
 impl fmt::Display for TlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TlsError::Tls(error) => fmt::Display::fmt(error, f),
-            TlsError::RandomFailed => f.write_str("TLS: OS random generation failed"),
-            TlsError::ClockBeforeEpoch => f.write_str("TLS: system clock before Unix epoch"),
-            TlsError::OutOfMemory => f.write_str("TLS: output buffer allocation refused"),
+            TlsError::RandomFailed(why) => write!(f, "TLS: OS random generation failed: {why}"),
+            TlsError::ClockBeforeEpoch(by) => write!(f, "TLS: system clock before Unix epoch by {by:?}"),
+            TlsError::OutOfMemory(why) => write!(f, "TLS: {why}"),
         }
     }
 }
@@ -66,13 +66,6 @@ impl From<blaze_tls::TlsError> for TlsError {
     fn from(error: blaze_tls::TlsError) -> TlsError {
         TlsError::Tls(error)
     }
-}
-
-/// Why a TLS session could not be started for a host.
-pub(crate) enum TlsStart {
-    /// The host is no name a certificate can be checked against.
-    BadName,
-    Failed(TlsError),
 }
 
 pub(crate) struct TlsSession<'a> {
@@ -125,20 +118,13 @@ pub(crate) enum Session<'a> {
 
 impl<'a> Session<'a> {
     /// Start a native TLS 1.3 session with `host` (DNS name or IP literal without brackets).
-    pub(crate) fn tls(tls: &Tls, host: &str, alloc: SharedAlloc<'a>) -> Result<Session<'a>, TlsStart> {
-        tls.0.alpn.map_err(|why| TlsStart::Failed(TlsError::Tls(blaze_tls::TlsError::Handshake(why))))?;
-        let name = ServerName::try_from_str(host).map_err(|_| TlsStart::BadName)?;
-        let seed = crate::roots::os_handshake_seed()
-            .map_err(|()| TlsStart::Failed(TlsError::RandomFailed))?;
-        let now_unix_secs = crate::roots::wall_clock_unix_secs()
-            .map_err(|()| TlsStart::Failed(TlsError::ClockBeforeEpoch))?;
-        let conn = TlsClientConnection::new(
-            &tls.0.client,
-            name,
-            ClientEntropy::from_seed(seed),
-            now_unix_secs,
-        )
-        .map_err(|e| TlsStart::Failed(TlsError::Tls(e)))?;
+    pub(crate) fn tls(tls: &Tls, host: &str, alloc: SharedAlloc<'a>) -> Result<Session<'a>, TlsError> {
+        tls.0.alpn.map_err(blaze_tls::TlsError::Handshake)?;
+        let name = ServerName::try_from_str(host)?;
+        let seed = crate::roots::os_random::<64>().map_err(TlsError::RandomFailed)?;
+        let now = crate::roots::wall_clock_unix_secs()
+            .map_err(|why| TlsError::ClockBeforeEpoch(why.duration()))?;
+        let conn = TlsClientConnection::new(&tls.0.client, name, ClientEntropy::from_seed(seed), now)?;
         let session = Box::try_new_in(
             TlsSession {
                 conn,
@@ -149,7 +135,7 @@ impl<'a> Session<'a> {
             },
             alloc,
         )
-        .map_err(|_| TlsStart::Failed(TlsError::OutOfMemory))?;
+        .map_err(|refused| TlsError::OutOfMemory(refused.why))?;
         Ok(Session::Tls(session))
     }
 
@@ -188,7 +174,7 @@ impl<'a> Session<'a> {
         match self {
             Session::Plain => out.try_extend_from_slice(plain),
             Session::Tls(s) => s.pending_send.try_extend_from_slice(plain),
-        }.map_err(|_| TlsError::OutOfMemory)
+        }.map_err(TlsError::OutOfMemory)
     }
 
     /// Drain queued TLS wire records (handshake flight and/or sealed application plaintext) into `out`.
@@ -207,7 +193,7 @@ impl<'a> Session<'a> {
                 if out.len().saturating_add(pending.len()) > crate::WINDOW {
                     break;
                 }
-                out.try_extend_from_slice(pending).map_err(|_| TlsError::OutOfMemory)?;
+                out.try_extend_from_slice(pending).map_err(TlsError::OutOfMemory)?;
                 let n = pending.len();
                 conn.consume_write_bytes(n);
             }
@@ -238,7 +224,7 @@ impl<'a> Session<'a> {
                 if plain.len().saturating_add(bytes.len()) > MOST_PLAIN {
                     return Err(full.into());
                 }
-                plain.try_extend_from_slice(bytes).map_err(|_| TlsError::OutOfMemory)?;
+                plain.try_extend_from_slice(bytes).map_err(TlsError::OutOfMemory)?;
                 return Ok(false);
             }
             Session::Tls(s) => s,
@@ -268,7 +254,7 @@ impl<'a> Session<'a> {
                     if end > MOST_PLAIN || ready > conn.plaintext_bytes_available() {
                         return Err(full.into());
                     }
-                    plain.try_reserve(ready).map_err(|_| TlsError::OutOfMemory)?;
+                    plain.try_reserve(ready).map_err(TlsError::OutOfMemory)?;
                     plain.resize(end, 0);
                     let got = conn.read_plaintext(plain.get_mut(at..end).ok_or(full)?);
                     if got != ready {

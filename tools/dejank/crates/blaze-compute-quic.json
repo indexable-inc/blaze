@@ -1,9 +1,9 @@
 {
   "crate": "blaze-compute-quic",
   "status": "clean",
-  "lane": "H332",
+  "lane": "H339",
   "wave": 4,
-  "last_pr": 4165,
+  "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
@@ -48,6 +48,19 @@
       "summary": "Found 0 production numeric, char or raw-pointer as casts. No source changes required.",
       "mechanism": "Checked bare, qualified and parenthesized cast targets and raw pointers against blaze::blaze_edition_as_cast = Deny.",
       "files": []
+    },
+    {
+      "lane": "H339",
+      "severity": "P1",
+      "summary": "Remove the ClusterScheduler alias, unused accessors and manual vector operations.",
+      "mechanism": "Use dedup, retain_mut and pop, advance the unread slice directly, retain integer conversion errors and propagate scheduler and signing failures in simulations.",
+      "files": [
+        "crates/blaze-compute-quic/src/lib.rs",
+        "crates/blaze-compute-quic/src/protocol.rs",
+        "crates/blaze-compute-quic/src/scheduler.rs",
+        "crates/blaze-compute-quic/src/sim_tests.rs",
+        "crates/blaze-compute-quic/src/unmanaged.rs"
+      ]
     }
   ],
   "open": [],
@@ -63,6 +76,7 @@
     "H229 drops queued sends that no longer match a live slice and healthy peer.",
     "H276 static audit. Reviewed BLAKE3 digests, content IDs, allocator ownership, scheduler actions and simulation calls. The verifier and signed response retain their equality implementations. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static sign-off. All six production rules pass review. All five capacity requests are bounded to 4,096 entries. Unsafe code is forbidden and no listed Stage-0 traps appear in production or test sources. No source changes, compilation or tests.",
-    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
+    "H339 static audit. The remote driver still uses the frame helpers. Linear pushes retain their allocation-refusal cleanup. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran."
   ]
 }

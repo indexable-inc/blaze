@@ -299,13 +299,11 @@ impl<'a> Endpoint<'a> {
         let mut conn = match conn_res {
             Ok(c) => c,
             Err(err) => {
-                let mut reason = [0u8; crate::types::MAX_CLOSE_REASON_LEN];
-                let len = crate::conn::write_error_summary(&err, &mut reason);
                 let tx = self.refuse(&incoming, response_out);
                 return Err(ConnectionRefused {
                     cause: ConnectionError::TransportError(TransportError {
                         code: TransportErrorCode::INTERNAL_ERROR,
-                        reason: CloseReason::from_bytes(reason.get(..len).unwrap_or(&reason)),
+                        reason: CloseReason::from_display(&err),
                     }),
                     response: (tx.size != 0).then_some(tx),
                 });
