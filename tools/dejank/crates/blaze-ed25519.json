@@ -61,6 +61,7 @@
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and typed-chunk signature/block parsing across all 8 files while preserving #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
     "H223 static audit verified strict RFC 8032 decoding/verification, constant-time field comparison, Sha512 Drop erasure, #![forbid(unsafe_code)], and zero Stage-0 traps.",
-    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int, blaze-own and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run."
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int, blaze-own and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
+    "H277 static Stage-0 sweep of all src files including test code found no unsupported methods. The single unsigned_abs call in point.rs is supported for signed integers by tools/mblaze/src/resolve.c. Unconditional forbid(unsafe_code), full-width field byte comparison, signature checks and Sha512 Drop scrubbing are unchanged."
   ]
 }

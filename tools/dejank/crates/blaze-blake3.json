@@ -29,7 +29,7 @@
       "lane": "H223",
       "severity": "P1",
       "summary": "Add checked SIMD lane counters, CT key comparisons, and safe keyed-mode scratch scrubbing while preserving conditional #![forbid(unsafe_code)]",
-      "mechanism": "Added checked lane counter arithmetic in many.rs/tree.rs, black_box CT digest equality in lib.rs, and safe KeyWords/Output/keyed-mode scratch scrubbing (fill + black_box + compiler_fence) with zero new unsafe blocks and conditional #![forbid(unsafe_code)] intact.",
+      "mechanism": "Added checked lane counter arithmetic in many.rs/tree.rs, black_box key comparison for Mode in many.rs, and safe KeyWords/Output/keyed-mode scratch scrubbing (fill + black_box + compiler_fence) with zero new unsafe blocks and conditional #![forbid(unsafe_code)] intact.",
       "files": [
         "crates/blaze-blake3/src/lib.rs",
         "crates/blaze-blake3/src/many.rs",
@@ -61,6 +61,7 @@
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, cfg-matched #[expect(unsafe_code)] on all unsafe sites, and intact #3912 fail-closed crypto bounds across all 8 files (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187).",
     "H223 static audit verified checked SIMD counter bounds, safe keyed-mode erasure, conditional #![forbid(unsafe_code)], and zero Stage-0 traps.",
-    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run."
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. The as_array call in lanes.rs is on Simd. deny(unsafe_code), conditional forbid(unsafe_code), Mode key comparison and keyed state and output scrubbing are unchanged."
   ]
 }

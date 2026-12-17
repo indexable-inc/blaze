@@ -56,6 +56,7 @@
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero production finite-enum wildcards, and intact #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
     "H223 static audit verified pre-mutation length overflow guard, safe HMAC/compression erasure, #![forbid(unsafe_code)], and zero Stage-0 traps.",
-    "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-hex). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run."
+    "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-hex). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. Unconditional forbid(unsafe_code), compression schedule clearing and HmacSha1 state and pad scrubbing are unchanged."
   ]
 }

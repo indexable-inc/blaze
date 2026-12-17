@@ -56,11 +56,12 @@
   },
   "conclusions": [
     "Ed25519 signing buffers are fenced-zeroized, 32-byte digest/key/root comparisons are constant-time across all policy modules, CycloneDX output escapes PURLs/JSON per RFC 3986/8259, and caller-graph validation is O(N) (#3912).",
-    "Cross-crate crypto seam verified (#3936): signing.rs consumes blaze-ed25519::sha512 and re-exports blaze-ed25519 verification over 32-byte seeds and 64-byte signatures; sbom/cap_lock/tlog hash canonical payloads with blaze-blake3.",
+    "Cross-crate crypto seam verified (#3936): signing.rs consumes blaze-ed25519::sha512 and re-exports blaze-ed25519 verification over 32-byte public keys and 64-byte signatures; sbom/cap_lock/tlog hash canonical payloads with blaze-blake3.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and panic-free untrusted-input handling across all 9 source files (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 panic-free sweep (#3912, #3936, H187).",
     "H223 static audit verified zero Stage-0 traps, fail-closed Merkle/hop-chain decoding, constant-time equality barriers, and RAII secret scrubbing under #![forbid(unsafe_code)].",
-    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-blake3, blaze-ed25519 and blaze-std (bstd)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Retained supported is_some_and and the constant-time digest comparison. No compilation or tests run."
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-blake3, blaze-ed25519 and blaze-std (bstd)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Retained supported is_some_and and the constant-time digest comparison. No compilation or tests run.",
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. Retained the supported is_some_and guard around ct_eq_32. Unconditional forbid(unsafe_code), constant-time comparisons and SecretScalar and Ed25519SigningKey cleanup are unchanged."
   ]
 }

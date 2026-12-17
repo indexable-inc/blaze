@@ -9,7 +9,7 @@
       "lane": "H46",
       "severity": "P1",
       "summary": "Replace biased modulo range reduction in blaze-rng::below with unbiased SplitMix64 rejection sampling",
-      "mechanism": "Implemented Lemire/threshold rejection sampling (threshold = n.wrapping_neg() % n) discarding the incomplete prefix of the 64-bit draw space while preserving the zero-bound contract (one draw, returns 0) and deterministic draw-consumption tests.",
+      "mechanism": "Implemented modulo reduction with threshold rejection sampling (threshold = n.wrapping_neg() % n) discarding the incomplete prefix of the 64-bit draw space while preserving the zero-bound contract (one draw, returns 0) and deterministic draw-consumption tests.",
       "files": [
         "crates/blaze-rng/src/lib.rs"
       ]
@@ -41,11 +41,12 @@
   },
   "conclusions": [
     "below(n) uses unbiased rejection sampling over u64 with deterministic draw-consumption tests (#3912).",
-    "Cross-crate security seam verified (#3936): neither blaze-tls nor blaze-pqc declares a dependency on blaze-rng, guaranteeing zero accidental non-CSPRNG leakage into key or nonce generation.",
+    "Cross-crate security seam verified (#3936): neither blaze-tls nor blaze-pqc declares a dependency on blaze-rng in its manifest.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and bounded chunk/index handling across lib.rs (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
     "H223 static audit re-verified deterministic non-CSPRNG isolation, #![forbid(unsafe_code)], and zero Stage-0 traps.",
-    "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-alloc-count and blaze-sim). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. No recent slice or Option helpers required. No compilation or tests run."
+    "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-alloc-count and blaze-sim). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. No recent slice or Option helpers required. No compilation or tests run.",
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. Unconditional forbid(unsafe_code) and deterministic SplitMix64 rejection sampling are unchanged. This generator is for non-cryptographic use."
   ]
 }
