@@ -233,7 +233,7 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
     let clean = blaze(&clean_ws, &home, &["check"], "check");
     assert_eq!(clean.status, Some(clean_status), "clean: the status is {clean_status} with BORROWS_ARE_ERRORS {errors}:\n{}", clean.all());
     assert_eq!(clean.closing(), "0 errors: blaze check", "clean: the closing line:\n{}", clean.all());
-    assert!(!clean.out.lines().next().is_some_and(|line| line.starts_with(OLD_FIRST)), "clean: `check` printed the old checker's first line:\n{}", clean.all());
+    assert!(!clean.out.lines().next().map_or(false, |line| line.starts_with(OLD_FIRST)), "clean: `check` printed the old checker's first line:\n{}", clean.all());
     assert!(clean.not_checked().iter().all(|line| !line.contains("types")), "clean: a NOT checked line names types:\n{}", clean.all());
     let borrows_named = clean.not_checked().iter().any(|line| line.contains("borrows"));
     assert_eq!(borrows_named, !errors, "clean: \"NOT checked: borrows\" is printed exactly while borrows are notes:\n{}", clean.all());
@@ -248,7 +248,7 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
     let at = format!("app/src/lib.rs:{BODY_LINE}:");
     let finding = typed.out.lines().find(|line| line.contains("error[") && line.contains(&at)).unwrap_or_else(|| panic!("type error: no `error[` line at {at}<col>:\n{}", typed.all()));
     let col = finding.split(&at).nth(1).map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>()).unwrap_or_default();
-    assert!(col.parse::<u32>().is_ok_and(|col| col > 0), "type error: the finding's column after {at}: {finding}");
+    assert!(col.parse::<u32>().map_or(false, |col| col > 0), "type error: the finding's column after {at}: {finding}");
 
     // 3. One body whose borrows are not checked: borrows named, types not; with and without --each.
     let borrows_ws = base.join("borrows");
@@ -269,7 +269,7 @@ fn check_is_the_engine_and_names_exactly_the_stage_not_checked() {
 
     // 4. The old checker's word is no command now: refused by the usage line, nothing checked.
     let old = blaze(&clean_ws, &home, &["check-old"], "old");
-    assert!(old.status.is_some_and(|status| status != 0), "check-old: refused with a nonzero status:\n{}", old.all());
+    assert!(old.status.map_or(false, |status| status != 0), "check-old: refused with a nonzero status:\n{}", old.all());
     assert!(old.out.is_empty() && !old.out.contains(OLD_FIRST), "check-old: nothing on standard output:\n{}", old.all());
     assert!(old.err.contains(NO_COMMAND), "check-old: the usage line names the commands:\n{}", old.all());
     assert!(old.err.contains("blaze-check-old") && old.err.contains("PATH"), "{}", old.all());

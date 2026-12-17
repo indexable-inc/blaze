@@ -17,15 +17,22 @@ use std::time::{Duration, Instant};
 
 use support::fresh_home;
 
-/// The names and lengths in the owner's one store, `~/.blaze/store`, read only: a test compares
-/// them before and after to show it wrote nothing there. Another blaze the owner runs at the
-/// same moment would change them too: the assertion names what changed.
+/// Compare names and lengths in the owner's configured store before and after running Blaze.
+/// Another concurrent Blaze invocation can also change this listing.
 fn real_shared_listing() -> Vec<(String, u64)> {
-    let Some(home) = std::env::var_os("HOME") else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(Path::new(&home).join(blaze_paths::home::STORE)) else { return Vec::new() };
+    let Some(root) = support::owner_blaze_home() else { return Vec::new() };
+    let store = root.join(blaze_paths::home::names::STORE);
+    let entries = match std::fs::read_dir(&store) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("listing {}: {error}", store.display()),
+    };
     let mut listed: Vec<(String, u64)> = entries
-        .filter_map(Result::ok)
-        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.metadata().map(|meta| meta.len()).unwrap_or(0)))
+        .map(|entry| {
+            let entry = entry.unwrap_or_else(|error| panic!("reading an entry in {}: {error}", store.display()));
+            let meta = entry.metadata().unwrap_or_else(|error| panic!("reading metadata for {}: {error}", entry.path().display()));
+            (entry.file_name().to_string_lossy().into_owned(), meta.len())
+        })
         .collect();
     listed.sort();
     listed
@@ -115,13 +122,13 @@ fn export_is_no_command_and_names_build() {
         .expect("blaze starts");
     cleanup(&base);
     let said = utf8(&output.stderr);
-    assert!(said.contains("blaze has no `export` command"), "{said}");
+    assert!(said.contains("error: no `export` command"), "{said}");
     assert!(said.contains("`blaze build`"), "{said}");
     assert_ne!(output.status.code(), Some(0), "{said}");
 }
 
 /// Run with `HOME` at an empty temporary folder (its toolchain shelf hard-linked in): the run
-/// passes, its one store lands in that folder, and the owner's `~/.blaze/store` lists
+/// passes, its one store lands in that folder, and the owner's configured store lists
 /// the same names and lengths before and after (read only). Expected: passes; with `HOME`
 /// left to the owner's, the last assertion fails ("the temporary home's shared store").
 #[test]
@@ -157,7 +164,7 @@ fn a_clean_run_prints_only_its_program() {
         assert_eq!(utf8(&quiet_out.stdout), utf8(stdout), "{rung} -q: standard output");
         assert_eq!(utf8(&quiet_out.stderr), "", "{rung} -q: a quiet run says nothing on stderr");
     }
-    assert_eq!(real_shared_listing(), before, "the owner's ~/{} changed while the test ran (another blaze of the owner's, or this test writing there)", blaze_paths::home::STORE);
+    assert_eq!(real_shared_listing(), before, "the owner's configured store changed while the test ran (another Blaze invocation or this test writing there)");
     assert!(home.join(blaze_paths::home::STORE).is_dir(), "the temporary home's shared store: the run kept its records there");
     cleanup(&base);
 }
@@ -708,7 +715,7 @@ pub extern "C" fn main(argc: i32, _: *const *const u8) -> i32 {
     let launcher = &file[..payload_start];
     assert!(launcher.windows(32).enumerate().any(|(at, header)| {
         header == STUB_SLOT_UNPATCHED_HEADER
-            && launcher.get(at + 32..at + STUB_SLOT_SIZE).is_some_and(|rest| rest.iter().all(|&b| b == 0))
+            && launcher.get(at + 32..at + STUB_SLOT_SIZE).map_or(false, |rest| rest.iter().all(|&b| b == 0))
     }), "launcher must retain its unpatched stub slot");
     assert!(!launcher.windows(32).any(|header| {
         &header[..16] == STUB_SLOT_MAGIC && &header[16..] == STUB_SLOT_PATCHED
@@ -792,13 +799,13 @@ fn build_default_jit_compile_all_walks_without_aot_link_and_runs_launcher() {
         "unexpected conflict refusal: {conflict_err}"
     );
 
-    // `blaze check --compile-all` is refused cleanly and points to `blaze build`.
+    // `blaze check --compile-all` is rejected by the option parser before `check` runs.
     let mut chk = blaze_cmd(&dir, &home);
     chk.args(["check", "--compile-all"]);
     let checked = run_with_deadline(chk, "blaze check --compile-all", secs(60));
     let chk_err = utf8(&checked.stderr);
     assert_ne!(checked.status.code(), Some(0), "blaze check --compile-all must fail: {chk_err}");
-    assert!(chk_err.contains("--compile-all") && chk_err.contains("`blaze build`"), "unexpected refusal: {chk_err}");
+    assert!(chk_err.contains("unknown option `--compile-all`"), "unexpected refusal: {chk_err}");
 
     cleanup(&base);
 }

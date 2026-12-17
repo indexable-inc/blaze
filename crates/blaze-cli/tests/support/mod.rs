@@ -21,6 +21,18 @@ pub(super) fn fresh_dir(parent: &Path, test: &str) -> PathBuf {
     }
 }
 
+/// The invoking user's Blaze root before the child gets its isolated environment.
+pub(super) fn owner_blaze_home() -> Option<PathBuf> {
+    std::env::var_os(blaze_paths::env_vars::BLAZE_HOME)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(blaze_paths::env_vars::HOME)
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(blaze_paths::home::ROOT))
+        })
+}
+
 /// A fresh folder for one test, holding `home/` (the `HOME` the
 /// process is given) and whatever the test copies beside it. Nothing a test starts reads or
 /// writes the real `~/.blaze` (2026-11-16: this test wrote a 24 MB pack into the owner's
@@ -28,15 +40,7 @@ pub(super) fn fresh_dir(parent: &Path, test: &str) -> PathBuf {
 /// read-only toolchain shelf, when available, is linked into `<home>/.blaze/toolchain`.
 pub(super) fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
     let real = if with_shelf {
-        std::env::var_os(blaze_paths::env_vars::BLAZE_HOME)
-            .filter(|value| !value.is_empty())
-            .map(|root| PathBuf::from(root).join(blaze_paths::home::names::TOOLCHAIN))
-            .or_else(|| {
-                std::env::var_os(blaze_paths::env_vars::HOME)
-                    .filter(|value| !value.is_empty())
-                    .map(|home| PathBuf::from(home).join(blaze_paths::home::TOOLCHAIN))
-            })
-            .filter(|shelf| shelf.is_dir())
+        owner_blaze_home().map(|root| root.join(blaze_paths::home::names::TOOLCHAIN)).filter(|shelf| shelf.is_dir())
     } else {
         None
     };
