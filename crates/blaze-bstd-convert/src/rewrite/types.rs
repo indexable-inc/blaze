@@ -209,6 +209,13 @@ fn fresh_alloc_lifetime<'a>(scopes: impl Iterator<Item = &'a syntax::SyntaxNode>
 /// `Option`, tuples, etc.) into explicit-allocator `bstd` types parameterized by `bstd::mem::Alloc<lt>`.
 /// Returns `None` if no heap container was rewritten.
 pub fn rewrite_return_type_with_alloc(ty_text: &str, lt: &str) -> Option<String> {
+    if !crate::source_fits(lt) {
+        return None;
+    }
+    let lifetime = syntax::LexedStr::new(syntax::Edition::CURRENT, lt);
+    if lifetime.len() != 1 || lifetime.kind(0) != SyntaxKind::LIFETIME_IDENT || lifetime.error(0).is_some() {
+        return None;
+    }
     rewrite_owned_type(ty_text, lt, &BTreeSet::new())
 }
 

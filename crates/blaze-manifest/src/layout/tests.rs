@@ -1517,3 +1517,61 @@ old.workspace = true
         assert_eq!(dep.default_features, defaults);
     }
 }
+
+#[test]
+fn layout_rejects_nonportable_roots_and_invalid_listing_components() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for path in ["/pkg", "C:/pkg", "./d:pkg", "x/../C:/pkg", "pkg\\src", "pkg\0name", "../pkg"] {
+        assert!(Layout::new(path, alloc).is_err(), "{path:?}");
+    }
+    for name in ["", ".", "..", "a/b", "a\\b", "bad\0.rs", "D:bad.rs"] {
+        let mut layout = Layout::new("", alloc).unwrap();
+        layout.listing("src/bin", Some(&[Entry { name, is_dir: false }]));
+        assert!(matches!(layout.pass(), Err(LayoutError::Expected { key: "directory listing", .. })));
+    }
+    for spec in [
+        "[lib]\npath = '../pkg'",
+        "[lib]\npath = 'D:/lib.rs'",
+        "build = 'src\\build.rs'",
+        "readme = '../../README.md'",
+        "[[bin]]\nname = 'x'\npath = 'src/..'",
+    ] {
+        let manifest = format!("[package]\nname = 'pkg'\n{spec}\n");
+        let tree = Tree { files: &[("pkg/Cargo.toml", manifest.as_str()), ("pkg/src/lib.rs", "")] };
+        assert!(tree.read("pkg").is_err(), "{spec}");
+    }
+}
+
+#[test]
+fn duplicate_written_bins_are_rejected_even_without_discovery() {
+    let manifest = "[package]\nname = 'p'\nautobins = false\n[[bin]]\nname = 'run'\npath = 'a.rs'\n[[bin]]\nname = 'run'\npath = 'b.rs'\n";
+    let tree = Tree { files: &[("Cargo.toml", manifest)] };
+    assert!(matches!(tree.read(""), Err(LayoutError::Expected { key: "bin.name", .. })));
+}
+
+#[test]
+fn overlapping_members_and_cyclic_paths_preserve_first_discovery() {
+    let root = "[workspace]\nmembers = ['crates/*', 'crates/*', 'crates/./a']\nexclude = ['crates/skip*']\n[workspace.dependencies]\nb = { path = 'crates/b', features = ['x', 'y'] }\n";
+    let a = "[package]\nname = 'a'\nreadme = '../../docs/./README.md'\n[dependencies]\nb = { workspace = true, features = ['y', 'z', 'z'] }\n";
+    let b = "[package]\nname = 'b'\n[dependencies]\na = { path = '../a' }\n";
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", root),
+            ("crates/a/Cargo.toml", a),
+            ("crates/b/Cargo.toml", b),
+            ("crates/skip-me/Cargo.toml", "[package]\nname = 'skip-me'\n"),
+        ],
+    };
+    let (units, _) = tree.read("").unwrap();
+    assert!(units.members.iter().map(|m| m.name.as_str()).eq(["a", "b"]));
+    assert_eq!(units.members[0].meta.vars().readme, "../../docs/README.md");
+    assert!(units.members[0].dependencies[0].features.iter().map(|s| s.as_str()).eq(["x", "y", "z"]));
+}
+
+#[test]
+fn a_patch_also_required_by_path_cannot_hide_missing_descendants() {
+    let app = "[package]\nname = 'app'\n[dependencies]\np = { path = 'p' }\n[patch.crates-io]\np = { path = 'p' }\n";
+    let patch = "[package]\nname = 'p'\n[dependencies]\nmissing = { path = '../missing' }\n";
+    let tree = Tree { files: &[("Cargo.toml", app), ("p/Cargo.toml", patch)] };
+    assert!(matches!(tree.read_opts("", false, true), Err(LayoutError::NoManifest { path }) if path.as_str() == "missing/Cargo.toml"));
+}

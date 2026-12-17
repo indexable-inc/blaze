@@ -127,7 +127,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
     files: &mut [WorkspaceFile],
     alloc_strategy: AllocStrategy,
     on_crate_edit: &mut impl FnMut(usize, usize),
-) -> usize {
+) -> Option<usize> {
     let known_crates: BTreeSet<String> = files.iter().map(|wf| wf.crate_ident.clone()).collect();
 
     // 1. Collect all threadable functions & per-file cross-crate imports across the workspace.
@@ -172,21 +172,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                     .visibility()
                     .is_some_and(|v| v.syntax().text().to_string().trim() == "pub");
 
-            let mut already_has = BTreeSet::new();
-            if let Some(plist) = func.param_list() {
-                for p in plist.params() {
-                    if let Some(pat) = p.pat() {
-                        let pname = pat.syntax().text().to_string();
-                        let pname = pname.trim().trim_start_matches("mut ").trim();
-                        for cap in [CapParam::Alloc, CapParam::Cx, CapParam::Clock, CapParam::Env, CapParam::Rng] {
-                            if pname == cap.param_name() {
-                                already_has.insert(cap);
-                            }
-                        }
-                    }
-                }
-            }
-
+            let already_has = parameter_caps(&func);
             let mut needed = BTreeSet::new();
             let mut free_callees = BTreeSet::new();
             let mut cross_crate_callees = BTreeSet::new();
@@ -260,19 +246,19 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 name.as_str()
             };
             if let Some(&Some(target)) = free_fn_idx.get(&(f.summary_idx, leaf)) {
-                let Some(edges) = callers.get_mut(target) else { return 0 };
+                let edges = callers.get_mut(target)?;
                 edges.push(idx);
             }
         }
         for (krate, name) in &f.cross_crate_callees {
             if let Some(&Some(target)) = ws_pub_fn_idx.get(&(krate.as_str(), name.as_str())) {
-                let Some(edges) = callers.get_mut(target) else { return 0 };
+                let edges = callers.get_mut(target)?;
                 edges.push(idx);
             }
         }
         for name in &f.method_callees {
             if let Some(&Some(target)) = method_idx.get(&(f.summary_idx, name.as_str())) {
-                let Some(edges) = callers.get_mut(target) else { return 0 };
+                let edges = callers.get_mut(target)?;
                 edges.push(idx);
             }
         }
@@ -280,7 +266,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
     while let Some((idx, cap)) = work.pop() {
         let (Some(f), Some(needed), Some(edges)) =
             (fns.get(idx), needed_per_fn.get_mut(idx), callers.get(idx))
-        else { return 0 };
+        else { return None };
         if !f.already_has.contains(&cap) && needed.insert(cap) {
             work.extend(edges.iter().map(|&caller| (caller, cap)));
         }
@@ -311,7 +297,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
     }
 
     if added_by_fn.is_empty() {
-        return 0;
+        return Some(0);
     }
 
     // 3. Emit signature edits + intra-crate & cross-crate call-site argument forwarding.
@@ -331,8 +317,8 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 let Some(func) = ast::Fn::cast(node) else { continue };
                 let fn_start: usize = func.syntax().text_range().start().into();
                 let Some(added) = added_by_fn.get(&(file_idx, fn_start)) else { continue };
-                let Some(plist) = func.param_list() else { continue };
-                let Some(rparen) = plist.r_paren_token() else { continue };
+                let plist = func.param_list()?;
+                let rparen = plist.r_paren_token()?;
 
                 let mut alloc_lt: Option<String> = None;
                 if added.contains(&CapParam::Alloc) {
@@ -423,54 +409,27 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 };
 
                 let Some(callee_added) = callee_added else { continue };
-                let Some(arg_list) = call.arg_list() else { continue };
-                let Some(rparen) = arg_list.r_paren_token() else { continue };
-                if let Some(args_str) =
-                    format_forwarded_args(call.syntax(), callee_added, file_idx, &added_by_fn)
-                {
-                    let ins_pos: usize = rparen.text_range().start().into();
-                    let has_args = arg_list.args().next().is_some();
-                    let has_trailing_comma = follows_comma(&rparen);
-                    let text = if !has_args {
-                        args_str
-                    } else if has_trailing_comma {
-                        format!(" {args_str}, ")
-                    } else {
-                        format!(", {args_str}")
-                    };
-                    edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
-                    if is_cross_crate {
-                        cross_crate_rewrites = cross_crate_rewrites.saturating_add(1);
-                    }
+                let arg_list = call.arg_list()?;
+                let args_str = format_forwarded_args(call.syntax(), callee_added, file_idx, &added_by_fn)?;
+                edits.push(argument_edit(&arg_list, args_str)?);
+                if is_cross_crate {
+                    cross_crate_rewrites = cross_crate_rewrites.saturating_add(1);
                 }
             } else if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
                 let Some(mc) = ast::MethodCallExpr::cast(node) else { continue };
                 let Some(mname_ref) = mc.name_ref() else { continue };
                 let mname = mname_ref.text().to_string();
                 let Some(callee_added) = added_by_method_name.get(&(*summary_idx, mname.as_str())) else { continue };
-                let Some(arg_list) = mc.arg_list() else { continue };
-                let Some(rparen) = arg_list.r_paren_token() else { continue };
-                if let Some(args_str) =
-                    format_forwarded_args(mc.syntax(), callee_added, file_idx, &added_by_fn)
-                {
-                    let ins_pos: usize = rparen.text_range().start().into();
-                    let has_args = arg_list.args().next().is_some();
-                    let has_trailing_comma = follows_comma(&rparen);
-                    let text = if !has_args {
-                        args_str
-                    } else if has_trailing_comma {
-                        format!(" {args_str}, ")
-                    } else {
-                        format!(", {args_str}")
-                    };
-                    edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
-                }
+                let arg_list = mc.arg_list()?;
+                let args_str = format_forwarded_args(mc.syntax(), callee_added, file_idx, &added_by_fn)?;
+                edits.push(argument_edit(&arg_list, args_str)?);
             }
         }
 
         if !edits.is_empty() {
             let count = edits.len();
-            let Some(rewritten) = try_apply_span_edits(src, edits) else { return 0 };
+            let rewritten = try_apply_span_edits(src, edits)?;
+            super::parsed_source(&rewritten)?;
             staged.push((src, *summary_idx, count, rewritten));
         }
     }
@@ -479,7 +438,28 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         *slot = rewritten;
         on_crate_edit(summary_idx, count);
     }
-    cross_crate_rewrites
+    Some(cross_crate_rewrites)
+}
+
+// Binding syntax can contain comments, raw identifiers and destructuring.
+// Use exactly the same names when deciding what to add and what to forward.
+fn parameter_caps(func: &ast::Fn) -> BTreeSet<CapParam> {
+    let mut caps = BTreeSet::new();
+    let Some(params) = func.param_list() else { return caps };
+    for pat in params.params().filter_map(|param| param.pat()) {
+        for binding in pat.syntax().descendants().filter_map(ast::IdentPat::cast) {
+            if let Some(name) = binding.name() {
+                let ident = name.text();
+                let ident = ident.strip_prefix("r#").unwrap_or(ident);
+                for cap in [CapParam::Alloc, CapParam::Cx, CapParam::Clock, CapParam::Env, CapParam::Rng] {
+                    if ident == cap.param_name() {
+                        caps.insert(cap);
+                    }
+                }
+            }
+        }
+    }
+    caps
 }
 
 fn called_path(call: &ast::CallExpr) -> Option<String> {
@@ -490,6 +470,19 @@ fn called_path(call: &ast::CallExpr) -> Option<String> {
         names.push(segment.name_ref()?.text().to_string());
     }
     Some(names.join("::"))
+}
+
+fn argument_edit(list: &ast::ArgList, args: String) -> Option<SpanEdit> {
+    let close = list.r_paren_token()?;
+    let pos: usize = close.text_range().start().into();
+    let replacement = if list.args().next().is_none() {
+        args
+    } else if follows_comma(&close) {
+        format!(" {args}, ")
+    } else {
+        format!(", {args}")
+    };
+    Some(SpanEdit { start: pos, end: pos, replacement })
 }
 
 fn format_forwarded_args(
@@ -503,19 +496,10 @@ fn format_forwarded_args(
     let caller_is_threadable = is_threadable_fn(&enclosing);
     let caller_has_added = added_by_fn.get(&(file_idx, fn_start));
 
-    let mut existing_params: BTreeSet<String> = BTreeSet::new();
-    if let Some(plist) = enclosing.param_list() {
-        for p in plist.params() {
-            if let Some(pat) = p.pat() {
-                let pname = pat.syntax().text().to_string();
-                existing_params.insert(pname.trim().trim_start_matches("mut ").trim().to_owned());
-            }
-        }
-    }
-
+    let existing_params = parameter_caps(&enclosing);
     let mut args = Vec::with_capacity(callee_added.len());
     for &cap in callee_added {
-        let in_scope = existing_params.contains(cap.param_name())
+        let in_scope = existing_params.contains(&cap)
             || (caller_is_threadable && caller_has_added.is_some_and(|s| s.contains(&cap)));
         if in_scope {
             args.push(cap.param_name());

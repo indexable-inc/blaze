@@ -405,6 +405,9 @@ fn explicit_alloc_stmt(code: &str) -> Option<String> {
     }
     let text = format!("{prefix}{code}\n}}");
     let parse = SourceFile::parse(&text, Edition::CURRENT);
+    if !parse.errors_with_bodies().is_empty() {
+        return None;
+    }
     let mut edits = Vec::new();
     for node in parse.syntax_node().descendants() {
         let range = node.text_range();
@@ -425,7 +428,7 @@ fn explicit_alloc_stmt(code: &str) -> Option<String> {
         code.get(offset..edit_end)?;
         edits.push(crate::rewrite::SpanEdit { start: offset, end: edit_end, replacement: replacement.to_owned() });
     }
-    Some(crate::rewrite::apply_span_edits(code, edits))
+    crate::rewrite::try_apply_span_edits(code, edits)
 }
 
 /// Emit the synchronous body of basic block `bb_id` up to its next suspension or return.

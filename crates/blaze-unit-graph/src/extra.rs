@@ -7,7 +7,7 @@
 use blaze_manifest::layout::ExtraKind;
 use blaze_own::{Alloc, String};
 
-use crate::{Scratch, Text, UnitKind, scratch_capacity};
+use crate::{Scratch, Text, UnitKind};
 
 /// An integration test, example or bench of a package, as the rules read it.
 #[derive(Clone, Debug)]
@@ -25,21 +25,13 @@ pub struct Extra<'a> {
 impl<'a> Extra<'a> {
     /// The layout's target; `root` is its root relative to the package's directory.
     pub fn of(target: &blaze_manifest::layout::ExtraTarget<'_>, root: Text<'a>) -> Extra<'a> using alloc: Alloc<'a> {
-        let mut required_features = scratch_capacity(target.required_features.len(), alloc);
-        for feature in target.required_features.iter() {
-            required_features.push(String::from_str_in(feature, alloc));
-        }
-        // Sorted at the boundary: the unit's record holds them, and the written order is not
-        // what they mean.
-        required_features.as_mut_slice().sort_unstable_by(|a: &Text<'a>, b: &Text<'a>| a.as_str().cmp(b.as_str()));
-        required_features.dedup();
         Extra {
             kind: target.kind,
             name: String::from_str_in(&target.name, alloc),
             root,
             harness: target.harness,
             test: target.test,
-            required_features,
+            required_features: crate::input::feature_names(target.required_features.as_slice(), alloc),
         }
     }
 

@@ -5,7 +5,7 @@
 use blaze_manifest::layout::{DepKind, ExtraKind};
 use blaze_manifest::lock::{GitReference, Lock, LockId, LockSource, git_url, is_git_oid};
 use blaze_own::cap::{BTreeMap, CompactVec, Vec as CapVec};
-use blaze_own::{Alloc, DropWith, LinearGuard, String, swap_linear};
+use blaze_own::{Alloc, BTreeSet, DropWith, LinearGuard, String, swap_linear};
 
 use crate::input::{Ask, Bin, CfgAtom, DepSource, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, OutsidePatch, Package, Resolver, TargetDesc};
 use crate::extra::{Extra, has_test_cfg};
@@ -39,7 +39,7 @@ impl Side {
 }
 
 /// A feature value, borrowed from the facts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum V<'s> {
     Feature(&'s str),
     Dep(&'s str),
@@ -105,6 +105,9 @@ struct State<'s, 'a> {
     visited: Scratch<'a, bool>,
     /// Per node: its optional dependency entries turned on, a bit per entry.
     active: Rows<'a, u64>,
+    /// Expand each alias request once per node, even when many features share it.
+    /// Weak and strong requests must remain distinct regardless of arrival order.
+    expanded: BTreeSet<(usize, V<'s>), Alloc<'a>>,
     /// One-based list head per (node, dependency entry), zero for no waiting weak features.
     waiting: Rows<'a, usize>,
     deferred: Scratch<'a, (&'s str, usize)>,
@@ -378,6 +381,8 @@ pub struct Resolution<'l, 'a> {
     members: Scratch<'a, bool>,
     /// Selected root packages (`Ask::roots`): ONLY roots may activate `[dev-dependencies]`.
     roots: Scratch<'a, bool>,
+    /// First occurrence order, shared by feature seeding and target enumeration.
+    selected: Scratch<'a, LockId>,
     answers: Scratch<'a, Answer<'a>>,
     /// Per package, per dependency entry: whether its platform holds on (target, host).
     holds: Rows<'a, (bool, bool)>,
@@ -425,11 +430,17 @@ impl<'l, 'a> Resolution<'l, 'a> {
         members.resize(n, false);
         let mut roots = scratch_capacity(n, alloc);
         roots.resize(n, false);
+        let mut selected = scratch(alloc);
         if let Mode::Workspace(ask) = &mode {
             for &root in ask.roots.iter() {
                 if let Some(slot) = roots.as_mut_slice().get_mut(root.index()) {
+                    if *slot {
+                        continue;
+                    }
                     *slot = true;
                 }
+                // Retain invalid IDs so seed reports RootUnanswered.
+                selected.push(root);
             }
         }
         let mut answers = scratch_capacity(n, alloc);
@@ -445,6 +456,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             resolver,
             members,
             roots,
+            selected,
             answers,
             holds: rows(n),
             cached_locked: rows(n),
@@ -807,6 +819,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             feats: rows(nodes),
             visited: scratch_capacity(nodes, alloc),
             active: rows(nodes),
+            expanded: BTreeSet::new_in(alloc),
             waiting: rows(nodes),
             deferred: scratch(alloc),
             needs: scratch(alloc),
@@ -847,8 +860,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 return Ok(());
             }
         };
-        let mut roots: Scratch<'_, (LockId, &'s Package<'a>)> = scratch_capacity(ask.roots.len(), alloc);
-        for &root in ask.roots.iter() {
+        let mut roots: Scratch<'_, (LockId, &'s Package<'a>)> = scratch_capacity(self.selected.len(), alloc);
+        for &root in self.selected.iter() {
             match self.answers.get(root.index()) {
                 Some(Answer::Read(package)) => roots.push((root, package)),
                 Some(Answer::Pending | Answer::Unavailable) | None => return Err(UnitError::RootUnanswered { root }),
@@ -874,10 +887,49 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 st.work.push(Work::Visit(n));
             }
         }
+        // A batch of CLI requests should not scan the workspace for each name.
+        // Keep plain features separate from slash prefixes. The root position
+        // breaks ties in request order, including when an alias names the root.
+        if ask.features.is_empty() {
+            return Ok(());
+        }
+        let batch = ask.features.len() > 1 && roots.len() > 1;
+        let mut candidates: Scratch<'_, (bool, &str, usize)> = scratch(alloc);
+        for (at, &(_, package)) in roots.iter().enumerate() {
+            let name = package.name.as_str();
+            candidates.push((true, name.strip_suffix('?').unwrap_or(name), at));
+            if batch {
+                for dep in package.deps.iter() {
+                    candidates.push((true, dep.key.as_str(), at));
+                }
+                for feature in package.features.iter() {
+                    candidates.push((false, feature.name.as_str(), at));
+                }
+            }
+        }
+        if batch {
+            candidates.as_mut_slice().sort_unstable();
+            candidates.dedup();
+        }
+        let mut requested = BTreeSet::new_in(alloc);
         for text in ask.features.iter() {
+            if !requested.insert(text.as_str()) {
+                continue;
+            }
             let mut any = false;
-            for &(root, package) in roots.iter() {
-                let value = match text.split_once('/') {
+            let parts = text.split_once('/');
+            let hits = if batch {
+                let key = match parts {
+                    Some((p, _)) => (true, p.strip_suffix('?').unwrap_or(p)),
+                    None => (false, text.as_str()),
+                };
+                matching(candidates.as_slice(), |&(slash, name, _)| (slash, name).cmp(&key))
+            } else {
+                candidates.as_slice()
+            };
+            for &(_, _, at) in hits {
+                let (root, package) = roots[at];
+                let value = match parts {
                     Some((p, f)) if p == package.name.as_str() => Some(V::Feature(f)),
                     Some((p, _)) => {
                         let dep = p.strip_suffix('?').unwrap_or(p);
@@ -955,7 +1007,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let child_id = self.locked(st, id, package, e)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
                 let cn = node(child_id, self.fside(self.child_side(n.side, dep.kind, child)));
-                st.work.push(Work::Value(cn, V::parse(feature), &package.name));
+                // Like required_off, x/f names one child feature. Re-parsing f as
+                // another request fans malformed x/y/... out at every dependency.
+                st.work.push(Work::Value(cn, V::Feature(feature), &package.name));
             }
             Work::Value(n, value, by) => self.value(st, n, value, by)?,
         }
@@ -968,6 +1022,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let side = n.side;
         let index = n.index();
         let no_dep = |name: &str| UnitError::NoSuchDependency { package: package.name.clone(), dep: own(name, self.alloc) };
+        if matches!(value, V::Dep(_) | V::DepFeature(_, _, _)) && !st.expanded.insert((index, value)) {
+            return Ok(());
+        }
         match value {
             V::Feature(name) => {
                 let Some(f) = package.feature(name) else {
@@ -1180,7 +1237,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 }
             }
             Mode::Workspace(ask) => {
-                for &root in ask.roots.iter() {
+                for &root in self.selected.iter() {
                     let Answer::Read(package) = &self.answers[root.index()] else { return Err(UnitError::RootUnanswered { root }) };
                     if let Some(lib) = &package.lib {
                         match lib.proc_macro {

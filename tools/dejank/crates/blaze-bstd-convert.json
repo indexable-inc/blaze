@@ -83,6 +83,29 @@
         "crates/blaze-bstd-convert/src/sm_compiler/lower.rs",
         "crates/blaze-bstd-convert/src/sm_compiler/mod.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H226",
+      "severity": "P1",
+      "summary": "Prevent repeated rewrite expansion, duplicate imports and parameters, partial edit batches and stale in-place replacements",
+      "mechanism": "Validate all UTF-8 ranges and output size before applying sorted edits, propagate failed capability and machine edits, recognize existing path targets, bindings and grouped imports, deduplicate features and validate C metadata fragments. Use syntax tokens for effect, liveness and mutation analysis, bound type expansion and workspace reads, and recheck staged destinations before replacement. Replace split_at_checked with checked slices for Stage-0.",
+      "files": [
+        "crates/blaze-bstd-convert/src/analyze.rs",
+        "crates/blaze-bstd-convert/src/bin/blaze-bstd-convert.rs",
+        "crates/blaze-bstd-convert/src/catalog.rs",
+        "crates/blaze-bstd-convert/src/rewrite/capabilities.rs",
+        "crates/blaze-bstd-convert/src/rewrite/edits.rs",
+        "crates/blaze-bstd-convert/src/rewrite/manifest.rs",
+        "crates/blaze-bstd-convert/src/rewrite/mod.rs",
+        "crates/blaze-bstd-convert/src/rewrite/rules.rs",
+        "crates/blaze-bstd-convert/src/rewrite/types.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/effects.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/emit.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/liveness.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/lower.rs",
+        "crates/blaze-bstd-convert/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -95,6 +118,7 @@
     "All source files audited and cleared of P0/P1 soundness, file-clobbering, and edit-corruption defects while preserving #![forbid(unsafe_code)] (#3914).",
     "Monolithic rewrite.rs (2,641 lines) and sm_compiler.rs (3,276 lines) decomposed into cohesive internal modules with 100% preserved public API and zero Cargo.toml churn (#3975).",
     "Wave-4 hostile-source/CLI sweep (#4058, H177) eliminated reachable production panics, unbounded recursion, unchecked UTF-8/slice/CFG indexing, and integer overflow across all 20 production files (17 modified).",
-    "Syntax-only resolution retains inherent limits around cross-file shadowing, macro expansion, and third-party API equivalence."
+    "Syntax-only resolution retains inherent limits around cross-file shadowing, macro expansion, and third-party API equivalence.",
+    "H226 added regressions for repeat conversion, lexical preservation and invalid spans. Verification was static only. In-place rename is atomic per file, with no workspace-wide rollback or exclusion of concurrent writers."
   ]
 }

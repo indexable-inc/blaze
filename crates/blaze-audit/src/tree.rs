@@ -41,7 +41,14 @@ pub const MOST_FILES: usize = 1 << 20;
 /// that would take the machine's memory to hash is refused by name.
 pub const MOST_BYTES: u64 = 4 << 30;
 
-/// One file of a tree, as a driver read it.
+// File bytes exclude listing names. Charge these independently before cloning,
+// sorting or expanding them, including names omitted from the final digest.
+pub(crate) const MOST_PATH_BYTES: usize = 4096;
+const MOST_NAMES_BYTES: usize = 128 << 20;
+const MOST_COMPONENTS: usize = 256;
+
+/// One file of a tree, as a driver read it. Drivers must capture a stable snapshot
+/// under the root without following symlinks, and use those same bytes after pinning.
 #[derive(Clone, Copy, Debug)]
 pub struct TreeFile<'a> {
     /// `/`-separated, relative to the tree's root.
@@ -54,7 +61,7 @@ pub struct TreeFile<'a> {
 /// Why a tree has no digest.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum TreeRefused {
-    /// The symlink `path` points at `target`, which is outside the tree.
+    /// The symlink `path` cannot be resolved inside the tree within the limits.
     Escapes { path: String, target: String },
     /// The tree breaks a rule of the listing ([`blaze_fetch::tree::TreeRefused`]).
     Listing(String),
@@ -67,7 +74,7 @@ impl fmt::Display for TreeRefused {
         match self {
             TreeRefused::Escapes { path, target } => write!(
                 f,
-                "the symlink `{path}` points at `{target}`, which is outside the tree: a build that follows it reads what no digest covers"
+                "the symlink `{path}` to `{target}` is invalid, outside the tree, cyclic or beyond the resolution limits"
             ),
             TreeRefused::Listing(why) => f.write_str(why),
             TreeRefused::TooMany { files } => {
@@ -88,9 +95,21 @@ pub fn skipped(path: &str) -> bool {
 /// Count the original link as the first hop, including when it points directly to a file.
 const MAX_SYMLINK_HOPS: usize = 40;
 
-/// Whether a single symlink leaves the tree or visits a name excluded from its digest.
+/// Whether a single symlink leaves the tree, cycles, exceeds a resolution limit,
+/// or visits a name excluded from its digest.
 pub fn escapes(path: &str, target: &str) -> bool {
-    resolves_outside(path, target, &[])
+    if path.len() > MOST_PATH_BYTES || path.starts_with('/') {
+        return true;
+    }
+    // Match the spelling used by resolution, including for a self-reference.
+    let mut key = String::new();
+    for part in path.split('/').filter(|part| !part.is_empty() && *part != ".") {
+        if !key.is_empty() {
+            key.push('/');
+        }
+        key.push_str(part);
+    }
+    resolves_outside(&key, target, &[(&key, target)])
 }
 
 fn link_order(a: &str, b: &str) -> Ordering {
@@ -99,6 +118,7 @@ fn link_order(a: &str, b: &str) -> Ordering {
 
 fn bad_target(target: &str) -> bool {
     target.is_empty()
+        || target.len() > MOST_PATH_BYTES
         || target.starts_with('/')
         || target.contains('\\')
         || target.contains(':')
@@ -108,14 +128,16 @@ fn bad_target(target: &str) -> bool {
 /// Expand a link before consuming the suffix that follows it, especially a subsequent
 /// `..`. The listing guarantees no link can occur in the original link's parent path.
 fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
-    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') || bad_target(target) {
+    if path.is_empty() || path.len() > MOST_PATH_BYTES || path.starts_with('/')
+        || path.contains('\\') || path.contains('\0') || bad_target(target)
+    {
         return true;
     }
     let mut resolved = String::new();
     let mut offsets = Vec::new_in(Global);
     let mut parents = path.split('/').filter(|s| !s.is_empty() && *s != ".").peekable();
     while let Some(part) = parents.next() {
-        if part == ".." || excluded_component(part, resolved.is_empty())
+        if offsets.len() >= MOST_COMPONENTS || part == ".." || excluded_component(part, resolved.is_empty())
             || matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
         {
             return true;
@@ -131,8 +153,8 @@ fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
 
     let mut hops = 1;
     let mut pending = Vec::new_in(Global);
-    pending.push(target.split('/'));
-    while let Some(parts) = pending.last_mut() {
+    pending.push((path, target.split('/')));
+    while let Some((_, parts)) = pending.last_mut() {
         match parts.next() {
             None => {
                 pending.pop();
@@ -143,7 +165,7 @@ fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
                 resolved.truncate(offset);
             }
             Some(name) => {
-                if excluded_component(name, resolved.is_empty()) {
+                if offsets.len() >= MOST_COMPONENTS || excluded_component(name, resolved.is_empty()) {
                     return true;
                 }
                 let offset = resolved.len();
@@ -151,6 +173,9 @@ fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
                     resolved.push('/');
                 }
                 resolved.push_str(name);
+                if resolved.len() > MOST_PATH_BYTES {
+                    return true;
+                }
                 match links.binary_search_by(|(key, _)| link_order(key, &resolved)) {
                     Ok(index) => {
                         if hops == MAX_SYMLINK_HOPS {
@@ -158,8 +183,13 @@ fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
                         }
                         hops += 1;
                         resolved.truncate(offset);
-                        let Some((_, next)) = links.get(index) else { return true };
-                        pending.push(next.split('/'));
+                        let Some(&(key, next)) = links.get(index) else { return true };
+                        // A repeated active expansion cycles. Once popped, a
+                        // link can be used again by a later component.
+                        if pending.iter().any(|(active, _)| *active == key) {
+                            return true;
+                        }
+                        pending.push((key, next.split('/')));
                     }
                     Err(_) => offsets.push(offset),
                 }
@@ -181,15 +211,29 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
         return Err(TreeRefused::TooMany { files: files.len() });
     }
     let mut bytes = 0u64;
+    let mut names = 0usize;
     let mut entries: Vec<Entry, Global> = Vec::with_capacity_in(files.len(), Global);
     let mut links = Vec::new_in(Global);
-    for file in files.iter().filter(|it| !skipped(it.path)) {
+    for file in files {
+        names = names.saturating_add(file.path.len());
+        if names > MOST_NAMES_BYTES {
+            return Err(TreeRefused::Listing("tree paths exceed 128 MiB in total".to_owned()));
+        }
+        if file.path.len() > MOST_PATH_BYTES || file.path.split('/').nth(MOST_COMPONENTS).is_some() {
+            return Err(TreeRefused::Listing("tree path exceeds 4096 bytes or 256 components".to_owned()));
+        }
+        if skipped(file.path) {
+            continue;
+        }
         let len = u64::try_from(file.bytes.len()).map_err(|_| TreeRefused::TooBig { bytes: u64::MAX })?;
         bytes = bytes.saturating_add(len);
         if bytes > MOST_BYTES {
             return Err(TreeRefused::TooBig { bytes });
         }
         if file.kind == Kind::Link {
+            if file.bytes.len() > MOST_PATH_BYTES {
+                return Err(TreeRefused::Listing("symlink target exceeds 4096 bytes".to_owned()));
+            }
             let target = core::str::from_utf8(file.bytes).map_err(|why| TreeRefused::Escapes {
                 path: file.path.to_owned(),
                 target: why.to_string(),

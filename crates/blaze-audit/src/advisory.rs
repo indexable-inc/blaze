@@ -277,6 +277,13 @@ fn table_of<'d, 't, 'id>(
 impl Advisory {
     /// The advisory at `file` (its path within the database, `crates/<package>/<id>.md`).
     pub fn parse(file: &str, bytes: &[u8]) -> Result<Advisory, AdvisoryRefused> {
+        // Bound even the copy into an error before checking the exact name below.
+        if file.len() > crate::tree::MOST_PATH_BYTES {
+            return Err(AdvisoryRefused::Bad {
+                file: format!("<{} byte path>", file.len()),
+                why: "has an oversized path".to_owned(),
+            });
+        }
         let bad = |why: String| AdvisoryRefused::Bad { file: file.to_owned(), why };
         if bytes.len() > MOST_ADVISORY_BYTES {
             return Err(AdvisoryRefused::TooBig { file: file.to_owned(), bytes: bytes.len() });
@@ -485,6 +492,12 @@ impl Database {
     /// own files) are not crates' advisories and are passed over; every `.md` under `crates/`
     /// must be one.
     pub fn parse(files: &[(&str, &[u8])]) -> Result<Database, AdvisoryRefused> {
+        if files.len() > crate::tree::MOST_FILES {
+            return Err(AdvisoryRefused::Bad {
+                file: "database".to_owned(),
+                why: format!("exceeds the source tree limit of {} files", crate::tree::MOST_FILES),
+            });
+        }
         let mut ours: Vec<&(&str, &[u8]), Global> = Vec::new_in(Global);
         let matching = files.iter().filter(|(path, _)| path.starts_with("crates/") && path.ends_with(".md"));
         let count = matching.clone().count();

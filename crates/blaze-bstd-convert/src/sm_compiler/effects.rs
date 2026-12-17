@@ -11,7 +11,7 @@ use alloc::{
 use syntax::{AstNode, Edition, LexedStr, SyntaxKind, ast::{self, HasArgList}};
 
 use crate::{
-    analyze::LineIndex,
+    analyze::{LineIndex, compact_path},
     catalog::{EffectKind, classify_call_effect, classify_macro_effect},
 };
 use super::{EffectCall, SmCfg, Terminator, UnwrapMode};
@@ -19,15 +19,14 @@ use super::{EffectCall, SmCfg, Terminator, UnwrapMode};
 fn effect_path(node: &syntax::SyntaxNode) -> Option<String> {
     let call = ast::CallExpr::cast(node.clone())?;
     let ast::Expr::PathExpr(path) = call.expr()? else { return None };
-    let path = path.syntax().text().to_string();
-    let compact: String = path.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = compact_path(path.syntax());
     let normalized = compact.strip_prefix("::").filter(|s| s.starts_with("std::")).unwrap_or(&compact);
     classify_call_effect(normalized)?;
     Some(normalized.strip_prefix("std::").unwrap_or(normalized).to_owned())
 }
 
 fn macro_effect(node: &syntax::SyntaxNode) -> Option<String> {
-    let path = ast::MacroCall::cast(node.clone())?.path()?.syntax().text().to_string();
+    let path = compact_path(ast::MacroCall::cast(node.clone())?.path()?.syntax());
     let leaf = path.rsplit("::").next()?.trim();
     classify_macro_effect(leaf)?;
     Some(leaf.to_owned())
@@ -176,14 +175,8 @@ pub(super) fn extract_effect_expr(source: &LineIndex, expr: &ast::Expr) -> Optio
                 }
             }
             ast::Expr::CallExpr(call) => {
-                if let Some(callee) = call.expr() {
-                    let callee_txt: String = callee
-                        .syntax()
-                        .text()
-                        .to_string()
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect();
+                if let Some(ast::Expr::PathExpr(callee)) = call.expr() {
+                    let callee_txt = compact_path(callee.syntax());
                     if let Some(kind) = classify_call_effect(&callee_txt) {
                         let args: Vec<String> = call
                             .arg_list()
@@ -209,7 +202,7 @@ pub(super) fn extract_effect_expr(source: &LineIndex, expr: &ast::Expr) -> Optio
             }
             ast::Expr::MacroExpr(me) => {
                 if let Some(mc) = me.macro_call() {
-                    let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
+                    let mname = compact_path(mc.path()?.syntax());
                     let leaf = mname.strip_prefix("::std::").or_else(|| mname.strip_prefix("std::")).unwrap_or(&mname);
                     if let Some(kind) = classify_macro_effect(leaf) {
                         let args_txt = mc

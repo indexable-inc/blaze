@@ -17,6 +17,8 @@
 //!
 //! Counts are per thread, so tests running in parallel don't see each other's allocations.
 //! Work a closure hands to other threads is not counted; measure on the thread that does it.
+//! These are request totals, including failed requests. Freeing a block leaves the totals
+//! unchanged, and resizing charges the full new size even when the block shrinks.
 //!
 //! With `BLAZE_ALLOC_TRACE=1`, each allocation attempts to record its size and share the backtrace
 //! of its innermost measurement. Capture happens at measurement entry because allocating
@@ -68,6 +70,9 @@ pub struct Used {
     reason = "TRACES retains the last measurement for panic reporting until the next outer measurement"
 )]
 thread_local! {
+    // Reset, record, snapshot and restoration all run on the same thread.
+    // No other thread observes these cells, even when the measured result is
+    // later sent elsewhere. Only TRACE and PANIC_HOOK need synchronized publication.
     static ACTIVE: Cell<Option<Measurement>> = const { Cell::new(None) };
     // Set while this crate allocates for itself (a backtrace, the trace list, reading the
     // environment): those allocations are neither counted nor traced.
@@ -539,6 +544,24 @@ mod tests {
     }
 
     #[test]
+    fn nested_totals_saturate_without_disabling_later_measurements() {
+        let (inner, outer) = measure(|| {
+            ACTIVE.with(|active| {
+                let mut current = active.get().unwrap();
+                current.used = Used { allocations: u64::MAX, bytes: u64::MAX - 1, largest: 1 };
+                active.set(Some(current));
+            });
+            measure(|| {
+                own(|| record(99));
+                record(2);
+            }).1
+        });
+        assert_eq!(inner, Used { allocations: 1, bytes: 2, largest: 2 });
+        assert_eq!(outer, Used { allocations: u64::MAX, bytes: u64::MAX, largest: 2 });
+        assert_eq!(measure(|| record(3)).1, Used { allocations: 1, bytes: 3, largest: 3 });
+    }
+
+    #[test]
     fn unwind_restores_nested_and_top_level_measurements() {
         let (_, outer) = measure(|| {
             record(4096);
@@ -595,6 +618,7 @@ mod tests {
             LAST.with(|slot| slot.set(Some(OnDrop(count))));
             measure(|| ());
         }).join().expect("thread teardown");
+        // Joining publishes the destructor's store, including on AArch64.
         assert_eq!(allocations.load(Ordering::Relaxed), 1);
     }
 

@@ -8,7 +8,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use syntax::{AstNode, ast::{self, HasLoopBody, HasName, HasVisibility}};
+use syntax::{AstNode, Edition, LexedStr, SyntaxKind, ast::{self, HasLoopBody, HasName, HasVisibility}};
 
 use crate::analyze::LineIndex;
 use super::{
@@ -25,6 +25,7 @@ struct CfgBuilder<'a> {
     mut_vars: BTreeSet<String>,
     suspend_count: usize,
     iter_counter: usize,
+    remaining_type_bytes: usize,
     loop_stack: Vec<(BlockId, BlockId)>,
 }
 
@@ -40,6 +41,7 @@ impl<'a> CfgBuilder<'a> {
             mut_vars: BTreeSet::new(),
             suspend_count: 0,
             iter_counter: 0,
+            remaining_type_bytes: crate::MAX_SOURCE_BYTES,
             loop_stack: Vec::new(),
         }
     }
@@ -51,6 +53,10 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn push_stmt(&mut self, stmt: PureStmt) -> Option<()> {
+        // Repeated calls can copy one long inferred signature into many locals.
+        if let Some(ty) = &stmt.var_type {
+            self.remaining_type_bytes = self.remaining_type_bytes.checked_sub(ty.len())?;
+        }
         if let Some(v) = &stmt.defined_var {
             if stmt.is_mut {
                 self.mut_vars.insert(v.clone());
@@ -625,42 +631,33 @@ fn block_has_explicit_exit(bb: &BasicBlock) -> bool {
 }
 
 fn detect_mutations_in_code(code: &str, mut_vars: &mut BTreeSet<String>) -> Option<()> {
-    let mut chars = code.char_indices().peekable();
-    while let Some((start, ch)) = chars.next() {
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            while chars.next_if(|(_, c)| c.is_ascii_alphanumeric() || *c == '_').is_some() {}
-            let end = chars.peek().map_or(code.len(), |(offset, _)| *offset);
-            let (Some(ident), Some(rest), Some(before)) =
-                (code.get(start..end), code.get(end..), code.get(..start))
-            else {
-                return None;
-            };
-            let rest = rest.trim_start();
-            // Check for `ident = `, `ident +=`, `ident -=`, `ident.push(`, `ident.insert(`, `ident.clear(`, `&mut ident`.
-            let is_assign = (rest.starts_with('=') && !rest.starts_with("=="))
-                || rest.starts_with("+=")
-                || rest.starts_with("-=")
-                || rest.starts_with("*=")
-                || rest.starts_with("/=")
-                || rest.starts_with("|=")
-                || rest.starts_with("&=")
-                || rest.starts_with(".push(")
-                || rest.starts_with(".push_str(")
-                || rest.starts_with(".insert(")
-                || rest.starts_with(".remove(")
-                || rest.starts_with(".clear(")
-                || rest.starts_with(".extend(")
-                || rest.starts_with(".sort")
-                || rest.starts_with(".get_mut(")
-                || rest.starts_with(".poll(")
-                || rest.starts_with(".next(")
-                || rest.starts_with(".gen");
-            let before = before.trim_end();
-            let is_mut_ref = before.ends_with("&mut") || before.ends_with("let mut");
-            if (is_assign || is_mut_ref) && !before.ends_with("let") && !before.ends_with('.') {
+    if !crate::source_fits(code) {
+        return None;
+    }
+    let lex = LexedStr::new(Edition::CURRENT, code);
+    let mut tokens = (0..lex.len()).filter(|&i| !lex.kind(i).is_trivia());
+    let (mut before, mut prev) = ("", "");
+    while let Some(i) = tokens.next() {
+        let ident = lex.text(i);
+        if lex.kind(i) == SyntaxKind::IDENT && prev != "." && prev != "let" {
+            let mut lookahead = tokens.clone().map(|j| lex.text(j));
+            let next = lookahead.next().unwrap_or("");
+            let second = lookahead.next().unwrap_or("");
+            let assigned = (next == "=" && !matches!(second, "=" | ">"))
+                || (matches!(next, "+" | "-" | "*" | "/" | "%" | "|" | "&" | "^") && second == "=")
+                || (matches!(next, "<" | ">") && second == next && lookahead.next() == Some("="));
+            let mutated = next == "." && matches!(second,
+                "push" | "push_str" | "insert" | "remove" | "clear" | "extend" | "sort"
+                | "sort_by" | "sort_by_key" | "sort_unstable" | "sort_unstable_by"
+                | "sort_unstable_by_key" | "get_mut" | "poll" | "next" | "gen" | "gen_range"
+                | "gen_bool" | "gen_ratio")
+                && lookahead.next() == Some("(");
+            if assigned || mutated || (prev == "mut" && matches!(before, "&" | "let")) {
                 mut_vars.insert(ident.to_owned());
             }
         }
+        before = prev;
+        prev = ident;
     }
     Some(())
 }
@@ -807,58 +804,79 @@ fn infer_expr_type(
     {
         return Some("bool".to_owned());
     }
-    if t.starts_with("PathBuf::") || (t.contains(".join(") && !t.contains("collect")) {
+    if let Some(ty) = env.get(t) {
+        return Some(ty.clone());
+    }
+    let method = match ast::MethodCallExpr::cast(expr.syntax().clone()) {
+        Some(call) => Some(call.name_ref()?.text().to_string()),
+        None => None,
+    };
+    if method.as_deref() == Some("len") {
+        return Some("usize".to_owned());
+    }
+    if t.starts_with("PathBuf::") || method.as_deref() == Some("join") {
         return Some("PathBuf".to_owned());
     }
     if t.starts_with('"') || t.starts_with("String::") || t.starts_with("format!") || t.ends_with(".to_string()") {
         return Some("String".to_owned());
     }
     if t.starts_with("vec![") {
-        if t.contains("0u8") || t.contains("u8") {
-            return Some("Vec<u8>".to_owned());
+        let lex = LexedStr::new(Edition::CURRENT, t);
+        let mut after_as = false;
+        let mut element = None;
+        let mut depth = 0usize;
+        for i in 0..lex.len() {
+            if lex.kind(i).is_trivia() {
+                continue;
+            }
+            let token = lex.text(i);
+            if matches!(token, "[" | "(" | "{") {
+                depth = depth.checked_add(1)?;
+            } else if matches!(token, "]" | ")" | "}") {
+                depth = depth.checked_sub(1)?;
+            }
+            if depth == 1 && token == ";" {
+                break;
+            }
+            if after_as && matches!(token, "u8" | "u32" | "u64" | "usize" | "i32" | "bool") {
+                element = Some(token);
+            }
+            after_as = depth == 1 && token == "as";
+            if element.is_some() {
+                continue;
+            }
+            if lex.kind(i) == SyntaxKind::INT_NUMBER {
+                for suffix in ["u8", "u32", "u64", "usize", "i32"] {
+                    if token.ends_with(suffix) {
+                        element = Some(suffix);
+                        break;
+                    }
+                }
+            } else if matches!(token, "false" | "true") {
+                element = Some("bool");
+            }
         }
-        if t.contains("0u32") || t.contains("u32") {
-            return Some("Vec<u32>".to_owned());
-        }
-        if t.contains("0u64") || t.contains("u64") {
-            return Some("Vec<u64>".to_owned());
-        }
-        if t.contains("0usize") || t.contains("usize") {
-            return Some("Vec<usize>".to_owned());
-        }
-        if t.contains("0i32") || t.contains("i32") {
-            return Some("Vec<i32>".to_owned());
-        }
-        if t.contains("false") || t.contains("true") {
-            return Some("Vec<bool>".to_owned());
-        }
-        return Some("Vec<String>".to_owned());
+        return Some(format!("Vec<{}>", element.unwrap_or("String")));
     }
     if t.starts_with("Vec::") {
         return Some("Vec<u8>".to_owned());
     }
-    if t.ends_with(".len()") || t.ends_with(" as usize") || t.ends_with("usize") {
-        return Some("usize".to_owned());
-    }
-    if t.ends_with(" as u64") || t.ends_with("u64") {
-        return Some("u64".to_owned());
-    }
-    if t.ends_with(" as u32") || t.ends_with("u32") {
-        return Some("u32".to_owned());
-    }
-    if t.ends_with(" as i32") || t.ends_with("i32") {
-        return Some("i32".to_owned());
-    }
-    if t.chars().all(|c| c.is_ascii_digit() || c == '_') && !t.is_empty() {
-        return Some("usize".to_owned());
+    let prefixed_literal = matches!(expr, ast::Expr::PrefixExpr(prefix)
+        if matches!(prefix.expr(), Some(ast::Expr::Literal(_))));
+    if prefixed_literal || matches!(expr, ast::Expr::Literal(_) | ast::Expr::CastExpr(_)) {
+        for suffix in ["usize", "u64", "u32", "i32"] {
+            if t.ends_with(suffix) {
+                return Some(suffix.to_owned());
+            }
+        }
+        if t.chars().all(|c| c.is_ascii_digit() || c == '_') && !t.is_empty() {
+            return Some("usize".to_owned());
+        }
     }
 
     // Check intra-file function calls: `foo(...)`, `foo(...)?`, `foo(...).unwrap_or_else(...)`!
-    let unwraps = t.ends_with('?')
-        || t.contains(".unwrap()")
-        || t.contains(".expect(")
-        || t.contains(".unwrap_or_else(")
-        || t.contains(".unwrap_or_default()");
+    let unwraps = matches!(expr, ast::Expr::TryExpr(_))
+        || matches!(method.as_deref(), Some("unwrap" | "expect" | "unwrap_or_else" | "unwrap_or_default"));
     if let Some(callee) = t.split('(').next() {
         let callee = callee.trim();
         let is_clean_path = !callee.is_empty()
@@ -892,9 +910,6 @@ fn infer_expr_type(
         }
     }
 
-    if let Some(ty) = env.get(t) {
-        return Some(ty.clone());
-    }
     None
 }
 
