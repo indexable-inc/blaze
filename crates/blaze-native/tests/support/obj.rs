@@ -30,7 +30,7 @@ fn pad_to(v: &mut Bytes, at: usize) {
 }
 
 fn align(x: usize, to: usize) -> usize {
-    x.div_ceil(to) * to
+    (x / to + usize::from(x % to != 0)) * to
 }
 
 fn name16(v: &mut Bytes, name: &[u8]) {

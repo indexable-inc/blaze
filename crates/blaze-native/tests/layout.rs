@@ -25,7 +25,12 @@ fn rows<T, const N: usize>(array: [T; N]) -> Vec<T> {
 
 macro_rules! le {
     ($($word:expr),+) => {{
-        const BYTES: &[u8] = [$(u32::to_le_bytes($word)),+].as_flattened();
+        const BYTES: &[u8] = &[$(
+            u32::to_le_bytes($word)[0],
+            u32::to_le_bytes($word)[1],
+            u32::to_le_bytes($word)[2],
+            u32::to_le_bytes($word)[3],
+        )+];
         BYTES
     }};
 }

@@ -231,7 +231,7 @@ fn each_item_form_has_its_kind_name_and_ranges() {
         outline
             .items()
             .iter()
-            .all(|item| item.name.is_none_or(|name| item.text(text, name) != "Local"))
+            .all(|item| item.name.map_or(true, |name| item.text(text, name) != "Local"))
     );
 
     let (_, plain) = named(&outline, text, "plain");
