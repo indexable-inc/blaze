@@ -904,7 +904,7 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     }
     // durable: FlushFileBuffers needs write access, even to a directory.
     dir.sync_all().map_err(|error| {
-        let kind = match error.raw_os_error().map(i32::cast_unsigned) {
+        let kind = match error.raw_os_error().map(|code| code as u32) {
             Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED) => io::ErrorKind::Unsupported,
             _ => error.kind(),
         };

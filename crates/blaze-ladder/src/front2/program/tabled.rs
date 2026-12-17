@@ -110,7 +110,8 @@ pub(super) fn table_one<'n>(
             // A declaration in an `extern` block is called by its symbol: its `#[link_name]`,
             // else its name.
             (None, None) if foreign.is_some() && head.container.is_none() => {
-                let symbol = symbols.link_name.unwrap_or_else(|| declared_name.unwrap_or(row_path.ident()).into());
+                let name = symbols.link_name.as_deref().or(declared_name).unwrap_or(row_path.ident());
+                let symbol = super::foreign_symbol(names, store, key, head.lib, name)?;
                 (None, None, FnKind::Foreign, symbol, Literals::new(alloc))
             }
             (None, None) => {

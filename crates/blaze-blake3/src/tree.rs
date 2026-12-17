@@ -341,6 +341,8 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u
 /// two chunks' blocks compressed step for step in general registers ([`Pair::Interleaved`]).
 fn chunks_pair(key: &[u32; 8], flags: u32, [left, right]: [&[u8; CHUNK_LEN]; 2], counter: u64, out: &mut [[u32; 8]]) {
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
+    let (left, _) = left.as_chunks::<BLOCK_LEN>();
+    let (right, _) = right.as_chunks::<BLOCK_LEN>();
     let mut cv = [*key, *key];
     for (at, (l, r)) in blocks(left).zip(blocks(right)).enumerate() {
         let mut block_flags = flags;
