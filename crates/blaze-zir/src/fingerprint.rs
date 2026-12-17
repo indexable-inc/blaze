@@ -103,6 +103,7 @@ fn signature_nodes(
             let call = view.macro_call(crate::ZirInst(row))?;
             if call.path_inst.0 != row { return None; }
             view.macro_events(inst)?;
+            found |= owner == item && matches_node(inst, tag, K::MACRO_CALL);
             continue;
         }
         if tag == ZirTag::Token {
@@ -509,12 +510,18 @@ fn item_exports_body_with_cache(
         ItemKind::Fn => {
             let Some(range) = view.item_sig_range.get(item) else { return true };
             let Some(&flags) = view.flags.get(wide(range.start)) else { return true };
-            // `IMPL_TRAIT_TYPE` covers both APIT generics (`fn f(_: impl T)`) and RPIT opaque
-            // return types (`fn f() -> impl T`), whose hidden concrete type is inferred from the body.
+            // `IMPL_TRAIT_TYPE` covers APIT/RPIT opaque types, `INFER_TYPE` / `UNDERSCORE_EXPR`
+            // cover inferred signature placeholders (such as `-> Result<T, _>` or `-> [T; _]`),
+            // and signature `MacroCall`s can expand to any of them — all depend on the body.
             if flags & (inst_flags::CONST | inst_flags::ASYNC) != 0
                 || function_qualifiers(view, item) != Some((false, false))
                 || signature_nodes(view, item, |inst, tag, kind| {
-                    matches!(kind, K::TYPE_PARAM | K::CONST_PARAM | K::IMPL_TRAIT_TYPE)
+                    matches!(
+                        kind,
+                        K::TYPE_PARAM | K::CONST_PARAM | K::IMPL_TRAIT_TYPE
+                            | K::INFER_TYPE | K::UNDERSCORE_EXPR
+                    )
+                        || tag == ZirTag::MacroCall
                         || (matches!(tag, ZirTag::Attr | ZirTag::CfgGate) && is_inline_attr(view, inst))
                 }) != Some(false)
             {
@@ -1652,6 +1659,84 @@ mod tests {
             let hash = |text: &str| normalized_token_hash(text, Edition::CURRENT, "test");
             assert_ne!(hash(a), hash(b));
             assert_eq!(hash("m!(a)+b"), hash("m!(a) + b"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signature_placeholders_export_bodies_but_patterns_and_docs_do_not() -> Result<(), crate::ParseError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (source, exports) in [
+                ("fn f() -> Result<Config, _> { x }", true),
+                ("fn f() -> core::result::Result<Config, _> { x }", true),
+                ("fn f() -> std::result::Result<Config, _> { x }", true),
+                ("fn f() -> bstd::Result<Config, _> { x }", true),
+                ("fn f() -> Result<Config, _> / {io} { x }", true),
+                ("fn f() -> _ { x }", true),
+                ("fn f() -> [u8; _] { [0; 1] }", true),
+                ("fn f() -> some_macro!() { a() }", true),
+                ("fn f() -> Result<Config, ErrA | ErrB> { x }", false),
+                ("fn f(_: Config) -> Result<Config, ErrA | ErrB> { x }", false),
+                ("fn f(x: &u8) -> &'_ u8 { x }", false),
+                ("fn f() -> fn(_: u8) -> u8 { todo!() }", false),
+                ("fn f() -> [u8; { let _ = 1; 2 }] { [0; 2] }", false),
+                ("fn f() -> [u8; const { let _ = 1; 2 }] { [0; 2] }", false),
+                ("fn f() -> [u8; match true { _ => 2 }] { [0; 2] }", false),
+                ("#[doc = \"-> Result<Config, _>\"] fn f() -> Result<Config, ErrA> { x }", false),
+                ("#[cfg_attr(all(), doc = \"-> Result<Config, _>\")] fn f() -> Result<Config, ErrA> { x }", false),
+                ("static X: u8 = 1;", false),
+            ] {
+                let file = guard(crate::lower_file(
+                    source.as_bytes(), Edition::CURRENT, crate::Extensions::BLAZE_2027,
+                )?, alloc);
+                assert_eq!(file.item_count(), 1, "{source}");
+                assert_eq!(file.view().item_exports_body(0), exports, "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inferred_and_macro_returns_propagate_body_edits() -> Result<(), crate::ParseError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let lower = |source: &str| crate::lower_file(
+                source.as_bytes(), Edition::CURRENT, crate::Extensions::BLAZE_2027,
+            );
+            let inferred = "fn f() -> Result<Config, _> { a() }";
+            let explicit = "fn f() -> Result<Config, ErrA | ErrB> { a() }";
+            let a = guard(lower(inferred)?, alloc);
+            let b = guard(lower(explicit)?, alloc);
+            let left = a.view().item_fingerprint(0);
+            let right = b.view().item_fingerprint(0);
+            assert_ne!(left.sig_hash, right.sig_hash);
+            assert!(left.exports_body && !right.exports_body);
+
+            for (before, after, exports) in [
+                (inferred, "fn f() -> Result<Config, _> { b() }", true),
+                ("fn f() -> Result<Config, _> / {io} { a() }",
+                 "fn f() -> Result<Config, _> / {io} { b() }", true),
+                ("fn f() -> core::result::Result<Config, _> { a() }",
+                 "fn f() -> core::result::Result<Config, _> { b() }", true),
+                ("fn f() -> bstd::Result<Config, _> { a() }",
+                 "fn f() -> bstd::Result<Config, _> { b() }", true),
+                ("fn f() -> some_macro!() { a() }", "fn f() -> some_macro!() { b() }", true),
+                (explicit, "fn f() -> Result<Config, ErrA | ErrB> { b() }", false),
+            ] {
+                let old = guard(lower(before)?, alloc);
+                let new = guard(lower(after)?, alloc);
+                let old_sig = old.view().item_sig_hash_typed(0);
+                let new_sig = new.view().item_sig_hash_typed(0);
+                assert_eq!(old_sig != new_sig, exports, "{before}");
+                let plan = guard(verify_early_cutoff(old.view(), new.view()), alloc);
+                let verdict = if exports { ItemCutoff::SignatureChanged } else { ItemCutoff::BodyOnly };
+                assert_eq!(plan.decisions.len(), 1, "{before}");
+                for decision in plan.decisions.iter() {
+                    assert_eq!(decision.verdict, verdict, "{before}");
+                    assert_eq!(decision.propagates_to_dependents, exports, "{before}");
+                }
+            }
         }
         Ok(())
     }

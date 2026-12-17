@@ -18,7 +18,7 @@
 extern crate std;
 
 pub mod body;
-pub use body::{FnMode, ZirBody, ZirBodyView};
+pub use body::{FnMode, FnResultError, ZirBody, ZirBodyView};
 
 pub mod body_paths;
 mod bp_tree;

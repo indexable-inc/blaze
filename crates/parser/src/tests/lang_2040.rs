@@ -7,15 +7,66 @@
 //! - Rule 4 (`superset-of-rust`) backwards-compatibility for all contextual keywords.
 
 use super::{clean, has_run, parse_lines};
-use crate::{Edition, Extensions, LexedStr, OutlineStrStep, StrStep, TopEntryPoint};
+use crate::{Edition, Extensions, LexedStr, OutlineStrStep, StrStep, SyntaxKind, TopEntryPoint};
 
-fn blaze_lines(text: &str) -> Vec<String> {
+fn blaze_steps(text: &str, mut visit: impl FnMut(StrStep<'_>)) {
     let lexed = LexedStr::new(Edition::CURRENT, text);
     assert!(lexed.errors().next().is_none(), "{text}");
     let input = lexed.to_input(Edition::CURRENT);
     let output = TopEntryPoint::SourceFile.parse(input.tokens().with_extensions(Extensions::BLAZE_2027));
+    assert!(lexed.intersperse_trivia(&output, &mut visit), "{text}");
+}
+
+pub(super) fn blaze_nodes(text: &str, mut visit: impl FnMut(&[SyntaxKind], SyntaxKind)) {
+    let mut parents = Vec::new();
+    blaze_steps(text, |step| match step {
+        StrStep::Enter { kind } => {
+            visit(&parents, kind);
+            parents.push(kind);
+        }
+        StrStep::Exit => assert!(parents.pop().is_some(), "{text}"),
+        StrStep::Error { msg, pos } => panic!("{text}: error at {pos}: {msg}"),
+        StrStep::Token { .. } => {}
+    });
+    assert!(parents.is_empty(), "{text}");
+}
+
+#[test]
+fn result_error_arguments_and_sibling_clauses() {
+    use crate::SyntaxKind::{
+        EFFECT_ROW, FN, GENERIC_ARG_LIST, INFER_TYPE, PATH, PATH_SEGMENT, PATH_TYPE, RET_TYPE,
+        TYPE_ARG, UNION_TYPE, WHERE_CLAUSE,
+    };
+
+    let cases: &[(&str, SyntaxKind, &[SyntaxKind])] = &[
+        ("Result<Config, _>", INFER_TYPE, &[]),
+        ("core::result::Result<Config, _>", INFER_TYPE, &[]),
+        ("std::result::Result<Config, _>", INFER_TYPE, &[]),
+        ("bstd::Result<Config, _>", INFER_TYPE, &[]),
+        ("Result<Config, _> / {io}", INFER_TYPE, &[EFFECT_ROW]),
+        ("Result<Config, _> / {io} where Config: Copy", INFER_TYPE, &[EFFECT_ROW, WHERE_CLAUSE]),
+        ("Result<Config, ErrA | ErrB>", UNION_TYPE, &[]),
+    ];
+    for &(signature, error, clauses) in cases {
+        let mut args = Vec::new();
+        let mut siblings = Vec::new();
+        blaze_nodes(&format!("fn load() -> {signature} {{ read()? }}"), |parents, kind| {
+            if parents.ends_with(&[FN, RET_TYPE, PATH_TYPE, PATH, PATH_SEGMENT, GENERIC_ARG_LIST, TYPE_ARG]) {
+                args.push(kind);
+            }
+            if matches!(kind, EFFECT_ROW | WHERE_CLAUSE) {
+                assert_eq!(parents.last(), Some(&FN), "{signature}");
+                siblings.push(kind);
+            }
+        });
+        assert_eq!(args, [PATH_TYPE, error], "{signature}");
+        assert_eq!(siblings, clauses, "{signature}");
+    }
+}
+
+fn blaze_lines(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    lexed.intersperse_trivia(&output, &mut |step| match step {
+    blaze_steps(text, |step| match step {
         StrStep::Enter { kind } => lines.push(format!("{kind:?}")),
         StrStep::Token { kind, text } => lines.push(format!("{kind:?} {text:?}")),
         StrStep::Error { msg, pos } => panic!("{text}: error at {pos}: {msg}"),

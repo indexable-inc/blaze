@@ -1991,6 +1991,104 @@ mod effects {
     }
 
     #[test]
+    fn result_error_requires_a_function_signature() -> Result<(), String> {
+        use crate::{FnResultError, body::lower_type_text};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let ty = lower_type_text("Result<Config, _>", Edition::E2024, &mut TestCfg, alloc)
+            .map_err(test_error)?;
+        let alias = lower_signature_with_extensions(
+            "type Out = Result<Config, _>;", Edition::E2024, Extensions::BLAZE_2027, &mut TestCfg, alloc,
+        ).map_err(test_error)?;
+        for view in [ty.view(), alias.view()] {
+            assert!(view.diags.is_empty(), "{:?}", view.diags);
+            assert!(view.head_opt(head::TY).is_some());
+            assert_eq!(view.fn_result_error().map_err(test_error)?, FnResultError::NotResult);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn result_error_and_effects_survive_signature_replay() -> Result<(), String> {
+        use crate::{FnResultError, lower_file, scratch::guard};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = Extensions::BLAZE_2027;
+        let inferred = Some(("Config", "_"));
+        let union = Some(("Config", "ErrA | ErrB"));
+        for (ret, expected) in [
+            ("-> Result<Config, _>", inferred),
+            ("-> core::result::Result<Config, _>", inferred),
+            ("-> std::result::Result<Config, _>", inferred),
+            ("-> bstd::Result<Config, _>", inferred),
+            ("-> bstd /* . */ :: /* . */ Result<Config, _>", inferred),
+            ("-> bstd.Result<Config, _>", None),
+            ("-> core.result.Result<Config, _>", None),
+            ("-> core /* :: */ . result::Result<Config, _>", None),
+            ("-> core::result.Result<Config, _>", None),
+            ("-> ::bstd::Result<Config, _>", inferred),
+            ("-> ::bstd::result::Result<Config, _>", inferred),
+            ("-> ::r#core::r#result::r#Result<Config, _>", inferred),
+            ("-> Result<Config, _> / {io}", inferred),
+            ("-> Result<Config, ErrA | ErrB>", union),
+            ("-> Result<Config, IoErr>", Some(("Config", "IoErr"))),
+            ("-> Result<Config, Vec<_>>", Some(("Config", "Vec<_>"))),
+            ("-> Result<_, IoErr>", Some(("_", "IoErr"))),
+            ("-> Config", None),
+            ("-> Option<_>", None),
+            ("-> Other<Config, _>", None),
+            ("-> Vec<Result<Config, _>>", None),
+            ("-> Result<Config>", None),
+            ("-> Result<Config, _, IoErr>", None),
+            ("-> Result<'static, _>", None),
+            ("-> Result<Config, 3>", None),
+            ("-> ::Result<Config, _>", None),
+            ("-> core::Result<Config, _>", None),
+            ("-> std::other::Result<Config, _>", None),
+            ("-> crate::bstd::Result<Config, _>", None),
+            ("-> other::core::result::Result<Config, _>", None),
+            ("-> bstd<T>::Result<Config, _>", None),
+            ("-> Result(Config, _)", None),
+            ("-> ()", None),
+            ("", None),
+        ] {
+            let src = std::format!("fn f() {ret} {{ todo!() }}");
+            let direct = lower_signature_with_extensions(
+                &src, Edition::E2024, ext, &mut TestCfg, alloc,
+            ).map_err(test_error)?;
+            let file = guard(with alloc = alloc {
+                lower_file(src.as_bytes(), crate::Edition::CURRENT, ext)
+            }.map_err(test_error)?, alloc);
+            assert_eq!(file.view().outline().errors().count(), 0, "{src}");
+            let replay = file.lower_item_signature(0, &mut TestCfg, alloc).map_err(test_error)?;
+            for view in [direct.view(), replay.view()] {
+                assert!(view.diags.is_empty(), "{src}: {:?}", view.diags);
+                let row = view.fn_effect_row().map_err(test_error)?;
+                if ret.ends_with("/ {io}") {
+                    check_row(view, row.ok_or("missing io effect")?, "/ {io}", &["io"])?;
+                } else {
+                    assert!(row.is_none(), "{src}");
+                }
+                let result = view.fn_result_error().map_err(test_error)?;
+                assert_eq!(result.is_inferred(), expected == inferred, "{src}");
+                assert_eq!(result.is_explicit_union(), expected == union, "{src}");
+                let written = |id| {
+                    let range = view.type_range(id).map_err(test_error)?;
+                    view.text_at(range).map_err(test_error)
+                };
+                let args = match result {
+                    FnResultError::NotResult => None,
+                    FnResultError::Inferred { ok, err }
+                    | FnResultError::ExplicitUnion { ok, err }
+                    | FnResultError::Explicit { ok, err } => Some((written(ok)?, written(err)?)),
+                };
+                assert_eq!(args, expected, "{src}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn function_pointer_and_closure_keep_effect_syntax_and_entries() -> Result<(), String> {
         let alloc = blaze_own::testing::heap().alloc();
         let cases: &[(&str, &[&str])] = &[

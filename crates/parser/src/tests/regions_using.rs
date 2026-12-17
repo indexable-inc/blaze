@@ -67,6 +67,45 @@ fn with_expr_bare_and_paren_forms() {
 }
 
 #[test]
+fn try_expressions_stay_inside_the_with_body() {
+    use crate::SyntaxKind::{BLOCK_EXPR, STMT_LIST, TRY_EXPR, WITH_EXPR};
+
+    for (body, expected) in [
+        ("x?", 1),
+        ("let y = read(x?)?; consume(y)?; finish()?", 4),
+    ] {
+        let source = format!("fn load() {{ with alloc = provider {{ {body} }} }}");
+        let mut tries = 0;
+        super::lang_2040::blaze_nodes(&source, |parents, kind| {
+            if kind == TRY_EXPR {
+                assert!(parents.windows(3).any(|p| p == [WITH_EXPR, BLOCK_EXPR, STMT_LIST]), "{source}");
+                tries += 1;
+            }
+        });
+        assert_eq!(tries, expected, "{source}");
+    }
+}
+
+#[test]
+fn try_expression_is_the_inner_with_tail() {
+    use crate::SyntaxKind::{BLOCK_EXPR, FN, SOURCE_FILE, STMT_LIST, TRY_EXPR, WITH_EXPR};
+
+    let source = "fn load() { with alloc = provider { with alloc = inner { read()? } } }";
+    let mut tries = 0;
+    super::lang_2040::blaze_nodes(source, |parents, kind| {
+        if kind == TRY_EXPR {
+            assert_eq!(parents, &[
+                SOURCE_FILE, FN, BLOCK_EXPR, STMT_LIST,
+                WITH_EXPR, BLOCK_EXPR, STMT_LIST,
+                WITH_EXPR, BLOCK_EXPR, STMT_LIST,
+            ]);
+            tries += 1;
+        }
+    });
+    assert_eq!(tries, 1);
+}
+
+#[test]
 fn region_stmt_and_in_region_type() {
     let tree = clean("fn build() -> Ast in out using out: &Arena { region tmp = Arena::new(); let v: Vec<u32> in tmp = Vec::new(); v }");
     assert_eq!(tree.iter().filter(|it| *it == "REGION_STMT").count(), 1, "{tree:#?}");

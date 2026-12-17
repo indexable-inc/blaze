@@ -23,7 +23,7 @@ use blaze_own::{Alloc, cap::Vec};
 use crate::scratch::{Guarded, guard};
 pub use blaze_surface::{Edition, Range};
 pub(crate) use crate::parser_edition;
-pub use self::view::{BodyRange, Columns, Head, TextAt, ZirBody, ZirBodyView, head};
+pub use self::view::{BodyRange, Columns, FnResultError, Head, TextAt, ZirBody, ZirBodyView, head};
 pub use self::expand::{BodyCall, BodyOut, CallInput, CfgNotKnown, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, Expansions, InputMarks, LocalForm, LocalMacro};
 pub use self::form::{
     Arm, Attr, AttrMeta, BadRow, BinOp, BindAnn, BlockKind, Bound, BoundMods, CallArgLabel, CfgRead,
