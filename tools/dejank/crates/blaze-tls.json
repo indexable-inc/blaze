@@ -1,6 +1,7 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
+  "lane": "H314",
   "wave": 4,
   "last_pr": 4102,
   "fixed": [
@@ -88,6 +89,20 @@
       "files": [
         "crates/blaze-tls/src/record.rs"
       ]
+    },
+    {
+      "lane": "H314",
+      "severity": "P2",
+      "summary": "Replace 9 split_at calls, 7 split_at_mut calls and one direct record header slice.",
+      "mechanism": "Use checked ranges and preserve existing error paths for TLS records, handshake messages, QUIC tickets and X.509 parsing.",
+      "files": [
+        "crates/blaze-tls/src/handshake.rs",
+        "crates/blaze-tls/src/lib.rs",
+        "crates/blaze-tls/src/quic_keys.rs",
+        "crates/blaze-tls/src/record.rs",
+        "crates/blaze-tls/src/server.rs",
+        "crates/blaze-tls/src/x509.rs"
+      ]
     }
   ],
   "open": [],
@@ -103,6 +118,7 @@
     "Unconditional #![no_std] and #![forbid(unsafe_code)] with zero unsafe blocks and zero dependency on non-cryptographic blaze-rng (#3936, #3982).",
     "All production TLS, QUIC key-schedule, and X.509 modules hold zero panics/asserts, zero direct indexing, bounded HKDF/reassembly/chain limits, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 rejects exhausted record sequences without touching buffers and preserves inclusive certificate validity endpoints.",
-    "H276 static audit. Reviewed PQC, Ed25519 and SHA-256 calls. Repo-wide searches found no stale QuicPacketKeys sealing or packet_nonce callers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
+    "H276 static audit. Reviewed PQC, Ed25519 and SHA-256 calls. Repo-wide searches found no stale QuicPacketKeys sealing or packet_nonce callers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static sign-off. All six safe-by-default rules passed production review. The crate forbids unsafe code. No listed Stage-0 traps were found in production or test sources. No compilation or tests ran."
   ]
 }

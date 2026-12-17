@@ -113,7 +113,8 @@ impl<'a> FrameCodec<'a> {
         }
     }
 
-    fn receive(&mut self, mut bytes: &[u8]) -> Result<(), FrameError> {
+    fn receive(&mut self, bytes: &[u8]) -> Result<(), FrameError> {
+        let mut input = Cursor { data: bytes };
         // Allow space for both the backlog and a consumed prefix of at most its size.
         let wire_max = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
         let frame_max = isize::MAX.unsigned_abs().checked_div(4).ok_or(FrameError::Truncated)?;
@@ -149,26 +150,25 @@ impl<'a> FrameCodec<'a> {
                     HEADER
                 }
             };
-            if bytes.is_empty() {
+            if input.data.is_empty() {
                 return Ok(());
             }
             let queued = self.rx.len().checked_sub(self.head).ok_or(FrameError::Truncated)?;
             let room = backlog.saturating_sub(queued);
             if room == 0 {
                 return Err(FrameError::PayloadTooLarge {
-                    len: queued.saturating_add(bytes.len()),
+                    len: queued.saturating_add(input.data.len()),
                     max: backlog,
                 });
             }
             let need = target.checked_sub(have).ok_or(FrameError::Truncated)?;
-            let n = need.min(bytes.len()).min(room);
-            let (part, rest) = bytes.split_at(n);
+            let n = need.min(input.data.len()).min(room);
+            let part = input.take(n)?;
             let result = with alloc = self.rx.alloc() { self.rx.data_mut().try_extend_from_slice(part) };
             result.map_err(|_| FrameError::PayloadTooLarge {
                 len: self.rx.len().saturating_add(n),
                 max: self.rx.capacity(),
             })?;
-            bytes = rest;
         }
     }
 
@@ -354,11 +354,9 @@ struct Cursor<'b> {
 
 impl<'b> Cursor<'b> {
     fn take(&mut self, n: usize) -> Result<&'b [u8], FrameError> {
-        if n > self.data.len() {
-            return Err(FrameError::Truncated);
-        }
-        let (s, rest) = self.data.split_at(n);
-        self.data = rest;
+        let data = self.data;
+        let s = data.get(..n).ok_or(FrameError::Truncated)?;
+        self.data = data.get(n..).ok_or(FrameError::Truncated)?;
         Ok(s)
     }
 

@@ -80,7 +80,7 @@ const MOST_BITS: usize = 30;
 
 /// The canonical code computed from [`LENS`].
 pub struct Canon {
-    /// Each symbol's code, right-aligned in `LENS[symbol]` bits.
+    /// Each symbol's code, right-aligned in the number of bits given by `LENS`.
     pub codes: [u32; 257],
     /// The first code of each length.
     pub first: [u32; MOST_BITS + 1],
@@ -92,12 +92,8 @@ pub struct Canon {
     pub sorted: [u16; 257],
 }
 
-/// The code, computed once at compile time. Only this initializer indexes arrays
-/// directly, with the fixed Appendix B lengths and symbol count.
-#[expect(
-    blaze::as_cast,
-    reason = "a const initializer: `From` is not const; each cast widens or takes a value below 257"
-)]
+/// The code, computed once at compile time. Walk the per-length rows together,
+/// consuming one sorted slot for each symbol of the current length.
 pub const CANON: Canon = {
     let mut c = Canon {
         codes: [0; 257],
@@ -107,22 +103,29 @@ pub const CANON: Canon = {
         sorted: [0; 257],
     };
     let mut code: u32 = 0;
-    let mut k: usize = 0;
-    let mut len: usize = 1;
-    while len <= MOST_BITS {
-        c.first[len] = code;
-        c.offset[len] = k as u16;
-        let mut symbol: usize = 0;
-        while symbol < 257 {
-            if LENS[symbol] as usize == len {
-                c.codes[symbol] = code;
-                c.sorted[k] = symbol as u16;
+    let mut k = 0u16;
+    let mut len = 0u8;
+    let mut sorted: &mut [u16] = &mut c.sorted;
+    let mut rows: (&mut [u32], &mut [u16], &mut [u32]) = (&mut c.first, &mut c.offset, &mut c.count);
+    while let ([first, more_first @ ..], [offset, more_offset @ ..], [count, more_count @ ..]) = rows {
+        *first = code;
+        *offset = k;
+        let mut symbol = 0u16;
+        let mut entries: (&[u8], &mut [u32]) = (&LENS, &mut c.codes);
+        while let ([length, lengths @ ..], [slot, slots @ ..]) = entries {
+            if *length == len {
+                let [next, tail @ ..] = sorted else { break };
+                *slot = code;
+                *next = symbol;
+                sorted = tail;
                 k += 1;
                 code += 1;
-                c.count[len] += 1;
+                *count += 1;
             }
+            entries = (lengths, slots);
             symbol += 1;
         }
+        rows = (more_first, more_offset, more_count);
         code <<= 1;
         len += 1;
     }

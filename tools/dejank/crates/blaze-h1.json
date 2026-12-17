@@ -1,6 +1,7 @@
 {
   "crate": "blaze-h1",
   "status": "clean",
+  "lane": "H314",
   "wave": 4,
   "last_pr": 4102,
   "fixed": [
@@ -51,6 +52,15 @@
       "files": [
         "crates/blaze-h1/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H314",
+      "severity": "P1",
+      "summary": "Replace three response trimming calls for Stage-0 compatibility.",
+      "mechanism": "Use slice patterns to trim spaces and horizontal tabs from header values and Connection tokens.",
+      "files": [
+        "crates/blaze-h1/src/response.rs"
+      ]
     }
   ],
   "open": [],
@@ -64,6 +74,7 @@
     "Redirect scheme restrictions and HTTPS downgrade refusal enforce transport security invariants (#3913).",
     "Production HTTP/1.1 request, response, and redirect paths hold zero panics, zero direct indexing, zero narrowing casts, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 allows tabs in field values while preserving strict status separators and header names.",
-    "H276 static audit. HTTP/3 uses the exported valid_authority predicate at all three call sites. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
+    "H276 static audit. HTTP/3 uses the exported valid_authority predicate at all three call sites. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static review. Field validation admits only space and horizontal tab among ASCII whitespace, so OWS trimming preserves header values and Connection token handling. No compilation or tests ran."
   ]
 }

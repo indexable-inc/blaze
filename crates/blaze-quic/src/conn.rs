@@ -54,9 +54,20 @@ const DATAGRAM_ENTRY_OVERHEAD: usize = 16;
 /// Packet number space index (RFC 9000 §12.3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PnSpaceId {
-    Initial = 0,
-    Handshake = 1,
-    AppData = 2,
+    Initial,
+    Handshake,
+    AppData,
+}
+
+impl PnSpaceId {
+    #[blaze::pure]
+    const fn index(self) -> usize {
+        match self {
+            Self::Initial => 0,
+            Self::Handshake => 1,
+            Self::AppData => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -266,7 +277,9 @@ impl<'a> CryptoRecv<'a> {
             return Err(TransportErrorCode::PROTOCOL_VIOLATION);
         }
         // Reject far-future gaps beyond the bounded CRYPTO buffer window.
-        if end.saturating_sub(self.next_offset) > MAX_CRYPTO_BUFFER_BYTES as u64 {
+        let window = u64::try_from(MAX_CRYPTO_BUFFER_BYTES)
+            .map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
+        if end.saturating_sub(self.next_offset) > window {
             return Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED);
         }
         let (eff_off, eff_data) = if offset < self.next_offset {
@@ -1480,7 +1493,7 @@ impl<'a> Connection<'a> {
                 continue;
             }
             if let Some(t) = space.last_ack_eliciting_sent() {
-                let include_delay = space_idx == PnSpaceId::AppData as usize && self.handshake_confirmed;
+                let include_delay = space_idx == PnSpaceId::AppData.index() && self.handshake_confirmed;
                 if let Some(due) = t.checked_add(probe_delay(include_delay)) {
                     if best.map_or(true, |(_, cur)| due < cur) {
                         best = Some((space_idx, due));
@@ -1697,14 +1710,14 @@ impl<'a> Connection<'a> {
         self.retry = Some(AcceptedRetry { source_connection_id: scid, token: saved_token });
         // Only the server's first Initial locks its SCID, which can differ from Retry.
         self.remote_cid = scid;
-        self.discard_space(PnSpaceId::Initial as usize);
+        self.discard_space(PnSpaceId::Initial.index());
         self.initial_keys = Some(derive_initial_keys(scid.as_bytes(), true));
         let Some(initial) = self.crypto_send.first_mut() else { return };
         initial.next_send = 0;
 
         // RFC 9002 §6.3. Forget outstanding sends without congestion loss.
         // Reuse the exact ClientHello and 0-RTT keys, never packet numbers.
-        let Some(app) = self.spaces.get_mut(PnSpaceId::AppData as usize) else { return };
+        let Some(app) = self.spaces.get_mut(PnSpaceId::AppData.index()) else { return };
         app.ping_needed = false;
         app.loss_time = None;
         let sent = core::mem::replace(&mut app.sent, BTreeMap::new_in(self.alloc));
@@ -1829,7 +1842,7 @@ impl<'a> Connection<'a> {
                                 continue;
                             }
                             let Some(keys) = self.initial_keys.as_ref() else { continue };
-                            let Some(sp) = self.spaces.get(PnSpaceId::Initial as usize) else { break };
+                            let Some(sp) = self.spaces.get(PnSpaceId::Initial.index()) else { break };
                             let largest = sp.largest_recv_pn;
                             let opened = match unprotect_and_open(
                                 &mut pkt_buf,
@@ -1853,7 +1866,7 @@ impl<'a> Connection<'a> {
                                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
                                 break;
                             };
-                            let Some(sp) = self.spaces.get_mut(PnSpaceId::Initial as usize) else { break };
+                            let Some(sp) = self.spaces.get_mut(PnSpaceId::Initial.index()) else { break };
                             if !sp.record_recv(opened.pn, now) {
                                 continue;
                             }
@@ -1900,7 +1913,7 @@ impl<'a> Connection<'a> {
                         }
                         LongPacketType::Handshake => {
                             let Some(keys) = self.handshake_keys.as_ref() else { continue };
-                            let Some(sp) = self.spaces.get(PnSpaceId::Handshake as usize) else { break };
+                            let Some(sp) = self.spaces.get(PnSpaceId::Handshake.index()) else { break };
                             let largest = sp.largest_recv_pn;
                             let opened = match unprotect_and_open(
                                 &mut pkt_buf,
@@ -1924,7 +1937,7 @@ impl<'a> Connection<'a> {
                                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
                                 break;
                             };
-                            let Some(sp) = self.spaces.get_mut(PnSpaceId::Handshake as usize) else { break };
+                            let Some(sp) = self.spaces.get_mut(PnSpaceId::Handshake.index()) else { break };
                             if !sp.record_recv(opened.pn, now) {
                                 continue;
                             }
@@ -1933,7 +1946,7 @@ impl<'a> Connection<'a> {
                             if self.side == Side::Server {
                                 self.addr_validated = true;
                                 if self.initial_keys.is_some() {
-                                    self.discard_space(PnSpaceId::Initial as usize);
+                                    self.discard_space(PnSpaceId::Initial.index());
                                 }
                             }
                             self.last_activity = now;
@@ -1955,7 +1968,7 @@ impl<'a> Connection<'a> {
                         continue;
                     }
                     let Some(keys) = self.one_rtt_keys.as_ref() else { continue };
-                    let Some(sp) = self.spaces.get(PnSpaceId::AppData as usize) else { break };
+                    let Some(sp) = self.spaces.get(PnSpaceId::AppData.index()) else { break };
                     let largest = sp.largest_recv_pn;
                     let opened = match unprotect_and_open(
                         &mut pkt_buf,
@@ -2052,7 +2065,7 @@ impl<'a> Connection<'a> {
                         self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
                         break;
                     };
-                    let Some(sp) = self.spaces.get_mut(PnSpaceId::AppData as usize) else { break };
+                    let Some(sp) = self.spaces.get_mut(PnSpaceId::AppData.index()) else { break };
                     if !sp.record_recv(opened.pn, now) {
                         continue;
                     }
@@ -2105,7 +2118,7 @@ impl<'a> Connection<'a> {
 
     fn process_one_0rtt_packet(&mut self, now: Duration, pn_offset: usize, pkt_buf: &mut [u8]) {
         let Some(keys) = self.zero_rtt_keys.as_ref() else { return };
-        let Some(sp) = self.spaces.get(PnSpaceId::AppData as usize) else { return };
+        let Some(sp) = self.spaces.get(PnSpaceId::AppData.index()) else { return };
         let largest = sp.largest_recv_pn;
         let opened = match unprotect_and_open(pkt_buf, pn_offset, true, largest, keys) {
             Ok(o) => o,
@@ -2123,7 +2136,7 @@ impl<'a> Connection<'a> {
             self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
             return;
         };
-        let Some(sp) = self.spaces.get_mut(PnSpaceId::AppData as usize) else { return };
+        let Some(sp) = self.spaces.get_mut(PnSpaceId::AppData.index()) else { return };
         if !sp.record_recv(opened.pn, now) {
             return;
         }
@@ -2223,7 +2236,7 @@ impl<'a> Connection<'a> {
                     return consumed_nonce;
                 }
                 Frame::Ack(ack) => {
-                    if let Err(code) = self.on_ack(space as usize, now, &ack) {
+                    if let Err(code) = self.on_ack(space.index(), now, &ack) {
                         self.close_transport(now, code, b"invalid ACK frame");
                         return consumed_nonce;
                     }
@@ -2323,7 +2336,7 @@ impl<'a> Connection<'a> {
                     if !self.handshake_confirmed {
                         self.handshake_confirmed = true;
                         self.prepare_next_phase();
-                        self.discard_space(PnSpaceId::Handshake as usize);
+                        self.discard_space(PnSpaceId::Handshake.index());
                     }
                 }
                 Frame::Datagram { data, encoded_len } => {
@@ -2384,7 +2397,7 @@ impl<'a> Connection<'a> {
         }
 
         if ack_eliciting {
-            let Some(sp) = self.spaces.get_mut(space as usize) else {
+            let Some(sp) = self.spaces.get_mut(space.index()) else {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"missing ACK space");
                 return consumed_nonce;
             };
@@ -2640,7 +2653,7 @@ impl<'a> Connection<'a> {
                 self.peer_max_data = self.peer_params.initial_max_data;
                 // Release bytes_in_flight for discarded 0-RTT packets before removing them.
                 let mut discarded_bytes = 0usize;
-                let Some(app) = self.spaces.get_mut(PnSpaceId::AppData as usize) else {
+                let Some(app) = self.spaces.get_mut(PnSpaceId::AppData.index()) else {
                     self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"missing application space");
                     return;
                 };
@@ -2667,7 +2680,7 @@ impl<'a> Connection<'a> {
                 if self.is_closed() {
                     return;
                 }
-                self.discard_space(PnSpaceId::Handshake as usize);
+                self.discard_space(PnSpaceId::Handshake.index());
             }
             // Reset idle clock on handshake completion and emit Connected!
             self.last_activity = now;
@@ -2771,7 +2784,7 @@ impl<'a> Connection<'a> {
                 self.has_rtt_sample = true;
             } else {
                 self.min_rtt = self.min_rtt.min(latest);
-                let ack_delay = if space_idx == PnSpaceId::AppData as usize && self.handshake_confirmed {
+                let ack_delay = if space_idx == PnSpaceId::AppData.index() && self.handshake_confirmed {
                     let exponent = u32::try_from(self.peer_params.ack_delay_exponent.min(20))
                         .map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
                     let ack_delay_us = ack.delay.saturating_mul(2u64.saturating_pow(exponent));
@@ -3267,7 +3280,7 @@ impl<'a> Connection<'a> {
                     }
                 };
                 if let Some(keys) = keys {
-                    let pn = self.spaces.get(space as usize)?.next_pn;
+                    let pn = self.spaces.get(space.index())?.next_pn;
                     if pn <= MAX_PACKET_NUMBER
                         && (!self.handshake_confirmed || space == PnSpaceId::AppData)
                     {
@@ -3276,7 +3289,7 @@ impl<'a> Connection<'a> {
                 }
             };
             let code = *code;
-            self.spaces.get_mut(space as usize)?.next_pn = pn.checked_add(1)?;
+            self.spaces.get_mut(space.index())?.next_pn = pn.checked_add(1)?;
             let limit = if space == PnSpaceId::Initial {
                 self.initial_frame_limit(self.initial_token().len())
             } else {
@@ -3352,9 +3365,9 @@ impl<'a> Connection<'a> {
         }
 
         // 3. Handshake packet (if Handshake keys exist and anything pending).
-        let handshake = self.spaces.get(PnSpaceId::Handshake as usize)?;
+        let handshake = self.spaces.get(PnSpaceId::Handshake.index())?;
         if self.handshake_keys.is_some()
-            && (self.crypto_send.get(PnSpaceId::Handshake as usize)?.has_pending()
+            && (self.crypto_send.get(PnSpaceId::Handshake.index())?.has_pending()
                 || handshake.ack_needed
                 || handshake.ping_needed)
         {
@@ -3397,7 +3410,7 @@ impl<'a> Connection<'a> {
         out: &mut Vec<u8, A>,
     ) -> Option<Transmit> {
         let start = out.len();
-        let space_idx = space as usize;
+        let space_idx = space.index();
         let frame_limit = if ty == LongPacketType::Initial {
             self.initial_frame_limit(self.initial_token().len())
         } else {
@@ -3525,7 +3538,7 @@ impl<'a> Connection<'a> {
         // RFC 9001 §4.9.1: Client discards Initial keys when sending its first Handshake packet.
         if ty == LongPacketType::Handshake && self.side == Side::Client && self.initial_keys.is_some()
         {
-            self.discard_space(PnSpaceId::Initial as usize);
+            self.discard_space(PnSpaceId::Initial.index());
         }
         Some(Transmit { destination: self.remote, size })
     }
@@ -3537,7 +3550,7 @@ impl<'a> Connection<'a> {
         out: &mut Vec<u8, A>,
     ) -> Option<Transmit> {
         let start = out.len();
-        let space_idx = PnSpaceId::AppData as usize;
+        let space_idx = PnSpaceId::AppData.index();
         let state = self.spaces.get_mut(space_idx)?;
         let pn = state.next_pn;
         if pn > MAX_PACKET_NUMBER {

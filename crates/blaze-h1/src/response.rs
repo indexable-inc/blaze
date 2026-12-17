@@ -325,7 +325,7 @@ impl<A: Allocator> Response<A> {
         for (name, value) in self.headers() {
             if name.eq_ignore_ascii_case(b"connection") {
                 for token in value.split(|&b| b == b',') {
-                    let token = token.trim_ascii();
+                    let token = strip_trailing_ows(skip_ows(token));
                     close |= token.eq_ignore_ascii_case(b"close");
                     keep_alive |= token.eq_ignore_ascii_case(b"keep-alive");
                 }
@@ -627,10 +627,10 @@ impl<A: Allocator> Response<A> {
             let (name, raw) = field_parts(line)?;
             let colon = start.checked_add(name.len()).ok_or(Why::HeaderLine)?;
             // read_line permits only SP and HTAB among ASCII whitespace in the value.
-            let trimmed = raw.trim_ascii_start();
+            let trimmed = skip_ows(raw);
             let lead = raw.len().checked_sub(trimmed.len()).ok_or(Why::HeaderLine)?;
             let v0 = colon.checked_add(1).and_then(|n| n.checked_add(lead)).ok_or(Why::HeaderLine)?;
-            let v1 = v0.checked_add(trimmed.trim_ascii_end().len()).ok_or(Why::HeaderLine)?;
+            let v1 = v0.checked_add(strip_trailing_ows(trimmed).len()).ok_or(Why::HeaderLine)?;
             self.fields
                 .try_push(Field {
                     name: (field_offset(start)?, field_offset(colon)?),
@@ -777,6 +777,13 @@ fn field_parts(line: &[u8]) -> Result<(&[u8], &[u8]), Why> {
 fn skip_ows(mut rest: &[u8]) -> &[u8] {
     while let [b' ' | b'\t', tail @ ..] = rest {
         rest = tail;
+    }
+    rest
+}
+
+fn strip_trailing_ows(mut rest: &[u8]) -> &[u8] {
+    while let [prefix @ .., b' ' | b'\t'] = rest {
+        rest = prefix;
     }
     rest
 }

@@ -1,6 +1,7 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
+  "lane": "H314",
   "wave": 4,
   "last_pr": 4102,
   "fixed": [
@@ -77,6 +78,17 @@
         "crates/blaze-h2/src/frame.rs",
         "crates/blaze-h2/src/hpack/huffman.rs"
       ]
+    },
+    {
+      "lane": "H314",
+      "severity": "P1",
+      "summary": "Remove four frame splits, six direct Huffman table accesses and three integer casts.",
+      "mechanism": "Use checked ranges for incoming frames, bounded chunks for header blocks and slice patterns with native-width counters for the compile-time HPACK table.",
+      "files": [
+        "crates/blaze-h2/src/conn.rs",
+        "crates/blaze-h2/src/frame.rs",
+        "crates/blaze-h2/src/hpack/huffman.rs"
+      ]
     }
   ],
   "open": [],
@@ -90,6 +102,7 @@
     "Exhaustive stream state transitions and strict pseudo-header/Content-Length validation enforce RFC 9113 conformance (#3913).",
     "All 15 production modules hold zero panics, zero unchecked runtime indexing/slicing, bounded stream/output queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 limits control floods and caps HPACK metadata independently of header bytes.",
-    "H276 static audit. ControlFlood has error code and display coverage. No stale reset budget callers found. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
+    "H276 static audit. ControlFlood has error code and display coverage. No stale reset budget callers found. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
+    "H314 static sign-off. All six production rules pass review. Unsafe code is forbidden and no listed Stage-0 traps appear in production or test sources. No compilation or tests ran."
   ]
 }

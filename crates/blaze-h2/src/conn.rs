@@ -1083,11 +1083,10 @@ impl<'a> Connection<'a> {
         if !self.inbuf.is_empty() {
             if self.inbuf.len() < HEADER_LEN {
                 let needed = HEADER_LEN.saturating_sub(self.inbuf.len());
-                if needed > input.len() {
+                let (Some(prefix), Some(rest)) = (input.get(..needed), input.get(needed..)) else {
                     with alloc = self.alloc { self.inbuf.try_extend_from_slice(input) }?;
                     return Ok(());
-                }
-                let (prefix, rest) = input.split_at(needed);
+                };
                 with alloc = self.alloc { self.inbuf.try_extend_from_slice(prefix) }?;
                 input = rest;
             }
@@ -1097,11 +1096,10 @@ impl<'a> Connection<'a> {
             let header = frame::parse_header(head);
             let total = self.frame_len(header)?;
             let needed = total.checked_sub(self.inbuf.len()).ok_or_else(|| bad_length(header))?;
-            if needed > input.len() {
+            let (Some(prefix), Some(rest)) = (input.get(..needed), input.get(needed..)) else {
                 with alloc = self.alloc { self.inbuf.try_extend_from_slice(input) }?;
                 return Ok(());
-            }
-            let (prefix, rest) = input.split_at(needed);
+            };
             with alloc = self.alloc { self.inbuf.try_extend_from_slice(prefix) }?;
             input = rest;
             let buf = core::mem::replace(&mut self.inbuf, Buffer::new_in(self.alloc));
@@ -1114,9 +1112,9 @@ impl<'a> Connection<'a> {
         while let Some(Ok(head)) = input.get(..HEADER_LEN).map(<&[u8; HEADER_LEN]>::try_from) {
             let header = frame::parse_header(head);
             let total = self.frame_len(header)?;
-            if total > input.len() { break; }
-            let (frame, rest) = input.split_at(total);
-            self.frame(header, frame.get(HEADER_LEN..).ok_or_else(|| bad_length(header))?)?;
+            let Some(rest) = input.get(total..) else { break };
+            let payload = input.get(HEADER_LEN..total).ok_or_else(|| bad_length(header))?;
+            self.frame(header, payload)?;
             input = rest;
         }
         if !input.is_empty() {

@@ -31,7 +31,8 @@ impl VarInt {
     #[inline]
     #[must_use]
     pub const fn from_u32(v: u32) -> Self {
-        Self(v as u64)
+        let [a, b, c, d] = v.to_be_bytes();
+        Self(u64::from_be_bytes([0, 0, 0, 0, a, b, c, d]))
     }
 
     /// Construct from `u64`, refusing values `> 2^62 - 1`.
@@ -100,7 +101,7 @@ impl VarInt {
 impl From<u32> for VarInt {
     #[inline]
     fn from(v: u32) -> Self {
-        Self(u64::from(v))
+        Self::from_u32(v)
     }
 }
 

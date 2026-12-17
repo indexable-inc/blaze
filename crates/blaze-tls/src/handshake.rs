@@ -498,11 +498,8 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn read_exact(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], HandshakeError> {
-        if n > self.bytes.len() {
-            return Err(HandshakeError::MalformedMessage(what));
-        }
-        let (head, tail) = self.bytes.split_at(n);
-        self.bytes = tail;
+        let head = self.bytes.get(..n).ok_or(HandshakeError::MalformedMessage(what))?;
+        self.bytes = self.bytes.get(n..).ok_or(HandshakeError::MalformedMessage(what))?;
         Ok(head)
     }
 
@@ -1311,7 +1308,8 @@ impl HandshakeMachine {
                     .as_ref()
                     .ok_or(HandshakeError::InvalidKeyShare)?;
 
-                let (ct_slice, x_slice) = peer_share.split_at(MLKEM768_CT_LEN);
+                let ct_slice = peer_share.get(..MLKEM768_CT_LEN).ok_or(HandshakeError::InvalidKeyShare)?;
+                let x_slice = peer_share.get(MLKEM768_CT_LEN..).ok_or(HandshakeError::InvalidKeyShare)?;
                 let ct = MlKem768Ciphertext::from_bytes(ct_slice)
                     .map_err(|_| HandshakeError::InvalidKeyShare)?;
                 let peer_x: [u8; 32] =
