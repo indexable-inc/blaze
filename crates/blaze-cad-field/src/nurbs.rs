@@ -199,9 +199,9 @@ impl BezierCurve3 {
         dir.normalized()
     }
 
-    /// Approximate arc length by `steps` chord segments, saturating at the largest Length.
+    /// Approximate arc length by 1 to 2^20 chord segments, saturating at the largest Length.
     pub fn arc_length_approx(&self, steps: u32) -> Length {
-        let n = steps.max(1);
+        let n = steps.clamp(1, 1 << 20);
         let nf = f64::from(n);
         let mut prev = self.eval(0.0);
         let mut sum = 0.0;
@@ -254,6 +254,7 @@ fn knot_count(n: usize, degree: usize) -> Result<usize, CadError> {
 }
 
 /// Builds an open clamped uniform knot vector of length `num_ctrl + degree + 1` on `[0.0, 1.0]`.
+/// Generated knot vectors are limited to 2^20 knots (8 MiB).
 pub fn clamped_uniform_knots<'a>(
     num_ctrl: usize,
     degree: usize,
@@ -268,6 +269,9 @@ pub fn clamped_uniform_knots<'a>(
         return Err(bad("num_ctrl", Value::Count(n), "at least degree + 1"));
     }
     let m = knot_count(num_ctrl, degree)?;
+    if m > 1 << 20 {
+        return Err(bad("num_ctrl", Value::Count(u64::try_from(num_ctrl).unwrap_or(u64::MAX)), "at most 2^20 knots"));
+    }
     let interior = u32::try_from(num_ctrl - degree).map_err(|_| {
         bad("num_ctrl", Value::Count(u64::try_from(num_ctrl).unwrap_or(u64::MAX)), "span count fits in u32")
     })?;
@@ -337,7 +341,11 @@ impl<'s> NurbsCurve3<'s> {
         let mut lo = self.degree;
         let mut hi = self.control_points.len();
         let upper = u == self.knots[hi];
-        while hi - lo > 1 {
+        // Each bisection at least halves the number of interior knots.
+        for _ in 0..usize::BITS {
+            if hi - lo <= 1 {
+                break;
+            }
             let mid = lo + (hi - lo) / 2;
             let knot = self.knots[mid];
             if knot < u || (!upper && knot == u) {
@@ -351,7 +359,11 @@ impl<'s> NurbsCurve3<'s> {
 
     // In-place Cox-de Boor recurrence. Every denominator straddles the
     // selected nonempty span. Take ratios first to avoid reciprocal overflow.
-    fn basis_and_derivs(&self, u: f64, domain: (f64, f64)) -> Result<(usize, [f64; BASIS_CAP], [f64; BASIS_CAP]), CadError> {
+    fn basis_and_derivs<const DERIVATIVES: bool>(
+        &self,
+        u: f64,
+        domain: (f64, f64),
+    ) -> Result<(usize, [f64; BASIS_CAP], [f64; BASIS_CAP]), CadError> {
         if !u.is_finite() {
             return Err(bad("u", Value::Ratio(u), "finite curve parameter"));
         }
@@ -372,9 +384,12 @@ impl<'s> NurbsCurve3<'s> {
                     return Err(bad("knots", Value::Ratio(width), "positive finite basis denominator"));
                 }
                 let prev = basis[r];
-                if j == self.degree {
+                if DERIVATIVES && j == self.degree {
                     // Each degree p-1 basis contributes to two adjacent derivatives.
                     let term = (degree * prev) / width;
+                    if !term.is_finite() {
+                        return Err(bad("knots", Value::Ratio(u), "representable basis derivative at u"));
+                    }
                     deriv[r] -= term;
                     deriv[r + 1] = term;
                 }
@@ -389,7 +404,7 @@ impl<'s> NurbsCurve3<'s> {
     /// Evaluates the non-vanishing Cox-de Boor basis functions at `u` (returns `(span, basis)`
     /// where `basis[0..=degree]` sum to `1.0` — partition of unity).
     pub fn eval_basis(&self, u: f64) -> Result<(usize, [f64; BASIS_CAP]), CadError> {
-        let (span, basis, _) = self.basis_and_derivs(u, self.domain()?)?;
+        let (span, basis, _) = self.basis_and_derivs::<false>(u, self.domain()?)?;
         Ok((span, basis))
     }
 
@@ -402,7 +417,7 @@ impl<'s> NurbsCurve3<'s> {
     // Validate once per batch. span >= degree and span < control_points.len(),
     // so the entire local support is in both equally sized input slices.
     fn sample_validated(&self, u: f64, domain: (f64, f64)) -> Result<(Vec3, Vec3), CadError> {
-        let (span, basis, deriv) = self.basis_and_derivs(u, domain)?;
+        let (span, basis, deriv) = self.basis_and_derivs::<true>(u, domain)?;
         let start = span - self.degree;
         let mut scale = 0.0f64;
         // At clamped endpoints an inactive control point can have an arbitrarily
@@ -412,12 +427,12 @@ impl<'s> NurbsCurve3<'s> {
                 scale = scale.max(self.weights[start + k]);
             }
         }
+        if !(scale > 0.0 && scale.is_finite()) {
+            return Err(bad("weights", Value::Ratio(scale), "positive finite active weight"));
+        }
         let mut mass = [0.0f64; BASIS_CAP];
         let mut sum = 0.0;
         for k in 0..=self.degree {
-            if !deriv[k].is_finite() {
-                return Err(bad("knots", Value::Ratio(u), "representable basis derivative at u"));
-            }
             if basis[k] != 0.0 || deriv[k] != 0.0 {
                 let w = self.weights[start + k] / scale;
                 if w == 0.0 {
@@ -440,7 +455,11 @@ impl<'s> NurbsCurve3<'s> {
             if deriv[k] != 0.0 {
                 let point = length3_to_vec3(self.control_points[start + k]);
                 let w = self.weights[start + k] / scale;
-                dpos = dpos + (point - pos) * ((deriv[k] * w) / sum);
+                let coefficient = (deriv[k] * w) / sum;
+                if !coefficient.is_finite() {
+                    return Err(bad("derivative", Value::Ratio(coefficient), "finite rational derivative coefficient"));
+                }
+                dpos = dpos + (point - pos) * coefficient;
             }
         }
         for value in dpos.to_array() {

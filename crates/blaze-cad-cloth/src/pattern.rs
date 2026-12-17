@@ -17,7 +17,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::Writes;
 use blaze_units::Length;
 
-use crate::BytePut;
+use crate::{BytePut, MAX_ELEMENTS};
 use crate::fabric::Fabric;
 use crate::grain::FabricGrain;
 
@@ -66,6 +66,9 @@ impl Curve2D {
     /// Evaluate the curve at `t in [0, 1]`.
     #[inline]
     pub fn eval(&self, t: f64) -> Vec2 {
+        if !t.is_finite() {
+            return self.start();
+        }
         let u = 1.0 - t;
         match *self {
             Self::Line { p0, p1 } => p0 * u + p1 * t,
@@ -117,20 +120,39 @@ impl Curve2D {
 
     /// Sample `n + 1` points parameterized uniformly by arc length along this curve.
     pub fn eval_arc_fraction(&self, frac: f64) -> Vec2 {
-        if matches!(self, Self::Line { .. }) || frac <= 0.0 || frac >= 1.0 {
+        if !frac.is_finite() || frac <= 0.0 || frac >= 1.0 {
             return self.eval(frac.clamp(0.0, 1.0));
         }
+        // A common scale keeps squared chords finite without changing arc fractions.
+        let extent = |p: Vec2| p.x.abs().max(p.y.abs()).max(1.0);
+        let (scaled, scale) = match *self {
+            Self::Line { .. } => return self.eval(frac),
+            Self::Quad { p0, p1, p2 } => {
+                let scale = 1.0 / extent(p0).max(extent(p1)).max(extent(p2));
+                (Self::Quad { p0: p0 * scale, p1: p1 * scale, p2: p2 * scale }, scale)
+            }
+            Self::Cubic { p0, p1, p2, p3 } => {
+                let scale = 1.0 / extent(p0).max(extent(p1)).max(extent(p2)).max(extent(p3));
+                (Self::Cubic {
+                    p0: p0 * scale, p1: p1 * scale, p2: p2 * scale, p3: p3 * scale,
+                }, scale)
+            }
+        };
         const LUT: usize = 32;
         let mut cum = [0.0f64; LUT + 1];
-        let mut prev = self.start();
+        let mut prev = scaled.start();
         for i in 1..=LUT {
             let t = (i as f64) / (LUT as f64);
-            let cur = self.eval(t);
+            let cur = scaled.eval(t);
             cum[i] = cum[i - 1] + (cur - prev).length();
             prev = cur;
         }
         let total = cum[LUT];
-        if total <= 1e-12 {
+        if !total.is_finite() {
+            return self.eval(frac);
+        }
+        let tolerance = 1e-12 * scale;
+        if total <= tolerance {
             return self.start();
         }
         let target = frac * total;
@@ -139,7 +161,7 @@ impl Curve2D {
             lo += 1;
         }
         let seg = cum[lo + 1] - cum[lo];
-        let alpha = if seg > 1e-12 { (target - cum[lo]) / seg } else { 0.0 };
+        let alpha = if seg > tolerance { (target - cum[lo]) / seg } else { 0.0 };
         let t = ((lo as f64) + alpha) / (LUT as f64);
         self.eval(t)
     }
@@ -212,10 +234,26 @@ pub enum Wrap3D {
 
 impl Wrap3D {
     /// Map a 2D flat-pattern point `(u, v)` to its initial 3D pre-sewing position.
+    /// Returns the zero vector for an unrepresentable placement.
     pub fn map(&self, p: Vec2) -> Vec3 {
+        self.checked_map(p).unwrap_or(Vec3::ZERO)
+    }
+
+    pub(crate) fn checked_map(&self, p: Vec2) -> Option<Vec3> {
         let u = p.x;
         let v = p.y;
-        match *self {
+        let tapered = |radius: f64, taper: f64, minimum: f64| {
+            let value = radius + taper * v;
+            value.is_finite().then_some(value.max(minimum))
+        };
+        let angle = |center: f64, offset: f64, radius: f64| {
+            if !radius.is_finite() || !offset.is_finite() {
+                return None;
+            }
+            let theta = center + offset / radius.max(1e-4);
+            theta.is_finite().then_some(theta)
+        };
+        let point = match *self {
             Self::VerticalCylinder {
                 center_x,
                 center_z,
@@ -228,9 +266,9 @@ impl Wrap3D {
                 angle_center,
                 arc_radius,
             } => {
-                let theta = angle_center + (u - u_center) / arc_radius.max(1e-4);
-                let rx = (radius_x + taper_x * v).max(0.01);
-                let rz = (radius_z + taper_z * v).max(0.01);
+                let theta = angle(angle_center, u - u_center, arc_radius)?;
+                let rx = tapered(radius_x, taper_x, 0.01)?;
+                let rz = tapered(radius_z, taper_z, 0.01)?;
                 // glTF Y-up convention matching spacer.glb: front = -Z, right = +X, left = -X, back = +Z.
                 let x = center_x + rx * sin(theta);
                 let z = center_z - rz * cos(theta);
@@ -249,16 +287,17 @@ impl Wrap3D {
                 angle_center,
                 arc_radius,
             } => {
-                let ax = axis.normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
-                let ra_dir = (ref_radial - ax * ref_radial.dot(ax)).normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-                let rb_dir = ax.cross(ra_dir).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                let theta = angle_center + (u - u_center) / arc_radius.max(1e-4);
-                let ra = (radius_a + taper_a * v).max(0.008);
-                let rb = (radius_b + taper_b * v).max(0.008);
+                let ax = axis.normalized()?;
+                let ra_dir = (ref_radial - ax * ref_radial.dot(ax)).normalized()?;
+                let rb_dir = ax.cross(ra_dir).normalized()?;
+                let theta = angle(angle_center, u - u_center, arc_radius)?;
+                let ra = tapered(radius_a, taper_a, 0.008)?;
+                let rb = tapered(radius_b, taper_b, 0.008)?;
                 origin + ax * v + ra_dir * (ra * cos(theta)) + rb_dir * (rb * sin(theta))
             }
             Self::Planar { origin, u_axis, v_axis } => origin + u_axis * u + v_axis * v,
-        }
+        };
+        (point.x.is_finite() && point.y.is_finite() && point.z.is_finite()).then_some(point)
     }
 }
 
@@ -397,9 +436,8 @@ impl<'a> PanelSpec<'a> {
         // Count the endpoint in the same u32 domain as grid vertices. A saturated
         // segment total cannot represent a full side, even on a 64-bit host.
         let count = self.side_segments(side);
-        let vertices = count.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
-            what: "panel side", len: count as usize, additional: 1,
-        })?;
+        let vertices = count.checked_add(1).filter(|&n| n as usize <= MAX_ELEMENTS)
+            .ok_or(AllocFailure::CapacityOverflow { what: "panel side", len: count as usize, additional: 1 })?;
         points.try_reserve_exact(vertices as usize)?;
         for edge in self.side_edges(side) {
             let first = if points.is_empty() { 0 } else { 1 };
@@ -550,12 +588,23 @@ pub(crate) struct PatternIndex<'a> {
 
 impl<'a> PatternIndex<'a> {
     pub(crate) fn new(patterns: &'a PatternSet<'_>, alloc: Alloc<'a>) -> Result<Self, SeamEaseFinding> {
+        if patterns.panels.len() > MAX_ELEMENTS {
+            return Err(SeamEaseFinding::Alloc(AllocFailure::CapacityOverflow {
+                what: "pattern panels", len: 0, additional: patterns.panels.len(),
+            }));
+        }
         let mut index = Self { panels: Vec::new_in(alloc), edges: Vec::new_in(alloc) };
         for (i, panel) in patterns.panels.iter().enumerate() {
             crate::push(&mut index.panels, (panel.name, i)).map_err(SeamEaseFinding::Alloc)?;
             for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
                 let mut offset = 0u32;
-                for edge in panel.side_edges(side) {
+                let edges = panel.side_edges(side);
+                if edges.len() > MAX_ELEMENTS - index.edges.len() {
+                    return Err(SeamEaseFinding::Alloc(AllocFailure::CapacityOverflow {
+                        what: "pattern edges", len: index.edges.len(), additional: edges.len(),
+                    }));
+                }
+                for edge in edges {
                     if edge.segments == 0 {
                         return Err(SeamEaseFinding::InvalidEdge { panel: panel.name, edge: edge.name });
                     }
@@ -619,7 +668,7 @@ pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding>
         let lb = eb.curve.arc_length();
         // Length::m requires the scaled value to be strictly inside its nanometre grid.
         const GRID_END: f64 = 9.223_372_036_854_775e18;
-        if !la.is_finite() || !lb.is_finite() || la <= 0.0 || lb <= 0.0
+        if !la.is_finite() || !lb.is_finite() || la <= 1e-12 || lb <= 1e-12
             || la.max(lb) * 1e9 >= GRID_END || !seam.max_ease.is_finite() || seam.max_ease < 0.0
         {
             return Err(SeamEaseFinding::InvalidGeometry { seam: seam.name });
@@ -672,7 +721,20 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
     out.push_f64(height);
     out.push_str("\">\n<rect width=\"100%\" height=\"100%\" fill=\"#faf8f4\"/>\n");
 
+    // Panel names may share a single backing string but are escaped on every use.
+    let mut name_bytes = MAX_ELEMENTS;
+    let mut remaining = MAX_ELEMENTS;
     for (idx, panel) in patterns.panels.iter().enumerate() {
+        name_bytes = name_bytes.checked_sub(panel.name.len()).ok_or(AllocFailure::CapacityOverflow {
+            what: "SVG panel names", len: MAX_ELEMENTS - name_bytes, additional: panel.name.len(),
+        })?;
+        for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
+            let count = panel.side_segments(side) as usize;
+            remaining = remaining.checked_sub(count).and_then(|n| n.checked_sub(1))
+                .ok_or(AllocFailure::CapacityOverflow {
+                    what: "SVG pattern samples", len: MAX_ELEMENTS - remaining, additional: count.saturating_add(1),
+                })?;
+        }
         let col = idx % cols;
         let row = idx / cols;
         let ox = 40.0 + (col as f64) * cell_w + cell_w * 0.5;
@@ -687,20 +749,29 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
         let right = panel.sample_side(Side::Right, alloc)?;
         let top = panel.sample_side(Side::Top, alloc)?;
         let left = panel.sample_side(Side::Left, alloc)?;
+        let scale = 900.0; // 1 m -> 900 px (fits comfortably in cell)
+        // Leave room for centring, pixel scaling and rounding to hundredths.
+        let limit = f64::MAX / (scale * 400.0);
+        let mut valid = false;
         for p in bottom.iter().chain(right.iter()).chain(top.iter()).chain(left.iter()) {
+            valid = p.x.abs() <= limit && p.y.abs() <= limit;
+            if !valid {
+                break;
+            }
             min_u = min_u.min(p.x);
             max_u = max_u.max(p.x);
             min_v = min_v.min(p.y);
             max_v = max_v.max(p.y);
         }
-        let cu = 0.5 * (min_u + max_u);
-        let cv = 0.5 * (min_v + max_v);
-        let scale = 900.0; // 1 m -> 900 px (fits comfortably in cell)
+        if !valid {
+            out.push_str("<!-- omitted empty or unrepresentable panel -->\n");
+            continue;
+        }
+        let cu = 0.5 * min_u + 0.5 * max_u;
+        let cv = 0.5 * min_v + 0.5 * max_v;
 
         let colour = patterns.fabrics.get(panel.fabric_idx).map(|f| f.base_colour).unwrap_or([0.5, 0.5, 0.5]);
-        let r = (colour[0].clamp(0.0, 1.0) * 255.0) as u32;
-        let g = (colour[1].clamp(0.0, 1.0) * 255.0) as u32;
-        let b = (colour[2].clamp(0.0, 1.0) * 255.0) as u32;
+        let [r, g, b] = colour.map(|v| if v.is_finite() { (v.clamp(0.0, 1.0) * 255.0) as u32 } else { 0 });
 
         out.push_str("<path d=\"");
         let mut first = true;

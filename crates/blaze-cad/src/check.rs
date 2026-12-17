@@ -70,8 +70,9 @@ use crate::{DraftPlant, FitPlant, InterferencePlant, ModelError, OverhangPlant, 
 /// The checks' record layout; bumped when a verdict's meaning or a key's fields change, or when
 /// the same key can get another verdict (2: the wall is the inward chord; 3: [`min_wall`]'s
 /// samples are bracketed, so places once unsettled now settle; 4: incomplete normal probes remain open;
-/// 5: include search budgets, exact local directions, projection tolerance and assembly witness order).
-pub const CHECK_SCHEMA: u32 = 5;
+/// 5: include search budgets, exact local directions, projection tolerance and assembly witness order;
+/// 6: reject stalled subdivisions and degenerate projection steps).
+pub const CHECK_SCHEMA: u32 = 6;
 
 /// Minimum tape instruction count worth running `simplify` on during octree descent.
 const MIN_SIMPLIFY_INSTRS: usize = 16;
@@ -489,8 +490,8 @@ pub struct MinWallOpts<'s> {
     pub tolerance: Length = Length::nm(1_000),
     /// Cells the search may look at (rule 18).
     pub most_boxes: u64 = 1 << 24,
-    /// Field evaluations one sample's bracket and ray may take; a sample that spends them is
-    /// unsettled.
+    /// Field evaluations for one sample's bracket and ray, capped at 4096.
+    /// A sample that exhausts the budget is unsettled.
     pub most_steps_per_point: u32 = 1 << 12,
 }
 
@@ -511,6 +512,8 @@ const SPLIT_LEVELS: u32 = 4;
 /// The ray's least step is the wall over this: a gap in the material narrower across the ray
 /// can be missed.
 const RAY_STEPS: f64 = 1024.0;
+/// Covers the ray, Newton steps and bisections even across the full f64 exponent range.
+const MAX_PROBE_STEPS: u32 = 4096;
 
 /// The field at points, counted (the cost model's unit), with one sample's budget.
 struct Probe<'a, 't, 's> {
@@ -584,6 +587,9 @@ fn narrow(pr: &mut Probe<'_, '_, '_>, a: Vec3, va: f64, b: Vec3, tol: f64) -> Pr
     let (mut inn, mut out) = if va < 0.0 { (a, b) } else { (b, a) };
     while (out - inn).length() > tol {
         let mid = inn + (out - inn) * 0.5;
+        if mid == inn || mid == out {
+            return Projected::Spent;
+        }
         let Some(vm) = pr.f(mid) else { return Projected::Spent };
         if vm < 0.0 {
             inn = mid;
@@ -600,19 +606,27 @@ fn narrow(pr: &mut Probe<'_, '_, '_>, a: Vec3, va: f64, b: Vec3, tol: f64) -> Pr
 fn project(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, tol: f64, newton_only: bool) -> Projected {
     let c = cell.center();
     let reach = (cell.hi - cell.lo).length();
+    if !reach.is_finite() {
+        return Projected::Spent;
+    }
     let Some((v0, g0)) = pr.grad(c) else { return Projected::Spent };
     let (mut p, mut v, mut g) = (c, v0, g0);
+    let step = |p: Vec3, v: f64, g: Vec3| {
+        let gg = g.dot(g);
+        if !gg.is_finite() || gg < f64::MIN_POSITIVE || v.abs() > f64::MAX * gg.min(1.0) {
+            return None;
+        }
+        let q = p - g * (v / gg);
+        crate::region::finite_vec3(q).then_some(q)
+    };
     if newton_only {
         // PLANTED: Newton's steps alone, until the budget is spent.
         loop {
             if v.abs() <= tol {
                 return Projected::At(OnSurface { p, g });
             }
-            let gg = g.dot(g);
-            if !(gg > 0.0 && gg.is_finite() && v.is_finite()) {
-                return Projected::Spent;
-            }
-            p = p - g * (v / gg);
+            let Some(q) = step(p, v, g) else { return Projected::Spent };
+            p = q;
             let Some((vq, gq)) = pr.grad(p) else { return Projected::Spent };
             (v, g) = (vq, gq);
         }
@@ -621,11 +635,7 @@ fn project(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, tol: f64, newton_only: bool
         if v.abs() <= tol {
             return Projected::At(OnSurface { p, g });
         }
-        let gg = g.dot(g);
-        if !(gg > 0.0 && gg.is_finite() && v.is_finite()) {
-            break;
-        }
-        let q = p - g * (v / gg);
+        let Some(q) = step(p, v, g) else { break };
         // A step out of the cell's reach (or not finite) finds no sample of this cell.
         if !((q - c).length() <= reach) {
             break;
@@ -659,7 +669,7 @@ fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant:
     };
     let p = s.p;
     let gl = s.g.length();
-    if !(gl > 0.0 && gl.is_finite()) {
+    if !(gl > f64::EPSILON && gl.is_finite()) {
         return Sample::Open;
     }
     let inward = s.g * (-1.0 / gl);
@@ -702,6 +712,9 @@ fn wall_at(pr: &mut Probe<'_, '_, '_>, cell: &Aabb3, wall: f64, tol: f64, plant:
     if left > tol {
         while b - a > tol {
             let mid = a + (b - a) / 2.0;
+            if mid == a || mid == b {
+                return Sample::Open;
+            }
             let Some(f) = pr.f(p + inward * mid) else { return Sample::Open };
             if f >= 0.0 {
                 b = mid;
@@ -856,7 +869,7 @@ fn walk_surface<'s, W>(
                         .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
                 }
                 let child_tape = active_tape(s_tape, &frames);
-                let (kids, n) = split(&c);
+                let (kids, n) = split(&c)?;
                 if most_boxes - boxes >= n as u64 {
                     batch_eval_centers(child_tape, &kids[..n], &mut vals, sc)?;
                     points = points.saturating_add(n as u64);
@@ -884,7 +897,7 @@ fn walk_surface<'s, W>(
             Some(extra) => tape_for_box(s_tape, &frames, &Aabb3::around(c.center(), Vec3::splat(reach + extra))),
             None => s_tape,
         };
-        let mut pr = Probe { t, sc, points, used: 0, most: most_steps };
+        let mut pr = Probe { t, sc, points, used: 0, most: most_steps.min(MAX_PROBE_STEPS) };
         let res = sample(&mut pr, &c)?;
         points = pr.points;
         match res {
@@ -893,7 +906,7 @@ fn walk_surface<'s, W>(
                 return Ok(Checked { verdict: Verdict::Found(found), key, boxes, samples, points });
             }
             CellResult::Refine if side > floor => {
-                let (kids, n) = split(&c);
+                let (kids, n) = split(&c)?;
                 for k in &kids[..n] {
                     stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
                 }
@@ -1272,7 +1285,7 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
                 .try_push(TapeFrame { tape, region: c, stack_base: stack.len() })
                 .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
         }
-        let (kids, n) = split(&c);
+        let (kids, n) = split(&c)?;
         for k in &kids[..n] {
             push(&mut stack, *k)?;
         }
@@ -1399,7 +1412,7 @@ fn min_along(
         if (ub.is_finite() && node.side <= tol * 0.25) || node.side <= 1e-9 {
             continue;
         }
-        let (kids, n) = split(&node.b);
+        let (kids, n) = split(&node.b)?;
         for k in &kids[..n] {
             let klb = box_dot(k.lo, k.hi, u);
             if klb >= ub {
@@ -1420,9 +1433,7 @@ fn min_along(
 /// on primitives like `Cone` that compute `±sqrt(dx^2 + dy^2)`), and falls back to central
 /// differences at `eps` if AD vanished right on an exact zero of `sqrt`.
 fn surface_normal(pr: &mut Probe<'_, '_, '_>, s: &OnSurface, eps: f64) -> Option<Vec3> {
-    let gl = s.g.length();
-    if gl > 0.0 && gl.is_finite() {
-        let mut n = s.g * (1.0 / gl);
+    if let Some(mut n) = s.g.normalized() {
         let fp = pr.f(s.p + n * eps)?;
         let fm = pr.f(s.p - n * eps)?;
         if fp < 0.0 && fm > 0.0 {
@@ -1433,9 +1444,7 @@ fn surface_normal(pr: &mut Probe<'_, '_, '_>, s: &OnSurface, eps: f64) -> Option
     let fx = pr.f(s.p + Vec3::new(eps, 0.0, 0.0))? - pr.f(s.p - Vec3::new(eps, 0.0, 0.0))?;
     let fy = pr.f(s.p + Vec3::new(0.0, eps, 0.0))? - pr.f(s.p - Vec3::new(0.0, eps, 0.0))?;
     let fz = pr.f(s.p + Vec3::new(0.0, 0.0, eps))? - pr.f(s.p - Vec3::new(0.0, 0.0, eps))?;
-    let fd = Vec3::new(fx, fy, fz);
-    let fl = fd.length();
-    if fl > 0.0 && fl.is_finite() { Some(fd * (1.0 / fl)) } else { None }
+    Vec3::new(fx, fy, fz).normalized()
 }
 
 fn normalize_dir(dir: [f64; 3], function: &'static str, arg: &'static str) -> Result<Vec3, ModelError> {
@@ -1606,7 +1615,8 @@ pub struct OverhangOpts<'s> {
     pub tolerance: Length = Length::nm(1_000),
     /// Cells the search may look at (rule 18).
     pub most_boxes: u64 = 1 << 24,
-    /// Field evaluations one sample's projection may take; a sample that spends them is unsettled.
+    /// Field evaluations for one sample's projection, capped at 4096.
+    /// A sample that exhausts the budget is unsettled.
     pub most_steps_per_point: u32 = 1 << 12,
 }
 
@@ -1688,7 +1698,8 @@ pub struct DraftOpts<'s> {
     pub tolerance: Length = Length::nm(1_000),
     /// Cells the search may look at (rule 18).
     pub most_boxes: u64 = 1 << 24,
-    /// Field evaluations one sample's projection may take; a sample that spends them is unsettled.
+    /// Field evaluations for one sample's projection, capped at 4096.
+    /// A sample that exhausts the budget is unsettled.
     pub most_steps_per_point: u32 = 1 << 12,
 }
 
@@ -1760,11 +1771,20 @@ fn push(stack: &mut Vec<Aabb3, Alloc<'_>>, b: Aabb3) -> Result<(), ModelError> {
 
 /// The cell cut at the middle of each axis at least half as long as its longest (so cells stay
 /// near cubes however flat the start): two, four or eight children, in a fixed order.
-pub(crate) fn split(b: &Aabb3) -> ([Aabb3; 8], usize) {
+fn split(b: &Aabb3) -> Result<([Aabb3; 8], usize), ModelError> {
     let size = b.hi - b.lo;
     let longest = b.longest_side();
-    let cut = [size.x * 2.0 >= longest, size.y * 2.0 >= longest, size.z * 2.0 >= longest];
     let mid = b.center();
+    let cut = [
+        size.x * 2.0 >= longest && b.lo.x < mid.x && mid.x < b.hi.x,
+        size.y * 2.0 >= longest && b.lo.y < mid.y && mid.y < b.hi.y,
+        size.z * 2.0 >= longest && b.lo.z < mid.z && mid.z < b.hi.z,
+    ];
+    if !cut.iter().any(|&axis| axis) {
+        return Err(ModelError::Argument {
+            function: "split", arg: "bounds", accepted: "a representable interior midpoint on a long axis",
+        });
+    }
     let mut out = [*b; 8];
     let mut n = 0;
     for i in 0..8usize {
@@ -1785,7 +1805,7 @@ pub(crate) fn split(b: &Aabb3) -> ([Aabb3; 8], usize) {
         out[n] = Aabb3::new(lo, hi);
         n += 1;
     }
-    (out, n)
+    Ok((out, n))
 }
 
 #[cfg(test)]

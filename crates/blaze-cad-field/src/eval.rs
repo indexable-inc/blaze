@@ -124,6 +124,20 @@ fn max_r<R: Real>(a: R, b: R) -> R {
     R::select(a.lt(b), b, a)
 }
 
+// Keep representable ratios of tiny inputs. Invalid lanes use the same
+// non-finite marker that the checked evaluation entry points reject.
+#[inline]
+fn quotient<R: Real>(a: R, b: R, recip: bool) -> R {
+    let one = R::splat(1.0);
+    let max = R::splat(f64::MAX);
+    let magnitude = b.abs();
+    // A valid divisor preserves IEEE overflow and signed empty-field infinities.
+    let valid = R::splat(0.0).lt(magnitude) & magnitude.le(max);
+    let den = R::select(valid, b, one);
+    let value = if recip { a * (one / den) } else { a / den };
+    R::select(valid, value, R::splat(f64::NAN))
+}
+
 /// One pure op (no pool but `k`, no table) on lanes: the one definition the point interpreters
 /// and constant folding share. `recip` is the planted vector bug (division by multiplying by
 /// the reciprocal).
@@ -140,16 +154,7 @@ pub(crate) fn pure<R: Real>(op: Op, a: R, b: R, c: R, d: R, k: f64, recip: bool)
         Op::Add => a + b,
         Op::Sub => a - b,
         Op::Mul => a * b,
-        Op::Div => {
-            let singular = b.eq(R::splat(0.0));
-            let den = R::select(singular, R::splat(1.0), b);
-            let value = if recip {
-                a * (R::splat(1.0) / den)
-            } else {
-                a / den
-            };
-            R::select(singular, R::splat(f64::NAN), value)
-        }
+        Op::Div => quotient(a, b, recip),
         Op::Min => min_r(a, b),
         Op::Max => max_r(a, b),
         Op::Atan2 => blaze_math::atan2(a, b),
@@ -194,14 +199,16 @@ fn rows<'t>(t: &'t Tape<'_>, ri: &tape::RInstr) -> Option<(&'t Table, &'t [f64])
     if valid { Some((tb, data)) } else { None }
 }
 
-fn grid_dims(h: &[f64; 8], len: usize) -> Option<[usize; 3]> {
-    let n = [h[5] as usize, h[6] as usize, h[7] as usize];
+pub(crate) fn grid_dims(h: &[f64; 8], len: usize) -> Option<[usize; 3]> {
+    let mut n = [0; 3];
     for a in 0..3 {
-        if n[a] < 2 || n[a] > u32::MAX as usize || n[a] as f64 != h[a + 5]
-            || !crate::graph::grid_axis_valid(h[a], h[3], h[a + 5])
+        let count = h[a + 5];
+        if !count.is_finite() || count < 2.0 || count > f64::from(u32::MAX)
+            || blaze_math::floor(count) != count || !crate::graph::grid_axis_valid(h[a], h[3], count)
         {
             return None;
         }
+        n[a] = count as usize;
     }
     if n[0].checked_mul(n[1])?.checked_mul(n[2])? != len {
         return None;
@@ -216,6 +223,9 @@ pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
     let Some(n) = grid_dims(h, v.len()) else {
         return (f64::NAN, [f64::NAN; 3]);
     };
+    if !p.iter().all(|x| x.is_finite()) {
+        return (f64::NAN, [f64::NAN; 3]);
+    }
     let step = h[3];
     let axes: [(f64, usize, f64); 3] = core::array::from_fn(|a| {
         let top = h[a] + (n[a] - 1) as f64 * step;
@@ -230,6 +240,9 @@ pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
     let i0 = axes.map(|x| x.1);
     let t = axes.map(|x| x.2);
     let e = grid_distance(d);
+    if !e.is_finite() {
+        return (f64::NAN, [f64::NAN; 3]);
+    }
     let at = |a: usize, b: usize, c: usize| v[(i0[0] + a) + n[0] * ((i0[1] + b) + n[1] * (i0[2] + c))];
     // Exact endpoints matter: grid_box may only include the last sample there.
     let lerp = |p: f64, q: f64, s: f64| {
@@ -252,9 +265,22 @@ pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
     let y0 = lerp(x00, x10, t[1]);
     let y1 = lerp(x01, x11, t[1]);
     let val = lerp(y0, y1, t[2]);
-    let gx = lerp(lerp(c100 - c000, c110 - c010, t[1]), lerp(c101 - c001, c111 - c011, t[1]), t[2]) / step;
-    let gy = lerp(x10 - x00, x11 - x01, t[2]) / step;
-    let gz = (y1 - y0) / step;
+    // Opposite finite extremes can overflow a difference before interpolation
+    // cancels it. Halve both operands and the step only on that cold path.
+    fn slope(step: f64, delta: impl Fn(f64) -> f64) -> f64 {
+        let diff = delta(1.0);
+        if diff.is_finite() {
+            quotient(diff, step, false)
+        } else {
+            quotient(delta(0.5), step * 0.5, false)
+        }
+    }
+    let gx = slope(step, |s| lerp(
+        lerp(c100 * s - c000 * s, c110 * s - c010 * s, t[1]),
+        lerp(c101 * s - c001 * s, c111 * s - c011 * s, t[1]), t[2],
+    ));
+    let gy = slope(step, |s| lerp(x10 * s - x00 * s, x11 * s - x01 * s, t[2]));
+    let gz = slope(step, |s| y1 * s - y0 * s);
     let raw_g = [gx, gy, gz];
     let g = core::array::from_fn(|a| if d[a] != 0.0 { 0.0 } else { raw_g[a] });
     if e > 0.0 {
@@ -833,9 +859,8 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
             Op::Mul => lin_r(b[0], a, a[0], b),
             Op::Div => {
                 // Avoid squaring b and forming a reciprocal before cancellation.
-                let den = R::select(b[0].eq(zero), one, b[0]);
-                let q = a[0] / den;
-                let diff = |i: usize| (a[i] - q * b[i]) / den;
+                let q = quotient(a[0], b[0], false);
+                let diff = |i: usize| quotient(a[i] - q * b[i], b[0], false);
                 [zero, diff(1), diff(2), diff(3)]
             }
             Op::Min => select4(b[0].lt(a[0]), b, a),
@@ -843,12 +868,14 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
             Op::Select => select4(a[0].lt(b[0]), c, d),
             Op::Atan2 => {
                 // Normalize before squaring so only the origin has a zero norm.
-                let scale = max_r(a[0].abs(), b[0].abs());
+                let limit = R::splat(f64::MAX);
+                let finite = a[0].abs().le(limit) & b[0].abs().le(limit);
+                let scale = R::select(finite, max_r(a[0].abs(), b[0].abs()), zero);
                 let m = zero.lt(scale);
                 let den = R::select(m, scale, one);
-                let (u, v) = (a[0] / den, b[0] / den);
+                let (u, v) = (R::select(m, a[0], zero) / den, R::select(m, b[0], zero) / den);
                 let q = R::select(m, u * u + v * v, one);
-                let diff = |i: usize| ((v * a[i] - u * b[i]) / q) / den;
+                let diff = |i: usize| quotient((v * a[i] - u * b[i]) / q, den, false);
                 select4(m, [zero, diff(1), diff(2), diff(3)], z4)
             }
             Op::PowConst => {

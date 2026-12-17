@@ -15,11 +15,11 @@ use blaze_own::Alloc;
 use blaze_units::Length;
 
 use crate::PolyError;
-use crate::mesh::{EdgeAdjacency, FaceMeta, FaceTag, MatId, PolyMesh};
+use crate::mesh::{EdgeAdjacency, FaceMeta, FaceTag, MAX_MESH_ITEMS, MatId, PolyMesh};
 use crate::selector::{EdgeSelector, FaceSelector, edge_mask, face_mask};
 use crate::vec3::{
     add, cross, dot, is_finite_p3, len, u32_len, lerp, plane_basis, plus_zero_p3, point_in_poly2, polygon_area_vec,
-    push_cap, scale, signed_area2, sub, triangulate_face_3d, triangulate_polygon_with_holes, unit,
+    push_cap, scale, signed_area2, sub, triangulate_face_3d, triangulate_polygon_with_holes, unit, MAX_RING_VERTICES,
 };
 
 #[derive(Clone, Copy)]
@@ -562,7 +562,7 @@ fn slide_along_edge(p_cur: [f64; 3], p_other: [f64; 3], p_bev: [f64; 3], w: f64)
     }
     let slide_dist = w / sqrt(sin_sq);
     let edge_len = len(sub(p_other, p_cur));
-    if slide_dist >= edge_len {
+    if !edge_len.is_finite() || slide_dist >= edge_len {
         return None;
     }
     Some(add(p_cur, scale(dir_slide, slide_dist)))
@@ -630,8 +630,9 @@ pub fn bevel_edges(
     // All tables share the same lifetime and cleanup on allocation failure.
     let setup = with alloc = scratch {
         (|| -> Result<(), PolyError> {
-            // Each selected edge emits four ribbon corners per segment.
-            if segments > u32::MAX / 4 / selected_edges {
+            // Budget the ribbon corners before building either endpoint's profile.
+            let strips = idx(selected_edges).checked_mul(idx(segments)).ok_or(PolyError::InvalidParameter)?;
+            if strips > MAX_MESH_ITEMS / 4 {
                 return Err(PolyError::InvalidParameter);
             }
             face_corner_start.try_reserve_exact(idx(fc) + 1)?;
@@ -1602,7 +1603,7 @@ fn subsurf_one_level(
     let ec = adj.edge_count();
 
     // New vertex IDs are laid out as old vertices, edge points, then face points.
-    if vc.checked_add(ec).and_then(|n| n.checked_add(fc)).is_none() {
+    if vc.checked_add(ec).and_then(|n| n.checked_add(fc)).is_none_or(|n| idx(n) > MAX_MESH_ITEMS) {
         adj.free(scratch);
         return Err(PolyError::InvalidParameter);
     }
@@ -1994,22 +1995,19 @@ pub fn subsurf(
 
     // Each corner produces a quad. Reject impossible requests before
     // allocating exponentially growing intermediate meshes.
-    let mut corners = 0u32;
-    for f in 0..mesh.face_count() {
-        corners = corners.checked_add(u32_len(mesh.face_vertices(f).len())).ok_or(PolyError::InvalidParameter)?;
-    }
-    for _level in 0..levels {
-        corners = corners.checked_mul(4).ok_or(PolyError::InvalidParameter)?;
+    // These disjoint slices partition the mesh's bounded corner buffer.
+    let corners: usize = (0..mesh.face_count()).map(|f| mesh.face_vertices(f).len()).sum();
+    let final_corners = 4usize.checked_pow(levels).and_then(|factor| corners.checked_mul(factor));
+    if final_corners.is_none_or(|n| n > MAX_MESH_ITEMS) {
+        return Err(PolyError::InvalidParameter);
     }
 
-    let mut cur_creases: CompactVec<EdgeCrease> = with alloc = scratch {
-        CompactVec::try_from_slice(edge_creases)?
-    };
+    let mut cur_creases: CompactVec<EdgeCrease> = CompactVec::new();
     let mut next_creases: CompactVec<EdgeCrease> = CompactVec::new();
 
     let mut cur_mesh = match subsurf_one_level(
         mesh,
-        cur_creases.as_slice(),
+        edge_creases,
         &mut next_creases,
         if levels == 1 { alloc } else { scratch },
         scratch,
@@ -2066,7 +2064,8 @@ fn is_face_convex(verts: &[[f64; 3]], fv: &[u32], nrm: [f64; 3]) -> bool {
         let a = verts[idx(fv[i])];
         let b = verts[idx(fv[(i + 1) % n])];
         let c = verts[idx(fv[(i + 2) % n])];
-        if dot(cross(sub(b, a), sub(c, b)), nrm) < -1e-12 {
+        let turn = dot(cross(sub(b, a), sub(c, b)), nrm);
+        if !turn.is_finite() || turn < -1e-12 {
             return false;
         }
         i += 1;
@@ -2159,6 +2158,8 @@ pub fn bisect_mesh(
         let da = abs(*dists.as_slice().get(idx(a)).ok_or(PolyError::InvalidVertexIndex)?);
         let db = abs(*dists.as_slice().get(idx(b)).ok_or(PolyError::InvalidVertexIndex)?);
         let longest = if da > db { da } else { db };
+        // Only strict crossings reach here. Both distances exceed EPS and
+        // are finite, so one weight is exactly 1 and their sum is in [1, 2].
         let wa = db / longest;
         let wb = da / longest;
         let sum = wa + wb;
@@ -2748,6 +2749,15 @@ fn cap_planar_boundaries(
         // Assign each hole to the smallest-area outer loop containing its first vertex,
         // then triangulate each outer loop with its holes via `triangulate_polygon_with_holes`.
         let mut hole_owner: CompactVec<usize> = with alloc = scratch {
+            // Containment may visit every boundary vertex for each hole. Budget
+            // the same quadratic work as triangulating one maximum-size ring.
+            if num_loops.checked_mul(total_lv).is_none_or(|work| work > MAX_RING_VERTICES * MAX_RING_VERTICES) {
+                loop_area.free();
+                pts2.free();
+                loop_verts.free();
+                loop_ends.free();
+                return Err(PolyError::InvalidParameter);
+            }
             match CompactVec::try_with_capacity(num_loops) {
                 Ok(v) => v,
                 Err(e) => {
@@ -3027,6 +3037,8 @@ pub fn deform_lattice(
     let op = out.alloc_op();
 
     for &p in mesh.vertices() {
+        // Each numerator is in [0, extent], even for a subnormal extent.
+        // Divide directly so an overflowing reciprocal cannot enter the weights.
         let u = if dx > 0.0 { (p[0] - aabb_min[0]) / dx } else { 0.5 };
         let v = if dy > 0.0 { (p[1] - aabb_min[1]) / dy } else { 0.5 };
         let w = if dz > 0.0 { (p[2] - aabb_min[2]) / dz } else { 0.5 };

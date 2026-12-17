@@ -278,7 +278,7 @@ fn host_collider<'a>(
     triangles: &[[u32; 3]],
     scratch: Alloc<'a>,
 ) -> Result<MeshCollider<'a>, ClothError> {
-    if triangles.is_empty() || triangles.len() > (u32::MAX / 3) as usize {
+    if triangles.is_empty() || triangles.len() > crate::MAX_ELEMENTS / 3 {
         return Err(Invalid("sweep host triangle count"));
     }
     let mut corners = Vec::new_in(scratch);
@@ -320,6 +320,9 @@ pub fn pose_sweep_check_planted<'a>(
 
     if opts.frames_per_motion == 0 || opts.motions.is_empty() {
         return Err(Invalid("empty motion sweep"));
+    }
+    if opts.motions.len() > crate::MAX_ITERATIONS / opts.frames_per_motion as usize {
+        return Err(Invalid("motion sweep frame limit"));
     }
     if opts.max_lining_breakthrough < Length::ZERO || opts.max_pocket_pull_away < Length::ZERO {
         return Err(Invalid("negative sweep tolerance"));

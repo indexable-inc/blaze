@@ -31,7 +31,7 @@ use crate::ClothError::Invalid;
 pub(crate) use crate::detail::finite_point as finite;
 
 pub(crate) fn valid_mesh(points: &[Vec3], triangles: &[[u32; 3]]) -> bool {
-    points.len() <= u32::MAX as usize && triangles.len() <= u32::MAX as usize
+    points.len() <= crate::MAX_ELEMENTS && triangles.len() <= crate::MAX_ELEMENTS
         && points.iter().all(|&p| finite(p))
         && triangles.iter().all(|t| t.iter().all(|&v| (v as usize) < points.len()))
 }
@@ -44,14 +44,14 @@ fn weight_sum(j: [u16; 4], w: [f32; 4], count: usize) -> Result<f64, ClothError>
         }
         sum += w[i] as f64;
     }
-    if sum <= 0.0 {
+    if !sum.is_finite() || sum <= 0.0 {
         return Err(Invalid("empty skin influence"));
     }
     Ok(sum)
 }
 
 pub(crate) fn check_skin(n: usize, joints: &[[u16; 4]], weights: &[[f32; 4]], count: usize) -> Result<(), ClothError> {
-    if joints.len() != n || weights.len() != n || count > u16::MAX as usize + 1 {
+    if n > crate::MAX_ELEMENTS || joints.len() != n || weights.len() != n || count > u16::MAX as usize + 1 {
         return Err(Invalid("skin dimensions"));
     }
     for i in 0..n {
@@ -62,8 +62,8 @@ pub(crate) fn check_skin(n: usize, joints: &[[u16; 4]], weights: &[[f32; 4]], co
 
 pub(crate) fn check_merge(body: &LoadedGlb<'_>, head: &LoadedGlb<'_>) -> Result<(), ClothError> {
     if body.joints.is_empty() || !valid_mesh(&body.positions, &body.triangles) || !valid_mesh(&head.positions, &head.triangles)
-        || head.positions.len() > u32::MAX as usize - body.positions.len()
-        || head.triangles.len() > u32::MAX as usize - body.triangles.len() {
+        || head.positions.len() > crate::MAX_ELEMENTS - body.positions.len()
+        || head.triangles.len() > crate::MAX_ELEMENTS - body.triangles.len() {
         return Err(Invalid("mannequin mesh indices"));
     }
     check_skin(body.positions.len(), &body.joints_0, &body.weights_0, body.joints.len())?;
@@ -194,10 +194,11 @@ pub fn transfer_skin_weights<'a>(
         || !valid_mesh(&body_collider.positions, &body_collider.triangles) {
         return Err(Invalid("weight transfer topology"));
     }
+    // Smoothing holds two dense f32 matrices at once. Limit each to 128 MiB.
     let cells = n_verts.checked_mul(n_joints)
-        .filter(|&n| n <= isize::MAX as usize / core::mem::size_of::<f32>())
+        .filter(|&n| n <= 32 * 1024 * 1024)
         .ok_or(Invalid("skin matrix size"))?;
-    if n_verts != 0 && smooth_iters as usize > 65_536 / n_joints {
+    if n_verts != 0 && smooth_iters as usize > crate::MAX_ITERATIONS.min(65_536 / n_joints) {
         return Err(Invalid("skin smoothing work budget"));
     }
 
@@ -224,7 +225,9 @@ pub fn transfer_skin_weights<'a>(
             if !d2.is_finite() || d2 < 0.0 || bary.iter().any(|&b| !b.is_finite()) {
                 return Err(Invalid("invalid surface sample"));
             }
-            let k_w = 1.0 / (d2 + sigma2);
+            let denom = d2 + sigma2;
+            if !denom.is_finite() { return Err(Invalid("skin kernel overflow")); }
+            let k_w = 1.0 / denom;
             for (v, bw) in [(ia, bary[0]), (ib, bary[1]), (ic, bary[2])] {
                 let jv = body_glb.joints_0[v as usize];
                 let wv = body_glb.weights_0[v as usize];
@@ -339,7 +342,7 @@ pub fn transfer_skin_weights<'a>(
             }
         }
         let sum = top_w[0] + top_w[1] + top_w[2] + top_w[3];
-        if sum > 1e-9 {
+        if sum.is_finite() && sum > 1e-9 {
             let inv = 1.0 / sum;
             for w in top_w.iter_mut() {
                 *w *= inv;
@@ -585,9 +588,10 @@ pub(crate) fn pose_joints<'a>(
 ) -> Result<PosedMannequin<'a>, ClothError> {
     let n_joints = body_glb.joints.len();
     if n_joints > u16::MAX as usize + 1 { return Err(Invalid("too many joints")); }
+    if body_glb.positions.len() > crate::MAX_ELEMENTS { return Err(Invalid("too many posed vertices")); }
     // Every rotation may need both a name lookup and a complete subtree walk.
     let rotation_budget = n_joints.saturating_add(rots.len()).saturating_mul(1024);
-    if n_joints != 0 && rots.len() > rotation_budget / n_joints {
+    if rots.len() > crate::MAX_ITERATIONS || (n_joints != 0 && rots.len() > rotation_budget / n_joints) {
         return Err(Invalid("joint rotation work budget"));
     }
     let order = joint_order(&body_glb.joints, alloc)?;
@@ -694,7 +698,8 @@ pub fn unskin_garment_to_bind<'a>(
 ) -> Result<GarmentMesh<'a>, ClothError> {
     let n = draped.positions.len();
     let t = draped.triangles.len();
-    if !draped.valid_topology() || draped.normals.len() != n || draped.uvs.len() != n
+    if !draped.valid_topology() || draped.panels.len() > crate::MAX_ELEMENTS
+        || draped.normals.len() != n || draped.uvs.len() != n
         || draped.rigid_anchor.len() != n || draped.tri_fabric.len() != t || draped.tri_layer.len() != t
         || (!draped.rest_pos_m.is_empty() && draped.rest_pos_m.len() != n)
         || (!draped.colors.is_empty() && draped.colors.len() != n)

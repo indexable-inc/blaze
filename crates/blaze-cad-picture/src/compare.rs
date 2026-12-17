@@ -9,14 +9,11 @@
 use blaze_own::{Alloc, Vec};
 
 use crate::shade::quantize;
-use crate::{Picture, PictureError, PictureStats};
+use crate::{MAX_FRAME_PIXELS, Picture, PictureError, PictureStats};
 
 /// Crisp border thickness in pixels drawn around each panel in [`compose_side_by_side`] and
 /// [`compose_grid`], leaving 100% of every panel's own pixels untouched.
 pub const PANEL_BORDER_PX: u32 = 1;
-
-/// Safety pixel cap for composed images (matching [`crate::PictureOpts::most_pixels`]).
-const MOST_COMPARE_PIXELS: u64 = 1 << 26;
 
 /// Pixel-wise revision comparison between two same-sized [`Picture`] renders, paired with a
 /// diagnostic heatmap showing where pixels changed.
@@ -56,7 +53,7 @@ pub fn diff_pictures<'a>(
         });
     }
     let (w, h) = (previous.width, previous.height);
-    let n = crate::frame_pixels(w, h, MOST_COMPARE_PIXELS)?;
+    let n = crate::frame_pixels(w, h, MAX_FRAME_PIXELS)?;
     let total_pixels = n as u64;
     let needed_bytes = n * 4;
     if previous.pixels.len() < needed_bytes || current.pixels.len() < needed_bytes {
@@ -112,7 +109,7 @@ pub fn diff_pictures<'a>(
         depth.try_push(d).map_err(|r| r.why)?;
     }
 
-    let rms_error = blaze_math::sqrt(sq_sum / (total_pixels as f64));
+    let rms_error = blaze_math::sqrt((sq_sum / (total_pixels as f64)).max(0.0));
     let changed_fraction = (changed_pixels as f64) / (total_pixels as f64);
     let heatmap = Picture { width: w, height: h, pixels, depth, stats: PictureStats::default() };
 
@@ -134,7 +131,7 @@ pub fn compose_side_by_side<'a>(
     }
     let cols = u32::try_from(panels.len()).map_err(|_| PictureError::TooManyPixels {
         pixels: panels.len() as u64,
-        most: MOST_COMPARE_PIXELS,
+        most: MAX_FRAME_PIXELS,
     })?;
     compose_grid(panels, cols, gap_px, background, alloc)
 }
@@ -158,10 +155,15 @@ pub fn compose_grid<'a>(
     }
     let count_u32 = u32::try_from(panels.len()).map_err(|_| PictureError::TooManyPixels {
         pixels: panels.len() as u64,
-        most: MOST_COMPARE_PIXELS,
+        most: MAX_FRAME_PIXELS,
     })?;
+    // Every panel occupies at least one pixel plus a border on each side.
+    let min_pixels = u64::from(count_u32) * u64::from(1 + 2 * PANEL_BORDER_PX).pow(2);
+    if min_pixels > MAX_FRAME_PIXELS {
+        return Err(PictureError::TooManyPixels { pixels: min_pixels, most: MAX_FRAME_PIXELS });
+    }
     for p in panels {
-        let needed = crate::frame_pixels(p.width, p.height, MOST_COMPARE_PIXELS)? * 4;
+        let needed = crate::frame_pixels(p.width, p.height, MAX_FRAME_PIXELS)? * 4;
         if p.pixels.len() < needed {
             return Err(PictureError::Empty { width: p.width, height: p.height });
         }
@@ -207,13 +209,13 @@ pub fn compose_grid<'a>(
         total_h = total_h.saturating_add(u64::from(row_height(r)) + u64::from(border2));
     }
 
-    let total_pixels = total_w.saturating_mul(total_h);
-    if total_pixels > MOST_COMPARE_PIXELS {
-        return Err(PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS });
+    let total_pixels = total_w.checked_mul(total_h).ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most: MAX_FRAME_PIXELS })?;
+    if total_pixels > MAX_FRAME_PIXELS {
+        return Err(PictureError::TooManyPixels { pixels: total_pixels, most: MAX_FRAME_PIXELS });
     }
-    let out_w = u32::try_from(total_w).map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS })?;
-    let out_h = u32::try_from(total_h).map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS })?;
-    let n = crate::frame_pixels(out_w, out_h, MOST_COMPARE_PIXELS)?;
+    let out_w = u32::try_from(total_w).map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MAX_FRAME_PIXELS })?;
+    let out_h = u32::try_from(total_h).map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MAX_FRAME_PIXELS })?;
+    let n = crate::frame_pixels(out_w, out_h, MAX_FRAME_PIXELS)?;
     let n_bytes = n * 4;
 
     // Recomputing each column width per cell costs rows² scans for a single column.

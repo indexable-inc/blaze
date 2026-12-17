@@ -108,6 +108,13 @@ pub struct SeamAlignmentFinding {
 pub fn seam_alignment_check(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), SeamAlignmentFinding> {
     // Builders group pairs by seam, skipping seams outside the selected layer.
     let mut pairs = &mesh.seam_pairs[..];
+    if pairs.len() > crate::MAX_ELEMENTS {
+        return Err(SeamAlignmentFinding {
+            seam: "seam pair limit exceeded",
+            mean_gap: Length::nm(-1),
+            reversed_mean_gap: Length::nm(-1),
+        });
+    }
     let mut previous = None;
     while let Some(first) = pairs.first() {
         let seam = patterns.seams.get(first.seam_idx as usize);
@@ -131,6 +138,9 @@ pub fn seam_alignment_check(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> 
             let a = *mesh.init_pos.get(pair.a as usize).ok_or(invalid)?;
             let b = *mesh.init_pos.get(pair.b as usize).ok_or(invalid)?;
             let br = *mesh.init_pos.get(rev.b as usize).ok_or(invalid)?;
+            if !solver_point(a) || !solver_point(b) || !solver_point(br) {
+                return Err(invalid);
+            }
             sum_cur += (a - b).length();
             sum_rev += (a - br).length();
         }
@@ -157,6 +167,11 @@ fn solver_point(p: Vec3) -> bool {
 }
 
 fn validate_constraints(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), Mesh2DError> {
+    if [mesh.pins.len(), mesh.internal_stitches.len(), mesh.elastics.len(), mesh.hinges.len()]
+        .iter().any(|&count| count > crate::MAX_ELEMENTS)
+    {
+        return Err(Mesh2DError::SizeOverflow);
+    }
     mesh.validate_topology(patterns)?;
     let n = mesh.pos.len();
     if n == 0 || mesh.pins.iter().any(|p| p.vertex as usize >= n)
@@ -195,6 +210,16 @@ pub fn simulate_garment<'a>(
     scratch: Alloc<'_>,
     cad_scratch: &mut Scratch<'_>,
 ) -> Result<SimReport, Mesh2DError> {
+    // Bound the product too, since individually reasonable counts can multiply
+    // into billions of whole-mesh constraint sweeps.
+    let frames = opts.sewing_frames.saturating_add(opts.settle_frames);
+    let sweeps = frames.saturating_mul(opts.substeps.max(1)).saturating_mul(opts.iterations.max(1));
+    if frames.max(opts.substeps).max(opts.iterations) > crate::MAX_ITERATIONS as u32
+        || sweeps > 262_144
+        || (opts.adaptive_remesh && opts.remesh_max_splits > crate::MAX_ELEMENTS as u32)
+    {
+        return Err(Mesh2DError::InvalidInput { what: "cloth solver work budget" });
+    }
     validate_constraints(mesh, patterns)?;
     let dt = opts.frame_dt / (opts.substeps.max(1) as f64);
     if !(1e-9..=1e9).contains(&dt) || !(0.0..=1.0).contains(&opts.velocity_damping)
@@ -544,7 +569,7 @@ fn project_seams(mesh: &mut ClothMesh<'_>, sew_alpha: f64, max_pull: f64) {
         }
         let diff = mesh.pos[rb] - mesh.pos[ra];
         let dist = diff.length();
-        if dist <= 1e-7 {
+        if !dist.is_finite() || dist <= 1e-7 {
             continue;
         }
         let pull = (dist * strength).min(max_pull);
@@ -592,7 +617,7 @@ fn project_elastics(mesh: &mut ClothMesh<'_>) {
         }
         let diff = mesh.pos[rb] - mesh.pos[ra];
         let len = diff.length();
-        if len <= 1e-9 {
+        if !len.is_finite() || len <= 1e-9 {
             continue;
         }
         let err = len - el.rest_len;
@@ -670,7 +695,7 @@ fn project_continuum_membrane(
             let e2 = pc - pa;
             let stretch = e1 * d0 + e2 * d1;
             let len = stretch.length();
-            if len > 1e-9 {
+            if len.is_finite() && len > 1e-9 {
                 let c = len - 1.0;
                 let dir = stretch * (1.0 / len);
                 let gb = dir * d0;
@@ -679,7 +704,7 @@ fn project_continuum_membrane(
                 let k_eff = if len > max_tensile_strain { stiffness * 3.0 } else { stiffness };
                 let alpha = 1.0 / (k_eff * area * dt2).max(1e-9);
                 let denom = wa * ga.dot(ga) + wb * gb.dot(gb) + wc * gc.dot(gc) + alpha;
-                if denom > 1e-12 {
+                if denom.is_finite() && denom > 1e-12 {
                     let lam = -c / denom;
                     apply_bounded_tri_step(&mut pa, &mut pb, &mut pc, ga, gb, gc, wa, wb, wc, lam, 0.0028);
                 }
@@ -698,7 +723,7 @@ fn project_continuum_membrane(
             let ga = -(gb + gc);
             let alpha = 1.0 / (k_shear * area * dt2).max(1e-9);
             let denom = wa * ga.dot(ga) + wb * gb.dot(gb) + wc * gc.dot(gc) + alpha;
-            if denom > 1e-12 {
+            if denom.is_finite() && denom > 1e-12 {
                 let lam = -c / denom;
                 apply_bounded_tri_step(&mut pa, &mut pb, &mut pc, ga, gb, gc, wa, wb, wc, lam, 0.0024);
             }
@@ -735,7 +760,7 @@ fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: 
 
         let e = p1 - p0;
         let elen2 = e.dot(e);
-        if elen2 <= 1e-12 {
+        if !elen2.is_finite() || elen2 <= 1e-12 {
             continue;
         }
         let elen = sqrt(elen2);
@@ -745,7 +770,7 @@ fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: 
         let n2 = (p3 - p0).cross(e);
         let n1_len2 = n1.dot(n1);
         let n2_len2 = n2.dot(n2);
-        if n1_len2 <= 1e-14 || n2_len2 <= 1e-14 {
+        if !n1_len2.is_finite() || !n2_len2.is_finite() || n1_len2 <= 1e-14 || n2_len2 <= 1e-14 {
             continue;
         }
         let n1_hat = n1 * (1.0 / sqrt(n1_len2));
@@ -777,7 +802,7 @@ fn project_dihedral_bending(mesh: &mut ClothMesh<'_>, dt: f64, stiffness_scale: 
         let k_eff = (h.stiffness * geom_factor * stiffness_scale).max(1e-8);
         let alpha = 1.0 / (k_eff * dt2).max(1e-12);
         let denom = w0 * g0.dot(g0) + w1 * g1.dot(g1) + w2 * g2.dot(g2) + w3 * g3.dot(g3) + alpha;
-        if denom <= 1e-12 {
+        if !denom.is_finite() || denom <= 1e-12 {
             continue;
         }
         let lam = -c / denom;
@@ -857,9 +882,9 @@ fn project_self_collision(
         if !solver_point(p) {
             return Err(Mesh2DError::InvalidInput { what: "self-contact position" });
         }
-        let cx = cell_coord(p.x, inv_cell);
-        let cy = cell_coord(p.y, inv_cell);
-        let cz = cell_coord(p.z, inv_cell);
+        let cx = cell_coord(p.x, inv_cell)?;
+        let cy = cell_coord(p.y, inv_cell)?;
+        let cz = cell_coord(p.z, inv_cell)?;
         let key = [cx, cy, cz];
         push(cells, (key, i as u32))?;
     }
@@ -905,10 +930,10 @@ fn project_self_collision(
                 let diff = mesh.pos[vb] - mesh.pos[va];
                 let d2 = diff.dot(diff);
                 if d2 < r2 {
-                    let d = sqrt(d2);
+                    let d = sqrt(d2.max(0.0));
                     let push_dist = (radius - d) * 0.45;
                     // Coincident vertices lack a unique separation axis.
-                    let dir = if d > 0.0 {
+                    let dir = if d > 1e-12 {
                         diff * (push_dist / d)
                     } else {
                         Vec3::new(push_dist, 0.0, 0.0)
@@ -937,13 +962,16 @@ fn weld_seams_topologically(
         push(&mut parent, i as u32)?;
     }
 
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
+    fn find(parent: &mut [u32], mut x: u32) -> Result<u32, Mesh2DError> {
+        for _ in 0..parent.len() {
             let p = parent[x as usize];
+            if p == x {
+                return Ok(x);
+            }
             parent[x as usize] = parent[p as usize];
             x = p;
         }
-        x
+        Err(Mesh2DError::InvalidTopology)
     }
 
     let mut welded_pairs = 0u32;
@@ -951,8 +979,8 @@ fn weld_seams_topologically(
         if !pair.weld {
             continue;
         }
-        let ra = find(&mut parent, pair.a);
-        let rb = find(&mut parent, pair.b);
+        let ra = find(&mut parent, pair.a)?;
+        let rb = find(&mut parent, pair.b)?;
         if ra != rb {
             let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
             parent[hi as usize] = lo;
@@ -975,7 +1003,7 @@ fn weld_seams_topologically(
     }
 
     for i in 0..n {
-        let r = find(&mut parent, i as u32) as usize;
+        let r = find(&mut parent, i as u32)? as usize;
         mesh.weld_rep[i] = r as u32;
         if mesh.inv_mass[i] <= 0.0 {
             // Hard pins dominate all finite masses. Average only pinned

@@ -471,7 +471,7 @@ pub fn auto_grid(bounds: &Aabb3, tolerance: Length, min_feature: Option<Length>)
         let max_d = d.x.max(d.y).max(d.z);
         if max_d.is_finite() && max_d > 0.0 { max_d } else { 0.1 }
     };
-    let extent_nm = (extent_m * 1e9).clamp(f64::from(16u32), 1e15) as i64;
+    let extent_nm = (extent_m.min(1e6) * 1e9).max(16.0) as i64;
 
     // Default feature ceiling: ~1/16 of the part's extent, at least 16× tolerance (so flat faces
     // stay coarse on meter-scale assets) and at most 1/4 of the extent or ~1.07 m (2^30 nm).
@@ -594,7 +594,9 @@ fn zone_index<'s>(zones: &[FeatureZone], s: Alloc<'s>) -> Result<V<'s, ZoneNode>
     if !zones.is_empty() {
         push(&mut ranges, (0usize, zones.len()))?;
     }
-    while let Some((lo, hi)) = ranges.pop() {
+    // Every partition consumes exactly one pivot.
+    for _ in 0..zones.len() {
+        let Some((lo, hi)) = ranges.pop() else { break };
         let range = &mut ids[lo..hi];
         let mut bounds = zones[range[0]].region.aabb();
         for &id in &range[1..] {
@@ -686,7 +688,7 @@ fn contour<'a>(
     let mut hi = [0i64; 3];
     for k in 0..3 {
         let (l, h) = (core::f64::math::floor(blo[k] * 1e9), core::f64::math::ceil(bhi[k] * 1e9));
-        if !(l.abs() < 1e18 && h.abs() < 1e18) {
+        if !l.is_finite() || !h.is_finite() || l.abs() >= 1e18 || h.abs() >= 1e18 {
             return Err(MeshError::OutOfRange);
         }
         // Whole numbers below 2^60 in magnitude: exact.
@@ -927,6 +929,7 @@ fn contour<'a>(
 
     // Pass two: every piece's triangles, in canonical order.
     let mut soup: V<'_, [P3; 3]> = Vec::new_in(s);
+    let most_triangles = o.limits.most_triangles.min(u32::MAX / 3);
     let mut keys: V<'a, (RegionKey, bool)> = Vec::try_with_capacity_in(cells.len(), o.alloc)?;
     let mut stopped: V<'_, Cell> = Vec::new_in(s);
     let mut ps = PieceScratch::new(s);
@@ -936,6 +939,7 @@ fn contour<'a>(
         let key = RegionKey { around: around_digest, ..own(n) };
         stats.pieces += 1;
         if let Some((tris, piece_far)) = cache.as_deref().and_then(|c| c.piece(&key)) {
+            check_soup_size(soup.len(), tris.len(), most_triangles)?;
             extend(&mut soup, tris)?;
             push(&mut keys, (key, false))?;
             far = far.max(piece_far);
@@ -965,7 +969,7 @@ fn contour<'a>(
         let start = soup.len();
         let tidx = region_tidx[n];
         let rt = if tidx == 0 { t } else { &tapes[tidx - 1] };
-        let piece_far = piece_triangles(rt, &stopped, &grid, &mut soup, &mut ps, &mut sc, &mut stats)?;
+        let piece_far = piece_triangles(rt, &stopped, &grid, &mut soup, most_triangles, &mut ps, &mut sc, &mut stats)?;
         far = far.max(piece_far);
         stats.recomputed += 1;
         push(&mut keys, (key, true))?;
@@ -1053,14 +1057,13 @@ fn around_and_neighbours(cells: &[[i64; 3]], digests: &[Digest], p: [i64; 3]) ->
 /// The stopped cell holding the point just inside `q` (a point `q` of the grid offset by less
 /// than a leaf: the caller passes `p` or `p − 1` per axis to pick the side).
 fn locate(splits: &[Cell], g: &Grid, q: [i64; 3]) -> Cell {
-    let mut j = g.piece;
-    loop {
+    for j in (g.leaf + 1..=g.piece).rev() {
         let c = Cell { shift: j, i: [q[0] >> j, q[1] >> j, q[2] >> j] };
-        if j == g.leaf || splits.binary_search(&c).is_err() {
+        if splits.binary_search(&c).is_err() {
             return c;
         }
-        j -= 1;
     }
+    Cell { shift: g.leaf, i: q.map(|x| x >> g.leaf) }
 }
 
 /// Piece `p`'s tree, from its cell down (module documentation, "Where the walk stops"), appended
@@ -1116,7 +1119,10 @@ fn piece_tree(
 
 /// Union-find over a cell's 12 edges.
 fn root_of(parent: &[u8; 12], mut e: usize) -> usize {
-    while usize::from(parent[e]) != e {
+    for _ in 0..parent.len() {
+        if usize::from(parent[e]) == e {
+            break;
+        }
         e = usize::from(parent[e]);
     }
     e
@@ -1396,6 +1402,10 @@ impl CrossingState {
 
     #[inline]
     fn candidate(&mut self, round: u32) -> Result<D3, MeshError> {
+        // Eight interpolation rounds, then one bisection per coordinate bit.
+        if round >= 8 + i64::BITS {
+            return Err(MeshError::OutOfRange);
+        }
         let w = self.x1 - self.x0;
         self.cand = if round < 8 {
             (self.x0 + w * crossing_frac(self.f0, self.f1)).max(self.x0 + w / 8.0).min(self.x1 - w / 8.0)
@@ -1633,7 +1643,9 @@ fn eigen3(mut a: M3) -> ([f64; 3], M3) {
     let mut v: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for _ in 0..8 {
         for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
-            if a[p][q] == 0.0 {
+            // Unit-normal outer products have bounded entries. Skip pivots
+            // too small to square the resulting rotation ratio safely.
+            if a[p][q].abs() < 1e-150 {
                 continue;
             }
             let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
@@ -1690,23 +1702,30 @@ fn place(points: &[D3], normals: &[Option<D3>], mean: D3) -> D3 {
     x
 }
 
+fn newton_point(x: D3, v: f64, gr: Vec3, lo: D3, hi: D3) -> Option<D3> {
+    let gg = gr.x * gr.x + gr.y * gr.y + gr.z * gr.z;
+    if !gg.is_finite() || gg <= f64::EPSILON * f64::EPSILON || !v.is_finite() {
+        return None;
+    }
+    let y = [x[0] - v * gr.x / gg, x[1] - v * gr.y / gg, x[2] - v * gr.z / gg];
+    if !y.iter().all(|p| p.is_finite()) {
+        return None;
+    }
+    Some([0usize, 1, 2].map(|k| y[k].max(lo[k]).min(hi[k])))
+}
+
 /// `x` clamped into `[lo, hi]`, then moved toward the zero set by at most two Newton steps, each
 /// clamped and kept only when it lowers `|f|`: the vertex and its `|f|`.
 fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Result<(D3, f64), MeshError> {
     let instrs = r.len() as u64;
-    let clamp = |p: D3| [0usize, 1, 2].map(|k| p[k].max(lo[k]).min(hi[k]));
-    let mut x = clamp(x);
+    let mut x = [0usize, 1, 2].map(|k| x[k].max(lo[k]).min(hi[k]));
     let (mut v, mut gr) = eval_grad(r, Vec3::new(x[0], x[1], x[2]), sc);
     if !v.is_finite() || !gr.x.is_finite() || !gr.y.is_finite() || !gr.z.is_finite() {
         return Err(MeshError::OutOfRange);
     }
     count_evals(&mut stats.grads, &mut stats.work, 1, instrs)?;
     for _ in 0..2 {
-        let gg = gr.x * gr.x + gr.y * gr.y + gr.z * gr.z;
-        if !(gg > 0.0 && gg.is_finite() && v.is_finite()) {
-            break;
-        }
-        let y = clamp([x[0] - v * gr.x / gg, x[1] - v * gr.y / gg, x[2] - v * gr.z / gg]);
+        let Some(y) = newton_point(x, v, gr, lo, hi) else { break };
         let (w, g2) = eval_grad(r, Vec3::new(y[0], y[1], y[2]), sc);
         if !w.is_finite() || !g2.x.is_finite() || !g2.y.is_finite() || !g2.z.is_finite() {
             return Err(MeshError::OutOfRange);
@@ -1738,10 +1757,14 @@ fn cuts_on(splits: &[Cell], g: &Grid, from: [i64; 3], e: usize, len: i64, cuts: 
             q[w] -= 1;
         }
         let mut x = from[e];
-        loop {
+        // Each aligned cell advances by at least one leaf.
+        for _ in 0..len / g.leaf_nm() {
             q[e] = x;
             let c = locate(splits, g, q);
             let next = (c.i[e] + 1) << c.shift;
+            if next <= x {
+                return Err(MeshError::OutOfRange);
+            }
             if next >= end {
                 break;
             }
@@ -1825,7 +1848,7 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     let (Some(nu), Some(nv)) = (u.1, v.1) else { return Ok(None) };
     let flat = |n: D3| {
         let l = core::f64::math::sqrt(n[a] * n[a] + n[b] * n[b]);
-        if l >= 0.25 { Some([n[a] / l, n[b] / l]) } else { None }
+        if l.is_finite() && l >= 0.25 { Some([n[a] / l, n[b] / l]) } else { None }
     };
     let (Some(du), Some(dv)) = (flat(nu), flat(nv)) else { return Ok(None) };
     let det = du[0] * dv[1] - du[1] * dv[0];
@@ -1846,7 +1869,7 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     }
     let ch = [pv[0] - pu[0], pv[1] - pu[1]];
     let cl = core::f64::math::sqrt(ch[0] * ch[0] + ch[1] * ch[1]);
-    if !(cl > 0.0) || !(((x - pu[0]) * ch[1] - (y - pu[1]) * ch[0]).abs() / cl > leaf / 2.0) {
+    if !cl.is_finite() || cl < f64::MIN_POSITIVE || !(((x - pu[0]) * ch[1] - (y - pu[1]) * ch[0]).abs() / cl > leaf / 2.0) {
         return Ok(None);
     }
     let mut p = [0.0f64; 3];
@@ -1946,6 +1969,14 @@ impl<'s> PieceScratch<'s> {
     }
 }
 
+fn check_soup_size(current: usize, added: usize, most: u32) -> Result<(), MeshError> {
+    let triangles = current.checked_add(added).ok_or(MeshError::OutOfRange)?;
+    if triangles > blaze_int::idx(most) {
+        return Err(MeshError::Weld(WeldError::TooManyTriangles { triangles, most }));
+    }
+    Ok(())
+}
+
 /// The triangles of a piece's stopped `cells` (module documentation, "Contouring") appended to
 /// `soup`; the largest `|f|` at their centres.
 fn piece_triangles(
@@ -1953,6 +1984,7 @@ fn piece_triangles(
     cells: &[Cell],
     g: &Grid,
     soup: &mut V<'_, [P3; 3]>,
+    most_triangles: u32,
     ps: &mut PieceScratch<'_>,
     sc: &mut Scratch<'_>,
     stats: &mut MeshStats,
@@ -1972,6 +2004,8 @@ fn piece_triangles(
             let w = (c.i[k] + i64::from(high)) << c.shift;
             ps.squares.clear();
             push(&mut ps.squares, (c.i[a] << c.shift, c.i[b] << c.shift, c.shift))?;
+            // Every subdivision uses a distinct neighbouring split cell.
+            let mut remaining = ps.local_splits.len();
             while let Some((qa, qb, j)) = ps.squares.pop() {
                 if j > g.leaf && !ps.local_splits.is_empty() {
                     let mut q = [0i64; 3];
@@ -1979,6 +2013,7 @@ fn piece_triangles(
                     q[a] = qa;
                     q[b] = qb;
                     if locate(&ps.local_splits, g, q).shift < j {
+                        remaining = remaining.checked_sub(1).ok_or(MeshError::OutOfRange)?;
                         let h = 1i64 << (j - 1);
                         for (da, db) in [(1i64, 1i64), (0, 1), (1, 0), (0, 0)] {
                             push(&mut ps.squares, (qa + da * h, qb + db * h, j - 1))?;
@@ -2120,7 +2155,7 @@ fn piece_triangles(
             }
             let p0 = ps.all_poly.len();
             let mut at = start;
-            loop {
+            for _ in 0..ps.links.len() {
                 if ps.seen[at] {
                     return Err(bug);
                 }
@@ -2136,6 +2171,9 @@ fn piece_triangles(
                 if at == start {
                     break;
                 }
+            }
+            if at != start {
+                return Err(bug);
             }
             push(&mut ps.cycles, (p0, ps.all_poly.len()))?;
         }
@@ -2193,17 +2231,10 @@ fn piece_triangles(
                 if !job.active {
                     continue;
                 }
-                let gr = job.gr;
-                let gg = gr.x * gr.x + gr.y * gr.y + gr.z * gr.z;
-                if !(gg > 0.0 && gg.is_finite() && job.v.is_finite()) {
+                let Some(y) = newton_point(job.x, job.v, job.gr, job.blo, job.bhi) else {
                     job.active = false;
                     continue;
-                }
-                let y = [
-                    (job.x[0] - job.v * gr.x / gg).max(job.blo[0]).min(job.bhi[0]),
-                    (job.x[1] - job.v * gr.y / gg).max(job.blo[1]).min(job.bhi[1]),
-                    (job.x[2] - job.v * gr.z / gg).max(job.blo[2]).min(job.bhi[2]),
-                ];
+                };
                 push(&mut ps.c_active, i)?;
                 push(&mut ps.cands, y)?;
                 push(&mut ps.xs, y[0])?;
@@ -2246,6 +2277,7 @@ fn piece_triangles(
             }
             ps.centres.clear();
         }
+        check_soup_size(soup.len(), job.p1 - job.p0, most_triangles)?;
         for n in job.p0..job.p1 {
             let next = if n + 1 == job.p1 { job.p0 } else { n + 1 };
             push(soup, [cx, narrow(ps.all_poly[n]), narrow(ps.all_poly[next])])?;
@@ -2338,7 +2370,7 @@ fn edt_1d(f: &[f64], out: &mut [f64], cut_sq: f64, v: &mut [usize], z: &mut [f64
             continue;
         }
         let qf = q as f64;
-        loop {
+        for _ in 0..=k {
             let vk = v[k as usize];
             let vkf = vk as f64;
             let s = 0.5 * ((fq - f[vk]) / (qf - vkf) + (qf + vkf));
@@ -2370,7 +2402,7 @@ fn edt_1d(f: &[f64], out: &mut [f64], cut_sq: f64, v: &mut [usize], z: &mut [f64
     let mut idx = 0usize;
     for p in 0..len {
         let pf = p as f64;
-        while z[idx + 1] < pf {
+        while idx < k as usize && z[idx + 1] < pf {
             idx += 1;
         }
         let vp = v[idx];
@@ -2530,7 +2562,7 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
     let mut dims = [0u32; 3];
     for k in 0..3 {
         let (l, h) = (core::f64::math::floor(blo[k] * 1e9), core::f64::math::ceil(bhi[k] * 1e9));
-        if !(l.abs() < 1e18 && h.abs() < 1e18) {
+        if !l.is_finite() || !h.is_finite() || l.abs() >= 1e18 || h.abs() >= 1e18 {
             return Err(MeshError::OutOfRange);
         }
         let lo = (l as i64).checked_sub(band).ok_or(MeshError::OutOfRange)?.div_euclid(step);
@@ -2604,7 +2636,7 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
     exact_subvoxel_edt3(&vals, nx, ny, nz, cut_sq, &mut out, s)?;
     let unsigned = plant.has(RedistancePlant::Unsigned);
     for (here, o) in out.iter_mut().enumerate() {
-        let d = if o.is_finite() { (core::f64::math::sqrt(*o) * step_m).min(band_m) } else { band_m };
+        let d = if o.is_finite() { (core::f64::math::sqrt((*o).max(0.0)) * step_m).min(band_m) } else { band_m };
         *o = if inside(vals[here]) && !unsigned { -d } else { d };
     }
     g.attach_grid(

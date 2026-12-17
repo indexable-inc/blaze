@@ -224,7 +224,8 @@ pub fn png_planted<'a>(
     let s = opts.scratch;
 
     // The filtered rows: a filter byte, then the row.
-    let mut raw: Vec<u8, Alloc<'_>> = Vec::try_with_capacity_in(image.pixels.len() + idx(height), s)?;
+    let raw_len = image.pixels.len().checked_add(idx(height)).ok_or(PngError::TooWide { width, height })?;
+    let mut raw: Vec<u8, Alloc<'_>> = Vec::try_with_capacity_in(raw_len, s)?;
     let zeros = zeroed(stride, s)?;
     // Keep only the winning row and the candidate. Five strides can overflow
     // usize even when a single complete input row fits on a 32-bit host.
@@ -437,7 +438,9 @@ pub fn decode_png<'a>(
         return Err(PngError::TooManyPixels { pixels: pixels_total, most: limits.most_pixels });
     };
 
-    let mut raw: Vec<u8, Alloc<'_>> = Vec::try_with_capacity_in(raw_len, scratch)?;
+    // IHDR bounds inflation but does not prove IDAT contains that many bytes.
+    // Grow only as the inflater produces scanlines.
+    let mut raw: Vec<u8, Alloc<'_>> = Vec::new_in(scratch);
     let deflate_limits = blaze_deflate::Limits { most_out: raw_len.widen_to(), most_ratio: MAX_RATIO, most_header: 0 };
     unzlib(&idat, deflate_limits, scratch, &mut raw).map_err(PngError::Inflate)?;
     if raw.len() != raw_len {

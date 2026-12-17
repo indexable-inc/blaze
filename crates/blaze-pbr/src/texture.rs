@@ -68,8 +68,9 @@ fn bilinear<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f6
 
     let fx = u * (w as f64) - 0.5;
     let fy = v * (h as f64) - 0.5;
-    let x0 = core::f64::math::floor(fx) as isize;
-    let y0 = core::f64::math::floor(fy) as isize;
+    // A negative neighbour at the seam wraps to the last texel.
+    let x0 = core::f64::math::floor(fx).clamp(-1.0, (w - 1) as f64) as isize;
+    let y0 = core::f64::math::floor(fy).clamp(-1.0, (h - 1) as f64) as isize;
     let tx = fx - (x0 as f64);
     let ty = fy - (y0 as f64);
 
@@ -120,7 +121,7 @@ fn hex_tile<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f6
     // Skew matrix: [1, -1/sqrt(3); 0, 2/sqrt(3)]
     let gx = p[0] - p[1] * 0.577350269;
     let gy = p[1] * 1.154700538;
-    if !gx.is_finite() || !gy.is_finite() {
+    if !scale.is_finite() || !in_grid(gx) || !in_grid(gy) {
         return if NORMAL { FLAT_NORMAL } else { UNTEXTURED };
     }
 
@@ -152,9 +153,10 @@ fn hex_tile<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f6
 }
 
 fn hex_cell<const SRGB: bool, const NORMAL: bool>(tex: &TextureView<'_>, uv: [f64; 2], cell: [f64; 2]) -> [f64; 4] {
-    let h1 = hash2(cell[0] as i64, cell[1] as i64, 0x9e37_79b9);
-    let h2 = hash2(cell[0] as i64, cell[1] as i64, 0x85eb_ca6b);
-    let h3 = hash2(cell[0] as i64, cell[1] as i64, 0xc2b2_ae35);
+    let [x, y] = cell.map(|v| v as i64);
+    let h1 = hash2(x, y, 0x9e37_79b9);
+    let h2 = hash2(x, y, 0x85eb_ca6b);
+    let h3 = hash2(x, y, 0xc2b2_ae35);
     // Rotate by a subtle deterministic angle (`±20°` keeps wood/brushed grain aligned while
     // breaking grid periodicity; or full 360° for isotropic stone/concrete).
     let ang = (h3 - 0.5) * 0.35;
@@ -182,6 +184,9 @@ pub fn sample_triplanar_srgb(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, til
 }
 
 fn projections(pos: Vec3, normal: Vec3, tile_size_m: f64) -> Option<([[f64; 2]; 3], [f64; 3])> {
+    if !tile_size_m.is_finite() {
+        return None;
+    }
     let inv = 1.0 / tile_size_m.max(1e-4);
     // Common scaling cancels in the normalized fourth-power weights.
     let peak = normal.x.abs().max(normal.y.abs()).max(normal.z.abs());
@@ -280,11 +285,15 @@ pub fn perturb_normal(n: Vec3, t: Vec3, b: Vec3, tn: [f64; 3]) -> Vec3 {
         .unwrap_or(Vec3::new(0.0, 0.0, 1.0))
 }
 
+// The upper bound rounds to 2^63. Its predecessor leaves room for the +1 neighbour.
+fn in_grid(x: f64) -> bool {
+    x.is_finite() && x >= i64::MIN as f64 && x < i64::MAX as f64
+}
+
 /// Deterministic 3D smooth value noise in `[0, 1]` (zero RNG, identical on all targets).
 pub fn noise3(p: Vec3) -> f64 {
     // The lattice needs a representable neighbour at +1. Beyond its domain,
     // contribute the mean, so even overflow in later octaves causes no bias.
-    let in_grid = |x: f64| x >= i64::MIN as f64 && x < i64::MAX as f64;
     if !in_grid(p.x) || !in_grid(p.y) || !in_grid(p.z) {
         return 0.5;
     }

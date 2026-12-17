@@ -19,7 +19,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use crate::grain::FabricGrain;
 use crate::mesh2d::{ClothMesh, Mesh2DError, PanelSlice, recompute_normals, sample_panel_frame};
 use crate::pattern::{HardwareKind, HardwareMount, PatternSet, SurfacePatchSpec};
-use crate::{ClothError, push};
+use crate::{ClothError, MAX_ELEMENTS, push};
 
 pub(crate) fn finite_point(p: Vec3) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
@@ -130,8 +130,8 @@ impl<'a> GarmentMesh<'a> {
     /// Empty weld metadata denotes identity. Otherwise every index resolves in one hop.
     pub(crate) fn valid_topology(&self) -> bool {
         let n = self.positions.len();
-        n <= u32::MAX as usize
-            && self.triangles.len() <= u32::MAX as usize
+        n <= MAX_ELEMENTS
+            && self.triangles.len() <= MAX_ELEMENTS
             && self.positions.iter().all(|&p| finite_point(p))
             && (self.weld_rep.is_empty() || (self.weld_rep.len() == n
                 && self.weld_rep.iter().enumerate().all(|(i, &r)| {
@@ -155,8 +155,7 @@ impl<'a> GarmentMesh<'a> {
         anchor: Option<Vec3>,
         weld: u32,
     ) -> Result<(), AllocFailure> {
-        // u32::MAX is reserved for the unmapped vertex in the rim maps.
-        if self.positions.len() >= u32::MAX as usize {
+        if self.positions.len() >= MAX_ELEMENTS {
             return Err(AllocFailure::CapacityOverflow {
                 what: "garment vertex index", len: self.positions.len(), additional: 1,
             });
@@ -184,7 +183,7 @@ impl<'a> GarmentMesh<'a> {
         layer: u8,
         panel: Option<u16>,
     ) -> Result<(), AllocFailure> {
-        if self.triangles.len() >= u32::MAX as usize {
+        if self.triangles.len() >= MAX_ELEMENTS {
             return Err(AllocFailure::CapacityOverflow {
                 what: "garment triangle index", len: self.triangles.len(), additional: 1,
             });
@@ -297,9 +296,13 @@ impl<'a> GarmentMesh<'a> {
         scratch: Alloc<'_>,
     ) -> Result<(), Mesh2DError> {
         let n_src = cloth.pos.len();
-        let base_v = u32::try_from(self.positions.len()).map_err(|_| Mesh2DError::SizeOverflow)?;
-        let count = u32::try_from(n_src).map_err(|_| Mesh2DError::SizeOverflow)?;
-        base_v.checked_add(count).ok_or(Mesh2DError::SizeOverflow)?;
+        if n_src > MAX_ELEMENTS - self.positions.len()
+            || cloth.triangles.len() > MAX_ELEMENTS - self.triangles.len()
+            || patterns.panels.len() > MAX_ELEMENTS
+        {
+            return Err(Mesh2DError::SizeOverflow);
+        }
+        let base_v = self.positions.len() as u32;
         if cloth.weld_rep.iter().enumerate().any(|(i, &r)| r as usize > i)
             || !cloth.pos.iter().all(|&p| finite_point(p))
             || !cloth.normals.iter().all(|&p| finite_point(p))
@@ -379,7 +382,11 @@ impl<'a> GarmentMesh<'a> {
             // Evaluate pucker strictly from canonical root `uv_m_rep` so both sides of a sewn seam
             // displace identically (never opposite signs!).
             let pucker = if trench > 1e-5 {
-                0.00035 * sin((uv_m_rep.x + uv_m_rep.y) * 390.0) - 0.00025
+                let phase = (uv_m_rep.x + uv_m_rep.y) * 390.0;
+                if !phase.is_finite() {
+                    return Err(Mesh2DError::InvalidInput { what: "seam pucker phase" });
+                }
+                0.00035 * sin(phase) - 0.00025
             } else {
                 0.0
             };
@@ -480,16 +487,20 @@ impl<'a> GarmentMesh<'a> {
                 first[v as usize] = slot;
             }
         }
-        let mut cursor = 0;
-        while cursor < queue.len() {
+        for cursor in 0..n_src {
+            if cursor == queue.len() {
+                break;
+            }
             let v = queue[cursor];
-            cursor += 1;
             let d = border_dist[v];
             if d >= rim_rings {
                 break;
             }
             let mut slot = first[v];
-            while slot != usize::MAX {
+            for _ in 0..next.len() {
+                if slot == usize::MAX {
+                    break;
+                }
                 for &u in &cloth.triangles[slot / 3] {
                     if border_dist[u as usize] == u32::MAX {
                         border_dist[u as usize] = d + 1;
@@ -865,7 +876,8 @@ impl<'a> GarmentMesh<'a> {
         hw: &HardwareMount,
     ) -> Result<(), Mesh2DError> {
         let (pos, nrm, tu, tv) = sample_panel_frame(cloth, panel, hw.s, hw.t);
-        if nrm == Vec3::ZERO {
+        let det = tu.cross(tv).dot(nrm);
+        if !det.is_finite() || det.abs() < 1e-10 {
             return Err(Mesh2DError::InvalidInput { what: "hardware frame" });
         }
         let origin = pos + nrm * hw.normal_offset.as_m();
@@ -877,6 +889,9 @@ impl<'a> GarmentMesh<'a> {
             HardwareKind::SnapButton { radius, height } => {
                 let r = radius.as_m();
                 let h = height.as_m();
+                if r <= 0.0 || h <= 0.0 {
+                    return Err(Mesh2DError::InvalidInput { what: "snap dimensions" });
+                }
                 const SEGS: usize = 12;
                 let center_top = self.positions.len() as u32;
                 self.append_vertex(
@@ -978,7 +993,10 @@ impl<'a> GarmentMesh<'a> {
         fab: u16,
         anchor: Option<Vec3>,
         panel_id: u16,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), Mesh2DError> {
+        if ![hx, hy, hz].iter().all(|&d| d.is_finite() && d > 0.0) {
+            return Err(Mesh2DError::InvalidInput { what: "hardware dimensions" });
+        }
         let base = self.positions.len() as u32;
         let corners = [
             [-1.0, -1.0, -1.0],

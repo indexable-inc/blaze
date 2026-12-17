@@ -52,7 +52,7 @@ pub struct IpcStats {
 
 #[inline]
 fn barrier_distance(d: f64, d_hat: f64) -> Option<(f64, f64)> {
-    if !d.is_finite() || !d_hat.is_finite() || d_hat <= 0.0 || d >= d_hat {
+    if !d.is_finite() || !d_hat.is_finite() || d_hat < f64::MIN_POSITIVE || d >= d_hat {
         return None;
     }
     // Keep the log argument positive and the squared inverse-distance ratio finite.
@@ -116,7 +116,7 @@ pub(crate) fn triangle_hit(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestTriangl
     ] {
         let ab = points[j] - points[i];
         let length2 = ab.dot(ab);
-        if length2 > 0.0 {
+        if length2.is_finite() && length2 > 0.0 {
             let t = (p - points[i]).dot(ab).clamp(0.0, length2) / length2;
             let point = points[i] + ab * t;
             let d2 = (p - point).dot(p - point);
@@ -171,7 +171,7 @@ pub fn closest_points_segment_segment(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) ->
         } else {
             let b = d1.dot(d2);
             let denom = a * e - b * b;
-            let mut s = if denom > f64::EPSILON * a * e {
+            let mut s = if denom.is_finite() && denom > f64::EPSILON * a * e {
                 (b * f - c * e).clamp(0.0, denom) / denom
             } else {
                 0.0
@@ -204,8 +204,13 @@ pub(crate) fn pack_cell(cx: i64, cy: i64, cz: i64) -> i64 {
 }
 
 #[inline]
-pub(crate) fn cell_coord(x: f64, inv_cell: f64) -> i64 {
-    floor(x * inv_cell) as i64
+pub(crate) fn cell_coord(x: f64, inv_cell: f64) -> Result<i64, Mesh2DError> {
+    // Beyond 2^53 adjacent cells alias in f64. Reject before rounding or casting.
+    let coord = x * inv_cell;
+    if !coord.is_finite() || coord.abs() >= 9_007_199_254_740_992.0 {
+        return Err(Mesh2DError::InvalidInput { what: "collision grid coordinate" });
+    }
+    Ok(floor(coord) as i64)
 }
 
 #[inline]
@@ -311,8 +316,8 @@ fn grid_inverse(mesh: &ClothMesh<'_>, prev: &[Vec3], pad: f64) -> f64 {
 }
 
 fn cell_span(lo: f64, hi: f64, inv: f64) -> Result<(i64, i64), Mesh2DError> {
-    let a = cell_coord(lo, inv);
-    let b = cell_coord(hi, inv);
+    let a = cell_coord(lo, inv)?;
+    let b = cell_coord(hi, inv)?;
     if b.abs_diff(a) > 8 {
         return Err(Mesh2DError::InvalidInput { what: "IPC grid precision" });
     }
@@ -337,8 +342,11 @@ pub fn project_ipc_barriers(
         return Ok(IpcStats { vt_contacts: 0, ee_contacts: 0, min_dist_m: d_hat.max(0.0) });
     }
 
-    if n_verts > u32::MAX as usize || n_tris > u32::MAX as usize / 3
-        || mesh.weld_rep.len() != n_verts || mesh.inv_mass.len() != n_verts
+    let adjacency = n_tris.checked_mul(3).and_then(|n| n.checked_add(mesh.internal_stitches.len()));
+    if n_verts > crate::MAX_ELEMENTS || !adjacency.is_some_and(|n| n <= crate::MAX_ELEMENTS) {
+        return Err(Mesh2DError::SizeOverflow);
+    }
+    if mesh.weld_rep.len() != n_verts || mesh.inv_mass.len() != n_verts
         || mesh.vert_panel.len() != n_verts || mesh.rest_uv_m.len() != n_verts
         || mesh.tri_panel.len() != n_tris || (!prev_pos.is_empty() && prev_pos.len() != n_verts)
         || mesh.triangles.iter().any(|tri| tri.iter().any(|&i| i as usize >= n_verts))
@@ -391,9 +399,6 @@ pub fn project_ipc_barriers(
     adj_pairs.sort_unstable();
     dedup_sorted(&mut adj_pairs);
     let is_adj = |u: u32, v: u32| -> bool {
-        if u == v {
-            return true;
-        }
         let key = if u < v { (u, v) } else { (v, u) };
         adj_pairs.binary_search(&key).is_ok()
     };
@@ -415,6 +420,9 @@ pub fn project_ipc_barriers(
         for cx in x0..=x1 {
             for cy in y0..=y1 {
                 for cz in z0..=z1 {
+                    if vert_cells.len() >= crate::MAX_ELEMENTS {
+                        return Err(Mesh2DError::SizeOverflow);
+                    }
                     push(&mut vert_cells, (pack_cell(cx, cy, cz), v as u32))?;
                 }
             }
@@ -463,7 +471,12 @@ pub fn project_ipc_barriers(
                         pair_budget = pair_budget.checked_sub(1)
                             .ok_or(Mesh2DError::InvalidInput { what: "IPC vertex pair budget" })?;
                         let v = vert_cells[idx].1;
-                        if v != ra && v != rb && v != rc {
+                        if v != ra && v != rb && v != rc
+                            && !is_adj(v, ra) && !is_adj(v, rb) && !is_adj(v, rc)
+                        {
+                            if vt_candidates.len() >= crate::MAX_ELEMENTS {
+                                return Err(Mesh2DError::SizeOverflow);
+                            }
                             push(&mut vt_candidates, (ti as u32, v))?;
                         }
                         idx += 1;
@@ -481,13 +494,6 @@ pub fn project_ipc_barriers(
         let ra = mesh.weld_rep[ia as usize] as usize;
         let rb = mesh.weld_rep[ib as usize] as usize;
         let rc = mesh.weld_rep[ic as usize] as usize;
-        if v == ra || v == rb || v == rc
-            || is_adj(v as u32, ra as u32)
-            || is_adj(v as u32, rb as u32)
-            || is_adj(v as u32, rc as u32)
-        {
-            continue;
-        }
         let wv = mesh.inv_mass[v];
         let wa = mesh.inv_mass[ra];
         let wb = mesh.inv_mass[rb];
@@ -673,6 +679,9 @@ pub fn project_ipc_barriers(
         for cx in x0..=x1 {
             for cy in y0..=y1 {
                 for cz in z0..=z1 {
+                    if edge_cells.len() >= crate::MAX_ELEMENTS {
+                        return Err(Mesh2DError::SizeOverflow);
+                    }
                     push(&mut edge_cells, (pack_cell(cx, cy, cz), ei as u32))?;
                 }
             }
@@ -700,8 +709,14 @@ pub fn project_ipc_barriers(
             for j in (i + 1)..cap {
                 let e1 = edge_cells[start + j].1;
                 let ed1 = edges[e1 as usize];
-                if ed0.a == ed1.a || ed0.a == ed1.b || ed0.b == ed1.a || ed0.b == ed1.b {
+                if ed0.a == ed1.a || ed0.a == ed1.b || ed0.b == ed1.a || ed0.b == ed1.b
+                    || is_adj(ed0.a, ed1.a) || is_adj(ed0.a, ed1.b)
+                    || is_adj(ed0.b, ed1.a) || is_adj(ed0.b, ed1.b)
+                {
                     continue;
+                }
+                if ee_candidates.len() >= crate::MAX_ELEMENTS {
+                    return Err(Mesh2DError::SizeOverflow);
                 }
                 let pair = if e0 < e1 { (e0, e1) } else { (e1, e0) };
                 push(&mut ee_candidates, pair)?;
@@ -719,14 +734,6 @@ pub fn project_ipc_barriers(
         let b0 = ed0.b as usize;
         let a1 = ed1.a as usize;
         let b1 = ed1.b as usize;
-        if a0 == a1 || a0 == b1 || b0 == a1 || b0 == b1
-            || is_adj(ed0.a, ed1.a)
-            || is_adj(ed0.a, ed1.b)
-            || is_adj(ed0.b, ed1.a)
-            || is_adj(ed0.b, ed1.b)
-        {
-            continue;
-        }
         let wa0 = mesh.inv_mass[a0];
         let wb0 = mesh.inv_mass[b0];
         let wa1 = mesh.inv_mass[a1];

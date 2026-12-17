@@ -572,11 +572,7 @@ impl<'a> Tape<'a> {
                     if len > limits.most_grid_values {
                         return Err(DecodeError::TooLong { most: u64::from(limits.most_grid_values) });
                     }
-                    let dims = [head[5], head[6], head[7]];
-                    let whole = dims.iter().all(|d| *d >= 2.0 && *d <= f64::from(len) && blaze_math::floor(*d) == *d);
-                    whole && dims.iter().try_fold(1u32, |n, d| n.checked_mul(*d as u32)) == Some(len)
-                        && head[3] > 0.0 && head[4] >= 0.0
-                        && dims.iter().enumerate().all(|(a, d)| crate::graph::grid_axis_valid(head[a], head[3], *d))
+                    head[4] >= 0.0 && crate::eval::grid_dims(&head, len as usize).is_some()
                 }
             };
             if b[1..4] != [0, 0, 0] || !shaped {
@@ -606,8 +602,11 @@ impl<'a> Tape<'a> {
             }
             if i.op == Op::Div {
                 let divisor = instrs[i.args[1] as usize];
-                if divisor.op == Op::Const && pool[divisor.extra as usize] == 0.0 {
-                    return Err(DecodeError::Operand { at: at as u64, operand: i.args[1] });
+                if divisor.op == Op::Const {
+                    let value = pool[divisor.extra as usize];
+                    if !value.is_finite() || value == 0.0 {
+                        return Err(DecodeError::Operand { at: at as u64, operand: i.args[1] });
+                    }
                 }
             }
         }
@@ -639,7 +638,10 @@ impl<'a> Tape<'a> {
             root,
         };
         with alloc = alloc { finish(parts, level, aabb, limits, blaze_own::planted::NoPlant) }
-            .map_err(|most| DecodeError::TooWide { most })
+            .map_err(|err| match err {
+                FinishError::Registers(most) => DecodeError::TooWide { most },
+                FinishError::Grid(at) => DecodeError::Table { at },
+            })
     }
 }
 
@@ -689,6 +691,11 @@ impl<'a> DropWith<Alloc<'a>> for Parts {
     }
 }
 
+enum FinishError {
+    Registers(u64),
+    Grid(u64),
+}
+
 /// Builds the register program, counts the sites and takes the digest.
 fn finish<'a>(
     #[blaze::consumes] parts: Parts,
@@ -696,7 +703,7 @@ fn finish<'a>(
     aabb: Aabb3,
     limits: Limits,
     plant: impl Planted<CadPlant>,
-) -> Result<Tape<'a>, u64> using alloc: Alloc<'a> {
+) -> Result<Tape<'a>, FinishError> using alloc: Alloc<'a> {
     let parts = LinearGuard::new(parts, move |parts: Parts| parts.drop_with(alloc));
     let root = parts.root;
     let Parts { instrs, tables, data, .. } = &*parts;
@@ -732,7 +739,7 @@ fn finish<'a>(
             Some(r) => r,
             None => {
                 if next >= limits.most_registers.min(65_535) {
-                    return Err(u64::from(limits.most_registers.min(65_535)));
+                    return Err(FinishError::Registers(u64::from(limits.most_registers.min(65_535))));
                 }
                 next += 1;
                 (next - 1) as u16
@@ -748,12 +755,12 @@ fn finish<'a>(
     // Deterministic 2-level coarse min-max block summaries (4^3 and 16^3) for `Grid3` tables.
     let mut grid_blocks = crate::work_vec::<[f64; 2]>(0);
     let mut grid_summaries = crate::work_vec::<GridSummary>(tables.len());
-    for tb in tables.iter() {
+    for (at, tb) in tables.iter().enumerate() {
         if tb.kind != TableKind::Grid3 {
             grid_summaries.push(GridSummary { b1_start: 0, b1_dims: [0; 3], b2_start: 0, b2_dims: [0; 3] });
             continue;
         }
-        let gn = [tb.head[5] as usize, tb.head[6] as usize, tb.head[7] as usize];
+        let gn = crate::eval::grid_dims(&tb.head, tb.len as usize).ok_or(FinishError::Grid(at as u64))?;
         let vals = &data[tb.start as usize..(tb.start + tb.len) as usize];
         let b1 = [gn[0].div_ceil(GRID_BLOCK), gn[1].div_ceil(GRID_BLOCK), gn[2].div_ceil(GRID_BLOCK)];
         // Each dimension is >= 2 and ceil(n/4) <= n/2, so each
@@ -1006,7 +1013,7 @@ impl<'a> Emit<'a> {
 
     /// Emits `i` (folded, hash-consed) and gives its value's index.
     pub fn push(&mut self, i: Instr) -> Result<u32, CompileError> {
-        if i.op == Op::Div && self.const_of(i.args[1]) == Some(0.0) {
+        if i.op == Op::Div && self.const_of(i.args[1]).is_some_and(|v| !v.is_finite() || v == 0.0) {
             return Err(CompileError::NonFinite);
         }
         let i = match self.fold(i) {
@@ -1096,6 +1103,8 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
     }
     let mut stack = with alloc = alloc { crate::work_vec::<(u32, bool)>(0) };
     with alloc = alloc { stack.push((root, false)) };
+    // Each expansion pushes one return and at most four earlier operands.
+    let mut expansions = n;
     while let Some((i, ready)) = stack.pop() {
         if *map.get(i as usize).ok_or(CompileError::StorageOverflow)? != NONE {
             continue;
@@ -1108,6 +1117,7 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
             Rw::Row(_) => ([0; 4], 0),
         };
         if !ready {
+            expansions = expansions.checked_sub(1).ok_or(CompileError::StorageOverflow)?;
             with alloc = alloc { stack.push((i, true)) };
             for &dep in deps.iter().take(nd).rev() {
                 // Both retained operands and aliases must precede this instruction.
@@ -1180,5 +1190,8 @@ pub(crate) fn rebuild<'a>(
         first.into_parts(r1)
     };
 
-    with alloc = alloc { finish(parts, level, aabb, limits, plant) }.map_err(|most| CompileError::TooWide { most })
+    with alloc = alloc { finish(parts, level, aabb, limits, plant) }.map_err(|err| match err {
+        FinishError::Registers(most) => CompileError::TooWide { most },
+        FinishError::Grid(_) => CompileError::StorageOverflow,
+    })
 }

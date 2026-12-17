@@ -184,6 +184,9 @@ pub fn set_garment_texture_uv_transform(
     let n = garment.uvs.len();
     let mut bits = Vec::new_in(*garment.uvs.allocator());
     if let Some(target) = panel_name {
+        if n > crate::MAX_ELEMENTS {
+            return Err(ClothError::Invalid("UV selection vertex limit"));
+        }
         if !garment.valid_panel_assignments() {
             return Err(ClothError::Invalid("missing UV panel assignments"));
         }
@@ -300,6 +303,9 @@ fn eval_tri_strain(
     let cand1 = Vec2::new(c_vv - lam_min, -c_uv);
     let n0 = cand0.dot(cand0);
     let n1 = cand1.dot(cand1);
+    if !n0.is_finite() || !n1.is_finite() {
+        return Err(ClothError::Invalid("strain eigenvector overflow"));
+    }
     let mut v_min = if n0 >= n1 && n0 > 1e-24 {
         cand0 * (1.0 / sqrt(n0))
     } else if n1 > 1e-24 {
@@ -482,6 +488,9 @@ pub fn relax_compression_zones<'a>(
     opts: KneeGatherOpts<'a, '_>,
 ) -> Result<Vec<Vec3, Alloc<'a>>, ClothError> {
     let n_verts = posed_positions.len();
+    if opts.iterations as usize > crate::MAX_ITERATIONS {
+        return Err(ClothError::Invalid("compression iteration limit"));
+    }
     if !garment.valid_topology() || n_verts != garment.positions.len()
         || garment.rest_pos_m.len() != n_verts || garment.rigid_anchor.len() != n_verts
         || garment.tri_layer.len() != garment.triangles.len() || !garment.valid_panel_assignments()
@@ -701,7 +710,11 @@ pub fn relax_compression_zones<'a>(
                 let comp_slide = cdir * (lap.dot(cdir) * 0.25 * alpha);
                 let gather_shift = lap * (0.35 * alpha) + comp_slide;
                 // Keep pleats strictly inward/compact (non-ballooning, mean <= 0 along nrm).
-                let wave = 0.5 * (sin(garment.rest_pos_m[i].y * 120.0) - 1.0);
+                let phase = garment.rest_pos_m[i].y * 120.0;
+                if !phase.is_finite() {
+                    return Err(ClothError::Invalid("compression fold phase overflow"));
+                }
+                let wave = 0.5 * (sin(phase) - 1.0);
                 let pleat = nrm * (wave * fold_amp_m * (comp / 0.20).clamp(0.0, 1.0) * 0.15);
                 pos[i] = pos[i] + gather_shift + pleat;
             } else if taut > 1e-4 {

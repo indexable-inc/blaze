@@ -323,7 +323,7 @@ pub fn bake_sdf_normal_map_planted<'a>(
             unit(raw).ok_or(BakeError::InvalidParameter { arg: "tangent-space normal" })?
         };
 
-        Ok([to_u8(tn[0] * 0.5 + 0.5), to_u8(tn[1] * 0.5 + 0.5), to_u8(tn[2] * 0.5 + 0.5), 255])
+        Ok([to_u8(tn[0] * 0.5 + 0.5)?, to_u8(tn[1] * 0.5 + 0.5)?, to_u8(tn[2] * 0.5 + 0.5)?, 255])
     })
 }
 
@@ -440,15 +440,22 @@ fn rasterize<'a, T: Copy>(
         let [uv0, uv1, uv2] = [i0, i1, i2].map(|i| [f64::from(uvs[i][0]) * w_f, f64::from(uvs[i][1]) * h_f]);
 
         let area = edge_fn(uv0, uv1, uv2);
+        if !area.is_finite() {
+            return Err(BakeError::InvalidParameter { arg: "UV area" });
+        }
         if area.abs() < 1e-9 {
             continue;
         }
         let inv_area = 1.0 / area;
 
-        let x_min = (uv0[0].min(uv1[0]).min(uv2[0]) - 0.5).max(0.0) as u32;
-        let x_max = (core::f64::math::ceil(uv0[0].max(uv1[0]).max(uv2[0]) + 0.5) as u32).min(width.saturating_sub(1));
-        let y_min = (uv0[1].min(uv1[1]).min(uv2[1]) - 0.5).max(0.0) as u32;
-        let y_max = (core::f64::math::ceil(uv0[1].max(uv1[1]).max(uv2[1]) + 0.5) as u32).min(height.saturating_sub(1));
+        // Finite UVs may tile far outside the image. Allow an empty inclusive range.
+        let x_min = (uv0[0].min(uv1[0]).min(uv2[0]) - 0.5).clamp(0.0, w_f) as u32;
+        let x_max = core::f64::math::ceil(uv0[0].max(uv1[0]).max(uv2[0]) + 0.5).clamp(0.0, w_f - 1.0) as u32;
+        let y_min = (uv0[1].min(uv1[1]).min(uv2[1]) - 0.5).clamp(0.0, h_f) as u32;
+        let y_max = core::f64::math::ceil(uv0[1].max(uv1[1]).max(uv2[1]) + 0.5).clamp(0.0, h_f - 1.0) as u32;
+        if x_min > x_max || y_min > y_max {
+            continue;
+        }
 
         let p0 = wide(view.positions()[i0]);
         let p1 = wide(view.positions()[i1]);
@@ -640,7 +647,7 @@ fn sample_sdf_surface_rgba(
         }
     };
 
-    Ok([to_u8(ao), to_u8(curvature), to_u8(cavity), to_u8(alpha)])
+    Ok([to_u8(ao)?, to_u8(curvature)?, to_u8(cavity)?, to_u8(alpha)?])
 }
 
 fn validate_surface_params(opts: &BakeSurfaceOpts<'_, '_>) -> Result<(), BakeError> {
@@ -690,8 +697,11 @@ fn edge_fn(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 }
 
 #[inline]
-fn to_u8(v: f64) -> u8 {
-    round_even(v.clamp(0.0, 1.0) * 255.0).clamp(0.0, 255.0) as u8
+fn to_u8(v: f64) -> Result<u8, BakeError> {
+    if !v.is_finite() {
+        return Err(BakeError::InvalidParameter { arg: "baked channel" });
+    }
+    Ok(round_even(v.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
 /// Deterministic 8-neighbor gutter dilation so uncovered texels adjacent to UV islands inherit

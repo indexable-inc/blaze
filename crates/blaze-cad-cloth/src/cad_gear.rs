@@ -80,13 +80,17 @@ fn check_dimensions(width: Length, height: Length, thickness: Length) -> Result<
 
 #[inline]
 fn scaled_pos(base: Length, frac: f64) -> Length {
-    let nm = ((base.as_nm() as f64) * frac) as i64;
-    Length::nm(nm.max(2_000))
+    scaled_signed(base, frac).max(Length::nm(2_000))
 }
 
 #[inline]
 fn scaled_signed(base: Length, frac: f64) -> Length {
-    Length::nm(((base.as_nm() as f64) * frac) as i64)
+    // All fractions are design constants. The largest feature is a 1.5× through-slot.
+    let nm = (base.as_nm() as f64) * frac;
+    if !nm.is_finite() {
+        return Length::nm(0);
+    }
+    Length::nm(nm.clamp(-1.5e18, 1.5e18) as i64)
 }
 
 #[inline]
@@ -94,7 +98,7 @@ fn clamped_box_round(size: [Length; 3], frac: f64) -> Length {
     let min_half = (size[0].as_nm() / 2)
         .min(size[1].as_nm() / 2)
         .min(size[2].as_nm() / 2);
-    let desired = ((min_half as f64) * frac) as i64;
+    let desired = scaled_signed(Length::nm(min_half), frac).as_nm();
     Length::nm(desired.clamp(0, (min_half - 1_000).max(0)))
 }
 
@@ -608,9 +612,16 @@ pub fn append_cad_solid_to_garment(
     if !garment.valid_topology() || !garment.valid_panel_assignments() {
         return Err(MeshError::OutOfRange.into());
     }
-    let tu_n = tu.normalized().ok_or(MeshError::OutOfRange)?;
-    let tv_n = tv.normalized().ok_or(MeshError::OutOfRange)?;
-    let nrm_n = nrm.normalized().ok_or(MeshError::OutOfRange)?;
+    let unit = |v: Vec3| {
+        let len = v.length();
+        if !len.is_finite() || len <= 1e-12 {
+            return Err(MeshError::OutOfRange);
+        }
+        Ok(v * (1.0 / len))
+    };
+    let tu_n = unit(tu)?;
+    let tv_n = unit(tv)?;
+    let nrm_n = unit(nrm)?;
     let det = tu_n.cross(tv_n).dot(nrm_n);
     if !det.is_finite() || det.abs() < 1e-10 {
         return Err(MeshError::OutOfRange.into());
@@ -621,8 +632,7 @@ pub fn append_cad_solid_to_garment(
     let ny = nrm_n.cross(tu_n) * (1.0 / det);
     let nz = tu_n.cross(tv_n) * (1.0 / det);
     let map_normal = |n: &[f32; 3]| {
-        (nx * f64::from(n[0]) + ny * f64::from(n[1]) + nz * f64::from(n[2]))
-            .normalized().ok_or(MeshError::OutOfRange)
+        unit(nx * f64::from(n[0]) + ny * f64::from(n[1]) + nz * f64::from(n[2]))
     };
     let min_feat = Length::nm((tolerance.as_nm().saturating_mul(4)).max(1_000_000));
     let grid = auto_grid(&tape.aabb(), tolerance, Some(min_feat));
@@ -634,6 +644,7 @@ pub fn append_cad_solid_to_garment(
             tolerance,
             piece: grid.piece,
             feature: grid.feature,
+            most_cells: crate::MAX_ELEMENTS as u64,
             ..
         },
     )?;
@@ -650,8 +661,8 @@ pub fn append_cad_solid_to_garment(
     let faces = garment.triangles.len();
     let nv = src_pos.len();
     let nt = src_tris.len();
-    if base.checked_add(nv).ok_or(MeshError::OutOfRange)? > u32::MAX as usize
-        || faces.checked_add(nt).ok_or(MeshError::OutOfRange)? > u32::MAX as usize
+    if base.checked_add(nv).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
+        || faces.checked_add(nt).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
         || src_nrm.len() != nv || src_tris.iter().flatten().any(|&v| v as usize >= nv)
         || garment.normals.len() != base || garment.uvs.len() != base || garment.rest_pos_m.len() != base
         || garment.colors.len() != base || garment.rigid_anchor.len() != base || garment.weld_rep.len() != base

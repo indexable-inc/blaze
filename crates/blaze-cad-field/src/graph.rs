@@ -475,6 +475,9 @@ pub(crate) fn deform(node: &Node, inner: &Aabb3) -> Option<(Aabb3, f64)> {
             Some((c, a * 0.5 + (1.0 + a * a * 0.25).sqrt_core()))
         }
         Node::Bend { radius, .. } => {
+            if radius <= 0 {
+                return None;
+            }
             let r = m(radius);
             let (rmin, rmax) = (r - hi.z, r - lo.z);
             let (tlo, thi) = (lo.x / r, hi.x / r);
@@ -495,7 +498,7 @@ pub(crate) fn deform(node: &Node, inner: &Aabb3) -> Option<(Aabb3, f64)> {
             let dx = if cg.lo.x > 0.0 { cg.lo.x } else if cg.hi.x < 0.0 { -cg.hi.x } else { 0.0 };
             let dz = if cg.hi.z < r { r - cg.hi.z } else { 0.0 };
             let near = (dx * dx + dz * dz).sqrt_core();
-            if near <= 0.0 {
+            if !near.is_finite() || near < f64::MIN_POSITIVE {
                 return None;
             }
             Some((c, (r / near).max(1.0)))
@@ -513,7 +516,10 @@ pub(crate) fn deform(node: &Node, inner: &Aabb3) -> Option<(Aabb3, f64)> {
             let c = Aabb3::new(Vec3::new(mn(&xs), mn(&ys), lo.z), Vec3::new(mx(&xs), mx(&ys), hi.z));
             let cg = c.grow(margin_of(&c));
             let span = hi.z - lo.z;
-            let k = if span > 0.0 { (top - 1.0) / span } else { 0.0 };
+            if !span.is_finite() || span < f64::MIN_POSITIVE {
+                return None;
+            }
+            let k = (top - 1.0) / span;
             let xx = cg.lo.x.abs().max(cg.hi.x.abs());
             let yy = cg.lo.y.abs().max(cg.hi.y.abs());
             let l = (1.0 + 2.0 / (smin * smin) + (xx * xx + yy * yy) * k * k / (smin * smin * smin * smin)).sqrt_core();
@@ -562,7 +568,7 @@ pub(crate) fn grid_axis_valid(origin: f64, step: f64, count: f64) -> bool {
     let extent = (count - 1.0) * step;
     let end = origin + extent;
     let scale = origin.abs().max(end.abs()).max(extent.abs());
-    origin.is_finite() && end.is_finite() && end > origin && step.recip().is_finite()
+    origin.is_finite() && end.is_finite() && end > origin && (1.0 / step).is_finite()
         && step > 2.0 * f64::EPSILON * scale
 }
 
@@ -1227,7 +1233,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         if p.is_identity() {
             return Ok(inner);
         }
-        let compose = |frame: &Placement| -> Result<Placement, CadError> {
+        let compose = |p: Placement, frame: &Placement| -> Result<Placement, CadError> {
             let shift = p.linear().apply(frame.shift_m()).to_array();
             let key = p.key();
             for (axis, &v) in shift.iter().enumerate() {
@@ -1245,17 +1251,15 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             Ok(q)
         };
         let r = *self.rec(inner);
-        match r.node {
-            Node::Empty => Ok(inner),
+        // Only this method creates Placed nodes, always over an unplaced operand.
+        let (inner, p) = match r.node {
+            Node::Empty => return Ok(inner),
             Node::Primitive { shape, frame } => {
-                let frame = compose(&frame)?;
+                let frame = compose(p, &frame)?;
                 let aabb = frame.apply_box(&shape_box(&shape));
-                self.intern(Node::Primitive { shape, frame }, r.level, aabb, name)
+                return self.intern(Node::Primitive { shape, frame }, r.level, aabb, name);
             }
-            Node::Placed { inner: i, placement } => {
-                let q = compose(&placement)?;
-                self.wrap(i, q, name)
-            }
+            Node::Placed { inner: i, placement } => (i, compose(p, &placement)?),
             Node::Extrude { .. }
             | Node::Revolve { .. }
             | Node::Loft { .. }
@@ -1274,12 +1278,15 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             | Node::Bend { .. }
             | Node::Taper { .. }
             | Node::Detail { .. }
-            | Node::Redistance { .. } => {
-                let p = compose(&Placement::IDENTITY)?;
-                let aabb = p.apply_box(&r.aabb);
-                self.intern(Node::Placed { inner, placement: p }, r.level, aabb, name)
-            }
+            | Node::Redistance { .. } => (inner, p),
+        };
+        if p.is_identity() {
+            return Ok(inner);
         }
+        let p = compose(p, &Placement::IDENTITY)?;
+        let r = self.rec(inner);
+        let aabb = p.apply_box(&r.aabb);
+        self.intern(Node::Placed { inner, placement: p }, r.level, aabb, name)
     }
 
     // ---- primitives -----------------------------------------------------------------------
@@ -1822,7 +1829,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
         let i = o.axis.index();
         let w = r.aabb.lo.to_array()[i].abs().max(r.aabb.hi.to_array()[i].abs());
-        let w_nm = core::f64::math::ceil(w * 1e9) as i64;
+        let width = core::f64::math::ceil(w * 1e9);
+        let w_nm = if crate::placement::fits_grid(width) { width as i64 } else { i64::MAX };
         let extent = w_nm.saturating_mul(2);
         if extent >= step {
             return Err(CadError::Overlap { kind, name: o.name.map(Name::new), extent: Length::nm(extent), room: o.step });
@@ -1840,6 +1848,11 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         self.check(s.id)?;
         if o.count == 0 || o.count > self.limits.most_copies {
             return Err(CadError::argument(NodeKind::CircularRepeat, o.name, "count", Value::Count(u64::from(o.count)), "1 to Limits::most_copies"));
+        }
+        // Keep the two reduction layers within 6 MiB even with raised graph limits.
+        const MAX_COPIES: u32 = 1 << 20;
+        if o.count > MAX_COPIES {
+            return Err(CadError::Full { what: "circular repeat copy", most: u64::from(MAX_COPIES) });
         }
         let turn = i128::from(Angle::<Plain>::PER_TURN);
         let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(o.count as usize) };
@@ -2144,11 +2157,15 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Ok(Solid::new(s.id));
         }
         let b = self.rec(s.id).aabb;
-        let (z0, z1) = (core::f64::math::floor(b.lo.z * 1e9) as i64, core::f64::math::ceil(b.hi.z * 1e9) as i64);
-        if finite(&b) && (m(z0) >= m(z1) || !crate::placement::fits_grid(b.lo.z * 1e9) || !crate::placement::fits_grid(b.hi.z * 1e9)) {
+        if !finite(&b) {
+            return Err(CadError::Unbounded { kind: NodeKind::Taper, name: o.name.map(Name::new), what: "the operand" });
+        }
+        let lo = core::f64::math::floor(b.lo.z * 1e9);
+        let hi = core::f64::math::ceil(b.hi.z * 1e9);
+        if !crate::placement::fits_grid(lo) || !crate::placement::fits_grid(hi) || m(lo as i64) >= m(hi as i64) {
             return Err(CadError::argument(NodeKind::Taper, o.name, "height", Value::Ratio(b.hi.z - b.lo.z), "distinct representable taper endpoints"));
         }
-        let node = Node::Taper { inner: s.id, top_ppm, z0, z1, lipschitz_ppm: 0 };
+        let node = Node::Taper { inner: s.id, top_ppm, z0: lo as i64, z1: hi as i64, lipschitz_ppm: 0 };
         Ok(Solid::new(self.deformed(NodeKind::Taper, s.id, node, o.name, "a bounded operand")?))
     }
 
@@ -2307,11 +2324,11 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let (cy_min, cy_max, cy_dmax) = spline_range_on(self.spline_slice(splines[3]), 0.0, z0, zn);
         let (_, _, tw_dmax) = spline_range_on(self.spline_slice(splines[4]), 0.0, z0, zn);
 
-        if !(sx_min > 1e-9 && sx_max.is_finite()) {
+        if !(sx_min > 1e-9 && crate::placement::fits_grid(sx_min * 1e12) && sx_max.is_finite()) {
             self.buffers.spline_spans.truncate(spans_start);
             return Err(bad("side_rail", Value::Ratio(sx_min), "strictly positive X scale across the loft"));
         }
-        if !(sy_min > 1e-9 && sy_max.is_finite()) {
+        if !(sy_min > 1e-9 && crate::placement::fits_grid(sy_min * 1e12) && sy_max.is_finite()) {
             self.buffers.spline_spans.truncate(spans_start);
             return Err(bad("ridge_rail", Value::Ratio(sy_min), "strictly positive Y scale across the loft"));
         }
@@ -2832,6 +2849,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 };
                 let piece = self.extrude(p0, ExtrudeOpts { height: Length::nm(total_nm.max(2)), name: None })?;
                 let center = a + z_axis * (0.5 * m(end_nm - ext0_nm));
+                if !center.to_array().iter().all(|v| crate::placement::fits_grid(*v * 1e9)) {
+                    return Err(bad("frames", Value::Count(i as u64), "a representable segment center"));
+                }
                 let frame = Placement::from_axes(x_axis, y_axis, z_axis, center);
                 self.wrap(piece.id, frame, None)?
             } else {

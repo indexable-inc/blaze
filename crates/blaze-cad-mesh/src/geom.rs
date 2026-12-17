@@ -14,10 +14,10 @@ pub type P3 = [f32; 3];
 /// A point or direction being computed with.
 pub type D3 = [f64; 3];
 
-/// The correctly rounded square root (IEEE 754 `squareRoot`).
+/// The correctly rounded square root, clamping negative radicands to zero.
 #[inline]
 pub fn sqrt(x: f64) -> f64 {
-    core::f64::math::sqrt(x)
+    core::f64::math::sqrt(if x < 0.0 { 0.0 } else { x })
 }
 
 /// `x` rounded to the nearest integer, ties to even (IEEE 754 `roundToIntegralTiesToEven`).
@@ -39,7 +39,7 @@ pub fn length_up(x: f64) -> blaze_units::Length {
     let v = x * 1e9;
     // The largest f64 below 2^63. Its successor is out of range, but
     // representable distances above 9.2e9 metres still need their precision.
-    if v >= 9_223_372_036_854_774_784.0 {
+    if !v.is_finite() || v >= 9_223_372_036_854_774_784.0 {
         return blaze_units::Length::nm(i64::MAX);
     }
     blaze_units::Length::nm(core::f64::math::ceil(next_up(v)) as i64)
@@ -104,11 +104,19 @@ pub fn distance(a: D3, b: D3) -> f64 {
     length(sub(a, b))
 }
 
-/// `a` scaled to length 1, or `None` for the zero vector (or one whose square underflows).
+/// `a` scaled to length 1, or `None` for a zero or non-finite vector.
 #[inline]
 pub fn unit(a: D3) -> Option<D3> {
-    let len = length(a);
-    if len > 0.0 && len.is_finite() { Some(scale(a, 1.0 / len)) } else { None }
+    if !a.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let largest = a[0].abs().max(a[1].abs()).max(a[2].abs());
+    if largest == 0.0 {
+        return None;
+    }
+    // Divide directly because the reciprocal of a subnormal can overflow.
+    let scaled = a.map(|x| x / largest);
+    Some(scale(scaled, 1.0 / length(scaled)))
 }
 
 /// Twice the area vector of the triangle `a b c` (its normal, as long as twice its area),

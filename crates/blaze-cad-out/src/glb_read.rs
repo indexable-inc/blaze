@@ -285,7 +285,7 @@ impl<'s> JDoc<'s> {
     fn as_u64(&self, id: u32) -> Option<u64> {
         match self.val(id) {
             JVal::Uint(n) => Some(n),
-            JVal::Float(f) if (0.0..9_007_199_254_740_992.0).contains(&f) => {
+            JVal::Float(f) if f.is_finite() && (0.0..9_007_199_254_740_992.0).contains(&f) => {
                 let u = f as u64;
                 if (u as f64) == f { Some(u) } else { None }
             }
@@ -437,7 +437,8 @@ impl<'i, 's> JParser<'i, 's> {
         self.skip_ws();
         let mut local = Vec::new_in(self.scratch);
         if self.peek() != Some(close) {
-            loop {
+            // Every item consumes at least one byte, even before the separator.
+            for _ in self.pos..self.bytes.len() {
                 local.try_push(item(self)?).map_err(|r| r.why)?;
                 self.skip_ws();
                 match self.peek() {
@@ -446,6 +447,9 @@ impl<'i, 's> JParser<'i, 's> {
                     Some(_) | None => return Err(self.err(why)),
                 }
             }
+        }
+        if self.peek() != Some(close) {
+            return Err(self.err(why));
         }
         self.pos += 1;
         Ok(local)
@@ -792,7 +796,10 @@ impl ReadCtx<'_, '_> {
         }
         for v in 0..acc.count {
             let start = self.acc_offset(acc, v);
-            let values = core::array::from_fn(|i| read_component_norm(self.bin, start + i * acc.comp_size, acc));
+            let values: [f64; N] = core::array::from_fn(|i| read_component_norm(self.bin, start + i * acc.comp_size, acc));
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(GlbReadError::InvalidStructure { why: "non-finite vertex attribute" });
+            }
             out.try_push(convert(values)?).map_err(|r| r.why)?;
         }
         Ok(())
@@ -914,29 +921,40 @@ impl ReadCtx<'_, '_> {
             if base_vertex.checked_add(nv).is_none() {
                 return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "vertex index overflow" });
             }
+            let dequant = dequant.filter(|_| pos.component != FLOAT);
             if pos.component == FLOAT {
                 if shared {
                     positions.try_reserve(idx(nv))?;
                 }
                 for v in 0..nv {
                     let start = self.acc_offset(pos, v);
-                    let p = core::array::from_fn(|i| read_f32_le(self.bin, start + i * pos.comp_size));
+                    let p: P3 = core::array::from_fn(|i| read_f32_le(self.bin, start + i * pos.comp_size));
+                    if p.iter().any(|v| !v.is_finite()) {
+                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "non-finite position" });
+                    }
                     positions.try_push(unturn_p3(p, self.up)).map_err(|r| r.why)?;
                 }
             } else {
                 let (offset, scale) = dequant.unwrap_or(([0.0; 3], [1.0; 3]));
+                // Positions use f32, so reject scales that narrow to zero or infinity
+                // before using their reciprocals for inverse-transpose normals.
+                let scale = narrow(scale);
+                let offset = narrow(offset);
+                if scale.iter().any(|&v| !v.is_finite() || v <= 0.0) || offset.iter().any(|v| !v.is_finite()) {
+                    return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid dequantization transform" });
+                }
                 self.read_attribute(pos, shared, &mut positions, |q| {
-                    let p = core::array::from_fn(|i| q[i] as f32 * scale[i] as f32 + offset[i] as f32);
+                    let p: P3 = core::array::from_fn(|i| q[i] as f32 * scale[i] + offset[i]);
+                    if p.iter().any(|v| !v.is_finite()) {
+                        return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "dequantized position overflow" });
+                    }
                     Ok(unturn_p3(p, self.up))
                 })?;
             }
             if let Some(id) = prim.normal.filter(|_| all_norm) {
                 self.read_attribute(self.accs[id], shared, &mut normals, |n| {
-                    let n = if let Some((_, scale)) = dequant.filter(|_| pos.component != FLOAT) {
+                    let n = if let Some((_, scale)) = dequant {
                         let bad = |why| GlbReadError::BadMesh { mesh: mesh_id, why };
-                        if scale.contains(&0.0) {
-                            return Err(bad("zero dequantize scale"));
-                        }
                         let scaled = core::array::from_fn(|i| n[i] / scale[i]);
                         narrow(unit(scaled).ok_or(bad("zero quantized normal"))?)
                     } else {
@@ -953,7 +971,7 @@ impl ReadCtx<'_, '_> {
                     if (w != 1.0 && w != -1.0) || [x, y, z] == [0.0; 3] {
                         return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "invalid tangent direction or handedness" });
                     }
-                    let xyz = if let Some((_, scale)) = dequant.filter(|_| pos.component != FLOAT) {
+                    let xyz = if let Some((_, scale)) = dequant {
                         let t = [x, y, z];
                         let scaled = core::array::from_fn(|i| t[i] * scale[i]);
                         narrow(unit(scaled).ok_or(GlbReadError::BadMesh { mesh: mesh_id, why: "bad quantized tangent" })?)
@@ -974,7 +992,7 @@ impl ReadCtx<'_, '_> {
                         let start = self.acc_offset(acc, v);
                         for (i, channel) in rgba[..idx(acc.comps)].iter_mut().enumerate() {
                             let x = read_component_norm(self.bin, start + i * acc.comp_size, acc);
-                            if !(0.0..=1.0).contains(&x) {
+                            if !x.is_finite() || !(0.0..=1.0).contains(&x) {
                                 return Err(GlbReadError::BadMesh { mesh: mesh_id, why: "COLOR_0 outside [0,1]" });
                             }
                             *channel = round_even(x * 255.0) as u8;
@@ -1534,7 +1552,9 @@ fn decode_glb<'a>(
 
     // 7. Nodes metadata.
     let nodes_json = doc.list(root, "nodes")?;
-    let mut raw_nodes: V<'_, RawNode<'_>> = Vec::try_with_capacity_in(nodes_json.len(), s)?;
+    // A part can have an extra dequantization node. Grow on demand for other scenes.
+    let reserve = nodes_json.len().min(idx(opts.limits.most_parts).saturating_mul(2));
+    let mut raw_nodes: V<'_, RawNode<'_>> = Vec::try_with_capacity_in(reserve, s)?;
     let mut node_children: V<'_, u32> = Vec::new_in(s);
     let mut raw_lods: V<'_, RawLod> = Vec::new_in(s);
 
@@ -1677,7 +1697,11 @@ fn decode_glb<'a>(
             None => 0,
         };
         let scene_idx = ref_index(scene_idx_u, scenes_json.len(), "scene")?;
-        for &rj in doc.list(scenes_json[scene_idx], "nodes")? {
+        let root_ids = doc.list(scenes_json[scene_idx], "nodes")?;
+        if root_ids.len() > raw_nodes.len() {
+            return Err(GlbReadError::InvalidStructure { why: "more scene roots than nodes" });
+        }
+        for &rj in root_ids {
             let ru = doc.as_u64(rj).ok_or(GlbReadError::InvalidStructure { why: "scenes.nodes item not an integer" })?;
             let ri = ref_index(ru, raw_nodes.len(), "scenes.nodes")?;
             roots.try_push(count32(ri)?).map_err(|r| r.why)?;
@@ -1830,6 +1854,11 @@ fn decode_glb<'a>(
             .map_err(|r| r.why)?;
 
         // Push remaining children in reverse so DFS visits them in original scene order.
+        // Every pending entry must name a distinct node outside the completed parts.
+        let pending = kids.len() - usize::from(collapsed_slot.is_some());
+        if parts.len().saturating_add(stack.len()).saturating_add(pending) > raw_nodes.len() {
+            return Err(GlbReadError::InvalidStructure { why: "node graph is not a forest (cycle or shared child)" });
+        }
         for (slot, &kid_u) in kids.iter().enumerate().rev() {
             if collapsed_slot != Some(slot) {
                 stack.try_push((kid_u, Some(part_idx_u))).map_err(|r| r.why)?;

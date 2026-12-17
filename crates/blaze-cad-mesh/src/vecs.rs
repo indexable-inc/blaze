@@ -118,7 +118,7 @@ pub(crate) struct Half {
 /// Every half-edge of `triangles` over `spot`, sorted by edge then triangle; a triangle side whose
 /// two ends are one spot is left out (the verifier names such a triangle before it asks).
 pub(crate) fn halves<'s>(triangles: &[[u32; 3]], spot: &[u32], scratch: Alloc<'s>) -> Result<V<'s, Half>, AllocFailure> {
-    let mut out: V<'s, Half> = Vec::try_with_capacity_in(triangles.len() * 3, scratch)?;
+    let mut out: V<'s, Half> = Vec::try_with_capacity_in(triangles.as_flattened().len(), scratch)?;
     for (t, tri) in triangles.iter().enumerate() {
         for slot in 0..3u8 {
             let a = spot[at(tri[usize::from(slot)])];
@@ -164,8 +164,13 @@ impl<'s> Dsu<'s> {
 
     /// `x`'s root, halving the path on the way (iterative: no recursion).
     pub(crate) fn find(&mut self, mut x: u32) -> u32 {
-        while self.parent[at(x)] != x {
-            let up = self.parent[at(self.parent[at(x)])];
+        // Every non-root parent is strictly smaller, so even without halving at most x hops remain.
+        for _ in 0..x {
+            let parent = self.parent[at(x)];
+            if parent == x {
+                break;
+            }
+            let up = self.parent[at(parent)];
             self.parent[at(x)] = up;
             x = up;
         }
@@ -207,7 +212,7 @@ pub(crate) fn adjacency<'s>(triangles: &[[u32; 3]], vertices: u32, scratch: Allo
         start[v + 1] += start[v];
     }
     let mut fill = copied(&start, scratch)?;
-    let mut tris = filled(triangles.len() * 3, 0u32, scratch)?;
+    let mut tris = filled(triangles.as_flattened().len(), 0u32, scratch)?;
     for (t, tri) in triangles.iter().enumerate() {
         for &v in tri {
             tris[at(fill[at(v)])] = len32(t);

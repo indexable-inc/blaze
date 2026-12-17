@@ -149,7 +149,7 @@ pub enum ProceduralKind {
 }
 
 /// Synthesize a seamless tileable `resolution × resolution` PBR pack (`albedo`, `normal`, `orm`)
-/// deterministically in `alloc`.
+/// deterministically in `alloc`. Resolutions above 4096 return a capacity error.
 pub fn synthesize_cc0_pack<'a>(
     kind: ProceduralKind,
     resolution: u32,
@@ -158,10 +158,14 @@ pub fn synthesize_cc0_pack<'a>(
 ) -> Result<SynthesizedPack<'a>, AllocFailure> {
     let res = resolution.max(16) as usize;
     let overflow = AllocFailure::CapacityOverflow {
-        what: "CC0 texture row",
+        what: "CC0 texture resolution",
         len: 0,
         additional: res,
     };
+    // Three RGBA8 maps and one f64 height field use 320 MiB at 4096².
+    if res > 4096 {
+        return Err(overflow);
+    }
     let n = res.checked_mul(res).ok_or(overflow)?;
     let rgba_bytes = n.checked_mul(4).ok_or(overflow)?;
     // Material inputs are normalized channels. Bound them once before generating pixels.
@@ -286,15 +290,19 @@ fn tile_fbm(u: f64, v: f64, freq_u: f64, freq_v: f64, octaves: u8) -> f64 {
 }
 
 fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
+    // Unit UVs scaled by u32 repeat counts give nonnegative cell coordinates.
+    let cell_index = |x: f64| {
+        if x.is_finite() { x.clamp(0.0, f64::from(u32::MAX)) as i64 } else { 0 }
+    };
     match kind {
         ProceduralKind::TimberPlanks { base_rgb, planks } => {
             let np = planks.max(2) as f64;
             let row_f = v * np;
-            let row = core::f64::math::floor(row_f) as i64;
+            let row = cell_index(row_f);
             let rv = row_f - (row as f64);
             let stagger = hash2(row, 11, 0x1234);
             let col_f = core::f64::math::rem_euclid(u + stagger, 1.0);
-            let col = core::f64::math::floor(col_f) as i64;
+            let col = cell_index(col_f);
             let cu = col_f - (col as f64);
 
             // Real architectural Western Red Cedar shiplap/clapboard: crisp horizontal shadow-line
@@ -352,11 +360,11 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             // Subtle organic hand-riven drip-edge wave so courses read like authentic split Welsh slate!
             let edge_wave = (tile_fbm(u, v, 10.0, 5.0, 3) - 0.5) * 0.065;
             let rf = core::f64::math::rem_euclid(v * nr + edge_wave, nr);
-            let row = core::f64::math::floor(rf) as i64;
+            let row = cell_index(rf);
             let rv = rf - (row as f64);
             let offset = if row.rem_euclid(2) == 0 { 0.0 } else { 0.5 };
             let cf = core::f64::math::rem_euclid(u * nc + offset, nc);
-            let col = core::f64::math::floor(cf) as i64;
+            let col = cell_index(cf);
             let cu = cf - (col as f64);
 
             let edge_u = (cu.min(1.0 - cu) / 0.036).clamp(0.0, 1.0);
@@ -387,11 +395,11 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let nr = rows.max(2) as f64;
             let nc = cols.max(2) as f64;
             let rf = v * nr;
-            let row = core::f64::math::floor(rf) as i64;
+            let row = cell_index(rf);
             let rv = rf - (row as f64);
             let offset = if row.rem_euclid(2) == 0 { 0.0 } else { 0.47 };
             let cf = core::f64::math::rem_euclid(u * nc + offset, nc);
-            let col = core::f64::math::floor(cf) as i64;
+            let col = cell_index(cf);
             let cu = cf - (col as f64);
 
             let jitter = (tile_fbm(u, v, 8.0, 8.0, 3) - 0.5) * 0.025;
@@ -419,8 +427,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let np = panels.max(1) as f64;
             let pf_u = u * np;
             let pf_v = v * np;
-            let pi_u = core::f64::math::floor(pf_u) as i64;
-            let pi_v = core::f64::math::floor(pf_v) as i64;
+            let pi_u = cell_index(pf_u);
+            let pi_v = cell_index(pf_v);
             let lu = pf_u - (pi_u as f64);
             let lv = pf_v - (pi_v as f64);
 
@@ -466,8 +474,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let freq = 24.0;
             let fu = u * freq;
             let fv = v * freq;
-            let iu = core::f64::math::floor(fu) as i64;
-            let iv = core::f64::math::floor(fv) as i64;
+            let iu = cell_index(fu);
+            let iv = cell_index(fv);
             let lu = fu - (iu as f64);
             let lv = fv - (iv as f64);
             // 2×2 diagonal twill weave: alternating warp/weft ribbons.

@@ -243,7 +243,9 @@ fn write_prefab<'a>(
                 stack.try_push((i, 1, false)).map_err(|r| r.why)?;
             }
         }
-        while let Some((part_idx, depth, closing)) = stack.pop() {
+        // Earlier-parent order gives a forest with exactly one open and one close per part.
+        for _ in 0..n.checked_mul(2).ok_or(FlecsError::IndexOverflow)? {
+            let (part_idx, depth, closing) = stack.pop().ok_or(FlecsError::IndexOverflow)?;
             if closing {
                 w.indent(depth);
                 w.line("}");
@@ -263,6 +265,9 @@ fn write_prefab<'a>(
             for &kid in kids[k_start..k_end].iter().rev() {
                 stack.try_push((idx(kid), depth + 1, false)).map_err(|r| r.why)?;
             }
+        }
+        if !stack.is_empty() {
+            return Err(FlecsError::IndexOverflow);
         }
 
         w.line("}");

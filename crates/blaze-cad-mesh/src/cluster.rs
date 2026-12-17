@@ -121,13 +121,9 @@ pub fn clusters_planted<'a>(
         triangles: Vec::new_in(opts.alloc),
         sources: Vec::new_in(opts.alloc),
     };
-    let mut cursor = 0usize;
-    loop {
-        while cursor < tris.len() && placed[cursor] {
-            cursor += 1;
-        }
-        if cursor == tris.len() {
-            break;
+    for cursor in 0..tris.len() {
+        if placed[cursor] {
+            continue;
         }
         let vertex_offset = len32(out.vertices.len());
         let triangle_offset = len32(out.triangles.len());

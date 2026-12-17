@@ -21,7 +21,7 @@ use crate::dfm::{
     boxes_overlap, measure_face_wall_m, mesh_point, overhang_degrees, validate_opts, validate_rotation, wall_severity,
     with_tri_geom, with_triangle_adjacency,
 };
-use crate::{PrintError, f64_floor_to_i32, f64_to_u8_clamped, filled, push};
+use crate::{MAX_VERTICES, PrintError, PrintLimits, f64_floor_to_i32, f64_to_u8_clamped, filled, push};
 
 /// No detected face issue: emerald green RGBA8.
 pub const COLOR_PASS: [u8; 4] = [46, 204, 113, 255];
@@ -92,8 +92,8 @@ pub struct HeatmapOpts {
     pub rotation: Mat3 = Mat3::IDENTITY,
     /// PNG zlib compression level.
     pub compression: Level = Level::Default,
-    /// Maximum output pixel count bound.
-    pub most_pixels: u64 = 1 << 24,
+    /// May lower the shipped pixel bound.
+    pub most_pixels: u64 = PrintLimits::SHIPPED.most_heatmap_pixels,
 }
 
 /// Classify every triangle in `view` with its worst DFM severity and heatmap RGBA8 color.
@@ -228,12 +228,23 @@ fn face_colors<'a, T>(
     alloc: Alloc<'a>,
     color: impl Fn([u8; 4]) -> T,
 ) -> Result<Vec<T, Alloc<'a>>, PrintError> {
+    check_face_count(audits.len())?;
     let mut out = Vec::new_in(alloc);
     out.try_reserve_exact(audits.len())?;
     for a in audits {
         push(&mut out, color(a.rgba))?;
     }
     Ok(out)
+}
+
+fn check_face_count(count: usize) -> Result<(), PrintError> {
+    let most = PrintLimits::SHIPPED.most_triangles;
+    if count > idx(most) {
+        return Err(PrintError::LimitExceeded {
+            what: "heatmap faces", got: count.widen_to::<u64>(), most: u64::from(most),
+        });
+    }
+    Ok(())
 }
 
 /// Deterministically rasterize `view` colored by `audits` into a row-major RGBA8 pixel buffer
@@ -252,6 +263,12 @@ pub fn render_heatmap_rgba<'a>(
     if audits.len() != tcount {
         return Err(PrintError::FaceAuditLength { want: tcount, got: audits.len() });
     }
+    check_face_count(tcount)?;
+    if view.vertex_count() > MAX_VERTICES {
+        return Err(PrintError::LimitExceeded {
+            what: "heatmap vertices", got: u64::from(view.vertex_count()), most: u64::from(MAX_VERTICES),
+        });
+    }
     if opts.width == 0 || opts.height == 0 || opts.width > 0x7fff_ffff || opts.height > 0x7fff_ffff {
         return Err(PrintError::Argument {
             function: "render_heatmap_rgba",
@@ -259,10 +276,11 @@ pub fn render_heatmap_rgba<'a>(
             accepted: "positive dimensions fitting signed 32-bit raster coordinates",
         });
     }
+    // Two u32 dimensions multiply exactly in u64.
     let pixel_count = u64::from(opts.width) * u64::from(opts.height);
     // The f64 depth buffer is the larger allocation. Its slice byte bound also
     // proves that row offsets and every RGBA index through 4 * npix - 1 fit.
-    let most = opts.most_pixels.min((isize::MAX / 8).saturate::<u64>());
+    let most = opts.most_pixels.min(PrintLimits::SHIPPED.most_heatmap_pixels).min((isize::MAX / 8).saturate::<u64>());
     if pixel_count > most {
         return Err(PrintError::LimitExceeded { what: "heatmap pixels", got: pixel_count, most });
     }
@@ -280,7 +298,7 @@ pub fn render_heatmap_rgba<'a>(
         accepted: "a finite nonzero direction",
     };
     let magnitude = Vec3::from_array(opts.camera_dir).abs().max_component();
-    if !magnitude.is_finite() || magnitude <= 0.0 {
+    if !opts.camera_dir.iter().all(|x| x.is_finite()) || magnitude <= 0.0 {
         return Err(bad_camera);
     }
     let fwd = Vec3::from_array(opts.camera_dir.map(|x| x / magnitude)).normalized().ok_or(bad_camera)?;
@@ -347,7 +365,7 @@ pub fn render_heatmap_rgba<'a>(
         let sy2 = 0.5 * hf - (c.y - mid_y) * scale;
 
         let area2 = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
-        if area2.abs() <= 1e-9 {
+        if !area2.is_finite() || area2.abs() <= 1e-9 {
             continue;
         }
         let inv_area = 1.0 / area2;
@@ -370,12 +388,10 @@ pub fn render_heatmap_rgba<'a>(
         let max_py = f64_floor_to_i32(sy0.max(sy1).max(sy2), 0, h_i32 - 1);
 
         let sign = if area2 > 0.0 { 1.0 } else { -1.0 };
-        let mut py = min_py;
-        while py <= max_py {
+        for py in min_py..=max_py {
             let cy_p = f64::from(py) + 0.5;
             let row_off = idx(py.saturate::<u32>()) * w_usize;
-            let mut px = min_px;
-            while px <= max_px {
+            for px in min_px..=max_px {
                 let cx_p = f64::from(px) + 0.5;
                 let w0 = edge_fn(sx1, sy1, sx2, sy2, cx_p, cy_p) * sign;
                 let w1 = edge_fn(sx2, sy2, sx0, sy0, cx_p, cy_p) * sign;
@@ -393,9 +409,7 @@ pub fn render_heatmap_rgba<'a>(
                         rgba[dst + 3] = shaded[3];
                     }
                 }
-                px += 1;
             }
-            py += 1;
         }
     }
 

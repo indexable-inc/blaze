@@ -374,6 +374,15 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                         if wv == 0.0 {
                             return Err(ObjReadError::ZeroWeight { line: line_no });
                         }
+                        // Tiny weights are valid for proportionally small coordinates.
+                        // Bound the quotient before division, leaving rounding headroom
+                        // for the final f32 conversion.
+                        if wv.abs() < 1.0 {
+                            let limit = (2.0 * f64::from(f32::MAX) / to_m) * wv.abs();
+                            if x.abs().max(y.abs()).max(z.abs()) > limit {
+                                return Err(ObjReadError::NonFinite { line: line_no });
+                            }
+                        }
                         wv
                     }
                     None => 1.0,

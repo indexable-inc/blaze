@@ -183,7 +183,7 @@ impl Show for LintReport {
 /// Inspects a part's unplaced root node (peeling any `Placed`/`Scale` wrappers down the graph)
 /// to see whether it is a bare unbeveled `Shape::Box { round: 0, .. }`.
 fn is_raw_unbeveled_box<P: Planted<CadPlant>>(g: &Graph<'_, P>, mut id: NodeId) -> Result<bool, ModelError> {
-    loop {
+    for _ in 0..g.len() {
         let node = g.get_node(id).ok_or(ModelError::Argument {
             function: "lint_model", arg: "part.solid", accepted: "a valid node in this graph",
         })?;
@@ -197,6 +197,9 @@ fn is_raw_unbeveled_box<P: Planted<CadPlant>>(g: &Graph<'_, P>, mut id: NodeId) 
             | Node::Bend { .. } | Node::Taper { .. } | Node::Detail { .. } | Node::Redistance { .. } => return Ok(false),
         }
     }
+    Err(ModelError::Argument {
+        function: "lint_model", arg: "part.solid", accepted: "an acyclic chain of valid graph nodes",
+    })
 }
 
 /// Probes inward opposing-face wall thickness on `tape` across a deterministic 3×3 grid on each
