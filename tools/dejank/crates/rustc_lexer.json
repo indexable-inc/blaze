@@ -1,7 +1,7 @@
 {
   "crate": "rustc_lexer",
   "status": "clean",
-  "lane": "H458",
+  "lane": "H495",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
     "Nine inline snapshots in src/tests.rs invoke test_utils::expect!, a macro_rules! macro rejected by blaze-expand for Blaze callers. test-utils/src/expect.rs::locate requires the expect! call syntax for UPDATE_EXPECT, so replacing the calls with plain string comparisons would lose snapshot updates."
@@ -38,6 +38,7 @@
     "notes": "Vendored pinned-nightly upstream rustc_lexer (#![no_std] sans-IO with minimal blaze-unicode and zero-alloc frontmatter markers) kept verbatim as the ground-truth lexer for parser and proc_macro TokenStream::from_str."
   },
   "conclusions": [
+    "H495 static review found no new production defect. Nested comment depth is bounded by input bytes, raw delimiter scans consume input iteratively and oversized lexemes split into UTF-8-aligned Unknown tokens. Added tests for raw diagnostic byte offsets, invalid multibyte prefixes and 4096 nested comments containing Unicode and NUL with and without a final closing delimiter. Zero .unwrap() or .expect() calls in lib.rs and tests.rs before and after. The nine expect! snapshot macros still block readiness. No compilation or test execution.",
     "H458 static audit/refactor only. No local builds, checks or tests ran. Production remains allocation-free. The 2024 manifest has only test-utils as a dev-dependency. No direct std or bstd paths, casts, macro definitions, allow attributes or unsafe code remain under src. Retained the nine expect! calls for snapshot diagnostics and updates.",
     "Audited in Wave-2 (#3927 H32) and Wave-3 cross-crate tuple (#3952 H93): zero concrete P0/P1 defects or cross-crate tokenization divergences found against blaze-lex and parser within representable u32 token lengths.",
     "Token kinds, literal kinds, raw delimiter counting, guarded strings, c-strings, raw lifetimes, nested block comments, doc comments, frontmatter fences, and Unicode XID/whitespace rules align 100% across rustc_lexer, blaze-lex, and parser (#3952).",

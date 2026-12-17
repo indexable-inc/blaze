@@ -214,14 +214,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn integer_suffix_begins_after_radix_digits() {
+    fn integer_suffix_begins_after_radix_digits() -> Result<(), &'static str> {
         for text in ["0xFFxyz", "0xFFxyzu8", "0x1é", "0b1f32", "0o78u8", "7u13x"] {
             assert_eq!(lit_of(INT_NUMBER, text), None, "{text}");
         }
         assert_eq!(lit_of(INT_NUMBER, "0xFF_f32"), Some(Lit::Int(None)));
-        assert_eq!(lit_of(INT_NUMBER, "0x_FF_u13"), Some(Lit::Int(Some(IntSuffix::Uint(UintTy::bits(13).unwrap())))));
-        assert_eq!(lit_of(INT_NUMBER, "0b10_i7"), Some(Lit::Int(Some(IntSuffix::Int(IntTy::bits(7).unwrap())))));
+        let u13 = UintTy::bits(13).ok_or("invalid u13 width")?;
+        let i7 = IntTy::bits(7).ok_or("invalid i7 width")?;
+        assert_eq!(lit_of(INT_NUMBER, "0x_FF_u13"), Some(Lit::Int(Some(IntSuffix::Uint(u13)))));
+        assert_eq!(lit_of(INT_NUMBER, "0b10_i7"), Some(Lit::Int(Some(IntSuffix::Int(i7)))));
         assert_eq!(lit_of(INT_NUMBER, "1f32"), Some(Lit::Float(Some(FloatTy::F32))));
+        Ok(())
     }
 
     #[test]

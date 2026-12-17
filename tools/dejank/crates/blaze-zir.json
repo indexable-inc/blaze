@@ -1,6 +1,6 @@
 {
   "crate": "blaze-zir",
-  "lane": "H458",
+  "lane": "H495",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
     "src/lib.rs byte_enum! and src/record.rs columns! are local macro_rules! definitions. They share wire tags and column order across encoding and decoding. The wire schema also uses blaze_format::record!.",
@@ -245,6 +245,57 @@
         "crates/blaze-zir/src/syntax.rs",
         "crates/blaze-zir/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H495",
+      "severity": "P1",
+      "summary": "Fix 8 ZIR desugaring/lowering/comptime/expansion soundness bugs and eliminate all test .unwrap()/.expect() across blaze-zir",
+      "mechanism": "Preserved explicit Missing nodes for malformed MatchGuard and MatchArm recovery (body/machine.rs), rejected invalid match IDs and overflowing arm ranges in Expr::decode and Arm::decode (body/form.rs), aligned preflight and replay tag/flag validation in body/feed.rs, recognized comptime _ and comptime ref qualifiers in syntax::metatype_tokens, limited metatype parameter shadowing to bare type annotations and propagated it through function and closure scopes in comptime_item_for::substitution_sites, reported conservative Unbalanced scans on truncated nested fn headers in nested::scan_one, required full origin coverage for identifier hygiene in expand::map_rendered_inputs, reported Why::TooDeep on f-string depth exhaustion in body/fmt.rs, added 17 unit tests, and eliminated every .unwrap()/.expect() across crates/blaze-zir/{src,tests}/** (0 remaining).",
+      "files": [
+        "crates/blaze-zir/src/body.rs",
+        "crates/blaze-zir/src/body/asm.rs",
+        "crates/blaze-zir/src/body/block_uses.rs",
+        "crates/blaze-zir/src/body/by_name.rs",
+        "crates/blaze-zir/src/body/desugar.rs",
+        "crates/blaze-zir/src/body/feed.rs",
+        "crates/blaze-zir/src/body/fmt.rs",
+        "crates/blaze-zir/src/body/form.rs",
+        "crates/blaze-zir/src/body/lit.rs",
+        "crates/blaze-zir/src/body/machine.rs",
+        "crates/blaze-zir/src/body/type_text.rs",
+        "crates/blaze-zir/src/body/view.rs",
+        "crates/blaze-zir/src/bp_tree.rs",
+        "crates/blaze-zir/src/chunk_split.rs",
+        "crates/blaze-zir/src/comptime.rs",
+        "crates/blaze-zir/src/comptime_item_for.rs",
+        "crates/blaze-zir/src/expand.rs",
+        "crates/blaze-zir/src/file_items.rs",
+        "crates/blaze-zir/src/file_items/digest.rs",
+        "crates/blaze-zir/src/file_items/names_digest.rs",
+        "crates/blaze-zir/src/file_items/parallel/tests.rs",
+        "crates/blaze-zir/src/file_items/walk.rs",
+        "crates/blaze-zir/src/file_items/walk/token_outline.rs",
+        "crates/blaze-zir/src/fingerprint.rs",
+        "crates/blaze-zir/src/header.rs",
+        "crates/blaze-zir/src/laws.rs",
+        "crates/blaze-zir/src/lib.rs",
+        "crates/blaze-zir/src/nested.rs",
+        "crates/blaze-zir/src/outline.rs",
+        "crates/blaze-zir/src/record.rs",
+        "crates/blaze-zir/src/repr.rs",
+        "crates/blaze-zir/src/split/tests.rs",
+        "crates/blaze-zir/src/syntax.rs",
+        "crates/blaze-zir/src/tests.rs",
+        "crates/blaze-zir/tests/body_paths.rs",
+        "crates/blaze-zir/tests/fingerprint_cutoff_dst.rs",
+        "crates/blaze-zir/tests/nested.rs",
+        "crates/blaze-zir/tests/outline.rs",
+        "crates/blaze-zir/tests/outline/token_keys.rs",
+        "crates/blaze-zir/tests/render/mod.rs",
+        "crates/blaze-zir/tests/rows.rs",
+        "crates/blaze-zir/tests/split.rs",
+        "crates/blaze-zir/tests/zir_dst.rs"
+      ]
     }
   ],
   "open": [
@@ -292,6 +343,7 @@
     "notes": "Canonical ZIR outline, digest, comptime expansion, and body lowering crate; zero open P0/P1 findings after Wave-2 (H31 #3901, H68 #3937)."
   },
   "conclusions": [
+    "H495 static audit and refactor only (Horde mode; no local builds, checks, or tests). Fixed 8 soundness bugs across match/guard recovery, match wire decoding, feed validation, metatype qualifiers/shadowing, truncated nested fn recovery, expansion origin hygiene, and f-string depth classification; added 17 unit tests; eliminated all .unwrap()/.expect() across crates/blaze-zir/{src,tests}/** (0 remaining). Review Part 2 extended the closure shadowing fixture, preserved simulator errors as Broke and used Debug for outline error details. Existing edition_2026_11_blockers (byte_enum!/columns! macro_rules!, Guarded Deref, test std usage) remain unchanged.",
     "H458 static audit/refactor only. No local builds, checks or tests ran. Reviewed #4290 across the workspace. No callers use the removed inst_flags::EXTENSION or match file_items::TokensRefused externally. blaze-scope still accepts TokenColumns results. BodyCx forwards the correct ExpandCx::blaze_edition signature, but blaze-ladder front2/body_host.rs still inherits the trait default None. The host is outside this lane. Remaining numeric cast spellings are parser inputs.",
     "H2 closed the Wave-1 ZIR/parser/lex seam P0s across body, comptime_item_for, fingerprint, header, and syntax (#3869).",
     "H31 closed 2 soundness P0s (unsafe #[may_dangle], syntactic .indices() bounds elision) and 46 P1s across 33 blaze-zir files (#3901).",

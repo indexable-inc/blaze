@@ -113,7 +113,7 @@ fn missing_raw_terminator_is_edition_specific() {
 }
 
 #[test]
-fn incremental_and_speculative_rescans_keep_legacy_rules() {
+fn incremental_and_speculative_rescans_keep_legacy_rules() -> Result<(), &'static str> {
     let text = r#"fn a() {} m!(cr#"}"); fn b() {}"#;
     let options = SkipOptions::RUST_2015;
     with alloc = heap().alloc() {
@@ -123,9 +123,10 @@ fn incremental_and_speculative_rescans_keep_legacy_rules() {
         let edited = resplit_with("fn a() {} fn b() {}", &prev, text, options);
         assert!(edited.parts.iter().map(|part| part.range).eq(want.iter().copied()));
 
-        let end = u32::try_from(text.len()).expect("small");
+        let end = u32::try_from(text.len()).map_err(|_| "fixture exceeds u32")?;
         // A guess inside the macro forces the true scan to resume after a().
-        let guess = u32::try_from(text.find("cr#").expect("legacy prefix")).expect("small");
+        let guess = u32::try_from(text.find("cr#").ok_or("missing legacy prefix")?)
+            .map_err(|_| "fixture exceeds u32")?;
         let chunks = [
             speculate_with(text, 0, 1, options),
             speculate_with(text, guess, end, options),
@@ -134,6 +135,7 @@ fn incremental_and_speculative_rescans_keep_legacy_rules() {
         assert!(again > 0);
         assert_eq!(&joined[..], &want[..]);
     }
+    Ok(())
 }
 
 #[test]
@@ -225,14 +227,14 @@ const FRAGMENTS: [&str; 14] = [
     "struct Q;\n",
 ];
 
-fn file<'a>(tape: &Tape) -> Guarded<'a, String> using alloc: Alloc<'a> {
+fn file<'a>(tape: &Tape) -> Result<Guarded<'a, String>, Broke> using alloc: Alloc<'a> {
     let mut text = string(alloc);
     for snippet in
-        tape.vec(0..=12, "snippets", |tape| *tape.pick(&SNIPPETS, "snippet").expect("snippets"))
+        tape.vec(0..=12, "snippets", |tape| tape.pick(&SNIPPETS, "snippet").copied())
     {
-        text.push_str(snippet);
+        text.push_str(snippet.ok_or_else(|| Broke::oracle("missing snippet"))?);
     }
-    text
+    Ok(text)
 }
 
 /// A char boundary of `text` at or after `at`.
@@ -246,17 +248,17 @@ fn boundary(text: &str, mut at: usize) -> usize {
 
 /// Where an edit goes: anywhere, at a cut, inside a string, or inside a comment.
 fn place(tape: &Tape, text: &str) -> usize using alloc: Alloc<'_> {
-    let kind = tape.below(5, "where");
+    let kind = tape.index(5, "where");
     if kind == 4 {
         return boundary(text, tape.index(text.len() + 1, "anywhere"));
     }
     let mut choices = vector::<usize>(alloc);
     if kind == 0 {
         super::serial_ranges(text, SkipOptions::CURRENT, |range| with alloc = alloc {
-            choices.push(usize::try_from(range.start).expect("small"));
+            choices.push(range.to_usize().start);
         });
     } else {
-        let needle = ["\"", "/*", "//"][usize::try_from(kind - 1).expect("below 4")];
+        let needle = ["\"", "/*", "//"][kind - 1];
         choices.extend_from_iter(text.match_indices(needle).map(|(at, _)| at + needle.len()));
     }
     let at = match tape.pick(&choices, "at") {
@@ -266,9 +268,9 @@ fn place(tape: &Tape, text: &str) -> usize using alloc: Alloc<'_> {
     boundary(text, at)
 }
 
-fn edit<'a>(tape: &Tape, text: &str) -> Guarded<'a, String> using alloc: Alloc<'a> {
+fn edit<'a>(tape: &Tape, text: &str) -> Result<Guarded<'a, String>, Broke> using alloc: Alloc<'a> {
     let at = place(tape, text);
-    let fragment = *tape.pick(&FRAGMENTS, "fragment").expect("fragments");
+    let fragment = *tape.pick(&FRAGMENTS, "fragment").ok_or_else(|| Broke::oracle("missing fragment"))?;
     let cut_to = boundary(text, at + tape.index(8, "length"));
     let mut out = string(alloc);
     let kind = tape.below(3, "edit");
@@ -278,7 +280,7 @@ fn edit<'a>(tape: &Tape, text: &str) -> Guarded<'a, String> using alloc: Alloc<'
     }
     let suffix = if kind == 0 { at } else { cut_to };
     out.push_str(&text[suffix..]);
-    out
+    Ok(out)
 }
 
 fn parts<'a>(text: &str) -> Guarded<'a, Vec<Part>> using alloc: Alloc<'a> {
@@ -297,10 +299,10 @@ fn resplit_equals_split(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 }
 
 fn check_resplit(tape: &Tape, plant: Plant) -> Result<(), Broke> using alloc: Alloc<'_> {
-    let before = file(tape);
-    let mut after = edit(tape, &before);
+    let before = file(tape)?;
+    let mut after = edit(tape, &before)?;
     if tape.coin("two edits") {
-        after = edit(tape, &after);
+        after = edit(tape, &after)?;
     }
     let prev = parts(&before);
     let made = resplit_in(&before, &prev, &after, SkipOptions::CURRENT, plant);
@@ -314,7 +316,7 @@ fn check_resplit(tape: &Tape, plant: Plant) -> Result<(), Broke> using alloc: Al
             &after[..],
             &made.parts[..],
             &want[..]
-        ).expect("format resplit mismatch");
+        ).map_err(|_| Broke::oracle("could not format resplit mismatch"))?;
         return Err(Broke::oracle(&why[..]));
     }
     Ok(())
@@ -341,7 +343,7 @@ fn the_oracle_catches_a_suffix_kept_unsynced() {
 
 /// `join` of speculative scans from any starts (char boundaries, mid-token too) is the split.
 fn joined_equals_split(text: &str, starts: &[u32]) -> Result<(), Broke> using alloc: Alloc<'_> {
-    let len = u32::try_from(text.len()).expect("small");
+    let len = u32::try_from(text.len()).map_err(|_| Broke::oracle("source exceeds u32"))?;
     let mut chunks = vector::<super::Speculated<'_>>(alloc);
     chunks.reserve(starts.len());
     for (at, &start) in starts.iter().enumerate() {
@@ -356,7 +358,7 @@ fn joined_equals_split(text: &str, starts: &[u32]) -> Result<(), Broke> using al
             "join differs from split_top_level at starts {starts:?}:\n{text:?}\n{:?}\n{:?}",
             &joined[..],
             &want[..]
-        ).expect("format join mismatch");
+        ).map_err(|_| Broke::oracle("could not format join mismatch"))?;
         return Err(Broke::oracle(&why[..]));
     }
     Ok(())
@@ -382,12 +384,13 @@ fn join_counts_rescans_across_seams_and_the_tail() {
 fn join_equals_split_from_any_starts() {
     let alloc = heap().alloc();
     blaze_sim::check(Config::cases(2000), |tape| with alloc = alloc {
-        let text = file(tape);
+        let text = file(tape)?;
         let mut starts = vector::<u32>(alloc);
         starts.push(0u32);
         for _ in 0..tape.below(6, "chunks") {
             starts.push(
-                u32::try_from(boundary(&text, tape.index(text.len() + 1, "start"))).expect("small"),
+                u32::try_from(boundary(&text, tape.index(text.len() + 1, "start")))
+                    .map_err(|_| Broke::oracle("source exceeds u32"))?,
             );
         }
         starts.sort_unstable();

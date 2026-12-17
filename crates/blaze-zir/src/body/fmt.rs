@@ -294,11 +294,15 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     fn f_string_expr_in(&mut self, tok_range: Range, r: Range) -> ExprId using alloc: Alloc<'_> {
+        if self.format_depth() >= MAX_FORMAT_DEPTH {
+            self.unhandled(SyntaxKind::F_STRING, tok_range, Why::TooDeep);
+            return self.put_expr(Expr::Missing, r);
+        }
         let Some(tok_text) = tok_range.get(self.text()) else {
             self.diag(DiagKind::Syntax, tok_range);
             return self.put_expr(Expr::Missing, r);
         };
-        if self.format_depth() >= MAX_FORMAT_DEPTH || tok_text.len() < 3 || !tok_text.starts_with("f\"") || !tok_text.ends_with('"') {
+        if tok_text.len() < 3 || !tok_text.starts_with("f\"") || !tok_text.ends_with('"') {
             self.diag(DiagKind::Syntax, tok_range);
             return self.put_expr(Expr::Missing, r);
         }
@@ -775,59 +779,76 @@ mod tests {
         }
     }
 
+    fn first_format(v: &crate::body::ZirBodyView<'_>) -> Result<FormatArgs, &'static str> {
+        let count = u32::try_from(v.exprs.len()).map_err(|_| "too many expressions")?;
+        for id in (0..count).map(ExprId) {
+            if let Expr::FormatArgs { row } = v.expr(id).map_err(|_| "invalid expression")? {
+                let node = v.row(row).map_err(|_| "invalid format row")?;
+                return v.format_args(node).map_err(|_| "invalid format arguments");
+            }
+        }
+        Err("missing format arguments")
+    }
+
     #[test]
-    fn one_argument_stream_preserves_spans_and_first_capture_order() {
+    fn one_argument_stream_preserves_spans_and_first_capture_order() -> Result<(), &'static str> {
         let src = r#"fn f(x: u32, width: usize) {
             let _ = format_args_nl!("{0}{1}{n:width$}{x}{n}{width}{x}",
                 g::<u8, u16>(1, 2), (|a, b| a + b)(3, 4), /* , */ n = 5,);
         }"#;
         let alloc = blaze_own::testing::heap().alloc();
-        let body = lower_body(src, Edition::E2024, &mut Enabled, &mut NoModule, alloc).unwrap();
+        let body = lower_body(src, Edition::E2024, &mut Enabled, &mut NoModule, alloc)
+            .map_err(|_| "failed to lower format_args_nl!")?;
         let v = body.view();
         assert!(v.diags.is_empty(), "{:?}", v.diags);
         assert!(v.unhandled.is_empty(), "{:?}", v.unhandled);
-        let format = (0..v.exprs.len()).find_map(|i| {
-            let Expr::FormatArgs { row } = v.expr(ExprId(idx(i))).unwrap() else { return None };
-            Some(v.format_args(v.row(row).unwrap()).unwrap())
-        }).expect("format_args_nl! lowers as format arguments");
+        let format = first_format(&v)?;
         assert!(format.newline);
-        let args = v.rows(format.args).unwrap();
+        let args = v.rows(format.args).map_err(|_| "invalid format argument list")?;
         assert_eq!(args.len(), 5);
         for (i, expected) in ["g::<u8, u16>(1, 2)", "(|a, b| a + b)(3, 4)", "5", "width", "x"].iter().enumerate() {
-            let arg = FmtArg::decode(args[i]).unwrap();
+            let arg = FmtArg::decode(*args.get(i).ok_or("missing argument")?).map_err(|_| "invalid argument")?;
             assert_eq!(arg.captured, i >= 3);
-            assert_eq!(v.text_at(v.expr_range(arg.expr).unwrap()).unwrap(), *expected);
+            let range = v.expr_range(arg.expr).map_err(|_| "invalid expression range")?;
+            assert_eq!(v.text_at(range).map_err(|_| "invalid argument span")?, *expected);
         }
-        let pieces = v.rows(format.pieces).unwrap();
+        let pieces = v.rows(format.pieces).map_err(|_| "invalid format pieces")?;
         assert_eq!(pieces.len(), 7);
         for (&node, expected) in pieces.iter().zip([0, 1, 2, 4, 2, 3, 4]) {
-            let FmtPiece::Arg { arg, .. } = v.fmt_piece(node).unwrap() else { panic!("expected argument") };
+            let FmtPiece::Arg { arg, .. } = v.fmt_piece(node).map_err(|_| "invalid piece")? else {
+                return Err("expected argument");
+            };
             assert_eq!(arg, expected);
         }
+        Ok(())
     }
 
     #[test]
-    fn interpolated_expressions_and_escaped_specs_keep_source_spans() {
+    fn interpolated_expressions_and_escaped_specs_keep_source_spans() -> Result<(), &'static str> {
         let src = r##"fn f() {
             let _ = f"{1 /* } */ + 2}{r#"a" } : "#.len():\x78}";
         }"##;
         let alloc = blaze_own::testing::heap().alloc();
-        let body = lower_body(src, Edition::E2024, &mut Enabled, &mut NoModule, alloc).unwrap();
+        let body = lower_body(src, Edition::E2024, &mut Enabled, &mut NoModule, alloc)
+            .map_err(|_| "failed to lower interpolation")?;
         let v = body.view();
         assert!(v.diags.is_empty(), "{:?}", v.diags);
         assert!(v.unhandled.is_empty(), "{:?}", v.unhandled);
-        let format = (0..v.exprs.len()).find_map(|i| {
-            let Expr::FormatArgs { row } = v.expr(ExprId(idx(i))).unwrap() else { return None };
-            Some(v.format_args(v.row(row).unwrap()).unwrap())
-        }).expect("interpolation lowers to format arguments");
-        let args = v.rows(format.args).unwrap();
+        let format = first_format(&v)?;
+        let args = v.rows(format.args).map_err(|_| "invalid format argument list")?;
         assert_eq!(args.len(), 2);
-        let first = FmtArg::decode(args[0]).unwrap();
-        assert_eq!(v.text_at(v.expr_range(first.expr).unwrap()).unwrap(), "1 /* } */ + 2");
-        let pieces = v.rows(format.pieces).unwrap();
-        let FmtPiece::Arg { arg: 1, spec } = v.fmt_piece(pieces[1]).unwrap() else { panic!("second argument") };
-        assert_eq!(v.text_at(spec).unwrap(), r"\x78");
-        assert_eq!(fmt_spec(v.text_at(spec).unwrap()).unwrap().presentation, Presentation::LowerHex);
+        let first = FmtArg::decode(*args.first().ok_or("missing argument")?).map_err(|_| "invalid argument")?;
+        let range = v.expr_range(first.expr).map_err(|_| "invalid expression range")?;
+        assert_eq!(v.text_at(range).map_err(|_| "invalid argument span")?, "1 /* } */ + 2");
+        let pieces = v.rows(format.pieces).map_err(|_| "invalid format pieces")?;
+        let node = *pieces.get(1).ok_or("missing second piece")?;
+        let FmtPiece::Arg { arg: 1, spec } = v.fmt_piece(node).map_err(|_| "invalid piece")? else {
+            return Err("expected second argument");
+        };
+        let text = v.text_at(spec).map_err(|_| "invalid spec span")?;
+        assert_eq!(text, r"\x78");
+        assert_eq!(fmt_spec(text).ok_or("invalid spec")?.presentation, Presentation::LowerHex);
+        Ok(())
     }
 
     #[test]
@@ -897,6 +918,37 @@ mod tests {
     }
 
     #[test]
+    fn nested_format_lowering_reports_depth_at_the_first_refused_literal() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for depth in [MAX_FORMAT_DEPTH, MAX_FORMAT_DEPTH + 1] {
+            let mut src = crate::scratch::string(alloc);
+            with alloc = alloc {
+                src.push_str("fn f() { let _ = ");
+                for _ in 0..depth {
+                    src.push_str("f\"{");
+                }
+                src.push_str("1");
+                for _ in 0..depth {
+                    src.push_str("}\"");
+                }
+                src.push_str("; }");
+            }
+            let body = lower_body(src.as_str(), Edition::E2024, &mut Enabled, &mut NoModule, alloc)
+                .map_err(|_| "failed to lower nested interpolation")?;
+            let view = body.view();
+            assert!(view.diags.is_empty(), "{:?}", view.diags);
+            let mut refused = view.unhandled();
+            if depth > MAX_FORMAT_DEPTH {
+                let literal = refused.next().ok_or("missing depth refusal")?;
+                assert_eq!(literal.why, Why::TooDeep);
+                assert_eq!(view.text_at(literal.range).map_err(|_| "invalid refusal span")?, "f\"{1}\"");
+            }
+            assert!(refused.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nesting_limit_counts_the_enclosing_string() {
         for depth in [127, 128] {
             let alloc = blaze_own::testing::heap().alloc();
@@ -917,29 +969,31 @@ mod tests {
     }
 
     #[test]
-    fn escaped_counts_preserve_argument_indices_and_literal_precision() {
-        assert_eq!(fmt_spec(r"\x31$").unwrap().width, Some(Count::Index(1)));
-        assert_eq!(fmt_spec(r".\x32").unwrap(), fmt_spec(".2").unwrap());
-        let spec = fmt_spec(r"1\u{32}\x24.\x33\u{24}X").unwrap();
+    fn escaped_counts_preserve_argument_indices_and_literal_precision() -> Result<(), &'static str> {
+        assert_eq!(fmt_spec(r"\x31$").ok_or("escaped width")?.width, Some(Count::Index(1)));
+        assert_eq!(fmt_spec(r".\x32").ok_or("escaped precision")?, fmt_spec(".2").ok_or("precision")?);
+        let spec = fmt_spec(r"1\u{32}\x24.\x33\u{24}X").ok_or("escaped indices")?;
         assert_eq!(spec.width, Some(Count::Index(12)));
         assert_eq!(spec.precision, Some(Count::Index(3)));
         assert_eq!(spec.presentation, Presentation::UpperHex);
-        assert_eq!(fmt_spec(r"0\x24").unwrap().width, Some(Count::Index(0)));
-        let spec = fmt_spec(r"width\x24.\x2a").unwrap();
+        assert_eq!(fmt_spec(r"0\x24").ok_or("zero index")?.width, Some(Count::Index(0)));
+        let spec = fmt_spec(r"width\x24.\x2a").ok_or("escaped star")?;
         assert_eq!(spec.width, Some(Count::Name("width")));
         assert_eq!(spec.precision, Some(Count::Star));
         assert_eq!(fmt_spec(r"429496729\x36$"), None);
+        Ok(())
     }
 
     #[test]
-    fn source_escapes_preserve_flags_counts_and_presentation() {
+    fn source_escapes_preserve_flags_counts_and_presentation() -> Result<(), &'static str> {
         assert_eq!(fmt_spec(r"\x78"), fmt_spec("x"));
         assert_eq!(fmt_spec(r"\u{78}\x3f"), fmt_spec("x?"));
         assert_eq!(fmt_spec(r"\x20\u{3e}\x2b\x23\x30width$.2\u{58}"), fmt_spec(" >+#0width$.2X"));
-        assert_eq!(fmt_spec(r"\x78").unwrap().presentation, Presentation::LowerHex);
-        assert_eq!(fmt_spec(r"\x23width$\x78").unwrap().width, Some(Count::Name("width")));
+        assert_eq!(fmt_spec(r"\x78").ok_or("escaped hex")?.presentation, Presentation::LowerHex);
+        assert_eq!(fmt_spec(r"\x23width$\x78").ok_or("escaped flags")?.width, Some(Count::Name("width")));
         assert_eq!(fmt_spec(r"\x7"), None);
         assert_eq!(fmt_spec(r"\u{110000}"), None);
         assert_eq!(fmt_spec(r"\x78x"), None);
+        Ok(())
     }
 }

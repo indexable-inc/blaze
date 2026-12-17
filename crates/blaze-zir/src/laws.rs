@@ -336,8 +336,14 @@ mod tests {
     use crate::{Edition, Extensions, lower_file};
     use crate::scratch::guard;
 
+    fn item_index(view: ZirView<'_>, kind: ItemKind) -> Result<ItemIdx, std::string::String> {
+        let index = view.item_kind.iter().position(|&byte| byte == kind.byte())
+            .ok_or_else(|| std::format!("missing {kind:?} item"))?;
+        u32::try_from(index).map(ItemIdx).map_err(|err| std::format!("{kind:?} index: {err}"))
+    }
+
     #[test]
-    fn arrows_inside_law_generics_do_not_close_the_parameter_list() {
+    fn arrows_inside_law_generics_do_not_close_the_parameter_list() -> Result<(), crate::ParseError> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -347,17 +353,18 @@ mod tests {
             }
         "#;
         with alloc = alloc {
-            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower laws"), alloc);
+            let file = guard(lower_file(src, Edition::Edition2024, ext)?, alloc);
             let laws = guard(extract_trait_laws(file.view(), ItemIdx(0)), alloc);
             assert_eq!(laws.len(), 2);
             assert_eq!(laws.as_slice()[0].params_text, "f: F");
             assert_eq!(laws.as_slice()[0].expr_text, "false");
             assert_eq!(laws.as_slice()[1].params_text, "g: F");
         }
+        Ok(())
     }
 
     #[test]
-    fn proof_paths_are_expressions_even_with_a_scheme_name() {
+    fn proof_paths_are_expressions_even_with_a_scheme_name() -> Result<(), crate::ParseError> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -368,17 +375,18 @@ mod tests {
             }
         "#;
         with alloc = alloc {
-            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower proofs"), alloc);
+            let file = guard(lower_file(src, Edition::Edition2024, ext)?, alloc);
             let proofs = guard(extract_impl_proofs(file.view(), ItemIdx(0)), alloc);
             assert_eq!(proofs.len(), 3);
             assert_eq!(proofs.as_slice()[0].kind, ZirProofKind::Expr("helpers::witness()"));
             assert_eq!(proofs.as_slice()[1].kind, ZirProofKind::Expr("lean::witness()"));
             assert_eq!(proofs.as_slice()[2].kind, ZirProofKind::LeanTheorem("M.t"));
         }
+        Ok(())
     }
 
     #[test]
-    fn extracts_trait_laws_and_impl_proofs_and_erases_them_from_runtime_items() {
+    fn extracts_trait_laws_and_impl_proofs_and_erases_them_from_runtime_items() -> Result<(), std::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -398,17 +406,12 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower lawful trait file"), alloc);
+            let file = guard(lower_file(src, Edition::Edition2024, ext)
+                .map_err(|err| std::format!("lower lawful trait file: {err:?}"))?, alloc);
             let view = file.view();
 
-            let trait_idx = (0..view.item_kind.len())
-                .find(|&i| view.item_kind[i] == ItemKind::Trait.byte())
-                .expect("trait item");
-            let impl_idx = (0..view.item_kind.len())
-                .find(|&i| view.item_kind[i] == ItemKind::Impl.byte())
-                .expect("impl item");
-            let trait_idx = ItemIdx(u32::try_from(trait_idx).unwrap());
-            let impl_idx = ItemIdx(u32::try_from(impl_idx).unwrap());
+            let trait_idx = item_index(view, ItemKind::Trait)?;
+            let impl_idx = item_index(view, ItemKind::Impl)?;
 
             // Erasure check: ONLY runtime `fn cmp` items appear as children of Trait and Impl!
             let trait_children: usize = (0..view.item_kind.len())
@@ -439,12 +442,12 @@ mod tests {
             assert_eq!(proofs.as_slice()[1].kind, ZirProofKind::Auto);
             assert_eq!(proofs.as_slice()[2].law_name, "transitive");
             assert_eq!(proofs.as_slice()[2].kind, ZirProofKind::Expr("a <= b && b <= c"));
-
         }
+        Ok(())
     }
 
     #[test]
-    fn plain_rust_extensions_none_yields_no_laws_or_proofs_and_ignores_non_law_keywords() {
+    fn plain_rust_extensions_none_yields_no_laws_or_proofs_and_ignores_non_law_keywords() -> Result<(), std::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         let plain_src = br#"
             trait Plain {
@@ -456,7 +459,7 @@ mod tests {
         "#;
         with alloc = alloc {
             let file = guard(lower_file(plain_src, Edition::Edition2024, Extensions::NONE)
-                .expect("lower plain Rust file"), alloc);
+                .map_err(|err| std::format!("lower plain Rust file: {err:?}"))?, alloc);
             let view = file.view();
             let laws = guard(extract_trait_laws(view, ItemIdx(0)), alloc);
             assert!(laws.is_empty());
@@ -471,18 +474,16 @@ mod tests {
                     bogus foo = auto;
                 }
             "#;
-            let bogus_file = guard(lower_file(bogus_src, Edition::Edition2024, ext).expect("lower bogus file"), alloc);
+            let bogus_file = guard(lower_file(bogus_src, Edition::Edition2024, ext)
+                .map_err(|err| std::format!("lower bogus file: {err:?}"))?, alloc);
             let bv = bogus_file.view();
-            let trait_idx = (0..bv.item_kind.len())
-                .find(|&i| bv.item_kind[i] == ItemKind::Trait.byte())
-                .unwrap();
-            let impl_idx = (0..bv.item_kind.len())
-                .find(|&i| bv.item_kind[i] == ItemKind::Impl.byte())
-                .unwrap();
-            let blaws = guard(extract_trait_laws(bv, ItemIdx(u32::try_from(trait_idx).unwrap())), alloc);
-            let bproofs = guard(extract_impl_proofs(bv, ItemIdx(u32::try_from(impl_idx).unwrap())), alloc);
+            let trait_idx = item_index(bv, ItemKind::Trait)?;
+            let impl_idx = item_index(bv, ItemKind::Impl)?;
+            let blaws = guard(extract_trait_laws(bv, trait_idx), alloc);
+            let bproofs = guard(extract_impl_proofs(bv, impl_idx), alloc);
             assert!(blaws.is_empty(), "non-`law` identifier must not extract as a trait law");
             assert!(bproofs.is_empty(), "non-`proof` identifier must not extract as an impl proof");
         }
+        Ok(())
     }
 }

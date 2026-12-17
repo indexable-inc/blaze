@@ -894,10 +894,13 @@ fn substitution_sites<'id>(
                 if let Some(parent) = stack.as_mut_slice().last_mut() {
                     // A let binding starts after its initializer. Function and closure
                     // parameters apply only to their owner, never to sibling expressions.
-                    if scope.kind == K::LET_STMT
-                        || (scope.kind == K::PARAM_LIST && matches!(parent.kind, K::FN | K::CLOSURE_EXPR))
-                    {
+                    if scope.kind == K::LET_STMT {
                         parent.values |= scope.pending;
+                    } else if scope.kind == K::PARAM_LIST && matches!(parent.kind, K::FN | K::CLOSURE_EXPR) {
+                        parent.values |= scope.pending;
+                        // Metatype parameters also bind qualified paths and type
+                        // annotations throughout the rest of their owner's body.
+                        parent.types |= scope.types;
                     }
                     // A let chain exposes earlier patterns to later operands. Carry the
                     // combined mask up to its consequent without changing the else scope.
@@ -959,6 +962,17 @@ fn substitution_sites<'id>(
                             }) {
                                 if !matches!(owner.kind, K::CLOSURE_EXPR | K::FN) {
                                     owner.pending |= bit;
+                                }
+                                // A plain `T: usize` only binds a value. A `T: type`
+                                // also hides the outer loop type in later parameters.
+                                if owner.kind == K::PARAM_LIST && at < lexed.len()
+                                    && lexed.kind(at) == K::COLON
+                                    && next_non_trivia(&lexed, at + 1)
+                                        .is_some_and(|ty| lexed.kind(ty) == K::TYPE_KW
+                                            && next_non_trivia(&lexed, ty + 1).is_some_and(|end|
+                                                matches!(lexed.text(end), "," | ")" | "|")))
+                                {
+                                    owner.types |= bit;
                                 }
                             }
                         } else {
@@ -1602,21 +1616,64 @@ mod tests {
     use crate::{ItemIdx, extract_impl_receiver_name};
 
     #[test]
-    fn associated_type_labels_preserve_their_names_but_not_their_arguments() {
+    fn metatype_parameter_shadows_the_loop_type_only_in_its_function() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+        let src = "comptime for T in [u8] { comptime fn Id(T: type, x: T) -> type { T } type X = T; }";
+        with alloc = alloc {
+            let expanded = guard(
+                expand_file_item_comptime_fors(src, Edition::Edition2024, ext)
+                    .map_err(|_| "expand metatype parameter")?,
+                alloc,
+            );
+            let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
+                return Err("missing expanded function");
+            };
+            let text = payload.source.as_str();
+            assert!(text.contains("comptime fn Id(T: type, x: T) -> type { T }"), "{text}");
+            assert!(text.contains("type X = u8;"), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn item_loop_rejects_one_level_beyond_the_nesting_limit() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+        with alloc = alloc {
+            let mut src = string(alloc);
+            for _ in 0..=MAX_ITEM_FOR_NESTING {
+                src.try_push_str("comptime for _ in [u8] { ").map_err(|_| "loop header")?;
+            }
+            src.try_push_str("type X = u8;").map_err(|_| "loop body")?;
+            for _ in 0..=MAX_ITEM_FOR_NESTING {
+                src.try_push_str(" }").map_err(|_| "loop close")?;
+            }
+            let err = expect_expand_err(
+                expand_file_item_comptime_fors(src.as_str(), Edition::Edition2024, ext), alloc,
+            );
+            assert_eq!(err, ItemComptimeForError::NestingLimitExceeded { max: MAX_ITEM_FOR_NESTING });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn associated_type_labels_preserve_their_names_but_not_their_arguments() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut out = string(alloc);
             substitute_type_bindings(
                 "fn f(x: impl Trait<T: Copy>, y: impl Trait<T: Bound<T>>, z: impl Trait<T = T>) {}",
                 &[("T", "u8")], Edition::Edition2024, &mut out,
-            ).expect("associated type arguments");
+            ).map_err(|_| "associated type arguments")?;
             assert_eq!(out.as_str(),
                 "fn f(x: impl Trait<T: Copy>, y: impl Trait<T: Bound<u8>>, z: impl Trait<T = u8>) {}");
         }
+        Ok(())
     }
 
     #[test]
-    fn pattern_values_shadow_only_their_guard_and_body() {
+    fn pattern_values_shadow_only_their_guard_and_body() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut out = string(alloc);
@@ -1625,16 +1682,17 @@ mod tests {
                  if let Some(T) = T && check(T) { let _: T = T; } else { call(T); } \
                  while let Some(T) = T { call(T); } for T in { T } { call(T); } call(T); }",
                 &[("T", "u8")], Edition::Edition2024, &mut out,
-            ).expect("pattern value scopes");
+            ).map_err(|_| "pattern value scopes")?;
             assert_eq!(out.as_str(),
                 "fn f() { match u8 { Some(T) if check(T) => T, _ => u8 }; \
                  if let Some(T) = u8 && check(T) { let _: u8 = T; } else { call(u8); } \
                  while let Some(T) = u8 { call(T); } for T in { u8 } { call(T); } call(u8); }");
         }
+        Ok(())
     }
 
     #[test]
-    fn macro_argument_declarations_keep_names_and_substitute_types() {
+    fn macro_argument_declarations_keep_names_and_substitute_types() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut out = string(alloc);
@@ -1642,31 +1700,33 @@ mod tests {
                 "emit!(fn T() -> T {} struct T(T); enum T {} union T { x: T } trait T {} \
                  type T = *const T; const T: T = (); static mut T: T = (); mod T {} let mut T: T;);",
                 &[("T", "()")], Edition::Edition2024, &mut out,
-            ).expect("macro argument declarations");
+            ).map_err(|_| "macro argument declarations")?;
             assert_eq!(out.as_str(),
                 "emit!(fn T() -> () {} struct T(()); enum T {} union T { x: () } trait T {} \
                  type T = *const (); const T: () = (); static mut T: () = (); mod T {} let mut T: (););");
         }
+        Ok(())
     }
 
     #[test]
-    fn value_bindings_end_at_their_function_or_closure() {
+    fn value_bindings_end_at_their_function_or_closure() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut out = string(alloc);
             substitute_type_bindings(
                 "fn f(T: u32) -> u32 { T } fn g((T, _): (T, T)) -> T { T } \
-                 fn h() { call(|T: T| T, |(T, _)| { T }, T); }",
+                 fn h() { call(|T: T| T, |(T, _)| { T }, |T: type| T::new(), T); }",
                 &[("T", "A")], Edition::Edition2024, &mut out,
-            ).expect("parameter scopes");
+            ).map_err(|_| "parameter scopes")?;
             assert_eq!(out.as_str(),
                 "fn f(T: u32) -> u32 { T } fn g((T, _): (A, A)) -> A { T } \
-                 fn h() { call(|T: A| T, |(T, _)| { T }, A); }");
+                 fn h() { call(|T: A| T, |(T, _)| { T }, |T: type| T::new(), A); }");
         }
+        Ok(())
     }
 
     #[test]
-    fn value_shadows_distinguish_types_from_indices_and_array_lengths() {
+    fn value_shadows_distinguish_types_from_indices_and_array_lengths() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut out = string(alloc);
@@ -1674,29 +1734,31 @@ mod tests {
                 "fn f() { let T = 0; type X = (&[T], *const T, T); let _: [T; T] = [T; T]; \
                  core::mem::size_of::<[T; 1]>(); call(&T, (T, T), arr[T], arr[T][T], get()[T]); }",
                 &[("T", "A")], Edition::Edition2024, &mut out,
-            ).expect("type and value paths");
+            ).map_err(|_| "type and value paths")?;
             assert_eq!(out.as_str(),
                 "fn f() { let T = 0; type X = (&[A], *const A, A); let _: [A; T] = [T; T]; \
                  core::mem::size_of::<[A; 1]>(); call(&T, (T, T), arr[T], arr[T][T], get()[T]); }");
         }
+        Ok(())
     }
 
     #[test]
-    fn generic_shadow_lasts_through_array_lengths_and_ends_at_item_boundary() {
+    fn generic_shadow_lasts_through_array_lengths_and_ends_at_item_boundary() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut out = string(alloc);
             substitute_type_bindings(
                 "fn id<T>(a: [T; 1]) -> [T; 1] { a } type Pair<T> = ([T; 2], T); type X = T;",
                 &[("T", "u8")], Edition::Edition2024, &mut out,
-            ).expect("generic scopes");
+            ).map_err(|_| "generic scopes")?;
             assert_eq!(out.as_str(),
                 "fn id<T>(a: [T; 1]) -> [T; 1] { a } type Pair<T> = ([T; 2], T); type X = u8;");
         }
+        Ok(())
     }
 
     #[test]
-    fn item_loop_reuses_scopes_across_concrete_types() {
+    fn item_loop_reuses_scopes_across_concrete_types() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let expanded = guard(expand_file_item_comptime_fors(
@@ -1704,7 +1766,7 @@ mod tests {
                     fn f(T: usize) -> usize { T + core::mem::size_of::<[T; 1]>() } \
                     fn id<T>(a: [T; 1]) -> [T; 1] { a } } }",
                 Edition::Edition2024, BlazeEdition::Blaze2026_11.default_extensions(),
-            ).expect("expand item loop"), alloc);
+            ).map_err(|_| "expand item loop")?, alloc);
             let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
                 panic!("expected expanded items");
             };
@@ -1713,10 +1775,11 @@ mod tests {
             assert!(text.contains("T + core::mem::size_of::<[u16; 1]>()"), "{text}");
             assert_eq!(text.matches("fn id<T>(a: [T; 1]) -> [T; 1] { a }").count(), 2);
         }
+        Ok(())
     }
 
     #[test]
-    fn substitution_preserves_the_prefix_on_refused_growth() {
+    fn substitution_preserves_the_prefix_on_refused_growth() -> Result<(), &'static str> {
         let base = blaze_own::testing::heap().alloc();
         let events = blaze_own::testing::every_failure(&base, |allocator| -> Result<(), ItemComptimeForError> {
             let erased = blaze_own::Erased::new(allocator);
@@ -1734,8 +1797,9 @@ mod tests {
                 }
                 result
             }
-        }).expect("each allocation failure must roll back without leaks");
+        }).map_err(|_| "each allocation failure must roll back without leaks")?;
         assert!(events >= 2);
+        Ok(())
     }
 
     /// Consumes `Ok` linearly via `DropWith` instead of calling unmarked `Result::err`.
@@ -1753,7 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn expands_inline_type_list_into_three_distinct_validated_impls() {
+    fn expands_inline_type_list_into_three_distinct_validated_impls() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         let src = r#"
@@ -1766,7 +1830,7 @@ mod tests {
 
         with alloc = alloc {
             let file = guard(
-                lower_file(src.as_bytes(), Edition::Edition2024, ext).expect("lower file"),
+                lower_file(src.as_bytes(), Edition::Edition2024, ext).map_err(|_| "lower file")?,
                 alloc,
             );
             let blocks = guard(extract_item_comptime_for_blocks(file.view()), alloc);
@@ -1776,11 +1840,11 @@ mod tests {
 
             let expanded = guard(
                 expand_item_comptime_for_to_slab(blocks[0], Edition::Edition2024, ext)
-                    .expect("expand inline list"),
+                    .map_err(|_| "expand inline list")?,
                 alloc,
             );
             let view = expanded.slab.view();
-            view.validate().expect("valid expanded ZIR");
+            view.validate().map_err(|_| "valid expanded ZIR")?;
             assert_eq!(expanded.expanded_item_count, 3);
             assert_eq!(view.item_kind.len(), 3);
 
@@ -1799,22 +1863,23 @@ mod tests {
             shifted_src.push_str("\n\n// leading comment\n");
             shifted_src.push_str(src);
             let shifted_file = guard(
-                lower_file(shifted_src.as_bytes(), Edition::Edition2024, ext).expect("lower shifted"),
+                lower_file(shifted_src.as_bytes(), Edition::Edition2024, ext).map_err(|_| "lower shifted")?,
                 alloc,
             );
             let shifted_blocks = guard(extract_item_comptime_for_blocks(shifted_file.view()), alloc);
             let shifted_expanded = guard(
                 expand_item_comptime_for_to_slab(shifted_blocks[0], Edition::Edition2024, ext)
-                    .expect("expand shifted"),
+                    .map_err(|_| "expand shifted")?,
                 alloc,
             );
             assert_eq!(expanded.digest, shifted_expanded.digest);
             assert_eq!(view.item_sig_hash, shifted_expanded.slab.view().item_sig_hash);
         }
+        Ok(())
     }
 
     #[test]
-    fn expands_prim_types_to_all_17_primitive_impls_and_refuses_invalid_lists() {
+    fn expands_prim_types_to_all_17_primitive_impls_and_refuses_invalid_lists() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         let src = r#"
@@ -1825,25 +1890,25 @@ mod tests {
 
         with alloc = alloc {
             let file = guard(
-                lower_file(src.as_bytes(), Edition::Edition2024, ext).expect("lower prims"),
+                lower_file(src.as_bytes(), Edition::Edition2024, ext).map_err(|_| "lower prims")?,
                 alloc,
             );
             let blocks = guard(extract_item_comptime_for_blocks(file.view()), alloc);
             assert_eq!(blocks.len(), 1);
             let expanded = guard(
                 expand_item_comptime_for_to_slab(blocks[0], Edition::Edition2024, ext)
-                    .expect("expand PRIM_TYPES"),
+                    .map_err(|_| "expand PRIM_TYPES")?,
                 alloc,
             );
             let view = expanded.slab.view();
-            view.validate().expect("valid 17-impl ZIR");
+            view.validate().map_err(|_| "valid 17-impl ZIR")?;
             assert_eq!(expanded.expanded_item_count, 17);
             assert_eq!(view.item_kind.len(), 17);
 
             for (i, &expected_ty) in PRIM_TYPE_NAMES.iter().enumerate() {
                 assert_eq!(view.item_kind[i], ItemKind::Impl.byte());
                 assert_eq!(
-                    extract_impl_receiver_name(view, ItemIdx(u32::try_from(i).unwrap())),
+                    extract_impl_receiver_name(view, ItemIdx(u32::try_from(i).map_err(|_| "impl index overflow")?)),
                     Some(expected_ty),
                     "primitive impl #{i}"
                 );
@@ -1908,10 +1973,11 @@ mod tests {
                 }
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn trailing_line_comments_cannot_hide_the_item_after_an_expansion() {
+    fn trailing_line_comments_cannot_hide_the_item_after_an_expansion() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         with alloc = alloc {
@@ -1922,7 +1988,7 @@ mod tests {
                 "comptime for U in [u16] { #[inline] comptime for T in [u8] { fn f() {} // comment\n } fn next() {} }",
             ] {
                 let expanded = guard(
-                    expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand file"),
+                    expand_file_item_comptime_fors(src, Edition::Edition2024, ext).map_err(|_| "expand file")?,
                     alloc,
                 );
                 let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
@@ -1934,10 +2000,11 @@ mod tests {
                 assert_eq!(view.item_name_text(1), "next", "{src}");
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn expands_multi_item_nested_tuple_pair_and_associated_consts() {
+    fn expands_multi_item_nested_tuple_pair_and_associated_consts() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         let src = r#"
@@ -1965,13 +2032,13 @@ mod tests {
 
         with alloc = alloc {
             let expanded = guard(
-                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand rich file"),
+                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).map_err(|_| "expand rich file")?,
                 alloc,
             );
             let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
                 panic!("expected Expanded outcome");
             };
-            payload.slab.view().validate().expect("valid rich ZIR");
+            payload.slab.view().validate().map_err(|_| "valid rich ZIR")?;
             assert_eq!(payload.expanded_block_count, 3);
             // Counts strictly expanded items: 2*2 (Marker + IntMeta) + 2 (SignedTwin) + 2*2 (Pair) = 10.
             assert_eq!(payload.expanded_item_count, 10);
@@ -1981,10 +2048,11 @@ mod tests {
             assert!(payload.source.as_str().contains("type Twin = i16;"));
             assert!(payload.source.as_str().contains("impl Pair<i16> for u16 {}"));
         }
+        Ok(())
     }
 
     #[test]
-    fn hygienic_substitution_preserves_substrings_fields_locals_and_nested_shadows() {
+    fn hygienic_substitution_preserves_substrings_fields_locals_and_nested_shadows() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         let src = r#"
@@ -2012,13 +2080,13 @@ mod tests {
 
         with alloc = alloc {
             let expanded = guard(
-                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand hygienic impls"),
+                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).map_err(|_| "expand hygienic impls")?,
                 alloc,
             );
             let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
                 panic!("expected Expanded");
             };
-            payload.slab.view().validate().expect("valid hygienic ZIR");
+            payload.slab.view().validate().map_err(|_| "valid hygienic ZIR")?;
             let text = payload.source.as_str();
 
             // Substring `ToOwned` is NEVER clobbered.
@@ -2045,11 +2113,12 @@ mod tests {
             assert!(text.contains("<()>::default()"), "{text}");
             assert!(text.contains("u8::default()"), "{text}");
         }
+        Ok(())
     }
 
     #[test]
-    fn tuple_binding_uses_tokens_even_when_comments_contain_commas() {
-        let binding = parse_item_for_binding("(A, /* second, */ B, // ignored,\n _,)").unwrap();
+    fn tuple_binding_uses_tokens_even_when_comments_contain_commas() -> Result<(), &'static str> {
+        let binding = parse_item_for_binding("(A, /* second, */ B, // ignored,\n _,)").map_err(|_| "parse tuple")?;
         let ItemForBinding::Tuple { names, len } = binding else { panic!("expected tuple") };
         assert_eq!(&names[..len], &["A", "B", "_"]);
         assert_eq!(parse_item_for_binding("(/* only */ T)"), Ok(ItemForBinding::Single("T")));
@@ -2059,10 +2128,11 @@ mod tests {
         ));
         assert!(parse_item_for_binding("(A /* missing comma */ B)").is_err());
         assert!(parse_item_for_binding("(A, /* empty */, B)").is_err());
+        Ok(())
     }
 
     #[test]
-    fn element_edges_exclude_comments_without_removing_internal_trivia() {
+    fn element_edges_exclude_comments_without_removing_internal_trivia() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         let src = r#"
@@ -2075,7 +2145,7 @@ mod tests {
         "#;
         with alloc = alloc {
             let expanded = guard(
-                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand lists"),
+                expand_file_item_comptime_fors(src, Edition::Edition2024, ext).map_err(|_| "expand lists")?,
                 alloc,
             );
             let ExpandedFileItemFors::Expanded(payload) = &*expanded else {
@@ -2085,5 +2155,6 @@ mod tests {
             assert!(text.contains("type X = u8;"), "{text}");
             assert!(text.contains("type Y = (u16, Option</* inner */ u32>);"), "{text}");
         }
+        Ok(())
     }
 }

@@ -36,6 +36,12 @@ use core::fmt;
 /// The first line of a TAPI text stub.
 const HEAD: &str = "--- !tapi-tbd";
 
+// Bound UTF-8 validation, individual line scans and target processing independently.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LINES: usize = 1_048_576;
+const MAX_LINE: usize = 64 * 1024;
+const MAX_TARGETS: usize = 256;
+
 /// What a stub says of itself that the image takes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Stub<'a> {
@@ -47,7 +53,7 @@ pub struct Stub<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TbdError {
     NotUtf8,
-    /// The first line is not `--- !tapi-tbd`.
+    /// Invalid document framing, unsupported header or oversized input.
     NotTapi,
     /// The first document has no `tbd-version`.
     NoVersion,
@@ -60,7 +66,7 @@ pub enum TbdError {
     InstallName { line: u32 },
     /// The first document has no `targets`.
     NoTargets,
-    /// The `targets` value is not a flow list `[ .. ]` closed before the stub ends.
+    /// The target flow list is malformed, unclosed or oversized.
     Targets { line: u32 },
     /// The targets do not list arm64 macOS.
     NotForMacosArm64,
@@ -72,13 +78,13 @@ impl fmt::Display for TbdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TbdError::NotUtf8 => write!(f, "its bytes are not UTF-8"),
-            TbdError::NotTapi => write!(f, "its first line is not `--- !tapi-tbd`: it is no TAPI text stub"),
+            TbdError::NotTapi => write!(f, "malformed, oversized or unsupported TAPI text stub"),
             TbdError::NoVersion => write!(f, "its first document has no `tbd-version`"),
             TbdError::Version { line } => write!(f, "its `tbd-version` (line {line}) is not 4, the only form read"),
             TbdError::NoInstallName => write!(f, "its first document has no `install-name`"),
             TbdError::InstallName { line } => write!(f, "its `install-name` (line {line}) is not a plain absolute path"),
             TbdError::NoTargets => write!(f, "its first document has no `targets`"),
-            TbdError::Targets { line } => write!(f, "its `targets` (line {line}) is not a flow list `[ .. ]` closed before the stub ends"),
+            TbdError::Targets { line } => write!(f, "malformed or oversized target list (line {line})"),
             TbdError::NotForMacosArm64 => write!(f, "its `targets` list neither `arm64-macos` nor `arm64e-macos`"),
             TbdError::Twice { line } => write!(f, "a key of its first document is given twice (line {line})"),
         }
@@ -86,10 +92,19 @@ impl fmt::Display for TbdError {
 }
 
 /// The install name the stub `bytes` states for arm64 macOS, or why it states none.
+/// Accepts up to 64 MiB, 1,048,576 lines, 64 KiB per line and 256 top-level targets.
 pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
+    if bytes.len() > MAX_BYTES {
+        return Err(TbdError::NotTapi);
+    }
     let Ok(text) = core::str::from_utf8(bytes) else { return Err(TbdError::NotUtf8) };
-    let numbers = (1..u32::MAX).chain(core::iter::repeat(u32::MAX));
-    let mut lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).zip(numbers);
+    if text.lines().enumerate().any(|(i, s)| {
+        i >= MAX_LINES || s.len() > MAX_LINE || s.contains(['\0', '\r'])
+    }) {
+        return Err(TbdError::NotTapi);
+    }
+    // Even a stub consisting entirely of newlines fits in this range.
+    let mut lines = text.lines().zip(1..u32::MAX);
     match lines.next() {
         Some((first, _)) if first.trim_end() == HEAD => {}
         Some(_) | None => return Err(TbdError::NotTapi),
@@ -97,18 +112,24 @@ pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
     let mut version: Option<(&str, u32)> = None;
     let mut install: Option<(&str, u32)> = None;
     let mut targets: Option<(bool, u32)> = None;
+    let mut ended = false;
     while let Some((line, at)) = lines.next() {
         // The first document ends at YAML's end marker or the next document's start.
         if document_boundary(line) {
+            ended = line.starts_with("...");
             break;
         }
         // An indented line belongs to a nested value; a blank line or a comment is no key.
         if line.is_empty() || line.starts_with([' ', '\t', '#']) {
             continue;
         }
-        let Some((key, value)) = line.split_once(':') else { continue };
+        let (key, value) = line.split_once(':').ok_or(TbdError::NotTapi)?;
+        let key = scalar(key.trim_end_matches([' ', '\t'])).ok_or(TbdError::NotTapi)?;
+        if !value.is_empty() && !value.starts_with([' ', '\t']) {
+            return Err(TbdError::NotTapi);
+        }
         let value = value.trim();
-        match key.trim_end_matches([' ', '\t']) {
+        match key {
             "tbd-version" => set(&mut version, (value, at), at)?,
             "install-name" => set(&mut install, (value, at), at)?,
             "targets" => {
@@ -130,8 +151,19 @@ pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
     }
     let (written, line) = install.ok_or(TbdError::NoInstallName)?;
     let install_name = scalar(written)
-        .filter(|path| path.len() > 1 && path.starts_with('/') && !path.contains('\0'))
+        .filter(|path| path.len() > 1 && path.starts_with('/') && !path.chars().any(char::is_control))
         .ok_or(TbdError::InstallName { line })?;
+    if ended {
+        for (line, _) in lines {
+            if line.starts_with("---") && document_boundary(line) {
+                break;
+            }
+            let content = line.trim_start();
+            if !content.is_empty() && !content.starts_with('#') {
+                return Err(TbdError::NotTapi);
+            }
+        }
+    }
     Ok(Stub { install_name })
 }
 
@@ -174,7 +206,8 @@ fn scalar(value: &str) -> Option<&str> {
         let inner = inner.strip_suffix('"')?;
         return (!inner.contains(['"', '\\'])).then_some(inner);
     }
-    (!value.is_empty() && !value.contains(" #") && !value.contains("\t#")).then_some(value)
+    (!value.is_empty() && !value.contains(" #") && !value.contains("\t#")
+        && !value.contains(": ") && !value.contains(":\t")).then_some(value)
 }
 
 /// Whether the flow list that opens `value` (on line `at`) and runs on over `lines` names arm64
@@ -182,30 +215,41 @@ fn scalar(value: &str) -> Option<&str> {
 fn flow_list_has_macos_arm64<'t>(value: &'t str, at: u32, lines: &mut impl Iterator<Item = (&'t str, u32)>) -> Result<bool, TbdError> {
     let invalid = TbdError::Targets { line: at };
     let mut text = value.strip_prefix('[').ok_or(invalid)?;
+    if text.starts_with('#') {
+        return Err(invalid);
+    }
     let mut found = false;
     let mut need_comma = false;
+    let mut remaining = MAX_TARGETS;
     loop {
         // Consume one line, delimiter or scalar. A comment cannot close the
         // list or supply a target, and nested YAML is never expanded.
-        text = text.trim_start();
+        text = text.trim_start_matches([' ', '\t']);
         if text.is_empty() || text.starts_with('#') {
             match lines.next() {
                 Some((next, _)) if !document_boundary(next) => text = next,
                 Some(_) | None => return Err(invalid),
             }
         } else if let Some(rest) = text.strip_prefix(']') {
-            let rest = rest.trim_start();
-            if !rest.is_empty() && !rest.starts_with('#') {
+            let tail = rest.trim_start_matches([' ', '\t']);
+            if !tail.is_empty() && !(tail.len() < rest.len() && tail.starts_with('#')) {
                 return Err(invalid);
             }
             return Ok(found);
         } else if need_comma {
             text = text.strip_prefix(',').ok_or(invalid)?;
+            if text.starts_with('#') {
+                return Err(invalid);
+            }
             need_comma = false;
         } else {
+            remaining = remaining.checked_sub(1).ok_or(invalid)?;
             let end = text.find([',', ']', ' ', '\t']).unwrap_or(text.len());
             let target = scalar(text.get(..end).ok_or(invalid)?).ok_or(invalid)?;
-            if target.contains(['[', '{', '}', '&', '*', ':']) {
+            if !target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                || target.split('-').any(str::is_empty)
+                || !target.contains('-')
+            {
                 return Err(invalid);
             }
             found |= macos_arm64(target);
@@ -227,40 +271,43 @@ mod tests {
 
     use super::{Stub, TbdError, read};
 
-    const FOUNDATION: &str = "--- !tapi-tbd\n\
-tbd-version:     4\n\
-targets:         [ x86_64-macos, x86_64-maccatalyst, arm64e-macos, arm64e-maccatalyst, \n\
-                   arm64e.x1-macos, arm64e.x1-maccatalyst ]\n\
-install-name:    '/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation'\n\
-current-version: 5027.1.8\n\
-reexported-libraries:\n\
-  - targets:         [ x86_64-macos, arm64e-macos ]\n\
-    libraries:       [ '/usr/lib/libobjc.A.dylib' ]\n\
-exports:\n\
-  - targets:         [ arm64e-macos ]\n\
-    symbols:         [ _NSLog ]\n\
-...\n";
+    const FOUNDATION: &str = "--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, x86_64-maccatalyst, arm64e-macos, arm64e-maccatalyst,
+                   arm64e.x1-macos, arm64e.x1-maccatalyst ]
+install-name:    '/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation'
+current-version: 5027.1.8
+reexported-libraries:
+  - targets:         [ x86_64-macos, arm64e-macos ]
+    libraries:       [ '/usr/lib/libobjc.A.dylib' ]
+exports:
+  - targets:         [ arm64e-macos ]
+    symbols:         [ _NSLog ]
+...
+";
 
     /// A stub with no exports at all (PushToTalk.tbd's whole first document).
-    const NO_EXPORTS: &str = "--- !tapi-tbd\n\
-tbd-version:     4\n\
-targets:         [ x86_64-macos, arm64e-macos, arm64e.x1-macos ]\n\
-install-name:    '/System/Library/Frameworks/PushToTalk.framework/Versions/A/PushToTalk'\n\
-...\n";
+    const NO_EXPORTS: &str = "--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64e-macos, arm64e.x1-macos ]
+install-name:    '/System/Library/Frameworks/PushToTalk.framework/Versions/A/PushToTalk'
+...
+";
 
     /// libSystem.B.tbd: the first document is libSystem's; the second, a re-exported library's.
-    const UMBRELLA: &str = "--- !tapi-tbd\n\
-tbd-version:     4\n\
-targets:         [ arm64e-macos ]\n\
-install-name:    '/usr/lib/libSystem.B.dylib'\n\
-reexported-libraries:\n\
-  - targets:         [ arm64e-macos ]\n\
-    libraries:       [ '/usr/lib/system/libcache.dylib' ]\n\
---- !tapi-tbd\n\
-tbd-version:     4\n\
-targets:         [ arm64e-macos ]\n\
-install-name:    '/usr/lib/system/libcache.dylib'\n\
-...\n";
+    const UMBRELLA: &str = "--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+reexported-libraries:
+  - targets:         [ arm64e-macos ]
+    libraries:       [ '/usr/lib/system/libcache.dylib' ]
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64e-macos ]
+install-name:    '/usr/lib/system/libcache.dylib'
+...
+";
 
     fn name(text: &str) -> Result<&str, TbdError> {
         read(text.as_bytes()).map(|Stub { install_name }| install_name)
@@ -288,9 +335,59 @@ install-name:    '/usr/lib/system/libcache.dylib'\n\
         let open = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos,\n...  \n]\ninstall-name: /other\n";
         assert_eq!(name(open), Err(TbdError::Targets { line: 3 }));
         let trailing_junk = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: /a\n... foo\ninstall-name: /b\n";
-        assert_eq!(name(trailing_junk), Err(TbdError::Twice { line: 6 }));
+        assert_eq!(name(trailing_junk), Err(TbdError::NotTapi));
         let non_boundary_key = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\n---extra: ignored\ninstall-name: /usr/lib/libz.1.dylib\n";
         assert_eq!(name(non_boundary_key), Ok("/usr/lib/libz.1.dylib"));
+    }
+
+    #[test]
+    fn framing_and_quoted_keys_cannot_hide_malformed_fields() {
+        let valid = "--- !tapi-tbd\r\ntbd-version: 4\r\ntargets: [ # ]\r\n 'arm64-macos' ] # ok\r\ninstall-name: '/a#b'\r\n... # end\r\n--- !tapi-tbd\r\ninstall-name: /b";
+        assert_eq!(name(valid), Ok("/a#b"));
+        for text in [
+            "--- !tapi-tbd-v3\narchs: [ arm64 ]\ninstall-name: /a",
+            "{\"tapi_tbd_version\":5,\"main_library\":{",
+            "--- !tapi-tbd\ntbd-version: 4\ntargets: [arm64-macos]\ninstall-name: /a\n# \0",
+            "--- !tapi-tbd\ntbd-version: 4\ntargets: [arm64-macos]\ninstall-name: /a\n...\njunk",
+        ] {
+            assert_eq!(name(text), Err(TbdError::NotTapi));
+        }
+        let twice = "--- !tapi-tbd\ntbd-version: 4\ntargets: [arm64-macos]\ninstall-name: /a\n'install-name': /b";
+        assert_eq!(name(twice), Err(TbdError::Twice { line: 5 }));
+        let escaped = "--- !tapi-tbd\ntbd-version: 4\ntargets: [arm64-macos]\ninstall-name: \"/a\\\"b\"";
+        assert_eq!(name(escaped), Err(TbdError::InstallName { line: 4 }));
+    }
+
+    #[test]
+    fn malformed_targets_are_rejected_even_after_a_match() {
+        for start in ["[# comment", "[arm64-macos,# comment"] {
+            let mut lines = core::iter::once((" arm64-macos ]", 4));
+            assert_eq!(super::flow_list_has_macos_arm64(start, 3, &mut lines),
+                       Err(TbdError::Targets { line: 3 }));
+        }
+        for value in ["[arm64-macos, '']", "[arm64-macos, [x]]", "[arm64-macos]junk",
+                      "[arm64-macos]#junk", "[arm64-macos,,x-y]", "[arm64-macos,"] {
+            assert_eq!(super::flow_list_has_macos_arm64(value, 3, &mut core::iter::empty()),
+                       Err(TbdError::Targets { line: 3 }));
+        }
+    }
+
+    #[test]
+    fn target_and_line_limits() -> Result<(), &'static str> {
+        let mut lines = core::iter::repeat(("x86_64-macos,", 4)).take(super::MAX_TARGETS - 1)
+            .chain(core::iter::once(("]", 5)));
+        assert_eq!(super::flow_list_has_macos_arm64("[arm64-macos,", 3, &mut lines), Ok(true));
+        let mut excess = core::iter::repeat(("x86_64-macos,", 4)).take(super::MAX_TARGETS)
+            .chain(core::iter::once(("]", 5)));
+        assert_eq!(super::flow_list_has_macos_arm64("[arm64-macos,", 3, &mut excess),
+                   Err(TbdError::Targets { line: 3 }));
+        let prefix = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [arm64-macos]\ninstall-name: /a\n";
+        let mut bytes = [b'#'; super::MAX_LINE + 128];
+        bytes.get_mut(..prefix.len()).ok_or("short fixture")?.copy_from_slice(prefix);
+        let limit = prefix.len() + super::MAX_LINE;
+        assert_eq!(read(bytes.get(..limit).ok_or("short fixture")?), Ok(Stub { install_name: "/a" }));
+        assert_eq!(read(bytes.get(..=limit).ok_or("short fixture")?), Err(TbdError::NotTapi));
+        Ok(())
     }
 
     /// Each other form is refused by name. CONTROL: the stub each case breaks reads.

@@ -904,13 +904,14 @@ impl ZirFile {
 
 #[cfg(test)]
 #[test]
-fn column_displacement_includes_the_root_field_offset() {
+fn column_displacement_includes_the_root_field_offset() -> Result<(), core::num::TryFromIntError> {
     let offset = MAGIC.len() + 2 * core::mem::size_of::<u32>();
-    let root = (1u64 << 31) - u64::try_from(offset).unwrap();
-    let tags = column_ref::<u8>(root, offset, 0, 1).unwrap();
-    assert_eq!(tags.offset, i32::MIN);
+    let root = (1u64 << 31) - u64::try_from(offset)?;
+    assert!(matches!(column_ref::<u8>(root, offset, 0, 1),
+        Ok(tags) if tags.offset == i32::MIN));
     assert!(matches!(column_ref::<u8>(root + 1, offset, 0, 1),
         Err(blaze_format::Unfit::Far { .. })));
+    Ok(())
 }
 
 impl Persist for ZirFile {

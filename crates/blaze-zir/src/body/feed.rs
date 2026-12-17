@@ -553,10 +553,10 @@ impl<'z> ZirFeed<'z, '_> {
         }
         let inst = self.at;
         self.at = self.at.checked_add(1)?;
-        let tag = ZirTag::from_byte(*self.zir.tags.get(inst)?);
+        let tag = ZirTag::from_byte(*self.zir.tags.get(inst)?)?;
         let data = *self.zir.data.get(inst)?;
         let span = *self.zir.inst_tokens.get(inst)?;
-        if tag == Some(ZirTag::MacroCall) {
+        if tag == ZirTag::MacroCall {
             let call = self.zir.macro_call(ZirInst(u32::try_from(inst).ok()?))?;
             let kind = match call.place {
                 MacroPlace::Attribute | MacroPlace::Derive => SyntaxKind::ATTR,
@@ -571,7 +571,7 @@ impl<'z> ZirFeed<'z, '_> {
 
         let kind = instruction_kind(data)?;
         let width = span.end.checked_sub(span.start)?;
-        if *self.zir.flags.get(inst)? & inst_flags::TOKEN != 0 {
+        if tag == ZirTag::Token {
             let range = self.tokens(span)?.take(width)?;
             range.get(m.text())?;
             if data & FLOAT_SPLIT == 0 {
@@ -589,7 +589,7 @@ impl<'z> ZirFeed<'z, '_> {
         } else {
             let end = inst.checked_add(usize::try_from(data >> 32).ok()?)?;
             if end < self.at || end > self.end { return None; }
-            if tag == Some(ZirTag::LazyBody) {
+            if tag == ZirTag::LazyBody {
                 self.at = end;
                 let mut tokens = self.tokens(span)?;
                 if self.mode == Mode::Signature || *self.zir.inst_item.get(inst)? != self.item {
@@ -653,19 +653,26 @@ fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<
             if close.at != at || close.token_end != token { return false; }
             ends.pop();
         }
-        let (Some(&tag), Some(&tokens), Some(&data)) = (
-            zir.tags.get(at), zir.inst_tokens.get(at), zir.data.get(at),
+        let (Some(tag), Some(&flags), Some(&tokens), Some(&data)) = (
+            zir.tags.get(at).copied().and_then(ZirTag::from_byte), zir.flags.get(at),
+            zir.inst_tokens.get(at), zir.data.get(at),
         ) else { return false };
+        // In-memory views can reach replay without passing through record validation.
+        // Preflight and replay must agree on which rows consume tokens directly.
+        if tag == ZirTag::Token {
+            if flags != inst_flags::TOKEN || tokens.is_empty() { return false; }
+        } else if flags & inst_flags::TOKEN != 0 {
+            return false;
+        }
         let limit = ends.last().map_or(end, |close| close.at);
         let token_limit = ends.last().map_or(last, |close| close.token_end);
         if tokens.start != token || tokens.end < token || tokens.end > token_limit {
             return false;
         }
         at += 1;
-        let tag = ZirTag::from_byte(tag);
-        if tag == Some(ZirTag::MacroCall) {
+        if tag == ZirTag::MacroCall {
             token = tokens.end;
-        } else if tag == Some(ZirTag::Token) {
+        } else if tag == ZirTag::Token {
             token = tokens.end;
             if data & FLOAT_SPLIT != 0 {
                 for _ in 0..if data & ENDS_IN_DOT != 0 { 1 } else { 2 } {
@@ -680,7 +687,7 @@ fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<
                 return false;
             };
             let Some(kind) = instruction_kind(data) else { return false };
-            if tag == Some(ZirTag::LazyBody) || (kind == SyntaxKind::TOKEN_TREE && close == at) {
+            if tag == ZirTag::LazyBody || (kind == SyntaxKind::TOKEN_TREE && close == at) {
                 token = tokens.end;
                 at = close;
             } else {
@@ -854,6 +861,29 @@ impl ZirFile {
 }
 
 #[cfg(test)]
+#[test]
+fn item_preflight_rejects_unknown_tags_and_conflicting_token_flags() -> Result<(), &'static str> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut file = guard(with alloc = alloc { ZirFile::parse("fn f() {}") }.map_err(|_| "parse failed")?, alloc);
+    let root = file.item_sig_range.first().ok_or("missing item")?.start;
+    let start = usize::try_from(root).map_err(|_| "invalid item index")?;
+    let size = usize::try_from(*file.data.get(start).ok_or("missing item data")? >> 32)
+        .map_err(|_| "invalid item size")?;
+    let end = start.checked_add(size).ok_or("invalid item extent")?;
+    let valid = |file: &ZirFile| {
+        let mut ends = vector::<Close>(alloc);
+        with alloc = alloc { valid_item_events(file.view(), start, end, &mut ends) }
+    };
+    assert!(valid(&file));
+    *file.flags.get_mut(start).ok_or("missing flags")? |= inst_flags::TOKEN;
+    assert!(!valid(&file));
+    *file.flags.get_mut(start).ok_or("missing flags")? &= !inst_flags::TOKEN;
+    *file.tags.get_mut(start).ok_or("missing tag")? = u8::MAX;
+    assert!(!valid(&file));
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) mod macro_tests {
     use blaze_expand::{
         DefAt, DefSite, ExpandCx, Export, HostError, IncludeAs, Included, LocalInner,
@@ -902,19 +932,19 @@ pub(super) mod macro_tests {
         }
     }
 
-    fn lower(text: &str) -> ZirBody<'static, '_> {
+    fn lower(text: &str) -> Result<ZirBody<'static, '_>, &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut expand = ByName::new(&[], def_at(), NoHost, alloc);
         let body = lower_body_expanding(
             text, Edition::E2024, &mut TestCfg, &mut NoModule, &mut expand, alloc,
-        ).expect("local macro body");
+        ).map_err(|_| "could not lower local macro body")?;
         assert!(expand.findings().is_empty(), "{:?}", expand.findings());
         assert!(body.view().diags.is_empty(), "{:?}", body.view().diags);
-        body
+        Ok(body)
     }
 
     #[test]
-    fn local_templates_capture_each_definition_even_with_raw_shadowing() {
+    fn local_templates_capture_each_definition_even_with_raw_shadowing() -> Result<(), &'static str> {
         for text in [
             "fn f() {
                 let x = 1; macro_rules! read { () => { x } } let _ = read!();
@@ -925,55 +955,71 @@ pub(super) mod macro_tests {
                 let x = 2; macro_rules! r#m { () => { x + 0 } } let _ = m!();
             }",
         ] {
-            let body = lower(text);
+            let body = lower(text)?;
             let view = body.view();
-            let mut bindings = (0..view.pats.len()).filter_map(|i| {
-                let id = PatId(u32::try_from(i).unwrap());
-                let Pat::Bind { name, .. } = view.pat(id).unwrap() else { return None };
-                (view.name_text(name).unwrap() == "x").then_some(id)
-            });
-            let first = bindings.next().unwrap();
-            let second = bindings.next().unwrap();
-            let captures = (0..view.exprs.len()).filter_map(|i| {
-                let Expr::Local { pat, .. } = view.expr(ExprId(u32::try_from(i).unwrap())).unwrap() else { return None };
-                Some(pat)
-            });
-            assert!(captures.eq([first, second]), "{text}");
+            let count = u32::try_from(view.pats.len()).map_err(|_| "too many patterns")?;
+            let mut bindings = std::vec::Vec::new();
+            for id in (0..count).map(PatId) {
+                if let Pat::Bind { name, .. } = view.pat(id).map_err(|_| "invalid pattern")? {
+                    if view.name_text(name).map_err(|_| "invalid binding name")? == "x" {
+                        bindings.push(id);
+                    }
+                }
+            }
+            assert_eq!(bindings.len(), 2, "{text}");
+            let mut expected = bindings.into_iter();
+            let count = u32::try_from(view.exprs.len()).map_err(|_| "too many expressions")?;
+            for id in (0..count).map(ExprId) {
+                if let Expr::Local { pat, .. } = view.expr(id).map_err(|_| "invalid expression")? {
+                    assert_eq!(Some(pat), expected.next(), "{text}");
+                }
+            }
+            assert_eq!(expected.next(), None, "{text}");
         }
+        Ok(())
     }
 
     #[test]
-    fn visible_macros_follow_scope_pop_and_same_depth_replacement() {
+    fn visible_macros_follow_scope_pop_and_same_depth_replacement() -> Result<(), &'static str> {
         let body = lower("fn f() {
             macro_rules! m { () => { 1 } }
             let _ = m!();
             { macro_rules! m { () => { 2 } } let _ = (m!(), m!()); }
             { macro_rules! m { () => { 3 } } let _ = m!(); }
             let _ = m!();
-        }");
+        }")?;
         let view = body.view();
-        let literals = (0..view.exprs.len()).filter_map(|i| {
-            let id = ExprId(u32::try_from(i).unwrap());
-            let Expr::Lit(_) = view.expr(id).unwrap() else { return None };
-            Some(view.text_at(view.expr_range(id).unwrap()).unwrap())
-        });
-        assert!(literals.eq(["1", "2", "2", "3", "1"]));
+        let count = u32::try_from(view.exprs.len()).map_err(|_| "too many expressions")?;
+        let mut expected = ["1", "2", "2", "3", "1"].into_iter();
+        for id in (0..count).map(ExprId) {
+            if let Expr::Lit(_) = view.expr(id).map_err(|_| "invalid expression")? {
+                let range = view.expr_range(id).map_err(|_| "missing literal range")?;
+                let literal = view.text_at(range).map_err(|_| "invalid literal range")?;
+                assert_eq!(Some(literal), expected.next());
+            }
+        }
+        assert_eq!(expected.next(), None);
+        Ok(())
     }
 
     #[test]
-    fn nested_macro_ends_restore_the_written_repeat_length() {
+    fn nested_macro_ends_restore_the_written_repeat_length() -> Result<(), &'static str> {
         let body = lower("fn f() {
             macro_rules! one { () => { 1 } }
             macro_rules! n { () => { 2 + one!() } }
             let _ = [0u8; 1 + n!()];
-        }");
+        }")?;
         let view = body.view();
         assert_eq!(view.expansion_calls().count(), 2);
-        let len = (0..view.exprs.len()).find_map(|i| {
-            let Expr::Repeat { len, .. } = view.expr(ExprId(u32::try_from(i).unwrap())).unwrap() else { return None };
-            Some(len)
-        }).expect("repeat length");
-        assert_eq!(view.text_at(view.expr_range(len).unwrap()).unwrap(), "1 + n!()");
+        let count = u32::try_from(view.exprs.len()).map_err(|_| "too many expressions")?;
+        for id in (0..count).map(ExprId) {
+            if let Expr::Repeat { len, .. } = view.expr(id).map_err(|_| "invalid expression")? {
+                let range = view.expr_range(len).map_err(|_| "missing repeat length range")?;
+                assert_eq!(view.text_at(range).map_err(|_| "invalid repeat length range")?, "1 + n!()");
+                return Ok(());
+            }
+        }
+        Err("missing repeat length")
     }
 }
 
@@ -984,29 +1030,36 @@ mod match_tests {
         TestCfg, ZirBody, ZirBodyView, lower_body,
     };
 
-    fn lower(src: &str) -> ZirBody<'static, '_> {
+    fn lower(src: &str) -> Result<ZirBody<'static, '_>, &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
-        lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap()
+        lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(|_| "could not lower body")
     }
 
-    fn tail(view: &ZirBodyView<'_>) -> ExprId {
+    fn expr_text<'a>(view: &ZirBodyView<'a>, id: ExprId) -> Result<&'a str, &'static str> {
+        let range = view.expr_range(id).map_err(|_| "missing expression range")?;
+        view.text_at(range).map_err(|_| "invalid expression range")
+    }
+
+    fn tail(view: &ZirBodyView<'_>) -> Result<ExprId, &'static str> {
         assert!(view.diags.is_empty(), "{:?}", view.diags);
-        let (root, _) = view.body().unwrap();
-        let Expr::Block { tail: Some(tail), .. } = view.expr(root).unwrap() else { panic!("expected tail") };
-        tail
+        let (root, _) = view.body().ok_or("missing body")?;
+        let Expr::Block { tail: Some(tail), .. } = view.expr(root).map_err(|_| "invalid expr")? else {
+            return Err("expected tail");
+        };
+        Ok(tail)
     }
 
-    fn normal(view: &ZirBodyView<'_>, id: ExprId, full: &str, input: &str) -> (ExprId, List) {
-        let Expr::Match { scrutinee, arms, source: MatchSource::Normal } = view.expr(id).unwrap() else {
-            panic!("expected match for {full}");
+    fn normal(view: &ZirBodyView<'_>, id: ExprId, full: &str, input: &str) -> Result<(ExprId, List), &'static str> {
+        let Expr::Match { scrutinee, arms, source: MatchSource::Normal } = view.expr(id).map_err(|_| "invalid expr")? else {
+            return Err("expected match");
         };
-        assert_eq!(view.text_at(view.expr_range(id).unwrap()).unwrap(), full);
-        assert_eq!(view.text_at(view.expr_range(scrutinee).unwrap()).unwrap(), input);
-        (scrutinee, arms)
+        assert_eq!(expr_text(view, id)?, full);
+        assert_eq!(expr_text(view, scrutinee)?, input);
+        Ok((scrutinee, arms))
     }
 
     #[test]
-    fn match_forms_keep_expression_scrutinee_arm_and_body_ranges() {
+    fn match_forms_keep_expression_scrutinee_arm_and_body_ranges() -> Result<(), &'static str> {
         for full in [
             "match x { 0 => 1, _ => 2 }",
             "x.match { 0 => 1, _ => 2 }",
@@ -1014,72 +1067,115 @@ mod match_tests {
             "#[outer] x.match { #![inner] 0 => 1, _ => 2 }",
         ] {
             let src = std::format!("fn f() {{ {full} }}");
-            let body = lower(&src);
+            let body = lower(&src)?;
             let view = body.view();
-            let (_, arms) = normal(&view, tail(&view), full, "x");
+            let (_, arms) = normal(&view, tail(&view)?, full, "x")?;
             assert_eq!(arms.len, 2);
             for (offset, arm_text, body_text) in [(0, "0 => 1,", "1"), (1, "_ => 2", "2")] {
-                let row = arms.start.checked_add(offset).unwrap();
-                assert_eq!(view.text_at(view.row_range(row).unwrap()).unwrap(), arm_text);
-                let arm = Arm::decode(view.row(RowIdx(row)).unwrap()).unwrap();
-                assert_eq!(view.text_at(view.expr_range(arm.body).unwrap()).unwrap(), body_text);
+                let row = arms.start.checked_add(offset).ok_or("arm offset overflow")?;
+                let range = view.row_range(row).map_err(|_| "missing arm range")?;
+                assert_eq!(view.text_at(range).map_err(|_| "invalid arm range")?, arm_text);
+                let arm = Arm::decode(view.row(RowIdx(row)).map_err(|_| "invalid row")?).map_err(|_| "invalid arm")?;
+                assert_eq!(expr_text(&view, arm.body)?, body_text);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn match_suffixes_chain_and_nest_in_arm_bodies() {
-        let body = lower("fn f() { x.foo().match { Some(v) => v, None => 0 }.bar() }");
+    fn match_suffixes_chain_and_nest_in_arm_bodies() -> Result<(), &'static str> {
+        let body = lower("fn f() { x.foo().match { Some(v) => v, None => 0 }.bar() }")?;
         let view = body.view();
-        let Expr::MethodCall { row, .. } = view.expr(tail(&view)).unwrap() else { panic!("expected .bar()") };
-        let call = MethodCall::decode(view.row(row).unwrap()).unwrap();
-        assert_eq!(view.name_text(call.name).unwrap(), "bar");
-        let (input, arms) = normal(&view, call.receiver, "x.foo().match { Some(v) => v, None => 0 }", "x.foo()");
+        let Expr::MethodCall { row, .. } = view.expr(tail(&view)?).map_err(|_| "invalid expr")? else {
+            return Err("expected .bar()");
+        };
+        let call = MethodCall::decode(view.row(row).map_err(|_| "invalid row")?).map_err(|_| "invalid method call")?;
+        assert_eq!(view.name_text(call.name).map_err(|_| "invalid name text")?, "bar");
+        let (input, arms) = normal(&view, call.receiver, "x.foo().match { Some(v) => v, None => 0 }", "x.foo()")?;
         assert!(matches!(view.expr(input), Ok(Expr::MethodCall { .. })));
         assert_eq!(arms.len, 2);
 
-        let body = lower("fn f() { x.match { a => a.match { _ => 1 } }.match {} }");
+        let body = lower("fn f() { x.match { a => a.match { _ => 1 } }.match {} }")?;
         let view = body.view();
         let outer = "x.match { a => a.match { _ => 1 } }";
-        let (id, arms) = normal(&view, tail(&view), "x.match { a => a.match { _ => 1 } }.match {}", outer);
+        let (id, arms) = normal(&view, tail(&view)?, "x.match { a => a.match { _ => 1 } }.match {}", outer)?;
         assert_eq!(arms.len, 0);
-        let (_, arms) = normal(&view, id, outer, "x");
-        let [row] = view.rows(arms).unwrap() else { panic!("expected one arm") };
-        let arm = Arm::decode(*row).unwrap();
-        let (input, _) = normal(&view, arm.body, "a.match { _ => 1 }", "a");
+        let (_, arms) = normal(&view, id, outer, "x")?;
+        let [row] = view.rows(arms).map_err(|_| "invalid rows")? else {
+            return Err("expected one arm");
+        };
+        let arm = Arm::decode(*row).map_err(|_| "invalid arm")?;
+        let (input, _) = normal(&view, arm.body, "a.match { _ => 1 }", "a")?;
         assert!(matches!(view.expr(input), Ok(Expr::Local { pat, .. }) if pat == arm.pat));
+        Ok(())
     }
 
     #[test]
-    fn match_condition_leaves_the_if_body_intact() {
+    fn pipe_match_keeps_the_call_and_guard_scrutinees_distinct() -> Result<(), &'static str> {
+        let full = "input() |> f |> match { v if v.match { _ => true } => v, _ => 0 }";
+        let src = std::format!("fn test() {{ {full} }}");
+        let body = lower(&src)?;
+        let view = body.view();
+        let (input, arms) = normal(&view, tail(&view)?, full, "input() |> f")?;
+        let Expr::Call { args, .. } = view.expr(input).map_err(|_| "invalid call")? else {
+            return Err("expected pipe call");
+        };
+        let [arg] = view.ids(args).map_err(|_| "invalid call arguments")? else {
+            return Err("expected exactly one argument");
+        };
+        assert_eq!(expr_text(&view, ExprId(*arg))?, "input()");
+        let [first, _] = view.rows(arms).map_err(|_| "invalid arms")? else {
+            return Err("expected two arms");
+        };
+        let arm = Arm::decode(*first).map_err(|_| "invalid guarded arm")?;
+        let guard = arm.guard.ok_or("missing guard")?;
+        let (local, _) = normal(&view, guard, "v.match { _ => true }", "v")?;
+        for id in [local, arm.body] {
+            assert!(matches!(view.expr(id), Ok(Expr::Local { pat, .. }) if pat == arm.pat));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn match_condition_leaves_the_if_body_intact() -> Result<(), &'static str> {
         for cond_text in ["x.match { true => true, false => false }", "x |> match { true => true, false => false }"] {
             let src = std::format!("fn f() {{ if {cond_text} {{}} }}");
-            let body = lower(&src);
+            let body = lower(&src)?;
             let view = body.view();
-            let Expr::If { cond, then, else_: None } = view.expr(tail(&view)).unwrap() else { panic!("expected if") };
-            let (_, arms) = normal(&view, cond, cond_text, "x");
+            let Expr::If { cond, then, else_: None } = view.expr(tail(&view)?).map_err(|_| "invalid expr")? else {
+                return Err("expected if");
+            };
+            let (_, arms) = normal(&view, cond, cond_text, "x")?;
             assert_eq!(arms.len, 2);
-            assert_eq!(view.text_at(view.expr_range(then).unwrap()).unwrap(), "{}");
+            assert_eq!(expr_text(&view, then)?, "{}");
         }
+        Ok(())
     }
 
     #[test]
-    fn missing_match_arms_recover_at_semicolon() {
-        let body = lower("fn f() { x.match; y.match { _ => 1 } }");
+    fn missing_match_arms_recover_at_semicolon() -> Result<(), &'static str> {
+        let body = lower("fn f() { x.match; y.match { _ => 1 } }")?;
         let view = body.view();
         let mut diags = view.diags();
-        let diag = diags.next().unwrap().unwrap();
+        let diag = diags.next().ok_or("missing syntax diagnostic")?.map_err(|_| "invalid diagnostic")?;
         assert_eq!(diag.kind, DiagKind::Syntax);
         assert!(diags.next().is_none());
-        let (root, _) = view.body().unwrap();
-        let Expr::Block { stmts, tail: Some(last), .. } = view.expr(root).unwrap() else { panic!("expected block") };
-        let [stmt] = view.ids(stmts).unwrap() else { panic!("expected one statement") };
-        let Stmt::Expr { expr, semi: true } = view.stmt(StmtId(*stmt)).unwrap() else { panic!("expected statement") };
-        assert_eq!(view.expr(expr).unwrap(), Expr::Missing);
-        let missing = view.expr_range(expr).unwrap();
-        assert_eq!(view.text_at(missing).unwrap(), "x.match");
+        let (root, _) = view.body().ok_or("missing body")?;
+        let Expr::Block { stmts, tail: Some(last), .. } = view.expr(root).map_err(|_| "invalid expr")? else {
+            return Err("expected block");
+        };
+        let [stmt] = view.ids(stmts).map_err(|_| "invalid ids")? else {
+            return Err("expected one statement");
+        };
+        let Stmt::Expr { expr, semi: true } = view.stmt(StmtId(*stmt)).map_err(|_| "invalid stmt")? else {
+            return Err("expected statement");
+        };
+        assert_eq!(view.expr(expr).map_err(|_| "invalid expr")?, Expr::Missing);
+        let missing = view.expr_range(expr).map_err(|_| "invalid expr range")?;
+        assert_eq!(view.text_at(missing).map_err(|_| "invalid text at")?, "x.match");
         let end = missing.raw().end;
         assert_eq!(diag.range.raw(), crate::body::Range::new(end, end));
-        normal(&view, last, "y.match { _ => 1 }", "y");
+        normal(&view, last, "y.match { _ => 1 }", "y")?;
+        Ok(())
     }
 }

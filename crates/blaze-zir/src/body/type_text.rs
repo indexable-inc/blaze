@@ -215,7 +215,7 @@ fn offset(at: usize) -> u32 {
 
 #[cfg(test)]
 #[test]
-fn split_tuple_fields_preserve_the_type_boundary() {
+fn split_tuple_fields_preserve_the_type_boundary() -> Result<(), &'static str> {
     struct NoCfg;
     impl Cfg for NoCfg {
         fn atom(&mut self, _: &str, _: Option<&str>) -> crate::body::CfgAnswer {
@@ -225,8 +225,9 @@ fn split_tuple_fields_preserve_the_type_boundary() {
 
     let alloc = blaze_own::testing::heap().alloc();
     for text in ["[u8; ((1usize,),).0.0] extra", "[u8; ((1usize,),).0. 0] extra"] {
-        let ty = text.strip_suffix(" extra").unwrap();
-        let body = lower_type_text(ty, Edition::E2024, &mut NoCfg, alloc).unwrap();
+        let ty = text.strip_suffix(" extra").ok_or("missing trailing text")?;
+        let body = lower_type_text(ty, Edition::E2024, &mut NoCfg, alloc)
+            .map_err(|_| "failed to lower tuple projection")?;
         assert!(body.view().type_root().is_some());
         assert!(matches!(
             lower_type_text(text, Edition::E2024, &mut NoCfg, alloc),
@@ -234,4 +235,5 @@ fn split_tuple_fields_preserve_the_type_boundary() {
                 if at == offset(ty.len() + 1)
         ), "{text}");
     }
+    Ok(())
 }

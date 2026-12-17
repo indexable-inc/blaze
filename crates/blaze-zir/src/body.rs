@@ -893,7 +893,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copied_signature_folds_crate_before_enabling_extensions() {
+    fn copied_signature_folds_crate_before_enabling_extensions() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         for (text, expected) in [
             ("fn inner(_: &$crate::T) {}", Mutbl::Not),
@@ -901,17 +901,22 @@ mod tests {
         ] {
             let lowered = lower_signature_with_extensions(
                 text, Edition::E2024, parser::Extensions::UNIQ, &mut TestCfg, alloc,
-            ).expect("copied signature");
+            ).map_err(|_| "could not lower copied signature")?;
             let view = lowered.view();
             assert!(view.diags.is_empty(), "{text}: {:?}", view.diags);
-            assert!((0..view.types.len()).any(|i| {
-                let Ok(TypeRef::Ref { mutbl, inner, .. }) = view.ty(TypeId(u32::try_from(i).unwrap())) else {
-                    return false;
-                };
-                mutbl == expected && matches!(view.ty(inner), Ok(TypeRef::Path(_)))
-                    && view.text_at(view.type_range(inner).unwrap()).unwrap() == "$crate::T"
-            }), "{text}");
+            let count = u32::try_from(view.types.len()).map_err(|_| "too many types")?;
+            let mut found = false;
+            for id in (0..count).map(TypeId) {
+                if let TypeRef::Ref { mutbl, inner, .. } = view.ty(id).map_err(|_| "invalid type")? {
+                    let range = view.type_range(inner).map_err(|_| "missing inner type range")?;
+                    found |= mutbl == expected
+                        && matches!(view.ty(inner).map_err(|_| "invalid inner type")?, TypeRef::Path(_))
+                        && view.text_at(range).map_err(|_| "invalid inner type range")? == "$crate::T";
+                }
+            }
+            assert!(found, "{text}");
         }
+        Ok(())
     }
 
     #[test]
@@ -933,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn record_syntax_survives_literal_and_folded_crate_spellings() {
+    fn record_syntax_survives_literal_and_folded_crate_spellings() -> Result<(), &'static str> {
         struct NoCfg;
         impl Cfg for NoCfg {
             fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
@@ -961,16 +966,20 @@ mod tests {
         ] {
             let plain = lower_body_with_extensions(
                 text, Edition::E2024, extensions, &mut NoCfg, &mut NoModule, alloc,
-            ).expect("body");
+            ).map_err(|_| "could not lower body")?;
             let expanded = lower_body_expanding_with_extensions(
                 text, Edition::E2024, extensions, &mut NoCfg, &mut NoModule, &mut NoCalls, alloc,
-            ).expect("expanding body");
+            ).map_err(|_| "could not lower expanding body")?;
             for view in [plain.view(), expanded.view()] {
                 assert!(view.diags.is_empty(), "{text}: {:?}", view.diags);
-                assert!((0..view.exprs.len()).any(|i| {
-                    matches!(view.expr(ExprId(u32::try_from(i).unwrap())), Ok(Expr::Record { .. }))
-                }), "{text}");
+                let count = u32::try_from(view.exprs.len()).map_err(|_| "too many expressions")?;
+                let mut found = false;
+                for id in (0..count).map(ExprId) {
+                    found |= matches!(view.expr(id).map_err(|_| "invalid expression")?, Expr::Record { .. });
+                }
+                assert!(found, "{text}");
             }
         }
+        Ok(())
     }
 }

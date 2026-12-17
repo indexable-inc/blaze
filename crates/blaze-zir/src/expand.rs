@@ -232,12 +232,24 @@ fn map_rendered_inputs(
         while places.get(first).is_some_and(|&(_, end, _)| end <= range.start) {
             first += 1;
         }
-        let Some(&(_, _, start)) = places.get(first).filter(|&&(start, _, _)| start < range.end) else {
+        let Some(&(lo, mut covered, start)) = places.get(first).filter(|&&(start, _, _)| start < range.end) else {
             return Err(ParseError::BadExpansion("rendered expansion word has no stream token"));
         };
+        // A word can split a place ($crate) or join adjacent places ('a). Every
+        // byte still needs an origin before we apply the last token's context.
         let mut last = first;
-        while places.get(last + 1).is_some_and(|&(start, _, _)| start < range.end) {
+        while covered < range.end {
+            let Some(&(next, end, _)) = places.get(last + 1) else {
+                break;
+            };
+            if next != covered {
+                break;
+            }
+            covered = end;
             last += 1;
+        }
+        if lo > range.start || covered < range.end {
+            return Err(ParseError::BadExpansion("incomplete rendered expansion word placement"));
         }
         let last_token = places.get(last).ok_or(ParseError::BadExpansion("missing token placement"))?.2;
         let next_token = last_token.checked_add(1).ok_or(ParseError::TooLarge)?;
@@ -378,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn rendered_items_read_marked_names_in_the_definition_edition() {
+    fn rendered_items_read_marked_names_in_the_definition_edition() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut tokens = TokenStream::new_in(alloc);
@@ -388,41 +400,69 @@ mod tests {
                 parent: caller,
                 mark: Mark { of: MarkOf::This, transparency: Transparency::SemiOpaque,
                     edition: blaze_expand::Edition::E2021, site, local_inner: false },
-            }).unwrap();
-            tokens.ident("fn", caller).unwrap();
-            tokens.ident("gen", marked).unwrap();
-            tokens.open(Delim::Paren, caller).unwrap();
-            tokens.close(Delim::Paren, caller).unwrap();
-            tokens.open(Delim::Brace, caller).unwrap();
-            tokens.close(Delim::Brace, caller).unwrap();
+            }).map_err(|_| "invalid context")?;
+            tokens.ident("fn", caller).map_err(|_| "invalid token")?;
+            tokens.ident("gen", marked).map_err(|_| "invalid token")?;
+            tokens.open(Delim::Paren, caller).map_err(|_| "invalid token")?;
+            tokens.close(Delim::Paren, caller).map_err(|_| "invalid token")?;
+            tokens.open(Delim::Brace, caller).map_err(|_| "invalid token")?;
+            tokens.close(Delim::Brace, caller).map_err(|_| "invalid token")?;
             let text = "fn gen() {}";
             let places = [(0, 2, 0), (3, 6, 1), (6, 7, 2), (7, 8, 3), (9, 10, 4), (10, 11, 5)];
             let origins = places.iter().map(|&(_, _, at)| TokenOrigin::Def(at));
             let expansion = test_expansion(tokens, origins, None);
             let mut columns = file_items::TokenColumns::new();
             let kinds = [K::FN_KW, K::GEN_KW, K::L_PAREN, K::R_PAREN, K::L_CURLY, K::R_CURLY];
-            for &(start, end, at) in &places {
-                let word = parser::word(kinds[usize::try_from(at).unwrap()], K::EOF, Edition::Edition2024);
-                columns.push(word, start, end).unwrap();
+            for (&(start, end, _), kind) in places.iter().zip(kinds) {
+                let word = parser::word(kind, K::EOF, Edition::Edition2024);
+                columns.push(word, start, end).map_err(|_| "invalid token column")?;
             }
             for columns in [None, Some(&columns)] {
                 let mut scratch = OutlineScratch::new_in(alloc);
                 let slab = crate::scratch::guard(ZirSlab::from_expansion(
                     &expansion, Edition::Edition2024, Extensions::NONE,
                     RenderedItems { text, columns, places: &places, scratch: &mut scratch },
-                ).expect("mixed-edition item"), alloc);
+                ).map_err(|_| "mixed-edition item")?, alloc);
                 let view = slab.view();
                 assert!(scratch.copy_surface_outline(alloc).errors().is_empty());
                 assert_eq!(view.item_name_text(0), "gen");
-                assert_eq!(view.token_context(1).unwrap().raw(), marked.raw());
+                assert_eq!(view.token_context(1).ok_or("missing context")?.raw(), marked.raw());
                 assert_eq!(view.raw_tokens[0], parser::word(K::FN_KW, K::EOF, Edition::Edition2024));
                 assert_eq!(view.raw_tokens[1], parser::word(K::IDENT, K::IDENT, Edition::Edition2021));
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn direct_parser_folds_a_paired_root_and_splits_a_signed_literal() {
+    fn rendered_identifier_needs_an_origin_for_every_byte() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let text = "fn foo(){}";
+            let tokens = blaze_expand::lex(text, blaze_expand::Edition::E2021, alloc)
+                .map_err(|_| "lex rendered item")?;
+            let expansion = test_expansion(tokens, (0..6).map(TokenOrigin::Def), None);
+            for name in [(3, 5, 1), (4, 6, 1)] {
+                let places = [(0, 2, 0), name, (6, 7, 2), (7, 8, 3), (8, 9, 4), (9, 10, 5)];
+                let mut scratch = OutlineScratch::new_in(alloc);
+                match ZirSlab::from_expansion(
+                    &expansion, Edition::Edition2021, Extensions::NONE,
+                    RenderedItems { text, columns: None, places: &places, scratch: &mut scratch },
+                ) {
+                    Err(ParseError::BadExpansion("incomplete rendered expansion word placement")) => {}
+                    Err(_) => return Err("unexpected expansion error"),
+                    Ok(slab) => {
+                        slab.drop_with(alloc);
+                        return Err("accepted a partial identifier placement");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_parser_folds_a_paired_root_and_splits_a_signed_literal() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let edition = blaze_expand::Edition::E2021;
@@ -432,36 +472,38 @@ mod tests {
             let marked = tokens.context(CtxNode {
                 parent: root,
                 mark: Mark { of: MarkOf::This, transparency: Transparency::Opaque, edition, site, local_inner: false },
-            }).unwrap();
-            tokens.punct('$', Spacing::JointHidden, root).unwrap();
-            tokens.ident("crate", marked).unwrap();
-            tokens.punct(':', Spacing::Joint, marked).unwrap();
-            tokens.punct(':', Spacing::Alone, marked).unwrap();
-            tokens.ident("call", marked).unwrap();
-            tokens.open(Delim::Paren, marked).unwrap();
-            tokens.literal(LitKind::Integer, "-1i32", 3, marked).unwrap();
-            tokens.close(Delim::Paren, marked).unwrap();
-            let origins = (0..tokens.len()).map(|at| TokenOrigin::Def(u32::try_from(at).unwrap()));
+            }).map_err(|_| "invalid context")?;
+            tokens.punct('$', Spacing::JointHidden, root).map_err(|_| "invalid token")?;
+            tokens.ident("crate", marked).map_err(|_| "invalid token")?;
+            tokens.punct(':', Spacing::Joint, marked).map_err(|_| "invalid token")?;
+            tokens.punct(':', Spacing::Alone, marked).map_err(|_| "invalid token")?;
+            tokens.ident("call", marked).map_err(|_| "invalid token")?;
+            tokens.open(Delim::Paren, marked).map_err(|_| "invalid token")?;
+            tokens.literal(LitKind::Integer, "-1i32", 3, marked).map_err(|_| "invalid token")?;
+            tokens.close(Delim::Paren, marked).map_err(|_| "invalid token")?;
+            let count = u32::try_from(tokens.len()).map_err(|_| "too many tokens")?;
+            let origins = (0..count).map(TokenOrigin::Def);
             let expansion = test_expansion(tokens, origins, None);
             let slab = crate::scratch::guard(ZirSlab::from_expansion(
                 &expansion, Edition::Edition2021, Extensions::NONE, Fragment::Expr,
-            ).expect("direct expression"), alloc);
+            ).map_err(|_| "direct expression")?, alloc);
             let bytes = blaze_format::to_bytes(&slab.file, blaze_format::Own(alloc));
-            let view = ZirView::read(&bytes).expect("direct expression round-trip");
+            let view = ZirView::read(&bytes).map_err(|_| "direct expression round-trip")?;
             assert_eq!(view.raw_tokens.len(), expansion.tokens.len());
             assert_eq!(view.raw_token_text(0), "$crate");
             assert_eq!(view.token_input(0), Some(RangeU32 { start: 0, end: 2 }));
-            assert_eq!(view.token_context(0).unwrap().raw(), marked.raw());
+            assert_eq!(view.token_context(0).ok_or("missing context")?.raw(), marked.raw());
             assert_eq!(view.raw_token_text(5), "-");
             assert_eq!(view.raw_token_text(6), "1i32");
             assert_eq!(view.token_input(5), Some(RangeU32 { start: 6, end: 7 }));
             assert_eq!(view.token_input(5), view.token_input(6));
             assert!(view.tags.contains(&ZirTag::Unary.byte()));
         }
+        Ok(())
     }
 
     #[test]
-    fn rendered_items_map_split_dollar_crate_merged_lifetime_and_hole() {
+    fn rendered_items_map_split_dollar_crate_merged_lifetime_and_hole() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let edition = blaze_expand::Edition::E2021;
@@ -471,14 +513,14 @@ mod tests {
             let marked = tokens.context(CtxNode {
                 parent: root,
                 mark: Mark { of: MarkOf::This, transparency: Transparency::Opaque, edition, site, local_inner: true },
-            }).unwrap();
+            }).map_err(|_| "invalid context")?;
             let mut text = crate::scratch::string(alloc);
             let mut places = crate::scratch::vector::<(u32, u32, u32)>(alloc);
             let mut line = None;
             for (at, piece) in ["macro_rules", "!", "exported", "{", "(", ")", "=", ">", "{",
                 "$crate", "(", "'", "a", ",", "0u32", ")", "}", "}"].into_iter().enumerate()
             {
-                let at = u32::try_from(at).unwrap();
+                let at = u32::try_from(at).map_err(|_| "too many tokens")?;
                 let spacing = Spacing::Alone;
                 let kind = match piece {
                     "{" => TokenKind::Open(Delim::Brace),
@@ -486,7 +528,7 @@ mod tests {
                     "(" => TokenKind::Open(Delim::Paren),
                     ")" => TokenKind::Close(Delim::Paren),
                     "0u32" => TokenKind::Literal { kind: LitKind::Integer, suffix_len: 3, spacing },
-                    "!" | "=" | ">" | "'" | "," => TokenKind::Punct { char: piece.chars().next().unwrap(), spacing },
+                    "!" | "=" | ">" | "'" | "," => TokenKind::Punct { char: piece.chars().next().ok_or("missing punctuation")?, spacing },
                     _ => TokenKind::Ident { raw: Raw::No, spacing },
                 };
                 let spelling = match kind {
@@ -496,10 +538,10 @@ mod tests {
                 if piece != "a" && piece != ">" && !text.is_empty() {
                     text.push(' ');
                 }
-                let start = u32::try_from(text.len()).unwrap();
+                let start = u32::try_from(text.len()).map_err(|_| "text too long")?;
                 text.push_str(piece);
-                places.push((start, u32::try_from(text.len()).unwrap(), at));
-                tokens.push(kind, spelling, if piece == "$crate" { marked } else { root }).unwrap();
+                places.push((start, u32::try_from(text.len()).map_err(|_| "text too long")?, at));
+                tokens.push(kind, spelling, if piece == "$crate" { marked } else { root }).map_err(|_| "invalid token")?;
                 if piece == "0u32" {
                     line = Some(at);
                 }
@@ -510,31 +552,35 @@ mod tests {
             let slab = crate::scratch::guard(ZirSlab::from_expansion(
                 &expansion, Edition::Edition2021, Extensions::NONE,
                 RenderedItems { text: &text, columns: None, places: &places, scratch: &mut scratch },
-            ).expect("rendered item expansion"), alloc);
+            ).map_err(|_| "rendered item expansion")?, alloc);
             let outline = scratch.copy_surface_outline(alloc);
             assert!(outline.errors().is_empty());
             assert_eq!(outline.items(), file_items::outline(&text, blaze_surface::Edition::E2021, alloc).items());
 
             let bytes = blaze_format::to_bytes(&slab.file, blaze_format::Own(alloc));
-            let view = ZirView::read(&bytes).expect("rendered expansion round-trip");
+            let view = ZirView::read(&bytes).map_err(|_| "rendered expansion round-trip")?;
             let word = |text| {
-                u32::try_from((0..view.raw_tokens.len()).find(|&at| view.raw_token_text(at) == text).unwrap()).unwrap()
+                let at = (0..view.raw_tokens.len()).find(|&at| view.raw_token_text(at) == text)
+                    .ok_or("missing rendered word")?;
+                u32::try_from(at).map_err(|_| "word index overflow")
             };
-            let dollar = word("$");
-            let crate_word = word("crate");
+            let dollar = word("$")?;
+            let crate_word = word("crate")?;
             for at in [dollar, crate_word] {
                 assert_eq!(view.token_input(at), Some(RangeU32 { start: 9, end: 10 }));
-                let node = view.token_context(at).unwrap().node().unwrap();
-                assert_eq!(view.hygiene[usize::try_from(node).unwrap()].node().mark.site, site);
+                let node = view.token_context(at).ok_or("missing context")?.node().ok_or("missing mark")?;
+                let index = usize::try_from(node).map_err(|_| "mark index overflow")?;
+                assert_eq!(view.hygiene.get(index).ok_or("invalid mark")?.node().mark.site, site);
             }
-            assert_eq!(view.token_input(word("'a")), Some(RangeU32 { start: 11, end: 13 }));
-            assert_eq!(view.holes, &[Hole::new(word("0u32"), HoleOf::Line)]);
+            assert_eq!(view.token_input(word("'a")?), Some(RangeU32 { start: 11, end: 13 }));
+            assert_eq!(view.holes, &[Hole::new(word("0u32")?, HoleOf::Line)]);
             assert_eq!(view.origin_map[14].token_origin(), Some(TokenOrigin::Def(14)));
         }
+        Ok(())
     }
 
     #[test]
-    fn expansion_keeps_word_edition_context_origin_and_opaque_hole() {
+    fn expansion_keeps_word_edition_context_origin_and_opaque_hole() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut tokens = TokenStream::new_in(alloc);
@@ -548,23 +594,23 @@ mod tests {
                 parent: root,
                 mark: Mark { of: MarkOf::Outer(ContentId([5; 32])), transparency: Transparency::Opaque,
                     edition, site, local_inner: true },
-            }).unwrap();
+            }).map_err(|_| "invalid context")?;
             let inner = tokens.context(CtxNode {
                 parent: outer,
                 mark: Mark { of: MarkOf::This, transparency: Transparency::SemiOpaque,
                     edition, site, local_inner: false },
-            }).unwrap();
+            }).map_err(|_| "invalid context")?;
             // `gen` is a keyword in the slab's edition, but an identifier in this token's.
-            tokens.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::JointHidden }, "gen", outer).unwrap();
-            tokens.push(TokenKind::Punct { char: '!', spacing: Spacing::Alone }, "", outer).unwrap();
-            tokens.push(TokenKind::Open(Delim::Paren), "", outer).unwrap();
-            tokens.push(TokenKind::Open(Delim::Invisible), "", inner).unwrap();
+            tokens.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::JointHidden }, "gen", outer).map_err(|_| "invalid token")?;
+            tokens.push(TokenKind::Punct { char: '!', spacing: Spacing::Alone }, "", outer).map_err(|_| "invalid token")?;
+            tokens.push(TokenKind::Open(Delim::Paren), "", outer).map_err(|_| "invalid token")?;
+            tokens.push(TokenKind::Open(Delim::Invisible), "", inner).map_err(|_| "invalid token")?;
             tokens.push(TokenKind::Literal { kind: LitKind::Integer, suffix_len: 3, spacing: Spacing::Alone },
-                "0u32", inner).unwrap();
-            tokens.push(TokenKind::Close(Delim::Invisible), "", inner).unwrap();
-            tokens.push(TokenKind::Punct { char: '\'', spacing: Spacing::Joint }, "", inner).unwrap();
-            tokens.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "a", outer).unwrap();
-            tokens.push(TokenKind::Close(Delim::Paren), "", outer).unwrap();
+                "0u32", inner).map_err(|_| "invalid integer")?;
+            tokens.push(TokenKind::Close(Delim::Invisible), "", inner).map_err(|_| "invalid token")?;
+            tokens.push(TokenKind::Punct { char: '\'', spacing: Spacing::Joint }, "", inner).map_err(|_| "invalid token")?;
+            tokens.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "a", outer).map_err(|_| "invalid token")?;
+            tokens.push(TokenKind::Close(Delim::Paren), "", outer).map_err(|_| "invalid token")?;
             let mut origins = [TokenOrigin::Def(17); 9];
             origins[3] = TokenOrigin::Params(10);
             origins[4] = TokenOrigin::Made(Transparency::SemiOpaque);
@@ -574,14 +620,16 @@ mod tests {
             let expansion = test_expansion(tokens, origins.into_iter(), Some(4));
             let slab = crate::scratch::guard(ZirSlab::from_expansion(
                 &expansion, Edition::Edition2024, Extensions::NONE, Fragment::Expr,
-            ).expect("direct expansion"), alloc);
+            ).map_err(|_| "direct expansion")?, alloc);
             let bytes = blaze_format::to_bytes(&slab.file, blaze_format::Own(alloc));
-            let view = ZirView::read(&bytes).expect("expansion slab round-trip");
+            let view = ZirView::read(&bytes).map_err(|_| "expansion slab round-trip")?;
             assert_eq!(view.raw_tokens.len(), 6);
             assert_eq!(parser::word_kind(view.raw_tokens[0]), parser::SyntaxKind::IDENT);
             assert_ne!(view.raw_tokens[3] & parser::FRAGMENT, 0);
-            let call = ZirInst(u32::try_from(view.tags.iter().position(|&tag| tag == ZirTag::MacroCall.byte()).unwrap()).unwrap());
-            assert_eq!(view.macro_call(call).unwrap().hygiene_ctx, 0);
+            let at = view.tags.iter().position(|&tag| tag == ZirTag::MacroCall.byte())
+                .ok_or("missing macro call")?;
+            let call = ZirInst(u32::try_from(at).map_err(|_| "call index overflow")?);
+            assert_eq!(view.macro_call(call).ok_or("missing call data")?.hygiene_ctx, 0);
             let origins = view.inst_origins(call);
             assert_eq!(origins[0].token_origin(), Some(TokenOrigin::Def(17)));
             assert_eq!(origins[3].token_origin(), Some(TokenOrigin::Params(10)));
@@ -592,17 +640,20 @@ mod tests {
             assert_eq!(view.raw_token_text(4), "'a");
             assert_eq!(origins[6].token_origin(), Some(TokenOrigin::Input(4)));
             assert_eq!(origins[7].token_origin(), Some(TokenOrigin::Input(5)));
-            assert_eq!(view.input_token_context(6).unwrap().node(), Some(1));
-            assert_eq!(view.token_context(4).unwrap().node(), Some(0));
+            assert_eq!(view.input_token_context(6).ok_or("missing context")?.node(), Some(1));
+            assert_eq!(view.token_context(4).ok_or("missing context")?.node(), Some(0));
             assert_eq!(view.holes, &[Hole::new(3, HoleOf::Line)]);
             assert_eq!(view.raw_token_text(3), "0u32");
-            let context = view.token_context(3).unwrap();
-            let inner = view.hygiene[usize::try_from(context.node().unwrap()).unwrap()].node();
-            let outer = view.hygiene[usize::try_from(inner.parent.node().unwrap()).unwrap()].node();
+            let context = view.token_context(3).ok_or("missing context")?;
+            let index = usize::try_from(context.node().ok_or("missing mark")?).map_err(|_| "mark index overflow")?;
+            let inner = view.hygiene.get(index).ok_or("invalid mark")?.node();
+            let index = usize::try_from(inner.parent.node().ok_or("missing mark")?).map_err(|_| "mark index overflow")?;
+            let outer = view.hygiene.get(index).ok_or("invalid mark")?.node();
             assert_eq!(outer.parent.root_edition(), Some(edition));
             assert_eq!(outer.mark.of, blaze_tokens::MarkOf::Outer(ContentId([5; 32])));
             assert_eq!(outer.mark.site, site);
             assert!(outer.mark.local_inner);
         }
+        Ok(())
     }
 }

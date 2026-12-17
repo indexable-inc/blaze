@@ -822,7 +822,7 @@ mod tests {
     use crate::scratch::guard;
 
     #[test]
-    fn impl_receiver_uses_parsed_types_across_arrows() {
+    fn impl_receiver_uses_parsed_types_across_arrows() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let src = br#"
             impl<F: Fn() -> u8> W<F> {}
@@ -830,16 +830,17 @@ mod tests {
             impl Trait for W<fn() -> u8> {}
         "#;
         with alloc = alloc {
-            let file = guard(lower_file(src, Edition::Edition2024, Extensions::NONE).unwrap(), alloc);
+            let file = guard(lower_file(src, Edition::Edition2024, Extensions::NONE).map_err(|_| "lower impls")?, alloc);
             let view = file.view();
             assert_eq!(extract_impl_receiver_name(view, ItemIdx(0)), Some("W<F>"));
             assert_eq!(extract_impl_receiver_name(view, ItemIdx(1)), Some("W<F>"));
             assert_eq!(extract_impl_receiver_name(view, ItemIdx(2)), Some("W<fn() -> u8>"));
         }
+        Ok(())
     }
 
     #[test]
-    fn impl_loops_partition_restricted_templates_and_explicit_items() {
+    fn impl_loops_partition_restricted_templates_and_explicit_items() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -857,7 +858,7 @@ mod tests {
             impl Other { fn outside() {} }
         "#;
         with alloc = alloc {
-            let file = guard(lower_file(src, Edition::Edition2024, ext).unwrap(), alloc);
+            let file = guard(lower_file(src, Edition::Edition2024, ext).map_err(|_| "lower impls")?, alloc);
             let view = file.view();
             let blocks = guard(extract_comptime_for_blocks(view, ItemIdx(0)), alloc);
             assert_eq!(blocks.len(), 2);
@@ -873,6 +874,7 @@ mod tests {
             let explicit = guard(extract_explicit_impl_items(view, ItemIdx(0), &reversed), alloc);
             assert_eq!(explicit.as_slice(), &[ExistingAssocItem { kind: AssocItemKind::Fn, name: "between" }]);
         }
+        Ok(())
     }
 
     #[test]
@@ -898,16 +900,16 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_signatures_preserve_modifiers_and_commit_to_the_receiver() {
+    fn synthetic_signatures_preserve_modifiers_and_commit_to_the_receiver() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         with alloc = alloc {
             let mut arena = guard(ComptimeTypeArena::new(), alloc);
-            let ty = arena.prim(PrimType::U64).unwrap();
+            let ty = arena.prim(PrimType::U64).map_err(|_| "intern primitive")?;
             let source = arena.register_source_struct(
                 "S", TypeKey::of_named("S"), StructRepr::Rust,
                 &[FieldDesc::pub_field("id", ty)],
-            ).unwrap();
+            ).map_err(|_| "register struct")?;
             let templates = [
                 AssocItemTemplate {
                     kind: AssocItemKind::Fn, vis: FieldVis::PubCrate,
@@ -920,29 +922,30 @@ mod tests {
                     body_snippet: "#[attr(unsafe)] pub async fn set_{f.name}() { unsafe {} }",
                 },
             ];
-            let expanded = guard(expand_impl_for(&arena, source, "f", &templates, &[]).unwrap(), alloc);
-            let slab = guard(expand_impl_for_to_slab("A<u8>", &expanded, Edition::Edition2024, ext).unwrap(), alloc);
+            let expanded = guard(expand_impl_for(&arena, source, "f", &templates, &[]).map_err(|_| "expand templates")?, alloc);
+            let slab = guard(expand_impl_for_to_slab("A<u8>", &expanded, Edition::Edition2024, ext).map_err(|_| "lower impl slab")?, alloc);
             let view = slab.view();
             assert_eq!(view.flags[1], inst_flags::CONST | inst_flags::UNSAFE);
             assert_eq!(view.flags[2], inst_flags::PUBLIC | inst_flags::ASYNC);
             for receiver in ["B<u8>", "A<u16>"] {
-                let other = guard(expand_impl_for_to_slab(receiver, &expanded, Edition::Edition2024, ext).unwrap(), alloc);
+                let other = guard(expand_impl_for_to_slab(receiver, &expanded, Edition::Edition2024, ext).map_err(|_| "lower alternate impl slab")?, alloc);
                 for i in 0..3 {
                     assert_ne!(view.item_sig_hash[i], other.view().item_sig_hash[i]);
                     assert_ne!(view.item_body_hash[i], other.view().item_body_hash[i]);
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn synthesized_struct_slab_passes_validate_with_zero_tokens() {
+    fn synthesized_struct_slab_passes_validate_with_zero_tokens() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         with alloc = alloc {
             let mut arena = guard(ComptimeTypeArena::new(), alloc);
-            let u64_ty = arena.prim(PrimType::U64).unwrap();
-            let f32_ty = arena.prim(PrimType::F32).unwrap();
+            let u64_ty = arena.prim(PrimType::U64).map_err(|_| "intern u64")?;
+            let f32_ty = arena.prim(PrimType::F32).map_err(|_| "intern f32")?;
             let user_ty = arena
                 .register_source_struct(
                     "User",
@@ -953,19 +956,19 @@ mod tests {
                         FieldDesc::private_field("score", f32_ty),
                     ],
                 )
-                .unwrap();
+                .map_err(|_| "register User")?;
 
-            let patch_ty = synthesize_partial(&mut arena, user_ty).unwrap();
-            let entry = arena.get_synthesized_by_ty(patch_ty).unwrap();
+            let patch_ty = synthesize_partial(&mut arena, user_ty).map_err(|_| "synthesize partial")?;
+            let entry = arena.get_synthesized_by_ty(patch_ty).ok_or("missing partial")?;
             let slab = guard(
                 synthesize_struct_slab("UserPatch", entry, &arena, Edition::Edition2024, ext)
-                    .expect("synthesized struct slab"),
+                    .map_err(|_| "synthesized struct slab")?,
                 alloc,
             );
 
             // Zero re-lexing / zero token streams, yet valid first-class ZIR!
             assert!(slab.file.raw_tokens.is_empty());
-            slab.view().validate().expect("valid ZirView");
+            slab.view().validate().map_err(|_| "valid ZirView")?;
             assert_eq!(slab.file.item_count(), 3);
             assert_eq!(slab.file.item_kind[0], ItemKind::Struct.byte());
             assert_eq!(slab.file.item_name_text(0), "UserPatch");
@@ -980,20 +983,21 @@ mod tests {
             assert_eq!(slab.file.item_parent[2], 0);
 
             // SoaColumns(Particle) slab validates identically.
-            let soa_ty = synthesize_soa_columns(&mut arena, user_ty).unwrap();
-            let soa_entry = arena.get_synthesized_by_ty(soa_ty).unwrap();
+            let soa_ty = synthesize_soa_columns(&mut arena, user_ty).map_err(|_| "synthesize columns")?;
+            let soa_entry = arena.get_synthesized_by_ty(soa_ty).ok_or("missing columns")?;
             let soa_slab = guard(
                 synthesize_struct_slab("UserSoa", soa_entry, &arena, Edition::Edition2024, ext)
-                    .expect("soa slab"),
+                    .map_err(|_| "soa slab")?,
                 alloc,
             );
-            soa_slab.view().validate().expect("valid SoA ZirView");
+            soa_slab.view().validate().map_err(|_| "valid SoA ZirView")?;
             assert_eq!(soa_slab.file.item_name_text(0), "UserSoa");
         }
+        Ok(())
     }
 
     #[test]
-    fn extracts_comptime_type_aliases_and_impl_for_blocks_from_lowered_zir() {
+    fn extracts_comptime_type_aliases_and_impl_for_blocks_from_lowered_zir() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -1012,11 +1016,11 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = guard(lower_file(src, Edition::Edition2024, ext).expect("lower comptime file"), alloc);
+            let file = guard(lower_file(src, Edition::Edition2024, ext).map_err(|_| "lower comptime file")?, alloc);
             let view = file.view();
 
             // 1. Concrete `type UserPatch = Partial(User);`
-            let alias0 = extract_comptime_type_alias(view, ItemIdx(0)).expect("UserPatch alias");
+            let alias0 = extract_comptime_type_alias(view, ItemIdx(0)).ok_or("UserPatch alias")?;
             assert_eq!(alias0.alias_name, "UserPatch");
             assert_eq!(alias0.fn_name, "Partial");
             assert_eq!(alias0.arg_text, "User");
@@ -1024,9 +1028,9 @@ mod tests {
             // 2. Blanket trait assoc `type Patch = Partial(T);`
             let patch_idx = (0..view.item_kind.len())
                 .find(|&i| view.item_name_text(i) == "Patch")
-                .expect("Patch assoc type");
-            let alias1 = extract_comptime_type_alias(view, ItemIdx(u32::try_from(patch_idx).unwrap()))
-                .expect("blanket Patch alias");
+                .ok_or("Patch assoc type")?;
+            let alias1 = extract_comptime_type_alias(view, ItemIdx(u32::try_from(patch_idx).map_err(|_| "Patch index overflow")?))
+                .ok_or("blanket Patch alias")?;
             assert_eq!(alias1.fn_name, "Partial");
             assert_eq!(alias1.arg_text, "T");
 
@@ -1034,8 +1038,8 @@ mod tests {
             let impl_idx = (0..view.item_kind.len())
                 .rev()
                 .find(|&i| view.item_kind[i] == ItemKind::Impl.byte())
-                .expect("impl User");
-            let implementation = ItemIdx(u32::try_from(impl_idx).unwrap());
+                .ok_or("impl User")?;
+            let implementation = ItemIdx(u32::try_from(impl_idx).map_err(|_| "impl index overflow")?);
             let blocks = guard(extract_comptime_for_blocks(view, implementation), alloc);
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks.as_slice()[0].loop_var, "f");
@@ -1058,7 +1062,7 @@ mod tests {
 
             // 4. Expand directly into a validated ZirSlab!
             let mut arena = guard(ComptimeTypeArena::new(), alloc);
-            let u64_ty = arena.prim(PrimType::U64).unwrap();
+            let u64_ty = arena.prim(PrimType::U64).map_err(|_| "intern primitive")?;
             let user_ty = arena
                 .register_source_struct(
                     "User",
@@ -1066,7 +1070,7 @@ mod tests {
                     StructRepr::Rust,
                     &[FieldDesc::pub_field("id", u64_ty)],
                 )
-                .unwrap();
+                .map_err(|_| "register struct")?;
             let templates = [
                 AssocItemTemplate {
                     kind: tmpls.as_slice()[0].kind,
@@ -1089,15 +1093,15 @@ mod tests {
                     &templates,
                     explicit.as_slice(),
                 )
-                .expect("expand impl for"),
+                .map_err(|_| "expand impl for")?,
                 alloc,
             );
             let slab = guard(
                 expand_impl_for_to_slab("User", &expanded, Edition::Edition2024, ext)
-                    .expect("expanded ZirSlab"),
+                    .map_err(|_| "expanded ZirSlab")?,
                 alloc,
             );
-            slab.view().validate().expect("valid expanded impl slab");
+            slab.view().validate().map_err(|_| "valid expanded impl slab")?;
             assert_eq!(slab.file.item_count(), 3);
             assert_eq!(slab.file.item_name_text(1), "id");
             assert_eq!(slab.file.item_name_text(2), "set_id");
@@ -1105,10 +1109,11 @@ mod tests {
             // Plain Rust `Extensions::NONE` returns `None` for type alias extraction.
             let plain = guard(
                 lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE)
-                    .expect("plain Rust alias"),
+                    .map_err(|_| "plain Rust alias")?,
                 alloc,
             );
             assert!(extract_comptime_type_alias(plain.view(), ItemIdx(0)).is_none());
         }
+        Ok(())
     }
 }

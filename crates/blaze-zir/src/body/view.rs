@@ -1047,20 +1047,27 @@ mod tests {
     }
 
     #[test]
-    fn type_scope_tracks_nested_blocks_even_without_paths() {
+    fn type_scope_tracks_nested_blocks_even_without_paths() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let src = "fn f() { let a: [u8; A]; { let b: [_; B]; } let c: [u8; C]; }";
-        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect("body");
+        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc)
+            .map_err(|_| "lower nested blocks")?;
         let view = body.view();
+        let count = u32::try_from(view.types.len()).map_err(|_| "type count overflow")?;
         let scope_of = |written: &str| {
-            let ty = (0..view.types.len()).map(|i| TypeId(idx(i))).find(|&ty| {
-                view.text_at(view.type_range(ty).expect("type range")).expect("type text") == written
-            }).expect("written type");
-            view.type_scope(ty).expect("scope row").expect("block")
+            for ty in (0..count).map(TypeId) {
+                let range = view.type_range(ty).map_err(|_| "type range")?;
+                if view.text_at(range).map_err(|_| "type text")? == written {
+                    return view.type_scope(ty).map_err(|_| "scope row")?.ok_or("missing block");
+                }
+            }
+            Err("missing written type")
         };
-        let outer = scope_of("[u8; A]");
-        assert_eq!(view.scope(scope_of("[_; B]")).expect("inner block").parent, Some(outer));
-        assert_eq!(scope_of("[u8; C]"), outer);
+        let outer = scope_of("[u8; A]")?;
+        let inner = view.scope(scope_of("[_; B]")?).map_err(|_| "inner block")?;
+        assert_eq!(inner.parent, Some(outer));
+        assert_eq!(scope_of("[u8; C]")?, outer);
         assert!(view.type_scope(TypeId(u32::MAX)).is_err());
+        Ok(())
     }
 }

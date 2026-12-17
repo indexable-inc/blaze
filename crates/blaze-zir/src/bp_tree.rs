@@ -699,7 +699,8 @@ mod tests {
 
     fn random(seed: &mut u64, limit: u32) -> u32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        u32::try_from((*seed >> 32) % u64::from(limit)).unwrap()
+        let [_, _, _, _, a, b, c, d] = seed.to_le_bytes();
+        u32::from_le_bytes([a, b, c, d]) % limit
     }
 
     #[derive(Default)]
@@ -723,11 +724,11 @@ mod tests {
         Some(u)
     }
 
-    fn verify(nodes: u32, shape: Shape, seed: u64) -> BpTree<'static> {
+    fn verify(nodes: u32, shape: Shape, seed: u64) -> Result<BpTree<'static>, BpTreeError> {
         with alloc = blaze_own::testing::heap().alloc() { verify_tree(nodes, shape, seed) }
     }
 
-    fn verify_tree<'a>(nodes: u32, shape: Shape, mut seed: u64) -> BpTree<'a> using alloc: Alloc<'a> {
+    fn verify_tree<'a>(nodes: u32, shape: Shape, mut seed: u64) -> Result<BpTree<'a>, BpTreeError> using alloc: Alloc<'a> {
         // Generate a pointer-style tree in insertion order, then number it in DFS preorder.
         // The extra adjacency list is a virtual root for the forest.
         let mut children = guard(Vec::<Guarded<'_, Vec<u32>>>::with_capacity(wide(nodes) + 1), alloc);
@@ -753,7 +754,7 @@ mod tests {
         stack.push((nodes, None, children[wide(nodes)].iter()));
         while let Some((old_parent, parent, siblings)) = stack.last_mut() {
             if let Some(&child) = siblings.next() {
-                let id = u32::try_from(rows.len()).unwrap();
+                let id = u32::try_from(rows.len()).map_err(|_| BpTreeError::TooManyNodes)?;
                 let parent = *parent;
                 let depth = parent.map_or(0, |p: u32| rows[wide(p)].depth + 1);
                 if let Some(previous) = last_child[wide(*old_parent)].replace(id) {
@@ -765,13 +766,13 @@ mod tests {
                 assert_eq!(builder.open(), Ok(id));
                 stack.push((child, Some(id), children[wide(child)].iter()));
             } else if let Some((_, Some(id), _)) = stack.pop() {
-                rows[wide(id)].size = u32::try_from(rows.len()).unwrap() - id;
-                builder.close().unwrap();
+                rows[wide(id)].size = u32::try_from(rows.len()).map_err(|_| BpTreeError::TooManyNodes)? - id;
+                builder.close()?;
             }
         }
 
-        let tree = builder.finish().unwrap();
-        let view = BpTreeView::from_bytes(tree.as_bytes()).unwrap();
+        let tree = builder.finish()?;
+        let view = BpTreeView::from_bytes(tree.as_bytes())?;
         assert_eq!(view.len(), nodes);
         assert_eq!(view.is_empty(), nodes == 0);
         assert_eq!(view.parent(nodes), None);
@@ -780,8 +781,8 @@ mod tests {
         assert_eq!(view.subtree_size(nodes), 0);
         assert_eq!(view.depth(nodes), 0);
         assert_eq!(view.lca(0, nodes), None);
-        for (index, row) in rows.iter().enumerate() {
-            let v = u32::try_from(index).unwrap();
+        assert_eq!(rows.len(), wide(nodes));
+        for (v, row) in (0..nodes).zip(rows.iter()) {
             assert_eq!(view.parent(v), row.parent, "{shape:?} parent({v})");
             assert_eq!(view.first_child(v), row.first, "{shape:?} first_child({v})");
             assert_eq!(view.next_sibling(v), row.next, "{shape:?} next_sibling({v})");
@@ -805,37 +806,39 @@ mod tests {
                 assert_eq!(view.lca(u, v), reference_lca(&rows, u, v), "{shape:?} lca({u}, {v})");
             }
         }
-        tree
+        Ok(tree)
     }
 
     #[test]
-    fn bp_tree_property_parity() {
+    fn bp_tree_property_parity() -> Result<(), BpTreeError> {
         for shape in [Shape::Chain, Shape::Star, Shape::Bush, Shape::Random, Shape::Forest] {
             for nodes in [0, 1, 2, 3, 31, 32, 33, 63, 64, 65, 511, 512, 513, 1024, 1025, 50_000] {
-                verify(nodes, shape, 0x6a09_e667_f3bc_c909);
+                verify(nodes, shape, 0x6a09_e667_f3bc_c909)?;
             }
         }
         for seed in 0..16 {
-            verify(1537, Shape::Random, seed);
-            verify(1537, Shape::Forest, seed);
+            verify(1537, Shape::Random, seed)?;
+            verify(1537, Shape::Forest, seed)?;
         }
+        Ok(())
     }
 
     #[test]
-    fn bp_tree_metrics_and_range_pruning() {
+    fn bp_tree_metrics_and_range_pruning() -> Result<(), BpTreeError> {
         const NODES: u32 = 50_000;
         let mut builder = with alloc = blaze_own::testing::heap().alloc() { BpTreeBuilder::new() };
         for _ in 0..NODES {
-            builder.open().unwrap();
+            builder.open()?;
         }
         for _ in 0..NODES {
-            builder.close().unwrap();
+            builder.close()?;
         }
-        let tree = builder.finish().unwrap();
-        let view = BpTreeView::from_bytes(tree.as_bytes()).unwrap();
+        let tree = builder.finish()?;
+        let view = BpTreeView::from_bytes(tree.as_bytes())?;
         assert_eq!(view.len(), NODES);
         let bytes = tree.as_bytes().len();
-        let bits_per_node = f64::from(u32::try_from(bytes * 8).unwrap()) / f64::from(view.len());
+        let bits = u32::try_from(bytes * 8).map_err(|_| BpTreeError::TooManyNodes)?;
+        let bits_per_node = f64::from(bits) / f64::from(view.len());
         assert!((2.1..=2.3).contains(&bits_per_node));
         assert!((bytes * 8) * 100 < wide(view.len()) * 235);
         let mut visits = 0;
@@ -846,11 +849,12 @@ mod tests {
         // BLOCK bits, so the bound rules out a scan across all blocks.
         assert!(visits <= 4 * height + 1 && visits < blocks / 2, "{visits} RMM segments");
         assert_eq!(view.subtree_size(0), NODES);
+        Ok(())
     }
 
     #[test]
-    fn bp_tree_rejects_malformed_bytes() {
-        let tree = verify(1025, Shape::Forest, 2);
+    fn bp_tree_rejects_malformed_bytes() -> Result<(), BpTreeError> {
+        let tree = verify(1025, Shape::Forest, 2)?;
         let bytes = tree.as_bytes();
         let alloc = blaze_own::testing::heap().alloc();
         let copied = with alloc = alloc { tree.copy_in().into_bytes() };
@@ -860,7 +864,7 @@ mod tests {
             unaligned.push(0);
             unaligned.extend_from_slice(bytes);
         }
-        assert_eq!(BpTreeView::from_bytes(&unaligned[1..]).unwrap().len(), 1025);
+        assert_eq!(BpTreeView::from_bytes(&unaligned[1..])?.len(), 1025);
         for end in 0..bytes.len() {
             assert!(BpTreeView::from_bytes(&bytes[..end]).is_err());
         }
@@ -881,7 +885,7 @@ mod tests {
         }
 
         // Give the invalid parentheses their own correct summary so balance is checked too.
-        let layout = Layout::new(1).unwrap();
+        let layout = Layout::new(1)?;
         let mut unbalanced = with alloc = alloc { guard(Vec::from_elem(0, layout.len), alloc) };
         unbalanced[..4].copy_from_slice(&MAGIC);
         unbalanced[4..HEADER].copy_from_slice(&1u32.to_le_bytes());
@@ -892,7 +896,8 @@ mod tests {
         }
         let mut builder = with alloc = alloc { BpTreeBuilder::new() };
         assert_eq!(builder.close(), Err(BpTreeError::Unbalanced));
-        builder.open().unwrap();
+        builder.open()?;
         assert!(matches!(builder.finish(), Err(BpTreeError::Unbalanced)));
+        Ok(())
     }
 }

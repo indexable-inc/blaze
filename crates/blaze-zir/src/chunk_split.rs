@@ -284,14 +284,12 @@ mod tests {
     }
 
     #[test]
-    fn small_file_below_threshold_takes_o1_fast_path_with_zero_scan() {
+    fn small_file_below_threshold_takes_o1_fast_path_with_zero_scan() -> Result<(), std::string::String> {
         let alloc = heap().alloc();
 
         // Empty file -> 1 empty chunk, fast path, 0 bytes scanned.
         let empty = with alloc = alloc { split_source_chunks("") };
-        let Ok(empty_plan) = empty else {
-            panic!("empty file split should succeed");
-        };
+        let empty_plan = empty.map_err(|_| "empty file split failed")?;
         assert!(empty_plan.is_fast_path());
         assert_eq!(empty_plan.bytes_scanned, 0);
         assert_eq!(empty_plan.chunks(), &[Range::new(0, 0)]);
@@ -306,22 +304,23 @@ mod tests {
         };
         assert!(small.len() < MEGA_FILE_THRESHOLD_BYTES);
 
-        let small_len_u32 = u32::try_from(small.len()).expect("small len fits u32");
+        let small_len_u32 = u32::try_from(small.len()).map_err(|_| "fixture exceeds u32")?;
         let plan = with alloc = alloc { split_bytes_chunks(small.as_bytes()) };
-        let Ok(plan) = plan else {
-            panic!("small file split should succeed");
-        };
+        let plan = plan.map_err(|_| "small file split failed")?;
         assert!(plan.is_fast_path());
         assert_eq!(plan.bytes_scanned, 0);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan.chunks(), &[Range::new(0, small_len_u32)]);
+        Ok(())
     }
 
     /// Generates a valid `>= 192 KiB` mega-file packed with lexical traps (nested block comments,
     /// line comments with braces, raw strings containing fake items, escaped strings, char
     /// literals `'{'`/`'}'`, stacked outer `#[cfg(...)]` attributes, outer `///` and `/** */` doc
     /// comments, structs, enums, traits, impls, consts, and fns).
-    fn build_synthetic_mega_file<'a>(min_bytes: usize) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    fn build_synthetic_mega_file<'a>(
+        min_bytes: usize,
+    ) -> Result<Guarded<'a, String>, core::fmt::Error> using alloc: Alloc<'a> {
         let mut src = guard(String::with_capacity(min_bytes + 4096), alloc);
         src.push_str("//! Module inner doc comment stays in chunk 0.\n");
         src.push_str("#![doc = \"synthetic 192 KiB mega-file\"]\n\n");
@@ -363,22 +362,22 @@ mod tests {
                  \n\
                  #[cfg(not(feature = \"off\"))]\n\
                  pub const CONST_{idx}: u32 = {{ 10 + 20 }};\n"
-            ).expect("writing a guarded test fixture");
+            )?;
             idx += 1;
         }
-        src
+        Ok(src)
     }
 
     #[test]
-    fn mega_file_192kib_splits_and_matches_whole_file_outline_exact() {
+    fn mega_file_192kib_splits_and_matches_whole_file_outline_exact() -> Result<(), std::string::String> {
         let alloc = heap().alloc();
-        let mega = with alloc = alloc { build_synthetic_mega_file(192 * 1024) };
+        let mega = with alloc = alloc {
+            build_synthetic_mega_file(192 * 1024).map_err(|err| std::format!("fixture: {err}"))?
+        };
         assert!(mega.len() >= 192 * 1024);
 
         let plan = with alloc = alloc { split_source_chunks(&mega) };
-        let Ok(plan) = plan else {
-            panic!("192 KiB mega-file split should succeed");
-        };
+        let plan = plan.map_err(|_| "192 KiB mega-file split failed")?;
         assert!(!plan.is_fast_path());
         assert_eq!(plan.bytes_scanned, mega.len());
         assert!(
@@ -389,7 +388,7 @@ mod tests {
 
         // Verify exact contiguous partition covering 0..mega.len() on char boundaries.
         let mut cursor: u32 = 0;
-        let mega_len_u32 = u32::try_from(mega.len()).expect("mega len fits u32");
+        let mega_len_u32 = u32::try_from(mega.len()).map_err(|_| "fixture exceeds u32")?;
         for &range in plan.chunks() {
             assert_eq!(range.start, cursor, "chunks must be contiguous");
             assert!(range.end > range.start, "chunks must be non-empty");
@@ -439,20 +438,21 @@ mod tests {
         let file_id = ContentId::of(crate::FILE_ITEMS_DOMAIN, mega.as_bytes());
         let whole_record = whole
             .to_file_items(&mega, file_id, alloc)
-            .expect("whole FileItems record");
+            .map_err(|err| std::format!("whole FileItems record: {err:?}"))?;
         let merged_record = merged
             .to_file_items(&mega, file_id, alloc)
-            .expect("merged FileItems record");
+            .map_err(|err| std::format!("merged FileItems record: {err:?}"))?;
         assert_eq!(
             whole_record.as_slice(),
             merged_record.as_slice(),
             "chunked+assembled FileItems bytes must be byte-for-byte identical to whole-file"
         );
 
+        Ok(())
     }
 
     #[test]
-    fn mega_file_single_giant_item_never_splits_mid_item() {
+    fn mega_file_single_giant_item_never_splits_mid_item() -> Result<(), std::string::String> {
         let alloc = heap().alloc();
         let src = with alloc = alloc {
             let mut src = guard(String::with_capacity(96 * 1024), alloc);
@@ -464,13 +464,12 @@ mod tests {
             src
         };
         let plan = with alloc = alloc { split_source_chunks(&src) };
-        let Ok(plan) = plan else {
-            panic!("single giant item split should succeed");
-        };
+        let plan = plan.map_err(|_| "single giant item split failed")?;
         assert!(!plan.is_fast_path());
         assert_eq!(plan.len(), 1, "single top-level item must never be split mid-item");
-        let len_u32 = u32::try_from(src.len()).expect("len fits u32");
+        let len_u32 = u32::try_from(src.len()).map_err(|_| "fixture exceeds u32")?;
         assert_eq!(plan.chunks(), &[Range::new(0, len_u32)]);
+        Ok(())
     }
 
     #[test]

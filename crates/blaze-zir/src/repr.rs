@@ -456,11 +456,11 @@ mod tests {
     use ReprArgError::*;
 
     #[test]
-    fn rendered_and_token_lists_agree_across_attributes() {
-        let mut args = CheckedReprArgs::parse_str("(C , align ( 16 ))").unwrap();
-        args.merge_str("(wire ( v42 ), align ( 4 ), soa,)").unwrap();
+    fn rendered_and_token_lists_agree_across_attributes() -> Result<(), ReprArgError> {
+        let mut args = CheckedReprArgs::parse_str("(C , align ( 16 ))")?;
+        args.merge_str("(wire ( v42 ), align ( 4 ), soa,)")?;
         let mut tokens = CheckedReprArgs::parse_tokens(&["(", "C", ",", "align", "(", "16", ")", ")"]);
-        tokens.merge_tokens(["wire", "(", "v42", ")", ",", "align", "(", "4", ")", ",", "soa"].into_iter()).unwrap();
+        tokens.merge_tokens(["wire", "(", "v42", ")", ",", "align", "(", "4", ")", ",", "soa"].into_iter())?;
         assert_eq!(args, tokens);
         assert!(args.is_c() && args.is_soa() && args.is_wire());
         assert_eq!(args.wire_version(), Some(42));
@@ -470,17 +470,18 @@ mod tests {
             flags: repr_flags::C | repr_flags::SOA | repr_flags::WIRE,
             align: 16, packed: 0,
         });
-        let packed = CheckedReprArgs::parse_str("Rust, packed").unwrap();
+        let packed = CheckedReprArgs::parse_str("Rust, packed")?;
         assert!(packed.is_rust());
-        assert!(CheckedReprArgs::parse_str("(Rust)").unwrap().is_rust());
+        assert!(CheckedReprArgs::parse_str("(Rust)")?.is_rust());
         assert_eq!(CheckedReprArgs::parse_str("(rust)"), Err(UnsupportedRepr));
         assert_eq!(packed.packed_shift(), Some(0));
         assert_eq!(packed.align_shift(), None);
+        Ok(())
     }
 
     #[test]
-    fn raw_identifiers_agree_with_lowered_names() {
-        let rendered = CheckedReprArgs::parse_str("(r#C, r#align(16), r#wire(r#v1))").unwrap();
+    fn raw_identifiers_agree_with_lowered_names() -> Result<(), ReprArgError> {
+        let rendered = CheckedReprArgs::parse_str("(r#C, r#align(16), r#wire(r#v1))")?;
         let tokens = CheckedReprArgs::parse_tokens(&[
             "(", "r#C", ",", "r#align", "(", "16", ")", ",", "r#wire", "(", "r#v1", ")", ")",
         ]);
@@ -490,16 +491,17 @@ mod tests {
         assert_eq!(rendered.wire_version(), Some(1));
         assert_eq!(CheckedReprArgs::parse_str("r#\"C\"#"), Err(UnsupportedRepr));
         assert_eq!(CheckedReprArgs::parse_tokens(&["r#\"C\"#"]).first_error(), Some(UnsupportedRepr));
+        Ok(())
     }
 
     #[test]
-    fn wire_requires_a_nonzero_decimal_version_or_no_payload() {
-        let bare = CheckedReprArgs::parse_str("(soa, wire)").unwrap();
+    fn wire_requires_a_nonzero_decimal_version_or_no_payload() -> Result<(), ReprArgError> {
+        let bare = CheckedReprArgs::parse_str("(soa, wire)")?;
         assert_eq!(bare.wire(), Some(WireRepr::Unversioned));
         assert_eq!(bare.wire_version(), Some(1));
         assert_eq!(bare.to_metadata().flags, repr_flags::SOA | repr_flags::WIRE);
         for (text, version) in [("(wire(v1))", 1), ("wire ( v42 )", 42), ("wire(v65535)", 65535)] {
-            let args = CheckedReprArgs::parse_str(text).unwrap();
+            let args = CheckedReprArgs::parse_str(text)?;
             assert_eq!(args.wire(), Some(WireRepr::Versioned(version)));
             assert_eq!(args.wire_version(), Some(version));
             assert_eq!(args.to_metadata().flags, repr_flags::WIRE);
@@ -510,7 +512,7 @@ mod tests {
             assert_eq!(CheckedReprArgs::parse_str_lossy(bad).to_metadata().flags, repr_flags::OTHER);
         }
         for text in ["(wire)", "(wire(v1))", "(wire, wire(v1))", "(wire(v1), wire)"] {
-            let mut args = CheckedReprArgs::parse_str(text).unwrap();
+            let mut args = CheckedReprArgs::parse_str(text)?;
             assert_eq!(args.wire_version(), Some(1));
             let original = args;
             assert_eq!(args.merge_str("(wire(v2))"), Err(ConflictingWireVersion { prev: 1, next: 2 }));
@@ -519,10 +521,11 @@ mod tests {
         for text in ["(wire, wire(v2))", "(wire(v1), wire(v2))"] {
             assert_eq!(CheckedReprArgs::parse_str(text), Err(ConflictingWireVersion { prev: 1, next: 2 }));
         }
+        Ok(())
     }
 
     #[test]
-    fn strongest_bound_in_either_order() {
+    fn strongest_bound_in_either_order() -> Result<(), ReprArgError> {
         for (text, n) in [
             ("(align(536_870_912),)", MAX_REPR_ALIGN),
             ("(align(8), align(16))", 16),
@@ -532,9 +535,9 @@ mod tests {
             ("(align(0b_1000))", 8),
             ("(align(0o_20))", 16),
         ] {
-            let args = CheckedReprArgs::parse_str(text).unwrap();
+            let args = CheckedReprArgs::parse_str(text)?;
             assert_eq!(args.align(), Some(n));
-            assert_eq!(args.align_shift(), Some(u8::try_from(n.trailing_zeros()).unwrap()));
+            assert_eq!(args.align_shift().map(u32::from), Some(n.trailing_zeros()));
         }
         for (text, n) in [
             ("(packed ( 4 ))", 4),
@@ -544,10 +547,11 @@ mod tests {
             ("(packed(2), packed)", 1),
             ("(packed, packed(2))", 1),
         ] {
-            let args = CheckedReprArgs::parse_str(text).unwrap();
+            let args = CheckedReprArgs::parse_str(text)?;
             assert_eq!(args.packed(), Some(n));
-            assert_eq!(args.packed_shift(), Some(u8::try_from(n.trailing_zeros()).unwrap()));
+            assert_eq!(args.packed_shift().map(u32::from), Some(n.trailing_zeros()));
         }
+        Ok(())
     }
 
     #[test]
@@ -567,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_merges_are_atomic() {
+    fn strict_merges_are_atomic() -> Result<(), ReprArgError> {
         for (first, bad, error) in [
             ("(align(8))", "(C, packed)", AlignAndPackedConflict),
             ("(packed(2))", "(C, align(8))", AlignAndPackedConflict),
@@ -575,7 +579,7 @@ mod tests {
             ("(packed(2))", "(C, packed(1073741824))", AlignmentOutOfRange),
             ("(i32)", "(C, u32)", ConflictingInt { prev: ReprInt::I32, next: ReprInt::U32 }),
         ] {
-            let mut args = CheckedReprArgs::parse_str(first).unwrap();
+            let mut args = CheckedReprArgs::parse_str(first)?;
             let original = args;
             assert_eq!(args.merge_str(bad), Err(error));
             assert_eq!(args, original);
@@ -585,6 +589,7 @@ mod tests {
         for text in ["(align(8), packed(2))", "(packed, align(8))"] {
             assert_eq!(CheckedReprArgs::parse_str(text), Err(AlignAndPackedConflict));
         }
+        Ok(())
     }
 
     #[test]

@@ -46,6 +46,42 @@ fn newline_fence_is_upstreams_find() {
 }
 
 #[test]
+fn raw_terminator_hint_counts_utf8_bytes() {
+    assert_eq!(
+        validate_raw_str("br##\"é\"#", 2),
+        Err(RawStrError::NoTerminator {
+            expected: 2,
+            found: 1,
+            possible_terminator_offset: Some(8),
+        }),
+    );
+    assert_eq!(
+        validate_raw_str("ér\"\"", 2),
+        Err(RawStrError::InvalidStarter { bad_char: 'é' }),
+    );
+}
+
+#[test]
+fn nested_comments_scan_past_nul() {
+    let mut source = "/*".repeat(4096);
+    source.push_str("é\0");
+    source.push_str(&"*/".repeat(4095));
+    let mut cursor = Cursor::new(&source, FrontmatterAllowed::No);
+    let token = cursor.advance_token();
+    assert_eq!(token.kind, TokenKind::BlockComment { doc_style: None, terminated: false });
+    assert_eq!(usize::try_from(token.len), Ok(source.len()));
+    assert_eq!(cursor.advance_token().kind, TokenKind::Eof);
+
+    source.push_str("*/x");
+    let mut cursor = Cursor::new(&source, FrontmatterAllowed::No);
+    assert_eq!(
+        cursor.advance_token().kind,
+        TokenKind::BlockComment { doc_style: None, terminated: true },
+    );
+    assert_eq!(cursor.as_str(), "x");
+}
+
+#[test]
 fn test_naked_raw_str() {
     check_raw_str(r#""abc""#, Ok(0));
 }

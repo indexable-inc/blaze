@@ -1032,12 +1032,13 @@ mod tests {
     }
 
     #[test]
-    fn template_escapes_preserve_source_ranges_and_named_indices() {
+    fn template_escapes_preserve_source_ranges_and_named_indices() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let src = r#"fn f() {
             builtin # asm("/* \x7b0\x7d \u{7b}a·b:\x78} {c} {a·b} */", const 1, c = const 2, a·b = const 3);
         }"#;
-        let body = lower_body(src, Edition::E2024, &mut Target, &mut NoModule, alloc).expect("body");
+        let body = lower_body(src, Edition::E2024, &mut Target, &mut NoModule, alloc)
+            .map_err(|_| "failed to lower asm body")?;
         let v = body.view();
         assert!(v.diags.is_empty() && v.unhandled.is_empty());
         let mut expected = [
@@ -1046,63 +1047,78 @@ mod tests {
             (1, None, "{c}"),
             (2, None, "{a·b}"),
         ].into_iter();
-        for i in 0..v.exprs.len() {
-            if let Expr::Asm { row } = v.expr(ExprId(idx(i))).expect("expr") {
-                let form = v.asm_form(v.row(row).expect("row")).expect("asm");
-                for &piece in v.rows(form.pieces).expect("pieces") {
-                    if let AsmPiece::Operand { index, modifier, at } = v.asm_piece(piece).expect("piece") {
-                        let spelling = v.text_at(at).expect("placeholder");
+        let count = u32::try_from(v.exprs.len()).map_err(|_| "too many expressions")?;
+        for id in (0..count).map(ExprId) {
+            if let Expr::Asm { row } = v.expr(id).map_err(|_| "invalid expression")? {
+                let node = v.row(row).map_err(|_| "invalid asm row")?;
+                let form = v.asm_form(node).map_err(|_| "invalid asm form")?;
+                for &piece in v.rows(form.pieces).map_err(|_| "invalid asm pieces")? {
+                    let piece = v.asm_piece(piece).map_err(|_| "invalid asm piece")?;
+                    if let AsmPiece::Operand { index, modifier, at } = piece {
+                        let spelling = v.text_at(at).map_err(|_| "invalid placeholder range")?;
                         assert_eq!(expected.next(), Some((index, modifier, spelling)));
                     }
                 }
             }
         }
         assert_eq!(expected.next(), None);
+        Ok(())
     }
 
     #[test]
-    fn continuations_after_placeholders_and_between_doubled_braces_stay_out_of_spans() {
+    fn continuations_after_placeholders_and_between_doubled_braces_stay_out_of_spans() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let named = crate::scratch::guard(Map::<u64, u32>::new(), alloc);
             let mut pieces = crate::scratch::vector(alloc);
             let s = "{0}\\\n  \\x7b\\\n  {\\u{7d}\\\n  }";
-            template_pieces(s, 0, true, false, &named, 1, &mut 0, &mut [false], &mut pieces).expect("pieces");
+            template_pieces(s, 0, true, false, &named, 1, &mut 0, &mut [false], &mut pieces)
+                .map_err(|_| "failed to parse template with continuations")?;
             assert_eq!(pieces.len(), 3);
             assert_eq!(pieces[0].1.of(s), "{0}");
             assert_eq!(pieces[1].1.of(s), r"\x7b");
             assert_eq!(pieces[2].1.of(s), r"\u{7d}");
         }
+        Ok(())
     }
 
     #[test]
-    fn doubled_escaped_braces_and_raw_options_keep_cooked_text() {
+    fn doubled_escaped_braces_and_raw_options_keep_cooked_text() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let named = crate::scratch::guard(Map::<u64, u32>::new(), alloc);
             let mut pieces = crate::scratch::vector(alloc);
             let s = r"\x7b{\u{7d}}";
-            template_pieces(s, 0, true, false, &named, 0, &mut 0, &mut [], &mut pieces).expect("doubled");
+            template_pieces(s, 0, true, false, &named, 0, &mut 0, &mut [], &mut pieces)
+                .map_err(|_| "failed to parse doubled braces")?;
             assert_eq!(pieces.len(), 2);
             assert_eq!(pieces[0].1.of(s), r"\x7b");
             assert_eq!(pieces[1].1.of(s), r"\u{7d}");
             pieces.clear();
-            template_pieces(s, 0, true, true, &named, 0, &mut 0, &mut [], &mut pieces).expect("raw");
+            template_pieces(s, 0, true, true, &named, 0, &mut 0, &mut [], &mut pieces)
+                .map_err(|_| "failed to parse raw template")?;
             assert_eq!(pieces.len(), 1);
             assert_eq!(pieces[0].1.of(s), s);
         }
+        Ok(())
     }
 
     #[test]
-    fn duplicate_options_and_operand_names_are_refused() {
+    fn duplicate_options_and_operand_names_are_refused() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         for (src, rule) in [
             (r#"fn f() { builtin # asm("", options(nomem, nomem)); }"#, AsmRule::Malformed),
             (r#"fn f() { builtin # asm("", options(nomem), options(nostack, nomem)); }"#, AsmRule::Malformed),
             (r#"fn f() { builtin # asm("{a}", a = const 1, a = const 2); }"#, AsmRule::DuplicateName),
         ] {
-            let body = lower_body(src, Edition::E2024, &mut Target, &mut NoModule, alloc).expect("body");
-            assert!(body.view().diags().any(|d| d.expect("diag").kind == DiagKind::Asm(rule)), "{src}");
+            let body = lower_body(src, Edition::E2024, &mut Target, &mut NoModule, alloc)
+                .map_err(|_| "failed to lower invalid asm body")?;
+            let mut found = false;
+            for diag in body.view().diags() {
+                found |= diag.map_err(|_| "invalid asm diagnostic")?.kind == DiagKind::Asm(rule);
+            }
+            assert!(found, "{src}");
         }
+        Ok(())
     }
 }

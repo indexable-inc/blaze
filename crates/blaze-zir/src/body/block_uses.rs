@@ -248,7 +248,7 @@ mod tests {
     use crate::body::{Edition, NoModule, Pat, PatId, TestCfg, lower_body};
 
     #[test]
-    fn pattern_lookup_skips_type_items_and_lexes_constructor_trivia() {
+    fn pattern_lookup_skips_type_items_and_lexes_constructor_trivia() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         for text in [
             "fn f() { type C = u8; const C: u8 = 1; let C = 1; }",
@@ -257,20 +257,22 @@ mod tests {
             "fn f() { struct S /* comment */; let S = (); }",
             "fn f() { struct/**/r#S /* nested /* ; */ */ // line\n; let S = (); }",
         ] {
-            let body = lower_body(text, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap();
+            let body = lower_body(text, Edition::E2024, &mut TestCfg, &mut NoModule, alloc)
+                .map_err(|_| text)?;
             let view = body.view();
-            assert!(matches!(view.pat(PatId(0)).unwrap(), Pat::Path(_)), "{text}");
+            assert!(matches!(view.pat(PatId(0)), Ok(Pat::Path(_))), "{text}");
             assert!(view.value_reads.is_empty(), "{text}");
         }
+        Ok(())
     }
 
     #[test]
-    fn inner_imports_survive_type_names_and_share_one_list_on_replay() {
+    fn inner_imports_survive_type_names_and_share_one_list_on_replay() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let body = lower_body(
             "fn f() { const C: u8 = 1; const D: u8 = 2; { type C = u8; use m::*; let C = 1; let D = 2; } }",
             Edition::E2024, &mut TestCfg, &mut NoModule, alloc,
-        ).unwrap();
+        ).map_err(|_| "lower inner imports")?;
         let view = body.view();
         assert_eq!(view.value_reads.len(), 2);
         let mut blocks = Lookup::new(alloc);
@@ -278,11 +280,14 @@ mod tests {
             assert_eq!(row.flags, BY_USES | OWN_ITEM | UNBOUND);
             let (local, asked) = with alloc = alloc {
                 blocks.resolve(&view, ScopeId(row.b), NameIdx(row.a), &mut NoModule)
-            }.unwrap();
+            }.map_err(|_| "resolve block import")?;
             assert_eq!(local, Some(ValueName::Const));
             assert_eq!(asked, Asked::Unbound);
         }
         assert_eq!(blocks.lists.len(), 1);
-        assert!(with alloc = alloc { reads_hold(&view, &mut NoModule) }.unwrap());
+        let held = with alloc = alloc { reads_hold(&view, &mut NoModule) }
+            .map_err(|_| "replay block reads")?;
+        assert!(held);
+        Ok(())
     }
 }

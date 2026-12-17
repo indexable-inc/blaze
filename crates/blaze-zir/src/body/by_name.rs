@@ -1312,7 +1312,7 @@ mod eager_tests {
     }
 
     #[test]
-    fn absolute_eager_parent_preserves_the_childs_expansion_block() {
+    fn absolute_eager_parent_preserves_the_childs_expansion_block() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut expand = ByName::with_names(&Names, NoHost, alloc);
         let src = "fn f() {
@@ -1320,8 +1320,10 @@ mod eager_tests {
             outer!()
         }";
         let body = lower_body_expanding(src, Edition::E2024, &mut TestCfg, &mut NoModule, &mut expand, alloc)
-            .expect("body");
+            .map_err(|_| "lower eager parent")?;
         assert!(expand.findings().is_empty(), "{:?}", expand.findings());
-        assert_eq!(body.view().expansion_text(1).expect("concat expansion").trim(), "\"inside\"");
+        let text = body.view().expansion_text(1).map_err(|_| "concat expansion")?;
+        assert_eq!(text.trim(), "\"inside\"");
+        Ok(())
     }
 }

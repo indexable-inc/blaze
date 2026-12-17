@@ -18,6 +18,7 @@ use blaze_zir::{
 
 #[derive(Debug)]
 enum Failure {
+    Fixture(fmt::Error),
     Record,
     Outline,
     Topology(u32),
@@ -35,6 +36,7 @@ enum Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Fixture(error) => write!(out, "formatting ZIR fixture: {error}"),
             Self::Topology(item) => write!(out, "topology at item {item}"),
             Self::Record | Self::Outline | Self::Signature | Self::Body | Self::Item
             | Self::SurfaceSignature | Self::Names | Self::Expansion | Self::Hygiene
@@ -58,36 +60,36 @@ const PIECES: usize = 7;
 const MACRO_RULES_PIECE: usize = 5;
 type Source = FixedString<4096>;
 
-fn generate(tape: &Tape) -> ([FixedString<512>; PIECES], u64) {
+fn generate(tape: &Tape) -> Result<([FixedString<512>; PIECES], u64), fmt::Error> {
     let mut pieces = core::array::from_fn(|_| FixedString::new());
     let nesting = tape.below(4, "nested modules");
     let constant = tape.below(256, "constant");
     for level in 0..=nesting {
-        write!(&mut pieces[0], "pub mod m{level} {{ ").unwrap();
+        write!(&mut pieces[0], "pub mod m{level} {{ ")?;
     }
     write!(
         &mut pieces[0],
         "#[repr(C)] #[blaze::linear] pub struct Row(u32); fn leaf() -> u32 {{ {constant} }}"
-    ).unwrap();
+    )?;
     for _ in 0..=nesting {
-        pieces[0].write_str(" }").unwrap();
+        pieces[0].write_str(" }")?;
     }
-    pieces[1].write_str("trait Run { fn run(&self) -> u32; }").unwrap();
-    pieces[2].write_str("impl Run for ").unwrap();
+    pieces[1].write_str("trait Run { fn run(&self) -> u32; }")?;
+    pieces[2].write_str("impl Run for ")?;
     for level in 0..=nesting {
-        write!(&mut pieces[2], "m{level}::").unwrap();
+        write!(&mut pieces[2], "m{level}::")?;
     }
-    write!(&mut pieces[2], "Row {{ fn run(&self) -> u32 {{ {constant} }} }}").unwrap();
-    write!(&mut pieces[3], "#[blaze::pure] fn value() -> u32 {{ let v = {constant}; v + 1 }}").unwrap();
-    pieces[4].write_str("#[repr(u8)] enum Choice { First, Second(u32), Third { value: u32 } }").unwrap();
+    write!(&mut pieces[2], "Row {{ fn run(&self) -> u32 {{ {constant} }} }}")?;
+    write!(&mut pieces[3], "#[blaze::pure] fn value() -> u32 {{ let v = {constant}; v + 1 }}")?;
+    pieces[4].write_str("#[repr(u8)] enum Choice { First, Second(u32), Third { value: u32 } }")?;
     pieces[MACRO_RULES_PIECE].write_str(
         "macro_rules! make { ($name:ident, $value:expr) => { \
             const $name: u32 = probe!($crate::VALUE, $value, 'static); \
             const LOCATION: u32 = line!(); \
         }; }",
-    ).unwrap();
-    write!(&mut pieces[6], "make!(Generated, {constant} + 1);").unwrap();
-    (pieces, nesting)
+    )?;
+    write!(&mut pieces[6], "make!(Generated, {constant} + 1);")?;
+    Ok((pieces, nesting))
 }
 
 /// Change gaps in declarations. Literal spellings, attribute text, and joint punctuation stay
@@ -95,13 +97,13 @@ fn generate(tape: &Tape) -> ([FixedString<512>; PIECES], u64) {
 fn render(
     pieces: &[FixedString<512>; PIECES],
     mutation: Option<&Tape>,
-) -> (Source, [Range<u32>; PIECES]) {
+) -> Result<(Source, [Range<u32>; PIECES]), fmt::Error> {
     let mut source = Source::new();
     let mut ranges = core::array::from_fn(|_| 0..0);
     let rotate = mutation.map_or(0, |tape| 1 + tape.below((PIECES - 1) as u64, "sibling rotation") as usize);
     let reverse = mutation.is_some_and(|tape| tape.bool("reverse siblings"));
     if mutation.is_some() {
-        source.write_str("// Move every item off its original line.\n\n").unwrap();
+        source.write_str("// Move every item off its original line.\n\n")?;
     }
     for row in 0..PIECES {
         let piece = ((if reverse { PIECES - 1 - row } else { row }) + rotate) % PIECES;
@@ -110,14 +112,14 @@ fn render(
             match mutation {
                 Some(tape) if ch == ' ' && piece < MACRO_RULES_PIECE => source.write_str(
                     tape.one_of(&[" ", "\n\t", " /* trivia */ ", " // trivia\n"], "token gap"),
-                ).unwrap(),
-                Some(_) | None => source.write_char(ch).unwrap(),
+                )?,
+                Some(_) | None => source.write_char(ch)?,
             }
         }
         ranges[piece] = start..source.len() as u32;
-        source.write_char('\n').unwrap();
+        source.write_char('\n')?;
     }
-    (source, ranges)
+    Ok((source, ranges))
 }
 
 fn source_file(text: &str, alloc: Alloc<'static>) -> Result<ZirFile, Failure> {
@@ -183,7 +185,7 @@ fn generated_shape(outline: Outline<'_>, nesting: u64) -> Result<(), Failure> {
     let mut parent = None;
     for level in 0..=nesting {
         let mut name = FixedString::<8>::new();
-        write!(&mut name, "m{level}").unwrap();
+        write!(&mut name, "m{level}").map_err(Failure::Fixture)?;
         let module = outline.children(parent)
             .find(|row| row.kind() == ItemKind::Mod && row.name() == Some(name.as_str()))
             .ok_or(Failure::Outline)?;
@@ -428,9 +430,9 @@ fn expansion_view<'a>(
 
 fn case(tape: &Tape, plant: impl Planted<ZirPlant>) -> Result<(), Failure> {
     let alloc = blaze_own::testing::heap().alloc();
-    let (pieces, nesting) = generate(tape);
-    let (source, ranges) = render(&pieces, None);
-    let (edited, edited_ranges) = render(&pieces, Some(tape));
+    let (pieces, nesting) = generate(tape).map_err(Failure::Fixture)?;
+    let (source, ranges) = render(&pieces, None).map_err(Failure::Fixture)?;
+    let (edited, edited_ranges) = render(&pieces, Some(tape)).map_err(Failure::Fixture)?;
     let file = guarded(source_file(&source, alloc)?, alloc);
     let mut moved = guarded(source_file(&edited, alloc)?, alloc);
     if plant.has(ZirPlant::SpanInSignature) {
@@ -472,7 +474,7 @@ fn generated_files_and_expansions() {
 }
 
 #[test]
-fn persisted_outline_corpus() {
+fn persisted_outline_corpus() -> Result<(), String> {
     assert_eq!(MAGIC, *b"BZZIR01\0");
     assert_eq!(ITEM_DOMAIN, "blaze v2 file item merkle 3");
     assert_eq!(SIGNATURE_DOMAIN, "blaze v2 file item signature 2");
@@ -484,13 +486,14 @@ fn persisted_outline_corpus() {
         "trait T<'a> { type A; fn f(&'a self); } impl<'a> T<'a> for () { type A = (); fn f(&'a self) {} }",
         include_str!("../src/syntax.rs"),
     ] {
-        let Ok(file) = source_file(source, alloc) else { panic!("expected valid corpus source") };
+        let file = source_file(source, alloc).map_err(|e| format!("corpus source: {e}"))?;
         let file = guarded(file, alloc);
         let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
-        let view = reopen(&file, &bytes).expect("corpus record");
-        topology(view).expect("corpus topology");
+        let view = reopen(&file, &bytes).map_err(|e| format!("corpus record: {e}"))?;
+        topology(view).map_err(|e| format!("corpus topology: {e}"))?;
         let outline = view.outline();
         assert_eq!(outline.source(), source);
         assert!(outline.errors().next().is_none(), "valid corpus source");
     }
+    Ok(())
 }

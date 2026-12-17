@@ -1,11 +1,20 @@
 {
   "crate": "blaze-exttsp",
   "status": "clean",
-  "lane": "H458",
+  "lane": "H495",
   "edition_2026_11_ready": true,
   "wave": 3,
   "last_pr": 4060,
   "fixed": [
+    {
+      "lane": "H495",
+      "severity": "P2",
+      "summary": "Static call frequencies clipped distinct incident weights to u64::MAX, tying hot hubs with their leaves.",
+      "mechanism": "Keep per-pair duplicate saturation, sum distinct counts in u128, and compare densities exactly using checked cross products and quotient/remainder comparison when both products overflow.",
+      "files": [
+        "crates/blaze-exttsp/src/lib.rs"
+      ]
+    },
     {
       "pr": 3960,
       "lane": "H99",
@@ -35,6 +44,7 @@
     "notes": "H99 extracted ExtTSP scoring and function ordering from blaze-export into a no_std crate that depends only on blaze-own for explicit allocation."
   },
   "conclusions": [
+    "H495 static audit only. Replaced the one test unwrap with a fallible conversion. Zero unwrap or expect calls remain. Added three tests for maximum-weight hubs, overflowing density comparisons, and empty, singleton and cyclic graphs with invalid calls and a disconnected node. No local compilation or tests.",
     "H458 static audit only. Already on blaze-2026.11. The CapVec import is an alias. Production and tests contain no casts, macro_rules!, allow attributes, std or bstd imports or unsafe code. No local builds, checks or tests ran.",
     "Callers can score layouts and order functions without linking the exporter.",
     "Scoring and ordering share a canonical call graph that discards invalid edges and saturates duplicate weights at u64::MAX.",

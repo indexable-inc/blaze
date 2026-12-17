@@ -348,7 +348,7 @@ mod tests {
     use crate::{ZirFile, ZirTag, blaze_flags, file_items, item_flags, repr_flags, scratch::guard};
 
     #[test]
-    fn raw_attribute_names_preserve_outline_kinds_and_qualification() {
+    fn raw_attribute_names_preserve_outline_kinds_and_qualification() -> Result<(), &'static str> {
         let text = r#"#[r#cfg(any())] #[r#cfg_attr(all(), inline)] #[r#doc = "doc"]
             #[r#macro_export] #[r#path = "m.rs"] #[r#cfg::other] mod m;"#;
         let outline = file_items::outline(text, Edition::E2024, blaze_own::testing::heap().alloc());
@@ -359,21 +359,23 @@ mod tests {
         assert_eq!(attrs[1].kind, AttrKind::CfgAttr);
         assert_eq!(attrs[2].kind, AttrKind::Doc);
         assert_eq!(attrs[3].kind, AttrKind::MacroExport);
-        let AttrKind::Path { literal } = attrs[4].kind else { panic!("expected path") };
+        let AttrKind::Path { literal } = attrs[4].kind else { return Err("expected path") };
         assert_eq!(item.text(text, literal), "\"m.rs\"");
         assert_eq!(attrs[5].kind, AttrKind::Other);
+        Ok(())
     }
 
     #[test]
-    fn raw_attribute_names_lower_as_builtins_without_rewriting_tokens() {
+    fn raw_attribute_names_lower_as_builtins_without_rewriting_tokens() -> Result<(), crate::ParseError> {
         let text = r#"#[r#cfg(any())] #[r#cfg_attr(all(), inline)] #[r#doc = "doc"]
             #[r#repr(r#C)] #[r#blaze::r#linear] struct S;"#;
         let alloc = blaze_own::testing::heap().alloc();
-        let file = guard(with alloc = alloc { ZirFile::parse(text) }.expect("raw attributes"), alloc);
+        let file = guard(with alloc = alloc { ZirFile::parse(text) }?, alloc);
         assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::CfgGate.byte()).count(), 2);
         assert_eq!(file.item_flags[0], item_flags::CFG_GATED);
         assert_eq!(file.item_metadata(0).repr.flags, repr_flags::C);
         assert_eq!(file.item_metadata(0).blaze, blaze_flags::LINEAR);
         assert_eq!(file.view().raw_token_text(2), "r#cfg");
+        Ok(())
     }
 }
