@@ -488,6 +488,8 @@ pub fn validate_unified_plan(
             }
         }
     }
+    // Signal-only plans have no dispatch root to trigger frame validation.
+    resolve_root_offset(frame_base, frame_base, frame_len_bytes)?;
     validate_unified_cmds_with(
         cmds,
         frame_base,
@@ -538,8 +540,6 @@ where
             "command count exceeds the unified plan counter range",
         )));
     }
-    // A signal-only plan has no dispatch root to trigger frame validation.
-    resolve_root_offset(frame_base, frame_base, frame_len_bytes)?;
 
     let mut summary = UnifiedPlanSummary::default();
     let mut timeline_state: [Option<(GpuAddr, u64)>; MAX_TIMELINE_COUNTERS] =
@@ -808,9 +808,11 @@ impl MetalDevice {
                 "unified frame allocator has no Metal backing buffer",
             ))
         })?;
-        self.execute_unified_slice_with_config(
+        // The unused tail may still contain roots from a prior frame.
+        self.execute_unified_range(
             cmd_buf.commands(),
             buffer,
+            frame.used(),
             pipelines,
             resident_buffers,
             config,
@@ -861,8 +863,22 @@ impl MetalDevice {
         resident_buffers: &[&MetalBuffer],
         config: UnifiedExecConfig,
     ) -> Result<UnifiedExecStats, SiliconError> {
+        self.execute_unified_range(
+            cmds, frame_buffer, frame_buffer.len_bytes(), pipelines, resident_buffers, config,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn execute_unified_range(
+        &self,
+        cmds: &[UnifiedCmd],
+        frame_buffer: &MetalBuffer,
+        frame_len_bytes: usize,
+        pipelines: &[UnifiedPipeline<'_>],
+        resident_buffers: &[&MetalBuffer],
+        config: UnifiedExecConfig,
+    ) -> Result<UnifiedExecStats, SiliconError> {
         let frame_base = frame_buffer.gpu_addr();
-        let frame_len_bytes = frame_buffer.len_bytes();
         // Reject duplicate PipelineKeys up front so dispatch lookup is always unambiguous.
         for (i, pi) in pipelines.iter().enumerate() {
             for pj in pipelines.iter().skip(i + 1) {
@@ -873,6 +889,8 @@ impl MetalDevice {
         }
 
         // Sans-IO preflight validation: fails loudly before opening any Metal command buffer.
+        // A signal-only frame can have zero used bytes and valid backing storage.
+        resolve_root_offset(frame_base, frame_base, frame_buffer.len_bytes())?;
         let plan = validate_unified_cmds_with(
             cmds,
             frame_base,
@@ -881,13 +899,15 @@ impl MetalDevice {
             config,
         )?;
 
+        let _pool = AutoreleasePool::new();
+        self.validate_buffer_device(frame_buffer)?;
         let mut leases = crate::metal::SyncLeases::new();
         leases.bind(frame_buffer)?;
         for &buffer in resident_buffers {
+            self.validate_buffer_device(buffer)?;
             leases.bind(buffer)?;
         }
         let frame_raw = frame_buffer.raw_buffer();
-        let _pool = AutoreleasePool::new();
         let host_start = objc::monotonic_ns();
 
         // SAFETY: `self.raw_queue()` is a valid `id<MTLCommandQueue>`; `-commandBuffer` returns
@@ -955,6 +975,7 @@ impl MetalDevice {
                     "unknown PipelineKey during dispatch encoding",
                 )));
             };
+            self.validate_pipeline_device(pipeline.kernel, pipeline.threads_per_tg)?;
             let offset = resolve_root_offset(root, frame_base, frame_len_bytes)?;
             let [width, height, depth] = threadgroup_grid(groups.unwrap_or(pipeline.wave_groups))?;
             let tg_grid = MtlSize { width, height, depth };

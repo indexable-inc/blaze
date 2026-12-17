@@ -340,7 +340,8 @@ impl<'frame> GpuFrameAlloc<'frame> {
     ///
     /// Alignment is computed against the actual GPU virtual address (`base_gpu_addr + cursor`)
     /// so the resulting [`GpuAddr`] is guaranteed aligned even if `base_gpu_addr` is not a
-    /// multiple of `align`. Padding bytes are deterministically zeroed.
+    /// multiple of `align`. Padding bytes are deterministically zeroed. A zero-sized root
+    /// reserves one zero byte so its binding lies inside the used frame even when allocated last.
     pub fn alloc_aligned<T: Pod>(
         &mut self,
         align: usize,
@@ -353,6 +354,7 @@ impl<'frame> GpuFrameAlloc<'frame> {
         if value_bytes.len() != size {
             return Err(FrameAllocError::SizeMismatch { expected: size, actual: value_bytes.len() });
         }
+        let root_bytes: &[u8] = if size == 0 { &[0] } else { value_bytes };
 
         let effective_align = align.max(align_of::<T>());
         let cursor_u64 =
@@ -373,7 +375,7 @@ impl<'frame> GpuFrameAlloc<'frame> {
             .map_err(|_| FrameAllocError::AddressOverflow)?;
 
         let available = self.remaining();
-        let total = pad.checked_add(size).ok_or(FrameAllocError::OutOfMemory {
+        let total = pad.checked_add(root_bytes.len()).ok_or(FrameAllocError::OutOfMemory {
             requested: usize::MAX,
             available,
         })?;
@@ -386,20 +388,20 @@ impl<'frame> GpuFrameAlloc<'frame> {
         }
 
         // Checking the aligned start alone misses roots spanning the end of GPU VA space.
-        let last = u64::try_from(size.saturating_sub(1))
+        let last = u64::try_from(root_bytes.len() - 1)
             .map_err(|_| FrameAllocError::AddressOverflow)?;
         aligned_gpu.checked_add(last).ok_or(FrameAllocError::AddressOverflow)?;
         let bytes: &mut [u8] = match &mut self.storage {
             FrameStorage::Slice(bytes) => bytes,
             FrameStorage::Metal(buffer) => buffer.as_mut_slice(),
         };
-        let (padding, root) = bytes
+        let region = bytes
             .get_mut(self.cursor..end)
-            .and_then(|region| region.split_at_mut_checked(pad))
             .ok_or(FrameAllocError::OutOfMemory { requested: total, available })?;
+        // end = cursor + (pad + root_bytes.len()), both additions checked above.
+        let (padding, root) = region.split_at_mut(pad);
         padding.fill(0);
-        // The region is exactly pad + size, and value_bytes.len() == size.
-        root.copy_from_slice(value_bytes);
+        root.copy_from_slice(root_bytes);
         self.cursor = end;
 
         Ok(RootPtr::from_addr(GpuAddr(aligned_gpu)))
@@ -987,6 +989,7 @@ impl HazardTracker {
 
         let mut before = StageFlags::NONE;
         let mut hazards = HazardFlags::NONE;
+        let mut host_read = false;
 
         for &read in reads {
             match read {
@@ -1005,34 +1008,18 @@ impl HazardTracker {
                 StageReadKind::DepthTarget => {
                     self.drain_domain(StageWriteKind::DepthTarget, &mut before, &mut hazards);
                 }
-                StageReadKind::HostRead => {
-                    let mut any_host = false;
-                    let all_kinds = [
-                        StageWriteKind::ComputeBuffer,
-                        StageWriteKind::IndirectArgs,
-                        StageWriteKind::DescriptorHeap,
-                        StageWriteKind::ColorTarget,
-                        StageWriteKind::DepthTarget,
-                    ];
-                    for kind in all_kinds {
-                        let writers = self.pending_for(kind);
-                        if !writers.is_empty() {
-                            before |= writers;
-                            if matches!(
-                                kind,
-                                StageWriteKind::ColorTarget | StageWriteKind::DepthTarget
-                            ) {
-                                hazards |= kind.read_hazard();
-                            }
-                            *self.slot_mut(kind) = StageFlags::NONE;
-                            any_host = true;
-                        }
-                    }
-                    if any_host {
-                        hazards |= HazardFlags::HOST_READ;
-                    }
-                }
+                StageReadKind::HostRead => host_read = true,
             }
+        }
+
+        // Host readback covers every domain. Drain it last so it cannot hide
+        // descriptor/indirect invalidations or lose HOST_READ to an earlier drain.
+        if host_read {
+            before |= self.compute_buffer | self.indirect_args | self.descriptor_heap;
+            self.drain_domain(StageWriteKind::ColorTarget, &mut before, &mut hazards);
+            self.drain_domain(StageWriteKind::DepthTarget, &mut before, &mut hazards);
+            self.clear();
+            hazards |= HazardFlags::HOST_READ;
         }
 
         if before.is_empty() {

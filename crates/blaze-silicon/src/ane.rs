@@ -233,11 +233,12 @@ impl IoSurfaceBuf {
 
     #[cfg(target_os = "macos")]
     fn create_surface(raw_bytes: usize, logical_elems: usize) -> Result<Self, SiliconError> {
-        let Some(alloc_bytes) = raw_bytes.max(64).checked_next_multiple_of(64) else {
+        let Some(padded) = raw_bytes.max(64).checked_add(63) else {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "IOSurface allocation size overflow after 64-byte alignment",
             )));
         };
+        let alloc_bytes = padded & !63usize;
         if isize::try_from(alloc_bytes).is_err() {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "IOSurface is too large for a Rust slice",

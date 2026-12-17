@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-cloth",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4062,
+  "wave": 3,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3916,
@@ -70,6 +70,19 @@
         "crates/blaze-cad-cloth/src/solver.rs",
         "crates/blaze-cad-cloth/src/subdiv.rs"
       ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Harden welded-edge determinism, GLB embedded-buffer checks, and 1mm XML-safe SVG pattern export",
+      "mechanism": "Canonicalized welded-edge sort keys in grain.rs and ipc.rs for deterministic summation/collision selection, rejected URI-bearing external buffers in gltf_io.rs, and restored 1mm SVG scaling with matching cell bounds and XML 1.0 control-char sanitization in pattern.rs; verified workspace signature parity and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-cloth/src/grain.rs",
+        "crates/blaze-cad-cloth/src/ipc.rs",
+        "crates/blaze-cad-cloth/src/pattern.rs"
+      ]
     }
   ],
   "open": [
@@ -105,6 +118,7 @@
     "All bulk cloth operations validate column lengths and index domains before indexing; skeleton traversal rejects cycles (#3916).",
     "fabric.rs was audited with zero defects; spatial candidate exhaustion fails explicitly rather than silently dropping contacts (#3916).",
     "Preserves #![no_std] and workspace caller compatibility; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
-    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit export/simulation determinism, cross-crate signature parity, and Stage-0 compatibility; hardened welded-edge determinism, embedded GLB buffer checks, and SVG scaling/sanitization (source-only audit; build/tests deferred per Horde directive)."
   ]
 }

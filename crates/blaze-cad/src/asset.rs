@@ -1266,11 +1266,10 @@ pub fn allocate_budgets<'a>(
 
     // Iteratively distribute surplus `remaining - assigned` proportionally to `weight * natural^0.75`,
     // capping each part at `natural_triangles` so leftover slack redistributes cleanly.
-    for _ in 0..8 {
-        let mut surplus = remaining.saturating_sub(assigned);
-        if surplus == 0 {
-            break;
-        }
+    // Each non-final pass assigns at least one triangle. A chain of weighted
+    // parts hitting their caps can require more than eight passes.
+    while assigned < remaining {
+        let mut surplus = remaining - assigned;
         let mut weight_sum = 0.0f64;
         for (i, inp) in inputs.iter().enumerate() {
             if inp.explicit_cap.is_none() && out[i] < inp.natural_triangles {

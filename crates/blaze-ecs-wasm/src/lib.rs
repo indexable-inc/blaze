@@ -89,29 +89,31 @@ fn align_up(addr: usize, align: usize) -> Option<usize> {
     addr.checked_add(mask).map(|v| v & !mask)
 }
 
-fn grow_arena(st: &mut ArenaState, need: usize) -> bool {
+fn grow_arena(st: &mut ArenaState, size: usize, align: usize) -> Option<usize> {
     #[cfg(target_arch = "wasm32")]
     {
-        let pages = need.div_ceil(WASM_PAGE_BYTES).max(4);
-        let prev = core::arch::wasm32::memory_grow::<0>(pages);
-        if prev == usize::MAX {
-            return false;
+        // Extend the current tail only if no host growth intervened. Check
+        // the actual aligned end before irreversibly consuming any pages.
+        let old_pages = core::arch::wasm32::memory_size::<0>();
+        let base = old_pages.checked_mul(WASM_PAGE_BYTES)?;
+        if base == 0 || base < st.bump_end { return None; }
+        let cursor = if base == st.bump_end { st.bump_ptr } else { base };
+        let start = align_up(cursor, align)?;
+        let end = start.checked_add(size)?;
+        let pages = end.checked_sub(base)?.div_ceil(WASM_PAGE_BYTES);
+        let bytes = pages.checked_mul(WASM_PAGE_BYTES)?;
+        if core::arch::wasm32::memory_grow::<0>(pages) != old_pages {
+            return None;
         }
-        let Some(base) = prev.checked_mul(WASM_PAGE_BYTES) else { return false };
-        if base == 0 {
-            return false;
-        }
-        // The exclusive end of a full 4 GiB memory is not representable. Leave
-        // the final byte unused instead of wrapping back to address zero.
-        let end = base.saturating_add(pages.saturating_mul(WASM_PAGE_BYTES));
-        st.bump_ptr = base;
-        st.bump_end = end;
-        true
+        // Leave the last byte unused if the exclusive end is 4 GiB.
+        st.bump_end = base.saturating_add(bytes);
+        st.bump_ptr = end;
+        Some(start)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (st, need);
-        false
+        let _ = (st, size, align);
+        None
     }
 }
 
@@ -201,17 +203,8 @@ unsafe impl Allocator for WasmAlloc {
             let aligned_start = align_up(st.bump_ptr, align).ok_or(AllocError)?;
             let next_end = aligned_start.checked_add(block_size).ok_or(AllocError)?;
             if next_end > st.bump_end {
-                let padding = align.saturating_sub(WASM_PAGE_BYTES);
-                if !grow_arena(st, block_size.checked_add(padding).ok_or(AllocError)?) {
-                    return Err(AllocError);
-                }
-                let start2 = align_up(st.bump_ptr, align).ok_or(AllocError)?;
-                let end2 = start2.checked_add(block_size).ok_or(AllocError)?;
-                if end2 > st.bump_end {
-                    return Err(AllocError);
-                }
-                st.bump_ptr = end2;
-                ptr::with_exposed_provenance_mut(start2)
+                let start = grow_arena(st, block_size, align).ok_or(AllocError)?;
+                ptr::with_exposed_provenance_mut(start)
             } else {
                 st.bump_ptr = next_end;
                 ptr::with_exposed_provenance_mut(aligned_start)

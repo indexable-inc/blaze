@@ -669,86 +669,42 @@ fn skip_svg_sep(bytes: &[u8], pos: &mut usize) {
 }
 
 /// Deterministic `#![no_std]` SVG floating-point number parser.
-fn parse_svg_number(bytes: &[u8], pos: &mut usize) -> Option<f64> {
+fn parse_svg_number(d: &str, pos: &mut usize) -> Option<f64> {
+    let bytes = d.as_bytes();
     skip_svg_sep(bytes, pos);
     if *pos >= bytes.len() {
         return None;
     }
     let start = *pos;
-    let mut sign = 1.0f64;
-    match bytes[*pos] {
-        b'+' => *pos += 1,
-        b'-' => {
-            sign = -1.0;
-            *pos += 1;
-        }
-        _ => {}
-    }
-
-    let mut mantissa = 0.0f64;
-    let mut digits = 0usize;
-    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-        mantissa = mantissa * 10.0 + f64::from(bytes[*pos] - b'0');
-        digits += 1;
+    if matches!(bytes[*pos], b'+' | b'-') {
         *pos += 1;
     }
-
-    let mut frac_exp = 0i32;
+    while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+        *pos += 1;
+    }
     if *pos < bytes.len() && bytes[*pos] == b'.' {
         *pos += 1;
         while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-            if digits < 18 {
-                mantissa = mantissa * 10.0 + f64::from(bytes[*pos] - b'0');
-                frac_exp -= 1;
-            }
-            digits += 1;
             *pos += 1;
         }
     }
-
-    if digits == 0 {
-        *pos = start;
-        return None;
-    }
-
-    let mut exp10 = frac_exp;
     if *pos < bytes.len() && matches!(bytes[*pos], b'e' | b'E') {
-        let exp_mark = *pos;
         *pos += 1;
-        let mut e_sign = 1i32;
-        if *pos < bytes.len() {
-            match bytes[*pos] {
-                b'+' => *pos += 1,
-                b'-' => {
-                    e_sign = -1;
-                    *pos += 1;
-                }
-                _ => {}
-            }
-        }
-        let mut e_val = 0i32;
-        let mut e_digits = 0usize;
-        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
-            if e_val < 10_000 {
-                e_val = e_val * 10 + i32::from(bytes[*pos] - b'0');
-            }
-            e_digits += 1;
+        if *pos < bytes.len() && matches!(bytes[*pos], b'+' | b'-') {
             *pos += 1;
         }
-        if e_digits == 0 {
-            *pos = exp_mark;
-        } else {
-            exp10 = exp10.saturating_add(e_sign.saturating_mul(e_val));
+        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+            *pos += 1;
         }
     }
 
-    let val = if exp10 == 0 {
-        mantissa
-    } else {
-        mantissa * blaze_math::pow(10.0, f64::from(exp10))
-    };
-    let signed = sign * val;
-    if signed.is_finite() { Some(signed) } else { None }
+    // Convert the entire token once. Counting leading zeros against a mantissa
+    // limit loses small coordinates, even when an exponent scales them back up.
+    let token = d.get(start..*pos)?;
+    match token.parse::<f64>() {
+        Ok(value) if value.is_finite() => Some(value),
+        Ok(_) | Err(_) => None,
+    }
 }
 
 /// Stream every flattened segment of SVG path `d` to `emit(a, b, subpath, closed)` and invoke
@@ -797,6 +753,14 @@ where
         }
         let b = bytes[pos];
         if b.is_ascii_alphabetic() {
+            // A drawing command after closepath starts a new subpath at the
+            // previous start point, even without an explicit moveto.
+            if has_subpath && (cmd == 0 || matches!(b, b'M' | b'm')) {
+                subpath = subpath.checked_add(1).ok_or(ModelError::Argument {
+                    function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths",
+                })?;
+            }
+            has_subpath = true;
             cmd = b;
             pos += 1;
         } else if cmd == 0 {
@@ -809,7 +773,7 @@ where
 
         let rel = cmd.is_ascii_lowercase();
         let number = |pos: &mut usize, accepted: &'static str| {
-            parse_svg_number(bytes, pos).ok_or(ModelError::Argument { function: "parse_svg_path", arg: "d", accepted })
+            parse_svg_number(d, pos).ok_or(ModelError::Argument { function: "parse_svg_path", arg: "d", accepted })
         };
         let p0 = cur;
         let point = |pos: &mut usize, x_arg: &'static str, y_arg: &'static str| -> Result<Vec2, ModelError> {
@@ -819,12 +783,6 @@ where
         match cmd {
             b'M' | b'm' => {
                 cur = point(&mut pos, "x coordinate after M/m", "y coordinate after M/m")?;
-                if has_subpath {
-                    subpath = subpath.checked_add(1).ok_or(ModelError::Argument {
-                        function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths",
-                    })?;
-                }
-                has_subpath = true;
                 start = cur;
                 prev_cubic_ctrl = None;
                 prev_quad_ctrl = None;

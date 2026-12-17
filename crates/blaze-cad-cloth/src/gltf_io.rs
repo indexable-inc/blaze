@@ -277,6 +277,10 @@ fn resolve_accessor<'a, A: core::alloc::Allocator>(
 
     let buffer = root.get("buffers").and_then(Value::as_list).and_then(|b| b.first())
         .ok_or(GltfIoError::UnsupportedAccessor)?;
+    // Only a URI-less buffer zero refers to this GLB's embedded BIN chunk.
+    if buffer.get("uri").is_some() {
+        return Err(GltfIoError::UnsupportedAccessor);
+    }
     let declared = field(buffer, "byteLength")?;
     let bin = bin.get(..declared).ok_or(GltfIoError::OutOfBounds)?;
     let data = bin.get(bv_off..).and_then(|b| b.get(..bv_len)).and_then(|b| b.get(acc_off..))

@@ -313,7 +313,7 @@ impl MetalGpuBackend {
     }
 
     fn vram_limit(&self, max_buffer_bytes: u64) -> u64 {
-        max_buffer_bytes.min(self.config.vram_quota_bytes)
+        max_buffer_bytes.min(self.config.limits.max_buffer_bytes).min(self.config.vram_quota_bytes)
     }
 }
 
@@ -450,36 +450,43 @@ impl GpuBackend for MetalGpuBackend {
         }
         let vertices = primitive_count.checked_mul(3).ok_or(GpuError::EmptyGeometry)?;
         let index_bytes = u64::from(vertices) * 4;
-        let mut state = self.state.lock();
-        let geometry = buffer(&state.buffers, geometry_id)?;
-        if geometry.buffer.len_bytes().widen_to::<u64>() < u64::from(primitive_count) * 36 {
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let geometry = &buffer(&state.buffers, geometry_id)?.buffer;
+        if geometry.len_bytes().widen_to::<u64>() < u64::from(primitive_count) * 36 {
             return Err(GpuError::EmptyGeometry);
         }
-        if geometry.buffer.has_active_host_borrow() {
+        if geometry.has_active_host_borrow() {
             return Err(GpuError::BufferHostBorrowed { buf_id: geometry_id });
         }
-        if geometry.buffer.is_gpu_in_flight() {
+        if geometry.is_gpu_in_flight() {
             return Err(state.unavailable_buffer(geometry_id));
         }
-        let (bvh_bytes, scratch_bytes) = self.device.triangle_blas_sizes(primitive_count)
+        let limit = self.vram_limit(max_buffer_bytes);
+        checked_vram(state.vram_bytes, index_bytes, limit)?;
+        let mut indices = self.device.new_buffer_shared(host_len(index_bytes)?)
             .map_err(|error| {
                 state.last_error = Some(error);
                 GpuError::OutOfMemory { asked: index_bytes }
             })?;
-        let limit = self.vram_limit(max_buffer_bytes);
+        let (bvh_bytes, scratch_bytes) = self.device
+            .triangle_blas_sizes(geometry, &indices, primitive_count)
+            .map_err(|error| {
+                state.last_error = Some(error);
+                GpuError::OutOfMemory { asked: index_bytes }
+            })?;
         let peak_bytes = index_bytes.checked_add(bvh_bytes.widen_to())
             .and_then(|bytes| bytes.checked_add(scratch_bytes.widen_to()))
             .ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
         checked_vram(state.vram_bytes, peak_bytes, limit)?;
-        let index_len = host_len(index_bytes)?;
-        let id = AccelStructId::from_raw(state.next_id()?);
-        let geometry = &buffer(&state.buffers, geometry_id)?.buffer;
-        let built = self.device.new_buffer_shared(index_len).and_then(|mut indices| {
-            for (dst, index) in indices.try_as_mut_slice::<u32>()?.iter_mut().zip(0..vertices) {
-                *dst = index;
-            }
-            self.device.build_triangle_blas(geometry, 12, &indices, primitive_count.widen_to())
-        });
+        let words = indices.try_as_mut_slice::<u32>().map_err(|error| {
+            state.last_error = Some(error);
+            GpuError::OutOfMemory { asked: index_bytes }
+        })?;
+        for (dst, index) in words.iter_mut().zip(0..vertices) {
+            *dst = index;
+        }
+        let built = self.device.build_triangle_blas(geometry, 12, &indices, primitive_count.widen_to());
         let accel = match built {
             Ok(accel) => accel,
             Err(error) => {
@@ -489,6 +496,7 @@ impl GpuBackend for MetalGpuBackend {
         };
         let byte_len = accel.size_bytes().widen_to::<u64>();
         let vram_bytes = checked_vram(state.vram_bytes, byte_len, limit)?;
+        let id = AccelStructId::from_raw(state.next_id()?);
         *vacant(&mut state.accels, "Metal acceleration structures")? = Some(AccelSlot { id, accel });
         state.vram_bytes = vram_bytes;
         state.live_accels += 1;

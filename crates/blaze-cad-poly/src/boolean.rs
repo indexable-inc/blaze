@@ -1163,7 +1163,9 @@ fn dedup_and_drop_twins(tris: &mut CompactVec<([u32; 3], FaceMeta)>, scratch: Al
     if tris.is_empty() {
         return Ok(());
     }
-    tris.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.lineage.cmp(&b.1.lineage)));
+    // Independent operands can reuse lineage IDs. Break ties on the remaining
+    // metadata so the retained face never depends on the unstable sort order.
+    tris.sort_unstable_by_key(|(vertices, meta)| (*vertices, meta.lineage, meta.tag, meta.op, meta.mat));
     // Dedup exact same `(v0, v1, v2)` in place.
     let mut write = 1usize;
     let mut read = 1usize;

@@ -313,6 +313,7 @@ pub fn decode_png<'a>(
     }
     let mut i = 8usize;
     let mut ihdr: Option<(u32, u32, u8)> = None;
+    let mut seen_palette = false;
     let mut idat: Vec<u8, Alloc<'_>> = Vec::new_in(scratch);
     let mut seen_idat = false;
     let mut after_idat = false;
@@ -377,6 +378,16 @@ pub fn decode_png<'a>(
                 }
                 ihdr = Some((width, height, colour_type));
             }
+            b"PLTE" => {
+                if ihdr.is_none() || seen_palette || seen_idat {
+                    return Err(PngError::BadChunkOrder { chunk: kind });
+                }
+                // RGB/RGBA may suggest a palette of 1–256 RGB triples.
+                if !matches!(ihdr, Some((_, _, 2 | 6))) || len == 0 || len > 768 || len % 3 != 0 {
+                    return Err(PngError::UnsupportedChunk { chunk: kind });
+                }
+                seen_palette = true;
+            }
             b"IDAT" => {
                 if ihdr.is_none() || after_idat {
                     return Err(PngError::BadChunkOrder { chunk: kind });
@@ -394,18 +405,15 @@ pub fn decode_png<'a>(
             // ancillary would silently turn transparent texels opaque.
             b"tRNS" => return Err(PngError::UnsupportedChunk { chunk: kind }),
             _ => {
-                let Some((_, _, colour_type)) = ihdr else {
+                if ihdr.is_none() {
                     return Err(PngError::BadChunkOrder { chunk: kind });
-                };
+                }
                 if seen_idat {
                     after_idat = true;
                 }
                 // Bit 5 of the first byte is 0 for critical chunks, 1 for ancillary chunks.
                 if (kind[0] & 0x20) == 0 {
-                    // `PLTE` is an optional suggested palette for RGB/RGBA; reject all other unknown critical chunks.
-                    if !(&kind == b"PLTE" && matches!(colour_type, 2 | 6)) {
-                        return Err(PngError::UnsupportedChunk { chunk: kind });
-                    }
+                    return Err(PngError::UnsupportedChunk { chunk: kind });
                 }
             }
         }

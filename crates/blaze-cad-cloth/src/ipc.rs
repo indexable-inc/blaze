@@ -643,7 +643,7 @@ pub fn project_ipc_barriers(
             push(&mut raw_edges, WeldedEdge { a, b, raw_a, raw_b, panel })?;
         }
     }
-    raw_edges.sort_unstable_by(|x, y| (x.a, x.b, x.panel).cmp(&(y.a, y.b, y.panel)));
+    raw_edges.sort_unstable_by_key(|e| (e.a, e.b, e.panel, e.raw_a, e.raw_b));
     // Deduplicate to one canonical entry per welded edge (a, b).
     let mut edges: Vec<WeldedEdge, Alloc<'_>> = Vec::new_in(scratch);
     for e in raw_edges.iter().copied() {

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-mesh",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4062,
+  "wave": 3,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3916,
@@ -108,6 +108,7 @@
     "Mesh construction enforces finite attributes and index bounds; verification proofs are bound to owned immutable meshes (#3916).",
     "Checked grid/octree/buffer arithmetic precedes allocation and narrowing; spatial indexes and wavefronts eliminate repeated quadratic scans (#3916).",
     "Preserves #![no_std]; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
-    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) re-verified bit-for-bit output determinism, cross-crate signature parity against origin/main, and Stage-0 compatibility with zero edits required (source-only audit; build/tests deferred per Horde directive)."
   ]
 }

@@ -188,7 +188,7 @@ impl BezierCurve3 {
         (c - b * 2.0 + a) * (6.0 * u) + (d - c * 2.0 + b) * (6.0 * t)
     }
 
-    /// Unit tangent at `t` (falls back to L'Hôpital second derivative at degenerate endpoints).
+    /// Unit tangent at `t`, using higher derivatives at stationary points.
     pub fn tangent(&self, t: f64) -> Option<Vec3> {
         let t = Self::parameter(t);
         if let Some(v) = self.derivative(t).normalized() {
@@ -196,7 +196,12 @@ impl BezierCurve3 {
         }
         let d2 = self.second_derivative(t);
         let dir = if t > 0.5 { -d2 } else { d2 };
-        dir.normalized()
+        dir.normalized().or_else(|| {
+            // With three coincident endpoint controls only the cubic term
+            // remains. Its derivative has the same direction on either side.
+            let [a, b, c, d] = self.controls();
+            ((d - c) - (c - b) * 2.0 + (b - a)).normalized()
+        })
     }
 
     /// Approximate arc length by 1 to 2^20 chord segments, saturating at the largest Length.

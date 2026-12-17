@@ -8,7 +8,7 @@
 //! 6. **Minimum wall thickness** (inward-normal ray cast on mesh + direct `blaze_cad::min_wall` SDF integration)
 //! 7. **Bed adhesion contact area & COM tip-over stability ratio** (exact 2D convex hull of bed footprint + polyhedral COM)
 //! 8. **Multi-part clearance** (broad-phase AABB + exact triangle-triangle distance + `blaze_cad::no_interference_assembly`)
-//! 9. **Multi-color AMS filament swaps, purge mass (g), and estimated print time** (look-ahead layer scheduler)
+//! 9. **Multi-color AMS filament swaps, purge mass (g), and estimated print time** (minimum-swap layer scheduler)
 
 #![blaze::sans_io]
 
@@ -2142,32 +2142,27 @@ pub(crate) fn check_ams_estimate(
         }
     }
 
-    // Optimal single-nozzle look-ahead swap scheduler across Z layers.
+    // Keep every possible final role of a minimum-swap schedule. Picking just
+    // one can overcount, e.g. layers AB, AB, A need only two swaps (AB, BA, A).
     let mut swaps = 0u32;
-    let mut active_bit = 0u64;
-    for k in 0..idx(layer_count) {
-        let mask = layer_masks[k];
+    let mut endings = 0u64;
+    for &mask in layer_masks.iter() {
         if mask == 0 {
             continue;
         }
         let m = mask.count_ones();
-        let next_mask = if k + 1 < idx(layer_count) { layer_masks[k + 1] } else { 0 };
-        if active_bit == 0 {
-            swaps += m.saturating_sub(1);
-            let preferred = mask & next_mask;
-            active_bit = lowest_bit(if preferred != 0 { preferred } else { mask });
-        } else if (mask & active_bit) != 0 {
-            if m > 1 {
-                swaps += m - 1;
-                let others = mask & !active_bit;
-                let preferred = others & next_mask;
-                active_bit = lowest_bit(if preferred != 0 { preferred } else { others });
-            }
-        } else {
-            swaps += m;
-            let preferred = mask & next_mask;
-            active_bit = lowest_bit(if preferred != 0 { preferred } else { mask });
+        let shared = endings & mask;
+        swaps += m - 1;
+        if endings != 0 && shared == 0 {
+            swaps += 1;
         }
+        // A forced first role cannot also finish a multicolor layer without
+        // an extra swap. With two or more starts any final role is possible.
+        endings = if m > 1 && shared.is_power_of_two() {
+            mask & !shared
+        } else {
+            mask
+        };
     }
 
     let solid_mm3 = solid_vol_m3 * 1e9;
@@ -2220,11 +2215,6 @@ pub(crate) fn check_ams_estimate(
 }
 
 // ---- Low-level Geometry Primitives ----------------------------------------------------------
-
-#[inline]
-fn lowest_bit(mask: u64) -> u64 {
-    mask & mask.wrapping_neg()
-}
 
 #[inline]
 pub(crate) fn vec3_to_lengths(v: Vec3) -> [Length; 3] {

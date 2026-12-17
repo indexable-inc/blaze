@@ -284,7 +284,6 @@ impl core::fmt::Debug for PaneIds<'_> {
         f.debug_struct("PaneIds")
             .field("panes", &self.storage.0)
             .field("next", &self.next)
-            .field("alloc", &self.storage.1)
             .finish()
     }
 }

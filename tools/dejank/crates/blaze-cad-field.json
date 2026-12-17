@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-field",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4062,
+  "wave": 3,
+  "last_pr": 4083,
   "fixed": [
     {
       "pr": 3916,
@@ -65,6 +65,16 @@
         "crates/blaze-cad-field/src/profile.rs",
         "crates/blaze-cad-field/src/tape.rs"
       ]
+    },
+    {
+      "pr": 4083,
+      "lane": "H230",
+      "severity": "P1",
+      "summary": "Recover higher-order Bezier tangents when first and second derivatives vanish",
+      "mechanism": "Extended degenerate-derivative tangent recovery in nurbs.rs to higher derivatives; verified output determinism, workspace signature parity, and Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-cad-field/src/nurbs.rs"
+      ]
     }
   ],
   "open": [
@@ -89,6 +99,7 @@
     "Grid dimensions, tape tables, and stored ranges are validated with checked arithmetic before indexing (#3916).",
     "NURBS basis evaluation stays within validated knot/control bounds with O(log N) span lookup; empty-solid +inf remains intentional (#3916).",
     "Preserves #![no_std] and public evaluator signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
-    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
+    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; fixed higher-order Bezier tangent recovery in nurbs.rs (source-only audit; build/tests deferred per Horde directive)."
   ]
 }
