@@ -540,7 +540,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         match done {
             Done::Read(bytes) => {
                 let n = bytes.len();
-                if n > want {
+                let Some(filled) = buf.fill_from(&bytes, want) else {
                     return Ok(Err(BufError {
                         buf,
                         error: FsError::Io {
@@ -548,13 +548,8 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                             message: fmt_into(format_args!("Read returned {n} bytes for {want} requested")),
                         },
                     }));
-                }
-                if pre_sized {
-                    buf.as_mut_slice()[..n].copy_from_slice(&bytes);
-                } else {
-                    buf.bytes.extend_from_slice(&bytes);
-                }
-                Ok(Ok(FilledBuf { buf, filled: ByteLen(u32::try_from(n).expect("bounded read")) }))
+                };
+                Ok(Ok(FilledBuf { buf, filled }))
             }
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(path, e) })),
             other => Ok(Err(BufError {
@@ -706,18 +701,15 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         match read_done {
             Done::Read(bytes) => {
                 let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                if byte_len > limit {
+                let requested = usize::try_from(limit).unwrap_or(usize::MAX);
+                let Some(filled) = ByteLen::completed(bytes.len(), requested) else {
                     return Ok(Err(BufError {
                         buf,
-                        error: FsError::LimitExceeded {
-                            requested: byte_len,
-                            max: limit,
-                        },
+                        error: FsError::LimitExceeded { requested: byte_len, max: limit },
                     }));
-                }
+                };
                 buf.clear();
                 buf.bytes.extend_from_slice(&bytes);
-                let filled = ByteLen(u32::try_from(byte_len).expect("checked against FilledBuf limit"));
                 Ok(Ok(FilledBuf { buf, filled }))
             }
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(full_path, e) })),
@@ -1218,7 +1210,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         match done {
             Done::Read(bytes) => {
                 let n = bytes.len();
-                if n > most {
+                let Some(filled) = buf.fill_from(&bytes, most) else {
                     self.net_buf = bytes;
                     return Ok(Err(BufError {
                         buf,
@@ -1227,14 +1219,9 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                             message: fmt_into(format_args!("Recv returned {n} bytes for {most} requested")),
                         },
                     }));
-                }
-                if pre_sized {
-                    buf.as_mut_slice()[..n].copy_from_slice(&bytes);
-                } else {
-                    buf.bytes.extend_from_slice(&bytes);
-                }
+                };
                 self.net_buf = bytes;
-                Ok(Ok(FilledBuf { buf, filled: ByteLen(u32::try_from(n).expect("bounded by RECV_MOST")) }))
+                Ok(Ok(FilledBuf { buf, filled }))
             }
             Done::Broken { buffer, error } => {
                 self.net_buf = buffer;

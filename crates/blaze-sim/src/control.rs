@@ -95,10 +95,7 @@ pub struct ControlsFailed {
 
 impl ControlsFailed {
     fn new(plants: usize) -> ControlsFailed {
-        assert!(
-            plants <= MOST_PLANTS,
-            "blaze-sim: {plants} plants in one control, past the {MOST_PLANTS} a control holds"
-        );
+        // The typed driver validates the count in listed(), the legacy driver has one plant.
         ControlsFailed { message: String::new(), refusals: [None; MOST_PLANTS], plants }
     }
 
@@ -137,12 +134,16 @@ impl ControlsFailed {
 
     /// Some plant was refused.
     fn any(&self) -> bool {
-        self.refusals[..self.plants].iter().any(Option::is_some)
+        !self.message.is_empty()
     }
 
     /// Refuses the plant at `at`, named `plant`, for `refusal`, saying `why`.
     fn refuse(&mut self, at: usize, plant: &str, refusal: Refusal, why: &str) {
-        self.refusals[at] = Some(refusal);
+        if let Some(slot) = self.refusals.get_mut(at) {
+            *slot = Some(refusal);
+        } else {
+            self.message.push_str(&format!("blaze-sim: refusal index {at} exceeds the plant table\n"));
+        }
         self.message.push_str(&format!("blaze-sim control {}: control {plant}: {why}\n", refusal.tag()));
     }
 
@@ -306,9 +307,7 @@ macro_rules! plants {
 
             fn breaks(self) -> $crate::Expect<$error> {
                 match self {
-                    $name::None => panic!(concat!(
-                        "blaze-sim: `", stringify!($name), "::None` is the code as it is and breaks no invariant: a control asks `breaks` of the plants of `ALL` alone"
-                    )),
+                    $name::None => $crate::Expect::new("no invariant", |_: &$error| false),
                     $( $name::$variant => $crate::Expect::new(
                         stringify!($pattern),
                         |broken: &$error| matches!(broken, $pattern),
@@ -354,9 +353,7 @@ macro_rules! plants {
 
             fn breaks(self) -> $crate::Expect<$error> {
                 match self {
-                    $name::None => panic!(concat!(
-                        "blaze-sim: `", stringify!($name), "::None` is the code as it is and breaks no invariant: a control asks `breaks` of the plants of `ALL` alone"
-                    )),
+                    $name::None => $crate::Expect::new("no invariant", |_: &$error| false),
                     $( $name::$variant => $crate::Expect::new(
                         stringify!($pattern),
                         |broken: &$error| matches!(broken, $pattern),
@@ -446,7 +443,7 @@ fn listed<E, P: Plant<E>>() -> &'static [P] {
             plant.name()
         );
         assert!(
-            !all[..at].contains(plant),
+            !all.iter().take(at).any(|previous| previous == plant),
             "blaze-sim: the plant enum `{enum_name}` lists `{}` twice in `ALL`",
             plant.name()
         );

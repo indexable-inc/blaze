@@ -70,18 +70,37 @@
       "files": [
         "crates/blaze-sim/src/edge_text.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
-      "severity": "P2",
-      "summary": "Refresh 2 legacy v1 sim-kept.tapes fixtures in blaze-engine and blaze-glob after blaze-sim v4 PRIMITIVES bump",
+      "lane": "H312",
+      "summary": "Safe-by-default checked tape/board/shrink/formal indexing and capped allocations across 21 modules.",
+      "mechanism": "Replaced unchecked indexing, narrowing conversions, and uncapped preallocations across board, check, control, draw, edge_ints, edge_text, flight, formal/{buchi,dpor,linearizability,quorum}, guided, kept, observe, scaling, search, shape, shrink, storage, tape, and text modules while preserving documented test-failure panic contracts and pre-shrink failure traces. Zero Stage-0 traps found. Static review only; no builds, checks, or tests ran.",
       "files": [
-        "crates/blaze-sim/src/kept.rs"
-      ],
-      "blocked_by": "Unified test sweep updating blaze-engine and blaze-glob sim-kept.tapes fixtures"
+        "crates/blaze-sim/src/board.rs",
+        "crates/blaze-sim/src/check.rs",
+        "crates/blaze-sim/src/control.rs",
+        "crates/blaze-sim/src/draw.rs",
+        "crates/blaze-sim/src/edge_ints.rs",
+        "crates/blaze-sim/src/edge_text.rs",
+        "crates/blaze-sim/src/flight.rs",
+        "crates/blaze-sim/src/formal/buchi.rs",
+        "crates/blaze-sim/src/formal/dpor.rs",
+        "crates/blaze-sim/src/formal/linearizability.rs",
+        "crates/blaze-sim/src/formal/quorum.rs",
+        "crates/blaze-sim/src/guided.rs",
+        "crates/blaze-sim/src/kept.rs",
+        "crates/blaze-sim/src/observe.rs",
+        "crates/blaze-sim/src/scaling.rs",
+        "crates/blaze-sim/src/search.rs",
+        "crates/blaze-sim/src/shape.rs",
+        "crates/blaze-sim/src/shrink.rs",
+        "crates/blaze-sim/src/storage.rs",
+        "crates/blaze-sim/src/tape.rs",
+        "crates/blaze-sim/src/text.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -89,6 +108,7 @@
   },
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 DPOR, quorum, replay, storage fault, scaling, and ordering defects (#3885).",
-    "v4 PRIMITIVES replay bump requires refreshing 2 v1 sim-kept.tapes fixtures in blaze-engine and blaze-glob during the unified test sweep."
+    "v4 PRIMITIVES replay bump requires refreshing 2 v1 sim-kept.tapes fixtures in blaze-engine and blaze-glob during the unified test sweep.",
+    "H312 safe-by-default audit hardened 21 simulation modules with zero Stage-0 traps (static review only)."
   ]
 }

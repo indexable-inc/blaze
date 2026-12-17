@@ -395,7 +395,8 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
     let mut interrupted = 0;
     loop {
-        match sys_io::pread_uninit(Fd::new(file.as_raw_fd()), &mut into[..count], at) {
+        let dst = into.get_mut(..count).ok_or_else(|| io::Error::other("short pread buffer"))?;
+        match sys_io::pread_uninit(Fd::new(file.as_raw_fd()), dst, at) {
             Ok(n) if n <= count => return Ok(n),
             Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "pread exceeded destination")),
             Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
@@ -587,15 +588,13 @@ fn for_each_entry(
             if bytes == b"." || bytes == b".." {
                 continue;
             }
-            if bytes.len() >= cbuf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "directory entry name exceeds NAME_MAX",
-                ));
-            }
-            cbuf[..bytes.len()].copy_from_slice(bytes);
-            cbuf[bytes.len()] = 0;
-            let cname = core::ffi::CStr::from_bytes_with_nul(&cbuf[..=bytes.len()]).map_err(|_| {
+            let name = cbuf.get_mut(..=bytes.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "directory entry name exceeds NAME_MAX")
+            })?;
+            let (nul, payload) = name.split_last_mut().ok_or_else(|| io::Error::other("missing NUL slot"))?;
+            payload.copy_from_slice(bytes);
+            *nul = 0;
+            let cname = core::ffi::CStr::from_bytes_with_nul(name).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "directory entry name contains NUL")
             })?;
             visit(borrowed, cname)?;
@@ -627,10 +626,17 @@ fn for_each_entry(
         d_type: u8,
         d_name: [c_char; 1024],
     }
-    const _: () = {
-        assert!(core::mem::offset_of!(MacDirent, d_name) == 21);
-        assert!(size_of::<MacDirent>() == 1048);
+    const _: () = assert!(size_of::<MacDirent>() == 1048);
+    let layout = MaybeUninit::<MacDirent>::uninit();
+    let base = layout.as_ptr();
+    #[expect(unsafe_code, reason = "checking the Darwin dirent layout without reading it")]
+    // SAFETY: both pointers are in the same allocation. No field is read or referenced.
+    let offset = unsafe {
+        core::ptr::addr_of!((*base).d_name).cast::<u8>().offset_from(base.cast::<u8>())
     };
+    if offset != 21 {
+        return Err(io::Error::other("unexpected Darwin dirent name offset"));
+    }
 
     struct DirGuard(*mut c_void);
     impl Drop for DirGuard {

@@ -70,6 +70,15 @@ pub struct ByteOffset(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct ByteLen(pub u32);
 
+impl ByteLen {
+    fn completed(n: usize, requested: usize) -> Option<Self> {
+        match u32::try_from(n) {
+            Ok(len) if n <= requested => Some(Self(len)),
+            Ok(_) | Err(_) => None,
+        }
+    }
+}
+
 /// Explicit upper byte cap for variable-size reads (`ReadAll`, rule 18 `bounded-progress`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct MaxBytes(pub u64);
@@ -103,9 +112,17 @@ impl<'a> DmaBuf<'a> {
     /// Creates a DMA buffer initialized with `data` copied into `alloc`.
     #[inline]
     pub fn from_slice_in(data: &[u8], alloc: Alloc<'a>) -> Self {
-        let mut bytes = Vec::with_capacity_in(data.len(), alloc);
-        bytes.extend_from_slice(data);
-        Self { bytes, buf_index: None }
+        Self { bytes: Vec::from_slice_in(data, alloc), buf_index: None }
+    }
+
+    fn fill_from(&mut self, src: &[u8], requested: usize) -> Option<ByteLen> {
+        let filled = ByteLen::completed(src.len(), requested)?;
+        if self.is_empty() {
+            self.bytes.extend_from_slice(src);
+        } else {
+            self.as_mut_slice().get_mut(..src.len())?.copy_from_slice(src);
+        }
+        Some(filled)
     }
 
     /// Tags this DMA buffer with a registered `io_uring` fixed-buffer index.
@@ -1064,7 +1081,9 @@ fn resolve_path(base: &DirName, path: &FileName) -> FileName {
             joined.push_str(prefix.as_str());
             joined.push('/');
             joined.push_str(path.as_str());
-            FileName::new(joined).expect("two validated relative names join to a valid name")
+            // Both operands are validated nonempty component sequences. Joining
+            // them with exactly one separator preserves every FileName invariant.
+            FileName(joined.as_str().into())
         }),
     }
 }

@@ -44,6 +44,16 @@
         "crates/blaze-qtt/src/refine.rs",
         "crates/blaze-qtt/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H312",
+      "summary": "Safe-by-default checked QTT evaluator, refinement solver, and termination-checker access across 3 modules.",
+      "mechanism": "Replaced unchecked binding, branch, arena, measure, call-graph, reachability, and cycle accesses and bounded proof formatting/hashing across qtt.rs, refine.rs, and termination.rs. Zero Stage-0 traps found. Static review only; no builds, checks, or tests ran.",
+      "files": [
+        "crates/blaze-qtt/src/qtt.rs",
+        "crates/blaze-qtt/src/refine.rs",
+        "crates/blaze-qtt/src/termination.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,6 +65,7 @@
   "conclusions": [
     "QTT multiplicity scaling, post-erasure validation, checked floor-div Bellman-Ford refinement discharging, and lexicographic termination checks fail closed on capacity/fuel exhaustion (#3910).",
     "Cross-crate audit in H76 (#3932) confirmed zero split-brain QTT/refinement conversion drift and zero BrandedAlloc::new usage.",
-    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932)."
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932).",
+    "H312 safe-by-default audit hardened qtt.rs, refine.rs, and termination.rs with zero Stage-0 traps (static review only)."
   ]
 }

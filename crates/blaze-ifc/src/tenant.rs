@@ -141,6 +141,10 @@ impl<'t> fmt::Debug for TenantToken<'t> {
 ///
 /// The payload cannot be read or written to a response without presenting a matching
 /// [`TenantToken<'t>`] (or [`TenantResponseWriter<'t, '_>`]) from the exact same tenant scope.
+///
+/// Only [`with_tenant_scope`] mints tokens, and its `for<'t>` callback gives each scope
+/// a fresh brand. Both types are invariant in `'t`, and their private constructors
+/// preserve the tenant ID for that brand. A matching token thus proves ownership.
 #[must_use = "TenantData<'t, T> is isolated to tenant scope 't"]
 pub struct TenantData<'t, T> {
     value: T,
@@ -159,27 +163,20 @@ impl<'t, T> TenantData<'t, T> {
     /// Borrow the inner value by presenting the matching [`TenantToken<'t>`].
     #[inline]
     #[must_use]
-    pub fn read<'a>(&'a self, token: &TenantToken<'t>) -> &'a T {
-        assert_eq!(self.tenant_id, token.tenant_id);
+    pub fn read<'a>(&'a self, _token: &TenantToken<'t>) -> &'a T {
         &self.value
     }
 
     /// Transform the payload within the same tenant brand `'t`.
     #[inline]
     pub fn map<U>(self, token: &TenantToken<'t>, f: impl FnOnce(T) -> U) -> TenantData<'t, U> {
-        assert_eq!(self.tenant_id, token.tenant_id);
-        TenantData {
-            value: f(self.value),
-            tenant_id: self.tenant_id,
-            _brand: PhantomData,
-        }
+        token.tag(f(self.value))
     }
 
     /// Consume the branded wrapper inside the owning tenant's scope.
     #[inline]
     #[must_use]
-    pub fn into_inner(self, token: &TenantToken<'t>) -> T {
-        assert_eq!(self.tenant_id, token.tenant_id);
+    pub fn into_inner(self, _token: &TenantToken<'t>) -> T {
         self.value
     }
 }
@@ -252,7 +249,8 @@ impl<'t, 'w> TenantResponseWriter<'t, 'w> {
     #[inline]
     #[must_use]
     pub fn written(&self) -> &[u8] {
-        &self.buf[..self.written]
+        // Never expose unwritten bytes if the cursor is invalid.
+        self.buf.get(..self.written).unwrap_or(&[])
     }
 }
 

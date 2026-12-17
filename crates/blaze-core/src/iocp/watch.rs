@@ -100,7 +100,7 @@ impl Watching {
             ReadDirectoryChangesW(
                 self.raw(),
                 self.buffer.ptr().cast(),
-                BUFFER as u32,
+                u32::try_from(BUFFER).map_err(io::Error::other)?,
                 Bool::TRUE,
                 FILTER,
                 core::ptr::null_mut(),
@@ -115,14 +115,14 @@ impl Watching {
     /// the scratch before any [`FileName`] is made, so a change costs its list and one name
     /// for each file it names.
     pub(super) fn take(&self, got: usize, paths: &mut Paths, scratch: &mut Scratch) -> Done {
-        if got == 0 {
+        if got == 0 || got > BUFFER {
             // alloc: none, an empty `Vec`.
             return Done::Changed { files: Vec::new(), lost: true };
         }
         // SAFETY: the read's completion was taken, so the system writes the buffer no more; it
         // wrote `got` bytes of it, read here as bytes while the watch holds it.
         let bytes =
-            unsafe { core::slice::from_raw_parts(self.buffer.ptr().cast_const(), got.min(BUFFER)) };
+            unsafe { core::slice::from_raw_parts(self.buffer.ptr().cast_const(), got) };
         let Scratch { name, joined, spans } = scratch;
         joined.clear();
         spans.clear();
@@ -136,17 +136,17 @@ impl Watching {
             // alloc: grown once to the most records a buffer holds, then kept.
             spans.push(Span { start, end: joined.len(), came });
         });
-        let text = |span: &Span| &joined[span.start..span.end];
-        spans.sort_unstable_by(|a, b| text(a).cmp(text(b)));
+        let text = |span: &Span| joined.get(span.start..span.end);
+        spans.sort_unstable_by(|a, b| text(a).cmp(&text(b)));
         spans.dedup_by(|later, kept| {
             let same = text(later) == text(kept);
             kept.came |= same && later.came;
             same
         });
         // alloc: `Done::Changed`'s payload, once, as long as the names it can hold.
-        let mut files = Vec::with_capacity(spans.len());
+        let mut files = Vec::with_capacity(spans.len().min(BUFFER / 12));
         for span in spans.iter() {
-            let Some(named) = named(paths.root(), text(span)) else {
+            let Some(named) = text(span).and_then(|it| named(paths.root(), it)) else {
                 lost = true;
                 continue;
             };
@@ -158,7 +158,7 @@ impl Watching {
             files.push(named);
         }
         // What a walk added, or a short name made long, may be out of order.
-        if files.windows(2).any(|pair| pair[0] >= pair[1]) {
+        if files.windows(2).any(|pair| matches!(pair, [a, b] if a >= b)) {
             files.sort_unstable();
             files.dedup();
         }
@@ -207,14 +207,15 @@ fn parse(bytes: &[u8], name: &mut String, mut each: impl FnMut(u32, &str)) -> bo
             return true;
         };
         let (next, len) = (next as usize, len as usize);
-        let Some(wide) = rest[12..].get(..len) else {
+        let Some(wide) = rest.get(12..).and_then(|tail| tail.get(..len)) else {
             return true;
         };
         if len % 2 != 0 || (next != 0 && (next < 12 || len > next - 12)) {
             return true;
         }
         name.clear();
-        let units = wide.chunks_exact(2).map(|it| u16::from_ne_bytes([it[0], it[1]]));
+        let units = wide.iter().step_by(2).zip(wide.iter().skip(1).step_by(2))
+            .map(|(&lo, &hi)| u16::from_ne_bytes([lo, hi]));
         for unit in char::decode_utf16(units) {
             match unit {
                 Ok('\\') => name.push('/'),
@@ -237,27 +238,33 @@ fn long_name(path: &Path) -> Option<std::path::PathBuf> {
     let wide = sys::wide(path.as_os_str()).ok()?;
     // alloc: a short name made long, rare (above).
     let mut long = vec![0u16; 1024];
+    let room = u32::try_from(long.len()).ok()?;
     // SAFETY: a NUL-terminated path and a buffer of the length given.
-    let len = unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), long.len() as u32) };
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), room) };
     let len = len as usize;
     if len == 0 || len >= long.len() {
         return None;
     }
-    Some(std::ffi::OsString::from_wide(&long[..len]).into())
+    Some(std::ffi::OsString::from_wide(long.get(..len)?).into())
 }
 
 /// Every file and directory under `path` (named `name`) into `files`.
 fn walk(path: &Path, name: &FileName, files: &mut Vec<FileName>) -> io::Result<()> {
-    for entry in std::fs::read_dir(path)? {
+    let mut stack = vec![(std::fs::read_dir(path)?, name.clone())];
+    while let Some((entries, parent)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
         let entry = entry?;
-        // alloc: a directory come in, walked once (`take`).
+        // alloc: a directory come in, walked once.
         let Some(file) =
-            entry.file_name().to_str().and_then(|it| FileName::new(&format!("{name}/{it}")))
+            entry.file_name().to_str().and_then(|it| FileName::new(&format!("{parent}/{it}")))
         else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a name that is not Unicode"));
         };
         if entry.file_type()?.is_dir() {
-            walk(&entry.path(), &file, files)?;
+            stack.push((std::fs::read_dir(entry.path())?, file.clone()));
         }
         files.push(file);
     }

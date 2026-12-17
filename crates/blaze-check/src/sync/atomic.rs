@@ -17,19 +17,13 @@ use crate::rt::{self, At, FENCE, Kind, Op, Runtime, memory::Value};
 
 trait Word: Copy {
     fn encode(self) -> Value;
-    fn decode(value: Value) -> Self;
-}
+    fn decode(value: Value) -> Result<Self, String>;
 
-impl Word for u64 {
-    fn encode(self) -> Value {
-        Value::Bits(self)
-    }
-
-    fn decode(value: Value) -> Self {
-        let Value::Bits(bits) = value else {
-            unreachable!("a numeric atomic has a numeric history")
-        };
-        bits
+    fn outcome(out: Result<Value, Value>) -> Result<Result<Self, Self>, String> {
+        match out {
+            Ok(old) => Ok(Ok(Self::decode(old)?)),
+            Err(old) => Ok(Err(Self::decode(old)?)),
+        }
     }
 }
 
@@ -38,11 +32,11 @@ impl<T> Word for *mut T {
         Value::Pointer(self.cast())
     }
 
-    fn decode(value: Value) -> Self {
-        let Value::Pointer(ptr) = value else {
-            unreachable!("a pointer atomic has a pointer history")
-        };
-        ptr.cast()
+    fn decode(value: Value) -> Result<Self, String> {
+        match value {
+            Value::Pointer(ptr) => Ok(ptr.cast()),
+            Value::Bits(_) => Err("numeric history for pointer atomic".into()),
+        }
     }
 }
 
@@ -88,17 +82,21 @@ impl<P: Plain> Loc<'_, P> {
     }
 
     fn load(&self, at: At, order: Ordering) -> Option<P::Word> {
-        check_load(order);
         let kind = if order == Ordering::SeqCst { Kind::Also(FENCE) } else { Kind::Load };
         self.run(at, "load", kind, |rt, obj, real| {
-            rt.load(obj, order, at, real).map(P::Word::decode)
+            if !matches!(order, Relaxed | Ordering::Acquire | Ordering::SeqCst) {
+                return Err(format!("invalid load ordering: {order:?}"));
+            }
+            rt.load(obj, order, at, real).and_then(P::Word::decode)
         })
     }
 
     fn store(&self, at: At, value: P::Word, order: Ordering) -> Option<()> {
-        check_store(order);
         let kind = if order == Ordering::SeqCst { Kind::Also(FENCE) } else { Kind::Store };
         self.run(at, "store", kind, |rt, obj, real| {
+            if !matches!(order, Relaxed | Ordering::Release | Ordering::SeqCst) {
+                return Err(format!("invalid store ordering: {order:?}"));
+            }
             rt.store(obj, value.encode(), order, at, real)?;
             self.real.put(value);
             Ok(())
@@ -123,13 +121,16 @@ impl<P: Plain> Loc<'_, P> {
         self.run(at, what, kind, |rt, obj, real| {
             let new = Cell::new(None);
             let out = rt.rmw(obj, success, failure, at, real, |old| {
-                new.set(f(P::Word::decode(old)));
+                // On a mismatched history, do not publish. The failure returns
+                // this same word for outcome() to diagnose.
+                let Ok(old) = P::Word::decode(old) else { return None };
+                new.set(f(old));
                 new.get().map(Word::encode)
             })?;
             if let Some(new) = new.get() {
                 self.real.put(new);
             }
-            Ok(out.map(P::Word::decode).map_err(P::Word::decode))
+            P::Word::outcome(out)
         })
     }
 
@@ -146,7 +147,6 @@ impl<P: Plain> Loc<'_, P> {
         failure: Ordering,
         weak: bool,
     ) -> Option<Result<P::Word, P::Word>> {
-        check_failure(failure);
         let what = if weak { "compare_exchange_weak" } else { "compare_exchange" };
         let kind = if success == Ordering::SeqCst || failure == Ordering::SeqCst {
             Kind::Also(FENCE)
@@ -154,11 +154,14 @@ impl<P: Plain> Loc<'_, P> {
             Kind::Rmw
         };
         self.run(at, what, kind, |rt, obj, real| {
+            if !matches!(failure, Relaxed | Ordering::Acquire | Ordering::SeqCst) {
+                return Err(format!("invalid failure ordering: {failure:?}"));
+            }
             let out = rt.cas(obj, success, failure, at, real, current.encode(), new.encode(), weak)?;
             if out.is_ok() {
                 self.real.put(new);
             }
-            Ok(out.map(P::Word::decode).map_err(P::Word::decode))
+            P::Word::outcome(out)
         })
     }
 
@@ -177,10 +180,10 @@ impl<P: Plain> Loc<'_, P> {
     fn plain_write(&self, at: At) {
         let value = rt::with(|rt| {
             let obj = self.object(rt);
-            rt.plain_write(obj, at, self.real.get().encode())
+            rt.plain_write(obj, at, self.real.get().encode()).and_then(P::Word::decode)
         });
         match value {
-            Some(Ok(value)) => self.real.put(P::Word::decode(value)),
+            Some(Ok(value)) => self.real.put(value),
             Some(Err(found)) => rt::stop(found),
             None => {}
         }
@@ -190,10 +193,10 @@ impl<P: Plain> Loc<'_, P> {
     fn plain_read(&self, at: At) -> Option<P::Word> {
         let value = rt::with(|rt| {
             let obj = self.object(rt);
-            rt.plain_read(obj, at, self.real.get().encode())
+            rt.plain_read(obj, at, self.real.get().encode()).and_then(P::Word::decode)
         })?;
         match value {
-            Ok(value) => Some(P::Word::decode(value)),
+            Ok(value) => Some(value),
             Err(found) => rt::stop(found),
         }
     }
@@ -205,34 +208,13 @@ fn unwrap_either<W>(out: Result<W, W>) -> W {
     }
 }
 
-fn check_load(order: Ordering) {
-    assert!(
-        matches!(order, Relaxed | Ordering::Acquire | Ordering::SeqCst),
-        "invalid load ordering: {order:?}"
-    );
-}
-
-fn check_store(order: Ordering) {
-    assert!(
-        matches!(order, Relaxed | Ordering::Release | Ordering::SeqCst),
-        "invalid store ordering: {order:?}"
-    );
-}
-
-fn check_failure(order: Ordering) {
-    assert!(
-        matches!(order, Relaxed | Ordering::Acquire | Ordering::SeqCst),
-        "invalid failure ordering: {order:?}"
-    );
-}
-
 /// `std::sync::atomic::fence`. An SC fence is a schedule point (ordered with every SC access);
 /// the others act on the thread's own clocks alone, so where they run among other threads'
 /// operations changes nothing and they are not.
 #[track_caller]
 pub fn fence(order: Ordering) {
     if order == Ordering::Relaxed {
-        panic!("there is no such thing as a relaxed fence");
+        rt::stop("there is no such thing as a relaxed fence".into());
     }
     let at = Location::caller();
     let done = if order == Ordering::SeqCst {
@@ -257,18 +239,34 @@ pub fn fence(order: Ordering) {
 }
 
 macro_rules! atomic_int {
-    ($($(#[$attr:meta])* $name:ident($int:ty);)*) => {$(
+    ($($(#[$attr:meta])* $name:ident($int:ty, $wide:ty);)*) => {$(
+        impl Word for $int {
+            fn encode(self) -> Value {
+                // Widen with the same signedness, preserving sign extension in history.
+                Value::Bits(u64::from_ne_bytes((self as $wide).to_ne_bytes()))
+            }
+
+            fn decode(value: Value) -> Result<Self, String> {
+                let Value::Bits(bits) = value else {
+                    return Err("pointer history for numeric atomic".into());
+                };
+                let wide = <$wide>::from_ne_bytes(bits.to_ne_bytes());
+                <$int>::try_from(wide)
+                    .map_err(|_| format!("atomic history {wide} outside {}", stringify!($int)))
+            }
+        }
+
         impl Plain for imp::$name {
-            type Word = u64;
+            type Word = $int;
 
             #[inline]
-            fn get(&self) -> u64 {
-                self.load(Relaxed) as u64
+            fn get(&self) -> $int {
+                self.load(Relaxed)
             }
 
             #[inline]
-            fn put(&self, value: u64) {
-                self.store(value as $int, Relaxed);
+            fn put(&self, value: $int) {
+                self.store(value, Relaxed);
             }
         }
 
@@ -285,28 +283,28 @@ macro_rules! atomic_int {
             }
 
             fn loc(&self) -> Loc<'_, imp::$name> {
-                Loc { id: &self.id, real: &self.real, init: self.init as u64 }
+                Loc { id: &self.id, real: &self.real, init: self.init }
             }
 
             #[track_caller]
             pub fn load(&self, order: Ordering) -> $int {
                 match self.loc().load(Location::caller(), order) {
-                    Some(value) => value as $int,
+                    Some(value) => value,
                     None => self.real.load(order),
                 }
             }
 
             #[track_caller]
             pub fn store(&self, value: $int, order: Ordering) {
-                if self.loc().store(Location::caller(), value as u64, order).is_none() {
+                if self.loc().store(Location::caller(), value, order).is_none() {
                     self.real.store(value, order);
                 }
             }
 
             #[track_caller]
             pub fn swap(&self, value: $int, order: Ordering) -> $int {
-                match self.loc().swap(Location::caller(), value as u64, order) {
-                    Some(old) => old as $int,
+                match self.loc().swap(Location::caller(), value, order) {
+                    Some(old) => old,
                     None => self.real.swap(value, order),
                 }
             }
@@ -321,9 +319,9 @@ macro_rules! atomic_int {
             ) -> Result<$int, $int> {
                 let at = Location::caller();
                 match self.loc().compare_exchange(
-                    at, current as u64, new as u64, success, failure, false,
+                    at, current, new, success, failure, false,
                 ) {
-                    Some(out) => out.map(|it| it as $int).map_err(|it| it as $int),
+                    Some(out) => out,
                     None => self.real.compare_exchange(current, new, success, failure),
                 }
             }
@@ -339,81 +337,81 @@ macro_rules! atomic_int {
             ) -> Result<$int, $int> {
                 let at = Location::caller();
                 match self.loc().compare_exchange(
-                    at, current as u64, new as u64, success, failure, true,
+                    at, current, new, success, failure, true,
                 ) {
-                    Some(out) => out.map(|it| it as $int).map_err(|it| it as $int),
+                    Some(out) => out,
                     None => self.real.compare_exchange_weak(current, new, success, failure),
                 }
             }
 
             #[track_caller]
             pub fn fetch_add(&self, value: $int, order: Ordering) -> $int {
-                let f = |old: u64| (old as $int).wrapping_add(value) as u64;
+                let f = |old: $int| old.wrapping_add(value);
                 match self.loc().fetch(Location::caller(), "fetch_add", order, f) {
-                    Some(old) => old as $int,
+                    Some(old) => old,
                     None => self.real.fetch_add(value, order),
                 }
             }
 
             #[track_caller]
             pub fn fetch_sub(&self, value: $int, order: Ordering) -> $int {
-                let f = |old: u64| (old as $int).wrapping_sub(value) as u64;
+                let f = |old: $int| old.wrapping_sub(value);
                 match self.loc().fetch(Location::caller(), "fetch_sub", order, f) {
-                    Some(old) => old as $int,
+                    Some(old) => old,
                     None => self.real.fetch_sub(value, order),
                 }
             }
 
             #[track_caller]
             pub fn fetch_and(&self, value: $int, order: Ordering) -> $int {
-                let f = |old: u64| ((old as $int) & value) as u64;
+                let f = |old: $int| old & value;
                 match self.loc().fetch(Location::caller(), "fetch_and", order, f) {
-                    Some(old) => old as $int,
+                    Some(old) => old,
                     None => self.real.fetch_and(value, order),
                 }
             }
 
             #[track_caller]
             pub fn fetch_nand(&self, value: $int, order: Ordering) -> $int {
-                let f = |old: u64| (!((old as $int) & value)) as u64;
+                let f = |old: $int| !(old & value);
                 match self.loc().fetch(Location::caller(), "fetch_nand", order, f) {
-                    Some(old) => old as $int,
+                    Some(old) => old,
                     None => self.real.fetch_nand(value, order),
                 }
             }
 
             #[track_caller]
             pub fn fetch_or(&self, value: $int, order: Ordering) -> $int {
-                let f = |old: u64| ((old as $int) | value) as u64;
+                let f = |old: $int| old | value;
                 match self.loc().fetch(Location::caller(), "fetch_or", order, f) {
-                    Some(old) => old as $int,
+                    Some(old) => old,
                     None => self.real.fetch_or(value, order),
                 }
             }
 
             #[track_caller]
             pub fn fetch_xor(&self, value: $int, order: Ordering) -> $int {
-                let f = |old: u64| ((old as $int) ^ value) as u64;
+                let f = |old: $int| old ^ value;
                 match self.loc().fetch(Location::caller(), "fetch_xor", order, f) {
-                    Some(old) => old as $int,
+                    Some(old) => old,
                     None => self.real.fetch_xor(value, order),
                 }
             }
 
             #[track_caller]
             pub fn fetch_max(&self, value: $int, order: Ordering) -> $int {
-                let f = |old: u64| (old as $int).max(value) as u64;
+                let f = |old: $int| old.max(value);
                 match self.loc().fetch(Location::caller(), "fetch_max", order, f) {
-                    Some(old) => old as $int,
+                    Some(old) => old,
                     None => self.real.fetch_max(value, order),
                 }
             }
 
             #[track_caller]
             pub fn fetch_min(&self, value: $int, order: Ordering) -> $int {
-                let f = |old: u64| (old as $int).min(value) as u64;
+                let f = |old: $int| old.min(value);
                 match self.loc().fetch(Location::caller(), "fetch_min", order, f) {
-                    Some(old) => old as $int,
+                    Some(old) => old,
                     None => self.real.fetch_min(value, order),
                 }
             }
@@ -449,7 +447,7 @@ macro_rules! atomic_int {
             pub fn into_inner(self) -> $int {
                 let value = self.loc().plain_read(Location::caller());
                 match value {
-                    Some(value) => value as $int,
+                    Some(value) => value,
                     None => self.real.into_inner(),
                 }
             }
@@ -477,25 +475,25 @@ macro_rules! atomic_int {
 
 atomic_int! {
     /// `std::sync::atomic::AtomicU8`.
-    AtomicU8(u8);
+    AtomicU8(u8, u64);
     /// `std::sync::atomic::AtomicU16`.
-    AtomicU16(u16);
+    AtomicU16(u16, u64);
     /// `std::sync::atomic::AtomicU32`.
-    AtomicU32(u32);
+    AtomicU32(u32, u64);
     /// `std::sync::atomic::AtomicU64`.
-    AtomicU64(u64);
+    AtomicU64(u64, u64);
     /// `std::sync::atomic::AtomicUsize`.
-    AtomicUsize(usize);
+    AtomicUsize(usize, u64);
     /// `std::sync::atomic::AtomicI8`.
-    AtomicI8(i8);
+    AtomicI8(i8, i64);
     /// `std::sync::atomic::AtomicI16`.
-    AtomicI16(i16);
+    AtomicI16(i16, i64);
     /// `std::sync::atomic::AtomicI32`.
-    AtomicI32(i32);
+    AtomicI32(i32, i64);
     /// `std::sync::atomic::AtomicI64`.
-    AtomicI64(i64);
+    AtomicI64(i64, i64);
     /// `std::sync::atomic::AtomicIsize`.
-    AtomicIsize(isize);
+    AtomicIsize(isize, i64);
 }
 
 impl Plain for imp::AtomicBool {

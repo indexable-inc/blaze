@@ -88,10 +88,10 @@ impl<A: Allocator> Roots<A> {
 
     /// Each root's DER, in the order added.
     pub fn each(&self) -> impl Iterator<Item = &[u8]> {
-        let mut start = 0usize;
-        self.ends.iter().map(move |end| {
-            let der = &self.bytes[start..*end as usize];
-            start = *end as usize;
+        self.ends.iter().scan(0usize, move |start, &end| {
+            let Ok(end) = usize::try_from(end) else { return None };
+            let der = self.bytes.get(*start..end);
+            *start = end;
             der
         })
     }
@@ -110,7 +110,7 @@ impl<A: Allocator> Roots<A> {
         if self.holds(der) {
             return Ok(());
         }
-        if self.ends.len() >= MOST_ROOTS as usize {
+        if u32::try_from(self.ends.len()).map_err(|_| Over::Roots)? >= MOST_ROOTS {
             return Err(Over::Roots);
         }
         let end = self.bytes.len().checked_add(der.len()).ok_or(Over::Roots)?;

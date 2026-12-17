@@ -31,15 +31,15 @@ impl Aligned {
     pub(crate) fn copy(bytes: &[u8]) -> Aligned {
         // alloc: the copy, once per mapping made from bytes
         let mut blocks = vec![Block([0; 16]); crate::chunks_for(bytes.len(), 16)].into_boxed_slice();
-        for (block, chunk) in blocks.iter_mut().zip(bytes.chunks(16)) {
-            block.0[..chunk.len()].copy_from_slice(chunk);
+        for (dst, src) in crate::pod::bytes_of_slice_mut(&mut blocks).iter_mut().zip(bytes) {
+            *dst = *src;
         }
         Aligned { blocks, len: bytes.len() }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
-        debug_assert!(self.len <= self.blocks.len() * 16);
-        &crate::pod::bytes_of_slice(&self.blocks)[..self.len]
+        let bytes = crate::pod::bytes_of_slice(&self.blocks);
+        bytes.get(..self.len).unwrap_or(bytes)
     }
 }
 
@@ -261,8 +261,8 @@ mod unix {
 
     /// The `timespec` of `seconds` and `nanos` (below 10^9).
     pub(crate) fn timespec(seconds: blaze_sys::posix::types::time_t, nanos: u32) -> blaze_sys::Timespec {
-        debug_assert!(nanos < 1_000_000_000);
-        blaze_sys::Timespec { sec: seconds, nsec: i64::from(nanos) }
+        // Keep out-of-range values invalid and away from UTIME_NOW and UTIME_OMIT.
+        blaze_sys::Timespec { sec: seconds, nsec: i64::from(nanos.min(1_000_000_000)) }
     }
 
     /// The access and modification times of `path` (relative to the working directory, a link
@@ -302,7 +302,8 @@ mod unix {
     #[inline]
     pub(crate) fn stat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<proc::stat> {
         #[cfg(target_os = "linux")]
-        let flags = blaze_sys::linux::AtFlags::NO_FOLLOW.bits() as i32;
+        let flags = i32::try_from(blaze_sys::linux::AtFlags::NO_FOLLOW.bits())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         #[cfg(target_os = "macos")]
         let flags = blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW;
         retry_intr(|| proc::stat_at(
@@ -496,7 +497,10 @@ mod unix {
         // SAFETY: info is writable for the full RUSAGE_INFO_V4 structure.
         let read = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V4, (&raw mut info).cast()) };
         checked(read)?;
-        Ok((info.words[rusage_info_v4::FOOTPRINT], info.words[rusage_info_v4::MOST_FOOTPRINT]))
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let now = info.words.get(rusage_info_v4::FOOTPRINT).ok_or_else(invalid)?;
+        let most = info.words.get(rusage_info_v4::MOST_FOOTPRINT).ok_or_else(invalid)?;
+        Ok((*now, *most))
     }
 
     /// This process's physical footprint now and at most ([`footprint`] of itself).
@@ -515,8 +519,9 @@ mod unix {
         let mut bytes = [0u8; 256];
         let mut file = std::fs::File::open("/proc/self/statm")?;
         let read = retry_io(|| file.read(&mut bytes))?;
-        let text = core::str::from_utf8(&bytes[..read]).map_err(|_| invalid())?;
-        let pages: u64 = text.split_ascii_whitespace().nth(1).and_then(|n| n.parse().ok()).ok_or_else(invalid)?;
+        let text = core::str::from_utf8(bytes.get(..read).ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let pages: u64 = text.split_ascii_whitespace().nth(1).ok_or_else(invalid)?
+            .parse().map_err(|_| invalid())?;
         let page = blaze_mem::page_size() as u64;
         let usage = blaze_sys::linux::getrusage(blaze_sys::linux::Who::Process)
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;

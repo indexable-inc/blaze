@@ -88,18 +88,7 @@ impl<T> Flight<T> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn earliest(&self) -> Option<Nanos> {
-        let mut earliest: Option<Nanos> = None;
-        let waiting = self.waiting.as_slice();
-        let mut i = 0;
-        while i < waiting.len() {
-            let due = waiting[i].0;
-            earliest = Some(match earliest {
-                Some(cur) if cur <= due => cur,
-                Some(_) | None => due,
-            });
-            i += 1;
-        }
-        earliest
+        self.waiting.iter().map(|(due, _)| *due).min()
     }
 
     /// One of the answers due by `now`, chosen by the tape: calm is the one asked first. `None`

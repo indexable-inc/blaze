@@ -304,7 +304,7 @@ impl Requests {
 }
 
 #[cfg(unix)]
-pub(crate) use self::native::{release_holder, try_acquire_holder};
+pub(crate) use self::native::{put_back, release_holder, try_acquire_holder};
 
 #[cfg(unix)]
 pub use self::native::{Asked, Held};
@@ -451,13 +451,11 @@ mod native {
         }
     }
 
-    /// `old` back as `signal`'s disposition. It cannot fail: sigaction(2)'s errors are EFAULT
-    /// (both pointers here are to live values) and EINVAL ("an invalid signal was specified",
-    /// or SIGKILL or SIGSTOP), and `signal` is SIGINT, SIGQUIT or SIGTERM with a disposition
-    /// this process read for it; a failure would be a broken C library, stopped by name.
-    fn put_back(signal: c_int, old: &Action) {
+    /// Rollback and Drop must restore the remaining signals even if one restore fails.
+    pub(crate) fn put_back(signal: c_int, old: &Action) {
         if let Err(error) = sigaction(signal, Some(old)) {
-            panic!("{error}: putting back a disposition this process read for it");
+            use std::io::Write as _;
+            let _reported = writeln!(std::io::stderr(), "{error}: restoring signal disposition");
         }
     }
 

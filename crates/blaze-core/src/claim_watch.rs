@@ -140,40 +140,40 @@ impl<A: Allocator> ClaimWatch<A> {
 
     /// The claims in flight.
     pub fn live(&self) -> u32 {
-        self.live.len() as u32
+        u32::try_from(self.live.len()).unwrap_or(u32::MAX)
     }
 
     /// Task `by` claimed slot `at`, for a record of `kind`, at `now`.
     pub fn claimed(&mut self, at: At, by: TaskId, kind: u16, now: Nanos) -> Result<(), WatchError> {
-        let bucket = match self.find(at) {
+        let bucket = match self.find(at)? {
             Found::At(_) => return Err(WatchError::AlreadyWatched { at, by }),
             Found::Empty(bucket) => bucket,
         };
-        if self.live.len() as u32 >= self.cap {
+        let position = self.live();
+        if position >= self.cap {
             return Err(WatchError::Full { cap: self.cap, at });
         }
-        let position = self.live.len() as u32;
+        let entry = self.index.get_mut(bucket).ok_or(WatchError::Full { cap: self.cap, at })?;
         self.live
             .try_push(Watched { at, by, kind, since: now, named: false })
             .map_err(|_| WatchError::Memory { wanted: self.cap })?;
-        self.index[bucket] = position;
+        *entry = position;
         Ok(())
     }
 
     /// Slot `at` was published: its claim leaves the watch.
     pub fn published(&mut self, at: At) -> Result<(), WatchError> {
-        let Found::At(bucket) = self.find(at) else {
+        let Found::At(bucket) = self.find(at)? else {
             return Err(WatchError::NotWatched { at });
         };
-        let kind = self.live[self.index[bucket] as usize].kind;
-        self.remove(bucket);
+        let kind = self.remove(bucket, at)?;
         if self.plant == WatchPlant::ForgetOnPublishOfAnother {
             // The planted bug: every other claim of the kind goes too. Bounded: each round
             // removes one claim, and there are at most `cap`.
             for _ in 0..self.cap {
-                let Some(other) = self.live.iter().position(|w| w.kind == kind) else { break };
-                let Found::At(b) = self.find(self.live[other].at) else { break };
-                self.remove(b);
+                let Some(other) = self.live.iter().find(|w| w.kind == kind).map(|w| w.at) else { break };
+                let Found::At(b) = self.find(other)? else { return Err(WatchError::NotWatched { at: other }) };
+                self.remove(b, other)?;
             }
         }
         Ok(())
@@ -212,7 +212,8 @@ impl<A: Allocator> ClaimWatch<A> {
                     .map_err(|_| WatchError::Memory { wanted: count })?;
             }
         }
-        out[start..].sort_unstable_by_key(|h| (h.kind, h.at.0));
+        out.get_mut(start..).ok_or(WatchError::Memory { wanted: count })?
+            .sort_unstable_by_key(|h| (h.kind, h.at.0));
         Ok(())
     }
 
@@ -224,59 +225,65 @@ impl<A: Allocator> ClaimWatch<A> {
 
     /// The bucket holding `at`, or the empty bucket its probe ends at. Bounded: the index is at
     /// most half full, so a probe meets an empty bucket within its length.
-    fn find(&self, at: At) -> Found {
+    fn find(&self, at: At) -> Result<Found, WatchError> {
+        let missing = WatchError::NotWatched { at };
         let mask = self.index.len() - 1;
         let mut bucket = self.home(at);
         for _ in 0..self.index.len() {
-            let position = self.index[bucket];
+            let position = *self.index.get(bucket).ok_or(missing)?;
             if position == NO_ENTRY {
-                return Found::Empty(bucket);
+                return Ok(Found::Empty(bucket));
             }
-            if self.live[position as usize].at == at {
-                return Found::At(bucket);
+            if self.live.get(position as usize).ok_or(missing)?.at == at {
+                return Ok(Found::At(bucket));
             }
             bucket = (bucket + 1) & mask;
         }
-        unreachable!("the claim watch's index is at most half full, so a probe meets an empty bucket")
+        Err(WatchError::Full { cap: self.cap, at })
     }
 
     /// Removes the claim at `bucket` from the index (backward shift) and from `live` (swap with
     /// the last, whose bucket is then pointed at its new position).
-    fn remove(&mut self, bucket: usize) {
-        let position = self.index[bucket] as usize;
+    fn remove(&mut self, bucket: usize, at: At) -> Result<u16, WatchError> {
+        let missing = WatchError::NotWatched { at };
+        let original = *self.index.get(bucket).ok_or(missing)?;
+        let position = original as usize;
+        let kind = self.live.get(position).ok_or(missing)?.kind;
         let mask = self.index.len() - 1;
         // Backward shift: each later entry of the probe run that may sit in the hole moves in.
         let mut hole = bucket;
         let mut next = (hole + 1) & mask;
         for _ in 0..self.index.len() {
-            let moving = self.index[next];
+            let moving = *self.index.get(next).ok_or(missing)?;
             if moving == NO_ENTRY {
                 break;
             }
-            let home = self.home(self.live[moving as usize].at);
+            let home = self.home(self.live.get(moving as usize).ok_or(missing)?.at);
             // The entry may move back into the hole when the hole lies on its probe path, from
             // its home up to where it sits.
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
-                self.index[hole] = moving;
+                *self.index.get_mut(hole).ok_or(missing)? = moving;
                 hole = next;
             }
             next = (next + 1) & mask;
         }
-        self.index[hole] = NO_ENTRY;
+        *self.index.get_mut(hole).ok_or(missing)? = NO_ENTRY;
         self.live.remove_swap(position);
-        if position < self.live.len() {
+        if let Some(moved) = self.live.get(position) {
             // The last claim moved into `position`: point its bucket there.
-            let moved = self.live[position].at;
-            let old = self.live.len() as u32;
-            let mut b = self.home(moved);
+            let old = self.live();
+            let mut b = self.home(moved.at);
             for _ in 0..self.index.len() {
-                if self.index[b] == old {
-                    self.index[b] = position as u32;
-                    break;
+                let entry = self.index.get_mut(b).ok_or(missing)?;
+                if *entry == old {
+                    *entry = original;
+                    return Ok(kind);
                 }
                 b = (b + 1) & mask;
             }
+            return Err(WatchError::NotWatched { at: moved.at });
         }
+        Ok(kind)
     }
 }
 

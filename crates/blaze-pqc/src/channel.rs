@@ -143,7 +143,7 @@ pub enum ChannelError {
     InvalidPeerKey,
     /// Server's `SLH-DSA-SHAKE-128s` handshake signature failed verification.
     SignatureVerificationFailed,
-    /// Record AEAD tag verification (`AES-256-GCM` or `ChaCha20-Poly1305`) failed.
+    /// Record AEAD tag generation or verification failed.
     AuthenticationFailed,
     /// Record sequence number did not match the expected strictly monotonic counter.
     SequenceMismatch { expected: u64, got: u64 },
@@ -867,7 +867,10 @@ impl SecureChannel {
         let tag_dst = output_field::<CASCADED_TAG_LEN>(trailer, 0)?;
         let ct_buf = prefix.get_mut(RECORD_HEADER_LEN..).ok_or(ChannelError::MalformedFrame)?;
         ct_buf.copy_from_slice(plaintext);
-        let mut tag = self.tx.seal_in_place(nonce, &aad, ct_buf);
+        let mut tag = self.tx.try_seal_in_place(nonce, &aad, ct_buf).map_err(|_| {
+            zeroize_bytes(ct_buf);
+            ChannelError::AuthenticationFailed
+        })?;
         *tag_dst = tag;
         zeroize_bytes(&mut tag);
 

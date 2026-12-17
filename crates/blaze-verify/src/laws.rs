@@ -368,8 +368,7 @@ impl Witness {
     /// Returns the active slice of violating values (`values[..arity]`).
     #[inline]
     pub fn args(&self) -> &[i128] {
-        let n = usize::from(self.arity).min(3);
-        &self.values[..n]
+        self.values.get(..usize::from(self.arity)).unwrap_or(&self.values)
     }
 }
 
@@ -481,11 +480,8 @@ pub fn check_law_obligation<'id>(
         }),
         Verdict::Counterexample { model, steps_used, .. } => {
             let mut values = [0i128; 3];
-            let count = usize::from(arity).min(3);
-            let mut idx = 0usize;
-            while idx < count {
-                values[idx] = model.var_value(witness_vars[idx]).unwrap_or(0);
-                idx += 1;
+            for (slot, &var) in values.iter_mut().zip(witness_vars.iter()).take(usize::from(arity)) {
+                *slot = model.var_value(var).unwrap_or(0);
             }
             Ok(LawCheckResult::Counterexample(Witness {
                 law_name: ob.law.law_name,

@@ -106,8 +106,7 @@ impl Barrier {
         }
         self.told = Some(told);
         let mut at = 0;
-        while at < self.waiting.len() {
-            let Waiting { tag, mark, moves } = self.waiting[at];
+        while let Some(&Waiting { tag, mark, moves }) = self.waiting.get(at) {
             if self.passed(mark, moves) {
                 self.waiting.remove(at);
                 self.decisions.push(Decision::Told(tag));

@@ -178,8 +178,10 @@ impl<'a> InMemoryDirectNet<'a> {
             return false;
         };
         let removed = self.conns.remove_swap(idx);
-        if let Some(peer_idx) = removed.peer.and_then(|tok| self.find_conn_idx(tok)) {
-            self.conns[peer_idx].peer = None;
+        if let Some(tok) = removed.peer {
+            if let Some(peer) = self.conns.as_mut_slice().iter_mut().find(|conn| conn.token == tok) {
+                peer.peer = None;
+            }
         }
         true
     }
@@ -486,6 +488,16 @@ impl NativeDirectNet {
         Ok(index)
     }
 
+    fn insert_conn(&mut self, index: usize, stream: TcpStream) -> Result<u64, NetError> {
+        let tok = self.alloc_token();
+        let slot = self.conns.get_mut(index).ok_or_else(|| NetError::Io {
+            addr: None,
+            message: "reserved connection slot missing".into(),
+        })?;
+        *slot = Some((tok, stream));
+        Ok(tok)
+    }
+
     fn listener_ref(&self, token: u64) -> Result<&TcpListener, NetError> {
         self.listeners
             .iter()
@@ -536,8 +548,7 @@ impl DirectNetBackend for NativeDirectNet {
             match sock.accept() {
                 Ok((stream, peer)) => {
                     stream.set_nodelay(true).map_err(|e| Self::map_io_err(None, e))?;
-                    let tok = self.alloc_token();
-                    self.conns[index] = Some((tok, stream));
+                    let tok = self.insert_conn(index, stream)?;
                     return Ok((tok, Address::Tcp(peer)));
                 }
                 Err(e) if e.kind() == OsErrorKind::Interrupted => {
@@ -564,9 +575,7 @@ impl DirectNetBackend for NativeDirectNet {
             Some(share_address(addr)),
             OsError::from(OsErrorKind::Unsupported),
         ));
-        let tok = self.alloc_token();
-        self.conns[index] = Some((tok, stream));
-        Ok(tok)
+        self.insert_conn(index, stream)
     }
 
     #[inline(never)]
@@ -840,7 +849,12 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         let total = buf.len();
         let mut sent = 0usize;
         loop {
-            let remaining = &buf.as_slice()[sent..];
+            let Some(remaining) = buf.as_slice().get(sent..) else {
+                return Ok(Err(BufError {
+                    buf,
+                    error: NetError::Io { addr: None, message: "send exceeds DMA buffer".into() },
+                }));
+            };
             match self.backend.send(token, remaining) {
                 Ok(0) if total == 0 => return Ok(Ok(buf)),
                 Ok(0) => {
@@ -889,20 +903,23 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         if !pre_sized {
             buf.bytes.resize(want, 0);
         }
-        let error = match self.backend.recv(token, &mut buf.as_mut_slice()[..want]) {
-            Ok(filled) if filled <= want => {
-                if !pre_sized {
-                    buf.bytes.truncate(filled);
+        let result = match buf.as_mut_slice().get_mut(..want) {
+            Some(dst) => self.backend.recv(token, dst),
+            None => Err(NetError::Io { addr: None, message: "receive exceeds DMA buffer".into() }),
+        };
+        let error = match result {
+            Ok(n) => {
+                if let Some(filled) = ByteLen::completed(n, want) {
+                    if !pre_sized {
+                        buf.bytes.truncate(n);
+                    }
+                    return Ok(Ok(FilledBuf { buf, filled }));
                 }
-                return Ok(Ok(FilledBuf {
-                    buf,
-                    filled: ByteLen(u32::try_from(filled).expect("RECV_MOST fits in ByteLen")),
-                }));
+                NetError::Io {
+                    addr: None,
+                    message: "backend received more bytes than requested".into(),
+                }
             }
-            Ok(_) => NetError::Io {
-                addr: None,
-                message: "backend received more bytes than requested".into(),
-            },
             Err(error) => error,
         };
         if !pre_sized {

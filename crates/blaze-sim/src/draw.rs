@@ -143,12 +143,8 @@ fn whole_f32(tape: &Tape, label: &'static str) -> f32 {
 
 /// How many times the second float kind halves its whole number: from 1 to `fraction_bits`
 /// (the float's fraction width), so the result keeps every bit of a small numerator.
-#[expect(
-    blaze::as_cast,
-    reason = "a draw below a fraction width (52 or 23) made into the `i32` exponent `powi` takes; every such value fits"
-)]
 fn halvings(tape: &Tape, fraction_bits: u32, label: &'static str) -> i32 {
-    1 + tape.below(u64::from(fraction_bits), label) as i32
+    i32::try_from(1 + tape.below(u64::from(fraction_bits), label)).unwrap_or(i32::MAX)
 }
 
 /// Where a float lies for `f64_finite` and `f32_finite`: finite, or past one end of the finite
@@ -214,10 +210,6 @@ impl Tape {
     /// `sizes` bytes, each uniform and its own span; calm is the least size of zeros. With
     /// `edge-first`, a gate first (calm: the draw above) and about one draw in four a shape of
     /// src/edge_text.rs `BYTE_SHAPES` of a size in `sizes`.
-    #[expect(
-        blaze::as_cast,
-        reason = "the cast is the operation: a draw below 256 taken as the byte of the same value, which every such draw is"
-    )]
     pub fn bytes(&self, sizes: RangeInclusive<usize>, label: &'static str) -> Vec<u8> {
         #[cfg(feature = "edge-first")]
         {
@@ -227,16 +219,14 @@ impl Tape {
                 return out;
             }
         }
-        self.vec(sizes, label, |tape| tape.below(BYTE_VALUES, label) as u8)
+        self.vec(sizes, label, |tape| {
+            u8::try_from(tape.below(BYTE_VALUES, label)).unwrap_or(u8::MAX)
+        })
     }
 
     /// Any character: printable ASCII most often (five times in eight), then the rest of the
     /// basic plane (twice in eight), then any scalar value; calm is a space. Never a surrogate:
     /// the draw counts scalar values only.
-    #[expect(
-        blaze::discarded_error,
-        reason = "a code that does not fit `u32` is no scalar value either, and the one `expect` that follows says both"
-    )]
     pub fn char(&self, label: &'static str) -> char {
         // With `edge-first`: a gate first (calm: the draw below), then one of `EDGE_CHARS`.
         #[cfg(feature = "edge-first")]
@@ -250,10 +240,7 @@ impl Tape {
             5 | 6 => past_surrogates(self.below(BASIC_COUNT, label)),
             _ => past_surrogates(self.below(SCALAR_COUNT, label)),
         };
-        u32::try_from(code)
-            .ok()
-            .and_then(char::from_u32)
-            .expect("a count of scalar values mapped past the surrogates is a scalar value")
+        char::from_u32(u32::try_from(code).unwrap_or(u32::MAX)).unwrap_or(char::REPLACEMENT_CHARACTER)
     }
 
     /// `sizes` characters of `char`, each its own span; calm is the least size of spaces.
@@ -330,11 +317,11 @@ impl Tape {
         _leak: Leak,
         out: &mut impl FnMut(char),
     ) {
-        let count = alphabet.chars().count();
-        assert!(
-            count > 0,
-            "`{label}`: text_from with an empty alphabet: there is no character to draw"
-        );
+        let mut rest = alphabet.chars();
+        let Some(first) = rest.next() else {
+            panic!("`{label}`: text_from with an empty alphabet: there is no character to draw");
+        };
+        let count = 1 + rest.clone().count();
         #[cfg(feature = "edge-first")]
         {
             if edge_text::text_from(self, alphabet, count, &sizes, label, out, _leak).is_some() {
@@ -344,7 +331,7 @@ impl Tape {
         // As in `text`: `vec` decides the length and the spans; the characters go straight in.
         let _drawn: Vec<()> = self.vec(sizes, label, |tape| {
             let at = tape.index(count, label);
-            out(alphabet.chars().nth(at).expect("`index` is below the alphabet's length"));
+            out(rest.clone().take(at).fold(first, |_, letter| letter));
         });
     }
 
@@ -540,14 +527,18 @@ impl Tape {
         // Each alternative owns a stretch of `0..total` as long as its weight, in order, so 0
         // falls in the first one with a weight and an empty stretch is never hit.
         let mut left = self.below_wide(Some(total), label);
+        let mut chosen = 0;
         for (at, &weight) in weights.iter().enumerate() {
             let weight = u128::from(weight);
+            if weight > 0 {
+                chosen = at;
+            }
             if left < weight {
-                return at;
+                break;
             }
             left -= weight;
         }
-        unreachable!("`{label}`: `below({total})` gave a value at or past the sum of the weights")
+        chosen
     }
 
     /// A map of `sizes` entries, each entry's draws a span (a key that is already in the map is

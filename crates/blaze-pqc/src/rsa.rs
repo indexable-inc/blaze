@@ -54,26 +54,20 @@ impl BigUint {
         }
         let len = groups_of_eight(bytes.len());
         let mut num = Self::zero(len);
-        let mut idx = 0usize;
-        let mut end = bytes.len();
-        while end > 0 {
-            let start = end.saturating_sub(8);
-            let mut val = 0u64;
-            for &b in &bytes[start..end] {
-                val = (val << 8) | u64::from(b);
-            }
-            num.limbs[idx] = val;
-            idx += 1;
-            end = start;
+        for (limb, chunk) in num.limbs.iter_mut().zip(bytes.rchunks(8)) {
+            *limb = chunk.iter().fold(0u64, |val, &b| (val << 8) | u64::from(b));
         }
         Some(num)
     }
 
+    fn bits_msb(&self, width: usize) -> impl Iterator<Item = u64> + '_ {
+        self.limbs.iter().take(width.div_ceil(64)).rev()
+            .flat_map(|&word| (0..64).rev().map(move |shift| (word >> shift) & 1))
+            .skip((64 - width % 64) % 64)
+    }
+
     fn bit_len(&self) -> usize {
-        let mut i = self.len;
-        while i > 0 {
-            i -= 1;
-            let w = self.limbs[i];
+        for (i, &w) in self.limbs.iter().take(self.len).enumerate().rev() {
             if w != 0 {
                 return i * 64 + (64 - usize::try_from(w.leading_zeros()).unwrap_or(0));
             }
@@ -82,21 +76,21 @@ impl BigUint {
     }
 
     fn is_odd(&self) -> bool {
-        self.len > 0 && (self.limbs[0] & 1) == 1
+        self.len > 0 && self.limbs.first().is_some_and(|&word| word & 1 == 1)
     }
 
     fn ct_eq(&self, other: &Self) -> Choice {
         let mut diff = 0u64;
-        for i in 0..self.len.max(other.len) {
-            diff |= core::hint::black_box(self.limbs[i] ^ other.limbs[i]);
+        for (&a, &b) in self.limbs.iter().zip(&other.limbs).take(self.len.max(other.len)) {
+            diff |= core::hint::black_box(a ^ b);
         }
         Choice::from_u64_eq(diff, 0)
     }
 
     fn lt(&self, other: &Self) -> bool {
         let mut borrow = 0u64;
-        for i in 0..self.len.max(other.len) {
-            let (d, b1) = self.limbs[i].overflowing_sub(other.limbs[i]);
+        for (&a, &b) in self.limbs.iter().zip(&other.limbs).take(self.len.max(other.len)) {
+            let (d, b1) = a.overflowing_sub(b);
             let (_, b2) = d.overflowing_sub(borrow);
             borrow = u64::from(b1) | u64::from(b2);
         }
@@ -110,13 +104,10 @@ impl BigUint {
             return false;
         }
         out.fill(0);
-        let total = out.len();
-        for (i, dst) in out.iter_mut().enumerate() {
-            let byte_from_lsb = total - 1 - i;
-            let limb_idx = byte_from_lsb >> 3;
-            let shift = (byte_from_lsb & 7) * 8;
-            let word = if limb_idx < self.len { self.limbs[limb_idx] } else { 0 };
-            *dst = u8::try_from((word >> shift) & 0xff).unwrap_or(0);
+        for (dst, &word) in out.rchunks_mut(8).zip(self.limbs.iter().take(self.len)) {
+            for (byte, src) in dst.iter_mut().rev().zip(word.to_le_bytes()) {
+                *byte = src;
+            }
         }
         true
     }
@@ -148,12 +139,12 @@ impl MontCtx {
         if bit_len < 2 {
             return None;
         }
-        let n0_inv = compute_n0_inv(m.limbs[0]);
+        let n0_inv = compute_n0_inv(*m.limbs.first()?);
 
         // Compute R = 2^(64*n) mod m starting from 2^(bit_len - 1) (< m) with at most 64 doublings.
         let mut r = BigUint::zero(n);
         let top_bit = bit_len - 1;
-        r.limbs[top_bit >> 6] = 1u64 << (top_bit & 63);
+        *r.limbs.get_mut(top_bit >> 6)? = 1u64 << (top_bit & 63);
         let doublings = 64 * n - top_bit;
         for _ in 0..doublings {
             r = Self::add_mod_raw(&r, &r, m, n);
@@ -187,25 +178,25 @@ impl MontCtx {
     fn ct_cond_sub_raw(a: &mut BigUint, extra_carry: u64, m: &BigUint, n: usize) {
         let mut diff = [0u64; MAX_LIMBS];
         let mut borrow = 0u64;
-        for i in 0..n {
-            let (d1, b1) = a.limbs[i].overflowing_sub(m.limbs[i]);
+        for ((dst, &x), &y) in diff.iter_mut().zip(&a.limbs).zip(&m.limbs).take(n) {
+            let (d1, b1) = x.overflowing_sub(y);
             let (d2, b2) = d1.overflowing_sub(borrow);
-            diff[i] = d2;
+            *dst = d2;
             borrow = u64::from(b1) | u64::from(b2);
         }
         let do_sub = Choice::from_u64_nz(extra_carry | (borrow ^ 1));
-        for i in 0..n {
-            a.limbs[i] = do_sub.select_u64(diff[i], a.limbs[i]);
+        for (dst, &d) in a.limbs.iter_mut().zip(&diff).take(n) {
+            *dst = do_sub.select_u64(d, *dst);
         }
-        zeroize_u64(&mut diff[..n]);
+        zeroize_u64(&mut diff);
     }
 
     fn add_mod_raw(a: &BigUint, b: &BigUint, m: &BigUint, n: usize) -> BigUint {
         let mut out = BigUint::zero(n);
         let mut carry = 0u64;
-        for i in 0..n {
-            let sum = u128::from(a.limbs[i]) + u128::from(b.limbs[i]) + u128::from(carry);
-            out.limbs[i] = u128_lo(sum);
+        for ((dst, &x), &y) in out.limbs.iter_mut().zip(&a.limbs).zip(&b.limbs).take(n) {
+            let sum = u128::from(x) + u128::from(y) + u128::from(carry);
+            *dst = u128_lo(sum);
             carry = u128_hi(sum);
         }
         Self::ct_cond_sub_raw(&mut out, carry, m, n);
@@ -216,22 +207,22 @@ impl MontCtx {
         let n = self.n;
         let mut diff = [0u64; MAX_LIMBS];
         let mut borrow = 0u64;
-        for i in 0..n {
-            let (d1, b1) = a.limbs[i].overflowing_sub(b.limbs[i]);
+        for ((dst, &x), &y) in diff.iter_mut().zip(&a.limbs).zip(&b.limbs).take(n) {
+            let (d1, b1) = x.overflowing_sub(y);
             let (d2, b2) = d1.overflowing_sub(borrow);
-            diff[i] = d2;
+            *dst = d2;
             borrow = u64::from(b1) | u64::from(b2);
         }
         let add_m = Choice::from_u64_nz(borrow);
         let mut out = BigUint::zero(n);
         let mut carry = 0u64;
-        for i in 0..n {
-            let mi = add_m.select_u64(self.m.limbs[i], 0);
-            let sum = u128::from(diff[i]) + u128::from(mi) + u128::from(carry);
-            out.limbs[i] = u128_lo(sum);
+        for ((dst, &d), &m) in out.limbs.iter_mut().zip(&diff).zip(&self.m.limbs).take(n) {
+            let mi = add_m.select_u64(m, 0);
+            let sum = u128::from(d) + u128::from(mi) + u128::from(carry);
+            *dst = u128_lo(sum);
             carry = u128_hi(sum);
         }
-        zeroize_u64(&mut diff[..n]);
+        zeroize_u64(&mut diff);
         out
     }
 
@@ -241,32 +232,33 @@ impl MontCtx {
         let mut t = BigUint::zero(n);
         let mut t_hi = 0u64;
 
-        for i in 0..n {
-            let ai = u128::from(a.limbs[i]);
+        for &word in a.limbs.iter().take(n) {
+            let ai = u128::from(word);
             let mut carry = 0u64;
-            for j in 0..n {
-                let prod = ai * u128::from(b.limbs[j])
-                    + u128::from(t.limbs[j])
-                    + u128::from(carry);
-                t.limbs[j] = u128_lo(prod);
+            for (dst, &bj) in t.limbs.iter_mut().zip(&b.limbs).take(n) {
+                let prod = ai * u128::from(bj) + u128::from(*dst) + u128::from(carry);
+                *dst = u128_lo(prod);
                 carry = u128_hi(prod);
             }
             let sum_hi = u128::from(t_hi) + u128::from(carry);
             let t_n = u128_lo(sum_hi);
             let t_n1 = u128_hi(sum_hi);
 
-            let u = u128::from(t.limbs[0].wrapping_mul(self.n0_inv));
-            let first = u * u128::from(self.m.limbs[0]) + u128::from(t.limbs[0]);
+            // Keep the previous slot to write the shifted reduction in place.
+            let [mut_low, rest @ ..] = &mut t.limbs;
+            let [m0, tail @ ..] = &self.m.limbs;
+            let mut low = mut_low;
+            let u = u128::from(low.wrapping_mul(self.n0_inv));
+            let first = u * u128::from(*m0) + u128::from(*low);
             let mut red_carry = u128_hi(first);
-            for k in 1..n {
-                let prod = u * u128::from(self.m.limbs[k])
-                    + u128::from(t.limbs[k])
-                    + u128::from(red_carry);
-                t.limbs[k - 1] = u128_lo(prod);
+            for (next, &mk) in rest.iter_mut().zip(tail).take(n - 1) {
+                let prod = u * u128::from(mk) + u128::from(*next) + u128::from(red_carry);
+                *low = u128_lo(prod);
                 red_carry = u128_hi(prod);
+                low = next;
             }
             let hi_sum = u128::from(t_n) + u128::from(red_carry);
-            t.limbs[n - 1] = u128_lo(hi_sum);
+            *low = u128_lo(hi_sum);
             t_hi = t_n1.wrapping_add(u128_hi(hi_sum));
         }
 
@@ -278,18 +270,15 @@ impl MontCtx {
     fn pow_mod_public(&self, base: &BigUint, exp: &BigUint) -> BigUint {
         let base_m = self.mont_mul(base, &self.r2);
         let mut acc = self.r.clone();
-        let bits = exp.bit_len();
-        let mut i = bits;
-        while i > 0 {
-            i -= 1;
+        for bit in exp.bits_msb(exp.bit_len()) {
             acc = self.mont_mul(&acc, &acc);
-            let bit = (exp.limbs[i >> 6] >> (i & 63)) & 1;
             if bit == 1 {
                 acc = self.mont_mul(&acc, &base_m);
             }
         }
         let mut one = BigUint::zero(self.n);
-        one.limbs[0] = 1;
+        let [unit, ..] = &mut one.limbs;
+        *unit = 1;
         self.mont_mul(&acc, &one)
     }
 
@@ -297,32 +286,28 @@ impl MontCtx {
     fn pow_mod_ct(&self, base: &BigUint, exp: &BigUint, exp_bits: usize) -> BigUint {
         let base_m = self.mont_mul(base, &self.r2);
         let mut acc = self.r.clone();
-        let mut i = exp_bits;
-        while i > 0 {
-            i -= 1;
+        for digit in exp.bits_msb(exp_bits) {
             acc = self.mont_mul(&acc, &acc);
-            let bit = Choice::from_u64_nz((exp.limbs[i >> 6] >> (i & 63)) & 1);
+            let bit = Choice::from_u64_nz(digit);
             let mul = self.mont_mul(&acc, &base_m);
-            for j in 0..self.n {
-                acc.limbs[j] = bit.select_u64(mul.limbs[j], acc.limbs[j]);
+            for (dst, &word) in acc.limbs.iter_mut().zip(&mul.limbs).take(self.n) {
+                *dst = bit.select_u64(word, *dst);
             }
         }
         let mut one = BigUint::zero(self.n);
-        one.limbs[0] = 1;
+        let [unit, ..] = &mut one.limbs;
+        *unit = 1;
         self.mont_mul(&acc, &one)
     }
 
     /// Binary reduction also works for the even moduli p-1 and q-1.
     fn reduce_wide(x: &BigUint, modulus: &BigUint) -> BigUint {
         let mut rem = BigUint::zero(modulus.len);
-        let mut i = x.len * 64;
-        while i > 0 {
-            i -= 1;
-            let in_bit = (x.limbs[i >> 6] >> (i & 63)) & 1;
+        for in_bit in x.bits_msb(x.len * 64) {
             let mut carry = in_bit;
-            for j in 0..modulus.len {
-                let next_carry = rem.limbs[j] >> 63;
-                rem.limbs[j] = (rem.limbs[j] << 1) | carry;
+            for word in rem.limbs.iter_mut().take(modulus.len) {
+                let next_carry = *word >> 63;
+                *word = (*word << 1) | carry;
                 carry = next_carry;
             }
             Self::ct_cond_sub_raw(&mut rem, carry, modulus, modulus.len);
@@ -334,31 +319,26 @@ impl MontCtx {
 /// Schoolbook `a * b + c` where `a` and `b` have <= `MAX_LIMBS / 2` limbs (used in CRT recombination).
 fn mul_add_wide(a: &BigUint, b: &BigUint, add: &BigUint, out_len: usize) -> BigUint {
     let mut out = BigUint::zero(out_len);
-    for i in 0..a.len {
-        let ai = u128::from(a.limbs[i]);
+    for (i, &word) in a.limbs.iter().take(a.len).enumerate() {
+        let ai = u128::from(word);
         let mut carry = 0u64;
-        for j in 0..b.len {
-            let idx = i + j;
-            if idx < out_len {
-                let prod = ai * u128::from(b.limbs[j])
-                    + u128::from(out.limbs[idx])
-                    + u128::from(carry);
-                out.limbs[idx] = u128_lo(prod);
-                carry = u128_hi(prod);
-            }
+        let mut row = out.limbs.iter_mut().take(out_len).skip(i);
+        for (dst, &bj) in row.by_ref().take(b.len).zip(&b.limbs) {
+            let prod = ai * u128::from(bj) + u128::from(*dst) + u128::from(carry);
+            *dst = u128_lo(prod);
+            carry = u128_hi(prod);
         }
         // No earlier row reached this limb. The product fits by the
         // factor width bound at import and h*q + m2 < p*q at signing.
-        let pos = i + b.len;
-        if pos < out_len {
-            out.limbs[pos] = carry;
+        if let Some(dst) = row.next() {
+            *dst = carry;
         }
     }
     let mut carry = 0u64;
-    for i in 0..out_len {
-        let av = if i < add.len { add.limbs[i] } else { 0 };
-        let sum = u128::from(out.limbs[i]) + u128::from(av) + u128::from(carry);
-        out.limbs[i] = u128_lo(sum);
+    let addends = add.limbs.iter().copied().take(add.len).chain(core::iter::repeat(0));
+    for (dst, av) in out.limbs.iter_mut().take(out_len).zip(addends) {
+        let sum = u128::from(*dst) + u128::from(av) + u128::from(carry);
+        *dst = u128_lo(sum);
         carry = u128_hi(sum);
     }
     out
@@ -403,7 +383,7 @@ impl RsaHash {
         }
     }
 
-    fn hash_parts(self, parts: &[&[u8]], out: &mut [u8; 64]) -> usize {
+    fn hash_parts(self, parts: &[&[u8]], out: &mut [u8]) {
         match self {
             Self::Sha256 => {
                 let mut h = Sha256::new();
@@ -411,9 +391,10 @@ impl RsaHash {
                     h.update(p);
                 }
                 let mut d = h.finish();
-                out[..32].copy_from_slice(&d);
+                for (dst, &byte) in out.iter_mut().zip(&d) {
+                    *dst = byte;
+                }
                 zeroize_bytes(&mut d);
-                32
             }
             Self::Sha384 => {
                 let mut h = Sha384::new();
@@ -421,9 +402,10 @@ impl RsaHash {
                     h.update(p);
                 }
                 let mut d = h.finalize();
-                out[..48].copy_from_slice(&d);
+                for (dst, &byte) in out.iter_mut().zip(&d) {
+                    *dst = byte;
+                }
                 zeroize_bytes(&mut d);
-                48
             }
             Self::Sha512 => {
                 let mut h = Sha512::new();
@@ -431,27 +413,41 @@ impl RsaHash {
                     h.update(p);
                 }
                 let mut d = h.finalize();
-                out[..64].copy_from_slice(&d);
+                for (dst, &byte) in out.iter_mut().zip(&d) {
+                    *dst = byte;
+                }
                 zeroize_bytes(&mut d);
-                64
             }
         }
     }
 
-    /// XOR `MGF1(self, seed, buf.len())` into `buf` (RFC 8017 Appendix B.2.1).
+    /// Shared EMSA-PKCS1-v1_5 encoding for signing and verification.
+    fn encode_v15(self, message: &[u8], em: &mut [u8]) -> Option<()> {
+        let prefix = self.digest_info_prefix();
+        let t_len = prefix.len() + self.digest_len();
+        if em.len() < t_len + 11 {
+            return None;
+        }
+        let (padding, info) = em.split_at_mut(em.len() - t_len);
+        let [zero, one, ps @ .., delimiter] = padding else { return None };
+        *zero = 0;
+        *one = 1;
+        ps.fill(0xff);
+        *delimiter = 0;
+        let (header, digest) = info.split_at_mut(prefix.len());
+        header.copy_from_slice(prefix);
+        self.hash_parts(&[message], digest);
+        Some(())
+    }
+
+    /// XOR MGF1 into the buffer (RFC 8017 Appendix B.2.1).
     fn mgf1_xor(self, seed: &[u8], buf: &mut [u8]) {
-        let mut counter = 0u32;
         let mut digest = [0u8; 64];
-        let mut offset = 0usize;
-        while offset < buf.len() {
-            let ctr_be = counter.to_be_bytes();
-            let dlen = self.hash_parts(&[seed, &ctr_be], &mut digest);
-            let take = (buf.len() - offset).min(dlen);
-            for (dst, &m) in buf[offset..offset + take].iter_mut().zip(digest[..take].iter()) {
+        for (counter, chunk) in (0u32..).zip(buf.chunks_mut(self.digest_len())) {
+            self.hash_parts(&[seed, &counter.to_be_bytes()], &mut digest);
+            for (dst, &m) in chunk.iter_mut().zip(&digest) {
                 *dst ^= m;
             }
-            offset += take;
-            counter = counter.wrapping_add(1);
         }
         zeroize_bytes(&mut digest);
     }
@@ -527,30 +523,16 @@ impl RsaPublicKey {
         }
         let m = self.mont.pow_mod_public(&sig_int, &self.e);
         let mut em = [0u8; MAX_RSA_BYTES];
-        let em_slice = &mut em[..self.mod_bytes];
+        let Some(em_slice) = em.get_mut(..self.mod_bytes) else { return false };
         if !m.to_be_bytes_padded(em_slice) {
             return false;
         }
 
-        let prefix = hash.digest_info_prefix();
-        let mut digest = [0u8; 64];
-        let h_len = hash.hash_parts(&[message], &mut digest);
-        let t_len = prefix.len() + h_len;
-        if self.mod_bytes < t_len + 11 {
-            zeroize_bytes(&mut digest);
+        let mut expected = [0u8; MAX_RSA_BYTES];
+        let Some(exp_slice) = expected.get_mut(..self.mod_bytes) else { return false };
+        if hash.encode_v15(message, exp_slice).is_none() {
             return false;
         }
-        let ps_len = self.mod_bytes - t_len - 3;
-
-        let mut expected = [0u8; MAX_RSA_BYTES];
-        let exp_slice = &mut expected[..self.mod_bytes];
-        exp_slice[0] = 0x00;
-        exp_slice[1] = 0x01;
-        exp_slice[2..2 + ps_len].fill(0xff);
-        exp_slice[2 + ps_len] = 0x00;
-        exp_slice[3 + ps_len..3 + ps_len + prefix.len()].copy_from_slice(prefix);
-        exp_slice[3 + ps_len + prefix.len()..].copy_from_slice(&digest[..h_len]);
-        zeroize_bytes(&mut digest);
 
         let valid = ct_eq_bytes(em_slice, exp_slice);
         zeroize_bytes(exp_slice);
@@ -579,40 +561,40 @@ impl RsaPublicKey {
         }
 
         let mut em = [0u8; MAX_RSA_BYTES];
-        let em_slice = &mut em[..em_len];
+        let Some(em_slice) = em.get_mut(..em_len) else { return false };
         if !m.to_be_bytes_padded(em_slice) {
             return false;
         }
-        let trailer = Choice::from_u8_eq(em_slice[em_len - 1], 0xbc);
+        let Some((last, body)) = em_slice.split_last_mut() else { return false };
+        let trailer = Choice::from_u8_eq(*last, 0xbc);
 
-        let db_len = em_len - h_len - 1;
+        // The length check above leaves at least a delimiter and salt before H.
+        let (db, h) = body.split_at_mut(em_len - h_len - 1);
         let unused_bits = 8 * em_len - em_bits;
         let top_mask = 0xffu8 >> unused_bits;
-        let high_bits = Choice::from_u8_eq(em_slice[0] & !top_mask, 0);
+        let Some(&first) = db.first() else { return false };
+        let high_bits = Choice::from_u8_eq(first & !top_mask, 0);
+        hash.mgf1_xor(h, db);
+        let Some(top) = db.first_mut() else { return false };
+        *top &= top_mask;
 
-        let mut db = [0u8; MAX_RSA_BYTES];
-        let db_slice = &mut db[..db_len];
-        db_slice.copy_from_slice(&em_slice[..db_len]);
-        let h = &em_slice[db_len..db_len + h_len];
-        hash.mgf1_xor(h, db_slice);
-        db_slice[0] &= top_mask;
-
-        let ps_len = em_len - h_len - s_len - 2;
-        let mut padding = Choice::from_u8_eq(db_slice[ps_len], 1);
-        for &byte in &db_slice[..ps_len] {
+        let (padded, salt) = db.split_at(db.len() - s_len);
+        let Some((&marker, ps)) = padded.split_last() else { return false };
+        let mut padding = Choice::from_u8_eq(marker, 1);
+        for &byte in ps {
             padding = padding.and(Choice::from_u8_eq(byte, 0));
         }
-        let salt = &db_slice[ps_len + 1..];
 
         let mut m_hash = [0u8; 64];
-        let _ = hash.hash_parts(&[message], &mut m_hash);
         let mut h_prime = [0u8; 64];
-        let _ = hash.hash_parts(&[&[0u8; 8], &m_hash[..h_len], salt], &mut h_prime);
+        let Some(m) = m_hash.get_mut(..h_len) else { return false };
+        let Some(expected) = h_prime.get_mut(..h_len) else { return false };
+        hash.hash_parts(&[message], m);
+        hash.hash_parts(&[&[0u8; 8], m, salt], expected);
 
-        let valid = trailer.and(high_bits).and(padding).and(ct_eq_bytes(&h_prime[..h_len], h));
+        let valid = trailer.and(high_bits).and(padding).and(ct_eq_bytes(expected, h));
         zeroize_bytes(&mut m_hash);
         zeroize_bytes(&mut h_prime);
-        zeroize_bytes(db_slice);
         zeroize_bytes(em_slice);
         valid.declassify_bool()
     }
@@ -721,13 +703,15 @@ impl RsaSigningKey {
         }
 
         let mut one = BigUint::zero(1);
-        one.limbs[0] = 1;
+        let [unit, ..] = &mut one.limbs;
+        *unit = 1;
         for (factor, exponent) in [(&p, &dp), (&q, &dq)] {
             if !one.lt(factor) || !exponent.lt(factor) {
                 return Err(InvalidRsaKey);
             }
             let mut order = (*factor).clone();
-            order.limbs[0] -= 1; // The factor is odd and greater than one.
+            let [low, ..] = &mut order.limbs;
+            *low -= 1; // The factor is odd and greater than one.
             let residue = MontCtx::reduce_wide(&d, &order);
             let reduced_e = MontCtx::reduce_wide(&e, &order);
             let product = mul_add_wide(&reduced_e, exponent, &zero, 2 * factor.len);
@@ -774,7 +758,7 @@ impl RsaSigningKey {
     /// DER-encoded PKCS#1 `RSAPublicKey` (suitable for SPKI `subjectPublicKey`).
     #[must_use]
     pub fn public_key_pkcs1_der(&self) -> &[u8] {
-        &self.pub_key_der_buf[..self.pub_key_der_len]
+        self.pub_key_der_buf.get(..self.pub_key_der_len).unwrap_or_default()
     }
 
     /// Modulus length in bytes (`256` for RSA-2048, `512` for RSA-4096, etc.).
@@ -801,7 +785,8 @@ impl RsaSigningKey {
         let qinv_m = self.p_mont.mont_mul(&self.qinv, &self.p_mont.r2);
         let h_m = self.p_mont.mont_mul(&diff_m, &qinv_m);
         let mut one = BigUint::zero(self.p_mont.n);
-        one.limbs[0] = 1;
+        let [unit, ..] = &mut one.limbs;
+        *unit = 1;
         let h = self.p_mont.mont_mul(&h_m, &one);
 
         let s = mul_add_wide(&h, &self.q_mont.m, &m2, self.pub_mont.n);
@@ -820,29 +805,11 @@ impl RsaSigningKey {
     /// Sign `message` with RSASSA-PKCS1-v1_5 into `out[..self.modulus_len()]`.
     pub fn sign_pkcs1v15(&self, hash: RsaHash, message: &[u8], out: &mut [u8]) -> Result<usize, InvalidRsaKey> {
         let k = self.mod_bytes;
-        if out.len() < k {
-            return Err(InvalidRsaKey);
-        }
-        let prefix = hash.digest_info_prefix();
-        let mut digest = [0u8; 64];
-        let h_len = hash.hash_parts(&[message], &mut digest);
-        let t_len = prefix.len() + h_len;
-        if k < t_len + 11 {
-            zeroize_bytes(&mut digest);
-            return Err(InvalidRsaKey);
-        }
-        let ps_len = k - t_len - 3;
+        let signature = out.get_mut(..k).ok_or(InvalidRsaKey)?;
         let mut em = [0u8; MAX_RSA_BYTES];
-        let em_slice = &mut em[..k];
-        em_slice[0] = 0x00;
-        em_slice[1] = 0x01;
-        em_slice[2..2 + ps_len].fill(0xff);
-        em_slice[2 + ps_len] = 0x00;
-        em_slice[3 + ps_len..3 + ps_len + prefix.len()].copy_from_slice(prefix);
-        em_slice[3 + ps_len + prefix.len()..].copy_from_slice(&digest[..h_len]);
-        zeroize_bytes(&mut digest);
-
-        let res = self.raw_private_op(em_slice, &mut out[..k]);
+        let em_slice = em.get_mut(..k).ok_or(InvalidRsaKey)?;
+        hash.encode_v15(message, em_slice).ok_or(InvalidRsaKey)?;
+        let res = self.raw_private_op(em_slice, signature);
         zeroize_bytes(em_slice);
         res?;
         Ok(k)
@@ -859,7 +826,8 @@ impl RsaSigningKey {
     ) -> Result<usize, InvalidRsaKey> {
         let k = self.mod_bytes;
         let h_len = hash.digest_len();
-        if out.len() < k || salt.len() != h_len {
+        let signature = out.get_mut(..k).ok_or(InvalidRsaKey)?;
+        if salt.len() != h_len {
             return Err(InvalidRsaKey);
         }
         let em_bits = self.mod_bits - 1;
@@ -869,27 +837,25 @@ impl RsaSigningKey {
         }
 
         let mut m_hash = [0u8; 64];
-        let _ = hash.hash_parts(&[message], &mut m_hash);
-        let mut h = [0u8; 64];
-        let _ = hash.hash_parts(&[&[0u8; 8], &m_hash[..h_len], salt], &mut h);
-
-        let db_len = em_len - h_len - 1;
-        let ps_len = em_len - h_len - salt.len() - 2;
+        let m = m_hash.get_mut(..h_len).ok_or(InvalidRsaKey)?;
         let mut em = [0u8; MAX_RSA_BYTES];
-        let em_slice = &mut em[..em_len];
-        em_slice[..ps_len].fill(0x00);
-        em_slice[ps_len] = 0x01;
-        em_slice[ps_len + 1..db_len].copy_from_slice(salt);
-        hash.mgf1_xor(&h[..h_len], &mut em_slice[..db_len]);
+        let em_slice = em.get_mut(..em_len).ok_or(InvalidRsaKey)?;
+        let (trailer, body) = em_slice.split_last_mut().ok_or(InvalidRsaKey)?;
+        *trailer = 0xbc;
+        // The length check above leaves at least a delimiter and salt before H.
+        let (db, h) = body.split_at_mut(em_len - h_len - 1);
+        let (padded, salt_out) = db.split_at_mut(db.len() - salt.len());
+        *padded.last_mut().ok_or(InvalidRsaKey)? = 1;
+        salt_out.copy_from_slice(salt);
 
-        let unused_bits = 8 * em_len - em_bits;
-        em_slice[0] &= 0xffu8 >> unused_bits;
-        em_slice[db_len..db_len + h_len].copy_from_slice(&h[..h_len]);
-        em_slice[em_len - 1] = 0xbc;
-        zeroize_bytes(&mut h);
+        hash.hash_parts(&[message], m);
+        hash.hash_parts(&[&[0u8; 8], m, salt], h);
         zeroize_bytes(&mut m_hash);
+        hash.mgf1_xor(h, db);
+        let unused_bits = 8 * em_len - em_bits;
+        *db.first_mut().ok_or(InvalidRsaKey)? &= 0xffu8 >> unused_bits;
 
-        let res = self.raw_private_op(em_slice, &mut out[..k]);
+        let res = self.raw_private_op(em_slice, signature);
         zeroize_bytes(em_slice);
         res?;
         Ok(k)
@@ -914,14 +880,14 @@ fn write_der_len(len: usize, out: &mut [u8], pos: &mut usize) -> Option<()> {
 }
 
 fn der_uint_encoded_len(bytes: &[u8]) -> usize {
-    let pad = usize::from(!bytes.is_empty() && (bytes[0] & 0x80) != 0);
+    let pad = usize::from(bytes.first().is_some_and(|&b| b & 0x80 != 0));
     let body = bytes.len() + pad;
     let len_hdr = if body < 128 { 1 } else if body < 256 { 2 } else { 3 };
     1 + len_hdr + body
 }
 
 fn write_der_uint(bytes: &[u8], out: &mut [u8], pos: &mut usize) -> Option<()> {
-    let pad = usize::from(!bytes.is_empty() && (bytes[0] & 0x80) != 0);
+    let pad = usize::from(bytes.first().is_some_and(|&b| b & 0x80 != 0));
     *out.get_mut(*pos)? = 0x02;
     *pos += 1;
     write_der_len(bytes.len() + pad, out, pos)?;

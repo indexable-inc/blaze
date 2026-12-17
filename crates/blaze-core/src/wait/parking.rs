@@ -444,14 +444,7 @@ fn answers<K: Futex + Sync>(
     token: bool,
     held: bool,
 ) -> bool {
-    let mut unparks = false;
-    let mut at = 0;
-    while at < schedule.len() {
-        if schedule[at].second {
-            unparks = true;
-        }
-        at += 1;
-    }
+    let unparks = schedule.iter().any(|step| step.second);
     let word = AtomicU32::new(match held {
         true => NOTIFIED,
         false => EMPTY,

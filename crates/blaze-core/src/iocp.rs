@@ -251,9 +251,12 @@ impl Request {
         let pending = match op {
             Op::Read { raw, bytes, at, want, .. } => {
                 let filled = bytes.len();
-                let rest = (*want - filled).min(bytes.capacity() - filled);
+                let rest = want.checked_sub(filled)
+                    .ok_or_else(|| io::Error::other("read exceeded its requested length"))?
+                    .min(bytes.capacity() - filled);
                 let into = bytes.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-                let overlapped = head.reset(*at + filled as u64);
+                let overlapped = head.reset(at.checked_add(filled as u64)
+                    .ok_or_else(|| io::Error::other("read offset overflow"))?);
                 // SAFETY: an open overlapped handle (the file's, open while the request is on
                 // it), the `Vec`'s spare room of at least `rest` bytes, which the kernel only
                 // writes, and an `OVERLAPPED`, both in the request's entry, which is kept until
@@ -264,9 +267,15 @@ impl Request {
                 });
             }
             Op::Write { raw, bytes, at, put, .. } => {
-                let rest = &bytes[*put..];
+                let rest = bytes.get(*put..)
+                    .ok_or_else(|| io::Error::other("invalid write position"))?;
                 // All ones: at the end of the file, wherever that is when it is written.
-                let overlapped = head.reset(at.map_or(u64::MAX, |at| at + *put as u64));
+                let offset = match at {
+                    Some(start) => start.checked_add(*put as u64)
+                        .ok_or_else(|| io::Error::other("write offset overflow"))?,
+                    None => u64::MAX,
+                };
+                let overlapped = head.reset(offset);
                 // SAFETY: as for a read; the bytes are only read.
                 return sys::started(unsafe {
                     WriteFile(
@@ -290,14 +299,15 @@ impl Request {
                     ReadFile(
                         handle_of(pipe),
                         buffer.ptr(),
-                        BUFFER as u32,
+                        len(BUFFER),
                         core::ptr::null_mut(),
                         overlapped,
                     )
                 })
             }
             Op::Input { pipe, bytes, put, .. } | Op::Frames { pipe, frame: bytes, put, .. } => {
-                let rest = &bytes[*put..];
+                let rest = bytes.get(*put..)
+                    .ok_or_else(|| io::Error::other("invalid write position"))?;
                 let overlapped = head.reset(0);
                 // SAFETY: as for a write.
                 sys::pending(unsafe {
@@ -322,7 +332,9 @@ impl Request {
             }
             // SAFETY: as for a receive; the bytes are the op's, unwritten until it ends.
             Op::Send { socket, bytes, put, .. } => unsafe {
-                net::send(*socket, &bytes[*put..], head.reset(0))
+                let rest = bytes.get(*put..)
+                    .ok_or_else(|| io::Error::other("invalid send position"))?;
+                net::send(*socket, rest, head.reset(0))
             },
             Op::Connect { .. } => Err(io::Error::other("a connect cannot be issued twice")),
         };
@@ -340,7 +352,7 @@ impl Request {
 
 /// A length as a call takes one: a step moves at most this much, and the next asks for the rest.
 fn len(bytes: usize) -> u32 {
-    bytes.min(u32::MAX as usize) as u32
+    u32::try_from(bytes).unwrap_or(u32::MAX)
 }
 
 /// What the end of a request's step comes to.
@@ -739,7 +751,9 @@ impl Iocp {
             let Some(request) = self.requests.get_mut(id) else { return };
             let result = match request.ask() {
                 Ok(false) => return,
-                Ok(true) => request.head.result().map_err(|code| io::Error::from_raw_os_error(code as i32)),
+                Ok(true) => request.head.result().map_err(|code| {
+                    io::Error::from_raw_os_error(i32::from_ne_bytes(code.to_ne_bytes()))
+                }),
                 Err(error) => Err(error),
             };
             let Some(next) = self.ended(id, result) else { return };
@@ -823,10 +837,10 @@ impl Iocp {
         let names = match access {
             files::Access::Append => &self.appenders,
             files::Access::Read => &self.readers,
-            files::Access::WriteAt => unreachable!("positional writes use uncached handles"),
+            files::Access::WriteAt => return Err(io::Error::other("positional writes use uncached handles")),
         };
         if let Some(&id) = names.get(file) {
-            let cached = self.files.get_mut(id).expect("a handle kept by its name is open");
+            let cached = self.files.get_mut(id).ok_or_else(|| io::Error::other("stale cached file handle"))?;
             cached.users += 1;
             return Ok((id, handle_of(&cached.handle)));
         }
@@ -835,7 +849,7 @@ impl Iocp {
         let names = match access {
             files::Access::Append => &mut self.appenders,
             files::Access::Read => &mut self.readers,
-            files::Access::WriteAt => unreachable!("positional writes use uncached handles"),
+            files::Access::WriteAt => return Err(io::Error::other("positional writes use uncached handles")),
         };
         if names.len() >= CACHED {
             for (_, id) in names.drain() {
@@ -1079,8 +1093,9 @@ impl Iocp {
                     connection.recvs.push_back((tag, most, into));
                     return Ok(());
                 }
-                let request = self.recv(id, tag, most, into);
-                self.put(request);
+                if let Some(request) = self.recv(id, tag, most, into) {
+                    self.put(request);
+                }
                 Ok(())
             }
             Effect::Send { conn, bytes, tag } => {
@@ -1110,7 +1125,7 @@ impl Iocp {
                  (CreateMemoryResourceNotification is not waited on)",
             )),
             Effect::Kill { .. } | Effect::Unwatch { .. } | Effect::Unlisten { .. } => {
-                unreachable!("taken where they are submitted")
+                Err(io::Error::other("control effect passed to IOCP start"))
             }
         }
     }
@@ -1217,10 +1232,14 @@ impl Iocp {
         // The input the request writing it owns, as the kernel reads it until its completion.
         let input = core::mem::take(&mut finish.command.stdin);
         let spawn = self.spawned(tag, Some(process), job, finish);
-        let spawned = self.spawns.get_mut(spawn).expect("just made");
-        let followed = process::follow(&spawned.job, &self.port, spawn.to_bits() as usize)
+        let spawned = self.spawns.get_mut(spawn)
+            .ok_or_else(|| io::Error::other("missing new spawn"))?;
+        let followed = usize::try_from(spawn.to_bits())
+            .map_err(|_| io::Error::other("spawn ID exceeds completion key width"))
+            .and_then(|key| process::follow(&spawned.job, &self.port, key))
             .and_then(|()| {
-                let process = spawned.process.as_ref().expect("a started process");
+                let process = spawned.process.as_ref()
+                    .ok_or_else(|| io::Error::other("missing started process"))?;
                 process::Waiting::new(process, &self.port, KEY_EXIT, spawn.to_bits())
             });
         let resumed = followed.and_then(|waiting| {
@@ -1228,7 +1247,7 @@ impl Iocp {
             process::resume(thread, &spawned.job)
         });
         if let Err(error) = resumed {
-            let mut spawned = self.end_wait(spawn).expect("just made");
+            let Some(mut spawned) = self.end_wait(spawn) else { return Err(error) };
             abandon(spawned.process.as_ref(), &spawned.job, &mut spawned.finish, &mut self.dirs);
             return Err(error);
         }
@@ -1250,7 +1269,9 @@ impl Iocp {
         for (at, (pipe, buffer)) in pipes.into_iter().zip(buffers).enumerate() {
             let request = self.request(tag, Op::Output { spawn, err: at == 1, pipe, buffer });
             if let Some(spawned) = self.spawns.get_mut(spawn) {
-                spawned.reads[at] = Some(request);
+                let [stdout, stderr] = &mut spawned.reads;
+                let slot = if at == 1 { stderr } else { stdout };
+                *slot = Some(request);
             }
             self.put(request);
         }
@@ -1275,7 +1296,7 @@ impl Iocp {
         let launcher = match self.launcher() {
             Ok(launcher) => launcher,
             Err(error) => {
-                let warm = self.warm.as_ref().expect("handed only with a warm launcher");
+                let Some(warm) = self.warm.as_ref() else { return Err(error) };
                 return Err(io::Error::new(
                     error.kind(),
                     // alloc: an error path.
@@ -1287,9 +1308,10 @@ impl Iocp {
                 ));
             }
         };
-        let confine = self.confine.as_ref().expect("a warm launcher is a confine's");
-        let program = &self.warm.as_ref().expect("handed only with a warm launcher").program;
-        let process = &self.warms.get(launcher).expect("started above").process;
+        let confine = self.confine.as_ref().ok_or_else(|| io::Error::other("missing launcher confinement"))?;
+        let program = &self.warm.as_ref()
+            .ok_or_else(|| io::Error::other("missing warm launcher configuration"))?.program;
+        let process = &self.warms.get(launcher).ok_or_else(|| io::Error::other("missing started launcher"))?.process;
         self.run = self.run.checked_add(1).ok_or_else(|| io::Error::other("run IDs exhausted"))?;
         let handing = warm::hand(&mut self.dirs, command, confine, process, program, self.run)?;
         let warm::Handing { job, stdin, stdout, stderr, frame, remote, mut finish } = handing;
@@ -1305,10 +1327,12 @@ impl Iocp {
         }
         let input = core::mem::take(&mut finish.command.stdin);
         let spawn = self.spawned(tag, None, job, finish);
-        let spawned = self.spawns.get(spawn).expect("just made");
-        if let Err(error) = process::follow(&spawned.job, &self.port, spawn.to_bits() as usize) {
+        let spawned = self.spawns.get(spawn).ok_or_else(|| io::Error::other("missing new spawn"))?;
+        if let Err(error) = usize::try_from(spawn.to_bits())
+            .map_err(|_| io::Error::other("spawn ID exceeds completion key width"))
+            .and_then(|key| process::follow(&spawned.job, &self.port, key)) {
             drop(remote);
-            let mut spawned = self.spawns.remove(spawn).expect("just made");
+            let Some(mut spawned) = self.spawns.remove(spawn) else { return Err(error) };
             abandon(None, &spawned.job, &mut spawned.finish, &mut self.dirs);
             return Err(error);
         }
@@ -1339,7 +1363,7 @@ impl Iocp {
                 None => self.warm_now = None,
             }
         }
-        let confined = self.warm.as_ref().expect("asked only with a warm launcher");
+        let confined = self.warm.as_ref().ok_or_else(|| io::Error::other("missing warm launcher configuration"))?;
         let warm::Launched { process, pid, control, answers } =
             warm::launch(confined, process::serial())?;
         self.port.associate(handle_of(&control))?;
@@ -1356,7 +1380,10 @@ impl Iocp {
             exited: false,
             unanswered: None,
         });
-        let warm = self.warms.get_mut(id).expect("just made");
+        let Some(warm) = self.warms.get_mut(id) else {
+            self.buffers.give(buffer);
+            return Err(io::Error::other("missing new launcher"));
+        };
         match process::Waiting::new(&warm.process, &self.port, KEY_WARM, id.to_bits()) {
             Ok(waiting) => warm.waiting = Some(waiting),
             Err(error) => {
@@ -1367,7 +1394,12 @@ impl Iocp {
             }
         }
         let request = self.request(LAUNCHER, Op::Answers { warm: id, pipe: answers, buffer });
-        self.warms.get_mut(id).expect("just made").answers = Some(request);
+        let Some(warm) = self.warms.get_mut(id) else {
+            self.requests.remove(request);
+            self.buffers.give(buffer);
+            return Err(io::Error::other("launcher disappeared before reading answers"));
+        };
+        warm.answers = Some(request);
         self.warm_now = Some(id);
         self.put(request);
         match self.warms.get(id).and_then(|it| it.unanswered.as_ref()) {
@@ -1384,13 +1416,20 @@ impl Iocp {
     /// The next frame queued written to the launcher `id`, where none is being written.
     fn write_frames(&mut self, id: WarmId) {
         let Some(warm) = self.warms.get_mut(id) else { return };
-        if warm.writing.is_some() || warm.unanswered.is_some() || self.frames.is_empty() {
+        if warm.writing.is_some() || warm.unanswered.is_some() {
             return;
         }
         let Some(pipe) = warm.control.take() else { return };
-        let frame = self.frames.pop_front().expect("looked at above");
+        let Some(frame) = self.frames.pop_front() else {
+            warm.control = Some(pipe);
+            return;
+        };
         let request = self.request(LAUNCHER, Op::Frames { warm: id, pipe, frame, put: 0 });
-        self.warms.get_mut(id).expect("looked up above").writing = Some(request);
+        let Some(warm) = self.warms.get_mut(id) else {
+            self.requests.remove(request);
+            return;
+        };
+        warm.writing = Some(request);
         self.put(request);
     }
 
@@ -1437,7 +1476,7 @@ impl Iocp {
     fn end_warm(&mut self, id: WarmId, fault: Option<io::Error>) {
         let Some(warm) = self.warms.get_mut(id) else { return };
         drop(warm.waiting.take());
-        let warm = self.warms.remove(id).expect("looked up above");
+        let Some(warm) = self.warms.remove(id) else { return };
         if self.warm_now == Some(id) {
             self.warm_now = None;
         }
@@ -1464,7 +1503,7 @@ impl Iocp {
                 None => "(it was let go)".to_owned(), // alloc: as above.
             },
         };
-        let program = &self.warm.as_ref().expect("a launcher is the warm launcher's").program;
+        let program = self.warm.as_ref().map_or(Path::new("<unknown>"), |it| it.program.as_path());
         // alloc: as above.
         let why = format!(
             "the sandbox's warm launcher {} (process {}) ended {how} before the run did",
@@ -1474,6 +1513,7 @@ impl Iocp {
         drop(warm);
         let mut failing = core::mem::take(&mut self.failing);
         failing.extend(self.runs.drain().map(|(_, spawn)| spawn));
+        failing.sort_unstable_by_key(|spawn| spawn.to_bits());
         for &spawn in &failing {
             let Some(spawned) = self.spawns.get_mut(spawn) else { continue };
             // The launcher may hold the job open: what of it runs is ended, not left to the close.
@@ -1506,7 +1546,7 @@ impl Iocp {
             Some(it) if it.exited && it.outputs == 0 => {}
             Some(_) | None => return,
         }
-        let spawned = self.end_wait(id).expect("looked up above");
+        let Some(spawned) = self.end_wait(id) else { return };
         // What it did not read of its input is not written.
         if let Some(request) = spawned.input.and_then(|request| self.requests.get(request)) {
             request.cancel();
@@ -1566,8 +1606,12 @@ impl Iocp {
             net::Connecting::new(&self.root, &at).map_err(|error| context(&at, error))?;
         let id = self.request(tag, Op::Connect { connecting, at });
         let port = &self.port;
-        let Request { head, op, .. } = self.requests.get_mut(id).expect("just made");
-        let Op::Connect { connecting, at } = op else { unreachable!("just made") };
+        let Some(Request { head, op: Op::Connect { connecting, at }, .. }) =
+            self.requests.get_mut(id)
+        else {
+            self.requests.remove(id);
+            return Err(io::Error::other("missing new connect request"));
+        };
         let associate = |socket: &OwnedSocket| port.associate(net::raw(socket).as_handle());
         // SAFETY: the head of the request just made, and the `Connecting` in its entry, kept in
         // place until the connect's completion is taken; on an error none comes, and the request
@@ -1602,15 +1646,22 @@ impl Iocp {
 
     /// A receive of up to `most` bytes (at most [`RECV_MOST`]) on `id`, which has none in
     /// flight, appended to `into`.
-    fn recv(&mut self, id: ConnId, tag: Tag, most: usize, mut into: Vec<u8>) -> Id {
-        let connection = self.conns.get_mut(id).expect("the caller's connection");
-        connection.receiving = true;
+    fn recv(&mut self, id: ConnId, tag: Tag, most: usize, mut into: Vec<u8>) -> Option<Id> {
+        let Some(connection) = self.conns.get_mut(id) else {
+            let done = Done::unread(into, no_connection(Conn(id.to_bits())));
+            self.ready.push(Completion { tag, done });
+            return None;
+        };
         let socket = net::raw(&connection.socket);
         let most = most.min(RECV_MOST);
         // alloc: none once `into` has room for `most` more, as a buffer handed back has.
-        into.reserve(most);
+        if let Err(error) = into.try_reserve(most) {
+            self.ready.push(Completion { tag, done: Done::unread(into, error) });
+            return None;
+        }
+        connection.receiving = true;
         let op = Op::Recv { conn: id, socket, bytes: into, most, flags: UnsafeCell::new(0) };
-        self.request(tag, op)
+        Some(self.request(tag, op))
     }
 
     /// A send of `bytes` on `id`, which has none in flight; a send of none is sent at once.
@@ -1619,7 +1670,11 @@ impl Iocp {
             self.ready.push(Completion { tag, done: Done::Sent(bytes) });
             return None;
         }
-        let connection = self.conns.get_mut(id).expect("the caller's connection");
+        let Some(connection) = self.conns.get_mut(id) else {
+            let done = Done::unsent(bytes, no_connection(Conn(id.to_bits())));
+            self.ready.push(Completion { tag, done });
+            return None;
+        };
         connection.sending = true;
         let socket = net::raw(&connection.socket);
         Some(self.request(tag, Op::Send { conn: id, socket, bytes, put: 0 }))
@@ -1627,13 +1682,17 @@ impl Iocp {
 
     /// The next receive asked of `id` asked for, now none is in flight; or, hung up, closed.
     fn serve_recvs(&mut self, id: ConnId) -> Option<Id> {
-        let connection = self.conns.get_mut(id)?;
-        if connection.hung_up {
-            self.close_if_idle(id);
-            return None;
+        loop {
+            let connection = self.conns.get_mut(id)?;
+            if connection.hung_up {
+                self.close_if_idle(id);
+                return None;
+            }
+            let (tag, most, into) = connection.recvs.pop_front()?;
+            if let Some(request) = self.recv(id, tag, most, into) {
+                return Some(request);
+            }
         }
-        let (tag, most, into) = connection.recvs.pop_front()?;
-        Some(self.recv(id, tag, most, into))
     }
 
     /// As [`Iocp::serve_recvs`], of sends.
@@ -1686,7 +1745,7 @@ impl Iocp {
     fn ended(&mut self, id: Id, result: io::Result<u32>) -> Option<Id> {
         let request = self.requests.get_mut(id)?;
         if matches!(request.op, Op::Connect { .. } | Op::Journal(_)) {
-            let request = self.requests.remove(id).expect("looked up above");
+            let request = self.requests.remove(id)?;
             let tag = request.tag;
             match request.op {
                 Op::Connect { connecting, at } => {
@@ -1696,12 +1755,13 @@ impl Iocp {
                 Op::Journal(journal) => self.journal_read(tag, journal, result),
                 Op::Read { .. } | Op::Write { .. } | Op::Watch(_) | Op::Output { .. }
                 | Op::Input { .. } | Op::Frames { .. } | Op::Answers { .. }
-                | Op::Accept(_) | Op::Recv { .. } | Op::Send { .. } => unreachable!("matched above"),
+                | Op::Accept(_) | Op::Recv { .. } | Op::Send { .. } => self.fail(tag, "unexpected IOCP completion type"),
             }
             return None;
         }
         let tag = request.tag;
-        let code = result.as_ref().err().and_then(io::Error::raw_os_error).map(|it| it as u32);
+        let code = result.as_ref().err().and_then(io::Error::raw_os_error)
+            .map(|it| u32::from_ne_bytes(it.to_ne_bytes()));
         let after = 'step: {
             match &mut request.op {
                 Op::Read { bytes, want, .. } => {
@@ -1713,7 +1773,7 @@ impl Iocp {
                             break 'step After::Over(Then::Nothing);
                         }
                     };
-                    let filled = bytes.len() + got.min(*want - bytes.len());
+                    let filled = bytes.len() + got.min(want.saturating_sub(bytes.len()));
                     // SAFETY: the read's completion was taken, or its call ended it at once
                     // (`Request::ask`): the kernel wrote `got` bytes from
                     // the start of the spare room it was given (at most `want` less what was
@@ -1920,7 +1980,7 @@ impl Iocp {
                             if matches!(
                                 code,
                                 Some(ERROR_NETNAME_DELETED | ERROR_CONNECTION_ABORTED)
-                            ) || code == Some(WSAECONNRESET as u32) => {}
+                            ) || code == Some(u32::from_ne_bytes(WSAECONNRESET.to_ne_bytes())) => {}
                         Err(error) => {
                             self.listens.remove(&tag);
                             self.ready
@@ -1930,7 +1990,10 @@ impl Iocp {
                     }
                     After::Again
                 }
-                Op::Connect { .. } | Op::Journal(_) => unreachable!("ended above"),
+                Op::Connect { .. } | Op::Journal(_) => {
+                    self.ready.push(failed(tag, "unexpected IOCP completion type"));
+                    After::Over(Then::Nothing)
+                },
                 Op::Recv { conn, bytes, most, .. } => {
                     let done = match result {
                         Ok(got) => {
@@ -1950,7 +2013,7 @@ impl Iocp {
                                         | ERROR_NETNAME_DELETED
                                         | ERROR_CONNECTION_ABORTED
                                 )
-                            ) || code == Some(WSAECONNRESET as u32) =>
+                            ) || code == Some(u32::from_ne_bytes(WSAECONNRESET.to_ne_bytes())) =>
                         {
                             Done::Read(core::mem::take(bytes))
                         }
@@ -2068,14 +2131,12 @@ impl Iocp {
 
     /// Takes what the port has, waiting until `until` (forever for `None`) for the first,
     /// and acts on it.
-    fn wait(&mut self, until: Option<Deadline>) {
+    fn wait(&mut self, until: Option<Deadline>) -> io::Result<()> {
         let clock = Monotonic::since(self.start);
-        let got = match self.port.take(&mut self.entries, until, &clock) {
-            Ok(got) => got,
-            Err(error) => panic!("waiting on the completion port: {error}"),
-        };
+        let got = self.port.take(&mut self.entries, until, &clock)?;
         for at in 0..got {
-            let entry = self.entries[at];
+            let entry = self.entries.get(at).copied()
+                .ok_or_else(|| io::Error::other("invalid IOCP entry count"))?;
             match entry.lpCompletionKey {
                 KEY_IO => {
                     let Some(id) = self.owner(&entry) else {
@@ -2086,11 +2147,14 @@ impl Iocp {
                     {
                         self.packets += 1;
                     }
-                    let request = self.requests.get(id).expect("the packet's owner");
+                    let Some(request) = self.requests.get(id) else {
+                        self.stale = self.stale.saturating_add(1);
+                        continue;
+                    };
                     let result = request
                         .head
                         .result()
-                        .map_err(|code| io::Error::from_raw_os_error(code as i32));
+                        .map_err(|code| io::Error::from_raw_os_error(i32::from_ne_bytes(code.to_ne_bytes())));
                     if let Some(next) = self.ended(id, result) {
                         self.put(next);
                     }
@@ -2125,6 +2189,7 @@ impl Iocp {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Every timer due fired, in the order they were due, and what the threads sent taken.
@@ -2196,14 +2261,17 @@ impl Iocp {
                 self.to_threads(Work::Mark { journal: tag, flush, querier: Arc::clone(&querier) });
             }
         }
-        let journaling = self.journals.get_mut(&tag).expect("looked up above");
+        let Some(journaling) = self.journals.get_mut(&tag) else { return };
         if let Some(read) = taken.read {
             journaling.barrier.read(read.told, read.stalled);
         }
         let hurry = journaling.barrier.hurried();
         self.decide(tag);
-        let mut journal =
-            journal.expect("a journal handed back without an end is handed back with it");
+        let Some(mut journal) = journal else {
+            let why = "journal worker returned neither a journal nor an end";
+            self.unjournal(tag, why);
+            return self.fail(tag, why);
+        };
         journal.set_hurry(hurry);
         let request = self.request(tag, Op::Journal(journal));
         if let Some(journaling) = self.journals.get_mut(&tag) {
@@ -2226,7 +2294,8 @@ impl Iocp {
             self.ready.push(Completion { tag, done: Done::Unwatched });
             return;
         }
-        let code = result.as_ref().err().and_then(io::Error::raw_os_error).map(|it| it as u32);
+        let code = result.as_ref().err().and_then(io::Error::raw_os_error)
+            .map(|it| u32::from_ne_bytes(it.to_ne_bytes()));
         if hurried && code == Some(ERROR_OPERATION_ABORTED) {
             journal.set_hurry(true);
             let request = self.request(tag, Op::Journal(journal));
@@ -2340,7 +2409,7 @@ impl Drop for Iocp {
             }
             let Ok(got) = self.port.take(&mut self.entries, Some(deadline), &clock) else { break };
             for at in 0..got {
-                let entry = self.entries[at];
+                let Some(&entry) = self.entries.get(at) else { break };
                 if entry.lpCompletionKey == KEY_IO {
                     if let Some(id) = self.owner(&entry) {
                         drop(self.requests.remove(id));
@@ -2410,14 +2479,14 @@ impl Driver for Iocp {
                 // The end of the watch or listen, in flight since it was asked for, comes with
                 // its request's completion: after every change it heard. A journal on the
                 // threads ends as they hand it back.
-                Effect::Unwatch { tag } if self.journals.contains_key(&tag) => {
-                    let journaling = self.journals.get_mut(&tag).expect("looked up above");
-                    journaling.stopping = true;
-                    if let Some(request) = journaling.request.and_then(|id| self.requests.get(id)) {
-                        request.cancel();
-                    }
-                }
                 Effect::Unwatch { tag } => {
+                    if let Some(journaling) = self.journals.get_mut(&tag) {
+                        journaling.stopping = true;
+                        if let Some(request) = journaling.request.and_then(|id| self.requests.get(id)) {
+                            request.cancel();
+                        }
+                        continue;
+                    }
                     match self.watches.get(&tag).and_then(|id| self.requests.get_mut(*id)) {
                         Some(request) => {
                             if let Op::Watch(watching) = &mut request.op {
@@ -2468,14 +2537,22 @@ impl Driver for Iocp {
                 .timers
                 .next_deadline()
                 .map_or(until, |due| until.min(Deadline::at(Duration::from_nanos(due))));
-            self.wait(wait.finite());
+            if let Err(error) = self.wait(wait.finite()) {
+                // Poll has no error channel. The kernel still owns pending buffers,
+                // so report the fault and leave them in flight for the next poll.
+                use std::io::Write as _;
+                let _ = writeln!(io::stderr(), "waiting on the completion port: {error}");
+                self.gather(out);
+                break;
+            }
             self.gather(out);
             if out.len() > before || until.passed(clock.now()) {
                 break;
             }
         }
-        let ended = out[before..]
+        let ended = out
             .iter()
+            .skip(before)
             .filter(|it| {
                 !matches!(
                     it.done,
@@ -2483,7 +2560,7 @@ impl Driver for Iocp {
                 )
             })
             .count();
-        self.in_flight -= ended;
+        self.in_flight = self.in_flight.saturating_sub(ended);
         out.len() - before
     }
 
@@ -2836,8 +2913,19 @@ mod tests {
         }
 
         fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
+            fn trimmed(mut bytes: &[u8]) -> &[u8] {
+                while let Some((byte, rest)) = bytes.split_first() {
+                    if !byte.is_ascii_whitespace() { break; }
+                    bytes = rest;
+                }
+                while let Some((byte, rest)) = bytes.split_last() {
+                    if !byte.is_ascii_whitespace() { break; }
+                    bytes = rest;
+                }
+                bytes
+            }
             match std::fs::read(scratch.join("record")) {
-                Ok(record) if record.trim_ascii() == b"read" => Ok(Traced {
+                Ok(record) if trimmed(&record) == b"read" => Ok(Traced {
                     files: vec![(PathBuf::from(r"C:\Windows\win.ini"), None)],
                     ..Traced::default()
                 }),

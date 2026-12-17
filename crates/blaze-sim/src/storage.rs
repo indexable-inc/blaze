@@ -194,26 +194,26 @@ impl StorageFaultSwarm {
         let mut len = 0usize;
 
         if self.has(StorageFaultKind::MissingArtifact) && state.artifacts > 0 {
-            eligible[len] = StorageFaultKind::MissingArtifact;
+            *eligible.get_mut(len)? = StorageFaultKind::MissingArtifact;
             len += 1;
         }
         if self.has(StorageFaultKind::TornTail)
             && state.artifacts > 0
             && state.unsynced_tail_bytes > 0
         {
-            eligible[len] = StorageFaultKind::TornTail;
+            *eligible.get_mut(len)? = StorageFaultKind::TornTail;
             len += 1;
         }
         if self.has(StorageFaultKind::StaleManifestRoot) && state.prior_generations > 0 {
-            eligible[len] = StorageFaultKind::StaleManifestRoot;
+            *eligible.get_mut(len)? = StorageFaultKind::StaleManifestRoot;
             len += 1;
         }
         if self.has(StorageFaultKind::ReorderedSync) && state.pending_syncs >= 2 {
-            eligible[len] = StorageFaultKind::ReorderedSync;
+            *eligible.get_mut(len)? = StorageFaultKind::ReorderedSync;
             len += 1;
         }
         if self.has(StorageFaultKind::CrashMidGc) && state.gc_phases > 0 {
-            eligible[len] = StorageFaultKind::CrashMidGc;
+            *eligible.get_mut(len)? = StorageFaultKind::CrashMidGc;
             len += 1;
         }
 
@@ -226,7 +226,7 @@ impl StorageFaultSwarm {
         if choice == 0 {
             return None;
         }
-        let kind = eligible[choice - 1];
+        let kind = *eligible.get(choice - 1)?;
         let fault = match kind {
             StorageFaultKind::MissingArtifact => {
                 let artifact_slot = if state.artifacts > 1 {

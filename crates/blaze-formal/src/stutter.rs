@@ -245,6 +245,7 @@ pub fn verify_stuttering_simulation(
         move |v: CompactVec<usize>| v.drop_with(alloc),
     );
 
+    let overflow = StutterError::Domain(FormalError::SizeOverflow);
     let max_stutter_rank = loop {
         let mut changed = false;
         let mut round_max = 0u32;
@@ -259,35 +260,37 @@ pub fn verify_stuttering_simulation(
             for &(src, dst) in impl_lts.edges {
                 let s = usize::from(src.0);
                 let d = usize::from(dst.0);
-                if rel.as_slice()[s * n_spec + t]
+                let source = row(rel.as_slice(), s, n_spec)?;
+                if *source.get(t).ok_or(overflow)?
                     && !matches_path(
-                        t, edges.as_slice(), row(rel.as_slice(), s, n_spec),
-                        row(rel.as_slice(), d, n_spec), seen.as_mut_slice(), &mut queue, &mut fuel,
+                        t, edges.as_slice(), source,
+                        row(rel.as_slice(), d, n_spec)?, seen.as_mut_slice(), &mut queue, &mut fuel,
                     )?
                 {
-                    let previous = nodes.as_slice()[d].head;
-                    nodes.as_mut_slice()[d].head = Some(dependencies.len());
+                    let dst_node = nodes.as_mut_slice().get_mut(d).ok_or(overflow)?;
+                    let previous = dst_node.head.replace(dependencies.len());
                     dependencies.try_push((s, previous))
                         .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
-                    nodes.as_mut_slice()[s].pending += 1;
+                    let src_node = nodes.as_mut_slice().get_mut(s).ok_or(overflow)?;
+                    src_node.pending = src_node.pending.checked_add(1).ok_or(overflow)?;
                 }
             }
-            for s in 0..n_impl {
-                if rel.as_slice()[s * n_spec + t] && nodes.as_slice()[s].pending == 0 {
+            for (s, node) in nodes.as_slice().iter().enumerate() {
+                if node.pending == 0 && *rel.as_slice().get(s * n_spec + t).ok_or(overflow)? {
                     ready.try_push(s).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
                 }
             }
             let mut cursor = 0;
-            while cursor < ready.len() {
-                let node = nodes.as_slice()[ready.as_slice()[cursor]];
+            while let Some(&index) = ready.as_slice().get(cursor) {
+                let &node = nodes.as_slice().get(index).ok_or(overflow)?;
                 cursor += 1;
                 round_max = round_max.max(node.rank);
                 let mut link = node.head;
                 while let Some(index) = link {
-                    let (src, next) = dependencies.as_slice()[index];
+                    let &(src, next) = dependencies.as_slice().get(index).ok_or(overflow)?;
                     link = next;
-                    let parent = &mut nodes.as_mut_slice()[src];
-                    parent.pending -= 1;
+                    let parent = nodes.as_mut_slice().get_mut(src).ok_or(overflow)?;
+                    parent.pending = parent.pending.checked_sub(1).ok_or(overflow)?;
                     // Every ranked dependency chain is simple and has at most u16::MAX nodes.
                     parent.rank = parent.rank.max(node.rank + 1);
                     if parent.pending == 0 {
@@ -297,9 +300,9 @@ pub fn verify_stuttering_simulation(
                 }
             }
             // Cycles and dependencies on absent pairs never enter the ready queue.
-            for s in 0..n_impl {
-                if nodes.as_slice()[s].pending != 0 {
-                    rel.as_mut_slice()[s * n_spec + t] = false;
+            for (s, node) in nodes.as_slice().iter().enumerate() {
+                if node.pending != 0 {
+                    *rel.as_mut_slice().get_mut(s * n_spec + t).ok_or(overflow)? = false;
                     changed = true;
                 }
             }
@@ -312,16 +315,17 @@ pub fn verify_stuttering_simulation(
     for &s0 in impl_lts.initial {
         charge(&mut fuel, spec_lts.initial.len())?;
         let s = usize::from(s0.0);
-        let label = impl_lts.labels[s];
+        let &label = impl_lts.labels.get(s).ok_or(overflow)?;
+        let source = row(rel.as_slice(), s, n_spec)?;
         let mut candidate = None;
         let mut covered = false;
         for &t0 in spec_lts.initial {
             let t = usize::from(t0.0);
-            if rel.as_slice()[s * n_spec + t] {
+            if *source.get(t).ok_or(overflow)? {
                 covered = true;
                 break;
             }
-            if candidate.is_none() && spec_lts.labels[t] == label {
+            if candidate.is_none() && *spec_lts.labels.get(t).ok_or(overflow)? == label {
                 candidate = Some(t);
             }
         }
@@ -329,9 +333,9 @@ pub fn verify_stuttering_simulation(
             let mut witness_succ = None;
             let reason = if let Some(t) = candidate {
                 for &(src, dst) in impl_lts.edges {
-                    let dest = row(rel.as_slice(), usize::from(dst.0), n_spec);
-                    if src == s0 && !dest[t] && !matches_path(
-                        t, edges.as_slice(), row(rel.as_slice(), s, n_spec),
+                    let dest = row(rel.as_slice(), usize::from(dst.0), n_spec)?;
+                    if src == s0 && !*dest.get(t).ok_or(overflow)? && !matches_path(
+                        t, edges.as_slice(), source,
                         dest, seen.as_mut_slice(), &mut queue, &mut fuel,
                     )? {
                         witness_succ = Some(dst);
@@ -372,8 +376,11 @@ struct RankNode {
     rank: u32,
 }
 
-fn row(rel: &[bool], s: usize, width: usize) -> &[bool] {
-    &rel[s * width..(s + 1) * width]
+fn row(rel: &[bool], s: usize, width: usize) -> Result<&[bool], StutterError> {
+    let overflow = StutterError::Domain(FormalError::SizeOverflow);
+    let start = s.checked_mul(width).ok_or(overflow)?;
+    let end = start.checked_add(width).ok_or(overflow)?;
+    rel.get(start..end).ok_or(overflow)
 }
 
 /// The endpoint needs only to match the destination. Every intermediate state must still
@@ -389,29 +396,30 @@ fn matches_path(
 ) -> Result<bool, StutterError> using alloc: Alloc<'_> {
     // The previous queue contains exactly the marked states, even on early success.
     charge(fuel, 1)?;
+    let overflow = StutterError::Domain(FormalError::SizeOverflow);
     for &previous in queue.as_slice() {
-        seen[usize::from(previous.0)] = false;
+        *seen.get_mut(usize::from(previous.0)).ok_or(overflow)? = false;
     }
-    seen[start] = true;
+    *seen.get_mut(start).ok_or(overflow)? = true;
     queue.clear();
     let first = u16::try_from(start).map_err(|_| StutterError::Domain(FormalError::SizeOverflow))?;
     queue.try_push(StateId(first)).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
     let mut head = 0;
-    while head < queue.len() {
-        let cur = queue.as_slice()[head];
+    while let Some(&cur) = queue.as_slice().get(head) {
         head += 1;
         let begin = edges.partition_point(|&(src, _)| src < cur);
-        for &(src, next) in &edges[begin..] {
+        for &(src, next) in edges.get(begin..).ok_or(overflow)? {
             if src != cur {
                 break;
             }
             charge(fuel, 1)?;
             let i = usize::from(next.0);
-            if dest[i] {
+            if *dest.get(i).ok_or(overflow)? {
                 return Ok(true);
             }
-            if source[i] && !seen[i] {
-                seen[i] = true;
+            let marked = seen.get_mut(i).ok_or(overflow)?;
+            if *source.get(i).ok_or(overflow)? && !*marked {
+                *marked = true;
                 queue.try_push(next).map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
             }
         }

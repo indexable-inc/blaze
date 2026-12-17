@@ -357,41 +357,41 @@ impl Shape {
         if head.len() < HEADER {
             return Err(BoardError::Short { len: head.len(), need: HEADER });
         }
-        let magic = [head[0], head[1], head[2], head[3]];
+        let magic = le32(head, 0)?.to_le_bytes();
         if magic != MAGIC {
             return Err(BoardError::Foreign { magic });
         }
-        let version = le32(head, 4);
+        let version = le32(head, 4)?;
         if version != VERSION {
             return Err(BoardError::Version { found: version });
         }
-        let seeds = match le32(head, SEEDS_KIND) {
+        let seeds = match le32(head, SEEDS_KIND)? {
             0 => {
-                if le32(head, SEEDS_COUNT) != 0 {
+                if le32(head, SEEDS_COUNT)? != 0 {
                     return Err(BoardError::Reserved { at: SEEDS_COUNT });
                 }
-                if le64(head, SEEDS_FIRST) != 0 {
+                if le64(head, SEEDS_FIRST)? != 0 {
                     return Err(BoardError::Reserved { at: SEEDS_FIRST });
                 }
                 Seeds::Declared
             }
-            1 => Seeds::Range { first: le64(head, SEEDS_FIRST), count: le32(head, SEEDS_COUNT) },
+            1 => Seeds::Range { first: le64(head, SEEDS_FIRST)?, count: le32(head, SEEDS_COUNT)? },
             value => return Err(BoardError::Tag { what: "the seed range's kind", value }),
         };
-        let said = le32(head, LEN);
+        let said = le32(head, LEN)?;
         let shape = Shape {
             len: said,
-            target_check: le32(head, TARGET),
-            given_tapes: le32(head, GIVEN_TAPES),
-            given_values: le32(head, GIVEN_VALUES),
+            target_check: le32(head, TARGET)?,
+            given_tapes: le32(head, GIVEN_TAPES)?,
+            given_values: le32(head, GIVEN_VALUES)?,
             seeds,
             budget: Budget {
-                most_choices: le32(head, BUDGET_CHOICES),
-                deadline_ms: le32(head, BUDGET_DEADLINE),
-                instructions: le64(head, BUDGET_INSTRUCTIONS),
+                most_choices: le32(head, BUDGET_CHOICES)?,
+                deadline_ms: le32(head, BUDGET_DEADLINE)?,
+                instructions: le64(head, BUDGET_INSTRUCTIONS)?,
             },
-            record_cap: le32(head, RECORD_CAPACITY),
-            coverage_bytes: le32(head, COVERAGE_BYTES),
+            record_cap: le32(head, RECORD_CAPACITY)?,
+            coverage_bytes: le32(head, COVERAGE_BYTES)?,
         };
         shape.check_counts()?;
         if at(said) != shape.end() {
@@ -425,38 +425,36 @@ fn capped<N: TryInto<u64> + Copy>(what: &'static str, value: N, cap: u32) -> Res
 pub fn encode(spec: &Spec<'_>, out: &mut [u8]) -> Result<Shape, BoardError> {
     let shape = Shape::of(spec)?;
     let end = shape.end();
-    if out.len() < end {
-        return Err(BoardError::Short { len: out.len(), need: end });
-    }
-    let board = &mut out[..end];
+    let len = out.len();
+    let board = out.get_mut(..end).ok_or(BoardError::Short { len, need: end })?;
     board.fill(0);
-    board[..4].copy_from_slice(&MAGIC);
-    put32(board, 4, VERSION);
-    put32(board, LEN, shape.len);
-    put32(board, TARGET, shape.target_check);
-    put32(board, GIVEN_TAPES, shape.given_tapes);
-    put32(board, GIVEN_VALUES, shape.given_values);
+    Bytes(board).put(0, &MAGIC).map_err(BoardError::Page)?;
+    put32(board, 4, VERSION)?;
+    put32(board, LEN, shape.len)?;
+    put32(board, TARGET, shape.target_check)?;
+    put32(board, GIVEN_TAPES, shape.given_tapes)?;
+    put32(board, GIVEN_VALUES, shape.given_values)?;
     match shape.seeds {
         Seeds::Declared => {}
         Seeds::Range { first, count } => {
-            put32(board, SEEDS_KIND, 1);
-            put32(board, SEEDS_COUNT, count);
-            put64(board, SEEDS_FIRST, first);
+            put32(board, SEEDS_KIND, 1)?;
+            put32(board, SEEDS_COUNT, count)?;
+            put64(board, SEEDS_FIRST, first)?;
         }
     }
-    put32(board, BUDGET_CHOICES, shape.budget.most_choices);
-    put32(board, BUDGET_DEADLINE, shape.budget.deadline_ms);
-    put64(board, BUDGET_INSTRUCTIONS, shape.budget.instructions);
-    put32(board, RECORD_CAPACITY, shape.record_cap);
-    put32(board, COVERAGE_BYTES, shape.coverage_bytes);
+    put32(board, BUDGET_CHOICES, shape.budget.most_choices)?;
+    put32(board, BUDGET_DEADLINE, shape.budget.deadline_ms)?;
+    put64(board, BUDGET_INSTRUCTIONS, shape.budget.instructions)?;
+    put32(board, RECORD_CAPACITY, shape.record_cap)?;
+    put32(board, COVERAGE_BYTES, shape.coverage_bytes)?;
     let mut length_at = PLAN_AT;
     let mut value_at = shape.values_at();
     for tape in spec.given {
         // `Shape::of` held every tape to the record capacity, a `u32`.
-        put32(board, length_at, capped("a given tape's length", tape.len(), shape.record_cap)?);
+        put32(board, length_at, capped("a given tape's length", tape.len(), shape.record_cap)?)?;
         length_at += 4;
         for value in *tape {
-            put64(board, value_at, *value);
+            put64(board, value_at, *value)?;
             value_at += 8;
         }
     }
@@ -487,19 +485,15 @@ impl<'b> Plan<'b> {
             return Err(BoardError::Short { len: front.len(), need: end });
         }
         let lengths_end = PLAN_AT + 4 * at(shape.given_tapes);
-        let reserved = &front[lengths_end..shape.values_at()];
-        let mut stray = 0;
-        while stray < reserved.len() {
-            if reserved[stray] != 0 {
-                return Err(BoardError::Reserved { at: lengths_end + stray });
-            }
-            stray += 1;
+        let reserved = byte_range(front, lengths_end, shape.values_at())?;
+        if let Some(stray) = reserved.iter().position(|byte| *byte != 0) {
+            return Err(BoardError::Reserved { at: lengths_end + stray });
         }
-        let lengths = &front[PLAN_AT..lengths_end];
+        let lengths = byte_range(front, PLAN_AT, lengths_end)?;
         let mut sum: u64 = 0;
         let mut longest = 0;
         for index in 0..at(shape.given_tapes) {
-            let len = le32(lengths, 4 * index);
+            let len = le32(lengths, 4 * index)?;
             if len > shape.record_cap {
                 return Err(BoardError::GivenTooLong {
                     tape: capped("given tapes", index, GIVEN_CAP)?,
@@ -515,7 +509,7 @@ impl<'b> Plan<'b> {
         }
         Ok(Plan {
             lengths,
-            values: &front[shape.values_at()..end],
+            values: byte_range(front, shape.values_at(), end)?,
             tapes: shape.given_tapes,
             longest,
         })
@@ -542,14 +536,24 @@ impl<'b> Plan<'b> {
     /// The given tapes, in order.
     pub fn tapes(&self) -> impl Iterator<Item = GivenTape<'b>> + 'b {
         let (lengths, values) = (self.lengths, self.values);
-        let mut from = 0;
-        lengths.chunks_exact(4).map(move |length| {
-            let len = 8 * at(le32(length, 0));
-            let tape = GivenTape { values: &values[from..from + len] };
-            from += len;
-            tape
+        // Plan::open checked every length and the exact total against values.
+        let mut from = 0usize;
+        lengths.chunks_exact(4).map_while(move |length| {
+            let [a, b, c, d] = *length else { return None };
+            let end = from.checked_add(8 * at(u32::from_le_bytes([a, b, c, d])))?;
+            let tape = GivenTape { values: values.get(from..end)? };
+            from = end;
+            Some(tape)
         })
     }
+}
+
+/// The checked plan and record store only whole eight-byte words.
+fn words(bytes: &[u8]) -> impl Iterator<Item = [u8; 8]> + '_ {
+    bytes.chunks_exact(8).map_while(|word| {
+        let [a, b, c, d, e, f, g, h] = *word else { return None };
+        Some([a, b, c, d, e, f, g, h])
+    })
 }
 
 /// One given tape, read in place.
@@ -576,8 +580,7 @@ impl<'b> GivenTape<'b> {
     }
 
     pub fn values(&self) -> impl Iterator<Item = u64> + 'b {
-        let values = self.values;
-        values.chunks_exact(8).map(|value| le64(value, 0))
+        words(self.values).map(u64::from_le_bytes)
     }
 
     /// The values into the front of `out`, which is given: refused when `out` is shorter.
@@ -586,17 +589,16 @@ impl<'b> GivenTape<'b> {
     #[blaze::nonblocking]
     pub fn copy_into<'o>(&self, out: &'o mut [u64]) -> Result<&'o [u64], BoardError> {
         let len = self.len();
-        if out.len() < len {
-            return Err(BoardError::Bound {
-                what: "a given tape against the buffer it is copied into",
-                value: u64_of(len),
-                bound: u64_of(out.len()),
-            });
+        let bound = u64_of(out.len());
+        let into = out.get_mut(..len).ok_or(BoardError::Bound {
+            what: "a given tape against the buffer it is copied into",
+            value: u64_of(len),
+            bound,
+        })?;
+        for (slot, value) in into.iter_mut().zip(self.values()) {
+            *slot = value;
         }
-        for at in 0..len {
-            out[at] = le64(self.values, at * 8);
-        }
-        Ok(&out[..len])
+        Ok(into)
     }
 }
 
@@ -626,8 +628,7 @@ impl<'b> CaseTape<'b> {
     }
 
     pub fn prefix(&self) -> impl Iterator<Item = u64> + 'b {
-        let prefix = self.prefix;
-        prefix.chunks_exact(8).map(|value| le64(value, 0))
+        words(self.prefix).map(u64::from_le_bytes)
     }
 }
 
@@ -659,14 +660,14 @@ impl<'b> CaseRecord<'b> {
     }
 
     pub fn values(&self) -> impl Iterator<Item = u64> + 'b {
-        let values = self.values;
-        values.chunks_exact(8).map(|value| le64(value, 0))
+        words(self.values).map(u64::from_le_bytes)
     }
 
     /// Each span's `(start, end)`, positions in `values`.
     pub fn spans(&self) -> impl Iterator<Item = (u32, u32)> + 'b {
-        let spans = self.spans;
-        spans.chunks_exact(8).map(|span| (le32(span, 0), le32(span, 4)))
+        words(self.spans).map(|[a, b, c, d, e, f, g, h]| {
+            (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
+        })
     }
 }
 
@@ -815,10 +816,10 @@ impl<'b> Board<'b> {
 
     fn open_with(page: &'b [u8], opens_torn: bool) -> Result<Board<'b>, BoardError> {
         let shape = Shape::open(page, page.len())?;
-        let board = &page[..shape.end()];
+        let board = byte_range(page, 0, shape.end())?;
         let plan = Plan::open(&shape, board)?;
         let progress = progress(&shape, board, opens_torn)?;
-        Ok(Board { shape, plan, progress, coverage: &board[shape.coverage_at()..] })
+        Ok(Board { shape, plan, progress, coverage: byte_range(board, shape.coverage_at(), board.len())? })
     }
 
     #[blaze::pure]
@@ -857,20 +858,16 @@ impl<'b> Board<'b> {
 
 /// The progress block of `board` (its whole length, checked by `Shape::open`), read.
 fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Progress<'b>, BoardError> {
-    let reserved = &board[PROGRESS_RESERVED..PLAN_AT];
-    let mut stray = 0;
-    while stray < reserved.len() {
-        if reserved[stray] != 0 {
-            return Err(BoardError::Reserved { at: PROGRESS_RESERVED + stray });
-        }
-        stray += 1;
+    let reserved = byte_range(board, PROGRESS_RESERVED, PLAN_AT)?;
+    if let Some(stray) = reserved.iter().position(|byte| *byte != 0) {
+        return Err(BoardError::Reserved { at: PROGRESS_RESERVED + stray });
     }
-    if board[STATE + 3] != 0 {
+    let [state, end_tag, origin, padding] = le32(board, STATE)?.to_le_bytes();
+    if padding != 0 {
         return Err(BoardError::Reserved { at: STATE + 3 });
     }
-    let (state, end_tag, origin, case) =
-        (board[STATE], board[STATE + 1], board[STATE + 2], le32(board, STATE + 4));
-    let check = le32(board, CHECK);
+    let case = le32(board, STATE + 4)?;
+    let check = le32(board, CHECK)?;
     let state = match state {
         STATE_WRITING if opens_torn => STATE_RUNNING,
         STATE_WRITING if case == 0 => return Err(BoardError::Torn { case, state: "starting the check" }),
@@ -890,13 +887,9 @@ fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Prog
             return Err(BoardError::Bound { what: "the case of a board with none started", value: u64::from(case), bound: 0 });
         }
         if check == 0 {
-            let progress = &board[PROGRESS_AT..PLAN_AT];
-            let mut stray = 0;
-            while stray < progress.len() {
-                if progress[stray] != 0 {
-                    return Err(BoardError::Reserved { at: PROGRESS_AT + stray });
-                }
-                stray += 1;
+            let progress = byte_range(board, PROGRESS_AT, PLAN_AT)?;
+            if let Some(stray) = progress.iter().position(|byte| *byte != 0) {
+                return Err(BoardError::Reserved { at: PROGRESS_AT + stray });
             }
             return Ok(Progress::Untouched);
         }
@@ -906,17 +899,17 @@ fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Prog
     }
     let counts = Counts {
         check,
-        given_run: le32(board, GIVEN_RUN),
+        given_run: le32(board, GIVEN_RUN)?,
         declared: Declared {
-            first: le64(board, DECLARED_FIRST),
-            cases: le32(board, DECLARED_CASES),
-            shrink_runs: le32(board, DECLARED_SHRINK),
-            most_choices: le32(board, MOST_CHOICES),
+            first: le64(board, DECLARED_FIRST)?,
+            cases: le32(board, DECLARED_CASES)?,
+            shrink_runs: le32(board, DECLARED_SHRINK)?,
+            most_choices: le32(board, MOST_CHOICES)?,
         },
         tally: Tally {
-            passed: le32(board, PASSED),
-            discarded: le32(board, DISCARDED),
-            choices: le64(board, CHOICES),
+            passed: le32(board, PASSED)?,
+            discarded: le32(board, DISCARDED)?,
+            choices: le64(board, CHOICES)?,
         },
     };
     if counts.given_run > shape.given_tapes {
@@ -945,7 +938,7 @@ fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Prog
             let (missing, cut) = text(shape, board)?;
             End::Unreached { missing, cut }
         }
-        END_MISFIT => End::Misfit { clamped: le32(board, CLAMPED), unused: le32(board, UNUSED) },
+        END_MISFIT => End::Misfit { clamped: le32(board, CLAMPED)?, unused: le32(board, UNUSED)? },
         other => return Err(BoardError::Tag { what: "how the run ended", value: u32::from(other) }),
     };
     Ok(Progress::Ended { counts, case, tape, end })
@@ -953,14 +946,14 @@ fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Prog
 
 /// The current case's tape, its prefix length checked against the capacity.
 fn case_tape<'b>(shape: &Shape, board: &'b [u8]) -> Result<CaseTape<'b>, BoardError> {
-    let seed = le64(board, SEED);
-    let tail = match le32(board, TAIL) {
+    let seed = le64(board, SEED)?;
+    let tail = match le32(board, TAIL)? {
         0 if seed == 0 => TailWord::Calm,
         0 => return Err(BoardError::Reserved { at: SEED }),
         1 => TailWord::Seeded(seed),
         value => return Err(BoardError::Tag { what: "a case's tail", value }),
     };
-    let prefix_len = le32(board, PREFIX_LEN);
+    let prefix_len = le32(board, PREFIX_LEN)?;
     if prefix_len > shape.record_cap {
         return Err(BoardError::Bound {
             what: "a case's prefix, against the record capacity",
@@ -969,18 +962,18 @@ fn case_tape<'b>(shape: &Shape, board: &'b [u8]) -> Result<CaseTape<'b>, BoardEr
         });
     }
     let from = shape.tape_at();
-    Ok(CaseTape { tail, prefix: &board[from..from + 8 * at(prefix_len)] })
+    Ok(CaseTape { tail, prefix: byte_range(board, from, from + 8 * at(prefix_len))? })
 }
 
 /// A failed end: its origin, its record (lengths and every span checked) and its text.
 fn failed_end<'b>(shape: &Shape, board: &'b [u8], origin: u8) -> Result<End<'b>, BoardError> {
     let origin = CaseOrigin::of_number(origin)?;
-    let cuts = le32(board, CUTS);
+    let cuts = le32(board, CUTS)?;
     if cuts & !(CUT_RECORD | CUT_TEXT) != 0 {
         return Err(BoardError::Reserved { at: CUTS });
     }
-    let record_len = le32(board, RECORD_LEN);
-    let spans_len = le32(board, RECORD_SPANS);
+    let record_len = le32(board, RECORD_LEN)?;
+    let spans_len = le32(board, RECORD_SPANS)?;
     for (what, value) in [("a record's values", record_len), ("a record's spans", spans_len)] {
         if value > shape.record_cap {
             return Err(BoardError::Bound {
@@ -990,10 +983,10 @@ fn failed_end<'b>(shape: &Shape, board: &'b [u8], origin: u8) -> Result<End<'b>,
             });
         }
     }
-    let values = &board[shape.record_at()..shape.record_at() + 8 * at(record_len)];
-    let spans = &board[shape.spans_at()..shape.spans_at() + 8 * at(spans_len)];
+    let values = byte_range(board, shape.record_at(), shape.record_at() + 8 * at(record_len))?;
+    let spans = byte_range(board, shape.spans_at(), shape.spans_at() + 8 * at(spans_len))?;
     for i in 0..at(spans_len) {
-        let (start, end) = (le32(spans, 8 * i), le32(spans, 8 * i + 4));
+        let (start, end) = (le32(spans, 8 * i)?, le32(spans, 8 * i + 4)?);
         if start > end || end > record_len {
             return Err(BoardError::Bound {
                 what: "a span's end, against its start and the record's values",
@@ -1013,7 +1006,7 @@ fn failed_end<'b>(shape: &Shape, board: &'b [u8], origin: u8) -> Result<End<'b>,
 
 /// The text area's text and whether it was cut, its length checked and its bytes UTF-8.
 fn text<'b>(shape: &Shape, board: &'b [u8]) -> Result<(&'b str, bool), BoardError> {
-    let len = le32(board, TEXT_LEN);
+    let len = le32(board, TEXT_LEN)?;
     if at(len) > TEXT_CAP {
         return Err(BoardError::Bound {
             what: "a text",
@@ -1021,9 +1014,9 @@ fn text<'b>(shape: &Shape, board: &'b [u8]) -> Result<(&'b str, bool), BoardErro
             bound: u64::from(TEXT_CAP_WORD),
         });
     }
-    let bytes = &board[shape.text_at()..shape.text_at() + at(len)];
+    let bytes = byte_range(board, shape.text_at(), shape.text_at() + at(len))?;
     let Ok(text) = core::str::from_utf8(bytes) else { return Err(BoardError::NotText) };
-    Ok((text, le32(board, CUTS) & CUT_TEXT != 0))
+    Ok((text, le32(board, CUTS)? & CUT_TEXT != 0))
 }
 
 /// Where the board's bytes are written: the shared page itself, a file under it, or a test's
@@ -1136,12 +1129,8 @@ impl<P: Page> Writer<P> {
     }
 
     fn put_state(&mut self, state: u8, end: u8, origin: u8, case: u32) -> Result<(), BoardError> {
-        let mut word = [0u8; 8];
-        word[0] = state;
-        word[1] = end;
-        word[2] = origin;
-        word[4..].copy_from_slice(&case.to_le_bytes());
-        self.put(STATE, &word)
+        let [a, b, c, d] = case.to_le_bytes();
+        self.put(STATE, &[state, end, origin, 0, a, b, c, d])
     }
 
     /// A short write can leave the previous check's fields in the block. Publish
@@ -1153,14 +1142,14 @@ impl<P: Page> Writer<P> {
         }
         capped("the given tapes a check runs", given_run, self.shape.given_tapes)?;
         let mut block = [0u8; PROGRESS];
-        block[0] = STATE_WRITING;
+        Bytes(&mut block).put(0, &[STATE_WRITING]).map_err(BoardError::Page)?;
         let field = |at: usize| at - PROGRESS_AT;
-        put32(&mut block, field(CHECK), check);
-        put32(&mut block, field(GIVEN_RUN), given_run);
-        put64(&mut block, field(DECLARED_FIRST), declared.first);
-        put32(&mut block, field(DECLARED_CASES), declared.cases);
-        put32(&mut block, field(DECLARED_SHRINK), declared.shrink_runs);
-        put32(&mut block, field(MOST_CHOICES), declared.most_choices);
+        put32(&mut block, field(CHECK), check)?;
+        put32(&mut block, field(GIVEN_RUN), given_run)?;
+        put64(&mut block, field(DECLARED_FIRST), declared.first)?;
+        put32(&mut block, field(DECLARED_CASES), declared.cases)?;
+        put32(&mut block, field(DECLARED_SHRINK), declared.shrink_runs)?;
+        put32(&mut block, field(MOST_CHOICES), declared.most_choices)?;
         self.put(PROGRESS_AT, &block)?;
         self.put(STATE, &[STATE_FRESH])
     }
@@ -1187,15 +1176,15 @@ impl<P: Page> Writer<P> {
         // 100..136: the tally, the tail, the prefix's length, no record yet; then the seed.
         let mut fields = [0u8; SEED + 8 - PASSED];
         let field = |at: usize| at - PASSED;
-        put32(&mut fields, field(PASSED), tally.passed);
-        put32(&mut fields, field(DISCARDED), tally.discarded);
-        put64(&mut fields, field(CHOICES), tally.choices);
-        put32(&mut fields, field(PREFIX_LEN), prefix_len);
+        put32(&mut fields, field(PASSED), tally.passed)?;
+        put32(&mut fields, field(DISCARDED), tally.discarded)?;
+        put64(&mut fields, field(CHOICES), tally.choices)?;
+        put32(&mut fields, field(PREFIX_LEN), prefix_len)?;
         match tail {
             TailWord::Calm => {}
             TailWord::Seeded(seed) => {
-                put32(&mut fields, field(TAIL), 1);
-                put64(&mut fields, field(SEED), seed);
+                put32(&mut fields, field(TAIL), 1)?;
+                put64(&mut fields, field(SEED), seed)?;
             }
         }
         self.put(PASSED, &fields)?;
@@ -1217,7 +1206,7 @@ impl<P: Page> Writer<P> {
             Ending::Failed { origin, record, text } => {
                 let cap = at(self.shape.record_cap);
                 let kept = record.choices.len().min(cap);
-                self.put_values(self.shape.record_at(), record.choices[..kept].iter().map(|choice| choice.value))?;
+                self.put_values(self.shape.record_at(), record.choices.iter().take(kept).map(|choice| choice.value))?;
                 let inside = record.spans.iter().filter(|span| at(span.end) <= kept).take(cap);
                 spans = self.put_spans(inside)?;
                 if kept < record.choices.len() || at(spans) < record.spans.len() {
@@ -1249,21 +1238,21 @@ impl<P: Page> Writer<P> {
             }
         };
         let mut tallied = [0u8; CHOICES + 8 - PASSED];
-        put32(&mut tallied, 0, tally.passed);
-        put32(&mut tallied, DISCARDED - PASSED, tally.discarded);
-        put64(&mut tallied, CHOICES - PASSED, tally.choices);
+        put32(&mut tallied, 0, tally.passed)?;
+        put32(&mut tallied, DISCARDED - PASSED, tally.discarded)?;
+        put64(&mut tallied, CHOICES - PASSED, tally.choices)?;
         // TAIL, inside the span, is the last case's: written back as it is.
-        self.put(PASSED, &tallied[..TAIL - PASSED])?;
-        self.put(CHOICES, &tallied[CHOICES - PASSED..])?;
+        self.put(PASSED, byte_range(&tallied, 0, TAIL - PASSED)?)?;
+        self.put(CHOICES, byte_range(&tallied, CHOICES - PASSED, tallied.len())?)?;
         let mut record = [0u8; 4];
         record.copy_from_slice(&record_len.to_le_bytes());
         self.put(RECORD_LEN, &record)?;
         let mut rest = [0u8; PROGRESS_RESERVED - RECORD_SPANS];
-        put32(&mut rest, 0, spans);
-        put32(&mut rest, TEXT_LEN - RECORD_SPANS, text_len);
-        put32(&mut rest, CUTS - RECORD_SPANS, cuts);
-        put32(&mut rest, CLAMPED - RECORD_SPANS, clamped);
-        put32(&mut rest, UNUSED - RECORD_SPANS, unused);
+        put32(&mut rest, 0, spans)?;
+        put32(&mut rest, TEXT_LEN - RECORD_SPANS, text_len)?;
+        put32(&mut rest, CUTS - RECORD_SPANS, cuts)?;
+        put32(&mut rest, CLAMPED - RECORD_SPANS, clamped)?;
+        put32(&mut rest, UNUSED - RECORD_SPANS, unused)?;
         self.put(RECORD_SPANS, &rest)?;
         self.put_state(STATE_ENDED, end, origin, case)
     }
@@ -1283,7 +1272,7 @@ impl<P: Page> Writer<P> {
         let mut filled = 0;
         let mut at = from;
         for value in values {
-            chunk[filled..filled + 8].copy_from_slice(&value.to_le_bytes());
+            put64(&mut chunk, filled, value)?;
             filled += 8;
             if filled == chunk.len() {
                 self.put(at, &chunk)?;
@@ -1292,7 +1281,7 @@ impl<P: Page> Writer<P> {
             }
         }
         if filled > 0 {
-            self.put(at, &chunk[..filled])?;
+            self.put(at, byte_range(&chunk, 0, filled)?)?;
         }
         Ok(())
     }
@@ -1304,8 +1293,8 @@ impl<P: Page> Writer<P> {
         let mut at = self.shape.spans_at();
         let mut count: u32 = 0;
         for span in spans {
-            put32(&mut chunk, filled, span.start);
-            put32(&mut chunk, filled + 4, span.end);
+            put32(&mut chunk, filled, span.start)?;
+            put32(&mut chunk, filled + 4, span.end)?;
             filled += 8;
             count += 1;
             if filled == chunk.len() {
@@ -1315,7 +1304,7 @@ impl<P: Page> Writer<P> {
             }
         }
         if filled > 0 {
-            self.put(at, &chunk[..filled])?;
+            self.put(at, byte_range(&chunk, 0, filled)?)?;
         }
         Ok(count)
     }
@@ -1334,7 +1323,7 @@ impl<P: Page> Writer<P> {
                     take -= 1;
                 }
                 if take > 0 {
-                    self.put(self.shape.text_at() + len, &part.as_bytes()[..take])?;
+                    self.put(self.shape.text_at() + len, byte_range(part.as_bytes(), 0, take)?)?;
                 }
                 len += take;
                 if take < part.len() {
@@ -1418,36 +1407,43 @@ impl fmt::Display for BoardError {
 
 impl core::error::Error for BoardError {}
 
-/// The `u32` at `at`; the caller checked `at + 4 <= bytes.len()`.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    let mut word = [0u8; 4];
-    word.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(word)
-}
-
-/// The `u64` at `at`; the caller checked `at + 8 <= bytes.len()`.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
-fn le64(bytes: &[u8], at: usize) -> u64 {
-    let mut word = [0u8; 8];
-    word.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(word)
+fn byte_range(bytes: &[u8], start: usize, end: usize) -> Result<&[u8], BoardError> {
+    bytes.get(start..end).ok_or(BoardError::Short { len: bytes.len(), need: end })
 }
 
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-fn put32(bytes: &mut [u8], at: usize, value: u32) {
-    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+fn le32(bytes: &[u8], at: usize) -> Result<u32, BoardError> {
+    let need = at.saturating_add(4);
+    let word = byte_range(bytes, at, need)?.try_into()
+        .map_err(|_| BoardError::Short { len: bytes.len(), need })?;
+    Ok(u32::from_le_bytes(word))
 }
 
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-fn put64(bytes: &mut [u8], at: usize, value: u64) {
-    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+fn put32(bytes: &mut [u8], at: usize, value: u32) -> Result<(), BoardError> {
+    Bytes(bytes).put(at, &value.to_le_bytes()).map_err(BoardError::Page)
+}
+
+#[blaze::pure]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn le64(bytes: &[u8], at: usize) -> Result<u64, BoardError> {
+    let need = at.saturating_add(8);
+    let word = byte_range(bytes, at, need)?.try_into()
+        .map_err(|_| BoardError::Short { len: bytes.len(), need })?;
+    Ok(u64::from_le_bytes(word))
+}
+
+#[blaze::pure]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn put64(bytes: &mut [u8], at: usize, value: u64) -> Result<(), BoardError> {
+    Bytes(bytes).put(at, &value.to_le_bytes()).map_err(BoardError::Page)
 }

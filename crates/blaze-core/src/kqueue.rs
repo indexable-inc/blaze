@@ -115,7 +115,7 @@ struct Kevent {
     flags: u16,
     fflags: u32,
     data: isize,
-    udata: usize,
+    udata: u64,
 }
 
 const _: () = assert!(
@@ -176,7 +176,7 @@ impl Notify {
         data: isize,
         id: u64,
     ) -> io::Result<()> {
-        let event = Kevent { ident, filter, flags, fflags, data, udata: id as usize };
+        let event = Kevent { ident, filter, flags, fflags, data, udata: id };
         // With no room for events the call never waits: the clock only bounds its retries.
         // SAFETY: one change, laid out as a `kevent`, to read and no events to write.
         let changed = unsafe {
@@ -201,7 +201,7 @@ impl Notify {
         if self.woke.wake() {
             #[cfg(test)]
             self.triggers.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            _ = self.change(TRIGGER as usize, Filter::USER.0, 0, NoteFlags::TRIGGER.bits(), 0, TRIGGER);
+            _ = self.change(0, Filter::USER.0, 0, NoteFlags::TRIGGER.bits(), 0, TRIGGER);
         }
     }
 }
@@ -399,10 +399,10 @@ impl<T> LazySlab<T> {
 
     /// The slab, reserved now if it was not.
     fn made(&mut self) -> Result<&mut Slab<T>, MemError> {
-        if self.slab.is_none() {
-            self.slab = Some(Slab::new(MOST, MemTag::Io)?);
+        match &mut self.slab {
+            Some(slab) => Ok(slab),
+            slot @ None => Ok(slot.insert(Slab::new(MOST, MemTag::Io)?)),
         }
-        Ok(self.slab.as_mut().expect("made just above"))
     }
 
     fn try_insert(&mut self, value: T) -> Result<blaze_mem::Handle<T>, MemError> {
@@ -586,12 +586,12 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         net::set_cloexec(kq.as_raw_fd())?;
         // Each lane's room at its threads; one lane's driver makes the device lane's channel of
         // one slot, which nothing is ever sent through.
-        let room = [FILES, if S::TWO { FILES } else { 1 }];
+        let device_room = if S::TWO { FILES } else { 1 };
         // alloc: setup, once per driver: each channel's slots.
-        let (files_done, files) = crate::chan::bounded(room[0] + room[1]);
+        let (files_done, files) = crate::chan::bounded(FILES + device_room);
         let (watched_done, watched) = crate::chan::bounded(WATCHED); // alloc: as above.
-        let (fast_work, fast_queue) = crate::chan::bounded::<Queued>(room[0]); // alloc: as above.
-        let (device_work, device_queue) = crate::chan::bounded::<Queued>(room[1]); // alloc: as above.
+        let (fast_work, fast_queue) = crate::chan::bounded::<Queued>(FILES); // alloc: as above.
+        let (device_work, device_queue) = crate::chan::bounded::<Queued>(device_room); // alloc: as above.
         // At most FILES effects can reach a lane's threads at once.
         let threads = threads.clamp(1, FILES);
         let limits = |at_threads| Limits { threads, at_threads, backlog: BACKLOG };
@@ -609,7 +609,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             ran_at: core::sync::atomic::AtomicU32::new(0),
         });
         notify.change(
-            TRIGGER as usize,
+            0,
             Filter::USER.0,
             (KeventFlags::ADD | KeventFlags::CLEAR).bits(),
             0,
@@ -647,7 +647,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             host,
             work: Some([fast_work, device_work]),
             backlog: [VecDeque::new(), VecDeque::new()],
-            dispatch: Dispatch::new([limits(room[0]), limits(room[1])]),
+            dispatch: Dispatch::new([limits(FILES), limits(device_room)]),
             workers,
             queues: [fast_queue, device_queue],
             confine: None,
@@ -702,7 +702,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// A change made with the next wait; a failure of it comes back as an event of `id`'s with
     /// `EV_ERROR`.
     fn change(&mut self, ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, id: u64) {
-        self.changes.push(Kevent { ident, filter, flags, fflags, data, udata: id as usize });
+        self.changes.push(Kevent { ident, filter, flags, fflags, data, udata: id });
     }
 
     /// `ident` of `filter` registered as `owner`'s, with the next wait.
@@ -723,7 +723,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// cannot land on a descriptor closed and reused since.
     fn disown(&mut self, id: u64) {
         self.owners.disown(id);
-        self.changes.retain(|it| it.udata != id as usize);
+        self.changes.retain(|it| it.udata != id);
     }
 
     fn begin(&mut self, effect: Effect) -> io::Result<()> {
@@ -797,10 +797,11 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             }
             Effect::Timer { after, tag } => {
                 let due = wheel::ticks(self.start.elapsed()).saturating_add(wheel::ticks(after));
-                if self.timers.is_none() {
-                    self.timers = Some(Wheel::try_new(wheel::MAX_TIMERS).map_err(no_slab)?);
-                }
-                self.timers.as_mut().expect("made just above").try_insert(due, tag).map_err(no_slab)?;
+                let timers = match &mut self.timers {
+                    Some(timers) => timers,
+                    slot @ None => slot.insert(Wheel::try_new(wheel::MAX_TIMERS).map_err(no_slab)?),
+                };
+                timers.try_insert(due, tag).map_err(no_slab)?;
                 Ok(())
             }
             Effect::Watch { dir, tag } => self.watch(DirName::Named(dir), None, tag),
@@ -890,7 +891,11 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         match placed {
             Placed::Threads { start } => self.to_threads(queued, start),
             Placed::Backlog => {
-                let backlog = &mut self.backlog[ticket.lane.index()];
+                let [fast, device] = &mut self.backlog;
+                let backlog = match ticket.lane {
+                    Lane::Fast => fast,
+                    Lane::Device => device,
+                };
                 if backlog.capacity() == 0 {
                     // alloc: once per driver and lane, at its first effect beyond its threads.
                     backlog.reserve(FILES);
@@ -912,7 +917,12 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         if start {
             let n = self.dispatch.started(lane) - 1;
             // clone: one count of each per file thread, at its start.
-            let (root, queue, notify) = (Arc::clone(&self.root), self.queues[lane.index()].share(), Arc::clone(&self.notify));
+            let [fast, device] = &self.queues;
+            let queue = match lane {
+                Lane::Fast => fast.share(),
+                Lane::Device => device.share(),
+            };
+            let (root, notify) = (Arc::clone(&self.root), Arc::clone(&self.notify));
             let kept = Arc::clone(&self.descriptors); // clone: as above.
             let count = Arc::clone(&self.opened_by_name); // clone: as above.
             let (clock, class) = (self.clock(), self.class);
@@ -935,11 +945,27 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 }
             }
         }
-        let work = self.work.as_ref().expect("the driver is running");
-        if work[lane.index()].try_send(queued).is_err() {
-            unreachable!("room for a file effect at the {} lane's threads, which are running (the dispatcher's count)", lane.name());
+        let ticket = queued.ticket;
+        let result = match &self.work {
+            Some([fast, device]) => {
+                let sender = match lane {
+                    Lane::Fast => fast,
+                    Lane::Device => device,
+                };
+                sender.try_send(queued).map_err(|error| {
+                    let reason = match error {
+                        crate::chan::TrySendError::Full(_) => "full",
+                        crate::chan::TrySendError::Disconnected(_) => "disconnected",
+                    };
+                    io::Error::other(format!("kqueue {} lane is {reason}", lane.name()))
+                })
+            }
+            None => Err(io::Error::other("kqueue file driver stopped")),
+        };
+        if result.is_err() {
+            self.dispatch.ended(ticket, 0);
         }
-        Ok(())
+        result
     }
 
     fn connection(&mut self, conn: Conn) -> io::Result<&mut Connection> {
@@ -959,7 +985,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             None => fsevents::Watch::new(Watched(Arc::clone(&self.notify)), &self.root)?,
         };
         let id = self.watches.try_insert(watch).map_err(no_slab)?;
-        let watch = self.watches.get_mut(id).expect("inserted above");
+        let watch = self.watches.get_mut(id).ok_or_else(|| io::Error::other("missing new kqueue watch"))?;
         let mut first = None;
         let started = match since {
             None => watch.start(&self.root, dir, tag),
@@ -976,8 +1002,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 Ok(())
             }
             Err(error) => {
-                let watch = self.watches.remove(id).expect("inserted above");
-                self.keep(watch);
+                if let Some(watch) = self.watches.remove(id) {
+                    self.keep(watch);
+                }
                 Err(error)
             }
         }
@@ -986,7 +1013,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// Stops the watch `id` and takes it out: what it told is moved to `ready` first, then
     /// each flush it had not told, failed.
     fn retire(&mut self, id: WatchId) {
-        let Some(watch) = self.watches.get_mut(id) else { return };
+        let Some(mut watch) = self.watches.remove(id) else { return };
         let untold = &mut self.untold;
         watch.stop(|tag| untold.push(tag));
         #[cfg(test)]
@@ -1001,14 +1028,12 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             let why = IoError("the watch ended before the flush".into());
             self.ready.push(Completion { tag, done: Done::Failed(why) });
         }
-        let watch = self.watches.remove(id).expect("looked up above");
         self.keep(watch);
     }
 
     /// A stopped watch kept for the next, up to [`SPARE_WATCHES`].
     fn keep(&mut self, watch: fsevents::Watch<Watched>) {
-        debug_assert!(!watch.is_running());
-        if self.spare.len() < SPARE_WATCHES {
+        if !watch.is_running() && self.spare.len() < SPARE_WATCHES {
             // alloc: once per driver, at the first watch stopped.
             self.spare.reserve_exact(SPARE_WATCHES);
             self.spare.push(watch);
@@ -1064,7 +1089,14 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             abandon(spawned);
             return Err(error);
         }
-        *self.spawns.get_mut(spawn).expect("reserved above") = Some(spawned);
+        let Some(slot) = self.spawns.get_mut(spawn) else {
+            for id in spawned.ids.iter() {
+                self.disown(id);
+            }
+            abandon(spawned);
+            return Err(io::Error::other("missing reserved kqueue spawn"));
+        };
+        *slot = Some(spawned);
         // A spawn of `tag` already runs on, followed by its own handle.
         first_use(&mut self.spawn_tags).insert(tag, spawn);
         Ok(())
@@ -1073,7 +1105,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// The process's pipes and its end registered on the kqueue.
     fn follow(&mut self, spawned: &Spawned) -> io::Result<()> {
         let pipe = |it: &Option<OwnedFd>| {
-            it.as_ref().map(|fd| fd.as_raw_fd()).ok_or_else(|| io::Error::other("missing child pipe"))
+            let fd = it.as_ref().ok_or_else(|| io::Error::other("missing child pipe"))?.as_raw_fd();
+            set_nonblocking(fd)?;
+            usize::try_from(fd).map_err(io::Error::other)
         };
         let ids = &spawned.ids;
         let outputs = [(pipe(&spawned.stdout)?, ids.stdout), (pipe(&spawned.stderr)?, ids.stderr)];
@@ -1082,17 +1116,15 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             None => None,
         };
         // Finish all fallible setup before queuing any changes.
-        for (fd, _) in outputs.into_iter().chain(stdin) {
-            set_nonblocking(fd)?;
-        }
+        let pid = usize::try_from(spawned.pid).map_err(io::Error::other)?;
         for (fd, id) in outputs {
-            self.change(fd as usize, Filter::READ.0, KeventFlags::ADD.bits(), 0, 0, id);
+            self.change(fd, Filter::READ.0, KeventFlags::ADD.bits(), 0, 0, id);
         }
         if let Some((fd, id)) = stdin {
-            self.change(fd as usize, Filter::WRITE.0, KeventFlags::ADD.bits(), 0, 0, id);
+            self.change(fd, Filter::WRITE.0, KeventFlags::ADD.bits(), 0, 0, id);
         }
         let flags = (KeventFlags::ADD | KeventFlags::ONESHOT).bits();
-        self.change(spawned.pid as usize, Filter::PROC.0, flags, NoteFlags::EXIT.bits(), 0, ids.exit);
+        self.change(pid, Filter::PROC.0, flags, NoteFlags::EXIT.bits(), 0, ids.exit);
         Ok(())
     }
 
@@ -1113,18 +1145,24 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                     *pipe = None;
                     break;
                 }
-                Ok(n) => into.extend_from_slice(&self.buffer[..n]),
+                Ok(n) => {
+                    let Some(bytes) = self.buffer.get(..n) else {
+                        spawned.failed.get_or_insert(io::Error::other("invalid child pipe read count"));
+                        *pipe = None;
+                        break;
+                    };
+                    into.extend_from_slice(bytes);
+                }
                 Err(errno) => {
                     let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-                    match error.kind() {
-                        io::ErrorKind::Interrupted => continue,
-                        io::ErrorKind::WouldBlock => break,
-                        _ => {
-                            spawned.failed.get_or_insert(error);
-                            *pipe = None;
-                            break;
-                        }
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
                     }
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        spawned.failed.get_or_insert(error);
+                        *pipe = None;
+                    }
+                    break;
                 }
             }
         }
@@ -1136,26 +1174,33 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let Some(fd) = spawned.stdin.as_ref().map(|it| it.as_raw_fd()) else { return };
         let input = &spawned.finish.command.stdin;
         while spawned.written < input.len() {
-            let rest = &input[spawned.written..];
+            let Some(rest) = input.get(spawned.written..) else {
+                spawned.failed.get_or_insert(io::Error::other("invalid child input offset"));
+                break;
+            };
             match sys_io::write(Fd::new(fd), rest) {
                 Ok(0) => {
                     spawned.failed.get_or_insert(io::ErrorKind::WriteZero.into());
                     break;
                 }
-                Ok(n) => spawned.written += n,
+                Ok(n) if n <= rest.len() => spawned.written += n,
+                Ok(_) => {
+                    spawned.failed.get_or_insert(io::Error::other("invalid child pipe write count"));
+                    break;
+                }
                 Err(errno) => {
                     let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-                    match error.kind() {
-                        io::ErrorKind::Interrupted => {}
-                        io::ErrorKind::WouldBlock => return,
-                        // It stopped reading: what it did not read it was not given, as with
-                        // any pipe.
-                        io::ErrorKind::BrokenPipe => break,
-                        _ => {
-                            spawned.failed.get_or_insert(error);
-                            break;
-                        }
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
                     }
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        return;
+                    }
+                    // A closed pipe simply means the child stopped reading.
+                    if error.kind() != io::ErrorKind::BrokenPipe {
+                        spawned.failed.get_or_insert(error);
+                    }
+                    break;
                 }
             }
         }
@@ -1169,7 +1214,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         if !it.exited || it.stdout.is_some() || it.stderr.is_some() {
             return;
         }
-        let spawned = self.spawns.remove(spawn).flatten().expect("looked up above");
+        let Some(Some(spawned)) = self.spawns.remove(spawn) else { return };
         if self.spawn_tags.get(&spawned.tag) == Some(&spawn) {
             self.spawn_tags.remove(&spawned.tag);
         }
@@ -1196,14 +1241,18 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             |error: io::Error| io::Error::new(error.kind(), format!("listening at {at:?}: {error}"));
         let listener = net::listen(&self.root, at, options).map_err(context)?;
         listener.set_nonblocking(true).map_err(context)?;
-        let fd = listener.fd() as usize;
+        let fd = usize::try_from(listener.fd()).map_err(io::Error::other)?;
         let listen = self.listens.try_insert(Listening { tag, listener, id: TRIGGER }).map_err(no_slab)?;
         let id = self.register(Owner::Listen(listen), fd, Filter::READ.0, KeventFlags::ADD.bits(), 0)
             .map_err(|error| {
                 self.listens.remove(listen);
                 error
             })?;
-        self.listens.get_mut(listen).expect("inserted above").id = id;
+        let Some(listening) = self.listens.get_mut(listen) else {
+            self.disown(id);
+            return Err(io::Error::other("missing new kqueue listener"));
+        };
+        listening.id = id;
         // A listen of `tag` already ends, as the one it is replaced by begins.
         if let Some(old) = first_use(&mut self.listen_tags).insert(tag, listen)
             .and_then(|old| self.listens.remove(old))
@@ -1295,7 +1344,11 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             self.conns.remove(conn);
             error
         })?;
-        let connection = self.conns.get_mut(conn).expect("inserted above");
+        let Some(connection) = self.conns.get_mut(conn) else {
+            self.owners.disown(read);
+            self.owners.disown(write);
+            return Err(io::Error::other("missing new kqueue connection"));
+        };
         connection.read = read;
         connection.write = write;
         Ok(Conn(conn.to_bits()))
@@ -1317,7 +1370,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             Err(Errno::InProgress | Errno::Intr) => {}
             Err(errno) => return Err(context(io::Error::from_raw_os_error(i32::from(errno.raw())))),
         }
-        let ident = fd.as_raw_fd() as usize;
+        let ident = usize::try_from(fd.as_raw_fd()).map_err(io::Error::other)?;
         let flags = (KeventFlags::ADD | KeventFlags::ONESHOT).bits();
         let connecting = self.connecting.try_insert(Connecting { tag, fd, at, unix }).map_err(no_slab)?;
         self.register(Owner::Connecting(connecting), ident, Filter::WRITE.0, flags, 0)
@@ -1360,13 +1413,19 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             let done = match connection.socket.read_into(into, *most) {
                 Ok(_) => Done::Read(core::mem::take(into)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let Ok(ident) = usize::try_from(connection.socket.fd()) else {
+                        let done = Done::unread(core::mem::take(into), "invalid kqueue socket descriptor");
+                        connection.recvs.pop_front();
+                        self.ready.push(Completion { tag, done });
+                        continue;
+                    };
                     self.changes.push(Kevent {
-                        ident: connection.socket.fd() as usize,
+                        ident,
                         filter: Filter::READ.0,
                         flags: (KeventFlags::ADD | KeventFlags::ONESHOT).bits(),
                         fflags: 0,
                         data: 0,
-                        udata: connection.read as usize,
+                        udata: connection.read,
                     });
                     return;
                 }
@@ -1381,28 +1440,36 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let Some(connection) = self.conns.get_mut(conn) else { return };
         while let Some((tag, bytes, put)) = connection.sends.front_mut() {
             let tag = *tag;
-            let done = match *put == bytes.len() {
-                true => {
+            let done = match bytes.get(*put..) {
+                None => Done::unsent(core::mem::take(bytes), "invalid kqueue send offset"),
+                Some([]) => {
                     bytes.clear();
                     Done::Sent(core::mem::take(bytes))
                 }
-                false => match connection.socket.write(&bytes[*put..]) {
+                Some(rest) => match connection.socket.write(rest) {
                     Ok(0) => {
                         Done::unsent(core::mem::take(bytes), "the connection took no more bytes")
                     }
-                    Ok(n) => {
+                    Ok(n) if n <= rest.len() => {
                         *put += n;
                         continue;
                     }
+                    Ok(_) => Done::unsent(core::mem::take(bytes), "invalid socket write count"),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        let Ok(ident) = usize::try_from(connection.socket.fd()) else {
+                            let done = Done::unsent(core::mem::take(bytes), "invalid kqueue socket descriptor");
+                            connection.sends.pop_front();
+                            self.ready.push(Completion { tag, done });
+                            continue;
+                        };
                         self.changes.push(Kevent {
-                            ident: connection.socket.fd() as usize,
+                            ident,
                             filter: Filter::WRITE.0,
                             flags: (KeventFlags::ADD | KeventFlags::ONESHOT).bits(),
                             fflags: 0,
                             data: 0,
-                            udata: connection.write as usize,
+                            udata: connection.write,
                         });
                         return;
                     }
@@ -1435,22 +1502,24 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
 
     /// Makes the changes asked for and waits until `until` (forever for `None`), or until the
     /// next timer is due, for events, and acts on them; then fires the timers due.
-    fn wait(&mut self, until: Option<Deadline>) {
+    /// Returns false if the wait failed and polling should yield to the caller.
+    fn wait(&mut self, until: Option<Deadline>) -> bool {
         let timer = self.timers.as_mut().and_then(Wheel::next_deadline).map(|due| Deadline::at(Duration::from_nanos(due)));
         let until = match (until, timer) {
             (Some(until), Some(timer)) => Some(until.min(timer)),
             (until, timer) => until.or(timer),
         };
-        self.wait_events(until);
+        let waited = self.wait_events(until);
         let ready = &mut self.ready;
         if let Some(timers) = &mut self.timers {
             timers.advance(wheel::ticks(self.start.elapsed()), |_, tag| {
                 ready.push(Completion { tag, done: Done::Fired });
             });
         }
+        waited
     }
 
-    fn wait_events(&mut self, until: Option<Deadline>) {
+    fn wait_events(&mut self, until: Option<Deadline>) -> bool {
         let clock = Monotonic::since(self.start);
         let mut changes = core::mem::take(&mut self.changes);
         let mut events = core::mem::take(&mut self.events);
@@ -1473,14 +1542,32 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 &clock,
             )
         };
-        // Made by the first call, before it waited, interrupted or not.
+        let count = match got {
+            Ok(Waited::Ready(n)) if n <= room => Ok(n),
+            Ok(Waited::Ready(_)) => Err(io::Error::other("invalid kqueue event count")),
+            Ok(Waited::Deadline) => Ok(0),
+            Err(error) => Err(io::Error::from(error)),
+        };
+        // A failed wait cannot tell us which changes took effect. Fail their live
+        // owners, preserving any new changes queued by refusal handling. Poll has
+        // no error channel for a wait without changes, so report it and yield.
+        let got = match count {
+            Ok(n) => n,
+            Err(error) => {
+                use std::io::Write as _;
+                let _ = writeln!(io::stderr(), "kqueue wait failed: {error}");
+                self.events = events;
+                for change in changes {
+                    let id = change.udata;
+                    if let Some(owner) = self.owners.get(id) {
+                        self.refused(id, owner, io::Error::new(error.kind(), error.to_string()));
+                    }
+                }
+                return false;
+            }
+        };
         changes.clear();
         self.changes = changes;
-        let got = match got {
-            Ok(Waited::Ready(got)) => got,
-            Ok(Waited::Deadline) => 0,
-            Err(error) => panic!("{error}"),
-        };
         // SAFETY: the call wrote `got` events, at most the `room` it was given, which `reserve`
         // made capacity for; a `Kevent` is integers only, so any bytes it wrote are one. What
         // `udata` names is checked in `dispatch` (a slab lookup by index and generation),
@@ -1490,12 +1577,13 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             self.dispatch(event);
         }
         self.events = events;
+        true
     }
 
     /// Acts on one event, by what its `udata` names now: nothing for the trigger, or for a
     /// registration that has ended (a stale handle, its slot free or another's).
     fn dispatch(&mut self, event: Kevent) {
-        let id = event.udata as u64;
+        let id = event.udata;
         if id == TRIGGER {
             return;
         }
@@ -1624,8 +1712,17 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             out.push(completion);
         }
         for lane in Lane::ALL {
-            while let Some(start) = self.dispatch.promote(lane) {
-                let queued = self.backlog[lane.index()].pop_front().expect("the dispatcher's backlog count is the driver's");
+            loop {
+                let [fast, device] = &mut self.backlog;
+                let backlog = match lane {
+                    Lane::Fast => fast,
+                    Lane::Device => device,
+                };
+                let Some(queued) = backlog.pop_front() else { break };
+                let Some(start) = self.dispatch.promote(lane) else {
+                    backlog.push_front(queued);
+                    break;
+                };
                 let tag = queued.effect.tag();
                 if let Err(error) = self.to_threads(queued, start) {
                     // alloc: an error path.
@@ -1656,7 +1753,8 @@ impl<S: Split, O: Opening> Drop for Kqueue<S, O> {
         loop {
             let next = self.spawns.iter().next().map(|(spawn, _)| spawn);
             let Some(spawn) = next else { break };
-            if let Some(spawned) = self.spawns.remove(spawn).expect("listed above") {
+            let Some(slot) = self.spawns.remove(spawn) else { break };
+            if let Some(spawned) = slot {
                 abandon(spawned);
             }
         }
@@ -1680,19 +1778,17 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
                 }
                 // Its knote deleted with the next wait; an event of it already taken is told
                 // before this end, and one in that wait's list names no owner, so is dropped.
-                Effect::Unwatch { tag } if self.pressure.is_some_and(|(it, _)| it == tag) => {
-                    let (_, id) = self.pressure.take().expect("matched above");
-                    self.disown(id);
-                    self.change(0, EVFILT_MEMORYSTATUS, KeventFlags::DELETE.bits(), 0, 0, id);
-                    self.ready.push(Completion { tag, done: Done::Unwatched });
-                }
-                // Its end after every change it told, which `retire` moves to `ready` first.
-                Effect::Unwatch { tag } => match self.watch_tags.remove(&tag) {
-                    Some(id) => {
+                Effect::Unwatch { tag } => {
+                    if let Some((_, id)) = self.pressure.filter(|(it, _)| *it == tag) {
+                        self.pressure = None;
+                        self.disown(id);
+                        self.change(0, EVFILT_MEMORYSTATUS, KeventFlags::DELETE.bits(), 0, 0, id);
+                        self.ready.push(Completion { tag, done: Done::Unwatched });
+                    } else if let Some(id) = self.watch_tags.remove(&tag) {
+                        // Move changes to ready before the end of the watch.
                         self.retire(id);
                         self.ready.push(Completion { tag, done: Done::Unwatched });
-                    }
-                    None => {
+                    } else {
                         self.in_flight += 1;
                         // alloc: an error path.
                         let done = Done::Failed(IoError(format!("nothing is watched as {tag:?}")));
@@ -1745,14 +1841,13 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
                 }
                 break;
             }
-            self.wait(until.finite());
-            if until.passed(clock.now()) {
+            if !self.wait(until.finite()) || until.passed(clock.now()) {
                 self.take(out);
                 break;
             }
         }
-        let ended = out[before..]
-            .iter()
+        let ended = out.iter()
+            .skip(before)
             .filter(|it| {
                 !matches!(
                     it.done,

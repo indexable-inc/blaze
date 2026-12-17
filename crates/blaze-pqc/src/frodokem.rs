@@ -126,6 +126,14 @@ fn sample_chi(r: u16) -> u16 {
     (sample ^ neg_mask).wrapping_add(sign)
 }
 
+fn byte_pairs(bytes: &[u8]) -> impl Iterator<Item = [u8; 2]> + '_ {
+    bytes.chunks_exact(2).map(|chunk| {
+        let mut pair = [0; 2];
+        pair.copy_from_slice(chunk);
+        pair
+    })
+}
+
 /// Constant-time equality of `Pack(vals)` (big-endian `u16`s) against `packed`, returning
 /// `0xFF` iff every byte matches and `0x00` otherwise without branching on content.
 #[inline(never)]
@@ -134,9 +142,9 @@ fn ct_eq_packed_u16_mask(vals: &[u16], packed: &[u8]) -> u8 {
         return 0;
     }
     let mut diff = 0u8;
-    for (&val, pair) in vals.iter().zip(packed.chunks_exact(2)) {
+    for (&val, [a, b]) in vals.iter().zip(byte_pairs(packed)) {
         let [hi, lo] = val.to_be_bytes();
-        diff |= core::hint::black_box((hi ^ pair[0]) | (lo ^ pair[1]));
+        diff |= core::hint::black_box((hi ^ a) | (lo ^ b));
     }
     crate::ct_eq_mask(&[diff], &[0])
 }
@@ -156,8 +164,8 @@ fn sample_matrix_from_xof(reader: &mut XofReader, out: &mut [u16]) {
         let byte_len = chunk.len() * 2;
         if let Some(slice) = buf.get_mut(..byte_len) {
             reader.read(slice);
-            for (dst, bytes) in chunk.iter_mut().zip(slice.chunks_exact(2)) {
-                *dst = sample_chi(u16::from_le_bytes([bytes[0], bytes[1]]));
+            for (dst, bytes) in chunk.iter_mut().zip(byte_pairs(slice)) {
+                *dst = sample_chi(u16::from_le_bytes(bytes));
             }
         }
     }
@@ -172,8 +180,8 @@ fn gen_a_row(seed_a: &[u8; LEN_SEED_A], row_idx: usize, out: &mut [u16; N]) {
     xof.update(seed_a);
     let mut row_bytes = [0u8; N * 2];
     xof.finalize_xof().read(&mut row_bytes);
-    for (dst, bytes) in out.iter_mut().zip(row_bytes.chunks_exact(2)) {
-        *dst = u16::from_le_bytes([bytes[0], bytes[1]]);
+    for (dst, bytes) in out.iter_mut().zip(byte_pairs(&row_bytes)) {
+        *dst = u16::from_le_bytes(bytes);
     }
 }
 
@@ -188,8 +196,8 @@ fn pack_matrix(src: &[u16], dst: &mut [u8]) {
 /// Unpack bytes into `D = 16`-bit matrix entries per FrodoKEM Algorithm 4 (`Frodo.Unpack`, MSB-first).
 #[inline]
 fn unpack_matrix(src: &[u8], dst: &mut [u16]) {
-    for (bytes, out) in src.chunks_exact(2).zip(dst.iter_mut()) {
-        *out = u16::from_be_bytes([bytes[0], bytes[1]]);
+    for (bytes, out) in byte_pairs(src).zip(dst.iter_mut()) {
+        *out = u16::from_be_bytes(bytes);
     }
 }
 
@@ -350,8 +358,8 @@ fn decapsulate_internal(
         unpack_matrix(c1_row_bytes, &mut bp_row);
         for (m_kl, s_t_row_bytes) in m_row.iter_mut().zip(s_t_bytes.chunks_exact(N * 2)) {
             let mut dot = 0u16;
-            for (&bp_ki, bytes) in bp_row.iter().zip(s_t_row_bytes.chunks_exact(2)) {
-                let s_li = u16::from_le_bytes([bytes[0], bytes[1]]);
+            for (&bp_ki, bytes) in bp_row.iter().zip(byte_pairs(s_t_row_bytes)) {
+                let s_li = u16::from_le_bytes(bytes);
                 dot = dot.wrapping_add(bp_ki.wrapping_mul(s_li));
             }
             *m_kl = m_kl.wrapping_sub(dot);

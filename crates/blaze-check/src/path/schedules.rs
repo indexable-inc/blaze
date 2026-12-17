@@ -19,7 +19,7 @@
 //! `pct_choose`, `Mark::explore`), so a spin loop does not multiply the schedules.
 
 use super::{Branch, Mark, Mode, Path};
-use crate::clock::MAX_THREADS;
+use crate::rt::thread_id;
 
 /// A bug planted in the preemption-bounded search, for the test that shows the search's own
 /// test catches it (rule 8). Only `explore::search::tests` names anything but `None`.
@@ -88,22 +88,22 @@ impl Bounded {
 
     /// Keeps a frame for each branch the execution on `path` took past the frames already kept
     /// (the prefix it replayed).
-    pub(crate) fn absorb(&mut self, path: &Path) {
+    pub(crate) fn absorb(&mut self, path: &Path) -> Result<(), String> {
         let mut preemptions = self.frames.iter().rev().find_map(Frame::after).unwrap_or(0);
-        assert!(path.pos >= self.frames.len(), "blaze-check: incomplete DFS prefix");
-        for branch in &path.branches[self.frames.len()..path.pos] {
+        let suffix = path.branches.get(self.frames.len()..path.pos)
+            .ok_or_else(|| String::from("blaze-check: incomplete DFS prefix"))?;
+        for branch in suffix {
             let frame = match branch {
                 Branch::Schedule(schedule) => {
-                    let chosen = schedule.active().map(|it| it as u8);
+                    let chosen = schedule.active().map(thread_id);
                     let initial = schedule.initial;
                     let free = initial.is_none();
                     let spared = self.plant == Plant::SpareFirstThread && initial == Some(0);
                     let may_switch = free || (preemptions < self.bound && !spared);
                     let mut left = 0u16;
                     if may_switch {
-                        for thread in 0..MAX_THREADS {
-                            if Some(thread as u8) != chosen && schedule.threads[thread] == Mark::Skip
-                            {
+                        for (thread, &mark) in schedule.threads.iter().enumerate() {
+                            if Some(thread_id(thread)) != chosen && mark == Mark::Skip {
                                 left |= 1 << thread;
                             }
                         }
@@ -119,6 +119,7 @@ impl Bounded {
             };
             self.frames.push(frame);
         }
+        Ok(())
     }
 
     /// Readies the next execution's prefix: the deepest frame with an alternative left takes
@@ -127,7 +128,8 @@ impl Bounded {
         while let Some(last) = self.frames.last_mut() {
             let took = match last {
                 Frame::Schedule { chosen, left, .. } if *left != 0 => {
-                    let thread = left.trailing_zeros() as u8;
+                    let thread = u8::try_from(left.trailing_zeros())
+                        .unwrap_or_else(|_| crate::fail("blaze-check: invalid thread mask"));
                     *left &= !(1 << thread);
                     *chosen = Some(thread);
                     true
@@ -168,7 +170,7 @@ impl Bounded {
                     self.trail.push((b'0' + thread) as char);
                 }
                 Frame::Schedule { chosen: None, .. } => self.trail.push('.'),
-                Frame::Load { pos, .. } if pos < 26 => self.trail.push((b'a' + pos as u8) as char),
+                Frame::Load { pos, .. } if pos < 26 => self.trail.push(char::from(b'a' + (pos & 0xff) as u8)),
                 Frame::Load { pos, .. } => {
                     self.trail.push('{');
                     push_decimal(&mut self.trail, u64::from(pos));
@@ -185,15 +187,15 @@ fn push_decimal(out: &mut String, n: u64) {
     let mut digits = [0u8; 20];
     let mut len = 0;
     let mut n = n;
-    loop {
-        digits[len] = b'0' + (n % 10) as u8;
+    for digit in &mut digits {
+        *digit = b'0' + u8::try_from(n % 10).unwrap_or_else(|_| crate::fail("invalid decimal digit"));
         len += 1;
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    for &digit in digits[..len].iter().rev() {
+    for &digit in digits.iter().take(len).rev() {
         out.push(digit as char);
     }
 }

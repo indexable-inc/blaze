@@ -149,7 +149,7 @@ impl Condvar {
         if guard.model {
             return self.0.model_wait(guard, at, dur.is_some(), false);
         }
-        let inner = guard.guard.take().expect("a live guard holds the lock");
+        let inner = guard.take_for_wait();
         let (inner, timed_out) = match dur {
             // wakes: the caller's notifier: this is `Condvar::wait` handed through when no model runs and no time was given
             None => (self.0.condvar.wait(inner).unwrap_or_else(PoisonError::into_inner), false),

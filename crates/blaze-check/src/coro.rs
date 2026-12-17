@@ -88,33 +88,40 @@ pub(crate) struct Coroutine {
 
 impl Coroutine {
     /// The coroutine that runs model thread `index`.
-    pub(crate) fn new(stack_size: usize, index: usize) -> Coroutine {
-        assert!(index < MAX_THREADS, "blaze-check: a coroutine past the {MAX_THREADS} a model has");
+    pub(crate) fn new(stack_size: usize, index: usize) -> Result<Coroutine, String> {
         // Finish fallible stack/fiber setup before transferring ownership to a raw pointer.
-        let stack = arch::Stack::new(stack_size);
+        let stack = arch::Stack::new(stack_size)?;
         let mut ctx = arch::Context::default();
         ctx.prepare(&stack);
-        // alloc: a coroutine's shared state, once per model thread, kept across executions
-        let shared = Box::into_raw(Box::new(Shared {
-            job: None,
-            ended: None,
-            ctx,
-            index,
-            busy: false,
-        }));
-        ALL.with(|all| all[index].set(shared));
-        Coroutine { shared, stack }
+        ALL.with(|all| {
+            let slot = all.get(index).ok_or_else(|| {
+                format!("blaze-check: a coroutine past the {MAX_THREADS} a model has")
+            })?;
+            // alloc: a coroutine's shared state, once per model thread, kept across executions
+            let shared = Box::into_raw(Box::new(Shared {
+                job: None,
+                ended: None,
+                ctx,
+                index,
+                busy: false,
+            }));
+            slot.set(shared);
+            Ok(Coroutine { shared, stack })
+        })
     }
 
     /// Gives an idle coroutine its next job; it starts at the next [`Coroutine::resume`] or
     /// [`switch_to`] of it.
-    pub(crate) fn start(&mut self, job: Job) {
+    pub(crate) fn start(&mut self, job: Job) -> Result<(), String> {
         // SAFETY: called by the explorer, so no coroutine runs (`Shared`'s rule); `shared` is
         // this coroutine's, alive while it is.
         let shared = unsafe { &mut *self.shared };
-        assert!(!shared.busy, "blaze-check: a coroutine given a job while it runs one");
+        if shared.busy {
+            return Err(String::from("blaze-check: a coroutine given a job while it runs one"));
+        }
         shared.job = Some(job);
         shared.busy = true;
+        Ok(())
     }
 
     /// Runs this coroutine until one of the model's coroutines suspends or ends its job: which
@@ -122,8 +129,17 @@ impl Coroutine {
     pub(crate) fn resume(&mut self) -> (usize, Ran) {
         let shared = self.shared;
         // SAFETY: called by the explorer, so no coroutine runs; `shared` is alive.
-        assert!(unsafe { (*shared).busy }, "blaze-check: a coroutine resumed with no job");
-        assert!(!inside(), "blaze-check: a coroutine resumed from inside another");
+        let (index, busy) = unsafe { ((*shared).index, (*shared).busy) };
+        if !busy {
+            return (index, Ran::Finished(Err(Box::new("blaze-check: a coroutine resumed with no job"))));
+        }
+        if inside() {
+            return (index, Ran::Finished(Err(Box::new("blaze-check: nested coroutine resume"))));
+        }
+        #[cfg(windows)]
+        if arch::HOST.with(Cell::get).is_null() {
+            return (index, Ran::Finished(Err(Box::new("blaze-check: a coroutine resumed outside a model"))));
+        }
         RUNNING.with(|cell| cell.set(shared));
         // SAFETY: `shared` is this coroutine's, alive as long as it is (`self` holds it);
         // `ctx` holds the context it saved when it last switched out (or its first frame, made
@@ -150,8 +166,10 @@ impl Drop for Coroutine {
         let shared = unsafe { &*self.shared };
         let index = shared.index;
         ALL.with(|all| {
-            if all[index].get() == self.shared {
-                all[index].set(ptr::null_mut());
+            if let Some(slot) = all.get(index) {
+                if slot.get() == self.shared {
+                    slot.set(ptr::null_mut());
+                }
             }
         });
         if shared.busy && shared.job.is_none() {
@@ -168,7 +186,9 @@ impl Drop for Coroutine {
 /// Switches from the running coroutine back to the explorer; returns when it runs again.
 pub(crate) fn suspend() {
     let shared = RUNNING.with(Cell::get);
-    assert!(!shared.is_null(), "blaze-check: suspend outside a coroutine");
+    if shared.is_null() {
+        crate::fail("blaze-check: suspend outside a coroutine");
+    }
     // SAFETY: `RUNNING` is the coroutine running on this stack, set by `resume` or `switch_to`;
     // the explorer's frame waits in `arch::resume` for a switch to its saved context.
     unsafe { arch::suspend(shared) };
@@ -184,7 +204,9 @@ pub(crate) fn switch_to(to: usize) -> bool {
         return false;
     }
     let from = RUNNING.with(Cell::get);
-    assert!(!from.is_null(), "blaze-check: a switch outside a coroutine");
+    if from.is_null() {
+        return false;
+    }
     let target = ALL.with(|all| all.get(to).map_or(ptr::null_mut(), Cell::get));
     // SAFETY: a registered coroutine is alive (`Coroutine::drop` removes it first), and the
     // running coroutine may touch it (`Shared`'s rule).
@@ -214,8 +236,10 @@ unsafe fn run_jobs() -> ! {
     loop {
         // SAFETY: this coroutine runs, so it may touch its own `Shared` (`Shared`'s rule).
         let job = unsafe { (*shared).job.take() };
-        let job = job.expect("blaze-check: a coroutine resumed with no job");
-        let ended = panic::catch_unwind(AssertUnwindSafe(|| job.run()));
+        let ended: Result<(), Panic> = match job {
+            Some(job) => panic::catch_unwind(AssertUnwindSafe(|| job.run())),
+            None => Err(Box::new("blaze-check: a coroutine resumed with no job")),
+        };
         // SAFETY: the job has returned to its own stack. No borrow survives a switch.
         unsafe { (*shared).ended = Some(ended) };
         // SAFETY: `shared` is the coroutine running here.
@@ -305,10 +329,10 @@ mod arch {
     }
 
     impl Stack {
-        pub(super) fn new(size: usize) -> Stack {
+        pub(super) fn new(size: usize) -> Result<Stack, String> {
             #[cfg(target_os = "macos")]
             let page = blaze_sys::facts::Aux::from_system()
-                .unwrap_or_else(|error| panic!("blaze-check: reading page size: {error}"))
+                .map_err(|error| format!("blaze-check: reading page size: {error}"))?
                 .page_size();
             #[cfg(target_os = "linux")]
             let page = match blaze_sys::linux::auxv::prctl_get_auxv(&mut []) {
@@ -316,15 +340,17 @@ mod arch {
                 Err(blaze_sys::Errno::Inval) => blaze_sys::facts::Aux::from_proc(),
                 Err(errno) => Err(blaze_sys::facts::AuxError::Prctl(errno)),
             }
-            .unwrap_or_else(|error| panic!("blaze-check: reading page size: {error}"))
+            .map_err(|error| format!("blaze-check: reading page size: {error}"))?
             .page_size();
-            assert!(page >= 16 && page.is_power_of_two(), "blaze-check: invalid page size {page}");
+            if page < 16 || !page.is_power_of_two() {
+                return Err(format!("blaze-check: invalid page size {page}"));
+            }
             let len = size.max(64 << 10)
                 .checked_add(page - 1)
                 .map(|rounded| rounded & !(page - 1))
                 .and_then(|usable| usable.checked_add(page))
                 .filter(|len| *len <= isize::MAX as usize)
-                .expect("blaze-check: coroutine stack size overflow");
+                .ok_or("blaze-check: coroutine stack size overflow")?;
             // SAFETY: this asks for a fresh private anonymous mapping at a kernel-chosen
             // address, and no references into the range exist before this call.
             let base = unsafe {
@@ -337,23 +363,19 @@ mod arch {
                     0,
                 )
             }
-            .unwrap_or_else(|error| {
-                panic!("blaze-check: mapping a {len}-byte coroutine stack: {error}")
-            });
+            .map_err(|error| format!("blaze-check: mapping a {len}-byte coroutine stack: {error}"))?;
             // Own the mapping before any further failure, including guard setup.
             let mut stack = Stack { base, len, first: ptr::null_mut() };
             // SAFETY: the first page belongs exclusively to this fresh, unused mapping.
             let guarded = unsafe {
                 blaze_sys::posix::io::mprotect(base, page, blaze_sys::posix::io::Prot::NONE)
             };
-            if let Err(error) = guarded {
-                panic!("blaze-check: protecting a coroutine stack's guard page: {error}");
-            }
+            guarded.map_err(|error| format!("blaze-check: protecting a coroutine stack's guard page: {error}"))?;
             let top = base.as_ptr().wrapping_add(len);
             // SAFETY: both base and length are page-aligned, hence 16-aligned. The
             // final 64 KiB below this one-past pointer are writable and unaliased.
             stack.first = unsafe { first_frame(top) };
-            stack
+            Ok(stack)
         }
 
         pub(super) fn leak(&mut self) {
@@ -519,7 +541,7 @@ mod arch {
 
     thread_local! {
         /// The explorer's fiber: the OS thread, converted by [`Host::new`].
-        static HOST: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+        pub(super) static HOST: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
     }
 
     pub(super) struct Context {
@@ -543,7 +565,6 @@ mod arch {
     /// `shared` is a live coroutine's, switched out, and a [`super::Host`] is alive on this
     /// thread.
     pub(super) unsafe fn resume(shared: *mut Shared) {
-        assert!(!HOST.with(Cell::get).is_null(), "blaze-check: a coroutine resumed outside a model");
         // SAFETY: the caller's contract: the fiber is live and not running.
         unsafe { SwitchToFiber((*shared).ctx.fiber) }
     }
@@ -577,17 +598,15 @@ mod arch {
     }
 
     impl Stack {
-        pub(super) fn new(size: usize) -> Stack {
+        pub(super) fn new(size: usize) -> Result<Stack, String> {
             // SAFETY: the system-ABI callback ignores the null argument and cannot return.
             let fiber = unsafe {
                 CreateFiberEx(0, size, FIBER_FLAG_FLOAT_SWITCH, Some(fiber_entry), ptr::null())
             };
-            assert!(
-                !fiber.is_null(),
-                "blaze-check: making a coroutine fiber: {}",
-                WinError::last()
-            );
-            Stack { fiber }
+            if fiber.is_null() {
+                return Err(format!("blaze-check: making a coroutine fiber: {}", WinError::last()));
+            }
+            Ok(Stack { fiber })
         }
 
         pub(super) fn leak(&mut self) {
@@ -610,21 +629,18 @@ mod arch {
     }
 
     impl Host {
-        pub(crate) fn new() -> Host {
-            assert!(
-                // SAFETY: asks whether this thread is a fiber already.
-                !unsafe { IsThreadAFiber() }.is_true(),
-                "blaze-check: a model runs on a thread that is already a fiber"
-            );
+        pub(crate) fn new() -> Result<Host, String> {
+            // SAFETY: asks whether this thread is a fiber already.
+            if unsafe { IsThreadAFiber() }.is_true() {
+                return Err(String::from("blaze-check: a model runs on a thread that is already a fiber"));
+            }
             // SAFETY: converts this thread, which is not a fiber, into one.
             let fiber = unsafe { ConvertThreadToFiberEx(ptr::null(), FIBER_FLAG_FLOAT_SWITCH) };
-            assert!(
-                !fiber.is_null(),
-                "blaze-check: making the model's thread a fiber: {}",
-                WinError::last()
-            );
+            if fiber.is_null() {
+                return Err(format!("blaze-check: making the model's thread a fiber: {}", WinError::last()));
+            }
             HOST.with(|cell| cell.set(fiber));
-            Host { _thread_bound: core::marker::PhantomData }
+            Ok(Host { _thread_bound: core::marker::PhantomData })
         }
     }
 
@@ -665,7 +681,7 @@ pub(crate) struct Host;
 
 #[cfg(not(windows))]
 impl Host {
-    pub(crate) fn new() -> Host {
-        Host
+    pub(crate) fn new() -> Result<Host, String> {
+        Ok(Host)
     }
 }

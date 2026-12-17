@@ -190,7 +190,6 @@ impl<H: Send + Sync + 'static> Table<H> {
     /// A table of at most `bound` descriptors, empty: a driver whose reads are elsewhere (io_uring's,
     /// on its ring) allocates no shard's table for it.
     pub(crate) fn new(bound: usize) -> Table<H> {
-        assert!(bound > 0, "a table of descriptors keeps at least one");
         Table {
             found: SharedMap::new(SharedMapOpts { name: "core.descriptors.found", hasher: FixedState, alloc: Global, capacity: None }),
             owned: Lock::new(
@@ -234,6 +233,10 @@ impl<H: Send + Sync + 'static> Table<H> {
     /// kept one, and `opened` closes as this call returns; one a forget may have let go while it
     /// opened is the read's alone, kept by nothing.
     pub(crate) fn keep(&self, key: Key, opening: Opening, opened: Arc<H>, plant: impl Planted<TablePlant>) -> Arc<H> {
+        if self.bound == 0 {
+            self.closed.fetch_add(1, Ordering::Relaxed);
+            return opened;
+        }
         let (file, let_go) = {
             let mut owned = self.owned.lock();
             let pinned = self.found.pin();

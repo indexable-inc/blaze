@@ -47,12 +47,11 @@ pub fn simpler(a: &[u64], b: &[u64]) -> bool {
 }
 
 /// `values` with its trailing zeros cut.
-fn trimmed(values: &[u64]) -> &[u64] {
-    let mut kept = values.len();
-    while kept > 0 && values[kept - 1] == 0 {
-        kept -= 1;
+fn trimmed(mut values: &[u64]) -> &[u64] {
+    while let Some((&0, rest)) = values.split_last() {
+        values = rest;
     }
-    &values[..kept]
+    values
 }
 
 /// The start of a fingerprint's low chain, mixed with the tape's length: the first 64 bits of
@@ -264,6 +263,7 @@ impl<A: Allocator> ShrinkerIn<A> {
 
     /// The candidate's run. It becomes the best when `same` and its recorded values are simpler
     /// than the best's; its spans replace the best's.
+    /// An unsolicited or inconsistent result ends shrinking and keeps the last verified best.
     #[blaze::pure]
     #[blaze::nonblocking]
     #[expect(
@@ -272,18 +272,24 @@ impl<A: Allocator> ShrinkerIn<A> {
     )]
     pub fn ran<B: Allocator>(&mut self, record: &RecordIn<B>, same: bool) {
         let fails = if same { Fails::TheSameWay } else { Fails::Otherwise };
-        self.consider(record, fails);
+        if self.consider(record, fails).is_err() {
+            self.waiting = false;
+            self.done = true;
+        }
     }
 
     /// Let the search keep the full trace of exactly the candidate the shrinker accepted.
     #[blaze::pure]
     #[blaze::nonblocking]
-    pub(crate) fn consider<B: Allocator>(&mut self, record: &RecordIn<B>, fails: Fails) -> Fate {
-        assert!(
-            self.waiting,
-            "blaze-sim: `ShrinkerIn::ran` with no candidate proposed: `next` proposes the case `ran` takes"
-        );
-        record.check_prefix(&self.candidate);
+    pub(crate) fn consider<B: Allocator>(
+        &mut self,
+        record: &RecordIn<B>,
+        fails: Fails,
+    ) -> Result<Fate, &'static str> {
+        if !self.waiting {
+            return Err("blaze-sim: ShrinkerIn::ran without a pending candidate");
+        }
+        record.check_prefix(&self.candidate)?;
         self.waiting = false;
         self.runs += 1;
         record.values_in(&mut self.values);
@@ -296,7 +302,7 @@ impl<A: Allocator> ShrinkerIn<A> {
             self.remember(best);
         }
         self.move_on(fate);
-        fate
+        Ok(fate)
     }
 
     /// The simplest failing tape so far, as recorded, trailing zeros cut.
@@ -338,7 +344,9 @@ impl<A: Allocator> ShrinkerIn<A> {
         if self.done {
             return false;
         }
-        let bound = 2 * round_bound(self.best.len(), self.spans.len()) + STEP_MARGIN;
+        let bound = round_bound(self.best.len(), self.spans.len())
+            .saturating_mul(2)
+            .saturating_add(STEP_MARGIN);
         for _ in 0..bound {
             match self.turn() {
                 Turn::Again => {}
@@ -346,10 +354,9 @@ impl<A: Allocator> ShrinkerIn<A> {
                 Turn::Done => return false,
             }
         }
-        panic!(
-            "blaze-sim: the shrinker found no candidate and no end in {bound} turns over a tape of {} values: its passes did not end",
-            self.best.len()
-        )
+        // Treat exhaustion of the work budget like exhaustion of the run budget.
+        self.done = true;
+        false
     }
 
     /// One turn of `step`: the budget, then the candidate at the cursor.
@@ -420,21 +427,8 @@ impl<A: Allocator> ShrinkerIn<A> {
 
     /// Adds a fingerprint; false when it was there already.
     fn remember(&mut self, print: u128) -> bool {
-        let slice = self.seen.as_slice();
-        let mut lo = 0;
-        let mut hi = slice.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let cur = slice[mid];
-            if cur < print {
-                lo = mid + 1;
-            } else if cur > print {
-                hi = mid;
-            } else {
-                return false;
-            }
-        }
-        self.seen.insert_shift(lo, print);
+        let Err(at) = self.seen.as_slice().binary_search(&print) else { return false };
+        self.seen.insert_shift(at, print);
         true
     }
 
@@ -471,7 +465,8 @@ impl<A: Allocator> ShrinkerIn<A> {
             _ => return Built::PassOver,
         };
         self.candidate.clear();
-        self.candidate.extend_from_slice(&self.best[..keep]);
+        let Some(prefix) = self.best.get(..keep) else { return Built::PassOver };
+        self.candidate.extend_from_slice(prefix);
         Built::Candidate
     }
 
@@ -485,8 +480,7 @@ impl<A: Allocator> ShrinkerIn<A> {
             self.move_on(Fate::Dropped);
             return Built::Moved;
         }
-        self.remove(start..end);
-        Built::Candidate
+        self.remove(start..end)
     }
 
     /// [`Pass::DeleteBlocks`]: the best with the block of size `BLOCKS[size]` that ends `at`
@@ -497,9 +491,9 @@ impl<A: Allocator> ShrinkerIn<A> {
             return Built::PassOver;
         }
         let end = len - at;
-        let start = end.saturating_sub(BLOCKS[size]);
-        self.remove(start..end);
-        Built::Candidate
+        let Some(&width) = BLOCKS.get(size) else { return Built::PassOver };
+        let start = end.saturating_sub(width);
+        self.remove(start..end)
     }
 
     /// [`Pass::ZeroBlocks`]: the best with the block of size `BLOCKS[size]` at `at` set to 0,
@@ -509,21 +503,17 @@ impl<A: Allocator> ShrinkerIn<A> {
         if at >= len {
             return Built::PassOver;
         }
-        let end = (at + BLOCKS[size]).min(len);
-        let mut all_zero = true;
-        for &value in &self.best[at..end] {
-            if value != 0 {
-                all_zero = false;
-                break;
-            }
-        }
-        if all_zero {
+        let Some(&width) = BLOCKS.get(size) else { return Built::PassOver };
+        let end = at.saturating_add(width).min(len);
+        let Some(block) = self.best.get(at..end) else { return Built::PassOver };
+        if block.iter().all(|&value| value == 0) {
             self.move_on(Fate::Dropped);
             return Built::Moved;
         }
         self.candidate.clear();
         self.candidate.extend_from_slice(&self.best);
-        self.candidate[at..end].fill(0);
+        let Some(block) = self.candidate.get_mut(at..end) else { return Built::PassOver };
+        block.fill(0);
         Built::Candidate
     }
 
@@ -548,7 +538,8 @@ impl<A: Allocator> ShrinkerIn<A> {
         };
         self.candidate.clear();
         self.candidate.extend_from_slice(&self.best);
-        self.candidate[at] = to;
+        let Some(slot) = self.candidate.get_mut(at) else { return Built::PassOver };
+        *slot = to;
         Built::Candidate
     }
 
@@ -568,10 +559,14 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// The best with `cut` removed, into `candidate`.
-    fn remove(&mut self, cut: Range<usize>) {
+    fn remove(&mut self, cut: Range<usize>) -> Built {
+        let (Some(left), Some(right)) = (self.best.get(..cut.start), self.best.get(cut.end..)) else {
+            return Built::PassOver;
+        };
         self.candidate.clear();
-        self.candidate.extend_from_slice(&self.best[..cut.start]);
-        self.candidate.extend_from_slice(&self.best[cut.end..]);
+        self.candidate.extend_from_slice(left);
+        self.candidate.extend_from_slice(right);
+        Built::Candidate
     }
 
     /// The cursor after the candidate at it ran (or was passed over, as dropped). A kept
@@ -672,14 +667,12 @@ const PASS_OVERS: u64 = 6;
     reason = "lengths and counts, `usize`s, widen exactly to `u64` on every target"
 )]
 fn round_bound(len: usize, spans: usize) -> u64 {
-    let positions = len as u64 + 1;
+    let positions = (len as u64).saturating_add(1);
     let block_sizes = BLOCKS.len() as u64;
     // Spans: a try or a move each. Blocks, twice: each size a position. Sort: a try or a move a
     // position.
     CUT_TURNS
-        + 2 * spans as u64
-        + 2 * block_sizes * positions
-        + LOWER_TURNS * positions
-        + positions
-        + PASS_OVERS
+        .saturating_add((spans as u64).saturating_mul(2))
+        .saturating_add((2 * block_sizes + LOWER_TURNS + 1).saturating_mul(positions))
+        .saturating_add(PASS_OVERS)
 }

@@ -28,7 +28,7 @@
 //! launches is told so (`wait/choice.rs`), and a blaze there waits with direct system calls
 //! (`wait/direct.rs`); a process not told so that meets the filter fails here, naming it.
 
-use blaze_sys::{Errno, Fd, Timespec, linux, posix::{proc, signal::siginfo_t, types::{off_t, pid_t}}};
+use blaze_sys::{Errno, Fd, Timespec, linux, posix::{proc, signal::siginfo_t, types::pid_t}};
 use core::ffi::{c_int, c_short};
 use std::{
     alloc::Global,
@@ -66,8 +66,8 @@ const FUTEX2_U32_SHARED: i32 = 0x02;
 /// `FUTEX_BITSET_MATCH_ANY`.
 const FUTEX_ANY: u64 = 0xffff_ffff;
 
-const OFF_SQ_RING: off_t = 0;
-const OFF_SQES: off_t = 0x1000_0000;
+const OFF_SQ_RING: u64 = 0;
+const OFF_SQES: u64 = 0x1000_0000;
 
 /// Requests in flight at once: the wait's, its cancel and a wake.
 const ENTRIES: u32 = 8;
@@ -120,7 +120,7 @@ struct Map {
 
 impl Map {
     /// `len` bytes of `fd` at `offset`, or anonymous memory for `fd` -1.
-    fn new(fd: RawFd, len: usize, offset: off_t) -> io::Result<Map> {
+    fn new(fd: RawFd, len: usize, offset: u64) -> io::Result<Map> {
         let flags = match fd {
             -1 => linux::MapFlags::PRIVATE | linux::MapFlags::ANONYMOUS | linux::MapFlags::POPULATE,
             _ => linux::MapFlags::SHARED | linux::MapFlags::POPULATE,
@@ -128,7 +128,7 @@ impl Map {
         // SAFETY: the kernel places a new mapping. Shared ring words are accessed through
         // raw pointers and atomics according to the io_uring ownership protocol.
         let at = unsafe {
-            linux::mmap(None, len, linux::Prot::READ | linux::Prot::WRITE, flags, (fd != -1).then(|| Fd::new(fd)), offset as u64)
+            linux::mmap(None, len, linux::Prot::READ | linux::Prot::WRITE, flags, (fd != -1).then(|| Fd::new(fd)), offset)
         }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
         Ok(Map { at, len })
@@ -319,7 +319,7 @@ impl WaitRing {
                 ..linux::RegionDesc::default()
             };
             let reg = linux::MemRegionReg {
-                region_uptr: ptr_u64(ptr::from_mut(&mut desc)),
+                region_uptr: ptr_u64(&mut desc as *mut linux::RegionDesc),
                 flags: linux::MEM_REGION_REG_WAIT_ARG,
                 resv: [0; 2],
             };
@@ -628,8 +628,8 @@ impl WaitRing {
             opcode: OP_WAITID,
             len: proc::P_PID,
             fd: pid,
-            file_index: options as u32,
-            off: ptr_u64(ptr::from_mut(&mut *self.info)),
+            file_index: u32::from_ne_bytes(options.to_ne_bytes()),
+            off: ptr_u64(&mut *self.info as *mut siginfo_t),
             ..Sqe::default()
         };
         match self.wait_for(what, sqe, deadline, clock)? {
@@ -650,14 +650,14 @@ impl WaitRing {
         let sqe = Sqe {
             opcode: OP_POLL_ADD,
             fd,
-            op_flags: u32::from(events as u16),
+            op_flags: u32::from(u16::from_ne_bytes(events.to_ne_bytes())),
             ..Sqe::default()
         };
         match self.wait_for(what, sqe, deadline, clock)? {
             Waited::Deadline => Ok(Waited::Deadline),
             Waited::Ready(res) if res >= 0 => {
                 let revents = u16::try_from(res)
-                    .map(|bits| bits as i16)
+                    .map(|bits| i16::from_ne_bytes(bits.to_ne_bytes()))
                     .map_err(|_| WaitError::io(what, io::Error::other("io_uring poll revents out of 16-bit range")))?;
                 Ok(Waited::Ready(revents))
             }
@@ -676,7 +676,7 @@ impl WaitRing {
         *self.sleep = Timespec::from_duration(at);
         let sqe = Sqe {
             opcode: OP_TIMEOUT,
-            addr: ptr_u64(ptr::from_ref(&*self.sleep)),
+            addr: ptr_u64(&*self.sleep as *const Timespec),
             len: 1,
             op_flags: TIMEOUT_ABS,
             ..Sqe::default()
@@ -1075,7 +1075,7 @@ mod tests {
             shared_zero: AtomicU64::new(0),
             futex_zero: AtomicU32::new(0),
         };
-        let state_addr = core::ptr::from_ref(&state) as usize;
+        let state_addr = &state as *const TeardownState as usize;
 
         std::thread::scope(|scope| {
             let handle = scope.spawn(move || {

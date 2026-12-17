@@ -283,19 +283,17 @@ pub enum Ended {
 }
 
 impl Ended {
-    pub(crate) fn check_record(&self, record: &Record, most: u32) {
-        assert!(
-            record.choices.len() <= usize::try_from(most).expect("a choice bound fits usize"),
-            "blaze-sim: record exceeds the configured choice bound"
-        );
-        assert!(
-            !record.overran || matches!(self, Ended::Failed(_)),
-            "blaze-sim: a choice overrun must be reported as a failure"
-        );
-        assert!(
-            !record.discarded || !matches!(self, Ended::Passed),
-            "blaze-sim: a discarded case cannot pass"
-        );
+    pub(crate) fn check_record(&self, record: &Record, most: u32) -> Result<(), &'static str> {
+        if !u32::try_from(record.choices.len()).is_ok_and(|len| len <= most) {
+            return Err("blaze-sim: record exceeds the configured choice bound");
+        }
+        if record.overran && !matches!(self, Ended::Failed(_)) {
+            return Err("blaze-sim: a choice overrun must be reported as a failure");
+        }
+        if record.discarded && matches!(self, Ended::Passed) {
+            return Err("blaze-sim: a discarded case cannot pass");
+        }
+        Ok(())
     }
 }
 
@@ -555,13 +553,12 @@ struct Found {
     first_len: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
-    Given,
+    Given(Vec<u64>),
     Generate,
-    Shrink,
-    Final,
-    Done,
+    Shrink(Found, Shrinker),
+    Final(Found, Shrinker),
+    Done(Verdict),
 }
 
 /// The engine of one check: `next` proposes a case, `ran` takes how it went, until `next` says
@@ -585,11 +582,8 @@ pub struct Search {
     reached: blaze_own::Vec<&'static str, Root>,
     /// What the passing cases of the run drew (observe.rs).
     tally: Tally,
-    found: Option<Found>,
-    shrinker: Option<Shrinker>,
     /// The best's full trace, including calm choices omitted from the replay prefix.
     expected: blaze_own::Vec<Choice, Root>,
-    verdict: Option<Verdict>,
     #[cfg(test)]
     plant: Plant,
 }
@@ -600,13 +594,13 @@ impl Search {
     /// search is done (check.rs `enforced`), from `tally`; the search itself observes either way.
     #[blaze::pure]
     #[blaze::nonblocking]
-    pub fn new(config: Config) -> Search {
-        let given = &config.given;
+    pub fn new(mut config: Config) -> Search {
+        let given = &mut config.given;
         if let Err(error) = Given::validate_selection(given.seed, given.seeds, given.tape.is_some()) {
             panic!("blaze-sim: {error}");
         }
-        let (stage, first_seed, count) = match (&given.tape, given.seed) {
-            (Some(_), Some(_) | None) => (Stage::Given, 0, 1),
+        let (stage, first_seed, count) = match (given.tape.take(), given.seed) {
+            (Some(tape), Some(_) | None) => (Stage::Given(tape), 0, 1),
             (None, Some(seed)) => (Stage::Generate, seed, 1),
             (None, None) => (Stage::Generate, config.first, given.seeds.unwrap_or(config.cases)),
         };
@@ -623,14 +617,11 @@ impl Search {
             drew: false,
             reached: blaze_own::Vec::new_in(Root::default()),
             tally: Tally::new(),
-            found: None,
-            shrinker: None,
             expected: blaze_own::Vec::new_in(Root::default()),
-            verdict: None,
             #[cfg(test)]
             plant: Plant::None,
         };
-        if search.stage == Stage::Generate && search.count == 0 {
+        if matches!(search.stage, Stage::Generate) && search.count == 0 {
             search.finish(Reach::Asked);
         }
         search
@@ -658,7 +649,6 @@ impl Search {
     ) -> Search {
         let mut search = Search::new(config.given(Given::NOTHING));
         // `new` of a run of no cases is already done: what follows replaces that.
-        search.verdict = None;
         search.ran = case;
         search.drew = true;
         let found = Found { seed: None, case, failure, first_len: choices_of(record) };
@@ -675,10 +665,8 @@ impl Search {
             }));
             return search;
         }
-        search.shrinker = Some(Shrinker::new(record, search.config.shrink_runs));
+        search.stage = Stage::Shrink(found, Shrinker::new(record, search.config.shrink_runs));
         search.expected.extend_from_slice(&record.choices);
-        search.found = Some(found);
-        search.stage = Stage::Shrink;
         search
     }
 
@@ -741,18 +729,12 @@ impl Search {
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn next(&mut self) -> Next<'_> {
-        if self.stage == Stage::Shrink {
+        if matches!(self.stage, Stage::Shrink(..)) {
             self.step_shrink();
         }
-        self.proposed = self.stage != Stage::Done;
-        match self.stage {
-            Stage::Given => {
-                let prefix = self
-                    .config
-                    .given
-                    .tape
-                    .as_deref()
-                    .expect("a search of a given tape holds the tape");
+        self.proposed = !self.is_done();
+        match &self.stage {
+            Stage::Given(prefix) => {
                 Next::Run(Proposal {
                     #[cfg(test)]
                     phase: Phase::Given,
@@ -769,9 +751,7 @@ impl Search {
                     tail: Tail::Seeded(SplitMix64::new(seed)),
                 })
             }
-            Stage::Shrink => {
-                let shrinker =
-                    self.shrinker.as_ref().expect("a search that shrinks holds its shrinker");
+            Stage::Shrink(_, shrinker) => {
                 #[cfg(test)]
                 let tail = match self.plant {
                     Plant::KeepsNotSimpler => {
@@ -791,49 +771,90 @@ impl Search {
                     tail,
                 })
             }
-            Stage::Final => Next::Run(Proposal {
+            Stage::Final(_, shrinker) => Next::Run(Proposal {
                 #[cfg(test)]
                 phase: Phase::Final,
-                prefix: self.shrinker.as_ref().expect("a final run replays the best").best(),
+                prefix: shrinker.best(),
                 tail: Tail::Calm,
             }),
-            Stage::Done => {
-                Next::Done(self.verdict.as_ref().expect("a done search holds its verdict"))
-            }
+            Stage::Done(verdict) => Next::Done(verdict),
         }
     }
 
-    /// What the case `next` proposed drew, and how it ended.
+    fn harness_failure(&self, message: &str) -> Verdict {
+        let (seed, case, first_len, shrink_runs) = match &self.stage {
+            Stage::Given(_) => (None, 1, 0, 0),
+            Stage::Generate => (Some(self.seed_of(self.ran)), self.ran.saturating_add(1), 0, 0),
+            Stage::Shrink(found, shrinker) | Stage::Final(found, shrinker) => {
+                (found.seed, found.case, found.first_len, shrinker.runs())
+            }
+            Stage::Done(_) => (None, self.ran, 0, 0),
+        };
+        Verdict::Failed(Failed {
+            seed,
+            case,
+            cases: self.count,
+            failure: Failure { origin: Origin::Harness, text: String::from(message) },
+            first_len,
+            least: Record::new(),
+            shrink_runs,
+        })
+    }
+
+    pub(crate) fn run_limit(&mut self) -> Verdict {
+        let verdict = self.harness_failure("blaze-sim: the search exceeded its run limit");
+        self.done(verdict.clone());
+        verdict
+    }
+
+    /// What the case `next` proposed drew, and how it ended. Invalid results fail the harness.
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn ran(&mut self, record: &Record, ended: Ended) {
-        assert!(self.proposed, "blaze-sim: Search::ran without a pending proposal");
-        ended.check_record(record, self.config.most_choices);
+        if !self.proposed {
+            self.done(self.harness_failure("blaze-sim: Search::ran without a pending proposal"));
+            return;
+        }
+        if let Err(message) = ended.check_record(record, self.config.most_choices) {
+            self.done(self.harness_failure(message));
+            return;
+        }
+        if let Stage::Given(prefix) = &self.stage {
+            if let Err(message) = record.check_prefix(prefix) {
+                self.done(self.harness_failure(message));
+                return;
+            }
+        }
         self.proposed = false;
-        match self.stage {
-            Stage::Given => self.ran_given(record, ended),
+        match core::mem::replace(&mut self.stage, Stage::Generate) {
+            Stage::Given(_) => self.ran_given(record, ended),
             Stage::Generate => self.ran_case(record, ended),
-            Stage::Shrink => {
-                let found = self.found.as_mut().expect("a search that shrinks holds a failure");
+            Stage::Shrink(mut found, mut shrinker) => {
                 let fails = match &ended {
                     Ended::Failed(failure) if failure.origin == found.failure.origin => {
                         Fails::TheSameWay
                     }
                     Ended::Failed(..) | Ended::Passed | Ended::Discarded => Fails::Otherwise,
                 };
-                let shrinker = self.shrinker.as_mut().expect("a search that shrinks holds its shrinker");
-                if shrinker.consider(record, fails) == Fate::Kept {
+                let fate = match shrinker.consider(record, fails) {
+                    Ok(fate) => fate,
+                    Err(message) => {
+                        self.stage = Stage::Shrink(found, shrinker);
+                        self.done(self.harness_failure(message));
+                        return;
+                    }
+                };
+                if fate == Fate::Kept {
                     self.expected.clear();
                     self.expected.extend_from_slice(&record.choices);
                     if let Ended::Failed(failure) = ended {
                         found.failure = failure;
                     }
                 }
+                self.stage = Stage::Shrink(found, shrinker);
             }
-            Stage::Final => self.ran_final(record, ended),
-            Stage::Done => {
-                panic!("blaze-sim: `Search::ran` after the search was done: no case was proposed")
-            }
+            Stage::Final(found, shrinker) => self.ran_final(found, &shrinker, record, ended),
+            Stage::Done(verdict) => self.done(verdict),
         }
     }
 
@@ -844,17 +865,19 @@ impl Search {
 
     /// Moves the shrinker on to its next candidate; when it has none, on to the final run.
     fn step_shrink(&mut self) {
-        let shrinker = self.shrinker.as_mut().expect("a search that shrinks holds its shrinker");
+        let Stage::Shrink(_, shrinker) = &mut self.stage else { return };
         if shrinker.step() {
             return;
         }
+        let Stage::Shrink(found, shrinker) = core::mem::replace(&mut self.stage, Stage::Generate) else {
+            return;
+        };
         #[cfg(test)]
         let skips_final_run = self.plant == Plant::SkipsFinalRun;
         #[cfg(not(test))]
         let skips_final_run = false;
         if skips_final_run {
             let shrink_runs = shrinker.runs();
-            let found = self.found.take().expect("a search that shrinks holds its first failure");
             self.done(Verdict::Failed(Failed {
                 seed: found.seed,
                 case: found.case,
@@ -866,11 +889,10 @@ impl Search {
             }));
             return;
         }
-        self.stage = Stage::Final;
+        self.stage = Stage::Final(found, shrinker);
     }
 
     fn ran_given(&mut self, record: &Record, ended: Ended) {
-        record.check_prefix(self.config.given.tape.as_deref().expect("a given tape"));
         if record.clamped > 0 || record.unused > 0 {
             self.done(Verdict::Misfit { clamped: record.clamped, unused: record.unused, ended });
             return;
@@ -934,10 +956,8 @@ impl Search {
                     Shrinker::planted(record, self.config.shrink_runs, shrinker_plant(self.plant));
                 #[cfg(not(test))]
                 let shrinker = Shrinker::new(record, self.config.shrink_runs);
-                self.found = Some(found);
-                self.shrinker = Some(shrinker);
                 self.expected.extend_from_slice(&record.choices);
-                self.stage = Stage::Shrink;
+                self.stage = Stage::Shrink(found, shrinker);
                 return;
             }
         }
@@ -946,9 +966,7 @@ impl Search {
         }
     }
 
-    fn ran_final(&mut self, record: &Record, ended: Ended) {
-        let found = self.found.take().expect("a search's final run follows its first failure");
-        let shrinker = self.shrinker.as_ref().expect("a final run replays the best");
+    fn ran_final(&mut self, found: Found, shrinker: &Shrinker, record: &Record, ended: Ended) {
         let shrink_runs = shrinker.runs();
         let exact = record.unused == 0 && record.clamped == 0 && record.choices == self.expected;
         let verdict = match ended {
@@ -1044,12 +1062,12 @@ impl Search {
     #[blaze::pure]
     #[blaze::nonblocking]
     pub(crate) fn is_done(&self) -> bool {
-        self.stage == Stage::Done
+        matches!(self.stage, Stage::Done(_))
     }
 
     fn done(&mut self, verdict: Verdict) {
-        self.verdict = Some(verdict);
-        self.stage = Stage::Done;
+        self.proposed = false;
+        self.stage = Stage::Done(verdict);
     }
 }
 

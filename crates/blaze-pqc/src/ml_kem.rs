@@ -184,11 +184,11 @@ const fn bit_rev7(mut x: u16) -> u16 {
 
 const fn build_zetas() -> [u16; 128] {
     let mut table = [0u16; 128];
-    let mut idx = 0usize;
+    let mut remaining: &mut [u16] = &mut table;
     let mut i = 0u16;
-    while idx < 128 {
-        table[idx] = pow_mod(17, bit_rev7(i));
-        idx += 1;
+    while let Some((slot, rest)) = remaining.split_first_mut() {
+        *slot = pow_mod(17, bit_rev7(i));
+        remaining = rest;
         i += 1;
     }
     table
@@ -196,11 +196,11 @@ const fn build_zetas() -> [u16; 128] {
 
 const fn build_gammas() -> [u16; 128] {
     let mut table = [0u16; 128];
-    let mut idx = 0usize;
+    let mut remaining: &mut [u16] = &mut table;
     let mut i = 0u16;
-    while idx < 128 {
-        table[idx] = pow_mod(17, 2 * bit_rev7(i) + 1);
-        idx += 1;
+    while let Some((slot, rest)) = remaining.split_first_mut() {
+        *slot = pow_mod(17, 2 * bit_rev7(i) + 1);
+        remaining = rest;
         i += 1;
     }
     table

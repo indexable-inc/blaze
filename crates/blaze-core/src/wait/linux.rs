@@ -9,7 +9,8 @@ use super::{Clock, Deadline, Once, WaitError, Waited, until};
 /// The size of the kernel's own sigset, `_NSIG / 8`: 64 signals on every architecture blaze
 /// runs on (x86_64, aarch64, riscv64). `libc::sigset_t` is glibc's 128 bytes, which the kernel
 /// refuses (EINVAL).
-pub(super) const KERNEL_SIGSET: u32 = size_of::<linux::SigSet>() as u32;
+pub(super) const KERNEL_SIGSET: u32 = 8;
+const _: [(); 8] = [(); size_of::<linux::SigSet>()];
 
 const fn bit(signal: core::ffi::c_int) -> u64 {
     1 << (signal - 1)

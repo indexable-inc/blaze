@@ -112,7 +112,7 @@ impl<'a> Fields<'a> {
     /// length the name's with its NUL.
     fn name(&mut self) -> Option<&'a [u8]> {
         let (entry, from) = (self.entry, self.at);
-        let Ok(offset) = usize::try_from(self.u32()? as i32) else { return None };
+        let Ok(offset) = usize::try_from(i32::from_ne_bytes(self.u32()?.to_ne_bytes())) else { return None };
         let len = usize::try_from(self.u32()?).ok()?;
         let bytes = entry.get(from.checked_add(offset)?..)?.get(..len)?;
         Some(core::ffi::CStr::from_bytes_with_nul(bytes).ok()?.to_bytes())
@@ -138,7 +138,12 @@ fn entry(entry: &[u8]) -> Option<(&[u8], Result<Stamp, &'static str>, Option<u64
     let name = fields.name()?;
     // The rest in the order of their bits, each there only when returned. `dev_t` is an
     // `i32`, widened as std's `MetadataExt::dev` widens `st_dev`.
-    let dev = if has(proc::ATTR_CMN_DEVID) { Some(i64::from(fields.u32()? as i32) as u64) } else { None };
+    let dev = if has(proc::ATTR_CMN_DEVID) {
+        let signed = i32::from_ne_bytes(fields.u32()?.to_ne_bytes());
+        Some(u64::from_ne_bytes(i64::from(signed).to_ne_bytes()))
+    } else {
+        None
+    };
     let vtype = if has(proc::ATTR_CMN_OBJTYPE) { Some(fields.u32()?) } else { None };
     let modified = if has(proc::ATTR_CMN_MODTIME) { Some(fields.time_ns()?) } else { None };
     let changed = if has(proc::ATTR_CMN_CHGTIME) { Some(fields.time_ns()?) } else { None };
@@ -233,7 +238,7 @@ pub(crate) fn each_fd(
     let failed =
         |why: &str| io::Error::other(format!("{}: getattrlistbulk: {why}", label.display()));
     let mut guard = BulkBufGuard::take();
-    let buffer = &mut guard.0[..BUFFER];
+    let buffer = guard.0.get_mut(..BUFFER).ok_or_else(|| failed("short buffer"))?;
     loop {
         let count = crate::raw::attrs_bulk(fd, COMMON, buffer).map_err(|error| {
             // alloc: an error path.
@@ -243,7 +248,7 @@ pub(crate) fn each_fd(
         if count == 0 {
             break;
         }
-        let mut rest = &buffer[..];
+        let mut rest: &[u8] = buffer;
         for _ in 0..count {
             let len = Fields { entry: rest, at: 0 }.u32().map(|len| len as usize);
             let packed = len

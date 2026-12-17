@@ -199,14 +199,14 @@ impl Plan {
         };
         let resolved = bytes.len();
         resolve(program.program, program.env, program.dir, &mut bytes)?;
-        if bytes[resolved..].contains(&0) {
+        if bytes.iter().skip(resolved).any(|&byte| byte == 0) {
             return Err(nul("its path"));
         }
         bytes.push(0);
         // Offsets into `bytes` until it is whole, then pointers.
         let offset = |at: usize| ptr::null::<core::ffi::c_char>().wrapping_add(at);
         // alloc: once per spawn, the arguments as the system takes them.
-        let mut argv = Vec::with_capacity(program.args.len() + 2);
+        let mut argv = Vec::with_capacity(program.args.len().min(4096) + 2);
         let name = arg0.unwrap_or(program.program.as_os_str());
         argv.push(offset(push(&mut bytes, &[name.as_bytes()], "its name")?));
         for arg in program.args {
@@ -216,21 +216,19 @@ impl Plan {
         let count = u32::try_from(env.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many environment entries"))?;
         // alloc: once per spawn, the environment as the system takes it.
-        let mut envp = Vec::with_capacity(env.len() + 1);
-        let name = |at: u32| env[at as usize].0.as_bytes();
+        let mut envp = Vec::with_capacity(env.len().min(4096) + 1);
+        let name = |at: u32| env.get(at as usize).map(|(key, _)| key.as_bytes());
         blaze_mem::scratch::with_u32s(|order| {
             order.extend(0..count);
-            order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)).then(a.cmp(&b)));
-            let mut at = 0;
-            while at < order.len() {
-                let mut last = at;
-                while last + 1 < order.len() && name(order[last + 1]) == name(order[at]) {
-                    last += 1;
+            order.sort_unstable_by(|&a, &b| name(a).cmp(&name(b)).then(a.cmp(&b)));
+            let mut entries = order.iter().copied().peekable();
+            while let Some(at) = entries.next() {
+                let (key, value) = env.get(at as usize).ok_or_else(|| io::Error::other("invalid environment index"))?;
+                if matches!(entries.peek(), Some(&next) if name(next) == Some(key.as_bytes())) {
+                    continue;
                 }
-                let (key, value) = &env[order[last] as usize];
                 let pair = [key.as_bytes(), b"=", value.as_bytes()];
                 envp.push(offset(push(&mut bytes, &pair, "its environment")?));
-                at = last + 1;
             }
             Ok::<(), io::Error>(())
         })?;
@@ -422,7 +420,9 @@ fn clone(plan: &Plan, fds: [RawFd; 3], ask: &ChildAsk<'_>) -> io::Result<Cloned>
         // alloc: once per thread that spawns, kept: the child's stack, its room unwritten.
         stack.clear();
         stack.reserve(STACK);
-        clone_on(&mut stack.spare_capacity_mut()[..STACK], plan, fds, ask)
+        let stack = stack.spare_capacity_mut().get_mut(..STACK)
+            .ok_or_else(|| io::Error::other("insufficient child stack"))?;
+        clone_on(stack, plan, fds, ask)
     })
 }
 
@@ -572,7 +572,7 @@ fn run(child: &mut Child<'_>) -> i32 {
         };
         // Ignored stays ignored across exec, but SIGPIPE, which std ignores in the daemon and
         // gives back to its children.
-        if old.sa_sigaction == signal::SIG_IGN && sig != signal::SIGPIPE as u32 {
+        if old.sa_sigaction == signal::SIG_IGN && sig != u32::from_ne_bytes(signal::SIGPIPE.to_ne_bytes()) {
             continue;
         }
         // Signals stay blocked (the parent's mask, inherited from `start_on_stack`) until every
@@ -584,7 +584,7 @@ fn run(child: &mut Child<'_>) -> i32 {
     // in this case is considered to be the thread that created this process"). A parent killed
     // before the arming has reparented the child, which `getppid` shows: then it ends now.
     if child.parent != 0 {
-        if let Err(errno) = linux::prctl(Prctl::ParentDeathSignal(signal::SIGKILL as u32)) {
+        if let Err(errno) = linux::prctl(Prctl::ParentDeathSignal(u32::from_ne_bytes(signal::SIGKILL.to_ne_bytes()))) {
             fail(child, 7, errno);
         }
         if host::getppid() != child.parent {
@@ -730,9 +730,9 @@ fn posix_spawn(
     let none: signal::sigset_t = 0;
     // SAFETY: as above.
     check(unsafe { proc::posix_spawnattr_setsigmask(&mut attr.0, &none) })?;
-    let flags = CLOEXEC_DEFAULT
-        | proc::POSIX_SPAWN_SETSIGDEF as core::ffi::c_short
-        | proc::POSIX_SPAWN_SETSIGMASK as core::ffi::c_short
+    let signals = core::ffi::c_short::try_from(proc::POSIX_SPAWN_SETSIGDEF | proc::POSIX_SPAWN_SETSIGMASK)
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let flags = CLOEXEC_DEFAULT | signals
         | if session {
             SETSID
         } else if group {

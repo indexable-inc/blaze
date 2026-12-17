@@ -88,19 +88,14 @@ impl MeasureSpec {
     #[inline]
     #[must_use]
     pub const fn single(d0: MeasureDomain) -> Self {
-        let mut domains = [MeasureDomain::Nat; MAX_MEASURE_ARITY];
-        domains[0] = d0;
-        Self { domains, arity: 1 }
+        Self { domains: [d0, MeasureDomain::Nat, MeasureDomain::Nat, MeasureDomain::Nat], arity: 1 }
     }
 
     /// Two-component lexicographic `decreases(m1, m2)` measure (e.g., Ackermann `(m, n)`).
     #[inline]
     #[must_use]
     pub const fn pair(d0: MeasureDomain, d1: MeasureDomain) -> Self {
-        let mut domains = [MeasureDomain::Nat; MAX_MEASURE_ARITY];
-        domains[0] = d0;
-        domains[1] = d1;
-        Self { domains, arity: 2 }
+        Self { domains: [d0, d1, MeasureDomain::Nat, MeasureDomain::Nat], arity: 2 }
     }
 
     /// Constructs a measure tuple from a slice of up to [`MAX_MEASURE_ARITY`] domains.
@@ -109,8 +104,8 @@ impl MeasureSpec {
             return Err(TerminationError::CapacityExceeded);
         }
         let mut domains = [MeasureDomain::Nat; MAX_MEASURE_ARITY];
-        for (idx, &dom) in slice.iter().enumerate() {
-            domains[idx] = dom;
+        for (out, &dom) in domains.iter_mut().zip(slice) {
+            *out = dom;
         }
         let arity = u8::try_from(slice.len()).map_err(|_| TerminationError::CapacityExceeded)?;
         Ok(Self { domains, arity })
@@ -127,7 +122,7 @@ impl MeasureSpec {
     #[inline]
     #[must_use]
     pub fn domains(&self) -> &[MeasureDomain] {
-        &self.domains[..usize::from(self.arity)]
+        self.domains.get(..self.arity()).unwrap_or_default()
     }
 }
 
@@ -212,9 +207,9 @@ impl CallEdgeSpec {
         }
         let mut rels = [MeasureRel::Unknown; MAX_MEASURE_ARITY];
         let mut guarded = [false; MAX_MEASURE_ARITY];
-        for (idx, &(rel, is_guarded)) in components.iter().enumerate() {
-            rels[idx] = rel;
-            guarded[idx] = is_guarded;
+        for ((out, guard), &(rel, is_guarded)) in rels.iter_mut().zip(&mut guarded).zip(components) {
+            *out = rel;
+            *guard = is_guarded;
         }
         let arity =
             u8::try_from(components.len()).map_err(|_| TerminationError::CapacityExceeded)?;
@@ -340,11 +335,11 @@ impl TermGraph {
             self.insertion_error = Some(error);
             return Err(error);
         }
-        if self.func_count >= MAX_TERM_FUNCS {
+        let Some(slot) = self.funcs.get_mut(self.func_count) else {
             self.insertion_error = Some(TerminationError::CapacityExceeded);
             return Err(TerminationError::CapacityExceeded);
-        }
-        self.funcs[self.func_count] = decl;
+        };
+        *slot = decl;
         self.func_count += 1;
         Ok(())
     }
@@ -354,24 +349,17 @@ impl TermGraph {
         if let Some(error) = self.insertion_error {
             return Err(error);
         }
-        if self.call_count >= MAX_TERM_CALLS {
+        let Some(slot) = self.calls.get_mut(self.call_count) else {
             self.insertion_error = Some(TerminationError::CapacityExceeded);
             return Err(TerminationError::CapacityExceeded);
-        }
-        self.calls[self.call_count] = edge;
+        };
+        *slot = edge;
         self.call_count += 1;
         Ok(())
     }
 
     fn find_func_idx(&self, id: FuncId) -> Option<usize> {
-        let mut idx = 0usize;
-        while idx < self.func_count {
-            if self.funcs[idx].id == id {
-                return Some(idx);
-            }
-            idx += 1;
-        }
-        None
+        self.funcs.iter().take(self.func_count).position(|decl| decl.id == id)
     }
 }
 
@@ -382,16 +370,17 @@ impl Default for TermGraph {
 }
 
 // Non-reflexive closure: a diagonal bit witnesses a nonempty cycle.
-fn transitive_closure(mut reach: [u64; MAX_TERM_FUNCS], n: usize) -> [u64; MAX_TERM_FUNCS] {
+fn transitive_closure(mut reach: [u64; MAX_TERM_FUNCS], n: usize) -> Result<[u64; MAX_TERM_FUNCS], TerminationError> {
+    let rows = reach.get_mut(..n).ok_or(TerminationError::CapacityExceeded)?;
     for k in 0..n {
-        let via = reach[k];
-        for row in &mut reach[..n] {
+        let via = *rows.get(k).ok_or(TerminationError::CapacityExceeded)?;
+        for row in rows.iter_mut() {
             if *row & (1u64 << k) != 0 {
                 *row |= via;
             }
         }
     }
-    reach
+    Ok(reach)
 }
 
 /// Checks termination across `graph`.
@@ -410,9 +399,9 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
     let mut skipped_runtime_fns = 0usize;
 
     // 1. Validate per-function mode and unbounded-loop rules.
-    let mut i = 0usize;
-    while i < n {
-        let decl = graph.funcs[i];
+    let funcs = graph.funcs.get(..n).ok_or(TerminationError::CapacityExceeded)?;
+    let calls = graph.calls.get(..graph.call_count).ok_or(TerminationError::CapacityExceeded)?;
+    for decl in funcs {
         if decl.mode.requires_termination() {
             if decl.has_unbounded_loop {
                 return Err(TerminationError::UnboundedLoopInTotalFn { func_id: decl.id });
@@ -421,15 +410,12 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
         } else {
             skipped_runtime_fns += 1;
         }
-        i += 1;
     }
 
     // 2. Validate call edges and build total-subgraph adjacency bitsets.
     let mut adj = [0u64; MAX_TERM_FUNCS];
     let mut endpoints = [None; MAX_TERM_CALLS];
-    let mut e_idx = 0usize;
-    while e_idx < graph.call_count {
-        let edge = graph.calls[e_idx];
+    for (edge, endpoint) in calls.iter().zip(&mut endpoints) {
         let Some(u) = graph.find_func_idx(edge.caller) else {
             return Err(TerminationError::UnknownFunc {
                 func_id: edge.caller,
@@ -440,8 +426,8 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
                 func_id: edge.callee,
             });
         };
-        let caller_total = graph.funcs[u].mode.requires_termination();
-        let callee_total = graph.funcs[v].mode.requires_termination();
+        let caller_total = funcs.get(u).ok_or(TerminationError::CapacityExceeded)?.mode.requires_termination();
+        let callee_total = funcs.get(v).ok_or(TerminationError::CapacityExceeded)?.mode.requires_termination();
         if caller_total && !callee_total {
             return Err(TerminationError::TotalCallsNonTotal {
                 caller: edge.caller,
@@ -449,41 +435,37 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
             });
         }
         if caller_total && callee_total {
-            endpoints[e_idx] = Some((u, v));
-            adj[u] |= 1u64 << v;
+            *endpoint = Some((u, v));
+            *adj.get_mut(u).ok_or(TerminationError::CapacityExceeded)? |= 1u64 << v;
         }
-        e_idx += 1;
     }
 
     // 3. Warshall transitive closure over the total-function call graph.
-    let mut reach = transitive_closure(adj, n);
+    let mut reach = transitive_closure(adj, n)?;
 
     // 4. Identify cyclic total functions and verify SCC measure compatibility.
     let mut cyclic_total_fns_proved = 0usize;
-    let mut u = 0usize;
-    while u < n {
-        if graph.funcs[u].mode.requires_termination() && (reach[u] & (1u64 << u)) != 0 {
-            if graph.funcs[u].decreases.arity() == 0 {
+    for (u, (decl, &row)) in funcs.iter().zip(&reach).enumerate() {
+        if decl.mode.requires_termination() && (row & (1u64 << u)) != 0 {
+            if decl.decreases.arity() == 0 {
                 return Err(TerminationError::MissingDecreasesMeasure {
-                    func_id: graph.funcs[u].id,
+                    func_id: decl.id,
                 });
             }
             cyclic_total_fns_proved += 1;
         }
-        u += 1;
     }
 
     // 5. Retain individual call sites. Parallel calls can have different proofs.
     let mut recursive_edges_verified = 0usize;
-    for idx in 0..graph.call_count {
-        let edge = graph.calls[idx];
-        if let Some((src, dst)) = endpoints[idx] {
-            if reach[dst] & (1u64 << src) == 0 {
-                endpoints[idx] = None;
+    for (edge, endpoint) in calls.iter().zip(&mut endpoints) {
+        if let Some((src, dst)) = *endpoint {
+            if *reach.get(dst).ok_or(TerminationError::CapacityExceeded)? & (1u64 << src) == 0 {
+                *endpoint = None;
             } else {
                 // Equality along all internal edges implies equality across the SCC.
-                let measure = graph.funcs[src].decreases;
-                if measure != graph.funcs[dst].decreases || edge.arity() != measure.arity() {
+                let measure = funcs.get(src).ok_or(TerminationError::CapacityExceeded)?.decreases;
+                if measure != funcs.get(dst).ok_or(TerminationError::CapacityExceeded)?.decreases || edge.arity() != measure.arity() {
                     return Err(TerminationError::IncompatibleMutualMeasure {
                         func_a: edge.caller,
                         func_b: edge.callee,
@@ -500,22 +482,22 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
     // SCCs before examining the next component: even an unknown suffix is harmless
     // on a path that must cross a strict edge to repeat.
     for component in 0..MAX_MEASURE_ARITY {
-        if !reach[..n].iter().enumerate().any(|(idx, &row)| row & (1u64 << idx) != 0) {
+        if !reach.iter().take(n).enumerate().any(|(idx, &row)| row & (1u64 << idx) != 0) {
             break;
         }
         let mut weak = [0u64; MAX_TERM_FUNCS];
-        for idx in 0..graph.call_count {
-            if let Some((src, dst)) = endpoints[idx] {
-                if reach[dst] & (1u64 << src) == 0 {
-                    endpoints[idx] = None;
+        for (edge, endpoint) in calls.iter().zip(&mut endpoints) {
+            if let Some((src, dst)) = *endpoint {
+                if *reach.get(dst).ok_or(TerminationError::CapacityExceeded)? & (1u64 << src) == 0 {
+                    *endpoint = None;
                 } else {
-                    let edge = graph.calls[idx];
                     if component >= edge.arity() {
                         return Err(TerminationError::NonDecreasingCycle { func_id: edge.caller });
                     }
-                    if edge.rels[component] != MeasureRel::Unknown
-                        && graph.funcs[src].decreases.domains[component] == MeasureDomain::Nat
-                        && !edge.guarded[component]
+                    let relation = *edge.rels.get(component).ok_or(TerminationError::CapacityExceeded)?;
+                    if relation != MeasureRel::Unknown
+                        && funcs.get(src).ok_or(TerminationError::CapacityExceeded)?.decreases.domains().get(component).ok_or(TerminationError::CapacityExceeded)? == &MeasureDomain::Nat
+                        && !*edge.guarded.get(component).ok_or(TerminationError::CapacityExceeded)?
                     {
                         return Err(TerminationError::UnguardedNatMeasure {
                             caller: edge.caller,
@@ -524,9 +506,9 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
                                 .map_err(|_| TerminationError::CapacityExceeded)?,
                         });
                     }
-                    match edge.rels[component] {
-                        MeasureRel::StrictLt => endpoints[idx] = None,
-                        MeasureRel::Leq => weak[src] |= 1u64 << dst,
+                    match relation {
+                        MeasureRel::StrictLt => *endpoint = None,
+                        MeasureRel::Leq => *weak.get_mut(src).ok_or(TerminationError::CapacityExceeded)? |= 1u64 << dst,
                         MeasureRel::Unknown => {
                             return Err(TerminationError::NonDecreasingCycle { func_id: edge.caller });
                         }
@@ -534,11 +516,11 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
                 }
             }
         }
-        reach = transitive_closure(weak, n);
+        reach = transitive_closure(weak, n)?;
     }
-    for idx in 0..n {
-        if reach[idx] & (1u64 << idx) != 0 {
-            return Err(TerminationError::NonDecreasingCycle { func_id: graph.funcs[idx].id });
+    for (idx, (decl, &row)) in funcs.iter().zip(&reach).enumerate() {
+        if row & (1u64 << idx) != 0 {
+            return Err(TerminationError::NonDecreasingCycle { func_id: decl.id });
         }
     }
 

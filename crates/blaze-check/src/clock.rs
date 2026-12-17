@@ -15,20 +15,31 @@ impl Clock {
 
     #[inline]
     pub(crate) fn get(&self, thread: Tid) -> u32 {
-        self.0[thread]
+        match self.0.get(thread) {
+            Some(&at) => at,
+            None => crate::fail(format!("blaze-check: invalid clock lane {thread}")),
+        }
     }
 
     #[inline]
     pub(crate) fn tick(&mut self, thread: Tid) -> u32 {
         // Atomic histories reserve MAX for an event that has never occurred.
-        assert!(self.0[thread] < u32::MAX - 1, "blaze-check: clock exhausted for thread {thread}");
-        self.0[thread] += 1;
-        self.0[thread]
+        let Some(slot) = self.0.get_mut(thread) else {
+            crate::fail(format!("blaze-check: invalid clock lane {thread}"))
+        };
+        if *slot >= u32::MAX - 1 {
+            crate::fail(format!("blaze-check: clock exhausted for thread {thread}"));
+        }
+        *slot += 1;
+        *slot
     }
 
     #[inline]
     pub(crate) fn set(&mut self, thread: Tid, at: u32) {
-        self.0[thread] = at;
+        let Some(slot) = self.0.get_mut(thread) else {
+            crate::fail(format!("blaze-check: invalid clock lane {thread}"))
+        };
+        *slot = at;
     }
 
     #[inline]

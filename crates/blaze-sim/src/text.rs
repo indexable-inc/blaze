@@ -137,28 +137,23 @@ pub(crate) fn print_runs(values: &[u64], least_run: usize) -> String {
 }
 
 /// `write_tape`, writing a run of zeros as `0*n` from `least_run` zeros on.
-fn write_runs(out: &mut impl fmt::Write, values: &[u64], least_run: usize) -> fmt::Result {
-    let mut kept = values.len();
-    while kept > 0 && values[kept - 1] == 0 {
-        kept -= 1;
+fn write_runs(out: &mut impl fmt::Write, mut values: &[u64], least_run: usize) -> fmt::Result {
+    while let Some((&0, rest)) = values.split_last() {
+        values = rest;
     }
-    let values = &values[..kept];
-    let mut at = 0;
-    // Each turn writes one token and moves past at least one value.
-    while at < values.len() {
-        if at > 0 {
+    let mut first = true;
+    while let Some((&head, rest)) = values.split_first() {
+        if !first {
             out.write_char(' ')?;
         }
-        let mut zeros = 0;
-        while at + zeros < values.len() && values[at + zeros] == 0 {
-            zeros += 1;
-        }
-        if zeros >= least_run {
+        first = false;
+        let zeros = values.iter().take_while(|&&v| v == 0).count();
+        if zeros > 0 && zeros >= least_run {
             write!(out, "{RUN_OF}*{zeros}")?;
-            at += zeros;
+            values = values.get(zeros..).ok_or(fmt::Error)?;
         } else {
-            write!(out, "{}", values[at])?;
-            at += 1;
+            write!(out, "{head}")?;
+            values = rest;
         }
     }
     Ok(())
@@ -181,14 +176,8 @@ pub fn parse_in<A: Allocator>(text: &str, alloc: A) -> Result<blaze_own::Vec<u64
     if text.is_empty() {
         return Ok(values);
     }
-    let bytes = text.as_bytes();
     let mut at = 0;
-    loop {
-        let mut end = at;
-        while end < bytes.len() && bytes[end] != b' ' {
-            end += 1;
-        }
-        let token = &text[at..end];
+    for token in text.split(' ') {
         if token.is_empty() {
             // The space that should not be there: the one at `at`, or for a trailing space, the
             // last byte.
@@ -196,10 +185,7 @@ pub fn parse_in<A: Allocator>(text: &str, alloc: A) -> Result<blaze_own::Vec<u64
             return Err(TextError { at: space, problem: Problem::ExtraSpace });
         }
         take_token(token, &mut values).map_err(|problem| TextError { at, problem })?;
-        if end == bytes.len() {
-            break;
-        }
-        at = end + 1;
+        at += token.len() + 1;
     }
     Ok(values)
 }
@@ -232,16 +218,8 @@ fn parse_usize_digits(text: &str) -> Option<usize> {
 /// Appends what one token (not empty) stands for to `values`: a run's zeros or one value; or
 /// why the token is refused.
 fn take_token<A: Allocator>(token: &str, values: &mut blaze_own::Vec<u64, A>) -> Result<(), Problem> {
-    let bytes = token.as_bytes();
-    let mut star = None;
-    for i in 0..bytes.len() {
-        if bytes[i] == b'*' {
-            star = Some(i);
-            break;
-        }
-    }
-    match star {
-        Some(i) => take_run(&token[..i], &token[i + 1..], values),
+    match token.split_once('*') {
+        Some((zero, count)) => take_run(zero, count, values),
         None => take_value(token, values),
     }
 }

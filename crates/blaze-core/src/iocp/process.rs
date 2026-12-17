@@ -72,7 +72,7 @@ const PIPE: u32 = 64 << 10;
 pub(super) const KILLED: u32 = 1;
 /// The exit code of a process killed for going past its memory: the status Windows refuses
 /// the commit with.
-pub(super) const OUT_OF_MEMORY: u32 = STATUS_COMMITMENT_LIMIT as u32;
+pub(super) const OUT_OF_MEMORY: u32 = u32::from_ne_bytes(STATUS_COMMITMENT_LIMIT.to_ne_bytes());
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
@@ -221,7 +221,10 @@ pub(super) fn standard(command: &Command, n: u64) -> io::Result<Standard> {
 fn run(launch: &Launch<'_>, command: &Command, n: u64) -> io::Result<Handles> {
     let job = job(command.memory)?;
     let Standard { stdin, stdout, stderr, theirs } = standard(command, n)?;
-    let inherited = theirs.each_ref().map(handle_of);
+    let inherited = {
+        let [input, output, error] = &theirs;
+        [handle_of(input), handle_of(output), handle_of(error)]
+    };
     let flags = CREATE_UNICODE_ENVIRONMENT
         | EXTENDED_STARTUPINFO_PRESENT
         | CREATE_SUSPENDED
@@ -258,11 +261,12 @@ pub(super) fn create(
     let mut attributes = Attributes::new(inherited)?;
     // SAFETY: all zeros is a valid `STARTUPINFOEXW` before its fields are set.
     let mut startup: STARTUPINFOEXW = unsafe { core::mem::zeroed() };
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).map_err(io::Error::other)?;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = standard[0];
-    startup.StartupInfo.hStdOutput = standard[1];
-    startup.StartupInfo.hStdError = standard[2];
+    let [input, output, error] = standard;
+    startup.StartupInfo.hStdInput = input;
+    startup.StartupInfo.hStdOutput = output;
+    startup.StartupInfo.hStdError = error;
     startup.lpAttributeList = attributes.list();
     // SAFETY: all zeros is a valid `PROCESS_INFORMATION` for the call to fill.
     let mut info: PROCESS_INFORMATION = unsafe { core::mem::zeroed() };
@@ -314,7 +318,7 @@ pub(super) fn follow(job: &OwnedHandle, port: &Port, key: usize) -> io::Result<(
             handle_of(job),
             JobObjectAssociateCompletionPortInformation,
             (&raw const associate).cast(),
-            size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+            u32::try_from(size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>()).map_err(io::Error::other)?,
         )
     })
 }
@@ -338,7 +342,7 @@ pub(super) fn job(memory: Option<u64>) -> io::Result<OwnedHandle> {
             handle_of(&job),
             JobObjectExtendedLimitInformation,
             (&raw const limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(io::Error::other)?,
         )
     })?;
     Ok(job)
@@ -363,7 +367,7 @@ pub(super) fn seal(job: &OwnedHandle) -> io::Result<()> {
             handle_of(job),
             JobObjectExtendedLimitInformation,
             (&raw const limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(io::Error::other)?,
         )
     })
 }
@@ -373,7 +377,7 @@ pub(super) fn code(process: &OwnedHandle) -> io::Result<i32> {
     let mut code = 0u32;
     // SAFETY: an open process and a code to write.
     sys::check(unsafe { GetExitCodeProcess(handle_of(process), &mut code) })?;
-    Ok(code as i32)
+    Ok(i32::from_ne_bytes(code.to_ne_bytes()))
 }
 
 static PIPES: AtomicU64 = AtomicU64::new(0);
@@ -390,6 +394,7 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
         .text(which)
         .text("-")
         .number(PIPES.fetch_add(1, Ordering::Relaxed));
+    wide.validate()?;
     let access = match inbound {
         true => PIPE_ACCESS_INBOUND,
         false => PIPE_ACCESS_OUTBOUND,
@@ -409,7 +414,7 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
     };
     let ours = sys::owned(ours)?;
     let inherit = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
         lpSecurityDescriptor: core::ptr::null_mut(),
         bInheritHandle: Bool::TRUE,
     };
@@ -429,7 +434,7 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
 fn nothing() -> io::Result<OwnedHandle> {
     const NUL: [u16; 4] = [b'N' as u16, b'U' as u16, b'L' as u16, 0];
     let inherit = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
         lpSecurityDescriptor: core::ptr::null_mut(),
         bInheritHandle: Bool::TRUE,
     };
@@ -503,7 +508,7 @@ struct Posted {
     process: OwnedHandle,
     port: Arc<Port>,
     key: usize,
-    id: u64,
+    id: usize,
 }
 
 /// The process wait and the callback's immutable context.
@@ -517,7 +522,7 @@ pub(super) struct Waiting {
 unsafe extern "system" fn ended(context: *mut c_void, _timed_out: bool) {
     // SAFETY: Waiting keeps this Arc allocation alive and immutable through unregister.
     let posted = unsafe { &*context.cast::<Posted>() };
-    _ = posted.port.post(posted.key, 0, posted.id as usize);
+    _ = posted.port.post(posted.key, 0, posted.id);
 }
 
 impl Waiting {
@@ -532,7 +537,7 @@ impl Waiting {
             process: process.try_clone()?,
             port: Arc::clone(port),
             key,
-            id,
+            id: usize::try_from(id).map_err(io::Error::other)?,
         });
         let mut wait = Handle::NULL;
         // SAFETY: the Arc owns the open process and the callback context. On success
@@ -616,7 +621,7 @@ fn job_limits(job: &OwnedHandle) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMAT
             handle_of(job),
             JobObjectExtendedLimitInformation,
             (&raw mut limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(io::Error::other)?,
             core::ptr::null_mut(),
         )
     })?;

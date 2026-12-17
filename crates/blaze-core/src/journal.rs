@@ -42,7 +42,11 @@ pub struct Names {
 
 impl Names {
     pub fn with_capacity(names: usize, bytes: usize) -> Names {
-        Names { bytes: Vec::with_capacity(bytes), starts: Vec::with_capacity(names), wide: Vec::new() }
+        Names {
+            bytes: Vec::with_capacity(bytes.min(1 << 20)),
+            starts: Vec::with_capacity(names.min(STAMP_MOST)),
+            wide: Vec::new(),
+        }
     }
 
     pub fn push(&mut self, name: &FileName) {
@@ -95,7 +99,7 @@ impl Names {
             self.bytes.push(b'/');
         }
         self.bytes.extend_from_slice(rest.as_bytes());
-        let ok = core::str::from_utf8(&self.bytes[start..])
+        let ok = core::str::from_utf8(self.bytes.get(start..).unwrap_or_default())
             .is_ok_and(|it| FileName::is_valid(it) && !it.as_bytes().contains(&0));
         if ok {
             self.bytes.push(0);
@@ -146,18 +150,18 @@ impl Names {
         };
         let start = offset(at);
         let end = offset(at + 1);
-        &self.bytes[start..end]
+        self.bytes.get(start..end).unwrap_or(b"\0")
     }
 
     /// The name at `at`, or the empty string for an absent row.
     pub fn get(&self, at: usize) -> &str {
         let bytes = self.with_nul(at);
-        core::str::from_utf8(&bytes[..bytes.len() - 1]).expect("pushed as a str")
+        core::str::from_utf8(bytes.strip_suffix(b"\0").unwrap_or_default()).unwrap_or_default()
     }
 
     /// The name at `at` as a C string, or the empty C string for an absent row.
     pub fn c_str(&self, at: usize) -> &core::ffi::CStr {
-        core::ffi::CStr::from_bytes_with_nul(self.with_nul(at)).expect("one NUL, at the end")
+        core::ffi::CStr::from_bytes_with_nul(self.with_nul(at)).unwrap_or_default()
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
@@ -303,23 +307,30 @@ impl Cursor {
     /// journal helper's wire carries them opaque, blaze-watch helper.rs `JournalAt`).
     pub fn to_bytes(&self) -> [u8; Cursor::BYTES] {
         let mut out = [0u8; Cursor::BYTES];
+        let [kind, payload @ ..] = &mut out;
+        let mut rest = payload.iter_mut();
+        let mut put = |bytes: &[u8]| {
+            for (&src, dst) in bytes.iter().zip(rest.by_ref()) {
+                *dst = src;
+            }
+        };
         match *self {
             Cursor::None => {}
             Cursor::FsEvents { event, volume } => {
-                out[0] = 1;
-                out[1..9].copy_from_slice(&event.to_le_bytes());
-                out[9..].copy_from_slice(&volume);
+                *kind = 1;
+                put(&event.to_le_bytes());
+                put(&volume);
             }
             Cursor::Usn { volume, journal, next } => {
-                out[0] = 2;
-                out[1..9].copy_from_slice(&volume.to_le_bytes());
-                out[9..17].copy_from_slice(&journal.to_le_bytes());
-                out[17..].copy_from_slice(&next.to_le_bytes());
+                *kind = 2;
+                put(&volume.to_le_bytes());
+                put(&journal.to_le_bytes());
+                put(&next.to_le_bytes());
             }
             Cursor::Sim { journal, next } => {
-                out[0] = 3;
-                out[1..9].copy_from_slice(&journal.to_le_bytes());
-                out[9..17].copy_from_slice(&next.to_le_bytes());
+                *kind = 3;
+                put(&journal.to_le_bytes());
+                put(&next.to_le_bytes());
             }
         }
         out
@@ -330,7 +341,7 @@ impl Cursor {
         let bytes = bytes.get(..Self::BYTES)?;
         let first = u64::from_le_bytes(word(bytes, 1)?);
         let second = u64::from_le_bytes(word(bytes, 9)?);
-        Some(match bytes[0] {
+        Some(match *bytes.first()? {
             0 => Cursor::None,
             1 => Cursor::FsEvents { event: first, volume: word(bytes, 9)? },
             2 => Cursor::Usn {

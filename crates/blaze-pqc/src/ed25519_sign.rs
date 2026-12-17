@@ -14,7 +14,7 @@ use blaze_ed25519::sha512::Sha512;
 use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes, zeroize_u64};
 use crate::der::read_der_tlv;
 use crate::limb::u128_lo;
-use crate::x25519::Fe;
+use crate::x25519::{Fe, clamp_scalar};
 
 impl Fe {
     /// `d = -121665 / 121666 mod (2^255 - 19)` (RFC 8032 §5.1).
@@ -137,7 +137,9 @@ impl ExtPoint {
         let mut x_bytes = self.x.mul(z_inv).to_bytes();
         let mut y_bytes = self.y.mul(z_inv).to_bytes();
         z_inv.wipe();
-        y_bytes[31] |= (x_bytes[0] & 1) << 7;
+        let [lo, ..] = &x_bytes;
+        let [.., hi] = &mut y_bytes;
+        *hi |= (*lo & 1) << 7;
         zeroize_bytes(&mut x_bytes);
         y_bytes
     }
@@ -161,29 +163,33 @@ fn scalar_reduce_512(wide: &[u8; 64]) -> [u64; 4] {
         let in_bit = u64::from((byte >> (bit & 7)) & 1);
 
         // rem = (rem << 1) | in_bit, capturing overflow bit `top`.
-        let top = rem[3] >> 63;
-        rem[3] = (rem[3] << 1) | (rem[2] >> 63);
-        rem[2] = (rem[2] << 1) | (rem[1] >> 63);
-        rem[1] = (rem[1] << 1) | (rem[0] >> 63);
-        rem[0] = (rem[0] << 1) | in_bit;
+        let [r0, r1, r2, r3] = rem;
+        let top = r3 >> 63;
+        let r3 = (r3 << 1) | (r2 >> 63);
+        let r2 = (r2 << 1) | (r1 >> 63);
+        let r1 = (r1 << 1) | (r0 >> 63);
+        let r0 = (r0 << 1) | in_bit;
 
         // Constant-time conditional subtract L if (top != 0) || (rem >= L).
-        let (d0, b0) = rem[0].overflowing_sub(L[0]);
-        let (d1_a, b1a) = rem[1].overflowing_sub(L[1]);
+        let [l0, l1, l2, l3] = L;
+        let (d0, b0) = r0.overflowing_sub(l0);
+        let (d1_a, b1a) = r1.overflowing_sub(l1);
         let (d1, b1b) = d1_a.overflowing_sub(u64::from(b0));
         let b1 = b1a | b1b;
-        let (d2_a, b2a) = rem[2].overflowing_sub(L[2]);
+        let (d2_a, b2a) = r2.overflowing_sub(l2);
         let (d2, b2b) = d2_a.overflowing_sub(u64::from(b1));
         let b2 = b2a | b2b;
-        let (d3_a, b3a) = rem[3].overflowing_sub(L[3]);
+        let (d3_a, b3a) = r3.overflowing_sub(l3);
         let (d3, b3b) = d3_a.overflowing_sub(u64::from(b2));
         let borrow = u64::from(b3a | b3b);
 
         let ge = Choice::from_u64_nz(top | (borrow ^ 1));
-        rem[0] = ge.select_u64(d0, rem[0]);
-        rem[1] = ge.select_u64(d1, rem[1]);
-        rem[2] = ge.select_u64(d2, rem[2]);
-        rem[3] = ge.select_u64(d3, rem[3]);
+        rem = [
+            ge.select_u64(d0, r0),
+            ge.select_u64(d1, r1),
+            ge.select_u64(d2, r2),
+            ge.select_u64(d3, r3),
+        ];
     }
     rem
 }
@@ -277,13 +283,12 @@ impl Ed25519SigningKey {
         hash.update(seed);
         let mut h = hash.finalize_and_clear();
         let mut key = Self { scalar: [0; 32], prefix: [0; 32], public: [0; 32] };
-        key.scalar.copy_from_slice(&h[..32]);
-        key.prefix.copy_from_slice(&h[32..]);
+        let (scalar, prefix) = h.split_at(32);
+        key.scalar.copy_from_slice(scalar);
+        key.prefix.copy_from_slice(prefix);
         zeroize_bytes(&mut h);
 
-        key.scalar[0] &= 248;
-        key.scalar[31] &= 127;
-        key.scalar[31] |= 64;
+        clamp_scalar(&mut key.scalar);
 
         key.public = ExtPoint::mul_basepoint_ct(&key.scalar).encode();
         key
@@ -317,10 +322,8 @@ impl Ed25519SigningKey {
             if !after.is_empty() {
                 return Err(InvalidEd25519Key);
             }
-            if pub_bits.len() != 33 || pub_bits[0] != 0x00 {
-                return Err(InvalidEd25519Key);
-            }
-            if !ct_eq_bytes(&pub_bits[1..], &key.public).declassify_bool() {
+            let public = pub_bits.strip_prefix(&[0]).ok_or(InvalidEd25519Key)?;
+            if public.len() != 32 || !ct_eq_bytes(public, &key.public).declassify_bool() {
                 return Err(InvalidEd25519Key);
             }
         }
@@ -378,8 +381,9 @@ impl Ed25519SigningKey {
         zeroize_u64(&mut s_limbs);
 
         let mut sig = [0u8; 64];
-        sig[..32].copy_from_slice(&big_r);
-        sig[32..].copy_from_slice(&s_bytes);
+        let (encoded_r, encoded_s) = sig.split_at_mut(32);
+        encoded_r.copy_from_slice(&big_r);
+        encoded_s.copy_from_slice(&s_bytes);
         zeroize_bytes(&mut s_bytes);
         sig
     }

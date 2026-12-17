@@ -69,12 +69,14 @@ impl Fe {
     }
 
     pub(crate) fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        let [a0, a1, a2, a3, a4] = if_true.0;
+        let [b0, b1, b2, b3, b4] = if_false.0;
         Self([
-            cond.select_u64(if_true.0[0], if_false.0[0]),
-            cond.select_u64(if_true.0[1], if_false.0[1]),
-            cond.select_u64(if_true.0[2], if_false.0[2]),
-            cond.select_u64(if_true.0[3], if_false.0[3]),
-            cond.select_u64(if_true.0[4], if_false.0[4]),
+            cond.select_u64(a0, b0),
+            cond.select_u64(a1, b1),
+            cond.select_u64(a2, b2),
+            cond.select_u64(a3, b3),
+            cond.select_u64(a4, b4),
         ])
     }
 
@@ -82,23 +84,19 @@ impl Fe {
     // both passes' unmasked sums below 2^64. Each carry is at most
     // 4096, so even the folded limb is < RADIX + 4096 * 19 (Weak).
     #[inline]
-    const fn reduce_weak(mut self) -> Self {
-        let c0 = self.0[0] >> 51;
-        self.0[0] &= MASK51;
-        self.0[1] += c0;
-        let c1 = self.0[1] >> 51;
-        self.0[1] &= MASK51;
-        self.0[2] += c1;
-        let c2 = self.0[2] >> 51;
-        self.0[2] &= MASK51;
-        self.0[3] += c2;
-        let c3 = self.0[3] >> 51;
-        self.0[3] &= MASK51;
-        self.0[4] += c3;
-        let c4 = self.0[4] >> 51;
-        self.0[4] &= MASK51;
-        self.0[0] += c4 * 19;
-        self
+    const fn reduce_weak(self) -> Self {
+        let [a0, a1, a2, a3, a4] = self.0;
+        let a1 = a1 + (a0 >> 51);
+        let a2 = a2 + (a1 >> 51);
+        let a3 = a3 + (a2 >> 51);
+        let a4 = a4 + (a3 >> 51);
+        Self([
+            (a0 & MASK51) + (a4 >> 51) * 19,
+            a1 & MASK51,
+            a2 & MASK51,
+            a3 & MASK51,
+            a4 & MASK51,
+        ])
     }
 
     // Edwards formulas chain additions and need weak reduction between them.
@@ -313,11 +311,16 @@ pub fn x25519(mut scalar: [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
     ladder(&mut scalar, u_coord)
 }
 
+// RFC 7748 §5 and RFC 8032 §5.1.5 clear and set the same scalar bits.
+pub(crate) fn clamp_scalar(scalar: &mut [u8; 32]) {
+    let [lo, .., hi] = scalar;
+    *lo &= 248;
+    *hi = (*hi & 127) | 64;
+}
+
 // Borrow each entry point's scalar so the final wipe covers the original argument.
 fn ladder(scalar: &mut [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
-    scalar[0] &= 248;
-    scalar[31] &= 127;
-    scalar[31] |= 64;
+    clamp_scalar(scalar);
 
     let x_1 = Fe::from_bytes(&u_coord);
     let mut x_2 = Fe::ONE;

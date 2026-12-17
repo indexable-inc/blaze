@@ -104,17 +104,19 @@ impl Waiters {
         self.seq.wake(true);
     }
 
-    /// Waits until `ready` gives a value, or `deadline` passes (`None` then). `ready` is
-    /// asked first, again after this thread is counted, and after each wake.
-    fn wait<R>(
+    /// Each unsuccessful attempt returns its state for the next try. On timeout the
+    /// caller gets that state back, including any value still waiting for a slot.
+    fn wait<S, R>(
         &self,
         name: &'static str,
         deadline: Option<Instant>,
-        mut ready: impl FnMut() -> Option<R>,
-    ) -> Option<R> {
-        if let Some(it) = ready() {
-            return Some(it);
-        }
+        state: S,
+        mut ready: impl FnMut(S) -> Result<R, S>,
+    ) -> Result<R, S> {
+        let state = match ready(state) {
+            Ok(it) => return Ok(it),
+            Err(state) => state,
+        };
         // Word::wait can unwind on a kernel error. Always retire the count
         // before leaving this attempt, including on a successful second look.
         struct Waiting<'a>(&'a AtomicU32);
@@ -124,24 +126,27 @@ impl Waiters {
             }
         }
         signal_span(name, deadline.map(|at| at.saturating_duration_since(Instant::now())), || {
+            let mut state = state;
             loop {
                 let seq = self.seq.value.load(Ordering::SeqCst);
                 self.waiting.fetch_add(1, Ordering::SeqCst);
                 let waiting = Waiting(&self.waiting);
-                if let Some(it) = ready() {
-                    return Some(it);
-                }
+                state = match ready(state) {
+                    Ok(it) => return Ok(it),
+                    Err(state) => state,
+                };
                 let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
                 if left == Some(Duration::ZERO) {
-                    return None;
+                    return Err(state);
                 }
                 // wakes: `Waiters::notify` after the other side's change, `notify_all` at a
                 // disconnect
                 self.seq.wait(seq, left);
                 drop(waiting);
-                if let Some(it) = ready() {
-                    return Some(it);
-                }
+                state = match ready(state) {
+                    Ok(it) => return Ok(it),
+                    Err(state) => state,
+                };
             }
         })
     }
@@ -215,7 +220,13 @@ impl<T> Shared<T> {
                 Some(value)
             }
             Flavor::List(queue) => queue.pop(),
-            Flavor::Zero(_) => unreachable!("a rendezvous is taken under its lock"),
+            Flavor::Zero(zero) => {
+                let mut hand = zero.hand.lock();
+                let (_, value) = hand.slot.take()?;
+                drop(hand);
+                zero.cond.notify(true);
+                Some(value)
+            }
         }
     }
 
@@ -230,27 +241,19 @@ impl<T> Shared<T> {
                 Ok(())
             }
             Flavor::Array(queue) => {
-                let mut held = Some(value);
-                let done = self.received.wait(Self::name(), deadline, || {
-                    let value = held.take().expect("a value until it is sent or refused");
+                let done = self.received.wait(Self::name(), deadline, value, |value| {
                     if self.disconnected_from_receivers() {
-                        return Some(Err(value));
+                        return Ok(Err(value));
                     }
-                    match queue.push(value) {
-                        Ok(()) => Some(Ok(())),
-                        Err(back) => {
-                            held = Some(back);
-                            None
-                        }
-                    }
+                    queue.push(value).map(Ok)
                 });
                 match done {
-                    Some(Ok(())) => {
+                    Ok(Ok(())) => {
                         self.sent.notify(plant);
                         Ok(())
                     }
-                    Some(Err(value)) => Err(SendTimeoutError::Disconnected(value)),
-                    None => Err(SendTimeoutError::Timeout(held.take().expect("not sent"))),
+                    Ok(Err(value)) => Err(SendTimeoutError::Disconnected(value)),
+                    Err(value) => Err(SendTimeoutError::Timeout(value)),
                 }
             }
             Flavor::Zero(zero) => self.hand_over(zero, value, deadline),
@@ -263,12 +266,16 @@ impl<T> Shared<T> {
         if let Flavor::Zero(zero) = &self.flavor {
             return self.take_over(zero, name, deadline);
         }
-        let got = self.sent.wait(name, deadline, || {
+        let got = self.sent.wait(name, deadline, (), |()| {
             if let Some(value) = self.pop() {
-                return Some(Ok(value));
+                return Ok(Ok(value));
             }
             // Gone: a value sent before the last sender's drop is still taken.
-            self.disconnected_from_senders().then(|| self.pop().ok_or(RecvTimeoutError::Disconnected))
+            if self.disconnected_from_senders() {
+                Ok(self.pop().ok_or(RecvTimeoutError::Disconnected))
+            } else {
+                Err(())
+            }
         });
         got.unwrap_or(Err(RecvTimeoutError::Timeout))
     }
@@ -326,7 +333,7 @@ impl<T> Shared<T> {
                 }
                 // Not taken: the slot still holds this send's `(ticket, value)`.
                 if self.disconnected_from_receivers() {
-                    let (_, back) = hand.slot.take().expect("the value not taken");
+                    let Some((_, back)) = hand.slot.take() else { return Ok(()) };
                     // A failed wake can unwind into a reentrant T::drop.
                     drop(offer);
                     zero.cond.notify(true);
@@ -336,7 +343,7 @@ impl<T> Shared<T> {
                     if !matches!(hand.slot, Some((id, _)) if id == ticket) {
                         return Ok(());
                     }
-                    let (_, back) = hand.slot.take().expect("the value not taken");
+                    let Some((_, back)) = hand.slot.take() else { return Ok(()) };
                     drop(offer);
                     zero.cond.notify(true);
                     return Err(SendTimeoutError::Timeout(back));
@@ -616,26 +623,10 @@ impl<T> Receiver<T> {
     /// The next value, if one is there now.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         let shared = &*self.shared;
-        match &shared.flavor {
-            Flavor::Zero(zero) => {
-                let mut hand = zero.hand.lock();
-                match hand.slot.take() {
-                    Some((_, value)) => {
-                        drop(hand);
-                        zero.cond.notify(true);
-                        Ok(value)
-                    }
-                    None if shared.disconnected_from_senders() => Err(TryRecvError::Disconnected),
-                    None => Err(TryRecvError::Empty),
-                }
-            }
-            Flavor::Array(_) | Flavor::List(_) => match shared.pop() {
-                Some(value) => Ok(value),
-                None if shared.disconnected_from_senders() => {
-                    shared.pop().ok_or(TryRecvError::Disconnected)
-                }
-                None => Err(TryRecvError::Empty),
-            },
+        match shared.pop() {
+            Some(value) => Ok(value),
+            None if shared.disconnected_from_senders() => shared.pop().ok_or(TryRecvError::Disconnected),
+            None => Err(TryRecvError::Empty),
         }
     }
 

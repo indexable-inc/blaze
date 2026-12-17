@@ -574,9 +574,7 @@ impl QuorumSystem {
             return Err(QuorumViolation::EmptyQuorumSet { is_write: false });
         }
 
-        let mut i = 0usize;
-        while i < writes.len() {
-            let w = writes[i];
+        for (i, &w) in writes.iter().enumerate() {
             if w.is_empty() {
                 return Err(QuorumViolation::EmptyQuorum { is_write: true, index: i });
             }
@@ -584,12 +582,9 @@ impl QuorumSystem {
             if !unknown.is_empty() {
                 return Err(QuorumViolation::UnknownNodes { is_write: true, index: i, unknown });
             }
-            i += 1;
         }
 
-        let mut j = 0usize;
-        while j < reads.len() {
-            let r = reads[j];
+        for (j, &r) in reads.iter().enumerate() {
             if r.is_empty() {
                 return Err(QuorumViolation::EmptyQuorum { is_write: false, index: j });
             }
@@ -597,16 +592,11 @@ impl QuorumSystem {
             if !unknown.is_empty() {
                 return Err(QuorumViolation::UnknownNodes { is_write: false, index: j, unknown });
             }
-            j += 1;
         }
 
         let mut min_ww = u32::MAX;
-        let mut wi = 0usize;
-        while wi < writes.len() {
-            let w1 = writes[wi];
-            let mut wj = wi;
-            while wj < writes.len() {
-                let w2 = writes[wj];
+        for (wi, &w1) in writes.iter().enumerate() {
+            for (wj, &w2) in writes.iter().enumerate().skip(wi) {
                 let overlap = w1.intersect(w2).len();
                 if overlap == 0 {
                     return Err(QuorumViolation::DisjointWriteWrite {
@@ -619,18 +609,12 @@ impl QuorumSystem {
                 if overlap < min_ww {
                     min_ww = overlap;
                 }
-                wj += 1;
             }
-            wi += 1;
         }
 
         let mut min_wr = u32::MAX;
-        let mut wi2 = 0usize;
-        while wi2 < writes.len() {
-            let w = writes[wi2];
-            let mut ri = 0usize;
-            while ri < reads.len() {
-                let r = reads[ri];
+        for (wi2, &w) in writes.iter().enumerate() {
+            for (ri, &r) in reads.iter().enumerate() {
                 let overlap = w.intersect(r).len();
                 if overlap == 0 {
                     return Err(QuorumViolation::DisjointWriteRead {
@@ -643,9 +627,7 @@ impl QuorumSystem {
                 if overlap < min_wr {
                     min_wr = overlap;
                 }
-                ri += 1;
             }
-            wi2 += 1;
         }
 
         Ok(QuorumProof {
@@ -671,12 +653,8 @@ impl QuorumSystem {
         let writes = self.write_quorums.as_slice();
         let reads = self.read_quorums.as_slice();
 
-        let mut wi = 0usize;
-        while wi < writes.len() {
-            let w1 = writes[wi];
-            let mut wj = wi;
-            while wj < writes.len() {
-                let w2 = writes[wj];
+        for (wi, &w1) in writes.iter().enumerate() {
+            for (wj, &w2) in writes.iter().enumerate().skip(wi) {
                 let overlap = w1.intersect(w2).len();
                 if overlap <= max_byzantine {
                     return Err(ByzantineQuorumViolation::InsufficientWriteWriteOverlap {
@@ -688,17 +666,11 @@ impl QuorumSystem {
                         required,
                     });
                 }
-                wj += 1;
             }
-            wi += 1;
         }
 
-        let mut wi2 = 0usize;
-        while wi2 < writes.len() {
-            let w = writes[wi2];
-            let mut ri = 0usize;
-            while ri < reads.len() {
-                let r = reads[ri];
+        for (wi2, &w) in writes.iter().enumerate() {
+            for (ri, &r) in reads.iter().enumerate() {
                 let overlap = w.intersect(r).len();
                 if overlap <= max_byzantine {
                     return Err(ByzantineQuorumViolation::InsufficientWriteReadOverlap {
@@ -710,9 +682,7 @@ impl QuorumSystem {
                         required,
                     });
                 }
-                ri += 1;
             }
-            wi2 += 1;
         }
 
         Ok(ByzantineQuorumProof {
@@ -767,43 +737,32 @@ fn generate_k_subsets(
     k: u8,
     out: &mut CompactVec<NodeSet>,
 ) -> Result<(), QuorumError> using alloc: Alloc<'_> {
-    let k_usize = usize::from(k);
-    let mut combo = [0u8; 128];
-    let mut i = 0u8;
-    while i < k {
-        combo[usize::from(i)] = i;
-        i += 1;
+    let mut storage = [0u8; 128];
+    let combo = storage.get_mut(..usize::from(k))
+        .ok_or(QuorumError::InvalidThreshold { n, threshold: k })?;
+    for (slot, node) in combo.iter_mut().zip(0..k) {
+        *slot = node;
     }
 
     loop {
         let mut bits = 0u128;
-        let mut j = 0usize;
-        while j < k_usize {
-            bits |= 1u128 << combo[j];
-            j += 1;
+        for &node in combo.iter() {
+            bits |= 1u128 << node;
         }
         out.try_push(NodeSet(bits))
             .map_err(|_| QuorumError::AllocFailure)?;
 
-        // Advance lexicographically to the next `k`-combination of `0..n`.
-        let mut pos = k_usize;
-        let mut found = false;
-        while pos > 0 {
-            pos -= 1;
-            let limit = usize::from(n - k) + pos;
-            if usize::from(combo[pos]) < limit {
-                combo[pos] += 1;
-                let mut fill = pos + 1;
-                while fill < k_usize {
-                    combo[fill] = combo[fill - 1] + 1;
-                    fill += 1;
-                }
-                found = true;
-                break;
-            }
-        }
-        if !found {
+        // Advance the rightmost movable node, then pack its suffix consecutively.
+        let Some((pos, (node, _))) = combo.iter().copied()
+            .zip(n - k..n)
+            .enumerate()
+            .rev()
+            .find(|(_, (node, limit))| node < limit)
+        else {
             break;
+        };
+        for (slot, next) in combo.iter_mut().skip(pos).zip(node + 1..n) {
+            *slot = next;
         }
     }
     Ok(())

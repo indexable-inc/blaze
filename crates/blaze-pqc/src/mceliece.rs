@@ -430,7 +430,8 @@ fn gen_irreducible_goppa(
 ) -> bool {
     // Column `col` holds `beta^col` for `col in 0..=64`.
     let mut cur = [0u16; MCELIECE_348864_T];
-    cur[0] = 1;
+    let [constant, ..] = &mut cur;
+    *constant = 1;
     for col in 0..=MCELIECE_348864_T {
         for (row, &val) in mat.iter_mut().zip(cur.iter()) {
             if let Some(slot) = row.get_mut(col) {
@@ -512,7 +513,11 @@ fn eval_poly(coeffs: &[u16], x: u16, mut acc: u16) -> u16 {
 }
 
 fn gf_elements(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
-    bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]) & GF_MASK)
+    bytes
+        .iter()
+        .step_by(2)
+        .zip(bytes.iter().skip(1).step_by(2))
+        .map(|(&lo, &hi)| u16::from_le_bytes([lo, hi]) & GF_MASK)
 }
 
 // ---------------------------------------------------------------------------
@@ -617,8 +622,10 @@ fn berlekamp_massey(s: &[u16; 2 * MCELIECE_348864_T]) -> [u16; MCELIECE_348864_T
     let mut b_poly = [0u16; MCELIECE_348864_T + 1];
     let mut t_poly = [0u16; MCELIECE_348864_T + 1];
 
-    c[0] = 1;
-    b_poly[1] = 1;
+    let [constant, ..] = &mut c;
+    *constant = 1;
+    let [_, linear, ..] = &mut b_poly;
+    *linear = 1;
 
     let mut l = 0u16;
     let mut b = 1u16;
@@ -661,7 +668,8 @@ fn berlekamp_massey(s: &[u16; 2 * MCELIECE_348864_T]) -> [u16; MCELIECE_348864_T
             }
             i -= 1;
         }
-        b_poly[0] = 0;
+        let [constant, ..] = &mut b_poly;
+        *constant = 0;
     }
 
     // Reverse C(x) to sigma(x) = x^t * C(x^-1) so roots are alpha_j directly (handles alpha_j = 0).
@@ -884,7 +892,9 @@ pub fn encapsulate(
     let mut e_bytes = [0u8; E_BYTES];
     for (dst, &word) in e_bytes.chunks_mut(8).zip(e_words.iter()) {
         let mut bytes = word.to_le_bytes();
-        dst.copy_from_slice(&bytes[..dst.len()]);
+        for (slot, &byte) in dst.iter_mut().zip(bytes.iter()) {
+            *slot = byte;
+        }
         zeroize_bytes(&mut bytes);
     }
 
@@ -908,9 +918,9 @@ pub fn encapsulate(
         }
         let tail_arr: [u8; 4] = tail.try_into().unwrap_or([0u8; 4]);
         acc ^= u64::from(u32::from_le_bytes(tail_arr)) & e_tail_last;
-        let t_bit = (acc.count_ones() & 1).to_le_bytes()[0];
+        let [t_bit, ..] = (acc.count_ones() & 1).to_le_bytes();
         let e0_word = e_words.get(r >> 6).copied().unwrap_or(0);
-        let e0_bit = ((e0_word >> (r & 63)) & 1).to_le_bytes()[0];
+        let [e0_bit, ..] = ((e0_word >> (r & 63)) & 1).to_le_bytes();
         let c_bit = e0_bit ^ t_bit;
         if let Some(slot) = ct.get_mut(r >> 3) {
             *slot |= c_bit << (r & 7);
@@ -971,7 +981,7 @@ fn decapsulate_inner(
 
         let sigma_val = eval_poly(&sigma, alpha_j, 0);
         let is_root_u16 = ct_zero_mask_u16(sigma_val) & 1;
-        let is_root_u8 = is_root_u16.to_le_bytes()[0];
+        let [is_root_u8, ..] = is_root_u16.to_le_bytes();
         if let Some(dst) = e_bytes.get_mut(j >> 3) {
             *dst |= is_root_u8 << (j & 7);
         }

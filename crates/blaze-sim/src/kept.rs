@@ -142,9 +142,8 @@ impl Iterator for Lines {
 /// Splits one line that is not blank nor a comment, trailing white space cut, into its test
 /// path, version and tape text, the tape checked to parse.
 fn parse(content: &'static str) -> Result<(&'static str, u32, &'static str), LineProblem> {
-    let content = match content.find('#') {
-        Some(hash) => {
-            let before = &content[..hash];
+    let content = match content.split_once('#') {
+        Some((before, _)) => {
             if !before.ends_with(' ') {
                 return Err(LineProblem::NoSpaceBeforeComment);
             }

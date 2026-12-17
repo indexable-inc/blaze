@@ -64,7 +64,8 @@ pub fn certificates<A: Allocator, S: Allocator>(text: &[u8], out: &mut Roots<A>,
             return Err(PemError { at: begin, why: PemWhy::Unterminated });
         };
         symbols.clear();
-        for &byte in &text[body..end] {
+        let block = text.get(body..end).ok_or(PemError { at: begin, why: PemWhy::Unterminated })?;
+        for &byte in block {
             if byte.is_ascii_whitespace() {
                 continue;
             }
@@ -76,8 +77,9 @@ pub fn certificates<A: Allocator, S: Allocator>(text: &[u8], out: &mut Roots<A>,
         let len = blaze_base64::STANDARD
             .decode_into(&symbols, &mut der)
             .map_err(|e| PemError { at: begin, why: PemWhy::Base64(e) })?;
-        out.add(&der[..len]).map_err(|over| PemError { at: begin, why: PemWhy::Over(over) })?;
-        found += 1;
+        let bytes = der.get(..len).ok_or(PemError { at: begin, why: PemWhy::TooLong })?;
+        out.add(bytes).map_err(|over| PemError { at: begin, why: PemWhy::Over(over) })?;
+        found = found.checked_add(1).ok_or(PemError { at: begin, why: PemWhy::Over(Over::Roots) })?;
         at = end + END.len();
     }
     Ok(found)

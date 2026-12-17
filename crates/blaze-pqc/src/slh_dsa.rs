@@ -32,8 +32,7 @@ const D: usize = 7;
 const HP: usize = 9;
 const A: usize = 12;
 const K_FORS: usize = 14;
-const WOTS_LEN1: usize = 32;
-const WOTS_LEN: usize = 35;
+const WOTS_LEN: usize = 2 * N + 3;
 const M_BYTES: usize = 30;
 
 const XMSS_LEAVES: u32 = 1 << HP; // 512
@@ -231,9 +230,10 @@ fn wots_digits(msg: &[u8; N]) -> [u32; WOTS_LEN] {
         csum += (15 - hi) + (15 - lo);
     }
     // Checksum <= 32 * 15 = 480 < 2^12; FIPS 205 shifts left by 4 and takes 3 MSB nibbles.
-    digits[WOTS_LEN1] = (csum >> 8) & 0x0f;
-    digits[WOTS_LEN1 + 1] = (csum >> 4) & 0x0f;
-    digits[WOTS_LEN1 + 2] = csum & 0x0f;
+    let [.., high, middle, low] = &mut digits;
+    *high = (csum >> 8) & 0x0f;
+    *middle = (csum >> 4) & 0x0f;
+    *low = csum & 0x0f;
     digits
 }
 
@@ -331,7 +331,8 @@ fn xmss_treehash(
 
         if let Some(target) = target_leaf {
             if node_idx == (target ^ 1) {
-                auth_buf[0] = node;
+                let [first, ..] = &mut auth_buf;
+                *first = node;
             }
         }
 
@@ -374,7 +375,8 @@ fn xmss_treehash(
         }
     }
 
-    stack_nodes[0]
+    let [root, ..] = stack_nodes;
+    root
 }
 
 /// FIPS 205 Algorithm 10 (`xmss_sign`) + returns the XMSS tree root for the next hypertree layer.
@@ -514,7 +516,8 @@ fn fors_sign_and_pk(
             let mut node_idx = global_leaf;
 
             if local_leaf == (target_local ^ 1) {
-                auth_buf[0] = node;
+                let [first, ..] = &mut auth_buf;
+                *first = node;
             }
 
             while sp > 0 && stack_heights.get(sp - 1).copied() == Some(height) {
@@ -558,7 +561,8 @@ fn fors_sign_and_pk(
                 dst.copy_from_slice(auth_node);
             }
         }
-        *root_slot = stack_nodes[0];
+        let [root, ..] = stack_nodes;
+        *root_slot = root;
     }
 
     let mut pk_adrs = fors_adrs;

@@ -151,7 +151,7 @@ impl core::error::Error for HqcError {}
 #[inline]
 fn ct_nonzero_u8(x: u8) -> u8 {
     let x = black_box(x);
-    let is_zero = (u16::from(x).wrapping_sub(1) >> 8).to_le_bytes()[0];
+    let [_, is_zero] = u16::from(x).wrapping_sub(1).to_le_bytes();
     black_box(!is_zero)
 }
 
@@ -165,7 +165,7 @@ fn ct_zero_u8(x: u8) -> u8 {
 #[inline]
 fn ct_le_u8(a: u8, b: u8) -> u8 {
     let diff = black_box(u16::from(b).wrapping_sub(u16::from(a)));
-    let borrow = (diff >> 15).to_le_bytes()[0];
+    let [borrow, _] = (diff >> 15).to_le_bytes();
     black_box(borrow.wrapping_sub(1))
 }
 
@@ -311,17 +311,21 @@ const RS_GEN: [u8; 2 * PARAM_DELTA + 1] = compute_rs_generator();
 
 const fn compute_rs_generator() -> [u8; 2 * PARAM_DELTA + 1] {
     let mut g = [0u8; 2 * PARAM_DELTA + 1];
-    g[0] = 1;
+    let [constant, ..] = &mut g;
+    *constant = 1;
     let mut root = 1u8;
     let mut deg = 0usize;
     while deg < 2 * PARAM_DELTA {
         root = gf_mul_const(root, GF_ALPHA);
-        let mut j = deg + 1;
-        while j > 0 {
-            g[j] = g[j - 1] ^ gf_mul_const(g[j], root);
-            j -= 1;
+        // Multiply by X + root, carrying the previous coefficient before overwriting it.
+        let mut prev = 0;
+        let mut rest: &mut [u8] = &mut g;
+        while let Some((coeff, tail)) = rest.split_first_mut() {
+            let old = *coeff;
+            *coeff = prev ^ gf_mul_const(old, root);
+            prev = old;
+            rest = tail;
         }
-        g[0] = gf_mul_const(g[0], root);
         deg += 1;
     }
     g
@@ -539,9 +543,9 @@ fn rm_decode_384(c0: &[u64], c1: &[u64], c2: &[u64]) -> u8 {
         let w2 = c2.get(half).copied().unwrap_or(0);
         let base = half * 64;
         for bit in 0..64u32 {
-            let b0 = ((w0 >> bit) & 1).to_le_bytes()[0];
-            let b1 = ((w1 >> bit) & 1).to_le_bytes()[0];
-            let b2 = ((w2 >> bit) & 1).to_le_bytes()[0];
+            let [b0, ..] = ((w0 >> bit) & 1).to_le_bytes();
+            let [b1, ..] = ((w1 >> bit) & 1).to_le_bytes();
+            let [b2, ..] = ((w2 >> bit) & 1).to_le_bytes();
             let count = i16::from(b0 + b1 + b2);
             // Exact soft bipolar sum: (-1)^b0 + (-1)^b1 + (-1)^b2 = 3 - 2*(b0 + b1 + b2).
             let idx = base + usize::try_from(bit).unwrap_or(0);
@@ -560,12 +564,13 @@ fn rm_decode_384(c0: &[u64], c1: &[u64], c2: &[u64]) -> u8 {
     for (i, &val) in f.iter().enumerate() {
         let bytes = val.to_le_bytes();
         let raw = u16::from_le_bytes(bytes);
-        let is_neg = bytes[1] >> 7;
+        let [_, high] = bytes;
+        let is_neg = high >> 7;
         let sign_mask = black_box(0u16.wrapping_sub(u16::from(is_neg)));
         let abs_val = (raw ^ sign_mask).wrapping_sub(sign_mask);
 
         // gt_bit = 1 iff abs_val > best_abs (both in 0..=384).
-        let gt_bit = (black_box(best_abs.wrapping_sub(abs_val)) >> 15).to_le_bytes()[0];
+        let [gt_bit, _] = (black_box(best_abs.wrapping_sub(abs_val)) >> 15).to_le_bytes();
         let mask8 = black_box(0u8.wrapping_sub(gt_bit));
         let mask16 = black_box(0u16.wrapping_sub(u16::from(gt_bit)));
         let idx_u8 = u8::try_from(i).unwrap_or(0);
@@ -658,7 +663,8 @@ fn poly_to_bytes(p: &Poly) -> [u8; VEC_N_SIZE_BYTES] {
         p.0.get(VEC_N_SIZE_64 - 1),
         out.get_mut(VEC_N_SIZE_BYTES - 1),
     ) {
-        *last = top.to_le_bytes()[0] & TOP_BYTE_MASK;
+        let [low, ..] = top.to_le_bytes();
+        *last = low & TOP_BYTE_MASK;
     }
     out
 }
@@ -684,7 +690,8 @@ fn poly_from_sparse(positions: &[u16]) -> Poly {
     let mut words = [0u64; VEC_N_SIZE_64];
     for &pos in positions {
         let target_word = pos >> 6;
-        let bit_val = ct_bit64(pos.to_le_bytes()[0] & 63);
+        let [low, _] = pos.to_le_bytes();
+        let bit_val = ct_bit64(low & 63);
         let in_range = Choice::from_u16_lt(pos, PARAM_N_U16).mask_u64();
         let masked_bit = bit_val & in_range;
         for (w_idx, slot) in words.iter_mut().enumerate() {
@@ -824,7 +831,8 @@ fn sample_fixed_weight<const W: usize>(reader: &mut XofReader) -> [u16; W] {
         // High 64 bits of (r64 * bound): in 0..bound with < 2^-49 statistical distance.
         let prod = u128::from(r64) * u128::from(bound);
         let mut prod_bytes = prod.to_le_bytes();
-        let delta = u16::from_le_bytes([prod_bytes[8], prod_bytes[9]]);
+        let [_, _, _, _, _, _, _, _, lo, hi, ..] = prod_bytes;
+        let delta = u16::from_le_bytes([lo, hi]);
         zeroize_bytes(&mut prod_bytes);
         let cand = idx_u16 + delta;
 

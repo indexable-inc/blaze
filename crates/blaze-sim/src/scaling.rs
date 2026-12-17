@@ -171,12 +171,8 @@ impl ScalingCheck {
     #[blaze::nonblocking]
     pub const fn validate(self) {
         assert!(self.n_small >= 1, "blaze-sim scaling: `n_small` must be at least 1");
-        let min_large = match self.n_small.checked_mul(Self::MIN_SEPARATION) {
-            Some(v) => v,
-            None => panic!("blaze-sim scaling: `4 * n_small` overflows usize"),
-        };
         assert!(
-            self.n_large >= min_large,
+            self.n_small <= self.n_large / Self::MIN_SEPARATION,
             "blaze-sim scaling: `n_large` must be at least `4 * n_small`"
         );
     }
@@ -247,13 +243,13 @@ const fn log2_q16_clamped(n: usize) -> u128 {
         return 1u128 << 16;
     }
     let n_u128 = n as u128;
-    let int_part = (usize::BITS.wrapping_sub(1).wrapping_sub(n.leading_zeros())) as u128;
+    let int_part = usize::BITS.wrapping_sub(1).wrapping_sub(n.leading_zeros());
     // Normalize mantissa into [2^60, 2^61), representing [1.0, 2.0) in Q60.
     // Since m < 2^61, m * m < 2^122 < 2^128 so squaring never overflows u128.
     let mut m: u128 = if int_part <= 60 {
-        n_u128.wrapping_shl(60u32.wrapping_sub(int_part as u32))
+        n_u128.wrapping_shl(60u32.wrapping_sub(int_part))
     } else {
-        n_u128.wrapping_shr((int_part as u32).wrapping_sub(60))
+        n_u128.wrapping_shr(int_part.wrapping_sub(60))
     };
     let mut frac: u128 = 0;
     let mut bit: u32 = 16;
@@ -265,7 +261,7 @@ const fn log2_q16_clamped(n: usize) -> u128 {
             m >>= 1;
         }
     }
-    (int_part << 16) | frac
+    ((int_part as u128) << 16) | frac
 }
 
 /// Exact 128x128 -> 256-bit unsigned product `(hi, lo)`.
@@ -274,9 +270,10 @@ const fn log2_q16_clamped(n: usize) -> u128 {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 const fn mul_wide_u128(a: u128, b: u128) -> (u128, u128) {
-    let a_lo = a as u64 as u128;
+    const LOW: u128 = u64::MAX as u128;
+    let a_lo = a & LOW;
     let a_hi = a >> 64;
-    let b_lo = b as u64 as u128;
+    let b_lo = b & LOW;
     let b_hi = b >> 64;
 
     let p0 = a_lo.wrapping_mul(b_lo);
@@ -284,8 +281,8 @@ const fn mul_wide_u128(a: u128, b: u128) -> (u128, u128) {
     let p2 = a_hi.wrapping_mul(b_lo);
     let p3 = a_hi.wrapping_mul(b_hi);
 
-    let mid = (p0 >> 64).wrapping_add(p1 as u64 as u128).wrapping_add(p2 as u64 as u128);
-    let lo = (p0 as u64 as u128) | (mid << 64);
+    let mid = (p0 >> 64).wrapping_add(p1 & LOW).wrapping_add(p2 & LOW);
+    let lo = (p0 & LOW) | (mid << 64);
     let hi = p3.wrapping_add(p1 >> 64).wrapping_add(p2 >> 64).wrapping_add(mid >> 64);
     (hi, lo)
 }

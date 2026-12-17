@@ -25,12 +25,10 @@ pub fn base_in(tmpdir: Option<&Path>, platform: &Path) -> PathBuf {
 /// of `_CS_DARWIN_USER_TEMP_DIR`, under `/var/folders`), on Android `/data/local/tmp`, else
 /// `/tmp`.
 ///
-/// # Panics
-///
-/// On macOS, when `confstr` fails or its answer exceeds PATH_MAX. Falling back to
-/// `/tmp` would put the caller in a directory shared with every user.
+/// If macOS cannot name a private directory, return a path containing a NUL so every
+/// filesystem operation fails with InvalidInput, without entering a shared directory.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "confstr into a stack buffer it is told the length of, then errno read")]
+#[allow(unsafe_code, reason = "confstr into a stack buffer it is told the length of")]
 pub fn platform() -> PathBuf {
     use blaze_sys::posix::thread::{_CS_DARWIN_USER_TEMP_DIR, confstr};
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
@@ -39,12 +37,10 @@ pub fn platform() -> PathBuf {
     let mut buffer = [0u8; 1024];
     // SAFETY: c_char has byte alignment and the buffer is writable for the given byte count.
     let needed = unsafe { confstr(_CS_DARWIN_USER_TEMP_DIR, buffer.as_mut_ptr().cast(), buffer.len()) };
-    if needed == 0 || needed > buffer.len() {
-        let errno = blaze_sys::posix::signal::errno().raw();
-        panic!("blaze_core::temp::platform: confstr(_CS_DARWIN_USER_TEMP_DIR) refused or needs {needed} bytes (errno {errno})");
+    match buffer.get(..needed) {
+        Some([path @ .., 0]) if !path.is_empty() => PathBuf::from(OsStr::from_bytes(path)),
+        Some(_) | None => PathBuf::from("/\0confstr(_CS_DARWIN_USER_TEMP_DIR) failed"),
     }
-    // `needed` includes the NUL. Unix paths can contain arbitrary non-NUL bytes.
-    PathBuf::from(OsStr::from_bytes(&buffer[..needed - 1]))
 }
 
 /// See the macOS form: `/tmp` on Linux.

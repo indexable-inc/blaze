@@ -1104,32 +1104,32 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         if !pre_sized {
             buf.bytes.resize(want, 0);
         }
-        match self.backend.read_at(&path, at.0, &mut buf.as_mut_slice()[..want]) {
-            Ok(n) if n <= want => {
-                if !pre_sized {
-                    buf.bytes.truncate(n);
-                }
-                Ok(Ok(FilledBuf { buf, filled: ByteLen(u32::try_from(n).expect("bounded read")) }))
-            }
+        let result = match buf.as_mut_slice().get_mut(..want) {
+            Some(dst) => self.backend.read_at(&path, at.0, dst),
+            None => Err(FsError::Io {
+                path: Some(path.share()),
+                message: "read exceeds DMA buffer".into(),
+            }),
+        };
+        let error = match result {
             Ok(n) => {
-                if !pre_sized {
-                    buf.bytes.clear();
+                if let Some(filled) = ByteLen::completed(n, want) {
+                    if !pre_sized {
+                        buf.bytes.truncate(n);
+                    }
+                    return Ok(Ok(FilledBuf { buf, filled }));
                 }
-                Ok(Err(BufError {
-                    buf,
-                    error: FsError::Io {
-                        path: Some(path),
-                        message: fmt_into(format_args!("read returned {n} bytes for {want} requested")),
-                    },
-                }))
-            }
-            Err(error) => {
-                if !pre_sized {
-                    buf.bytes.clear();
+                FsError::Io {
+                    path: Some(path),
+                    message: fmt_into(format_args!("read returned {n} bytes for {want} requested")),
                 }
-                Ok(Err(BufError { buf, error }))
             }
+            Err(error) => error,
+        };
+        if !pre_sized {
+            buf.bytes.clear();
         }
+        Ok(Err(BufError { buf, error }))
     }
 
     #[inline(never)]

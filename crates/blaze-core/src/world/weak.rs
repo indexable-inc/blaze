@@ -181,7 +181,7 @@ pub fn back(len: usize, k: usize, floor: usize) -> usize {
 /// from there is; `place` where it is past the end).
 pub fn unglued(msgs: &[Msg], place: usize) -> usize {
     let mut at = place;
-    while at < msgs.len() && msgs[at].glued {
+    while msgs.get(at).is_some_and(|msg| msg.glued) {
         at += 1;
     }
     at

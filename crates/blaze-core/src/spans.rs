@@ -160,10 +160,11 @@ fn chunk(n: usize) -> Option<&'static [Slot; CHUNK]> {
 /// Chunk `n` (not the first, and inside the table) made, or the one another thread made first.
 /// The slow path of a registration, once a chunk: one allocation, published by one
 /// compare-and-swap, so no lock is taken and a lookup never waits.
-fn grow(n: usize) -> &'static [Slot; CHUNK] {
+fn grow(n: usize) -> Option<&'static [Slot; CHUNK]> {
+    let target = LATER.get(n)?;
     // alloc: a chunk of the registry, once per `CHUNK` regions held at once, kept for the process's life
     let fresh = Box::into_raw(Box::new([const { Slot::EMPTY }; CHUNK]));
-    let made = match LATER[n].compare_exchange(
+    let made = match target.compare_exchange(
         core::ptr::null_mut(),
         fresh,
         Ordering::AcqRel,
@@ -177,7 +178,7 @@ fn grow(n: usize) -> &'static [Slot; CHUNK] {
         }
     };
     // SAFETY: published (by this call or another's) and never freed or moved.
-    unsafe { &*made }
+    Some(unsafe { &*made })
 }
 
 /// The slot numbered `at`, if its chunk is made.
@@ -192,7 +193,7 @@ fn live(generation: u32) -> u64 {
 /// The registry of regions effects may read into and write from.
 pub struct Spans;
 
-/// Every slot of the registry holds a region: [`Spans::register`] of `name` found none free.
+/// No capacity for a region, in the registry or in the backing allocation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SpansFull {
     pub name: &'static str,
@@ -202,8 +203,8 @@ impl fmt::Display for SpansFull {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "registering {} for reads into and writes from it: all {REGIONS} regions the \
-             registry grows to are taken (blaze_core::spans::REGIONS)",
+            "registering {} for reads into and writes from it: cannot allocate memory or \
+             obtain a slot in the registry of {REGIONS} regions (blaze_core::spans::REGIONS)",
             self.name
         )
     }
@@ -235,14 +236,15 @@ impl Spans {
         for n in 0..CHUNKS {
             let slots = match chunk(n) {
                 Some(slots) => slots,
-                None => grow(n),
+                None => grow(n).ok_or(SpansFull { name })?,
             };
             for (at, slot) in slots.iter().enumerate() {
                 let state = slot.state.load(Ordering::Relaxed);
                 if state & PHASE != FREE {
                     continue;
                 }
-                let generation = (state >> 2) as u32;
+                let generation = u32::try_from(state >> 2).map_err(|_| SpansFull { name })?;
+                let index = u32::try_from(n * CHUNK + at).map_err(|_| SpansFull { name })?;
                 let filling = u64::from(generation) << 2 | FILLING;
                 if slot
                     .state
@@ -258,7 +260,7 @@ impl Spans {
                 slot.name.store(name.as_ptr() as usize, Ordering::Relaxed);
                 slot.name_len.store(name.len(), Ordering::Relaxed);
                 slot.state.store(live(generation), Ordering::Release);
-                let region = SpanRegion { slot: (n * CHUNK + at) as u32, generation };
+                let region = SpanRegion { slot: index, generation };
                 return Ok(Registered { region, len, name });
             }
         }
@@ -310,8 +312,9 @@ impl Registered {
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        let slot = slot_at(self.region.slot).expect("a registered region's slot is in the table");
-        slot.release(self.region.generation);
+        if let Some(slot) = slot_at(self.region.slot) {
+            slot.release(self.region.generation);
+        }
     }
 }
 
@@ -391,34 +394,35 @@ pub(crate) fn read_run(
     const MOST: usize = crate::threads::RUN_MOST;
     let mut taken = [Resolved { at: NonNull::dangling(), len: 0 }; MOST];
     let mut count = 0;
+    let too_many = || io::Error::new(io::ErrorKind::InvalidInput, "too many spans in a read run");
     for span in spans {
-        if count == MOST {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many spans in a read run"));
-        }
-        taken[count] = span;
+        *taken.get_mut(count).ok_or_else(too_many)? = span;
         count += 1;
     }
     // No two spans of the run overlap, or the slices below would alias: sorted by address, each
     // ends at or before the next starts. 64 at most, so the sort is on the stack and short.
     let mut sorted = taken;
-    let sorted = &mut sorted[..count];
+    let sorted = sorted.get_mut(..count).ok_or_else(too_many)?;
     sorted.sort_unstable_by_key(|span| span.addr());
-    if let Some(pair) = sorted.windows(2).find(|pair| pair[1].addr() - pair[0].addr() < pair[0].len as u64) {
+    for (first, second) in sorted.iter().zip(sorted.iter().skip(1)) {
+        if second.addr() - first.addr() >= first.len as u64 {
+            continue;
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             // alloc: an error path.
             format!(
                 "two spans of one batched read overlap ({} bytes at {:#x} and {:#x}): a batch's \
                  parts read into distinct memory",
-                pair[0].len,
-                pair[0].addr(),
-                pair[1].addr()
+                first.len,
+                first.addr(),
+                second.addr()
             ),
         ));
     }
     let mut slices: [io::IoSliceMut<'_>; MOST] = core::array::from_fn(|_| io::IoSliceMut::new(&mut []));
     let mut want = 0usize;
-    for (slice, span) in slices.iter_mut().zip(&taken[..count]) {
+    for (slice, span) in slices.iter_mut().zip(taken.iter().take(count)) {
         // SAFETY: as `Resolved::with_mut`: `Spans::register`'s contract makes the bytes the
         // registrant's, alive while it is registered (checked as the span was resolved), and
         // nothing else touches a read's span while it is in flight; no two spans of the run
@@ -431,7 +435,7 @@ pub(crate) fn read_run(
     if !crate::valid_positional_span(at, want) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "read run exceeds i64::MAX"));
     }
-    let mut left: &mut [io::IoSliceMut<'_>] = &mut slices[..count];
+    let mut left: &mut [io::IoSliceMut<'_>] = slices.get_mut(..count).ok_or_else(too_many)?;
     let (mut read, mut interrupted) = (0, 0);
     while read < want {
         match crate::raw::preadv(file.as_fd(), left, at + read as u64) {
@@ -488,7 +492,10 @@ pub(crate) fn resolve(
     if span.len == 0 {
         return Err(refusal(span, file, at, what, format_args!("an empty span")));
     }
-    let start = base + span.offset as usize;
+    let offset = usize::try_from(span.offset)
+        .map_err(|_| refusal(span, file, at, what, format_args!("offset exceeds usize")))?;
+    let start = base.checked_add(offset)
+        .ok_or_else(|| refusal(span, file, at, what, format_args!("address overflow")))?;
     if cache == Cache::Bypassed {
         let align = DIRECT_ALIGN;
         if at % align != 0 || start as u64 % align != 0 || u64::from(span.len) % align != 0 {
@@ -517,11 +524,14 @@ pub fn read_into(
     bytes: &[u8],
 ) -> Result<u32, IoError> {
     let resolved = resolve(span, file, at, cache, "reading")?;
-    Ok(resolved.with_mut(|into| {
+    resolved.with_mut(|into| {
         let len = into.len().min(bytes.len());
-        into[..len].copy_from_slice(&bytes[..len]);
-        len as u32
-    }))
+        let invalid = || refusal(span, file, at, "reading", format_args!("invalid read length {len}"));
+        let count = u32::try_from(len).map_err(|_| invalid())?;
+        let target = into.get_mut(..len).ok_or_else(invalid)?;
+        target.copy_from_slice(bytes.get(..len).ok_or_else(invalid)?);
+        Ok(count)
+    })
 }
 
 /// A write from `span` carried out by a driver outside this crate: the span's bytes as they
@@ -551,9 +561,14 @@ fn refusal(span: &Span, file: &FileName, at: u64, what: &str, why: fmt::Argument
 /// Its bytes are reached by copies only ([`Memory::read`], [`Memory::write`], [`Memory::fill`]),
 /// each a borrow that ends with the call, never a reference held while a driver writes.
 pub struct Memory {
+    // Fields drop in declaration order. Unregister before returning the bytes.
+    registered: Registered,
+    allocation: Allocation,
+}
+
+struct Allocation {
     at: NonNull<u8>,
-    len: usize,
-    registered: Option<Registered>,
+    layout: Layout,
 }
 
 impl Memory {
@@ -568,33 +583,29 @@ impl Memory {
     /// calling thread, no call is a data race; one that breaks the contract reads what the
     /// simulation scribbled, which is what a test of the asker's contract looks for.
     pub unsafe fn new(name: &'static str, len: usize) -> Result<Memory, SpansFull> {
-        let layout = layout(len);
+        let align = usize::try_from(DIRECT_ALIGN).map_err(|_| SpansFull { name })?;
+        let layout = Layout::from_size_align(len.max(1), align).map_err(|_| SpansFull { name })?;
         // SAFETY: the layout's size is at least one byte (`layout`).
         // alloc: a test's or a simulation's memory, once per region.
         let at = NonNull::new(unsafe { alloc_zeroed(layout) })
-            .unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+            .ok_or(SpansFull { name })?;
+        let allocation = Allocation { at, layout };
         // SAFETY: the bytes were just allocated, are this `Memory`'s until it drops, and it drops
         // the registration before it frees them; the caller keeps the contract above.
-        match unsafe { Spans::register(name, at, len) } {
-            Ok(registered) => Ok(Memory { at, len, registered: Some(registered) }),
-            Err(full) => {
-                // SAFETY: allocated above with this layout, and registered nowhere.
-                unsafe { dealloc(at.as_ptr(), layout) };
-                Err(full)
-            }
-        }
+        let registered = unsafe { Spans::register(name, at, len) }?;
+        Ok(Memory { registered, allocation })
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.registered.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.registered.is_empty()
     }
 
     pub fn region(&self) -> SpanRegion {
-        self.registered.as_ref().expect("registered until dropped").region()
+        self.registered.region()
     }
 
     /// `len` bytes at `offset`.
@@ -603,54 +614,48 @@ impl Memory {
     }
 
     fn contains(&self, offset: usize, len: usize) -> bool {
-        offset <= self.len && len <= self.len - offset
+        offset <= self.len() && len <= self.len() - offset
     }
 
-    /// The bytes `offset..offset + into.len()` copied into `into`.
+    /// Copy into `into`. Panics if the range is outside this memory.
     pub fn read(&self, offset: usize, into: &mut [u8]) {
         assert!(self.contains(offset, into.len()), "a read past the memory's end");
-        // SAFETY: inside the allocation (asserted), and by `Memory::new`'s contract no driver
+        // SAFETY: inside the allocation (checked), and by `Memory::new`'s contract no driver
         // writes these bytes during the call; the slice ends with it.
-        let bytes = unsafe { core::slice::from_raw_parts(self.at.as_ptr().add(offset), into.len()) };
+        let bytes = unsafe { core::slice::from_raw_parts(self.allocation.at.as_ptr().add(offset), into.len()) };
         into.copy_from_slice(bytes);
     }
 
-    /// `bytes` copied in at `offset`.
+    /// Copy `bytes` at `offset`. Panics if the range is outside this memory.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) {
         assert!(self.contains(offset, bytes.len()), "a write past the memory's end");
         // SAFETY: as in `read`, and `&mut self` is the one borrow of the memory here.
         let into =
-            unsafe { core::slice::from_raw_parts_mut(self.at.as_ptr().add(offset), bytes.len()) };
+            unsafe { core::slice::from_raw_parts_mut(self.allocation.at.as_ptr().add(offset), bytes.len()) };
         into.copy_from_slice(bytes);
     }
 
     /// `len` bytes at `offset` set to `byte`: memory given back to the system and not to be read
-    /// (the pool's DST poisons evicted pages with `0xDB`).
+    /// (the pool's DST poisons evicted pages with `0xDB`). Panics if the range is outside this memory.
     pub fn fill(&mut self, offset: usize, len: usize, byte: u8) {
         assert!(self.contains(offset, len), "a fill past the memory's end");
         // SAFETY: as in `write`.
-        let into = unsafe { core::slice::from_raw_parts_mut(self.at.as_ptr().add(offset), len) };
+        let into = unsafe { core::slice::from_raw_parts_mut(self.allocation.at.as_ptr().add(offset), len) };
         into.fill(byte);
     }
 }
 
-impl Drop for Memory {
+impl Drop for Allocation {
     fn drop(&mut self) {
-        // Unregistered before the bytes go, so no span of it resolves to freed memory.
-        drop(self.registered.take());
         // SAFETY: allocated in `new` with this layout, and no longer registered.
-        unsafe { dealloc(self.at.as_ptr(), layout(self.len)) };
+        unsafe { dealloc(self.at.as_ptr(), self.layout) };
     }
 }
 
 impl fmt::Debug for Memory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Memory({} bytes, {:?})", self.len, self.registered)
+        write!(f, "Memory({} bytes, {:?})", self.len(), self.registered)
     }
-}
-
-fn layout(len: usize) -> Layout {
-    Layout::from_size_align(len.max(1), DIRECT_ALIGN as usize).expect("a memory's size fits")
 }
 
 #[cfg(test)]

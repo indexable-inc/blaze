@@ -305,9 +305,9 @@ impl Names {
         self.ends.is_empty()
     }
 
-    fn get(&self, at: usize) -> &str {
-        let start = if at == 0 { 0 } else { self.ends[at - 1] };
-        &self.text[start..self.ends[at]]
+    fn get(&self, at: usize) -> Option<&str> {
+        let start = if at == 0 { 0 } else { *self.ends.get(at - 1)? };
+        self.text.get(start..*self.ends.get(at)?)
     }
 
     fn clear(&mut self) {
@@ -388,11 +388,14 @@ impl Grow {
         let drops_found = false;
         let Grow { fd, most, mut into, .. } = self;
         let Grown { tops, dirs, wds, files, error } = &mut into;
-        let first = if tops.is_empty() { "" } else { tops.get(0) };
+        let first = tops.get(0).unwrap_or_default();
         walk_span("walk a new directory to watch with inotify", first, || {
             let fd = Fd::new(fd.as_raw_fd());
             for at in 0..tops.len() {
-                let top = tops.get(at);
+                let Some(top) = tops.get(at) else {
+                    *error = Some(io::Error::other("invalid watch root name span"));
+                    break;
+                };
                 let walked = walker.walk(
                     root,
                     top,
@@ -585,12 +588,18 @@ impl Tree {
                 Err(Errno::Intr) => continue,
                 Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
             };
-            if ready == 0 || !fds[0].found().contains(PollEvents::IN) {
+            let [fd] = fds;
+            if ready == 0 || !fd.found().contains(PollEvents::IN) {
                 return Ok(());
             }
             match self.read(buffer) {
                 Ok(0) => return Ok(()),
-                Ok(n) => each(self.take(&buffer[..n])),
+                Ok(n) => {
+                    let events = buffer.get(..n).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "watch read exceeded buffer")
+                    })?;
+                    each(self.take(events));
+                }
                 Err(error) => match error.raw_os_error() {
                     Some(code) if code == i32::from(Errno::Intr.raw()) => {}
                     Some(code) if code == i32::from(Errno::Again.raw()) => return Ok(()),
@@ -617,7 +626,11 @@ pub(crate) struct Span {
 impl Span {
     /// `first` and `then`, pushed one right after the other, as one span.
     pub(crate) fn joined(first: Span, then: Span) -> Span {
-        debug_assert_eq!(first.start + first.len, then.start);
+        if first.start.checked_add(first.len) != Some(then.start)
+            || then.start.checked_add(then.len).is_none()
+        {
+            return Span::default();
+        }
         Span { start: first.start, len: first.len + then.len }
     }
 }
@@ -647,28 +660,33 @@ impl Strings {
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Span {
         // Both offsets fit because the region is bounded by NAMES (256 MiB).
-        let start = self.bytes.len() as u32;
-        self.bytes.extend_from_slice(bytes);
-        Span { start, len: bytes.len() as u32 }
+        let (Ok(start), Ok(len)) = (u32::try_from(self.bytes.len()), u32::try_from(bytes.len())) else {
+            return Span::default();
+        };
+        if self.bytes.try_extend_from_slice(bytes).is_err() {
+            return Span::default();
+        }
+        Span { start, len }
     }
 
     pub(crate) fn bytes(&self, span: Span) -> &[u8] {
-        &self.bytes[span.start as usize..(span.start + span.len) as usize]
+        let start = span.start as usize;
+        self.bytes.as_slice().get(start..start.saturating_add(span.len as usize)).unwrap_or_default()
     }
 
     /// The name at `span`, pushed as a `str`.
     pub(crate) fn str(&self, span: Span) -> &str {
-        core::str::from_utf8(self.bytes(span)).expect("pushed as a str")
+        core::str::from_utf8(self.bytes(span)).unwrap_or_default()
     }
 
     /// `span`'s name is no longer kept.
     pub(crate) fn free(&mut self, span: Span) {
-        self.holes += span.len as usize;
+        self.holes = self.holes.saturating_add(span.len as usize);
     }
 
     /// Whether holes are most of it, so that its owner should squeeze it.
     pub(crate) fn wasteful(&self) -> bool {
-        self.holes > HOLES && self.holes * 2 > self.bytes.len()
+        self.holes > HOLES && self.holes > self.bytes.len() / 2
     }
 
     pub(crate) fn clear(&mut self) {
@@ -688,6 +706,15 @@ impl Strings {
     pub(crate) fn squeeze(&mut self) {
         let Strings { bytes, holes, moves } = self;
         moves.sort_unstable_by_key(|it| it.0);
+        // Validate before moving any bytes. Disjoint spans also bound the sum by NAMES.
+        let mut previous = 0;
+        for &(start, len, _) in moves.iter() {
+            if start < previous || u64::from(start) + u64::from(len) > bytes.len() as u64 {
+                moves.clear();
+                return;
+            }
+            previous = start + len;
+        }
         let mut to = 0;
         for (start, len, now) in moves.iter_mut() {
             bytes.copy_within(*start as usize..(*start + *len) as usize, to as usize);
@@ -703,11 +730,16 @@ impl Strings {
         if span.len == 0 {
             return Span::default();
         }
-        let at = self
-            .moves
-            .binary_search_by_key(&span.start, |it| it.0)
-            .expect("kept through the squeeze");
-        Span { start: self.moves[at].2, len: span.len }
+        if self.moves.is_empty() {
+            return span;
+        }
+        let Ok(at) = self.moves.binary_search_by_key(&span.start, |it| it.0) else {
+            return Span::default();
+        };
+        match self.moves.get(at) {
+            Some(&(_, len, start)) if len == span.len => Span { start, len },
+            Some(_) | None => Span::default(),
+        }
     }
 
     /// The squeeze is over.
@@ -736,10 +768,12 @@ impl Batch {
     }
 
     /// Adds each name of `other`.
-    fn extend(&mut self, other: &Batch) {
+    fn extend(&mut self, other: &Batch) -> io::Result<()> {
         for span in &other.spans {
-            self.push(at(&other.names, span));
+            let name = at(&other.names, span).ok_or_else(|| io::Error::other("invalid watch batch span"))?;
+            self.push(name);
         }
+        Ok(())
     }
 
     fn clear(&mut self) {
@@ -755,11 +789,14 @@ impl Batch {
         spans.dedup_by(|a, b| at(names, a) == at(names, b));
         let files = spans
             .iter()
-            .map(|it| FileName::new(at(names, it)).expect("checked as it was pushed"))
-            .collect(); // alloc: the completion's payload, one per name changed.
+            .map(|it| at(names, it).and_then(FileName::new))
+            .collect::<Option<Vec<_>>>(); // alloc: the completion's payload, one per name changed.
         self.names.clear();
         self.spans.clear();
-        Done::Changed { files, lost }
+        match files {
+            Some(files) => Done::Changed { files, lost },
+            None => self::lost(),
+        }
     }
 }
 
@@ -769,8 +806,8 @@ pub(crate) fn lost() -> Done {
     Done::Changed { files: Vec::new_in(Global), lost: true }
 }
 
-fn at<'a>(names: &'a str, &(start, end): &(usize, usize)) -> &'a str {
-    &names[start..end]
+fn at<'a>(names: &'a str, &(start, end): &(usize, usize)) -> Option<&'a str> {
+    names.get(start..end)
 }
 
 /// Whether `name` is a [`FileName`], as [`FileName::new`] says, without making one.
@@ -833,12 +870,12 @@ impl Walker {
         while let Some(end) = ends.pop() {
             let start = ends.last().copied().unwrap_or(0);
             dir.clear();
-            dir.push_str(&todo[start..end]);
+            dir.push_str(todo.get(start..end).ok_or_else(|| io::Error::other("invalid watch walk span"))?);
             todo.truncate(start);
             path.clear();
             join(path, root, dir.as_bytes());
             path.push(0);
-            let c = CStr::from_bytes_with_nul(&path[..])
+            let c = CStr::from_bytes_with_nul(path.as_slice())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
             let fd = match visit(c, dir.as_str(), core::mem::take(&mut first))? {
                 Visit::Skip => continue,
@@ -1084,17 +1121,23 @@ impl Inotify {
             let Room { dirs, names, batch, top, growing, .. } = &mut self.room;
             *growing = false;
             for at in 0..grown.dirs.len() {
-                let name = grown.dirs.get(at).as_bytes();
+                let (Some(dir), Some(&wd)) = (grown.dirs.get(at), grown.wds.get(at)) else {
+                    grown.error = Some(io::Error::other("missing directory or descriptor after watch walk"));
+                    break;
+                };
+                let name = dir.as_bytes();
                 if let Err(error) = names.reserve(name.len()) {
                     grown.error = Some(error);
                     break;
                 }
                 let span = names.push(name);
-                if let Some(was) = dirs.insert(grown.wds[at], span) {
+                if let Some(was) = dirs.insert(wd, span) {
                     names.free(was);
                 }
             }
-            batch.extend(&grown.files);
+            if let Err(error) = batch.extend(&grown.files) {
+                grown.error = Some(error);
+            }
             // Past the bound or the system's limit, part of the new tree has no watch: told
             // as lost, so whoever watches looks at it again, and, as a watch whose start stops
             // there, it hears nothing more of that part.
@@ -1185,14 +1228,14 @@ impl Inotify {
     fn events(&mut self, bytes: &[u8], rel: &mut String, lost: &mut bool) {
         let mut remaining = bytes;
         while !remaining.is_empty() {
-            let Some(head) = remaining.get(..HEAD) else {
+            let Some(&[a, b, c, d, e, f, g, h, _, _, _, _, i, j, k, l]) = remaining.get(..HEAD) else {
                 *lost = true;
                 return;
             };
-            let wd = i32::from_ne_bytes([head[0], head[1], head[2], head[3]]);
-            let mask = u32::from_ne_bytes([head[4], head[5], head[6], head[7]]);
-            let len = u32::from_ne_bytes([head[12], head[13], head[14], head[15]]);
-            let Some(end) = usize::try_from(len).ok().and_then(|len| HEAD.checked_add(len)) else {
+            let wd = i32::from_ne_bytes([a, b, c, d]);
+            let mask = u32::from_ne_bytes([e, f, g, h]);
+            let len = u32::from_ne_bytes([i, j, k, l]);
+            let Some(end) = HEAD.checked_add(len as usize) else {
                 *lost = true;
                 return;
             };
@@ -1201,7 +1244,10 @@ impl Inotify {
                 return;
             }
             let (event, rest) = remaining.split_at(end);
-            let name_bytes = &event[HEAD..];
+            let Some(name_bytes) = event.get(HEAD..) else {
+                *lost = true;
+                return;
+            };
             remaining = rest;
             if mask & InotifyMask::OVERFLOW.bits() != 0 {
                 // What was dropped may be the watched directory's own end.
@@ -1240,12 +1286,12 @@ impl Inotify {
             }
             rel.clear();
             rel.push_str(dir);
-            let end = name_bytes.iter().position(|&it| it == 0).unwrap_or(name_bytes.len());
-            if end > 0 {
+            let name = name_bytes.split(|&it| it == 0).next().unwrap_or_default();
+            if !name.is_empty() {
                 if !rel.is_empty() {
                     rel.push('/');
                 }
-                push_lossy(rel, &name_bytes[..end]);
+                push_lossy(rel, name);
             }
             if mask & InotifyMask::IS_DIR.bits() != 0
                 && mask & (InotifyMask::CREATE | InotifyMask::MOVED_TO).bits() != 0

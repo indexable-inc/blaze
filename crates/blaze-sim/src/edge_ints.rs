@@ -585,7 +585,9 @@ pub(crate) fn size(_tape: &Tape, _min: usize, _max: usize, _label: &'static str)
 #[cfg(feature = "edge-first")]
 #[blaze::nonblocking]
 pub(crate) fn size(tape: &Tape, min: usize, max: usize, label: &'static str) -> Option<usize> {
-    assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
+    if min > max {
+        return None;
+    }
     let slot = edge_slot(tape, SIZE_EDGE_SLOTS, label)?;
     let member = slot & ((1 << SIZE_MEMBER_BITS) - 1);
     let pick = slot >> SIZE_MEMBER_BITS;

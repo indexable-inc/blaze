@@ -387,7 +387,7 @@ pub(crate) fn map_write(path: &Path, len: u64) -> io::Result<crate::MappingWrite
         let file = super::making_parent_unsynced(path, open)?;
         // Zero bytes of `len`: a hole, which takes no block until written.
         file.set_len(len)?;
-        let len = size as usize;
+        let len = size.unsigned_abs();
         if len == 0 {
             return Ok(crate::MappingWrite::file(MappedWrite { base: NonNull::dangling(), len: 0 }));
         }
@@ -437,7 +437,7 @@ mod sys {
         options: MapOptions,
     ) -> io::Result<NonNull<u8>> {
         use blaze_sys::posix::types::off_t;
-        let offset = off_t::try_from(from).map_err(|_| {
+        off_t::try_from(from).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "a mapping at an offset past off_t")
         })?;
         let flags = sys_io::MapFlags::SHARED;
@@ -446,7 +446,7 @@ mod sys {
         // SAFETY: the kernel chooses the address. The caller guarantees the shared file
         // bytes stay immutable and mapped while any reference to them lives.
         let base = unsafe {
-            sys_io::mmap(None, len, sys_io::Prot::READ, flags, Some(Fd::new(file.as_raw_fd())), offset as u64)
+            sys_io::mmap(None, len, sys_io::Prot::READ, flags, Some(Fd::new(file.as_raw_fd())), from)
         }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
         advise(base, len, options);
@@ -561,7 +561,7 @@ mod sys {
                 core::ptr::null(),
                 PAGE_READONLY,
                 (size >> 32) as u32,
-                size as u32,
+                (size & u64::from(u32::MAX)) as u32,
                 core::ptr::null(),
             )
         };
@@ -577,7 +577,7 @@ mod sys {
                 Handle::from_raw(section.as_raw_handle()),
                 FILE_MAP_READ,
                 (from >> 32) as u32,
-                from as u32,
+                (from & u64::from(u32::MAX)) as u32,
                 len,
             )
         };

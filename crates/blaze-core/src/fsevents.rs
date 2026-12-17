@@ -464,8 +464,8 @@ struct Heard {
 }
 
 impl Heard {
-    fn str(&self, span: Span) -> &str {
-        &self.text[span.0..span.1]
+    fn str(&self, span: Span) -> Option<&str> {
+        self.text.get(span.0..span.1)
     }
 }
 
@@ -476,7 +476,7 @@ fn lock<T>(mutex: &Lock<T>) -> LockGuard<'_, T> {
 /// `dir` in a buffer with room for a cookie's name after it, for [`with_cookie`].
 fn cookie_buffer(dir: &Path) -> PathBuf {
     // alloc: setup, once per watch.
-    let mut buffer = PathBuf::with_capacity(dir.as_os_str().len() + 21);
+    let mut buffer = PathBuf::with_capacity(dir.as_os_str().len().saturating_add(21).min(4096));
     buffer.push(dir);
     buffer
 }
@@ -520,7 +520,7 @@ const COOKIE_AREA: &str = blaze_paths::checkout::FSEVENTS;
 fn cookies(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let number = WATCHES.fetch_add(1, Ordering::Relaxed);
     let area = root.join(COOKIE_AREA); // alloc: setup, once per watch.
-    let pid = blaze_sys::posix::thread::getpid() as u32;
+    let pid = u32::try_from(blaze_sys::posix::thread::getpid()).map_err(io::Error::other)?;
     let start = match started(pid) {
         Started::At(start) => start,
         Started::NoProcess | Started::Unknown(_) => {
@@ -560,9 +560,9 @@ fn started(pid: u32) -> Started {
         return if errno == 3 { Started::NoProcess } else { Started::Unknown(errno) };
     }
     // sys/resource.h: ri_proc_start_abstime is word 8 following the UUID in rusage_info_v4.
-    const START_ABSTIME: usize = 8;
     // SAFETY: filled by the call that returned 0.
-    Started::At(unsafe { info.assume_init() }.words[START_ABSTIME])
+    let [_, _, _, _, _, _, _, _, start, ..] = unsafe { info.assume_init() }.words;
+    Started::At(start)
 }
 
 /// Whether the folder named `name` in the cookie area is of a process that is dead, asked of
@@ -667,7 +667,8 @@ fn store_of(fw: &Frameworks, path: &Path) -> io::Result<[u8; 16]> {
         io::Error::new(io::ErrorKind::NotFound, "none of its directories is there")
     })?;
     // `st_dev` is an `int32_t` that `dev()` widened; narrowing gives it back.
-    let device = meta.dev() as dev_t;
+    let [a, b, c, d, ..] = meta.dev().to_le_bytes();
+    let device = dev_t::from_le_bytes([a, b, c, d]);
     // SAFETY: no pointers; the result is a CFUUID retained for the caller, or null.
     let uuid = unsafe { (fw.copy_uuid_for_device)(device) };
     if uuid.is_null() {
@@ -709,7 +710,7 @@ impl<S: Tell> Shared<S> {
                 text.push('/');
             }
             text.push_str(rest);
-            if !FileName::is_valid(&text[start..]) {
+            if !text.get(start..).is_some_and(FileName::is_valid) {
                 text.truncate(start);
                 return Some(None);
             }
@@ -1141,6 +1142,7 @@ impl<S: Tell> Watch<S> {
             if c_string(path, &mut self.c_path).is_err() {
                 continue;
             }
+            let Some(slot) = strings.values.get_mut(count) else { break };
             // SAFETY: `self.c_path` is NUL-terminated; the returned CFString is released below.
             let s = unsafe {
                 (self.fw.string_create_with_file_system_representation)(
@@ -1149,17 +1151,18 @@ impl<S: Tell> Watch<S> {
                 )
             };
             if !s.is_null() {
-                strings.values[count] = s;
+                *slot = s;
                 count += 1;
             }
         }
         if count > 0 {
+            let Ok(count) = CFIndex::try_from(count) else { return };
             // SAFETY: `count` valid CFStrings retained by `CFArrayCreate` using `kCFTypeArrayCallBacks`.
             let array = unsafe {
                 (self.fw.array_create)(
                     core::ptr::null(),
                     strings.values.as_ptr(),
-                    count as CFIndex,
+                    count,
                     self.fw.type_array_callbacks,
                 )
             };
@@ -1278,7 +1281,8 @@ fn push_exclusion_if_safe(
         return;
     }
     if !out.iter().any(|existing: &PathBuf| existing == &candidate) {
-        out.push(candidate).expect("comparing the exclusion count reserved one slot");
+        // Exclusions are optional. A full list leaves this path watched.
+        let _ = out.push(candidate);
     }
 }
 
@@ -1421,17 +1425,17 @@ fn hear<S: Tell>(shared: &Shared<S>, flags: &[u32], paths: &[*const c_char], ids
 fn sort_names(heard: &mut Heard) {
     let Heard { text, names, .. } = heard;
     let text: &str = text;
-    let at = |span: &Span| &text[span.0..span.1];
-    names.sort_unstable_by(|a, b| at(a).cmp(at(b)));
+    let at = |span: &Span| text.get(span.0..span.1);
+    names.sort_unstable_by(|a, b| at(a).cmp(&at(b)));
     names.dedup_by(|a, b| at(a) == at(b));
 }
 
 /// The [`FileName`]s of `heard.names`, in their order; whether one could not be made.
 fn make_names(heard: &Heard) -> (Vec<FileName>, bool) {
-    let mut files = Vec::with_capacity(heard.names.len());
+    let mut files = Vec::with_capacity(heard.names.len().min(4096));
     let mut bad = false;
     for &span in &heard.names {
-        match FileName::new(heard.str(span)) {
+        match heard.str(span).and_then(FileName::new) {
             Some(name) => files.push(name),
             None => bad = true,
         }
@@ -1569,8 +1573,8 @@ fn journaled<S: Tell>(
     // rule for a named directory and the root.
     let itself = {
         let Heard { text, names, .. } = &mut *heard;
-        let at = |span: &Span| &text[span.0..span.1];
-        let own = &text[dir.0..dir.1];
+        let at = |span: &Span| text.get(span.0..span.1);
+        let own = text.get(dir.0..dir.1);
         let before = names.len();
         names.retain(|span| at(span) != own);
         names.len() != before
@@ -1579,17 +1583,17 @@ fn journaled<S: Tell>(
     {
         let Heard { text, lost, .. } = &mut *heard;
         let text: &str = text;
-        let at = |span: Span| &text[span.0..span.1];
-        lost.sort_unstable_by(|a, b| at(a.0).cmp(at(b.0)).then(a.2.cmp(&b.2)));
+        let at = |span: Span| text.get(span.0..span.1);
+        lost.sort_unstable_by(|a, b| at(a.0).cmp(&at(b.0)).then(a.2.cmp(&b.2)));
     }
     // The watched directory lost (its own name, or a name that was no `FileName` after all):
     // `whole`, the first heard; a name `make_names` could not make: a rescan of all of it.
     let mut whole = None;
     let lost = shared.payload(|| {
-        let mut lost = Vec::with_capacity(heard.lost.len());
+        let mut lost = Vec::with_capacity(heard.lost.len().min(4096));
         let own = heard.str(dir);
         for &(span, why, _) in &heard.lost {
-            match FileName::new(heard.str(span)) {
+            match heard.str(span).and_then(FileName::new) {
                 Some(name) if heard.str(span) != own => lost.push((name, why)),
                 Some(_) | None => whole = whole.or(Some(why)),
             }

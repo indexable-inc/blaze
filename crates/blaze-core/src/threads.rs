@@ -136,7 +136,15 @@ pub(crate) mod tagged {
             // alloc: none, address space reserved.
             let slab = match Slab::new(MOST, MemTag::Io) {
                 Ok(it) => it,
-                Err(error) => panic!("{error}"),
+                Err(error) => {
+                    // This infallible table has the same allocation contract as its Map.
+                    // Keep the OS cause even when the requested layout itself overflowed.
+                    use std::{alloc::{Layout, handle_alloc_error}, io::Write as _};
+                    let _ = writeln!(std::io::stderr(), "reserving driver tags: {error}");
+                    let layout = Layout::array::<Entry<T>>(MOST as usize)
+                        .unwrap_or_else(|_| Layout::new::<Entry<T>>());
+                    handle_alloc_error(layout)
+                }
             };
             // alloc: once per driver, the room of the tags in flight at once.
             let by_tag = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: Some(reserve) });
@@ -496,7 +504,7 @@ pub struct Threads {
     listens: Tagged<Listening>,
     /// Each connection's [`crate::Conn`] is its handle's bits.
     #[cfg(unix)]
-    conns: Slab<Connection>,
+    conns: Result<Slab<Connection>, blaze_mem::MemError>,
     /// The file locks of [`Effect::Lock`], each taken as it is asked for.
     locks: crate::locks::Locks,
     /// The datagrams, the standard streams, the clock and randomness ([`crate::host`]).
@@ -539,8 +547,7 @@ impl Threads {
         // clone: a count of the state the host's threads tell through; alloc: once per driver.
         #[cfg(unix)]
         let host = crate::host::Host::new(Arc::new(HostSink(Arc::clone(&shared))));
-        // Construct the queue owner before starting workers. If slab reservation
-        // panics, no detached thread can be left waiting on its own Arc forever.
+        // Construct the queue owner before starting workers.
         let mut driver = Threads {
             start: Instant::now(),
             boot: crate::boot::system(),
@@ -576,15 +583,12 @@ impl Threads {
             listens: Tagged::new(RESERVE),
             #[cfg(unix)]
             // alloc: none, address space reserved.
-            conns: match Slab::new(CONNECTIONS, MemTag::Io) {
-                Ok(it) => it,
-                Err(error) => panic!("{error}"),
-            },
+            conns: Slab::new(CONNECTIONS, MemTag::Io),
             in_flight: 0,
         };
         // Grow only as workers start. On failure, release any workers already
         // waiting and report the cause on file requests through the driver.
-        let workers = driver.workers.as_mut().expect("new worker pool");
+        let Ok(workers) = &mut driver.workers else { return driver };
         for n in 0..threads.max(1) {
             let worker = Arc::clone(&driver.shared); // clone: once per worker
             match std::thread::Builder::new()
@@ -723,15 +727,26 @@ impl Threads {
             }
             #[cfg(unix)]
             Told::Connected { tag, socket } => {
-                let conn = self.connection(socket);
-                self.end(Completion { tag, done: Done::Connected { conn } });
+                let done = match self.connection(socket) {
+                    Ok(conn) => Done::Connected { conn },
+                    Err(error) => Done::Failed(error),
+                };
+                self.end(Completion { tag, done });
             }
             #[cfg(unix)]
             Told::Accepted { listen, tag, socket } => {
                 // Of a listen replaced by another of its tag: closed as it is dropped.
                 if self.listens.by_id(listen).is_some() {
-                    let conn = self.connection(socket);
-                    self.ready.push(Completion { tag, done: Done::Accepted { conn } });
+                    match self.connection(socket) {
+                        Ok(conn) => self.ready.push(Completion { tag, done: Done::Accepted { conn } }),
+                        Err(error) => {
+                            // Failure ends the listen. Ignore its later worker completion.
+                            if let Some((_, listening)) = self.listens.remove_id(listen) {
+                                listening.stop();
+                                self.end(Completion { tag, done: Done::Failed(error) });
+                            }
+                        }
+                    }
                 }
             }
             #[cfg(unix)]
@@ -744,16 +759,19 @@ impl Threads {
     }
 
     #[cfg(unix)]
-    fn connection(&mut self, socket: crate::net::Socket) -> crate::Conn {
+    fn connection(&mut self, socket: crate::net::Socket) -> Result<crate::Conn, IoError> {
         // alloc: once per connection, shared with the errands that read and write it.
         let socket = Arc::new(socket);
-        crate::Conn(self.conns.insert(Connection { socket }).to_bits())
+        let conns = self.conns.as_mut().map_err(|error| IoError(error.to_string()))?;
+        let id = conns.try_insert(Connection { socket }).map_err(|error| IoError(error.to_string()))?;
+        Ok(crate::Conn(id.to_bits()))
     }
 
     #[cfg(unix)]
     fn socket(&self, conn: crate::Conn) -> Option<Arc<crate::net::Socket>> {
         // clone: the connection's socket, for the errand that reads or writes it.
-        self.conns.get(blaze_mem::Handle::from_bits(conn.0)).map(|it| Arc::clone(&it.socket))
+        let Ok(conns) = &self.conns else { return None };
+        conns.get(blaze_mem::Handle::from_bits(conn.0)).map(|it| Arc::clone(&it.socket))
     }
 
     #[cfg(unix)]
@@ -929,7 +947,8 @@ impl Threads {
             None => crate::fsevents::Watch::new(Sink(Arc::clone(&self.shared)), &self.shared.root)?,
         };
         let (id, _) = self.watches.insert(tag, Watching(watch));
-        let (_, Watching(watch)) = self.watches.by_id_mut(id).expect("inserted above");
+        let (_, Watching(watch)) = self.watches.by_id_mut(id)
+            .ok_or_else(|| io::Error::other("new watch missing from driver"))?;
         let mut first = None;
         let started = match since {
             None => watch.start(&self.shared.root, dir, tag),
@@ -947,7 +966,7 @@ impl Threads {
                 Ok(())
             }
             Err(error) => {
-                let (_, Watching(watch)) = self.watches.remove_id(id).expect("inserted above");
+                let Some((_, Watching(watch))) = self.watches.remove_id(id) else { return Err(error) };
                 if self.spare.len() < SPARE {
                     self.spare.push(watch);
                 }
@@ -979,7 +998,7 @@ impl Threads {
             true => self.end(Completion { tag, done: Done::Unwatched }),
             false => self.in_flight -= 1,
         }
-        let Watching(watch) = self.watches.remove(tag).expect("looked up above");
+        let Some(Watching(watch)) = self.watches.remove(tag) else { return };
         if self.spare.len() < SPARE {
             self.spare.push(watch);
         }
@@ -1106,7 +1125,7 @@ impl Drop for Threads {
             for (_, _, life) in self.spawns.iter() {
                 life.kill();
             }
-            for (_, connection) in self.conns.iter() {
+            for (_, connection) in self.conns.iter().flat_map(|conns| conns.iter()) {
                 _ = connection.socket.shutdown();
             }
             // What a watch or a listen holds (a socket's file, a watched tree) is let go of
@@ -1327,27 +1346,28 @@ fn require_valid_span(valid: bool) -> io::Result<()> {
 /// set: a run of parts of one file, each at where the last ended, is one `preadv` on Unix. A
 /// part fails alone: its span refused, its file missing, or the call of its run failed.
 fn read_many(root: &Path, kept: &Descriptors, parts: &mut [crate::ReadPart], cache: crate::Cache) {
-    let mut first = 0;
-    while first < parts.len() {
-        let part = &mut parts[first];
+    let mut rest = parts;
+    while let Some((part, tail)) = rest.split_first() {
         if let Err(error) = require_valid_span(crate::valid_positional_span(part.at, part.into.len as usize)) {
+            let Some((part, tail)) = rest.split_first_mut() else { break };
             part.got = crate::Got::Failed(part_error(part, &error));
-            first += 1;
+            rest = tail;
             continue;
         }
-        let mut end = first + 1;
+        let mut count = 1;
         let mut next = part.at + u64::from(part.into.len);
-        while end < parts.len()
-            && end - first < RUN_MOST
-            && parts[end].file == parts[first].file
-            && parts[end].at == next
-            && crate::valid_positional_span(next, parts[end].into.len as usize)
-        {
-            next += u64::from(parts[end].into.len);
-            end += 1;
+        for other in tail.iter().take(RUN_MOST - 1) {
+            if other.file != part.file || other.at != next
+                || !crate::valid_positional_span(next, other.into.len as usize)
+            {
+                break;
+            }
+            next += u64::from(other.into.len);
+            count += 1;
         }
-        read_run(root, kept, &mut parts[first..end], cache);
-        first = end;
+        let (run, remaining) = rest.split_at_mut(count);
+        read_run(root, kept, run, cache);
+        rest = remaining;
     }
 }
 
@@ -1356,7 +1376,8 @@ fn read_many(root: &Path, kept: &Descriptors, parts: &mut [crate::ReadPart], cac
 /// resolved spans read by one call.
 fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache: crate::Cache) {
     use crate::{Got, ReadPart};
-    let file = run[0].file.share(); // clone: a refcount
+    let Some(first) = run.first() else { return };
+    let file = first.file.share(); // clone: a refcount
     let opened = match kept.file(root, &file, cache) {
         Ok(opened) => opened,
         Err(error) => {
@@ -1374,21 +1395,26 @@ fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache:
         }
     }
     // Each stretch of parts whose spans resolved, read by one call.
-    let mut first = 0;
-    while first < run.len() {
-        let Some(head) = resolved[first] else {
-            first += 1;
+    let mut rest: &mut [ReadPart] = run;
+    let mut entries = resolved.iter().take(rest.len()).peekable();
+    while let Some(entry) = entries.next() {
+        let Some(head) = *entry else {
+            let Some((_, tail)) = rest.split_first_mut() else { break };
+            rest = tail;
             continue;
         };
-        let mut end = first + 1;
         let mut spans = [head; RUN_MOST];
-        while end < run.len() {
-            let Some(span) = resolved[end] else { break };
-            spans[end - first] = span;
-            end += 1;
+        let mut count = 1;
+        for slot in spans.iter_mut().skip(1) {
+            let Some(Some(span)) = entries.peek().copied() else { break };
+            *slot = *span;
+            let _ = entries.next();
+            count += 1;
         }
-        let stretch: &mut [ReadPart] = &mut run[first..end];
-        let read = read_stretch(&opened, stretch, &spans[..end - first], cache);
+        // The iterator covers exactly one entry per remaining part.
+        let (stretch, remaining) = rest.split_at_mut(count);
+        let (spans, _) = spans.split_at(count);
+        let read = read_stretch(&opened, stretch, spans, cache);
         match read {
             Ok(mut left) => {
                 for part in stretch.iter_mut() {
@@ -1403,7 +1429,7 @@ fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache:
                 }
             }
         }
-        first = end;
+        rest = remaining;
     }
 }
 
@@ -1417,7 +1443,8 @@ fn read_stretch(
     spans: &[crate::spans::Resolved],
     cache: crate::Cache,
 ) -> io::Result<usize> {
-    crate::spans::read_run(opened, stretch[0].at, spans.iter().copied(), cache)
+    let Some(first) = stretch.first() else { return Ok(0) };
+    crate::spans::read_run(opened, first.at, spans.iter().copied(), cache)
 }
 
 /// Windows and WASI have no `preadv` blaze calls: each part is one read of the kept descriptor.
@@ -2138,7 +2165,8 @@ fn accept_until_stopped(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return failed(error),
         }
-        if fds[1].found() != PollEvents::NONE {
+        let [_, stopping] = &fds;
+        if stopping.found() != PollEvents::NONE {
             return Some(Done::Unlistened);
         }
         match listener.accept() {
@@ -2426,7 +2454,8 @@ mod linux {
                 // alloc: an error path.
                 Err(error) => return Some(Done::Failed(IoError(error.to_string()))),
             }
-            if fds[2].found() != PollEvents::NONE {
+            let [events, stopping, waking] = &fds;
+            if waking.found() != PollEvents::NONE {
                 reset(control.wake.as_fd());
                 // Drained, not taken: both lists keep their room, so a flush allocates nothing.
                 room.taken.extend(lock(&control.state).flushes.drain(..));
@@ -2456,14 +2485,17 @@ mod linux {
                 }
                 continue;
             }
-            if fds[1].found() != PollEvents::NONE {
+            if stopping.found() != PollEvents::NONE {
                 return Some(Done::Unwatched);
             }
-            if fds[0].found() != PollEvents::NONE {
+            if events.found() != PollEvents::NONE {
                 let buffer = &mut room.buffer;
                 // A failed read is looked at again by the next poll, as one that read nothing.
                 if let Ok(n @ 1..) = tree.read(buffer) {
-                    let done = shared.payload(|| heard(tree.take(&buffer[..n])));
+                    let Some(bytes) = buffer.get(..n) else {
+                        return Some(Done::Failed(IoError("watch read exceeded its buffer".into())));
+                    };
+                    let done = shared.payload(|| heard(tree.take(bytes)));
                     if !tell(done) {
                         return None;
                     }
@@ -2539,8 +2571,11 @@ impl Driver for Threads {
             }
             match effect {
                 Effect::Timer { after, tag } => {
-                    self.in_flight += 1;
-                    self.timers.insert(now.saturating_add(wheel::ticks(after)), tag);
+                    match self.timers.try_insert(now.saturating_add(wheel::ticks(after)), tag) {
+                        Ok(_) => self.in_flight += 1,
+                        // alloc: an error path.
+                        Err(error) => self.tell(tag, Done::Failed(IoError(error.to_string()))),
+                    }
                 }
                 Effect::Watch { dir, tag } => {
                     if let Err(error) = self.watch(crate::DirName::Named(dir), None, tag) {
@@ -2649,7 +2684,15 @@ impl Driver for Threads {
                 },
                 #[cfg(unix)]
                 Effect::Hangup { conn, tag } => {
-                    let done = match self.conns.remove(blaze_mem::Handle::from_bits(conn.0)) {
+                    let connection = match &mut self.conns {
+                        Ok(conns) => conns.remove(blaze_mem::Handle::from_bits(conn.0)),
+                        Err(error) => {
+                            let done = Done::Failed(IoError(error.to_string()));
+                            self.tell(tag, done);
+                            continue;
+                        }
+                    };
+                    let done = match connection {
                         // A receive in flight on it ends with nothing.
                         Some(connection) => match connection.socket.shutdown() {
                             Ok(()) => Done::HungUp,

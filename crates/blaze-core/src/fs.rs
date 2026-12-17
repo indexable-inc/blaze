@@ -72,7 +72,7 @@ fn temporary_into(path: &Path, into: &mut PathBuf) {
 /// What tells this process's temporary names from every other's: its id.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn writer() -> u32 {
-    blaze_sys::posix::thread::getpid() as u32
+    u32::from_ne_bytes(blaze_sys::posix::thread::getpid().to_ne_bytes())
 }
 
 /// What tells this process's temporary names from every other's on Windows: its id (no
@@ -161,7 +161,8 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
         }
     }
     for depth in (0..missing).rev() {
-        let dir = parent.ancestors().nth(depth).expect("counted above");
+        let dir = parent.ancestors().nth(depth)
+            .ok_or_else(|| io::Error::other("missing directory ancestor"))?;
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             // Made by another effect meanwhile: still synced below so this effect's durability
@@ -197,7 +198,8 @@ pub(crate) fn make_parent_synced(path: &Path) -> io::Result<()> {
         }
     }
     for depth in (0..missing).rev() {
-        let dir = parent.ancestors().nth(depth).expect("counted above");
+        let dir = parent.ancestors().nth(depth)
+            .ok_or_else(|| io::Error::other("missing directory ancestor"))?;
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             // Made by another effect meanwhile: it is there, and its name is synced below
@@ -421,13 +423,14 @@ pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Res
     // alloc: the read's payload (uninitialized until kernel `pread` fills it).
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len).map_err(io::Error::other)?;
-    let spare = &mut bytes.spare_capacity_mut()[..len];
+    let spare = bytes.spare_capacity_mut().get_mut(..len).ok_or_else(|| io::Error::other("short read buffer"))?;
     let mut filled = 0;
     while filled < len {
         let pos = at
             .checked_add(filled as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
-        let n = beneath::read_at_uninit(file, &mut spare[filled..], pos)?;
+        let dst = spare.get_mut(filled..).ok_or_else(|| io::Error::other("invalid read cursor"))?;
+        let n = beneath::read_at_uninit(file, dst, pos)?;
         if n == 0 {
             break;
         }
@@ -477,7 +480,8 @@ fn read_stated<T>(
     let mut filled = 0;
     while filled < into.len() {
         let count = (into.len() - filled).min(i32::MAX as usize);
-        let n = read_at(&mut into[filled..filled + count], filled as u64)?;
+        let dst = into.get_mut(filled..filled + count).ok_or_else(|| io::Error::other("short read buffer"))?;
+        let n = read_at(dst, filled as u64)?;
         if n == 0 {
             break;
         }
@@ -776,18 +780,23 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     // zeros, holes on the disk. Bounded: one turn a page of the data, and one an extent.
     let mut bytes = 0u64;
     data_extents(&like, len as u64, |data, hole| {
-        let (mut next, end) = ((data as usize) / page, crate::chunks_for(hole as usize, page).min(held.len()));
+        let data = usize::try_from(data).map_err(io::Error::other)?;
+        let hole = usize::try_from(hole).map_err(io::Error::other)?;
+        let (mut next, end) = (data / page, crate::chunks_for(hole, page).min(held.len()));
+        let resident = |index: usize| {
+            held.get(index).map(|byte| byte & 1 != 0).ok_or_else(|| io::Error::other("missing page status"))
+        };
         while next < end && bytes < most {
-            if held[next] & 1 == 0 {
+            if !resident(next)? {
                 next += 1;
                 continue;
             }
             let first = next;
-            while next < end && held[next] & 1 != 0 {
+            while next < end && resident(next)? {
                 next += 1;
             }
-            let from = (first * page).max(data as usize);
-            let to = next.saturating_mul(page).min(hole as usize);
+            let from = (first * page).max(data);
+            let to = next.saturating_mul(page).min(hole);
             let run = ((to - from) as u64).min(most - bytes);
             read_advise_fd(&file, from as u64, run)?;
             bytes += run;
@@ -958,13 +967,13 @@ pub(crate) fn read_advise_fd(file: &File, offset: u64, len: u64) -> io::Result<(
     let fd = Fd::new(file.as_raw_fd());
     let mut done = 0u64;
     while done < len {
-        let chunk = (len - done).min(1 << 30);
+        let chunk = u32::try_from((len - done).min(1 << 30)).map_err(io::Error::other)?;
         let at = offset.checked_add(done).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "read_advise offset overflow")
         })?;
-        crate::raw::retry_intr(|| sys_io::read_advise(fd, at, chunk as u32))
+        crate::raw::retry_intr(|| sys_io::read_advise(fd, at, chunk))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
-        done += chunk;
+        done += u64::from(chunk);
     }
     Ok(())
 }
@@ -1064,7 +1073,7 @@ pub(crate) fn write_many_fd(file: &File, at: u64, chunks: &[Vec<u8>]) -> io::Res
     let mut chunk_off = 0usize;
     let mut interrupted = 0u32;
     while chunk_idx < chunks.len() {
-        while chunk_idx < chunks.len() && chunk_off >= chunks[chunk_idx].len() {
+        while chunks.get(chunk_idx).is_some_and(|chunk| chunk_off >= chunk.len()) {
             chunk_idx += 1;
             chunk_off = 0;
         }
@@ -1073,27 +1082,32 @@ pub(crate) fn write_many_fd(file: &File, at: u64, chunks: &[Vec<u8>]) -> io::Res
         }
         let mut iov = [sys_io::IoSlice::new(&[]); BATCH];
         let mut count = 0usize;
-        let mut idx = chunk_idx;
         let mut off = chunk_off;
-        while idx < chunks.len() && count < BATCH {
-            let slice = &chunks[idx][off..];
-            if !slice.is_empty() {
-                iov[count] = sys_io::IoSlice::new(slice);
-                count += 1;
-            }
-            idx += 1;
+        let remaining = chunks.get(chunk_idx..).ok_or_else(|| io::Error::other("invalid chunk index"))?;
+        for chunk in remaining {
+            let slice = chunk.get(off..).ok_or_else(|| io::Error::other("invalid chunk offset"))?;
             off = 0;
+            if !slice.is_empty() {
+                let slot = iov.get_mut(count).ok_or_else(|| io::Error::other("full write batch"))?;
+                *slot = sys_io::IoSlice::new(slice);
+                count += 1;
+                if count == BATCH {
+                    break;
+                }
+            }
         }
         let pos = at.checked_add(total).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "write_many offset overflow")
         })?;
-        match sys_io::pwritev(fd, &iov[..count], pos) {
+        let batch = iov.get(..count).ok_or_else(|| io::Error::other("invalid write batch"))?;
+        match sys_io::pwritev(fd, batch, pos) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(mut wrote) => {
                 interrupted = 0;
                 total += wrote as u64;
                 while wrote > 0 {
-                    let rem = chunks[chunk_idx].len() - chunk_off;
+                    let rem = chunks.get(chunk_idx).and_then(|chunk| chunk.len().checked_sub(chunk_off))
+                        .ok_or_else(|| io::Error::other("pwritev exceeded source"))?;
                     if wrote < rem {
                         chunk_off += wrote;
                         wrote = 0;
@@ -1141,7 +1155,7 @@ pub(crate) fn open_positional(path: &Path, write: bool, cache: crate::Cache) -> 
     #[cfg(target_os = "linux")]
     if bypass {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(blaze_sys::linux::OpenFlags::DIRECT.bits() as i32);
+        options.custom_flags(i32::from_ne_bytes(blaze_sys::linux::OpenFlags::DIRECT.bits().to_ne_bytes()));
     }
     #[cfg(windows)]
     if bypass {
@@ -1185,7 +1199,8 @@ pub(crate) fn read_into(
     }
     let (mut read, mut interrupted) = (0, 0);
     while read < into.len() {
-        match read_at(file, &mut into[read..], at + read as u64) {
+        let dst = into.get_mut(read..).ok_or_else(|| io::Error::other("invalid read cursor"))?;
+        match read_at(file, dst, at + read as u64) {
             Ok(0) => break,
             Ok(n) => {
                 read += n;
@@ -1209,7 +1224,8 @@ pub(crate) fn write_from(file: &std::fs::File, from: &[u8], at: u64) -> io::Resu
     }
     let (mut done, mut interrupted) = (0, 0);
     while done < from.len() {
-        match write_at_once(file, &from[done..], at + done as u64) {
+        let src = from.get(done..).ok_or_else(|| io::Error::other("invalid write cursor"))?;
+        match write_at_once(file, src, at + done as u64) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(n) => done += n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted && interrupted < INTERRUPTS => {
@@ -1257,7 +1273,7 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 #[cfg(unix)]
 pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-    let flags = sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits() as i32;
+    let flags = i32::from_ne_bytes(sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits().to_ne_bytes());
     let loop_code = i32::from(Errno::Loop.raw());
     // alloc: an error path.
     let named = |error: io::Error| {
@@ -1314,7 +1330,7 @@ pub(crate) fn set_times(path: &Path, modified_ns: u64) -> io::Result<()> {
             ),
         ));
     };
-    let time = crate::raw::timespec(seconds, (modified_ns % 1_000_000_000) as u32);
+    let time = crate::raw::timespec(seconds, u32::try_from(modified_ns % 1_000_000_000).map_err(io::Error::other)?);
     with_c_path(path, |c| crate::raw::utimens(c, &[time, time]))
         // alloc: an error path.
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
@@ -1350,12 +1366,17 @@ pub(crate) fn stat(path: &Path, follow: bool) -> io::Result<Option<Meta>> {
     }
 }
 
+/// Preserve the kernel's wrapping timestamp bits, including times before the epoch.
+#[cfg(unix)]
+fn stamp_ns(seconds: i64, nanos: i64) -> u64 {
+    u64::from_ne_bytes(seconds.wrapping_mul(1_000_000_000).wrapping_add(nanos).to_ne_bytes())
+}
+
 fn meta_of(meta: &std::fs::Metadata) -> Meta {
     #[cfg(unix)]
     let (changed_ns, ino, dev) = {
         use std::os::unix::fs::MetadataExt as _;
-        let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
-        (ns(meta.ctime(), meta.ctime_nsec()), meta.ino(), meta.dev())
+        (stamp_ns(meta.ctime(), meta.ctime_nsec()), meta.ino(), meta.dev())
     };
     // Windows' file index and volume serial are not on std's stable `Metadata`, nor WASI's.
     #[cfg(not(unix))]
@@ -1400,18 +1421,28 @@ pub(crate) fn list(dir: &Path, name: &crate::DirName) -> io::Result<Vec<(FileNam
     while let Some(at) = todo.pop() {
         let parent = match at {
             // clone: the directory's name, a refcount: `found` grows under it.
-            Some(at) => crate::DirName::Named(found[at].0.share()),
+            Some(at) => {
+                let (file, _) = found.get(at).ok_or_else(|| io::Error::other("missing directory"))?;
+                crate::DirName::Named(file.share())
+            }
             None => name.share(),
         };
         let first = found.len();
         blaze_mem::scratch::with_path(|path| {
             path.push(dir);
             if let (crate::DirName::Named(inner), Some(_)) = (&parent, at) {
-                path.push(&inner.as_str()[name.start()..]);
+                let relative = inner.as_str().get(name.start()..)
+                    .ok_or_else(|| io::Error::other("invalid directory prefix"))?;
+                path.push(relative);
             }
             listed(path, &parent, &mut found)
         })?;
-        todo.extend((first..found.len()).filter(|it| found[*it].1.dir).map(Some));
+        let added = found.get(first..).ok_or_else(|| io::Error::other("listing shrank"))?;
+        for (index, (_, meta)) in (first..).zip(added) {
+            if meta.dir {
+                todo.push(Some(index));
+            }
+        }
     }
     found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
@@ -1694,7 +1725,7 @@ fn copy_extent(
     scratch: &mut Vec<u8>,
 ) -> io::Result<u64> {
     use std::os::unix::fs::FileExt as _;
-    let need = ((hole - data) as usize).min(COPY_BUFFER);
+    let need = usize::try_from(hole - data).unwrap_or(usize::MAX).min(COPY_BUFFER);
     if scratch.capacity() < need {
         scratch.clear();
         // alloc: grows at most once to `COPY_BUFFER` across all extents of one `copy_data`.
@@ -1704,9 +1735,9 @@ fn copy_extent(
     let mut at = data;
     // Bounded: each pass copies at least one byte or ends.
     while at < hole {
-        let want = ((hole - at) as usize).min(cap);
+        let want = usize::try_from(hole - at).unwrap_or(usize::MAX).min(cap);
         scratch.clear();
-        let spare = &mut scratch.spare_capacity_mut()[..want];
+        let spare = scratch.spare_capacity_mut().get_mut(..want).ok_or_else(|| io::Error::other("short copy buffer"))?;
         let read = beneath::read_at_uninit(from, spare, at)?;
         if read == 0 {
             // alloc: an error path.
@@ -1752,7 +1783,13 @@ pub(crate) fn volume_of(path: &Path) -> String {
     // alloc: an error path.
     let device = match std::fs::metadata(path) {
         Ok(meta) => {
-            format!("device {}:{}", major(meta.dev() as _), minor(meta.dev() as _))
+            #[cfg(target_os = "linux")]
+            let dev = meta.dev();
+            #[cfg(not(target_os = "linux"))]
+            let dev = (meta.dev() & u64::from(u32::MAX)) as u32;
+            #[cfg(not(target_os = "linux"))]
+            let dev = i32::from_ne_bytes(dev.to_ne_bytes());
+            format!("device {}:{}", major(dev), minor(dev))
         }
         Err(error) => format!("device unknown: {error}"),
     };
@@ -1765,7 +1802,7 @@ pub(crate) fn volume_of(path: &Path) -> String {
 #[cfg(target_os = "macos")]
 fn file_system(stat: &sys_proc::statfs) -> String {
     let text = |chars: &[blaze_sys::posix::types::c_char]| {
-        let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect(); // alloc: an error path.
+        let bytes: Vec<u8> = chars.iter().take_while(|&&c| c != 0).map(|&c| u8::from_ne_bytes(c.to_ne_bytes())).collect(); // alloc: an error path.
         String::from_utf8_lossy(&bytes).into_owned()
     };
     // alloc: an error path.
@@ -1775,7 +1812,7 @@ fn file_system(stat: &sys_proc::statfs) -> String {
 #[cfg(target_os = "linux")]
 fn file_system(stat: &sys_proc::statfs) -> String {
     // `f_type`'s magic numbers, of `linux/magic.h`.
-    let magic = stat.kind as u32;
+    let magic = (stat.kind & i64::from(u32::MAX)) as u32;
     let name = match magic {
         0x9123_683e => "btrfs",
         0x5846_5342 => "xfs",
@@ -1814,7 +1851,7 @@ fn open_source(from: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits() as i32)
+        .custom_flags(i32::from_ne_bytes(sys_io::OpenFlags::NO_FOLLOW.with(sys_io::OpenFlags::NONBLOCK).bits().to_ne_bytes()))
         .open(from)
         .map_err(|error| match error.raw_os_error() {
             // alloc: an error path.
@@ -1970,17 +2007,16 @@ fn created_mode() -> io::Result<u32> {
 /// The [`Stamp`] of a `stat` of a name, not followed through a symlink.
 #[cfg(unix)]
 pub(crate) fn stamp_of(stat: &sys_proc::stat) -> Stamp {
-    let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
     Stamp {
-        ino: stat.st_ino as u64,
-        size: stat.st_size as u64,
-        mtime_ns: ns(stat.st_mtime as i64, stat.st_mtime_nsec as i64),
-        ctime_ns: ns(stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+        ino: stat.st_ino,
+        size: u64::from_ne_bytes(stat.st_size.to_ne_bytes()),
+        mtime_ns: stamp_ns(stat.st_mtime, stat.st_mtime_nsec),
+        ctime_ns: stamp_ns(stat.st_ctime, stat.st_ctime_nsec),
         // As `meta_of` (std's `MetadataExt::dev`) and the listing's `Meta` widen it.
         #[cfg(target_os = "linux")]
         dev: stat.st_dev,
         #[cfg(not(target_os = "linux"))]
-        dev: stat.st_dev as u64,
+        dev: u64::from_ne_bytes(i64::from(stat.st_dev).to_ne_bytes()),
         #[cfg(target_os = "linux")]
         mode: stat.st_mode,
         #[cfg(not(target_os = "linux"))]

@@ -195,7 +195,14 @@ impl Op {
 pub(crate) const FENCE: u32 = 0;
 
 pub(crate) fn park_object(thread: Tid) -> u32 {
-    1 + thread as u32
+    1 + u32::from(thread_id(thread))
+}
+
+pub(crate) fn thread_id(thread: Tid) -> u8 {
+    match u8::try_from(thread) {
+        Ok(id) if thread < MAX_THREADS => id,
+        Ok(_) | Err(_) => crate::fail(format!("blaze-check: invalid thread {thread}")),
+    }
 }
 
 pub(crate) struct Runtime {
@@ -253,7 +260,9 @@ impl Runtime {
     /// Readies an execution: one thread, the reserved objects, nothing seen.
     pub(crate) fn begin(&mut self) {
         self.epoch = EPOCHS.fetch_add(1, Relaxed);
-        assert!(self.epoch < 1 << (64 - INDEX_BITS), "blaze-check: execution ids exhausted");
+        if self.epoch >= 1 << (64 - INDEX_BITS) {
+            crate::fail("blaze-check: execution ids exhausted");
+        }
         self.threads.clear();
         self.threads.push(Thread::new());
         self.active = Some(0);
@@ -278,7 +287,27 @@ impl Runtime {
     }
 
     pub(crate) fn current(&self) -> Tid {
-        self.active.expect("blaze-check: an operation with no thread running")
+        match self.active {
+            Some(thread) => thread,
+            None => crate::fail("blaze-check: an operation with no thread running"),
+        }
+    }
+
+    pub(crate) fn thread(&self, thread: Tid) -> Result<&Thread, String> {
+        self.threads.get(thread).ok_or_else(|| format!("blaze-check: unknown thread {thread}"))
+    }
+
+    pub(crate) fn thread_mut(&mut self, thread: Tid) -> Result<&mut Thread, String> {
+        self.threads.get_mut(thread).ok_or_else(|| format!("blaze-check: unknown thread {thread}"))
+    }
+
+    fn object_mut(&mut self, obj: u32) -> Result<&mut Object, String> {
+        self.objects.get_mut(obj as usize).map(|entry| &mut entry.obj)
+            .ok_or_else(|| format!("blaze-check: unknown object {obj}"))
+    }
+
+    fn record_failure(&mut self, found: String) {
+        self.finding.get_or_insert(found);
     }
 
     /// The index of the object `id` names in this execution, made by `make` if it names none.
@@ -289,29 +318,41 @@ impl Runtime {
     ) -> u32 {
         let raw = id.load(Relaxed);
         if raw >> INDEX_BITS == self.epoch {
-            return (raw & ((1 << INDEX_BITS) - 1)) as u32 - 1;
+            let encoded = (raw & ((1 << INDEX_BITS) - 1)) as u32;
+            if let Some(index) = encoded.checked_sub(1) {
+                return index;
+            }
+            crate::fail("blaze-check: malformed object id");
         }
         let obj = make(self);
         let index = self.objects.len();
-        assert!(
-            index + 1 < 1 << INDEX_BITS,
-            "blaze-check: more than 2^24 objects in one execution"
-        );
+        if index >= (1 << INDEX_BITS) - 1 {
+            crate::fail("blaze-check: more than 2^24 objects in one execution");
+        }
         self.objects.push(Entry { obj, last: None });
         id.store(self.epoch << INDEX_BITS | (index as u64 + 1), Relaxed);
+        // The 24-bit object limit above bounds this conversion.
         index as u32
     }
 
     pub(crate) fn note(&mut self, at: At, what: &'static str) {
         let thread = self.current();
-        self.threads[thread].at = Some(at);
-        self.threads[thread].what = what;
+        match self.thread_mut(thread) {
+            Ok(th) => {
+                th.at = Some(at);
+                th.what = what;
+            }
+            Err(found) => self.record_failure(found),
+        }
     }
 
     /// The running thread's next event: its clock moves on.
     pub(crate) fn tick(&mut self) -> Tid {
         let thread = self.current();
-        self.threads[thread].clock.tick(thread);
+        match self.thread_mut(thread) {
+            Ok(th) => { th.clock.tick(thread); }
+            Err(found) => self.record_failure(found),
+        }
         thread
     }
 
@@ -343,11 +384,14 @@ impl Runtime {
         for (thread, th) in self.threads.iter().enumerate() {
             let Some(op) = th.op else { continue };
             for obj in op.objects() {
-                let Some(access) = self.objects[obj as usize].last else { continue };
-                if access.point != 0 && self.backtracked[thread] != access.point
+                let entry = self.objects.get(obj as usize)
+                    .ok_or_else(|| format!("blaze-check: unknown scheduled object {obj}"))?;
+                let Some(access) = entry.last else { continue };
+                let last = self.backtracked.get_mut(thread).ok_or("too many threads")?;
+                if access.point != 0 && *last != access.point
                     && !access.dpor.le(&th.dpor)
                 {
-                    self.backtracked[thread] = access.point;
+                    *last = access.point;
                     self.path.backtrack((access.point - 1) as usize, thread);
                 }
             }
@@ -356,24 +400,25 @@ impl Runtime {
         // with pending operations, but form one run with the last safe choice.
         if std::thread::panicking() {
             let me = self.current();
-            if !self.threads[me].can_run() {
+            if !self.thread(me)?.can_run() {
                 return Err(format!("{} cannot block during unwinding", self.describe(me)));
             }
-            self.record_access(me);
+            self.record_access(me)?;
             return Ok(false);
         }
         if let Some(found) = self.finding.take() {
             return Err(found);
         }
-        let mut initial = current.filter(|&it| self.threads[it].runnable());
-        if initial.is_none() {
-            initial = (0..self.threads.len())
-                .filter(|&it| self.threads[it].runnable())
-                .min_by_key(|&it| self.threads[it].yields);
-        }
+        let initial = match current {
+            Some(it) if self.thread(it)?.runnable() => Some(it),
+            Some(_) | None => self.threads.iter().enumerate()
+                .filter(|(_, th)| th.runnable())
+                .min_by_key(|(_, th)| th.yields)
+                .map(|(it, _)| it),
+        };
         let mut marks = [Mark::Disabled; MAX_THREADS];
         for (thread, th) in self.threads.iter().enumerate() {
-            marks[thread] = if Some(thread) == initial {
+            *marks.get_mut(thread).ok_or("too many threads")? = if Some(thread) == initial {
                 Mark::Active
             } else if th.state == State::Yield {
                 Mark::Yield
@@ -394,10 +439,11 @@ impl Runtime {
         self.active = Some(next);
         self.safe_point = u32::try_from(self.path.pos())
             .map_err(|_| String::from("blaze-check: DPOR schedule position exhausted"))?;
-        self.record_access(next);
+        self.record_access(next)?;
         if let Some(previous) = current {
-            if self.threads[previous].state == State::Blocked(Wait::TimedPark) {
-                self.threads[previous].state = State::Runnable;
+            let th = self.thread_mut(previous)?;
+            if th.state == State::Blocked(Wait::TimedPark) {
+                th.state = State::Runnable;
             }
         }
         let live = can_run(&self.threads);
@@ -410,22 +456,23 @@ impl Runtime {
         Ok(current != Some(next))
     }
 
-    fn record_access(&mut self, next: Tid) {
-        if let Some(op) = self.threads[next].op {
+    fn record_access(&mut self, next: Tid) -> Result<(), String> {
+        let th = self.threads.get_mut(next).ok_or("unknown scheduled thread")?;
+        if let Some(op) = th.op {
             // Serialize reads conservatively too. Otherwise the last load can
             // hide another thread's concurrent load from a subsequent writer.
-            let th = &mut self.threads[next];
             for obj in op.objects() {
-                if let Some(access) = self.objects[obj as usize].last {
+                if let Some(access) = self.objects.get(obj as usize).ok_or("unknown DPOR object")?.last {
                     th.dpor.join(&access.dpor);
                 }
             }
             th.dpor.tick(next);
             let access = Access { point: self.safe_point, dpor: th.dpor };
             for obj in op.objects() {
-                self.objects[obj as usize].last = Some(access);
+                self.objects.get_mut(obj as usize).ok_or("unknown DPOR object")?.last = Some(access);
             }
         }
+        Ok(())
     }
 
     fn deadlock(&self) -> String {
@@ -448,7 +495,9 @@ impl Runtime {
 
     /// A thread for reports: its index, its name, and its last operation and where.
     pub(crate) fn describe(&self, thread: Tid) -> String {
-        let th = &self.threads[thread];
+        let Some(th) = self.threads.get(thread) else {
+            return format!("unknown thread {thread}");
+        };
         // alloc: a finding's or an error's text, made once, when the model stops
         let name = th.name.as_deref().map(|it| format!(" ({it})")).unwrap_or_default();
         match th.at {
@@ -504,7 +553,9 @@ pub(crate) fn explorer<R>(f: impl FnOnce(&mut Option<Box<Runtime>>) -> R) -> R {
 pub(crate) fn stop(found: String) -> ! {
     // A failed operation requiring a result (e.g. a contended lock in
     // Drop) cannot fabricate a guard or suspend the host's unwinding stack.
-    assert!(!std::thread::panicking(), "blaze-check: {found}");
+    if std::thread::panicking() || !coro::inside() {
+        crate::fail(found);
+    }
     explorer(|rt| {
         if let Some(rt) = rt {
             if rt.finding.is_none() {
@@ -513,7 +564,7 @@ pub(crate) fn stop(found: String) -> ! {
         }
     });
     coro::suspend();
-    unreachable!("blaze-check: a thread resumed after a finding")
+    crate::fail("blaze-check: a thread resumed after a finding")
 }
 
 /// Switches away if the schedule said so, or stops at a finding. When all the explorer would
@@ -545,17 +596,22 @@ pub(crate) fn op<R>(
         rt.note(at, what);
         let op = prepare(rt)?;
         let thread = rt.current();
-        rt.threads[thread].op = Some(op);
+        rt.thread_mut(thread)?.op = Some(op);
         rt.schedule()
     })?;
     go_on(switch);
     let done = with(|rt| {
         let thread = rt.tick();
         let done = act(rt);
-        rt.threads[thread].op = None;
+        rt.thread_mut(thread)?.op = None;
+        if !std::thread::panicking() {
+            if let Some(found) = rt.finding.take() {
+                return Err(found);
+            }
+        }
         done
     })
-    .expect("blaze-check: a model thread resumed outside its model");
+    .unwrap_or_else(|| Err(String::from("blaze-check: a model thread resumed outside its model")));
     match done {
         Ok(done) => Some(done),
         Err(found) => stop(found),
@@ -567,11 +623,18 @@ pub(crate) fn op<R>(
 fn reschedule(f: impl FnOnce(&mut Runtime)) -> bool {
     let switch = with(|rt| {
         let thread = rt.current();
-        let state = rt.threads[thread].state;
+        let state = match rt.thread(thread) {
+            Ok(th) => th.state,
+            Err(found) => return Some(Err(found)),
+        };
         f(rt);
-        rt.threads[thread].op = None;
-        if std::thread::panicking() && matches!(rt.threads[thread].state, State::Blocked(_)) {
-            rt.threads[thread].state = state;
+        let th = match rt.thread_mut(thread) {
+            Ok(th) => th,
+            Err(found) => return Some(Err(found)),
+        };
+        th.op = None;
+        if std::thread::panicking() && matches!(th.state, State::Blocked(_)) {
+            th.state = state;
             if rt.finding.is_none() {
                 rt.finding = Some(format!("{} cannot block during unwinding", rt.describe(thread)));
             }
@@ -579,7 +642,7 @@ fn reschedule(f: impl FnOnce(&mut Runtime)) -> bool {
         }
         Some(rt.schedule())
     })
-    .expect("blaze-check: a model thread outside its model");
+    .unwrap_or_else(|| Some(Err(String::from("blaze-check: a model thread outside its model"))));
     let Some(switch) = switch else { return false };
     go_on(switch);
     true
@@ -589,7 +652,10 @@ fn reschedule(f: impl FnOnce(&mut Runtime)) -> bool {
 pub(crate) fn block(wait: Wait) -> bool {
     reschedule(|rt| {
         let thread = rt.current();
-        rt.threads[thread].state = State::Blocked(wait);
+        match rt.thread_mut(thread) {
+            Ok(th) => th.state = State::Blocked(wait),
+            Err(found) => rt.record_failure(found),
+        }
     })
 }
 
@@ -608,11 +674,17 @@ pub(crate) fn yield_now(at: At) -> Option<()> {
         rt.note(at, "yield");
         let thread = rt.current();
         let behind = can_run(&rt.threads) & !(1 << thread);
-        let th = &mut rt.threads[thread];
+        let th = match rt.thread_mut(thread) {
+            Ok(th) => th,
+            Err(found) => return rt.record_failure(found),
+        };
         th.state = State::Yield;
         th.behind = behind;
         th.last_yield = Some(th.clock.get(thread));
-        th.yields = th.yields.checked_add(1).expect("blaze-check: yield count exhausted");
+        match th.yields.checked_add(1) {
+            Some(count) => th.yields = count,
+            None => rt.record_failure(String::from("blaze-check: yield count exhausted")),
+        }
     });
     Some(())
 }
@@ -633,10 +705,11 @@ pub(crate) fn spawn(at: At, name: Option<Arc<str>>, body: coro::Job) -> Option<(
         }
         let mut th = Thread::new();
         th.name = name;
-        th.clock = rt.threads[parent].clock;
-        th.dpor = rt.threads[parent].dpor;
+        let source = rt.thread_mut(parent)?;
+        th.clock = source.clock;
+        th.dpor = source.dpor;
         th.clock.tick(thread);
-        rt.threads[parent].clock.tick(parent);
+        source.clock.tick(parent);
         rt.threads.push(th);
         rt.spawned.push((thread, body));
         Ok((thread, rt.epoch))
@@ -652,8 +725,15 @@ pub(crate) fn spawn(at: At, name: Option<Arc<str>>, body: coro::Job) -> Option<(
 pub(crate) fn thread_end() {
     let locals = with(|rt| {
         let thread = rt.current();
-        rt.threads[thread].dropping_locals = true;
-        core::mem::take(&mut rt.threads[thread].locals)
+        let th = match rt.thread_mut(thread) {
+            Ok(th) => th,
+            Err(found) => {
+                rt.record_failure(found);
+                return Vec::new();
+            }
+        };
+        th.dropping_locals = true;
+        core::mem::take(&mut th.locals)
     });
     let mut locals = locals.unwrap_or_default();
     while let Some((_, value)) = locals.pop() {
@@ -661,14 +741,14 @@ pub(crate) fn thread_end() {
     }
     let switch = with(|rt| {
         let thread = rt.current();
-        let th = &mut rt.threads[thread];
+        let th = rt.thread_mut(thread)?;
         th.state = State::Terminated;
         th.op = None;
         th.what = "end";
-        rt.wake(Wait::Join(thread as u8));
+        rt.wake(Wait::Join(thread_id(thread)));
         rt.schedule()
     })
-    .expect("blaze-check: a model thread ended outside its model");
+    .unwrap_or_else(|| Err(String::from("blaze-check: a model thread ended outside its model")));
     if let Err(found) = switch {
         stop(found);
     }
@@ -679,9 +759,14 @@ pub(crate) fn thread_end() {
 pub(crate) fn join(at: At, thread: Tid) -> Option<()> {
     with(|rt| rt.note(at, "join"))?;
     let joined = reschedule(|rt| {
-        if rt.threads[thread].state != State::Terminated {
-            let me = rt.current();
-            rt.threads[me].state = State::Blocked(Wait::Join(thread as u8));
+        let me = rt.current();
+        match rt.thread(thread) {
+            Ok(th) if th.state == State::Terminated => {}
+            Ok(_) => match rt.thread_mut(me) {
+                Ok(th) => th.state = State::Blocked(Wait::Join(thread_id(thread))),
+                Err(found) => rt.record_failure(found),
+            },
+            Err(found) => rt.record_failure(found),
         }
     });
     if !joined {
@@ -689,10 +774,13 @@ pub(crate) fn join(at: At, thread: Tid) -> Option<()> {
     }
     with(|rt| {
         let me = rt.tick();
-        let (clock, dpor) = (rt.threads[thread].clock, rt.threads[thread].dpor);
-        rt.threads[me].clock.join(&clock);
-        rt.threads[me].dpor.join(&dpor);
-    });
+        let source = rt.thread(thread)?;
+        let (clock, dpor) = (source.clock, source.dpor);
+        let dest = rt.thread_mut(me)?;
+        dest.clock.join(&clock);
+        dest.dpor.join(&dpor);
+        Ok::<(), String>(())
+    })?.unwrap_or_else(|found| stop(found));
     Some(())
 }
 
@@ -705,7 +793,7 @@ pub(crate) fn park(at: At, timed: bool) -> Option<()> {
         "park",
         |_| Ok(Op { obj: park_object(me), kind: Kind::Opaque }),
         |rt| {
-            let th = &mut rt.threads[me];
+            let th = rt.thread_mut(me)?;
             if th.token {
                 th.token = false;
                 let unparked = th.unparked;
@@ -720,10 +808,10 @@ pub(crate) fn park(at: At, timed: bool) -> Option<()> {
                 }
                 return rt.path.branch_spurious().map(|expire| !expire).map_err(|s| rt.stuck(s));
             }
-            if !rt.threads[me].park_spurious {
+            if !rt.thread(me)?.park_spurious {
                 let spur = rt.path.branch_spurious().map_err(|stuck| rt.stuck(stuck))?;
                 if spur {
-                    rt.threads[me].park_spurious = true;
+                    rt.thread_mut(me)?.park_spurious = true;
                     return Ok(false);
                 }
             }
@@ -736,22 +824,26 @@ pub(crate) fn park(at: At, timed: bool) -> Option<()> {
         }
         // A second unpark can coalesce with the first or arrive after
         // consumption and supply a token to the next park.
-        op(
+        let consumed = op(
             at,
             "park (consume)",
             |_| Ok(Op { obj: park_object(me), kind: Kind::Opaque }),
             |rt| {
-                let th = &mut rt.threads[me];
+                let th = rt.thread_mut(me)?;
                 if !th.token {
-                    assert!(timed, "blaze-check: resumed park without a token");
+                    if !timed {
+                        return Err(String::from("blaze-check: resumed park without a token"));
+                    }
                     return Ok(());
                 }
                 th.token = false;
                 th.clock.join(&th.unparked);
                 Ok(())
             },
-        )
-        .expect("blaze-check: a parked thread left its model");
+        );
+        if consumed.is_none() {
+            stop(String::from("blaze-check: a parked thread left its model"));
+        }
     }
     Some(())
 }
@@ -768,8 +860,8 @@ pub(crate) fn unpark(at: At, thread: Tid, epoch: u64) -> Option<()> {
         |_| Ok(Op { obj: park_object(thread), kind: Kind::Opaque }),
         |rt| {
             let me = rt.current();
-            let clock = rt.threads[me].clock;
-            let th = &mut rt.threads[thread];
+            let clock = rt.thread(me)?.clock;
+            let th = rt.thread_mut(thread)?;
             th.unparked.join(&clock);
             match th.state {
                 State::Blocked(Wait::Park | Wait::TimedPark) => {
@@ -777,7 +869,8 @@ pub(crate) fn unpark(at: At, thread: Tid, epoch: u64) -> Option<()> {
                     th.state = State::Runnable;
                 }
                 State::Terminated => {}
-                State::Runnable | State::Yield | State::Blocked(_) => th.token = true,
+                State::Runnable | State::Yield
+                | State::Blocked(Wait::Object(_) | Wait::Notify(_) | Wait::Join(_)) => th.token = true,
             }
             Ok(())
         },
@@ -794,7 +887,7 @@ pub(crate) fn current_name() -> Option<Option<Arc<str>>> {
     with(|rt| {
         let thread = rt.current();
         // clone: a reference count, for `thread::current().name()`
-        rt.threads[thread].name.clone()
+        rt.threads.get(thread).and_then(|th| th.name.clone())
     })
 }
 

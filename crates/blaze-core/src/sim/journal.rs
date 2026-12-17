@@ -97,7 +97,7 @@ impl Tree<'_> {
 }
 
 fn parent(name: &FileName) -> Option<FileName> {
-    name.as_str().rfind('/').and_then(|at| FileName::new(&name.as_str()[..at]))
+    name.as_str().rsplit_once('/').and_then(|(parent, _)| FileName::new(parent))
 }
 
 impl Disk {
@@ -119,6 +119,15 @@ impl Disk {
         self.next_ino += 1;
         let now = self.tick();
         Inode { ino: self.next_ino, mtime: now, ctime: now }
+    }
+
+    fn inode_for(&mut self, name: &FileName) -> Inode {
+        if let Some(inode) = self.inodes.get(name) {
+            return *inode;
+        }
+        let inode = self.new_inode();
+        self.inodes.insert(name.share(), inode);
+        inode
     }
 
     /// The sequence number the next entry gets.
@@ -234,8 +243,10 @@ impl Disk {
     /// of the pair removed leaves the other its inode.
     pub(super) fn linked(&mut self, from: &FileName, to: &FileName, tree: Tree<'_>) {
         // The source's inode, made if it was never looked at.
-        self.stamp(from, tree);
-        let mut inode = self.inodes[from];
+        if self.stamp(from, tree) == Stamp::GONE {
+            return;
+        }
+        let mut inode = self.inode_for(from);
         inode.ctime = self.tick();
         // clone: the simulated disk's second name of the file.
         self.inodes.insert(to.share(), inode);
@@ -287,12 +298,7 @@ impl Disk {
     /// if `dir`: its inode (one is given to a name first seen) and both times, which every
     /// change moves, on the one simulated device, [`SIM_DEV`].
     pub(super) fn meta(&mut self, name: &FileName, len: u64, dir: bool) -> crate::Meta {
-        if !self.inodes.contains_key(name) {
-            let inode = self.new_inode();
-            // clone: the simulated disk's name of a file or directory first seen.
-            self.inodes.insert(name.share(), inode);
-        }
-        let inode = self.inodes[name];
+        let inode = self.inode_for(name);
         crate::Meta {
             len,
             dir,
@@ -306,12 +312,7 @@ impl Disk {
     /// What `name` is now.
     pub(super) fn stamp(&mut self, name: &FileName, tree: Tree<'_>) -> Stamp {
         if let Some(file) = tree.files.get(name) {
-            if !self.inodes.contains_key(name) {
-                let inode = self.new_inode();
-                // clone: the simulated disk's name of a file first stamped.
-                self.inodes.insert(name.share(), inode);
-            }
-            let inode = self.inodes[name];
+            let inode = self.inode_for(name);
             return Stamp {
                 ino: inode.ino,
                 size: file.len(),
@@ -322,12 +323,7 @@ impl Disk {
             };
         }
         if tree.is_dir(name) {
-            if !self.inodes.contains_key(name) {
-                let inode = self.new_inode();
-                // clone: the simulated disk's name of a directory first stamped.
-                self.inodes.insert(name.share(), inode);
-            }
-            let inode = self.inodes[name];
+            let inode = self.inode_for(name);
             return Stamp {
                 ino: inode.ino,
                 size: 0,
@@ -350,10 +346,10 @@ impl Disk {
         // part of a deeper one (a directory).
         let mut firsts: Vec<&str, Global> = Vec::new_in(Global);
         let under = tree.files.keys().chain(tree.dirs.iter());
-        firsts.extend(under.filter(|it| Some(*it) != dir.name() && dir.holds(it)).map(|it| {
-            let rest = &it.as_str()[dir.start()..];
-            rest.split_once('/').map_or(rest, |(part, _)| part)
-        }));
+        for it in under.filter(|it| Some(*it) != dir.name() && dir.holds(it)) {
+            let rest = it.as_str().get(dir.start()..).ok_or_else(|| crate::IoError(format!("{dir}: invalid path {it}")))?;
+            firsts.push(rest.split_once('/').map_or(rest, |(part, _)| part));
+        }
         firsts.sort_unstable();
         firsts.dedup();
         // clone: the listing's directory, a refcount.

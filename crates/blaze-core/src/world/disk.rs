@@ -218,16 +218,20 @@ fn resize(bytes: &mut Vec<u8>, len: usize) {
     }
 }
 
-/// `more[from..to]` written over `bytes` at `at`, which grows with zeros to hold them.
-fn write(bytes: &mut Vec<u8>, at: usize, more: &[u8], from: usize, to: usize) {
-    let end = at + (to - from);
-    while bytes.len() < end {
-        bytes.push(0);
+/// Byte vectors can span at most isize::MAX bytes.
+fn extent(at: usize, len: usize) -> Option<usize> {
+    let end = at.checked_add(len)?;
+    if isize::try_from(end).is_err() { None } else { Some(end) }
+}
+
+/// Write at an offset, leaving an unrepresentable extent unchanged.
+fn write(bytes: &mut Vec<u8>, at: usize, more: &[u8]) {
+    let Some(end) = extent(at, more.len()) else { return };
+    if end > bytes.len() {
+        resize(bytes, end);
     }
-    let mut i = from;
-    while i < to {
-        bytes[at + (i - from)] = more[i];
-        i += 1;
+    if let Some(target) = bytes.get_mut(at..end) {
+        target.copy_from_slice(more);
     }
 }
 
@@ -235,11 +239,7 @@ fn write(bytes: &mut Vec<u8>, at: usize, more: &[u8], from: usize, to: usize) {
 fn take(out: &mut Vec<u8>, source: &[u8], from: usize, to: usize) {
     let mut i = from;
     while i < to {
-        if i < source.len() {
-            out.push(source[i]);
-        } else {
-            out.push(0);
-        }
+        out.push(source.get(i).copied().unwrap_or(0));
         i += 1;
     }
 }
@@ -252,7 +252,7 @@ pub fn mixed(old: &[u8], new: &[u8], len: usize, landed: &[bool]) -> Vec<u8> {
     let mut from = 0;
     while from < len {
         let to = if len - from < SECTOR { len } else { from + SECTOR };
-        if sector < landed.len() && landed[sector] {
+        if landed.get(sector) == Some(&true) {
             take(&mut out, new, from, to);
         } else {
             take(&mut out, old, from, to);
@@ -273,17 +273,7 @@ fn copy(bytes: &[u8]) -> Vec<u8> {
 
 /// Whether `bytes` begins with `prefix`.
 pub fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
-    if prefix.len() > bytes.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        if bytes[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    bytes.starts_with(prefix)
 }
 
 /// Whether `after`, what a file reads as after a crash, is all of `read`, what it read as
@@ -308,7 +298,7 @@ pub fn keeps_what_was_synced(durable: &[u8], read: &[u8], after: &Option<Vec<u8>
             }
             let mut i = durable.len();
             while i < bytes.len() {
-                if bytes[i] != read[i] && bytes[i] != 0 {
+                if bytes.get(i) != read.get(i) && bytes.get(i) != Some(&0) {
                     return false;
                 }
                 i += 1;
@@ -325,7 +315,7 @@ impl Change {
         match self {
             Change::Append(more) => bytes.extend_from_slice(more),
             Change::At(at, more) | Change::Sectors(at, more) => {
-                write(bytes, *at, more, 0, more.len());
+                write(bytes, *at, more);
             }
             Change::Cut(len) => resize(bytes, *len),
         }
@@ -345,14 +335,7 @@ impl File {
 
     /// What a read of the whole file sees: its durable bytes with every change made.
     pub fn contents(&self) -> Vec<u8> {
-        let mut bytes = Vec::new_in(Global);
-        bytes.extend_from_slice(&self.durable);
-        let mut i = 0;
-        while i < self.changes.len() {
-            self.changes[i].change.apply(&mut bytes);
-            i += 1;
-        }
-        bytes
+        self.after(self.changes.len())
     }
 
     /// Its durable bytes with its first `count` changes made: all of them when it has fewer.
@@ -360,8 +343,9 @@ impl File {
         let mut bytes = Vec::new_in(Global);
         bytes.extend_from_slice(&self.durable);
         let mut i = 0;
-        while i < count && i < self.changes.len() {
-            self.changes[i].change.apply(&mut bytes);
+        while i < count {
+            let Some(made) = self.changes.get(i) else { break };
+            made.change.apply(&mut bytes);
             i += 1;
         }
         bytes
@@ -379,9 +363,9 @@ impl File {
             done += 1;
         }
         let mut i = 0;
-        while i < self.barriers.len() {
-            if self.barriers[i].covers > covered {
-                self.barriers[i].covers -= covered;
+        while let Some(barrier) = self.barriers.get_mut(i) {
+            if barrier.covers > covered {
+                barrier.covers -= covered;
                 i += 1;
             } else {
                 self.barriers.remove(i);
@@ -393,9 +377,9 @@ impl File {
     pub fn ordered(&self) -> usize {
         let mut most = 0;
         let mut i = 0;
-        while i < self.barriers.len() {
-            if self.barriers[i].covers > most {
-                most = self.barriers[i].covers;
+        while let Some(barrier) = self.barriers.get(i) {
+            if barrier.covers > most {
+                most = barrier.covers;
             }
             i += 1;
         }
@@ -448,7 +432,8 @@ impl File {
         let mut newest = newest;
         let mut i = 0;
         while i < reach {
-            let epoch = self.changes[i].epoch;
+            let Some(made) = self.changes.get(i) else { break };
+            let epoch = made.epoch;
             if none || epoch > newest {
                 newest = epoch;
                 none = false;
@@ -462,8 +447,8 @@ impl File {
     /// barriers that completed before the epoch `newest` covers.
     fn keeps_ordered(&self, whole: usize, newest: u64) -> bool {
         let mut i = 0;
-        while i < self.barriers.len() {
-            if self.barriers[i].epoch < newest && self.barriers[i].covers > whole {
+        while let Some(barrier) = self.barriers.get(i) {
+            if barrier.epoch < newest && barrier.covers > whole {
                 return false;
             }
             i += 1;
@@ -497,8 +482,8 @@ impl File {
             return false;
         }
         let mut i = 0;
-        while i < self.changes.len() {
-            let fits = match &self.changes[i].change {
+        while let Some(made) = self.changes.get(i) {
+            let fits = match &made.change {
                 Change::Append(more) => more.len() <= MOST_BYTES,
                 Change::At(at, more) | Change::Sectors(at, more) => {
                     *at <= MOST_BYTES && more.len() <= MOST_BYTES
@@ -516,8 +501,8 @@ impl File {
     /// Whether every change of it not synced is an append.
     pub fn only_appended(&self) -> bool {
         let mut i = 0;
-        while i < self.changes.len() {
-            match &self.changes[i].change {
+        while let Some(made) = self.changes.get(i) {
+            match &made.change {
                 Change::Append(_) => {}
                 Change::At(_, _) | Change::Sectors(_, _) | Change::Cut(_) => return false,
             }
@@ -530,15 +515,14 @@ impl File {
     /// some and at most all of its changes, and no change or barrier is of a later epoch.
     fn wf(&self, epoch: u64) -> bool {
         let mut i = 0;
-        while i < self.changes.len() {
-            if self.changes[i].epoch > epoch {
+        while let Some(made) = self.changes.get(i) {
+            if made.epoch > epoch {
                 return false;
             }
             i += 1;
         }
         i = 0;
-        while i < self.barriers.len() {
-            let barrier = &self.barriers[i];
+        while let Some(barrier) = self.barriers.get(i) {
             if barrier.covers == 0 || barrier.covers > self.changes.len() || barrier.epoch > epoch {
                 return false;
             }
@@ -557,8 +541,8 @@ impl Disk {
     /// Whether a change of `file`'s name is not synced: a crash may undo it.
     pub fn named(&self, file: u64) -> bool {
         let mut i = 0;
-        while i < self.names.len() {
-            if self.names[i].touches(file) {
+        while let Some(named) = self.names.get(i) {
+            if named.touches(file) {
                 return true;
             }
             i += 1;
@@ -577,8 +561,8 @@ impl Disk {
     /// Where the file named `name` is in [`Disk::files`].
     pub fn find(&self, name: u64) -> Option<usize> {
         let mut i = 0;
-        while i < self.files.len() {
-            if self.files[i].name == name {
+        while let Some(file) = self.files.get(i) {
+            if file.name == name {
                 return Some(i);
             }
             i += 1;
@@ -589,7 +573,8 @@ impl Disk {
     /// Where the file named `name` is or would go: the first file whose name is not below it.
     fn slot(&self, name: u64) -> usize {
         let mut i = 0;
-        while i < self.files.len() && self.files[i].name < name {
+        while let Some(file) = self.files.get(i) {
+            if file.name >= name { break; }
             i += 1;
         }
         i
@@ -599,7 +584,7 @@ impl Disk {
     /// durable until the directory is synced): where it is.
     fn open(&mut self, name: u64) -> usize {
         let at = self.slot(name);
-        if at == self.files.len() || self.files[at].name != name {
+        if !matches!(self.files.get(at), Some(file) if file.name == name) {
             self.files.insert(at, File::whole(name, Vec::new_in(Global)));
             self.names.push(Named::Put { file: name, was: None });
         }
@@ -617,25 +602,27 @@ impl Disk {
     /// `file` under its name, in place of the file that had it.
     fn put(&mut self, file: File) {
         let at = self.slot(file.name);
-        if at < self.files.len() && self.files[at].name == file.name {
-            self.files[at] = file;
-        } else {
-            self.files.insert(at, file);
+        if let Some(current) = self.files.get_mut(at) {
+            if current.name == file.name {
+                *current = file;
+                return;
+            }
         }
+        self.files.insert(at, file);
     }
 
     /// `change` made to the file at `at`, in the epoch that is now.
     fn change(&mut self, at: usize, change: Change) {
         let epoch = self.epoch;
-        self.files[at].changes.push(Made { change, epoch });
+        if let Some(file) = self.files.get_mut(at) {
+            file.changes.push(Made { change, epoch });
+        }
     }
 
     /// What a read of the whole of `file` sees; none when there is no such file.
     pub fn contents(&self, file: u64) -> Option<Vec<u8>> {
-        match self.find(file) {
-            Some(at) => Some(self.files[at].contents()),
-            None => None,
-        }
+        let at = self.find(file)?;
+        Some(self.files.get(at)?.contents())
     }
 
     /// An append completed: `bytes` are at the end of `file`, which is made where there was
@@ -646,8 +633,9 @@ impl Disk {
     }
 
     /// A write at an offset completed. `false`, and nothing changed, where there is no such
-    /// file.
+    /// file or the extent cannot fit a byte vector.
     pub fn write_at(&mut self, file: u64, at: usize, bytes: Vec<u8>) -> bool {
+        if extent(at, bytes.len()).is_none() { return false; }
         match self.find(file) {
             Some(found) => {
                 self.change(found, Change::At(at, bytes));
@@ -658,8 +646,9 @@ impl Disk {
     }
 
     /// A write from memory completed. `false`, and nothing changed, where there is no such
-    /// file.
+    /// file or the extent cannot fit a byte vector.
     pub fn write_from(&mut self, file: u64, at: usize, bytes: Vec<u8>) -> bool {
+        if extent(at, bytes.len()).is_none() { return false; }
         match self.find(file) {
             Some(found) => {
                 self.change(found, Change::Sectors(at, bytes));
@@ -671,21 +660,17 @@ impl Disk {
 
     /// A write from memory failed, or was in flight when the power went: each [`SECTOR`] of
     /// `bytes` that `landed` says is written, as a write from memory of its own. `false`, and
-    /// nothing changed, where there is no such file.
+    /// nothing changed, where there is no such file or the extent cannot fit a byte vector.
     pub fn land(&mut self, file: u64, at: usize, bytes: &[u8], landed: &[bool]) -> bool {
         let Some(found) = self.find(file) else { return false };
+        if extent(at, bytes.len()).is_none() { return false; }
         let mut sector = 0;
         let mut from = 0;
         while sector < landed.len() && from < bytes.len() {
             let to = if bytes.len() - from < SECTOR { bytes.len() } else { from + SECTOR };
-            if landed[sector] {
-                let mut part = Vec::new_in(Global);
-                let mut i = from;
-                while i < to {
-                    part.push(bytes[i]);
-                    i += 1;
-                }
-                self.change(found, Change::Sectors(at + from, part));
+            if landed.get(sector) == Some(&true) {
+                let Some(part) = bytes.get(from..to) else { return false };
+                self.change(found, Change::Sectors(at + from, copy(part)));
             }
             from = to;
             sector += 1;
@@ -704,7 +689,9 @@ impl Disk {
     /// The file is made, empty, where there was none.
     pub fn sync(&mut self, file: u64, covers: usize) {
         let at = self.open(file);
-        self.files[at].sync(covers);
+        if let Some(opened) = self.files.get_mut(at) {
+            opened.sync(covers);
+        }
         self.flush();
     }
 
@@ -713,11 +700,12 @@ impl Disk {
     /// made from now on, of any file. The file is made, empty, where there was none.
     pub fn barrier(&mut self, file: u64, covers: usize) {
         let at = self.open(file);
-        let all = self.files[at].changes.len();
+        let Some(opened) = self.files.get_mut(at) else { return };
+        let all = opened.changes.len();
         let covered = if covers < all { covers } else { all };
         if covered > 0 {
             let epoch = self.epoch;
-            self.files[at].barriers.push(Barrier { covers: covered, epoch });
+            opened.barriers.push(Barrier { covers: covered, epoch });
         }
         // At the last epoch a counter can hold, a later change is no longer told from an
         // earlier one, and a crash is allowed more, never less: what is proved still holds.
@@ -728,10 +716,10 @@ impl Disk {
     /// rename that wait for the drive all do: what each file's barriers cover is durable.
     pub fn flush(&mut self) {
         let mut i = 0;
-        while i < self.files.len() {
-            if !self.files[i].barriers.is_empty() {
-                let covered = self.files[i].ordered();
-                self.files[i].sync(covered);
+        while let Some(file) = self.files.get_mut(i) {
+            if !file.barriers.is_empty() {
+                let covered = file.ordered();
+                file.sync(covered);
             }
             i += 1;
         }
@@ -835,8 +823,9 @@ impl Disk {
         let mut none = true;
         let mut newest = 0;
         let mut i = 0;
-        while i < self.files.len() && i < cut.len() {
-            let (still, epoch) = self.files[i].newest(&cut[i], none, newest);
+        while let Some(file) = self.files.get(i) {
+            let kept = cut.get(i)?;
+            let (still, epoch) = file.newest(kept, none, newest);
             none = still;
             newest = epoch;
             i += 1;
@@ -852,11 +841,11 @@ impl Disk {
             return false;
         }
         let mut i = 0;
-        while i < self.names.len() {
-            if crash.undone[i] {
+        while let Some(named) = self.names.get(i) {
+            if crash.undone.get(i) == Some(&true) {
                 let mut j = i + 1;
-                while j < self.names.len() {
-                    if !crash.undone[j] && self.names[i].shares(&self.names[j]) {
+                while let Some(later) = self.names.get(j) {
+                    if crash.undone.get(j) == Some(&false) && named.shares(later) {
                         return false;
                     }
                     j += 1;
@@ -876,16 +865,18 @@ impl Disk {
             return false;
         }
         let mut i = 0;
-        while i < cut.len() {
-            if !self.files[i].fits(&cut[i]) {
+        while let Some(kept) = cut.get(i) {
+            let Some(file) = self.files.get(i) else { return false };
+            if !file.fits(kept) {
                 return false;
             }
             i += 1;
         }
         let Some(newest) = self.newest(cut) else { return true };
         i = 0;
-        while i < cut.len() {
-            if !self.files[i].keeps_ordered(cut[i].whole, newest) {
+        while let Some(kept) = cut.get(i) {
+            let Some(file) = self.files.get(i) else { return false };
+            if !file.keeps_ordered(kept.whole, newest) {
                 return false;
             }
             i += 1;
@@ -899,8 +890,9 @@ impl Disk {
     /// names is durable. The barriers completed stay counted.
     pub fn crash(&mut self, crash: &Crash) {
         let mut i = 0;
-        while i < self.files.len() && i < crash.kept.len() {
-            self.files[i].cut(&crash.kept[i]);
+        while let Some(file) = self.files.get_mut(i) {
+            let Some(kept) = crash.kept.get(i) else { break };
+            file.cut(kept);
             i += 1;
         }
         let mut names = core::mem::take(&mut self.names);
@@ -908,7 +900,7 @@ impl Disk {
         while i > 0 {
             i -= 1;
             let named = names.remove(i);
-            if i < crash.undone.len() && crash.undone[i] {
+            if crash.undone.get(i) == Some(&true) {
                 self.undo(named);
             }
         }
@@ -922,15 +914,15 @@ impl Disk {
             return false;
         }
         let mut i = 0;
-        while i < self.names.len() {
-            if !self.names[i].small() {
+        while let Some(named) = self.names.get(i) {
+            if !named.small() {
                 return false;
             }
             i += 1;
         }
         i = 0;
-        while i < self.files.len() {
-            if !self.files[i].small() {
+        while let Some(file) = self.files.get(i) {
+            if !file.small() {
                 return false;
             }
             i += 1;
@@ -943,12 +935,13 @@ impl Disk {
     /// (`File::wf`).
     pub fn wf(&self) -> bool {
         let mut i = 0;
-        while i < self.files.len() {
-            if !self.files[i].wf(self.epoch) {
+        while let Some(file) = self.files.get(i) {
+            if !file.wf(self.epoch) {
                 return false;
             }
-            if i > 0 && self.files[i - 1].name >= self.files[i].name {
-                return false;
+            if i > 0 {
+                let Some(previous) = self.files.get(i - 1) else { return false };
+                if previous.name >= file.name { return false; }
             }
             i += 1;
         }
@@ -979,11 +972,12 @@ pub fn a_crash_keeps_a_synced_file(disk: Disk, file: u64, cut: Crash) -> bool {
         return true;
     }
     let Some(at) = disk.find(file) else { return true };
+    let Some(entry) = disk.files.get(at) else { return false };
     if disk.named(file) {
         return true;
     }
-    let read = disk.files[at].contents();
-    let all = disk.files[at].changes.len();
+    let read = entry.contents();
+    let all = entry.changes.len();
     disk.sync(file, all);
     if !disk.allows(&cut) {
         return true;
@@ -1009,11 +1003,12 @@ pub fn a_crash_keeps_what_was_synced_of_an_appended_file(disk: Disk, file: u64, 
         return true;
     }
     let Some(at) = disk.find(file) else { return true };
-    if !disk.files[at].only_appended() || disk.named(file) {
+    let Some(entry) = disk.files.get(at) else { return false };
+    if !entry.only_appended() || disk.named(file) {
         return true;
     }
-    let read = disk.files[at].contents();
-    let durable = copy(&disk.files[at].durable);
+    let read = entry.contents();
+    let durable = copy(&entry.durable);
     if !disk.allows(&cut) {
         return true;
     }
@@ -1043,7 +1038,8 @@ pub fn a_crash_keeps_what_a_barrier_ordered(
         return true;
     }
     let Some(at) = disk.find(file) else { return true };
-    let covers = disk.files[at].changes.len();
+    let Some(entry) = disk.files.get(at) else { return false };
+    let covers = entry.changes.len();
     disk.barrier(file, covers);
     disk.append(later, bytes);
     if !disk.allows(&cut) {
@@ -1051,8 +1047,11 @@ pub fn a_crash_keeps_what_a_barrier_ordered(
     }
     let Some(ordered) = disk.find(file) else { return false };
     let Some(appended) = disk.find(later) else { return false };
-    let last = disk.files[appended].changes.len() - 1;
-    ordered_first(disk.files[appended].reach(&cut.kept[appended]), last, cut.kept[ordered].whole, covers)
+    let Some(entry) = disk.files.get(appended) else { return false };
+    let Some(last) = entry.changes.len().checked_sub(1) else { return false };
+    let Some(after) = cut.kept.get(appended) else { return false };
+    let Some(before) = cut.kept.get(ordered) else { return false };
+    ordered_first(entry.reach(after), last, before.whole, covers)
 }
 
 /// Whether a cut that leaves `reach` changes of the later file on the disk in whole or in

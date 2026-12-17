@@ -123,17 +123,32 @@ impl<A: Allocator + Clone> RecordIn<A> {
 impl<A: Allocator> RecordIn<A> {
     /// A driver must return the choices of its pending proposal, including the
     /// exact number of lowered and unused values when a mutation changes shape.
-    pub(crate) fn check_prefix(&self, prefix: &[u64]) {
+    pub(crate) fn check_prefix(&self, prefix: &[u64]) -> Result<(), &'static str> {
         let mut lowered = 0usize;
         for (choice, &value) in self.choices.iter().zip(prefix) {
             lowered += usize::from(value > choice.most);
-            assert_eq!(choice.value, value.min(choice.most), "blaze-sim: replay value changed");
+            if choice.value != value.min(choice.most) {
+                return Err("blaze-sim: replay value changed");
+            }
         }
-        assert_eq!(self.clamped, count(lowered), "blaze-sim: incorrect clamped count");
-        assert_eq!(
-            self.unused, count(prefix.len().saturating_sub(self.choices.len())),
-            "blaze-sim: incorrect unused count"
-        );
+        if self.clamped != count(lowered) {
+            return Err("blaze-sim: incorrect clamped count");
+        }
+        if self.unused != count(prefix.len().saturating_sub(self.choices.len())) {
+            return Err("blaze-sim: incorrect unused count");
+        }
+        Ok(())
+    }
+
+    fn significant_choices(&self) -> &[Choice] {
+        let mut choices = self.choices.as_slice();
+        while let Some((last, rest)) = choices.split_last() {
+            if last.value != 0 {
+                break;
+            }
+            choices = rest;
+        }
+        choices
     }
 
     /// The values of `choices`, trailing zeros cut, into `out` (cleared first), a list in the
@@ -142,16 +157,8 @@ impl<A: Allocator> RecordIn<A> {
     #[blaze::nonblocking]
     pub fn values_in<B: Allocator>(&self, out: &mut blaze_own::Vec<u64, B>) {
         out.clear();
-        let mut kept = self.choices.len();
-        while kept > 0 && self.choices[kept - 1].value == 0 {
-            kept -= 1;
-        }
-        if let Some(slice) = self.choices.get(..kept) {
-            let mut i = 0;
-            while i < slice.len() {
-                out.push(slice[i].value);
-                i += 1;
-            }
+        for choice in self.significant_choices() {
+            out.push(choice.value);
         }
     }
 
@@ -161,16 +168,8 @@ impl<A: Allocator> RecordIn<A> {
     #[blaze::nonblocking]
     pub fn values_into(&self, out: &mut Vec<u64>) {
         out.clear();
-        let mut kept = self.choices.len();
-        while kept > 0 && self.choices[kept - 1].value == 0 {
-            kept -= 1;
-        }
-        if let Some(slice) = self.choices.get(..kept) {
-            let mut i = 0;
-            while i < slice.len() {
-                out.push(slice[i].value);
-                i += 1;
-            }
+        for choice in self.significant_choices() {
+            out.push(choice.value);
         }
     }
 }
@@ -286,13 +285,12 @@ impl State {
     }
 
     fn start(&mut self, prefix: &[u64], tail: Tail) {
-        self.span_epoch = self.span_epoch.checked_add(1).expect("tape span epoch exhausted");
+        // Only equality across a live span matters, never the ordering of epochs.
+        self.span_epoch = self.span_epoch.wrapping_add(1);
         self.prefix.clear();
-        self.prefix.reserve(prefix.len());
-        let mut i = prefix.len();
-        while i > 0 {
-            i -= 1;
-            self.prefix.push(prefix[i]);
+        self.prefix.reserve(prefix.len().min(4096));
+        for &value in prefix.iter().rev() {
+            self.prefix.push(value);
         }
         self.tail = tail;
         self.choices.clear();
@@ -313,7 +311,7 @@ impl State {
     fn next_given(&mut self, most: u64) -> Option<u64> {
         let given = self.prefix.pop()?;
         if given > most {
-            self.clamped += 1;
+            self.clamped = self.clamped.saturating_add(1);
             Some(most)
         } else {
             Some(given)
@@ -345,7 +343,7 @@ fn count(len: usize) -> u32 {
     reason = "a count of elements, `usize` to `u64`, widens on every target blaze builds"
 )]
 pub(crate) fn list_stop_one_in(min: usize, max: usize) -> u64 {
-    (((max - min) / 2 + 1) as u64).clamp(2, MOST_STOP_ONE_IN)
+    ((max.saturating_sub(min) / 2 + 1) as u64).clamp(2, MOST_STOP_ONE_IN)
 }
 
 /// The lock a tape's handles share. It is only ever tried: a second draw while one is under way
@@ -359,11 +357,12 @@ struct OnlyTried;
 
 impl Yield for OnlyTried {
     fn yield_now(&self) {
-        unreachable!("the tape's lock waited: it is only ever tried (`Tape::with`)")
+        core::hint::spin_loop();
     }
 }
 
 /// The handle every part of a case draws from. `Clone` is the same tape.
+/// Concurrent draws panic to report a nondeterministic test case.
 #[derive(Clone)]
 pub struct Tape {
     state: Shared,
@@ -410,7 +409,7 @@ impl Tape {
     fn make(prefix: &[u64], tail: Tail, most_choices: u32, recording: Recording) -> Tape {
         let root = Root::default();
         let mut state = State {
-            prefix: blaze_own::Vec::with_capacity_in(prefix.len(), root),
+            prefix: blaze_own::Vec::new_in(root),
             tail: Tail::Calm,
             most_choices,
             choices: blaze_own::Vec::new_in(root),
@@ -583,7 +582,9 @@ impl Tape {
         self.with(FINISH, |state| {
             let end = state.drawn();
             for &open in &state.open {
-                state.spans[open].end = end;
+                if let Some(span) = state.spans.get_mut(open) {
+                    span.end = end;
+                }
             }
             state.open.clear();
             into.choices.clear();
@@ -630,7 +631,7 @@ impl Tape {
         reason = "a length widened from `usize` to `u64` for the draw, and the draw, below that length, back to `usize`, where it fits"
     )]
     pub fn index(&self, len: usize, label: &'static str) -> usize {
-        self.below(len as u64, label) as usize
+        usize::try_from(self.below(len as u64, label)).unwrap_or(len.saturating_sub(1))
     }
 
     /// In `start..end`, or `start` when the range is empty; calm is `start`.
@@ -694,9 +695,14 @@ impl Tape {
             let len = rest.len();
             // The low `len` bytes all ones: the most a draw of `len` bytes is.
             let mut ones = [0u8; WORD];
-            ones[..len].fill(u8::MAX);
+            for byte in ones.iter_mut().take(len) {
+                *byte = u8::MAX;
+            }
             let mask = u64::from_le_bytes(ones);
-            rest.copy_from_slice(&self.draw(label, mask, |r| r & mask).to_le_bytes()[..len]);
+            let bytes = self.draw(label, mask, |r| r & mask).to_le_bytes();
+            for (dst, src) in rest.iter_mut().zip(bytes) {
+                *dst = src;
+            }
         }
     }
 
@@ -713,7 +719,8 @@ impl Tape {
                 for at in 1..items.len() {
                     let reach = at as u64;
                     let moved = self.draw(label, reach, |r| reach - r % (reach + 1));
-                    items.swap(at, at - moved as usize);
+                    let moved = usize::try_from(moved).unwrap_or(at);
+                    items.swap(at, at - moved);
                 }
                 return;
             }
@@ -721,10 +728,11 @@ impl Tape {
         for at in (1..items.len()).rev() {
             let reach = at as u64;
             let moved = self.draw(label, reach, |r| reach - r % (reach + 1));
-            let other = at - moved as usize;
+            let moved = usize::try_from(moved).unwrap_or(at);
+            let other = at - moved;
             #[cfg(test)]
             let other =
-                if self.plant == Plant::ShuffleSwapsWithValue { moved as usize } else { other };
+                if self.plant == Plant::ShuffleSwapsWithValue { moved } else { other };
             items.swap(at, other);
         }
     }
@@ -758,7 +766,8 @@ impl Tape {
             // A nested panic caught by the body can leave descendants on top.
             // Close those too so a shrink never deletes draws past this span.
             while let Some(open) = state.open.pop() {
-                state.spans[open].end = end;
+                let Some(span) = state.spans.get_mut(open) else { return false };
+                span.end = end;
                 if open == index {
                     return true;
                 }
@@ -821,7 +830,7 @@ impl Tape {
         assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
         let stop = list_stop_one_in(min, max);
         // std's `Vec`: what `vec` hands the test (the crate's `implicit_allocator` note).
-        let mut out = Vec::with_capacity(min);
+        let mut out = Vec::with_capacity(min.min(4096));
         // Bounded by `max`, and past `min` each turn draws, so a recorded tape's bound holds it.
         while out.len() < max {
             if out.len() >= min && !self.more(stop, label) {
@@ -912,10 +921,13 @@ impl Tape {
             return;
         }
         // Formatted before the lock is taken: a `Display` may be anything.
-        let text = std::fmt::format(text);
+        let mut rendered = String::new();
+        if core::fmt::write(&mut rendered, text).is_err() {
+            rendered.push_str("<note formatting failed>");
+        }
         self.with(NOTE, |state| {
             let at = state.drawn();
-            state.notes.push(Note { at, text });
+            state.notes.push(Note { at, text: rendered });
         });
     }
 
@@ -1090,7 +1102,7 @@ macro_rules! unsigned {
             }
 
             fn from_ordered(ordered: u128) -> $t {
-                ordered as $t
+                <$t>::try_from(ordered & <$t>::MAX.to_ordered()).unwrap_or(<$t>::MAX)
             }
 
             /// `int_in` over the whole type, which with `edge-first` reads the table first.
@@ -1110,11 +1122,11 @@ macro_rules! signed {
             const SIGNED: bool = true;
 
             fn to_ordered(self) -> u128 {
-                (self as i128 as u128) ^ SIGN
+                u128::from_ne_bytes((self as i128).to_ne_bytes()) ^ SIGN
             }
 
             fn from_ordered(ordered: u128) -> $t {
-                (ordered ^ SIGN) as i128 as $t
+                <$t>::from_ne_bytes(<$u>::from_ordered(ordered ^ SIGN).to_ne_bytes())
             }
 
             /// With `edge-first`, an edge value of the whole signed type first (about one draw in
@@ -1133,7 +1145,8 @@ macro_rules! signed {
                     return <$t>::from_ordered(edge);
                 }
                 let zigzag = <$u>::from_ordered(tape.ordered_in(0, <$u>::MAX.to_ordered(), label));
-                ((zigzag >> 1) as $t) ^ -((zigzag & 1) as $t)
+                let magnitude = <$t>::from_ne_bytes((zigzag >> 1).to_ne_bytes());
+                if zigzag & 1 == 0 { magnitude } else { !magnitude }
             }
         }
     )*};

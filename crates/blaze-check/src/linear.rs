@@ -33,7 +33,7 @@ pub trait Spec: Clone + Eq + Hash {
 pub const MAX_OPS: usize = 64;
 
 struct Event<S: Spec> {
-    thread: u8,
+    thread: usize,
     op: S::Op,
     ret: S::Ret,
     /// Its call and return in the order the run made them, for the listing and outside a model.
@@ -48,9 +48,9 @@ impl<S: Spec> Event<S> {
     /// `self` returned before `later` was called.
     fn precedes(&self, later: &Event<S>) -> bool {
         match (self.clocks, later.clocks) {
-            (Some((_, returned)), Some((seen, _))) => seen.get(self.thread as usize) >= returned,
+            (Some((_, returned)), Some((seen, _))) => seen.get(self.thread) >= returned,
             (None, None) => self.done < later.call,
-            (Some(_), None) | (None, Some(_)) => unreachable!("one execution per history"),
+            (Some(_), None) | (None, Some(_)) => crate::fail("blaze-check: mixed history clocks"),
         }
     }
 }
@@ -69,17 +69,17 @@ struct Log<S: Spec> {
 impl<S: Spec> Log<S> {
     fn tick(&mut self) -> u32 {
         let at = self.clock;
-        self.clock = at.checked_add(1).expect("blaze-check: history clock exhausted");
+        self.clock = at.checked_add(1).unwrap_or_else(|| crate::fail("blaze-check: history clock exhausted"));
         at
     }
 
-    fn complete(&self) {
+    fn complete(&self) -> Result<(), &'static str> {
         // Each published operation contributes two ticks. A pending call contributes
         // one, or two if its result is still being cloned for publication.
-        assert_eq!(
-            self.clock as usize, self.events.len() * 2,
-            "blaze-check: history has unfinished operations"
-        );
+        if self.events.len().checked_mul(2) != Some(self.clock as usize) {
+            return Err("blaze-check: history has unfinished operations");
+        }
+        Ok(())
     }
 }
 
@@ -105,14 +105,20 @@ impl<S: Spec> History<S> {
     where
         S::Ret: Clone,
     {
-        let seen = rt::with(|rt| (rt.current(), rt.threads[rt.current()].clock));
+        let seen = rt::with(|rt| {
+            let thread = rt.current();
+            rt.thread(thread).map(|it| (thread, it.clock))
+        }).transpose().unwrap_or_else(|why| crate::fail(why));
         let epoch = rt::current().map(|(_, epoch)| epoch);
         let call = {
             let mut log = self.log.lock();
             if log.clock == 0 {
                 log.epoch = epoch;
             }
-            assert_eq!(log.epoch, epoch, "blaze-check: clear history between executions");
+            if log.epoch != epoch {
+                drop(log);
+                crate::fail("blaze-check: clear history between executions");
+            }
             log.tick()
         };
         let ret = run(&op);
@@ -121,12 +127,12 @@ impl<S: Spec> History<S> {
         // released before does.
         let returned = rt::with(|rt| {
             let thread = rt.tick();
-            rt.threads[thread].clock.get(thread)
-        });
+            rt.thread(thread).map(|it| it.clock.get(thread))
+        }).transpose().unwrap_or_else(|why| crate::fail(why));
         let (thread, clocks) = match (seen, returned) {
-            (Some((thread, seen)), Some(returned)) => (thread as u8, Some((seen, returned))),
+            (Some((thread, seen)), Some(returned)) => (thread, Some((seen, returned))),
             (None, None) => (0, None),
-            (Some(_), None) | (None, Some(_)) => unreachable!("operation changed execution"),
+            (Some(_), None) | (None, Some(_)) => crate::fail("blaze-check: operation changed execution"),
         };
         // clone: an operation's return value, once per recorded operation
         let event = Event { thread, op, ret: ret.clone(), call, done, clocks };
@@ -139,14 +145,22 @@ impl<S: Spec> History<S> {
     /// Called inside a model, the panic is a finding with the schedule that made the history.
     #[track_caller]
     pub fn check(&self, init: S) {
+        if let Err(why) = self.try_check(init) {
+            crate::fail(why);
+        }
+    }
+
+    #[track_caller]
+    fn try_check(&self, init: S) -> Result<(), String> {
         let mut log = self.log.lock();
-        log.complete();
+        log.complete()?;
         let events = &mut log.events;
-        assert!(
-            events.len() <= MAX_OPS,
-            "blaze-check: a history of {} operations; `linear` checks up to {MAX_OPS}",
-            events.len()
-        );
+        if events.len() > MAX_OPS {
+            return Err(format!(
+                "blaze-check: a history of {} operations; `linear` checks up to {MAX_OPS}",
+                events.len()
+            ));
+        }
         events.sort_unstable_by_key(|it| it.call);
         let before: Vec<u64> = events
             .iter()
@@ -161,29 +175,30 @@ impl<S: Spec> History<S> {
             .collect();
         // alloc: the memo, once per check
         let mut memo = Memo { seen: Vec::new(), first: BTreeMap::new() };
-        let root = memo.insert(0, init).expect("an empty memo holds nothing");
-        if !linearizable(events, &before, 0, root, &mut memo) {
-            panic!(
+        let root = memo.insert(0, init)?.ok_or("blaze-check: duplicate initial memo state")?;
+        if !linearizable(events, &before, 0, root, &mut memo)? {
+            return Err(format!(
                 "blaze-check: not linearizable: no order of these operations, each placed after \
                  every one whose return happens before its call, gives these results on the \
                  sequential model (at {}):\n{}",
                 Location::caller(),
                 Listing(events)
-            );
+            ));
         }
+        Ok(())
     }
 
     /// Forgets the recorded operations, for a history reused across calls.
     /// Requires all recorded operations to have finished.
     pub fn clear(&self) {
         let mut log = self.log.lock();
-        log.complete();
+        log.complete().unwrap_or_else(|why| crate::fail(why));
         log.events.clear();
         log.clock = 0;
     }
 }
 
-const NONE: u32 = u32::MAX;
+const NONE: usize = usize::MAX;
 
 /// The (operations done, state) pairs the search has reached (Lowe's memo). Each state is
 /// stored once, moved in: `first` maps a pair's hash to the newest pair with that hash in
@@ -191,10 +206,10 @@ const NONE: u32 = u32::MAX;
 /// its index, so a step clones its parent's state once (to apply the operation to), where a set
 /// of pairs needs a second clone to keep one while the search goes on with the other.
 struct Memo<S> {
-    seen: Vec<(u64, S, u32)>,
+    seen: Vec<(u64, S, usize)>,
     /// Keyed by the pair's hash, so an ordered map needs no hasher of its own. The model
     /// checker sits below blaze-hash (whose table is checked by it), so it cannot use its maps.
-    first: BTreeMap<u64, u32>,
+    first: BTreeMap<u64, usize>,
 }
 
 /// The memo's hash of a pair: a multiply and fold per word. Pairs with one hash are told apart
@@ -223,24 +238,19 @@ impl Hasher for Mix {
 
 impl<S: Spec> Memo<S> {
     /// Adds the pair; its index, or `None` if it is there already.
-    #[expect(
-        blaze::narrowed_len,
-        reason = "the memo chains states by u32 index: a search past 2^32 states needs a typed \
-                  refusal from the linearizability check"
-    )]
-    fn insert(&mut self, done: u64, state: S) -> Option<u32> {
+    fn insert(&mut self, done: u64, state: S) -> Result<Option<usize>, &'static str> {
         let mut mix = Mix(0);
         (done, &state).hash(&mut mix);
         let hash = mix.finish();
-        let at = u32::try_from(self.seen.len()).expect("a memo of fewer than 2^32 states");
-        assert_ne!(at, NONE, "blaze-check: linearization memo indices exhausted");
+        let at = self.seen.len();
         match self.first.entry(hash) {
             Entry::Occupied(mut head) => {
                 let mut cursor = *head.get();
                 while cursor != NONE {
-                    let (seen_done, seen_state, next) = &self.seen[cursor as usize];
+                    let (seen_done, seen_state, next) = self.seen.get(cursor)
+                        .ok_or("blaze-check: invalid memo chain")?;
                     if *seen_done == done && *seen_state == state {
-                        return None;
+                        return Ok(None);
                     }
                     cursor = *next;
                 }
@@ -252,7 +262,7 @@ impl<S: Spec> Memo<S> {
                 slot.insert(at);
             }
         }
-        Some(at)
+        Ok(Some(at))
     }
 }
 
@@ -263,30 +273,32 @@ fn linearizable<S: Spec>(
     events: &[Event<S>],
     before: &[u64],
     done: u64,
-    state: u32,
+    state: usize,
     memo: &mut Memo<S>,
-) -> bool {
+) -> Result<bool, &'static str> {
     let all = if events.len() == MAX_OPS { u64::MAX } else { (1u64 << events.len()) - 1 };
     if done == all {
-        return true;
+        return Ok(true);
     }
-    for (at, event) in events.iter().enumerate() {
-        if done & (1 << at) != 0 || before[at] & !done != 0 {
+    for (at, (event, &required)) in events.iter().zip(before).enumerate() {
+        if done & (1 << at) != 0 || required & !done != 0 {
             continue;
         }
         // clone: a search node's state, one per child (the memo keeps the parent's)
-        let mut next = memo.seen[state as usize].1.clone();
+        let mut next = memo.seen.get(state)
+            .ok_or("blaze-check: missing linearization state")?
+            .1.clone();
         if next.apply(&event.op) != event.ret {
             continue;
         }
         let done = done | (1 << at);
-        if let Some(next) = memo.insert(done, next) {
-            if linearizable(events, before, done, next, memo) {
-                return true;
+        if let Some(next) = memo.insert(done, next)? {
+            if linearizable(events, before, done, next, memo)? {
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 struct Listing<'a, S: Spec>(&'a [Event<S>]);
