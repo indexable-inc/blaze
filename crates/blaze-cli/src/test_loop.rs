@@ -361,12 +361,12 @@ impl<'r> Current<'_, 'r> {
     }
 
     fn path_of(&self, test: TestId) -> Result<&'r str, LoopError> {
-        Ok(self.asked[self.row_of(test)? as usize].path)
+        self.asked.get(self.row_of(test)? as usize).map(|row| row.path).ok_or(LoopError::UnknownTest { test })
     }
 
     fn owner(&self, test: TestId) -> Result<SuiteId, LoopError> {
         match self.owners {
-            Some(owners) => Ok(owners[self.row_of(test)? as usize]),
+            Some(owners) => owners.get(self.row_of(test)? as usize).copied().ok_or(LoopError::UnknownTest { test }),
             None => Ok(self.suite),
         }
     }
@@ -718,7 +718,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             };
             with alloc = self.alloc { asked.push(Asked { test: *id, path: row.path, ignore: row.ignore, should_panic, bench: row.bench }); }
             with alloc = self.alloc {
-                by_id.push((*id, at as u32));
+                let row = u32::try_from(at).map_err(|_| ReportError::TooMany { count: ids.len() })?;
+                by_id.push((*id, row));
             }
         }
         by_id.sort_unstable();

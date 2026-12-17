@@ -88,9 +88,7 @@ pub(crate) fn walked<'f, #[blaze::linear] P: bstd::fs::Rights>(cx: &Cx, root: &D
     let arena = frame.arena();
     let mut names: FrameTexts<'f> = FrameTexts::new();
     let mut dirs: Vec<bool, &'f Frame> = Vec::new_in(frame);
-    if let Some(tree) = crate::source_tree::active_source_tree()
-        && !tree.has_disk_backing()
-    {
+    if let Some(tree) = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing()) {
         match tree.list_dir(at) {
             crate::source_tree::Lookup::Hit(Some(entries)) => {
                 for (name, is_dir) in entries {
@@ -149,10 +147,10 @@ pub(crate) fn folder_now(
         return Ok((ABSENT, None, ContentId([0; 32])));
     };
     let kept = old.filter(|old| !old.absent()).and_then(|old| old.stamp.map(|was| (was, old.id)));
-    if let (Some(now), Some((was, id))) = (stamp, kept)
-        && now == was
-    {
-        return Ok((0, Some(now), id));
+    if let (Some(now), Some((was, id))) = (stamp, kept) {
+        if now == was {
+            return Ok((0, Some(now), id));
+        }
     }
     let entries = walked(cx, root, dir, place, frame)?;
     let (flags, id) = listing_id(entries.as_ref().map(Listing::entries));
@@ -161,7 +159,7 @@ pub(crate) fn folder_now(
 
 /// Whether `path` is the folder `dir` or beneath it ("" is the checkout's root: everything).
 fn beneath(dir: &str, path: &str) -> bool {
-    dir.is_empty() || path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+    dir.is_empty() || path == dir || path.strip_prefix(dir).map_or(false, |rest| rest.starts_with('/'))
 }
 
 /// Whether the [`LeafKind::MacroFiles`] row of the crate at `dir` stands today, with no file of
@@ -329,11 +327,14 @@ pub(crate) fn copy_standing_rows(followed: &crate::sweep::Followed<'_>, dir: &st
     let mut pending: Vec<(LeafKind, u8, &str, Option<Stamp>, ContentId), &Frame> = Vec::new_in(frame);
     for leaf in from.rows.iter() {
         let path = from.path(leaf);
-        match leaf.kind {
-            LeafKind::MacroFiles if path == dir => {}
-            LeafKind::MacroFile | LeafKind::MacroFolder if beneath(dir, path) => {}
-            _ => continue,
-        }
+        let included = match leaf.kind {
+            LeafKind::MacroFiles => path == dir,
+            LeafKind::MacroFile | LeafKind::MacroFolder => beneath(dir, path),
+            LeafKind::Slot | LeafKind::Manifest | LeafKind::Listing | LeafKind::HomeListing
+            | LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat
+            | LeafKind::ScriptGit | LeafKind::DepProbes => false,
+        };
+        if !included { continue; }
         if existing.insert((leaf.kind, path)) {
             pending.push((leaf.kind, leaf.flags | crate::sweep::POST_GRAPH_MACRO, path, leaf.stamp, leaf.id));
         }
@@ -369,10 +370,10 @@ pub(crate) fn empty_closure_digest() -> ContentId {
 pub(crate) fn closure_digest(present: &[(&str, ContentId)], dirs: &[&str]) -> ContentId {
     let mut h = blaze_ids::Hasher::new(MACRO_FILES_DIGEST_DOMAIN);
     for &dir in dirs.iter() {
-        if let Ok(at) = present.binary_search_by(|(path, _)| (*path).cmp(dir))
-            && let Some((_, id)) = present.get(at)
-        {
-            h.part(dir.as_bytes()).update(&id.0);
+        if let Ok(at) = present.binary_search_by(|(path, _)| (*path).cmp(dir)) {
+            if let Some((_, id)) = present.get(at) {
+                h.part(dir.as_bytes()).update(&id.0);
+            }
         }
     }
     h.finish()
@@ -416,11 +417,9 @@ pub(crate) fn read_script_files(
         }
     }
     let script_rel = script_root.trim_start_matches("./");
-    if let Some((parent, _)) = script_rel.rsplit_once('/')
-        && !parent.is_empty()
-        && parent != "src"
-        && !parent.starts_with("src/")
-    {
+    if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|(parent, _)| {
+        !parent.is_empty() && *parent != "src" && !parent.starts_with("src/")
+    }) {
         let mut stack: std::vec::Vec<String, Global> = std::vec::Vec::new_in(Global);
         stack.push(String::from(parent));
         while let Some(dir_rel) = stack.pop() {
@@ -467,9 +466,7 @@ fn under_in<'f>(dir: &str, rel: &str, frame: &'f Frame) -> blaze_own::String<&'f
 fn digest_input(cx: &Cx, root: &Dir<bstd::fs::ReadOnly>, path: &str, bytes: &mut Bytes<'_>) -> Result<(), CliError> {
     let path = Path::new(path)?;
     bytes.clear();
-    if let Some(tree) = crate::source_tree::active_source_tree()
-        && !tree.has_disk_backing()
-    {
+    if let Some(tree) = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing()) {
         let read = tree.read_file(path.as_str(), bytes)
             .map_err(|why| CliError::MacroFiles(MacroFilesError::ReadStopped { at: String::from(path.as_str()), why }))?;
         return match read {
@@ -522,11 +519,9 @@ pub(crate) fn script_files_digest_in_dir<'f>(
         }
     }
     let script_rel = script_root.trim_start_matches("./");
-    if let Some((parent, _)) = script_rel.rsplit_once('/')
-        && !parent.is_empty()
-        && parent != "src"
-        && !parent.starts_with("src/")
-    {
+    if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|(parent, _)| {
+        !parent.is_empty() && *parent != "src" && !parent.starts_with("src/")
+    }) {
         let mut stack: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
         stack.push(blaze_own::String::from_str_in(parent, scratch));
         while let Some(dir_rel) = stack.pop() {

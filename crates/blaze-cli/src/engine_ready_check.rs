@@ -96,7 +96,7 @@ fn unit_of(one: &Outlined<'_>, name: Name) -> Option<ContentId> {
     one.made.as_ref().ok().and_then(|record| {
         record.parts.iter().find_map(|part| match (part.name == name, part.locate) {
             (true, Locate::Source(source)) => Some(source),
-            _ => None,
+            (false, _) | (true, Locate::File { .. } | Locate::Key(_)) => None,
         })
     })
 }
@@ -321,10 +321,10 @@ impl<'a, 'f> Sunk<'a, 'f> {
 /// The drive's stop as the command's error: a kind's [`Refusal::Host`] is the typed error that
 /// kind kept (rule 19), any other the driver's own, copied into the command's heap.
 pub(crate) fn stopped(error: blaze_engine::ready::Error<'_>, sunk: &mut Sunk<'_, '_>, heap: SharedAlloc<'static>) -> CliError {
-    if let blaze_engine::ready::Error::Refused { name, refusal: Refusal::Host { .. } } = &error
-        && let Some(kept) = sunk.failure(*name)
-    {
-        return EngineCheckError::from(kept).into();
+    if let blaze_engine::ready::Error::Refused { name, refusal: Refusal::Host { .. } } = &error {
+        if let Some(kept) = sunk.failure(*name) {
+            return EngineCheckError::from(kept).into();
+        }
     }
     EngineCheckError::Ready(error.detach_in(heap)).into()
 }

@@ -177,25 +177,27 @@ fn bounded_deadline(cx: &Cx, clock: &WaitClock<'_>, limit: Duration) -> Deadline
 pub(crate) fn encode_expansions_v2<'a>(
     expansions: &blaze_own::cap::BTreeMap<LibKey, &str>,
     origins: &blaze_own::cap::BTreeMap<LibKey, &[u8]>,
-) -> crate::guarded::Scratch<'a, u8> using alloc: Alloc<'a> {
-    let count = expansions.len();
-    let table_len = EXPANSIONS_V2_HEADER + count * EXPANSIONS_V2_ROW;
-    let mut payload_len = 0usize;
+) -> Option<crate::guarded::Scratch<'a, u8>> using alloc: Alloc<'a> {
+    let count = u32::try_from(expansions.len()).ok()?;
+    let table_len = expansions.len().checked_mul(EXPANSIONS_V2_ROW)?.checked_add(EXPANSIONS_V2_HEADER)?;
+    let mut cursor = u32::try_from(table_len).ok()?;
+    let mut end = table_len;
     for (call, text) in expansions.iter() {
-        payload_len += text.len() + origins.get(call).map_or(0, |b| b.len());
+        end = end.checked_add(text.len())?.checked_add(origins.get(call).map_or(0, |b| b.len()))?;
     }
-    let mut out = crate::guarded::Scratch::with_capacity(table_len + payload_len);
+    u32::try_from(end).ok()?;
+    isize::try_from(end).ok()?;
+    let mut out = crate::guarded::Scratch::with_capacity(end);
     out.extend_from_slice(&EXPANSIONS_V2_MAGIC);
-    out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
-    let mut cursor = table_len;
+    out.extend_from_slice(&count.to_le_bytes());
     for (call, text) in expansions.iter() {
         let orig = origins.get(call).copied().unwrap_or(&[]);
-        let text_off = u32::try_from(cursor).unwrap_or(u32::MAX);
-        let text_len = u32::try_from(text.len()).unwrap_or(u32::MAX);
-        cursor += text.len();
-        let orig_off = u32::try_from(cursor).unwrap_or(u32::MAX);
-        let orig_len = u32::try_from(orig.len()).unwrap_or(u32::MAX);
-        cursor += orig.len();
+        let text_off = cursor;
+        let text_len = u32::try_from(text.len()).ok()?;
+        cursor = cursor.checked_add(text_len)?;
+        let orig_off = cursor;
+        let orig_len = u32::try_from(orig.len()).ok()?;
+        cursor = cursor.checked_add(orig_len)?;
         out.extend_from_slice(&call.0.0);
         out.extend_from_slice(&text_off.to_le_bytes());
         out.extend_from_slice(&text_len.to_le_bytes());
@@ -207,7 +209,7 @@ pub(crate) fn encode_expansions_v2<'a>(
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(orig);
     }
-    out
+    Some(out)
 }
 
 pub(crate) fn validate_expansions_v2(bytes: &[u8]) -> Result<(), &'static str> {
@@ -215,7 +217,7 @@ pub(crate) fn validate_expansions_v2(bytes: &[u8]) -> Result<(), &'static str> {
         return Err("invalid native sysroot expansions.bin header");
     }
     let count = usize::try_from(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]))
-        .unwrap_or(usize::MAX);
+        .map_err(|_| "native sysroot expansion count exceeds usize")?;
     let table_end = count
         .checked_mul(EXPANSIONS_V2_ROW)
         .and_then(|n| n.checked_add(EXPANSIONS_V2_HEADER))
@@ -263,10 +265,7 @@ pub(crate) fn lookup_mapped_expansion_v2<'a>(
                 let origins = if orig_bytes.is_empty() {
                     Some((&[][..], &[][..]))
                 } else {
-                    Some(
-                        blaze_scope::expansion_origins::split(orig_bytes)
-                            .unwrap_or((&[][..], &[][..])),
-                    )
+                    Some(blaze_scope::expansion_origins::split(orig_bytes).ok()?)
                 };
                 return Some(LoadedExpansion { text, origins });
             }
@@ -435,11 +434,11 @@ fn encode_expansions_v2_to_stage_names(
     };
     for (sorted_idx, &u) in order.iter().enumerate() {
         if let Some(slot) = rank.get_mut(u) {
-            *slot = u32::try_from(sorted_idx).unwrap_or(u32::MAX);
+            *slot = u32::try_from(sorted_idx).ok()?;
         }
     }
 
-    let blob_len: usize = calls.iter().map(|c| c.call_part.len()).sum();
+    let blob_len = calls.iter().try_fold(0usize, |sum, c| sum.checked_add(c.call_part.len()))?;
     let _ = u32::try_from(blob_len).ok()?;
     let keys_bytes = n_rec.checked_mul(32)?;
     let dir_cap = 16usize
@@ -459,15 +458,15 @@ fn encode_expansions_v2_to_stage_names(
     let mut at = 0u32;
     for (c, &u) in calls.iter().zip(call_to_unique.iter()) {
         dir_bytes.extend_from_slice(&c.call.0.0);
-        let r = usize::try_from(u).ok().and_then(|idx| rank.get(idx).copied()).unwrap_or(0);
+        let r = *rank.get(usize::try_from(u).ok()?)?;
         dir_bytes.extend_from_slice(&r.to_le_bytes());
-        let text_len = u32::try_from(c.text.len()).unwrap_or(0);
-        let col_len = u32::try_from(c.column.len()).unwrap_or(0);
-        let part_len = u32::try_from(c.call_part.len()).unwrap_or(0);
+        let text_len = u32::try_from(c.text.len()).ok()?;
+        let col_len = u32::try_from(c.column.len()).ok()?;
+        let part_len = u32::try_from(c.call_part.len()).ok()?;
         for word in [text_len, col_len, at, part_len] {
             dir_bytes.extend_from_slice(&word.to_le_bytes());
         }
-        at = at.saturating_add(part_len);
+        at = at.checked_add(part_len)?;
     }
     for c in calls.iter() {
         dir_bytes.extend_from_slice(c.call_part);
@@ -645,13 +644,13 @@ fn decode_stage_names_expansions_to_v2(
                 orig_map.0.insert(entry.call, &[][..]);
             } else {
                 let mut joined: OwnVec<u8, Bump<'_>> =
-                    OwnVec::with_capacity_in(entry.call_part.len() + rec.column.len(), bump);
+                    OwnVec::with_capacity_in(entry.call_part.len().checked_add(rec.column.len())?, bump);
                 joined.extend_from_slice(entry.call_part);
                 joined.extend_from_slice(rec.column);
                 orig_map.0.insert(entry.call, joined.into_bump_slice());
             }
         }
-        encode_expansions_v2(&exp_map.0, &orig_map.0)
+        encode_expansions_v2(&exp_map.0, &orig_map.0)?
     };
     Some(Mapping::copy(encoded.as_slice()))
 }
@@ -664,10 +663,12 @@ fn encode_sysroot_meta<'a>(
     unresolved: u32,
     handed_deps: &[(CrateItemKey, ContentId)],
     alloc: Alloc<'a>,
-) -> crate::guarded::Scratch<'a, u8> {
+) -> Result<crate::guarded::Scratch<'a, u8>, &'static str> {
     with alloc = alloc {
-        let count = u32::try_from(handed_deps.len()).unwrap_or(u32::MAX);
-        let mut out = crate::guarded::Scratch::with_capacity(SYSROOT_META_HEADER + handed_deps.len() * SYSROOT_META_ROW);
+        let count = u32::try_from(handed_deps.len()).map_err(|_| "sysroot dependency count exceeds u32")?;
+        let len = handed_deps.len().checked_mul(SYSROOT_META_ROW).and_then(|n| n.checked_add(SYSROOT_META_HEADER))
+            .filter(|&n| isize::try_from(n).is_ok()).ok_or("sysroot metadata exceeds address space")?;
+        let mut out = crate::guarded::Scratch::with_capacity(len);
         out.extend_from_slice(&SYSROOT_META_MAGIC);
         out.extend_from_slice(&unresolved.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
@@ -675,7 +676,7 @@ fn encode_sysroot_meta<'a>(
             out.extend_from_slice(&dep_key.0.0);
             out.extend_from_slice(&dep_digest.0);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1008,7 +1009,7 @@ impl CrateFlightLead {
             if guard
                 .in_flight
                 .get(&self.key)
-                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                .map_or(false, |cur| Arc::ptr_eq(cur, &self.flight))
             {
                 guard.in_flight.remove(&self.key);
             }
@@ -1026,7 +1027,7 @@ impl Drop for CrateFlightLead {
                 if guard
                     .in_flight
                     .get(&self.key)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                    .map_or(false, |cur| Arc::ptr_eq(cur, &self.flight))
                 {
                     guard.in_flight.remove(&self.key);
                 }
@@ -1637,7 +1638,13 @@ fn load_sysroot_crate_from_disk(
     key: CrateItemKey,
 ) -> Option<SharedSysrootCrate> {
     let key_hex_buf = hex_bytes_buf(&key.0.0);
-    let key_hex = core::str::from_utf8(&key_hex_buf).expect("ASCII hex");
+    let key_hex = match core::str::from_utf8(&key_hex_buf) {
+        Ok(key) => key,
+        Err(error) => {
+            std::eprintln!("blaze: invalid native sysroot key encoding: {error}");
+            return None;
+        }
+    };
     let dir = sysroot_dir.join(key_hex);
     match read_snapshot(sysroot_dir, &dir, key) {
         Ok(entry) => Some(entry),
@@ -1660,7 +1667,7 @@ fn read_snapshot(
     for item in entries {
         let item = item.map_err(|e| SnapshotError::Read("directory entry", e))?;
         let name = item.file_name();
-        let known = name.to_str().is_some_and(|s| s == MANIFEST_FILE || SECTION_FILES.contains(&s));
+        let known = name.to_str().map_or(false, |s| s == MANIFEST_FILE || SECTION_FILES.contains(&s));
         if !known || !item.file_type().map_err(|e| SnapshotError::Read("file type", e))?.is_file() {
             return Err(SnapshotError::Unexpected(name));
         }
@@ -1730,7 +1737,8 @@ fn publish_sysroot_crate_to_disk(
         return Err(std::string::String::from("empty native sysroot exports, names or items"));
     }
     let key_hex_buf = hex_bytes_buf(&entry.key.0.0);
-    let key_hex = core::str::from_utf8(&key_hex_buf).expect("ASCII hex");
+    let key_hex = core::str::from_utf8(&key_hex_buf).map_err(|error| std::format!("invalid native sysroot key encoding: {error}"))?;
+    let meta = encode_sysroot_meta(entry.unresolved, &entry.handed_deps, alloc)?;
     let final_dir = sysroot_dir.join(key_hex);
     if final_dir.try_exists().map_err(|e| std::format!("inspect {}: {e}", final_dir.display()))? {
         return read_snapshot(sysroot_dir, &final_dir, entry.key)
@@ -1751,7 +1759,6 @@ fn publish_sysroot_crate_to_disk(
             Err(e) => return Err(std::format!("create {}: {e}", path.display())),
         }
     };
-    let meta = encode_sysroot_meta(entry.unresolved, &entry.handed_deps, alloc);
     let sections = [
         Some(entry.exports.bytes()), Some(entry.read.bytes()), Some(entry.names.bytes()),
         Some(entry.items.bytes()), Some(entry.links.bytes()), Some(meta.as_slice()),
@@ -1825,6 +1832,44 @@ struct SysrootPar<'c> {
     cx: &'c Cx,
     workers: core::num::NonZeroU32,
     shared: SharedAlloc<'static>,
+    failure: BlazeLock<Option<std::string::String>>,
+}
+
+impl SysrootPar<'_> {
+    // Scratch hooks are infallible. Record a refused frame for the solve boundary
+    // and let the caller own the work until the failed solve can return its error.
+    fn scratch(
+        &self,
+        key: &'static std::thread::LocalKey<RefCell<Option<Frame>>>,
+        reserve: impl FnOnce() -> Result<Frame, blaze_mem::MemError>,
+        keep: usize,
+        work: impl FnOnce(&Frame),
+    ) -> Scratch {
+        let used = key.with(|slot| -> Result<(), blaze_mem::MemError> {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                let frame = reserve()?;
+                work(&frame);
+                return Ok(());
+            };
+            let frame = match *slot {
+                Some(ref mut frame) => frame,
+                None => slot.insert(reserve()?),
+            };
+            work(frame);
+            frame.reset();
+            if frame.committed() > keep {
+                frame.trim(keep);
+            }
+            Ok(())
+        });
+        match used {
+            Ok(()) => Scratch::Reset,
+            Err(error) => {
+                self.failure.lock().get_or_insert_with(|| std::format!("reserve native sysroot scratch: {error}"));
+                Scratch::Kept
+            }
+        }
+    }
 }
 
 impl Par for SysrootPar<'_> {
@@ -1873,13 +1918,18 @@ impl Par for SysrootPar<'_> {
             failed.get_or_insert(why);
         }
         if let Some(why) = failed {
-            panic!("native sysroot: parallel map of {n} items failed: {why}");
+            self.failure.lock().get_or_insert_with(|| std::format!("parallel map of {n} items failed: {why}"));
         }
         out.reserve(n);
         for (idx, slot) in slots.into_iter().enumerate() {
             match slot.into_inner() {
                 Some(v) => out.push(v),
-                None => panic!("native sysroot: parallel map item {idx} missing after join"),
+                // Par::map requires one T per input and gives no failure channel. A worker
+                // that unwound mid-call cannot be replayed or replaced with an invented T.
+                None => {
+                    let failure = self.failure.lock().take();
+                    panic!("native sysroot: parallel map item {idx} missing after join: {failure:?}");
+                }
             }
         }
     }
@@ -1977,13 +2027,11 @@ impl Par for SysrootPar<'_> {
         for (idx, slot) in slots.into_iter().enumerate() {
             let parsed = match slot {
                 Some(file) => file,
-                None => {
-                    let Some(&(path, text)) = files.get(idx) else {
-                        continue;
-                    };
-                    let file_defaults = edition::default_extensions_for_path(path, defaults);
-                    SharedOutline::parse_with_defaults(text, edition, file_defaults, heap)
-                }
+                None => return Err(blaze_scope::resolve::NamesError::OutlineWorker {
+                    krate,
+                    path: files.get(idx).map_or(krate, |(path, _)| *path),
+                    why: "native sysroot outline worker returned no result",
+                }),
             };
             out.push(parsed.into_frame(alloc));
         }
@@ -1991,61 +2039,13 @@ impl Par for SysrootPar<'_> {
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
-        let used = SYSROOT_CALL_SCRATCH.with(|slot| {
-            let Ok(mut guard) = slot.try_borrow_mut() else {
-                return false;
-            };
-            if guard.is_none() {
-                let frame = Frame::with_reserve(SYSROOT_CALL_SCRATCH_RESERVE, Tag::Expand)
-                    .unwrap_or_else(|e| panic!("native sysroot call scratch frame: {e:?}"));
-                *guard = Some(frame);
-            }
-            let local = guard.as_mut().expect("sysroot call scratch initialized");
-            {
-                let erased = Erased::new(&*local);
-                work(erased.arena());
-            }
-            local.reset();
-            if local.committed() > SYSROOT_CALL_SCRATCH_KEEP {
-                local.trim(SYSROOT_CALL_SCRATCH_KEEP);
-            }
-            true
-        });
-        if !used {
-            let local = Frame::with_reserve(SYSROOT_CALL_SCRATCH_RESERVE, Tag::Expand)
-                .unwrap_or_else(|e| panic!("native sysroot reentrant call scratch frame: {e:?}"));
-            let erased = Erased::new(&local);
-            work(erased.arena());
-        }
-        Scratch::Reset
+        self.scratch(&SYSROOT_CALL_SCRATCH, || Frame::with_reserve(SYSROOT_CALL_SCRATCH_RESERVE, Tag::Expand),
+            SYSROOT_CALL_SCRATCH_KEEP, |frame| work(Erased::new(frame).arena()))
     }
 
     fn solve_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
-        let used = SYSROOT_SOLVE_SCRATCH.with(|slot| {
-            let Ok(mut guard) = slot.try_borrow_mut() else {
-                return false;
-            };
-            if guard.is_none() {
-                let frame = Frame::new(Tag::Nameres)
-                    .unwrap_or_else(|e| panic!("native sysroot solve scratch frame: {e:?}"));
-                *guard = Some(frame);
-            }
-            let local = guard.as_mut().expect("sysroot solve scratch initialized");
-            {
-                let erased = Erased::new(&*local);
-                work(erased.handle());
-            }
-            local.reset();
-            local.trim(0);
-            true
-        });
-        if !used {
-            let local = Frame::new(Tag::Nameres)
-                .unwrap_or_else(|e| panic!("native sysroot reentrant solve scratch frame: {e:?}"));
-            let erased = Erased::new(&local);
-            work(erased.handle());
-        }
-        Scratch::Reset
+        self.scratch(&SYSROOT_SOLVE_SCRATCH, || Frame::new(Tag::Nameres), 0,
+            |frame| work(Erased::new(frame).handle()))
     }
 
     fn track_by_place(&self) -> bool {
@@ -2087,16 +2087,16 @@ impl<'a> SourceTexts<'a> for SysrootCrateSources<'a> {
     }
 }
 
-fn count_non_member_unresolved(names: &blaze_scope::resolve::CrateNames<'_>) -> u32 {
-    let mut count = u32::try_from(names.notes.len()).unwrap_or(u32::MAX);
+fn count_non_member_unresolved(names: &blaze_scope::resolve::CrateNames<'_>) -> Result<u32, &'static str> {
+    let mut count = u32::try_from(names.notes.len()).map_err(|_| "host sysroot note count exceeds u32")?;
     for r in names.done.values() {
         for error in r.scope.as_ref().errors.iter() {
             if matches!(error, ScopeError::Import { .. } | ScopeError::Macro { .. }) {
-                count = count.saturating_add(1);
+                count = count.checked_add(1).ok_or("host sysroot unresolved count exceeds u32")?;
             }
         }
     }
-    count
+    Ok(count)
 }
 
 #[expect(clippy::too_many_arguments, reason = "single host-sysroot crate solve with explicit inputs and shared prepares")]
@@ -2111,7 +2111,7 @@ fn resolve_one_sysroot_crate<'tc>(
     per_crate_workers: core::num::NonZeroU32,
     shared: SharedAlloc<'static>,
 ) -> Result<SharedSysrootCrate, std::string::String> {
-    let tc = &tc_crates[at];
+    let tc = tc_crates.get(at).ok_or_else(|| std::format!("invalid sysroot crate index {at}"))?;
     let frame = Frame::with_reserve(SYSROOT_CRATE_FRAME_RESERVE, Tag::Nameres)
         .map_err(|e| std::format!("reserve sysroot frame for `{}`: {e:?}", tc.name))?;
     let par_workers = usize::try_from(per_crate_workers.get().min(cx.workers())).unwrap_or(1);
@@ -2160,7 +2160,7 @@ fn resolve_one_sysroot_crate<'tc>(
     for ((slot, id), give) in sys_ids.iter_mut().zip(all_sysroot).zip(given) {
         if let Some(id) = id {
             if give {
-                *slot = Some(CrateId(u32::try_from(place(id)).unwrap_or(u32::MAX)));
+                *slot = Some(CrateId(u32::try_from(place(id)).map_err(|_| "sysroot dependency index exceeds u32")?));
             } else if id == at {
                 // Updated below once final `local_globals.len()` is known.
                 *slot = Some(CrateId(u32::MAX));
@@ -2180,14 +2180,17 @@ fn resolve_one_sysroot_crate<'tc>(
         bin_exes: BinNames::NONE,
         meta: None,
     };
-    let env = CrateEnv::of(facts, alloc).ok();
+    let env = Some(CrateEnv::of(facts, alloc).map_err(|e| std::format!("host sysroot crate environment: {e}"))?);
     let sources = SysrootCrateSources {
-        pack: tc_packs[at],
+        pack: *tc_packs.get(at).ok_or_else(|| std::format!("missing pack for host sysroot crate {}", tc.name))?,
         prefix: tc.shown_from,
         env,
         bump: read_bump,
     };
-    let par = SysrootPar { cx, workers: per_crate_workers, shared };
+    let par = SysrootPar {
+        cx, workers: per_crate_workers, shared,
+        failure: BlazeLock::new("native_sysroot.solve_failure", None),
+    };
     let resolve_opts =
         ResolveOpts { write_inner: false, parallel_bump, par_workers: effective_workers };
 
@@ -2196,7 +2199,7 @@ fn resolve_one_sysroot_crate<'tc>(
     let mut globals_by_key = blaze_own::BTreeMap::new_in(bump);
     let (done, handed_deps) = loop {
         tries += 1;
-        let me = u32::try_from(local_globals.len()).unwrap_or(u32::MAX);
+        let me = u32::try_from(local_globals.len()).map_err(|_| "sysroot crate index exceeds u32")?;
         let resolve_slot = |idx: usize| -> Option<CrateId> {
             match (sys_ids[idx], all_sysroot[idx]) {
                 (_, Some(id)) if id == at => Some(CrateId(me)),
@@ -2216,19 +2219,20 @@ fn resolve_one_sysroot_crate<'tc>(
         let mut handed_vec: std::vec::Vec<(CrateItemKey, ContentId)> =
             std::vec::Vec::with_capacity(local_globals.len());
         for &g in local_globals.iter() {
-            let (dep_key, dep_exports) = &done_exports[g];
+            let dependency = tc_crates.get(g).ok_or_else(|| std::format!("sysroot {} dependency index {g} out of range", tc.name))?;
+            let (dep_key, dep_exports) = done_exports.get(g).ok_or_else(|| std::format!("missing export slot for sysroot crate {}", dependency.name))?;
             if dep_exports.bytes().is_empty() {
                 return Err(std::format!(
                     "host sysroot `{}` requested unresolved dependency `{}`",
                     tc.name,
-                    tc_crates[g].name
+                    dependency.name
                 ));
             }
             let proof = VerifiedExports::check_header(dep_exports.bytes()).map_err(|e| {
                 std::format!(
                     "host sysroot `{}` dependency `{}` exports header invalid: {e:?}",
                     tc.name,
-                    tc_crates[g].name
+                    dependency.name
                 )
             })?;
             with alloc = alloc { verified_deps.push(proof); }
@@ -2246,7 +2250,7 @@ fn resolve_one_sysroot_crate<'tc>(
             cfg: tc.cfg,
             script: None,
         };
-        match resolve_crate_verified_with(
+        let resolved = crate::work::unwinding_msg(|| resolve_crate_verified_with(
             &local_input,
             verified_deps.as_slice(),
             local_sysroot,
@@ -2256,7 +2260,11 @@ fn resolve_one_sysroot_crate<'tc>(
             shared_prepares.prepares(),
             resolve_opts,
             bump,
-        ) {
+        ), shared).map_err(|why| std::format!("host sysroot crate {}: {}", tc.name, why.as_str()))?;
+        if let Some(why) = par.failure.lock().take() {
+            return Err(std::format!("resolving host sysroot crate {}: {why}", tc.name));
+        }
+        match resolved {
             Ok(done) => {
                 handed_vec.sort_unstable();
                 handed_vec.dedup();
@@ -2317,10 +2325,10 @@ fn resolve_one_sysroot_crate<'tc>(
                 o_map.0.insert(*call, orig);
             }
         }
-        encode_expansions_v2(&e_map.0, &o_map.0)
+        encode_expansions_v2(&e_map.0, &o_map.0).ok_or_else(|| std::format!("host sysroot expansion offsets exceed u32 for {}", tc.name))?
     };
     let expansions = SharedExpansions::ReadyV2(Mapping::copy(exp_v2.as_slice()));
-    let unresolved = count_non_member_unresolved(done.names);
+    let unresolved = count_non_member_unresolved(done.names)?;
 
     Ok(SharedSysrootCrate {
         key: tc.key,
@@ -2356,6 +2364,9 @@ fn resolve_missing_sysroot_crates<'tc>(
 ) -> Result<std::vec::Vec<SharedSysrootCrate>, std::string::String> {
     let tc_crates = tc.crates();
     let n = tc_crates.len();
+    if entries.len() != n {
+        return Err(std::format!("expected {n} host sysroot entries, got {}", entries.len()));
+    }
     let mut tc_packs: std::vec::Vec<PackView<'_>> = std::vec::Vec::with_capacity(n);
     for c in tc_crates {
         let pack = PackView::open_verified(tc.pack(c))
@@ -2377,9 +2388,9 @@ fn resolve_missing_sysroot_crates<'tc>(
         seen_deps.sort_unstable();
         seen_deps.dedup();
         for d in seen_deps {
-            if d != at && d < n {
-                dependents[d].push(at);
-                blocked[at] = blocked[at].saturating_add(1);
+            if d != at {
+                dependents.get_mut(d).ok_or_else(|| std::format!("sysroot {} dependency index {d} out of range", c.name))?.push(at);
+                blocked[at] = blocked[at].checked_add(1).ok_or("sysroot dependency count exceeds u32")?;
             }
         }
     }
@@ -2590,10 +2601,18 @@ fn resolve_missing_sysroot_crates<'tc>(
             ));
         }
         run_worker(cx);
+        let mut failed = None;
         for h in handles {
-            let _ = h.join(cx);
+            if let Err(why) = h.join(cx) {
+                failed.get_or_insert(why);
+            }
         }
-        let _ = scope.join(cx);
+        if let Err(why) = scope.join(cx) {
+            failed.get_or_insert(why);
+        }
+        if let Some(why) = failed {
+            return Err(std::format!("host sysroot DAG worker failed: {why}"));
+        }
     }
 
     let q = queue.into_inner();
@@ -2880,7 +2899,7 @@ mod tests {
             origs.0.insert(k1, &[][..]);
             origs.0.insert(k2, &[][..]);
 
-            encode_expansions_v2(&exps.0, &origs.0)
+            encode_expansions_v2(&exps.0, &origs.0).expect("fixture expansions fit the wire format")
         };
         let workers = core::num::NonZeroU32::new(2).expect("2");
         let (dir_bytes, extras, _out) = encode_expansions_v2_to_stage_names(
@@ -3049,7 +3068,7 @@ mod tests {
             let mut origs = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
             exps.0.insert(k1, "pub const CORE_VAL: u32 = 7;");
             origs.0.insert(k1, &[][..]);
-            encode_expansions_v2(&exps.0, &origs.0)
+            encode_expansions_v2(&exps.0, &origs.0).expect("fixture expansions fit the wire format")
         };
 
         let domain = "test stage names exp domain";

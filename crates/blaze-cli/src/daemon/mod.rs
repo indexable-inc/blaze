@@ -178,7 +178,7 @@ fn send(stream: &mut UnixStream, frame: &Frame) -> io::Result<()> {
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        left = &left[n..];
+        left = left.get(n..).ok_or(io::ErrorKind::InvalidData)?;
     }
     Ok(())
 }
@@ -241,7 +241,7 @@ fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<Frame> {
         if n == 0 {
             return Err(invalid(ProtocolError::UnexpectedEof));
         }
-        if let (_, Some(frame)) = decoder.feed(&buffer[..n]).map_err(invalid)? {
+        if let (_, Some(frame)) = decoder.feed(buffer.get(..n).ok_or(io::ErrorKind::InvalidData)?).map_err(invalid)? {
             return Ok(frame);
         }
     }
@@ -280,12 +280,12 @@ fn route(argv: &[String]) -> io::Result<Option<Route>> {
     }
     // Only a leading JSON object is a command spec. A --grants value can
     // itself be JSON and belongs to the ordinary flag parser.
-    if command.get(1).is_some_and(|word| word.trim_start().starts_with('{')) {
+    if command.get(1).map_or(false, |word| word.trim_start().starts_with('{')) {
         return Ok(None);
     }
     // --stats arms the invoking runtime's exit report before dispatch.
     // run_io has no such report, so forwarding would profile the client wait.
-    for word in &command[1..] {
+    for word in command.iter().skip(1) {
         let flag = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
         if flag.starts_with("--internal") || flag.starts_with("--__")
             || matches!(flag,
@@ -315,7 +315,7 @@ fn route(argv: &[String]) -> io::Result<Option<Route>> {
     if flags.jit || (flags.subcommand == "run" && flags.dir.and_then(crate::pkg_picker::parse_tilde_query).is_some()) {
         return Ok(None);
     }
-    if flags.dir.is_some_and(blaze_fetch::remote_spec::is_any_remote_spec) {
+    if flags.dir.map_or(false, blaze_fetch::remote_spec::is_any_remote_spec) {
         use crate::grant_spec::{GrantsInput, classify_grants_input};
         if flags.grants_specs.iter().any(|spec| !matches!(
             classify_grants_input(spec), Ok(GrantsInput::FilePath(_) | GrantsInput::InlineJson(_))
@@ -394,8 +394,8 @@ pub(super) fn dispatch(
             let code = watch::in_request(request, || {
                 run_request(child, &out, &err, &output.token(), |cx, child| run(cx, child, args, heap, (&out, &err)))
             });
-            std::env::set_current_dir("/").expect("blazed cannot release request cwd");
-            Ok(i32::from(code))
+            std::env::set_current_dir("/").map_err(|error| io::Error::other(format!("blazed cannot release request cwd: {error}")))?;
+            code.map(i32::from)
         }))
     })?;
     Ok(Some(Status::OK))

@@ -61,7 +61,7 @@ fn sanitize_package_name<'f>(stem: &str, frame: &'f Frame) -> OwnString<&'f Fram
     }
     let trimmed = raw.as_str().trim_matches(|c| c == '-' || c == '_');
     let mut out = OwnString::with_capacity_in(trimmed.len() + 7, frame);
-    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_alphabetic() {
+    if !trimmed.as_bytes().first().map_or(false, u8::is_ascii_alphabetic) {
         out.push_str("script-");
         if trimmed.is_empty() {
             out.push_str("main");
@@ -98,45 +98,45 @@ pub(crate) fn synthesize<'f>(stem: &str, is_bl: bool, raw_text: &str, frame: &'f
     }
 
     let mut out_lines: OwnVec<&str, &'f Frame> = OwnVec::with_capacity_in(lines.len(), frame);
-    let mut idx = 0usize;
+    let mut remaining = lines.as_slice();
 
     // 1. Optional `#!...` shebang on line 0 (blanked to preserve line numbers).
-    if lines.first().is_some_and(|first| first.starts_with("#!") && !first.starts_with("#![")) {
-        out_lines.push("");
-        idx = 1;
+    if let Some((&first, rest)) = remaining.split_first() {
+        if first.starts_with("#!") && !first.starts_with("#![") {
+            out_lines.push("");
+            remaining = rest;
+        }
     }
 
     // Preserve blank lines before frontmatter.
-    while idx < lines.len() && lines[idx].trim().is_empty() {
-        out_lines.push(lines[idx]);
-        idx += 1;
+    while let Some((&line, rest)) = remaining.split_first() {
+        if !line.trim().is_empty() {
+            break;
+        }
+        out_lines.push(line);
+        remaining = rest;
     }
 
     // 2. Optional RFC 3424 frontmatter: `---` (3+ dashes) ... matching closing dashes.
     let mut frontmatter = OwnString::new_in(frame);
-    if idx < lines.len() {
-        let trimmed = lines[idx].trim();
-        if trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-') {
-            let fence = trimmed;
-            if let Some(rel_close) = lines[idx + 1..].iter().position(|l| l.trim() == fence) {
-                let close = idx + 1 + rel_close;
-                for line in &lines[idx + 1..close] {
+    if let Some((&first, rest)) = remaining.split_first() {
+        let fence = first.trim();
+        if fence.len() >= 3 && fence.bytes().all(|b| b == b'-') {
+            let mut parts = rest.splitn(2, |line| line.trim() == fence);
+            if let (Some(body), Some(after)) = (parts.next(), parts.next()) {
+                out_lines.push("");
+                for line in body {
                     frontmatter.push_str(line);
                     frontmatter.push('\n');
-                }
-                // Blank out the entire frontmatter block so diagnostics keep exact line numbers.
-                for _ in idx..=close {
                     out_lines.push("");
                 }
-                idx = close + 1;
+                out_lines.push("");
+                remaining = after;
             }
         }
     }
 
-    while idx < lines.len() {
-        out_lines.push(lines[idx]);
-        idx += 1;
-    }
+    out_lines.extend(remaining.iter().copied());
 
     let mut source = OwnString::with_capacity_in(raw_text.len(), frame);
     for (i, line) in out_lines.iter().enumerate() {

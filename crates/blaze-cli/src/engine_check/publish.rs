@@ -164,7 +164,7 @@ pub(super) fn publish<'a>(
     for name in names {
         if let Some(key) = records.get(name)? {
             rows.push((name, key));
-        } else if answer.row_facts(name).map_err(EngineError::from)?.is_some_and(|row| {
+        } else if answer.row_facts(name).map_err(EngineError::from)?.map_or(false, |row| {
             !(row.failed || (name.kind == Kind::Signature && row.out == crate::engine_heads::no_units_out(name)))
         }) {
             return Err(super::EngineCheckError::MissingRecord { name }.into());
@@ -179,8 +179,11 @@ pub(super) fn publish<'a>(
     let count = if old.is_empty() {
         shard_count_for_items(rows.len())
     } else {
-        u32::try_from(old.len()).ok().filter(|count| count.is_power_of_two())
-            .ok_or_else(|| CliError::Text { what: "invalid standing Names/Heads shard count" })?
+        let count = u32::try_from(old.len()).map_err(|_| CliError::Text { what: "Names/Heads shard count exceeds u32" })?;
+        if !count.is_power_of_two() {
+            return Err(CliError::Text { what: "invalid standing Names/Heads shard count" });
+        }
+        count
     };
     let mut partitions = SVec::with_capacity_in(count as usize, alloc);
     partitions.resize_with(count as usize, || SVec::new_in(alloc));
@@ -195,12 +198,13 @@ pub(super) fn publish<'a>(
             Some(bytes) => Head::new(*name, bytes, world.part(*key)),
             None => standing.head(cx, store, *name, *key)?,
         };
-        if let Some(part) = part && !matches!(part.locate, Locate::Source(_)) {
+        if matches!(part, Some(part) if !matches!(part.locate, Locate::Source(_))) {
             return Err(CliError::Text { what: "Signature semantic dependency is not a content key" });
         }
         updated.push((item, hash, payload));
         let id = shard_index_for_key(item, count);
-        partitions[id.0 as usize].push((*name, payload, part, previous));
+        let partition = partitions.get_mut(id.0 as usize).ok_or(CliError::Text { what: "invalid Names/Heads shard index" })?;
+        partition.push((*name, payload, part, previous));
     }
     let local = Alloc::from(alloc);
     let mut dirty = SMap::new_in(alloc);
@@ -243,13 +247,13 @@ pub(super) fn publish<'a>(
                 Some(base) => base.header(name).map_err(crate::engine_answer::page_error)?.and_then(|header| header.record),
                 None => None,
             };
-            if let Some(key) = base
-                && standing.head(cx, store, name, key)?.previous == Some(shard)
-            {
-                records.changes.insert(name, Some(key));
-            } else {
-                rewrite = true;
+            if let Some(key) = base {
+                if standing.head(cx, store, name, key)?.previous == Some(shard) {
+                    records.changes.insert(name, Some(key));
+                    continue;
+                }
             }
+            rewrite = true;
         }
         if rewrite {
             let written = groups::publish(cx, store, shard, &members, local, |name, key| {
@@ -282,16 +286,17 @@ pub(super) fn reopen<'a, 'm>(
     let mut verified = SVec::new_in(alloc);
     let Some(base) = base else { return Ok((frames, verified)) };
     let Some(keys) = store.named(directory)? else { return Ok((frames, verified)) };
-    if !keys.len().is_multiple_of(32) || keys.len() < 64 {
+    let (keys, tail) = keys.as_chunks::<32>();
+    if !tail.is_empty() || keys.len() < 2 {
         return Err(CliError::Text { what: "invalid workspace shard directory" });
     }
-    if !keys.chunks_exact(32).any(|key| key == base.0.0) {
+    if !keys.contains(&base.0.0) {
         return Ok((frames, verified));
     }
     // from_existing_shards_in orders validated frames by their shard index.
     let index = frame_index_key(base);
-    for bytes in keys.chunks_exact(32).filter(|key| *key != base.0.0 && *key != index.0.0) {
-        let key = Key(ContentId(bytes.try_into().expect("one content ID")));
+    for &bytes in keys.iter().filter(|key| **key != base.0.0 && **key != index.0.0) {
+        let key = Key(ContentId(bytes));
         let held = store.get(cx, key)?.ok_or_else(|| CliError::Text { what: "workspace shard missing from the standing answer" })?;
         if frame_key(held.bytes) != key {
             return Err(CliError::Text { what: "workspace shard digest disagrees with the standing answer" });
@@ -306,7 +311,7 @@ pub(super) fn reopen<'a, 'm>(
 /// still binds this answer and its export index to exactly the verified frames.
 pub(super) fn same_directory(directory: &[u8], root: Key, index: Key, frames: &[Key]) -> bool {
     let (keys, tail) = directory.as_chunks::<32>();
-    tail.is_empty() && keys.len() == frames.len() + 2
+    tail.is_empty() && keys.len().checked_sub(2) == Some(frames.len())
         && keys.binary_search(&root.0.0).is_ok() && keys.binary_search(&index.0.0).is_ok()
         && keys.iter().filter(|key| **key != root.0.0 && **key != index.0.0).eq(frames.iter().map(|key| &key.0.0))
 }

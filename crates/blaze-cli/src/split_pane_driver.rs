@@ -164,7 +164,7 @@ impl HudTelemetrySampler {
     /// Samples host per-core CPU deltas and child process footprint/CPU/I/O/threads when at least
     /// [`TELEMETRY_SAMPLE_MS`] ms have elapsed since the previous sample.
     fn poll_sample(&mut self, now_ms: u64) -> Option<RunTelemetry> {
-        if self.last_sample_ms.is_some_and(|ms| now_ms.saturating_sub(ms) < TELEMETRY_SAMPLE_MS) {
+        if self.last_sample_ms.map_or(false, |ms| now_ms.saturating_sub(ms) < TELEMETRY_SAMPLE_MS) {
             return None;
         }
         let elapsed_ms = self.last_sample_ms.map_or(0, |prev| now_ms.saturating_sub(prev));
@@ -241,7 +241,7 @@ impl SplitPaneDriver {
         let stdout_tty = out.is_terminal();
         let stderr_tty = err.is_terminal();
         let allowed = split_pane_allowed(var, stdout_tty, stderr_tty);
-        let no_color = var("NO_COLOR").is_some_and(|v| !v.is_empty());
+        let no_color = var("NO_COLOR").map_or(false, |v| !v.is_empty());
         let host_tty = Fd::new(1);
         let size = blaze_sys::tty::get_winsize(host_tty)
             .ok()

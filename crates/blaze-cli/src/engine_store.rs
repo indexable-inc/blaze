@@ -158,7 +158,7 @@ pub(crate) fn children<A: core::alloc::Allocator + Copy>(
     let extra_count = put.extras.map_or(0, |e| e.records.len());
     let sidecar_count = put.sidecars.len();
     let mut beside = blaze_own::Vec::with_capacity_in(extra_count + sidecar_count, alloc);
-    if extra_count > 0 || sidecar_count > 0 || put.extras.is_some_and(|e| e.calls > 0) {
+    if extra_count > 0 || sidecar_count > 0 || put.extras.map_or(false, |e| e.calls > 0) {
         if let Some(extras) = put.extras {
             let (mut written, mut skipped) = (0u32, 0u32);
             for (key, bytes) in extras.records.iter() {
@@ -223,9 +223,17 @@ pub(crate) fn put_all(cx: &Cx, store: &mut CommandStore<'_, '_, impl blaze_core:
             }
             PutHead::Build(Some(listing)) => {
                 let mut paths = std::vec::Vec::with_capacity_in(listing.paths.len(), alloc);
-                paths.extend(listing.paths.iter().map(|&(name, at, to, module)| PathOf { name, path: &listing.path_bytes[at as usize..to as usize], module }));
+                for &(name, at, to, module) in listing.paths.iter() {
+                    let invalid = CliError::Text { what: "invalid path range in a record listing" };
+                    let (Ok(at), Ok(to)) = (usize::try_from(at), usize::try_from(to)) else { return Err(invalid) };
+                    let path = listing.path_bytes.get(at..to).ok_or(invalid)?;
+                    paths.push(PathOf { name, path, module });
+                }
                 let mut findings = std::vec::Vec::with_capacity_in(listing.findings.len(), alloc);
-                findings.extend(listing.findings.iter().map(|&(rule, start, end, at, to)| Finding { rule, start, end, message: &listing.messages[at..to] }));
+                for &(rule, start, end, at, to) in listing.findings.iter() {
+                    let message = listing.messages.get(at..to).ok_or(CliError::Text { what: "invalid message range in a record listing" })?;
+                    findings.push(Finding { rule, start, end, message });
+                }
                 let listed = blaze_drive::record::Listed { parts: listing.parts, paths: &paths, findings: &findings };
                 built = blaze_drive::record::write_listed_head(put.name, put.source, put.out, put.reads, &listed, put.payload.len(), alloc);
                 &built
@@ -277,18 +285,20 @@ pub(crate) fn outline_from<A: core::alloc::Allocator + Copy>(name: Name, key: Ke
         made.parts.reserve_exact(parts.len());
         made.parts.extend(parts);
     }
+    let invalid = || OutlineBack::Unreadable { name, key, why: None };
     let path_count = view.paths().size_hint().0;
     if path_count > 0 {
         made.paths.reserve_exact(path_count);
         let mut path_bytes = 0usize;
         for path in view.paths() {
-            path_bytes += path.path.len();
+            path_bytes = path_bytes.checked_add(path.path.len()).ok_or_else(invalid)?;
         }
+        u32::try_from(path_bytes).map_err(|_| invalid())?;
         made.path_bytes.reserve_exact(path_bytes);
         for path in view.paths() {
-            let at = u32::try_from(made.path_bytes.len()).unwrap_or(u32::MAX);
+            let at = u32::try_from(made.path_bytes.len()).map_err(|_| invalid())?;
             made.path_bytes.extend_from_slice(path.path);
-            let end = u32::try_from(made.path_bytes.len()).unwrap_or(u32::MAX);
+            let end = u32::try_from(made.path_bytes.len()).map_err(|_| invalid())?;
             made.paths.push((path.name, at, end, path.module));
         }
     }
@@ -297,7 +307,7 @@ pub(crate) fn outline_from<A: core::alloc::Allocator + Copy>(name: Name, key: Ke
         made.findings.reserve_exact(finding_count);
         let mut msg_bytes = 0usize;
         for finding in view.findings() {
-            msg_bytes += finding.message.len();
+            msg_bytes = msg_bytes.checked_add(finding.message.len()).ok_or_else(invalid)?;
         }
         made.messages.reserve_exact(msg_bytes);
         for finding in view.findings() {
@@ -479,11 +489,11 @@ impl Ledger {
     /// counted when written.
     pub(crate) fn put_extra(&mut self, stage: Stage, key: Key, bytes: &[u8], put: blaze_keyed::store::Put) {
         self.put_sidecar(stage, key, bytes, put);
-        if put == blaze_keyed::store::Put::Written
-            && let Some(line) = self.extras.get_mut(stage.index())
-        {
-            line.puts += 1;
-            line.bytes += u64::try_from(bytes.len()).unwrap_or(0);
+        if put == blaze_keyed::store::Put::Written {
+            if let Some(line) = self.extras.get_mut(stage.index()) {
+                line.puts += 1;
+                line.bytes += u64::try_from(bytes.len()).unwrap_or(0);
+            }
         }
     }
 

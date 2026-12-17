@@ -258,19 +258,19 @@ fn page_key(digest: ExtentId) -> Key {
 pub(crate) fn bundle_records(
     entry: BundleDirEntry,
     raw: &[u8],
-) -> Result<impl Iterator<Item = (ContentId, Tag, &[u8])>, ProfileCliError> {
-    let index_len = usize::try_from(entry.record_count).ok()
-        .and_then(|n| n.checked_mul(ENTRY))
-        .ok_or_else(|| ProfileCliError::Input("bundle index size overflow"))?;
-    let end = raw.len().checked_sub(FOOTER)
-        .ok_or_else(|| ProfileCliError::Input("bundle segment missing footer"))?;
-    let start = end.checked_sub(index_len)
-        .ok_or_else(|| ProfileCliError::Input("bundle segment missing index"))?;
-    Ok(raw[start..end].chunks_exact(ENTRY).map(move |row| {
-        let record = Entry::decode(row).expect("verified BLPS index entry");
-        let at = usize::try_from(record.at).expect("verified BLPS offset fits the slice");
-        let len = usize::try_from(record.len).expect("verified BLPS payload fits the slice");
-        (record.key, record.tag, &raw[at..at + len])
+) -> Result<impl Iterator<Item = Result<(ContentId, Tag, &[u8]), ProfileCliError>>, ProfileCliError> {
+    let count = usize::try_from(entry.record_count).map_err(|_| ProfileCliError::Input("bundle record count overflow"))?;
+    let index_len = count.checked_mul(ENTRY).ok_or(ProfileCliError::Input("bundle index size overflow"))?;
+    let end = raw.len().checked_sub(FOOTER).ok_or(ProfileCliError::Input("bundle segment missing footer"))?;
+    let start = end.checked_sub(index_len).ok_or(ProfileCliError::Input("bundle segment missing index"))?;
+    let index = raw.get(start..end).ok_or(ProfileCliError::Input("invalid bundle index range"))?;
+    Ok(index.chunks_exact(ENTRY).map(move |row| {
+        let record = Entry::decode(row).map_err(ProfileCliError::Input)?;
+        let at = usize::try_from(record.at).map_err(|_| ProfileCliError::Input("bundle record offset overflow"))?;
+        let len = usize::try_from(record.len).map_err(|_| ProfileCliError::Input("bundle record length overflow"))?;
+        let limit = at.checked_add(len).ok_or(ProfileCliError::Input("bundle record end overflow"))?;
+        let payload = raw.get(at..limit).filter(|_| limit <= start).ok_or(ProfileCliError::Input("bundle record outside payload"))?;
+        Ok((record.key, record.tag, payload))
     }))
 }
 
@@ -491,7 +491,8 @@ pub(crate) fn install_bzex01_via_range_transport<'id, D: Driver>(
     let mut pages = Vec::new_in(heap);
     let mut executable_len = 0u64;
     let mut collect = |entry: BundleDirEntry, raw: &[u8]| -> Result<(), ProfileCliError> {
-        for (key, tag, payload) in bundle_records(entry, raw)? {
+        for row in bundle_records(entry, raw)? {
+            let (key, tag, payload) = row?;
             let executable_index = executable_page_index(key, tag);
             if tag == EXECUTABLE_PAGE_TAG {
                 if executable_index.is_none() || payload.is_empty() {
@@ -551,7 +552,7 @@ fn ensure_dir(cx: &Cx, home: &Dir<ReadWrite>, path: &str) -> Result<(), ProfileC
     let path = Path::new(path)?;
     match home.make_dir(cx, &path, Durable::Yes) {
         Ok(_) => Ok(()),
-        Err(error) if error.kind == FsKind::Exists && home.stat(cx, &path)?.is_some_and(|meta| meta.dir) => Ok(()),
+        Err(error) if error.kind == FsKind::Exists && home.stat(cx, &path)?.map_or(false, |meta| meta.dir) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }

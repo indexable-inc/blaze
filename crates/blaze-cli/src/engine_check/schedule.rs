@@ -24,7 +24,7 @@ fn private_function(view: blaze_surface::FileItemsView<'_>, entry: blaze_surface
         && !(item.parent.is_none() && entry.name == "main")
         && view.attrs(item).len() == 0
         && item.parent.is_none_or(|parent| {
-            view.item(parent).is_some_and(|entry| entry.item.kind() == blaze_surface::ItemKind::Module)
+            view.item(parent).map_or(false, |entry| entry.item.kind() == blaze_surface::ItemKind::Module)
         })
 }
 
@@ -161,29 +161,29 @@ impl Tasks {
         spans.clear();
         heads.clear();
         let mut mean = 1;
-        if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name)
-            && let Ok(record) = &outlined[at].made
-        {
-            let view = crate::engine_tasks::outline_items(record)?;
-            let mut total = 0u64;
-            for entry in view.items() {
-                let item = entry.item;
-                let body = u64::from(item.body.unwrap_or(item.range).len()).max(1);
-                total += body;
-                spans.insert(item.range.start, (u64::from(item.signature.len()).max(1), body));
-            }
-            mean = (total / (view.len() as u64).max(1)).max(1);
-            for part in record.parts.iter().filter(|p| matches!(p.name.kind, Kind::Signature | Kind::BodyCheck)) {
-                parts.insert(part.name, part.place);
-            }
-            // The first cfg holder keeps the base name. Only additional holders need
-            // view hashing. Build one collision index only if an extra view is needed.
-            if plan.iter().any(|p| p.name.kind == Kind::BodyCheck && !parts.contains_key(&p.name)) {
-                let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, *self.views.allocator()));
-                for &(_, _, c) in &self.producers[producers.clone()] {
-                    let view = *self.views[c].get_or_insert_with(|| index.view(c));
-                    for part in record.parts.iter().filter(|p| p.name.kind == Kind::BodyCheck) {
-                        parts.insert(at_view(part.name, UnitView::At(view)), part.place);
+        if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name) {
+            if let Ok(record) = &outlined[at].made {
+                let view = crate::engine_tasks::outline_items(record)?;
+                let mut total = 0u64;
+                for entry in view.items() {
+                    let item = entry.item;
+                    let body = u64::from(item.body.unwrap_or(item.range).len()).max(1);
+                    total = total.checked_add(body).ok_or(CliError::Text { what: "outline body size overflow" })?;
+                    spans.insert(item.range.start, (u64::from(item.signature.len()).max(1), body));
+                }
+                mean = (total / (view.len() as u64).max(1)).max(1);
+                for part in record.parts.iter().filter(|p| matches!(p.name.kind, Kind::Signature | Kind::BodyCheck)) {
+                    parts.insert(part.name, part.place);
+                }
+                // The first cfg holder keeps the base name. Only additional holders need
+                // view hashing. Build one collision index only if an extra view is needed.
+                if plan.iter().any(|p| p.name.kind == Kind::BodyCheck && !parts.contains_key(&p.name)) {
+                    let index = self.view_index.get_or_insert_with(|| UnitViews::new(&self.list, *self.views.allocator()));
+                    for &(_, _, c) in &self.producers[producers.clone()] {
+                        let view = *self.views[c].get_or_insert_with(|| index.view(c));
+                        for part in record.parts.iter().filter(|p| p.name.kind == Kind::BodyCheck) {
+                            parts.insert(at_view(part.name, UnitView::At(view)), part.place);
+                        }
                     }
                 }
             }
@@ -201,13 +201,15 @@ impl Tasks {
                     let (head, body) = place.and_then(|at| spans.get(at)).copied().unwrap_or((mean, mean));
                     let bytes = if kind == Kind::Signature { head } else { body };
                     let initial = deps.len();
-                    if kind == Kind::BodyCheck && let Some(&sig) = place.and_then(|at| heads.get(at)) {
-                        deps.push(sig);
+                    if kind == Kind::BodyCheck {
+                        if let Some(&sig) = place.and_then(|at| heads.get(at)) {
+                            deps.push(sig);
+                        }
                     }
                     // Calls establish demand, not execution order. Even mutually recursive
                     // bodies are independent roots with their own producer prerequisites.
                     let root = kind == Kind::BodyCheck
-                        && reachable.is_some_and(|names| names.binary_search(&task.name).is_ok());
+                        && reachable.map_or(false, |names| names.binary_search(&task.name).is_ok());
                     let id = add(bytes, deps, root)?;
                     if kind == Kind::BodyCheck {
                         for dep in deps.iter() {
@@ -219,8 +221,10 @@ impl Tasks {
                     self.record(id, task.name, task.phase.stage, bytes);
                     id
                 };
-                if kind == Kind::Signature && let Some(&at) = place {
-                    heads.insert(at, id);
+                if kind == Kind::Signature {
+                    if let Some(&at) = place {
+                        heads.insert(at, id);
+                    }
                 }
             }
         }
@@ -254,12 +258,13 @@ impl Schedule {
         let count = index.scope_names.len();
         let mut bytes = Vec::from_elem_in(1u64, count, frame);
         for (fi, &(file, _, _)) in index.file_members_index.iter().enumerate() {
-            if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name)
-                && let Ok(record) = &outlined[at].made
-            {
-                let size = record.payload_bytes()?.len() as u64;
-                for &owner in index.file_members_at(fi) {
-                    bytes[owner as usize] += size;
+            if let Ok(at) = outlined.binary_search_by_key(&file, |row| row.name) {
+                if let Ok(record) = &outlined[at].made {
+                    let size = record.payload_bytes()?.len() as u64;
+                    for &owner in index.file_members_at(fi) {
+                        let total = bytes.get_mut(owner as usize).ok_or(CliError::Text { what: "invalid outline owner" })?;
+                        *total = total.checked_add(size).ok_or(CliError::Text { what: "outline payload size overflow" })?;
+                    }
                 }
             }
         }
@@ -288,7 +293,8 @@ impl Schedule {
                 direct.sort_unstable();
                 direct.dedup();
                 for &dep in &direct {
-                    builder.add_edge(units[dep].0, scope).map_err(EngineCheckError::Schedule)?;
+                    let producer = units.get(dep).ok_or(CliError::Text { what: "invalid direct dependency in check schedule" })?;
+                    builder.add_edge(producer.0, scope).map_err(EngineCheckError::Schedule)?;
                 }
             }
             // Ordinary complete closures now reach the table through the owner's scope.
@@ -434,7 +440,7 @@ impl Schedule {
     }
 
     pub(super) fn reachable(&self, name: Name) -> bool {
-        self.selective && self.tasks.ids.get(&name).is_some_and(|&id| self.scheduler.is_reachable(id))
+        self.selective && self.tasks.ids.get(&name).map_or(false, |&id| self.scheduler.is_reachable(id))
     }
 
     pub(super) fn name_rank(&self, name: Name) -> Option<u64> {

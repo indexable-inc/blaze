@@ -460,7 +460,7 @@ pub(crate) fn is_closed_verified_entry(
         return false;
     }
     let mut ok = true;
-    if entry.get(..8).is_some_and(|magic| magic == STATIC_ENTRY_MAGIC) {
+    if entry.get(..8).map_or(false, |magic| magic == STATIC_ENTRY_MAGIC) {
         if !name.is_empty()
             && (each_item(name, |item| {
                 if ok && !is_closed_item(item, ids) {
@@ -857,12 +857,12 @@ pub(crate) fn compute_changed_items<'a>(
                 } else if oracle.unchanged(c.check) {
                     true
                 } else {
-                    curr_ids.body_check(c.item).is_some_and(|curr| {
+                    curr_ids.body_check(c.item).map_or(false, |curr| {
                         if let Some(reads) = previous_reads {
                             reads.proof(p.check, crate::run_ids::Most::USUAL.reads)
                                 .is_ok_and(|prior| curr.reads == core::slice::from_ref(&prior.read))
                         } else {
-                            prev_ids.body_check(p.item).is_some_and(|prior| prior.reads == curr.reads)
+                            prev_ids.body_check(p.item).map_or(false, |prior| prior.reads == curr.reads)
                         }
                     })
                 };
@@ -3569,7 +3569,7 @@ fn decode_suite_state<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<DecodedSuite
             return None;
         }
         let name = ReadName(read_32(bytes, at)?);
-        if prev_read.is_some_and(|prev| prev >= name) {
+        if prev_read.map_or(false, |prev| prev >= name) {
             return None;
         }
         prev_read = Some(name);
@@ -3606,7 +3606,7 @@ fn decode_suite_state<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<DecodedSuite
     let mut prev_item: Option<ItemKey> = None;
     for _ in 0..csr_item_count {
         let item = ItemKey(read_u128(bytes, at)?);
-        if prev_item.is_some_and(|prev| prev >= item) {
+        if prev_item.map_or(false, |prev| prev >= item) {
             return None;
         }
         prev_item = Some(item);

@@ -74,8 +74,11 @@ fn check(len: u32, body: &[u8]) -> [u8; 16] {
 pub(crate) fn seal<'f>(last: &[u8], leaves: &[u8], frame: &'f Frame) -> Result<Vec<u8, &'f Frame>, CliError> {
     let too_big = |_| CliError::Text { what: "the checkout's pointer file past 4 GiB" };
     let last_len = u32::try_from(last.len()).map_err(too_big)?;
-    let len = u32::try_from(4 + last.len() + leaves.len()).map_err(too_big)?;
-    let mut bytes = Vec::with_capacity_in(HEADER + len as usize, frame);
+    let overflow = CliError::Text { what: "the checkout's pointer file past 4 GiB" };
+    let body_len = last.len().checked_add(leaves.len()).and_then(|n| n.checked_add(4)).ok_or(overflow)?;
+    let len = u32::try_from(body_len).map_err(too_big)?;
+    let size = HEADER.checked_add(body_len).ok_or(CliError::Text { what: "pointer file size overflow" })?;
+    let mut bytes = Vec::with_capacity_in(size, frame);
     bytes.extend_from_slice(SEAL_MAGIC);
     bytes.extend_from_slice(&len.to_le_bytes());
     bytes.extend_from_slice(&[0; 16]);
@@ -94,13 +97,14 @@ pub(crate) fn open(bytes: &[u8], plant: Plant) -> Result<(&[u8], &[u8]), Torn> {
     let Some(header) = bytes.get(..HEADER) else { return Err(Torn { len: file_len, claims: 0 }) };
     let claims = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
     let torn = Torn { len: file_len, claims };
-    let body = bytes.get(HEADER..HEADER + claims as usize).ok_or(torn)?;
+    let len = usize::try_from(claims).map_err(|_| torn)?;
+    let body = bytes.get(HEADER..).and_then(|body| body.get(..len)).ok_or(torn)?;
     if plant != Plant::CheckIgnored && check(claims, body) != header[8..HEADER] {
         return Err(torn);
     }
-    let last_len = body.first_chunk::<4>().map(|word| u32::from_le_bytes(*word) as usize).ok_or(torn)?;
-    let last = body.get(4..4 + last_len).ok_or(torn)?;
-    Ok((last, &body[4 + last_len..]))
+    let (word, payload) = body.split_first_chunk::<4>().ok_or(torn)?;
+    let last_len = usize::try_from(u32::from_le_bytes(*word)).map_err(|_| torn)?;
+    Ok((payload.get(..last_len).ok_or(torn)?, payload.get(last_len..).ok_or(torn)?))
 }
 
 #[cfg(test)]

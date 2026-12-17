@@ -164,7 +164,7 @@ pub(crate) fn lib_doctest_enabled(manifest_toml: &str) -> bool {
                     .members
                     .first()
                     .and_then(|m| m.lib.as_ref())
-                    .is_some_and(|lib| lib.doctest);
+                    .map_or(false, |lib| lib.doctest);
             }
             Ok(blaze_manifest::layout::Pass::Need(needs)) => {
                 for need in needs.iter() {
@@ -235,7 +235,7 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
                     doc_line: u32,
                     source_at: usize,
                     text: &str| {
-        if cur.as_ref().is_some_and(|(cur_inner, _)| *cur_inner != inner) {
+        if cur.as_ref().map_or(false, |(cur_inner, _)| *cur_inner != inner) {
             flush(cur, blocks);
         }
         let (_, block) = cur.get_or_insert_with(|| with alloc = alloc { (inner, DocBlock { lines: Scratch::new() }) });
@@ -388,7 +388,7 @@ fn push_block_comment_lines<'a>(
     text: &str,
     alloc: Alloc<'a>,
 ) {
-    if cur.as_ref().is_some_and(|(cur_inner, _)| *cur_inner != inner) {
+    if cur.as_ref().map_or(false, |(cur_inner, _)| *cur_inner != inner) {
         if let Some((_, block)) = cur.take().filter(|(_, block)| !block.lines.is_empty()) {
             with alloc = alloc {
                 blocks.push(block);
@@ -441,7 +441,7 @@ fn try_parse_doc_attr<'a>(
     }
     i += 1;
     skip_ws_lines(bytes, &mut i, &mut line);
-    if !source[i..].starts_with("doc") {
+    if !source.get(i..)?.starts_with("doc") {
         return None;
     }
     i += 3;
@@ -592,7 +592,7 @@ fn parse_quoted_string_literal<'a>(
             line = line.saturating_add(1);
         }
         // Advance one full UTF-8 character.
-        let ch = source[i..].chars().next()?;
+        let ch = source.get(i..)?.chars().next()?;
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -601,7 +601,7 @@ fn parse_quoted_string_literal<'a>(
 
 fn try_skip_raw_string(bytes: &[u8], start: usize, mut line: u32) -> Option<(usize, u32)> {
     let len = bytes.len();
-    let r_pos = match bytes[start] {
+    let r_pos = match *bytes.get(start)? {
         b'r' => start,
         b'b' | b'c' if start + 1 < len && bytes[start + 1] == b'r' => start + 1,
         _ => return None,
@@ -1116,6 +1116,7 @@ fn scan_external_mods<'s, 'f, 'a>(
 
     // Keep literals whole and discard trivia, so neither line breaks nor semicolons
     // inside a comment, string or #[path] can split a declaration.
+    u32::try_from(source.len()).map_err(|_| CliError::Text { what: "doctest module source exceeds 32-bit offsets" })?;
     let mut end = 0usize;
     let mut words = tokenize(source, FrontmatterAllowed::No, Cpu::BASELINE)
         .filter_map(|token| {
@@ -1357,7 +1358,7 @@ pub(crate) fn collect_crate_sources<'a, 'f>(
     // only cfg-gated declarations may refer to absent files.
     let is_file = |candidate: &str| -> Result<bool, CliError> {
         match root.stat(cx, &Path::new(candidate)?) {
-            Ok(meta) => Ok(meta.is_some_and(|m| !m.dir)),
+            Ok(meta) => Ok(meta.map_or(false, |m| !m.dir)),
             Err(err) if err.kind == bstd::fs::FsKind::NotFound => Ok(false),
             Err(err) => Err(err.into()),
         }
@@ -1570,7 +1571,7 @@ const STAGED_PREFIX: &str = ".blaze/doctest-";
 pub(crate) fn is_staged_manifest(path: Option<&str>) -> bool {
     path.and_then(|path| path.strip_prefix(STAGED_PREFIX))
         .and_then(|path| path.strip_suffix("/Cargo.toml"))
-        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map_or(false, |id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn staged_case_id(

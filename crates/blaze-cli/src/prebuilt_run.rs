@@ -340,7 +340,7 @@ fn classify_run_target_with_origin(
     let commit_sha: &str = match parsed.rev {
         RemoteRev::Commit(sha) => {
             let hex = sha.hex();
-            let s = core::str::from_utf8(&hex).expect("Oid::hex emits ASCII");
+            let s = core::str::from_utf8(&hex).map_err(|_| PrebuiltRunError::InvalidRemoteSpec)?;
             let _ = pinned_sha_buf.str(s);
             pinned_sha_buf.as_str()
         }
@@ -478,45 +478,26 @@ fn push_len16_str(
 }
 
 fn take_len16_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str, StreamDriverError> {
-    let len_end = pos.checked_add(2).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    let len_slice = bytes.get(*pos..len_end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    let len = usize::from(u16::from_le_bytes([len_slice[0], len_slice[1]]));
-    *pos = len_end;
+    let len = usize::from(u16::from_le_bytes(take_fixed(bytes, pos, StreamDriverError::InvalidPrebuiltEnvelope)?));
     let str_end = pos.checked_add(len).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
     let raw = bytes.get(*pos..str_end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
     *pos = str_end;
     core::str::from_utf8(raw).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)
 }
 
-fn take_32(bytes: &[u8], pos: &mut usize) -> Result<[u8; 32], StreamDriverError> {
-    let end = pos.checked_add(32).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    let raw = bytes.get(*pos..end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
+fn take_fixed<const N: usize>(
+    bytes: &[u8], pos: &mut usize, malformed: StreamDriverError,
+) -> Result<[u8; N], StreamDriverError> {
+    let end = pos.checked_add(N).ok_or(malformed)?;
+    let raw = bytes.get(*pos..end).ok_or(malformed)?.try_into().map_err(|_| malformed)?;
     *pos = end;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(raw);
-    Ok(out)
+    Ok(raw)
 }
 
 fn take_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, StreamDriverError> {
     let b = *bytes.get(*pos).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
     *pos += 1;
     Ok(b)
-}
-
-fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, StreamDriverError> {
-    let end = pos.checked_add(4).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    let raw = bytes.get(*pos..end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    *pos = end;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn take_u64(bytes: &[u8], pos: &mut usize) -> Result<u64, StreamDriverError> {
-    let end = pos.checked_add(8).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    let raw = bytes.get(*pos..end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    *pos = end;
-    Ok(u64::from_le_bytes([
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]))
 }
 
 fn copy_fixed_url(raw: &str) -> Result<FixedString<MAX_URL_BYTES>, StreamDriverError> {
@@ -618,11 +599,12 @@ fn decode_prebuilt_envelope<'a>(
     if bytes.len() < 10 || bytes.get(0..6) != Some(&PREBUILT_ENVELOPE_MAGIC[..]) {
         return Err(StreamDriverError::InvalidPrebuiltEnvelope);
     }
-    let ver = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let malformed = StreamDriverError::InvalidPrebuiltEnvelope;
+    let mut pos = PREBUILT_ENVELOPE_MAGIC.len();
+    let ver = u16::from_le_bytes(take_fixed(bytes, &mut pos, malformed)?);
     if ver != PREBUILT_ENVELOPE_VERSION {
         return Err(StreamDriverError::InvalidPrebuiltEnvelope);
     }
-    let mut pos = 8usize;
     let stream_mode = PrebuiltStreamMode::from_u8(take_u8(bytes, &mut pos)?)?;
     let artifact_kind = match take_u8(bytes, &mut pos)? {
         0 => ArtifactKind::StandaloneAot,
@@ -637,19 +619,13 @@ fn decode_prebuilt_envelope<'a>(
     let m_ver = take_len16_str(bytes, &mut pos)?;
     let m_pkg = take_len16_str(bytes, &mut pos)?;
     let m_bin = take_len16_str(bytes, &mut pos)?;
-    let m_b3 = Blake3(take_32(bytes, &mut pos)?);
-    let m_pred = take_32(bytes, &mut pos)?;
+    let m_b3 = Blake3(take_fixed(bytes, &mut pos, malformed)?);
+    let m_pred = take_fixed(bytes, &mut pos, malformed)?;
 
-    let cnt_end = pos.checked_add(2).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    let cnt_raw = bytes.get(pos..cnt_end).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
-    let entry_count = usize::from(u16::from_le_bytes([cnt_raw[0], cnt_raw[1]]));
-    pos = cnt_end;
-    if entry_count > MAX_MINIMAL_ENTRIES {
-        return Err(StreamDriverError::InvalidPrebuiltEnvelope);
-    }
+    let entry_count = usize::from(u16::from_le_bytes(take_fixed(bytes, &mut pos, malformed)?));
     let mut entries = [MinimalEntry::EMPTY; MAX_MINIMAL_ENTRIES];
-    let mut idx = 0usize;
-    while idx < entry_count {
+    let entries = entries.get_mut(..entry_count).ok_or(malformed)?;
+    for entry in entries.iter_mut() {
         let ek = match take_u8(bytes, &mut pos)? {
             0 => EntryKind::RegularFile,
             1 => EntryKind::Executable,
@@ -657,11 +633,10 @@ fn decode_prebuilt_envelope<'a>(
             _ => return Err(StreamDriverError::InvalidPrebuiltEnvelope),
         };
         let ep = take_len16_str(bytes, &mut pos)?;
-        let esz = take_u64(bytes, &mut pos)?;
-        let eb3 = Blake3(take_32(bytes, &mut pos)?);
-        entries[idx] = MinimalEntry::try_new(ep, ek, esz, eb3)
+        let esz = u64::from_le_bytes(take_fixed(bytes, &mut pos, malformed)?);
+        let eb3 = Blake3(take_fixed(bytes, &mut pos, malformed)?);
+        *entry = MinimalEntry::try_new(ep, ek, esz, eb3)
             .map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
-        idx += 1;
     }
 
     let manifest = AttestedBuildManifest::try_new(
@@ -677,7 +652,7 @@ fn decode_prebuilt_envelope<'a>(
             bundle_blake3: m_b3,
             slsa_predicate_digest: m_pred,
         },
-        &entries[..entry_count],
+        entries,
     )
     .map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
 
@@ -687,9 +662,9 @@ fn decode_prebuilt_envelope<'a>(
     let a_sha = take_len16_str(bytes, &mut pos)?;
     let a_wf = take_len16_str(bytes, &mut pos)?;
     let a_target = take_len16_str(bytes, &mut pos)?;
-    let a_sha256 = take_32(bytes, &mut pos)?;
-    let a_b3 = Blake3(take_32(bytes, &mut pos)?);
-    let a_pred = take_32(bytes, &mut pos)?;
+    let a_sha256 = take_fixed(bytes, &mut pos, malformed)?;
+    let a_b3 = Blake3(take_fixed(bytes, &mut pos, malformed)?);
+    let a_pred = take_fixed(bytes, &mut pos, malformed)?;
     let attestation = OidcSlsaAttestation::try_new(OidcSlsaInput {
         oidc_issuer: a_iss,
         predicate_type: a_pred_ty,
@@ -708,7 +683,7 @@ fn decode_prebuilt_envelope<'a>(
     let payload_url = copy_fixed_url(take_len16_str(bytes, &mut pos)?)?;
     let monorepo_index_url = copy_fixed_url(take_len16_str(bytes, &mut pos)?)?;
 
-    let payload_len = usize::try_from(take_u32(bytes, &mut pos)?)
+    let payload_len = usize::try_from(u32::from_le_bytes(take_fixed(bytes, &mut pos, malformed)?))
         .map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
     let payload_end = pos.checked_add(payload_len).ok_or(StreamDriverError::InvalidPrebuiltEnvelope)?;
     if payload_end != bytes.len() {
@@ -836,12 +811,13 @@ fn resolve_spec_live<D: Driver, T: StreamTransport>(
                     let mut decoded_for_hit: Option<PrebuiltEnvelopeHeader> = None;
                     let step_after = match source {
                         PrebuiltSource::LocalCas => {
-                            let hit = if !refresh && let Some(store) = chunk_store.as_deref()
-                                && let Some(key) = store.lent.pointed(ReservedTag::Drive.tag(), &selection)
-                                    .map_err(PrebuiltRunError::Store)?
-                            {
-                                envelope_key = Some(key);
-                                store.get_envelope(&key).map_err(PrebuiltRunError::Stream)?
+                            let hit = if let Some(store) = chunk_store.as_deref().filter(|_| !refresh) {
+                                envelope_key = store.lent.pointed(ReservedTag::Drive.tag(), &selection)
+                                    .map_err(PrebuiltRunError::Store)?;
+                                match &envelope_key {
+                                    Some(key) => store.get_envelope(key).map_err(PrebuiltRunError::Stream)?,
+                                    None => None,
+                                }
                             } else {
                                 None
                             };
@@ -1235,28 +1211,25 @@ fn decode_monorepo_index<'id, A: Allocator>(
     if body.get(0..6) != Some(&MONOREPO_INDEX_MAGIC[..]) {
         return Err(StreamDriverError::InvalidMonorepoIndex);
     }
-    let ver = u16::from_le_bytes([body[6], body[7]]);
+    let malformed = StreamDriverError::InvalidMonorepoIndex;
+    let mut pos = MONOREPO_INDEX_MAGIC.len();
+    let ver = u16::from_le_bytes(take_fixed(body, &mut pos, malformed)?);
     if ver != MONOREPO_INDEX_VERSION {
         return Err(StreamDriverError::InvalidMonorepoIndex);
     }
-    let count = usize::try_from(u32::from_le_bytes([body[8], body[9], body[10], body[11]]))
-        .map_err(|_| StreamDriverError::InvalidMonorepoIndex)?;
-    let reserved = u32::from_le_bytes([body[12], body[13], body[14], body[15]]);
+    let count = usize::try_from(u32::from_le_bytes(take_fixed(body, &mut pos, malformed)?))
+        .map_err(|_| malformed)?;
+    let reserved = u32::from_le_bytes(take_fixed(body, &mut pos, malformed)?);
     if reserved != 0 || count > MAX_MONOREPO_BINARIES {
         return Err(StreamDriverError::InvalidMonorepoIndex);
     }
 
     let mut index = LinearGuard::new(MonorepoIndex::new(), move |m| m.free(alloc));
-    let mut pos = BZMI_HEADER_BYTES;
-
-    let mut i = 0usize;
-    while i < count {
-        let fixed_end = pos.checked_add(56).ok_or(StreamDriverError::InvalidMonorepoIndex)?;
-        let fixed = body.get(pos..fixed_end).ok_or(StreamDriverError::InvalidMonorepoIndex)?;
-        let pkg_len = usize::from(u16::from_le_bytes([fixed[0], fixed[1]]));
-        let bin_len = usize::from(u16::from_le_bytes([fixed[2], fixed[3]]));
-        let target_len = usize::from(u16::from_le_bytes([fixed[4], fixed[5]]));
-        let url_len = usize::from(u16::from_le_bytes([fixed[6], fixed[7]]));
+    for _ in 0..count {
+        let pkg_len = usize::from(u16::from_le_bytes(take_fixed(body, &mut pos, malformed)?));
+        let bin_len = usize::from(u16::from_le_bytes(take_fixed(body, &mut pos, malformed)?));
+        let target_len = usize::from(u16::from_le_bytes(take_fixed(body, &mut pos, malformed)?));
+        let url_len = usize::from(u16::from_le_bytes(take_fixed(body, &mut pos, malformed)?));
         if pkg_len > MAX_IDENT_BYTES
             || bin_len > MAX_IDENT_BYTES
             || target_len > MAX_IDENT_BYTES
@@ -1264,15 +1237,9 @@ fn decode_monorepo_index<'id, A: Allocator>(
         {
             return Err(StreamDriverError::InvalidMonorepoIndex);
         }
-        let mut header_digest = [0u8; 32];
-        header_digest.copy_from_slice(&fixed[8..40]);
-        let total_bytes = u64::from_le_bytes([
-            fixed[40], fixed[41], fixed[42], fixed[43], fixed[44], fixed[45], fixed[46], fixed[47],
-        ]);
-        let startup_bytes = u64::from_le_bytes([
-            fixed[48], fixed[49], fixed[50], fixed[51], fixed[52], fixed[53], fixed[54], fixed[55],
-        ]);
-        pos = fixed_end;
+        let header_digest = take_fixed(body, &mut pos, malformed)?;
+        let total_bytes = u64::from_le_bytes(take_fixed(body, &mut pos, malformed)?);
+        let startup_bytes = u64::from_le_bytes(take_fixed(body, &mut pos, malformed)?);
 
         let take_str = |cursor: &mut usize, len: usize| -> Result<&str, StreamDriverError> {
             let end = cursor.checked_add(len).ok_or(StreamDriverError::InvalidMonorepoIndex)?;
@@ -1290,7 +1257,6 @@ fn decode_monorepo_index<'id, A: Allocator>(
         index
             .register(pkg, bin, target, bin_ref, alloc)
             .map_err(StreamDriverError::Stream)?;
-        i += 1;
     }
 
     if pos != body.len() {
@@ -1604,9 +1570,10 @@ impl StreamTransport for HttpStreamTransport<'_> {
 
             let (req_url, req_range) = match source {
                 ChunkSource::OriginCdn => {
+                    let delta = range.len.checked_sub(1).ok_or(StreamDriverError::TransportFailed)?;
                     let last = range
                         .offset
-                        .checked_add(range.len.saturating_sub(1))
+                        .checked_add(delta)
                         .ok_or(StreamDriverError::TransportFailed)?;
                     let mut owned = FixedString::<MAX_URL_BYTES>::new();
                     if owned.try_push_str(url).is_err() {
@@ -2058,7 +2025,7 @@ impl<'id> StreamExecDriver<'id> {
                             .machine()
                             .header()
                             .chunk(chunk_id)
-                            .is_some_and(|d| d.priority == ChunkPriority::StartupSpine);
+                            .map_or(false, |d| d.priority == ChunkPriority::StartupSpine);
                         if is_startup {
                             pending.schedule(
                                 source,
@@ -2134,7 +2101,15 @@ impl<'id> StreamExecDriver<'id> {
                 StreamAction::FetchChunkFrom { source, chunk_id, .. } if chunk_id == desc.chunk_id => {
                     Some(source)
                 }
-                _ => None,
+                StreamAction::FetchChunkFrom { .. }
+                | StreamAction::StartSequentialStream { .. }
+                | StreamAction::MapChunkAndPatchSlots { .. }
+                | StreamAction::LaunchMainNow { .. }
+                | StreamAction::PriorityRangeFetch { .. }
+                | StreamAction::WakeParkedSlots { .. }
+                | StreamAction::BanPeer { .. }
+                | StreamAction::AdvertiseLocalChunk { .. }
+                | StreamAction::CancelTransfer { .. } => None,
             })
             .unwrap_or(ChunkSource::OriginCdn);
 
@@ -2450,7 +2425,11 @@ impl<'id> StreamExecDriver<'id> {
                         ByteRange { offset: byte_offset, len: u64::from(byte_len) },
                     )?;
                 }
-                _ => {}
+                StreamAction::MapChunkAndPatchSlots { from_local_store: true, .. }
+                | StreamAction::StartSequentialStream { .. }
+                | StreamAction::LaunchMainNow { .. }
+                | StreamAction::PriorityRangeFetch { .. }
+                | StreamAction::BanPeer { .. } => {}
             }
         }
         Ok(woken_slots)
@@ -2510,7 +2489,7 @@ impl<'id> BootStreamSession<'id> {
     fn is_complete(&self) -> bool {
         self.driver
             .as_ref()
-            .is_some_and(|d| d.scheduler().machine().is_complete())
+            .map_or(false, |d| d.scheduler().machine().is_complete())
     }
 
     #[cfg(test)]
@@ -2607,7 +2586,14 @@ impl<'id> BootStreamSession<'id> {
                             StreamAction::AdvertiseLocalChunk { digest, chunk_id: adv_id } => {
                                 chunk_store.advertise_local_chunk(&digest, adv_id);
                             }
-                            _ => {}
+                            StreamAction::MapChunkAndPatchSlots { from_local_store: true, .. }
+                            | StreamAction::StartSequentialStream { .. }
+                            | StreamAction::LaunchMainNow { .. }
+                            | StreamAction::PriorityRangeFetch { .. }
+                            | StreamAction::WakeParkedSlots { .. }
+                            | StreamAction::FetchChunkFrom { .. }
+                            | StreamAction::BanPeer { .. }
+                            | StreamAction::CancelTransfer { .. } => {}
                         }
                     }
                     self.chunks_verified = self.chunks_verified.saturating_add(1);
@@ -2765,7 +2751,7 @@ pub(crate) fn emit_stream_bundle_to_dir(
         let attestation_digest = att_hasher.finalize();
 
         // Partition built artifact into deterministic <= 64 KiB `SlotPayload` slices.
-        let chunk_sz = usize::try_from(STREAM_CHUNK_SIZE).unwrap_or(65_536);
+        let chunk_sz = usize::try_from(STREAM_CHUNK_SIZE).map_err(|_| StreamDriverError::BundleIoFailed)?;
         let slot_count = artifact_bytes.len().div_ceil(chunk_sz);
         let mut slots = with alloc = alloc { Scratch::new() };
         let mut profiles = with alloc = alloc { Scratch::new() };
@@ -2775,21 +2761,14 @@ pub(crate) fn emit_stream_bundle_to_dir(
             if !pgo_weights_hint.is_empty() {
                 weights.try_resize(slot_count, 0u64).map_err(|_| StreamDriverError::AllocFailure)?;
                 for hint in pgo_weights_hint {
-                    if let Ok(index) = usize::try_from(hint.slot_id)
-                        && let Some(weight) = weights.as_mut_slice().get_mut(index)
-                    {
+                    let index = usize::try_from(hint.slot_id).map_err(|_| StreamDriverError::BundleIoFailed)?;
+                    if let Some(weight) = weights.as_mut_slice().get_mut(index) {
                         *weight = (*weight).max(hint.weight);
                     }
                 }
             }
         }
-        let mut idx = 0usize;
-        while idx < slot_count {
-            let start = idx.saturating_mul(chunk_sz);
-            let end = start.saturating_add(chunk_sz).min(artifact_bytes.len());
-            let slice = artifact_bytes
-                .get(start..end)
-                .ok_or(StreamDriverError::BundleIoFailed)?;
+        for (idx, slice) in artifact_bytes.chunks(chunk_sz).enumerate() {
             let sid = u32::try_from(idx).map_err(|_| StreamDriverError::BundleIoFailed)?;
             let hot_entry_count = weights.as_slice().get(idx).copied().unwrap_or(0);
             with alloc = alloc {
@@ -2803,7 +2782,6 @@ pub(crate) fn emit_stream_bundle_to_dir(
                 slots.try_push(SlotPayload { slot_id: sid, bytes: slice, shared_dep: false })
                     .map_err(|_| StreamDriverError::AllocFailure)?;
             }
-            idx += 1;
         }
 
         let bundle = LinearGuard::new(
@@ -2906,7 +2884,7 @@ pub(crate) fn emit_stream_bundle_to_dir(
             .map_err(|_: FsError| StreamDriverError::BundleIoFailed)?;
 
         Ok(EmittedStreamBundle {
-            chunk_count: u32::try_from(bundle.chunks().len()).unwrap_or(u32::MAX),
+            chunk_count: u32::try_from(bundle.chunks().len()).map_err(|_| StreamDriverError::BundleIoFailed)?,
             total_bytes: bundle.total_bytes(),
             startup_bytes: bundle.startup_bytes(),
             header_digest: bundle.header_digest(),
@@ -2935,7 +2913,7 @@ impl Descriptor {
     const HEADER: Self = Self { magic: STREAM_MAGIC, limit: MAX_STREAM_HEADER_BYTES };
 
     fn check_format(self, bytes: &[u8]) -> Result<(), StreamDriverError> {
-        if !bytes.starts_with(&self.magic) || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.limit {
+        if !bytes.starts_with(&self.magic) || u64::try_from(bytes.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)? > self.limit {
             return Err(StreamDriverError::InvalidPrebuiltEnvelope);
         }
         Ok(())
@@ -3011,7 +2989,7 @@ fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<(&'bytes [u8], StreamedPrebuiltReport), StreamDriverError> {
     let scratch = *alloc.alloc();
-    let peer_count = u32::try_from(peers.len()).unwrap_or(u32::MAX);
+    let peer_count = u32::try_from(peers.len()).map_err(|_| StreamDriverError::InvalidPeerUrl)?;
 
     match plan.stream_mode {
         PrebuiltStreamMode::BootStreamBzbt01 => {
@@ -3076,8 +3054,8 @@ fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport
                 .unwrap_or_else(|| drv.initial_launch_mode());
             let bytes_downloaded = drv.scheduler().machine().bytes_downloaded();
             let bytes_from_local_store = drv.scheduler().machine().bytes_from_local_store();
-            let chunks_verified = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
-            let total_binary_bytes = u64::try_from(out_binary.len()).unwrap_or(u64::MAX);
+            let chunks_verified = u32::try_from(chunks.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
+            let total_binary_bytes = u64::try_from(out_binary.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
             Ok((out_binary.as_slice(), StreamedPrebuiltReport {
                 launch_mode,
                 chunks_verified,
@@ -3147,10 +3125,10 @@ fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport
                     return Err(StreamDriverError::ChunkStoreFailed);
                 }
             }
-            let chunks_verified = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+            let chunks_verified = u32::try_from(chunks.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
             let bytes_downloaded = driver.scheduler().machine().bytes_downloaded();
             let bytes_from_local_store = driver.scheduler().machine().bytes_from_local_store();
-            let total_binary_bytes = u64::try_from(out_binary.len()).unwrap_or(u64::MAX);
+            let total_binary_bytes = u64::try_from(out_binary.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
             Ok((out_binary.as_slice(), StreamedPrebuiltReport {
                 launch_mode: ready.launch_mode,
                 chunks_verified,
@@ -3172,7 +3150,7 @@ fn stream_and_verify_prebuilt_payload<'bytes, 'id, D: Driver, T: StreamTransport
             if !ct_eq_32(&blaze_ids::b3::hash(payload), &artifact.bundle_blake3().0) {
                 return Err(StreamDriverError::InvalidPrebuiltEnvelope);
             }
-            let total_binary_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+            let total_binary_bytes = u64::try_from(payload.len()).map_err(|_| StreamDriverError::InvalidPrebuiltEnvelope)?;
             Ok((payload, StreamedPrebuiltReport {
                 launch_mode: LaunchMode::DirectMmap,
                 chunks_verified: 1,
@@ -3345,25 +3323,27 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
         self.report
     }
 
-    fn complete(&mut self, index: usize, downloaded: u64) {
-        self.complete[index] = true;
-        self.report.segments_completed += 1;
+    fn complete(&mut self, index: usize, downloaded: u64) -> Result<(), CliError> {
+        let done = self.complete.get_mut(index).ok_or_else(invalid_store_bundle)?;
+        self.report.segments_completed = self.report.segments_completed.checked_add(1).ok_or_else(invalid_store_bundle)?;
+        *done = true;
         self.report.bytes_downloaded = self.report.bytes_downloaded.saturating_add(downloaded);
         if index >= self.startup {
             self.report.cold_bytes_fetched = self.report.cold_bytes_fetched.saturating_add(downloaded);
         }
+        Ok(())
     }
 
     /// Fetches, verifies, and commits the exact segment required by a cold fault.
     fn fault_fill_cold_segment(&mut self, index: u32) -> Result<bool, CliError> {
         let index = usize::try_from(index).map_err(|_| invalid_store_bundle())?;
-        if index < self.startup || index >= self.prefix.entries.len() {
+        if index < self.startup {
             return Err(invalid_store_bundle());
         }
-        if self.complete[index] {
+        let &entry = self.prefix.entries.get(index).ok_or_else(invalid_store_bundle)?;
+        if *self.complete.get(index).ok_or_else(invalid_store_bundle)? {
             return Ok(false);
         }
-        let entry = self.prefix.entries[index];
         let heap = self.alloc;
         let cached = profile_cmd::cached_bundle_segment(self.lent, &entry)
             .map_err(|error| error.into_cli(heap))?;
@@ -3374,10 +3354,11 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
             let hits = BrandedAlloc::scope(heap, |alloc| {
                 profile_cmd::with_profile(self.source.cx, self.source.profile_dir, alloc, |profile| {
                     let mut hits = BundlePages::new_in(heap);
-                    for (i, candidate) in self.prefix.entries.iter().enumerate().skip(self.startup) {
-                        if !self.complete[i]
-                            && let Some(raw) = profile_cmd::profile_segment(profile, candidate)
-                        {
+                    for (candidate, &done) in self.prefix.entries.iter().zip(self.complete.iter()).skip(self.startup) {
+                        if done {
+                            continue;
+                        }
+                        if let Some(raw) = profile_cmd::profile_segment(profile, candidate) {
                             hits.push((candidate.index, blaze_own::Vec::from_slice_in(raw, heap)));
                         }
                     }
@@ -3388,14 +3369,15 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
         }
         let local = cached.or_else(|| {
             let hits = self.cold_profile.as_ref()?;
-            let pos = hits.binary_search_by_key(&entry.index, |(i, _)| *i).ok()?;
-            Some(hits[pos].1.as_slice())
+            let Ok(pos) = hits.binary_search_by_key(&entry.index, |(i, _)| *i) else { return None };
+            hits.get(pos).map(|(_, bytes)| bytes.as_slice())
         });
         if let Some(raw) = local {
             entry.verify_raw(raw).map_err(|error| ProfileCliError::from(error).into_cli(heap))?;
             consume_bundle_segment(self.lent, entry, raw, None)
                 .map_err(|error| error.into_cli(heap))?;
-            self.report.fast_path_hits += 1;
+            self.report.fast_path_hits = self.report.fast_path_hits.checked_add(1)
+                .ok_or_else(invalid_store_bundle)?;
             self.report.bytes_saved_via_range = self.report.bytes_saved_via_range.saturating_add(entry.wire_len);
         } else {
             let wire = self.source.read(entry.wire_offset..entry.wire_end(), heap)
@@ -3406,7 +3388,7 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
         if cached.is_none() {
             self.lent.commit().map_err(|error| ProfileCliError::from(error).into_cli(heap))?;
         }
-        self.complete(index, if local.is_some() { 0 } else { entry.wire_len });
+        self.complete(index, if local.is_some() { 0 } else { entry.wire_len })?;
         Ok(true)
     }
 
@@ -3449,7 +3431,8 @@ fn consume_bundle_segment<D: Driver>(
     raw: &[u8],
     mut executable: Option<(&mut BundlePages, StoreAlloc)>,
 ) -> Result<(), ProfileCliError> {
-    for (key, tag, payload) in profile_cmd::bundle_records(entry, raw)? {
+    for row in profile_cmd::bundle_records(entry, raw)? {
+        let (key, tag, payload) = row?;
         if tag != profile_cmd::EXECUTABLE_PAGE_TAG {
             continue;
         }
@@ -3458,8 +3441,10 @@ fn consume_bundle_segment<D: Driver>(
         let (pages, alloc) = executable.as_mut()
             .ok_or_else(|| ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
         let mut bytes = blaze_own::Vec::new_in(*alloc);
-        bytes.extend_from_slice(payload);
-        pages.push((index, bytes));
+        bytes.try_extend_from_slice(payload)
+            .map_err(|_| ProfileCliError::Transport(StreamDriverError::AllocFailure))?;
+        pages.try_push((index, bytes))
+            .map_err(|_| ProfileCliError::Transport(StreamDriverError::AllocFailure))?;
     }
     profile_cmd::cache_verified_bundle_segment(lent, &entry, raw)
 }
@@ -3507,7 +3492,8 @@ fn run_bzex01_streaming_package<'id, D: Driver, T>(
     };
     let entries = prefix.entries.as_slice().get(..startup).ok_or_else(invalid_store_bundle)?;
     let mut pages = BundlePages::new_in(heap);
-    let mut complete = blaze_own::Vec::new_in(heap);
+    let mut complete = blaze_own::Vec::try_with_capacity_in(prefix.entries.len(), heap)
+        .map_err(|_| stream_error_to_cli(&StreamDriverError::AllocFailure))?;
     for entry in entries {
         let hit = profile_cmd::cached_bundle_segment(lent, entry)
             .map_err(|error| error.into_cli(heap))?;
@@ -3522,7 +3508,10 @@ fn run_bzex01_streaming_package<'id, D: Driver, T>(
     if complete.contains(&false) {
         profile_cmd::with_profile(cx, profile_dir, alloc, |profile| {
             for (entry, done) in entries.iter().zip(complete.iter_mut()) {
-                if !*done && let Some(raw) = profile_cmd::profile_segment(profile, entry) {
+                if *done {
+                    continue;
+                }
+                if let Some(raw) = profile_cmd::profile_segment(profile, entry) {
                     entry.verify_raw(raw)?;
                     consume_bundle_segment(lent, *entry, raw, Some((&mut pages, heap)))?;
                     *done = true;
@@ -3531,9 +3520,22 @@ fn run_bzex01_streaming_package<'id, D: Driver, T>(
             Ok(())
         }).map_err(|error| error.into_cli(heap))?;
     }
-    complete.resize(prefix.entries.len(), false);
-    let plan = plan_missing_segment_ranges(entries, |entry| complete[entry.index as usize], 0, heap)
-        .map_err(|_| invalid_store_bundle())?;
+    // The planner visits the directory once in order. Pair it with the exact
+    // startup bitmap before appending cold slots.
+    let mut startup_hits = complete.iter().copied().enumerate();
+    let mut invalid_index = false;
+    let plan = plan_missing_segment_ranges(entries, |entry| {
+        match startup_hits.next() {
+            Some((index, hit)) if usize::try_from(entry.index) == Ok(index) => hit,
+            Some(_) | None => {
+                invalid_index = true;
+                false
+            }
+        }
+    }, 0, heap).map_err(|_| invalid_store_bundle())?;
+    if invalid_index || startup_hits.next().is_some() {
+        return Err(invalid_store_bundle());
+    }
     let mut report = Bzex01StreamingReport {
         #[cfg(all(test, feature = "fetch"))]
         cold_bytes_fetched_at_launch: 0,
@@ -3556,18 +3558,27 @@ fn run_bzex01_streaming_package<'id, D: Driver, T>(
     // Peers address individual digests. Only a singleton plan can race a peer
     // without breaking up a merged request or serializing independent spans.
     #[cfg(feature = "fetch")]
-    let ranges = if source.is_http() && !peers.is_empty()
-        && let [span] = ranges
-        && let &[index] = span.segment_indices.as_slice()
-    {
-        let entry = entries[index];
+    let race = match ranges {
+        [span] if source.is_http() && !peers.is_empty() => match span.segment_indices.as_slice() {
+            [index] => Some(*index),
+            [] | [_, _, ..] => None,
+        },
+        [] | [_] | [_, _, ..] => None,
+    };
+    #[cfg(feature = "fetch")]
+    let ranges: &[StartupRange] = if let Some(index) = race {
+        let &entry = entries.get(index).ok_or_else(invalid_store_bundle)?;
+        let done = complete.get_mut(index).ok_or_else(invalid_store_bundle)?;
+        if *done {
+            return Err(invalid_store_bundle());
+        }
         let (raw, stats) = range_race::race_wire(source.transport, source.name, peers, entry)
             .map_err(|err| stream_error_to_cli(&err))?;
         consume_bundle_segment(lent, entry, raw.as_slice(), Some((&mut pages, heap)))
             .map_err(|error| error.into_cli(heap))?;
         record_race_stats(&mut report.race_stats, stats);
-        complete[index] = true;
-        &ranges[..0]
+        *done = true;
+        &[]
     } else {
         ranges
     };
@@ -3576,19 +3587,21 @@ fn run_bzex01_streaming_package<'id, D: Driver, T>(
     source.read_startup_ranges(ranges, heap, |span, body| {
         for segment in span.split_response(entries, body).map_err(|_| invalid_store_bundle())? {
             let (index, entry, wire) = segment.map_err(|_| invalid_store_bundle())?;
-            if complete[index] {
+            let done = complete.get_mut(index).ok_or_else(invalid_store_bundle)?;
+            if *done {
                 return Err(invalid_store_bundle());
             }
             decode_bundle_segment(lent, entry, wire, heap, Some(&mut pages))
                 .map_err(|error| error.into_cli(heap))?;
-            complete[index] = true;
+            *done = true;
         }
         Ok(())
     })?;
-    if !complete.as_slice()[..startup].iter().all(|&done| done) {
+    if complete.contains(&false) {
         return Err(invalid_store_bundle());
     }
-    report.segments_completed += plan.missing_segments;
+    complete.resize(prefix.entries.len(), false);
+    report.segments_completed = report.segments_completed.checked_add(plan.missing_segments).ok_or_else(invalid_store_bundle)?;
     report.bytes_downloaded = plan.range_fetch_bytes;
     let mut session = Bzex01StreamingSession {
         source, lent, prefix, complete, cold_profile: None, report, alloc: heap, startup, next_cold: startup,
@@ -3617,14 +3630,14 @@ fn assemble_bundle_image(
     pages.sort_unstable_by_key(|(index, _)| *index);
     let mut binary = blaze_own::Vec::new_in(heap);
     for (expected, (index, page)) in pages.iter().enumerate() {
-        if u32::try_from(expected).ok() != Some(*index) || page.is_empty() {
+        if u32::try_from(expected) != Ok(*index) || page.is_empty() {
             return Err(invalid_store_bundle());
         }
-        binary.extend_from_slice(page.as_slice());
+        binary.try_extend_from_slice(page.as_slice()).map_err(|_| stream_error_to_cli(&StreamDriverError::AllocFailure))?;
     }
     // Consecutive indices alone cannot distinguish a full image from its prefix.
     // The authenticated size covers executable pages in every partition.
-    if binary.is_empty() || u64::try_from(binary.len()).ok() != Some(executable_len) {
+    if binary.is_empty() || u64::try_from(binary.len()) != Ok(executable_len) {
         return Err(invalid_store_bundle());
     }
     Ok(binary)
@@ -3679,7 +3692,7 @@ fn executable_stamp(fd: blaze_sys::Fd) -> Result<bstd::fs::Stamp, CliError> {
 #[cfg(unix)]
 fn verify_open_executable(fd: blaze_sys::Fd, expected: &[u8]) -> Result<bstd::fs::Stamp, CliError> {
     let before = executable_stamp(fd)?;
-    if usize::try_from(before.len).ok() != Some(expected.len()) {
+    if usize::try_from(before.len) != Ok(expected.len()) {
         return Err(invalid_store_bundle());
     }
     let mut scratch = [0; 16384];
@@ -3687,12 +3700,15 @@ fn verify_open_executable(fd: blaze_sys::Fd, expected: &[u8]) -> Result<bstd::fs
     while at < expected.len() {
         let len = scratch.len().min(expected.len() - at);
         let offset = u64::try_from(at).map_err(|_| invalid_store_bundle())?;
-        let n = blaze_sys::posix::io::pread(fd, &mut scratch[..len], offset)
+        let buf = scratch.get_mut(..len).ok_or_else(invalid_store_bundle)?;
+        let n = blaze_sys::posix::io::pread(fd, buf, offset)
             .map_err(|_| invalid_store_bundle())?;
-        if n == 0 || scratch[..n] != expected[at..at + n] {
+        let end = at.checked_add(n).ok_or_else(invalid_store_bundle)?;
+        let read = buf.get(..n).ok_or_else(invalid_store_bundle)?;
+        if n == 0 || expected.get(at..end) != Some(read) {
             return Err(invalid_store_bundle());
         }
-        at += n;
+        at = end;
     }
     if executable_stamp(fd)? != before {
         return Err(invalid_store_bundle());
@@ -3722,7 +3738,7 @@ fn sealed_executable(bytes: &[u8]) -> Result<PinnedExecutable, CliError> {
         if n == 0 {
             return Err(invalid_store_bundle());
         }
-        remaining = &remaining[n..];
+        remaining = remaining.get(n..).ok_or_else(invalid_store_bundle)?;
     }
     change_mode(fd, 0o500).map_err(failed)?;
     add_seals(fd, Seals::WRITE.with(Seals::GROW).with(Seals::SHRINK).with(Seals::SEAL)).map_err(failed)?;
@@ -3767,7 +3783,7 @@ fn with_private_executable<T>(
             if n == 0 {
                 return Err(invalid_store_bundle());
             }
-            remaining = &remaining[n..];
+            remaining = remaining.get(n..).ok_or_else(invalid_store_bundle)?;
         }
         change_mode(fd, 0o500).map_err(failed)?;
         let original = executable_stamp(fd)?;
@@ -3823,6 +3839,7 @@ fn execute_store_bundle<D: Driver>(
     let heap = transport.alloc;
     let profile = profile_cmd::open_profile_dir(cx, &home).map_err(|error| error.into_cli(heap))?;
     let cwd = profile_cmd::profile_cwd(cx, env)?;
+    let peer_count = u32::try_from(peers.len()).map_err(|_| CliError::Usage("too many prebuilt peers"))?;
     let mut image_len = 0;
     let (status, report) = BrandedAlloc::scope(heap, |alloc| {
         run_bzex01_streaming_package(
@@ -3874,7 +3891,7 @@ fn execute_store_bundle<D: Driver>(
         chunks_verified: report.segments_completed,
         bytes_downloaded: report.bytes_downloaded,
         bytes_from_local_store: 0,
-        peer_count: u32::try_from(peers.len()).unwrap_or(u32::MAX),
+        peer_count,
         total_binary_bytes: image_len,
     }))
 }

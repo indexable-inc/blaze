@@ -1429,7 +1429,7 @@ impl<'a> CommandProbes<'a> {
             return Ok(Arc::clone(run));
         }
         if can_skip_clang_shelf
-            && self.env.home_root().is_some_and(|hr| !clang_shelf_dir_present(&hr.store_dir(), crate::graph::TRIPLE))
+            && self.env.home_root().map_or(false, |hr| !clang_shelf_dir_present(&hr.store_dir(), crate::graph::TRIPLE))
         {
             let shared = self.env.heap.shared();
             let fs_root = self.fs_root(cx)?;
@@ -1527,7 +1527,13 @@ impl<'a> CommandProbes<'a> {
                 let prod = match producers {
                     Some(p) => p,
                     None => {
-                        default_producers = crate::producers::table(&crate::producers::scripts_source());
+                        default_producers = match crate::producers::scripts_source().and_then(|source| crate::producers::table(&source)) {
+                            Ok(table) => table,
+                            Err(why) => {
+                                let msg = blaze_own::String::from_str_in(why, shared);
+                                return Ok(Err(ProbeSetupError::new(ProbeErrorKind::RustcProbesOpen, msg)));
+                            }
+                        };
                         &default_producers
                     }
                 };
@@ -1837,7 +1843,9 @@ fn open_native_run(
             let (sysroot_target, expected_sha256) = match kind {
                 TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::Pinned { sha256 }) => (host, Some(sha256)),
                 TargetSysrootKind::CrossPinned(cross_target) => (cross_target, None),
-                TargetSysrootKind::Host(_) => unreachable!(),
+                TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::LinuxHost | blaze_build_script::toolchain::Sysroot::MacosSdk) => {
+                    return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, "expected a pinned native sysroot", shared));
+                }
             };
             let ensured_shelf = if require_clang_shelf {
                 match ensure_shelf() {
@@ -3007,7 +3015,7 @@ pub(crate) fn admit_reads_with_probes<'a>(
         if let Some((grant, key)) = blaze_build_script::host_tools::spawn_receipt(subject) {
             let pair = receipts.entry(key).or_insert([None; 2]);
             let digest = read.digest.ok_or_else(rejected)?;
-            if pair[usize::from(grant)].replace(digest).is_some_and(|was| was != digest) {
+            if pair[usize::from(grant)].replace(digest).map_or(false, |was| was != digest) {
                 return Err(AdmitError::Unkept(NoCell::Conflicting { subject: Subject::from_str_in(subject, result_alloc) }));
             }
         } else if subject == image_subject {
@@ -3050,7 +3058,11 @@ pub(crate) fn admit_reads_with_probes<'a>(
                 return Err(AdmitError::Unkept(NoCell::Unobserved { subject }));
             }
         }
-        file(Subject::from_str_in(crate::sweep::EXECUTOR_FILE, result_alloc), context.expect("validated every grant"));
+        let executor = Subject::from_str_in(crate::sweep::EXECUTOR_FILE, result_alloc);
+        let Some(context) = context else {
+            return Err(AdmitError::Unkept(NoCell::Unobserved { subject: executor }));
+        };
+        file(executor, context);
     }
     let tree_reads = observed.iter().filter_map(|read| {
         let subject = read.subject.as_str();

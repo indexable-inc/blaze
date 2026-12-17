@@ -371,7 +371,8 @@ impl fmt::Display for UnitsCause {
         match self {
             UnitsCause::Refused(why) => write!(f, "{why}"),
             UnitsCause::UnitsMoved { name } | UnitsCause::Failed { name } | UnitsCause::SourceGone { name } | UnitsCause::Unfetched { name } => write!(f, "{} ({name:?})", self.phase()),
-            _ => f.write_str(self.phase()),
+            UnitsCause::ReadBack | UnitsCause::NoAnswer | UnitsCause::NoGraph | UnitsCause::NotSwept
+            | UnitsCause::GraphMoved | UnitsCause::World => f.write_str(self.phase()),
         }
     }
 }
@@ -674,7 +675,7 @@ fn stood<'f>(
         let Ok(made) = &one.made else { return Ok(Err(UnitsCause::UnitsMoved { name: one.name })) };
         match back.row(one.name)? {
             Some(row) if !row.failed && row.key == tools.key(one.name, &units) && row.out == made.out => {}
-            _ => return Ok(Err(UnitsCause::UnitsMoved { name: one.name })),
+            Some(_) | None => return Ok(Err(UnitsCause::UnitsMoved { name: one.name })),
         }
     }
     let name = Name::unit_graph();
@@ -841,13 +842,11 @@ fn pre_adopt_crates_parallel<'f>(
     // Open cargo's `registry/cache` crates.io folder list once on the coordinator (read-only).
     let mut cache_folders: Vec<Path, &Frame> = Vec::new_in(&scratch);
     let cargo_registry = if let Some(home) = env.cargo_home {
-        if let Ok(reg_path) = Path::new("registry")
-            && let Ok(reg) = env.fs.home(&span, home, &reg_path)
-        {
+        let reg_path = Path::new("registry")?;
+        if let Ok(reg) = env.fs.home(&span, home, &reg_path) {
             let reg = reg.read_only();
-            if let Ok(cache_path) = Path::new("cache")
-                && let Ok(Some(entries)) = reg.entries(&span, &cache_path)
-            {
+            let cache_path = Path::new("cache")?;
+            if let Ok(Some(entries)) = reg.entries(&span, &cache_path) {
                 for (name, _) in entries.iter().filter(|(name, _)| blaze_fetch::local::crates_io_folder(name)) {
                     if let Ok(sub) = Path::new(name) {
                         cache_folders.push(cache_path.join(&sub));
@@ -933,7 +932,7 @@ fn pre_adopt_crates_parallel<'f>(
                     let full = folder.join(&archive_path);
                     let len = match registry.stat(wcx, &full) {
                         Ok(Some(meta)) if !meta.dir => meta.len,
-                        _ => continue,
+                        Ok(Some(_)) | Ok(None) | Err(_) => continue,
                     };
                     let Ok(len) = usize::try_from(len) else { continue };
                     let Ok(read_frame) = Frame::with_reserve(len.max(1 << 16).saturating_add(1 << 16), bstd::mem::Tag::Other) else {
@@ -951,11 +950,11 @@ fn pre_adopt_crates_parallel<'f>(
                         version: blaze_own::String::from_str_in(target.version, local_alloc),
                         sha256: target.sha256,
                     };
-                    if let Ok((record, _)) = blaze_fetch::local::adopt(&unit, bytes.as_slice(), &blaze_fetch::fetch::Limits::REAL.unpack, local_alloc)
-                        && sources_ref.publish(wcx, &rec_path, Content::bytes(record.as_slice()), Durable::No).is_ok()
-                    {
-                        job.result = PreAdopt::Ready(key);
-                        break;
+                    if let Ok((record, _)) = blaze_fetch::local::adopt(&unit, bytes.as_slice(), &blaze_fetch::fetch::Limits::REAL.unpack, local_alloc) {
+                        if sources_ref.publish(wcx, &rec_path, Content::bytes(record.as_slice()), Durable::No).is_ok() {
+                            job.result = PreAdopt::Ready(key);
+                            break;
+                        }
                     }
                 }
             }
@@ -1262,7 +1261,8 @@ fn seal_world<'f>(
             return Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) });
         }
     };
-    record.out = crate::work::seal_graph(&mut record, sealed(made.list_bytes(), frame));
+    record.out = crate::work::seal_graph(&mut record, sealed(made.list_bytes(), frame))
+        .map_err(|why| Failure { failure: TaskFailure { name, why }, words: None })?;
     Ok((record, made))
 }
 

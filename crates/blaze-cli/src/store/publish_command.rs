@@ -107,7 +107,7 @@ pub(crate) struct Words<'a> {
 pub(crate) fn words<'a>(mut each: impl Iterator<Item = &'a str>) -> Result<Words<'a>, CliError> {
     match each.next() {
         Some("publish") => {}
-        _ => {
+        Some(_) | None => {
             return Err(CliError::Usage(
                 "`blaze store` has one subcommand: `blaze store publish <folder> --signer <key file>`",
             ));
@@ -130,7 +130,7 @@ pub(crate) fn words<'a>(mut each: impl Iterator<Item = &'a str>) -> Result<Words
     }
     match (folder, signer) {
         (Some(folder), Some(signer)) => Ok(Words { folder, signer }),
-        _ => Err(CliError::Usage(USAGE)),
+        (None, _) | (Some(_), None) => Err(CliError::Usage(USAGE)),
     }
 }
 

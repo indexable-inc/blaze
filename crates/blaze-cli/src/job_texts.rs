@@ -32,7 +32,7 @@ pub(crate) fn checkout_outline<'a, 'h>(
         .filter(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition));
     let literal = locate(Name::file(real.as_bytes()));
     let matches = |one: &Outlined<'_>| edition.is_none_or(|byte| one.edition == byte);
-    if literal.is_some_and(matches) {
+    if literal.map_or(false, matches) {
         return literal;
     }
     let module = crate::sweep::module_slot_stem(real).and_then(|stem| {
@@ -94,7 +94,7 @@ impl<'n> Packs<'n> {
         match self {
             Packs::SyncLazy(lazy, fs) => lazy.read_str(cx, fs, frame, k, inner),
             Packs::Shared(shared) => shared.read_str(cx, frame, k, inner),
-            _ => self.tree(cx, frame, k)?.read_str_slice(inner, frame).ok()?,
+            Packs::Open(_) | Packs::OnFirstRead(_) => self.tree(cx, frame, k)?.read_str_slice(inner, frame).ok()?,
         }
     }
 
@@ -105,7 +105,7 @@ impl<'n> Packs<'n> {
         match self {
             Packs::SyncLazy(lazy, fs) => lazy.read_slice(cx, fs, frame, k, inner),
             Packs::Shared(shared) => shared.read_slice(cx, frame, k, inner),
-            _ => self.tree(cx, frame, k)?.read_slice(inner, frame).ok()?,
+            Packs::Open(_) | Packs::OnFirstRead(_) => self.tree(cx, frame, k)?.read_slice(inner, frame).ok()?,
         }
     }
 
@@ -120,7 +120,7 @@ impl<'n> Packs<'n> {
     ) -> Option<Result<(&'n str, &'n crate::body_types::CachedCheckout), bstd::sync::OnceError<core::convert::Infallible>>> {
         match self {
             Packs::SyncLazy(lazy, _) => Some(lazy.read_checkout(cx, root, inner)),
-            _ => None,
+            Packs::Open(_) | Packs::OnFirstRead(_) | Packs::Shared(_) => None,
         }
     }
 
@@ -151,7 +151,7 @@ impl<'n> Packs<'n> {
     pub(crate) fn checkout_digest(&self, inner: &str) -> Option<blaze_ids::ContentId> {
         match self {
             Packs::SyncLazy(lazy, _) => lazy.checkout_digest(inner),
-            _ => None,
+            Packs::Open(_) | Packs::OnFirstRead(_) | Packs::Shared(_) => None,
         }
     }
 
@@ -160,7 +160,7 @@ impl<'n> Packs<'n> {
     pub(crate) fn cached_checkout_path(&self, inner: &str) -> Option<&'n str> {
         match self {
             Packs::SyncLazy(lazy, _) => lazy.cached_checkout_path(inner),
-            _ => None,
+            Packs::Open(_) | Packs::OnFirstRead(_) | Packs::Shared(_) => None,
         }
     }
 }
@@ -391,7 +391,10 @@ impl<'n> JobTexts<'n> {
                 crate::work::Unread::Path(_) => Found::Absent,
                 crate::work::Unread::Fs(error) => match error.kind {
                     FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory => Found::Absent,
-                    _ => {
+                    FsKind::Exists | FsKind::Stopped(_) | FsKind::OverQuota(_) | FsKind::Stale { .. }
+                    | FsKind::Moved { .. } | FsKind::Driver(_) | FsKind::Answered(_) | FsKind::Reserve(_)
+                    | FsKind::Reserving(_) | FsKind::TooLong { .. } | FsKind::Confined(_)
+                    | FsKind::NoRootDescriptor | FsKind::TwoContents { .. } => {
                         let why: &'n bstd::fs::FsError = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(error, self.frame));
                         Found::Unknown(Unread { path: held_str(inner, self.frame), why })
                     }
@@ -453,10 +456,10 @@ impl<'n> JobTexts<'n> {
         for (path, bytes) in sources {
             let Some(one) = checkout_outline(outlines, path, None, erased.handle()) else { continue };
             let Ok(record) = &one.made else { continue };
-            if let Some(Some(pin)) = record.outlined_text.get()
-                && bytes.is_some_and(|read| core::ptr::eq(read, pin.text.as_bytes()))
-            {
-                continue;
+            if let Some(Some(pin)) = record.outlined_text.get() {
+                if bytes.map_or(false, |read| core::ptr::eq(read, pin.text.as_bytes())) {
+                    continue;
+                }
             }
             if crate::engine_tasks::surface_of(record).is_none() {
                 continue;
@@ -628,7 +631,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'n>> {
         match self.env {
             Some((at, env)) if at == krate => Some(env),
-            _ => self.envs?.env_of(krate),
+            Some(_) | None => self.envs?.env_of(krate),
         }
     }
 

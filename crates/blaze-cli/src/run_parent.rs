@@ -1301,7 +1301,7 @@ impl Make for VerifiedRunMaker<'_> {
         proof: Option<VerifiedRecordBytes<'_>>,
     ) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {
         let began = self.clock.map(|c| blaze_core::wait::Clock::now(&c));
-        let res = if self.verified.as_ref().is_some_and(|v| v.contains(key, under)) {
+        let res = if self.verified.as_ref().map_or(false, |v| v.contains(key, under)) {
             self.pending_enclosers = crate::test_drive::suite_cache::LocalEnclosers::default();
             Ok(Some(blaze_ladder::code_records::reads::Verdict::Holds))
         } else {
@@ -1516,22 +1516,25 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         probe[..16].copy_from_slice(&prefix);
         let krate = records.crate_of(blaze_id::ItemKey(blaze_ids::ContentId(probe)))?;
         let items_rec = records.items_record(krate)?;
-        if let ItemPrefix::One(idx) = items_rec.find_item_prefix(&prefix)
-            && let Ok(Some(row)) = items_rec.item_at(idx)
-            && let Some(span) = row.text
-        {
-            return usize::try_from(span.len).ok();
-        }
-        if let Ok(Some(member_key)) = records.member_beginning(krate, item)
-            && let Ok(Some((owner, _))) = items_rec.member_owner(member_key)
-            && let Ok(Some(members)) = items_rec.members(owner)
-        {
-            for member in members.iter() {
-                if let Ok(m) = member
-                    && m.key == member_key
-                    && let Some(span) = m.text
-                {
+        if let ItemPrefix::One(idx) = items_rec.find_item_prefix(&prefix) {
+            if let Ok(Some(row)) = items_rec.item_at(idx) {
+                if let Some(span) = row.text {
                     return usize::try_from(span.len).ok();
+                }
+            }
+        }
+        if let Ok(Some(member_key)) = records.member_beginning(krate, item) {
+            if let Ok(Some((owner, _))) = items_rec.member_owner(member_key) {
+                if let Ok(Some(members)) = items_rec.members(owner) {
+                    for member in members.iter() {
+                        if let Ok(m) = member {
+                            if m.key == member_key {
+                                if let Some(span) = m.text {
+                                    return usize::try_from(span.len).ok();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2618,15 +2621,15 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         // if a placed entry was evicted from CAS, self-heal by recomputing it cleanly.
         let mut at = 0usize;
         while row.is_none() && at < started.walk.len() {
-            if started.walk.how(at) == How::Waiting
-                && let Some(cleared) = Cleared::placed(&started.walk, placed.as_slice(), at)
-            {
-                let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
-                    at += 1;
-                    continue;
-                };
-                step_placed_or_recompute(started, placed, front, &mut **store, &builder, tally, r, placed_key)?;
-                row = started.walk.row_of(&code);
+            if started.walk.how(at) == How::Waiting {
+                if let Some(cleared) = Cleared::placed(&started.walk, placed.as_slice(), at) {
+                    let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
+                        at += 1;
+                        continue;
+                    };
+                    step_placed_or_recompute(started, placed, front, &mut **store, &builder, tally, r, placed_key)?;
+                    row = started.walk.row_of(&code);
+                }
             }
             at += 1;
         }
@@ -3021,13 +3024,13 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         if crate::code_pool::Locality::cold(tabled, *front, || self.name_of(sym)) {
                             continue;
                         }
-                        if self.started.as_ref().is_some_and(|s| s.walk.how(callee) != How::Waiting) {
+                        if self.started.as_ref().map_or(false, |s| s.walk.how(callee) != How::Waiting) {
                             frontier.shorten(sym, next_depth);
                             continue;
                         }
                     }
                     PrefetchPolicy::Profile(_) => {
-                        if unweighted && self.front.item_text_bytes(tabled).is_some_and(|len| len > cold_max_bytes) {
+                        if unweighted && self.front.item_text_bytes(tabled).map_or(false, |len| len > cold_max_bytes) {
                             continue;
                         }
                     }
@@ -3141,34 +3144,35 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         // (Rule 74 `verify-once`, zero `verify_instance`) so their direct callees become visible.
         let mut steps = 0usize;
         let mut placed_at = 0usize;
-        while let Some(started) = self.started.as_mut()
-            && placed_at < started.walk.len()
-            && steps < MAX_WARMUP_FRONTIER_STEPS
-        {
-            if started.walk.how(placed_at) == How::Waiting
-                && let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), placed_at)
-            {
-                let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
-                    placed_at += 1;
-                    continue;
-                };
-                steps += 1;
-                let rsym = started.walk.symbol(r).0;
-                match started.walk.step_placed::<RunError>(
-                    r,
-                    placed_key,
-                    &*self.store,
-                    self.front.form(),
-                    MOST_WALKED,
-                    &mut started.scratch,
-                ) {
-                    Ok(body_ids::PlacedStep::Stepped(_)) => {}
-                    Ok(body_ids::PlacedStep::Evicted { .. }) => {
-                        remove_placed(&mut self.placed, rsym);
-                        self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
-                    }
-                    Err(why) => {
-                        bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+        while steps < MAX_WARMUP_FRONTIER_STEPS {
+            let Some(started) = self.started.as_mut() else { break };
+            if placed_at >= started.walk.len() {
+                break;
+            }
+            if started.walk.how(placed_at) == How::Waiting {
+                if let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), placed_at) {
+                    let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
+                        placed_at += 1;
+                        continue;
+                    };
+                    steps += 1;
+                    let rsym = started.walk.symbol(r).0;
+                    match started.walk.step_placed::<RunError>(
+                        r,
+                        placed_key,
+                        &*self.store,
+                        self.front.form(),
+                        MOST_WALKED,
+                        &mut started.scratch,
+                    ) {
+                        Ok(body_ids::PlacedStep::Stepped(_)) => {}
+                        Ok(body_ids::PlacedStep::Evicted { .. }) => {
+                            remove_placed(&mut self.placed, rsym);
+                            self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
+                        }
+                        Err(why) => {
+                            bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+                        }
                     }
                 }
             }
@@ -3195,11 +3199,11 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             for row in 0..started.walk.len() {
                 if started.walk.how(row) == How::Waiting && started.walk.kind(row) == RowKind::Instance {
                     let sym = started.walk.symbol(row).0;
-                    if let Some(weight) = eligible_weight(sym)
-                        && seen_rows.insert(row, ()).is_none()
-                    {
-                        with alloc = alloc {
-                            frontier.push((row, sym, weight));
+                    if let Some(weight) = eligible_weight(sym) {
+                        if seen_rows.insert(row, ()).is_none() {
+                            with alloc = alloc {
+                                frontier.push((row, sym, weight));
+                            }
                         }
                     }
                 }
@@ -3646,12 +3650,12 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
     /// A reached function has enough instance information to answer its first call.
     pub(crate) fn has_function_row(&self, symbol: CodeSymbol) -> bool {
-        self.started.as_ref().is_some_and(|started| started.walk.row_of(&symbol).is_some())
+        self.started.as_ref().map_or(false, |started| started.walk.row_of(&symbol).is_some())
     }
 
     /// Whether the body ids and the maker have been made.
     pub(crate) fn is_heavy(&self) -> bool {
-        self.started.as_ref().is_some_and(|started| started.heavy.is_some())
+        self.started.as_ref().map_or(false, |started| started.heavy.is_some())
     }
 
     pub(crate) fn tally(&self) -> Tally {
@@ -4183,28 +4187,28 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         if started.walk.row_of(&code).is_none() && self.placed.binary_search_by_key(&sym, |p| p.0).is_ok() {
             let mut at = 0usize;
             while started.walk.row_of(&code).is_none() && at < started.walk.len() {
-                if started.walk.how(at) == How::Waiting
-                    && let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), at)
-                {
-                    let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
-                        at += 1;
-                        continue;
-                    };
-                    let rsym = started.walk.symbol(r).0;
-                    match started.walk.step_placed::<RunError>(
-                        r,
-                        placed_key,
-                        &*self.store,
-                        self.front.form(),
-                        MOST_WALKED,
-                        &mut started.scratch,
-                    ) {
-                        Ok(body_ids::PlacedStep::Stepped(_)) => {}
-                        Ok(body_ids::PlacedStep::Evicted { .. }) => {
-                            remove_placed(&mut self.placed, rsym);
-                            self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
+                if started.walk.how(at) == How::Waiting {
+                    if let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), at) {
+                        let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
+                            at += 1;
+                            continue;
+                        };
+                        let rsym = started.walk.symbol(r).0;
+                        match started.walk.step_placed::<RunError>(
+                            r,
+                            placed_key,
+                            &*self.store,
+                            self.front.form(),
+                            MOST_WALKED,
+                            &mut started.scratch,
+                        ) {
+                            Ok(body_ids::PlacedStep::Stepped(_)) => {}
+                            Ok(body_ids::PlacedStep::Evicted { .. }) => {
+                                remove_placed(&mut self.placed, rsym);
+                                self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
+                            }
+                            Err(why) => return Err(ParentError::Walk { symbol: rsym, why }),
                         }
-                        Err(why) => return Err(ParentError::Walk { symbol: rsym, why }),
                     }
                 }
                 at += 1;
@@ -4876,50 +4880,50 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         // until the walk reaches it; no row the program has not run is stepped.
         let mut at = 0;
         while row.is_none() && at < started.walk.len() {
-            if started.walk.how(at) == How::Waiting
-                && let Some(cleared) = Cleared::placed(&started.walk, placed.as_slice(), at)
-            {
-                let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
-                    at += 1;
-                    continue;
-                };
-                step_placed_or_recompute(started, placed, front, &mut **store, &builder, tally, r, placed_key)?;
-                row = started.walk.row_of(&code);
+            if started.walk.how(at) == How::Waiting {
+                if let Some(cleared) = Cleared::placed(&started.walk, placed.as_slice(), at) {
+                    let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
+                        at += 1;
+                        continue;
+                    };
+                    step_placed_or_recompute(started, placed, front, &mut **store, &builder, tally, r, placed_key)?;
+                    row = started.walk.row_of(&code);
+                }
             }
             at += 1;
         }
         // No instance the walk has reached: a special record of the run (the shim, the getter,
         // the ender), asked first, as it is never a row.
-        if row.is_none()
-            && let Some(made) = started.start.special(&code, &builder, &mut **store, *alloc)?
-        {
-            cx.span(FIRST_CALL_SPAN).event(HOW_SPECIAL);
-            let entry = store.get(made.key).map_err(|why| ParentError::Store { symbol: symbol.0, why })?.ok_or_else(|| ParentError::NotStored { symbol: symbol.0 })?;
-            let unread = |why| ParentError::Entry { symbol: symbol.0, why };
-            let decoded = DecodedEntry::read(front, &**store, made.key, entry).map_err(unread)?;
-            let record = decoded.record(front).map_err(unread)?;
-            prepare_publication(&mut *front, started.start.head().personality, None, symbol.0, record, decoded.proof(), values)?;
-            let id = folder.file(record)?;
-            started.list.clear();
-            decoded.declared(front, &mut started.list).map_err(unread)?;
-            if !started.list.statics().is_empty() || !started.list.thread_locals().is_empty() {
-                return Err(ParentError::SpecialStatic { symbol: symbol.0 });
+        if row.is_none() {
+            if let Some(made) = started.start.special(&code, &builder, &mut **store, *alloc)? {
+                cx.span(FIRST_CALL_SPAN).event(HOW_SPECIAL);
+                let entry = store.get(made.key).map_err(|why| ParentError::Store { symbol: symbol.0, why })?.ok_or_else(|| ParentError::NotStored { symbol: symbol.0 })?;
+                let unread = |why| ParentError::Entry { symbol: symbol.0, why };
+                let decoded = DecodedEntry::read(front, &**store, made.key, entry).map_err(unread)?;
+                let record = decoded.record(front).map_err(unread)?;
+                prepare_publication(&mut *front, started.start.head().personality, None, symbol.0, record, decoded.proof(), values)?;
+                let id = folder.file(record)?;
+                started.list.clear();
+                decoded.declared(front, &mut started.list).map_err(unread)?;
+                if !started.list.statics().is_empty() || !started.list.thread_locals().is_empty() {
+                    return Err(ParentError::SpecialStatic { symbol: symbol.0 });
+                }
+                decoded.statics_named(front, named).map_err(unread)?;
+                named.sort_unstable();
+                crate::guarded::dedup_sorted(named);
+                for i in 0..started.list.len() {
+                    let callee = started.walk.root::<RunError>(started.list.row(i), MOST_WALKED).map_err(|why| ParentError::Walk { symbol: symbol.0, why })?;
+                    with alloc = declares.get().1 { declares.push(Symbol(started.walk.symbol(callee).0)) };
+                }
+                tally.reached += 1;
+                match made.found {
+                    true => tally.found += 1,
+                    false => tally.made += 1,
+                }
+                front.watch().see(Step::Answered(if made.found { Answered::Found } else { Answered::Made }));
+                folder.kept(id, Kept::Code(made.key), &mut **store)?;
+                return Ok(Resolved::Record { key: made.key, record: id, declares: declares.as_slice(), data: &[], named: named.as_slice(), sent: folder.take() });
             }
-            decoded.statics_named(front, named).map_err(unread)?;
-            named.sort_unstable();
-            crate::guarded::dedup_sorted(named);
-            for i in 0..started.list.len() {
-                let callee = started.walk.root::<RunError>(started.list.row(i), MOST_WALKED).map_err(|why| ParentError::Walk { symbol: symbol.0, why })?;
-                with alloc = declares.get().1 { declares.push(Symbol(started.walk.symbol(callee).0)) };
-            }
-            tally.reached += 1;
-            match made.found {
-                true => tally.found += 1,
-                false => tally.made += 1,
-            }
-            front.watch().see(Step::Answered(if made.found { Answered::Found } else { Answered::Made }));
-            folder.kept(id, Kept::Code(made.key), &mut **store)?;
-            return Ok(Resolved::Record { key: made.key, record: id, declares: declares.as_slice(), data: &[], named: named.as_slice(), sent: folder.take() });
         }
         // Still unreached (the start list's cap broke the chain to it): walk forward from the
         // roots, stepping each row still waiting in walk order, at most `MOST_WALKED`, until the
@@ -4949,12 +4953,12 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         *walked = 0;
         let Some(row) = row else {
             // Otherwise wait only within the bounded in-flight window (`pick_unknown_in_flight`).
-            if codes == Codes::Pooled
-                && let Some(waiting_on) =
-                    pick_unknown_in_flight(symbol.0, started.walk.len(), in_flight.as_slice(), unknown_probes)
-            {
-                *last_asked = Some(waiting_on);
-                return Ok(Resolved::Waiting);
+            if codes == Codes::Pooled {
+                if let Some(waiting_on) =
+                    pick_unknown_in_flight(symbol.0, started.walk.len(), in_flight.as_slice(), unknown_probes) {
+                    *last_asked = Some(waiting_on);
+                    return Ok(Resolved::Waiting);
+                }
             }
             return Ok(Resolved::Unknown);
         };
@@ -5400,7 +5404,7 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
             let candidate = opt_publication_verified(
                 proof,
                 |target| admitted.contains_key(&target.0) || needs.published_record(&target.0).is_some(),
-                |target| needs.has_static(target) || data_at.get(&target.0).is_some_and(|&at| at <= index),
+                |target| needs.has_static(target) || data_at.get(&target.0).map_or(false, |&at| at <= index),
                 |target| with alloc = named.get().1 { named.push(target) },
             ).map_err(|why| ParentError::Decode { symbol: code.symbol.0, why })?;
             let usable = match candidate {
@@ -5516,7 +5520,7 @@ impl<'a> DemandReplay<'a> {
 
     pub(crate) fn pending<F: Front, D: Folder>(&self, lazy: &Lazy<'_, '_, F, D>) -> bool {
         !self.ready.is_empty() || (!self.ranks.is_empty()
-            && lazy.started.as_ref().is_some_and(|s| self.scanned < s.walk.len()))
+            && lazy.started.as_ref().map_or(false, |s| self.scanned < s.walk.len()))
     }
 
     pub(crate) fn next<F: Front, D: Folder>(
@@ -5966,10 +5970,10 @@ impl<'a> Needs<'a> {
     /// static does, under the same symbol.
     #[expect(dead_code, reason = "D175: called once the front end registers the program's own C names (the checker's writer's item), before `ahead_of`")]
     pub(crate) fn declare_c_defined<A: Allocator>(&mut self, functions: &[Symbol], out: &mut std::vec::Vec<u8, A>) -> Result<(), ParentError> {
-        if let Some(first) = functions.first()
-            && self.published
-        {
-            return Err(ParentError::CDefinedLate { symbol: first.0 });
+        if let Some(first) = functions.first() {
+            if self.published {
+                return Err(ParentError::CDefinedLate { symbol: first.0 });
+            }
         }
         for &symbol in functions {
             self.slot_of(symbol)?;
@@ -6063,12 +6067,12 @@ impl<'a> Needs<'a> {
                 if self.first_sent.contains(&sym.0) {
                     continue;
                 }
-                if let Some(&batch_idx) = self.spec_datum_batch.get(&sym.0)
-                    && visited.insert(batch_idx)
-                {
-                    with alloc = pull_batches.get().1 { pull_batches.push(batch_idx) };
-                    for &dep in self.spec_batches[batch_idx].named.iter() {
-                        with alloc = work.get().1 { work.push(dep) };
+                if let Some(&batch_idx) = self.spec_datum_batch.get(&sym.0) {
+                    if visited.insert(batch_idx) {
+                        with alloc = pull_batches.get().1 { pull_batches.push(batch_idx) };
+                        for &dep in self.spec_batches[batch_idx].named.iter() {
+                            with alloc = work.get().1 { work.push(dep) };
+                        }
                     }
                 }
             }
@@ -6272,12 +6276,11 @@ impl<'a> Needs<'a> {
                     self.placed_positioned += 1;
                 }
             }
-            if let Some(opt) = override_entry
-                && opt.record != row.record
-                && !opt.values.is_empty()
-            {
-                self.positioned.insert(opt.record.0, with alloc = self.alloc { Covariant::new(CapVec::from_slice(opt.values.as_slice()), self.alloc) });
-                self.placed_positioned += 1;
+            if let Some(opt) = override_entry {
+                if opt.record != row.record && !opt.values.is_empty() {
+                    self.positioned.insert(opt.record.0, with alloc = self.alloc { Covariant::new(CapVec::from_slice(opt.values.as_slice()), self.alloc) });
+                    self.placed_positioned += 1;
+                }
             }
             // The group's two lists out of `self` while the one writer borrows it, then back.
             let data = core::mem::replace(&mut self.group_data, Covariant::new(CapVec::new(), self.alloc));
@@ -6418,7 +6421,8 @@ impl<'a> Needs<'a> {
     /// serves the rest again once the code came (D194).
     pub(crate) fn serve<R: Resolve + ?Sized, A: Allocator>(&mut self, resolve: &mut R, inbox: &[u8], out: &mut std::vec::Vec<u8, A>) -> Result<usize, ParentError> {
         let mut taken = 0;
-        while let Some((item, len)) = split(&inbox[taken..])? {
+        let mut remaining = inbox;
+        while let Some((item, len)) = split(remaining)? {
             let (_, up) = Up::decode(item)?;
             match up {
                 Up::Need { need, .. } => {
@@ -6439,7 +6443,8 @@ impl<'a> Needs<'a> {
                     self.record_fault(fault);
                 }
             }
-            taken += len;
+            remaining = remaining.get(len..).ok_or(WireError::Short { at: taken })?;
+            taken = inbox.len() - remaining.len();
         }
         Ok(taken)
     }

@@ -277,7 +277,7 @@ pub(crate) fn source_read<'n>(records: &'n Records<'n>, subjects: &Subjects, rea
         TableRead::Text { key } => text_cell(records, subjects, key),
         TableRead::Signature { key } => signature_text_cell(records, subjects, key),
         TableRead::File { krate, file } => file_cell(records, subjects, krate, file),
-        _ => Ok(None),
+        TableRead::Names(_) | TableRead::Head { .. } | TableRead::Impls { .. } => Ok(None),
     }
 }
 
@@ -290,7 +290,7 @@ fn file_cell<'n>(records: &'n Records<'n>, subjects: &Subjects, prefix: [u8; 8],
         return Ok(None);
     }
     let first = subjects.partition_point(|row| row.prefix < prefix);
-    if subjects.get(first).is_some_and(|row| row.prefix == prefix) {
+    if subjects.get(first).map_or(false, |row| row.prefix == prefix) {
         let row = subjects
             .binary_search_by(|row| (row.prefix, row.file).cmp(&(prefix, file)))
             .map_err(|_| {
@@ -350,7 +350,7 @@ fn text_cell_of<'n>(
                 let name = row.name.ok_or_else(|| bad("member owner names an unnamed member"))?;
                 let at = row.text.ok_or_else(|| bad("member has no text span"))?.at;
                 let placement = (at, owner, Some((row.kind, name)));
-                if found.replace(placement).is_some_and(|previous| previous != placement) {
+                if found.replace(placement).map_or(false, |previous| previous != placement) {
                     return Err(bad("the same member key has definitions at different sources"));
                 }
             }
@@ -395,15 +395,15 @@ pub(crate) fn head_label<'n>(records: &'n Records<'n>, want: Want, g: Alloc<'sta
         Want::MemberFn(lib, member) => {
             let mut found = None;
             NamesSource::each_member(records, lib, &mut |m| {
-                if let (blaze_surface::ItemKind::Function, Some(n)) = (m.kind, m.name)
-                    && member_key_of(checker_of(lib), MemberKind::Fn, n) == member
-                {
-                    found = Some(n);
+                if let (blaze_surface::ItemKind::Function, Some(n)) = (m.kind, m.name) {
+                    if member_key_of(checker_of(lib), MemberKind::Fn, n) == member {
+                        found = Some(n);
+                    }
                 }
             });
             Some(found)
         }
-        _ => None,
+        Want::Head(_) | Want::Adt(_) | Want::Impl(_) | Want::Fn(_) | Want::Members(_) => None,
     };
     match (module, name, member) {
         (Some(module), Some(name), None) => leak(g, format_args!("{module}::{name}")),
@@ -414,6 +414,6 @@ pub(crate) fn head_label<'n>(records: &'n Records<'n>, want: Want, g: Alloc<'sta
         _ if key.is_inner() => leak(g, format_args!("an item declared in a body, which the names records hold no row of (its key is its body's lowering's, front2 locals.rs: {})", blaze_ladder::front2::item_shown::ItemShown::of_lib(records, key))),
         // A path-less item the names do hold (an impl): where it is written, by front2
         // item_shown.rs (its module, its file or the macro call that wrote it), then its key.
-        _ => leak(g, format_args!("{}", blaze_ladder::front2::item_shown::ItemShown::of_lib(records, key))),
+        (None, _, _) | (Some(_), None, None) | (Some(_), _, Some(None)) => leak(g, format_args!("{}", blaze_ladder::front2::item_shown::ItemShown::of_lib(records, key))),
     }
 }

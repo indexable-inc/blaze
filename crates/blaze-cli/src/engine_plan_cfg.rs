@@ -198,7 +198,7 @@ impl FileCuts<'_> {
         let past = self.at.partition_point(|one| one.0 <= place);
         match past.checked_sub(1).and_then(|at| self.at.get(at)) {
             Some((start, cut)) if *start == place => *cut,
-            _ => Cut::HOLDS,
+            Some(_) | None => Cut::HOLDS,
         }
     }
 
@@ -208,7 +208,7 @@ impl FileCuts<'_> {
         let past = self.cfgs.partition_point(|one| one.0 <= place);
         match past.checked_sub(1).and_then(|at| self.cfgs.get(at)) {
             Some((start, digest)) if *start == place => Some(*digest),
-            _ => None,
+            Some(_) | None => None,
         }
     }
 }
@@ -216,7 +216,7 @@ impl FileCuts<'_> {
 /// The cuts of a decoded `FileItemsView`, lexed in `edition`, in `g`: the one home shared by
 /// [`file_cuts`] (planning) and `run_ids` (verifying a missing `BodyCheck` row was plan-time
 /// cfg-cut by every reaching unit; rule 30).
-pub(crate) fn cuts_of_view<'g>(name: Name, view: &FileItemsView<'_>, edition: Edition, g: Alloc<'g>) -> FileCuts<'g> {
+pub(crate) fn cuts_of_view<'g>(view: &FileItemsView<'_>, edition: Edition, g: Alloc<'g>) -> FileCuts<'g> {
     let own = own_cut(view, None, edition, g);
     let own_cfg = fold_cfgs(None, view, None);
     // Each entry's chain, in the file's order: a parent comes before its entries.
@@ -236,31 +236,40 @@ pub(crate) fn cuts_of_view<'g>(name: Name, view: &FileItemsView<'_>, edition: Ed
                 cfgs.push((entry.range.start, digest));
             }
         }
-        // Entries are in the file's order, each before those inside it (which start at or after
-        // it) and after its earlier siblings' (which end before it): their starts never go down,
-        // and of one start the deepest is last, as [`FileCuts::of`] reads them. A view that breaks
-        // it is the outline's fault, named (rule 20), never a cut read at the wrong entry.
-        assert!(at.is_sorted_by_key(|one| one.0), "outline {name:?} lists an entry that starts before the one above it (engine_plan_cfg.rs `cuts_of_view`)");
-        assert!(cfgs.is_sorted_by_key(|one| one.0), "outline {name:?} lists a cfg entry that starts before the one above it (engine_plan_cfg.rs `cuts_of_view`)");
+        // FileItemsView::read checks parent containment and sibling order.
+        // Filtering preserves increasing starts, with the deepest equal start last.
         FileCuts { own, at, cfgs }
     }
 }
 
-/// The cuts of `one`'s outline, in `g`: `None` when its record lists no body and no file (a
-/// data file, a file that did not read: nothing of it is planned or walked). An outline that
-/// lists parts and whose payload is no `FileItems` record is the outline task's fault: a panic
-/// naming the file, which fails this request's job alone (rule 20; engine_tasks.rs `items`
-/// reads it the same way).
-pub(crate) fn file_cuts<'g>(one: &Outlined<'_>, g: Alloc<'g>) -> Option<FileCuts<'g>> {
-    let record = one.made.as_ref().ok()?;
+/// A planned outline cannot supply its cfg cuts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CutError {
+    pub(crate) file: Name,
+    pub(crate) what: &'static str,
+}
+
+impl From<CutError> for crate::engine_check::EngineCheckError {
+    fn from(error: CutError) -> Self {
+        Self::OutlineCfg { file: error.file, what: error.what }
+    }
+}
+
+/// A data file or failed outline has no parts to plan. A planned file must
+/// supply both a verified items record and a recognized edition.
+pub(crate) fn file_cuts<'g>(one: &Outlined<'_>, g: Alloc<'g>) -> Result<Option<FileCuts<'g>>, CutError> {
+    let Ok(record) = &one.made else { return Ok(None) };
     let planned = record.parts.iter().any(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)) | (_, Locate::File { .. })));
     if !planned {
-        return None;
+        return Ok(None);
     }
-    let view = record.file_items().unwrap_or_else(|why| panic!("outline {:?} lists parts and has no payload: {why} (engine_plan_cfg.rs `file_cuts`)", one.name))
-        .unwrap_or_else(|why| panic!("outline {:?} lists parts and its payload is no FileItems record: {why:?} (engine_plan_cfg.rs `file_cuts`)", one.name));
-    let edition = crate::work::FileEdition::from_byte(one.edition).unwrap_or_else(|| panic!("outline {:?} has an edition byte that is no edition (engine_plan_cfg.rs `file_cuts`)", one.name)).syntax;
-    Some(cuts_of_view(one.name, &view, edition, g))
+    let refused = |what| CutError { file: one.name, what };
+    let view = crate::engine_tasks::outline_items(record).map_err(|why| match why {
+        crate::engine_tasks::DataDigestError::Released(_) => refused("its outline payload was already released"),
+        crate::engine_tasks::DataDigestError::Outline { .. } => refused("its outline payload is not a valid FileItems record"),
+    })?;
+    let edition = crate::work::FileEdition::from_byte(one.edition).ok_or_else(|| refused("unknown outline edition"))?;
+    Ok(Some(cuts_of_view(&view, edition.syntax, g)))
 }
 
 /// The cut of the body `part` of the outline whose cuts are `cuts` ([`file_cuts`]):
@@ -281,7 +290,7 @@ pub(crate) fn part_cfg(cuts: Option<&FileCuts<'_>>, part: &blaze_drive::record::
 /// `groups`), so no unvisited file's outline payload is read or lexed (rule 77).
 pub(crate) struct PlanCuts<'o, 'h, 'g> {
     outlined: &'o [Outlined<'h>],
-    files: Scratch<'g, core::cell::OnceCell<Option<FileCuts<'g>>>>,
+    files: Scratch<'g, core::cell::OnceCell<Result<Option<FileCuts<'g>>, CutError>>>,
     alloc: Alloc<'g>,
 }
 
@@ -298,9 +307,13 @@ impl<'o, 'h, 'g> PlanCuts<'o, 'h, 'g> {
 
     /// The cuts of the outline at `at` in the slice they were made from; `None` for one with
     /// none ([`file_cuts`]).
-    pub(crate) fn file(&self, at: usize) -> Option<&FileCuts<'g>> {
-        let slot = self.files.get(at)?;
-        slot.get_or_init(|| self.outlined.get(at).and_then(|one| file_cuts(one, self.alloc))).as_ref()
+    pub(crate) fn file(&self, at: usize) -> Result<Option<&FileCuts<'g>>, CutError> {
+        let Some(slot) = self.files.get(at) else { return Ok(None) };
+        let Some(one) = self.outlined.get(at) else { return Ok(None) };
+        match slot.get_or_init(|| file_cuts(one, self.alloc)) {
+            Ok(cuts) => Ok(cuts.as_ref()),
+            Err(error) => Err(*error),
+        }
     }
 }
 

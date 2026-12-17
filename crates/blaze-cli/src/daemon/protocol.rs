@@ -124,17 +124,6 @@ fn install_stdio(descriptors: &[OwnedFd; 3]) -> io::Result<()> {
     Ok(())
 }
 
-struct RestoreStdio([OwnedFd; 3]);
-
-impl Drop for RestoreStdio {
-    fn drop(&mut self) {
-        // Never accept another client with any previous client's streams attached.
-        if let Err(error) = install_stdio(&self.0) {
-            panic!("blazed cannot restore standard descriptors: {error}");
-        }
-    }
-}
-
 /// Only the serial server may change process-wide descriptors. Save all
 /// three before the first dup2, including on a partial install or unwind.
 pub(super) fn with_stdio<T>(descriptors: [OwnedFd; 3], run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -142,18 +131,24 @@ pub(super) fn with_stdio<T>(descriptors: [OwnedFd; 3], run: impl FnOnce() -> io:
     let refuse = |_: io::Error| io::Error::other(super::server::Refused);
     io::stdout().flush().map_err(refuse)?;
     io::stderr().flush().map_err(refuse)?;
-    let restore = RestoreStdio([
+    let restore = [
         io::stdin().as_fd().try_clone_to_owned().map_err(refuse)?,
         io::stdout().as_fd().try_clone_to_owned().map_err(refuse)?,
         io::stderr().as_fd().try_clone_to_owned().map_err(refuse)?,
-    ]);
-    install_stdio(&descriptors).map_err(refuse)?;
-    drop(descriptors);
-    let result = run();
-    io::stdout().flush()?;
-    io::stderr().flush()?;
-    drop(restore);
-    result
+    ];
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        install_stdio(&descriptors).map_err(refuse)?;
+        drop(descriptors);
+        let result = run();
+        io::stdout().flush()?;
+        io::stderr().flush()?;
+        result
+    }));
+    install_stdio(&restore).map_err(|error| io::Error::other(format!("blazed cannot restore standard descriptors: {error}")))?;
+    match result {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,8 +406,8 @@ impl Reader<'_> {
         if n > MAX_STR_LEN {
             return Err(ProtocolError::StringTooLong);
         }
-        let (bytes, rest) = self.0.split_at_checked(n).ok_or(ProtocolError::UnexpectedEof)?;
-        self.0 = rest;
+        let bytes = self.0.get(..n).ok_or(ProtocolError::UnexpectedEof)?;
+        self.0 = self.0.get(n..).ok_or(ProtocolError::UnexpectedEof)?;
         Ok(core::str::from_utf8(bytes).map_err(|_| ProtocolError::InvalidUtf8)?.into())
     }
 
@@ -513,7 +508,7 @@ impl Decoder {
         let mut used = 0;
         if self.body_len == 0 {
             used = self.remaining().min(bytes.len());
-            self.bytes.extend_from_slice(&bytes[..used]);
+            self.bytes.extend_from_slice(bytes.get(..used).ok_or(ProtocolError::UnexpectedEof)?);
             if self.bytes.len() < HEADER {
                 return Ok((used, None));
             }
@@ -530,12 +525,14 @@ impl Decoder {
             }
             self.body_len = n;
         }
-        let end = used + self.remaining().min(bytes.len() - used);
-        self.bytes.extend_from_slice(&bytes[used..end]);
+        let tail = bytes.get(used..).ok_or(ProtocolError::UnexpectedEof)?;
+        let take = self.remaining().min(tail.len());
+        let end = used.checked_add(take).ok_or(ProtocolError::OversizedFrame)?;
+        self.bytes.extend_from_slice(tail.get(..take).ok_or(ProtocolError::UnexpectedEof)?);
         if self.remaining() != 0 {
             return Ok((end, None));
         }
-        let frame = decode_body(&self.bytes[HEADER..])?;
+        let frame = decode_body(self.bytes.get(HEADER..).ok_or(ProtocolError::UnexpectedEof)?)?;
         self.bytes.clear();
         self.body_len = 0;
         Ok((end, Some(frame)))

@@ -161,7 +161,7 @@ fn audited_build_deps(
         && !dep.cfg.iter().any(|atom| matches!(atom.name.as_str(), "cfg_macro_not_allowed" | "host_os"))
         && blaze_proc_macro::script_unit::served(graph, build_id) == Some(edge.unit)
         && blaze_proc_macro::script_unit::links_inputs(graph, build_id).is_empty()
-        && !handles.members.is_some_and(|members| members.iter().any(|entry| entry.id == dep.package))
+        && !handles.members.map_or(false, |members| members.iter().any(|entry| entry.id == dep.package))
         && !made.world().corrections.iter().any(|row| row.package == "rustversion" && row.version == "1.0.23")
         && blaze_fetch::correct::Table::checked_in(alloc).find("rustversion", &package.version).is_none()
 }
@@ -199,7 +199,7 @@ fn try_patched_build_script<'a>(
         || blaze_own::format_in!(alloc, "{}", package.version).as_str() != version
         || unit.root.as_str() != "build.rs"
         || !audited_build_deps(handles, made, unit, alloc)
-        || handles.members.is_some_and(|members| members.iter().any(|entry| entry.id == unit.package))
+        || handles.members.map_or(false, |members| members.iter().any(|entry| entry.id == unit.package))
         || unit.links.is_some()
         || !blaze_proc_macro::script_unit::links_inputs(graph, unit_id).is_empty()
         || made.world().corrections.iter().any(|row| row.package == crate_name && row.version == version)
@@ -470,6 +470,7 @@ impl ScriptLane {
 /// `get_into` when building its identity table. Its table serves all following lookups.
 struct LookupStore<'a> {
     name: Name,
+    unexpected_list: bool,
     graph: Option<(Key, &'a [u8])>,
 }
 
@@ -493,8 +494,8 @@ impl<'m> crate::store::Store<'m> for LookupStore<'_> {
     fn index_beside(&mut self, _: &Cx, _: Key, _: &[Key]) -> Result<(), CliError> { Err(self.refused()) }
     fn map_all_for_maintenance(&mut self, _: &Cx) -> Result<(), CliError> { Err(self.refused()) }
     fn after_answer(&mut self, _: &Cx, _: &mut blaze_drive::profile::Profile) -> Result<(), CliError> { Err(self.refused()) }
-    fn public_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no public crate list") }
-    fn toolchain_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no toolchain crate list") }
+    fn public_crates(&mut self, _: &[ContentId]) { self.unexpected_list = true; }
+    fn toolchain_crates(&mut self, _: &[ContentId]) { self.unexpected_list = true; }
     fn keep_with_toolchain(&mut self, _: Key) -> Result<(), CliError> { Err(self.refused()) }
     fn kept(&self) -> crate::store::StoreKept { crate::store::StoreKept::default() }
 }
@@ -570,12 +571,14 @@ impl ModuleJob<'_> {
                 payload: Vec::new_in(heap.shared()),
             })),
             Self::Proc { elided, mut crates, home_root, checkout, graph, scripts_producer, compile } => {
-                let mut handed = LookupStore { name, graph: None };
+                let mut handed = LookupStore { name, graph: None, unexpected_list: false };
                 let mut inputs = Vec::new_in(alloc);
                 inputs.extend(graph);
                 let rows = crate::sweep::Rows::new_in(frame);
                 let place = crate::macros::Place { home_root, checkout, members: None, rows: &rows };
-                crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, elided, slot, &drive(inputs), frame, frame)?
+                let did = crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, elided, slot, &drive(inputs), frame, frame)?;
+                if handed.unexpected_list { return Err(handed.refused()); }
+                did
             }
         };
         let answer = match did {
@@ -656,7 +659,7 @@ pub(crate) fn wait_finished(
         let slice_end = blaze_core::wait::Deadline::after(now, cancel_slice);
         let bounded = match overall {
             Some(limit) if limit < slice_end => Some(limit),
-            _ => Some(slice_end),
+            Some(_) | None => Some(slice_end),
         };
         // Parker retains an unpark token if completion arrives before park.
         let why = match waiter.park(task, bounded, &wait_clock) {
@@ -981,7 +984,7 @@ impl<'s> ScriptQueue<'s> {
     }
 
     pub(crate) fn urgent(&self) -> bool {
-        self.order.first_key_value().is_some_and(|((leaf, _), _)| !leaf)
+        self.order.first_key_value().map_or(false, |((leaf, _), _)| !leaf)
     }
 
     pub(crate) fn urgent_ready(&self) -> bool {
@@ -1341,7 +1344,7 @@ fn classify_dep_probe_tags<'f>(
             if elided_macros.binary_search(&subj).is_ok() {
                 continue;
             }
-            if scoped_sets.as_ref().is_some_and(|sets| sets.macro_modules.binary_search(&subj).is_err()) {
+            if scoped_sets.as_ref().map_or(false, |sets| sets.macro_modules.binary_search(&subj).is_err()) {
                 continue;
             }
             let Ok(uid) = u32::try_from(idx) else { continue };
@@ -1367,7 +1370,7 @@ fn classify_dep_probe_tags<'f>(
 
     // 2. Build-script `MacroModule` tasks (filtered to `scoped_sets`).
     for &(subject, script_unit) in script_units {
-        if scoped_sets.as_ref().is_some_and(|sets| sets.script_modules.binary_search(&subject).is_err()) {
+        if scoped_sets.as_ref().map_or(false, |sets| sets.script_modules.binary_search(&subject).is_err()) {
             continue;
         }
         match crate::native_module_compile::unit_has_dep_build_scripts(graph, script_unit, false, probes.shared()) {
@@ -1482,7 +1485,7 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
                 continue;
             }
             last = Some(subject);
-            if scoped_sets.as_ref().is_some_and(|sets| sets.script_modules.binary_search(&subject).is_err()) {
+            if scoped_sets.as_ref().map_or(false, |sets| sets.script_modules.binary_search(&subject).is_err()) {
                 continue;
             }
             let Some(module) = world.script_module(subject) else { continue };
@@ -1707,7 +1710,7 @@ impl<'f> ScriptsStage<'f> {
         let mut moved = 0u32;
         for (name, answer, _) in self.given.iter() {
             let was = self.previous.values().find_map(|row| row.reads.iter().find(|(cell, _)| cell.of == *name).map(|(_, digest)| *digest));
-            if was.is_some_and(|was| was != *answer) {
+            if was.map_or(false, |was| was != *answer) {
                 moved = moved.saturating_add(1);
             }
         }
@@ -1832,7 +1835,7 @@ impl<'f> ScriptsStage<'f> {
         let generation = scratch.generation;
         scratch.stack.push((name, false));
         while let Some((at, expanded)) = scratch.stack.pop() {
-            if scratch.visited.get(&at).is_some_and(|(stamp, _)| *stamp == generation) {
+            if scratch.visited.get(&at).map_or(false, |(stamp, _)| *stamp == generation) {
                 continue;
             }
             if expanded {
@@ -1881,7 +1884,7 @@ impl<'f> ScriptsStage<'f> {
         // (they read nothing: their source holds the module store's listing).
         for part in record.parts.iter() {
             if let (Kind::MacroModule, Locate::Source(source)) = (part.name.kind, part.locate) {
-                if scoped_sets.as_ref().is_some_and(|sets| sets.macro_modules.binary_search(&part.name.subject).is_err()) {
+                if scoped_sets.as_ref().map_or(false, |sets| sets.macro_modules.binary_search(&part.name.subject).is_err()) {
                     continue;
                 }
                 planned.push(Planned { name: part.name, phase: Phase::new(Stage::Scripts, 0), source, file: part.name });
@@ -1889,7 +1892,7 @@ impl<'f> ScriptsStage<'f> {
             }
         }
         for (subject, package, version) in names.script_module_packages() {
-            if scoped_sets.as_ref().is_some_and(|sets| sets.script_modules.binary_search(&subject).is_err()) {
+            if scoped_sets.as_ref().map_or(false, |sets| sets.script_modules.binary_search(&subject).is_err()) {
                 continue;
             }
             let name = crate::script_modules::name(subject);
@@ -1898,7 +1901,7 @@ impl<'f> ScriptsStage<'f> {
             // the verification result before restoring the module, and keep
             // the proof for both admission and every run of this module.
             let closure_source = if build_scripts::requires_archive(package) {
-                let verified = build_scripts::audited_archive(package, version).is_some_and(|checksum| {
+                let verified = build_scripts::audited_archive(package, version).map_or(false, |checksum| {
                     crate::scripts::audited_source_pack(env, package, version, checksum)
                         && (package != "encoding_rs"
                             || crate::scripts::audited_source_pack(env, "rustversion", "1.0.23", RUSTVERSION_ARCHIVE))
@@ -1925,7 +1928,7 @@ impl<'f> ScriptsStage<'f> {
         // `ListFacts` wrote it from the graph): the runs the world's crates read, never every
         // unit of the graph on both sides, and no graph decoded to plan them.
         for &(name, source) in script_parts {
-            if scoped_sets.as_ref().is_some_and(|sets| sets.scripts.binary_search(&name).is_err()) {
+            if scoped_sets.as_ref().map_or(false, |sets| sets.scripts.binary_search(&name).is_err()) {
                 continue;
             }
             let mut reads = reads_only(&[unit_graph]);
@@ -2226,13 +2229,13 @@ impl<'f> ScriptsStage<'f> {
         for task in tasks {
             let name = task.planned.name;
             let run = self.runs.binary_search_by_key(&name, |run| run.task.planned.name).ok().map(|at| &self.runs[at]);
-            let leaf = name.kind == Kind::Script && run.is_some_and(|run| run.readers.is_empty());
+            let leaf = name.kind == Kind::Script && run.map_or(false, |run| run.readers.is_empty());
             if queue.order.insert((leaf, name), *task).is_some() {
                 return Err(EngineCheckError::Twice { task: name }.into());
             }
-            let lane = if run.is_some_and(|run| run.native) {
+            let lane = if run.map_or(false, |run| run.native) {
                 ScriptLane::Native
-            } else if name.kind == Kind::MacroModule && names.names.as_ref().is_some_and(|world| world.script_module(name.subject).is_none()) {
+            } else if name.kind == Kind::MacroModule && names.names.as_ref().map_or(false, |world| world.script_module(name.subject).is_none()) {
                 ScriptLane::ProcLookup
             } else {
                 ScriptLane::Other
@@ -2262,11 +2265,10 @@ impl<'f> ScriptsStage<'f> {
                 }
                 (blaze_screen::WorkKind::BuildScript, label)
             }
-            Kind::MacroModule => match job {
-                Some(ScriptWork::Module(ModuleJob::Build { wanted, .. })) => {
+            Kind::MacroModule => {
+                if let Some(ScriptWork::Module(ModuleJob::Build { wanted, .. })) = job {
                     (blaze_screen::WorkKind::BuildScript, crate::engine_status::Label::of(wanted.package))
-                }
-                _ => {
+                } else {
                     let label = self.macros.as_ref().and_then(|crates| {
                         let at = crates.binary_search_by_key(&name.subject, |(subject, _)| *subject).ok()?;
                         crates.get(at)?.1.as_ref().ok().map(|listed| crate::engine_status::Label::of(listed.identity.package.as_str()))
@@ -2274,7 +2276,9 @@ impl<'f> ScriptsStage<'f> {
                     (blaze_screen::WorkKind::ProcMacro, label)
                 }
             },
-            _ => (blaze_screen::WorkKind::BuildScript, crate::engine_status::Label::debug(&name)),
+            Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope | Kind::Group
+            | Kind::Expansion | Kind::Signature | Kind::ImplBucket | Kind::BodyCheck | Kind::Code | Kind::Test
+            | Kind::CrateScope | Kind::Surface | Kind::Owners | Kind::Links | Kind::Native | Kind::Lint => (blaze_screen::WorkKind::BuildScript, crate::engine_status::Label::debug(&name)),
         }
     }
 
@@ -2283,7 +2287,7 @@ impl<'f> ScriptsStage<'f> {
         handles: &Handles<'s, 'f>,
         queue: &mut ScriptQueue<'s>,
         args: SpawnWorkerArgs<'s>,
-    ) where
+    ) -> Result<(), CliError> where
         'f: 's,
     {
         let SpawnWorkerArgs {
@@ -2294,6 +2298,9 @@ impl<'f> ScriptsStage<'f> {
             drive,
             reservation,
         } = args;
+        let blaze_own::btree::Entry::Vacant(slot) = queue.running.entry(name) else {
+            return Err(CliError::Text { what: "Scripts dispatch selected an already running task" });
+        };
         let reserved_slots = reservation.slots();
         let cold_mode = match reservation {
             Reservation::Run => None,
@@ -2351,15 +2358,8 @@ impl<'f> ScriptsStage<'f> {
         if let Some(mode) = cold_mode {
             queue.cold_running_by_mode[mode.index()] += 1;
         }
-        // A script runs once: it was just taken from `waiting`/`cold_waiting`, so a running task
-        // under its name is the queue's bug, and its handle is never overwritten (an overwrite
-        // dropped the live task unjoined).
-        match queue.running.entry(name) {
-            blaze_own::btree::Entry::Vacant(slot) => {
-                slot.insert(Running { source, task, drive, finished, output, handle, lane, reserved_slots, cold_mode });
-            }
-            blaze_own::btree::Entry::Occupied(_) => panic!("Scripts dispatch: `{name:?}` is already running; a script leaves `waiting` once (engine_scripts.rs `dispatch`)"),
-        }
+        slot.insert(Running { source, task, drive, finished, output, handle, lane, reserved_slots, cold_mode });
+        Ok(())
     }
 
     fn dispatch<'s, 'a: 's>(
@@ -2387,7 +2387,7 @@ impl<'f> ScriptsStage<'f> {
                 .find(|(_, _, name)| matches!(name.kind, Kind::Given | Kind::MacroModule))
                 .copied();
             let Some((lane, leaf, name)) = candidate else { break };
-            let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected task was waiting");
+            let task = queue.waiting.remove(&(lane, leaf, name)).ok_or(CliError::Text { what: "the selected task is missing from the Scripts queue" })?;
             let began = crate::engine_times::ns(handles.env.clock.now().since_start());
             if name.kind == Kind::Given {
                 let board = handles.board;
@@ -2431,14 +2431,14 @@ impl<'f> ScriptsStage<'f> {
         });
         let fast = FastWork {
             scripts_ready: queue.next_dispatchable(max_native_roots).is_some() || pending_reader,
-            names_ready: names_queue.as_ref().is_some_and(|q| q.active_names() > q.running_len()),
+            names_ready: names_queue.as_ref().map_or(false, |q| q.active_names() > q.running_len()),
             running: queue.running.len() - queue.cold_running_by_mode.iter().sum::<usize>()
                 + names_queue.as_ref().map_or(0, |q| q.running_len()),
         };
         let headroom = loop {
             match queue.cold_admission(fast, max_native_roots) {
                 Admission::Start(key, slots) => {
-                    let cold = queue.cold_waiting.remove(&key).expect("selected cold module is waiting");
+                    let cold = queue.cold_waiting.remove(&key).ok_or(CliError::Text { what: "the selected cold module is missing from the Scripts queue" })?;
                     self.spawn_worker(handles, queue, SpawnWorkerArgs {
                         task: cold.task,
                         lane: cold.lane,
@@ -2446,7 +2446,7 @@ impl<'f> ScriptsStage<'f> {
                         job: ScriptWork::Module(cold.job),
                         drive: cold.drive,
                         reservation: Reservation::Cold { mode: cold.mode, slots },
-                    });
+                    })?;
                 }
                 Admission::Fast(slots) => break slots,
             }
@@ -2461,7 +2461,7 @@ impl<'f> ScriptsStage<'f> {
         let result = (|| {
             while queue.slots.free() {
                 let Some((lane, leaf, name)) = queue.next_dispatchable(max_native_roots) else { break };
-                let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected script was waiting");
+                let task = queue.waiting.remove(&(lane, leaf, name)).ok_or(CliError::Text { what: "the selected script is missing from the Scripts queue" })?;
                 let began = crate::engine_times::ns(handles.env.clock.now().since_start());
                 match self.prepare_run(cx, store, handles, names, task, frame, queue.jobs)? {
                     Dispatch::Answered(done) => {
@@ -2475,23 +2475,23 @@ impl<'f> ScriptsStage<'f> {
                     Dispatch::Run(job, drive) => {
                         self.spawn_worker(handles, queue, SpawnWorkerArgs {
                             task, lane, name, job, drive, reservation: Reservation::Run,
-                        });
+                        })?;
                     }
-                    Dispatch::ColdCompile { .. } => unreachable!("only a module lookup can require a cold compile"),
+                    Dispatch::ColdCompile { .. } => return Err(CliError::Text { what: "only a module lookup can require a cold compile" }),
                 }
             }
             // A queued lookup must not steal the slot set aside for Names.
             if fast.names_ready && queue.cold_running_by_mode.iter().any(|&n| n != 0) {
                 if let Some(names) = names_queue.take() {
-                    names.dispatch();
+                    names.dispatch()?;
                 }
             }
             while queue.slots.free() {
                 let Some((_, lookup)) = queue.lookups.pop_first() else { break };
-                self.spawn_worker(handles, queue, lookup);
+                self.spawn_worker(handles, queue, lookup)?;
             }
             if let Some(names) = names_queue {
-                names.dispatch();
+                names.dispatch()?;
             }
             Ok(())
         })();
@@ -2516,7 +2516,7 @@ impl<'f> ScriptsStage<'f> {
             wait_finished(cx, &handles.env.clock, queue.waiter,
                 || queue.running.values().any(|run| run.finished.is_set()),
                 "a ready build script to finish", queue.running.len())?;
-            Ok(*queue.running.iter().find(|(_, run)| run.finished.is_set()).expect("a signalled script remains ready").0)
+            Ok(*queue.running.iter().find(|(_, run)| run.finished.is_set()).ok_or(CliError::Text { what: "no script is ready after a Scripts completion signal" })?.0)
         };
         #[cfg(test)]
         let name = match runner_clock() {
@@ -2625,7 +2625,7 @@ impl<'f> ScriptsStage<'f> {
     ) -> Result<EngineTask, CliError>
     where 'f: 's,
     {
-        let (task, start, end) = queue.answered.remove(&name).expect("the chosen script has answered");
+        let (task, start, end) = queue.answered.remove(&name).ok_or(CliError::Text { what: "the selected script has no answer" })?;
         times.interval(name, start, end);
         if queue.order.remove(&(false, name)).is_none() && queue.order.remove(&(true, name)).is_none() {
             return Err(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOrder, key: name }.into());
@@ -2665,7 +2665,7 @@ impl<'f> ScriptsStage<'f> {
                 worker = None;
             }
             let first_read = self.fresh.len();
-            let used_unkept = worker.as_ref().is_some_and(|run| run.unkept.is_some());
+            let used_unkept = worker.as_ref().map_or(false, |run| run.unkept.is_some());
             if let Some(run) = worker {
                 if run.produced {
                     if let Some(why) = run.unkept {
@@ -2713,7 +2713,7 @@ impl<'f> ScriptsStage<'f> {
                         for (_, read) in &self.fresh[first_read..] {
                             let cell = read.name();
                             let diverged = match self.given.binary_search_by_key(&cell, |(cell, _, _)| *cell) {
-                                Ok(at) => self.given.get(at).is_some_and(|g| g.1 != read.answer),
+                                Ok(at) => self.given.get(at).map_or(false, |g| g.1 != read.answer),
                                 Err(_) => match self.made_given.get(&cell) {
                                     Some(answer) => *answer != read.answer,
                                     None => {
@@ -2833,7 +2833,7 @@ impl<'f> ScriptsStage<'f> {
                         return false;
                     }
                     let script = Name::new(Kind::Script, ContentId(run.subject));
-                    world.script_module_for_run(script).is_some_and(|row| row.subject == name.subject)
+                    world.script_module_for_run(script).map_or(false, |row| row.subject == name.subject)
                 }).peekable();
                 if runs.peek().is_some() && runs.all(|run| {
                     try_patched_build_script(handles, world, made, run, self.verified_packs.as_slice(), erased.handle()).is_some()
@@ -3145,7 +3145,7 @@ impl<'s> NamesReadiness<'s> {
                 let mut left = self.states.get(u).map_or(0, |(&l, _)| l);
                 for &g_u32 in dag.deps_of(u) {
                     let Ok(g) = usize::try_from(g_u32) else { continue };
-                    if self.states.get(g).is_some_and(|(_, &f)| (f & NR_UNSETTLED) != 0) {
+                    if self.states.get(g).map_or(false, |(_, &f)| (f & NR_UNSETTLED) != 0) {
                         left = left.saturating_add(1);
                     }
                 }
@@ -3178,7 +3178,7 @@ impl<'s> NamesReadiness<'s> {
             if (flags & NR_UNSETTLED) == 0 || left != 0 {
                 continue;
             }
-            let is_pending = names.crate_name(v).is_some_and(unsettled_fn);
+            let is_pending = names.crate_name(v).map_or(false, unsettled_fn);
             if is_pending {
                 if let Some((_, flags)) = self.states.get_mut(v) {
                     *flags |= NR_SELF_UNSETTLED;
@@ -3263,7 +3263,7 @@ impl<'s> NamesReadiness<'s> {
         }
         let mut stood_any = false;
         for at in self.asked_ready.drain(..) {
-            if !self.states.get(at).is_some_and(|(_, &f)| (f & NR_IN_FLIGHT) != 0) {
+            if !self.states.get(at).map_or(false, |(_, &f)| (f & NR_IN_FLIGHT) != 0) {
                 self.ready_pending = self.ready_pending.saturating_sub(1);
                 self.just_finished.push(at);
                 stood_any = true;
@@ -3311,7 +3311,7 @@ fn complete_macro_elisions<'s>(
             && unit.edition.syntax == edition::Edition::Edition2021 && !unit.edition.is_blaze()
             && unit.features.is_empty() && unit.deps.is_empty() && unit.build_script.is_none()
             && unit.root.as_str() == "src/lib.rs"
-            && !handles.members.is_some_and(|members| members.iter().any(|entry| entry.id == unit.package))
+            && !handles.members.map_or(false, |members| members.iter().any(|entry| entry.id == unit.package))
             && corrections.find(unit.name.as_str(), &package.version).is_none()
             && !made.world().corrections.iter().any(|row| row.package == unit.name.as_str() && row.version == unit.version.as_str())
     });
@@ -3369,7 +3369,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         // Names registers synthetic exports from MacroSide, while lookup uses
         // the queue's copy. Keep both views identical even on restored tasks.
         let expanded;
-        let handles = if elided.len() != handles.elided_macros.len() && names.names.as_ref().is_some_and(|n| n.procs().is_none()) {
+        let handles = if elided.len() != handles.elided_macros.len() && names.names.as_ref().map_or(false, |n| n.procs().is_none()) {
             let side = handles.side.ok_or_else(|| CliError::Text { what: "missing macro side for audited exports" })?;
             let side = self.scripts.jobs.alloc(crate::proc_runner::MacroSide {
                 elided_macros: elided,
@@ -3476,7 +3476,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     pub(crate) fn first(&self, names: &NamesStage<'_>) -> Option<EngineTask> {
         let script = self.scripts.first();
         let scope = self.names.first();
-        if self.scripts.urgent() || !scope.is_some_and(|task| names.feeds_names(task.planned.name)) {
+        if self.scripts.urgent() || !scope.map_or(false, |task| names.feeds_names(task.planned.name)) {
             script.or(scope)
         } else {
             scope
@@ -3495,7 +3495,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     fn first_ready(&self, names: &NamesStage<'_>) -> Option<EngineTask> {
         let script = self.scripts.first_ready();
         let scope = self.names.first_ready();
-        if self.scripts.urgent_ready() || !scope.is_some_and(|task| names.feeds_names(task.planned.name)) {
+        if self.scripts.urgent_ready() || !scope.map_or(false, |task| names.feeds_names(task.planned.name)) {
             script.or(scope)
         } else {
             scope

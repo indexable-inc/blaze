@@ -813,7 +813,7 @@ pub(crate) fn read<'b>(bytes: &'b [u8], alloc: Alloc<'_>) -> Result<ListView<'b>
                 }
                 let mut symbol = [0u8; 32];
                 symbol.copy_from_slice(&row[1..33]);
-                if last_named.is_some_and(|last| last >= symbol) {
+                if last_named.map_or(false, |last| last >= symbol) {
                     return Err(ReadError::Order { row: at });
                 }
                 in_names = true;

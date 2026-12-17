@@ -280,7 +280,7 @@ pub(super) fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a s
                 };
                 // Format captures spell raw identifiers without their r# prefix.
                 let mut arg_chars = arg_part.chars();
-                if arg_chars.next().is_some_and(is_ident_start_char) && arg_chars.all(is_ident_continue_char) {
+                if arg_chars.next().map_or(false, is_ident_start_char) && arg_chars.all(is_ident_continue_char) {
                     emit(arg_part);
                 }
                 if let Some(spec) = spec_part {
@@ -322,26 +322,17 @@ fn scan_idents_in_slice<'a>(slice: &'a str, emit: &mut impl FnMut(&'a str)) {
         let start = pos;
         let len = usize::try_from(tok.len).unwrap_or(0);
         pos = pos.saturating_add(len);
-        match tok.kind {
-            TokenKind::Ident => {
-                if let Some(word) = slice.get(start..pos) {
-                    emit(word);
+        if let Some(word) = slice.get(start..pos) {
+            if tok.kind == TokenKind::Ident {
+                emit(word);
+            } else if tok.kind == TokenKind::RawIdent {
+                let unraw = word.strip_prefix("r#").unwrap_or(word);
+                if !unraw.is_empty() {
+                    emit(unraw);
                 }
+            } else if matches!(tok.kind, TokenKind::Literal { kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. }, .. }) {
+                scan_format_captures(word, emit);
             }
-            TokenKind::RawIdent => {
-                if let Some(word) = slice.get(start..pos) {
-                    let unraw = word.strip_prefix("r#").unwrap_or(word);
-                    if !unraw.is_empty() {
-                        emit(unraw);
-                    }
-                }
-            }
-            TokenKind::Literal { kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. }, .. } => {
-                if let Some(word) = slice.get(start..pos) {
-                    scan_format_captures(word, emit);
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -446,15 +437,15 @@ pub(super) fn parse_impl_header<'a>(
     let mut bracket_depth = 0u32;
     let mut found_impl = false;
     while idx < slice.len() {
-        match slice[idx] {
-            (TokenKind::OpenBracket, _) => bracket_depth += 1,
-            (TokenKind::CloseBracket, _) => bracket_depth = bracket_depth.saturating_sub(1),
-            (TokenKind::Ident, "impl") if bracket_depth == 0 => {
-                found_impl = true;
-                idx += 1;
-                break;
-            }
-            _ => {}
+        let (kind, word) = slice[idx];
+        if kind == TokenKind::OpenBracket {
+            bracket_depth += 1;
+        } else if kind == TokenKind::CloseBracket {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if kind == TokenKind::Ident && word == "impl" && bracket_depth == 0 {
+            found_impl = true;
+            idx += 1;
+            break;
         }
         idx += 1;
     }
@@ -468,37 +459,31 @@ pub(super) fn parse_impl_header<'a>(
         let mut paren_depth = 0u32;
         let mut expect_param = true;
         while idx < slice.len() {
-            match slice[idx] {
-                (TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => paren_depth += 1,
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                }
-                (TokenKind::Lt, _) if paren_depth == 0 => {
-                    depth += 1;
-                    if depth == 1 {
-                        expect_param = true;
-                    }
-                }
-                (TokenKind::Gt, _) if paren_depth == 0 && !is_arrow_gt(slice, idx) => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        idx += 1;
-                        break;
-                    }
-                }
-                (TokenKind::Comma, _) if depth == 1 && paren_depth == 0 => {
+            let (kind, word) = slice[idx];
+            if matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                paren_depth += 1;
+            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+                paren_depth = paren_depth.saturating_sub(1);
+            } else if kind == TokenKind::Lt && paren_depth == 0 {
+                depth += 1;
+                if depth == 1 {
                     expect_param = true;
                 }
-                (TokenKind::Colon | TokenKind::Eq, _) if depth == 1 && paren_depth == 0 => {
+            } else if kind == TokenKind::Gt && paren_depth == 0 && !is_arrow_gt(slice, idx) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    idx += 1;
+                    break;
+                }
+            } else if kind == TokenKind::Comma && depth == 1 && paren_depth == 0 {
+                expect_param = true;
+            } else if matches!(kind, TokenKind::Colon | TokenKind::Eq) && depth == 1 && paren_depth == 0 {
+                expect_param = false;
+            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && depth == 1 && paren_depth == 0 && expect_param {
+                if word != "const" {
+                    generic_params.push(blaze_scope::task::unraw(word));
                     expect_param = false;
                 }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if depth == 1 && paren_depth == 0 && expect_param => {
-                    if word != "const" {
-                        generic_params.push(blaze_scope::task::unraw(word));
-                        expect_param = false;
-                    }
-                }
-                _ => {}
             }
             idx += 1;
         }
@@ -511,20 +496,18 @@ pub(super) fn parse_impl_header<'a>(
     let mut for_at: Option<usize> = None;
     let mut depth = 0u32;
     for at in head_start..slice.len() {
-        match slice[at] {
-            (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => depth += 1,
-            (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => depth = depth.saturating_sub(1),
-            (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                depth = depth.saturating_sub(1);
-            }
-            (TokenKind::Ident, "where") if depth == 0 => {
-                head_end = at;
-                break;
-            }
-            (TokenKind::Ident, "for") if depth == 0 && for_at.is_none() => {
-                for_at = Some(at);
-            }
-            _ => {}
+        let (kind, word) = slice[at];
+        if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+            depth += 1;
+        } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
+            depth = depth.saturating_sub(1);
+        } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+            depth = depth.saturating_sub(1);
+        } else if kind == TokenKind::Ident && word == "where" && depth == 0 {
+            head_end = at;
+            break;
+        } else if kind == TokenKind::Ident && word == "for" && depth == 0 && for_at.is_none() {
+            for_at = Some(at);
         }
     }
     if depth != 0 {
@@ -537,19 +520,17 @@ pub(super) fn parse_impl_header<'a>(
         let mut d = 0u32;
         let mut last = None;
         for at in head_start..for_idx {
-            match slice[at] {
-                (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => d += 1,
-                (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => d = d.saturating_sub(1),
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    d = d.saturating_sub(1);
-                }
-                (TokenKind::Colon, _) if d == 0 => {
-                    explicit_foreign = !matches!(slice[head_start].1, "crate" | "self" | "super");
-                }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if d == 0 => {
-                    last = Some(blaze_scope::task::unraw(word));
-                }
-                _ => {}
+            let (kind, word) = slice[at];
+            if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                d += 1;
+            } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
+                d = d.saturating_sub(1);
+            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+                d = d.saturating_sub(1);
+            } else if kind == TokenKind::Colon && d == 0 {
+                explicit_foreign = !matches!(slice[head_start].1, "crate" | "self" | "super");
+            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && d == 0 {
+                last = Some(blaze_scope::task::unraw(word));
             }
         }
         last
@@ -569,14 +550,15 @@ pub(super) fn parse_impl_header<'a>(
         // Collect concrete type arguments inside trait `<...>` (never module prefixes like `std::fmt`).
         let mut d = 0u32;
         for at in head_start..for_idx {
-            match slice[at] {
-                (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => d += 1,
-                (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => d = d.saturating_sub(1),
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    d = d.saturating_sub(1);
-                }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if d > 0 => push_type_ident(at, word),
-                _ => {}
+            let (kind, word) = slice[at];
+            if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
+                d += 1;
+            } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
+                d = d.saturating_sub(1);
+            } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
+                d = d.saturating_sub(1);
+            } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && d > 0 {
+                push_type_ident(at, word);
             }
         }
         // Collect concrete type identifiers in the `Self` type (`for_idx + 1 .. head_end`).
@@ -640,7 +622,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     }
 
     let entry_file_name = Name::file(entry_root.as_bytes());
-    let total_entries: usize = files.iter().map(|f| f.view.len()).sum();
+    let total_entries = files.iter().try_fold(0usize, |sum, file| sum.checked_add(file.view.len()))?;
     let mut nodes: blaze_own::Vec<Node<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
     let mut by_ident: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
     let mut defined_types: HashSet<&'a str, &'f Frame> = HashSet::new_in(frame);
@@ -655,7 +637,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     for (fi, file) in files.iter().enumerate() {
         let base_node = nodes.len();
         for (raw_idx, entry) in file.view.items().enumerate() {
-            let item_idx = ItemIndex(u32::try_from(raw_idx).unwrap_or(u32::MAX));
+            let Ok(index) = u32::try_from(raw_idx) else { return None };
+            let item_idx = ItemIndex(index);
             let item = entry.item;
             let unraw = blaze_scope::task::unraw(entry.name);
             let parent = item.parent.map(|p| base_node + p.at());
@@ -786,7 +769,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     for &node_id in impl_nodes.iter() {
         let node = &nodes[node_id];
         let file = &files[node.file_idx];
-        let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
+        let sig_slice = node.item.in_file(node.item.signature).get(file.text)?;
         header_types.clear();
         let parsed = parse_impl_header(sig_slice, &mut header_types, frame);
         let trait_name = parsed.trait_name;
@@ -952,7 +935,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                             }
                         }
                     }
-                    let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
+                    let sig_slice = node.item.in_file(node.item.signature).get(file.text)?;
                     scan_idents_in_slice(sig_slice, &mut |ident| pending_idents.push(ident));
                 }
                 ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias

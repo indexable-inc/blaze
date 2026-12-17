@@ -242,14 +242,14 @@ impl<'a> Times<'a> {
         let bounds = self.intervals.iter().map(|one| one.1).chain(self.workers.take()).reduce(Interval::cover);
         let bounds = match phase.stage {
             Stage::Names | Stage::Scripts => bounds,
-            _ => bounds.or(Some(Interval { start: begin, end })),
+            Stage::Units | Stage::Outlines | Stage::Heads | Stage::Bodies | Stage::Lints => bounds.or(Some(Interval { start: begin, end })),
         };
         let row = self.folded;
         self.folded = self.folded.saturating_add(1);
         match phase.stage {
             Stage::Scripts => self.scripts.extend(self.intervals.drain(..).map(|(name, span)| (name, span, row))),
             Stage::Names => self.names.extend(self.intervals.drain(..).map(|(name, span)| (name, span, row))),
-            _ => self.intervals.clear(),
+            Stage::Units | Stage::Outlines | Stage::Heads | Stage::Bodies | Stage::Lints => self.intervals.clear(),
         }
         let stage = phase.stage;
         self.all_jobs.extend(self.jobs.drain(..).map(|(step, span)| (stage, row, step, span)));
@@ -281,7 +281,7 @@ impl<'a> Times<'a> {
             let own = match stage {
                 Stage::Names => &self.names[..],
                 Stage::Scripts => &self.scripts[..],
-                _ => continue,
+                Stage::Units | Stage::Outlines | Stage::Heads | Stage::Bodies | Stage::Lints => continue,
             };
             *slot = most_at_once(own.iter().map(|one| one.1), self.alloc);
         }
@@ -365,7 +365,7 @@ impl<'a> Times<'a> {
         for &(task, producer) in self.edges.iter() {
             match (find(task), find(producer)) {
                 (Some(task), Some(producer)) if task != producer => edges.push((task, producer)),
-                _ => unmatched = unmatched.saturating_add(1),
+                (Some(_), Some(_)) | (None, _) | (Some(_), None) => unmatched = unmatched.saturating_add(1),
             }
         }
         edges.sort_unstable();
@@ -398,9 +398,7 @@ impl<'a> Times<'a> {
                     best = cp_p;
                     best_via = producer;
                 }
-                if let Some(node_p) = nodes.get(p)
-                    && ends.is_none_or(|end| node_p.run.end > end)
-                {
+                if let Some(node_p) = nodes.get(p).filter(|node| ends.is_none_or(|end| node.run.end > end)) {
                     ends = Some(node_p.run.end);
                     best_last = producer;
                 }
@@ -513,10 +511,7 @@ fn union(intervals: &mut SVec<'_, Interval>) {
     let mut kept: usize = 0;
     for at in 0..intervals.len() {
         let Some(&one) = intervals.get(at) else { continue };
-        let merged = if let Some(prev) = kept.checked_sub(1)
-            && let Some(last) = intervals.get_mut(prev)
-            && one.start <= last.end
-        {
+        let merged = if let Some(last) = kept.checked_sub(1).and_then(|prev| intervals.get_mut(prev)).filter(|last| one.start <= last.end) {
             *last = last.cover(one);
             true
         } else {
@@ -712,10 +707,10 @@ impl NamesPath {
         };
         self.classes[class] = self.classes[class].saturating_add(len);
         let (from, to) = (span.start - origin, span.end - origin);
-        let mut b = (from / self.bucket) as usize;
-        while b < BUCKETS && (b as u64) * self.bucket < to {
-            let lo = from.max(b as u64 * self.bucket);
-            let hi = to.min((b as u64 + 1) * self.bucket);
+        let Ok(mut b) = usize::try_from(from / self.bucket) else { return };
+        while b < BUCKETS && (b as u64).saturating_mul(self.bucket) < to {
+            let lo = from.max((b as u64).saturating_mul(self.bucket));
+            let hi = to.min((b as u64 + 1).saturating_mul(self.bucket));
             for lane in 0..LANES {
                 self.buckets[b][lane] = self.buckets[b][lane].saturating_add(hi.saturating_sub(lo).saturating_mul(on[lane].max(0) as u64));
             }
@@ -777,7 +772,7 @@ fn segments<'a>(own: &[(Name, Interval, u32)], other: &[(Name, Interval, u32)], 
     let mut out: SVec<'a, (Interval, Class)> = SVec::new_in(alloc);
     let push = |out: &mut SVec<'a, (Interval, Class)>, span: Interval, class: Class| match out.last_mut() {
         Some((last, was)) if *was == class && last.end == span.start => last.end = span.end,
-        _ => out.push((span, class)),
+        Some(_) | None => out.push((span, class)),
     };
     let mut prev = window.start;
     for &(time, starts, list, at) in events.iter() {
@@ -852,7 +847,7 @@ fn account(segments: &[(Interval, Class)], span: Interval, mine: Option<&[Interv
                 let ours = mine.map_or(len, |mine| overlap(clip, mine));
                 account.own += ours;
                 account.same += len - ours;
-                if mine.is_none() && let Some(at) = alone {
+                if let Some(at) = alone.filter(|_| mine.is_none()) {
                     account.alone += len;
                     add(&mut lone, own[at as usize].0, len);
                 }
@@ -1077,7 +1072,7 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
             let _ = write!(text, " + coordinator {:.1}", ms(account.coordinated()));
             coordinator_parts(text, account);
             let _ = write!(text, " + unaccounted {:.1}", ms(account.unaccounted));
-            if let Some((name, ns)) = one.queued_most && one.queued > 0 {
+            if let Some((name, ns)) = one.queued_most.filter(|_| one.queued > 0) {
                 let _ = write!(text, "; its tasks queued for a worker {:.1} ms in all, the most `", ms(one.queued));
                 shown(text, label, name);
                 let _ = write!(text, "` {:.1} ms", ms(ns));
@@ -1102,8 +1097,10 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
             merge = merge.saturating_add(one.merge);
             put = put.saturating_add(one.put);
             timed = timed.saturating_add(one.timed);
-            if let Some(first) = one.slowest[0] && largest.is_none_or(|was| first.1 > was.1 || (first.1 == was.1 && first.0 < was.0)) {
-                largest = Some(first);
+            if let Some(first) = one.slowest[0] {
+                if largest.is_none_or(|was| first.1 > was.1 || (first.1 == was.1 && first.0 < was.0)) {
+                    largest = Some(first);
+                }
             }
         }
         if phases > 0 {
@@ -1158,7 +1155,7 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
             continue;
         }
         let at_once = accounts.most[index];
-        if stage == Stage::Names && let Some(path) = &accounts.path {
+        if let Some(path) = accounts.path.as_ref().filter(|_| stage == Stage::Names) {
             let floor = path.critical.length.max(path.work.div_ceil(u64::from(path.most.max(1))));
             let _ = writeln!(
                 text,

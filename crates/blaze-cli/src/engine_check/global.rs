@@ -4,7 +4,8 @@
 //! A reader retains its generation even if another command extends the unit meanwhile.
 
 use blaze_build::compiled_world::{
-    CrateApiSummary, CrateShardSplit, GlobalShardKey, LocalShardId, MountId, MountedItemRef,
+    CrateApiSummary, CrateShardSplit, DependencyHeads, DependencyHeadsError, GlobalShardKey,
+    LocalShardId, MountId, MountedItemRef,
     SealedShardBuf, SealedShardView, ShardError, ShardItem, ShardMountSet, ShardVisibility,
     PrivShardView, VisibleShardItem, item_key_from_content_id,
 };
@@ -126,23 +127,23 @@ fn encode(entries: &[Entry]) -> Result<std::vec::Vec<u8>, &'static str> {
 }
 
 fn decode(bytes: &[u8]) -> Result<Directory, &'static str> {
-    let header = bytes.get(..12).ok_or("short global shard directory")?;
+    let (header, body) = bytes.split_first_chunk::<12>().ok_or("short global shard directory")?;
     if !is_directory(header) || header[6..8] != 1u16.to_le_bytes() {
         return Err("unknown global shard directory format");
     }
-    let count = u32::from_le_bytes(header[8..12].try_into().expect("four count bytes"));
-    let (rows, tail) = bytes[12..].as_chunks::<ROW>();
+    let count = u32::from_le_bytes(header[8..].try_into().map_err(|_| "invalid global shard count")?);
+    let (rows, tail) = body.as_chunks::<ROW>();
     if !tail.is_empty() || u32::try_from(rows.len()) != Ok(count) {
         return Err("wrong global shard directory length");
     }
     let mut entries = Directory::with_capacity(rows.len());
     for row in rows {
-        let identity = ContentId(row[..32].try_into().expect("fixed identity"));
-        if entries.last().is_some_and(|last| last.identity >= identity) {
+        let identity = ContentId(row[..32].try_into().map_err(|_| "invalid global shard identity")?);
+        if matches!(entries.last(), Some(last) if last.identity >= identity) {
             return Err("unordered or duplicate global shard identity");
         }
-        let key = Key(ContentId(row[33..65].try_into().expect("fixed slot")));
-        let generation = Key(ContentId(row[65..97].try_into().expect("fixed generation")));
+        let key = pointer(&row[33..65])?;
+        let generation = pointer(&row[65..97])?;
         let slot = match row[32] {
             0 if key == generation => ShardSlot::Record(key),
             1 => ShardSlot::Extent(key),
@@ -370,7 +371,7 @@ struct Unit {
 // The standing and live probes share this boundary. Arguments after "--"
 // belong to the user's program, which may have its own offline policy.
 fn shards_offline(env: Option<&std::ffi::OsStr>, args: impl Iterator<Item = std::ffi::OsString>) -> bool {
-    env.is_some_and(|raw| {
+    env.map_or(false, |raw| {
         let raw = raw.to_string_lossy();
         let value = raw.trim();
         value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
@@ -476,13 +477,13 @@ enum Backing {
 }
 
 impl Backing {
-    fn bytes(&self) -> &[u8] {
+    fn bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Stored(stored) => stored.bytes(),
-            Self::Fresh(buf, _) => buf.as_bytes(),
-            Self::Mapped(mapping, range, _) => &mapping.bytes()[range.clone()],
+            Self::Stored(stored) => Some(stored.bytes()),
+            Self::Fresh(buf, _) => Some(buf.as_bytes()),
+            Self::Mapped(mapping, range, _) => mapping.bytes().get(range.clone()),
             #[cfg(feature = "fetch")]
-            Self::Download(object, range, _) => &object[range.clone()],
+            Self::Download(object, range, _) => object.get(range.clone()),
         }
     }
 
@@ -508,34 +509,31 @@ struct Mounted {
 }
 
 impl Mounted {
-    fn bytes(&self) -> &[u8] {
-        self.backing.bytes()
+    fn bytes(&self) -> Result<&[u8], CliError> {
+        self.backing.bytes().ok_or_else(|| invalid("invalid mounted dependency shard range"))
     }
 
     fn get(&self, key: Key) -> Option<&[u8]> {
         let Ok(at) = self.rows.binary_search_by_key(&item_key_from_content_id(key.0), |(record, _)| item_key_from_content_id(record.0)) else {
             return None;
         };
-        let (record, range) = &self.rows[at];
-        (*record == key).then(|| &self.bytes()[range.clone()])
+        let (record, range) = self.rows.get(at)?;
+        if *record != key {
+            return None;
+        }
+        // Both ranges were checked in open against this immutable backing.
+        self.backing.bytes()?.get(range.clone())
     }
 
     fn open(
         key: Key, physical: Key, backing: Backing, names: Key, tool: Tool, unit: &Unit, alloc: Shared,
     ) -> Result<Arc<Self, Shared>, CliError> {
-        let view = match &backing {
-            Backing::Fresh(buf, _) => buf.view(),
-            external => {
-                let bytes = external.bytes();
-                if generation(unit.identity.store_id(), bytes) != key {
-                    return Err(CliError::Text { what: "the global shard does not match its closed dependency generation" });
-                }
-                SealedShardView::from_bytes(bytes)
-                    .map_err(|_| CliError::Text { what: "invalid sealed dependency shard" })?
-            }
-        };
+        let bytes = backing.bytes().ok_or_else(|| invalid("invalid dependency shard range"))?;
+        if !matches!(&backing, Backing::Fresh(..)) && generation(unit.identity.store_id(), bytes) != key {
+            return Err(invalid("the global shard does not match its closed dependency generation"));
+        }
         let mut rows = Vec::new_in(alloc);
-        check_heads(view, Some((names, tool)), Some(&mut rows)).map_err(invalid)?;
+        check_heads(bytes, Some((names, tool)), Some(&mut rows)).map_err(invalid)?;
         Ok(Arc::new_in(Self { key: physical, generation: key, backing, rows }, alloc))
     }
 }
@@ -543,45 +541,47 @@ impl Mounted {
 // The portable sysroot directory has no request-specific producer. Even there,
 // validate the full frame, canonical wants, one Names key and every payload
 // before publication. With a request, also bind each row to its record key.
-fn check_heads(
-    view: SealedShardView<'_>, expected: Option<(Key, Tool)>,
+fn check_heads<'a>(
+    bytes: &'a [u8], expected: Option<(Key, Tool)>,
     mut index: Option<&mut Vec<(Key, core::ops::Range<usize>), Shared>>,
-) -> Result<Key, &'static str> {
-    if !view.imports().is_empty() {
-        return Err("unexpected imports in closed dependency shard");
-    }
-    let mut names = None;
-    for i in 0..u32::MAX {
-        let Some(item) = view.item(LocalShardId(i)) else { break };
-        let (prefix, raw) = item.payload.split_first_chunk::<32>().ok_or("short dependency shard row")?;
-        let key = Key(ContentId(*prefix));
-        if names.replace(key).is_some_and(|old| old != key) || item.content_hash != payload_hash(item.payload) {
-            return Err("inconsistent Names key or digest in dependency shard");
-        }
+) -> Result<SealedShardView<'a, DependencyHeads>, &'static str> {
+    SealedShardView::from_bytes_with(bytes, |row| {
+        let raw = row.head();
         let head = FrozenHead::read(raw).map_err(|_| "invalid frozen dependency head")?;
-        if raw[8..8 + WANT_BYTES] != want_bytes(head.want()) {
+        if raw.get(8..8 + WANT_BYTES) != Some(want_bytes(head.want()).as_slice()) {
             return Err("noncanonical frozen dependency head");
         }
         if let Some((requested, tool)) = expected {
             let record = dependency_key(requested, head.want(), tool);
-            if key != requested || item.key != item_key_from_content_id(record.0) {
+            if row.names_key() != requested.0.0 || row.key() != item_key_from_content_id(record.0) {
                 return Err("a dependency head belongs to a different Names record or producer");
             }
             if let Some(rows) = index.as_mut() {
-                let start = item.payload.as_ptr() as usize - view.as_bytes().as_ptr() as usize;
-                rows.push((record, start..start + item.payload.len()));
+                rows.try_push((record, row.payload_range())).map_err(|_| "cannot index dependency shard")?;
             }
         }
+        Ok(())
+    }).map_err(|error| head_error(error, |source| source))
+}
+
+fn head_error<E>(error: DependencyHeadsError<E>, decode: impl FnOnce(E) -> &'static str) -> &'static str {
+    match error {
+        DependencyHeadsError::Shard(error) => shard_refusal(error, "invalid sealed dependency shard"),
+        DependencyHeadsError::Empty => "empty dependency shard",
+        DependencyHeadsError::Imports => "unexpected imports in closed dependency shard",
+        DependencyHeadsError::Truncated(_) => "short dependency shard row",
+        DependencyHeadsError::Magic(_) => "wrong frozen dependency head magic",
+        DependencyHeadsError::Digest(_) => "wrong frozen dependency payload digest",
+        DependencyHeadsError::Names(_) => "inconsistent Names key in dependency shard",
+        DependencyHeadsError::Decode { source, .. } => decode(source),
     }
-    names.ok_or("empty dependency shard")
 }
 
 #[cfg(feature = "fetch")]
 pub(crate) fn verify_heads(
     identity: ContentId, names: Key, tool: Tool, bytes: &[u8],
 ) -> Result<ContentId, &'static str> {
-    let view = SealedShardView::from_bytes(bytes).map_err(|_| "invalid sealed dependency shard")?;
-    check_heads(view, Some((names, tool)), None)?;
+    check_heads(bytes, Some((names, tool)), None)?;
     Ok(generation(identity, bytes).0)
 }
 
@@ -590,20 +590,9 @@ fn payload_hash(bytes: &[u8]) -> u128 {
 }
 
 pub(crate) fn is_head_shard(bytes: &[u8]) -> Result<bool, &'static str> {
-    // BZSEAL01 is also used by global_names. A head row alone carries a
-    // Names key followed by BZFZ and uses the frozen-dependency payload hash.
-    let start = blaze_ids::extent::MANIFEST_HEADER_LEN;
-    if !bytes.starts_with(&blaze_ids::extent::MANIFEST_MAGIC)
-        || bytes.get(start..start + 8) != Some(&b"BZSEAL01"[..]) {
-        return Ok(false);
-    }
-    let view = SealedShardView::from_bytes(bytes).map_err(|_| "invalid sealed shard in sysroot")?;
-    let item = view.item(LocalShardId(0)).ok_or("empty sealed shard in sysroot")?;
-    let head = item.payload.get(32..36) == Some(&b"BZFZ"[..]);
-    if head != (item.content_hash == payload_hash(item.payload)) {
-        return Err("inconsistent frozen head payload in sysroot");
-    }
-    Ok(head)
+    SealedShardView::classify_dependency_heads(bytes)
+        .map(|candidate| candidate.is_some())
+        .map_err(|error| head_error(error, |never| match never {}))
 }
 
 impl Globals {
@@ -670,7 +659,7 @@ impl Globals {
             for (names, unit) in pending.iter() {
                 let id = unit.identity.store_id();
                 if let Ok(at) = directory.binary_search_by_key(&id, |entry| entry.identity) {
-                    let entry = directory[at];
+                    let entry = *directory.get(at).ok_or_else(|| invalid("invalid global shard directory index"))?;
                     if entry.toolchain != unit.toolchain {
                         return Err(invalid("wrong global shard toolchain classification"));
                     }
@@ -680,7 +669,7 @@ impl Globals {
             }
             let stored = pinned::open(snap, &hits, alloc)?;
             for ((names, entry), stored) in matched.into_iter().zip(hits).zip(stored) {
-                let unit = pending.get_mut(&names).expect("matched pending unit");
+                let unit = pending.get_mut(&names).ok_or_else(|| invalid("missing matched pending unit"))?;
                 let mounted = Mounted::open(entry.generation, entry.slot.key(), Backing::Stored(stored), names, self.tool, unit, alloc)?;
                 unit.mounted = Some(mounted);
             }
@@ -701,7 +690,8 @@ impl Globals {
                     }
                     let id = unit.identity.store_id();
                     let Some((generation, range)) = image.index.lookup(id) else { continue };
-                    let spec = sealed_shard_extent_spec(id, &image.mapping.bytes()[range.clone()]);
+                    let bytes = image.mapping.bytes().get(range.clone()).ok_or_else(|| invalid("invalid sysroot shard range"))?;
+                    let spec = sealed_shard_extent_spec(id, bytes);
                     let backing = Backing::Mapped(image.mapping.clone(), range, spec);
                     self.mount_external(*names, unit, generation, backing, image.expires)?;
                 }
@@ -754,7 +744,7 @@ impl Globals {
     fn mount_external(
         &self, names: Key, unit: &mut Unit, generation: ContentId, backing: Backing, expires: Option<u64>,
     ) -> Result<(), CliError> {
-        let spec = backing.admission().expect("external extent");
+        let spec = backing.admission().ok_or_else(|| invalid("missing external extent"))?;
         if spec.logical != unit.identity.store_id() || unit.mounted.is_some() {
             return Err(invalid("unexpected closed dependency extent identity"));
         }
@@ -780,12 +770,14 @@ impl Globals {
         let mut batches = BTreeMap::new_in(scratch);
         for &(key, names, raw) in pending {
             if let Some(old) = self.get(names, key) {
-                if &old[32..] != raw {
+                if old.get(32..) != Some(raw) {
                     return Err(CliError::Text { what: "two dependency heads with the same key have unequal bytes" });
                 }
                 continue;
             }
-            let mut payload = Vec::with_capacity_in(32 + raw.len(), scratch);
+            let len = raw.len().checked_add(32).ok_or_else(|| invalid("dependency payload length overflow"))?;
+            let mut payload = Vec::try_with_capacity_in(len, scratch)
+                .map_err(|_| invalid("cannot allocate dependency payload"))?;
             payload.extend_from_slice(&names.0.0);
             payload.extend_from_slice(raw);
             batches.entry(names).or_insert_with(|| Vec::new_in(scratch)).push((key, payload));
@@ -795,9 +787,9 @@ impl Globals {
                 .ok_or_else(|| CliError::Text { what: "a dependency head was frozen before probing its closed crate" })?;
             let mut items = Vec::new_in(scratch);
             if let Some(previous) = &unit.mounted {
-                let bytes = previous.bytes();
+                let bytes = previous.bytes()?;
                 for (key, range) in previous.rows.iter() {
-                    let payload = &bytes[range.clone()];
+                    let payload = bytes.get(range.clone()).ok_or_else(|| invalid("invalid dependency head range"))?;
                     items.push(ShardItem { key: item_key_from_content_id(key.0), content_hash: payload_hash(payload), payload });
                 }
             }
@@ -844,7 +836,7 @@ impl Globals {
             mounted_any = true;
             if let Some(spec) = mounted.backing.admission() {
                 check_expiry(unit.expires)?;
-                let physical = store.admit_extent(cx, spec, mounted.bytes())?;
+                let physical = store.admit_extent(cx, spec, mounted.bytes()?)?;
                 if physical != mounted.key {
                     return Err(invalid("admitted global shard has the wrong extent key"));
                 }
@@ -900,7 +892,7 @@ impl Globals {
         for unit in self.units.values().filter(|unit| unit.toolchain) {
             let Some(mounted) = unit.mounted.as_ref() else { continue };
             check_expiry(unit.expires)?;
-            rows.push((unit.identity.store_id(), mounted.generation.0, mounted.bytes()));
+            rows.push((unit.identity.store_id(), mounted.generation.0, mounted.bytes()?));
         }
         rows.sort_unstable_by_key(|row| row.0);
         paths.persist(&rows).map_err(|why| self.sysroot_error(why))
@@ -944,8 +936,8 @@ fn verify_record(entry: Entry, bytes: &[u8]) -> Result<Key, &'static str> {
     if generation(entry.identity, bytes) != entry.generation {
         return Err("wrong global shard generation");
     }
-    let view = SealedShardView::from_bytes(bytes).map_err(|_| "invalid sealed toolchain shard")?;
-    check_heads(view, None, None)
+    let view = check_heads(bytes, None, None)?;
+    Ok(Key(ContentId(view.names_key())))
 }
 
 fn record<D: Driver>(lent: &Lent<D, StoreAlloc>, key: Key) -> Result<&[u8], &'static str> {
@@ -1012,7 +1004,7 @@ pub(crate) fn import_toolchain<D: Driver>(
         let names = verify_record(entry, record(lent, entry.generation)?)?;
         let _validated = names_api(lent, names)?;
         if let Ok(at) = entries.binary_search_by_key(&entry.identity, |old| old.identity) {
-            let old = entries[at];
+            let old = *entries.get(at).ok_or("invalid installed shard index")?;
             if !old.toolchain {
                 return Err("sysroot shard conflicts with a registry dependency");
             }
@@ -1051,8 +1043,8 @@ fn names_api<D: Driver>(
         return Err("invalid toolchain Names API summary");
     }
     let summary = CrateApiSummary {
-        api_digest: ContentId(bytes[16..48].try_into().expect("API digest")),
-        priv_digest: ContentId(bytes[48..80].try_into().expect("private digest")),
+        api_digest: ContentId(bytes[16..48].try_into().map_err(|_| "invalid API digest")?),
+        priv_digest: ContentId(bytes[48..80].try_into().map_err(|_| "invalid private digest")?),
         api_item_count: 1, priv_item_count: 1,
     };
     let api = record(lent, Key(summary.api_digest))?;
@@ -1088,7 +1080,7 @@ pub(crate) fn upgrade_toolchain<D: Driver>(
     for imported in incoming {
         let at = entries.binary_search_by_key(&imported.identity, |entry| entry.identity)
             .map_err(|_| "missing installed sysroot identity")?;
-        let entry = &mut entries[at];
+        let entry = entries.get_mut(at).ok_or("invalid installed sysroot index")?;
         if !entry.toolchain || !imported.toolchain || imported.slot != ShardSlot::Record(imported.generation)
             || entry.generation != imported.generation {
             return Err("installed sysroot generation changed before extent admission");
@@ -1274,7 +1266,7 @@ pub(crate) fn seed_toolchain(lent: &CommandLent) -> (ContentId, std::vec::Vec<u8
         identity: unit.identity.store_id(), slot: ShardSlot::Record(mounted.generation),
         generation: mounted.generation, toolchain: true,
     };
-    lent.put(&blaze_cas::Key(mounted.generation.0), Namespace::LOCAL, ReservedTag::Drive.tag(), mounted.bytes())
+    lent.put(&blaze_cas::Key(mounted.generation.0), Namespace::LOCAL, ReservedTag::Drive.tag(), mounted.bytes().expect("std image"))
         .expect("put std");
     publish(lent, &[entry]).expect("publish std");
     (mounted.generation.0, encode(&[entry]).expect("transport directory"))
@@ -1394,7 +1386,7 @@ fn rule_21_batch_extents_survive_workspace_changes_and_reject_swapped_slots() {
     assert_eq!(probe.listed(), 2);
     for unit in probe.units.values() {
         let mounted = unit.mounted.as_ref().expect("extent hit");
-        assert_eq!(mounted.bytes().as_ptr(), pointers[&mounted.key]);
+        assert_eq!(mounted.bytes().expect("extent bytes").as_ptr(), pointers[&mounted.key]);
     }
     let mut other = fixture_globals();
     other.probe_lent(&lent, &second).expect("second checkout");
@@ -1500,7 +1492,7 @@ fn portable_std_maps_once_and_only_mounts_verified_generations() {
     assert_eq!(reader.listed(), 1);
     let get = |globals: &Globals| globals.units.get(&names).unwrap().mounted.as_ref().unwrap().clone();
     let mounted = get(&reader);
-    assert!(core::ptr::eq(mounted.bytes(), expected));
+    assert!(core::ptr::eq(mounted.bytes().expect("mapped bytes"), expected));
     reader.probe_empty(&[std_unit]);
     assert!(core::ptr::eq(&*mounted, &*get(&reader)));
     let mut bad = generation;

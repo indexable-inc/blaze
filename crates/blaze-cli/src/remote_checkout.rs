@@ -197,9 +197,10 @@ fn read_ref(
     if bytes.len() != 60 || ref_digest(selector, &bytes[..28]).0 != bytes[28..] {
         return Err("invalid GitHub ref record, use --refresh to resolve again");
     }
-    let stamp = u64::from_le_bytes(bytes[..8].try_into().expect("eight-byte timestamp"));
-    let fresh = now.checked_sub(stamp).is_some_and(|ns| ns < REF_TTL_NS);
-    Ok((offline || fresh).then(|| blaze_git::Oid(bytes[8..28].try_into().expect("20-byte object id"))))
+    let stamp = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| "invalid GitHub ref timestamp")?);
+    let fresh = now.checked_sub(stamp).map_or(false, |ns| ns < REF_TTL_NS);
+    let oid = bytes[8..28].try_into().map_err(|_| "invalid GitHub ref object id")?;
+    Ok((offline || fresh).then_some(blaze_git::Oid(oid)))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -314,7 +315,10 @@ fn publish_ref(
     let lock = dir.lock_exclusive(cx, &make_path(lock_leaf.as_str(), alloc)?).map_err(fs_error)?;
     let replace = match lock.read_bounded(cx, &path, 60, false, alloc).map_err(fs_error)? {
         BoundedRead::Whole(record) if read_ref(id, record.as_slice(), git.now, true).is_ok() => {
-            let current = u64::from_le_bytes(record[..8].try_into().expect("validated ref timestamp"));
+            let current = u64::from_le_bytes(record[..8].try_into().map_err(|_| RemoteCheckoutError::Resolve {
+                raw: owned_str(leaf.as_str(), alloc),
+                why: owned_str("invalid GitHub ref timestamp", alloc),
+            })?);
             git.refresh || current < git.now
         }
         // A successful online resolution also repairs damaged records on --refresh.
@@ -397,7 +401,10 @@ pub(crate) fn prepare_inner<'f>(
     let mut http = HttpClient::new(cert_file, cert_dir, heap);
     let sha = resolve_commit(cx, &checkouts_dir, raw, spec, git, &mut http, alloc, &|| {})?;
     let hex_bytes = sha.hex();
-    let sha_hex = core::str::from_utf8(&hex_bytes).expect("ASCII Git object id");
+    let sha_hex = core::str::from_utf8(&hex_bytes).map_err(|_| RemoteCheckoutError::Resolve {
+        raw: owned_str(raw, alloc),
+        why: owned_str("invalid Git object id encoding", alloc),
+    })?;
     // Never mix a legacy tarball's files or completion sentinel with PACK inputs.
     let tree = fetch_github_pack_v2_into_source_tree(
         cx, &checkouts_dir, &mut http, spec, sha, git.offline, heap,
@@ -488,8 +495,8 @@ pub(crate) fn resolve_pack_link(
         } else if !pending.is_empty() {
             // Git records directories implicitly in these two leaf maps.
             let prefix = format!("{resolved}/");
-            let dir = files.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix))
-                || links.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
+            let dir = files.range(prefix.clone()..).next().map_or(false, |(key, _)| key.starts_with(&prefix))
+                || links.range(prefix.clone()..).next().map_or(false, |(key, _)| key.starts_with(&prefix));
             if !dir || files.contains_key(&resolved) {
                 return Err(invalid("target traverses a missing directory or file"));
             }
@@ -543,7 +550,11 @@ fn fetch_github_pack_v2_into_source_tree(
             })?;
         // Another importer may have filled or repaired this slot while we verified
         // the PACK. Never replace a valid snapshot, even during concurrent repair.
-        let encoded = tree.encode_verified();
+        let encoded = tree.encode_verified().map_err(|why| RemoteCheckoutError::Unpack {
+            sha: format_owned(format_args!("{commit_oid}"), alloc),
+            url: owned_str(origin, alloc),
+            why: owned_str(why, alloc),
+        })?;
         let lock_leaf = format_owned(format_args!("{}.lock", record.as_str()), alloc);
         let lock = checkouts_dir.lock_exclusive(cx, &make_path(lock_leaf.as_str(), alloc)?)
             .map_err(record_error)?;
@@ -645,7 +656,7 @@ pub(crate) fn is_loopback_http(url: &str) -> bool {
     };
     let authority = rest.split('/').next().unwrap_or("");
     let local = |host: &str| host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost");
-    local(authority) || authority.rsplit_once(':').is_some_and(|(host, port)| {
+    local(authority) || authority.rsplit_once(':').map_or(false, |(host, port)| {
         local(host) && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
     })
 }
@@ -694,7 +705,7 @@ fn prepare_crate_checkout<'f>(
 
     let custom_base = crates_index_override.map(str::trim).filter(|s| !s.is_empty());
     let index_base = custom_base.unwrap_or(CRATES_IO_SPARSE_BASE);
-    let allow_loopback = custom_base.is_some_and(is_loopback_http);
+    let allow_loopback = custom_base.map_or(false, is_loopback_http);
     let index_https_only = !allow_loopback;
 
     let index_url = sparse_index_url_in(index_base, spec.name, alloc).map_err(|resolve_err| {

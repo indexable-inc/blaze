@@ -541,7 +541,7 @@ enum DefaultPaths {
 fn root_dir_of<'a>(units: &'a Units<'_>) -> &'a str {
     units
         .manifests
-        .get(units.root.0 as usize)
+        .get(blaze_own::Int::widen_to::<usize>(units.root.0))
         .and_then(|m| m.as_str().strip_suffix(MANIFEST))
         .map(|dir| dir.strip_suffix('/').unwrap_or(dir))
         .unwrap_or("")
@@ -549,8 +549,8 @@ fn root_dir_of<'a>(units: &'a Units<'_>) -> &'a str {
 
 /// Visit the members named by the root's `workspace.default-members`. An explicitly empty
 /// array selects zero test packages. The existing single-program picker treats it as absent.
-fn for_defaults<'u, 'a>(
-    root_dir: &str, root_text: &str, members: &'u [Member<'a>], frame: &Frame, mut visit: impl FnMut(&'u Member<'a>),
+fn for_defaults(
+    root_dir: &str, root_text: &str, members: &[Member<'_>], frame: &Frame, mut visit: impl FnMut(u32),
 ) -> Result<DefaultPaths, PickError> {
     blaze_toml::Document::with_parsed(root_text, blaze_toml::Limits::CARGO, frame, |doc| {
         let Some(item) = doc.root().get("workspace").and_then(|workspace| workspace.get("default-members")) else { return Ok(DefaultPaths::Absent) };
@@ -559,8 +559,9 @@ fn for_defaults<'u, 'a>(
             return Err(PickError::DefaultMembers { line, column });
         }
         let mut by_dir = blaze_own::BTreeMap::new_in(frame);
-        for member in members {
-            by_dir.entry(member.dir.as_str()).or_insert(member);
+        // The workspace index bounds the entire member list by u32 before selection.
+        for (index, member) in (0u32..).zip(members) {
+            by_dir.entry(member.dir.as_str()).or_insert(index);
         }
         let mut paths = DefaultPaths::Empty;
         for entry in item.children() {
@@ -584,9 +585,9 @@ fn for_defaults<'u, 'a>(
                 joined.push_str(path);
                 joined.as_str()
             };
-            let member = by_dir.get(full_path).copied()
+            let index = by_dir.get(full_path).copied()
                 .ok_or_else(|| PickError::DefaultNotMember { path: owned(path) })?;
-            visit(member);
+            visit(index);
             paths = DefaultPaths::Listed;
         }
         Ok(paths)
@@ -659,17 +660,17 @@ pub(crate) fn locate_with_manifest<'f>(
         if starts_with_workspace_header(text.as_slice()) {
             return finish_manifest_located(&cx, fs, checkout, anchor_dir, at, start, "", manifest, text.as_slice(), frame);
         }
-        if let Ok(text_str) = core::str::from_utf8(text.as_slice())
-            && blaze_toml::Document::with_parsed(text_str, blaze_toml::Limits::CARGO, frame, |doc| {
+        if let Ok(text_str) = core::str::from_utf8(text.as_slice()) {
+            if blaze_toml::Document::with_parsed(text_str, blaze_toml::Limits::CARGO, frame, |doc| {
                 doc.root().get("workspace").is_some()
-            }) == Ok(true)
-        {
-            return finish_manifest_located(&cx, fs, checkout, anchor_dir, at, start, "", manifest, text.as_slice(), frame);
+            }) == Ok(true) {
+                return finish_manifest_located(&cx, fs, checkout, anchor_dir, at, start, "", manifest, text.as_slice(), frame);
+            }
         }
         let is_root = with_layout(&cx, &anchor_dir, start, frame, |units, _| {
             let root_manifest = units
                 .manifests
-                .get(units.root.0 as usize)
+                .get(blaze_own::Int::widen_to::<usize>(units.root.0))
                 .ok_or_else(|| CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
             Ok(root_manifest.as_str() == manifest)
         })?;
@@ -727,8 +728,8 @@ pub(crate) fn locate_with_manifest<'f>(
         return finish_located(&cx, fs, here, package, "", Some(text.as_slice()), frame);
     }
     let mut checked_above_none = false;
-    if let Ok(text_str) = core::str::from_utf8(text.as_slice())
-        && let Ok((has_workspace, has_pkg, pkg_workspace, inherits)) =
+    if let Ok(text_str) = core::str::from_utf8(text.as_slice()) {
+        if let Ok((has_workspace, has_pkg, pkg_workspace, inherits)) =
             blaze_toml::Document::with_parsed(text_str, blaze_toml::Limits::CARGO, frame, |doc| {
                 let has_workspace = doc.root().get("workspace").is_some();
                 let pkg = doc.root().get("package");
@@ -736,23 +737,23 @@ pub(crate) fn locate_with_manifest<'f>(
                 let pkg_workspace = pkg.and_then(|pkg| pkg.get("workspace")).is_some();
                 let inherits = !has_workspace && !pkg_workspace && has_pkg && uses_workspace_inheritance(doc);
                 (has_workspace, has_pkg, pkg_workspace, inherits)
-            })
-    {
-        if has_workspace {
-            return finish_located(&cx, fs, here, package, "", Some(text.as_slice()), frame);
-        }
-        if !pkg_workspace && (package.is_empty() || !workspace_beneath(&cx, &here, package, frame)?) {
-            if let Some(manifest) = above(&cx, fs, package, Want::Workspace, frame)? {
-                return Err(picked(PickError::RootAboveStart { manifest, package: owned(shown_dir(package)) }));
-            }
-            checked_above_none = true;
-            if has_pkg && !inherits {
+            }) {
+            if has_workspace {
                 return finish_located(&cx, fs, here, package, "", Some(text.as_slice()), frame);
+            }
+            if !pkg_workspace && (package.is_empty() || !workspace_beneath(&cx, &here, package, frame)?) {
+                if let Some(manifest) = above(&cx, fs, package, Want::Workspace, frame)? {
+                    return Err(picked(PickError::RootAboveStart { manifest, package: owned(shown_dir(package)) }));
+                }
+                checked_above_none = true;
+                if has_pkg && !inherits {
+                    return finish_located(&cx, fs, here, package, "", Some(text.as_slice()), frame);
+                }
             }
         }
     }
     let laid = with_layout(&cx, &here, package, frame, |units, root_text| {
-        let root_manifest = units.manifests.get(units.root.0 as usize).ok_or_else(|| CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
+        let root_manifest = units.manifests.get(blaze_own::Int::widen_to::<usize>(units.root.0)).ok_or_else(|| CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
         let root = match root_manifest.as_str().strip_suffix(MANIFEST) {
             Some("") => "",
             Some(dir) => match dir.strip_suffix('/') {
@@ -800,10 +801,10 @@ pub(crate) fn locate_with_manifest<'f>(
         }
     };
     let member = match package.strip_prefix(root) {
-        _ if root.is_empty() => package,
+        Some(_) | None if root.is_empty() => package,
         Some("") => "",
         Some(rest) if rest.starts_with('/') => &rest[1..],
-        _ => return Err(picked(PickError::OutsideRoot { package: owned(shown_dir(package)), root: owned(shown_dir(root)) })),
+        Some(_) | None => return Err(picked(PickError::OutsideRoot { package: owned(shown_dir(package)), root: owned(shown_dir(root)) })),
     };
     finish_located(&cx, fs, here, root, member, None, frame)
 }
@@ -846,18 +847,19 @@ fn finish_manifest_located<'f>(
     manifest_bytes: &[u8],
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
-    if matches!(checkout, Checkout::Here)
-        && let Some(plan) = plan_enclosing_anchor(cx, fs, &anchor_dir, start, member, Some(manifest_bytes), frame)?
-        && !cx.is_simulated()
-    {
-        let widened = open_ancestor_anchor(cx, fs, plan.at, frame)?;
-        return Ok(Located {
-            root: widened,
-            at: plan.at,
-            member: plan.member,
-            manifest: Some(manifest_in(plan.root, frame)),
-            source_tree: None,
-        });
+    if matches!(checkout, Checkout::Here) {
+        if let Some(plan) = plan_enclosing_anchor(cx, fs, &anchor_dir, start, member, Some(manifest_bytes), frame)? {
+            if !cx.is_simulated() {
+                let widened = open_ancestor_anchor(cx, fs, plan.at, frame)?;
+                return Ok(Located {
+                    root: widened,
+                    at: plan.at,
+                    member: plan.member,
+                    manifest: Some(manifest_in(plan.root, frame)),
+                    source_tree: None,
+                });
+            }
+        }
     }
     Ok(Located { root: anchor_dir, at, member, manifest: Some(manifest), source_tree: None })
 }
@@ -882,17 +884,17 @@ fn finish_located<'f>(
     root_manifest_bytes: Option<&[u8]>,
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
-    if let Some(plan) = plan_enclosing_anchor(cx, fs, &here, root, member, root_manifest_bytes, frame)?
-        && !cx.is_simulated()
-    {
-        let widened = open_ancestor_anchor(cx, fs, plan.at, frame)?;
-        return Ok(Located {
-            root: widened,
-            at: plan.at,
-            member: plan.member,
-            manifest: Some(manifest_in(plan.root, frame)),
-            source_tree: None,
-        });
+    if let Some(plan) = plan_enclosing_anchor(cx, fs, &here, root, member, root_manifest_bytes, frame)? {
+        if !cx.is_simulated() {
+            let widened = open_ancestor_anchor(cx, fs, plan.at, frame)?;
+            return Ok(Located {
+                root: widened,
+                at: plan.at,
+                member: plan.member,
+                manifest: Some(manifest_in(plan.root, frame)),
+                source_tree: None,
+            });
+        }
     }
     if root.is_empty() {
         return Ok(Located { root: here, at: "", member, manifest: None, source_tree: None });
@@ -1148,7 +1150,7 @@ fn workspace_has_members_hint(bytes: &[u8], frame: &Frame) -> bool {
         doc.root()
             .get("workspace")
             .and_then(|ws| ws.get("members"))
-            .is_some_and(|list| list.children().next().is_some())
+            .map_or(false, |list| list.children().next().is_some())
     })
     .unwrap_or(false)
 }
@@ -1223,10 +1225,10 @@ fn extract_manifest_dep_paths<'f>(
     let root = doc.root();
     let mut collect_table = |table: blaze_toml::Item<'_, '_, '_>| {
         for dep in table.children() {
-            if dep.is_table()
-                && let Some(p) = dep.get("path").and_then(|v| v.as_str())
-            {
-                out.push(frame.alloc_str(p));
+            if dep.is_table() {
+                if let Some(p) = dep.get("path").and_then(|v| v.as_str()) {
+                    out.push(frame.alloc_str(p));
+                }
             }
         }
     };
@@ -1235,8 +1237,10 @@ fn extract_manifest_dep_paths<'f>(
             collect_table(table);
         }
     }
-    if include_dev && let Some(table) = root.get("dev-dependencies") {
-        collect_table(table);
+    if include_dev {
+        if let Some(table) = root.get("dev-dependencies") {
+            collect_table(table);
+        }
     }
     if let Some(targets) = root.get("target") {
         for target in targets.children() {
@@ -1245,17 +1249,21 @@ fn extract_manifest_dep_paths<'f>(
                     collect_table(table);
                 }
             }
-            if include_dev && let Some(table) = target.get("dev-dependencies") {
-                collect_table(table);
+            if include_dev {
+                if let Some(table) = target.get("dev-dependencies") {
+                    collect_table(table);
+                }
             }
         }
     }
     if let Some(ws_deps) = root.get("workspace").and_then(|ws| ws.get("dependencies")) {
         collect_table(ws_deps);
     }
-    if include_patches && let Some(patches) = root.get("patch") {
-        for source_table in patches.children() {
-            collect_table(source_table);
+    if include_patches {
+        if let Some(patches) = root.get("patch") {
+            for source_table in patches.children() {
+                collect_table(source_table);
+            }
         }
     }
 }
@@ -1465,7 +1473,7 @@ fn source_has_climbing_path_attr(bytes: &[u8], pkg_file_dir: &str, pkg_from_ceil
         let Some(after_path) = trimmed.strip_prefix("path") else {
             continue;
         };
-        if after_path.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+        if after_path.as_bytes().first().map_or(false, |b| b.is_ascii_alphanumeric() || *b == b'_') {
             continue;
         }
         let after_eq = match after_path.trim_start().strip_prefix('=') {
@@ -1672,26 +1680,26 @@ fn has(text: &str, path: &[&str], frame: &Frame) -> Result<bool, PickError> {
 /// missing inheritance is refused with its manifest span.
 fn uses_workspace_inheritance(doc: &blaze_toml::Document<'_, '_>) -> bool {
     let root = doc.root();
-    if let Some(pkg) = root.get("package")
-        && pkg.children().any(|child| child.is_table() && child.get("workspace").is_some())
-    {
-        return true;
+    if let Some(pkg) = root.get("package") {
+        if pkg.children().any(|child| child.is_table() && child.get("workspace").is_some()) {
+            return true;
+        }
     }
-    if root.get("lints").is_some_and(|lints| lints.get("workspace").is_some()) {
+    if root.get("lints").map_or(false, |lints| lints.get("workspace").is_some()) {
         return true;
     }
     let dep_table_inherits = |table: blaze_toml::Item<'_, '_, '_>| {
         table.children().any(|dep| dep.is_table() && dep.get("workspace").is_some())
     };
     for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if root.get(section).is_some_and(dep_table_inherits) {
+        if root.get(section).map_or(false, dep_table_inherits) {
             return true;
         }
     }
     if let Some(targets) = root.get("target") {
         for target in targets.children() {
             for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if target.get(section).is_some_and(dep_table_inherits) {
+                if target.get(section).map_or(false, dep_table_inherits) {
                     return true;
                 }
             }
@@ -1822,7 +1830,7 @@ fn above(cx: &Cx, fs: &Fs, package: &str, want: Want, frame: &Frame) -> Result<O
 /// package's folder from the root) is under an `exclude` entry and under no `members` entry,
 /// each read as a path, not a glob.
 pub(crate) fn left_out(workspace: &blaze_toml::Item<'_, '_, '_>, path: &str) -> bool {
-    let under = |key: &str| workspace.get(key).is_some_and(|list| list.children().any(|entry| entry.as_str().is_some_and(|entry| beneath(path, entry))));
+    let under = |key: &str| workspace.get(key).map_or(false, |list| list.children().any(|entry| entry.as_str().map_or(false, |entry| beneath(path, entry))));
     under("exclude") && !under("members")
 }
 
@@ -1921,11 +1929,10 @@ pub(crate) fn fast_test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Se
         let root_table = doc.root();
         match (root_table.get("workspace"), root_table.get("package")) {
             (None, Some(pkg)) => {
-                if let Some(name) = pkg.get("name").and_then(|item| item.as_str())
-                    && !name.is_empty()
-                    && !uses_workspace_inheritance(doc)
-                {
-                    return Ok(FastTestSelection::Standalone(kept(name, frame)?));
+                if let Some(name) = pkg.get("name").and_then(|item| item.as_str()) {
+                    if !name.is_empty() && !uses_workspace_inheritance(doc) {
+                        return Ok(FastTestSelection::Standalone(kept(name, frame)?));
+                    }
                 }
                 Ok(FastTestSelection::NeedsMembers)
             }
@@ -1939,10 +1946,10 @@ pub(crate) fn fast_test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Se
                 if ws.get("default-members").is_some() {
                     return Ok(FastTestSelection::NeedsMembers);
                 }
-                if let Some(name) = pkg.get("name").and_then(|item| item.as_str())
-                    && !name.is_empty()
-                {
-                    return Ok(FastTestSelection::RootPackage(kept(name, frame)?));
+                if let Some(name) = pkg.get("name").and_then(|item| item.as_str()) {
+                    if !name.is_empty() {
+                        return Ok(FastTestSelection::RootPackage(kept(name, frame)?));
+                    }
                 }
                 Ok(FastTestSelection::NeedsMembers)
             }
@@ -2238,10 +2245,10 @@ fn try_load_workspace_index<'f>(
         let Some(path_off) = read_u32_le(bytes, at + 4) else { return Ok(None) };
         let Some(path_len) = read_u32_le(bytes, at + 8) else { return Ok(None) };
         let Some(path_str) = slice_str(strings, path_off, path_len) else { return Ok(None) };
-        if let Some(prev) = prev_path
-            && prev >= path_str.as_bytes()
-        {
-            return Ok(None);
+        if let Some(prev) = prev_path {
+            if prev >= path_str.as_bytes() {
+                return Ok(None);
+            }
         }
         prev_path = Some(path_str.as_bytes());
         let Some(stamp) = read_stamp(bytes, at + 12) else { return Ok(None) };
@@ -2404,7 +2411,7 @@ fn write_workspace_index(
                         zero_stamp
                     }
                 }
-                _ => zero_stamp,
+                Some(_) | None => zero_stamp,
             };
             guard_stamps.push(stamp);
             idx += 1;
@@ -2508,7 +2515,7 @@ fn load_or_build_workspace<'f>(
 ) -> Result<WorkspaceSnapshot<'f>, CliError> {
     // A PACK checkout's disk anchor only holds metadata. Its file stamps cannot
     // validate a BPI1 selection against the active in-memory manifests.
-    let clock = if crate::source_tree::active_source_tree().is_some_and(|tree| !tree.has_disk_backing()) {
+    let clock = if crate::source_tree::active_source_tree().map_or(false, |tree| !tree.has_disk_backing()) {
         None
     } else {
         root.world().clock()
@@ -2531,6 +2538,7 @@ fn load_or_build_workspace<'f>(
     let guards = stamps.as_ref().map(|_| &mut recorded);
     let snapshot = with_layout_inner(cx, root, start, guards, frame, |units, root_text| {
         let raw_members = units.members.as_slice();
+        usize_to_u32(raw_members.len()).ok_or(CliError::Text { what: "too many workspace members for the package index" })?;
         let mut members: Vec<IndexedMember<'f>, &'f Frame> = Vec::with_capacity_in(raw_members.len(), frame);
         for member in raw_members.iter() {
             let manifest = u32_to_usize(member.manifest.0)
@@ -2557,13 +2565,7 @@ fn load_or_build_workspace<'f>(
             });
         }
         let mut default_indices: Vec<u32, &'f Frame> = Vec::new_in(frame);
-        let defaults = match for_defaults(root_dir_of(units), root_text, raw_members, frame, |member| {
-            if let Some(pos) = raw_members.iter().position(|cand| core::ptr::eq(cand, member))
-                && let Ok(idx) = u32::try_from(pos)
-            {
-                default_indices.push(idx);
-            }
-        }) {
+        let defaults = match for_defaults(root_dir_of(units), root_text, raw_members, frame, |idx| default_indices.push(idx)) {
             Ok(DefaultPaths::Absent) => IndexedDefaults::Absent,
             Ok(DefaultPaths::Empty) => IndexedDefaults::Empty,
             Ok(DefaultPaths::Listed) => IndexedDefaults::Listed(default_indices.into_bump_slice()),
@@ -2603,7 +2605,7 @@ fn with_layout_inner<'f, T>(
         let needs = match layout.pass().map_err(|e| refused(&e))? {
             Pass::Need(needs) => needs,
             Pass::Done(units) => {
-                let root_path = units.manifests.get(units.root.0 as usize).ok_or_else(|| CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
+                let root_path = units.manifests.get(blaze_own::Int::widen_to::<usize>(units.root.0)).ok_or_else(|| CliError::Text { what: "the layout names no root manifest (run_package.rs)" })?;
                 let (_, text) = read.iter().find(|(path, _)| *path == root_path.as_str())
                     .ok_or_else(|| CliError::Text { what: "the root manifest is absent from the layout's reads (run_package.rs)" })?;
                 return select(&units, text);

@@ -116,23 +116,25 @@ impl WorkspaceSourceLoader {
             target_os = "macos",
             all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
         ))]
-        if !cx.is_simulated()
-            && let Some(anchor) = root.native_bulk_anchor()
-            && let Ok(reader) = anchor.open_reader()
-            && let Ok(pool) = FixedSlabPool::try_new(FixedSlabPoolOpts {
-                slot_bytes: SOURCE_SLAB_SLOT_BYTES,
-                slot_count: SOURCE_SLAB_SLOTS,
-                policy: SlabPolicy::HugePagePreferred,
-            })
-        {
-            return Self {
-                backend: LoaderBackend::Native(NativeLoader {
-                    root: root.clone(),
-                    reader,
-                    pool,
-                    recorded_stats: BulkStats::default(),
-                }),
-            };
+        if !cx.is_simulated() {
+            if let Some(anchor) = root.native_bulk_anchor() {
+                if let Ok(reader) = anchor.open_reader() {
+                    if let Ok(pool) = FixedSlabPool::try_new(FixedSlabPoolOpts {
+                        slot_bytes: SOURCE_SLAB_SLOT_BYTES,
+                        slot_count: SOURCE_SLAB_SLOTS,
+                        policy: SlabPolicy::HugePagePreferred,
+                    }) {
+                        return Self {
+                            backend: LoaderBackend::Native(NativeLoader {
+                                root: root.clone(),
+                                reader,
+                                pool,
+                                recorded_stats: BulkStats::default(),
+                            }),
+                        };
+                    }
+                }
+            }
         }
         let _ = cx;
         Self { backend: LoaderBackend::Dir(root.clone()) }
@@ -439,12 +441,13 @@ fn read_native_batch_lenient<W: bstd::error::Why>(
                     if bytes_read > cap {
                         continue;
                     }
-                    if let Ok(buf) = native.pool.slot_slice(slot)
-                        && let Some(slice) = buf.get(..bytes_read)
-                        && let Ok(text) = core::str::from_utf8(slice)
-                    {
-                        *total_bytes = total_bytes.saturating_add(text.len());
-                        on_file(abs_idx, text);
+                    if let Ok(buf) = native.pool.slot_slice(slot) {
+                        if let Some(slice) = buf.get(..bytes_read) {
+                            if let Ok(text) = core::str::from_utf8(slice) {
+                                *total_bytes = total_bytes.saturating_add(text.len());
+                                on_file(abs_idx, text);
+                            }
+                        }
                     }
                 }
                 Ok(BatchReadOutcome { truncated: true, .. }) => {
@@ -507,7 +510,10 @@ pub(crate) fn read_host_file_bytes<'a>(
     })
     .map_err(|err| match err {
         BulkError::Os { errno, .. } => ReadFileError::Os(errno),
-        _ => ReadFileError::Os(blaze_sys::Errno::NoMem),
+        BulkError::InvalidPath { .. } | BulkError::InvalidArg { .. } | BulkError::SlotOutOfRange { .. }
+        | BulkError::BufferTooSmall { .. } | BulkError::OverlappingWrite { .. }
+        | BulkError::ShortIoExhausted { .. } | BulkError::OutputMismatch { .. }
+        | BulkError::UnsupportedTarget { .. } => ReadFileError::Os(blaze_sys::Errno::NoMem),
     })?;
     let mut stats = BulkStats::default();
     // The Mach-O signer extends this same buffer when it replaces a signature.
@@ -518,7 +524,10 @@ pub(crate) fn read_host_file_bytes<'a>(
     .map_err(|err| match err {
         BulkError::InvalidPath { .. } => ReadFileError::InvalidPath,
         BulkError::Os { errno, .. } => ReadFileError::Os(errno),
-        _ => ReadFileError::Os(blaze_sys::Errno::Io),
+        BulkError::InvalidArg { .. } | BulkError::SlotOutOfRange { .. }
+        | BulkError::BufferTooSmall { .. } | BulkError::OverlappingWrite { .. }
+        | BulkError::ShortIoExhausted { .. } | BulkError::OutputMismatch { .. }
+        | BulkError::UnsupportedTarget { .. } => ReadFileError::Os(blaze_sys::Errno::Io),
     })?;
     record_bulk_stats(stats);
     Ok(out)

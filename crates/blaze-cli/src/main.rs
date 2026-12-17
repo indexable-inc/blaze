@@ -843,7 +843,7 @@ impl<'a> Flags<'a> {
     }
 
     pub(crate) fn validate_offline_origin(&self) -> Result<(), CliError> {
-        if self.offline && self.origin.and_then(|raw| raw.split_once("://")).is_some_and(|(scheme, _)| {
+        if self.offline && self.origin.and_then(|raw| raw.split_once("://")).map_or(false, |(scheme, _)| {
             scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
         }) {
             return Err(CliError::Usage("--offline requires a local folder for --origin"));
@@ -852,7 +852,7 @@ impl<'a> Flags<'a> {
     }
 
     fn github_run(&self) -> bool {
-        self.subcommand == "run" && self.dir.is_some_and(blaze_fetch::github::is_remote_spec)
+        self.subcommand == "run" && self.dir.map_or(false, blaze_fetch::github::is_remote_spec)
     }
 
     /// Formats the invoked subcommand plus relevant target, safety, and passthrough arguments
@@ -866,6 +866,7 @@ impl<'a> Flags<'a> {
             || !self.packages.is_empty()
             || self.select.package.is_some()
             || self.test_lib
+            || self.test_doc
             || self.test_fail_fast.is_some()
             || !self.test_targets.is_empty()
             || !self.test_bins.is_empty()
@@ -914,6 +915,9 @@ impl<'a> Flags<'a> {
         }
         if self.test_lib {
             out.push_str(" --lib");
+        }
+        if self.test_doc {
+            out.push_str(" --doc");
         }
         match self.test_fail_fast {
             Some(blaze_run::plan::FailFast::On) => out.push_str(" --fail-fast"),
@@ -1065,7 +1069,7 @@ fn parse_flags<'a>(args: &'a Args, package: impl FnMut(&'a str)) -> Result<Flags
 fn flags_frame(words: usize) -> Result<Frame, CliError> {
     // An inline repeatable option needs an argv slice, a name/value pair
     // and an opt_all entry, plus spare capacity as both lists grow.
-    let reserve = words.saturating_mul(256).max(1 << 16);
+    let reserve = words.checked_mul(256).ok_or(CliError::Usage("too many CLI arguments"))?.max(1 << 16);
     Frame::with_reserve(reserve, bstd::mem::Tag::Other)
         .map_err(|_| CliError::Text { what: "cannot reserve scratch frame for CLI flags" })
 }
@@ -1088,10 +1092,14 @@ fn parse_command_words<'a>(
     frame: &Frame,
     mut package: impl FnMut(&'a str),
 ) -> Result<Flags<'a>, CliError> {
+    // A missing option value must never consume the separator and expose guest flags.
+    let guest = matches!(words.first().copied(), Some("run" | "test"));
+    let mut parts = words.splitn(2, |word| guest && *word == "--");
+    let command = parts.next().ok_or(CliError::Usage("expected a command"))?;
     let erased = blaze_own::Erased::new(frame);
     let parsed = match bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,
-        words,
+        command,
         erased.handle(),
     ) {
         Ok(bstd::cli::ParseOutcome::Matched(parsed)) => parsed,
@@ -1111,10 +1119,28 @@ fn parse_command_words<'a>(
     if let Some(path) = parsed.opt("manifest-path") {
         flags.manifest_path = Some(path);
     }
-    for &word in parsed.passthrough() {
-        flags.program.push(word);
-    }
+    let program = match parts.next() {
+        Some(tail) => tail,
+        None => parsed.passthrough(),
+    };
+    flags.program.extend_from_slice(program);
+    let mut package_words = command.iter().copied();
     for name in parsed.opt_all("package", frame).map_err(|_| CliError::Text { what: "cannot allocate package list" })? {
+        // Only an attached short option owns the '='. A separate value (also
+        // emitted by JSON specs) or `--package==foo` must keep its literal '='.
+        // opt_all borrows argv suffixes in encounter order, so scan once.
+        let name = if let Some(bare) = name.strip_prefix('=') {
+            let source = package_words.find(|word| {
+                word.len().checked_sub(name.len()).and_then(|at| word.get(at..))
+                    .map_or(false, |suffix| core::ptr::eq(suffix, name))
+            }).ok_or(CliError::Usage("cannot locate package selector in command arguments"))?;
+            if source.starts_with('-') && !source.starts_with("--") { bare } else { name }
+        } else {
+            name
+        };
+        if name.is_empty() {
+            return Err(CliError::Usage("--package requires a nonempty package selector"));
+        }
         package(name);
         flags.packages.push(name);
         flags.select.package = Some(name);
@@ -1137,7 +1163,7 @@ fn parse_command_words<'a>(
         let Some(policy) = crate::code_pool::FailurePolicy::parse(raw_policy) else {
             return Err(CliError::Usage("invalid `--on-failure` policy (valid: `keep-going`, `fail-fast`)"));
         };
-        if flags.test_fail_fast.is_some_and(|ff| crate::code_pool::FailurePolicy::from_test_fail_fast(ff) != policy) {
+        if flags.test_fail_fast.map_or(false, |ff| crate::code_pool::FailurePolicy::from_test_fail_fast(ff) != policy) {
             return Err(CliError::Usage(
                 "conflicting `--on-failure` and `--fail-fast`/`--no-fail-fast` flags",
             ));
@@ -1145,9 +1171,15 @@ fn parse_command_words<'a>(
         flags.failure_policy = Some(policy);
     }
     for name in parsed.opt_all("test", frame).map_err(|_| CliError::Text { what: "cannot allocate test target list" })? {
+        if name.is_empty() {
+            return Err(CliError::Usage("--test requires a nonempty target name"));
+        }
         flags.test_targets.push(name);
     }
     for name in parsed.opt_all("bin", frame).map_err(|_| CliError::Text { what: "cannot allocate bin list" })? {
+        if name.is_empty() {
+            return Err(CliError::Usage("--bin requires a nonempty binary name"));
+        }
         flags.test_bins.push(name);
         flags.select.bin = Some(name);
     }
@@ -1418,10 +1450,10 @@ pub(crate) fn acquire_swarm_workers(
         return Ok(SwarmWorkerLease { workers, _slots: None });
     }
 
-    let is_ci = env_var(env, "CI")?.is_some_and(|v| !v.is_empty());
+    let is_ci = env_var(env, "CI")?.map_or(false, |v| !v.is_empty());
     let has_display = cfg!(target_os = "linux")
-        && (env_var(env, "DISPLAY")?.is_some_and(|v| !v.is_empty())
-            || env_var(env, "WAYLAND_DISPLAY")?.is_some_and(|v| !v.is_empty()));
+        && (env_var(env, "DISPLAY")?.map_or(false, |v| !v.is_empty())
+            || env_var(env, "WAYLAND_DISPLAY")?.map_or(false, |v| !v.is_empty()));
     let setting = cores::parse(env_var(env, cores::VAR)?.map(std::ffi::OsStr::new))
         .map_err(|_| CliError::Usage("BLAZE_CORES takes all or a positive integer"))?;
     let host_env = cores::detect_host_environment(host.cores(), is_ci, has_display);
@@ -1717,11 +1749,11 @@ fn external_candidate(name: &str) -> bool {
 // Transport options never reach the command parser or consume guest arguments.
 fn transport_args(args: Args, alloc: blaze_own::SharedAlloc<'static>) -> (Args, bool) {
     // An external tool owns all words after its name, including `--no-daemon`.
-    if args.get(1).is_some_and(external_candidate) {
+    if args.get(1).map_or(false, external_candidate) {
         return (args, true);
     }
     if args.get(1) == Some("status") {
-        let mut words = Vec::with_capacity_in(args.len() + 1, alloc);
+        let mut words = Vec::new_in(alloc);
         words.push("blaze");
         words.push("daemon");
         words.extend(args.each().skip(1));
@@ -1749,7 +1781,7 @@ fn run(_os: &'static bstd::entry::Os, cx: &Cx, io: Io, heap: bstd::mem::Heap) ->
     let _command_interrupt = bstd::procs::CommandInterrupt::install().map_err(CliError::Signals)?;
     let (args, _local) = transport_args(io.need_args()?, heap.shared());
     // Only the invoking process may replace itself. Never exec from a daemon request.
-    if !cx.is_simulated() && args.get(1).is_some_and(external_candidate) {
+    if !cx.is_simulated() && args.get(1).map_or(false, external_candidate) {
         let env = io.env();
         let err = io.need_err()?;
         if let Some(status) = tool_dispatch::dispatch_external(cx, &args, env.as_ref(), &err, heap.root())? {
@@ -1860,7 +1892,7 @@ fn write_program_error(
     let frame = cx.frame();
     let erased = blaze_own::Erased::new(frame);
     let mut argv = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each().skip(1));
+    argv.extend(args.each().skip(1).take_while(|word| *word != "--"));
     let mut view = None;
     let mut color = Choice::Auto;
     if let Ok(bstd::cli::ParseOutcome::Matched(parsed)) =
@@ -1880,7 +1912,7 @@ fn diagnostic_caps(
 ) -> Result<blaze_report::frame::Caps, CliError> {
     if !err.is_terminal()
         || env_var(env, "BLAZE_UI")? == Some("plain")
-        || env_var(env, "TF_BUILD")?.is_some_and(|value| !matches!(value, "" | "false" | "0"))
+        || env_var(env, "TF_BUILD")?.map_or(false, |value| !matches!(value, "" | "false" | "0"))
     {
         return Ok(blaze_report::frame::Caps::LINES);
     }
@@ -1933,8 +1965,9 @@ fn try_write_cli_parse_error(
 ) -> Result<bool, bstd::out::OutError> {
     let frame = cx.frame();
     let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
-    argv.extend(args.each());
-    let tail = argv.as_slice().get(1..).unwrap_or(&[]);
+    let guest = matches!(args.get(1), Some("run" | "test"));
+    argv.extend(args.each().skip(1).take_while(|word| !guest || *word != "--"));
+    let tail = argv.as_slice();
     let erased = blaze_own::Erased::new(frame);
     let Err(cli_err) = bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, tail, erased.handle()) else {
         return Ok(false);
@@ -2062,11 +2095,6 @@ fn command(
         };
         return Err(parse_error_to_cli(cli_err));
     };
-    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self" | "sysroot" | "profile")
-        && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
-    {
-        return print_help(cx, Some(spec.name), out);
-    }
     // Thin CLI wrapper for strict JSON specs: `blaze build '{...}'`, `blaze test '{...}'`,
     // `blaze run '{...}'`, `blaze check '{...}'` decode strictly via `blaze-api` (refusing
     // unknown fields with a crisp `FixBox` hint) and lower into the exact same command core.
@@ -2081,8 +2109,21 @@ fn command(
     } else {
         None
     };
+    if expanded_json_args.is_none()
+        && !matches!(spec.name, "warm-toolchain" | "__complete" | "self" | "sysroot" | "profile")
+        && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
+    {
+        return print_help(cx, Some(spec.name), out);
+    }
     let effective_args = expanded_json_args.as_ref().unwrap_or(args);
-    if spec.name != "run" || !flags_in(effective_args, cx.frame())?.github_run() {
+    // Use the same parsed selection for workspace pruning and dispatch. In particular,
+    // `test --all` controls cache reuse and must not discard an explicit `-p`.
+    let program_flags = if matches!(spec.name, "run" | "test") {
+        Some(flags_in(effective_args, cx.frame())?)
+    } else {
+        None
+    };
+    if !program_flags.as_ref().map_or(false, Flags::github_run) {
         #[cfg(windows)]
         if show_windows_banner(spec.name) {
             let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
@@ -2092,22 +2133,28 @@ fn command(
     if let Some(tool) = tool_dispatch::SiblingTool::from_subcommand(spec.name) {
         return tool_dispatch::dispatch_sibling_tool(cx, tool, args, env, err, heap);
     }
-    let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why" | "patch") {
-        let path = extract_manifest_path(effective_args)?;
-        if let Some(raw) = path {
-            let _ = units::manifest_start_dir(raw, cx.frame())?;
-        }
-        path
+    let manifest_path = if let Some(flags) = &program_flags {
+        flags.manifest_path
+    } else if matches!(spec.name, "check" | "build" | "why" | "patch") {
+        extract_manifest_path(effective_args)?
     } else {
         None
     };
+    if let Some(raw) = manifest_path {
+        let _ = units::manifest_start_dir(raw, cx.frame())?;
+    }
     let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path, heap.shared());
-    let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test" | "patch") {
+    let selected_packages = if matches!(spec.name, "check" | "build" | "patch") {
         extract_packages(effective_args, cx.frame())
     } else {
         Vec::new_in(cx.frame())
     };
-    let _packages_guard = units::ActivePackagesGuard::enter(selected_packages.as_slice(), heap.shared());
+    let packages = match &program_flags {
+        Some(flags) => flags.packages.as_slice(),
+        None => selected_packages.as_slice(),
+    };
+    let _packages_guard = units::ActivePackagesGuard::enter(packages, heap.shared());
+    drop(program_flags);
     let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, effective_args);
     match spec.name {
         // `check` IS the execution engine (check_command.rs over engine_check.rs): one checker
@@ -2174,7 +2221,7 @@ enum JsonSpecExpansion {
 /// Thin CLI adapter for strict inline JSON specs (`blaze build '{...}'`, `blaze test '{...}'`,
 /// `blaze run '{...}'`, `blaze check '{...}'`).
 ///
-/// If the first non-flag positional argument starts with `{`, decodes strictly via `blaze-api`
+/// If the word immediately after the command starts with `{`, decodes strictly via `blaze-api`
 /// (refusing unknown keys and illegal enum combos with a crisp `FixBox` hint) and converts into
 /// canonical internal argv over the exact same command core.
 fn expand_json_spec_args(
@@ -2241,6 +2288,9 @@ fn expand_json_spec_args(
     };
     let mut slices: Vec<&str, &Frame> = Vec::with_capacity_in(argv_owned.len(), cx.frame());
     for word in argv_owned.iter() {
+        if word.as_str().contains('\0') {
+            return Err(CliError::Usage("inline JSON arguments cannot contain NUL bytes"));
+        }
         slices.push(word.as_str());
     }
     let arg_list = bstd::args::ArgList::from_slices_in(slices.as_slice(), heap.shared());
@@ -3142,7 +3192,7 @@ fn explain(cx: &Cx, asked: Option<&str>, out: &Out) -> Result<Status, CliError> 
         Some(word) => Some(word.parse::<u8>().map_err(|_| CliError::Usage("`blaze explain` takes an exit status, a number"))?),
     };
     let mut said = false;
-    for (status, words) in STATUSES.iter().filter(|(status, _)| wanted.is_none_or(|w| w == *status)) {
+    for (status, words) in STATUSES.iter().filter(|(status, _)| wanted.map_or(true, |w| w == *status)) {
         out.line(cx, format_args!("exit status {status}: {words}"))?;
         said = true;
     }

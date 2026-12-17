@@ -261,6 +261,7 @@ pub(crate) enum OneError {
     Pipe(ProcError),
     MissingPipe { stream: &'static str },
     Capture(FsError),
+    CaptureBounds,
     ShortCapture { read: u64, written: u64 },
     Diagnostic(bstd::out::OutError),
     Loop(RunLoopError),
@@ -312,6 +313,7 @@ impl fmt::Display for OneError {
             OneError::Pipe(error) => write!(f, "a test's output: {error}"),
             OneError::MissingPipe { stream } => write!(f, "the test launcher was started with piped {stream} but supplied no read end"),
             OneError::Capture(error) => write!(f, "the test's stderr capture: {error}"),
+            OneError::CaptureBounds => f.write_str("a test capture length or offset exceeded its bounds"),
             OneError::ShortCapture { read, written } => write!(f, "the test's stderr capture ended after {read} of {written} recorded bytes"),
             OneError::Diagnostic(error) => write!(f, "writing the test's signal report: {error}"),
             OneError::Loop(error) => write!(f, "a test's run: {error}"),
@@ -2912,7 +2914,7 @@ impl<'q, 'h, 'p, 's, 'n> SuitePrefetch<'q, 'h, 'p, 's, 'n> {
                 };
                 let entry = made.entry.as_slice();
                 let mut sc = flight.cache.borrow_mut();
-                if producer.is_some_and(|suite| suite != flight.suite) {
+                if producer.map_or(false, |suite| suite != flight.suite) {
                     match sc.verify_cross_suite_in_flight(flight.row, flight.epoch, entry, run.ids, self.tables) {
                         Ok(CrossSuiteVerdict::AlreadyDone) => return true,
                         Ok(CrossSuiteVerdict::Retry) | Err(_) => return false,
@@ -3265,7 +3267,8 @@ struct StderrCapture<'d> {
 
 impl StderrCapture<'_> {
     fn push(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), OneError> {
-        if !self.spilled && self.prefix.len() + bytes.len() <= OUTPUT_CAP {
+        let end = self.bytes.checked_add(bytes.len() as u64).ok_or(OneError::CaptureBounds)?;
+        if !self.spilled && end <= OUTPUT_CAP as u64 {
             self.prefix.extend_from_slice(bytes);
         } else {
             let file = if self.spilled {
@@ -3279,7 +3282,7 @@ impl StderrCapture<'_> {
             file.close(cx, Durable::No).map_err(OneError::Capture)?;
             wrote.map_err(OneError::Capture)?;
         }
-        self.bytes += bytes.len() as u64;
+        self.bytes = end;
         Ok(())
     }
 
@@ -3297,8 +3300,9 @@ impl StderrCapture<'_> {
             if n == 0 {
                 return Err(OneError::ShortCapture { read: self.prefix.len() as u64 + at, written: self.bytes });
             }
-            err.write_all(cx, &chunk[..n]).map_err(OneError::Diagnostic)?;
-            at += n as u64;
+            let bytes = chunk.get(..n).ok_or(OneError::CaptureBounds)?;
+            at = at.checked_add(n as u64).filter(|&end| end <= spilled).ok_or(OneError::CaptureBounds)?;
+            err.write_all(cx, bytes).map_err(OneError::Diagnostic)?;
         }
         Ok(())
     }
@@ -3306,25 +3310,20 @@ impl StderrCapture<'_> {
     /// Reads the last `min(self.bytes, OUTPUT_CAP)` bytes of captured stderr for panic message
     /// extraction after the child has exited and pipes have been drained.
     fn tail_bytes<'a>(&self, cx: &Cx, frame: &'a Frame) -> Result<Vec<u8, &'a Frame>, OneError> {
-        let cap = u64::try_from(OUTPUT_CAP).unwrap_or(u64::MAX);
-        let want_u64 = self.bytes.min(cap);
-        let want = usize::try_from(want_u64).unwrap_or(OUTPUT_CAP);
+        let want_u64 = self.bytes.min(OUTPUT_CAP as u64);
+        let want = usize::try_from(want_u64).map_err(|_| OneError::CaptureBounds)?;
         let mut buf = Vec::with_capacity_in(want, frame);
         if !self.spilled {
-            let start = self.prefix.len().saturating_sub(want);
-            if let Some(slice) = self.prefix.get(start..) {
-                buf.extend_from_slice(slice);
-            }
+            let start = self.prefix.len().checked_sub(want).ok_or(OneError::CaptureBounds)?;
+            buf.extend_from_slice(self.prefix.get(start..).ok_or(OneError::CaptureBounds)?);
             return Ok(buf);
         }
-        let prefix_len_u64 = u64::try_from(self.prefix.len()).unwrap_or(u64::MAX);
+        let prefix_len_u64 = self.prefix.len() as u64;
         let start = self.bytes.saturating_sub(want_u64);
         let mut file_off = 0u64;
         if start < prefix_len_u64 {
-            let prefix_start = usize::try_from(start).unwrap_or(self.prefix.len());
-            if let Some(slice) = self.prefix.get(prefix_start..) {
-                buf.extend_from_slice(slice);
-            }
+            let prefix_start = usize::try_from(start).map_err(|_| OneError::CaptureBounds)?;
+            buf.extend_from_slice(self.prefix.get(prefix_start..).ok_or(OneError::CaptureBounds)?);
         } else {
             file_off = start - prefix_len_u64;
         }
@@ -3337,15 +3336,13 @@ impl StderrCapture<'_> {
         let mut read = 0usize;
         while read < remain {
             let take = (remain - read).min(chunk.len());
-            let Some(slice) = chunk.get_mut(..take) else { break };
-            let off = file_off.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            let slice = chunk.get_mut(..take).ok_or(OneError::CaptureBounds)?;
+            let off = file_off.checked_add(read as u64).ok_or(OneError::CaptureBounds)?;
             let n = file.read_into(slice, off).wait(cx).map_err(OneError::Capture)?;
             if n == 0 {
-                break;
+                return Err(OneError::ShortCapture { read: prefix_len_u64.checked_add(off).ok_or(OneError::CaptureBounds)?, written: self.bytes });
             }
-            if let Some(got) = chunk.get(..n) {
-                buf.extend_from_slice(got);
-            }
+            buf.extend_from_slice(slice.get(..n).ok_or(OneError::CaptureBounds)?);
             read += n;
         }
         Ok(buf)
@@ -3472,9 +3469,9 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         let mut codes_guard = FlushCodes {
             codes: Some(HomeCodeStore::new(self.lent)), suite_cache: self.suite_cache, cx, symbol: test_entry,
         };
-        let codes = codes_guard.codes.as_mut().expect("new test owns its code store");
+        let codes = codes_guard.codes.as_mut().ok_or(OneError::PrefetchState { suite: self.suite, missing: "active code store" })?;
         // Its place in the relay, opened for this run and told its end however the run ends (D194).
-        let child = Child(self.child_base + usize::try_from(row).unwrap_or(0));
+        let child = Child(self.child_base.checked_add(row as usize).ok_or(OneError::NoRow { row })?);
         let _asking = match self.codes {
             Some(code) => Some(code.asker(child).map_err(multi_suite_one_error)?),
             None => None,
@@ -3487,7 +3484,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         // Eager native library first, before any `Declare`, when the image carries C initializers,
         // shadows a pure libc symbol, or runs an unharnessed custom test. Otherwise arm lazy
         // delivery so pure tests never load the dylib and remain cacheable.
-        let eager_native = self.native.is_some_and(|send| {
+        let eager_native = self.native.map_or(false, |send| {
             send.load_mode == crate::engine_native::NativeLoadMode::Eager || !self.tests.harnessed()
         });
         let (mut keep, mut keep_detail): (Result<(), NotKept>, Option<Covariant<'static, cap::String>>) = if !self.tests.harnessed() {
@@ -3820,7 +3817,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                 } else {
                     let answering = run.now();
                     let came = match code.answer(child, |producer, reply| {
-                        let cross_suite = producer.is_some_and(|suite| suite != self.suite);
+                        let cross_suite = producer.map_or(false, |suite| suite != self.suite);
                         match reply {
                             Reply::Made(made) => {
                                 let entry = made.entry.as_slice();
@@ -4235,7 +4232,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             let marker: &[u8] = {
                 let _ = unwound_path;
                 // bstd currently exposes only the legacy sentinel on fd 4.
-                if unwound_channel.as_mut().is_some_and(|ch| ch.did_unwind(frame))
+                if unwound_channel.as_mut().map_or(false, |ch| ch.did_unwind(frame))
                 {
                     b"1"
                 } else {
@@ -4250,14 +4247,14 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                     // A full buffer is already oversized. Files omit the four-byte frame prefix.
                     let mut used = 0;
                     while used < buf.len() {
-                        let offset = u64::try_from(used).expect("bounded marker offset");
-                        let n = file.read_into(&mut buf[used..], offset).wait(cx).map_err(OneError::Capture)?;
+                        let rest = buf.get_mut(used..).ok_or(OneError::CaptureBounds)?;
+                        let n = file.read_into(rest, used as u64).wait(cx).map_err(OneError::Capture)?;
                         if n == 0 {
                             break;
                         }
-                        used += n;
+                        used = used.checked_add(n).ok_or(OneError::CaptureBounds)?;
                     }
-                    &buf[..used]
+                    buf.get(..used).ok_or(OneError::CaptureBounds)?
                 }
                 Err(error) if error.kind == FsKind::NotFound => b"",
                 Err(error) => return Err(OneError::Capture(error)),
@@ -4393,13 +4390,13 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             let file = stderr.dir.open_read(cx, &stderr.path).map_err(OneError::Capture)?;
             let mut read = held;
             while read < wanted {
-                let Some(slice) = first.get_mut(read..wanted) else { break };
-                let off = u64::try_from(read - held).unwrap_or(u64::MAX);
+                let slice = first.get_mut(read..wanted).ok_or(OneError::CaptureBounds)?;
+                let off = (read - held) as u64;
                 let n = file.read_into(slice, off).wait(cx).map_err(OneError::Capture)?;
                 if n == 0 {
-                    return Err(OneError::ShortCapture { read: u64::try_from(read).unwrap_or(u64::MAX), written: stderr.bytes });
+                    return Err(OneError::ShortCapture { read: read as u64, written: stderr.bytes });
                 }
-                read += n;
+                read = read.checked_add(n).filter(|&end| end <= wanted).ok_or(OneError::CaptureBounds)?;
             }
         }
         let mut line = [0u8; 101];
@@ -4614,7 +4611,7 @@ fn resolve_child_completion<'a>(
         Ok(done @ TestCompletion::NormalReturn) if code == 0 => ChildCompletion::Test(TestExecOutcome::from_completion(done, alloc)),
         Ok(done @ TestCompletion::Panicked(_)) if code == 101 => ChildCompletion::Test(TestExecOutcome::from_completion(done, alloc)),
         Ok(TestCompletion::NormalReturn | TestCompletion::Panicked(_)) | Err(_) => {
-            let torn = u64::try_from(marker.len()).expect("bounded test marker");
+            let torn = marker.len() as u64;
             ChildCompletion::Other(How::NoReport { code, torn })
         }
     }
@@ -5331,7 +5328,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
             }
             owners_bump.push(suite_id);
             prior_not_kept.push(heads.get(index).and_then(|head| head.row(row.test))
-                .is_some_and(|prior| matches!(prior.kept.last, blaze_run::plan::Last::NotKept(_))));
+                .map_or(false, |prior| matches!(prior.kept.last, blaze_run::plan::Last::NotKept(_))));
             locations_bump.push(Location { suite: suite_id, row: u32::try_from(at).map_err(|_| DriveError::TooManyRows { count: tests.len() })? });
         }
         suite_meta_bump.push(SuiteTuiMeta { package: unit.package, target: unit.target, total: suite_selected });
@@ -5916,7 +5913,7 @@ impl crate::jit_test_runner::RowSfiProbe for LiveRowSfiProbe<'_, '_, '_, '_> {
         if matches!(row.should_panic, blaze_scope::tests_record::ShouldPanic::WithMessage(_)) {
             return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
         }
-        let eager_native = suite.native.ok().flatten().is_some_and(|send| {
+        let eager_native = suite.native.ok().flatten().map_or(false, |send| {
             send.load_mode == crate::engine_native::NativeLoadMode::Eager || !suite.unit.tests.harnessed()
         });
         // A prior refusal of any kind requires the launcher to retrace or restore an image.

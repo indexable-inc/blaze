@@ -316,7 +316,7 @@ pub(crate) fn write_with_body_ir<A: Allocator>(
 /// `bytes` as a body's run facts, every length and order checked here, once (rule 74), the keys
 /// read in place.
 pub(crate) fn read(bytes: &[u8]) -> Result<BodyFacts<'_>, BodyFactsError> {
-    let Some((head, tail)) = bytes.split_at_checked(HEAD) else {
+    let Some((head, tail)) = bytes.get(..HEAD).zip(bytes.get(HEAD..)) else {
         return Err(BodyFactsError::Short { len: bytes.len() });
     };
     let magic = [head[0], head[1], head[2], head[3]];
@@ -348,15 +348,13 @@ pub(crate) fn read(bytes: &[u8]) -> Result<BodyFacts<'_>, BodyFactsError> {
         _ => return Err(BodyFactsError::Tag { tag }),
     };
     let size = BodyFactsError::Size { count, len: bytes.len() };
-    let Some((keys, after_keys)) =
-        (count as usize).checked_mul(KEY).and_then(|keys| tail.split_at_checked(keys))
-    else {
-        return Err(size);
-    };
+    let key_len = usize::try_from(count).map_err(|_| size)?.checked_mul(KEY).ok_or(size)?;
+    let keys = tail.get(..key_len).ok_or(size)?;
+    let after_keys = tail.get(key_len..).ok_or(size)?;
     let (typed, after_typed) = match after_keys.split_first() {
         Some((&NO_TYPED, rest)) => (None, rest),
         Some((&TYPED_AT, rest)) => {
-            let Some((key, tail)) = rest.split_at_checked(STORE_KEY) else { return Err(size) };
+            let Some((key, tail)) = rest.get(..STORE_KEY).zip(rest.get(STORE_KEY..)) else { return Err(size) };
             let mut id = [0u8; STORE_KEY];
             id.copy_from_slice(key);
             (Some(blaze_drive::Key(blaze_ids::ContentId(id))), tail)
@@ -367,7 +365,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<BodyFacts<'_>, BodyFactsError> {
     let (body_ir, after_body_ir) = match after_typed.split_first() {
         Some((&NO_BODY_IR, rest)) => (None, rest),
         Some((&BODY_IR_AT, rest)) => {
-            let Some((key, tail)) = rest.split_at_checked(STORE_KEY) else { return Err(size) };
+            let Some((key, tail)) = rest.get(..STORE_KEY).zip(rest.get(STORE_KEY..)) else { return Err(size) };
             let mut id = [0u8; STORE_KEY];
             id.copy_from_slice(key);
             (Some(blaze_cas::Key(blaze_ids::ContentId(id))), tail)

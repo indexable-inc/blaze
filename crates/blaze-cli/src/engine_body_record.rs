@@ -510,12 +510,13 @@ fn decode_body_source<'s>(
         // No crate row: the run gate refused it before any make (run_ids.rs `runnable`).
         None => return Err(TypedGap::NoRecord { key }),
     };
+    let run_kind = match grain {
+        Grain::Toolchain => RunChecked::Toolchain,
+        Grain::Dependency => RunChecked::Dependency,
+        Grain::Workspace => RunChecked::Local,
+    };
     if is_local(key) {
-        return Ok(BodySource::Run(match grain {
-            Grain::Toolchain => RunChecked::Toolchain,
-            Grain::Dependency => RunChecked::Dependency,
-            Grain::Workspace => RunChecked::Local,
-        }));
+        return Ok(BodySource::Run(run_kind));
     }
     let read = |why: TypedReadError| {
         let shown = blaze_own::format_in!(alloc, "{why}");
@@ -524,11 +525,6 @@ fn decode_body_source<'s>(
     };
     match grain {
         Grain::Toolchain | Grain::Dependency => {
-            let run_kind = match grain {
-                Grain::Toolchain => RunChecked::Toolchain,
-                Grain::Dependency => RunChecked::Dependency,
-                Grain::Workspace => unreachable!(),
-            };
             let Some((dep_key, class)) = ids.dep_typed_key(key) else {
                 return Ok(BodySource::Run(run_kind));
             };

@@ -205,7 +205,7 @@ impl<'a> FactFiles<'a> {
                         .map_err(|_| CliError::Text { what: "cannot compute active c-probe runtime closure identity" })?
                         .unwrap_or_else(blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id)
                 }
-                _ => blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id(),
+                (None, _) | (Some(_), None) => blaze_proc_macro::probe_clang::HermeticClangProbe::strategy_id(),
             };
             Ok(id)
         }
@@ -217,13 +217,14 @@ impl<'a> FactFiles<'a> {
     }
 
     fn read(&mut self, path: &str, alloc: blaze_own::Alloc<'_>) -> Result<ContentId, CliError> {
-        if let Some(subject) = path.strip_prefix(REPLY_FILES)
-            && let Some(parsed) = blaze_build_script::facts::parse_cc_probe_subject(subject)
-            && let Some(key_hex) = subject.rsplit('\n').next()
-        {
-            let active_sdk = self.active_sdk_digest()?;
-            let active_answerer = self.active_answerer_id(alloc)?;
-            return read_c_probe_reply(self.home, parsed, key_hex, &active_answerer, &active_sdk, alloc);
+        if let Some(subject) = path.strip_prefix(REPLY_FILES) {
+            if let Some(parsed) = blaze_build_script::facts::parse_cc_probe_subject(subject) {
+                if let Some(key_hex) = subject.rsplit('\n').next() {
+                    let active_sdk = self.active_sdk_digest()?;
+                    let active_answerer = self.active_answerer_id(alloc)?;
+                    return read_c_probe_reply(self.home, parsed, key_hex, &active_answerer, &active_sdk, alloc);
+                }
+            }
         }
         if path == SHIM_FILE {
             let installed = || {
@@ -245,7 +246,9 @@ impl<'a> FactFiles<'a> {
             };
         }
         use blaze_proc_macro::fact_pins::{FactNow, command_spawn_setting, fact_now};
-        if self.setting.is_none() {
+        let setting = if let Some(setting) = &mut self.setting {
+            setting
+        } else {
             let from_host = || command_spawn_setting(crate::graph::TRIPLE, alloc)
                 .map_err(|_| CliError::Text { what: "cannot obtain the command's pinned userland and clang setting to replay a build-script fact" });
             #[cfg(test)]
@@ -253,9 +256,8 @@ impl<'a> FactFiles<'a> {
                 .map_or_else(from_host, Ok)?;
             #[cfg(not(test))]
             let read = from_host()?;
-            self.setting = Some(read);
-        }
-        let setting = self.setting.as_ref().expect("opened the command's fact pins above");
+            self.setting.insert(read)
+        };
         if path == PINS_FILE {
             return Ok(blaze_proc_macro::native_facts::pins_digest(setting.pins.as_ref(), alloc));
         }
@@ -746,7 +748,10 @@ fn ancestor_err_to_fs(op: bstd::fs::FsOp, root: &Dir<ReadWrite>, err: bstd::fs::
         AncestorKind::NotADirectory => FsKind::NotADirectory,
         AncestorKind::Stopped(stopped) => FsKind::Stopped(stopped),
         AncestorKind::Driver(said) => FsKind::Driver(said),
-        other => FsKind::Driver(std::format!("{other:?}")),
+        other @ (AncestorKind::Refused(blaze_core::AboveRefused::Root | blaze_core::AboveRefused::IntoStart { .. })
+            | AncestorKind::Answered { .. } | AncestorKind::NotAPath { .. } | AncestorKind::OutOfMemory { .. }) => {
+            FsKind::Driver(std::format!("{other:?}"))
+        }
     };
     bstd::fs::FsError { op, path: root.name().clone(), kind }
 }
@@ -782,7 +787,7 @@ fn resolve_above(cx: &Cx, root: &Dir<ReadWrite>, op: bstd::fs::FsOp, up: u8, tai
         joined.push_str(tail);
         return Ok(AboveTarget::Dir { dir: fs.root(), path: Path::new(joined.as_str())? });
     }
-    let mut cur_up = up - u8::try_from(depth).expect("depth < up <= u8::MAX");
+    let mut cur_up = up - u8::try_from(depth).map_err(|_| Unread::Text("checkout depth exceeds ancestor range"))?;
     let mut cur_tail = tail;
     loop {
         if cur_up == 0 {
@@ -814,10 +819,10 @@ fn resolve_above(cx: &Cx, root: &Dir<ReadWrite>, op: bstd::fs::FsOp, up: u8, tai
 /// Stats a checkout-relative path or canonical above-checkout path (`"../../far/code.rs"`).
 /// Returns `Ok(None)` when absent or past the filesystem top.
 pub(crate) fn stat_checkout_entry(cx: &Cx, root: &Dir<ReadWrite>, path: &str) -> Result<Option<Meta>, Unread> {
-    if let Some(tree) = crate::source_tree::active_source_tree()
-        && let crate::source_tree::Lookup::Hit(meta) = tree.stat(path)
-    {
-        return Ok(meta);
+    if let Some(tree) = crate::source_tree::active_source_tree() {
+        if let crate::source_tree::Lookup::Hit(meta) = tree.stat(path) {
+            return Ok(meta);
+        }
     }
     let Some((up, tail)) = split_above(path) else {
         return Ok(root.stat(cx, &Path::new(path)?)?);
@@ -862,13 +867,12 @@ pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, int
     }
     let Some((up, tail)) = split_above(path) else {
         let file = Path::new(path)?;
-        return if edition::is_source_path(path)
-            && let Some(inputs) = crate::multi_target::active()
-        {
-            Ok(inputs.read_source(cx, root, &file, into)?)
-        } else {
-            Ok(root.read_all(cx, &file, into)?)
-        };
+        if edition::is_source_path(path) {
+            if let Some(inputs) = crate::multi_target::active() {
+                return Ok(inputs.read_source(cx, root, &file, into)?);
+            }
+        }
+        return Ok(root.read_all(cx, &file, into)?);
     };
     match resolve_above(cx, root, bstd::fs::FsOp::Read, up, tail)? {
         AboveTarget::Dir { dir, path } => Ok(dir.read_all(cx, &path, into)?),
@@ -907,10 +911,10 @@ fn look_at(
         Plant::RacyTrusted => seen,
         Plant::None | Plant::AbsentForgotten => seen.filter(|it| it.settled(stamps.swept_at_ns(), stamps.granularity_ns())),
     };
-    if let (Some(now), Some((was, id))) = (stamp, old)
-        && now == was
-    {
-        return Ok(Some((stamp, id)));
+    if let (Some(now), Some((was, id))) = (stamp, old) {
+        if now == was {
+            return Ok(Some((stamp, id)));
+        }
     }
     bytes.truncate(0);
     match read_checkout_file(cx, root, path, bytes) {
@@ -1075,7 +1079,7 @@ fn slot_now(
         });
     }
     // The planted bug: a probe absent last time is not looked at again.
-    let forgotten = plant == Plant::AbsentForgotten && old.is_some_and(|leaf| leaf.flags & (AT_MOD_RS | AT_BL | BOTH) == 0);
+    let forgotten = plant == Plant::AbsentForgotten && old.map_or(false, |leaf| leaf.flags & (AT_MOD_RS | AT_BL | BOTH) == 0);
     let mod_rs = mod_rs_of(slot, frame);
     let mod_rs = core::str::from_utf8(&mod_rs).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
     let bl = bl_of(slot, frame);
@@ -1234,20 +1238,20 @@ pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame)
     let arena = frame.arena();
     let mut names: FrameTexts<'f> = FrameTexts::new();
     let mut kinds: Vec<bool, &Frame> = Vec::new_in(frame);
-    if let Some(tree) = crate::source_tree::active_source_tree()
-        && let crate::source_tree::Lookup::Hit(entries_opt) = tree.list_dir(dir)
-    {
-        let Some(entries) = entries_opt else {
-            return Ok(None);
-        };
-        let last = dir.rsplit('/').next().unwrap_or(dir);
-        for (name, is_dir) in entries {
-            if wanted(last, &name, is_dir, false) {
-                names.push(&arena, &name);
-                kinds.push(is_dir);
+    if let Some(tree) = crate::source_tree::active_source_tree() {
+        if let crate::source_tree::Lookup::Hit(entries_opt) = tree.list_dir(dir) {
+            let Some(entries) = entries_opt else {
+                return Ok(None);
+            };
+            let last = dir.rsplit('/').next().unwrap_or(dir);
+            for (name, is_dir) in entries {
+                if wanted(last, &name, is_dir, false) {
+                    names.push(&arena, &name);
+                    kinds.push(is_dir);
+                }
             }
+            return Ok(Some(Listing { names, dirs: kinds }));
         }
-        return Ok(Some(Listing { names, dirs: kinds }));
     }
     // The checkout's root is the `Dir` itself: always there (the command opened it).
     let listed = match dir.is_empty() {
@@ -1341,12 +1345,9 @@ pub(crate) fn dir_stamp(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, pl
         // The checkout's root: its stamp is not asked (a listing of it is listed again).
         return Ok(Some(None));
     }
-    let meta = if let Some(tree) = crate::source_tree::active_source_tree()
-        && let crate::source_tree::Lookup::Hit(hit) = tree.stat(dir)
-    {
-        hit
-    } else {
-        root.stat(cx, &Path::new(dir)?)?
+    let meta = match crate::source_tree::active_source_tree().map(|tree| tree.stat(dir)) {
+        Some(crate::source_tree::Lookup::Hit(hit)) => hit,
+        Some(crate::source_tree::Lookup::Miss) | None => root.stat(cx, &Path::new(dir)?)?,
     };
     Ok(match meta {
         Some(meta) if meta.dir => Some(match plant {
@@ -1355,7 +1356,7 @@ pub(crate) fn dir_stamp(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, pl
                 stamps.stamp(dir, &meta).filter(|it| it.settled(stamps.swept_at_ns(), stamps.granularity_ns()))
             }
         }),
-        _ => None,
+        None | Some(_) => None,
     })
 }
 
@@ -1397,10 +1398,10 @@ fn home_listing_now(
     let Some(home) = home else { return Ok((ABSENT, None, ContentId([0; 32]))) };
     // The virtual checkout cannot answer questions about the user's module store.
     let _checkout = crate::source_tree::ActiveSourceTreeGuard::enter(None);
-    Ok(match dir_stamp(cx, home, stamps, plant, dir)? {
-        None => (ABSENT, None, ContentId([0; 32])),
-        Some(Some(stamp)) if old.is_some_and(|old| old.stamp == Some(stamp) && !old.absent()) => (0, Some(stamp), old.expect("matched above").id),
-        Some(stamp) => {
+    Ok(match (dir_stamp(cx, home, stamps, plant, dir)?, old) {
+        (None, _) => (ABSENT, None, ContentId([0; 32])),
+        (Some(Some(stamp)), Some(old)) if old.stamp == Some(stamp) && !old.absent() => (0, Some(stamp), old.id),
+        (Some(stamp), _) => {
             let entries = list_dir(cx, home, dir, frame)?;
             let (flags, id) = listing_id(entries.as_ref().map(Listing::entries));
             (flags, stamp.filter(|_| flags & ABSENT == 0), id)
@@ -1606,7 +1607,10 @@ impl<'f> Looked<'f> {
                 {
                     wanted.push((path, row, 0));
                 }
-                _ => {}
+                LeafKind::Slot | LeafKind::Manifest | LeafKind::Listing | LeafKind::HomeListing
+                | LeafKind::MacroFiles | LeafKind::MacroFile | LeafKind::MacroFolder
+                | LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat
+                | LeafKind::ScriptGit | LeafKind::DepProbes => {}
             }
         }
         wanted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -1619,11 +1623,9 @@ impl<'f> Looked<'f> {
             at[*row as usize][usize::from(*which)] = index;
         }
         let mut counts = LookCounts { asked: u32::try_from(paths.len()).unwrap_or(u32::MAX), ..LookCounts::default() };
-        if let Some(workers) = workers
-            && workers.get() > 1
-            && paths.len() >= PAR_SWEEP_MIN_PATHS
-            && !cx.is_simulated()
-        {
+        if let Some(workers) = workers.filter(|workers| {
+            workers.get() > 1 && paths.len() >= PAR_SWEEP_MIN_PATHS && !cx.is_simulated()
+        }) {
             // Shard by parent directory so every directory's entries stay together for dcache
             // locality and bulk stat batching while independent directories stat concurrently.
             let mut dir_order: Vec<u32, &Frame> = Vec::with_capacity_in(paths.len(), frame);
@@ -1634,7 +1636,7 @@ impl<'f> Looked<'f> {
                 let (pa, pb) = (paths[a as usize].as_str(), paths[b as usize].as_str());
                 parent_dir(pa).as_bytes().cmp(parent_dir(pb).as_bytes()).then_with(|| a.cmp(&b))
             });
-            let worker_count = usize::try_from(workers.get()).unwrap_or(1).max(1);
+            let worker_count = usize::try_from(workers.get()).map_err(|_| CliError::Text { what: "sweep worker count exceeds address space" })?;
             let target_shard = paths.len().div_ceil(worker_count.saturating_mul(2)).clamp(32, blaze_core::STAMP_MOST);
             let mut bounds: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
             let mut shard_start = 0usize;
@@ -1765,7 +1767,8 @@ impl<'f> Looked<'f> {
         let dir = match look.kind {
             bstd::fs::EntryKind::File => false,
             bstd::fs::EntryKind::Dir => true,
-            _ => return None,
+            bstd::fs::EntryKind::Link | bstd::fs::EntryKind::Other
+            | bstd::fs::EntryKind::Gone | bstd::fs::EntryKind::Unknown => return None,
         };
         if look.ino == 0 {
             return None;
@@ -1783,7 +1786,7 @@ impl<'f> Looked<'f> {
     /// Row `old`'s (at `i`) state as the table has it, when its looks prove it stands; `None`:
     /// the loop's own path decides it.
     fn proves<W: Walk>(&self, stamps: &impl Stamps, i: usize, old: &Leaf) -> Option<(u8, Option<Stamp>, ContentId)> {
-        let gone = |which: usize| self.look(i, which).is_some_and(|look| look.kind == bstd::fs::EntryKind::Gone);
+        let gone = |which: usize| self.look(i, which).map_or(false, |look| look.kind == bstd::fs::EntryKind::Gone);
         let proved = |which: usize, dir: bool| match (old.stamp, self.look(i, which)) {
             (Some(stamp), Some(look)) => match W::PLANT {
                 LookPlant::None => stamps.look_proves(stamp, look, dir),
@@ -1796,7 +1799,7 @@ impl<'f> Looked<'f> {
                 #[cfg(test)]
                 LookPlant::DevIgnored => stamps.look_proves(stamp, &bstd::fs::Look { dev: stamp.dev, ..*look }, dir),
             },
-            _ => false,
+            (None, _) | (Some(_), None) => false,
         };
         let module = old.flags & MODULE != 0;
         let stands = match old.kind {
@@ -1839,7 +1842,8 @@ impl<'f> Looked<'f> {
             {
                 proved(0, false) || proved(0, true)
             }
-            _ => false,
+            LeafKind::HomeListing | LeafKind::MacroFiles | LeafKind::ScriptFile | LeafKind::ScriptListing
+            | LeafKind::ScriptStat | LeafKind::ScriptGit | LeafKind::DepProbes => false,
         };
         stands.then_some((old.flags, old.stamp, old.id))
     }
@@ -2000,14 +2004,14 @@ impl<S: Stamps> Follow<S> {
         // The `MacroFiles` rows, decided after the loop: their files' and folders' rows come
         // after them in the table's (kind, path) order.
         let mut crates: Vec<usize, &Frame> = Vec::new_in(frame);
-        if marked.is_some_and(|marks| marks.len() != last.len()) {
+        if marked.map_or(false, |marks| marks.len() != last.len()) {
             return Err(CliError::Text { what: "sweep journal marks do not match the leaf table length" });
         }
-        let unmarked = |i: usize| marked.is_some_and(|marks| !marks[i]);
+        let unmarked = |i: usize| marked.map_or(false, |marks| !marks[i]);
         let active_source_tree = crate::source_tree::active_source_tree();
         let snapshot = active_source_tree.as_deref().filter(|tree| !tree.has_disk_backing());
         let initial_root = snapshot.map(crate::source_tree::SourceTree::workspace_lthash);
-        let same_tree = self.plant == Plant::None && initial_root.as_ref().is_some_and(|root| last.matches_root(root));
+        let same_tree = self.plant == Plant::None && initial_root.as_ref().map_or(false, |root| last.matches_root(root));
         let from_virtual = last.has_snapshot();
         // A clean journal needs no per-row look index. On a virtual checkout
         // batch only native script paths, never the PACK-backed sources.
@@ -2052,21 +2056,19 @@ impl<S: Stamps> Follow<S> {
             if old.kind != LeafKind::MacroFiles {
                 statted = statted.saturating_add(1);
             }
-            if let Some(tree) = snapshot
-                && self.plant == Plant::None
-                && let crate::source_tree::Lookup::Hit((flags, stamp, id)) =
-                    tree.follow_leaf(old.kind, old.flags, path, frame)
-            {
-                now.push(old.kind, flags, path, stamp, id);
-                was.push(old_state);
-                if old.kind != LeafKind::Slot
-                    && !old.kind.by_script()
-                    && !old.post_graph_macro()
-                    && now.rows.get(i).is_some_and(|r| r.state() != old_state)
-                {
-                    layout_moved = true;
+            if let Some(tree) = snapshot.filter(|_| self.plant == Plant::None) {
+                if let crate::source_tree::Lookup::Hit((flags, stamp, id)) = tree.follow_leaf(old.kind, old.flags, path, frame) {
+                    now.push(old.kind, flags, path, stamp, id);
+                    was.push(old_state);
+                    if old.kind != LeafKind::Slot
+                        && !old.kind.by_script()
+                        && !old.post_graph_macro()
+                        && now.rows.get(i).map_or(false, |r| r.state() != old_state)
+                    {
+                        layout_moved = true;
+                    }
+                    continue;
                 }
-                continue;
             }
             if let Some((flags, stamp, id)) = looked.proves::<W>(&self.stamps, i, &old) {
                 looked.counts.proved = looked.counts.proved.saturating_add(1);
@@ -2143,11 +2145,11 @@ impl<S: Stamps> Follow<S> {
                         (Some(checkout), _, _) => {
                             // The served tree's reads go around the effect layer (std paths,
                             // a git status's walk): timed by the two events, not by a wait.
-                            let asked = cx.span(match old.kind {
-                                LeafKind::ScriptGit => "sweep: a build script's git fact asked again of its served tree",
-                                LeafKind::ScriptListing => "sweep: a build script's listing asked again of its served tree",
-                                LeafKind::ScriptStat => "sweep: a build script's stat asked again of its served tree",
-                                _ => "sweep: a build script's file asked again of its served tree",
+                            let asked = cx.span(match kind {
+                                crate::engine_script_reads::ReadKind::Git => "sweep: a build script's git fact asked again of its served tree",
+                                crate::engine_script_reads::ReadKind::Listing => "sweep: a build script's listing asked again of its served tree",
+                                crate::engine_script_reads::ReadKind::Stat => "sweep: a build script's stat asked again of its served tree",
+                                crate::engine_script_reads::ReadKind::File => "sweep: a build script's file asked again of its served tree",
                             });
                             let before_stamp = match kind {
                                 crate::engine_script_reads::ReadKind::File | crate::engine_script_reads::ReadKind::Listing => {
@@ -2227,7 +2229,7 @@ impl<S: Stamps> Follow<S> {
             };
             now.push(old.kind, flags, path, stamp, id);
             was.push(old_state);
-            if old.kind != LeafKind::Slot && !old.kind.by_script() && !old.post_graph_macro() && now.rows.get(i).is_some_and(|r| r.state() != old_state) {
+            if old.kind != LeafKind::Slot && !old.kind.by_script() && !old.post_graph_macro() && now.rows.get(i).map_or(false, |r| r.state() != old_state) {
                 layout_moved = true;
             }
         }
@@ -2267,23 +2269,25 @@ impl<S: Stamps> Follow<S> {
                 // the directory itself and its first descendant.
                 let prefix = dir.bytes().chain(core::iter::once(b'/'));
                 let at = changed.partition_point(|path| path.bytes().lt(prefix.clone()));
-                let beneath = changed.get(at).is_some_and(|path| path.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/')));
+                let beneath = changed.get(at).map_or(false, |path| path.strip_prefix(dir).map_or(false, |tail| tail.starts_with('/')));
                 let moved = if dir.is_empty() { !changed.is_empty() } else { changed.binary_search(&dir).is_ok() || beneath };
                 folders.binary_search(&dir).is_ok() && !moved
             };
-            if !stands && let Some(row) = now.rows.get_mut(i) {
-                let post_graph = row.flags & POST_GRAPH_MACRO;
-                row.flags = post_graph;
-                row.id = ContentId([0; 32]);
-                if post_graph == 0 {
-                    layout_moved = true;
+            if !stands {
+                if let Some(row) = now.rows.get_mut(i) {
+                    let post_graph = row.flags & POST_GRAPH_MACRO;
+                    row.flags = post_graph;
+                    row.id = ContentId([0; 32]);
+                    if post_graph == 0 {
+                        layout_moved = true;
+                    }
                 }
             }
         }
-        if let (Some(tree), Some(root)) = (snapshot, initial_root)
-            && tree.workspace_lthash() != root
-        {
-            return Err(CliError::Text { what: "source tree changed during the sweep, retry the sweep" });
+        if let (Some(tree), Some(root)) = (snapshot, initial_root) {
+            if tree.workspace_lthash() != root {
+                return Err(CliError::Text { what: "source tree changed during the sweep, retry the sweep" });
+            }
         }
         Ok((Followed { now, was, layout_moved, looks: looked.counts }, statted))
     }
@@ -2406,9 +2410,10 @@ impl<'f> Leaves<'f> {
         let leaves = Leaves { bytes, rows, names, ends, row_at };
         let mut start = 0;
         for k in 0..rows as usize {
-            let end = word(bytes, ends + 4 * k) as usize;
+            let raw_end = word(bytes, ends + 4 * k);
+            let end = raw_end as usize;
             if end < start || end > name_bytes {
-                return Err(refuse(ends + 4 * k, WireWhy::Count(end as u32)));
+                return Err(refuse(ends + 4 * k, WireWhy::Count(raw_end)));
             }
             if core::str::from_utf8(&bytes[names + start..names + end]).is_err() {
                 return Err(refuse(names + start, WireWhy::Utf8));
@@ -2553,7 +2558,8 @@ impl<'f> Leaves<'f> {
         }
         let mut end = 0u32;
         for r in order.iter() {
-            end += rows.path(&rows.rows[*r as usize]).len() as u32;
+            end = end.checked_add(u32::try_from(rows.path(&rows.rows[*r as usize]).len()).map_err(too_big)?)
+                .ok_or(CliError::Text { what: "leaf name offset overflow" })?;
             bytes.extend_from_slice(&end.to_le_bytes());
         }
         for r in order.iter() {
@@ -2646,7 +2652,7 @@ mod tests {
         let mut pack = blaze_own::Vec::new_in(alloc);
         write_pack_from_store(&store, &[sha, oid, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
         let imported = SourceTree::open_or_import_remote_pack(sha, pack.as_slice(), heap).expect("import");
-        let record = imported.encode_verified();
+        let record = imported.encode_verified().expect("encode verified tree");
         let tree = std::sync::Arc::new(SourceTree::open_verified(sha, &record, heap).expect("verify"));
         let guard = ActiveSourceTreeGuard::enter(Some(tree.clone()));
         let mut rows = Rows::new_in(frame);

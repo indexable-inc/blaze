@@ -108,7 +108,7 @@ impl core::error::Error for FlightError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            _ => None,
+            Self::Cancelled | Self::WaitLimit { .. } => None,
         }
     }
 }
@@ -384,7 +384,10 @@ impl OsSingleFlight {
                     .probe
                     .into_inner()
                     .1
-                    .expect("a hit retains the successful CAS probe")?;
+                    .ok_or_else(|| FlightRunError::Flight(FlightError::Io {
+                        path: backend.path,
+                        source: io::Error::new(io::ErrorKind::InvalidData, "single-flight hit without a cached result"),
+                    }))??;
                 if decision == FlightDecision::SavedAfterWait {
                     record_saved_compile();
                 }

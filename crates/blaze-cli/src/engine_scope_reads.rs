@@ -354,18 +354,18 @@ fn stored_facts<'g>(from: &GrainsIn<'g>, crates: usize) -> Result<(bool, &'g [u8
     if bytes[4..36] != from.graph_out.0 {
         return Err(WholeWhy::Graph);
     }
-    let made = u64::from_le_bytes(bytes[36..44].try_into().expect("eight bytes"));
+    let made = u64::from_le_bytes(bytes[36..44].try_into().map_err(|_| WholeWhy::Form)?);
     if made != from.last_serial {
         return Err(WholeWhy::Serial { made, last: from.last_serial });
     }
-    let held = u32::from_le_bytes(bytes[44..48].try_into().expect("four bytes"));
+    let held = u32::from_le_bytes(bytes[44..48].try_into().map_err(|_| WholeWhy::Form)?);
     let crate_cells = match bytes[48] {
         0 => false,
         1 => true,
         _ => return Err(WholeWhy::Form),
     };
     let facts = &bytes[GRAINS_HEAD..];
-    if held as usize != crates || facts.len() != crates {
+    if usize::try_from(held) != Ok(crates) || facts.len() != crates {
         return Err(WholeWhy::Crates { held, now: u32::try_from(crates).unwrap_or(u32::MAX) });
     }
     Ok((crate_cells, facts))
@@ -402,9 +402,7 @@ impl<'a> ReadGrains<'a> {
         let mut prefixes = blaze_own::Vec::with_capacity_in(n, alloc.local());
         let no_entered = from.entered.is_empty();
         let copy_held = no_entered && stored.is_ok();
-        if let Ok((_, held)) = stored
-            && copy_held
-        {
+        if let (true, Ok((_, held))) = (copy_held, stored) {
             with alloc = alloc.local() { record.extend_from_slice(held); }
         }
         // Of the graph's record alone: whether the graph could settle crate `at`. Short-circuits
@@ -430,14 +428,14 @@ impl<'a> ReadGrains<'a> {
             let mut cached_names: Option<(Name, Name)> = None;
             let (facts, candidate_opt) = match stored {
                 Ok((_, held)) if no_entered => (held.get(at).copied().unwrap_or(0), None),
-                _ => {
+                Ok(_) | Err(_) => {
                     let scope = crate_scope_name(&key);
                     let tables = blaze_ladder::front2::buckets::impl_tables_name(key);
                     cached_names = Some((scope, tables));
                     let moved = |name: &Name| from.entered.binary_search(name).is_ok();
                     match stored {
                         Ok((_, held)) if !moved(&scope) && !moved(&tables) => (held.get(at).copied().unwrap_or(0), None),
-                        _ => {
+                        Ok(_) | Err(_) => {
                             line.refreshed += 1;
                             let mut facts = 0u8;
                             line.answer_reads += 1;
@@ -589,17 +587,15 @@ impl<'a> ReadGrains<'a> {
         let mut frozen_count = 0u32;
         for i in 0..prefixes.len() {
             let Some(&(prefix, at)) = prefixes.get(i) else { continue };
-            let dup_prev = i > 0 && prefixes.get(i - 1).is_some_and(|&(p, _)| p == prefix);
-            let dup_next = prefixes.get(i + 1).is_some_and(|&(p, _)| p == prefix);
+            let dup_prev = i > 0 && prefixes.get(i - 1).map_or(false, |&(p, _)| p == prefix);
+            let dup_next = prefixes.get(i + 1).map_or(false, |&(p, _)| p == prefix);
             if dup_prev || dup_next {
                 continue;
             }
             if let Some(Some(target)) = sig_targets.get(at) {
                 by_prefix.insert(prefix, *target);
             }
-            if prefix != builtin_prefix
-                && let Some(Some((key16, graph_cell, tables_frozen))) = frozen_targets.get(at)
-            {
+            if let Some(Some((key16, graph_cell, tables_frozen))) = frozen_targets.get(at).filter(|_| prefix != builtin_prefix) {
                 let index = frozen_count;
                 frozen_count = frozen_count.saturating_add(1);
                 frozen_by_prefix.insert(
@@ -691,13 +687,13 @@ impl<'a> ReadGrains<'a> {
     }
 
     pub(crate) fn place(&self, id: CellId, fine_buckets: bool) -> CellId {
-        match id.of.kind {
-            blaze_drive::Kind::CrateScope => {}
-            blaze_drive::Kind::ImplBucket if !fine_buckets && id.of.subject != blaze_drive::key::ABSENT => {}
-            blaze_drive::Kind::Signature => {
-                return self.place_signature(&id).unwrap_or(id);
-            }
-            _ => return id,
+        use blaze_drive::Kind;
+        if id.of.kind == Kind::Signature {
+            return self.place_signature(&id).unwrap_or(id);
+        }
+        let bucket = id.of.kind == Kind::ImplBucket && !fine_buckets && id.of.subject != blaze_drive::key::ABSENT;
+        if id.of.kind != Kind::CrateScope && !bucket {
+            return id;
         }
         if self.by_name.is_empty() {
             return id;
@@ -749,7 +745,9 @@ impl CellKind {
             (_, Kind::Signature) => CellKind::HeadCell,
             (_, Kind::ImplBucket) => CellKind::BucketCell,
             (cell, Kind::UnitGraph) if cell != crate::engine_units::CRATE_CELLS => CellKind::GraphCrate,
-            _ => CellKind::Other,
+            (_, Kind::FileItems | Kind::UnitGraph | Kind::Units | Kind::Fetch | Kind::ModuleScope | Kind::Group
+                | Kind::Expansion | Kind::BodyCheck | Kind::Code | Kind::Test | Kind::MacroModule | Kind::Surface
+                | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint) => CellKind::Other,
         }
     }
 

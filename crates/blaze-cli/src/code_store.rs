@@ -64,7 +64,7 @@ impl CodeHandoff {
             return Some(Self { entry: bytes, lir: None });
         }
         let len_at = bytes.len().checked_sub(4)?;
-        let lir_len = u32::from_le_bytes(bytes[len_at..].try_into().ok()?) as usize;
+        let lir_len = usize::try_from(u32::from_le_bytes(bytes.get(len_at..)?.try_into().ok()?)).ok()?;
         let lir_at = len_at.checked_sub(lir_len)?;
         bytes.truncate(len_at);
         let lir = bytes.split_off(lir_at);

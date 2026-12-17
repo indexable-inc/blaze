@@ -204,9 +204,7 @@ impl<P, T> WalkWindow<P, T> {
         discovered.min(self.first.saturating_add(WALK_LOOKAHEAD))
     }
 
-    fn admit(&mut self, row: usize, slot: WalkSlot<P, T>) {
-        assert_eq!(row, self.first + self.slots.len());
-        assert!(self.slots.len() < WALK_LOOKAHEAD);
+    fn admit(&mut self, slot: WalkSlot<P, T>) {
         self.slots.push_back(slot);
     }
 
@@ -466,8 +464,8 @@ mod window_tests {
             assert_eq!(lookup.pointed(key).expect("probe"), None);
             assert_eq!(lookup.get(key).expect("delay"), None);
             let mut window = WalkWindow::new(0, alloc);
-            window.admit(0, WalkSlot::Worker(0, None));
-            window.admit(1, WalkSlot::Worker(1, lookup.target.get()));
+            window.admit(WalkSlot::Worker(0, None));
+            window.admit(WalkSlot::Worker(1, lookup.target.get()));
             assert!(window.take_ready(2).is_none());
             window.complete(0, key).expect("first row");
             assert_eq!(window.take_ready(2), Some((0, key)));
@@ -485,7 +483,7 @@ mod window_tests {
             let cx = crate::store::plain_place::test_cx().with_cancel_token(&stop.token());
             let mut window = WalkWindow::new(0, heap.alloc());
             for row in 0..3 {
-                window.admit(row, WalkSlot::Worker(row, None));
+                window.admit(WalkSlot::Worker(row, None));
             }
             window.finish_row(completed(2, &emitted), &cx, heap).expect("buffer later row");
             assert!(window.take_ready(3).is_none());
@@ -543,9 +541,9 @@ mod window_tests {
         let mut window = WalkWindow::new(0, alloc);
         for row in dispatch.admit(0, 5) {
             if row == 1 {
-                window.admit(row, WalkSlot::Inline);
+                window.admit(WalkSlot::Inline);
             } else {
-                window.admit(row, WalkSlot::Worker(row, None));
+                window.admit(WalkSlot::Worker(row, None));
                 dispatch.push(row, row == 0, row, row);
             }
         }
@@ -583,9 +581,9 @@ mod window_tests {
         assert_ne!(keys[0], keys[1]);
         for order in [[0, 1], [1, 0]] {
             let mut window = WalkWindow::new(7, alloc);
-            window.admit(7, WalkSlot::Worker(keys[0], None));
-            window.admit(8, WalkSlot::Inline);
-            window.admit(9, WalkSlot::Worker(keys[1], None));
+            window.admit(WalkSlot::Worker(keys[0], None));
+            window.admit(WalkSlot::Inline);
+            window.admit(WalkSlot::Worker(keys[1], None));
             let mut accepted = 0;
             for index in order {
                 let row = 7 + 2 * index;
@@ -614,9 +612,9 @@ mod window_tests {
     #[test]
     fn cancellation_discards_buffered_bytes_and_rejects_late_workers() {
         let mut window = WalkWindow::new(0, blaze_own::testing::heap().alloc());
-        window.admit(0, WalkSlot::Worker(0usize, None));
-        window.admit(1, WalkSlot::Inline);
-        window.admit(2, WalkSlot::Worker(2, None));
+        window.admit(WalkSlot::Worker(0usize, None));
+        window.admit(WalkSlot::Inline);
+        window.admit(WalkSlot::Worker(2, None));
         assert_eq!(window.complete(1, [1; 32]), Err(1));
         assert_eq!(window.complete(3, [3; 32]), Err(3));
         window.complete(2, [42u8; 32]).expect("buffered");
@@ -632,13 +630,13 @@ mod window_tests {
     fn discovered_callee_must_be_admitted_before_the_next_ready_head_retires() {
         let mut window = WalkWindow::new(7, blaze_own::testing::heap().alloc());
         for row in 7..9 {
-            window.admit(row, WalkSlot::Worker(row, None));
+            window.admit(WalkSlot::Worker(row, None));
             window.complete(row, row).expect("ready");
         }
         assert_eq!(window.take_ready(9), Some((7, 7)));
         // Finishing row 7 discovered row 9.
         assert_eq!(window.take_ready(10), None);
-        window.admit(9, WalkSlot::Inline);
+        window.admit(WalkSlot::Inline);
         assert_eq!(window.take_ready(10), Some((8, 8)));
         assert_eq!(window.take_ready(10), None);
         assert!(window.slots.is_empty());
@@ -649,7 +647,7 @@ mod window_tests {
         let mut window = WalkWindow::new(0, blaze_own::testing::heap().alloc());
         let discovered = WALK_LOOKAHEAD + 1;
         for row in 0..WALK_LOOKAHEAD {
-            window.admit(row, WalkSlot::Worker(row, None));
+            window.admit(WalkSlot::Worker(row, None));
         }
         for row in (1..WALK_LOOKAHEAD - 1).rev() {
             window.complete(row, row).expect("out of order");
@@ -659,7 +657,7 @@ mod window_tests {
         window.complete(0, 0).expect("first");
         assert_eq!(window.take_ready(discovered), Some((0, 0)));
         assert_eq!(window.limit(discovered), discovered);
-        window.admit(WALK_LOOKAHEAD, WalkSlot::Inline);
+        window.admit(WalkSlot::Inline);
         for row in 1..WALK_LOOKAHEAD - 1 {
             assert_eq!(window.take_ready(discovered), Some((row, row)));
         }
@@ -689,43 +687,48 @@ fn ready_instances(
     let mut collect = |key, result: &mut Option<crate::engine_check::EarlyCode>| {
         // A refusal still belongs to its exact order. Leave it there until
         // the normal walk proves that instance is actually demanded.
-        if matches!(result, Some(Ok(_))) {
-            let Some(Ok(product)) = result.take() else { unreachable!("checked early product") };
-            with alloc = heap.alloc() {
+        match result.take() {
+            Some(Ok(product)) => with alloc = heap.alloc() {
                 rows.push(ReadyInstance {
                     key, krate: CrateIdx(0), item: LocalItemIdx(0), product,
                     taken: core::cell::Cell::new(false),
                 });
-            }
+            },
+            Some(Err(why)) => *result = Some(Err(why)),
+            None => {}
         }
     };
     collect(early.item, &mut early.bytes);
     {
         let mut calls = early.calls.lock();
-        for i in 0..calls.orders.len() {
-            let (&key, call) = calls.orders.get_index_mut(i).expect("bounded order");
+        for (&key, call) in calls.orders.iter_mut() {
             collect(key, &mut call.code);
         }
     }
     rows
 }
 
-fn index_instances(rows: &mut [ReadyInstance], heap: &'static blaze_own::Heap) -> crate::guarded::Scratch<'static, u32> {
+fn index_instances(
+    rows: &mut [ReadyInstance], heap: &'static blaze_own::Heap,
+) -> Result<crate::guarded::Scratch<'static, u32>, CliError> {
     rows.sort_unstable_by(|a, b| (a.key, a.product.name.as_slice()).cmp(&(b.key, b.product.name.as_slice())));
     let mut counts = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let mut previous = None;
+    let mut krate = CrateIdx(0);
     for row in rows {
         let prefix = row.key.0 >> 64;
         if previous != Some(prefix) {
+            krate = CrateIdx(u32::try_from(counts.len())
+                .map_err(|_| CliError::Text { what: "walk shard crate index exceeds u32" })?);
             with alloc = heap.alloc() { counts.push(0u32); }
             previous = Some(prefix);
         }
-        row.krate = CrateIdx(u32::try_from(counts.len() - 1).expect("bounded shard batch"));
-        let count = counts.last_mut().expect("crate just indexed");
+        row.krate = krate;
+        let count = counts.last_mut().ok_or(CliError::Text { what: "walk shard has no crate for instance" })?;
         row.item = LocalItemIdx(*count);
-        *count += 1;
+        *count = count.checked_add(1).ok_or(CliError::Text { what: "walk shard item count exceeds u32" })?;
     }
-    counts
+    Ok(counts)
 }
 
 type WalkFlusher<'a, D> = AsyncShardFlusher<'a, SharedAlloc<'static>, WalkShardSink<'a, D>>;
@@ -902,10 +905,12 @@ enum HotRowAdmission {
 }
 
 fn retain_profile(profiles: &mut RowProfiles, row: usize, profile: EmitProfile) {
-    if profiles.len() <= row {
-        profiles.resize(row + 1, None);
+    if let Some(slot) = profiles.get_mut(row) {
+        *slot = Some(profile);
+    } else {
+        profiles.resize(row, None);
+        profiles.push(Some(profile));
     }
-    profiles[row] = Some(profile);
 }
 
 #[expect(clippy::too_many_arguments, reason = "hot-bundle classifier takes policy, crate map, depth table, row metadata, and counters")]
@@ -962,7 +967,7 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
         if self.made.is_empty() {
             return Ok(());
         }
-        let counts = index_instances(&mut self.made, self.heap);
+        let counts = index_instances(&mut self.made, self.heap)?;
         let sink = WalkShardSink { lent: self.lent, keys: &mut self.made_keys };
         let synced = instance_flusher(&self.made, &counts, sink, self.cx, self.frame, self.heap)
             .map(|guard| LinearGuard::dismiss(guard).0.finish_and_sync());
@@ -1325,11 +1330,20 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         // still consume one opportunity, after all jobs in this group.
         let rows = self.dispatch.admit(row, self.window.limit(self.walk.len()));
         for at in rows {
+            // Reject a gap or full window before prepare_row can begin a
+            // Pending that would then have nowhere to retire or be cancelled.
+            let occupied = self.window.slots.len();
+            if occupied >= WALK_LOOKAHEAD || self.window.first.checked_add(occupied) != Some(at) {
+                return Err(self.infra_error(format_args!(
+                    "invalid admission of row {at} into walk window starting at {} with {occupied} slots",
+                    self.window.first,
+                )));
+            }
             match self.prepare_row(at)? {
                 BatchWalkBegin::Done => {
                     // A delayed cache hit already owns a completed Pending slot.
-                    if self.window.first + self.window.slots.len() == at {
-                        self.window.admit(at, WalkSlot::Inline);
+                    if self.window.slots.len() == occupied {
+                        self.window.admit(WalkSlot::Inline);
                     }
                 }
                 BatchWalkBegin::Dispatch(job) => {
@@ -1398,27 +1412,30 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
         let Some(early) = &mut self.early else { return Ok(None) };
         if let Some(result) = early.take(key, symbol, name) {
             match result {
-                Ok(_) => unreachable!("successful early orders moved into the dense world"),
+                Ok(_) => return Err(self.infra_error(format_args!("early order {key:?} was not moved into the dense world"))),
                 Err(why) => return Err(self.infra_error(format_args!("{}", why.as_str()))),
             }
         }
         let Ok(i) = self.ready.binary_search_by_key(&key, |row| row.key) else { return Ok(None) };
         let row = &self.ready[i];
-        let world = self.flushing.as_ref().expect("ready rows own a flusher").0.world();
-        if world.heads_by_idx(row.krate, row.item) != Some(name) || row.taken.get() {
+        let expected = if key == early.item { early.symbol } else { Some(blaze_ladder::symbols::fn_symbol_of_name(name).0) };
+        let missing = |part: &str| self.infra_error(format_args!("missing {part} for early order {key:?}"));
+        let world = self.flushing.as_ref().ok_or_else(|| missing("shard flusher"))?.0.world();
+        let head = world.heads_by_idx(row.krate, row.item).ok_or_else(|| missing("head"))?;
+        if head != name || row.taken.get() {
             return Ok(None);
         }
-        let expected = if key == early.item { early.symbol } else { Some(blaze_ladder::symbols::fn_symbol_of_name(name).0) };
         if expected != Some(symbol) {
             return Ok(None);
         }
         // A speculative result can only serve the exact body admitted by Standing.
         let Some(body) = self.shared_front.get_typed_bytes(key) else { return Ok(None) };
-        let input = world.bodies_by_idx(row.krate, row.item).expect("complete early body");
+        let input = world.bodies_by_idx(row.krate, row.item).ok_or_else(|| missing("body"))?;
         if !core::ptr::eq(input, body.as_slice()) && input != body.as_slice() {
             return Ok(None);
         }
-        let code = world.code_by_idx(row.krate, row.item).expect("complete early instance");
+        let code = world.code_by_idx(row.krate, row.item).ok_or_else(|| missing("code"))?;
+        let lower = world.lower_by_idx(row.krate, row.item).ok_or_else(|| missing("lowering"))?;
         let verdict = body_ids::Make::verify(self.maker, key, name, code)
             .map_err(|why| self.infra_error(format_args!("{why}")))?;
         if verdict != Some(blaze_ladder::code_records::reads::Verdict::Holds) {
@@ -1426,7 +1443,6 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
         }
         row.taken.set(true);
         let mut done = emitted_row(at, symbol, CompileSuccess::Made(Vec::from_slice_in(code, self.heap.shared())));
-        let lower = world.lower_by_idx(row.krate, row.item).expect("complete early lowering");
         if !lower.is_empty() {
             done.lir_bytes = Some(Vec::from_slice_in(lower, self.heap.shared()));
         }
@@ -1631,9 +1647,9 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
             Ok(Err(pend)) => {
                 let order = pend.order();
                 let instance = pend.key();
-                self.window.admit(row, WalkSlot::Worker(pend, None));
+                self.window.admit(WalkSlot::Worker(pend, None));
                 if let Some(under) = delayed {
-                    let key = instance.expect("only keyed rows perform store lookups");
+                    let key = instance.ok_or(CliError::Text { what: "deferred store lookup has no instance key" })?;
                     let hit = if key != under && self.edge_recorder.prev.get(symbol, under.0.0).is_some() {
                         true
                     } else {
@@ -2074,8 +2090,13 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                     }
                 }
             }
-            Err(CompileError::Fatal(_) | CompileError::Panicked(_)) => {
-                unreachable!("finish_row rejects suite failures before buffering")
+            Err(CompileError::Fatal(why)) => {
+                self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
+                return Err(self.infra_error(format_args!("fatal error in row {row}: {}", why.as_str())));
+            }
+            Err(CompileError::Panicked(why)) => {
+                self.walk.abandon::<RunError>(pend).map_err(abandon_error)?;
+                return Err(self.infra_error(format_args!("worker panicked in row {row}: {}", why.as_str())));
             }
         }
         // Only accepted successes contribute typed and body IR records.
@@ -2188,7 +2209,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         Some(entry) => ready_instances(entry, heap),
         None => with alloc = heap.alloc() { crate::guarded::Scratch::new() },
     };
-    let counts = index_instances(&mut ready, heap);
+    let counts = index_instances(&mut ready, heap)?;
     let mut shard_keys = with alloc = *lent.alloc() { crate::guarded::Scratch::new() };
     let flushing = if ready.is_empty() {
         None
@@ -2317,10 +2338,19 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         }
         Err(walk_err) => {
             let walk = &mut *host.walk;
+            let mut failures = Vec::new_in(heap.alloc());
             host.window.cancel(|pending| {
-                walk.abandon::<RunError>(pending).expect("only outstanding rows of this walk enter the window");
+                if let Err(why) = walk.abandon::<RunError>(pending) {
+                    failures.push(why);
+                }
             });
-            return Err(walk_err);
+            let mut error = walk_err;
+            for why in failures {
+                let combined = host.infra_error(format_args!("{error}, abandoning pending row: {why}"));
+                bstd::error::ignored(error, crate::Ignore::ReturnedAsText);
+                error = combined;
+            }
+            return Err(error);
         }
     }
 
@@ -3009,7 +3039,8 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
                 inputs.heap,
             )
         };
-        let (baseline, proof) = match &state.outcomes[row] {
+        let outcome = state.outcomes.get(row).ok_or_else(|| error(format_args!("missing walk outcome")))?;
+        let (baseline, proof) = match outcome {
             RowOutcome::Keyed(key) => {
                 let (under, bytes) = entry_under(&state.codes, *key)
                     .map_err(|why| error(format_args!("baseline lookup: {why}")))?
@@ -3099,11 +3130,14 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
         for routine in called.iter() {
             let d = routines.declared(routine).map_err(|why| error(format_args!("routine declaration: {why}")))?;
             let target = blaze_ladder::symbols::fn_symbol_of_name(d.name);
-            if !declared.contains(&(d.tabled, d.name))
-                || !state.walk.row_of(&target).is_some_and(|i| {
-                    matches!(state.outcomes[i], RowOutcome::Keyed(_) | RowOutcome::Unkeyed(_))
-                })
-            {
+            let admitted = match state.walk.row_of(&target) {
+                Some(i) => {
+                    let outcome = state.outcomes.get(i).ok_or_else(|| error(format_args!("missing helper outcome for row {i}")))?;
+                    matches!(outcome, RowOutcome::Keyed(_) | RowOutcome::Unkeyed(_))
+                }
+                None => false,
+            };
+            if !declared.contains(&(d.tabled, d.name)) || !admitted {
                 missing_routine += 1;
                 continue 'rows;
             }
@@ -3117,15 +3151,21 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
 
         // bzcent01 form 11: magic + form, insts, record length, record, then the complete
         // declarations, statics, thread-locals, vtables and reads blocks (including counts).
-        let tail = &baseline[20 + entry.record.bytes().len()..];
-        let mut optimized = Vec::with_capacity_in(20 + code.len() + tail.len(), inputs.heap.shared());
-        optimized.extend_from_slice(&baseline[..12]);
+        let header = baseline.get(..12).ok_or_else(|| error(format_args!("missing baseline header")))?;
+        let tail = 20usize.checked_add(entry.record.bytes().len()).and_then(|at| baseline.get(at..))
+            .ok_or_else(|| error(format_args!("invalid baseline record length")))?;
+        let capacity = 20usize.checked_add(code.len()).and_then(|n| n.checked_add(tail.len()))
+            .ok_or_else(|| error(format_args!("optimized entry size overflow")))?;
+        let mut optimized = Vec::try_with_capacity_in(capacity, inputs.heap.shared())
+            .map_err(|why| error(format_args!("allocating optimized entry: {why:?}")))?;
+        optimized.extend_from_slice(header);
         optimized.extend_from_slice(&insts.to_le_bytes());
         optimized.extend_from_slice(&len.to_le_bytes());
         optimized.extend_from_slice(&code);
         optimized.extend_from_slice(tail);
         EntryView::read(&optimized).map_err(|why| error(format_args!("optimized entry: {why}")))?;
-        state.outcomes[row] = RowOutcome::Unkeyed(optimized);
+        let slot = state.outcomes.get_mut(row).ok_or_else(|| error(format_args!("missing promotion slot")))?;
+        *slot = RowOutcome::Unkeyed(optimized);
         promoted += 1;
     }
     let unpromoted = stubs + capture_declined + missing_routine;

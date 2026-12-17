@@ -239,7 +239,7 @@ pub fn of(scope: Scope) -> impl Iterator<Item = &'static Row> {
 pub fn kept_at_home() -> impl Iterator<Item = (&'static Row, Why)> {
     LAYOUT.iter().filter_map(|row| match (row.place, row.scope) {
         (Place::Home, Scope::Kept(why)) => Some((row, why)),
-        _ => None,
+        (Place::Checkout, _) | (Place::Home, Scope::Checkout | Scope::Store | Scope::All) => None,
     })
 }
 

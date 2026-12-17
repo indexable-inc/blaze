@@ -126,9 +126,7 @@ impl Inputs {
         let stamp = stamps.stamp(path.as_str(), &source).filter(|stamp| {
             cx.is_simulated() || stamp.settled(stamps.swept_at_ns(), stamps.granularity_ns())
         });
-        if let Some((cached_stamp, bytes)) = files.get(path.as_str())
-            && Some(*cached_stamp) == stamp
-        {
+        if let Some((_, bytes)) = files.get(path.as_str()).filter(|(cached, _)| Some(*cached) == stamp) {
             into.try_extend(bytes).map_err(|why| error(FsKind::Stopped(why)))?;
             return Ok(bytes.len());
         }
@@ -138,7 +136,8 @@ impl Inputs {
             return Err(error(FsKind::Moved { stated: source.len, read: n as u64 }));
         }
         if let Some(stamp) = stamp {
-            files.insert(path.as_str().to_owned(), (stamp, into.as_slice()[start..].to_vec()));
+            let loaded = into.as_slice().get(start..).ok_or_else(|| error(FsKind::Moved { stated: source.len, read: n as u64 }))?;
+            files.insert(path.as_str().to_owned(), (stamp, loaded.to_vec()));
         }
         self.reads.fetch_add(1, Ordering::Relaxed);
         Ok(n)

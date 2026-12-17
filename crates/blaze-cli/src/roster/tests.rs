@@ -80,9 +80,9 @@ fn roster_case(tape: &Tape, plant: RosterPlant) -> Result<(), Broke> {
 
     // Before the rebuild the running binary's entry lives.
     let before = live(&cx, &fs, &home, today, Alloc::global()).map_err(|e| Broke::Harness(format!("live: {e}")))?;
-    let own_before = (0..before.len()).find(|&i| before.path(i) == OWN).ok_or_else(|| Broke::Oracle("the running binary has no entry".to_owned()))?;
-    if before.row(own_before).state != State::Live {
-        return Err(Broke::Oracle(format!("the running, installed binary is {:?}, not live", before.row(own_before).state)));
+    let own_before = (0..before.len()).find(|&i| before.path(i).expect("roster index in range") == OWN).ok_or_else(|| Broke::Oracle("the running binary has no entry".to_owned()))?;
+    if before.row(own_before).expect("roster index in range").state != State::Live {
+        return Err(Broke::Oracle(format!("the running, installed binary is {:?}, not live", before.row(own_before).expect("roster index in range").state)));
     }
 
     // A rebuild replaces the file at the running binary's path.
@@ -92,19 +92,19 @@ fn roster_case(tape: &Tape, plant: RosterPlant) -> Result<(), Broke> {
         return Err(Broke::Oracle(format!("{} entries, not 4", after.len())));
     }
     for i in 0..after.len() {
-        let want = match after.path(i) {
+        let want = match after.path(i).expect("roster index in range") {
             OWN => State::Replaced,
             "/sim/bin/blaze-old" => State::Live,
             "/sim/opt/blaze-gone" => State::Gone,
             "/sim/bin/blaze-stale" => State::Stale,
             other => return Err(Broke::Oracle(format!("an entry for {other}, which no command wrote"))),
         };
-        let got = after.row(i).state;
+        let got = after.row(i).expect("roster index in range").state;
         if got != want {
             let says = if got.is_live() { "counted live" } else { "dead" };
-            return Err(Broke::Oracle(format!("{}: {got:?} ({says}), not {want:?}", after.path(i))));
+            return Err(Broke::Oracle(format!("{}: {got:?} ({says}), not {want:?}", after.path(i).expect("roster index in range"))));
         }
-        if i > 0 && after.row(i - 1).name >= after.row(i).name {
+        if i > 0 && after.row(i - 1).expect("roster index in range").name >= after.row(i).expect("roster index in range").name {
             return Err(Broke::Oracle("the rows are not in the order of their names".to_owned()));
         }
     }

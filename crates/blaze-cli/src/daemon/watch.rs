@@ -448,19 +448,21 @@ struct Active {
 
 static CURRENT: Mutex<Option<Active>> = Mutex::new(None);
 
-pub(super) fn in_request<T>(request: super::Request, execute: impl FnOnce() -> T) -> T {
+pub(super) fn in_request<T>(request: super::Request, execute: impl FnOnce() -> T) -> io::Result<T> {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
             drop(CURRENT.lock().unwrap_or_else(|error| error.into_inner()).take());
         }
     }
-    let mut slot = CURRENT.lock().expect("blazed watch batch poisoned");
-    assert!(slot.is_none(), "overlapping blazed requests");
+    let mut slot = CURRENT.lock().map_err(|_| io::Error::other("blazed watch batch poisoned"))?;
+    if slot.is_some() {
+        return Err(io::Error::other("overlapping blazed requests"));
+    }
     *slot = Some(Active { cwd: request.cwd, coverage: request.coverage });
     drop(slot);
     let _clear = Clear;
-    execute()
+    Ok(execute())
 }
 
 pub(crate) struct Shipped<'a> {
@@ -531,7 +533,7 @@ impl Batch {
         !matches!(self.dirty, DirtySnapshot::FullRescan { .. })
             && (before != now || matches!(self.dirty, DirtySnapshot::Clean { .. }))
             && judge(Some(before), now, None, JournalPlant::None).is_none()
-            && checkout.next().is_some_and(|(_, _, cursor)| cursor == before)
+            && checkout.next().map_or(false, |(_, _, cursor)| cursor == before)
             && checkout.next().is_none()
     }
 }

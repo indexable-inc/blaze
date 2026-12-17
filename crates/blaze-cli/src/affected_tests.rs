@@ -268,9 +268,7 @@ impl<'a> TestReachabilityMap<'a> {
         let mut prev_item: Option<u128> = None;
         for _ in 0..node_count {
             let raw = u128::from_le_bytes(cursor.take_array::<16>()?);
-            if let Some(prev) = prev_item
-                && raw <= prev
-            {
+            if prev_item.map_or(false, |prev| raw <= prev) {
                 return Err(ConeCodecError::UnsortedNodes);
             }
             prev_item = Some(raw);
@@ -484,9 +482,10 @@ impl<'a> TestConeBuilder<'a> {
             if let (Ok(c_idx), Ok(t_idx)) = (
                 node_items.binary_search_by_key(&caller.0, |k| k.0),
                 node_items.binary_search_by_key(&callee.0, |k| k.0),
-            ) && let (Ok(c_u32), Ok(t_u32)) = (u32::try_from(c_idx), u32::try_from(t_idx))
-            {
-                with alloc = alloc { rev_pairs.push((t_u32, c_u32)); }
+            ) {
+                if let (Ok(c_u32), Ok(t_u32)) = (u32::try_from(c_idx), u32::try_from(t_idx)) {
+                    with alloc = alloc { rev_pairs.push((t_u32, c_u32)); }
+                }
             }
         }
         rev_pairs.sort_unstable();
@@ -624,7 +623,7 @@ pub(crate) enum AffectedPlant {
 
 #[inline]
 fn bit_get(bits: &[u64], idx: usize) -> bool {
-    bits.get(idx / 64).is_some_and(|&word| (word & (1u64 << (idx % 64))) != 0)
+    bits.get(idx / 64).map_or(false, |&word| (word & (1u64 << (idx % 64))) != 0)
 }
 
 #[inline]
@@ -728,9 +727,7 @@ pub(crate) fn compute_affected_tests<'a>(
         }
     }
     for &(item, digest) in current_item_digests {
-        if let Some(node) = map.node_of(item)
-            && map.digest_of(node) != Some(digest)
-        {
+        if let Some(node) = map.node_of(item).filter(|&node| map.digest_of(node) != Some(digest)) {
             let idx = usize::try_from(node).unwrap_or(usize::MAX);
             bit_set(direct_bits.as_mut_slice(), idx);
             if bit_set(visited_bits.as_mut_slice(), idx) {

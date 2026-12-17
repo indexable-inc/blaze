@@ -108,7 +108,7 @@ pub(crate) trait Records: Sync {
 
 /// Whether `place` is a features-skipped target's file (engine_check.rs `PLACE_SKIPPED`).
 fn place_skipped(place: Option<&blaze_engine::pages::FilePlace>) -> bool {
-    place.is_some_and(|place| place.flags & crate::engine_check::PLACE_SKIPPED != 0)
+    place.map_or(false, |place| place.flags & crate::engine_check::PLACE_SKIPPED != 0)
 }
 
 /// The answer read in place: a row's record is in the records section of its own page (the page

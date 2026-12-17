@@ -64,15 +64,12 @@ where
             Some((loc, file, item)) => {
                 let text = file.text;
                 let entry = item.range.of(text);
-                let from = loc.offset.saturating_sub(item.range.start) as usize;
+                let from = loc.offset.saturating_sub(item.range.start);
                 let (word, search_from) = match implicit {
                     true => ("main", 0),
                     false => (path.rsplit("::").next().unwrap_or(path), from),
                 };
-                range = match find_word(entry, word, search_from) {
-                    Some(start) => (start as u32, (start + word.len()) as u32),
-                    None => (from as u32, from as u32),
-                };
+                range = find_word(entry, word, search_from as usize).unwrap_or((from, from));
                 message.extend_from_slice(file.path.trim_start_matches("/0/").as_bytes());
                 message.push(0x1F);
                 let chain = crate::work::item_chain(&file.outline, item, text);

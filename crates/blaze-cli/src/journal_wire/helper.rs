@@ -88,8 +88,8 @@ pub(crate) fn socket_path(key: &CheckoutKey) -> [u8; SOCKET_PATH_BYTES] {
     out[..folder.len()].copy_from_slice(folder);
     out[folder.len()] = b'/';
     let name = &mut out[folder.len() + 1..];
-    let first: &[u8; 8] = key.0.first_chunk::<8>().expect("a checkout key is 32 bytes");
-    name[..16].copy_from_slice(&blaze_hex::encode_array::<8, 16>(first));
+    let [a, b, c, d, e, f, g, h, ..] = key.0;
+    name[..16].copy_from_slice(&blaze_hex::encode_array::<8, 16>(&[a, b, c, d, e, f, g, h]));
     name[16..].copy_from_slice(b".sock");
     out
 }
@@ -116,27 +116,7 @@ const REFUSED: u64 = 3;
 
 /// A blaze binary's version: its build id (the Mach-O `LC_UUID`, the ELF build-id note), at
 /// most 32 bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Version {
-    bytes: [u8; 32],
-    len: u8,
-}
-
-impl Version {
-    /// `bytes` as a version: `None` when empty or longer than 32 bytes.
-    pub(crate) fn of(bytes: &[u8]) -> Option<Version> {
-        if bytes.is_empty() || bytes.len() > 32 {
-            return None;
-        }
-        let mut out = [0; 32];
-        out[..bytes.len()].copy_from_slice(bytes);
-        Some(Version { bytes: out, len: u8::try_from(bytes.len()).ok()? })
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
-}
+pub(crate) use bstd::host::BuildId as Version;
 
 /// A place in the system's journal of changes as the driver's cursor encodes it (bstd
 /// `Cursor::to_bytes`, 25 bytes), carried opaque: the place of the flush that issued a helper's
@@ -519,19 +499,26 @@ impl From<cbor::Error> for WireError {
 }
 
 /// The frame's length word, then its body, appended: `body` writes the CBOR array.
-fn framed<A: Allocator>(out: &mut Vec<u8, A>, body: impl FnOnce(&mut Vec<u8, A>)) {
+fn framed<A: Allocator>(out: &mut Vec<u8, A>, body: impl FnOnce(&mut Vec<u8, A>)) -> Result<(), WireError> {
     let at = out.len();
     out.extend_from_slice(&[0; 4]);
+    let start = out.len();
     body(out);
-    let len = u32::try_from(out.len() - at - 4).unwrap_or(u32::MAX);
-    out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    let len = out.len().checked_sub(start).ok_or(WireError::Field("frame writer shortened its output"))?;
+    if len > MOST_FRAME {
+        out.truncate(at);
+        return Err(WireError::Length(len as u64));
+    }
+    let word = u32::try_from(len).map_err(|_| WireError::Length(len as u64))?;
+    out[at..start].copy_from_slice(&word.to_le_bytes());
+    Ok(())
 }
 
 /// The length a frame's first four bytes say: `None` for fewer than four, refused past
 /// [`MOST_FRAME`].
 pub(crate) fn frame_len(head: &[u8]) -> Option<Result<usize, WireError>> {
     let word = u32::from_le_bytes(head.get(..4)?.try_into().ok()?);
-    let len = usize::try_from(word).unwrap_or(usize::MAX);
+    let Ok(len) = usize::try_from(word) else { return Some(Err(WireError::Length(u64::from(word)))) };
     Some(if len > MOST_FRAME { Err(WireError::Length(u64::from(word))) } else { Ok(len) })
 }
 
@@ -554,7 +541,7 @@ fn version_of(reader: &mut cbor::Reader<'_>) -> Result<Version, WireError> {
 
 impl Hello {
     /// `[FORM, 0, version, instance, checkout]`, framed.
-    pub(crate) fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) {
+    pub(crate) fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) -> Result<(), WireError> {
         framed(out, |out| {
             cbor::array(out, 5);
             cbor::uint(out, FORM);
@@ -562,7 +549,7 @@ impl Hello {
             cbor::bytes(out, self.version.as_bytes());
             cbor::uint(out, self.instance);
             cbor::bytes(out, &self.checkout.0);
-        });
+        })
     }
 
     /// Of a frame's body (after its length word).
@@ -579,7 +566,7 @@ impl Hello {
 
 impl Ask {
     /// `[FORM, 1, version, instance, seq]` (seq 0: no place), framed.
-    pub(crate) fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) {
+    pub(crate) fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) -> Result<(), WireError> {
         let place = self.since.unwrap_or(Place { instance: 0, seq: 0 });
         framed(out, |out| {
             cbor::array(out, 5);
@@ -588,7 +575,7 @@ impl Ask {
             cbor::bytes(out, self.version.as_bytes());
             cbor::uint(out, place.instance);
             cbor::uint(out, place.seq);
-        });
+        })
     }
 
     pub(crate) fn decode(body: &[u8]) -> Result<Ask, WireError> {
@@ -627,7 +614,7 @@ fn refusal_of(code: u64, a: u64, b: u64) -> Result<CannotVouch, WireError> {
         2 => CannotVouch::OtherInstance { asked: a, here: b },
         3 => CannotVouch::NotIssued { seq: a, newest: b },
         4 => CannotVouch::Forgotten { seq: a, from: b },
-        5 => CannotVouch::TooManyAsks { most: usize::try_from(a).unwrap_or(usize::MAX) },
+        5 => CannotVouch::TooManyAsks { most: usize::try_from(a).map_err(|_| WireError::Field("ask count"))? },
         6 => CannotVouch::Dead(Death::Expired),
         7 => CannotVouch::Dead(Death::Replaced),
         8 => CannotVouch::Dead(Death::Fault(Fault::Overflowed)),
@@ -642,7 +629,7 @@ fn refusal_of(code: u64, a: u64, b: u64) -> Result<CannotVouch, WireError> {
 /// (each name once, sorted: the reader takes them as bstd `Changes::files` are; `journal` the
 /// place's [`Helper::journal`], its bytes), else `[FORM, 3, code, a, b, instance, place,
 /// journal]` (place 0: none issued, and `journal` empty).
-pub(crate) fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answer, journal: JournalAt, names: &[&'n str]) {
+pub(crate) fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answer, journal: JournalAt, names: &[&'n str]) -> Result<(), WireError> {
     framed(out, |out| match answer {
         Answer::Vouched { since, place } => {
             cbor::array(out, 7);
@@ -652,7 +639,7 @@ pub(crate) fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answ
             cbor::uint(out, since.seq);
             cbor::uint(out, place.seq);
             cbor::bytes(out, journal.as_bytes());
-            cbor::array(out, u64::try_from(names.len()).unwrap_or(u64::MAX));
+            cbor::array(out, names.len() as u64);
             for name in names {
                 cbor::text(out, name);
             }
@@ -673,7 +660,7 @@ pub(crate) fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answ
             cbor::uint(out, place.seq);
             cbor::bytes(out, journal.as_bytes());
         }
-    });
+    })
 }
 
 /// An answer's frame body read: the answer, and its names pushed onto `names` (in place).
@@ -1426,13 +1413,13 @@ mod tests {
         let heap = Heap::new();
         let hello = Hello { version: version(3), instance: 9, checkout: CHECKOUT };
         let mut out = blaze_own::Vec::new_in(&heap);
-        hello.encode(&mut out);
+        hello.encode(&mut out).expect("valid helper frame");
         let len = helper::frame_len(&out).expect("a length word").expect("within the cap");
         assert_eq!(Hello::decode(&out[4..4 + len]), Ok(hello));
         let place = Place { instance: 9, seq: 4 };
         let since = Place { instance: 9, seq: 2 };
         out.clear();
-        helper::encode_answer(&mut out, Answer::CannotVouch { why: CannotVouch::NoPlace, place: Some(place) }, at_of(76), &[]);
+        helper::encode_answer(&mut out, Answer::CannotVouch { why: CannotVouch::NoPlace, place: Some(place) }, at_of(76), &[]).expect("valid helper frame");
         let len = helper::frame_len(&out).expect("a length word").expect("within the cap");
         {
             let mut names = blaze_own::Vec::new_in(&heap);
@@ -1441,7 +1428,7 @@ mod tests {
             assert!(names.is_empty());
         }
         out.clear();
-        helper::encode_answer(&mut out, Answer::Vouched { since, place }, at_of(77), &["a", "c/d"]);
+        helper::encode_answer(&mut out, Answer::Vouched { since, place }, at_of(77), &["a", "c/d"]).expect("valid helper frame");
         let len = helper::frame_len(&out).expect("a length word").expect("within the cap");
         {
             // In a block of its own: the names borrow the frame's bytes, which the control changes.

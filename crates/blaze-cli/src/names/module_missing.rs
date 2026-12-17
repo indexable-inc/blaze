@@ -56,6 +56,7 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_
                     Some(name) => {
                         let head = entry.get(..name.start as usize).map_or("", str::trim_end);
                         let start = match head.strip_suffix("mod") {
+                            // The prefix cannot exceed name.start bytes.
                             Some(before) => before.len() as u32,
                             None => name.start,
                         };
@@ -108,7 +109,9 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_
             } => {
                 push(blaze_drive::task::MODULE_FILE_AMBIGUOUS_RULE, *at, [first, second]);
             }
-            _ => {}
+            NamesNote::Lower(_) | NamesNote::Root(_) | NamesNote::PreludeImportOutsideRoot { .. }
+            | NamesNote::DeclsRecord { .. } | NamesNote::Expand { .. } | NamesNote::ExternDropped { .. }
+            | NamesNote::Made { .. } => {}
         }
     }
     own.sort_unstable_by(|a, b| (a.rule, &a.message[..], a.at).cmp(&(b.rule, &b.message[..], b.at)));

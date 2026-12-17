@@ -197,10 +197,12 @@ impl<T: Copy> SliceSlab<T> {
         let shard_idx = usize::try_from(shard_hint & shard_mask).ok()?;
         let shard_u32 = u32::try_from(shard_idx).ok()?;
         let shard = self.shards.get(shard_idx)?;
-        let raw = shard.next.fetch_add(1, Ordering::Relaxed);
-        if raw >= SLAB_SHARD_CAP {
-            return None;
-        }
+        let raw = match shard.next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
+            (at < SLAB_SHARD_CAP).then(|| at + 1)
+        }) {
+            Ok(at) => at,
+            Err(_) => return None,
+        };
         let local_one = raw.checked_add(1)?;
         if local_one > SLAB_LOCAL_MASK {
             return None;
@@ -542,15 +544,15 @@ impl ReadOwners for TrackedOwners<'_> {
 
     fn leave(&self) {
         self.inner.leave();
-        let was_closed = self.stack.borrow_mut().pop().is_some_and(|(_, closed)| closed);
+        let was_closed = self.stack.borrow_mut().pop().map_or(false, |(_, closed)| closed);
         if was_closed {
             let next = self.closed_depth.get().saturating_sub(1);
             self.closed_depth.set(next);
-            if next == 0
-                && let Some(began) = self.closed_started.take()
-            {
-                let elapsed = self.clock.now().since(began).map_or(0, crate::engine_times::ns);
-                self.dep_freeze_ns.set(self.dep_freeze_ns.get().saturating_add(elapsed));
+            if next == 0 {
+                if let Some(began) = self.closed_started.take() {
+                    let elapsed = self.clock.now().since(began).map_or(0, crate::engine_times::ns);
+                    self.dep_freeze_ns.set(self.dep_freeze_ns.get().saturating_add(elapsed));
+                }
             }
         }
     }
@@ -687,6 +689,8 @@ pub(crate) enum Conflict {
 /// Why a put was refused (rules 18, 21).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OnceError {
+    ShardAllocation(blaze_own::AllocFailure),
+    MissingShardRow { table: &'static str, at: usize },
     /// Two freezes disagree on the payload, its meaning, or its dependencies.
     Unequal { cell: Want, difference: Difference },
     /// The table holds [`MOST_CELLS`] cells already.
@@ -700,6 +704,8 @@ pub(crate) enum OnceError {
 impl core::fmt::Display for OnceError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            OnceError::ShardAllocation(why) => write!(f, "cannot append a head shard result: {why}"),
+            OnceError::MissingShardRow { table, at } => write!(f, "head shard {table} has no published row at {at}"),
             OnceError::Unequal { cell, difference } => {
                 write!(f, "two freezes of its head cell {cell:?} disagree on {difference} (engine_heads_once.rs `HeadsOnce::put`, rule 21, want=")?;
                 for byte in want_bytes(*cell) {
@@ -881,9 +887,10 @@ pub(crate) const MOST_COVER_HEADS: usize = 1 << 18;
 /// stage's 46.6 GB (each list kept in the task's result, again in its units' union, again in its
 /// row; the coordinator's 2026-11-18 measure: 892 MB in 1,408 lists).
 pub(crate) fn coarse(members: &[Name], id: CellId) -> CellId {
-    match id.of.kind {
-        blaze_drive::Kind::CrateScope if id.cell != WHOLE && members.binary_search(&id.of).is_err() => CellId { of: id.of, cell: WHOLE },
-        _ => id,
+    if id.of.kind == blaze_drive::Kind::CrateScope && id.cell != WHOLE && members.binary_search(&id.of).is_err() {
+        CellId { of: id.of, cell: WHOLE }
+    } else {
+        id
     }
 }
 
@@ -1169,7 +1176,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
     pub(crate) fn look(&self, cell: Want) -> Option<Entry<'_>> {
         match self.cells.pin().get(&want_bytes(cell)).copied() {
             Some(CellOutcome::Frozen(stored)) => Some(self.view_entry(stored)),
-            _ => None,
+            Some(CellOutcome::Failed(_)) | None => None,
         }
     }
 
@@ -1233,7 +1240,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
     pub(crate) fn look_failed(&self, cell: Want) -> Option<FailedEntry<'_>> {
         match self.cells.pin().get(&want_bytes(cell)).copied() {
             Some(CellOutcome::Failed(stored)) => Some(self.view_failed(stored)),
-            _ => None,
+            Some(CellOutcome::Frozen(_)) | None => None,
         }
     }
 
@@ -1350,7 +1357,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
     fn look_closed_const(&self, c: LibKey) -> Option<ConstAnswer> {
         match self.aux.pin().get(&AuxKey::ClosedConst(c)).copied() {
             Some(AuxVal::ClosedConst(answer)) => Some(answer),
-            _ => None,
+            Some(AuxVal::Const(_) | AuxVal::MemberImpl(_)) | None => None,
         }
     }
 
@@ -1362,10 +1369,10 @@ impl<R: HeadRecords> HeadsOnce<R> {
         }
         if self.const_cache_count.load(Ordering::Relaxed) < MOST_CELLS {
             let hint = shard_of_const_key(unit, c);
-            if let Some(reads_ref) = self.const_reads_slab.push(hint, reads)
-                && self.aux.pin().try_insert(AuxKey::Const(unit, c), AuxVal::Const(StoredConst { answer, reads: reads_ref })).is_ok()
-            {
-                self.const_cache_count.fetch_add(1, Ordering::Relaxed);
+            if let Some(reads_ref) = self.const_reads_slab.push(hint, reads) {
+                if self.aux.pin().try_insert(AuxKey::Const(unit, c), AuxVal::Const(StoredConst { answer, reads: reads_ref })).is_ok() {
+                    self.const_cache_count.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -1641,7 +1648,13 @@ impl<R: HeadRecords> HeadsOnce<R> {
     fn found_by_key(&self, cell: Want) -> Option<&[u8]> {
         let finder = self.deps.as_ref()?;
         let Keyed::Closed { key, names_at, .. } = finder.keyed(cell) else { return None };
-        let mounted = || self.globals.as_ref()?.get(names_at, key).map(|bytes| &bytes[KEY_BYTES..]);
+        let mounted = || {
+            let bytes = self.globals.as_ref()?.get(names_at, key)?;
+            bytes.get(KEY_BYTES..).or_else(|| {
+                self.read_fault.get_or_init(|| "mounted dependency head lacks its names key");
+                None
+            })
+        };
         let pin = self.looked.pin();
         let slot = match pin.get(&key) {
             Some(slot) => slot,
@@ -2002,7 +2015,7 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
             && store.maps.anon_asked.borrow().is_empty();
         let current = self.owners.and_then(TrackedOwners::current);
         let unit = eval_unit(self.unit, current);
-        let in_closed_dep = current.is_some_and(|(_, closed)| closed);
+        let in_closed_dep = current.map_or(false, |(_, closed)| closed);
         let c_is_closed = self.once.is_closed_prefix(c.crate_prefix());
 
         let mut flight_guard = None;
@@ -2015,15 +2028,14 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
                     // would widen the owner's exact binding mask to all ones and cause
                     // equal freezes to disagree at shard commit. Re-evaluate only when
                     // this owner projects that binding onto its own ModNames cell.
-                    if let Some((owner, false)) = current
-                        && self.owners.is_some_and(|owners| owners.interface_reads)
-                        && reads.iter().any(|read| matches!(read,
-                            TableRead::Names(blaze_scope::names_cells::NameCell::Binding { module, .. })
-                                if module.crate_prefix() == owner.key().crate_prefix()
-                        ))
-                    {
-                        // The existing cache row remains usable by other owners.
-                        break;
+                    if let Some((owner, false)) = current {
+                        if self.owners.map_or(false, |owners| owners.interface_reads) && reads.iter().any(|read| matches!(read,
+                                TableRead::Names(blaze_scope::names_cells::NameCell::Binding { module, .. })
+                                    if module.crate_prefix() == owner.key().crate_prefix()
+                            )) {
+                            // The existing cache row remains usable by other owners.
+                            break;
+                        }
                     }
                     self.once.record_const_hit();
                     for &read in reads {
@@ -2032,12 +2044,12 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
                     answer.file(store, c);
                     return Ok(());
                 }
-                if in_closed_dep && c_is_closed
-                    && let Some(answer) = self.once.look_closed_const(c)
-                {
-                    self.once.record_const_hit();
-                    answer.file(store, c);
-                    return Ok(());
+                if in_closed_dep && c_is_closed {
+                    if let Some(answer) = self.once.look_closed_const(c) {
+                        self.once.record_const_hit();
+                        answer.file(store, c);
+                        return Ok(());
+                    }
                 }
                 if waited {
                     break;
@@ -2070,7 +2082,9 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
         // An inherent lookup such as array.len() can probe every crate in
         // scope. Never let a downstream target participate in that lookup.
         let refuse = |why: &'static str| {
-            self.owners.expect("head constant evaluation has an owner recorder").refuse(why);
+            if let Some(owners) = self.owners {
+                owners.refuse(why);
+            }
             ConstFail::Eval(why.into())
         };
         let check_owner = |opened: &crate::run_names::Opened<'n>| {
@@ -2083,15 +2097,18 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
             let at = match self.scopes.binary_search_by_key(&unit, |row| row.0) {
                 Ok(at) => at,
                 Err(at) => {
-                    let open = self.owner_scope.expect("recursive head requires its owner's scope");
+                    let open = self.owner_scope.ok_or_else(|| refuse("recursive head requires its owner's scope"))?;
                     let (scope, index) = open(unit).map_err(refuse)?;
                     check_owner(&scope.opened)?;
-                    let tables = scope.tables.filter(|_| {
-                        self.once.ensure_member_tables(scope.opened.records, self.shelf.expect("head impl shelf"), self.once.heap.alloc(), || {
+                    let tables = if let Some(tables) = scope.tables {
+                        let shelf = self.shelf.ok_or_else(|| refuse("recursive head requires its impl shelf"))?;
+                        self.once.ensure_member_tables(scope.opened.records, shelf, self.once.heap.alloc(), || {
                             crate::engine_heads::source_refusal(&scope.opened, self.once.heap.alloc())
                                 .or_else(|| self.refusal.and_then(|check| check()))
-                        })
-                    });
+                        }).then_some(tables)
+                    } else {
+                        None
+                    };
                     check_owner(&scope.opened)?;
                     self.scopes.insert_shift(at, (unit, scope, tables, index));
                     at
@@ -2107,7 +2124,7 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
             let host: &'n dyn blaze_ladder::front2::body_host::BodySources = scope.opened.sources;
             (base, index, Some(host), Some(&scope.opened))
         } else {
-            let base = if self.tables_ready && let Some((base, tables)) = self.const_base {
+            let base = if let (true, Some((base, tables))) = (self.tables_ready, self.const_base) {
                 let _ = tables.take_notes();
                 base
             } else {
@@ -2180,7 +2197,7 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
         }
 
         if let Some(opened) = foreign {
-            let texts = self.texts.expect("outer head's source host");
+            let texts = self.texts.ok_or_else(|| refuse("outer head lacks a source host"))?;
             texts.data.borrow_mut().append(&mut opened.sources.0.data.borrow_mut());
             check_owner(opened)?;
         }
@@ -2188,15 +2205,16 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
             return Err(refuse(why));
         }
         let data_after = self.texts.map_or(0, |t| t.data.borrow().len());
-        if data_after > data_before && let Some(owners) = self.owners {
-            let (owner, _) = current.expect("constant evaluated inside a head");
-            owners.data_owners.borrow_mut().extend((data_before..data_after).map(|at| (at, Some(owner))));
+        if data_after > data_before {
+            if let Some(owners) = self.owners {
+                let (owner, _) = current.ok_or_else(|| refuse("constant evaluated outside a head"))?;
+                owners.data_owners.borrow_mut().extend((data_before..data_after).map(|at| (at, Some(owner))));
+            }
         }
-        if res.is_ok()
-            && data_after == data_before
-            && let Some((answer, reads)) = recorded
-        {
-            self.once.put_const(unit, c, answer, &reads, c_is_closed);
+        if res.is_ok() && data_after == data_before {
+            if let Some((answer, reads)) = recorded {
+                self.once.put_const(unit, c, answer, &reads, c_is_closed);
+            }
         }
         drop(flight_guard);
         res
@@ -2259,7 +2277,7 @@ pub(crate) struct JobCx<'j, 't, 'n, 'v, 'w> {
 pub(crate) fn is_member(subjects: &Subjects, want: Want) -> bool {
     let prefix = want.key().crate_prefix();
     let from = subjects.partition_point(|row| row.prefix < prefix);
-    subjects.get(from).is_some_and(|row| row.prefix == prefix)
+    subjects.get(from).map_or(false, |row| row.prefix == prefix)
 }
 
 /// Scratch batches can be reset within a large shard. Keep their results in stable
@@ -2319,14 +2337,14 @@ impl<'p> ShardOutcomes<'p> {
         Self { rows: blaze_own::SharedSegs::new_in(alloc), covers: blaze_own::SharedSegs::new_in(alloc), alloc }
     }
 
-    pub(crate) fn memo(&self) -> ShardMemo<'_, 'p> {
-        ShardMemo {
+    pub(crate) fn memo(&self) -> Result<ShardMemo<'_, 'p>, &'static str> {
+        Ok(ShardMemo {
             output: self,
-            writer: RefCell::new(self.rows.appender().expect("one writer per head shard")),
+            writer: RefCell::new(self.rows.appender().ok_or("head shard already has a writer")?),
             index: RefCell::new(blaze_hash::HashMap::new_in(self.alloc)),
-            cover_writer: RefCell::new(self.covers.appender().expect("one cover writer per head shard")),
+            cover_writer: RefCell::new(self.covers.appender().ok_or("head shard already has a cover writer")?),
             cover_index: RefCell::new(blaze_hash::HashMap::new_in(self.alloc)),
-        }
+        })
     }
 
     fn copy<T: Copy>(&self, items: &[T]) -> SVec<'p, T> {
@@ -2337,7 +2355,7 @@ impl<'p> ShardOutcomes<'p> {
 
     pub(crate) fn commit<R: HeadRecords>(&self, once: &HeadsOnce<R>) -> Result<(), OnceError> {
         for at in 0..self.rows.len() {
-            match self.rows.get(at).expect("published shard row").view() {
+            match self.rows.get(at).ok_or(OnceError::MissingShardRow { table: "rows", at })?.view() {
                 Ok(entry) => {
                     once.put(entry)?;
                     once.frozen.fetch_add(1, Ordering::Relaxed);
@@ -2349,7 +2367,7 @@ impl<'p> ShardOutcomes<'p> {
             }
         }
         for at in 0..self.covers.len() {
-            let cover = self.covers.get(at).expect("published shard cover");
+            let cover = self.covers.get(at).ok_or(OnceError::MissingShardRow { table: "covers", at })?;
             // Covers ending at member cells depend on the asking unit's placement.
             if cover.members.is_empty() {
                 match once.cover_of(cover.want) {
@@ -2366,9 +2384,9 @@ impl<'p> ShardOutcomes<'p> {
 pub(crate) struct ShardMemo<'m, 'p> {
     output: &'m ShardOutcomes<'p>,
     writer: RefCell<blaze_own::Appender<'m, ShardRow<'p>, SharedAlloc<'p>>>,
-    index: RefCell<blaze_hash::HashMap<[u8; WANT_BYTES], usize, SharedAlloc<'p>>>,
+    index: RefCell<blaze_hash::HashMap<[u8; WANT_BYTES], &'m ShardRow<'p>, SharedAlloc<'p>>>,
     cover_writer: RefCell<blaze_own::Appender<'m, ShardCover<'p>, SharedAlloc<'p>>>,
-    cover_index: RefCell<blaze_hash::HashMap<[u8; WANT_BYTES], usize, SharedAlloc<'p>>>,
+    cover_index: RefCell<blaze_hash::HashMap<[u8; WANT_BYTES], &'m ShardCover<'p>, SharedAlloc<'p>>>,
 }
 
 impl ShardMemo<'_, '_> {
@@ -2401,24 +2419,24 @@ pub(crate) trait LocalHeads {
 
 impl LocalHeads for ShardMemo<'_, '_> {
     fn cover_of(&self, cell: Want) -> Option<Cover<'_>> {
-        let at = *self.cover_index.borrow().get(&want_bytes(cell))?;
-        Some(self.output.covers.get(at).expect("indexed shard cover").view())
+        self.cover_index.borrow().get(&want_bytes(cell)).copied().map(ShardCover::view)
     }
 
     fn remember_cover(&self, cell: Want, made: Cover<'_>) -> Result<Cover<'_>, OnceError> {
         if self.output.covers.len() >= MOST_CELLS {
             return Err(OnceError::Full { cell, most: MOST_CELLS });
         }
-        let at = self.cover_writer.borrow_mut().push(ShardCover {
+        let output = self.output;
+        let at = self.cover_writer.borrow_mut().try_push(ShardCover {
             want: cell, cells: self.output.copy(made.cells), members: self.output.copy(made.members),
-        });
-        self.cover_index.borrow_mut().insert(want_bytes(cell), at);
-        Ok(self.output.covers.get(at).expect("published shard cover").view())
+        }).map_err(|err| OnceError::ShardAllocation(err.why))?;
+        let cover = output.covers.get(at).ok_or(OnceError::MissingShardRow { table: "covers", at })?;
+        self.cover_index.borrow_mut().insert(want_bytes(cell), cover);
+        Ok(cover.view())
     }
 
     fn get(&self, cell: Want) -> Option<Result<Entry<'_>, FailedEntry<'_>>> {
-        let at = *self.index.borrow().get(&want_bytes(cell))?;
-        Some(self.output.rows.get(at).expect("indexed shard row").view())
+        self.index.borrow().get(&want_bytes(cell)).copied().map(ShardRow::view)
     }
 
     fn insert(&self, row: Result<Entry<'_>, FailedEntry<'_>>) -> Result<(), OnceError> {
@@ -2451,10 +2469,11 @@ impl LocalHeads for ShardMemo<'_, '_> {
             },
             Err(e) => ShardResult::Failed(e.cause, e.needs),
         };
-        let at = self.writer.borrow_mut().push(ShardRow {
+        let at = self.writer.borrow_mut().try_push(ShardRow {
             want: cell, reads: output.copy(reads), heads: output.copy(heads), result,
-        });
-        self.index.borrow_mut().insert(want_bytes(cell), at);
+        }).map_err(|err| OnceError::ShardAllocation(err.why))?;
+        let row = output.rows.get(at).ok_or(OnceError::MissingShardRow { table: "rows", at })?;
+        self.index.borrow_mut().insert(want_bytes(cell), row);
         Ok(())
     }
 }
@@ -2778,7 +2797,13 @@ pub(crate) fn project_head_interface_cell(
         {
             Some(blaze_drive::cells::Cell(InterfaceCell::ModNames { module }.key()))
         }
-        _ => None,
+        NameCell::Binding { .. } | NameCell::Module { .. } | NameCell::Textual { .. }
+        | NameCell::Root { .. } | NameCell::Lang { .. } | NameCell::Incoherent { .. }
+        | NameCell::InternalSymbols { .. } | NameCell::Links { .. } | NameCell::Files { .. }
+        | NameCell::Extensions { .. } | NameCell::CfgAtoms { .. } | NameCell::Exports { .. }
+        | NameCell::Variants { .. } | NameCell::Item { .. } | NameCell::Members { .. }
+        | NameCell::Expansion { .. } | NameCell::MemberOf { .. } | NameCell::VariantOf { .. }
+        | NameCell::Beginning { .. } | NameCell::ImplRows { .. } | NameCell::Whole { .. } => None,
     }
 }
 
@@ -2799,25 +2824,25 @@ fn place_read<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'
         if krate == blaze_scope::BUILTIN_PREFIX {
             return Ok(None);
         }
-        if let Ok(at) = job.crate_scopes.binary_search_by_key(&krate, |c| c.prefix)
-            && let Some(&sc) = job.crate_scopes.get(at)
-        {
-            if !sc.is_member || !sc.has_cells {
-                return Ok(Some(CellId { of: sc.scope, cell: WHOLE }));
+        if let Ok(at) = job.crate_scopes.binary_search_by_key(&krate, |c| c.prefix) {
+            if let Some(&sc) = job.crate_scopes.get(at) {
+                if !sc.is_member || !sc.has_cells {
+                    return Ok(Some(CellId { of: sc.scope, cell: WHOLE }));
+                }
+                let cell = interface_own
+                    .and_then(|own| project_head_interface_cell(own, name_cell))
+                    .unwrap_or_else(|| blaze_drive::cells::Cell(read.cell()));
+                return Ok(Some(CellId { of: sc.scope, cell }));
             }
-            let cell = interface_own
-                .and_then(|own| project_head_interface_cell(own, name_cell))
-                .unwrap_or_else(|| blaze_drive::cells::Cell(read.cell()));
-            return Ok(Some(CellId { of: sc.scope, cell }));
         }
     }
     let Some(mut id) = cell_id(job.base, read).map_err(|why| leak(job.g, format_args!("placing a head's read {read:?}: {why}")))? else {
         return Ok(None);
     };
-    if let (Some(own_prefix), TableRead::Names(name_cell)) = (interface_own, read)
-        && let Some(projected) = project_head_interface_cell(own_prefix, name_cell)
-    {
-        id.cell = projected;
+    if let (Some(own_prefix), TableRead::Names(name_cell)) = (interface_own, read) {
+        if let Some(projected) = project_head_interface_cell(own_prefix, name_cell) {
+            id.cell = projected;
+        }
     }
     let cell = match read {
         TableRead::Head { .. } => match owners.place(job.records, &id, job.g) {
@@ -2826,7 +2851,8 @@ fn place_read<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'
             Some(HeadAt::Unlisted { why, .. }) => return Err(leak(job.g, format_args!("placing head fact {id:?}: {why}"))),
             None => return Err(leak(job.g, format_args!("no crate in scope owns head fact {id:?}"))),
         },
-        _ => coarse(job.members, names_read(job.view, id)),
+        TableRead::Names(_) | TableRead::Text { .. } | TableRead::Signature { .. }
+        | TableRead::File { .. } | TableRead::Impls { .. } => coarse(job.members, names_read(job.view, id)),
     };
     Ok(Some(cell))
 }
@@ -2849,13 +2875,13 @@ fn cell_blooms(job: &JobCx<'_, '_, '_, '_, '_>, want: Want) -> Vec<(CellId, blaz
         if prefix != own_prefix {
             return;
         }
-        if let Ok(at) = job.crate_scopes.binary_search_by_key(&prefix, |c| c.prefix)
-            && let Some(&sc) = job.crate_scopes.get(at)
-            && sc.is_member
-            && sc.has_cells
-        {
-            let cell = blaze_drive::cells::Cell(blaze_scope::names_cells::InterfaceCell::ModNames { module }.key());
-            out.push((CellId { of: sc.scope, cell }, blaze_engine::ModBloom(bits)));
+        if let Ok(at) = job.crate_scopes.binary_search_by_key(&prefix, |c| c.prefix) {
+            if let Some(&sc) = job.crate_scopes.get(at) {
+                if sc.is_member && sc.has_cells {
+                    let cell = blaze_drive::cells::Cell(blaze_scope::names_cells::InterfaceCell::ModNames { module }.key());
+                    out.push((CellId { of: sc.scope, cell }, blaze_engine::ModBloom(bits)));
+                }
+            }
         }
     };
     for recorder in [job.names, job.evals] {
@@ -3087,18 +3113,18 @@ fn cover<'j, 'n, 's: 'n>(job: &JobCx<'j, '_, 'n, '_, '_>, owners: &mut Owners<'s
         }
         match owners.place(job.records, &head_cell_id(x), g) {
             Some(HeadAt::Dependency(scope)) => cells.push(CellId { of: scope, cell: WHOLE }),
-            _ => {
+            None | Some(HeadAt::Cell { .. } | HeadAt::OfTheBody(_) | HeadAt::Unlisted { .. }) => {
                 members.push(x);
                 continue;
             }
         }
         // A head another reader covered already: its cover whole (a kept cover has no members).
-        if x != w
-            && let Some(held) = job.once.cover_of(x)
-        {
-            cells.extend_from_slice(held.cells);
-            next.extend_from_slice(held.members);
-            continue;
+        if x != w {
+            if let Some(held) = job.once.cover_of(x) {
+                cells.extend_from_slice(held.cells);
+                next.extend_from_slice(held.members);
+                continue;
+            }
         }
         let Some((read, read_heads)) = job.once.read_of(x) else {
             return Err("a head a dependency head's freeze read is not in the request's table of heads (engine_heads_once.rs `cover`)");
@@ -3499,7 +3525,7 @@ mod slab_tests {
             assert!(table.found_by_key(cell).is_none());
             let why = table.dependency_fault().expect("failed dependency read");
             let outcomes = ShardOutcomes::new(table.heap.shared());
-            let memo = outcomes.memo();
+            let memo = outcomes.memo().expect("exclusive shard writer");
             let cause = Cause::new(crate::engine_head_notes::RootKind::Head, "missing dependency");
             let failed = FailedEntry { want: cell, cause, needs: None, reads: &[], heads: &[] };
             assert_eq!(publish_head(&memo, &|| table.dependency_fault(), Err(failed), table.heap.alloc()), Err(why));
@@ -3596,7 +3622,7 @@ mod slab_tests {
             handles.push(scope.may_overlap("head shard", 64 << 10, move |_cx: &Cx| {
                 let outcomes = ShardOutcomes::new(heap.shared());
                 {
-                    let memo = outcomes.memo();
+                    let memo = outcomes.memo().expect("exclusive shard writer");
                     assert!(matches!(table_ref.known_or_claim(want, &[dep]), KnownClaim::Freeze(None)));
                     assert!(matches!(table_ref.known_or_claim(dep, &[want]), KnownClaim::Freeze(None)));
                     assert!(matches!(memo.known(table_ref, want), Known::Freeze));
@@ -3644,7 +3670,7 @@ mod slab_tests {
         // Both tasks recursively freeze the same private alias, one through
         // a downstream holder. No provisional result escapes a worker.
         for (shard, caller, tail) in [(&shards[0], *b"member04", 3u8), (&shards[1], owner, 4u8)] {
-            let memo = shard.memo();
+            let memo = shard.memo().expect("exclusive shard writer");
             let unit = eval_unit(caller, Some((alias, false)));
             assert_eq!(unit, owner);
             memo.put(Entry { consts: &[(make_lib_key(unit, 2), 17)], ..common }).expect("recursive alias");
@@ -3690,9 +3716,9 @@ mod slab_tests {
         let needs = Some(Want::Head(make_lib_key(*b"member03", 2)));
         let cause = Cause::new(crate::engine_head_notes::RootKind::Head, "unresolved field type");
         let failed = ShardOutcomes::new(heap.shared());
-        failed.memo().insert(Err(FailedEntry { want: cell, cause, needs, reads: &[], heads: &[] })).expect("failed shard");
+        failed.memo().expect("exclusive shard writer").insert(Err(FailedEntry { want: cell, cause, needs, reads: &[], heads: &[] })).expect("failed shard");
         let frozen = ShardOutcomes::new(heap.shared());
-        frozen.memo().put(Entry {
+        frozen.memo().expect("exclusive shard writer").put(Entry {
             want: cell, member: true, bytes: b"bytes", out: ContentId::of("opposite outcomes", b"bytes"),
             reads: &[], blooms: &[], semantic_deps: &[], heads: &[], consts: &[], record: None,
         }).expect("frozen shard");
@@ -3744,7 +3770,7 @@ mod slab_tests {
         let changed = Entry { reads: &[read], ..entry };
         let mismatch = OnceError::Unequal { cell: want, difference: Difference::between(entry, changed) };
         {
-            let memo = shard.memo();
+            let memo = shard.memo().expect("exclusive shard writer");
             memo.put(changed).expect("first local outcome");
             assert_eq!(memo.put(entry), Err(mismatch));
         }
@@ -3762,7 +3788,7 @@ mod slab_tests {
         }
         let failed_shard = ShardOutcomes::new(heap.shared());
         {
-            let memo = failed_shard.memo();
+            let memo = failed_shard.memo().expect("exclusive shard writer");
             memo.insert(Err(FailedEntry { heads: &[want], ..failure })).expect("local failure");
             assert_eq!(memo.insert(Err(failure)), Err(OnceError::UnequalFailure { cell: dep }));
             assert_eq!(memo.put(Entry { want: dep, ..entry }), Err(OnceError::FrozenAndFailed {

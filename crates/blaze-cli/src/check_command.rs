@@ -57,10 +57,7 @@ fn invalidate_check_verify_cache(
     dir: Option<&str>,
     manifest_path: Option<&str>,
 ) {
-    if let Some(raw) = dir
-        && (blaze_fetch::remote_spec::is_any_remote_spec(raw)
-            || crate::single_file::is_script_arg(raw))
-    {
+    if dir.map_or(false, |raw| blaze_fetch::remote_spec::is_any_remote_spec(raw) || crate::single_file::is_script_arg(raw)) {
         return;
     }
     let remove_in = |root: &bstd::fs::Dir<bstd::fs::ReadWrite>| match Path::new(blaze_paths::checkout::ANSWER) {
@@ -160,12 +157,14 @@ pub(crate) fn run(
         cx, args, fs, env, net, host, clock, rng, &out_tee, &err_tee, phases, heap,
     )?)?;
     if status == Status::OK
-        && diagnostics.lock().as_ref().is_some_and(|bytes| bytes.is_empty())
-        && let Some(bytes) = output.lock().take()
-        && let Ok(mut receipt) = replay.receipt()
+        && diagnostics.lock().as_ref().map_or(false, |bytes| bytes.is_empty())
     {
-        receipt.check_output = bytes;
-        replay.store(key, &receipt, &[]);
+        if let Some(bytes) = output.lock().take() {
+            if let Ok(mut receipt) = replay.receipt() {
+                receipt.check_output = bytes;
+                replay.store(key, &receipt, &[]);
+            }
+        }
     }
     Ok(status)
 }

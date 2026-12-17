@@ -205,7 +205,7 @@ const fn max_accepted_bytes(raw_len: usize) -> usize {
 /// Returns `true` if `bytes` begins with the `BZR1` envelope magic.
 #[inline]
 pub(crate) fn is_envelope(bytes: &[u8]) -> bool {
-    bytes.get(..4).is_some_and(|head| head == MAGIC.as_slice())
+    bytes.get(..4).map_or(false, |head| head == MAGIC.as_slice())
 }
 
 /// Writes a `BZR1` header + `body` into a freshly allocated `Vec<u8, A>`.
@@ -308,7 +308,7 @@ fn decode_envelope_impl<'a, A: Allocator + Copy>(
     alloc: A,
     #[cfg(test)] plant: DecodePlant,
 ) -> Result<Decoded<'a, A>, RecordCodecError> {
-    let Some((header, body)) = stored.split_at_checked(HEADER_LEN) else {
+    let (Some(header), Some(body)) = (stored.get(..HEADER_LEN), stored.get(HEADER_LEN..)) else {
         return Err(RecordCodecError::TooShort { len: stored.len() });
     };
     let found_magic: [u8; 4] = header

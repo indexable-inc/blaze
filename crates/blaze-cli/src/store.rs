@@ -1125,7 +1125,8 @@ pub fn old_home<D: Driver>(cx: &Cx, home: &Home, root: &Dir<ReadWrite>, checkout
     checkout_root.push_str(OLD_CHECKOUT_LOOKED);
     let look = ContentId::of("blaze-cli old packs look", checkout.as_bytes());
     let mut digits = [0u8; 16];
-    let Ok(digits) = blaze_hex::encode_into(&look.0[..8], &mut digits) else { unreachable!("16 digits hold 8 bytes") };
+    let digits = blaze_hex::encode_into(&look.0[..8], &mut digits)
+        .map_err(|_| CliError::Text { what: "old checkout root id exceeds its hex buffer" })?;
     checkout_root.push_str(digits);
     let mut found = 0u32;
     let mut items: std::vec::Vec<std::string::String, Global> = std::vec::Vec::new_in(Global);
@@ -1149,30 +1150,13 @@ pub fn old_home<D: Driver>(cx: &Cx, home: &Home, root: &Dir<ReadWrite>, checkout
     }
     if !items.is_empty() {
         let noun = if items.len() == 1 { "folder" } else { "folders" };
-        struct StackBuf {
-            buf: [u8; 96],
-            len: usize,
-        }
-        impl core::fmt::Write for StackBuf {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                let bytes = s.as_bytes();
-                let take = bytes.len().min(self.buf.len().saturating_sub(self.len));
-                if let (Some(dst), Some(src)) = (self.buf.get_mut(self.len..self.len + take), bytes.get(..take)) {
-                    dst.copy_from_slice(src);
-                    self.len += take;
-                }
-                Ok(())
-            }
-        }
-        let mut sb = StackBuf { buf: [0u8; 96], len: 0 };
-        core::fmt::write(&mut sb, format_args!("{} old store {noun} unused by this blaze", items.len()))
-            .expect("StackBuf::write_str is infallible");
-        let headline = core::str::from_utf8(sb.buf.get(..sb.len).unwrap_or(&[])).unwrap_or("");
+        let frame = cx.frame();
+        let headline = bstd::mem::format_in!(frame, "{} old store {noun} unused by this blaze", items.len());
         let rows: std::vec::Vec<(&str, &str), Global> = items.iter().map(|p| (p.as_str(), "unused")).collect();
         let rendered = blaze_report::ui::Theme::PLAIN.notice_group(
             "note",
             blaze_report::palette::Token::Warning,
-            headline,
+            &headline,
             &rows,
             Some("delete when no older blaze needs them; records are rebuilt in the active store"),
         );
@@ -2483,7 +2467,7 @@ fn apply_ranged_fetched(at: u64, into: &mut [u8], fetched: blaze_http::driver::F
                 .find(|(k, _)| k.as_str().eq_ignore_ascii_case("content-range"))
                 .and_then(|(_, v)| v.as_str().trim().strip_prefix("bytes "))
                 .and_then(|v| v.split_once('-'))
-                .is_some_and(|(first, _)| first.parse::<u64>() == Ok(at));
+                .map_or(false, |(first, _)| first.parse::<u64>() == Ok(at));
             if !range_ok || body.len() > into.len() {
                 return Err(OriginError::Unreadable);
             }

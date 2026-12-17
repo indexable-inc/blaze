@@ -212,9 +212,7 @@ fn normalize(
                     return Err(Why::InvalidArgument);
                 }
             }
-            _ if let Some((flag, value)) = arg.split_once('=')
-                && PREFIX_MAPS.contains(&flag) =>
-            {
+            _ if let Some((_, value)) = arg.split_once('=').filter(|(flag, _)| PREFIX_MAPS.contains(flag)) => {
                 // The C task's canonical guest argv keys each complete map in compiler order.
                 let (from, _) = value.split_once('=').ok_or(Why::InvalidArgument)?;
                 let source = Path::new(output_path(from)?);
@@ -223,7 +221,7 @@ fn normalize(
                 }
             }
             _ if let Some(flag) = PATH_OPTIONS.iter().copied().find(|f| arg.starts_with(*f)) => {
-                let suffix = &arg[flag.len()..];
+                let suffix = arg.strip_prefix(flag).ok_or(Why::InvalidArgument)?;
                 let value = if suffix.is_empty() {
                     args.next().ok_or(Why::InvalidArgument)?
                 } else {
@@ -269,7 +267,7 @@ fn output_path(value: &str) -> Result<&str, CcBypassReason> {
 
 fn admitted_flag(arg: &str) -> bool {
     if ["-march=", "-mcpu=", "-mtune="].iter().any(|prefix| {
-        arg.strip_prefix(*prefix).is_some_and(|cpu| cpu.split('+').next() == Some("native"))
+        arg.strip_prefix(*prefix).map_or(false, |cpu| cpu.split('+').next() == Some("native"))
     }) {
         return false;
     }

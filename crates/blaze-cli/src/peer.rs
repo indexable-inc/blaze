@@ -95,15 +95,15 @@ impl bstd::error::Why for Ignore {
 /// after a serve or on a failure before one.
 fn close_server(cx: &Cx, clock: &Clock, listener: Listener, udp: Option<Datagrams>, first_conn: Option<Conn>) {
     let close_cx = cx.until(clock.after(CLOSE_WAIT));
-    if let Some(conn) = first_conn
-        && let Err(why) = conn.finish(&close_cx)
-    {
-        bstd::error::ignored(why, Ignore::SocketAtEnd);
+    if let Some(conn) = first_conn {
+        if let Err(why) = conn.finish(&close_cx) {
+            bstd::error::ignored(why, Ignore::SocketAtEnd);
+        }
     }
-    if let Some(udp) = udp
-        && let Err(why) = udp.close(&close_cx)
-    {
-        bstd::error::ignored(why, Ignore::SocketAtEnd);
+    if let Some(udp) = udp {
+        if let Err(why) = udp.close(&close_cx) {
+            bstd::error::ignored(why, Ignore::SocketAtEnd);
+        }
     }
     if let Err(why) = listener.close(&close_cx) {
         bstd::error::ignored(why, Ignore::SocketAtEnd);
@@ -526,9 +526,7 @@ fn scan_segz_dir<'a>(
                 }
                 continue;
             }
-            if let Some(hex) = name.strip_prefix("segz-")
-                && let Some(bytes) = parse_lower_hex_32(hex.as_bytes())
-            {
+            if let Some(bytes) = name.strip_prefix("segz-").and_then(|hex| parse_lower_hex_32(hex.as_bytes())) {
                 if meta.len < WIRE_MIN_LEN || meta.len > MAX_SEGZ_BYTES {
                     continue;
                 }
@@ -541,9 +539,7 @@ fn scan_segz_dir<'a>(
                 }
                 continue;
             }
-            if let Some(hex) = name.strip_prefix("seg-")
-                && let Some(bytes) = parse_lower_hex_32(hex.as_bytes())
-            {
+            if let Some(bytes) = name.strip_prefix("seg-").and_then(|hex| parse_lower_hex_32(hex.as_bytes())) {
                 if meta.len == 0 || meta.len > MAX_SEGZ_BYTES {
                     continue;
                 }
@@ -556,11 +552,10 @@ fn scan_segz_dir<'a>(
                     continue;
                 }
                 let digest = ContentId(bytes);
-                if let Ok(desc) = check_segment(buf.as_slice())
-                    && desc.namespace == Namespace::PUBLIC
-                    && desc.digest == digest
-                {
-                    index.push((digest, SegzEntry { path: rel, len: meta.len, kind: SegzKind::RawBlps }));
+                if let Ok(desc) = check_segment(buf.as_slice()) {
+                    if desc.namespace == Namespace::PUBLIC && desc.digest == digest {
+                        index.push((digest, SegzEntry { path: rel, len: meta.len, kind: SegzKind::RawBlps }));
+                    }
                 }
             }
         }
@@ -570,7 +565,7 @@ fn scan_segz_dir<'a>(
         ka.cmp(kb).then_with(|| match (ea.kind, eb.kind) {
             (SegzKind::PreEncoded, SegzKind::RawBlps) => core::cmp::Ordering::Less,
             (SegzKind::RawBlps, SegzKind::PreEncoded) => core::cmp::Ordering::Greater,
-            _ => core::cmp::Ordering::Equal,
+            (SegzKind::PreEncoded, SegzKind::PreEncoded) | (SegzKind::RawBlps, SegzKind::RawBlps) => core::cmp::Ordering::Equal,
         })
     });
     index.dedup_by_key(|(k, _)| *k);
@@ -1246,7 +1241,7 @@ fn serve_conn(
 ) {
     let mut head_buf = [0u8; MAX_REQUEST_HEAD];
     let mut got = 0usize;
-    let is_stopping = || shutdown.load(Ordering::Relaxed) || stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let is_stopping = || shutdown.load(Ordering::Relaxed) || stop.map_or(false, |flag| flag.load(Ordering::Relaxed));
 
     for req_idx in 0..KEEP_ALIVE_REQUESTS_MOST {
         if is_stopping() {
@@ -1297,7 +1292,7 @@ fn serve_conn(
             .and_then(|s| s.windows(4).position(|w| w == b"\r\n\r\n"));
         let wants_keep_alive = head_end
             .and_then(|end| head_buf.get(..end))
-            .is_some_and(request_wants_keep_alive);
+            .map_or(false, request_wants_keep_alive);
         let can_keep_alive = allow_keep_alive && wants_keep_alive && req_idx + 1 < KEEP_ALIVE_REQUESTS_MOST;
 
         // Preserve any pipelined next-request bytes past `\r\n\r\n` before reusing `head_buf`.
@@ -1330,9 +1325,7 @@ fn serve_conn(
                             let payload_len = u64::try_from(payload.len()).unwrap_or(0);
                             let head_len = write_ok_head_conn(payload_len, can_keep_alive, &mut head);
                             let head_slice = head.get(..head_len).unwrap_or(&[]);
-                            let sent = if corrupt_for_test
-                                && let Some((&first, rest)) = payload.split_first()
-                            {
+                            let sent = if let Some((&first, rest)) = payload.split_first().filter(|_| corrupt_for_test) {
                                 let flipped = [first ^ 0xff];
                                 conn.send_vectored(&send_cx, &[head_slice, &flipped, rest])
                             } else {
@@ -1391,7 +1384,7 @@ fn serve_conn(
                     };
                     sent_ok && can_keep_alive
                 }
-                _ => {
+                (None, _) | (Some(_), None) => {
                     let resp = if can_keep_alive { NOT_FOUND_KEEP_ALIVE } else { error_response(404) };
                     conn.send_all(&send_cx, resp).is_ok() && can_keep_alive
                 }
@@ -1428,7 +1421,7 @@ fn send_segz_payload(
     let payload_len = u64::try_from(payload.len()).unwrap_or(0);
     let head_len = write_ok_head_conn(payload_len, keep_alive, &mut head);
     let head_slice = head.get(..head_len).unwrap_or(&[]);
-    let sent = if corrupt_for_test && let Some((&last, init)) = payload.split_last() {
+    let sent = if let Some((&last, init)) = payload.split_last().filter(|_| corrupt_for_test) {
         let flipped = [last ^ 0x5a];
         conn.send_vectored(send_cx, &[head_slice, init, &flipped])
     } else {
@@ -1615,9 +1608,7 @@ fn serve_loop_with_cache(
     let mut failed: Option<NetKind> = None;
 
     loop {
-        if let Some(flag) = stop
-            && flag.load(Ordering::Relaxed)
-        {
+        if stop.map_or(false, |flag| flag.load(Ordering::Relaxed)) {
             break;
         }
         let now_ns = peer_now_ns(clock);
@@ -1641,11 +1632,12 @@ fn serve_loop_with_cache(
                     if let Some(have) = decode_have(raw) {
                         let mut mask = 0u32;
                         for (bit, digest) in have.iter() {
-                            if lookup_crate(index, &digest).is_some()
-                                && let Ok(shift) = u32::try_from(bit)
-                                && shift < 32
-                            {
-                                mask |= 1u32 << shift;
+                            if lookup_crate(index, &digest).is_some() {
+                                if let Ok(shift) = u32::try_from(bit) {
+                                    if shift < 32 {
+                                        mask |= 1u32 << shift;
+                                    }
+                                }
                             }
                         }
                         if mask != 0 {
@@ -1662,11 +1654,12 @@ fn serve_loop_with_cache(
                     if let Some(have) = decode_have_segz(raw) {
                         let mut mask = 0u32;
                         for (bit, digest) in have.iter() {
-                            if lookup_segz(segz_index, &digest).is_some()
-                                && let Ok(shift) = u32::try_from(bit)
-                                && shift < 32
-                            {
-                                mask |= 1u32 << shift;
+                            if lookup_segz(segz_index, &digest).is_some() {
+                                if let Ok(shift) = u32::try_from(bit) {
+                                    if shift < 32 {
+                                        mask |= 1u32 << shift;
+                                    }
+                                }
                             }
                         }
                         if mask != 0 {

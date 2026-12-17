@@ -94,11 +94,6 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// The re-read of a key a [`MemberRead::Found`] or [`DependencyRead::Found`] read under this
-/// snapshot: a snapshot's `get` is a pure read of fixed bytes (blaze-cas snapshot.rs
-/// `get_proved`: no lock, no allocation, no syscall), so it answers as the first read did.
-const REREAD_INVARIANT: &str = "INVARIANT pure-snapshot-read: this key was read Found under this snapshot, whose get is a pure read (engine_seeds.rs)";
-
 /// Where a request's bodies take their heads from: the one seam (rule 78), each tested equal
 /// (engine_check_tests.rs `engine_check_checks_bodies_from_frozen_heads`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -326,7 +321,7 @@ impl blaze_ladder::front2::program::lazy::FrozenHeadSource for StandingFrozenHea
             return None;
         }
         // Ambiguous 8-byte prefix: decline rather than guessing which crate owns `cell`.
-        if self.crates.get(from + 1).is_some_and(|next| next.prefix == prefix) {
+        if self.crates.get(from + 1).map_or(false, |next| next.prefix == prefix) {
             return None;
         }
         if !at.closed {
@@ -722,7 +717,8 @@ impl From<HeadReadFault> for crate::engine_check::EngineCheckError {
             HeadReadFault::Missing { key, snapshot_gen, source: HeadSource::Stored } => {
                 Self::StoredHeadMissing { key, snapshot_gen }
             }
-            _ => Self::HeadRecord(fault),
+            HeadReadFault::Missing { source: HeadSource::Overlay, .. } | HeadReadFault::Form(_)
+            | HeadReadFault::StoreRead { .. } => Self::HeadRecord(fault),
         }
     }
 }
@@ -907,10 +903,10 @@ impl<'p> PagedHeads<'p> {
         if facts.inline {
             return HeadEntry::None;
         }
-        if let Some((_, plan)) = self.files.iter().find(|(file, _)| *file == facts.file)
-            && !plan.iter().any(|one| one.name == name)
-        {
-            return HeadEntry::None;
+        if let Some((_, plan)) = self.files.iter().find(|(file, _)| *file == facts.file) {
+            if !plan.iter().any(|one| one.name == name) {
+                return HeadEntry::None;
+            }
         }
         if facts.failed {
             return HeadEntry::Failed;
@@ -974,6 +970,8 @@ pub(crate) struct RequestTable<'p> {
     /// Lock-free slab owning decompressed `BZR1` dependency-head `BZFZ` payloads for this Bodies
     /// phase only (lazily initialized on first compressed read, freed on drop: zero `leak_static`).
     decoded_deps: OnceLock<crate::engine_heads_once::SliceSlab<u8>>,
+    /// A snapshot refusal on a second lookup must fail the request before sealing.
+    reread_fault: OnceLock<HeadReadFault>,
     fresh: blaze_core::SharedMap<ContentId, Fresh, SharedAlloc<'static>>,
     /// Every cell asked that no head task's record answered.
     read: blaze_core::SharedSet<ContentId, SharedAlloc<'static>>,
@@ -1123,6 +1121,7 @@ impl<'p> RequestTable<'p> {
             taken: blaze_core::SharedSetBy::new_in("engine.member heads taken", shared),
             dependencies: blaze_core::SharedMapBy::new_in("engine.dependency head records read", shared),
             decoded_deps: OnceLock::new(),
+            reread_fault: OnceLock::new(),
             fresh: blaze_core::SharedMap::new_in("engine.frozen heads, made this request", shared),
             read: blaze_core::SharedSet::new_in("engine.heads not in the head tasks' records, read", shared),
             first_failed: blaze_core::SharedMap::new_in("engine.heads whose first freeze failed, with their reasons", shared),
@@ -1146,17 +1145,27 @@ impl<'p> RequestTable<'p> {
         let MemberRead::Found { key, at, len } = read else { return None };
         let bytes = match self.world.as_ref().and_then(|world| world.head(key)) {
             Some(payload) => payload,
-            None => match self.snapshot.get(&blaze_cas::Key(key.0)) {
-                Ok(bytes) => bytes?,
-                Err(err) => panic!("{REREAD_INVARIANT}: {err}"),
-            },
+            None => self.reread(key, false)?,
         };
-        let bytes = bytes.get(at..at + len)?;
+        let Some(bytes) = at.checked_add(len).and_then(|end| bytes.get(at..end)) else {
+            self.reread_fault.get_or_init(|| HeadReadFault::Form("member head range changed on reread"));
+            return None;
+        };
         let taken = self.taken.pin();
         if !taken.contains(&id) {
             taken.insert(id);
         }
         Some(bytes)
+    }
+
+    fn reread(&self, key: Key, dependency: bool) -> Option<&[u8]> {
+        let fault = match self.snapshot.get(&blaze_cas::Key(key.0)) {
+            Ok(Some(bytes)) => return Some(bytes),
+            Ok(None) => HeadReadFault::Form("a previously read head disappeared from the snapshot"),
+            Err(why) => HeadReadFault::StoreRead { dependency, key, why: crate::front_load::store_refusal(key, why) },
+        };
+        self.reread_fault.get_or_init(|| fault);
+        None
     }
 
     fn member_bytes(&self, key: Key, source: HeadSource) -> Result<&[u8], HeadReadFault> {
@@ -1177,7 +1186,9 @@ impl<'p> RequestTable<'p> {
                 return Err("a member head record does not read as a whole record".into());
             };
             if view.name == name {
-                return Ok((key, view.payload.as_ptr() as usize - bytes.as_ptr() as usize, view.payload));
+                let base = (view.payload.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)
+                    .ok_or("invalid member payload offset")?;
+                return Ok((key, base, view.payload));
             }
             if view.name != Name::new(Kind::Signature, view.source) {
                 return Err("a member head record identifies another task".into());
@@ -1196,10 +1207,10 @@ impl<'p> RequestTable<'p> {
             }
             let view = ItemShardView::from_bytes(frame).map_err(|_| "invalid workspace member head shard")?;
             let count = view.header().item_count;
-            let mut offsets = ShardOffsets::with_capacity_in(count as usize, self.heap.shared());
+            let mut offsets = ShardOffsets::with_capacity_in(usize::try_from(count).map_err(|_| "invalid member head count")?, self.heap.shared());
             for row in 0..count {
                 let item = view.item(row).ok_or("missing row in validated workspace member head shard")?;
-                let at = item.payload.as_ptr() as usize - frame.as_ptr() as usize;
+                let at = (item.payload.as_ptr() as usize).checked_sub(frame.as_ptr() as usize).ok_or("invalid shard offset")?;
                 offsets.push((item.key.0, at, item.payload.len()));
             }
             Ok(offsets)
@@ -1207,8 +1218,9 @@ impl<'p> RequestTable<'p> {
         let id = item_key_from_content_id(name.subject);
         let row = index.binary_search_by_key(&id.0, |item| item.0)
             .map_err(|_| HeadReadFault::Form("member head missing from its workspace shard"))?;
-        let (_, at, len) = index[row];
-        Ok((key, at, &frame[at..at + len]))
+        let &(_, at, len) = index.get(row).ok_or("invalid member head row")?;
+        let bytes = at.checked_add(len).and_then(|end| frame.get(at..end)).ok_or("invalid member head range")?;
+        Ok((key, at, bytes))
     }
 
     /// Member cell `id` looked up in its entry's head task's record (module docs), for a reader
@@ -1228,10 +1240,16 @@ impl<'p> RequestTable<'p> {
             return MemberRead::Lacked(Lack::NoCell);
         }
         match run_of(payload, id.cell) {
-            Ok(Some((from, len))) => match FrozenHead::read(&payload[from..from + len]) {
-                Ok(_) => MemberRead::Found { key, at: base + from, len },
-                Err(_) => MemberRead::Bad("a head task's frozen head does not read (engine_seeds.rs `RequestTable::read_member`)".into()),
-            },
+            Ok(Some((from, len))) => {
+                let Some(at) = base.checked_add(from) else { return MemberRead::Bad("member head offset overflow".into()) };
+                let Some(run) = from.checked_add(len).and_then(|end| payload.get(from..end)) else {
+                    return MemberRead::Bad("invalid member head run".into());
+                };
+                match FrozenHead::read(run) {
+                    Ok(_) => MemberRead::Found { key, at, len },
+                    Err(_) => MemberRead::Bad("a head task's frozen head does not read (engine_seeds.rs RequestTable::read_member)".into()),
+                }
+            }
             // No run of the cell: when the task froze under other units only, the reader's
             // unit is one no run covers (a typed refusal at the publish, `StretchHeads`).
             Ok(None) => match Units::other_than(payload, unit) {
@@ -1262,10 +1280,7 @@ impl<'p> RequestTable<'p> {
         };
         match read {
             DependencyRead::Mounted => self.globals.as_ref()?.get(names_at, key)?.get(KEY_BYTES..),
-            DependencyRead::Found => match self.snapshot.get(&blaze_cas::Key(key.0)) {
-                Ok(bytes) => bytes.and_then(|bytes| bytes.get(KEY_BYTES..)),
-                Err(err) => panic!("{REREAD_INVARIANT}: {err}"),
-            },
+            DependencyRead::Found => self.reread(key, true)?.get(KEY_BYTES..),
             DependencyRead::FoundDecoded(slice) => self.decoded_deps.get().map(|slab| slab.get(slice)),
             DependencyRead::Absent | DependencyRead::Bad(_) => None,
         }
@@ -1425,6 +1440,9 @@ impl<'p> RequestTable<'p> {
         // Keep the lowest key in each failure class. Shard iteration and
         // insertion order can change with the workers' arrival order.
         use crate::engine_check::EngineCheckError;
+        if let Some(&why) = self.reread_fault.get() {
+            return Err(EngineCheckError::from(why).into());
+        }
         let mut member_error: Option<(bool, CellId, HeadReadFault)> = None;
         for (&id, read) in self.members.pin().iter() {
             let read = read.get().ok_or(EngineCheckError::HeadRecord(HeadReadFault::Form("incomplete member head read at merge")))?;
@@ -1574,16 +1592,19 @@ pub(crate) fn each_run(payload: &[u8], each: &mut dyn FnMut(&[u8], &[u8], usize,
     let (runs, _) = runs_from(payload)?;
     let mut at = 0usize;
     while at < runs.len() {
-        let cell_at = at + WANT_BYTES;
-        let len_at = cell_at + CELL_BYTES;
-        let (Some(want), Some(this), Some(len)) = (runs.get(at..cell_at), runs.get(cell_at..len_at), runs.get(len_at..len_at + 4)) else { return Err(MALFORMED) };
-        let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
-        let from = len_at + 4;
-        if runs.get(from..from + len).is_none() {
+        let cell_at = at.checked_add(WANT_BYTES).ok_or(MALFORMED)?;
+        let len_at = cell_at.checked_add(CELL_BYTES).ok_or(MALFORMED)?;
+        let from = len_at.checked_add(4).ok_or(MALFORMED)?;
+        let want = runs.get(at..cell_at).ok_or(MALFORMED)?;
+        let this = runs.get(cell_at..len_at).ok_or(MALFORMED)?;
+        let raw = runs.get(len_at..from).ok_or(MALFORMED)?.try_into().map_err(|_| MALFORMED)?;
+        let len = usize::try_from(u32::from_le_bytes(raw)).map_err(|_| MALFORMED)?;
+        let end = from.checked_add(len).ok_or(MALFORMED)?;
+        if end > runs.len() {
             return Err(MALFORMED);
         }
         each(want, this, from, len);
-        at = from + len;
+        at = end;
     }
     Ok(())
 }
@@ -1812,7 +1833,7 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
                 // through the canonical `.rs` slot has a different FileItems name.
                 let (stem, ext) = match crate::sweep::module_slot_stem(path) {
                     Some(stem) if Name::file(path.as_bytes()) != slot => (stem, ".rs"),
-                    _ => (path, ""),
+                    Some(_) | None => (path, ""),
                 };
                 self.no_cell(cell, format_args!("{why} for covering {entry} in `{path}` (slot `{stem}{ext}`, {slot})"))
             }
@@ -1971,12 +1992,12 @@ impl<'t> RequestHeads for StretchHeads<'t, '_, '_> {
             }
             Placed::Dependency => {
                 self.table.publish(cell, krate, bytes)?;
-                if let Some(lent) = self.table.fresh_of(cell)
-                    && let Ok(frozen) = FrozenHead::read(lent)
-                {
-                    let mut memo = self.memo.borrow_mut();
-                    if memo.len() < MOST_CELLS {
-                        memo.insert(want_bytes(cell), CachedKnown::Head(frozen));
+                if let Some(lent) = self.table.fresh_of(cell) {
+                    if let Ok(frozen) = FrozenHead::read(lent) {
+                        let mut memo = self.memo.borrow_mut();
+                        if memo.len() < MOST_CELLS {
+                            memo.insert(want_bytes(cell), CachedKnown::Head(frozen));
+                        }
                     }
                 }
                 Ok(())

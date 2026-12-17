@@ -214,7 +214,7 @@ fn glob_match(pat: &[u8], text: &[u8]) -> bool {
                 p += 1;
                 star_t = t;
             }
-            _ => {
+            Some(_) | None => {
                 if let Some(sp) = star_p {
                     p = sp + 1;
                     star_t += 1;
@@ -331,7 +331,7 @@ impl<'a> WorkspaceUnits<'a> {
     fn pack<'b>(members: &[(Name, Made<'_>)], source: ContentId) -> Result<Scratch<'b, u8>, CliError> using alloc: Alloc<'b> {
         let overflow = || CliError::Text { what: "the packed workspace units exceed the record's size limit" };
         let count = u32::try_from(members.len()).map_err(|_| overflow())?;
-        let directory_end = Self::directory_end(count as usize).ok_or_else(overflow)?;
+        let directory_end = Self::directory_end(members.len()).ok_or_else(overflow)?;
         let mut order = Scratch::with_capacity(members.len());
         order.extend_from_iter(members.iter());
         order.sort_unstable_by_key(|(name, _)| *name);
@@ -371,7 +371,7 @@ impl<'a> WorkspaceUnits<'a> {
             return Err(Self::error(0, WireWhy::Magic));
         }
         let count = bytes.get(4..8).ok_or_else(|| Self::error(4, WireWhy::Short))?;
-        let count = u32::from_le_bytes(count.try_into().expect("four bytes"));
+        let count = u32::from_le_bytes(count.try_into().map_err(|_| Self::error(4, WireWhy::Short))?);
         let end = Self::directory_end(count as usize).filter(|&end| end <= bytes.len())
             .ok_or_else(|| Self::error(4, WireWhy::Count(count)))?;
         let packed = Self { directory: &bytes[8..end], slab: &bytes[end..] };
@@ -379,10 +379,10 @@ impl<'a> WorkspaceUnits<'a> {
         let mut prev_end = 0;
         for (i, row) in packed.directory.chunks_exact(Self::ROW).enumerate() {
             let subject = &row[..32];
-            if prev_subject.is_some_and(|prev| prev >= subject) {
+            if prev_subject.map_or(false, |prev| prev >= subject) {
                 return Err(Self::error(8 + i * Self::ROW, WireWhy::Unsorted));
             }
-            let to = Self::end(row);
+            let to = Self::end(row)?;
             if to <= prev_end || to > packed.slab.len() {
                 return Err(Self::error(8 + i * Self::ROW + 64, WireWhy::Short));
             }
@@ -399,12 +399,14 @@ impl<'a> WorkspaceUnits<'a> {
         self.directory.len() / Self::ROW
     }
 
-    fn row(self, idx: MemberIdx) -> &'a [u8] {
-        &self.directory[idx.0 * Self::ROW..(idx.0 + 1) * Self::ROW]
+    fn row(self, idx: MemberIdx) -> Option<&'a [u8]> {
+        let start = idx.0.checked_mul(Self::ROW)?;
+        self.directory.get(start..start.checked_add(Self::ROW)?)
     }
 
-    fn end(row: &[u8]) -> usize {
-        u32::from_le_bytes(row[64..].try_into().expect("four bytes")) as usize
+    fn end(row: &[u8]) -> Result<usize, WireError> {
+        let bytes = row.get(64..).and_then(|end| end.try_into().ok()).ok_or_else(|| Self::error(64, WireWhy::Short))?;
+        Ok(u32::from_le_bytes(bytes) as usize)
     }
 
     pub(crate) fn index(self, name: Name) -> Option<MemberIdx> {
@@ -415,7 +417,7 @@ impl<'a> WorkspaceUnits<'a> {
         let mut hi = self.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.row(MemberIdx(mid))[..32].cmp(&name.subject.0) {
+            match self.row(MemberIdx(mid))?.get(..32)?.cmp(&name.subject.0) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Some(MemberIdx(mid)),
@@ -424,18 +426,23 @@ impl<'a> WorkspaceUnits<'a> {
         None
     }
 
-    pub(crate) fn out(self, idx: MemberIdx) -> ContentId {
-        ContentId(self.row(idx)[32..64].try_into().expect("a content id"))
+    pub(crate) fn out(self, idx: MemberIdx) -> Result<ContentId, WireError> {
+        let digest = self.row(idx).and_then(|row| row.get(32..64)).ok_or_else(|| Self::error(32, WireWhy::Short))?;
+        Ok(ContentId(digest.try_into().map_err(|_| Self::error(32, WireWhy::Short))?))
     }
 
     pub(crate) fn member(self, idx: MemberIdx) -> Result<blaze_drive::record::WholeView<'a>, WireError> {
-        let row = self.row(idx);
-        let start = idx.0.checked_sub(1).map_or(0, |prev| Self::end(self.row(MemberIdx(prev))));
-        let member = blaze_drive::record::open(&self.slab[start..Self::end(row)])?;
+        let row = self.row(idx).ok_or_else(|| Self::error(8, WireWhy::Short))?;
+        let start = match idx.0.checked_sub(1) {
+            Some(prev) => Self::end(self.row(MemberIdx(prev)).ok_or_else(|| Self::error(8, WireWhy::Short))?)?,
+            None => 0,
+        };
+        let bytes = self.slab.get(start..Self::end(row)?).ok_or_else(|| Self::error(start, WireWhy::Short))?;
+        let member = blaze_drive::record::open(bytes)?;
         match member {
             blaze_drive::record::Stored::Whole(member)
-                if member.name.kind == blaze_drive::Kind::Units && member.name.subject.0 == row[..32] && member.out == self.out(idx) => Ok(member),
-            _ => Err(Self::error(start, WireWhy::Magic)),
+                if member.name.kind == blaze_drive::Kind::Units && member.name.subject.0 == row[..32] && member.out == self.out(idx)? => Ok(member),
+            blaze_drive::record::Stored::Whole(_) | blaze_drive::record::Stored::Shape(_) => Err(Self::error(start, WireWhy::Magic)),
         }
     }
 }
@@ -653,7 +660,7 @@ pub fn lay_with_manifest<'f, 'l>(
                     }
                 };
                 let member_policy = MemberPolicy { gate, warnings_as_errors: workspace_policy.warnings_as_errors };
-                let made = member_units(Name::manifest(paths.text(id).as_bytes()), member, texts.text(id), toolchain, member_policy, (&units.members[..], &listed[..]), frame);
+                let made = member_units(Name::manifest(paths.text(id).as_bytes()), member, texts.text(id), toolchain, member_policy, (&units.members[..], &listed[..]), frame)?;
                 listed[k] = Some((made.name, member_source(&made)));
                 made_of[k] = Some(made);
             }
@@ -683,7 +690,13 @@ pub fn lay_with_manifest<'f, 'l>(
                 LayoutError::BlazeEditionProcMacro { package, .. } => {
                     made.find(BLAZE_EDITION_PROC_MACRO, at, &[package.as_str()]);
                 }
-                _ => made.find(UNREAD, at, &[refusal(&error, frame).as_str()]),
+                LayoutError::Expected { .. } | LayoutError::NoPackageName { .. } | LayoutError::NotARoot { .. }
+                | LayoutError::Edition { .. } | LayoutError::NotInherited { .. } | LayoutError::OutsideAnchor { .. }
+                | LayoutError::Pattern { .. } | LayoutError::RecursiveGlob { .. } | LayoutError::NoTargetFile { .. }
+                | LayoutError::AmbiguousTarget { .. } | LayoutError::GitReferences { .. } | LayoutError::GitAndPath { .. }
+                | LayoutError::Underscored { .. } | LayoutError::Target { .. } | LayoutError::DuplicateName { .. }
+                | LayoutError::Toml { .. } | LayoutError::NoManifest { .. } | LayoutError::NotAPackage { .. }
+                | LayoutError::NotAMember { .. } => made.find(UNREAD, at, &[refusal(&error, frame).as_str()]),
             };
             match manifest.filter(|id| *id != 0 && (*id as usize) < present.len() && present[*id as usize]) {
                 None => emit(&mut root_made),
@@ -709,7 +722,7 @@ pub fn lay_with_manifest<'f, 'l>(
     let lock_path = lock_path_for(lock_dir, frame);
     let has_external_path_pkgs = match manifest_reach.as_ref() {
         Some(reach) => reach.paths.iter().any(|&reached| reached),
-        None => laid_units.as_ref().is_some_and(|u| !u.path_packages.is_empty()),
+        None => laid_units.as_ref().map_or(false, |u| !u.path_packages.is_empty()),
     };
     let mut text = Bytes::new_in(frame, "Cargo.lock");
     let lock_text: Option<&[u8]> = match &facts {
@@ -751,7 +764,7 @@ pub fn lay_with_manifest<'f, 'l>(
                 None
             }
         },
-        _ => None,
+        (None, _) | (Some(_), None) => None,
     };
     if let Some(units) = &laid_units {
         emit_macro_files(&cx, root, stamps, units, lock.as_ref(), parts.as_ref(), rows, frame)?;
@@ -822,9 +835,8 @@ fn reachable_for_selected_packages<'a, 'f>(
     let mut stack: Vec<(bool, usize, bool), &Frame> = Vec::new_in(frame);
     let mut root_count = 0usize;
     for (idx, m) in units.members.iter().enumerate() {
-        if selected.iter().any(|sel| package_selector_matches(sel, m.name.as_str()))
-            && let Some(slot) = reach_members.get_mut(idx)
-        {
+        if selected.iter().any(|sel| package_selector_matches(sel, m.name.as_str())) {
+            let slot = reach_members.get_mut(idx)?;
             *slot = true;
             if let Some(rslot) = root_members.get_mut(idx) {
                 *rslot = true;
@@ -853,9 +865,7 @@ fn reachable_for_selected_packages<'a, 'f>(
 
     let push_checkout = |is_path: bool, idx: usize, reach_m: &mut [bool], reach_p: &mut [bool], stk: &mut Vec<(bool, usize, bool), &Frame>| {
         let slot = if is_path { reach_p.get_mut(idx) } else { reach_m.get_mut(idx) };
-        if let Some(slot) = slot
-            && !*slot
-        {
+        if let Some(slot) = slot.filter(|slot| !**slot) {
             *slot = true;
             stk.push((is_path, idx, false));
         }
@@ -885,13 +895,14 @@ fn reachable_for_selected_packages<'a, 'f>(
                             push_checkout(false, m_idx, &mut reach_members, &mut reach_paths, &mut stack);
                         }
                     }
-                    _ => {
+                    Source::Registry { .. } | Source::Git { .. } | Source::Outside(_) => {
                         if let (Some(lockfile), Some(lpkg)) = (lock, lock_pkg) {
                             for &child in lpkg.deps.iter() {
-                                if lockfile.lock.packages.get(child.index()).is_some_and(|p| p.name.as_str() == dep.package.as_str())
-                                    && let Some(slot) = seen_lock.get_mut(child.index())
-                                    && !*slot
-                                {
+                                if lockfile.lock.packages.get(child.index()).map_or(false, |p| p.name.as_str() == dep.package.as_str()) {
+                                    let slot = seen_lock.get_mut(child.index())?;
+                                    if *slot {
+                                        continue;
+                                    }
                                     *slot = true;
                                     lock_stack.push(child);
                                 }
@@ -913,13 +924,9 @@ fn reachable_for_selected_packages<'a, 'f>(
                 }
                 continue;
             }
-            if let Some(lockfile) = lock
-                && let Some(pkg) = lockfile.lock.packages.get(id.index())
-            {
+            if let Some(pkg) = lock.and_then(|lockfile| lockfile.lock.packages.get(id.index())) {
                 for &dep in pkg.deps.iter() {
-                    if let Some(slot) = seen_lock.get_mut(dep.index())
-                        && !*slot
-                    {
+                    if let Some(slot) = seen_lock.get_mut(dep.index()).filter(|slot| !**slot) {
                         *slot = true;
                         lock_stack.push(dep);
                     }
@@ -979,7 +986,7 @@ fn emit_macro_files<'a>(
                     push_pkg(false, idx, seen, stack);
                 }
             }
-            _ => {}
+            Source::Registry { .. } | Source::Git { .. } | Source::Outside(_) => {}
         }
     };
     for (idx, m) in units.members.iter().enumerate() {
@@ -1042,9 +1049,7 @@ fn emit_macro_files<'a>(
         seen_lock.resize(pkg_count, false);
         let mut lock_stack: Vec<blaze_manifest::lock::LockId, &Frame> = Vec::new_in(frame);
         let push_lock = |id: blaze_manifest::lock::LockId, seen: &mut [bool], stack: &mut Vec<blaze_manifest::lock::LockId, &Frame>| {
-            if let Some(slot) = seen.get_mut(id.index())
-                && !*slot
-            {
+            if let Some(slot) = seen.get_mut(id.index()).filter(|slot| !**slot) {
                 *slot = true;
                 stack.push(id);
             }
@@ -1120,7 +1125,7 @@ fn emit_macro_files<'a>(
                     continue;
                 }
                 for &child in lock_pkg.deps.iter() {
-                    if lock.packages.get(child.index()).is_some_and(|p| p.name.as_str() == dep.package.as_str()) {
+                    if lock.packages.get(child.index()).map_or(false, |p| p.name.as_str() == dep.package.as_str()) {
                         push_lock(child, &mut build_seen, &mut build_lock_stack);
                     }
                 }
@@ -1163,9 +1168,7 @@ fn emit_macro_files<'a>(
         }
         if whole_dirs.contains(dir) {
             crate::macro_files::read_row(cx, root, stamps, dir, rows, frame)?;
-        } else if member_in_scope(idx)
-            && let Some(build) = &pkg.build
-        {
+        } else if let Some(build) = pkg.build.as_ref().filter(|_| member_in_scope(idx)) {
             let rel = if dir.is_empty() {
                 build.root.as_str()
             } else {
@@ -1181,9 +1184,7 @@ fn emit_macro_files<'a>(
         }
         if whole_dirs.contains(dir) {
             crate::macro_files::read_row(cx, root, stamps, dir, rows, frame)?;
-        } else if path_in_scope(idx)
-            && let Some(build) = &pkg.build
-        {
+        } else if let Some(build) = pkg.build.as_ref().filter(|_| path_in_scope(idx)) {
             let rel = if dir.is_empty() {
                 build.root.as_str()
             } else {
@@ -1334,7 +1335,7 @@ fn enclosing_script_workspace<'f>(
         let relative = dir[ancestor.len()..].trim_start_matches('/');
         if sweep::stat_checkout_entry(cx, root, path)?.is_some()
             && with_script_manifest(cx, root, path, frame, |doc| {
-                doc.root().get("workspace").is_some_and(|ws| !crate::run_package::left_out(&ws, relative))
+                doc.root().get("workspace").map_or(false, |ws| !crate::run_package::left_out(&ws, relative))
             })?
         {
             return Ok(path);
@@ -1527,7 +1528,7 @@ fn closure_digests<'a, 'f>(
         }
     }
     for &dir in needed_dirs.iter() {
-        let copied = standing_followed.is_some_and(|followed| crate::macro_files::copy_standing_rows(followed, dir, rows, frame));
+        let copied = standing_followed.map_or(false, |followed| crate::macro_files::copy_standing_rows(followed, dir, rows, frame));
         if !copied {
             crate::macro_files::read_row_with_flags(cx, root, stamps, dir, sweep::POST_GRAPH_MACRO, rows, frame)?;
         }
@@ -1600,7 +1601,7 @@ fn member_source(made: &Made<'_>) -> ContentId {
 fn member_deps<'m, 'a>(member: &'m layout::Member<'a>) -> impl Iterator<Item = (usize, &'m layout::Dependency<'a>)> + 'm {
     member.dependencies.iter().filter(|dep| dep.kind != layout::DepKind::Dev).filter_map(|dep| match dep.source {
         Source::Member(to) => Some((to, dep)),
-        _ => None,
+        Source::Path(_) | Source::Registry { .. } | Source::Git { .. } | Source::Outside(_) => None,
     })
 }
 
@@ -1777,7 +1778,7 @@ fn std_look<'m>(policy: &WorkspacePolicy<'_>, member: &'m layout::Member<'_>, be
     if policy.allows_rust(member.name.as_str()) {
         return StdLook::Decided(StdGate::Met(StdMet::Allowed));
     }
-    let pure_proc_macro = member.lib.as_ref().is_some_and(|lib| lib.proc_macro) && member.bins.is_empty() && member.extras.is_empty();
+    let pure_proc_macro = member.lib.as_ref().map_or(false, |lib| lib.proc_macro) && member.bins.is_empty() && member.extras.is_empty();
     if pure_proc_macro {
         return StdLook::Decided(StdGate::Met(StdMet::ProcMacro));
     }
@@ -1786,7 +1787,7 @@ fn std_look<'m>(policy: &WorkspacePolicy<'_>, member: &'m layout::Member<'_>, be
     }
     match &member.lib {
         Some(lib) if !lib.proc_macro && member.bins.is_empty() => StdLook::Root { root: lib.root.as_str(), below },
-        _ => StdLook::Decided(StdGate::NotMet),
+        Some(_) | None => StdLook::Decided(StdGate::NotMet),
     }
 }
 
@@ -1873,9 +1874,7 @@ fn below_bstd<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<bool,
     // Bounded: a member is pushed only when it is marked, and marked once.
     while let Some(at) = stack.pop() {
         for (to, _) in member_deps(&members[at]) {
-            if let Some(slot) = below.get_mut(to)
-                && !*slot
-            {
+            if let Some(slot) = below.get_mut(to).filter(|slot| !**slot) {
                 *slot = true;
                 stack.push(to);
             }
@@ -2007,7 +2006,7 @@ fn member_units<'f>(
     policy: MemberPolicy,
     (members, listed): (&[layout::Member<'_>], &[Option<(Name, ContentId)>]),
     frame: &'f Frame,
-) -> Made<'f> {
+) -> Result<Made<'f>, CliError> {
     let mut made = Made::new_in(name, frame);
     let edition = crate::work::FileEdition::of_package(member.edition).byte();
     // Every crate root the graph makes a unit of is a part: the library, the binaries, and the
@@ -2020,7 +2019,7 @@ fn member_units<'f>(
             continue;
         }
         made.parts.push(Part { name: file, locate: Locate::File { edition }, place: 0 });
-        made.path(file, root.as_bytes(), false);
+        made.path(file, root.as_bytes(), false).map_err(|what| CliError::Text { what })?;
     }
     // Each workspace member it depends on, once (a dependency written in two tables is one
     // part): `run`'s closure follows these from the program's package (blaze-drive run_scope.rs).
@@ -2068,7 +2067,7 @@ fn member_units<'f>(
             continue;
         }
         if crate::graph::toolchain_line(member.edition.is_blaze(), dep.name.as_str(), dep.package.as_str()) {
-            made.find(TOOLCHAIN_NAMED, whole_line(text, dep.span), &[dep.name.as_str()]);
+            made.find(TOOLCHAIN_NAMED, whole_line(text, dep.span)?, &[dep.name.as_str()]);
             continue;
         }
         if member.edition.is_blaze() && dep.is_external_normal() {
@@ -2122,18 +2121,19 @@ fn member_units<'f>(
         out.update(&[std, u8::from(given.proc_macro)]).update(given.prelude.module().as_bytes());
     }
     made.out = out.finish();
-    made
+    Ok(made)
 }
 
 /// The lines `span` is on, from the first's start through the last's newline (or the text's
 /// end): what deleting the dependency removes.
-fn whole_line(text: &str, span: Span) -> (u32, u32) {
+fn whole_line(text: &str, span: Span) -> Result<(u32, u32), CliError> {
     let bytes = text.as_bytes();
     let start = (span.start as usize).min(bytes.len());
     let end = (span.end as usize).clamp(start, bytes.len());
     let first = bytes[..start].iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
     let last = bytes[end..].iter().position(|b| *b == b'\n').map_or(bytes.len(), |at| end + at + 1);
-    (first as u32, last as u32)
+    let overflow = |_| CliError::Text { what: "manifest line exceeds the u32 finding span limit" };
+    Ok((u32::try_from(first).map_err(overflow)?, u32::try_from(last).map_err(overflow)?))
 }
 
 /// The outline's edition of a Rust edition (also what `blaze why` outlines a member's file
@@ -2219,7 +2219,7 @@ mod tests {
         assert_eq!(packed.len(), members.len());
         for (name, made) in members.iter() {
             let idx = packed.index(*name).expect("member index");
-            assert_eq!(packed.out(idx), made.out);
+            assert_eq!(packed.out(idx).expect("member digest"), made.out);
             let record = packed.member(idx).expect("whole member units");
             assert_eq!(record.name, *name);
             assert_eq!(record.source, source);
@@ -2233,8 +2233,8 @@ mod tests {
         let edited = WorkspaceUnits::open(&edited).expect("whole edited units");
         let unchanged = packed.index(members[1].0).expect("unchanged member");
         let changed = packed.index(members[0].0).expect("changed member");
-        assert_eq!(packed.out(unchanged), edited.out(unchanged));
-        assert_ne!(packed.out(changed), edited.out(changed));
+        assert_eq!(packed.out(unchanged).expect("original digest"), edited.out(unchanged).expect("edited digest"));
+        assert_ne!(packed.out(changed).expect("original digest"), edited.out(changed).expect("edited digest"));
     }
 
     /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
@@ -2712,7 +2712,7 @@ mod tests {
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             let packed = with alloc = alloc { WorkspaceUnits::pack(&laid.members, source) }.expect("pack members");
             let members = WorkspaceUnits::open(&packed).expect("BWU1");
-            let member_out = members.out(members.index(Name::manifest(format!("{dir}/app/Cargo.toml").as_bytes())).expect("app"));
+            let member_out = members.out(members.index(Name::manifest(format!("{dir}/app/Cargo.toml").as_bytes())).expect("app")).expect("app digest");
             let lock = laid.lock.as_ref().expect("lock");
             let target = || TargetDesc::new(TRIPLE, Vec::new_in(heap.alloc()), heap.alloc());
             let graph = crate::graph::Graph::new(laid.parts.take().expect("graph parts"), lock, source, target(), target(), false, heap, frame);

@@ -272,10 +272,10 @@ impl Drop for PhaseMem<'_> {
             let committed = u64::try_from(root.reset()).unwrap_or(u64::MAX);
             self.request.dropped.fetch_add(1, Ordering::AcqRel);
             self.request.returned.fetch_add(committed, Ordering::AcqRel);
-            if let Ok(mut slot) = self.request.phase_spare.try_borrow_mut()
-                && slot.is_none()
-            {
-                *slot = Some(root);
+            if let Ok(mut slot) = self.request.phase_spare.try_borrow_mut() {
+                if slot.is_none() {
+                    *slot = Some(root);
+                }
             }
         }
     }

@@ -337,23 +337,29 @@ fn hydrate_fleet_pgo<D: Driver>(
         if &header[..8] != b"BZFLPG02" || bytes.len() > (16 << 20) {
             return Err("fleet snapshot magic or length is invalid");
         }
-        let pgo_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        let count = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let pgo_len = usize::try_from(u32::from_le_bytes(header[8..12].try_into().map_err(|_| "invalid fleet field")?))
+            .map_err(|_| "fleet length exceeds address space")?;
+        let count = u32::from_le_bytes(header[12..16].try_into().map_err(|_| "invalid fleet field")?);
         if count == 0 || count > 4096 {
             return Err("fleet snapshot code record count is invalid");
         }
-        let pgo_rec = CasKey(ContentId(header[16..48].try_into().unwrap()));
-        let (pgo, mut rest) = bytes[48..].split_at_checked(pgo_len).ok_or("fleet PGO is truncated")?;
+        let pgo_rec = CasKey(ContentId(header[16..48].try_into().map_err(|_| "invalid fleet field")?));
+        let payload = bytes.get(48..).ok_or("fleet PGO is truncated")?;
+        let pgo = payload.get(..pgo_len).ok_or("fleet PGO is truncated")?;
+        let mut rest = payload.get(pgo_len..).ok_or("fleet PGO is truncated")?;
         crate::pgo_store::verify_pgo_record(pgo_rec, pgo, alloc).map_err(|_| "fleet BPG3 record failed verification")?;
         let mut previous = None;
         for _ in 0..count {
             let row = rest.first_chunk::<68>().ok_or("fleet code record header is truncated")?;
-            let ptr = CasKey(ContentId(row[..32].try_into().unwrap()));
-            let rec = CasKey(ContentId(row[32..64].try_into().unwrap()));
-            let len = u32::from_le_bytes(row[64..68].try_into().unwrap()) as usize;
-            let (code, tail) = rest[68..].split_at_checked(len).ok_or("fleet code record is truncated")?;
+            let ptr = CasKey(ContentId(row[..32].try_into().map_err(|_| "invalid fleet field")?));
+            let rec = CasKey(ContentId(row[32..64].try_into().map_err(|_| "invalid fleet field")?));
+            let len = usize::try_from(u32::from_le_bytes(row[64..68].try_into().map_err(|_| "invalid fleet field")?))
+                .map_err(|_| "fleet length exceeds address space")?;
+            let payload = rest.get(68..).ok_or("fleet code record is truncated")?;
+            let code = payload.get(..len).ok_or("fleet code record is truncated")?;
+            let tail = payload.get(len..).ok_or("fleet code record is truncated")?;
             let binding = fleet_binding(ptr, code, isa, alloc)?;
-            if previous.is_some_and(|prior| prior >= ptr.0) || rec != binding.rec {
+            if previous.map_or(false, |prior| prior >= ptr.0) || rec != binding.rec {
                 return Err("fleet Tier-1 record failed verification");
             }
             previous = Some(ptr.0);
@@ -1019,7 +1025,10 @@ fn root_worker_put<D: Driver>(
     let wrote = match lent.put(&key, ns, ReservedTag::Drive.tag(), bytes).map_err(OwnError::WorkerStore)? {
         Put::Written => true,
         Put::Same => false,
-        Put::Other => unreachable!("Lent::put returns LentError::TwoValues on conflict"),
+        Put::Other => return Err(OwnError::WorkerStore(LentError::Store {
+            doing: "saving a code record",
+            why: blaze_keyed::store::StoreError::Unfinished { what: "record put reported a conflict without its details" },
+        })),
     };
     match class {
         CodeClass::Program => program.push(key),
@@ -1488,7 +1497,7 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     let mut active = *builder;
     active.producer = pgo_keys.producer();
     let machine = opt_machine(builder.isa);
-    let img_key = checked_opt_image_key(crate::producers::lto_producer_id(&active), machine.features, crate::boot_image::ImageKey::full(
+    let img_key = checked_opt_image_key(crate::producers::lto_producer_id(&active).map_err(OwnError::WarmPlan)?, machine.features, crate::boot_image::ImageKey::full(
         &today.certificate,
         today_head,
         held_bytes,
@@ -1608,7 +1617,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 let origin = slot.borrow();
                 let Some(origin) = origin.as_ref() else { return Ok(false); };
                 let mut pull = |features| {
-                    let key = fleet_snapshot_key(program, builder.isa, features, crate::producers::lto_producer_id(&fleet_builder));
+                    let key = fleet_snapshot_key(program, builder.isa, features, crate::producers::lto_producer_id(&fleet_builder)?);
                     origin.read_verified(cx, launch.clock, key, alloc, |tag, bytes| {
                         if tag != ReservedTag::Drive.tag() {
                             return Err("fleet snapshot has the wrong record tag");
@@ -1653,7 +1662,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 front.set_witness_specializations(builder, plan.selected());
             }
         }
-        let producer_id = crate::producers::lto_producer_id(&builder);
+        let producer_id = crate::producers::lto_producer_id(&builder).map_err(OwnError::WarmPlan)?;
         let image_key = |key| checked_opt_image_key(producer_id, machine.features, key);
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let mut front = TierUpFront::new(front, lent, builder.isa, machine, producer_id, alloc);
@@ -1865,7 +1874,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     let mut previous = Vec::new_in(alloc);
                     let mut base_keys = ByHash::new_in(alloc);
                     let direct = checkpoint.filter(|meta| {
-                        existing.as_ref().is_some_and(|(keys, _)| {
+                        existing.as_ref().map_or(false, |(keys, _)| {
                             decide_today_warm_launch(Some(*meta), img_key, keys.record, current_identity)
                                 == CheckpointDelta::Unchanged
                         })
@@ -2376,12 +2385,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     if let Some(send) = native {
         vars.push(("BLAZE_LAUNCH_NATIVE", send.hex));
     }
-    let boot_image_path = boot_image_record.map(|record| {
+    let boot_image_path = if let Some(record) = boot_image_record {
         let name_buf = crate::boot_image::record_file_name(record);
-        let name = core::str::from_utf8(&name_buf).expect("ASCII boot image filename");
+        let name = core::str::from_utf8(&name_buf).map_err(|_| OwnError::WarmPlan("boot image filename is not UTF-8"))?;
         let rel = bstd::mem::format_in!(frame, "{}/{name}", blaze_paths::home::EXTENTS);
-        home_root.format_subpath(rel.as_str(), frame)
-    });
+        Some(home_root.format_subpath(rel.as_str(), frame))
+    } else {
+        None
+    };
     let boot_image_digest = boot_image_record.map(|record| {
         bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&record.0.0))
     });
@@ -2706,7 +2717,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let crash = needs.fault().map(|fault| {
         let record = match fault.at {
             Some(spot) if spot.placed == blaze_launch::wire::fault::Placed::Code => Some(lazy.read_record(&spot.record, &mut struck_in).map(|()| struck_in.as_slice())),
-            _ => None,
+            Some(_) | None => None,
         };
         crate::run_fault::report(fault, &mut lazy, record)
     });
@@ -3225,7 +3236,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && !refreshed_meta
         && !had_new_aux
         && toolchain_made.is_empty();
-    let trivial_warm_renew_only = renewal_candidate && today_warm_key.is_some_and(|key| {
+    let trivial_warm_renew_only = renewal_candidate && today_warm_key.map_or(false, |key| {
         renew_run_roots(lent, active_pgo_keys.start_list(), key.root_id())
     });
     let final_sota_epoch = if trivial_warm_renew_only {
@@ -3321,7 +3332,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut pairs = Vec::new_in(alloc);
         pairs.extend_from_slice(&pre_opt_cas_keys);
         pairs.extend_from_slice(&opt_cas_keys);
-        let snapshot = fleet_snapshot_key(program, builder.isa, machine.features, crate::producers::lto_producer_id(&fleet_builder));
+        let snapshot = fleet_snapshot_key(program, builder.isa, machine.features, crate::producers::lto_producer_id(&fleet_builder).map_err(OwnError::FleetJumpStart)?);
         let objects = seal_fleet_pgo(&signer, lent, snapshot, profile, builder.isa, &pairs, alloc)
             .map_err(OwnError::FleetJumpStart)?;
         publish_fleet_pgo(cx, &output, &objects).map_err(OwnError::FleetJumpStart)?;
@@ -3916,9 +3927,9 @@ bstd::packed_flags! {
     }
 }
 
-const PROMOTED_NONE: u32 = u32::MAX;
+const PROMOTED_NONE: usize = usize::MAX;
 
-type SymbolTierCols = Soa<([u8; 32], SymbolTierFlags, u64, u32, u32, u32)>;
+type SymbolTierCols = Soa<([u8; 32], SymbolTierFlags, u64, u32, u32, usize)>;
 const TIER_SYMBOL: usize = 0;
 const TIER_FLAGS: usize = 1;
 const TIER_WEIGHT: usize = 2;
@@ -3929,7 +3940,7 @@ const TIER_PROMOTED: usize = 5;
 /// A single index for tiering and PGO, with sparse storage for promoted code.
 #[blaze::linear]
 struct SymbolTierTable<'id, 't> {
-    index: CapMap<[u8; 32], u32, BuildKeyHasher>,
+    index: CapMap<[u8; 32], usize, BuildKeyHasher>,
     _brand: blaze_own::Brand<'id>,
     cols: SymbolTierCols,
     promoted: CapVec<OptPromoted<'t>>,
@@ -4000,29 +4011,27 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
                 }
             }
             Err(why) => {
-                if let Some(previous) = blaze_own::replace_linear(&mut self.opt_save_error, Some(why)) {
-                    unreachable!("the empty opt save slot already held {previous}");
-                }
+                self.opt_save_error.get_or_insert(why);
             }
         }
     }
 
     #[inline]
     fn row_of(&self, sym: &[u8; 32]) -> Option<usize> {
-        self.index.get(sym).map(|&idx| idx as usize)
+        self.index.get(sym).copied()
     }
 
     #[inline]
     fn ensure_row(&mut self, alloc: &BrandedAlloc<'id, Alloc<'_>>, sym: [u8; 32]) -> usize {
         if let Some(&idx) = self.index.get(&sym) {
-            return idx as usize;
+            return idx;
         }
-        let idx = u32::try_from(self.cols.len()).expect("SymbolTierTable row index fits u32");
+        let idx = self.cols.len();
         with alloc = *alloc.alloc() {
             self.cols.push((sym, SymbolTierFlags::EMPTY, 0, 0, 0, PROMOTED_NONE));
             self.index.insert(sym, idx);
         }
-        idx as usize
+        idx
     }
 
     fn set_pgo_weight(
@@ -4082,7 +4091,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
 
     #[inline]
     fn is_loaded_opt(&self, sym: &[u8; 32]) -> bool {
-        self.row_of(sym).is_some_and(|r| !(self.cols.column::<TIER_FLAGS>()[r] & SymbolTierFlags::LOADED_OPT).is_empty())
+        self.row_of(sym).map_or(false, |r| !(self.cols.column::<TIER_FLAGS>()[r] & SymbolTierFlags::LOADED_OPT).is_empty())
     }
 
     fn loaded_opt_len(&self) -> usize {
@@ -4108,7 +4117,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     #[inline]
     fn should_skip_tier_up(&self, sym: &[u8; 32]) -> bool {
         self.row_of(sym)
-            .is_some_and(|r| !(self.cols.column::<TIER_FLAGS>()[r] & Self::SKIP_TIERUP_MASK).is_empty())
+            .map_or(false, |r| !(self.cols.column::<TIER_FLAGS>()[r] & Self::SKIP_TIERUP_MASK).is_empty())
     }
 
     fn record_promoted(
@@ -4122,8 +4131,8 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         let prom = OptPromoted {
             record_id,
             code_bytes,
-            inlined_start: u32::try_from(self.promoted_inlined.len()).expect("inline slab offset fits u32"),
-            inlined_len: u32::try_from(inlined_callees.len()).expect("inline callee count fits u32"),
+            inlined_start: self.promoted_inlined.len(),
+            inlined_len: inlined_callees.len(),
         };
         with alloc = *alloc.alloc() { self.promoted_inlined.extend_from_slice(inlined_callees); }
         let row = self.ensure_row(alloc, sym);
@@ -4132,7 +4141,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         }
         let pidx = self.cols.column::<TIER_PROMOTED>()[row];
         if pidx == PROMOTED_NONE {
-            let new_idx = u32::try_from(self.promoted.len()).expect("promoted opt index fits u32");
+            let new_idx = self.promoted.len();
             with alloc = *alloc.alloc() { self.promoted.push(prom); }
             self.cols.column_mut::<TIER_PROMOTED>()[row] = new_idx;
             let flags = &mut self.cols.column_mut::<TIER_FLAGS>()[row];
@@ -4141,7 +4150,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             }
             *flags |= SymbolTierFlags::HAS_PROMOTED;
         } else {
-            self.promoted.as_mut_slice()[pidx as usize] = prom;
+            self.promoted.as_mut_slice()[pidx] = prom;
         }
     }
 
@@ -4150,12 +4159,12 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         let row = self.row_of(sym)?;
         let pidx = self.cols.column::<TIER_PROMOTED>()[row];
         (pidx != PROMOTED_NONE).then(|| {
-            let prom = self.promoted.as_slice()[pidx as usize];
-            let start = prom.inlined_start as usize;
+            let prom = self.promoted.as_slice()[pidx];
+            let start = prom.inlined_start;
             PromotedOpt {
                 record_id: prom.record_id,
                 code_bytes: prom.code_bytes,
-                inlined_callees: &self.promoted_inlined.as_slice()[start..start + prom.inlined_len as usize],
+                inlined_callees: &self.promoted_inlined.as_slice()[start..start + prom.inlined_len],
             }
         })
     }
@@ -4207,7 +4216,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     #[inline]
     fn is_newly_no_tierup(&self, sym: &[u8; 32]) -> bool {
         self.row_of(sym)
-            .is_some_and(|r| !(self.cols.column::<TIER_FLAGS>()[r] & SymbolTierFlags::NEWLY_NO_TIERUP).is_empty())
+            .map_or(false, |r| !(self.cols.column::<TIER_FLAGS>()[r] & SymbolTierFlags::NEWLY_NO_TIERUP).is_empty())
     }
 
     fn any_new_hot(&self, call_threshold: u32, pgo_threshold: u64) -> bool {
@@ -4378,7 +4387,7 @@ fn image_matches_opt<'a>(
             };
             if crate::boot_image::admitted_opt(
                 symbol, candidate, view.header.personality_slot != crate::boot_image::NONE_U32,
-                |target| bound.contains_key(&target.0) || cold.as_ref().is_some_and(|set| set.contains(&target.0)),
+                |target| bound.contains_key(&target.0) || cold.as_ref().map_or(false, |set| set.contains(&target.0)),
                 &available,
             ).map_err(OwnError::BootImage)?.is_some() {
                 slots_match &= slot.flags & SLOT_FLAG_OPT != 0 && slot.record_id == candidate.record_id();
@@ -4448,8 +4457,8 @@ fn record_loaded_slot_flags<'id>(
 struct OptPromoted<'t> {
     record_id: [u8; 32],
     code_bytes: VerifiedRecordBytes<'t>,
-    inlined_start: u32,
-    inlined_len: u32,
+    inlined_start: usize,
+    inlined_len: usize,
 }
 
 struct PromotedOpt<'a, 't> {
@@ -4480,7 +4489,9 @@ const TIERED_RUN_ID: RunId = RunId(0);
 fn run_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> blaze_own::String<SharedAlloc<'static>> {
     use core::fmt::Write as _;
     let mut s = blaze_own::String::new_in(alloc);
-    write!(s, "{why}").expect("writing a JIT diagnostic to an owned string");
+    if s.write_fmt(why).is_err() {
+        s.push_str(" [JIT diagnostic formatting failed]");
+    }
     s
 }
 
@@ -4804,7 +4815,7 @@ where
         // start Tier-0 workers. A miss would synchronously start the front
         // end and walk placed rows for a job dispatch must then reject.
         if self.cached_lir_pool.is_some() || self.pool_config.tier_up_workers == 0
-            || self.pool.as_ref().is_some_and(|pool| pool.tier_up_workers() == 0)
+            || self.pool.as_ref().map_or(false, |pool| pool.tier_up_workers() == 0)
         {
             TierUpLoweringPolicy::CachedOnly
         } else {
@@ -5196,7 +5207,7 @@ fn format_dock_symbol<'r, 'a, F: Front, R: run_parent::Folder>(
     lazy: &mut Lazy<'r, 'a, F, R>,
     symbol: [u8; 32],
     out: &mut DockLabelBuf,
-) {
+) -> fmt::Result {
     use core::fmt::Write as _;
     match lazy.name_of(symbol) {
         crate::run_fault::Named::Shown { item, .. } => write!(out, "{item}"),
@@ -5207,7 +5218,7 @@ fn format_dock_symbol<'r, 'a, F: Front, R: run_parent::Folder>(
             "sym:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             symbol[0], symbol[1], symbol[2], symbol[3], symbol[4], symbol[5]
         ),
-    }.expect("DockLabelBuf only truncates at character boundaries");
+    }
 }
 
 /// Darwin process-wide exit callbacks can point into guest code. Joining the
@@ -5436,7 +5447,7 @@ mod in_process_jit {
                         }
                     };
                     let (lock, cv) = &*runner_finished;
-                    let mut slot = lock.lock().expect("in-process JIT exit lock poisoned");
+                    let mut slot = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     *slot = Some(exit);
                     cv.notify_all();
                 })
@@ -5628,7 +5639,7 @@ mod in_process_jit {
             wake: Option<&WakePipe>,
             deadline: Deadline,
         ) -> Result<(ChannelReady, bool), RunError> {
-            let woken = wake.is_some_and(WakePipe::clear_if_armed);
+            let woken = wake.map_or(false, WakePipe::clear_if_armed);
             let readable = want_read && self.bridge.has_parent_readable();
             if readable || want_write || woken {
                 return Ok((ChannelReady { readable, writable: want_write }, woken));
@@ -5637,13 +5648,13 @@ mod in_process_jit {
                 let now = self.now();
                 if deadline.passed(now) {
                     let readable = want_read && self.bridge.has_parent_readable();
-                    let woken = wake.is_some_and(WakePipe::clear_if_armed);
+                    let woken = wake.map_or(false, WakePipe::clear_if_armed);
                     return Ok((ChannelReady { readable, writable: false }, woken));
                 }
                 let left = deadline.left(now);
                 let slice = if wake.is_some() { left.min(Duration::from_micros(250)) } else { left };
                 let readable = want_read && self.bridge.wait_parent_readable(slice);
-                let woken = wake.is_some_and(WakePipe::clear_if_armed);
+                let woken = wake.map_or(false, WakePipe::clear_if_armed);
                 if readable || woken {
                     return Ok((ChannelReady { readable, writable: false }, woken));
                 }
@@ -5656,7 +5667,7 @@ mod in_process_jit {
                 return Err(Self::runner_error("guest exit lock poisoned"));
             };
             while guard.is_none() {
-                if self.runner.as_ref().is_some_and(JoinHandle::is_finished) {
+                if self.runner.as_ref().map_or(false, JoinHandle::is_finished) {
                     drop(guard);
                     self.join_runner()?;
                     return Err(Self::runner_error("guest runner ended without a status"));
@@ -5672,7 +5683,7 @@ mod in_process_jit {
                 };
                 guard = next;
             }
-            let exit = guard.take().expect("checked is_some");
+            let exit = guard.take().ok_or_else(|| Self::runner_error("guest exit missing after wait"))?;
             drop(guard);
             self.join_runner()?;
             Ok(Waited::Ended(Reaped { exit: Self::exit_to_bstd(exit), left: () }))
@@ -6405,8 +6416,10 @@ fn begin_dock_worker<F: Front, R: run_parent::Folder>(
     let mut label;
     let name = if dock.wants_labels() {
         label = DockLabelBuf::new();
-        format_dock_symbol(lazy, symbol.0, &mut label);
-        label.as_str()
+        match format_dock_symbol(lazy, symbol.0, &mut label) {
+            Ok(()) => label.as_str(),
+            Err(fmt::Error) => "JIT symbol formatting failed",
+        }
     } else {
         ""
     };
@@ -7248,15 +7261,15 @@ where
 
         // Disarm before poll. A consumed wake or a partial drain obliges
         // another turn, but always give a readable guest and exit a turn too.
-        let woken = pool.wake_pipe().is_some_and(WakePipe::clear_if_armed);
+        let woken = pool.wake_pipe().map_or(false, WakePipe::clear_if_armed);
         if woken && wave.is_none() {
             continue;
         }
         let immediate = woken || recheck_guest || remaining == 0
-            || wave.as_ref().is_some_and(|frontier| {
+            || wave.as_ref().map_or(false, |frontier| {
                 let available = lazy.can_prefetch_wave(frontier.limit(jit_config));
                 frontier.can_refill(jit_config, &sched, available)
-                    || (open && available && replay.as_ref().is_some_and(|prior| prior.pending(lazy)))
+                    || (open && available && replay.as_ref().map_or(false, |prior| prior.pending(lazy)))
             });
         recheck_guest = false;
 

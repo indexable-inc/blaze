@@ -2311,7 +2311,7 @@ pub(crate) fn with_remote_cas_session<R>(
     };
     let oidc_creds = if !offline && resolved.bearer_token.is_none()
         && matches!(resolved.endpoint.mode, CasMode::OrgPrivate { .. })
-        && crate::env_var(env, "CI")?.is_some_and(|value| matches!(value, "true" | "1"))
+        && crate::env_var(env, "CI")?.map_or(false, |value| matches!(value, "true" | "1"))
     {
         OidcEnvCredentials::from_env(env)?
     } else {

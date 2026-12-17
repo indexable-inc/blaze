@@ -251,7 +251,7 @@ fn verify(
         }
         let path =
             index.path_str(entry).filter(|path| safe_path(path)).ok_or(UnsupportedIndexEntry)?;
-        if previous.is_some_and(|last: &str| last >= path) {
+        if previous.map_or(false, |last: &str| last >= path) {
             return Err(InvalidIndex);
         }
         previous = Some(path);
@@ -469,7 +469,7 @@ fn decode_receipt(key: ReplayKey, bytes: &[u8]) -> io::Result<ReplayReceipt> {
 }
 
 fn try_decode_receipt(key: ReplayKey, bytes: &[u8]) -> Option<ReplayReceipt> {
-    let (body, checksum) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+    let (body, checksum) = bytes.split_at(bytes.len().checked_sub(32)?);
     if blaze_blake3::hash(body).as_slice() != checksum {
         return None;
     }
@@ -518,7 +518,7 @@ struct ReceiptReader<'a>(&'a [u8]);
 
 impl<'a> ReceiptReader<'a> {
     fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let (part, rest) = self.0.split_at_checked(len)?;
+        let (part, rest) = (self.0.get(..len)?, self.0.get(len..)?);
         self.0 = rest;
         Some(part)
     }
@@ -616,7 +616,7 @@ impl OsGitReplay {
                             && root
                                 .get("dependencies")
                                 .is_none_or(|deps| deps.is_table() && deps.is_empty())
-                            && root.get("package").is_some_and(|package| {
+                            && root.get("package").map_or(false, |package| {
                                 package.is_table()
                                     && package.children().all(|item| match item.key() {
                                         "name" | "version" | "edition" => item.as_str().is_some(),
@@ -630,14 +630,14 @@ impl OsGitReplay {
                 if !closed {
                     return Ok(false);
                 }
-            } else if path.rsplit('/').next().is_some_and(|name| {
+            } else if path.rsplit('/').next().map_or(false, |name| {
                 name.eq_ignore_ascii_case("Cargo.toml")
                     || name.eq_ignore_ascii_case("build.rs")
                     || name.eq_ignore_ascii_case("blaze.lock")
             }) || path.split('/').any(|part| part.eq_ignore_ascii_case(".cargo"))
             {
                 return Ok(false);
-            } else if Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            } else if Path::new(path).extension().map_or(false, |ext| ext.eq_ignore_ascii_case("rs"))
             {
                 let bytes = self.read_file_bytes(path)?;
                 if blob_oid(&bytes) != entry.oid {
@@ -773,7 +773,7 @@ impl CommandReplay {
             || flags.live
             || flags.open == blaze_run::viewer::OpenExplore::Open
             || flags.emit_stream_bundle.is_some()
-            || flags.dir.is_some_and(|path| {
+            || flags.dir.map_or(false, |path| {
                 blaze_fetch::remote_spec::is_any_remote_spec(path)
                     || crate::single_file::is_script_arg(path)
             })
@@ -805,7 +805,7 @@ impl CommandReplay {
         };
         if located.source_tree.is_some()
             || command == ReplayCommandKind::Check
-                && (located.manifest.is_some_and(|path| path != "Cargo.toml")
+                && (located.manifest.map_or(false, |path| path != "Cargo.toml")
                     || !located.member.is_empty())
         {
             return None;
@@ -931,7 +931,7 @@ impl CommandReplay {
             Ok(ReplayVerdict::Hit(current, _)) => {
                 self.command == ReplayCommandKind::Build && current == key
             }
-            _ => false,
+            Ok(ReplayVerdict::Bypass(_)) | Err(_) => false,
         };
         if may_publish {
             let _ = self.fs.store_receipt(key, receipt);
@@ -940,7 +940,7 @@ impl CommandReplay {
 
     pub(crate) fn materialize(&self, receipt: &ReplayReceipt, output: &Path) -> bool {
         receipt.status_code == bstd::entry::Status::OK.0
-            && receipt.artifact_cas_key.is_some_and(|key| {
+            && receipt.artifact_cas_key.map_or(false, |key| {
                 self.fs.materialize_artifact(key, receipt.artifact_mode, output).is_ok()
             })
     }
@@ -1066,7 +1066,9 @@ impl ReplayFs for OsGitReplay {
                         path,
                         match why {
                             StoreWhy::Entry(why) => TreeWhy::Read(why),
-                            _ => TreeWhy::Missing { oid },
+                            StoreWhy::IdxShort | StoreWhy::IdxMagic | StoreWhy::IdxVersion { .. }
+                            | StoreWhy::IdxFanout { .. } | StoreWhy::IdxOver { .. } | StoreWhy::IdxOffset { .. }
+                            | StoreWhy::LooseHeader | StoreWhy::Loose(_) | StoreWhy::Id { .. } => TreeWhy::Missing { oid },
                         },
                     )
                 })?;
@@ -1081,10 +1083,10 @@ impl ReplayFs for OsGitReplay {
                 let expected_mode = match mode {
                     Mode::File => 0o100644,
                     Mode::Exec => 0o100755,
-                    _ => 0,
+                    Mode::Symlink | Mode::Submodule => 0,
                 };
                 let entry = index.find_entry(path.as_bytes()).and_then(|at| index.entries.get(at));
-                if !entry.is_some_and(|entry| entry.oid == oid && entry.mode == expected_mode) {
+                if !entry.map_or(false, |entry| entry.oid == oid && entry.mode == expected_mode) {
                     matching = false;
                     return Err(TreeError::new_for_store(path.as_bytes(), TreeWhy::Entry));
                 }
@@ -1177,7 +1179,7 @@ impl ReplayFs for OsGitReplay {
             if !safe_path(path) {
                 return Err(invalid("invalid replay index path"));
             }
-            if Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs")) {
+            if Path::new(path).extension().map_or(false, |ext| ext.eq_ignore_ascii_case("rs")) {
                 parents.extend(path.match_indices('/').map(|(at, _)| &path[..at]));
             }
         }
@@ -1192,7 +1194,8 @@ impl ReplayFs for OsGitReplay {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     hash.update(&[0]);
                 }
-                _ => return Err(invalid("replay listing is not a real directory")),
+                Ok(_) => return Err(invalid("replay listing is not a real directory")),
+                Err(error) => return Err(error),
             }
         }
         Ok(Some(hash.finish().0))
@@ -1228,8 +1231,9 @@ impl ReplayFs for OsGitReplay {
             return uncertain_files_match(self, files);
         }
         std::thread::scope(|scope| {
-            let mut chunks = files.chunks(files.len().div_ceil(workers));
-            let first = chunks.next().unwrap();
+            let width = files.len().div_ceil(workers);
+            let (first, remaining) = files.split_at(width);
+            let chunks = remaining.chunks(width);
             let handles: Vec<_> = chunks
                 .map(|chunk| {
                     std::thread::Builder::new()
@@ -1265,14 +1269,14 @@ impl ReplayFs for OsGitReplay {
 }
 
 fn is_relevant(path: &str, name: &str) -> bool {
-    Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+    Path::new(name).extension().map_or(false, |ext| ext.eq_ignore_ascii_case("rs"))
         || ["Cargo.toml", "Cargo.lock", "blaze.lock"]
             .iter()
             .any(|entry| name.eq_ignore_ascii_case(entry))
         || Path::new(path)
             .parent()
             .and_then(Path::file_name)
-            .is_some_and(|dir| dir.eq_ignore_ascii_case(".cargo"))
+            .map_or(false, |dir| dir.eq_ignore_ascii_case(".cargo"))
 }
 
 fn shard(root: PathBuf, digest: [u8; 32], ext: &str) -> PathBuf {
@@ -1297,9 +1301,9 @@ fn metadata_stat(metadata: &Metadata) -> io::Result<FileStat> {
             kind,
             size: metadata.len(),
             mtime_sec: metadata.mtime(),
-            mtime_nsec: metadata.mtime_nsec() as u32,
+            mtime_nsec: u32::try_from(metadata.mtime_nsec()).map_err(|_| invalid("invalid mtime nanoseconds"))?,
             ctime_sec: metadata.ctime(),
-            ctime_nsec: metadata.ctime_nsec() as u32,
+            ctime_nsec: u32::try_from(metadata.ctime_nsec()).map_err(|_| invalid("invalid ctime nanoseconds"))?,
             ino: metadata.ino(),
             dev: metadata.dev(),
             mode: metadata.mode(),

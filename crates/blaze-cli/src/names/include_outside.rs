@@ -60,7 +60,10 @@ pub(super) fn findings(c: &CrateNames<'_>, left: &[Left<'_>], package: &str) -> 
         match place {
             Some((file, item)) => {
                 let start = at.saturating_sub(item.range.start);
-                range = (start, start + call.len() as u32);
+                // A generated macro name may extend past the enclosing source item.
+                let remaining = item.range.end.saturating_sub(at);
+                let width = u32::try_from(call.len()).map_or(remaining, |n| n.min(remaining));
+                range = (start, start + width);
                 message.extend_from_slice(cut(file.path).as_bytes());
                 message.push(0x1F);
                 let chain = crate::work::item_chain(&file.outline, item, file.text);
@@ -81,7 +84,7 @@ pub(super) fn findings(c: &CrateNames<'_>, left: &[Left<'_>], package: &str) -> 
     own.sort_unstable_by(|a, b| (&a.message[..], a.at).cmp(&(&b.message[..], b.at)));
     let mut kept: blaze_own::Vec<Unresolved, Global> = blaze_own::Vec::new_in(Global);
     for finding in own {
-        if kept.last().is_some_and(|last| last.message == finding.message && last.at == finding.at) {
+        if kept.last().map_or(false, |last| last.message == finding.message && last.at == finding.at) {
             continue;
         }
         kept.push(finding);

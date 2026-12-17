@@ -6,7 +6,7 @@ use blaze_build::l1_tile::L1TileArena;
 use blaze_ladder::front2::program::WorldBridge;
 use blaze_ladder::front2::source::NamesSource;
 use blaze_own::{Alloc, FixedVec};
-use blaze_scope::items_record::ItemPrefix;
+use blaze_scope::items_record::{ItemPrefix, ItemReadError};
 use blaze_scope::resolve::At;
 
 use super::{
@@ -38,51 +38,75 @@ fn location<Image>(view: &CompiledWorldView<'_, Image>, key: ItemKey) -> Option<
     })
 }
 
+#[derive(Debug)]
+pub(super) enum TileError {
+    Receive(RecvError),
+    Identity(usize, ItemReadError),
+    Ordinal(usize),
+    EmptyBatch,
+}
+
+impl core::fmt::Display for TileError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Receive(why) => write!(f, "tile receive failed: {why:?}"),
+            Self::Identity(index, why) => write!(f, "invalid tile item identity at row {index}: {why:?}"),
+            Self::Ordinal(index) => write!(f, "tile item row {index} exceeds u32"),
+            Self::EmptyBatch => f.write_str("empty tile batch after receiving a job"),
+        }
+    }
+}
+
 // A run without a world still has the owner and language crates' item
 // columns. identity_at reads their declaration order without asking for
 // current source text, expanding macros or adding observations to a body.
-fn declaration(names: NamesRecords<'_>, item: ItemKey) -> Option<Location> {
-    names.records.incoherent_crates()?;
-    let prefix = item.0.to_be_bytes();
-    let krate = blaze_ladder::front2::program::lazy::key_crate(names.records, item)?;
-    if !names.lang_crates.contains(&krate) {
-        return None;
+fn declaration(names: NamesRecords<'_>, item: ItemKey) -> Result<Option<Location>, TileError> {
+    if names.records.incoherent_crates().is_none() {
+        return Ok(None);
     }
-    let record = names.records.items_record(krate)?;
-    let ItemPrefix::One(index) = record.find_item_prefix(&prefix) else { return None };
-    let row = record.identity_at(index).expect("invalid verified tile item identity")?;
+    let prefix = item.0.to_be_bytes();
+    let Some(krate) = blaze_ladder::front2::program::lazy::key_crate(names.records, item) else { return Ok(None) };
+    if !names.lang_crates.contains(&krate) {
+        return Ok(None);
+    }
+    let Some(record) = names.records.items_record(krate) else { return Ok(None) };
+    let ItemPrefix::One(index) = record.find_item_prefix(&prefix) else { return Ok(None) };
+    let Some(row) = record.identity_at(index).map_err(|why| TileError::Identity(index, why))? else { return Ok(None) };
     let file = match row.at {
         Some(At::File(file)) => file,
         Some(At::Expansion(_)) | None => u32::MAX,
     };
-    Some(Location {
+    Ok(Some(Location {
         module: Some(blaze_ladder::front2::keys::checker_of(row.module).0),
         file,
         start: row.outline.0,
-        ordinal: u32::try_from(index).expect("item column exceeds u32"),
-    })
+        ordinal: u32::try_from(index).map_err(|_| TileError::Ordinal(index))?,
+    }))
 }
 
-fn locality(world: Option<&WorldImage<'_>>, names: NamesRecords<'_>, item: ItemKey) -> Option<Location> {
+fn locality(world: Option<&WorldImage<'_>>, names: NamesRecords<'_>, item: ItemKey) -> Result<Option<Location>, TileError> {
     let home = match world {
         Some(WorldImage::Framed(view)) => location(view, item),
         Some(WorldImage::Live(view)) => location(view, item),
         None => None,
     };
-    home.or_else(|| declaration(names, item))
+    match home {
+        Some(row) => Ok(Some(row)),
+        None => declaration(names, item),
+    }
 }
 
 /// Keep instances of an item together within its module. Order the small
 /// keys first, then permute the much larger requests in place. Pop from the
 /// end, retaining FIFO order among equal items. Unknown rows stay in
 /// dispatch order within their crate.
-fn cluster<J>(batch: &mut Batch<J>, locality: impl Fn(&J) -> (ItemKey, Option<Location>)) {
+fn cluster<J>(batch: &mut Batch<J>, locality: impl Fn(&J) -> Result<(ItemKey, Option<Location>), TileError>) -> Result<(), TileError> {
     if batch.len() < 2 {
-        return;
+        return Ok(());
     }
     let mut keys = Batch::new();
     for (index, job) in batch.as_slice().iter().enumerate() {
-        let (item, location) = locality(job);
+        let (item, location) = locality(job)?;
         let key = (item.0 >> 64, location, index);
         assert!(keys.push(key).is_ok());
     }
@@ -100,6 +124,7 @@ fn cluster<J>(batch: &mut Batch<J>, locality: impl Fn(&J) -> (ItemKey, Option<Lo
         }
         keys[at].2 = at;
     }
+    Ok(())
 }
 
 impl<G, B> WalkInbox<'_, G, B> {
@@ -110,12 +135,12 @@ impl<G, B> WalkInbox<'_, G, B> {
         wait: Option<&bstd::cx::Cx>,
         world: Option<&WorldImage<'_>>,
         names: NamesRecords<'_>,
-    ) -> Result<CompileRequest<G>, RecvError> {
+    ) -> Result<CompileRequest<G>, TileError> {
         if self.batch.is_empty() {
             let first = match wait {
-                Some(cx) => self.jobs.recv(cx)?,
-                None => self.jobs.try_recv()?,
-            };
+                Some(cx) => self.jobs.recv(cx),
+                None => self.jobs.try_recv(),
+            }.map_err(TileError::Receive)?;
             assert!(self.batch.push(first).is_ok());
             while !self.batch.is_full() {
                 let Ok(job) = self.jobs.try_recv() else { break };
@@ -123,24 +148,24 @@ impl<G, B> WalkInbox<'_, G, B> {
             }
             cluster(&mut self.batch, |job| {
                 let item = job.order.tabled;
-                (item, locality(world, names, item))
-            });
+                Ok((item, locality(world, names, item)?))
+            })?;
         }
-        let job = self.batch.pop().expect("batch contains the first request");
+        let job = self.batch.pop().ok_or(TileError::EmptyBatch)?;
         Ok(self.accept(job))
     }
 
     /// Only extend a soft epoch through jobs already in this bounded batch.
     pub(super) fn continues_cluster(
         &self, current: ItemKey, world: Option<&WorldImage<'_>>, names: NamesRecords<'_>,
-    ) -> bool {
-        let Some(next) = self.batch.as_slice().last() else { return false };
+    ) -> Result<bool, TileError> {
+        let Some(next) = self.batch.as_slice().last() else { return Ok(false) };
         let next = next.order.tabled;
         if current.0 >> 64 != next.0 >> 64 {
-            return false;
+            return Ok(false);
         }
-        let module = |item| locality(world, names, item).and_then(|row| row.module);
-        module(current).is_some_and(|id| module(next) == Some(id))
+        let Some(id) = locality(world, names, current)?.and_then(|row| row.module) else { return Ok(false) };
+        Ok(locality(world, names, next)?.and_then(|row| row.module) == Some(id))
     }
 
     // Called after selecting the current job, including on epoch carry and
@@ -223,7 +248,7 @@ mod tests {
             jobs.push((item, ticket)).expect("within cap");
         }
         let view = builder.view().expect("valid live world");
-        cluster(&mut jobs, |&(item, _)| (item, location(&view, item)));
+        cluster(&mut jobs, |&(item, _)| Ok((item, location(&view, item)))).expect("cluster");
         for expected in [4, 0, 12, 8, 6, 2, 14, 10, 5, 1, 13, 9, 7, 3, 15, 11] {
             assert_eq!(jobs.pop().expect("missing ticket").1, expected);
         }
@@ -238,7 +263,7 @@ mod tests {
             jobs.push(ticket).expect("within cap");
         }
         assert!(jobs.push(CLUSTER_MAX).is_err());
-        cluster(&mut jobs, |_| (ItemKey(7), None));
+        cluster(&mut jobs, |_| Ok((ItemKey(7), None))).expect("cluster");
         for expected in 0..CLUSTER_MAX {
             assert_eq!(jobs.pop(), Some(expected));
         }

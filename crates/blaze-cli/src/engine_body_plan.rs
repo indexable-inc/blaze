@@ -528,14 +528,14 @@ fn walk_files(
         while let Some(name) = next.pop() {
             if !seen.insert(name) { continue; }
             let at = outlined.binary_search_by(|one| one.name.cmp(&name)).map_err(|_| Unoutlined { file: name, root })?;
-            let file = cuts.and_then(|cuts| cuts.file(at));
-            if let Some(f) = file
-                && f.own.cuts(test)
-            {
-                if test_cut.is_some() && f.own.cuts_by_test(test) {
-                    cut_next.push(name);
+            let file = cuts.map(|cuts| cuts.file(at)).transpose().map_err(|error| Unoutlined { file: error.file, root })?.flatten();
+            if let Some(f) = file {
+                if f.own.cuts(test) {
+                    if test_cut.is_some() && f.own.cuts_by_test(test) {
+                        cut_next.push(name);
+                    }
+                    continue;
                 }
-                continue;
             }
             reached.push(name);
             if let Ok(record) = &outlined[at].made {
@@ -667,7 +667,7 @@ pub(crate) struct Reacher {
     /// entry's cut is read under.
     pub(crate) test_atom: Tri,
     /// Its crate's name in [`Reach`]'s names: (from, past).
-    name: (u32, u32),
+    name: (usize, usize),
 }
 
 /// A member unit the members record does not hold, or holds as another unit: its reach is not
@@ -896,9 +896,9 @@ impl Reach {
             let views = UnitViews::new(list, g);
             for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
                 let key = list.key(at);
-                let from = u32::try_from(names.len()).unwrap_or(u32::MAX);
+                let from = names.len();
                 names.extend_from_slice(CrateGraph::name(list, at).as_bytes());
-                let name = (from, u32::try_from(names.len()).unwrap_or(u32::MAX));
+                let name = (from, names.len());
                 units.push((at, Reacher { unit: blaze_drive::key::crate_scope_name(&key), root: root_file(list, at), view: views.view(at), test: list.test(at), test_atom: crate::engine_plan_cfg::test_atom(list, at), name }));
             }
             units.sort_by_key(|(at, _)| (list.test(*at), *at));
@@ -942,8 +942,7 @@ impl Reach {
     /// How a printed finding names the unit at `rank` (engine_lines.rs `ViewUnit`).
     pub(crate) fn label(&self, rank: u32) -> Option<crate::engine_lines::ViewUnit<'_>> {
         let one = self.units.get(usize::try_from(rank).ok()?)?;
-        let start = usize::try_from(one.name.0).ok()?;
-        let end = usize::try_from(one.name.1).ok()?;
+        let (start, end) = one.name;
         let name = core::str::from_utf8(self.names.get(start..end)?).ok()?;
         Some(crate::engine_lines::ViewUnit { test: one.test, name })
     }
@@ -960,7 +959,7 @@ impl Reach {
             let found_of = |rank: u32| edges_of(&sorted, ranked[rank as usize].1.unit);
             let mut by_root: Scratch<'static, (Name, u8, u32)> = Scratch::with_capacity(ranked.len());
             for (rank, (_, one)) in ranked.iter().enumerate() {
-                by_root.push((one.root, one.test_atom as u8, u32::try_from(rank).expect("member rank exceeds u32")));
+                by_root.push((one.root, one.test_atom as u8, u32::try_from(rank).map_err(|_| Unoutlined { file: one.root, root: one.root })?));
             }
             by_root.sort_unstable();
             let mut files: Scratch<'static, (Name, u32)> = Scratch::new();
@@ -1055,10 +1054,12 @@ impl Reach {
         let mut visited = HashSet::new_in(*out.allocator());
         for &file in files {
             for &(_, rank) in self.ranks(file) {
-                if visited.insert(rank) && let Some(reacher) = self.unit(rank) {
-                    out.push(reacher.root);
-                    for edge in self.found_of(reacher.unit) {
-                        out.push(edge.file);
+                if visited.insert(rank) {
+                    if let Some(reacher) = self.unit(rank) {
+                        out.push(reacher.root);
+                        for edge in self.found_of(reacher.unit) {
+                            out.push(edge.file);
+                        }
                     }
                 }
             }
@@ -1073,7 +1074,7 @@ impl Reach {
     /// (engine_bodies.rs `plan_views`), the setup's ([`task_rows`], engine_bodies.rs `groups`)
     /// and the printed view of a shared body's block.
     pub(crate) fn body_ranks(&self, file: Name, cut: Cut) -> impl Iterator<Item = u32> + '_ {
-        self.ranks(file).iter().map(|one| one.1).filter(move |rank| usize::try_from(*rank).ok().and_then(|i| self.units.get(i)).is_some_and(|unit| !cut.cuts(unit.test_atom)))
+        self.ranks(file).iter().map(|one| one.1).filter(move |rank| usize::try_from(*rank).ok().and_then(|i| self.units.get(i)).map_or(false, |unit| !cut.cuts(unit.test_atom)))
     }
 
     /// The views of the units with a row of the body of `file` whose cut is `cut`, in rank,
@@ -1095,7 +1096,7 @@ impl Reach {
     /// Whether the unit at `rank` keeps its row of a body whose cut is `cut` only because plan
     /// time cannot decide it: "undecided at plan time" ([`Outside::profile`]).
     pub(crate) fn undecided(&self, rank: u32, cut: Cut) -> bool {
-        usize::try_from(rank).ok().and_then(|i| self.units.get(i)).is_some_and(|unit| cut.under(unit.test_atom) == Tri::Unknown)
+        usize::try_from(rank).ok().and_then(|i| self.units.get(i)).map_or(false, |unit| cut.under(unit.test_atom) == Tri::Unknown)
     }
 
     /// The first file (by name) on which unit `unit`'s module tree as walked today (`walked`,
@@ -1170,7 +1171,7 @@ pub(crate) fn task_rows<P: ViewPlan>(tasks: &[Task], outlined: &[Outlined<'_>], 
             let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&file)) else { continue };
             let Ok(record) = &outlined[at].made else { continue };
             let reached = !reach.ranks(file).is_empty();
-            let cuts = file_cuts(&outlined[at], g);
+            let cuts = file_cuts(&outlined[at], g).map_err(|error| error.file)?;
             for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
                 let cut = part_cut(cuts.as_ref(), part);
                 ranks.clear();
@@ -1357,7 +1358,7 @@ impl Outside {
     /// The plan's line of the profile: the body rows entered, by view ([`RowsByView`]), the
     /// entries no unit's records hold, the files no unit holds and their bodies, and the first
     /// files' paths (8 at most). Its scratch is `frame`'s.
-    pub(crate) fn profile(&self, entered: usize, rows: RowsByView, outlined: &[Outlined<'_>], into: &mut blaze_own::String<&Frame>, frame: &Frame) {
+    pub(crate) fn profile(&self, entered: usize, rows: RowsByView, outlined: &[Outlined<'_>], into: &mut blaze_own::String<&Frame>, frame: &Frame) -> fmt::Result {
         use core::fmt::Write as _;
         let absent = self.bodies.iter().filter(|one| one.2 == OutsideIs::EntryAbsent).count();
         let mut files = self.files(outlined, frame);
@@ -1373,12 +1374,13 @@ impl Outside {
             rows.view_checked,
             rows.view_not,
             self.undecided,
-        ).expect("write body profile to frame string");
+        )?;
         for file in files.iter().take(8) {
             let one = &outlined[*file as usize];
             let path = reported_path(core::slice::from_ref(one), one.name);
-            writeln!(into, "bodies: no unit holds: {path}").expect("write unheld path to frame string");
+            writeln!(into, "bodies: no unit holds: {path}")?;
         }
+        Ok(())
     }
 }
 
@@ -1415,12 +1417,12 @@ fn parent_paths<'o, 'f>(outlined: &'o [Outlined<'_>], frame: &'f Frame) -> Vec<(
     for (at, one) in outlined.iter().enumerate() {
         let Ok(record) = &one.made else { continue };
         for part in record.parts.iter() {
-            if matches!(part.locate, Locate::File { edition } if !crate::data_include::is_data(edition))
-                && let Ok(child) = outlined.binary_search_by_key(&part.name, |o| o.name)
-            {
-                let path = outlined[child].path.as_slice();
-                if seen.insert((path, one.path.as_slice())) {
-                    parents.push((path, at));
+            if matches!(part.locate, Locate::File { edition } if !crate::data_include::is_data(edition)) {
+                if let Ok(child) = outlined.binary_search_by_key(&part.name, |o| o.name) {
+                    let path = outlined[child].path.as_slice();
+                    if seen.insert((path, one.path.as_slice())) {
+                        parents.push((path, at));
+                    }
                 }
             }
         }

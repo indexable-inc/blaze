@@ -59,7 +59,7 @@ pub(crate) fn command(
         .ok_or_else(|| CliError::Usage("`blaze jit-exec` requires --manifest <hex>"))?;
     let want_stats = parsed.flag("stats")
         || crate::env_var(env, blaze_paths::env_vars::BLAZE_STATS)?
-            .is_some_and(|v| !v.is_empty() && v != "0");
+            .map_or(false, |v| !v.is_empty() && v != "0");
 
     let manifest = JitBuildManifest::decode_hex(manifest_hex, frame).map_err(|why| {
         CliError::Export(blaze_own::Box::new_in(

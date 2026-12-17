@@ -152,7 +152,7 @@ pub(crate) fn plan<'h>(names: &NamesStage<'_>, scoped: Option<&crate::engine_che
     let Some(world) = names.names.as_ref() else { return Ok(planned) };
     for (name, source) in crate::names::parts(world).iter() {
         let at = world.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: *name, table: crate::engine_check::Table::WorldCrates, key: *name })?;
-        if scoped.is_some_and(|s| !s.allows(at)) {
+        if scoped.map_or(false, |s| !s.allows(at)) {
             continue;
         }
         // A crate with no check scope (refused by the list, or a dependency's proc macro kept for
@@ -567,10 +567,10 @@ impl<'p> OutlinedByPath<'p> {
         let mut cur = head;
         while cur != u32::MAX {
             let idx = cur as usize;
-            if let Some(one) = outlined.get(idx)
-                && reach.binary_search(&one.name).is_ok()
-            {
-                return idx;
+            if let Some(one) = outlined.get(idx) {
+                if reach.binary_search(&one.name).is_ok() {
+                    return idx;
+                }
             }
             cur = self.next.get(idx).copied().unwrap_or(u32::MAX);
         }
@@ -578,10 +578,10 @@ impl<'p> OutlinedByPath<'p> {
             let mut cur = head;
             while cur != u32::MAX {
                 let idx = cur as usize;
-                if let Some(one) = outlined.get(idx)
-                    && preferred.binary_search(&one.name).is_ok()
-                {
-                    return idx;
+                if let Some(one) = outlined.get(idx) {
+                    if preferred.binary_search(&one.name).is_ok() {
+                        return idx;
+                    }
                 }
                 cur = self.next.get(idx).copied().unwrap_or(u32::MAX);
             }
@@ -633,13 +633,17 @@ impl<'p> MemberOutlines<'p> {
             self.spans.resize(member + 1, None);
         }
         let slot = &mut self.spans[member];
-        if slot.as_ref().is_none_or(|(key, _)| *key != record) {
-            let start = self.rows.len();
-            load(&mut self.rows);
-            *slot = Some((record, start..self.rows.len()));
-        }
-        let (_, span) = slot.as_ref().expect("member outline rows installed");
-        &self.rows[span.clone()]
+        let span = match slot {
+            Some((key, span)) if *key == record => span.clone(),
+            Some(_) | None => {
+                let start = self.rows.len();
+                load(&mut self.rows);
+                let span = start..self.rows.len();
+                *slot = Some((record, span.clone()));
+                span
+            }
+        };
+        &self.rows[span]
     }
 
     fn for_items(
@@ -690,16 +694,18 @@ impl WorkspaceOutlines {
         outlined: &[Outlined<'_>],
         heap: &'static blaze_own::Heap,
     ) -> &'a mut Self {
-        if slot.as_ref().is_none_or(|w| w.graph != graph || w.outline_paths != outline_paths) {
+        if slot.as_ref().map_or(false, |w| w.graph != graph || w.outline_paths != outline_paths) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| {
             let alloc = heap.shared();
-            *slot = Some(Self {
+            Self {
                 graph,
                 outline_paths,
                 by_path: OutlinedByPath::build(outlined, alloc),
                 members: MemberOutlines::new(alloc),
-            });
-        }
-        slot.as_mut().expect("workspace outline index installed")
+            }
+        })
     }
 }
 
@@ -956,7 +962,7 @@ impl HeadsStage {
             .binary_search_by_key(&name, |(n, _)| *n)
             .ok()
             .and_then(|at| self.task_labels.get(at))
-            .is_some_and(|(_, label)| into.write_str(label).is_ok())
+            .map_or(false, |(_, label)| into.write_str(label).is_ok())
     }
 
     /// Release scratch after the last upstream wave. The live listings and semantic
@@ -1124,55 +1130,57 @@ impl HeadsStage {
         let mut preopened = SVec::new_in(at_phase);
         let mut closed_jobs: SVec<'p, (usize, Job<'r, 'p>)> = SVec::new_in(at_phase);
         let mut pre_refused: SVec<'p, (usize, &'static str, SVec<'p, CellId>)> = SVec::new_in(at_phase);
-        if !items.is_empty() && !tasks.is_empty()
-            && let (Some(graph), Some(names)) = (handles.graph, handles.names)
-            && let Some(list) = kept.list(&cx, store, &graph, frame)?
-            && kept.lazy_trees(handles.env, graph.out, list).is_ok()
-        {
-            let cache = scope_cache.get_or_insert_with(|| crate::front_load::CrateRecordsCache::new(CrateGraph::len(&list), g));
-            let mut by_name: SVec<'p, (Name, usize)> = SVec::with_capacity_in(CrateGraph::len(&list), at_phase);
-            by_name.extend((0..CrateGraph::len(&list)).map(|at| (impl_tables_name(list.key(at)), at)));
-            by_name.sort_unstable();
-            for (idx, task) in tasks.iter().enumerate() {
-                let Ok(found) = by_name.binary_search_by_key(&task.planned.name, |(name, _)| *name) else {
-                    continue;
-                };
-                let Some(&(_, at)) = by_name.get(found) else {
-                    continue;
-                };
-                if list.member(at) {
-                    continue;
-                }
-                match scope_by_need_heads(cache, read, &cx, store, snapshot, names, &list, at, at_phase, frame, heap)? {
-                    Ok((scope, true)) => {
-                        if scope.rest.iter().any(|one| list.member(one.world_at)) {
-                            continue;
+        if !items.is_empty() && !tasks.is_empty() {
+            if let (Some(graph), Some(names)) = (handles.graph, handles.names) {
+                if let Some(list) = kept.list(&cx, store, &graph, frame)? {
+                    if kept.lazy_trees(handles.env, graph.out, list).is_ok() {
+                        let cache = scope_cache.get_or_insert_with(|| crate::front_load::CrateRecordsCache::new(CrateGraph::len(&list), g));
+                        let mut by_name: SVec<'p, (Name, usize)> = SVec::with_capacity_in(CrateGraph::len(&list), at_phase);
+                        by_name.extend((0..CrateGraph::len(&list)).map(|at| (impl_tables_name(list.key(at)), at)));
+                        by_name.sort_unstable();
+                        for (idx, task) in tasks.iter().enumerate() {
+                            let Ok(found) = by_name.binary_search_by_key(&task.planned.name, |(name, _)| *name) else {
+                                continue;
+                            };
+                            let Some(&(_, at)) = by_name.get(found) else {
+                                continue;
+                            };
+                            if list.member(at) {
+                                continue;
+                            }
+                            match scope_by_need_heads(cache, read, &cx, store, snapshot, names, &list, at, at_phase, frame, heap)? {
+                                Ok((scope, true)) => {
+                                    if scope.rest.iter().any(|one| list.member(one.world_at)) {
+                                        continue;
+                                    }
+                                    let cells = scope_cells(graph.name, &list, at, Some(&scope), at_phase);
+                                    let own = names.input_of(blaze_drive::key::crate_scope_name(&list.key(at))).map(|input| input.name);
+                                    if let Some(own) = own {
+                                        let (prev_framed, changed_modules, prev_reads) = take_prev_impl_delta(&mut prev_deltas, list.key(at), shelf, at_phase);
+                                        closed_jobs.push((
+                                            idx,
+                                            Job { task: *task, krate: list.key(at), own, own_crate: scope.own, rest: scope.rest, scope: scope.scope, cells, prev_framed, changed_modules, prev_reads },
+                                        ));
+                                    } else {
+                                        pre_refused.push((idx, "its crate has no names record this command (its `Names` task failed)", cells));
+                                    }
+                                }
+                                Ok((scope, false)) => {
+                                    let why = match scope.cut_cause(&list) {
+                                        Some(cause) => crate::engine_head_notes::leak(g, format_args!("its crate's {cause}")),
+                                        None => "its crate's check scope was cut and `scope_of` kept no cut (engine_bodies.rs `scope_of`)",
+                                    };
+                                    let cells = scope_cells(graph.name, &list, at, Some(&scope), at_phase);
+                                    pre_refused.push((idx, why, cells));
+                                }
+                                Err(cause) => {
+                                    let cells = scope_cells(graph.name, &list, at, None, at_phase);
+                                    let why = crate::engine_head_notes::leak(g, format_args!("its crate's check scope was not read: {cause}"));
+                                    bstd::error::ignored(cause, Ignore::SaidInRefusal);
+                                    pre_refused.push((idx, why, cells));
+                                }
+                            }
                         }
-                        let cells = scope_cells(graph.name, &list, at, Some(&scope), at_phase);
-                        let own = names.input_of(blaze_drive::key::crate_scope_name(&list.key(at))).map(|input| input.name);
-                        if let Some(own) = own {
-                            let (prev_framed, changed_modules, prev_reads) = take_prev_impl_delta(&mut prev_deltas, list.key(at), shelf, at_phase);
-                            closed_jobs.push((
-                                idx,
-                                Job { task: *task, krate: list.key(at), own, own_crate: scope.own, rest: scope.rest, scope: scope.scope, cells, prev_framed, changed_modules, prev_reads },
-                            ));
-                        } else {
-                            pre_refused.push((idx, "its crate has no names record this command (its `Names` task failed)", cells));
-                        }
-                    }
-                    Ok((scope, false)) => {
-                        let why = match scope.cut_cause(&list) {
-                            Some(cause) => crate::engine_head_notes::leak(g, format_args!("its crate's {cause}")),
-                            None => "its crate's check scope was cut and `scope_of` kept no cut (engine_bodies.rs `scope_of`)",
-                        };
-                        let cells = scope_cells(graph.name, &list, at, Some(&scope), at_phase);
-                        pre_refused.push((idx, why, cells));
-                    }
-                    Err(cause) => {
-                        let cells = scope_cells(graph.name, &list, at, None, at_phase);
-                        let why = crate::engine_head_notes::leak(g, format_args!("its crate's check scope was not read: {cause}"));
-                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
-                        pre_refused.push((idx, why, cells));
                     }
                 }
             }
@@ -1246,7 +1254,7 @@ impl HeadsStage {
         let mut closed_cursor = 0usize;
         let mut pre_refused_cursor = 0usize;
         for (idx, task) in tasks.iter().enumerate() {
-            if closed_jobs.get(closed_cursor).is_some_and(|(at, _)| *at == idx) {
+            if closed_jobs.get(closed_cursor).map_or(false, |(at, _)| *at == idx) {
                 closed_cursor += 1;
                 continue;
             }
@@ -1526,24 +1534,28 @@ impl HeadsStage {
                     if id.of.kind != Kind::ImplBucket {
                         continue;
                     }
-                    if let Some(&idx) = index.get(&id.of)
-                        && let Some(impl_done) = impl_slice.get(idx)
-                        && let Ok(pos) = impl_done.defines.binary_search_by_key(&id.cell, |(c, _)| *c)
-                        && let Some(&(_, new_digest)) = impl_done.defines.get(pos)
-                        && *digest != new_digest
-                    {
-                        *digest = new_digest;
-                        changed = true;
+                    if let Some(&idx) = index.get(&id.of) {
+                        if let Some(impl_done) = impl_slice.get(idx) {
+                            if let Ok(pos) = impl_done.defines.binary_search_by_key(&id.cell, |(c, _)| *c) {
+                                if let Some(&(_, new_digest)) = impl_done.defines.get(pos) {
+                                    if *digest != new_digest {
+                                        *digest = new_digest;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                if changed
-                    && let Ok(made_at) = self.made.binary_search_by_key(&done.name, |m| m.name)
-                    && let Some(made_row) = self.made.get_mut(made_at)
-                {
-                    made_row.reads.clear();
-                    for group in done.reads.chunk_by(|a, b| a.0.of == b.0.of) {
-                        if let Some((id, digest)) = group.first() {
-                            made_row.reads.push((id.of, *digest));
+                if changed {
+                    if let Ok(made_at) = self.made.binary_search_by_key(&done.name, |m| m.name) {
+                        if let Some(made_row) = self.made.get_mut(made_at) {
+                            made_row.reads.clear();
+                            for group in done.reads.chunk_by(|a, b| a.0.of == b.0.of) {
+                                if let Some((id, digest)) = group.first() {
+                                    made_row.reads.push((id.of, *digest));
+                                }
+                            }
                         }
                     }
                 }
@@ -1563,7 +1575,7 @@ pub(crate) fn complete(cx: &Cx, store: &mut dyn crate::store::Store<'_>, names: 
     let mut read_back = 0u32;
     let list = world.list();
     for r in 0..blaze_world::crate_list::CrateGraph::len(list) {
-        if scoped.is_some_and(|s| !s.allows(r)) {
+        if scoped.map_or(false, |s| !s.allows(r)) {
             continue;
         }
         if !blaze_world::check_scope::has_check_scope(list, r) {
@@ -2023,7 +2035,7 @@ impl PartialEq for SubjectFile {
         match (*self, *other) {
             (SubjectFile::Resolved(a), SubjectFile::Resolved(b)) => a == b,
             (SubjectFile::Path(a), SubjectFile::Path(b)) if a == b => true,
-            _ => self.resolve() == other.resolve(),
+            (SubjectFile::Path(_), _) | (SubjectFile::Resolved(_), SubjectFile::Path(_)) => self.resolve() == other.resolve(),
         }
     }
 }
@@ -2041,7 +2053,7 @@ impl Ord for SubjectFile {
         match (*self, *other) {
             (SubjectFile::Resolved(a), SubjectFile::Resolved(b)) => a.cmp(&b),
             (SubjectFile::Path(a), SubjectFile::Path(b)) if a == b => core::cmp::Ordering::Equal,
-            _ => self.resolve().cmp(&other.resolve()),
+            (SubjectFile::Path(_), _) | (SubjectFile::Resolved(_), SubjectFile::Path(_)) => self.resolve().cmp(&other.resolve()),
         }
     }
 }
@@ -2612,18 +2624,24 @@ pub(crate) fn outline_head_source(outline: &blaze_zir::file_items::Outline<'_>, 
     h.update(&crate::signature::signature_source(outline, at, text).0);
     if let ItemDetail::Fn { body_holds_items } = item.detail {
         h.update(&[u8::from(item.body.is_some()), u8::from(body_holds_items)]);
-    } else if matches!(item.detail, ItemDetail::Static { body_holds_items: false })
-        && matches!(item.visibility, blaze_surface::WrittenVis::Private)
-        && !item.flags.contains(blaze_surface::ItemFlags::MACRO_CALL)
-        && !work::may_expand(outline, item, text)
-        && let Some(body) = work::checked_body(outline, item)
-        && let Some(prefix) = static_head_prefix(item, text, body.start)
-    {
-        // The frozen head verifies only the declaration prefix. Readers evaluating the
-        // initializer record the definition cell through read_const_body.
-        h.part(prefix);
-    } else if work::checked_body(outline, item).is_some() || work::expansion_entry(outline, item, text) {
-        h.update(&item.hash.0);
+    } else {
+        let body = work::checked_body(outline, item);
+        let prefix = if matches!(item.detail, ItemDetail::Static { body_holds_items: false })
+            && matches!(item.visibility, blaze_surface::WrittenVis::Private)
+            && !item.flags.contains(blaze_surface::ItemFlags::MACRO_CALL)
+            && !work::may_expand(outline, item, text)
+        {
+            body.and_then(|body| static_head_prefix(item, text, body.start))
+        } else {
+            None
+        };
+        if let Some(prefix) = prefix {
+            // The frozen head verifies only the declaration prefix. Readers evaluating the
+            // initializer record the definition cell through read_const_body.
+            h.part(prefix);
+        } else if body.is_some() || work::expansion_entry(outline, item, text) {
+            h.update(&item.hash.0);
+        }
     }
     // A trait owns its methods' signatures, including whether each has a default.
     if item.kind() == ItemKind::Trait {
@@ -2648,11 +2666,11 @@ pub(crate) fn outline_head_source(outline: &blaze_zir::file_items::Outline<'_>, 
         parent = anc.parent;
     }
     for attr in outline.file_attrs() {
-        if matches!(attr.kind, AttrKind::Cfg | AttrKind::CfgAttr)
-            && let Some(written) = text.get(attr.range.to_usize())
-        {
-            h.update(&[2, u8::from(attr.kind == AttrKind::CfgAttr)]);
-            crate::engine_plan_cfg::hash_cfg_tokens(&mut h, written);
+        if matches!(attr.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
+            if let Some(written) = text.get(attr.range.to_usize()) {
+                h.update(&[2, u8::from(attr.kind == AttrKind::CfgAttr)]);
+                crate::engine_plan_cfg::hash_cfg_tokens(&mut h, written);
+            }
         }
     }
     h.finish()
@@ -2669,11 +2687,12 @@ fn static_head_prefix<'t>(item: &blaze_surface::Item, text: &'t str, body_start:
     let gap = item.text(text, blaze_surface::Range::new(item.signature.end, body_start));
     let mut end = item.signature.end;
     for token in tokenize(gap, FrontmatterAllowed::No, Cpu::BASELINE) {
-        end += token.len;
-        match token.kind {
-            TokenKind::Eq => return Some(item.text(text, blaze_surface::Range::new(0, end)).as_bytes()),
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => {}
-            _ => break,
+        end = end.checked_add(token.len)?;
+        if token.kind == TokenKind::Eq {
+            return Some(item.text(text, blaze_surface::Range::new(0, end)).as_bytes());
+        }
+        if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            break;
         }
     }
     None
@@ -2813,7 +2832,7 @@ impl<'s> Owners<'s> {
         // Preserve first-in-reader-order precedence even for colliding prefixes.
         let k = match self.body_indexes {
             Some((_, first)) => *first.get(&u64::from_ne_bytes(prefix))?,
-            None => (0..NamesSource::crate_count(records)).find(|&k| NamesSource::crate_key(records, k).is_some_and(|key| key.prefix() == prefix))?,
+            None => (0..NamesSource::crate_count(records)).find(|&k| NamesSource::crate_key(records, k).map_or(false, |key| key.prefix() == prefix))?,
         };
         let key = NamesSource::crate_key(records, k)?;
         let scope = blaze_drive::key::crate_scope_name(&key);
@@ -2828,13 +2847,13 @@ impl<'s> Owners<'s> {
         // `g`: the listing's lists are the request heap's, `Listings`' own (kept for the call's
         // shape, which the head tasks and the stretches share: engine_heads_once.rs `one_head`).
         let _ = g;
-        if let Ok(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p)
-            && let Some(&(_, listing)) = self.filled.get(at)
-        {
-            return Some(match listing {
-                Ok(listing) => listing.place(id, scope),
-                Err(why) => HeadAt::Unlisted { scope, why },
-            });
+        if let Ok(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
+            if let Some(&(_, listing)) = self.filled.get(at) {
+                return Some(match listing {
+                    Ok(listing) => listing.place(id, scope),
+                    Err(why) => HeadAt::Unlisted { scope, why },
+                });
+            }
         }
         let Some(one) = self.over.records(k).filter(|one| one.key == key) else {
             if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
@@ -2969,12 +2988,12 @@ fn in_modules_only_view(view: blaze_surface::FileItemsView<'_>, item: &blaze_sur
 
 /// Mirrors `signature.rs` `is_signature_entry` directly over a serialized `FileItemsView`.
 fn is_signature_entry_view(view: blaze_surface::FileItemsView<'_>, item: &blaze_surface::Item) -> bool {
-    if let Some(parent) = item.parent
-        && let Some(up) = view.item(parent)
-        && item.kind() == blaze_surface::ItemKind::Function
-        && up.kind() == blaze_surface::ItemKind::Impl
-    {
-        return in_modules_only_view(view, &up.item);
+    if let Some(parent) = item.parent {
+        if let Some(up) = view.item(parent) {
+            if item.kind() == blaze_surface::ItemKind::Function && up.kind() == blaze_surface::ItemKind::Impl {
+                return in_modules_only_view(view, &up.item);
+            }
+        }
     }
     if own_head_kind(item.kind()) || matches!(item.kind(), blaze_surface::ItemKind::MacroCall | blaze_surface::ItemKind::ExternBlock) {
         return in_modules_only_view(view, item);
@@ -3537,10 +3556,10 @@ impl Listings {
     ) -> Result<&'static Listing, ListingError> {
         self.asks.fetch_add(1, Ordering::Relaxed);
         let key = blaze_id::CrateItemKey(ContentId(at.krate));
-        if self.plant != ListingsPlant::PerAsk
-            && let Some(found) = self.lists.pin().get(&at).copied()
-        {
-            return Ok(found);
+        if self.plant != ListingsPlant::PerAsk {
+            if let Some(found) = self.lists.pin().get(&at).copied() {
+                return Ok(found);
+            }
         }
         let made = self.list_crate(cx, records, over, k, key, subjects);
         if let Some(why) = crate::engine_head_notes::source_failure(records, self.heap.alloc()) {
@@ -3716,9 +3735,7 @@ impl Listings {
                     pending.push(PendingPart { slot, subject, text, heads, module_paths, calls, key, faulted });
                 }
             }
-            if pending.len() >= 2
-                && let Some(cx) = cx
-            {
+            if let Some(cx) = cx.filter(|_| pending.len() >= 2) {
                 let plant = self.plant;
                 let heap = self.heap;
                 let pending_slice = pending.as_slice();
@@ -3910,7 +3927,7 @@ impl Listings {
         let mut puts: Vec<(Key, &[u8]), Alloc<'static>> = Vec::new_in(g);
         puts.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
             (HeldKey::Record(key), HeldVal::Record(Held { bytes, made: true, .. })) => Some((*key, self.bytes(*bytes))),
-            _ => None,
+            (HeldKey::Scope(_), _) | (HeldKey::Record(_), HeldVal::Record(Held { made: false, .. }) | HeldVal::Mapped { .. } | HeldVal::Scope(_)) => None,
         }));
         puts.sort_unstable_by_key(|(key, _)| *key);
         for (key, bytes) in puts.iter() {
@@ -3933,7 +3950,7 @@ impl Listings {
         let mut keys: Vec<Key, Alloc<'static>> = Vec::with_capacity_in(self.held.len(), g);
         keys.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
             (HeldKey::Record(key), HeldVal::Record(_) | HeldVal::Mapped { .. }) => Some(*key),
-            _ => None,
+            (HeldKey::Scope(_), _) | (HeldKey::Record(_), HeldVal::Scope(_)) => None,
         }));
         keys.sort_unstable();
         keys
@@ -3955,7 +3972,7 @@ impl Listings {
         joins.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
             (HeldKey::Record(key), HeldVal::Record(held)) if held.join => Some((*key, listing_record::bytes_digest(self.bytes(held.bytes)))),
             (HeldKey::Record(key), HeldVal::Mapped { join_digest: Some(digest) }) => Some((*key, *digest)),
-            _ => None,
+            (HeldKey::Scope(_), _) | (HeldKey::Record(_), HeldVal::Record(_) | HeldVal::Mapped { join_digest: None } | HeldVal::Scope(_)) => None,
         }));
         joins.sort_unstable_by_key(|(key, _)| *key);
         let mut bytes = blaze_ids::Hasher::new(LISTINGS_BYTES_DOMAIN);
@@ -4298,7 +4315,7 @@ fn walk_crate<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, k: usize
             // `directory_digest`), so no part keyed by this is stored: the marker is the call's.
             let row = match texts.entry(call) {
                 Ok(Some(entry)) => listing_record::call_row(&entry),
-                _ => ContentId::of(NO_DIRECTORY_ROW_DOMAIN, &call.0.0),
+                Ok(None) | Err(_) => ContentId::of(NO_DIRECTORY_ROW_DOMAIN, &call.0.0),
             };
             calls.push((path.top.0, listing_record::PlacedCall { top: path.top.1.0, call, row }));
         }
@@ -4437,10 +4454,10 @@ fn file_rows<'n>(
 /// A names read as its crate's task defines it (engine_bodies.rs `widen`'s rule): a cell of a
 /// crate with a cell table stays its cell (its lang rows one of them); any other its record whole.
 pub(crate) fn names_read(view: View<'_, '_>, id: CellId) -> CellId {
-    match id.of.kind {
-        Kind::CrateScope if id.cell != WHOLE && view.cell(&CellId { of: id.of, cell: CELLS }) != blaze_drive::key::ABSENT => id,
-        Kind::CrateScope => CellId { of: id.of, cell: WHOLE },
-        _ => id,
+    if id.of.kind == Kind::CrateScope && (id.cell == WHOLE || view.cell(&CellId { of: id.of, cell: CELLS }) == blaze_drive::key::ABSENT) {
+        CellId { of: id.of, cell: WHOLE }
+    } else {
+        id
     }
 }
 
@@ -4736,7 +4753,9 @@ fn require_producers<'p>(
             Kind::Signature => crate::engine_scope_reads::today(today, id).is_none()
                 && (entering.binary_search(&id.of).is_ok() || view.cell(id) == blaze_drive::key::ABSENT),
             Kind::FileItems => view.cell(id) == blaze_drive::key::ABSENT,
-            _ => false,
+            Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group | Kind::Expansion
+            | Kind::ImplBucket | Kind::BodyCheck | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+            | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => false,
         }) {
             missing.push((at, id, id));
         }
@@ -5055,7 +5074,7 @@ impl HeadsStage {
         for &(member, reach_idx) in scoped_members.iter() {
             let scope_name = blaze_drive::key::crate_scope_name(&list.key(member));
             let prefix = list.key(member).prefix();
-            let reaches_any = reached_roots.get(reach_idx).is_some_and(|(_, any)| *any);
+            let reaches_any = reached_roots.get(reach_idx).map_or(false, |(_, any)| *any);
             if !reaches_any {
                 unvisited_members.push(member);
                 continue;
@@ -5095,7 +5114,7 @@ impl HeadsStage {
             for &(member, reach_idx) in unscoped_members.iter() {
                 let scope_name = blaze_drive::key::crate_scope_name(&list.key(member));
                 let prefix = list.key(member).prefix();
-                if reached_roots.get(reach_idx).is_some_and(|(_, any)| *any) {
+                if reached_roots.get(reach_idx).map_or(false, |(_, any)| *any) {
                     walks.push((scope_name, prefix, reach_idx));
                 }
                 unscoped_by_root.push((reach_idx, scope_name, prefix));
@@ -5134,7 +5153,7 @@ impl HeadsStage {
                 let member_rows = member_outlines.for_items(member, input.at, &items, list.shown_from(member), by_path, fa);
                 let holds_task_file = member_rows.iter().any(|row| {
                     by_path.any_in_chain(row.chain.0, |idx| {
-                        handles.outlined.get(idx).is_some_and(|one| task_files.binary_search(&one.name).is_ok())
+                        handles.outlined.get(idx).map_or(false, |one| task_files.binary_search(&one.name).is_ok())
                     })
                 });
                 if !holds_task_file {
@@ -5238,7 +5257,7 @@ impl HeadsStage {
                     }
                 }
             }
-            let whole = holding.iter().copied().find(|&idx| jobs.get(idx).is_some_and(|job| job.whole));
+            let whole = holding.iter().copied().find(|&idx| jobs.get(idx).map_or(false, |job| job.whole));
             match (holding.first().copied(), whole) {
                 // No unit holds its file under its cfg: no unit's head, a row with no finding on
                 // the cells that say so (each member's names cell, the graph's), so a unit that
@@ -5304,14 +5323,15 @@ impl HeadsStage {
                                 true => job.tasks.push(*task),
                                 false => made.reads.extend(job.cells.iter().copied()),
                             }
-                            if !unscoped_by_root.is_empty()
-                                && let Ok(idx) = scoped_root_by_prefix.binary_search_by_key(&job.prefix, |(p, _)| *p)
-                                && let Some(&(_, reach_idx)) = scoped_root_by_prefix.get(idx)
-                            {
-                                let from = unscoped_by_root.partition_point(|(r, _, _)| *r < reach_idx);
-                                if let Some(rest) = unscoped_by_root.get(from..) {
-                                    for &(_, unit, prefix) in rest.iter().take_while(|(r, _, _)| *r == reach_idx) {
-                                        made.reads.push(crate::engine_body_plan::file_not_held_cell(view, unit, prefix));
+                            if !unscoped_by_root.is_empty() {
+                                if let Ok(idx) = scoped_root_by_prefix.binary_search_by_key(&job.prefix, |(p, _)| *p) {
+                                    if let Some(&(_, reach_idx)) = scoped_root_by_prefix.get(idx) {
+                                        let from = unscoped_by_root.partition_point(|(r, _, _)| *r < reach_idx);
+                                        if let Some(rest) = unscoped_by_root.get(from..) {
+                                            for &(_, unit, prefix) in rest.iter().take_while(|(r, _, _)| *r == reach_idx) {
+                                                made.reads.push(crate::engine_body_plan::file_not_held_cell(view, unit, prefix));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -5656,7 +5676,8 @@ impl HeadsStage {
                 let (ran, ns) = worked.next().ok_or_else(|| CliError::Text {
                     what: "missing result for a planned head shard (engine_heads.rs)",
                 })?;
-                let tasks = &job.tasks[split.from as usize..split.to as usize];
+                let tasks = job.tasks.get(split.from as usize..split.to as usize)
+                    .ok_or(CliError::Text { what: "head shard exceeds its crate's tasks" })?;
                 let each = u64::try_from(tasks.len()).unwrap_or(1).max(1);
                 let made = match ran {
                     Ok(Ok(made)) => made,
@@ -5822,9 +5843,7 @@ impl HeadsStage {
             // The counts: each (item, cell, unit) once so multiple module mounts in one unit each
             // count as a frozen cell; an item frozen under 2+ distinct units is counted shared.
             let mut items = one.items;
-            if items.len() == 1
-                && let Some(&(_, _, unit)) = items.first()
-            {
+            if let &[(_, _, unit)] = items.as_slice() {
                 counts.frozen = counts.frozen.saturating_add(1);
                 counts.items = counts.items.saturating_add(1);
                 if !units.contains(&unit) {
@@ -5937,7 +5956,7 @@ impl OnBoard<'_> {
 fn board_label(entry_name: Option<&str>, name: Name) -> crate::engine_status::Label {
     match entry_name {
         Some(shown) if !shown.is_empty() => crate::engine_status::Label::of(shown),
-        _ => crate::engine_status::Label::debug(&name),
+        None | Some(_) => crate::engine_status::Label::debug(&name),
     }
 }
 
@@ -6586,7 +6605,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
     let mut cur_done: SVec<'p, Result<WorkedHead<'p>, HeadFailed<'p>>> = SVec::with_capacity_in(cur_tasks.len(), env.at_phase);
     let mut cur_at_task = 0usize;
     let mut active: Option<ActiveTask<'_, '_, 'p>> = None;
-    let memo = outcomes.memo();
+    let memo = outcomes.memo().map_err(HeadAbort::Incomplete)?;
     // Normally one source serves the entire shard. A single macro expansion can
     // exceed the scratch budget. On pressure, reset the source, keeping the
     // same records, task cursor and shard memo. A refusal discards the shard.
@@ -6769,11 +6788,11 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                     let mut failed: Option<&'static str> = None;
                     // Two heads under one cell would be two values under one key (rule 21): the whole
                     // entry is refused, the two heads named as its text names them.
-                    if let Some(two) = mine.windows(2).find(|two| two.first().zip(two.get(1)).is_some_and(|(a, b)| a.cell == b.cell))
-                        && let (Some(first), Some(second)) = (two.first(), two.get(1))
-                    {
-                        let (one, other) = (first.label, second.label);
-                        failed = Some(crate::engine_head_notes::leak(g, format_args!("two heads of its entry fall under one cell: {one} and {other}, the same kind and name (engine_heads.rs `head_cell`)")));
+                    if let Some(two) = mine.windows(2).find(|two| two.first().zip(two.get(1)).map_or(false, |(a, b)| a.cell == b.cell)) {
+                        if let (Some(first), Some(second)) = (two.first(), two.get(1)) {
+                            let (one, other) = (first.label, second.label);
+                            failed = Some(crate::engine_head_notes::leak(g, format_args!("two heads of its entry fall under one cell: {one} and {other}, the same kind and name (engine_heads.rs `head_cell`)")));
+                        }
                     }
                     // Track the expansion cell even when the call has no head yet. A change that adds
                     // its first head must rerun this entry. Freezing a head requests its text separately.
@@ -7239,7 +7258,7 @@ mod nested {
         for dirty_slot in [0u32, 1] {
             let once = HeadsOnce::new(heap, OncePlant::Rule, Sources::Job);
             let clean = ShardOutcomes::new(alloc);
-            clean.memo().put(frozen).expect("clean recursive freeze");
+            clean.memo().expect("exclusive shard writer").put(frozen).expect("clean recursive freeze");
             let dirty = ShardOutcomes::new(alloc);
             let frame = Frame::with_reserve(8 << 20, bstd::mem::Tag::Other).expect("records frame");
             let bump = frame.alloc(blaze_own::Erased::new(&frame)).handle();
@@ -7248,7 +7267,7 @@ mod nested {
             let records: &Records<'_> = frame.alloc(Records::new(&keys, &MissingItems, log, &frame, bump));
             let refusal = || source_failure(records, g);
             let why = {
-                let memo = dirty.memo();
+                let memo = dirty.memo().expect("exclusive shard writer");
                 publish_head(&memo, &refusal, Ok(Entry { want: sibling, ..frozen }), g).expect("prior provisional head");
                 assert!(records.current_file(0, 0).is_none());
                 let why = refusal().expect("missing recursive source recorded");

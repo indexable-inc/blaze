@@ -227,7 +227,7 @@ impl BlazeProbeChecker {
             // (matches `native_module_compile::scan_host_feature_rows` and `rustc`'s `lib_features`).
             let staged = texts
                 .read(idx, u.root)
-                .is_some_and(|text| text.contains("staged_api"));
+                .map_or(false, |text| text.contains("staged_api"));
             if !staged {
                 continue;
             }
@@ -330,12 +330,11 @@ impl BlazeProbeChecker {
         if c.bootstrap == Some("-1") && !crate_attrs.features.is_empty() {
             return rejected("error[E0554]: `#![feature]` may not be used on the stable release channel");
         }
-        if let Some(attr_name) = crate_attrs.crate_name.as_deref()
-            && let CrateName::Keyed(given) = c.crate_name
-            && attr_name != given
-        {
-            let msg = std::format!("error: crate name `{attr_name}` does not match `--crate-name {given}`");
-            return rejected(&msg);
+        if let (Some(attr_name), CrateName::Keyed(given)) = (crate_attrs.crate_name.as_deref(), c.crate_name) {
+            if attr_name != given {
+                let msg = std::format!("error: crate name `{attr_name}` does not match `--crate-name {given}`");
+                return rejected(&msg);
+            }
         }
 
         // 3. Open pinned toolchain for `c.target` and load/reuse its cached sysroot records.
@@ -641,7 +640,7 @@ impl BlazeProbeChecker {
 
         // Binary crate without `#![no_main]` and not `--test` must define `fn main`.
         if is_bin && !crate_attrs.no_main && !c.line.test {
-            let has_main = root_names.done.get(&root_names.root).is_some_and(|r| {
+            let has_main = root_names.done.get(&root_names.root).map_or(false, |r| {
                 r.scope.as_ref()
                     .bindings
                     .iter()
@@ -771,9 +770,10 @@ impl BlazeProbeChecker {
         imported_defs.sort_unstable();
         imported_defs.dedup();
         for def_key in imported_defs {
-            if records.crate_of(def_key).is_some_and(|k| k >= tc_base)
-                && let Some(unstable_feat) = check_item_stability(records, def_key, &crate_attrs.features)
-            {
+            if !records.crate_of(def_key).map_or(false, |k| k >= tc_base) {
+                continue;
+            }
+            if let Some(unstable_feat) = check_item_stability(records, def_key, &crate_attrs.features) {
                 let msg = std::format!("error[E0658]: use of unstable library feature `{unstable_feat}`");
                 return rejected(&msg);
             }
@@ -809,9 +809,7 @@ impl BlazeProbeChecker {
             if let Want::Impl(lib) = want {
                 let mut members: std::vec::Vec<Want> = std::vec::Vec::new();
                 records.each_member_row(lib, &mut |m| {
-                    if m.kind == ItemKind::Function
-                        && let Some(name) = m.name
-                    {
+                    if let Some(name) = m.name.filter(|_| m.kind == ItemKind::Function) {
                         members.push(Want::MemberFn(
                             lib,
                             member_key_of(checker_of(lib), MemberKind::Fn, name),
@@ -859,11 +857,11 @@ impl BlazeProbeChecker {
                     BodyRefusedOutcome::Incomplete(why) => return incomplete("probe", &why),
                 }
             }
-            if !verdict.gaps.is_empty() {
-                return incomplete("probe", &std::format!("type-check gap: {}", verdict.gaps[0]));
+            if let Some(gap) = verdict.gaps.first() {
+                return incomplete("probe", &std::format!("type-check gap: {}", gap));
             }
-            if !verdict.undecided.is_empty() {
-                return incomplete("probe", &std::format!("undecided check: {}", verdict.undecided[0].text.as_str()));
+            if let Some(check) = verdict.undecided.first() {
+                return incomplete("probe", &std::format!("undecided check: {}", check.text.as_str()));
             }
             if let Some(finding) = borrow_verdict.findings.first() {
                 let msg = std::format!("error[{}]: {}", finding.code, finding.text);
@@ -877,19 +875,20 @@ impl BlazeProbeChecker {
         // 9. Stability check on every sysroot item directly referenced by crate 0's heads & bodies.
         let mut held_sysroot: std::vec::Vec<LibKey> = std::vec::Vec::new();
         world.each_own_referenced_lib_item(&own_items, check_alloc, &mut |lib_key| {
-            if records.crate_of(lib_key).is_some_and(|k| k >= tc_base) {
+            if records.crate_of(lib_key).map_or(false, |k| k >= tc_base) {
                 held_sysroot.push(lib_key);
             }
         });
         for r in reached.iter() {
             if let Ok(facts) = &r.got.0.facts {
                 for row in facts.rows.iter() {
-                    if matches!(row.fact.kind, FactKind::Head | FactKind::Adt | FactKind::TypeAlias)
-                        && let Some(Origin::Item(lib_key)) =
-                            world.front.keys.origin(blaze_typeck::ItemKey(row.fact.key))
-                        && records.crate_of(*lib_key).is_some_and(|k| k >= tc_base)
-                    {
-                        held_sysroot.push(*lib_key);
+                    if !matches!(row.fact.kind, FactKind::Head | FactKind::Adt | FactKind::TypeAlias) {
+                        continue;
+                    }
+                    if let Some(Origin::Item(lib_key)) = world.front.keys.origin(blaze_typeck::ItemKey(row.fact.key)) {
+                        if records.crate_of(*lib_key).map_or(false, |k| k >= tc_base) {
+                            held_sysroot.push(*lib_key);
+                        }
                     }
                 }
             }
@@ -1023,10 +1022,11 @@ fn scan_crate_inner_attrs(source: &str, edition: parser::Edition) -> CrateInnerA
         let mut depth = 1u32;
         let mut j = lbrack + 1;
         while j < n && depth > 0 {
-            match lexed.kind(j) {
-                K::L_BRACK => depth += 1,
-                K::R_BRACK => depth -= 1,
-                _ => {}
+            let kind = lexed.kind(j);
+            if kind == K::L_BRACK {
+                depth += 1;
+            } else if kind == K::R_BRACK {
+                depth -= 1;
             }
             j += 1;
         }
@@ -1226,7 +1226,13 @@ fn check_one_want<'w, 'a>(
             let misses = world.want_type_misses(want);
             if let Some(first) = misses.first() {
                 let msg = std::format!("error[E0412]: unresolved type in signature: {first:?}");
-                return Some(checked(misses.len() as u32, Some(&msg), &[], out_alloc));
+                let Ok(count) = u32::try_from(misses.len()) else {
+                    return Some(ProbeAnswer::Unknown(Cause::Incomplete {
+                        item: GuardedString::from_str_in(&std::format!("{want:?}"), out_alloc),
+                        why: GuardedString::from_str_in("unresolved type count exceeds u32", out_alloc),
+                    }));
+                };
+                return Some(checked(count, Some(&msg), &[], out_alloc));
             }
             if let Some(gap) = world.want_alias_gap(want) {
                 let outcome = match gap.why.as_ref() {
@@ -1342,7 +1348,7 @@ fn check_item_stability<'r>(
         ItemStability::Stable => None,
         ItemStability::Unstable { feature, implied_by } => {
             let ok = enabled_features.iter().any(|f| {
-                f == &feature || implied_by.as_deref().is_some_and(|imp| f == imp)
+                f == &feature || implied_by.as_deref().map_or(false, |imp| f == imp)
             });
             if ok { None } else { Some(feature) }
         }
@@ -1386,10 +1392,11 @@ fn parse_outer_stability(item_text: &str) -> ItemStability {
         let mut depth = 1u32;
         let mut j = lb + 1;
         while j < n && depth > 0 {
-            match lexed.kind(j) {
-                K::L_BRACK => depth += 1,
-                K::R_BRACK => depth -= 1,
-                _ => {}
+            let kind = lexed.kind(j);
+            if kind == K::L_BRACK {
+                depth += 1;
+            } else if kind == K::R_BRACK {
+                depth -= 1;
             }
             j += 1;
         }
@@ -1709,7 +1716,7 @@ mod tests {
         let store = real_home_dir();
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL));
         let clock = io.need_clock().expect("clock");
-        let producers = crate::producers::table(&crate::producers::scripts_source());
+        let producers = crate::producers::table(&crate::producers::scripts_source().expect("scripts source")).expect("producer table");
         let heap = blaze_own::testing::heap();
         let inner = BlazeProbeChecker::new(
             store.clone(),

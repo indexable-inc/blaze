@@ -183,14 +183,11 @@ pub(crate) fn scan_stage1_unsafe_tokens(text: &str) -> Option<(&'static str, &'s
         let slice = text.get(offset..offset + len).unwrap_or("");
         offset = offset.saturating_add(len);
 
-        match token.kind {
-            TokenKind::Whitespace
-            | TokenKind::LineComment { .. }
-            | TokenKind::BlockComment { .. }
-            | TokenKind::Frontmatter { .. } => continue,
-            TokenKind::Eof => break,
-            _ => {}
+        if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. }
+            | TokenKind::BlockComment { .. } | TokenKind::Frontmatter { .. }) {
+            continue;
         }
+        if token.kind == TokenKind::Eof { break; }
 
         // Track `# [ ... ]` / `# ! [ ... ]` attribute brackets.
         if token.kind == TokenKind::OpenBracket {
@@ -277,10 +274,14 @@ pub(crate) fn check_stage1_unsafe_policy(
     };
 
     // 1. Check Section 6 (`links`) for FFI decls, foreign symbols, exports, and init sections.
-    if !secs.links.is_empty()
-        && let Ok(blaze_ladder::native_links::Table::Links(links)) =
-            blaze_ladder::native_links::open_table(secs.links, alloc)
-    {
+    if !secs.links.is_empty() {
+        let links = match blaze_ladder::native_links::open_table(secs.links, alloc) {
+            Ok(blaze_ladder::native_links::Table::Links(links)) => links,
+            Ok(blaze_ladder::native_links::Table::Refused(why)) => {
+                return Some(make("refused links", std::format!("crate `{crate_name}`: {why}")));
+            }
+            Err(why) => return Some(make("invalid links", std::format!("crate `{crate_name}`: {why:?}"))),
+        };
         if let Some(decl) = links.decls.first() {
             return Some(make(
                 "extern block",
@@ -376,7 +377,12 @@ pub(crate) fn check_stage1_unsafe_policy(
     //    `#[no_mangle]`, `#[export_name]`, and `extern` blocks.
     let mut file_buf = Bytes::new_in(cx.frame(), "stage1 unsafe policy scan");
     for i in 0..items.files() {
-        let Ok(Some(file)) = items.file_surface(i as u32) else { continue };
+        let Ok(at) = u32::try_from(i) else {
+            return Some(make("too many files", std::format!("crate `{crate_name}`: file {i} exceeds the record index range")));
+        };
+        let Ok(Some(file)) = items.file_surface(at) else {
+            return Some(make("invalid file", std::format!("crate `{crate_name}`: file {i} cannot be inspected")));
+        };
         let path_str = file.path.as_str();
         let Some(rest) = path_str.strip_prefix('/') else { continue };
         let Some((tree_str, inner)) = rest.split_once('/') else { continue };
@@ -392,9 +398,7 @@ pub(crate) fn check_stage1_unsafe_policy(
                 .tree(cx, cx.frame(), tree_id)
                 .and_then(|pack| pack.read_str_slice(inner, cx.frame()).ok().flatten())
         };
-        if let Some(text) = text
-            && let Some((construct, desc)) = scan_stage1_unsafe_tokens(text)
-        {
+        if let Some((construct, desc)) = text.and_then(scan_stage1_unsafe_tokens) {
             return Some(make(
                 construct,
                 std::format!(
@@ -879,9 +883,8 @@ impl<'m> Folder<'m> {
 impl Records<'static> for Folder<'_> {
     fn record(&mut self, source: &SourceId<'_>) -> Option<&'static [u8]> {
         let key = source.key();
-        if let Ok(at) = self.pre_mapped.binary_search_by(|(held, _)| held.cmp(&key))
-            && let Some(&(_, bytes)) = self.pre_mapped.get(at)
-        {
+        if let Ok(at) = self.pre_mapped.binary_search_by(|(held, _)| held.cmp(&key)) {
+            let &(_, bytes) = self.pre_mapped.get(at)?;
             self.opened.records_mapped.set(self.opened.records_mapped.get().saturating_add(1));
             self.opened.mapped_bytes.set(self.opened.mapped_bytes.get().saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)));
             return Some(bytes);
@@ -1022,7 +1025,8 @@ fn append_section<A: core::alloc::Allocator>(
     bytes: &[u8],
 ) {
     const ALIGN: usize = 16;
-    let at = payload.len().next_multiple_of(ALIGN);
+    // A resident Vec is bounded by isize::MAX, leaving room for up to ALIGN - 1 padding bytes.
+    let at = payload.len().div_ceil(ALIGN) * ALIGN;
     payload.resize(at, 0);
     payload.extend_from_slice(bytes);
     if let Some(slot) = places.get_mut(idx) {
@@ -1185,7 +1189,7 @@ fn encode_tests_section<'a>(
     };
     let test_marks = match (member, &tests_record) {
         (true, Some(section)) => test_marks::findings(names, section),
-        _ => blaze_own::Vec::new_in(Global),
+        (false, _) | (true, None) => blaze_own::Vec::new_in(Global),
     };
     let bytes = tests_record.as_ref().map_or(&[][..], |section| &section.bytes[..]);
     TestsSection { bytes: copy_to_kept(bytes, kept), refused: tests_refused, marks: test_marks }
@@ -1252,14 +1256,24 @@ impl<'a> NamesPool<'a> {
             return Ok(());
         }
         let lanes = workers.get().saturating_mul(4);
-        let weight = items.iter().map(|item| item.weight).sum::<u64>();
+        let invalid = |why: &'static str| bstd::task::TaskError {
+            scope: cx.name(),
+            task: "names: resolve module items",
+            why: bstd::task::TaskWhy::Failed(String::from(why)),
+        };
+        let weight = items.iter().try_fold(0u64, |sum, item| {
+            item.byte_start.checked_add(item.byte_len).ok_or_else(|| invalid("names chunk span overflow"))?;
+            sum.checked_add(item.weight).ok_or_else(|| invalid("combined item weight overflow"))
+        })?;
         let target = weight.div_ceil(u64::from(lanes));
-        let limit = u32::try_from(items.len()).expect("Names rows fit u32").div_ceil(lanes).max(8);
+        let limit = u32::try_from(items.len()).map_err(|_| invalid("too many names rows"))?.div_ceil(lanes).max(8);
         let chunks = split_top_level_chunks(&items, target, limit, Global);
         let mut slots = blaze_own::Vec::with_capacity_in(chunks.len(), Global);
         for chunk in chunks {
-            let start = items[chunk.first_item_idx as usize].item_id as usize;
-            let next = (chunk.first_item_idx + chunk.item_count) as usize;
+            let first = chunk.first_item_idx as usize;
+            let start = items.get(first).ok_or_else(|| invalid("invalid names chunk start"))?.item_id as usize;
+            let next = first.checked_add(chunk.item_count as usize).filter(|&n| n <= items.len())
+                .ok_or_else(|| invalid("invalid names chunk length"))?;
             let end = items.get(next).map_or(len, |item| item.item_id as usize);
             slots.push((start..end, None));
         }
@@ -1274,7 +1288,7 @@ impl<'a> NamesPool<'a> {
             },
         )?;
         for (_, result) in slots {
-            merge(result.expect("each Names chunk completed before merge"));
+            merge(result.ok_or_else(|| invalid("missing names chunk after join"))?);
         }
         Ok(())
     }
@@ -1428,11 +1442,14 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         let lens = [done.record.len(), 0, sec2.len(), sec3.len(), sec4.len(), sec5.len(), sec6.len(), 0];
         let mut total_len = sections::HEAD;
         for len in lens {
-            total_len = total_len.next_multiple_of(ALIGN).saturating_add(len);
+            total_len = total_len.div_ceil(ALIGN).checked_mul(ALIGN)
+                .and_then(|at| at.checked_add(len)).filter(|&end| end <= isize::MAX as usize)
+                .ok_or_else(|| unwritten("payload", "section lengths overflow".into()))?;
         }
         if has_surface {
             let sec7_est = (sec2.len().saturating_add(sec3.len()) / 4).saturating_add(4096);
-            total_len = total_len.saturating_add(sec7_est);
+            total_len = total_len.checked_add(sec7_est).filter(|&end| end <= isize::MAX as usize)
+                .ok_or_else(|| unwritten("payload", "cell table reservation overflow".into()))?;
         }
         let mut payload = blaze_own::Vec::with_capacity_in(total_len, Global);
         payload.resize(sections::HEAD, 0);
@@ -1465,8 +1482,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                     blaze_scope::names_cells::crate_table(done.names, names_bytes, items_bytes, &wholes, scratch)
                         .map_err(|error| unwritten("cell table", blaze_own::format_in!(scratch.alloc(), "{error:?}").as_str().into()))?
                 };
-                let at = payload.len().next_multiple_of(ALIGN);
-                let final_len = at.saturating_add(bytes.len());
+                let at = payload.len().div_ceil(ALIGN) * ALIGN;
+                let final_len = at.checked_add(bytes.len()).filter(|&end| end <= isize::MAX as usize)
+                    .ok_or_else(|| unwritten("payload", "cell table length overflow".into()))?;
                 if final_len > payload.capacity() {
                     payload.reserve_exact(final_len - payload.len());
                 }
@@ -1483,7 +1501,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
             .saturating_add(unresolved(done.names, member, waits, &mut findings));
         // Serial streaming path: stream each section directly into `payload` from rolled-back
         // scratch scopes (rule 11), trimming scratch once after all sections finish.
-        let initial_cap = sections::HEAD.saturating_add(done.record.len().saturating_mul(4));
+        let initial_cap = done.record.len().checked_mul(4).and_then(|n| sections::HEAD.checked_add(n))
+            .filter(|&end| end <= isize::MAX as usize)
+            .ok_or_else(|| unwritten("payload", "initial section reservation overflow".into()))?;
         let mut payload = blaze_own::Vec::with_capacity_in(initial_cap, Global);
         payload.resize(sections::HEAD, 0);
         // Section 0: Exports. Section 1: Inner (omitted on disk).
@@ -1537,8 +1557,9 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                     blaze_scope::names_cells::crate_table(done.names, names_bytes, items_bytes, &wholes, scratch)
                         .map_err(|error| unwritten("cell table", blaze_own::format_in!(scratch.alloc(), "{error:?}").as_str().into()))?
                 };
-                let at = payload.len().next_multiple_of(ALIGN);
-                let final_len = at.saturating_add(bytes.len());
+                let at = payload.len().div_ceil(ALIGN) * ALIGN;
+                let final_len = at.checked_add(bytes.len()).filter(|&end| end <= isize::MAX as usize)
+                    .ok_or_else(|| unwritten("payload", "cell table length overflow".into()))?;
                 if final_len > payload.capacity() {
                     payload.reserve_exact(final_len - payload.len());
                 }
@@ -1641,18 +1662,18 @@ struct PathFinding {
 /// The pieces before the arguments in a [`placed`] finding's message.
 const PLACE_PIECES: usize = 3;
 
-/// The byte offset of `word` in `text` at or after `from`, as a whole identifier.
-fn find_word(text: &str, word: &str, from: usize) -> Option<usize> {
+/// The byte range of `word` in `text` at or after `from`, as a whole identifier.
+fn find_word(text: &str, word: &str, from: usize) -> Option<(u32, u32)> {
     let ident = |b: u8| b == b'_' || b.is_ascii_alphanumeric();
     let bytes = text.as_bytes();
     let mut at = from;
     while let Some(found) = text.get(at..).and_then(|rest| rest.find(word)) {
         let start = at + found;
         let end = start + word.len();
-        let before = start.checked_sub(1).is_some_and(|b| ident(bytes[b]));
-        let after = bytes.get(end).is_some_and(|b| ident(*b));
+        let before = start.checked_sub(1).and_then(|b| bytes.get(b)).map_or(false, |&b| ident(b));
+        let after = bytes.get(end).map_or(false, |b| ident(*b));
         if !before && !after && !word.is_empty() {
-            return Some(start);
+            return Some((u32::try_from(start).ok()?, u32::try_from(end).ok()?));
         }
         at = start + word.len().max(1);
     }
@@ -1677,7 +1698,10 @@ fn unresolved<'a>(c: &blaze_scope::resolve::CrateNames<'a>, member: bool, waits:
                     (c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(site.index as usize).copied()), path, *segment as usize, *why)
                 }
                 ScopeError::Macro { call, path, segment, why } => (c.tables.calls.get(call).map(|src| src.loc), path, *segment as usize, *why),
-                _ => continue,
+                ScopeError::ExternCrate { .. } | ScopeError::RestrictedNotAncestor { .. }
+                | ScopeError::Duplicate { .. } | ScopeError::WiderReexport { .. }
+                | ScopeError::Ambiguous { .. } | ScopeError::Inconsistent { .. }
+                | ScopeError::RecursionLimit { .. } | ScopeError::Refused { .. } => continue,
             };
             let into_failed = waits.waits_on(r.scope.as_ref().module, error).is_some();
             if !project || into_failed {
@@ -1695,10 +1719,10 @@ fn unresolved<'a>(c: &blaze_scope::resolve::CrateNames<'a>, member: bool, waits:
                     let mut from = 0usize;
                     let mut found = None;
                     for seg in path.segments.iter().take(segment + 1) {
-                        found = find_word(entry, seg, from).map(|start| (start, start + seg.len()));
-                        from = found.map_or(from, |(_, end)| end);
+                        found = find_word(entry, seg, from);
+                        from = found.map_or(from, |(_, end)| end as usize);
                     }
-                    at = found.map_or((0, 0), |(s, e)| (s as u32, e as u32));
+                    at = found.unwrap_or((0, 0));
                     message.extend_from_slice(file.path.trim_start_matches("/0/").as_bytes());
                     message.push(0x1F);
                     let chain = crate::work::item_chain(&file.outline, item, text);
@@ -2523,7 +2547,7 @@ impl Names<'_> {
         }
         let mut each = |run: blaze_world::crate_list::Run<'_>| {
             let listed = self.script_run(ContentId(run.subject));
-            let same = listed.is_some_and(|listed| {
+            let same = listed.map_or(false, |listed| {
                 listed.unit == run.unit && listed.side == run.side && listed.name == run.name && listed.version == run.version && listed.producers().eq(run.producers.iter().copied())
             });
             if !same {
@@ -2741,7 +2765,10 @@ fn make_world<'f>(
     };
     let mut by_dir: blaze_own::Vec<(&str, &str), Global> = blaze_own::Vec::with_capacity_in(members.len(), Global);
     for entry in members.iter() {
-        by_dir.push((entry.dir, lock.package(entry.id).name.as_str()));
+        let package = lock.packages.get(entry.id.index()).ok_or_else(|| NamesError::World(
+            std::format!("member package {} is outside the lockfile", entry.id.index())
+        ))?;
+        by_dir.push((entry.dir, package.name.as_str()));
     }
     by_dir.sort_unstable();
     if let Some(pair) = by_dir.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -2753,19 +2780,22 @@ fn make_world<'f>(
     let mut packages = blaze_own::Vec::with_capacity_in(lock.packages.len(), frame);
     packages.resize(lock.packages.len(), (false, None));
     for unit in graph.units.iter() {
-        if let Some(slot) = packages.get_mut(unit.package.index()) {
-            slot.0 = true;
-        }
+        let slot = packages.get_mut(unit.package.index()).ok_or_else(|| NamesError::World(
+            std::format!("unit {} has package {} outside the lockfile", unit.name.as_str(), unit.package.index())
+        ))?;
+        slot.0 = true;
     }
     for entry in members.iter() {
-        packages[entry.id.index()].1.get_or_insert(entry);
+        packages.get_mut(entry.id.index()).ok_or_else(|| NamesError::World(
+            std::format!("member package {} is outside the lockfile", entry.id.index())
+        ))?.1.get_or_insert(entry);
     }
     let mut paths: blaze_own::Vec<blaze_world::CheckoutPath<'static>, &Frame> =
         blaze_own::Vec::with_capacity_in(members.len(), frame);
-    for at in 0..lock.packages.len() {
-        let id = LockId(at as u32);
-        let package = lock.package(id);
-        let (active, member) = packages[at];
+    for (at, (package, &(active, member))) in lock.packages.iter().zip(packages.iter()).enumerate() {
+        let id = LockId(u32::try_from(at).map_err(|_| NamesError::World(
+            std::format!("lockfile package index {at} exceeds u32")
+        ))?);
         if !active || !matches!(package.source, LockSource::Path) {
             continue;
         }
@@ -2773,7 +2803,7 @@ fn make_world<'f>(
             let dependent = graph
                 .units
                 .iter()
-                .find(|unit| unit.deps.iter().any(|dep| graph.units[dep.unit.0 as usize].package == id))
+                .find(|unit| unit.deps.iter().any(|dep| graph.units.get(dep.unit.0 as usize).map_or(false, |unit| unit.package == id)))
                 .map(|unit| String::from(unit.name.as_str()));
             return Err(NamesError::PathNotMember { package: String::from(package.name.as_str()), dependent });
         };
@@ -2787,7 +2817,13 @@ fn make_world<'f>(
         let words = bstd::mem::format_in!(frame, "{e}");
         match e {
             WorldError::Toolchain(_) => NamesError::Toolchain(String::from(words.as_str())),
-            _ => NamesError::World(String::from(words.as_str())),
+            WorldError::Source(_) | WorldError::PathNotPlaced { .. } | WorldError::BlazeEditionBuildScript { .. }
+            | WorldError::BlazeEditionProcMacro { .. } | WorldError::Units(_) | WorldError::ToolchainCrateNotOpened { .. }
+            | WorldError::ToolchainRoot { .. } | WorldError::Cycle { .. } | WorldError::NoTarget { .. }
+            | WorldError::NoStdScriptCfg { .. } | WorldError::NoToolchainCrate { .. } | WorldError::ToolchainEdition { .. }
+            | WorldError::ToolchainDependencyNotKept { .. } | WorldError::ToolchainCycle { .. } | WorldError::Pack { .. }
+            | WorldError::SourceRecord { .. } | WorldError::Correction { .. } | WorldError::MemberDir { .. }
+            | WorldError::RepoDir { .. } | WorldError::Env(_) | WorldError::ScriptClash { .. } => NamesError::World(String::from(words.as_str())),
         }
     };
     let (world, placed, lazy_trees) = if let Some(stored) = stored_list {
@@ -2826,16 +2862,20 @@ fn make_world<'f>(
         (world, packages.finish().into_places(), None)
     };
     let span_cx = cx.span("names: the world's public crates and scripts");
-    let from_archive = |unit: blaze_unit_graph::UnitId| {
-        let package = lock.package(graph.units[unit.0 as usize].package);
-        matches!(package.source, LockSource::Registry { .. }) && matches!(package.checksum, blaze_manifest::lock::Checksum::Sha256(_))
-    };
     let crate_public = with alloc = heap {
         let mut flags = crate::guarded::Scratch::with_capacity(world.crates.len());
-        flags.extend_from_iter(world.crates.iter().map(|krate| match krate.origin {
-            blaze_world::Origin::Toolchain(_) => true,
-            blaze_world::Origin::Unit(unit) => from_archive(unit),
-        }));
+        for (row, krate) in world.crates.iter().enumerate() {
+            let public = match krate.origin {
+                blaze_world::Origin::Toolchain(_) => true,
+                blaze_world::Origin::Unit(id) => {
+                    let unit = graph.units.get(id.index()).ok_or(NamesError::ListFact { row, what: "unit id out of range" })?;
+                    let package = lock.packages.get(unit.package.index()).ok_or(NamesError::ListFact { row, what: "lock package id out of range" })?;
+                    matches!(package.source, LockSource::Registry { .. })
+                        && matches!(package.checksum, blaze_manifest::lock::Checksum::Sha256(_))
+                }
+            };
+            flags.push(public);
+        }
         flags
     };
     let mut scripts = std::vec::Vec::new_in(Global);

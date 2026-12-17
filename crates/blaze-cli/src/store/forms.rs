@@ -258,7 +258,8 @@ pub(crate) fn note_once<D: Driver>(cx: &Cx, blaze: &Dir<ReadWrite>, lent: &Lent<
     }
     let found = list(cx, blaze, &root()?)?;
     if found.len() > 0 {
-        let total_bytes: u64 = found.iter().map(|it| it.bytes).sum();
+        let total_bytes = found.iter().try_fold(0u64, |total, it| total.checked_add(it.bytes))
+            .ok_or(CliError::Text { what: "old store byte count overflow" })?;
         let noun = if found.len() == 1 { "store" } else { "stores" };
         let frame = cx.frame();
         let headline = bstd::mem::format_in!(
@@ -301,8 +302,9 @@ pub(crate) fn note_once<D: Driver>(cx: &Cx, blaze: &Dir<ReadWrite>, lent: &Lent<
             err.line(cx, format_args!("{line}"))?;
         }
     }
+    let count = u32::try_from(found.len()).map_err(|_| CliError::Text { what: "too many old store forms" })?;
     lent.root(OTHER_FORMS_LOOKED, &[]).map_err(|error| CliError::Store(StoreFailure::Place(super::PlaceError::Lent(error))))?;
-    Ok(found.len() as u32)
+    Ok(count)
 }
 
 #[cfg(test)]

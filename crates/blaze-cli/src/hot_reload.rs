@@ -181,7 +181,7 @@ pub(crate) fn inspect_source_functions(
         return Err(HotReloadError::Syntax {
             path: path.to_path_buf(),
             line: view.span_map().line_column(error.range.start).0 as usize,
-            diagnostic: outline.message(&error).expect("an outline error has a message").into(),
+            diagnostic: outline.message(&error).unwrap_or("outline error without a diagnostic message").into(),
         });
     }
 
@@ -941,14 +941,13 @@ impl LiveReloadSession {
             wanted.entry(name.as_str()).or_default().insert(path.as_path(), None);
         }
         for row in &records.met {
-            if let Some(rows) = row.function.rsplit("::").next().and_then(|name| wanted.get_mut(name))
-                && let Some(location) = locations.get(&row.symbol.0)
-            {
+            if let (Some(rows), Some(location)) = (
+                row.function.rsplit("::").next().and_then(|name| wanted.get_mut(name)),
+                locations.get(&row.symbol.0),
+            ) {
                 let file = location.as_ref()
                     .map_err(|why| format!("cannot locate compiled {}: {why:?}", row.function))?;
-                if let Some(found) = rows.get_mut(file.as_path())
-                    && found.replace(row).is_some()
-                {
+                if rows.get_mut(file.as_path()).and_then(|found| found.replace(row)).is_some() {
                     return Err(format!("ambiguous published instances for {} in {}", row.function, file.display()));
                 }
             }

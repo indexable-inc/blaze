@@ -203,7 +203,8 @@ impl SingleflightCore {
                     self.phase = Phase::Fetching;
                 }
             }
-            _ => {}
+            Phase::Acquiring | Phase::WaitingForSleep | Phase::ReloadingAfterSleep | Phase::ReloadingAfterLock
+            | Phase::Fetching | Phase::Releasing { .. } | Phase::Finished(_) => {}
         }
     }
 
@@ -248,7 +249,8 @@ impl SingleflightCore {
         match self.phase {
             Phase::ReloadingAfterSleep => self.phase = Phase::RecheckAfterSleep,
             Phase::ReloadingAfterLock => self.phase = Phase::RecheckAfterLock,
-            _ => {}
+            Phase::InitialCheck | Phase::Acquiring | Phase::WaitingForSleep | Phase::RecheckAfterSleep
+            | Phase::RecheckAfterLock | Phase::Fetching | Phase::Releasing { .. } | Phase::Finished(_) => {}
         }
     }
 
@@ -285,6 +287,8 @@ pub(crate) enum SingleflightError<E> {
     Lock(StoreError),
     /// The lock file path could not be formed beneath `STORE_ROOT`.
     LockPath,
+    /// Terminal state and recorded operation result disagree.
+    MissingResult,
     /// Sleeping via the explicit `Clock` was cancelled or failed.
     Sleep(bstd::clock::SleepError),
     /// The caller's `check_local`, `reload_local`, or `fetch` returned `Err(E)`.
@@ -301,6 +305,7 @@ impl<E: fmt::Display> fmt::Display for SingleflightError<E> {
                 *waited_ns as f64 / 1e6,
             ),
             SingleflightError::Lock(e) => write!(f, "singleflight lock error: {e}"),
+            SingleflightError::MissingResult => f.write_str("singleflight ended without a matching result"),
             SingleflightError::LockPath => f.write_str("singleflight lock path is not a valid relative file name"),
             SingleflightError::Sleep(e) => write!(f, "singleflight backoff wait interrupted: {e}"),
             SingleflightError::Inner(e) => fmt::Display::fmt(e, f),
@@ -406,14 +411,14 @@ pub(crate) fn run_singleflight_dir<T, E>(
                     }
                     SingleflightOutcome::FetchFailed => match result {
                         Some(Err(e)) => return Err(SingleflightError::Inner(e)),
-                        _ => unreachable!("FetchFailed always records Err"),
+                        Some(Ok(_)) | None => return Err(SingleflightError::MissingResult),
                     },
                     SingleflightOutcome::LocalHit
                     | SingleflightOutcome::WaitedForPeer { .. }
                     | SingleflightOutcome::Fetched { .. } => match result {
                         Some(Ok(v)) => return Ok((v, outcome)),
                         Some(Err(e)) => return Err(SingleflightError::Inner(e)),
-                        None => unreachable!("successful singleflight always records Ok"),
+                        None => return Err(SingleflightError::MissingResult),
                     },
                 }
             }

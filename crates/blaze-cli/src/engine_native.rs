@@ -454,42 +454,51 @@ fn elf_holds_native(file: &[u8]) -> Result<bool, ElfNativeRead> {
 /// `__TEXT,__text`, or a library besides libSystem (which the launcher has). The words and the
 /// initializers live in that text, so an image with neither holds nothing a start would load.
 fn macho_holds_native(file: &[u8]) -> Result<bool, &'static str> {
-    let u32_at = |at: usize| file.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or("a load command past the file's end");
-    let u64_at = |at: usize| file.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).ok_or("a section past the file's end");
-    if u32_at(0)? != 0xfeed_facf {
+    let u32_at = |bytes: &[u8], at: usize| {
+        bytes.get(at..).and_then(|rest| rest.get(..4)).and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes).ok_or("a load command field past its end")
+    };
+    if u32_at(file, 0)? != 0xfeed_facf {
         return Err("the record is not a 64-bit Mach-O file");
     }
-    let ncmds = u32_at(16)?;
-    let mut at = 32usize;
+    let ncmds = u32_at(file, 16)?;
+    let len = usize::try_from(u32_at(file, 20)?).map_err(|_| "load command length exceeds usize")?;
+    let mut commands = file.get(32..).and_then(|rest| rest.get(..len)).ok_or("truncated Mach-O load commands")?;
     for _ in 0..ncmds {
-        let (cmd, size) = (u32_at(at)?, u32_at(at + 4)? as usize);
+        let cmd = u32_at(commands, 0)?;
+        let size = usize::try_from(u32_at(commands, 4)?).map_err(|_| "a load command size exceeds usize")?;
+        if size < 8 {
+            return Err("a load command shorter than its header");
+        }
+        let command = commands.get(..size).ok_or("a load command past the file's end")?;
         match cmd {
-            // LC_SEGMENT_64: its sections, 80 bytes each from +72 (`<mach-o/loader.h>`).
+            // LC_SEGMENT_64: its sections, 80 bytes each from +72 (<mach-o/loader.h>).
             0x19 => {
-                let nsects = u32_at(at + 64)? as usize;
-                for k in 0..nsects {
-                    let s = at + 72 + k * 80;
-                    let names = file.get(s..s + 32).ok_or("a section past the file's end")?;
-                    if names.starts_with(b"__text\0") && names[16..].starts_with(b"__TEXT\0") && u64_at(s + 40)? > 0 {
-                        return Ok(true);
+                let count = usize::try_from(u32_at(command, 64)?).map_err(|_| "a section count exceeds usize")?;
+                let len = count.checked_mul(80).ok_or("section table length overflow")?;
+                let sections = command.get(72..).and_then(|rest| rest.get(..len)).ok_or("sections past the load command")?;
+                for section in sections.chunks_exact(80) {
+                    if section.starts_with(b"__text\0") && section[16..].starts_with(b"__TEXT\0") {
+                        let size = <[u8; 8]>::try_from(&section[40..48]).map_err(|_| "a truncated section size")?;
+                        if u64::from_le_bytes(size) > 0 {
+                            return Ok(true);
+                        }
                     }
                 }
             }
-            // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB: the name from `name.offset`.
+            // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB: the name from name.offset.
             0xc | 0x8000_0018 => {
-                let name_at = at + u32_at(at + 8)? as usize;
-                let end = file.get(name_at..at + size).ok_or("a library name past its command")?;
-                let name = end.split(|b| *b == 0).next().unwrap_or(end);
+                let offset = usize::try_from(u32_at(command, 8)?).map_err(|_| "a library name offset exceeds usize")?;
+                let end = command.get(offset..).ok_or("a library name past its command")?;
+                let nul = end.iter().position(|&byte| byte == 0).ok_or("unterminated Mach-O library name")?;
+                let name = &end[..nul];
                 if name != LIB_SYSTEM {
                     return Ok(true);
                 }
             }
             _ => {}
         }
-        if size < 8 {
-            return Err("a load command shorter than its header");
-        }
-        at += size;
+        commands = commands.get(size..).ok_or("a load command past the file's end")?;
     }
     Ok(false)
 }
@@ -514,11 +523,12 @@ fn macho_exports_pure_symbol(file: &[u8]) -> bool {
     for _ in 0..ncmds {
         let Some(cmd) = u32_at(at) else { return true };
         let Some(size) = u32_at(at + 4).and_then(|v| usize::try_from(v).ok()) else { return true };
-        if size < 8 {
+        if size < 8 || file.get(at..).map_or(true, |rest| rest.len() < size) {
             return true;
         }
         // LC_SYMTAB (0x2): symoff (+8), nsyms (+12), stroff (+16), strsize (+20).
         if cmd == 0x2 {
+            if size < 24 { return true; }
             saw_symtab = true;
             let Some(symoff) = u32_at(at + 8).and_then(|v| usize::try_from(v).ok()) else { return true };
             let Some(nsyms) = u32_at(at + 12).and_then(|v| usize::try_from(v).ok()) else { return true };
@@ -526,6 +536,7 @@ fn macho_exports_pure_symbol(file: &[u8]) -> bool {
             let Some(strsize) = u32_at(at + 20).and_then(|v| usize::try_from(v).ok()) else { return true };
             let Some(str_end) = stroff.checked_add(strsize) else { return true };
             let Some(strtab) = file.get(stroff..str_end) else { return true };
+            if file.get(symoff..).map_or(true, |rest| nsyms > rest.len() / 16) { return true; }
             for k in 0..nsyms {
                 let Some(row) = k.checked_mul(16).and_then(|off| symoff.checked_add(off)) else {
                     return true;
@@ -533,14 +544,13 @@ fn macho_exports_pure_symbol(file: &[u8]) -> bool {
                 let Some(n_strx) = u32_at(row).and_then(|v| usize::try_from(v).ok()) else { return true };
                 let Some(&n_type) = file.get(row + 4) else { return true };
                 // Non-STAB (`n_type & 0xe0 == 0`), defined in a section (`N_SECT = 0x0e`), external (`N_EXT = 0x01`).
-                if (n_type & 0xef) == 0x0f
-                    && let Some(rest) = strtab.get(n_strx..)
-                {
-                    let raw = rest.split(|&b| b == 0).next().unwrap_or(rest);
+                if (n_type & 0xef) == 0x0f {
+                    let Some(rest) = strtab.get(n_strx..) else { return true };
+                    let Some(nul) = rest.iter().position(|&byte| byte == 0) else { return true };
+                    let raw = &rest[..nul];
                     let unmangled = raw.strip_prefix(b"_").unwrap_or(raw);
-                    if let Ok(name) = core::str::from_utf8(unmangled)
-                        && crate::test_cache::classify_outside_symbol(name).is_ok()
-                    {
+                    let Ok(name) = core::str::from_utf8(unmangled) else { return true };
+                    if crate::test_cache::classify_outside_symbol(name).is_ok() {
                         return true;
                     }
                 }
@@ -577,7 +587,7 @@ fn elf_exports_pure_symbol(file: &[u8]) -> bool {
     let Some(shoff) = u64_at(40).and_then(|v| usize::try_from(v).ok()) else { return true };
     let Some(shentsize) = u16_at(58).map(usize::from) else { return true };
     let Some(shnum) = u16_at(60).map(usize::from) else { return true };
-    if shoff == 0 || shnum == 0 || shentsize != 64 {
+    if shoff == 0 || shnum == 0 || shentsize != 64 || file.get(shoff..).map_or(true, |rest| shnum > rest.len() / 64) {
         return true;
     }
     for k in 0..shnum {
@@ -591,7 +601,7 @@ fn elf_exports_pure_symbol(file: &[u8]) -> bool {
         let Some(dynsym_size) = u64_at(s + 32).and_then(|v| usize::try_from(v).ok()) else { return true };
         let Some(link) = u32_at(s + 40).and_then(|v| usize::try_from(v).ok()) else { return true };
         let Some(entsize) = u64_at(s + 56).and_then(|v| usize::try_from(v).ok()) else { return true };
-        if link >= shnum || entsize < 24 {
+        if link >= shnum || entsize < 24 || file.get(dynsym_off..).map_or(true, |rest| dynsym_size > rest.len()) {
             return true;
         }
         let Some(str_sh) = link.checked_mul(64).and_then(|off| shoff.checked_add(off)) else { return true };
@@ -608,13 +618,11 @@ fn elf_exports_pure_symbol(file: &[u8]) -> bool {
             let Some(&st_info) = file.get(row + 4) else { return true };
             let Some(st_shndx) = u16_at(row + 6) else { return true };
             // Defined (`st_shndx != SHN_UNDEF`) and global/weak (`bind != STB_LOCAL`).
-            if st_shndx != 0 && (st_info >> 4) != 0
-                && let Some(rest) = dynstr.get(st_name..)
-            {
-                let raw = rest.split(|&b| b == 0).next().unwrap_or(rest);
-                if let Ok(name) = core::str::from_utf8(raw)
-                    && crate::test_cache::classify_outside_symbol(name).is_ok()
-                {
+            if st_shndx != 0 && (st_info >> 4) != 0 {
+                let Some(rest) = dynstr.get(st_name..) else { return true };
+                let Some(nul) = rest.iter().position(|&byte| byte == 0) else { return true };
+                let Ok(name) = core::str::from_utf8(&rest[..nul]) else { return true };
+                if crate::test_cache::classify_outside_symbol(name).is_ok() {
                     return true;
                 }
             }
@@ -906,7 +914,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
         || standing
             .place
             .darwin_sysroot_env
-            .is_some_and(|v| !v.trim_end_matches('/').is_empty());
+            .map_or(false, |v| !v.trim_end_matches('/').is_empty());
     let (sdk, target_sdk) = match platform {
         Platform::MacosArm64 => match standing.resolve_sdk(cx) {
             Ok(sdk) => {
@@ -967,7 +975,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
     };
     let _program = match list.root(root).strip_prefix("/0/") {
         Some(path) if native_image::linked(&list, root) => native_image::program_name_for(path, target),
-        _ => return Err(NativeError::NotAProgram { package: held(list.name(root), ask) }),
+        Some(_) | None => return Err(NativeError::NotAProgram { package: held(list.name(root), ask) }),
     };
 
     // The crates handed in, by key, to check each crate the walk reaches against.
@@ -998,7 +1006,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
             .filter(|(_, script)| {
                 crate::scripts::payload_parts(script.payload)
                     .and_then(|(_, record)| blaze_build_script::outputs::OutputsRef::open(record).ok())
-                    .is_some_and(|o| o.c_requests().next().is_some())
+                    .map_or(false, |o| o.c_requests().next().is_some())
             })
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
@@ -1012,7 +1020,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
             None => script,
             Some(c) => {
                 let package = list.name(r);
-                let defers = crate::scripts::payload_parts(script.payload).and_then(|(_, record)| blaze_build_script::outputs::OutputsRef::open(record).ok()).is_some_and(|o| o.c_requests().next().is_some());
+                let defers = crate::scripts::payload_parts(script.payload).and_then(|(_, record)| blaze_build_script::outputs::OutputsRef::open(record).ok()).map_or(false, |o| o.c_requests().next().is_some());
                 if defers {
                     use core::fmt::Write as _;
                     let mut label = blaze_own::FixedString::<{ blaze_screen::ITEM_LABEL_BYTES }>::new();
@@ -1211,7 +1219,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
         Ok(image) => image,
         Err(error) => return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
     };
-    let has_text = image.region(blaze_native::image::Region::Text).is_some_and(|r| r.len > 0);
+    let has_text = image.region(blaze_native::image::Region::Text).map_or(false, |r| r.len > 0);
     let has_extra_lib = image.libraries.iter().any(|l| {
         let install = l.install().as_bytes();
         install != LIB_SYSTEM && install != LIBC_LINUX && install != LIBM_LINUX
@@ -1411,7 +1419,7 @@ pub(crate) fn layout_native_module_crates<'s>(
                 .as_str()
                 .to_owned()
         })?;
-    let has_text = image.region(blaze_native::image::Region::Text).is_some_and(|r| r.len > 0);
+    let has_text = image.region(blaze_native::image::Region::Text).map_or(false, |r| r.len > 0);
     let has_extra_lib = image.libraries.iter().any(|l| {
         let install = l.install().as_bytes();
         install != LIB_SYSTEM && install != LIBC_LINUX && install != LIBM_LINUX

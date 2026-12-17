@@ -216,7 +216,8 @@ impl SharedNativeCodeCache {
             return 0;
         }
         let generation = dirty_gens.entry(shard).or_insert(0);
-        *generation = generation.checked_add(1).expect("native cache generation exhausted");
+        // Reserve MAX as an exhausted generation. No path may publish that value.
+        *generation = generation.saturating_add(1);
         *generation
     }
 
@@ -266,7 +267,7 @@ impl SharedNativeCodeCache {
 
     fn point_in_shard(&self, key: CodeKey, content: CodeKey, shard: CodeShard) {
         let mut guard = self.inner.lock();
-        if guard.pointers.get(&key).is_some_and(|prev| prev.content == content && prev.shard == shard) {
+        if guard.pointers.get(&key).map_or(false, |prev| prev.content == content && prev.shard == shard) {
             return;
         }
         let changed_at = Self::bump_dirty(&mut guard.dirty_gens, shard);
@@ -281,7 +282,7 @@ impl SharedNativeCodeCache {
             Err(err) => return Err(cache_error(path, err)),
         };
         let mut bytes = std::vec::Vec::new();
-        let limit = u64::try_from(MAX_NATIVE_CODE_CACHE_FILE_BYTES).expect("native shard limit fits u64");
+        let limit = MAX_NATIVE_CODE_CACHE_FILE_BYTES as u64;
         file.take(limit + 1)
             .read_to_end(&mut bytes).map_err(|err| cache_error(path, err))?;
         let (entries, pointers) = decode_native_code_cache(path, &bytes, self.shared)
@@ -334,6 +335,9 @@ impl SharedNativeCodeCache {
         let needs_save = {
             let guard = self.inner.lock();
             let dirty = guard.dirty_gens.get(&shard).copied().unwrap_or(0);
+            if dirty == u64::MAX {
+                return Err(cache_error(path, "native cache generation exhausted"));
+            }
             if dirty == 0 || guard.entries.is_empty() || guard.pointers.is_empty() {
                 false
             } else {
@@ -381,6 +385,9 @@ impl SharedNativeCodeCache {
                 return Ok(());
             }
             let dirty = guard.dirty_gens.get(&shard).copied().unwrap_or(0);
+            if dirty == u64::MAX {
+                return Err(cache_error(path, "native cache generation exhausted"));
+            }
             (dirty, entries, pointers)
         };
         let blob = encode_native_code_cache(path, &entries, &pointers)
@@ -492,7 +499,7 @@ fn decode_native_code_cache(
     let mut entries: std::vec::Vec<(CodeKey, SharedEntryBytes)> = std::vec::Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
         let key_bytes: [u8; 32] = body.get(pos..pos.checked_add(32)?)?.try_into().ok()?;
-        if entries.last().is_some_and(|(prev, _)| prev.0.0 >= key_bytes) {
+        if entries.last().map_or(false, |(prev, _)| prev.0.0 >= key_bytes) {
             return None;
         }
         pos = pos.checked_add(32)?;
@@ -512,7 +519,7 @@ fn decode_native_code_cache(
     let mut pointers: std::vec::Vec<(CodeKey, CodeKey)> = std::vec::Vec::with_capacity(pointer_count);
     for _ in 0..pointer_count {
         let key_bytes: [u8; 32] = body.get(pos..pos.checked_add(32)?)?.try_into().ok()?;
-        if pointers.last().is_some_and(|(prev, _)| prev.0.0 >= key_bytes) {
+        if pointers.last().map_or(false, |(prev, _)| prev.0.0 >= key_bytes) {
             return None;
         }
         pos = pos.checked_add(32)?;
@@ -587,7 +594,7 @@ pub(crate) fn has_cached_toolchain_code_on_disk(store: &Path) -> [bool; 2] {
         };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else { continue };
-        if name_str.strip_suffix(".bin").is_some_and(|hex| Hex64::from_hex_bytes(hex.as_bytes()).is_some())
+        if name_str.strip_suffix(".bin").map_or(false, |hex| Hex64::from_hex_bytes(hex.as_bytes()).is_some())
             && entry.path().is_file()
         {
             return [true; 2];
@@ -790,7 +797,7 @@ impl CompileGate {
         };
         let mut parker: Option<OwnArc<blaze_core::wait::Parker, SharedAlloc<'static>>> = None;
         loop {
-            {
+            let p = {
                 let mut inner = self.state.lock();
                 let budget = if inner.warmed { steady } else { cold };
                 if inner.active_workers == 0
@@ -806,9 +813,10 @@ impl CompileGate {
                 let p = parker
                     .get_or_insert_with(|| OwnArc::new_in(blaze_core::wait::Parker::new(), shared));
                 inner.waiters.push(OwnArc::clone(p));
-            }
+                p
+            };
             let _span = cx.span("native compile: wait compile gate");
-            let p = parker.as_ref().expect("parker initialized before park");
+
             let parked = p.park("native compile: wait compile gate", Some(deadline), &wait_clock);
             // Ready waiters were drained before unpark. A deadline or a kernel error
             // can instead leave our registration behind while the leader is busy.
@@ -1279,7 +1287,7 @@ fn save_cached_dep_scope_to_disk(
     let Some(blob) = encode_cached_dep_scope(scope, shared) else {
         return;
     };
-    if path.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_err()) {
+    if path.parent().map_or(false, |parent| std::fs::create_dir_all(parent).is_err()) {
         return;
     }
     let tmp = atomic_stage_tmp_path(path, "dep-scope.bin");
@@ -2005,7 +2013,7 @@ pub(crate) fn unit_has_dep_build_scripts(
                 if graph
                     .units
                     .get(dep.unit.index())
-                    .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
+                    .map_or(false, |du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
                 {
                     stack.push(dep.unit);
                 }
@@ -2590,7 +2598,7 @@ impl NativeReads {
     fn bind_external<'a>(&self, dirs: impl IntoIterator<Item = &'a Path>) -> Result<(), SelfCompileError> {
         let mut common: Option<&Path> = None;
         for dir in dirs {
-            if dir.starts_with(&self.workspace) || self.package.as_ref().is_some_and(|pkg| dir.starts_with(pkg)) {
+            if dir.starts_with(&self.workspace) || self.package.as_ref().map_or(false, |pkg| dir.starts_with(pkg)) {
                 continue;
             }
             let parent = dir.parent().ok_or_else(|| {
@@ -3393,7 +3401,7 @@ fn select_build_script_unit(
     want_sorted: &[&str],
     frame: &Frame,
 ) -> Result<UnitId, SelfCompileError> {
-    if graph.units.get(script_id.index()).is_some_and(|u| {
+    if graph.units.get(script_id.index()).map_or(false, |u| {
         u.kind == UnitKind::BuildScript
             && u.name.as_str() == package
             && u.version.as_str() == version
@@ -3613,7 +3621,9 @@ impl DepScriptProbes<'_> {
         mode: CompileMode,
         heap: &'static blaze_own::Heap,
     ) -> Result<Option<Hex64>, SelfCompileError> {
-        let name = graph.units[id.index()].name.as_str();
+        let name = graph.units.get(id.index())
+            .ok_or_else(|| SelfCompileError::Failed(std::format!("dependency unit {} out of range", id.0)))?
+            .name.as_str();
         let needs_probes = unit_has_dep_build_scripts(graph, id, mode == CompileMode::ProcMacro, heap.shared())
             .map_err(|e| SelfCompileError::HostToolUnavailable(std::format!("{mode:?} dep lookup of {name}: {e}")))?;
         if !needs_probes {
@@ -3987,7 +3997,10 @@ pub(crate) fn compile_proc_macro(
             let blaze_proc_macro::module::Source::Path { files_sha256 } = id.source else {
                 return Ok(());
             };
-            if path_pkg_files_digest(checkout, inputs.members, graph.units[unit_idx].package)? != files_sha256 {
+            let unit = graph.units.get(unit_idx).ok_or_else(|| SelfCompileError::Failed(
+                std::format!("proc-macro unit {unit_idx} out of range")
+            ))?;
+            if path_pkg_files_digest(checkout, inputs.members, unit.package)? != files_sha256 {
                 return Err(SelfCompileError::StoreError(std::format!(
                     "proc-macro files changed during compilation of {} {}", id.name, id.version
                 )));
@@ -4089,7 +4102,7 @@ fn scan_host_feature_rows<'a, 'tc>(
             };
             let staged = texts
                 .read(at, unit.root)
-                .is_some_and(|text| text.contains("staged_api"));
+                .map_or(false, |text| text.contains("staged_api"));
             if !staged {
                 continue;
             }
@@ -4192,6 +4205,9 @@ fn run_dep_build_script<'rows>(
             bs_id.0
         )));
     };
+    let package = lock.packages.get(unit.package.index()).ok_or_else(|| SelfCompileError::Failed(
+        std::format!("build-script package {} out of range for {}", unit.package.index(), unit.name.as_str())
+    ))?;
     let (tree, root) = if let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == unit.package) {
         let sr = ScriptRoot::member(dir)
             .map_err(|e| std::format!("member root for {}: {e}", unit.name.as_str()))?;
@@ -4203,7 +4219,7 @@ fn run_dep_build_script<'rows>(
         let (view, dir) = store_sources
             .files(unit.package)
             .map_err(|e| SelfCompileError::StoreError(std::format!("locating fetched package for dep build script {}: {e}", unit.name.as_str())))?;
-        let git = match &lock.packages[unit.package.index()].source {
+        let git = match &package.source {
             LockSource::Git { commit, .. } => Some(
                 blaze_build_script::git::Oid::parse_hex(commit.as_bytes()).ok_or_else(|| {
                     SelfCompileError::Failed(std::format!("invalid locked git commit for {}", unit.name.as_str()))
@@ -4403,7 +4419,7 @@ fn run_dep_build_script<'rows>(
         })?;
         // This caller folds outputs into a native module without publishing checkout
         // read cells. Preserve ensure's edit-during-compilation check for path scripts.
-        if matches!(lock.packages[unit.package.index()].source, LockSource::Path)
+        if matches!(package.source, LockSource::Path)
             && script_files()?.as_ref().map(|(digest, _)| digest) != Some(&ensured.files_digest)
         {
             return Err(SelfCompileError::StoreError(std::format!(
@@ -4499,7 +4515,7 @@ fn compile_unit_to_native(
         if uid == root_unit {
             continue;
         }
-        if graph.units.get(uid.index()).is_some_and(|u| u.kind == UnitKind::ProcMacro) {
+        if graph.units.get(uid.index()).map_or(false, |u| u.kind == UnitKind::ProcMacro) {
             let (pm_key, record, pkg, ver) = ensure_proc_macro_unit(native, dep_probes, uid, depth + 1)?;
             with alloc = resolve_alloc { dep_pm_records.push((uid, pm_key, record, pkg, ver)); }
         }
@@ -4633,7 +4649,7 @@ fn compile_unit_to_native(
 
 fn unit_closure_needs_bstd(graph: &UnitGraph<'_>, unit_order: &[UnitId]) -> bool {
     unit_order.iter().any(|uid| {
-        graph.units.get(uid.index()).is_some_and(|u| {
+        graph.units.get(uid.index()).map_or(false, |u| {
             u.name.as_str() == "bstd"
                 || u.crate_name.as_str() == "bstd"
                 || u.deps.iter().any(|d| d.name.as_str() == "bstd")
@@ -5357,7 +5373,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                 .map_err(|why| std::format!("native crate {krate} names header: {why:?}"))?;
             let items_proof = items_record::VerifiedItems::check_header(items)
                 .map_err(|why| std::format!("native crate {krate} items header: {why:?}"))?;
-            if !crates.get(krate).is_some_and(|c| c.key == names_proof.key() && c.key == items_proof.key()) {
+            if !crates.get(krate).map_or(false, |c| c.key == names_proof.key() && c.key == items_proof.key()) {
                 return Err(std::format!("native record owner mismatch for crate {krate}").into());
             }
             kept_names.push(names);
@@ -5369,7 +5385,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         for (krate, entry) in solved.iter().enumerate() {
             let tc_pack = (krate >= tc_base).then(|| tc_packs[krate - tc_base]);
             kept_tc_packs.push(tc_pack);
-            let is_pm = crates.get(krate).is_some_and(|c| c.implicit.proc_macro);
+            let is_pm = crates.get(krate).map_or(false, |c| c.implicit.proc_macro);
             kept_proc_macros.push(is_pm);
             match entry {
                 Solved::Solved(scope) => {
@@ -5910,7 +5926,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
                 for i in 0..num_shareable {
                     let reaches_k = shareable_reach
                         .get(i * reach_words + kw)
-                        .is_some_and(|w| (*w & kbit) != 0);
+                        .map_or(false, |w| (*w & kbit) != 0);
                     if reaches_k && i != k {
                         for w in 0..reach_words {
                             let bits = shareable_reach.get(k * reach_words + w).copied().unwrap_or(0);
@@ -5965,7 +5981,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
         let prefix = item_crate_prefix(item);
         let idx = crates.binary_search_by_key(&prefix, |&(p, _, _, _, _)| p).ok()?;
         // An ambiguous prefix cannot establish toolchain ownership.
-        if crates.get(idx + 1).is_some_and(|r| r.0 == prefix)
+        if crates.get(idx + 1).map_or(false, |r| r.0 == prefix)
             || (idx > 0 && crates[idx - 1].0 == prefix)
         {
             return None;
@@ -5983,7 +5999,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
         }
         self.shareable_reach
             .get(f * self.reach_words + (t / 64))
-            .is_some_and(|w| (*w & (1u64 << (t % 64))) != 0)
+            .map_or(false, |w| (*w & (1u64 << (t % 64))) != 0)
     }
 
     /// Returns the unique dominating shareable dep [`CrateItemKey`] when one dep in `touched`
@@ -7051,7 +7067,7 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
                             self.shared,
                         )));
                     }
-                    if wf.is_some_and(|f| f.used() > NATIVE_ASSEMBLE_WORKER_RESET) {
+                    if wf.map_or(false, |f| f.used() > NATIVE_ASSEMBLE_WORKER_RESET) {
                         return Ok(false);
                     }
                 }
@@ -8442,7 +8458,7 @@ mod tests {
         let frame = Frame::new(Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
-        let producers = crate::producers::table(b"native-toolchain-sharing");
+        let producers = crate::producers::table(b"native-toolchain-sharing").expect("producer table");
         let builder = crate::run_parent::builder_for(
             "2024", OverflowChecks::Off, blaze_ladder::run::Panic::Unwind,
             producers.get::<blaze_ids::producer::CodeBuilder>(),
@@ -10137,7 +10153,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
         let wave = NativeWaveCache::new_in(shared);
-        let producers = crate::producers::table(b"test-shareable-dep-reuse");
+        let producers = crate::producers::table(b"test-shareable-dep-reuse").expect("producer table");
         let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
         let builder = Builder {
             isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
@@ -10487,7 +10503,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         let alloc = erased.handle();
         let tmp_dir = blaze_core::temp::TempDir::for_test("blaze-w26a-point-persist-");
 
-        let producers = crate::producers::table(b"w26a-point-persist");
+        let producers = crate::producers::table(b"w26a-point-persist").expect("producer table");
         let edition = edition::PackageEdition::of_manifest("2024").expect("2024");
         let builder = Builder {
             isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::Linux },
