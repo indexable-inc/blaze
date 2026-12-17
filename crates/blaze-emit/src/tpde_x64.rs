@@ -526,13 +526,7 @@ fn scalar<'a>(
     let data = *view.data.get(i).ok_or(Bail::Abi)?;
     let arg = |k: usize| view.extra.get(to_idx(data) + k).copied().ok_or(Bail::Unsupported(op));
     let ty_of = |v: u32| view.tys.get(to_idx(v)).copied().map(Ty).ok_or(Bail::Unsupported(op));
-    let memory_width = |ty: Ty| {
-        if ty == Ty::I1 {
-            Ok(1)
-        } else {
-            mem_bytes_of(ty).map(|(bytes, _)| bytes).ok_or(Bail::Unsupported(op))
-        }
-    };
+    let memory_width = |ty: Ty| mem_bytes_of(ty).map(|(bytes, _)| bytes).ok_or(Bail::Unsupported(op));
     let get = |code: &mut cap::Vec<u8>, reg: XReg, v: u32| x64::load_disp(&mut (&mut *code, alloc), 8, reg, RBP, home(v));
     let binary = |code: &mut cap::Vec<u8>| -> Result<(), Bail> {
         get(code, R10, arg(0)?);

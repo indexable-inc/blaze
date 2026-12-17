@@ -1023,7 +1023,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
     let ptr_bits = view.head.ptr_bits;
     // A derived value may be saved across suspension while its equivalent
     // entry argument is rebound on resume (e.g. replacing x + 0 with x).
-    if view.blocks() == 0 || view.ops.contains(&Op::Suspend.to_byte()) {
+    if view.blocks() == 0 || view.has_suspend() {
         return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats: SuperoptStats::default() });
     }
 

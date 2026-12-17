@@ -1886,6 +1886,11 @@ impl<'a> View<'a> {
         self.ops.is_empty()
     }
 
+    /// Entry parameters can be rebound on each poll when the function suspends.
+    pub fn has_suspend(&self) -> bool {
+        self.ops.contains(&Op::Suspend.to_byte())
+    }
+
     /// Check the opcode and any comparison or atomic operation tag. Other
     /// operands still require [structural verification](crate::verify::structure).
     pub fn checked_op(&self, inst: usize) -> Option<Op> {

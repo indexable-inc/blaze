@@ -1389,13 +1389,7 @@ fn layout_local_slots<'a>(
     let raw_slot_bytes: u64 = view.slots.iter().map(|s| u64::from(s.size)).sum();
     if view.slots.len() > 1 && raw_slot_bytes > 1024 {
         let packed = crate::pass::frame::pack_slots(view, u64::from(start), limit, alloc)
-            .map_err(|err| {
-                if let crate::EmitError::TooLarge { what } = err {
-                    TierError::TooLarge { tier, what }
-                } else {
-                    TierError::Refused { tier, inst: None, what: "unexpected stack slot packing error" }
-                }
-            })?;
+            .map_err(|err| super::slot_error(tier, err))?;
         let Ok(end) = u32::try_from(packed.end) else {
             return Err(TierError::TooLarge { tier, what: "packed stack end exceeds u32" });
         };
@@ -2068,14 +2062,6 @@ fn plan_argument(
     walk.next_param(param, view.param_facts).map_err(|err| refuse(inst, err.why()))
 }
 
-#[inline]
-const fn to_pass_os(os: Os) -> crate::Os {
-    match os {
-        Os::MacOs => crate::Os::MacOs,
-        Os::Linux | Os::Device => crate::Os::Linux,
-    }
-}
-
 /// Where a signature [`check_sig_c_abi`] validates is used (governs C-variadic support).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SigSite {
@@ -2090,12 +2076,12 @@ fn plan_variadic_args(
     view: &View<'_>,
     sig_params: &[blaze_lir::func::ParamRec],
     args: blaze_lir::op::Values<'_>,
-    os: Os,
+    machine: Machine,
     inst: usize,
 ) -> Result<(Regs, u32, u32), TierError> {
-    let pass_os = to_pass_os(os);
+    let pass_os = super::to_pass_os(machine)?;
     let mut regs = Regs::new(pass_os);
-    let mut named = AbiWalk::new(os, false);
+    let mut named = AbiWalk::new(machine.os, false);
     for p in sig_params {
         let plan = plan_argument(&mut named, view, p, Some(inst))?;
         if !matches!(plan, ArgumentPlan::Sret) {
@@ -2350,6 +2336,7 @@ pub(crate) fn check_misel_subset(
     opts: MIseOpts<'_>,
 ) -> Result<(), TierError> {
     let machine = opts.machine;
+    super::to_pass_os(machine)?;
     if machine.arch != Arch::Arm64 {
         return Err(TierError::Machine { tier: TIER, machine });
     }
@@ -3014,7 +3001,7 @@ pub(crate) fn check_misel_subset(
                 require(opts.sfi.is_none() || !carry, "BlazeResult across SFI boundary")?;
                 // check_sig_c_abi rejects variadic tail calls.
                 if variadic {
-                    let _ = plan_variadic_args(view, sig.params, args, machine.os, inst)?;
+                    let _ = plan_variadic_args(view, sig.params, args, machine, inst)?;
                 }
                 if tail {
                     let bad_ret = if indirect {
@@ -11083,8 +11070,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         // 1b. Place C-variadic `...` arguments (past `sig.params`) using `pass::variadic::place_of`.
         if args.len() > sig.params.len() {
             let (mut var_walk, named_end, _) =
-                plan_variadic_args(self.view, sig.params, args, self.opts.machine.os, inst)?;
-            let pass_os = to_pass_os(self.opts.machine.os);
+                plan_variadic_args(self.view, sig.params, args, self.opts.machine, inst)?;
+            let pass_os = super::to_pass_os(self.opts.machine)?;
             let base = variadic::slots_base(named_end);
             let mut slots = 0u32;
             for arg_val in args.iter().skip(sig.params.len()) {
@@ -12282,7 +12269,7 @@ fn select_mfunc_ssa<'a>(
         }
         let need = if call_args.len() > sig.params.len() {
             let (_, named_end, var_slots) =
-                plan_variadic_args(view, sig.params, call_args, opts.machine.os, inst)?;
+                plan_variadic_args(view, sig.params, call_args, opts.machine, inst)?;
             variadic::call_area(named_end, var_slots)
         } else {
             walk.stack.aligned16().ok_or(TierError::TooLarge {
@@ -12567,7 +12554,7 @@ fn select_mfunc_ssa<'a>(
         && !has_landing_blocks
         && (0..n_insts).any(|i| matches!(view.op(i), Op::Call | Op::CallIndirect))
     {
-        let emit_os = to_pass_os(opts.machine.os);
+        let emit_os = super::to_pass_os(opts.machine)?;
         let tail_calls = super::release_opts::detect_tail_calls(
             view,
             opts.call_mode == CallMode::DirectBl,
@@ -13629,10 +13616,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     // Leaf saves are individual. Canonical unwind frames use whole pairs below.
     let mut save_entries = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(32)) };
     let fp_lr_bits = (1u32 << 29) | (1u32 << 30);
-    let clobbers = |gprs: u32, fps: u32| {
-        let saved = u64::from(gprs) | (u64::from(fps) << 32);
-        CallClobbers { clobbered: RegSet(mra_out.clobbers.clobbered.0 & !saved) }
-    };
+    let saved_mask = |gprs: u32, fps: u32| u64::from(gprs) | (u64::from(fps) << 32);
 
     // For calling functions (`has_calls`), over-aligned frames (`most_slot_align > 16`),
     // dynamic-alloca frames (`has_dyn_alloca`), or OSR-polled fast-tier functions (`has_osr_loops`,
@@ -13640,7 +13624,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     // the canonical ARM64 compact-unwind frame:
     // `stp x29, x30, [sp, #-16]!`; `add x29, sp, #0`; `stp x(20+2k), x(19+2k), [sp, #-16]!`;
     // `stp d(9+2k), d(8+2k), [sp, #-16]!`; `sub sp, sp, #local_and_cold_bytes`.
-    let (layout, local_bytes, final_clobbers) = if has_calls || fp_anchored_sp || has_osr_loops {
+    let (layout, local_bytes, saved) = if has_calls || fp_anchored_sp || has_osr_loops {
         if has_dyn_alloca {
             saved_gpr_mask |= 1u32 << 28;
         }
@@ -13663,18 +13647,17 @@ pub(super) fn insert_prologue_epilogue<'a>(
             align_up_u32(saved_base, 16)
                 .ok_or(TierError::TooLarge { tier: TIER, what: "stack frame" })?
         };
-        let final_clobbers = clobbers(canonical_saved_gpr_mask, if preserve_all_cold { saved_fp_mask } else { d_regs });
+        let saved = saved_mask(canonical_saved_gpr_mask, if preserve_all_cold { saved_fp_mask } else { d_regs });
         let frame = blaze_code::unwind::Frame { x_pairs, d_pairs };
         let layout = FrameLayout::framed(frame, local_bytes, most_slot_align.saturating_sub(16))?;
-        (layout, local_bytes, final_clobbers)
+        (layout, local_bytes, saved)
     } else {
         let fp_save_size = if preserve_all_cold { MemSize::Q128 } else { MemSize::D64 };
         let local_bytes = layout_saves(&mut save_entries, saved_base, gprs_to_save.as_slice(), fps_to_save.as_slice(), fp_save_size)?;
-        let final_clobbers = clobbers(saved_gpr_mask, saved_fp_mask);
         if local_bytes == 0 && incoming_stack_params.is_empty() {
-            return Ok(FrameOut { layout: FrameLayout::frameless(), final_clobbers });
+            return Ok(FrameOut { layout: FrameLayout::frameless(), final_clobbers: mra_out.clobbers });
         }
-        (FrameLayout::leaf(local_bytes), local_bytes, final_clobbers)
+        (FrameLayout::leaf(local_bytes), local_bytes, saved_mask(saved_gpr_mask, saved_fp_mask))
     };
     let total_drop = layout.stack_drop().bytes();
     let saved_below_fp = u16::try_from(layout.saved_below_fp())
@@ -13700,12 +13683,22 @@ pub(super) fn insert_prologue_epilogue<'a>(
         framed.new_block(align);
     }
 
+    // RA never sees frame code. Count definitions in just the inserted ranges,
+    // including scratch registers for probes, alignment and large offsets.
+    let mut writes = mra_out.clobbers.clobbered.0;
+    let mut record_frame_writes = |out: &MFunc<'_>, start: usize| {
+        for op in out.ops.iter().skip(start) {
+            let (_, defs) = super::mra::explicit_phys_masks(op, &out.copy_pairs);
+            writes |= defs;
+        }
+    };
     let mut patched_stack_params = 0usize;
     for (ord_pos, &blk) in func.block_order.iter().enumerate() {
         framed.begin_block(blk);
         let mut active_blk = blk;
 
         if ord_pos == 0 {
+            let start = framed.ops.len();
             // A caller may leave up to 4080 bytes untouched below its last probe.
             // A leaf without the FP/LR push must touch its first 16 bytes too.
             let remaining = if let Some(frame) = &layout.unwind_frame() {
@@ -13754,6 +13747,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                 );
             }
             emit_save_entries(&mut framed, save_entries.as_slice(), false);
+            record_frame_writes(&framed, start);
         }
 
         let range = func.block_inst_range(blk);
@@ -13775,13 +13769,16 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     let (base, bias) = if fp_anchored_sp { (MReg::p(PReg::FP), 16u32) } else { (MReg::SP, total_drop) };
                     let off = bias.checked_add(p.caller_off)
                         .ok_or(TierError::TooLarge { tier: TIER, what: "incoming stack param offset" })?;
+                    let start = framed.ops.len();
                     push_base_mem_single(&mut framed, base, true, dst, off, size, MInstFlags::NONE);
+                    record_frame_writes(&framed, start);
                     patched_stack_params += 1;
                     continue;
                 }
             }
 
             if is_frame_exit(op, fl) {
+                let start = framed.ops.len();
                 if has_dyn_alloca {
                     framed.push_inst(
                         MOp::MovSp { dst: MReg::SP, src: MReg::p(PReg::X28) },
@@ -13814,6 +13811,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                 if let Some(frame) = &layout.unwind_frame() {
                     emit_unwind_pairs(&mut framed, frame, true);
                 }
+                record_frame_writes(&framed, start);
             }
 
             framed.copy_inst_from(func, i).ok_or_else(|| {
@@ -13831,6 +13829,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     framed.rebuild_cfg(alloc);
     *func = framed;
 
+    let final_clobbers = CallClobbers { clobbered: RegSet(writes & !saved) };
     Ok(FrameOut { layout, final_clobbers })
 }
 
@@ -14861,6 +14860,7 @@ mod tests {
     #[test]
     fn blaze_result_caller_branches_on_carry_or_captures_it() {
         use super::{MCond, MOp};
+        use crate::enc::{self, Cond};
 
         let alloc = test_alloc();
         for branch in [false, true] {
@@ -14903,15 +14903,35 @@ mod tests {
                 verified, &NoNames, MAC_ARM64, CallMode::GotSlot, alloc,
             ));
             let mut reads_carry = false;
-            let mut branches_on_carry = false;
-            for bytes in stream.code.chunks_exact(4) {
-                let word = u32::from_le_bytes(must_ok(bytes.try_into()));
-                reads_carry |= word & !31 == crate::enc::sf(false, crate::enc::cset(0, crate::enc::Cond::Hs));
-                // B.HS or B.LO depending on which successor falls through.
-                branches_on_carry |= word & 0xff00_001e == crate::enc::b_cond(crate::enc::Cond::Hs, 0);
+            let mut carry_branches = 0u32;
+            let words = stream.code.chunks_exact(4)
+                .map(|bytes| u32::from_le_bytes(must_ok(bytes.try_into())));
+            let word_at = |pc: usize| must_some(words.clone().nth(pc));
+            for (pc, word) in words.clone().enumerate() {
+                reads_carry |= word & !31 == enc::sf(false, enc::cset(0, Cond::Hs));
+                let opcode = word & 0xff00_001f;
+                if opcode != enc::b_cond(Cond::Hs, 0) && opcode != enc::b_cond(Cond::Lo, 0) {
+                    continue;
+                }
+                carry_branches += 1;
+                // Sign-extend bits 23..5 in instruction units, relative to the branch itself.
+                let displacement = (word << 8).cast_signed() >> 13;
+                let target = must_some(pc.checked_add_signed(must_ok(isize::try_from(displacement))));
+                let (err, ok) = if opcode == enc::b_cond(Cond::Hs, 0) {
+                    (target, pc + 1)
+                } else {
+                    (pc + 1, target)
+                };
+                let rd = word_at(err) & 31;
+                assert_eq!(word_at(err), enc::movz_w(rd, 1), "carry set must return one");
+                assert_ne!(rd, enc::ZR);
+                if rd != 0 {
+                    assert_eq!(word_at(err + 1), enc::mov(0, rd));
+                }
+                assert_eq!(word_at(ok), enc::mov(0, enc::ZR), "carry clear must return zero");
             }
             assert_eq!(reads_carry, !branch);
-            assert_eq!(branches_on_carry, branch);
+            assert_eq!(carry_branches, u32::from(branch));
         }
     }
 
@@ -18735,7 +18755,11 @@ mod tests {
 
             let func = must_ok_msg(b.finish_checked(), "probed overaligned finish");
             let verified = must_ok_msg(verify(func.view()), "probed overaligned verify");
-            let (emitted, _, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must compile probed over-aligned large frames");
+            let (emitted, clobbers, _) = must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc), "misel must compile probed over-aligned large frames");
+            assert!(clobbers.clobbers_gpr(16), "alignment writes X16");
+            if slot_bytes == 80 * 1024 {
+                assert!(clobbers.clobbers_gpr(17), "probe loop writes X17");
+            }
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {

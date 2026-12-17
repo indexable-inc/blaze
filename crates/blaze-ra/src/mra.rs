@@ -2950,10 +2950,10 @@ blaze_own::soa! {
     unmanaged
     #[derive(Clone, Copy)]
     struct VRegRaRow, VRegRaSoa, VRegRaRef {
+        meta: VRegMeta => metas / metas_mut,
         def_stamp: u32 => def_stamps / def_stamps_mut,
         use_stamp: u32 => use_stamps / use_stamps_mut,
         to_global: u32 => to_globals / to_globals_mut,
-        meta: VRegMeta => metas / metas_mut,
         range_head: u32 => range_heads / range_heads_mut,
         alloc_loc: AllocLoc => alloc_locs / alloc_locs_mut,
     }
@@ -3185,20 +3185,20 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         vreg_ra.push(
             balloc,
             VRegRaRow {
+                meta: VRegMeta::new(cls),
                 def_stamp: 0,
                 use_stamp: 0,
                 to_global: NONE_U32,
-                meta: VRegMeta::new(cls),
                 range_head: NONE_U32,
                 alloc_loc: AllocLoc::Unassigned,
             },
         );
     }
     let (
+        vreg_meta,
         def_stamp,
         use_stamp,
         vreg_to_global,
-        vreg_meta,
         vreg_range_heads,
         alloc_loc,
     ) = vreg_ra.columns_mut();

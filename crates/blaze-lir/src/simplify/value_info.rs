@@ -3569,7 +3569,7 @@ impl<'id> ValueInfo<'id> {
             let (base_fact, op0, op1, op2, _, expr_kind, widths, stable) = insts.columns_mut();
             // Unlike a saved SSA value, a poll argument is supplied anew on
             // resume. Even a dominating condition cannot refine it across polls.
-            let rebound = if blocks > 0 && view.ops.contains(&Op::Suspend.to_byte()) {
+            let rebound = if blocks > 0 && view.has_suspend() {
                 view.params(Block(0))
             } else {
                 0..0

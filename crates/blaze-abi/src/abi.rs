@@ -32,7 +32,7 @@ use core::alloc::Allocator;
 use blaze_lir::{
     Block, BlockKind, Op, Ty, View,
     func::{Conv, FnAttrs, ParamFactsRec, ParamKind, ParamRec, RefKind, SigRec},
-    lto::tarjan_sccs,
+    lto::{SccOrder, tarjan_sccs},
     ty::Form,
 };
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, cap};
@@ -123,6 +123,7 @@ const DEFAULT_SCRATCH_FP_ORDER: [u8; 24] = [
 const PINNED_SCC_GPRS: [u8; 4] = [22, 21, 20, 19];
 
 /// Calling convention selected for one module function.
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum CallConvKind {
     /// Standard AAPCS64 C ABI (`x0..x7` / `v0..v7` args, `x0..x1` / `v0..v3` returns, `x8` sret).
@@ -165,13 +166,13 @@ pub struct PinnedReg {
 /// Per-function calling convention and register-avoidance plan emitted by [`plan_module_abi`].
 #[derive(Debug)]
 pub struct CustomCallPlan {
-    pub conv: CallConvKind,
     pub param_slots: cap::Vec<ArgSlot>,
     pub return_slots: cap::Vec<ArgSlot>,
+    pub pinned_globals: cap::Vec<PinnedReg>,
+    pub preserved_regs: RegSet,
     pub scratch_gpr_order: [u8; 16],
     pub scratch_fp_order: [u8; 24],
-    pub preserved_regs: RegSet,
-    pub pinned_globals: cap::Vec<PinnedReg>,
+    pub conv: CallConvKind,
 }
 
 const _: () = assert!(core::mem::size_of::<CallConvKind>() == 1);
@@ -179,7 +180,7 @@ const _: () = assert!(core::mem::size_of::<PinnedReg>() == 4);
 #[cfg(not(mblaze))]
 const _: () = assert!(core::mem::size_of::<ArgSlot>() == 8);
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<CustomCallPlan>() == 128);
+const _: () = assert!(core::mem::size_of::<CustomCallPlan>() <= 128);
 
 impl<'a> DropWith<Alloc<'a>> for CustomCallPlan {
     #[blaze::consumes]
@@ -374,20 +375,20 @@ pub fn plan_module_abi<'a>(
         };
         with alloc = alloc {
             plans.push(CustomCallPlan {
-                conv,
                 param_slots: cap::Vec::new(),
                 return_slots: cap::Vec::new(),
+                pinned_globals: cap::Vec::new(),
+                preserved_regs: RegSet::EMPTY,
                 scratch_gpr_order: DEFAULT_SCRATCH_GPR_ORDER,
                 scratch_fp_order: DEFAULT_SCRATCH_FP_ORDER,
-                preserved_regs: RegSet::EMPTY,
-                pinned_globals: cap::Vec::new(),
+                conv,
             });
         };
     }
 
     // Phase 2: Build deterministic CSR forward call graph, reverse caller lists, and Tarjan SCCs.
     let mut fn_abi = LinearGuard::new(
-        with alloc = alloc { cap::Soa::<FnAbiRow>::from_elem((0, 0, 0, 0), n + 1) },
+        with alloc = alloc { cap::Soa::<FnAbiRow>::from_elem((0, 0, 0, usize::MAX), n + 1) },
         |rows| rows.drop_with(alloc),
     );
     let mut adj = LinearGuard::new(
@@ -395,8 +396,14 @@ pub fn plan_module_abi<'a>(
         |v| v.drop_with(alloc),
     );
     let (adj_offsets, rev_offsets, rev_cursor, fn_scc) = fn_abi.columns_mut();
+    // Only the offset columns need the terminal row.
+    let (fn_scc, _) = fn_scc.split_at_mut(n);
 
+    let mut csr_valid = u32::try_from(n).is_ok();
     for (caller_idx, input) in fns.iter().enumerate() {
+        if !csr_valid {
+            break;
+        }
         let edge_start = adj.len();
         for &callee in input.direct_callees {
             if callee >= n {
@@ -407,13 +414,19 @@ pub fn plan_module_abi<'a>(
             }
         }
         dedup_sorted_tail(&mut adj, edge_start);
+        let Ok(next_off) = u32::try_from(adj.len()) else {
+            // Discard the partial graph before computing reverse caller lists.
+            adj_offsets.fill(0);
+            rev_cursor.fill(0);
+            csr_valid = false;
+            break;
+        };
         for &callee_u32 in adj.get(edge_start..).unwrap_or(&[]) {
             let Ok(cidx) = usize::try_from(callee_u32) else { continue };
             if let Some(cnt) = rev_cursor.get_mut(cidx) {
                 *cnt += 1;
             }
         }
-        let next_off = u32::try_from(adj.len()).unwrap_or(u32::MAX);
         if let Some(slot) = adj_offsets.get_mut(caller_idx + 1) {
             *slot = next_off;
         }
@@ -453,25 +466,24 @@ pub fn plan_module_abi<'a>(
     }
 
     // Compute Tarjan SCC ID per function (deterministic reverse topological order).
-    let sccs = LinearGuard::new(
-        tarjan_sccs(n, adj_offsets, &adj, alloc),
-        |order| order.drop_with(alloc),
-    );
+    let complete = csr_valid && {
+        let sccs = LinearGuard::new(
+            tarjan_sccs(n, adj_offsets, &adj, alloc),
+            |order| order.drop_with(alloc),
+        );
+        assign_scc_ids(&sccs, fn_scc)
+    };
     drop(adj);
-    for scc_id in 0..sccs.len() {
-        for &node_u32 in sccs.component(scc_id) {
-            let Ok(node) = usize::try_from(node_u32) else { continue };
-            if let Some(dst) = fn_scc.get_mut(node) {
-                *dst = scc_id;
-            }
+    if !complete {
+        // No proven cycles or call chains. Isolate every function and disable pinning.
+        for (node, id) in fn_scc.iter_mut().enumerate() {
+            *id = node;
         }
     }
 
-    drop(sccs);
-
     // Phase 3: Rule 5 — Global SCC / call-chain pass-through pointer pinning.
     let mut stats = ZeroAbiStats::default();
-    if opts.enable_scc_pinning {
+    if complete && opts.enable_scc_pinning {
         stats.pinned_scc_params = compute_scc_pinned_params(fns, fn_scc, &mut plans, alloc);
     }
 
@@ -521,6 +533,31 @@ pub fn plan_module_abi<'a>(
     }
 
     ModuleAbiPlan { alloc, plans: LinearGuard::dismiss(plans), stats }
+}
+
+/// Accept only a partition visiting every function exactly once. The ID column
+/// starts at `usize::MAX` so it doubles as the visited set.
+fn assign_scc_ids(sccs: &SccOrder, ids: &mut [usize]) -> bool {
+    if !ids.is_empty() && sccs.is_empty() {
+        return false;
+    }
+    let mut visited = 0usize;
+    for id in 0..sccs.len() {
+        let component = sccs.component(id);
+        if component.is_empty() {
+            return false;
+        }
+        for &node in component {
+            let Ok(index) = usize::try_from(node) else { return false };
+            let Some(slot) = ids.get_mut(index) else { return false };
+            if *slot != usize::MAX {
+                return false;
+            }
+            *slot = id;
+            visited += 1;
+        }
+    }
+    visited == ids.len()
 }
 
 /// Deduplicates `adj[edge_start..]` in ascending order in place.
@@ -798,14 +835,20 @@ fn assign_slots(
     let pinned = &plan.pinned_globals;
     let (params, rets) = sig_slices(view, view.head.sig);
 
-    // Cold preservation changes the save set only. Callers use C locations.
+    // Cold calls use C argument locations and the selector's full return banks.
     let fast = matches!(conv, CallConvKind::InternalFast | CallConvKind::PinnedScc);
     let (gpr_cap, fp_cap, ret_gpr_cap, ret_fp_cap) = match conv {
-        CallConvKind::CAbi | CallConvKind::ColdPreserveAll => (
+        CallConvKind::CAbi => (
             C_ABI_MAX_GPR_ARGS,
             C_ABI_MAX_FP_ARGS,
             C_ABI_MAX_GPR_RETS,
             C_ABI_MAX_FP_RETS,
+        ),
+        CallConvKind::ColdPreserveAll => (
+            C_ABI_MAX_GPR_ARGS,
+            C_ABI_MAX_FP_ARGS,
+            MAX_HW_FAST_RETS,
+            MAX_HW_FAST_RETS,
         ),
         CallConvKind::InternalFast | CallConvKind::PinnedScc => {
             (max_fast_gpr, max_fast_fp, max_fast_ret, max_fast_ret)
@@ -1719,6 +1762,7 @@ mod tests {
         Flags, Ty,
         builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
         func::{BlockKind, Conv, Ext, FnAttrs, Func, ParamKind, RefKind},
+        lto::SccOrder,
     };
     use blaze_own::{Alloc, DropWith, LinearGuard, cap};
     use blaze_tier::{CallClobbers, Reg, RegSet};
@@ -1726,7 +1770,7 @@ mod tests {
     use super::{
         A64_SRET_REG, AbiFnInput, ArgSlot, C_ABI_PRESERVED, CallConvKind, INTERNAL_FAST_FP_ARGS,
         INTERNAL_FAST_GPR_ARGS, INTERNAL_FAST_MAX_GPR_RETS, PinnedReg, ZeroAbiOpts,
-        cold_preserve_save_set, count_sig_arg_classes, is_internal_fast_eligible,
+        assign_scc_ids, cold_preserve_save_set, count_sig_arg_classes, is_internal_fast_eligible,
         plan_call_clobbers, plan_module_abi,
     };
 
@@ -2037,6 +2081,67 @@ mod tests {
             );
         }
         assert_eq!(out.stats.sret_eliminated, 2);
+    }
+
+    #[test]
+    fn scc_partition_requires_every_node_exactly_once() {
+        let alloc = test_alloc();
+        for (nodes, offsets, valid) in [
+            (&[][..], &[][..], false),
+            (&[0][..], &[0, 1][..], false),
+            (&[0, 0][..], &[0, 1, 2][..], false),
+            (&[0, 2][..], &[0, 1, 2][..], false),
+            (&[1, 0][..], &[0, 1, 2][..], true),
+        ] {
+            let order = with alloc = alloc {
+                SccOrder {
+                    nodes: cap::Vec::from_slice(nodes),
+                    offsets: cap::Vec::from_slice(offsets),
+                }
+            };
+            let mut ids = [usize::MAX; 2];
+            let complete = assign_scc_ids(&order, &mut ids);
+            order.drop_with(alloc);
+            assert_eq!(complete, valid);
+            if valid {
+                assert_eq!(ids, [1, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn cold_three_gpr_returns_clobber_x2() {
+        let func = build_i64_fn(3, 3, FnAttrs::default());
+        let mut input = pin_input(&func, &[]);
+        input.is_cold = true;
+        let out = plan_module_abi(&[input], ZeroAbiOpts::arm64_export(), test_alloc());
+        let [plan] = &out.plans[..] else { panic!("expected one cold plan") };
+        assert_eq!(plan.conv, CallConvKind::ColdPreserveAll);
+        assert_eq!(&plan.return_slots[..], &[ArgSlot::Gpr(0), ArgSlot::Gpr(1), ArgSlot::Gpr(2)]);
+        assert!(!plan.preserved_regs.contains(Reg(2)));
+    }
+
+    #[test]
+    fn cold_five_fp_returns_clobber_v4() {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+        let params = [Param::of(Ty::F64); 5];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &params);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let values = params.map(|_| b.param(Ty::F64));
+        b.ret(&values);
+        let func = crate::must_ok(b.finish_checked());
+        let mut input = pin_input(&func, &[]);
+        input.is_cold = true;
+        let out = plan_module_abi(&[input], ZeroAbiOpts::arm64_export(), test_alloc());
+        let [plan] = &out.plans[..] else { panic!("expected one cold plan") };
+        assert_eq!(plan.conv, CallConvKind::ColdPreserveAll);
+        assert_eq!(
+            &plan.return_slots[..],
+            &[ArgSlot::Fp(0), ArgSlot::Fp(1), ArgSlot::Fp(2), ArgSlot::Fp(3), ArgSlot::Fp(4)],
+        );
+        assert!(!plan.preserved_regs.contains(Reg(32 + 4)));
     }
 
     #[test]

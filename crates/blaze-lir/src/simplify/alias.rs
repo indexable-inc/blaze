@@ -958,8 +958,8 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::{
-        BaseObj, Block, Flags, IntCond, LoopExtent, LoopMemAccess, NONE, Op, ParamFactsRec, RefId, RefKind,
-        Ty, View, decompose_slab_ptr, may_alias_base_objs, provably_noalias_bases,
+        BaseObj, Block, Flags, IntCond, LoopExtent, LoopMemAccess, MAX_PTR_HOPS, NONE, Op, ParamFactsRec,
+        RefId, RefKind, Ty, View, decompose_slab_ptr, may_alias_base_objs, provably_noalias_bases,
         provably_noalias_bases_with_escape, provably_noalias_loop_accesses, ptr_root, to_idx,
     };
     use crate::{

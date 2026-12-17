@@ -828,6 +828,62 @@ fn arm64_got_tracks_each_page_once_and_refuses_invalid_register_pairs() {
 }
 
 #[test]
+fn arm64_got_requires_the_page_register_to_survive_until_the_load() {
+    use blaze_code::place::PlaceError;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        // Keep g's thunk within BL range so only a lost page can reject the call.
+        let at = At { code: THUNKS - 0x1_0000, relro: 0 };
+        let symbol = Symbol::of_name("got");
+        for (base, middle, survives) in [
+            (1u32, None, true),
+            (1, Some(BL), false),
+            (1, Some(BL | 2), false), // unrelocated bl .+8
+            (1, Some(BLR_X16), false),
+            (1, Some(0xD280_0001), false), // movz x1, #0
+            (1, Some(0xD280_0003), true), // movz x3, #0
+            (1, Some(0xF900_03E3), true), // str x3, [sp]
+            (1, Some(0xF900_03E1), true), // str x1, [sp]
+            (1, Some(0xB940_03E1), false), // ldr w1, [sp]
+            (1, Some(0xB940_03E3), true), // ldr w3, [sp]
+            (1, Some(0x3D80_03E1), true), // str q1, [sp]
+            (1, Some(0x3DC0_03E1), true), // ldr q1, [sp]
+            (1, Some(0xF9C0_03E3), false), // reserved unsigned-offset encoding
+            (19, Some(BL), true),
+            (19, Some(0x1400_0002), false), // b .+8
+        ] {
+            let mut e = Emitted::new_in(alloc);
+            let target = e.target(func("f"));
+            let page = ADRP_X0 | base;
+            let load = 0xF940_0002 | (base << 5); // ldr x2, [base]
+            e.code.extend_from_slice(&page.to_le_bytes());
+            e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+            if middle == Some(BL) {
+                let other = e.target(func("g"));
+                e.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::Branch26, target: other, addend: 0 });
+            }
+            let (second, third, offset) = match middle {
+                Some(inst) => (inst, load, 8),
+                None => (load, RET, 4),
+            };
+            e.code.extend_from_slice(&second.to_le_bytes());
+            e.code.extend_from_slice(&third.to_le_bytes());
+            e.relocs.push(Reloc { at: offset, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+            must_ok(declare(&mut e, &BySymbol));
+            let bytes = encoded(&must_ok(seal(e)), alloc);
+            let view = must_ok(read(bytes.as_slice()));
+            let result = place(&view, symbol, at, &mut Table, &mut [0; 12], &mut []);
+            if survives {
+                must_ok(result);
+            } else {
+                assert!(matches!(result, Err(PlaceError::Site(ImageError::NotInstruction { .. }))));
+            }
+        }
+    }
+}
+
+#[test]
 fn got_cannot_use_a_redefined_page_or_a_patched_x86_opcode() {
     use blaze_code::place::PlaceError;
 

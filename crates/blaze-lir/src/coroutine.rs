@@ -258,10 +258,11 @@ impl StateLayout {
     ) -> Result<(), CoroutineError> {
         self.suspend_point_ids.clear();
         let points = crate::index(self.points);
-        if points > MAX_TABLE_BYTES / core::mem::size_of::<SuspendPointId>()
-            || (with alloc = alloc { self.suspend_point_ids.try_reserve_exact(points) }).is_err()
-        {
+        if points > MAX_TABLE_BYTES / core::mem::size_of::<SuspendPointId>() {
             return Err(CoroutineError::StampStorage { points: self.points });
+        }
+        with alloc = alloc {
+            self.suspend_point_ids.try_reserve_exact(points).map_err(CoroutineError::Allocation)?;
         }
         let layout_digest = self.layout_digest();
         with alloc = alloc {
@@ -534,9 +535,9 @@ pub enum Plant {
 /// Why a body is not split.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CoroutineError {
-    /// The allocator refused a scratch column.
+    /// Allocation failed for scratch storage or suspend point IDs.
     Allocation(blaze_own::AllocFailure),
-    /// The suspend point table exceeds its storage budget or could not be reserved.
+    /// The suspend point table exceeds its storage budget.
     StampStorage { points: u32 },
     /// The frame coloring pass could not place the saved values.
     FramePacking { inst: usize, what: &'static str },
@@ -626,7 +627,7 @@ impl fmt::Display for CoroutineError {
             CoroutineError::NotCarried { value, function } => {
                 write!(f, "v{value} is used in {function:?}, where nothing makes it and no suspend carries it")
             }
-            CoroutineError::Allocation(error) => write!(f, "coroutine scratch allocation: {error}"),
+            CoroutineError::Allocation(error) => write!(f, "coroutine allocation: {error}"),
             CoroutineError::StampStorage { points } => write!(f, "cannot reserve {points} coroutine suspend point IDs"),
             CoroutineError::FramePacking { inst, what } => write!(f, "packing the coroutine frame at instruction {inst}: {what}"),
             CoroutineError::TooLarge => f.write_str("the coroutine's state or an output is past 32-bit offsets"),
@@ -2207,10 +2208,10 @@ mod frame_tests {
         assert_eq!(owner.layout().suspend_point_ids.len(), 1);
         owner.test_layout_mut().points = 1024;
         failures.fail_at(failures.seen());
-        assert_eq!(
+        assert!(matches!(
             owner.restamp(canonical_view_digest(&func.view())),
-            Err(CoroutineError::StampStorage { points: 1024 })
-        );
+            Err(CoroutineError::Allocation(blaze_own::AllocFailure::Refused { .. }))
+        ));
         assert!(owner.layout().suspend_point_ids.is_empty());
         drop(owner);
         must_ok_msg(counts.check(), "failed restamp releases layout storage");

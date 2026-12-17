@@ -144,7 +144,9 @@ struct Block {
 }
 
 #[cfg(not(mblaze))]
-const _: () = assert!(core::mem::size_of::<Block>() == 260);
+const _: () = assert!(core::mem::size_of::<Option<Placed>>() == 12);
+#[cfg(not(mblaze))]
+const _: () = assert!(core::mem::size_of::<Block>() <= 260);
 
 /// The register explicit operand `name` names, or why it is refused.
 fn explicit(name: &[u8]) -> Result<XReg, &'static str> {

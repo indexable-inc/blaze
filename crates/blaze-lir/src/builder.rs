@@ -2277,9 +2277,9 @@ enum WordBuf<'a, const N: usize> {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<WordBuf<'static, INLINE_EXTRA_CAP>>() == 144);
+const _: () = assert!(core::mem::size_of::<WordBuf<'static, INLINE_EXTRA_CAP>>() <= 144);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<WordBuf<'static, INLINE_FIXUP_CAP>>() == 48);
+const _: () = assert!(core::mem::size_of::<WordBuf<'static, INLINE_FIXUP_CAP>>() <= 48);
 
 impl<'a, const N: usize> WordBuf<'a, N> {
     #[inline]

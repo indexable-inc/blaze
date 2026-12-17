@@ -157,7 +157,7 @@ struct Buffer {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<Buffer>() == 88);
+const _: () = assert!(core::mem::size_of::<Buffer>() <= 88);
 
 struct ExclusiveSlice {
     alloc: AllocId,

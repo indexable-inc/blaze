@@ -882,8 +882,9 @@ pub fn apply_semantic_proofs_auto<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<SemProofOutput<A>, SimplifyError> {
-    let proofs = extract_param_proofs_from_view(view)?;
-    apply_proofs(view, proofs, |_| false, alloc)
+    let verified = crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+    let proofs = extract_param_proofs_from_view(verified.view())?;
+    apply_proofs(verified, proofs, |_| false, alloc)
 }
 
 /// Applies Rust-semantic parameter proofs (`NonZero`, enum niche `[lo, hi]` ranges, `NoAlias`)
@@ -894,22 +895,24 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     is_pure_callee: impl Fn(u32) -> bool,
     alloc: A,
 ) -> Result<SemProofOutput<A>, SimplifyError> {
-    apply_proofs(view, proofs.iter().copied(), is_pure_callee, alloc)
+    let verified = crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+    apply_proofs(verified, proofs.iter().copied(), is_pure_callee, alloc)
 }
 
 fn apply_proofs<A: Allocator + Copy>(
-    view: View<'_>,
+    verified: crate::Verified<'_>,
     proofs: impl Iterator<Item = ParamProof>,
     is_pure_callee: impl Fn(u32) -> bool,
     alloc: A,
 ) -> Result<SemProofOutput<A>, SimplifyError> {
+    let view = verified.view();
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     // Dominance across suspension does not preserve entry arguments: a
     // resumed call reads the next poll's arguments, not the saved result.
-    if blocks == 0 || len == 0 || view.ops.contains(&Op::Suspend.to_byte()) {
+    if blocks == 0 || len == 0 || view.has_suspend() {
         return Ok(SemProofOutput {
             func: view.to_func_in(alloc),
             stats: SemProofStats::default(),
@@ -1404,6 +1407,34 @@ mod tests {
         eval::{self, Bodies, BodyId, Outcome, Val},
         func::{BlockKind, Conv, ParamKind, RefId, RefKind},
     };
+
+    #[test]
+    fn reject_empty_and_malformed_suspending_bodies_before_proof_extraction() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let [entry, resume, cancel] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let _state = b.param(Ty::PTR);
+        b.suspend(0, resume, cancel, &[]);
+        b.begin(resume);
+        b.ret(&[]);
+        b.begin(cancel);
+        b.cancelled();
+        let mut malformed = must_ok(b.finish_checked());
+        let empty = Func::new_in(malformed.head, TestHeap);
+        malformed.head.sig = u32::MAX;
+        for view in [empty.view(), malformed.view()] {
+            assert!(matches!(
+                apply_semantic_proofs(view, &[], |_| false, TestHeap),
+                Err(super::SimplifyError::Verify(_))
+            ));
+            assert!(matches!(
+                super::apply_semantic_proofs_auto(view, TestHeap),
+                Err(super::SimplifyError::Verify(_))
+            ));
+        }
+    }
 
     #[test]
     fn nonzero_and_enum_range_eliminate_guards_and_make_switch_exhaustive() {

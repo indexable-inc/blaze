@@ -366,10 +366,16 @@ mod tpde_production {
             let record = sealed.record();
             let code = if unreachable { crate::pass::BRK_UNREACHABLE } else { 37 };
             assert!(record.code.ends_with(&enc::brk(code).to_le_bytes()));
-            assert_eq!(record.traps.len(), usize::from(unreachable));
+            assert!(record.traps.is_empty());
             if unreachable {
-                assert_eq!(record.traps[0].site, Some((0, 0)));
-                assert_eq!(must_ok(usize::try_from(record.traps[0].at)) + 4, record.code.len());
+                let (raw, _) = must_ok(crate::opt::misel::emit_tpde_stream_a64(
+                    must_ok(blaze_lir::verify(func.view())), &Symbols, machine(blaze_tier::Os::Linux),
+                    CallMode::DirectBl, Alloc::global(),
+                ));
+                assert_eq!(raw.traps.len(), 1);
+                let trap = must_some(raw.traps.first());
+                assert_eq!(trap.site, Some((0, 0)));
+                assert_eq!(must_ok(usize::try_from(trap.at)) + 4, record.code.len());
             }
         }
     }
@@ -391,10 +397,19 @@ mod tpde_production {
         b.begin(invalid);
         b.unreachable();
         let func = must_ok(b.finish_checked());
-        let sealed = streamed(func.view(), machine(blaze_tier::Os::Linux), CallMode::GotSlot);
-        let record = sealed.record();
+        let target = machine(blaze_tier::Os::Linux);
+        let sealed = streamed(func.view(), target, CallMode::GotSlot);
+        assert!(sealed.record().traps.is_empty());
+        let source = blaze_code::record::TrapSource {
+            ordinal: 0, kind: blaze_code::record::TrapKind::Discriminant, site: Some((42, 23)), subject: None,
+        };
+        let (record, _, _) = must_ok(crate::emit_opt_record_with_profile(
+            must_ok(blaze_lir::verify(func.view())), &Symbols, &RoutinePlaces::NONE, target,
+            EmitProfile::Fast, &[source], Alloc::global(),
+        ));
         assert_eq!(record.traps.len(), 1);
-        let trap = record.traps[0];
+        let trap = must_some(record.traps.first());
+        assert_eq!(trap.site, source.site);
         assert_eq!(trap.held, blaze_code::record::Held::Reg(9));
         let at = u64::from(trap.at);
         assert_eq!(read32(&record.code, at), enc::brk(crate::pass::BRK_UNREACHABLE));

@@ -26,7 +26,7 @@ use blaze_own::{Alloc, cap::{BTreeSet, Heap4}};
 
 use crate::guarded::{Guard, GuardedVec, guard};
 use crate::postings::{Ask, Postings};
-use crate::{Hex, Nanos, TestId, UnifiedDispatch};
+use crate::{Hex, Nanos, TestId, UnifiedDispatch, UnifiedSimEvidence, UnifiedSimRejection, UnifiedSimRun};
 
 /// Where a result is filed: H(test id, asks, answers), computed by the driver.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -386,7 +386,7 @@ enum State {
     /// Waiting for [`Plan::looked`]; `missed` is why it runs if nothing is found.
     Looking { missed: Missed },
     Queued,
-    Running { started: Nanos, deadline: Nanos },
+    Running { started: Nanos, deadline: Nanos, run_seq: u64 },
     /// Killed past its deadline; its end is awaited.
     Killing { after: Nanos },
     Done,
@@ -396,6 +396,7 @@ enum State {
 struct Row<'r> {
     test: TestId,
     dispatch: Option<UnifiedDispatch>,
+    sim_rejection: Option<UnifiedSimRejection>,
     should_panic: ShouldPanic<'r>,
     /// Why it runs, once it is queued.
     missed: Missed,
@@ -404,8 +405,19 @@ struct Row<'r> {
     state: State,
 }
 
+impl Row<'_> {
+    fn sim_run(&self, plan_id: u64) -> Option<UnifiedSimRun> {
+        let State::Running { run_seq, .. } = self.state else { return None };
+        let dispatch = self.dispatch.filter(|d| d.fault_sweep().is_enabled())?;
+        Some(UnifiedSimRun::new(plan_id, self.test, dispatch, run_seq))
+    }
+}
+
+static NEXT_PLAN_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 /// One request's tests. See the module's documentation.
 pub struct Plan<'a, 'r> {
+    plan_id: u64,
     config: Config<'r>,
     /// The tests that passed the filter, in the order asked; `by_test` indexes them by id.
     rows: GuardedVec<'a, Row<'r>>,
@@ -420,6 +432,7 @@ pub struct Plan<'a, 'r> {
     /// Only Running rows have a deadline. Killing rows still occupy width until reaped.
     deadlines: Guard<'a, BTreeSet<(Nanos, usize)>>,
     running: u32,
+    run_seq: u64,
     filtered: u32,
     fail_fast_triggered: bool,
     fail_fast_skipped: u32,
@@ -434,6 +447,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             return Err(PlanError::NoWidth);
         }
         Ok(Plan {
+            plan_id: NEXT_PLAN_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             config,
             rows: GuardedVec::new_in(alloc),
             by_test: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -441,6 +455,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             looking: 0,
             deadlines: guard(BTreeSet::new(), alloc),
             running: 0,
+            run_seq: 0,
             filtered: 0,
             fail_fast_triggered: false,
             fail_fast_skipped: 0,
@@ -564,7 +579,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             let priority = head.map_or(u64::MAX, |row| row.micros);
             self.rows.push(Row {
                 test: one.test, dispatch: asked_dispatch, should_panic: one.should_panic,
-                missed: Missed::NoRecord, priority, state: State::Done,
+                sim_rejection: None, missed: Missed::NoRecord, priority, state: State::Done,
             });
             let not_run = match (!self.config.allows_bench(one.bench), one.ignore.is_some() && self.config.ignored == Ignored::Skip) {
                 (true, _) => Some(Outcome::Bench),
@@ -665,7 +680,10 @@ impl<'a, 'r> Plan<'a, 'r> {
             let deadline = now.after(self.config.deadline);
             // Only enqueue inserts indices, after get_mut succeeds. Rows never shrink.
             let row = &mut self.rows[at];
-            row.state = State::Running { started: now, deadline };
+            // Each row starts at most once, so the sequence is bounded by the row count.
+            self.run_seq += 1;
+            row.sim_rejection = None;
+            row.state = State::Running { started: now, deadline, run_seq: self.run_seq };
             with alloc = self.deadlines.1 { self.deadlines.0.insert((deadline, at)); }
             self.running += 1;
             emit(Effect::Start { test: row.test, deadline });
@@ -679,6 +697,16 @@ impl<'a, 'r> Plan<'a, 'r> {
     /// The dispatch requested for a selected unified test.
     pub fn dispatch_of(&self, test: TestId) -> Option<UnifiedDispatch> {
         self.rows.get(self.row_of(test)?)?.dispatch
+    }
+
+    /// Issue a token only while the test is running and requires a fault sweep.
+    pub fn sim_run(&self, test: TestId) -> Option<UnifiedSimRun> {
+        self.rows.get(self.row_of(test)?)?.sim_run(self.plan_id)
+    }
+
+    /// The reason the planner rejected this test's sweep, if any.
+    pub fn sim_rejection(&self, test: TestId) -> Option<UnifiedSimRejection> {
+        self.rows.get(self.row_of(test)?)?.sim_rejection
     }
 
     /// Reuse a historical pass only if its filed dispatch matches the requested policy.
@@ -731,14 +759,35 @@ impl<'a, 'r> Plan<'a, 'r> {
         Ok(())
     }
 
-    /// A run ended. Judges it, says whether to file it, reports it, and starts the next.
+    /// End without sweep evidence. A required sweep needs [`Self::ended_unified`] to pass.
     pub fn ended(&mut self, test: TestId, ran: Ran<'_>, now: Nanos, out: &mut impl Extend<Effect>) -> Result<(), PlanError> {
+        self.ended_unified(test, ran, None, now, out)
+    }
+
+    /// Judge a run and its required sweep before filing a pass or releasing the next run.
+    pub fn ended_unified(
+        &mut self,
+        test: TestId,
+        ran: Ran<'_>,
+        evidence: Option<UnifiedSimEvidence>,
+        now: Nanos,
+        out: &mut impl Extend<Effect>,
+    ) -> Result<(), PlanError> {
         let Some(at) = self.row_of(test) else { return Err(PlanError::NotRunning { test }) };
         let row = self.rows.get_mut(at).ok_or(PlanError::NotRunning { test })?;
         let judged = match (row.state, ran.exit) {
             (State::Killing { after }, _) => Err(Failure::TimedOut { after }),
             (State::Running { .. }, Exit::Killed) => return Err(PlanError::KilledUnasked { test }),
-            (State::Running { .. }, exit) => judge(row.should_panic, exit),
+            (State::Running { .. }, exit) => judge(row.should_panic, exit).and_then(|()| {
+                let Some(expected_run) = row.sim_run(self.plan_id) else { return Ok(()) };
+                evidence
+                    .ok_or(UnifiedSimRejection::MissingEvidence)
+                    .and_then(|proof| proof.check_run(expected_run))
+                    .map_err(|reason| {
+                        row.sim_rejection = Some(reason);
+                        Failure::NoReport { code: 0 }
+                    })
+            }),
             (State::Looking { .. } | State::Queued | State::Done, _) => return Err(PlanError::NotRunning { test }),
         };
         row.priority = ran.micros;

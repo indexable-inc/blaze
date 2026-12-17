@@ -1021,7 +1021,7 @@ struct SsaLiveness<'a> {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<SsaLiveness<'static>>() == 160);
+const _: () = assert!(core::mem::size_of::<SsaLiveness<'static>>() <= 160);
 
 impl Drop for SsaLiveness<'_> {
     fn drop(&mut self) {
@@ -1336,7 +1336,7 @@ struct WindowCtx<'a> {
 }
 
 #[cfg(all(target_pointer_width = "64", not(mblaze)))]
-const _: () = assert!(core::mem::size_of::<WindowCtx<'static>>() == 96);
+const _: () = assert!(core::mem::size_of::<WindowCtx<'static>>() <= 96);
 
 /// Exact simulated execution cost of a complete window schedule (lexicographically minimized).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

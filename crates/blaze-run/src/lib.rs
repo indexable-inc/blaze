@@ -121,7 +121,11 @@ impl SlotId {
 pub struct ThreadId(pub u64);
 
 pub use blaze_code::{CodeId, InstanceKey};
-pub use unified::{FaultSweepPlan, TestSignatureFacts, UnifiedDispatch, UnifiedTestKind, classify_test_entry};
+pub use unified::{
+    FaultSweepPlan, TestSignatureFacts, UnifiedDispatch, UnifiedSimEvidence, UnifiedSimOutcome,
+    UnifiedSimRejection, UnifiedSimRejection as UnifiedSimCheckError, UnifiedSimRun, UnifiedSimSummary,
+    UnifiedTestKind, classify_test_entry,
+};
 
 /// A code record in the store, by its key: what the control thread reads, places and publishes.
 /// Becomes `blaze_keyed::kind::Key<CodeRecord>`.

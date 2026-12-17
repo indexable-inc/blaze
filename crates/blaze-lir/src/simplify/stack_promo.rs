@@ -374,7 +374,7 @@ pub fn stack_promo<A: Allocator + Copy>(
     let mut refused = super::scratch_filled(view.len(), Refusal::None, scratch);
     analyze(&view, &cfg, &edits, &mut refused, scratch).ok_or_else(|| invalid(0))?;
     // A parked coroutine needs frame storage. Naked functions have no prologue.
-    let no_slot = view.ops.contains(&Op::Suspend.to_byte()) || view.head.attrs & FnAttrs::NAKED != 0;
+    let no_slot = view.has_suspend() || view.head.attrs & FnAttrs::NAKED != 0;
     for (edit, reason) in edits.iter().zip(refused.iter_mut()) {
         if let Edit::Slot { .. } = edit {
             if no_slot {

@@ -71,14 +71,16 @@ fn outside(symbol: Symbol, poll: u64) -> Option<u64> {
 fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
     // Purity markers have target rows but no references. Only the relocations
     // need external bindings here, since words below must be local.
-    let poll_only = e.relocs.iter().all(|r| match r.target {
-        OWN_CODE | OWN_RELRO => true,
+    let targets_ok = e.relocs.iter().all(|r| match r.target {
+        OWN_CODE | OWN_RELRO => r.kind != RelocKind::GotPc32,
         index => e.targets.get(must_ok_msg(usize::try_from(index), "target index fits usize"))
             .is_some_and(|t| t.space == Space::Outside && outside(t.symbol, 0).is_some()),
     });
-    let kinds_ok = e.relocs.iter().all(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32 | RelocKind::Abs64));
+    let kinds_ok = e.relocs.iter().all(|r| {
+        r.kind == RelocKind::Abs64 || (!r.in_relro && matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32))
+    });
     let words_ok = e.words.iter().all(|w| w.target == OWN_CODE || w.target == OWN_RELRO);
-    if !(poll_only && kinds_ok && words_ok) {
+    if !(targets_ok && kinds_ok && words_ok) {
         return None;
     }
     assert!(!e.code.is_empty(), "cannot execute an empty code record");
@@ -107,21 +109,28 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
         let addr = |target: u32| match target {
             OWN_CODE => code_at,
             OWN_RELRO => relro_at,
-            t => got_at + 8 * u64::from(t),
+            t => {
+                let index = must_ok_msg(usize::try_from(t), "target index fits usize");
+                let target = must_some_msg(e.targets.get(index), "checked target");
+                must_some_msg(outside(target.symbol, poll_at), "checked outside symbol")
+            }
         };
         for w in e.words.iter() {
             let at = must_ok_msg(usize::try_from(w.at), "word offset fits usize");
             relro[at..at + 8].copy_from_slice(&addr(w.target).wrapping_add_signed(w.addend).to_le_bytes());
         }
         for r in e.relocs.iter() {
-            if r.target != OWN_CODE && r.target != OWN_RELRO {
+            let symbol_at = addr(r.target);
+            let target_at = if r.kind == RelocKind::GotPc32 {
                 let index = must_ok_msg(usize::try_from(r.target), "target index fits usize");
-                let word = must_some_msg(outside(e.targets[index].symbol, poll_at), "checked above");
-                got[8 * index..8 * index + 8].copy_from_slice(&word.to_le_bytes());
-            }
+                got[8 * index..8 * index + 8].copy_from_slice(&symbol_at.to_le_bytes());
+                got_at + 8 * u64::from(r.target)
+            } else {
+                symbol_at
+            };
             let at = must_ok_msg(usize::try_from(r.at), "reloc offset fits usize");
             if r.kind == RelocKind::Abs64 {
-                let v = addr(r.target).wrapping_add_signed(r.addend).to_le_bytes();
+                let v = target_at.wrapping_add_signed(r.addend).to_le_bytes();
                 if r.in_relro {
                     relro[at..at + 8].copy_from_slice(&v);
                 } else {
@@ -129,7 +138,7 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
                 }
             } else {
                 let field_at = code_at + u64::from(r.at);
-                let disp = addr(r.target).wrapping_add_signed(r.addend).wrapping_sub(field_at).cast_signed();
+                let disp = target_at.wrapping_add_signed(r.addend).wrapping_sub(field_at).cast_signed();
                 code[at..at + 4].copy_from_slice(&must_ok_msg(i32::try_from(disp), "rel32 reach").to_le_bytes());
             }
         }
@@ -968,21 +977,35 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
         let view = program.func().view();
         let args = program.args();
         let v = verify(view).map_err(|why| Broke::Harness(format!("verify: {why:?}")))?;
-        let Ok(Outcome::Returned(vals)) = eval::run_in(view, args, FUEL, alloc) else { return Ok(()) };
-        let [Val::Int(n)] = vals.as_slice() else { return Ok(()) };
+        let vals = match eval::run_in(view, args, FUEL, alloc) {
+            Ok(Outcome::Returned(vals)) => vals,
+            Ok(Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => return Ok(()),
+            Err(why) => return Err(Broke::Harness(format!("eval: {why:?}"))),
+        };
+        let [Val::Int(n)] = vals.as_slice() else {
+            return Err(Broke::Harness(format!("unexpected BASELINE result: {vals:?}")));
+        };
         let want = low_u64(*n);
         let garbage = tape.next_u64("garbage above arg widths");
         let mut regs = [0u64; 4];
         for (at, (inst, arg)) in view.params(Block(0)).zip(args).enumerate() {
-            let Val::Int(bits) = *arg else { return Ok(()) };
+            let Val::Int(bits) = *arg else {
+                return Err(Broke::Harness(format!("unexpected BASELINE argument: {arg:?}")));
+            };
             let inst_u32 = must_ok_msg(u32::try_from(inst), "inst fits u32");
             let width = view.ty(Value(inst_u32)).bits(64);
             regs[at] = low_u64(bits) | (garbage & !mask(width));
         }
-        let Some(exec) = Optimizer::standalone().emit(v, &NoNames, LINUX_X64, alloc).ok().and_then(|e| place_x64(&e)) else {
-            skipped.set(skipped.get() + 1);
-            return Ok(());
+        let emitted = match Optimizer::standalone().emit(v, &NoNames, LINUX_X64, alloc) {
+            Ok(emitted) => emitted,
+            Err(blaze_tier::TierError::Refused { .. }) => {
+                skipped.set(skipped.get() + 1);
+                return Ok(());
+            }
+            Err(why) => return Err(Broke::Harness(format!("emit: {why:?}"))),
         };
+        let exec = place_x64(&emitted)
+            .ok_or_else(|| Broke::Harness(format!("unsupported placement: {:?}", emitted.relocs.as_slice())))?;
         // SAFETY: BASELINE draws zero to four integers (at most 64 bits), uses private stack slots and returns i64.
         let got = unsafe { call_regs(&exec, regs) };
         if got != want {

@@ -3564,7 +3564,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     }
     // A dominating branch can constrain a poll parameter only until Suspend
     // rebinds it. Thread the split coroutine once those definitions are explicit.
-    if view.ops.contains(&Op::Suspend.to_byte()) {
+    if view.has_suspend() {
         verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }

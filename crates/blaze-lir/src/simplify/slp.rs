@@ -350,7 +350,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
     let len = view.len();
     // A saved address or packed word may predate a suspend. Rebuilding it
     // from entry parameters after resume would read the next poll's arguments.
-    if len < 4 || view.head.ptr_bits != 64 || view.ops.contains(&Op::Suspend.to_byte()) {
+    if len < 4 || view.head.ptr_bits != 64 || view.has_suspend() {
         return Ok(SlpOutput { func: view.to_func_in(alloc), stats: SlpStats::default() });
     }
     let mut plans: GuardedVec<'_, SlpPlan<'_>> = scratch_vec(0, wave_alloc);
@@ -623,7 +623,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     let len = view.len();
     // The memset proving initialization must refer to the same poll's
     // parameter as the base of the saved pointer in memchr_extent.
-    if blocks < 4 || view.head.ptr_bits != 64 || view.ops.contains(&Op::Suspend.to_byte()) {
+    if blocks < 4 || view.head.ptr_bits != 64 || view.has_suspend() {
         return Ok(MemchrOutput { func: view.to_func_in(alloc), stats: MemchrStats::default() });
     }
 

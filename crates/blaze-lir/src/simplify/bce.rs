@@ -2520,7 +2520,7 @@ fn eliminate_impl<A: Allocator + Copy>(
     // identify values by instruction alone. Uninit can change at each use,
     // and entry parameters can change on resume even under the same dominator.
     if blocks == 0
-        || view.ops.contains(&Op::Suspend.to_byte())
+        || view.has_suspend()
         || view.ops.contains(&Op::Uninit.to_byte())
     {
         return Ok(BceOutput { func: view.to_func_in(alloc), stats: BceStats::default() });
