@@ -199,7 +199,7 @@ pub(super) fn opt_item<S: Sink>(
     eat_fn_contextual_mods(p, &mut has_mods, &mut has_qualifier);
 
     // Consume a function's `default` before parsing the remaining modifiers in order.
-    if p.at_contextual_kw(DEFAULT_KW) && at_fn_or_qualified_fn(p, 1) {
+    if p.at_contextual_kw(DEFAULT_KW) && p.is_fn_after_modifiers(1) {
         // test default_async_fn
         // impl T for Foo {
         //     default async fn foo() {}
@@ -216,7 +216,7 @@ pub(super) fn opt_item<S: Sink>(
     // `final fn` in a trait: a method no impl overrides (`#![feature(final_associated_functions)]`).
     if p.at(FINAL_KW)
         && (matches!(p.nth(1), CONST_KW | UNSAFE_KW | ASYNC_KW | EXTERN_KW)
-            || at_fn_or_qualified_fn(p, 1))
+            || p.is_fn_after_modifiers(1))
     {
         p.bump(FINAL_KW);
         has_mods = true;
@@ -234,7 +234,7 @@ pub(super) fn opt_item<S: Sink>(
     // fn foo() { let _ = async {} }
     if p.at(ASYNC_KW)
         && (!matches!(p.nth(1), L_CURLY | GEN_KW | MOVE_KW | PIPE)
-            || (p.nth(1) == GEN_KW && at_fn_or_qualified_fn(p, 2)))
+            || (p.nth(1) == GEN_KW && p.is_fn_after_modifiers(2)))
     {
         p.eat(ASYNC_KW);
         has_mods = true;
@@ -243,7 +243,7 @@ pub(super) fn opt_item<S: Sink>(
     // test_err gen_fn 2021
     // gen fn gen_fn() {}
     // async gen fn async_gen_fn() {}
-    if p.at(GEN_KW) && at_fn_or_qualified_fn(p, 1) {
+    if p.at(GEN_KW) && p.is_fn_after_modifiers(1) {
         p.eat(GEN_KW);
         has_mods = true;
     }
@@ -383,7 +383,7 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
         macro_rules(p, m);
     } else if kind == CONST_KW
         && matches!(la, IDENT | UNDERSCORE | MUT_KW)
-        && !at_fn_or_qualified_fn(p, 1)
+        && !p.is_fn_after_modifiers(1)
     {
         consts::konst(p, m);
     } else if kind == STATIC_KW && matches!(la, IDENT | UNDERSCORE | MUT_KW) {
@@ -642,20 +642,24 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         p.err_and_bump("expected a curly brace");
     }
 
-    // A signature may declare its effect row before or after the where clause.
-    let had_effects = types::opt_effect_row(p);
-
-    // `using alloc: Alloc, ...` or `using {}` capability clause (before or after `where`).
-    let had_using = prefix_using || opt_using_clause(p);
-
+    // Each clause can occur once. Keep `using (...) / {panic}` together on either
+    // side of `where`, including when the function has an explicit return type.
     // test function_where_clause
     // fn foo<T>() where T: Copy {}
-    generic_params::opt_where_clause(p);
-    if !had_effects {
-        types::opt_effect_row(p);
-    }
-    if !had_using {
-        opt_using_clause(p);
+    let mut had_using = prefix_using;
+    let mut had_effects = false;
+    let mut had_where = false;
+    loop {
+        if !had_using && opt_using_clause(p) {
+            had_using = true;
+        } else if !had_effects && types::opt_effect_row(p) {
+            had_effects = true;
+        } else if !had_where && p.at(WHERE_KW) {
+            generic_params::opt_where_clause(p);
+            had_where = true;
+        } else {
+            break;
+        }
     }
     // blaze_verify: `requires`, `recommends`, `ensures`, `decreases` (grammar/verify.rs).
     verify::fn_clauses(p);
@@ -671,10 +675,6 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         }
     }
     m.complete(p, FN);
-}
-
-fn at_fn_or_qualified_fn<S: Sink>(p: &mut Parser<'_, S>, offset: usize) -> bool {
-    p.is_fn_after_modifiers(offset)
 }
 
 fn eat_fn_contextual_mods<S: Sink>(

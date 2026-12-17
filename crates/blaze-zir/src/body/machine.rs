@@ -5333,7 +5333,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn fn_mode(&self, f: &Frame) -> FnMode {
-        if self.has_tok(f, SPEC_KW) {
+        if self.has_tok(f, GHOST_KW) || self.has_tok(f, SPEC_KW) {
             FnMode::Spec
         } else if self.has_tok(f, PROOF_KW) {
             FnMode::Proof
@@ -5910,6 +5910,7 @@ mod verification_tests {
         for (src, mode, bits) in [
             ("fn f() {}", FnMode::Exec, 0u32),
             ("proof fn f() {}", FnMode::Proof, 1 << 17),
+            ("ghost fn f() {}", FnMode::Spec, 2 << 17),
             ("spec fn f() {}", FnMode::Spec, 2 << 17),
         ] {
             let flags = sig::with_fn_mode(other | sig::FN_MODE_MASK, mode);

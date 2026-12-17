@@ -291,7 +291,10 @@ impl<'a> LangItemsView<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, CrateItemKey, ItemKey, LANG_SCHEMA, LangEntry, LangItemsView, LangName, LangRoot,
+        MAX_LANG_NAME, Writer, WriterOpts, build_lang_items, offset_of,
+    };
     use blaze_format::Aligned;
     use blaze_own::testing::heap;
     use crate::crate_graph::slice_field;

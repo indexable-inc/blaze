@@ -12,7 +12,7 @@ use crate::error::BuildError;
 use crate::scratch::{ScratchString, scratch_string};
 
 /// A finished record's bytes, returned by [`Writer::finish`] in the caller's allocator.
-pub type RecordBytes<'a> = std::vec::Vec<u8, Alloc<'a>>;
+pub type RecordBytes<'a> = <Alloc<'a> as blaze_format::WriterIn>::Buffer;
 
 /// No row: a parent at the top, an item index not given.
 pub(crate) const NONE: u32 = u32::MAX;

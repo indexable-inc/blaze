@@ -75,7 +75,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// Every `blaze::` attribute this build knows, sorted by name. When a stage starts
 /// checking an attribute or removes it, update its `state` here.
 pub const KNOWN: [KnownAttr; 76] = {
-    use Stage::*;
+    use Stage::{Codegen, Comptime, Effects, Ownership, Proofs, Syntax, Traits};
     [
         known("answers_request", Effects),
         known("arbitrary_ints", Syntax),

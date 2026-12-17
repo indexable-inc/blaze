@@ -12,7 +12,7 @@ use blaze_own::cap::{String as CapString, Vec as CapVec};
 use crate::atoms::wide;
 use crate::guarded::{Guarded, guard};
 use crate::literal::Buf;
-use crate::limit::check_table;
+use crate::limit::{check_table, reserve_table};
 use crate::origin_column::InputShape;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
@@ -396,8 +396,7 @@ impl<'a> Ident<'a> {
         let mut parts = guard(CapVec::<char>::new(), arena);
         with alloc = arena {
             for c in blaze_unicode::nfd_chars(self.0) {
-                check_table::<char>(parts.0.len(), 1, Table::Text)?;
-                parts.0.try_reserve(1).map_err(|_| StreamError::TooLarge { table: Table::Text })?;
+                reserve_table(&mut parts.0, 1, Table::Text)?;
                 parts.0.push(c);
             }
         }
@@ -1085,9 +1084,9 @@ impl<'a> TokenStream<'a> {
         let rows = &tables.contexts;
         // Streams with a single context need no index allocation.
         if rows.is_empty() {
-            check_table::<CtxNode>(0, 1, Table::Contexts)?;
-            tables.context_slots.clear();
             with alloc = alloc {
+                reserve_table(&mut tables.contexts, 1, Table::Contexts)?;
+                tables.context_slots.clear();
                 tables.contexts.push(node);
             }
             return Ctx::of_node(0);
@@ -1103,9 +1102,9 @@ impl<'a> TokenStream<'a> {
         if let Some(at) = place.checked_sub(1) {
             return Ctx::of_node(at);
         }
-        check_table::<CtxNode>(rows.len(), 1, Table::Contexts)?;
         let ctx = Ctx::of_node(Table::Contexts.index(rows.len())?)?;
         with alloc = alloc {
+            reserve_table(&mut tables.contexts, 1, Table::Contexts)?;
             tables.contexts.push(node);
         }
         *place = index(tables.contexts.len());
@@ -1129,6 +1128,7 @@ impl<'a> TokenStream<'a> {
             let node =
                 *from.contexts().get(wide(node_at)).ok_or(StreamError::NoSuchContext { ctx: cur.0 })?;
             with alloc = alloc {
+                reserve_table(&mut marks.0, 1, Table::Contexts)?;
                 marks.0.push(node.mark);
             }
             cur = node.parent;
@@ -1983,6 +1983,31 @@ mod text_tests {
         let forward = sites(0);
         assert_ne!(forward[0].ctx, forward[1].ctx);
         assert_eq!(forward, sites(1));
+    }
+
+    #[test]
+    fn refused_hygiene_storage_leaves_the_stream_unchanged() {
+        let inline = blaze_own::Inline::<1>::new();
+        let erased = blaze_own::Erased::new(&inline);
+        let mut stream = TokenStream::new_in(erased.bump().alloc());
+        let before = stream.mark();
+        let node = CtxNode {
+            parent: Ctx::root(Edition::E2021),
+            mark: Mark {
+                of: MarkOf::This,
+                transparency: Transparency::Opaque,
+                edition: Edition::E2021,
+                site: DefSite { krate: CrateItemKey(ContentId([3; 32])), module: None },
+                local_inner: false,
+            },
+        };
+        let mut source = TokenStream::new_in(blaze_own::testing::heap().alloc());
+        let ctx = ok(source.context(node));
+        let refused = Err(StreamError::TooLarge { table: Table::Contexts });
+        assert_eq!(stream.context(node), refused);
+        assert_eq!(stream.mark(), before);
+        assert_eq!(stream.import_ctx(&source, ctx), refused);
+        assert_eq!(stream.mark(), before);
     }
 
     #[test]

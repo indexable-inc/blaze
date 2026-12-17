@@ -192,6 +192,8 @@ fn slash_effect_rows_in_signatures_and_bounds() {
     }
     for text in [
         "fn f<T>() -> T / e using alloc: Alloc where T: Copy {}",
+        "fn f<T>() -> T using (alloc: Alloc) / {panic} where T: Copy {}",
+        "fn f<T>() -> T where T: Copy using (alloc: Alloc) / {panic} {}",
         "fn f<T>() / {} where T: Copy using alloc: Alloc {}",
         "fn f<T>() where T: (Fn() -> T / e) + Send {}",
         "fn f<T>() where T: Copy / e {}",

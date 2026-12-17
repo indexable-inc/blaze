@@ -186,7 +186,7 @@ pub static LANG: &[(&str, Lang)] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{LANG, Lang, lang};
 
     /// The list is sorted with each name once (the binary search's precondition), and holds the
     /// generator's counts: 214 accepted, 262 unstable (190 + 38 incomplete + 34 internal), 109

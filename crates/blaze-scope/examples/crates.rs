@@ -38,7 +38,7 @@
 #![blaze::host_glue]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Component, PathBuf};
+use std::{io::{self, Error}, path::{Component, PathBuf}};
 use std::sync::{OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::time::Instant;
 
@@ -301,7 +301,7 @@ impl<'a> SourceTexts<'a> for Disk {
 
 /// The digest of a crate's finished scopes: each module's `ModuleScope` record
 /// in key order; and how many there are.
-fn scopes_digest(c: &CrateNames<'static>) -> (ContentId, usize) {
+fn scopes_digest(c: &CrateNames<'static>) -> io::Result<(ContentId, usize)> {
     let mut modules: Vec<&ItemKey> = c.done.keys().collect();
     modules.sort_unstable();
     let mut bytes: Vec<u8> = Vec::new();
@@ -310,13 +310,14 @@ fn scopes_digest(c: &CrateNames<'static>) -> (ContentId, usize) {
         bytes.extend_from_slice(&m.0.0);
         match r.scope.as_ref().write(g()) {
             Ok(record) => {
-                bytes.extend_from_slice(&(record.len() as u64).to_le_bytes());
+                let len = u64::try_from(record.len()).map_err(Error::other)?;
+                bytes.extend_from_slice(&len.to_le_bytes());
                 bytes.extend_from_slice(&record);
             }
             Err(error) => bytes.extend_from_slice(format!("refused: {error}").as_bytes()),
         }
     }
-    (ContentId::of("blaze crates example scopes digest 1", &bytes), modules.len())
+    Ok((ContentId::of("blaze crates example scopes digest 1", &bytes), modules.len()))
 }
 
 /// `loc` of `c` as `shown/path.rs:line`.
@@ -340,7 +341,10 @@ impl blaze_scope::task::Par for Threads {
                     Ok(a) => Ok(*a),
                     Err(d) => Err(d.to_string()),
                 };
-                LINKS.lock().expect("no thread panicked holding the `--links-agree` list").push((krate.to_string(), got));
+                let Ok(mut links) = LINKS.lock() else {
+                    input_error(format_args!("recording --links-agree for {krate}: poisoned list"));
+                };
+                links.push((krate.to_string(), got));
             }
         }
     }
@@ -1044,7 +1048,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) -> s
     for &threads in thread_counts {
         // The last run's names are dropped first: each run's memory is its own.
         drop(last.take());
-        LINKS.lock().expect("no thread panicked holding the `--links-agree` list").clear();
+        LINKS.lock().map_err(|_| Error::other("clearing --links-agree: poisoned list"))?.clear();
         let start = Instant::now();
         let resolved = resolve_crates(&inputs, plan.sysroot, &Disk, &Threads(threads), bump);
         let ms = start.elapsed().as_secs_f64() * 1e3;
@@ -1059,7 +1063,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) -> s
         for wave in names.graph().waves() {
             for id in wave {
                 let c = names.krate(id.index());
-                let (digest, scopes) = scopes_digest(c);
+                let (digest, scopes) = scopes_digest(c)?;
                 println!("names digest {}: {} over {scopes} scopes", c.name, blaze_hex::Hex(&digest.0[..8]));
             }
         }
@@ -1068,7 +1072,9 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) -> s
     // `--links-agree`: the last run's crates, sorted, their total, then each disagreement.
     let mut disagrees = false;
     if LINKS_AGREE.load(Ordering::Relaxed) {
-        let mut links = std::mem::take(&mut *LINKS.lock().expect("no thread panicked holding the `--links-agree` list"));
+        let mut links = std::mem::take(
+            &mut *LINKS.lock().map_err(|_| Error::other("reading --links-agree: poisoned list"))?,
+        );
         links.sort_by(|a, b| a.0.cmp(&b.0));
         println!("\n  links agree (names at module grain against the written scopes, D116):");
         let mut total = blaze_scope::links::Agreed::default();
