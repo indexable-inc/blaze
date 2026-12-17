@@ -263,7 +263,7 @@ impl<'a> WorldRef<'a> {
             assert!(world.active_borrows.is_empty(), "Explorer called during a component borrow");
             let w_alloc = world.alloc;
             let cap = with alloc = w_alloc {
-                blaze_ecs::handle_http_request(world.ecs_mut(), raw_http)?
+                blaze_ecs_explorer::handle_http_request(world.ecs_mut(), raw_http)?
             };
             (w_alloc, cap)
         };

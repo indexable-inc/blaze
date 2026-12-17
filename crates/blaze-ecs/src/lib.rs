@@ -24,7 +24,8 @@
 //!   named [`SlotOf`](Builtins::slot_of) prefab slots, cached recursive [`TreeSpawner`] /
 //!   [`TreeInstance`], and Reactive Templates & Prefab Variants.
 //! - [`observer`]: Reactive [`EventKind`] (`OnAdd`, `OnSet`, `OnRemove`, `OnEnter`, `OnLeave`)
-//!   single-term [`Observer`]s and multi-term [`Monitor`]s with bounded zero-recursion dispatch.
+//!   single-term [observers](World::observe) and multi-term [monitors](World::monitor)
+//!   with bounded zero-recursion dispatch.
 //! - [`pipeline`]: Canonical Flecs 4.2 [`Phase`]s and deterministic conflict-free parallel
 //!   [`Pipeline`] batch scheduling (with automatic typed [`Pipeline::add_query`] access sets).
 //! - [`snapshot`]: Deterministic binary world snapshots via [`World::save_snapshot`]
@@ -37,8 +38,6 @@
 //!   `using alloc: Alloc<'a>` storage.
 //! - [`reflect`]: Live `bstd::data`-backed component reflection ([`ReflectComponent`],
 //!   [`ReflectError`], [`TypeReflect`], [`FieldDesc`], [`TypeTag`], and `inline for` reflection).
-//! - [`explorer`]: Pure sans-IO Flecs Explorer HTTP/JSON/TAB API ([`handle_request`],
-//!   [`handle_http_request`], [`ExplorerResponse`]) and embedded Web UI ([`EXPLORER_HTML`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -50,7 +49,6 @@
 pub mod column;
 pub mod defer;
 pub mod error;
-pub mod explorer;
 pub mod fetch;
 pub mod guarded;
 pub mod id;
@@ -66,7 +64,6 @@ pub mod reflect_extended;
 pub mod snapshot;
 pub mod table;
 pub mod typed;
-pub mod ui;
 pub mod world;
 
 #[cfg(test)]
@@ -78,9 +75,6 @@ pub use column::{
 };
 pub use defer::DeferGuard;
 pub use error::EcsError;
-pub use explorer::{
-    EXPLORER_HTML, ExplorerResponse, handle_http_request, handle_request, handle_request_with_wasm,
-};
 pub use fetch::{FetchIds, QueryFetch, TypedQuery};
 pub use id::{
     Builtins, ComponentId, Entity, Id, OnDeletePolicy, OnInstantiate, Parent, ParentDepth, TableId,

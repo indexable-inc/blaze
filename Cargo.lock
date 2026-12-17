@@ -736,12 +736,23 @@ version = "0.0.0"
 dependencies = [
  "blaze-comptime",
  "blaze-data",
+ "blaze-int",
+ "blaze-json",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
+name = "blaze-ecs-explorer"
+version = "0.0.0"
+dependencies = [
+ "blaze-data",
+ "blaze-ecs",
  "blaze-hex",
  "blaze-int",
  "blaze-json",
  "blaze-math",
  "blaze-own",
- "blaze-sim",
  "blaze-tab",
 ]
 

@@ -8,12 +8,11 @@
 
 use core::fmt::Write as _;
 
+use blaze_ecs::guarded::{CapStringWriter, Release, f64_to_f32_no_cast, guard};
+use blaze_ecs::{Entity, World};
 use blaze_int::Int as _;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, DropWith};
-
-use crate::guarded::{CapStringWriter, Release, f64_to_f32_no_cast, guard};
-use crate::{Entity, World};
 
 /// Client-side ECS component linking a UI entity to its server entity slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -658,10 +657,10 @@ fn write_json_escaped<W: core::fmt::Write>(out: &mut W, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        GraphBuffers, GraphMode, GraphNode, MAX_NODE_RADIUS, NodeEntry, SpatialBody, World,
-        displayed_radius, fit_bounds,
-        pick_highlighted, pick_node, step_and_pack,
+        GraphBuffers, GraphMode, GraphNode, MAX_NODE_RADIUS, NodeEntry, SpatialBody,
+        displayed_radius, fit_bounds, pick_highlighted, pick_node, step_and_pack,
     };
+    use blaze_ecs::World;
     use blaze_own::testing::heap;
 
     #[test]

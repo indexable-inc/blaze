@@ -17,6 +17,7 @@ json = []
 [dependencies]
 blaze-data.workspace = true
 blaze-ecs.workspace = true
+blaze-ecs-explorer.workspace = true
 blaze-json.workspace = true
 blaze-own = { workspace = true, features = ["std"] }
 blaze-std.workspace = true

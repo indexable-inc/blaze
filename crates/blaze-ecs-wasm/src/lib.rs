@@ -1,5 +1,5 @@
 //! Zero-import, `#![no_std]`, `#![blaze::sans_io]` `wasm32-unknown-unknown` C-ABI wrapper over
-//! [`blaze_ecs::ui::ExplorerApp`].
+//! [`blaze_ecs_explorer::ui::ExplorerApp`].
 //!
 //! All relational ECS state (`ChildOf` / `IsA` pairs, `GraphNode`, `SpatialBody`), compact
 //! Phosphor-icon HTML rendering, Cmd+F matching, Rust-to-WGSL shader emission (`gpu::emit::emit_wgsl`),
@@ -27,7 +27,7 @@ use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use blaze_ecs::ui::ExplorerApp;
+use blaze_ecs_explorer::ui::ExplorerApp;
 #[cfg(target_arch = "wasm32")]
 use blaze_own::Erased;
 use blaze_own::{Alloc, Box as OwnBox, String as OwnString, Vec as OwnVec};
@@ -352,7 +352,7 @@ impl Drop for Access {
 
 type Input = OwnVec<u8, WasmAlloc>;
 
-/// Opaque WASM Explorer handle owning its client-side relational [`blaze_ecs::World`].
+/// Opaque WASM Explorer handle owning the client-side ECS world.
 pub struct Handle {
     alloc: WasmAlloc,
     capability: Alloc<'static>,

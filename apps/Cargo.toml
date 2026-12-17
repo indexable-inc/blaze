@@ -282,6 +282,7 @@ blaze-deflate = { path = "../crates/blaze-deflate" }
 blaze-diag-parse = { path = "../crates/blaze-diag-parse" }
 blaze-dust = { path = "../crates/blaze-dust" }
 blaze-ecs = { path = "../crates/blaze-ecs" }
+blaze-ecs-explorer = { path = "../crates/blaze-ecs-explorer" }
 blaze-ecs-wasm = { path = "../crates/blaze-ecs-wasm" }
 blaze-fmt = { path = "../crates/blaze-fmt" }
 blaze-git = { path = "../crates/blaze-git" }
