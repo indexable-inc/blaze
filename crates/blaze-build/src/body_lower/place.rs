@@ -6,7 +6,7 @@ use blaze_own::{Alloc, Erased, cap::Vec};
 use blaze_typeck::{CaptureKind, Def, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PTys, PortableTys, UnOp};
 
 use super::{
-    Block, BlockKind, BuildError, DropAction, Lower, PlaceId, Proj, PtyMap, Span, Unwind,
+    AllocScope, Block, BlockKind, BuildError, DropAction, Lower, PlaceId, Proj, PtyMap, Span, Unwind,
     ground, ix, malformed,
 };
 
@@ -211,8 +211,15 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn product_drop(
         &mut self, place: PlaceId, drop: DropAction,
     ) -> Result<DropAction, BuildError> {
+        self.product_drop_in_scope(place, drop, self.active_alloc_scope())
+    }
+
+    pub(super) fn product_drop_in_scope(
+        &mut self, place: PlaceId, drop: DropAction, scope: Option<AllocScope>,
+    ) -> Result<DropAction, BuildError> {
+        let binding = scope.map(|scope| scope.place);
         if !matches!(drop, DropAction::None | DropAction::Ordinary)
-            || self.active_alloc == Some(place) || self.adts.symbolic_air()
+            || binding == Some(place) || self.adts.symbolic_air()
         {
             return Ok(drop);
         }
@@ -222,13 +229,22 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         {
             return Ok(drop);
         }
-        let provider = self.active_alloc.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
+        let provider = binding.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
         with alloc = self.air.1 {
             let mut rows = super::scratch(Vec::new(), self.air.1);
             let mut products = Products { heads: PtyMap::new_in(self.backing), rows: &mut rows };
             self.product_shape(ty, provider, &mut products, 0)?;
             let mut remaining = crate::drop_facts::SEEN_CAP;
-            self.project_drop_fields(place, drop, &products, 0, &mut remaining)
+            self.project_drop_fields(place, drop, scope, &products, 0, &mut remaining)
+        }
+    }
+
+    pub(super) fn ty_is_contextual(&mut self, ty: PTy) -> Result<bool, BuildError> {
+        let provider = self.active_alloc().map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
+        with alloc = self.air.1 {
+            let mut rows = super::scratch(Vec::new(), self.air.1);
+            let mut products = Products { heads: PtyMap::new_in(self.backing), rows: &mut rows };
+            self.contextual_field(ty, provider, &mut products, 0)
         }
     }
 
@@ -368,11 +384,11 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     // Store leaves in declaration order. Each nested product owns a slice of
     // the same plan for assignments, without adding lexical storage entries.
     fn project_drop_fields(
-        &mut self, place: PlaceId, drop: DropAction, products: &Products<'_, A>, depth: u32,
-        remaining: &mut usize,
+        &mut self, place: PlaceId, drop: DropAction, scope: Option<AllocScope>,
+        products: &Products<'_, A>, depth: u32, remaining: &mut usize,
     ) -> Result<DropAction, BuildError> using alloc: Alloc<'a> {
         let ty = self.place_row(place)?.ty;
-        let provider = self.active_alloc.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
+        let provider = scope.map(|s| self.ground_row(self.place_row(s.place)?.ty)).transpose()?;
         if !matches!(drop, DropAction::None | DropAction::Ordinary) {
             return Ok(drop);
         }
@@ -393,8 +409,8 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             })?;
             let field_ty = self.field_type(ty, 0, i)?;
             let child = self.intern_projection(place, Proj::Field(i), field_ty)?;
-            let action = self.scheduled_drop(child)?;
-            let action = self.project_drop_fields(child, action, products, depth + 1, remaining)?;
+            let action = self.scheduled_drop_in_scope(child, scope)?;
+            let action = self.project_drop_fields(child, action, scope, products, depth + 1, remaining)?;
             self.remember_drop(child, action)?;
             if !matches!(action, DropAction::None | DropAction::Fields { .. }) {
                 self.work.0.drop_fields.push((child, action));
@@ -405,6 +421,36 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             return Err(malformed("an empty contextual field plan"));
         }
         Ok(DropAction::Fields { start, end })
+    }
+
+    // Nested products and earlier cleanup sites share these leaves. Copy the
+    // prefix only when the first changed binding requires a site-specific plan.
+    pub(super) fn resolve_field_drops(
+        &mut self, start: usize, end: usize, live_index: Option<usize>,
+    ) -> Result<DropAction, BuildError> {
+        let mut replacement = None;
+        for i in start..end {
+            let &(field, action) = self.work.0.drop_fields.get(i).ok_or(malformed("an AIR drop field"))?;
+            let resolved = self.resolve_drop_for_site(field, action, live_index)?;
+            if replacement.is_none() && resolved == action {
+                continue;
+            }
+            with alloc = self.air.1 {
+                let fields = &mut self.work.0.drop_fields;
+                if replacement.is_none() {
+                    replacement = Some(fields.len());
+                    for j in start..i {
+                        let row = *fields.get(j).ok_or(malformed("an AIR drop field prefix"))?;
+                        fields.push(row);
+                    }
+                }
+                fields.push((field, resolved));
+            }
+        }
+        Ok(match replacement {
+            Some(start) => DropAction::Fields { start, end: self.work.0.drop_fields.len() },
+            None => DropAction::Fields { start, end },
+        })
     }
 
     pub(super) fn emit_drop(
@@ -553,7 +599,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BuildError, Def, Expr, ExprId, Lower, Mutbl, PNode, PTy, PTys, PlaceKind, PortableTys,
+        UnOp, classify_place, is_copy_pty, symbolic_needs_drop,
+    };
     use blaze_typeck::typed_body::{ConstKind, Operand, Proj, StmtKind, Value};
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::{

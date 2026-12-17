@@ -399,6 +399,10 @@ impl<A: Adts + ?Sized> Adts for ComptimeAdts<'_, A> {
         self.inner.track_caller(instance, ground)
     }
 
+    fn using_params(&self, item: ItemKey) -> Option<&[blaze_typeck::UsingParam]> {
+        self.inner.using_params(item)
+    }
+
     fn using_caps(
         &self,
         instance: Instance,

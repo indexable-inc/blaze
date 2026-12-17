@@ -95,7 +95,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let callee = self.direct_callee(instance.item, instance.args, false)?;
         let args = self.commit_operands(mark)?;
         if dest.is_some() {
-            return self.emit_call_ranges(callee, args, Range { start: args.end, end: args.end }, dest, expr);
+            return self.emit_call_ranges(callee, args, Range { start: args.end, end: args.end }, dest, expr, false);
         }
         let span = self.span(expr);
         let unwind = self.unwind(self.work.0.live.len(), span)?;

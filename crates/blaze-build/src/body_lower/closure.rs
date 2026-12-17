@@ -6,7 +6,8 @@ use blaze_typeck::env_fields::{Cover, PathError, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode, Pat, PatId, Stmt, UsingParam};
 
 use super::{
-    AbiParamTy, BuildError, FnTrait, Lower, NonParamLocalKind, closure_method_instance, ix, malformed,
+    AbiParamTy, AllocRegionId, BuildError, FnTrait, Lower, NonParamLocalKind, OriginRegion, RefTarget,
+    WRONG_ALLOC_DROP, closure_method_instance, ix, malformed,
 };
 
 #[derive(Clone, Copy)]
@@ -131,6 +132,7 @@ using alloc: Alloc<'a> {
         for (i, &pat) in pats.iter().enumerate() {
             let src = self.root_place(Local(ix(i + 2)?))?;
             self.schedule(src, false, self.pat_span(pat))?;
+            self.seed_entry_origin(src)?;
             self.bind_pattern(pat, src)?;
         }
         self.lower_into(body, ret)?;
@@ -140,16 +142,15 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    // The provider may be captured after the owner. Resolve it once all
-    // bindings exist, before scheduling either parameters or owned fields.
-    pub(super) fn prepare_captures(
-        &mut self,
+    // Construction and entry must agree even when the provider follows its
+    // owner in environment order.
+    fn captured_allocator(
+        &self,
         expr: ExprId,
-        receiver: CaptureReceiver,
         owner_alloc: OwnerAlloc,
-    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+    ) -> Result<Option<PlaceId>, BuildError> {
         let mut provider = None;
-        for capture in self.work.0.capture_fields.iter() {
+        for capture in self.checked.env_fields_by::<blaze_typeck::Places>(expr) {
             let pat = capture.base;
             if !capture.is_whole()
                 || !matches!(self.pat(pat)?, Pat::Bind { name: UsingParam::ALLOC_NAME, .. })
@@ -175,17 +176,80 @@ using alloc: Alloc<'a> {
                 provider = Some(self.binding(pat)?);
             }
         }
-        if let Some(source) = provider {
-            self.active_alloc = Some(self.captured_alloc_local(source, expr, receiver)?);
+        Ok(provider)
+    }
+
+    pub(super) fn captured_alloc_region(
+        &self,
+        expr: ExprId,
+    ) -> Result<Option<(PlaceId, AllocRegionId)>, BuildError> {
+        let Some(source) = self.captured_allocator(expr, OwnerAlloc::CheckedParams)? else {
+            return Ok(None);
+        };
+        // A with binding was declared under the preceding provider. Prefer
+        // its own scope. Nested closures can instead see a receiver field
+        // whose capability was copied into an entry local.
+        if let Some(scope) = self.work.0.alloc_scopes.iter().rev().find(|s| s.source == source) {
+            return Ok(Some((source, scope.region)));
         }
-        if matches!(receiver, CaptureReceiver::Closure(FnTrait::FnOnce) | CaptureReceiver::Coroutine) {
-            // The live stack unwinds in reverse. Match tuple field order.
-            for index in (0..self.work.0.capture_fields.len()).rev() {
-                let capture = self.work.0.capture_fields.get(index).ok_or(malformed("a capture field"))?;
-                if capture.how == CaptureKind::ByValue {
-                    let field = self.work.0.captures.get(index).ok_or(malformed("a captured place"))?.field;
-                    self.schedule(field, false, self.span(expr))?;
-                }
+        Ok(self.declaration_region(self.place_row(source)?.local)?.map(|region| (source, region)))
+    }
+
+    pub(super) fn validate_capture(
+        &mut self,
+        expr: ExprId,
+        place: PlaceId,
+        expected: Option<AllocRegionId>,
+        is_ref: bool,
+    ) -> Result<(), BuildError> {
+        let mismatch = |origin| match origin {
+            OriginRegion::Unwritten => false,
+            OriginRegion::Exact(region) => expected.is_some_and(|r| r != region),
+            OriginRegion::Conflict(_) => true,
+        };
+        // Capture projections can already have crossed a dereference before
+        // the environment decides whether to move or borrow the result.
+        let target = if is_ref {
+            Some(self.referent(place)?.unwrap_or(RefTarget::Ambiguous))
+        } else {
+            self.deref_target(place)?
+        };
+        let wrong = match target {
+            Some(RefTarget::Place(owner)) => mismatch(self.contextual_origin(owner)?),
+            Some(RefTarget::External(region)) => expected.is_some() && region != expected,
+            Some(RefTarget::Ambiguous) => expected.is_some(),
+            None => false,
+        };
+        if wrong || mismatch(self.contextual_origin(place)?) {
+            return Err(self.unsupported(expr, WRONG_ALLOC_DROP));
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_captures(
+        &mut self,
+        expr: ExprId,
+        receiver: CaptureReceiver,
+        owner_alloc: OwnerAlloc,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        if let Some(source) = self.captured_allocator(expr, owner_alloc)? {
+            let place = self.captured_alloc_local(source, expr, receiver)?;
+            self.set_entry_alloc_scope((source, place))?;
+        }
+        let owned = matches!(receiver, CaptureReceiver::Closure(FnTrait::FnOnce) | CaptureReceiver::Coroutine);
+        // The live stack unwinds in reverse. Match tuple field order.
+        for index in (0..self.work.0.capture_fields.len()).rev() {
+            let capture = self.work.0.capture_fields.get(index).ok_or(malformed("a capture field"))?;
+            let CapturePlace { field, referent } =
+                *self.work.0.captures.get(index).ok_or(malformed("a captured place"))?;
+            if owned && capture.how == CaptureKind::ByValue {
+                self.schedule(field, false, self.span(expr))?;
+            }
+            // Borrowed fields are incoming references. Their referents may
+            // themselves be references, but never belong on the live stack.
+            self.seed_entry_origin(field)?;
+            if referent != field {
+                self.seed_entry_origin(referent)?;
             }
         }
         Ok(())
@@ -313,7 +377,13 @@ using alloc: Alloc<'a> {
                 let mutbl = if facts.kind == FnTrait::Fn { Mutbl::Not } else { Mutbl::Mut };
                 let ty = self.new_type(PNode::Ref(mutbl, closure))?;
                 let dest = self.temp(ty, expr)?;
+                let region = self.provider_region(place);
                 self.borrow(dest, place, Self::borrow_kind(mutbl), self.span(expr))?;
+                if mutbl == Mutbl::Mut {
+                    // Only the generated call_mut borrow preserves receiver identity.
+                    self.set_provider_region(place, region)?;
+                    self.set_provider_region(dest, region)?;
+                }
                 self.consume(dest)?
             }
         };

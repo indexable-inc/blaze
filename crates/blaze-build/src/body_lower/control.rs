@@ -12,8 +12,8 @@ use blaze_typeck::{
 };
 
 use super::{
-    BindingTy, BuildError, IndexSlots, Lower, NonParamLocalKind, Target, ix, list_range, malformed, missing_record,
-    visit_extended_place, visit_extended_temps,
+    BindingTy, BuildError, IndexSlots, Lower, NonParamLocalKind, Target, ix, list_range,
+    malformed, missing_record, visit_extended_place, visit_extended_temps,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,24 @@ enum PatternChildren {
 }
 
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
+    // A move on one edge cannot invalidate the origins on sibling edges or
+    // loop backedges. Restore the enclosing depth even when lowering fails.
+    pub(super) fn in_control(
+        &mut self,
+        lower: impl FnOnce(&mut Self) -> Result<(), BuildError>,
+    ) -> Result<(), BuildError> {
+        let outer = self.control_depth;
+        self.control_depth = outer.checked_add(1).ok_or(malformed("AIR control nesting overflow"))?;
+        let result = lower(self);
+        self.control_depth = outer;
+        // Resolve backedges before a straight-line move or reference rebind
+        // can retire a source used inside this control-flow region.
+        if outer == 0 && result.is_ok() {
+            self.finish_origin_flows()?;
+        }
+        result
+    }
+
     pub(super) fn unit(&mut self, place: PlaceId, span: Span) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
         let ty = self.place_row(place)?.ty;
@@ -63,22 +81,41 @@ using alloc: Alloc<'a> {
         tail: Option<ExprId>,
         dest: PlaceId,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        let mut mark = self.work.0.live.len();
-        let outer_alloc = self.active_alloc;
-        let defer_mark = self.work.0.defers.len();
         let labelled = self
             .body
             .exprs
             .iter()
             .any(|e| matches!(e, Expr::Break { target, .. } if *target == expr));
-        let span = self.span(expr);
-        let exit = if labelled {
+        if labelled {
             let exit = self.block(BlockKind::Normal)?;
-            self.work.0.targets.push(Target { expr, dest, head: None, exit, mark, defer_mark });
-            Some(exit)
+            self.in_control(|cx| with alloc = alloc {
+                cx.lower_block_contents(expr, stmts, tail, dest, Some(exit))
+            })
         } else {
-            None
-        };
+            self.lower_block_contents(expr, stmts, tail, dest, None)
+        }
+    }
+
+    fn lower_block_contents(
+        &mut self,
+        expr: ExprId,
+        stmts: List,
+        tail: Option<ExprId>,
+        dest: PlaceId,
+        exit: Option<Block>,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let mut mark = self.work.0.live.len();
+        let alloc_scope_mark = self.work.0.alloc_scopes.len();
+        let defer_mark = self.work.0.defers.len();
+        let span = self.span(expr);
+        if let Some(exit) = exit {
+            let scoped_region_mark = self.work.0.scoped_regions.len();
+            self.work.0.targets.push(Target {
+                loop_id: 0, expr, dest, head: None, backedge: false, exit, mark, defer_mark,
+                local_mark: self.air.0.locals.len(),
+                alloc_scope_mark: scoped_region_mark,
+            });
+        }
         let list = self
             .body
             .stmt_lists
@@ -140,7 +177,7 @@ using alloc: Alloc<'a> {
             self.work.0.live.truncate(mark);
         }
         self.work.0.defers.truncate(defer_mark);
-        self.active_alloc = outer_alloc;
+        self.work.0.alloc_scopes.truncate(alloc_scope_mark);
         if let Some(exit) = exit {
             self.work.0.targets.pop();
             if self.has_jump(exit)? {
@@ -183,7 +220,9 @@ using alloc: Alloc<'a> {
                 if self.current.is_some() && self.body.is_with_stmt(stmt)
                     && matches!(self.pat(pat)?, Pat::Bind { name: blaze_typeck::UsingParam::ALLOC_NAME, .. })
                 {
-                    self.active_alloc = Some(self.binding(pat)?);
+                    let place = self.binding(pat)?;
+                    let live_index = self.work.0.live.len();
+                    self.push_alloc_scope((place, place), live_index)?;
                 }
                 Ok(())
             }
@@ -338,7 +377,7 @@ using alloc: Alloc<'a> {
             let success_defers = scratch(Vec::from_slice(self.work.0.defers.get(defers..).ok_or_else(bad_scope)?), alloc);
             self.work.0.live.truncate(mark);
             self.work.0.defers.truncate(defers);
-            self.discard(otherwise)?;
+            self.in_control(|cx| with alloc = alloc { cx.discard(otherwise) })?;
             if self.current.is_some() {
                 return Err(malformed("the else of an AIR let-else returned"));
             }
@@ -620,19 +659,47 @@ using alloc: Alloc<'a> {
         let head = self.block(BlockKind::Normal)?;
         let exit = self.block(BlockKind::Normal)?;
         let span = self.span(expr);
-        let mark = self.work.0.live.len();
-        let defers = self.work.0.defers.len();
-        self.work.0.targets.push(Target { expr, dest, head: Some(head), exit, mark, defer_mark: defers });
+        let live_mark = self.work.0.live.len();
+        let defer_mark = self.work.0.defers.len();
+        self.next_loop_id = self.next_loop_id.checked_add(1).ok_or(malformed("AIR loop ID overflow"))?;
+        let scoped_region_mark = self.work.0.scoped_regions.len();
+        self.work.0.targets.push(Target {
+            loop_id: self.next_loop_id, expr, dest, head: Some(head), backedge: false,
+            local_mark: self.air.0.locals.len(),
+            alloc_scope_mark: scoped_region_mark,
+            exit, mark: live_mark, defer_mark,
+        });
         self.emit(StmtKind::Goto(head), span)?;
         self.begin(head)?;
         self.discard(body)?;
         if self.current.is_some() {
-            self.exit_scope(mark, defers, span)?;
+            self.exit_scope(live_mark, defer_mark, span)?;
             self.emit(StmtKind::Goto(head), span)?;
+            let target = self.work.0.targets.last_mut().ok_or(malformed("an AIR loop target"))?;
+            target.backedge = true;
         }
-        self.work.0.live.truncate(mark);
-        self.work.0.defers.truncate(defers);
-        self.work.0.targets.pop();
+        self.work.0.live.truncate(live_mark);
+        self.work.0.defers.truncate(defer_mark);
+        let target = self.work.0.targets.pop().ok_or(malformed("an AIR loop target"))?;
+        if target.backedge {
+            self.propagate_loop_backedge(target)?;
+            self.validate_loop_checks(target.loop_id)?;
+        }
+        // Later writes can reach these checks only through an enclosing backedge.
+        let enclosing_id = self.active_loop().map(|outer| outer.loop_id);
+        let retain = |loop_id: &mut u32| {
+            if *loop_id != target.loop_id {
+                return true;
+            }
+            let Some(outer_id) = enclosing_id else { return false };
+            *loop_id = outer_id;
+            true
+        };
+        self.work.0.checked_calls.retain_mut(|entry| retain(&mut entry.loop_id));
+        self.work.0.checked_captures.retain_mut(|entry| retain(&mut entry.loop_id));
+        self.work.0.checked_returns.retain_mut(|entry| retain(&mut entry.loop_id));
+        self.work.0.loop_writes.retain_mut(|entry| retain(&mut entry.loop_id));
+        self.work.0.indirect_ref_writes.retain_mut(|entry| retain(&mut entry.loop_id));
         if self.has_jump(exit)? {
             self.begin(exit)?;
         }
@@ -652,9 +719,9 @@ using alloc: Alloc<'a> {
         let target = self
             .work.0.targets
             .iter()
+            .copied()
             .rev()
             .find(|t| t.expr == target)
-            .copied()
             .ok_or(malformed("an AIR break without a target"))?;
         let span = self.span(expr);
         self.result(value, target.dest, span)?;
@@ -673,12 +740,13 @@ using alloc: Alloc<'a> {
 using alloc: Alloc<'a> {
         let target = self
             .work.0.targets
-            .iter()
+            .iter_mut()
             .rev()
             .find(|t| t.expr == target)
-            .copied()
             .ok_or(malformed("an AIR continue without a target"))?;
         let head = target.head.ok_or(malformed("an AIR continue to a labelled block"))?;
+        target.backedge = true;
+        let target = *target;
         let span = self.span(expr);
         self.exit_scope(target.mark, target.defer_mark, span)?;
         self.emit(StmtKind::Goto(head), span)
@@ -924,7 +992,9 @@ using alloc: Alloc<'a> {
             let more = self.advance_choices(pat, &mut next, &mut nested_combinations)?;
             let miss = if more { self.block(BlockKind::Normal)? } else { fail };
             self.test_pattern(pat, source, miss, expr, choice)?;
-            self.bind_pattern_phase(pat, source, BindPhase::Existing, choice)?;
+            self.in_control(|cx| with alloc = alloc {
+                cx.bind_pattern_phase(pat, source, BindPhase::Existing, choice)
+            })?;
             self.emit(StmtKind::Goto(done), self.pat_span(pat))?;
             if !more {
                 return self.begin(done);
