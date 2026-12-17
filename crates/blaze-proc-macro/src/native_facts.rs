@@ -118,7 +118,7 @@ pub enum NativeFactsError {
     Log { path: std::string::String, error: fact_shim::ShimError },
     /// A logged subject is not a fact's (the log was written by something else).
     NotAFact { path: std::string::String, subject: std::string::String },
-    /// A versioned entry does not contain an answered pkg-config subject and a full digest.
+    /// An answered probe or pkg-config entry has malformed receipt fields.
     Receipt { path: std::string::String, subject: std::string::String },
 }
 
@@ -131,7 +131,7 @@ impl core::fmt::Display for NativeFactsError {
             NativeFactsError::Files { path, why } => write!(f, "{path}: {why} (the native run's fact shim folder, D112)"),
             NativeFactsError::Log { path, error } => write!(f, "{path}: {error}"),
             NativeFactsError::NotAFact { path, subject } => write!(f, "{path}: logged question {subject:?} is not a pinned fact's subject (D112)"),
-            NativeFactsError::Receipt { path, subject } => write!(f, "{path}: malformed pkg-config reply receipt {subject:?}"),
+            NativeFactsError::Receipt { path, subject } => write!(f, "{path}: malformed fact reply receipt {subject:?}"),
         }
     }
 }
@@ -712,8 +712,10 @@ fn receipt(text: &str) -> Option<(&str, ContentId)> {
     if !pkg_config(subject) {
         return None;
     }
-    let digest = blaze_hex::decode_array::<32>(hex.as_bytes()).ok()?;
-    Some((subject, ContentId(digest)))
+    match blaze_hex::decode_lower_array::<32>(hex.as_bytes()) {
+        Ok(digest) => Some((subject, ContentId(digest))),
+        Err(_) => None,
+    }
 }
 
 /// The questions `run`'s shim logged, as reads (without dynamic parent probe RPC).
@@ -742,9 +744,18 @@ pub fn reads_with_rpc(
     let mut asked = Asked::default();
     let mut saw_image = false;
     for &(answered, logged) in entries.iter() {
-        if answered && logged.starts_with(RUSTC_PROBE_PREFIX) {
-            // Answered `rustc` try-compile / `--print` probes are keyed in `KeyInputs::answers`
-            // (`Table::id()` + `ProbeChecker::id()`); witness the shim image.
+        if let Some(fields) = logged.strip_prefix(RUSTC_PROBE_PREFIX) {
+            // Pinned probes write a key alone. RPC and --print replies append
+            // one digest. The parent report remains authoritative for RPC.
+            let (key, digest) = match fields.split_once('\n') {
+                Some((key, digest)) => (key, Some(digest)),
+                None => (fields, None),
+            };
+            if !answered || blaze_hex::decode_lower_array::<32>(key.as_bytes()).is_err()
+                || digest.is_some_and(|hex| blaze_hex::decode_lower_array::<32>(hex.as_bytes()).is_err())
+            {
+                return Err(NativeFactsError::Receipt { path, subject: logged.to_owned() });
+            }
             saw_image = true;
             continue;
         }
@@ -870,7 +881,7 @@ mod rustc_probe_tests {
             stdout: GuardedString::new_in(alloc),
             stderr: GuardedString::new_in(alloc),
             answered: true,
-            subject: GuardedString::from_str_in("rustc-probe\nababababababababababababababababababababababababababababababab", alloc),
+            subject: GuardedString::from_str_in(&format!("rustc-probe\n{:x}", rows[0].key), alloc),
         };
         fact_shim::log_entry(&reply, &mut entry);
         std::fs::write(format!("{}/{LOG_FILE}", run.log_dir), entry.as_slice()).expect("write log");
@@ -880,6 +891,15 @@ mod rustc_probe_tests {
         assert_eq!(asked.reads.len(), 1);
         assert_eq!(asked.reads[0].subject, IMAGE_SUBJECT);
         assert!(asked.reads[0].digest.is_some());
+
+        let key = rows[0].key;
+        let log = format!("{}/{LOG_FILE}", run.log_dir);
+        std::fs::write(&log, format!("arustc-probe\n{key:x}\n{key:x}\0")).expect("write complete receipt");
+        reads(&run, None, alloc).expect("key and digest");
+        for fields in [format!("{key:x}\n"), format!("{key:x}\n{key:x}\nextra"), "ab".to_owned()] {
+            std::fs::write(&log, format!("arustc-probe\n{fields}\0")).expect("write malformed receipt");
+            assert!(matches!(reads(&run, None, alloc), Err(super::NativeFactsError::Receipt { .. })));
+        }
 
         // File-backed `rustc` probe snippets enforce the exact same 4 MiB bound as stdin probes.
         let ok_file = root.join("probe.rs");

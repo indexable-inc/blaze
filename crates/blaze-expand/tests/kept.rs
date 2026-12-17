@@ -3,6 +3,9 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
+use alloc::{format, vec, vec::Vec};
 use blaze_expand::kept::{Asked, KeptEntry, KeptError, KeptSet, SetPlant, SetSource, write_entry, write_set, write_set_planted};
 use blaze_expand::{
     BuiltinFn, Call, CallKey, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, Expanded, Expansion, Export, Held, HostAsk,
@@ -409,7 +412,8 @@ fn a_set_of_derive_like_expansions_is_a_fraction_of_the_old_form() {
         end = ((end + 15) & !15) + 16 + record.len() - tokens.len();
     }
     let old = ((16 + made.len() * 40 + 15) & !15) + end;
-    let ratio = set.len() as f64 / old as f64;
+    let ratio = f64::from(u32::try_from(set.len()).expect("small test set"))
+        / f64::from(u32::try_from(old).expect("small reference set"));
     println!("kept set: {} bytes new, {old} bytes old (ratio {ratio:.2})", set.len());
     assert!(ratio < 0.75, "the one-root set is {ratio:.2} of the per-entry form");
     assert!(reads_back(&KeptSet::open(&set).expect("the set opens"), &made));
@@ -481,9 +485,11 @@ fn ask(
 static SAME: [u32; 512] = {
     let mut map = [0; 512];
     let mut n = 0;
+    let mut token = 0u32;
     while n < map.len() {
-        map[n] = n as u32;
+        map[n] = token;
         n += 1;
+        token += 1;
     }
     map
 };

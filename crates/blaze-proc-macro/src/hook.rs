@@ -892,8 +892,8 @@ impl<'r> ProcMacros<'r> {
                 return Err(failed);
             }
         };
-        // The one route a module runs on: its wasm in Wasmtime, in the package's sandbox. There
-        // is no host route (rules 1 and 9): a crate with no wasm module is `MissingModule` above.
+        // The runtime chooses the execution tier at load. A confinement failure ends
+        // this call without retrying the module in process.
         let loaded = macro_crate.loaded(self.runtime, module);
         mark.lap(Part::Load);
         let loaded = match loaded {
@@ -980,6 +980,10 @@ impl<C: ExpandCx> ExpandCx for ProcCx<'_, '_, C> {
 
     fn blaze_edition(&self) -> Option<BlazeEdition> {
         self.inner.blaze_edition()
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.inner.allows_library_macros(krate)
     }
 
     fn cfg_version_enabled(&self) -> bool {

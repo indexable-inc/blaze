@@ -287,7 +287,7 @@ impl<'a> W<'_, '_, 'a> {
         name(&mut text)?;
         let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
         let mut scratch = Buf::new_in(self.out.alloc);
-        self.out.made(ident, Ident(text.as_str()).nfc(&mut scratch), MADE)
+        self.out.made(ident, Ident(text.as_str()).nfc(&mut scratch)?, MADE)
     }
 
     /// The binding of field `field` of `side`: the field's name, or `f{i}` for tuple field `i`,
@@ -309,7 +309,7 @@ impl<'a> W<'_, '_, 'a> {
     fn name_literal(&mut self, at: usize) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
         let mut scratch = Buf::new_in(self.out.alloc);
-        literal::escape_str(Ident(self.input.text_at(at)).nfc(&mut scratch), &mut text)?;
+        literal::escape_str(Ident(self.input.text_at(at)).nfc(&mut scratch)?, &mut text)?;
         let kind =
             TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
         self.out.made(kind, text.as_str(), MADE)

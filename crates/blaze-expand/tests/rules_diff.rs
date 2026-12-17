@@ -9,9 +9,12 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
 #[path = "../examples/rules_compare/compare.rs"]
 mod compare;
 
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec::Vec};
 use blaze_expand::{
     Call, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, ExpandError, Expanded, Export,
     HostAsk, HostError, HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, Place, PlaceOf,
@@ -102,7 +105,7 @@ fn words(result: &Result<Expanded<'static>, ExpandError>) -> Vec<String> {
         Ok(Expanded::Expansion(exp)) => {
             exp.diagnostics.iter().map(|d| compare::diagnostic(exp, d)).collect()
         }
-        other => panic!("not an expansion: {other:?}"),
+        Ok(Expanded::NeedsExpanded(_)) | Err(_) => panic!("not an expansion: {result:?}"),
     }
 }
 
@@ -117,7 +120,7 @@ fn text(result: &Result<Expanded<'static>, ExpandError>) -> String {
             })
             .collect::<Vec<_>>()
             .join(" "),
-        other => panic!("not an expansion: {other:?}"),
+        Ok(Expanded::NeedsExpanded(_)) | Err(_) => panic!("not an expansion: {result:?}"),
     }
 }
 
@@ -210,10 +213,11 @@ fn a_definition_deeper_than_the_bound_is_refused_by_name() {
     let body = format!("() => {{ {}{} }}", "(".repeat(depth), ")".repeat(depth));
     // On the test thread's own stack: nothing recurses on the definition's nesting (mbe's
     // parser did, and needed a 256 MiB stack here).
-    match expanded(&body, "", E21) {
-        Err(ExpandError::RulesBound { bound: RulesLimit::Depth, call: None, .. }) => {}
-        other => panic!("a template nested {depth} deep: {other:?}"),
-    }
+    let result = expanded(&body, "", E21);
+    assert!(
+        matches!(&result, Err(ExpandError::RulesBound { bound: RulesLimit::Depth, call: None, .. })),
+        "a template nested {depth} deep: {result:?}"
+    );
 }
 
 /// The planted control: each difference planted in a copy of the compiled engine's expansion
@@ -264,14 +268,13 @@ fn the_oracle_catches_planted_differences() {
         let Ok(Expanded::Expansion(exp)) = &mut planted else { panic!("expands") };
         plant(exp);
         let found = compare(&base, &planted);
-        let class_ok = match (what, &found) {
-            ("drop the last token", Some(Difference::Len { .. })) => true,
-            ("make a token joint", Some(Difference::Token { .. })) => true,
-            ("move an origin", Some(Difference::Origin { .. })) => true,
-            ("name another arm", Some(Difference::Arm { .. })) => true,
-            ("lose a nested call", Some(Difference::Nested)) => true,
-            _ => false,
-        };
+        let class_ok = matches!((what, &found),
+            ("drop the last token", Some(Difference::Len { .. }))
+            | ("make a token joint", Some(Difference::Token { .. }))
+            | ("move an origin", Some(Difference::Origin { .. }))
+            | ("name another arm", Some(Difference::Arm { .. }))
+            | ("lose a nested call", Some(Difference::Nested))
+        );
         assert!(class_ok, "planted `{what}`, found {found:?}");
         // And the rendering the recordings hold sees it too.
         assert_ne!(compare::render(&base), compare::render(&planted), "planted `{what}`");

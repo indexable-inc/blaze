@@ -70,6 +70,8 @@ pub const PM_WORKER_FLAG: &str = "--blaze-proc-macro-worker";
 
 /// Maximum frame body bytes (tag plus payload) in either direction (64 MiB).
 pub const MAX_FRAME_BYTES: usize = 64 << 20;
+/// Reserve one byte for the tag even on the direct ABI so both tiers admit the same payloads.
+pub(crate) const MAX_PAYLOAD_BYTES: usize = MAX_FRAME_BYTES - 1;
 
 /// Maximum idle confined worker processes kept warm per proc-macro module (Rule 18).
 pub const MAX_POOLED_WORKERS: usize = 8;
@@ -383,7 +385,7 @@ impl ConfinedWorker {
         let started_at = Instant::now();
         match worker.read_frame(started_at, WORKER_INIT_DEADLINE, &mut stderr_tail) {
             Ok((tag, payload)) => match WorkerTag::from_byte(tag) {
-                Some(WorkerTag::ReadyOk) if payload.is_empty() => Ok(worker),
+                Some(WorkerTag::ReadyOk) if payload.is_empty() && worker.incoming.0.is_empty() => Ok(worker),
                 Some(WorkerTag::ReadyErr) => {
                     let msg = core::str::from_utf8(&payload).map(str::to_owned).unwrap_or_else(|error| {
                         format!("invalid UTF-8 in worker ReadyErr: {}", error)
@@ -658,7 +660,7 @@ impl ConfinedWorkerPool {
         #[cfg(unix)]
         {
         // One tag byte and the four-byte macro index precede the bridge input.
-        if run_input.len() > MAX_FRAME_BYTES - 5 {
+        if run_input.len() > MAX_PAYLOAD_BYTES - 4 {
             call_ctx.stop = Some(Stop(format!("confined worker input of {} bytes exceeds frame limit", run_input.len())));
             return Ok(Ok(0));
         }
@@ -871,6 +873,10 @@ impl ConfinedWorkerPool {
             }
         }
 
+        if end == WorkerEnd::Completed && !worker.incoming.0.is_empty() {
+            call_ctx.stop.get_or_insert_with(|| Stop("unexpected bytes after expansion result".to_owned()));
+            end = WorkerEnd::Failed;
+        }
         if end != WorkerEnd::Completed {
             let status = worker.reap_after_failure(&mut stderr_tail, end);
             if let Some(stop) = &mut call_ctx.stop {
@@ -880,7 +886,9 @@ impl ConfinedWorkerPool {
                 worker_diagnostic(format_args!("{}", format_failure("after refusal", status.as_deref(), &stderr_tail)));
             }
         }
+        // A complete panic or nonzero status frame still leaves guest state uncertain.
         if end == WorkerEnd::Completed
+            && matches!(&call_result, Ok(0))
             && call_ctx.stop.is_none()
             && call_ctx.sandbox.env_refused.is_none()
             && call_ctx.sandbox.refused.is_none()
@@ -1541,6 +1549,9 @@ unsafe extern "C" fn worker_cb_comptime_frame(
 /// Unix stream socket on FD [`PM_WORKER_FD`] (4). Returns process exit code.
 #[cfg(unix)]
 pub fn run_worker_main() -> i32 {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return 1;
+    }
     let Ok(raw_fd) = i32::try_from(PM_WORKER_FD) else { return 1 };
     let fd = blaze_sys::Fd::new(raw_fd);
     let mut args = std::env::args_os();
@@ -1566,6 +1577,10 @@ pub fn run_worker_main() -> i32 {
         return 1;
     };
 
+    if args.next().is_some() || !Path::new(&dylib_os).is_absolute() || decls_os.is_empty() {
+        send_err("expected an absolute module path and a nonempty decls symbol");
+        return 1;
+    }
     let Ok(c_decls) = CString::new(decls_os.as_bytes()) else {
         send_err("decls symbol contains interior NUL");
         return 1;
@@ -1676,6 +1691,13 @@ pub fn run_worker_main() -> i32 {
 mod tests {
     use super::*;
 
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn unsupported_platform_refuses_both_worker_admission_and_entry() {
+        assert!(matches!(check_platform_confinement("test"), Err(SandboxError::UnsupportedPlatform { .. })));
+        assert_ne!(run_worker_main(), 0);
+    }
+
     #[test]
     fn callback_buffers_accept_empty_probes_and_reject_impossible_lengths() {
         use crate::host::{callback_bytes, write_sized_reply};
@@ -1687,6 +1709,7 @@ mod tests {
             assert_eq!(callback_bytes(core::ptr::null(), 0), Some(&value[..0]));
             assert_eq!(callback_bytes(core::ptr::null(), 1), None);
             assert_eq!(callback_bytes(value.as_ptr(), usize::MAX), None);
+            assert_eq!(callback_bytes(value.as_ptr(), MAX_PAYLOAD_BYTES + 1), None);
             assert_eq!(callback_bytes(value.as_ptr(), value.len()), Some(&value[..]));
             assert_eq!(write_sized_reply(None, core::ptr::null_mut(), 0, value), 3);
             assert_eq!(write_sized_reply(None, dst.as_mut_ptr(), 3, value), 3);
@@ -1792,6 +1815,8 @@ mod tests {
         let zero = 0u32.to_le_bytes();
         assert!(try_split_frame(&zero).is_err());
 
+        let full = u32::try_from(MAX_FRAME_BYTES).expect("frame length fits u32").to_le_bytes();
+        assert_eq!(try_split_frame(&full).expect("valid header, missing body"), None);
         // Oversized body (> MAX_FRAME_BYTES) must be rejected.
         let huge = u32::try_from(MAX_FRAME_BYTES + 1).expect("frame length fits u32").to_le_bytes();
         assert!(try_split_frame(&huge).is_err());

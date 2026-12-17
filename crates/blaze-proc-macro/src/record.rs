@@ -1012,7 +1012,8 @@ fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
 /// produced under the earlier bridge semantics.
 /// 10: NFC-normalize bridge identifiers, preserve empty span endpoints and join hygiene,
 /// refuse forced keywords, and require canonical stored token bytes.
-pub const HOST_VERSION: u32 = 11;
+/// 12: invalidate runs admitted before the group, issued-handle, frame and mount checks.
+pub const HOST_VERSION: u32 = 12;
 
 /// The base of `call`'s record: computed from text, before the run.
 pub fn base_key(module_wasm_sha256: &str, export: &Exported, edition: Edition, call: &ProcCall<'_>) -> ContentId {
@@ -1292,6 +1293,17 @@ impl<'b> Cursor<'b> {
         core::str::from_utf8(self.bytes_u32(what)?).map_err(|cause| Corrupt::Utf8 { what, cause })
     }
 
+    /// Even empty token text needs a kind, length and origin (8 + 4 + 5).
+    /// Leave both tail counts intact before allocating or interning any token.
+    fn loose_count(&mut self) -> Result<u32, Corrupt> {
+        let count = self.u32("the token count")?;
+        let room = self.bytes.len().checked_sub(8).ok_or(Corrupt::Shape("the answer tail"))?;
+        if crate::wide(count) > room / 17 {
+            return Err(Corrupt::Shape("the token count"));
+        }
+        Ok(count)
+    }
+
     fn origin(&mut self) -> Result<TokenOrigin, Corrupt> {
         let tag = self.u8("an origin")?;
         let value = self.u32("an origin")?;
@@ -1324,7 +1336,7 @@ pub(crate) fn new_produced<'a>(tokens: TokenStream<'a>, reads: Reads<'a>) -> Pro
 fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: Alloc<'a>) -> Result<Produced<'a>, Corrupt> {
     let ctx = Ctx::root(edition);
     let mut tokens = TokenStream::new_in(alloc);
-    let count = c.u32("the token count")?;
+    let count = c.loose_count()?;
     for _ in 0..count {
         let &kind = c.array::<8>("a token")?;
         let kind = token_of(kind).ok_or(Corrupt::Shape("a token's kind"))?;

@@ -9,7 +9,7 @@
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use crate::atoms::wide;
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::{
     call::Inside,
@@ -20,7 +20,6 @@ use crate::{
     expand::Out,
     expansion::{Diagnostic, Hole, HoleOf, IncludeFailure, NestedKind, Reads, TokenOrigin},
     extent::{After, ExtentError, ExtentWhy, Prefix, Tree, Words},
-    limit::check_table,
     literal::{self, Buf, LitError},
     nested,
     tokens::{Delim, Ident, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
@@ -205,23 +204,15 @@ fn eager<'a>(
         input.len()
     };
     let answers = call.eager.answers;
-    let mut calls = guard(Vec::<crate::expansion::NestedCall>::new(), alloc);
-    let mut capacity = Ok(());
+    let mut calls = GuardedVec::empty();
+    let pending = if answers.is_empty() { &mut out.exp.nested } else { &mut calls };
     nested::visit_calls(input, |nested| {
         if nested.kind == NestedKind::FnLike && wide(nested.args.end) <= end {
-            let len = if answers.is_empty() { out.exp.nested.len() } else { calls.0.len() };
-            capacity = check_table::<crate::expansion::NestedCall>(len, 1, Table::Tokens);
-            if capacity.is_err() {
-                return;
-            }
-            if answers.is_empty() {
-                out.exp.nested.push(nested);
-            } else {
-                calls.0.push(nested);
-            }
+            pending.try_reserve(1, Table::Tokens)?;
+            pending.push(nested);
         }
-    });
-    capacity?;
+        Ok(())
+    })?;
     if answers.is_empty() {
         if !out.exp.nested.is_empty() {
             return Ok(Step::Needs);
@@ -229,36 +220,38 @@ fn eager<'a>(
         run_eager(which, &Args { stream: input, from: None }, out, rec)?;
         return Ok(Step::Done);
     }
-    let calls = &calls.0;
     let given = index(answers.len());
     let wanted = index(calls.len());
     if wanted != given {
         return Err(ExpandError::EagerAnswers { wanted, given });
     }
     let mut stream = TokenStream::new_in(alloc);
-    let mut from = guard(Vec::<TokenOrigin>::new(), alloc);
+    let mut from = GuardedVec::empty();
     let mut at = 0;
     for (n, (nested, answer)) in calls.iter().zip(answers.iter()).enumerate() {
         while at < wide(nested.path.start) {
+            from.try_reserve(1, Table::Tokens)?;
             stream.push_from(input, at)?;
-            from.0.push(TokenOrigin::Input(index(at)));
+            from.push(TokenOrigin::Input(index(at)));
             at += 1;
         }
         let in_answer =
             |error| ExpandError::Stream { stream: Some(Stream::Answer(index(n))), error };
-        stream.check_growth(answer.len(), answer.text_table().len()).map_err(in_answer)?;
+        stream.try_reserve(answer.len(), answer.text_table().len()).map_err(in_answer)?;
+        from.try_reserve(answer.len(), Table::Tokens).map_err(in_answer)?;
         for token in 0..answer.len() {
             stream.push_from(*answer, token).map_err(in_answer)?;
-            from.0.push(TokenOrigin::Input(nested.path.start));
+            from.push(TokenOrigin::Input(nested.path.start));
         }
         at = wide(nested.args.end);
     }
     while at < input.len() {
+        from.try_reserve(1, Table::Tokens)?;
         stream.push_from(input, at)?;
-        from.0.push(TokenOrigin::Input(index(at)));
+        from.push(TokenOrigin::Input(index(at)));
         at += 1;
     }
-    run_eager(which, &Args { stream: &stream, from: Some(&from.0) }, out, rec)?;
+    run_eager(which, &Args { stream: &stream, from: Some(from.as_slice()) }, out, rec)?;
     Ok(Step::Done)
 }
 
@@ -501,7 +494,7 @@ fn bytes_array(
             }
             Atom::Lit { .. } | Atom::Bool(_) | Atom::Other { .. } => return Err(invalid),
         };
-        let count = usize::try_from(count).ok().ok_or(too_large)?;
+        let count = usize::try_from(count).map_err(|_| too_large)?;
         // Charge the entire escaped repeat before materializing any copies.
         let mut escaped = Buf::new_in(value.allocator());
         literal::escape_bytes(&[byte], &mut escaped).map_err(|_| too_large)?;
@@ -1110,6 +1103,7 @@ pub(crate) fn stringified(
                     (Delim::Invisible, _) => "",
                 })?;
                 with alloc = alloc {
+                    levels.0.try_reserve(1).map_err(|_| StreamError::TooLarge { table: Table::Tokens })?;
                     levels.0.push(spaced);
                 }
                 prev = None;
@@ -1124,13 +1118,13 @@ pub(crate) fn stringified(
                 if raw == Raw::Yes {
                     into.push_output("r#")?;
                 }
-                into.push_output(Ident(stream.text_of(token)).nfc(&mut scratch))?;
+                into.push_output(Ident(stream.text_of(token)).nfc(&mut scratch)?)?;
             }
             TokenKind::Literal { kind, suffix_len, .. } => {
                 let (body, suffix) = Ident::literal(stream.text_of(token), suffix_len);
                 crate::rules::write_literal(into, kind, body, 0)
                     .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
-                into.push_output(suffix.nfc(&mut scratch))?;
+                into.push_output(suffix.nfc(&mut scratch)?)?;
             }
             TokenKind::Close(_) => return Err(ExpandError::Unbalanced { stream: Stream::Input, token: index(at) }),
         }
@@ -1337,6 +1331,25 @@ fn stringify_normalizes_only_identifiers_and_retains_rawness() {
     stringified(&input, alloc, &mut text).expect("stringify");
     assert_eq!(text.as_str(), "café r#é \"e\u{301}\"é");
     assert_eq!(input.text_at(0), "cafe\u{301}");
+}
+
+#[cfg(test)]
+#[test]
+fn concat_bytes_charges_the_escaped_repeat_and_prior_arguments() {
+    use crate::{Call, CallSite, Edition, Expansion};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let edition = Edition::E2021;
+    let def = test_builtin(BuiltinFn::ConcatBytes, alloc);
+    // A zero byte spells four bytes. The repeat alone would fit exactly.
+    let mut source = Buf::new_in(alloc);
+    source.format_output(format_args!("b'A', [0; {}]", crate::limit::OUTPUT_BYTES / 4)).expect("repeat");
+    let input = crate::lex(source.as_str(), edition, alloc).expect("arguments lex");
+    let call = Call::fn_like(&input, CallSite::root(edition));
+    let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
+    concat_bytes(&Args { stream: &input, from: None }, &mut out).expect("reports the limit");
+    assert!(out.exp.tokens.is_empty());
+    assert!(matches!(out.exp.diagnostics.as_slice(), [Diagnostic::Builtin { at: Some(_), .. }]));
 }
 
 #[cfg(test)]

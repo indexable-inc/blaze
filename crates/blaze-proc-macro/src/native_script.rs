@@ -895,6 +895,15 @@ mod stored_tests {
     }
 
     #[test]
+    fn dependency_names_stay_portable_after_normalization() {
+        let name = |path: &str| super::dependency_under(std::path::Path::new(path), "/sdk");
+        assert_eq!(name("/sdk/lib/../include/a.h").as_deref(), Some("include/a.h"));
+        for path in ["/sdk/../a.h", "/sdk/c:foo", "/sdk/a\0.h", "/sdk/a\n.h", "/sdk/a\u{85}.h"] {
+            assert_eq!(name(path), None, "{path:?}");
+        }
+    }
+
+    #[test]
     fn only_injected_clang_depfiles_are_consumed() {
         let (root, out, _) = folders("clang-deps");
         let alloc = blaze_own::testing::heap().alloc();
@@ -1762,7 +1771,11 @@ fn dependency_under(path: &Path, root: &str) -> Option<std::string::String> {
                 if !name.is_empty() {
                     name.push('/');
                 }
-                name.push_str(part.to_str()?);
+                let segment = part.to_str()?;
+                if segment.contains([':', '\\']) || segment.chars().any(char::is_control) {
+                    return None;
+                }
+                name.push_str(segment);
             }
             Component::ParentDir => {
                 if name.is_empty() {

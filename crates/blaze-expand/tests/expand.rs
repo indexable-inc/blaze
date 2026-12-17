@@ -4,6 +4,11 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::{format, vec, vec::Vec};
 use blaze_expand::{
     AlsoCopy, BuiltinAttr, BuiltinDerive, BuiltinFn, Call, CallKind, CallShape, CallSite, Constness, Ctx, DefAt,
     DefSite, Delim, DeriveFacts, Diagnostic, Eager, Edition, ExpandCx, ExpandError, Expanded,
@@ -843,7 +848,7 @@ fn an_items_attributes_are_walked_in_order() {
     .derives(&mut unix)
     .expect("the attributes read")
     .expect("the item stays");
-    let paths: std::vec::Vec<&str> = derives.uses.iter().map(|u| u.path.as_str()).collect();
+    let paths: Vec<&str> = derives.uses.iter().map(|u| u.path.as_str()).collect();
     assert_eq!(paths, ["Clone", "core::marker::Copy"]);
     assert_eq!(derives.facts(&derives.uses[0]).copy, AlsoCopy::Yes);
     assert_eq!(show(&derives.input), "# [ repr ( C ) ] struct S { # [ serde ( skip ) ] b : u8 }");
@@ -898,6 +903,10 @@ fn an_attribute_macro_sees_the_attributes_a_later_cfg_attr_leaves() {
     );
 }
 
+fn attribute_words(t: &TokenStream<'_>, range: &core::ops::Range<u32>) -> String {
+    range.clone().map(|at| t.text_at(usize::try_from(at).expect("attribute token index"))).collect()
+}
+
 #[test]
 fn a_derive_attribute_names_its_paths() {
     let names = |attr: &str| {
@@ -906,10 +915,7 @@ fn a_derive_attribute_names_its_paths() {
             blaze_expand::derive_attr(&t)
         };
         derive.map(|(constness, paths)| {
-            let named: std::vec::Vec<String> = paths
-                .iter()
-                .map(|r| (r.start..r.end).map(|at| t.text_at(at as usize)).collect::<std::vec::Vec<_>>().concat())
-                .collect();
+            let named: Vec<String> = paths.iter().map(|r| attribute_words(&t, r)).collect();
             (constness, named)
         })
     };
@@ -932,12 +938,7 @@ fn a_cfg_attr_leaves_its_attributes_when_its_predicate_holds() {
                 Ok(matches!((name, value), ("unix", None) | ("feature", Some("serde"))))
             })
         };
-        got.map(|ranges| {
-            ranges
-                .iter()
-                .map(|r| (r.start..r.end).map(|at| t.text_at(at as usize)).collect::<std::vec::Vec<_>>().concat())
-                .collect::<std::vec::Vec<String>>()
-        })
+        got.map(|ranges| ranges.iter().map(|r| attribute_words(&t, r)).collect::<Vec<String>>())
     };
     // (A punctuation or delimiter token's text is empty: the meta's words.)
     assert_eq!(metas("#[cfg_attr(unix, derive(Clone, Copy), inline)]"), Ok(vec!["deriveCloneCopy".into(), "inline".into()]));
@@ -967,7 +968,8 @@ fn derive_named_by_its_prelude_path_is_a_derive() {
     let derives = |text: &str| {
         let t = tokens(text);
         with alloc = t.allocator() {
-            blaze_expand::derive_meta(&t, 2..(t.tokens().len() - 1) as u32).map(|(c, paths)| (c, paths.len()))
+            let end = u32::try_from(t.tokens().len() - 1).expect("short attribute");
+            blaze_expand::derive_meta(&t, 2..end).map(|(c, paths)| (c, paths.len()))
         }
     };
     assert_eq!(derives("#[::core::prelude::v1::derive(Clone)]"), Some((Constness::NotConst, 1)));
@@ -1511,7 +1513,7 @@ fn the_closest_rule_is_named() {
     let inline = blaze_own::Inline::<4096>::new();
     let erased = blaze_own::Erased::new(&inline);
     let failed = blaze_expand::Failed::of(&exp, erased.bump()).expect("no rule matched is a failure");
-    let shown = std::format!("{failed}");
+    let shown = format!("{failed}");
     assert!(shown.contains("rule 2 of 2"), "{shown}");
 }
 
@@ -1555,9 +1557,11 @@ fn varied_expansions() -> Vec<Expansion<'static>> {
 static SAME: [u32; 512] = {
     let mut map = [0; 512];
     let mut n = 0;
+    let mut token = 0u32;
     while n < map.len() {
-        map[n] = n as u32;
+        map[n] = token;
         n += 1;
+        token += 1;
     }
     map
 };
@@ -2661,7 +2665,11 @@ fn local_inner_mark_stamps_def_tokens_and_survives_metavar_forwarding_and_record
 
     // `body_words` carries `local_inner: true` onto `BodyWord::mark` for `inner_code`.
     let bw = body_words(&wrapper_exp.tokens, ContentId([0x77; 32]), alloc);
-    let ic_word = bw.words.iter().find(|w| &bw.text[w.text.0 as usize..w.text.1 as usize] == "inner_code").expect("inner_code word");
+    let ic_word = bw.words.iter().find(|w| {
+        let start = usize::try_from(w.text.0).expect("word start");
+        let end = usize::try_from(w.text.1).expect("word end");
+        bw.text.get(start..end) == Some("inner_code")
+    }).expect("inner_code word");
     assert_eq!(ic_word.mark.map(|m| (m.site.krate, m.local_inner)), Some((dep_krate, true)));
 }
 

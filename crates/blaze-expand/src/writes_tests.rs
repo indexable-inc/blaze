@@ -8,10 +8,6 @@
 //! The soundness property (every name a real expansion writes is allowed by its call's summary) is
 //! in blaze-scope's tests: it needs ZIR's outline of the expansion, which
 //! depends on this crate.
-//!
-//! Expected line: `macro writes: 24 definitions, 4 calls, every summary as derived by hand`.
-
-extern crate std;
 
 use crate::frame::{Tag, task};
 use blaze_own::Alloc;
@@ -181,7 +177,9 @@ fn check(what: &str, got: CallWrites, names: &[&str], want: Want) {
             assert_eq!(names, wanted, "{what}: the names");
             assert_eq!(exports, wanted_exports, "{what}: whether it exports");
         }
-        _ => panic!("{what}: {got:?} with names {names:?}, derived by hand {want:?}"),
+        (CallWrites::Any(_), Want::Only(..)) | (CallWrites::Only { .. }, Want::Any(_)) => {
+            panic!("{what}: {got:?} with names {names:?}, derived by hand {want:?}")
+        }
     }
 }
 
@@ -209,7 +207,6 @@ fn check_summaries() using alloc: Alloc<'_> {
     let debug = MacroDefinition::builtin_derive(BuiltinDerive::Debug, at(), alloc);
     let set = Set { names: &names.0, defs: &defs.0 };
     let mut out = guard(CapVec::<&str>::new(), alloc);
-    let mut calls = 0usize;
     for (row, def) in ROWS.iter().zip(defs.0.iter()) {
         let writes = macro_writes(def, &set).expect("the definition compiles");
         let got = writes.for_call(None, &mut out.0);
@@ -219,7 +216,6 @@ fn check_summaries() using alloc: Alloc<'_> {
             let mut call_out = guard(CapVec::<&str>::new(), alloc);
             let got = writes.for_call(Some(&input), &mut call_out.0);
             check(row.name, got, &call_out.0, want);
-            calls += 1;
         }
     }
     let got = MacroWrites::of(&stringify).expect("a builtin").for_call(None, &mut out.0);
@@ -235,5 +231,4 @@ fn check_summaries() using alloc: Alloc<'_> {
     };
     assert_eq!(open.open_calls().len(), 1, "outer's one nested call, unfolded");
     assert_eq!(open.for_call(None, &mut out.0), CallWrites::Any(AnyWhy::NestedCall));
-    std::println!("macro writes: {} definitions, {calls} calls, every summary as derived by hand", ROWS.len() + 3);
 }

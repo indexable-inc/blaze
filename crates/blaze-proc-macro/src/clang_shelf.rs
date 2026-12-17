@@ -236,7 +236,7 @@ pub fn resolve_shelf_paths_at_root<'t>(
         .name
         .strip_suffix(".tar.xz")
         .filter(|top| !top.is_empty() && !matches!(*top, "." | "..")
-            && !top.contains(['/', '\\', '*', '?', '[', '\0']))
+            && !top.contains(['/', '\\', ':', '*', '?', '[']) && !top.chars().any(char::is_control))
         .ok_or_else(|| ClangShelfError::Pin {
             host: host.to_owned(),
             detail: std::format!("expected one literal .tar.xz archive name, got `{}`", pin.name),
@@ -516,6 +516,14 @@ fn detect_tar_flavor(tar_bin: &str) -> Result<TarFlavor, OwnedStr> {
 /// against `shelf_programs` SHA-256 rows before atomic publish.
 pub struct TarXzUnpacker;
 
+fn literal_member(member: &str) -> Result<(), OwnedStr> {
+    crate::include_reads::validate(member).map_err(|error| std::format!("tar member: {error}"))?;
+    if member.contains(['*', '?', '[']) {
+        return Err(std::format!("expected a literal tar member, got {member:?}"));
+    }
+    Ok(())
+}
+
 impl ArchiveUnpacker for TarXzUnpacker {
     fn unpack(
         &mut self,
@@ -531,10 +539,13 @@ impl ArchiveUnpacker for TarXzUnpacker {
         if members.len() > MAX_SHELF_ENTRIES {
             return Err(std::format!("tar member count exceeds {MAX_SHELF_ENTRIES}"));
         }
+        // Only the explicit .so expansion below may introduce a tar pattern.
+        for member in members {
+            literal_member(member)?;
+        }
         let flavor = detect_tar_flavor(tar_bin)?;
         // Extract versioned Linux .so symlink chains in a single pass when supported.
-        let expand = |member: &OwnedStr| matches!(flavor, TarFlavor::Gnu | TarFlavor::Bsd)
-            && member.ends_with(".so") && !member.contains(['*', '?', '[']);
+        let expand = |member: &OwnedStr| matches!(flavor, TarFlavor::Gnu | TarFlavor::Bsd) && member.ends_with(".so");
 
         #[expect(
             clippy::disallowed_methods,
@@ -1210,7 +1221,22 @@ fn resolve_stage_symlink_target(
             target.display()
         ));
     }
-    Ok(parts.as_slice().join("/"))
+    let member = parts.as_slice().join("/");
+    literal_member(&member)?;
+    Ok(member)
+}
+
+#[cfg(test)]
+#[test]
+fn staged_library_links_resolve_to_literal_members_only() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let resolve = |target: &str| with alloc = alloc {
+        resolve_stage_symlink_target(Path::new("lib/alias"), Path::new(target))
+    };
+    assert_eq!(resolve("../bin/clang").as_deref(), Ok("bin/clang"));
+    for target in ["../../outside", "/outside", "C:other", "lib*.so", "name\n", "a\0b"] {
+        assert!(resolve(target).is_err(), "{target:?}");
+    }
 }
 
 /// Walks `stage_dir` deterministically (without following symlinked directories) and returns
@@ -1556,14 +1582,16 @@ pub fn ensure_cross_sysroot_with(
         || matches!(paths.target, "." | "..")
         || sysroot_dir != sysroot_root.join(paths.target)
         || paths.digest != hex_sha256(&paths.sha256)
-        || paths.marker.is_empty()
-        || !Path::new(paths.marker).components().all(|c| matches!(c, Component::Normal(_)))
     {
         return Err(ClangShelfError::Pin {
             host: paths.target.to_owned(),
             detail: "invalid cross-sysroot directory, marker or archive digest".to_owned(),
         });
     }
+    crate::include_reads::validate(paths.marker).map_err(|error| ClangShelfError::Pin {
+        host: paths.target.to_owned(),
+        detail: std::format!("invalid cross-sysroot marker: {error}"),
+    })?;
 
     // 1. Fast-path check: already unpacked and up to date?
     if path_exists_no_follow(sysroot_dir) {

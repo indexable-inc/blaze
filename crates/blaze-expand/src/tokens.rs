@@ -388,22 +388,28 @@ impl PartialEq for Ident<'_> {
 
 impl<'a> Ident<'a> {
     /// Materialize the symbol seen by a macro, without rewriting its source token.
-    pub(crate) fn nfc<'s>(self, scratch: &'s mut Buf<'_>) -> &'s str where 'a: 's {
+    pub(crate) fn nfc<'s>(self, scratch: &'s mut Buf<'_>) -> Result<&'s str, StreamError> where 'a: 's {
         if self.0.is_ascii() {
-            return self.0;
+            return Ok(self.0);
         }
         let arena = scratch.allocator();
         let mut parts = guard(CapVec::<char>::new(), arena);
         with alloc = arena {
             for c in blaze_unicode::nfd_chars(self.0) {
+                check_table::<char>(parts.0.len(), 1, Table::Text)?;
+                parts.0.try_reserve(1).map_err(|_| StreamError::TooLarge { table: Table::Text })?;
                 parts.0.push(c);
             }
         }
         scratch.clear();
-        for &c in blaze_unicode::compose_nfd(parts.0.as_mut_slice()) {
+        let composed = blaze_unicode::compose_nfd(parts.0.as_mut_slice());
+        // Composition only contracts the char table. Its byte budget also
+        // bounds the UTF-8 encoding, even for four-byte scalars.
+        scratch.check_output(composed.iter().map(|c| c.len_utf8()).sum())?;
+        for &c in composed.iter() {
             scratch.push_char(c);
         }
-        scratch.as_str()
+        Ok(scratch.as_str())
     }
 
     pub(crate) fn check(text: &str) -> Result<(), StreamError> {
@@ -620,6 +626,8 @@ pub struct TokenStream<'a> {
 struct TokenTables {
     tokens: CapVec<Token>,
     text: CapString,
+    // Upper bound including prefixes, quotes, raw hashes and inter-token spaces.
+    spelled: usize,
     contexts: CapVec<CtxNode>,
     context_slots: CapVec<u32>,
 }
@@ -627,7 +635,7 @@ struct TokenTables {
 impl<'a> DropWith<Alloc<'a>> for TokenTables {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { tokens, text, contexts, context_slots } = self;
+        let Self { tokens, text, spelled: _, contexts, context_slots } = self;
         tokens.drop_with(alloc);
         text.drop_with(alloc);
         contexts.drop_with(alloc);
@@ -904,6 +912,7 @@ impl<'a> TokenStream<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> TokenStream<'a> {
         TokenStream {
             tables: guard(TokenTables {
+                spelled: 0,
                 tokens: CapVec::new(),
                 text: CapString::new(),
                 contexts: CapVec::new(),
@@ -936,6 +945,7 @@ impl<'a> TokenStream<'a> {
             let mut out = self.prepared();
             out.tables.0.tokens.extend_from_slice(self.tokens());
             out.tables.0.text.push_str(self.tables.0.text.as_str());
+            out.tables.0.spelled = self.tables.0.spelled;
             out
         }
     }
@@ -1014,7 +1024,20 @@ impl<'a> TokenStream<'a> {
             if !tail.is_empty() {
                 tables.text.push_str(tail);
             }
-            tables.tokens.push(Token { kind, text, ctx });
+        }
+        // A raw literal with an empty payload can still print hundreds of
+        // bytes. Charge its actual spelling before publishing this row. A
+        // later spacing edit may unglue any pair, so reserve every separator.
+        let token = Token { kind, text, ctx };
+        let mut charge = usize::from(!self.is_empty());
+        crate::body::spell_token(self, &token, &mut |piece| charge = charge.saturating_add(piece.len()));
+        if let Err(error) = check_table::<u8>(self.tables.0.spelled, charge, Table::Text) {
+            self.tables.0.text.truncate(wide(text.at));
+            return Err(error);
+        }
+        self.tables.0.spelled += charge;
+        with alloc = self.allocator() {
+            self.tables.0.tokens.push(token);
         }
         Ok(())
     }
@@ -1230,6 +1253,7 @@ impl<'a> TokenStream<'a> {
         let tables = &mut self.tables.0;
         tables.tokens.clear();
         tables.text.clear();
+        tables.spelled = 0;
         tables.contexts.clear();
         tables.context_slots.clear();
     }
@@ -1238,6 +1262,7 @@ impl<'a> TokenStream<'a> {
     pub(crate) fn mark(&self) -> StreamMark {
         StreamMark {
             tokens: self.len(),
+            spelled: self.tables.0.spelled,
             text: self.text_table().len(),
             contexts: self.contexts().len(),
         }
@@ -1260,6 +1285,7 @@ impl<'a> TokenStream<'a> {
         let tables = &mut self.tables.0;
         tables.tokens.truncate(mark.tokens);
         tables.text.truncate(mark.text);
+        tables.spelled = mark.spelled;
         // Removing in reverse insertion order cannot break a retained probe chain.
         if !tables.context_slots.is_empty() {
             for (at, &node) in tables.contexts.iter().enumerate().skip(mark.contexts).rev() {
@@ -1280,6 +1306,7 @@ impl<'a> TokenStream<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct StreamMark {
     pub(crate) tokens: usize,
+    spelled: usize,
     text: usize,
     contexts: usize,
 }
@@ -1764,6 +1791,46 @@ mod text_tests {
     use crate::atoms::{Atoms, AtomsBuilder};
 
     #[test]
+    fn rendered_raw_hashes_count_even_when_the_payload_is_empty() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ctx = Ctx::root(Edition::E2024);
+        let mut stream = TokenStream::new_in(alloc);
+        stream.ident("x", ctx).expect("one identifier");
+        // Place the counter one separator and one raw literal from the cap.
+        let raw = LitKind::StrRaw(u8::MAX);
+        stream.tables.0.spelled = crate::limit::OUTPUT_BYTES - (1 + 3 + 2 * usize::from(u8::MAX));
+        let before = stream.mark();
+        stream.literal(raw, "", 0, ctx).expect("exact fit");
+        let full = stream.clone_in(alloc);
+        assert_eq!(stream.ident("y", ctx), Err(StreamError::TooLarge { table: Table::Text }));
+        assert_eq!(stream, full);
+        stream.truncate(before);
+        assert_eq!(stream.literal(raw, "x", 0, ctx), Err(StreamError::TooLarge { table: Table::Text }));
+        stream.literal(raw, "", 0, ctx).expect("rollback restores the budget");
+        assert_eq!(stream.mark(), full.mark());
+    }
+
+    #[test]
+    fn doubling_is_checked_against_both_remaining_tables_before_reserve() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut stream = TokenStream::new_in(alloc);
+        stream.ident("x", Ctx::root(Edition::E2015)).expect("one identifier");
+        let rows = crate::limit::OUTPUT_BYTES / core::mem::size_of::<Token>();
+        let bytes = crate::limit::OUTPUT_BYTES;
+        assert_eq!(stream.check_growth(rows - 1, bytes - 1), Ok(()));
+        let mut copies = 1usize;
+        while stream.check_growth(copies, copies).is_ok() {
+            copies *= 2;
+        }
+        assert_eq!(stream.try_reserve(copies, copies), Err(StreamError::TooLarge { table: Table::Tokens }));
+        while stream.check_growth(0, copies).is_ok() {
+            copies *= 2;
+        }
+        assert_eq!(stream.try_reserve(0, copies), Err(StreamError::TooLarge { table: Table::Text }));
+        assert_eq!(stream.len(), 1);
+    }
+
+    #[test]
     fn forced_keywords_follow_the_lexer_but_never_become_one_name() {
         let alloc = blaze_own::testing::heap().alloc();
         for edition in [Edition::E2015, Edition::E2018] {
@@ -1789,7 +1856,7 @@ mod text_tests {
         let mut scratch = Buf::new_in(alloc);
         for (source, symbol) in [("cafe\u{301}", "café"), ("각", "각"), ("K", "K")] {
             let stream = lex_inside(source, Edition::E2021, alloc).unwrap();
-            assert_eq!(Ident(stream.text_at(0)).nfc(&mut scratch), symbol);
+            assert_eq!(Ident(stream.text_at(0)).nfc(&mut scratch), Ok(symbol));
             assert_eq!(Ident(source).hash(7), Ident(symbol).hash(7));
             assert_eq!(stream.text_at(0), source);
         }
@@ -2234,10 +2301,10 @@ mod text_tests {
         let mut stream = TokenStream::new_in(alloc);
         stream.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "é", ctx).expect("one token");
         let before = stream.clone_in(alloc);
-        stream.truncate(StreamMark { tokens: 0, text: 1, contexts: 0 });
+        stream.truncate(StreamMark { tokens: 0, text: 1, contexts: 0, spelled: 0 });
         assert_eq!(stream, before);
         assert_eq!(stream.text_at(0), "é");
-        stream.truncate(StreamMark { tokens: 0, text: 0, contexts: 1 });
+        stream.truncate(StreamMark { tokens: 0, text: 0, contexts: 1, spelled: 0 });
         assert_eq!(stream, before);
     }
 

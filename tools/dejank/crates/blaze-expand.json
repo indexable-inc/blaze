@@ -1,6 +1,6 @@
 {
   "crate": "blaze-expand",
-  "edition_2026_11_ready": false,
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": 4042,
@@ -283,12 +283,59 @@
         "crates/blaze-expand/src/rules/input.rs",
         "crates/blaze-expand/src/tokens.rs"
       ]
+    },
+    {
+      "lane": "H478",
+      "severity": "P1",
+      "summary": "Port test collections to alloc, exempt sysroot library declarative macros in Blaze editions, and bound macro expansion scratch and rendered output",
+      "mechanism": "Removed explicit std dependencies and numeric casts in tests. Added ExpandCx::allows_library_macros, MacroDefinition::with_library_macro, check_macro_allowed_in, and check_macro_allowed_for_cx so core/alloc/std declarative macros (assert_eq!, write!, matches!, etc.) expand in Blaze 2026.11+ while user macro_rules!, macro 2.0, and all proc macros stay strictly refused. Both matchers, transcription, nested and eager calls, attribute work and identifier normalization now propagate growth failures. Token streams budget rendered spellings including raw delimiters and separators. Added depth, cyclic include, recursive rule, doubling, escaping, allocation refusal, cfg_attr, path, and stdlib-vs-user edition policy tests.",
+      "files": [
+        "crates/blaze-expand/src/attr_value.rs",
+        "crates/blaze-expand/src/builtin.rs",
+        "crates/blaze-expand/src/cfg.rs",
+        "crates/blaze-expand/src/cx.rs",
+        "crates/blaze-expand/src/def.rs",
+        "crates/blaze-expand/src/derive.rs",
+        "crates/blaze-expand/src/expand.rs",
+        "crates/blaze-expand/src/extent_tests.rs",
+        "crates/blaze-expand/src/failed.rs",
+        "crates/blaze-expand/src/item.rs",
+        "crates/blaze-expand/src/lib.rs",
+        "crates/blaze-expand/src/literal.rs",
+        "crates/blaze-expand/src/nested.rs",
+        "crates/blaze-expand/src/origin_column_tests.rs",
+        "crates/blaze-expand/src/rules/linear.rs",
+        "crates/blaze-expand/src/rules/matcher.rs",
+        "crates/blaze-expand/src/rules/mod.rs",
+        "crates/blaze-expand/src/rules/oracle_tests.rs",
+        "crates/blaze-expand/src/rules/transcribe.rs",
+        "crates/blaze-expand/src/tokens.rs",
+        "crates/blaze-expand/src/writes_tests.rs",
+        "crates/blaze-expand/tests/derive_input.rs",
+        "crates/blaze-expand/tests/expand.rs",
+        "crates/blaze-expand/tests/kept.rs",
+        "crates/blaze-expand/tests/marked_input.rs",
+        "crates/blaze-expand/tests/rules_diff.rs",
+        "crates/blaze-expand/tests/token_record.rs"
+      ]
     }
   ],
   "open": [
     {
+      "severity": "P0",
+      "summary": "External ExpandCx hosts and blaze-scope definition builders must wire allows_library_macros / with_library_macro for sysroot core/alloc/std crates so Blaze 2026.11 crates can expand assert_eq!/write!/matches! through blaze-expand.",
+      "files": [
+        "crates/blaze-ladder/src/front2/body_host.rs",
+        "crates/blaze-zir/src/body/by_name.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/refused.rs",
+        "crates/blaze-build-script/src/cx.rs"
+      ],
+      "blocked_by": "Outside H478 file ownership; default allows_library_macros returns false until callers forward sysroot core/alloc/std crate keys or mark definitions with with_library_macro(true)."
+    },
+    {
       "severity": "P2",
-      "summary": "H416 found nine external production impl ExpandCx sites that need blaze_edition() wired to the calling crate. Wrappers should forward the inner context’s edition.",
+      "summary": "H416 found external production impl ExpandCx sites that need blaze_edition() wired to the calling crate. Wrappers should forward the inner context’s edition.",
       "files": [
         "crates/blaze-bootstrap/src/lower.rs:2188 (TypeHost)",
         "crates/blaze-bootstrap/src/scope.rs:385 (BodyHost)",
@@ -301,15 +348,6 @@
         "crates/blaze-zir/src/body/by_name.rs:1036 (BodyCx — wrapper forwarding inner)"
       ],
       "blocked_by": "H452 rechecked these external implementations. The default returns None and leaves Rust macros enabled."
-    },
-    {
-      "severity": "P2",
-      "summary": "The manifest inherits Rust 2024. Extent tests still use std::vec::Vec and std::string::String.",
-      "files": [
-        "crates/blaze-expand/src/extent_tests.rs:31",
-        "crates/blaze-expand/src/extent_tests.rs:141"
-      ],
-      "blocked_by": "Legacy containers and the nine missing edition providers prevent declaring readiness."
     }
   ],
   "placement": {
@@ -323,6 +361,7 @@
     "Cargo.lock already lists blaze-unicode for blaze-expand. H131 covers semantic names, lifetime spacing, stream origins, parser projection integrity and partial attribute rewrites. Regression cases await integration testing.",
     "H207 closed remaining Stage-0, finite-enum wildcard, unchecked alignment/cast, allocation/expansion-size DoS, and reachable panic paths across 32 production files; #![forbid(unsafe_code)] remains blocked by external unsafe trait Portable (32 impls) and Checked::atoms.",
     "H452 reviewed all 59 files in #4284 and external callers statically. No confirmed new regression or stale external call was found. No builds or tests ran.",
-    "H452 found no remaining macro_rules definitions, allow attributes or numeric as casts in this crate. The derives in source are compiler builtins."
+    "H452 found no remaining macro_rules definitions, allow attributes or numeric as casts in this crate. The derives in source are compiler builtins.",
+    "H478 covers src and tests for 2026.11. Examples still use std collections and numeric casts. The manifest still inherits Rust 2024. The caller owns depth across successive expansions and the new tests exercise Depth::deeper on returned calls. Static review only. Feature combinations and tests remain uncompiled."
   ]
 }

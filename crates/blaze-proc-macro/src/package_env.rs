@@ -60,6 +60,10 @@ pub struct PackageEnv {
 /// Why a [`PackageEnv`] could not be made: a bug of its maker, named.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PackageEnvError {
+    /// A name cannot be represented in the guest's NAME=value environment.
+    InvalidName { name: String },
+    /// A NUL would terminate the guest's value before its recorded end.
+    InvalidValue { name: String },
     /// One name given two values.
     SetTwice { name: String },
     /// One name given a value and called unknown.
@@ -69,6 +73,8 @@ pub enum PackageEnvError {
 impl fmt::Display for PackageEnvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PackageEnvError::InvalidName { name } => write!(f, "invalid guest environment variable name {name:?}"),
+            PackageEnvError::InvalidValue { name } => write!(f, "guest environment variable {name:?} contains NUL"),
             PackageEnvError::SetTwice { name } => write!(f, "the variable `{name}` was given two values for one crate"),
             PackageEnvError::SetAndUnknown { name } => write!(f, "the variable `{name}` was given a value and called unknown for one crate"),
         }
@@ -81,6 +87,16 @@ impl PackageEnv {
     /// The variables `set`, the names `unknown` and the prefixes `unknown_prefixes`; every other
     /// name is unset. Sorted here; a name set twice, or set and unknown, is refused.
     pub fn new(mut set: Vec<(String, String)>, mut unknown: Vec<String>, mut unknown_prefixes: Vec<String>) -> Result<PackageEnv, PackageEnvError> {
+        for name in set.iter().map(|(name, _)| name).chain(&unknown).chain(&unknown_prefixes) {
+            if name.is_empty() || name.contains('=') || name.chars().any(char::is_control) {
+                return Err(PackageEnvError::InvalidName { name: name.clone() });
+            }
+        }
+        for (name, value) in &set {
+            if value.contains('\0') {
+                return Err(PackageEnvError::InvalidValue { name: name.clone() });
+            }
+        }
         set.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (left, right) in set.iter().zip(set.iter().skip(1)) {
             if left.0 == right.0 {
@@ -181,6 +197,23 @@ mod tests {
 
     fn package(env: PackageEnv) -> Package {
         Package { files: Files::Listed(Arc::from(Vec::new())), env }
+    }
+
+    #[test]
+    fn guest_environment_has_only_declared_names_and_unambiguous_values() {
+        let pkg = package(env());
+        let mut sandbox = Sandbox::new(Arc::new(pkg.clone()));
+        for name in ["PATH", "HOME", "PWD", "TMPDIR", "USER"] {
+            assert_eq!(sandbox.var(name), Ok(None));
+            assert_eq!(answer_now(&pkg, &format!("env:{name}")), Ok(None));
+            assert!(!pkg.env_names().any(|given| given == name));
+        }
+        for name in ["", "A=B", "A\0B", "A\nB"] {
+            let bad = PackageEnv::set_only(vec![(name.to_owned(), String::new())]);
+            assert_eq!(bad.err(), Some(PackageEnvError::InvalidName { name: name.to_owned() }));
+        }
+        let bad = PackageEnv::set_only(vec![("KEY".to_owned(), "a\0b".to_owned())]);
+        assert_eq!(bad.err(), Some(PackageEnvError::InvalidValue { name: "KEY".to_owned() }));
     }
 
     #[test]

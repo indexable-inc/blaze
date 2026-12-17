@@ -789,9 +789,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                             // the request. Its inherited stdin also reads as EOF.
                             Snippet::Stdin => Cow::Borrowed(&[]),
                             Snippet::File(path) => {
-                                let rel = self.resolve_tree_path(cwd, path).ok_or_else(|| {
-                                    refused(format!("rustc probe file `{path}` is outside the served tree"))
-                                })?;
+                                let rel = self.resolve_tree_path(cwd, path).map_err(refused)?;
                                 let tree: &'s Tree = self.tree;
                                 let bytes = match tree.node(&rel) {
                                     Ok(Some(Node::File(bytes))) => bytes,
@@ -897,14 +895,21 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         }
     }
 
-    fn resolve_tree_path(&self, cwd: &str, raw: &str) -> Option<String> {
+    fn resolve_tree_path(&self, cwd: &str, raw: &str) -> Result<String, String> {
+        if raw.is_empty() || raw == "." || raw.ends_with('/') || raw.ends_with("/.") {
+            return Err(format!("expected a rustc probe file, got {raw:?}"));
+        }
         let joined = if raw.starts_with('/') {
             raw.to_owned()
         } else {
             let base = if cwd.is_empty() { self.root.seen().to_string() } else { cwd.to_owned() };
             format!("{base}/{raw}")
         };
-        self.root.seen().in_tree(&joined).map(str::to_owned)
+        let rel = self.root.seen().in_tree(&joined)
+            .and_then(crate::script_sandbox::normalized_path)
+            .ok_or_else(|| format!("rustc probe file `{raw}` is outside the served tree"))?;
+        crate::include_reads::validate(&rel).map_err(|error| format!("rustc probe file {raw:?}: {error}"))?;
+        Ok(rel)
     }
 
     /// Processes every pending effect on `host`, delivering any outgoing [`Effect::Send`] frame to
@@ -2011,8 +2016,10 @@ pub fn run_traced_inproc<'a>(
     static INVOCATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _invocation = INVOCATION.lock().map_err(|error| fail(format!("in-process script lock: {error}")))?;
     let path = Path::new(dylib_path);
-    if !path.is_absolute() {
-        return Err(fail(format!("{dylib_path}: expected an absolute library path")));
+    if !path.is_absolute() || dylib_path.chars().any(char::is_control)
+        || path.components().any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(fail(format!("{dylib_path:?}: expected an absolute library path without parent components or controls")));
     }
     let parent = path.parent().ok_or_else(|| fail(format!("{dylib_path}: has no parent directory")))?;
     if path != parent.join(INPROC_SCRIPT_LIB_FILE) || Path::new(script.program) != parent.join("script.bin") {
@@ -2209,6 +2216,11 @@ fn spawn_confined_child(
 ) -> Result<blaze_core::linked::Started, ComptimeScriptError> {
     use blaze_roots::seatbelt::{MACOS_SYSTEM, SbplAccess, SbplRule, render_sbpl};
 
+    let invalid = |why: String| ComptimeScriptError::Confinement { package: package.to_owned(), why };
+    let relative = program.strip_prefix('/').ok_or_else(|| invalid("expected an absolute script path".to_owned()))?;
+    crate::include_reads::validate(relative).map_err(|error| invalid(format!("script path {program:?}: {error}")))?;
+    let _image = crate::include_reads::open_artifact(Path::new(program))
+        .map_err(|error| invalid(format!("opening {program:?}: {error}")))?;
     let [usr_lib, system, cryptex] = MACOS_SYSTEM;
     let rules = [
         SbplRule { path: program, subtree: false, access: SbplAccess::Exec },
@@ -2319,8 +2331,22 @@ fn spawn_confined_child(
             .map_err(|e| confine_err(format!("landlock_add_rule({path_str}) failed (errno {})", e.raw())))
     };
 
-    let file_exec = AccessFs::EXECUTE.with(AccessFs::READ_FILE).bits();
-    add_path(program, file_exec, false)?;
+    // Grant and execute the same regular file. Keep the descriptor above the
+    // inherited IPC slot so the child's dup2 cannot replace it before execveat.
+    let relative = program.strip_prefix('/').ok_or_else(|| confine_err("expected an absolute script path".to_owned()))?;
+    let root = fs::File::open("/").map_err(|error| confine_err(format!("opening /: {error}")))?;
+    let image = crate::include_reads::open_relative(&root, relative)
+        .map_err(|error| confine_err(format!("opening {program:?}: {error}")))?
+        .ok_or_else(|| confine_err(format!("missing script {program:?}")))?;
+    let lowest = i32::try_from(COMPTIME_FD + 1).map_err(|error| confine_err(format!("IPC descriptor: {error}")))?;
+    let executable = blaze_sys::linux::fdctl::dup_at_least(blaze_sys::Fd::new(image.as_raw_fd()), lowest, true)
+        .map_err(|error| confine_err(format!("pinning {program:?} (errno {})", error.raw())))?;
+    let rule = PathBeneath {
+        allowed_access: AccessFs::EXECUTE.with(AccessFs::READ_FILE).bits(),
+        parent_fd: executable.fd().raw(),
+    };
+    landlock_add_rule_path(ruleset.fd(), &rule)
+        .map_err(|error| confine_err(format!("granting {program:?} (errno {})", error.raw())))?;
     let sys_access = AccessFs::EXECUTE.with(AccessFs::READ_FILE).with(AccessFs::READ_DIR).bits();
     for &sys in LINUX_SYSTEM {
         add_path(sys, sys_access, true)?;
@@ -2343,7 +2369,7 @@ fn spawn_confined_child(
         ruleset: ruleset.fd(),
         filter,
         limits: &limits,
-        exec_fd: None,
+        exec_fd: Some(executable.fd()),
     };
 
     let command = blaze_core::Command {

@@ -3,14 +3,6 @@
 //! mapped through the column read back from its bytes, lands on the user's text as written.
 //! The calling texts are real Rust and are lexed by the expander's own lexer (`lex_placed`);
 //! only the expansions' texts are written by hand, token by token, as a renderer writes them.
-//!
-//! Expected lines (each test prints one):
-//! - `origin io: "io: Io"`
-//! - `origin sol: "uint256" inside the braces`
-//! - `origin def: at the call (Def)`
-//! - `origin control: three at the call`
-
-extern crate std;
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
@@ -106,7 +98,6 @@ fn io_parameter_is_reported_at_io_io() {
     let (start, end) = range_of(text.as_str(), "io : Io");
     let mapped = map_range(column, start, end);
     let (s, e) = input_bytes(MAIN, InputShape::Whole, mapped, alloc);
-    std::println!("origin io: {:?}", &MAIN[s..e]);
     assert_eq!(&MAIN[s..e], "io: Io");
 }
 
@@ -157,7 +148,6 @@ fn sol_input_error_is_reported_inside_the_braces() {
     let (s, e) = input_bytes(input, InputShape::Inside, mapped, alloc);
     let (s, e) = (input_at + s, input_at + e);
     let inside = SOL.find('{').expect("a brace") < s && e < SOL.rfind('}').expect("a brace");
-    std::println!("origin sol: {:?}{}", &SOL[s..e], if inside { " inside the braces" } else { " OUTSIDE the braces" });
     assert_eq!(&SOL[s..e], "uint256");
     assert!(inside);
 }
@@ -175,10 +165,6 @@ fn own_tokens_are_reported_at_the_call() {
     let (column, _) = OriginsRef::open(&bytes.0).expect("the column reads back");
     let (start, end) = range_of(text.as_str(), "u8");
     let mapped = map_range(column, start, end);
-    std::println!("origin def: at the call ({:?})", match mapped {
-        Mapped::Call(NotInput::Def) => "Def",
-        _ => "NOT Def",
-    });
     assert_eq!(mapped, Mapped::Call(NotInput::Def));
     // A range of input and made tokens together is not wholly the user's: the call.
     let (text, bytes) = launcher(alloc);
@@ -198,7 +184,6 @@ fn control_without_the_column_all_three_are_at_the_call() {
             at_call += 1;
         }
     }
-    std::println!("origin control: {} at the call", if at_call == 3 { "three" } else { "NOT three" });
     assert_eq!(at_call, 3);
 }
 
@@ -230,13 +215,11 @@ fn shared_places_are_one_row_each() {
         per_token.push(wide(s), wide(e), TextOrigin::Input(u32::try_from(i).expect("token index")), None)
     });
     assert_eq!(refused, Err(ColumnError::Unsorted { row: 1, start: 0, end: 8, previous_start: 0, previous_end: 8 }));
-    std::println!("origin shared: {} rows for {} tokens; a row a token refused", read.len(), places.len());
 }
 
 /// The same column keeps each token's mark (drive.md, "A token keeps its mark", ruled 21:27): two
 /// definition tokens of one `macro` share one table entry, a written token has none, and the
-/// table's bytes do not depend on the order the marks were met in. Prints
-/// `origin marks: 1 kept, read back equal`.
+/// table's bytes do not depend on the order the marks were met in.
 #[test]
 fn marks_ride_in_the_same_column() {
     use crate::origin_column::TextMark;
@@ -290,5 +273,4 @@ fn marks_ride_in_the_same_column() {
     // Synthetic non-transparent marks with `hygiene == 0` (e.g. `root_mark`) round-trip cleanly.
     let zero_opaque = TextMark { hygiene: 0, ..opaque };
     assert_eq!(TextMark::from_bytes(&zero_opaque.to_bytes()), Some(zero_opaque));
-    std::println!("origin marks: 1 kept, read back equal");
 }

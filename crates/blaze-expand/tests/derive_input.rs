@@ -16,6 +16,9 @@
 
 #![feature(allocator_api)]
 
+extern crate alloc;
+
+use alloc::{borrow::ToOwned, string::{String, ToString}, vec::Vec};
 use blaze_expand::{Delim, Edition, ItemAttrs, TokenKind, TokenStream, lex};
 
 fn tokens(text: &str) -> TokenStream<'static> {
@@ -113,7 +116,6 @@ fn a_cfg_false_field_whose_type_holds_a_comma_inside_angles_goes_whole() {
     assert_eq!(twin, "struct S { map : FxHashMap < & ' static str , ForkCondition > , }");
     let control = input("#[derive(Default)] struct S { #[cfg(not(unix))] map: Single<u8>, g: u8 }");
     assert_eq!(control, "struct S { g : u8 }");
-    std::println!("derive input: a removed `map: BTreeMap<&'static str, ForkCondition>,` goes whole; site {site:?}");
 }
 
 /// What else the element's end is read through, each as adt.rs `split` reads the same pieces:

@@ -737,6 +737,16 @@ fn link_target_digest(is_abs: bool, target: &Path) -> ContentId {
     hasher.finish()
 }
 
+/// A component must remain one ordinary filename when pushed onto a host path.
+/// Unix symlinks can contain literal backslashes and non-UTF-8 names.
+fn plain_component(name: &OsStr) -> bool {
+    let bytes = os_bytes(name);
+    !bytes.iter().any(u8::is_ascii_control)
+        && !matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic())
+        && !name.to_str().is_some_and(|text| text.chars().any(char::is_control))
+        && matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name)
+}
+
 /// What the read `subject` (as a [`Read`] names it) is answered by now, in `package`: the
 /// same answer a run would record. `None`: absent.
 pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>, UnknownSubject> {
@@ -766,7 +776,11 @@ pub fn answer_now(package: &Package, subject: &str) -> Result<Option<ContentId>,
         kind = raw_kind;
         Path::new(rest)
     };
-    // A link out of the package now answers as absent: the run that reads it is refused.
+    // Replay receives resolved, mount-relative subjects. Reject other spellings
+    // before any host lookup, including when the original name was hex encoded.
+    if !path.components().all(|part| matches!(part, Component::Normal(name) if plain_component(name))) {
+        return Err(unknown());
+    }
     Ok(match kind {
         "file" => files.bytes(path).map_err(UnknownSubject)?.map(|bytes| digest(&bytes)),
         "dir" => match files.find(path, true).map_err(UnknownSubject)? {
@@ -995,7 +1009,7 @@ impl Sandbox {
         let mut parts: Vec<OsString> = Vec::new();
         let mut pending = [OsString::new(); 0].to_vec();
         let has_trailing_slash = path.ends_with(b"/");
-        let (parent_inheriting, from_dir_fd, raw_shown) = if at == ROOT_FD {
+        let (parent_inheriting, raw_shown) = if at == ROOT_FD {
             let text = core::str::from_utf8(path).map_err(|error| {
                 self.refuse(format!("named the path {:?}, which is not UTF-8: {error}", String::from_utf8_lossy(path)))
             })?;
@@ -1005,7 +1019,7 @@ impl Sandbox {
                 }
             }
             let slash = if text.starts_with('/') { "" } else { "/" };
-            (u64::MAX, false, format!("{slash}{text}"))
+            (u64::MAX, format!("{slash}{text}"))
         } else {
             let slot = at.checked_sub(ROOT_FD + 1).and_then(|i| usize::try_from(i).ok());
             let (folder, rights_base, rights_inheriting) = match slot.and_then(|i| self.files.get(i)).and_then(Option::as_ref) {
@@ -1043,7 +1057,7 @@ impl Sandbox {
             let shown_path = String::from_utf8_lossy(path);
             let sep = if shown_dir.is_empty() { "" } else { "/" };
             let shown = format!("{mount}/{shown_dir}{sep}{shown_path}");
-            (rights_inheriting, true, shown)
+            (rights_inheriting, shown)
         };
 
         let mut hops: u8 = 0;
@@ -1053,13 +1067,19 @@ impl Sandbox {
                 continue;
             }
             if seg.as_os_str() == OsStr::new("..") {
-                if parts.len() == 1 && parts.first().map(OsString::as_os_str) == Some(mount_name) && (from_dir_fd || last_link.is_some()) {
+                if parts.len() == 1 {
                     return Err(self.refuse_escape(mount, &raw_shown, last_link.as_deref()));
                 }
                 if parts.pop().is_none() {
                     return Err(self.refuse(format!("named {raw_shown:?}, which leaves the root")));
                 }
                 continue;
+            }
+            if !plain_component(&seg) {
+                return Err(self.refuse(format!("invalid path component {seg:?} under {mount}")));
+            }
+            if parts.is_empty() && seg.as_os_str() != mount_name {
+                return Err(self.refuse_escape(mount, &raw_shown, last_link.as_deref()));
             }
             parts.push(seg);
             let is_intermediate = !pending.is_empty() || has_trailing_slash;
@@ -1315,6 +1335,20 @@ mod seen_tests {
         Sandbox::new(Arc::new(pkg))
     }
 
+    #[test]
+    fn refuse_invalid_components_in_guest_and_replayed_paths() {
+        let package = Package::new(Files::Listed(Arc::from([])), PackageEnv::default()).expect("package");
+        for path in ["/package/../package/file", "/other/../package/file", "/package/x\0y", "/package/a\nb", "/package/C:/file"] {
+            let mut sandbox = wrap(package.clone());
+            assert!(sandbox.track_path(path).is_err(), "{path:?}");
+            assert!(matches!(sandbox.refused, Some((blaze_expand::ProcLimit::Paths, _))));
+        }
+        for subject in ["file:/absolute", "stat:../file", "dir:C:/folder", "lstat:x\0y", "file-hex:2e2e2f78"] {
+            assert!(super::answer_now(&package, subject).is_err(), "{subject:?}");
+        }
+        assert_eq!(super::answer_now(&package, "file:ordinary"), Ok(None));
+    }
+
     #[cfg(feature = "runtime")]
     #[test]
     fn enumeration_and_relative_lookup_invalidate_when_the_package_changes() {
@@ -1346,7 +1380,8 @@ mod seen_tests {
     #[test]
     fn a_member_s_macro_runs_in_its_workspace_dir() {
         let root = ScriptRoot::member("crates/m").unwrap_or_else(|e| panic!("{e}"));
-        let member = Package::new(Files::Member { workspace: PathBuf::from("/nonexistent-ws"), root }, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));
+        let workspace = super::seen_env::tests::workspace();
+        let member = Package::new(Files::Member { workspace: workspace.clone(), root }, PackageEnv::default()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(member.cwd(), "/workspace/crates/m");
         let dependency = Package::new(
             Files::Listed(Arc::from([("src/lib.rs".into(), ListedBytes::Static(b""))])),
@@ -1364,6 +1399,7 @@ mod seen_tests {
             Some(PathBuf::from("Cargo.toml"))
         );
         assert!(sandbox.resolve_at(crate::vfs::ROOT_FD, b"/package/Cargo.toml", super::RIGHT_PATH_OPEN, None).is_err(), "a member's macro is not served /package");
+        std::fs::remove_dir_all(workspace).expect("remove test workspace");
         let mut dep = wrap(dependency);
         assert_eq!(
             dep.resolve_at(crate::vfs::ROOT_FD, b"/package/src/lib.rs", super::RIGHT_PATH_OPEN, None).ok().and_then(Result::ok).map(|(p, _)| p),

@@ -88,6 +88,17 @@ impl fmt::Write for Buf<'_> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn literal_preflight_rejects_growth_without_modifying_the_prefix() {
+    let mut out = Buf::new_in(blaze_own::testing::heap().alloc());
+    out.push_output("a").expect("prefix");
+    for additional in [crate::limit::OUTPUT_BYTES, usize::MAX] {
+        assert_eq!(out.check_literal(additional), Err(LitError::OutputTooLarge));
+        assert_eq!(out.as_str(), "a");
+    }
+}
+
 /// Why a literal is not the value a builtin takes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LitError {
