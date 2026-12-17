@@ -19,7 +19,7 @@ fn stroke_of(f: Fill) -> Stroke {
 }
 
 pub fn build(w: WorldRef<'_>) {
-    w.module("hn::chat_status");
+    let _ = w.module("hn::chat_status");
 
     let tone_clear = w.var::<Fill>("tone_clear");
     let tone_ink_muted = w.var::<Fill>("tone_ink_muted");

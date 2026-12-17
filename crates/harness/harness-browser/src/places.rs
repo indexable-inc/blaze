@@ -140,7 +140,7 @@ impl Drop for PendingSearch {
 /// An `NSString` property of `obj` as text; empty when it has none.
 ///
 /// # Safety
-/// `obj` is a live object whose `sel` getter returns an NSString or nil.
+/// SAFETY: `obj` must be live and `sel`, if supported, a no-argument getter returning NSString or nil.
 unsafe fn text(obj: &AnyObject, sel: objc2::runtime::Sel, alloc: Al) -> Text {
     // A getter this object does not have is no text, never an exception: an unrecognised selector would end the host.
     // SAFETY: -respondsToSelector: on a live object.

@@ -284,9 +284,7 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
             "forget" => handle(Req::Forget { id: n }),
             "rename" => handle(Req::Rename { id: n, title: arg_text("title").context("rename needs args.title (\"\": its name taken away)")? }),
             "signal" => {
-                let pid = d.get(n)?.pid().ok_or_else(|| err!("{id} has no pid"))?;
-                crate::daemon::SignalTarget::Process(pid).send(sig_num(args.get("sig"))?)
-                    .with_context(|| format!("signal {id} (pid {pid})"))?;
+                d.get(n)?.signal(sig_num(args.get("sig"))?)?;
                 Ok(Reply::Ok)
             }
             "screen" => handle(Req::Screen { id: n }),

@@ -157,6 +157,7 @@ pub enum EncodeError {
     EncoderSilent { frame: u32, in_flight: u32 },
     ChannelClosed,
     NoFormatHint,
+    InvalidTimestamp,
     NoVideoType,
     NoAudioType,
     NoAudioKey { name: &'static str },
@@ -170,7 +171,7 @@ pub enum EncodeError {
     VideoAppend(Option<Retained<NSError>>),
     AudioAppend { at_s: f64, why: Option<Retained<NSError>> },
     WriterStalled { pending: usize, audio_left: bool, why: Option<Retained<NSError>> },
-    CountMismatch { sent: u32, received: u32 },
+    CountMismatch { sent: u32, received: u64 },
     FinishTimeout,
     FinishFailed { status: isize, why: Option<Retained<NSError>> },
     NoAudioFormat,
@@ -291,6 +292,7 @@ impl Show for EncodeError {
             }
             EncodeError::ChannelClosed => _ = out.str("the encoder's channel closed"),
             EncodeError::NoFormatHint => _ = out.str("the first compressed frame has no format description"),
+            EncodeError::InvalidTimestamp => _ = out.str("compressed frame has no finite nonnegative presentation time"),
             EncodeError::NoVideoType => _ = out.str("AVFoundation has no AVMediaTypeVideo"),
             EncodeError::NoAudioType => _ = out.str("AVFoundation has no AVMediaTypeAudio"),
             EncodeError::NoAudioKey { name } => _ = out.str("AVFAudio has no ").str(name),
@@ -676,7 +678,8 @@ impl Encoder {
         if actual != expected {
             return Err(EncodeError::TargetSize { frame: i, actual, expected });
         }
-        // SAFETY: CMTimeMake with a positive timescale.
+        // SAFETY: new checks the positive timescale and fixes tick at 1000, so even
+        // the last u32 frame timestamp fits i64.
         let (pts, dur) = unsafe { (CMTime::new(i64::from(i) * self.tick, self.timescale), CMTime::new(self.tick, self.timescale)) };
         let tx = self.tx.clone();
         let frame = i as usize;
@@ -723,7 +726,13 @@ impl Encoder {
     }
 
     fn take(&mut self, m: Encoded) -> Result<(), EncodeError> {
-        self.pending.push_back(m.map_err(EncodeError::Lost)?);
+        let sample = m.map_err(EncodeError::Lost)?;
+        // Keep received <= sent even if VT delivers an extra callback. Both
+        // the increment here and the in-flight subtraction rely on this bound.
+        if self.received >= self.sent {
+            return Err(EncodeError::CountMismatch { sent: self.sent, received: u64::from(self.received) + 1 });
+        }
+        self.pending.push_back(sample);
         self.received += 1;
         Ok(())
     }
@@ -806,13 +815,18 @@ impl Encoder {
                 let Some(s) = self.pending.pop_front() else { break };
                 // SAFETY: a live sample buffer in decode order.
                 let pts = unsafe { s.0.presentation_time_stamp() };
+                // SAFETY: CMTimeGetSeconds accepts the by-value CMSampleBuffer timestamp,
+                // returning NaN or infinity for nonnumeric times. Reject those before append.
+                let seconds = unsafe { pts.seconds() };
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err(EncodeError::InvalidTimestamp);
+                }
                 // SAFETY: the input is ready and the sample is retained through the append.
                 if !unsafe { video.appendSampleBuffer(&s.0) } {
                     // SAFETY: AVAssetWriter's error getter.
                     return Err(EncodeError::VideoAppend(unsafe { self.writer.error() }));
                 }
-                // SAFETY: CMTimeGetSeconds of a valid time.
-                let end = unsafe { pts.seconds() } + self.tick as f64 / f64::from(self.timescale);
+                let end = seconds + self.tick as f64 / f64::from(self.timescale);
                 self.video_end = self.video_end.max(end);
                 moved = true;
             }
@@ -877,7 +891,7 @@ impl Encoder {
             self.take(m)?;
         }
         if self.received != self.sent {
-            return Err(EncodeError::CountMismatch { sent: self.sent, received: self.received });
+            return Err(EncodeError::CountMismatch { sent: self.sent, received: u64::from(self.received) });
         }
         self.pump(cx, true)?;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -971,8 +985,9 @@ fn chunk(format: &CMFormatDescription, rate: u32, at: usize, frames: &[[f32; 2]]
     // SAFETY: `frames` is `bytes` long and the block holds `bytes` from offset 0.
     status(Call::BlockBufferReplace, unsafe { CMBlockBuffer::replace_data_bytes(NonNull::from(frames).cast(), &block, 0, bytes) })?;
     let mut out: *mut CMSampleBuffer = core::ptr::null_mut();
-    // SAFETY: a live block of `frames.len()` packets of the LPCM format (constant size, so no packet descriptions), a
-    // presentation time in samples, and a valid place for the +1 result.
+    // SAFETY: pump takes at most AUDIO_CHUNK stereo frames from one Vec, so the packet
+    // count fits isize and its starting index fits i64. lpcm checked rate fits a positive
+    // i32. The copied block contains only fixed-size packets and out receives the +1.
     let r = unsafe {
         CMAudioSampleBufferCreateReadyWithPacketDescriptions(
             None,

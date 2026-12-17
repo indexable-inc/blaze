@@ -135,8 +135,10 @@ pub fn check(h: &[u8; HEAD]) -> Result<(u8, usize), FrameError> {
 /// # Errors
 /// A header [`check`] refuses.
 pub fn split(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, FrameError> {
-    let Some(h) = buf.first_chunk::<HEAD>() else { return Ok(None) };
-    let (t, len) = check(h)?;
+    let Some(header) = buf.get(..HEAD) else { return Ok(None) };
+    let mut h = [0; HEAD];
+    h.copy_from_slice(header);
+    let (t, len) = check(&h)?;
     Ok(buf.get(HEAD..HEAD + len).map(|p| (t, p, HEAD + len)))
 }
 

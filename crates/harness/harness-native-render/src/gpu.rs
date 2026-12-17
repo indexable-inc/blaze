@@ -48,7 +48,7 @@ pub enum Dest {
 /// The instance rings one pass uses (panels, glyphs, lines, sprites, images, paths, edges, surfaces).
 const RINGS: usize = 8;
 /// Match the native screenshot driver's maximum 2D texture edge.
-const TEXTURE_EDGE: core::ops::RangeInclusive<usize> = 1..=16_384;
+pub(crate) const TEXTURE_EDGE: core::ops::RangeInclusive<usize> = 1..=16_384;
 
 /// One target a frame draws: its draw list, where it goes, and whether the target is cleared first (`over`: drawn over
 /// what an earlier pass of the same frame left in it, as a shot lays a windowed overlay's picture over the window's).
@@ -88,6 +88,8 @@ pub struct Renderer {
     /// Kip's pictures and pipelines (kip.rs, harness-native-shaders' `mascot`).
     kips: crate::kip::Mascots,
     pub atlas: Tex,
+    /// Slots which may still sample the atlas, including after the packer resets.
+    atlas_readers: [core::cell::Cell<bool>; FRAMES],
     atlas_error: core::cell::Cell<Option<RendererError>>,
     /// A distinct non-renderable handle carries an allocation failure from offscreen to render.
     failed_target: Tex,
@@ -319,6 +321,7 @@ impl Renderer {
             queue,
             sampler,
             atlas,
+            atlas_readers: core::array::from_fn(|_| core::cell::Cell::new(false)),
             atlas_error: core::cell::Cell::new(None),
             failed_target,
             curves,
@@ -347,8 +350,8 @@ impl Renderer {
         &self.dev
     }
 
-    /// Upload glyph pixels (premultiplied RGBA) into the atlas (new texels only, so frames in flight never see them
-    /// change). An invalid upload is rejected and reported by the next render.
+    /// Upload glyph pixels (premultiplied RGBA) into the atlas.
+    /// An invalid upload is rejected and reported by the next render.
     pub fn upload_atlas(&self, x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
         let region = MTLRegion {
             origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 },
@@ -367,6 +370,19 @@ impl Renderer {
         }
         if w == 0 || h == 0 {
             return;
+        }
+        // replaceRegion is a CPU write, outside Metal's queue ordering. In
+        // particular, the first upload after cache overflow reuses texels.
+        // Drain each prior reader once per upload batch. Only render_passes
+        // can submit a new reader, and it requires exclusive renderer access.
+        for (reader, sem) in self.atlas_readers.iter().zip(&self.sem) {
+            if reader.get() {
+                let Ok(_permit) = sem.try_acquire(DispatchTime::FOREVER) else {
+                    self.atlas_error.set(Some(RendererError::Resource("atlas reader semaphore")));
+                    return;
+                };
+                reader.set(false);
+            }
         }
         // SAFETY: bytes holds w*h tightly packed RGBA texels and stays alive for the call; the region lies inside the atlas.
         unsafe {
@@ -469,19 +485,31 @@ impl Renderer {
     /// Draw a frame's targets in order (the window, then each windowed overlay's own window), in one command buffer and
     /// one ring slot, so a frame that shows an overlay waits on the GPU no more than one that does not. Media and Kips are
     /// prepared once, for what every pass shows: preparing them a pass at a time would stop what only another pass shows.
-    /// Offscreen frames return after GPU completion. Window frames return after submission.
+    /// Frames with offscreen targets return after GPU completion, including mixed
+    /// frames whose textures the caller can immediately read back. Window-only
+    /// frames return after submission.
     pub fn render_passes(&mut self, passes: &[Pass<'_>]) -> Result<(), RendererError> {
         if let Some(error) = self.atlas_error.take() {
             return Err(error);
         }
+        let mut offscreen = false;
         for pass in passes {
-            if let Dest::Texture(t) = &pass.dest {
-                if core::ptr::eq(&**t, &*self.failed_target) {
-                    return Err(RendererError::NoTarget);
+            let t = match &pass.dest {
+                Dest::Texture(t) => {
+                    offscreen = true;
+                    t.clone()
                 }
-                if t.pixelFormat() != PIXEL_FORMAT {
-                    return Err(RendererError::InvalidDraw("render target format"));
-                }
+                Dest::Drawable(d) => d.texture(),
+            };
+            if core::ptr::eq(&*t, &*self.failed_target) {
+                return Err(RendererError::NoTarget);
+            }
+            if t.pixelFormat() != PIXEL_FORMAT || t.textureType() != MTLTextureType::Type2D
+                || !core::ptr::eq(&*t.device(), &*self.dev)
+                || (t.usage() != MTLTextureUsage::Unknown && !t.usage().contains(MTLTextureUsage::RenderTarget))
+                || t.storageMode() == MTLStorageMode::Memoryless
+            {
+                return Err(RendererError::InvalidDraw("incompatible Metal render target"));
             }
         }
         // A failed or unwinding submission releases only its own slot. A later frame
@@ -489,6 +517,7 @@ impl Renderer {
         let ring_slot = self.slot;
         let permit = self.sem[ring_slot].try_acquire(DispatchTime::FOREVER)
             .map_err(|_| RendererError::Resource("ring semaphore"))?;
+        self.atlas_readers[ring_slot].set(false);
         let cmd = self.queue.commandBuffer().ok_or(RendererError::NoCommandBuffer)?;
         // Media steps first (renders sent, frames pulled), then each Surface samples its latest finished picture.
         let media_rc = self.media.clone();
@@ -757,6 +786,7 @@ impl Renderer {
                                 );
                             }
                             SegKind::Glyph => {
+                                self.atlas_readers[ring_slot].set(true);
                                 enc.setFragmentTexture_atIndex(
                                     Some(&self.atlas),
                                     slot_index(shaders::glyph_fs::atlas.index),
@@ -837,7 +867,7 @@ impl Renderer {
                 d.present();
             }
         }
-        if !on_screen {
+        if offscreen || !on_screen {
             cmd.waitUntilCompleted();
             let status = cmd.status();
             if status != MTLCommandBufferStatus::Completed {

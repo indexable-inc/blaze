@@ -13,6 +13,7 @@
 //! Sans-IO, on bstd: a transcript holds everything in the allocator it was made with ([`Transcript::new_in`]); the free
 //! functions that make text take theirs.
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]

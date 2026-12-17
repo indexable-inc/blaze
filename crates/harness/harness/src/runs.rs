@@ -30,12 +30,29 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 struct Live {
-    pid: u32,
+    // Signalling and polling wait share the lock. Only the unreaped leader pins the group ID.
+    pid: Mutex<Option<u32>>,
     done: watch::Receiver<bool>,
     /// Unique among running objects (get-or-create spawn finds the run by it).
     name: Option<String>,
     /// The write end of a live stdin pipe, kept open until `close` or exit.
-    stdin: Mutex<Option<std::io::PipeWriter>>,
+    stdin: Mutex<Option<RunInput>>,
+}
+
+struct RunInput {
+    pipe: std::io::PipeWriter,
+    initial: Option<String>,
+}
+
+impl RunInput {
+    // Either the background sender or a racing first request drains this prefix.
+    // Both hold the same lock so later writes and EOF cannot overtake it.
+    fn send_initial(&mut self) -> std::io::Result<()> {
+        if let Some(text) = self.initial.take() {
+            std::io::Write::write_all(&mut self.pipe, text.as_bytes())?;
+        }
+        Ok(())
+    }
 }
 
 struct Store {
@@ -352,8 +369,15 @@ fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value>
     let d = run_dir(id)?;
     let l = store().live.lock().get(id).cloned().ok_or_else(|| err!("run {id} is not running"))?;
     let mut w = l.stdin.lock();
+    if let Some(input) = w.as_mut() {
+        if let Err(e) = input.send_initial() {
+            *w = None;
+            return Err(err!("write initial stdin of {id}: {e}"));
+        }
+    }
     if let Some(data) = data.filter(|s| !s.is_empty()) {
-        let pipe = w.as_mut().ok_or_else(|| err!("run {id} has no open stdin (spawn it with live stdin; closed already?)"))?;
+        let input = w.as_mut().ok_or_else(|| err!("run {id} has no open stdin (spawn it with live stdin; closed already?)"))?;
+        let pipe = &mut input.pipe;
         pipe.write_all(data.as_bytes()).with_context(|| format!("write stdin of {id}"))?;
         pipe.flush()?;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(d.join("stdin"))?;
@@ -366,8 +390,10 @@ fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value>
 }
 
 // The group can exit before the daemon removes its live entry.
-fn signal_group(pid: u32, sig: i32) -> std::io::Result<bool> {
-    match crate::daemon::SignalTarget::Group(pid).send(sig) {
+fn signal_group(live: &Live, sig: i32) -> std::io::Result<bool> {
+    let pid = live.pid.lock();
+    let Some(group) = *pid else { return Ok(false) };
+    match crate::daemon::SignalTarget::Group(group).send(sig) {
         Ok(()) => Ok(true),
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
         Err(e) => Err(e),
@@ -378,7 +404,7 @@ fn signal_group(pid: u32, sig: i32) -> std::io::Result<bool> {
 pub fn signal(id: &str, sig: i32, a: H) -> Result<Value> {
     run_dir(id)?;
     let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
-    let running = signal_group(l.pid, sig).with_context(|| format!("signal run {id}"))?;
+    let running = signal_group(&l, sig).with_context(|| format!("signal run {id}"))?;
     Ok(value!(in a; { "ok": true, "running": running }))
 }
 
@@ -431,54 +457,103 @@ fn start(
     if let Some(s) = session {
         c.env("HARNESS_SESSION", s.to_string());
     }
-    c.process_group(0).kill_on_drop(false);
+    c.process_group(0).kill_on_drop(true);
     // A failed capture setup must not leave an unwatched child in the live registry.
     let stderr_path = d.join("final.err");
     let stderr_file = std::fs::File::create(&stderr_path).with_context(|| format!("create {}", stderr_path.display()))?;
-    let mut child = c.spawn().with_context(|| format!("spawn {bash}"))?;
+    let mut child = {
+        let _exec = crate::daemon::PTY_EXEC.lock();
+        c.spawn().with_context(|| format!("spawn {bash}"))?
+    };
+    // Command retains its configured Stdio. Close our read end before writing to the pipe.
+    drop(c);
     let pid = child.id().context("spawned run has no process ID")?;
-    if let (Some(w), Some(text)) = (stdin_pipe.as_mut(), stdin.as_deref().filter(|_| live_stdin)) {
-        // After spawn, so text past the pipe buffer drains into the child instead of blocking.
-        let _ = std::io::Write::write_all(w, text.as_bytes());
-    }
+    let mut err = child.stderr.take().ok_or_else(|| err!("no stderr pipe"))?;
     let split_flag = parts.len() > 1 || parts[0].1.len() > 1;
     let meta = value!(in a; {
         "id": id, "cmd": cmd, "name": name, "cwd": cwd, "session": session, "parent": parent, "repl": env.get("HARNESS_REPL"), "pid": pid, "start_ms": now_ms(),
         "end_ms": null, "exit_code": null, "signal": null, "split": split_flag,
         "pipelines": pipelines, "stages": stages,
     });
-    write_meta(&d, &meta, a)?;
-    let (tx, rx) = watch::channel(false);
-    st.live.lock().insert(id.clone(), Arc::new(Live { pid, done: rx, name, stdin: Mutex::new(stdin_pipe) }));
-    index(&id, a);
-    crate::daemon::changed();
-    let mut err = child.stderr.take().ok_or_else(|| err!("no stderr pipe"))?;
-    let id2 = id.clone();
-    tokio::spawn(async move {
+    if let Err(e) = write_meta(&d, &meta, a) {
+        if let Err(kill) = crate::daemon::SignalTarget::Group(pid).send(libc::SIGKILL) {
+            eprintln!("stop unregistered run {id}: {kill}");
+        }
+        return Err(e);
+    }
+    // Drain stderr before sending input: a child may fill its output pipe before reading stdin.
+    let mut capture = tokio::spawn(async move {
         let mut f = tokio::fs::File::from_std(stderr_file);
-        let (eof_tx, mut eof_rx) = watch::channel(false);
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match err.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tokio::io::AsyncWriteExt::write_all(&mut f, &buf[..n]).await.is_err() {
-                            break;
-                        }
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match err.read(&mut buf).await {
+                Ok(0) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("read run {pid} stderr: {e}");
+                    break;
+                }
+                Ok(n) => {
+                    if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut f, &buf[..n]).await {
+                        eprintln!("write {}: {e}", stderr_path.display());
+                        break;
                     }
                 }
             }
-            let _ = eof_tx.send(true);
+        }
+        if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut f).await {
+            eprintln!("flush {}: {e}", stderr_path.display());
+        }
+    });
+    let send_initial = stdin_pipe.is_some() && stdin.as_ref().is_some_and(|text| !text.is_empty());
+    let input = stdin_pipe.map(|pipe| RunInput { pipe, initial: stdin });
+    let (tx, rx) = watch::channel(false);
+    let live = Arc::new(Live { pid: Mutex::new(Some(pid)), done: rx, name, stdin: Mutex::new(input) });
+    st.live.lock().insert(id.clone(), live.clone());
+    if send_initial {
+        let run = live.clone();
+        let key = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut w = run.stdin.lock();
+            if let Some(input) = w.as_mut() {
+                if let Err(e) = input.send_initial() {
+                    eprintln!("write initial stdin of {key}: {e}");
+                    *w = None;
+                }
+            }
         });
-        let status = child.wait().await;
+    }
+    index(&id, a);
+    crate::daemon::changed();
+    let id2 = id.clone();
+    tokio::spawn(async move {
+        let mut wait = std::pin::pin!(child.wait());
+        let status = std::future::poll_fn(|cx| {
+            let mut group = live.pid.lock();
+            let result = std::future::Future::poll(wait.as_mut(), cx);
+            if result.is_ready() {
+                *group = None;
+            }
+            result
+        }).await;
+        drop(live);
         // Stage tees finish when their stage does; a stray background process holding stderr
         // shouldn't keep the run open forever.
-        let _ = tokio::time::timeout(Duration::from_secs(2), eof_rx.wait_for(|e| *e)).await;
+        match tokio::time::timeout(Duration::from_secs(2), &mut capture).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("capture run {id2} stderr: {e}"),
+            Err(_) => {
+                capture.abort();
+                let _ = capture.await;
+            }
+        }
         use std::os::unix::process::ExitStatusExt;
         let (code, sig) = match status {
             Ok(s) => (s.code(), s.signal()),
-            Err(_) => (None, None),
+            Err(e) => {
+                eprintln!("wait for run {id2}: {e}");
+                (None, None)
+            }
         };
         let finalized = read_meta(&d, a).and_then(|m| {
             let mut m = m.context("missing meta.json")?;
@@ -615,14 +690,20 @@ fn status_at(id: &str, d: &Path, with_procs: bool, a: H) -> Result<Option<Value>
     json::set(&mut m, "final_out_bytes", &final_out, a);
     json::set(&mut m, "final_err_bytes", &size(&d.join("final.err")), a);
     if let (Some(l), true) = (live, with_procs) {
-        json::set(&mut m, "procs", &descendants(l.pid, a), a);
+        let pid = *l.pid.lock();
+        json::set(&mut m, "procs", &pid.map(|p| descendants(p, a)).unwrap_or_default(), a);
     }
     Ok(Some(m))
 }
 
 /// Live processes under `root` (inclusive), from ps.
 fn descendants(root: u32, a: H) -> Vec<Value> {
-    let Ok(o) = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,stat=,etime=,command="]).output() else { return vec![] };
+    let ps = {
+        let _exec = crate::daemon::PTY_EXEC.lock();
+        std::process::Command::new("ps").args(["-axo", "pid=,ppid=,stat=,etime=,command="])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
+    };
+    let Ok(o) = ps.and_then(std::process::Child::wait_with_output) else { return vec![] };
     let text = String::from_utf8_lossy(&o.stdout);
     let mut rows = vec![];
     for line in text.lines() {
@@ -720,7 +801,12 @@ fn read_concat(files: &[PathBuf], mut offset: u64, max: usize) -> Result<(Vec<u8
         data.try_reserve(want).context("reserve run output buffer")?;
         // want is bounded by max - start, and read returns at most want.
         data.resize(start + want, 0);
-        let n = fh.read(&mut data[start..])?;
+        let n = loop {
+            match fh.read(&mut data[start..]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
         data.truncate(start + n);
         offset = 0;
     }
@@ -898,15 +984,16 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
 fn kill(id: &str, a: H) -> Result<Value> {
     run_dir(id)?;
     let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
-    let pid = l.pid;
-    if !signal_group(pid, libc::SIGTERM).with_context(|| format!("terminate run {id}"))? {
+    if !signal_group(&l, libc::SIGTERM).with_context(|| format!("terminate run {id}"))? {
         return Ok(value!(in a; { "ok": true, "running": false }));
     }
     let mut done = l.done.clone();
+    let live = Arc::downgrade(&l);
     tokio::spawn(async move {
         if tokio::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d)).await.is_err() {
-            if let Err(e) = signal_group(pid, libc::SIGKILL) {
-                eprintln!("kill run group {pid}: {e}");
+            let Some(l) = live.upgrade() else { return };
+            if let Err(e) = signal_group(&l, libc::SIGKILL) {
+                eprintln!("kill run group: {e}");
             }
         }
     });

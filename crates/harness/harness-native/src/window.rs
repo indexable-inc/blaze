@@ -36,11 +36,13 @@ use objc2_quartz_core::{
     CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
     CAMetalLayer, kCAGravityTopLeft,
 };
-use core::cell::{OnceCell, RefCell};
+use core::cell::RefCell;
 use std::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const INITIAL: (f64, f64) = (1180.0, 760.0);
+/// Match harness-native-render's maximum 2D texture edge, in backing pixels.
+const DRAWABLE_EDGE: core::ops::RangeInclusive<f64> = 1.0..=16_384.0;
 /// Frame rates: while anything moves, and while only a breath moves.
 const LIVE: CAFrameRateRange = CAFrameRateRange { minimum: 60.0, maximum: 120.0, preferred: 120.0 };
 const CALM: CAFrameRateRange = CAFrameRateRange { minimum: 20.0, maximum: 30.0, preferred: 30.0 };
@@ -120,7 +122,7 @@ fn tuck(st: &mut State, sid: u64) {
     // SAFETY: the block runs on the main thread (a main-run-loop timer) and touches only main-thread state.
     let timer = unsafe { objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(1.0 / 12.0, true, &block) };
     let Some(mini) = mini::Mini::show(mtm, &st.window, sid, timer.clone(), objc2_quartz_core::CACurrentMediaTime()) else {
-        eprintln!("harness-native: HarnessMiniView initWithFrame: returned nil, leaving the window as it was");
+        eprintln!("harness-native: mini view or backing layer unavailable, leaving the window as it was");
         return;
     };
     if let Some(old) = st.mini.replace(mini) {
@@ -162,7 +164,6 @@ mod overlay;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-    static DELEGATE: OnceCell<Retained<AppDelegate>> = const { OnceCell::new() };
     /// The key event the input method is interpreting, and whether text was being composed when it came: the
     /// NSTextInputClient calls during `interpretKeyEvents` take it when they consume it.
     static IME_KEY: RefCell<Option<(Retained<NSEvent>, bool)>> = const { RefCell::new(None) };
@@ -272,6 +273,11 @@ fn step_unseen() {
         wake();
         return;
     }
+    step_without_drawable();
+}
+
+/// Drain messages at the last valid size while hidden or outside Metal's size limits.
+fn step_without_drawable() {
     let seen = POSTED.load(Ordering::SeqCst);
     let stepped = with(|st| {
         st.link.setPaused(true);
@@ -1043,9 +1049,10 @@ define_class!(
 );
 
 impl HarnessView {
-    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Option<Retained<Self>> {
         let this = Self::alloc(mtm).set_ivars(());
-        // SAFETY: initWithFrame: is NSView's designated initialiser.
+        // SAFETY: the fresh subclass has initialized ivars. NSView's designated
+        // initializer takes NSRect and transfers its +1 result, which may be nil.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
@@ -1146,16 +1153,24 @@ impl HarnessView {
         });
     }
 
-    fn sync_size(&self) {
-        self.sync_chrome();
+    fn frame_size(&self) -> Option<(NSSize, CGSize, f64)> {
         let points = self.bounds().size;
         let pixels = self.convertSizeToBacking(points);
-        if points.width <= 0.0 || points.height <= 0.0 {
-            return;
+        let rounded = CGSize::new(pixels.width.round(), pixels.height.round());
+        if !DRAWABLE_EDGE.contains(&rounded.width) || !DRAWABLE_EDGE.contains(&rounded.height)
+            || !DRAWABLE_EDGE.contains(&points.width) || !DRAWABLE_EDGE.contains(&points.height)
+        {
+            return None;
         }
+        Some((points, rounded, pixels.width / points.width))
+    }
+
+    fn sync_size(&self) {
+        self.sync_chrome();
+        let Some((_, pixels, scale)) = self.frame_size() else { return };
         with(|st| {
-            st.layer.setContentsScale(pixels.width / points.width);
-            st.layer.setDrawableSize(CGSize::new(pixels.width.round(), pixels.height.round()));
+            st.layer.setContentsScale(scale);
+            st.layer.setDrawableSize(pixels);
             st.app.poke();
             st.link.setPaused(false);
         });
@@ -1173,11 +1188,13 @@ impl HarnessView {
 
     /// One frame drawn into `dest`, for the display time `t` (presented at `present`); `entered` when the clock called.
     fn frame_into(&self, dest: Dest, entered: f64, t: f64, present: f64) {
+        let Some((points, _, backing)) = self.frame_size() else {
+            step_without_drawable();
+            return;
+        };
         // Before this frame drains the daemon's messages: any posted after it may not have been drained.
         let seen = POSTED.load(Ordering::SeqCst);
         FRAMES_DRAWN.fetch_add(1, Ordering::SeqCst);
-        let points = self.bounds().size;
-        let backing = self.convertSizeToBacking(points).width / points.width.max(1.0);
         // The keys were loaded again (the user's keys.flecs changed): the menu bar follows.
         let menu = with(|st| {
             (st.app.keys_gen() != st.menu_gen).then(|| {
@@ -1222,7 +1239,7 @@ impl HarnessView {
             // The open overlays into their own windows, drawn in the same command buffer as the window.
             let floats = st.app.take_floats();
             let dests = st.overlays.prepare(&st.window, &floats, st.app.zoom(), backing as f32);
-            let drawn: Vec<bool> = dests.iter().map(Option::is_some).collect(); // alloc: a flag per open overlay
+            let mut drawn: Vec<bool> = dests.iter().map(Option::is_some).collect(); // alloc: a flag per open overlay
             let mut passes = Vec::with_capacity(1 + floats.len()); // alloc: the window's pass and one per open overlay
             passes.push(gpu::Pass { draw: &draw, dest, over: false });
             for (f, d) in floats.iter().zip(dests) {
@@ -1232,6 +1249,11 @@ impl HarnessView {
             }
             if let Err(e) = st.renderer.render_passes(&passes) {
                 eprintln!("harness-native: {e}");
+                // prepare may have moved a visible panel to a new overlay's frame.
+                // Do not leave stale content there receiving input after a failed pass.
+                drop(passes);
+                drawn.fill(false);
+                st.overlays.shown(&st.window, &floats, &drawn);
                 st.app.poke();
                 return;
             }
@@ -1587,10 +1609,25 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
         Some(_) | None => NSVisualEffectMaterial::UnderWindowBackground,
     };
     let vibrancy_active = config.is(Var::Vibrancy, "active");
-    let frame = config
-        .get(Var::Frame)
-        .and_then(|v| v.split(',').map(|p| p.trim().parse::<f64>().ok()).collect::<Option<Vec<_>>>())
-        .and_then(|v| <[f64; 4]>::try_from(v).ok());
+    let frame = if let Some(raw) = config.get(Var::Frame) {
+        let mut fields = raw.split(',');
+        let mut rect = [0.0; 4];
+        for value in &mut rect {
+            *value = fields.next().ok_or("HARNESS_NATIVE_FRAME requires x,y,w,h")?
+                .trim().parse::<f64>().map_err(|e| format!("HARNESS_NATIVE_FRAME: {e}"))?;
+        }
+        let [x, y, w, h] = rect;
+        // Keep the origin representable in window-server coordinates and each
+        // dimension within the renderer's maximum 2D texture edge even at 1x.
+        if fields.next().is_some() || !(x as f32).is_finite() || !(y as f32).is_finite()
+            || !DRAWABLE_EDGE.contains(&w) || !DRAWABLE_EDGE.contains(&h)
+        {
+            return Err("HARNESS_NATIVE_FRAME requires finite x,y and sizes in 1..=16384".into());
+        }
+        Some(rect)
+    } else {
+        None
+    };
     let chrome_test_on = config.is_set(Var::ChromeTest);
     let bench = config.parsed::<f64>(Var::BenchHz).filter(|hz| hz.is_finite() && *hz >= 1.0);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(INITIAL.0, INITIAL.1));
@@ -1618,7 +1655,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     // Clear: the sidebar's vibrancy (the effect view under the Metal view) shows wherever the scene paints nothing.
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
-    let view = HarnessView::new(mtm, rect);
+    let view = HarnessView::new(mtm, rect).ok_or("HarnessView initWithFrame: returned nil")?;
     view.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
@@ -1651,7 +1688,8 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
         | NSTrackingAreaOptions::CursorUpdate
         | NSTrackingAreaOptions::ActiveInKeyWindow
         | NSTrackingAreaOptions::InVisibleRect;
-    // SAFETY: the view owns the area and outlives it; no user info.
+    // SAFETY: this main-thread view owns the area and implements mouseEntered:,
+    // mouseExited:, mouseMoved: and cursorUpdate: with NSEvent arguments. No user info.
     let area = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
             NSTrackingArea::alloc(),
@@ -1665,6 +1703,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     // Finder files dragged over the window, for a generated DropZone (genui/dropzone.rs).
     view.registerForDraggedTypes(&NSArray::from_slice(&[file_url_type()]));
 
+    let maps = maps::Maps::new(view.clone()).ok_or("MapDelegate init returned nil")?;
     let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &layer);
     link.setDelegate(Some(ProtocolObject::from_ref(&*view)));
     link.setPreferredFrameRateRange(LIVE);
@@ -1692,7 +1731,6 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     )));
     let menu_gen = app.keys_gen();
     let overlays = overlay::Overlays::new(view.clone(), renderer.device().clone());
-    let maps = maps::Maps::new(view.clone());
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             app,
@@ -1858,11 +1896,13 @@ define_class!(
                 let mtm = self.mtm();
                 let Some(launch) = self.ivars().launch.borrow_mut().take() else {
                     eprintln!("harness-native: AppKit finished launching twice; the window was made the first time");
+                    drop(self.ivars().socket.borrow_mut().take());
                     std::process::exit(1);
                 };
                 let activate = !no_activate(&launch.grants.config);
                 if let Err(e) = make_window(mtm, launch) {
                     eprintln!("harness-native: {e}");
+                    drop(self.ivars().socket.borrow_mut().take());
                     std::process::exit(1);
                 }
                 if activate {
@@ -1875,10 +1915,10 @@ define_class!(
         fn will_terminate(&self, _note: &NSNotification) {
             callback(|| {
                 // What was typed since the last pause is kept too.
-                with(|st| {
-                    st.app.flush_drafts();
-                    single::release(st.app.config().harness_home());
-                });
+                with(|st| st.app.flush_drafts());
+                // AppKit can exit without returning from run, even during a
+                // nested event while State is already borrowed.
+                drop(self.ivars().socket.borrow_mut().take());
             })
         }
 
@@ -1903,12 +1943,17 @@ define_class!(
 /// The delegate's own state: the launch [`run`] handed it, taken once AppKit has finished launching.
 struct AppDelegateIvars {
     launch: RefCell<Option<Launch>>,
+    socket: RefCell<Option<single::Socket>>,
 }
 
 impl AppDelegate {
-    fn new(mtm: MainThreadMarker, launch: Launch) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(AppDelegateIvars { launch: RefCell::new(Some(launch)) });
-        // SAFETY: init is NSObject's designated initialiser.
+    fn new(mtm: MainThreadMarker, launch: Launch, socket: Option<single::Socket>) -> Option<Retained<Self>> {
+        let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
+            launch: RefCell::new(Some(launch)),
+            socket: RefCell::new(socket),
+        });
+        // SAFETY: NSObject's designated initializer consumes the allocated
+        // subclass with initialized ivars and returns a nullable +1 object.
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -2151,27 +2196,38 @@ fn asked(ask: Ask) {
 
 /// The app on `main`'s `grants`, holding the single-instance `listener` (when it has one) and showing session `select`
 /// first.
-pub fn run(listener: Option<std::os::unix::net::UnixListener>, select: Option<u64>, grants: crate::Grants) {
+pub fn run(listener: Option<single::Listener>, select: Option<u64>, grants: crate::Grants) {
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("harness-native: AppKit requires launching the window on the main thread");
         return;
     };
-    if let Some(l) = listener {
-        single::serve(l, asked);
-    }
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(if no_activate(&grants.config) {
-        NSApplicationActivationPolicy::Accessory
-    } else {
-        NSApplicationActivationPolicy::Regular
+    let socket = listener.and_then(|l| single::serve(l, asked));
+    // AppKit installs per-event pools only once run starts. Keep just the two
+    // retained objects across that boundary, including the weak delegate's owner.
+    let startup = objc2::rc::autoreleasepool(|_| {
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(if no_activate(&grants.config) {
+            NSApplicationActivationPolicy::Accessory
+        } else {
+            NSApplicationActivationPolicy::Regular
+        });
+        force_appearance(&app, &grants.config);
+        let delegate = AppDelegate::new(mtm, Launch { grants, select }, socket)?;
+        app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        Some((app, delegate))
     });
-    force_appearance(&app, &grants.config);
-    let delegate = AppDelegate::new(mtm, Launch { grants, select });
-    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    DELEGATE.with(|d| {
-        let _ = d.set(delegate.clone());
-    });
+    let Some((app, delegate)) = startup else {
+        eprintln!("harness-native: HarnessAppDelegate init returned nil");
+        return;
+    };
     app.run();
+    objc2::rc::autoreleasepool(|_| {
+        app.setDelegate(None);
+        drop(delegate);
+        // Remove the state before invalidating timers or releasing views.
+        // Synchronous AppKit teardown callbacks will see an empty slot.
+        drop(STATE.with(|s| s.borrow_mut().take()));
+    });
 }
 
 #[cfg(test)]

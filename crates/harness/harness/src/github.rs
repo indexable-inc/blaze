@@ -433,47 +433,62 @@ pub struct Ran {
 /// Run `cmd` with `input` on its stdin, reading at most [`OUT_MAX`] of each output, killed at `wait`: its outputs and
 /// exit, or an error naming `what` (not installed, could not start, killed at the deadline).
 pub fn run_bounded(mut cmd: Command, input: &[u8], wait: Duration, what: &str) -> Result<Ran, String> {
-    let mut child = cmd
+    use std::os::unix::process::CommandExt;
+    let exec = crate::daemon::PTY_EXEC.lock();
+    let child = cmd
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("{what}: not installed") } else { format!("{what}: {e}") })?;
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("{what}: no stdin pipe"));
-    };
+    drop(exec);
+    let mut child = crate::daemon::WatchedChild(Box::new(child));
+    let mut stdin = child.0.stdin.take().ok_or_else(|| format!("{what}: no stdin pipe"))?;
+    let stdout = child.0.stdout.take().ok_or_else(|| format!("{what}: no stdout pipe"))?;
+    let stderr = child.0.stderr.take().ok_or_else(|| format!("{what}: no stderr pipe"))?;
     let input = input.to_vec(); // alloc: the request body, handed to the writer thread
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let read = |r: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
+    let writer = std::thread::Builder::new().spawn(move || stdin.write_all(&input))
+        .map_err(|e| format!("{what}: starting stdin writer: {e}"))?;
+    let read = |r: Box<dyn Read + Send>, stream: &str| {
+        std::thread::Builder::new().spawn(move || {
             let mut buf = Vec::new(); // alloc: the child's output, returned
-            if let Some(r) = r {
-                let _ = r.take(OUT_MAX as u64).read_to_end(&mut buf);
-            }
-            buf
-        })
+            r.take(OUT_MAX as u64).read_to_end(&mut buf).map(|_| buf)
+        }).map_err(|e| format!("{what}: starting {stream} reader: {e}"))
     };
-    let out = read(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
-    let err = read(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let out = read(Box::new(stdout), "stdout")?;
+    let err = read(Box::new(stderr), "stderr")?;
     let deadline = Instant::now() + wait;
     let code = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s.code(),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{what}: no answer in {}s, killed", wait.as_secs()));
+        // A helper can exit while a descendant holds its pipes. Keep the leader unreaped
+        // until all three threads finish so the group number stays reserved through timeout.
+        if writer.is_finished() && out.is_finished() && err.is_finished() {
+            match child.0.try_wait() {
+                Ok(Some(s)) => break s.code(),
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("{what}: {e}")),
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("{what}: {e}")),
         }
+        if Instant::now() >= deadline {
+            if let Err(e) = crate::daemon::SignalTarget::Group(child.0.id()).send(libc::SIGKILL) {
+                return Err(format!("{what}: deadline exceeded, stopping helper group: {e}"));
+            }
+            return Err(format!("{what}: no answer in {}s, killed", wait.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let _ = writer.join();
-    Ok(Ran { stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default(), code })
+    if let Err(e) = writer.join().map_err(|_| format!("{what}: stdin writer panicked"))? {
+        // A child can exit with a diagnostic before consuming all of its input.
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(format!("{what}: writing stdin: {e}"));
+        }
+    }
+    let stdout = out.join().map_err(|_| format!("{what}: stdout reader panicked"))?
+        .map_err(|e| format!("{what}: reading stdout: {e}"))?;
+    let stderr = err.join().map_err(|_| format!("{what}: stderr reader panicked"))?
+        .map_err(|e| format!("{what}: reading stderr: {e}"))?;
+    Ok(Ran { stdout, stderr, code })
 }
 
 #[cfg(test)]

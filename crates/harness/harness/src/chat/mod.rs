@@ -565,6 +565,8 @@ impl Chat {
 
     /// The agent ended: a turn still in flight ends with it.
     pub fn ended(&self, tx: &broadcast::Sender<Ev>) {
+        // A later resume opens its own raw stream. Keep only the replay log.
+        self.store.lock().raw = None;
         if self.busy.load(Ordering::Relaxed) {
             self.record(Body::Busy { busy: false }, tx);
         }
@@ -667,20 +669,6 @@ pub fn text_of(ev: &Event, a: H) -> String {
         | Body::ToolStart { .. }
         | Body::ToolDelta { .. }
         | Body::ToolDetail(_) => String::new(),
-    }
-}
-
-/// Ends a chat child: SIGTERM to its process (portable-pty's killer, for a child without a PTY).
-#[derive(Debug, Clone, Copy)]
-pub struct PidKiller(pub u32);
-
-impl portable_pty::ChildKiller for PidKiller {
-    fn kill(&mut self) -> std::io::Result<()> {
-        crate::daemon::SignalTarget::Process(self.0).send(libc::SIGTERM)
-    }
-
-    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
-        Box::new(*self)
     }
 }
 

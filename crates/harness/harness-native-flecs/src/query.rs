@@ -25,6 +25,8 @@ pub trait QueryTuple: sealed::Tuple {
     /// defer scope and retain all borrow reservations through the last use of
     /// the row. No storage-backed reference may survive the world or a
     /// structural change.
+    // SAFETY: 'x can outlast the temporary borrow of core. Only the caller
+    // knows when the row's reservations will be released.
     unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>>;
 }
 
@@ -44,6 +46,8 @@ impl<A: Access> QueryTuple for A {
         let id = A::resolved(core);
         (id != ResolvedId::Null).then(|| vec![id])
     }
+    // SAFETY: deferral also protects Drop on zero-sized components, whose
+    // resources may be needed by the callback even without backing bytes.
     unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<A::Out<'x>> {
         let p = borrow_component::<A>(core, entity)?;
         // SAFETY: the typed lookup supplies a valid ZST or reserves the
@@ -62,6 +66,7 @@ impl QueryTuple for () {
     fn terms(_: &mut WorldCore) -> Option<Vec<ResolvedId>> {
         Some(Vec::new())
     }
+    // SAFETY: the trait requires unsafe fetch, but unit borrows no storage.
     unsafe fn fetch<'x>(_: &mut WorldCore, _: EcsEntity) -> Option<Self::Out<'x>> {
         Some(())
     }
@@ -95,6 +100,8 @@ macro_rules! tuple {
                 )+
                 Some(v)
             }
+            // SAFETY: each lookup sees earlier reservations, which belong to
+            // the caller's defer scope even if a later term is absent.
             unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
                 Some(($({
                     let p = borrow_component::<$a>(core, entity)?;

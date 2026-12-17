@@ -148,6 +148,8 @@ fn write_recipe_schema<P: Put + ?Sized>(recipe: &'static Recipe, out: &mut P) {
 /// # Safety
 /// `ptr` must stay shared and live throughout serialization, including sink
 /// calls. A Layout proof must cover this value and all descendants.
+// SAFETY: an opaque getter may return a view into its parent. The caller's
+// borrow must cover recursive writes to the sink using that view.
 unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *const u8, out: &mut P) {
     // SAFETY: the proof identifies initialized scalar bytes (never padding),
     // aligned strings and opaque getters, in-bounds field offsets, and array
@@ -320,6 +322,8 @@ impl<P: Put + ?Sized> fmt::Write for FmtPut<'_, P> {
 /// # Safety
 /// A supplied destination must be exclusively borrowed for the entire call
 /// and covered by a Layout proof matching `recipe`.
+// SAFETY: validation with None checks only the input shape. For Some, the
+// caller must supply initialized storage since replacing a string drops it.
 unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
     recipe: &'static Recipe,
     dst: Option<*mut u8>,
@@ -490,6 +494,8 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
 ///
 /// # Safety
 /// A non-null pointer returned by `ensure` must be a live mutable value matching `recipe`.
+// SAFETY: the path checks select a numeric leaf. Its offset is valid only
+// for the allocation described by the caller's proven root recipe.
 unsafe fn write_numeric_member(
     mut recipe: &'static Recipe,
     ensure: impl FnOnce() -> *mut u8,

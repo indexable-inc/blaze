@@ -11,14 +11,25 @@ use blaze_own::LinearGuard;
 
 use crate::SendRight;
 
+// SAFETY: IOSurfaceRef.h uses opaque references, size_t geometry and 32-bit
+// mach_port_t, OSType and IOSurfaceID values.
 #[link(name = "IOSurface", kind = "framework")]
 unsafe extern "C" {
     fn IOSurfaceCreateMachPort(surface: *mut c_void) -> u32;
     fn IOSurfaceLookupFromMachPort(port: u32) -> *mut c_void;
     fn IOSurfaceGetWidth(surface: *mut c_void) -> usize;
     fn IOSurfaceGetHeight(surface: *mut c_void) -> usize;
+    fn IOSurfaceGetID(surface: *mut c_void) -> u32;
+    fn IOSurfaceGetPixelFormat(surface: *mut c_void) -> u32;
+    fn IOSurfaceGetPlaneCount(surface: *mut c_void) -> usize;
+    fn IOSurfaceGetElementWidth(surface: *mut c_void) -> usize;
+    fn IOSurfaceGetElementHeight(surface: *mut c_void) -> usize;
+    fn IOSurfaceGetBytesPerElement(surface: *mut c_void) -> usize;
+    fn IOSurfaceGetBytesPerRow(surface: *mut c_void) -> usize;
+    fn IOSurfaceGetAllocSize(surface: *mut c_void) -> usize;
 }
 
+// SAFETY: CFTypeRef is an opaque const pointer. CFRetain returns the same reference.
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRetain(cf: *const c_void) -> *const c_void;
@@ -35,7 +46,7 @@ impl Surface {
     /// Hold a reference of our own. Returns None for null or oversized surfaces.
     ///
     /// # Safety
-    /// If non-null, `raw` is a live IOSurfaceRef.
+    /// SAFETY: if non-null, `raw` must remain a live IOSurfaceRef through the retain.
     #[must_use]
     pub unsafe fn retain(raw: *mut c_void) -> Option<Self> {
         let raw = NonNull::new(raw)?;
@@ -48,7 +59,7 @@ impl Surface {
     /// Consume a Create or Copy result, releasing it if dimensions exceed u32.
     ///
     /// # Safety
-    /// If non-null, `raw` is a live IOSurfaceRef whose +1 reference the caller gives up.
+    /// SAFETY: if non-null, `raw` is a live IOSurfaceRef whose +1 reference the caller gives up.
     #[must_use]
     pub unsafe fn from_owned(raw: *mut c_void) -> Option<Self> {
         let owned = LinearGuard::new(NonNull::new(raw)?, |surface| {
@@ -86,6 +97,36 @@ impl Surface {
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Identity across independent port lookups, for a nonempty packed BGRA8
+    /// surface. Metal still decides whether the backing can be imported.
+    #[must_use]
+    pub fn packed_bgra_id(&self) -> Option<u32> {
+        let (w, h) = self.size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let row = (w as usize).checked_mul(4)?;
+        let raw = self.as_ptr();
+        // SAFETY: self owns a live IOSurfaceRef. These queries read immutable
+        // metadata only, without mapping or borrowing shared pixels.
+        let (id, stride, capacity) = unsafe {
+            if IOSurfaceGetPixelFormat(raw) != u32::from_be_bytes(*b"BGRA")
+                || IOSurfaceGetPlaneCount(raw) != 0
+                || IOSurfaceGetElementWidth(raw) != 1
+                || IOSurfaceGetElementHeight(raw) != 1
+                || IOSurfaceGetBytesPerElement(raw) != 4
+            {
+                return None;
+            }
+            (IOSurfaceGetID(raw), IOSurfaceGetBytesPerRow(raw), IOSurfaceGetAllocSize(raw))
+        };
+        let span = stride.checked_mul(h as usize)?;
+        if id == 0 || stride < row || stride % 4 != 0 || span > capacity || span > isize::MAX as usize {
+            return None;
+        }
+        Some(id)
     }
 
     /// The IOSurfaceRef, for Metal's `newTextureWithDescriptor:iosurface:plane:`; valid while this lives.

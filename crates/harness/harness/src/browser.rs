@@ -5,6 +5,7 @@
 //!
 //! One start at a time: a request that comes while another starts the host waits behind it and shares its outcome (the
 //! host it started, or the error it got), instead of starting a second one.
+use crate::daemon::WatchedChild;
 use crate::err::{Context, Error, Result, bail, err};
 use crate::paths;
 use crate::proto::{H, Reply, Str};
@@ -16,7 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::LazyLock;
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 /// How long the host has to print its ready line after it is started.
@@ -34,7 +35,7 @@ const TAIL_BYTES: u64 = 4096;
 
 /// The running host.
 struct Host {
-    child: Child,
+    child: WatchedChild<Child>,
     /// The pid its ready line said.
     pid: u32,
 }
@@ -63,7 +64,7 @@ pub fn request(a: H) -> Result<Reply> {
     let start = {
         let mut st = STATE.lock();
         if let Some(h) = st.host.as_mut() {
-            match h.child.try_wait() {
+            match h.child.0.try_wait() {
                 Ok(None) => return reply(h.pid, a),
                 Ok(Some(status)) => {
                     eprintln!("harness browser: the host (pid {}) {status} since it last answered; starting it again", h.pid);
@@ -100,10 +101,12 @@ pub fn request(a: H) -> Result<Reply> {
 /// Kill the host, if one runs (the daemon is shutting down). The host also exits by itself when this daemon's pid does.
 pub fn stop() {
     let Some(mut h) = STATE.lock().host.take() else { return };
-    if let Err(e) = h.child.kill() {
+    if let Err(e) = h.child.0.kill() {
         eprintln!("harness browser: killing the host (pid {}): {e}", h.pid);
     }
-    let _ = h.child.wait();
+    if let Err(e) = h.child.0.wait() {
+        eprintln!("harness browser: waiting for the host (pid {}): {e}", h.pid);
+    }
 }
 
 /// `path` as the host spells it, for harness-proto's sans-IO path functions.
@@ -186,7 +189,8 @@ fn start_host(a: H) -> Result<Host> {
         .open(&err_path)
         .with_context(|| format!("harness browser: opening {}", err_path.display()))?;
     let err_from = err_file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut child = Command::new(&exe)
+    let exec = crate::daemon::PTY_EXEC.lock();
+    let child = Command::new(&exe)
         .env("HARNESS_HOME", &home)
         .env("HARNESS_DAEMON_PID", std::process::id().to_string())
         .stdin(Stdio::null())
@@ -194,9 +198,11 @@ fn start_host(a: H) -> Result<Host> {
         .stderr(err_file)
         .spawn()
         .with_context(|| format!("harness browser: starting {}", exe.display()))?;
-    let stdout = child.stdout.take().ok_or_else(|| err!("harness browser: {} has no stdout pipe", exe.display()))?;
-    let (tx, rx) = channel();
-    let child_pid = child.id();
+    drop(exec);
+    let mut child = WatchedChild(Box::new(child));
+    let stdout = child.0.stdout.take().ok_or_else(|| err!("harness browser: {} has no stdout pipe", exe.display()))?;
+    let (tx, rx) = sync_channel(1);
+    let child_pid = child.0.id();
     std::thread::Builder::new().name("browser-stdout".into()).spawn(move || {
         let mut lines = BufReader::new(stdout).lines();
         while let Some(Ok(line)) = lines.next() {
@@ -216,7 +222,12 @@ fn start_host(a: H) -> Result<Host> {
     };
     let deadline = Instant::now() + READY_WAIT;
     loop {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        // A queued diagnostic can satisfy even a zero-duration receive.
+        let next = match deadline.checked_duration_since(Instant::now()) {
+            Some(left) => rx.recv_timeout(left),
+            None => Err(RecvTimeoutError::Timeout),
+        };
+        match next {
             Ok(line) => {
                 if let Some(pid) = line.strip_prefix(READY) {
                     let pid = pid.trim().parse::<u32>().map_err(|e| why(format!("printed a ready line whose pid is not a number ({line:?}: {e})")))?;
@@ -224,19 +235,23 @@ fn start_host(a: H) -> Result<Host> {
                     return Ok(Host { child, pid });
                 }
                 if let Some(failed) = line.strip_prefix(FAILED) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    drop(child);
                     return Err(why(format!("failed to start: {failed}")));
                 }
                 eprintln!("harness-browser[{child_pid}]: {line}");
             }
             Err(RecvTimeoutError::Disconnected) => {
-                let status = child.wait().map_or_else(|e| format!("could not be waited for ({e})"), |s| s.to_string());
-                return Err(why(format!("exited ({status}) before printing `{READY}<n>`")));
+                // Closing stdout does not imply exit. Never block waiting for a still-live host here.
+                let status = match child.0.try_wait() {
+                    Ok(Some(status)) => format!("exited ({status})"),
+                    Ok(None) => "closed stdout".to_owned(),
+                    Err(e) => format!("could not be waited for ({e})"),
+                };
+                drop(child);
+                return Err(why(format!("{status} before printing `{READY}<n>`")));
             }
             Err(RecvTimeoutError::Timeout) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child);
                 return Err(why(format!("printed no `{READY}<n>` line within {} s, so it was killed", READY_WAIT.as_secs())));
             }
         }

@@ -14,7 +14,7 @@
 //! error reply, a close reason), in the host's allocator.
 use core::ffi::c_int;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 use std::sync::mpsc::Sender;
 
 use blaze_data::{Map, Value};
@@ -89,16 +89,19 @@ pub enum Cmd {
 /// The one way into the UI thread from elsewhere: a clone goes to each thread that posts (the accept and connection
 /// threads, the daemon watch, location's wait).
 #[derive(Clone)]
-pub struct Poster(Arc<AtomicBool, Al>);
+pub struct Poster(Arc<RwLock<bool>, Al>);
 
 impl Poster {
     fn new(alloc: Al) -> Self {
-        Self(Arc::new_in(AtomicBool::new(false), alloc))
+        Self(Arc::new_in(RwLock::new(false), alloc))
     }
 
     /// Ask the UI thread to run `cmd`. False once the host is stopping (the caller's thread should end).
     pub fn post(&self, cmd: Cmd) -> bool {
-        if self.0.load(Ordering::Acquire) {
+        // Keep CEF loaded through post_task *and* the local task's final Release.
+        // Teardown takes the write lock before calling cef_shutdown on the UI thread.
+        let Ok(stopped) = self.0.read() else { return false };
+        if *stopped {
             return false;
         }
         // A rejected task drops its command and any dispatch acknowledgment with it.
@@ -106,9 +109,15 @@ impl Poster {
         post_task(ThreadId::UI, Some(&mut task)) == 1
     }
 
+    /// Exclude new posters and wait for in-flight CEF calls to release their tasks.
+    fn stop_posting(&self) -> bool {
+        let mut stopped = self.0.write().unwrap_or_else(|poison| poison.into_inner());
+        !core::mem::replace(&mut *stopped, true)
+    }
+
     /// Stop the message loop (once).
     pub fn stop_loop(&self, why: &str) {
-        if !self.0.swap(true, Ordering::AcqRel) {
+        if self.stop_posting() {
             eprintln!("harness-browser: stopping: {why}");
             quit_message_loop();
         }
@@ -242,7 +251,7 @@ impl Show for PaintError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::Format { view, format } => out.str("view ").int(*view).str(" painted in ").str(format).str("; the ring takes only BGRA_8888"),
-            Self::NoSurface { view } => out.str("view ").int(*view).str("'s paint carried no IOSurface"),
+            Self::NoSurface { view } => out.str("view ").int(*view).str("'s paint carried a null or oversized IOSurface"),
             Self::NoRing { view } => out.str("view ").int(*view).str(" has no ring for its frame"),
             Self::Gpu { view, doing, error } => out.str("view ").int(*view).str("'s ").str(doing).str(": ").show(error),
             Self::Port { view, error } => out.str("view ").int(*view).str("'s ring surfaces as ports: ").show(error),
@@ -606,6 +615,8 @@ fn try_start(config: Config) -> Result<(), StartError> {
 /// After the message loop: drop every view and the Mach source, and remove the socket.
 pub fn teardown() {
     let Some(host) = HOST.with(|h| h.borrow_mut().take()) else { return };
+    // The panic path in shutdown_step can bypass Poster::stop_loop.
+    host.poster.stop_posting();
     if !host.pages.is_empty() {
         let open = blaze_text::text_in(host.alloc, |out| host.pages.keys().fold(out, |out, v| out.str(" ").int(*v)));
         eprintln!("harness-browser: {} view(s) still open at teardown:{}", host.pages.len(), open.as_str());
@@ -1356,15 +1367,22 @@ pub fn paint(view: u64, popup: bool, paint: handlers::Paint<'_>) {
         }
         let r = if format != ColorType::BGRA_8888 {
             Err(PaintError::Format { view, format: blaze_text::text_in(alloc, |out| out.put_display(&format_args!("{format:?}"))) })
-        } else if surface.is_null() {
-            Err(PaintError::NoSurface { view })
         } else {
-            // SAFETY: only the CEF handler constructs Paint, and the non-null surface lives until it returns.
-            let (w, hh) = unsafe { crate::ring::surface_size(surface) };
-            let mut link = Link { app: &mut *app, poster: &*poster, alloc };
-            // SAFETY: the BGRA surface has the dimensions just queried. Neither blit path stores the imported texture.
-            let import = || unsafe { gpu.wrap(surface, w, hh) };
-            if popup { paint_popup(gpu, &mut link, view, &mut p.frames, import, w, hh) } else { paint_view(gpu, &mut link, view, &mut p.frames, import, w, hh) }
+            // SAFETY: only the CEF handler constructs Paint. CEF lends any non-null
+            // IOSurface through this callback, and retain rejects null before use.
+            match unsafe { harness_mach::iosurface::Surface::retain(surface) } {
+                None => Err(PaintError::NoSurface { view }),
+                Some(surface) => {
+                    let (w, hh) = surface.size();
+                    let mut link = Link { app: &mut *app, poster: &*poster, alloc };
+                    let import = || gpu.wrap(&surface);
+                    if popup {
+                        paint_popup(gpu, &mut link, view, &mut p.frames, import, w, hh)
+                    } else {
+                        paint_view(gpu, &mut link, view, &mut p.frames, import, w, hh)
+                    }
+                }
+            }
         };
         match r {
             Ok(after) => {
@@ -1451,12 +1469,14 @@ fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import:
 fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import: impl FnOnce() -> Result<Tex, GpuError>, w: u32, h: u32) -> Result<After, PaintError> {
     let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
     {
-        let dst = match f.popup.tex.as_ref() {
-            Some(t) if (t.width() as u32, t.height() as u32) == (w, h) => t,
-            Some(_) | None => &*f.popup.tex.insert(gpu.private(w, h).map_err(gpu_err("popup texture"))?),
+        // Neither a fresh texture nor a reused one is safe to sample after a failed blit.
+        let dst = match f.popup.tex.take() {
+            Some(t) if (t.width(), t.height()) == (w as usize, h as usize) => t,
+            Some(_) | None => gpu.private(w, h).map_err(gpu_err("popup texture"))?,
         };
         let src = import().map_err(gpu_err("popup paint"))?;
-        gpu.blit(&[Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) }]).map_err(gpu_err("popup blit"))?;
+        gpu.blit(&[Blit { src: &src, from: (0, 0), size: (w, h), dst: &dst, to: (0, 0) }]).map_err(gpu_err("popup blit"))?;
+        f.popup.tex = Some(dst);
     }
     // Put it over the newest picture, into a writable slot (never the newest: slots.rs); with no picture yet, the
     // next view paint carries it.

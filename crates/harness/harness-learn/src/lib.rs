@@ -20,6 +20,7 @@
 //! passed in as a count since any fixed epoch ([`Day`]), so nothing here reads a clock. Every type holds its text in
 //! the allocator it was read or built in; nothing here allocates anywhere else.
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]

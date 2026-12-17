@@ -5,6 +5,7 @@
 //! each frame it writes `Viewport` and `PointerState`, runs [`typeset`] with its typesetter, advances `Paint`, `progress`es,
 //! and reads the painted nodes (`harness_native_ui_draw::painted`).
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]

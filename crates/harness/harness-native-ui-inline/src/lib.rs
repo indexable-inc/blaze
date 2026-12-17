@@ -19,6 +19,8 @@
 //! become `<PR repo="indexable-inc/ix" n={7652}/>` ([`Forms::from_url`]); the agent need not pick the component. A component
 //! whose form names its `url` prop (`ui.inline.Link`: `href`) is the one links are, and a link that stays one shows its
 //! host after its words ([`Tag::meta`]).
+#![forbid(unsafe_code)]
+
 pub mod files;
 
 use std::collections::BTreeMap;

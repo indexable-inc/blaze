@@ -119,7 +119,10 @@ enum VideoError<'a> {
     /// 4:2:0 needs whole, even sides in pixels.
     OddPixels { scene: &'a str, video: Video, pw: f32, ph: f32 },
     /// A `Sound` under the frame with a value out of its range.
-    BadSound { path: Text, at: f32, dur: f32, freq: f32, amp: f32, pos: f32 },
+    BadSound { path: Text, at: f32, dur: f32, freq: f32, amp: f32, pos: f32, sweep: f32 },
+    BadMark { path: Text, start: f32, exit: f32, limit: f32 },
+    FireTooLong { path: Text, dur: f32, limit: f32 },
+    WavTooLong { seconds: f32, rate: u32 },
     ManyMarks { paths: OwnVec<Text, Alloc<'static>> },
     /// The timeline's cues at a frame.
     Cues(CueErrors<'static>),
@@ -166,12 +169,22 @@ impl Show for VideoError<'_> {
             }
             VideoError::OddPixels { scene, video, pw, ph } => {
                 out.str(scene).str(": Video ").debug(video).str(" is ").float(*pw).byte(b'x').float(*ph);
-                out.str(" pixels; 4:2:0 needs positive, even sides that fit the encoder's signed dimensions");
+                out.str(" pixels; expected even sides between 2 and 16384 for Metal 4:2:0");
             }
-            VideoError::BadSound { path, at, dur, freq, amp, pos } => {
+            VideoError::BadSound { path, at, dur, freq, amp, pos, sweep } => {
                 out.show(path).str(": sound at ").float(*at).str(" for ").float(*dur).str(" s, ").float(*freq);
-                out.str(" Hz, gain ").float(*amp).str(", pan ").float(*pos);
-                out.str(": Onset, Lasts, Pitch and Gain must be at least 0 and Pan's pos within -1 to 1");
+                out.str(" Hz, gain ").float(*amp).str(", pan ").float(*pos).str(", sweep ").float(*sweep);
+                out.str(": expected finite values, nonnegative onset, duration, pitch and gain, pan within -1 to 1");
+            }
+            VideoError::BadMark { path, start, exit, limit } => {
+                out.show(path).str(": BlazeMark start ").float(*start).str(", exit ").float(*exit);
+                out.str(": expected finite times and fire duration within ").float(*limit).str(" s");
+            }
+            VideoError::FireTooLong { path, dur, limit } => {
+                out.show(path).str(": fire duration ").float(*dur).str(" s exceeds ").float(*limit).str(" s");
+            }
+            VideoError::WavTooLong { seconds, rate } => {
+                out.float(*seconds).str(" s at ").int(*rate).str(" Hz exceeds the 32-bit stereo WAV size limit");
             }
             VideoError::ManyMarks { paths } => {
                 out.int(paths.len()).str(" BlazeMarks (").join(paths.iter(), ", ").str("): the soundtrack follows one");
@@ -262,7 +275,8 @@ impl Stage {
             return Err(VideoError::BadVideo { scene, video });
         }
         let (pw, ph) = (video.width * video.scale, video.height * video.scale);
-        if [pw, ph].iter().any(|&x| x < 2.0 || x >= i32::MAX as f32 || x.fract() != 0.0 || x as u32 % 2 != 0) {
+        // Match harness-native-render's crate-private gpu::TEXTURE_EDGE before allocating audio.
+        if [pw, ph].iter().any(|&x| !(2.0..=16_384.0).contains(&x) || x.fract() != 0.0 || x as u32 % 2 != 0) {
             return Err(VideoError::OddPixels { scene, video, pw, ph });
         }
         let mut painter = Painter::new(PainterOpts {
@@ -281,6 +295,9 @@ impl Stage {
         use harness_native_ui_text_api::{BlazeMark, Text};
         use harness_native_ui_timeline_api::{Gain, GlyphsIn, Lasts, Onset, Pan, Pitch, Sound, Voice};
         let alloc = self.alloc;
+        // Fire renders its full duration before mixing. Allow the score's 6.2 s
+        // burn-out tail beyond the clip, including on clips shorter than a note.
+        let fire_limit = self.video.seconds + 6.2;
         let mut marks = OwnVec::new_in(alloc);
         self.world.new_query::<&BlazeMark>().each_entity(|e, m| marks.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), *m)));
         // Each glyph that arrives (a `GlyphsIn`) rings as it does, in time order.
@@ -306,8 +323,17 @@ impl Stage {
             let freq = e.try_get::<&Pitch>(|p| p.hz).unwrap_or(0.0);
             let amp = e.try_get::<&Gain>(|g| g.amp).unwrap_or(0.0);
             let Pan { pos, sweep } = e.try_get::<&Pan>(|p| *p).unwrap_or_default();
-            if !(o.at >= 0.0 && dur >= 0.0 && amp >= 0.0 && freq >= 0.0 && (-1.0..=1.0).contains(&pos)) && bad.is_none() {
-                bad = Some(VideoError::BadSound { path: blaze_text::text_in(alloc, |o| o.show(&e.path())), at: o.at, dur, freq, amp, pos });
+            if bad.is_some() {
+                return;
+            }
+            if [o.at, dur, amp, freq].iter().any(|v| !v.is_finite() || *v < 0.0)
+                || !(-1.0..=1.0).contains(&pos) || !sweep.is_finite() {
+                bad = Some(VideoError::BadSound { path: blaze_text::text_in(alloc, |o| o.show(&e.path())), at: o.at, dur, freq, amp, pos, sweep });
+                return;
+            }
+            if s.voice == Voice::Fire && dur > fire_limit {
+                bad = Some(VideoError::FireTooLong { path: blaze_text::text_in(alloc, |o| o.show(&e.path())), dur, limit: fire_limit });
+                return;
             }
             let voice = match s.voice {
                 Voice::Bell => V::Bell,
@@ -331,7 +357,18 @@ impl Stage {
         }
         let mark = match marks.as_slice() {
             [] => None,
-            [(_, m)] => Some((m.start, (m.exit > m.start).then_some(m.exit))),
+            [(path, m)] => {
+                let exit = (m.exit > m.start).then_some(m.exit);
+                // Match sound::score, including the extra fade after an explicit exit.
+                let lit = m.start + harness_native_blaze::mark::IGNITE_AT;
+                let burns = exit.map_or(self.video.seconds, |t| t + 0.6) - lit;
+                if !m.start.is_finite() || !m.exit.is_finite() || m.start.abs() > fire_limit
+                    || m.exit.abs() > fire_limit || burns > fire_limit
+                {
+                    return Err(VideoError::BadMark { path: path.clone(), start: m.start, exit: m.exit, limit: fire_limit });
+                }
+                Some((m.start, exit))
+            }
             _ => {
                 let mut paths = OwnVec::with_capacity_in(marks.len(), alloc);
                 for (p, _) in marks {
@@ -591,7 +628,9 @@ impl core::fmt::Display for Entry {
 
 #[cfg(target_os = "macos")]
 fn main() -> Exit {
-    bstd::entry::run_with_heap(Os::process(), run)
+    // Setup, final writer drain and NSError formatting also create autoreleased
+    // objects, outside the inner per-frame pools.
+    bstd::entry::run_with_heap(Os::process(), |cx, io, heap| objc2::rc::autoreleasepool(|_| run(cx, io, heap)))
 }
 
 /// The grants out of `io` (the arguments, standard error, the file tree and the clock) and the heap, then the command;
@@ -641,6 +680,11 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     let want = match want {
         Want::Frames(frames) => frames,
         Want::Audio(path) => {
+            // Match soundtrack's f32-to-frame conversion before allocating the mix.
+            // wav_header stores 36 + 4 * frames in a 32-bit RIFF size field.
+            if (v.seconds * SR as f32) as usize > ((u32::MAX - 36) / 4) as usize {
+                return Err(VideoError::WavTooLong { seconds: v.seconds, rate: SR });
+            }
             let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
             let wav = with alloc = alloc { harness_native_blaze::sound::wav_in(SR, &sound) };
             let written = write_file(cx, fs, path, wav.as_slice(), alloc);

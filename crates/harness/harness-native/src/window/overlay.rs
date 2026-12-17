@@ -144,9 +144,10 @@ define_class!(
 );
 
 impl OverlayView {
-    fn new(mtm: MainThreadMarker, main: Retained<HarnessView>, frame: NSRect) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, main: Retained<HarnessView>, frame: NSRect) -> Option<Retained<Self>> {
         let this = Self::alloc(mtm).set_ivars(OverlayIvars { main });
-        // SAFETY: initWithFrame: is NSView's designated initialiser.
+        // SAFETY: the main-thread allocation has its ivars set before NSView's
+        // designated NSRect initializer consumes it. Propagate nil to prepare.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
@@ -205,6 +206,18 @@ impl Overlays {
         }
         let mut out = Vec::with_capacity(floats.len()); // alloc: one drawable per open overlay, a frame
         for f in floats {
+            let z = f64::from(zoom);
+            // Reject invalid layout before giving AppKit a frame.
+            if !zoom.is_finite() || zoom <= 0.0 || !backing.is_finite() || backing <= 0.0
+                || !f.rect.iter().all(|v| v.is_finite())
+                || f.rect[2] <= 0.0 || f.rect[3] <= 0.0
+                || (f.glass && (!f.plate.iter().all(|v| v.is_finite()) || f.plate[2] < 0.0 || f.plate[3] < 0.0
+                    || !f.radius.is_finite() || f.radius < 0.0 || !f.alpha.is_finite()))
+            {
+                eprintln!("harness-native: overlay {}: invalid geometry for Metal layer", f.id);
+                out.push(None);
+                continue;
+            }
             let at = match self.panels.iter().position(|p| p.id == f.id) {
                 Some(i) => i,
                 None => match self.panels.iter().position(|p| p.id == 0 && !p.shown).or_else(|| self.panels.iter().position(|p| p.id == 0)) {
@@ -213,19 +226,35 @@ impl Overlays {
                         i
                     }
                     None => {
-                        let p = self.make(mtm, f.id);
+                        let Some(p) = self.make(mtm, f.id) else {
+                            eprintln!("harness-native: overlay {}: view initialization returned nil", f.id);
+                            out.push(None);
+                            continue;
+                        };
                         self.panels.push(p);
                         self.panels.len() - 1
                     }
                 },
             };
-            let z = f64::from(zoom);
             // The rect in the main view's points (window points: view points at the zoom), then on the screen.
             let local = NSRect::new(
                 NSPoint::new(f64::from(f.rect[0]) * z, f64::from(f.rect[1]) * z),
                 NSSize::new(f64::from(f.rect[2]) * z, f64::from(f.rect[3]) * z),
             );
             let frame = window.convertRectToScreen(self.main.convertRect_toView(local, None));
+            let pixels = CGSize::new(
+                (frame.size.width * f64::from(backing)).round().max(1.0),
+                (frame.size.height * f64::from(backing)).round().max(1.0),
+            );
+            // Apply the renderer's maximum 2D texture edge to the actual window conversion.
+            if !frame.origin.x.is_finite() || !frame.origin.y.is_finite()
+                || !(frame.size.width > 0.0 && frame.size.height > 0.0)
+                || pixels.width > 16_384.0 || pixels.height > 16_384.0
+            {
+                eprintln!("harness-native: overlay {}: invalid screen frame or drawable size", f.id);
+                out.push(None);
+                continue;
+            }
             let p = &mut self.panels[at];
             // Help is visually present but never a native input surface. Reused menu panels restore input here.
             p.panel.setIgnoresMouseEvents(f.ignores_mouse);
@@ -251,10 +280,6 @@ impl Overlays {
                 p.frame = frame;
                 p.panel.setFrame_display(frame, false);
             }
-            let pixels = CGSize::new(
-                (frame.size.width * f64::from(backing)).round().max(1.0),
-                (frame.size.height * f64::from(backing)).round().max(1.0),
-            );
             if p.pixels != pixels {
                 p.pixels = pixels;
                 p.layer.setContentsScale(f64::from(backing));
@@ -278,6 +303,8 @@ impl Overlays {
         for (f, &drawn) in floats.iter().zip(drawn) {
             let Some(p) = self.panels.iter_mut().find(|p| p.id == f.id) else { continue };
             if !drawn {
+                // A reused panel may still display the previous overlay and intercept its clicks.
+                p.id = 0;
                 continue;
             }
             if !p.shown {
@@ -312,7 +339,7 @@ impl Overlays {
             || self.panels.iter().any(|p| p.shown && !p.panel.ignoresMouseEvents() && p.panel.windowNumber() == top)
     }
 
-    fn make(&self, mtm: MainThreadMarker, id: u64) -> Panel {
+    fn make(&self, mtm: MainThreadMarker, id: u64) -> Option<Panel> {
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
@@ -338,7 +365,7 @@ impl Overlays {
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
         panel.setAcceptsMouseMovedEvents(true);
-        let view = OverlayView::new(mtm, self.main.clone(), rect);
+        let view = OverlayView::new(mtm, self.main.clone(), rect)?;
         view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&*self.device));
@@ -386,7 +413,7 @@ impl Overlays {
         content.addSubview(&glass);
         content.addSubview(&view);
         panel.setContentView(Some(&content));
-        Panel {
+        Some(Panel {
             id,
             panel,
             glass,
@@ -395,7 +422,7 @@ impl Overlays {
             shown: false,
             frame: NSRect::ZERO,
             pixels: CGSize::new(0.0, 0.0),
-        }
+        })
     }
 }
 

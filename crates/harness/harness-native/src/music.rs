@@ -156,6 +156,11 @@ impl Voice {
     fn next(&mut self, noise: f32) -> (f32, bool) {
         let i = &*self.inst;
         let t = self.t as f32 / SR;
+        // A scene can request a hold that saturates the u32 sample counter.
+        // Retire that voice at the last representable sample.
+        if self.t == u32::MAX {
+            return (0.0, true);
+        }
         self.t += 1;
         self.phase += TAU * (self.freq + i.drop * (-t * i.drop_rate).exp()) / SR;
         if self.phase > TAU * 4096.0 {
@@ -492,9 +497,12 @@ impl Band {
 
     /// The pitch of step `degree` of `scale` (past its end: the octaves above; below 0: those below), `octave` up, in
     /// the key `transpose` semitones from A.
-    fn pitch(scale: &[i32], degree: i32, octave: i32, transpose: i32) -> f32 {
-        let n = scale.len().max(1) as i32;
-        let semis = transpose + scale.get(degree.rem_euclid(n) as usize).copied().unwrap_or(0) + 12 * (degree.div_euclid(n) + octave);
+    fn pitch(scale: &[i32], degree: i64, octave: i32, transpose: i32) -> f32 {
+        // Scene values span i32. Widen before adding degrees and octaves,
+        // including the extra scale length used by arpeggios.
+        let n = scale.len().max(1) as i64;
+        let offset = scale.get(degree.rem_euclid(n) as usize).copied().unwrap_or(0);
+        let semis = i64::from(transpose) + i64::from(offset) + 12 * (degree.div_euclid(n) + i64::from(octave));
         ROOT * 2f32.powf(semis as f32 / 12.0)
     }
 
@@ -582,10 +590,10 @@ impl Band {
             return;
         }
         let (step, bar) = (self.step, self.bar);
-        let root = self.chords[bar % self.chords.len()];
+        let root = i64::from(self.chords[bar % self.chords.len()]);
         let chord = [root, root + 2, root + 4];
         let beat = 60.0 / self.tempo.max(30.0);
-        let len = self.scale.len() as i32;
+        let len = self.scale.len() as i64;
         let key = self.songs.get(self.song).map_or(0, |s| s.transpose);
         for k in 0..self.players.len() {
             let (role, on, chance) = {
@@ -616,10 +624,10 @@ impl Band {
                 }
                 Role::Root => notes[0] = Some((Self::pitch(&self.scale, root, part.octave, key), part.pan)),
                 Role::Arp => {
-                    let d = chord[p.n % 3] + len * ((p.n / 3) % 2) as i32;
+                    let d = chord[p.n % 3] + len * ((p.n / 3) % 2) as i64;
                     notes[0] = Some((Self::pitch(&self.scale, d, part.octave, key), if p.n % 2 == 0 { -0.35 } else { 0.35 }));
                 }
-                Role::Motif => notes[0] = motif.map(|d| (Self::pitch(&self.scale, root + i32::from(d), part.octave, key), part.pan)),
+                Role::Motif => notes[0] = motif.map(|d| (Self::pitch(&self.scale, root + i64::from(d), part.octave, key), part.pan)),
                 Role::Sparkle => notes[0] = Some((Self::pitch(&self.scale, chord[pick], part.octave, key), part.pan + pick as f32 * 0.5 - 0.5)),
                 Role::Hit => notes[0] = Some((part.hz, part.pan)),
             }
@@ -647,7 +655,7 @@ impl Band {
                 self.step += 1;
                 if self.step == STEPS {
                     self.step = 0;
-                    self.bar += 1;
+                    self.bar = self.bar.wrapping_add(1);
                 }
             }
             self.wait -= 1.0;

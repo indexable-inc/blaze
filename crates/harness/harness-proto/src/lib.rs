@@ -24,6 +24,7 @@
 //! The kernel mirrors these types once, in `mcp/src/wire.ts`, and `mcp/src/wire.test.ts` round-trips this crate's
 //! fixtures (`fixtures/`, checked by this crate's `fixtures_are_current` test) through it byte for byte.
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]

@@ -289,6 +289,8 @@ pub trait Access: sealed::Access {
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut Self::C>;
     /// # Safety
     /// `p` must point to a live `Self::C` that outlives `'x` without conflicting borrows.
+    // SAFETY: the raw pointer carries no lifetime. The query scope must cover
+    // 'x and enforce the borrow mode indicated by MUT.
     unsafe fn out<'x>(p: *mut Self::C) -> Self::Out<'x>;
 }
 
@@ -316,6 +318,8 @@ impl<T: ComponentId> Access for &T {
         (!p.is_null()).then_some(p.cast())
     }
 
+    // SAFETY: inherited storage may be shared by several entities. This
+    // projection only reads it and requires writers to stay excluded.
     unsafe fn out<'x>(p: *mut T) -> &'x T {
         // SAFETY: the caller guarantees an initialized, aligned T that stays
         // live and shared without conflicting access for 'x.
@@ -347,6 +351,8 @@ impl<T: ComponentId> Access for &mut T {
         (!p.is_null()).then_some(p.cast())
     }
 
+    // SAFETY: only an exclusive lookup can supply this pointer. A shared
+    // inherited lookup cannot be upgraded by casting its result.
     unsafe fn out<'x>(p: *mut T) -> &'x mut T {
         // SAFETY: the caller guarantees an initialized, aligned T with
         // exclusive access through this pointer for 'x.
