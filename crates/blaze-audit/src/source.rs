@@ -19,8 +19,8 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, string::String, string::ToString, vec::Vec};
-use alloc::alloc::Global;
+use alloc::{borrow::ToOwned, string::String, string::ToString};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use core::fmt;
 
 use blaze_fetch::{Algo, Digest};
@@ -188,10 +188,12 @@ pub(crate) fn package_order<'a>(a: &LockPackage<'a>, b: &LockPackage<'a>) -> cor
         .then_with(|| a.source_text.as_str().cmp(b.source_text.as_str()))
 }
 
-pub(crate) fn ordered_packages<'s, 'a>(lock: &'s Lock<'a>) -> Vec<(usize, &'s LockPackage<'a>)> {
-    let mut packages: Vec<_> = lock.packages.iter().enumerate().collect();
+pub(crate) fn ordered_packages<'s, 'a>(lock: &'s Lock<'a>) -> Vec<(usize, &'s LockPackage<'a>)>
+using alloc: Alloc<'_> {
+    let mut packages = crate::scratch(alloc);
+    packages.extend_from_iter(lock.packages.iter().enumerate());
     packages.sort_by(|(_, a), (_, b)| package_order(a, b));
-    packages
+    LinearGuard::dismiss(packages)
 }
 
 /// Every source of `lock` and every outside path dependency, checked: the refusals, and the
@@ -202,8 +204,9 @@ pub fn check(
     pins: &SourcePins,
     settings: &Settings,
     trees: &mut dyn Trees,
-) -> (Vec<PinRefused, Global>, Vec<Pinned, Global>) {
-    check_packages(&ordered_packages(lock), outside, pins, settings, trees)
+) -> (Vec<PinRefused>, Vec<Pinned>) using alloc: Alloc<'_> {
+    let packages = LinearGuard::new(ordered_packages(lock), |v: Vec<_>| v.drop_with(alloc));
+    check_packages(&packages, outside, pins, settings, trees)
 }
 
 pub(crate) fn check_packages(
@@ -212,9 +215,9 @@ pub(crate) fn check_packages(
     pins: &SourcePins,
     settings: &Settings,
     trees: &mut dyn Trees,
-) -> (Vec<PinRefused, Global>, Vec<Pinned, Global>) {
-    let mut refused = Vec::new_in(Global);
-    let mut passed = Vec::new_in(Global);
+) -> (Vec<PinRefused>, Vec<Pinned>) using alloc: Alloc<'_> {
+    let mut refused = crate::scratch(alloc);
+    let mut passed = crate::scratch(alloc);
     for &(_, package) in packages {
         let name = package.name.as_str();
         match &package.source {
@@ -273,8 +276,8 @@ pub(crate) fn check_packages(
         }
     }
     refused.sort_by(|a, b| (a.package(), a.to_string()).cmp(&(b.package(), b.to_string())));
-    refused.dedup();
+    refused.dedup_with(drop);
     passed.sort();
-    passed.dedup();
-    (refused, passed)
+    passed.dedup_with(drop);
+    (LinearGuard::dismiss(refused), LinearGuard::dismiss(passed))
 }

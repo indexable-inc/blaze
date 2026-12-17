@@ -26,7 +26,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
     let zero_already = analysis
         .crates
         .iter()
-        .filter(|c| c.external_normal_deps().is_empty())
+        .filter(|c| c.external_normal_deps().next().is_none())
         .count();
     let zero_direct = analysis
         .crates
@@ -56,6 +56,16 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
         "- **Bare-primitive domain sites (recommended for `bstd::newtype::newtype!` / `bstd::id::id!`)**: {}\n",
         analysis.total_newtype_candidates
     ));
+
+    if analysis.crates.iter().any(|c| !c.advisories.is_empty()) {
+        append_line(&mut out, format_args!("## blaze-2026.11 migration advisories\n"));
+        for site in analysis.crates.iter().flat_map(|c| &c.advisories) {
+            append_line(&mut out, format_args!(
+                "- `{}:{}` [{}] {}", site.file, site.line, site.rule, site.detail
+            ));
+        }
+        out.push('\n');
+    }
 
     // External dependency table sorted by usage count.
     let mut deps: Vec<(&String, &alloc::collections::BTreeSet<String>)> =
@@ -109,12 +119,11 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
     }
 
     // Custom proc-macro crates.
-    let pm_crates: Vec<&crate::analyze::CrateAnalysis> = analysis
+    let mut pm_crates = analysis
         .crates
         .iter()
-        .filter(|c| c.is_proc_macro || !c.proc_macro_entries.is_empty())
-        .collect();
-    if !pm_crates.is_empty() {
+        .filter(|c| c.is_proc_macro || !c.proc_macro_entries.is_empty()).peekable();
+    if pm_crates.peek().is_some() {
         append_line(&mut out, format_args!("## Custom Proc-Macro Crates -> `comptime` / `const` Reflection\n"));
         for c in pm_crates {
             append_line(&mut out, format_args!("- **`{}`** (`{}`): {} entry point(s)", c.name, c.manifest_path, c.proc_macro_entries.len()));
@@ -134,12 +143,11 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
     }
 
     // C / C++ interop crates (`bindgen`, `cc`, `cmake`, `cxx`, `autocxx`, `pkg-config`).
-    let c_crates: Vec<(&crate::analyze::CrateAnalysis, &crate::analyze::CInteropInfo)> = analysis
+    let mut c_crates = analysis
         .crates
         .iter()
-        .filter_map(|c| c.c_interop.as_ref().map(|info| (c, info)))
-        .collect();
-    if !c_crates.is_empty() {
+        .filter_map(|c| c.c_interop.as_ref().map(|info| (c, info))).peekable();
+    if c_crates.peek().is_some() {
         append_line(&mut out, format_args!("## C / C++ Interop Crates -> `blaze::c::import!` / `blaze::cpp::import!`\n"));
         for (c, info) in c_crates {
             let tools: Vec<&str> = info.tools.iter().map(String::as_str).collect();
@@ -164,14 +172,13 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
     }
 
     // Implicit-state structs.
-    let structs: Vec<(&str, &crate::analyze::StructSmCandidate)> = analysis
+    let structs = analysis
         .crates
         .iter()
-        .flat_map(|c| c.struct_sm_candidates.iter().map(move |s| (c.name.as_str(), s)))
-        .collect();
-    if !structs.is_empty() {
-        append_line(&mut out, format_args!("## Implicit-State / Mixed-IO Structs (showing up to 20 of {})\n", structs.len()));
-        for (cname, s) in structs.into_iter().take(20) {
+        .flat_map(|c| c.struct_sm_candidates.iter().map(move |s| (c.name.as_str(), s)));
+    if analysis.total_sm_struct_candidates > 0 {
+        append_line(&mut out, format_args!("## Implicit-State / Mixed-IO Structs (showing up to 20 of {})\n", analysis.total_sm_struct_candidates));
+        for (cname, s) in structs.take(20) {
             append_line(&mut out, format_args!(
                 "- `{cname}::{}` (`{}:{}`): {} (IO fields: {}, phase: {}, bools: {}, options: {})",
                 s.name,
@@ -247,7 +254,7 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
         res.total_newtype_scaffolds
     ));
 
-    let changed: Vec<_> = res
+    let changed = res
         .crate_summaries
         .iter()
         .filter(|s| {
@@ -261,11 +268,10 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
                 || s.added_bstd
                 || !s.added_blaze_crates.is_empty()
                 || s.ast_edits_applied > 0
-        })
-        .collect();
-
-    if !changed.is_empty() {
-        append_line(&mut out, format_args!("## Per-Crate Results ({} touched)\n", changed.len()));
+        });
+    let touched = changed.clone().count();
+    if touched != 0 {
+        append_line(&mut out, format_args!("## Per-Crate Results ({} touched)\n", touched));
         append_line(&mut out, format_args!("| Crate | Ext Deps | Removed | Kept | AST Edits | Sans-IO SMs | Struct Splits | `no_std` |"));
         append_line(&mut out, format_args!("|---|---|---|---|---:|---:|---:|---|"));
         for s in changed {
@@ -286,13 +292,13 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
 
     // Every file whose functions were not lifted, with the refusal that named why: none is
     // dropped from the report (each is a function left as it was written).
-    let refused: Vec<_> = res
+    let refused = res
         .crate_summaries
         .iter()
-        .flat_map(|s| s.refused_lifts.iter().map(move |r| (s.crate_name.as_str(), r)))
-        .collect();
-    if !refused.is_empty() {
-        append_line(&mut out, format_args!("\n## Refused Lifts ({})\n", refused.len()));
+        .flat_map(|s| s.refused_lifts.iter().map(move |r| (s.crate_name.as_str(), r)));
+    let refusals = refused.clone().count();
+    if refusals != 0 {
+        append_line(&mut out, format_args!("\n## Refused Lifts ({})\n", refusals));
         append_line(&mut out, format_args!("| Crate | File | Refusal |"));
         append_line(&mut out, format_args!("|---|---|---|"));
         for (crate_name, r) in refused {
@@ -338,6 +344,16 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
         OwnString::from_str_in("c_interop_crates", alloc),
         analysis.total_c_interop_crates.to_value(alloc),
     );
+
+    let advisories = analysis.crates.iter().flat_map(|c| &c.advisories).map(|site| {
+        let mut entry = Map::new_in(alloc);
+        for (key, text) in [("file", site.file.as_str()), ("rule", site.rule), ("detail", site.detail)] {
+            entry.insert(OwnString::from_str_in(key, alloc), Value::Text(OwnString::from_str_in(text, alloc)));
+        }
+        entry.insert(OwnString::from_str_in("line", alloc), site.line.to_value(alloc));
+        Value::Map(entry)
+    });
+    root.insert(OwnString::from_str_in("advisories", alloc), Value::List(advisories.collect_in(alloc)));
 
     let deps = analysis
         .external_dep_users

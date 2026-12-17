@@ -18,8 +18,8 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
-    vec::Vec,
 };
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use syntax::{AstNode, Edition, SourceFile, ast::{self, HasGenericParams, HasName}};
 
 use crate::{analyze::LineIndex, catalog::EffectKind};
@@ -34,10 +34,6 @@ pub use scaffold::{
     compile_struct_sm, generate_blaze_c_toml_section, generate_c_interop_scaffold,
     generate_comptime_scaffold, write_newtypes_scaffold,
 };
-
-// A block index cannot reach usize::MAX in a Vec<BasicBlock>. Keep the public
-// exhaustive refusal enum compatible while distinguishing unsupported lifts.
-const UNSUPPORTED_BLOCK: usize = usize::MAX;
 
 /// Output of compiling one Rust function into an explicit sans-IO state machine.
 #[derive(Debug, Clone)]
@@ -73,6 +69,8 @@ pub struct SmRefusal {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmRefusalKind {
+    Unsupported { return_type: String },
+    Allocation(AllocFailure),
     /// A path reaches the end of `block` with no value, for a function that returns
     /// `return_type` (not `()`): the machine would have to invent one (it emitted `Ok(())`).
     /// Either the converter lost the body's tail (an effectful `if`/`match` tail whose arm values
@@ -82,20 +80,21 @@ pub enum SmRefusalKind {
 
 impl SmRefusal {
     fn unsupported(fn_name: String, return_type: String) -> Self {
-        Self { fn_name, kind: SmRefusalKind::NoReturn { block: UNSUPPORTED_BLOCK, return_type } }
+        Self { fn_name, kind: SmRefusalKind::Unsupported { return_type } }
     }
 
     pub fn is_unsupported(&self) -> bool {
-        matches!(self.kind, SmRefusalKind::NoReturn { block: UNSUPPORTED_BLOCK, .. })
+        matches!(self.kind, SmRefusalKind::Unsupported { .. })
     }
 }
 
 impl core::fmt::Display for SmRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if self.is_unsupported() {
-            return write!(f, "`{}` is not lifted: no faithful state machine for this source", self.fn_name);
-        }
         match &self.kind {
+            SmRefusalKind::Unsupported { .. } => {
+                write!(f, "`{}` is not lifted: no faithful state machine for this source", self.fn_name)
+            }
+            SmRefusalKind::Allocation(cause) => write!(f, "cannot store machine for `{}`: {cause}", self.fn_name),
             SmRefusalKind::NoReturn { block, return_type } => write!(
                 f,
                 "`{}` is not lifted: a path reaches the end of block {block} with no `{return_type}` to return",
@@ -109,18 +108,23 @@ impl core::error::Error for SmRefusal {}
 
 /// Compile every effectful / async / IO function in `source` (or one named `only_fn`). A
 /// function the converter cannot lift faithfully refuses the file ([`SmRefusal`]).
-pub fn compile_file_functions(source: &str, only_fn: Option<&str>) -> Result<Vec<CompiledStateMachine>, SmRefusal> {
+pub fn compile_file_functions<'a>(
+    source: &str,
+    only_fn: Option<&str>,
+) -> Result<LinearGuard<Vec<CompiledStateMachine>, impl FnOnce(Vec<CompiledStateMachine>) + 'a>, SmRefusal>
+using alloc: Alloc<'a> {
     compile_file_functions_opts(source, only_fn, None, SmAllocMode::PlainAlloc)
 }
 
 /// Compile functions with explicit prefix disambiguation and allocator mode (`bstd::mem::Alloc<'a>`
 /// or plain `alloc`).
-pub fn compile_file_functions_opts(
+pub fn compile_file_functions_opts<'a>(
     source: &str,
     only_fn: Option<&str>,
     name_prefix: Option<&str>,
     alloc_mode: SmAllocMode,
-) -> Result<Vec<CompiledStateMachine>, SmRefusal> {
+) -> Result<LinearGuard<Vec<CompiledStateMachine>, impl FnOnce(Vec<CompiledStateMachine>) + 'a>, SmRefusal>
+using alloc: Alloc<'a> {
     if !crate::source_fits(source) || name_prefix.is_some_and(|prefix| !crate::source_fits(prefix)) {
         return Err(SmRefusal::unsupported("<file>".to_owned(), String::new()));
     }
@@ -139,7 +143,7 @@ pub fn compile_file_functions_opts(
 
     // A shared prefix or repeated signatures can amplify a small input file.
     let mut remaining = crate::MAX_SOURCE_BYTES;
-    let mut out = Vec::new();
+    let mut out = LinearGuard::new(Vec::new(), move |v: Vec<CompiledStateMachine>| v.drop_with(alloc));
     for node in root.syntax().descendants() {
         if let Some(func) = ast::Fn::cast(node) {
             let Some(name) = func.name().map(|n| n.text().to_string()) else {
@@ -159,7 +163,10 @@ pub fn compile_file_functions_opts(
                     remaining = remaining.checked_sub(code.len())
                         .ok_or_else(|| SmRefusal::unsupported(name.clone(), String::new()))?;
                 }
-                out.push(compiled);
+                out.try_push(compiled).map_err(|failure| SmRefusal {
+                    fn_name: name,
+                    kind: SmRefusalKind::Allocation(failure.why),
+                })?;
             }
         }
     }

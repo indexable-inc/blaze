@@ -28,6 +28,22 @@ fn chosen(files: &[&str], env: RustflagsEnv<'_>, atoms: &[(&str, Option<&str>)],
 
 const BUILD: &str = "[build]\nrustflags = [\"--cfg=tokio_unstable\"]\n";
 
+#[test]
+fn merged_lists_keep_argument_order_and_free_partial_values() {
+    let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    {
+        let mut config = RustflagsConfig::new(erased.handle());
+        config.read("a", "[build]\nrustflags='first'\n[target.t]\nrustflags=['a']").unwrap();
+        config.read("b", "[build]\nrustflags='second'\n[target.t]\nrustflags=['b', 'c']").unwrap();
+        assert!(matches!(config.read("c", "[target.t]\nrustflags='mixed'"), Err(RustflagsError::Mixed { .. })));
+        assert!(matches!(config.read("d", "[target.t]\nrustflags=['partial', 1]"), Err(RustflagsError::NotFlags { .. })));
+        let chosen = choose(&config, RustflagsEnv::default(), "t", &[], LIB, erased.handle()).unwrap();
+        assert!(chosen.not_applied.iter().map(|flag| flag.as_str()).eq(["a", "b", "c"]));
+    }
+    counting.assert_empty();
+}
+
 /// ORACLE: `[build] rustflags` reaches the unit's cfg. CONTROL (rule 23): the same file with
 /// `--cfg=other` gives `other` and not `tokio_unstable`, so the atom is the flag's. TWIN, no
 /// config: nothing.

@@ -472,7 +472,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
                 },
                 QuestionOption {
                     key: "declarative_macro".to_owned(),
-                    label: "Plan a manual rewrite using `macro_rules!` and `const` assertions".to_owned(),
+                    label: "Plan a manual rewrite using `comptime fn(...) -> type`, `#[blaze::reflect]` and `inline for`".to_owned(),
                     impact: "Skip the reflection scaffold. The converter does not generate declarative macros.".to_owned(),
                     recommended: false,
                 },

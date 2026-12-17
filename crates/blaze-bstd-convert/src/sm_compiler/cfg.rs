@@ -1,6 +1,6 @@
 //! Reachability and expansion bounds for synchronous paths through the graph.
 
-use alloc::{collections::BTreeSet, vec, vec::Vec};
+use alloc::{collections::BTreeSet, vec};
 
 use super::{BlockId, SmCfg, Terminator};
 
@@ -44,7 +44,6 @@ pub(super) fn emission_plan(cfg: &SmCfg) -> Option<BTreeSet<BlockId>> {
         }
     }
     let mut copies = vec![0usize; cfg.blocks.len()];
-    let mut next = Vec::new();
     while let Some((id, exiting)) = pending.pop() {
         if exiting {
             active.remove(&id);
@@ -57,27 +56,19 @@ pub(super) fn emission_plan(cfg: &SmCfg) -> Option<BTreeSet<BlockId>> {
                 return None;
             }
             pending.push((id, true));
-            push_sync_succs(&cfg.blocks.get(id.0)?.term, &mut next);
-            while let Some(to) = next.pop() {
-                pending.push((to, false));
+            // Reverse the successors on the stack so traversal follows source order.
+            match &cfg.blocks.get(id.0)?.term {
+                Terminator::Branch { then_bb, else_bb, .. } => {
+                    pending.push((*else_bb, false));
+                    pending.push((*then_bb, false));
+                }
+                Terminator::Match { arms, .. } => {
+                    pending.extend(arms.iter().rev().map(|(_, to)| (*to, false)));
+                }
+                Terminator::Goto(to) => pending.push((*to, false)),
+                Terminator::Suspend { .. } | Terminator::Return(_) | Terminator::Open => {}
             }
         }
     }
     Some(loops)
-}
-
-fn push_sync_succs(term: &Terminator, stack: &mut Vec<BlockId>) {
-    match term {
-        Terminator::Branch { then_bb, else_bb, .. } => {
-            stack.push(*then_bb);
-            stack.push(*else_bb);
-        }
-        Terminator::Match { arms, .. } => {
-            for (_, b) in arms {
-                stack.push(*b);
-            }
-        }
-        Terminator::Goto(b) => stack.push(*b),
-        Terminator::Suspend { .. } | Terminator::Return(_) | Terminator::Open => {}
-    }
 }

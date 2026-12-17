@@ -12,7 +12,7 @@
 
 use blaze_mem::{Root, RootOpts};
 
-use super::{Entry, Layout, LayoutError, Need, Pass, PackageMetaVars, Units};
+use super::{Layout, LayoutError, Need, Pass, PackageMetaVars, Units};
 
 /// The test's root heap, made at its top; every table read borrows it.
 fn root() -> Root {
@@ -33,24 +33,7 @@ fn read<'r>(root: &'r Root, files: &[(&'static str, &'static str)], start: &str)
                             let text = files.iter().find(|(p, _)| *p == path.as_str()).map(|(_, t)| *t);
                             layout.manifest(path, text)?;
                         }
-                        Need::Listing(dir) => {
-                            let mut out: std::vec::Vec<Entry<'static>> = std::vec::Vec::new();
-                            for &(path, _) in files {
-                                let rest: Option<&'static str> = match dir.is_empty() {
-                                    true => Some(path),
-                                    false => path.strip_prefix(dir.as_str()).and_then(|rest| rest.strip_prefix('/')),
-                                };
-                                let Some(rest) = rest else { continue };
-                                let (name, is_dir) = match rest.find('/') {
-                                    Some(i) => (&rest[..i], true),
-                                    None => (rest, false),
-                                };
-                                if !out.iter().any(|entry| entry.name == name) {
-                                    out.push(Entry { name, is_dir });
-                                }
-                            }
-                            layout.listing(dir, if out.is_empty() { None } else { Some(out.as_slice()) });
-                        }
+                        Need::Listing(dir) => super::tests::answer_listing(&mut layout, files, dir),
                     }
                 }
             }
@@ -181,8 +164,7 @@ fn exclusions_match_segments_and_literal_members_win() {
         "[workspace]\nmembers = ['crates/*', 'crates/*', 'crates/a']\nexclude = ['crates/[ab]', 'crates/[ab]']\n",
     );
     let units = read(&root, &files, "").unwrap_or_else(|e| panic!("{e}"));
-    let names: std::vec::Vec<_> = units.members.iter().map(|member| member.name.as_str()).collect();
-    assert_eq!(names, ["a", "c"]);
+    assert!(units.members.iter().map(|member| member.name.as_str()).eq(["a", "c"]));
     files[0] = ("Cargo.toml", "[workspace]\nexclude = ['../*']\n");
     assert!(matches!(read(&root, &files, ""), Err(LayoutError::OutsideAnchor { .. })));
 }

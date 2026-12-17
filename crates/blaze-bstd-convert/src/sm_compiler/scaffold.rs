@@ -28,15 +28,15 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
 
     // The generated sibling module cannot see private aliases, source
     // lifetimes or generic parameters. Let the caller supply those types.
-    let mut params = Vec::new();
-    let field_type = |ty: &str, params: &mut Vec<String>| {
+    let mut params = 0usize;
+    let field_type = |ty: &str, params: &mut usize| {
         if matches!(ty, "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
             | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
         {
             return String::from(ty);
         }
-        let param = format!("T{}", params.len());
-        params.push(param.clone());
+        let param = format!("T{params}");
+        *params += 1;
         param
     };
     let mut active = String::new();
@@ -47,15 +47,25 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         let inner = ty.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')).unwrap_or(ty);
         format_into(&mut active, format_args!("        {field}: Option<{}>, // {}\n", field_type(inner, &mut params), comment_text(ty)));
     }
-    let generics = |names: &[String]| {
-        if names.is_empty() { String::new() } else { format!("<{}>", names.join(", ")) }
+    let generics = |types: usize, handles: usize| {
+        let mut names = String::new();
+        for (prefix, count) in [('T', types), ('H', handles)] {
+            for index in 0..count {
+                names.push_str(if names.is_empty() { "<" } else { ", " });
+                format_into(&mut names, format_args!("{prefix}{index}"));
+            }
+        }
+        if !names.is_empty() {
+            names.push('>');
+        }
+        names
     };
-    let state = generics(&params);
+    let state = generics(params, 0);
     let mut fields = String::new();
     for (field, ty) in &cand.other_fields {
         format_into(&mut fields, format_args!("    pub {field}: {}, // {}\n", field_type(ty, &mut params), comment_text(ty)));
     }
-    let core = generics(&params);
+    let core = generics(params, 0);
     format_into(&mut out, format_args!("pub enum {name}State{state} {{\n"));
     out.push_str("    Init,\n");
     if !cand.phase_fields.is_empty() || !cand.bool_flag_fields.is_empty() || !cand.option_fields.is_empty() {
@@ -117,17 +127,16 @@ pub fn compile_struct_sm(cand: &StructSmCandidate) -> String {
         format_into(&mut out, format_args!("/// Thin `bstd` driver owning only the live IO handles separated from `{name}Core`.\n"));
         // Keep the original handle spelling as guidance only. The source
         // socket/file types can be std-only or depend on private imports.
-        let handles: Vec<String> = (0..cand.io_fields.len()).map(|i| format!("H{i}")).collect();
-        params.extend(handles.iter().cloned());
-        format_into(&mut out, format_args!("pub struct {name}Driver{} {{\n", generics(&params)));
+        let driver = generics(params, cand.io_fields.len());
+        format_into(&mut out, format_args!("pub struct {name}Driver{driver} {{\n"));
         let mut core_field = String::from("core");
         while cand.io_fields.iter().any(|(field, _)| field.trim_start_matches("r#") == core_field.as_str()) {
             core_field.push('_');
         }
         format_into(&mut out, format_args!("    pub {core_field}: {name}Core{core},\n"));
-        for ((fname, fty), handle) in cand.io_fields.iter().zip(handles) {
+        for (index, (fname, fty)) in cand.io_fields.iter().enumerate() {
             format_into(&mut out, format_args!("    // Migrate `{}` to its `bstd` handle (`bstd::net::Conn`, `bstd::clock::Instant`, `bstd::fs::File`).\n", comment_text(fty)));
-            format_into(&mut out, format_args!("    pub {fname}: {handle},\n"));
+            format_into(&mut out, format_args!("    pub {fname}: H{index},\n"));
         }
         out.push_str("}\n");
     }
@@ -204,32 +213,35 @@ pub fn generate_blaze_c_toml_section(info: &CInteropInfo) -> String {
     let mut out = String::new();
     use crate::rewrite::toml_string;
     out.push_str("[package.metadata.blaze.c]\n");
-    if !info.source_files.is_empty() {
-        let items: Vec<String> = info.source_files.iter().map(|s| toml_string(s)).collect();
-        format_into(&mut out, format_args!("sources = [{}]\n", items.join(", ")));
-    } else if info.is_cpp {
-        out.push_str("# sources = [\"vendor/**/*.cc\"]\n");
-    } else {
-        out.push_str("# sources = [\"vendor/**/*.c\"]\n");
+    if info.source_files.is_empty() {
+        let ext = if info.is_cpp { "cc" } else { "c" };
+        format_into(&mut out, format_args!("# sources = [\"vendor/**/*.{ext}\"]\n"));
     }
-    if !info.include_dirs.is_empty() {
-        let items: Vec<String> = info.include_dirs.iter().map(|s| toml_string(s)).collect();
-        format_into(&mut out, format_args!("include = [{}]\n", items.join(", ")));
+    for (key, values) in [("sources", &info.source_files), ("include", &info.include_dirs)] {
+        if let Some((first, rest)) = values.split_first() {
+            format_into(&mut out, format_args!("{key} = [{}", toml_string(first)));
+            for value in rest {
+                out.push_str(", ");
+                out.push_str(&toml_string(value));
+            }
+            out.push_str("]\n");
+        }
     }
     if !info.defines.is_empty() {
         // Callers may construct CInteropInfo directly. Match the analyzer's
         // first-definition rule so inline TOML keys remain unique.
         let mut seen = BTreeSet::new();
-        let pairs: Vec<String> = info
-            .defines
-            .iter()
-            .filter(|(key, _)| seen.insert(key.as_str()))
-            .map(|(k, v)| {
-                let val = v.as_deref().unwrap_or("1");
-                format!("{} = {}", toml_string(k), toml_string(val))
-            })
-            .collect();
-        format_into(&mut out, format_args!("define = {{ {} }}\n", pairs.join(", ")));
+        out.push_str("define = { ");
+        for (key, value) in &info.defines {
+            if seen.insert(key.as_str()) {
+                if seen.len() > 1 {
+                    out.push_str(", ");
+                }
+                let val = value.as_deref().unwrap_or("1");
+                format_into(&mut out, format_args!("{} = {}", toml_string(key), toml_string(val)));
+            }
+        }
+        out.push_str(" }\n");
     }
     if let Some(std_flag) = &info.std_flag {
         format_into(&mut out, format_args!("std = {}\n", toml_string(std_flag)));
@@ -243,7 +255,6 @@ pub fn generate_blaze_c_toml_section(info: &CInteropInfo) -> String {
 /// `cc`, `cmake`, `cxx`, `autocxx`, and `pkg-config` `build.rs` scripts (decisions D174 & D176).
 pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> String {
     let mut out = String::new();
-    let tools: Vec<String> = info.tools.iter().map(|tool| comment_text(tool)).collect();
     let crate_name = comment_text(crate_name);
     let macro_name = info.import_macro();
     let lang = if info.is_cpp { "C++" } else { "C" };
@@ -261,9 +272,14 @@ pub fn generate_c_interop_scaffold(crate_name: &str, info: &CInteropInfo) -> Str
         mod_name
     };
 
-    format_into(&mut out, format_args!("//! Hermetic {lang} header import migration for `{crate_name}` (replaces `{}`).\n",
-        tools.join("`, `")
-    ));
+    format_into(&mut out, format_args!("//! Hermetic {lang} header import migration for `{crate_name}` (replaces `"));
+    for (index, tool) in info.tools.iter().enumerate() {
+        if index != 0 {
+            out.push_str("`, `");
+        }
+        out.push_str(&comment_text(tool));
+    }
+    out.push_str("`).\n");
     out.push_str("//! Built on blaze's pinned C/C++ toolchain (`docs/plan/design/c.md`, decisions D174/D176):\n");
     out.push_str("//! - No `build.rs`, no host `libclang`/`bindgen`, and no host `cc`/`cmake`/`pkg-config`.\n");
     out.push_str("//! - Declarations are cached as content-addressed records keyed by the headers read.\n");

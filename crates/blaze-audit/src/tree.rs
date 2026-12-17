@@ -21,12 +21,13 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use alloc::{borrow::ToOwned, string::String, string::ToString, vec::Vec};
+use alloc::{borrow::ToOwned, string::String, string::ToString};
 use alloc::alloc::Global;
 use core::{cmp::Ordering, fmt};
 
 use blaze_fetch::tree::{Entry, listing};
 use blaze_fetch::{Algo, Blake3, Digest};
+use blaze_own::{Alloc, Erased};
 
 pub use blaze_fetch::tree::Kind;
 
@@ -110,7 +111,8 @@ pub fn escapes(path: &str, target: &str) -> bool {
         }
         key.push_str(part);
     }
-    resolves_outside(&key, target, &[(&key, target)])
+    let heap = Erased::new(Global);
+    with alloc = heap.handle() { resolves_outside(&key, target, &[(&key, target)]) }
 }
 
 fn link_order(a: &str, b: &str) -> Ordering {
@@ -128,14 +130,14 @@ fn bad_target(target: &str) -> bool {
 
 /// Expand a link before consuming the suffix that follows it, especially a subsequent
 /// `..`. The listing guarantees no link can occur in the original link's parent path.
-fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
+fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool using alloc: Alloc<'_> {
     if path.is_empty() || path.len() > MOST_PATH_BYTES || path.starts_with('/')
         || path.contains('\\') || path.contains('\0') || bad_target(target)
     {
         return true;
     }
     let mut resolved = String::new();
-    let mut offsets = Vec::new_in(Global);
+    let mut offsets = crate::scratch(alloc);
     let mut parents = path.split('/').filter(|s| !s.is_empty() && *s != ".").peekable();
     while let Some(part) = parents.next() {
         if offsets.len() >= MOST_COMPONENTS || part == ".." || excluded_component(part, resolved.is_empty())
@@ -153,7 +155,7 @@ fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
     }
 
     let mut hops = 1;
-    let mut pending = Vec::new_in(Global);
+    let mut pending = crate::scratch(alloc);
     pending.push((path, target.split('/')));
     while let Some((_, parts)) = pending.last_mut() {
         match parts.next() {
@@ -217,8 +219,10 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
     }
     // Check totals before hashing. A prefix crossing the budget depends on directory order.
     let mut bytes = 0u64;
-    let mut included = Vec::new_in(Global);
-    let mut targets = Vec::new_in(Global);
+    let heap = Erased::new(Global);
+    let alloc = heap.handle();
+    let mut included = crate::scratch(alloc);
+    let mut targets = crate::scratch(alloc);
     for file in files {
         if file.path.len() > MOST_PATH_BYTES || file.path.split('/').nth(MOST_COMPONENTS).is_some() {
             return Err(TreeRefused::Listing("tree path exceeds 4096 bytes or 256 components".to_owned()));
@@ -229,9 +233,11 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
         // Saturate individual lengths like the total. Either overflow exceeds MOST_BYTES.
         let len = u64::try_from(file.bytes.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
-        included.push((file, len));
-        if file.kind == Kind::Link {
-            targets.push((file.path, file.bytes));
+        with alloc = alloc {
+            included.push((file, len));
+            if file.kind == Kind::Link {
+                targets.push((file.path, file.bytes));
+            }
         }
     }
     if bytes > MOST_BYTES {
@@ -242,8 +248,9 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
         return Err(TreeRefused::Listing("symlink target exceeds 4096 bytes".to_owned()));
     }
     targets.sort_unstable_by(|a, b| link_order(a.0, b.0).then_with(|| a.cmp(b)));
-    let mut links = Vec::with_capacity_in(targets.len(), Global);
-    for (path, raw) in targets {
+    let mut links = crate::scratch(alloc);
+    with alloc = alloc { links.reserve_exact(targets.len()); }
+    for &(path, raw) in targets.iter() {
         let target = core::str::from_utf8(raw).map_err(|why| TreeRefused::Escapes {
             path: path.to_owned(),
             target: why.to_string(),
@@ -251,21 +258,25 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
         if bad_target(target) {
             return Err(TreeRefused::Escapes { path: path.to_owned(), target: target.to_owned() });
         }
-        links.push((path, target));
+        with alloc = alloc { links.push((path, target)); }
     }
-    let mut entries: Vec<Entry, Global> = Vec::with_capacity_in(included.len(), Global);
-    for (file, len) in included {
-        entries.push(Entry {
+    drop(targets);
+    let mut entries = crate::scratch(alloc);
+    with alloc = alloc {
+        entries.extend_from_iter(included.iter().map(|&(file, len)| Entry {
             path: file.path.to_owned(),
             kind: file.kind,
             blake3: Blake3::of(file.bytes),
             len,
-        });
+        }));
     }
+    drop(included);
     let listed = listing(&mut entries).map_err(|it| TreeRefused::Listing(it.to_string()))?;
-    for &(path, target) in &links {
-        if resolves_outside(path, target, &links) {
-            return Err(TreeRefused::Escapes { path: path.to_owned(), target: target.to_owned() });
+    with alloc = alloc {
+        for &(path, target) in links.iter() {
+            if resolves_outside(path, target, &links) {
+                return Err(TreeRefused::Escapes { path: path.to_owned(), target: target.to_owned() });
+            }
         }
     }
     Ok(Digest::of(algo, &listed))

@@ -3,8 +3,8 @@
 //! `[package]` (name, edition, targets, dependencies, features), every piece with the byte
 //! range of its line. Nothing here knows another manifest or a file.
 
-use blaze_own::cap::BrandedVec;
-use blaze_own::{Alloc, BTreeMap, BrandedAlloc, LinearGuard, String, Vec};
+use blaze_own::cap::{BrandedVec, Vec as CapVec};
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, DropWith, LinearGuard, String, Vec, replace_linear, take_option};
 use blaze_toml::{Document, Item, Kind, Limits, Origin};
 use edition::PackageEdition;
 
@@ -12,6 +12,11 @@ use super::meta::{AUTHORS, LICENSE_FILE, META_KEYS, README};
 use super::{DepKind, ExtraKind, Feature, LayoutError, ManifestId, Span, Text};
 
 type It<'d, 't, 'id> = Item<'d, 't, 'id>;
+
+/// Keep partially parsed rows owned across every validation exit.
+fn pending_rows<'a, T>(alloc: Alloc<'a>) -> LinearGuard<CapVec<T>, impl FnOnce(CapVec<T>) + 'a> {
+    LinearGuard::new(CapVec::new(), move |rows: CapVec<T>| rows.drop_with(alloc))
+}
 
 /// A single Cargo feature name, without dependency activation or forwarding syntax.
 fn feature_name(name: &str) -> bool {
@@ -24,16 +29,16 @@ fn feature_name(name: &str) -> bool {
 /// What a manifest's `[workspace]` says.
 pub(super) struct RawWorkspace<'a> {
     /// `members`, each with the range of its entry; `None` when the key is absent.
-    pub members: Option<Vec<(Text<'a>, Span), Alloc<'a>>>,
+    pub members: Option<CapVec<(Text<'a>, Span)>>,
     /// Normalized literal prefixes for exclusion. Explicit membership takes precedence.
     prefixes: BTreeMap<Text<'a>, bool, Alloc<'a>>,
     /// Glob suffixes indexed by their literal directory. Each ends with an additional
     /// `/**` so a match on a directory can cover its subtree without rescanning every parent.
-    globs: BTreeMap<Text<'a>, Vec<(Text<'a>, Span), Alloc<'a>>, Alloc<'a>>,
+    globs: BTreeMap<Text<'a>, CapVec<(Text<'a>, Span)>, Alloc<'a>>,
     /// `workspace.package.edition`, read.
     pub edition: Option<PackageEdition>,
     /// Sorted by key once for every inherited edge.
-    dependencies: Vec<RawDep<'a>, Alloc<'a>>,
+    dependencies: CapVec<RawDep<'a>>,
     /// `workspace.package.version`.
     pub version: Option<Text<'a>>,
     /// `workspace.package`'s metadata keys ([`META_KEYS`]' order), each in the form a crate
@@ -41,6 +46,17 @@ pub(super) struct RawWorkspace<'a> {
     pub meta: [Option<Text<'a>>; 8],
     /// `workspace.resolver`, as written, with its line.
     pub resolver: Option<(Text<'a>, Span)>,
+}
+
+impl Drop for RawWorkspace<'_> {
+    fn drop(&mut self) {
+        let alloc = *self.globs.allocator();
+        take_option(&mut self.members).drop_with(alloc);
+        for patterns in self.globs.values_mut() {
+            replace_linear(patterns, CapVec::new()).drop_with(alloc);
+        }
+        replace_linear(&mut self.dependencies, CapVec::new()).drop_with(alloc);
+    }
 }
 
 fn exclusion_pattern<'p, 'a>(pattern: &'p str, at: Span) -> Result<blaze_glob::PathPattern<'p>, LayoutError<'a>> {
@@ -166,6 +182,7 @@ pub(super) struct RawExtra<'a> {
 
 /// What a manifest's `[package]` says.
 pub(super) struct RawPackage<'a> {
+    alloc: Alloc<'a>,
     pub span: Span,
     pub name: Text<'a>,
     pub edition: RawEdition,
@@ -174,16 +191,16 @@ pub(super) struct RawPackage<'a> {
     pub autolib: bool,
     pub autobins: Option<bool>,
     pub lib: Option<RawTarget<'a>>,
-    pub bins: Vec<RawTarget<'a>, Alloc<'a>>,
+    pub bins: CapVec<RawTarget<'a>>,
     /// `autotests`, `autoexamples`, `autobenches` as written.
     pub autotests: Option<bool>,
     pub autoexamples: Option<bool>,
     pub autobenches: Option<bool>,
     /// The `[[test]]`, `[[example]]` and `[[bench]]` tables, in that order, each in written order.
-    pub extras: Vec<RawExtra<'a>, Alloc<'a>>,
-    pub dependencies: Vec<RawDep<'a>, Alloc<'a>>,
+    pub extras: CapVec<RawExtra<'a>>,
+    pub dependencies: CapVec<RawDep<'a>>,
     pub underscored_table: Option<Span>,
-    pub features: Vec<Feature<'a>, Alloc<'a>>,
+    pub features: CapVec<Feature<'a>>,
     pub build: RawBuild<'a>,
     pub links: Option<Text<'a>>,
     pub version: RawVersion<'a>,
@@ -191,6 +208,15 @@ pub(super) struct RawPackage<'a> {
     pub meta: [RawMeta<'a>; 8],
     /// `package.resolver`, as written, with its line.
     pub resolver: Option<(Text<'a>, Span)>,
+}
+
+impl Drop for RawPackage<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bins, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.extras, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.dependencies, CapVec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.features, CapVec::new()).drop_with(self.alloc);
+    }
 }
 
 /// A git dependency's reference.
@@ -490,7 +516,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     fn workspace(&self, ws: It<'_, '_, '_>, root: &str) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
         self.table(ws, "workspace")?;
         let entries = |key: &str, field: &'static str| {
-            let mut out = Vec::new_in(self.alloc);
+            let mut out = pending_rows(self.alloc);
             let mut seen = BTreeMap::new_in(self.alloc);
             if let Some(list) = ws.get(key) {
                 if list.kind() != Kind::Array {
@@ -502,22 +528,31 @@ impl<'s, 'a> Reader<'s, 'a> {
                         return Err(self.expected(entry, field, "a nonempty path"));
                     }
                     if seen.insert(path, ()).is_none() {
-                        out.push((String::from_str_in(path, self.alloc), self.line(entry)));
+                        with alloc = self.alloc { out.push((String::from_str_in(path, self.alloc), self.line(entry))); }
                     }
                 }
             }
             Ok(out)
         };
-        let members = match ws.get("members") {
-            Some(_) => Some(entries("members", "workspace.members")?),
-            None => None,
+        let mut workspace = RawWorkspace {
+            members: None,
+            prefixes: BTreeMap::new_in(self.alloc),
+            globs: BTreeMap::new_in(self.alloc),
+            edition: None,
+            dependencies: CapVec::new(),
+            version: None,
+            meta: core::array::from_fn(|_| None),
+            resolver: None,
         };
-        let mut prefixes = BTreeMap::new_in(self.alloc);
-        let mut globs = BTreeMap::new_in(self.alloc);
+        if ws.get("members").is_some() {
+            workspace.members = Some(LinearGuard::dismiss(entries("members", "workspace.members")?));
+        }
         if ws.get("exclude").is_some() {
-            for (entry, at) in entries("exclude", "workspace.exclude")? {
+            let excluded = entries("exclude", "workspace.exclude")?;
+            for (entry, at) in excluded.iter() {
+                let at = *at;
                 let invalid = || LayoutError::Expected { at, key: "workspace.exclude", kind: "a valid path pattern" };
-                let path = super::join(root, &entry, self.alloc).ok_or(LayoutError::OutsideAnchor { at })?;
+                let path = super::join(root, entry, self.alloc).ok_or(LayoutError::OutsideAnchor { at })?;
                 if let Some(first) = entry.split('/').find(|s| s.contains(['*', '?', '['])) {
                     // Keep the workspace root literal, even when its name contains glob
                     // punctuation. A wildcard followed by `..` must not silently collapse
@@ -531,42 +566,40 @@ impl<'s, 'a> Reader<'s, 'a> {
                     exclusion_pattern(pattern, at)?;
                     let mut subtree = String::from_str_in(pattern, self.alloc);
                     subtree.push_str("/**");
-                    globs.entry(base).or_insert_with(|| Vec::new_in(self.alloc)).push((subtree, at));
+                    with alloc = self.alloc {
+                        workspace.globs.entry(base).or_insert_with(CapVec::new).push((subtree, at));
+                    }
                 } else {
-                    prefixes.insert(path, false);
+                    workspace.prefixes.insert(path, false);
                 }
             }
-            if let Some(entries) = &members {
+            if let Some(entries) = &workspace.members {
                 for (entry, at) in entries.iter() {
                     if !entry.contains(['*', '?', '[']) {
                         let path = super::join(root, entry, self.alloc).ok_or(LayoutError::OutsideAnchor { at: *at })?;
-                        prefixes.insert(path, true);
+                        workspace.prefixes.insert(path, true);
                     }
                 }
             }
         }
-        let mut edition = None;
-        let mut version = None;
-        let mut meta: [Option<Text<'a>>; 8] = core::array::from_fn(|_| None);
         if let Some(package) = ws.get("package") {
             self.table(package, "workspace.package")?;
             if let Some(item) = package.get("edition") {
-                edition = Some(self.edition_value(item)?.0);
+                workspace.edition = Some(self.edition_value(item)?.0);
             }
-            version = self.opt_text(package, "version")?;
-            for (at, (slot, key)) in meta.iter_mut().zip(META_KEYS).enumerate() {
+            workspace.version = self.opt_text(package, "version")?;
+            for (at, (slot, key)) in workspace.meta.iter_mut().zip(META_KEYS).enumerate() {
                 if let Some(item) = package.get(key) {
                     *slot = Some(self.meta_value(item, at, key, root)?);
                 }
             }
         }
-        let mut dependencies = Vec::new_in(self.alloc);
         if let Some(deps) = ws.get("dependencies") {
-            self.deps(deps, "workspace.dependencies", DepKind::Normal, None, &mut dependencies)?;
-            dependencies.sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
+            self.deps(deps, "workspace.dependencies", DepKind::Normal, None, &mut workspace.dependencies)?;
+            workspace.dependencies.sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         }
-        let resolver = self.resolver(ws, "workspace.resolver")?;
-        Ok(RawWorkspace { members, prefixes, globs, edition, dependencies, version, meta, resolver })
+        workspace.resolver = self.resolver(ws, "workspace.resolver")?;
+        Ok(workspace)
     }
 
     /// The metadata key `META_KEYS[at]`'s value `item` in the form a crate reads it (meta.rs):
@@ -663,19 +696,19 @@ impl<'s, 'a> Reader<'s, 'a> {
             Some(lib) => Some(self.target(lib, "lib")?),
             None => None,
         };
-        let mut bins = Vec::new_in(self.alloc);
+        let mut bins = pending_rows(self.alloc);
         if let Some(list) = root.get("bin") {
             if list.kind() != Kind::Array {
                 return Err(self.expected(list, "bin", "an array of tables (`[[bin]]`)"));
             }
             for bin in list.children() {
-                bins.push(self.target(bin, "bin")?);
+                with alloc = self.alloc { bins.push(self.target(bin, "bin")?); }
             }
         }
         let autotests = self.opt_bool(package, "autotests")?;
         let autoexamples = self.opt_bool(package, "autoexamples")?;
         let autobenches = self.opt_bool(package, "autobenches")?;
-        let mut extras = Vec::new_in(self.alloc);
+        let mut extras = pending_rows(self.alloc);
         for kind in ExtraKind::ALL {
             let key = kind.table();
             if let Some(list) = root.get(key) {
@@ -683,12 +716,12 @@ impl<'s, 'a> Reader<'s, 'a> {
                     return Err(self.expected(list, key, "an array of tables (`[[test]]`, `[[example]]`, `[[bench]]`)"));
                 }
                 for table in list.children() {
-                    extras.push(self.extra(table, key, kind)?);
+                    with alloc = self.alloc { extras.push(self.extra(table, key, kind)?); }
                 }
             }
         }
         let mut underscored_table = None;
-        let mut dependencies = Vec::new_in(self.alloc);
+        let mut dependencies = pending_rows(self.alloc);
         self.dep_tables(root, None, &mut underscored_table, &mut dependencies)?;
         if let Some(targets) = root.get("target") {
             self.table(targets, "target")?;
@@ -698,7 +731,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                 self.dep_tables(cfg, Some(&target), &mut underscored_table, &mut dependencies)?;
             }
         }
-        let mut features = Vec::new_in(self.alloc);
+        let mut features = pending_rows(self.alloc);
         if let Some(table) = root.get("features") {
             self.table(table, "features")?;
             // A key can be optional on one platform and mandatory on another. Validate
@@ -729,11 +762,12 @@ impl<'s, 'a> Reader<'s, 'a> {
                         return Err(self.expected(feature, "features", "a feature, dependency/feature, or optional dep:name or name?/feature"));
                     }
                 }
-                features.push(Feature {
+                let row = Feature {
                     name: String::from_str_in(feature.key(), self.alloc),
                     enables,
                     span: self.line(feature),
-                });
+                };
+                with alloc = self.alloc { features.push(row); }
             }
         }
         let build = match package.get("build") {
@@ -764,6 +798,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
         let resolver = self.resolver(package, "package.resolver")?;
         Ok(RawPackage {
+            alloc: self.alloc,
             span,
             name,
             edition,
@@ -771,14 +806,14 @@ impl<'s, 'a> Reader<'s, 'a> {
             autolib,
             autobins,
             lib,
-            bins,
+            bins: LinearGuard::dismiss(bins),
             autotests,
             autoexamples,
             autobenches,
-            extras,
-            dependencies,
+            extras: LinearGuard::dismiss(extras),
+            dependencies: LinearGuard::dismiss(dependencies),
             underscored_table,
-            features,
+            features: LinearGuard::dismiss(features),
             build,
             links,
             version,
@@ -840,7 +875,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         table: It<'_, '_, '_>,
         target: Option<&Text<'a>>,
         underscored_table: &mut Option<Span>,
-        out: &mut Vec<RawDep<'a>, Alloc<'a>>,
+        out: &mut CapVec<RawDep<'a>>,
     ) -> Result<(), LayoutError<'a>> {
         const TABLES: [(&str, &str, DepKind); 3] = [
             ("dependencies", "dependencies", DepKind::Normal),
@@ -872,11 +907,11 @@ impl<'s, 'a> Reader<'s, 'a> {
         key: &'static str,
         kind: DepKind,
         target: Option<&Text<'a>>,
-        out: &mut Vec<RawDep<'a>, Alloc<'a>>,
+        out: &mut CapVec<RawDep<'a>>,
     ) -> Result<(), LayoutError<'a>> {
         self.table(deps, key)?;
         for dep in deps.children() {
-            out.push(self.dep(dep, key, kind, target)?);
+            with alloc = self.alloc { out.push(self.dep(dep, key, kind, target)?); }
         }
         Ok(())
     }

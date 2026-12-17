@@ -126,6 +126,16 @@
         "crates/blaze-unit-graph/src/tests.rs",
         "crates/blaze-unit-graph/src/tests/dev_unify.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H398",
+      "severity": "P2",
+      "summary": "Report resolver allocation refusals and use guarded capability vectors for temporary columns",
+      "mechanism": "Keep sorted lock IDs, root candidates, unit ordering, remapping and metadata IDs in cap::Vec under LinearGuard. Propagate allocation failures from dependency caches, the feature worklist and bitsets, weak requests, unit discovery, Git query rebuilding and crate-name conversion. Exercise a refused feature word and retry.",
+      "files": [
+        "crates/blaze-unit-graph/src/resolve.rs"
+      ]
     }
   ],
   "open": [],
@@ -147,6 +157,7 @@
     "H291 static Stage-0 review. Scanned all 13 source files. Replaced all four slice sortedness calls in record.rs. No record format change. No compilation or tests ran.",
     "H329 static six-rule review after #4162. Checked resolver and cfg solver rows, bitsets, ordering and record windows. Capped initial reservations and retained fallible wire-size checks. Scratch preserves its public Index and IndexMut implementations by delegating to the corresponding slice traits. PackageEdition is preserved. Resolver selection still requires lock-local IDs for Lock::package. No builds or tests ran.",
     "H341 static review. Scratch already stores cap::Vec. Its public into_vec method retains the allocator-owning return type and transfers the buffer with its original grant. Production already had zero as casts. Stage-0 Rust cannot parse the existing Blaze allocation syntax. Scratch::from_iter in src/lib.rs requires `using alloc`, and crates/blaze-cli/src/toolchain/cut.rs supplies it via `with alloc`. No compilation or tests ran.",
-    "H358 static review of 13 source files. Removed 95 wildcard map_err conversions, three discarded formatting results and one test macro. Test fixtures still use expect and indexing. The public encoder retains NotItsCfg’s reserved u32::MAX for representation and allocation failures. Added allocator refusal and UTF-8 offset cases. This crate has no external test directory. No builds or tests ran."
+    "H358 static review of 13 source files. Removed 95 wildcard map_err conversions, three discarded formatting results and one test macro. Test fixtures still use expect and indexing. The public encoder retains NotItsCfg’s reserved u32::MAX for representation and allocation failures. Added allocator refusal and UTF-8 offset cases. This crate has no external test directory. No builds or tests ran.",
+    "H398 static review. The CLI's hand_graph consumes Scratch::into_vec().into_global() for a zero-copy record transfer. Public signatures remain unchanged. The bootstrap graph uses this blaze-2026.11 crate. Resolution construction, shared row initialization and ordinary clones still use infallible allocation. No builds or tests ran."
   ]
 }

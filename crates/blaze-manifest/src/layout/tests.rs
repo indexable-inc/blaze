@@ -1,8 +1,50 @@
 //! The reader over a tree held in memory: what it asks for, how many passes, and that each
 //! span is the line it names.
 
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{DropWith, LinearGuard};
 
 use super::{DepKind, Entry, Layout, LayoutError, Need, Pass, Source, Units};
+
+/// The entries of `dir`: every first component under it.
+pub(super) fn answer_listing<'f>(layout: &mut Layout<'_>, files: &[(&'f str, &str)], dir: &str) {
+    let alloc = layout.alloc;
+    let mut out = LinearGuard::new(CapVec::new(), |rows: CapVec<Entry<'f>>| rows.drop_with(alloc));
+    for &(path, _) in files {
+        let rest = match dir.is_empty() {
+            true => path,
+            false => match path.strip_prefix(dir).and_then(|rest| rest.strip_prefix('/')) {
+                Some(rest) => rest,
+                None => continue,
+            },
+        };
+        let (name, is_dir) = match rest.split_once('/') {
+            Some((name, _)) => (name, true),
+            None => (rest, false),
+        };
+        if !out.iter().any(|entry| entry.name == name) {
+            with alloc = alloc { out.push(Entry { name, is_dir }); }
+        }
+    }
+    layout.listing(dir, if out.is_empty() { None } else { Some(out.as_slice()) });
+}
+
+#[test]
+fn layout_releases_replaced_and_pending_answers() {
+    let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    {
+        let mut layout = Layout::new("", erased.handle()).unwrap();
+        let manifest = "[workspace]\nmembers = ['crates/*']\nexclude = ['vendor/*']\n[package]\nname = 'app'\n[dependencies]\ndep = '1'\n[features]\ndefault = []";
+        layout.manifest("Cargo.toml", Some(manifest)).unwrap();
+        assert!(layout.manifest("bad/Cargo.toml", Some("[package]\nname='bad'\n[[bin]]\nname='x'\n[[bin]]\nname=1")).is_err());
+        let rows = [Entry { name: "lib.rs", is_dir: false }];
+        layout.listing("src", Some(&rows));
+        layout.listing("src", None);
+        layout.listing("src", Some(&rows));
+    }
+    counting.assert_empty();
+}
 
 /// A tree: files with their texts, and directories implied by them.
 struct Tree<'f> {
@@ -12,31 +54,6 @@ struct Tree<'f> {
 impl<'f> Tree<'f> {
     fn file(&self, path: &str) -> Option<&'f str> {
         self.files.iter().find(|(p, _)| *p == path).map(|(_, text)| *text)
-    }
-
-    /// The entries of `dir`: every first component under it.
-    fn list(&self, dir: &str) -> Option<std::vec::Vec<Entry<'f>>> {
-        let mut out: std::vec::Vec<Entry<'f>> = std::vec::Vec::new();
-        for (path, _) in self.files {
-            let rest = match dir.is_empty() {
-                true => *path,
-                false => match path.strip_prefix(dir).and_then(|rest| rest.strip_prefix('/')) {
-                    Some(rest) => rest,
-                    None => continue,
-                },
-            };
-            let (name, is_dir) = match rest.find('/') {
-                Some(i) => (&rest[..i], true),
-                None => (rest, false),
-            };
-            if !out.iter().any(|entry| entry.name == name) {
-                out.push(Entry { name, is_dir });
-            }
-        }
-        match out.is_empty() {
-            true => None,
-            false => Some(out),
-        }
     }
 
     /// The layout read from `start`, and the number of passes it took.
@@ -66,10 +83,7 @@ impl<'f> Tree<'f> {
                     for need in needs.iter() {
                         match need {
                             Need::Manifest(path) => layout.manifest(path, self.file(path))?,
-                            Need::Listing(dir) => {
-                                let entries = self.list(dir);
-                                layout.listing(dir, entries.as_deref());
-                            }
+                            Need::Listing(dir) => answer_listing(&mut layout, self.files, dir),
                         }
                     }
                 }
@@ -340,8 +354,7 @@ fn a_workspace_from_a_member() {
     // `src/bin/`, then the path dependency's `src/`.
     assert!(passes <= 6, "{passes} passes");
     assert_eq!(manifest_path(&units, units.root), "ws/Cargo.toml");
-    let names: std::vec::Vec<&str> = units.members.iter().map(|m| m.name.as_str()).collect();
-    assert_eq!(names, ["app", "shared-lib", "other"]);
+    assert!(units.members.iter().map(|m| m.name.as_str()).eq(["app", "shared-lib", "other"]));
 
     let app = &units.members[0];
     assert_eq!(app.dir.as_str(), "ws/crates/app");
@@ -350,8 +363,9 @@ fn a_workspace_from_a_member() {
     assert_eq!(spanned(&units, &tree, app.span), "[package]");
     let lib = app.lib.as_ref().unwrap();
     assert_eq!((lib.name.as_str(), lib.root.as_str(), lib.found), ("app", "ws/crates/app/src/lib.rs", true));
-    let bins: std::vec::Vec<(&str, &str)> = app.bins.iter().map(|b| (b.name.as_str(), b.root.as_str())).collect();
-    assert_eq!(bins, [("app", "ws/crates/app/src/main.rs"), ("two", "ws/crates/app/src/bin/two.rs")]);
+    assert!(app.bins.iter().map(|b| (b.name.as_str(), b.root.as_str())).eq([
+        ("app", "ws/crates/app/src/main.rs"), ("two", "ws/crates/app/src/bin/two.rs"),
+    ]));
 
     let deps = &app.dependencies;
     assert_eq!(deps.len(), 4);
@@ -363,8 +377,7 @@ fn a_workspace_from_a_member() {
         Source::Member(_) | Source::Path(_) | Source::Registry { req: None, .. } | Source::Registry { req: Some(_), registry: Some(_) } | Source::Git { .. } | Source::Outside(_) => panic!("serde is from the registry"),
     }
     assert!(!deps[1].default_features);
-    let features: std::vec::Vec<&str> = deps[1].features.iter().map(|f| f.as_str()).collect();
-    assert_eq!(features, ["derive"]);
+    assert!(deps[1].features.iter().map(|f| f.as_str()).eq(["derive"]));
     assert!(matches!(deps[2].source, Source::Member(2)));
     assert_eq!(spanned(&units, &tree, deps[2].span), "other = { path = \"../other\" }");
     assert_eq!(deps[3].kind, DepKind::Dev);
@@ -652,21 +665,15 @@ missing-dev = { path = \"../../../does-not-exist\" }
         ],
     };
     let (units, _) = tree.read_opts("", true, true).expect("layout with path packages");
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut member_names = blaze_own::Vec::new_in(alloc);
-    member_names.extend(units.members.iter().map(|m| m.name.as_str()));
-    assert_eq!(member_names.as_slice(), ["app"]);
-    let mut path_pkgs = blaze_own::Vec::new_in(alloc);
-    path_pkgs.extend(units.path_packages.iter().map(|p| (p.dir.as_str(), p.name.as_str())));
-    assert_eq!(
-        path_pkgs.as_slice(),
+    assert!(units.members.iter().map(|m| m.name.as_str()).eq(["app"]));
+    assert!(units.path_packages.iter().map(|p| (p.dir.as_str(), p.name.as_str())).eq(
         [
             ("vendor/excluded", "excluded"),
             ("vendor/helper", "helper"),
             ("vendor/sub/crates/patched", "patched"),
             ("vendor/unused", "unused-patch"),
         ]
-    );
+    ));
     let patched = units.path_packages.iter().find(|p| p.name.as_str() == "patched").expect("patched");
     assert_eq!(patched.version.as_ref().map(|v| v.as_str()), Some("1.2.3"), "inherited from vendor/sub workspace");
     assert_eq!(patched.edition.syntax, edition::Edition::Edition2021, "inherited edition from vendor/sub, not root");

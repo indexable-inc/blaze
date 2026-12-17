@@ -152,6 +152,30 @@
         "crates/blaze-bstd-convert/src/tests.rs",
         "crates/blaze-bstd-convert/src/tests_refusals.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H398",
+      "severity": "P2",
+      "summary": "Diagnose blaze-2026.11 migration sites and preserve allocator and file publication contracts.",
+      "mechanism": "Report macro definitions, derive attributes, explicit allocator vectors, file writes and path joins with source locations in Markdown, JSON and CLI output. Rewrite direct vector factories and emit write_atomic in text drivers. Reject byte-valued string chains and opaque legacy vector tokens. Respect pattern scopes, preserve publication order and propagate machine allocation failures. Guard workspace staging, CLI buffers and machine results, propagate allocation failures, and distinguish unsupported lifts from missing returns.",
+      "files": [
+        "crates/blaze-bstd-convert/src/analyze.rs",
+        "crates/blaze-bstd-convert/src/bin/blaze-bstd-convert.rs",
+        "crates/blaze-bstd-convert/src/catalog.rs",
+        "crates/blaze-bstd-convert/src/questions.rs",
+        "crates/blaze-bstd-convert/src/report.rs",
+        "crates/blaze-bstd-convert/src/rewrite/mod.rs",
+        "crates/blaze-bstd-convert/src/rewrite/rules.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/cfg.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/effects.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/emit.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/lower.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/mod.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/scaffold.rs",
+        "crates/blaze-bstd-convert/src/tests.rs",
+        "crates/blaze-bstd-convert/src/tests_refusals.rs"
+      ]
     }
   ],
   "open": [],
@@ -170,6 +194,7 @@
     "H291 static Stage-0 review. Reviewed all 22 source files including both in-source test modules. LazyLock and repeat_n spellings are analyzer or refusal tokens. Added regression cases for module imports, dependency retention, macros, allocator types, clock arithmetic and digest results. User-defined types, traits and macro expansion still require downstream checking. No compilation or tests ran.",
     "H329 static six-rule review after #4162. Reused the checked BLAKE3 callee slice, enumerated Option cases and bounded initial reservations. Found no direct production panic sites. Rust emitted as text can still contain panic, expect or assertions, including lifted user behavior. No builds or tests ran.",
     "H341 static review. The JSON report now collects dependency entries directly into the allocator-owning Vec required by blaze_data::Value::List and uses ToValue for usize counts. No temporary cap::Vec is needed. Production already had zero as casts. No compilation or tests ran.",
-    "H358 static review of all 22 source files after #4193. Removed discarded bindings and two CLI macros. Regression cases include vector parameters sharing element lifetimes with results and refusals for bindings that shadow generated loop, result or effect names. No production allow attributes, wildcard map_err closures, as casts, unwrap/expect calls, unchecked indexing or legacy vector spellings found. PlainAlloc and foundation core + alloc modes stay available. Syntax-only conversion cannot resolve arbitrary aliases or macros. No external tests directory. No builds or tests ran."
+    "H358 static review of all 22 source files after #4193. Removed discarded bindings and two CLI macros. Regression cases include vector parameters sharing element lifetimes with results and refusals for bindings that shadow generated loop, result or effect names. No production allow attributes, wildcard map_err closures, as casts, unwrap/expect calls, unchecked indexing or legacy vector spellings found. PlainAlloc and foundation core + alloc modes stay available. Syntax-only conversion cannot resolve arbitrary aliases or macros. No external tests directory. No builds or tests ran.",
+    "H398 static review. bstd::cap exports Vec. BrandedVec is available through blaze_own::cap only. Raw joins, derives, macros and writes without a proven driver remain advisory. Syntax cannot resolve arbitrary aliases. Owned analysis and conversion records and parts of the rewriter still use alloc vectors. Updated internal callers and added regressions for scope, diagnostics, idempotence, refusal and allocation. No builds or tests ran."
   ]
 }
