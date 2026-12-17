@@ -118,7 +118,7 @@ fn read_mount_info(state_dir: &Path) -> io::Result<Option<MountInfo>> {
 
 fn write_mount_info(info: &MountInfo) -> io::Result<()> {
     if [info.mountpoint.as_path(), info.repo_dir.as_path()].iter().any(|p| {
-        p.to_str().is_none_or(|s| s.contains(['\r', '\n']))
+        p.to_str().map_or(true, |s| s.contains(['\r', '\n']))
     }) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid mount registry path"));
     }

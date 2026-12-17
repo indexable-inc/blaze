@@ -119,7 +119,7 @@ pub fn head_len(count: u32) -> usize {
 }
 
 fn blocks_of(count: usize) -> usize {
-    count.div_ceil(BLOCK_ENTRIES)
+    count / BLOCK_ENTRIES + usize::from(count % BLOCK_ENTRIES != 0)
 }
 
 /// A shard's whole length for `count` entries.

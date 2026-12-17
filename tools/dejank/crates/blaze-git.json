@@ -95,6 +95,20 @@
         "crates/blaze-git/src/wire.rs",
         "crates/blaze-git/src/worktree.rs"
       ]
+    },
+    {
+      "lane": "H275",
+      "severity": "P1",
+      "summary": "Replace 9 Stage-0 calls in Git metadata, SSH key parsing and NFS accounting.",
+      "mechanism": "Use a bounded array reader for 7 first_chunk calls, check the SSH field length before splitting for 1 split_at_checked and round block counts by quotient and remainder for 1 div_ceil, preserving saturating multiplication.",
+      "files": [
+        "crates/blaze-git/src/index.rs",
+        "crates/blaze-git/src/lib.rs",
+        "crates/blaze-git/src/nfs3.rs",
+        "crates/blaze-git/src/objects.rs",
+        "crates/blaze-git/src/slab.rs",
+        "crates/blaze-git/src/ssh_sign.rs"
+      ]
     }
   ],
   "open": [
@@ -117,6 +131,7 @@
     "H102 cross-crate seam audit across (blaze-git, bgit, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero P0/P1 mismatches (#3959).",
     "Only P2 scalar-reduction deduplication (ssh_sign.rs -> blaze-ed25519) remains open.",
     "H171 production panic-free untrusted-input sweep hardened 16 production files and confirmed #![forbid(unsafe_code)], zero production unwrap/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
-    "H194 path/symlink/ref containment, delta-chain/decompression/allocation bounding, and digest-integrity sweep hardened 24 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105)."
+    "H194 path/symlink/ref containment, delta-chain/decompression/allocation bounding, and digest-integrity sweep hardened 24 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
+    "H275 static review found no signature drift in workspace calls, including Git fetch re-exports, hashing, compression and allocator APIs. No compilation ran."
   ]
 }

@@ -158,13 +158,15 @@ fn size(value: u32) -> usize {
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, DeltaSyncError> {
-    let field = bytes.get(offset..).and_then(|tail| tail.first_chunk::<4>())
+    let field = bytes.get(offset..).and_then(|tail| tail.get(..4))
         .ok_or(DeltaSyncError::InvalidLength)?;
-    Ok(u32::from_le_bytes(*field))
+    Ok(u32::from_le_bytes(field.try_into().map_err(|_| DeltaSyncError::InvalidLength)?))
 }
 
 fn key_word(key: &[u8; 32], lane: usize) -> u64 {
-    u64::from_le_bytes(key.as_chunks::<8>().0[lane])
+    let mut word = [0; 8];
+    word.copy_from_slice(&key[lane * 8..lane * 8 + 8]);
+    u64::from_le_bytes(word)
 }
 
 fn domain_hash(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
@@ -412,7 +414,7 @@ fn classify_worktree_hits(
     shared: &[[u8; 32]],
 ) -> Result<WorktreeSyncPlan, DeltaSyncError> using alloc: Alloc<'_> {
     let mut sorted = LinearGuard::new(Vec::new(), move |v: Vec<[u8; 32]>| v.drop_with(alloc));
-    let shared = if keys.is_empty() || shared.is_sorted() {
+    let shared = if keys.is_empty() || shared.windows(2).all(|pair| pair[0] <= pair[1]) {
         shared
     } else {
         if core::mem::size_of_val(shared) > MAX_BATCH_PAYLOAD_BYTES {
@@ -965,7 +967,8 @@ fn ribbon_body_len(num_slots: u32, fp_bits: u8) -> Result<usize, DeltaSyncError>
     if num_slots != 0 && !(u32::from(RIBBON_BAND_WIDTH)..=MAX_RIBBON_SLOTS).contains(&num_slots) {
         return Err(DeltaSyncError::InvalidSlotCount);
     }
-    Ok(size((num_slots * u32::from(fp_bits)).div_ceil(8)))
+    let bits = num_slots * u32::from(fp_bits);
+    Ok(size(bits / 8 + u32::from(bits % 8 != 0)))
 }
 
 fn fingerprint_mask(fp_bits: u8) -> u16 {
@@ -1009,7 +1012,8 @@ fn slot_position(slot: usize, fp_bits: u8) -> (usize, usize) {
 fn read_slot(packed: &[u8], slot: usize, fp_bits: u8) -> u16 {
     let (byte, shift) = slot_position(slot, fp_bits);
     let mut field = [0; 4];
-    let len = (shift + usize::from(fp_bits)).div_ceil(8);
+    let bits = shift + usize::from(fp_bits);
+    let len = bits / 8 + usize::from(bits % 8 != 0);
     field[..len].copy_from_slice(&packed[byte..byte + len]);
     let mask = fingerprint_mask(fp_bits);
     let [lo, hi, ..] = (u32::from_le_bytes(field) >> shift).to_le_bytes();
@@ -1073,7 +1077,8 @@ impl RibbonFilter {
         }
         let keys = LinearGuard::new(sorted_keys(keys)?, move |v: Vec<[u8; 32]>| v.drop_with(alloc));
         let n = u64::from(u32::try_from(keys.len()).map_err(|_| DeltaSyncError::InvalidSlotCount)?);
-        let mut num_slots = u32::try_from(n + (n * 4).div_ceil(100) + u64::from(RIBBON_BAND_WIDTH))
+        let overhead = n / 25 + u64::from(n % 25 != 0);
+        let mut num_slots = u32::try_from(n + overhead + u64::from(RIBBON_BAND_WIDTH))
             .map_err(|_| DeltaSyncError::InvalidSlotCount)?;
         loop {
             let body_len = ribbon_body_len(num_slots, fp_bits)?;
@@ -1188,8 +1193,9 @@ pub fn decode_ribbon_planted(
     let num_slots = read_u32(frame, 12)?;
     let seed = read_u32(frame, 16)?;
     let fp_bits = frame[20];
-    let (payload, trailer) = frame.split_last_chunk::<RIBBON_TRAILER_BYTES>()
-        .ok_or(DeltaSyncError::InvalidLength)?;
+    let (payload, trailer) = frame.split_at(frame.len() - RIBBON_TRAILER_BYTES);
+    let trailer: &[u8; RIBBON_TRAILER_BYTES] =
+        trailer.try_into().map_err(|_| DeltaSyncError::InvalidLength)?;
     let packed = &payload[RIBBON_HEADER_BYTES..];
     if packed.len() != ribbon_body_len(num_slots, fp_bits)? {
         return Err(DeltaSyncError::InvalidLength);
@@ -1601,8 +1607,7 @@ using alloc: Alloc<'_> {
         (0 | 4..=u8::MAX, _) => return Err(DeltaSyncError::InvalidKind),
     }
     let seed = read_u32(bytes, 16)?;
-    let (payload, trailer) = bytes.split_last_chunk::<IBLT_TRAILER_BYTES>()
-        .ok_or(DeltaSyncError::InvalidLength)?;
+    let (payload, trailer) = bytes.split_at(bytes.len() - IBLT_TRAILER_BYTES);
     let body = &payload[IBLT_HEADER_BYTES..];
     let first = read_u32(body, 0)?;
     let need_more = status == IBLT_STATUS_NEED_MORE;
@@ -1642,9 +1647,9 @@ using alloc: Alloc<'_> {
         );
         for symbol in body[8..].chunks_exact(IBLT_SYMBOL_BYTES) {
             symbols.try_push(CodedSymbol {
-                count: i32::from_le_bytes(*symbol.first_chunk::<4>().ok_or(DeltaSyncError::InvalidLength)?),
+                count: i32::from_le_bytes(symbol[..4].try_into().map_err(|_| DeltaSyncError::InvalidLength)?),
                 key_sum: symbol[4..36].try_into().map_err(|_| DeltaSyncError::InvalidLength)?,
-                hash_sum: u64::from_le_bytes(*symbol.last_chunk::<8>().ok_or(DeltaSyncError::InvalidLength)?),
+                hash_sum: u64::from_le_bytes(symbol[36..].try_into().map_err(|_| DeltaSyncError::InvalidLength)?),
             }).map_err(|_| DeltaSyncError::Allocation)?;
         }
         let sketch = RatelessSketch { seed, start_index: first, symbols: LinearGuard::dismiss(symbols) };
@@ -1658,7 +1663,8 @@ using alloc: Alloc<'_> {
         PeelOutcome::NeedMore { next_symbol_count: first }
     } else {
         let local_len = size(first).checked_mul(32).ok_or(DeltaSyncError::InvalidLength)?;
-        let (local, remote) = body[8..].split_at_checked(local_len).ok_or(DeltaSyncError::InvalidLength)?;
+        // The exact body length above covers both key lists.
+        let (local, remote) = body[8..].split_at(local_len);
         let only_local = LinearGuard::new(decode_keys(local)?, move |v: Vec<[u8; 32]>| v.drop_with(alloc));
         let only_remote = decode_keys(remote)?;
         PeelOutcome::Complete { only_local: LinearGuard::dismiss(only_local), only_remote }

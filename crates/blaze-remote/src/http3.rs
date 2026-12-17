@@ -732,8 +732,8 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (head, rest) = self.bytes.split_at_checked(n)?;
-        self.bytes = rest;
+        let head = self.bytes.get(..n)?;
+        self.bytes = &self.bytes[n..];
         Some(head)
     }
 

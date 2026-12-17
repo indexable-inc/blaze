@@ -584,7 +584,7 @@ impl<'a> BgitDiskStore<'a> {
                 .map_err(|e| io::Error::other(format!("write pack: {e}")));
         }
 
-        let chunk_size = oids.len().div_ceil(workers);
+        let chunk_size = blaze_core::chunks_for(oids.len(), workers);
         let slices: Vec<&[Oid]> = oids.chunks(chunk_size).collect();
         let slabs = &self.slabs;
         let index = self.index.as_ref();
@@ -793,9 +793,7 @@ impl<'a> BgitDiskStore<'a> {
             return Ok(None);
         }
         // Split base revision from trailing `~` / `^` suffix chain.
-        let Some((base_raw, suffix)) = rev.split_at_checked(rev.find(['~', '^']).unwrap_or(rev.len())) else {
-            return Ok(None);
-        };
+        let (base_raw, suffix) = rev.split_at(rev.find(['~', '^']).unwrap_or(rev.len()));
         let base_str = if base_raw == "@" { "HEAD" } else { base_raw };
         let Some(mut oid) = self.resolve_base_rev(base_str)? else {
             return Ok(None);
@@ -1010,8 +1008,8 @@ pub(crate) fn mirror_overlay_objects_to_git<'a>(
     for &oid in &oids {
         let hex = oid.hex();
         let hex_str = core::str::from_utf8(&hex).map_err(io::Error::other)?;
-        let (fanout, name) = hex_str.split_at_checked(2)
-            .ok_or_else(|| io::Error::other("invalid loose object ID"))?;
+        // Oid::hex always produces 40 ASCII digits.
+        let (fanout, name) = hex_str.split_at(2);
         let dir = obj_root.join(fanout);
         let dst = dir.join(name);
         check_dir(&dir).map_err(io::Error::other)?;
@@ -1121,7 +1119,7 @@ pub(crate) fn mirror_head_to_git(repo_root: &Path, target: &RefTarget<'_>) -> io
 // An omitted parent number means one. Overflow invalidates the revision.
 fn revision_number(after: &str) -> Option<(usize, &str)> {
     let len = after.bytes().take_while(u8::is_ascii_digit).count();
-    let (digits, rest) = after.split_at_checked(len)?;
+    let (digits, rest) = after.split_at(len);
     if digits.is_empty() {
         return Some((1, rest));
     }
@@ -1426,7 +1424,7 @@ pub(crate) fn infect_repo_on_disk<'a>(
         Vec::new()
     } else {
         loose_count = u32::try_from(loose_paths.len()).map_err(io::Error::other)?;
-        let chunk_sz = loose_paths.len().div_ceil(workers);
+        let chunk_sz = blaze_core::chunks_for(loose_paths.len(), workers);
         let chunks: Vec<&[(Oid, PathBuf)]> = loose_paths.chunks(chunk_sz).collect();
         thread::scope(|s| {
             let mut handles = Vec::with_capacity(chunks.len());
@@ -1519,7 +1517,7 @@ pub(crate) fn infect_repo_on_disk<'a>(
     let mut stored_slab_bytes = 0u64;
 
     if !all_objects.is_empty() {
-        let chunk_sz = all_objects.len().div_ceil(workers);
+        let chunk_sz = blaze_core::chunks_for(all_objects.len(), workers);
         let chunks: Vec<&[(Oid, ObjectKind, Vec<u8>)]> = all_objects.chunks(chunk_sz).collect();
 
         struct ChunkOut {
@@ -1691,7 +1689,7 @@ pub(crate) fn refresh_bgit_incremental_on_disk<'a>(
         for entry in fs::read_dir(&pack_dir)? {
             let entry = entry?;
             let p = entry.path();
-            if p.extension().is_none_or(|e| e != "pack") {
+            if p.extension().map_or(true, |e| e != "pack") {
                 continue;
             }
             if let Some(cut) = cutoff {
@@ -1942,9 +1940,10 @@ pub(crate) fn disinfect_repo_on_disk<'a>(
     ensure_directory(&out_git_dir.join("refs/heads"))?;
     ensure_directory(&out_git_dir.join("refs/tags"))?;
 
-    let trailer = pack_bytes.as_slice().last_chunk::<20>()
+    let trailer = pack_bytes.len().checked_sub(20)
+        .and_then(|start| pack_bytes.as_slice().get(start..))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing pack checksum"))?;
-    let pack_sha = Oid(*trailer);
+    let pack_sha = Oid(trailer.try_into().map_err(io::Error::other)?);
     let pack_hex = pack_sha.hex();
     let hex_str = core::str::from_utf8(&pack_hex).map_err(io::Error::other)?;
 

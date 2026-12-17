@@ -212,7 +212,7 @@ fn pull_all<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, keys: &[[u8
 fn oracle<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, committed: &Records<'_>, maybe: &Records<'_>) -> Result<(), Text<'a>> {
     let alloc = store.borrow().alloc();
     for (name, object) in store.borrow().objects.iter() {
-        if name.starts_with("public/") && name.contains("/segments/") && !name.ends_with(".statement") && object.bytes.get(8..16).is_none_or(|it| it != [0; 8]) {
+        if name.starts_with("public/") && name.contains("/segments/") && !name.ends_with(".statement") && object.bytes.get(8..16).map_or(true, |it| it != [0; 8]) {
             return Err(format_in!(alloc, "{name}: a segment of another namespace under public"));
         }
     }
@@ -1382,7 +1382,7 @@ fn a_large_segment_goes_up_in_parts() {
     drive(&mut machine, &mut Fake::new(&store, &Tape::seeded(1), Faults { latency_ms: 30, ..Faults::default() }), &mut |()| Ok(()), alloc).expect("pushed");
     let (parts, multipart) = (store.borrow().parts, store.borrow().multipart);
     assert!(largest > 1024 && multipart as usize == segs.iter().filter(|it| it.len() > 1024).count(), "{multipart} multipart uploads for segments of up to {largest} bytes");
-    assert_eq!(parts as usize, segs.iter().filter(|it| it.len() > 1024).map(|it| it.len().div_ceil(700)).sum::<usize>());
+    assert_eq!(parts as usize, segs.iter().filter(|it| it.len() > 1024).map(|it| it.chunks(700).len()).sum::<usize>());
     for bytes in segs.iter() {
         let digest = segment::read(bytes, alloc, &ledger).expect("a segment").segment.digest();
         let object = name::segment(Namespace::PUBLIC, &w.toolchain, &digest.0).expect("a name");

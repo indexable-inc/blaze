@@ -236,13 +236,17 @@ pub struct CrateRoom {
     pub most: u64,
 }
 
+fn gzip_stated_size(archive: &[u8]) -> u64 {
+    match archive {
+        &[.., a, b, c, d] => u64::from(u32::from_le_bytes([a, b, c, d])),
+        _ => 0,
+    }
+}
+
 /// The room of the record of `archive`, under `limits`.
 pub fn crate_room(archive: &[u8], limits: &Limits) -> CrateRoom {
     let limits = &limits.bounded();
-    let stated = match archive.last_chunk::<4>() {
-        Some(bytes) => u64::from(u32::from_le_bytes(*bytes)),
-        None => 0,
-    };
+    let stated = gzip_stated_size(archive);
     let inflated = limits.most_inflated.min((archive.len() as u64).saturating_mul(limits.most_ratio));
     let most = inflated.saturating_mul(2).saturating_add((pack::HEADER + pack::FOOTER) as u64);
     CrateRoom { stated: stated.min(inflated), most }
@@ -332,10 +336,7 @@ pub(crate) fn verified_record_in<'a, S: Sink>(
     // refused by the gzip reader (`Why::Size`) before the record is finished, so nothing is
     // stored; a short lie only costs a regrowth.
     let room = if planted_size {
-        match archive.last_chunk::<4>() {
-            Some(bytes) => u64::from(u32::from_le_bytes(*bytes)),
-            None => 0,
-        }
+        gzip_stated_size(archive)
     } else {
         crate_room(archive, limits).stated
     };

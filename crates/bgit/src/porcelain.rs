@@ -996,7 +996,7 @@ fn collect_dirty_worktree_entries<'a>(
         }
         return Ok(dirty);
     }
-    let chunk_sz = candidates.len().div_ceil(workers);
+    let chunk_sz = blaze_core::chunks_for(candidates.len(), workers);
     let chunks: Vec<&[&WritableIndexEntry]> = candidates.chunks(chunk_sz).collect();
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(chunks.len());

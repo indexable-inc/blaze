@@ -19,7 +19,7 @@
 use core::fmt;
 
 use crate::bloom::{BLOOM_FRAGMENT_MAX_BYTES, BloomAssembler, BloomError, RecordBloom};
-use crate::fec::{FecError, MAX_STRIPE_DATA_SLICES, PARITY_SLICE_COUNT, fec_recover_contiguous};
+use crate::fec::{FecError, MAX_STRIPE_DATA_SLICES, PARITY_SLICE_COUNT, ceil_div, fec_recover_contiguous};
 use crate::trust::{
     SignedRecordStatement, TrustError, TrustedNamespacePolicy, VerifiedArtifactBytes,
     VerifiedStatement, verify_bytes_against_statement, verify_statement_only,
@@ -1249,9 +1249,9 @@ impl P2pMeshCore {
         }
 
         if let Some(sl) = slot.slice_len {
-            let slices = len.div_ceil(usize::from(sl));
+            let slices = ceil_div(len, usize::from(sl));
             let nominal = usize::from(slot.nominal_stripe_k);
-            if slices.div_ceil(nominal) > MAX_STRIPES_PER_SLOT {
+            if ceil_div(slices, nominal) > MAX_STRIPES_PER_SLOT {
                 return Err(self.reject_metadata(p_idx, slot_idx));
             }
             for (idx, stripe) in slot.stripes.iter().enumerate() {
@@ -1299,8 +1299,8 @@ impl P2pMeshCore {
         // within the record also bounds its padded end by SLOT_DATA_BUF_BYTES.
         let first = idx * nominal;
         if let Some(total) = slot.declared_total_bytes {
-            let slices = total.div_ceil(sl);
-            if slices.div_ceil(nominal) > MAX_STRIPES_PER_SLOT
+            let slices = ceil_div(total, sl);
+            if ceil_div(slices, nominal) > MAX_STRIPES_PER_SLOT
                 || k != slices.saturating_sub(first).min(nominal)
             {
                 return Err(self.reject_metadata(p_idx, slot_idx));
@@ -1310,7 +1310,7 @@ impl P2pMeshCore {
             // start within both the policy limit and the fixed slot.
             let limit = usize::try_from(self.policy.max_record_bytes())
                 .map_or(MAX_SLOT_RECORD_BYTES, |max| max.min(MAX_SLOT_RECORD_BYTES));
-            if first + k > limit.div_ceil(sl)
+            if first + k > ceil_div(limit, sl)
                 || slot.stripes[..idx].iter().any(|s| {
                     s.stripe_data_slices != 0 && s.stripe_data_slices < slot.nominal_stripe_k
                 })
@@ -1508,8 +1508,8 @@ impl P2pMeshCore {
 
         let slice_len = usize::from(slice_len_u16);
         let nominal_k = usize::from(self.slots[slot_idx].nominal_stripe_k);
-        let total_slices = total_bytes.div_ceil(slice_len);
-        let num_stripes = total_slices.div_ceil(nominal_k);
+        let total_slices = ceil_div(total_bytes, slice_len);
+        let num_stripes = ceil_div(total_slices, nominal_k);
         if num_stripes == 0 || num_stripes > MAX_STRIPES_PER_SLOT {
             return Ok(None);
         }
@@ -1739,8 +1739,9 @@ impl P2pPeerResponder {
             return 0;
         }
         let mut registered = 0usize;
-        let (digests, _) = batch.digests_bytes.as_chunks::<32>();
-        for &digest in digests {
+        for bytes in batch.digests_bytes.chunks_exact(32) {
+            let mut digest = [0; 32];
+            digest.copy_from_slice(bytes);
             if self.sends.iter().any(|s| {
                 s.active && s.transfer_id == batch.transfer_id && s.record_digest == digest
             }) {
@@ -1826,8 +1827,8 @@ impl P2pPeerResponder {
         }
         let sl = usize::from(self.slice_len);
         let nominal_k = usize::from(self.stripe_data_slices);
-        let total_slices = payload_len.div_ceil(sl);
-        let num_stripes = total_slices.div_ceil(nominal_k);
+        let total_slices = ceil_div(payload_len, sl);
+        let num_stripes = ceil_div(total_slices, nominal_k);
         let s_idx = usize::try_from(stripe_id).ok()?;
         if num_stripes > MAX_STRIPES_PER_SLOT || s_idx >= num_stripes {
             return None;

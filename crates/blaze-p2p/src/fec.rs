@@ -28,6 +28,13 @@ pub const PARITY_SLICE_COUNT: usize = 2;
 /// Cache-line block size (bytes) used during stripe recovery for L1-friendly streaming.
 const RECOVERY_BLOCK_BYTES: usize = 64;
 
+// Round up without overflowing even for a full-width payload length.
+#[inline]
+#[blaze::pure]
+pub(crate) fn ceil_div(n: usize, d: usize) -> usize {
+    n / d + usize::from(n % d != 0)
+}
+
 const fn build_gf_tables() -> ([u8; 512], [u8; 256]) {
     let mut exp = [0u8; 512];
     let mut log = [0u8; 256];
@@ -229,8 +236,8 @@ pub fn fec_encode_stripes(
         return Ok(0);
     }
 
-    let total_slices = payload.len().div_ceil(slice_len);
-    let num_stripes = total_slices.div_ceil(stripe_data_slices);
+    let total_slices = ceil_div(payload.len(), slice_len);
+    let num_stripes = ceil_div(total_slices, stripe_data_slices);
     if parity_p_out.len() < num_stripes {
         return Err(FecError::InsufficientParityBuffers {
             needed: num_stripes,

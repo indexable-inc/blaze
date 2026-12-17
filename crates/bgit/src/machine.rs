@@ -1065,19 +1065,19 @@ mod tests {
     use blaze_core::sim::{Faults, Sim};
     use blaze_core::{FileName, LockMode};
     use blaze_machine::{DriveError, DriveOpts, drive, emit_lean, verify_graph};
-    use blaze_own::{FixedString, testing::heap, with_brand};
+    use blaze_own::{Erased, FixedString, with_brand};
 
     use super::{
         AtomicRefUpdateMachine, RefUpdateError, RefUpdateOpts, RefUpdatePlant, RefUpdated,
         atomic_ref_update_graph,
     };
 
+    static TEST_ALLOC: Erased<std::alloc::Global> = Erased::new(std::alloc::Global);
     const OID_LINE: &[u8] = b"0123456789abcdef0123456789abcdef01234567\n";
 
     #[test]
     fn invalid_updates_fail_before_opening_the_lock_or_ref() {
-        let h = heap();
-        let alloc = h.alloc();
+        let alloc = TEST_ALLOC.handle();
         let lock = FileName::new(".git/refs/heads/main.lock").unwrap();
         let target = FileName::new(".git/refs/heads/main").unwrap();
         for (path, line) in [
@@ -1127,8 +1127,7 @@ mod tests {
     #[test]
     fn atomic_ref_update_commits_durably_across_crash_over_sim_handler() {
         assert_eq!(OID_LINE.len(), 41);
-        let h = heap();
-        let alloc = h.alloc();
+        let alloc = TEST_ALLOC.handle();
         let lock_path = FileName::new(".git/refs/heads/main.lock").expect("valid lock path");
         let ref_path = FileName::new(".git/refs/heads/main").expect("valid ref path");
 
@@ -1212,8 +1211,7 @@ mod tests {
 
     #[test]
     fn atomic_ref_update_closes_and_unlocks_on_fault_with_planted_leak_control() {
-        let h = heap();
-        let alloc = h.alloc();
+        let alloc = TEST_ALLOC.handle();
         let dir_name = FileName::new(".git/refs/heads").expect("valid dir name");
         let lock_path = FileName::new(".git/refs/heads/feature.lock").expect("valid lock path");
         let ref_path = FileName::new(".git/refs/heads/feature").expect("valid ref path");

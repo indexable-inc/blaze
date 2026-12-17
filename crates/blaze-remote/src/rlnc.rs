@@ -498,7 +498,8 @@ mod tests {
 
                 // Every ten sends lose exactly three, with the positions varying by trial
                 // and window. Keep a fixed surplus so the trial also detects stalled rank.
-                let budget = (u64::from(k) + 8).div_ceil(7) * 10;
+                let needed = u64::from(k) + 8;
+                let budget = (needed / 7 + u64::from(needed % 7 != 0)) * 10;
                 let mut received = 0;
                 let mut complete = false;
                 for id in 0..budget {

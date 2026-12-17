@@ -36,15 +36,16 @@ impl Group {
         if len == 0 || len > GROUP_BYTES {
             return Err(Error::Frame);
         }
-        let count = len.div_ceil(WIDTH);
-        let width = len.div_ceil(count);
+        // The group is nonempty, so count its last byte's slot plus one.
+        let count = (len - 1) / WIDTH + 1;
+        let width = (len - 1) / count + 1;
         let shape = Shape::new(count as u16, width as u16).map_err(|_| Error::Frame)?;
         Ok(Self { count, width, shape })
     }
 
     fn slots(&self) -> impl Iterator<Item = usize> + '_ {
         // One all-ones equation repairs any single erased packet in this group.
-        core::iter::repeat_n(self.shape.systematic_wire_len() + CRC_BYTES, self.count)
+        core::iter::repeat(self.shape.systematic_wire_len() + CRC_BYTES).take(self.count)
             .chain(core::iter::once(self.shape.recoded_wire_len() + CRC_BYTES))
     }
 }
@@ -106,8 +107,8 @@ pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a
         let mut decoder = Decoder::new(group.shape, alloc).map_err(|_| Error::Capacity)?;
         let mut complete = false;
         for slot_len in group.slots() {
-            let (slot, rest) = bytes.split_at_checked(slot_len).ok_or(Error::Frame)?;
-            bytes = rest;
+            let slot = bytes.get(..slot_len).ok_or(Error::Frame)?;
+            bytes = &bytes[slot_len..];
             if complete {
                 continue;
             }

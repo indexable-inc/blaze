@@ -722,7 +722,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
         if chunk_count != self.machine.header().chunk_count()
-            || u32::try_from(words.len()) != Ok(chunk_count.div_ceil(64))
+            || u32::try_from(words.len()) != Ok(chunk_count / 64 + u32::from(chunk_count % 64 != 0))
         {
             return Err(StreamExecError::InvalidHeader);
         }

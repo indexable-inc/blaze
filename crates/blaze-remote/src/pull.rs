@@ -433,7 +433,7 @@ impl<'b, 'a> Remote<'b, 'a> {
         let bytes = self.get(Op::Get { name: object, range: None, most: crate::bundle::MANIFEST_MOST }, object)?;
         let (bundle, signer) = Bundle::decode(&object, &bytes, namespace, id, alloc, self.ledger)?;
         let serial = bundle.keys_serial.max(self.trusted.seen(namespace));
-        if self.trusted.list(namespace).is_none_or(|list| list.serial < serial) {
+        if self.trusted.list(namespace).map_or(true, |list| list.serial < serial) {
             let keys_object = name::keys(namespace, serial).map_err(|it| Refusal::new("the bundle's required key list", None, Why::Name(it)))?;
             let keys = self.get(Op::Get { name: keys_object, range: None, most: crate::trust::KEY_LIST_MOST }, keys_object)?;
             self.trusted.take_named_list(&keys_object, namespace, serial, &keys, self.ledger)?;

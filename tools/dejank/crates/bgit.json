@@ -67,6 +67,20 @@
         "crates/bgit/src/vfs_driver.rs",
         "crates/bgit/src/worktree_driver.rs"
       ]
+    },
+    {
+      "lane": "H275",
+      "severity": "P1",
+      "summary": "Fix allocator access in three machine tests and replace 24 listed Stage-0 calls plus 3 related trailing chunk calls.",
+      "mechanism": "Use allocator handles without blaze_own::testing::heap. Replaced 9 split_first_chunk, 5 split_at_checked, 5 div_ceil, 4 is_none_or and 1 is_multiple_of, plus 2 split_last_chunk and 1 last_chunk. Use bounded reads, known UTF-8 boundaries, blaze_core::chunks_for, map_or and remainder checks.",
+      "files": [
+        "crates/bgit/src/disk.rs",
+        "crates/bgit/src/index_io.rs",
+        "crates/bgit/src/machine.rs",
+        "crates/bgit/src/porcelain.rs",
+        "crates/bgit/src/status_driver.rs",
+        "crates/bgit/src/vfs_driver.rs"
+      ]
     }
   ],
   "open": [],
@@ -79,6 +93,7 @@
     "Wave-2 hardening made disk/index/ref/VFS publication crash-atomic, enforced object/reftable/shallow verification, and hardened porcelain, transport framing, and NFS reply draining across 14 source files (#3938).",
     "H102 cross-crate seam audit across (bgit, blaze-git, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero open P0/P1 findings (#3959).",
     "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero production unwrap/expect/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
-    "H194 path/symlink containment, bounded allocation/transport/slab caps, and digest-verification sweep hardened 13 files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105)."
+    "H194 path/symlink containment, bounded allocation/transport/slab caps, and digest-verification sweep hardened 13 files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
+    "H275 static review found that the machine tests relied on the unavailable blaze-own testing feature. No other signature mismatch was found in workspace calls, including blaze-git, Git fetch, CLI, HTTP/2 and TLS. No compilation ran."
   ]
 }
