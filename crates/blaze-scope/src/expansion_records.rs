@@ -728,14 +728,12 @@ pub(crate) fn stored_parts<'s>(call: ItemKey, origins: Result<&'s [u8], OriginsE
 /// compression so callers can compress [`Prepared::unique`] sequentially or in parallel.
 pub fn prepare<'n, 'a>(names: &'n CrateNames<'n>, alloc: Alloc<'a>) -> Result<Prepared<'n, 'a>, ExpansionRecordsError> {
     let mut calls: GuardedVec<'a, Call<'n>> = GuardedVec::new_in(alloc);
-    for (call, expansion) in names.expansions.iter() {
+    for (call, expansion) in crate::resolve::by_item_key(&names.expansions, alloc) {
         let Some(made) = expansion.made else { continue };
         let (call_part, column) = stored_parts(*call, made.origins)?;
         calls.push(Call { call: *call, text: made.text, call_part, column, key: ContentId::default() });
     }
     fill_keys(&mut calls, alloc)?;
-    // Sorted by call key: the map's order is the machine's (rule 25).
-    calls.sort_unstable_by_key(|c| c.call);
     let _ = fits(calls.len(), "a crate's macro calls")?;
 
     let mut by_key: GuardedVec<'_, (ContentId, usize)> = GuardedVec::with_capacity_in(calls.len(), alloc);

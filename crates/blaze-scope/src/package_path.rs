@@ -81,7 +81,7 @@ impl<'a> PackagePath<'a> {
             let bump = alloc;
             with alloc = bump.alloc() {
                 let mut out = guard(String::with_capacity(len), alloc);
-                for segment in core::iter::repeat_n("..", up).chain(rest.iter().copied()) {
+                for segment in core::iter::repeat("..").take(up).chain(rest.iter().copied()) {
                     if !out.0.is_empty() {
                         out.0.push('/');
                     }

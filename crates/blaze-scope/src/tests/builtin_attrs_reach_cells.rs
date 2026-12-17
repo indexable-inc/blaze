@@ -92,7 +92,8 @@ fn builtin_attributes_reach_the_cells_on_the_real_path() {
         names.notes(0)
     );
 
-    let texts: Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();
+    let mut texts: Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();
+    texts.sort_unstable();
     for name in ["kept", "Derived", "skipped", "input", "wrapped", "shadowed"] {
         assert!(texts.contains(&Some(name)), "`{name}` is declared with its text: {texts:?}");
     }

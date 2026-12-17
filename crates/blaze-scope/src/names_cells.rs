@@ -1151,7 +1151,7 @@ impl<'a> Log<'a> {
         for cell in self.cells.borrow().iter() {
             all.push((cell.key(), *cell));
         }
-        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        all.sort_unstable();
         all
     }
 

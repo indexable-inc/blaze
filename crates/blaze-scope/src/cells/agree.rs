@@ -290,7 +290,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             module, error: blaze_surface::BuildError::TooLarge { table: "textual cut" },
         }))?;
         let mut old = ABTreeMap::new_in(alloc);
-        for (&key, &m) in self.by_key.iter() {
+        for (&key, &m) in crate::resolve::by_item_key(&self.by_key, alloc) {
             let md = &self.modules[m as usize];
             if md.foreign || md.unread || md.text == FragId::MAX {
                 continue;

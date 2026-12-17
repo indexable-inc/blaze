@@ -193,7 +193,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
             same(f.text, rec(read.whole(k, At::File(i as u32)), "a file's text")?, &format!("`{c}` file {i}'s text"))?;
         }
         let mut made = 0;
-        for (call, e) in n.expansions.iter() {
+        for (call, e) in crate::resolve::by_item_key(&n.expansions, n.files.allocator()) {
             let Some(m) = e.made else { continue };
             made += 1;
             same(Some(m.text.len()), r.expansion(*call).map(|x| x.len as usize), &format!("`{c}`: the expansion of {call:?}"))?;
@@ -253,7 +253,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
             }
             last = Some(row.key);
         }
-        same(n.tables.members.len(), n.tables.members.keys().filter(|o| read.members(**o).is_ok_and(|m| m.is_some())).count(), &format!("`{c}`'s member owners"))?;
+        same(n.tables.members.len(), n.tables.members.keys().filter(|o| read.members(**o).map_or(false, |m| m.is_some())).count(), &format!("`{c}`'s member owners"))?;
 
         // Question 14: the crate's impls, each with the facts of its header.
         // And a row per refused derive, its gap (D193 point 5), as the solve's values give it.
@@ -313,7 +313,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
         same(pairs.len(), r.langs(), &format!("`{c}`'s lang rows"))?;
 
         // Question 21: every macro definition, body text included.
-        for (def, _) in n.tables.macros.iter() {
+        for (def, _) in crate::resolve::by_item_key(&n.tables.macros, n.files.allocator()) {
             let a = fresh.macro_src(*def);
             let b = rec(read.macro_src(*def), "a macro definition")?;
             same(a.map(|m| format!("{m:?}")), b.map(|m| format!("{m:?}")), &format!("`{c}`: macro {def:?}"))?;
@@ -362,7 +362,7 @@ fn stale(tape: &Tape, records: &[&'static [u8]], all: &[&'static CrateNames<'sta
     // The other crates' texts are still answered.
     for (other, o) in all.iter().enumerate() {
         if other != k {
-            if let Some((key, t)) = o.tables.texts.iter().next() {
+            if let Some((key, t)) = o.tables.texts.iter().min_by_key(|(key, _)| **key) {
                 same(Some(t.0.text), rec(read.item_text(*key), "an item's text beside a stale file")?, "an unchanged crate's item beside a stale file")?;
             }
         }
@@ -437,14 +437,14 @@ fn a_body_only_edit_keeps_the_items_record_bytes() {
     let second = encode(after, g).unwrap_or_else(|e| panic!("encode after: {e:?}"));
     assert_eq!(first, second, "a body-only edit changed the items record bytes");
     let record = one_file(aligned(&first, bump), after.files[0].text, bump);
-    for (&key, (item, at)) in after.tables.texts.iter() {
+    for (&key, (item, at)) in crate::resolve::by_item_key(&after.tables.texts, after.files.allocator()) {
         if !matches!(at, At::File(_)) { continue; }
         let row = record.item(key).expect("read joined row").expect("present item");
         let span = row.text.expect("file item's range");
         assert_eq!(record.slice(span, &|_| None).expect("current file slice"), item.text);
         assert_eq!(record.pieces(key).expect("read pieces").expect("body hash").body, after.files[0].outline.item(row.outline).hash);
     }
-    for (&key, src) in after.tables.macros.iter() {
+    for (&key, src) in crate::resolve::by_item_key(&after.tables.macros, after.files.allocator()) {
         let restored = record.macro_src(key, &|_| None).expect("the macro reads").expect("the macro is present");
         assert_eq!(format!("{:?}", restored.body), format!("{:?}", src.body));
     }
@@ -988,7 +988,7 @@ fn d189_held_expansion(bump: blaze_own::Bump<'static>) -> (&'static CrateNames<'
 fn held_expansion_uses_call_key_with_different_items_expansions() {
     let bump = super::SyncFrame::leaked();
     let (names, names_record, row) = d189_held_expansion(bump);
-    let (&call, _) = names.expansions.iter().find(|(_, entry)| entry.made.is_some()).expect("writing call");
+    let (&call, _) = names.expansions.iter().filter(|(_, entry)| entry.made.is_some()).min_by_key(|(key, _)| **key).expect("writing call");
     assert_eq!(row.source, HeldBodySource::Expansion(call));
 
     let other_names = d189_solve(

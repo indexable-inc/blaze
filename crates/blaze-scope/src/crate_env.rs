@@ -409,12 +409,12 @@ impl<'a> CrateEnv<'a> {
 
     /// The kept metadata as the table's borrowed values.
     fn meta_vars(&self) -> Option<PackageMetaVars<'_>> {
-        self.meta.as_ref().map(|values| PackageMetaVars::from_values(values.each_ref().map(|value| value.as_str())))
+        self.meta.as_ref().map(|values| PackageMetaVars::from_values(core::array::from_fn(|i| values[i].as_str())))
     }
 
     /// The kept metadata copied into `alloc`.
     fn meta_in<'b>(&self, alloc: Alloc<'b>) -> Option<[GuardedString<'b>; 8]> {
-        self.meta.as_ref().map(|values| values.each_ref().map(|value| GuardedString::from_str_in(value.as_str(), alloc)))
+        self.meta.as_ref().map(|values| core::array::from_fn(|i| GuardedString::from_str_in(values[i].as_str(), alloc)))
     }
 
     /// The facts this environment was made from: [`CrateEnv::of`] of them makes it again, equal
@@ -700,7 +700,11 @@ impl<'a> PackageBins<'a> {
         names.sort_unstable();
         names.dedup();
         let mut rows = GuardedVec::new_in(alloc);
-        for group in names.chunk_by(|a, b| a.0 == b.0) {
+        let mut remaining = names.as_slice();
+        while let Some(&(package, _)) = remaining.first() {
+            let count = remaining.iter().take_while(|row| row.0 == package).count();
+            let (group, rest) = remaining.split_at(count);
+            remaining = rest;
             let result = group.iter().try_fold(GuardedString::new_in(alloc), |mut joined, &(_, name)| {
                 if name.is_empty() || name.contains('\n') {
                     return Err(name);
@@ -711,7 +715,7 @@ impl<'a> PackageBins<'a> {
                 joined.push_str(name);
                 Ok(joined)
             });
-            rows.push((group[0].0, result));
+            rows.push((package, result));
         }
         Self(rows)
     }

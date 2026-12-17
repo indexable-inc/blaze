@@ -39,6 +39,23 @@ pub fn g() -> u8 { later!() }
 static MACRO_BLOCKS_TEXTS: Texts = Texts(&[&[("/user/lib.rs", MACRO_BLOCKS)]]);
 
 #[test]
+fn item_and_generated_module_lists_follow_key_order() {
+    let crates = [input("user", "/user/lib.rs", &[])];
+    let names = resolved(&crates, &MACRO_BLOCKS_TEXTS);
+    let c = names.krate(0);
+    let mut items: Vec<_> = c.tables.texts.keys().copied().collect();
+    items.sort_unstable();
+    assert!(items.len() > 1);
+    assert_eq!(names.items(0).map(|(key, _, _)| key).collect::<Vec<_>>(), items);
+
+    let mut made: Vec<_> = c.made.keys().copied().collect();
+    made.sort_unstable();
+    assert!(made.len() > 1);
+    let expected = c.tree.modules.iter().map(|m| m.key).chain(made);
+    assert!(names.modules(0).map(|m| m.key).eq(expected));
+}
+
+#[test]
 fn a_finished_block_sees_only_earlier_rules_but_all_path_bindings() {
     use crate::names::path;
     use crate::names_record::{NamesRecord, Verified, encode};
@@ -347,7 +364,7 @@ fn dollar_crate_in_a_copied_field_names_the_defining_crate() {
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
-    let keys = crates.each_ref().map(|c| c.key);
+    let keys = [crates[0].key, crates[1].key];
     let loaded = Loaded([0, 1].map(|i| aligned(&names_record::encode(blaze_own::testing::arena(), names.krate(i)).expect("encode names"), bump)));
     let records = RecordNames::new(&keys, loaded, alloc);
     let split = expansion_records::write(user, alloc).expect("encode expansions");

@@ -133,7 +133,9 @@ impl SourceTexts<'static> for WorldSources {
 }
 
 fn errors(names: &Names<'static>, krate: usize) -> Vec<std::string::String> {
-    names.krate(krate).done.values().flat_map(|done| done.scope.0.errors.iter().map(|e| format!("{e:?}"))).collect()
+    let c = names.krate(krate);
+    crate::resolve::by_item_key(&c.done, c.files.allocator()).into_iter()
+        .flat_map(|(_, done)| done.scope.0.errors.iter().map(|e| format!("{e:?}"))).collect()
 }
 
 #[test]

@@ -37,7 +37,7 @@ fn aarch64_apple_darwin_features_match_table() {
 
     // The constant is written sorted, as the table is, so the two compare as slices.
     assert!(
-        target.target_features.is_sorted_by(|a, b| a < b),
+        target.target_features.windows(2).all(|pair| pair[0] < pair[1]),
         "Target::AARCH64_APPLE_DARWIN.target_features is not sorted and unique: {:?}",
         target.target_features
     );

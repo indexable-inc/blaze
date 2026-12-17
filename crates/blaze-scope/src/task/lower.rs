@@ -947,7 +947,7 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
-/// If `bytes[at..]` starts a Rust raw string literal (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`),
+/// If `bytes[at..]` starts a Rust raw string literal (`r".."`, `r#".."#`, `br#".."#`, raw C strings),
 /// returns `(body_start, hashes)` where `bytes[body_start - 1] == b'"'`. Requires the preceding
 /// byte not to be an identifier byte so identifiers ending in `r`/`br`/`cr` never trigger.
 fn raw_str_open(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
@@ -1004,7 +1004,7 @@ fn skip_block_comment(bytes: &[u8], at: usize) -> Option<usize> {
 }
 
 /// One home for skipping Rust comments (`//..`, nested `/*..*/`), raw string literals
-/// (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`), quoted string literals (`".."`, `b".."`, `c".."`),
+/// (`r".."`, `r#".."#`, `br#".."#`, raw C strings), quoted string literals (`".."`, `b".."`, C strings),
 /// and char/byte literals (`','`, `'"'`, `'\''`, `'\u{..}'`, without confusing lifetimes like `'a`
 /// or `'static`) inside attribute text. Returns the byte index immediately after the skipped token
 /// or comment (`bytes.len()` if unclosed), or `None` if `bytes[at..]` does not begin one.
