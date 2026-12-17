@@ -3,7 +3,7 @@
 //! text form against bitflags' own outputs, and a planted-bug control (rule 53): a complement
 //! that keeps undeclared bits, which the oracle must catch.
 
-use std::{format, string::String, vec::Vec};
+use std::{format, string::String};
 
 use blaze_sim::{Broke, Config, Tape};
 
@@ -105,8 +105,7 @@ fn case<O: Ops>(tape: &Tape) -> Result<(), Broke> {
     same(format!("set {b:#x}, toggle {a:#x}"), z.bits(), (((a | b) & !b) | b) ^ a)?;
     // The iterator yields flags whose union is the set, and collecting it rebuilds the set.
     same(format!("iter of {a:#x}"), x.iter().collect::<Set>().bits(), a)?;
-    let names: Vec<&str> = x.iter_names().map(|(name, _)| name).collect();
-    for name in &names {
+    for (name, _) in x.iter_names() {
         let flag = Set::from_name(name).ok_or_else(|| Broke::Oracle(format!("no flag named {name}")))?;
         same(format!("{name} in {a:#x}"), x.contains(flag), true)?;
     }

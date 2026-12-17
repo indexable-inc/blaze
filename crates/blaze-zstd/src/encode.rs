@@ -7,9 +7,9 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Alloc, Erased, FseSeqEncTables, Int, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, LinearGuard, SeqOp, Vec,
-    cap, count_seq_symbols_fast, fse_pack_sequences_fast, lz77_scan_default, lz77_scan_fast,
-    replace_linear,
+    Alloc, AllocFailure, Erased, FseSeqEncTables, Int, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE,
+    LinearGuard, SeqOp, Vec, cap, count_seq_symbols_fast, fse_pack_sequences_fast, lz77_scan_default,
+    lz77_scan_fast, replace_linear,
 };
 
 use crate::dict::ZstdDict;
@@ -41,8 +41,8 @@ using alloc: Alloc<'_>
 }
 
 #[inline]
-fn write_block_header<A: Allocator>(
-    out: &mut Vec<u8, A>,
+fn write_block_header(
+    write: &mut impl FnMut(&[u8]) -> Result<(), AllocFailure>,
     last_block: bool,
     block_type: u32,
     block_size: usize,
@@ -53,46 +53,49 @@ fn write_block_header<A: Allocator>(
     let last_bit: u32 = if last_block { 1 } else { 0 };
     let hdr = (size_u32 << 3) | ((block_type & 0x03) << 1) | last_bit;
     let [b0, b1, b2, _] = hdr.to_le_bytes();
-    out.try_extend_from_slice(&[b0, b1, b2])?;
+    write(&[b0, b1, b2])?;
     Ok(())
 }
 
 #[inline]
-fn write_raw_literals_header<A: Allocator>(
-    out: &mut Vec<u8, A>,
+fn write_raw_literals_header(
+    mut write: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
     lit_len: usize,
 ) -> Result<(), ZstdError> {
     if lit_len < 32 {
-        out.try_push(lit_len.truncate_to::<u8>() << 3).map_err(|r| r.why)?;
+        write(&[lit_len.truncate_to::<u8>() << 3])?;
     } else if lit_len < 4_096 {
         let v = (lit_len.truncate_to::<u16>() << 4) | 0b0100;
-        out.try_extend_from_slice(&v.to_le_bytes())?;
+        write(&v.to_le_bytes())?;
     } else {
         let Ok(len_u32) = u32::try_from(lit_len) else {
             return Err(ZstdError::CorruptLiterals);
         };
         let v = (len_u32 << 4) | 0b1100;
         let [b0, b1, b2, _] = v.to_le_bytes();
-        out.try_extend_from_slice(&[b0, b1, b2])?;
+        write(&[b0, b1, b2])?;
     }
     Ok(())
 }
 
 #[inline]
-fn write_num_sequences<A: Allocator>(out: &mut Vec<u8, A>, n: usize) -> Result<(), ZstdError> {
+fn write_num_sequences(
+    mut write: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
+    n: usize,
+) -> Result<(), ZstdError> {
     if n < 128 {
-        out.try_push(n.truncate_to::<u8>()).map_err(|r| r.why)?;
+        write(&[n.truncate_to::<u8>()])?;
     } else if n < 0x7F00 {
         let hi = ((n >> 8) + 128).truncate_to::<u8>();
         let lo = n.truncate_to::<u8>();
-        out.try_extend_from_slice(&[hi, lo])?;
+        write(&[hi, lo])?;
     } else {
         let adj = n.checked_sub(0x7F00).ok_or(ZstdError::CorruptSequences)?;
         let Ok(adj_u16) = u16::try_from(adj) else {
             return Err(ZstdError::CorruptSequences);
         };
         let [lo, hi] = adj_u16.to_le_bytes();
-        out.try_extend_from_slice(&[255u8, lo, hi])?;
+        write(&[255u8, lo, hi])?;
     }
     Ok(())
 }
@@ -326,27 +329,44 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         })
     }
 
-    /// Compress `input` into a freshly allocated RFC 8878 Zstandard frame in this encoder's
-    /// allocator.
-    pub fn compress(&mut self, input: &[u8], opts: CompressOpts) -> Result<Vec<u8, A>, ZstdError> {
-        let init_cap = (input.len() / 2).max(256).min(input.len().saturating_add(64));
-        let mut out = Vec::try_with_capacity_in(init_cap, self.block.alloc)?;
-        self.compress_into(input, opts, &mut out)?;
-        Ok(out)
+    /// Compress into a fresh frame in this encoder's allocator.
+    pub fn compress(
+        &mut self,
+        input: &[u8],
+        opts: CompressOpts,
+    ) -> Result<Vec<u8, A>, ZstdError> {
+        self.compress_frame(input, None, opts)
     }
 
-    /// Compress `input` with pre-hashed raw-content dictionary `dict` into a freshly allocated
-    /// RFC 8878 Zstandard frame in this encoder's allocator.
+    /// Compress using a pre-hashed raw-content dictionary in this encoder's allocator.
     pub fn compress_with_dict<D: Allocator + Copy>(
         &mut self,
         input: &[u8],
         dict: &ZstdDict<D>,
         opts: CompressOpts,
     ) -> Result<Vec<u8, A>, ZstdError> {
-        let init_cap = (input.len() / 2).max(256).min(input.len().saturating_add(64));
-        let mut out = Vec::try_with_capacity_in(init_cap, self.block.alloc)?;
-        self.compress_with_dict_into(input, dict, opts, &mut out)?;
+        self.compress_frame(input, dict.history(), opts)
+    }
+
+    fn compress_frame(
+        &mut self,
+        input: &[u8],
+        dict: Option<(&[u8], &[u32], &[u64])>,
+        opts: CompressOpts,
+    ) -> Result<Vec<u8, A>, ZstdError> {
+        let mut out = Vec::try_with_capacity_in(initial_capacity(input), self.block.alloc)?;
+        self.compress_inner(input, dict, opts, |bytes| out.try_extend_from_slice(bytes))?;
         Ok(out)
+    }
+
+    /// Write a frame in order. On error the sink may contain a partial frame.
+    pub fn compress_to(
+        &mut self,
+        input: &[u8],
+        opts: CompressOpts,
+        write: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
+    ) -> Result<(), ZstdError> {
+        self.compress_inner(input, None, opts, write)
     }
 
     /// Compress `input`, appending a complete RFC 8878 Zstandard frame into `out`.
@@ -356,7 +376,7 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         opts: CompressOpts,
         out: &mut Vec<u8, A>,
     ) -> Result<(), ZstdError> {
-        self.compress_inner(input, None, opts, out)
+        self.compress_to(input, opts, |bytes| out.try_extend_from_slice(bytes))
     }
 
     /// Compress `input` using pre-hashed raw-content dictionary `dict`, appending a complete
@@ -368,15 +388,7 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         opts: CompressOpts,
         out: &mut Vec<u8, A>,
     ) -> Result<(), ZstdError> {
-        if dict.bytes().is_empty() {
-            return self.compress_inner(input, None, opts, out);
-        }
-        self.compress_inner(
-            input,
-            Some((dict.bytes(), dict.fast_table(), dict.default_table())),
-            opts,
-            out,
-        )
+        self.compress_inner(input, dict.history(), opts, |bytes| out.try_extend_from_slice(bytes))
     }
 
     fn compress_inner(
@@ -384,10 +396,10 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         input: &[u8],
         dict: Option<(&[u8], &[u32], &[u64])>,
         opts: CompressOpts,
-        out: &mut Vec<u8, A>,
+        mut write: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
     ) -> Result<(), ZstdError> {
         // 1. Frame magic
-        out.try_extend_from_slice(&ZSTD_MAGIC.to_le_bytes())?;
+        write(&ZSTD_MAGIC.to_le_bytes())?;
 
         // 2. Frame header descriptor + optional Window_Descriptor + Frame_Content_Size
         let fast_mode = matches!(opts.level, Level::Fast);
@@ -411,31 +423,31 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         if opts.checksum {
             fhd |= 0x04;
         }
-        out.try_push(fhd).map_err(|r| r.why)?;
+        write(&[fhd])?;
 
         if !single_segment {
             let window_desc = if fast_mode { WINDOW_DESC_1M } else { WINDOW_DESC_2M };
-            out.try_push(window_desc).map_err(|r| r.why)?;
+            write(&[window_desc])?;
         }
 
         match fcs_flag {
             0 => {
-                out.try_push(len_u64.truncate_to::<u8>()).map_err(|r| r.why)?;
+                write(&[len_u64.truncate_to::<u8>()])?;
             }
             1 => {
-                out.try_extend_from_slice(&(len_u64 - 256).truncate_to::<u16>().to_le_bytes())?;
+                write(&(len_u64 - 256).truncate_to::<u16>().to_le_bytes())?;
             }
             2 => {
-                out.try_extend_from_slice(&len_u64.truncate_to::<u32>().to_le_bytes())?;
+                write(&len_u64.truncate_to::<u32>().to_le_bytes())?;
             }
             _ => {
-                out.try_extend_from_slice(&len_u64.to_le_bytes())?;
+                write(&len_u64.to_le_bytes())?;
             }
         }
 
         // 3. Blocks
         if input.is_empty() {
-            write_block_header(out, true, 0, 0)?;
+            write_block_header(&mut write, true, 0, 0)?;
         } else {
             let storage = Erased::new(self.block.alloc);
             let dict_len = with alloc = storage.handle() {
@@ -524,8 +536,8 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
 
                 if input_block.len() >= 4 {
                     if let Some(byte) = is_all_same(input_block) {
-                        write_block_header(out, last_block, 1, block_len)?;
-                        out.try_push(byte).map_err(|r| r.why)?;
+                        write_block_header(&mut write, last_block, 1, block_len)?;
+                        write(&[byte])?;
                         block_start = block_end;
                         continue;
                     }
@@ -567,8 +579,8 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
                     };
                     let next_fse = self.block.encode_compressed_block(fse_mode)?;
                     if self.block.comp_buf.len() < block_len {
-                        write_block_header(out, last_block, 2, self.block.comp_buf.len())?;
-                        out.try_extend_from_slice(self.block.comp_buf.as_slice())?;
+                        write_block_header(&mut write, last_block, 2, self.block.comp_buf.len())?;
+                        write(self.block.comp_buf.as_slice())?;
                         rep = trial_rep;
                         self.block.huff_cache.commit();
                         self.block.committed_fse = next_fse;
@@ -580,8 +592,8 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
                     self.block.committed_fse = SeqMasks::EMPTY;
                 }
 
-                write_block_header(out, last_block, 0, input_block.len())?;
-                out.try_extend_from_slice(input_block)?;
+                write_block_header(&mut write, last_block, 0, input_block.len())?;
+                write(input_block)?;
                 block_start = block_end;
             }
         }
@@ -589,7 +601,7 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         // 4. Optional trailing 32-bit XXH64 content checksum
         if opts.checksum {
             let hash = xxh64(input, 0);
-            out.try_extend_from_slice(&hash.truncate_to::<u32>().to_le_bytes())?;
+            write(&hash.truncate_to::<u32>().to_le_bytes())?;
         }
 
         Ok(())
@@ -603,20 +615,22 @@ impl<A: Allocator + Copy> BlockEncState<A> {
             BlockFseMode::Predefined { .. } => (false, false),
         };
         self.comp_buf.clear();
+        let output = &mut self.comp_buf;
+        let mut write = |bytes: &[u8]| output.try_extend_from_slice(bytes);
         if !encode_huffman_literals_into(
             self.literals_buf.as_slice(),
             fast_mode,
             &mut self.huff_cache,
             &mut self.huff_payload,
-            &mut self.comp_buf,
+            &mut write,
         )? {
-            write_raw_literals_header(&mut self.comp_buf, self.literals_buf.len())?;
-            self.comp_buf.try_extend_from_slice(self.literals_buf.as_slice())?;
+            write_raw_literals_header(&mut write, self.literals_buf.len())?;
+            write(self.literals_buf.as_slice())?;
         }
 
+        write_num_sequences(write, self.raw_seqs.len())?;
         match fse_mode {
             BlockFseMode::Predefined { reuse } => {
-                write_num_sequences(&mut self.comp_buf, self.raw_seqs.len())?;
                 let mode_byte: u8 = if reuse { 0xFC } else { 0x00 };
                 self.comp_buf.try_push(mode_byte).map_err(|r| r.why)?;
                 pack_raw_sequences_fse(
@@ -644,8 +658,6 @@ impl<A: Allocator + Copy> BlockEncState<A> {
             &mut of_counts,
             &mut ml_counts,
         );
-
-        write_num_sequences(&mut self.comp_buf, raw_seqs.len())?;
 
         let (ll_tbl, of_tbl, ml_tbl, packed, next_masks): (
             &FseEncTable,
@@ -723,7 +735,9 @@ impl<A: Allocator + Copy> BlockEncState<A> {
                     }
                     SeqTableChoice::Custom { ref norm, max_sym, log } => {
                         let slice = norm.get(..=max_sym).ok_or(ZstdError::CorruptFse)?;
-                        write_fse_header(slice, log, &mut self.comp_buf)?;
+                        write_fse_header(slice, log, |byte| {
+                            self.comp_buf.try_push(byte).map_err(|r| r.why)
+                        })?;
                     }
                 }
             }
@@ -793,11 +807,6 @@ impl<A: Allocator + Copy> BlockEncState<A> {
     }
 }
 
-pub(crate) fn compress_in_inner<A: Allocator + Copy>(
-    input: &[u8],
-    opts: CompressOpts,
-    alloc: A,
-) -> Result<Vec<u8, A>, ZstdError> {
-    let mut enc = ZstdEncoder::try_new_in(alloc)?;
-    enc.compress(input, opts)
+fn initial_capacity(input: &[u8]) -> usize {
+    (input.len() / 2).max(256).min(input.len().saturating_add(64))
 }

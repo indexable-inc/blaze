@@ -42,6 +42,15 @@
       "files": [
         "crates/blaze-hex/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Preserve the generic decode_in API and check successful buffer teardown.",
+      "mechanism": "Keep Result<Vec<u8, A>, DecodeError> for the public hex re-export. Exercise a borrowed counting allocator and verify that dropping the output releases its allocation.",
+      "files": [
+        "crates/blaze-hex/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -57,6 +66,8 @@
     "H260 static review found no listed Stage-0 incompatibilities. Decoders reject odd lengths and invalid digits, and the default encoder uses lowercase for vector blocks and scalar tails. Added unit cases for non-ASCII bytes at both digit offsets. No tests run.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. encode_array and encode_array_str enforce their documented OUT == 2 * N contract at compile time. SIMD reads only complete chunks of 16 bytes.",
-    "H376 static review only. The decode_in buffer is the public return value. No blaze-std dependency."
+    "H376 static review only. The decode_in buffer is the public return value. No blaze-std dependency.",
+    "H408 static review only. Restored decode_in<A: Allocator> for crates/blaze-std/src/lib.rs:276 (pub use blaze_hex as hex) and crates/blaze-std/src/crypto.rs:902,915 (rfc8439_section_2_8_2_chacha20_poly1305_vector) and :1251 (xchacha20_poly1305_and_hchacha20_draft_vectors). Both callers pass Alloc and read as_slice().",
+    "H408 retained encode_append for crates/blaze-tab/src/write.rs, crates/blaze-cli/src/single_file.rs and crates/blaze-state/src/schema.rs. encode_in callers are crates/blaze-proc-macro/src/module.rs, crates/blaze-proc-macro/src/native_c_tasks.rs, crates/blaze-proc-macro/src/native_setting_tests.rs, crates/blaze-proc-macro/src/native_unit.rs, crates/blaze-proc-macro/src/script_unit.rs, crates/blaze-remote/src/s3.rs, crates/blaze-remote/src/tests.rs and crates/blaze-std/src/tests/forms.rs."
   ]
 }

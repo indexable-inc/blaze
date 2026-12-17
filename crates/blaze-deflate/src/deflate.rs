@@ -131,27 +131,29 @@ struct Bits {
 
 impl Bits {
     /// `n` bits (at most 32) of `value`. The caller has reserved room in `out`.
-    fn put<B: Allocator>(&mut self, out: &mut Vec<u8, B>, value: u32, n: u32) {
+    fn put<B: Allocator>(&mut self, out: &mut Vec<u8, B>, value: u32, n: u32) -> Result<(), AllocFailure> {
         self.value |= u64::from(value) << self.n;
         self.n += n;
         if self.n >= 32 {
             let [a, b, c, d, ..] = self.value.to_le_bytes();
-            out.extend_from_slice(&[a, b, c, d]);
+            out.try_extend_from_slice(&[a, b, c, d])?;
             self.value >>= 32;
             self.n -= 32;
         }
+        Ok(())
     }
 
     /// Zeros to the next byte, and every whole byte out.
-    fn align<B: Allocator>(&mut self, out: &mut Vec<u8, B>) {
+    fn align<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
         let pad = (8 - self.n % 8) % 8;
-        self.put(out, 0, pad);
+        self.put(out, 0, pad)?;
         while self.n >= 8 {
             let [byte, ..] = self.value.to_le_bytes();
-            out.push(byte);
+            out.try_extend_from_slice(&[byte])?;
             self.value >>= 8;
             self.n -= 8;
         }
+        Ok(())
     }
 }
 
@@ -203,14 +205,14 @@ impl<A: Allocator, P> Drop for PlantedDeflate<A, P> {
 /// The deflater as it ships: [`PlantedDeflate`] with no plant.
 pub type Deflate<A> = PlantedDeflate<A, NoPlant>;
 
-impl<A: Allocator + Clone> PlantedDeflate<A, NoPlant> {
+impl<A: Allocator> PlantedDeflate<A, NoPlant> {
     /// A deflater at `level`, its buffers in `alloc`.
     pub fn new_in(level: Level, alloc: A) -> Deflate<A> {
         PlantedDeflate::new_planted(level, alloc, NoPlant)
     }
 }
 
-impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
+impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
     /// [`Deflate::new_in`] with its plant seam: `plant` is a control's [`DeflatePlant`].
     pub fn new_planted(level: Level, alloc: A, plant: P) -> PlantedDeflate<A, P> {
         PlantedDeflate {
@@ -231,9 +233,7 @@ impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
             plant,
         }
     }
-}
 
-impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
     /// `input` taken; whatever whole blocks it completes are appended to `out`.
     pub fn write<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
         self.process(input, out, false)
@@ -244,7 +244,7 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
         self.process(&[], out, true)
     }
 
-    fn process<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), DeflateError> {
+    pub(crate) fn process<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), DeflateError> {
         match self.stream {
             Stream::Open => {}
             Stream::Finished => return Err(DeflateError::Finished),
@@ -273,7 +273,7 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
             self.encode(self.data.len(), out)?;
             self.emit_block(true, out)?;
             // emit_block's spare 64 bytes cover the pending word and alignment.
-            self.bits.align(out);
+            self.bits.align(out)?;
             self.stream = Stream::Finished;
             self.data.clear();
         }
@@ -532,7 +532,7 @@ impl Block<'_> {
         match kind {
             Kind::Stored => self.write_stored(w, out, last)?,
             Kind::Fixed => {
-                w.put(out, u32::from(last) | (1 << 1), 3);
+                w.put(out, u32::from(last) | (1 << 1), 3)?;
                 let mut lit_codes = [0u16; 288];
                 canonical(&FIXED_LIT_LENS, &mut lit_codes)?;
                 let mut dist_codes = [0u16; 32];
@@ -540,19 +540,19 @@ impl Block<'_> {
                 self.write_symbols(w, out, &FIXED_LIT_LENS, &lit_codes, &FIXED_DIST_LENS, &dist_codes)?;
             }
             Kind::Dynamic => {
-                w.put(out, u32::from(last) | (2 << 1), 3);
-                w.put(out, word(hlit - 257)?, 5);
-                w.put(out, word(hdist - 1)?, 5);
-                w.put(out, word(hclen - 4)?, 4);
+                w.put(out, u32::from(last) | (2 << 1), 3)?;
+                w.put(out, word(hlit - 257)?, 5)?;
+                w.put(out, word(hdist - 1)?, 5)?;
+                w.put(out, word(hclen - 4)?, 4)?;
                 for &symbol in PRECODE_ORDER.iter().take(hclen) {
-                    w.put(out, u32::from(at(&pre_lens, symbol)?), 3);
+                    w.put(out, u32::from(at(&pre_lens, symbol)?), 3)?;
                 }
                 let mut pre_codes = [0u16; 19];
                 canonical(&pre_lens, &mut pre_codes)?;
                 for &(symbol, extra) in items {
                     let s = usize::from(symbol);
-                    w.put(out, u32::from(at(&pre_codes, s)?), u32::from(at(&pre_lens, s)?));
-                    w.put(out, u32::from(extra), repeat_bits(symbol));
+                    w.put(out, u32::from(at(&pre_codes, s)?), u32::from(at(&pre_lens, s)?))?;
+                    w.put(out, u32::from(extra), repeat_bits(symbol))?;
                 }
                 let mut lit_codes = [0u16; LIT_SYMBOLS];
                 canonical(&lit_lens, &mut lit_codes)?;
@@ -574,7 +574,7 @@ impl Block<'_> {
         dist_codes: &[u16],
     ) -> Result<(), AllocFailure> {
         let lit = |w: &mut Bits, out: &mut Vec<u8, B>, s: usize| -> Result<(), AllocFailure> {
-            w.put(out, u32::from(at(lit_codes, s)?), u32::from(at(lit_lens, s)?));
+            w.put(out, u32::from(at(lit_codes, s)?), u32::from(at(lit_lens, s)?))?;
             Ok(())
         };
         for &sym in self.syms {
@@ -587,10 +587,10 @@ impl Block<'_> {
             let distance = usize::from(u16::from_le_bytes([lo, hi])) + 1;
             let lc = usize::from(at(&LEN_CODE, usize::from(delta))?);
             lit(w, out, 257 + lc)?;
-            w.put(out, word(length - usize::from(at(&LEN_BASE, lc)?))?, u32::from(at(&LEN_EXTRA, lc)?));
+            w.put(out, word(length - usize::from(at(&LEN_BASE, lc)?))?, u32::from(at(&LEN_EXTRA, lc)?))?;
             let dc = dist_code(distance);
-            w.put(out, u32::from(at(dist_codes, dc)?), u32::from(at(dist_lens, dc)?));
-            w.put(out, word(distance - usize::from(at(&DIST_BASE, dc)?))?, u32::from(at(&DIST_EXTRA, dc)?));
+            w.put(out, u32::from(at(dist_codes, dc)?), u32::from(at(dist_lens, dc)?))?;
+            w.put(out, word(distance - usize::from(at(&DIST_BASE, dc)?))?, u32::from(at(&DIST_EXTRA, dc)?))?;
         }
         lit(w, out, 256)
     }
@@ -600,11 +600,11 @@ impl Block<'_> {
         for i in 0..count {
             let end = ((i + 1) * STORED_MOST).min(self.span.len());
             let piece = self.span.get(i * STORED_MOST..end).ok_or_else(|| overflow("stored block", self.span.len()))?;
-            w.put(out, u32::from(last && i == count - 1), 3);
-            w.align(out);
+            w.put(out, u32::from(last && i == count - 1), 3)?;
+            w.align(out)?;
             let len = word(piece.len())?;
-            w.put(out, len | ((!len & 0xffff) << 16), 32);
-            out.extend_from_slice(piece);
+            w.put(out, len | ((!len & 0xffff) << 16), 32)?;
+            out.try_extend_from_slice(piece)?;
         }
         Ok(())
     }

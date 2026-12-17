@@ -568,9 +568,11 @@ pub fn grad<A: Allocator + Copy>(
     vars: &[VarId],
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
     g.node(root)?;
-    let mut out = OwnVec::with_capacity_in(vars.len().min(crate::INITIAL_CAPACITY), g.alloc());
+    let limit = crate::table_limit::<ExprId>(vars.len())?;
+    let mut out = OwnVec::try_with_capacity_in(vars.len().min(crate::INITIAL_CAPACITY), g.alloc())
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     for &v in vars {
-        out.push(diff(g, root, v)?);
+        out.try_push(diff(g, root, v)?).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     }
     Ok(out)
 }
@@ -593,12 +595,8 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     vars: &[VarId],
     plant: AlgebraPlant,
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
-    g.node(root)?;
-    let mut out = OwnVec::with_capacity_in(vars.len().min(crate::INITIAL_CAPACITY), g.alloc());
-    reverse_into(g, root, vars, plant, |d| {
-        out.push(d);
-        Ok(())
-    })?;
+    let mut out = OwnVec::new_in(g.alloc());
+    reverse_into(g, root, vars, plant, &mut out)?;
     Ok(out)
 }
 
@@ -607,7 +605,7 @@ fn reverse_into<A: Allocator + Copy>(
     root: ExprId,
     vars: &[VarId],
     plant: AlgebraPlant,
-    mut emit: impl FnMut(ExprId) -> Result<(), AlgebraError>,
+    out: &mut OwnVec<ExprId, A>,
 ) -> Result<(), AlgebraError> {
     let n = g.root_len(root)?;
     // 1. Collect reachable nodes in post-order (children always precede parents).
@@ -766,10 +764,15 @@ fn reverse_into<A: Allocator + Copy>(
     }
 
     // 4. Read off each requested variable's accumulated symbolic adjoint.
+    let limit = crate::table_limit::<ExprId>(vars.len())?;
+    if out.capacity() == 0 {
+        out.try_reserve_exact(vars.len().min(crate::INITIAL_CAPACITY))
+            .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    }
     for &v in vars {
         let var_node = g.intern(Op::Var(v));
         let deriv = adj.get(u32_to_usize(var_node.0)).copied().flatten().map_or(zero, |(d, _)| d);
-        emit(deriv)?;
+        out.try_push(deriv).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     }
     Ok(())
 }
@@ -840,19 +843,12 @@ pub fn jacobian<A: Allocator + Copy>(
     let cells = outputs.len().checked_mul(vars.len())
         .filter(|&count| count <= limit)
         .ok_or(AlgebraError::SaturationBoundHit { limit })?;
-    let Ok(mut out) = OwnVec::try_with_capacity_in(cells.min(crate::INITIAL_CAPACITY), g.alloc()) else {
-        return Err(AlgebraError::SaturationBoundHit { limit });
-    };
-    if cells == 0 {
-        return Ok(out);
-    }
-    for &f in outputs {
-        reverse_into(g, f, vars, AlgebraPlant::None, |d| {
-            let Ok(()) = out.try_push(d) else {
-                return Err(AlgebraError::SaturationBoundHit { limit });
-            };
-            Ok(())
-        })?;
+    let mut out = OwnVec::try_with_capacity_in(cells.min(crate::INITIAL_CAPACITY), g.alloc())
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    if cells != 0 {
+        for &f in outputs {
+            reverse_into(g, f, vars, AlgebraPlant::None, &mut out)?;
+        }
     }
     Ok(out)
 }
@@ -864,14 +860,7 @@ pub fn hessian<A: Allocator + Copy>(
     root: ExprId,
     vars: &[VarId],
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
-    g.node(root)?;
-    let storage = Erased::new(g.alloc());
-    let mut first = crate::scratch::<ExprId, _>(g.alloc());
-    with alloc = storage.handle() { first.reserve_exact(vars.len().min(crate::INITIAL_CAPACITY)); }
-    reverse_into(g, root, vars, AlgebraPlant::None, |d| {
-        with alloc = storage.handle() { first.push(d); }
-        Ok(())
-    })?;
+    let first = grad_reverse(g, root, vars)?;
     jacobian(g, &first, vars)
 }
 

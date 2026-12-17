@@ -24,23 +24,40 @@ fn the_check_is_stds() {
         b"\xc0\x80",
         b"\xed\xa0\x80",
     ];
+    const MAX_INITIAL: usize = 299;
+    const MAX_INSERTIONS: usize = 3;
+    const MAX_PIECE: usize = {
+        let mut longest = 0;
+        let mut i = 0;
+        while i < PIECES.len() {
+            if PIECES[i].len() > longest {
+                longest = PIECES[i].len();
+            }
+            i += 1;
+        }
+        longest
+    };
     let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
     for _ in 0..4000 {
-        let mut bytes = vec![b'x'; rng.index(300)];
-        for _ in 0..rng.index(4) {
+        let mut buffer = [b'x'; MAX_INITIAL + MAX_INSERTIONS * MAX_PIECE];
+        let mut len = rng.index(MAX_INITIAL + 1);
+        for _ in 0..rng.index(MAX_INSERTIONS + 1) {
             let piece = PIECES[rng.index(PIECES.len())];
-            let at = rng.index(bytes.len() + 1);
-            bytes.splice(at..at, piece.iter().copied());
+            let at = rng.index(len + 1);
+            buffer.copy_within(at..len, at + piece.len());
+            buffer[at..at + piece.len()].copy_from_slice(piece);
+            len += piece.len();
         }
-        assert_eq!(check(&bytes), std::str::from_utf8(&bytes).map(drop), "{bytes:?}");
-        let ascii = ascii_prefix(&bytes);
+        let bytes = &buffer[..len];
+        assert_eq!(check(bytes), std::str::from_utf8(bytes).map(drop), "{bytes:?}");
+        let ascii = ascii_prefix(bytes);
         assert!(ascii % 64 == 0 && bytes[..ascii].iter().all(|&byte| byte < 0x80));
     }
 }
 
 #[test]
 fn the_ascii_prefix_stops_at_the_chunk_with_a_high_byte() {
-    let mut bytes = vec![b'a'; 200];
+    let mut bytes = [b'a'; 200];
     assert_eq!(ascii_prefix(&bytes), 192);
     bytes[130] = 0xc3;
     assert_eq!(ascii_prefix(&bytes), 128);
@@ -144,9 +161,9 @@ fn bytes_that_are_not_utf8_say_where() {
 /// Held bytes are the owner's range, kept alive by it; they have no `Arc` of their own.
 #[test]
 fn held_bytes_keep_their_owner() {
-    let owner: Arc<Vec<u8>> = Arc::new(b"head fn f() {} tail".to_vec());
+    let owner = Arc::new(*b"head fn f() {} tail");
     let range: *const [u8] = &owner[5..14];
-    // SAFETY: the `Vec` is never written or dropped while `owner`'s counts live, and the
+    // SAFETY: the array is never written or dropped while `owner`'s counts live, and the
     // `Bytes` holds one.
     let bytes = unsafe { Bytes::held(range, Arc::clone(&owner) as Arc<dyn Send + Sync>) };
     assert_eq!(Arc::strong_count(&owner), 2);

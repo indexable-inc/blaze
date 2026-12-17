@@ -83,7 +83,7 @@ pub enum IpcError {
     Unsupported { field: Option<usize>, what: &'static str, code: i64 },
     /// Bytes that say something impossible: `what`.
     Corrupt { field: Option<usize>, what: &'static str },
-    /// A column past what the format holds (32-bit offsets): `what`.
+    /// A column or buffer exceeding an allocation or format limit: `what`.
     TooLarge { field: usize, what: &'static str },
     /// A column could not be made of what was read.
     Column { field: usize, error: ColumnError },
@@ -122,6 +122,16 @@ impl fmt::Display for IpcError {
             IpcError::FieldsDiffer => f.write_str("an Arrow batch of other fields than its stream's"),
             IpcError::Failed => f.write_str("an Arrow stream writer that failed before is used again"),
         }
+    }
+}
+
+impl From<blaze_own::AllocFailure> for IpcError {
+    fn from(error: blaze_own::AllocFailure) -> Self {
+        let what = match error {
+            blaze_own::AllocFailure::CapacityOverflow { .. } => "IPC buffer capacity overflow",
+            blaze_own::AllocFailure::Refused { .. } => "allocator refused IPC buffer growth",
+        };
+        Self::TooLarge { field: 0, what }
     }
 }
 

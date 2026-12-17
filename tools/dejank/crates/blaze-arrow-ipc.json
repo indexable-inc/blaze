@@ -71,6 +71,18 @@
         "crates/blaze-arrow-ipc/src/tests.rs",
         "crates/blaze-arrow-ipc/src/write.rs"
       ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Preserve the re-exported Arrow IPC interface and handle buffer growth failures.",
+      "mechanism": "Keep the public vector types, constructor, writer results and IpcError variants. Use fallible buffer operations for schema reads, records, footer blocks, dictionary remapping and output. Report capacity overflow and allocator refusal through TooLarge. Check column lookup, saturate dictionary totals and cover prefix rollback with a bounded output allocator.",
+      "files": [
+        "crates/blaze-arrow-ipc/src/lib.rs",
+        "crates/blaze-arrow-ipc/src/read.rs",
+        "crates/blaze-arrow-ipc/src/write.rs",
+        "crates/blaze-arrow-ipc/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -88,6 +100,7 @@
     "H260 static review retained legacy length prefixes, optional stream EOF, single-stream trailing-byte rejection and concatenated StreamReader semantics. Added inline framing, bitmap and nullable UTF-8 cases without running builds or tests.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static audit covered FlatBuffers access, dictionary bounds, writer reservations and footer sorting.",
-    "H376 static review only. Public output types are unchanged. This crate has no blaze-std dependency."
+    "H376 static review only. Public output types are unchanged. This crate has no blaze-std dependency.",
+    "H408 static review restored the public surface exported by crates/blaze-std/src/lib.rs:977 (arrow, pub use blaze_arrow_ipc::*): Read.fields, metadata and batches, StreamReader::read, StreamWriter::{new,write,finish,dictionary_size}, stream, file, messages and IpcError. No other external caller found. Final column buffers feed crates/blaze-columns/src/lib.rs directly. No builds or tests run."
   ]
 }

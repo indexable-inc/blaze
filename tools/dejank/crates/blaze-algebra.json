@@ -110,6 +110,17 @@
         "crates/blaze-algebra/src/solve.rs",
         "crates/blaze-algebra/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Preserve the algebra API while making gradient and solver output reservation fallible.",
+      "mechanism": "Append adjoints directly to the result, reuse grad_reverse for Hessians, back-substitute in the right-hand side buffer and compare the full interval table with scalar evaluation.",
+      "files": [
+        "crates/blaze-algebra/src/diff.rs",
+        "crates/blaze-algebra/src/solve.rs",
+        "crates/blaze-algebra/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -131,6 +142,10 @@
     },
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 Static review covered graph IDs, const evaluation, rational rounding, allocation bounds and invalid rewrite handling.",
-    "H376 static review only. Public output types are unchanged. This crate has no blaze-std dependency."
+    "H376 static review only. Public output types are unchanged. This crate has no blaze-std dependency.",
+    {
+      "lane": "H408",
+      "summary": "Static audit only. crates/blaze-std/src/lib.rs:806 publicly re-exports blaze_algebra::* through bstd::algebra. Restored the original allocator-bearing signatures of grad, grad_reverse, grad_reverse_with_plant, jacobian, hessian, hvp, active_vars, eval_intervals, solve_linear_system and standard_rewrite_rules, including the direct return of standard_rewrite_rules. No direct external calls found."
+    }
   ]
 }

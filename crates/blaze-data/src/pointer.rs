@@ -584,17 +584,20 @@ fn unescape_token_to_string<A: Allocator + Copy>(
     if !raw_token.contains('~') {
         return Ok(String::try_from_str_in(raw_token, alloc)?);
     }
-    let mut bytes = Vec::try_with_capacity_in(raw_token.len().min(INITIAL_ITEMS), alloc)?;
+    let mut out = String::try_with_capacity_in(raw_token.len().min(INITIAL_ITEMS), alloc)?;
     let mut iter = UnescapedBytes::new(raw_token, plant_wrong_order);
-    while let Some(b) = iter.next_byte() {
-        bytes
-            .try_push(b)
-            .map_err(|r| PointerError::Alloc(r.why))?;
+    // Copy intact UTF-8 spans and decode only ASCII escapes with the lookup decoder.
+    while let Some(rest) = raw_token.get(iter.pos..) {
+        let Some((prefix, _)) = rest.split_once('~') else {
+            out.try_push_str(rest)?;
+            return Ok(out);
+        };
+        out.try_push_str(prefix)?;
+        iter.pos += prefix.len();
+        let escaped = iter.next_byte().ok_or(PointerError::InvalidEscape { offset: iter.pos })?;
+        out.try_push(char::from(escaped))?;
     }
-    match String::from_utf8(bytes) {
-        Ok(s) => Ok(s),
-        Err(_) => Err(PointerError::InvalidEscape { offset: 0 }),
-    }
+    Err(PointerError::InvalidEscape { offset: iter.pos })
 }
 
 // ------------------------------------------------------------------------------------------------

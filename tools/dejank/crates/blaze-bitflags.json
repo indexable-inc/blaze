@@ -23,6 +23,15 @@
       "files": [
         "crates/blaze-bitflags/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H408",
+      "severity": "P2",
+      "summary": "Stream flag names in the simulator oracle.",
+      "mechanism": "Iterate Set::iter_names directly instead of collecting a test Vec.",
+      "files": [
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -44,6 +53,10 @@
     },
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. The flag macros and iterators required no changes under the six safety rules.",
-    "H376 static review only. Keep the exported bitflags! API and __flags! because downstream expansions invoke both macros."
+    "H376 static review only. Keep the exported bitflags! API and __flags! because downstream expansions invoke both macros.",
+    {
+      "lane": "H408",
+      "summary": "Static review found no production Vec, Frame types or panicking entry points. crates/blaze-std/src/lib.rs re-exports bitflags! and __flags! through bstd::bitflags. crates/blaze-bstd-convert/src/catalog.rs rewrites bitflags::bitflags to blaze_bitflags::bitflags. Both expansion forms call $crate::__flags!. No private macros remain."
+    }
   ]
 }

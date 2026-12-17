@@ -9,7 +9,7 @@ use blaze_own::{
     planted::{NoPlant, Planted},
 };
 
-use crate::{CborPlant, Decoder, Error, Event, Limits, wide, why, write};
+use crate::{CborPlant, Decoder, Error, Event, Head, Limits, why};
 
 /// Bound initial container reservations and the size of each byte-string append.
 /// The decoder charges the full value count and payload length before either.
@@ -42,22 +42,32 @@ pub fn write_into_planted<A: Allocator, B: Allocator, S: Allocator + Clone>(
         false => Order::LengthFirst,
         true => Order::Sorted,
     };
-    for visit in Walk::new_in(value, order, scratch) {
-        match visit {
-            Visit::Leaf(Value::Null) => write::null(out),
-            Visit::Leaf(Value::Bool(b)) => write::boolean(out, *b),
-            Visit::Leaf(Value::Int(n)) => write::int(out, *n),
-            Visit::Leaf(Value::Float(x)) => write::float(out, *x),
-            Visit::Leaf(Value::Text(text)) => write::text(out, text.as_str()),
-            Visit::Leaf(Value::Bytes(bytes)) => write::bytes(out, bytes.as_slice()),
-            Visit::Leaf(Value::List(list)) => write::array(out, wide(list.len())),
-            Visit::Leaf(Value::Map(map)) => write::map(out, wide(map.len())),
-            Visit::StartList(list) => write::array(out, wide(list.len())),
-            Visit::StartMap(map) => write::map(out, wide(map.len())),
-            Visit::Key(_, key) => write::text(out, key),
-            Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => {}
-        }
+    for (head, payload) in chunks(value, order, scratch) {
+        head.append(out, payload);
     }
+}
+
+fn chunks<'v, A: Allocator, S: Allocator + Clone>(
+    value: &'v Value<A>,
+    order: Order,
+    scratch: S,
+) -> impl Iterator<Item = (Head, &'v [u8])> {
+    Walk::new_in(value, order, scratch).filter_map(|visit| {
+        let event = match visit {
+            Visit::Leaf(Value::Null) => Event::Null,
+            Visit::Leaf(Value::Bool(b)) => Event::Bool(*b),
+            Visit::Leaf(Value::Int(n)) => Event::Int(*n),
+            Visit::Leaf(Value::Float(x)) => Event::Float(*x),
+            Visit::Leaf(Value::Text(text)) => Event::Text(text.as_str()),
+            Visit::Leaf(Value::Bytes(bytes)) => Event::Bytes(bytes.as_slice()),
+            Visit::Leaf(Value::List(list)) => Event::StartList { len: list.len() },
+            Visit::Leaf(Value::Map(map)) | Visit::StartMap(map) => Event::StartMap { len: map.len() },
+            Visit::StartList(list) => Event::StartList { len: list.len() },
+            Visit::Key(_, key) => Event::Key(key),
+            Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => return None,
+        };
+        event.parts()
+    })
 }
 
 /// One value read from `bytes` in `alloc`, within `limits`; every rule in the crate's docs

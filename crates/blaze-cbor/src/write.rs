@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 use blaze_data::Int;
 use blaze_own::{Int as _, Vec};
 
-use crate::{major, wide};
+use crate::{Event, major, wide};
 
 pub(crate) const FALSE: u8 = 0xf4;
 pub(crate) const TRUE: u8 = 0xf5;
@@ -54,6 +54,56 @@ impl Head {
             HeadBytes::Long(bytes) => bytes,
         }
     }
+
+    fn integer(n: Int) -> Self {
+        // Int spans i64::MIN through u64::MAX. For negatives, !v = -1 - v.
+        let v = n.as_i128();
+        if v < 0 {
+            Self::new(major::NEGATIVE, (!v).truncate_to::<u64>())
+        } else {
+            Self::new(major::UINT, v.truncate_to::<u64>())
+        }
+    }
+
+    fn float(x: f64) -> Self {
+        let half = if x.is_nan() { Some(NAN_HALF) } else { to_half(x) };
+        let bytes = if let Some(half) = half {
+            let [a, b] = half.to_be_bytes();
+            HeadBytes::Short([HALF, a, b])
+        } else if let Some(single) = to_single(x) {
+            let [a, b, c, d] = single.to_bits().to_be_bytes();
+            HeadBytes::Word([SINGLE, a, b, c, d])
+        } else {
+            let [a, b, c, d, e, f, g, h] = x.to_bits().to_be_bytes();
+            HeadBytes::Long([DOUBLE, a, b, c, d, e, f, g, h])
+        };
+        Self { bytes }
+    }
+
+    pub(crate) fn append<A: Allocator>(&self, out: &mut Vec<u8, A>, payload: &[u8]) {
+        // Reserve the complete item before appending either part.
+        out.reserve(self.as_bytes().len().saturating_add(payload.len()));
+        out.extend_from_slice(self.as_bytes());
+        out.extend_from_slice(payload);
+    }
+}
+
+impl<'a> Event<'a> {
+    /// Definite-length containers need no closing bytes.
+    pub(crate) fn parts(self) -> Option<(Head, &'a [u8])> {
+        let head = match self {
+            Self::Null => Head { bytes: HeadBytes::Inline([NULL]) },
+            Self::Bool(b) => Head { bytes: HeadBytes::Inline([if b { TRUE } else { FALSE }]) },
+            Self::Int(n) => Head::integer(n),
+            Self::Float(x) => Head::float(x),
+            Self::Bytes(bytes) => return Some((Head::new(major::BYTES, wide(bytes.len())), bytes)),
+            Self::Text(t) | Self::Key(t) => return Some((Head::new(major::TEXT, wide(t.len())), t.as_bytes())),
+            Self::StartList { len } => Head::new(major::ARRAY, wide(len)),
+            Self::StartMap { len } => Head::new(major::MAP, wide(len)),
+            Self::EndList | Self::EndMap => return None,
+        };
+        Some((head, &[]))
+    }
 }
 
 /// The bytes a head of `n` takes: what a writer that sizes a frame before it writes adds up.
@@ -67,42 +117,32 @@ pub const fn head_len(n: u64) -> usize {
     }
 }
 
-fn head<A: Allocator>(out: &mut Vec<u8, A>, major: u8, n: u64) {
-    out.extend_from_slice(Head::new(major, n).as_bytes());
-}
-
 pub fn uint<A: Allocator>(out: &mut Vec<u8, A>, n: u64) {
-    head(out, major::UINT, n);
+    out.extend_from_slice(Head::new(major::UINT, n).as_bytes());
 }
 
 /// The negative integer `-1 - n`.
 pub fn negative<A: Allocator>(out: &mut Vec<u8, A>, n: u64) {
-    head(out, major::NEGATIVE, n);
+    out.extend_from_slice(Head::new(major::NEGATIVE, n).as_bytes());
 }
 
 /// An integer of either sign.
 pub fn int<A: Allocator>(out: &mut Vec<u8, A>, n: Int) {
-    // Int ranges from i64::MIN to u64::MAX. For negatives, !v = -1 - v.
-    let v = n.as_i128();
-    if v < 0 {
-        negative(out, (!v).truncate_to::<u64>());
-    } else {
-        uint(out, v.truncate_to::<u64>());
-    }
+    out.extend_from_slice(Head::integer(n).as_bytes());
 }
 
 pub fn bytes<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
-    head(out, major::BYTES, wide(bytes.len()));
+    out.extend_from_slice(Head::new(major::BYTES, wide(bytes.len())).as_bytes());
     out.extend_from_slice(bytes);
 }
 
 /// The head of a byte string of `len` bytes, which the caller appends (from parts).
 pub fn bytes_head<A: Allocator>(out: &mut Vec<u8, A>, len: usize) {
-    head(out, major::BYTES, wide(len));
+    out.extend_from_slice(Head::new(major::BYTES, wide(len)).as_bytes());
 }
 
 pub fn text<A: Allocator>(out: &mut Vec<u8, A>, text: &str) {
-    head(out, major::TEXT, wide(text.len()));
+    out.extend_from_slice(Head::new(major::TEXT, wide(text.len())).as_bytes());
     out.extend_from_slice(text.as_bytes());
 }
 
@@ -116,30 +156,18 @@ pub fn null<A: Allocator>(out: &mut Vec<u8, A>) {
 
 /// The head of an array of `len` items, which follow it.
 pub fn array<A: Allocator>(out: &mut Vec<u8, A>, len: u64) {
-    head(out, major::ARRAY, len);
+    out.extend_from_slice(Head::new(major::ARRAY, len).as_bytes());
 }
 
 /// The head of a map of `len` entries, whose keys and values follow, keys in order.
 pub fn map<A: Allocator>(out: &mut Vec<u8, A>, len: u64) {
-    head(out, major::MAP, len);
+    out.extend_from_slice(Head::new(major::MAP, len).as_bytes());
 }
 
 /// `x` in the shortest of half, single and double precision that holds it exactly; every NaN
 /// as `f9 7e00`.
 pub fn float<A: Allocator>(out: &mut Vec<u8, A>, x: f64) {
-    if x.is_nan() {
-        out.push(HALF);
-        out.extend_from_slice(&NAN_HALF.to_be_bytes());
-    } else if let Some(half) = to_half(x) {
-        out.push(HALF);
-        out.extend_from_slice(&half.to_be_bytes());
-    } else if let Some(single) = to_single(x) {
-        out.push(SINGLE);
-        out.extend_from_slice(&single.to_bits().to_be_bytes());
-    } else {
-        out.push(DOUBLE);
-        out.extend_from_slice(&x.to_bits().to_be_bytes());
-    }
+    out.extend_from_slice(Head::float(x).as_bytes());
 }
 
 /// `x` as a single if that is exact.

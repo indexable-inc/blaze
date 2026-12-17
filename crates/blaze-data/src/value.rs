@@ -224,7 +224,10 @@ impl<A: Allocator + Clone> Value<A> {
 
     pub fn into_bytes(mut self) -> Option<Vec<u8, A>> {
         match &mut self {
-            Value::Bytes(bytes) => Some(bytes.split_off(0)),
+            Value::Bytes(bytes) => {
+                let empty = Vec::new_in(bytes.allocator().clone());
+                Some(core::mem::replace(bytes, empty))
+            },
             Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
             | Value::Text(_) | Value::List(_) | Value::Map(_) => None,
         }
@@ -232,7 +235,10 @@ impl<A: Allocator + Clone> Value<A> {
 
     pub fn into_list(mut self) -> Option<Vec<Value<A>, A>> {
         match &mut self {
-            Value::List(list) => Some(list.split_off(0)),
+            Value::List(list) => {
+                let empty = Vec::new_in(list.allocator().clone());
+                Some(core::mem::replace(list, empty))
+            },
             Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
             | Value::Text(_) | Value::Bytes(_) | Value::Map(_) => None,
         }

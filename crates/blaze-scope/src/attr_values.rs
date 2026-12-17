@@ -970,10 +970,7 @@ mod tests {
     fn solved(parts: &[&str], version: &'static str) -> &'static CrateNames<'static> {
         let bump = crate::tests::SyncFrame::leaked();
         let arena = blaze_own::Arena::of(bump);
-        let mut source = blaze_own::FrameStringIdx::<u32>::with_capacity_in(&arena, parts.iter().map(|s| s.len()).sum());
-        for part in parts {
-            source.push_str(&arena, part);
-        }
+        let source = arena.put_str(&parts.concat());
         let alloc: Alloc<'static> = bump.alloc();
         let facts = EnvFacts {
             crate_name: "ring",
@@ -988,7 +985,7 @@ mod tests {
             bin_exes: crate::crate_env::BinNames::NONE,
             meta: None,
         };
-        let sources = OneCrate { text: source.into_str(), env: CrateEnv::of(facts, alloc).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
+        let sources = OneCrate { text: source, env: CrateEnv::of(facts, alloc).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
         let input = CrateInput {
             name: "ring",
             key: CrateItemKey(ContentId::of("blaze-scope attr_values test crate", b"ring")),

@@ -17,7 +17,6 @@
 //! rest is the real archive (blaze-fetch's native input for CEF, its tree digest against the pin).
 
 use core::fmt;
-use std::vec::Vec as StdVec;
 
 use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
@@ -31,6 +30,16 @@ use crate::{
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
+}
+
+type Bytes = LinearGuard<cap::Vec<u8>, fn(cap::Vec<u8>)>;
+
+fn bytes(iter: impl IntoIterator<Item = u8>) -> Bytes {
+    let mut out = Bytes::new(cap::Vec::new(), |v| v.drop_with(heap()));
+    with alloc = heap() {
+        out.extend_from_iter(iter);
+    }
+    out
 }
 
 const LOOSE: Limits = Limits { most_level: 9, most_out: 1 << 32 };
@@ -81,11 +90,10 @@ fn decode_with(
     splits: &[usize],
     room: usize,
     plant: impl Planted<Bzip2Plant>,
-) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>)>, Bzip2Error> {
+) -> Result<Bytes, Bzip2Error> {
     let mut decoder = PlantedDecoder::new_planted(DecoderOpts { alloc: heap(), limits }, plant);
-    let storage = heap();
-    let mut out = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(storage));
-    let mut piece = std::vec![0u8; room.max(1)];
+    let mut out = bytes([]);
+    let mut piece = bytes(core::iter::repeat(0).take(room.max(1)));
     let mut at = 0usize;
     let mut k = 0usize;
     // Bounded: each pass takes input or writes output (asserted), and there is a finite amount
@@ -104,7 +112,7 @@ fn decode_with(
         }
         assert!(step.consumed > 0 || step.produced > 0 || end == at, "a step made no progress");
         at += step.consumed;
-        with alloc = storage {
+        with alloc = heap() {
             out.extend_from_slice(&piece[..step.produced]);
         }
         if step.status != Status::OutputFull && at >= stream.len() {
@@ -121,9 +129,14 @@ fn decode(stream: &[u8]) -> Result<Vec<u8, Alloc<'static>>, Bzip2Error> {
     Ok(out)
 }
 
-fn encode(data: &[u8], level: u8, tables: u8, seed: u64, fault: Fault) -> StdVec<u8> {
-    let stream = encode_in(data, EncodeOpts { level, tables, seed, fault }, heap()).expect("the encoder's room");
-    stream.as_slice().to_vec()
+fn encode(
+    data: &[u8],
+    level: u8,
+    tables: u8,
+    seed: u64,
+    fault: Fault,
+) -> Vec<u8, Alloc<'static>> {
+    encode_in(data, EncodeOpts { level, tables, seed, fault }, heap()).expect("the encoder's room")
 }
 
 // --- the generators of the reference vectors (the same as the script that made them) --------
@@ -135,30 +148,33 @@ fn lcg(x: &mut u64) -> u64 {
 
 const WORDS: [&[u8]; 8] = [b"the ", b"crate ", b"blaze ", b"fn ", b"{\n", b"}\n", b"let x = ", b"0;\n"];
 
-fn text(n: usize, seed: u64) -> StdVec<u8> {
+fn text(n: usize, seed: u64) -> Bytes {
     let mut x = seed;
-    let mut d = StdVec::new();
-    while d.len() < n {
-        d.extend_from_slice(WORDS[(lcg(&mut x) % 8) as usize]);
+    let mut d = bytes([]);
+    with alloc = heap() {
+        while d.len() < n {
+            let [index, ..] = lcg(&mut x).to_le_bytes();
+            d.extend_from_slice(WORDS[usize::from(index % 8)]);
+        }
     }
     d.truncate(n);
     d
 }
 
 /// Text with one byte in 16 replaced by a random one: every byte value, uneven counts.
-fn noisy(n: usize, seed: u64) -> StdVec<u8> {
+fn noisy(n: usize, seed: u64) -> Bytes {
     let mut x = seed;
-    let mut d = text(n, seed + 1);
+    let mut d = text(n, seed.wrapping_add(1));
     for i in (0..n).step_by(16) {
-        d[i] = (lcg(&mut x) & 0xff) as u8;
+        d[i] = lcg(&mut x).to_le_bytes()[0];
     }
     d
 }
 
 /// Bytes from a seed, for inputs too long to draw byte by byte.
-fn seeded(n: usize, seed: u64) -> StdVec<u8> {
+fn seeded(n: usize, seed: u64) -> Bytes {
     let mut x = seed;
-    (0..n).map(|_| (lcg(&mut x) & 0xff) as u8).collect()
+    bytes((0..n).map(|_| lcg(&mut x).to_le_bytes()[0]))
 }
 
 fn hex32(text: &str) -> [u8; 32] {
@@ -184,16 +200,20 @@ fn the_crc_is_crc32_bzip2() {
 #[test]
 fn the_empty_stream_is_nothing() {
     assert_eq!(decode(&EMPTY).expect("the empty stream").len(), 0);
+    let mut out = Vec::from_slice_in(b"prefix", heap());
+    decompress(&EMPTY, LOOSE, heap(), &mut out).expect("empty append");
+    decompress(include_bytes!("vectors/one.bz2"), LOOSE, heap(), &mut out).expect("append one");
+    assert_eq!(out.as_slice(), b"prefixa");
     // The test encoder writes exactly these bytes for no input.
-    assert_eq!(encode(&[], 9, 2, 0, Fault::None), EMPTY.to_vec());
+    assert_eq!(encode(&[], 9, 2, 0, Fault::None).as_slice(), &EMPTY[..]);
 }
 
 #[test]
 fn what_bzip2_wrote_is_read() {
-    let all256: StdVec<u8> = (0..4).flat_map(|_| 0..=255u8).collect();
-    let cases: [(&str, &[u8], StdVec<u8>, &str); 6] = [
-        ("one", include_bytes!("vectors/one.bz2"), b"a".to_vec(), "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"),
-        ("run300", include_bytes!("vectors/run300.bz2"), std::vec![b'a'; 300], "9835fa6bf4e20a9b9ea812506302e98982721a6cf8d2cae67af57129bf21ae90"),
+    let all256 = bytes((0..4).flat_map(|_| 0..=255u8));
+    let cases: [(&str, &[u8], Bytes, &str); 6] = [
+        ("one", include_bytes!("vectors/one.bz2"), bytes([b'a']), "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"),
+        ("run300", include_bytes!("vectors/run300.bz2"), bytes([b'a'; 300]), "9835fa6bf4e20a9b9ea812506302e98982721a6cf8d2cae67af57129bf21ae90"),
         ("all256", include_bytes!("vectors/all256.bz2"), all256, "785b0751fc2c53dc14a4ce3d800e69ef9ce1009eb327ccf458afe09c242c26c9"),
         ("text20k", include_bytes!("vectors/text20k.bz2"), text(20_000, 7), "47c7835d6110c6392db382f19fe6a54efd78f6b3a559ab9558000fbefa600ca2"),
         ("noisy20k", include_bytes!("vectors/noisy20k.bz2"), noisy(20_000, 11), "da91cc3f8e9784c898d9514ba1d4ff92dc892c80a802298009708e9b242d7d3f"),
@@ -210,11 +230,8 @@ fn what_bzip2_wrote_is_read() {
 fn concatenated_streams_are_read_in_order() {
     let one: &[u8] = include_bytes!("vectors/one.bz2");
     let run300: &[u8] = include_bytes!("vectors/run300.bz2");
-    let mut both = one.to_vec();
-    both.extend_from_slice(&EMPTY);
-    both.extend_from_slice(run300);
-    let mut want = b"a".to_vec();
-    want.extend_from_slice(&[b'a'; 300]);
+    let both = bytes(one.iter().chain(&EMPTY).chain(run300).copied());
+    let want = [b'a'; 301];
     assert_eq!(decode(&both).expect("three streams").as_slice(), &want[..]);
     // Fed a byte at a time into a byte of room: the same.
     assert_eq!(decode_with(&both, LOOSE, &[1], 1, NoPlant).expect("three streams").as_slice(), &want[..]);
@@ -232,9 +249,9 @@ fn an_immediate_end_of_block_has_no_valid_original_pointer() {
 
 #[test]
 fn every_end_marker_and_crc_bit_is_checked_after_a_stream() {
-    let mut both = include_bytes!("vectors/one.bz2").to_vec();
-    let start = both.len();
-    both.extend_from_slice(&EMPTY);
+    let one = include_bytes!("vectors/one.bz2");
+    let start = one.len();
+    let mut both = bytes(one.iter().chain(&EMPTY).copied());
     for bit in 0..80 {
         let byte = start + 4 + bit / 8;
         let mask = 0x80u8 >> (bit % 8);
@@ -252,14 +269,12 @@ fn every_end_marker_and_crc_bit_is_checked_after_a_stream() {
 
 #[test]
 fn bytes_after_the_last_stream_are_refused() {
-    let mut extra = EMPTY.to_vec();
-    extra.extend_from_slice(b"junk");
+    let extra = bytes(EMPTY.iter().chain(b"junk").copied());
     let e = decode(&extra).expect_err("bytes after the stream");
     assert_eq!(e.why, Why::Magic { got: *b"jun" });
     assert_eq!(e.at, At { stream: 1, block: 0, bit: 14 * 8 });
     // Fewer than a header's four: the input ends inside the next stream.
-    let mut short = EMPTY.to_vec();
-    short.push(0);
+    let short = bytes(EMPTY.iter().copied().chain(core::iter::once(0)));
     assert_eq!(decode(&short).map(|_| ()).map_err(|e| e.why), Err(Why::Truncated));
     // No input at all is no stream.
     assert_eq!(decode(&[]).map(|_| ()).map_err(|e| e.why), Err(Why::Truncated));
@@ -296,28 +311,30 @@ fn the_working_set_is_three_allocations() {
 // --- the round trip ------------------------------------------------------------------------------
 
 /// Input of a shape that tests one part of the format.
-fn shaped(tape: &Tape) -> (StdVec<u8>, u8) {
+fn shaped(tape: &Tape) -> (Bytes, u8) {
     match tape.below(7, "shape") {
         // Random bytes: many symbols, few runs.
-        0 => (tape.bytes(0..=3000, "random"), tape.int_in(1u8..=9, "level")),
+        0 => (bytes(tape.bytes(0..=3000, "random")), tape.int_in(1u8..=9, "level")),
         // One byte: the first run-length code's longest runs, and RUNA/RUNB runs of the front.
         1 => {
             let byte = tape.int_in(0u8..=255, "byte");
-            (std::vec![byte; tape.int_in(0usize..=40_000, "len")], tape.int_in(1u8..=9, "level"))
+            (bytes(core::iter::repeat(byte).take(tape.int_in(0usize..=40_000, "len"))), tape.int_in(1u8..=9, "level"))
         }
         // Every byte value, in a stride.
         2 => {
             let len = tape.int_in(256usize..=5000, "len");
             let stride = 2 * tape.int_in(0usize..=100, "stride") + 1;
-            ((0..len).map(|i| ((i * stride) % 256) as u8).collect(), tape.int_in(1u8..=9, "level"))
+            (bytes((0..len).map(|i| (i * stride).to_le_bytes()[0])), tape.int_in(1u8..=9, "level"))
         }
         // Runs of every length around the code's 4 and 259.
         3 => {
-            let mut data = StdVec::new();
+            let mut data = bytes([]);
             for _ in 0..tape.int_in(1usize..=60, "runs") {
                 let byte = tape.int_in(0u8..=3, "run byte");
                 let len = tape.int_in(1usize..=600, "run len");
-                data.extend(std::iter::repeat(byte).take(len));
+                with alloc = heap() {
+                    data.extend_from_iter(core::iter::repeat(byte).take(len));
+                }
             }
             (data, tape.int_in(1u8..=9, "level"))
         }
@@ -334,7 +351,7 @@ fn shaped(tape: &Tape) -> (StdVec<u8>, u8) {
         _ => {
             let period = tape.bytes(1..=40, "period");
             let len = tape.int_in(0usize..=30_000, "len");
-            ((0..len).map(|i| period[i % period.len()]).collect(), tape.int_in(1u8..=9, "level"))
+            (bytes(period.iter().copied().cycle().take(len)), tape.int_in(1u8..=9, "level"))
         }
     }
 }
@@ -382,11 +399,14 @@ fn round_trip(tape: &Tape, plant: impl Planted<Bzip2Plant>) -> Result<(), Broken
     let tables = tape.int_in(2u8..=6, "tables");
     let seed = tape.next_u64("selectors");
     let mut stream = encode(&data, level, tables, seed, Fault::None);
-    let mut want = data.clone();
+    let mut want = bytes(data.iter().copied());
     if tape.coin("concatenated") {
         let more = tape.bytes(0..=2000, "second stream");
-        stream.extend(encode(&more, tape.int_in(1u8..=9, "second level"), 2, seed ^ 1, Fault::None));
-        want.extend_from_slice(&more);
+        let second = encode(&more, tape.int_in(1u8..=9, "second level"), 2, seed ^ 1, Fault::None);
+        stream.extend_from_slice(&second);
+        with alloc = heap() {
+            want.extend_from_slice(&more);
+        }
     }
     let splits = tape.vec(0..=4, "input splits", |t| t.int_in(1usize..=70_000, "split"));
     let room = *tape.pick(&[1usize, 7, 4096, 65_536], "room").expect("four sizes");
@@ -464,12 +484,13 @@ fn each_refusal_names_its_place() {
     assert_eq!(at(Fault::BlockCrc), At { stream: 0, block: 0, bit: 80 });
     assert_eq!(at(Fault::Randomised), At { stream: 0, block: 0, bit: 112 });
     // The stream's CRC of a two-block stream (level 1, 150,000 random bytes): after block 1.
-    let two = encode(&seeded(150_000, 4), 1, 2, 0, Fault::StreamCrc);
+    let input = seeded(150_000, 4);
+    let two = encode(&input, 1, 2, 0, Fault::StreamCrc);
     let e = decode(&two).expect_err("the stream's CRC");
     assert!(matches!(e.why, Why::StreamCrc { .. }) && e.at.stream == 0 && e.at.block == 2, "{e}");
     // A fault in the second of two concatenated streams names stream 1, at its first bit.
-    let mut both = EMPTY.to_vec();
-    both.extend(encode(&small, 9, 2, 0, Fault::Randomised));
+    let second = encode(&small, 9, 2, 0, Fault::Randomised);
+    let both = bytes(EMPTY.iter().chain(second.iter()).copied());
     let e = decode(&both).expect_err("the second stream's block");
     assert_eq!((e.why, e.at), (Why::Randomised, At { stream: 1, block: 0, bit: (14 + 14) * 8 }), "{e}");
 }
@@ -511,7 +532,8 @@ blaze_sim::plants! {
 
 fn bomb(tape: &Tape, plant: impl Planted<Bzip2Plant>) -> Result<(), Broken<BombBroken>> {
     let len = tape.int_in(1usize << 20..=4 << 20, "bomb size");
-    let stream = encode(&std::vec![0u8; len], 9, 2, 0, Fault::None);
+    let input = bytes(core::iter::repeat(0).take(len));
+    let stream = encode(&input, 9, 2, 0, Fault::None);
     let most = u64::try_from(len / 2).unwrap_or(u64::MAX);
     let limits = Limits { most_level: 9, most_out: most };
     match decode_with(&stream, limits, &[], 65_536, plant) {

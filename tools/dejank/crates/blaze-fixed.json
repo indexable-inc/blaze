@@ -1,6 +1,6 @@
 {
   "crate": "blaze-fixed",
-  "status": "clean",
+  "status": "dirty",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
@@ -14,7 +14,16 @@
       ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "H408. FixedVec::remove_shift and FixedVec::remove_swap panic on invalid indices. Return Option<T> in a coordinated caller migration.",
+      "files": [
+        "crates/blaze-fixed/src/fixed.rs"
+      ],
+      "blocked_by": "remove_shift supplies T to spill in crates/blaze-borrow/src/inst.rs and deliver in crates/blaze-cli/src/journal_wire/since.rs. Other calls occur in told in the same file, unset_env in crates/blaze-std/src/boot.rs, push_evicting and take in crates/blaze-http/src/h3/config.rs, and leg_done in crates/harness/harness-native-kip/src/anim.rs. remove_swap supplies a tuple to exec_batch_stat in crates/blaze-core/src/request/handler.rs and is also called by AsyncLeases::drop in crates/blaze-silicon/src/metal.rs."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -36,6 +45,10 @@
     {
       "lane": "H376",
       "summary": "Static review found no cleanup targets. FixedVec stores slots inline and depends only on core. Its try_push returns the rejected value to the caller."
+    },
+    {
+      "lane": "H408",
+      "summary": "Static audit only. FixedVec stores inline slots. No legacy Vec, Frame containers or macro_rules! found. Preserved removal signatures because external callers consume the removed values. Re-exports include crates/blaze-machine/src/lib.rs, crates/blaze-own/src/fixed.rs, crates/blaze-own/src/lib.rs and crates/blaze-std/src/lib.rs."
     }
   ]
 }

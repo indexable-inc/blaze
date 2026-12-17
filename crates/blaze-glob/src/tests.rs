@@ -1,7 +1,6 @@
 use std::alloc::Global;
 use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
-use std::vec::Vec;
 
 use super::*;
 
@@ -174,6 +173,7 @@ fn the_table_is_the_backtracker() {
 struct Mem {
     entries: std::collections::BTreeMap<PathBuf, bool>,
     dir_link: Option<PathBuf>,
+    denied: Option<PathBuf>,
 }
 
 impl Mem {
@@ -186,11 +186,11 @@ impl Mem {
             }
             out.insert(path.to_path_buf(), it.ends_with('/'));
         }
-        Mem { entries: out, dir_link: None }
+        Mem { entries: out, dir_link: None, denied: None }
     }
 }
 
-impl Tree<Global> for Mem {
+impl Tree for Mem {
     type Error = std::io::Error;
 
     fn exists(&self, path: &str) -> bool {
@@ -201,41 +201,71 @@ impl Tree<Global> for Mem {
         self.entries.get(Path::new(path)) == Some(&true)
     }
 
-    fn list(&self, path: &str, alloc: Global) -> Result<OwnVec<(OwnString<Global>, bool), Global>, Self::Error> {
+    fn list(&self, path: &str) -> Result<cap::Vec<DirEntry>, Self::Error> using alloc: Alloc<'_> {
         let path = Path::new(path);
+        if self.denied.as_deref() == Some(path) {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
         if self.entries.get(path) != Some(&true) {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
-        let mut out = OwnVec::new_in(alloc);
+        let mut out = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_alloc_elems(alloc));
         for (child, dir) in &self.entries {
             if child.parent() == Some(path) {
                 let name = child.file_name().unwrap().to_str().unwrap();
-                out.push((OwnString::from_str_in(name, alloc), *dir && self.dir_link.as_ref() != Some(child)));
+                out.reserve(1);
+                out.push(DirEntry {
+                    name: cap::String::from_str(name),
+                    dir: *dir && self.dir_link.as_ref() != Some(child),
+                });
             }
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
-fn walked(tree: &Mem, pattern: &str) -> Vec<String> {
-    glob_in(tree, pattern, Global).unwrap().into_iter().map(|it| it.unwrap().as_str().to_string()).collect()
+fn assert_walk(tree: &Mem, pattern: &str, want: &[&str]) {
+    let erased = Erased::new(&Global);
+    let a = erased.handle();
+    let entries = with alloc = a { glob_in(tree, pattern).unwrap() };
+    let entries = LinearGuard::new(entries, move |v| v.drop_with_alloc_elems(a));
+    let paths = entries.iter().map(|entry| {
+        entry.status.as_ref().unwrap();
+        entry.path.as_str()
+    });
+    assert!(paths.eq(want.iter().copied()), "{pattern}: {:?} != {want:?}", entries.as_slice());
+}
+
+#[test]
+fn directory_errors_keep_the_path_and_do_not_stop_siblings() {
+    let mut tree = Mem::of(&["/w/a/file", "/w/b/file"]);
+    tree.denied = Some(PathBuf::from("/w/a"));
+    let erased = Erased::new(&Global);
+    let a = erased.handle();
+    let entries = with alloc = a { glob_in(&tree, "/w/*/*").unwrap() };
+    let entries = LinearGuard::new(entries, move |v| v.drop_with_alloc_elems(a));
+    let [denied, found] = entries.as_slice() else { panic!("expected one error and one match") };
+    assert_eq!(denied.path.as_str(), "/w/a");
+    assert_eq!(denied.status.as_ref().unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(found.path.as_str(), "/w/b/file");
+    assert!(found.status.is_ok());
 }
 
 #[test]
 fn globstar_matches_directory_links_without_recursing_through_them() {
     let mut tree = Mem::of(&["/w/link/leaf", "/w/real/leaf"]);
     tree.dir_link = Some(PathBuf::from("/w/link"));
-    assert_eq!(walked(&tree, "/w/**"), ["/w/link", "/w/real"]);
-    assert_eq!(walked(&tree, "/w/**/leaf"), ["/w/real/leaf"]);
-    assert_eq!(walked(&tree, "/w/link/*"), ["/w/link/leaf"]);
-    assert_eq!(walked(&tree, "/w/*/leaf"), ["/w/link/leaf", "/w/real/leaf"]);
+    assert_walk(&tree, "/w/**", &["/w/link", "/w/real"]);
+    assert_walk(&tree, "/w/**/leaf", &["/w/real/leaf"]);
+    assert_walk(&tree, "/w/link/*", &["/w/link/leaf"]);
+    assert_walk(&tree, "/w/*/leaf", &["/w/link/leaf", "/w/real/leaf"]);
 }
 
 #[test]
 fn deep_literal_walk_uses_the_worklist() {
     let tree = Mem::of(&["./"]);
     let pattern = "./".repeat(16_384);
-    assert_eq!(walked(&tree, &pattern), ["."]);
+    assert_walk(&tree, &pattern, &["."]);
 }
 
 #[test]
@@ -254,17 +284,17 @@ fn a_walk_is_glob_s() {
         ("/w/m/.*", &["/w/m/..", "/w/m/.", "/w/m/.c"]),
     ];
     for &(pattern, want) in cases {
-        assert_eq!(walked(&tree, pattern), want, "{pattern}");
+        assert_walk(&tree, pattern, want);
     }
 }
 
 #[test]
 fn separated_globstars_expand_each_directory_once_per_position() {
     let tree = Mem::of(&["/a/a/a/b/b/c", "/a/a/a/b/b/d/", "/a/a/a/b/b/e"]);
-    assert_eq!(walked(&tree, "/**/a/**/b/**/c"), ["/a/a/a/b/b/c"]);
-    assert_eq!(walked(&tree, "/**/a/**/b/**"), ["/a/a/a/b/b", "/a/a/a/b/b/d"]);
-    assert_eq!(walked(&tree, "/**/**/a/**/**/e"), ["/a/a/a/b/b/e"]);
-    assert!(walked(&tree, "/**/a/**/b/**/missing").is_empty());
+    assert_walk(&tree, "/**/a/**/b/**/c", &["/a/a/a/b/b/c"]);
+    assert_walk(&tree, "/**/a/**/b/**", &["/a/a/a/b/b", "/a/a/a/b/b/d"]);
+    assert_walk(&tree, "/**/**/a/**/**/e", &["/a/a/a/b/b/e"]);
+    assert_walk(&tree, "/**/a/**/b/**/missing", &[]);
 }
 
 #[test]

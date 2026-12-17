@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 
 use blaze_own::blaze_int::Cast;
 use blaze_own::byte_cursor::RevBitSlack8;
-use blaze_own::{Int, Pow2Array, RevBitCursor, SliceWriter, Vec};
+use blaze_own::{AllocFailure, Int, Pow2Array, RevBitCursor, SliceWriter, Vec};
 
 use crate::ZstdError;
 use crate::fse::{
@@ -1075,8 +1075,9 @@ fn encode_fse_weights<A: Allocator + Copy>(
     let header = dst.len();
     dst.try_push(0).map_err(|r| r.why)?;
     let start = dst.len();
-    write_fse_header(norm_slice, acc_log, dst)?;
-    let mut bw = FwdBitWriter::new(dst);
+    let mut write_byte = |byte| dst.try_push(byte).map_err(|r| r.why);
+    write_fse_header(norm_slice, acc_log, &mut write_byte)?;
+    let mut bw = FwdBitWriter::new(write_byte);
     for i in (0..(n - 2)).rev() {
         let w = explicit_weights.get(i).copied().unwrap_or(0);
         if i % 2 == 0 {
@@ -1220,12 +1221,12 @@ fn encode_huff_streams<A: Allocator>(
 }
 
 #[inline]
-fn emit_compressed_literals<A: Allocator>(
+fn emit_compressed_literals(
     lit_type: u32,
     use_4_streams: bool,
     lit_len: usize,
     payload: &[u8],
-    out: &mut Vec<u8, A>,
+    mut write: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
 ) -> Result<(), ZstdError> {
     let comp_size = payload.len();
     if !use_4_streams && lit_len < 1_024 && comp_size < 1_024 {
@@ -1233,38 +1234,38 @@ fn emit_compressed_literals<A: Allocator>(
         let c = comp_size.truncate_to::<u32>();
         let v = lit_type | (r << 4) | (c << 14);
         let [b0, b1, b2, _] = v.to_le_bytes();
-        out.try_extend_from_slice(&[b0, b1, b2])?;
+        write(&[b0, b1, b2])?;
     } else if lit_len < 1_024 && comp_size < 1_024 {
         let r = lit_len.truncate_to::<u32>();
         let c = comp_size.truncate_to::<u32>();
         let v = lit_type | (1u32 << 2) | (r << 4) | (c << 14);
         let [b0, b1, b2, _] = v.to_le_bytes();
-        out.try_extend_from_slice(&[b0, b1, b2])?;
+        write(&[b0, b1, b2])?;
     } else if lit_len < 16_384 && comp_size < 16_384 {
         let r = lit_len.truncate_to::<u32>();
         let c = comp_size.truncate_to::<u32>();
         let v = lit_type | (2u32 << 2) | (r << 4) | (c << 18);
-        out.try_extend_from_slice(&v.to_le_bytes())?;
+        write(&v.to_le_bytes())?;
     } else {
         let r = lit_len.widen_to::<u64>();
         let c = comp_size.widen_to::<u64>();
         let v = u64::from(lit_type) | (3u64 << 2) | (r << 4) | (c << 22);
         let [b0, b1, b2, b3, b4, ..] = v.to_le_bytes();
-        out.try_extend_from_slice(&[b0, b1, b2, b3, b4])?;
+        write(&[b0, b1, b2, b3, b4])?;
     }
-    out.try_extend_from_slice(payload)?;
+    write(payload)?;
     Ok(())
 }
 
 /// Write a `Compressed_Literals_Block` (`lit_type = 2`), `Treeless_Literals_Block` (`lit_type = 3`,
-/// reusing `cache` across blocks), or `RLE_Literals_Block` (`lit_type = 1`) into `out`.
-/// Returns `Ok(true)` if written, or `Ok(false)` leaving `out` unchanged so caller emits raw.
+/// reusing `cache` across blocks), or `RLE_Literals_Block` (`lit_type = 1`) into the sink.
+/// Returns `Ok(true)` if written, or `Ok(false)` leaving the sink unchanged so caller emits raw.
 pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
     literals: &[u8],
     fast_mode: bool,
     cache: &mut HuffEncCache,
     payload: &mut Vec<u8, A>,
-    out: &mut Vec<u8, A>,
+    mut write: impl FnMut(&[u8]) -> Result<(), AllocFailure>,
 ) -> Result<bool, ZstdError> {
     let lit_len = literals.len();
     if lit_len < 32 {
@@ -1295,7 +1296,7 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
                         * lit_len.widen_to::<u64>()
                         * 107u64;
             if within_drift && comp_size + hdr_len < lit_len {
-                emit_compressed_literals(3, lit_len >= 256, lit_len, payload.as_slice(), out)?;
+                emit_compressed_literals(3, lit_len >= 256, lit_len, payload.as_slice(), write)?;
                 cache.has_pending = false;
                 return Ok(true);
             }
@@ -1364,16 +1365,16 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
     if distinct == 1 {
         if lit_len < 4_096 {
             let v = (lit_len.truncate_to::<u16>() << 4) | 0b0101;
-            out.try_extend_from_slice(&v.to_le_bytes())?;
+            write(&v.to_le_bytes())?;
         } else {
             let Ok(len_u32) = u32::try_from(lit_len) else {
                 return Err(ZstdError::CorruptLiterals);
             };
             let v = (len_u32 << 4) | 0b1101;
             let [b0, b1, b2, _] = v.to_le_bytes();
-            out.try_extend_from_slice(&[b0, b1, b2])?;
+            write(&[b0, b1, b2])?;
         }
-        out.try_push(only_byte).map_err(|r| r.why)?;
+        write(&[only_byte])?;
         return Ok(true);
     }
 
@@ -1483,7 +1484,7 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
     }
 
     let lit_type: u32 = if use_treeless { 3 } else { 2 };
-    emit_compressed_literals(lit_type, lit_len >= 256, lit_len, payload.as_slice(), out)?;
+    emit_compressed_literals(lit_type, lit_len >= 256, lit_len, payload.as_slice(), write)?;
     if !use_treeless {
         cache.pending_packed = fresh_packed;
         cache.pending_lit_len = lit_len.saturate::<u32>();

@@ -9,7 +9,7 @@ use core::{alloc::Allocator, cmp::Ordering, fmt};
 use blaze_data::Int;
 use blaze_own::{Erased, Vec, cap, replace_linear};
 
-use crate::{Error, Limits, Reader, major, wide, why, write};
+use crate::{Error, Limits, Reader, major, why, write};
 
 /// One step of a value.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -464,69 +464,63 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
         if self.written == Written::Whole {
             return self.fail(StreamWhat::AfterEnd);
         }
-        if !matches!(event, Event::Key(_) | Event::EndList | Event::EndMap) {
-            match self.stack.frames.as_mut_slice().last_mut() {
-                Some(top) if top.due == Due::Key => return self.fail(StreamWhat::KeyDue),
-                Some(top) => {
-                    let Some(left) = top.left.checked_sub(1) else { return self.fail(StreamWhat::TooMany) };
-                    top.left = left;
-                    top.due = top.due.after_item();
-                }
-                None => {}
+        let Some((head, payload)) = event.parts() else {
+            let map = matches!(event, Event::EndMap);
+            let Some(top) = self.stack.frames.as_slice().last() else { return self.fail(StreamWhat::Unbalanced) };
+            if top.due.is_map() != map {
+                return self.fail(StreamWhat::Unbalanced);
+            }
+            if top.left != 0 || top.due == Due::Value {
+                return self.fail(StreamWhat::TooFew);
+            }
+            self.stack.frames.pop();
+            self.written = Written::after(self.stack.frames.is_empty());
+            return Ok(());
+        };
+
+        let start = self.out.len();
+        if matches!(event, Event::Key(_)) {
+            let Some(top) = self.stack.frames.as_mut_slice().last_mut() else { return self.fail(StreamWhat::KeyNotDue) };
+            if top.due != Due::Key {
+                return self.fail(StreamWhat::KeyNotDue);
+            }
+            if top.left == 0 {
+                return self.fail(StreamWhat::TooMany);
+            }
+            head.append(self.out, payload);
+            let end = self.out.len();
+            if let Err(why) = key_order(self.out.as_slice(), start, end, top.prev) {
+                self.out.truncate(start);
+                let what = if why == why::KEY_TWICE { StreamWhat::KeyTwice } else { StreamWhat::KeyOrder };
+                return self.fail(what);
+            }
+            top.prev = (start, end);
+            top.due = Due::Value;
+            return Ok(());
+        }
+
+        // Reserve a child frame before committing bytes or consuming a parent slot.
+        if let Some(top) = self.stack.frames.as_slice().last() {
+            if top.due == Due::Key {
+                return self.fail(StreamWhat::KeyDue);
+            }
+            if top.left == 0 {
+                return self.fail(StreamWhat::TooMany);
             }
         }
-        match *event {
-            Event::EndList | Event::EndMap => {
-                let map = matches!(event, Event::EndMap);
-                let Some(top) = self.stack.frames.as_slice().last() else { return self.fail(StreamWhat::Unbalanced) };
-                if top.due.is_map() != map {
-                    return self.fail(StreamWhat::Unbalanced);
-                }
-                if top.left != 0 || top.due == Due::Value {
-                    return self.fail(StreamWhat::TooFew);
-                }
-                self.stack.frames.pop();
-                self.written = Written::after(self.stack.frames.is_empty());
-                return Ok(());
-            }
-            Event::Key(key) => {
-                let start = self.out.len();
-                let Some(top) = self.stack.frames.as_mut_slice().last_mut() else { return self.fail(StreamWhat::KeyNotDue) };
-                if top.due != Due::Key {
-                    return self.fail(StreamWhat::KeyNotDue);
-                }
-                if top.left == 0 {
-                    return self.fail(StreamWhat::TooMany);
-                }
-                write::text(self.out, key);
-                let end = self.out.len();
-                let bytes = self.out.as_slice();
-                if let Err(why) = key_order(bytes, start, end, top.prev) {
-                    self.out.truncate(start);
-                    let what = if why == why::KEY_TWICE { StreamWhat::KeyTwice } else { StreamWhat::KeyOrder };
-                    return self.fail(what);
-                }
-                top.prev = (start, end);
-                top.due = Due::Value;
-                return Ok(());
-            }
-            Event::Null => write::null(self.out),
-            Event::Bool(b) => write::boolean(self.out, b),
-            Event::Int(n) => write::int(self.out, n),
-            Event::Float(x) => write::float(self.out, x),
-            Event::Bytes(b) => write::bytes(self.out, b),
-            Event::Text(t) => write::text(self.out, t),
-            Event::StartList { len } | Event::StartMap { len } => {
-                let map = matches!(event, Event::StartMap { .. });
-                if map {
-                    write::map(self.out, wide(len));
-                } else {
-                    write::array(self.out, wide(len));
-                }
-                let erased = Erased::new(&self.stack.storage);
-                with alloc = erased.handle() {
-                    self.stack.frames.push(Frame { left: len, due: Due::opened(map), prev: (0, 0) });
-                }
+        let erased = Erased::new(&self.stack.storage);
+        if matches!(event, Event::StartList { .. } | Event::StartMap { .. }) {
+            with alloc = erased.handle() { self.stack.frames.reserve(1); }
+        }
+        head.append(self.out, payload);
+        if let Some(top) = self.stack.frames.as_mut_slice().last_mut() {
+            top.left -= 1;
+            top.due = top.due.after_item();
+        }
+        if let Event::StartList { len } | Event::StartMap { len } = *event {
+            let map = matches!(event, Event::StartMap { .. });
+            with alloc = erased.handle() {
+                self.stack.frames.push(Frame { left: len, due: Due::opened(map), prev: (0, 0) });
             }
         }
         self.written = Written::after(self.stack.frames.is_empty());

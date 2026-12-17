@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 use core::{cell::RefCell, fmt, fmt::Write as _};
 
-use blaze_own::{BTreeSet, Erased, String, Vec, cap, replace_linear};
+use blaze_own::{BTreeSet, Erased, LinearGuard, String, Vec, cap, replace_linear};
 
 use crate::{FromValue, Kind, Map, Value};
 
@@ -253,29 +253,29 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
 
     pub(crate) fn check_lossy_fields(&self, map: &'v Map<A>, asked: &Asked<A>) -> Result<(), ShapeError<A>> {
         if self.policy == FieldPolicy::RejectExtra {
-            self.extra(map, asked, FieldPolicy::RejectExtra)?;
+            self.reject_extra(map, asked)?;
         }
         Ok(())
     }
 
-    fn extra(
-        &self,
-        map: &'v Map<A>,
-        asked: &Asked<A>,
-        policy: FieldPolicy,
-    ) -> Result<Vec<&'v str, A>, ShapeError<A>> {
-        let mut extra = Vec::new_in(self.alloc.clone());
-        for (key, _) in map.iter() {
-            if !asked.contains(key) {
-                extra.push(key);
+    fn reject_extra(&self, map: &'v Map<A>, asked: &Asked<A>) -> Result<(), ShapeError<A>> {
+        let mut extra = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<&str>| {
+            v.drop_with_fn(&self.alloc, drop);
+        });
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() {
+            for (key, _) in map.iter() {
+                if !asked.contains(key) {
+                    extra.push(key);
+                }
             }
         }
-        if policy == FieldPolicy::RejectExtra && !extra.is_empty() {
+        if !extra.is_empty() {
             let mut error = self.error(Shape::UnknownFields { count: extra.len() });
             note_unknown(&mut error.note, "field", extra.as_slice(), asked.names.iter().copied());
             return Err(error);
         }
-        Ok(extra)
+        Ok(())
     }
 
     pub fn value(&self) -> &'v Value<A> {
@@ -316,7 +316,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<T, E> {
         let fields = Fields::new(self)?;
         let out = read(&fields)?;
-        self.extra(fields.map, &fields.asked.borrow(), FieldPolicy::RejectExtra)?;
+        self.reject_extra(fields.map, &fields.asked.borrow())?;
         Ok(out)
     }
 
@@ -329,7 +329,17 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<(T, Extra<'v, A>), E> {
         let fields = Fields::new(self)?;
         let out = read(&fields)?;
-        let keys = self.extra(fields.map, &fields.asked.borrow(), self.policy)?;
+        let asked = fields.asked.into_inner();
+        let keys = match self.policy {
+            FieldPolicy::RejectExtra => {
+                self.reject_extra(fields.map, &asked)?;
+                Vec::new_in(self.alloc.clone())
+            }
+            FieldPolicy::ReaderChoice => Vec::from_iter_in(
+                fields.map.iter().filter_map(|(key, _)| (!asked.contains(key)).then_some(key)),
+                self.alloc.clone(),
+            ),
+        };
         Ok((out, Extra { keys }))
     }
 

@@ -66,13 +66,13 @@ pub struct PlantedGzipDecoder<A: Allocator, P> {
 /// The gzip reader as it ships: [`PlantedGzipDecoder`] with no plant.
 pub type GzipDecoder<A> = PlantedGzipDecoder<A, NoPlant>;
 
-impl<A: Allocator + Clone> PlantedGzipDecoder<A, NoPlant> {
+impl<A: Allocator> PlantedGzipDecoder<A, NoPlant> {
     pub fn new_in(limits: Limits, alloc: A) -> GzipDecoder<A> {
         PlantedGzipDecoder::new_planted(limits, alloc, NoPlant)
     }
 }
 
-impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
+impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
     /// [`GzipDecoder::new_in`] with its plant seam: `plant` is a control's [`DeflatePlant`], given
     /// to the inflater inside too.
     pub fn new_planted(limits: Limits, alloc: A, plant: P) -> PlantedGzipDecoder<A, P> {
@@ -90,9 +90,7 @@ impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
             plant,
         }
     }
-}
 
-impl<A: Allocator, P: Planted<DeflatePlant>> PlantedGzipDecoder<A, P> {
     /// Whether a header byte is still to come.
     fn in_header(&self) -> bool {
         !matches!(self.head, Head::Body | Head::Done | Head::Failed(_))
@@ -283,14 +281,20 @@ pub struct GzipEncoder<A: Allocator> {
     head: Begun,
 }
 
-impl<A: Allocator + Clone> GzipEncoder<A> {
+impl<A: Allocator> GzipEncoder<A> {
     pub fn new_in(level: Level, alloc: A) -> GzipEncoder<A> {
         GzipEncoder { deflate: Deflate::new_in(level, alloc), level, crc: Crc32::new(), size: 0, head: Begun::No }
     }
-}
 
-impl<A: Allocator> GzipEncoder<A> {
-    fn start<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+    pub fn write<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+        self.process(input, out, false)
+    }
+
+    pub fn finish<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
+        self.process(&[], out, true)
+    }
+
+    pub(crate) fn process<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), DeflateError> {
         if self.head == Begun::No {
             let xfl = match self.level {
                 Level::Fast => 4,
@@ -299,22 +303,14 @@ impl<A: Allocator> GzipEncoder<A> {
             out.try_extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 0xff]).map_err(DeflateError::Alloc)?;
             self.head = Begun::Written;
         }
-        Ok(())
-    }
-
-    pub fn write<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
-        self.start(out)?;
-        self.deflate.write(input, out)?;
+        self.deflate.process(input, out, last)?;
         self.crc.update(input);
         // RFC 1952 ISIZE counts bytes modulo 2^32.
         let [a, b, c, d, ..] = byte_count(input.len()).to_le_bytes();
         self.size = self.size.wrapping_add(u32::from_le_bytes([a, b, c, d]));
-        Ok(())
-    }
-
-    pub fn finish<B: Allocator>(&mut self, out: &mut Vec<u8, B>) -> Result<(), DeflateError> {
-        self.start(out)?;
-        self.deflate.finish(out)?;
+        if !last {
+            return Ok(());
+        }
         let [a, b, c, d] = self.crc.finish().to_le_bytes();
         let [e, f, g, h] = self.size.to_le_bytes();
         let trailer = [a, b, c, d, e, f, g, h];

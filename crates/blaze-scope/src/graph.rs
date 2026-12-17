@@ -376,9 +376,9 @@ impl<'a, N: Name> CrateGraph<'a, N> {
     }
 
     /// The crate's wave: crates of one wave depend on none of each other.
-    /// The ID must belong to this graph.
-    pub fn wave(&self, id: CrateId) -> u32 {
-        self.wave[id.index()]
+    /// Returns `None` for an index outside this graph.
+    pub fn wave(&self, id: CrateId) -> Option<u32> {
+        self.wave.get(id.index()).copied()
     }
 
     /// The order cut into waves, in order.
@@ -386,8 +386,8 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         let mut at = 0;
         core::iter::from_fn(move || {
             let tail = self.order.get(at..)?;
-            let w = self.wave(*tail.first()?);
-            let len = tail.iter().take_while(|c| self.wave(**c) == w).count();
+            let w = self.wave(*tail.first()?)?;
+            let len = tail.iter().take_while(|c| self.wave(**c) == Some(w)).count();
             let out = tail.get(..len)?;
             at += len;
             Some(out)

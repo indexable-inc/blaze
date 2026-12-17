@@ -3,7 +3,7 @@
 //! planted-bug control.
 
 use core::fmt;
-use std::{format, string::String as StdString, string::ToString, vec::Vec as StdVec};
+use std::{format, string::String as StdString, string::ToString};
 
 use blaze_mem::{Frame, Tag};
 
@@ -458,6 +458,23 @@ fn rejected_values_do_not_advance_the_stream() {
 }
 
 #[test]
+fn writers_append_after_existing_bytes() {
+    let storage = blaze_own::Inline::<64>::new();
+    let stack = blaze_own::Inline::<1024>::new();
+    let mut out = Vec::new_in(&storage);
+    crate::negative(&mut out, 24);
+    crate::bytes_head(&mut out, 0);
+    let mut encoder = Encoder::new_in(&mut out, &stack);
+    encoder.event(&Event::StartList { len: 1 }).unwrap();
+    encoder.event(&Event::Null).unwrap();
+    encoder.event(&Event::EndList).unwrap();
+    encoder.finish().unwrap();
+    let value = Value::Text(String::from_str_in("a", &stack));
+    crate::write_into(&value, &mut out, &stack);
+    assert_eq!(out.as_slice(), &[0x38, 24, 0x40, 0x81, 0xf6, 0x61, b'a']);
+}
+
+#[test]
 fn events_stream_both_ways() {
     let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
     let erased = Erased::new(&frame);
@@ -568,10 +585,10 @@ fn round_trip(tape: &Tape, alloc: Alloc<'_>, plant: impl Planted<CborPlant>) -> 
     // `check` takes what was written, as the reader below must (and refuses a planted breach
     // with the reader's error).
     crate::check(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|error| {
-        Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), bytes: bytes.as_slice().to_vec(), error })
+        Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), bytes: format!("{:02x?}", bytes.as_slice()), error })
     })?;
     let back = read_in(bytes.as_slice(), Limits::SHIPPED, alloc).map_err(|error| {
-        Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), bytes: bytes.as_slice().to_vec(), error })
+        Broken::Oracle(TripBroken::Unread { value: format!("{v:?}"), bytes: format!("{:02x?}", bytes.as_slice()), error })
     })?;
     let canonical = |x: &Value<Alloc<'_>>| to_vec_in(x, alloc);
     if canonical(&back) != bytes.as_slice() || (!has_nan(&v) && back != v) {
@@ -586,7 +603,10 @@ fn round_trip(tape: &Tape, alloc: Alloc<'_>, plant: impl Planted<CborPlant>) -> 
     }
     encoder.finish().map_err(|error| Broken::Oracle(TripBroken::Encoder { error }))?;
     if out.as_slice() != bytes.as_slice() {
-        return Err(Broken::Oracle(TripBroken::Events { events: out.as_slice().to_vec(), bytes: bytes.as_slice().to_vec() }));
+        return Err(Broken::Oracle(TripBroken::Events {
+            events: format!("{:02x?}", out.as_slice()),
+            bytes: format!("{:02x?}", bytes.as_slice()),
+        }));
     }
     Ok(())
 }
@@ -595,7 +615,7 @@ fn round_trip(tape: &Tape, alloc: Alloc<'_>, plant: impl Planted<CborPlant>) -> 
 #[derive(Clone, PartialEq, Debug)]
 enum TripBroken {
     /// The bytes written for a value were refused by the reader.
-    Unread { value: StdString, bytes: StdVec<u8>, error: Error },
+    Unread { value: StdString, bytes: StdString, error: Error },
     /// The value read back is not the one written, or writes other bytes.
     Differs { value: StdString, back: StdString },
     /// The decoder refused bytes the reader took.
@@ -603,19 +623,19 @@ enum TripBroken {
     /// The encoder refused the decoder's events.
     Encoder { error: StreamError },
     /// The decoder's events through the encoder gave other bytes.
-    Events { events: StdVec<u8>, bytes: StdVec<u8> },
+    Events { events: StdString, bytes: StdString },
 }
 
 impl fmt::Display for TripBroken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TripBroken::Unread { value, bytes, error } => {
-                write!(f, "the round trip of {value} wrote {bytes:02x?}: {error}")
+                write!(f, "the round trip of {value} wrote {bytes}: {error}")
             }
             TripBroken::Differs { value, back } => write!(f, "the round trip of {value} gave {back}"),
             TripBroken::Decoder { error } => write!(f, "the decoder: {error}"),
             TripBroken::Encoder { error } => write!(f, "the encoder: {error}"),
-            TripBroken::Events { events, bytes } => write!(f, "events gave {events:02x?}, not {bytes:02x?}"),
+            TripBroken::Events { events, bytes } => write!(f, "events gave {events}, not {bytes}"),
         }
     }
 }
