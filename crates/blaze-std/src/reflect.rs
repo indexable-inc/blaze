@@ -1,4 +1,9 @@
-//! Compile-time enum reflection traits and `const fn` introspection primitives.
+//! Compile-time reflection for enums and structural values.
+//!
+//! Under Blaze, `reflect_eq`, `reflect_hash` and `reflect_fmt` walk the fields of a
+//! `#[blaze::reflect]` struct in declaration order. Each operation requires only its own
+//! field traits. Formatting descends into reflected records that lack a leaf formatter.
+//! Secrets support redacted formatting but deliberately omit equality and hashing.
 //!
 //! - [`Enum`] and [`UnitEnum`] are compiler-builtin marker traits automatically satisfied by
 //!   every `enum` (and every fieldless `enum` for [`UnitEnum`]) under Blaze, and provably
@@ -17,13 +22,26 @@
 //! Rust ("Two builders"), while the compiler-backed `#[rustc_intrinsic]` declarations and
 //! `inline for` / `where const` blanket impls live in `reflect/extended.rs` (`cfg(blaze)`).
 
+#![deny(blaze::std_use)]
+
 #[cfg(blaze)]
 mod extended;
 
 #[cfg(blaze)]
 pub use extended::{
-    auto_clone, auto_copy, auto_debug_fmt, auto_eq_assert, auto_hash, auto_partial_eq,
+    ReflectValue, auto_clone, auto_copy, auto_debug_fmt, auto_eq_assert, auto_hash, auto_partial_eq,
+    reflect_fmt,
 };
+
+/// Compare fields of the same type in declaration order using each field's `PartialEq`.
+/// The shared type parameter fixes both field count and order.
+#[cfg(blaze)]
+pub use extended::auto_partial_eq as reflect_eq;
+
+/// Hash each field using its `Hash` implementation in declaration order. For reproducible
+/// hashes use deterministic fields and the same seed, e.g. `crate::hash::FixedHasher::default()`.
+#[cfg(blaze)]
+pub use extended::auto_hash as reflect_hash;
 
 /// Compiler-builtin marker trait satisfied by every `enum` type (unit or payload, including
 /// uninhabited enums). Provably disjoint from structs, unions, and primitives.
@@ -225,86 +243,10 @@ pub use blaze_comptime::types as meta;
 pub use blaze_comptime::types::{
     ComptimeType, ComptimeTypeArena, FieldDesc as StructFieldDesc, FieldVis, IdentError, PrimType,
     SourceStructEntry, StructDesc, StructRepr, SynthesizedField, SynthesizedStructEntry,
-    SynthesizedStructKey, TypeExprKind, TypeKey, TypeSynthesisError, diff_fn_key, is_rust_keyword,
+    SynthesizedStructKey, Type, TypeExprKind, TypeKey, TypeSynthesisError, diff_fn_key, is_rust_keyword,
     partial_fn_key, soa_columns_fn_key, synthesize_diff, synthesize_mapped_fields,
     synthesize_partial, synthesize_soa_columns, validate_ident,
 };
-
-/// First-class comptime `Type` namespace (`Type::struct_from`, `Type::option_of`,
-/// `Type::slice_of`, `Type::vec_of`, `Type::ref_of`, `Type::array_of`, `Type::generic_app`)
-/// backing `comptime fn(T: Type) -> Type` in Blaze without proc macros or token streams.
-pub struct Type;
-
-impl Type {
-    /// Constructs a validated, content-addressed struct type directly from `desc` (`fields`, `repr`).
-    #[inline]
-    pub fn struct_from(
-        arena: &mut ComptimeTypeArena,
-        comptime_fn_key: TypeKey,
-        arg_types: &[ComptimeType],
-        desc: StructDesc<'_>,
-    ) -> Result<ComptimeType, TypeSynthesisError> using alloc: blaze_own::Alloc<'_> {
-        arena.struct_from(comptime_fn_key, arg_types, desc)
-    }
-
-    /// Wraps `ty` in `Option<ty>`.
-    #[inline]
-    pub fn option_of(
-        arena: &mut ComptimeTypeArena,
-        ty: ComptimeType,
-    ) -> Result<ComptimeType, TypeSynthesisError> using alloc: blaze_own::Alloc<'_> {
-        arena.option_of(ty)
-    }
-
-    /// Wraps `ty` in `[ty]` (slice type).
-    #[inline]
-    pub fn slice_of(
-        arena: &mut ComptimeTypeArena,
-        ty: ComptimeType,
-    ) -> Result<ComptimeType, TypeSynthesisError> using alloc: blaze_own::Alloc<'_> {
-        arena.slice_of(ty)
-    }
-
-    /// Wraps `ty` in `Vec<ty>`.
-    #[inline]
-    pub fn vec_of(
-        arena: &mut ComptimeTypeArena,
-        ty: ComptimeType,
-    ) -> Result<ComptimeType, TypeSynthesisError> using alloc: blaze_own::Alloc<'_> {
-        arena.vec_of(ty)
-    }
-
-    /// Wraps `ty` in `&ty` or `&mut ty`.
-    #[inline]
-    pub fn ref_of(
-        arena: &mut ComptimeTypeArena,
-        mutable: bool,
-        ty: ComptimeType,
-    ) -> Result<ComptimeType, TypeSynthesisError> using alloc: blaze_own::Alloc<'_> {
-        arena.ref_of(mutable, ty)
-    }
-
-    /// Wraps `elem` in `[elem; len]`.
-    #[inline]
-    pub fn array_of(
-        arena: &mut ComptimeTypeArena,
-        elem: ComptimeType,
-        len: u64,
-    ) -> Result<ComptimeType, TypeSynthesisError> using alloc: blaze_own::Alloc<'_> {
-        arena.array_of(elem, len)
-    }
-
-    /// Applies generic type constructor `ctor_name<args..>`.
-    #[inline]
-    pub fn generic_app(
-        arena: &mut ComptimeTypeArena,
-        ctor_key: TypeKey,
-        ctor_name: &str,
-        args: &[ComptimeType],
-    ) -> Result<ComptimeType, TypeSynthesisError> using alloc: blaze_own::Alloc<'_> {
-        arena.generic_app(ctor_key, ctor_name, args)
-    }
-}
 
 /// Zero-sized compile-time field iterable marker returned by [`fields_of`].
 ///
@@ -571,7 +513,9 @@ mod tests {
 
     #[test]
     fn fields_of_marker_is_zst_and_copy() {
-        struct NonCopy(u32);
+        struct NonCopy {
+            _value: u32,
+        }
         let f: FieldsOf<NonCopy> = fields_of::<NonCopy>();
         let f2 = f;
         let _ = (f, f2);
@@ -634,49 +578,5 @@ mod tests {
         assert!(screaming_eq("HTTPServer", "HTTP_SERVER"));
         assert!(screaming_eq("F32", "f32"));
         assert!(!screaming_eq("FooBar", "FOOBAR"));
-    }
-
-    #[test]
-    fn type_struct_from_synthesizes_partial_and_soa_columns_via_bstd_reflect() {
-        use blaze_own::DropWith;
-
-        use super::{
-            ComptimeTypeArena, FieldVis, PrimType, StructDesc, StructFieldDesc, StructRepr, Type,
-            TypeExprKind, TypeKey,
-        };
-
-        let alloc = blaze_own::testing::heap().alloc();
-        with alloc = alloc {
-            let mut arena = ComptimeTypeArena::new();
-            let f32_ty = arena.prim(PrimType::F32).unwrap();
-            let u64_ty = arena.prim(PrimType::U64).unwrap();
-            let opt_u64 = Type::option_of(&mut arena, u64_ty).unwrap();
-            let vec_f32 = Type::vec_of(&mut arena, f32_ty).unwrap();
-
-            let synth = Type::struct_from(
-                &mut arena,
-                TypeKey::of_named("demo::CustomPatch"),
-                &[],
-                StructDesc {
-                    fields: &[
-                        StructFieldDesc { name: "id", ty: opt_u64, vis: FieldVis::Pub },
-                        StructFieldDesc { name: "xs", ty: vec_f32, vis: FieldVis::Pub },
-                    ],
-                    repr: StructRepr::C,
-                },
-            )
-            .unwrap();
-
-            let entry = arena.get_synthesized_by_ty(synth).expect("synthesized struct");
-            assert_eq!(entry.repr, StructRepr::C);
-            let fields = arena.synthesized_fields(entry);
-            assert_eq!(fields.len(), 2);
-            assert_eq!(arena.str_at(fields[0].name), "id");
-            assert_eq!(arena.kind_of(fields[0].ty), Some(TypeExprKind::OptionOf(u64_ty)));
-            assert_eq!(arena.str_at(fields[1].name), "xs");
-            assert_eq!(arena.kind_of(fields[1].ty), Some(TypeExprKind::VecOf(f32_ty)));
-
-            arena.drop_with(alloc);
-        }
     }
 }

@@ -62,6 +62,7 @@ impl<R: 'static, const N: usize> RecordOffsets<R, N> {
 mod column;
 mod crate_graph;
 mod crate_root;
+mod dir_modules;
 mod error;
 mod file_items;
 mod impl_index;
@@ -124,6 +125,7 @@ pub use crate::macro_def::{
     BuiltinAttr, BuiltinDerive, BuiltinFn, DefSite, MacroDef, MacroDefHead, MacroDefView,
     MacroKind, ProcKind, Transparency,
 };
+pub use crate::dir_modules::{DirModule, DirModuleError, DirModules, discover_dir_modules};
 pub use crate::module_decls::{
     ChildModDecl, DeclaredItem, DeclsBuilder, ExpandedDecls, ExternCrateDecl, MacroCallDecl,
     MacroRulesDecl, ModuleDeclsView, ModuleInfo, UseDecl,
