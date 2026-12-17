@@ -169,8 +169,8 @@ impl<'u> Stream<'u> {
         while self.loops.last().is_some_and(|entry| i >= entry.close) {
             let Some(entry) = self.loops.pop() else { break };
             for reduction in &entry.reductions[..entry.len] {
-                if !reduction.invalid && let Some(hit) = reduction.hit
-                    && !self.reported.contains(hit)
+                let Some(hit) = reduction.hit.filter(|_| !reduction.invalid) else { continue };
+                if !self.reported.contains(hit)
                     && !is_locally_allowed(view, hit, "sequential_float_accum")
                 {
                     self.reported.push(hit);
@@ -319,7 +319,7 @@ impl<'u> Stream<'u> {
                 "while" => self.start_loop(view, sink, i),
                 _ => {}
             },
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 }

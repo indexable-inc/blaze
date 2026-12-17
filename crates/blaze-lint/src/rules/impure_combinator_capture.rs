@@ -171,7 +171,7 @@ fn find_closure_pipe_close(view: &View<'_, '_>, pipe_open: usize, limit: usize) 
                 }
             }
             K::P(b'|') => return Some(k),
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         k += 1;
     }
@@ -215,7 +215,7 @@ fn collect_closure_params<'u>(
                     *out_len += 1;
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         k += 1;
     }

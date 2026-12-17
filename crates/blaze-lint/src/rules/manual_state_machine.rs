@@ -42,15 +42,15 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, s
         return;
     }
     if view.is_ident(i, "enum")
-        && let Some(name) = view.ident(i + 1)
-        && is_state_enum_name(name)
+        && view.ident(i + 1).is_some_and(is_state_enum_name)
         && !is_locally_allowed(view, i, "manual_state_machine")
     {
         sink.report(view.span(i, i + 1), MANUAL_STATE_ENUM);
-    } else if view.is_ident(i, "match")
-        && let Some(end) = match_self_state_scrutinee(view, i)
-        && !is_locally_allowed(view, i, "manual_state_machine")
-    {
+    } else if view.is_ident(i, "match") {
+        let Some(end) = match_self_state_scrutinee(view, i) else { return };
+        if is_locally_allowed(view, i, "manual_state_machine") {
+            return;
+        }
         sink.report(view.span(i, end), MANUAL_STATE_MATCH);
         *skip_until = end + 1;
     }

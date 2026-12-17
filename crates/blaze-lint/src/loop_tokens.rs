@@ -44,10 +44,8 @@ pub(crate) fn is_punct(tok: impl Token, ch: u8) -> bool {
 
 #[inline]
 pub(crate) fn is_double_colon(toks: &[impl Token], at: usize) -> bool {
-    match (toks.get(at), toks.get(at + 1)) {
-        (Some(&a), Some(&b)) => is_punct(a, b':') && is_punct(b, b':') && a.span().end == b.span().start,
-        _ => false,
-    }
+    let (Some(&a), Some(&b)) = (toks.get(at), toks.get(at + 1)) else { return false };
+    is_punct(a, b':') && is_punct(b, b':') && a.span().end == b.span().start
 }
 
 #[inline]
@@ -168,7 +166,7 @@ pub(crate) fn small_array(
                     && parse_uint_lit(tok_str(text, toks[i + 1])).is_some_and(|n| n <= bound);
             }
             K::P(b',') => count += 1,
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         i += 1;
     }
@@ -195,7 +193,7 @@ pub(crate) fn receiver_is_small_array(
                 "return" | "break" | "in" | "if" | "else" | "while" | "match" | "let"
                     | "mut" | "ref" | "uniq" | "const" | "static"
             ) => return false,
-            _ => {}
+            K::Ident | K::Life | K::P(_) | K::Hole | K::Other => {}
         }
     }
     small_array(text, toks, match_pos, open, close, bound)

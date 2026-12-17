@@ -221,7 +221,7 @@ fn direct_let_binding<'u>(view: &View<'u, '_>, expr_start: usize) -> Option<(usi
                 }
                 return None;
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     None
@@ -275,7 +275,7 @@ fn binding_escapes_block(view: &View<'_, '_>, from: usize, block_close: usize, n
                     return true;
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         k += 1;
     }
@@ -381,7 +381,7 @@ fn receiver_expr_start(view: &View<'_, '_>, dot: usize) -> usize {
                 }
                 break;
             }
-            _ => break,
+            K::Raw | K::Life | K::Int | K::Float | K::P(_) | K::Hole | K::Other => break,
         }
     }
     p
@@ -447,7 +447,7 @@ fn is_in_borrowing_macro_arg(view: &View<'_, '_>, pos: usize) -> bool {
                     && view.ident(p - 2).is_some_and(|m| BORROWING_MACROS.contains(&m));
             }
             K::P(b';') => return false,
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     false

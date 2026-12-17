@@ -43,15 +43,13 @@ const ATTR: u8 = 1;
 #[inline]
 pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) {
     if word_id == W_CFG && view.punct(i + 1, b'!') && view.punct(i + 2, b'(') {
-        if let Some(close) = view.closing(i + 2)
-            && names_target(view, i + 3, close)
-        {
+        let Some(close) = view.closing(i + 2) else { return };
+        if names_target(view, i + 3, close) {
             sink.report(view.span(i, close), MACRO);
         }
     } else if (word_id == W_CFG || word_id == W_CFG_ATTR) && view.punct(i + 1, b'(') {
-        if let Some(open) = attribute_start(view, i)
-            && let Some(close) = view.closing(i + 1)
-        {
+        let Some(open) = attribute_start(view, i) else { return };
+        if let Some(close) = view.closing(i + 1) {
             let end = if word_id == W_CFG_ATTR {
                 first_comma(view, i + 2, close).unwrap_or(close)
             } else {

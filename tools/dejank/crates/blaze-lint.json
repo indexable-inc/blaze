@@ -62,6 +62,7 @@
   },
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
-    "H101 added 3 permanent deny-by-default Horde P0 prevention rules (124 dense Rule IDs, 30 STREAM_TEMPLATES, 54 Step::EDITION rules, RuleSet cache v5), fixed the engine.rs Stream::new compile mismatch, and tightened complexity/battery P2 edge cases (#3985)."
+    "H101 added 3 permanent deny-by-default Horde P0 prevention rules (124 dense Rule IDs, 30 STREAM_TEMPLATES, 54 Step::EDITION rules, RuleSet cache v5), fixed the engine.rs Stream::new compile mismatch, and tightened complexity/battery P2 edge cases (#3985).",
+    "H153 preserves forbid(unsafe_code), removes Stage-0 let chains and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates and 56 edition rules."
   ]
 }

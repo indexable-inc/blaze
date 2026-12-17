@@ -175,13 +175,13 @@ impl<'u> Stream<'u> {
                 W_FN if view.ident(i + 1).is_some() => {
                     self.pending_item = true;
                     self.item_group = 0;
-                    if rules.runs(Rule::ManualFoldReduce)
-                        && let Some((params_open, params_close, _, _)) = find_fn_parts(view, i)
-                    {
-                        fold::collect_float_params(
-                            view, params_open + 1, params_close, self.fn_depth + 1,
-                            &mut self.float_params, &mut self.float_params_len,
-                        );
+                    if rules.runs(Rule::ManualFoldReduce) {
+                        if let Some((params_open, params_close, _, _)) = find_fn_parts(view, i) {
+                            fold::collect_float_params(
+                                view, params_open + 1, params_close, self.fn_depth + 1,
+                                &mut self.float_params, &mut self.float_params_len,
+                            );
+                        }
                     }
                 }
                 W_IMPL | W_TRAIT | W_MOD => {
@@ -195,15 +195,14 @@ impl<'u> Stream<'u> {
                 _ => {}
             },
             K::Ident if tok.after_dot() && !tok.after_colons() => {
-                if !self.muts.rows().is_empty()
-                    && capture::PURE_COMBINATORS.contains(&view.str_at(i))
-                    && let Some(close) = view.closing(i + 1).filter(|_| view.punct(i + 1, b'('))
-                {
-                    let mut sink = cands.sink(Template::ImpureCombinatorCapture, alloc);
-                    capture::check_combinator_call(view, &mut sink, self.muts.rows(), self.fn_depth, i, i + 1, close);
+                if !self.muts.rows().is_empty() && capture::PURE_COMBINATORS.contains(&view.str_at(i)) {
+                    if let Some(close) = view.closing(i + 1).filter(|_| view.punct(i + 1, b'(')) {
+                        let mut sink = cands.sink(Template::ImpureCombinatorCapture, alloc);
+                        capture::check_combinator_call(view, &mut sink, self.muts.rows(), self.fn_depth, i, i + 1, close);
+                    }
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 
@@ -240,14 +239,10 @@ impl<'u> Stream<'u> {
         }
         if rules.runs_any(VEC_RULES) {
             let block_close = self.block_closes.get(depth).copied().flatten().unwrap_or(view.len());
-            let init = if let Some(eq) = eq
-                && let Some(semi) = find_stmt_semi(view, eq + 1, block_close)
-                && is_vec_ctor_expr(view, eq + 1, semi)
-            {
-                Some(VecInitializer { semi, block_close })
-            } else {
-                None
-            };
+            let init = eq.and_then(|eq| {
+                let semi = find_stmt_semi(view, eq + 1, block_close)?;
+                is_vec_ctor_expr(view, eq + 1, semi).then_some(VecInitializer { semi, block_close })
+            });
             self.vecs.bind(name, i, depth, f, init);
         }
         if rules.runs(Rule::ManualFoldReduce) {
@@ -378,7 +373,7 @@ pub(crate) fn find_stmt_semi(view: &View<'_, '_>, start: usize, limit: usize) ->
             }
             K::P(b';') => return Some(cur),
             K::P(b')' | b']' | b'}') => return None,
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         cur += 1;
     }
@@ -403,7 +398,7 @@ pub(crate) fn find_for_in_kw(view: &View<'_, '_>, for_idx: usize, body_open: usi
             K::Ident if !tok.in_attr() && !tok.after_dot() && !tok.after_colons() && view.is_ident(cur, "in") => {
                 return Some(cur);
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         cur += 1;
     }
@@ -429,8 +424,7 @@ pub(crate) fn is_indexed_len_loop(
     while k < body_open {
         if view.pair(k, b'.', b'.') {
             has_dotdot = true;
-        } else if let Some(tok) = view.tok(k)
-            && tok.after_dot()
+        } else if view.tok(k).is_some_and(|tok| tok.after_dot())
             && view.is_ident(k, "len")
             && view.punct(k + 1, b'(')
             && view.punct(k + 2, b')')
@@ -451,9 +445,9 @@ pub(crate) fn is_indexed_len_loop(
             continue;
         }
         if view.punct(j, b'[')
-            && let Some(close) = view.closing(j)
-            && close < body_close
-            && range_mentions_ident(view, j + 1, close, idx_name)
+            && view.closing(j).is_some_and(|close| {
+                close < body_close && range_mentions_ident(view, j + 1, close, idx_name)
+            })
         {
             return true;
         }
@@ -475,17 +469,14 @@ pub(crate) fn is_vec_ctor_expr(view: &View<'_, '_>, from: usize, to: usize) -> b
         cur += 2;
     }
     // Handle `[path::]vec![]` or `[path::]vec!()`.
-    if to >= from + 4
-        && let Some(open_m) = to.checked_sub(2)
-        && ((view.punct(open_m, b'[') && view.punct(to - 1, b']'))
+    if to - from >= 4 {
+        let open_m = to - 2;
+        if ((view.punct(open_m, b'[') && view.punct(to - 1, b']'))
             || (view.punct(open_m, b'(') && view.punct(to - 1, b')')))
-        && open_m >= 2
-        && view.punct(open_m - 1, b'!')
-        && view.is_ident(open_m - 2, "vec")
-    {
-        // Verify everything before `vec` is only `ident ::` path segments.
-        let vec_idx = open_m - 2;
-        if is_simple_path_prefix(view, cur, vec_idx) {
+            && view.punct(open_m - 1, b'!')
+            && view.is_ident(open_m - 2, "vec")
+            && is_simple_path_prefix(view, cur, open_m - 2)
+        {
             return true;
         }
     }
@@ -645,11 +636,7 @@ pub(crate) fn range_mentions_ident(view: &View<'_, '_>, from: usize, to: usize, 
             k = (end + 1).min(to);
             continue;
         }
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && !tok.is_decl_name()
+        if view.tok(k).is_some_and(|tok| !tok.in_attr() && !tok.after_dot() && !tok.after_colons() && !tok.is_decl_name())
             && view.is_ident(k, name)
         {
             return true;
@@ -690,18 +677,15 @@ pub(crate) fn range_mentions_ident_before_shadow(
                 {
                     // Check initializer before the shadow takes effect.
                     let after_name = if view.is_ident(k + 1, "mut") { k + 3 } else { k + 2 };
-                    if let Some(eq) = skip_let_type_to_eq(view, after_name)
-                        && let Some(semi) = find_stmt_semi(view, eq + 1, to)
-                    {
-                        return range_mentions_ident(view, eq + 1, semi, name);
-                    }
-                    return false;
+                    let Some(eq) = skip_let_type_to_eq(view, after_name) else { return false };
+                    let Some(semi) = find_stmt_semi(view, eq + 1, to) else { return false };
+                    return range_mentions_ident(view, eq + 1, semi, name);
                 }
                 if view.is_ident(k, name) {
                     return true;
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         k += 1;
     }
@@ -755,11 +739,7 @@ pub(crate) fn is_pure_vec_populate_loop(view: &View<'_, '_>, from: usize, to: us
             k = (end + 1).min(to);
             continue;
         }
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
-            && !tok.is_decl_name()
+        if view.tok(k).is_some_and(|tok| !tok.in_attr() && !tok.after_dot() && !tok.after_colons() && !tok.is_decl_name())
             && view.is_ident(k, buf)
         {
             let shadowed = k > from && (view.is_ident(k - 1, "let") || view.is_ident(k - 1, "mut"));
@@ -770,9 +750,8 @@ pub(crate) fn is_pure_vec_populate_loop(view: &View<'_, '_>, from: usize, to: us
                 && view.punct(k + 1, b'.')
                 && matches!(view.ident(k + 2), Some("push" | "try_push" | "extend"))
                 && view.punct(k + 3, b'(')
-                && let Some(close) = view.closing(k + 3)
-                && close < to
             {
+                let Some(close) = view.closing(k + 3).filter(|&close| close < to) else { return false };
                 // Argument must not itself reference `buf` (e.g. `buf.push(buf.len())`).
                 if range_mentions_ident(view, k + 4, close, buf) {
                     return false;
@@ -838,7 +817,7 @@ pub(crate) fn find_enclosing_block_close(view: &View<'_, '_>, start: usize) -> O
                 p = view.opening(p)?;
             }
             K::P(b'{') => return view.closing(p),
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     None
@@ -851,12 +830,11 @@ pub(crate) fn is_inside_move_closure(view: &View<'_, '_>, from: usize, target: u
     // Bounded: advances `k` strictly forward up to `target`.
     while k < target {
         let Some(tok) = view.tok(k) else { break };
-        if tok.k == K::P(b'{')
-            && let Some(close) = view.closing(k)
-            && close < target
-        {
-            k = close + 1;
-            continue;
+        if tok.k == K::P(b'{') {
+            if let Some(close) = view.closing(k).filter(|&close| close < target) {
+                k = close + 1;
+                continue;
+            }
         }
         if !tok.in_attr()
             && !tok.after_dot()
@@ -878,7 +856,7 @@ pub(crate) fn is_inside_move_closure(view: &View<'_, '_>, from: usize, target: u
                                 p = close + 1;
                                 continue;
                             }
-                            _ => break,
+                            Some(_) | None => break,
                         }
                     }
                     if view.punct(p, b'|') {

@@ -323,9 +323,7 @@ fn lock_span(view: &View<'_, '_>, i: usize) -> crate::Span {
         }
     }
     // Generic type reference: `Mutex<T>`, `parking_lot::RwLock<T>`, `MutexGuard<'_, T>`.
-    if view.punct(i + 1, b'<')
-        && let Some(gt) = matching_angle_close(view, i + 1)
-    {
+    if let Some(gt) = matching_angle_close(view, i + 1) {
         return view.span(start, gt);
     }
     view.span(start, i)

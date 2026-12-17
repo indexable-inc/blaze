@@ -610,6 +610,10 @@ pub enum Rule {
     BrandedAllocNew = 123,
     /// Reinterpreting bytes as a slice needs more than a Copy bound.
     UncheckedSliceCopyCast = 124,
+    /// Removing a symbol prefix without checking the object format.
+    UncheckedSymbolUnderscoreStrip = 125,
+    /// A transmute gives borrowed storage a static lifetime.
+    TransmuteLifetimeExtend = 126,
 }
 
 impl Rule {
@@ -856,7 +860,8 @@ impl Rule {
             | Rule::BlazeEditionAsCast | Rule::DuplicateContainer | Rule::ChainedStrMatch | Rule::RedundantAutoDerive
             | Rule::SilentStoreErrorDrop | Rule::IncompleteKeyHashDestructure | Rule::LossyMapErr
             | Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::LossyIoInDigest | Rule::NestedLinearScan
-            | Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast => {
+            | Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
+            | Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -1233,6 +1238,8 @@ pub enum Template {
     UncheckedAlignRound = 1122,
     BrandedAllocNew = 1123,
     UncheckedSliceCopyCast = 1124,
+    UncheckedSymbolUnderscoreStrip = 1125,
+    TransmuteLifetimeExtend = 1126,
 }
 
 impl Template {
@@ -1369,7 +1376,8 @@ impl Template {
             | Template::SilentStoreErrorDrop | Template::IncompleteKeyHashDestructure | Template::LossyMapErr
             | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
             | Template::NestedLinearScan
-            | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast => {
+            | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
+            | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -1671,7 +1679,7 @@ pub struct Scope {
     /// The IO module names the file makes its own ([`OwnHeads`]): a bare head of one (`io::x`)
     /// is the crate's module there, which `sans-io-core` does not report.
     pub own_heads: OwnHeads,
-    /// Crate facts from [`statics_of_path`]. Bits 0..14 select [`ALLOWED_STATICS`]
+    /// Bits 0..11 select [`ALLOWED_STATICS`], bits 11..14 carry inherited symbol context and lint exemptions,
     /// and bit 14 identifies the implementation of branded allocation.
     pub statics: u16,
     /// An ancestor item carries `#[blaze::lock_exception(..)]` (D179): the locks the item
@@ -2099,7 +2107,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 5");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 6");
         hasher.update(&(Rule::COUNT as u32).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2195,7 +2203,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 54] = [
+    pub const EDITION: [Rule; 56] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2250,6 +2258,8 @@ impl Step {
         Rule::UncheckedAlignRound,
         Rule::BrandedAllocNew,
         Rule::UncheckedSliceCopyCast,
+        Rule::UncheckedSymbolUnderscoreStrip,
+        Rule::TransmuteLifetimeExtend,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2320,7 +2330,9 @@ impl Step {
                 .with(Rule::NestedLinearScan)
                 .with(Rule::UncheckedAlignRound)
                 .with(Rule::BrandedAllocNew)
-                .with(Rule::UncheckedSliceCopyCast),
+                .with(Rule::UncheckedSliceCopyCast)
+                .with(Rule::UncheckedSymbolUnderscoreStrip)
+                .with(Rule::TransmuteLifetimeExtend),
         }
     }
 
@@ -2350,6 +2362,8 @@ impl Step {
             .with(Rule::UncheckedAlignRound, edition_error)
             .with(Rule::BrandedAllocNew, edition_error)
             .with(Rule::UncheckedSliceCopyCast, edition_error)
+            .with(Rule::UncheckedSymbolUnderscoreStrip, edition_error)
+            .with(Rule::TransmuteLifetimeExtend, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)

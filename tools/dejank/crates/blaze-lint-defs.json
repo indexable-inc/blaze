@@ -52,6 +52,7 @@
     "LintId::from_bit bounds, PHF length arithmetic, and exhaustive finite-enum matching are enforced (#3910).",
     "All 109 registered blaze-lint item slugs (121 dense item-rule IDs, 344 Blaze definitions across 9 groups, 153 syntax-wave IDs) match blaze-lint-defs with zero orphan or unregistered tool lints (#3932).",
     "H101 registered 3 new deny-by-default Horde P0 prevention lints (112 item tool slugs, 124 dense item-rule IDs, 347 Blaze definitions, 123 blaze::general members, 1460 total lints within 23 bitset words and 4096 PHF slots) (#3985).",
-    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932, #3985)."
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932, #3985).",
+    "H153 registers unchecked_symbol_underscore_strip and transmute_lifetime_extend at Deny in blaze::general. Its 125 members count toward 349 Blaze definitions and 1462 total lints in 23 bitset words and 4096 PHF slots."
   ]
 }

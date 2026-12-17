@@ -75,6 +75,8 @@ pub(crate) mod nested_linear_scan;
 mod unchecked_align_round;
 mod branded_alloc_new;
 pub(crate) mod unchecked_slice_copy_cast;
+pub(crate) mod unchecked_symbol_underscore_strip;
+pub(crate) mod transmute_lifetime_extend;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -164,6 +166,8 @@ pub(crate) const MODULES: &[&Module] = &[
     &unchecked_align_round::RULE,
     &branded_alloc_new::RULE,
     &unchecked_slice_copy_cast::RULE,
+    &unchecked_symbol_underscore_strip::RULE,
+    &transmute_lifetime_extend::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -592,7 +596,7 @@ pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usi
     }
 }
 
-const STREAM_TEMPLATES: [Template; 30] = [
+const STREAM_TEMPLATES: [Template; 32] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -623,6 +627,8 @@ const STREAM_TEMPLATES: [Template; 30] = [
     Template::UncheckedAlignRound,
     Template::BrandedAllocNew,
     Template::UncheckedSliceCopyCast,
+    Template::UncheckedSymbolUnderscoreStrip,
+    Template::TransmuteLifetimeExtend,
 ];
 
 const STREAM_MASK: u128 = {
@@ -680,6 +686,8 @@ pub(crate) struct Stream<'u> {
     verification: verified_by_construction::Stream,
     capabilities: manual_cap_threading::Stream,
     functional: func_scan::Stream<'u>,
+    pub(crate) symbols: unchecked_symbol_underscore_strip::Context<'u>,
+    transmutes: transmute_lifetime_extend::Stream<'u>,
     scans: Option<nested_linear_scan::Stream<'u>>,
     macro_skip_until: usize,
     state_skip_until: usize,
@@ -706,6 +714,8 @@ impl<'u> Stream<'u> {
             verification: verified_by_construction::Stream::new(),
             capabilities: manual_cap_threading::Stream::new(),
             functional: func_scan::Stream::new(),
+            symbols: unchecked_symbol_underscore_strip::Context::new(),
+            transmutes: transmute_lifetime_extend::Stream::new(),
             scans: None,
             macro_skip_until: 0,
             state_skip_until: 0,
@@ -763,6 +773,26 @@ impl<'u> Stream<'u> {
         {
             branded_alloc_new::check_at(view, &mut self.findings.sink(Template::BrandedAllocNew, alloc), i);
         }
+        if i >= self.macro_skip_until && rules.runs(Rule::UncheckedSymbolUnderscoreStrip)
+            && view.scope.statics & crate::allowed::ALLOW_SYMBOL_STRIP == 0 && !tok.in_attr()
+        {
+            self.symbols.observe(view, i);
+            if tok.after_dot() && i >= self.attr_skip_until
+                && matches!(view.path_ident(i), Some("strip_prefix" | "trim_start_matches"))
+            {
+                self.symbols.check_at(
+                    view, &mut self.findings.sink(Template::UncheckedSymbolUnderscoreStrip, alloc), i,
+                );
+            }
+        }
+        if i >= self.macro_skip_until && rules.runs(Rule::TransmuteLifetimeExtend)
+            && view.scope.statics & crate::allowed::ALLOW_TRANSMUTE == 0
+            && self.transmutes.candidate(view, i)
+        {
+            self.transmutes.check_at(
+                view, &mut self.findings.sink(Template::TransmuteLifetimeExtend, alloc), i,
+            );
+        }
         if i >= self.macro_skip_until && rules.runs(Rule::NestedLinearScan) {
             self.scans.get_or_insert_with(nested_linear_scan::Stream::new).token(view, i);
         }
@@ -815,6 +845,8 @@ impl<'u> Stream<'u> {
         self.aos.finish(alloc);
         self.verification.finish(alloc);
         self.capabilities.finish(alloc);
+        self.symbols.finish(alloc);
+        self.transmutes.finish(alloc);
         if let Some(scans) = self.scans {
             scans.finish(&mut self.findings.sink(Template::NestedLinearScan, alloc));
         }
@@ -950,7 +982,10 @@ pub(crate) fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<u
     while j < view.len() {
         if view.punct(j, b'(') || view.punct(j, b'[') {
             j = view.closing(j)?;
-        } else if matches!(view.kind(j), Some(K::P(b';' | b')' | b']' | b'}') | K::Hole)) {
+        } else if view.pair(j, b'=', b'>')
+            || matches!(view.kind(j), Some(K::P(b';' | b')' | b']' | b'}') | K::Hole))
+        {
+            // A match guard's `if` ends at the arrow and owns no following block.
             return None;
         } else if view.colons(j) && view.punct(j + 2, b'<') {
             j = scope_track::matching_angle_close(view, j + 2)?;

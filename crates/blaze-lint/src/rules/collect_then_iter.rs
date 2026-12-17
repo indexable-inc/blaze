@@ -158,9 +158,7 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
 
     // 1. Inline chained `.collect().into_iter()` / `.iter()` / `.iter_mut()`.
     if view.punct(after_collect, b'.') {
-        if let Some((from, gt)) = turbo_range
-            && turbofish_is_semantic(view, from, gt)
-        {
+        if turbo_range.is_some_and(|(from, gt)| turbofish_is_semantic(view, from, gt)) {
             return;
         }
         let iter_tok = after_collect + 1;
@@ -256,9 +254,7 @@ fn check_let_binding(
 
     // Form A: `for <pat> in tmp` / `&tmp` / `&mut tmp` / `&uniq tmp` / `tmp.iter()` / `tmp.into_iter()`.
     if let Some((for_idx, loop_close)) = match_sole_for_consumer(view, semi_idx + 1, block_close, use_idx, name) {
-        if let Some(root) = source_root
-            && range_mentions_ident(view, semi_idx + 1, loop_close + 1, root)
-        {
+        if source_root.is_some_and(|root| range_mentions_ident(view, semi_idx + 1, loop_close + 1, root)) {
             return;
         }
         if is_locally_allowed(view, let_idx, "collect_then_iter")
@@ -272,9 +268,9 @@ fn check_let_binding(
 
     // Form B: direct chained iterator pipeline `tmp.into_iter().<adapter>...` / `tmp.iter().<adapter>...`.
     if let Some(consumer_end) = match_sole_pipeline_consumer(view, semi_idx + 1, block_close, use_idx) {
-        if let Some(root) = source_root
-            && range_mentions_ident(view, semi_idx + 1, (consumer_end + 1).min(block_close), root)
-        {
+        if source_root.is_some_and(|root| {
+            range_mentions_ident(view, semi_idx + 1, (consumer_end + 1).min(block_close), root)
+        }) {
             return;
         }
         if is_locally_allowed(view, let_idx, "collect_then_iter")
@@ -319,7 +315,7 @@ fn find_enclosing_let(view: &View<'_, '_>, dot: usize) -> Option<(usize, usize)>
                     break;
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     let eq = eq_idx?;
@@ -350,7 +346,7 @@ fn find_enclosing_let(view: &View<'_, '_>, dot: usize) -> Option<(usize, usize)>
                 }
                 return None;
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     None
@@ -383,25 +379,19 @@ fn find_sole_use(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> Opt
                 {
                     // Check initializer of the shadowing `let` for reads of the old binding.
                     let after_name = if view.is_ident(k + 1, "mut") { k + 3 } else { k + 2 };
-                    if let Some(eq) = skip_let_type_to_eq(view, after_name)
-                        && let Some(semi) = find_stmt_semi(view, eq + 1, to)
-                    {
-                        let mut r = eq + 1;
-                        while r < semi {
-                            if let Some(rtok) = view.tok(r)
-                                && !rtok.in_attr()
-                                && !rtok.after_dot()
-                                && !rtok.after_colons()
-                                && !rtok.is_decl_name()
-                                && view.is_ident(r, name)
-                            {
-                                if found_idx.is_some() {
-                                    return None;
-                                }
-                                found_idx = Some(r);
+                    let Some(eq) = skip_let_type_to_eq(view, after_name) else { break };
+                    let Some(semi) = find_stmt_semi(view, eq + 1, to) else { break };
+                    let mut r = eq + 1;
+                    while r < semi {
+                        if view.tok(r).is_some_and(|rtok| {
+                            !rtok.in_attr() && !rtok.after_dot() && !rtok.after_colons() && !rtok.is_decl_name()
+                        }) && view.is_ident(r, name) {
+                            if found_idx.is_some() {
+                                return None;
                             }
-                            r += 1;
+                            found_idx = Some(r);
                         }
+                        r += 1;
                     }
                     break;
                 }
@@ -412,7 +402,7 @@ fn find_sole_use(view: &View<'_, '_>, from: usize, to: usize, name: &str) -> Opt
                     found_idx = Some(k);
                 }
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         k += 1;
     }
@@ -464,7 +454,7 @@ fn match_sole_for_consumer(
                 for_idx = Some(p);
                 break;
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     let for_i = for_idx?;
@@ -574,13 +564,13 @@ fn is_return_or_tail(
         match tok.k {
             K::P(b')' | b']' | b'}') => match view.opening(p) {
                 Some(open) if open >= after_let => p = open,
-                _ => break,
+                Some(_) | None => break,
             },
             K::P(b';' | b'{') => break,
             K::Ident if !tok.after_dot() && !tok.after_colons() && view.is_ident(p, "return") => {
                 return true;
             }
-            _ => {}
+            K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
     false
@@ -619,11 +609,7 @@ fn range_has_await(view: &View<'_, '_>, from: usize, to: usize) -> bool {
             k = (end + 1).min(to);
             continue;
         }
-        if let Some(tok) = view.tok(k)
-            && !tok.in_attr()
-            && tok.after_dot()
-            && view.is_ident(k, "await")
-        {
+        if view.tok(k).is_some_and(|tok| !tok.in_attr() && tok.after_dot()) && view.is_ident(k, "await") {
             return true;
         }
         k += 1;
@@ -639,9 +625,7 @@ fn turbofish_is_semantic(view: &View<'_, '_>, from: usize, gt: usize) -> bool {
         if view.punct(k, b'<') || view.punct(k, b'(') || view.punct(k, b'[') {
             break;
         }
-        if let Some(ident) = view.ident(k)
-            && SEMANTIC_COLLECT_TYPES.contains(&ident)
-        {
+        if view.ident(k).is_some_and(|ident| SEMANTIC_COLLECT_TYPES.contains(&ident)) {
             return true;
         }
         k += 1;

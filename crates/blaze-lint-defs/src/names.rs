@@ -155,6 +155,8 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::unchecked_align_round",
             "blaze::branded_alloc_new",
             "blaze::unchecked_slice_copy_cast",
+            "blaze::unchecked_symbol_underscore_strip",
+            "blaze::transmute_lifetime_extend",
         ],
     ),
     (

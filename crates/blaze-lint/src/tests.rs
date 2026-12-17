@@ -819,7 +819,10 @@ fn new_rules_are_off_until_named() {
     }
     assert!(Rule::HOUSE.iter().all(|rule| Step::Strict.rules().runs(*rule)));
     assert_eq!(Rule::from_name("no_async"), None);
-    assert_eq!(Rule::COUNT, 124);
+    assert_eq!(Rule::COUNT, 126);
+    assert_eq!(Step::EDITION.len(), 56);
+    assert_eq!(Rule::UncheckedSymbolUnderscoreStrip.bit(), 1u128 << 125);
+    assert_eq!(Rule::TransmuteLifetimeExtend.bit(), 1u128 << 126);
     assert_eq!(Rule::ALL.len(), Rule::COUNT);
     assert!(Rule::ALL.iter().enumerate().all(|(at, rule)| rule.id() as usize == at + 1));
 }
@@ -910,6 +913,10 @@ fn edition_module_rules_follow_step_and_file_levels() {
         (Rule::UncheckedAlignRound, Template::UncheckedAlignRound, 122, "unchecked-align-round", "unchecked_align_round"),
         (Rule::BrandedAllocNew, Template::BrandedAllocNew, 123, "branded-alloc-new", "branded_alloc_new"),
         (Rule::UncheckedSliceCopyCast, Template::UncheckedSliceCopyCast, 124, "unchecked-slice-copy-cast", "unchecked_slice_copy_cast"),
+        (Rule::UncheckedSymbolUnderscoreStrip, Template::UncheckedSymbolUnderscoreStrip, 125,
+            "unchecked-symbol-underscore-strip", "unchecked_symbol_underscore_strip"),
+        (Rule::TransmuteLifetimeExtend, Template::TransmuteLifetimeExtend, 126,
+            "transmute-lifetime-extend", "transmute_lifetime_extend"),
     ] {
         assert_eq!(rule.id(), id);
         assert_eq!(template as u16, crate::TEMPLATE_BASE + id);
@@ -920,7 +927,8 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(Rule::from_name(name), Some(rule));
         assert_eq!(Rule::from_lint(lint_name), Some(rule));
         let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast);
-        assert_eq!(rule.version(), if safety { 1 } else { 2 });
+        let version_one = safety || matches!(rule, Rule::UncheckedSymbolUnderscoreStrip | Rule::TransmuteLifetimeExtend);
+        assert_eq!(rule.version(), if version_one { 1 } else { 2 });
         assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
         assert!(!rule.typed());
         for (step, level) in [
@@ -986,6 +994,18 @@ fn edition_module_diagnostics_pin_ranges_kinds_and_advice() {
             "fn read<T>(p: &[u8]) -> &[T] where T: Copy { unsafe { slice::from_raw_parts(p.as_ptr().cast::<T>(), 1) } }",
             "fn read<T: Copy>(p: &[T]) -> &[T] { unsafe { slice::from_raw_parts(p.as_ptr(), p.len()) } }",
             "unchecked-slice-copy-cast", "from_raw_parts", "FromBytes",
+        ),
+        (
+            Template::UncheckedSymbolUnderscoreStrip,
+            "fn resolve_symbol(name: &str) { name.strip_prefix('_'); }",
+            "fn resolve_symbol(name: &str) { if is_macho { name.strip_prefix('_'); } }",
+            "unchecked-symbol-underscore-strip", "strip_prefix", "Mach-O",
+        ),
+        (
+            Template::TransmuteLifetimeExtend,
+            "fn f() { let a: Alloc<'static> = unsafe { core::mem::transmute(x) }; }",
+            "fn f() { let a: Alloc<'_> = unsafe { core::mem::transmute(x) }; }",
+            "transmute-lifetime-extend", "transmute", "use-after-free",
         ),
     ] {
         let rules = RuleSet::only(&[template.rule()]);
@@ -2212,6 +2232,8 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         "    fn scan() { for e in fs::read_dir(p)?.flatten() { Vec::contains(&seen, &e); } }\n",
         "    fn round(x: usize) -> usize { (x + 15) & !15 }\n",
         "    fn make() { BrandedAlloc::new(a, brand); }\n",
+        "    fn lookup() { sym.trim_start_matches('_'); }\n",
+        "    fn extend() { unsafe { mem::transmute::<_, &'static str>(s) } }\n",
         "    fn read<T: Copy>(b: &[u8]) -> &[T] { unsafe { slice::from_raw_parts(b.as_ptr().cast(), 1) } }\n",
         "    use blake3::Hasher;\n",
         "    // alloc: after the child\n}\n",
@@ -2226,6 +2248,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Rule::EagerOkOrConstruct, Rule::LargeResultErr,
         Rule::FailOpenBudgetBreak, Rule::BoolStateAcrossTry, Rule::LossyIoInDigest, Rule::NestedLinearScan,
         Rule::UncheckedAlignRound, Rule::BrandedAllocNew, Rule::UncheckedSliceCopyCast,
+        Rule::UncheckedSymbolUnderscoreStrip, Rule::TransmuteLifetimeExtend,
     ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
@@ -2243,6 +2266,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Template::EagerOkOrConstruct, Template::LargeResultErr,
         Template::FailOpenBudgetBreak, Template::BoolStateAcrossTry, Template::LossyIoInDigest, Template::NestedLinearScan,
         Template::UncheckedAlignRound, Template::BrandedAllocNew, Template::UncheckedSliceCopyCast,
+        Template::UncheckedSymbolUnderscoreStrip, Template::TransmuteLifetimeExtend,
     ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
     }
@@ -2713,6 +2737,92 @@ fn local_scan_helper_and_ufcs_survive_item_holes() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         assert_partitioned_findings(text, template, &expected);
+    }
+}
+
+#[test]
+fn symbol_context_survives_item_holes_and_stops_at_branch_boundaries() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let template = Template::UncheckedSymbolUnderscoreStrip;
+    for text in [
+        "fn lookup_name(name: &str) -> &str {
+            if let Some(verbatim) = name.strip_prefix('\\x01') {
+                return verbatim.strip_prefix('_').unwrap_or(verbatim);
+            }
+            name
+        }",
+        "fn outer() {
+            fn resolve_symbol(name: &str, path: &str) {
+                path.trim_start_matches('_');
+                name.strip_prefix('_');
+            }
+            fn parse(name: &str) { name.trim_start_matches('_'); }
+        }",
+        "fn f(sym: &str) {
+            if sym.strip_prefix('_').is_some() && is_macho {
+                sym.trim_start_matches('_');
+            }
+        }",
+        "fn f() {
+            if is_macho {
+                fn guarded(sym: &str) { sym.trim_start_matches('_'); }
+            }
+            if !is_macho && enabled { return; } else {
+                fn lookup(sym: &str) { sym.strip_prefix('_'); }
+            }
+        }",
+        "fn f(sym: &str) {
+            match fmt {
+                MachO if enabled => if ready {
+                    sym.trim_start_matches('_');
+                } else {
+                    sym.trim_start_matches('_');
+                },
+                Elf | MachO => { sym.strip_prefix('_'); }
+            }
+        }",
+        "fn f(sym: &str) {
+            stringify!(MachO => value);
+            sym.strip_prefix('_');
+        }",
+    ] {
+        let method = "strip_prefix";
+        let start = text.rfind(method).unwrap() as u32;
+        with alloc = alloc {
+            assert_partitioned_findings(text, template, &[(template, start, start + method.len() as u32)]);
+        }
+    }
+}
+
+#[test]
+fn symbol_and_lifetime_context_has_distinct_scope_key_bits() {
+    for (flag, shift) in [
+        (crate::allowed::SYMBOL_CONTEXT, 55),
+        (crate::allowed::ALLOW_SYMBOL_STRIP, 56),
+        (crate::allowed::ALLOW_TRANSMUTE, 57),
+        (crate::allowed::BLAZE_OWN, 58),
+    ] {
+        let scope = FILE.with_file_facts(OwnHeads::NONE, flag);
+        assert_eq!(scope.key().base_bits() ^ FILE.key().base_bits(), 1u128 << shift);
+    }
+}
+
+#[test]
+fn symbol_and_lifetime_exemptions_stop_at_item_boundaries() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (template, text, method) in [
+        (Template::UncheckedSymbolUnderscoreStrip,
+            "mod a { #![allow(blaze::unchecked_symbol_underscore_strip)] fn f() { sym.strip_prefix('_'); } }
+             #[cfg(target_os = \"macos\")] mod b { fn f() { sym.strip_prefix('_'); } }
+             fn g() { sym.strip_prefix('_'); }", "strip_prefix"),
+        (Template::TransmuteLifetimeExtend,
+            "mod a { #![expect(blaze::transmute_lifetime_extend)] fn f() { transmute::<_, &'static T>(x); } }
+             fn g() { transmute::<_, &'static T>(x); }", "transmute"),
+    ] {
+        let start = text.rfind(method).unwrap() as u32;
+        with alloc = alloc {
+            assert_partitioned_findings(text, template, &[(template, start, start + method.len() as u32)]);
+        }
     }
 }
 
@@ -4762,7 +4872,7 @@ fn blaze_edition_gates_refuse_only_the_opted_in_source() {
         "fn poll(pinned: Pin<&mut A>) {}",
         "fn f(ptr: &u8) -> u8 { *ptr }",
         "fn f() { let _ = crate::other::mem::forget; }",
-        "fn f() -> impl Copy + use<> { crate::other::mem::forget(0) }",
+        concat!("fn f() -> impl Copy + ", "use<> { crate::other::mem::forget(0) }"),
         "use core::mem::{swap, other::{forget}};",
         "fn f() { write!(out, \"macro_rules! nope and Pin::new_unchecked\"); }",
         "#[cfg_attr(proc_macro, inspect)] fn f() {}",

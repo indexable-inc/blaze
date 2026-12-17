@@ -37,13 +37,11 @@ const ASSERT_INSTEAD_OF_REFINEMENT: u8 = 0;
 const MAX_PARAMS: usize = 16;
 
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
-    if let Some(tok) = view.tok(i)
-        && !tok.in_attr()
-        && !tok.after_dot()
-        && !tok.after_colons()
-        && view.is_ident(i, "fn")
-        && let Some((params_open, params_close, body_open, body_close)) = find_fn_parts(view, i)
-    {
+    let Some(tok) = view.tok(i) else { return };
+    if tok.in_attr() || tok.after_dot() || tok.after_colons() || !view.is_ident(i, "fn") {
+        return;
+    }
+    if let Some((params_open, params_close, body_open, body_close)) = find_fn_parts(view, i) {
         let mut params = [""; MAX_PARAMS];
         let params_len = collect_param_names(view, params_open + 1, params_close, &mut params);
         if params_len > 0 {
@@ -75,14 +73,11 @@ fn collect_param_names<'u>(view: &View<'u, '_>, from: usize, to: usize, out: &mu
         while pat < to && matches!(view.ident(pat), Some("mut" | "ref")) {
             pat += 1;
         }
-        if let Some(name) = view.ident(pat)
-            && name != "self"
-            && name != "_"
-            && view.punct(pat + 1, b':')
-            && !view.colons(pat + 1)
-        {
-            out[count] = name;
-            count += 1;
+        if let Some(name) = view.ident(pat) {
+            if name != "self" && name != "_" && view.punct(pat + 1, b':') && !view.colons(pat + 1) {
+                out[count] = name;
+                count += 1;
+            }
         }
         // Advance past this parameter to the next top-level `,`.
         let mut group = 0u32;

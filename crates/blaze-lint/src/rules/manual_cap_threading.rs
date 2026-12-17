@@ -76,15 +76,12 @@ impl Stream {
             self.signatures.pop();
         }
         if view.is_ident(i, "fn")
-            && let Some(tok) = view.tok(i)
-            && !tok.in_attr()
-            && !tok.after_dot()
-            && !tok.after_colons()
+            && view.tok(i).is_some_and(|tok| !tok.in_attr() && !tok.after_dot() && !tok.after_colons())
             && view.ident(i + 1).is_some()
             && !is_locally_allowed(view, i, "manual_cap_threading")
-            && let Some(open) = params_open(view, i)
-            && let Some(close) = view.closing(open)
         {
+            let Some(open) = params_open(view, i) else { return };
+            let Some(close) = view.closing(open) else { return };
             with alloc = sink.alloc {
                 self.signatures.push(Params { start: open + 1, close, skip_until: 0, angles: 0 });
             }

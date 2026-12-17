@@ -195,18 +195,19 @@ impl ConstContext {
                     self.item_group = 0;
                 }
                 W_MATCH if !self.in_const => {
-                    if let Some(open) = find_loop_body_open(view, i + 1)
-                        && open > i + 1
-                        && let Some(close) = view.closing(open)
-                        && let Some(kind) = classify_trivial_match(view, open + 1, close)
-                        && !is_locally_allowed(view, i, "manual_option_result_combinator")
-                    {
+                    let Some(open) = find_loop_body_open(view, i + 1) else { return };
+                    if open <= i + 1 {
+                        return;
+                    }
+                    let Some(close) = view.closing(open) else { return };
+                    let Some(kind) = classify_trivial_match(view, open + 1, close) else { return };
+                    if !is_locally_allowed(view, i, "manual_option_result_combinator") {
                         sink.report(view.span(i, open - 1), kind);
                     }
                 }
                 _ => {}
             },
-            _ => {}
+            K::P(_) | K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other => {}
         }
     }
 }
@@ -277,7 +278,7 @@ fn parse_exact_two_arms(view: &View<'_, '_>, from: usize, to: usize) -> Option<[
                     break;
                 }
                 K::P(b',') => return None,
-                _ => {}
+                K::P(_) | K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other => {}
             }
             cur += 1;
         }
@@ -343,7 +344,7 @@ fn scan_arm_expr_end(view: &View<'_, '_>, start: usize, to: usize) -> Option<usi
                 continue;
             }
             K::P(b',') => return Some(k),
-            _ => {}
+            K::P(_) | K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other => {}
         }
         k += 1;
     }

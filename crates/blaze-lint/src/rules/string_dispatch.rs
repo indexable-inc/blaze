@@ -39,20 +39,14 @@ const MIN_STRING_ARMS: u32 = 5;
 pub(crate) fn check_word(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, word_id: u16) -> Option<usize> {
     match word_id {
         W_IMPL => {
-            if let Some((open, exempt)) = scan_impl_header(view, i + 1)
-                && exempt
-                && let Some(close) = view.closing(open)
-            {
-                return Some(close + 1);
+            if let Some((open, true)) = scan_impl_header(view, i + 1) {
+                return Some(view.closing(open)? + 1);
             }
         }
         W_FN => {
-            if let Some(fn_name) = view.ident(i + 1)
-                && is_exempt_parser_fn_name(fn_name)
-                && let Some(open) = find_body_open(view, i + 2)
-                && let Some(close) = view.closing(open)
-            {
-                return Some(close + 1);
+            if view.ident(i + 1).is_some_and(is_exempt_parser_fn_name) {
+                let open = find_body_open(view, i + 2)?;
+                return Some(view.closing(open)? + 1);
             }
         }
         W_MATCH => {
@@ -277,17 +271,15 @@ fn classify_arm_pattern(view: &View<'_, '_>, from: usize, arrow: usize) -> ArmPa
             k += 1;
             continue;
         }
-        if view.kind(k) == Some(K::Lit)
-            && let Some(content) = string_or_bytes_content(view.str_at(k))
-        {
-            saw_str = true;
-            if content.bytes().any(|b| b.is_ascii_alphanumeric()) {
-                saw_word_char = true;
-            }
-            k += 1;
-            continue;
+        if view.kind(k) != Some(K::Lit) {
+            return ArmPat::Other;
         }
-        return ArmPat::Other;
+        let Some(content) = string_or_bytes_content(view.str_at(k)) else { return ArmPat::Other };
+        saw_str = true;
+        if content.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            saw_word_char = true;
+        }
+        k += 1;
     }
     if !saw_str {
         ArmPat::Other

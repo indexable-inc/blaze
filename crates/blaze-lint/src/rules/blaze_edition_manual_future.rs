@@ -30,9 +30,11 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         return;
     }
     if view.path_ident(i) == Some("Pin") {
-        if view.colons(i + 1) && let Some((name, _)) = path_end(view, i)
-            && view.path_ident(name) == Some("new_unchecked")
-        {
+        if !view.colons(i + 1) {
+            return;
+        }
+        let Some((name, _)) = path_end(view, i) else { return };
+        if view.path_ident(name) == Some("new_unchecked") {
             sink.report(view.span(i, name), 0);
         }
     } else if view.is_ident(i, "fn") && view.path_ident(i + 1) == Some("poll") {
@@ -48,10 +50,11 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         if view.is_ident(at, "mut") {
             at += 1;
         }
-        if view.is_ident(at, "self") && view.punct(at + 1, b':')
-            && let Some((name, end)) = path_end(view, at + 2)
-            && view.path_ident(name) == Some("Pin") && view.punct(name + 1, b'<')
-        {
+        if !view.is_ident(at, "self") || !view.punct(at + 1, b':') {
+            return;
+        }
+        let Some((name, end)) = path_end(view, at + 2) else { return };
+        if view.path_ident(name) == Some("Pin") && view.punct(name + 1, b'<') {
             sink.report(view.span(i, end - 1), 0);
         }
     }

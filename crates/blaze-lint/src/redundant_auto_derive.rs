@@ -212,12 +212,10 @@ fn item_visibility_before(view: &View<'_, '_>, struct_idx: usize) -> (usize, boo
     if view.is_ident(prev, "pub") {
         return (prev, true);
     }
-    if view.punct(prev, b')')
-        && let Some(open) = view.opening(prev)
-        && open > 0
-        && view.is_ident(open - 1, "pub")
-    {
-        return (open - 1, false);
+    if view.punct(prev, b')') {
+        if let Some(open) = view.opening(prev).filter(|&o| o > 0 && view.is_ident(o - 1, "pub")) {
+            return (open - 1, false);
+        }
     }
     (struct_idx, false)
 }

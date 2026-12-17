@@ -127,21 +127,22 @@ pub(super) fn collect_float_params<'u>(
                         continue;
                     }
                     K::P(b',') => break,
-                    _ => {}
+                    K::P(_) | K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Hole | K::Other => {}
                 }
             }
             end += 1;
         }
         let name_idx = if view.is_ident(cur, "mut") { cur + 1 } else { cur };
         if name_idx + 2 < end
-            && let Some(name) = view.ident(name_idx)
             && view.punct(name_idx + 1, b':')
             && !view.colons(name_idx + 1)
             && range_has_float_hint(view, name_idx + 2, end)
             && *out_len < MAX_FLOAT_PARAMS
         {
-            out[*out_len] = FloatParam { name, fn_depth: target_fn_depth };
-            *out_len += 1;
+            if let Some(name) = view.ident(name_idx) {
+                out[*out_len] = FloatParam { name, fn_depth: target_fn_depth };
+                *out_len += 1;
+            }
         }
         cur = end + 1;
     }
@@ -165,8 +166,8 @@ pub(super) fn is_non_float_scalar_initializer(
         return true;
     }
     // Form 2: `<int_ty>::MIN` or `<int_ty>::MAX`.
-    if let Some(ty_name) = view.ident(init_from)
-        && INT_TYPES.contains(&ty_name)
+    let Some(id) = view.ident(init_from) else { return false };
+    if INT_TYPES.contains(&id)
         && view.colons(init_from + 1)
         && matches!(view.ident(init_from + 3), Some("MIN" | "MAX"))
         && view.punct(init_from + 4, b';')
@@ -175,7 +176,6 @@ pub(super) fn is_non_float_scalar_initializer(
     }
     // Form 3: simple identifier initializer (not bool/Option literal and not a float fn param).
     if view.punct(init_from + 1, b';')
-        && let Some(id) = view.ident(init_from)
         && !matches!(id, "true" | "false" | "None" | "f16" | "f32" | "f64" | "f128")
     {
         return !float_params.iter().any(|p| p.fn_depth == fn_depth && p.name == id);
@@ -242,14 +242,13 @@ fn matches_monoid_stmt(view: &View<'_, '_>, from: usize, to: usize, acc: &str) -
         && !view.pair(from + 1, b'=', b'>')
         && view.is_ident(from + 2, acc)
         && view.punct(from + 3, b'.')
-        && let Some(method) = view.ident(from + 4)
-        && MONOID_METHODS.contains(&method)
+        && view.ident(from + 4).is_some_and(|method| MONOID_METHODS.contains(&method))
         && view.punct(from + 5, b'(')
-        && let Some(close) = view.closing(from + 5)
-        && close + 1 == stmt_end
-        && close > from + 6
     {
-        return !range_has_early_exit(view, from + 6, close)
+        let Some(close) = view.closing(from + 5) else { return false };
+        return close + 1 == stmt_end
+            && close > from + 6
+            && !range_has_early_exit(view, from + 6, close)
             && !range_has_assignment(view, from + 6, close)
             && !range_mentions_ident(view, from + 6, close, acc);
     }

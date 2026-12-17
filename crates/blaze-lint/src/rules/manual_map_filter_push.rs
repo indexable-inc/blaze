@@ -160,7 +160,7 @@ fn matches_sole_if_push(view: &View<'_, '_>, from: usize, to: usize, name: &str)
                         found_eq = Some(cur + 1);
                         break;
                     }
-                    _ => {}
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
                 }
             }
             cur += 1;

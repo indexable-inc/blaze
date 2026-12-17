@@ -168,7 +168,7 @@ fn match_sole_if_no_else(view: &View<'_, '_>, from: usize, to: usize) -> Option<
                     K::P(b'=') if !view.pair(cur, b'=', b'=') && !view.pair(cur, b'=', b'>') => {
                         return Some((cur + 1, then_open, then_open, then_close));
                     }
-                    _ => {}
+                    K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
                 }
             }
             cur += 1;

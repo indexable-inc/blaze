@@ -186,8 +186,7 @@ pub(crate) fn for_each_struct_field_type(
         if p < field_end {
             if braced {
                 // Expect `<field_name> : <type>` where `:` is not `::`.
-                if let Some(t) = view.tok(p)
-                    && matches!(t.k, K::Ident | K::Raw)
+                if matches!(view.kind(p), Some(K::Ident | K::Raw))
                     && p + 1 < field_end
                     && view.punct(p + 1, b':')
                     && !view.colons(p + 1)
@@ -594,7 +593,7 @@ fn normalized_types_eq(view: &View<'_, '_>, a: (usize, usize), b: (usize, usize)
         match (ia.next_tok(), ib.next_tok()) {
             (Some(ta), Some(tb)) if ta == tb => {}
             (None, None) => return true,
-            _ => return false,
+            (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => return false,
         }
     }
 }
