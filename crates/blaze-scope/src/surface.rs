@@ -818,9 +818,7 @@ impl<'a, 'p, 'r, 'o, N: BodyNames<'a>> Pass<'p, 'r, 'o, N> {
             let mut block = p.block;
             while let Some(start) = block {
                 let pos = f.nested.blocks[idx(start)].open;
-                let named = f.locals.nearest(name, pos);
-                let glob = f.locals.nearest(LocalName::Glob, pos);
-                let Some(b) = named.max(glob).max(f.locals.nearest(LocalName::Unread, pos)) else { break };
+                let Some(b) = f.locals.nearest(&[name, LocalName::Glob, LocalName::Unread], pos) else { break };
                 match self.block_binding(frames, p.frame, b, path, single, depth) {
                     Binding::None => {
                         // Only a glob that does not supply this name can miss.

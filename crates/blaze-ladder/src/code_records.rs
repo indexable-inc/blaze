@@ -604,7 +604,13 @@ impl<'n> Routed<'n> {
 impl Names for IndexedNames<'_, '_> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
         let names = self.routed.names;
-        names.name_with(of, |key| names.c_statics.get(*self.foreign.0.get(&key)?).copied())
+        match of {
+            Outside::TlsDesc => Some(Named::Symbol(self.tls.descriptor())),
+            Outside::TlsGetter => self.tls.getter().map(Named::Symbol),
+            Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_) => {
+                names.name_with(of, |key| names.c_statics.get(*self.foreign.0.get(&key)?).copied())
+            }
+        }
     }
 
     fn routines(&self) -> blaze_tier::RoutinePlaces {
