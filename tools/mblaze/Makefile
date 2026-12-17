@@ -108,7 +108,8 @@ test-engines:
 	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/mono.c tests/test_mono.c -o "$$dir/mono"; \
 	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/drop_match.c tests/test_drop_match.c -o "$$dir/drop_match"; \
 	    $(CC) $(CFLAGS) $(SANFLAGS) -I src src/core_prelude.c tests/test_core_prelude.c -o "$$dir/core_prelude"; \
-	    (cd "$$dir"; ./mono; ./drop_match; ./core_prelude)
+	    $(CC) $(CFLAGS) $(SANFLAGS) -I runtime tests/test_runtime_core.c $(MATH_LIB) -o "$$dir/runtime_core"; \
+	    (cd "$$dir"; ./mono; ./drop_match; ./core_prelude; ./runtime_core)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
 	$(CC) $(CFLAGS) $(SANFLAGS) -D_POSIX_C_SOURCE=200809L -DMBLAZE_PTHREADS -pthread -I runtime runtime/mblaze_std_shim.c tests/test_std_shim.c -o "$(OUT)_test_std_shim" && "$(abspath $(OUT))_test_std_shim"
 	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" "$(OUT)_test_std_shim"
@@ -123,9 +124,13 @@ test: test-engines test-diag test-abi-contract test-ladder test-process-pool tes
 
 .PHONY: test-ladder
 test-ladder: mblaze
-	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) tests/verify_stage0.c -o $(abspath $(OUT))_verify_stage0
-	cd ../.. && $(abspath $(OUT))_verify_stage0 --ladder "$(abspath $(OUT))" tools/mblaze $(CC) "$(SANFLAGS)"
-	rm -f $(abspath $(OUT))_verify_stage0
+	@set -eu; cd ../..; \
+	graph=$$(mktemp "$(abspath $(OUT)).graph.XXXXXX"); trap 'rm -f "$$graph"' EXIT; \
+	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph-deps > "$$graph"; \
+	awk -f tools/mblaze/tests/stage1_graph.awk tools/mblaze/tests/stage1_graph.txt "$$graph"
+	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) tests/verify_stage0.c -o "$(abspath $(OUT))_verify_stage0"
+	cd ../.. && "$(abspath $(OUT))_verify_stage0" --ladder "$(abspath $(OUT))" tools/mblaze "$(CC)" "$(SANFLAGS)"
+	rm -f "$(abspath $(OUT))_verify_stage0"
 
 # Match raw CASE against in-tree filenames before Make can build the compiler.
 ifneq ($(filter test-stage0-case,$(MAKECMDGOALS)),)
@@ -159,7 +164,7 @@ verify-chain:
 	rm -f /tmp/mblaze_verify_chain
 
 clean:
-	rm -f $(OUT) "$(OUT)_test_diag" $(abspath $(OUT))_verify_stage0 /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
+	rm -f "$(OUT)" "$(OUT)_test_diag" "$(abspath $(OUT))_verify_stage0" /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
 	rm -f $(PARALLEL_OBJS) "$(PARALLEL_FLAGS)"
 	if test -d "$(PARALLEL_OBJ_DIR)"; then rmdir "$(PARALLEL_OBJ_DIR)"; fi
 	@set -eu; root="$(abspath $(OUT)).stage1"; \
@@ -387,7 +392,7 @@ $(STAGE1_GRAPH): $(OUT) ../../Cargo.toml ../../Cargo.lock $(STAGE1_MANIFESTS) | 
 	trap 'rm -f "$$raw" "$$tmp"' EXIT; \
 	tmp=$$(mktemp "$@.XXXXXX"); \
 	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph > "$$raw"; \
-	awk 'BEGIN { expected = 60; printf "STAGE1_CRATES :=" } \
+	awk 'BEGIN { expected = 63; printf "STAGE1_CRATES :=" } \
 		{ if (NF != 3 || !sub(/^\(/, "", $$3) || !sub(/\/src\/lib\.rs\)$$/, "", $$3)) \
 		    { print "Invalid Stage-1 graph row: " $$0 > "/dev/stderr"; exit 1 } \
 		  printf " %s", $$3 } \
@@ -420,6 +425,8 @@ ifneq ($(filter-out $(wildcard $(STAGE1_GENERATED)),$(STAGE1_GENERATED)),)
 .PHONY: force-stage1-emission
 $(STAGE1_LIST): force-stage1-emission
 endif
+# blaze-toolchain embeds this file with include_bytes! outside its src tree.
+$(STAGE1_LIST): ../../crates/blaze-toolchain/PINNED
 $(STAGE1_LIST): $(STAGE1_GRAPH) $(OUT) runtime/blaze_sys_c99.rs $(addsuffix /src,$(STAGE1_CRATES)) $(STAGE1_INPUTS) | $(STAGE1_OBJ_DIR)
 	@set -eu; cd ../..; \
 	mkdir -p "$(@D)"; \

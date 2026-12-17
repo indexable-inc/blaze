@@ -4029,6 +4029,11 @@ static bool ce_ascii_whitespace(uint64_t ch) {
     return ch == 9u || ch == 10u || ch == 12u || ch == 13u || ch == 32u;
 }
 
+static MbConstVal cval_pair(MbArena *arena, MbConstVal a, MbConstVal b) {
+    MbConstField fields[2] = {{mb_str_from_cstr("0"), &a}, {mb_str_from_cstr("1"), &b}};
+    return mb_cval_struct(arena, mb_str_empty(), fields, 2u, true);
+}
+
 static bool eval_integer_builtin_method(
     MbConstEnv *env, const MbConstVal *recv, MbStr method, const MbConstVal *args,
     size_t arg_count, MbSpan span, MbConstVal *out, bool *handled
@@ -4042,6 +4047,8 @@ static bool eval_integer_builtin_method(
     static const char *const integer_methods[] = {
         "div_ceil", "is_multiple_of", "next_multiple_of", "checked_next_multiple_of",
         "checked_add", "checked_sub", "checked_mul", "saturating_add", "saturating_sub", "saturating_mul",
+        "checked_add_signed", "saturating_add_signed",
+        "overflowing_add", "overflowing_sub", "overflowing_mul", "checked_next_power_of_two",
         "checked_div", "checked_div_euclid", "checked_rem", "checked_shl", "checked_shr", "checked_neg",
         "checked_abs", "checked_ilog2", "signum", "rem_euclid", "div_euclid",
         "wrapping_div", "wrapping_rem", "next_power_of_two", "ilog2", "swap_bytes",
@@ -4113,9 +4120,13 @@ static bool eval_integer_builtin_method(
         }
     }
     if (!*handled) return true;
-    bool add = mb_str_eq_cstr(method, "checked_add") || mb_str_eq_cstr(method, "saturating_add");
-    bool sub = mb_str_eq_cstr(method, "checked_sub") || mb_str_eq_cstr(method, "saturating_sub");
-    bool mul = mb_str_eq_cstr(method, "checked_mul") || mb_str_eq_cstr(method, "saturating_mul");
+    bool overflow_add = mb_str_eq_cstr(method, "overflowing_add");
+    bool overflow_sub = mb_str_eq_cstr(method, "overflowing_sub");
+    bool overflow_mul = mb_str_eq_cstr(method, "overflowing_mul");
+    bool signed_add = mb_str_eq_cstr(method, "checked_add_signed") || mb_str_eq_cstr(method, "saturating_add_signed");
+    bool add = overflow_add || signed_add || mb_str_eq_cstr(method, "checked_add") || mb_str_eq_cstr(method, "saturating_add");
+    bool sub = overflow_sub || mb_str_eq_cstr(method, "checked_sub") || mb_str_eq_cstr(method, "saturating_sub");
+    bool mul = overflow_mul || mb_str_eq_cstr(method, "checked_mul") || mb_str_eq_cstr(method, "saturating_mul");
     bool ceil_div = mb_str_eq_cstr(method, "div_ceil");
     bool divisible = mb_str_eq_cstr(method, "is_multiple_of");
     bool checked_next = mb_str_eq_cstr(method, "checked_next_multiple_of");
@@ -4142,6 +4153,20 @@ static bool eval_integer_builtin_method(
                 return false;
             }
             rhs = mb_cval_u64(count, MB_PRIM_U32);
+        } else if (signed_add) {
+            if (!prim_is_unsigned_int(lhs.int_prim)) {
+                ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "adding a signed delta requires an unsigned receiver");
+                return false;
+            }
+            width = prim_bit_width(lhs.int_prim, env->ptr_size);
+            MbConstVal delta = integer_builtin_value(mb_u128_from_u64(0u),
+                                                     mb_integer_sign_prim(lhs.int_prim, true), width, true);
+            if (!unify_int_operands(env, &delta, &rhs, span)) return false;
+            /* Reduce to unsigned add/sub without negating signed MIN. */
+            sub = rhs.kind == MB_CVAL_I128 ? i128_is_neg(rhs.v.i128) : rhs.v.i64 < 0;
+            add = !sub;
+            raw = integer_builtin_bits(&rhs, width);
+            rhs = integer_builtin_value(sub ? u128_neg_wrap(raw) : raw, lhs.int_prim, width, false);
         } else if (!unify_int_operands(env, &lhs, &rhs, span)) {
             return false;
         }
@@ -4265,7 +4290,7 @@ static bool eval_integer_builtin_method(
     if (add || sub || mul || mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
         mb_str_eq_cstr(method, "wrapping_div") || mb_str_eq_cstr(method, "wrapping_rem")) {
         bool saturating = mb_str_eq_cstr(method, "saturating_add") || mb_str_eq_cstr(method, "saturating_sub") ||
-                          mb_str_eq_cstr(method, "saturating_mul");
+                          mb_str_eq_cstr(method, "saturating_mul") || mb_str_eq_cstr(method, "saturating_add_signed");
         MbBinOp op = add ? MB_BIN_ADD : sub ? MB_BIN_SUB : mul ? MB_BIN_MUL :
                      (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "wrapping_div")) ? MB_BIN_DIV : MB_BIN_REM;
         MbConstVal result;
@@ -4288,7 +4313,11 @@ static bool eval_integer_builtin_method(
             ce_set_err(env, failure.kind, failure.span, failure.message);
             return false;
         }
-        if (saturating) {
+        if (overflow_add || overflow_sub || overflow_mul) {
+            /* Recover the low bits using the same width as the checked operation. */
+            if (!ok && !eval_int_binop(env, op, lhs, rhs, true, span, &result)) { return false; }
+            *out = cval_pair(env->arena, result, mb_cval_bool(!ok));
+        } else if (saturating) {
             if (ok) {
                 *out = result;
             } else {
@@ -4349,7 +4378,8 @@ static bool eval_integer_builtin_method(
         *out = integer_builtin_value(raw, mb_integer_sign_prim(lhs.int_prim, false), width, false);
         return true;
     }
-    if (mb_str_eq_cstr(method, "next_power_of_two")) {
+    if (mb_str_eq_cstr(method, "next_power_of_two") || mb_str_eq_cstr(method, "checked_next_power_of_two")) {
+        bool checked = mb_str_eq_cstr(method, "checked_next_power_of_two");
         MbU128 power = mb_u128_from_u64(1u);
         unsigned bit = 0u;
         if (sign) {
@@ -4359,12 +4389,17 @@ static bool eval_integer_builtin_method(
         while (mb_u128_cmp(power, raw) < 0) {
             bit += 1u;
             if (bit >= width) {
+                if (checked) {
+                    *out = integer_builtin_option(env, NULL);
+                    return true;
+                }
                 ce_set_err(env, MB_CERR_OVERFLOW, span, "next_power_of_two overflow");
                 return false;
             }
             power = u128_shl_bits(power, 1u);
         }
-        *out = integer_builtin_value(power, lhs.int_prim, width, false);
+        MbConstVal result = integer_builtin_value(power, lhs.int_prim, width, false);
+        *out = checked ? integer_builtin_option(env, &result) : result;
         return true;
     }
     if (mb_str_eq_cstr(method, "ilog2")) {
@@ -4465,11 +4500,6 @@ static MbConstVal cval_subseq(
 static bool utf8_boundary(MbStr value, size_t idx) {
     return idx == 0u || idx == value.len ||
            (idx < value.len && ((unsigned char)value.ptr[idx] & 0xC0u) != 0x80u);
-}
-
-static MbConstVal cval_pair(MbArena *arena, MbConstVal a, MbConstVal b) {
-    MbConstField fields[2] = {{mb_str_from_cstr("0"), &a}, {mb_str_from_cstr("1"), &b}};
-    return mb_cval_struct(arena, mb_str_empty(), fields, 2u, true);
 }
 
 static MbConstVal cval_option(MbArena *arena, const MbConstVal *payload) {
@@ -4750,8 +4780,7 @@ static bool eval_sequence_method(
             MbConstVal arg = args[0];
             const MbConstVal *needle = cval_auto_deref(env, &arg);
             bool found;
-            if (needle == NULL ||
-                (is_str ? needle->kind != MB_CVAL_STR : !cval_is_slice(needle)) || (strip && !is_str)) {
+            if (needle == NULL || (is_str ? needle->kind != MB_CVAL_STR : !cval_is_slice(needle))) {
                 ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "invalid prefix or suffix argument");
                 return false;
             }

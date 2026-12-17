@@ -453,6 +453,8 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_WRAPPING_DIV,
     MB_RT_INT_WRAPPING_REM,
     MB_RT_INT_WRAPPING_ADD_SIGNED,
+    MB_RT_INT_CHECKED_ADD_SIGNED,
+    MB_RT_INT_SATURATING_ADD_SIGNED,
     MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF,
     MB_RT_INT_WRAPPING_NEG,
     MB_RT_INT_CHECKED_NEG,
@@ -839,6 +841,8 @@ typedef enum MbRtMethodKind {
     MB_RT_RES_UNWRAP_OR_ELSE,
     MB_RT_CHAR_ENCODE_UTF8,
     MB_RT_CHAR_ESCAPE_DEBUG,
+    MB_RT_CHAR_ESCAPE_DEFAULT,
+    MB_RT_CHAR_ESCAPE_UNICODE,
     MB_RT_CHAR_TO_LOWERCASE,
     MB_RT_NONNULL_SLICE_FROM_RAW_PARTS,
     MB_RT_NONNULL_WITHOUT_PROVENANCE,
@@ -1038,6 +1042,7 @@ struct MbExpr {
     size_t stmt_count;
     MbExpr *tail;
     bool is_const_block;
+    bool is_pipe_block; /* A synthesized call still requires statement and arm separators. */
     MbExpr *cond;
     MbStr label;          /* optional `'lbl` for labeled loop/while/for/block/break/continue */
     MbPat *let_pat;       /* non-NULL for `if let Pat = scrut` and `while let Pat = scrut` */

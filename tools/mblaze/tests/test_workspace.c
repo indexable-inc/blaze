@@ -801,7 +801,12 @@ static void test_live_real_repo_crates(void) {
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-bootstrap", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-bootstrap");
     CHECK(verify_topo_invariant(&g1), "bootstrap topo order valid");
-    CHECK(g1.node_count == 60u, "bootstrap closure has 60 crates");
+    CHECK(g1.node_count == 63u, "bootstrap closure has 63 crates");
+    CHECK(graph_contains_crate(&g1, "blaze-codesign"), "bootstrap includes code signing");
+    CHECK(graph_contains_crate(&g1, "blaze-dwarf"), "bootstrap includes DWARF line programs");
+    CHECK(graph_contains_crate(&g1, "blaze-icf"), "bootstrap includes identical code folding");
+    CHECK(!graph_contains_crate(&g1, "blaze-ar"), "bootstrap excludes native archives");
+    CHECK(!graph_contains_crate(&g1, "blaze-native-object"), "bootstrap excludes native object parsing");
     CHECK(graph_contains_crate(&g1, "blaze-cfg-layout"), "bootstrap includes block layout");
     CHECK(graph_contains_crate(&g1, "blaze-ra"), "bootstrap includes register allocation");
     CHECK(graph_contains_crate(&g1, "blaze-portable-pgo"), "bootstrap includes portable PGO");

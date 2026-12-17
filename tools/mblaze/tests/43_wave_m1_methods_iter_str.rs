@@ -114,6 +114,20 @@ thread_local! {
     static VALUE: LocalValue<u64> = LocalValue(9u64);
 }
 
+type Shelf<T> = &'static std::thread::LocalKey<core::cell::Cell<T>>;
+
+trait Slot: Sized + 'static {
+    const SHELF: Shelf<Self>;
+}
+
+impl Slot for u64 {
+    const SHELF: Shelf<Self> = &COUNT;
+}
+
+fn read_slot<T: Slot + Copy>() -> T {
+    T::SHELF.try_with(|cell| cell.get()).unwrap()
+}
+
 fn options_and_traits() {
     assert!(Some([9u8; 3]).map(Bytes).unwrap().0[2] == 9);
     let no_bytes: Option<[u8; 3]> = None;
@@ -127,10 +141,12 @@ fn options_and_traits() {
     let missing: Option<u64> = None;
     assert!(missing.unwrap_or_else(|| 6u64) == 6);
 
+    assert_eq!(read_slot::<u64>(), 7u64);
     let observed = COUNT.try_with(|cell| cell.get()).unwrap();
     let borrowed: &u64 = observed.borrow();
     assert!(borrowed.eq(&7u64) && borrowed.ne(&8u64));
     assert!(COUNT.with(::core::cell::Cell::take) == 7);
+    assert_eq!(read_slot::<u64>(), 0u64);
     assert!(COUNT.try_with(::core::cell::Cell::get).unwrap() == 0);
     assert!(VALUE.with(LocalValue::get) == 9);
     assert!(VALUE.try_with(LocalValue::read).unwrap() == 9);

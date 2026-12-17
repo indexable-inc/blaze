@@ -239,7 +239,7 @@ static inline MbString mb_fmt_debug_quoted(MbStrSlice src, uint32_t quote) {
             MbString__append(&out, &byte, 1u);
             continue;
         }
-        escaped = mb_char_escape_debug(cp);
+        escaped = mb_char_escape_debug_at(cp, i == n);
         for (k = 0u; k < escaped.len; k += 1u) {
             uint8_t bytes[4];
             size_t len = mb_char_encode_utf8(escaped.buf[k], bytes);

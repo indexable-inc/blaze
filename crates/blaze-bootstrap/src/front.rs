@@ -2716,7 +2716,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let flags_bits = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing trait flags for {tc_key:?}"), self.alloc,
         )))?;
-        let trait_flags = parse_trait_flags(&view, flags_bits);
+        let trait_flags = parse_trait_flags(&view, flags_bits).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("trait attributes for {tc_key:?}: {why:?}"), self.alloc,
+        )))?;
         let lang = self.lang_of_item.get(&tc_key).copied();
 
         let self_ty = scope.self_ty.ok_or_else(|| BootstrapError::Front(fmt_msg(
@@ -4014,26 +4016,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 BootstrapError::Front(fmt_msg(format_args!("ABI of {:?}: {why:?}", info.name), self.alloc))
             })?,
         };
-        let meta = parse_fn_meta(&view, flags);
-        let mut internal_symbol = None;
-        if let Some(name) = info.name.filter(|name| name.starts_with("__")) {
-            let attrs = view.rows(view.list(head::ATTRS)).map_err(|why| BootstrapError::Front(fmt_msg(
-                format_args!("attributes of {name}: {why:?}"), self.alloc,
-            )))?;
-            for &node in attrs {
-                let attr = view.attr(node).map_err(|why| BootstrapError::Front(fmt_msg(
-                    format_args!("attribute of {name}: {why:?}"), self.alloc,
-                )))?;
-                let path = view.text_at(attr.path).map_err(|why| BootstrapError::Front(fmt_msg(
-                    format_args!("attribute path of {name}: {why:?}"), self.alloc,
-                )))?;
-                if path.trim() == "rustc_std_internal_symbol" {
-                    internal_symbol = Some(name);
-                    break;
-                }
-            }
+        let meta = parse_fn_meta(&view, flags, signature.alloc()).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("function attributes for {tc_key:?}: {why:?}"), self.alloc,
+        )))?;
+        if meta.extern_weak {
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("extern_weak requires a foreign static: {:?}", info.name), self.alloc,
+            )));
         }
-        if let Some(name) = internal_symbol {
+        if let Some(name) = info.name.filter(|name| meta.internal_symbol && name.starts_with("__")) {
             if has_body {
                 let panic_entry = matches!(name, "__rust_start_panic" | "__rust_panic_cleanup");
                 if (!panic_entry || self.names.krate(info.krate).name == "panic_abort")
@@ -4441,7 +4432,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 .map_err(|why| BootstrapError::Front(fmt_msg(
                     format_args!("constant type for {tc_key:?}: {why:?}"), self.alloc,
                 )))?,
-                None => self.tys.intern(PNode::Error).unwrap_or(PTy(0)),
+                None => self.tys.intern(PNode::Error).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("missing constant type for {tc_key:?}, cannot intern error type: {why:?}"), self.alloc,
+                )))?,
             };
             lower_predicates(&view, tc_key, info.module, &ctx, scope, &mut self.tys, &mut preds, self.alloc)
                 .map_err(|why| BootstrapError::Front(fmt_msg(
@@ -4486,22 +4479,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         )))?;
         let mutable = (flags & sig::MUT) != 0;
         let has_body = (flags & sig::HAS_BODY) != 0;
-        let meta = parse_fn_meta(&view, flags);
+        let meta = parse_fn_meta(&view, flags, signature.alloc()).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("static attributes for {tc_key:?}: {why:?}"), self.alloc,
+        )))?;
         let symbol = self.declaration_symbol(tc_key, info, &meta, has_body)?;
-        let mut thread_local = false;
-        let mut extern_weak = false;
-        if let Ok(rows) = view.rows(view.list(head::ATTRS)) {
-            for &node in rows {
-                let Ok(attr) = view.attr(node) else { continue };
-                if let Ok(path) = view.text_at(attr.path) {
-                    if path == "thread_local" {
-                        thread_local = true;
-                    } else if path == "linkage" && view.text_at(attr.args).map_or(false, |args| args.contains("extern_weak")) {
-                        extern_weak = true;
-                    }
-                }
-            }
-        }
         let mut scope = ParamScope::empty(self.alloc);
         scope.signature_owner = Some(tc_key);
         let value_ty = {
@@ -4520,7 +4501,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 .map_err(|why| BootstrapError::Front(fmt_msg(
                     format_args!("static type for {tc_key:?}: {why:?}"), self.alloc,
                 )))?,
-                None => self.tys.intern(PNode::Error).unwrap_or(PTy(0)),
+                None => self.tys.intern(PNode::Error).map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("missing static type for {tc_key:?}, cannot intern error type: {why:?}"), self.alloc,
+                )))?,
             }
         };
         self.defer_signature_const(tc_key, &scope)?;
@@ -4529,7 +4512,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             attrs.0 |= TypeAttrs::CONST_BODY;
         }
         self.item_attrs.insert(tc_key, attrs);
-        self.statics.insert(tc_key, StaticItem { thread_local, mutable, extern_weak });
+        self.statics.insert(tc_key, StaticItem {
+            thread_local: meta.thread_local, mutable, extern_weak: meta.extern_weak,
+        });
         let mut sig = LoweredFnSig::value(value_ty, has_body, self.alloc);
         sig.is_const = has_body;
         sig.symbol = symbol;

@@ -116,6 +116,21 @@ ranges from 1 through 1024 and defaults to one.
 fields for direct dependency indices, crate directory and active features.
 Indices refer to zero-based output rows. Lists use commas.
 
+For a static bootstrap audit, each row of [stage1_graph.txt](tests/stage1_graph.txt)
+lists a package followed by its direct dependencies with the bootstrap features
+enabled. Use package names even for renamed imports. When manifests change,
+review the affected rows against the manifests. `test-ladder` compares the
+fixture with `--print-graph-deps` independently of dependency order.
+
+From the repository root, summarize the fixture before updating the package
+counts in the Makefile and `tests/test_workspace.c`. Each row contributes
+one package and one edge per remaining field.
+
+```sh
+awk '{ edges += NF - 1 } $1 == "blaze-bootstrap" { direct = NF - 1 }
+     END { print NR, "packages,", edges, "edges,", direct, "direct bootstrap dependencies" }' tools/mblaze/tests/stage1_graph.txt
+```
+
 To time an older compiler against a new build, run this from the repository root.
 
 ```sh

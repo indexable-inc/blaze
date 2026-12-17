@@ -807,11 +807,11 @@ pub(crate) fn lower_fn_output<'n>(
     };
     scope.return_owner = Some(owner);
     let written = match view.head_opt(head::TY) {
-        Some(tid) => lower_type_ref(view, TypeId(tid), module, ctx, scope, None, tys, alloc)
-            .unwrap_or_else(|_| tys.intern(PNode::Error).unwrap_or(PTy(0))),
-        None => tys.intern(PNode::Tuple(List::EMPTY))?,
+        Some(tid) => lower_type_ref(view, TypeId(tid), module, ctx, scope, None, tys, alloc),
+        None => tys.intern(PNode::Tuple(List::EMPTY)).map_err(Refused::Check),
     };
     scope.return_owner = None;
+    let written = written?;
     let Some((slot, opaque)) = future else { return Ok(written) };
     let trait_ = ctx.lang_item(LangItem::Future).ok_or(Refused::Form {
         what: "async fn without the Future lang item", range: Default::default(),
@@ -2139,10 +2139,11 @@ pub fn lower_type_ref<'n>(
                 Some(body) => body,
                 None => &scoped,
             };
-            let host = TypeHost { cfg: &names.krate(krate).cfg, alloc };
+            let caller = names.krate(krate);
+            let host = TypeHost { cfg: &caller.cfg, blaze_edition: caller.implicit.std.blaze_edition(), alloc };
             let mut expand = blaze_zir::body::by_name::ByName::with_names(lookup, host, alloc);
-            let mut cfg = crate::front::CrateCfg(&names.krate(krate).cfg);
-            let edition = names.edition(krate);
+            let mut cfg = crate::front::CrateCfg(&caller.cfg);
+            let edition = caller.edition;
             let lowered = match ctx.text_marks() {
                 Some(marks) => {
                     let marked = blaze_zir::body::mark_site::ItemMarks::of(text, marks)
@@ -2179,13 +2180,18 @@ pub fn lower_type_ref<'n>(
     Ok(tys.intern(node)?)
 }
 
-/// Signature lowering has the module's cfg but no file or environment capabilities.
+/// Signature lowering has the caller's cfg and edition but no file or environment capabilities.
 struct TypeHost<'a> {
     cfg: &'a blaze_scope::task::Cfg<'a, 'a>,
+    blaze_edition: Option<blaze_expand::BlazeEdition>,
     alloc: Alloc<'a>,
 }
 
 impl ExpandCx for TypeHost<'_> {
+    fn blaze_edition(&self) -> Option<blaze_expand::BlazeEdition> {
+        self.blaze_edition
+    }
+
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
         blaze_zir::body::cfg_outcome(predicate, &mut crate::front::CrateCfg(self.cfg), self.alloc)
     }
@@ -3029,7 +3035,7 @@ fn method_self_exemption_is_limited_to_receiver_and_projection_subject() {
 }
 
 /// Parses `TraitFlags` from a trait item's ZIR signature flags and attributes.
-pub fn parse_trait_flags(view: &ZirBodyView<'_>, flags: u32) -> TraitFlags {
+pub fn parse_trait_flags(view: &ZirBodyView<'_>, flags: u32) -> Result<TraitFlags, Refused> {
     let mut bits = 0u32;
     if (flags & sig::AUTO) != 0 {
         bits |= TraitFlags::AUTO | TraitFlags::COINDUCTIVE;
@@ -3040,26 +3046,19 @@ pub fn parse_trait_flags(view: &ZirBodyView<'_>, flags: u32) -> TraitFlags {
     if (flags & sig::CONST) != 0 {
         bits |= TraitFlags::CONST;
     }
-    if let Ok(rows) = view.rows(view.list(head::ATTRS)) {
-        for &node in rows {
-            let Ok(attr) = view.attr(node) else {
-                continue;
-            };
-            let Ok(path) = view.text_at(attr.path) else {
-                continue;
-            };
-            match path {
-                "marker" => bits |= TraitFlags::MARKER,
-                "fundamental" => bits |= TraitFlags::FUNDAMENTAL,
-                "rustc_coinductive" => bits |= TraitFlags::COINDUCTIVE,
-                "const_trait" | "rustc_const_trait" => bits |= TraitFlags::CONST,
-                "blaze::drop_with" | "drop_with" => bits |= TraitFlags::DROP_WITH,
-                "blaze::coherent" => bits |= TraitFlags::COHERENT,
-                _ => {}
-            }
+    for &node in view.rows(view.list(head::ATTRS))? {
+        let attr = view.attr(node)?;
+        match view.text_at(attr.path)?.trim() {
+            "marker" => bits |= TraitFlags::MARKER,
+            "fundamental" => bits |= TraitFlags::FUNDAMENTAL,
+            "rustc_coinductive" => bits |= TraitFlags::COINDUCTIVE,
+            "const_trait" | "rustc_const_trait" => bits |= TraitFlags::CONST,
+            "blaze::drop_with" | "drop_with" => bits |= TraitFlags::DROP_WITH,
+            "blaze::coherent" => bits |= TraitFlags::COHERENT,
+            _ => {}
         }
     }
-    TraitFlags(bits)
+    Ok(TraitFlags(bits))
 }
 
 /// Keep the full checker ABI identity even when the backend cannot emit it.
@@ -3095,9 +3094,12 @@ fn signature_abi(
     }
 }
 
-/// Parsed function-level attributes (export/linkage/intrinsic/inline/effects/purity).
+/// Function and static declaration attributes.
 pub struct ParsedFnMeta<'a> {
     pub no_mangle: bool,
+    pub internal_symbol: bool,
+    pub thread_local: bool,
+    pub extern_weak: bool,
     /// Active attribute after cfg_attr selection. Value macros resolve at
     /// the declaring item's site, not in the call site's namespace.
     pub symbol: Option<(&'a str, &'a str)>,
@@ -3109,11 +3111,15 @@ pub struct ParsedFnMeta<'a> {
     pub type_attrs: TypeAttrs,
 }
 
-/// Parses function attributes including purity, ABI, intrinsic, and inline hints.
+/// Decode linkage, storage and function flags in one walk of the active attributes.
 pub fn parse_fn_meta<'a>(
     view: &ZirBodyView<'a>,
     flags: u32,
-) -> ParsedFnMeta<'a> {
+    scratch: Alloc<'_>,
+) -> Result<ParsedFnMeta<'a>, Refused> {
+    let mut internal_symbol = false;
+    let mut thread_local = false;
+    let mut extern_weak = false;
     let mut no_mangle = false;
     let mut symbol = None;
     let mut is_intrinsic = false;
@@ -3128,52 +3134,64 @@ pub fn parse_fn_meta<'a>(
         type_attrs.0 |= TypeAttrs::PURE;
     }
 
-    if let Ok(rows) = view.rows(view.list(head::ATTRS)) {
-        for &node in rows {
-            let Ok(attr) = view.attr(node) else {
-                continue;
-            };
-            let Ok(path) = view.text_at(attr.path) else {
-                continue;
-            };
-            let args_text = view.text_at(attr.args).ok().unwrap_or("");
-            match path.trim() {
-                "blaze::pure" => type_attrs.0 |= TypeAttrs::PURE,
-                "no_mangle" => no_mangle = true,
-                "export_name" | "link_name" => {
-                    let rhs = args_text.trim().trim_start_matches('=').trim();
-                    symbol = Some((path.trim(), rhs));
+    for &node in view.rows(view.list(head::ATTRS))? {
+        let attr = view.attr(node)?;
+        let path = view.text_at(attr.path)?.trim();
+        let args_text = view.text_at(attr.args)?;
+        match path {
+            "rustc_std_internal_symbol" => internal_symbol = true,
+            "thread_local" => thread_local = true,
+            "linkage" => {
+                let mut name = Text::new_in(scratch);
+                if attr.meta != blaze_zir::body::AttrMeta::KeyValue
+                    || !blaze_expand::decode_str_literal(args_text.trim(), |ch| name.push(ch))
+                {
+                    return Err(Refused::Form { what: "invalid linkage", range: view.site(attr.args)? });
                 }
-                "rustc_intrinsic" | "rustc_intrinsic_const_stable_indirect" => {
-                    is_intrinsic = true;
-                    type_attrs.0 |= TypeAttrs::INTRINSIC;
+                match name.as_str() {
+                    "extern_weak" => extern_weak = true,
+                    "external" => {}
+                    _ => return Err(Refused::Form { what: "unsupported linkage", range: view.site(attr.args)? }),
                 }
-                "rustc_nounwind" => {
-                    is_nounwind = true;
-                    fn_attrs.0 |= FnAttrs::NOUNWIND;
-                }
-                "rustc_promotable" => type_attrs.0 |= TypeAttrs::PROMOTABLE,
-                "rustc_comptime" => type_attrs.0 |= TypeAttrs::CONST_BODY,
-                "rustc_do_not_const_check" => type_attrs.0 |= TypeAttrs::DO_NOT_CONST_CHECK,
-                "track_caller" => is_track_caller = true,
-                "cold" => fn_attrs.0 |= FnAttrs::COLD,
-                "naked" => fn_attrs.0 |= FnAttrs::NAKED,
-                "inline" => {
-                    let inner = args_text.trim().trim_start_matches('(').trim_end_matches(')').trim();
-                    let mode = match inner {
-                        "always" => Inline::Always,
-                        "never" => Inline::Never,
-                        _ => Inline::Hint,
-                    };
-                    fn_attrs = fn_attrs.with_inline(mode);
-                }
-                "target_feature" => type_attrs.0 |= TypeAttrs::TARGET_FEATURE,
-                _ => {}
             }
+            "blaze::pure" => type_attrs.0 |= TypeAttrs::PURE,
+            "no_mangle" => no_mangle = true,
+            "export_name" | "link_name" => {
+                let rhs = args_text.trim().trim_start_matches('=').trim();
+                symbol = Some((path, rhs));
+            }
+            "rustc_intrinsic" | "rustc_intrinsic_const_stable_indirect" => {
+                is_intrinsic = true;
+                type_attrs.0 |= TypeAttrs::INTRINSIC;
+            }
+            "rustc_nounwind" => {
+                is_nounwind = true;
+                fn_attrs.0 |= FnAttrs::NOUNWIND;
+            }
+            "rustc_promotable" => type_attrs.0 |= TypeAttrs::PROMOTABLE,
+            "rustc_comptime" => type_attrs.0 |= TypeAttrs::CONST_BODY,
+            "rustc_do_not_const_check" => type_attrs.0 |= TypeAttrs::DO_NOT_CONST_CHECK,
+            "track_caller" => is_track_caller = true,
+            "cold" => fn_attrs.0 |= FnAttrs::COLD,
+            "naked" => fn_attrs.0 |= FnAttrs::NAKED,
+            "inline" => {
+                let inner = args_text.trim().trim_start_matches('(').trim_end_matches(')').trim();
+                let mode = match inner {
+                    "always" => Inline::Always,
+                    "never" => Inline::Never,
+                    _ => Inline::Hint,
+                };
+                fn_attrs = fn_attrs.with_inline(mode);
+            }
+            "target_feature" => type_attrs.0 |= TypeAttrs::TARGET_FEATURE,
+            _ => {}
         }
     }
 
-    ParsedFnMeta {
+    Ok(ParsedFnMeta {
+        internal_symbol,
+        thread_local,
+        extern_weak,
         no_mangle,
         symbol,
         is_intrinsic,
@@ -3182,7 +3200,7 @@ pub fn parse_fn_meta<'a>(
         is_const: type_attrs.is_const_body(),
         fn_attrs,
         type_attrs,
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3575,8 +3593,8 @@ pub(crate) fn parse_float_bits(raw: &str, ty: PNode, scratch: Alloc<'_>) -> Opti
     } else {
         num
     };
-    // mblaze parses through a 128-byte strtod buffer, even for f32. Narrowing
-    // that result can round twice when the first rounding lands on a midpoint.
+    // Use the fast path for short f64 literals. Convert longer literals and
+    // all f32 values directly so narrowing from f64 cannot round twice.
     if !single && cleaned.len() < 128 {
         return Some(u128::from(cleaned.parse::<f64>().ok()?.to_bits()));
     }

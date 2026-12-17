@@ -431,7 +431,7 @@ static void test_method_registry(void) {
         "first_mut", "last_mut", "split_at_mut", "chunks_exact_mut",
         "split_at_mut_checked", "first_chunk_mut", "as_chunks_mut",
         "last_chunk_mut", "split_first_chunk_mut", "split_last_chunk_mut",
-        "chunk_by_mut", "as_rchunks_mut",
+        "chunk_by_mut", "as_rchunks_mut", "rchunks_exact_mut",
         "iter_mut", "copy_from_slice", "copy_within", "fill", "fill_with",
         "sort_unstable", "sort_unstable_by", "sort_unstable_by_key",
         "reverse", "swap",
@@ -453,7 +453,7 @@ static void test_method_registry(void) {
         "next", "next_back", "map", "filter", "filter_map", "flat_map",
         "take", "take_while", "skip", "skip_while", "enumerate", "zip",
         "rev", "chain", "copied", "cloned", "fold", "try_fold",
-        "for_each", "find", "position", "any", "all", "count",
+        "for_each", "find", "position", "rposition", "any", "all", "count",
         "sum", "min", "max", "collect", "nth", "peekable", "fuse"
     };
     static const char *const k_option_methods[] = {
@@ -494,6 +494,7 @@ static void test_method_registry(void) {
         "to_ascii_lowercase", "to_ascii_uppercase"
     };
     static const char *const k_char_methods[] = {
+        "escape_debug", "escape_default", "escape_unicode",
         "is_control", "is_whitespace",
         "is_ascii", "is_ascii_digit", "is_ascii_hexdigit",
         "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_whitespace",
