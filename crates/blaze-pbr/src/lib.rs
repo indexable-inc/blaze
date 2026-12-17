@@ -78,15 +78,20 @@ mod tests {
     use blaze_own::testing::heap;
     use blaze_own::{DropWith, LinearGuard};
 
-    use super::*;
+    use super::{
+        Cc0PackView, DenoiseOpts, GBufferPixel, PostProcessOpts, ProceduralKind, SmartMaterial, SurfaceMasks, SurfacePbr,
+        ToneMap, apply_smart_material, apply_tonemap, decode_tangent_normal, denoise_atrous, eval_direct_brdf,
+        linear_to_srgb, post_process_hdr, quantize_u8, sample_bilinear, sample_ggx_vndf, sample_hex_tile,
+        srgb_to_linear_u8, synthesize_cc0_pack,
+    };
 
     #[test]
     fn ggx_brdf_energy_and_metallic_fresnel_behave_physically() {
         let n = Vec3::new(0.0, 0.0, 1.0);
         let t = Vec3::new(1.0, 0.0, 0.0);
         let b = Vec3::new(0.0, 1.0, 0.0);
-        let v = Vec3::new(0.0, -0.5, 0.8660254).normalized().unwrap();
-        let l = Vec3::new(0.0, 0.5, 0.8660254).normalized().unwrap(); // exact mirror reflection
+        let Some(v) = Vec3::new(0.0, -0.5, 0.8660254).normalized() else { panic!("invalid view") };
+        let Some(l) = Vec3::new(0.0, 0.5, 0.8660254).normalized() else { panic!("invalid mirror reflection") };
 
         let metal = SurfacePbr { base_colour: [0.95, 0.72, 0.35], metallic: 1.0, roughness: 0.15, ..SurfacePbr::DEFAULT };
         let matte = SurfacePbr { base_colour: [0.95, 0.72, 0.35], metallic: 0.0, roughness: 0.85, ..SurfacePbr::DEFAULT };
@@ -155,39 +160,37 @@ mod tests {
     #[test]
     fn cc0_defaults_keep_uvs_and_relief_follows_increasing_v() {
         let h = heap().alloc();
-        let pack = synthesize_cc0_pack(
+        let pack = match synthesize_cc0_pack(
             ProceduralKind::TimberPlanks { base_rgb: [0.36, 0.20, 0.10], planks: 4 },
             64,
             h,
             h,
-        )
-        .unwrap();
+        ) {
+            Ok(pack) => pack,
+            Err(error) => panic!("timber synthesis failed: {error:?}"),
+        };
         let view = Cc0PackView { normal: Some(pack.textures().normal.view()), ..Cc0PackView::default() };
         assert_eq!(view.uv_scale, [1.0, 1.0]);
         assert_eq!(view.normal_scale, 1.0);
         // From row 0 to row 2 the board rises out of the lap groove.
         // At row 1 the normal must tilt toward decreasing V.
-        let sample = sample_bilinear(&view.normal.unwrap(), [0.5 / 64.0, 1.5 / 64.0]);
+        let Some(normal) = view.normal else { panic!("missing timber normal map") };
+        let sample = sample_bilinear(&normal, [0.5 / 64.0, 1.5 / 64.0]);
         assert!(decode_tangent_normal(sample, view.normal_scale)[1] < 0.0);
     }
 
     #[test]
     fn synthesize_cc0_pack_is_deterministic_and_non_trivial() {
         let h = heap().alloc();
-        let a = synthesize_cc0_pack(
-            ProceduralKind::TimberPlanks { base_rgb: [0.36, 0.20, 0.10], planks: 6 },
-            64,
-            h,
-            h,
-        )
-        .expect("synth a");
-        let b = synthesize_cc0_pack(
-            ProceduralKind::TimberPlanks { base_rgb: [0.36, 0.20, 0.10], planks: 6 },
-            64,
-            h,
-            h,
-        )
-        .expect("synth b");
+        let synth = || {
+            let kind = ProceduralKind::TimberPlanks { base_rgb: [0.36, 0.20, 0.10], planks: 6 };
+            match synthesize_cc0_pack(kind, 64, h, h) {
+                Ok(pack) => pack,
+                Err(error) => panic!("timber synthesis failed: {error:?}"),
+            }
+        };
+        let a = synth();
+        let b = synth();
         let (a, b) = (a.textures(), b.textures());
         assert_eq!(a.albedo.pixels.as_slice(), b.albedo.pixels.as_slice());
         assert_eq!(a.normal.pixels.as_slice(), b.normal.pixels.as_slice());
@@ -204,7 +207,7 @@ mod tests {
     fn allocation_failures_release_partial_texture_packs_and_frames() {
         use blaze_own::{AllocFailure, Erased, testing::every_failure};
 
-        let events = every_failure(&heap().alloc(), |allocator| -> Result<(), AllocFailure> {
+        let events = match every_failure(&heap().alloc(), |allocator| -> Result<(), AllocFailure> {
             let erased = Erased::new(allocator);
             let alloc = erased.handle();
             let kind = ProceduralKind::BrushedMetal { base_rgb: [0.5; 3], roughness: 0.3 };
@@ -214,8 +217,10 @@ mod tests {
             let pixels = post_process_hdr(&hdr, 4, 4, PostProcessOpts::DEFAULT, alloc, alloc)?;
             pixels.drop_with(alloc);
             Ok(())
-        })
-        .expect("refusals must propagate and release earlier allocations");
+        }) {
+            Ok(events) => events,
+            Err(error) => panic!("refusals must propagate and release earlier allocations: {error:?}"),
+        };
         assert!(events >= 8);
     }
 
@@ -237,10 +242,10 @@ mod tests {
             vignette: 0.0,
             ..opts_on
         };
-        let render = |opts| LinearGuard::new(
-            post_process_hdr(&hdr, 32, 32, opts, h, h).unwrap(),
-            move |pixels| pixels.drop_with(h),
-        );
+        let render = |opts| match post_process_hdr(&hdr, 32, 32, opts, h, h) {
+            Ok(pixels) => LinearGuard::new(pixels, move |pixels| pixels.drop_with(h)),
+            Err(error) => panic!("HDR post-processing failed: {error:?}"),
+        };
         let out_bloom = render(opts_on);
         let out_bloom2 = render(opts_on);
         let out_none = render(opts_off);
@@ -261,8 +266,8 @@ mod tests {
         let n = Vec3::new(0.0, 0.0, 1.0);
         let t = Vec3::new(1.0, 0.0, 0.0);
         let b = Vec3::new(0.0, 1.0, 0.0);
-        let v = Vec3::new(0.0, -0.6, 0.8).normalized().unwrap();
-        let mirror = Vec3::new(0.0, 0.6, 0.8).normalized().unwrap();
+        let Some(v) = Vec3::new(0.0, -0.6, 0.8).normalized() else { panic!("invalid view") };
+        let Some(mirror) = Vec3::new(0.0, 0.6, 0.8).normalized() else { panic!("invalid mirror reflection") };
 
         let mut dot_smooth = 0.0;
         let mut dot_rough = 0.0;
@@ -300,8 +305,11 @@ mod tests {
             }
         }
         let mut hdr_copy = hdr;
-        denoise_atrous(&mut hdr, &gbuf, 24, 24, DenoiseOpts::DEFAULT, h).unwrap();
-        denoise_atrous(&mut hdr_copy, &gbuf, 24, 24, DenoiseOpts::DEFAULT, h).unwrap();
+        for frame in [&mut hdr, &mut hdr_copy] {
+            if let Err(error) = denoise_atrous(frame, &gbuf, 24, 24, DenoiseOpts::DEFAULT, h) {
+                panic!("denoise failed: {error:?}");
+            }
+        }
         assert_eq!(hdr, hdr_copy, "denoiser must be deterministic");
 
         // Flat interior checkerboard noise must be drastically reduced.

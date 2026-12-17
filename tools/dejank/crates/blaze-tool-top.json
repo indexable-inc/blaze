@@ -57,6 +57,16 @@
         "crates/blaze-tool-top/src/live_slot.rs",
         "crates/blaze-tool-top/src/top_command.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Serialize tab and JSON snapshots into guarded capability strings. Keep the storage required by Value fields.",
+      "mechanism": "Replaced 39 unwrap/expect calls. Replaced 2 glob imports with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-top/src/live_slot.rs",
+        "crates/blaze-tool-top/src/top_command.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

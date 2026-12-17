@@ -210,7 +210,10 @@ pub fn draw_status_pill(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CellMetrics, HitAction, Scene, ScrollState, TextFace, draw_pill_button, draw_scrollbar,
+        draw_section_header, draw_status_pill, theme,
+    };
 
     #[test]
     fn scroll_state_bounds_and_clamp() {

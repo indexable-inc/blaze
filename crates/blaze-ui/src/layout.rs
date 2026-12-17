@@ -671,14 +671,20 @@ fn child_positions_use_the_clamped_scroll_without_losing_small_steps() {
     let mut children = [child; 3];
     children[0].intrinsic.x = big;
     let scroll = ScrollOffset { x: f32::MAX, ..ScrollOffset::default() };
-    let updated = place_children(style, bounds, bounds, 0, &mut children, scroll).expect("layout");
+    let Ok(updated) = place_children(style, bounds, bounds, 0, &mut children, scroll) else {
+        panic!("initial layout failed");
+    };
     assert_eq!(updated.x, big);
     assert_eq!(children[1].rect.x, 1.0);
     assert_eq!(children[2].rect.x, 2.0);
     let narrow = Rect::new(0.0, 0.0, 1.0, 1.0);
-    let tail = place_children(style, narrow, narrow, 0, &mut children[..2], scroll).expect("tail");
+    let Ok(tail) = place_children(style, narrow, narrow, 0, &mut children[..2], scroll) else {
+        panic!("tail layout failed");
+    };
     assert_eq!(tail.x, big);
     assert_eq!(children[1].rect.x, 0.0);
-    let empty = place_children(style, bounds, bounds, 0, &mut [], updated).expect("empty");
+    let Ok(empty) = place_children(style, bounds, bounds, 0, &mut [], updated) else {
+        panic!("empty layout failed");
+    };
     assert_eq!(empty, ScrollOffset::default());
 }

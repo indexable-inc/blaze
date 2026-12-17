@@ -2025,7 +2025,15 @@ fn try_run_in_process_bgit(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Arc, CapString, ChildRun, Command, DEFAULT_EXEC_PATH, Duration, EngineState,
+        ExternalOutcome, FsOp, Instant, LIVE_LINE_MAX_BYTES, LiveTail, Nanos, OutputStream,
+        PathBuf, Read, RunBound, RunEvent, RunOpts, RunPipe, RunWatch, Scoped, Snapshot,
+        SystemTime, UNIX_EPOCH, UnixStream, fs, mpsc, mutation_path, nanos_of, removal_path,
+        resolve_path, run_child, run_command_line, run_fs_op, spawn_reader, thread,
+    };
+    #[cfg(target_os = "macos")]
+    use super::move_to_macos_trash;
 
     #[test]
     fn mutation_operands_do_not_default_to_the_working_directory() {
@@ -2053,11 +2061,19 @@ mod tests {
 
     #[test]
     fn ending_capture_interrupts_an_idle_pipe_with_a_live_writer() {
-        let (wake, lifetime) = UnixStream::pair().unwrap();
-        let (reader, _writer) = UnixStream::pair().unwrap();
-        let mut pipe = RunPipe::new(reader, &Arc::new(wake)).unwrap();
+        let Ok((wake, lifetime)) = UnixStream::pair() else {
+            panic!("create wake socket pair");
+        };
+        let Ok((reader, _writer)) = UnixStream::pair() else {
+            panic!("create pipe socket pair");
+        };
+        let Ok(mut pipe) = RunPipe::new(reader, &Arc::new(wake)) else {
+            panic!("create run pipe");
+        };
         drop(lifetime);
-        let err = pipe.read(&mut [0u8; 1]).unwrap_err();
+        let Err(err) = pipe.read(&mut [0u8; 1]) else {
+            panic!("idle pipe read succeeded");
+        };
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
@@ -2071,7 +2087,9 @@ mod tests {
             std::process::id(),
             nanos
         ));
-        fs::create_dir_all(&dir).expect("create temp test dir");
+        if let Err(error) = fs::create_dir_all(&dir) {
+            panic!("create temp test dir: {error}");
+        }
         dir
     }
 
@@ -2079,8 +2097,12 @@ mod tests {
     fn rm_missing_respects_force_and_dir_requires_recursive() {
         let dir = unique_temp_dir("flags");
         let sub = dir.join("subdir");
-        fs::create_dir(&sub).expect("create subdir");
-        let cwd = dir.to_str().expect("utf8 cwd");
+        if let Err(error) = fs::create_dir(&sub) {
+            panic!("create subdir: {error}");
+        }
+        let Some(cwd) = dir.to_str() else {
+            panic!("utf8 cwd");
+        };
         let alloc = blaze_own::testing::heap().alloc();
 
         // Missing file without -f fails.
@@ -2090,7 +2112,9 @@ mod tests {
             force: false,
             permanent: true,
         };
-        let err = run_fs_op(&op_missing, cwd, "").expect_err("missing must fail");
+        let Err(err) = run_fs_op(&op_missing, cwd, "") else {
+            panic!("missing must fail");
+        };
         assert!(err.contains("not found"), "unexpected err: {err}");
 
         // Missing file with -f succeeds silently (both Trash and permanent).
@@ -2100,7 +2124,9 @@ mod tests {
             force: true,
             permanent: false,
         };
-        run_fs_op(&op_force, cwd, "").expect("-f on missing must succeed");
+        if let Err(error) = run_fs_op(&op_force, cwd, "") {
+            panic!("-f on missing must succeed: {error}");
+        }
 
         // Directory without -r fails with `is a directory; pass -r`.
         let op_dir = FsOp::Rm {
@@ -2109,7 +2135,9 @@ mod tests {
             force: false,
             permanent: false,
         };
-        let dir_err = run_fs_op(&op_dir, cwd, "").expect_err("dir without -r must fail");
+        let Err(dir_err) = run_fs_op(&op_dir, cwd, "") else {
+            panic!("dir without -r must fail");
+        };
         assert!(
             dir_err.contains("is a directory; pass -r"),
             "unexpected err: {dir_err}"
@@ -2123,18 +2151,26 @@ mod tests {
             force: false,
             permanent: true,
         };
-        run_fs_op(&op_dir_perm, cwd, "").expect("-r -P must remove dir");
+        if let Err(error) = run_fs_op(&op_dir_perm, cwd, "") {
+            panic!("-r -P must remove dir: {error}");
+        }
         assert!(!sub.exists());
 
-        fs::remove_dir_all(&dir).expect("remove host test directory");
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            panic!("remove host test directory: {error}");
+        }
     }
 
     #[test]
     fn rm_permanent_deletes_file() {
         let dir = unique_temp_dir("perm");
         let file = dir.join("gone.txt");
-        fs::write(&file, b"bye").expect("write test file");
-        let cwd = dir.to_str().expect("utf8 cwd");
+        if let Err(error) = fs::write(&file, b"bye") {
+            panic!("write test file: {error}");
+        }
+        let Some(cwd) = dir.to_str() else {
+            panic!("utf8 cwd");
+        };
         let alloc = blaze_own::testing::heap().alloc();
 
         let op = FsOp::Rm {
@@ -2143,10 +2179,14 @@ mod tests {
             force: false,
             permanent: true,
         };
-        run_fs_op(&op, cwd, "").expect("permanent rm must succeed");
+        if let Err(error) = run_fs_op(&op, cwd, "") {
+            panic!("permanent rm must succeed: {error}");
+        }
         assert!(!file.exists());
 
-        fs::remove_dir_all(&dir).expect("remove host test directory");
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            panic!("remove host test directory: {error}");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2154,10 +2194,13 @@ mod tests {
     fn rm_default_moves_to_macos_trash_and_cleans_up() {
         let dir = unique_temp_dir("trash");
         let file = dir.join("trash_me.txt");
-        fs::write(&file, b"recoverable").expect("write test file");
+        if let Err(error) = fs::write(&file, b"recoverable") {
+            panic!("write test file: {error}");
+        }
 
-        let trashed = move_to_macos_trash(&file, false)
-            .expect("NSFileManager::trashItemAtURL should succeed");
+        let Ok(trashed) = move_to_macos_trash(&file, false) else {
+            panic!("NSFileManager::trashItemAtURL should succeed");
+        };
         assert!(!file.exists(), "source file should be moved out of original dir");
         if let Some(ref trashed_path) = trashed {
             assert!(
@@ -2166,17 +2209,21 @@ mod tests {
                 trashed_path.display()
             );
             // Clean up test file from Trash so unit tests leave no clutter.
-            fs::remove_file(trashed_path).expect("remove test file from Trash");
+            if let Err(error) = fs::remove_file(trashed_path) {
+                panic!("remove test file from Trash: {error}");
+            }
         }
 
-        fs::remove_dir_all(&dir).expect("remove host test directory");
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            panic!("remove host test directory: {error}");
+        }
     }
 
     #[test]
     fn blaze_shell_routes_git_and_bgit_in_process_via_libbgit_and_respects_caret_escape() {
         let dir = unique_temp_dir("libbgit");
         let run_real_git = |args: &[&str]| {
-            let st = Command::new("git")
+            let Ok(st) = Command::new("git")
                 .current_dir(&dir)
                 .env("GIT_AUTHOR_NAME", "Test")
                 .env("GIT_AUTHOR_EMAIL", "test@ix.dev")
@@ -2184,17 +2231,23 @@ mod tests {
                 .env("GIT_COMMITTER_EMAIL", "test@ix.dev")
                 .args(args)
                 .output()
-                .expect("git");
+            else { panic!("failed to run git {args:?}") };
             assert!(st.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&st.stderr));
         };
         run_real_git(&["init", "-b", "main"]);
-        fs::write(dir.join("hello.txt"), "hi\n").unwrap();
+        if let Err(error) = fs::write(dir.join("hello.txt"), "hi\n") {
+            panic!("write git fixture: {error}");
+        }
         run_real_git(&["add", "."]);
         run_real_git(&["commit", "-m", "initial commit"]);
-        fs::write(dir.join("dirty.txt"), "untracked\n").unwrap();
+        if let Err(error) = fs::write(dir.join("dirty.txt"), "untracked\n") {
+            panic!("write git fixture: {error}");
+        }
 
         let alloc = blaze_own::testing::heap().alloc();
-        let cwd = dir.to_str().unwrap();
+        let Some(cwd) = dir.to_str() else {
+            panic!("utf8 cwd");
+        };
         let path_val = std::env::var("PATH").unwrap_or_default();
         let env_pairs = [("PATH", path_val.as_str())];
 
@@ -2228,7 +2281,9 @@ mod tests {
         assert_eq!(res_pipe.outcome.exit_code, 0);
         if let blaze_sh::Value::List(items) = &res_pipe.outcome.value {
             assert_eq!(items.len(), 1);
-            let first = items.iter().next().expect("first line");
+            let Some(first) = items.iter().next() else {
+                panic!("first line");
+            };
             assert_eq!(value_stdout(first), "?? dirty.txt");
         } else {
             panic!("expected List from `git status --porcelain | lines`, got {:?}", res_pipe.outcome.value);
@@ -2251,11 +2306,14 @@ mod tests {
         assert!(ver_str.contains("git version"), "expected external git version, got: {ver_str}");
 
         // 5. `try_native_git_command` returns a rich structured Table for `git log` / `bgit log`!
-        let log_tbl = crate::prompt::try_native_git_command("git log -n 1", cwd)
-            .expect("git log should return rich table");
+        let Some(log_tbl) = crate::prompt::try_native_git_command("git log -n 1", cwd) else {
+            panic!("git log should return rich table");
+        };
         assert!(matches!(log_tbl, blaze_sh::Value::Table(t) if t.nrows == 1));
 
-        fs::remove_dir_all(&dir).expect("remove host test directory");
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            panic!("remove host test directory: {error}");
+        }
     }
 
     /// `sh -c <script>` as a command for [`run_child`].
@@ -2283,7 +2341,9 @@ mod tests {
     }
 
     fn is_gone(pid: u32) -> bool {
-        let pid = i32::try_from(pid).expect("a pid fits pid_t");
+        let Ok(pid) = i32::try_from(pid) else {
+            panic!("a pid fits pid_t");
+        };
         blaze_sys::posix::signal::kill(pid, 0) == Err(blaze_sys::Errno::Srch)
     }
 
@@ -2291,7 +2351,9 @@ mod tests {
     fn capture_requires_eof_at_the_limit() {
         for input in [b"abc".as_slice(), b"abcd".as_slice()] {
             let (tx, rx) = mpsc::channel();
-            spawn_reader(input, OutputStream::Stdout, 3, Instant::now(), tx).unwrap();
+            if let Err(error) = spawn_reader(input, OutputStream::Stdout, 3, Instant::now(), tx) {
+                panic!("spawn capture reader: {error}");
+            }
             let Ok(RunEvent::Chunk(chunk)) = rx.recv() else { panic!("missing output") };
             assert_eq!(chunk.bytes.as_slice(), b"abc");
             let Ok(RunEvent::PipeClosed(result)) = rx.recv() else { panic!("missing close") };
@@ -2308,7 +2370,9 @@ mod tests {
             }
         }
         let (tx, rx) = mpsc::channel();
-        spawn_reader(Broken, OutputStream::Stderr, 3, Instant::now(), tx).unwrap();
+        if let Err(error) = spawn_reader(Broken, OutputStream::Stderr, 3, Instant::now(), tx) {
+            panic!("spawn capture reader: {error}");
+        }
         let Ok(RunEvent::PipeClosed(Err(reason))) = rx.recv() else { panic!("missing error") };
         assert!(reason.contains("stderr") && reason.contains("pipe failed"));
     }
@@ -2333,21 +2397,30 @@ mod tests {
         let view = watch.view(Instant::now());
         assert!(view.pid.is_some(), "the program is still running when its first line shows: {view:?}");
         assert!(view.status_line().ends_with(" · one"), "status line: {}", view.status_line());
-        fs::write(&gate, b"").expect("open the gate");
+        if let Err(error) = fs::write(&gate, b"") {
+            panic!("open the gate: {error}");
+        }
 
-        let run = job.join().expect("job thread").expect("the run ends");
+        let run = match job.join() {
+            Ok(Ok(run)) => run,
+            Ok(Err(error)) => panic!("child run failed: {error:?}"),
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         assert_eq!(run.end.outcome, ExternalOutcome::Exited(0));
         assert_eq!(text_of(&run, OutputStream::Stdout), "one\ntwo\n");
         assert_eq!(watch.pid(), None, "the watch lets go of the pid when the run ends");
-        fs::remove_dir_all(&dir).expect("remove host test directory");
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            panic!("remove host test directory: {error}");
+        }
     }
 
     #[test]
     fn external_deadline_keeps_the_output_takes_the_status_and_reaps() {
         let limit = Duration::from_millis(200);
         let snapshot = Snapshot::Take { blaze_profile_in: "/nonexistent" };
-        let run = run_child(sh("echo early; sleep 30"), "sh", None, RunBound::Deadline(limit), None, snapshot)
-            .expect("the run ends");
+        let Ok(run) = run_child(sh("echo early; sleep 30"), "sh", None, RunBound::Deadline(limit), None, snapshot) else {
+            panic!("the run ends");
+        };
         let ExternalOutcome::DeadlinePassed { after, limit: said_limit } = run.end.outcome else {
             panic!("expected DeadlinePassed, got {:?}", run.end.outcome);
         };
@@ -2355,7 +2428,9 @@ mod tests {
         assert!(after >= Nanos(nanos_of(limit)), "stopped at {after:?}, before its limit");
         assert!(run.end.elapsed < Duration::from_secs(20), "the stop took {:?}", run.end.elapsed);
         assert_eq!(text_of(&run, OutputStream::Stdout), "early\n", "the output before the stop is kept");
-        let pid = run.end.pid.expect("it started");
+        let Some(pid) = run.end.pid else {
+            panic!("it started");
+        };
         match &run.end.status_before_stop {
             Some(Ok(st)) => assert_eq!(st.pid, pid),
             other => panic!("expected the status taken before the stop, got {other:?}"),
@@ -2377,9 +2452,15 @@ mod tests {
             })
         };
         await_live_line(&watch, "before");
-        let pid = watch.pid().expect("running");
+        let Some(pid) = watch.pid() else {
+            panic!("running");
+        };
         watch.cancel();
-        let run = job.join().expect("job thread").expect("the run ends");
+        let run = match job.join() {
+            Ok(Ok(run)) => run,
+            Ok(Err(error)) => panic!("child run failed: {error:?}"),
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         assert!(
             matches!(run.end.outcome, ExternalOutcome::Cancelled { .. }),
             "expected Cancelled, got {:?}",
@@ -2406,7 +2487,9 @@ mod tests {
             EngineState::new("/", &[("PATH", DEFAULT_EXEC_PATH)], alloc),
             RunOpts { allow_interactive_pty: true, watch: Some(&watch), capture_deadline: Duration::from_secs(60) },
         );
-        canceller.join().expect("cancel thread");
+        if let Err(payload) = canceller.join() {
+            std::panic::resume_unwind(payload);
+        }
         let [end] = result.external_ends.as_slice() else { panic!("only sh should start") };
         assert!(matches!(end.outcome, ExternalOutcome::Cancelled { .. }));
         assert!(end.needs_statement());
@@ -2478,7 +2561,9 @@ mod tests {
             EngineState::new("/", &[], Alloc::global()),
             RunOpts { allow_interactive_pty: false, watch: Some(&watch), capture_deadline: Duration::from_secs(2) },
         );
-        canceller.join().expect("cancel thread");
+        if let Err(payload) = canceller.join() {
+            std::panic::resume_unwind(payload);
+        }
         assert_eq!(result.outcome.exit_code, 130);
         assert_eq!(result.outcome.state.last_exit, 130);
         assert_eq!(result.outcome.state.get_env("X"), None);

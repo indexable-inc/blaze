@@ -668,7 +668,7 @@ pub fn layout_stderr_diagnostic_group(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CellMetrics, HitAction, Scene, TextFace, layout_stderr_diagnostic_group};
 
     #[test]
     fn layout_stderr_diagnostic_group_renders_separate_error_and_note_cards_with_code_chips() {

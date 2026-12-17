@@ -538,7 +538,10 @@ fn pattern_badge_colors(pat: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CellMetrics, HitAction, MAX_DEPTH, MAX_FIELDS, Record, SCHEMA_MARKER_KEY, Scene, Table,
+        Value, draw_dist_spark, extract_rows, is_schema_record, layout_schema_card,
+    };
     use blaze_own::Rc;
     use blaze_sh::PVec;
 

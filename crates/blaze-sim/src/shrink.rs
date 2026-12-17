@@ -35,7 +35,6 @@ pub(crate) enum Plant {
 
 /// Whether tape `a` is simpler than `b`: trailing zeros cut from both, the shorter is simpler,
 /// and of two of one length the one with the smaller value at the first difference.
-#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn simpler(a: &[u64], b: &[u64]) -> bool {
@@ -217,7 +216,6 @@ impl<A: Allocator> Drop for ShrinkerIn<A> {
 
 impl Shrinker {
     /// `new_in` in the test engine's root: the search's shrinker.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn new(record: &Record, runs: u32) -> Shrinker {
         ShrinkerIn::new_in(record, runs, Root::default())
@@ -235,7 +233,6 @@ impl Shrinker {
 impl<A: Allocator + Clone> ShrinkerIn<A> {
     /// From the failing case's record (its values and spans), with a budget of runs, its
     /// buffers in `alloc`.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn new_in<B: Allocator>(record: &RecordIn<B>, runs: u32, alloc: A) -> ShrinkerIn<A> {
         let mut shrinker = ShrinkerIn {
@@ -268,7 +265,6 @@ impl<A: Allocator> ShrinkerIn<A> {
     /// The next candidate, or `None` when a whole round of passes kept nothing or the budget is
     /// spent. Never proposes a tape it proposed before, nor one that is not simpler than the best.
     /// Called again before `ran`, it gives the same candidate.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn next(&mut self) -> Option<&[u64]> {
         if self.step() { Some(&self.candidate) } else { None }
@@ -277,7 +273,6 @@ impl<A: Allocator> ShrinkerIn<A> {
     /// The candidate's run. It becomes the best when `same` and its recorded values are simpler
     /// than the best's; its spans replace the best's.
     /// An unsolicited or inconsistent result ends shrinking and keeps the last verified best.
-    #[blaze::pure]
     #[blaze::nonblocking]
     #[expect(
         blaze::bool_param,
@@ -292,7 +287,6 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// Let the search keep the full trace of exactly the candidate the shrinker accepted.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub(crate) fn consider<B: Allocator>(
         &mut self,
@@ -328,7 +322,6 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// The simplest failing tape so far, as recorded, trailing zeros cut.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -337,7 +330,6 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// The runs spent.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -346,7 +338,6 @@ impl<A: Allocator> ShrinkerIn<A> {
     }
 
     /// The candidate `step` made ready.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -357,7 +348,6 @@ impl<A: Allocator> ShrinkerIn<A> {
     /// Makes the next candidate ready in `candidate`; false when the shrinker is done. Bounded:
     /// every turn of its loop moves the cursor on or starts the one new round a call may start,
     /// so two rounds' positions bound it.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub(crate) fn step(&mut self) -> bool {
         if self.waiting {

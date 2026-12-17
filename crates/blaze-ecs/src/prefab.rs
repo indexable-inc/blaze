@@ -3,7 +3,7 @@
 
 use core::marker::PhantomData;
 
-use blaze_own::cap::{FlatMap as CapFlatMap, String as CapString, Vec as CapVec};
+use blaze_own::cap::{self, FlatMap as CapFlatMap, String as CapString};
 use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
@@ -27,11 +27,11 @@ pub(crate) struct TreeNodeSpec {
     /// Index in `TreeSpawner::nodes` of the ancestor owning this slot (usually `0`, the root).
     pub(crate) slot_owner_idx: Option<usize>,
     /// Components with `OnInstantiate::Copy` to copy directly from `source_entity`.
-    pub(crate) copy_components: CapVec<(ComponentId, Entity)>,
+    pub(crate) copy_components: cap::Vec<(ComponentId, Entity)>,
     /// Tags to replicate on the instance (excluding `Prefab`).
-    pub(crate) tags: CapVec<Entity>,
+    pub(crate) tags: cap::Vec<Entity>,
     /// Non-hierarchy pairs `(rel, target)` to replicate (internal targets mapped via `target_node_idx`).
-    pub(crate) pairs: CapVec<(Entity, Entity, Option<usize>)>,
+    pub(crate) pairs: cap::Vec<(Entity, Entity, Option<usize>)>,
 }
 
 impl<C: crate::guarded::Release> DropWith<C> for TreeNodeSpec {
@@ -56,7 +56,7 @@ impl<C: crate::guarded::Release> DropWith<C> for TreeNodeSpec {
 pub struct TreeSpawner {
     pub(crate) root_prefab: Entity,
     pub(crate) structure_epoch: u64,
-    pub(crate) nodes: CapVec<TreeNodeSpec>,
+    pub(crate) nodes: cap::Vec<TreeNodeSpec>,
 }
 
 impl TreeSpawner {
@@ -94,7 +94,7 @@ impl<C: crate::guarded::Release> DropWith<C> for TreeSpawner {
 #[blaze::linear]
 pub struct TreeInstance {
     pub root: Entity,
-    pub entities: CapVec<Entity>,
+    pub entities: cap::Vec<Entity>,
     pub(crate) slots: CapFlatMap<CapString, Entity>,
 }
 
@@ -206,7 +206,7 @@ pub(crate) struct ActiveTemplateBinding {
 /// Push a reactive template binding rule (`Prop -> Out`) onto `rules`.
 #[inline]
 pub(crate) fn push_template_rule<'a, Prop: 'static, Out: 'static, F: Fn(&Prop) -> Out + 'a>(
-    rules: &mut CapVec<TemplateBindingRule<'a>>,
+    rules: &mut cap::Vec<TemplateBindingRule<'a>>,
     template_prefab: Entity,
     prop_cid: ComponentId,
     slot_name: &str,

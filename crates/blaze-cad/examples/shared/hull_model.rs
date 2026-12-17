@@ -2,7 +2,10 @@
 //! with a rounded hatch opening, and the hatch cover in the opening. Millimetres throughout;
 //! `z` up, the keel along `x`, the deck's underside at `z = 0`.
 
-use blaze_cad::prelude::*;
+use blaze_cad::prelude::{
+    Angle, Axis, BoxOpts, CylinderOpts, Exact, Inside, Length, Model, ModelError, Part, PartId, PartOpts, Placement,
+    Projection, RepeatOpts, Solid, View, mm3,
+};
 
 pub(crate) const LENGTH: f64 = 600.0;
 pub(crate) const RADIUS: f64 = 300.0;

@@ -45,7 +45,6 @@ impl<T> Drop for Flight<T> {
 }
 
 impl<T> Flight<T> {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -64,14 +63,12 @@ impl<T> Flight<T> {
     }
 
     /// Due at once.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn ask(&mut self, answer: T) {
         self.ask_at(Nanos(0), answer);
     }
 
     /// Due at `due`: not delivered before it.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn ask_at(&mut self, due: Nanos, answer: T) {
         with alloc = crate::root_alloc() {
@@ -125,7 +122,6 @@ impl<T> Flight<T> {
     }
 
     /// A kill: everything in flight is gone. How many were.
-    #[blaze::pure]
     #[blaze::nopanic(trusted = "Vec::clear truncates to 0 without underflow; in-flight elements do not panic on drop")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -137,7 +133,6 @@ impl<T> Flight<T> {
 }
 
 impl<T> Default for Flight<T> {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

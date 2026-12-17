@@ -207,10 +207,11 @@ pub fn walk_confined<E>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Checkout, MAX_NAME_LEN, MAX_PATH_LEN, Path, PathError, PathWhy, checked_path, checkout};
 
     fn under(raw: &str) -> Checkout {
-        Checkout::Under(Path::new(raw).expect("a test's canonical path"))
+        let Ok(path) = Path::new(raw) else { panic!("invalid canonical path {raw}") };
+        Checkout::Under(path)
     }
 
     fn of(raw: Option<&str>) -> Result<Checkout, PathError> {
@@ -219,10 +220,11 @@ mod tests {
 
     #[test]
     fn checkout_enforces_path_and_component_byte_limits() {
-        let name = core::str::from_utf8(&[b'x'; MAX_NAME_LEN + 1]).expect("ASCII component");
+        let Ok(name) = core::str::from_utf8(&[b'x'; MAX_NAME_LEN + 1]) else { panic!("ASCII component") };
         assert!(checked_path(name).is_err());
-        assert!(checked_path(name.strip_suffix('x').expect("suffix")).is_ok());
-        let dots = core::str::from_utf8(&[b'.'; MAX_PATH_LEN + 1]).expect("ASCII path");
+        let Some(at_limit) = name.strip_suffix('x') else { panic!("suffix") };
+        assert!(checked_path(at_limit).is_ok());
+        let Ok(dots) = core::str::from_utf8(&[b'.'; MAX_PATH_LEN + 1]) else { panic!("ASCII path") };
         assert!(of(Some(dots)).is_err());
     }
 
@@ -233,7 +235,7 @@ mod tests {
 
     #[test]
     fn empty_argument_does_not_select_the_working_directory() {
-        assert!(of(Some("")).expect_err("empty path").why == PathWhy::Empty);
+        assert!(of(Some("")).is_err_and(|error| error.why == PathWhy::Empty));
     }
 
     #[test]
@@ -256,7 +258,7 @@ mod tests {
     #[test]
     fn parent_is_refused_by_its_written_name() {
         for raw in ["..", "../x", "./a/../b", "a/.."] {
-            let error = of(Some(raw)).expect_err(raw);
+            let Err(error) = of(Some(raw)) else { panic!("{raw}") };
             assert!((error.path.as_str(), error.why) == (raw, PathWhy::Parent));
         }
     }
@@ -264,7 +266,7 @@ mod tests {
     #[test]
     fn root_is_refused_by_its_written_name() {
         for raw in ["/etc", "repo/C:/src", "./repo//d:relative/file"] {
-            let error = of(Some(raw)).expect_err(raw);
+            let Err(error) = of(Some(raw)) else { panic!("{raw}") };
             assert!((error.path.as_str(), error.why) == (raw, PathWhy::Rooted));
         }
     }
@@ -273,7 +275,7 @@ mod tests {
     #[test]
     fn streams_are_not_checkout_files() {
         for raw in ["main.rs:stream", "src/main.rs::$DATA", "repo:stream/src", "aux.txt", "src/dir./item"] {
-            assert!(of(Some(raw)).expect_err(raw).why == PathWhy::Forbidden);
+            assert!(of(Some(raw)).is_err_and(|error| error.why == PathWhy::Forbidden), "{raw}");
         }
     }
 }

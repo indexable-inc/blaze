@@ -300,7 +300,7 @@ fn blur_separable(src: &[[f64; 3]], tmp: &mut [[f64; 3]], dst: &mut [[f64; 3]], 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::blur_separable;
 
     fn blur_separable_ref(
         src: &[[f64; 3]],
@@ -310,30 +310,31 @@ mod tests {
         h: usize,
         radius: usize,
     ) {
-        let r = i16::try_from(radius.clamp(1, 16)).unwrap();
+        let radius = radius.clamp(1, 16);
+        let Ok(r) = i16::try_from(radius) else { panic!("invalid blur radius {radius}") };
         let sigma = f64::from(r) * 0.48;
         let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
         let mut weights = [0.0f64; 33];
         let mut wsum = 0.0f64;
-        for k in -r..=r {
+        for (index, k) in (-r..=r).enumerate() {
             let wt = blaze_math::exp(-f64::from(k * k) * inv_2s2);
-            weights[usize::try_from(k + r).unwrap()] = wt;
+            weights[index] = wt;
             wsum += wt;
         }
-        for wt in &mut weights[..=usize::try_from(2 * r).unwrap()] {
+        for wt in &mut weights[..=2 * radius] {
             *wt /= wsum;
         }
         let offset = |i: usize, k: i16, len: usize| {
-            let tap = i32::try_from(i).unwrap() + i32::from(k);
-            usize::try_from(tap.max(0)).unwrap().min(len - 1)
+            let distance = usize::from(k.unsigned_abs());
+            if k < 0 { i.saturating_sub(distance) } else { (i + distance).min(len - 1) }
         };
         for y in 0..h {
             let row = y * w;
             for x in 0..w {
                 let mut acc = [0.0; 3];
-                for k in -r..=r {
+                for (index, k) in (-r..=r).enumerate() {
                     let sx = offset(x, k, w);
-                    let wt = weights[usize::try_from(k + r).unwrap()];
+                    let wt = weights[index];
                     let p = src[row + sx];
                     acc[0] += p[0] * wt;
                     acc[1] += p[1] * wt;
@@ -345,9 +346,9 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let mut acc = [0.0; 3];
-                for k in -r..=r {
+                for (index, k) in (-r..=r).enumerate() {
                     let sy = offset(y, k, h);
-                    let wt = weights[usize::try_from(k + r).unwrap()];
+                    let wt = weights[index];
                     let p = tmp[sy * w + x];
                     acc[0] += p[0] * wt;
                     acc[1] += p[1] * wt;

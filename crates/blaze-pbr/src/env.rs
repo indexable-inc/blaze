@@ -443,7 +443,10 @@ fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_math::Vec3;
+
+    use super::{EnvironmentPreset, dominant_light, eval_ibl, sample_environment, sample_irradiance, sample_prefiltered_env};
+    use crate::brdf::SurfacePbr;
 
     #[test]
     fn cad_to_gltf_rotation_preserves_lighting_and_rough_reflections() {
@@ -476,13 +479,14 @@ mod tests {
         let up = Vec3::new(0.0, 0.0, 1.0);
         // Directions exercising cloud layer (u > 0.04), far alpine ridge, near forest foothill, and ground.
         let dirs = [
-            Vec3::new(0.45, 0.25, 0.35).normalized().unwrap(),
-            Vec3::new(0.70, 0.50, 0.08).normalized().unwrap(),
-            Vec3::new(0.70, 0.50, 0.01).normalized().unwrap(),
-            Vec3::new(-0.78, -0.52, 0.42).normalized().unwrap(),
-            Vec3::new(0.30, -0.40, -0.50).normalized().unwrap(),
+            Vec3::new(0.45, 0.25, 0.35),
+            Vec3::new(0.70, 0.50, 0.08),
+            Vec3::new(0.70, 0.50, 0.01),
+            Vec3::new(-0.78, -0.52, 0.42),
+            Vec3::new(0.30, -0.40, -0.50),
         ];
         for dir in dirs {
+            let Some(dir) = dir.normalized() else { panic!("invalid sky direction") };
             let a = sample_environment(EnvironmentPreset::GoldenHour, dir, up);
             let b = sample_environment(EnvironmentPreset::GoldenHour, dir, up);
             assert!(a.map(f64::to_bits) == b.map(f64::to_bits), "GoldenHour must be bit-deterministic");
@@ -493,9 +497,9 @@ mod tests {
     #[test]
     fn irradiance_and_prefiltered_env_fold_match_manual_sum_bits() {
         let up = Vec3::new(0.0, 0.0, 1.0);
-        let n = Vec3::new(0.3, -0.4, 0.8660254).normalized().unwrap();
-        let t = Vec3::new(0.8, 0.6, 0.0).normalized().unwrap();
-        let b = n.cross(t).normalized().unwrap();
+        let Some(n) = Vec3::new(0.3, -0.4, 0.8660254).normalized() else { panic!("invalid normal") };
+        let Some(t) = Vec3::new(0.8, 0.6, 0.0).normalized() else { panic!("invalid tangent") };
+        let Some(b) = n.cross(t).normalized() else { panic!("invalid bitangent") };
         let presets = [
             EnvironmentPreset::StudioSoftbox,
             EnvironmentPreset::GoldenHour,

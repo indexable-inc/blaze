@@ -23,7 +23,15 @@
 
 use std::time::Instant;
 
-use blaze_cad::prelude::*;
+use blaze_cad::prelude::{
+    Angle, Anisotropy, AssetPreset, Axis, BlendOpts, Bound, BoxOpts, CadError, CircularOpts, Clearcoat, CompileOpts,
+    ConeOpts, CylinderOpts, Density, Detail, EllipsoidOpts, Exact, ExtrudeOpts, FlecsOpts, GBufferPixel, GameAssetOpts,
+    Graph, ImageData, ImageId, Length, LoftOpts, Material, MaterialLook, MaterialRole, Model, ModelError, ModelOpts,
+    NormalTexture, OcclusionTexture, OffsetOpts, OwnedTexture, PartBudget, PartId, PartOpts, PartSocket, PbrMeshOpts,
+    PbrOpts, PbrTextures, Placement, PreparedMeshScene, ProceduralKind, Profile, ProfileOpts, Projection, RepeatOpts,
+    Sheen, SmartMaterial, Solid, SphereOpts, Station, TextureImage, TextureRef, TorusOpts, Transmission, TriangleBudget,
+    Up, UvAxis, UvGrainAxis, UvMode, View, build_game_asset, finish_pbr_frame, mm3, synthesize_cc0_pack,
+};
 use blaze_own::{DropWith, LinearGuard, cap};
 
 const MAX_THREADS: usize = 8;

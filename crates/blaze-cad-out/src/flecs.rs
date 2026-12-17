@@ -572,9 +572,9 @@ impl Writer<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FlecsError, FlecsOpts, flecs_prefab, flecs_prefab_with_aux_meshes};
     use crate::tests::heap;
-    use crate::{Joint, JointKind, Part, Socket, Trs};
+    use crate::{Collider, Joint, JointKind, Matrix, Part, Scene, Socket, Transform, Trs, Up};
 
     #[test]
     fn cad_placements_follow_the_declared_prefab_frame() {
@@ -598,8 +598,11 @@ mod tests {
         let opts = FlecsOpts {
             prefab_name: "Rig", asset_uri: "rig.glb", include_schema: false, alloc: heap(), scratch: heap(), ..
         };
-        let y = crate::guard(flecs_prefab(&scene, opts).unwrap(), heap());
-        let y = core::str::from_utf8(&y).unwrap();
+        let y = match flecs_prefab(&scene, opts) {
+            Ok(bytes) => crate::guard(bytes, heap()),
+            Err(err) => panic!("Y-up export failed: {err:?}"),
+        };
+        let Ok(y) = core::str::from_utf8(&y) else { panic!("Y-up prefab is not UTF-8") };
         assert!(y.contains("up: \"Y\""));
         assert!(y.contains(", 1, 3, -2, 1]"));
         assert!(y.contains("tx: 1, ty: 3, tz: -2"));
@@ -607,8 +610,11 @@ mod tests {
         assert!(y.contains("ax: 0, ay: 1, az: 0"));
         assert!(y.contains("cx: 1, cy: 3, cz: -2, hx: 4, hy: 6, hz: 5"));
 
-        let z = crate::guard(flecs_prefab(&scene, FlecsOpts { up: Up::Z, ..opts }).unwrap(), heap());
-        let z = core::str::from_utf8(&z).unwrap();
+        let z = match flecs_prefab(&scene, FlecsOpts { up: Up::Z, ..opts }) {
+            Ok(bytes) => crate::guard(bytes, heap()),
+            Err(err) => panic!("Z-up export failed: {err:?}"),
+        };
+        let Ok(z) = core::str::from_utf8(&z) else { panic!("Z-up prefab is not UTF-8") };
         assert!(z.contains("up: \"Z\""));
         assert!(z.contains(", 1, 2, 3, 1]"));
         assert!(z.contains("tx: 1, ty: 2, tz: 3"));
@@ -639,8 +645,11 @@ mod tests {
         let opts = FlecsOpts {
             prefab_name: "Rig", asset_uri: "rig.glb", include_schema: false, alloc: heap(), scratch: heap(), ..
         };
-        let bytes = crate::guard(flecs_prefab_with_aux_meshes(&scene, opts, |i| [(2, 3), (1, 4)][i]).unwrap(), heap());
-        let text = core::str::from_utf8(&bytes).unwrap();
+        let bytes = match flecs_prefab_with_aux_meshes(&scene, opts, |i| [(2, 3), (1, 4)][i]) {
+            Ok(bytes) => crate::guard(bytes, heap()),
+            Err(err) => panic!("auxiliary mesh export failed: {err:?}"),
+        };
+        let Ok(text) = core::str::from_utf8(&bytes) else { panic!("prefab is not UTF-8") };
         assert!(text.contains("cad.ColliderHulls: { first_mesh: 2, count: 3 }"));
         assert!(text.contains("cad.ColliderSphere:"));
         assert!(text.contains("cad.ColliderHulls: { first_mesh: 6, count: 4 }"));

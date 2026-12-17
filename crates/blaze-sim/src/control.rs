@@ -64,7 +64,6 @@ pub enum Refusal {
 
 impl Refusal {
     /// The word a runner matches in the line `blaze-sim control <tag>: ..`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -100,7 +99,6 @@ impl ControlsFailed {
     }
 
     /// How many plants the control judged.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -110,7 +108,6 @@ impl ControlsFailed {
 
     /// The refusal of the plant at `at` in `Plant::ALL`; `None` when it was caught (or past the
     /// plants judged).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -120,7 +117,6 @@ impl ControlsFailed {
 
     /// Every plant was blocked by the clean run: the test proved nothing about any plant, which
     /// is not the same as an oracle that missed one.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -190,7 +186,6 @@ impl<E> Debug for Expect<E> {
 
 impl<E> Expect<E> {
     /// The invariant named `name` that a broken value `E` trips when `holds` says so.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -199,7 +194,6 @@ impl<E> Expect<E> {
     }
 
     /// The invariant's name.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

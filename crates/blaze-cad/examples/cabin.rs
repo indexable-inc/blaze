@@ -11,7 +11,11 @@
 
 use std::time::Instant;
 
-use blaze_cad::prelude::*;
+use blaze_cad::prelude::{
+    Angle, AssetPreset, Axis, BoxOpts, ColliderMode, CylinderOpts, ExportLodOpts, GameAssetOpts, Length, Material,
+    MaterialRole, MeshPictureOpts, Model, ModelError, ModelOpts, PartBudget, PartOpts, PieceCache, PieceCacheOpts,
+    Placement, Projection, Shown, TriangleBudget, View, Wireframe, build_game_asset, mm3, union_all,
+};
 
 const MATERIALS: [Material<'static>; 5] = [
     Material { name: "wood.wall", base_colour: [0.44, 0.27, 0.14, 1.0], metallic: 0.0, roughness: 0.78, .. },

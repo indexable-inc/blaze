@@ -12,7 +12,6 @@ use blaze_verify::{
 use crate::guarded::{Guarded, guard};
 
 impl Sort {
-    #[blaze::pure]
     fn lower(self) -> Result<IntSort, Error> {
         Ok(match self {
             Self::Int => IntSort::Int,

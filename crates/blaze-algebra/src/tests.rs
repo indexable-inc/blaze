@@ -15,6 +15,14 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+#[track_caller]
+fn test_value<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(cause) => panic!("unexpected algebra error: {cause:?}"),
+    }
+}
+
 fn oracle_value<T, E: core::fmt::Debug>(operation: &str, result: Result<T, E>) -> Result<T, blaze_sim::Broke> {
     result.map_err(|cause| {
         let message = blaze_own::text::format(heap(), format_args!("{operation} failed with {cause:?}"));
@@ -32,14 +40,14 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 
 #[test]
 fn rational_order_compares_values_without_cross_product_overflow() {
-    let half = Rat::new(1, 2).unwrap();
-    let third = Rat::new(1, 3).unwrap();
+    let half = test_value(Rat::new(1, 2));
+    let third = test_value(Rat::new(1, 3));
     assert!(third < half);
-    assert!(half.checked_neg().unwrap() < third.checked_neg().unwrap());
+    assert!(test_value(half.checked_neg()) < test_value(third.checked_neg()));
     assert!(Rat::NEG_ONE < Rat::ZERO);
     assert!(Rat::ZERO < third);
-    let smaller = Rat::new(i128::MAX - 2, i128::MAX - 1).unwrap();
-    let larger = Rat::new(i128::MAX - 1, i128::MAX).unwrap();
+    let smaller = test_value(Rat::new(i128::MAX - 2, i128::MAX - 1));
+    let larger = test_value(Rat::new(i128::MAX - 1, i128::MAX));
     assert!(smaller < larger);
     assert_eq!(larger.cmp(&larger), core::cmp::Ordering::Equal);
 }
@@ -49,14 +57,14 @@ fn rational_lifting_preserves_zero_sign_and_monic_cancels_before_division() {
     assert_eq!(Rat::from_f64_exact(-0.0), None);
     assert_eq!(Rat::from_f64_exact(0.0), Some(Rat::ZERO));
     for (num, den) in [(2_000_003, 2), (-514_229, 832_040), (1, 1_000_000)] {
-        let r = Rat::new(num, den).unwrap();
+        let r = test_value(Rat::new(num, den));
         assert_eq!(Rat::from_f64_exact(r.to_f64()), Some(r));
     }
     assert_eq!(Rat::from_f64_exact(1.0 / 1_000_001.0), None);
-    let tiny = Rat::new(-1, i128::MIN).unwrap();
+    let tiny = test_value(Rat::new(-1, i128::MIN));
     assert_eq!(Rat::ONE.checked_div(tiny), Err(PolyError::Overflow));
     let p = Poly::constant_in(tiny, heap());
-    assert_eq!(p.monic().unwrap().as_const(), Some(Rat::ONE));
+    assert_eq!(test_value(p.monic()).as_const(), Some(Rat::ONE));
 }
 
 #[test]
@@ -66,7 +74,7 @@ fn formatted_power_keeps_negative_and_nested_bases_grouped() {
     let neg = g.lit(-2.0);
     let inner = g.pow(neg, x);
     let outer = g.pow(inner, x);
-    assert_eq!(format_expr(&g, outer).unwrap().as_str(), "((-2)^x)^x");
+    assert_eq!(test_value(format_expr(&g, outer)).as_str(), "((-2)^x)^x");
 }
 
 #[test]
@@ -81,13 +89,13 @@ fn computed_nan_roots_match_folded_bits_and_preserve_signed_zero() {
         let v = f64::from_bits(bits);
         let folded = g.lit(-v);
         let expected = if v.is_nan() { 0x7ff8_0000_0000_0000 } else { (-v).to_bits() };
-        assert_eq!(g.eval(folded, &[]).unwrap().to_bits(), expected);
-        assert_eq!(g.eval(neg, &[v]).unwrap().to_bits(), expected);
-        assert_eq!(eval_dual(&g, neg, &[v], vx).unwrap().val.to_bits(), expected);
+        assert_eq!(test_value(g.eval(folded, &[])).to_bits(), expected);
+        assert_eq!(test_value(g.eval(neg, &[v])).to_bits(), expected);
+        assert_eq!(test_value(eval_dual(&g, neg, &[v], vx)).val.to_bits(), expected);
         assert_eq!(cg.eval_const(cneg, &[v]).to_bits(), expected);
         assert_eq!(cg.eval(cneg, &[v]).to_bits(), expected);
     }
-    let code = emit_rust_multi_fn(&g, "pair", &[x, neg]).unwrap();
+    let code = test_value(emit_rust_multi_fn(&g, "pair", &[x, neg]));
     assert_eq!(code.as_str().matches(".is_nan()").count(), 2);
 }
 
@@ -96,22 +104,22 @@ fn power_and_reciprocal_pruning_preserve_both_zero_signs() {
     let mut g = ExprGraph::new_in(heap());
     let (_, x) = g.var("x");
     let one = g.lit(1.0);
-    let bounds = [Interval::new(-2.0, 1.0).unwrap()];
+    let bounds = [test_value(Interval::new(-2.0, 1.0))];
     for exponent in [3.0, 4.0] {
         let k = g.lit(exponent);
         let power = g.pow(x, k);
         let reciprocal = g.div(one, power);
         let branch = g.select(reciprocal, x, one);
-        let pruned = prune_branches(&mut g, branch, &bounds).unwrap();
-        let iv = eval_interval(&g, power, &bounds).unwrap();
-        let all = crate::eval_intervals(&g, power, &bounds).unwrap();
+        let pruned = test_value(prune_branches(&mut g, branch, &bounds));
+        let iv = test_value(eval_interval(&g, power, &bounds));
+        let all = test_value(crate::eval_intervals(&g, power, &bounds));
         assert_eq!(all.get(crate::u32_to_usize(power.0)), Some(&Some(iv)));
-        assert_eq!(eval_interval(&g, reciprocal, &bounds).unwrap(), Interval::ENTIRE);
+        assert_eq!(test_value(eval_interval(&g, reciprocal, &bounds)), Interval::ENTIRE);
         for v in [-2.0, -0.0, 0.0, 1.0] {
             let expected = if exponent == 3.0 { v * v * v } else { v * v * v * v };
             assert!(iv.contains(expected));
             let result = if 1.0 / expected > 0.0 { v } else { 1.0 };
-            assert_eq!(g.eval(pruned, &[v]).unwrap().to_bits(), result.to_bits());
+            assert_eq!(test_value(g.eval(pruned, &[v])).to_bits(), result.to_bits());
         }
     }
 }
@@ -122,26 +130,26 @@ fn zero_numerators_preserve_ieee_division() {
     let (_, x) = g.var("x");
     let z = g.lit(0.0);
     let indeterminate = g.div(z, z);
-    assert!(g.eval(indeterminate, &[]).unwrap().is_nan());
+    assert!(test_value(g.eval(indeterminate, &[])).is_nan());
     assert_eq!(indeterminate, g.lit(f64::from_bits(0xfff8_0000_0000_1234)));
     let quotient = g.div(z, x);
     let opts = SimplifyOpts { mode: RewriteMode::IeeeExact, ..SimplifyOpts::default() };
-    let (out, _) = simplify_with(&mut g, quotient, opts).unwrap();
-    assert!(g.eval(out, &[0.0]).unwrap().is_nan());
-    assert_eq!(g.eval(out, &[-1.0]).unwrap().to_bits(), (-0.0_f64).to_bits());
+    let (out, _) = test_value(simplify_with(&mut g, quotient, opts));
+    assert!(test_value(g.eval(out, &[0.0])).is_nan());
+    assert_eq!(test_value(g.eval(out, &[-1.0])).to_bits(), (-0.0_f64).to_bits());
 
     let nz = g.lit(-0.0);
     let one = g.lit(1.0);
     let minus_one = g.lit(-1.0);
     let reciprocal = g.div(one, nz);
-    assert_eq!(g.eval(reciprocal, &[]).unwrap(), f64::NEG_INFINITY);
+    assert_eq!(test_value(g.eval(reciprocal, &[])), f64::NEG_INFINITY);
     assert_eq!(g.div(z, minus_one), nz);
     let difference = g.sub(x, nz);
-    assert_eq!(g.eval(difference, &[-0.0]).unwrap().to_bits(), 0);
+    assert_eq!(test_value(g.eval(difference, &[-0.0])).to_bits(), 0);
     let signed = g.select(x, nz, z);
-    let (out, _) = simplify_with(&mut g, signed, opts).unwrap();
-    assert_eq!(g.eval(out, &[1.0]).unwrap().to_bits(), (-0.0_f64).to_bits());
-    assert_eq!(g.eval(out, &[-1.0]).unwrap().to_bits(), 0);
+    let (out, _) = test_value(simplify_with(&mut g, signed, opts));
+    assert_eq!(test_value(g.eval(out, &[1.0])).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(test_value(g.eval(out, &[-1.0])).to_bits(), 0);
 
     let mut cg = ConstGraph::<16>::new();
     let z = cg.lit(0.0);
@@ -157,31 +165,31 @@ fn zero_numerators_preserve_ieee_division() {
 fn rational_reduction_precedes_sign_conversion() {
     assert_eq!(Rat::from_f64_exact(-9_223_372_036_854_775_808.0), Some(Rat::from_i64(i64::MIN)));
     assert_eq!(Rat::from_f64_exact(9_223_372_036_854_775_808.0), None);
-    assert_eq!(Rat::new(i128::MIN, 1).unwrap().num(), i128::MIN);
-    assert_eq!(Rat::new(i128::MIN, -2).unwrap().num(), 1_i128 << 126);
+    assert_eq!(test_value(Rat::new(i128::MIN, 1)).num(), i128::MIN);
+    assert_eq!(test_value(Rat::new(i128::MIN, -2)).num(), 1_i128 << 126);
     assert!(Rat::new(i128::MIN, -1).is_err());
-    let min = Rat::new(i128::MIN, 1).unwrap();
+    let min = test_value(Rat::new(i128::MIN, 1));
     assert_eq!(min.checked_sub(min), Ok(Rat::ZERO));
-    assert_eq!(Rat::NEG_ONE.checked_sub(min).unwrap().num(), i128::MAX);
+    assert_eq!(test_value(Rat::NEG_ONE.checked_sub(min)).num(), i128::MAX);
     assert!(Rat::ZERO.checked_sub(min).is_err());
     let p = Poly::constant_in(min, heap());
-    assert!(p.sub(&p).unwrap().is_zero());
+    assert!(test_value(p.sub(&p)).is_zero());
 }
 
 #[test]
 fn rational_unsigned_cancellation_at_signed_limit() {
-    let min = Rat::new(i128::MIN, 1).unwrap();
-    let inverse = Rat::new(1, i128::MIN).unwrap();
+    let min = test_value(Rat::new(i128::MIN, 1));
+    let inverse = test_value(Rat::new(1, i128::MIN));
     assert_eq!(min.checked_div(min), Ok(Rat::ONE));
     assert_eq!(min.checked_mul(inverse), Ok(Rat::ONE));
     assert_eq!(Rat::ZERO.checked_div(inverse), Ok(Rat::ZERO));
     assert_eq!(Rat::ONE.checked_div(inverse), Ok(min));
     assert_eq!(inverse.checked_sub(inverse), Ok(Rat::ZERO));
     assert_eq!(inverse.checked_add(inverse), Rat::new(2, i128::MIN));
-    let almost_one = Rat::new(-i128::MAX, i128::MIN).unwrap();
+    let almost_one = test_value(Rat::new(-i128::MAX, i128::MIN));
     assert_eq!(Rat::ONE.checked_add(inverse), Ok(almost_one));
     assert_eq!(almost_one.checked_sub(Rat::ONE), Ok(inverse));
-    let half_max = Rat::new(i128::MAX, 2).unwrap();
+    let half_max = test_value(Rat::new(i128::MAX, 2));
     assert_eq!(half_max.checked_add(half_max), Rat::new(i128::MAX, 1));
     assert_eq!(min.checked_div(Rat::NEG_ONE), Err(PolyError::Overflow));
     assert_eq!(min.checked_mul(Rat::from_i64(2)), Err(PolyError::Overflow));
@@ -242,10 +250,10 @@ fn inactive_derivatives_skip_undefined_factors() {
     let f = x.pow(y.sin() + s.lit(2.0)).id();
     let dir = [s.lit(1.0).id(), s.lit(0.0).id()];
     let mut g = s.into_graph();
-    let dx = diff(&mut g, f, vx).unwrap();
-    let tangent = jvp(&mut g, f, &[vx, vy], &dir).unwrap();
+    let dx = test_value(diff(&mut g, f, vx));
+    let tangent = test_value(jvp(&mut g, f, &[vx, vy], &dir));
     for derivative in [dx, tangent] {
-        assert_eq!(g.eval(derivative, &[-2.0, 0.0]).unwrap(), -4.0);
+        assert_eq!(test_value(g.eval(derivative, &[-2.0, 0.0])), -4.0);
     }
 }
 
@@ -263,32 +271,32 @@ fn symbolic_diff_matches_dual_oracle_and_catches_planted_bugs() {
     let f_id = f.id();
     let mut g = s.into_graph();
 
-    let df_dx = diff(&mut g, f_id, vx).expect("diff wrt x");
-    let df_dx_simp = simplify(&mut g, df_dx).expect("simplify df_dx");
-    let df_dy = diff(&mut g, f_id, vy).expect("diff wrt y");
-    let df_dy_simp = simplify(&mut g, df_dy).expect("simplify df_dy");
+    let df_dx = test_value(diff(&mut g, f_id, vx));
+    let df_dx_simp = test_value(simplify(&mut g, df_dx));
+    let df_dy = test_value(diff(&mut g, f_id, vy));
+    let df_dy_simp = test_value(simplify(&mut g, df_dy));
 
     for &(xv, yv) in &[(0.5, 1.2), (1.7, -0.4), (-0.8, 2.1), (2.3, 0.9)] {
         let env = [xv, yv];
-        let oracle_x = eval_dual(&g, f_id, &env, vx).expect("dual x");
-        let sym_x = g.eval(df_dx, &env).expect("eval df_dx");
-        let simp_x = g.eval(df_dx_simp, &env).expect("eval simplified df_dx");
+        let oracle_x = test_value(eval_dual(&g, f_id, &env, vx));
+        let sym_x = test_value(g.eval(df_dx, &env));
+        let simp_x = test_value(g.eval(df_dx_simp, &env));
         assert!(close(sym_x, oracle_x.deriv, 1e-11), "sym_x={sym_x} vs dual={}", oracle_x.deriv);
         assert!(close(simp_x, oracle_x.deriv, 1e-11), "simp_x={simp_x} vs dual={}", oracle_x.deriv);
 
-        let oracle_y = eval_dual(&g, f_id, &env, vy).expect("dual y");
-        let sym_y = g.eval(df_dy, &env).expect("eval df_dy");
-        let simp_y = g.eval(df_dy_simp, &env).expect("eval simplified df_dy");
+        let oracle_y = test_value(eval_dual(&g, f_id, &env, vy));
+        let sym_y = test_value(g.eval(df_dy, &env));
+        let simp_y = test_value(g.eval(df_dy_simp, &env));
         assert!(close(sym_y, oracle_y.deriv, 1e-11), "sym_y={sym_y} vs dual={}", oracle_y.deriv);
         assert!(close(simp_y, oracle_y.deriv, 1e-11), "simp_y={simp_y} vs dual={}", oracle_y.deriv);
     }
 
     // Planted-bug oracle controls (rule 43 `dst-not-review`): both planted bugs MUST be caught!
     for plant in [AlgebraPlant::WrongSinDeriv, AlgebraPlant::WrongQuotientSign] {
-        let buggy = diff_with_plant(&mut g, f_id, vx, plant).expect("buggy diff");
+        let buggy = test_value(diff_with_plant(&mut g, f_id, vx, plant));
         let env = [0.7, 1.1];
-        let oracle = eval_dual(&g, f_id, &env, vx).expect("dual");
-        let got = g.eval(buggy, &env).expect("eval buggy");
+        let oracle = test_value(eval_dual(&g, f_id, &env, vx));
+        let got = test_value(g.eval(buggy, &env));
         assert!(
             !close(got, oracle.deriv, 1e-6),
             "oracle failed to catch planted bug {plant:?}: got={got}, oracle={}",
@@ -414,18 +422,18 @@ fn egraph_simplifies_trig_log_and_factoring_identities() {
     let (trig_id, logexp_id, fac_id, x_id) = (trig.id(), logexp.id(), factored.id(), x.id());
     let mut g = s.into_graph();
 
-    let trig_s = simplify(&mut g, trig_id).expect("simplify trig");
-    assert_eq!(g.node(trig_s).unwrap().as_const(), Some(1.0));
+    let trig_s = test_value(simplify(&mut g, trig_id));
+    assert_eq!(test_value(g.node(trig_s)).as_const(), Some(1.0));
 
-    let logexp_s = simplify(&mut g, logexp_id).expect("simplify ln(exp)");
+    let logexp_s = test_value(simplify(&mut g, logexp_id));
     assert_eq!(logexp_s, x_id);
 
-    let fac_before = expr_cost(&g, fac_id).unwrap();
-    let fac_s = simplify(&mut g, fac_id).expect("simplify factor");
-    let fac_after = expr_cost(&g, fac_s).unwrap();
+    let fac_before = test_value(expr_cost(&g, fac_id));
+    let fac_s = test_value(simplify(&mut g, fac_id));
+    let fac_after = test_value(expr_cost(&g, fac_s));
     assert!(fac_after < fac_before, "expected factoring to lower cost: {fac_before} -> {fac_after}");
     let env = [0.0, 2.5, 3.0, 4.0];
-    assert!(close(g.eval(fac_id, &env).unwrap(), g.eval(fac_s, &env).unwrap(), 1e-12));
+    assert!(close(test_value(g.eval(fac_id, &env)), test_value(g.eval(fac_s, &env)), 1e-12));
 }
 
 #[test]
@@ -435,23 +443,23 @@ fn solver_accepts_small_coefficients_and_rejects_lost_roots() {
     let square = g.mul(x, x);
     let lhs = g.add(square, x);
     let rhs = g.lit(1e-8);
-    let Solution::Two(a, b) = solve_for(&mut g, lhs, rhs, vx).unwrap() else {
+    let Solution::Two(a, b) = test_value(solve_for(&mut g, lhs, rhs, vx)) else {
         panic!("expected two roots for x² + x = 1e-8");
     };
     assert_ne!(a, b);
     for root in [a, b] {
-        let value = g.eval(root, &[]).unwrap();
-        assert!(close(g.eval(lhs, &[value]).unwrap(), 1e-8, 1e-15));
+        let value = test_value(g.eval(root, &[]));
+        assert!(close(test_value(g.eval(lhs, &[value])), 1e-8, 1e-15));
     }
 
     let half = g.lit(0.5);
     let power = g.pow(x, half);
     let tiny = g.lit(1e-200);
-    assert_eq!(solve_for(&mut g, power, tiny, vx).unwrap(), Solution::Unsupported);
+    assert_eq!(test_value(solve_for(&mut g, power, tiny, vx)), Solution::Unsupported);
     let large = g.lit(1e20);
     let sum = g.add(x, large);
     let one = g.lit(1.0);
-    assert_eq!(solve_for(&mut g, sum, one, vx).unwrap(), Solution::Unsupported);
+    assert_eq!(test_value(solve_for(&mut g, sum, one, vx)), Solution::Unsupported);
 }
 
 #[test]
@@ -473,25 +481,25 @@ fn symbolic_solver_solves_linear_quadratic_and_transcendental_equations() {
     let (lin_l, quad_l, z_id, exp_l, y_id) = (lin_lhs.id(), quad_lhs.id(), zero.id(), exp_lhs.id(), y.id());
     let mut g = s.into_graph();
 
-    let Solution::Exact(lin_sol) = solve_for(&mut g, lin_l, y_id, vx).expect("linear") else {
+    let Solution::Exact(lin_sol) = test_value(solve_for(&mut g, lin_l, y_id, vx)) else {
         panic!("expected exact linear solution");
     };
     let env = [0.0, 4.0, 3.0, 19.0]; // a=4, b=3, y=19 -> x=4
-    assert!(close(g.eval(lin_sol, &env).unwrap(), 4.0, 1e-12));
+    assert!(close(test_value(g.eval(lin_sol, &env)), 4.0, 1e-12));
 
-    let Solution::Two(r1, r2) = solve_for(&mut g, quad_l, z_id, vx).expect("quadratic") else {
+    let Solution::Two(r1, r2) = test_value(solve_for(&mut g, quad_l, z_id, vx)) else {
         panic!("expected two quadratic roots");
     };
-    let v1 = g.eval(r1, &env).unwrap();
-    let v2 = g.eval(r2, &env).unwrap();
+    let v1 = test_value(g.eval(r1, &env));
+    let v2 = test_value(g.eval(r2, &env));
     let (lo, hi) = if v1 < v2 { (v1, v2) } else { (v2, v1) };
     assert!(close(lo, 2.0, 1e-12) && close(hi, 3.0, 1e-12), "roots=({v1}, {v2})");
 
-    let Solution::Exact(exp_sol) = solve_for(&mut g, exp_l, y_id, vx).expect("transcendental") else {
+    let Solution::Exact(exp_sol) = test_value(solve_for(&mut g, exp_l, y_id, vx)) else {
         panic!("expected exact transcendental solution");
     };
-    let x_sol = g.eval(exp_sol, &[0.0, 0.0, 0.0, 20.0]).unwrap();
-    let check_lhs = g.eval(exp_l, &[x_sol, 0.0, 0.0, 20.0]).unwrap();
+    let x_sol = test_value(g.eval(exp_sol, &[0.0, 0.0, 0.0, 20.0]));
+    let check_lhs = test_value(g.eval(exp_l, &[x_sol, 0.0, 0.0, 20.0]));
     assert!(close(check_lhs, 20.0, 1e-11), "exp(2*x+1)={check_lhs} != 20.0");
 }
 
@@ -505,25 +513,25 @@ fn grad_hessian_taylor_and_rust_ssa_emitter() {
     let sin_x = x.sin().id();
     let mut g = s.into_graph();
 
-    let gr = grad(&mut g, f_id, &[vx, vy]).unwrap();
-    let h = hessian(&mut g, f_id, &[vx, vy]).unwrap();
+    let gr = test_value(grad(&mut g, f_id, &[vx, vy]));
+    let h = test_value(hessian(&mut g, f_id, &[vx, vy]));
     assert_eq!(gr.len(), 2);
     assert_eq!(h.len(), 4);
     // H_00 = d²f/dx² = 2y; H_01 = H_10 = 2x
     let env = [3.0, 5.0];
-    assert!(close(g.eval(h[0], &env).unwrap(), 10.0, 1e-12));
-    assert!(close(g.eval(h[1], &env).unwrap(), 6.0, 1e-12));
-    assert!(close(g.eval(h[2], &env).unwrap(), 6.0, 1e-12));
+    assert!(close(test_value(g.eval(h[0], &env)), 10.0, 1e-12));
+    assert!(close(test_value(g.eval(h[1], &env)), 6.0, 1e-12));
+    assert!(close(test_value(g.eval(h[2], &env)), 6.0, 1e-12));
 
     // Taylor of sin(x) around 0 up to degree 5: x - x^3/6 + x^5/120
     let zero = g.lit(0.0);
-    let t5 = taylor(&mut g, sin_x, vx, zero, 5).unwrap();
+    let t5 = test_value(taylor(&mut g, sin_x, vx, zero, 5));
     let x_small = 0.25;
-    assert!(close(g.eval(t5, &[x_small, 0.0]).unwrap(), blaze_math::sin(x_small), 1e-7));
+    assert!(close(test_value(g.eval(t5, &[x_small, 0.0])), blaze_math::sin(x_small), 1e-7));
 
-    let pretty = format_expr(&g, gr[0]).unwrap();
+    let pretty = test_value(format_expr(&g, gr[0]));
     assert!(!pretty.as_str().is_empty());
-    let rust_code = emit_rust_fn(&g, "d_f_dx", gr[0]).unwrap();
+    let rust_code = test_value(emit_rust_fn(&g, "d_f_dx", gr[0]));
     assert!(rust_code.as_str().contains("pub fn d_f_dx(x: f64, y: f64) -> f64"));
     assert!(rust_code.as_str().contains("let t"));
 }
@@ -540,32 +548,31 @@ fn reverse_mode_symbolic_grad_jacobian_and_multi_output_ssa_with_planted_bug_con
     let (f_id, g_id) = (f.id(), g_fn.id());
     let mut graph = s.into_graph();
 
-    let rev = grad_reverse(&mut graph, f_id, &[vx, vy]).expect("grad_reverse");
-    let jac = jacobian(&mut graph, &[f_id, g_id], &[vx, vy]).expect("jacobian");
+    let rev = test_value(grad_reverse(&mut graph, f_id, &[vx, vy]));
+    let jac = test_value(jacobian(&mut graph, &[f_id, g_id], &[vx, vy]));
     assert_eq!(jac.len(), 4);
 
     let env = [0.8, 1.3];
-    let dual_fx = eval_dual(&graph, f_id, &env, vx).unwrap();
-    let dual_fy = eval_dual(&graph, f_id, &env, vy).unwrap();
-    let dual_gx = eval_dual(&graph, g_id, &env, vx).unwrap();
-    let dual_gy = eval_dual(&graph, g_id, &env, vy).unwrap();
+    let dual_fx = test_value(eval_dual(&graph, f_id, &env, vx));
+    let dual_fy = test_value(eval_dual(&graph, f_id, &env, vy));
+    let dual_gx = test_value(eval_dual(&graph, g_id, &env, vx));
+    let dual_gy = test_value(eval_dual(&graph, g_id, &env, vy));
 
-    assert!(close(graph.eval(rev[0], &env).unwrap(), dual_fx.deriv, 1e-11));
-    assert!(close(graph.eval(rev[1], &env).unwrap(), dual_fy.deriv, 1e-11));
-    assert!(close(graph.eval(jac[0], &env).unwrap(), dual_fx.deriv, 1e-11));
-    assert!(close(graph.eval(jac[1], &env).unwrap(), dual_fy.deriv, 1e-11));
-    assert!(close(graph.eval(jac[2], &env).unwrap(), dual_gx.deriv, 1e-11));
-    assert!(close(graph.eval(jac[3], &env).unwrap(), dual_gy.deriv, 1e-11));
+    assert!(close(test_value(graph.eval(rev[0], &env)), dual_fx.deriv, 1e-11));
+    assert!(close(test_value(graph.eval(rev[1], &env)), dual_fy.deriv, 1e-11));
+    assert!(close(test_value(graph.eval(jac[0], &env)), dual_fx.deriv, 1e-11));
+    assert!(close(test_value(graph.eval(jac[1], &env)), dual_fy.deriv, 1e-11));
+    assert!(close(test_value(graph.eval(jac[2], &env)), dual_gx.deriv, 1e-11));
+    assert!(close(test_value(graph.eval(jac[3], &env)), dual_gy.deriv, 1e-11));
 
     // Planted-bug control: overwriting instead of accumulating fan-out adjoints MUST fail the oracle!
-    let buggy = grad_reverse_with_plant(
+    let buggy = test_value(grad_reverse_with_plant(
         &mut graph,
         f_id,
         &[vx, vy],
         AlgebraPlant::WrongReverseAdjointAccum,
-    )
-    .expect("buggy reverse");
-    let buggy_dx = graph.eval(buggy[0], &env).unwrap();
+    ));
+    let buggy_dx = test_value(graph.eval(buggy[0], &env));
     assert!(
         !close(buggy_dx, dual_fx.deriv, 1e-6),
         "oracle failed to catch WrongReverseAdjointAccum: got={buggy_dx}, oracle={}",
@@ -573,7 +580,7 @@ fn reverse_mode_symbolic_grad_jacobian_and_multi_output_ssa_with_planted_bug_con
     );
 
     // Multi-output CSE SSA emission shares forward + reverse subexpressions in one function!
-    let multi = emit_rust_multi_fn(&graph, "f_and_grad", &[f_id, rev[0], rev[1]]).unwrap();
+    let multi = test_value(emit_rust_multi_fn(&graph, "f_and_grad", &[f_id, rev[0], rev[1]]));
     assert!(multi.as_str().contains("pub fn f_and_grad(x: f64, y: f64) -> [f64; 3]"));
     assert!(multi.as_str().contains("[t"));
 }
@@ -581,9 +588,9 @@ fn reverse_mode_symbolic_grad_jacobian_and_multi_output_ssa_with_planted_bug_con
 #[test]
 fn exact_poly_cancellation_gcd_rational_reduction_and_solver() {
     // 1. Exact rational arithmetic (1/3 + 1/6 == 1/2 with zero float drift).
-    let one_third = Rat::new(1, 3).unwrap();
-    let one_sixth = Rat::new(1, 6).unwrap();
-    assert_eq!(one_third.checked_add(one_sixth).unwrap(), Rat::new(1, 2).unwrap());
+    let one_third = test_value(Rat::new(1, 3));
+    let one_sixth = test_value(Rat::new(1, 6));
+    assert_eq!(test_value(one_third.checked_add(one_sixth)), test_value(Rat::new(1, 2)));
 
     // 2. Multivariate binomial identity: (x + y)^3 - (x^3 + 3*x^2*y + 3*x*y^2 + y^3) == 0 exactly!
     let s = SymScope::new_in(heap());
@@ -607,21 +614,21 @@ fn exact_poly_cancellation_gcd_rational_reduction_and_solver() {
 
     let mut g = s.into_graph();
 
-    let cancelled = simplify_poly_expr(&mut g, diff_id).expect("binomial cancel");
-    assert_eq!(g.node(cancelled).unwrap().as_const(), Some(0.0));
+    let cancelled = test_value(simplify_poly_expr(&mut g, diff_id));
+    assert_eq!(test_value(g.node(cancelled)).as_const(), Some(0.0));
 
-    let reduced = simplify_poly_expr(&mut g, rat_fn_id).expect("rational gcd cancel");
+    let reduced = test_value(simplify_poly_expr(&mut g, rat_fn_id));
     // Must no longer have a Div node at the root, and must agree with x^2 - 4x + 3 everywhere,
     // including at the removable singularity x = 2 (value = 4 - 8 + 3 = -1)!
-    assert!(!matches!(g.node(reduced).unwrap(), crate::Op::Div(_, _)));
-    assert!(close(g.eval(reduced, &[2.0, 0.0]).unwrap(), -1.0, 1e-12));
-    assert!(close(g.eval(reduced, &[5.0, 0.0]).unwrap(), 8.0, 1e-12));
+    assert!(!matches!(test_value(g.node(reduced)), crate::Op::Div(_, _)));
+    assert!(close(test_value(g.eval(reduced, &[2.0, 0.0])), -1.0, 1e-12));
+    assert!(close(test_value(g.eval(reduced, &[5.0, 0.0])), 8.0, 1e-12));
 
-    let Solution::Two(r1, r2) = solve_for(&mut g, eq_lhs, eq_rhs, vx).expect("solve nested poly") else {
+    let Solution::Two(r1, r2) = test_value(solve_for(&mut g, eq_lhs, eq_rhs, vx)) else {
         panic!("expected two roots for nested polynomial");
     };
-    let v1 = g.eval(r1, &[0.0, 0.0]).unwrap();
-    let v2 = g.eval(r2, &[0.0, 0.0]).unwrap();
+    let v1 = test_value(g.eval(r1, &[0.0, 0.0]));
+    let v2 = test_value(g.eval(r2, &[0.0, 0.0]));
     let (lo, hi) = if v1 < v2 { (v1, v2) } else { (v2, v1) };
     assert!(close(lo, 2.0, 1e-12) && close(hi, 3.0, 1e-12), "roots=({v1}, {v2})");
 }
@@ -634,21 +641,22 @@ fn blaze_sim_property_exact_poly_div_gcd_diff_and_planted_bugs() {
         let (vx, _) = g.var("x");
 
         // Build random univariate polynomials `p`, `q`, `r` in Q[x] with small integer coefficients.
-        let draw_poly = |deg: u32, label: &'static str| -> Poly<_> {
+        let draw_poly = |degree: &'static str, label: &'static str| -> Result<Poly<_>, blaze_sim::Broke> {
+            let deg = oracle_value(degree, u32::try_from(t.range(1..3, degree)))?;
             let mut acc = Poly::zero_in(heap());
             for d in 0..=deg {
-                let c = i64::try_from(t.range(0..7, label)).unwrap() - 3;
+                let c = oracle_value("i64::try_from", i64::try_from(t.range(0..7, label)))? - 3;
                 let coeff = if d == deg && c == 0 { 1 } else { c };
-                let x_pow = Poly::var_in(vx, heap()).pow_u32(d).unwrap();
-                let term = x_pow.scale(Rat::from_i64(coeff)).unwrap();
-                acc = acc.add(&term).unwrap();
+                let x_pow = oracle_value("pow_u32", Poly::var_in(vx, heap()).pow_u32(d))?;
+                let term = oracle_value("x_pow.scale", x_pow.scale(Rat::from_i64(coeff)))?;
+                acc = oracle_value("acc.add", acc.add(&term))?;
             }
-            acc
+            Ok(acc)
         };
 
-        let p = draw_poly(u32::try_from(t.range(1..3, "deg_p")).unwrap(), "cp");
-        let q = draw_poly(u32::try_from(t.range(1..3, "deg_q")).unwrap(), "cq");
-        let r = draw_poly(u32::try_from(t.range(1..3, "deg_r")).unwrap(), "cr");
+        let p = draw_poly("deg_p", "cp")?;
+        let q = draw_poly("deg_q", "cq")?;
+        let r = draw_poly("deg_r", "cr")?;
 
         // 1. Exact division round-trip: (p * r) / r == (p, 0).
         let pr = oracle_value("mul", p.mul(&r))?;
@@ -676,8 +684,8 @@ fn blaze_sim_property_exact_poly_div_gcd_diff_and_planted_bugs() {
         }
         let d_pr = oracle_value("poly diff", pr.diff(vx))?;
         let dual = oracle_value("eval_dual", eval_dual(&g, pr_expr, &[1.5], vx))?;
-        let exact_d = oracle_value("eval_rat", d_pr.eval_rat(&[Rat::new(3, 2).unwrap()]))?
-            .to_f64();
+        let point = oracle_value("Rat::new", Rat::new(3, 2))?;
+        let exact_d = oracle_value("eval_rat", d_pr.eval_rat(&[point]))?.to_f64();
         if !close(exact_d, dual.deriv, 1e-10) {
             return Err(blaze_sim::Broke::Oracle("Poly::diff != Dual tangent".into()));
         }
@@ -688,16 +696,16 @@ fn blaze_sim_property_exact_poly_div_gcd_diff_and_planted_bugs() {
     let mut g = ExprGraph::new_in(heap());
     let (vx, _) = g.var("x");
     let x = Poly::var_in(vx, heap());
-    let p1 = x.mul(&x).unwrap().sub(&Poly::constant_in(Rat::ONE, heap())).unwrap(); // x^2 - 1
-    let p2 = x.sub(&Poly::constant_in(Rat::ONE, heap())).unwrap(); // x - 1
-    let buggy_gcd = p1.gcd_univariate_with_plant(&p2, vx, PolyPlant::WrongGcdRemainder).unwrap();
-    let (_, rem) = p2.div_rem_univariate(&buggy_gcd, vx).unwrap();
+    let p1 = test_value(test_value(x.mul(&x)).sub(&Poly::constant_in(Rat::ONE, heap()))); // x^2 - 1
+    let p2 = test_value(x.sub(&Poly::constant_in(Rat::ONE, heap()))); // x - 1
+    let buggy_gcd = test_value(p1.gcd_univariate_with_plant(&p2, vx, PolyPlant::WrongGcdRemainder));
+    let (_, rem) = test_value(p2.div_rem_univariate(&buggy_gcd, vx));
     assert!(!rem.is_zero(), "oracle failed to catch WrongGcdRemainder");
 
     let x2_expr = poly_to_expr(&mut g, &p1);
-    let buggy_diff = p1.diff_with_plant(vx, PolyPlant::WrongPolyDiffCoeff).unwrap();
-    let dual = eval_dual(&g, x2_expr, &[3.0], vx).unwrap();
-    let got = buggy_diff.eval_f64(&[3.0]).unwrap();
+    let buggy_diff = test_value(p1.diff_with_plant(vx, PolyPlant::WrongPolyDiffCoeff));
+    let dual = test_value(eval_dual(&g, x2_expr, &[3.0], vx));
+    let got = test_value(buggy_diff.eval_f64(&[3.0]));
     assert!(!close(got, dual.deriv, 1e-6), "oracle failed to catch WrongPolyDiffCoeff");
 }
 
@@ -732,25 +740,25 @@ fn select_relu_max_min_clamp_forward_reverse_and_comptime_match_dual_oracle() {
 
     // Forward diff + reverse-mode grad + e-graph simplification must all agree with Dual oracle
     // on points across multiple branches!
-    let df_dx = diff(&mut g, fid, vx).unwrap();
-    let df_dy = diff(&mut g, fid, vy).unwrap();
-    let rev = grad_reverse(&mut g, fid, &[vx, vy]).unwrap();
-    let simp_f = simplify(&mut g, fid).unwrap();
-    let simp_dx = simplify(&mut g, df_dx).unwrap();
+    let df_dx = test_value(diff(&mut g, fid, vx));
+    let df_dy = test_value(diff(&mut g, fid, vy));
+    let rev = test_value(grad_reverse(&mut g, fid, &[vx, vy]));
+    let simp_f = test_value(simplify(&mut g, fid));
+    let simp_dx = test_value(simplify(&mut g, df_dx));
 
     for env in [[0.4, 1.5], [-0.5, 1.2], [2.5, -0.7], [-2.0, -0.3]] {
-        let dual_x = eval_dual(&g, fid, &env, vx).unwrap();
-        let dual_y = eval_dual(&g, fid, &env, vy).unwrap();
-        assert!(close(g.eval(simp_f, &env).unwrap(), dual_x.val, 1e-12));
-        assert!(close(g.eval(df_dx, &env).unwrap(), dual_x.deriv, 1e-12));
-        assert!(close(g.eval(df_dy, &env).unwrap(), dual_y.deriv, 1e-12));
-        assert!(close(g.eval(rev[0], &env).unwrap(), dual_x.deriv, 1e-12));
-        assert!(close(g.eval(rev[1], &env).unwrap(), dual_y.deriv, 1e-12));
-        assert!(close(g.eval(simp_dx, &env).unwrap(), dual_x.deriv, 1e-12));
+        let dual_x = test_value(eval_dual(&g, fid, &env, vx));
+        let dual_y = test_value(eval_dual(&g, fid, &env, vy));
+        assert!(close(test_value(g.eval(simp_f, &env)), dual_x.val, 1e-12));
+        assert!(close(test_value(g.eval(df_dx, &env)), dual_x.deriv, 1e-12));
+        assert!(close(test_value(g.eval(df_dy, &env)), dual_y.deriv, 1e-12));
+        assert!(close(test_value(g.eval(rev[0], &env)), dual_x.deriv, 1e-12));
+        assert!(close(test_value(g.eval(rev[1], &env)), dual_y.deriv, 1e-12));
+        assert!(close(test_value(g.eval(simp_dx, &env)), dual_x.deriv, 1e-12));
     }
 
     // Rust SSA emitter produces real `if ... > 0.0_f64 { ... } else { ... }`.
-    let code = emit_rust_fn(&g, "piecewise", fid).unwrap();
+    let code = test_value(emit_rust_fn(&g, "piecewise", fid));
     assert!(code.as_str().contains("> 0.0_f64"), "expected select branch in:\n{}", code.as_str());
 }
 
@@ -797,17 +805,17 @@ fn declarative_custom_rewrite_rules_simplify_domain_identities() {
     let eid = e.id();
     let mut g = s.into_graph();
 
-    let cost_before = expr_cost(&g, eid).unwrap();
-    let (simp, _stats) = simplify_with_rules(&mut g, eid, SimplifyOpts::default(), RULES).unwrap();
-    let cost_after = expr_cost(&g, simp).unwrap();
+    let cost_before = test_value(expr_cost(&g, eid));
+    let (simp, _stats) = test_value(simplify_with_rules(&mut g, eid, SimplifyOpts::default(), RULES));
+    let cost_after = test_value(expr_cost(&g, simp));
     assert!(
         cost_after < cost_before,
         "expected custom rules to reduce cost ({cost_before} -> {cost_after}): {}",
-        format_expr(&g, simp).unwrap().as_str()
+        test_value(format_expr(&g, simp)).as_str()
     );
     // Semantic equality across sample points!
     for env in [[1.2, 2.3], [0.5, 4.1], [3.0, 0.7]] {
-        assert!(close(g.eval(eid, &env).unwrap(), g.eval(simp, &env).unwrap(), 1e-12));
+        assert!(close(test_value(g.eval(eid, &env)), test_value(g.eval(simp, &env)), 1e-12));
     }
 }
 
@@ -825,12 +833,14 @@ fn symbolic_linear_system_and_exact_newton_raphson_solver() {
     let (_, u) = g.var("u");
     let (_, v) = g.var("v");
 
-    let sol = solve_linear_system(&mut g, &[a, b, c, d], &[u, v], 2).unwrap().expect("non-singular");
+    let Some(sol) = test_value(solve_linear_system(&mut g, &[a, b, c, d], &[u, v], 2)) else {
+        panic!("non-singular");
+    };
     assert_eq!(sol.len(), 2);
     // Test with a=2, b=1, c=5, d=3 (det = 1), u=4, v=11 => x=1, y=2
     let env = [2.0, 1.0, 5.0, 3.0, 4.0, 11.0];
-    let x_val = g.eval(sol[0], &env).unwrap();
-    let y_val = g.eval(sol[1], &env).unwrap();
+    let x_val = test_value(g.eval(sol[0], &env));
+    let y_val = test_value(g.eval(sol[1], &env));
     assert!(close(x_val, 1.0, 1e-12), "x={x_val}");
     assert!(close(y_val, 2.0, 1e-12), "y={y_val}");
 
@@ -845,10 +855,12 @@ fn symbolic_linear_system_and_exact_newton_raphson_solver() {
         g.lit(-2.0), g.lit(1.0), g.lit(2.0),
     ];
     let rhs3 = [g.lit(8.0), g.lit(-11.0), g.lit(-3.0)];
-    let sol3 = solve_linear_system(&mut g, &mat3, &rhs3, 3).unwrap().expect("non-singular 3x3");
-    assert!(close(g.eval(sol3[0], &env).unwrap(), 2.0, 1e-12));
-    assert!(close(g.eval(sol3[1], &env).unwrap(), 3.0, 1e-12));
-    assert!(close(g.eval(sol3[2], &env).unwrap(), -1.0, 1e-12));
+    let Some(sol3) = test_value(solve_linear_system(&mut g, &mat3, &rhs3, 3)) else {
+        panic!("non-singular 3x3");
+    };
+    assert!(close(test_value(g.eval(sol3[0], &env)), 2.0, 1e-12));
+    assert!(close(test_value(g.eval(sol3[1], &env)), 3.0, 1e-12));
+    assert!(close(test_value(g.eval(sol3[2], &env)), -1.0, 1e-12));
 
     // 3. Exact symbolic Newton-Raphson:
     //    (a) x^3 - 2 = 0  =>  2^(1/3)
@@ -858,18 +870,18 @@ fn symbolic_linear_system_and_exact_newton_raphson_solver() {
     let c2 = g2.lit(2.0);
     let x3 = g2.pow(ex, c3);
     let f_cbrt = g2.sub(x3, c2);
-    let step_expr = newton_step(&mut g2, f_cbrt, vx).unwrap();
+    let step_expr = test_value(newton_step(&mut g2, f_cbrt, vx));
     // One Newton step from x0 = 1.0 for x^3 - 2 is 1 - (-1)/3 = 4/3.
-    assert!(close(g2.eval(step_expr, &[1.0]).unwrap(), 4.0 / 3.0, 1e-12));
+    assert!(close(test_value(g2.eval(step_expr, &[1.0])), 4.0 / 3.0, 1e-12));
 
-    let res = eval_newton(&mut g2, f_cbrt, vx, &[0.0], 1.5, NewtonOpts::default()).unwrap();
+    let res = test_value(eval_newton(&mut g2, f_cbrt, vx, &[0.0], 1.5, NewtonOpts::default()));
     assert!(res.converged);
     assert!(close(res.root * res.root * res.root, 2.0, 1e-12), "root={}", res.root);
 
     //    (b) Transcendental Dottie number: cos(x) - x = 0  =>  0.7390851332151607...
     let cos_x = g2.cos(ex);
     let f_dottie = g2.sub(cos_x, ex);
-    let dottie = eval_newton(&mut g2, f_dottie, vx, &[0.0], 0.5, NewtonOpts::default()).unwrap();
+    let dottie = test_value(eval_newton(&mut g2, f_dottie, vx, &[0.0], 0.5, NewtonOpts::default()));
     assert!(dottie.converged);
     assert!(close(blaze_math::cos(dottie.root), dottie.root, 1e-12), "dottie={}", dottie.root);
 }
@@ -885,19 +897,19 @@ fn interval_dead_branch_pruning_ieee_exact_mode_and_cpu_fma_fusion() {
 
     // x in [2, 5] (> 0), y in [-4, -1] (< 0):
     //   relu(x) -> x, relu(y) -> 0, abs(x) -> x, x / x -> 1  =>  2*x + 1
-    let bounds = [Interval::new(2.0, 5.0).unwrap(), Interval::new(-4.0, -1.0).unwrap()];
-    let iv = eval_interval(&g, expr, &bounds).unwrap();
+    let bounds = [test_value(Interval::new(2.0, 5.0)), test_value(Interval::new(-4.0, -1.0))];
+    let iv = test_value(eval_interval(&g, expr, &bounds));
     for env in [[2.0, -4.0], [3.5, -2.5], [5.0, -1.0]] {
-        let v = g.eval(expr, &env).unwrap();
+        let v = test_value(g.eval(expr, &env));
         assert!(iv.contains(v), "interval {iv:?} failed to enclose {v}");
     }
-    let pruned = prune_branches(&mut g, expr, &bounds).unwrap();
-    let simp = simplify(&mut g, pruned).unwrap();
-    let txt = format_expr(&g, simp).unwrap();
+    let pruned = test_value(prune_branches(&mut g, expr, &bounds));
+    let simp = test_value(simplify(&mut g, pruned));
+    let txt = test_value(format_expr(&g, simp));
     assert!(!txt.as_str().contains("select"), "dead select remained: {}", txt.as_str());
     assert!(!txt.as_str().contains("abs"), "signed abs remained: {}", txt.as_str());
     for env in [[2.0, -4.0], [3.5, -2.5], [5.0, -1.0]] {
-        assert!(close(g.eval(expr, &env).unwrap(), g.eval(simp, &env).unwrap(), 1e-12));
+        assert!(close(test_value(g.eval(expr, &env)), test_value(g.eval(simp, &env)), 1e-12));
     }
 
     // 2. RewriteMode::IeeeExact must NOT apply `x / x -> 1`, while still simplifying `x * 1 -> x`:
@@ -905,11 +917,11 @@ fn interval_dead_branch_pruning_ieee_exact_mode_and_cpu_fma_fusion() {
     let (_, ex) = g2.var("x");
     let x_div_x = g2.div(ex, ex);
     let ieee_opts = SimplifyOpts { mode: RewriteMode::IeeeExact, ..SimplifyOpts::default() };
-    let (ieee_out, _) = simplify_with(&mut g2, x_div_x, ieee_opts).unwrap();
-    assert!(matches!(g2.node(ieee_out).unwrap(), Op::Div(_, _)), "IeeeExact must preserve x / x");
+    let (ieee_out, _) = test_value(simplify_with(&mut g2, x_div_x, ieee_opts));
+    assert!(matches!(test_value(g2.node(ieee_out)), Op::Div(_, _)), "IeeeExact must preserve x / x");
 
-    let (fast_out, _) = simplify_with(&mut g2, x_div_x, SimplifyOpts::default()).unwrap();
-    assert_eq!(g2.node(fast_out).unwrap().as_const(), Some(1.0));
+    let (fast_out, _) = test_value(simplify_with(&mut g2, x_div_x, SimplifyOpts::default()));
+    assert_eq!(test_value(g2.node(fast_out)).as_const(), Some(1.0));
 
     // 3. CostModel::CpuFma fuses `a * b + c` into `Op::Fma(a, b, c)`!
     let mut g3 = ExprGraph::new_in(heap());
@@ -919,18 +931,18 @@ fn interval_dead_branch_pruning_ieee_exact_mode_and_cpu_fma_fusion() {
     let ab = g3.mul(ea, eb);
     let ab_c = g3.add(ab, ec);
     let fma_opts = SimplifyOpts { cost_model: CostModel::CpuFma, ..SimplifyOpts::default() };
-    let (fused, _) = simplify_with(&mut g3, ab_c, fma_opts).unwrap();
-    assert!(matches!(g3.node(fused).unwrap(), Op::Fma(_, _, _)), "expected Fma fusion");
+    let (fused, _) = test_value(simplify_with(&mut g3, ab_c, fma_opts));
+    assert!(matches!(test_value(g3.node(fused)), Op::Fma(_, _, _)), "expected Fma fusion");
     assert!(
-        expr_cost_with(&g3, fused, CostModel::CpuFma).unwrap()
-            < expr_cost_with(&g3, ab_c, CostModel::CpuFma).unwrap()
+        test_value(expr_cost_with(&g3, fused, CostModel::CpuFma))
+            < test_value(expr_cost_with(&g3, ab_c, CostModel::CpuFma))
     );
-    let code = emit_rust_fn(&g3, "fused_mac", fused).unwrap();
+    let code = test_value(emit_rust_fn(&g3, "fused_mac", fused));
     assert!(code.as_str().contains("blaze_math::mul_add"), "expected mul_add in:\n{}", code.as_str());
     // Differentiate Fma and check against Dual oracle:
-    let df_da = diff(&mut g3, fused, va).unwrap();
-    let dual = eval_dual(&g3, fused, &[2.0, 3.5, -1.2], va).unwrap();
-    assert!(close(g3.eval(df_da, &[2.0, 3.5, -1.2]).unwrap(), dual.deriv, 1e-12));
+    let df_da = test_value(diff(&mut g3, fused, va));
+    let dual = test_value(eval_dual(&g3, fused, &[2.0, 3.5, -1.2], va));
+    assert!(close(test_value(g3.eval(df_da, &[2.0, 3.5, -1.2])), dual.deriv, 1e-12));
 }
 
 #[test]
@@ -947,13 +959,13 @@ fn jvp_hvp_and_active_vars_sparsity_match_full_hessian_oracle() {
     let dir = [dx.id(), dy.id(), dz.id()];
     let mut g = s.into_graph();
 
-    let active = active_vars(&g, f, 3).unwrap();
+    let active = test_value(active_vars(&g, f, 3));
     assert_eq!(active.as_slice(), &[true, true, false]);
 
-    let directional = jvp(&mut g, f, &[vx, vy, vz], &dir).unwrap();
-    let hv = hvp(&mut g, f, &[vx, vy, vz], &dir).unwrap();
-    let h = hessian(&mut g, f, &[vx, vy, vz]).unwrap();
-    let grad_f = grad_reverse(&mut g, f, &[vx, vy, vz]).unwrap();
+    let directional = test_value(jvp(&mut g, f, &[vx, vy, vz], &dir));
+    let hv = test_value(hvp(&mut g, f, &[vx, vy, vz], &dir));
+    let h = test_value(hessian(&mut g, f, &[vx, vy, vz]));
+    let grad_f = test_value(grad_reverse(&mut g, f, &[vx, vy, vz]));
 
     let env = [0.7, -1.3, 42.0, 0.4, -0.9, 1.5];
     let v = [env[3], env[4], env[5]];
@@ -961,20 +973,20 @@ fn jvp_hvp_and_active_vars_sparsity_match_full_hessian_oracle() {
     // Verify jvp == grad(f) · v
     let mut expected_jvp = 0.0;
     for i in 0..3 {
-        expected_jvp += g.eval(grad_f[i], &env).unwrap() * v[i];
+        expected_jvp += test_value(g.eval(grad_f[i], &env)) * v[i];
     }
-    assert!(close(g.eval(directional, &env).unwrap(), expected_jvp, 1e-11));
+    assert!(close(test_value(g.eval(directional, &env)), expected_jvp, 1e-11));
 
     // Verify hvp[i] == sum_j H[i, j] * v[j]
     for i in 0..3 {
         let mut expected_hi = 0.0;
         for j in 0..3 {
-            expected_hi += g.eval(h[i * 3 + j], &env).unwrap() * v[j];
+            expected_hi += test_value(g.eval(h[i * 3 + j], &env)) * v[j];
         }
-        let got_hi = g.eval(hv[i], &env).unwrap();
+        let got_hi = test_value(g.eval(hv[i], &env));
         assert!(close(got_hi, expected_hi, 1e-11), "hvp[{i}]: {got_hi} vs {expected_hi}");
     }
-    assert_eq!(g.eval(hv[2], &env).unwrap(), 0.0);
+    assert_eq!(test_value(g.eval(hv[2], &env)), 0.0);
 }
 
 #[test]
@@ -1038,9 +1050,9 @@ fn declarative_rules_table_drives_egraph_and_exports_lean4_obligations() {
     let e = (x.exp() * y.exp() + x.ln() + y.ln()).id();
     let mut g = s.into_graph();
     let rules = standard_rewrite_rules(RewriteMode::FastMath, heap());
-    let (simp, stats) = simplify_with_rules(&mut g, e, SimplifyOpts::default(), rules.as_slice()).unwrap();
+    let (simp, stats) = test_value(simplify_with_rules(&mut g, e, SimplifyOpts::default(), rules.as_slice()));
     assert!(stats.cost_after < stats.cost_before);
-    assert!(close(g.eval(e, &[1.3, 2.7]).unwrap(), g.eval(simp, &[1.3, 2.7]).unwrap(), 1e-12));
+    assert!(close(test_value(g.eval(e, &[1.3, 2.7])), test_value(g.eval(simp, &[1.3, 2.7])), 1e-12));
 
     // 2. And exports a complete Lean 4 proof-obligation module with AllSound witness fields:
     let lean = export_lean_theorems(STANDARD_REWRITE_RULES, DERIV_RULES, heap());
@@ -1079,20 +1091,20 @@ fn quotient_derivatives_avoid_squaring_extreme_divisors() {
     let (vx, x) = g.var("x");
     let (vy, y) = g.var("y");
     let quotient = g.div(x, y);
-    let dx = diff(&mut g, quotient, vx).unwrap();
-    let dy = diff(&mut g, quotient, vy).unwrap();
-    let reverse = grad_reverse(&mut g, quotient, &[vx, vy]).unwrap();
+    let dx = test_value(diff(&mut g, quotient, vx));
+    let dy = test_value(diff(&mut g, quotient, vy));
+    let reverse = test_value(grad_reverse(&mut g, quotient, &[vx, vy]));
     let env = [f64::from_bits(1), 1e-310];
     let expected = -(env[0] / env[1]) / env[1];
     assert!(expected.is_finite());
-    assert_eq!(g.eval(reverse[1], &env).unwrap(), expected);
+    assert_eq!(test_value(g.eval(reverse[1], &env)), expected);
     for v in [1e-200, 1e200] {
         let env = [v, v];
         for (var, derivative, adjoint, sign) in [(vx, dx, reverse[0], 1.0), (vy, dy, reverse[1], -1.0)] {
             let expected = sign / v;
-            assert_eq!(g.eval(derivative, &env).unwrap(), expected);
-            assert_eq!(g.eval(adjoint, &env).unwrap(), expected);
-            assert_eq!(eval_dual(&g, quotient, &env, var).unwrap().deriv, expected);
+            assert_eq!(test_value(g.eval(derivative, &env)), expected);
+            assert_eq!(test_value(g.eval(adjoint, &env)), expected);
+            assert_eq!(test_value(eval_dual(&g, quotient, &env, var)).deriv, expected);
         }
     }
 }
@@ -1105,10 +1117,11 @@ fn linear_solver_prefers_a_known_well_scaled_pivot() {
     let one = g.lit(1.0);
     let zero = g.lit(0.0);
     for first in [tiny, parameter] {
-        let result = solve_linear_system(&mut g, &[first, one, one, zero], &[one, one], 2)
-            .unwrap().expect("invertible even when the first entry is zero");
-        assert_eq!(g.eval(result[0], &[0.0]).unwrap(), 1.0);
-        assert_eq!(g.eval(result[1], &[0.0]).unwrap(), 1.0);
+        let Some(result) = test_value(solve_linear_system(&mut g, &[first, one, one, zero], &[one, one], 2)) else {
+            panic!("invertible even when the first entry is zero");
+        };
+        assert_eq!(test_value(g.eval(result[0], &[0.0])), 1.0);
+        assert_eq!(test_value(g.eval(result[1], &[0.0])), 1.0);
     }
 }
 
@@ -1121,14 +1134,14 @@ fn newton_accepts_scaled_slopes_and_rejects_unrepresentable_steps() {
     let offset = g.sub(x, one);
     let f = g.mul(offset, tiny);
     let opts = NewtonOpts { max_iters: 1, tol: 0.0 };
-    let result = eval_newton(&mut g, f, vx, &[0.0], 0.0, opts).unwrap();
+    let result = test_value(eval_newton(&mut g, f, vx, &[0.0], 0.0, opts));
     assert!(result.converged);
     assert_eq!(result.root, 1.0);
 
     let huge = g.lit(f64::MAX);
     let scaled = g.mul(x, tiny);
     let unreachable = g.sub(scaled, huge);
-    let result = eval_newton(&mut g, unreachable, vx, &[0.0], 0.0, opts).unwrap();
+    let result = test_value(eval_newton(&mut g, unreachable, vx, &[0.0], 0.0, opts));
     assert!(!result.converged);
     assert_eq!(result.root, 0.0);
     assert_eq!(result.residual, -f64::MAX);
@@ -1141,11 +1154,11 @@ fn quadratic_preserves_the_small_root_and_brackets_cancellation() {
     let square = g.mul(x, x);
     let lhs = g.add(square, x);
     let rhs = g.lit(1e-12);
-    let Solution::Two(first, second) = solve_for(&mut g, lhs, rhs, vx).unwrap() else {
+    let Solution::Two(first, second) = test_value(solve_for(&mut g, lhs, rhs, vx)) else {
         panic!("expected both roots of x² + x = 1e-12");
     };
-    let a = g.eval(first, &[]).unwrap();
-    let b = g.eval(second, &[]).unwrap();
+    let a = test_value(g.eval(first, &[]));
+    let b = test_value(g.eval(second, &[]));
     assert!(close(a * b / -1e-12, 1.0, 1e-14));
     assert!(close(a + b, -1.0, 1e-14));
 }

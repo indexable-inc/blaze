@@ -879,25 +879,31 @@ mod tests {
         // Rule 45: verify macOS WebCore's private dav1d API 7.0.0 symbols are present.
         assert!(load_dav1d().is_some(), "macOS WebCore dav1d API 7.x must be loadable");
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("workspace root");
+        let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2) else {
+            panic!("missing workspace root");
+        };
         let avif = root.join("docs/demo.avif");
         if !avif.is_file() {
             return;
         }
-        let bytes = std::fs::read(&avif).expect("read docs/demo.avif");
-        let seq = parse_avif_sequence(&bytes).expect("parse docs/demo.avif ISOBMFF");
+        let bytes = match std::fs::read(&avif) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("read docs/demo.avif: {error}"),
+        };
+        let Some(seq) = parse_avif_sequence(&bytes) else { panic!("parse docs/demo.avif ISOBMFF") };
         assert_eq!(seq.width, 2560);
         assert_eq!(seq.height, 1440);
         assert!(seq.samples.len() >= 800, "expected full Game of Life sequence, got {}", seq.samples.len());
         // Verify exact 60fps stts timing (~17ms/frame).
-        let delay = seq.samples.first().expect("first AVIF sample").delay_ms;
+        let Some(first) = seq.samples.first() else { panic!("missing first AVIF sample") };
+        let delay = first.delay_ms;
         assert!(delay <= 20, "expected ~17ms 60fps delay, got {delay}ms");
 
-        let mut dec = Dav1dDecoder::new(4).expect("dav1d_open");
+        let Some(mut dec) = Dav1dDecoder::new(4) else { panic!("dav1d_open failed") };
         let dst_w = 1280usize;
         let dst_h = 720usize;
-        let width = usize::try_from(seq.width).expect("source width");
-        let height = usize::try_from(seq.height).expect("source height");
+        let Ok(width) = usize::try_from(seq.width) else { panic!("invalid source width") };
+        let Ok(height) = usize::try_from(seq.height) else { panic!("invalid source height") };
         let x_map: Vec<usize> = (0..dst_w).map(|x| (x * width) / dst_w).collect();
         let y_map: Vec<usize> = (0..dst_h).map(|y| (y * height) / dst_h).collect();
         let mut rgba = vec![0u8; dst_w * dst_h * 4];
@@ -905,8 +911,9 @@ mod tests {
         let n = 60u16;
         let t0 = Instant::now();
         for s in seq.samples.iter().take(usize::from(n)) {
+            let Some(payload) = s.payload(&bytes) else { panic!("AVIF sample outside file") };
             let ok = dec.decode_into_rgba(
-                s.payload(&bytes).expect("AVIF sample within file"),
+                payload,
                 dst_w,
                 dst_h,
                 &x_map,

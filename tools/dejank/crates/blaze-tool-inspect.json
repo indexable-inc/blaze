@@ -53,6 +53,16 @@
       "files": [
         "crates/blaze-tool-inspect/src/inspect_command.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Carry InspectError by value in the private CLI error type and reuse the heap allocator.",
+      "mechanism": "Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-inspect/src/inspect_command.rs",
+        "crates/blaze-tool-inspect/src/main.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

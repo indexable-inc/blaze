@@ -30,7 +30,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String, format_into};
+use blaze_own::String;
 
 use crate::tape::Record;
 
@@ -149,7 +149,6 @@ impl Entry {
 
     /// It could give more than one value, was drawn in at least [`LEAST_CASES`] passing cases,
     /// and gave one value in all of them.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -159,12 +158,14 @@ impl Entry {
 
     /// Its "never varied" line, appended to `out`.
     fn never_varied_into<A: Allocator>(&self, out: &mut String<A>) {
-        format_into!(
+        blaze_own::text::format_into(
             out,
-            "  `{}` never varied ({} cases, always {})\n",
-            self.label,
-            self.cases,
-            self.least
+            format_args!(
+                "  `{}` never varied ({} cases, always {})\n",
+                self.label,
+                self.cases,
+                self.least
+            ),
         );
     }
 }
@@ -193,7 +194,6 @@ impl Default for Tally {
 
 impl Tally {
     /// Empty.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -218,7 +218,6 @@ impl Tally {
     }
 
     /// The cases fed so far.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -319,22 +318,26 @@ impl Tally {
                 let missing = entry.edges_possible & !entry.edges_seen;
                 for kind in 0..MOST_EDGE_KINDS {
                     if missing & kind_bit(kind) != 0 {
-                        format_into!(
+                        blaze_own::text::format_into(
                             out,
-                            "  `{}` never drew edge {} ({} draws)\n",
-                            entry.label,
-                            EDGES.kind_name(kind),
-                            entry.draws
+                            format_args!(
+                                "  `{}` never drew edge {} ({} draws)\n",
+                                entry.label,
+                                EDGES.kind_name(kind),
+                                entry.draws
+                            ),
                         );
                     }
                 }
             }
         }
         if self.past_cap > 0 {
-            format_into!(
+            blaze_own::text::format_into(
                 out,
-                "  {} draws of labels past the tally's first {LABELS} labels were not tallied\n",
-                self.past_cap
+                format_args!(
+                    "  {} draws of labels past the tally's first {LABELS} labels were not tallied\n",
+                    self.past_cap
+                ),
             );
         }
     }
@@ -354,7 +357,6 @@ pub struct Caught {
 
 impl Caught {
     /// Caught only in the last tenth of the cases: a plant the test barely finds.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -367,13 +369,18 @@ impl Caught {
 /// plant is named by `plant`, the name the control's messages give it (`Plant::name`, or a
 /// legacy plant's `Debug` form).
 pub fn plant_lines_into<A: Allocator>(plant: &str, caught: Caught, out: &mut String<A>) {
-    format_into!(out, "  plant {plant}: caught at case {} of {}\n", caught.case, caught.cases);
+    blaze_own::text::format_into(
+        out,
+        format_args!("  plant {plant}: caught at case {} of {}\n", caught.case, caught.cases),
+    );
     if caught.weak() {
-        format_into!(
+        blaze_own::text::format_into(
             out,
-            "  weak: plant {plant} needed {} of {} cases\n",
-            caught.case,
-            caught.cases
+            format_args!(
+                "  weak: plant {plant} needed {} of {} cases\n",
+                caught.case,
+                caught.cases
+            ),
         );
     }
 }
@@ -382,7 +389,7 @@ pub fn plant_lines_into<A: Allocator>(plant: &str, caught: Caught, out: &mut Str
 /// then `lines`; nothing when there are no lines.
 pub fn block<A: Allocator>(place: &str, lines: &str, out: &mut String<A>) {
     if !lines.is_empty() {
-        format_into!(out, "blaze-sim observe: {place}\n{lines}");
+        blaze_own::text::format_into(out, format_args!("blaze-sim observe: {place}\n{lines}"));
     }
 }
 

@@ -391,7 +391,9 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 fn variable_rows_survive_a_large_prefix_and_shrink() {
     let alloc = blaze_own::testing::heap().alloc();
     let big = 268_435_456.0;
-    let mut list = VirtualList::new_variable_in(&[big, 8.0, 8.0, 8.0, 8.0], alloc).expect("list");
+    let Ok(mut list) = VirtualList::new_variable_in(&[big, 8.0, 8.0, 8.0, 8.0], alloc) else {
+        panic!("variable list initialization failed");
+    };
     list.scroll_y = big;
     let visible = list.visible_range(16.0, 0);
     assert_eq!((visible.first_row, visible.count), (1, 2));

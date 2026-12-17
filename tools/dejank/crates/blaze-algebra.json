@@ -140,6 +140,20 @@
     {
       "lane": "H439",
       "summary": "Removed test std linkage and replaced simulation casts with Tape::index and checked conversions. Static review verified the draw ranges and workspace dependencies."
+    },
+    {
+      "lane": "H520",
+      "summary": "Matched fallible test values and propagated simulation errors. Kept allocator-backed public result types unchanged.",
+      "mechanism": "Static audit only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-algebra/src/tests.rs"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "lane": "H520",
+      "summary": "Static audit only. No glob imports, macro_rules! definitions, unwrap/expect calls or numeric as casts remain. All wildcard arms match integers. No builds or tests ran."
     }
   ],
   "open": [],

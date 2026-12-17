@@ -643,7 +643,8 @@ mod macos_app {
             agent: Some(AgentRecord { pid: Some(42), ..AgentRecord::default() }),
         });
         assert!(ActivePty::require_vacant(&source).is_err());
-        let mut destination = Some(ActivePty { block_id: BlockId(2), ..source.take().unwrap() });
+        let Some(active) = source.take() else { panic!("expected active PTY") };
+        let mut destination = Some(ActivePty { block_id: BlockId(2), ..active });
         assert!(ActivePty::managed_agents(&source).is_empty());
         assert_eq!(ActivePty::managed_agents(&destination)[0].pid, Some(42));
         drop(destination.take());
@@ -1111,11 +1112,13 @@ mod macos_app {
         state.set_var("before", Value::Int(1), false);
         state.set_var("after", Value::Int(2), true);
         state.set_var("_", Value::Int(3), false);
-        let bindings = async_bindings("echo $before; ^tool; length; echo $after", &state).unwrap();
+        let Some(bindings) = async_bindings("echo $before; ^tool; length; echo $after", &state) else {
+            panic!("expected worker bindings");
+        };
         let mut worker = EngineState::new("/", &[], alloc);
         bindings.restore(&mut worker);
         for (name, expected) in [("before", 1), ("after", 2), ("_", 3)] {
-            assert!(matches!(&worker.get_var(name).unwrap().value, Value::Int(n) if *n == expected));
+            assert_eq!(worker.get_var(name).map(|slot| &slot.value), Some(&Value::Int(expected)));
         }
     }
 
@@ -1126,7 +1129,9 @@ mod macos_app {
         state.set_var("x", Value::string("named", alloc), false);
         state.set_var("_", Value::string("previous", alloc), false);
         for (line, expected) in [("$x | ^cat", "named"), ("| ^cat", "previous"), ("'' | ^cat", "")] {
-            let bindings = async_bindings(line, &state).unwrap();
+            let Some(bindings) = async_bindings(line, &state) else {
+                panic!("expected worker bindings");
+            };
             let mut worker = EngineState::new("/", &[], alloc);
             bindings.restore(&mut worker);
             let mut machine = blaze_sh::Machine::new(line, worker);
@@ -1148,7 +1153,9 @@ mod macos_app {
         assert!(async_bindings("sleep $duration | length", &state).is_none());
         assert!(async_bindings("^tool | length", &state).is_some());
         let line = "sleep $duration";
-        let bindings = async_bindings(line, &state.fork()).unwrap();
+        let Some(bindings) = async_bindings(line, &state.fork()) else {
+            panic!("expected worker bindings");
+        };
         state.set_var("duration", Value::Int(0), true);
         let mut worker = EngineState::new("/", &[], Alloc::global());
         bindings.restore(&mut worker);
@@ -1210,7 +1217,9 @@ mod macos_app {
                 &mut store, name, PromptInfo::from_cwd("/", "/", before, 0),
                 0, 0, code, BlockBody::Value(Value::Nothing),
             );
-            let block = store.block(id).unwrap();
+            let Some(block) = store.block(id) else {
+                panic!("expected native command block");
+            };
             assert_eq!(block.state_before.last_exit, before);
             assert_eq!(block.state_after.last_exit, code);
             assert_eq!(store.active_state().last_exit, code);
@@ -1237,12 +1246,15 @@ mod macos_app {
         let id = store.record_block(
             "app".to_owned(), PromptInfo::from_cwd("/", "/", 0, 0), state.fork(), state,
             0, 0, 0, BlockBody::Terminal {
-                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc).unwrap(),
+                term: match Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc) {
+                    Ok(term) => term,
+                    Err(error) => panic!("terminal allocation failed: {error:?}"),
+                },
                 running: true, exit_code: None, pid: None,
             },
         );
         assert!(wheel_terminal(&store, id).is_none());
-        let BlockBody::Terminal { term, .. } = &mut store.block_mut(id).unwrap().body else {
+        let Some(BlockBody::Terminal { term, .. }) = store.block_mut(id).map(|block| &mut block.body) else {
             panic!("expected terminal");
         };
         term.feed(b"\x1b[?1000h");

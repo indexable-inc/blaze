@@ -43,7 +43,6 @@ pub enum Access {
 
 impl Access {
     /// Target object accessed by this transition.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -55,7 +54,6 @@ impl Access {
     }
 
     /// Whether this access mutates its target object (`Write` or `AtomicRmw`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -68,7 +66,6 @@ impl Access {
     }
 
     /// Returns `true` iff `self` and `other` access the same [`ObjId`] and at least one mutates it.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -89,7 +86,6 @@ pub struct Event {
 
 impl Event {
     /// Constructs a new [`Event`].
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -99,7 +95,6 @@ impl Event {
     }
 
     /// Returns `true` iff `self` and `other` are dependent (same thread or conflicting accesses).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -148,7 +143,6 @@ pub struct DporConfig {
 
 impl DporConfig {
     /// Sensible bounded defaults (`100_000` traces, depth `256`, `65_536` wakeup-tree nodes).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -159,7 +153,6 @@ impl DporConfig {
 }
 
 impl Default for DporConfig {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -219,7 +212,6 @@ pub enum DporOutcome<V> {
 
 impl<V> DporOutcome<V> {
     /// Exploration statistics regardless of outcome.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -921,8 +913,8 @@ pub fn explore<M: ConcurrentModel>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_own::{Erased, testing::TestHeap};
+    use super::{Access, ConcurrentModel, DporConfig, DporOutcome, ObjId, ThreadId, explore};
+    use blaze_own::{DropWith, Erased, LinearGuard, testing::TestHeap};
 
     struct Claim {
         initially_taken: bool,

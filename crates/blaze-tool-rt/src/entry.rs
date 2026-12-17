@@ -253,14 +253,14 @@ fn run<E: fmt::Debug + fmt::Display>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ArgList, Args, MAX_ARGS, MAX_ARGV_BYTES, MAX_ARG_BYTES, requests_help, validate_args, validate_words};
 
     #[test]
     fn argument_limits_count_empty_words_and_utf8_bytes() {
         static LONG: [u8; MAX_ARG_BYTES + 1] = [b'x'; MAX_ARG_BYTES + 1];
-        let word = core::str::from_utf8(&LONG).expect("ASCII argument");
+        let Ok(word) = core::str::from_utf8(&LONG) else { panic!("ASCII argument") };
         assert!(validate_words(core::iter::once(word), MAX_ARGV_BYTES).is_err());
-        let at_limit = word.strip_suffix('x').expect("ASCII suffix");
+        let Some(at_limit) = word.strip_suffix('x') else { panic!("ASCII suffix") };
         assert!(validate_words(core::iter::once(at_limit), MAX_ARGV_BYTES).is_ok());
         let words = || core::iter::repeat("").take(MAX_ARGS);
         assert!(validate_words(words(), 0).is_ok());

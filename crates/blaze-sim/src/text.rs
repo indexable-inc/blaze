@@ -23,7 +23,6 @@ const MOST: usize = at(Tape::MOST_CHOICES);
 /// A tape as text: its values in decimal, a space between, a run of `n >= 2` zeros as `0*n`,
 /// trailing zeros cut. The empty tape is the empty string. The old form, a std `String`, kept
 /// while its callers outside the crate move to [`write_tape`].
-#[blaze::pure]
 #[blaze::nonblocking]
 pub fn print(values: &[u64]) -> String {
     print_runs(values, LEAST_RUN)
@@ -96,7 +95,6 @@ const fn digit_char_u64(d: u64) -> char {
 
 /// `print`, writing a run of zeros as `0*n` from `least_run` zeros on. `print` is 2; a control
 /// passes 1, the planted bug its test catches.
-#[blaze::pure]
 #[blaze::nonblocking]
 pub(crate) fn print_runs(values: &[u64], least_run: usize) -> String {
     let mut out = String::new();
@@ -130,7 +128,6 @@ fn write_runs(out: &mut impl fmt::Write, mut values: &[u64], least_run: usize) -
 /// The inverse, strict: one space between tokens, no leading or trailing space, `0*n` only with
 /// `n >= 2`, no other run form. The old form, a std `Vec`, kept while its callers outside the
 /// crate move to [`parse_in`].
-#[blaze::pure]
 #[blaze::nonblocking]
 pub fn parse(text: &str) -> Result<Vec<u64>, TextError> {
     let mut values = Vec::new();
@@ -139,7 +136,6 @@ pub fn parse(text: &str) -> Result<Vec<u64>, TextError> {
 }
 
 /// [`parse`], the values in a list in `alloc`.
-#[blaze::pure]
 #[blaze::nonblocking]
 pub fn parse_in<A: Allocator>(text: &str, alloc: A) -> Result<blaze_own::Vec<u64, A>, TextError> {
     let mut values = blaze_own::Vec::new_in(alloc);

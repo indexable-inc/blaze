@@ -8,7 +8,11 @@ use std::{
 
 use blaze_rng::SplitMix64 as Rng;
 
-use super::*;
+use super::{
+    Key, MAX_DIGITS, PARALLEL, Plan, Radix, RadixError, SMALL, STACK_COUNTERS, Serial, WIDE,
+    Workers, chunk_range, low_word, next_shift, on, pack_32, pack_64, plan, set_ambient,
+    signed_32, signed_64, sort, sort_by_key, sort_copy_by_key, sort_copy_by_key_in, sort_pairs,
+};
 
 /// Says it has `self.0` threads and runs the jobs in turn: the parallel path on one thread.
 struct Pretend(usize);
@@ -57,7 +61,9 @@ unsafe impl Workers for Threads {
 /// The shapes of input a sort meets: random, few distinct keys (where stability shows), only
 /// some high bits set (skipped low digits), constant, in order, reversed, nearly in order.
 fn keys(rng: &mut Rng, n: usize, shape: u64) -> Vec<u64> {
-    let limit = u64::try_from(n).expect("test length fits u64");
+    let Ok(limit) = u64::try_from(n) else {
+        panic!("test length exceeds u64");
+    };
     let mut keys: Vec<u64> = match shape {
         0 => (0..n).map(|_| rng.next_u64()).collect(),
         1 => (0..n).map(|_| rng.below(7)).collect(),
@@ -69,8 +75,11 @@ fn keys(rng: &mut Rng, n: usize, shape: u64) -> Vec<u64> {
         _ => {
             let mut it: Vec<u64> = (0..limit).collect();
             for _ in 0..(n / 50 + 1).min(n) {
-                let a = usize::try_from(rng.below(limit)).expect("index below n");
-                let b = usize::try_from(rng.below(limit)).expect("index below n");
+                let (Ok(a), Ok(b)) =
+                    (usize::try_from(rng.below(limit)), usize::try_from(rng.below(limit)))
+                else {
+                    panic!("swap index exceeds usize");
+                };
                 it.swap(a, b);
             }
             it
@@ -91,7 +100,12 @@ fn sizes() -> Vec<usize> {
 fn pairs_of(keys: &[u64]) -> Vec<(u64, u32)> {
     keys.iter()
         .enumerate()
-        .map(|(at, &key)| (key, u32::try_from(at).expect("test index fits u32")))
+        .map(|(at, &key)| {
+            let Ok(index) = u32::try_from(at) else {
+                panic!("test index {at} exceeds u32");
+            };
+            (key, index)
+        })
         .collect()
 }
 
@@ -108,7 +122,9 @@ fn pairs_sort_as_the_standard_stable_sort() {
         for shape in 0..SHAPES {
             let pairs = pairs_of(&keys(&mut rng, n, shape));
             let mut got = pairs.clone();
-            sort_pairs(&mut got).expect("radix sort");
+            if let Err(error) = sort_pairs(&mut got) {
+                panic!("radix sort: {error:?}");
+            }
             assert_eq!(got, stable(&pairs), "n {n}, shape {shape}");
         }
     }
@@ -133,7 +149,9 @@ fn keys_of_every_width_sort_as_the_standard_sort() {
         let mut got: Vec<T> = wide.iter().copied().map(convert).collect();
         let mut want = got.clone();
         want.sort_unstable();
-        sort(&mut got).expect("radix sort");
+        if let Err(error) = sort(&mut got) {
+            panic!("radix sort: {error:?}");
+        }
         assert_eq!(got, want, "{} n {}, shape {shape}", core::any::type_name::<T>(), wide.len());
     }
 
@@ -185,16 +203,20 @@ fn sort_by_key_moves_owned_items_stably_and_keys_each_once() {
 fn cached_keys_visit_each_zst_and_order_signed_extremes() {
     let mut calls = 0usize;
     let mut units = [(); SMALL + 1];
-    Radix::SERIAL.sort_by_key(&mut units, |_| {
+    if let Err(error) = Radix::SERIAL.sort_by_key(&mut units, |_| {
         calls += 1;
         calls
-    }).expect("zero-sized items");
+    }) {
+        panic!("zero-sized items: {error:?}");
+    }
     assert_eq!(calls, units.len());
 
     let mut keys = [0i64; SMALL + 2];
     keys[0] = i64::MAX;
     keys[SMALL + 1] = i64::MIN;
-    Radix::SERIAL.sort_by_key(&mut keys, |&key| signed_64(key)).expect("signed keys");
+    if let Err(error) = Radix::SERIAL.sort_by_key(&mut keys, |&key| signed_64(key)) {
+        panic!("signed keys: {error:?}");
+    }
     assert_eq!(keys[0], i64::MIN);
     assert!(keys[1..=SMALL].iter().all(|&key| key == 0));
     assert_eq!(keys[SMALL + 1], i64::MAX);
@@ -206,7 +228,9 @@ fn copy_by_key_sorts_by_a_packed_tuple() {
     for n in [3, 100, 5000] {
         let items: Vec<(u32, i32, u16)> = (0..n)
             .map(|_| {
-                let group = u32::try_from(rng.below(5)).expect("group below five");
+                let Ok(group) = u32::try_from(rng.below(5)) else {
+                    panic!("group index exceeds u32");
+                };
                 let [a, b, c, d, ..] = rng.next_u64().to_le_bytes();
                 let [e, f, ..] = rng.next_u64().to_le_bytes();
                 (group, i32::from_le_bytes([a, b, c, d]) % 9, u16::from_le_bytes([e, f]))
@@ -231,11 +255,15 @@ fn the_parallel_path_is_the_same_on_any_thread_count() {
                 [&Pretend(2), &Pretend(7), &Pretend(64), &Threads(3), &Threads(8)];
             for workers in pools {
                 let mut got = pairs.clone();
-                on(workers).sort_pairs(&mut got).expect("radix sort");
+                if let Err(error) = on(workers).sort_pairs(&mut got) {
+                    panic!("radix sort: {error:?}");
+                }
                 assert_eq!(got, want, "n {n}, shape {shape}, {} threads", workers.threads());
             }
             let mut got: Vec<u64> = pairs.iter().map(|it| it.0).collect();
-            on(&Threads(4)).sort(&mut got).expect("radix sort");
+            if let Err(error) = on(&Threads(4)).sort(&mut got) {
+                panic!("radix sort: {error:?}");
+            }
             assert!(
                 got.iter().copied().eq(want.iter().map(|it| it.0)),
                 "keys, n {n}, shape {shape}"
@@ -243,7 +271,9 @@ fn the_parallel_path_is_the_same_on_any_thread_count() {
         }
     }
     let mut got = vec![7u32; PARALLEL];
-    on(&Threads(4)).sort(&mut got).expect("radix sort");
+    if let Err(error) = on(&Threads(4)).sort(&mut got) {
+        panic!("radix sort: {error:?}");
+    }
     assert!(got.iter().all(|&it| it == 7));
 }
 
@@ -252,7 +282,9 @@ fn one_thread_takes_the_serial_path_from_parallel_sizes() {
     let mut rng = Rng::new(6);
     let pairs = pairs_of(&keys(&mut rng, PARALLEL + 1, 0));
     let mut got = pairs.clone();
-    on(&Serial).sort_pairs(&mut got).expect("radix sort");
+    if let Err(error) = on(&Serial).sort_pairs(&mut got) {
+        panic!("radix sort: {error:?}");
+    }
     assert_eq!(got, stable(&pairs));
 }
 
@@ -287,7 +319,9 @@ fn a_key_with_seventeen_varying_bytes_orders_the_high_byte_last() {
     let mut keys = [Wide(0, u128::MAX); SMALL + 2];
     keys[0] = Wide(1, 0);
     keys[1] = Wide::ZERO;
-    Radix::SERIAL.sort(&mut keys).expect("radix sort");
+    if let Err(error) = Radix::SERIAL.sort(&mut keys) {
+        panic!("radix sort: {error:?}");
+    }
     assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
     assert_eq!(keys[0], Wide::ZERO);
     assert_eq!(keys[SMALL + 1], Wide(1, 0));
@@ -392,11 +426,15 @@ fn a_large_sort_runs_on_the_ambient_workers() {
     set_ambient(three_threads);
     let pairs = pairs_of(&keys(&mut Rng::new(8), PARALLEL + 5, 0));
     let mut got = pairs.clone();
-    sort_pairs(&mut got).expect("radix sort");
+    if let Err(error) = sort_pairs(&mut got) {
+        panic!("radix sort: {error:?}");
+    }
     assert_eq!(got, stable(&pairs));
     assert_eq!(ASKED.load(Ordering::Relaxed), 1);
     let mut small = pairs[..PARALLEL - 1].to_vec();
-    sort_pairs(&mut small).expect("radix sort");
+    if let Err(error) = sort_pairs(&mut small) {
+        panic!("radix sort: {error:?}");
+    }
     assert_eq!(small, stable(&pairs[..PARALLEL - 1]));
     assert_eq!(ASKED.load(Ordering::Relaxed), 1, "below PARALLEL no hook is asked");
 }
@@ -437,7 +475,10 @@ fn sorting_in_a_given_scratch_is_the_same_sort() {
             assert_eq!(got, want, "n {n}, shape {shape}");
         }
     }
-    let wide: Vec<(u128, u32)> = (0..u32::try_from(WIDE).expect("test width fits u32") + 7)
+    let Ok(width) = u32::try_from(WIDE) else {
+        panic!("test width exceeds u32");
+    };
+    let wide: Vec<(u128, u32)> = (0..width + 7)
         .map(|at| (pack_64(rng.next_u64(), rng.next_u64()), at))
         .collect();
     let mut want = wide.clone();
@@ -461,7 +502,11 @@ fn a_reused_scratch_sorts_the_same_on_workers() {
             let pools: [&dyn Workers; 3] = [&Serial, &Pretend(5), &Threads(4)];
             for workers in pools {
                 let mut got = pairs.clone();
-                on(workers).sort_copy_by_key_in(&mut got, |it| it.0, &mut scratch).expect("radix sort");
+                if let Err(error) =
+                    on(workers).sort_copy_by_key_in(&mut got, |it| it.0, &mut scratch)
+                {
+                    panic!("radix sort: {error:?}");
+                }
                 assert_eq!(got, want, "n {n}, shape {shape}, {} threads", workers.threads());
             }
         }
@@ -501,8 +546,9 @@ fn order_helpers_keep_order() {
         let (c, d) = (low(x), low(y));
         assert_eq!(c.cmp(&d), signed_32(c).cmp(&signed_32(d)));
         let (c, d) = (u32::from_ne_bytes(c.to_ne_bytes()), u32::from_ne_bytes(d.to_ne_bytes()));
-        let e = u32::try_from(rng.below(3)).expect("group below three");
-        let f = u32::try_from(rng.below(3)).expect("group below three");
+        let (Ok(e), Ok(f)) = (u32::try_from(rng.below(3)), u32::try_from(rng.below(3))) else {
+            panic!("group index exceeds u32");
+        };
         assert_eq!((e, c).cmp(&(f, d)), pack_32(e, c).cmp(&pack_32(f, d)));
         let (g, h) = (rng.below(3), rng.below(3));
         assert_eq!((g, x).cmp(&(h, y)), pack_64(g, x).cmp(&pack_64(h, y)));
@@ -519,7 +565,10 @@ fn a_key_that_changes_between_reads_preserves_the_permutation() {
     let cases: [(usize, &dyn Workers); 3] =
         [(5000, &Serial), (PARALLEL + 1, &Serial), (PARALLEL + 1, &Pretend(4))];
     for (n, workers) in cases {
-        let items: Vec<u64> = (0..u64::try_from(n).expect("test length fits u64")).rev().collect();
+        let Ok(limit) = u64::try_from(n) else {
+            panic!("test length exceeds u64");
+        };
+        let items: Vec<u64> = (0..limit).rev().collect();
         let calls = AtomicU64::new(0);
         let mut got = items.clone();
         let result = on(workers).sort_copy_by_key(&mut got, |it| {

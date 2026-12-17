@@ -9,6 +9,20 @@
   ],
   "fixed": [
     {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Name exporter test dependencies and make success and failure checks explicit.",
+      "mechanism": "Replace crate and parent globs in the output, I/O, blueprint and Flecs tests. Check fallible exports and decoded values explicitly. Retain the allocator-backed PNG and ZIP buffers required by blaze-deflate.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/io_tests.rs",
+        "crates/blaze-cad-out/src/tests.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
       "pr": 3916,
       "lane": "H53",
       "severity": "P1",

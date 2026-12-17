@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use blaze_own::cap::{BTreeSet, Vec as CapVec};
+use blaze_own::cap::{self, BTreeSet};
 use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
@@ -65,7 +65,7 @@ pub(crate) type ObserverCallback<'a> = OwnBox<dyn FnMut(Event) + 'a, Alloc<'a>>;
 
 // Full buffers still deliver callbacks. Allocation failures abort delivery.
 fn deliver(
-    records: &mut CapVec<Event>,
+    records: &mut cap::Vec<Event>,
     max_events: usize,
     dropped: &mut usize,
     callback: &mut Option<ObserverCallback<'_>>,
@@ -89,7 +89,7 @@ pub(crate) struct Observer<'a> {
     pub(crate) filter: Id,
     pub(crate) max_events: usize,
     pub(crate) dropped_events: usize,
-    pub(crate) records: CapVec<Event>,
+    pub(crate) records: cap::Vec<Event>,
     pub(crate) callback: Option<ObserverCallback<'a>>,
 }
 
@@ -106,7 +106,7 @@ impl<'a> Observer<'a> {
             filter,
             max_events,
             dropped_events: 0,
-            records: CapVec::new(),
+            records: cap::Vec::new(),
             callback,
         }
     }
@@ -147,19 +147,19 @@ impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Observer<'a> {
 /// matching all terms and [`EventKind::OnLeave`] when it stops matching.
 #[blaze::linear]
 pub(crate) struct Monitor<'a> {
-    pub(crate) terms: CapVec<QueryTerm>,
+    pub(crate) terms: cap::Vec<QueryTerm>,
     pub(crate) include_prefabs: bool,
     pub(crate) matched: BTreeSet<Entity>,
     pub(crate) max_events: usize,
     pub(crate) dropped_events: usize,
-    pub(crate) records: CapVec<Event>,
+    pub(crate) records: cap::Vec<Event>,
     pub(crate) callback: Option<ObserverCallback<'a>>,
 }
 
 impl<'a> Monitor<'a> {
     #[inline]
     pub(crate) const fn new(
-        #[blaze::consumes] terms: CapVec<QueryTerm>,
+        #[blaze::consumes] terms: cap::Vec<QueryTerm>,
         include_prefabs: bool,
         max_events: usize,
         callback: Option<ObserverCallback<'a>>,
@@ -170,7 +170,7 @@ impl<'a> Monitor<'a> {
             matched: BTreeSet::new(),
             max_events,
             dropped_events: 0,
-            records: CapVec::new(),
+            records: cap::Vec::new(),
             callback,
         }
     }

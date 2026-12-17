@@ -64,6 +64,15 @@
       "files": [
         "crates/blaze-tool-deploy/src/deploy.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use guarded request buffers and response text in local HTTP fixtures. Preserve shared mock state and transport types.",
+      "mechanism": "Replaced 117 unwrap/expect calls. Replaced 1 glob import with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-deploy/src/deploy.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

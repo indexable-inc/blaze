@@ -74,7 +74,6 @@ impl File {
         Self::new(body, crate_name)
     }
 
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -300,7 +299,6 @@ pub enum KeptRefusal {
 
 impl KeptRefusal {
     /// The refusal of `line` of `file`, when this build does not replay it.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

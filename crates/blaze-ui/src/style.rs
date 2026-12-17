@@ -104,7 +104,6 @@ impl Default for LayoutStyle {
 
 impl LayoutStyle {
     /// Check raw inputs before min/max, padding and flex arithmetic can hide a NaN.
-    #[blaze::pure]
     pub(crate) fn is_valid(&self) -> bool {
         for size in [self.width, self.height] {
             match size {
@@ -255,7 +254,6 @@ impl Default for PaintStyle {
 }
 
 impl PaintStyle {
-    #[blaze::pure]
     pub(crate) fn is_finite(&self) -> bool {
         let colors = [
             self.bg, self.bg_hover, self.bg_active, self.bg_selected, self.border,

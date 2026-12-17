@@ -330,7 +330,9 @@ fn word_left_boundary(s: &str, cursor: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CellMetrics, FindBar, FindMatch, VisualLine, find_matches_in_lines, scroll_delta_for_match,
+    };
 
     fn metrics(cw: f32, ch: f32) -> CellMetrics {
         CellMetrics {

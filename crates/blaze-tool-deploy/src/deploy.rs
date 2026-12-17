@@ -2747,7 +2747,23 @@ mod tests {
     use bstd::term::Tty;
     use bstd::test::BUDGET;
 
-    use super::*;
+    #[cfg(unix)]
+    use super::infer_rollback_app;
+    use super::{
+        Alloc, AppName, AppNameError, BLAZE_DEPLOY_TOKEN, CapString, CliError, Cx, DEFAULT_DOMAIN,
+        DEFAULT_SERVER_URL, DeployDomain, DeployEndpoint, DeployError, DeployProtocol, DeploySnapshot,
+        DeployStep, DeployTarget, DeployToken, Duration, Env, FileDigest, IX_HOST, IX_TOKEN,
+        JsonLimits, MAX_PROTOCOL_STEPS, MAX_RESPONSE_BYTES, MAX_RESPONSE_ITEMS, MAX_TOKEN_BYTES,
+        OwnString, Path, Scratch, ServerUrl, Status, Value, WALK_LIMITS, WalkLimits, cli_error,
+        command, decode_binary_deploy_response_in, decode_build_response_in,
+        decode_negotiate_response_in, decode_rollback_response_in, decode_services_response_in,
+        decode_upload_receipt, diagnostic, extract_error_reason, format_binary_deploy_summary_in,
+        format_bytes_human_in, format_deploy_summary_in, format_rollback_summary_in, format_scratch,
+        format_services_status_in, format_v1_deploy_path_in, format_v1_rollback_path_in, guard,
+        is_valid_relative_posix_path, parse_package_name_from_cargo_toml,
+        parse_port_opt, read_json_in, read_response_in, read_target, resolve_deploy_token_in,
+        resolve_server_url_raw, should_include_path,
+    };
 
     struct CaptureSink {
         buf: Arc<Lock<Vec<u8, TestHeap>>, TestHeap>,
@@ -2939,7 +2955,7 @@ mod tests {
         }
 
         let shared_digest = FileDigest::hash_bytes(b"pub const X: u32 = 1;");
-        let neg_reply = format(TestHeap, format_args!(r#"{{"missing":["{shared_digest}","{shared_digest}"]}}"#));
+        let neg_reply = format_scratch(alloc, format_args!(r#"{{"missing":["{shared_digest}","{shared_digest}"]}}"#));
         {
             let DeployStep::Post { endpoint, body } = proto.on_response(200, neg_reply.as_bytes())? else {
                 return Err(DeployError::Usage("expected upload post"));
@@ -3019,7 +3035,7 @@ mod tests {
         let mut protocol = DeployProtocol::new(app.clone(), domain, &snap, alloc);
         drop(protocol.start()?);
         let digest = FileDigest::hash_bytes(b"fn main() {}");
-        let reply = format(TestHeap, format_args!(r#"{{"missing":["{digest}"]}}"#));
+        let reply = format_scratch(alloc, format_args!(r#"{{"missing":["{digest}"]}}"#));
         drop(protocol.on_response(200, reply.as_bytes())?);
         assert!(matches!(
             protocol.on_response(200, br#"{"ok":true,"stored":0}"#),
@@ -3043,13 +3059,16 @@ mod tests {
     fn response_limits_apply_before_tree_allocation() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut list = OwnString::from_str_in("[0", TestHeap);
-        for _ in 1..MAX_RESPONSE_ITEMS {
-            list.push_str(",0");
-        }
-        let at_limit = format(TestHeap, format_args!("{list}]"));
+        let mut list = with alloc = alloc {
+            let mut list = guard(CapString::from_str("[0"), alloc);
+            for _ in 1..MAX_RESPONSE_ITEMS {
+                list.0.push_str(",0");
+            }
+            list
+        };
+        let at_limit = format_scratch(alloc, format_args!("{list}]"));
         assert!(read_response_in(at_limit.as_bytes(), alloc).is_ok());
-        list.push_str(",0]");
+        with alloc = alloc { list.0.push_str(",0]"); }
         assert!(read_response_in(list.as_bytes(), alloc).is_err());
         assert!(read_response_in(b"[[[[[[[[[]]]]]]]]]", alloc).is_err());
         assert!(read_response_in(b"[[1,2],[3,4]]", alloc).is_ok());
@@ -3138,19 +3157,24 @@ mod tests {
     #[test]
     fn single_source_and_binary_targets_are_isolated_and_manifest_free_projects_keep_modules() {
         let io = Io::simulated(SimWorld::new(7, bstd::io::Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
         let root = fs.root();
         for file in ["hello.rs", "game/src/main.bl", "game/src/lib.bl", "Cargo.toml"] {
-            root.publish(&cx, &Path::new(file).unwrap(), Content::bytes(b"fn main() {}"), Durable::No).unwrap();
+            let Ok(path) = Path::new(file) else { panic!("invalid fixture path") };
+            let Ok(_) = root.publish(&cx, &path, Content::bytes(b"fn main() {}"), Durable::No) else {
+                panic!("failed to publish fixture");
+            };
         }
-        root.publish(
+        let Ok(path) = Path::new("bin/svc_demo.ixa64") else { panic!("invalid fixture path") };
+        let Ok(_) = root.publish(
             &cx,
-            &Path::new("bin/svc_demo.ixa64").unwrap(),
+            &path,
             Content::bytes(&[0xd6, 0x5f, 0x03, 0xc0]),
             Durable::No,
-        )
-        .unwrap();
+        ) else {
+            panic!("failed to publish fixture");
+        };
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
 
@@ -3158,8 +3182,8 @@ mod tests {
             ("./hello.rs", "src/main.rs", "hello"),
             ("game/src/main.bl", "src/main.bl", "main"),
         ] {
-            let DeployTarget::Source { snapshot, fallback_name } =
-                read_target(&cx, &fs, file, cx.frame(), alloc).unwrap()
+            let Ok(DeployTarget::Source { snapshot, fallback_name }) =
+                read_target(&cx, &fs, file, cx.frame(), alloc)
             else {
                 panic!("expected Source target");
             };
@@ -3168,8 +3192,8 @@ mod tests {
                 if file.path.as_str() == entry && file.bytes.as_slice() == b"fn main() {}"));
         }
 
-        let DeployTarget::Binary { bytes, digest, fallback_name } =
-            read_target(&cx, &fs, "bin/svc_demo.ixa64", cx.frame(), alloc).unwrap()
+        let Ok(DeployTarget::Binary { bytes, digest, fallback_name }) =
+            read_target(&cx, &fs, "bin/svc_demo.ixa64", cx.frame(), alloc)
         else {
             panic!("expected Binary target");
         };
@@ -3177,15 +3201,16 @@ mod tests {
         assert_eq!(bytes.as_slice(), &[0xd6, 0x5f, 0x03, 0xc0]);
         assert_eq!(digest, FileDigest::hash_bytes(&[0xd6, 0x5f, 0x03, 0xc0]));
 
-        let DeployTarget::Source { snapshot: project, fallback_name } =
-            read_target(&cx, &fs, "game/", cx.frame(), alloc).unwrap()
+        let Ok(DeployTarget::Source { snapshot: project, fallback_name }) =
+            read_target(&cx, &fs, "game/", cx.frame(), alloc)
         else {
             panic!("expected Source directory target");
         };
         assert_eq!(fallback_name, "game");
         assert_eq!(project.files.len(), 2);
 
-        let game = fs.open_dir(&cx, &Path::new("game").unwrap()).unwrap();
+        let Ok(path) = Path::new("game") else { panic!("invalid fixture path") };
+        let Ok(game) = fs.open_dir(&cx, &path) else { panic!("open game directory") };
         for limits in [
             WalkLimits { folders: 1, ..WALK_LIMITS },
             WalkLimits { entries: 1, ..WALK_LIMITS },
@@ -3197,7 +3222,10 @@ mod tests {
             ));
         }
 
-        root.publish(&cx, &Path::new("game/src/main.rs").unwrap(), Content::bytes(b"fn main() {}"), Durable::No).unwrap();
+        let Ok(path) = Path::new("game/src/main.rs") else { panic!("invalid fixture path") };
+        let Ok(_) = root.publish(&cx, &path, Content::bytes(b"fn main() {}"), Durable::No) else {
+            panic!("failed to publish fixture");
+        };
         assert!(matches!(
             read_target(&cx, &fs, "game", cx.frame(), alloc),
             Err(DeployError::Usage(_))
@@ -3276,16 +3304,17 @@ mod tests {
         let mut world = SimWorld::new(9, bstd::io::Limits::USUAL);
         world.offers = Offers { net: false, ..Offers::ALL };
         let io = Io::simulated(world);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
-        fs.root()
-            .publish(
-                &cx,
-                &Path::new("game_srv.ixa64").unwrap(),
-                Content::bytes(&[0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]),
-                Durable::No,
-            )
-            .unwrap();
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(path) = Path::new("game_srv.ixa64") else { panic!("invalid fixture path") };
+        let Ok(_) = fs.root().publish(
+            &cx,
+            &path,
+            Content::bytes(&[0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]),
+            Durable::No,
+        ) else {
+            panic!("failed to publish fixture");
+        };
 
         let heap = blaze_own::testing::heap();
         let captured = Arc::new_in(Lock::new("deploy.capture", Vec::new_in(TestHeap)), TestHeap);
@@ -3300,12 +3329,13 @@ mod tests {
             heap.shared(),
         );
         let args = Args::from_list(arg_list);
-        let clock = io.need_clock().expect("clock");
-        let status = command(&cx, &args, &fs, io.env().as_ref(), None, &clock, &out, heap)
-            .expect("binary dry-run must succeed without net capability");
+        let Ok(clock) = io.need_clock() else { panic!("clock") };
+        let Ok(status) = command(&cx, &args, &fs, io.env().as_ref(), None, &clock, &out, heap) else {
+            panic!("binary dry-run must succeed without net capability");
+        };
         assert_eq!(status, Status::OK);
 
-        let text = OwnString::from_utf8(captured.lock().clone()).unwrap();
+        let Ok(text) = OwnString::from_utf8(captured.lock().clone()) else { panic!("invalid UTF-8") };
         assert!(text.contains("dry-run: binary game-srv (8 B, 8 B)"), "{text}");
         assert!(text.contains("port 25565 | supervisor false"), "{text}");
 
@@ -3327,30 +3357,36 @@ mod tests {
         let mut world = SimWorld::new(7, bstd::io::Limits::USUAL);
         world.offers = Offers { net: false, ..Offers::ALL };
         let io = Io::simulated(world);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
         let root = fs.root();
-        root.publish(
+        let Ok(path) = Path::new("Cargo.toml") else { panic!("invalid fixture path") };
+        let Ok(_) = root.publish(
             &cx,
-            &Path::new("Cargo.toml").unwrap(),
+            &path,
             Content::bytes(b"[package]\nname = \"Dry_Run_App\"\nversion = \"0.1.0\"\n"),
             Durable::No,
-        )
-        .unwrap();
-        root.publish(
+        ) else {
+            panic!("failed to publish fixture");
+        };
+        let Ok(path) = Path::new("src/main.rs") else { panic!("invalid fixture path") };
+        let Ok(_) = root.publish(
             &cx,
-            &Path::new("src/main.rs").unwrap(),
+            &path,
             Content::bytes(b"fn main() {}\n"),
             Durable::No,
-        )
-        .unwrap();
-        root.publish(
+        ) else {
+            panic!("failed to publish fixture");
+        };
+        let Ok(path) = Path::new("target/debug/ignored") else { panic!("invalid fixture path") };
+        let Ok(_) = root.publish(
             &cx,
-            &Path::new("target/debug/ignored").unwrap(),
+            &path,
             Content::bytes(b"ignored bytes"),
             Durable::No,
-        )
-        .unwrap();
+        ) else {
+            panic!("failed to publish fixture");
+        };
 
         let heap = blaze_own::testing::heap();
         let captured = Arc::new_in(Lock::new("deploy.capture", Vec::new_in(TestHeap)), TestHeap);
@@ -3362,7 +3398,7 @@ mod tests {
         );
         let arg_list = ArgList::from_slices_in(&["blaze", "deploy", "--dry-run"], heap.shared());
         let args = Args::from_list(arg_list);
-        let clock = io.need_clock().expect("clock");
+        let Ok(clock) = io.need_clock() else { panic!("clock") };
 
         let status = match command(&cx, &args, &fs, io.env().as_ref(), None, &clock, &out, heap) {
             Ok(status) => status,
@@ -3381,7 +3417,7 @@ mod tests {
         };
         assert_eq!(status, Status::OK);
 
-        let text = OwnString::from_utf8(captured.lock().clone()).unwrap();
+        let Ok(text) = OwnString::from_utf8(captured.lock().clone()) else { panic!("invalid UTF-8") };
         assert!(text.contains("dry-run: https://dry-run-app.app.ix.dev"), "{text}");
         assert!(text.contains("2 files"), "{text}");
         assert!(text.contains("manifest "), "{text}");
@@ -3392,11 +3428,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn publish_fixture(root: &TempDir, rel: &str, bytes: &[u8]) {
-        let io = bstd::test::native(root).expect("fixture io");
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("fixture context");
-        let fs = io.need_fs().expect("fixture fs");
-        fs.root().publish(&cx, &Path::new(rel).unwrap(), Content::bytes(bytes), Durable::No)
-            .expect("publish deploy fixture");
+        let Ok(io) = bstd::test::native(root) else { panic!("fixture io") };
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("fixture context") };
+        let Ok(fs) = io.need_fs() else { panic!("fixture fs") };
+        let Ok(path) = Path::new(rel) else { panic!("invalid fixture path") };
+        let Ok(_) = fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No) else {
+            panic!("publish deploy fixture");
+        };
     }
 
     struct MockServerState {
@@ -3413,48 +3451,51 @@ mod tests {
     }
 
     fn handle_mock_connection(mut stream: TcpStream, state: &Lock<MockServerState>) {
-        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("mock deploy I/O");
-        stream.set_write_timeout(Some(Duration::from_secs(5))).expect("mock deploy I/O");
+        let Ok(_) = stream.set_read_timeout(Some(Duration::from_secs(5))) else { panic!("mock deploy I/O") };
+        let Ok(_) = stream.set_write_timeout(Some(Duration::from_secs(5))) else { panic!("mock deploy I/O") };
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         // Read HTTP/1.1 request head + exact Content-Length body.
-        let mut raw = Vec::new_in(TestHeap);
+        let mut raw = with alloc = alloc { Scratch::new() };
         let mut chunk = [0u8; 4096];
         let mut header_end = None;
         let mut content_len = 0usize;
 
         while header_end.is_none() {
             assert!(raw.len() < 16 * 1024, "oversized mock headers");
-            let n = stream.read(&mut chunk).expect("mock request read");
+            let Ok(n) = stream.read(&mut chunk) else { panic!("mock request read") };
             assert_ne!(n, 0, "truncated mock request");
-            raw.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            with alloc = alloc { raw.extend_from_slice(&chunk[..n]); }
+            if let Some(pos) = raw.as_slice().windows(4).position(|w| w == b"\r\n\r\n") {
                 assert!(pos + 4 <= 16 * 1024, "oversized mock headers");
                 header_end = Some(pos + 4);
-                let head = core::str::from_utf8(&raw[..pos]).expect("valid mock request head");
+                let Ok(head) = core::str::from_utf8(&raw.as_slice()[..pos]) else { panic!("valid mock request head") };
                 for line in head.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().expect("valid Content-Length");
+                            content_len = match v.trim().parse() {
+                                Ok(len) => len,
+                                Err(err) => panic!("invalid Content-Length: {err}"),
+                            };
                         }
                     }
                 }
             }
         }
         assert!(content_len <= MAX_RESPONSE_BYTES, "oversized mock request");
-        let body_start = header_end.expect("complete request headers");
-        let end = body_start.checked_add(content_len).expect("request length overflow");
+        let Some(body_start) = header_end else { panic!("complete request headers") };
+        let Some(end) = body_start.checked_add(content_len) else { panic!("request length overflow") };
         while raw.len() < end {
-            let n = stream.read(&mut chunk).expect("mock request read");
+            let Ok(n) = stream.read(&mut chunk) else { panic!("mock request read") };
             assert_ne!(n, 0, "truncated mock request");
-            raw.extend_from_slice(&chunk[..n]);
+            with alloc = alloc { raw.extend_from_slice(&chunk[..n]); }
         }
 
-        let head = core::str::from_utf8(&raw[..body_start]).expect("valid mock request head");
-        let first_line = head.lines().next().expect("request line");
-        let path = first_line.split_whitespace().nth(1).expect("request method and target");
-        let body = raw.get(body_start..end).expect("complete request body");
+        let Ok(head) = core::str::from_utf8(&raw.as_slice()[..body_start]) else { panic!("valid mock request head") };
+        let Some(first_line) = head.lines().next() else { panic!("request line") };
+        let Some(path) = first_line.split_whitespace().nth(1) else { panic!("request method and target") };
+        let Some(body) = raw.as_slice().get(body_start..end) else { panic!("complete request body") };
 
         let unauthorized = {
             let mut st = state.lock();
@@ -3466,11 +3507,12 @@ mod tests {
                 if headers.next() != Some(expected) || headers.next().is_some() {
                     true
                 } else {
-                    let slot = st.authenticated.iter_mut().find(|slot| slot.is_none())
-                        .expect("too many authenticated requests");
-                    *slot = Some([DeployEndpoint::Negotiate, DeployEndpoint::Upload, DeployEndpoint::Build]
-                        .into_iter().find(|endpoint| endpoint.path() == path)
-                        .expect("unexpected authenticated path"));
+                    let Some(slot) = st.authenticated.iter_mut().find(|slot| slot.is_none()) else {
+                        panic!("too many authenticated requests");
+                    };
+                    let Some(endpoint) = [DeployEndpoint::Negotiate, DeployEndpoint::Upload, DeployEndpoint::Build]
+                        .into_iter().find(|endpoint| endpoint.path() == path) else { panic!("unexpected authenticated path") };
+                    *slot = Some(endpoint);
                     false
                 }
             } else {
@@ -3481,12 +3523,12 @@ mod tests {
         let (status_line, resp_body) = if unauthorized {
             (
                 "401 Unauthorized",
-                OwnString::from_str_in(r#"{"ok":false,"error":"unauthorized: missing or invalid bearer token"}"#, TestHeap),
+                diagnostic(alloc, r#"{"ok":false,"error":"unauthorized: missing or invalid bearer token"}"#),
             )
         } else {
             match path {
             "/_deploy/negotiate" => {
-                let val = read_json_in(body, JsonLimits::SHIPPED, alloc).unwrap();
+                let Ok(val) = read_json_in(body, JsonLimits::SHIPPED, alloc) else { panic!("invalid request JSON") };
                 let Value::Map(ref map) = val else {
                     panic!("negotiate body must be JSON object");
                 };
@@ -3495,26 +3537,30 @@ mod tests {
                 };
                 let mut st = state.lock();
                 st.negotiate_calls += 1;
-                let mut list = OwnString::new_in(TestHeap);
+                let mut list = guard(CapString::new(), alloc);
                 for entry in files.iter() {
                     let Value::Map(fmap) = entry else { panic!("malformed deploy request entry") };
                     let Some(Value::Text(p)) = fmap.get("path") else { panic!("malformed deploy request entry") };
                     let Some(Value::Text(hex)) = fmap.get("blake3") else { panic!("malformed deploy request entry") };
                     st.seen_paths.push(OwnString::from_str_in(p.as_str(), TestHeap));
-                    let digest = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()).unwrap();
+                    let Ok(digest) = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()) else {
+                        panic!("invalid blob digest");
+                    };
                     if !st.blobs.contains_key(&digest) {
-                        if !list.is_empty() {
-                            list.push(',');
+                        with alloc = alloc {
+                            if !list.is_empty() {
+                                list.0.push(',');
+                            }
+                            list.0.push('"');
+                            list.0.push_str(hex.as_str());
+                            list.0.push('"');
                         }
-                        list.push('"');
-                        list.push_str(hex.as_str());
-                        list.push('"');
                     }
                 }
-                ("200 OK", format(TestHeap, format_args!(r#"{{"missing":[{list}]}}"#)))
+                ("200 OK", format_scratch(alloc, format_args!(r#"{{"missing":[{list}]}}"#)))
             }
             "/_deploy/upload" => {
-                let val = read_json_in(body, JsonLimits::SHIPPED, alloc).unwrap();
+                let Ok(val) = read_json_in(body, JsonLimits::SHIPPED, alloc) else { panic!("invalid request JSON") };
                 let Value::Map(ref map) = val else {
                     panic!("upload body must be JSON object");
                 };
@@ -3528,17 +3574,20 @@ mod tests {
                     let Value::Map(bmap) = blob else { panic!("malformed deploy request entry") };
                     let Some(Value::Text(hex)) = bmap.get("blake3") else { panic!("malformed deploy request entry") };
                     let Some(Value::Text(b64)) = bmap.get("content_base64") else { panic!("malformed deploy request entry") };
-                    let expected = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()).unwrap();
-                    let decoded = bstd::base64::STANDARD
-                        .decode_in(b64.as_str().as_bytes(), alloc)
-                        .expect("valid base64 blob");
+                    let Ok(expected) = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()) else {
+                        panic!("invalid blob digest");
+                    };
+                    let Ok(decoded) = bstd::base64::STANDARD
+                        .decode_in(b64.as_str().as_bytes(), alloc) else {
+                        panic!("valid base64 blob");
+                    };
                     assert_eq!(blaze_blake3::hash(decoded.as_slice()), expected, "uploaded blob digest mismatch");
                     st.blobs.insert(expected, Vec::from_slice_in(decoded.as_slice(), TestHeap));
                 }
-                ("200 OK", format(TestHeap, format_args!(r#"{{"ok":true,"stored":{}}}"#, blobs.len())))
+                ("200 OK", format_scratch(alloc, format_args!(r#"{{"ok":true,"stored":{}}}"#, blobs.len())))
             }
             "/_deploy/build" => {
-                let val = read_json_in(body, JsonLimits::SHIPPED, alloc).unwrap();
+                let Ok(val) = read_json_in(body, JsonLimits::SHIPPED, alloc) else { panic!("invalid request JSON") };
                 let Value::Map(ref map) = val else {
                     panic!("build body must be JSON object");
                 };
@@ -3554,16 +3603,20 @@ mod tests {
                     let Value::Map(fmap) = entry else { panic!("malformed deploy request entry") };
                     let Some(Value::Text(p)) = fmap.get("path") else { panic!("malformed deploy request entry") };
                     let Some(Value::Text(hex)) = fmap.get("blake3") else { panic!("malformed deploy request entry") };
-                    let digest = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()).unwrap();
-                    let bytes = st.blobs.get(&digest).expect("every manifest file blob must exist in server code-DB");
+                    let Ok(digest) = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()) else {
+                        panic!("invalid blob digest");
+                    };
+                    let Some(bytes) = st.blobs.get(&digest) else {
+                        panic!("every manifest file blob must exist in server code-DB");
+                    };
                     if bytes.windows(b"unsafe {".len()).any(|chunk| chunk == b"unsafe {") {
-                        unsafe_file = Some(OwnString::from_str_in(p.as_str(), TestHeap));
+                        unsafe_file = Some(p.as_str());
                     }
                 }
                 if let Some(bad_path) = unsafe_file {
                     (
                         "422 Unprocessable Entity",
-                        format(TestHeap, format_args!(
+                        format_scratch(alloc, format_args!(
                             r#"{{"ok":false,"app":"{}","error":"unsafe code violation in {bad_path} (forbid_unsafe required)"}}"#,
                             app.as_str()
                         )),
@@ -3574,7 +3627,7 @@ mod tests {
                     let gen_num = st.generation;
                     (
                         "200 OK",
-                        format(TestHeap, format_args!(
+                        format_scratch(alloc, format_args!(
                             r#"{{"ok":true,"app":"{}","url":"https://{}.{}","code_digest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","generation":{gen_num},"migrated_instances":{migrated}}}"#,
                             app.as_str(),
                             app.as_str(),
@@ -3583,16 +3636,16 @@ mod tests {
                     )
                 }
             }
-            _ => ("404 Not Found", format(TestHeap, format_args!(r#"{{"error":"unknown endpoint {path}"}}"#))),
+            _ => ("404 Not Found", format_scratch(alloc, format_args!(r#"{{"error":"unknown endpoint {path}"}}"#))),
             }
         };
 
-        let response = format(TestHeap, format_args!(
+        let response = format_scratch(alloc, format_args!(
             "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-            resp_body.len()
+            resp_body.as_bytes().len()
         ));
-        stream.write_all(response.as_bytes()).expect("mock deploy I/O");
-        stream.flush().expect("mock deploy I/O");
+        let Ok(_) = stream.write_all(response.as_bytes()) else { panic!("mock deploy I/O") };
+        let Ok(_) = stream.flush() else { panic!("mock deploy I/O") };
     }
 
     #[derive(Clone, Copy)]
@@ -3611,8 +3664,8 @@ mod tests {
     fn localhost_mock_server_incremental_three_deploys() {
         // Real loopback TCP listener proves full wire HTTP/1.1 framing + incremental delta upload
         // + server-side refusal handling over `bstd::requests::Http::over` + `bstd::net::Net`.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
-        let addr = listener.local_addr().expect("local_addr");
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { panic!("bind ephemeral localhost port") };
+        let Ok(addr) = listener.local_addr() else { panic!("local_addr") };
 
         let heap = blaze_own::testing::heap();
         let state = Arc::new_in(Lock::new("deploy.source", MockServerState {
@@ -3664,23 +3717,24 @@ mod tests {
         #[cfg(unix)]
         {
             let alias = proj_dir.join("alias");
-            std::os::unix::fs::symlink(".", &alias).unwrap();
-            let io = bstd::test::native(&proj_dir).unwrap();
-            let cx = io.cx(BUDGET, TASK_FRAME).unwrap();
-            let fs = io.need_fs().unwrap();
+            let Ok(_) = std::os::unix::fs::symlink(".", &alias) else { panic!("create alias") };
+            let Ok(io) = bstd::test::native(&proj_dir) else { panic!("native io") };
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
+            let Ok(fs) = io.need_fs() else { panic!("fs") };
             assert!(read_target(&cx, &fs, "alias", cx.frame(), heap.alloc()).is_err());
             assert!(infer_rollback_app(&cx, &fs, Some("alias/src/main.rs"), cx.frame(), heap.alloc()).is_err());
-            fs.root().remove(&cx, &Path::new("alias").unwrap(), Durable::No).unwrap();
+            let Ok(path) = Path::new("alias") else { panic!("invalid fixture path") };
+            let Ok(_) = fs.root().remove(&cx, &path, Durable::No) else { panic!("remove alias") };
         }
 
         let server_url = format(TestHeap, format_args!("http://{addr}"));
 
         let run_deploy_with = |extra_args: &[&str], env_opt: Option<&Env>| -> Result<OwnString<TestHeap>, OwnString<TestHeap>> {
-            let io: Io = bstd::test::native(proj_dir.path()).expect("native io over temp proj");
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-            let fs = io.need_fs().expect("fs");
+            let Ok(io) = bstd::test::native(proj_dir.path()) else { panic!("native io over temp proj") };
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
+            let Ok(fs) = io.need_fs() else { panic!("fs") };
             let net = io.net();
-            let clock = io.need_clock().expect("clock");
+            let Ok(clock) = io.need_clock() else { panic!("clock") };
             let captured = Arc::new_in(Lock::new("deploy.capture", Vec::new_in(TestHeap)), TestHeap);
             let out = Out::with_sink_in(
                 Stream::Out,
@@ -3700,7 +3754,8 @@ mod tests {
             match command(&cx, &args, &fs, env_opt, net.as_ref(), &clock, &out, heap) {
                 Ok(status) => {
                     assert_eq!(status, Status::OK);
-                    Ok(OwnString::from_utf8(captured.lock().clone()).unwrap())
+                    let Ok(text) = OwnString::from_utf8(captured.lock().clone()) else { panic!("invalid UTF-8 output") };
+                    Ok(text)
                 }
                 Err(err) => {
                     let msg = format(TestHeap, format_args!("{err}"));
@@ -3712,7 +3767,10 @@ mod tests {
         let run_deploy = || run_deploy_with(&[], None);
 
         // Deploy 1: cold sync — all 4 source files missing & uploaded, gen #1.
-        let out1 = run_deploy().expect("deploy 1 must succeed");
+        let out1 = match run_deploy() {
+            Ok(out) => out,
+            Err(err) => panic!("deploy 1 must succeed: {err}"),
+        };
         assert!(out1.contains("synced 4/4 files"), "{out1}");
         assert!(out1.contains("https://demo-app.app.ix.dev [gen #1, 0 migrated]"), "{out1}");
         {
@@ -3730,7 +3788,10 @@ mod tests {
         }
 
         // Deploy 2: unchanged — 0 missing blobs, `/_deploy/upload` is SKIPPED completely!
-        let out2 = run_deploy().expect("deploy 2 must succeed");
+        let out2 = match run_deploy() {
+            Ok(out) => out,
+            Err(err) => panic!("deploy 2 must succeed: {err}"),
+        };
         assert!(out2.contains("synced 0/4 files (0 B)"), "{out2}");
         assert!(out2.contains("https://demo-app.app.ix.dev [gen #2, 2 migrated]"), "{out2}");
         {
@@ -3743,7 +3804,10 @@ mod tests {
         // Deploy 3: edit 1 file (`src/main.rs`) — uploads ONLY the 1 changed file!
         let edited_main = "fn main() { println!(\"v2\"); }\n";
         publish_fixture(&proj_dir, "src/main.rs", edited_main.as_bytes());
-        let out3 = run_deploy().expect("deploy 3 must succeed");
+        let out3 = match run_deploy() {
+            Ok(out) => out,
+            Err(err) => panic!("deploy 3 must succeed: {err}"),
+        };
         assert!(out3.contains("synced 1/4 files"), "{out3}");
         assert!(out3.contains("https://demo-app.app.ix.dev [gen #3, 2 migrated]"), "{out3}");
         {
@@ -3761,7 +3825,7 @@ mod tests {
 
         // Deploy 4: introduce `unsafe { }` -> server refuses loudly, CLI returns typed DeployError.
         publish_fixture(&proj_dir, "src/main.rs", b"fn main() { unsafe { } }\n");
-        let err4 = run_deploy().expect_err("unsafe code must be refused loudly by server");
+        let Err(err4) = run_deploy() else { panic!("unsafe code must be refused loudly by server") };
         assert!(err4.contains("unsafe code violation"), "{err4}");
 
         // Deploy 5-9: enforce Bearer token authentication on `/_deploy/{negotiate,upload,build}`!
@@ -3772,16 +3836,19 @@ mod tests {
         publish_fixture(&proj_dir, "src/main.rs", b"fn main() { println!(\"v3-auth\"); }\n");
 
         // 5. Missing token -> server refuses 401 cleanly on `/_deploy/negotiate`.
-        let err5 = run_deploy_with(&[], None).expect_err("missing token must fail with 401");
+        let Err(err5) = run_deploy_with(&[], None) else { panic!("missing token must fail with 401") };
         assert!(err5.contains("HTTP 401") && err5.contains("unauthorized"), "{err5}");
 
         // 6. Wrong `--token` -> server refuses 401 cleanly and error NEVER echoes the secret.
         let wrong = "wrong-secret-never-echoed";
-        let err6 = run_deploy_with(&["--token", wrong], None).expect_err("wrong token must fail with 401");
+        let Err(err6) = run_deploy_with(&["--token", wrong], None) else { panic!("wrong token must fail with 401") };
         assert!(err6.contains("HTTP 401") && !err6.contains(wrong), "{err6}");
 
         // 7. Valid `--token` -> sends `Authorization: Bearer <secret>` on negotiate, upload, AND build.
-        let out7 = run_deploy_with(&["--token", MOCK_DEPLOY_TOKEN], None).expect("deploy with valid --token must succeed");
+        let out7 = match run_deploy_with(&["--token", MOCK_DEPLOY_TOKEN], None) {
+            Ok(out) => out,
+            Err(err) => panic!("deploy with valid --token must succeed: {err}"),
+        };
         assert!(out7.contains("https://demo-app.app.ix.dev [gen #4, 2 migrated]") && !out7.contains(MOCK_DEPLOY_TOKEN), "{out7}");
         {
             let st = state.lock();
@@ -3794,7 +3861,10 @@ mod tests {
         state.lock().authenticated.fill(None);
         let vars = bstd::env::Vars::from_pairs_in(&[(BLAZE_DEPLOY_TOKEN, MOCK_DEPLOY_TOKEN)], heap.shared());
         let env = Env::from_vars(vars);
-        let out8 = run_deploy_with(&[], Some(&env)).expect("deploy with explicit BLAZE_DEPLOY_TOKEN must succeed");
+        let out8 = match run_deploy_with(&[], Some(&env)) {
+            Ok(out) => out,
+            Err(err) => panic!("deploy with explicit BLAZE_DEPLOY_TOKEN must succeed: {err}"),
+        };
         assert!(out8.contains("https://demo-app.app.ix.dev [gen #5, 2 migrated]") && !out8.contains(MOCK_DEPLOY_TOKEN), "{out8}");
         {
             let st = state.lock();
@@ -3804,19 +3874,22 @@ mod tests {
         }
 
         // 9. `--dry-run` with `--token` succeeds without network and NEVER prints the secret.
-        let out9 = run_deploy_with(&["--token", MOCK_DEPLOY_TOKEN, "--dry-run"], None).expect("dry-run with token must succeed");
+        let out9 = match run_deploy_with(&["--token", MOCK_DEPLOY_TOKEN, "--dry-run"], None) {
+            Ok(out) => out,
+            Err(err) => panic!("dry-run with token must succeed: {err}"),
+        };
         assert!(out9.contains("dry-run: https://demo-app.app.ix.dev") && !out9.contains(MOCK_DEPLOY_TOKEN), "{out9}");
 
         // Clean up mock server and temp project directory.
         stop.store(true, Ordering::Relaxed);
-        TcpStream::connect(addr).expect("mock deploy I/O");
-        server_thread.join().expect("mock deploy I/O");
+        let Ok(_) = TcpStream::connect(addr) else { panic!("mock deploy I/O") };
+        let Ok(_) = server_thread.join() else { panic!("mock deploy I/O") };
     }
 
     #[test]
     fn localhost_mock_server_v1_binary_deploy_status_and_rollback() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral localhost port");
-        let addr = listener.local_addr().expect("local_addr");
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { panic!("bind ephemeral localhost port") };
+        let Ok(addr) = listener.local_addr() else { panic!("local_addr") };
         let heap = blaze_own::testing::heap();
 
         struct V1State {
@@ -3846,60 +3919,66 @@ mod tests {
 
         let server_thread = thread::spawn(move || {
             for _ in 0..16 {
-                let (mut stream, _) = listener.accept().expect("mock accept");
+                let Ok((mut stream, _)) = listener.accept() else { panic!("mock accept") };
                 if srv_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                stream.set_read_timeout(Some(Duration::from_secs(5))).expect("mock deploy I/O");
-                stream.set_write_timeout(Some(Duration::from_secs(5))).expect("mock deploy I/O");
+                let Ok(_) = stream.set_read_timeout(Some(Duration::from_secs(5))) else { panic!("mock deploy I/O") };
+                let Ok(_) = stream.set_write_timeout(Some(Duration::from_secs(5))) else {
+                    panic!("mock deploy I/O");
+                };
 
-                let mut raw = Vec::new_in(TestHeap);
+                let alloc = blaze_own::testing::heap().alloc();
+                let mut raw = with alloc = alloc { Scratch::new() };
                 let mut chunk = [0u8; 4096];
                 let mut header_end = None;
                 let mut content_len = 0usize;
                 let mut content_type = OwnString::new_in(TestHeap);
-                let mut auth = OwnString::new_in(TestHeap);
+                let mut auth = guard(CapString::new(), alloc);
                 while header_end.is_none() {
                     assert!(raw.len() < 16 * 1024, "oversized mock headers");
-                    let n = stream.read(&mut chunk).expect("mock request read");
+                    let Ok(n) = stream.read(&mut chunk) else { panic!("mock request read") };
                     assert_ne!(n, 0, "truncated mock request");
-                    raw.extend_from_slice(&chunk[..n]);
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    with alloc = alloc { raw.extend_from_slice(&chunk[..n]); }
+                    if let Some(pos) = raw.as_slice().windows(4).position(|w| w == b"\r\n\r\n") {
                         assert!(pos + 4 <= 16 * 1024, "oversized mock headers");
                         header_end = Some(pos + 4);
-                        let head = core::str::from_utf8(&raw[..pos]).expect("valid mock request head");
+                        let Ok(head) = core::str::from_utf8(&raw.as_slice()[..pos]) else { panic!("valid mock request head") };
                         for line in head.lines().skip(1) {
                             if let Some((k, v)) = line.split_once(':') {
                                 if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse().expect("valid Content-Length");
+                                    content_len = match v.trim().parse() {
+                                        Ok(len) => len,
+                                        Err(err) => panic!("invalid Content-Length: {err}"),
+                                    };
                                 } else if k.trim().eq_ignore_ascii_case("content-type") {
                                     content_type = OwnString::from_str_in(v.trim(), TestHeap);
                                 } else if k.trim().eq_ignore_ascii_case("authorization") {
-                                    auth = OwnString::from_str_in(v.trim(), TestHeap);
+                                    auth = diagnostic(alloc, v.trim());
                                 }
                             }
                         }
                     }
                 }
                 assert!(content_len <= MAX_RESPONSE_BYTES, "oversized mock request");
-                let body_start = header_end.expect("complete request headers");
-                let end = body_start.checked_add(content_len).expect("request length overflow");
+                let Some(body_start) = header_end else { panic!("complete request headers") };
+                let Some(end) = body_start.checked_add(content_len) else { panic!("request length overflow") };
                 while raw.len() < end {
-                    let n = stream.read(&mut chunk).expect("mock request read");
+                    let Ok(n) = stream.read(&mut chunk) else { panic!("mock request read") };
                     assert_ne!(n, 0, "truncated mock request");
-                    raw.extend_from_slice(&chunk[..n]);
+                    with alloc = alloc { raw.extend_from_slice(&chunk[..n]); }
                 }
 
-                let head = core::str::from_utf8(&raw[..body_start]).expect("valid mock request head");
-                let first_line = head.lines().next().expect("request line");
+                let Ok(head) = core::str::from_utf8(&raw.as_slice()[..body_start]) else { panic!("valid mock request head") };
+                let Some(first_line) = head.lines().next() else { panic!("request line") };
                 let mut parts = first_line.split_whitespace();
-                let method = parts.next().expect("request method and target");
-                let target = parts.next().expect("request method and target");
+                let Some(method) = parts.next() else { panic!("request method and target") };
+                let Some(target) = parts.next() else { panic!("request method and target") };
                 let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let body = raw.get(body_start..end).expect("complete request body");
+                let Some(body) = raw.as_slice().get(body_start..end) else { panic!("complete request body") };
 
                 let (status_line, resp_body) = if auth.as_str() != MOCK_DEPLOY_BEARER {
-                    ("401 Unauthorized", OwnString::from_str_in(r#"{"error":"invalid_capability_token"}"#, TestHeap))
+                    ("401 Unauthorized", diagnostic(alloc, r#"{"error":"invalid_capability_token"}"#))
                 } else {
                     let mut st = srv_state.lock();
                     match (method, path) {
@@ -3911,12 +3990,12 @@ mod tests {
                                 st.reject_next = false;
                                 (
                                     "400 Bad Request",
-                                    OwnString::from_str_in(r#"{"error":"verification_failed","detail":"SVC instruction forbidden"}"#, TestHeap),
+                                    diagnostic(alloc, r#"{"error":"verification_failed","detail":"SVC instruction forbidden"}"#),
                                 )
                             } else {
                                 let digest = FileDigest::hash_bytes(body);
-                                let hex_arr = digest.to_hex_array();
-                                let hex = core::str::from_utf8(&hex_arr).unwrap();
+                                let mut hex_arr = digest.to_hex_array();
+                                let Ok(hex) = core::str::from_utf8(&hex_arr) else { panic!("invalid UTF-8") };
                                 let reloaded = st.deploys > 0;
                                 if reloaded {
                                     st.prev_hash = Some(st.active_hash.clone());
@@ -3924,16 +4003,17 @@ mod tests {
                                 st.active_hash = OwnString::from_str_in(hex, TestHeap);
                                 st.deploys += 1;
                                 st.epoch += 1;
-                                let hex = if reloaded {
-                                    let mut short = OwnString::from_str_in(hex.get(..32).expect("32 hexadecimal digits"), TestHeap);
-                                    short.as_mut_str().make_ascii_uppercase();
-                                    short
+                                let reported_hash = if reloaded {
+                                    let Some(prefix) = hex_arr.get_mut(..32) else { panic!("32 hexadecimal digits") };
+                                    prefix.make_ascii_uppercase();
+                                    prefix
                                 } else {
-                                    OwnString::from_str_in(hex, TestHeap)
+                                    hex_arr.as_mut_slice()
                                 };
+                                let Ok(hex) = core::str::from_utf8(reported_hash) else { panic!("invalid UTF-8") };
                                 (
                                     "200 OK",
-                                    format(TestHeap, format_args!(
+                                    format_scratch(alloc, format_args!(
                                         r#"{{"service":"my-game","reloaded":{reloaded},"addr":"127.0.0.1:8080","code_hash":"{hex}","epoch":{},"deploys":{}}}"#,
                                         st.epoch, st.deploys
                                     )),
@@ -3942,7 +4022,7 @@ mod tests {
                         }
                         ("GET", "/v1/services") => (
                             "200 OK",
-                            format(TestHeap, format_args!(
+                            format_scratch(alloc, format_args!(
                                 r#"{{"services":[{{"name":"my-game","addr":"127.0.0.1:8080","code_hash":"{}","epoch":{},"deploys":{}}}],"stats":{{"turns":12,"turn_p50_us":15,"turn_p99_us":40,"missed_50ms_deadlines":0}}}}"#,
                                 st.active_hash, st.epoch, st.deploys
                             )),
@@ -3955,25 +4035,25 @@ mod tests {
                                 st.epoch += 1;
                                 (
                                     "200 OK",
-                                    format(TestHeap, format_args!(
+                                    format_scratch(alloc, format_args!(
                                         r#"{{"service":"my-game","rolled_back":true,"code_hash":"{}","epoch":{}}}"#,
                                         st.active_hash, st.epoch
                                     )),
                                 )
                             } else {
-                                ("400 Bad Request", OwnString::from_str_in(r#"{"error":"no_previous_version"}"#, TestHeap))
+                                ("400 Bad Request", diagnostic(alloc, r#"{"error":"no_previous_version"}"#))
                             }
                         }
-                        _ => ("404 Not Found", OwnString::from_str_in(r#"{"error":"not_found"}"#, TestHeap)),
+                        _ => ("404 Not Found", diagnostic(alloc, r#"{"error":"not_found"}"#)),
                     }
                 };
 
-                let response = format(TestHeap, format_args!(
+                let response = format_scratch(alloc, format_args!(
                     "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
+                    resp_body.as_bytes().len()
                 ));
-                stream.write_all(response.as_bytes()).expect("mock deploy I/O");
-                stream.flush().expect("mock deploy I/O");
+                let Ok(_) = stream.write_all(response.as_bytes()) else { panic!("mock deploy I/O") };
+                let Ok(_) = stream.flush() else { panic!("mock deploy I/O") };
             }
         });
 
@@ -3990,11 +4070,11 @@ mod tests {
         let env = Env::from_vars(vars);
 
         let run_cli = |cli_args: &[&str]| -> Result<OwnString<TestHeap>, OwnString<TestHeap>> {
-            let io: Io = bstd::test::native(proj_dir.path()).expect("native io");
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-            let fs = io.need_fs().expect("fs");
+            let Ok(io) = bstd::test::native(proj_dir.path()) else { panic!("native io") };
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
+            let Ok(fs) = io.need_fs() else { panic!("fs") };
             let net = io.net();
-            let clock = io.need_clock().expect("clock");
+            let Ok(clock) = io.need_clock() else { panic!("clock") };
             let captured = Arc::new_in(Lock::new("deploy.capture", Vec::new_in(TestHeap)), TestHeap);
             let out = Out::with_sink_in(
                 Stream::Out,
@@ -4007,7 +4087,8 @@ mod tests {
             match command(&cx, &args, &fs, Some(&env), net.as_ref(), &clock, &out, heap) {
                 Ok(status) => {
                     assert_eq!(status, Status::OK);
-                    Ok(OwnString::from_utf8(captured.lock().clone()).unwrap())
+                    let Ok(text) = OwnString::from_utf8(captured.lock().clone()) else { panic!("invalid UTF-8 output") };
+                    Ok(text)
                 }
                 Err(err) => {
                     let msg = format(TestHeap, format_args!("{err}"));
@@ -4018,7 +4099,10 @@ mod tests {
         };
 
         // 1. First `.ixa64` deploy using IX_HOST + IX_TOKEN env vars (zero --server/--token flags).
-        let out1 = run_cli(&["blaze", "deploy", "my_game.ixa64", "--port", "8080"]).expect("v1 deploy 1");
+        let out1 = match run_cli(&["blaze", "deploy", "my_game.ixa64", "--port", "8080"]) {
+            Ok(out) => out,
+            Err(err) => panic!("v1 deploy 1: {err}"),
+        };
         assert!(out1.contains("deployed my-game (8 B) -> 127.0.0.1:8080 [live, epoch #1"), "{out1}");
         assert!(!out1.contains(MOCK_DEPLOY_TOKEN));
         {
@@ -4030,30 +4114,39 @@ mod tests {
 
         // 2. Second `.ixa64` deploy with `--no-supervisor` triggers live reload.
         publish_fixture(&proj_dir, "my_game.ixa64", &bin_v2);
-        let out2 = run_cli(&["blaze", "deploy", "my_game.ixa64", "--no-supervisor"]).expect("v1 deploy 2");
+        let out2 = match run_cli(&["blaze", "deploy", "my_game.ixa64", "--no-supervisor"]) {
+            Ok(out) => out,
+            Err(err) => panic!("v1 deploy 2: {err}"),
+        };
         assert!(out2.contains("deployed my-game (8 B) -> 127.0.0.1:8080 [reloaded, epoch #2"), "{out2}");
         assert_eq!(state.lock().last_query, "service=my-game&port=0&supervisor=false");
 
         // 3. `--status` lists active service and runtime stats.
-        let out3 = run_cli(&["blaze", "deploy", "--status", "--app", "my-game"]).expect("v1 status");
+        let out3 = match run_cli(&["blaze", "deploy", "--status", "--app", "my-game"]) {
+            Ok(out) => out,
+            Err(err) => panic!("v1 status: {err}"),
+        };
         assert!(out3.contains("my-game -> 127.0.0.1:8080 [epoch #2, deploys=2"), "{out3}");
         assert!(out3.contains("stats: turns=12 p50=15us p99=40us missed_50ms=0"), "{out3}");
 
         // 4. `--rollback` rolls back to v1 hash.
-        let out4 = run_cli(&["blaze", "deploy", "--rollback", "--app", "my-game"]).expect("v1 rollback");
+        let out4 = match run_cli(&["blaze", "deploy", "--rollback", "--app", "my-game"]) {
+            Ok(out) => out,
+            Err(err) => panic!("v1 rollback: {err}"),
+        };
         let v1_hex_arr = FileDigest::hash_bytes(&bin_v1).to_hex_array();
-        let v1_short = core::str::from_utf8(&v1_hex_arr).expect("hexadecimal digest")
-            .get(..12).expect("digest prefix");
+        let Ok(digest) = core::str::from_utf8(&v1_hex_arr) else { panic!("hexadecimal digest") };
+        let Some(v1_short) = digest.get(..12) else { panic!("digest prefix") };
         assert!(out4.contains(format(TestHeap, format_args!("rolled back my-game -> code {v1_short} [epoch #3]")).as_str()), "{out4}");
 
         // 5. Server verification rejection returns error + detail without leaking token.
         state.lock().reject_next = true;
-        let err5 = run_cli(&["blaze", "deploy", "my_game.ixa64"]).expect_err("verification failure");
+        let Err(err5) = run_cli(&["blaze", "deploy", "my_game.ixa64"]) else { panic!("verification failure") };
         assert!(err5.contains("verification_failed: SVC instruction forbidden"), "{err5}");
         assert!(!err5.contains(MOCK_DEPLOY_TOKEN));
 
         stop.store(true, Ordering::Relaxed);
-        TcpStream::connect(addr).expect("mock deploy I/O");
-        server_thread.join().expect("mock deploy I/O");
+        let Ok(_) = TcpStream::connect(addr) else { panic!("mock deploy I/O") };
+        let Ok(_) = server_thread.join() else { panic!("mock deploy I/O") };
     }
 }

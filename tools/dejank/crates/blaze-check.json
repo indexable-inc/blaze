@@ -160,6 +160,17 @@
         "crates/blaze-check/src/lib.rs",
         "crates/blaze-check/src/thread.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Handle fallible model operations and expected errors explicitly in tests.",
+      "mechanism": "Share a caller-tracked Result match for successful operations. Keep thread_local! and its model tests. blaze-reclaim invokes the export directly in src/model.rs:234 and through imports in src/sync.rs and src/lib.rs.",
+      "files": [
+        "crates/blaze-check/src/explore/search/tests.rs",
+        "crates/blaze-check/src/tests.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran. Zero glob imports, format_into! calls or unwrap/expect family calls."
     }
   ],
   "open": [],

@@ -6,7 +6,7 @@ use core::any::TypeId;
 use core::marker::PhantomData;
 use core::ops::Range;
 
-use blaze_own::cap::{BitCol as CapBitCol, Vec as CapVec};
+use blaze_own::cap::{self, BitCol as CapBitCol};
 use blaze_own::Alloc;
 
 use super::column::{downcast_slice_and_enabled, downcast_slice_mut_and_enabled};
@@ -70,7 +70,7 @@ impl FetchIds {
     }
 }
 
-fn push_unique_id(vec: &mut CapVec<Id>, id: Id) -> Result<(), EcsError> using alloc: Alloc<'_> {
+fn push_unique_id(vec: &mut cap::Vec<Id>, id: Id) -> Result<(), EcsError> using alloc: Alloc<'_> {
     if !vec.as_slice().contains(&id) {
         vec.try_push(id).map_err(|r| EcsError::Alloc(r.why))?;
     }
@@ -106,8 +106,8 @@ pub trait QueryFetch {
     /// their [`Id`]s to `reads` and `writes` for automatic [`super::pipeline::Pipeline`] batching.
     fn register_access<'a>(
         world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
+        reads: &mut cap::Vec<Id>,
+        writes: &mut cap::Vec<Id>,
     ) -> Result<(), EcsError>
     using alloc: Alloc<'a>;
 
@@ -279,8 +279,8 @@ fn visit_runs<const N: usize>(
 
 fn register_ids<const N: usize>(
     access: &[(ComponentId, bool); N],
-    reads: &mut CapVec<Id>,
-    writes: &mut CapVec<Id>,
+    reads: &mut cap::Vec<Id>,
+    writes: &mut cap::Vec<Id>,
 ) -> Result<(), EcsError> using alloc: Alloc<'_> {
     check_ids(access)?;
     for &(cid, write) in access {
@@ -349,8 +349,8 @@ where
 
     fn register_access<'a>(
         world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
+        reads: &mut cap::Vec<Id>,
+        writes: &mut cap::Vec<Id>,
     ) -> Result<(), EcsError> using alloc: Alloc<'a> {
         let access = [(world.component::<A::Component>()?, A::WRITE)];
         register_ids(&access, reads, writes)
@@ -419,8 +419,8 @@ where
 
     fn register_access<'a>(
         world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
+        reads: &mut cap::Vec<Id>,
+        writes: &mut cap::Vec<Id>,
     ) -> Result<(), EcsError> using alloc: Alloc<'a> {
         let access = [
             (world.component::<A::Component>()?, A::WRITE),
@@ -514,8 +514,8 @@ where
 
     fn register_access<'a>(
         world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
+        reads: &mut cap::Vec<Id>,
+        writes: &mut cap::Vec<Id>,
     ) -> Result<(), EcsError> using alloc: Alloc<'a> {
         let access = [
             (world.component::<A::Component>()?, A::WRITE),
@@ -608,8 +608,8 @@ where
 
     fn register_access<'a>(
         world: &mut World<'a>,
-        reads: &mut CapVec<Id>,
-        writes: &mut CapVec<Id>,
+        reads: &mut cap::Vec<Id>,
+        writes: &mut cap::Vec<Id>,
     ) -> Result<(), EcsError> using alloc: Alloc<'a> {
         let access = [
             (world.component::<A::Component>()?, A::WRITE),

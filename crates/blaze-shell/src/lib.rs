@@ -365,11 +365,11 @@ mod tests {
         for script in ["printf abc", "printf abc >&2"] {
             let mut command = std::process::Command::new("/bin/sh");
             command.args(["-c", script]);
-            let error = super::capture_command(
+            let Err(error) = super::capture_command(
                 command,
                 std::time::Duration::from_secs(2),
                 super::CaptureLimit::Complete(2),
-            ).unwrap_err();
+            ) else { panic!("expected output overflow") };
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
     }
@@ -378,11 +378,11 @@ mod tests {
     fn inherited_output_descriptor_cannot_extend_deadline() {
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "sleep 1 & exit 0"]);
-        let error = super::capture_command(
+        let Err(error) = super::capture_command(
             command,
             std::time::Duration::from_millis(100),
             super::CaptureLimit::Complete(32),
-        ).unwrap_err();
+        ) else { panic!("expected capture timeout") };
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
@@ -421,7 +421,9 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!("blaze-shell-test-{tag}-{nanos}"));
-        fs::create_dir_all(&dir).expect("create temp test dir");
+        if let Err(error) = fs::create_dir_all(&dir) {
+            panic!("create test directory: {error}");
+        }
         dir
     }
 
@@ -454,7 +456,7 @@ mod tests {
             0,
             BlockBody::Value(Value::Table(table)),
         );
-        assert!(store.block(tbl_id).unwrap().folded, "30-row table should start folded");
+        assert!(store.block(tbl_id).is_some_and(|block| block.folded), "30-row table should start folded");
 
         // 2. Add a Record block.
         let mut rec = Record::new(alloc);
@@ -582,12 +584,13 @@ mod tests {
         store.set_active_state(s2.fork());
 
         // Fork from historical block `b1`: should have only [b1], `x == 10`, and no `y`!
-        let fork_branch = store
-            .fork_from_block(b1, Some("exp"))
-            .expect("fork from block 1");
+        let Some(fork_branch) = store
+            .fork_from_block(b1, Some("exp")) else {
+            panic!("fork from block 1");
+        };
         assert_eq!(store.active_branch_id(), fork_branch);
         assert_eq!(store.active_blocks().len(), 1);
-        assert_eq!(store.active_state().get_var("x").unwrap().value, Value::Int(10));
+        assert_eq!(store.active_state().get_var("x").map(|slot| &slot.value), Some(&Value::Int(10)));
         assert!(store.active_state().get_var("y").is_none());
 
         // Mutating the forked branch must NOT affect `main`.
@@ -597,8 +600,8 @@ mod tests {
 
         assert!(store.switch_branch(main_branch));
         assert_eq!(store.active_blocks().len(), 2);
-        assert_eq!(store.active_state().get_var("x").unwrap().value, Value::Int(99));
-        assert_eq!(store.active_state().get_var("y").unwrap().value, Value::Int(200));
+        assert_eq!(store.active_state().get_var("x").map(|slot| &slot.value), Some(&Value::Int(99)));
+        assert_eq!(store.active_state().get_var("y").map(|slot| &slot.value), Some(&Value::Int(200)));
         assert!(store.active_state().get_var("z").is_none());
     }
 
@@ -666,30 +669,49 @@ mod tests {
 
         // Normal `.git/HEAD` directory.
         let repo = make_temp_dir("git-normal");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/blaze-shell\n").unwrap();
+        if let Err(error) = fs::create_dir_all(repo.join(".git")) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/blaze-shell\n") {
+            panic!("write test fixture: {error}");
+        }
         let nested = repo.join("crates/blaze-shell");
-        fs::create_dir_all(&nested).unwrap();
-        let head = read_git_head(nested.to_str().unwrap()).expect("normal git head");
+        if let Err(error) = fs::create_dir_all(&nested) {
+            panic!("create test directory: {error}");
+        }
+        let Some(nested_path) = nested.to_str() else { panic!("non-UTF-8 test path") };
+        let Some(head) = read_git_head(nested_path) else {
+            panic!("normal git head");
+        };
         assert_eq!(head.label, "feat/blaze-shell");
         assert!(!head.detached);
 
         // Detached HEAD hash.
-        fs::write(repo.join(".git/HEAD"), "a1b2c3d4e5f678901234567890abcdef12345678\n").unwrap();
-        let detached = read_git_head(nested.to_str().unwrap()).expect("detached head");
+        if let Err(error) = fs::write(repo.join(".git/HEAD"), "a1b2c3d4e5f678901234567890abcdef12345678\n") {
+            panic!("write test fixture: {error}");
+        }
+        let Some(detached) = read_git_head(nested_path) else {
+            panic!("detached head");
+        };
         assert_eq!(detached.label, "a1b2c3d");
         assert!(detached.detached);
 
         // Git worktree where `.git` is a file pointing to `gitdir: ...`.
         let wt_gitdir = make_temp_dir("git-wt-dir");
-        fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/worktree-branch\n").unwrap();
+        if let Err(error) = fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/worktree-branch\n") {
+            panic!("write test fixture: {error}");
+        }
         let wt_root = make_temp_dir("git-wt-root");
-        fs::write(
+        if let Err(error) = fs::write(
             wt_root.join(".git"),
             format!("gitdir: {}\n", wt_gitdir.display()),
-        )
-        .unwrap();
-        let wt_head = read_git_head(wt_root.to_str().unwrap()).expect("worktree git head");
+        ) {
+            panic!("write test fixture: {error}");
+        }
+        let Some(wt_path) = wt_root.to_str() else { panic!("non-UTF-8 worktree path") };
+        let Some(wt_head) = read_git_head(wt_path) else {
+            panic!("worktree git head");
+        };
         assert_eq!(wt_head.label, "worktree-branch");
         assert!(!wt_head.detached);
 
@@ -973,7 +995,7 @@ mod tests {
             in_session: false,
         });
         ed.start_reverse_search_for("hydra", "/Volumes/Projects/blaze");
-        assert_eq!(ed.reverse_search.as_ref().unwrap().scope, HistoryScope::Global);
+        assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Global));
         ed.reverse_search_push('b');
         ed.reverse_search_push('v');
         ed.reverse_search_push('i');
@@ -983,11 +1005,11 @@ mod tests {
             Some("blaze test -p blaze-vim")
         );
         ed.reverse_search_cycle_scope();
-        assert_eq!(ed.reverse_search.as_ref().unwrap().scope, HistoryScope::Host);
+        assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Host));
         ed.reverse_search_cycle_scope();
-        assert_eq!(ed.reverse_search.as_ref().unwrap().scope, HistoryScope::Directory);
+        assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Directory));
         ed.reverse_search_cycle_scope();
-        assert_eq!(ed.reverse_search.as_ref().unwrap().scope, HistoryScope::Session);
+        assert_eq!(ed.reverse_search.as_ref().map(|search| search.scope), Some(HistoryScope::Session));
     }
 
     #[test]
@@ -1058,12 +1080,15 @@ mod tests {
 
         // 2. Context-aware SSH completion powered by sans-IO `blaze-ssh`!
         let home = make_temp_dir("ssh-comp");
-        fs::create_dir_all(home.join(".ssh")).unwrap();
-        fs::write(
+        if let Err(error) = fs::create_dir_all(home.join(".ssh")) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::write(
             home.join(".ssh/config"),
             "Host blaze-vm\n  HostName 10.0.0.42\n  User builder\n  Port 2222\n",
-        )
-        .unwrap();
+        ) {
+            panic!("write test fixture: {error}");
+        }
         let alloc = blaze_own::testing::heap().alloc();
         let home_str = home.to_string_lossy().into_owned();
         let state = EngineState::new(&home_str, &[("HOME", &home_str)], alloc);
@@ -1101,9 +1126,9 @@ mod tests {
             "expected clickable sort header for `size`"
         );
         assert!(store.toggle_table_sort(bid, 1));
-        assert_eq!(store.block(bid).unwrap().table_sort, Some((1, true)));
+        assert_eq!(store.block(bid).and_then(|block| block.table_sort), Some((1, true)));
         assert!(store.toggle_table_sort(bid, 1));
-        assert_eq!(store.block(bid).unwrap().table_sort, Some((1, false)));
+        assert_eq!(store.block(bid).and_then(|block| block.table_sort), Some((1, false)));
     }
 
     #[test]
@@ -1154,7 +1179,7 @@ mod tests {
         zo.extend_from_slice(&3u32.to_le_bytes());
         zo.extend_from_slice(&1u64.to_le_bytes());
         let p = b"/tmp/hello-world";
-        zo.extend_from_slice(&u64::try_from(p.len()).unwrap().to_le_bytes());
+        zo.extend_from_slice(&super::usize_to_u64(p.len()).to_le_bytes());
         zo.extend_from_slice(p);
         zo.extend_from_slice(&142.0f64.to_le_bytes());
         zo.extend_from_slice(&1_732_500_000i64.to_le_bytes());
@@ -1168,7 +1193,9 @@ mod tests {
         let state = EngineState::new("/tmp", &[], alloc);
         let store = BlockStore::new(state.fork());
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
-        let mut term = Terminal::new_in(VtOpts::new(40, 12, 1 << 16), alloc).unwrap();
+        let Ok(mut term) = Terminal::new_in(VtOpts::new(40, 12, 1 << 16), alloc) else {
+            panic!("terminal allocation failed");
+        };
         term.feed("█▛▜▙▟─│┌┐└┘".as_bytes());
         let scene = layout_fullscreen_terminal(
             &term,
@@ -1223,14 +1250,16 @@ mod tests {
     fn narrow_viewport_layouts_never_panic() {
         let alloc = blaze_own::testing::heap().alloc();
         let dir = make_temp_dir("narrow-vp");
-        fs::write(
+        if let Err(error) = fs::write(
             dir.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        let state = EngineState::new(dir.to_str().unwrap(), &[("HOME", "/tmp")], alloc);
+        ) {
+            panic!("write test fixture: {error}");
+        }
+        let Some(cwd) = dir.to_str() else { panic!("non-UTF-8 viewport path") };
+        let state = EngineState::new(cwd, &[("HOME", "/tmp")], alloc);
         let store = BlockStore::new(state.fork());
-        let prompt = PromptInfo::from_cwd(dir.to_str().unwrap(), "/tmp", 0, 0);
+        let prompt = PromptInfo::from_cwd(cwd, "/tmp", 0, 0);
         let editor = Editor::new();
 
         let mut yazi = crate::yazi::YaziState::open(&dir);
@@ -1289,12 +1318,24 @@ mod tests {
     #[test]
     fn dir_hover_preview_has_rich_svg_icons_and_sniff_metadata() {
         let dir = make_temp_dir("dir-hover");
-        fs::create_dir_all(dir.join("node_modules")).unwrap();
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("package.json"), r#"{"name":"site"}"#).unwrap();
-        fs::write(dir.join("bun.lock"), "{}").unwrap();
-        fs::write(dir.join("README.md"), "# Site\n").unwrap();
-        fs::write(dir.join(".env"), "KEY=1\n").unwrap();
+        if let Err(error) = fs::create_dir_all(dir.join("node_modules")) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::create_dir_all(dir.join("src")) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::write(dir.join("package.json"), r#"{"name":"site"}"#) {
+            panic!("write test fixture: {error}");
+        }
+        if let Err(error) = fs::write(dir.join("bun.lock"), "{}") {
+            panic!("write test fixture: {error}");
+        }
+        if let Err(error) = fs::write(dir.join("README.md"), "# Site\n") {
+            panic!("write test fixture: {error}");
+        }
+        if let Err(error) = fs::write(dir.join(".env"), "KEY=1\n") {
+            panic!("write test fixture: {error}");
+        }
 
         let kind = crate::yazi::load_hover_preview(&dir, "site/", None, 16);
         match kind {
@@ -1303,14 +1344,20 @@ mod tests {
                 assert!(meta.contains("2 dirs") && meta.contains("3 files"), "got {meta}");
                 assert_eq!(total_items, 5);
                 assert_eq!(hidden_count, 1);
-                let nm = entries.iter().find(|e| e.name == "node_modules").unwrap();
+                let Some(nm) = entries.iter().find(|e| e.name == "node_modules") else {
+                    panic!("missing node_modules");
+                };
                 assert_eq!(nm.icon, "folder_target");
                 assert!(nm.muted);
                 assert_eq!(nm.kind_label, "Build output");
-                let pkg = entries.iter().find(|e| e.name == "package.json").unwrap();
+                let Some(pkg) = entries.iter().find(|e| e.name == "package.json") else {
+                    panic!("missing package.json");
+                };
                 assert_eq!(pkg.icon, "json_dark");
                 assert!(!pkg.size_label.is_empty());
-                let md = entries.iter().find(|e| e.name == "README.md").unwrap();
+                let Some(md) = entries.iter().find(|e| e.name == "README.md") else {
+                    panic!("missing README.md");
+                };
                 assert_eq!(md.icon, "markdown_dark");
             }
             other => panic!("expected HoverKind::DirPreview, got {other:?}"),
@@ -1365,7 +1412,8 @@ mod tests {
         let mut rng: u64 = 0x5EED_CAFE_1234_5678;
         let mut next_index = || {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            usize::try_from(rng >> 32).unwrap()
+            let Ok(index) = usize::try_from(rng >> 32) else { panic!("index exceeds usize") };
+            index
         };
         for _ in 0..120 {
             let op = next_index() % 10;
@@ -1500,7 +1548,9 @@ mod tests {
             0,
             BlockBody::Value(Value::Nothing),
         );
-        let f1 = forked_store.fork_from_block(b1, Some("fork-1")).expect("fork-1");
+        let Some(f1) = forked_store.fork_from_block(b1, Some("fork-1")) else {
+            panic!("fork-1");
+        };
         let b2 = forked_store.record_block(
             "blaze check".to_owned(),
             prompt.clone(),
@@ -1511,7 +1561,9 @@ mod tests {
             0,
             BlockBody::Value(Value::Nothing),
         );
-        let f2 = forked_store.fork_from_block(b2, Some("fork-2")).expect("fork-2");
+        let Some(f2) = forked_store.fork_from_block(b2, Some("fork-2")) else {
+            panic!("fork-2");
+        };
         let tree = crate::layout::collect_branch_tree(&forked_store);
         assert_eq!(tree.len(), 3);
         assert_eq!((tree[0].depth, tree[1].depth, tree[2].depth), (0, 1, 2));
@@ -1603,7 +1655,9 @@ mod tests {
         if !readme.is_file() {
             return;
         }
-        let content = fs::read_to_string(&readme).expect("read README.md");
+        let Ok(content) = fs::read_to_string(&readme) else {
+            panic!("read README.md");
+        };
         let alloc = blaze_own::testing::heap().alloc();
         let cwd = root.to_string_lossy().into_owned();
         let state = EngineState::new(&cwd, &[], alloc);
@@ -1664,8 +1718,9 @@ mod tests {
             ("target".to_owned(), true),
             (".git".to_owned(), true),
         ];
-        let statuses = crate::prompt::git_ls_entry_statuses(&root, &entries, None)
-            .expect("expected git statuses inside repo");
+        let Some(statuses) = crate::prompt::git_ls_entry_statuses(&root, &entries, None) else {
+            panic!("expected git statuses inside repo");
+        };
         assert_eq!(statuses.len(), 4);
         assert_ne!(statuses[0], crate::prompt::GitFileStatus::Ignored);
         assert_ne!(statuses[0], crate::prompt::GitFileStatus::Untracked);
@@ -1717,29 +1772,38 @@ symbol = "👋🌎"
 "~/Projects/blaze" = "🔥"
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let cfg = crate::config::UserConfig::parse_in(toml, alloc).expect("valid host configuration");
-        let h_local = cfg.resolve_host("hydra", false).expect("local host");
+        let Ok(cfg) = crate::config::UserConfig::parse_in(toml, alloc) else {
+            panic!("valid host configuration");
+        };
+        let Some(h_local) = cfg.resolve_host("hydra", false) else {
+            panic!("local host");
+        };
         assert_eq!(h_local.symbol_str(), Some("🦑"));
         assert_eq!(h_local.label_str(), Some(""));
 
-        let h_prod = cfg.resolve_host("prod", true).expect("prod host");
+        let Some(h_prod) = cfg.resolve_host("prod", true) else {
+            panic!("prod host");
+        };
         assert_eq!(h_prod.symbol_str(), Some("⚡"));
         assert_eq!(h_prod.label_str(), Some("prod-gpu"));
 
         // Exact match AND nested subdir prefix match both inherit `👋🌎`!
-        let p_exact = cfg
-            .resolve_project("/Volumes/Projects/tmp/hello-world", "/Users/test")
-            .expect("exact project match");
+        let Some(p_exact) = cfg
+            .resolve_project("/Volumes/Projects/tmp/hello-world", "/Users/test") else {
+            panic!("exact project match");
+        };
         assert_eq!(p_exact.symbol_str(), Some("👋🌎"));
-        let p_sub = cfg
-            .resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/test")
-            .expect("subdir prefix match");
+        let Some(p_sub) = cfg
+            .resolve_project("/Volumes/Projects/tmp/hello-world/src", "/Users/test") else {
+            panic!("subdir prefix match");
+        };
         assert_eq!(p_sub.symbol_str(), Some("👋🌎"));
 
         // Tilde shorthand rule works too!
-        let p_tilde = cfg
-            .resolve_project("/Users/test/Projects/blaze/crates", "/Users/test")
-            .expect("tilde shorthand match");
+        let Some(p_tilde) = cfg
+            .resolve_project("/Users/test/Projects/blaze/crates", "/Users/test") else {
+            panic!("tilde shorthand match");
+        };
         assert_eq!(p_tilde.symbol_str(), Some("🔥"));
 
         assert_eq!(crate::config::symbol_cluster_count("🦑"), 1);

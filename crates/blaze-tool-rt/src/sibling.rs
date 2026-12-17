@@ -497,12 +497,16 @@ pub fn normalize_tool_argv<'a, 'b>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Caps, Forwarding, MAX_NAME_LEN, SiblingTool, candidate_paths, format_scratch,
+        forwarded_args, normalize_tool_argv, render_missing_tool_fix_box, resolve_external_with,
+        resolve_tool_with, valid_subcommand,
+    };
 
     #[test]
     fn resolves_sibling_beside_current_exe_before_blaze_home() {
         let alloc = blaze_own::testing::heap().alloc();
-        let resolved = resolve_tool_with(
+        let Ok(resolved) = resolve_tool_with(
             SiblingTool::Prove,
             Some("/opt/blaze/bin/blaze"),
             None,
@@ -511,15 +515,14 @@ mod tests {
             "",
             |path| path == "/opt/blaze/bin/blaze-prove" || path == "/Users/dev/.blaze/bin/blaze-prove",
             alloc,
-        )
-        .expect("should resolve beside current_exe");
+        ) else { panic!("should resolve beside current_exe") };
         assert!(resolved.as_str() == "/opt/blaze/bin/blaze-prove");
     }
 
     #[test]
     fn resolves_in_blaze_home_bin_when_missing_beside_exe() {
         let alloc = blaze_own::testing::heap().alloc();
-        let resolved = resolve_tool_with(
+        let Ok(resolved) = resolve_tool_with(
             SiblingTool::Repl,
             Some("/tmp/out/blaze"),
             Some("/custom/blaze-home"),
@@ -528,15 +531,14 @@ mod tests {
             "",
             |path| path == "/custom/blaze-home/bin/blaze-repl",
             alloc,
-        )
-        .expect("should resolve in BLAZE_HOME/bin");
+        ) else { panic!("should resolve in BLAZE_HOME/bin") };
         assert!(resolved.as_str() == "/custom/blaze-home/bin/blaze-repl");
     }
 
     #[test]
     fn returns_typed_missing_tool_with_build_command_and_fix_box() {
         let alloc = blaze_own::testing::heap().alloc();
-        let err = resolve_tool_with(
+        let Err(err) = resolve_tool_with(
             SiblingTool::Mcp,
             Some("/usr/local/bin/blaze"),
             None,
@@ -545,8 +547,7 @@ mod tests {
             "",
             |_| false,
             alloc,
-        )
-        .expect_err("absent tool must return MissingTool");
+        ) else { panic!("absent tool must return MissingTool") };
 
         assert!(err.tool == SiblingTool::Mcp);
         assert!(err.binary_name() == "blaze-mcp");
@@ -618,7 +619,7 @@ mod tests {
     fn rejects_non_filename_components() {
         let alloc = blaze_own::testing::heap().alloc();
         assert!(candidate_paths(None, None, None, Some("/bad\0:/bin"), "blaze", "", alloc).paths.is_empty());
-        let oversized = core::str::from_utf8(&[b'a'; MAX_NAME_LEN]).expect("ASCII name");
+        let Ok(oversized) = core::str::from_utf8(&[b'a'; MAX_NAME_LEN]) else { panic!("ASCII name") };
         assert!(!valid_subcommand(oversized));
         for (name, suffix) in [("..", ""), ("../foo", ""), ("blaze", r"\..\foo")] {
             assert!(candidate_paths(None, None, None, Some("/bin"), name, suffix, alloc).paths.is_empty());
@@ -646,7 +647,7 @@ mod tests {
     #[test]
     fn ordered_search_skips_empty_and_duplicate_path_entries() {
         let alloc = blaze_own::testing::heap().alloc();
-        let missing = resolve_tool_with(
+        let Err(missing) = resolve_tool_with(
             SiblingTool::Replay,
             Some("/out/blaze"),
             Some("/custom"),
@@ -655,7 +656,7 @@ mod tests {
             "",
             |_| false,
             alloc,
-        ).expect_err("all candidates should be reported");
+        ) else { panic!("all candidates should be reported") };
         assert!(missing.searched.len() == 4);
         assert!(missing.searched.as_slice().first().is_some_and(|path| path.as_str() == "/out/blaze-replay"));
         assert!(missing.searched.as_slice().get(1).is_some_and(|path| path.as_str() == "/custom/bin/blaze-replay"));
@@ -671,7 +672,7 @@ mod tests {
     fn external_command_uses_same_path_order_and_stops_at_first_hit() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut probes = 0;
-        let path = resolve_external_with(
+        let Ok(path) = resolve_external_with(
             "custom_2-x",
             Some("/out/blaze"),
             None,
@@ -683,7 +684,7 @@ mod tests {
                 path.starts_with("/first/") || path.starts_with("/last/")
             },
             alloc,
-        ).expect("first PATH hit");
+        ) else { panic!("first PATH hit") };
         assert!(path.as_str() == "/first/blaze-custom_2-x");
         assert!(probes == 3);
     }
@@ -692,10 +693,10 @@ mod tests {
     fn invalid_external_names_cannot_reach_probe() {
         let alloc = blaze_own::testing::heap().alloc();
         for sub in ["", ".", "..", "../foo", "/foo", r"a\b", "--foo", "-h", "x y", "ü", "x:y"] {
-            let rejected = resolve_external_with(
+            let Err(rejected) = resolve_external_with(
                 sub, Some("/out/blaze"), None, None, Some("/bin"), "",
                 |_| true, alloc,
-            ).expect_err("invalid command");
+            ) else { panic!("invalid command") };
             assert!(rejected.paths.is_empty());
         }
     }
@@ -716,9 +717,9 @@ mod tests {
             }
             assert!(words.next().is_none());
             assert!(tool.fix_label().contains(tool.binary_name()));
-            let missing = resolve_tool_with(
+            let Err(missing) = resolve_tool_with(
                 tool, None, None, None, Some("/bin"), "", |_| false, alloc,
-            ).expect_err("missing sibling");
+            ) else { panic!("missing sibling") };
             let fix = render_missing_tool_fix_box(&missing, Caps::LINES, alloc);
             assert!(fix.as_str().contains(tool.build_command()));
             assert!(fix.as_str().contains(tool.binary_name()));

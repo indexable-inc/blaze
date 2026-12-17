@@ -73,7 +73,6 @@ pub struct LinearizabilityConfig {
 
 impl LinearizabilityConfig {
     /// Sensible bounded defaults (`200_000` steps, `65_536` memoized states, witness minimization on).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -89,7 +88,6 @@ impl LinearizabilityConfig {
 }
 
 impl Default for LinearizabilityConfig {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

@@ -268,6 +268,17 @@
         "crates/blaze-sh/src/tests.rs",
         "crates/blaze-sh/src/value.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Use data builders for shell lists, tables and nested test input.",
+      "mechanism": "ArrayBuilder preserves the size hint and element order. Value::array_from builds the depth fixture. Value::Bytes still takes an allocator-backed vector.",
+      "files": [
+        "crates/blaze-sh/src/tests.rs",
+        "crates/blaze-sh/src/value.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran. Zero glob imports, format_into! calls or unwrap/expect family calls."
     }
   ],
   "open": [],

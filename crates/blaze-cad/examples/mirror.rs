@@ -20,7 +20,12 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use blaze_cad::prelude::*;
+use blaze_cad::prelude::{
+    Angle, AssetPreset, Axis, Bound, BoxOpts, CylinderOpts, FeatureKind, FeatureProtect, FeatureRegion, FeatureTarget,
+    FeatureTargetOpts, GameAssetOpts, Graph, Length, Material, MaterialRole, MeshPictureOpts, Model, ModelOpts,
+    PartFeature, PartOpts, PieceCache, PieceCacheOpts, Placement, Projection, PublishCheckOpts, Shown, Solid,
+    TriangleBudget, View, build_game_asset, mm3,
+};
 use blaze_math::{Aabb3, Vec3};
 
 const MATERIALS: [Material<'static>; 3] = [

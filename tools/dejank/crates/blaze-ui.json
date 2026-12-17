@@ -6,6 +6,26 @@
   "last_pr": 4177,
   "fixed": [
     {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Make shader and test imports explicit and remove seven purity attributes.",
+      "mechanism": "Name shader and test dependencies and check fallible UI test operations. Store the scratch DrawList inline to remove one heap allocation. Validation and conversion logic is unchanged.",
+      "files": [
+        "crates/blaze-ui/src/draw.rs",
+        "crates/blaze-ui/src/input.rs",
+        "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/shaders.rs",
+        "crates/blaze-ui/src/slug.rs",
+        "crates/blaze-ui/src/style.rs",
+        "crates/blaze-ui/src/tests.rs",
+        "crates/blaze-ui/src/types.rs",
+        "crates/blaze-ui/src/ui.rs",
+        "crates/blaze-ui/src/virtual_list.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
       "pr": 3894,
       "lane": "H50",
       "severity": "P1",

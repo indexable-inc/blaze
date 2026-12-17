@@ -134,7 +134,6 @@ impl From<VerifyError> for VerificationError {
     fn from(error: VerifyError) -> Self { Self::Ir(error) }
 }
 
-#[blaze::pure]
 fn classify(verdict: &Verdict<'_>) -> (VerificationOutcome, Option<VcKind>) {
     match verdict {
         Verdict::Proved(_) => (VerificationOutcome::Verified, None),
@@ -308,7 +307,6 @@ fn bitvector_failure<'id>(
 }
 
 impl BvWidth {
-    #[blaze::pure]
     fn signature(
         params: &[VerificationParam<'_>], result: Option<VerificationSort>,
     ) -> Result<Option<Self>, VerificationError> {
@@ -333,14 +331,12 @@ impl BvWidth {
 }
 
 impl VerificationBody<'_> {
-    #[blaze::pure]
     fn bit_width(&self) -> Result<Option<BvWidth>, VerificationError> {
         BvWidth::signature(self.params, None)
     }
 }
 
 impl VerificationSpecFn<'_> {
-    #[blaze::pure]
     fn bit_width(&self) -> Result<Option<BvWidth>, VerificationError> {
         BvWidth::signature(self.params, Some(self.result_sort))
     }

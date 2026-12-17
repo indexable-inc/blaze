@@ -68,7 +68,6 @@ const REPLAY: &str = "vec: replay an earlier element";
 /// `earlier`, and the form equal one time in two, up and down one in four each. 0 when there is
 /// no earlier element.
 #[cfg(feature = "edge-first")]
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -189,7 +188,6 @@ impl Drop for Shaping {
 #[cfg(feature = "edge-first")]
 impl Shaping {
     /// Empty, allocating nothing.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::nonblocking]
     pub(crate) fn new() -> Shaping {
@@ -280,7 +278,6 @@ enum Last {
 /// `choice`'s value moved as `last` says, kept in `0..=most`; a choice whose `most` is 0 has
 /// no neighbour and stays.
 #[cfg(feature = "edge-first")]
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -448,7 +445,6 @@ pub struct Swarm {
 #[cfg(feature = "edge-first")]
 impl Swarm {
     /// Whether kind `kind` is on this case (false past the kinds).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -457,7 +453,6 @@ impl Swarm {
     }
 
     /// How many kinds are on: at least one.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

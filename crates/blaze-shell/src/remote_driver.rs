@@ -677,7 +677,11 @@ fn fetch_org_avatar_bg(sanitized: &str, url: &str, dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CachedCandidate, Duration, Instant, MAX_IMAGE_BYTES, MAX_QUERY_CACHE_ENTRIES,
+        MAX_SANITIZED_LOGIN_LEN, QUERY_CACHE_TTL, QUERY_ERROR_TTL, QueryCache, RemoteProvider,
+        is_valid_image_bytes, normalize_avatar_url, sanitize_login,
+    };
 
     fn sample_candidate(label: &str) -> CachedCandidate {
         CachedCandidate {
@@ -791,7 +795,8 @@ mod tests {
         // Inserting past capacity evicts expired entries first and keeps newest entry.
         let t1 = t0 + Duration::from_secs(301);
         for i in 0..=MAX_QUERY_CACHE_ENTRIES {
-            let ts = t1 + Duration::from_millis(u64::try_from(i).unwrap());
+            let Ok(millis) = u64::try_from(i) else { panic!("cache index exceeds u64") };
+            let ts = t1 + Duration::from_millis(millis);
             cache.insert(
                 format!("crates:pkg{i}"),
                 vec![sample_candidate(&format!("pkg{i}"))],

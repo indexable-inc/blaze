@@ -1061,7 +1061,7 @@ fn bzg1_checks_map_order_and_band_records_before_upload() {
         }
         SlugFontTable::decode_bzg1(&bytes, alloc)
     };
-    let table = decode(&words).expect("valid BZG1");
+    let Ok(table) = decode(&words) else { panic!("valid BZG1 rejected") };
     let inst = &table.instances.as_slice()[0];
     assert_eq!(table.lookup_glyph(inst, 'A'), Some(0));
     assert_eq!(table.lookup_glyph(inst, 'B'), None);

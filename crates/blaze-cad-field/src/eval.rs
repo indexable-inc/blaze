@@ -1119,14 +1119,18 @@ pub fn eval_grads_with(
 
 #[cfg(test)]
 mod tests {
+    use blaze_math::{Aabb3, Interval, Vec3};
+    use blaze_own::AllocFailure;
     use blaze_units::Length;
 
-    use super::*;
+    use super::{Lanes, Points, Scratch, eval_box, eval_grads, eval_point, eval_points, grid_at, grid_box, grid_index, simplify};
     use crate::level::Bound;
+    use crate::tape::GridSummary;
+    use crate::tests::{ok, some};
     use crate::{BoxOpts, CompileOpts, Graph, GraphOpts, Placement, SphereOpts, compile};
 
     fn ref_grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
-        let n = [h[5], h[6], h[7]].map(|value| grid_index(value).unwrap());
+        let n = [h[5], h[6], h[7]].map(|value| some(grid_index(value), "valid grid index"));
         let step = h[3];
         let mut d = [0.0; 3];
         let mut i0 = [0usize; 3];
@@ -1139,7 +1143,7 @@ mod tests {
             e2 += d[a] * d[a];
             let u = (q - h[a]) / step;
             let f = blaze_math::floor(u).clamp(0.0, h[a + 5] - 2.0);
-            i0[a] = grid_index(f).unwrap();
+            i0[a] = some(grid_index(f), "valid grid index");
             t[a] = (u - f).clamp(0.0, 1.0);
         }
         let at = |a: usize, b: usize, c: usize| v[(i0[0] + a) + n[0] * ((i0[1] + b) + n[1] * (i0[2] + c))];
@@ -1246,18 +1250,17 @@ mod tests {
     fn chunked_points_grads_and_simplify_match_scalar_bits() -> Result<(), AllocFailure> {
         let a = blaze_own::testing::heap().alloc();
         let mut g = Graph::new(GraphOpts { alloc: a, .. });
-        let s = g.sphere(SphereOpts { radius: Length::nm(10_000_000), .. }).unwrap().weaken::<Bound>();
-        let b = g
+        let s = ok(g.sphere(SphereOpts { radius: Length::nm(10_000_000), .. })).weaken::<Bound>();
+        let b = ok(g
             .cuboid(BoxOpts {
                 size: [Length::nm(14_000_000), Length::nm(12_000_000), Length::nm(16_000_000)],
                 round: Length::nm(1_000_000),
                 ..
-            })
-            .unwrap()
+            }))
             .weaken::<Bound>();
-        let b = g.place(b, Placement::shift(Length::nm(25_000_000), Length::nm(0), Length::nm(0))).unwrap();
-        let u = g.union(s, b).unwrap();
-        let tape = compile(&g, u.id(), CompileOpts { alloc: a, .. }).unwrap();
+        let b = ok(g.place(b, Placement::shift(Length::nm(25_000_000), Length::nm(0), Length::nm(0))));
+        let u = ok(g.union(s, b));
+        let tape = ok(compile(&g, u.id(), CompileOpts { alloc: a, .. }));
 
         // 11 points (non-multiple of 4 and 8) exercises SIMD chunks + scalar remainder tails.
         let xs = [-0.015, -0.008, -0.002, 0.004, 0.009, 0.014, 0.019, 0.024, 0.029, 0.033, 0.041];
@@ -1269,9 +1272,9 @@ mod tests {
         let mut p1 = [0.0; 11];
         let mut p4 = [0.0; 11];
         let mut p8 = [0.0; 11];
-        eval_points(&tape, pts, &mut p1, Lanes::One, &mut scratch).unwrap();
-        eval_points(&tape, pts, &mut p4, Lanes::Four, &mut scratch).unwrap();
-        eval_points(&tape, pts, &mut p8, Lanes::Eight, &mut scratch).unwrap();
+        ok(eval_points(&tape, pts, &mut p1, Lanes::One, &mut scratch));
+        ok(eval_points(&tape, pts, &mut p4, Lanes::Four, &mut scratch));
+        ok(eval_points(&tape, pts, &mut p8, Lanes::Eight, &mut scratch));
         assert!(p1.map(f64::to_bits) == p4.map(f64::to_bits), "Lanes::Four eval_points must match scalar bits");
         assert!(p1.map(f64::to_bits) == p8.map(f64::to_bits), "Lanes::Eight eval_points must match scalar bits");
 
@@ -1281,9 +1284,9 @@ mod tests {
         let mut g1 = [Vec3::ZERO; 11];
         let mut g4 = [Vec3::ZERO; 11];
         let mut g8 = [Vec3::ZERO; 11];
-        eval_grads(&tape, pts, &mut v1, &mut g1, Lanes::One, &mut scratch).unwrap();
-        eval_grads(&tape, pts, &mut v4, &mut g4, Lanes::Four, &mut scratch).unwrap();
-        eval_grads(&tape, pts, &mut v8, &mut g8, Lanes::Eight, &mut scratch).unwrap();
+        ok(eval_grads(&tape, pts, &mut v1, &mut g1, Lanes::One, &mut scratch));
+        ok(eval_grads(&tape, pts, &mut v4, &mut g4, Lanes::Four, &mut scratch));
+        ok(eval_grads(&tape, pts, &mut v8, &mut g8, Lanes::Eight, &mut scratch));
         assert!(v1.map(f64::to_bits) == v4.map(f64::to_bits), "Lanes::Four grad vals must match scalar bits");
         assert!(v1.map(f64::to_bits) == v8.map(f64::to_bits), "Lanes::Eight grad vals must match scalar bits");
         for i in 0..11 {
@@ -1293,25 +1296,25 @@ mod tests {
 
         // Empty and sub-chunk (`n = 3`) slices must also match cleanly.
         let empty = Points { x: &[], y: &[], z: &[] };
-        eval_points(&tape, empty, &mut [], Lanes::Eight, &mut scratch).unwrap();
-        eval_grads(&tape, empty, &mut [], &mut [], Lanes::Eight, &mut scratch).unwrap();
+        ok(eval_points(&tape, empty, &mut [], Lanes::Eight, &mut scratch));
+        ok(eval_grads(&tape, empty, &mut [], &mut [], Lanes::Eight, &mut scratch));
 
         let sub = Points { x: &xs[..3], y: &ys[..3], z: &zs[..3] };
         let mut sub_p = [0.0; 3];
         let mut sub_v = [0.0; 3];
         let mut sub_g = [Vec3::ZERO; 3];
-        eval_points(&tape, sub, &mut sub_p, Lanes::Eight, &mut scratch).unwrap();
-        eval_grads(&tape, sub, &mut sub_v, &mut sub_g, Lanes::Eight, &mut scratch).unwrap();
+        ok(eval_points(&tape, sub, &mut sub_p, Lanes::Eight, &mut scratch));
+        ok(eval_grads(&tape, sub, &mut sub_v, &mut sub_g, Lanes::Eight, &mut scratch));
         assert!(sub_p.map(f64::to_bits) == [p1[0], p1[1], p1[2]].map(f64::to_bits));
         assert!(sub_v.map(f64::to_bits) == [v1[0], v1[1], v1[2]].map(f64::to_bits));
 
         // Simplify over a box well inside the sphere's side must agree bit-for-bit with full tape.
         let region = Aabb3::new(Vec3::new(-0.005, -0.005, -0.005), Vec3::new(0.005, 0.005, 0.005));
         let (_iv, choices) = eval_box(&tape, &region, &mut scratch)?;
-        let simp = simplify(&tape, choices, a).unwrap();
+        let simp = ok(simplify(&tape, choices, a));
         let probe = Vec3::new(0.001, -0.002, 0.003);
-        let full_v = eval_point(&tape, probe, &mut scratch).unwrap();
-        let simp_v = eval_point(&simp, probe, &mut scratch).unwrap();
+        let full_v = eval_point(&tape, probe, &mut scratch)?;
+        let simp_v = eval_point(&simp, probe, &mut scratch)?;
         assert!(full_v.to_bits() == simp_v.to_bits(), "simplified tape must match full tape bits");
         Ok(())
     }

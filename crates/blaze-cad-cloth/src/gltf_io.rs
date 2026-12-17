@@ -458,7 +458,7 @@ pub fn read_glb_skeleton_mesh<'a>(
         None => 0..meshes.len(),
     };
 
-    // The GLB chunk length is encoded as u32, so the byte budget fits u64.
+    // The GLB chunk length is a u32, so eight times its size fits in u64.
     let mut remaining = bin.len().widen_to::<u64>() * 8;
     let mut blocks: Scratch<'_, (VertexKey, Option<u32>)> = Scratch::new(scratch);
     for mi in mesh_range {

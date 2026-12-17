@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn truncation_reserves_the_ellipsis_across_writes() {
-        let prefix = core::str::from_utf8(&[b'a'; 156]).expect("ASCII prefix");
+        let Ok(prefix) = core::str::from_utf8(&[b'a'; 156]) else { panic!("ASCII prefix") };
         let exact = format_usage_text(&format_args!("{prefix}𐐀"));
         assert!(exact.len() == 160);
         assert!(exact.as_str().ends_with('𐐀'));

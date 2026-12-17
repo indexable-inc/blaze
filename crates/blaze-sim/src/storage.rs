@@ -51,7 +51,6 @@ impl StorageFaultKind {
     ];
 
     /// Bit flag of this fault class in [`StorageFaultSwarm`].
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -66,7 +65,6 @@ impl StorageFaultKind {
     }
 
     /// Stable human-readable label for tape draws and failure reports.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -81,7 +79,6 @@ impl StorageFaultKind {
     }
 
     /// The corresponding typed reach point for [`crate::Config::must_reach_points`].
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -150,7 +147,6 @@ impl StorageFaultSwarm {
     }
 
     /// Returns a copy with `kind` enabled.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -159,7 +155,6 @@ impl StorageFaultSwarm {
     }
 
     /// Whether `kind` is enabled in this swarm.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -168,7 +163,6 @@ impl StorageFaultSwarm {
     }
 
     /// Whether no fault class is enabled.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -177,7 +171,6 @@ impl StorageFaultSwarm {
     }
 
     /// Number of enabled fault classes.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -340,7 +333,6 @@ pub enum StorageFault {
 
 impl StorageFault {
     /// The fault class of this concrete fault action.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -355,7 +347,6 @@ impl StorageFault {
     }
 
     /// The typed reach point corresponding to this fault.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

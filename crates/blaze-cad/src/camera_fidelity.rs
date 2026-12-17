@@ -1438,8 +1438,8 @@ fn glb_preview_cameras_share_the_renderers_z_up_frame() {
         up: [0.0, 0.0, 1.0],
         ..native
     };
-    assert_eq!(preview_view(native, Up::Y).unwrap(), cad);
-    assert_eq!(preview_view(cad, Up::Z).unwrap(), cad);
+    assert_eq!(preview_view(native, Up::Y), Ok(cad));
+    assert_eq!(preview_view(cad, Up::Z), Ok(cad));
     let extreme = View { target: [Length::ZERO, Length::ZERO, Length::nm(i64::MIN)], ..native };
     assert!(matches!(preview_view(extreme, Up::Y), Err(ModelError::Argument { .. })));
 }

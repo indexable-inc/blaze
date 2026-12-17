@@ -635,7 +635,7 @@ impl BlockStore {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arc, BlockBody, BlockStore, EngineState, PromptInfo, RunWatch, Value};
     use blaze_vt::terminal::{Opts as VtOpts, Terminal};
 
     #[test]
@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(store.active_state().last_exit, 17);
         assert_eq!(store.active_state().get_env("NEW"), Some("kept"));
         assert_eq!(store.active_state().get_env("RESULT"), Some("done"));
-        let block = store.block(id).unwrap();
+        let Some(block) = store.block(id) else { panic!("finished block missing from history") };
         assert_eq!(block.state_after.get_env("NEW"), None);
         assert_eq!(block.state_after.last_exit, 17);
         assert_eq!(block.duration_ms, 2);
@@ -669,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_active_branch_preserves_pinned_live_blocks() {
+    fn clear_active_branch_preserves_pinned_live_blocks() -> Result<(), blaze_own::AllocFailure> {
         let alloc = blaze_own::testing::heap().alloc();
         let state = EngineState::new("/tmp", &[], alloc);
         let prompt = PromptInfo::from_cwd("/tmp", "/tmp", 0, 0);
@@ -694,7 +694,7 @@ mod tests {
             2,
             0,
             BlockBody::Terminal {
-                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc).unwrap(),
+                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc)?,
                 running: false,
                 exit_code: Some(0),
                 pid: None,
@@ -709,7 +709,7 @@ mod tests {
             0,
             0,
             BlockBody::Terminal {
-                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc).unwrap(),
+                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc)?,
                 running: true,
                 exit_code: None,
                 pid: Some(4242),
@@ -735,6 +735,7 @@ mod tests {
         assert!(store.block(done_id).is_none());
         assert!(store.block(exited_pty).is_none());
         assert_eq!(store.active_blocks().len(), 2);
+        Ok(())
     }
 
     #[test]

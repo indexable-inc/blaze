@@ -40,7 +40,6 @@ pub struct Span {
 impl Span {
     /// The positions of a record's `choices` the span covers: `choices[span.range()]` is
     /// what was drawn for it.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -91,7 +90,6 @@ pub struct RecordIn<A: Allocator> {
 
 impl Record {
     /// Empty, in the test root, allocating nothing.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::nonblocking]
     pub fn new() -> Record {
@@ -161,7 +159,6 @@ impl<A: Allocator> RecordIn<A> {
 
     /// The values of `choices`, trailing zeros cut, into `out` (cleared first), a list in the
     /// caller's allocator.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn values_in<B: Allocator>(&self, out: &mut blaze_own::Vec<u64, B>) {
         out.clear();
@@ -177,7 +174,6 @@ impl<A: Allocator> RecordIn<A> {
 
     /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
     /// caller outside the crate (blaze-std simtest/drawn.rs) moves to `values_in`.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn values_into(&self, out: &mut Vec<u64>) {
         out.clear();
@@ -188,7 +184,6 @@ impl<A: Allocator> RecordIn<A> {
 }
 
 impl Default for Record {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::nonblocking]
     fn default() -> Record {
@@ -347,7 +342,6 @@ impl State {
 }
 
 /// A length as a `u32` count, saturating.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -362,7 +356,6 @@ fn count(len: usize) -> u32 {
 /// The stop rule of a list of `min..=max` elements: past `min` it ends once in this many turns,
 /// half its free room plus one, clamped to `2..=MOST_STOP_ONE_IN`. A denominator of one
 /// would make the last element unreachable when there is room for just one more.
-#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub(crate) fn list_stop_one_in(min: usize, max: usize) -> u64 {
@@ -459,7 +452,6 @@ impl Tape {
     /// A recorded tape: hands out `prefix` (each value lowered to fit its draw), then `tail`.
     /// The draw after `most_choices` choices sets `overran` and panics, naming the bound and the
     /// label.
-    #[blaze::pure]
     #[blaze::nonblocking]
     #[expect(
         blaze::constant_argument,
@@ -471,21 +463,18 @@ impl Tape {
 
     /// A tape outside a check: the seed's stream, exactly `SplitMix64::new(seed)`'s, and not
     /// recorded (no choices, spans, notes or bound are kept).
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn seeded(seed: u64) -> Tape {
         Tape::make(&[], Tail::Seeded(SplitMix64::new(seed)), u32::MAX, Recording::Skipped)
     }
 
     /// Recorded, every draw calm: `new(&[], Tail::Calm, MOST_CHOICES)`.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn calm() -> Tape {
         Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES)
     }
 
     /// Recorded: `new(values, Tail::Calm, MOST_CHOICES)`.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn replay(values: &[u64]) -> Tape {
         Tape::new(values, Tail::Calm, Tape::MOST_CHOICES)

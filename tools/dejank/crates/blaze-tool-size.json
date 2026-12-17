@@ -60,6 +60,17 @@
         "crates/blaze-tool-size/src/size_command/demangle.rs",
         "crates/blaze-tool-size/src/size_command/formats.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use guarded JSON output and explicitly check size report, baseline and binary format fixtures.",
+      "mechanism": "Replaced 47 unwrap/expect calls. Replaced 3 glob imports with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command.rs",
+        "crates/blaze-tool-size/src/size_command/demangle.rs",
+        "crates/blaze-tool-size/src/size_command/formats.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

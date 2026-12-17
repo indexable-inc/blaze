@@ -415,17 +415,23 @@ fn main() -> Exit {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BufReader, BufReaderOpts, CliError, Cx, Frame, Io, MAX_MESSAGE_BYTES, McpCore, OwnVec,
+        Response, Step, ToolInput, decode_sibling_reply, guarded, read_bounded_line,
+    };
     use bstd::input::In;
 
     fn scripted_input(bytes: &[u8]) -> (Cx, In) {
         let io = Io::simulated(bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL));
-        io.with_sim(|sim| {
+        let Some(()) = io.with_sim(|sim| {
             sim.stdin(bytes);
             sim.stdin_ends();
-        }).expect("simulation");
-        let cx = io.cx(bstd::entry::MAIN_BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        (cx, io.need_input().expect("stdin"))
+        }) else { panic!("expected simulated input") };
+        let Ok(cx) = io.cx(bstd::entry::MAIN_BUDGET, bstd::mem::TASK_FRAME) else {
+            panic!("could not create input context");
+        };
+        let Ok(input) = io.need_input() else { panic!("missing simulated stdin") };
+        (cx, input)
     }
 
     #[test]
@@ -446,7 +452,10 @@ mod tests {
                 Frame::Complete, Frame::Oversized, Frame::Complete, Frame::UnsupportedHeader,
                 Frame::Truncated, Frame::Eof,
             ] {
-                assert_eq!(read_bounded_line(&cx, &mut reader, &mut line).expect("read"), expected);
+                let Ok(frame) = read_bounded_line(&cx, &mut reader, &mut line) else {
+                    return Err("could not read bounded frame");
+                };
+                assert_eq!(frame, expected);
                 assert!(line.len() <= MAX_MESSAGE_BYTES + 2);
             }
         }
@@ -467,10 +476,10 @@ mod tests {
             .map_err(|_| "empty input buffer")?;
         with alloc = alloc {
             let mut line = guarded::Scratch::new();
-            assert_eq!(
-                read_bounded_line(&cx, &mut reader, &mut line).expect("read"),
-                Frame::UnsupportedHeader,
-            );
+            let Ok(frame) = read_bounded_line(&cx, &mut reader, &mut line) else {
+                return Err("could not read padded header");
+            };
+            assert_eq!(frame, Frame::UnsupportedHeader);
             assert!(matches!(
                 read_bounded_line(&cx, &mut reader, &mut line),
                 Err(CliError::Text { what: "no MCP newline within 8 MiB" })
@@ -538,7 +547,10 @@ mod tests {
             let mut replies = guarded::Scratch::new();
             let mut core = McpCore::new();
             for index in 0..4 {
-                assert_eq!(read_bounded_line(&cx, &mut cursor, &mut line).expect("read"), Frame::Complete);
+                let Ok(frame) = read_bounded_line(&cx, &mut cursor, &mut line) else {
+                    return Err("could not read request");
+                };
+                assert_eq!(frame, Frame::Complete);
                 match core.step(line.as_slice()) {
                     no @ Step::NoReply => {
                         no.free();
@@ -561,7 +573,10 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(read_bounded_line(&cx, &mut cursor, &mut line).expect("read"), Frame::Eof);
+            let Ok(frame) = read_bounded_line(&cx, &mut cursor, &mut line) else {
+                return Err("could not read end of stream");
+            };
+            assert_eq!(frame, Frame::Eof);
             let [initialize, tools] = replies.as_slice() else {
                 return Err("expected initialize and tools/list replies");
             };

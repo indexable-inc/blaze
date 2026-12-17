@@ -25,18 +25,15 @@ pub struct BvWidth {
 }
 
 impl BvWidth {
-    #[blaze::pure]
     pub fn new(bits: u8, signed: bool) -> Option<Self> {
         (1..=64).contains(&bits).then_some(Self { bits, signed })
     }
 
-    #[blaze::pure]
     pub(super) fn bounds(self) -> (i128, i128) {
         let modulus = 1i128 << self.bits;
         if self.signed { (-modulus / 2, modulus / 2 - 1) } else { (0, modulus - 1) }
     }
 
-    #[blaze::pure]
     fn cmp(self, op: CmpOp) -> BvCmp {
         match op {
             CmpOp::Eq => BvCmp::Eq,
@@ -358,10 +355,16 @@ pub fn prove_verify_pred_bv_lrat<'id, 'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_cert::bv_lrat::verify_lrat_text;
+    use blaze_cert::bv_lrat::{BvVerdict, prove_bv, verify_lrat_text};
     use blaze_cert::pcc::{CertKind, EffectManifest, verify_pcc_wire};
-    use blaze_verify::{FuncArity, VerifyLimits};
+    use blaze_own::BrandedAlloc;
+    use blaze_verify::{
+        FuncArity, IntSort, ProveBudget, SpecEnv, StepBudget, UnfoldFuel, VerifyIr, VerifyLimits,
+        instantiate_spec_definitions,
+    };
+
+    use super::{BvLowerError, BvWidth, lower_verify_pred_to_bv_ackermann, prove_verify_pred_bv_lrat};
+    use crate::prove_command::{ObligationKind, ProveStatus, bv_options};
 
     const U8: IntSort = IntSort::Range { min: 0, max: 255 };
 
@@ -371,21 +374,23 @@ mod tests {
         BrandedAlloc::scope(alloc, |a| {
             let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
             let env = SpecEnv::new();
-            let width = BvWidth::new(8, false).expect("u8");
-            let x = ir.add_var("x", U8, a).expect("x");
-            let y = ir.add_var("y", U8, a).expect("y");
-            let x = ir.var(x, a).expect("x reference");
-            let y = ir.var(y, a).expect("y reference");
-            let f = ir.add_func("f", FuncArity::UNARY, a).expect("f");
-            let fx = ir.app(f, x, a).expect("f(x)");
-            let fy = ir.app(f, y, a).expect("f(y)");
-            let same = ir.eq(x, y, a).expect("x == y");
-            let equal = ir.eq(fx, fy, a).expect("f(x) == f(y)");
-            let goal = ir.implies(same, equal, a).expect("congruence");
+            let Some(width) = BvWidth::new(8, false) else { panic!("u8") };
+            let Ok(x) = ir.add_var("x", U8, a) else { panic!("x") };
+            let Ok(y) = ir.add_var("y", U8, a) else { panic!("y") };
+            let Ok(x) = ir.var(x, a) else { panic!("x reference") };
+            let Ok(y) = ir.var(y, a) else { panic!("y reference") };
+            let Ok(f) = ir.add_func("f", FuncArity::UNARY, a) else { panic!("f") };
+            let Ok(fx) = ir.app(f, x, a) else { panic!("f(x)") };
+            let Ok(fy) = ir.app(f, y, a) else { panic!("f(y)") };
+            let Ok(same) = ir.eq(x, y, a) else { panic!("x == y") };
+            let Ok(equal) = ir.eq(fx, fy, a) else { panic!("f(x) == f(y)") };
+            let Ok(goal) = ir.implies(same, equal, a) else { panic!("congruence") };
             let budget = ProveBudget::DEFAULT;
-            let builder = lower_verify_pred_to_bv_ackermann(
+            let Ok(builder) = lower_verify_pred_to_bv_ackermann(
                 &mut ir, goal, &env, UnfoldFuel::Zero, width, budget, a,
-            ).expect("eliminate f");
+            ) else {
+                panic!("eliminate f");
+            };
             assert_eq!(builder.num_bv_vars(), 4);
             let verdict = prove_bv(&builder, bv_options(budget, true), alloc);
             let BvVerdict::Proved(cert) = verdict else {
@@ -393,8 +398,9 @@ mod tests {
             };
             assert!(cert.fresh_verified);
             with alloc = alloc {
-                verify_lrat_text(cert.cnf_text.as_str(), cert.lrat_text.as_str())
-                    .expect("recheck congruence LRAT");
+                if let Err(error) = verify_lrat_text(cert.cnf_text.as_str(), cert.lrat_text.as_str()) {
+                    panic!("recheck congruence LRAT: {error:?}");
+                }
             }
             let control = prove_verify_pred_bv_lrat(
                 "control", ObligationKind::Theorem, &mut ir, equal, &env, UnfoldFuel::Zero,
@@ -403,18 +409,18 @@ mod tests {
             assert_eq!(control.status, ProveStatus::Refuted);
             // Sharing just one coordinate cannot force a binary UF's results
             // equal. Check both coordinates to detect either dropped premise.
-            let g = ir.add_func("g", FuncArity::BINARY, a).expect("g");
-            let gxx = ir.app2(g, x, x, a).expect("g(x, x)");
-            let gxy = ir.app2(g, x, y, a).expect("g(x, y)");
-            let gyx = ir.app2(g, y, x, a).expect("g(y, x)");
+            let Ok(g) = ir.add_func("g", FuncArity::BINARY, a) else { panic!("g") };
+            let Ok(gxx) = ir.app2(g, x, x, a) else { panic!("g(x, x)") };
+            let Ok(gxy) = ir.app2(g, x, y, a) else { panic!("g(x, y)") };
+            let Ok(gyx) = ir.app2(g, y, x, a) else { panic!("g(y, x)") };
             for other in [gxy, gyx] {
-                let eq = ir.eq(gxx, other, a).expect("binary equality");
+                let Ok(eq) = ir.eq(gxx, other, a) else { panic!("binary equality") };
                 let control = prove_verify_pred_bv_lrat(
                     "binary_control", ObligationKind::Theorem, &mut ir, eq, &env,
                     UnfoldFuel::Zero, width, budget, a,
                 );
                 assert_eq!(control.status, ProveStatus::Refuted);
-                let goal = ir.implies(same, eq, a).expect("binary congruence");
+                let Ok(goal) = ir.implies(same, eq, a) else { panic!("binary congruence") };
                 let proved = prove_verify_pred_bv_lrat(
                     "binary_congruence", ObligationKind::Theorem, &mut ir, goal, &env,
                     UnfoldFuel::Zero, width, budget, a,
@@ -425,8 +431,12 @@ mod tests {
             // Five nodes (equality, two calls, two variables) and only one
             // step left for the two-step unary congruence pair.
             let mut walk = StepBudget::new(ir.limits().max_steps);
-            instantiate_spec_definitions(&mut ir, equal, &env, UnfoldFuel::Zero, &mut walk, a)
-                .expect("count the spec walk").free(a);
+            let Ok(instantiation) =
+                instantiate_spec_definitions(&mut ir, equal, &env, UnfoldFuel::Zero, &mut walk, a)
+            else {
+                panic!("count the spec walk");
+            };
+            instantiation.free(a);
             let limit = walk.used() + 6;
             let tight = ProveBudget { step_fuel: u64::from(limit), ..budget };
             let refused = lower_verify_pred_to_bv_ackermann(
@@ -435,11 +445,13 @@ mod tests {
             assert!(matches!(
                 refused, Err(BvLowerError::PairLimit { func, limit: cap }) if func == f && cap == limit
             ));
-            let again = ir.app(f, x, a).expect("second f(x)");
-            let repeat = ir.eq(fx, again, a).expect("f(x) == f(x)");
-            let builder = lower_verify_pred_to_bv_ackermann(
+            let Ok(again) = ir.app(f, x, a) else { panic!("second f(x)") };
+            let Ok(repeat) = ir.eq(fx, again, a) else { panic!("f(x) == f(x)") };
+            let Ok(builder) = lower_verify_pred_to_bv_ackermann(
                 &mut ir, repeat, &env, UnfoldFuel::Zero, width, budget, a,
-            ).expect("deduplicate f(x)");
+            ) else {
+                panic!("deduplicate f(x)");
+            };
             assert_eq!(builder.num_bv_vars(), 2);
             env.free(a);
             ir.free(a);
@@ -452,18 +464,20 @@ mod tests {
         BrandedAlloc::scope(alloc, |a| {
             let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
             let mut env = SpecEnv::new();
-            let width = BvWidth::new(8, false).expect("u8");
-            let param = ir.add_var("p", U8, a).expect("parameter");
-            let body = ir.var(param, a).expect("identity body");
-            let id = ir.add_func("id", FuncArity::UNARY, a).expect("id");
-            env.add_spec_def(&ir, id, &[param], U8, body, None, a).expect("identity");
-            let v = ir.add_var("x", U8, a).expect("x");
-            let x = ir.var(v, a).expect("x reference");
-            let f = ir.add_func("f", FuncArity::UNARY, a).expect("f");
-            let inner = ir.app(id, x, a).expect("id(x)");
-            let left = ir.app(f, inner, a).expect("f(id(x))");
-            let right = ir.app(f, x, a).expect("f(x)");
-            let goal = ir.eq(left, right, a).expect("goal");
+            let Some(width) = BvWidth::new(8, false) else { panic!("u8") };
+            let Ok(param) = ir.add_var("p", U8, a) else { panic!("parameter") };
+            let Ok(body) = ir.var(param, a) else { panic!("identity body") };
+            let Ok(id) = ir.add_func("id", FuncArity::UNARY, a) else { panic!("id") };
+            if let Err(error) = env.add_spec_def(&ir, id, &[param], U8, body, None, a) {
+                panic!("identity: {error:?}");
+            }
+            let Ok(v) = ir.add_var("x", U8, a) else { panic!("x") };
+            let Ok(x) = ir.var(v, a) else { panic!("x reference") };
+            let Ok(f) = ir.add_func("f", FuncArity::UNARY, a) else { panic!("f") };
+            let Ok(inner) = ir.app(id, x, a) else { panic!("id(x)") };
+            let Ok(left) = ir.app(f, inner, a) else { panic!("f(id(x))") };
+            let Ok(right) = ir.app(f, x, a) else { panic!("f(x)") };
+            let Ok(goal) = ir.eq(left, right, a) else { panic!("goal") };
             let open = prove_verify_pred_bv_lrat(
                 "opaque_id", ObligationKind::Theorem, &mut ir, goal, &env, UnfoldFuel::Zero,
                 width, ProveBudget::DEFAULT, a,
@@ -481,9 +495,10 @@ mod tests {
             );
             assert_eq!(report.status, ProveStatus::Proved);
             assert!(report.round_trip_verified);
-            let wire = report.pcc_wire.as_ref().expect("sealed LRAT");
-            let verified = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc)
-                .expect("recheck sealed theorem");
+            let Some(wire) = report.pcc_wire.as_ref() else { panic!("sealed LRAT") };
+            let Ok(verified) = verify_pcc_wire(wire.as_str(), &EffectManifest::pure_total(), alloc) else {
+                panic!("recheck sealed theorem");
+            };
             assert_eq!(verified.kind(), CertKind::BitVecLrat);
             env.free(a);
             ir.free(a);

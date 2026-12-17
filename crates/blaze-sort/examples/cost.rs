@@ -15,9 +15,9 @@ use core::hint::black_box;
 // Std's, the program's edge: bstd's facade depends on blaze-sort (`bstd::sort`), so an example
 // on bstd would link two copies of this crate. Left: the clock and the command line (and the
 // standard library's stable `sort_by`, the column it is measured against).
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use blaze_own::{Alloc, CollectIn as _, Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 use blaze_rng::SplitMix64 as Rng;
 use blaze_sort::RadixKey;
 
@@ -77,7 +77,24 @@ impl Bench for f64 {
 struct Short(u64);
 
 // SAFETY: projecting the sole u64 is pure and injective, and derived Ord compares that field.
-blaze_sort::radix_key!(unsafe Short => u64, |short| short.0);
+unsafe impl RadixKey for Short {
+    const BYTES: usize = <u64 as RadixKey>::BYTES;
+
+    #[inline(always)]
+    fn image(&self) -> u128 {
+        self.0.image()
+    }
+
+    #[inline(always)]
+    fn byte(&self, at: usize) -> u8 {
+        self.0.byte(at)
+    }
+
+    #[inline(always)]
+    fn cmp_image(&self, other: &Self) -> Ordering {
+        self.0.cmp_image(&other.0)
+    }
+}
 
 impl Bench for Short {
     const NAME: &'static str = "u64/16b";
@@ -91,23 +108,45 @@ impl Bench for Short {
     }
 }
 
+fn buffer<T: Copy>(
+    alloc: Alloc<'static>,
+    items: impl Iterator<Item = T>,
+) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>)> {
+    let mut data = LinearGuard::new(Vec::new(), move |v| v.drop_with_fn(alloc, drop));
+    with alloc = alloc {
+        if let Err(error) = data.try_extend_from_iter(items) {
+            panic!("benchmark buffer allocation failed: {error:?}");
+        }
+    }
+    data
+}
+
+// The largest input has ten million keys and each round visits at most that many.
+fn count(n: usize) -> u32 {
+    let Ok(value) = u32::try_from(n) else {
+        panic!("benchmark count exceeds u32: {n}");
+    };
+    value
+}
+
 /// The least of `ROUNDS` timings of `body`, in nanoseconds.
-fn best(mut body: impl FnMut() -> u128) -> f64 {
-    (1..ROUNDS).fold(body(), |least, _| least.min(body())) as f64
+fn best(mut body: impl FnMut() -> Duration) -> f64 {
+    let least = (1..ROUNDS).fold(body(), |least, _| least.min(body()));
+    least.as_secs_f64() * 1e9
 }
 
 /// Nanoseconds a key of sorting copies of `src` with `sort`, the copy's own time taken off.
 fn sort_cost<T: Copy>(alloc: Alloc<'static>, src: &[T], mut sort: impl FnMut(&mut [T])) -> f64 {
     let n = src.len();
     let reps = (4_000_000 / n).max(1);
-    let mut work = Vec::from_slice_in(src, alloc);
+    let mut work = buffer(alloc, src.iter().copied());
     let copy = best(|| {
         let start = Instant::now();
         for _ in 0..reps {
             work.copy_from_slice(src);
             black_box(&mut work);
         }
-        start.elapsed().as_nanos()
+        start.elapsed()
     });
     let total = best(|| {
         let start = Instant::now();
@@ -116,9 +155,9 @@ fn sort_cost<T: Copy>(alloc: Alloc<'static>, src: &[T], mut sort: impl FnMut(&mu
             sort(black_box(work.as_mut_slice()));
             black_box(&work);
         }
-        start.elapsed().as_nanos()
+        start.elapsed()
     });
-    ((total - copy) / (reps * n) as f64).max(0.0)
+    ((total - copy) / f64::from(count(reps * n))).max(0.0)
 }
 
 /// Nanoseconds a call of `body`, which is called `calls` times a round.
@@ -128,8 +167,8 @@ fn call_cost(calls: usize, mut body: impl FnMut(usize)) -> f64 {
         for at in 0..calls {
             body(at);
         }
-        start.elapsed().as_nanos()
-    }) / calls as f64
+        start.elapsed()
+    }) / f64::from(count(calls))
 }
 
 fn row(kernel: &str, ty: &str, n: usize, unit: &str, core: f64, ours: f64) {
@@ -144,32 +183,39 @@ fn row(kernel: &str, ty: &str, n: usize, unit: &str, core: f64, ours: f64) {
 fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
     let alloc = heap.alloc();
     for &n in sizes {
-        let mut rng = Rng::new(n as u64 ^ 0x5eed);
-        let src: Vec<T, _> = (0..n).map(|_| T::make(&mut rng)).collect_in(alloc);
+        let keys = f64::from(count(n));
+        let mut rng = Rng::new(u64::from(count(n)) ^ 0x5eed);
+        let src = buffer(alloc, (0..n).map(|_| T::make(&mut rng)));
         let name = T::NAME;
 
         let core_stable = sort_cost(alloc, &src, |v| v.sort_by(T::order));
         let core_unstable = sort_cost(alloc, &src, |v| v.sort_unstable_by(T::order));
         let ours = sort_cost(alloc, &src, |v| blaze_sort::sort(v));
-        let ours_in = sort_cost(alloc, &src, |v| blaze_sort::sort_in(alloc, v).unwrap());
+        let ours_in = sort_cost(alloc, &src, |v| {
+            if let Err(error) = blaze_sort::sort_in(alloc, v) {
+                panic!("sort_in failed: {error:?}");
+            }
+        });
         row("sort", name, n, "key", core_unstable, ours);
         row("sort_in", name, n, "key", core_unstable, ours_in);
         row("sort_in/stable", name, n, "key", core_stable, ours_in);
 
-        let mut sorted = src.clone();
+        let mut sorted = buffer(alloc, src.iter().copied());
         sorted.sort_by(T::order);
         let already = sort_cost(alloc, &sorted, |v| blaze_sort::sort(v));
         let already_core = sort_cost(alloc, &sorted, |v| v.sort_unstable_by(T::order));
         row("sort/sorted", name, n, "key", already_core, already);
 
-        let pairs: Vec<(T, u32), _> = src.iter().enumerate()
-            .map(|(at, &k)| (k, u32::try_from(at).expect("at most 10 million keys")))
-            .collect_in(alloc);
+        let pairs = buffer(alloc, src.iter().copied().zip(0..count(n)));
         let core_by_key = sort_cost(alloc, &pairs, |v| v.sort_by(|a, b| T::order(&a.0, &b.0)));
-        let ours_by_key = sort_cost(alloc, &pairs, |v| blaze_sort::sort_by_key_in(alloc, v, |p| p.0).unwrap());
+        let ours_by_key = sort_cost(alloc, &pairs, |v| {
+            if let Err(error) = blaze_sort::sort_by_key_in(alloc, v, |p| p.0) {
+                panic!("sort_by_key_in failed: {error:?}");
+            }
+        });
         row("sort_by_key", name, n, "key", core_by_key, ours_by_key);
 
-        let probes: Vec<T, _> = (0..1024).map(|_| T::make(&mut rng)).collect_in(alloc);
+        let probes = buffer(alloc, (0..1024).map(|_| T::make(&mut rng)));
         let core_search = call_cost(1 << 16, |at| {
             black_box(sorted.binary_search_by(|x| T::order(x, &probes[at & 1023])).is_ok());
         });
@@ -184,38 +230,38 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
         if let Some(needle) = absent {
             let core_contains = call_cost(reps, |_| {
                 black_box(black_box(src.as_slice()).contains(black_box(&needle)));
-            }) / n as f64;
+            }) / keys;
             let ours_contains = call_cost(reps, |_| {
                 black_box(blaze_sort::contains(black_box(&src), black_box(&needle)));
-            }) / n as f64;
+            }) / keys;
             row("contains", name, n, "key", core_contains, ours_contains);
         } else {
             eprintln!("contains {name} {n} skipped because all probes are present");
         }
 
-        let twin = src.clone();
+        let twin = buffer(alloc, src.iter().copied());
         let core_eq = call_cost(reps, |_| {
             black_box(black_box(&src[..]) == black_box(&twin[..]));
-        }) / n as f64;
+        }) / keys;
         let ours_eq = call_cost(reps, |_| {
             black_box(blaze_sort::eq(black_box(&src), black_box(&twin)));
-        }) / n as f64;
+        }) / keys;
         row("==", name, n, "key", core_eq, ours_eq);
 
         let core_sorted = call_cost(reps, |_| {
             black_box(black_box(&sorted).is_sorted_by(|a, b| T::order(a, b).is_le()));
-        }) / n as f64;
+        }) / keys;
         let ours_sorted = call_cost(reps, |_| {
             black_box(blaze_sort::is_sorted(black_box(&sorted)));
-        }) / n as f64;
+        }) / keys;
         row("is_sorted", name, n, "key", core_sorted, ours_sorted);
 
         let core_min = call_cost(reps, |_| {
             let _ = black_box(black_box(&src).iter().copied().min_by(T::order));
-        }) / n as f64;
+        }) / keys;
         let ours_min = call_cost(reps, |_| {
             let _ = black_box(blaze_sort::min(black_box(&src)));
-        }) / n as f64;
+        }) / keys;
         row("min", name, n, "key", core_min, ours_min);
 
         let core_dedup = sort_cost(alloc, &sorted, |v| {
@@ -239,16 +285,17 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
 fn cmp_rows<T: Bench + Ord>(sizes: &[usize], heap: &'static blaze_own::Heap) {
     let alloc = heap.alloc();
     for &n in sizes {
-        let mut rng = Rng::new(n as u64);
-        let src: Vec<T, _> = (0..n).map(|_| T::make(&mut rng)).collect_in(alloc);
-        let twin = src.clone();
+        let keys = f64::from(count(n));
+        let mut rng = Rng::new(u64::from(count(n)));
+        let src = buffer(alloc, (0..n).map(|_| T::make(&mut rng)));
+        let twin = buffer(alloc, src.iter().copied());
         let reps = (4_000_000 / n).max(1);
         let core = call_cost(reps, |_| {
             black_box(black_box(&src[..]).cmp(black_box(&twin[..])));
-        }) / n as f64;
+        }) / keys;
         let ours = call_cost(reps, |_| {
             black_box(blaze_sort::cmp(black_box(&src), black_box(&twin)));
-        }) / n as f64;
+        }) / keys;
         row("cmp", T::NAME, n, "key", core, ours);
     }
 }
@@ -258,13 +305,17 @@ fn threshold<T: Bench>(heap: &'static blaze_own::Heap) {
     let alloc = heap.alloc();
     println!("{:<10} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10}", "type", "n", "core", "core-img", "insertion", "msd", "lsd");
     for n in [4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096] {
-        let mut rng = Rng::new(n as u64);
-        let src: Vec<T, _> = (0..n).map(|_| T::make(&mut rng)).collect_in(alloc);
+        let mut rng = Rng::new(u64::from(count(n)));
+        let src = buffer(alloc, (0..n).map(|_| T::make(&mut rng)));
         let core = sort_cost(alloc, &src, |v| v.sort_unstable_by(T::order));
         let core_images = sort_cost(alloc, &src, |v| blaze_sort::kernels::core_on_images(v));
         let insertion = if n <= 128 { sort_cost(alloc, &src, |v| blaze_sort::kernels::insertion(v)) } else { f64::NAN };
         let msd = sort_cost(alloc, &src, |v| blaze_sort::kernels::msd(v));
-        let lsd = sort_cost(alloc, &src, |v| blaze_sort::kernels::lsd(alloc, v).unwrap());
+        let lsd = sort_cost(alloc, &src, |v| {
+            if let Err(error) = blaze_sort::kernels::lsd(alloc, v) {
+                panic!("kernels::lsd failed: {error:?}");
+            }
+        });
         println!("{:<10} {n:>6} {core:>10.2} {core_images:>10.2} {insertion:>10.2} {msd:>10.2} {lsd:>10.2}", T::NAME);
     }
 }

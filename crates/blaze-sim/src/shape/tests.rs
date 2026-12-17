@@ -23,7 +23,10 @@ mod edge_first {
         let alloc = crate::root_alloc();
         let tape = Tape::calm();
         let list = with alloc = alloc {
-            tape.vec_ordered(2..=2, "list", |_| 7u8, u8::cmp).expect("fixed length")
+            let Some(list) = tape.vec_ordered(2..=2, "list", |_| 7u8, u8::cmp) else {
+                panic!("fixed length");
+            };
+            list
         };
         let matches_draw = list.as_slice() == &[7, 7];
         list.drop_with(alloc);
@@ -103,7 +106,7 @@ mod edge_first {
         let lists = subject.vec(0..=32, "keys", |tape| {
             (tape.next_u64("key"), tape.vec(0..=3, "inner", |tape| tape.below(4, "small")))
         });
-        let swarm = subject.swarm(&KINDS, "kinds").expect("three kinds");
+        let Some(swarm) = subject.swarm(&KINDS, "kinds") else { panic!("three kinds") };
         let ops = subject.vec(0..=16, "ops", |tape| tape.op(&swarm, "op"));
         Drawn { lists, on: [swarm.is_on(0), swarm.is_on(1), swarm.is_on(2)], ops }
     }
@@ -157,7 +160,9 @@ mod edge_first {
         };
         let values = crate::tests::replay_values(&failed.least);
         let keys = keys_of(&Tape::replay(&values));
-        let first = usize::try_from(failed.first_len).expect("a `u32` fits a 64-bit `usize`");
+        let Ok(first) = usize::try_from(failed.first_len) else {
+            panic!("a u32 fits a 64-bit usize");
+        };
         println!(
             "shrunk from {first} to {} choices: keys {keys:?}",
             failed.least.choices.len()
@@ -202,7 +207,7 @@ mod edge_first {
     /// Operations drawn key first, kind last, so a neighbour replay of an insert is a remove of
     /// the same key. The oracle: after each operation the map holds the key iff the model does.
     fn map_case(tape: &Tape, repetition: Repetition) -> Result<(), Broke> {
-        let swarm = tape.swarm(&KINDS, "map ops").expect("three kinds");
+        let Some(swarm) = tape.swarm(&KINDS, "map ops") else { panic!("three kinds") };
         let ops = vec_shaped(
             tape,
             0..=64,
@@ -282,10 +287,11 @@ mod edge_first {
         let mut seen = [0u32; 8];
         for seed in 0..u64::from(CASES) {
             let tape = seeded(seed);
-            let swarm = tape.swarm(&KINDS, "kinds").expect("three kinds");
+            let Some(swarm) = tape.swarm(&KINDS, "kinds") else { panic!("three kinds") };
             let mask = mask(&swarm);
             assert_ne!(mask, 0, "seed {seed}: the swarm has no kind on");
-            assert_eq!(swarm.on_count(), usize::try_from(mask.count_ones()).expect("fits"));
+            let Ok(on) = usize::try_from(mask.count_ones()) else { panic!("bit count fits usize") };
+            assert_eq!(swarm.on_count(), on);
             seen[mask] += 1;
             for _ in 0..8 {
                 let kind = tape.op(&swarm, "op");
@@ -311,7 +317,7 @@ mod edge_first {
         }
         assert!(seen[7] > 0, "the full set never came: {seen:?}");
         let calm = Tape::calm();
-        let swarm = calm.swarm(&KINDS, "kinds").expect("three kinds");
+        let Some(swarm) = calm.swarm(&KINDS, "kinds") else { panic!("three kinds") };
         assert_eq!(mask(&swarm), 7, "the calm swarm is not all on");
         assert_eq!(calm.op(&swarm, "op"), 0, "the calm operation is not the first kind");
     }

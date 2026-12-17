@@ -379,7 +379,13 @@ fn hash_unit(mut h: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_math::{Vec3, cos, sin};
+
+    use super::{
+        TextureView, decode_tangent_normal, fbm3, hash2, noise3, sample_bilinear, sample_bilinear_normal,
+        sample_bilinear_srgb, sample_hex_tile_normal, sample_hex_tile_srgb, sample_triplanar_normal, sample_triplanar_srgb,
+    };
+    use crate::tonemap::srgb_to_linear_u8;
 
     #[test]
     fn unavailable_normal_maps_preserve_the_surface() {

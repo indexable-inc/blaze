@@ -33,7 +33,6 @@ pub struct ThreadId(pub u16);
 
 impl ThreadId {
     /// Zero-based index of this thread as `usize`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

@@ -628,10 +628,6 @@ impl<'w, 'a> EntityMut<'w, 'a> {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Typed Zero-Macro SceneBuilder (replaces legacy `ecs_scene!` macro_rules!)
-// -----------------------------------------------------------------------------
-
 /// Declarative, zero-macro Flecs 4.2 scene builder over [`World`].
 pub struct SceneBuilder<'w, 'a> {
     world: &'w mut World<'a>,

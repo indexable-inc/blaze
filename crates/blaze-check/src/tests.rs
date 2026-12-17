@@ -29,6 +29,15 @@ use crate::{
 
 use Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 
+/// Keep the model operation at its call site so reports point to the tested schedule.
+#[track_caller]
+pub(crate) fn model_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected model error: {error:?}"),
+    }
+}
+
 /// Every outcome `f` returns over the model's executions.
 fn outcomes<T: Ord + Clone + 'static>(
     builder: &Builder,
@@ -77,7 +86,7 @@ fn store_buffering(store: Ordering, load: Ordering) -> BTreeSet<(u32, u32)> {
         };
         x.store(1, store);
         let a = y.load(load);
-        let b = other.join().unwrap();
+        let b = model_ok(other.join());
         (a, b)
     })
 }
@@ -110,7 +119,7 @@ fn store_buffering_with_seq_cst_fences_never_reads_both_old_values() {
         x.store(1, Relaxed);
         fence(SeqCst);
         let a = y.load(Relaxed);
-        (a, other.join().unwrap())
+        (a, model_ok(other.join()))
     });
     assert!(!seen.contains(&(0, 0)), "{seen:?}");
     assert!(seen.contains(&(1, 1)));
@@ -129,7 +138,7 @@ fn message_passing(flag_store: Ordering, flag_load: Ordering) -> BTreeSet<(bool,
         };
         let seen = flag.load(flag_load);
         let value = data.load(Relaxed);
-        writer.join().unwrap();
+        model_ok(writer.join());
         (seen, value)
     })
 }
@@ -162,7 +171,7 @@ fn message_passing_through_fences_publishes() {
         let seen = flag.load(Relaxed);
         fence(Acquire);
         let value = data.load(Relaxed);
-        writer.join().unwrap();
+        model_ok(writer.join());
         (seen, value)
     });
     assert!(!seen.contains(&(true, 0)), "{seen:?}");
@@ -188,8 +197,8 @@ fn a_release_sequence_goes_on_through_an_rmw() {
         };
         let seen = flag.load(Acquire);
         let value = data.load(Relaxed);
-        writer.join().unwrap();
-        bumper.join().unwrap();
+        model_ok(writer.join());
+        model_ok(bumper.join());
         (seen, value)
     });
     // 2 is read only after the release store (1) and the RMW on it: the data is published.
@@ -210,7 +219,7 @@ fn coherence_never_reads_backwards() {
         };
         let a = x.load(Relaxed);
         let b = x.load(Relaxed);
-        writer.join().unwrap();
+        model_ok(writer.join());
         (a, b)
     });
     assert!(seen.iter().all(|&(a, b)| a <= b), "{seen:?}");
@@ -231,7 +240,7 @@ fn rmws_never_lose_an_update() {
             .collect();
         n.fetch_add(1, Relaxed);
         for other in others {
-            other.join().unwrap();
+            model_ok(other.join());
         }
         n.load(Relaxed)
     });
@@ -251,7 +260,7 @@ fn a_load_then_store_increment_loses_updates() {
         };
         let v = n.load(Relaxed);
         n.store(v + 1, Relaxed);
-        other.join().unwrap();
+        model_ok(other.join());
         n.load(Relaxed)
     });
     assert_eq!(seen, BTreeSet::from([1, 2]));
@@ -266,7 +275,7 @@ fn compare_exchange_elects_one_winner() {
             thread::spawn(move || owner.compare_exchange(0, 2, AcqRel, Acquire).is_ok())
         };
         let mine = owner.compare_exchange(0, 1, AcqRel, Acquire).is_ok();
-        let theirs = other.join().unwrap();
+        let theirs = model_ok(other.join());
         (mine, theirs, owner.load(Relaxed))
     });
     assert_eq!(seen, BTreeSet::from([(true, false, 1), (false, true, 2)]));
@@ -283,7 +292,7 @@ fn an_unsynchronized_cell_write_is_a_race() {
     let report = finding(&builder(), || {
         let other = thread::spawn(|| SHARED.with(|cell| cell.with_mut(|_| ())));
         SHARED.with(|cell| cell.with(|_| ()));
-        other.join().unwrap();
+        model_ok(other.join());
     });
     assert!(report.contains("data race"), "{report}");
     assert!(report.contains("CHECK_REPLAY="), "{report}");
@@ -303,7 +312,7 @@ fn a_relaxed_flag_does_not_order_a_cell() {
         if flag.load(Relaxed) {
             SHARED.with(|cell| cell.with(|_| ()));
         }
-        writer.join().unwrap();
+        model_ok(writer.join());
     });
     assert!(report.contains("data race"), "{report}");
 }
@@ -322,7 +331,7 @@ fn a_release_acquire_flag_orders_a_cell() {
         if flag.load(Acquire) {
             SHARED.with(|cell| cell.with(|_| ()));
         }
-        writer.join().unwrap();
+        model_ok(writer.join());
         SHARED.with(|cell| cell.with(|_| ()));
     });
 }
@@ -334,14 +343,14 @@ fn a_mutex_orders_a_cell_and_counts_right() {
         let others: Vec<_> = (0..2)
             .map(|_| {
                 let n = n.clone();
-                thread::spawn(move || *n.lock().unwrap() += 1)
+                thread::spawn(move || *model_ok(n.lock()) += 1)
             })
             .collect();
-        *n.lock().unwrap() += 1;
+        *model_ok(n.lock()) += 1;
         for other in others {
-            other.join().unwrap();
+            model_ok(other.join());
         }
-        let n = *n.lock().unwrap();
+        let n = *model_ok(n.lock());
         n
     });
     assert_eq!(seen, BTreeSet::from([3]));
@@ -355,15 +364,15 @@ fn locks_taken_in_opposite_orders_deadlock() {
         let other = {
             let (a, b) = (a.clone(), b.clone());
             thread::spawn(move || {
-                let _b = b.lock().unwrap();
-                let _a = a.lock().unwrap();
+                let _b = model_ok(b.lock());
+                let _a = model_ok(a.lock());
             })
         };
         {
-            let _a = a.lock().unwrap();
-            let _b = b.lock().unwrap();
+            let _a = model_ok(a.lock());
+            let _b = model_ok(b.lock());
         }
-        other.join().unwrap();
+        model_ok(other.join());
     });
     assert!(report.contains("deadlock"), "{report}");
 }
@@ -374,11 +383,11 @@ fn a_rwlock_lets_readers_share_and_orders_writers() {
         let lock = Arc::new(RwLock::new(0u32));
         let writer = {
             let lock = lock.clone();
-            thread::spawn(move || *lock.write().unwrap() += 1)
+            thread::spawn(move || *model_ok(lock.write()) += 1)
         };
-        let read = *lock.read().unwrap();
-        writer.join().unwrap();
-        (read, *lock.read().unwrap())
+        let read = *model_ok(lock.read());
+        model_ok(writer.join());
+        (read, *model_ok(lock.read()))
     });
     assert_eq!(seen, BTreeSet::from([(0, 1), (1, 1)]));
 }
@@ -390,14 +399,14 @@ fn a_condvar_wakes_its_waiter() {
         let notifier = {
             let pair = pair.clone();
             thread::spawn(move || {
-                *pair.0.lock().unwrap() = true;
+                *model_ok(pair.0.lock()) = true;
                 pair.1.notify_one();
             })
         };
-        let ready = pair.1.wait_while(pair.0.lock().unwrap(), |ready| !*ready).unwrap();
+        let ready = model_ok(pair.1.wait_while(model_ok(pair.0.lock()), |ready| !*ready));
         assert!(*ready);
         drop(ready);
-        notifier.join().unwrap();
+        model_ok(notifier.join());
     });
 }
 
@@ -410,9 +419,9 @@ fn a_lost_wakeup_is_a_deadlock() {
             thread::spawn(move || pair.1.notify_one())
         };
         // Waits without a condition: the notify may come first and be lost.
-        let guard = pair.1.wait(pair.0.lock().unwrap()).unwrap();
+        let guard = model_ok(pair.1.wait(model_ok(pair.0.lock())));
         drop(guard);
-        notifier.join().unwrap();
+        model_ok(notifier.join());
     });
     assert!(report.contains("deadlock"), "{report}");
 }
@@ -436,7 +445,7 @@ fn the_lot_locks_count_right_and_wake_their_waiter() {
             *n
         };
         for other in others {
-            other.join().unwrap();
+            model_ok(other.join());
         }
         n
     });
@@ -458,7 +467,7 @@ fn a_lot_condvar_timed_out_only_while_its_condition_holds() {
         let waited = pair.1.wait_while_for(&mut ready, |ready| !*ready, Duration::from_secs(1));
         assert_eq!(waited.timed_out(), !*ready);
         drop(ready);
-        notifier.join().unwrap();
+        model_ok(notifier.join());
     });
 }
 
@@ -473,7 +482,7 @@ fn a_lost_wakeup_on_a_lot_condvar_is_a_deadlock() {
         let mut guard = pair.0.lock();
         pair.1.wait(&mut guard);
         drop(guard);
-        notifier.join().unwrap();
+        model_ok(notifier.join());
     });
     assert!(report.contains("deadlock"), "{report}");
 }
@@ -489,7 +498,7 @@ fn a_spin_loop_with_a_hint_ends() {
         while !flag.load(Acquire) {
             crate::hint::spin_loop();
         }
-        setter.join().unwrap();
+        model_ok(setter.join());
     });
 }
 
@@ -522,8 +531,8 @@ fn two_spinners_let_the_thread_they_wait_for_run() {
             thread::yield_now();
         }
         assert_eq!(step.load(Relaxed), 1);
-        setter.join().unwrap();
-        spinner.join().unwrap();
+        model_ok(setter.join());
+        model_ok(spinner.join());
     });
 }
 
@@ -538,7 +547,7 @@ fn a_spin_loop_without_a_yield_is_a_finding() {
             thread::spawn(move || flag.store(true, Release))
         };
         while !flag.load(Acquire) {}
-        setter.join().unwrap();
+        model_ok(setter.join());
     });
     assert!(report.contains("branches"), "{report}");
 }
@@ -558,7 +567,7 @@ fn park_and_unpark_hand_over_a_token() {
         while !flag.load(Acquire) {
             thread::park();
         }
-        waker.join().unwrap();
+        model_ok(waker.join());
     });
 }
 
@@ -580,7 +589,7 @@ fn a_once_lock_runs_its_initializer_once() {
             calls.fetch_add(1, Relaxed);
             1u32
         });
-        let theirs = other.join().unwrap();
+        let theirs = model_ok(other.join());
         assert_eq!(mine, theirs);
         (mine, calls.load(Relaxed))
     });
@@ -599,7 +608,7 @@ fn each_model_thread_has_its_own_thread_local() {
             COUNT.set(COUNT.get() + 10);
             COUNT.get()
         });
-        assert_eq!(other.join().unwrap(), 10);
+        assert_eq!(model_ok(other.join()), 10);
         assert_eq!(COUNT.get(), 1);
     });
 }
@@ -623,7 +632,7 @@ fn an_atomic_ptr_publishes_what_it_points_to() {
             assert_eq!(ptr, Arc::as_ptr(&owner).cast_mut());
             assert_eq!(owner.load(Relaxed), 7);
         }
-        writer.join().unwrap();
+        model_ok(writer.join());
         !ptr.is_null()
     });
     assert_eq!(seen, BTreeSet::from([false, true]));
@@ -653,7 +662,7 @@ fn statics_start_again_in_each_execution() {
             N.fetch_add(1, Relaxed);
         });
         let first = N.fetch_add(1, Relaxed);
-        other.join().unwrap();
+        model_ok(other.join());
         first
     });
     assert_eq!(seen, BTreeSet::from([5, 6]));
@@ -673,15 +682,17 @@ fn a_finding_replays_from_its_schedule() {
         if flag.load(Relaxed) {
             SHARED.with(|cell| cell.with(|_| ()));
         }
-        writer.join().unwrap();
+        model_ok(writer.join());
     }
     let report = finding(&builder(), racy);
-    let schedule = report
+    let Some(schedule) = report
         .split("CHECK_REPLAY=")
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
-        .expect("the report names the schedule")
-        .to_owned();
+    else {
+        panic!("missing schedule in {report}");
+    };
+    let schedule = schedule.to_owned();
     let mut replay = builder();
     replay.replay = Some(schedule.clone());
     let again = finding(&replay, racy);
@@ -705,7 +716,7 @@ fn random_runs_find_the_lost_update() {
         };
         let v = n.load(Relaxed);
         n.store(v + 1, Relaxed);
-        other.join().unwrap();
+        model_ok(other.join());
         assert_eq!(n.load(Relaxed), 2);
     });
     assert!(report.contains("random search"), "{report}");
@@ -721,7 +732,7 @@ fn model_runs_with_the_environments_bounds() {
             thread::spawn(move || n.fetch_add(1, Relaxed))
         };
         n.fetch_add(1, Relaxed);
-        other.join().unwrap();
+        model_ok(other.join());
         assert_eq!(n.load(Relaxed), 2);
     });
 }
@@ -732,11 +743,11 @@ fn outside_a_model_the_shims_are_std() {
     assert_eq!(n.fetch_add(2, SeqCst), 1);
     assert_eq!(n.compare_exchange(3, 4, SeqCst, SeqCst), Ok(3));
     let m = Mutex::new(5);
-    *m.lock().unwrap() += 1;
-    assert_eq!(*m.lock().unwrap(), 6);
+    *model_ok(m.lock()) += 1;
+    assert_eq!(*model_ok(m.lock()), 6);
     let cell = OnceLock::new();
     assert_eq!(*cell.get_or_init(|| 9), 9);
-    assert_eq!(thread::spawn(|| 3).join().unwrap(), 3);
+    assert_eq!(model_ok(thread::spawn(|| 3).join()), 3);
     COUNT.set(4);
     assert_eq!(COUNT.get(), 4);
 }
@@ -775,18 +786,18 @@ fn a_locked_stack_is_linearizable() {
             let (stack, history) = (stack.clone(), history.clone());
             thread::spawn(move || {
                 history.record(StackOp::Push(1), |_| {
-                    stack.lock().unwrap().push(1);
+                    model_ok(stack.lock()).push(1);
                     None
                 });
-                history.record(StackOp::Pop, |_| stack.lock().unwrap().pop());
+                history.record(StackOp::Pop, |_| model_ok(stack.lock()).pop());
             })
         };
         history.record(StackOp::Push(2), |_| {
-            stack.lock().unwrap().push(2);
+            model_ok(stack.lock()).push(2);
             None
         });
-        history.record(StackOp::Pop, |_| stack.lock().unwrap().pop());
-        other.join().unwrap();
+        history.record(StackOp::Pop, |_| model_ok(stack.lock()).pop());
+        model_ok(other.join());
         history.check(Stack::default());
     });
 }
@@ -820,7 +831,7 @@ fn a_racy_counter_is_not_linearizable() {
             thread::spawn(move || history.record((), |()| bump(&n)))
         };
         history.record((), |()| bump(&n));
-        other.join().unwrap();
+        model_ok(other.join());
         history.check(Counter::default());
     });
     assert!(report.contains("not linearizable"), "{report}");
@@ -868,7 +879,7 @@ fn a_history_orders_operations_by_happens_before_not_by_execution() {
             })
         };
         let read = history.record(RegisterOp::Get, |_| Some(x.load(Relaxed)));
-        other.join().unwrap();
+        model_ok(other.join());
         history.check(Register::default());
         read
     });
@@ -896,7 +907,7 @@ fn a_history_orders_operations_across_threads_through_synchronization() {
         if done.load(Acquire) {
             history.record(RegisterOp::Get, |_| Some(x.load(Relaxed)));
         }
-        other.join().unwrap();
+        model_ok(other.join());
         history.check(Register::default());
     });
     assert!(report.contains("not linearizable"), "{report}");
@@ -940,7 +951,7 @@ fn tracked_bytes_published_with_release_acquire_do_not_race() {
         };
         let len = published.load(Acquire);
         crate::cell::read(buffer(), len);
-        writer.join().unwrap();
+        model_ok(writer.join());
     });
 }
 
@@ -959,7 +970,7 @@ fn tracked_bytes_read_past_what_was_published_race() {
         if published.load(Acquire) == 10 {
             crate::cell::read(buffer(), 11);
         }
-        writer.join().unwrap();
+        model_ok(writer.join());
     });
     assert!(report.contains("data race on the bytes"), "{report}");
 }
@@ -970,7 +981,7 @@ fn tracked_bytes_are_exact_to_the_byte() {
         crate::cell::write(buffer(), 13);
         let writer = thread::spawn(|| crate::cell::write(buffer().wrapping_add(13), 3));
         crate::cell::read(buffer(), 13);
-        writer.join().unwrap();
+        model_ok(writer.join());
     });
 }
 
@@ -980,7 +991,7 @@ fn a_free_not_ordered_after_a_read_is_a_use_after_reclaim() {
         crate::cell::write(buffer(), 8);
         let reader = thread::spawn(|| crate::cell::read(buffer(), 8));
         crate::cell::free(buffer(), 8);
-        reader.join().unwrap();
+        model_ok(reader.join());
     });
     assert!(report.contains("data race") || report.contains("use after free"), "{report}");
 }
@@ -1098,9 +1109,9 @@ fn a_warm_scheduling_point_allocates_nothing() {
             x.fetch_add(1, AcqRel);
             x.store(x.load(Acquire) + 1, Release);
             fence(SeqCst);
-            *LOCK.lock().unwrap() += 1;
-            *RW.write().unwrap() += 1;
-            assert!(*RW.read().unwrap() > 0);
+            *model_ok(LOCK.lock()) += 1;
+            *model_ok(RW.write()) += 1;
+            assert!(*model_ok(RW.read()) > 0);
             CONDVAR.notify_one();
             cell.with_mut(|_| ());
             cell.with(|_| ());
@@ -1136,7 +1147,7 @@ fn allocations_of(runs: u64) -> u64 {
             for _ in 0..20 {
                 x.fetch_add(1, AcqRel);
                 FLAG.store(x.load(Acquire) % 2 == 0, Release);
-                *LOCK.lock().unwrap() += 1;
+                *model_ok(LOCK.lock()) += 1;
                 cell.with_mut(|_| ());
                 crate::cell::write(buffer(), 16);
                 crate::cell::read(buffer(), 8);
@@ -1174,7 +1185,7 @@ fn interleavings() -> Vec<Vec<u8>> {
                         log.lock().push(me);
                         x.fetch_add(1, AcqRel);
                         log.lock().push(me);
-                        *lock.lock().unwrap() += 1;
+                        *model_ok(lock.lock()) += 1;
                         thread::yield_now();
                     }
                 })
@@ -1184,7 +1195,7 @@ fn interleavings() -> Vec<Vec<u8>> {
         x.load(Acquire);
         into_log.lock().push(0);
         for worker in workers {
-            worker.join().unwrap();
+            model_ok(worker.join());
         }
         let trace = into_log.lock().clone();
         into_runs.lock().push(trace);
@@ -1219,7 +1230,7 @@ fn same_thread_plain_store_ends_a_release_sequence() {
             })
         };
         let pair = (flag.load(Acquire), data.load(Relaxed));
-        child.join().unwrap();
+        model_ok(child.join());
         pair
     });
     assert!(!seen.contains(&(1, 0)));
@@ -1252,7 +1263,7 @@ fn unrelated_sc_fences_do_not_publish_a_cell() {
         });
         SHARED.with(|cell| cell.with_mut(|_| ()));
         fence(SeqCst);
-        child.join().unwrap();
+        model_ok(child.join());
     });
     assert!(report.contains("data race"), "{report}");
 }
@@ -1269,7 +1280,7 @@ fn sc_observation_constrains_the_whole_modification_order_prefix() {
         });
         let before = x.load(SeqCst);
         let after = x.load(SeqCst);
-        child.join().unwrap();
+        model_ok(child.join());
         (before, after)
     });
     assert!(seen.contains(&(2, 3)));
@@ -1289,7 +1300,7 @@ fn failed_cas_can_read_an_older_mismatch() {
             })
         };
         let pair = (flag.load(Relaxed), x.compare_exchange(1, 2, AcqRel, Acquire));
-        child.join().unwrap();
+        model_ok(child.join());
         pair
     });
     assert!(seen.contains(&(true, Err(0))));
@@ -1321,7 +1332,7 @@ fn coherent_history_survives_more_than_128_stores() {
         for value in 1..=129 {
             x.store(value, Relaxed);
         }
-        reader.join().unwrap()
+        model_ok(reader.join())
     });
     assert_eq!(seen, (0..=129).collect::<BTreeSet<u32>>());
 }
@@ -1356,7 +1367,7 @@ fn callback_keeps_cell_borrowed_across_spawn() {
     let report = finding(&builder(), || {
         SHARED.with(|cell| {
             cell.with_mut(|_| {
-                thread::spawn(|| SHARED.with(|other| other.with(|_| ()))).join().unwrap();
+                model_ok(thread::spawn(|| SHARED.with(|other| other.with(|_| ()))).join());
             });
         });
     });
@@ -1368,7 +1379,7 @@ fn completed_callback_allows_cell_transfer() {
     builder().check(|| {
         let cell = UnsafeCell::new(7u32);
         cell.with_mut(|_| ());
-        assert_eq!(thread::spawn(move || cell.into_inner()).join().unwrap(), 7);
+        assert_eq!(model_ok(thread::spawn(move || cell.into_inner()).join()), 7);
     });
 }
 
@@ -1376,8 +1387,8 @@ fn completed_callback_allows_cell_transfer() {
 fn every_read_guard_excludes_writers() {
     builder().check(|| {
         let lock = RwLock::new(());
-        let first = lock.read().unwrap();
-        drop(lock.read().unwrap());
+        let first = model_ok(lock.read());
+        drop(model_ok(lock.read()));
         assert!(lock.try_write().is_err());
         drop(first);
         assert!(lock.try_write().is_ok());
@@ -1391,11 +1402,11 @@ fn a_reader_does_not_acquire_another_reader() {
         let flag = Arc::new(AtomicBool::new(false));
         let child = {
             let (lock, flag) = (lock.clone(), flag.clone());
-            thread::spawn(move || (flag.load(Relaxed), lock.read().unwrap().load(Relaxed)))
+            thread::spawn(move || (flag.load(Relaxed), model_ok(lock.read()).load(Relaxed)))
         };
-        lock.read().unwrap().store(1, Relaxed);
+        model_ok(lock.read()).store(1, Relaxed);
         flag.store(true, Relaxed);
-        child.join().unwrap()
+        model_ok(child.join())
     });
     assert!(seen.contains(&(true, 0)));
 }
@@ -1404,11 +1415,11 @@ fn a_reader_does_not_acquire_another_reader() {
 fn try_lock_can_race_with_unlock() {
     let seen = outcomes(&builder(), || {
         let lock = Arc::new(Mutex::new(()));
-        let guard = lock.lock().unwrap();
+        let guard = model_ok(lock.lock());
         let other = lock.clone();
         let child = thread::spawn(move || other.try_lock().is_ok());
         drop(guard);
-        child.join().unwrap()
+        model_ok(child.join())
     });
     assert_eq!(seen, BTreeSet::from([false, true]));
 }
@@ -1428,8 +1439,8 @@ fn cloning_once_lock_observes_publication() {
         let once = Arc::new(OnceLock::<u32>::new());
         let other = once.clone();
         let observer = thread::spawn(move || (*other).clone().into_inner());
-        once.set(7u32).unwrap();
-        observer.join().unwrap()
+        model_ok(once.set(7u32));
+        model_ok(observer.join())
     });
     assert_eq!(seen, BTreeSet::from([None, Some(7)]));
 }
@@ -1438,9 +1449,9 @@ fn cloning_once_lock_observes_publication() {
 fn timed_waits_need_no_notifier() {
     let seen = outcomes(&builder(), || {
         let lock = Mutex::new(());
-        let (guard, result) = Condvar::new()
-            .wait_timeout(lock.lock().unwrap(), Duration::from_secs(1))
-            .unwrap();
+        let (guard, result) = model_ok(
+            Condvar::new().wait_timeout(model_ok(lock.lock()), Duration::from_secs(1)),
+        );
         drop(guard);
         result.timed_out()
     });
@@ -1457,16 +1468,16 @@ fn timed_waits_need_no_notifier() {
 fn notify_one_can_select_either_waiter() {
     let seen = outcomes(&builder(), || {
         let child = thread::spawn(|| ());
-        let first = crate::rt::with(|rt| {
+        let Some(first) = crate::rt::with(|rt| {
             let c = rt.condvar(&Id::new(0));
             rt.condvar_enqueue(c);
             rt.active = Some(1);
             rt.condvar_enqueue(c);
             rt.active = Some(0);
-            rt.condvar_notify(c, false).unwrap();
+            model_ok(rt.condvar_notify(c, false));
             !rt.condvar_timeout(c)
-        }).unwrap();
-        child.join().unwrap();
+        }) else { panic!("missing model runtime") };
+        model_ok(child.join());
         first
     });
     assert_eq!(seen, BTreeSet::from([false, true]));
@@ -1486,9 +1497,11 @@ fn timed_park_can_expire_or_acquire_an_unpark_without_preempting() {
         });
         thread::park_timeout(Duration::from_secs(1));
         // Only consuming the child's token acquires its clock before join.
-        let acquired = crate::rt::with(|rt| rt.threads[0].clock.get(1) != 0).unwrap();
+        let Some(acquired) = crate::rt::with(|rt| rt.threads[0].clock.get(1) != 0) else {
+            panic!("missing model runtime");
+        };
         let published = flag.load(Relaxed);
-        child.join().unwrap();
+        model_ok(child.join());
         (acquired, published)
     });
     assert_eq!(seen, BTreeSet::from([(false, false), (true, true)]));
@@ -1506,7 +1519,7 @@ fn park_can_return_spuriously_before_unpark() {
         });
         thread::park();
         let value = flag.load(Relaxed);
-        child.join().unwrap();
+        model_ok(child.join());
         value
     });
     assert_eq!(seen, BTreeSet::from([false, true]));
@@ -1556,8 +1569,8 @@ fn stale_join_cannot_acquire_reused_thread_id() {
     });
     let report = finding(&builder(), move || {
         let _other = thread::spawn(|| 2);
-        let old = slot.lock().take().unwrap();
-        old.join().unwrap();
+        let Some(old) = slot.lock().take() else { panic!("missing saved thread") };
+        model_ok(old.join());
     });
     assert!(report.contains("joined a thread from another execution"), "{report}");
 }
@@ -1589,14 +1602,16 @@ fn unwind_operations_stay_on_the_panicking_stack() {
         let value = AtomicU32::new(1);
         let once = OnceLock::from(2u32);
         let child = thread::spawn(thread::panicking);
-        let before = crate::rt::with(|rt| rt.path.pos()).unwrap();
+        let Some(before) = crate::rt::with(|rt| rt.path.pos()) else {
+            panic!("missing model runtime");
+        };
         let panic = catch_unwind(AssertUnwindSafe(|| {
             let _inspect = Inspect(&lock, &value, &once);
             panic!("inspect during unwind");
         }));
         assert!(panic.is_err());
         assert_eq!(crate::rt::with(|rt| rt.path.pos()), Some(before));
-        assert!(!child.join().unwrap());
+        assert!(!model_ok(child.join()));
     });
 }
 
@@ -1640,7 +1655,7 @@ fn rejected_condvar_wait_does_not_retry_during_unwind() {
 fn unwind_unlock_backtracks_to_the_last_safe_operation() {
     let seen = outcomes(&builder(), || {
         let lock = Arc::new(Mutex::new(()));
-        let guard = lock.lock().unwrap();
+        let guard = model_ok(lock.lock());
         // The observer inherits the acquisition, so only the release can
         // request a backtrack to the unrelated store after the spawn.
         let other = lock.clone();
@@ -1651,7 +1666,7 @@ fn unwind_unlock_backtracks_to_the_last_safe_operation() {
             panic!("release while unwinding");
         }));
         assert!(panic.is_err());
-        child.join().unwrap()
+        model_ok(child.join())
     });
     assert_eq!(seen, BTreeSet::from([false, true]));
 }
@@ -1661,14 +1676,14 @@ fn clearing_poison_races_with_observers() {
     let seen = outcomes(&builder(), || {
         let lock = Arc::new(Mutex::new(()));
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = lock.lock().unwrap();
+            let _guard = model_ok(lock.lock());
             panic!("poison");
         }));
         assert!(panic.is_err());
         let other = lock.clone();
         let child = thread::spawn(move || other.is_poisoned());
         lock.clear_poison();
-        child.join().unwrap()
+        model_ok(child.join())
     });
     assert_eq!(seen, BTreeSet::from([false, true]));
 }
@@ -1681,7 +1696,7 @@ fn stale_unpark_cannot_signal_a_reused_thread() {
         *save.lock() = Some(thread::current());
     });
     let report = finding(&builder(), move || {
-        let old = slot.lock().take().unwrap();
+        let Some(old) = slot.lock().take() else { panic!("missing saved thread") };
         old.unpark();
     });
     assert!(report.contains("unpark of a thread from another execution"), "{report}");
@@ -1708,9 +1723,11 @@ fn failed_cas_uses_only_its_failure_order() {
                     flag.store(1, Release);
                 })
             };
-            let old = flag.compare_exchange(2, 3, AcqRel, failure).unwrap_err();
+            let Err(old) = flag.compare_exchange(2, 3, AcqRel, failure) else {
+                panic!("CAS succeeded without a matching store");
+            };
             let value = data.load(Relaxed);
-            child.join().unwrap();
+            model_ok(child.join());
             (old, value)
         });
         assert!(seen.contains(&(1, 42)));
@@ -1722,19 +1739,21 @@ fn failed_cas_uses_only_its_failure_order() {
 fn a_later_store_cannot_hide_an_unordered_writer_from_into_inner() {
     builder().check(|| {
         let child = thread::spawn(|| ());
-        crate::rt::with(|rt| {
+        let Some(()) = crate::rt::with(|rt| {
             let at = Location::caller();
             let obj = rt.atomic(&Id::new(0), Bits(0));
             rt.active = Some(1);
             rt.tick();
-            rt.store(obj, Bits(1), Relaxed, at, Bits(0)).unwrap();
+            model_ok(rt.store(obj, Bits(1), Relaxed, at, Bits(0)));
             rt.active = Some(0);
             rt.tick();
-            rt.store(obj, Bits(2), Relaxed, at, Bits(0)).unwrap();
-            let error = rt.plain_read(obj, at, Bits(2)).unwrap_err();
+            model_ok(rt.store(obj, Bits(2), Relaxed, at, Bits(0)));
+            let Err(error) = rt.plain_read(obj, at, Bits(2)) else {
+                panic!("plain read missed the data race");
+            };
             assert!(error.contains("data race"), "{error}");
-        }).unwrap();
-        child.join().unwrap();
+        }) else { panic!("missing model runtime") };
+        model_ok(child.join());
     });
 }
 
@@ -1756,7 +1775,7 @@ fn compiler_fences_do_not_publish_to_other_threads() {
         let ready = flag.load(Relaxed);
         compiler_fence(Acquire);
         let value = data.load(Relaxed);
-        child.join().unwrap();
+        model_ok(child.join());
         (ready, value)
     });
     assert!(seen.contains(&(true, 0)));

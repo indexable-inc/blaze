@@ -557,13 +557,16 @@ fn save_disk_cache(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Duration, Path, lookup_man_summary_nonblocking, probe_names, run_bounded};
+    #[cfg(target_os = "macos")]
+    use super::{Instant, spec_revision};
 
     #[test]
     fn help_drains_both_streams_and_keeps_a_utf8_prefix() {
         let script = "printf '%262143s界' x; printf '%1048576s' y >&2";
-        let output = run_bounded(Path::new("/bin/sh"), &["-c", script], Duration::from_secs(3))
-            .expect("help probe must drain before waiting");
+        let Some(output) = run_bounded(Path::new("/bin/sh"), &["-c", script], Duration::from_secs(3)) else {
+            panic!("help probe must drain before waiting");
+        };
         assert_eq!(output.len(), 262143);
         assert!(output.ends_with('x'));
     }

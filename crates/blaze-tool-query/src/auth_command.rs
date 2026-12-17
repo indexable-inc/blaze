@@ -90,25 +90,26 @@ fn login_redacts_secrets_and_logout_clears_saved_credentials() {
     .collect();
     world.env.push(("HOME".into(), "/home".into()));
     let sim_io = Io::simulated(world);
-    let sim_cx = sim_io.cx(Duration::from_secs(30), TASK_FRAME).expect("sim cx");
-    let sim_args = sim_io.need_args().expect("args");
-    let sim_fs = sim_io.need_fs().expect("fs");
+    let Ok(sim_cx) = sim_io.cx(Duration::from_secs(30), TASK_FRAME) else { panic!("sim cx") };
+    let Ok(sim_args) = sim_io.need_args() else { panic!("args") };
+    let Ok(sim_fs) = sim_io.need_fs() else { panic!("fs") };
     let sim_env = sim_io.env();
-    let mut sim_rng = sim_io.need_rng().expect("rng");
-    let sim_out = sim_io.need_out().expect("out");
-    let status = run_login(&sim_cx, &sim_args, &sim_fs, sim_env.as_ref(), &mut sim_rng, &sim_out)
-        .expect("run_login");
+    let Ok(mut sim_rng) = sim_io.need_rng() else { panic!("rng") };
+    let Ok(sim_out) = sim_io.need_out() else { panic!("out") };
+    let Ok(status) = run_login(&sim_cx, &sim_args, &sim_fs, sim_env.as_ref(), &mut sim_rng, &sim_out) else { panic!("run_login") };
     assert_eq!(status, Status::OK);
-    let bytes = sim_io.script(|host| host.out.clone()).expect("sim stdout");
-    let printed = core::str::from_utf8(&bytes).expect("utf8");
+    let Some(bytes) = sim_io.script(|host| host.out.clone()) else { panic!("sim stdout") };
+    let Ok(printed) = core::str::from_utf8(&bytes) else { panic!("utf8") };
     assert!(printed.contains("acme"));
     assert!(!printed.contains("SECRET_DO_NOT_LEAK"));
     assert!(!printed.contains("blz_tok_"));
 
     use blaze_tool_rt::auth::resolve_opt_in_code_db_auth;
     let resolve = || {
-        resolve_opt_in_code_db_auth(&sim_cx, &sim_fs, sim_env.as_ref(), None, sim_cx.frame())
-            .expect("resolve saved credentials")
+        match resolve_opt_in_code_db_auth(&sim_cx, &sim_fs, sim_env.as_ref(), None, sim_cx.frame()) {
+            Ok(auth) => auth,
+            Err(_) => panic!("resolve saved credentials"),
+        }
     };
     assert!(resolve().is_some());
     let logout = Args::from_list(bstd::args::ArgList::from_slices_in(
@@ -121,7 +122,7 @@ fn login_redacts_secrets_and_logout_clears_saved_credentials() {
     assert!(resolve().is_some());
     for _ in 0..2 {
         let result = run_logout(&sim_cx, &logout, &sim_fs, sim_env.as_ref(), &sim_out);
-        assert_eq!(result.expect("logout"), Status::OK);
+        assert!(matches!(result, Ok(Status::OK)), "logout");
         assert!(resolve().is_none());
     }
 }

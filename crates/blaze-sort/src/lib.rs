@@ -5,8 +5,8 @@
 //! the same result for every input. "Plain old data" is not that condition for a sort: a
 //! `(key, payload)` struct with `Ord` on the key alone is plain, and stability shows on it.
 //! Stability is unobservable exactly where values that compare equal are one value: integers,
-//! `bool`, `char`, floats under their total order, and arrays and tuples of those, which is
-//! [`RadixKey`]; a struct is one when its type says so ([`radix_key!`]).
+//! `bool`, `char`, floats under their total order, and arrays and tuples of those.
+//! Structs can opt in by implementing [`RadixKey`] under the same safety contract.
 //!
 //! | operation | general form (core) | here, and when |
 //! |---|---|---|

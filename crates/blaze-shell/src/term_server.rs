@@ -1434,7 +1434,10 @@ pub(crate) fn json_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Arc, Path, PathBuf, PermissionsExt, TermServer, UNSAVED_JSON, exec_term_command, fs,
+        response_status, send_socket_request, split_first_stage, split_shell_tokens, thread,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -1454,10 +1457,15 @@ mod tests {
 
     #[test]
     fn native_words_require_complete_quoting() {
-        let words = split_shell_tokens(r#"term '' 'x | y' "a\"b\\c" a\ b"#).unwrap();
+        let Ok(words) = split_shell_tokens(r#"term '' 'x | y' "a\"b\\c" a\ b"#) else {
+            panic!("parse shell tokens");
+        };
         assert_eq!(words, ["term", "", "x | y", "a\"b\\c", "a b"]);
-        assert_eq!(split_first_stage("ls 'x|y' | head").unwrap(), ["ls", "x|y"]);
-        let words = split_shell_tokens("term\tbind a\u{a0}b\u{3000}雪").unwrap();
+        let Ok(stage) = split_first_stage("ls 'x|y' | head") else { panic!("parse first stage") };
+        assert_eq!(stage, ["ls", "x|y"]);
+        let Ok(words) = split_shell_tokens("term\tbind a\u{a0}b\u{3000}雪") else {
+            panic!("parse shell tokens");
+        };
         assert_eq!(words, ["term", "bind", "a\u{a0}b\u{3000}雪"]);
         for bad in ["term 'x", "term \"x", "term x\\", "term x\0", "term x > f", "term x\ny"] {
             assert!(split_shell_tokens(bad).is_err());
@@ -1465,10 +1473,15 @@ mod tests {
     }
 
     fn temp_root(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            panic!("clock before Unix epoch");
+        };
+        let nanos = elapsed.as_nanos();
         // Keep Unix socket names below Darwin's sun_path limit even with a long TMPDIR.
         let dir = Path::new("/tmp").join(format!("blaze-term-srv-{tag}-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        if let Err(error) = fs::create_dir_all(&dir) {
+            panic!("create test directory: {error}");
+        }
         dir
     }
 
@@ -1487,14 +1500,19 @@ mod tests {
         assert!(socket.exists());
         drop(current);
         assert!(!socket.exists());
-        fs::remove_dir_all(dir).unwrap();
+        if let Err(error) = fs::remove_dir_all(dir) {
+            panic!("remove test directory: {error}");
+        }
     }
 
     #[test]
     fn failed_publication_reports_the_live_mutation() {
         let dir = temp_root("save");
         let store = dir.join("store");
-        fs::create_dir(&store).unwrap(); // rename of a file onto a directory must fail
+        // Renaming a file onto a directory must fail.
+        if let Err(error) = fs::create_dir(&store) {
+            panic!("create blocking directory: {error}");
+        }
         let srv = TermServer::start(store, dir.join("term.sock"));
         let response = srv.handle_json(
             br#"{"op":"symbol.register","name":"one","kind":"text","text":"1"}"#,
@@ -1505,10 +1523,15 @@ mod tests {
             br#"{"op":"symbol.register","name":"two","kind":"text","text":"2","reply":true}"#,
         );
         assert!(changed);
-        assert_eq!(reply.unwrap(), format!("\x1b]7770;{UNSAVED_JSON}\x1b\\"));
-        assert!(srv.unregister_symbol("one").unwrap_err().contains("not saved"));
+        assert_eq!(reply, Some(format!("\x1b]7770;{UNSAVED_JSON}\x1b\\")));
+        let Err(error) = srv.unregister_symbol("one") else {
+            panic!("unregister unexpectedly persisted");
+        };
+        assert!(error.contains("not saved"));
         drop(srv);
-        fs::remove_dir_all(dir).unwrap();
+        if let Err(error) = fs::remove_dir_all(dir) {
+            panic!("remove test directory: {error}");
+        }
     }
 
     #[test]
@@ -1530,14 +1553,18 @@ mod tests {
             }));
         }
         for writer in writers {
-            writer.join().unwrap();
+            if let Err(payload) = writer.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
         drop(srv);
         let restored = TermServer::start(store, dir.join("term.sock"));
         assert!(restored.symbol_by_name("one").is_some());
         assert!(restored.symbol_by_name("two").is_some());
         drop(restored);
-        fs::remove_dir_all(dir).unwrap();
+        if let Err(error) = fs::remove_dir_all(dir) {
+            panic!("remove test directory: {error}");
+        }
     }
 
     #[test]
@@ -1547,17 +1574,22 @@ mod tests {
         let sock_path = dir.join("term.sock");
         let folder_a = dir.join("project-alpha");
         let folder_b = dir.join("project-beta-renamed");
-        fs::create_dir_all(&folder_a).unwrap();
+        if let Err(error) = fs::create_dir_all(&folder_a) {
+            panic!("create project directory: {error}");
+        }
 
         let srv = TermServer::start(store_path.clone(), sock_path.clone());
 
         // 1. Socket permissions must be strictly owner-only (0600).
-        let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        let Ok(metadata) = fs::metadata(&sock_path) else { panic!("read socket metadata") };
+        let mode = metadata.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "socket must be owner-only 0600");
 
         // 2. Register a custom SVG symbol over the live Unix domain socket.
         let reg_req = r#"{"op":"symbol.register","name":"rocket","kind":"svg","svg":"<svg viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='#ff6b35'/></svg>"}"#;
-        let reg_resp = send_socket_request(&sock_path, reg_req).unwrap();
+        let Ok(reg_resp) = send_socket_request(&sock_path, reg_req) else {
+            panic!("register symbol over socket");
+        };
         assert!(reg_resp.contains("\"ok\":true"), "register response: {reg_resp}");
         assert!(reg_resp.contains("\"name\":\"rocket\""), "register response: {reg_resp}");
 
@@ -1572,20 +1604,29 @@ mod tests {
             "--color".into(),
             "#ff6b35".into(),
         ];
-        exec_term_command(&srv, &dir.to_string_lossy(), &bind_args).unwrap();
+        if let Err(error) = exec_term_command(&srv, &dir.to_string_lossy(), &bind_args) {
+            panic!("bind project symbol: {error}");
+        }
 
         // 4. Rename the folder on disk! Its (dev, ino) stays identical so lookup MUST follow it!
-        fs::rename(&folder_a, &folder_b).unwrap();
+        if let Err(error) = fs::rename(&folder_a, &folder_b) {
+            panic!("rename project: {error}");
+        }
         let nested = folder_b.join("sub").join("deep");
-        fs::create_dir_all(&nested).unwrap();
+        if let Err(error) = fs::create_dir_all(&nested) {
+            panic!("create nested directory: {error}");
+        }
 
-        let direct = srv.lookup_path_entity(&folder_b).expect("entity must survive mv/rename");
+        let Some(direct) = srv.lookup_path_entity(&folder_b) else {
+            panic!("entity must survive mv/rename");
+        };
         assert_eq!(direct.symbol.as_deref(), Some("rocket"));
         assert_eq!(direct.display_name.as_deref(), Some("Alpha Launchpad"));
 
-        let inherited = srv
-            .lookup_dir_entity_with_ancestors(&nested)
-            .expect("nested subdir must inherit renamed ancestor's inode binding");
+        let Some(inherited) = srv
+            .lookup_dir_entity_with_ancestors(&nested) else {
+            panic!("nested subdir must inherit renamed ancestor's inode binding");
+        };
         assert_eq!(inherited.symbol.as_deref(), Some("rocket"));
 
         // 5. Register a second symbol via in-band OSC 7770 with reply=true.
@@ -1594,7 +1635,9 @@ mod tests {
                 .as_bytes(),
         );
         assert!(mutated);
-        let reply = reply.expect("reply=true must emit OSC 7770 reply");
+        let Some(reply) = reply else {
+            panic!("reply=true must emit OSC 7770 reply");
+        };
         assert!(reply.starts_with("\x1b]7770;"));
         assert!(reply.ends_with("\x1b\\"));
 
@@ -1605,13 +1648,16 @@ mod tests {
         let srv2 = TermServer::start(store_path, sock_path2);
         assert!(srv2.symbol_by_name("rocket").is_some());
         assert!(srv2.symbol_by_name("spark").is_some());
-        let after_restart = srv2
-            .lookup_path_entity(&folder_b)
-            .expect("inode binding must survive restart");
+        let Some(after_restart) = srv2
+            .lookup_path_entity(&folder_b) else {
+            panic!("inode binding must survive restart");
+        };
         assert_eq!(after_restart.symbol.as_deref(), Some("rocket"));
         assert_eq!(after_restart.display_name.as_deref(), Some("Alpha Launchpad"));
 
         srv2.shutdown();
-        fs::remove_dir_all(&dir).expect("remove terminal test directory");
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            panic!("remove terminal test directory: {error}");
+        }
     }
 }

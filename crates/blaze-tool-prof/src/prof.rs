@@ -836,16 +836,20 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Args, Bytes, CliError, Env, Frame, MAX_ANNOTATION_BYTES, MAX_TRACE_LINE_BYTES, Path, Status,
+        Tag, analyze_trace, command, input_frame, run_jit_prof,
+    };
+    use blaze_tool_rt::guarded::format_scratch;
     use bstd::io::{Io, Limits, SimWorld};
 
     #[test]
     fn input_budget_rejects_oversized_reservations_and_returns_to_parent() {
-        let parent = Frame::with_reserve(4096, Tag::Other).expect("parent");
+        let Ok(parent) = Frame::with_reserve(4096, Tag::Other) else { panic!("parent") };
         assert!(input_frame(&parent, "invalid", 0).is_err());
         assert!(input_frame(&parent, "invalid", 4097).is_err());
         for _ in 0..3 {
-            let input = input_frame(&parent, "probe", 2048).expect("lease");
+            let Ok(input) = input_frame(&parent, "probe", 2048) else { panic!("lease") };
             let mut bytes = Bytes::new_in(&input, "probe");
             assert!(bytes.try_reserve(2049).is_err());
             assert_eq!(parent.bound(), 2048);
@@ -856,20 +860,20 @@ mod tests {
     #[test]
     fn fresh_home_lists_empty_profiles_and_conflicting_targets_are_refused() {
         let io = Io::simulated(SimWorld::new(20, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("fs");
-        let clock = io.need_clock().expect("clock");
-        let out = io.need_out().expect("stdout");
-        let err = io.need_err().expect("stderr");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(clock) = io.need_clock() else { panic!("clock") };
+        let Ok(out) = io.need_out() else { panic!("stdout") };
+        let Ok(err) = io.need_err() else { panic!("stderr") };
         let alloc = blaze_own::testing::heap().shared();
         let env = Env::from_vars(bstd::env::Vars::from_pairs_in(&[("BLAZE_HOME", "/custom")], alloc));
         let invoke = |words: &[&str]| {
             let args = Args::from_list(bstd::args::ArgList::from_slices_in(words, alloc));
             command(&cx, &args, &fs, Some(&env), &clock, &out, &err)
         };
-        assert_eq!(invoke(&["blaze", "prof", "ls"]).expect("list"), Status::OK);
-        let bytes = io.script(|host| host.out.clone()).expect("stdout");
-        let listing = core::str::from_utf8(&bytes).expect("UTF-8");
+        assert!(matches!(invoke(&["blaze", "prof", "ls"]), Ok(Status::OK)));
+        let Some(bytes) = io.script(|host| host.out.clone()) else { panic!("stdout") };
+        let Ok(listing) = core::str::from_utf8(&bytes) else { panic!("UTF-8") };
         assert!(listing.contains("/custom/profiles/live"));
         assert_eq!(listing.matches("(none)").count(), 2);
         assert!(matches!(
@@ -877,7 +881,7 @@ mod tests {
             Err(CliError::Usage(_))
         ));
         let full = [b'a'; MAX_ANNOTATION_BYTES - 1];
-        let part = core::str::from_utf8(&full).expect("ASCII");
+        let Ok(part) = core::str::from_utf8(&full) else { panic!("ASCII") };
         assert!(matches!(
             invoke(&["blaze", "prof", "annotate", "1", "tag", part, "x"]),
             Err(CliError::Usage(_))
@@ -894,7 +898,7 @@ mod tests {
         assert!(analyze_trace(valid).is_ok_and(|report| report.total_functions == 1));
         assert!(analyze_trace("fn\tx\x1b\ttier1\t1\t2\t3\t4\t0\tcold").is_err());
         let long = [b'#'; MAX_TRACE_LINE_BYTES + 1];
-        let comment = core::str::from_utf8(&long).expect("ASCII");
+        let Ok(comment) = core::str::from_utf8(&long) else { panic!("ASCII") };
         assert!(analyze_trace(comment).is_err());
         assert!(analyze_trace("fn\tx\ttier1\t1\t2\t3\t4\t0\tcold\nfn\tbad").is_err());
         assert!(analyze_trace("fn\tx\ttier1\t18446744073709551616\t2\t3\t4\t0\tcold").is_err());
@@ -903,12 +907,14 @@ mod tests {
     #[test]
     fn missing_trace_names_the_requested_file_instead_of_sampling_the_sibling() {
         let io = Io::simulated(SimWorld::new(19, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("fs");
-        let profiles = fs.open_dir(&cx, &Path::new("profiles").expect("profile path")).expect("profiles");
-        let out = io.need_out().expect("stdout");
-        let err = io.need_err().expect("stderr");
-        let long = blaze_own::text::format(cx.frame(), format_args!("{:0180}.tab", 1));
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(path) = Path::new("profiles") else { panic!("profile path") };
+        let Ok(profiles) = fs.open_dir(&cx, &path) else { panic!("profiles") };
+        let Ok(out) = io.need_out() else { panic!("stdout") };
+        let Ok(err) = io.need_err() else { panic!("stderr") };
+        let erased = blaze_own::Erased::new(cx.frame());
+        let long = format_scratch(erased.handle(), format_args!("{:0180}.tab", 1));
         assert!(matches!(
             run_jit_prof(&cx, &profiles, Some("nested/C:trace.tab"), false, false, &out, &err, cx.frame()),
             Err(CliError::Context(_))
@@ -918,9 +924,10 @@ mod tests {
             (Some("saved.tab"), "saved.tab"),
             (Some(long.as_str()), long.as_str()),
         ] {
-            let failure = run_jit_prof(&cx, &profiles, selector, false, false, &out, &err, cx.frame())
-                .expect_err("a missing trace must fail");
-            let message = blaze_own::text::format(cx.frame(), format_args!("{failure}"));
+            let Err(failure) = run_jit_prof(&cx, &profiles, selector, false, false, &out, &err, cx.frame()) else {
+                panic!("a missing trace must fail");
+            };
+            let message = format_scratch(erased.handle(), format_args!("{failure}"));
             assert!(message.as_str().contains(name));
             assert!(message.as_str().contains("--jit-trace"));
         }

@@ -85,9 +85,23 @@ impl fmt::Display for CadBroken {
 
 type R = Result<(), Broken<CadBroken>>;
 
+#[track_caller]
+pub(crate) fn ok<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected field error: {error:?}"),
+    }
+}
+
+#[track_caller]
+pub(crate) fn some<T>(value: Option<T>, message: &str) -> T {
+    let Some(value) = value else { panic!("{message}") };
+    value
+}
+
 fn harness(e: impl fmt::Display) -> Broken<CadBroken> {
     let mut reason = Default::default();
-    fmt::Write::write_fmt(&mut reason, format_args!("{e}")).expect("write harness failure");
+    ok(fmt::Write::write_fmt(&mut reason, format_args!("{e}")));
     Broken::Harness(reason)
 }
 
@@ -108,7 +122,7 @@ fn alloc() -> Alloc<'static> {
 fn test_vec<T: Copy>(items: impl IntoIterator<Item = T>) -> crate::Buffers<Vec<T>> {
     let iter = items.into_iter();
     let mut values: crate::Buffers<Vec<T>> = LinearGuard::new(
-        with alloc = alloc() { Vec::try_with_capacity(iter.size_hint().0).expect("test vector") },
+        with alloc = alloc() { ok(Vec::try_with_capacity(iter.size_hint().0)) },
         |v: Vec<T>| v.drop_with(alloc()),
     );
     with alloc = alloc() {
@@ -380,17 +394,17 @@ fn build<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, spec: &[Step]) -> Result<So
         match *s {
             Step::Leaf(l) => with alloc = alloc() { stack.push(leaf(g, &l)?) },
             Step::Join(j) => {
-                let b = stack.pop().expect("a join has two operands (postfix)");
-                let a = stack.pop().expect("a join has two operands (postfix)");
+                let b = some(stack.pop(), "a join has two operands (postfix)");
+                let a = some(stack.pop(), "a join has two operands (postfix)");
                 with alloc = alloc() { stack.push(join(g, j, a, b)?) };
             }
             Step::Over(o) => {
-                let a = stack.pop().expect("an over has an operand (postfix)");
+                let a = some(stack.pop(), "an over has an operand (postfix)");
                 with alloc = alloc() { stack.push(over(g, o, a)?) };
             }
         }
     }
-    Ok(stack.pop().expect("a model has a root"))
+    Ok(some(stack.pop(), "a model has a root"))
 }
 
 /// The generator can draw invalid geometry (for example a deformed empty intersection).
@@ -456,14 +470,14 @@ fn containment(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let b = cell(t);
     let mut s = Scratch::new(alloc());
     let mut boxes = filled(Interval::ENTIRE, tape.buffers.prog.len());
-    eval_box_each(&tape, &b, &mut s, plant, &mut |j, iv| boxes[j] = iv).unwrap();
+    ok(eval_box_each(&tape, &b, &mut s, plant, &mut |j, iv| boxes[j] = iv));
     for p in points_in(t, &b) {
         let mut escaped = None;
-        eval_point_each(&tape, p, &mut s, &mut |j, v| {
+        ok(eval_point_each(&tape, p, &mut s, &mut |j, v| {
             if escaped.is_none() && !v.is_nan() && !boxes[j].contains(v) {
                 escaped = Some((j, v));
             }
-        }).unwrap();
+        }));
         if let Some((j, value)) = escaped {
             let iv = boxes[j];
             return broken(CadBroken::Escapes { instr: j, op: tape.buffers.prog[j].op.name(), value, lo: iv.lo(), hi: iv.hi() });
@@ -532,8 +546,8 @@ fn simplified(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let (_, choices) = eval_box(&tape, &b, &mut s).map_err(harness)?;
     let small = simplify_with(&tape, choices, alloc(), plant).map_err(harness)?;
     for p in points_in(t, &b) {
-        let full = eval_point(&tape, p, &mut s).unwrap();
-        let simplified = eval_point(&small, p, &mut s).unwrap();
+        let full = ok(eval_point(&tape, p, &mut s));
+        let simplified = ok(eval_point(&small, p, &mut s));
         if !same_bits(full, simplified) {
             return broken(CadBroken::SimplifiedDiffers { full, simplified });
         }
@@ -614,9 +628,9 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     if let Node::Boolean { op, edge: Edge::Round { .. } | Edge::Chamfer { .. }, a: na, b: nb } = *g.node(root) {
         let (ta, tb) = (tape_of(&g, na, alloc())?, tape_of(&g, nb, alloc())?);
         for p in pts.iter() {
-            let f = eval_point(&tape, *p, &mut s).unwrap();
-            let fa = eval_point(&ta, *p, &mut s).unwrap();
-            let fb = eval_point(&tb, *p, &mut s).unwrap();
+            let f = ok(eval_point(&tape, *p, &mut s));
+            let fa = ok(eval_point(&ta, *p, &mut s));
+            let fb = ok(eval_point(&tb, *p, &mut s));
             let fb = if op == Boolean::Difference { -fb } else { fb };
             if op == Boolean::Union {
                 if f > fa.min(fb) {
@@ -631,7 +645,7 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     // on the surface.
     let level = g.level(root);
     for p in pts.iter() {
-        let (f, grad) = eval_grad(&tape, *p, &mut s).unwrap();
+        let (f, grad) = ok(eval_grad(&tape, *p, &mut s));
         let n = grad.length();
         if !f.is_finite() || !n.is_finite() || n < 0.5 {
             continue;
@@ -644,7 +658,7 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
         };
         if exact_here {
             let q = *p - grad * (f / n);
-            let landed = eval_point(&tape, q, &mut s).unwrap();
+            let landed = ok(eval_point(&tape, q, &mut s));
             if landed.abs() > 1e-10 + 1e-6 * f.abs() {
                 return broken(CadBroken::NotExact { level: level.name(), f, landed });
             }
@@ -656,7 +670,7 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
         let d = Vec3::new(t.f64_in(-1.0..=1.0, "dx"), t.f64_in(-1.0..=1.0, "dy"), t.f64_in(-1.0..=1.0, "dz"));
         let Some(d) = d.normalized() else { continue };
         let q = *p + d * len;
-        let (fp, fq) = (eval_point(&tape, *p, &mut s).unwrap(), eval_point(&tape, q, &mut s).unwrap());
+        let (fp, fq) = (ok(eval_point(&tape, *p, &mut s)), ok(eval_point(&tape, q, &mut s)));
         let dist = (q - *p).length();
         if (fp - fq).abs() > dist * (1.0 + 1e-9) + 1e-15 {
             return broken(CadBroken::NotLipschitz { slope: (fp - fq).abs() / dist });
@@ -731,11 +745,11 @@ fn gradients(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
     for _ in 0..16 {
         let p = point(t);
-        let (f, grad) = crate::eval_grad_with(&tape, p, &mut s, plant).unwrap();
+        let (f, grad) = ok(crate::eval_grad_with(&tape, p, &mut s, plant));
         if !f.is_finite() {
             continue;
         }
-        let mut diff = |h: f64| axes.map(|e| (eval_point(&tape, p + e * h, &mut s).unwrap() - eval_point(&tape, p - e * h, &mut s).unwrap()) / (2.0 * h));
+        let mut diff = |h: f64| axes.map(|e| (ok(eval_point(&tape, p + e * h, &mut s)) - ok(eval_point(&tape, p - e * h, &mut s))) / (2.0 * h));
         let (n1, n2) = (diff(1e-6), diff(2.5e-7));
         // Smooth here: the two step sizes agree (a kink within a step makes them differ).
         if (0..3).any(|i| !n1[i].is_finite() || (n1[i] - n2[i]).abs() > 1e-3) {
@@ -925,7 +939,7 @@ fn against_reference<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
         let Some(want) = reference(&g, root, p) else {
             return Err(harness(format_args!("the reference evaluator has no formula for a node of {root:?}")));
         };
-        let got = eval_point(&tape, p, &mut s).unwrap();
+        let got = ok(eval_point(&tape, p, &mut s));
         // The independent formulas may round differently.
         let close = (got - want).abs() <= 1e-8 || (got.is_infinite() && got == want);
         if !close {
@@ -1013,7 +1027,7 @@ fn lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
         let mut out = filled(0.0, n);
         eval_points_with(&tape, pts, &mut out, lanes, &mut s, plant).map_err(harness)?;
         for i in 0..n {
-            let scalar = eval_point(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut s).unwrap();
+            let scalar = ok(eval_point(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut s));
             if !same_bits(scalar, out[i]) {
                 return broken(CadBroken::LanesDiffer { lanes: name, scalar, vector: out[i] });
             }
@@ -1622,7 +1636,7 @@ fn field_allocations_propagate_each_refusal_and_release_partial_buffers() -> Res
         knots.drop_with(alloc);
         Ok(())
     });
-    assert!(construction.unwrap() > 0);
+    assert!(ok(construction) > 0);
 
     let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
     let sphere = make_sphere(&mut g)?;
@@ -1633,9 +1647,9 @@ fn field_allocations_propagate_each_refusal_and_release_partial_buffers() -> Res
         let erased = Erased::new(failing);
         compile(&g, pair.id(), CompileOpts { alloc: erased.handle(), .. }).map(drop)
     });
-    assert!(lowering.unwrap() > 0);
+    assert!(ok(lowering) > 0);
 
-    let tape = compile(&g, pair.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let tape = ok(compile(&g, pair.id(), CompileOpts { alloc: alloc(), .. }));
     assert!(tape.sites() > 0);
     let evaluation = every_failure(&alloc(), |failing| -> Result<(), AllocFailure> {
         let erased = Erased::new(failing);
@@ -1653,7 +1667,7 @@ fn field_allocations_propagate_each_refusal_and_release_partial_buffers() -> Res
         }
         encoded
     });
-    assert!(evaluation.unwrap() > 0);
+    assert!(ok(evaluation) > 0);
     Ok(())
 }
 
@@ -1664,12 +1678,12 @@ fn field_storage_released_on_success_and_decode_errors() {
     let alloc = erased.handle();
     {
         let mut g = Graph::new(GraphOpts { alloc, .. });
-        let sphere = g.sphere(SphereOpts { radius: nm(5_000_000), .. }).unwrap();
-        let tape = compile(&g, sphere.id(), CompileOpts { alloc, .. }).unwrap();
+        let sphere = ok(g.sphere(SphereOpts { radius: nm(5_000_000), .. }));
+        let tape = ok(compile(&g, sphere.id(), CompileOpts { alloc, .. }));
         let mut scratch = Scratch::new(alloc);
-        assert!(eval_point(&tape, Vec3::ZERO, &mut scratch).unwrap() < 0.0);
-        let mut bytes = with alloc = alloc { crate::work_vec::<u8>(0).unwrap() };
-        with alloc = alloc { tape.encode(&mut bytes).unwrap() };
+        assert!(ok(eval_point(&tape, Vec3::ZERO, &mut scratch)) < 0.0);
+        let mut bytes = with alloc = alloc { ok(crate::work_vec::<u8>(0)) };
+        with alloc = alloc { ok(tape.encode(&mut bytes)) };
         let live = counting.live_bytes();
         let limits = Limits { most_registers: 0, ..Limits::SHIPPED };
         assert!(matches!(Tape::decode(&bytes, alloc, limits), Err(crate::DecodeError::TooWide { .. })));
@@ -1685,23 +1699,23 @@ fn round_trip(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let mut g = graph(NoPlant);
     let root = built(t, &mut g, &spec(t, ALL))?;
     let tape = tape_of(&g, root, alloc())?;
-    let mut bytes = with alloc = alloc() { crate::work_vec::<u8>(0).unwrap() };
-    with alloc = alloc() { tape.encode_with(&mut bytes, plant).unwrap() };
+    let mut bytes = with alloc = alloc() { ok(crate::work_vec::<u8>(0)) };
+    with alloc = alloc() { ok(tape.encode_with(&mut bytes, plant)) };
     let Ok(back) = Tape::decode(&bytes, alloc(), Limits::SHIPPED) else {
         return broken(CadBroken::RoundTrip { what: "decode refused what encode wrote" });
     };
     if back.digest() != tape.digest() {
         return broken(CadBroken::RoundTrip { what: "the digest" });
     }
-    let mut again = with alloc = alloc() { crate::work_vec::<u8>(0).unwrap() };
-    with alloc = alloc() { back.encode(&mut again).unwrap() };
+    let mut again = with alloc = alloc() { ok(crate::work_vec::<u8>(0)) };
+    with alloc = alloc() { ok(back.encode(&mut again)) };
     if again[..] != bytes[..] {
         return broken(CadBroken::RoundTrip { what: "the bytes" });
     }
     let mut s = Scratch::new(alloc());
     for _ in 0..8 {
         let p = point(t);
-        if !same_bits(eval_point(&tape, p, &mut s).unwrap(), eval_point(&back, p, &mut s).unwrap()) {
+        if !same_bits(ok(eval_point(&tape, p, &mut s)), ok(eval_point(&back, p, &mut s))) {
             return broken(CadBroken::RoundTrip { what: "the values" });
         }
     }
@@ -1769,7 +1783,7 @@ fn grad_lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
         let mut grads = filled(Vec3::ZERO, n);
         eval_grads_with(&tape, pts, &mut vals, &mut grads, lanes, &mut s, plant).map_err(harness)?;
         for i in 0..n {
-            let (sv, sg) = eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut s).unwrap();
+            let (sv, sg) = ok(eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut s));
             if !same_bits(sv, vals[i]) {
                 return broken(CadBroken::GradLanesDiffer { lanes: name, component: "val", scalar: sv, vector: vals[i] });
             }
@@ -1835,13 +1849,15 @@ fn grad_lanes_match_scalar_controls() {
 #[test]
 fn eval_grads_rejects_mismatched_lengths() {
     let mut g = graph(NoPlant);
-    let sp = g.sphere(SphereOpts { radius: nm(5_000_000), .. }).unwrap();
-    let tape = compile(&g, sp.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let sp = ok(g.sphere(SphereOpts { radius: nm(5_000_000), .. }));
+    let tape = ok(compile(&g, sp.id(), CompileOpts { alloc: alloc(), .. }));
     let mut s = Scratch::new(alloc());
     let pts = Points { x: &[0.0, 1.0], y: &[0.0, 1.0], z: &[0.0, 1.0] };
     let mut vals = [0.0; 2];
     let mut grads = [Vec3::ZERO; 1];
-    let err = eval_grads(&tape, pts, &mut vals, &mut grads, Lanes::Four, &mut s).unwrap_err();
+    let Err(err) = eval_grads(&tape, pts, &mut vals, &mut grads, Lanes::Four, &mut s) else {
+        panic!("mismatched lengths should fail");
+    };
     assert_eq!(err, EvalError::GradLengths { x: 2, y: 2, z: 2, vals: 2, grads: 1 });
 }
 
@@ -1850,16 +1866,16 @@ fn eval_grads_rejects_mismatched_lengths() {
 #[test]
 fn scratch_reuse_matches_fresh_across_varied_tapes() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
-    let small_s = g.sphere(SphereOpts { radius: nm(5_000_000), .. }).unwrap();
+    let small_s = ok(g.sphere(SphereOpts { radius: nm(5_000_000), .. }));
     let mut big_parts = test_vec([]);
     for i in 0..16 {
-        let s = g.cuboid(BoxOpts { size: [nm(4_000_000); 3], round: nm(500_000), .. }).unwrap();
-        let placed = g.place(s, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO)).unwrap();
+        let s = ok(g.cuboid(BoxOpts { size: [nm(4_000_000); 3], round: nm(500_000), .. }));
+        let placed = ok(g.place(s, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO)));
         with alloc = alloc() { big_parts.push(placed) };
     }
-    let big_s = g.union_all(&big_parts).unwrap();
-    let t_small = compile(&g, small_s.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    let t_big = compile(&g, big_s.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let big_s = ok(g.union_all(&big_parts));
+    let t_small = ok(compile(&g, small_s.id(), CompileOpts { alloc: alloc(), .. }));
+    let t_big = ok(compile(&g, big_s.id(), CompileOpts { alloc: alloc(), .. }));
     assert!(t_big.registers() > t_small.registers());
 
     let mut reused = Scratch::new(alloc());
@@ -1873,22 +1889,22 @@ fn scratch_reuse_matches_fresh_across_varied_tapes() -> Result<(), AllocFailure>
         let mut fresh = Scratch::new(alloc());
         for i in 0..xs.len() {
             let p = Vec3::new(xs[i], ys[i], zs[i]);
-            assert!(same_bits(eval_point(tape, p, &mut reused).unwrap(), eval_point(tape, p, &mut fresh).unwrap()));
-            let (v1, g1) = eval_grad(tape, p, &mut reused).unwrap();
-            let (v2, g2) = eval_grad(tape, p, &mut fresh).unwrap();
+            assert!(same_bits(ok(eval_point(tape, p, &mut reused)), ok(eval_point(tape, p, &mut fresh))));
+            let (v1, g1) = ok(eval_grad(tape, p, &mut reused));
+            let (v2, g2) = ok(eval_grad(tape, p, &mut fresh));
             assert!(same_bits(v1, v2) && same_bits(g1.x, g2.x) && same_bits(g1.y, g2.y) && same_bits(g1.z, g2.z));
         }
         for lanes in [Lanes::One, Lanes::Four, Lanes::Eight] {
             let (mut o1, mut o2) = (filled(0.0, xs.len()), filled(0.0, xs.len()));
-            eval_points(tape, pts, &mut o1, lanes, &mut reused).unwrap();
-            eval_points(tape, pts, &mut o2, lanes, &mut fresh).unwrap();
+            ok(eval_points(tape, pts, &mut o1, lanes, &mut reused));
+            ok(eval_points(tape, pts, &mut o2, lanes, &mut fresh));
             for (a, b) in o1.iter().zip(o2.iter()) {
                 assert!(same_bits(*a, *b));
             }
             let (mut v1, mut v2) = (filled(0.0, xs.len()), filled(0.0, xs.len()));
             let (mut g1, mut g2) = (filled(Vec3::ZERO, xs.len()), filled(Vec3::ZERO, xs.len()));
-            eval_grads(tape, pts, &mut v1, &mut g1, lanes, &mut reused).unwrap();
-            eval_grads(tape, pts, &mut v2, &mut g2, lanes, &mut fresh).unwrap();
+            ok(eval_grads(tape, pts, &mut v1, &mut g1, lanes, &mut reused));
+            ok(eval_grads(tape, pts, &mut v2, &mut g2, lanes, &mut fresh));
             for i in 0..xs.len() {
                 assert!(same_bits(v1[i], v2[i]) && same_bits(g1[i].x, g2[i].x) && same_bits(g1[i].y, g2[i].y) && same_bits(g1[i].z, g2[i].z));
             }
@@ -1921,12 +1937,12 @@ fn extreme_lengths_are_checked_before_narrowing() {
         g.profile(ProfileOpts { profile: Profile::RoundedRect { width: nm(5), height: nm(5), radius: max }, .. }),
         Err(CadError::Argument { kind: NodeKind::Profile, arg: "radius", .. })
     ));
-    let sphere = g.sphere(SphereOpts { radius: max, .. }).unwrap();
+    let sphere = ok(g.sphere(SphereOpts { radius: max, .. }));
     assert!(matches!(
         g.linear_repeat(sphere, crate::RepeatOpts { axis: Axis::X, step: max, count: 2, .. }),
         Err(CadError::Overlap { .. })
     ));
-    let profile = g.profile(ProfileOpts { profile: Profile::Circle { radius: nm(1_000_000) }, .. }).unwrap();
+    let profile = ok(g.profile(ProfileOpts { profile: Profile::Circle { radius: nm(1_000_000) }, .. }));
     let points = [[min, Length::ZERO, Length::ZERO], [max, Length::ZERO, Length::ZERO]];
     assert!(matches!(
         g.sweep_polyline(profile, SweepPolylineOpts { points: &points, .. }),
@@ -1934,9 +1950,9 @@ fn extreme_lengths_are_checked_before_narrowing() {
     ));
     // Loft stations store both endpoints, so the gap need not fit in a Length.
     let stations = [crate::Station { z: min, profile }, crate::Station { z: max, profile }];
-    let loft = g.loft(crate::LoftOpts { stations: &stations, .. }).unwrap();
-    let tape = compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert!(eval_point(&tape, Vec3::new(0.0, 0.0, 0.0), &mut Scratch::new(alloc())).unwrap() < 0.0);
+    let loft = ok(g.loft(crate::LoftOpts { stations: &stations, .. }));
+    let tape = ok(compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }));
+    assert!(ok(eval_point(&tape, Vec3::new(0.0, 0.0, 0.0), &mut Scratch::new(alloc()))) < 0.0);
 }
 
 #[test]
@@ -1960,44 +1976,44 @@ fn balanced_csg_combinators_and_sweep_polyline() {
     // Level preservation & balanced tree depth.
     let mut spheres = test_vec([]);
     for i in 0..16 {
-        let sp = g.sphere(SphereOpts { radius: nm(4_000_000), .. }).unwrap();
-        with alloc = alloc() { spheres.push(g.place(sp, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO)).unwrap()) };
+        let sp = ok(g.sphere(SphereOpts { radius: nm(4_000_000), .. }));
+        with alloc = alloc() { spheres.push(ok(g.place(sp, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO)))) };
     }
-    let u_all: Solid<Outside> = g.union_all(&spheres).unwrap();
+    let u_all: Solid<Outside> = ok(g.union_all(&spheres));
     assert_eq!(g.level(u_all.id()), Level::Outside);
     assert_eq!(graph_depth(&g, u_all.id()), 5); // 16 leaves -> 4 union levels + 1 leaf
 
-    let i_all: Solid<Inside> = g.intersect_all(&spheres).unwrap();
+    let i_all: Solid<Inside> = ok(g.intersect_all(&spheres));
     assert_eq!(g.level(i_all.id()), Level::Inside);
     assert_eq!(graph_depth(&g, i_all.id()), 5);
 
     // Changing one leaf in `union_all` rekeys only `k + 2` nodes.
     let before = g.len();
-    let changed = g.sphere(SphereOpts { radius: nm(4_500_000), .. }).unwrap();
-    spheres[7] = g.place(changed, Placement::shift(nm(7 * 6_000_000), Length::ZERO, Length::ZERO)).unwrap();
-    let _u_all2 = g.union_all(&spheres).unwrap();
+    let changed = ok(g.sphere(SphereOpts { radius: nm(4_500_000), .. }));
+    spheres[7] = ok(g.place(changed, Placement::shift(nm(7 * 6_000_000), Length::ZERO, Length::ZERO)));
+    let _u_all2 = ok(g.union_all(&spheres));
     assert_eq!(g.len() - before, 4 + 2);
 
     // Blended / chamfered balanced combinators.
-    let ru: Solid<Bound> = g.round_union_all(&spheres[..4], BlendOpts { radius: nm(1_000_000), .. }).unwrap();
-    let ci: Solid<Bound> = g.chamfer_intersect_all(&spheres[..4], BlendOpts { radius: nm(1_000_000), .. }).unwrap();
+    let ru: Solid<Bound> = ok(g.round_union_all(&spheres[..4], BlendOpts { radius: nm(1_000_000), .. }));
+    let ci: Solid<Bound> = ok(g.chamfer_intersect_all(&spheres[..4], BlendOpts { radius: nm(1_000_000), .. }));
     assert_eq!(g.level(ru.id()), Level::Bound);
     assert_eq!(g.level(ci.id()), Level::Bound);
 
     // `sweep_polyline` builds a balanced binary union tree instead of a left-deep chain.
-    let prof = g.profile(ProfileOpts { profile: Profile::Circle { radius: nm(1_000_000) }, .. }).unwrap();
+    let prof = ok(g.profile(ProfileOpts { profile: Profile::Circle { radius: nm(1_000_000) }, .. }));
     let mut pts = test_vec([]);
     for i in 0..=16 {
         with alloc = alloc() { pts.push([nm(i * 10_000_000), nm((i % 2) * 2_000_000), Length::ZERO]) };
     }
-    let swept = g.sweep_polyline(prof, SweepPolylineOpts { points: &pts, .. }).unwrap();
+    let swept = ok(g.sweep_polyline(prof, SweepPolylineOpts { points: &pts, .. }));
     // 16 segments -> balanced union depth 4 + per-segment mitre cuts (depth <= 5) => total <= 10 (vs >= 17 for left-deep).
     let d = graph_depth(&g, swept.id());
     assert!(d <= 10, "expected balanced polyline sweep depth <= 10, got {d}");
-    let tape = compile(&g, swept.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let tape = ok(compile(&g, swept.id(), CompileOpts { alloc: alloc(), .. }));
     let mut sc = Scratch::new(alloc());
     // Midpoint of first segment must be inside the swept tube.
-    assert!(eval_point(&tape, Vec3::new(0.005, 0.001, 0.0), &mut sc).unwrap() < 0.0);
+    assert!(ok(eval_point(&tape, Vec3::new(0.005, 0.001, 0.0), &mut sc)) < 0.0);
 }
 
 // ---- 17. TPMS gyroid primitive ------------------------------------------------------------------------
@@ -2018,8 +2034,8 @@ fn gyroid_prop(t: &Draw) -> R {
         with alloc = alloc() { xs.push(p.x) };
         with alloc = alloc() { ys.push(p.y) };
         with alloc = alloc() { zs.push(p.z) };
-        let got = eval_point(&tape, p, &mut sc).unwrap();
-        let want = reference(&g, gyr.id(), p).expect("gyroid in reference");
+        let got = ok(eval_point(&tape, p, &mut sc));
+        let want = some(reference(&g, gyr.id(), p), "gyroid in reference");
         if (got - want).abs() > 1e-12 {
             return broken(CadBroken::ReferenceDiffers { tape: got, reference: want });
         }
@@ -2028,7 +2044,7 @@ fn gyroid_prop(t: &Draw) -> R {
         let dir = Vec3::new(t.f64_in(-1.0..=1.0, "dx"), t.f64_in(-1.0..=1.0, "dy"), t.f64_in(-1.0..=1.0, "dz"));
         if let Some(d) = dir.normalized() {
             let q = p + d * step;
-            let fq = eval_point(&tape, q, &mut sc).unwrap();
+            let fq = ok(eval_point(&tape, q, &mut sc));
             let dist = (q - p).length();
             if (got - fq).abs() > dist * (1.0 + 1e-9) + 1e-15 {
                 return broken(CadBroken::NotLipschitz { slope: (got - fq).abs() / dist });
@@ -2036,10 +2052,10 @@ fn gyroid_prop(t: &Draw) -> R {
         }
         // Gradient check where smooth (forward and backward differences agree, so symmetric
         // V-kinks of `|g| = 0` are not mistaken for smooth points with zero slope).
-        let (_, grad) = eval_grad(&tape, p, &mut sc).unwrap();
+        let (_, grad) = ok(eval_grad(&tape, p, &mut sc));
         let h = 1e-6;
-        let fwd = axes.map(|e| (eval_point(&tape, p + e * h, &mut sc).unwrap() - got) / h);
-        let bwd = axes.map(|e| (got - eval_point(&tape, p - e * h, &mut sc).unwrap()) / h);
+        let fwd = axes.map(|e| (ok(eval_point(&tape, p + e * h, &mut sc)) - got) / h);
+        let bwd = axes.map(|e| (got - ok(eval_point(&tape, p - e * h, &mut sc))) / h);
         if (0..3).all(|i| fwd[i].is_finite() && bwd[i].is_finite() && (fwd[i] - bwd[i]).abs() <= 1e-3) {
             let numeric = [0.5 * (fwd[0] + bwd[0]), 0.5 * (fwd[1] + bwd[1]), 0.5 * (fwd[2] + bwd[2])];
             let analytic = grad.to_array();
@@ -2056,7 +2072,7 @@ fn gyroid_prop(t: &Draw) -> R {
         let mut grads = filled(Vec3::ZERO, xs.len());
         eval_grads(&tape, pts, &mut vals, &mut grads, lanes, &mut sc).map_err(harness)?;
         for i in 0..xs.len() {
-            let (sv, sg) = eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut sc).unwrap();
+            let (sv, sg) = ok(eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut sc));
             if !same_bits(sv, vals[i]) {
                 return broken(CadBroken::GradLanesDiffer { lanes: name, component: "val", scalar: sv, vector: vals[i] });
             }
@@ -2070,15 +2086,15 @@ fn gyroid_prop(t: &Draw) -> R {
     let b = cell(t);
     let (iv, _) = eval_box(&tape, &b, &mut sc).map_err(harness)?;
     for p in points_in(t, &b) {
-        let v = eval_point(&tape, p, &mut sc).unwrap();
+        let v = ok(eval_point(&tape, p, &mut sc));
         if !iv.contains(v) {
             return broken(CadBroken::Escapes { instr: 0, op: "gyroid", value: v, lo: iv.lo(), hi: iv.hi() });
         }
     }
 
     // BCFT encode / decode round-trip.
-    let mut bytes = with alloc = alloc() { crate::work_vec::<u8>(0).unwrap() };
-    with alloc = alloc() { tape.encode(&mut bytes).unwrap() };
+    let mut bytes = with alloc = alloc() { ok(crate::work_vec::<u8>(0)) };
+    with alloc = alloc() { ok(tape.encode(&mut bytes)) };
     let Ok(back) = Tape::decode(&bytes, alloc(), Limits::SHIPPED) else {
         return broken(CadBroken::RoundTrip { what: "gyroid decode" });
     };
@@ -2104,17 +2120,17 @@ fn gyroid_bounded_intersection_and_validation() {
         g.gyroid(GyroidOpts { period: nm(10_000_000), thickness: Length::ZERO, .. }),
         Err(CadError::Argument { kind: NodeKind::Gyroid, arg: "thickness", .. })
     ));
-    let gyr = g.gyroid(GyroidOpts { period: nm(10_000_000), thickness: nm(1_000_000), .. }).unwrap();
-    let cube = g.cuboid(BoxOpts { size: [nm(20_000_000); 3], .. }).unwrap();
-    let lattice = g.intersect(gyr, cube.weaken::<Bound>()).unwrap();
+    let gyr = ok(g.gyroid(GyroidOpts { period: nm(10_000_000), thickness: nm(1_000_000), .. }));
+    let cube = ok(g.cuboid(BoxOpts { size: [nm(20_000_000); 3], .. }));
+    let lattice = ok(g.intersect(gyr, cube.weaken::<Bound>()));
     assert_eq!(g.aabb(lattice.id()), g.aabb(cube.id()));
-    let tape = compile(&g, lattice.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let tape = ok(compile(&g, lattice.id(), CompileOpts { alloc: alloc(), .. }));
     let mut sc = Scratch::new(alloc());
     // Origin lies on g(0,0,0) = 0, so inside the gyroid sheet (f = -thickness/2).
-    let v0 = eval_point(&tape, Vec3::ZERO, &mut sc).unwrap();
+    let v0 = ok(eval_point(&tape, Vec3::ZERO, &mut sc));
     assert!((v0 - (-0.0005)).abs() < 1e-12);
     // Ray from outside hits the bounded gyroid lattice.
-    let hit = ray(&tape, RayOpts { origin: Vec3::new(-0.05, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 0.2, .. }, &mut sc).unwrap();
+    let hit = ok(ray(&tape, RayOpts { origin: Vec3::new(-0.05, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 0.2, .. }, &mut sc));
     assert!(hit.is_some());
 }
 
@@ -2123,21 +2139,21 @@ fn gyroid_bounded_intersection_and_validation() {
 #[test]
 fn placed_field_uses_the_mesh_frame_without_resnapping_the_inverse() {
     let mut g = graph(NoPlant);
-    let sp = g.sphere(SphereOpts { radius: nm(10), .. }).unwrap();
+    let sp = ok(g.sphere(SphereOpts { radius: nm(10), .. }));
     let turn = Placement::rotation(Axis::Z, Angle::degrees(45.0));
     let frame = Placement::shift(nm(1), nm(0), nm(0)).then_after(&turn);
-    let placed = g.place(sp, frame).unwrap();
-    let t = compile(&g, placed.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let placed = ok(g.place(sp, frame));
+    let t = ok(compile(&g, placed.id(), CompileOpts { alloc: alloc(), .. }));
     let centre = frame.apply(Vec3::ZERO);
-    let distance = eval_point(&t, centre, &mut Scratch::new(alloc())).unwrap();
+    let distance = ok(eval_point(&t, centre, &mut Scratch::new(alloc())));
     assert!((distance + 1e-8).abs() < 1e-18);
 }
 
 #[test]
 fn scale_bounds_round_outward_on_both_faces() {
     let mut g = graph(NoPlant);
-    let sphere = g.sphere(SphereOpts { radius: nm(100_000_000), .. }).unwrap();
-    let scaled = g.scale(sphere, ScaleOpts { factor: 0.7, .. }).unwrap();
+    let sphere = ok(g.sphere(SphereOpts { radius: nm(100_000_000), .. }));
+    let scaled = ok(g.scale(sphere, ScaleOpts { factor: 0.7, .. }));
     let bounds = g.aabb(scaled.id());
     // The nearest product of 0.1 and 0.7 rounds below the exact product.
     assert!(bounds.lo.x <= -0.07 && bounds.hi.x >= 0.07);
@@ -2146,14 +2162,14 @@ fn scale_bounds_round_outward_on_both_faces() {
 #[test]
 fn affine_and_section_preserve_empty_and_unbounded_boxes() {
     let mut g = graph(NoPlant);
-    let empty = g.empty().unwrap();
+    let empty = ok(g.empty());
     let frame = Placement::mirror(Axis::X);
-    let mapped = g.affine(empty, crate::AffineOpts { linear: frame.linear(), shift: [Length::ZERO; 3], .. }).unwrap();
+    let mapped = ok(g.affine(empty, crate::AffineOpts { linear: frame.linear(), shift: [Length::ZERO; 3], .. }));
     assert!(g.aabb(mapped.id()).is_empty());
-    let scaled = g.scale(mapped, ScaleOpts { factor: 2.0, .. }).unwrap();
+    let scaled = ok(g.scale(mapped, ScaleOpts { factor: 2.0, .. }));
     assert!(g.aabb(scaled.id()).is_empty());
-    let t = compile(&g, empty.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    let section = crate::section(&t, &frame, alloc()).unwrap();
+    let t = ok(compile(&g, empty.id(), CompileOpts { alloc: alloc(), .. }));
+    let section = ok(crate::section(&t, &frame, alloc()));
     assert!(section.aabb().is_empty());
     assert_eq!(frame.apply_box(&Aabb3::ALL), Aabb3::ALL);
 }
@@ -2161,126 +2177,114 @@ fn affine_and_section_preserve_empty_and_unbounded_boxes() {
 #[test]
 fn ray_aabb_clipping_skips_misses_and_jumps_to_entry() {
     let mut g = graph(NoPlant);
-    let sp = g.sphere(SphereOpts { radius: nm(10_000_000), .. }).unwrap();
-    let t_sp = compile(&g, sp.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let sp = ok(g.sphere(SphereOpts { radius: nm(10_000_000), .. }));
+    let t_sp = ok(compile(&g, sp.id(), CompileOpts { alloc: alloc(), .. }));
     let mut sc = Scratch::new(alloc());
 
     // Ray missing AABB returns None with zero steps allowed!
-    let miss = ray(
+    let miss = ok(ray(
         &t_sp,
         RayOpts { origin: Vec3::new(-1.0, 0.5, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 10.0, most_steps: 0, .. },
         &mut sc,
-    )
-    .unwrap();
+    ));
     assert!(miss.is_none());
 
     // Ray starting 1000 m away hits exact sphere surface in <= 4 steps after jumping to t_enter.
-    let far_hit = ray(
+    let far_hit = some(ok(ray(
         &t_sp,
         RayOpts { origin: Vec3::new(-1000.0, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 2000.0, most_steps: 4, .. },
         &mut sc,
-    )
-    .unwrap()
-    .expect("far ray hits sphere");
+    )), "far ray hits sphere");
     assert!((far_hit.t - 999.99).abs() < 1e-9, "got t = {}", far_hit.t);
-    let n = far_hit.normal.expect("sphere normal");
+    let n = some(far_hit.normal, "sphere normal");
     assert!((n.x - (-1.0)).abs() < 1e-9 && n.y.abs() < 1e-9 && n.z.abs() < 1e-9);
 
     // Ray hitting a box face dead-on (surface coincides with AABB face).
-    let bx = g.cuboid(BoxOpts { size: [nm(20_000_000); 3], .. }).unwrap();
-    let t_bx = compile(&g, bx.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    let face_hit = ray(
+    let bx = ok(g.cuboid(BoxOpts { size: [nm(20_000_000); 3], .. }));
+    let t_bx = ok(compile(&g, bx.id(), CompileOpts { alloc: alloc(), .. }));
+    let face_hit = some(ok(ray(
         &t_bx,
         RayOpts { origin: Vec3::new(-5.0, 0.0, 0.0), dir: Vec3::new(1.0, 0.0, 0.0), max_t: 20.0, .. },
         &mut sc,
-    )
-    .unwrap()
-    .expect("ray hits box face");
+    )), "ray hits box face");
     assert!((face_hit.t - 4.99).abs() < 1e-9, "got t = {}", face_hit.t);
 
     // Ray starting inside returns t = 0.
-    let inside_hit = ray(
+    let inside_hit = some(ok(ray(
         &t_sp,
         RayOpts { origin: Vec3::ZERO, dir: Vec3::new(1.0, 0.0, 0.0), max_t: 1.0, most_steps: 0, .. },
         &mut sc,
-    )
-    .unwrap()
-    .expect("inside hit");
+    )), "inside hit");
     assert_eq!(inside_hit.t, 0.0);
 
     // Empty solid misses immediately.
-    let empty = g.empty().unwrap();
-    let t_empty = compile(&g, empty.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert!(ray(&t_empty, RayOpts { origin: Vec3::ZERO, dir: Vec3::new(1.0, 0.0, 0.0), max_t: 10.0, most_steps: 0, .. }, &mut sc).unwrap().is_none());
+    let empty = ok(g.empty());
+    let t_empty = ok(compile(&g, empty.id(), CompileOpts { alloc: alloc(), .. }));
+    assert!(ok(ray(&t_empty, RayOpts { origin: Vec3::ZERO, dir: Vec3::new(1.0, 0.0, 0.0), max_t: 10.0, most_steps: 0, .. }, &mut sc)).is_none());
 
     // Partially unbounded HalfSpace (z <= 0).
-    let hs = g.half_space(HalfSpaceOpts { .. }).unwrap();
-    let t_hs = compile(&g, hs.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    let hs_hit = ray(
+    let hs = ok(g.half_space(HalfSpaceOpts { .. }));
+    let t_hs = ok(compile(&g, hs.id(), CompileOpts { alloc: alloc(), .. }));
+    let hs_hit = some(ok(ray(
         &t_hs,
         RayOpts { origin: Vec3::new(0.0, 0.0, 2.0), dir: Vec3::new(0.0, 0.0, -1.0), max_t: 10.0, .. },
         &mut sc,
-    )
-    .unwrap()
-    .expect("hits half-space");
+    )), "hits half-space");
     assert!((hs_hit.t - 2.0).abs() < 1e-9);
     // Ray above z = 0 pointing +z misses immediately.
-    let hs_miss = ray(
+    let hs_miss = ok(ray(
         &t_hs,
         RayOpts { origin: Vec3::new(0.0, 0.0, 2.0), dir: Vec3::new(0.0, 0.0, 1.0), max_t: 10.0, most_steps: 0, .. },
         &mut sc,
-    )
-    .unwrap();
+    ));
     assert!(hs_miss.is_none());
 }
 
 #[test]
 fn distance_between_aabb_lb_and_early_stops() {
     let mut g = graph(NoPlant);
-    let s1 = g.sphere(SphereOpts { radius: nm(10_000_000), .. }).unwrap();
-    let s2 = g.place(s1, Placement::shift(nm(100_000_000), Length::ZERO, Length::ZERO)).unwrap();
-    let t1 = compile(&g, s1.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    let t2 = compile(&g, s2.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let s1 = ok(g.sphere(SphereOpts { radius: nm(10_000_000), .. }));
+    let s2 = ok(g.place(s1, Placement::shift(nm(100_000_000), Length::ZERO, Length::ZERO)));
+    let t1 = ok(compile(&g, s1.id(), CompileOpts { alloc: alloc(), .. }));
+    let t2 = ok(compile(&g, s2.id(), CompileOpts { alloc: alloc(), .. }));
     let mut sc = Scratch::new(alloc());
 
     // True gap between spheres of r=0.01m at x=0 and x=0.10m is 0.08m.
     // AABB gap is also 0.08m, so `stop_above: Some(0.05)` settles with ZERO boxes!
-    let early_above = distance_between_stopping(
+    let early_above = ok(distance_between_stopping(
         &t1,
         &t2,
         DistanceStopOpts { tolerance: 1e-6, most_boxes: 0, stop_above: Some(0.05), .. },
         &mut sc,
-    )
-    .unwrap();
+    ));
     match early_above {
         Gap::Settled(iv) => assert!(iv.lo() >= 0.05, "expected lb >= 0.05, got {:?}", iv),
         other @ (Gap::BudgetSpent { .. } | Gap::Empty) => panic!("expected early Settled above, got {other:?}"),
     }
 
     // `stop_below: Some(0.12)` settles early once upper bound < 0.12m (at root centre ub = 0.09m).
-    let early_below = distance_between_stopping(
+    let early_below = ok(distance_between_stopping(
         &t1,
         &t2,
         DistanceStopOpts { tolerance: 1e-9, most_boxes: 1, stop_below: Some(0.12), .. },
         &mut sc,
-    )
-    .unwrap();
+    ));
     match early_below {
         Gap::Settled(iv) => assert!(iv.hi() < 0.12 && iv.lo() <= 0.08 + 1e-12, "got {:?}", iv),
         other @ (Gap::BudgetSpent { .. } | Gap::Empty) => panic!("expected early Settled below, got {other:?}"),
     }
 
     // Standard `distance_between` settles accurately around 0.08m.
-    let exact_gap = distance_between(&t1, &t2, DistanceOpts { tolerance: 1e-4, .. }, &mut sc).unwrap();
+    let exact_gap = ok(distance_between(&t1, &t2, DistanceOpts { tolerance: 1e-4, .. }, &mut sc));
     match exact_gap {
         Gap::Settled(iv) => assert!(iv.lo() <= 0.08 + 1e-9 && iv.hi() >= 0.08 - 1e-9 && iv.hi() - iv.lo() <= 1e-4, "got {:?}", iv),
         other @ (Gap::BudgetSpent { .. } | Gap::Empty) => panic!("expected Settled, got {other:?}"),
     }
 
     // Empty solid returns Gap::Empty.
-    let empty = g.empty().unwrap();
-    let t_empty = compile(&g, empty.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert_eq!(distance_between(&t_empty, &t2, DistanceOpts { tolerance: 1e-4, .. }, &mut sc).unwrap(), Gap::Empty);
+    let empty = ok(g.empty());
+    let t_empty = ok(compile(&g, empty.id(), CompileOpts { alloc: alloc(), .. }));
+    assert_eq!(ok(distance_between(&t_empty, &t2, DistanceOpts { tolerance: 1e-4, .. }, &mut sc)), Gap::Empty);
 }
 
 // ---- 19. Grid3 coarse min-max block summary -----------------------------------------------------------
@@ -2295,7 +2299,7 @@ fn grid3_coarse_summary_sound_and_round_trips() -> Result<(), AllocFailure> {
     let origin_nm = [-14_000_000i64, -12_000_000i64, -16_000_000i64];
     let origin = origin_nm.map(mm);
     let r = 0.009;
-    let mut values = with alloc = alloc() { crate::work_vec(usize::try_from(dims[0] * dims[1] * dims[2]).unwrap()).unwrap() };
+    let mut values = with alloc = alloc() { ok(crate::work_vec(ok(usize::try_from(dims[0] * dims[1] * dims[2])))) };
     for k in 0..dims[2] {
         for j in 0..dims[1] {
             for i in 0..dims[0] {
@@ -2305,9 +2309,9 @@ fn grid3_coarse_summary_sound_and_round_trips() -> Result<(), AllocFailure> {
         }
     }
     let mut g = graph(NoPlant);
-    let sp = g.sphere(SphereOpts { radius: nm(9_000_000), .. }).unwrap();
-    let rd = g.redistance(sp).unwrap();
-    g.attach_grid(
+    let sp = ok(g.sphere(SphereOpts { radius: nm(9_000_000), .. }));
+    let rd = ok(g.redistance(sp));
+    ok(g.attach_grid(
         rd,
         GridOpts {
             origin: origin_nm.map(nm),
@@ -2317,14 +2321,13 @@ fn grid3_coarse_summary_sound_and_round_trips() -> Result<(), AllocFailure> {
             band: nm(2_000_000),
             ..
         },
-    )
-    .unwrap();
-    let tape = compile(&g, rd.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    ));
+    let tape = ok(compile(&g, rd.id(), CompileOpts { alloc: alloc(), .. }));
 
     // Round-trip through BCFT encode/decode.
-    let mut bytes = with alloc = alloc() { crate::work_vec::<u8>(0).unwrap() };
-    with alloc = alloc() { tape.encode(&mut bytes).unwrap() };
-    let decoded = Tape::decode(&bytes, alloc(), Limits::SHIPPED).unwrap();
+    let mut bytes = with alloc = alloc() { ok(crate::work_vec::<u8>(0)) };
+    with alloc = alloc() { ok(tape.encode(&mut bytes)) };
+    let decoded = ok(Tape::decode(&bytes, alloc(), Limits::SHIPPED));
     assert_eq!(decoded.digest(), tape.digest());
 
     let mut sc = Scratch::new(alloc());
@@ -2341,7 +2344,7 @@ fn grid3_coarse_summary_sound_and_round_trips() -> Result<(), AllocFailure> {
         assert!(same_bits(iv.lo(), iv_dec.lo()) && same_bits(iv.hi(), iv_dec.hi()));
         // Check all 8 corners + centre + intermediate samples lie inside the coarse interval.
         for c in b.corners().into_iter().chain(core::iter::once(b.center())) {
-            let v = eval_point(&tape, c, &mut sc).unwrap();
+            let v = ok(eval_point(&tape, c, &mut sc));
             assert!(iv.contains(v), "point {c:?} value {v} escaped grid_box interval {iv:?}");
         }
     }
@@ -2354,9 +2357,9 @@ fn grid3_coarse_summary_sound_and_round_trips() -> Result<(), AllocFailure> {
     for lanes in [Lanes::One, Lanes::Four, Lanes::Eight] {
         let mut vals = filled(0.0, xs.len());
         let mut grads = filled(Vec3::ZERO, xs.len());
-        eval_grads(&tape, pts, &mut vals, &mut grads, lanes, &mut sc).unwrap();
+        ok(eval_grads(&tape, pts, &mut vals, &mut grads, lanes, &mut sc));
         for i in 0..xs.len() {
-            let (sv, sg) = eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut sc).unwrap();
+            let (sv, sg) = ok(eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut sc));
             assert!(same_bits(sv, vals[i]));
             assert!(same_bits(sg.x, grads[i].x) && same_bits(sg.y, grads[i].y) && same_bits(sg.z, grads[i].z));
         }
@@ -2370,25 +2373,25 @@ fn check_box_contains_samples(tape: &Tape<'_>, b: &Aabb3, sc: &mut Scratch<'_>) 
     let (iv, _) = eval_box(tape, b, sc)?;
     let c = b.center();
     for p in b.corners().into_iter().chain(core::iter::once(c)) {
-        let v = eval_point(tape, p, sc).unwrap();
+        let v = ok(eval_point(tape, p, sc));
         assert!(iv.contains(v), "point {p:?} value {v} escaped box interval {iv:?} for {b:?}");
     }
     // Also probe quarter-points along diagonals.
     for corner in b.corners() {
         let q = c + (corner - c) * 0.5;
-        let v = eval_point(tape, q, sc).unwrap();
+        let v = ok(eval_point(tape, q, sc));
         assert!(iv.contains(v), "interior point {q:?} value {v} escaped box interval {iv:?} for {b:?}");
     }
     Ok(())
 }
 
 fn check_grad_matches_fd(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) {
-    let (v, grad) = eval_grad(tape, p, sc).unwrap();
+    let (v, grad) = ok(eval_grad(tape, p, sc));
     assert!(v.is_finite(), "non-finite value at {p:?}");
     let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
     let h = 1e-6;
-    let fwd = axes.map(|e| (eval_point(tape, p + e * h, sc).unwrap() - v) / h);
-    let bwd = axes.map(|e| (v - eval_point(tape, p - e * h, sc).unwrap()) / h);
+    let fwd = axes.map(|e| (ok(eval_point(tape, p + e * h, sc)) - v) / h);
+    let bwd = axes.map(|e| (v - ok(eval_point(tape, p - e * h, sc))) / h);
     if (0..3).all(|i| fwd[i].is_finite() && bwd[i].is_finite() && (fwd[i] - bwd[i]).abs() <= 1e-3) {
         let num = [0.5 * (fwd[0] + bwd[0]), 0.5 * (fwd[1] + bwd[1]), 0.5 * (fwd[2] + bwd[2])];
         let ana = grad.to_array();
@@ -2406,13 +2409,12 @@ fn check_grad_matches_fd(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) {
 #[test]
 fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
-    let p_circ = g.profile(ProfileOpts { profile: Profile::Circle { radius: Length::mm(10.0) }, .. }).unwrap();
-    let p_rrect = g
+    let p_circ = ok(g.profile(ProfileOpts { profile: Profile::Circle { radius: Length::mm(10.0) }, .. }));
+    let p_rrect = ok(g
         .profile(ProfileOpts {
             profile: Profile::RoundedRect { width: Length::mm(20.0), height: Length::mm(20.0), radius: Length::mm(5.0) },
             ..
-        })
-        .unwrap();
+        }));
 
     // Natural C2 side rail: exact mid-span value at z = 25 mm is 19.0625 mm (0.0190625 m).
     let side_pts = [
@@ -2431,43 +2433,42 @@ fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
         GuidedStation { z: Length::mm(50.0), profile: p_rrect, .. },
         GuidedStation { z: Length::mm(100.0), profile: p_circ, .. },
     ];
-    let loft = g
+    let loft = ok(g
         .guided_loft(GuidedLoftOpts {
             stations: &stations,
             side_rail: Some(GuideRail { points: &side_pts }),
             ridge_rail: Some(GuideRail { points: &ridge_pts }),
             continuity: LoftContinuity::CurvatureC2,
             ..
-        })
-        .unwrap();
+        }));
     assert_eq!(g.level(loft.id()), Level::Bound);
 
-    let tape = compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let tape = ok(compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }));
     let mut sc = Scratch::new(alloc());
 
     // Exact widths at stations & mid-span z = 25 mm.
     for &(z, x_half) in &[(0.0, 0.012), (0.025, 0.0190625), (0.050, 0.022), (0.100, 0.010)] {
-        let on = eval_point(&tape, Vec3::new(x_half, 0.0, z), &mut sc).unwrap();
+        let on = ok(eval_point(&tape, Vec3::new(x_half, 0.0, z), &mut sc));
         assert!(on.abs() < 1e-9, "expected surface at x={x_half}, z={z}, got {on}");
         let z_in = z.clamp(0.002, 0.098);
         if (z - z_in).abs() < 1e-9 {
-            assert!(eval_point(&tape, Vec3::new(x_half - 1e-4, 0.0, z), &mut sc).unwrap() < 0.0);
-            assert!(eval_point(&tape, Vec3::new(x_half + 1e-4, 0.0, z), &mut sc).unwrap() > 0.0);
+            assert!(ok(eval_point(&tape, Vec3::new(x_half - 1e-4, 0.0, z), &mut sc)) < 0.0);
+            assert!(ok(eval_point(&tape, Vec3::new(x_half + 1e-4, 0.0, z), &mut sc)) > 0.0);
         }
     }
     // Exact ridge half-heights at stations.
     for &(z, y_half) in &[(0.0, 0.008), (0.050, 0.014), (0.100, 0.006)] {
-        let on = eval_point(&tape, Vec3::new(0.0, y_half, z), &mut sc).unwrap();
+        let on = ok(eval_point(&tape, Vec3::new(0.0, y_half, z), &mut sc));
         assert!(on.abs() < 1e-9, "expected ridge surface at y={y_half}, z={z}, got {on}");
     }
 
     // Smooth C1/C2 normal continuity across interior station boundary z = 50 mm.
     let eps = 1e-6;
     for &(x, y) in &[(0.022, 0.0), (0.0, 0.014), (0.015, 0.010)] {
-        let (_, g_lo) = eval_grad(&tape, Vec3::new(x, y, 0.050 - eps), &mut sc).unwrap();
-        let (_, g_hi) = eval_grad(&tape, Vec3::new(x, y, 0.050 + eps), &mut sc).unwrap();
-        let n_lo = g_lo.normalized().expect("non-zero gradient below station");
-        let n_hi = g_hi.normalized().expect("non-zero gradient above station");
+        let (_, g_lo) = ok(eval_grad(&tape, Vec3::new(x, y, 0.050 - eps), &mut sc));
+        let (_, g_hi) = ok(eval_grad(&tape, Vec3::new(x, y, 0.050 + eps), &mut sc));
+        let n_lo = some(g_lo.normalized(), "non-zero gradient below station");
+        let n_hi = some(g_hi.normalized(), "non-zero gradient above station");
         let jump = (n_hi - n_lo).length();
         assert!(jump < 1e-4, "normal discontinuity at ({x}, {y}, 0.05): jump={jump}");
     }
@@ -2502,14 +2503,14 @@ fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
     let pts = Points { x: &xs, y: &ys, z: &zs };
     for lanes in [Lanes::One, Lanes::Four, Lanes::Eight] {
         let mut out = filled(0.0, sample_pts.len());
-        eval_points(&tape, pts, &mut out, lanes, &mut sc).unwrap();
+        ok(eval_points(&tape, pts, &mut out, lanes, &mut sc));
         let mut vals = filled(0.0, sample_pts.len());
         let mut grads = filled(Vec3::ZERO, sample_pts.len());
-        eval_grads(&tape, pts, &mut vals, &mut grads, lanes, &mut sc).unwrap();
+        ok(eval_grads(&tape, pts, &mut vals, &mut grads, lanes, &mut sc));
         for (i, &p) in sample_pts.iter().enumerate() {
-            let sv = eval_point(&tape, p, &mut sc).unwrap();
+            let sv = ok(eval_point(&tape, p, &mut sc));
             assert!(same_bits(sv, out[i]));
-            let (gv, sg) = eval_grad(&tape, p, &mut sc).unwrap();
+            let (gv, sg) = ok(eval_grad(&tape, p, &mut sc));
             assert!(same_bits(gv, vals[i]));
             assert!(same_bits(sg.x, grads[i].x) && same_bits(sg.y, grads[i].y) && same_bits(sg.z, grads[i].z));
         }
@@ -2519,34 +2520,32 @@ fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
     for &p in &sample_pts[..6] {
         check_grad_matches_fd(&tape, p, &mut sc);
         let q = p + Vec3::new(2e-4, -1.5e-4, 2.5e-4);
-        let (fp, fq) = (eval_point(&tape, p, &mut sc).unwrap(), eval_point(&tape, q, &mut sc).unwrap());
+        let (fp, fq) = (ok(eval_point(&tape, p, &mut sc)), ok(eval_point(&tape, q, &mut sc)));
         assert!((fq - fp).abs() <= (q - p).length() * (1.0 + 1e-6) + 1e-12);
     }
 
     // Digest sensitivity & deduplication: changing one rail control point changes digest;
     // rebuilding identical loft reuses the exact same NodeId.
-    let loft_dup = g
+    let loft_dup = ok(g
         .guided_loft(GuidedLoftOpts {
             stations: &stations,
             side_rail: Some(GuideRail { points: &side_pts }),
             ridge_rail: Some(GuideRail { points: &ridge_pts }),
             continuity: LoftContinuity::CurvatureC2,
             ..
-        })
-        .unwrap();
+        }));
     assert_eq!(loft_dup.id(), loft.id());
 
     let mut side_bumped = side_pts;
     side_bumped[1].value = Length::mm(22.5);
-    let loft_changed = g
+    let loft_changed = ok(g
         .guided_loft(GuidedLoftOpts {
             stations: &stations,
             side_rail: Some(GuideRail { points: &side_bumped }),
             ridge_rail: Some(GuideRail { points: &ridge_pts }),
             continuity: LoftContinuity::CurvatureC2,
             ..
-        })
-        .unwrap();
+        }));
     assert_ne!(g.digest(loft_changed.id()), g.digest(loft.id()));
 
     // Center rails, twist, and cap_round compile and stay interval-sound.
@@ -2558,18 +2557,17 @@ fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
         GuidedStation { z: Length::mm(0.0), profile: p_rrect, scale: [1.0, 0.8], twist: Angle::ZERO, .. },
         GuidedStation { z: Length::mm(100.0), profile: p_rrect, scale: [1.3, 1.1], twist: Angle::degrees(30.0), .. },
     ];
-    let twisted = g
+    let twisted = ok(g
         .guided_loft(GuidedLoftOpts {
             stations: &twisted_stations,
             center_x_rail: Some(GuideRail { points: &cx_pts }),
             continuity: LoftContinuity::SmoothC1,
             cap_round: Length::mm(3.0),
             ..
-        })
-        .unwrap();
-    let t_tw = compile(&g, twisted.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        }));
+    let t_tw = ok(compile(&g, twisted.id(), CompileOpts { alloc: alloc(), .. }));
     // Centerline at z = 50 mm is shifted to x = 4 mm (inside the solid).
-    assert!(eval_point(&t_tw, Vec3::new(0.004, 0.0, 0.050), &mut sc).unwrap() < 0.0);
+    assert!(ok(eval_point(&t_tw, Vec3::new(0.004, 0.0, 0.050), &mut sc)) < 0.0);
     check_box_contains_samples(&t_tw, &Aabb3::new(Vec3::new(-0.015, -0.015, -0.002), Vec3::new(0.025, 0.015, 0.020)), &mut sc)?;
 
     // Validation errors.
@@ -2595,12 +2593,12 @@ fn guided_loft_rails_continuity_and_invariants() -> Result<(), AllocFailure> {
 #[test]
 fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure> {
     let mut g = graph(NoPlant);
-    let box_a = g.cuboid(BoxOpts { size: [Length::mm(40.0), Length::mm(10.0), Length::mm(40.0)], .. }).unwrap();
-    let box_b = g.cuboid(BoxOpts { size: [Length::mm(10.0), Length::mm(40.0), Length::mm(40.0)], .. }).unwrap();
-    let sharp = g.union(box_a, box_b).unwrap();
+    let box_a = ok(g.cuboid(BoxOpts { size: [Length::mm(40.0), Length::mm(10.0), Length::mm(40.0)], .. }));
+    let box_b = ok(g.cuboid(BoxOpts { size: [Length::mm(10.0), Length::mm(40.0), Length::mm(40.0)], .. }));
+    let sharp = ok(g.union(box_a, box_b));
 
     // 1. Variable round union with Linear profile along (+5, +5, z) selected by Capsule.
-    let v_round = g
+    let v_round = ok(g
         .variable_round_union(
             box_a,
             box_b,
@@ -2619,40 +2617,39 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
                 },
                 ..
             },
-        )
-        .unwrap();
+        ));
 
-    let t_sharp = compile(&g, sharp.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    let t_round = compile(&g, v_round.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let t_sharp = ok(compile(&g, sharp.id(), CompileOpts { alloc: alloc(), .. }));
+    let t_round = ok(compile(&g, v_round.id(), CompileOpts { alloc: alloc(), .. }));
     let mut sc = Scratch::new(alloc());
 
     // Selected edge (+5, +5, z) is filleted with tapered radius: r(-15mm)=2.5mm, r(+15mm)=5.5mm.
-    let f_sel_lo = eval_point(&t_round, Vec3::new(0.005, 0.005, -0.015), &mut sc).unwrap();
-    let f_sel_hi = eval_point(&t_round, Vec3::new(0.005, 0.005, 0.015), &mut sc).unwrap();
+    let f_sel_lo = ok(eval_point(&t_round, Vec3::new(0.005, 0.005, -0.015), &mut sc));
+    let f_sel_hi = ok(eval_point(&t_round, Vec3::new(0.005, 0.005, 0.015), &mut sc));
     assert!(f_sel_lo < 0.0 && f_sel_hi < 0.0, "selected edge must be filleted: lo={f_sel_lo}, hi={f_sel_hi}");
     let ratio = f_sel_hi / f_sel_lo;
     assert!((ratio - (5.5 / 2.5)).abs() < 1e-6, "expected tapered fillet ratio 2.2, got {ratio}");
 
     // Unselected opposite edge (-5, -5, z) stays sharp (zero fillet, exact sharp zero-set).
-    let f_unsel_edge = eval_point(&t_round, Vec3::new(-0.005, -0.005, 0.0), &mut sc).unwrap();
+    let f_unsel_edge = ok(eval_point(&t_round, Vec3::new(-0.005, -0.005, 0.0), &mut sc));
     assert!(f_unsel_edge.abs() < 1e-12, "unselected edge must stay sharp (0.0), got {f_unsel_edge}");
     let p_unsel_out = Vec3::new(-0.0055, -0.0055, 0.0);
-    let f_unsel_out = eval_point(&t_round, p_unsel_out, &mut sc).unwrap();
-    let f_sharp_out = eval_point(&t_sharp, p_unsel_out, &mut sc).unwrap();
+    let f_unsel_out = ok(eval_point(&t_round, p_unsel_out, &mut sc));
+    let f_sharp_out = ok(eval_point(&t_sharp, p_unsel_out, &mut sc));
     assert!(f_unsel_out > 0.0 && f_sharp_out > 0.0);
     // Right outside the selected edge at the same diagonal offset (0.5mm), the fillet pulls it inside (< 0).
-    assert!(eval_point(&t_round, Vec3::new(0.0055, 0.0055, 0.015), &mut sc).unwrap() < 0.0);
+    assert!(ok(eval_point(&t_round, Vec3::new(0.0055, 0.0055, 0.015), &mut sc)) < 0.0);
 
     // 2. Variable round difference with Curve profile and EdgeSelect::Box.
-    let block = g.cuboid(BoxOpts { size: [Length::mm(30.0), Length::mm(30.0), Length::mm(30.0)], .. }).unwrap();
-    let slot = g.cuboid(BoxOpts { size: [Length::mm(12.0), Length::mm(12.0), Length::mm(40.0)], .. }).unwrap();
-    let slot = g.place(slot, Placement::shift(Length::mm(0.0), Length::mm(12.0), Length::mm(0.0))).unwrap();
+    let block = ok(g.cuboid(BoxOpts { size: [Length::mm(30.0), Length::mm(30.0), Length::mm(30.0)], .. }));
+    let slot = ok(g.cuboid(BoxOpts { size: [Length::mm(12.0), Length::mm(12.0), Length::mm(40.0)], .. }));
+    let slot = ok(g.place(slot, Placement::shift(Length::mm(0.0), Length::mm(12.0), Length::mm(0.0))));
     let stops = [
         RadiusStop { at: Length::mm(-15.0), radius: Length::mm(1.0) },
         RadiusStop { at: Length::mm(0.0), radius: Length::mm(4.0) },
         RadiusStop { at: Length::mm(15.0), radius: Length::mm(1.0) },
     ];
-    let v_diff = g
+    let v_diff = ok(g
         .variable_round_difference(
             block,
             slot,
@@ -2665,16 +2662,15 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
                 },
                 ..
             },
-        )
-        .unwrap();
-    let t_diff = compile(&g, v_diff.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        ));
+    let t_diff = ok(compile(&g, v_diff.id(), CompileOpts { alloc: alloc(), .. }));
     // Pocket lip edge where block (+Y=15mm) meets slot (+X=6mm): more rounded at z = 0 (r = 4mm) than z = 14mm (r ≈ 1mm).
-    let d_mid = eval_point(&t_diff, Vec3::new(0.006, 0.015, 0.0), &mut sc).unwrap();
-    let d_end = eval_point(&t_diff, Vec3::new(0.006, 0.015, 0.014), &mut sc).unwrap();
+    let d_mid = ok(eval_point(&t_diff, Vec3::new(0.006, 0.015, 0.0), &mut sc));
+    let d_end = ok(eval_point(&t_diff, Vec3::new(0.006, 0.015, 0.014), &mut sc));
     assert!(d_mid > d_end && d_end > 0.0, "expected larger difference round at z=0: mid={d_mid} end={d_end}");
 
     // 3. Variable chamfer union with EdgeSelect::Ball.
-    let v_chamf = g
+    let v_chamf = ok(g
         .variable_chamfer_union(
             box_a,
             box_b,
@@ -2687,14 +2683,13 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
                 },
                 ..
             },
-        )
-        .unwrap();
-    let t_chamf = compile(&g, v_chamf.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert!(eval_point(&t_chamf, Vec3::new(0.005, 0.005, 0.0), &mut sc).unwrap() < 0.0);
-    assert!(eval_point(&t_chamf, Vec3::new(-0.005, -0.005, 0.0), &mut sc).unwrap().abs() < 1e-12);
+        ));
+    let t_chamf = ok(compile(&g, v_chamf.id(), CompileOpts { alloc: alloc(), .. }));
+    assert!(ok(eval_point(&t_chamf, Vec3::new(0.005, 0.005, 0.0), &mut sc)) < 0.0);
+    assert!(ok(eval_point(&t_chamf, Vec3::new(-0.005, -0.005, 0.0), &mut sc)).abs() < 1e-12);
 
     // 4. Variable grow & variable erode with EdgeSelect::Box.
-    let cube = g.cuboid(BoxOpts { size: [Length::mm(20.0); 3], .. }).unwrap();
+    let cube = ok(g.cuboid(BoxOpts { size: [Length::mm(20.0); 3], .. }));
     let sel_pos_x = EdgeSelect::Box {
         lo: [Length::mm(6.0), Length::mm(-12.0), Length::mm(-12.0)],
         hi: [Length::mm(14.0), Length::mm(12.0), Length::mm(12.0)],
@@ -2706,19 +2701,19 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
         r0: Length::mm(1.0),
         r1: Length::mm(3.0),
     };
-    let v_grow = g.variable_grow(cube, VariableOffsetOpts { profile: lin_z, select: sel_pos_x, .. }).unwrap();
-    let v_erode = g.variable_erode(cube, VariableOffsetOpts { profile: lin_z, select: sel_pos_x, .. }).unwrap();
-    let t_grow = compile(&g, v_grow.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    let t_erode = compile(&g, v_erode.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let v_grow = ok(g.variable_grow(cube, VariableOffsetOpts { profile: lin_z, select: sel_pos_x, .. }));
+    let v_erode = ok(g.variable_erode(cube, VariableOffsetOpts { profile: lin_z, select: sel_pos_x, .. }));
+    let t_grow = ok(compile(&g, v_grow.id(), CompileOpts { alloc: alloc(), .. }));
+    let t_erode = ok(compile(&g, v_erode.id(), CompileOpts { alloc: alloc(), .. }));
 
     // Selected +X face moves outward for grow and inward for erode; unselected -X face stays at x = -10 mm.
-    assert!(eval_point(&t_grow, Vec3::new(0.010, 0.0, 0.0), &mut sc).unwrap() < 0.0);
-    assert!(eval_point(&t_grow, Vec3::new(0.012, 0.0, 0.0), &mut sc).unwrap().abs() < 1e-9);
-    assert!(eval_point(&t_grow, Vec3::new(-0.010, 0.0, 0.0), &mut sc).unwrap().abs() < 1e-12);
+    assert!(ok(eval_point(&t_grow, Vec3::new(0.010, 0.0, 0.0), &mut sc)) < 0.0);
+    assert!(ok(eval_point(&t_grow, Vec3::new(0.012, 0.0, 0.0), &mut sc)).abs() < 1e-9);
+    assert!(ok(eval_point(&t_grow, Vec3::new(-0.010, 0.0, 0.0), &mut sc)).abs() < 1e-12);
 
-    assert!(eval_point(&t_erode, Vec3::new(0.010, 0.0, 0.0), &mut sc).unwrap() > 0.0);
-    assert!(eval_point(&t_erode, Vec3::new(0.008, 0.0, 0.0), &mut sc).unwrap().abs() < 1e-9);
-    assert!(eval_point(&t_erode, Vec3::new(-0.010, 0.0, 0.0), &mut sc).unwrap().abs() < 1e-12);
+    assert!(ok(eval_point(&t_erode, Vec3::new(0.010, 0.0, 0.0), &mut sc)) > 0.0);
+    assert!(ok(eval_point(&t_erode, Vec3::new(0.008, 0.0, 0.0), &mut sc)).abs() < 1e-9);
+    assert!(ok(eval_point(&t_erode, Vec3::new(-0.010, 0.0, 0.0), &mut sc)).abs() < 1e-12);
 
     // Interval soundness, 1-Lipschitz, and gradient parity across all variable tapes.
     let probe_boxes = [
@@ -2739,7 +2734,7 @@ fn variable_blends_and_offsets_selective_and_sound() -> Result<(), AllocFailure>
         for &p in &probe_pts {
             check_grad_matches_fd(tape, p, &mut sc);
             let q = p + Vec3::new(3e-4, -2e-4, 2.5e-4);
-            let (fp, fq) = (eval_point(tape, p, &mut sc).unwrap(), eval_point(tape, q, &mut sc).unwrap());
+            let (fp, fq) = (ok(eval_point(tape, p, &mut sc)), ok(eval_point(tape, q, &mut sc)));
             assert!((fq - fp).abs() <= (q - p).length() * (1.0 + 1e-6) + 1e-12);
         }
     }
@@ -2765,9 +2760,9 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
     let mut g = graph(NoPlant);
     let r = 0.050; // 50 mm radius quarter-circle helical arc
     let n = 9usize;
-    let mut frames = with alloc = alloc() { crate::work_vec(n).unwrap() };
+    let mut frames = with alloc = alloc() { ok(crate::work_vec(n)) };
     for k in 0..n {
-        let u = f64::from(u32::try_from(k).unwrap()) / f64::from(u32::try_from(n - 1).unwrap());
+        let u = f64::from(ok(u32::try_from(k))) / f64::from(ok(u32::try_from(n - 1)));
         let th = core::f64::consts::FRAC_PI_2 * u;
         let (s, c) = blaze_math::sin_cos(th);
         let z = 0.010 * u;
@@ -2781,17 +2776,16 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
         with alloc = alloc() { frames.push(frame) };
     }
 
-    let channel = g
-        .sweep_frames(SweepFramesOpts { frames: &frames, section: SweepCrossSection::Channel, closed: false, .. })
-        .unwrap();
-    let t_chan = compile(&g, channel.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+    let channel = ok(g
+        .sweep_frames(SweepFramesOpts { frames: &frames, section: SweepCrossSection::Channel, closed: false, .. }));
+    let t_chan = ok(compile(&g, channel.id(), CompileOpts { alloc: alloc(), .. }));
     let mut sc = Scratch::new(alloc());
 
     // Endpoints of an open sweep sit on the end caps (`f ≈ 0`); every interior frame and segment
     // midpoint is strictly inside the swept channel.
     for i in 0..n {
         let p = Vec3::new(frames[i].point[0].as_m(), frames[i].point[1].as_m(), frames[i].point[2].as_m());
-        let fp = eval_point(&t_chan, p, &mut sc).unwrap();
+        let fp = ok(eval_point(&t_chan, p, &mut sc));
         if i == 0 || i + 1 == n {
             assert!(fp.abs() < 1e-6, "frame {i} endpoint should sit on end cap: fp={fp}");
         } else {
@@ -2800,7 +2794,7 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
         if i + 1 < n {
             let q = Vec3::new(frames[i + 1].point[0].as_m(), frames[i + 1].point[1].as_m(), frames[i + 1].point[2].as_m());
             let mid = (p + q) * 0.5;
-            assert!(eval_point(&t_chan, mid, &mut sc).unwrap() < 0.0, "segment {i} midpoint not inside swept channel");
+            assert!(ok(eval_point(&t_chan, mid, &mut sc)) < 0.0, "segment {i} midpoint not inside swept channel");
         }
     }
 
@@ -2809,14 +2803,14 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
         let a = Vec3::new(frames[idx].point[0].as_m(), frames[idx].point[1].as_m(), frames[idx].point[2].as_m());
         let b = Vec3::new(frames[idx + 1].point[0].as_m(), frames[idx + 1].point[1].as_m(), frames[idx + 1].point[2].as_m());
         let mid = (a + b) * 0.5;
-        let z_ax = (b - a).normalized().unwrap();
-        let n_avg = (Vec3::from_array(frames[idx].normal) + Vec3::from_array(frames[idx + 1].normal)).normalized().unwrap();
-        let y_ax = (n_avg - z_ax * n_avg.dot(z_ax)).normalized().unwrap();
-        let x_ax = y_ax.cross(z_ax).normalized().unwrap();
-        assert!(eval_point(&t_chan, mid + y_ax * depth_in, &mut sc).unwrap() < 0.0);
-        assert!(eval_point(&t_chan, mid + y_ax * depth_out, &mut sc).unwrap() > 0.0);
-        assert!(eval_point(&t_chan, mid + x_ax * width_in, &mut sc).unwrap() < 0.0);
-        assert!(eval_point(&t_chan, mid + x_ax * width_out, &mut sc).unwrap() > 0.0);
+        let z_ax = some((b - a).normalized(), "nonzero frame vector");
+        let n_avg = some((Vec3::from_array(frames[idx].normal) + Vec3::from_array(frames[idx + 1].normal)).normalized(), "nonzero frame vector");
+        let y_ax = some((n_avg - z_ax * n_avg.dot(z_ax)).normalized(), "nonzero frame vector");
+        let x_ax = some(y_ax.cross(z_ax).normalized(), "nonzero frame vector");
+        assert!(ok(eval_point(&t_chan, mid + y_ax * depth_in, &mut sc)) < 0.0);
+        assert!(ok(eval_point(&t_chan, mid + y_ax * depth_out, &mut sc)) > 0.0);
+        assert!(ok(eval_point(&t_chan, mid + x_ax * width_in, &mut sc)) < 0.0);
+        assert!(ok(eval_point(&t_chan, mid + x_ax * width_out, &mut sc)) > 0.0);
     };
     // Segment 0: width ≈ 4.375mm (half ≈ 2.19mm), depth ≈ 2.25mm (half ≈ 1.125mm).
     seg_check(0, 0.0005, 0.0020, 0.0015, 0.0035);
@@ -2828,7 +2822,7 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
     check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(-0.005, 0.044, 0.004), Vec3::new(0.015, 0.056, 0.016)), &mut sc)?;
 
     // Closed circular bead with smooth joins around a 6-frame ring.
-    let mut ring = with alloc = alloc() { crate::work_vec(6).unwrap() };
+    let mut ring = with alloc = alloc() { ok(crate::work_vec(6)) };
     for k in 0..6 {
         let th = 2.0 * core::f64::consts::PI * f64::from(k) / 6.0;
         let (s, c) = blaze_math::sin_cos(th);
@@ -2842,22 +2836,21 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
         };
         with alloc = alloc() { ring.push(frame) };
     }
-    let bead = g
+    let bead = ok(g
         .sweep_frames(SweepFramesOpts {
             frames: &ring,
             section: SweepCrossSection::Circular,
             closed: true,
             smooth_join: Length::mm(0.5),
             ..
-        })
-        .unwrap();
-    let t_bead = compile(&g, bead.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        }));
+    let t_bead = ok(compile(&g, bead.id(), CompileOpts { alloc: alloc(), .. }));
     for i in 0..6 {
         let j = (i + 1) % 6;
         let a = Vec3::new(ring[i].point[0].as_m(), ring[i].point[1].as_m(), 0.0);
         let b = Vec3::new(ring[j].point[0].as_m(), ring[j].point[1].as_m(), 0.0);
-        assert!(eval_point(&t_bead, a, &mut sc).unwrap() < 0.0);
-        assert!(eval_point(&t_bead, (a + b) * 0.5, &mut sc).unwrap() < 0.0);
+        assert!(ok(eval_point(&t_bead, a, &mut sc)) < 0.0);
+        assert!(ok(eval_point(&t_bead, (a + b) * 0.5, &mut sc)) < 0.0);
     }
     check_box_contains_samples(&t_bead, &Aabb3::new(Vec3::new(0.020, -0.010, -0.006), Vec3::new(0.036, 0.010, 0.006)), &mut sc)?;
 
@@ -2867,14 +2860,14 @@ fn sweep_frames_tapered_channel_and_circular_bead() -> Result<(), AllocFailure> 
         SweepCrossSection::VGroove,
         SweepCrossSection::Rectangular { round: Length::mm(0.4) },
     ] {
-        let s = g.sweep_frames(SweepFramesOpts { frames: &frames[..3], section: sec, .. }).unwrap();
-        let tp = compile(&g, s.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        let s = ok(g.sweep_frames(SweepFramesOpts { frames: &frames[..3], section: sec, .. }));
+        let tp = ok(compile(&g, s.id(), CompileOpts { alloc: alloc(), .. }));
         let mid = Vec3::new(
             0.5 * (frames[0].point[0].as_m() + frames[1].point[0].as_m()),
             0.5 * (frames[0].point[1].as_m() + frames[1].point[1].as_m()),
             0.5 * (frames[0].point[2].as_m() + frames[1].point[2].as_m()),
         );
-        assert!(eval_point(&tp, mid, &mut sc).unwrap() < 0.0);
+        assert!(ok(eval_point(&tp, mid, &mut sc)) < 0.0);
     }
 
     // Validation checks.
@@ -2910,7 +2903,7 @@ fn involute_gear_tooth_count_pitch_radius_and_bore() {
     assert!((r_outer.as_mm() - 18.0).abs() < 1e-9);
     assert!((r_root.as_mm() - 13.5).abs() < 1e-9);
 
-    let gear = g
+    let gear = ok(g
         .involute_gear(crate::GearOpts {
             teeth,
             module,
@@ -2919,26 +2912,25 @@ fn involute_gear_tooth_count_pitch_radius_and_bore() {
             root_fillet: Length::mm(0.4),
             name: Some("spur16"),
             ..
-        })
-        .unwrap();
-    let t = compile(&g, gear.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        }));
+    let t = ok(compile(&g, gear.id(), CompileOpts { alloc: alloc(), .. }));
 
     // Center bore is empty, hub is solid, outside tip radius is empty.
-    assert!(eval_point(&t, Vec3::new(0.0, 0.0, 0.0), &mut sc).unwrap() > 0.0);
-    assert!(eval_point(&t, Vec3::new(0.002, 0.0, 0.0), &mut sc).unwrap() > 0.0);
-    assert!(eval_point(&t, Vec3::new(0.009, 0.0, 0.0), &mut sc).unwrap() < 0.0);
-    assert!(eval_point(&t, Vec3::new(0.019, 0.0, 0.0), &mut sc).unwrap() > 0.0);
-    assert!(eval_point(&t, Vec3::new(0.009, 0.0, 0.006), &mut sc).unwrap() > 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.0, 0.0, 0.0), &mut sc)) > 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.002, 0.0, 0.0), &mut sc)) > 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.009, 0.0, 0.0), &mut sc)) < 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.019, 0.0, 0.0), &mut sc)) > 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.009, 0.0, 0.006), &mut sc)) > 0.0);
 
     // Count exact outside->inside transitions around the pitch circle: must equal `teeth`.
     let n_ang = 720u32;
     let rp_m = r_pitch.as_m();
-    let mut prev_in = eval_point(&t, Vec3::new(rp_m, 0.0, 0.0), &mut sc).unwrap() <= 0.0;
+    let mut prev_in = ok(eval_point(&t, Vec3::new(rp_m, 0.0, 0.0), &mut sc)) <= 0.0;
     let mut transitions = 0u32;
     for k in 1..=n_ang {
         let th = 2.0 * core::f64::consts::PI * f64::from(k) / f64::from(n_ang);
         let (s, c) = blaze_math::sin_cos(th);
-        let now_in = eval_point(&t, Vec3::new(rp_m * c, rp_m * s, 0.0), &mut sc).unwrap() <= 0.0;
+        let now_in = ok(eval_point(&t, Vec3::new(rp_m * c, rp_m * s, 0.0), &mut sc)) <= 0.0;
         if !prev_in && now_in {
             transitions += 1;
         }
@@ -2948,23 +2940,22 @@ fn involute_gear_tooth_count_pitch_radius_and_bore() {
 
     // Property sweep across several tooth counts (no bore, with and without fillet).
     for z in [8u32, 12, 20] {
-        let s = g
+        let s = ok(g
             .involute_gear(crate::GearOpts {
                 teeth: z,
                 module: Length::mm(1.5),
                 height: Length::mm(6.0),
                 ..
-            })
-            .unwrap();
-        let tp = compile(&g, s.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-        assert!(eval_point(&tp, Vec3::ZERO, &mut sc).unwrap() < 0.0);
+            }));
+        let tp = ok(compile(&g, s.id(), CompileOpts { alloc: alloc(), .. }));
+        assert!(ok(eval_point(&tp, Vec3::ZERO, &mut sc)) < 0.0);
         let rp = crate::gear_pitch_radius(z, Length::mm(1.5)).as_m();
-        let mut p_in = eval_point(&tp, Vec3::new(rp, 0.0, 0.0), &mut sc).unwrap() <= 0.0;
+        let mut p_in = ok(eval_point(&tp, Vec3::new(rp, 0.0, 0.0), &mut sc)) <= 0.0;
         let mut cnt = 0u32;
         for k in 1..=720 {
             let th = 2.0 * core::f64::consts::PI * f64::from(k) / 720.0;
             let (sn, cs) = blaze_math::sin_cos(th);
-            let cur_in = eval_point(&tp, Vec3::new(rp * cs, rp * sn, 0.0), &mut sc).unwrap() <= 0.0;
+            let cur_in = ok(eval_point(&tp, Vec3::new(rp * cs, rp * sn, 0.0), &mut sc)) <= 0.0;
             if !p_in && cur_in {
                 cnt += 1;
             }
@@ -2994,7 +2985,7 @@ fn helical_thread_pitch_periodicity_and_lead_chamfer() {
     let pitch = Length::mm(2.0);
     let turns = 5.0;
 
-    let thread = g
+    let thread = ok(g
         .helical_thread(crate::ThreadOpts {
             minor_r,
             major_r,
@@ -3003,33 +2994,32 @@ fn helical_thread_pitch_periodicity_and_lead_chamfer() {
             profile: crate::ThreadProfile::IsoMetric60,
             name: Some("m10x2"),
             ..
-        })
-        .unwrap();
-    let t = compile(&g, thread.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        }));
+    let t = ok(compile(&g, thread.id(), CompileOpts { alloc: alloc(), .. }));
 
     // Core inside, outside major radius outside.
-    assert!(eval_point(&t, Vec3::new(0.002, 0.0, 0.0), &mut sc).unwrap() < 0.0);
-    assert!(eval_point(&t, Vec3::new(0.006, 0.0, 0.0), &mut sc).unwrap() > 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.002, 0.0, 0.0), &mut sc)) < 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.006, 0.0, 0.0), &mut sc)) > 0.0);
 
     // Exact axial pitch periodicity away from end caps.
     let pitch_m = pitch.as_m();
     for ang_deg in [0.0f64, 45.0, 120.0, 235.0] {
         let (s, c) = blaze_math::sin_cos(ang_deg * (core::f64::consts::PI / 180.0));
         let r = 0.0046;
-        let v0 = eval_point(&t, Vec3::new(r * c, r * s, -pitch_m), &mut sc).unwrap();
-        let v1 = eval_point(&t, Vec3::new(r * c, r * s, 0.0), &mut sc).unwrap();
-        let v2 = eval_point(&t, Vec3::new(r * c, r * s, pitch_m), &mut sc).unwrap();
+        let v0 = ok(eval_point(&t, Vec3::new(r * c, r * s, -pitch_m), &mut sc));
+        let v1 = ok(eval_point(&t, Vec3::new(r * c, r * s, 0.0), &mut sc));
+        let v2 = ok(eval_point(&t, Vec3::new(r * c, r * s, pitch_m), &mut sc));
         assert!((v0 - v1).abs() < 1e-6, "pitch periodicity mismatch: {v0} vs {v1}");
         assert!((v1 - v2).abs() < 1e-6, "pitch periodicity mismatch: {v1} vs {v2}");
     }
 
     // Half-pitch rotation symmetry: (theta, z) == (theta + pi, z + pitch/2).
-    let va = eval_point(&t, Vec3::new(0.0047, 0.0, 0.0), &mut sc).unwrap();
-    let vb = eval_point(&t, Vec3::new(-0.0047, 0.0, 0.5 * pitch_m), &mut sc).unwrap();
+    let va = ok(eval_point(&t, Vec3::new(0.0047, 0.0, 0.0), &mut sc));
+    let vb = ok(eval_point(&t, Vec3::new(-0.0047, 0.0, 0.5 * pitch_m), &mut sc));
     assert!((va - vb).abs() < 1e-6, "helical half-turn phase mismatch: {va} vs {vb}");
 
     // Trapezoidal profile with lead chamfer removes outer crest corner at ends.
-    let trap = g
+    let trap = ok(g
         .helical_thread(crate::ThreadOpts {
             minor_r,
             major_r,
@@ -3038,12 +3028,11 @@ fn helical_thread_pitch_periodicity_and_lead_chamfer() {
             lead_chamfer: Length::mm(0.8),
             profile: crate::ThreadProfile::Trapezoidal,
             ..
-        })
-        .unwrap();
-    let t_trap = compile(&g, trap.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        }));
+    let t_trap = ok(compile(&g, trap.id(), CompileOpts { alloc: alloc(), .. }));
     // At z = +half_h - 0.05 mm, the chamfered outer radius is ~4.25 mm, so r = 4.9 mm is outside.
-    assert!(eval_point(&t_trap, Vec3::new(0.0049, 0.0, 0.00495), &mut sc).unwrap() > 0.0);
-    assert!(eval_point(&t_trap, Vec3::new(0.002, 0.0, 0.0), &mut sc).unwrap() < 0.0);
+    assert!(ok(eval_point(&t_trap, Vec3::new(0.0049, 0.0, 0.00495), &mut sc)) > 0.0);
+    assert!(ok(eval_point(&t_trap, Vec3::new(0.002, 0.0, 0.0), &mut sc)) < 0.0);
 
     // Validation.
     assert!(matches!(
@@ -3078,7 +3067,7 @@ fn extrude_profile_with_holes_multi_hole() {
         Profile::Polygon { points: &hole_left },
         Profile::Polygon { points: &hole_right },
     ];
-    let plate = g
+    let plate = ok(g
         .extrude_profile_with_holes(
             crate::ProfileWithHoles {
                 outer: Profile::RoundedRect {
@@ -3089,17 +3078,16 @@ fn extrude_profile_with_holes_multi_hole() {
                 holes: &holes,
             },
             crate::ExtrudeOpts { height: Length::mm(8.0), name: Some("bracket"), .. },
-        )
-        .unwrap();
-    let t = compile(&g, plate.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        ));
+    let t = ok(compile(&g, plate.id(), CompileOpts { alloc: alloc(), .. }));
 
     // Solid web points inside; all 3 holes strictly outside throughout z including near caps.
     for z in [-0.0039, 0.0, 0.0039] {
-        assert!(eval_point(&t, Vec3::new(0.0, 0.010, z), &mut sc).unwrap() < 0.0);
-        assert!(eval_point(&t, Vec3::new(-0.024, 0.0, z), &mut sc).unwrap() < 0.0);
-        assert!(eval_point(&t, Vec3::new(0.0, 0.0, z), &mut sc).unwrap() > 0.0);
-        assert!(eval_point(&t, Vec3::new(-0.014, 0.0, z), &mut sc).unwrap() > 0.0);
-        assert!(eval_point(&t, Vec3::new(0.014, 0.0, z), &mut sc).unwrap() > 0.0);
+        assert!(ok(eval_point(&t, Vec3::new(0.0, 0.010, z), &mut sc)) < 0.0);
+        assert!(ok(eval_point(&t, Vec3::new(-0.024, 0.0, z), &mut sc)) < 0.0);
+        assert!(ok(eval_point(&t, Vec3::new(0.0, 0.0, z), &mut sc)) > 0.0);
+        assert!(ok(eval_point(&t, Vec3::new(-0.014, 0.0, z), &mut sc)) > 0.0);
+        assert!(ok(eval_point(&t, Vec3::new(0.014, 0.0, z), &mut sc)) > 0.0);
     }
 }
 
@@ -3125,25 +3113,25 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
     };
 
     // Endpoint interpolation.
-    let p0 = arc.eval(0.0).unwrap();
-    let p1 = arc.eval(1.0).unwrap();
+    let p0 = ok(arc.eval(0.0));
+    let p1 = ok(arc.eval(1.0));
     assert!((p0 - Vec3::new(0.025, 0.0, 0.0)).length() < 1e-12);
     assert!((p1 - Vec3::new(0.0, 0.025, 0.0)).length() < 1e-12);
 
     // Partition of unity, non-negativity, exact radius, and analytical derivative check.
     for i in 0..=20 {
         let u = f64::from(i) / 20.0;
-        let (_, basis) = arc.eval_basis(u).unwrap();
+        let (_, basis) = ok(arc.eval_basis(u));
         let sum: f64 = basis[..=2].iter().sum();
         assert!((sum - 1.0).abs() < 1e-12, "partition of unity failed: {sum}");
         for &b in &basis[..=2] {
             assert!(b >= -1e-15);
         }
-        let (pt, dp) = arc.eval_and_derivative(u).unwrap();
+        let (pt, dp) = ok(arc.eval_and_derivative(u));
         assert!((pt.length() - 0.025).abs() < 1e-12, "rational NURBS circle drift: {}", pt.length());
         if i > 0 && i < 20 {
             let h = 1e-6;
-            let fd = (arc.eval(u + h).unwrap() - arc.eval(u - h).unwrap()) * (0.5 / h);
+            let fd = (ok(arc.eval(u + h)) - ok(arc.eval(u - h))) * (0.5 / h);
             assert!((dp - fd).length() < 1e-6, "derivative mismatch at u={u}");
         }
     }
@@ -3157,16 +3145,15 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
         [Length::mm(40.0), Length::mm(10.0), Length::mm(60.0)],
     ];
     let w3 = [1.0, 1.5, 0.8, 1.2, 1.0];
-    let k3 = LinearGuard::new(crate::clamped_uniform_knots(ctrl3.len(), 3, alloc()).unwrap(), |v: Vec<_>| v.drop_with(alloc()));
+    let k3 = LinearGuard::new(ok(crate::clamped_uniform_knots(ctrl3.len(), 3, alloc())), |v: Vec<_>| v.drop_with(alloc()));
     let curve = crate::NurbsCurve3 {
         degree: 3,
         control_points: &ctrl3,
         weights: &w3,
         knots: &k3,
     };
-    let frames = LinearGuard::new(curve
-        .sample_bishop_frames(10, Length::mm(4.0), Length::mm(4.0), Vec3::new(0.0, 1.0, 0.0), alloc())
-        .unwrap(), |v: Vec<_>| v.drop_with(alloc()));
+    let frames = LinearGuard::new(ok(curve
+        .sample_bishop_frames(10, Length::mm(4.0), Length::mm(4.0), Vec3::new(0.0, 1.0, 0.0), alloc())), |v: Vec<_>| v.drop_with(alloc()));
     assert_eq!(frames.len(), 10);
     for fr in frames.iter() {
         let t_v = Vec3::from_array(fr.tangent);
@@ -3175,33 +3162,31 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
         assert!((n_v.length() - 1.0).abs() < 1e-9);
         assert!(t_v.dot(n_v).abs() < 1e-9);
     }
-    let swept = g
+    let swept = ok(g
         .sweep_frames(SweepFramesOpts {
             frames: &frames,
             section: SweepCrossSection::Circular,
             ..
-        })
-        .unwrap();
-    let ts = compile(&g, swept.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert!(eval_point(&ts, curve.eval(0.5).unwrap(), &mut sc).unwrap() < 0.0);
+        }));
+    let ts = ok(compile(&g, swept.id(), CompileOpts { alloc: alloc(), .. }));
+    assert!(ok(eval_point(&ts, ok(curve.eval(0.5)), &mut sc)) < 0.0);
 
     // Feed `sample_guide_rail` into `guided_loft`.
-    let rail_pts = LinearGuard::new(curve.sample_guide_rail(6, 0, alloc()).unwrap(), |v: Vec<_>| v.drop_with(alloc()));
-    let prof_c = g.profile(ProfileOpts { profile: Profile::Circle { radius: Length::mm(8.0) }, .. }).unwrap();
+    let rail_pts = LinearGuard::new(ok(curve.sample_guide_rail(6, 0, alloc())), |v: Vec<_>| v.drop_with(alloc()));
+    let prof_c = ok(g.profile(ProfileOpts { profile: Profile::Circle { radius: Length::mm(8.0) }, .. }));
     let stations = [
         GuidedStation { z: Length::mm(0.0), profile: prof_c, .. },
         GuidedStation { z: Length::mm(60.0), profile: prof_c, .. },
     ];
-    let loft = g
+    let loft = ok(g
         .guided_loft(GuidedLoftOpts {
             stations: &stations,
             center_x_rail: Some(GuideRail { points: &rail_pts }),
             ..
-        })
-        .unwrap();
-    let tl = compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    let mid_p = curve.eval(0.5).unwrap();
-    assert!(eval_point(&tl, Vec3::new(mid_p.x, 0.0, mid_p.z), &mut sc).unwrap() < 0.0);
+        }));
+    let tl = ok(compile(&g, loft.id(), CompileOpts { alloc: alloc(), .. }));
+    let mid_p = ok(curve.eval(0.5));
+    assert!(ok(eval_point(&tl, Vec3::new(mid_p.x, 0.0, mid_p.z), &mut sc)) < 0.0);
 
     // Cubic Bezier3 endpoints + Bishop sweep.
     let bez = crate::BezierCurve3 {
@@ -3212,12 +3197,11 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
     };
     assert!((bez.eval(0.0) - Vec3::ZERO).length() < 1e-12);
     assert!((bez.eval(1.0) - Vec3::new(0.030, 0.0, 0.020)).length() < 1e-12);
-    let bframes = LinearGuard::new(bez
-        .sample_bishop_frames(8, Length::mm(3.0), Length::mm(3.0), Vec3::new(0.0, 0.0, 1.0), alloc())
-        .unwrap(), |v: Vec<_>| v.drop_with(alloc()));
-    let bswept = g.sweep_frames(SweepFramesOpts { frames: &bframes, .. }).unwrap();
-    let tb = compile(&g, bswept.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert!(eval_point(&tb, bez.eval(0.5), &mut sc).unwrap() < 0.0);
+    let bframes = LinearGuard::new(ok(bez
+        .sample_bishop_frames(8, Length::mm(3.0), Length::mm(3.0), Vec3::new(0.0, 0.0, 1.0), alloc())), |v: Vec<_>| v.drop_with(alloc()));
+    let bswept = ok(g.sweep_frames(SweepFramesOpts { frames: &bframes, .. }));
+    let tb = ok(compile(&g, bswept.id(), CompileOpts { alloc: alloc(), .. }));
+    assert!(ok(eval_point(&tb, bez.eval(0.5), &mut sc)) < 0.0);
 }
 
 #[test]
@@ -3225,60 +3209,55 @@ fn text3d_watertight_emboss_and_engrave() -> Result<(), AllocFailure> {
     let mut g = Graph::new(GraphOpts { alloc: alloc(), .. });
     let mut sc = Scratch::new(alloc());
 
-    let label = g
+    let label = ok(g
         .text3d(crate::Text3dOpts {
             text: "BLAZE-09!",
             height: Length::mm(10.0),
             depth: Length::mm(2.0),
             name: Some("serial"),
             ..
-        })
-        .unwrap();
-    let t = compile(&g, label.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
+        }));
+    let t = ok(compile(&g, label.id(), CompileOpts { alloc: alloc(), .. }));
     let b = t.aabb();
     assert!(b.hi.z <= 0.001 + 1e-6 && b.lo.z >= -0.001 - 1e-6);
     assert!(b.hi.x > 0.02 && b.lo.x < -0.02);
 
     // Points well outside z caps are strictly outside.
-    assert!(eval_point(&t, Vec3::new(0.0, 0.0, 0.003), &mut sc).unwrap() > 0.0);
-    assert!(eval_point(&t, Vec3::new(0.0, 0.0, -0.003), &mut sc).unwrap() > 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.0, 0.0, 0.003), &mut sc)) > 0.0);
+    assert!(ok(eval_point(&t, Vec3::new(0.0, 0.0, -0.003), &mut sc)) > 0.0);
 
     // Single glyph "I" centered at origin has vertical centerline stroke at x = 0, y = 0, z = 0.
-    let glyph_i = g
+    let glyph_i = ok(g
         .text3d(crate::Text3dOpts {
             text: "I",
             height: Length::mm(10.0),
             depth: Length::mm(2.0),
             ..
-        })
-        .unwrap();
-    let ti = compile(&g, glyph_i.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0), &mut sc).unwrap() < 0.0);
-    assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0009), &mut sc).unwrap() < 0.0);
-    assert!(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0011), &mut sc).unwrap() > 0.0);
+        }));
+    let ti = ok(compile(&g, glyph_i.id(), CompileOpts { alloc: alloc(), .. }));
+    assert!(ok(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0), &mut sc)) < 0.0);
+    assert!(ok(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0009), &mut sc)) < 0.0);
+    assert!(ok(eval_point(&ti, Vec3::new(0.0, 0.0, 0.0011), &mut sc)) > 0.0);
     check_box_contains_samples(&ti, &Aabb3::new(Vec3::new(-0.005, -0.006, -0.002), Vec3::new(0.005, 0.006, 0.002)), &mut sc)?;
 
     // Emboss and engrave onto a plate cleanly.
-    let plate = g
+    let plate = ok(g
         .cuboid(BoxOpts {
             size: [Length::mm(30.0), Length::mm(16.0), Length::mm(4.0)],
             ..
-        })
-        .unwrap();
-    let raised = g
-        .place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(2.5)))
-        .unwrap();
-    let embossed = g.union(plate, raised).unwrap();
-    let te = compile(&g, embossed.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert!(eval_point(&te, Vec3::new(0.0, 0.0, 0.003), &mut sc).unwrap() < 0.0);
+        }));
+    let raised = ok(g
+        .place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(2.5))));
+    let embossed = ok(g.union(plate, raised));
+    let te = ok(compile(&g, embossed.id(), CompileOpts { alloc: alloc(), .. }));
+    assert!(ok(eval_point(&te, Vec3::new(0.0, 0.0, 0.003), &mut sc)) < 0.0);
 
-    let recessed = g
-        .place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(1.5)))
-        .unwrap();
-    let engraved = g.difference(plate, recessed).unwrap();
-    let tg = compile(&g, engraved.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
-    assert!(eval_point(&tg, Vec3::new(0.0, 0.0, 0.0018), &mut sc).unwrap() > 0.0);
-    assert!(eval_point(&tg, Vec3::new(0.0, 0.0, -0.001), &mut sc).unwrap() < 0.0);
+    let recessed = ok(g
+        .place(glyph_i, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(1.5))));
+    let engraved = ok(g.difference(plate, recessed));
+    let tg = ok(compile(&g, engraved.id(), CompileOpts { alloc: alloc(), .. }));
+    assert!(ok(eval_point(&tg, Vec3::new(0.0, 0.0, 0.0018), &mut sc)) > 0.0);
+    assert!(ok(eval_point(&tg, Vec3::new(0.0, 0.0, -0.001), &mut sc)) < 0.0);
 
     // Reject empty / whitespace-only strings.
     assert!(matches!(

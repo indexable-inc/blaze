@@ -63,6 +63,17 @@
         "crates/blaze-tool-repl/src/repl_command.rs",
         "crates/blaze-tool-repl/src/repl_driver.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use Scratch for worker environment entries and cell delimiters. Preserve owned pipe results across threads.",
+      "mechanism": "Replaced 24 unwrap/expect calls. Replaced 3 glob imports with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-repl/src/host.rs",
+        "crates/blaze-tool-repl/src/repl_command.rs",
+        "crates/blaze-tool-repl/src/repl_driver.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

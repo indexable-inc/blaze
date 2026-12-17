@@ -535,7 +535,7 @@ mod tests {
     use blaze_own::Erased;
     use bstd::mem::{Frame, Tag};
 
-    use super::*;
+    use super::{Format, MAX_NAME_BYTES, Scratch, analyze, string_at};
 
     fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
         bytes[at..at + value.len()].copy_from_slice(value);
@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn one_long_name_cannot_consume_the_whole_table_budget() {
-        let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(4 << 20, Tag::Other) else { panic!("frame") };
         let erased = Erased::new(&frame);
         with alloc = erased.handle() {
             let mut table = Scratch::new();
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn macho_infers_extents_from_unsorted_defined_symbols_within_the_section() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 20, Tag::Other) else { panic!("frame") };
         let erased = Erased::new(&frame);
         let mut bytes = [0; 294];
         put32(&mut bytes, 0, 0xfeedfacf);
@@ -622,7 +622,7 @@ mod tests {
             put64(&mut bytes, at + 8, value);
         }
 
-        let report = analyze(&bytes, erased.handle()).expect("Mach-O");
+        let Some(report) = analyze(&bytes, erased.handle()) else { panic!("Mach-O") };
         assert!(matches!(report.0.format, Format::MachO));
         assert_eq!(report.0.sections.len(), 1);
         assert_eq!(report.0.sections[0].name.as_str(), "__TEXT,__text");
@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn elf_reads_symbol_sizes_and_names_from_linked_sections() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 20, Tag::Other) else { panic!("frame") };
         let erased = Erased::new(&frame);
         let mut bytes = [0; 532];
         put(&mut bytes, 0, b"\x7fELF\x02\x01\x01");
@@ -659,9 +659,10 @@ mod tests {
         put16(&mut bytes, 62, 2);
 
         let section_names = b"\0.text\0.shstrtab\0.symtab\0.strtab\0";
+        let Ok(section_names_len) = u64::try_from(section_names.len()) else { panic!("section name table size") };
         for (at, name, kind, data, size) in [
             (128, 1, 1, 384, 24),
-            (192, 7, 3, 408, u64::try_from(section_names.len()).expect("size")),
+            (192, 7, 3, 408, section_names_len),
             (256, 17, 2, 448, 72),
             (320, 25, 3, 520, 12),
         ] {
@@ -685,7 +686,7 @@ mod tests {
             put64(&mut bytes, at + 16, size);
         }
 
-        let report = analyze(&bytes, erased.handle()).expect("ELF");
+        let Some(report) = analyze(&bytes, erased.handle()) else { panic!("ELF") };
         assert!(matches!(report.0.format, Format::Elf));
         assert_eq!(report.0.sections.len(), 4);
         assert_eq!((report.0.sections[0].name.as_str(), report.0.sections[0].bytes), (".text", 24));
@@ -712,7 +713,7 @@ mod tests {
 
     #[test]
     fn pe_resolves_long_coff_names_and_uses_explicit_or_inferred_sizes() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 20, Tag::Other) else { panic!("frame") };
         let erased = Erased::new(&frame);
         let mut bytes = [0; 1094];
         put(&mut bytes, 0, b"MZ");
@@ -753,7 +754,7 @@ mod tests {
         put32(&mut bytes, 1078, 16);
         put(&mut bytes, 1082, b"long_symbol\0");
 
-        let report = analyze(&bytes, erased.handle()).expect("PE32+");
+        let Some(report) = analyze(&bytes, erased.handle()) else { panic!("PE32+") };
         assert!(matches!(report.0.format, Format::Pe32Plus));
         assert_eq!(report.0.sections.len(), 1);
         assert_eq!((report.0.sections[0].name.as_str(), report.0.sections[0].bytes), (".text", 24));

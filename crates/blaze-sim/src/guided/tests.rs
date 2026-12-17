@@ -27,15 +27,22 @@ const FOUND: &str = "the needle: 0x42 0x13 0xA7";
 #[test]
 fn a_loaded_calm_tape_rejects_a_nonzero_tail() {
     let config = GuidedConfig::new(1).cases(1).corpus_tapes(1).tape_choices(4);
-    let mut memory = vec![0u64; config.memory_words().expect("the config fits")];
+    let Ok(words) = config.memory_words() else {
+        panic!("the config fits");
+    };
+    let mut memory = vec![0u64; words];
     let bytes = [CORPUS_FORM, 1, 0].map(u64::to_le_bytes).concat();
-    let mut guided = Guided::with_corpus(config, &mut memory, &bytes).expect("one empty tape");
+    let Ok(mut guided) = Guided::with_corpus(config, &mut memory, &bytes) else {
+        panic!("one empty tape");
+    };
     assert!(matches!(guided.next(), Next::Run(_)));
     let wrong = Tape::replay(&[1]);
     wrong.next_u64("tail");
     let mut record = Record::new();
     wrong.finish(&mut record);
-    guided.ran(&record, Ended::Passed, &[1]).expect("pending case");
+    if let Err(error) = guided.ran(&record, Ended::Passed, &[1]) {
+        panic!("could not record the pending case: {error}");
+    }
     let Next::Done(Verdict::Failed(failed)) = guided.next() else {
         panic!("the driver changed the loaded tape");
     };
@@ -142,12 +149,16 @@ fn guided_phase_finds_a_needle_that_plain_and_coverage_blind_search_miss() {
         };
 
         let config = needle_config(seed);
-        let mut memory = vec![0u64; config.memory_words().expect("the needle's config fits")];
+        let Ok(words) = config.memory_words() else {
+            panic!("the needle's config fits");
+        };
+        let mut memory = vec![0u64; words];
 
         // The guided phase.
         let found = {
-            let mut guided =
-                Guided::new(config.clone(), &mut memory).expect("the memory is the config's");
+            let Ok(mut guided) = Guided::new(config.clone(), &mut memory) else {
+                panic!("the memory is the config's");
+            };
             drive(&mut guided, needle)
         };
         let Verdict::Failed(failed) = &found.verdict else {
@@ -168,8 +179,9 @@ fn guided_phase_finds_a_needle_that_plain_and_coverage_blind_search_miss() {
 
         // The same seed and the same coverage answers: the same tapes.
         let again = {
-            let mut guided =
-                Guided::new(config.clone(), &mut memory).expect("the memory is the config's");
+            let Ok(mut guided) = Guided::new(config.clone(), &mut memory) else {
+                panic!("the memory is the config's");
+            };
             drive(&mut guided, needle)
         };
         if again.digest != found.digest || again.verdict != found.verdict {
@@ -181,8 +193,9 @@ fn guided_phase_finds_a_needle_that_plain_and_coverage_blind_search_miss() {
 
         // The control: the planted phase keeps every tape, new coverage or not.
         let blind = {
-            let mut guided = Guided::planted(config, &mut memory, Plant::IgnoresCoverage)
-                .expect("the memory is the config's");
+            let Ok(mut guided) = Guided::planted(config, &mut memory, Plant::IgnoresCoverage) else {
+                panic!("the memory is the config's");
+            };
             drive(&mut guided, needle)
         };
         let Verdict::Passed(blind_passed) = &blind.verdict else {
@@ -215,11 +228,15 @@ fn spread(tape: &Tape, coverage: &mut [u64]) -> Result<(), String> {
 #[test]
 fn a_corpus_round_trips_and_a_cut_or_other_form_is_refused() {
     let config = GuidedConfig::new(1).cases(500).seed(7).corpus_tapes(32).tape_choices(4);
-    let mut memory = vec![0u64; config.memory_words().expect("the config fits")];
+    let Ok(words) = config.memory_words() else {
+        panic!("the config fits");
+    };
+    let mut memory = vec![0u64; words];
     let mut bytes = Vec::new();
     {
-        let mut guided =
-            Guided::new(config.clone(), &mut memory).expect("the memory is the config's");
+        let Ok(mut guided) = Guided::new(config.clone(), &mut memory) else {
+            panic!("the memory is the config's");
+        };
         let run = drive(&mut guided, spread);
         assert!(matches!(run.verdict, Verdict::Passed(_)), "{:?}", run.verdict);
         assert!(guided.kept() > 1, "the corpus kept {} tapes of 64 points", guided.kept());
@@ -235,8 +252,9 @@ fn a_corpus_round_trips_and_a_cut_or_other_form_is_refused() {
 
     // Read back and written again: the same bytes.
     {
-        let guided = Guided::with_corpus(config.clone(), &mut memory, &bytes)
-            .expect("the bytes a phase wrote read back");
+        let Ok(guided) = Guided::with_corpus(config.clone(), &mut memory, &bytes) else {
+            panic!("the bytes a phase wrote read back");
+        };
         let mut again = vec![0u8; guided.corpus_bytes()];
         assert_eq!(guided.write_corpus(&mut again), Ok(bytes.len()));
         assert_eq!(again, bytes);
@@ -244,8 +262,9 @@ fn a_corpus_round_trips_and_a_cut_or_other_form_is_refused() {
 
     // The loaded corpus replays first and the phase goes on to pass.
     {
-        let mut guided = Guided::with_corpus(config.clone(), &mut memory, &bytes)
-            .expect("the bytes a phase wrote read back");
+        let Ok(mut guided) = Guided::with_corpus(config.clone(), &mut memory, &bytes) else {
+            panic!("the bytes a phase wrote read back");
+        };
         let run = drive(&mut guided, spread);
         assert!(matches!(run.verdict, Verdict::Passed(_)), "{:?}", run.verdict);
     }
@@ -270,7 +289,10 @@ fn a_corpus_round_trips_and_a_cut_or_other_form_is_refused() {
     );
     let mut other = bytes.clone();
     other[7] = 2;
-    let found = u64::from_le_bytes(other[..8].try_into().expect("a word"));
+    let Ok(word) = other[..8].try_into() else {
+        panic!("a word");
+    };
+    let found = u64::from_le_bytes(word);
     assert_eq!(refused(&other, &mut memory), GuidedError::Corpus(CorpusError::Form { found }));
     let mut trailing = bytes.clone();
     trailing.extend_from_slice(&[0u8; 8]);
@@ -286,7 +308,9 @@ fn a_corpus_round_trips_and_a_cut_or_other_form_is_refused() {
     );
 
     // A coverage of the wrong width is refused, naming both.
-    let mut guided = Guided::new(config, &mut memory).expect("the memory is the config's");
+    let Ok(mut guided) = Guided::new(config, &mut memory) else {
+        panic!("the memory is the config's");
+    };
     let Next::Run(_) = guided.next() else { panic!("a fresh phase proposes a case") };
     assert_eq!(
         guided.ran(&Record::new(), Ended::Passed, &[0, 0]),

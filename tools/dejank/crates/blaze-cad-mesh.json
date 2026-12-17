@@ -195,6 +195,18 @@
       "files": [
         "crates/blaze-cad-mesh/examples/cost.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Name mesh test imports and handle mesh test failures explicitly.",
+      "mechanism": "Import mesh test dependencies individually and check fallible operations while preserving buffer cleanup. Clarify why f64 represents the contour point count exactly.",
+      "files": [
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/tests.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
     }
   ],
   "open": [

@@ -169,21 +169,33 @@ fn split_cell_output(stdout: &str) -> (&str, Option<&str>) {
 fn cell_search_uses_relative_and_empty_path_entries_from_its_own_directory() {
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let root = std::env::current_dir().unwrap().join(std::env::temp_dir())
+    let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        panic!("system time predates UNIX epoch");
+    };
+    let stamp = elapsed.as_nanos();
+    let Ok(cwd) = std::env::current_dir() else { panic!("missing working directory") };
+    let root = cwd.join(std::env::temp_dir())
         .join(format!("blaze-cell-path-{}-{stamp}", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    if let Err(error) = fs::create_dir(&root) {
+        panic!("create test directory: {error}");
+    }
     let bin = root.join("bin");
-    fs::create_dir(&bin).unwrap();
+    if let Err(error) = fs::create_dir(&bin) {
+        panic!("create bin directory: {error}");
+    }
     let exe = bin.join("blaze");
-    symlink("/bin/sh", &exe).unwrap();
+    if let Err(error) = symlink("/bin/sh", &exe) {
+        panic!("link test executable: {error}");
+    }
     assert_eq!(find_blaze_binary_at(Some(&root), Some("bin"), None), Some(exe.clone()));
     assert_eq!(find_blaze_binary_at(Some(&bin), Some(""), None), Some(exe));
     assert_eq!(
         find_blaze_binary_at(Some(&bin), None, None),
         crate::host::which_lookup_at("blaze", crate::host::DEFAULT_EXEC_PATH, &bin),
     );
-    fs::remove_dir_all(root).unwrap();
+    if let Err(error) = fs::remove_dir_all(root) {
+        panic!("remove test directory: {error}");
+    }
 }
 
 #[cfg(test)]

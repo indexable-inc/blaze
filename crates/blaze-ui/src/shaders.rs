@@ -236,7 +236,7 @@ const fn entry(
 }
 
 pub mod ui_sdf_vs {
-    use super::*;
+    use super::{InstanceIndex, Pod16, Pod80, SdfVaryings, VertexIndex, entry};
     use gpu::{Output, Param};
 
     pub const PARAMS: [gpu::ParamDesc; 4] = match gpu::layout(
@@ -262,7 +262,7 @@ pub mod ui_sdf_vs {
 }
 
 pub mod ui_sdf_fs {
-    use super::*;
+    use super::{Pod32, SdfVaryings, Vec4, entry};
     use gpu::{Output, Param};
 
     pub const PARAMS: [gpu::ParamDesc; 2] = match gpu::layout(
@@ -285,7 +285,7 @@ pub mod ui_sdf_fs {
 }
 
 pub mod ui_glyph_vs {
-    use super::*;
+    use super::{GlyphVaryings, InstanceIndex, Pod16, Pod64, VertexIndex, entry};
     use gpu::{Output, Param};
 
     pub const PARAMS: [gpu::ParamDesc; 4] = match gpu::layout(
@@ -311,7 +311,7 @@ pub mod ui_glyph_vs {
 }
 
 pub mod ui_glyph_fs {
-    use super::*;
+    use super::{GlyphVaryings, Pod32, Sampler, Texture2d, Vec4, entry};
     use gpu::{Output, Param};
 
     pub const PARAMS: [gpu::ParamDesc; 4] = match gpu::layout(

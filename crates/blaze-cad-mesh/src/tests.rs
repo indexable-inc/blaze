@@ -32,7 +32,36 @@ use crate::vecs::guard;
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::geom::{D3, P3, add, distance, dot, length, narrow, scale, sub, tri_normal, trunc_i64, unit, wide};
-use crate::*;
+use crate::{
+    Aabb, AcmrOpts, BakeNormalOpts, BakePlant, BakeSurfaceOpts, COS_32_DEGREES, CacheOpts, CanonOpts, CheckOpts,
+    ClusterCaps, ClusterOpts, ClusterPlant, Columns, ContourPlant, CreaseProfileOpts, DecimateError, DecimateOpts,
+    DecimatePlant, Decimated, DecomposeOpts, Defect, FeatureProtect, FeatureRegion, FeatureZone, FetchOpts, Hull,
+    HullError, HullOpts, HullPlant, LodOpts, MaterialRole, MeshDigest, MeshError, MeshLimits, MeshOpts, MeshView,
+    OCT16_BOUND, OCT8_BOUND, PartId, PieceCache, PieceCacheOpts, ProjectUvOpts, Projection, QuantOpts, QuantPlant,
+    RedistanceOpts, RedistancePlant, ShadeOpts, Soup, Source, Stop, TangentOpts, Target, TriId, Twins, UvAxis,
+    UvError, UvGrainAxis, UvMapped, UvMode, UvOpts, UvPlant, UvProjectPlant, Verified, VertexId, VertexPair,
+    WeldOpts, Within, acmr, attach_tangents, attach_tangents_planted, auto_grid, bake_sdf_normal_map,
+    bake_sdf_surface, bake_sdf_surface_planted, bounds, canonical, clusters_planted, compute_tangents, contour,
+    convex_hull, convex_hull_planted, crease_profile, decimate, decimate_planted, decode_oct16, decode_oct8,
+    decompose, encode_oct16, encode_oct8, lod_chain, mass_properties, measure, mesh, mesh_cached, mesh_planted,
+    optimize_vertex_cache, optimize_vertex_fetch, project_uvs, project_uvs_planted, quantize_positions,
+    quantize_positions_planted, shade, solve_redistance_planted, topology, unwrap_uvs, unwrap_uvs_planted,
+    vertex_normals, weld,
+};
+
+#[track_caller]
+fn ok<T, E: fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(value: Option<T>, context: &str) -> T {
+    let Some(value) = value else { panic!("{context}") };
+    value
+}
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 fn heap() -> Alloc<'static> {
@@ -41,7 +70,7 @@ fn heap() -> Alloc<'static> {
 
 fn harness(e: impl fmt::Debug) -> Broken<MeshBroken> {
     let mut text = Default::default();
-    fmt::write(&mut text, format_args!("{e:?}")).expect("format harness failure");
+    ok(fmt::write(&mut text, format_args!("{e:?}")), "format harness failure");
     Broken::Harness(text)
 }
 
@@ -83,7 +112,7 @@ fn entry<K: Ord + Copy, V>(map: &mut cap::BTreeMap<K, V>, key: K, init: impl FnO
         let previous = with alloc = heap() { map.insert(key, init()) };
         assert!(previous.is_none());
     }
-    map.get_mut(&key).expect("inserted test entry")
+    some(map.get_mut(&key), "inserted test entry")
 }
 
 struct Message(Fixture<cap::String>);
@@ -103,7 +132,7 @@ impl fmt::Debug for Message {
 
 fn message(args: fmt::Arguments<'_>) -> Message {
     let mut out = Message(fixture(cap::String::new()));
-    fmt::write(&mut out, args).expect("format oracle failure");
+    ok(fmt::write(&mut out, args), "format oracle failure");
     out
 }
 
@@ -736,18 +765,19 @@ fn unused_positions_do_not_move_mass_or_cylindrical_uv_origins() {
 
     let mut soup = SoupBuf::default();
     box_soup(&mut soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n: 1, part: 0, top: TopRoles::Uniform });
-    let mut mesh = soup.weld(Twins::Keep).unwrap();
-    let expected = mass_properties(&verify(mesh.view().unwrap()).unwrap());
+    let mut mesh = ok(soup.weld(Twins::Keep), "weld");
+    let original = ok(mesh.view(), "original view");
+    let expected = mass_properties(&ok(verify(original), "verify"));
     let mode = UvMode::Cylindrical { axis: UvAxis::Z, radius: Length::m(1.0), tile_size: Length::m(1.0) };
     let opts = ProjectUvOpts { mode, alloc: heap(), scratch: heap() };
-    let projected = project_uvs(&mesh.view().unwrap(), opts).unwrap();
+    let projected = ok(project_uvs(&original, opts), "project_uvs");
     with alloc = heap() { mesh.positions.push([1e20; 3]) };
     with alloc = heap() { mesh.normals.push([0.0, 0.0, 1.0]) };
-    let view = mesh.view().unwrap();
+    let view = ok(mesh.view(), "view");
     assert_eq!(bounds(&view).max, [1e20; 3]);
     assert_eq!(measure::surface_bounds(&view).max, [1.0; 3]);
-    assert_eq!(mass_properties(&verify(view).unwrap()), expected);
-    assert_eq!(project_uvs(&view, opts).unwrap().view().uvs(), projected.view().uvs());
+    assert_eq!(mass_properties(&ok(verify(view), "verify")), expected);
+    assert_eq!(ok(project_uvs(&view, opts), "project_uvs").view().uvs(), projected.view().uvs());
 }
 
 #[test]
@@ -1523,9 +1553,9 @@ fn zero_quantization_scale_always_has_zero_codes() {
         normals: copies([0.0, 0.0, 1.0], 2),
         ..Built::default()
     };
-    let view = mesh.view().unwrap();
+    let view = ok(mesh.view(), "view");
     for within in [Within::OwnBounds, Within::Box(bounds(&view))] {
-        let q = guard(quantize_positions(&view, QuantOpts { within, alloc: heap() }).unwrap(), heap());
+        let q = guard(ok(quantize_positions(&view, QuantOpts { within, alloc: heap() }), "quantize_positions"), heap());
         assert_eq!(q.dequantize.scale, [0.0, f32::from_bits(1), 0.0]);
         assert_eq!(q.values[1], [0, u16::MAX, 0]);
         let mut node = q.dequantize;
@@ -2032,15 +2062,14 @@ fn simplifying_a_rounded_trapezoid_keeps_its_triangles_well_conditioned() {
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
     let points = [[-16.0, -1.0], [14.8, -1.0], [18.1, 0.9], [-17.2, 0.9]].map(|p| p.map(Length::mm));
-    let profile = g.profile(ProfileOpts { profile: Profile::Polygon { points: &points }, .. }).expect("trapezoid");
-    let prism = g.extrude(profile, ExtrudeOpts { height: Length::mm(76.8), .. }).expect("extrude");
-    let rounded = g.grow(prism, OffsetOpts { by: Length::mm(0.6), .. }).expect("round");
-    let tape = compile(&g, rounded.id(), CompileOpts { alloc: heap(), .. }).expect("compile");
+    let profile = ok(g.profile(ProfileOpts { profile: Profile::Polygon { points: &points }, .. }), "trapezoid");
+    let prism = ok(g.extrude(profile, ExtrudeOpts { height: Length::mm(76.8), .. }), "extrude");
+    let rounded = ok(g.grow(prism, OffsetOpts { by: Length::mm(0.6), .. }), "round");
+    let tape = ok(compile(&g, rounded.id(), CompileOpts { alloc: heap(), .. }), "compile");
     let tolerance = Length::mm(0.16);
     let grid = auto_grid(&tape.aabb(), tolerance, None);
-    let input = mesh(&tape, MeshOpts { tolerance, piece: grid.piece, feature: grid.feature, alloc: heap(), scratch: heap(), .. })
-        .expect("mesh");
-    let result = simplified(input.verified(), Target::Error(tolerance), NoPlant).expect("decimate");
+    let input = ok(mesh(&tape, MeshOpts { tolerance, piece: grid.piece, feature: grid.feature, alloc: heap(), scratch: heap(), .. }), "mesh");
+    let result = ok(simplified(input.verified(), Target::Error(tolerance), NoPlant), "decimate");
     let output = result.mesh.view();
     assert!(output.triangle_count() < input.mesh.view().triangle_count());
     for view in [input.mesh.view(), output] {
@@ -2062,14 +2091,14 @@ fn target_budget_enforces_triangle_cap_and_error_ceiling() {
     use blaze_cad_field::{CompileOpts, Graph, GraphOpts, SphereOpts, compile};
     use blaze_units::Length;
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let s = g.sphere(SphereOpts { radius: Length::mm(40.0), .. }).expect("sphere");
-    let t = compile(&g, s.id(), CompileOpts { alloc: heap(), .. }).expect("compile");
-    let meshed = mesh(&t, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(0.5), .. }).expect("mesh");
+    let s = ok(g.sphere(SphereOpts { radius: Length::mm(40.0), .. }), "sphere");
+    let t = ok(compile(&g, s.id(), CompileOpts { alloc: heap(), .. }), "compile");
+    let meshed = ok(mesh(&t, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(0.5), .. }), "mesh");
     let orig = meshed.mesh.view().triangle_count();
     assert!(orig > 400, "sphere should mesh to > 400 tris, got {orig}");
 
     // 1) Budget of 160 tris with no ceiling: reaches <= 160 tris and preserves Verified proof.
-    let d1 = decimate(
+    let d1 = ok(decimate(
         Source::Verified(meshed.verified()),
         DecimateOpts {
             target: Target::Budget { error: Length::mm(0.2), max_triangles: 160, max_error: None },
@@ -2079,8 +2108,7 @@ fn target_budget_enforces_triangle_cap_and_error_ceiling() {
             scratch: heap(),
             ..
         },
-    )
-    .expect("budget decimate");
+    ), "budget decimate");
     assert_eq!(d1.stop, Stop::Reached);
     assert!(d1.mesh.view().triangle_count() <= 160);
     assert!(d1.verified().is_some());
@@ -2088,7 +2116,7 @@ fn target_budget_enforces_triangle_cap_and_error_ceiling() {
     // 2) Impossible budget of 20 tris with tight 0.6 mm error ceiling: stops at ErrorCeiling and
     // keeps error_bound <= 0.6 mm + 1 nm!
     let ceiling = Length::mm(0.6);
-    let d2 = decimate(
+    let d2 = ok(decimate(
         Source::Verified(meshed.verified()),
         DecimateOpts {
             target: Target::Budget { error: Length::mm(0.1), max_triangles: 20, max_error: Some(ceiling) },
@@ -2098,8 +2126,7 @@ fn target_budget_enforces_triangle_cap_and_error_ceiling() {
             scratch: heap(),
             ..
         },
-    )
-    .expect("ceiling decimate");
+    ), "ceiling decimate");
     assert_eq!(d2.stop, Stop::ErrorCeiling, "expected ErrorCeiling, got {:?}", d2.stop);
     assert!(d2.mesh.view().triangle_count() > 20);
     assert!(d2.error_bound <= ceiling + Length::nm(1), "error {:?} exceeded ceiling {:?}", d2.error_bound, ceiling);
@@ -2112,36 +2139,35 @@ fn topology_counts_exact_holes_and_crease_profile_detects_bevels() {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
 
     // Solid box -> genus 0, sharp creases, ~0 bevel edges.
-    let plate = g.cuboid(BoxOpts { size: [Length::mm(80.0), Length::mm(50.0), Length::mm(12.0)], .. }).expect("plate");
-    let t_box = compile(&g, plate.id(), CompileOpts { alloc: heap(), .. }).expect("compile box");
-    let m_box = mesh(&t_box, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.0), .. }).expect("mesh box");
-    let topo_box = topology(&m_box.mesh.view(), heap()).expect("topo box");
+    let plate = ok(g.cuboid(BoxOpts { size: [Length::mm(80.0), Length::mm(50.0), Length::mm(12.0)], .. }), "plate");
+    let t_box = ok(compile(&g, plate.id(), CompileOpts { alloc: heap(), .. }), "compile box");
+    let m_box = ok(mesh(&t_box, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.0), .. }), "mesh box");
+    let topo_box = ok(topology(&m_box.mesh.view(), heap()), "topo box");
     assert_eq!(topo_box.components, 1);
     assert_eq!(topo_box.open_edges, 0);
     assert_eq!(topo_box.non_manifold_edges, 0);
     assert_eq!(topo_box.genus, Some(0), "solid box must have genus 0, got {topo_box:?}");
 
     // Plate with TWO through-holes -> genus 2!
-    let h1 = g.cylinder(CylinderOpts { radius: Length::mm(8.0), height: Length::mm(30.0), .. }).expect("h1");
-    let h1 = g.place(h1, Placement::shift(Length::mm(-18.0), Length::ZERO, Length::ZERO)).expect("p1");
-    let h2 = g.cylinder(CylinderOpts { radius: Length::mm(8.0), height: Length::mm(30.0), .. }).expect("h2");
-    let h2 = g.place(h2, Placement::shift(Length::mm(18.0), Length::ZERO, Length::ZERO)).expect("p2");
-    let holes = g.union(h1, h2).expect("holes");
-    let holed = g.difference(plate, holes).expect("holed");
-    let t_holed = compile(&g, holed.id(), CompileOpts { alloc: heap(), .. }).expect("compile holed");
-    let m_holed = mesh(&t_holed, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.0), .. }).expect("mesh holed");
-    let topo_holed = topology(&m_holed.mesh.view(), heap()).expect("topo holed");
+    let h1 = ok(g.cylinder(CylinderOpts { radius: Length::mm(8.0), height: Length::mm(30.0), .. }), "h1");
+    let h1 = ok(g.place(h1, Placement::shift(Length::mm(-18.0), Length::ZERO, Length::ZERO)), "p1");
+    let h2 = ok(g.cylinder(CylinderOpts { radius: Length::mm(8.0), height: Length::mm(30.0), .. }), "h2");
+    let h2 = ok(g.place(h2, Placement::shift(Length::mm(18.0), Length::ZERO, Length::ZERO)), "p2");
+    let holes = ok(g.union(h1, h2), "holes");
+    let holed = ok(g.difference(plate, holes), "holed");
+    let t_holed = ok(compile(&g, holed.id(), CompileOpts { alloc: heap(), .. }), "compile holed");
+    let m_holed = ok(mesh(&t_holed, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.0), .. }), "mesh holed");
+    let topo_holed = ok(topology(&m_holed.mesh.view(), heap()), "topo holed");
     assert_eq!(topo_holed.components, 1);
     assert_eq!(topo_holed.genus, Some(2), "plate with 2 through-holes must have genus 2, got {topo_holed:?}");
 
     // Rounded/beveled box vs sharp box: crease_profile sees bevel edges on the rounded box.
-    let rounded = g
-        .cuboid(BoxOpts { size: [Length::mm(60.0); 3], round: Length::mm(8.0), .. })
-        .expect("rounded");
-    let t_rnd = compile(&g, rounded.id(), CompileOpts { alloc: heap(), .. }).expect("compile rounded");
-    let m_rnd = mesh(&t_rnd, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(0.8), .. }).expect("mesh rounded");
-    let prof_sharp = crease_profile(&m_box.mesh.view(), CreaseProfileOpts { scratch: heap(), .. }).expect("prof sharp");
-    let prof_rnd = crease_profile(&m_rnd.mesh.view(), CreaseProfileOpts { scratch: heap(), .. }).expect("prof rnd");
+    let rounded = ok(g
+        .cuboid(BoxOpts { size: [Length::mm(60.0); 3], round: Length::mm(8.0), .. }), "rounded");
+    let t_rnd = ok(compile(&g, rounded.id(), CompileOpts { alloc: heap(), .. }), "compile rounded");
+    let m_rnd = ok(mesh(&t_rnd, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(0.8), .. }), "mesh rounded");
+    let prof_sharp = ok(crease_profile(&m_box.mesh.view(), CreaseProfileOpts { scratch: heap(), .. }), "prof sharp");
+    let prof_rnd = ok(crease_profile(&m_rnd.mesh.view(), CreaseProfileOpts { scratch: heap(), .. }), "prof rnd");
     assert!(prof_sharp.sharp_edge_length > Length::mm(100.0), "sharp box must have sharp creases");
     assert!(prof_rnd.bevel_edge_length > Length::mm(50.0), "rounded box must have bevel edges, got {prof_rnd:?}");
 }
@@ -2170,26 +2196,24 @@ fn feature_zone_refines_locally_updates_cache_keys_and_protects_decimation() {
     // +X end refines locally there (more triangles inside +X than -X) and produces distinct
     // RegionKeys on zoned pieces while untouched -X pieces keep their cached keys.
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let bar = g
-        .cuboid(BoxOpts { size: [Length::mm(160.0), Length::mm(40.0), Length::mm(40.0)], round: Length::mm(8.0), .. })
-        .expect("bar");
-    let tape = compile(&g, bar.id(), CompileOpts { alloc: heap(), .. }).expect("compile");
+    let bar = ok(g
+        .cuboid(BoxOpts { size: [Length::mm(160.0), Length::mm(40.0), Length::mm(40.0)], round: Length::mm(8.0), .. }), "bar");
+    let tape = ok(compile(&g, bar.id(), CompileOpts { alloc: heap(), .. }), "compile");
     let grid = auto_grid(&tape.aabb(), Length::mm(1.2), None);
 
     let mut cache = PieceCache::new(PieceCacheOpts { alloc: heap(), .. });
-    let plain = mesh_cached(
+    let plain = ok(mesh_cached(
         &tape,
         MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.2), piece: grid.piece, feature: grid.feature, .. },
         &mut cache,
-    )
-    .expect("plain mesh");
+    ), "plain mesh");
 
     let right_end = FeatureRegion::Box(Aabb3::new(Vec3::new(0.04, -0.03, -0.03), Vec3::new(0.09, 0.03, 0.03)));
     let mut zone = FeatureZone::new(right_end, FeatureProtect::Pinned);
     zone.max_error = Some(Length::mm(0.25));
     let zones = [zone];
 
-    let zoned = mesh_cached(
+    let zoned = ok(mesh_cached(
         &tape,
         MeshOpts {
             alloc: heap(),
@@ -2201,8 +2225,7 @@ fn feature_zone_refines_locally_updates_cache_keys_and_protects_decimation() {
             ..
         },
         &mut cache,
-    )
-    .expect("zoned mesh");
+    ), "zoned mesh");
 
     // Zoned mesh is watertight (Verified) even when sharing `cache` with a coarser `plain` run,
     // and preserves extra detail inside the +X zone.
@@ -2219,7 +2242,7 @@ fn feature_zone_refines_locally_updates_cache_keys_and_protects_decimation() {
     let mut zone2 = FeatureZone::new(right_end_shifted, FeatureProtect::Pinned);
     zone2.max_error = Some(Length::mm(0.25));
     let zones2 = [zone2];
-    let zoned2 = mesh_cached(
+    let zoned2 = ok(mesh_cached(
         &tape,
         MeshOpts {
             alloc: heap(),
@@ -2231,14 +2254,13 @@ fn feature_zone_refines_locally_updates_cache_keys_and_protects_decimation() {
             ..
         },
         &mut cache,
-    )
-    .expect("shifted zoned mesh");
+    ), "shifted zoned mesh");
     assert!(zoned2.stats.reused > 0, "untouched pieces should reuse PieceCache: {:?}", zoned2.stats);
     assert!(zoned2.stats.recomputed > 0, "shifted zone pieces must recompute: {:?}", zoned2.stats);
 
     // 3) Protected decimation: under a tight budget, the Pinned +X end retains strictly more
     // triangles than the symmetrically identical unprotected -X end!
-    let dec = decimate(
+    let dec = ok(decimate(
         Source::Verified(zoned.verified()),
         DecimateOpts {
             target: Target::Budget { error: Length::mm(1.2), max_triangles: 140, max_error: None },
@@ -2248,8 +2270,7 @@ fn feature_zone_refines_locally_updates_cache_keys_and_protects_decimation() {
             alloc: heap(),
             scratch: heap(),
         },
-    )
-    .expect("zoned decimate");
+    ), "zoned decimate");
     let v = dec.mesh.view();
     let pos = v.positions();
     let mut left_tris = 0u32;
@@ -2462,31 +2483,30 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
     // 1) Subdivided box with marked creases.
     let mut box_soup_buf = SoupBuf::default();
     box_soup(&mut box_soup_buf, &BoxSpec { lo: [-0.5; 3], hi: [0.5; 3], n: 4, part: 0, top: TopRoles::Uniform });
-    let mut box_mesh = box_soup_buf.weld(Twins::Keep).expect("weld box");
+    let mut box_mesh = ok(box_soup_buf.weld(Twins::Keep), "weld box");
     mark_box_edges(&mut box_mesh, [-0.5; 3], [0.5; 3]);
 
     // 2) Curved contoured cylinder.
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let cyl = g
-        .cylinder(CylinderOpts { radius: Length::mm(30.0), height: Length::mm(80.0), .. })
-        .expect("cylinder");
-    let cyl_tape = compile(&g, cyl.id(), CompileOpts { alloc: heap(), .. }).expect("compile cyl");
-    let cyl_meshed = mesh(&cyl_tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.2), .. }).expect("mesh cyl");
+    let cyl = ok(g
+        .cylinder(CylinderOpts { radius: Length::mm(30.0), height: Length::mm(80.0), .. }), "cylinder");
+    let cyl_tape = ok(compile(&g, cyl.id(), CompileOpts { alloc: heap(), .. }), "compile cyl");
+    let cyl_meshed = ok(mesh(&cyl_tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.2), .. }), "mesh cyl");
 
     // 3) Curved contoured sphere.
-    let sph = g.sphere(SphereOpts { radius: Length::mm(40.0), .. }).expect("sphere");
-    let sph_tape = compile(&g, sph.id(), CompileOpts { alloc: heap(), .. }).expect("compile sph");
-    let sph_meshed = mesh(&sph_tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.2), .. }).expect("mesh sph");
+    let sph = ok(g.sphere(SphereOpts { radius: Length::mm(40.0), .. }), "sphere");
+    let sph_tape = ok(compile(&g, sph.id(), CompileOpts { alloc: heap(), .. }), "compile sph");
+    let sph_meshed = ok(mesh(&sph_tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.2), .. }), "mesh sph");
 
     // 4) Multi-material box with per-vertex colours.
     let mut mm_soup = SoupBuf::default();
     box_soup(&mut mm_soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n: 4, part: 0, top: TopRoles::Halves });
-    let mm_mesh = mm_soup.weld(Twins::Keep).expect("weld multi-material box");
+    let mm_mesh = ok(mm_soup.weld(Twins::Keep), "weld multi-material box");
     let channel = |step| (0u8..251).cycle().step_by(step);
     let mm_colours: Buffer<[u8; 4]> = buffer(channel(1).zip(channel(7)).zip(channel(13))
         .take(mm_mesh.positions.len())
         .map(|((r, g), b)| [r, g, b, 255]));
-    let mm_view = MeshView::new(Columns {
+    let mm_view = ok(MeshView::new(Columns {
         positions: &mm_mesh.positions,
         normals: &mm_mesh.normals,
         tangents: &[],
@@ -2496,10 +2516,9 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
         parts: &mm_mesh.parts,
         roles: &mm_mesh.roles,
         creases: &mm_mesh.creases,
-    })
-    .expect("mm_view");
+    }), "mm_view");
 
-    let box_v = box_mesh.view().expect("box_v");
+    let box_v = ok(box_mesh.view(), "box_v");
     let cyl_v = cyl_meshed.mesh.view();
     let sph_v = sph_meshed.mesh.view();
     let cases: [(&str, MeshView<'_>, bool); 4] = [
@@ -2510,8 +2529,8 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
     ];
 
     for (name, view, has_colours) in cases {
-        let m1 = unwrap_uvs(&view, UvOpts { alloc: heap(), scratch: heap(), .. }).expect(name);
-        let m2 = unwrap_uvs(&view, UvOpts { alloc: heap(), scratch: heap(), .. }).expect(name);
+        let m1 = ok(unwrap_uvs(&view, UvOpts { alloc: heap(), scratch: heap(), .. }), name);
+        let m2 = ok(unwrap_uvs(&view, UvOpts { alloc: heap(), scratch: heap(), .. }), name);
 
         // Non-overlap, UV bounds, and orthonormal tangent frame invariants.
         check_uv_and_tangents(&m1, 4, 1024).unwrap_or_else(|e| panic!("{name} uv oracle failed: {e:?}"));
@@ -2523,8 +2542,8 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
         assert_eq!(m1.atlas_utilization.to_bits(), m2.atlas_utilization.to_bits(), "{name} utilization must be identical");
 
         // Standalone compute_tangents agrees bit-for-bit with unwrap_uvs's tangents.
-        let standalone = guard(compute_tangents(&m1.mesh.view(), heap(), heap()).expect("compute_tangents"), heap());
-        let embedded = m1.mesh.view().tangents().expect("embedded tangents");
+        let standalone = guard(ok(compute_tangents(&m1.mesh.view(), heap(), heap()), "compute_tangents"), heap());
+        let embedded = some(m1.mesh.view().tangents(), "embedded tangents");
         assert_eq!(standalone.len(), embedded.len());
         for (i, (a, b)) in standalone.iter().zip(embedded.iter()).enumerate() {
             for k in 0..4 {
@@ -2539,22 +2558,20 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
         }
 
         // UVs, tangents, colours, roles, parts, and creases survive vertex-cache + vertex-fetch opt.
-        let before_unordered = MeshDigest::of_unordered(&m1.mesh.view(), heap()).expect("unordered before");
-        let cached = optimize_vertex_cache(&m1.mesh.view(), CacheOpts { cache_size: 32, alloc: heap(), scratch: heap() })
-            .expect("optimize_vertex_cache");
-        let fetched = optimize_vertex_fetch(&cached.view(), FetchOpts { alloc: heap(), scratch: heap() })
-            .expect("optimize_vertex_fetch");
+        let before_unordered = ok(MeshDigest::of_unordered(&m1.mesh.view(), heap()), "unordered before");
+        let cached = ok(optimize_vertex_cache(&m1.mesh.view(), CacheOpts { cache_size: 32, alloc: heap(), scratch: heap() }), "optimize_vertex_cache");
+        let fetched = ok(optimize_vertex_fetch(&cached.view(), FetchOpts { alloc: heap(), scratch: heap() }), "optimize_vertex_fetch");
         assert!(fetched.view().uvs().is_some(), "{name} lost uvs in optimize_vertex_fetch");
         assert!(fetched.view().tangents().is_some(), "{name} lost tangents in optimize_vertex_fetch");
         if has_colours {
             assert!(fetched.view().colours().is_some(), "{name} lost colours in optimize_vertex_fetch");
         }
-        let after_unordered = MeshDigest::of_unordered(&fetched.view(), heap()).expect("unordered after");
+        let after_unordered = ok(MeshDigest::of_unordered(&fetched.view(), heap()), "unordered after");
         assert_eq!(before_unordered, after_unordered, "{name} attributes/roles drifted across cache+fetch opt");
     }
 
     // Error paths: empty mesh and bad atlas size.
-    let empty_v = MeshView::new(Columns {
+    let empty_v = ok(MeshView::new(Columns {
         positions: &[],
         normals: &[],
         tangents: &[],
@@ -2564,13 +2581,15 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
         parts: &[],
         roles: &[],
         creases: &[],
-    })
-    .expect("empty view");
-    assert_eq!(unwrap_uvs(&empty_v, UvOpts { alloc: heap(), scratch: heap(), .. }).unwrap_err(), UvError::EmptyMesh);
-    assert_eq!(
-        unwrap_uvs(&box_v, UvOpts { alloc: heap(), scratch: heap(), atlas_size: 0, .. }).unwrap_err(),
-        UvError::BadAtlasSize { size: 0 }
-    );
+    }), "empty view");
+    assert!(matches!(
+        unwrap_uvs(&empty_v, UvOpts { alloc: heap(), scratch: heap(), .. }),
+        Err(UvError::EmptyMesh)
+    ));
+    assert!(matches!(
+        unwrap_uvs(&box_v, UvOpts { alloc: heap(), scratch: heap(), atlas_size: 0, .. }),
+        Err(UvError::BadAtlasSize { size: 0 })
+    ));
 }
 
 #[test]
@@ -2590,9 +2609,9 @@ fn multi_material_shell_roles_survive_simplification_and_cache_opt() {
     // - Role 0: x in [0.25, 1.0] on +z (1.5 m^2) + all other 5 faces (20.0 m^2) = 21.5 m^2
     let mut soup = SoupBuf::default();
     box_soup(&mut soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n: 8, part: 0, top: TopRoles::ThreeBands });
-    let shell = soup.weld(Twins::Keep).expect("weld shell");
-    let shell_view = shell.view().expect("shell_view");
-    let verified = verify(shell_view).expect("shell verified");
+    let shell = ok(soup.weld(Twins::Keep), "weld shell");
+    let shell_view = ok(shell.view(), "shell_view");
+    let verified = ok(verify(shell_view), "shell verified");
     assert_eq!(verified.proof().components(), 1, "must be one continuous shell");
 
     let role_areas = |v: &MeshView<'_>| -> [f64; 3] {
@@ -2607,7 +2626,7 @@ fn multi_material_shell_roles_survive_simplification_and_cache_opt() {
     };
 
     // 1) Decimate the continuous shell aggressively: flat interiors collapse while role borders stay sharp!
-    let dec = decimate(
+    let dec = ok(decimate(
         Source::Verified(verified),
         DecimateOpts {
             target: Target::Error(Length::mm(1.0)),
@@ -2617,8 +2636,7 @@ fn multi_material_shell_roles_survive_simplification_and_cache_opt() {
             scratch: heap(),
             ..
         },
-    )
-    .expect("decimate multi-material shell");
+    ), "decimate multi-material shell");
     assert!(dec.verified().is_some(), "decimated multi-material shell must remain Verified");
     assert!(
         dec.mesh.view().triangle_count() < shell_view.triangle_count() / 4,
@@ -2647,23 +2665,21 @@ fn multi_material_shell_roles_survive_simplification_and_cache_opt() {
     }
 
     // 2) Pass through shade -> unwrap_uvs -> optimize_vertex_cache -> optimize_vertex_fetch.
-    let shaded = shade(&dv, ShadeOpts { cos_crease: COS_32_DEGREES, alloc: heap(), scratch: heap() }).expect("shade");
-    let unwrapped = unwrap_uvs(&shaded.view(), UvOpts { alloc: heap(), scratch: heap(), .. }).expect("unwrap_uvs");
-    check_uv_and_tangents(&unwrapped, 4, 1024).expect("uv oracle on multi-material shell");
+    let shaded = ok(shade(&dv, ShadeOpts { cos_crease: COS_32_DEGREES, alloc: heap(), scratch: heap() }), "shade");
+    let unwrapped = ok(unwrap_uvs(&shaded.view(), UvOpts { alloc: heap(), scratch: heap(), .. }), "unwrap_uvs");
+    ok(check_uv_and_tangents(&unwrapped, 4, 1024), "uv oracle on multi-material shell");
     assert!(unwrapped.chart_count >= 8, "6 faces with 3 bands on +z must produce >= 8 charts, got {}", unwrapped.chart_count);
 
-    let cached = optimize_vertex_cache(&unwrapped.mesh.view(), CacheOpts { cache_size: 24, alloc: heap(), scratch: heap() })
-        .expect("optimize_vertex_cache");
-    let fetched = optimize_vertex_fetch(&cached.view(), FetchOpts { alloc: heap(), scratch: heap() })
-        .expect("optimize_vertex_fetch");
+    let cached = ok(optimize_vertex_cache(&unwrapped.mesh.view(), CacheOpts { cache_size: 24, alloc: heap(), scratch: heap() }), "optimize_vertex_cache");
+    let fetched = ok(optimize_vertex_fetch(&cached.view(), FetchOpts { alloc: heap(), scratch: heap() }), "optimize_vertex_fetch");
 
     let final_areas = role_areas(&fetched.view());
     assert!((final_areas[0] - 21.5).abs() < 1e-4, "final role 0 area drifted: {}", final_areas[0]);
     assert!((final_areas[1] - 1.5).abs() < 1e-4, "final role 1 area drifted: {}", final_areas[1]);
     assert!((final_areas[2] - 1.0).abs() < 1e-4, "final role 2 area drifted: {}", final_areas[2]);
     assert_eq!(
-        MeshDigest::of_unordered(&unwrapped.mesh.view(), heap()).expect("digest before"),
-        MeshDigest::of_unordered(&fetched.view(), heap()).expect("digest after"),
+        ok(MeshDigest::of_unordered(&unwrapped.mesh.view(), heap()), "digest before"),
+        ok(MeshDigest::of_unordered(&fetched.view(), heap()), "digest after"),
         "cache + fetch optimization must preserve roles, UVs, and tangents exactly"
     );
 
@@ -2672,13 +2688,13 @@ fn multi_material_shell_roles_survive_simplification_and_cache_opt() {
     let groove = FeatureZone::for_groove(region, Length::mm(6.0), Length::mm(2.0), FeatureProtect::Critical);
     assert_eq!(groove.min_feature, Some(Length::mm(2.0)));
     assert_eq!(groove.max_error, Some(Length::mm(0.4)));
-    assert!((groove.min_cos_sq.expect("groove min_cos_sq") - 0.956_772_728_821_300_4).abs() < 1e-12);
+    assert!((some(groove.min_cos_sq, "groove min_cos_sq") - 0.956_772_728_821_300_4).abs() < 1e-12);
     assert_eq!(groove.protect, FeatureProtect::Critical);
 
     let bevel = FeatureZone::for_bevel(region, Length::mm(4.0), FeatureProtect::Pinned);
     assert_eq!(bevel.min_feature, Some(Length::mm(2.0)));
     assert_eq!(bevel.max_error, Some(Length::mm(0.14)));
-    assert!((bevel.min_cos_sq.expect("bevel min_cos_sq") - 0.969_846_310_392_954_2).abs() < 1e-12);
+    assert!((some(bevel.min_cos_sq, "bevel min_cos_sq") - 0.969_846_310_392_954_2).abs() < 1e-12);
     assert_eq!(bevel.protect, FeatureProtect::Pinned);
 
     let seam = FeatureZone::for_seam(region, Length::mm(5.0), Length::mm(2.0));
@@ -2697,20 +2713,17 @@ fn uv_box_metric_and_tangents_orthonormal_with_planted_controls() {
     use blaze_units::Length;
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let s = g
-        .cuboid(BoxOpts { size: [Length::mm(400.0), Length::mm(200.0), Length::mm(100.0)], round: Length::mm(10.0), .. })
-        .unwrap();
-    let tape = compile(&g, s.id(), CompileOpts { alloc: heap(), .. }).unwrap();
+    let s = ok(g
+        .cuboid(BoxOpts { size: [Length::mm(400.0), Length::mm(200.0), Length::mm(100.0)], round: Length::mm(10.0), .. }), "cuboid");
+    let tape = ok(compile(&g, s.id(), CompileOpts { alloc: heap(), .. }), "compile");
     let grid = auto_grid(&tape.aabb(), Length::mm(3.0), None);
-    let meshed = mesh(
+    let meshed = ok(mesh(
         &tape,
         MeshOpts { tolerance: Length::mm(3.0), piece: grid.piece, feature: grid.feature, alloc: heap(), scratch: heap(), .. },
-    )
-    .unwrap();
+    ), "mesh");
 
     let mode = UvMode::BoxMetric { tile_size: Length::m(0.5), grain: UvGrainAxis::Longest };
-    let uvd = project_uvs(&meshed.mesh.view(), ProjectUvOpts { mode, alloc: heap(), scratch: heap() })
-        .expect("project_uvs BoxMetric");
+    let uvd = ok(project_uvs(&meshed.mesh.view(), ProjectUvOpts { mode, alloc: heap(), scratch: heap() }), "project_uvs BoxMetric");
     assert!(uvd.view().uvs().is_some(), "UV column must be populated");
     assert!(
         uvd.view().vertex_count() > meshed.mesh.view().vertex_count(),
@@ -2718,18 +2731,17 @@ fn uv_box_metric_and_tangents_orthonormal_with_planted_controls() {
     );
 
     // Planted control: SkipSeamSplit must NOT increase vertex count across seams.
-    let uvd_planted = project_uvs_planted(
+    let uvd_planted = ok(project_uvs_planted(
         &meshed.mesh.view(),
         ProjectUvOpts { mode, alloc: heap(), scratch: heap() },
         UvProjectPlant::SkipSeamSplit,
-    )
-    .expect("planted uv");
+    ), "planted uv");
     assert!(uvd_planted.view().vertex_count() <= meshed.mesh.view().vertex_count());
 
     // Tangents must be unit length, orthogonal to normals, with handedness ±1.
-    let tanned = attach_tangents(&uvd.view(), TangentOpts { alloc: heap(), scratch: heap() }).expect("attach_tangents");
+    let tanned = ok(attach_tangents(&uvd.view(), TangentOpts { alloc: heap(), scratch: heap() }), "attach_tangents");
     let v = tanned.view();
-    let tangents = v.tangents().expect("tangents present");
+    let tangents = some(v.tangents(), "tangents present");
     let normals = v.normals();
     for (t, n) in tangents.iter().zip(normals.iter()) {
         let len = length([f64::from(t[0]), f64::from(t[1]), f64::from(t[2])]);
@@ -2742,10 +2754,9 @@ fn uv_box_metric_and_tangents_orthonormal_with_planted_controls() {
 
     // Planted control: FlipHandedness flips sign of w on vertices with non-degenerate UVs.
     let tanned_flipped =
-        attach_tangents_planted(&uvd.view(), TangentOpts { alloc: heap(), scratch: heap() }, UvProjectPlant::FlipHandedness)
-            .expect("flipped tangents");
+        ok(attach_tangents_planted(&uvd.view(), TangentOpts { alloc: heap(), scratch: heap() }, UvProjectPlant::FlipHandedness), "flipped tangents");
     let mut flipped_count = 0usize;
-    for (a, b) in tangents.iter().zip(tanned_flipped.view().tangents().unwrap().iter()) {
+    for (a, b) in tangents.iter().zip(some(tanned_flipped.view().tangents(), "flipped tangents").iter()) {
         if (a[3] + b[3]).abs() < 1e-6 {
             flipped_count += 1;
         }
@@ -2759,11 +2770,11 @@ fn sdf_normal_bake_places_positive_bitangent_in_top_uv_row() {
     use blaze_units::Length;
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let cube = g.cuboid(BoxOpts { size: [Length::m(2.0); 3], .. }).unwrap();
-    let tape = compile(&g, cube.id(), CompileOpts { alloc: heap(), .. }).unwrap();
+    let cube = ok(g.cuboid(BoxOpts { size: [Length::m(2.0); 3], .. }), "cuboid");
+    let tape = ok(compile(&g, cube.id(), CompileOpts { alloc: heap(), .. }), "compile");
     // The field gradient is +Y, the bitangent of this +Z patch. Only the
     // upper-left texel centre of a 2x2 texture lies inside the UV triangle.
-    let view = MeshView::new(Columns {
+    let view = ok(MeshView::new(Columns {
         positions: &[[0.0, 1.0, 0.0], [0.25, 1.0, 0.0], [0.0, 1.125, 0.0]],
         normals: &[[0.0, 0.0, 1.0]; 3],
         tangents: &[[1.0, 0.0, 0.0, 1.0]; 3],
@@ -2773,10 +2784,10 @@ fn sdf_normal_bake_places_positive_bitangent_in_top_uv_row() {
         parts: &[PartId(0)],
         roles: &[MaterialRole(0)],
         creases: &[],
-    }).unwrap();
-    let image = guard(bake_sdf_normal_map(&view, &tape, BakeNormalOpts {
+    }), "MeshView::new");
+    let image = guard(ok(bake_sdf_normal_map(&view, &tape, BakeNormalOpts {
         width: 2, height: 2, max_snap: Length::ZERO, snap_steps: 0, gutter_px: 0, alloc: heap(), scratch: heap(), ..
-    }).unwrap(), heap());
+    }), "bake_sdf_normal_map"), heap());
     assert_eq!(image.covered_texels, 1);
     assert_eq!(&image.pixels[..4], &[128, 255, 128, 255]);
     assert_eq!(&image.pixels[8..12], &[128, 128, 255, 255]);
@@ -2789,22 +2800,19 @@ fn bake_sdf_surface_and_normal_map_distinguish_curvature_ao_and_bevels() {
 
     // L-shaped bracket: has both an outer convex corner and an inner 90° concave crevice!
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let leg_a = g
-        .cuboid(BoxOpts { size: [Length::mm(200.0), Length::mm(60.0), Length::mm(60.0)], round: Length::mm(6.0), .. })
-        .unwrap();
-    let leg_b = g
-        .cuboid(BoxOpts { size: [Length::mm(60.0), Length::mm(200.0), Length::mm(60.0)], round: Length::mm(6.0), .. })
-        .unwrap();
-    let leg_b = g.place(leg_b, Placement::shift(Length::mm(-70.0), Length::mm(70.0), Length::ZERO)).unwrap();
-    let bracket = g.union(leg_a, leg_b).unwrap();
-    let tape = compile(&g, bracket.id(), CompileOpts { alloc: heap(), .. }).unwrap();
+    let leg_a = ok(g
+        .cuboid(BoxOpts { size: [Length::mm(200.0), Length::mm(60.0), Length::mm(60.0)], round: Length::mm(6.0), .. }), "cuboid");
+    let leg_b = ok(g
+        .cuboid(BoxOpts { size: [Length::mm(60.0), Length::mm(200.0), Length::mm(60.0)], round: Length::mm(6.0), .. }), "cuboid");
+    let leg_b = ok(g.place(leg_b, Placement::shift(Length::mm(-70.0), Length::mm(70.0), Length::ZERO)), "place");
+    let bracket = ok(g.union(leg_a, leg_b), "union");
+    let tape = ok(compile(&g, bracket.id(), CompileOpts { alloc: heap(), .. }), "compile");
 
     let grid = auto_grid(&tape.aabb(), Length::mm(3.0), None);
-    let meshed = mesh(
+    let meshed = ok(mesh(
         &tape,
         MeshOpts { tolerance: Length::mm(3.0), piece: grid.piece, feature: grid.feature, alloc: heap(), scratch: heap(), .. },
-    )
-    .unwrap();
+    ), "mesh");
 
     let bracket_surface = || BakeSurfaceOpts {
         ao_radius: Length::mm(60.0),
@@ -2814,12 +2822,12 @@ fn bake_sdf_surface_and_normal_map_distinguish_curvature_ao_and_bevels() {
         scratch: heap(),
         ..
     };
-    let baked = bake_sdf_surface(&meshed.mesh.view(), &tape, bracket_surface()).expect("bake_sdf_surface");
-    let cols = baked.view().colours().expect("baked COLOR_0 present");
-    let min_ao = cols.iter().map(|c| c[0]).min().unwrap();
-    let max_ao = cols.iter().map(|c| c[0]).max().unwrap();
-    let min_curv = cols.iter().map(|c| c[1]).min().unwrap();
-    let max_curv = cols.iter().map(|c| c[1]).max().unwrap();
+    let baked = ok(bake_sdf_surface(&meshed.mesh.view(), &tape, bracket_surface()), "bake_sdf_surface");
+    let cols = some(baked.view().colours(), "baked COLOR_0 present");
+    let min_ao = some(cols.iter().map(|c| c[0]).min(), "empty colour column");
+    let max_ao = some(cols.iter().map(|c| c[0]).max(), "empty colour column");
+    let min_curv = some(cols.iter().map(|c| c[1]).min(), "empty colour column");
+    let max_curv = some(cols.iter().map(|c| c[1]).max(), "empty colour column");
     assert!(
         max_ao > min_ao + 30,
         "L-bracket must show clear AO contrast between inner corner and outer faces: min={min_ao} max={max_ao}"
@@ -2830,34 +2838,31 @@ fn bake_sdf_surface_and_normal_map_distinguish_curvature_ao_and_bevels() {
     );
 
     // Planted controls: FlatAo destroys contrast.
-    let flat_ao = bake_sdf_surface_planted(&meshed.mesh.view(), &tape, bracket_surface(), BakePlant::FlatAo).unwrap();
-    assert!(flat_ao.view().colours().unwrap().iter().all(|c| c[0] == 255));
+    let flat_ao = ok(bake_sdf_surface_planted(&meshed.mesh.view(), &tape, bracket_surface(), BakePlant::FlatAo), "bake_sdf_surface_planted");
+    assert!(some(flat_ao.view().colours(), "flat AO colours").iter().all(|c| c[0] == 255));
 
     // Non-overlapping BoxAtlas UVs + tangents -> analytic tangent-space normal map!
-    let atlas = project_uvs(
+    let atlas = ok(project_uvs(
         &baked.view(),
         ProjectUvOpts { mode: UvMode::BoxAtlas { resolution: 64, gutter_px: 4 }, alloc: heap(), scratch: heap() },
-    )
-    .expect("BoxAtlas");
-    let atlas_tan = attach_tangents(&atlas.view(), TangentOpts { alloc: heap(), scratch: heap() }).expect("atlas tangents");
-    let nmap = guard(bake_sdf_normal_map(
+    ), "BoxAtlas");
+    let atlas_tan = ok(attach_tangents(&atlas.view(), TangentOpts { alloc: heap(), scratch: heap() }), "atlas tangents");
+    let nmap = guard(ok(bake_sdf_normal_map(
         &atlas_tan.view(),
         &tape,
         BakeNormalOpts { width: 64, height: 64, max_snap: Length::mm(8.0), gutter_px: 4, alloc: heap(), scratch: heap(), .. },
-    )
-    .expect("bake_sdf_normal_map"), heap());
+    ), "bake_sdf_normal_map"), heap());
     assert!(nmap.covered_texels > 200, "atlas normal map must cover UV islands: {}", nmap.covered_texels);
     let non_flat = nmap.pixels.chunks_exact(4).filter(|p| p[0] != 128 || p[1] != 128 || p[2] != 255).count();
     assert!(non_flat > 20, "normal map must capture non-flat SDF bevel/surface detail, got {non_flat}");
 
     // Planted control: FlatNormalMap produces zero non-flat texels.
-    let nmap_flat = guard(crate::bake::bake_sdf_normal_map_planted(
+    let nmap_flat = guard(ok(crate::bake::bake_sdf_normal_map_planted(
         &atlas_tan.view(),
         &tape,
         BakeNormalOpts { width: 64, height: 64, max_snap: Length::mm(8.0), gutter_px: 4, alloc: heap(), scratch: heap(), .. },
         BakePlant::FlatNormalMap,
-    )
-    .unwrap(), heap());
+    ), "crate::bake::bake_sdf_normal_map_planted"), heap());
     let non_flat_p = nmap_flat.pixels.chunks_exact(4).filter(|p| p[0] != 128 || p[1] != 128 || p[2] != 255).count();
     assert_eq!(non_flat_p, 0);
 }

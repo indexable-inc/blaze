@@ -1,7 +1,7 @@
 //! Phased Flecs 4.2 system pipeline and deterministic conflict-free parallel batch scheduler
 //! (zero `<A: Allocator>`, 100% `using alloc: Alloc<'_>` + `#[blaze::linear]`).
 
-use blaze_own::cap::{BTreeMap, Vec as CapVec};
+use blaze_own::cap::{self, BTreeMap};
 use blaze_own::{Alloc, DropWith};
 
 use super::error::EcsError;
@@ -61,8 +61,8 @@ pub type SystemFn = for<'w> fn(&mut World<'w>, Alloc<'w>) -> Result<(), EcsError
 pub struct SystemDesc {
     pub name: &'static str,
     pub phase: Phase,
-    pub reads: CapVec<Id>,
-    pub writes: CapVec<Id>,
+    pub reads: cap::Vec<Id>,
+    pub writes: cap::Vec<Id>,
     pub step: SystemFn,
 }
 
@@ -70,7 +70,7 @@ impl SystemDesc {
     /// Construct a new system descriptor with zero allocations.
     #[inline]
     pub const fn new(name: &'static str, phase: Phase, step: SystemFn) -> Self {
-        Self { name, phase, reads: CapVec::new(), writes: CapVec::new(), step }
+        Self { name, phase, reads: cap::Vec::new(), writes: cap::Vec::new(), step }
     }
 
     /// Declare that this system reads `id`.
@@ -175,9 +175,9 @@ impl PhaseSchedule {
 /// buffers (`phases`, `batches`, `systems`) with zero stored allocator bytes.
 #[blaze::linear]
 pub struct Batches {
-    pub phases: CapVec<PhaseSchedule>,
-    pub batches: CapVec<Batch>,
-    pub systems: CapVec<usize>,
+    pub phases: cap::Vec<PhaseSchedule>,
+    pub batches: cap::Vec<Batch>,
+    pub systems: cap::Vec<usize>,
 }
 
 impl Batches {
@@ -226,14 +226,14 @@ impl<C: crate::guarded::Release> DropWith<C> for Batches {
 /// Zero stored allocator bytes.
 #[blaze::linear]
 pub struct Pipeline {
-    systems: CapVec<SystemDesc>,
+    systems: cap::Vec<SystemDesc>,
 }
 
 impl Pipeline {
     /// Create an empty pipeline with zero allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { systems: CapVec::new() }
+        Self { systems: cap::Vec::new() }
     }
 
     /// Number of registered systems.
@@ -285,10 +285,10 @@ impl Pipeline {
     /// Partition every [`Phase`] into deterministic, order-preserving, pairwise conflict-free
     /// parallel batches via `using alloc: Alloc<'_>`.
     pub fn batches(&self) -> Result<Batches, EcsError> using alloc: Alloc<'_> {
-        let mut phases = guard(CapVec::<PhaseSchedule>::new(), alloc);
-        let mut batches = guard(CapVec::<Batch>::new(), alloc);
-        let mut systems = guard(CapVec::<usize>::new(), alloc);
-        let mut assigned = guard(CapVec::<(usize, usize)>::new(), alloc);
+        let mut phases = guard(cap::Vec::<PhaseSchedule>::new(), alloc);
+        let mut batches = guard(cap::Vec::<Batch>::new(), alloc);
+        let mut systems = guard(cap::Vec::<usize>::new(), alloc);
+        let mut assigned = guard(cap::Vec::<(usize, usize)>::new(), alloc);
 
         self.build_batches_into(&mut phases.0, &mut batches.0, &mut systems.0, &mut assigned.0)?;
         Ok(Batches {
@@ -300,10 +300,10 @@ impl Pipeline {
 
     fn build_batches_into(
         &self,
-        phases: &mut CapVec<PhaseSchedule>,
-        batches: &mut CapVec<Batch>,
-        systems: &mut CapVec<usize>,
-        assigned: &mut CapVec<(usize, usize)>,
+        phases: &mut cap::Vec<PhaseSchedule>,
+        batches: &mut cap::Vec<Batch>,
+        systems: &mut cap::Vec<usize>,
+        assigned: &mut cap::Vec<(usize, usize)>,
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
         for phase in Phase::ALL {

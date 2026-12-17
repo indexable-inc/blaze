@@ -838,24 +838,27 @@ fn save_snapshot_from_driver(
 fn corrupt_snapshot_does_not_replace_live_state() {
     use bstd::io::{Io, Limits, SimWorld};
     let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
-    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-    let root = io.need_fs().expect("filesystem").root();
+    let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+    let Ok(fs) = io.need_fs() else { panic!("filesystem") };
+    let root = fs.root();
     let alloc = blaze_own::testing::heap().alloc();
     let rel = "session.blzrepl";
-    let path = Path::new(rel).expect("snapshot path");
+    let Ok(path) = Path::new(rel) else { panic!("snapshot path") };
     with alloc = alloc {
         let scratch = crate::guarded::format_scratch(alloc, format_args!("scratch"));
         let mut driver = LinearGuard::new(ReplDriver::new(scratch, alloc), |d| d.drop_with(alloc));
         driver.set_workspace_catalog(WorkspaceCatalog::empty());
         driver.set_edition(ReplEdition::Blaze2026_11);
-        let owner = root.lock_exclusive(&cx, &Path::new("session.lock").expect("lock path")).expect("lock");
-        save_snapshot_from_driver(&cx, &owner, rel, &driver).expect("save");
-        owner.unlock(&cx).expect("unlock");
+        let Ok(lock) = Path::new("session.lock") else { panic!("lock path") };
+        let Ok(owner) = root.lock_exclusive(&cx, &lock) else { panic!("lock") };
+        assert!(save_snapshot_from_driver(&cx, &owner, rel, &driver).is_ok(), "save");
+        assert!(owner.unlock(&cx).is_ok(), "unlock");
         driver.set_edition(ReplEdition::Rust2024);
-        load_snapshot_into_driver(&cx, &root, rel, &mut driver).expect("reload");
+        assert!(load_snapshot_into_driver(&cx, &root, rel, &mut driver).is_ok(), "reload");
         assert_eq!(driver.edition(), ReplEdition::Blaze2026_11);
         for bad in [b"{".as_slice(), &[0xff]] {
-            root.publish_unsynced(&cx, &path, bstd::fs::Content::bytes(bad), Unsynced::No).expect("seed corruption");
+            assert!(root.publish_unsynced(&cx, &path, bstd::fs::Content::bytes(bad), Unsynced::No).is_ok(),
+                "seed corruption");
             assert!(load_snapshot_into_driver(&cx, &root, rel, &mut driver).is_err());
             assert_eq!(driver.edition(), ReplEdition::Blaze2026_11);
             assert!(driver.workspace_catalog().is_some());
@@ -976,10 +979,10 @@ fn try_spawn_session_worker(
     env: Option<&Env>,
     workspace_root: &str,
     session_name: &str,
-) -> bool {
+) -> bool using alloc: Alloc<'_> {
     let Ok(spawner) = host.spawner() else { return false };
     let Ok(exe) = host.exe() else { return false };
-    let mut vars = blaze_own::Vec::with_capacity_in(3, cx.frame());
+    let mut vars = Scratch::with_capacity(3);
     for key in ["HOME", "BLAZE_HOME", "PATH"] {
         match blaze_tool_rt::cli_util::env_var(env, key) {
             Ok(Some(value)) => vars.push((key, value)),
@@ -1649,21 +1652,21 @@ fn serve_session_worker(
 }
 
 // Keep lexical state across physical lines so a long cell is scanned only once.
-struct CellBalance {
-    closers: blaze_own::Vec<char, blaze_own::SharedAlloc<'static>>,
+struct CellBalance<'a> {
+    closers: Scratch<'a, char>,
     comments: usize,
     quoted: bool,
     raw_hashes: Option<usize>,
 }
 
-impl CellBalance {
+impl<'a> CellBalance<'a> {
     const MAX_DEPTH: usize = 256;
 
-    fn new(heap: &'static Heap) -> Self {
-        Self { closers: blaze_own::Vec::new_in(heap.shared()), comments: 0, quoted: false, raw_hashes: None }
+    fn new() -> Self using alloc: Alloc<'a> {
+        Self { closers: Scratch::new(), comments: 0, quoted: false, raw_hashes: None }
     }
 
-    fn needs_more(&mut self, line: &str) -> Result<bool, &'static str> {
+    fn needs_more(&mut self, line: &str) -> Result<bool, &'static str> using alloc: Alloc<'a> {
         let mut chars = line.chars().peekable();
         while let Some(c) = chars.next() {
             if self.comments != 0 {
@@ -1733,26 +1736,30 @@ impl CellBalance {
 #[cfg(test)]
 #[test]
 fn cell_balance_ignores_literals_lifetimes_and_nested_comments() {
-    let mut cell = CellBalance::new(blaze_own::testing::heap());
-    assert_eq!(cell.needs_more("fn f<'a>() { // }\n"), Ok(true));
-    assert_eq!(cell.needs_more("/* /* */ } */ let c = '}'; let s = r##\"}\n"), Ok(true));
-    assert_eq!(cell.needs_more("\"# }\n"), Ok(true));
-    assert_eq!(cell.needs_more("\"##; }\n"), Ok(false));
-    assert_eq!(cell.needs_more("\"\\\" {\n"), Ok(true));
-    assert_eq!(cell.needs_more("\"\n"), Ok(false));
-    assert_eq!(cell.needs_more("([)\n"), Ok(false));
-    assert_eq!(cell.needs_more("42\n"), Ok(false));
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut cell = CellBalance::new();
+        assert_eq!(cell.needs_more("fn f<'a>() { // }\n"), Ok(true));
+        assert_eq!(cell.needs_more("/* /* */ } */ let c = '}'; let s = r##\"}\n"), Ok(true));
+        assert_eq!(cell.needs_more("\"# }\n"), Ok(true));
+        assert_eq!(cell.needs_more("\"##; }\n"), Ok(false));
+        assert_eq!(cell.needs_more("\"\\\" {\n"), Ok(true));
+        assert_eq!(cell.needs_more("\"\n"), Ok(false));
+        assert_eq!(cell.needs_more("([)\n"), Ok(false));
+        assert_eq!(cell.needs_more("42\n"), Ok(false));
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn cell_balance_bounds_nesting_across_lines() {
-    for line in ["(\n", "/*\n"] {
-        let mut cell = CellBalance::new(blaze_own::testing::heap());
-        for _ in 0..CellBalance::MAX_DEPTH {
-            assert_eq!(cell.needs_more(line), Ok(true));
+    with alloc = blaze_own::testing::heap().alloc() {
+        for line in ["(\n", "/*\n"] {
+            let mut cell = CellBalance::new();
+            for _ in 0..CellBalance::MAX_DEPTH {
+                assert_eq!(cell.needs_more(line), Ok(true));
+            }
+            assert!(cell.needs_more(line).is_err());
         }
-        assert!(cell.needs_more(line).is_err());
     }
 }
 
@@ -1834,7 +1841,7 @@ fn run_interactive_repl(
         let mut reader = BufReader::try_new(BufReaderOpts { inner: crate::ToolInput(input), buf: &mut buf })
             .map_err(|_| CliError::Text { what: "empty REPL input buffer" })?;
         let mut line = Bytes::new_in(cx.frame(), "REPL cell");
-        let mut balance = CellBalance::new(heap);
+        let mut balance = CellBalance::new();
         let mut failed = false;
         loop {
             if is_tty {

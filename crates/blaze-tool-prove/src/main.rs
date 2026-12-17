@@ -17,7 +17,7 @@ use blaze_report::frame::plain::View;
 pub(crate) use blaze_tool_rt::checkout;
 use blaze_tool_rt::cli_util::format_usage_text;
 pub(crate) use blaze_tool_rt::guarded;
-use blaze_tool_rt::guarded::Scratch;
+use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 use blaze_tool_rt::sibling::normalize_tool_argv;
 use bstd::args::{ArgList, Args};
 use bstd::entry::{Error, Exit, Os, Status};
@@ -39,7 +39,7 @@ pub(crate) enum CliError {
     Fs(FsError),
     Out(OutError),
     Manifest(blaze_toml::Error),
-    Layout(blaze_own::String<blaze_own::SharedAlloc<'static>>),
+    Layout(Guarded<'static, blaze_own::cap::String>),
     LayoutAllocation { reason: blaze_own::TextHead<160>, source: blaze_own::AllocFailure },
     Text { what: &'static str },
     Number { what: &'static str, source: core::num::ParseIntError },
@@ -56,9 +56,11 @@ impl CliError {
         frame: &bstd::mem::Frame,
         diagnostics: blaze_own::SharedAlloc<'static>,
     ) -> Self {
-        let reason = bstd::mem::format_in!(frame, "{error}");
-        match blaze_own::String::try_from_str_in(reason.as_str(), diagnostics) {
-            Ok(text) => Self::Layout(text),
+        let reason = blaze_own::text::format(frame, format_args!("{error}"));
+        let storage = Alloc::from(diagnostics);
+        let saved = with alloc = storage { blaze_own::cap::String::try_from_str(reason.as_str()) };
+        match saved {
+            Ok(text) => Self::Layout(guard(text, storage)),
             Err(source) => Self::LayoutAllocation { reason: blaze_own::TextHead::of(reason.as_str()), source },
         }
     }
@@ -289,7 +291,7 @@ pub(crate) mod run_package {
             Checkout::Under(rel) => {
                 if held_manifest.is_none() {
                     let root = fs.root();
-                    let sub_manifest = bstd::mem::format_in!(frame, "{}/Cargo.toml", rel.as_str());
+                    let sub_manifest = blaze_own::text::format(frame, format_args!("{}/Cargo.toml", rel.as_str()));
                     if has_workspace_table(cx, &root, "Cargo.toml", frame)?
                         && !has_workspace_table(cx, &root, sub_manifest.as_str(), frame)?
                     {

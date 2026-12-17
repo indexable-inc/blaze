@@ -7,7 +7,7 @@ use core::alloc::Allocator;
 use blaze_ecs::guarded::{dismiss_in, guard_in};
 use blaze_ecs::{ChildOf, Entity, IsA, Memo, ReactiveGraph, ReadCx, Signal, World};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, BTreeSet, Box as OwnBox, DropWith, Erased, String as OwnString};
+use blaze_own::{Alloc, BTreeSet, DropWith, Erased, String as OwnString};
 
 use crate::components::{
     ActionTag, BadgeTone, CanvasBatch, ChildOrder, ComputedRect, Focusable, FrameStats,
@@ -62,7 +62,7 @@ pub struct UiContext<'a, A: Allocator + Copy + 'static> {
     pub layout: LayoutEngine<A>,
     pub input: InputState<A>,
     pub draw: DrawList<A>,
-    scratch_draw: OwnBox<DrawList<A>, A>,
+    scratch_draw: DrawList<A>,
     bindings: Vec<ReactiveBinding<A>>,
     // A single style change can dirty every widget. Deduplicate without scanning all prior marks.
     dirty_layout_roots: BTreeSet<Entity, A>,
@@ -102,9 +102,6 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         world.set_copy(root, LayoutStyle::column().fill().gap(0.0))?;
         world.relate::<IsA>(root, prefabs.root)?;
 
-        let scratch_draw = OwnBox::try_new_in(DrawList::new_in(storage), storage)
-            .map_err(|r| UiError::Alloc(r.why))?;
-
         Ok(Self {
             alloc: storage,
             world: dismiss_in(guarded),
@@ -116,7 +113,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             layout: LayoutEngine::new_in(storage),
             input: InputState::new_in(storage),
             draw: DrawList::new_in(storage),
-            scratch_draw,
+            scratch_draw: DrawList::new_in(storage),
             bindings: Vec::new(),
             dirty_layout_roots: BTreeSet::new_in(storage),
             dirty_paint: BTreeSet::new_in(storage),
@@ -1078,19 +1075,22 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Theme, UiContext, guard_in};
 
     #[test]
     fn discarded_widgets_release_reactive_bindings() {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let mut guarded = guard_in(UiContext::new_in(alloc).expect("ui"), alloc);
+            let Ok(context) = UiContext::new_in(alloc) else { panic!("ui init") };
+            let mut guarded = guard_in(context, alloc);
             let ui = &mut guarded.0;
-            let child = ui.spawn_label(ui.root, "child", "", false).expect("child");
-            ui.bind_toggle(child, |_| true).expect("bind");
+            let Ok(child) = ui.spawn_label(ui.root, "child", "", false) else { panic!("spawn label") };
+            assert_eq!(ui.bind_toggle(child, |_| true), Ok(()));
             assert_eq!(ui.bindings.len(), 1);
-            ui.clear_children(ui.root).expect("despawn");
-            ui.flush_reactive().expect("flush without an epoch change");
+            assert_eq!(ui.clear_children(ui.root), Ok(()));
+            if let Err(err) = ui.flush_reactive() {
+                panic!("flush without an epoch change: {err:?}");
+            }
             assert!(ui.bindings.is_empty());
         }
     }
@@ -1099,11 +1099,13 @@ mod tests {
     fn invalid_frames_leave_the_last_viewport_and_theme_can_be_reset() {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let mut guarded = guard_in(UiContext::new_in(alloc).expect("ui"), alloc);
+            let Ok(context) = UiContext::new_in(alloc) else { panic!("ui init") };
+            let mut guarded = guard_in(context, alloc);
             let ui = &mut guarded.0;
             let original = ui.theme;
-            ui.apply_custom_theme(Theme { font_md: original.font_md + 1.0, ..original }).expect("custom");
-            ui.set_theme(original.kind).expect("reset");
+            let custom = Theme { font_md: original.font_md + 1.0, ..original };
+            assert_eq!(ui.apply_custom_theme(custom), Ok(()));
+            assert_eq!(ui.set_theme(original.kind), Ok(()));
             assert_eq!(ui.theme, original);
             let previous = ui.last_vp;
             assert!(ui.render_frame(40.0, 40.0, f32::INFINITY, 0.0, None).is_err());

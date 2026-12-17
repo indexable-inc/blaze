@@ -302,7 +302,6 @@ fn visit_trigrams(tokens: &[Text<'_>], mut visit: impl FnMut([u8; 3])) {
 }
 
 /// Keep corpus statistics independent of the display rank's u32 limit.
-#[blaze::pure]
 fn score_count(count: usize) -> f64 {
     let [a, b, c, d, e, f, g, h] = blaze_own::blaze_int::Cast::<usize, u64>::widen(count).to_le_bytes();
     let low = u32::from_le_bytes([a, b, c, d]);
@@ -336,7 +335,6 @@ pub fn estimate_tokens(text: &str) -> usize {
     tokens_for_bytes(text.len())
 }
 
-#[blaze::pure]
 fn tokens_for_bytes(bytes: usize) -> usize {
     bytes / 4 + usize::from(bytes % 4 != 0)
 }

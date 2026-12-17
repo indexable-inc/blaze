@@ -38,16 +38,17 @@ fn leaked(text: String) -> &'static str {
 /// The test path of the test running on this thread: its thread's name, which libtest gives it.
 fn this_test() -> String {
     with_test_name(|name| {
-        name.expect("libtest runs each test on a thread named after it (not with --test-threads=1)")
-            .to_owned()
+        let Some(name) = name else {
+            panic!("libtest must name the test thread (avoid --test-threads=1)");
+        };
+        name.to_owned()
     })
 }
 
 /// A kept line for `test`, as a test writes one.
 fn kept_line(test: &str, tape: &[u64], why: &str) -> String {
     let mut out = String::new();
-    write_line(&mut out, test, PRIMITIVES, tape, "2026-11-16", why)
-        .expect("a test's name is a path a kept line holds");
+    assert_eq!(write_line(&mut out, test, PRIMITIVES, tape, "2026-11-16", why), Ok(()));
     out
 }
 
@@ -317,7 +318,7 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
         "blaze-sim: line 1 of `blaze-sim`'s sim-kept.tapes kept under v{other}, not replayed by this v{PRIMITIVES} build: the search re-finds it"
     );
     assert_eq!(said, expected);
-    all_known(file, &[test.as_str()]).expect("all kept tests are known");
+    assert_eq!(all_known(file, &[test.as_str()]), Ok(()));
 
     let (calls, first_failed) = (Cell::new(0u32), Cell::new(None));
     let planted = kept_then_search_with(
@@ -345,7 +346,7 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
 fn the_crates_kept_file_is_compiled_in_and_every_line_is_known() {
     const KEPT: File = File::embedded(env!("CARGO_PKG_NAME"), include_str!("../../sim-kept.tapes"));
     assert_eq!(KEPT.krate, KRATE);
-    all_known(KEPT, &[]).expect("all kept tests are known");
+    assert_eq!(all_known(KEPT, &[]), Ok(()));
     assert_eq!(paths(KEPT).count(), 0);
     println!("blaze-sim keeps 0 lines");
 }
