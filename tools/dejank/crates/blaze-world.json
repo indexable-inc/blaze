@@ -1,8 +1,8 @@
 {
   "crate": "blaze-world",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4043,
+  "wave": 5,
+  "last_pr": 4064,
   "fixed": [
     {
       "pr": 3950,
@@ -60,17 +60,28 @@
         "crates/blaze-world/src/list.rs",
         "crates/blaze-world/src/toolchain.rs"
       ]
+    },
+    {
+      "pr": 4064,
+      "lane": "H212",
+      "severity": "P1",
+      "summary": "Replace wildcard error arm in Checkout::source with explicit guarded arms and verify digest/path/capacity invariants",
+      "mechanism": "Replaced the catch-all error arm in checkout.rs with explicit guarded error arms preserving behavior; audited stored_files.rs SHA-256 verification, lib_features_record.rs pre-allocation bounds, procs/files.rs path guards, and Stage-0 compatibility under #![forbid(unsafe_code)].",
+      "files": [
+        "crates/blaze-world/src/checkout.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical single world layer over blaze-scope's UnitCrates, blaze-toolchain, and blaze-fetch; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), and H181 (#4043)."
+    "notes": "Canonical single world layer over blaze-scope's UnitCrates, blaze-toolchain, and blaze-fetch; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), and H212 (#4064)."
   },
   "conclusions": [
     "Stored-file SHA-256 verification, short-read accumulation, framed crate keys, and checkout/script/panic-strategy hardening landed in H36 (#3950).",
     "list.rs uses indexed UnitCrates::package_bins directly and toolchain pack replay/opening binds both pack digest and kind to the opened slice (#4014).",
-    "H181 (#4043) eliminated the sole unsafe in checkout.rs via SharedSegs, enforced #![forbid(unsafe_code)], and hardened all untrusted index/table/manifest/lockfile paths with zero Stage-0 traps or finite-enum wildcards."
+    "H181 (#4043) eliminated the sole unsafe in checkout.rs via SharedSegs, enforced #![forbid(unsafe_code)], and hardened all untrusted index/table/manifest/lockfile paths with zero Stage-0 traps or finite-enum wildcards.",
+    "H212 (#4064) replaced the remaining wildcard error arm in Checkout::source with explicit guarded arms and re-verified SHA-256 publication, bounded capacities, path checks, and Stage-0 cleanliness."
   ]
 }

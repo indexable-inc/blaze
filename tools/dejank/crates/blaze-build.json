@@ -1,8 +1,8 @@
 {
   "crate": "blaze-build",
   "status": "dirty",
-  "wave": 4,
-  "last_pr": 4043,
+  "wave": 5,
+  "last_pr": 4064,
   "fixed": [
     {
       "pr": 3865,
@@ -144,6 +144,38 @@
         "crates/blaze-build/src/tests/temps.rs",
         "crates/blaze-build/src/tests/wide.rs",
         "crates/blaze-build/src/tls/index_tests.rs",
+        "crates/blaze-build/src/vtable/tests.rs"
+      ]
+    },
+    {
+      "pr": 4064,
+      "lane": "H212",
+      "severity": "P0",
+      "summary": "Harden layout/niche/vtable/packed-access, drop-order/temp-lifetime, coroutine state, narrow-cast/fill, read-back, and fallible-reservation soundness across 23 files",
+      "mechanism": "Fixed 32-bit target-width pointer/trait-object niches and metadata validity, signedness-aware variant_of_tag, #[repr(transparent)] uninhabited ZST propagation, and coroutine tag alignment/padding in layout.rs; clamped packed scalar/niche alignment in intrinsics.rs and shims.rs; aligned vtable_offset to fixed 8-byte vtable words and bounded fallible ZST array field reservations in body_layout.rs; rejected malformed header/witness/niche layouts in vtable.rs; preserved match/pre-2024 if-let scrutinee temporary lifetimes and invalidated stale cleanup links on branch merges in body_lower/control.rs; required mandatory returned/panicked coroutine states in coroutine_niche.rs and validated prefix/flag sizes before allocation in coroutine_state.rs; normalized narrow signed repeat_byte fills and clamped float-to-int saturating casts to logical widths in lower_lir.rs; rejected uninhabited/missing-variant/packed-bit reads in read_back.rs, validated hot_schema counts/strides earlier, and switched image/shard/index reservations to fallible typed errors across data.rs, read_back.rs, and compiled_world/{dense,reloc_image,shards}.rs while preserving #![deny(unsafe_code)], Stage-0 cleanliness, and zero upward crate:: deps in lower_lir.rs.",
+      "files": [
+        "crates/blaze-build/src/body_layout.rs",
+        "crates/blaze-build/src/body_lower/control.rs",
+        "crates/blaze-build/src/body_lower/fmt.rs",
+        "crates/blaze-build/src/cabi.rs",
+        "crates/blaze-build/src/compiled_world/dense.rs",
+        "crates/blaze-build/src/compiled_world/reloc_image.rs",
+        "crates/blaze-build/src/compiled_world/shards.rs",
+        "crates/blaze-build/src/compiled_world/soa.rs",
+        "crates/blaze-build/src/coroutine_niche.rs",
+        "crates/blaze-build/src/coroutine_state.rs",
+        "crates/blaze-build/src/data.rs",
+        "crates/blaze-build/src/hot_schema.rs",
+        "crates/blaze-build/src/intrinsics.rs",
+        "crates/blaze-build/src/l1_tile.rs",
+        "crates/blaze-build/src/layout.rs",
+        "crates/blaze-build/src/layout/tests.rs",
+        "crates/blaze-build/src/lower_lir.rs",
+        "crates/blaze-build/src/read_back.rs",
+        "crates/blaze-build/src/shims.rs",
+        "crates/blaze-build/src/shims/witness.rs",
+        "crates/blaze-build/src/tests/temps.rs",
+        "crates/blaze-build/src/vtable.rs",
         "crates/blaze-build/src/vtable/tests.rs"
       ]
     }
@@ -303,13 +335,14 @@
         ]
       }
     },
-    "notes": "Zero open in-crate P0/P1 findings remain after H36 (#3950), H114 (#4014), and H181 (#4043). Status remains dirty solely because placement.optimal is false pending 1-PR extraction of crates/blaze-air-lower (lower_lir.rs has zero upward crate:: edges over StageBLowerCx; body_lower/** consolidated its remaining upward crate:: boundary in body_lower.rs)."
+    "notes": "Zero open in-crate P0/P1 findings remain after H36 (#3950), H114 (#4014), H181 (#4043), and H212 (#4064). Status remains dirty solely because placement.optimal is false pending 1-PR extraction of crates/blaze-air-lower (lower_lir.rs has zero upward crate:: edges over StageBLowerCx; body_lower/** consolidated its remaining upward crate:: boundary in body_lower.rs)."
   },
   "conclusions": [
     "Volatile memory operations are never lowered to libc bulk routines in lower_lir.rs (#3865).",
     "Wave-2/3 cache keys, trait-object projection encoding, read-back bounds/unsized-tail checks, determinism, and concurrency hardening landed in H36 (#3950).",
     "u128 discriminants > i128::MAX, O(W + C) indexed coroutines_in/coroutine_expr, VerifiedAbiProjection (Tuple #1), and SealedShardView<'a, DependencyHeads> (Tuple #4) landed in H114 (#4014).",
     "H181 (#4043) verified zero upward crate:: dependencies in lower_lir.rs (1-PR blaze-air-lower extractable over StageBLowerCx), severed crate::layout::BuildEnv -> blaze_typeck::Places and consolidated Stage A boundary imports in body_lower.rs, enforced unconditional #![deny(unsafe_code)] with Miri-audited l1_tile.rs/read_back.rs expectations, and completed a full Stage-0/wildcard/narrowing/align/panic-free sweep across 58 files.",
+    "H212 (#4064) closed deep AIR->LIR lowering, 32-bit niche/trait-object metadata/vtable word width, packed alignment, scrutinee temporary-lifetime & branch cleanup-link, coroutine niche/flag, narrow-cast/fill, read-back, hot_schema, and fallible-reservation bugs across 23 files while preserving all #4043 decoupling and Stage-0 invariants.",
     "Downstream adoption follow-ups (outside blaze-build): blaze-ladder (H82) can adopt VerifiedAbiProjection in front2/poly_canon.rs and accept u128 discriminants > i128::MAX in front2/heads.rs; blaze-consteval can update signed discriminant successor arithmetic in machine.rs; blaze-cli (H98) can adopt SealedShardView::classify_dependency_heads / SealedShardView<'a, DependencyHeads>::from_bytes_with in engine_check/global.rs."
   ]
 }
