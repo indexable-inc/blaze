@@ -31,27 +31,47 @@
         "crates/blaze-whole-opt/src/specialize.rs",
         "crates/blaze-whole-opt/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H418",
+      "severity": "P2",
+      "summary": "Preserve integer conversion errors and exact parameter counts. Require a nonzero divisor for ceiling division.",
+      "mechanism": "Removed 18 error mappings that discarded their inputs. The public LayoutError and SpecializeError enums gain IntegerConversion(TryFromIntError), requiring updates to exhaustive matches. Check graph shifts and verify the function ID at each partition point. TooManyParams.count changes from u8 to usize and reports counts without clipping at 255. Require NonZeroU128 in ceil_ratio and retain quotient and remainder rounding to avoid overflowing the numerator. Assert packed field bounds before test shifts and cover a rejected 256-argument call.",
+      "files": [
+        "crates/blaze-whole-opt/src/abi_synth.rs",
+        "crates/blaze-whole-opt/src/layout_synth.rs",
+        "crates/blaze-whole-opt/src/lib.rs",
+        "crates/blaze-whole-opt/src/specialize.rs",
+        "crates/blaze-whole-opt/src/tests.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "H245 unified site selection within blaze-whole-opt. blaze-std still defines its own const policy and no compiler consumer applies the plans. Architecture merge #13 remains open.",
+      "summary": "H418 found 0 dependent manifests and 0 external Rust callers. The selector in crates/blaze-whole-opt/src/layout_policy.rs:107 duplicates the policy in crates/blaze-std/src/logical_table.rs:194. Retire the orphan under architecture merge 13 unless a compiler consumer is committed.",
       "files": [
-        "crates/blaze-whole-opt/src/layout_policy.rs",
+        "crates/blaze-whole-opt/Cargo.toml",
+        "crates/blaze-whole-opt/src/abi_synth.rs",
         "crates/blaze-whole-opt/src/layout_synth.rs",
         "crates/blaze-whole-opt/src/lib.rs",
+        "crates/blaze-whole-opt/src/specialize.rs",
+        "crates/blaze-whole-opt/src/tests.rs",
+        "crates/blaze-whole-opt/src/layout_policy.rs",
+        "crates/blaze-std/src/lib.rs",
         "crates/blaze-std/src/logical_table.rs",
         "crates/blaze-std/src/soa_reflect.rs",
         "Cargo.toml",
         "Cargo.lock",
-        "tools/ratchets/orphans.txt"
+        "tools/ratchets/orphans.txt",
+        "tools/dejank/architecture.json"
       ],
-      "blocked_by": "Sharing the selector requires a dependency and re-export in blaze-std or a decision to retire blaze-whole-opt. Compiler integration, manifests and orphan tracking are outside H245."
+      "blocked_by": "H418 excludes the workspace, ratchet, blaze-std and inventory changes listed in placement.notes."
     },
     {
       "severity": "P2",
-      "summary": "ValidRange endpoints, packing biases, integer facts, guard values and deltas use i64. For blaze-ty i128 domains, check both endpoints and all constants with i64::try_from before planning. On failure omit the packing proof or use ArgFact::Unknown. Never clamp a domain to fit. Widening requires a coordinated API change, wider packed-word support and boundary tests.",
+      "summary": "In this checkout, crates/blaze-whole-opt/src/layout_synth.rs:35–37,113,313 uses i64 for range endpoints, deltas and packing bias. crates/blaze-whole-opt/src/specialize.rs:66,186,219 uses i64 for facts, forwarding deltas and guards. If integrated with blaze-ty, check i128 endpoints and constants with i64::try_from. On failure omit the packing proof or use ArgFact::Unknown. Never clamp a domain to fit. Widening requires coordinated API changes, wider packed words and boundary tests.",
       "files": [
         "crates/blaze-whole-opt/src/layout_synth.rs",
         "crates/blaze-whole-opt/src/specialize.rs"
@@ -62,7 +82,7 @@
   "placement": {
     "optimal": false,
     "split_candidates": [],
-    "notes": "H225 verified 0 Cargo.toml crate dependencies on blaze-whole-opt and 0 Rust source callers. Outside this crate the only manifest reference is Cargo.toml:525 (workspace dependency declaration). tools/ratchets/orphans.txt:28 records the exception. The only external Rust mentions are comments in crates/blaze-std/src/logical_table.rs:8,14,138,141,157,183,282,288,363,487,608 and crates/blaze-std/src/soa_reflect.rs:9.\n\nH245 implements the core-only selector in layout_policy.rs. choose_layout_from_pgo and synthesize_layout share the same site decision, exposed in LayoutPlan.table_layout. The planner aggregates saturated per-field traffic and uses validated packing widths. Its separate cost candidates retain configurable defaults of 10% peak and 16 rows. A candidate can still be feasible when the site policy prefers AoS.\n\nOption A — wire. Re-export the policy from blaze-std in place of the independent logical_table.rs implementation and exercise both public entry points together. Require layout-free proofs and validate feasibility before applying any plan. Integrate through CompileSession and key plans by inputs and policy version. Compare optimized execution against baseline and remove the orphan entry once consumption is real.\n\nOption B — retire (recommended absent a committed compiler consumer). 1. Recheck dependents and retain the blaze-std selector, exports and tests. 2. Rewrite the listed comments to describe actual behavior. Remove crates/blaze-whole-opt, Cargo.toml:525 and tools/ratchets/orphans.txt:28, then regenerate Cargo.lock. 3. Refresh the architecture inventory and close merge #13 and this ledger. Verify no stale references remain, run workspace dependency and orphan checks and rerun logical table tests."
+    "notes": "H418 retirement plan. No dependent manifests or external Rust callers. The 12 external Rust mentions are all comments. The crate shares its site decision between choose_layout_from_pgo and synthesize_layout (crates/blaze-whole-opt/src/layout_synth.rs:582), but no compiler consumes the plans.\n\n1. Keep the blaze-std selector in crates/blaze-std/src/logical_table.rs:194, its export in crates/blaze-std/src/lib.rs:715 and the cases in logical_table.rs:958,964,970,977. Rewrite references to the unused planner in crates/blaze-std/src/logical_table.rs:8,14,138,141,157,183,282,288,363,487,608 and crates/blaze-std/src/soa_reflect.rs:9.\n2. Delete crates/blaze-whole-opt (Cargo.toml and all six src files). Keep the workspace glob at Cargo.toml:3. Remove the workspace dependency at Cargo.toml:541 and the only ratchet row at tools/ratchets/orphans.txt:28.\n3. Regenerate Cargo.lock to remove the package at 2613–2615. No harness or apps references, including apps/Cargo.lock, require cleanup.\n4. Refresh tools/dejank/architecture.json (merge 13 at 19392–19401), retire this ledger, rescan for stale references and run workspace, orphan and logical table checks.\n\nIf retained, replace the duplicate blaze-std selector with a re-export, consume plans in CompileSession only after validating layout freedom and feasibility, and compare optimized execution against baseline before removing the orphan row."
   },
   "conclusions": [
     "Full static audit cleared all P0/P1 ABI synthesis, layout synthesis, and specialization soundness defects (#3922).",
@@ -71,6 +91,7 @@
     "H245 matched logical_table.rs field types, discriminants, small-table cutoff, 1–4 bit packing precedence, zero traffic and inclusive 20% hot, 5% cold and 80% dominance thresholds. Added const and synthesis agreement cases including saturated counters, absent and zero-width proofs, and both cache-line configurations. The new public LayoutPlan field affects external struct literals. No direct cross-crate execution.",
     "H245 consolidated checked field placement, cache-line validation, target defaults, report name lookup and six ceiling divisions across layout and ABI synthesis. No listed Stage-0 traps, let-chains, precise captures or malformed allows remain in src. Static review only. No compilation or tests ran. The i64 domain limit remains open.",
     "H271 static sweep of all six source files found no requested unsupported Stage-0 methods. No source changes, builds or tests.",
-    "H315 safe-by-default and Stage-0 static audit. Checked ABI synthesis, layout policy, layout synthesis and specialization. Direct indexing and expect calls found by the scan are confined to tests. No source edits, compilation or tests."
+    "H315 safe-by-default and Stage-0 static audit. Checked ABI synthesis, layout policy, layout synthesis and specialization. Direct indexing and expect calls found by the scan are confined to tests. No source edits, compilation or tests.",
+    "H418 reviewed all six source files, including tests. No remaining production traps, unchecked indexing, numeric or pointer casts, finite-enum wildcard arms, allows, lossy error mappings, dropped Results, trivial macros or stored allocators. Oversized active_prefix counts return an empty slice. ReportBuf flags truncation at a UTF-8 boundary. Saturating telemetry counters are intentional. Verified 0 dependent manifests, 0 external Rust callers, 1 orphan row and 0 harness or apps references. Placement and i64 limits remain open. Static review only, no builds or tests."
   ]
 }

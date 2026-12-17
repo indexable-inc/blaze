@@ -62,12 +62,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_path_round_trip() {
+    fn workspace_path_round_trip() -> Result<(), PathBuf> {
         let root = PathBuf::from("répertoire");
-        let checked = Utf8PathBuf::from_path_buf(root.clone()).expect("valid UTF-8 root");
+        let checked = Utf8PathBuf::from_path_buf(root.clone())?;
         assert_eq!(checked.as_std_path(), root.as_path());
         assert_eq!(checked.join("crates").into_std_path_buf(), root.join("crates"));
         assert_eq!(checked.into_std_path_buf(), root);
+        Ok(())
     }
 
     #[cfg(unix)]
