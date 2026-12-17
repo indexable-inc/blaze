@@ -90,11 +90,14 @@ impl<C: portable_pty::Child + ?Sized> Drop for WatchedChild<C> {
 
 /// The tree's generation: bumped whenever a session or run comes, goes, or changes what `list`/`runs` say of it that a
 /// client draws (status, title, busy). `watch` clients get an event per change (coalesced), instead of polling.
-static CHANGES: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> = std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+fn changes() -> &'static tokio::sync::watch::Sender<u64> {
+    static CHANGES: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    CHANGES.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
 
 /// Something `list` or `runs` reports changed: tell the `watch` clients.
 pub fn changed() {
-    CHANGES.send_modify(|g| *g = g.wrapping_add(1));
+    changes().send_modify(|g| *g = g.wrapping_add(1));
 }
 
 /// A session is busy while its program wrote output in the last this many milliseconds.
@@ -223,7 +226,10 @@ impl Write for NoAgent {
 static STARTED_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 /// Each kernel's UI feed (ui_feed.rs): where the app's `ui_event`s go.
-static FEEDS: std::sync::LazyLock<Mutex<crate::ui_feed::Feeds<FeedSink>>> = std::sync::LazyLock::new(|| Mutex::new(crate::ui_feed::Feeds::default()));
+fn feeds() -> &'static Mutex<crate::ui_feed::Feeds<FeedSink>> {
+    static FEEDS: std::sync::OnceLock<Mutex<crate::ui_feed::Feeds<FeedSink>>> = std::sync::OnceLock::new();
+    FEEDS.get_or_init(|| Mutex::new(crate::ui_feed::Feeds::default()))
+}
 
 /// A `ui_listen` connection's queue, [`crate::ui_feed::FEED_CAP`] deep.
 struct FeedSink(tokio::sync::mpsc::Sender<crate::ui_feed::UiEv>);
@@ -1052,7 +1058,7 @@ impl Daemon {
             Req::Runs(r) => Reply::Record(runs::handle(r, a)?),
             Req::Browser => crate::browser::request(a)?,
             Req::UiEvent { cell, handler, value } => {
-                FEEDS.lock().deliver(crate::ui_feed::UiEv { cell, handler, value }).map_err(Error::msg)?;
+                feeds().lock().deliver(crate::ui_feed::UiEv { cell, handler, value }).map_err(Error::msg)?;
                 Reply::Ok
             }
             Req::Attach { .. } | Req::Watch | Req::UiListen { .. } => {
@@ -1546,7 +1552,7 @@ async fn conn(d: Arc<Daemon>, stream: UnixStream) -> Result<()> {
 /// A `watch` connection: an event per change of the tree's generation, at most one each 50 ms (a burst of changes is
 /// one event, sent after the burst's first), until the client sends anything or goes.
 async fn watch(mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H) -> Result<()> {
-    let mut rx = CHANGES.subscribe();
+    let mut rx = changes().subscribe();
     rx.mark_unchanged();
     loop {
         tokio::select! {
@@ -1569,7 +1575,7 @@ async fn ui_listen(
     repl: proto::Str, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf, a: H,
 ) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(crate::ui_feed::FEED_CAP);
-    let id = FEEDS.lock().listen(&repl, FeedSink(tx));
+    let id = feeds().lock().listen(&repl, FeedSink(tx));
     let out = async {
         loop {
             tokio::select! {
@@ -1582,7 +1588,7 @@ async fn ui_listen(
         }
     }
     .await;
-    FEEDS.lock().gone(&repl, id);
+    feeds().lock().gone(&repl, id);
     out
 }
 

@@ -60,6 +60,8 @@ use cef::*;
 #[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_int, c_void};
 #[cfg(target_os = "macos")]
+use harness_mach::c_str;
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
@@ -246,18 +248,18 @@ fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, MainError> {
         // SAFETY: dlerror takes no arguments. Its non-null thread-local C string is copied immediately.
         let why = unsafe {
             let message = libc::dlerror();
-            if message.is_null() { c"dlopen failed without a diagnostic".to_owned() } else { core::ffi::CStr::from_ptr(message).to_owned() }
+            if message.is_null() { c_str!("dlopen failed without a diagnostic").to_owned() } else { core::ffi::CStr::from_ptr(message).to_owned() }
         };
         return Err(MainError::SandboxLoad { lib, why });
     }
     let library = SandboxLibrary(h);
     // SAFETY: library owns the live handle and the static symbol name is NUL-terminated.
-    let sym = unsafe { libc::dlsym(library.0, c"cef_sandbox_initialize".as_ptr()) };
+    let sym = unsafe { libc::dlsym(library.0, c_str!("cef_sandbox_initialize").as_ptr()) };
     if sym.is_null() {
         return Err(MainError::NoSandboxInit { lib });
     }
     // SAFETY: the live library handle owns both symbols. Resolve cleanup before creating a context.
-    let destroy = unsafe { libc::dlsym(library.0, c"cef_sandbox_destroy".as_ptr()) };
+    let destroy = unsafe { libc::dlsym(library.0, c_str!("cef_sandbox_destroy").as_ptr()) };
     if destroy.is_null() {
         return Err(MainError::NoSandboxDestroy { lib });
     }

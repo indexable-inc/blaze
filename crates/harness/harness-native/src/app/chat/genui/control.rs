@@ -1268,8 +1268,10 @@ impl App {
             // press (`genui_pointer_down`), before focus reaches it.
             let settled = !went_down;
             if settled {
-                if let Some(f) = live.field.take_if(|f| focused.as_ref().map_or(true, |s| s.node != f.spec.node)) {
-                    out.extend(retire_field(&mut live, f, a));
+                if live.field.as_ref().is_some_and(|f| focused.as_ref().map_or(true, |s| s.node != f.spec.node)) {
+                    if let Some(f) = live.field.take() {
+                        out.extend(retire_field(&mut live, f, a));
+                    }
                 }
                 if let Some(s) = focused.as_ref().filter(|_| live.field.is_none()) {
                     drop(live);

@@ -747,8 +747,14 @@ fn distribute(items: &[Item], i: usize, kids: &[usize], a: usize, inner: f32) ->
         let mut order: Vec<usize> = (0..kids.len()).filter(|&k| soft(k)).collect();
         let priority = |k: usize| items[kids[k]].priority;
         order.sort_by(|&a, &b| priority(a).total_cmp(&priority(b)));
-        for level in order.chunk_by(|&a, &b| priority(a) == priority(b)) {
-            let mut shrinkable = level.to_vec();
+        let mut start = 0;
+        while start < order.len() {
+            let mut end = start + 1;
+            while end < order.len() && priority(order[end - 1]) == priority(order[end]) {
+                end += 1;
+            }
+            let mut shrinkable = order[start..end].to_vec();
+            start = end;
             while free < -0.01 && !shrinkable.is_empty() {
                 let total: f32 = shrinkable.iter().map(|&k| sizes[k]).sum();
                 if total <= 0.0 {

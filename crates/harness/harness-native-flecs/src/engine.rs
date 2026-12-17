@@ -1383,10 +1383,23 @@ impl WorldCore {
             pairs.retain(|&(_, target)| ecs.is_alive(target));
             ecs.is_alive(entity) && !pairs.is_empty()
         });
-        // The caller must release the world borrow before dropping captures.
+        // Keep registration order in both lists. The caller drops retired captures
+        // after releasing the world borrow. Allocate only when removing entries.
+        fn retire<T>(entries: &mut Vec<T>, dead: impl Fn(&T) -> bool) -> Vec<T> {
+            let Some(first) = entries.iter().position(&dead) else { return Vec::new() };
+            let mut retired = Vec::new();
+            for entry in entries.split_off(first) {
+                if dead(&entry) {
+                    retired.push(entry);
+                } else {
+                    entries.push(entry);
+                }
+            }
+            retired
+        }
         (
-            self.systems.extract_if(.., |s| !ecs.is_alive(s.entity)).collect(),
-            self.observers.extract_if(.., |o| !ecs.is_alive(o.entity)).collect(),
+            retire(&mut self.systems, |s| !ecs.is_alive(s.entity)),
+            retire(&mut self.observers, |o| !ecs.is_alive(o.entity)),
         )
     }
 

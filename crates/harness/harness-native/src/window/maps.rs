@@ -46,6 +46,7 @@
 use super::{HarnessView, callback, with};
 use crate::app::{MapCard, Places};
 use block2::RcBlock;
+use harness_mach::c_str;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
@@ -76,11 +77,11 @@ const LABEL_BOX: f64 = 24.0;
 /// VectorKit's `VKLabelMarker`; `_selectedLabelMarker` is the one selected (or nil) and `_deselectLabelMarkerAnimated:`
 /// (a BOOL) lets it go. A map lacking any of them leaves its points of interest unpressable and says so
 /// (`pois_pressable`, and the test `pois_are_pressable`).
-const POI_SELECTORS: [&core::ffi::CStr; 3] = [c"_setCanSelectPOIs:", c"_selectedLabelMarker", c"_deselectLabelMarkerAnimated:"];
+const POI_SELECTORS: [&core::ffi::CStr; 3] = [c_str!("_setCanSelectPOIs:"), c_str!("_selectedLabelMarker"), c_str!("_deselectLabelMarkerAnimated:")];
 /// What is read of a `VKLabelMarker` (private, VectorKit): whether it is a place of Apple Maps (`hasBusinessID`, a
 /// BOOL), which (`businessID`, an unsigned 64-bit number: the place's `MKMapItemIdentifier` is "I" and its 16 hex
 /// digits, upper case) and where its mark is (`coordinate`, `{?=dd}`: latitude, longitude).
-const LABEL_SELECTORS: [&core::ffi::CStr; 3] = [c"hasBusinessID", c"businessID", c"coordinate"];
+const LABEL_SELECTORS: [&core::ffi::CStr; 3] = [c_str!("hasBusinessID"), c_str!("businessID"), c_str!("coordinate")];
 
 /// Whether instances of the class named `class` answer every selector of `names`.
 #[cfg(test)]
@@ -90,8 +91,8 @@ fn answers(class: &core::ffi::CStr, names: &[&core::ffi::CStr]) -> bool {
 
 /// Whether this system's MapKit lets Apple's points of interest be pressed ([`POI_SELECTORS`], [`LABEL_SELECTORS`]).
 fn pois_pressable() -> bool {
-    AnyClass::get(c"MKMapView").is_some_and(map_abi)
-        && AnyClass::get(c"VKLabelMarker").is_some_and(label_abi)
+    AnyClass::get(c_str!("MKMapView")).is_some_and(map_abi)
+        && AnyClass::get(c_str!("VKLabelMarker")).is_some_and(label_abi)
 }
 
 // Private methods can keep their names while changing their calling conventions.
@@ -424,7 +425,7 @@ impl MapDelegate {
     /// main queue: a pin's goes to its card ([`Maps::swap`]), a point of interest's is its place card; one that fails
     /// is said once and leaves the map as it is.
     fn resolve(&self, place: &str, want: Want) {
-        let (Some(id_class), Some(request_class)) = (AnyClass::get(c"MKMapItemIdentifier"), AnyClass::get(c"MKMapItemRequest")) else {
+        let (Some(id_class), Some(request_class)) = (AnyClass::get(c_str!("MKMapItemIdentifier")), AnyClass::get(c_str!("MKMapItemRequest"))) else {
             eprintln!("harness-native: maps: place {place}: MapKit has no MKMapItemRequest (macOS 15's): its pin stays plain");
             return;
         };
@@ -487,7 +488,7 @@ impl MapDelegate {
     /// What `mapView:didSelectAnnotationView:` does: a place of Apple Maps shows its card, pointing at its pin.
     fn pin_selected(&self, map: &MKMapView, view: &MKAnnotationView) {
         // The typed downcast looks up the class, which is absent before macOS 15.
-        if AnyClass::get(c"MKMapItemAnnotation").is_none() {
+        if AnyClass::get(c_str!("MKMapItemAnnotation")).is_none() {
             return;
         }
         // SAFETY: -[MKAnnotationView annotation] is an object or nil.
@@ -575,7 +576,7 @@ impl MapDelegate {
     fn present(&self, map: &MKMapView, anchor: &NSView, rect: NSRect, item: &AnyObject, of: Shown) {
         self.dismiss();
         let mtm = self.mtm();
-        let Some(class) = AnyClass::get(c"MKMapItemDetailViewController") else {
+        let Some(class) = AnyClass::get(c_str!("MKMapItemDetailViewController")) else {
             eprintln!("harness-native: maps: MapKit has no MKMapItemDetailViewController (macOS 15's): no place card is shown");
             return;
         };
@@ -711,7 +712,7 @@ impl Maps {
     fn swap(&mut self, card: u64, place: &str, item: &AnyObject) {
         let Some(card) = self.cards.iter_mut().find(|c| c.id == card) else { return };
         let Some(at) = card.pins.iter().position(|p| p.ivars().place == place) else { return };
-        if AnyClass::get(c"MKMapItemAnnotation").is_none() {
+        if AnyClass::get(c_str!("MKMapItemAnnotation")).is_none() {
             eprintln!("harness-native: maps: card {}: MKMapItemAnnotation unavailable", card.id);
             return;
         }
@@ -924,12 +925,12 @@ mod tests {
     /// ([`POI_SELECTORS`], [`LABEL_SELECTORS`]), and the public classes of a place card (macOS 15's) with them.
     #[test]
     fn pois_are_pressable() {
-        assert!(answers(c"MKMapView", &POI_SELECTORS), "MKMapView lacks one of {POI_SELECTORS:?}");
-        assert!(answers(c"VKLabelMarker", &LABEL_SELECTORS), "VKLabelMarker lacks one of {LABEL_SELECTORS:?}");
+        assert!(answers(c_str!("MKMapView"), &POI_SELECTORS), "MKMapView lacks one of {POI_SELECTORS:?}");
+        assert!(answers(c_str!("VKLabelMarker"), &LABEL_SELECTORS), "VKLabelMarker lacks one of {LABEL_SELECTORS:?}");
         assert!(super::pois_pressable());
-        assert!(answers(c"MKMapItemIdentifier", &[c"initWithIdentifierString:"]));
-        assert!(answers(c"MKMapItemRequest", &[c"initWithMapItemIdentifier:", c"getMapItemWithCompletionHandler:"]));
-        assert!(answers(c"MKMapItemAnnotation", &[c"initWithMapItem:", c"mapItem"]));
-        assert!(answers(c"MKMapItemDetailViewController", &[c"initWithMapItem:displaysMap:", c"setDelegate:"]));
+        assert!(answers(c_str!("MKMapItemIdentifier"), &[c_str!("initWithIdentifierString:")]));
+        assert!(answers(c_str!("MKMapItemRequest"), &[c_str!("initWithMapItemIdentifier:"), c_str!("getMapItemWithCompletionHandler:")]));
+        assert!(answers(c_str!("MKMapItemAnnotation"), &[c_str!("initWithMapItem:"), c_str!("mapItem")]));
+        assert!(answers(c_str!("MKMapItemDetailViewController"), &[c_str!("initWithMapItem:displaysMap:"), c_str!("setDelegate:")]));
     }
 }

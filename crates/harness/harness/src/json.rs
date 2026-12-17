@@ -53,7 +53,7 @@ pub fn quoted(s: &str, a: H) -> String {
 ///
 /// # Errors
 /// `v` cannot be serialized as JSON.
-pub fn try_line(v: &Value, a: H) -> Result<String, blaze_json::Error> {
+pub fn try_line(v: &Value, a: H) -> Result<String, blaze_json::WriteError<H>> {
     blaze_json::to_string_in(v, blaze_json::WriteOptions::COMPACT, a)
         .map(|text| text.as_str().to_owned())
 }
