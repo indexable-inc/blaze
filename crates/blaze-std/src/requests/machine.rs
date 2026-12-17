@@ -923,10 +923,10 @@ impl<'cx, 'w> NetHttpHandler<'cx, 'w> {
 impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
     type Error = NetHttpHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: HttpStepReq,
-        deliver: impl FnOnce(blaze_machine::Perform<HttpStepAns<'_>>) -> Out,
+        #[blaze::consumes] request: HttpStepReq,
+        #[blaze::consumes] deliver: impl FnOnce(blaze_machine::Perform<HttpStepAns<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         use blaze_machine::{GraceBudget, Perform};
 
@@ -1094,10 +1094,10 @@ impl<'cx, 'c> BorrowedConnHttpHandler<'cx, 'c> {
 impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
     type Error = NetHttpHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: HttpStepReq,
-        deliver: impl FnOnce(blaze_machine::Perform<HttpStepAns<'_>>) -> Out,
+        #[blaze::consumes] request: HttpStepReq,
+        #[blaze::consumes] deliver: impl FnOnce(blaze_machine::Perform<HttpStepAns<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         use blaze_machine::Perform;
 
@@ -1662,10 +1662,10 @@ mod tests {
         impl Handler<HttpStepReq> for ChunkedScratchHandler {
             type Error = ();
 
-            fn perform<Out>(
+            fn perform<#[blaze::linear] Out>(
                 &mut self,
-                request: HttpStepReq,
-                deliver: impl FnOnce(Perform<HttpStepAns<'_>>) -> Out,
+                #[blaze::consumes] request: HttpStepReq,
+                #[blaze::consumes] deliver: impl FnOnce(Perform<HttpStepAns<'_>>) -> Out,
             ) -> Result<Out, Self::Error> {
                 match request {
                     HttpStepReq::Send { len, .. } => {

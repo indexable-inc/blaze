@@ -246,7 +246,7 @@ impl Record {
                 Call::Exit { status } => {
                     blaze_cbor::uint(&mut out, 5);
                     // The status's bits, as the wire carries them.
-                    blaze_cbor::uint(&mut out, u64::from(status.cast_unsigned()));
+                    blaze_cbor::uint(&mut out, u64::from(*status as u32));
                 }
             }
             blaze_cbor::uint(&mut out, u64::from(called.code));
@@ -297,7 +297,7 @@ impl Record {
                     let bytes = reader.bytes(Record::BYTES_MOST, "an effect's bytes")?.to_vec();
                     Call::Effect { bytes, budget_ns: reader.uint()? }
                 }
-                _ => Call::Exit { status: (reader.uint_most(u64::from(u32::MAX), "an exit status")? as u32).cast_signed() },
+                _ => Call::Exit { status: reader.uint_most(u64::from(u32::MAX), "an exit status")? as u32 as i32 },
             };
             let code = reader.uint_most(u64::from(u32::MAX), "an answer's code")? as u32;
             let value = reader.uint()?;

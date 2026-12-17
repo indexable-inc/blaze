@@ -599,12 +599,6 @@ impl fmt::Debug for CancelToken {
 /// interrupt self-pipe into every `poll()` without changing `RunChild` signatures.
 #[cfg(unix)]
 #[inline]
-pub(crate) fn active_wake_fd() -> Option<RawFd> {
-    pin_active_wake_fd().map(|guard| guard.fd())
-}
-
-#[cfg(unix)]
-#[inline]
 pub(crate) fn pin_active_wake_fd() -> Option<WakeFdGuard> {
     CancelToken::global().pin_wake_fd()
 }
@@ -1210,7 +1204,7 @@ mod tests {
         let next = CommandInterrupt::install().expect("reinstall for pin");
         assert!(next.token().wake_generation > token.wake_generation);
         assert!(token.pin_wake_fd().is_none());
-        assert_eq!(active_wake_fd(), Some(next.wake_fd()));
+        assert_eq!(pin_active_wake_fd().map(|guard| guard.fd()), Some(next.wake_fd()));
         token.cancel(By::Interrupt);
         assert!(!next.token().is_cancelled());
         next.token().cancel(By::Terminate);

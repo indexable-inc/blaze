@@ -21,7 +21,7 @@ use core::time::Duration;
 use blaze_core::wait::Deadline;
 use blaze_core::{Boot, Completion, Done, Driver, Effect, FileName, IoError, NoBoot, Tag};
 
-use super::Io;
+use super::{Ends, Io, PollStep};
 use crate::fs::{Dir, ReadWrite};
 use crate::path::Path;
 
@@ -170,6 +170,18 @@ impl LentDriver {
     }
 }
 
+impl Drop for LentDriver {
+    fn drop(&mut self) {
+        // Late lock completions are released by the world's discard path.
+        for (world_tag, _) in self.flight.drain(..) {
+            self.io.forget(world_tag, Ends::Once);
+        }
+        for (_, lock) in self.locks.drain(..) {
+            self.io.discard_settled(lock, Done::Locked);
+        }
+    }
+}
+
 impl Driver for LentDriver {
     fn submit(&mut self, effects: &mut Vec<Effect>) {
         for mut effect in effects.drain(..) {
@@ -201,9 +213,12 @@ impl Driver for LentDriver {
             if moved > 0 || self.flight.is_empty() {
                 return moved;
             }
-            // Nothing of ours kept: one poll of the world, which keeps what it brings for each
-            // waiter. Polled nothing: the world waited to `until` already.
-            if self.io.poll(until) == 0 || until.passed(self.io.now()) {
+            // Another poller may have buffered our last completion since take_mine.
+            // Recheck under the same lock that admits a blocking poll.
+            let step = self.io.poll_matching(until, |world| {
+                world.got.iter().any(|c| self.flight.iter().any(|&(tag, _)| tag == c.tag)).then_some(())
+            });
+            if matches!(step, PollStep::Polled(0)) || until.passed(self.io.now()) {
                 return self.take_mine(out);
             }
         }

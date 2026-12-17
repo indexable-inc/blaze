@@ -48,10 +48,6 @@ pub const SLICE: Duration = Duration::from_millis(2);
 /// The span a wait of [`Spawner::output`] is named by in a [`Stopped`].
 const OUTPUT_SPAN: &str = "bstd::procs output";
 
-/// `SIGKILL`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const SIGKILL: i32 = 9;
-
 /// What becomes of one of the child's standard output and error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Collect {
@@ -591,35 +587,6 @@ impl<P: Planted<CollectPlant>> Collector<P> {
     }
 }
 
-/// `SIGKILL` to the group `group` of a child already reaped. A group already gone (`ESRCH`; on
-/// macOS also `EPERM` for a group whose members all ended) is the end the kill asks for; any
-/// other answer is named, with its errno.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn kill_reaped_group(id: crate::procs::ProcId) -> Result<(), RunError> {
-    let group = match i32::try_from(id.0) {
-        Ok(pid) if pid > 0 => pid,
-        Ok(_) | Err(_) => return Err(RunError {
-            step: super::run::RunStep::Kill,
-            proc: Some(id),
-            fault: super::run::RunFault::Host { what: "invalid child process group", os: 0 },
-        }),
-    };
-    #[cfg(target_os = "macos")]
-    let killed = blaze_sys::seatbelt::kill_group(group, SIGKILL);
-    #[cfg(target_os = "linux")]
-    let killed = blaze_sys::linux::kill_group(group, SIGKILL as u32);
-    match killed {
-        Ok(()) | Err(blaze_sys::Errno::Srch) => Ok(()),
-        #[cfg(target_os = "macos")]
-        Err(blaze_sys::Errno::Perm) => Ok(()),
-        Err(errno) => Err(RunError {
-            step: super::run::RunStep::Kill,
-            proc: Some(id),
-            fault: super::run::RunFault::Host { what: "killpg (what the ended child left in its group)", os: i32::from(errno.raw()) },
-        }),
-    }
-}
-
 impl Spawner {
     /// `spec` run to its end: started linked ([`Spawner::start`]), its kept streams read until
     /// closed into `alloc`, its end waited for, all by `cx`'s deadline. How it ended and what it
@@ -674,7 +641,6 @@ impl Spawner {
         plant: P,
     ) -> Result<Collected, OutputFault> using alloc: Alloc<'_> {
         let Started { child, pipes: Pipes { stdout, stderr } } = started;
-        let group = child.id();
         let task = cx.deadline();
         let mut core = Collector::new(spec.stdout, spec.stderr, spec.own_group, plant);
         let mut kept = LinearGuard::new((Vec::new(), Vec::new()), |streams| streams.drop_with(alloc));
@@ -729,10 +695,8 @@ impl Spawner {
                     }
                 }
                 Step::KillGroup => {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    kill_reaped_group(group).map_err(OutputFault::Run)?;
-                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                    let _ = group;
+                    // Run::wait already killed the group before reaping its leader.
+                    // Its numeric id could now identify an unrelated group.
                     core.killed();
                 }
                 Step::Done(exit) => {

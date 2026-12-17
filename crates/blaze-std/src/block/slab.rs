@@ -104,7 +104,7 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
         plant: P,
     ) -> Result<Self, BlockError> {
         let max_bytes = config.validate(BlockOp::Open)?;
-        if !committed_cursor.is_multiple_of(8) || committed_cursor > max_bytes {
+        if committed_cursor % 8 != 0 || committed_cursor > max_bytes {
             return Err(core_error(
                 BlockOp::Open,
                 None,
@@ -178,7 +178,9 @@ impl<P: Planted<StoragePlant>> AppendSlab<P> {
                 BlockOp::Write,
                 Some(Range {
                     at: Lba(self.config.base_lba.0 + self.write_cursor / PAGE_BYTES as u64),
-                    len: Blocks(aligned_len.div_ceil(PAGE_BYTES as u64)),
+                    len: Blocks(
+                        aligned_len / PAGE_BYTES as u64 + u64::from(aligned_len % PAGE_BYTES as u64 != 0),
+                    ),
                 }),
                 BlockKind::Past { size: self.config.max_blocks },
             ));

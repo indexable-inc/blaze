@@ -252,9 +252,9 @@ impl Cut {
     /// them are taken, a part of one at their end kept.
     pub(super) fn next(&mut self, bytes: &mut &[u8]) -> Option<Answer> {
         if self.len == 0 {
-            if let Some((record, rest)) = bytes.split_first_chunk::<{ Answer::LEN }>() {
-                *bytes = rest;
-                return Some(Answer::from_bytes(*record));
+            if let Some(record) = super::word::<{ Answer::LEN }>(bytes, 0) {
+                *bytes = &bytes[Answer::LEN..];
+                return Some(Answer::from_bytes(record));
             }
         }
         let take = (Answer::LEN - self.len).min(bytes.len());

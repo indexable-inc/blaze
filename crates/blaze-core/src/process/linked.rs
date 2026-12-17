@@ -163,9 +163,14 @@ impl LinkedChild {
                     // `self.pid` is unreaped, so its process group id (`self.pid`) cannot be
                     // reused. Terminate any surviving helpers spawned inside the child's process
                     // group before reaping the leader so helpers never outlive a finished test
-                    // or command. A group with no member left is `ESRCH`, which is what was
-                    // asked; the result is not read, as before.
-                    _ = signal::kill(-self.pid, SIGKILL);
+                    // or command. Report failures here while the pid is still pinned.
+                    match signal::kill(-self.pid, SIGKILL) {
+                        Ok(()) | Err(Errno::Srch) => {}
+                        // macOS can report EPERM for a group whose members all exited.
+                        #[cfg(target_os = "macos")]
+                        Err(Errno::Perm) => {}
+                        Err(errno) => return Err(self.error(LinkOp::KillGroup, i32::from(errno.raw()))),
+                    }
                 }
                 self.reap_now().map(Waited::Ended)
             }

@@ -99,7 +99,7 @@ impl DeadlinePipe {
                         {
                             Ok(Once::Ready(Read::Closed))
                         }
-                        Err(err) => Err(io::Error::from_raw_os_error(err.code().cast_signed())),
+                        Err(err) => Err(io::Error::from_raw_os_error(err.code() as i32)),
                     }
                 }
                 Ok(_) => {
@@ -119,7 +119,7 @@ impl DeadlinePipe {
                 {
                     Ok(Once::Ready(Read::Closed))
                 }
-                Err(err) => Err(io::Error::from_raw_os_error(err.code().cast_signed())),
+                Err(err) => Err(io::Error::from_raw_os_error(err.code() as i32)),
             }
         });
         match waited {
@@ -198,18 +198,18 @@ impl LinkedChild {
                 if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
                     let _ = err;
                 }
-                return Ok(Exit::Exited(code.cast_signed()));
+                return Ok(Exit::Exited(code as i32));
             }
             Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
+            Err(err) => return Err(self.error(LinkOp::KillGroup, err.code() as i32)),
         }
         if let Err(err) = self.job.terminate(KILL_EXIT_CODE) {
             return match process_exit_code(self.process.handle()) {
                 Ok(Some(code)) => {
                     self.reaped = true;
-                    Ok(Exit::Exited(code.cast_signed()))
+                    Ok(Exit::Exited(code as i32))
                 }
-                Ok(None) | Err(_) => Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
+                Ok(None) | Err(_) => Err(self.error(LinkOp::KillGroup, err.code() as i32)),
             };
         }
         self.wait_and_read_after_kill(LinkOp::KillGroup)
@@ -220,24 +220,24 @@ impl LinkedChild {
         match process_exit_code(self.process.handle()) {
             Ok(Some(code)) => {
                 self.reaped = true;
-                return Ok(Exit::Exited(code.cast_signed()));
+                return Ok(Exit::Exited(code as i32));
             }
             Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::KillGroup, err.code().cast_signed())),
+            Err(err) => return Err(self.error(LinkOp::KillGroup, err.code() as i32)),
         }
         if let Err(err) = terminate_process(self.process.handle(), KILL_EXIT_CODE) {
             if err.code() == ERROR_ACCESS_DENIED {
                 match process_exit_code(self.process.handle()) {
                     Ok(Some(code)) => {
                         self.reaped = true;
-                        return Ok(Exit::Exited(code.cast_signed()));
+                        return Ok(Exit::Exited(code as i32));
                     }
                     Ok(None) | Err(_) => {
-                        return Err(self.error(LinkOp::KillGroup, err.code().cast_signed()));
+                        return Err(self.error(LinkOp::KillGroup, err.code() as i32));
                     }
                 }
             }
-            return Err(self.error(LinkOp::KillGroup, err.code().cast_signed()));
+            return Err(self.error(LinkOp::KillGroup, err.code() as i32));
         }
         self.wait_and_read_after_kill(LinkOp::KillGroup)
     }
@@ -247,7 +247,7 @@ impl LinkedChild {
         match process_exit_code(self.process.handle()) {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => {}
-            Err(err) => return Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
+            Err(err) => return Err(self.error(LinkOp::Terminate, err.code() as i32)),
         }
         let res = if self.own_group {
             self.job.terminate(KILL_EXIT_CODE)
@@ -259,10 +259,10 @@ impl LinkedChild {
             Err(err) if err.code() == ERROR_ACCESS_DENIED => {
                 match process_exit_code(self.process.handle()) {
                     Ok(Some(_)) => Ok(()),
-                    Ok(None) | Err(_) => Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
+                    Ok(None) | Err(_) => Err(self.error(LinkOp::Terminate, err.code() as i32)),
                 }
             }
-            Err(err) => Err(self.error(LinkOp::Terminate, err.code().cast_signed())),
+            Err(err) => Err(self.error(LinkOp::Terminate, err.code() as i32)),
         }
     }
 
@@ -274,15 +274,15 @@ impl LinkedChild {
                 Ok(exit)
             }
             Ok(Wait::TimedOut) => Err(self.error(op, 0)),
-            Err(err) => Err(self.error(op, err.code().cast_signed())),
+            Err(err) => Err(self.error(op, err.code() as i32)),
         }
     }
 
     fn read_exit_code(&self) -> Result<Exit, LinkError> {
         match process_exit_code(self.process.handle()) {
-            Ok(Some(code)) => Ok(Exit::Exited(code.cast_signed())),
+            Ok(Some(code)) => Ok(Exit::Exited(code as i32)),
             Ok(None) => Err(self.error(LinkOp::Reap, 0)),
-            Err(err) => Err(self.error(LinkOp::Reap, err.code().cast_signed())),
+            Err(err) => Err(self.error(LinkOp::Reap, err.code() as i32)),
         }
     }
 
@@ -433,7 +433,7 @@ fn inherit_or_null(stream: StdStream, writable: bool) -> Result<OwnedHandle, Win
 }
 
 fn prepare_streams(command: &Command, streams: Streams) -> Result<PreparedStreams, LinkError> {
-    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code() as i32);
     let mut inherits_console = false;
 
     let child_in = match streams.stdin {
@@ -502,12 +502,12 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     // cleanup for all `ParentDeath` modes.
     let _ = link.parent_death;
 
-    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code() as i32);
     let map_io = |err: io::Error| {
         refuse_command(
             command,
             LinkOp::Spawn,
-            err.raw_os_error().unwrap_or(ERROR_INVALID_PARAMETER.cast_signed()),
+            err.raw_os_error().unwrap_or(ERROR_INVALID_PARAMETER as i32),
         )
     };
 
@@ -622,12 +622,12 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
 /// with `NUL` stdio and no Job Object so the child outlives the parent.
 pub fn start_detached(command: &Command) -> Result<u32, LinkError> {
     validate_command(command)?;
-    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code().cast_signed());
+    let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, err.code() as i32);
     let map_io = |err: io::Error| {
         refuse_command(
             command,
             LinkOp::Spawn,
-            err.raw_os_error().unwrap_or(ERROR_INVALID_PARAMETER.cast_signed()),
+            err.raw_os_error().unwrap_or(ERROR_INVALID_PARAMETER as i32),
         )
     };
 

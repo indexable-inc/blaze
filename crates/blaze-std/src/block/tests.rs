@@ -136,7 +136,7 @@ impl Room {
         let n = size.get() as usize;
         let raw = vec![0u8; len + 2 * n];
         let addr = raw.as_ptr().addr();
-        let at = addr.next_multiple_of(n) - addr;
+        let at = (n - addr % n) % n;
         Room { raw, at, len }
     }
 

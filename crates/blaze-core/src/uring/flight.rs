@@ -615,9 +615,12 @@ impl Uring {
         }
         // Timers need no ring, but end with it as everything in flight does.
         self.timers.drain(|_, tag| self.ready.push(failed(tag)));
+        // A newer spawn can own the same tag. Fail every live child, including
+        // those no longer reachable through the kill-by-tag index.
+        self.spawning.clear();
         // alloc: the error path, once.
         let mut spawns: Vec<(u64, Handle<Spawning>)> =
-            self.spawning.drain().map(|(tag, it)| (tag.0, it)).collect();
+            self.spawns.iter().map(|(id, child)| (child.tag.0, id)).collect();
         radix::sort_copy_by_key(&mut spawns, |it| it.0);
         for (_, spawn) in spawns {
             let mut spawn = self.spawns.remove(spawn).expect("in flight");
@@ -1344,7 +1347,7 @@ impl Uring {
     /// cancelled and the flushes answered as the cancel completes ([`flushed`]).
     pub(super) fn answer_flushes(&mut self, tag: Tag, handle: Handle<Watching>) {
         let Some(&id) = self.watches.get(&tag) else { return };
-        if self.ops.get(id).is_none_or(|hot| hot.kind != Kind::Watch || hot.of != handle.to_bits())
+        if self.ops.get(id).map_or(true, |hot| hot.kind != Kind::Watch || hot.of != handle.to_bits())
         {
             return;
         }
@@ -1383,7 +1386,7 @@ impl Uring {
         finish.waited_by(tag);
         let input = mem::take(&mut finish.command.stdin);
         let parts = 3 + usize::from(stdin.is_some());
-        let spawn = self.spawns.insert(Spawning {
+        let mut pending = Some(Spawning {
             tag,
             pid,
             pidfd,
@@ -1394,6 +1397,21 @@ impl Uring {
             exited: false,
             failed: None,
         });
+        // Slab allocation can fail after the child starts. Keep ownership until
+        // try_insert_with has a slot, so even that path kills and reaps it.
+        let spawn = match self.spawns.try_insert_with(|_| pending.take().expect("one child")) {
+            Ok(spawn) => spawn,
+            Err(error) => {
+                let child = pending.expect("no slot was allocated");
+                drop((stdin, stdout, stderr));
+                let killed = kill(child.pidfd.as_raw_fd());
+                let reaped = child.finish.exited(child.pid, child.stdout, child.stderr).map(|_| ());
+                // alloc: the error of recording the child and both cleanup outcomes.
+                return Err(io::Error::other(format!(
+                    "tracking spawned child: {error}, kill: {killed:?}, reap: {reaped:?}"
+                )));
+            }
+        };
         self.spawning.insert(tag, spawn);
         let of = spawn.to_bits();
         self.start(Hot::new(tag, Kind::Exit, of), ops::NO_BYTES, Cold::EMPTY);

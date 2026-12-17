@@ -200,6 +200,15 @@ enum ChannelPoll {
     Deadline,
 }
 
+// Command teardown waits for pins. Release ours before calling the caller's
+// clock (which can itself drop the command), keeping a close-on-exec copy
+// through poll so teardown still wakes us with POLLHUP.
+fn interrupt_reader(pin: Option<crate::interrupt::WakeFdGuard>) -> Result<Option<OwnedFd>, ChannelError> {
+    pin.map(|guard| super::copy_past(guard.as_fd(), 3))
+        .transpose()
+        .map_err(|error| io_os(ChannelOp::Wait, &error))
+}
+
 impl DeadlineFd {
     /// `fd` made non-blocking (and close-on-exec), read by deadline from here on; `what` names
     /// its waits.
@@ -255,8 +264,9 @@ impl DeadlineFd {
 
     fn wait_events(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<Option<PollEvents>, ChannelError> {
         let token = crate::interrupt::CancelToken::active();
+        let interrupt = interrupt_reader(token.pin_wake_fd())?;
         wait_channel(deadline, clock, || token.is_cancelled(), |until| {
-            self.poll_events(events, token.wake_fd(), until, clock)
+            self.poll_events(events, interrupt.as_ref().map(|fd| fd.as_raw_fd()), until, clock)
         })
     }
 }
@@ -324,16 +334,15 @@ impl Channel {
         clock: &impl Clock,
     ) -> Result<Message, ChannelError> {
         loop {
-            let want = match into.first_chunk::<PREFIX>() {
-                Some(prefix) => {
-                    let len = u32::from_be_bytes(*prefix);
-                    if len > most {
-                        return Err(ChannelError::TooLong { len, most });
-                    }
-                    let body = usize::try_from(len).map_err(|_| sys(ChannelOp::Read, Errno::Overflow))?;
-                    body.checked_add(PREFIX).ok_or_else(|| sys(ChannelOp::Read, Errno::Overflow))?
+            let want = if let [a, b, c, d, ..] = into.as_slice() {
+                let len = u32::from_be_bytes([*a, *b, *c, *d]);
+                if len > most {
+                    return Err(ChannelError::TooLong { len, most });
                 }
-                None => PREFIX,
+                let body = usize::try_from(len).map_err(|_| sys(ChannelOp::Read, Errno::Overflow))?;
+                body.checked_add(PREFIX).ok_or_else(|| sys(ChannelOp::Read, Errno::Overflow))?
+            } else {
+                PREFIX
             };
             if into.len() >= want && into.len() >= PREFIX {
                 return Ok(Message::Whole { len: want });
@@ -344,14 +353,15 @@ impl Channel {
             into.try_reserve(ask).map_err(|_| sys(ChannelOp::Read, Errno::NoMem))?;
             let at = into.len();
             // read_some takes initialized bytes. Keep only the bytes read, including
-            // when the call returns a deadline, EOF or an error.
-            into.resize(at + ask, 0);
-            let read = self.end.read_some(&mut into.as_mut_slice()[at..], deadline, clock);
+            // when the call returns a deadline, EOF or an error, or the clock unwinds.
+            let mut pending = blaze_own::LinearGuard::new(&mut *into, |buf| buf.truncate(at));
+            pending.resize(at + ask, 0);
+            let read = self.end.read_some(&mut pending.as_mut_slice()[at..], deadline, clock);
             let filled = match &read {
                 Ok(Read::Bytes(n)) => *n,
                 Ok(Read::Deadline | Read::Closed) | Err(_) => 0,
             };
-            into.truncate(at + filled);
+            blaze_own::LinearGuard::dismiss(pending).truncate(at + filled);
             match read? {
                 Read::Bytes(_) => {}
                 Read::Deadline => return Ok(Message::Deadline),
@@ -459,7 +469,8 @@ impl Channel {
         if want_write {
             events = events | PollEvents::OUT;
         }
-        let interrupt_fd = crate::interrupt::active_wake_fd();
+        let interrupt = interrupt_reader(crate::interrupt::pin_active_wake_fd())?;
+        let interrupt_fd = interrupt.as_ref().map(|fd| fd.as_raw_fd());
         if (events == PollEvents::NONE && wake.is_none() && extra_read.is_none() && interrupt_fd.is_none()) || deadline.passed(clock.now()) {
             return Ok(PollReady::default());
         }

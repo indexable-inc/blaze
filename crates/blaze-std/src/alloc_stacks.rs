@@ -880,10 +880,10 @@ impl<'buf, O: OversizePolicy> SizeClassAlloc<'buf, O> {
         let Some(offset) = ptr.addr().get().checked_sub(base_addr) else {
             return;
         };
-        if !ptr.addr().get().is_multiple_of(slot_size) {
+        if ptr.addr().get() % slot_size != 0 {
             return;
         }
-        if offset.checked_add(slot_size).is_none_or(|end| end > self.backing.len()) {
+        if offset.checked_add(slot_size).map_or(true, |end| end > self.backing.len()) {
             return;
         }
         // Re-derive pointer from `self.backing.base()` to preserve full mutable buffer provenance.
@@ -1449,7 +1449,7 @@ unsafe impl Allocator for DualStackAlloc<'_> {
         let offset = self.checked_output_offset(ptr);
         if let Some(start) = offset.filter(|&start| {
             start.checked_add(old_layout.size()) == Some(self.out_cursor.get())
-                && ptr.addr().get().is_multiple_of(new_layout.align())
+                && ptr.addr().get() % new_layout.align() == 0
         }) {
             let end = start.checked_add(new_layout.size()).ok_or(AllocError)?;
             if end > self.scratch_cursor.get() {
@@ -1483,7 +1483,7 @@ unsafe impl Allocator for DualStackAlloc<'_> {
             unsafe { self.deallocate(ptr, old_layout) };
             return Ok(dangling_for(new_layout));
         }
-        if !ptr.addr().get().is_multiple_of(new_layout.align()) {
+        if ptr.addr().get() % new_layout.align() != 0 {
             let fresh = self.alloc_output_raw(new_layout)?;
             let copy_len = new_layout.size().min(old_layout.size());
             // SAFETY: `ptr` holds at least `copy_len` bytes and `fresh` is a disjoint block.
@@ -1816,7 +1816,7 @@ unsafe impl Allocator for DualScratch<'_, '_> {
             unsafe { self.deallocate(ptr, old_layout) };
             return Ok(dangling_for(new_layout));
         }
-        if !ptr.addr().get().is_multiple_of(new_layout.align()) {
+        if ptr.addr().get() % new_layout.align() != 0 {
             let fresh = self.alloc.alloc_scratch_raw(self.scope_depth, new_layout)?;
             let copy_len = new_layout.size().min(old_layout.size());
             // SAFETY: `ptr` holds at least `copy_len` bytes and `fresh` is a disjoint fresh block.
@@ -2541,7 +2541,7 @@ unsafe impl<D: VirtualPageDriver> Allocator for VirtualStackAlloc<D> {
         let offset = self.checked_offset(ptr);
         if let Some(start) = offset.filter(|&start| {
             start.checked_add(old_layout.size()) == Some(self.cursor.get())
-                && ptr.addr().get().is_multiple_of(new_layout.align())
+                && ptr.addr().get() % new_layout.align() == 0
         }) {
             let end = start.checked_add(new_layout.size()).ok_or(AllocError)?;
             self.driver.commit_to(end).map_err(|_| AllocError)?;
@@ -2576,7 +2576,7 @@ unsafe impl<D: VirtualPageDriver> Allocator for VirtualStackAlloc<D> {
             unsafe { self.deallocate(ptr, old_layout) };
             return Ok(dangling_for(new_layout));
         }
-        if !ptr.addr().get().is_multiple_of(new_layout.align()) {
+        if ptr.addr().get() % new_layout.align() != 0 {
             let fresh = self.alloc_raw(new_layout)?;
             let copy_len = new_layout.size().min(old_layout.size());
             // SAFETY: `ptr` holds at least `copy_len` bytes and `fresh` is a disjoint fresh block.
@@ -2656,7 +2656,7 @@ mod tests {
             let layout = Layout::from_size_align(req_size, 8).expect("valid layout");
             for (slot, entry) in row.iter_mut().enumerate() {
                 let block = alloc.allocate(layout).expect("warmup alloc succeeds");
-                assert!(block.cast::<u8>().addr().get().is_multiple_of(class_bytes));
+                assert!(block.cast::<u8>().addr().get() % class_bytes == 0);
                 let tag = u8::try_from((bin_idx * 17 + slot) % 251).expect("fits u8");
                 #[expect(unsafe_code, reason = "writing sentinel pattern into freshly allocated test block")]
                 // SAFETY: `block` was just allocated for `req_size` exclusive bytes.
@@ -2692,7 +2692,7 @@ mod tests {
             let other_idx = 1 - slot_idx;
 
             let block = alloc.allocate(layout).expect("steady-state alloc must succeed via LIFO");
-            assert!(block.cast::<u8>().addr().get().is_multiple_of(class_bytes));
+            assert!(block.cast::<u8>().addr().get() % class_bytes == 0);
             let tag = u8::try_from((iter % 251) + 1).expect("fits u8");
             #[expect(unsafe_code, reason = "filling test allocation with deterministic tag byte")]
             // SAFETY: `block` is exclusively allocated for `req_size` bytes.
@@ -2876,7 +2876,7 @@ mod tests {
             }
 
             // Persist every 25th iteration's result onto the bottom output stack.
-            if iter.is_multiple_of(25) {
+            if iter % 25 == 0 {
                 let rec = out
                     .alloc_slice_copy(&[iter, checksum])
                     .expect("output record survives scratch");

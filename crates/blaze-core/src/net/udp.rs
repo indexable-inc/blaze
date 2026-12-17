@@ -351,9 +351,13 @@ fn decode_byte_or_int(payload: &[u8]) -> Option<u8> {
     }
 }
 
+fn decode_int(payload: &[u8]) -> Option<c_int> {
+    let Ok(bytes) = payload.get(..C_INT_LEN)?.try_into() else { return None };
+    Some(c_int::from_ne_bytes(bytes))
+}
+
 fn decode_int_as_u8(payload: &[u8]) -> Option<u8> {
-    let &bytes = payload.first_chunk::<C_INT_LEN>()?;
-    match u8::try_from(c_int::from_ne_bytes(bytes)) {
+    match u8::try_from(decode_int(payload)?) {
         Ok(byte) => Some(byte),
         Err(_) => None,
     }
@@ -416,8 +420,7 @@ fn decode(msg: &net::msghdr) -> Said {
                     }
                     #[cfg(target_os = "linux")]
                     (net::SOL_UDP, net::UDP_GRO) => {
-                        if let Some(&bytes) = payload.first_chunk::<C_INT_LEN>() {
-                            let size = c_int::from_ne_bytes(bytes);
+                        if let Some(size) = decode_int(payload) {
                             said.segment = u32::try_from(size).ok();
                         }
                     }

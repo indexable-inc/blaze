@@ -28,7 +28,7 @@ use blaze_sys::windows::{
     },
 };
 
-use super::sys;
+use super::{sys, word};
 use crate::{FileName, Names, S_IFDIR, S_IFLNK, S_IFREG, Stamp};
 
 /// How many names one thread of a sweep stamps.
@@ -191,7 +191,7 @@ fn stamp_name(prefix: &[u16], name: &str, path: &mut Vec<u16>) -> Stamp {
 /// name costs an open, two queries and a close (some 20 µs, most of it the open), so a thread
 /// spawned for 2,048 of them (some 40 ms) costs it under 0.1%.
 fn sweepers(names: usize, cores: usize) -> usize {
-    names.div_ceil(CHUNK).clamp(1, cores.max(1))
+    crate::chunks_for(names, CHUNK).clamp(1, cores.max(1))
 }
 
 /// Every name's stamp, in order, on [`sweepers`] threads at once. Fails only when the root
@@ -214,7 +214,7 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
         }
         return Ok(out);
     }
-    let each = names.len().div_ceil(threads);
+    let each = crate::chunks_for(names.len(), threads);
     let prefix = &prefix;
     std::thread::scope(|scope| {
         for (n, stamps) in out.chunks_mut(each).enumerate() {
@@ -227,10 +227,6 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
         }
     });
     Ok(out)
-}
-
-fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..)?.first_chunk::<N>().copied()
 }
 
 /// One entry of a listing: its name's UTF-16 and its stamp; `None` where the bytes end first.
@@ -406,12 +402,12 @@ mod tests {
         assert_eq!(sweepers(CHUNK, 16), 1);
         assert_eq!(sweepers(CHUNK + 1, 16), 2);
         assert_eq!(sweepers(50_000, 16), 16);
-        assert_eq!(sweepers(50_000, 64), 50_000usize.div_ceil(CHUNK));
+        assert_eq!(sweepers(50_000, 64), crate::chunks_for(50_000usize, CHUNK));
         assert_eq!(sweepers(50_000, 0), 1);
         for names in [1, CHUNK, CHUNK + 1, 50_000, 1 << 20] {
             for cores in [1, 3, 8, 16, 64, 256] {
                 let threads = sweepers(names, cores);
-                let each = names.div_ceil(threads);
+                let each = crate::chunks_for(names, threads);
                 assert!(threads <= cores.max(1) && (threads - 1) * each < names, "{names} {cores}");
             }
         }

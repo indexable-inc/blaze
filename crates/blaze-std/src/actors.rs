@@ -3272,7 +3272,6 @@ pub struct SimActorRuntime<
     actor_count: usize,
     monitors: [Option<SimMonitorSlot>; SIM_DEFAULT_MAX_MONITORS],
     conns: [Option<SimTcpConn<BUF_CAP>>; MAX_CONNS],
-    conn_count: usize,
     pending_accepts: InlineQueue<ConnHandle, MAX_CONNS>,
     timers: [Option<SimTimerSlot>; SIM_DEFAULT_MAX_TIMERS],
 }
@@ -3297,7 +3296,6 @@ impl<
             actor_count: 0,
             monitors: core::array::from_fn(|_| None),
             conns: core::array::from_fn(|_| None),
-            conn_count: 0,
             pending_accepts: InlineQueue::new(),
             timers: core::array::from_fn(|_| None),
         }
@@ -3342,6 +3340,12 @@ impl<
 
     /// Arms (or re-arms) `timer` for `owner` relative to [`Self::now_ms`].
     pub fn arm_timer(&mut self, owner: ActorId, timer: Timer) -> Result<u64, WaitError> {
+        if !self.actor_is_live(owner) {
+            return Err(WaitError::UnknownActor { actor: owner });
+        }
+        if timer.repeating && timer.period_ms == 0 {
+            return Err(WaitError::ZeroPeriod);
+        }
         let due_ms = self.now_ms.saturating_add(timer.period_ms);
         if let Some(existing) = self
             .timers
@@ -3413,7 +3417,7 @@ impl<
 
     /// Registers a root actor (for example, `main`) directly in the runtime actor table.
     pub fn register_actor<M>(&mut self, program_id: u64) -> Result<ActorRef<M>, ActorError> {
-        self.register_actor_with_scope(program_id, None, CancelToken::never())
+        self.register_actor_with_scope(program_id, None, CancelToken::never(), || None)
     }
 
     fn register_actor_with_scope<M>(
@@ -3421,6 +3425,7 @@ impl<
         program_id: u64,
         deadline: Option<Deadline>,
         cancel: CancelToken,
+        initial: impl FnOnce() -> Option<E>,
     ) -> Result<ActorRef<M>, ActorError> {
         let slot = self
             .actors
@@ -3428,8 +3433,13 @@ impl<
             .find(|s| s.is_none())
             .ok_or(ActorError::ActorTableFull { max_actors: MAX_ACTORS })?;
         let instance_id = self.next_instance_id;
-        self.next_instance_id += 1;
         let id = ActorId::new(program_id, instance_id);
+        // User conversion can unwind. Publish neither the slot nor its ID until it succeeds.
+        let mut inbox = InlineQueue::new();
+        if let Some(msg) = initial() {
+            inbox.push(msg).map_err(|_| ActorError::MailboxFull { actor: id, capacity: MAILBOX_CAP })?;
+        }
+        self.next_instance_id += 1;
         *slot = Some(SimActorSlot {
             id,
             lifecycle: ActorLifecycle::Running,
@@ -3442,7 +3452,7 @@ impl<
             deadline,
             cancel,
             shutdown_reason: None,
-            inbox: InlineQueue::new(),
+            inbox,
             exit_inbox: InlineQueue::new(),
             timer_queue: TimerQueue::new(),
         });
@@ -3456,6 +3466,8 @@ impl<
             .conns
             .iter()
             .position(Option::is_none)
+            // Keep closed connection diagnostics until a new handle needs the slot.
+            .or_else(|| self.conns.iter().position(|c| c.as_ref().is_some_and(|c| c.closed)))
             .ok_or(TcpError::ConnTableFull { max_conns: MAX_CONNS })?;
         let conn_id = self.next_conn_id;
         self.next_conn_id += 1;
@@ -3477,7 +3489,6 @@ impl<
             c2s_pos: 0,
             server_to_client: FixedVec::new(),
         });
-        self.conn_count += 1;
         Ok(handle)
     }
 
@@ -3612,18 +3623,7 @@ impl<
             let pending_id = ActorId::new(program_id, self.next_instance_id);
             return Err(ActorError::MailboxFull { actor: pending_id, capacity: MAILBOX_CAP });
         }
-        let actor_ref = self.register_actor_with_scope::<M>(program_id, deadline, cancel)?;
-        if let Some(msg) = initial_msg {
-            let slot = self.find_actor_mut(actor_ref.raw_id())?;
-            if slot.inbox.push(E::from(msg)).is_err() {
-                let _stopped: bool = self.stop_if_live(actor_ref.raw_id());
-                return Err(ActorError::MailboxFull {
-                    actor: actor_ref.raw_id(),
-                    capacity: MAILBOX_CAP,
-                });
-            }
-        }
-        Ok(actor_ref)
+        self.register_actor_with_scope(program_id, deadline, cancel, || initial_msg.map(E::from))
     }
 
     fn actor_lifecycle_opt(&self, actor: ActorId) -> Option<ActorLifecycle> {
@@ -3642,14 +3642,17 @@ impl<
         }
     }
 
+    fn actor_is_live(&self, actor: ActorId) -> bool {
+        matches!(
+            self.actor_lifecycle_opt(actor),
+            Some(ActorLifecycle::Running | ActorLifecycle::Hibernated)
+        )
+    }
+
     /// Stops `actor` cleanly if it exists and is currently `Running` or `Hibernated`, notifying
     /// monitors and reclaiming volatile RAM. Returns `true` if a live actor was transitioned.
     fn stop_if_live(&mut self, actor: ActorId) -> bool {
-        let is_live = matches!(
-            self.actor_lifecycle_opt(actor),
-            Some(ActorLifecycle::Running | ActorLifecycle::Hibernated)
-        );
-        if !is_live {
+        if !self.actor_is_live(actor) {
             return false;
         }
         match self.transition_actor_exit(actor, ExitReason::Stopped) {
@@ -3681,20 +3684,7 @@ impl<
         E: From<M>,
     {
         let (program_id, initial_msg) = req.into_parts();
-        if program_id == 0 {
-            return Err(ActorError::UnknownProgram { program_id });
-        }
-        let actor_ref = self.register_actor::<M>(program_id)?;
-        if let Some(msg) = initial_msg {
-            let slot = self.find_actor_mut(actor_ref.raw_id())?;
-            if slot.inbox.push(E::from(msg)).is_err() {
-                return Err(ActorError::MailboxFull {
-                    actor: actor_ref.raw_id(),
-                    capacity: MAILBOX_CAP,
-                });
-            }
-        }
-        Ok(actor_ref)
+        self.exec_spawn_scoped(program_id, initial_msg, None, CancelToken::never())
     }
 
     /// Executes a [`SendReq<M>`], moving `msg` into `target`'s bounded FIFO mailbox.
@@ -3705,20 +3695,13 @@ impl<
         let (target, msg) = req.into_parts();
         let actor = target.raw_id();
         let slot = self.find_actor_mut(actor)?;
-        match slot.lifecycle {
-            ActorLifecycle::Running => {}
-            ActorLifecycle::Hibernated => {
-                // Message arrival cleanly wakes a hibernated actor, restoring its slice RAM while
-                // preserving its durable `ActorBlockVol` intact.
-                slot.lifecycle = ActorLifecycle::Running;
-                slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
-            }
-            ActorLifecycle::Stopped(_) => {
-                return Err(ActorError::ActorStopped { actor });
-            }
+        if matches!(slot.lifecycle, ActorLifecycle::Stopped(_)) {
+            return Err(ActorError::ActorStopped { actor });
         }
-        if slot.inbox.push(E::from(msg)).is_err() {
-            return Err(ActorError::MailboxFull { actor, capacity: MAILBOX_CAP });
+        slot.inbox.push(E::from(msg)).map_err(|_| ActorError::MailboxFull { actor, capacity: MAILBOX_CAP })?;
+        if slot.lifecycle == ActorLifecycle::Hibernated {
+            slot.lifecycle = ActorLifecycle::Running;
+            slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
         }
         Ok(())
     }
@@ -3754,6 +3737,9 @@ impl<
         #[blaze::consumes] req: AcceptReq<PORT>,
     ) -> Result<ConnHandle, TcpError> {
         req.consume();
+        if !self.actor_is_live(caller) {
+            return Err(TcpError::TargetActorUnknown { target: caller });
+        }
         let pending_len = self.pending_accepts.len();
         let mut matched: Option<ConnHandle> = None;
         for _ in 0..pending_len {
@@ -3780,10 +3766,7 @@ impl<
     ) -> Result<(), TcpError> {
         let (conn, target) = req.into_parts();
         let target_id = target.raw_id();
-        if !self
-            .find_actor(target_id)
-            .is_ok_and(|a| !matches!(a.lifecycle, ActorLifecycle::Stopped(_)))
-        {
+        if !self.actor_is_live(target_id) {
             return Err(TcpError::TargetActorUnknown { target: target_id });
         }
         let slot = self.find_conn_mut(conn)?;
@@ -3918,6 +3901,9 @@ impl<
     /// Checks passively whether `source` is ready for `caller` WITHOUT consuming, mutating, or
     /// cancelling any state or linear buffer.
     pub fn is_source_ready(&self, caller: ActorId, source: WaitSource) -> bool {
+        if !self.actor_is_live(caller) {
+            return false;
+        }
         match source {
             WaitSource::TcpAccept { port } => self
                 .conns
@@ -3930,6 +3916,7 @@ impl<
                     && c.client_to_server.len() > c.c2s_pos
             }),
             WaitSource::Inbox => self.find_actor(caller).is_ok_and(|a| a.inbox.len() > 0),
+            WaitSource::Timer { repeating: true, period_ms: 0, .. } => false,
             WaitSource::Timer { timer_id, period_ms, .. } => self
                 .timers
                 .iter()
@@ -3983,6 +3970,12 @@ impl<
         #[blaze::consumes] req: TimerTickReq,
     ) -> Result<u64, WaitError> {
         let (timer_id, period_ms, repeating) = req.into_parts();
+        if !self.actor_is_live(caller) {
+            return Err(WaitError::UnknownActor { actor: caller });
+        }
+        if repeating && period_ms == 0 {
+            return Err(WaitError::ZeroPeriod);
+        }
         if let Some(slot) = self
             .timers
             .iter_mut()
@@ -4024,6 +4017,9 @@ impl<
         deadline_ms: u64,
     ) -> Result<TimerId, TimerError> {
         let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
+        if matches!(slot.lifecycle, ActorLifecycle::Stopped(_)) {
+            return Err(TimerError::UnknownActor(actor));
+        }
         slot.timer_queue.arm_once(deadline_ms)
     }
 
@@ -4036,6 +4032,9 @@ impl<
     ) -> Result<TimerId, TimerError> {
         let now_ms = self.now_ms;
         let slot = self.find_actor_mut(actor).map_err(|_| TimerError::UnknownActor(actor))?;
+        if matches!(slot.lifecycle, ActorLifecycle::Stopped(_)) {
+            return Err(TimerError::UnknownActor(actor));
+        }
         slot.timer_queue.arm_repeating(now_ms, period_ms)
     }
 
@@ -4209,7 +4208,9 @@ impl<
         #[blaze::consumes] req: MonitorReq,
     ) -> Result<MonitorId, ActorError> {
         let target = req.into_target();
-        let _ = self.find_actor(watcher)?;
+        if matches!(self.find_actor(watcher)?.lifecycle, ActorLifecycle::Stopped(_)) {
+            return Err(ActorError::ActorStopped { actor: watcher });
+        }
         let (target_lifecycle, target_gen) = {
             let slot = self.find_actor(target)?;
             (slot.lifecycle, slot.restart_gen)
@@ -4294,11 +4295,14 @@ impl<
     /// Restarts a supervised actor slot: increments `restart_gen`, restores [`ActorLifecycle::Running`]
     /// and volatile slice RAM, clears stale queued messages, and preserves [`ActorBlockVol`].
     pub fn restart_actor(&mut self, target: ActorId) -> Result<u64, ActorError> {
+        self.retire_actor_resources(target)?;
         let slot = self.find_actor_mut(target)?;
         slot.restart_gen = slot.restart_gen.saturating_add(1);
         slot.lifecycle = ActorLifecycle::Running;
         slot.slice_ram_bytes = SIM_DEFAULT_SLICE_RAM_BYTES;
-        slot.inbox = InlineQueue::new();
+        // Notifications queued for the retired watcher belong to its old supervision state.
+        slot.exit_inbox = InlineQueue::new();
+        drop(core::mem::replace(&mut slot.inbox, InlineQueue::new()));
         Ok(slot.restart_gen)
     }
 
@@ -4346,6 +4350,9 @@ impl<
             };
             slot.restart_gen
         };
+        if reason.is_terminal() {
+            self.retire_actor_resources(target)?;
+        }
         let exit = ActorExit { actor: target, reason, generation, at_ms: self.now_ms };
         let mut watchers: [Option<ActorId>; SIM_DEFAULT_MAX_MONITORS] =
             [None; SIM_DEFAULT_MAX_MONITORS];
@@ -4369,7 +4376,36 @@ impl<
                 let _ = wslot.exit_inbox.push(exit);
             }
         }
+        if reason.is_terminal() {
+            // Drop queued messages after retirement and notifications, even if a destructor panics.
+            let slot = self.find_actor_mut(target)?;
+            drop(core::mem::replace(&mut slot.inbox, InlineQueue::new()));
+        }
         Ok(exit)
+    }
+
+    fn retire_actor_resources(&mut self, target: ActorId) -> Result<(), ActorError> {
+        let queue = &mut self.find_actor_mut(target)?.timer_queue;
+        // Keep next_id so a stale cancellation cannot cancel the restarted actor's first timer.
+        queue.entries.fill(None);
+        queue.len = 0;
+        for conn in self.conns.iter_mut().flatten() {
+            if conn.owner == Some(target) && !conn.closed {
+                conn.closed = true;
+                conn.disconnect_count += 1;
+            }
+        }
+        for timer in &mut self.timers {
+            if timer.as_ref().is_some_and(|t| t.owner == target) {
+                *timer = None;
+            }
+        }
+        for monitor in &mut self.monitors {
+            if monitor.as_ref().is_some_and(|m| m.watcher == target) {
+                *monitor = None;
+            }
+        }
+        Ok(())
     }
 
     fn find_actor(&self, actor: ActorId) -> Result<&SimActorSlot<E, MAILBOX_CAP>, ActorError> {
@@ -4458,10 +4494,10 @@ macro_rules! sim_handler {
         {
             type Error = $err;
 
-            fn perform<Out>(
+            fn perform<#[blaze::linear] Out>(
                 &mut $this,
                 #[blaze::consumes] $request: $req,
-                deliver: impl FnOnce(Perform<<$req as Request>::Answer<'_>>) -> Out,
+                #[blaze::consumes] deliver: impl FnOnce(Perform<<$req as Request>::Answer<'_>>) -> Out,
             ) -> Result<Out, Self::Error> {
                 let answer = $answer;
                 Ok(deliver(Perform::Answered(answer)))
@@ -4550,10 +4586,10 @@ where
 {
     type Error = WaitError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>,
-        deliver: impl FnOnce(Perform<BatchWake<'ev, 'tm, M>>) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<BatchWake<'ev, 'tm, M>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let wake = self.runtime.exec_wait_batch(self.caller, request)?;
         Ok(deliver(Perform::Answered(wake)))
@@ -5604,10 +5640,10 @@ mod tests {
         impl Handler<CoordReq> for CoordHandler<'_> {
             type Error = core::convert::Infallible;
 
-            fn perform<Out>(
+            fn perform<#[blaze::linear] Out>(
                 &mut self,
-                request: CoordReq,
-                deliver: impl FnOnce(Perform<CoordAns>) -> Out,
+                #[blaze::consumes] request: CoordReq,
+                #[blaze::consumes] deliver: impl FnOnce(Perform<CoordAns>) -> Out,
             ) -> Result<Out, Self::Error> {
                 match request {
                     CoordReq::Accept(r) => self

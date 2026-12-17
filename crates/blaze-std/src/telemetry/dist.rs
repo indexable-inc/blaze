@@ -96,7 +96,8 @@ impl Dist {
             return None;
         }
         let permille = u128::from(if permille > 1000 { 1000 } else { permille });
-        let wanted = (count * permille).div_ceil(1000);
+        let scaled = count * permille;
+        let wanted = scaled / 1000 + u128::from(scaled % 1000 != 0);
         let rank = if wanted == 0 { 1 } else { wanted };
         let mut seen = 0u128;
         for (at, n) in self.buckets.iter().enumerate() {

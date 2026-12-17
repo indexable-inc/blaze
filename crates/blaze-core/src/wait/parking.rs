@@ -109,14 +109,25 @@ pub(crate) fn park<K: Futex, C: Clock>(
         kernel.switch();
         word.store(PARKED, Ordering::Release);
     }
+    // A clock or kernel implementation can unwind after registration. Remove
+    // our PARKED marker in that case, preserving a concurrent unpark's token.
+    struct Registration<'a>(Option<&'a AtomicU32>);
+    impl Drop for Registration<'_> {
+        fn drop(&mut self) {
+            if let Some(word) = self.0 {
+                _ = word.compare_exchange(PARKED, EMPTY, Ordering::Release, Ordering::Relaxed);
+            }
+        }
+    }
+    let mut registration = Registration(Some(word));
     let mut retry = Retry::new(what, deadline, clock.now());
-    loop {
+    let result = loop {
         kernel.switch();
         let waited = match Futex::wait(kernel, what, word, PARKED, deadline, clock) {
             Ok(waited) => waited,
             // Not parked any more, whatever the wait says; a token that came is still one.
             Err(error) => {
-                return match word.swap(EMPTY, Ordering::Acquire) {
+                break match word.swap(EMPTY, Ordering::Acquire) {
                     NOTIFIED => Ok(Waited::Ready(())),
                     _ => Err(error),
                 };
@@ -124,7 +135,7 @@ pub(crate) fn park<K: Futex, C: Clock>(
         };
         kernel.switch();
         if word.compare_exchange(NOTIFIED, EMPTY, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            return Ok(Waited::Ready(()));
+            break Ok(Waited::Ready(()));
         }
         let passed = match waited {
             Waited::Deadline => true,
@@ -134,7 +145,7 @@ pub(crate) fn park<K: Futex, C: Clock>(
                 Ok(Next::Deadline) => true,
                 Ok(Next::Again) => false,
                 Err(error) => {
-                    return match word.swap(EMPTY, Ordering::Acquire) {
+                    break match word.swap(EMPTY, Ordering::Acquire) {
                         NOTIFIED => Ok(Waited::Ready(())),
                         _ => Err(error),
                     };
@@ -143,12 +154,14 @@ pub(crate) fn park<K: Futex, C: Clock>(
         };
         if passed {
             kernel.switch();
-            return Ok(match word.swap(EMPTY, Ordering::Acquire) {
+            break Ok(match word.swap(EMPTY, Ordering::Acquire) {
                 NOTIFIED => Waited::Ready(()),
                 _ => Waited::Deadline,
             });
         }
-    }
+    };
+    registration.0 = None;
+    result
 }
 
 /// Leaves a token on `word` and wakes its parker if it is parked.

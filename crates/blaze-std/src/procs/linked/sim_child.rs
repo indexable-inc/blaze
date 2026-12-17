@@ -227,16 +227,15 @@ impl SimChild<'_> {
     ) -> Result<Message, RunError> {
         let until = self.until(RunStep::Recv, deadline)?;
         loop {
-            let want = match into.first_chunk::<PREFIX>() {
-                Some(prefix) => {
-                    let len = u32::from_be_bytes(*prefix);
-                    let most = most.min(u32::try_from(usize::MAX - PREFIX).unwrap_or(u32::MAX));
-                    if len > most {
-                        return Err(self.error(RunStep::Recv, RunFault::Channel(ChannelError::TooLong { len, most })));
-                    }
-                    PREFIX + len as usize
+            let want = if let [a, b, c, d, ..] = into.as_slice() {
+                let len = u32::from_be_bytes([*a, *b, *c, *d]);
+                let most = most.min(u32::try_from(usize::MAX - PREFIX).unwrap_or(u32::MAX));
+                if len > most {
+                    return Err(self.error(RunStep::Recv, RunFault::Channel(ChannelError::TooLong { len, most })));
                 }
-                None => PREFIX,
+                PREFIX + len as usize
+            } else {
+                PREFIX
             };
             if into.len() >= want {
                 return Ok(Message::Whole { len: want });
@@ -292,8 +291,8 @@ impl SimChild<'_> {
             return Err(self.error(RunStep::Send, RunFault::Channel(ChannelError::NotWhole { at: whole, of: bytes.len() })));
         }
         let mut at = 0;
-        while let Some(prefix) = bytes[at..].first_chunk::<PREFIX>() {
-            at += PREFIX + u32::from_be_bytes(*prefix) as usize;
+        while let [a, b, c, d, ..] = &bytes[at..] {
+            at += PREFIX + u32::from_be_bytes([*a, *b, *c, *d]) as usize;
             self.answers = self.answers.saturating_add(1);
         }
         Ok(())

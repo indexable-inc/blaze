@@ -180,7 +180,7 @@ impl Gcra {
         if rate_per_sec == 0 || rate_per_sec > NANOS_PER_SEC {
             return Err(RateError::InvalidRatePerSec { rate_per_sec });
         }
-        let emission_interval_ns = NANOS_PER_SEC.div_ceil(rate_per_sec);
+        let emission_interval_ns = 1 + (NANOS_PER_SEC - 1) / rate_per_sec;
         Self::new(GcraOpts { emission_interval_ns, burst })
     }
 
@@ -361,7 +361,7 @@ impl TokenBucket {
         let period = u128::from(self.refill_period_ns.get());
         let rate = u128::from(self.refill_tokens.get());
         let needed_credit = deficit.saturating_mul(period).saturating_sub(self.credit);
-        let wait = needed_credit.div_ceil(rate);
+        let wait = needed_credit / rate + u128::from(needed_credit % rate != 0);
         Decision::Limited { retry_after_ns: saturating_u128_to_u64(wait) }
     }
 }

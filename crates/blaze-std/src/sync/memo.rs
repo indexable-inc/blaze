@@ -473,7 +473,7 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
             false => unsafe { &*table }.slots.len(),
         };
         // Tables have power-of-two sizes. Grow before passing three quarters full.
-        if writer.used >= room - room.div_ceil(4) {
+        if writer.used >= room - crate::chunks_for(room, 4) {
             match self.grow(shard, table, room) {
                 Ok(grown) => table = grown,
                 Err(error) => {

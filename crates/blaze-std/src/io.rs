@@ -1967,7 +1967,8 @@ impl Io {
     }
 
     /// Acquires the world lock for a poll up to `until`: if another thread is already blocked
-    /// inside `driver.poll` with a later deadline, wakes it so the shorter deadline is honoured.
+    /// inside `driver.poll` with a later deadline or buffered answers, wake it. Even an
+    /// equal-deadline waiter can have an answer buffered since its last look.
     fn lock_for_poll(&self, until: Deadline) -> LockGuard<'_, World> {
         let lock = self.world();
         if let Some(guard) = lock.try_lock() {
@@ -1983,7 +1984,9 @@ impl Io {
         pw.poll_waiters.fetch_add(1, Ordering::SeqCst);
         let _dec = DecWaiter(&pw.poll_waiters);
         pw.min_waiter_ns.fetch_min(my_ns, Ordering::SeqCst);
-        if pw.polling.load(Ordering::SeqCst) && my_ns < pw.poll_until_ns.load(Ordering::SeqCst) {
+        if pw.polling.load(Ordering::SeqCst)
+            && (pw.buffered.load(Ordering::SeqCst) || my_ns < pw.poll_until_ns.load(Ordering::SeqCst))
+        {
             pw.wake();
         }
         let guard = lock.lock();
@@ -2023,8 +2026,8 @@ impl Io {
     ) -> PollStep<T> {
         let mut got_yields = 0u32;
         loop {
-            // Drop after the lock. Returning sockets to the driver acquires it again.
-            let mut discarded = DiscardedSockets { io: self, sockets: Vec::new() };
+            // Drop after the lock. Returning handles to the driver acquires it again.
+            let mut discarded = DiscardedHandles { io: self, handles: Vec::new() };
             let mut world = self.lock_for_poll(until);
             if let Some(found) = find(&mut world) {
                 return PollStep::Found(found);
@@ -2069,6 +2072,7 @@ impl Io {
                     until
                 };
                 pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::SeqCst);
+                pw.buffered.store(!world.got.is_empty(), Ordering::SeqCst);
                 pw.polling.store(true, Ordering::SeqCst);
                 // Dekker re-check: any waiter that published an earlier deadline before
                 // `polling = true` is observed here; any waiter that publishes after observes
@@ -2087,6 +2091,12 @@ impl Io {
                         return PollStep::Polled(0);
                     }
                     continue;
+                }
+                // Pair with lock_for_poll's publication before testing polling. A waiter
+                // that arrived before publication (or lost the handoff) cannot wake this
+                // poll. Still service the driver, but never sleep on a buffered answer.
+                if !world.got.is_empty() && pw.poll_waiters.load(Ordering::SeqCst) > 0 {
+                    poll_until = Deadline::PASSED;
                 }
                 let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
                 let moved = driver.poll(polled, poll_until);
@@ -2130,7 +2140,7 @@ impl Io {
 
     /// Drop buffered completions and discard future ones until the tag ends.
     pub(crate) fn forget(&self, tag: Tag, ends: Ends) {
-        let mut discarded = DiscardedSockets { io: self, sockets: Vec::new() };
+        let mut discarded = DiscardedHandles { io: self, handles: Vec::new() };
         let mut world = self.lock_urgent();
         let World { got, abandoned, .. } = &mut *world;
         let mut finished = false;
@@ -2139,7 +2149,7 @@ impl Io {
                 return true;
             }
             finished |= ends.is_terminal(&completion.done);
-            discarded.collect(&completion.done);
+            discarded.collect(completion.tag, &completion.done);
             false
         });
         if finished {
@@ -2235,33 +2245,38 @@ fn deadline_ns(until: Deadline) -> u64 {
 }
 
 /// Driver handles have no Drop of their own. A stopped waiter never constructs
-/// the Conn or Datagrams that would otherwise take responsibility for closing.
-enum Socket {
+/// the Conn, Datagrams or FileLock that would otherwise release them.
+enum DriverHandle {
     Stream(blaze_core::Conn),
     Datagram(blaze_core::Dgram),
+    Lock(Tag),
 }
 
-struct DiscardedSockets<'a> {
+struct DiscardedHandles<'a> {
     io: &'a Io,
-    sockets: Vec<Socket>,
+    handles: Vec<DriverHandle>,
 }
 
-impl DiscardedSockets<'_> {
-    fn collect(&mut self, done: &Done) {
+impl DiscardedHandles<'_> {
+    fn collect(&mut self, tag: Tag, done: &Done) {
         if let Done::Accepted { conn } | Done::Connected { conn } = done {
-            self.sockets.push(Socket::Stream(*conn));
+            self.handles.push(DriverHandle::Stream(*conn));
         } else if let Done::Bound { sock, .. } = done {
-            self.sockets.push(Socket::Datagram(*sock));
+            self.handles.push(DriverHandle::Datagram(*sock));
+        } else if let Done::Locked = done {
+            // The driver keys the lock by the original acquisition tag.
+            self.handles.push(DriverHandle::Lock(tag));
         }
     }
 }
 
-impl Drop for DiscardedSockets<'_> {
+impl Drop for DiscardedHandles<'_> {
     fn drop(&mut self) {
-        for socket in self.sockets.drain(..) {
-            let tag = self.io.submit(|tag| match socket {
-                Socket::Stream(conn) => Effect::Hangup { conn, tag },
-                Socket::Datagram(sock) => Effect::Unbind { sock, tag },
+        for handle in self.handles.drain(..) {
+            let tag = self.io.submit(|tag| match handle {
+                DriverHandle::Stream(conn) => Effect::Hangup { conn, tag },
+                DriverHandle::Datagram(sock) => Effect::Unbind { sock, tag },
+                DriverHandle::Lock(lock) => Effect::Unlock { lock, tag },
             });
             self.io.forget(tag, Ends::Once);
         }
@@ -2269,8 +2284,8 @@ impl Drop for DiscardedSockets<'_> {
 }
 
 impl Io {
-    pub(crate) fn discard_settled(&self, done: Done) {
-        DiscardedSockets { io: self, sockets: Vec::new() }.collect(&done);
+    pub(crate) fn discard_settled(&self, tag: Tag, done: Done) {
+        DiscardedHandles { io: self, handles: Vec::new() }.collect(tag, &done);
     }
 }
 
@@ -2279,13 +2294,13 @@ fn keep(
     got: &mut Vec<Completion>,
     abandoned: &mut Vec<(Tag, Ends)>,
     completion: Completion,
-    discarded: &mut DiscardedSockets<'_>,
+    discarded: &mut DiscardedHandles<'_>,
 ) {
     let Some(at) = abandoned.iter().position(|(tag, _)| *tag == completion.tag) else {
         got.push(completion);
         return;
     };
-    discarded.collect(&completion.done);
+    discarded.collect(completion.tag, &completion.done);
     if abandoned[at].1.is_terminal(&completion.done) {
         abandoned.swap_remove(at);
     }
@@ -2454,7 +2469,7 @@ impl fmt::Debug for Io {
 
 #[cfg(test)]
 mod forget_tests {
-    use super::{Completion, DiscardedSockets, Done, Ends, Io, Tag, Vec, World, keep};
+    use super::{Completion, DiscardedHandles, Done, Ends, Io, Tag, Vec, World, keep};
     use blaze_core::{Conn, Effect, IoError};
 
     #[test]
@@ -2486,14 +2501,14 @@ mod forget_tests {
         let tag = Tag(101);
         io.forget(tag, Ends::Stream);
         {
-            let mut discarded = DiscardedSockets { io: &io, sockets: Vec::new() };
+            let mut discarded = DiscardedHandles { io: &io, handles: Vec::new() };
             let mut world = io.lock_urgent();
             let World { got, abandoned, .. } = &mut *world;
             keep(got, abandoned, Completion { tag, done: Done::Accepted { conn: Conn(1) } }, &mut discarded);
             keep(got, abandoned, Completion { tag, done: Done::Unlistened }, &mut discarded);
             assert!(got.is_empty() && abandoned.is_empty());
         }
-        io.discard_settled(Done::Connected { conn: Conn(2) });
+        io.discard_settled(tag, Done::Connected { conn: Conn(2) });
         assert!(matches!(io.asked().as_slice(), [
             Effect::Hangup { conn: Conn(1), .. }, Effect::Hangup { conn: Conn(2), .. }
         ]));
@@ -2520,7 +2535,7 @@ mod forget_tests {
         let tag = Tag(1);
         io.forget(tag, Ends::Once);
         io.forget(tag, Ends::Once);
-        let mut discarded = DiscardedSockets { io: &io, sockets: Vec::new() };
+        let mut discarded = DiscardedHandles { io: &io, handles: Vec::new() };
         let mut world = io.lock_urgent();
         let World { got, abandoned, .. } = &mut *world;
         assert_eq!(abandoned.as_slice(), &[(tag, Ends::Once)]);
@@ -2541,7 +2556,7 @@ mod forget_tests {
             io.lock_urgent().got.push(Completion { tag, done: event });
             io.forget(tag, ends);
             let cleanup = io.asked();
-            let mut discarded = DiscardedSockets { io: &io, sockets: Vec::new() };
+            let mut discarded = DiscardedHandles { io: &io, handles: Vec::new() };
             let mut world = io.lock_urgent();
             let World { got, abandoned, .. } = &mut *world;
             if let [Effect::Hangup { tag: closed, .. }] = cleanup.as_slice() {

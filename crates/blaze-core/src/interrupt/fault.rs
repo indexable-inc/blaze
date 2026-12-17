@@ -442,7 +442,7 @@ mod native {
             let mc = unsafe { &(*ctx.cast::<sig::ucontext_t>()).uc_mcontext };
             // `gregs` indices per arch/x86/include/uapi/asm/sigcontext.h:
             // REG_RBP = 10, REG_RAX = 13, REG_RSP = 15, REG_RIP = 16.
-            let reg = |idx: usize| mc.gregs.get(idx).copied().map_or(0, i64::cast_unsigned);
+            let reg = |idx: usize| mc.gregs.get(idx).copied().map_or(0, |value| value as u64);
             RegSnapshot {
                 pc: reg(16),
                 lr: 0,

@@ -882,7 +882,7 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
     let mut lost = false;
     let mut remaining = bytes;
     while !remaining.is_empty() {
-        let Some(head) = remaining.first_chunk::<METADATA>() else { return true };
+        let Some(head) = remaining.get(..METADATA) else { return true };
         let len = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]);
         let Ok(len) = usize::try_from(len) else { return true };
         let metadata_len = usize::from(u16::from_ne_bytes([head[6], head[7]]));
@@ -901,7 +901,7 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
         let mut record = None;
         let mut info = &event[metadata_len..];
         while !info.is_empty() {
-            let Some(&[kind, _, lo, hi]) = info.first_chunk::<4>() else { return true };
+            let Some(&[kind, _, lo, hi]) = info.get(..4) else { return true };
             let size = usize::from(u16::from_ne_bytes([lo, hi]));
             if size > info.len() {
                 return true;
@@ -925,7 +925,7 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
 /// `struct fanotify_event_info_fid` after its header: the file system's id, a
 /// `struct file_handle`, and of a named record the name, NUL-terminated.
 fn fid(body: &[u8], named: bool) -> Option<Record<'_>> {
-    let head = body.first_chunk::<16>()?;
+    let head = body.get(..16)?;
     let fsid = &head[..8];
     let size = u32::from_ne_bytes([head[8], head[9], head[10], head[11]]);
     let size = usize::try_from(size).ok()?;

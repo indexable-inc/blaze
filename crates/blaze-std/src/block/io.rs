@@ -156,7 +156,7 @@ pub(crate) fn check_page_buffer(
 ) -> Result<Blocks, BlockError> {
     let blocks = Blocks((byte_len as u64) / (PAGE_BYTES as u64));
     let range = Some(Range { at, len: blocks });
-    if !BlockSize::PAGE.divides(size) || byte_len == 0 || !byte_len.is_multiple_of(PAGE_BYTES) {
+    if !BlockSize::PAGE.divides(size) || byte_len == 0 || byte_len % PAGE_BYTES != 0 {
         return Err(BlockError {
             // clone: error path only, refcounted DirName.
             device: device.clone(),

@@ -388,7 +388,7 @@ mod tests {
                 }
                 let mut want: std::vec::Vec<Hung> = std::vec::Vec::new();
                 for (i, &(at, kind, claim, publish)) in plan.iter().enumerate() {
-                    let live = claim <= ms && publish.is_none_or(|p| p > ms);
+                    let live = claim <= ms && publish.map_or(true, |p| p > ms);
                     if live && !named[i] && (ms - claim) * MS >= deadline(kind).0 {
                         named[i] = true;
                         want.push(Hung { at, by: TaskId(i as u32), kind, held: Nanos((ms - claim) * MS) });

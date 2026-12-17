@@ -68,7 +68,7 @@ fn dist_brackets(tape: &Tape, plant: DistPlant) -> Result<(), Broken<DistBroken>
     }
     values.sort_unstable();
     for permille in [1u32, 250, 500, 900, 990, 1000] {
-        let rank = (values.len() as u128 * u128::from(permille)).div_ceil(1000).max(1) as usize;
+        let rank = ((values.len() as u128 * u128::from(permille) + 999) / 1000).max(1) as usize;
         let want = values[rank - 1];
         let got = dist.at_permille(permille, plant).ok_or(Broken::Harness(format!("no {permille}‰ of {n} values")))?;
         if !got.holds(want) {

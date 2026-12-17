@@ -88,7 +88,7 @@ fn bypasses(file: &str, text: &str) -> Vec<(String, usize, &'static str)> {
         let code = line.split("//").next().unwrap_or("");
         for reach in REACHES {
             let starts = code.match_indices(reach).any(|(start, _)| {
-                code[..start].chars().next_back().is_none_or(|before| !(before.is_alphanumeric() || before == '_'))
+                code[..start].chars().next_back().map_or(true, |before| !(before.is_alphanumeric() || before == '_'))
             });
             if starts && !allowed(file, reach) {
                 found.push((file.to_owned(), at + 1, *reach));

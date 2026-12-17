@@ -1156,6 +1156,13 @@ effects! {
     SyncExisting { file: FileName } => Call::Fsync,
 }
 
+/// Chunks needed to hold `len`, including a final partial chunk. Panics for zero width.
+#[blaze::pure]
+#[inline]
+pub const fn chunks_for(len: usize, chunk: usize) -> usize {
+    len / chunk + (len % chunk != 0) as usize
+}
+
 /// Both ends of a positional transfer must fit a signed file offset. In particular,
 /// an empty transfer must never pass the kernel's append or current-position sentinel.
 #[inline]
@@ -1163,7 +1170,7 @@ pub fn valid_positional_span(at: u64, len: usize) -> bool {
     u64::try_from(len)
         .ok()
         .and_then(|n| at.checked_add(n))
-        .is_some_and(|end| end <= i64::MAX.cast_unsigned())
+        .is_some_and(|end| end <= i64::MAX as u64)
 }
 
 /// Validate the entire gather write before any prefix reaches the file.

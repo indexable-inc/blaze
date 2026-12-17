@@ -115,23 +115,30 @@ impl Waiters {
         if let Some(it) = ready() {
             return Some(it);
         }
+        // Word::wait can unwind on a kernel error. Always retire the count
+        // before leaving this attempt, including on a successful second look.
+        struct Waiting<'a>(&'a AtomicU32);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         signal_span(name, deadline.map(|at| at.saturating_duration_since(Instant::now())), || {
             loop {
                 let seq = self.seq.value.load(Ordering::SeqCst);
                 self.waiting.fetch_add(1, Ordering::SeqCst);
+                let waiting = Waiting(&self.waiting);
                 if let Some(it) = ready() {
-                    self.waiting.fetch_sub(1, Ordering::Relaxed);
                     return Some(it);
                 }
                 let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
                 if left == Some(Duration::ZERO) {
-                    self.waiting.fetch_sub(1, Ordering::Relaxed);
                     return None;
                 }
                 // wakes: `Waiters::notify` after the other side's change, `notify_all` at a
                 // disconnect
                 self.seq.wait(seq, left);
-                self.waiting.fetch_sub(1, Ordering::Relaxed);
+                drop(waiting);
                 if let Some(it) = ready() {
                     return Some(it);
                 }
@@ -273,6 +280,25 @@ impl<T> Shared<T> {
         value: T,
         deadline: Option<Instant>,
     ) -> Result<(), SendTimeoutError<T>> {
+        // A failed kernel wait can unwind after publishing the offer. Withdraw
+        // only our ticket and drop its value after releasing the hand lock.
+        struct Offer<'a, T> {
+            hand: raw::MutexGuard<'a, Hand<T>>,
+            ticket: u64,
+            cond: Option<&'a raw::Cond>,
+            // Fields drop in declaration order, so hand unlocks before T drops.
+            _abandoned: Option<(u64, T)>,
+        }
+        impl<T> Drop for Offer<'_, T> {
+            fn drop(&mut self) {
+                if matches!(self.hand.slot, Some((id, _)) if id == self.ticket) {
+                    self._abandoned = self.hand.slot.take();
+                    if let Some(cond) = self.cond {
+                        cond.notify(true);
+                    }
+                }
+            }
+        }
         let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
         signal_span(Self::name(), left, || {
             let mut hand = zero.hand.lock();
@@ -290,7 +316,10 @@ impl<T> Shared<T> {
             let ticket = hand.next_ticket;
             hand.next_ticket = hand.next_ticket.wrapping_add(1);
             hand.slot = Some((ticket, value));
+            let mut offer = Offer { hand, ticket, cond: None, _abandoned: None };
             zero.cond.notify(true);
+            offer.cond = Some(&zero.cond);
+            let hand = &mut offer.hand;
             loop {
                 if !matches!(hand.slot, Some((id, _)) if id == ticket) {
                     return Ok(());
@@ -298,14 +327,17 @@ impl<T> Shared<T> {
                 // Not taken: the slot still holds this send's `(ticket, value)`.
                 if self.disconnected_from_receivers() {
                     let (_, back) = hand.slot.take().expect("the value not taken");
+                    // A failed wake can unwind into a reentrant T::drop.
+                    drop(offer);
                     zero.cond.notify(true);
                     return Err(SendTimeoutError::Disconnected(back));
                 }
-                if !wait_in(&zero.cond, &mut hand, deadline) {
+                if !wait_in(&zero.cond, hand, deadline) {
                     if !matches!(hand.slot, Some((id, _)) if id == ticket) {
                         return Ok(());
                     }
                     let (_, back) = hand.slot.take().expect("the value not taken");
+                    drop(offer);
                     zero.cond.notify(true);
                     return Err(SendTimeoutError::Timeout(back));
                 }
@@ -320,24 +352,32 @@ impl<T> Shared<T> {
         name: &'static str,
         deadline: Option<Instant>,
     ) -> Result<T, RecvTimeoutError> {
+        // Cond::wait reacquires the lock on unwind. A stale count here would
+        // let try_send succeed with nobody left to take the value.
+        struct Receiving<'a, T>(raw::MutexGuard<'a, Hand<T>>);
+        impl<T> Drop for Receiving<'_, T> {
+            fn drop(&mut self) {
+                self.0.receiving -= 1;
+            }
+        }
         let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
         signal_span(name, left, || {
             let mut hand = zero.hand.lock();
             hand.receiving += 1;
-            let got = loop {
-                if let Some((_, value)) = hand.slot.take() {
+            let mut receiving = Receiving(hand);
+            loop {
+                if let Some((_, value)) = receiving.0.slot.take() {
+                    drop(receiving);
                     zero.cond.notify(true);
                     break Ok(value);
                 }
                 if self.disconnected_from_senders() {
                     break Err(RecvTimeoutError::Disconnected);
                 }
-                if !wait_in(&zero.cond, &mut hand, deadline) {
+                if !wait_in(&zero.cond, &mut receiving.0, deadline) {
                     break Err(RecvTimeoutError::Timeout);
                 }
-            };
-            hand.receiving -= 1;
-            got
+            }
         })
     }
 
@@ -581,6 +621,7 @@ impl<T> Receiver<T> {
                 let mut hand = zero.hand.lock();
                 match hand.slot.take() {
                     Some((_, value)) => {
+                        drop(hand);
                         zero.cond.notify(true);
                         Ok(value)
                     }

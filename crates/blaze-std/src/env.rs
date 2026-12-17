@@ -402,7 +402,7 @@ impl Env {
     /// Whether this may read the variable whose name is the bytes `name`: a name that is not
     /// UTF-8 is never a [`VarName`], so only an unnarrowed `Env` reads one.
     fn may_read_bytes(&self, name: &[u8]) -> bool {
-        self.allowed.as_deref().is_none_or(|allowed| allowed.iter().any(|it| it.as_str().as_bytes() == name))
+        self.allowed.as_deref().map_or(true, |allowed| allowed.iter().any(|it| it.as_str().as_bytes() == name))
     }
 
     /// The variable `name` as the host spells it (std's `var_os`): its bytes whatever they

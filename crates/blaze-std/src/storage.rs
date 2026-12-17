@@ -2901,7 +2901,7 @@ macro_rules! le_field {
     ($ty:ident, $read:ident, $write:ident) => {
         #[inline]
         fn $read(bytes: &[u8], off: usize) -> Option<$ty> {
-            let &arr = bytes.get(off..)?.first_chunk::<{ size_of::<$ty>() }>()?;
+            let Ok(arr) = bytes.get(off..)?.get(..size_of::<$ty>())?.try_into() else { return None };
             Some($ty::from_le_bytes(arr))
         }
 

@@ -429,7 +429,7 @@ fn dirs(seed: u64, plant: Option<Plant>) -> Result<(), String> {
         let (effect, expected) = match rng.below(4) {
             0 => {
                 let parent_there =
-                    dir.rsplit_once('/').is_none_or(|(parent, _)| model_dir(parent, &made));
+                    dir.rsplit_once('/').map_or(true, |(parent, _)| model_dir(parent, &made));
                 let ok = !model_dir(dir, &made) && parent_there;
                 (Effect::MakeDir { dir: name(dir), tag: Tag(1) }, ok)
             }

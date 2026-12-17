@@ -264,8 +264,8 @@ pub struct PollReady {
 /// Where the last whole message at the front of `bytes` ends (a work list over the prefixes).
 pub fn whole_messages(bytes: &[u8]) -> usize {
     let mut at = 0;
-    while let Some(prefix) = bytes[at..].first_chunk::<PREFIX>() {
-        let Ok(body_len) = usize::try_from(u32::from_be_bytes(*prefix)) else {
+    while let [a, b, c, d, ..] = &bytes[at..] {
+        let Ok(body_len) = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])) else {
             break;
         };
         let Some(end) = at.checked_add(PREFIX).and_then(|v| v.checked_add(body_len)) else {

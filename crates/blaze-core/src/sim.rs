@@ -409,6 +409,12 @@ impl Default for SimFile {
     }
 }
 
+#[blaze::pure]
+const fn sectors_for(bytes: u64) -> u64 {
+    let sector = SECTOR as u64;
+    bytes / sector + (bytes % sector != 0) as u64
+}
+
 impl SimFile {
     fn whole(bytes: Vec<u8>) -> SimFile {
         let mut file = SimFile::default();
@@ -423,7 +429,7 @@ impl SimFile {
         }
         let sector = SECTOR as u64;
         // alloc: a sector's entry, once per sector a simulated write covers.
-        self.blocks.extend(at / sector..(at + len).div_ceil(sector));
+        self.blocks.extend(at / sector..sectors_for(at + len));
     }
 
     /// A change made: the blocks it gives or drops, then the change kept.
@@ -433,7 +439,7 @@ impl SimFile {
             Op::At(at, more) | Op::Sectors(at, more) => self.allocate(*at, more.len() as u64),
             // The sectors wholly past the new end go; the one it ends in keeps its block.
             Op::Cut(to) => {
-                let keep = to.div_ceil(SECTOR as u64);
+                let keep = sectors_for(*to);
                 self.blocks.retain(|it| *it < keep);
             }
         }
@@ -1126,7 +1132,7 @@ impl Sim {
 
     /// Whether the end `conn` has hung up on the peer outside.
     pub fn peer_hung_up_on(&self, conn: Conn) -> bool {
-        self.ends.get(end_of(conn)).is_none_or(|end| end.closed)
+        self.ends.get(end_of(conn)).map_or(true, |end| end.closed)
     }
 
     /// The peer outside hangs up: a receive of `conn` then gets nothing.
@@ -1877,7 +1883,7 @@ impl Sim {
             names.push((made.share(), 0, true));
         }
         // Every directory is in `host.made` (`sim/host.rs`): one not there fails, empty or not.
-        if !dir.name().is_none_or(|name| self.is_dir(name)) {
+        if !dir.name().map_or(true, |name| self.is_dir(name)) {
             // alloc: an error's message.
             return Done::Failed(IoError(format!("{dir}: no such directory")));
         }
@@ -2484,7 +2490,7 @@ impl Sim {
             let ready = self
                 .ends
                 .get(end)
-                .is_none_or(|it| !it.inbox.is_empty() || it.closed || it.peer_closed);
+                .map_or(true, |it| !it.inbox.is_empty() || it.closed || it.peer_closed);
             if !ready {
                 at += 1;
                 continue;
@@ -2846,7 +2852,7 @@ impl Sim {
                         // alloc: zeroed range representing punched hole bytes.
                         sim.push_op(Op::At(offset, vec![0u8; span]));
                         let sector = SECTOR as u64;
-                        let first = offset.div_ceil(sector);
+                        let first = sectors_for(offset);
                         let last = end / sector;
                         if first < last {
                             sim.blocks.retain(|b| *b < first || *b >= last);
@@ -5870,7 +5876,7 @@ mod tests {
                             want.unwrap_or_default(),
                             "seed {seed} step {step}"
                         );
-                        let gone = model.get(&(at as u64)).is_none_or(|old| old.closed);
+                        let gone = model.get(&(at as u64)).map_or(true, |old| old.closed);
                         assert_eq!(sim.peer_hung_up_on(conns[at]), gone, "seed {seed} step {step}");
                     }
                 }

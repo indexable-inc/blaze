@@ -128,7 +128,7 @@ impl Map {
         // SAFETY: the kernel places a new mapping. Shared ring words are accessed through
         // raw pointers and atomics according to the io_uring ownership protocol.
         let at = unsafe {
-            linux::mmap(None, len, linux::Prot::READ | linux::Prot::WRITE, flags, (fd != -1).then(|| Fd::new(fd)), offset.cast_unsigned())
+            linux::mmap(None, len, linux::Prot::READ | linux::Prot::WRITE, flags, (fd != -1).then(|| Fd::new(fd)), offset as u64)
         }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
         Ok(Map { at, len })
@@ -137,7 +137,7 @@ impl Map {
     /// The `T` at `offset`, checked against the mapping.
     fn at<T>(&self, offset: usize) -> io::Result<*mut T> {
         let at = self.at.as_ptr().wrapping_add(offset).cast::<T>();
-        if !at.is_aligned() || offset.checked_add(size_of::<T>()).is_none_or(|end| end > self.len) {
+        if !at.is_aligned() || offset.checked_add(size_of::<T>()).map_or(true, |end| end > self.len) {
             return Err(io::Error::other("wait ring: misaligned or out-of-bounds mapping offset"));
         }
         Ok(at)
@@ -628,7 +628,7 @@ impl WaitRing {
             opcode: OP_WAITID,
             len: proc::P_PID,
             fd: pid,
-            file_index: options.cast_unsigned(),
+            file_index: options as u32,
             off: ptr_u64(ptr::from_mut(&mut *self.info)),
             ..Sqe::default()
         };
@@ -650,14 +650,14 @@ impl WaitRing {
         let sqe = Sqe {
             opcode: OP_POLL_ADD,
             fd,
-            op_flags: u32::from(events.cast_unsigned()),
+            op_flags: u32::from(events as u16),
             ..Sqe::default()
         };
         match self.wait_for(what, sqe, deadline, clock)? {
             Waited::Deadline => Ok(Waited::Deadline),
             Waited::Ready(res) if res >= 0 => {
                 let revents = u16::try_from(res)
-                    .map(u16::cast_signed)
+                    .map(|bits| bits as i16)
                     .map_err(|_| WaitError::io(what, io::Error::other("io_uring poll revents out of 16-bit range")))?;
                 Ok(Waited::Ready(revents))
             }
@@ -714,13 +714,15 @@ fn with_ring<T>(
                 io::Error::other("this thread's wait ring is held by a wait it is inside"),
             )
         })?;
-        let ring = match &mut *held {
+        // A caller's Clock can unwind after staging a wait. Own the ring until
+        // the call returns so a later wait cannot submit that abandoned SQE.
+        let mut ring = match held.take() {
             Some(ring) => ring,
-            slot @ None => slot.insert(WaitRing::new().map_err(|error| WaitError::io(what, error))?),
+            None => WaitRing::new().map_err(|error| WaitError::io(what, error))?,
         };
-        let done = f(ring);
-        if ring.lost {
-            *held = None;
+        let done = f(&mut ring);
+        if !ring.lost {
+            *held = Some(ring);
         }
         done
     })

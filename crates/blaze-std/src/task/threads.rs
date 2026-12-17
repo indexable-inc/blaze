@@ -1499,7 +1499,7 @@ impl Pool {
                 } else if step == 0 && groups > 1 {
                     group_len.min(budget.min(MAX_STEAL_VICTIMS / 2))
                 } else {
-                    group_len.min(budget.div_ceil(groups - step))
+                    group_len.min(crate::chunks_for(budget, groups - step))
                 };
                 let start_offset = if large_pool {
                     at.wrapping_add(1).wrapping_add(seed).wrapping_add(u32::try_from(step).unwrap_or(0))

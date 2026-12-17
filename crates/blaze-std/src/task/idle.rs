@@ -148,7 +148,7 @@ impl Idle {
         Idle {
             searching: Padded(AtomicU32::new(0)),
             parked: Padded(AtomicU32::new(0)),
-            most_searching: workers.div_ceil(2).clamp(1, cap),
+            most_searching: (workers / 2 + workers % 2).clamp(1, cap),
             plant,
             parked_mask: [const { Padded(AtomicU64::new(0)) }; BITMAP_WORDS],
         }
@@ -305,7 +305,7 @@ impl Idle {
         if self.plant != IdlePlant::WakeSkipsFence {
             fence(Ordering::SeqCst);
         }
-        let words = workers.div_ceil(64).min(BITMAP_WORDS);
+        let words = crate::chunks_for(workers, 64).min(BITMAP_WORDS);
         if words == 0 {
             return None;
         }

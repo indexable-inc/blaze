@@ -182,7 +182,7 @@ impl MapOptions {
     ///
     /// As [`MapOptions::map`].
     unsafe fn map_range_known(self, file: &File, at: u64, len: u64, file_len: u64) -> io::Result<Mapped> {
-        if at.checked_add(len).is_none_or(|end| end > file_len) {
+        if at.checked_add(len).map_or(true, |end| end > file_len) {
             // alloc: an error path.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -387,7 +387,7 @@ pub(crate) fn map_write(path: &Path, len: u64) -> io::Result<crate::MappingWrite
         let file = super::making_parent_unsynced(path, open)?;
         // Zero bytes of `len`: a hole, which takes no block until written.
         file.set_len(len)?;
-        let len = size.cast_unsigned();
+        let len = size as usize;
         if len == 0 {
             return Ok(crate::MappingWrite::file(MappedWrite { base: NonNull::dangling(), len: 0 }));
         }

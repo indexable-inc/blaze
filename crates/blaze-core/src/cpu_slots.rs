@@ -197,7 +197,7 @@ impl SlotBackend for FileBackend {
             {
                 use blaze_sys::posix::io::OpenFlags;
                 use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags((OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits().cast_signed());
+                options.custom_flags((OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits() as i32);
                 options.mode(0o600);
             }
             let file = options.open(&path)?;
@@ -272,7 +272,7 @@ fn try_lock(file: &File) -> io::Result<SlotTry> {
     match lock_file_range(Handle::from_raw(file.as_raw_handle()), 0, 1, true, true) {
         Ok(()) => Ok(SlotTry::Acquired),
         Err(error) if error.code() == ERROR_LOCK_VIOLATION => Ok(SlotTry::Contended),
-        Err(error) => Err(io::Error::from_raw_os_error(error.code().cast_signed())),
+        Err(error) => Err(io::Error::from_raw_os_error(error.code() as i32)),
     }
 }
 

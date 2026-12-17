@@ -59,7 +59,7 @@ use blaze_sys::windows::{
     },
 };
 
-use super::sys;
+use super::{sys, word};
 use crate::{Cursor, FileName, Journaled, Lost, journal::barrier::At};
 
 /// What one read of the journal fills at most.
@@ -131,10 +131,6 @@ pub(super) struct Record {
     /// Where its name's UTF-16 is in the read's bytes, and how many bytes: none where the
     /// read gives no names.
     pub(super) name: (u32, u32),
-}
-
-fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..at.checked_add(N)?)?.try_into().ok()
 }
 
 /// The USN the next read starts at, and each record of a read's bytes into `records`; why not,
@@ -1329,7 +1325,7 @@ mod tests {
 
     fn v2(id: u64, parent: u64, reason: u32, attributes: u32, leaf: &str) -> Vec<u8> {
         let wide: Vec<u8> = leaf.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let len = (60 + wide.len()).next_multiple_of(8);
+        let len = crate::chunks_for(60 + wide.len(), 8) * 8;
         let mut bytes = vec![0u8; len];
         bytes[0..4].copy_from_slice(&(len as u32).to_le_bytes());
         bytes[4..6].copy_from_slice(&2u16.to_le_bytes());

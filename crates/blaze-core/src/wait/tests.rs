@@ -399,7 +399,7 @@ impl FutexSim<'_> {
         let mut end: Option<(Duration, Once<()>)> =
             left.map(|it| (t0.saturating_add(it), Once::TimedOut));
         for (at, why) in [(eintr, Once::Interrupted), (spurious, Once::Spurious)] {
-            if let Some(at) = at.filter(|at| end.as_ref().is_none_or(|(e, _)| at < e)) {
+            if let Some(at) = at.filter(|at| end.as_ref().map_or(true, |(e, _)| at < e)) {
                 end = Some((at, why));
             }
         }

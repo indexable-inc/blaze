@@ -495,11 +495,14 @@ fn clone_on(
             return Err(io::Error::other(err.to_string()));
         }
         Err(err @ blaze_sys::linux::vfork::StartFailed::NoPidfd { pid }) => {
+            // The child may already have exec'd and be waiting for its parent's input.
+            super::kill(pid);
             _ = super::reap(pid);
             // alloc: an error path.
             return Err(io::Error::other(err.to_string()));
         }
         Err(blaze_sys::linux::vfork::StartFailed::MaskNotRestored { errno, launched }) => {
+            super::kill(launched.pid);
             _ = super::reap(launched.pid);
             return Err(io::Error::from_raw_os_error(i32::from(errno.raw())));
         }
@@ -569,7 +572,7 @@ fn run(child: &mut Child<'_>) -> i32 {
         };
         // Ignored stays ignored across exec, but SIGPIPE, which std ignores in the daemon and
         // gives back to its children.
-        if old.sa_sigaction == signal::SIG_IGN && sig != signal::SIGPIPE.cast_unsigned() {
+        if old.sa_sigaction == signal::SIG_IGN && sig != signal::SIGPIPE as u32 {
             continue;
         }
         // Signals stay blocked (the parent's mask, inherited from `start_on_stack`) until every
@@ -581,7 +584,7 @@ fn run(child: &mut Child<'_>) -> i32 {
     // in this case is considered to be the thread that created this process"). A parent killed
     // before the arming has reparented the child, which `getppid` shows: then it ends now.
     if child.parent != 0 {
-        if let Err(errno) = linux::prctl(Prctl::ParentDeathSignal(signal::SIGKILL.cast_unsigned())) {
+        if let Err(errno) = linux::prctl(Prctl::ParentDeathSignal(signal::SIGKILL as u32)) {
             fail(child, 7, errno);
         }
         if host::getppid() != child.parent {

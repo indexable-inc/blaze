@@ -282,7 +282,7 @@ pub(crate) fn apply_planned_sqe(plan: &crate::request::PlannedSqe, sqe: &mut Sqe
     sqe.flags = flags;
 
     if let Some(slot) = plan.fd_slot {
-        sqe.fd = slot.0.cast_signed();
+        sqe.fd = slot.0 as i32;
     }
     if let Some(idx) = plan.buf_index {
         sqe.buf_index = idx.0;
@@ -804,7 +804,7 @@ impl Mapping {
     fn checked_at<T>(&self, offset: u32) -> io::Result<*mut T> {
         let at = self.at.wrapping_add(offset as usize).cast::<T>();
         if !at.is_aligned()
-            || self.len.checked_sub(offset as usize).is_none_or(|n| n < size_of::<T>())
+            || self.len.checked_sub(offset as usize).map_or(true, |n| n < size_of::<T>())
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring mapping offset"));
         }
@@ -1474,7 +1474,7 @@ impl Job {
             root,
             dir: std::sync::OnceLock::new(),
             // One at least, so a sweep of no names still opens the root.
-            claims: Claims::new(names.len().div_ceil(STAMP_CHUNK).max(1)),
+            claims: Claims::new(crate::chunks_for(names.len(), STAMP_CHUNK).max(1)),
             names,
             out: UnsafeCell::new(out),
             base,
@@ -1610,7 +1610,8 @@ impl Stampers {
     fn start_first(&mut self, count: usize) -> io::Result<()> {
         while self.started() < count.min(self.inboxes.len()) {
             let me = self.started();
-            let inbox = self.unstarted.next().expect("fewer started than inboxes");
+            // clone: keep the receiver and the started count intact if spawn fails.
+            let inbox = self.unstarted.as_slice()[0].clone();
             let inboxes = Arc::clone(&self.inboxes);
             std::thread::Builder::new()
                 .name(format!("blaze-stamp-{me}")) // alloc: setup, once per stamper.
@@ -1622,6 +1623,7 @@ impl Stampers {
                         format!("stamper {me} of the io_uring driver: {error}"),
                     )
                 })?;
+            drop(self.unstarted.next());
         }
         Ok(())
     }
@@ -1630,16 +1632,16 @@ impl Stampers {
     /// hands it on only to those below that.
     fn start(&mut self, job: Arc<Job>) -> io::Result<()> {
         self.start_first(job.claims.chunks())?;
-        _ = self.inboxes[0].send(ToStamp::Sweep(job));
-        Ok(())
+        self.inboxes[0].send(ToStamp::Sweep(job))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the sweep stamper exited"))
     }
 
     fn list(&mut self, list: List) -> io::Result<()> {
         let at = self.next;
         self.start_first(at + 1)?;
         self.next = (at + 1) % self.inboxes.len();
-        _ = self.inboxes[at].send(ToStamp::List(list));
-        Ok(())
+        self.inboxes[at].send(ToStamp::List(list))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the listing stamper exited"))
     }
 }
 
@@ -2535,7 +2537,9 @@ impl Uring {
         it.parts -= 1;
         if it.parts == 0 {
             let it = self.spawns.remove(spawn).expect("in flight");
-            self.spawning.remove(&it.tag);
+            if self.spawning.get(&it.tag) == Some(&spawn) {
+                self.spawning.remove(&it.tag);
+            }
             let tag = it.tag;
             self.ready.push(Completion { tag, done: it.end() });
         }
@@ -4421,9 +4425,9 @@ mod tests {
         assert_eq!(started(&driver), 2.min(cores), "a second listing, on stamper 1");
         ask(&mut driver, Effect::Stamp { files: first(3 * STAMP_CHUNK), tag: Tag(5) });
         assert_eq!(started(&driver), 3.min(cores), "a sweep of three chunks");
-        assert!(tree.len().div_ceil(STAMP_CHUNK) >= 64, "chunks for 64 cores");
+        assert!(crate::chunks_for(tree.len(), STAMP_CHUNK) >= 64, "chunks for 64 cores");
         ask(&mut driver, Effect::Stamp { files: Arc::clone(&tree), tag: Tag(6) });
-        assert_eq!(started(&driver), tree.len().div_ceil(STAMP_CHUNK).min(cores), "every chunk");
+        assert_eq!(started(&driver), crate::chunks_for(tree.len(), STAMP_CHUNK).min(cores), "every chunk");
         assert_eq!(driver.in_flight(), 0);
         drop(driver);
         unsweep(&root);

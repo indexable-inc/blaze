@@ -240,7 +240,7 @@ fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
     put(into, b".")?;
     put(into, leaf)?;
     put(into, b".")?;
-    put_decimal(into, u64::from(blaze_sys::posix::thread::getpid().cast_unsigned()))?;
+    put_decimal(into, u64::from(blaze_sys::posix::thread::getpid() as u32))?;
     put(into, b"-")?;
     put_decimal(into, n)?;
     put(into, b".tmp")?;
@@ -1176,7 +1176,7 @@ impl Uring {
             let fd = unsafe { OwnedFd::from_raw_fd(res) };
             // The descriptor the kernel reads as an `__s32`, at an offset it may read as one.
             let names = self.paths.arena(arena_of(&hot));
-            let pad = names.len().next_multiple_of(4) - names.len();
+            let pad = (4 - names.len() % 4) % 4;
             let at = (names.len() + pad) as u32;
             let at = put(names, &[0; 3][..pad])
                 .and_then(|()| put(names, &res.to_ne_bytes()))

@@ -82,8 +82,6 @@ pub(super) struct NativePort<'s, 'a, C: Confiner> {
     pub(super) alloc: Alloc<'a>,
     pub(super) confiner: C,
     run: Option<Run>,
-    /// The child's pid, its group's id: kept after the reap, for the group's kill.
-    group: Option<i32>,
     /// The program's end, held until both pipes are closed.
     ended: Option<Exit>,
     stdout: Option<OutPipe>,
@@ -101,11 +99,15 @@ enum Pending {
 
 impl<'s, 'a, C: Confiner> NativePort<'s, 'a, C> {
     pub(super) fn new(spawner: &'s Spawner, clock: &'s Clock, cx: &'s Cx, alloc: Alloc<'a>, confiner: C) -> NativePort<'s, 'a, C> {
-        NativePort { spawner, clock, cx, alloc, confiner, run: None, group: None, ended: None, stdout: None, stderr: None, buf: [0; 4096], pending: None }
+        NativePort { spawner, clock, cx, alloc, confiner, run: None, ended: None, stdout: None, stderr: None, buf: [0; 4096], pending: None }
     }
 
     fn pid(&self) -> Result<i32, Fault> {
-        self.group.ok_or(Fault::Machine { state: super::State::Running, event: "no child" })
+        let child = self.run.as_ref().ok_or(Fault::Machine { state: super::State::Running, event: "no child" })?;
+        match i32::try_from(child.id().0) {
+            Ok(pid) if pid > 0 => Ok(pid),
+            Ok(_) | Err(_) => Err(Fault::Host { call: "invalid child process group", code: 22 }),
+        }
     }
 
     /// `SIGKILL` to the child's group (its pid: `own_group`). A group already gone (`ESRCH`:
@@ -157,11 +159,6 @@ impl<C: Confiner> Port for NativePort<'_, '_, C> {
     fn start(&mut self, start: &StartView<'_>) -> Result<(), Fault> {
         let streams = streams_of(start.spec);
         let started = self.confiner.start(self.spawner, self.cx, start, streams, self.alloc)?;
-        let group = match i32::try_from(started.child.id().0) {
-            Ok(pid) if pid > 0 => pid,
-            Ok(_) | Err(_) => return Err(Fault::Host { call: "invalid child process group", code: 22 }),
-        };
-        self.group = Some(group);
         self.run = Some(started.child);
         self.stdout = started.pipes.stdout;
         self.stderr = started.pipes.stderr;
@@ -185,7 +182,6 @@ impl<C: Confiner> Port for NativePort<'_, '_, C> {
                 match run.wait(by).map_err(Fault::Run)? {
                     Waited::Ended(exit) => {
                         self.ended = Some(exit);
-                        self.kill_group()?;
                     }
                     Waited::Running(run) => self.run = Some(run),
                 }
@@ -216,7 +212,12 @@ impl<C: Confiner> Port for NativePort<'_, '_, C> {
     }
 
     fn kill(&mut self) -> Result<(), Fault> {
-        self.kill_group()
+        // Run::wait kills the group before reaping. A late cancellation while
+        // draining the pipes must never signal a potentially reused id.
+        match &self.run {
+            Some(_) => self.kill_group(),
+            None => Ok(()),
+        }
     }
 
     fn next_event(&mut self) -> Option<Event<'_>> {

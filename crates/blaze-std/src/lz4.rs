@@ -265,8 +265,8 @@ pub(crate) fn alloc_hash_table<A: Allocator>(alloc: A) -> Result<Vec<u32, A>, Al
 
 #[inline]
 pub(crate) fn read_u16_le_fast(bytes: &[u8], offset: usize) -> Option<u16> {
-    let arr = bytes.get(offset..)?.first_chunk::<2>()?;
-    Some(u16::from_le_bytes(*arr))
+    let &[a, b, ..] = bytes.get(offset..)? else { return None };
+    Some(u16::from_le_bytes([a, b]))
 }
 
 #[inline]
@@ -276,14 +276,14 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, Lz4Error> {
 
 #[inline]
 fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, Lz4Error> {
-    let arr = bytes.get(offset..).and_then(|s| s.first_chunk::<8>()).ok_or(Lz4Error::Truncated)?;
-    Ok(u64::from_le_bytes(*arr))
+    let arr = bytes.get(offset..).and_then(|s| s.get(..8)).ok_or(Lz4Error::Truncated)?;
+    Ok(u64::from_le_bytes(arr.try_into().map_err(|_| Lz4Error::Truncated)?))
 }
 
 #[inline]
 pub(crate) fn read_u32_le_fast(bytes: &[u8], offset: usize) -> Option<u32> {
-    let arr = bytes.get(offset..)?.first_chunk::<4>()?;
-    Some(u32::from_le_bytes(*arr))
+    let &[a, b, c, d, ..] = bytes.get(offset..)? else { return None };
+    Some(u32::from_le_bytes([a, b, c, d]))
 }
 
 #[inline]

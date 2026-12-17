@@ -512,10 +512,49 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
 {
     type Error = DirectFsHandlerError;
 
-    fn perform<Out>(
+    fn discard(&mut self, #[blaze::consumes] request: FsRequest<'io, 'a>) -> Result<(), Self::Error> {
+        use blaze_machine::Handler as _;
+
+        match request {
+            FsRequest::OpenWrite(req) => self.handler.discard(req),
+            FsRequest::WriteFrom(req) => self.handler.discard(req),
+            FsRequest::Flush(req) => self.handler.discard(req),
+            FsRequest::Close(req) => self.handler.discard(req),
+            FsRequest::RenameFlushed(req) => self.handler.discard(req),
+            FsRequest::SyncDir(req) => self.handler.discard(req),
+            FsRequest::OpenRead(req) => self.handler.discard(req),
+            FsRequest::ReadInto(req) => self.handler.discard(req),
+            FsRequest::Stat(req) => self.handler.discard(req),
+            FsRequest::ReadAll(req) => {
+                req.into_parts().3.release();
+                Ok(())
+            }
+            FsRequest::WriteDurable(req) => {
+                req.into_parts().2.release();
+                Ok(())
+            }
+            FsRequest::Read(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::RenameUnsynced(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::List(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Remove(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::MakeDir(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::RemoveDir(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Truncate(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Lock(req) => { let _ = req.into_parts(); Ok(()) }
+            FsRequest::Unlock(req) => { let _ = req.into_lock(); Ok(()) }
+            FsRequest::CopyData(req) => { let _ = req.into_parts(); Ok(()) }
+        }
+    }
+
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        // All request types share one direct handler and one task table.
+        blaze_machine::Handler::<OpenWrite<'io>>::finish_run(self.handler)
+    }
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: FsRequest<'io, 'a>,
-        deliver: impl FnOnce(blaze_machine::Perform<FsAnswer<'io, 'a, '_>>) -> Out,
+        #[blaze::consumes] request: FsRequest<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(blaze_machine::Perform<FsAnswer<'io, 'a, '_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         use blaze_machine::{Handler as _, Perform};
 
@@ -551,63 +590,11 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
                     }),
                 )))))
             }
-            FsRequest::ReadInto(req) => {
-                let (_, _, buf) = req.into_parts();
-                buf.release();
-                Err(unsupported())
-            }
-            FsRequest::ReadAll(req) => {
-                let (_, _, _, buf) = req.into_parts();
-                buf.release();
-                Err(unsupported())
-            }
-            FsRequest::WriteDurable(req) => {
-                let (_, _, buf) = req.into_parts();
-                buf.release();
-                Err(unsupported())
-            }
-            FsRequest::OpenRead(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Read(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::RenameUnsynced(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Stat(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::List(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::MakeDir(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::RemoveDir(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Truncate(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Lock(req) => {
-                let _ = req.into_parts();
-                Err(unsupported())
-            }
-            FsRequest::Unlock(req) => {
-                let _ = req.into_lock();
-                Err(unsupported())
-            }
-            FsRequest::CopyData(req) => {
-                let _ = req.into_parts();
+            unsupported_req @ (FsRequest::ReadInto(_) | FsRequest::ReadAll(_) | FsRequest::WriteDurable(_)
+                | FsRequest::OpenRead(_) | FsRequest::Read(_) | FsRequest::RenameUnsynced(_)
+                | FsRequest::Stat(_) | FsRequest::List(_) | FsRequest::MakeDir(_) | FsRequest::RemoveDir(_)
+                | FsRequest::Truncate(_) | FsRequest::Lock(_) | FsRequest::Unlock(_) | FsRequest::CopyData(_)) => {
+                self.discard(unsupported_req)?;
                 Err(unsupported())
             }
         }

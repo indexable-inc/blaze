@@ -1188,13 +1188,21 @@ macro_rules! fs_chain_methods {
 // caller's closure type. The exec_* methods stay out of that generic frame.
 macro_rules! impl_request_handlers {
     ($handler:ident, $borrow:lifetime, $backend:ident: $bound:ident, $error:ty;
-        $([$($lt:lifetime),* $(const $cap:ident)?] $req:ty => $ans:ty, $method:ident;)*
+        $([$($lt:lifetime),* $(const $cap:ident)?] $req:ty => $ans:ty, $method:ident
+            $(, discard |$owner:ident, $pending:ident| $cleanup:block)?;)*
     ) => {
         $(
             impl<'io, $($lt,)* $borrow, $backend: $bound $(, const $cap: usize)?>
                 Handler<$req> for $handler<'io, $borrow, $backend>
             {
                 type Error = $error;
+
+                $(
+                    fn discard(&mut self, #[blaze::consumes] $pending: $req) -> Result<(), Self::Error> {
+                        let $owner = self;
+                        $cleanup
+                    }
+                )?
 
                 fn perform<#[blaze::linear] Out>(
                     &mut self,
@@ -1215,21 +1223,45 @@ macro_rules! impl_fs_handlers {
             $($handler)*;
             [] OpenWrite<'io> => Result<File<'io, Unflushed>, FsError>, exec_open_write;
             [] OpenRead<'io> => Result<File<'io, ReadOnly>, FsError>, exec_open_read;
-            [] Close<'io> => Result<(), FsError>, exec_close;
-            ['a] ReadInto<'io, 'a> => Result<FilledBuf<'a>, BufError<'a, FsError>>, exec_read_into;
-            ['a] WriteFrom<'io, 'a> => Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_write_from;
-            [] Flush<'io> => Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>, exec_flush;
+            // Only Close and Flush own the slot. ReadInto and WriteFrom borrow its ID.
+            [] Close<'io> => Result<(), FsError>, exec_close, discard |owner, req| {
+                owner.files.remove(req.into_file(), owner.task).map(|_| ()).map_err(Self::Error::TableFull)
+            };
+            ['a] ReadInto<'io, 'a> => Result<FilledBuf<'a>, BufError<'a, FsError>>, exec_read_into,
+                discard |_owner, req| {
+                    req.into_parts().2.release();
+                    Ok(())
+                };
+            ['a] WriteFrom<'io, 'a> => Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_write_from,
+                discard |_owner, req| {
+                    let WriteFrom { buf, .. } = req;
+                    buf.release();
+                    Ok(())
+                };
+            [] Flush<'io> => Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>, exec_flush,
+                discard |owner, req| {
+                    let Flush { file } = req;
+                    owner.discard(file.close())
+                };
             [] RenameFlushed<'io> => Result<(), FsError>, exec_rename_flushed;
             [] SyncDir<'io> => Result<(), FsError>, exec_sync_dir;
             [] Stat<'io> => Result<Option<Meta>, FsError>, exec_stat;
             ['a] Chain<WriteFrom<'io, 'a>, Flush<'io>> => ChainOutcome<
                 Result<DmaBuf<'a>, BufError<'a, FsError>>,
                 Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-            >, exec_chain_write_flush;
+            >, exec_chain_write_flush, discard |owner, req| {
+                let (WriteFrom { buf, .. }, flush) = req.split();
+                buf.release();
+                owner.discard(flush)
+            };
             [] Chain<Flush<'io>, SyncDir<'io>> => ChainOutcome<
                 Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
                 Result<(), FsError>,
-            >, exec_chain_flush_sync_dir;
+            >, exec_chain_flush_sync_dir, discard |owner, req| {
+                let (flush, sync) = req.split();
+                let _ = sync.into_dir();
+                owner.discard(flush)
+            };
             [] Chain<RenameFlushed<'io>, SyncDir<'io>> =>
                 ChainOutcome<Result<(), FsError>, Result<(), FsError>>, exec_chain_rename_sync_dir;
             [const CAP] Batch<Stat<'io>, CAP> =>
