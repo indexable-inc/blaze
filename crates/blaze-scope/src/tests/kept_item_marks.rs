@@ -228,7 +228,7 @@ fn kept_item_preserves_parent_dollar_crate_and_nested_marks_with_plain_crate_con
     );
     // Sanity-check that `CallRole::Keep` was actually exercised (not bypassed).
     assert!(
-        user.expansions.values().any(|e| e.decls().is_some_and(|d| d.calls.iter().any(|c| c.role == CallRole::Keep))),
+        user.expansions.values().any(|e| e.decls().map_or(false, |d| d.calls.iter().any(|c| c.role == CallRole::Keep))),
         "expected CallRole::Keep calls inside macro expansions"
     );
 }

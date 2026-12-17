@@ -872,7 +872,7 @@ struct SolvedDep {
 
 impl super::DepNames<N> for SolvedDep {
     fn has_module(&self, module: ItemKey) -> bool {
-        self.cells.borrow().by_key.get(&module).is_some_and(|&m| !self.cells.borrow().modules[m as usize].foreign)
+        self.cells.borrow().by_key.get(&module).map_or(false, |&m| !self.cells.borrow().modules[m as usize].foreign)
     }
 
     fn name_in(&self, module: ItemKey, ns: Namespace, name: N) -> super::DepAnswer {
@@ -2704,7 +2704,7 @@ fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_back
             c.run(&w, &expand, &[]).expect("run");
             let dup_id = c.call_ids[&dup_call];
             assert!(
-                c.r6.get(&dup_id).is_some_and(|e| e.kind == crate::AmbiguityKind::MoreExpandedVsOuter && e.name == "dup"),
+                c.r6.get(&dup_id).map_or(false, |e| e.kind == crate::AmbiguityKind::MoreExpandedVsOuter && e.name == "dup"),
                 "backward={backward}: expected MoreExpandedVsOuter r6 on dup!, got {:?}",
                 c.r6
             );

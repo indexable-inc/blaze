@@ -124,7 +124,7 @@ impl<'t> ExpansionTokens<'t> {
                 // `inside` takes the text after the open delimiter's one byte: the piece placed
                 // last before `at` ends there and is that delimiter.
                 let before = self.places.partition_point(|p| p.0 < at);
-                let open = before.checked_sub(1).map(|i| self.places[i]).filter(|p| p.1 == at).ok_or(NestedInputError::NoOpen { at })?;
+                let open = before.checked_sub(1).and_then(|i| self.places.get(i)).filter(|p| p.1 == at).ok_or(NestedInputError::NoOpen { at })?;
                 let open = open.2;
                 if !visible_open(self.stream, open as usize) {
                     return Err(NestedInputError::NotADelimiter { token: open });
@@ -135,7 +135,7 @@ impl<'t> ExpansionTokens<'t> {
             }
             InputCut::Whole => {
                 let first = self.places.partition_point(|p| p.0 < at);
-                let inside = self.places[first..].iter().take_while(|p| p.1 <= end);
+                let inside = self.places.iter().skip(first).take_while(|p| p.1 <= end);
                 let (mut lo, mut hi) = (u32::MAX, 0u32);
                 for place in inside {
                     lo = lo.min(place.2);
@@ -186,7 +186,7 @@ impl<'t> ExpansionTokens<'t> {
         for copy in copies {
             let end = copy.from.saturating_add(copy.len);
             let first = self.places.partition_point(|p| p.0 < copy.from);
-            for &(start, stop, token) in self.places[first..].iter().take_while(|p| p.0 < end) {
+            for &(start, stop, token) in self.places.iter().skip(first).take_while(|p| p.0 < end) {
                 if start <= stop && stop <= end {
                     // A malformed copy places no token outside the destination text.
                     let moved = |at: u32| at.checked_sub(copy.from)?.checked_add(copy.to);
@@ -217,7 +217,7 @@ fn balanced(stream: &TokenStream<'_>, mut lo: u32, mut hi: u32) -> Result<(u32, 
     let mut depth = 0i64;
     let mut need_back = 0u32;
     for at in lo..hi {
-        match tokens[at as usize].kind {
+        match tokens.get(at as usize).ok_or(NestedInputError::TooLarge)?.kind {
             TokenKind::Open(_) => depth += 1,
             TokenKind::Close(_) if depth > 0 => depth -= 1,
             TokenKind::Close(Delim::Invisible) => need_back += 1,
@@ -227,7 +227,7 @@ fn balanced(stream: &TokenStream<'_>, mut lo: u32, mut hi: u32) -> Result<(u32, 
     }
     while need_back > 0 {
         lo = lo.checked_sub(1).ok_or(NestedInputError::Unbalanced { token: 0 })?;
-        if tokens[lo as usize].kind != TokenKind::Open(Delim::Invisible) {
+        if tokens.get(lo as usize).map(|t| t.kind) != Some(TokenKind::Open(Delim::Invisible)) {
             return Err(NestedInputError::Unbalanced { token: lo });
         }
         need_back -= 1;

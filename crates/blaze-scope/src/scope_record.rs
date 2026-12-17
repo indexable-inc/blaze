@@ -476,9 +476,13 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
         out.extend_from_slice(modules[module_at(ordinal)].scope);
         out.resize(crate::names_record::padded_end(out.len()).ok_or(offsets)?, 0);
     }
-    debug_assert_eq!(out.len(), at[DECLARATIONS]);
+    if out.len() != at[DECLARATIONS] {
+        return Err(BuildError::Disagrees { table: "CrateScope", what: "declarations offset" });
+    }
     out.extend_from_slice(declarations);
-    debug_assert_eq!(out.len(), end);
+    if out.len() != end {
+        return Err(BuildError::Disagrees { table: "CrateScope", what: "record length" });
+    }
     Ok(out)
 }
 
@@ -649,7 +653,7 @@ fn increasing(bytes: &[u8], head: &Head, section: usize) -> Result<(), RecordRea
 /// increasing; every module's `ModuleScope` record reads by its own check ([`ScopeView::read`])
 /// and is that module's; each run (scopes, chains, variants) starts where the one before ends;
 /// every flag, tag and pad byte is the writer's.
-fn check(bytes: &[u8], holds: Holds) -> Result<(Head, &str), RecordRead> {
+fn check<'a>(bytes: &'a [u8], holds: Holds) -> Result<Verified<'a>, RecordRead> {
     let head = Head::read(bytes, holds)?;
     if holds == Holds::Inner && head.sections[DECLARATIONS].0 != 0 {
         return Err(RecordRead::BadByte { at: field_of(DECLARATIONS), what: "declarations in an inner record" });
@@ -661,15 +665,15 @@ fn check(bytes: &[u8], holds: Holds) -> Result<(Head, &str), RecordRead> {
     let strings = core::str::from_utf8(&bytes[strings_at..strings_at + strings_len])
         .map_err(|error| RecordRead::Utf8 { table: "strings", at: strings_at + error.valid_up_to() })?;
     let strings_end = core::cell::Cell::new(0usize);
-    let text = |table: &'static str, field: usize, at: usize, len: usize| -> Result<(), RecordRead> {
+    let text = |table: &'static str, field: usize, at: usize, len: usize| -> Result<&'a str, RecordRead> {
         if at != strings_end.get() {
             return Err(RecordRead::Misplaced { table, at: field });
         }
         let end = at.checked_add(len).filter(|e| *e <= strings_len).ok_or(RecordRead::Past { table, at: field + 4 })?;
         strings_end.set(end);
-        strings.get(at..end).map(|_| ()).ok_or(RecordRead::Utf8 { table, at: field })
+        strings.get(at..end).ok_or(RecordRead::Utf8 { table, at: field })
     };
-    text("crate name", NAME_AT, head.name.0, head.name.1)?;
+    let name = text("crate name", NAME_AT, head.name.0, head.name.1)?;
     for section in [REACHES, MODULES, ENUMS, MACROS] {
         increasing(bytes, &head, section)?;
     }
@@ -794,18 +798,18 @@ fn check(bytes: &[u8], holds: Holds) -> Result<(Head, &str), RecordRead> {
     }
     let base = head.sections[DECLARATIONS].1;
     crate::public_api::validate(&bytes[base..], base)?;
-    Ok((head, strings))
+    Ok(Verified { bytes, head, name, mode: CheckMode::Full(strings) })
 }
 
 /// Checks only the header, alignment, section bounds, and crate name UTF-8 in O(1) without
 /// faulting body pages (rule 74: CAS segments are already BLAKE3-verified on open/fetch).
-fn check_header_only(bytes: &[u8]) -> Result<Head, RecordRead> {
+fn check_header_only(bytes: &[u8]) -> Result<Verified<'_>, RecordRead> {
     let head = Head::read(bytes, Holds::Exports)?;
     let (strings_len, strings_at) = head.sections[STRINGS];
     let name_end = head.name.0.checked_add(head.name.1).filter(|e| *e <= strings_len).ok_or(RecordRead::Past { table: "crate name", at: NAME_AT })?;
     let name_slice = bytes.get(strings_at + head.name.0..strings_at + name_end).ok_or(RecordRead::Past { table: "crate name", at: NAME_AT })?;
-    core::str::from_utf8(name_slice).map_err(|_| RecordRead::Utf8 { table: "crate name", at: NAME_AT })?;
-    Ok(head)
+    let name = core::str::from_utf8(name_slice).map_err(|_| RecordRead::Utf8 { table: "crate name", at: NAME_AT })?;
+    Ok(Verified { bytes, head, name, mode: CheckMode::Lazy(&[]) })
 }
 
 /// Whether a [`Verified`] exports record proof checked every byte up front (`Full`, from
@@ -859,6 +863,7 @@ impl<'a, const WORDS: usize> ModuleBitmap<'a, WORDS> {
 pub struct Verified<'a> {
     bytes: &'a [u8],
     head: Head,
+    name: &'a str,
     mode: CheckMode<'a>,
 }
 
@@ -866,24 +871,23 @@ impl<'a> Verified<'a> {
     /// `bytes` (16-aligned) checked whole as a crate's exports record: O(the record), with no
     /// allocation. A refusal names the table and the byte offset that broke it.
     pub fn check(bytes: &'a [u8]) -> Result<Verified<'a>, RecordRead> {
-        let (head, strings) = check(bytes, Holds::Exports)?;
-        Ok(Verified { bytes, head, mode: CheckMode::Full(strings) })
+        check(bytes, Holds::Exports)
     }
 
     /// Checks only the header, alignment, section bounds, and crate name UTF-8 in O(1) without
     /// touching body pages (rule 74: CAS segments are already BLAKE3-verified on open/fetch).
     /// Accessed module scopes, enum variants, and macro rows are validated lazily on demand.
     pub fn check_header(bytes: &'a [u8]) -> Result<Verified<'a>, RecordRead> {
-        let head = check_header_only(bytes)?;
-        Ok(Verified { bytes, head, mode: CheckMode::Lazy(&[]) })
+        check_header_only(bytes)
     }
 
     /// As [`Verified::check_header`], attaching a branded zero-initialized per-module
     /// verification bitmap so each accessed module's `ScopeView::read` runs at most once across
     /// concurrent readers.
     pub fn check_header_with_bitmap<const WORDS: usize>(bytes: &'a [u8], bitmap: &'a ModuleBitmap<'a, WORDS>) -> Result<Verified<'a>, RecordRead> {
-        let head = check_header_only(bytes)?;
-        Ok(Verified { bytes, head, mode: CheckMode::Lazy(bitmap.slice_for(bytes)) })
+        let mut proof = check_header_only(bytes)?;
+        proof.mode = CheckMode::Lazy(bitmap.slice_for(bytes));
+        Ok(proof)
     }
 
     /// Cover every module of the immutable exports record, including rows beyond
@@ -907,7 +911,7 @@ impl<'a> Verified<'a> {
         // these private bits, after checking the corresponding exports scope.
         let words = unsafe { cache.for_record(self.bytes, self.head.key) };
         let Some(words) = words else { return self };
-        Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(words) }
+        Verified { bytes: self.bytes, head: self.head, name: self.name, mode: CheckMode::Lazy(words) }
     }
 
     /// The crate the record is of.
@@ -943,14 +947,14 @@ impl CheckedHead {
     /// Checks `bytes` whole once as a crate's exports record and records its checked header and
     /// slice identity `(addr, len)`.
     pub fn check(bytes: &[u8]) -> Result<CheckedHead, RecordRead> {
-        let (head, _) = check(bytes, Holds::Exports)?;
+        let head = check(bytes, Holds::Exports)?.head;
         Ok(CheckedHead { head, addr: bytes.as_ptr() as usize, len: bytes.len(), full: true })
     }
 
     /// Checks only the header, section bounds, and crate name UTF-8 in O(1) (rule 74), deferring
     /// per-module `ScopeView::read` checks until accessed.
     pub fn check_header(bytes: &[u8]) -> Result<CheckedHead, RecordRead> {
-        let head = check_header_only(bytes)?;
+        let head = check_header_only(bytes)?.head;
         Ok(CheckedHead { head, addr: bytes.as_ptr() as usize, len: bytes.len(), full: false })
     }
 
@@ -979,9 +983,8 @@ impl CheckedHead {
 /// any namespace: the record checked whole (an inner record's scopes may hold textual scopes),
 /// then one module row found and its scope searched in place. No allocation.
 pub(crate) fn inner_binds(inner: &[u8], module: ItemKey, name: &str) -> Result<bool, RecordRead> {
-    let (head, strings) = check(inner, Holds::Inner)?;
-    let record = DepRecord { bytes: inner, head, mode: CheckMode::Full(strings) };
-    Ok(record.view(module, false).is_some_and(|v| v.bindings().any(|e| e.name == name)))
+    let record = DepRecord::open(check(inner, Holds::Inner)?);
+    Ok(record.view(module, false).map_or(false, |v| v.bindings().any(|e| e.name == name)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -994,13 +997,14 @@ pub(crate) fn inner_binds(inner: &[u8], module: ItemKey, name: &str) -> Result<b
 pub struct DepRecord<'a> {
     bytes: &'a [u8],
     head: Head,
+    name: &'a str,
     mode: CheckMode<'a>,
 }
 
 impl<'a> DepRecord<'a> {
     /// The record the proof is of: O(1), no allocation, nothing read.
     pub fn open(proof: Verified<'a>) -> DepRecord<'a> {
-        DepRecord { bytes: proof.bytes, head: proof.head, mode: proof.mode }
+        DepRecord { bytes: proof.bytes, head: proof.head, name: proof.name, mode: proof.mode }
     }
 
     pub fn key(&self) -> CrateItemKey {
@@ -1040,7 +1044,7 @@ impl<'a> DepRecord<'a> {
 
     /// The crate's own name.
     pub fn name(&self) -> &'a str {
-        self.checked_text(self.head.name.0, self.head.name.1).expect("verified crate name")
+        self.name
     }
 
     /// Every other crate its scopes name an item of, sorted: a slice of the bytes.
@@ -1296,6 +1300,26 @@ pub enum VariantsOf<'a> {
     Rows(Variants<'a>),
 }
 
+/// Both constructors fix the run length and validate every name before iteration.
+struct VariantIter<'a> {
+    variants: VariantsOf<'a>,
+    indices: core::ops::Range<usize>,
+}
+
+impl<'a> Iterator for VariantIter<'a> {
+    type Item = Variant<&'a str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.variants.get(self.indices.next()?)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+}
+
+impl ExactSizeIterator for VariantIter<'_> {}
+
 impl<'a> VariantsOf<'a> {
     pub fn len(self) -> usize {
         match self {
@@ -1318,11 +1342,7 @@ impl<'a> VariantsOf<'a> {
 
     /// Every variant, in declaration order.
     pub fn iter(self) -> impl ExactSizeIterator<Item = Variant<&'a str>> + 'a {
-        let all = self;
-        (0..all.len()).map(move |i| match all {
-            VariantsOf::Slice(v) => v[i],
-            VariantsOf::Rows(v) => v.at(i),
-        })
+        VariantIter { variants: self, indices: 0..self.len() }
     }
 
     /// The variant named `name` (the record's compared in place).
@@ -1485,6 +1505,9 @@ mod bzcs_v12_export_bloom_tests {
             let aligned_bytes = crate::resolve::aligned(&raw, bump);
             let verified = Verified::check(aligned_bytes).map_err(|e| Broke::Oracle(std::format!("check: {e:?}")))?;
             let dep = DepRecord::open(verified);
+            let lazy = Verified::check_header(aligned_bytes).map_err(|e| Broke::Oracle(std::format!("check header: {e:?}")))?;
+            assert_eq!(dep.name(), parts.name);
+            assert_eq!(DepRecord::open(lazy).name(), parts.name);
 
             // Zero false negatives for every exported binding.
             for &(ns, name) in exported.iter() {

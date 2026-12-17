@@ -133,7 +133,7 @@ pub(crate) fn written<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> GuardedVec<'
             if core::mem::replace(slot, true) {
                 break;
             }
-            at = blocks[b as usize].parent;
+            at = blocks.get(b as usize).and_then(|block| block.parent);
         }
     }
     written
@@ -193,16 +193,16 @@ pub(crate) fn render<'a>(
     let is_written = |b: u32| written.get(b as usize).copied().unwrap_or(false);
     let mut event_storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
     let events = &mut event_storage.0;
-    for (b, block) in nested.blocks.iter().enumerate() {
+    for (b, block) in (0u32..u32::MAX).zip(nested.blocks.iter()) {
         let inlined = matches!(outer, Outer::Inline { .. }) && b == 0;
-        if is_written(b as u32) && !inlined {
-            events.push((block.open, Event::Open(b as u32)));
+        if is_written(b) && !inlined {
+            events.push((block.open, Event::Open(b)));
             events.push((block.close, Event::Close));
         }
     }
-    for (i, item) in nested.items.iter().enumerate() {
+    for (i, item) in (0u32..u32::MAX).zip(nested.items.iter()) {
         if is_written(item.block) {
-            events.push((item.range.start, Event::Item(i as u32)));
+            events.push((item.range.start, Event::Item(i)));
         }
     }
     // A macro call in statement position of a written block: the Reference, "Macro
@@ -210,9 +210,9 @@ pub(crate) fn render<'a>(
     // declaration is a statement, so the call may write items. It is written into the block's
     // module as the item-position call it also is, where the one expansion driver expands it
     // in text order.
-    for (i, call) in nested.calls.iter().enumerate() {
+    for (i, call) in (0u32..u32::MAX).zip(nested.calls.iter()) {
         if is_written(call.block) {
-            events.push((call.range.start, Event::Call(i as u32)));
+            events.push((call.range.start, Event::Call(i)));
         }
     }
     // Text order: blocks nest and an item lies in its block, outside the blocks written
@@ -226,7 +226,7 @@ pub(crate) fn render<'a>(
                 // removes the block and so the module, its items and its calls with it (hyper's
                 // `trace!`: `#[cfg(feature = "tracing")] { tracing::trace!(..); }`). The
                 // Reference, "Conditional compilation": a false `cfg` removes the thing it is on.
-                let block = nested.blocks[b as usize];
+                let Some(block) = nested.blocks.get(b as usize) else { continue };
                 emit_cfg_attrs(text, block.attrs, &mut out, copied, alloc);
                 emit_cfg_attrs(text, block.elem_attrs, &mut out, copied, alloc);
                 // Record the exact byte offset of the synthetic block module's name in `out`,
@@ -244,14 +244,15 @@ pub(crate) fn render<'a>(
             }
             Event::Close => out.push_str("}\n"),
             Event::Item(i) => {
-                let r = nested.items[i as usize].range;
+                let Some(item) = nested.items.get(i as usize) else { continue };
+                let r = item.range;
                 let Some(item) = r.get(text) else { continue };
                 copied(crate::crate_roots::Copied { from: r.start, to: u32::try_from(out.len()).unwrap_or(u32::MAX), len: r.len() });
                 out.push_str(item);
                 out.push('\n');
             }
             Event::Call(i) => {
-                let c = nested.calls[i as usize];
+                let Some(c) = nested.calls.get(i as usize) else { continue };
                 let r = c.range;
                 let Some(call) = r.get(text) else { continue };
                 // An expression call goes under its statement's/field's/param's outer `#[cfg(..)]`

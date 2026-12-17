@@ -129,7 +129,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn member(&mut self) -> Option<MemberView<'a>> {
-        let tag = self.take(1)?[0];
+        let tag = *self.take(1)?.first()?;
         let kind = ItemKind::from_byte(tag & !PROVIDED)?;
         if !matches!(kind, ItemKind::Function | ItemKind::TypeAlias | ItemKind::Const | ItemKind::Field | ItemKind::Variant) {
             return None;
@@ -138,8 +138,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn declaration(&mut self) -> Option<Declaration<'a>> {
-        let kind = ItemKind::from_byte(self.take(1)?[0])?;
-        let bits = self.take(1)?[0];
+        let kind = ItemKind::from_byte(*self.take(1)?.first()?)?;
+        let bits = *self.take(1)?.first()?;
         if bits & !(SELF | TRAIT | BLANKET) != 0 {
             return None;
         }
@@ -184,7 +184,7 @@ pub(crate) fn validate(bytes: &[u8], base: usize) -> Result<(), RecordRead> {
         let at = end - start.len();
         let row = rows.declaration().ok_or(RecordRead::BadByte { at, what: TABLE })?;
         let encoded = &start[..start.len() - rows.0.len()];
-        if previous.is_some_and(|p| p > encoded) {
+        if previous.map_or(false, |p| p > encoded) {
             return Err(RecordRead::OutOfOrder { table: TABLE, at });
         }
         previous = Some(encoded);
@@ -209,7 +209,7 @@ pub(crate) fn validate(bytes: &[u8], base: usize) -> Result<(), RecordRead> {
             }
             // Field position and variant order carry meaning. Only associated
             // items are ordered by their signatures.
-            if matches!(row.kind, ItemKind::Trait | ItemKind::Impl) && last.is_some_and(|p| p > member) {
+            if matches!(row.kind, ItemKind::Trait | ItemKind::Impl) && last.map_or(false, |p| p > member) {
                 return Err(RecordRead::OutOfOrder { table: "public members", at });
             }
             last = Some(member);

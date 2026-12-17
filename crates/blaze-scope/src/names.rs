@@ -259,7 +259,7 @@ pub fn path_in<N: Name, W: World<N>>(
     path: Written<'_, N>,
     scratch: &mut ThroughScratch<'_>,
 ) -> Result<Resolved, PathError> {
-    let rooted = path.kind == PathKind::Plain && path.segments.first().is_some_and(|s| s.as_ref() == "{{root}}");
+    let rooted = path.kind == PathKind::Plain && path.segments.first().map_or(false, |s| s.as_ref() == "{{root}}");
     if !rooted {
         return walk(world, module, ns, path, None, scratch);
     }
@@ -456,7 +456,7 @@ fn traits_from<'a, 'w, N: Name, W: World<N>>(
     let admits = |cut: usize, vis: Visibility| match vis {
         Visibility::Public => true,
         Visibility::Crate(k) => cut < chain.len() && k == head.krate,
-        Visibility::Restricted(m) => positions.0.get(&m).is_some_and(|&i| i >= cut),
+        Visibility::Restricted(m) => positions.0.get(&m).map_or(false, |&i| i >= cut),
     };
     let mut buckets = GuardedVec::new_in(alloc);
     buckets.resize(chain.len() + 1, None::<usize>);
@@ -648,7 +648,7 @@ fn lexical<'w, N: Name, W: World<N>>(
             };
             let found = match prefix {
                 Some(len) => scope.textual_prefix(len, name).ok_or(missing)?,
-                None if child.is_some_and(|c| !scope.marked(c) && world.anonymous(c)) => return Err(missing),
+                None if child.map_or(false, |c| !scope.marked(c) && world.anonymous(c)) => return Err(missing),
                 None => scope.textual(child, name),
             };
             if let Some((key, shapes)) = found {

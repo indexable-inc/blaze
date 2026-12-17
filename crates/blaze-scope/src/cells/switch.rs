@@ -129,7 +129,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         // The root's scope gathers every module's expanded `#[macro_export]`s (task/exports.rs
         // `publish_expanded_exports` reads every scope): a group holding the root reads every
         // module's record, the rest only those its members read.
-        let every = only.is_some_and(|o| o.holds(root));
+        let every = only.map_or(false, |o| o.holds(root));
         if let (Some(r), Some(_)) = (&records, only) {
             if check.is_some() {
                 return Err(Unwritten::Member(MemberRefusal::DecideCheck));

@@ -60,9 +60,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, names: &CrateNames<'_>, items: &
         put32(out, offset);
     }
     out.extend_from_slice(&expansion_hashes);
-    let field = 8 + 4 * F_GRAIN_AT;
-    out[field..field + 4].copy_from_slice(&at.to_le_bytes());
-    Ok(())
+    super::cols::patch_dir(out, 8 + 4 * F_GRAIN_AT, [at])
 }
 
 impl<'a> ItemsRecord<'a> {
@@ -78,7 +76,7 @@ impl<'a> ItemsRecord<'a> {
         if base == 0 {
             return Err(short);
         }
-        let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).is_some_and(|end| end <= self.bytes.len())) else {
+        let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).map_or(false, |end| end <= self.bytes.len())) else {
             return Err(short);
         };
         Ok(id_at(self.bytes, r))
@@ -104,7 +102,7 @@ impl<'a> ItemsRecord<'a> {
         if base == 0 {
             return Err(short);
         }
-        let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).is_some_and(|end| end <= self.bytes.len())) else {
+        let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).map_or(false, |end| end <= self.bytes.len())) else {
             return Err(short);
         };
         let offset = le32(self.bytes, r + 32);
@@ -119,7 +117,7 @@ impl<'a> ItemsRecord<'a> {
                 let offset = offset as usize;
                 let limit = self.field(super::owners::F_OWNED_AT) as usize;
                 let hashes = self.counts[T_ITEMS].checked_mul(GRAIN_ROW).and_then(|n| base.checked_add(n)).ok_or(short)?;
-                let pos = hashes.checked_add(offset).filter(|n| offset % 32 == 0 && n.checked_add(32).is_some_and(|end| end <= limit))
+                let pos = hashes.checked_add(offset).filter(|n| offset % 32 == 0 && n.checked_add(32).map_or(false, |end| end <= limit))
                     .ok_or(ItemsRecordError::Short { what: "an expansion item hash", at: offset })?;
                 id_at(self.bytes, pos)
             }

@@ -434,7 +434,7 @@ fn finish_body<'a>(
                 }
             }
             for ch in made.decls.0.mods.iter() {
-                if !solved.made.get(&ch.module).is_some_and(|child| child.origin.is_block()) {
+                if !solved.made.get(&ch.module).map_or(false, |child| child.origin.is_block()) {
                     declared.push((Namespace::Types, ch.name, Def::module(ch.module)));
                 }
             }

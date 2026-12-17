@@ -202,7 +202,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         for (i, it) in self.items.iter().enumerate() {
             match (it.call, it.expansion) {
-                (None, _) => ix.uses[it.at as usize].push(i as ItemId),
+                (None, _) => ix.uses[it.at as usize].push(ItemId::try_from(i).map_err(|_| self.modules[it.module as usize].key)?),
                 (Some(at), Some(f)) => ix.call[f as usize] = Some(at.key),
                 (Some(_), None) => {}
             }
@@ -271,7 +271,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 stack[top].2 += 1;
                 let Some(i) = next_use else { continue };
                 let it = &self.items[i as usize];
-                let site = UseSite { expansion: ix.call[f as usize], index: ui as u32 };
+                let site = UseSite { expansion: ix.call[f as usize], index: u32::try_from(ui).ok()? };
                 // R6: the use's first segment took one candidate and an expansion not enclosing
                 // it wrote another. Its error stands in for a later segment's failure: that path
                 // read an ambiguous first segment, so the failure says nothing (r6e, D56).
@@ -283,7 +283,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     Some(Outcome::Failed(_)) if early.is_some() => {}
                     Some(Outcome::Failed(why)) => out.errors.push(ScopeError::Import { site, path: path(i), segment: it.seg, why }),
                     Some(Outcome::Named(b)) if b.iter().all(Option::is_none) => {
-                        let last = it.segments.len().saturating_sub(1) as u32;
+                        let last = u32::try_from(it.segments.len().saturating_sub(1)).ok()?;
                         out.errors.push(ScopeError::Import { site, path: path(i), segment: last, why: Unresolved::NotFound });
                     }
                     Some(Outcome::Named(b)) => {
@@ -453,7 +453,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let next_use = if own { ix.uses.get(fi).and_then(|u| u.get(ui).copied()) } else { None };
             let take_use = match (next_slot, next_use) {
                 (None, None) => { stack.pop(); continue }
-                (Some((pos, _)), Some(i)) => usize::try_from(i).ok().and_then(|k| self.items.get(k)).is_some_and(|it| it.pos < pos),
+                (Some((pos, _)), Some(i)) => usize::try_from(i).ok().and_then(|k| self.items.get(k)).map_or(false, |it| it.pos < pos),
                 (None, Some(_)) => true,
                 (Some(_), None) => false,
             };

@@ -245,7 +245,10 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     for &(block, len) in tree.cuts {
         c.body_cuts.insert(block, len);
     }
-    c.pend(0..c.modules.len() as ModId);
+    let count = ModId::try_from(c.modules.len()).map_err(|_| Unwritten::Load(super::CellError::Facts {
+        module: root, error: blaze_surface::SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "body module count", item: root }),
+    }))?;
+    c.pend(0..count);
     c.fill_macro_use_children();
     c.run(facts, expand, &[]).map_err(Unwritten::Run)?;
     // The body's blocks, then the modules their expansions make, round by round.
@@ -354,7 +357,7 @@ impl<N: crate::Name> Cells<'_, N> {
                     .ok_or_else(|| self.modules[module as usize].key);
                 let next = frag.slots.get(frame.slot).copied();
                 while let Some(&(f, pos, i)) = queries.get(frame.query) {
-                    if f != frame.frag || next.is_some_and(|(p, _)| p <= pos) {
+                    if f != frame.frag || next.map_or(false, |(p, _)| p <= pos) {
                         break;
                     }
                     lengths[i] = Some(frame.count);

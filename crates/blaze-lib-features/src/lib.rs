@@ -157,8 +157,9 @@ impl<'t, 'a> LibFeatures<'t, 'a> {
 /// The containing directory, preserving an absolute root.
 #[blaze::pure]
 fn parent(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(at) => &path[..at.max(1)],
+    match path.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((dir, _)) => dir,
         None => "",
     }
 }
@@ -292,7 +293,7 @@ fn search_end(hay: &[u8], hit: Option<usize>, a: u8, b: u8) -> Option<usize> {
 /// next, a `\` taking the byte after it.
 fn quoted<J: Jump>(b: &[u8], mut at: usize) -> Option<usize> {
     while at < b.len() {
-        let hay = &b[at..];
+        let hay = b.get(at..)?;
         at += search_end(hay, J::either(b'\\', b'"', hay), b'\\', b'"')?;
         if *b.get(at)? == b'"' {
             return Some(at);
@@ -309,7 +310,7 @@ fn quote_or_lifetime<J: Jump>(b: &[u8], at: usize) -> Option<usize> {
     if c == b'\\' {
         let mut e = n + 2;
         if e < b.len() {
-            let hay = &b[e..];
+            let hay = b.get(e..)?;
             e += search_end(hay, J::byte(b'\'', hay), b'\'', b'\'')?;
         }
         return (e < b.len()).then_some(e + 1);
@@ -324,7 +325,7 @@ fn quote_or_lifetime<J: Jump>(b: &[u8], at: usize) -> Option<usize> {
         return Some(n + width + 1);
     }
     let mut e = n;
-    while e < b.len() && ident_byte(b[e]) {
+    while b.get(e).copied().map_or(false, ident_byte) {
         e += 1;
     }
     Some(e)
@@ -337,28 +338,28 @@ impl<'t, J: Jump> Lex<'t, J> {
         let text = self.text;
         let mut at = self.at;
         loop {
-            while at < b.len() && b[at].is_ascii_whitespace() {
+            while b.get(at).map_or(false, |c| c.is_ascii_whitespace()) {
                 at += 1;
             }
-            if b[at..].starts_with(b"//") {
-                let hay = &b[at..];
+            let hay = b.get(at..).ok_or(at)?;
+            if hay.starts_with(b"//") {
                 at += search_end(hay, J::byte(b'\n', hay), b'\n', b'\n').ok_or(at)?;
-            } else if b[at..].starts_with(b"/*") {
+            } else if hay.starts_with(b"/*") {
                 let start = at;
                 let mut depth = 0usize;
                 loop {
-                    if b[at..].starts_with(b"/*") {
+                    let tail = b.get(at..).ok_or(start)?;
+                    if tail.starts_with(b"/*") {
                         depth += 1;
                         at += 2;
-                    } else if b[at..].starts_with(b"*/") {
+                    } else if tail.starts_with(b"*/") {
                         depth -= 1;
                         at += 2;
                         if depth == 0 {
                             break;
                         }
-                    } else if at < b.len() {
+                    } else if let Some((_, hay)) = tail.split_first() {
                         // Only a `/` or a `*` can open or close a comment: to the next one.
-                        let hay = &b[at + 1..];
                         at += 1 + search_end(hay, J::either(b'/', b'*', hay), b'/', b'*').ok_or(start)?;
                     } else {
                         return Err(start);
@@ -368,17 +369,16 @@ impl<'t, J: Jump> Lex<'t, J> {
                 break;
             }
         }
-        if at >= b.len() {
+        let Some(&c) = b.get(at) else {
             self.at = at;
             return Ok(None);
-        }
+        };
         let start = at;
-        let c = b[at];
         let tok = match c {
             b'"' => {
                 let end = quoted::<J>(b, at + 1).ok_or(start)?;
                 at = end + 1;
-                Tok::Str(&text[start + 1..end])
+                Tok::Str(text.get(start + 1..end).ok_or(start)?)
             }
             b'\'' => {
                 at = quote_or_lifetime::<J>(b, at).ok_or(start)?;
@@ -394,7 +394,7 @@ impl<'t, J: Jump> Lex<'t, J> {
             }
             b'0'..=b'9' => {
                 at += 1;
-                while at < b.len() && ident_byte(b[at]) {
+                while b.get(at).copied().map_or(false, ident_byte) {
                     at += 1;
                 }
                 Tok::Lit
@@ -419,37 +419,38 @@ impl<'t, J: Jump> Lex<'t, J> {
                     let mut e = body;
                     loop {
                         // To the next `"`, then whether the hashes follow it.
-                        let hay = &b[e..];
+                        let hay = b.get(e..).ok_or(start)?;
                         e += search_end(hay, J::byte(b'"', hay), b'"', b'"').ok_or(start)?;
                         if e == b.len() {
                             return Err(start);
                         }
-                        if hashes <= b.len() - e - 1 && b[e + 1..e + 1 + hashes].iter().all(|h| *h == b'#') {
+                        let suffix = b.get(e + 1..).ok_or(start)?;
+                        if suffix.get(..hashes).map_or(false, |tail| tail.iter().all(|h| *h == b'#')) {
                             break;
                         }
                         e += 1;
                     }
                     at = e + 1 + hashes;
-                    Tok::Str(&text[body..e])
-                } else if p == at && b.get(p) == Some(&b'r') && hashes == 1 && b.get(q).is_some_and(|x| ident_start(*x)) {
+                    Tok::Str(text.get(body..e).ok_or(start)?)
+                } else if p == at && b.get(p) == Some(&b'r') && hashes == 1 && b.get(q).copied().map_or(false, ident_start) {
                     let s = q;
-                    while q < b.len() && ident_byte(b[q]) {
+                    while b.get(q).copied().map_or(false, ident_byte) {
                         q += 1;
                     }
                     at = q;
-                    Tok::Ident(&text[s..q])
+                    Tok::Ident(text.get(s..q).ok_or(start)?)
                 } else if p > at && b.get(p) == Some(&b'"') {
                     let end = quoted::<J>(b, p + 1).ok_or(start)?;
                     at = end + 1;
-                    Tok::Str(&text[p + 1..end])
+                    Tok::Str(text.get(p + 1..end).ok_or(start)?)
                 } else if c == b'b' && b.get(at + 1) == Some(&b'\'') {
                     at = quote_or_lifetime::<J>(b, at + 1).ok_or(start)?;
                     Tok::Lit
                 } else {
-                    while at < b.len() && ident_byte(b[at]) {
+                    while b.get(at).copied().map_or(false, ident_byte) {
                         at += 1;
                     }
-                    Tok::Ident(&text[start..at])
+                    Tok::Ident(text.get(start..at).ok_or(start)?)
                 }
             }
             _ => {
@@ -552,14 +553,17 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
             let (at, tok) = self.want(lex, d)?;
             match tok {
                 Tok::Open(open) => {
-                    let next = self.deeper(d, at, depth)?;
-                    nested[depth] = open;
-                    depth = next;
+                    let slot = nested.get_mut(depth)
+                        .ok_or_else(|| ScanError::TooDeep { file: d.file_in(self.alloc), at })?;
+                    *slot = open;
+                    depth += 1;
                 }
                 Tok::Close(_) if depth == 0 => return Ok(at),
                 Tok::Close(close) => {
                     depth -= 1;
-                    self.check_close(d, nested[depth], close, at)?;
+                    let open = *nested.get(depth)
+                        .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at })?;
+                    self.check_close(d, open, close, at)?;
                 }
                 Tok::Str(name) if mention && last == [Tok::Ident("feature"), Tok::Punct(b'=')] => {
                     with alloc = self.alloc { self.out.mentioned.push(name) }
@@ -576,8 +580,10 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
     /// The pending features from `mark` on: declared when `on`, else dropped.
     fn settle(&mut self, mark: usize, on: bool) {
         if on && mark < self.out.pending.len() {
-            with alloc = self.alloc {
-                self.out.declared.extend_from_slice(&self.out.pending[mark..]);
+            if let Some(names) = self.out.pending.as_slice().get(mark..) {
+                with alloc = self.alloc {
+                    self.out.declared.extend_from_slice(names);
+                }
             }
         }
         self.out.pending.truncate(mark);
@@ -640,7 +646,9 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                 match name {
                     "cfg" => {
                         let close = self.group(lex, d, false)?;
-                        match self.cfg.eval(&lex.text[open + 1..close]) {
+                        let predicate = lex.text.get(open + 1..close)
+                            .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at: open })?;
+                        match self.cfg.eval(predicate) {
                             Some(on) => st.on &= on,
                             None => return Err(ScanError::Cfg { file: d.file_in(self.alloc), at: open }),
                         }
@@ -698,7 +706,9 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                 Tok::Ident(_) | Tok::Str(_) | Tok::Lit | Tok::Punct(_) => {}
             }
         };
-        match self.cfg.eval(&lex.text[open + 1..comma]) {
+        let predicate = lex.text.get(open + 1..comma)
+            .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at: open })?;
+        match self.cfg.eval(predicate) {
             Some(true) => Ok(true),
             Some(false) => {
                 self.group(lex, d, false)?;
@@ -1035,7 +1045,8 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                 }
                 (at, tok) = self.want(lex, d)?;
             };
-            let predicate = lex.text[start..arrow].trim();
+            let predicate = lex.text.get(start..arrow)
+                .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at: start })?.trim();
             let holds = match predicate {
                 "_" => true,
                 predicate => match self.cfg.eval(predicate) {
@@ -1104,7 +1115,9 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
         if !matches!(bracket, Tok::Close(_)) {
             return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at: end });
         }
-        match self.cfg.eval(lex.text[open + 1..close].trim()) {
+        let predicate = lex.text.get(open + 1..close)
+            .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at: open })?;
+        match self.cfg.eval(predicate.trim()) {
             Some(holds) => Ok(holds),
             None => Err(ScanError::Cfg { file: d.file_in(self.alloc), at: open }),
         }
@@ -1126,7 +1139,8 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
 
     /// Decode the complete token so raw and cooked paths follow the expander's newline rules.
     fn path_literal(&self, lex: &Lex<'t, J>, d: &Dirs<'_>, at: usize) -> R<'a, GuardedString<'a>> {
-        let token = &lex.text[at..lex.at];
+        let token = lex.text.get(at..lex.at)
+            .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at })?;
         let bytes = token.as_bytes();
         let has_bare_cr = bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
         if has_bare_cr {
@@ -1152,7 +1166,9 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
         if !on {
             // Disabled calls may have computed arguments. Only their groups must balance.
             let at = self.group(lex, d, false)?;
-            return self.check_close(d, delimiter, lex.text.as_bytes()[at], at);
+            let close = *lex.text.as_bytes().get(at)
+                .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at })?;
+            return self.check_close(d, delimiter, close, at);
         }
         let (start, Tok::Str(_)) = self.want(lex, d)? else {
             return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at: open });

@@ -67,7 +67,7 @@ pub(super) fn heads<'a>(
         let word = token(i);
         // Skip just the declaration name. The annotation after `const N:`
         // and the bounds after a type parameter are still part of the walk.
-        if binders.peek().is_some_and(|param| param.as_ptr() == word.as_ptr()) {
+        if binders.peek().map_or(false, |param| param.as_ptr() == word.as_ptr()) {
             let _ = binders.next();
             i += 1;
             continue;
@@ -99,7 +99,7 @@ pub(super) fn heads<'a>(
         }
         let arrow = prev == ">" && start >= 2 && token(start - 2) == "-";
         let path = Range::new(places[start].0, places[i - 1].1).of(text);
-        let is_trait = header.trait_.is_some_and(|ty| ty.as_ptr() == path.as_ptr());
+        let is_trait = header.trait_.map_or(false, |ty| ty.as_ptr() == path.as_ptr());
         let is_owner = path.as_ptr() == owner.as_ptr();
         if absolute && matches!(prev, ">" | ")" | "]") && !arrow && !is_trait && !is_owner {
             continue;

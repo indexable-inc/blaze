@@ -388,7 +388,8 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
         let sink: &'a Sink<'a> = bump.alloc_val(Sink { wants: RefCell::new(HashMap::new_in(alloc)), alloc });
         let roots = self.roots.borrow();
         let mut slots: GuardedVec<'a, Option<Dep<'a>>> = GuardedVec::with_capacity_in(self.crates.len(), alloc);
-        for i in 0..self.crates.len() {
+        // graph_of checked the crate count against MAX_GRAPH_CRATES.
+        for (krate, i) in (0u32..).zip(0..self.crates.len()) {
             slots.push(if i == k {
                 None
             } else if let Some(c) = roots[i] {
@@ -401,14 +402,18 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
                 scopes.extend(h.scopes.iter().map(|(&m, &s)| (m, s)));
                 let scopes: &'a HashMap<ItemKey, &'a ScopeBuilder<&'a str>, Alloc<'a>> = bump.alloc_val(scopes);
                 let root = crate::task::root_key(h.key);
-                let l = LazyDep { name: h.name, key: h.key, root, edition: h.edition, proc_key: h.proc_key, krate: i as u32, solves, modules: h.modules, scopes, wants: sink };
+                let l = LazyDep { name: h.name, key: h.key, root, edition: h.edition, proc_key: h.proc_key, krate, solves, modules: h.modules, scopes, wants: sink };
                 Some(Dep::Lazy(bump.alloc_val(l)))
             });
         }
         drop(roots);
         let built = Built { crates: &slots, by_prefix: &self.by_prefix, asked: None };
         let kept = crate::expansions::KeptExpansions::none(alloc);
-        let id = CrateId(k as u32);
+        let Ok(index) = u32::try_from(k) else {
+            let error = crate::graph::GraphError::TooMany { crates: self.crates.len() };
+            return (Err(NamesError::Graph(error)), GuardedVec::new_in(alloc), false);
+        };
+        let id = CrateId(index);
         let r = match self.crates.get(k) {
             Some(input) => resolve_one::<S, OnDemandPar<'_>>(&self.graph, input, id, k, &built, self.sources, par, self.prepares, &kept, bump),
             None => Err(NamesError::NotResolved { krate: "" }),

@@ -511,7 +511,7 @@ fn may_shadow<'a>(
                     return false;
                 }
                 return match crate::attr_values::glob_binding(names, built, g.source, ns, name, *variants.allocator(), scratch) {
-                    Ok(binding) => binding.is_some_and(|b| b.vis == Visibility::Public || g.vis != Visibility::Public),
+                    Ok(binding) => binding.map_or(false, |b| b.vis == Visibility::Public || g.vis != Visibility::Public),
                     Err(_) => true,
                 };
             }
@@ -544,7 +544,7 @@ fn may_shadow<'a>(
         let lookup = built.lookup_tracked_in(key, ns, name, scratch);
         built.ask(|| lookup.question(key, ns, name));
         match lookup.binding() {
-            Ok(found) => found.is_some_and(|b| b.vis == Visibility::Public),
+            Ok(found) => found.map_or(false, |b| b.vis == Visibility::Public),
             Err(_) => true,
         }
     })
@@ -557,7 +557,7 @@ pub(crate) fn dep_may_shadow(built: &Built<'_, '_>, key: ItemKey, ns: Namespace,
     if let Some(s) = dep.scope(key) {
         return !s.globs().is_empty() || s.get(ns, name).is_some();
     }
-    dep.enum_of(key).map_or(true, |v| v.find(name).is_some_and(|hit| ns == Namespace::Types || (ns == Namespace::Values && !hit.record)))
+    dep.enum_of(key).map_or(true, |v| v.find(name).map_or(false, |hit| ns == Namespace::Types || (ns == Namespace::Values && !hit.record)))
 }
 
 /// A glob source must be readable for lookup, but its own public bindings can
@@ -1235,18 +1235,20 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     let mut dependents: GuardedVec<'a, GuardedVec<'a, usize>> = GuardedVec::from_iter_in(crates.iter().map(|_| GuardedVec::new_in(alloc)), alloc);
     let mut blocked: GuardedVec<'a, u32> = GuardedVec::from_iter_in(crates.iter().map(|_| 0), alloc);
     let mut on = GuardedVec::new_in(alloc);
-    for at in 0..n {
+    for (at, count) in blocked.iter_mut().enumerate() {
         waits_on(at, &mut on);
         // Distinct graph nodes, bounded by MAX_GRAPH_CRATES (also for local IDs below).
-        blocked[at] = on.len() as u32;
+        *count = u32::try_from(on.len()).map_err(|_| (at, CrateScopeError::Names(
+            NamesError::Graph(crate::graph::GraphError::TooMany { crates: on.len() }),
+        )))?;
         for &d in on.iter() {
             dependents[d].push(at);
         }
     }
     let rank_of = |at: usize| (ready.rank.and_then(|r| r.get(at)).copied().unwrap_or(0), pos[at]);
     let mut ready_now = Heap4::with_capacity_in(n, alloc);
-    for at in 0..n {
-        if blocked[at] == 0 {
+    for (at, &count) in blocked.iter().enumerate() {
+        if count == 0 {
             ready_now.push(rank_of(at));
         }
     }
@@ -1269,13 +1271,14 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
             let at = {
                 let mut q = locked(&queue);
                 let idle = |q: &mut Queue<'a>| q.failed.is_none() && q.left > 0 && q.ready.is_empty() && q.in_flight > 0;
-                let timed_out = woken.wait_while_for(&mut q, idle, ready.wait);
+                let wait = if cfg!(feature = "parallel") { ready.wait } else { Duration::ZERO };
+                let timed_out = woken.wait_while_for(&mut q, idle, wait);
                 if q.failed.is_some() || q.left == 0 {
                     return;
                 }
                 if timed_out && q.ready.is_empty() {
                     let at = graph.order().iter().map(|id| id.index()).find(|&at| q.out[at].is_none()).unwrap_or(0);
-                    Queue::fail(&mut q, 0, at, CrateScopeError::Stalled { krate: crates[at].name, waited: ready.wait });
+                    Queue::fail(&mut q, 0, at, CrateScopeError::Stalled { krate: crates[at].name, waited: wait });
                     woken.notify_all();
                     return;
                 }
@@ -1333,18 +1336,26 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                         }
                         Ok(None) => {
                             let (r, i) = (crate::resolve::aligned(record, bump), crate::resolve::aligned(inner, bump));
-                            Ok(Some(Solved::Found { record: &r[..record.len()], inner: &i[..inner.len()] }))
+                            Ok(Some(Solved::Found { record: r, inner: i }))
                         }
                     }
                 }
             };
             let mut tries = 0;
-            let result = match found { Err(e) => Err(e), Ok(Some(found)) => Ok(found), Ok(None) => loop {
+            let result = match found { Err(e) => Err(e), Ok(Some(found)) => Ok(found), Ok(None) => 'attempt: loop {
                 tries += 1;
                 par.stage(crate::task::Stage::Try);
                 let me = local.len();
-                let ids = mapped.map(|p| p.map(|p| CrateId(p as u32)));
-                let own = |s: Option<CrateId>| s.filter(|s| s.index() == at).map(|_| CrateId(me as u32));
+                let mut ids = [None; 5];
+                let too_many = || CrateScopeError::Names(NamesError::Graph(crate::graph::GraphError::TooMany { crates: me }));
+                let Ok(me_id) = u32::try_from(me) else { break Err(too_many()) };
+                for (id, index) in ids.iter_mut().zip(mapped) {
+                    if let Some(index) = index {
+                        let Ok(local_id) = u32::try_from(index) else { break 'attempt Err(too_many()) };
+                        *id = Some(CrateId(local_id));
+                    }
+                }
+                let own = |s: Option<CrateId>| s.filter(|s| s.index() == at).map(|_| CrateId(me_id));
                 let all = sysroot.all();
                 let local_sysroot = Sysroot {
                     core: ids[0].or(own(all[0])),
@@ -1902,7 +1913,7 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
     let bodies_rows = crate::body_scope::bodies_impl_table(bodies, &scopes, alloc).map_err(|error| DifferentialError::Rows { krate: input.name, error })?;
     let diff = crate::body_scope::impl_diff(&modules.rows, &bodies_rows, alloc);
     let under_refused = |module: ItemKey| {
-        refused_blocks.binary_search(&module).is_ok() || modules.chain(module).is_some_and(|chain| chain.iter().any(|m| refused_blocks.binary_search(m).is_ok()))
+        refused_blocks.binary_search(&module).is_ok() || modules.chain(module).map_or(false, |chain| chain.iter().any(|m| refused_blocks.binary_search(m).is_ok()))
     };
     let only_modules_refused = diff.only_modules.iter().filter(|r| under_refused(r.module)).count();
     let mut headers = crate::body_scope::ImplHeaders::of(bodies, &scopes, alloc);

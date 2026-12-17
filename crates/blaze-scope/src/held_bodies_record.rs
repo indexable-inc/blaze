@@ -266,7 +266,9 @@ pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Allo
     out.extend_from_slice(&row_bytes);
     out.resize(strings_off, 0);
     out.extend_from_slice(&strings);
-    debug_assert_eq!(out.len(), total);
+    if out.len() != total {
+        return Err(HeldBodiesError::Layout { what: "HeldBodies record length", at: out.len() });
+    }
     Ok(out)
 }
 

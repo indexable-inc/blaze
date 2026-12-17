@@ -190,7 +190,9 @@ pub(super) fn add_macro_side<'a>(
         *build_scripts += usize::from(u.build_script.is_some());
         crates.push(UnitCrate {
             name,
-            origin: Origin::Unit(UnitId(at as u32)),
+            origin: Origin::Unit(UnitId(u32::try_from(at).map_err(|_| UnitsError::DependencyNotKept {
+                krate: name, kind: kind_name(&u.kind), dep: u.name.as_str(), dep_kind: "unit outside the u32 index space", dep_for_host: u.for_host,
+            })?)),
             key: side_key(unit_key(u, lock.package(u.package).source_text.as_str())),
             edition: edition_of(u.edition.syntax),
             implicit,

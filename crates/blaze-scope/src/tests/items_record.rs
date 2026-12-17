@@ -248,7 +248,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
         let mut last: Option<ItemKey> = None;
         for i in 0..r.items() {
             let row = rec(r.item_at(i), "an item row")?.ok_or_else(|| differs(format!("`{c}`: item row {i} of {} is missing", r.items())))?;
-            if last.is_some_and(|l| l >= row.key) {
+            if last.map_or(false, |l| l >= row.key) {
                 return Err(differs(format!("`{c}`: item rows are not sorted by key at row {i}")));
             }
             last = Some(row.key);
@@ -268,7 +268,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
                     return Err(differs(format!("`{c}`: impl row {i} is a refused derive's gap the solve's values do not give: {row:?}")));
                 }
                 let sort = (row.trait_path.unwrap_or(""), row.module, row.key);
-                if before.is_some_and(|b| (b.0.as_bytes(), b.1, b.2) > (sort.0.as_bytes(), sort.1, sort.2)) {
+                if before.map_or(false, |b| (b.0.as_bytes(), b.1, b.2) > (sort.0.as_bytes(), sort.1, sort.2)) {
                     return Err(differs(format!("`{c}`: impl rows are not sorted at row {i}")));
                 }
                 before = Some(sort);
@@ -292,7 +292,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
                 same(Some(i as u32), item.impl_row, &format!("{what}: the item row's impl row"))?;
             }
             let sort = (row.trait_path.unwrap_or(""), row.module, row.key);
-            if before.is_some_and(|b| (b.0.as_bytes(), b.1, b.2) > (sort.0.as_bytes(), sort.1, sort.2)) {
+            if before.map_or(false, |b| (b.0.as_bytes(), b.1, b.2) > (sort.0.as_bytes(), sort.1, sort.2)) {
                 return Err(differs(format!("`{c}`: impl rows are not sorted at row {i}")));
             }
             before = Some(sort);
@@ -329,7 +329,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
         }
         let mut rows = 0;
         for i in 0..r.modules() {
-            if rec(r.module_at(i), "a module row")?.is_some_and(|m| m.listed) {
+            if rec(r.module_at(i), "a module row")?.map_or(false, |m| m.listed) {
                 rows += 1;
             }
         }

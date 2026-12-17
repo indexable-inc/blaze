@@ -108,13 +108,9 @@ where
         let mut scratch = guard(Vec::with_capacity(id_col_bound(rows.len())), alloc);
         let enum_len = encode_opt_id(owners, "the variant table's enum keys", &mut scratch.0, out)?;
         let idx_len = encode_opt_u64(indices, 0, "the variant table's indices", &mut scratch.0, out)?;
-        patch_dir(out, dir_at, [enum_len, idx_len]);
+        patch_dir(out, dir_at, [enum_len, idx_len])?;
     }
-    let field = 8 + 4 * F_VARIANTS_COUNT;
-    out[field..field + 4].copy_from_slice(&count.to_le_bytes());
-    let field = 8 + 4 * F_VARIANTS_AT;
-    out[field..field + 4].copy_from_slice(&at.to_le_bytes());
-    Ok(())
+    super::cols::patch_dir(out, 8 + 4 * F_VARIANTS_COUNT, [count, at])
 }
 
 impl<'a> ItemsRecord<'a> {

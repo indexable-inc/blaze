@@ -380,7 +380,7 @@ fn u32_of(n: usize, what: &'static str) -> Result<u32, ItemsRecordError> {
 
 fn aligned_len(len: usize) -> Result<usize, ItemsRecordError> {
     crate::names_record::padded_end(len)
-        .filter(|&n| n <= isize::MAX as usize)
+        .filter(|&n| isize::try_from(n).is_ok())
         .ok_or(ItemsRecordError::TooBig { what: "aligned items section" })
 }
 
@@ -431,7 +431,7 @@ pub fn solved_lifetimes(names: &CrateNames<'_>, key: ItemKey) -> Result<Option<u
 /// [`ItemsRecord::assoc_lifetimes`] of a solved crate (D155).
 pub fn solved_assoc_lifetimes(names: &CrateNames<'_>, owner: ItemKey, named: impl Fn(&str) -> bool) -> Result<Option<u16>, ItemsRecordError> {
     let Some(list) = names.tables.members.get(&owner) else { return Ok(None) };
-    match list.iter().find(|m| m.name.is_some_and(&named) && matches!(m.detail, ItemDetail::TypeAlias)) {
+    match list.iter().find(|m| m.name.map_or(false, &named) && matches!(m.detail, ItemDetail::TypeAlias)) {
         Some(m) => Ok(lifetimes_of(lifetimes_field(m.key, m.detail, m.text, names.edition)?)),
         None => Ok(None),
     }
@@ -830,7 +830,7 @@ impl<'b, 's> Strings<'b, 's> {
         }
         let at = (u32_of(self.total_bytes, "items strings")?, u32_of(s.len(), "a string")?);
         self.total_bytes = self.total_bytes.checked_add(s.len())
-            .filter(|&n| n <= isize::MAX as usize && u32::try_from(n).is_ok())
+            .filter(|&n| isize::try_from(n).is_ok() && u32::try_from(n).is_ok())
             .ok_or(ItemsRecordError::TooBig { what: "items strings" })?;
         self.seen.insert(s, at);
         Ok(())
@@ -854,7 +854,7 @@ impl<'b, 's> Strings<'b, 's> {
             return Ok(*at);
         }
         let at = (u32_of(self.bytes.len(), "items strings")?, u32_of(s.len(), "a string")?);
-        if at.0.checked_add(at.1).map_or(true, |end| end as usize > isize::MAX as usize) {
+        if at.0.checked_add(at.1).map_or(true, |end| isize::try_from(end).is_err()) {
             return Err(ItemsRecordError::TooBig { what: "items strings" });
         }
         self.bytes.extend_from_slice(s.as_bytes());
@@ -883,10 +883,10 @@ pub fn wasm_import_attr(attr: &str) -> bool {
         meta = unraw(skip_attr_trivia(args(meta)));
     }
     let path = head(meta);
-    prelude_attr(path) == "link" && skip_attr_trivia(&meta[path.len()..]).starts_with('(')
+    prelude_attr(path) == "link" && meta.strip_prefix(path).map_or(false, |tail| skip_attr_trivia(tail).starts_with('('))
         && SplitTop::new(args(meta)).any(|entry| {
             unraw(skip_attr_trivia(entry)).strip_prefix("wasm_import_module")
-                .is_some_and(|rest| blaze_expand::decode_name_value_str(rest, |_| {}))
+                .map_or(false, |rest| blaze_expand::decode_name_value_str(rest, |_| {}))
         })
 }
 
@@ -914,7 +914,8 @@ fn linkage_flags(
         while let Some(meta) = next {
             let meta = unraw(skip_attr_trivia(meta));
             let path = head(meta);
-            let tail = skip_attr_trivia(&meta[path.len()..]);
+            let Some(tail) = meta.strip_prefix(path) else { return Err(range()) };
+            let tail = skip_attr_trivia(tail);
             match prelude_attr(path) {
                 "cfg_attr" => {
                     let mut parts = SplitTop::new(args(meta));
@@ -940,7 +941,9 @@ fn linkage_flags(
             }
             next = None;
             while depth != 0 {
-                let frame = &mut pending[depth - 1];
+                let frame = pending.get_mut(depth - 1).ok_or(ItemsRecordError::LinkageCfg {
+                    krate, start: item.range.start.saturating_add(attr.range.start),
+                })?;
                 next = frame.as_mut().and_then(Iterator::next);
                 if next.is_some() {
                     break;
@@ -1152,7 +1155,7 @@ fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
     }
     let kept = depth.min(stack.len());
     for &brace in &stack[..kept] {
-        if text.get(brace + 1..).is_some_and(|after| has_leading_inner_sans_io(after, scan_attr_bracket)) {
+        if text.get(brace + 1..).map_or(false, |after| has_leading_inner_sans_io(after, scan_attr_bracket)) {
             return true;
         }
     }
@@ -1167,7 +1170,7 @@ fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
 /// directly by the in-memory `NamesSource` so both sources answer alike without reading
 /// `NameCell::Whole { section: Items }`.
 pub fn module_in_sans_io_scope(names: &CrateNames<'_>, mut module: ItemKey) -> bool {
-    if names.files.first().is_some_and(|file| has_leading_inner_sans_io(file.text, scan_attr_bracket)) {
+    if names.files.first().map_or(false, |file| has_leading_inner_sans_io(file.text, scan_attr_bracket)) {
         return true;
     }
     for _ in 0..sans_io::DEPTH_LIMIT {
@@ -1184,7 +1187,8 @@ pub fn module_in_sans_io_scope(names: &CrateNames<'_>, mut module: ItemKey) -> b
 
 fn module_parent(names: &CrateNames<'_>, module: ItemKey) -> Option<ItemKey> {
     if let Some(&i) = names.tree.by_key.get(&module) {
-        return names.tree.modules[i].parent.map(|p| names.tree.modules[p].key);
+        let parent = names.tree.modules.get(i)?.parent?;
+        return Some(names.tree.modules.get(parent)?.key);
     }
     names.made.get(&module)?.info.parent
 }
@@ -1197,7 +1201,7 @@ fn module_sans_io_here(
     enclosing: impl FnOnce(usize, &str, usize) -> bool,
 ) -> bool {
     let Some(&i) = names.tree.by_key.get(&module) else { return false };
-    let w = &names.tree.modules[i];
+    let Some(w) = names.tree.modules.get(i) else { return false };
     let Ok(file_idx) = usize::try_from(w.file) else { return false };
     let Some(file) = names.files.get(file_idx) else { return false };
     if !may_contain(file_idx) {
@@ -1212,7 +1216,7 @@ fn module_sans_io_here(
     if let Some(mod_text) = file.text.get(start..end) {
         let head_len = crate::names_cells::module_head(mod_text).len();
         sans_io::record_scan(head_len);
-        if mod_text.get(head_len + 1..).is_some_and(|after| has_leading_inner_sans_io(after, scan_attr_bracket)) {
+        if mod_text.get(head_len + 1..).map_or(false, |after| has_leading_inner_sans_io(after, scan_attr_bracket)) {
             return true;
         }
     }
@@ -1231,7 +1235,7 @@ pub fn item_in_sans_io_scope(names: &CrateNames<'_>, key: ItemKey, module: ItemK
         if (*file != 0 && has_leading_inner_sans_io(f.text, scan_attr_bracket))
             || span_in(f.text, it.text)
                 .and_then(|(start, _)| usize::try_from(start).ok())
-                .is_some_and(|start| enclosing_block_has_sans_io(f.text, start))
+                .map_or(false, |start| enclosing_block_has_sans_io(f.text, start))
         {
             return true;
         }
@@ -1376,7 +1380,7 @@ fn self_head<'t>(ty: &'t str, params: &[&str]) -> (SelfHead, Option<&'t str>) {
                 let end = rest[1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(rest.len(), |i| i + 1);
                 rest = rest[end..].trim_start();
             }
-            let is_mut = rest.strip_prefix("mut").is_some_and(|after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+            let is_mut = rest.strip_prefix("mut").map_or(false, |after| !after.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
             (if is_mut { SelfHead::RefMut } else { SelfHead::Ref }, None)
         }
         Some(b'*') => {
@@ -1588,6 +1592,13 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     par: &impl ItemsPar,
 ) -> Result<RecordBytes<'b>, ItemsRecordError> using alloc: Alloc<'b> {
     let tables = &names.tables;
+    let put_key_tail = |out: &mut RecordBytes<'_>, key: ItemKey| -> Result<(), ItemsRecordError> {
+        if key.crate_prefix() != names.key.prefix() {
+            return Err(ItemsRecordError::NoOutline { item: key });
+        }
+        out.extend_from_slice(&key.0.0[8..]);
+        Ok(())
+    };
     if names.files.len() >= EXPANSION as usize {
         return Err(ItemsRecordError::TooBig { what: "a crate's files" });
     }
@@ -1630,7 +1641,10 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let mut modules = guard(Vec::with_capacity(modules_cap), alloc);
     for m in names.tree.modules.iter() {
         modules.0.push(m.key);
-        modules.0.extend_from_iter(m.parent.map(|p| names.tree.modules[p].key));
+        if let Some(p) = m.parent {
+            let parent = names.tree.modules.get(p).ok_or(ItemsRecordError::NotListed { module: m.key })?;
+            modules.0.push(parent.key);
+        }
     }
     for (k, m) in names.made.iter() {
         modules.0.push(*k);
@@ -1685,7 +1699,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     {
         let mut foreign_blocks = HashMap::new_in(alloc);
         for (row, key) in items.iter().enumerate() {
-            let (it, at) = &tables.texts[key];
+            let (it, at) = tables.texts.get(key).ok_or(ItemsRecordError::NoOutline { item: *key })?;
             let foreign = foreign_block_with(names, *at, it.item, *key, Some(&mut foreign_blocks))?;
             if let Some(n) = it.name {
                 strings.plan(n)?;
@@ -1796,10 +1810,14 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
 
     let mut module_rows = RecordBytes::with_capacity_in(aligned_len(modules.len().saturating_mul(MODULE_ROW))?, alloc);
     for (ordinal, m) in modules.iter().enumerate() {
-        let walked = names.tree.by_key.get(m).map(|i| &names.tree.modules[*i]);
+        let walked = names.tree.by_key.get(m)
+            .map(|i| names.tree.modules.get(*i).ok_or(ItemsRecordError::NotListed { module: *m }))
+            .transpose()?;
         let made = names.made.get(m);
         let parent = match (walked, made) {
-            (Some(w), _) => w.parent.map(|p| names.tree.modules[p].key),
+            (Some(w), _) => w.parent
+                .map(|p| names.tree.modules.get(p).map(|parent| parent.key).ok_or(ItemsRecordError::NotListed { module: *m }))
+                .transpose()?,
             (None, Some(made)) => made.info.parent,
             (None, None) => None,
         };
@@ -1867,8 +1885,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             let (trait_path, self_path) = (strings.put(i.trait_path)?, strings.put(i.self_path)?);
             let (head, arity) = i.head.byte();
             let roots = (if i.trait_root.is_some() { ROOT_TRAIT } else { 0 }) | (if i.self_root.is_some() { ROOT_SELF } else { 0 });
-            debug_assert_eq!(i.key.0.0[..8], names.key.prefix());
-            impl_rows.extend_from_slice(&i.key.0.0[8..]);
+            put_key_tail(&mut impl_rows, i.key)?;
             buf.0.push((
                 u64::from(module_at(i.module)?),
                 u64::from(trait_path.0),
@@ -1891,7 +1908,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         let l6 = cols::encode_opt_u64(roots, 0, "impl roots", &mut col_scratch.0, &mut impl_rows)?;
         let l7 = cols::encode_opt_id(trait_roots, "impl trait roots", &mut col_scratch.0, &mut impl_rows)?;
         let l8 = cols::encode_opt_id(self_roots, "impl self roots", &mut col_scratch.0, &mut impl_rows)?;
-        cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8]);
+        cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8])?;
     }
 
     // The items, by key (columnar, single-allocation SoA buffer).
@@ -1931,7 +1948,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             work.0.clear();
             for (within_wave, key) in keys.iter().enumerate() {
                 let ordinal = wave * WAVE + within_wave;
-                let (it, at) = &tables.texts[key];
+                let (it, at) = tables.texts.get(key).ok_or(ItemsRecordError::NoOutline { item: *key })?;
                 let (whole, outline) = names.outline_at(*at).ok_or(ItemsRecordError::NoOutline { item: *key })?;
                 let entry = outline.items().get(it.item.at()).ok_or(ItemsRecordError::NoOutline { item: *key })?;
                 let module = module_at(it.module)?;
@@ -1945,7 +1962,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
                 if module_sans_io.contains(module as usize) {
                     flags |= SANS_IO;
                 }
-                let foreign = if foreign_items.peek().is_some_and(|&&(row, _)| row == ordinal) {
+                let foreign = if foreign_items.peek().map_or(false, |&&(row, _)| row == ordinal) {
                     foreign_items.next().map(|&(_, fact)| fact)
                 } else {
                     None
@@ -2022,8 +2039,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
                 return Err(ItemsRecordError::NoOutline { item: *key });
             };
             let lifetimes = lifetimes?;
-            debug_assert_eq!(key.0.0[..8], names.key.prefix());
-            item_rows.extend_from_slice(&key.0.0[8..]);
+            put_key_tail(&mut item_rows, *key)?;
             buf.0.push((
                 u64::from(row.module),
                 u64::from(code),
@@ -2093,7 +2109,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         } else {
             0
         };
-        cols::patch_dir(&mut item_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12]);
+        cols::patch_dir(&mut item_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12])?;
     }
 
     // Each trait's and impl's members, in declaration order (columnar, single-allocation SoA buffer).
@@ -2121,7 +2137,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     #[cfg(test)]
     let mut cut = plant::is(plant::Plant::ShortMembers);
     for (owner_idx, owner) in owners.iter().enumerate() {
-        let list = tables.members[owner].as_slice();
+        let list = tables.members.get(owner).ok_or(ItemsRecordError::NoOutline { item: *owner })?.as_slice();
         #[cfg(test)]
         let list = if cut && !list.is_empty() {
             cut = false;
@@ -2152,8 +2168,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             }
             let name_len = u16::try_from(name.1).map_err(|_| ItemsRecordError::TooBig { what: "a member's name" })?;
             let lifetimes = lifetimes_field(m.key, m.detail, m.text, names.edition)?;
-            debug_assert_eq!(m.key.0.0[..8], names.key.prefix());
-            member_rows.extend_from_slice(&m.key.0.0[8..]);
+            put_key_tail(&mut member_rows, m.key)?;
             member_buf.0.push((
                 u64::from(code),
                 u64::from(m.item.0),
@@ -2179,7 +2194,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         let l3 = cols::encode_opt_u64(metas, 0, "member meta", &mut col_scratch.0, &mut member_rows)?;
         let l4 = cols::encode_opt_u64(starts, 0, "member text starts", &mut col_scratch.0, &mut member_rows)?;
         let l5 = cols::encode_opt_u64(lens, 0, "member text lengths", &mut col_scratch.0, &mut member_rows)?;
-        cols::patch_dir(&mut member_rows, member_dir_at, [l0, l1, l2, l3, l4, l5]);
+        cols::patch_dir(&mut member_rows, member_dir_at, [l0, l1, l2, l3, l4, l5])?;
     } else {
         member_rows.clear();
     }
@@ -2207,8 +2222,9 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     };
     let mut macro_rows = RecordBytes::with_capacity_in(aligned_len(macros.len().saturating_mul(MACRO_ROW))?, alloc);
     for key in macros.iter() {
-        let m = &tables.macros[key];
-        let at = tables.texts.get(key).map(|t| t.1);
+        let m = tables.macros.get(key).ok_or(ItemsRecordError::NoOutline { item: *key })?;
+        let text = tables.texts.get(key);
+        let at = text.map(|t| t.1);
         let name = strings.put(m.name)?;
         let mut flags = 0u8;
         if m.export {
@@ -2242,16 +2258,17 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         let effect = effects_slice
             .binary_search_by_key(key, |e| e.0)
             .ok()
-            .map_or(blaze_zir::nested::MacroEffect::ANY, |ix| effects_slice[ix].1);
+            .and_then(|ix| effects_slice.get(ix))
+            .map_or(blaze_zir::nested::MacroEffect::ANY, |e| e.1);
         let effect_byte = crate::macro_effect::encode_effect(effect);
         macro_rows.extend_from_slice(&key.0.0);
         for n in [module_at(m.module)?, name.0, name.1, body.0, body.1, body.2, second.0, second.1] {
             put32(&mut macro_rows, n);
         }
         macro_rows.extend_from_slice(&[kind, flags, sub, effect_byte]);
-        let outline = match at {
-            Some(At::File(_)) => tables.texts[key].0.item.0,
-            Some(At::Expansion(_)) | None => 0,
+        let outline = match text {
+            Some((it, At::File(_))) => it.item.0,
+            Some((_, At::Expansion(_))) | None => 0,
         };
         put32(&mut macro_rows, outline);
         macro_rows.extend_from_slice(&m.dollar_crate.map_or([0u8; 32], |k| k.0.0));
@@ -2503,7 +2520,7 @@ fn key_at(bytes: &[u8], at: usize) -> ItemKey {
 pub fn root_may_write_incoherent(names: &CrateNames<'_>) -> bool {
     names.crate_root.0.features.contains(&"rustc_attrs") || names.files.first().map_or(true, |file| {
         file.outline.file_attrs().iter().any(|attr| {
-            attr.range.get(file.text).is_some_and(|text| crate::task::strip_attr(text) == "rustc_coherence_is_core")
+            attr.range.get(file.text).map_or(false, |text| crate::task::strip_attr(text) == "rustc_coherence_is_core")
         })
     })
 }
@@ -2601,7 +2618,7 @@ impl From<SnapshotError<'_, '_>> for ItemsRecordError {
             SnapshotError::MissingFile(index) => Self::Short { what: "a file row", at: index as usize },
             SnapshotError::MissingEntry(index) => Self::Short { what: "an entry of the current FileItems record", at: index.at() },
             SnapshotError::Cached(files, index) => files.get(&index).and_then(|answer| answer.as_ref().err())
-                .expect("a failed file lookup held by the cache borrow").clone(),
+                .cloned().unwrap_or(Self::Short { what: "a cached file error", at: index as usize }),
         }
     }
 }
@@ -2692,11 +2709,12 @@ impl FileItemsId {
 
     /// The digests of `texts`, in order, by blake3's many-message path: one batch for a crate's
     /// files where the loop hashed them one by one. Equal to [`FileItemsId::of`] of each.
-    fn of_each<'b>(texts: &[&[u8]]) -> impl ExactSizeIterator<Item = FileItemsId> + 'b using alloc: Alloc<'b> {
+    fn of_each<'b>(texts: &[&[u8]]) -> impl ExactSizeIterator<Item = Result<FileItemsId, ItemsRecordError>> + 'b using alloc: Alloc<'b> {
         let mut ids = GuardedVec::with_capacity_in(texts.len(), alloc);
         ids.resize(texts.len(), ContentId([0; 32]));
-        ContentId::of_each(FILE_ITEMS_DOMAIN, texts, ids.as_mut_slice()).expect("`ids` is sized to `texts`");
-        ids.into_iter().map(FileItemsId)
+        let batch = ContentId::of_each(FILE_ITEMS_DOMAIN, texts, ids.as_mut_slice());
+        ids.into_iter().map(move |id| batch.map(|()| FileItemsId(id))
+            .map_err(|why| ItemsRecordError::Short { what: "FileItems digest slots", at: why.digests }))
     }
 }
 
@@ -3171,6 +3189,7 @@ enum StringsMode<'a> {
 /// proof is O(1) and performs zero re-validation across stretches and jobs.
 #[derive(Clone, Copy, Debug)]
 pub struct VerifiedItems<'a> {
+    std: blaze_unit_graph::StdIs,
     values: Option<values::ValueTable>,
     bytes: &'a [u8],
     key: CrateItemKey,
@@ -3271,11 +3290,18 @@ impl<'a> VerifiedItems<'a> {
         {
             return Err(ItemsRecordError::Short { what: "items tail offsets", at: owners_at });
         }
-        let unfiled_end = f(buckets::F_UNFILED_COUNT).checked_mul(buckets::UNFILED_ROW)
+        // Every impl contributes one filing. All-default bucket columns take
+        // zero bytes, so their directory alone cannot bound a digest walk.
+        let filed = f(buckets::F_BUCKETS_COUNT);
+        let unfiled = f(buckets::F_UNFILED_COUNT);
+        if filed.checked_add(unfiled) != Some(counts[T_IMPLS]) {
+            return Err(ItemsRecordError::Short { what: "impl filings", at: buckets_at });
+        }
+        let unfiled_end = unfiled.checked_mul(buckets::UNFILED_ROW)
             .and_then(|len| unfiled_at.checked_add(len)).filter(|&end| end <= bytes.len())
             .ok_or(ItemsRecordError::Short { what: "the unfiled list", at: unfiled_at })?;
         let values = values::ValueTable::open(bytes, unfiled_end)?;
-        let buckets = buckets::BucketsCols::open(&bytes[..unfiled_at], buckets_at, f(buckets::F_BUCKETS_COUNT))?;
+        let buckets = buckets::BucketsCols::open(&bytes[..unfiled_at], buckets_at, filed)?;
         let variants = variants::VariantsCols::open(&bytes[..buckets_at], variants_at, f(variants::F_VARIANTS_COUNT))?;
         let raw_strings = strings_at
             .checked_add(strings_len)
@@ -3296,8 +3322,9 @@ impl<'a> VerifiedItems<'a> {
         let edition = Edition::from_byte(u8::try_from(f(F_EDITION)).unwrap_or(u8::MAX))
             .ok_or(ItemsRecordError::Byte { what: "an edition", byte: edition_byte })?;
         let std_byte = bytes.get(8 + 4 * F_STD).copied().unwrap_or(u8::MAX);
-        std_of(le32(bytes, 8 + 4 * F_STD)).ok_or(ItemsRecordError::Byte { what: "the crate's std", byte: std_byte })?;
+        let std = std_of(le32(bytes, 8 + 4 * F_STD)).ok_or(ItemsRecordError::Byte { what: "the crate's std", byte: std_byte })?;
         Ok(VerifiedItems {
+            std,
             values,
             bytes,
             key: CrateItemKey(id_at(bytes, KEYS_AT)),
@@ -3334,6 +3361,8 @@ impl<'a> VerifiedItems<'a> {
 /// the first time asked, and each text is checked against its digest the first time asked; both
 /// are kept for the rest of the command.
 pub struct ItemsRecord<'a> {
+    edition: Edition,
+    std: blaze_unit_graph::StdIs,
     values: Option<values::ValueTable>,
     bytes: &'a [u8],
     key: CrateItemKey,
@@ -3380,6 +3409,8 @@ impl<'a> ItemsRecord<'a> {
 
     fn from_parts(proof: VerifiedItems<'a>, string_checks: usize, alloc: Alloc<'a>) -> ItemsRecord<'a> {
         ItemsRecord {
+            edition: proof.edition,
+            std: proof.std,
             values: proof.values,
             bytes: proof.bytes,
             key: proof.key,
@@ -3429,8 +3460,7 @@ impl<'a> ItemsRecord<'a> {
 
     /// The crate's edition (question 5).
     pub fn edition(&self) -> Edition {
-        // `open` checked the byte.
-        Edition::from_byte(self.bytes[8 + 4 * F_EDITION]).unwrap_or(Edition::E2015)
+        self.edition
     }
 
     /// Whether the crate is a proc-macro unit (question 17).
@@ -3451,7 +3481,7 @@ impl<'a> ItemsRecord<'a> {
     /// Which `std` the crate's code names `std`: Rust's, or bstd under a blaze edition
     /// (blaze-unit-graph's `implicit`, as the crate was solved with it).
     pub fn std_is(&self) -> blaze_unit_graph::StdIs {
-        std_of(self.field(F_STD)).expect("`open` refused a header whose F_STD names no std")
+        self.std
     }
 
     /// The crate's library name.
@@ -3775,9 +3805,10 @@ impl<'a> ItemsRecord<'a> {
         let answer = self.load_snapshot(index);
         self.current.borrow_mut().insert(index, answer);
         let files = self.current.borrow();
-        match files.get(&index).expect("just inserted this file") {
-            Ok(file) => Ok(read(file)),
-            Err(_) => Err(SnapshotError::Cached(files, index)),
+        match files.get(&index) {
+            Some(Ok(file)) => Ok(read(file)),
+            Some(Err(_)) => Err(SnapshotError::Cached(files, index)),
+            None => Err(SnapshotError::MissingFile(index)),
         }
     }
 
@@ -3861,7 +3892,7 @@ impl<'a> ItemsRecord<'a> {
                 .and_then(|()| {
                     let surface = source.outline.surface();
                     self.check_file(index, saw, surface)?;
-                    Ok(Snapshot::Solved { source, digest, surface, bump })
+                    Ok(Snapshot::Solved { source, digest: digest?, surface, bump })
                 });
             self.current.get_mut().insert(index, result);
         }
@@ -3905,7 +3936,7 @@ impl<'a> ItemsRecord<'a> {
 
     fn check_expansion(&self, text: Option<&'a str>, saw: ContentId) -> Seen<'a> {
         let Some(text) = text else { return Seen::Gone };
-        if self.verified_expansions.borrow().0.get(&saw).is_some_and(|&held| held == text) {
+        if self.verified_expansions.borrow().0.get(&saw).map_or(false, |&held| held == text) {
             return Seen::Fresh(text);
         }
         #[cfg(test)]
@@ -4021,7 +4052,7 @@ impl<'a> ItemsRecord<'a> {
         let Some(members) = self.members(owner)? else { return Ok(None) };
         for m in members.iter() {
             let m = m?;
-            if m.kind == ItemKind::TypeAlias && m.name.is_some_and(&named) {
+            if m.kind == ItemKind::TypeAlias && m.name.map_or(false, &named) {
                 return Ok(m.lifetimes);
             }
         }
@@ -4617,6 +4648,7 @@ mod twins {
             let (_, item) = outline.children(None).next().expect("an item");
             assert_eq!(linkage_flags(source, &outline, item, krate, &cfg).expect("read linkage"), flags, "{source}");
         }
+        assert!(!super::wasm_import_attr("r#\u{200e}\u{200e}link(wasm_import_module = \"x\")"));
         let source = r#"#[cfg_attr(not(on, off), link(wasm_import_module = "x"))] extern {}"#;
         let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2021, alloc);
         let (_, item) = outline.children(None).next().expect("an item");
@@ -4728,7 +4760,7 @@ extern "system" { pub fn host_call(); }
             assert_eq!(record.impls(), 1);
             assert_eq!(record.owned_members(), 1);
             record.use_solved_texts(names, bump);
-            for file in 0..record.files() as u32 {
+            for file in 0..u32::try_from(record.files()).expect("file count fits the wire field") {
                 let direct = record.snapshot(file, |s| *s).map_err(super::ItemsRecordError::from).expect("solved file");
                 let wire = record.current_file(file).expect("materialized FileItems");
                 assert_eq!(direct.id(), FileItemsId::of(direct.text()).0);
@@ -4766,7 +4798,7 @@ extern "system" { pub fn host_call(); }
                         assert!(!id.sans_io);
                         ordinary += 1;
                     }
-                    _ => {}
+                    Some(_) | None => {}
                 }
                 assert_eq!(id.sans_io, super::item_in_sans_io_scope(names, id.key, id.module));
             }
@@ -4916,6 +4948,7 @@ extern "system" { pub fn host_call(); }
                 return Err(Broke::Oracle("the batch gave another count of digests".into()));
             }
             for (text, got) in texts.iter().zip(batch) {
+                let got = got.map_err(|_| Broke::Oracle("the batch rejected its digest slots".into()))?;
                 if got.0 != ContentId::of(super::FILE_ITEMS_DOMAIN, text) {
                     return Err(Broke::Oracle(std::format!("the batch digest of a {}-byte file differs", text.len())));
                 }
@@ -4998,6 +5031,11 @@ extern "system" { pub fn host_call(); }
         let mut extended = bytes.to_vec();
         extended.push(0);
         assert!(super::VerifiedItems::check_header(aligned(&extended, bump)).is_err());
+        let mut oversized = bytes.to_vec();
+        let field = 8 + 4 * super::buckets::F_BUCKETS_COUNT;
+        oversized[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(super::VerifiedItems::check_header(aligned(&oversized, bump)),
+            Err(super::ItemsRecordError::Short { what: "impl filings", .. })));
         let expected = solved[0].names.code_inventory(g).expect("complete solve");
         let inventory = record.code_inventory_checked(g).expect("complete record");
         assert!(!expected.expansions.is_empty());

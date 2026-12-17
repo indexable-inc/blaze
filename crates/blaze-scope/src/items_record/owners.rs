@@ -42,11 +42,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, owned: &mut [(ItemKey, u32, u32)
         put32(out, *owner);
         put32(out, *row);
     }
-    let field = 8 + 4 * F_OWNED_COUNT;
-    out[field..field + 4].copy_from_slice(&count.to_le_bytes());
-    let field = 8 + 4 * F_OWNED_AT;
-    out[field..field + 4].copy_from_slice(&at.to_le_bytes());
-    Ok(())
+    super::cols::patch_dir(out, 8 + 4 * F_OWNED_COUNT, [count, at])
 }
 
 impl<'a> ItemsRecord<'a> {

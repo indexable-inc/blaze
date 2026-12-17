@@ -163,7 +163,7 @@ impl<'p> BinNames<'p> {
         }
         let mut last: Option<&str> = None;
         for name in joined.split('\n') {
-            if name.is_empty() || last.is_some_and(|before| before >= name) {
+            if name.is_empty() || last.map_or(false, |before| before >= name) {
                 return None;
             }
             last = Some(name);
@@ -279,29 +279,31 @@ impl fmt::Display for CrateEnvError<'_> {
 
 impl core::error::Error for CrateEnvError<'_> {}
 
-/// `MAJOR`, `MINOR`, `PATCH` and `PRE` of a SemVer version (build metadata after `+` dropped);
-/// `None` when it has not three numeric parts.
-fn version_parts(version: &str) -> Option<[&str; 4]> {
+/// Keep extra separators in PATCH so validation rejects additional components.
+fn version_parts(version: &str) -> [&str; 4] {
     let version = version.split_once('+').map_or(version, |(v, _)| v);
     let (core, pre) = version.split_once('-').unwrap_or((version, ""));
-    let mut parts = core.split('.');
-    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let (major, minor, patch) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() || !numeric(major) || !numeric(minor) || !numeric(patch) {
-        return None;
-    }
-    Some([major, minor, patch, pre])
+    let (major, rest) = core.split_once('.').unwrap_or((core, ""));
+    let (minor, patch) = rest.split_once('.').unwrap_or((rest, ""));
+    [major, minor, patch, pre]
 }
 
 impl<'a> CrateEnv<'a> {
     /// The environment of a crate with these facts.
     pub fn of(facts: EnvFacts<'a>, alloc: Alloc<'a>) -> Result<CrateEnv<'a>, CrateEnvError<'a>> {
+        if let Some((_, version)) = facts.package {
+            let [major, minor, patch, _] = version_parts(version);
+            let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            if !numeric(major) || !numeric(minor) || !numeric(patch) {
+                return Err(CrateEnvError::Version { krate: facts.crate_name, version });
+            }
+        }
         with alloc = alloc {
             #[cfg(feature = "build-script")]
             let result = Self::build(facts, facts.seen, facts.script);
             #[cfg(not(feature = "build-script"))]
             let result = Self::build(facts, facts.seen);
-            result
+            Ok(result)
         }
     }
 
@@ -310,7 +312,7 @@ impl<'a> CrateEnv<'a> {
         facts: EnvFacts<'f>,
         seen: SeenRoot<'a>,
         #[cfg(feature = "build-script")] script: Option<OutputsRef<'a>>,
-    ) -> Result<CrateEnv<'a>, CrateEnvError<'f>> using alloc: Alloc<'a> {
+    ) -> CrateEnv<'a> using alloc: Alloc<'a> {
         // (name, value, the order it was given in): a later pair of one name wins.
         let mut given = guard(Vec::new(), alloc);
         let put_owned = |given: &mut Vec<Given<'a>>, name: GuardedString<'a>, value: GuardedString<'a>| {
@@ -323,8 +325,11 @@ impl<'a> CrateEnv<'a> {
         let mut read_folder = GuardedString::with_capacity_in(folder.len() + 1, alloc);
         read_folder.push_str(folder);
         read_folder.push_str("/");
-        let mut dir = GuardedString::new_in(alloc);
-        fmt::write(&mut dir, format_args!("{}", seen)).expect("formatting the manifest directory");
+        let mut dir = GuardedString::from_str_in(seen.mount(), alloc);
+        if !seen.folder().is_empty() {
+            dir.push_str("/");
+            dir.push_str(seen.folder());
+        }
         let mut manifest = GuardedString::with_capacity_in(dir.len() + "/Cargo.toml".len(), alloc);
         manifest.push_str(dir.as_str());
         manifest.push_str("/Cargo.toml");
@@ -332,7 +337,7 @@ impl<'a> CrateEnv<'a> {
         put_owned(&mut given.0, text("CARGO_MANIFEST_DIR"), dir);
         put_owned(&mut given.0, text("CARGO_MANIFEST_PATH"), manifest);
         if let Some((name, version)) = facts.package {
-            let [major, minor, patch, pre] = version_parts(version).ok_or(CrateEnvError::Version { krate: facts.crate_name, version })?;
+            let [major, minor, patch, pre] = version_parts(version);
             put(&mut given.0, "CARGO_PKG_NAME", name);
             put(&mut given.0, "CARGO_PKG_VERSION", version);
             put(&mut given.0, "CARGO_PKG_VERSION_MAJOR", major);
@@ -390,7 +395,7 @@ impl<'a> CrateEnv<'a> {
         unknown.dedup();
         let package = facts.package.map(|(name, version)| (GuardedString::from_str_in(name, alloc), GuardedString::from_str_in(version, alloc)));
         let meta = facts.package.and(facts.meta).map(|meta| meta.values().map(|value| GuardedString::from_str_in(value, alloc)));
-        Ok(CrateEnv {
+        CrateEnv {
             vars,
             unknown,
             test_or_bench: facts.test_or_bench,
@@ -404,17 +409,18 @@ impl<'a> CrateEnv<'a> {
             bin: facts.bin.map(|bin| GuardedString::from_str_in(bin, alloc)),
             build_script: facts.build_script,
             meta,
-        })
+        }
     }
 
     /// The kept metadata as the table's borrowed values.
     fn meta_vars(&self) -> Option<PackageMetaVars<'_>> {
-        self.meta.as_ref().map(|values| PackageMetaVars::from_values(core::array::from_fn(|i| values[i].as_str())))
+        let [a, b, c, d, e, f, g, h] = self.meta.as_ref()?;
+        Some(PackageMetaVars::from_values([a, b, c, d, e, f, g, h].map(|value| value.as_str())))
     }
 
     /// The kept metadata copied into `alloc`.
     fn meta_in<'b>(&self, alloc: Alloc<'b>) -> Option<[GuardedString<'b>; 8]> {
-        self.meta.as_ref().map(|values| core::array::from_fn(|i| GuardedString::from_str_in(values[i].as_str(), alloc)))
+        self.meta_vars().map(|meta| meta.values().map(|value| GuardedString::from_str_in(value, alloc)))
     }
 
     /// The facts this environment was made from: [`CrateEnv::of`] of them makes it again, equal
@@ -496,7 +502,7 @@ impl<'a> CrateEnv<'a> {
             SeenRoot::Member { dir } => SeenRoot::Member { dir: bump.alloc_str(dir) },
         };
         with alloc = bump.alloc() {
-            CrateEnv::build(self.facts(), seen, Some(script)).expect("package version validated when the environment was built")
+            CrateEnv::build(self.facts(), seen, Some(script))
         }
     }
 
@@ -534,7 +540,7 @@ impl<'a> CrateEnv<'a> {
     pub fn shown_file<'b>(&self, path: &str, alloc: Alloc<'b>) -> Option<GuardedString<'b>> {
         let (name, version) = self.package.as_ref()?;
         let mut out = GuardedString::new_in(alloc);
-        self.seen.write_shown((name.as_str(), version.as_str()), path, &mut out).expect("formatting the shown file path");
+        if self.seen.write_shown((name.as_str(), version.as_str()), path, &mut out).is_err() { return None; }
         Some(out)
     }
 

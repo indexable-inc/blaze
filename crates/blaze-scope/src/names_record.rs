@@ -458,7 +458,9 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     out.extend_from_slice(&strings);
     out.extend_from_slice(&root);
     pad(&mut out)?;
-    debug_assert_eq!(out.len(), blob_at);
+    if out.len() != blob_at {
+        return Err(NamesRecordError::Write(BuildError::Disagrees { table: "names", what: "scope blob offset" }));
+    }
 
     let mut scope_buf = RecordBytes::with_capacity_in(max_scope_len, arena.alloc());
     #[cfg(test)]
@@ -488,7 +490,7 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
             None => (NONE, 0u16),
         };
         let mut flags = 0u16;
-        if names.info(*m).is_some_and(|i| i.no_implicit_prelude) {
+        if names.info(*m).map_or(false, |i| i.no_implicit_prelude) {
             flags |= NO_IMPLICIT_PRELUDE;
         }
         if names.anonymous(*m) {
@@ -1062,17 +1064,17 @@ impl<'m> NamesRecord<'m> {
     }
 
     pub(crate) fn no_implicit_prelude_here(&self, module: ItemKey) -> bool {
-        self.row(module).is_some_and(|row| le16(self.bytes, row + 46) & NO_IMPLICIT_PRELUDE != 0)
+        self.row(module).map_or(false, |row| le16(self.bytes, row + 46) & NO_IMPLICIT_PRELUDE != 0)
     }
 
     /// Whether `module` or an ancestor is `#[no_implicit_prelude]`.
     pub fn no_implicit_prelude(&self, module: ItemKey) -> bool {
-        self.chain(module).is_some_and(|c| c.iter().any(|m| self.no_implicit_prelude_here(*m)))
+        self.chain(module).map_or(false, |c| c.iter().any(|m| self.no_implicit_prelude_here(*m)))
     }
 
     /// Whether `module` is a block's module (row flag bit 1).
     pub fn anonymous(&self, module: ItemKey) -> bool {
-        self.row(module).is_some_and(|row| le16(self.bytes, row + 46) & ANONYMOUS != 0)
+        self.row(module).map_or(false, |row| le16(self.bytes, row + 46) & ANONYMOUS != 0)
     }
 
     /// The refused call of this crate under `call` (a [`crate::names::Why::Refused`]'s `call`):
@@ -1123,7 +1125,21 @@ impl<'m> NamesRecord<'m> {
         let (Some(shape), Some(kind)) = (shape, kind) else { return Err(NamesRecordError::FailedFlags { call }) };
         let why = match kind {
             RefusalKind::Failed => CallRefusal::Failed(blaze_expand::Failed::read_record(record, alloc).map_err(|error| NamesRecordError::FailedRecord { call, error })?),
-            kind => {
+            RefusalKind::UnknownCall
+            | RefusalKind::NoDefinition
+            | RefusalKind::ProcModule
+            | RefusalKind::HostRead
+            | RefusalKind::ItemAttrs
+            | RefusalKind::AttrNotFound
+            | RefusalKind::Lex
+            | RefusalKind::Builtin
+            | RefusalKind::Eager
+            | RefusalKind::Expander
+            | RefusalKind::NotItems
+            | RefusalKind::ForeignDollarCrate
+            | RefusalKind::RootsLost
+            | RefusalKind::NestedInput
+            | RefusalKind::Unnoted => {
                 let words: &'m str = core::str::from_utf8(record).map_err(|_| NamesRecordError::FailedWords { call })?;
                 CallRefusal::Refused { kind, words }
             }
@@ -1223,24 +1239,16 @@ impl<'m> Variants<'m> {
         &bytes[start..start + le32(row, 36) as usize]
     }
 
-    /// Variant `i` of `0..len()`.
-    pub(crate) fn at(&self, i: usize) -> Variant<&'m str> {
-        // Bound the index to the verified run even if a future internal caller
-        // passes an index outside it. An adjacent row may be unverified.
-        let row = &self.rows()[i];
-        let name = core::str::from_utf8(self.name_bytes(row)).expect("verified variant name");
-        Variant { name, key: key_at(row, 0), record: row[40] != 0 }
-    }
-
     /// Variant `i`.
     pub fn get(&self, i: usize) -> Option<Variant<&'m str>> {
-        (i < self.count).then(|| self.at(i))
+        let row = self.rows().get(i)?;
+        let name = core::str::from_utf8(self.name_bytes(row)).ok()?;
+        Some(Variant { name, key: key_at(row, 0), record: row[40] != 0 })
     }
 
     /// Every variant, in declaration order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Variant<&'m str>> + 'm {
-        let all = *self;
-        (0..all.count).map(move |i| all.at(i))
+        crate::scope_record::VariantsOf::Rows(*self).iter()
     }
 
     /// The variant named `name`, comparing the bytes in place.
@@ -1422,11 +1430,11 @@ impl<'a, N: Name, L: LoadNames<'a>> World<N> for RecordNames<'a, L> {
     }
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
-        self.of(module).is_some_and(|r| r.no_implicit_prelude(module))
+        self.of(module).map_or(false, |r| r.no_implicit_prelude(module))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
-        self.of(module).is_some_and(|r| r.anonymous(module))
+        self.of(module).map_or(false, |r| r.anonymous(module))
     }
 }
 
@@ -1631,7 +1639,13 @@ mod sizing_tests {
         assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::VariantFlag { owner: key, at }) if key == owner && at == flag));
         let lazy = NamesRecord::open(Verified::check_header(corrupt).expect("valid header"));
         assert!(lazy.variants(owner).is_none());
-        assert_eq!(lazy.variants(key_at(corrupt, head.enums_at + ENUM_ROW)).expect("unaffected enum").len(), 1);
+        let unaffected = lazy.variants(key_at(corrupt, head.enums_at + ENUM_ROW)).expect("unaffected enum");
+        let mut variants = unaffected.iter();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants.next().map(|v| v.key), unaffected.get(0).map(|v| v.key));
+        assert_eq!(variants.len(), 0);
+        assert!(variants.next().is_none());
+        assert!(unaffected.get(usize::MAX).is_none());
     }
 
     /// Deep nested module chains deduplicate via suffix sharing: `chains` and `chain_places`

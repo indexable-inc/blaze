@@ -81,7 +81,7 @@ fn zigzag_dec(v: u32) -> u32 {
 #[inline]
 fn append_delta(out: &mut Vec<u8>, value: u32) using alloc: Alloc<'_> {
     if value < 128 {
-        out.push(value as u8);
+        out.push(value.to_le_bytes()[0]);
         return;
     }
     let (bytes, len) = blaze_leb128::encode_u64(u64::from(value));
@@ -118,11 +118,12 @@ fn try_encode_col_delta(column: &[u8], out: &mut Vec<u8>) -> bool using alloc: A
     }
     // Four varints (five bytes each) and a tag per row. Keep the raw
     // encoding when the transformed buffer could exceed a slice.
-    let room = (isize::MAX as usize).saturating_sub(out.len()).saturating_sub(marks_end);
-    if row_count > room / 21 {
+    let limit = row_count.checked_mul(21).and_then(|bytes| bytes.checked_add(marks_end))
+        .and_then(|bytes| bytes.checked_add(out.len()));
+    if limit.map_or(true, |bytes| isize::try_from(bytes).is_err()) {
         return false;
     }
-    let Some(rows) = column.get(marks_end..) else {
+    let (Some(head), Some(rows)) = (column.get(..marks_end), column.get(marks_end..)) else {
         return false;
     };
     // Verify all tags fit in u8 before committing to the transform.
@@ -131,7 +132,7 @@ fn try_encode_col_delta(column: &[u8], out: &mut Vec<u8>) -> bool using alloc: A
             return false;
         }
     }
-    out.extend_from_slice(column.get(..marks_end).unwrap_or(&[]));
+    out.extend_from_slice(head);
     // Stream 1: d_start = start - prev_end (zigzag varint).
     let mut prev_end = 0u32;
     for chunk in rows.chunks_exact(COL_ROW) {
@@ -148,7 +149,7 @@ fn try_encode_col_delta(column: &[u8], out: &mut Vec<u8>) -> bool using alloc: A
     }
     // Stream 3: tag (1 byte per token).
     for chunk in rows.chunks_exact(COL_ROW) {
-        out.push(u8::try_from(u32_at(chunk, 8)).unwrap_or(0));
+        out.push(u32_at(chunk, 8).to_le_bytes()[0]);
     }
     // Stream 4: d_value = value - prev_value (zigzag varint).
     let mut prev_val = 0u32;
@@ -624,23 +625,31 @@ impl<'n, 'a> Prepared<'n, 'a> {
         let rec_count = fits(n_rec, "a crate's expansion records")?;
         // Deterministic record-key order (sorted by stored ContentId, rule 25).
         let mut order = GuardedVec::from_iter_in(0..n_rec, alloc);
-        order.sort_unstable_by_key(|&u| stored_keys[u]);
+        order.sort_unstable_by_key(|&u| (stored_keys.get(u), u));
         let mut rank: GuardedVec<'_, u32> = GuardedVec::new_in(alloc);
         rank.resize(n_rec, 0);
-        for (sorted_idx, &u) in order.iter().enumerate() {
-            // Each slot represents a distinct payload. Equal stored keys would
-            // make the store serve one expansion for two different payloads.
-            if sorted_idx > 0 && stored_keys[order[sorted_idx - 1]] == stored_keys[u] {
-                let representative = |slot: usize| {
-                    let i = self.call_to_unique.iter().position(|&index| index as usize == slot)
-                        .expect("each unique expansion came from a call");
-                    self.calls[i].call
-                };
-                return Err(ExpansionRecordsError::TwoValues {
-                    key: stored_keys[u], first: representative(order[sorted_idx - 1]), second: representative(u),
-                });
+        let missing = |slot: usize| ExpansionRecordsError::Short {
+            what: "stored expansion keys", len: n_rec, want: slot.saturating_add(1),
+        };
+        let mut previous = None;
+        for (sorted_idx, &u) in (0..rec_count).zip(order.iter()) {
+            let key = *stored_keys.get(u).ok_or_else(|| missing(u))?;
+            // Equal stored keys would serve one expansion for two different payloads.
+            if let Some((prior, first)) = previous {
+                if prior == key {
+                    let representative = |slot: usize| {
+                        self.call_to_unique.iter().zip(self.calls.iter())
+                            .find(|&(&index, _)| index as usize == slot)
+                            .map(|(_, call)| call.call)
+                            .ok_or(ExpansionRecordsError::Short { what: "expansion representatives", len: slot, want: n_rec })
+                    };
+                    return Err(ExpansionRecordsError::TwoValues {
+                        key, first: representative(first)?, second: representative(u)?,
+                    });
+                }
             }
-            rank[u] = sorted_idx as u32; // bounded by rec_count
+            previous = Some((key, u));
+            *rank.get_mut(u).ok_or_else(|| missing(u))? = sorted_idx;
         }
         let blob = self.calls.iter().try_fold(0usize, |len, c| len.checked_add(c.call_part.len()))
             .ok_or(ExpansionRecordsError::TooBig { what: "a crate's call parts", bytes: usize::MAX })?;
@@ -649,7 +658,7 @@ impl<'n, 'a> Prepared<'n, 'a> {
             .and_then(|keys| keys.checked_add(DIRECTORY_HEAD))
             .and_then(|head| head.checked_add(self.calls.len().checked_mul(DIRECTORY_ROW)?))
             .and_then(|rows| rows.checked_add(blob))
-            .filter(|&len| len <= isize::MAX as usize)
+            .filter(|&len| isize::try_from(len).is_ok())
             .ok_or(ExpansionRecordsError::TooBig { what: "an expansions directory", bytes: usize::MAX })?;
         let mut directory = GuardedVec::with_capacity_in(capacity, alloc);
         directory.extend_from_slice(&count.to_le_bytes());
@@ -657,12 +666,14 @@ impl<'n, 'a> Prepared<'n, 'a> {
         directory.extend_from_slice(&rec_count.to_le_bytes());
         directory.resize(DIRECTORY_HEAD, 0);
         for &u in order.iter() {
-            directory.extend_from_slice(&stored_keys[u].0);
+            directory.extend_from_slice(&stored_keys.get(u).ok_or_else(|| missing(u))?.0);
         }
         let mut at = 0u32;
         for (c, &u) in self.calls.iter().zip(self.call_to_unique.iter()) {
             directory.extend_from_slice(&c.call.0.0);
-            let r = rank[u as usize];
+            let r = *rank.get(u as usize).ok_or(ExpansionRecordsError::RecordIndex {
+                call: c.call, index: u, records: rec_count,
+            })?;
             directory.extend_from_slice(&r.to_le_bytes());
             let text_len = fits(c.text.len(), "an expansion's text")?;
             let col_len = fits(c.column.len(), "an expansion's column")?;
@@ -830,29 +841,43 @@ fn fill_keys(calls: &mut [Call<'_>], alloc: Alloc<'_>) -> Result<(), ExpansionRe
         count += 1;
         ends[count] = scratch.0.len();
         if count == KEY_BATCH {
-            hash_keys(calls, &members[..count], &ends[..=count], &scratch.0);
+            hash_keys(calls, &members[..count], &ends[..=count], &scratch.0)?;
             scratch.0.clear();
             count = 0;
         }
     }
-    hash_keys(calls, &members[..count], &ends[..=count], &scratch.0);
+    hash_keys(calls, &members[..count], &ends[..=count], &scratch.0)?;
     Ok(())
 }
 
 /// The keys of the records `scratch[ends[i]..ends[i + 1]]`, side by side, into the calls
 /// `members[i]`.
-fn hash_keys(calls: &mut [Call<'_>], members: &[usize], ends: &[usize], scratch: &[u8]) {
+fn hash_keys(calls: &mut [Call<'_>], members: &[usize], ends: &[usize], scratch: &[u8]) -> Result<(), ExpansionRecordsError> {
     let count = members.len();
+    let batch = || ExpansionRecordsError::Short { what: "expansion digest slots", len: KEY_BATCH, want: count };
     let mut inputs: [&[u8]; KEY_BATCH] = [&[]; KEY_BATCH];
-    for (at, input) in inputs[..count].iter_mut().enumerate() {
-        *input = &scratch[ends[at]..ends[at + 1]];
+    let inputs = inputs.get_mut(..count).ok_or_else(batch)?;
+    if ends.len() != count + 1 {
+        return Err(ExpansionRecordsError::Short { what: "expansion boundaries", len: ends.len(), want: count + 1 });
+    }
+    for (input, pair) in inputs.iter_mut().zip(ends.windows(2)) {
+        let &[start, end] = pair else { return Err(batch()) };
+        *input = scratch.get(start..end).ok_or(ExpansionRecordsError::Short {
+            what: "expansion digest input", len: scratch.len(), want: end,
+        })?;
     }
     let mut keys = [ContentId::default(); KEY_BATCH];
-    ContentId::of_each_domain(&DEDUP, &inputs[..count], &mut keys[..count])
-        .expect("as many key slots as records: both are `members.len()`");
-    for (&member, key) in members.iter().zip(keys) {
-        calls[member].key = key;
+    let keys = keys.get_mut(..count).ok_or_else(batch)?;
+    ContentId::of_each_domain(&DEDUP, inputs, keys).map_err(|why| ExpansionRecordsError::Short {
+        what: "expansion digest slots", len: why.digests, want: why.inputs,
+    })?;
+    let len = calls.len();
+    for (&member, &key) in members.iter().zip(keys.iter()) {
+        calls.get_mut(member).ok_or(ExpansionRecordsError::Short {
+            what: "expansion calls", len, want: member.saturating_add(1),
+        })?.key = key;
     }
+    Ok(())
 }
 
 /// One call's row of a directory.
@@ -1042,6 +1067,13 @@ mod tests {
     use blaze_sim::{Config, Tape};
 
     use super::*;
+
+    #[test]
+    fn digest_batch_rejects_invalid_ranges_and_missing_calls() {
+        assert!(matches!(hash_keys(&mut [], &[0], &[0], &[]), Err(ExpansionRecordsError::Short { what: "expansion boundaries", .. })));
+        assert!(matches!(hash_keys(&mut [], &[0], &[0, 1], &[]), Err(ExpansionRecordsError::Short { what: "expansion digest input", .. })));
+        assert!(matches!(hash_keys(&mut [], &[0], &[0, 0], &[]), Err(ExpansionRecordsError::Short { what: "expansion calls", .. })));
+    }
 
     #[test]
     fn directory_requires_one_distinct_stored_key_per_payload() {

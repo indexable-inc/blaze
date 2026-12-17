@@ -81,7 +81,7 @@ impl<'r, 'a> World<&'a str> for BodyWorld<'r, 'a> {
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
         let Some(chain) = self.chain(module) else { return false };
-        chain.iter().any(|m| self.info(*m).is_some_and(|info| info.no_implicit_prelude))
+        chain.iter().any(|m| self.info(*m).map_or(false, |info| info.no_implicit_prelude))
     }
 
     fn body_cut(&self, child: ItemKey) -> Option<u32> {

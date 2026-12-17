@@ -93,14 +93,15 @@ pub(super) fn encode_opt_id(
     u32_of(written, what)
 }
 
-/// Writes the `[u32; K]` sub-column byte-length directory at `dir_at` of `out`.
-pub(super) fn patch_dir<const K: usize>(out: &mut RecordBytes<'_>, dir_at: usize, lens: [u32; K]) {
-    for (i, len) in lens.into_iter().enumerate() {
-        let pos = dir_at + i * 4;
-        if let Some(dst) = out.get_mut(pos..pos + 4) {
-            dst.copy_from_slice(&len.to_le_bytes());
-        }
+/// Fill the reserved header or column directory only if every word fits.
+pub(super) fn patch_dir<const K: usize>(out: &mut RecordBytes<'_>, dir_at: usize, words: [u32; K]) -> Result<(), ItemsRecordError> {
+    let dir = K.checked_mul(4).and_then(|len| dir_at.checked_add(len))
+        .and_then(|end| out.get_mut(dir_at..end))
+        .ok_or(ItemsRecordError::Short { what: "items directory", at: dir_at })?;
+    for (dst, word) in dir.chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&word.to_le_bytes());
     }
+    Ok(())
 }
 
 /// Slices a columnar section starting at `base` of `bytes`: `[u32; K]` directory, optional

@@ -48,8 +48,9 @@ fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<N>) -> Option<G
         return None;
     }
     // Each name's places in the sequence, in order.
-    let mut places: ABTreeMap<'o, [u8; 16], GuardedVec<'o, usize>> = ABTreeMap::new_in(alloc);
-    for (i, t) in scope.textual.iter().enumerate() {
+    let mut places: ABTreeMap<'o, [u8; 16], GuardedVec<'o, u32>> = ABTreeMap::new_in(alloc);
+    // tables checks the textual length before assigning positions.
+    for (i, t) in (0..u32::MAX).zip(scope.textual.iter()) {
         places.entry(cell_key(Namespace::Macros, t.name.as_ref()).0).or_insert_with(|| GuardedVec::new_in(alloc)).push(i);
     }
     let def_of = |t: &TextualDef<N>| Def { key: t.def, kind: DefKind::Macro(t.shapes) };
@@ -57,8 +58,8 @@ fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<N>) -> Option<G
     for (&cell, at) in places.iter() {
         // Never empty: an entry is made with its first place.
         let (first, last) = (at[0], at[at.len() - 1]);
-        let t = &scope.textual[last];
-        b.textual(cell, t.name.as_ref(), def_of(t), t.expansion, last as u32, first as u32);
+        let t = &scope.textual[last as usize];
+        b.textual(cell, t.name.as_ref(), def_of(t), t.expansion, last, first);
     }
     for m in scope.marks.iter() {
         b.mark(m.child, m.len);
@@ -67,17 +68,17 @@ fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<N>) -> Option<G
     // k, exactly the marks with j < len <= k see j. Visit only those marks for each pair;
     // LinksBuilder sorts the resulting rows by cell independently of visitation order.
     if places.len() < scope.textual.len() && !scope.marks.is_empty() {
-        let mut marks: GuardedVec<'o, (usize, ItemKey)> = GuardedVec::with_capacity_in(scope.marks.len(), alloc);
-        marks.extend(scope.marks.iter().map(|m| (m.len as usize, m.child)));
+        let mut marks: GuardedVec<'o, (u32, ItemKey)> = GuardedVec::with_capacity_in(scope.marks.len(), alloc);
+        marks.extend(scope.marks.iter().map(|m| (m.len, m.child)));
         marks.sort_unstable_by_key(|m| m.0);
         for at in places.values() {
             for pair in at.windows(2) {
                 let j = pair[0];
                 let start = marks.partition_point(|m| m.0 <= j);
                 let end = marks.partition_point(|m| m.0 <= pair[1]);
-                let t = &scope.textual[j];
+                let t = &scope.textual[j as usize];
                 for &(_, child) in &marks[start..end] {
-                    b.textual(textual_cut_key(child, t.name.as_ref()).0, t.name.as_ref(), def_of(t), t.expansion, j as u32, at[0] as u32);
+                    b.textual(textual_cut_key(child, t.name.as_ref()).0, t.name.as_ref(), def_of(t), t.expansion, j, at[0]);
                 }
             }
         }
@@ -178,7 +179,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         for (j, it) in self.items.iter().enumerate() {
             if it.call.is_none() && !it.glob && it.binds.is_none() {
-                anon[it.module as usize].push(j as ItemId);
+                anon[it.module as usize].push(ItemId::try_from(j).map_err(|_| TablesError {
+                    module: self.modules[it.module as usize].key, error: BuildError::TooLarge { table: "anonymous import" },
+                })?);
             }
         }
         let mut ordered: GuardedVec<'o, (ItemKey, ModId)> = GuardedVec::with_capacity_in(self.by_key.len(), alloc);

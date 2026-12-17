@@ -37,13 +37,13 @@ pub(super) fn project<'a, 'b>(
         match kind {
             ItemKind::Function | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::TraitAlias => {}
             ItemKind::Struct | ItemKind::Union | ItemKind::Enum => {
-                let tuple = item.body.is_some_and(|body| item.text(whole, body).starts_with('('));
+                let tuple = item.body.map_or(false, |body| item.text(whole, body).starts_with('('));
                 if tuple {
                     let count = outline.children(Some(source.item)).count();
                     while positions.0.len() < count {
                         let index = positions.0.len();
                         let mut name = GuardedString::new_in(alloc);
-                        write!(&mut name, "{index}").expect("writing tuple field index");
+                        write!(&mut name, "{index}").map_err(|_| BuildError::TooLarge { table: "tuple field index" })?;
                         positions.0.push(name);
                     }
                 }

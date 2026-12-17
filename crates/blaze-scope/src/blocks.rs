@@ -67,7 +67,7 @@ impl ModuleOrigin {
 
     pub(crate) fn of_item(item: &blaze_surface::Item, synthetic_blocks: &[u32]) -> Self {
         let start = item.name.and_then(|name| item.range.start.checked_add(name.start));
-        if start.is_some_and(|at| synthetic_blocks.binary_search(&at).is_ok()) {
+        if start.map_or(false, |at| synthetic_blocks.binary_search(&at).is_ok()) {
             Self::AnonBlock
         } else {
             Self::Named
@@ -102,7 +102,7 @@ pub fn is_block_module(name: &str) -> bool {
         let Some((tag, index)) = expansion.split_once('_') else { return false };
         return tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && ordinal(index);
     }
-    name.strip_prefix(BLOCK_MODULE).is_some_and(ordinal)
+    name.strip_prefix(BLOCK_MODULE).map_or(false, ordinal)
 }
 
 /// Which blocks of `nested` are written as modules: one that holds an item that makes a

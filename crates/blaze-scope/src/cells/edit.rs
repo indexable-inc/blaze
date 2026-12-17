@@ -323,7 +323,7 @@ fn closing<'a>(asked: &[ItemKey], got: &[NameGroup<'a>], records: &dyn GroupReco
             if on.contains(&first) {
                 continue;
             }
-            let back = r.cells_read.iter().any(|x| inside(x.0) || records.group_of(x.0).and_then(|q| q.members.first()).is_some_and(|m| on.contains(m)));
+            let back = r.cells_read.iter().any(|x| inside(x.0) || records.group_of(x.0).and_then(|q| q.members.first()).map_or(false, |m| on.contains(m)));
             if back {
                 on.insert(first);
                 grew = true;
@@ -445,7 +445,7 @@ impl<'a> Now<'a> {
     fn stale(&self, slot: usize, own: &[(ItemKey, ContentId)]) -> bool {
         let Some(g) = self.slots[slot].as_ref() else { return false };
         let own_moved = g.members.iter().zip(g.own.iter()).any(|(m, o)| own_of(own, *m) != Some(*o));
-        own_moved || g.cells_read.iter().any(|(_, cell, seen)| self.latest.get(cell).is_some_and(|now| now != seen))
+        own_moved || g.cells_read.iter().any(|(_, cell, seen)| self.latest.get(cell).map_or(false, |now| now != seen))
     }
 
     /// The slots reachable from `from` by reads (a read of a cell of a module in another slot).
@@ -697,7 +697,7 @@ fn enter_readers<'a>(now: &mut Now<'a>, moved: &[[u8; 16]], queue: &mut ABTreeSe
     for cell in moved.iter() {
         let Some(list) = now.readers.get(cell) else { continue };
         for &m in list.iter() {
-            let reads = now.at.get(&m).and_then(|&s| now.slots[s].as_ref()).is_some_and(|g| g.cells_read.iter().any(|(_, c, _)| c == cell));
+            let reads = now.at.get(&m).and_then(|&s| now.slots[s].as_ref()).map_or(false, |g| g.cells_read.iter().any(|(_, c, _)| c == cell));
             if reads && skip.lets(m) {
                 queue.insert(m);
             }

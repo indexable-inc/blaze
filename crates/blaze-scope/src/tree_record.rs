@@ -199,7 +199,7 @@ impl<'r> TreeRecord<'r> {
         }
         out.u32(self.crate_root.len(), "crate root")?;
         let aligned = crate::names_record::padded_end(out.bytes.len())
-            .filter(|&at| at <= isize::MAX as usize - self.crate_root.len())
+            .filter(|&at| at.checked_add(self.crate_root.len()).map_or(false, |end| isize::try_from(end).is_ok()))
             .ok_or(TreeRecordError::TooLong { what: "aligned crate root" })?;
         out.bytes.resize(aligned, 0);
         out.bytes.extend_from_slice(self.crate_root);
@@ -254,7 +254,7 @@ impl<'r> TreeRecord<'r> {
 
     /// The enum `key` a module's own text declares, if the record holds it.
     pub fn enum_of(&self, key: ItemKey) -> Option<&TreeEnum<'r>> {
-        self.enums.binary_search_by_key(&key, |e| e.key).ok().map(|i| &self.enums[i])
+        self.enums.binary_search_by_key(&key, |e| e.key).ok().and_then(|i| self.enums.get(i))
     }
 
     /// The record in `bytes`, its texts borrowed from them.
@@ -284,7 +284,7 @@ impl<'r> TreeRecord<'r> {
         for at in 0..n {
             let module = key(&mut r)?;
             let parent = opt(&mut r)?;
-            if parent.is_some_and(|p| p as usize >= at) || (parent.is_none() != (at == 0)) {
+            if parent.map_or(false, |p| p as usize >= at) || (parent.is_none() != (at == 0)) {
                 return Err(TreeRecordError::Malformed { what: "parent" });
             }
             let item = opt(&mut r)?;
@@ -297,7 +297,9 @@ impl<'r> TreeRecord<'r> {
             let (file, dir, path_dir, path) = (text(&mut r)?, text(&mut r)?, text(&mut r)?, text(&mut r)?);
             // Only a named child in its parent's file can carry an inline item
             // index. The root is always the file itself.
-            if named != parent.is_some() || (item.is_some() && !parent.is_some_and(|p| modules[p as usize].file == file)) {
+            if named != parent.is_some()
+                || (item.is_some() && parent.and_then(|p| modules.get(p as usize)).map_or(true, |m| m.file != file))
+            {
                 return Err(TreeRecordError::Malformed { what: "module location" });
             }
             let has_file_attrs = flag(&mut r)?;
@@ -334,7 +336,7 @@ impl<'r> TreeRecord<'r> {
         let (n, mut enums) = table::<TreeEnum<'r>>(&mut r, 40, "enums", alloc)?;
         for _ in 0..n {
             let enum_key = key(&mut r)?;
-            if enums.last().is_some_and(|e: &TreeEnum<'r>| e.key >= enum_key) {
+            if enums.last().map_or(false, |e: &TreeEnum<'r>| e.key >= enum_key) {
                 return Err(TreeRecordError::Malformed { what: "enum order" });
             }
             let module = r.u32().map_err(TreeRecordError::Short)?;

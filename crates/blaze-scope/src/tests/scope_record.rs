@@ -657,9 +657,9 @@ fn an_in_place_record_opens_and_answers_with_no_allocation() {
         let record = DepRecord::open(core::hint::black_box(proof));
         let scope = record.scope(core::hint::black_box(root));
         core::hint::black_box(record.chain(root));
-        if scope.is_some_and(|s| s.view().get(Namespace::Types, core::hint::black_box("a")).is_some())
+        if scope.map_or(false, |s| s.view().get(Namespace::Types, core::hint::black_box("a")).is_some())
             && record.variants(enum_key).and_then(|v| v.find(core::hint::black_box("V"))).is_some()
-            && dep.scope(root).is_some_and(|s| s.get(Namespace::Types, "c").is_some())
+            && dep.scope(root).map_or(false, |s| s.get(Namespace::Types, "c").is_some())
             && dep.reaches().is_empty()
         {
             hits += 1;

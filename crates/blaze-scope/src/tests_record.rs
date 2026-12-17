@@ -323,7 +323,7 @@ fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecord
     let rows_end = found.0.len().checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
         .ok_or(TestsRecordError::TooBig { what: "the rows" })?;
     let padded = rows_end.checked_add(strings.len()).and_then(crate::names_record::padded_end)
-        .filter(|&n| n <= isize::MAX as usize)
+        .filter(|&n| isize::try_from(n).is_ok())
         .ok_or(TestsRecordError::TooBig { what: "the padded record" })?;
     let of = |s: (u32, u32)| &strings[s.0 as usize..s.0 as usize + s.1 as usize];
     found.0.sort_unstable_by(|a, b| of(a.path).cmp(of(b.path)).then(a.key.cmp(&b.key)));
@@ -526,7 +526,7 @@ impl<'a> TestsRecord<'a> {
         if rows_end != Some(strings_at) {
             return Err(TestsRecordError::Short { what: "the test rows", at: HEADER });
         }
-        if !strings_at.checked_add(strings_len).is_some_and(|end| end <= bytes.len()) {
+        if strings_at.checked_add(strings_len).map_or(true, |end| end > bytes.len()) {
             return Err(TestsRecordError::Short { what: "the strings", at: strings_at });
         }
         Ok(TestsRecord { bytes, count, strings_at, strings_len })
@@ -549,7 +549,7 @@ impl<'a> TestsRecord<'a> {
     fn string(&self, row: usize, at: usize, what: &'static str) -> Result<&'a str, TestsRecordError> {
         let bytes: &'a [u8] = self.bytes;
         let (start, len) = (le32(bytes, at) as usize, le32(bytes, at + 4) as usize);
-        if !start.checked_add(len).is_some_and(|end| end <= self.strings_len) {
+        if start.checked_add(len).map_or(true, |end| end > self.strings_len) {
             return Err(TestsRecordError::Row { row, what });
         }
         core::str::from_utf8(&bytes[self.strings_at + start..self.strings_at + start + len]).map_err(|_| TestsRecordError::Row { row, what })
