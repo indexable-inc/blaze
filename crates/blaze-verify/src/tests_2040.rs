@@ -30,6 +30,10 @@ use crate::unsafe_prove::{
     UnsafeObligationKind, UnsafeProveError, check_refinement,
     write_unproven_diagnostic,
 };
+use crate::{
+    BoundsFailure, BoundsObligation, BoundsDischarge, BoundsScopeDischarge, verify_bounds_hazard,
+    verify_bounds_scope,
+};
 
 #[track_caller]
 fn discharged<T>(result: Result<T, UnsafeProveError>) -> T {
@@ -1457,6 +1461,319 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         assert!(refuted);
         assert!(ob_cell.status.is_unproven());
     });
+}
+
+#[test]
+fn bounds_hazard_uses_requires_and_pattern_domains() -> Result<(), VerifyError> {
+    assert_eq!(core::mem::size_of::<BoundsDischarge<'_>>(), 0);
+    run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let n = ir.add_var("len", IntSort::Nat, alloc)?;
+        let len = ir.var(n, alloc)?;
+        let i = ir.add_var("i", IntSort::Nat, alloc)?;
+        let idx = ir.var(i, alloc)?;
+        let upper = ir.lt(idx, len, alloc)?;
+        let j = ir.add_var("j", IntSort::Int, alloc)?;
+        let signed = ir.var(j, alloc)?;
+        let lo = ir.const_int(2, alloc)?;
+        let lower = ir.le(lo, signed, alloc)?;
+        let below_len = ir.lt(signed, len, alloc)?;
+        let range = ir.and(lower, below_len, alloc)?;
+        let k = ir.add_var("k", IntSort::Range { min: 0, max: 7 }, alloc)?;
+        let refined = ir.var(k, alloc)?;
+        let eight = ir.const_int(8, alloc)?;
+        let truth = ir.pred_true(alloc)?;
+        for (idx, len, facts) in [(idx, len, upper), (signed, len, range), (refined, eight, truth)] {
+            let access = BoundsObligation { idx, len };
+            let outcome = verify_bounds_hazard(&mut ir, access, facts, alloc, |target, proof| {
+                assert_eq!(target.assumptions(), facts);
+                assert!(target.ir().pred(facts).is_ok());
+                *target.proven(proof)
+            });
+            assert_eq!(outcome.map_err(|failure| failure.free(alloc)), Ok(access));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn bounds_hazard_counterexamples_satisfy_the_supplied_facts() -> Result<(), VerifyError> {
+    run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let n = ir.add_var("len", IntSort::Nat, alloc)?;
+        let len = ir.var(n, alloc)?;
+        let i = ir.add_var("i", IntSort::Nat, alloc)?;
+        let idx = ir.var(i, alloc)?;
+        let truth = ir.pred_true(alloc)?;
+        let inclusive = ir.le(idx, len, alloc)?;
+        let j = ir.add_var("j", IntSort::Int, alloc)?;
+        let signed = ir.var(j, alloc)?;
+        let upper_only = ir.lt(signed, len, alloc)?;
+        for (idx, facts) in [(idx, truth), (idx, inclusive), (signed, upper_only)] {
+            let access = BoundsObligation { idx, len };
+            let outcome = verify_bounds_hazard(&mut ir, access, facts, alloc, |_, _| ());
+            let refuted = matches!(&outcome, Err(BoundsFailure::Counterexample { index: 0, model, .. })
+                if ir.eval_pred(facts, model) == Some(true)
+                    && matches!((ir.eval_expr(idx, model), ir.eval_expr(len, model)),
+                        (Some(index), Some(length)) if index < 0 || index >= length));
+            if let Err(failure) = outcome {
+                failure.free(alloc);
+            }
+            assert!(refuted, "missing counterexample for {facts:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn bounds_scope_requires_every_access_to_be_proved() -> Result<(), VerifyError> {
+    assert_eq!(core::mem::size_of::<BoundsScopeDischarge<'_>>(), 0);
+    run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let i = ir.add_var("i", IntSort::Nat, alloc)?;
+        let idx = ir.var(i, alloc)?;
+        let zero = ir.const_int(0, alloc)?;
+        let one = ir.const_int(1, alloc)?;
+        let two = ir.const_int(2, alloc)?;
+        let facts = ir.le(idx, one, alloc)?;
+        let first = BoundsObligation { idx: zero, len: one };
+        let valid = [first, BoundsObligation { idx, len: two }];
+        let outcome = verify_bounds_scope(&mut ir, &valid, facts, alloc, |target, proof| {
+            target.proven(proof) == valid.as_slice()
+        });
+        assert_eq!(outcome.map_err(|failure| failure.free(alloc)), Ok(true));
+
+        let mixed = [first, BoundsObligation { idx, len: one }];
+        let mut discharged = false;
+        let outcome = verify_bounds_scope(&mut ir, &mixed, facts, alloc, |_, _| discharged = true);
+        let refuted = matches!(&outcome, Err(BoundsFailure::Counterexample { index: 1, model, .. })
+            if ir.eval_pred(facts, model) == Some(true) && ir.eval_expr(idx, model) == Some(1));
+        if let Err(failure) = outcome {
+            failure.free(alloc);
+        }
+        assert!(!discharged && refuted);
+
+        let empty = verify_bounds_scope(&mut ir, &[], facts, alloc, |_, _| discharged = true);
+        assert!(matches!(empty, Err(BoundsFailure::EmptyScope)));
+        assert!(!discharged);
+        Ok(())
+    })
+}
+
+fn bounds_scope_inputs<'id>(
+    ir: &mut VerifyIr<'id>,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<(BoundsObligation, crate::PredId), VerifyError> {
+    let i = ir.add_var("i", IntSort::Nat, alloc)?;
+    let idx = ir.var(i, alloc)?;
+    let len = ir.const_int(1, alloc)?;
+    let facts = ir.lt(idx, len, alloc)?;
+    Ok((BoundsObligation { idx, len }, facts))
+}
+
+fn bounds_scope_access_cost<'id>(
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<u32, VerifyError> {
+    let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+        v.free(alloc);
+    });
+    let (access, facts) = bounds_scope_inputs(&mut ir, alloc)?;
+    let bounds = access.predicate(&mut ir, alloc)?;
+    let goal = ir.implies(facts, bounds, alloc)?;
+    let verdict = prove_pred(&ir, goal, alloc);
+    let steps = verdict.proof().map(|proof| proof.steps_used());
+    verdict.free(alloc);
+    Ok(some(steps))
+}
+
+#[test]
+fn bounds_scope_node_limit_preserves_previous_proof_cost() -> Result<(), VerifyError> {
+    use crate::UnknownReason;
+
+    run_leak_checked(|alloc| {
+        let cost = bounds_scope_access_cost(alloc)?;
+        assert!(cost > 0);
+        // Three input nodes plus five for the first goal. Fail the second
+        // access at its zero constant, then at its final implication.
+        for max_nodes in [8, 12] {
+            let limits = VerifyLimits { max_nodes, ..VerifyLimits::SHIPPED };
+            let mut ir = LinearGuard::new(VerifyIr::new(limits), |v: VerifyIr<'_>| v.free(alloc));
+            let (access, facts) = bounds_scope_inputs(&mut ir, alloc)?;
+            let two = verify_bounds_scope(&mut ir, &[access, access], facts, alloc, |_, _| ());
+            let limited = matches!(&two, Err(BoundsFailure::Unknown {
+                index: 1,
+                reason: UnknownReason::IrError(VerifyError::TooManyNodes { count, limit }),
+                steps_used,
+                ..
+            }) if *count == max_nodes && *limit == max_nodes && *steps_used == cost);
+            if let Err(failure) = two {
+                failure.free(alloc);
+            }
+            assert!(limited);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn bounds_scope_charges_pruning_against_shared_step_fuel() -> Result<(), VerifyError> {
+    use crate::{ProofHint, UnknownReason};
+
+    run_leak_checked(|alloc| {
+        let cost = bounds_scope_access_cost(alloc)?;
+        assert!(cost > 1);
+        let twice = cost.saturating_mul(2);
+        for max_steps in [cost, cost.saturating_add(1), twice] {
+            let limits = VerifyLimits { max_steps, ..VerifyLimits::SHIPPED };
+            let mut ir = LinearGuard::new(VerifyIr::new(limits), |v: VerifyIr<'_>| v.free(alloc));
+            let (access, mut facts) = bounds_scope_inputs(&mut ir, alloc)?;
+            if max_steps == twice {
+                let pair = verify_bounds_scope(&mut ir, &[access, access], facts, alloc, |_, _| ());
+                assert_eq!(pair.map_err(|failure| failure.free(alloc)), Ok(()));
+                // The solver sees the same retained facts. Only pruning visits j.
+                let j = ir.add_var("j", IntSort::Nat, alloc)?;
+                let other = ir.var(j, alloc)?;
+                let unrelated = ir.lt(other, access.len, alloc)?;
+                facts = ir.and(facts, unrelated, alloc)?;
+            }
+            let one = verify_bounds_scope(&mut ir, &[access], facts, alloc, |_, _| ());
+            assert_eq!(one.map_err(|failure| failure.free(alloc)), Ok(()));
+
+            let mut discharged = false;
+            let two = verify_bounds_scope(&mut ir, &[access, access], facts, alloc, |_, _| {
+                discharged = true;
+            });
+            let fuel = u64::from(max_steps);
+            let exhausted = matches!(&two, Err(BoundsFailure::Unknown {
+                index: 1,
+                reason: UnknownReason::StepBudgetExhausted { used, limit },
+                hint: ProofHint::FuelExhausted { used_steps, limit_steps, .. },
+                steps_used,
+            }) if (*steps_used, *used, *limit) == (max_steps, max_steps, max_steps)
+                && (*used_steps, *limit_steps) == (fuel, fuel));
+            if let Err(failure) = two {
+                failure.free(alloc);
+            }
+            assert!(!discharged && exhausted);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn contract_discharge_reports_scope_fuel_one_step_short() -> Result<(), VerifyError> {
+    use crate::{ProofHint, ProveBudget, UnknownReason, verify_contract_with_budget};
+
+    run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let truth = ir.pred_true(alloc)?;
+        let body = ir.nop(alloc)?;
+        let contract = ir.make_contract("noop", truth, truth, body, alloc)?;
+        let full = verify_contract_with_budget(&mut ir, &contract, ProveBudget::DEFAULT, alloc)?;
+        let cost = full.proof().map(|proof| proof.steps_used());
+        full.free(alloc);
+        let max_steps = some(cost.and_then(|steps| steps.checked_sub(1)));
+        let fuel = u64::from(max_steps);
+        let budget = ProveBudget { step_fuel: fuel, ..ProveBudget::DEFAULT };
+        let verdict = verify_contract_with_budget(&mut ir, &contract, budget, alloc)?;
+        let exhausted = matches!(&verdict, Verdict::Unknown {
+            failing_vc: Some(_),
+            reason: UnknownReason::StepBudgetExhausted { used, limit }
+                | UnknownReason::IrError(VerifyError::StepBudgetExhausted { used, limit }),
+            hint: ProofHint::FuelExhausted { used_steps, limit_steps, .. },
+            steps_used,
+        } if (*steps_used, *used, *limit) == (max_steps, max_steps, max_steps)
+            && (*used_steps, *limit_steps) == (fuel, fuel));
+        verdict.free(alloc);
+        assert!(exhausted);
+        Ok(())
+    })
+}
+
+#[test]
+fn bounds_scope_checks_vc_limit_before_building_goals() -> Result<(), VerifyError> {
+    use crate::UnknownReason;
+
+    run_leak_checked(|alloc| {
+        let limits = VerifyLimits { max_vcs: 1, ..VerifyLimits::SHIPPED };
+        let mut ir = LinearGuard::new(VerifyIr::new(limits), |v: VerifyIr<'_>| v.free(alloc));
+        let idx = ir.const_int(0, alloc)?;
+        let len = ir.const_int(1, alloc)?;
+        let access = BoundsObligation { idx, len };
+        let facts = ir.pred_true(alloc)?;
+        let before = (ir.expr_count(), ir.pred_count());
+        let outcome = verify_bounds_scope(&mut ir, &[access, access], facts, alloc, |_, _| ());
+        let limited = matches!(&outcome, Err(BoundsFailure::Unknown {
+            index: 1,
+            reason: UnknownReason::IrError(VerifyError::TooManyVcs { count: 2, limit: 1 }),
+            steps_used: 0,
+            ..
+        }));
+        if let Err(failure) = outcome {
+            failure.free(alloc);
+        }
+        assert!(limited);
+        assert_eq!((ir.expr_count(), ir.pred_count()), before);
+
+        let exact = verify_bounds_scope(&mut ir, &[access], facts, alloc, |_, _| ());
+        assert_eq!(exact.map_err(|failure| failure.free(alloc)), Ok(()));
+        Ok(())
+    })
+}
+
+#[test]
+fn bounds_hazard_rejects_invalid_handles_and_exhausted_fuel() -> Result<(), VerifyError> {
+    use crate::{ExprId, PredId, ProveBudget, UnknownReason};
+
+    run_leak_checked(|alloc| {
+        let limits = VerifyLimits::SHIPPED.with_budget(ProveBudget::from_fuel(1, 37));
+        let mut ir = LinearGuard::new(VerifyIr::new(limits), |v: VerifyIr<'_>| v.free(alloc));
+        let idx = ir.const_int(0, alloc)?;
+        let facts = ir.pred_true(alloc)?;
+        let len = ir.const_int(1, alloc)?;
+        let access = BoundsObligation { idx, len };
+        // Generating the first goal would fill the stale slot of the second access.
+        let missing = ExprId(ir.expr_count());
+        let invalid = BoundsObligation { idx, len: missing };
+        assert!(matches!(
+            verify_bounds_scope(&mut ir, &[access, invalid], facts, alloc, |_, _| ()),
+            Err(BoundsFailure::InvalidAccess {
+                index: 1, error: VerifyError::InvalidExpr { expr, .. },
+            }) if expr == missing
+        ));
+        assert_eq!(ir.expr_count(), missing.0);
+        let stale = PredId(ir.pred_count());
+        assert!(matches!(
+            verify_bounds_hazard(&mut ir, access, stale, alloc, |_, _| ()),
+            Err(BoundsFailure::InvalidRequires(VerifyError::InvalidPred { pred, .. })) if pred == stale
+        ));
+        assert_eq!((ir.expr_count(), ir.pred_count()), (missing.0, stale.0));
+        assert!(matches!(
+            verify_bounds_scope(&mut ir, &[access], stale, alloc, |_, _| ()),
+            Err(BoundsFailure::InvalidRequires(VerifyError::InvalidPred { pred, .. })) if pred == stale
+        ));
+        assert_eq!((ir.expr_count(), ir.pred_count()), (missing.0, stale.0));
+        let outcome = verify_bounds_scope(&mut ir, &[access], facts, alloc, |_, _| ());
+        let exhausted = matches!(outcome, Err(BoundsFailure::Unknown {
+            index: 0,
+            reason: UnknownReason::StepBudgetExhausted { .. }
+                | UnknownReason::IrError(VerifyError::StepBudgetExhausted { .. }),
+            ..
+        }));
+        if let Err(failure) = outcome {
+            failure.free(alloc);
+        }
+        assert!(exhausted);
+        Ok(())
+    })
 }
 
 #[test]

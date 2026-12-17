@@ -99,13 +99,15 @@ pub use tv_cert::{
     verify_contract_and_lower_assumes,
 };
 pub use unsafe_prove::{
-    AxiomReasonDigest, DerefAccess, EntryParamFacts, EntryParamKind, RefinementCounterexample,
-    RefinementOutcome, RefinementSpec, UnsafeCachedDischarge, UnsafeDischargeOutcome,
-    UnsafeObligation, UnsafeObligationKind, UnsafeProofStatus, UnsafeProveError, check_refinement,
-    prove_or_reuse_unsafe_obligation, synthesize_valid_entry_assumptions,
+    AxiomReasonDigest, BoundsFailure, BoundsDischarge, BoundsScopeDischarge, BoundsTarget, DerefAccess,
+    EntryParamFacts, EntryParamKind,
+    RefinementCounterexample, RefinementOutcome, RefinementSpec, UnsafeCachedDischarge,
+    UnsafeDischargeOutcome, UnsafeObligation, UnsafeObligationKind, UnsafeProofStatus,
+    UnsafeProveError, check_refinement, prove_or_reuse_unsafe_obligation,
+    synthesize_valid_entry_assumptions, verify_bounds_hazard, verify_bounds_scope,
     write_unproven_diagnostic,
 };
 pub use vc::{
-    VcKind, VcObligation, VcSet, generate_spec_termination_vcs, generate_vcs, generate_vcs_planted,
-    generate_vcs_with_specs,
+    BoundsObligation, VcKind, VcObligation, VcSet, generate_spec_termination_vcs, generate_vcs,
+    generate_vcs_planted, generate_vcs_with_specs,
 };
