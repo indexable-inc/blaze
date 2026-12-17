@@ -31,7 +31,7 @@ using alloc: Alloc<'a> {
             return Err(BuildError::UnsupportedSig { what: "AIR type nesting exceeds 256 levels" });
         }
         let node =
-            self.subst.ground.view().node(ground).map_err(|_| malformed("ground AIR type"))?;
+            self.subst.ground.view().node(ground).map_err(BuildError::Erasure)?;
         let depth = depth + 1;
         let mut ty = match node {
             PNode::Bool => PortableTy::Bool,
@@ -200,7 +200,7 @@ using alloc: Alloc<'a> {
     }
 
     fn ground_list(&self, list: List) -> Result<&[PTy], BuildError> {
-        self.subst.ground.view().list(list).map_err(|_| malformed("ground AIR type list"))
+        self.subst.ground.view().list(list).map_err(BuildError::Erasure)
     }
 
     pub(super) fn item(&mut self, key: ItemKey, kind: u16) -> Result<ItemId, BuildError>

@@ -453,7 +453,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 List::EMPTY
             } else {
                 self.subst.ground.intern_list(&[pointee])
-                    .map_err(|_| malformed("format constructor generic arguments"))?
+                    .map_err(BuildError::Erasure)?
             };
             let constructor = self.direct_callee(item, args, true)?;
             let result = self.project(array, element(ix(index)?), argument_ty)?;
@@ -503,7 +503,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let mut node = self.node(pointer)?;
         if let PNode::Pat(base, _) = node {
             node = self.subst.ground.view().node(base)
-                .map_err(|_| malformed("a format field's refined pointer type"))?;
+                .map_err(BuildError::Erasure)?;
         }
         let PNode::Ptr(_, pointee) = node else {
             return Err(malformed("a format field without its raw pointer type"));

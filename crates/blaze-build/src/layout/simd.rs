@@ -59,7 +59,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let refuse = |why| LayoutError { ty: t, why };
         let facts = cx.facts;
         let view = cx.ground.view();
-        let PNode::Adt(key, l) = view.node(t).map_err(|_| refuse(Refusal::Malformed("a type past the ground table")))? else {
+        let PNode::Adt(key, l) = view.node(t).map_err(|e| refuse(Refusal::checked_type(e)))? else {
             return Ok(None);
         };
         if !facts.repr(key).map_err(|m| refuse(m.head()))?.simd {
@@ -70,7 +70,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let fields = crate::checked_lookup::list(adt.fields, variant.fields)
             .ok_or(refuse(Refusal::Malformed("a struct's fields past their column")))?;
         let [field] = fields else { return Err(refuse(Refusal::Malformed("a laid-out vector without exactly one field"))) };
-        let list = view.list(l).map_err(|_| refuse(Refusal::Malformed("a list past the ground table")))?;
+        let list = view.list(l).map_err(|e| refuse(Refusal::checked_type(e)))?;
         let args = with alloc = cx.scratch {
             crate::guarded::guard(blaze_own::cap::Vec::from_slice(list), cx.scratch)
         };
@@ -102,10 +102,10 @@ impl<A: Allocator + Clone> Layouts<A> {
             [_, _, ..] => return Err(Refusal::Unsupported("a `repr(simd)` type of several scalar fields (the older form; the pinned library declares every vector as one array field)")),
         };
         let view = cx.ground.view();
-        let PNode::Array(elem, _) = view.node(field).map_err(|_| Refusal::Malformed("a type past the ground table"))? else {
+        let PNode::Array(elem, _) = view.node(field).map_err(Refusal::checked_type)? else {
             return Err(Refusal::Unsupported("a `repr(simd)` type whose field is not an array"));
         };
-        let node = view.node(elem).map_err(|_| Refusal::Malformed("a type past the ground table"))?;
+        let node = view.node(elem).map_err(Refusal::checked_type)?;
         let scalar_kind = matches!(node, PNode::Int(_) | PNode::Uint(_) | PNode::Ptr(..)
             | PNode::Float(FloatTy::F16 | FloatTy::F32 | FloatTy::F64));
         let array = *self.get(self.done(field).ok_or(Refusal::Malformed("a field not laid out"))?);

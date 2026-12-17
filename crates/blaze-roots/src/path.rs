@@ -5,13 +5,15 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{AllocFailure, Vec};
 
 /// Why bytes are not a [`RelPath`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PathError {
     /// Not UTF-8 (lib.rs: one spelling on every host).
-    NotUtf8,
+    NotUtf8(core::str::Utf8Error),
+    /// The caller's output buffer could not grow during normalization.
+    Memory(AllocFailure),
     /// Starts with `/`: a relative path names nothing above its root.
     Absolute,
     /// Ends with `/`, or has two `/` in a row: not the one spelling.
@@ -47,7 +49,7 @@ impl<'p> RelPath<'p> {
 
     /// `bytes` when they are UTF-8 and canonical.
     pub fn from_bytes(bytes: &'p [u8], most: u32) -> Result<RelPath<'p>, PathError> {
-        let text = core::str::from_utf8(bytes).map_err(|_| PathError::NotUtf8)?;
+        let text = core::str::from_utf8(bytes).map_err(PathError::NotUtf8)?;
         RelPath::new(text, most)
     }
 
@@ -96,19 +98,18 @@ pub fn normalize_into<A: Allocator>(raw: &[u8], most: u32, out: &mut Vec<u8, A>)
     if raw.first() == Some(&b'/') {
         return Err(PathError::Absolute);
     }
-    if core::str::from_utf8(raw).is_err() {
-        return Err(PathError::NotUtf8);
-    }
-    push_segments(raw, out, Vec::truncate)?;
+    core::str::from_utf8(raw).map_err(PathError::NotUtf8)?;
+    push_segments(raw, out, Vec::truncate, Vec::try_extend_from_slice)?;
     check(out.as_slice(), most)
 }
 
 /// Appends `raw`'s segments to the canonical path in `out`, resolving `.` and `..` lexically.
 /// Work directly in the caller's buffer, without owning an allocator or copying the path.
-pub(crate) fn push_segments<B: AsRef<[u8]> + for<'a> Extend<&'a u8>>(
+pub(crate) fn push_segments<B: AsRef<[u8]>>(
     raw: &[u8],
     out: &mut B,
     truncate: impl Fn(&mut B, usize),
+    append: impl Fn(&mut B, &[u8]) -> Result<(), AllocFailure>,
 ) -> Result<(), PathError> {
     for segment in raw.split(|b| *b == b'/') {
         match segment {
@@ -123,9 +124,9 @@ pub(crate) fn push_segments<B: AsRef<[u8]> + for<'a> Extend<&'a u8>>(
             _ if segment.contains(&0) => return Err(PathError::Nul),
             _ => {
                 if !out.as_ref().is_empty() {
-                    out.extend(b"/".iter());
+                    append(out, b"/").map_err(PathError::Memory)?;
                 }
-                out.extend(segment.iter());
+                append(out, segment).map_err(PathError::Memory)?;
             }
         }
     }

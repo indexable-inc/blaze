@@ -3,34 +3,43 @@
 use blaze_own::blaze_int::Cast;
 use blaze_typeck::ItemKey;
 
-macro_rules! fixed_keys {
-    ($( $(#[$doc:meta])* $name:ident = $bits:expr; )*) => {
-        $($(#[$doc])* pub const $name: ItemKey = ItemKey($bits);)*
+/// Opaque thin pointee used during polymorphization.
+pub const OPAQUE_THIN_FOREIGN_KEY: ItemKey = ItemKey(0xB1A2_E000_504F_4C59_0000_0000_0000_0001);
+/// Principal for an auto-trait-only object.
+pub const AUTO_ONLY_PRINCIPAL: ItemKey = ItemKey(0);
+/// Principal for a witness carrying layout and value operations without dispatch slots.
+pub const WITNESS_LAYOUT_PRINCIPAL: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vwl1"));
+/// C ABI leaf named by the operation and enum tag layout.
+pub const VWT_ENUM_TAG_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vwe1"));
+pub const REIFY_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build rfy1"));
+pub const VTABLE_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vts1"));
+pub const TEST_REPORT_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build trs1"));
+pub const MONO_OUTLINE_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build mol1"));
+pub const WITNESS_BODY_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build wtb2"));
 
-        /// All fixed crate-less keys that can appear in an instance name.
-        pub const FIXED_KEYS: &[ItemKey] = &[$($name),*];
+/// All fixed crate-less keys that can appear in an instance name.
+pub const FIXED_KEYS: &[ItemKey] = &[
+    OPAQUE_THIN_FOREIGN_KEY,
+    AUTO_ONLY_PRINCIPAL,
+    WITNESS_LAYOUT_PRINCIPAL,
+    VWT_ENUM_TAG_ITEM,
+    REIFY_SHIM_ITEM,
+    VTABLE_SHIM_ITEM,
+    TEST_REPORT_SHIM_ITEM,
+    MONO_OUTLINE_ITEM,
+    WITNESS_BODY_ITEM,
+];
 
-        /// Whether an instance-name key has no defining crate.
-        pub const fn is_synthetic_item_key(key: ItemKey) -> bool {
-            matches!(key, $($name)|*) || witness_byval_param_index(key).is_some()
+/// Whether an instance-name key has no defining crate.
+pub const fn is_synthetic_item_key(key: ItemKey) -> bool {
+    let mut keys = FIXED_KEYS;
+    while let [first, rest @ ..] = keys {
+        if key.0 == first.0 {
+            return true;
         }
-    };
-}
-
-fixed_keys! {
-    /// Opaque thin pointee used during polymorphization.
-    OPAQUE_THIN_FOREIGN_KEY = 0xB1A2_E000_504F_4C59_0000_0000_0000_0001;
-    /// Principal for an auto-trait-only object.
-    AUTO_ONLY_PRINCIPAL = 0;
-    /// Principal for a witness carrying layout and value operations without dispatch slots.
-    WITNESS_LAYOUT_PRINCIPAL = u128::from_be_bytes(*b"blaze-build vwl1");
-    /// C ABI leaf named by the operation and enum tag layout.
-    VWT_ENUM_TAG_ITEM = u128::from_be_bytes(*b"blaze-build vwe1");
-    REIFY_SHIM_ITEM = u128::from_be_bytes(*b"blaze-build rfy1");
-    VTABLE_SHIM_ITEM = u128::from_be_bytes(*b"blaze-build vts1");
-    TEST_REPORT_SHIM_ITEM = u128::from_be_bytes(*b"blaze-build trs1");
-    MONO_OUTLINE_ITEM = u128::from_be_bytes(*b"blaze-build mol1");
-    WITNESS_BODY_ITEM = u128::from_be_bytes(*b"blaze-build wtb2");
+        keys = rest;
+    }
+    witness_byval_param_index(key).is_some()
 }
 
 const WITNESS_BYVAL_PREFIX: u128 = 0xB1A2_E000_5754_4256_0000_0000_0000_0000;

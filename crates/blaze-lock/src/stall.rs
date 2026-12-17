@@ -16,7 +16,7 @@
 use core::{alloc::Allocator, cell::Cell, fmt};
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap::Vec as CapVec};
+use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, Vec, cap::Vec as CapVec};
 
 use super::Mode;
 
@@ -136,21 +136,26 @@ impl<A: Allocator> fmt::Display for Said<'_, A> {
 pub enum StallError {
     /// The allocator it was handed refused the room for the analysis of `rows` waits: its
     /// tables, its walk and its answer.
-    Memory { rows: usize },
+    Memory { rows: usize, cause: AllocFailure },
 }
 
 impl fmt::Display for StallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StallError::Memory { rows } => write!(
+            StallError::Memory { rows, cause } => write!(
                 f,
-                "lock::stall::analyze_in: the allocator refused the room to analyze {rows} waits in progress"
+                "lock::stall::analyze_in: cannot analyze {rows} waits in progress: {cause}"
             ),
         }
     }
 }
 
-impl core::error::Error for StallError {}
+impl core::error::Error for StallError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        let StallError::Memory { cause, .. } = self;
+        Some(cause)
+    }
+}
 
 /// The order in which one wait is older than another: the least `since_ns` first, and among
 /// waits queued at the same instant the least `thread`, then the least `span`. A total order on
@@ -175,7 +180,7 @@ pub fn analyze_in<A: Allocator + Clone>(
     alloc: A,
 ) -> Result<Vec<Stall<A>, A>, StallError> {
     let n = waits.len();
-    let refused = StallError::Memory { rows: n };
+    let refused = |cause| StallError::Memory { rows: n, cause };
     // Reserve the walk tables: a row is in at most one stall, one walk visits
     // each row at most once, and there is at most one convoy per head.
     struct Convoy<'a> {
@@ -185,9 +190,9 @@ pub fn analyze_in<A: Allocator + Clone>(
     }
     let mut convoys: Map<u64, Convoy<'_>, FixedState, A> =
         Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
-            .map_err(|_| refused)?;
+            .map_err(refused)?;
     let mut stalls: Vec<Stall<A>, A> =
-        Vec::try_with_capacity_in(n, alloc.clone()).map_err(|_| refused)?;
+        Vec::try_with_capacity_in(n, alloc.clone()).map_err(refused)?;
     // Each outgoing edge is walked once. A completed path either feeds a cycle or
     // shares its direct waiter with every later path joining it.
     #[derive(Clone, Copy)]
@@ -200,12 +205,12 @@ pub fn analyze_in<A: Allocator + Clone>(
     // cells directly. Ambiguous marks have no outgoing edge or visit state.
     let mut by_thread: Map<u64, Option<(Cell<Visit<'_>>, &WaitRow)>, FixedState, A> =
         Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
-            .map_err(|_| refused)?;
+            .map_err(refused)?;
     let scratch = Erased::new(&alloc);
     let mut path = LinearGuard::new(
         with alloc = scratch.handle() {
             CapVec::<&(Cell<Visit<'_>>, &WaitRow)>::try_with_capacity(n)
-        }.map_err(|_| refused)?,
+        }.map_err(refused)?,
         |v| v.drop_with(scratch.handle()),
     );
     for row in waits {
@@ -236,7 +241,7 @@ pub fn analyze_in<A: Allocator + Clone>(
                     {
                         let mut cycle: Vec<WaitRow, A> =
                             Vec::try_with_capacity_in(members.len(), alloc.clone())
-                                .map_err(|_| refused)?;
+                                .map_err(refused)?;
                         let mut least = 0;
                         let mut least_thread = u64::MAX;
                         for (index, member) in members.enumerate() {
@@ -253,7 +258,7 @@ pub fn analyze_in<A: Allocator + Clone>(
                 }
                 Visit::Fresh(holder) => {
                     current.0.set(Visit::Walking(path.len()));
-                    with alloc = scratch.handle() { path.try_push(current) }.map_err(|_| refused)?;
+                    with alloc = scratch.handle() { path.try_push(current) }.map_err(|err| refused(err.why))?;
                     match by_thread.get(&holder) {
                         Some(Some(next)) if next.1.holder.is_some() => current = next,
                         Some(_) | None => break Some((current.1, holder)),
@@ -311,9 +316,9 @@ pub fn analyze_in<A: Allocator + Clone>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::TestHeap;
+    use blaze_own::testing::{FailAt, TestHeap};
 
-    use super::{Blocked, Stall, WaitRow, analyze_in};
+    use super::{AllocFailure, Blocked, CapVec, DropWith, LinearGuard, Stall, StallError, WaitRow, analyze_in};
 
     fn row(thread: u64, since_ns: u64, holder: Option<u64>) -> WaitRow {
         WaitRow {
@@ -377,18 +382,31 @@ mod tests {
     }
 
     #[test]
+    fn allocation_refusal_names_the_failed_layout_and_wait_count() {
+        let rows = [row(1, 0, Some(1))];
+        let alloc = FailAt::at(TestHeap, 0);
+        assert!(matches!(
+            analyze_in(&rows, 1, 1, &alloc),
+            Err(StallError::Memory { rows: 1, cause: AllocFailure::Refused { .. } })
+        ));
+    }
+
+    #[test]
     fn long_tail_never_enters_or_duplicates_the_cycle() {
-        let mut rows = blaze_own::Vec::new_in(TestHeap);
-        for thread in 1..4096 {
-            rows.push(row(thread, 0, Some(thread + 1)));
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut rows = LinearGuard::new(CapVec::<WaitRow>::new(), |v| v.drop_with(alloc));
+        with alloc = alloc {
+            for thread in 1..4096 {
+                rows.push(row(thread, 0, Some(thread + 1)));
+            }
+            rows.push(row(4096, 0, Some(4095)));
         }
-        rows.push(row(4096, 0, Some(4095)));
-        let stalls = analyze_in(&rows, 1, 1, TestHeap).unwrap();
+        let stalls = analyze_in(rows.as_slice(), 1, 1, TestHeap).unwrap();
         let [Stall::Deadlock { cycle }] = stalls.as_slice() else {
             panic!("expected one cycle");
         };
-        assert_eq!(cycle.as_slice(), &rows[4094..]);
-        rows.reverse();
-        assert_eq!(stalls, analyze_in(&rows, 1, 1, TestHeap).unwrap());
+        assert_eq!(cycle.as_slice(), &rows.as_slice()[4094..]);
+        rows.as_mut_slice().reverse();
+        assert_eq!(stalls, analyze_in(rows.as_slice(), 1, 1, TestHeap).unwrap());
     }
 }

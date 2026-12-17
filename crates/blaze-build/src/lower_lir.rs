@@ -19,7 +19,7 @@ use blaze_lir::{
 };
 use blaze_own::blaze_int::{Cast, idx};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// Exact bit placement of a field inside a bit-packed struct (`#[repr(packed)]` / `#[repr(wire)]`
 /// with arbitrary bit-width integer fields).
@@ -1057,6 +1057,9 @@ pub enum StageBError {
     /// Attempted to form a direct byte-aligned reference/address to a bit-packed field.
     UnalignedBitfieldRef { place: PlaceId },
     Unsupported { statement: u32, operation: &'static str },
+    Allocation { statement: u32, operation: &'static str, cause: AllocFailure },
+    LayoutAllocation { ty: AirTy, cause: AllocFailure },
+    InvalidUtf8 { statement: u32, operation: &'static str, cause: core::str::Utf8Error },
     Witness { callee: CalleeId },
     Coroutine(coroutine::CoroutineError),
     Machine(coroutine_machine::MachineError),
@@ -1065,13 +1068,34 @@ pub enum StageBError {
     Verify(VerifyError),
 }
 
+impl StageBError {
+    fn allocation(statement: u32, operation: &'static str) -> impl Fn(AllocFailure) -> Self + Copy {
+        move |cause| Self::Allocation { statement, operation, cause }
+    }
+}
+
 impl core::fmt::Display for StageBError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{self:?}")
     }
 }
 
-impl core::error::Error for StageBError {}
+impl core::error::Error for StageBError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Allocation { cause, .. } | Self::LayoutAllocation { cause, .. } => Some(cause),
+            Self::InvalidUtf8 { cause, .. } => Some(cause),
+            Self::Coroutine(cause) => Some(cause),
+            Self::Machine(cause) => Some(cause),
+            Self::Build(cause) => Some(cause),
+            Self::Verify(cause) => Some(cause),
+            Self::MissingScalarConstant { .. } | Self::MissingConstantData { .. }
+            | Self::MissingDropState { .. } | Self::MissingDropTarget { .. }
+            | Self::Layout { .. } | Self::Place { .. } | Self::UnalignedBitfieldRef { .. }
+            | Self::Unsupported { .. } | Self::Witness { .. } | Self::CoroutineLayout => None,
+        }
+    }
+}
 
 /// A sealed machine-level function and, for a coroutine, its drop glue and state layout.
 pub struct VerifiedStageB<A: Allocator> {
@@ -1196,8 +1220,8 @@ fn compute_block_liveness(
     if num_blocks <= 1 || words == 0 {
         return Ok(Vec::new());
     }
-    let allocation = || StageBError::Unsupported { statement: 0, operation: "SSA liveness allocation" };
-    let mut local_to_ssa = scratch(Vec::try_from_elem(NO_SSA, view.locals.len()).map_err(|_| allocation())?, alloc);
+    let allocation = StageBError::allocation(0, "SSA liveness allocation");
+    let mut local_to_ssa = scratch(Vec::try_from_elem(NO_SSA, view.locals.len()).map_err(allocation)?, alloc);
     for (ssa_idx, &local_idx) in ssa_locals.iter().enumerate() {
         let slot = local_to_ssa.get_mut(idx(local_idx))
             .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA local" })?;
@@ -1207,9 +1231,9 @@ fn compute_block_liveness(
     let total_words = num_blocks.checked_mul(words)
         .filter(|&n| n <= (usize::MAX >> 1) / core::mem::size_of::<u64>())
         .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA bitset size" })?;
-    let mut use_bits = scratch(Vec::try_from_elem(0u64, total_words).map_err(|_| allocation())?, alloc);
-    let mut def_bits = scratch(Vec::try_from_elem(0u64, total_words).map_err(|_| allocation())?, alloc);
-    let mut resume_kill = scratch(Vec::try_from_elem(NO_SSA, num_blocks).map_err(|_| allocation())?, alloc);
+    let mut use_bits = scratch(Vec::try_from_elem(0u64, total_words).map_err(allocation)?, alloc);
+    let mut def_bits = scratch(Vec::try_from_elem(0u64, total_words).map_err(allocation)?, alloc);
+    let mut resume_kill = scratch(Vec::try_from_elem(NO_SSA, num_blocks).map_err(allocation)?, alloc);
 
     #[inline]
     fn bit_word(bits: &mut [u64], base: usize, ssa_idx: u32) -> Result<&mut u64, StageBError> {
@@ -1459,7 +1483,7 @@ fn compute_block_liveness(
 
     let offsets_len = num_blocks.checked_add(1)
         .ok_or(StageBError::Unsupported { statement: 0, operation: "predecessor count" })?;
-    let mut pred_offsets = scratch(Vec::try_from_elem(0u32, offsets_len).map_err(|_| allocation())?, alloc);
+    let mut pred_offsets = scratch(Vec::try_from_elem(0u32, offsets_len).map_err(allocation)?, alloc);
     // Each offset is a prefix of the edge count. Bound both the u32 prefix
     // sum and the byte size of the eventual predecessor allocation.
     let edge_limit = idx(u32::MAX).min((usize::MAX >> 1) / core::mem::size_of::<(u32, u32)>());
@@ -1488,10 +1512,10 @@ fn compute_block_liveness(
     }
     // A normal return defines its destination. An unwind edge from the same
     // statement carries the old value, so keep the kill on the edge.
-    let mut pred_edges = scratch(Vec::try_from_elem((0u32, NO_SSA), total_edges).map_err(|_| allocation())?, alloc);
+    let mut pred_edges = scratch(Vec::try_from_elem((0u32, NO_SSA), total_edges).map_err(allocation)?, alloc);
     let edge_error = || StageBError::Unsupported { statement: 0, operation: "SSA predecessor edge" };
     let starts = pred_offsets.get(..num_blocks).ok_or_else(edge_error)?;
-    let mut cursor = scratch(Vec::try_from_slice(starts).map_err(|_| allocation())?, alloc);
+    let mut cursor = scratch(Vec::try_from_slice(starts).map_err(allocation)?, alloc);
     for (b, block) in view.blocks.iter().enumerate() {
         let pred = u32::try_from(b)
             .map_err(|_| StageBError::Unsupported { statement: 0, operation: "predecessor block" })?;
@@ -1517,12 +1541,12 @@ fn compute_block_liveness(
     // Propagate new bits to predecessors. Pulling all successors each time
     // one changes rescans a wide switch once per arm. Reuse the use sets
     // as pending deltas: a nonzero word has exactly one worklist entry.
-    let mut live_in = scratch(Vec::try_from_slice(use_bits.as_slice()).map_err(|_| allocation())?, alloc);
+    let mut live_in = scratch(Vec::try_from_slice(use_bits.as_slice()).map_err(allocation)?, alloc);
     let mut pending = use_bits;
-    let mut worklist = scratch(Vec::try_with_capacity(num_blocks).map_err(|_| allocation())?, alloc);
+    let mut worklist = scratch(Vec::try_with_capacity(num_blocks).map_err(allocation)?, alloc);
     for (index, &bits) in pending.iter().enumerate() {
         if bits != 0 {
-            worklist.try_push(index).map_err(|_| allocation())?;
+            worklist.try_push(index).map_err(|refused| allocation(refused.why))?;
         }
     }
     while let Some(index) = worklist.pop() {
@@ -1548,7 +1572,7 @@ fn compute_block_liveness(
                 *live |= added;
                 let queued = pending.get_mut(dest).ok_or_else(word_error)?;
                 if *queued == 0 {
-                    worklist.try_push(dest).map_err(|_| allocation())?;
+                    worklist.try_push(dest).map_err(|refused| allocation(refused.why))?;
                 }
                 *queued |= added;
             }
@@ -1710,7 +1734,7 @@ using alloc: Alloc<'_> {
     }
     let mut locals = scratch(
         Vec::try_from_elem(LocalState::default(), view.locals.len())
-            .map_err(|_| StageBError::Unsupported { statement: 0, operation: "local state allocation" })?,
+            .map_err(StageBError::allocation(0, "local state allocation"))?,
         alloc,
     );
     if let Some(roots) = hints.root_places {
@@ -1818,19 +1842,19 @@ using alloc: Alloc<'_> {
         }
         let affected = scratch(
             Vec::try_from_slice(flags.affected)
-                .map_err(|_| StageBError::Unsupported { statement: 0, operation: "drop range allocation" })?,
+                .map_err(StageBError::allocation(0, "drop range allocation"))?,
             alloc,
         );
         let places = scratch(
             Vec::try_from_slice(flags.places)
-                .map_err(|_| StageBError::Unsupported { statement: 0, operation: "drop place allocation" })?,
+                .map_err(StageBError::allocation(0, "drop place allocation"))?,
             alloc,
         );
         (affected, places)
     };
     let mut drop_slots = scratch(
         Vec::try_with_capacity(flag_places.len())
-            .map_err(|_| StageBError::Unsupported { statement: 0, operation: "drop slot allocation" })?,
+            .map_err(StageBError::allocation(0, "drop slot allocation"))?,
         alloc,
     );
     let has_region = matches!(plan, Some(plan) if plan.region.is_some());
@@ -1851,7 +1875,7 @@ using alloc: Alloc<'_> {
     });
     let mut blocks = scratch(
         Vec::try_with_capacity(view.blocks.len())
-            .map_err(|_| StageBError::Unsupported { statement: 0, operation: "block allocation" })?,
+            .map_err(StageBError::allocation(0, "block allocation"))?,
         alloc,
     );
     for block in view.blocks {
@@ -2161,11 +2185,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let param_capacity = param_locals.checked_mul(4).and_then(|n| n.checked_add(2))
             .ok_or_else(|| self.unsupported("entry parameter count"))?;
         let mut params = scratch(Vec::try_with_capacity(param_capacity)
-            .map_err(|_| self.unsupported("entry parameter allocation"))?, alloc);
+            .map_err(StageBError::allocation(self.statement, "entry parameter allocation"))?, alloc);
         let mut arguments = scratch(Vec::try_with_capacity(param_locals)
-            .map_err(|_| self.unsupported("entry argument allocation"))?, alloc);
+            .map_err(StageBError::allocation(self.statement, "entry argument allocation"))?, alloc);
         let mut ssa_candidates = scratch(Vec::try_with_capacity(self.view.locals.len())
-            .map_err(|_| self.unsupported("SSA candidate allocation"))?, alloc);
+            .map_err(StageBError::allocation(self.statement, "SSA candidate allocation"))?, alloc);
         let mut registers = CAbiRegisters::default();
         let mut va_list = None;
         let tracks_caller = self.cx.entry_tracks_caller();
@@ -2312,7 +2336,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 (Vec::new(), Vec::new(), 0)
             } else {
                 let mut ssa_locals = scratch(Vec::try_with_capacity(ssa_candidates.len())
-                    .map_err(|_| self.unsupported("SSA local allocation"))?, alloc);
+                    .map_err(StageBError::allocation(self.statement, "SSA local allocation"))?, alloc);
                 for &(index, _, _, _) in ssa_candidates.iter() {
                     ssa_locals.push(index);
                 }
@@ -2408,7 +2432,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 }
                 // Emit all block parameters before any instructions in the entry.
                 let mut received = scratch(Vec::try_with_capacity(arguments.len())
-                    .map_err(|_| self.unsupported("entry register allocation"))?, alloc);
+                    .map_err(StageBError::allocation(self.statement, "entry register allocation"))?, alloc);
                 for (index, &(_, pass, pad_gpr)) in arguments.iter().enumerate() {
                     if caller_location_at == Some(index) {
                         self.caller_location = Some(self.builder.param(Ty::PTR));
@@ -3799,9 +3823,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 let physical = values.get(tagged.clone()).ok_or(StageBError::Layout { ty: air_ty })?;
                 let logical = discriminants.get(tagged).ok_or(StageBError::Layout { ty: air_ty })?;
                 let mut comparisons = scratch(Vec::try_with_capacity(physical.len())
-                    .map_err(|_| StageBError::Unsupported {
-                        statement: self.statement, operation: "niche comparison allocation",
-                    })?, alloc);
+                    .map_err(StageBError::allocation(self.statement, "niche comparison allocation"))?, alloc);
                 for (index, (&bits, &value)) in (first_tagged..=last_tagged).zip(physical.iter().zip(logical)) {
                     if index != data_variant {
                         comparisons.push((bits, value));
@@ -3863,7 +3885,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             return Err(StageBError::Layout { ty });
         }
         let mut values = scratch(Vec::try_with_capacity(operands.len())
-            .map_err(|_| self.unsupported("aggregate operand allocation"))?, alloc);
+            .map_err(StageBError::allocation(self.statement, "aggregate operand allocation"))?, alloc);
         for &operand in operands {
             values.push(self.capture_value(operand)?);
         }
@@ -4295,7 +4317,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             return Err(StageBError::Witness { callee });
         };
         let mut values = scratch(Vec::try_with_capacity(captures.len())
-            .map_err(|_| self.unsupported("closure capture allocation"))?, alloc);
+            .map_err(StageBError::allocation(self.statement, "closure capture allocation"))?, alloc);
         for &operand in captures {
             values.push(self.capture_value(operand)?);
         }
@@ -4774,7 +4796,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 let after = self.builder.create_block(BlockKind::Normal);
                 let mut cases: LinearGuard<Vec<(u128, To<'_>)>, _> = scratch(
                     Vec::try_with_capacity(variants.len())
-                        .map_err(|_| self.unsupported("drop case allocation"))?,
+                        .map_err(StageBError::allocation(self.statement, "drop case allocation"))?,
                     alloc,
                 );
                 for variant in variants {
@@ -4887,7 +4909,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             return Ok(());
         }
         let mut suffix = scratch(Vec::try_with_capacity(steps.len() - 1)
-            .map_err(|_| self.unsupported("drop suffix allocation"))?, alloc);
+            .map_err(StageBError::allocation(self.statement, "drop suffix allocation"))?, alloc);
         for _ in 1..steps.len() {
             suffix.push((
                 self.builder.create_block(BlockKind::Cleanup),
@@ -5189,7 +5211,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 self.edge_args.clear();
                 self.case_ranges.clear();
                 self.case_ranges.try_reserve(cases_slice.len())
-                    .map_err(|_| self.unsupported("switch case range allocation"))?;
+                    .map_err(StageBError::allocation(self.statement, "switch case range allocation"))?;
                 self.append_edge_args(otherwise, liveness)?;
                 let default_end = self.edge_args.len();
                 for case in cases_slice {
@@ -5212,7 +5234,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     slots
                 } else {
                     large.try_reserve(cases_slice.len())
-                        .map_err(|_| self.unsupported("switch target allocation"))?;
+                        .map_err(StageBError::allocation(self.statement, "switch target allocation"))?;
                     for (value, body, range) in self.case_ranges.iter() {
                         let args = pool.get(range.clone()).ok_or_else(|| self.unsupported("switch edge range"))?;
                         large.push((*value, (*body, args)));

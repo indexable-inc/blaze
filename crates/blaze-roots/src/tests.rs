@@ -261,11 +261,19 @@ fn paths_have_one_spelling() {
     assert_eq!(RelPath::new("a/", 64), Err(PathError::EmptySegment));
     assert_eq!(RelPath::new("a/../b", 64), Err(PathError::DotSegment));
     assert_eq!(RelPath::new("abcd", 3), Err(PathError::TooLong { most: 3 }));
-    assert_eq!(RelPath::from_bytes(b"a\xff", 64), Err(PathError::NotUtf8));
+    let invalid = RelPath::from_bytes(b"a\xff", 64).map(|_| ());
+    assert!(matches!(invalid, Err(PathError::NotUtf8(cause)) if cause.valid_up_to() == 1 && cause.error_len() == Some(1)));
     let mut out = Vec::new_in(heap());
+    assert_eq!(normalize_into(b"a\xff", 64, &mut out), invalid);
+    assert_eq!(Mounts::NONE.resolve(b"a\xff", 64, &mut out).map(|_| ()), invalid.map_err(Unmounted::Path));
     assert_eq!(normalize_into(b"a/./b//c/../d", 64, &mut out), Ok(()));
     assert_eq!(out.as_slice(), b"a/b/d");
     assert_eq!(normalize_into(b"a/../..", 64, &mut out), Err(PathError::Escapes));
+    let mut refused = Vec::new_in(blaze_own::testing::FailAt::at(heap(), 0));
+    assert!(matches!(
+        normalize_into(b"a", 64, &mut refused),
+        Err(PathError::Memory(blaze_own::AllocFailure::Refused { .. }))
+    ));
 }
 
 #[test]

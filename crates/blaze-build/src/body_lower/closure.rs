@@ -2,7 +2,7 @@ use core::alloc::Allocator;
 
 use blaze_typeck::typed_body::{AirTy, BlockKind, CalleeId, Local, Operand, PlaceId, Proj};
 use blaze_own::{Alloc, cap::Vec};
-use blaze_typeck::env_fields::{Cover, Step, cover, use_path};
+use blaze_typeck::env_fields::{Cover, PathError, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};
 
 use super::{
@@ -46,7 +46,7 @@ using alloc: Alloc<'a> {
             .subst
             .ground
             .intern_list(&stored)
-            .map_err(|_| malformed("a closure environment type list"))?;
+            .map_err(BuildError::Erasure)?;
         let storage = self.new_type(PNode::Tuple(fields))?;
         let receiver = match which {
             FnTrait::Fn => self.new_type(PNode::Ref(Mutbl::Not, closure_pty))?,
@@ -79,7 +79,7 @@ using alloc: Alloc<'a> {
                 .ground
                 .view()
                 .list(sig_items)
-                .map_err(|_| malformed("a closure's signature types outside the ground table"))?;
+                .map_err(BuildError::Erasure)?;
             let (_, inputs) = list.split_last().ok_or(malformed("a closure signature without its output"))?;
             if inputs.len() != pats.len() {
                 return Err(malformed("a closure's signature arity does not match its parameters"));
@@ -171,16 +171,16 @@ using alloc: Alloc<'a> {
         if self.work.0.capture_fields.is_empty() {
             return Ok(None);
         }
-        let Some(path) = use_path(self.body, self.checked, expr, adjusted).map_err(|_| {
-            self.unsupported(expr, "an AIR upvar place with an invalid projection path")
-        })?
-        else {
+        let projection_error = |error| match error {
+            PathError::TooDeep => self.unsupported(expr, "a capture exceeding the projection depth limit"),
+            PathError::NoFieldRow(field) => self.unsupported(field, "a captured field without a field row"),
+            PathError::Malformed(at) => self.unsupported(at, "a malformed capture projection"),
+        };
+        let Some(path) = use_path(self.body, self.checked, expr, adjusted).map_err(projection_error)? else {
             return Ok(None);
         };
         let path = match field {
-            Some(step) => path.with_step(step).map_err(|_| {
-                self.unsupported(expr, "an AIR upvar place with an invalid projection path")
-            })?,
+            Some(step) => path.with_step(step).map_err(projection_error)?,
             None => path,
         };
         let capture = |index: usize| self.work.0.captures.get(index).ok_or(malformed("an AIR closure capture index"));

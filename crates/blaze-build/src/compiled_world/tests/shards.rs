@@ -303,7 +303,8 @@ fn bad_reloc_bytes_never_publish_a_mount() {
     let actual = VerifiedRelocWorld::mount_verified(&bytes).unwrap().content_id();
     let mut damaged = bytes.clone();
     *damaged.last_mut().unwrap() ^= 1;
-    let signed = writer().encode_signed(Global, |_| [1; 64]).unwrap();
+    let alloc = blaze_own::Alloc::global();
+    let signed = crate::guarded::scratch(writer().encode_signed(alloc, |_| [1; 64]).unwrap(), alloc);
     let mut mounts = ShardMountSet::new_in(Global);
     assert_eq!(
         mounts.mount_reloc_bytes(actual, &damaged),
@@ -334,7 +335,7 @@ fn mixed_mounts_keep_world_ordinals_and_api_visibility_separate() {
         code: &[],
         ..writer()
     }
-    .encode(Global)
+    .fixture_bytes()
     .unwrap();
     let empty_view = VerifiedRelocWorld::mount_verified(&empty).unwrap();
     let bytes = reloc_fixture();
@@ -352,7 +353,7 @@ fn mixed_mounts_keep_world_ordinals_and_api_visibility_separate() {
         code: &[],
         ..base
     }
-    .encode(Global)
+    .fixture_bytes()
     .unwrap();
     let second = VerifiedRelocWorld::mount_verified(&changed).unwrap();
     let api = CrateShardSplit::build_in(

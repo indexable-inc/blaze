@@ -146,6 +146,7 @@ impl<A: core::alloc::Allocator + Copy> ShardSet<A> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorldFormatError {
+    Allocation(blaze_own::AllocFailure),
     Manifest(ManifestError),
     Invalid(&'static str),
     Overflow(&'static str),
@@ -156,6 +157,7 @@ pub enum WorldFormatError {
 impl fmt::Display for WorldFormatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation(error) => error.fmt(f),
             Self::Manifest(error) => error.fmt(f),
             Self::Invalid(field) => write!(f, "invalid {field}"),
             Self::Overflow(field) => write!(f, "{field} overflow"),
@@ -168,6 +170,15 @@ impl fmt::Display for WorldFormatError {
 impl core::error::Error for WorldFormatError {}
 
 type WorldResult<T> = core::result::Result<T, WorldFormatError>;
+
+// Stable TryReserveError has no kind accessor. An exact reservation
+// can fail only on layout overflow or allocator refusal.
+fn reserve_failure<T>(count: usize, what: &'static str) -> WorldFormatError {
+    match core::alloc::Layout::array::<T>(count) {
+        Ok(layout) => WorldFormatError::Allocation(blaze_own::AllocFailure::Refused { what, layout }),
+        Err(_) => WorldFormatError::Overflow(what),
+    }
+}
 
 /// Borrow a fixed-width wire field and the unconsumed suffix.
 fn split_field<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {

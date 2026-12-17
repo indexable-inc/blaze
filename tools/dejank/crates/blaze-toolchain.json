@@ -77,6 +77,17 @@
         "crates/blaze-toolchain/src/shelf.rs",
         "crates/blaze-toolchain/src/side.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H393",
+      "severity": "P2",
+      "summary": "Preserve UTF-8 and allocation failures during manifest and module discovery",
+      "mechanism": "Validate the string table once and check every field boundary. Keep Utf8Error in RecordRefused and ImpliedRefused and retain AllocFailure with the source line during module scanning.",
+      "files": [
+        "crates/blaze-toolchain/src/implied.rs",
+        "crates/blaze-toolchain/src/record.rs"
+      ]
     }
   ],
   "open": [],
@@ -94,6 +105,7 @@
     "H262 reviewed source only. Manifest targets and cfg rows have validated order. Implied dependency traversal uses ordered sets for membership and follows the source queue. The allow attribute occurs only in fixture text. The unsafe_code forbid remains intact. No compilation or tests ran.",
     "H292 reviewed source through #4144, including tests in src. ToolchainUnit and Sysroot fields match #4125. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
     "H325 reviewed production source against all six safety guarantees. Checked manifest fields, rows, strings, role slots and pack footers, removed is_some_and and unchecked implied-cfg indexing, and matched finite variants explicitly. Module paths, discovery queues and the brace stack now propagate allocation failures. The diagnostic path is empty if allocating the root name itself fails. Hex uses TextHead<64>, PINNED is checked at compile time, and triple collection uses fallible allocation and deduplication. ToolchainView::krate returns an invalid row (index u32::MAX, pack kind zero) for an out-of-range index. The inline crate_index_cannot_address_another_table test checks a valid row and rejects the sentinel pack kind at crate_count and u32::MAX. No compilation or tests ran.",
-    "H353 reviewed production source only. Exposed the existing Role and ImplicitSysroot record byte encoders for world keys and let the diagnostic guard coerce its release function. No legacy vectors or production numeric or pointer casts found. No compilation or tests ran."
+    "H353 reviewed production source only. Exposed the existing Role and ImplicitSysroot record byte encoders for world keys and let the diagnostic guard coerce its release function. No legacy vectors or production numeric or pointer casts found. No compilation or tests ran.",
+    "H393 found no external exhaustive matches on the extended errors, legacy containers or panicking public APIs. Macro and allow examples occur only in comments or fixture text. No blaze-std dependency. Added malformed UTF-8 and split-character coverage. Static review only."
   ]
 }

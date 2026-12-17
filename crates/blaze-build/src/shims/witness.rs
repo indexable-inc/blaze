@@ -72,14 +72,16 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         if adt.kind != AdtKind::Enum {
             return self.witness_same_layout(concrete, erased);
         }
-        let mut erased_args = Vec::new_in(self.alloc);
-        erased_args.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(args)
-                .map_err(|_| self.malformed("erased enum arguments past the type table"))?,
-        );
+        let mut erased_args = scratch_vec(CapVec::new(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            erased_args.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(args)
+                    .map_err(BuildError::Erasure)?,
+            );
+        }
         let mut payload_info = [(false, false, None); 2];
         for (variant, (witness, empty, field_type)) in [a, b].into_iter().zip(&mut payload_info) {
             let fields = crate::checked_lookup::list(adt.fields, variant.fields)
@@ -144,14 +146,16 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         let PNode::Adt(_, args) = self.node(concrete)? else {
             return Err(self.malformed("a witness enum without a concrete ADT"));
         };
-        let mut concrete_args = Vec::new_in(self.alloc);
-        concrete_args.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(args)
-                .map_err(|_| self.malformed("concrete enum arguments past the type table"))?,
-        );
+        let mut concrete_args = scratch_vec(CapVec::new(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            concrete_args.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(args)
+                    .map_err(BuildError::Erasure)?,
+            );
+        }
         let layout = self.layout(concrete)?;
         let mut payloads = [Payload { size: 0, align: 0, offset: 0 }; 2];
         for (index, ((_, _, field), payload)) in (0u32..).zip(payload_info.into_iter().zip(&mut payloads)) {
@@ -316,26 +320,29 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                 what: "a non-Rust or variadic witness trampoline",
             });
         }
-        let mut erased_args = Vec::new_in(self.alloc);
-        erased_args.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(erased.erased_args)
-                .map_err(|_| self.malformed("witness body arguments past the type table"))?,
-        );
-        let mut inputs = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
-        let mut own_passes = Vec::with_capacity_in(sig.inputs.len() + 1, self.alloc);
-        let mut callee_passes =
-            Vec::with_capacity_in(sig.inputs.len() + 1 + tables.len(), self.alloc);
+        let mut erased_args = scratch_vec(CapVec::new(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            erased_args.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(erased.erased_args)
+                    .map_err(BuildError::Erasure)?,
+            );
+        }
+        let mut inputs = shim_scratch(sig.inputs.len(), self.subst.scratch);
+        let mut own_passes = shim_scratch(sig.inputs.len() + 1, self.subst.scratch);
+        let mut callee_passes = shim_scratch(sig.inputs.len() + 1 + tables.len(), self.subst.scratch);
         for ty in sig.call_inputs() {
             let concrete = self.ground_sig(sig.types, ty)?;
             let layout = self.layout(concrete)?;
             let pass = self.pass_of(concrete)?;
             let adapt = self.adapt_pass(sig.types, ty, concrete, &erased_args)?;
-            inputs.push((layout, pass, adapt));
-            own_passes.push(pass);
-            callee_passes.push(adapt.body_pass(pass));
+            with alloc = self.subst.scratch {
+                inputs.push((layout, pass, adapt));
+                own_passes.push(pass);
+                callee_passes.push(adapt.body_pass(pass));
+            }
         }
         let output = self.ground_sig(sig.types, sig.output)?;
         let output_layout = self.layout(output)?;
@@ -345,17 +352,20 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
             .subst
             .ground
             .intern_list(self.subst.args)
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let tracked = sig.tracks_caller()
             || self.adts.using_caps(Instance { item: owner, args }, self.subst.ground)?.tracks_caller();
         if tracked {
-            own_passes.push(POINTER);
-            callee_passes.push(POINTER);
+            with alloc = self.subst.scratch {
+                own_passes.push(POINTER);
+                callee_passes.push(POINTER);
+            }
         }
-        callee_passes.extend(tables.iter().map(|_| POINTER));
+        with alloc = self.subst.scratch { callee_passes.extend_from_iter(tables.iter().map(|_| POINTER)); }
         let (callee_params, callee_rets) =
-            abi::sig_of_in(&callee_passes, output_adapt.body_pass(output_pass), self.alloc);
-        let mut values = self.begin_signature(&own_passes, output_pass);
+            abi::sig_scratch(&callee_passes, &[], output_adapt.body_pass(output_pass), self.subst.scratch);
+        let registers = self.begin_signature(&own_passes, output_pass);
+        let mut values = registers.0.iter().copied();
         let mut attrs = self.adts.fn_attrs(owner);
         if self.adts.nounwind(owner) == Some(true) {
             attrs.0 |= FnAttrs::NOUNWIND;
@@ -386,10 +396,10 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
             Adapt::Enum(bridge) => Some(self.witness_enum_buffer(bridge)),
             Adapt::Indirect | Adapt::Unchanged => concrete_result,
         };
-        let mut call_args = Vec::with_capacity_in(callee_params.len(), self.alloc);
-        call_args.extend(erased_result);
+        let mut call_args = shim_scratch(callee_params.0.len(), self.subst.scratch);
+        with alloc = self.subst.scratch { call_args.extend_from_iter(erased_result); }
         let mut needs_frame = caller_sret != erased_result;
-        for (layout, pass, adapt) in inputs {
+        for &(layout, pass, adapt) in inputs.iter() {
             if matches!(adapt, Adapt::Unchanged) {
                 let words = match pass {
                     Pass::Ignore => 0,
@@ -399,9 +409,11 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                     Pass::Hfa { count, .. } => u32::from(count),
                 };
                 for _ in 0..words {
-                    call_args.push(values.next().ok_or(
-                        self.malformed("a witness trampoline missing a passthrough argument"),
-                    )?);
+                    with alloc = self.subst.scratch {
+                        call_args.push(values.next().ok_or(
+                            self.malformed("a witness trampoline missing a passthrough argument"),
+                        )?);
+                    }
                 }
             } else {
                 let value = self.take_param(layout, pass, &mut values)?;
@@ -415,26 +427,28 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                     }
                     Adapt::Indirect | Adapt::Unchanged => concrete,
                 };
-                call_args.push(erased);
+                with alloc = self.subst.scratch { call_args.push(erased); }
                 needs_frame |=
                     !matches!(pass, Pass::Ref | Pass::Memory { .. }) || erased != concrete;
             }
         }
         if tracked {
-            call_args.push(values.next().ok_or(
-                self.malformed("a tracked witness trampoline without its location parameter"),
-            )?);
+            with alloc = self.subst.scratch {
+                call_args.push(values.next().ok_or(
+                    self.malformed("a tracked witness trampoline without its location parameter"),
+                )?);
+            }
         }
         if values.next().is_some() {
             return Err(self.malformed("unused witness trampoline parameters"));
         }
         for &table in tables {
-            call_args.push(self.witness_table(table)?);
+            with alloc = self.subst.scratch { call_args.push(self.witness_table(table)?); }
         }
-        let callee_sig = self.b.sig(Conv::C, Variadic::No, &callee_params, &callee_rets);
+        let callee_sig = self.b.sig(Conv::C, Variadic::No, &callee_params.0, &callee_rets.0);
         let callee_ref = self.func_ref(target)?;
         let (mut integer_words, mut float_words) = (0usize, 0usize);
-        for param in &callee_params {
+        for param in callee_params.0.iter() {
             if param.kind == ParamKind::Sret {
                 continue;
             }

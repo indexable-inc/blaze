@@ -474,10 +474,7 @@ impl LayoutFacts for FxAdts<'_> {
                 .ok_or(BuildError::Projection { trait_, name });
         }
         if name == Name::of("Output") && (trait_ == self.w.into_future_tr || trait_ == self.w.future) {
-            return ground
-                .intern(PNode::Uint(UintTy::U64))
-                .map(crate::NormStep::Reduced)
-                .map_err(|_| BuildError::Malformed { what: "the ground table is full" });
+            return ground.intern(PNode::Uint(UintTy::U64)).map(crate::NormStep::Reduced).map_err(BuildError::Erasure);
         }
         Err(BuildError::Projection { trait_, name })
     }

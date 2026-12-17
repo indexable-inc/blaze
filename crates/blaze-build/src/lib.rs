@@ -1208,7 +1208,7 @@ impl UbChecks {
 /// Why a body was not built.
 #[derive(Debug)]
 pub enum BuildError {
-    /// Projecting the checked body into executable form failed.
+    /// Executable projection or access to its checked types failed.
     Erasure(blaze_typeck::CheckError),
     /// Stage A failed its structural verifier.
     AirBody(blaze_typeck::typed_body::BodyError),
@@ -1469,7 +1469,7 @@ pub struct BuiltCoroutine<A: Allocator> {
     /// `LayoutFacts::coroutine_niche` answers from, kept beside `state`.
     pub niche: StateNiche,
     #[cfg(all(test, target_arch = "aarch64"))]
-    pub(crate) slot_locals: Vec<(u32, blaze_typeck::typed_body::Local), A>,
+    pub(crate) slot_locals: alloc::boxed::Box<[(u32, blaze_typeck::typed_body::Local)], A>,
 }
 
 impl BuildError {
@@ -1523,7 +1523,7 @@ impl fmt::Display for BuildError {
             BuildError::MalformedField { adt, field, what } => {
                 write!(f, "malformed type in field {field} of ADT {:#x}: {what}", adt.0)
             }
-            BuildError::Erasure(error) => write!(f, "executable projection failed {error:?}"),
+            BuildError::Erasure(error) => write!(f, "executable lowering failed {error:?}"),
             BuildError::Diagnostics { count } => write!(f, "the body has {count} type errors"),
             BuildError::NoLiteralValue { expr } => {
                 write!(
@@ -1964,14 +1964,11 @@ pub fn build_closure<A: Allocator + Copy>(
         });
     }
     if which > facts.kind {
-        let full = |_| BuildError::Malformed { what: "the closure instance type table is full" };
-        let args = subst.ground.intern_list(subst.args).map_err(full)?;
+        let args = subst.ground.intern_list(subst.args).map_err(BuildError::Erasure)?;
         let ty = subst
             .ground
             .intern(blaze_typeck::PNode::Closure { owner: body.owner, ordinal, args })
-            .map_err(|_| BuildError::Malformed {
-                what: "the closure instance type table is full",
-            })?;
+            .map_err(BuildError::Erasure)?;
         return shims::build_closure_shim(ty, which, subst, adts, alloc);
     }
     let air = body_lower::lower_closure_direct(&exec, closure, which, subst, adts, alloc)?;
@@ -2125,15 +2122,14 @@ pub fn build_builtin_fn_ptr<A: Allocator + Copy>(
 /// [`InstanceKey`] it makes the record's key ([`vtable::record_key`]; codegen.md, "Trait
 /// objects: vtables and dynamic calls"): an edit to a trait changes the key of exactly the
 /// functions whose slot or word moved.
-pub fn object_reads<A: Allocator + Copy>(
+pub fn object_reads(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
-    alloc: A,
-) -> Result<Vec<vtable::ObjectRead, A>, BuildError> {
+) -> Result<blaze_own::cap::Vec<vtable::ObjectRead>, BuildError> using alloc: blaze_own::Alloc<'_> {
     let exec = crate::exec_body(body, checked, subst.scratch)?;
-    object_reads::read(&exec.body(), exec.checked(), subst, adts, alloc)
+    object_reads::read(&exec.body(), exec.checked(), subst, adts)
 }
 
 /// Builds the instance `subst` names of the `drop_in_place` lang fn as the drop glue of its

@@ -65,6 +65,18 @@
         "crates/blaze-roots/src/mounts.rs",
         "crates/blaze-roots/src/roots.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H393",
+      "severity": "P1",
+      "summary": "Preserve path UTF-8 and buffer allocation errors",
+      "mechanism": "PathError carries Utf8Error and AllocFailure. Normalization and mount resolution now use fallible slice appends. Tests cover the bad byte offset and refused growth.",
+      "files": [
+        "crates/blaze-roots/src/mounts.rs",
+        "crates/blaze-roots/src/path.rs",
+        "crates/blaze-roots/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -82,6 +94,7 @@
     "H262 reviewed source only. Root listings sort by root, path and sight before hashing. Directory validation rejects unordered names and duplicates. The unsafe_code forbid remains intact. No compilation or tests ran.",
     "H292 reviewed source through #4144, including tests in src. The blaze_glob calls match their signatures. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
     "H325 reviewed production source through #4160 against all six safety rules. Replaced ten is_some_and calls with map_or(false, ...), checked mount and read-list lookups, and kept the refused row alongside the full list. The unsafe_code forbid remains intact. No requested Stage-0 calls remain. No compilation or tests ran.",
-    "H353 reviewed production source only. Removed the private vector type requirement from push_segments in path.rs and adapted mounts.rs. Both public APIs still write directly into caller-owned buffers. No private vector allocation or numeric or pointer cast required migration. No compilation or tests ran."
+    "H353 reviewed production source only. Removed the private vector type requirement from push_segments in path.rs and adapted mounts.rs. Both public APIs still write directly into caller-owned buffers. No private vector allocation or numeric or pointer cast required migration. No compilation or tests ran.",
+    "H393 kept normalize_into and Mounts::resolve vector signatures for blaze-std and blaze-proc-macro. blaze-std also matches SbplError::OutOfMemory exhaustively. No macros, allow attributes or blaze-std dependency. Static review only."
   ]
 }

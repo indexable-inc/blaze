@@ -37,7 +37,7 @@ use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::coroutine::{CoroutineError, StateLayout};
 use blaze_lir::func::{Conv, RefKind, SlotKind};
 use blaze_lir::{BlockKind, Builder, Flags, Op, Ty};
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, AllocFailure, Erased};
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{
@@ -164,13 +164,13 @@ pub fn identity(
     owner_args: List,
 ) -> Result<PTy, BuildError> {
     out.intern(PNode::Coroutine { owner, ordinal, args: owner_args })
-        .map_err(|_| BuildError::Malformed { what: "the ground table is full" })
+        .map_err(BuildError::Erasure)
 }
 
 /// Ground type `ty` as a coroutine, or `None`: another type. (A future still named by its
 /// expression never reaches a ground table: `ground` refuses it.)
 pub fn coroutine_of(ground: PTys<'_>, ty: PTy) -> Option<CoroutineOf> {
-    let PNode::Coroutine { owner, ordinal, args } = ground.node(ty).ok()? else { return None };
+    let PNode::Coroutine { owner, ordinal, args } = ground.get(ty).copied()? else { return None };
     Some(CoroutineOf { owner, owner_args: args, ordinal })
 }
 
@@ -198,18 +198,16 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     let items = adts
         .async_items()
         .ok_or(BuildError::NoLangFn { expr: Some(expr), name: "Poll and Pin" })?;
-    let output = checked
-        .expr_ty
-        .get(expr.ix())
-        .and_then(|&ty| {
-            let PNode::Future(_, output, _) = checked.types.view().node(ty).ok()? else { return None };
-            Some(output)
-        })
-        .ok_or(BuildError::Unsupported {
+    let ty = checked.expr_ty.get(expr.ix()).ok_or(BuildError::Malformed {
+        what: "an async block missing its checked type",
+    })?;
+    let PNode::Future(_, output, _) = checked.types.view().node(*ty).map_err(BuildError::Erasure)? else {
+        return Err(BuildError::Unsupported {
             expr,
             what: "an AIR coroutine without its checked future output type",
-        })?;
-    let owner_args = subst.ground.intern_list(subst.args).map_err(|_| full_ground())?;
+        });
+    };
+    let owner_args = subst.ground.intern_list(subst.args).map_err(BuildError::Erasure)?;
     let coro_ty = identity(subst.ground, body.owner, ordinal, owner_args)?;
     let ReadyCoroutine {
         air,
@@ -233,7 +231,6 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         adts,
         alloc,
     )?;
-    let _ = core::any::type_name::<A>();
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
     let local_identities = scratch_vec(local_identities, scratch);
@@ -362,7 +359,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         flag_offsets: &flag_offsets,
         rest_bases: &rest_bases,
     });
-    let mut slot_locals: std::vec::Vec<(u32, Local), A> = std::vec::Vec::new_in(alloc);
+    let mut slot_locals = scratch_vec(CapVec::<(u32, Local)>::new(), scratch);
     let coroutine = AirCoroutine { ty: state_pointer, plan };
     let result = match stage {
         Stage::Direct => direct.build(
@@ -374,7 +371,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
             let (air, _) = blaze_own::LinearGuard::dismiss(air);
             let owned = guard(air.into_owned(scratch)?, scratch);
             crate::body_layout::build_owned_coroutine(
-                &owned.0, subst, adts, coroutine, slot_map, &mut slot_locals, alloc,
+                &owned.0, subst, adts, coroutine, slot_map, &mut slot_locals, scratch, alloc,
             )
         }
     };
@@ -419,12 +416,8 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     Ok(BuiltCoroutine {
         poll, resume, drop, state, niche,
         #[cfg(all(test, target_arch = "aarch64"))]
-        slot_locals,
+        slot_locals: slot_locals.as_slice().to_vec_in(alloc).into_boxed_slice(),
     })
-}
-
-fn full_ground() -> BuildError {
-    BuildError::Malformed { what: "the coroutine's ground type table is full" }
 }
 
 fn build_poll_entry<A: Allocator + Copy>(
@@ -438,9 +431,9 @@ fn build_poll_entry<A: Allocator + Copy>(
     let receiver = subst
         .ground
         .intern(PNode::Ref(blaze_typeck::Mutbl::Mut, coroutine))
-        .map_err(|_| full_ground())?;
-    let args = subst.ground.intern_list(&[receiver]).map_err(|_| full_ground())?;
-    let pin = subst.ground.intern(PNode::Adt(items.pin, args)).map_err(|_| full_ground())?;
+        .map_err(BuildError::Erasure)?;
+    let args = subst.ground.intern_list(&[receiver]).map_err(BuildError::Erasure)?;
+    let pin = subst.ground.intern(PNode::Adt(items.pin, args)).map_err(BuildError::Erasure)?;
     let mut layouts = Layouts::new_in(alloc);
     let mut cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch: subst.scratch };
     let pin_id = layouts.of(pin, &mut cx).map_err(crate::shims::layout_error)?;
@@ -458,9 +451,9 @@ fn build_poll_entry<A: Allocator + Copy>(
             BuildError::UnsupportedSig { what: "a Pin receiver without its state pointer field" },
         )?;
     let context = Pass::Scalar { ty: Ty::PTR, ext: blaze_lir::func::Ext::None, agg: false };
-    let (params, returns) = abi::sig_of_in(&[pin_pass, context], poll_pass, alloc);
+    let (params, returns) = abi::sig_scratch(&[pin_pass, context], &[], poll_pass, cx.scratch);
     let mut builder = Builder::new_in(u32::from(layouts.ptr_bytes()) * 8, alloc);
-    let sig = builder.sig(Conv::C, Variadic::No, &params, &returns);
+    let sig = builder.sig(Conv::C, Variadic::No, &params.0, &returns.0);
     builder.set_signature(sig);
     let entry = builder.create_block(BlockKind::Normal);
     builder.begin(entry);
@@ -511,7 +504,7 @@ fn build_poll_entry<A: Allocator + Copy>(
             });
         }
     }
-    let args = cx.ground.intern_list(&[coroutine]).map_err(|_| full_ground())?;
+    let args = cx.ground.intern_list(&[coroutine]).map_err(BuildError::Erasure)?;
     let mut refs = std::vec::Vec::new_in(alloc);
     refs.push(Instance { item: items.resume, args });
     Ok(Built {
@@ -582,7 +575,6 @@ pub fn coroutine_facts(
 ) -> Result<(PTy, PTy), BuildError> {
     let body = &exec.body();
     let checked = exec.checked();
-    let full = |_| BuildError::Malformed { what: "a coroutine's facts table is full" };
     let e = coroutine_expr(exec, ordinal).ok_or(BuildError::Malformed {
         what: "a coroutine ordinal missing from its owner body",
     })?;
@@ -590,11 +582,14 @@ pub fn coroutine_facts(
         what: "a coroutine generic count outside the address space",
     })?;
     let mut params = scratch_vec(CapVec::<PTy>::new(), scratch);
-    with alloc = scratch { params.try_reserve_exact(count) }.map_err(|_| BuildError::Malformed {
-        what: "a coroutine generic table too large to allocate",
+    with alloc = scratch { params.try_reserve_exact(count) }.map_err(|cause| BuildError::Malformed {
+        what: match cause {
+            AllocFailure::CapacityOverflow { .. } => "a coroutine generic table exceeding host capacity",
+            AllocFailure::Refused { .. } => "allocation refused for the coroutine generic table",
+        },
     })?;
     for i in 0..generics {
-        with alloc = scratch { params.push(out.intern(PNode::Param(i)).map_err(full)?); }
+        with alloc = scratch { params.push(out.intern(PNode::Param(i)).map_err(BuildError::Erasure)?); }
     }
     let from = checked.types.view();
     if let Some(row) = ordinal.checked_sub(CLOSURE_BASE) {
@@ -611,24 +606,22 @@ pub fn coroutine_facts(
             .column::<2>()
             .get(row)
             .ok_or(BuildError::Malformed { what: "an async closure without a signature" })?;
-        let Ok(PNode::FnPtr(sig_l, _)) = from.node(sig) else {
+        let PNode::FnPtr(sig_l, _) = from.node(sig).map_err(BuildError::Erasure)? else {
             return Err(BuildError::Malformed {
                 what: "an async closure whose signature is not a fn pointer",
             });
         };
-        let all = from.list(sig_l).map_err(|_| BuildError::Malformed {
-            what: "an async closure signature list past the table",
-        })?;
+        let all = from.list(sig_l).map_err(BuildError::Erasure)?;
         let (&ret, inputs) = all
             .split_last()
             .ok_or(BuildError::Malformed { what: "an async closure signature with no output" })?;
-        let out_ty = if let Ok(PNode::Future(_, out, _)) = from.node(ret) { out } else { ret };
+        let out_ty = if let PNode::Future(_, out, _) = from.node(ret).map_err(BuildError::Erasure)? { out } else { ret };
         let output = crate::copy_written(from, out_ty, &params, body, out, scratch)?;
         let cap_env = crate::layout::environment(body, checked, e, &params, out, scratch)?;
         let env = if inputs.is_empty() {
             cap_env
         } else {
-            let Ok(PNode::Tuple(cap_list)) = out.view().node(cap_env) else {
+            let PNode::Tuple(cap_list) = out.view().node(cap_env).map_err(BuildError::Erasure)? else {
                 return Err(BuildError::Malformed {
                     what: "a closure environment that is not a tuple",
                 });
@@ -636,20 +629,23 @@ pub fn coroutine_facts(
             let cap_elems = out
                 .view()
                 .list(cap_list)
-                .map_err(|_| BuildError::Malformed { what: "a capture list past the table" })?;
+                .map_err(BuildError::Erasure)?;
             let count = cap_elems.len().checked_add(inputs.len()).ok_or(BuildError::Malformed {
                 what: "a coroutine environment field count outside the address space",
             })?;
             let mut fields = scratch_vec(CapVec::<PTy>::new(), scratch);
-            with alloc = scratch { fields.try_reserve_exact(count) }.map_err(|_| BuildError::Malformed {
-                what: "a coroutine environment too large to allocate",
+            with alloc = scratch { fields.try_reserve_exact(count) }.map_err(|cause| BuildError::Malformed {
+                what: match cause {
+                    AllocFailure::CapacityOverflow { .. } => "a coroutine environment exceeding host capacity",
+                    AllocFailure::Refused { .. } => "allocation refused for the coroutine environment",
+                },
             })?;
             with alloc = scratch { fields.extend_from_slice(cap_elems); }
             for &inp in inputs {
                 with alloc = scratch { fields.push(crate::copy_written(from, inp, &params, body, out, scratch)?); }
             }
-            let list = out.intern_list(&fields).map_err(full)?;
-            out.intern(PNode::Tuple(list)).map_err(full)?
+            let list = out.intern_list(&fields).map_err(BuildError::Erasure)?;
+            out.intern(PNode::Tuple(list)).map_err(BuildError::Erasure)?
         };
         return Ok((env, output));
     }
@@ -657,7 +653,7 @@ pub fn coroutine_facts(
         .expr_ty
         .get(e.ix())
         .ok_or(BuildError::Malformed { what: "an async block without a type" })?;
-    let Ok(PNode::Future(_, output, _)) = from.node(t) else {
+    let PNode::Future(_, output, _) = from.node(t).map_err(BuildError::Erasure)? else {
         return Err(BuildError::Malformed { what: "an async block whose type is not a future" });
     };
     // As written (`copy_written`): an output or an upvar of `impl Trait`, projection or

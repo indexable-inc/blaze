@@ -44,7 +44,6 @@ use blaze_typeck::{
     Adt, BinOp, BodyView, Checked, Expr, ExprId, InferCtx, IntTy, ItemKey, LangItem, Needs, Outcome, PNode, PTy, PortableTys, UintTy, UnOp,
 };
 
-use super::run_native_with;
 use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
 use crate::{Abi, Adts, Built, PanicConst, Planted, Subst};
 
@@ -359,31 +358,22 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
 }
 
-/// The child's status when it returned a value; an entry point's is `PANICKED + its index`;
-/// `BROKE` when the run itself panicked.
+/// The child's status when it returned a value.
 const RETURNED: i32 = 0;
+/// An entry point exits with `PANICKED + its index`.
 const PANICKED: i32 = 10;
-const BROKE: i32 = 99;
 
-macro_rules! host_panics {
-    ($($name:ident = $at:expr,)+) => {
-        $(
-            /// An entry point on the host: ends the child with its own status.
-            #[expect(unsafe_code, reason = "exit the forked test child with its panic status")]
-            extern "C" fn $name() {
-                // SAFETY: only ever called in the forked child (`run`), which has nothing to flush.
-                unsafe { _exit(PANICKED + $at) }
-            }
-        )+
-        /// The host fns, in [`PanicConst::ALL`]'s order.
-        const HOSTS: [extern "C" fn(); 10] = [$($name),+];
-    };
+#[expect(unsafe_code, reason = "exit the forked test child with its panic status")]
+extern "C" fn host_panic<const INDEX: i32>() {
+    // SAFETY: only ever called in the forked child (`run`), which has nothing to flush.
+    unsafe { _exit(PANICKED + INDEX) }
 }
 
-host_panics! {
-    host_add = 0, host_sub = 1, host_mul = 2, host_div = 3, host_rem = 4,
-    host_neg = 5, host_shr = 6, host_shl = 7, host_div_zero = 8, host_rem_zero = 9,
-}
+/// The host fns, in [`PanicConst::ALL`]'s order.
+const HOSTS: [extern "C" fn(); PanicConst::ALL.len()] = [
+    host_panic::<0>, host_panic::<1>, host_panic::<2>, host_panic::<3>, host_panic::<4>,
+    host_panic::<5>, host_panic::<6>, host_panic::<7>, host_panic::<8>, host_panic::<9>,
+];
 
 /// How a case is built: overflow checks on or off, what is planted, and how many lets come
 /// before the operands ([`main_body`]).
@@ -447,11 +437,16 @@ fn run(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<En
     if waited != pid || status & 0x7f != 0 {
         return Err(format!("the child ended by signal {} (wait gave {waited})", status & 0x7f));
     }
-    match (status >> 8) & 0xff {
-        RETURNED if got == 8 => Ok(End::Value(i64::from_le_bytes(bytes))),
-        code if (PANICKED..PANICKED + 10).contains(&code) => Ok(End::Panic(PanicConst::ALL[(code - PANICKED) as usize])),
-        code => Err(format!("the child ended with status {code} (read {got} bytes)")),
+    let code = (status >> 8) & 0xff;
+    if code == RETURNED && got == 8 {
+        return Ok(End::Value(i64::from_le_bytes(bytes)));
     }
+    if let Ok(index) = usize::try_from(code - PANICKED) {
+        if let Some(&panic) = PanicConst::ALL.get(index) {
+            return Ok(End::Panic(panic));
+        }
+    }
+    Err(format!("the child ended with status {code} (read {got} bytes)"))
 }
 
 /// The words of the oracle's finding (`blaze_sim::control` looks for them).

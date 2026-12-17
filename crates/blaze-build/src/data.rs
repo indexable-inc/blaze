@@ -32,6 +32,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_own::{AllocFailure, Erased, cap::Vec as CapVec};
 use blaze_typeck::ItemKey;
 
 use crate::InstanceKey;
@@ -93,6 +94,7 @@ pub enum DataError {
     Twice { static_: ItemKey },
     /// The image passed 4 GiB.
     TooLarge,
+    Memory(AllocFailure),
     /// Placement found no address for a fn instance a static points to.
     NoFn { key: InstanceKey },
     /// Invalid placement, address range or relocation metadata.
@@ -112,6 +114,7 @@ impl fmt::Display for DataError {
             DataError::Local { alloc, target } => write!(f, "allocation {alloc}: a relocation to allocation {target}, which the record lacks"),
             DataError::NoStatic { static_ } => write!(f, "a relocation to static {:#x}, which the program does not place", static_.0),
             DataError::Twice { static_ } => write!(f, "static {:#x} has two records", static_.0),
+            DataError::Memory(error) => write!(f, "static image: {error}"),
             DataError::TooLarge => write!(f, "the statics' image passes 4 GiB"),
             DataError::NoFn { key } => write!(f, "a static points to fn instance {:?}, which placement has no address for", key.0),
             DataError::Placement => write!(f, "invalid static image length, alignment, address range or relocation"),
@@ -121,6 +124,25 @@ impl fmt::Display for DataError {
 }
 
 impl core::error::Error for DataError {}
+
+impl DataError {
+    /// Lowering diagnostics whose public format only carries a static description.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "a missing allocation",
+            Self::Align { .. } => "an invalid allocation alignment",
+            Self::Reloc { .. } => "an invalid relocation span or order",
+            Self::Local { .. } => "a relocation to a missing allocation",
+            Self::NoStatic { .. } => "a relocation to a missing static",
+            Self::Twice { .. } => "duplicate static records",
+            Self::TooLarge => "a static image past 4 GiB",
+            Self::Memory(_) => "a static image allocation failure",
+            Self::NoFn { .. } => "an unplaced function",
+            Self::Placement => "invalid static placement",
+            Self::NoVtable { .. } => "an unplaced vtable",
+        }
+    }
+}
 
 impl<A: Allocator + Copy> DataRecord<A> {
     /// A literal's bytes: one allocation, alignment 1, immutable, no relocation.
@@ -236,8 +258,15 @@ pub struct StaticImage<A: Allocator> {
 impl<A: Allocator + Copy> StaticImage<A> {
     /// Lays out `statics` (each a static item and its checked record).
     pub fn new<B: Allocator>(statics: &[(ItemKey, &DataRecord<B>)], alloc: A) -> Result<StaticImage<A>, DataError> {
-        let mut order: Vec<&(ItemKey, &DataRecord<B>), A> = Vec::with_capacity_in(statics.len(), alloc);
-        order.extend(statics.iter());
+        let erased = Erased::new(alloc);
+        let scratch = erased.handle();
+        let mut order = crate::guarded::scratch(CapVec::new(), scratch);
+        with alloc = scratch {
+            order.try_reserve_exact(statics.len()).map_err(DataError::Memory)?;
+            for row in statics {
+                order.push(row);
+            }
+        }
         order.sort_unstable_by_key(|row| row.0);
         for (left, right) in order.iter().zip(order.iter().skip(1)) {
             if left.0 == right.0 {
@@ -245,14 +274,15 @@ impl<A: Allocator + Copy> StaticImage<A> {
             }
         }
         // Pass 1: every allocation's offset; the statics' roots.
-        let mut at_of: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(statics.len(), alloc);
+        // Keep offsets contiguous in record order. Pass 2 consumes one slice per record.
+        let mut at_of = crate::guarded::scratch(CapVec::new(), scratch);
         let mut roots: Vec<(ItemKey, u32), A> = Vec::with_capacity_in(statics.len(), alloc);
         let mut end = 0u64;
         let mut align = 0u8;
         for row in order.iter() {
             let (key, record) = **row;
             record.check()?;
-            let mut offsets = Vec::with_capacity_in(record.allocs.len(), alloc);
+            let first = at_of.len();
             for a in record.allocs.iter() {
                 // record.check() bounded the alignment exponent by MOST_ALIGN.
                 let mask = 1u64.checked_shl(u32::from(a.align)).ok_or(DataError::TooLarge)? - 1;
@@ -263,10 +293,12 @@ impl<A: Allocator + Copy> StaticImage<A> {
                     return Err(DataError::TooLarge);
                 }
                 align = align.max(a.align);
-                offsets.push(u32::try_from(at).map_err(|_| DataError::TooLarge)?);
+                let offset = u32::try_from(at).map_err(|_| DataError::TooLarge)?;
+                with alloc = scratch {
+                    at_of.try_push(offset).map_err(|err| DataError::Memory(err.why))?;
+                }
             }
-            roots.push((key, *offsets.first().ok_or(DataError::Empty)?));
-            at_of.push(offsets);
+            roots.push((key, *at_of.get(first).ok_or(DataError::Empty)?));
         }
         let root_of = |key: ItemKey| {
             let missing = DataError::NoStatic { static_: key };
@@ -276,10 +308,17 @@ impl<A: Allocator + Copy> StaticImage<A> {
         // Pass 2: the bytes and the relocations.
         let len = usize::try_from(end).map_err(|_| DataError::TooLarge)?;
         let mut bytes = Vec::new_in(alloc);
-        bytes.try_reserve_exact(len).map_err(|_| DataError::TooLarge)?;
+        let layout = core::alloc::Layout::array::<u8>(len).map_err(|_| DataError::TooLarge)?;
+        bytes.try_reserve_exact(len).map_err(|_| DataError::Memory(AllocFailure::Refused {
+            what: "static image bytes", layout,
+        }))?;
         bytes.resize(len, 0);
         let mut relocs = Vec::new_in(alloc);
-        for (row, offsets) in order.iter().zip(at_of.iter()) {
+        let mut remaining = at_of.as_slice();
+        for row in order.iter() {
+            let count = row.1.allocs.len();
+            let offsets = remaining.get(..count).ok_or(DataError::Placement)?;
+            remaining = remaining.get(count..).ok_or(DataError::Placement)?;
             for (a, &offset) in row.1.allocs.iter().zip(offsets.iter()) {
                 let at = usize::try_from(offset).map_err(|_| DataError::TooLarge)?;
                 let dest = bytes.get_mut(at..at + a.bytes.len()).ok_or(DataError::Placement)?;

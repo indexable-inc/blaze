@@ -271,8 +271,9 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
             let v = ground.view();
             for built in [&f, &main] {
                 for r in built.refs.iter().filter(|r| r.item == DROP_IN_PLACE) {
-                    let node = v.list(r.args).ok().and_then(|l| l.first().copied()).and_then(|t| v.get(t).copied());
-                    if !node.is_some_and(|n| types.contains(&n)) {
+                    let args = v.list(r.args).map_err(|error| format!("read drop arguments {:?}: {error:?}", r.args))?;
+                    let node = args.first().and_then(|&t| v.get(t));
+                    if !matches!(node, Some(n) if types.contains(n)) {
                         return Err(format!("a drop at arguments {:?} with no glue placed:\n{}", r.args, blaze_lir::print(built.func.view())));
                     }
                 }

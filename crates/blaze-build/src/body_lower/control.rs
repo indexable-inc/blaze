@@ -978,7 +978,7 @@ using alloc: Alloc<'a> {
         let types = self.subst.ground.view();
         let mut ty = self.ground_row(ty)?;
         loop {
-            let node = types.node(ty).map_err(|_| malformed("an AIR pattern source type"))?;
+            let node = types.node(ty).map_err(BuildError::Erasure)?;
             if let PNode::Pat(base, _) = node {
                 ty = base;
             } else if let PNode::Ref(_, pointee) = node {
@@ -1351,7 +1351,7 @@ using alloc: Alloc<'a> {
         };
         let args = self.ground_args(self.checked.pat_const_args_of(pat).unwrap_or(List::EMPTY))?;
         let types = self.subst.ground.view();
-        let args = types.list(args).map_err(|_| malformed("a float pattern's constant arguments"))?;
+        let args = types.list(args).map_err(BuildError::Erasure)?;
         let record = self.adts.const_record(item, args)
             .ok_or(BuildError::NoPatConstValue { pat, item })?;
         let PNode::Float(float) = self.node(ty)? else {

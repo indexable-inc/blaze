@@ -10,12 +10,10 @@ use blaze_typeck::typed_body::Block;
 use blaze_own::{Alloc, DropWith, cap::Vec as CapVec, blaze_int::idx};
 #[cfg(feature = "regex")]
 use blaze_own::blaze_int::Cast;
-#[cfg(test)]
-use blaze_own::Vec;
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 #[cfg(feature = "regex")]
 use blaze_typeck::regex_dfa::{
-    CompiledMultiDfa, CompleteDfa, MintermTable, NO_ARM, RegexArm, RegexDfaLimits,
+    CompiledMultiDfa, CompleteDfa, MintermTable, NO_ARM, RegexArm, RegexDfaErrorKind, RegexDfaLimits,
     ReverseSuffixTrie, check_regex_match,
 };
 use blaze_typeck::{
@@ -341,7 +339,7 @@ using alloc: Alloc<'a> {
                             .subst
                             .ground
                             .intern_list(&[self_ty])
-                            .map_err(|_| malformed("deref type arguments"))?;
+                            .map_err(BuildError::Erasure)?;
                         self.call_place_method(expr, old, target, mutbl, method, args, None)?
                     };
                     self.consume(place)?
@@ -391,9 +389,9 @@ using alloc: Alloc<'a> {
         };
         let ground = self.subst.ground.view();
         let src_members = ground.list(src_list)
-            .map_err(|_| malformed("a source union member list past the ground table"))?;
+            .map_err(BuildError::Erasure)?;
         let dst_members = ground.list(dst_list)
-            .map_err(|_| malformed("a target union member list past the ground table"))?;
+            .map_err(BuildError::Erasure)?;
         let mut remap = super::scratch(CapVec::with_capacity(src_members.len()), alloc);
         let mut identity = src_members.len() == dst_members.len();
         for (src_idx, &member) in src_members.iter().enumerate() {
@@ -632,7 +630,7 @@ using alloc: Alloc<'a> {
                         .subst
                         .ground
                         .intern_list(&[self_ty, index_ty])
-                        .map_err(|_| malformed("index type arguments"))?;
+                        .map_err(BuildError::Erasure)?;
                     return self.call_place_method(
                         expr,
                         base,
@@ -841,7 +839,7 @@ using alloc: Alloc<'a> {
             {
                 return Ok(None);
             }
-            record.check().map_err(|_| malformed("an invalid array index constant record"))?;
+            record.check().map_err(|error| malformed(error.reason()))?;
             let mut word = [0; 16];
             word.get_mut(..root.bytes.len())
                 .ok_or(malformed("an array index constant wider than u128"))?
@@ -933,7 +931,7 @@ using alloc: Alloc<'a> {
 
     pub(super) fn ground_args(&mut self, args: List) -> Result<List, BuildError> using alloc: Alloc<'a> {
         let types = self.checked.types.view();
-        let args = types.list(args).map_err(|_| malformed("a call's generic argument list"))?;
+        let args = types.list(args).map_err(BuildError::Erasure)?;
         let mark = self.expr_scratch.0.ground.len();
         for &ty in args {
             let ground = self.ground_type(ty)?;
@@ -943,7 +941,7 @@ using alloc: Alloc<'a> {
             .ground
             .intern_list(self.expr_scratch.0.ground.get(mark..)
                 .ok_or(malformed("a call argument mark"))?)
-            .map_err(|_| malformed("a call's ground argument list"));
+            .map_err(BuildError::Erasure);
         self.expr_scratch.0.ground.truncate(mark);
         result
     }
@@ -1231,7 +1229,7 @@ using alloc: Alloc<'a> {
                         // Match typeck's Provide<C> obligation: [Self, C] and one &Self receiver.
                         let capability = self.ground_row(target)?;
                         let args = self.subst.ground.intern_list(&[source_ground, capability])
-                            .map_err(|_| malformed("Provide method arguments"))?;
+                            .map_err(BuildError::Erasure)?;
                         let provide = self.direct_callee(fn_key, args, true)?;
                         let output = self.temp(target, expr)?;
                         self.emit_call(provide, &[ref_op], &[], Some(output), expr)?;
@@ -1296,14 +1294,14 @@ using alloc: Alloc<'a> {
                 .subst
                 .ground
                 .intern(witness_node)
-                .map_err(|_| malformed("canonical default witness type"))?;
+                .map_err(BuildError::Erasure)?;
             let witness_air = self.air_type(witness_ground)?;
             let witness_place = self.synthesize_zst_using(expr, witness_air)?;
             let ref_ground = self
                 .subst
                 .ground
                 .intern(PNode::Ref(Mutbl::Not, witness_ground))
-                .map_err(|_| malformed("canonical default witness reference type"))?;
+                .map_err(BuildError::Erasure)?;
             let ref_air = self.air_type(ref_ground)?;
             let ref_tmp = self.temp(ref_air, expr)?;
             self.borrow(ref_tmp, witness_place, BorrowKind::Shared, span)?;
@@ -1424,14 +1422,13 @@ using alloc: Alloc<'a> {
         let PNode::Tuple(fields) = self.node(ty)? else {
             return Err(malformed("a call argument to unpack that is not a tuple"));
         };
-        let invalid = |_| malformed("a call's argument tuple outside the ground table");
-        let count = self.subst.ground.view().list(fields).map_err(invalid)?.len();
+        let count = self.subst.ground.view().list(fields).map_err(BuildError::Erasure)?.len();
         if count == 0 {
             return Ok(());
         }
         let tuple = self.to_place(operand, expr)?;
         for field in 0..count {
-            let ty = *self.subst.ground.view().list(fields).map_err(invalid)?
+            let ty = *self.subst.ground.view().list(fields).map_err(BuildError::Erasure)?
                 .get(field).ok_or(malformed("a missing call argument tuple field"))?;
             let ty = self.air_type(ty)?;
             let place = self.project(tuple, Proj::Field(ix(field)?), ty)?;
@@ -1484,7 +1481,7 @@ using alloc: Alloc<'a> {
         }
         let types = self.subst.ground.view();
         let [ground] =
-            types.list(args).map_err(|_| malformed("layout intrinsic generic arguments"))?
+            types.list(args).map_err(BuildError::Erasure)?
         else {
             return Err(
                 self.unsupported(expr, "a layout intrinsic without exactly one type argument")
@@ -1835,7 +1832,7 @@ using alloc: Alloc<'a> {
                 .ground
                 .view()
                 .list(fields)
-                .map_err(|_| malformed("a tuple's field types"))?
+                .map_err(BuildError::Erasure)?
                 .get(usize::try_from(field).map_err(|_| malformed("tuple field index"))?)
                 .copied()
                 .ok_or(malformed("a tuple's field index"))?;
@@ -1849,7 +1846,7 @@ using alloc: Alloc<'a> {
                 .ground
                 .view()
                 .list(members)
-                .map_err(|_| malformed("a union's member types"))?
+                .map_err(BuildError::Erasure)?
                 .get(usize::try_from(variant).map_err(|_| malformed("union variant index"))?)
                 .copied()
                 .ok_or(malformed("a union's variant index"))?;
@@ -1870,7 +1867,7 @@ using alloc: Alloc<'a> {
             let view = self.subst.ground.view();
             let mark = self.expr_scratch.0.ground.len();
             self.expr_scratch.0.ground.extend_from_slice(
-                view.list(args).map_err(|_| malformed("an ADT's generic argument list"))?,
+                view.list(args).map_err(BuildError::Erasure)?,
             );
             let ty = ground(
                 adt.types,
@@ -2309,7 +2306,7 @@ using alloc: Alloc<'a> {
             .ground
             .intern_list(self.expr_scratch.0.ground.get(type_mark..)
                 .ok_or(malformed("a closure environment type mark"))?)
-            .map_err(|_| malformed("the closure environment type list"))?;
+            .map_err(BuildError::Erasure)?;
         self.expr_scratch.0.ground.truncate(type_mark);
         let tuple_ty = self.new_type(PNode::Tuple(list))?;
         let tuple = self.temp(tuple_ty, expr)?;
@@ -2497,19 +2494,19 @@ using alloc: Alloc<'a> {
             .subst
             .ground
             .intern_list(&[fut_ref_ground])
-            .map_err(|_| malformed("a coroutine Pin argument list"))?;
+            .map_err(BuildError::Erasure)?;
         let pin_ty = self.new_type(PNode::Adt(coro.items.pin, pin_args))?;
         let poll_args = self
             .subst
             .ground
             .intern_list(&[out_ground])
-            .map_err(|_| malformed("a coroutine Poll argument list"))?;
+            .map_err(BuildError::Erasure)?;
         let poll_ty = self.new_type(PNode::Adt(coro.items.poll, poll_args))?;
         let poll_callee_args = self
             .subst
             .ground
             .intern_list(&[held_ground])
-            .map_err(|_| malformed("a Future::poll argument list"))?;
+            .map_err(BuildError::Erasure)?;
         let poll_callee = self.direct_callee(poll_item, poll_callee_args, true)?;
 
         // Loop-local scratch slots: live strictly within one poll iteration,
@@ -2824,7 +2821,7 @@ using alloc: Alloc<'a> {
         };
         let types = self.subst.ground.view();
         let kind = loop {
-            let node = types.node(base).map_err(|_| malformed("a refinement type's base"))?;
+            let node = types.node(base).map_err(BuildError::Erasure)?;
             if let PNode::Pat(inner, _) = node {
                 base = inner;
             } else if matches!(node, PNode::Ptr(..)) {
@@ -3239,12 +3236,20 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let pattern = self
             .body
             .regex_text_at(first, len)
-            .map_err(|_| malformed("a regex pattern text"))?;
+            .map_err(BuildError::Erasure)?;
         let arms = [RegexArm { pattern }];
         let report = check_regex_match(&arms, true, RegexDfaLimits::SHIPPED, self.backing)
-            .map_err(|_| BuildError::UnsupportedPat {
+            .map_err(|error| BuildError::UnsupportedPat {
                 pat,
-                what: "a regex pattern that failed compile-time DFA compilation",
+                what: match error.kind {
+                    RegexDfaErrorKind::Parse { .. } => "a regex pattern that failed to parse",
+                    RegexDfaErrorKind::UnsupportedAnchor { .. } => "an unsupported regex anchor",
+                    RegexDfaErrorKind::TooManyArms { .. } => "too many regex arms",
+                    RegexDfaErrorKind::NfaStateBudgetExceeded { .. } => "a regex exceeding the NFA budget",
+                    RegexDfaErrorKind::DfaStateBudgetExceeded { .. } => "a regex exceeding the DFA budget",
+                    RegexDfaErrorKind::TooManyMinterms { .. } => "too many regex minterms",
+                    RegexDfaErrorKind::Alloc(_) => "allocation failure during regex compilation",
+                },
             })?;
         if report.arm_captures.as_slice().iter().any(|ac| !ac.bindings.is_empty()) {
             return Err(BuildError::UnsupportedPat {
@@ -3312,7 +3317,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                         let pattern = self
                             .body
                             .regex_text_at(first, len)
-                            .map_err(|_| malformed("a regex pattern text"))?;
+                            .map_err(BuildError::Erasure)?;
                         regex_arms.push(RegexArm { pattern });
                         regex_arm_owner.push(arm_idx);
                         arm_has_regex = true;
@@ -3365,6 +3370,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             self.backing,
         ) {
             Ok(report) => report,
+            Err(error) if matches!(error.kind, RegexDfaErrorKind::Alloc(_)) => {
+                return Err(self.unsupported(expr, "allocation failure during regex compilation"));
+            }
+            // A combined DFA can exceed the budget even when each arm fits independently.
             Err(_) => return Ok(false),
         };
         if report.arm_captures.as_slice().iter().any(|ac| !ac.bindings.is_empty()) {
@@ -3989,10 +3998,13 @@ mod record_multi_spread_tests {
 
     #[test]
     fn field_index_preserves_declaration_order_across_growth() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut fields = Vec::new_in(alloc);
-        for i in (0..65).rev() {
-            fields.push(StructField::new(blaze_typeck::Name::of_index(i)));
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut fields = crate::guarded::scratch(CapVec::new(), alloc);
+        with alloc = alloc {
+            for i in (0..65).rev() {
+                fields.push(StructField::new(blaze_typeck::Name::of_index(i)));
+            }
         }
         let names = StructField::index(&fields, alloc).unwrap();
         for (i, field) in fields.iter().enumerate() {
@@ -4056,7 +4068,8 @@ mod record_multi_spread_tests {
 
     #[test]
     fn multi_spread_lowers_to_verified_air_evaluating_each_base_once_left_to_right() {
-        let alloc = blaze_own::testing::heap().alloc();
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
         let mut world = Fx::new();
         let i32_t = world.ty(PNode::Int(IntTy::I32));
         let u8_t = world.u8();
@@ -4114,17 +4127,16 @@ mod record_multi_spread_tests {
             let air = LinearGuard::new(air, |air| air.drop_with(alloc));
             let verified = air.body.verify().unwrap().view();
 
-            let mut call_order = Vec::new_in(alloc);
-            for stmt in verified.statements {
+            let call_order = verified.statements.iter().filter_map(|stmt| {
                 if let StmtKind::CallPoly { callee, .. } = stmt.kind {
                     if let Callee::FnItem { item, .. } = verified.callees[callee.index()] {
-                        call_order.push(air.refs[item.index()]);
+                        return Some(air.refs[item.index()]);
                     }
                 }
-            }
-            assert_eq!(
-                call_order.as_slice(),
-                &[mk_a, mk_b],
+                None
+            });
+            assert!(
+                call_order.eq([mk_a, mk_b]),
                 "each spread base must be evaluated exactly once in left-to-right order"
             );
             let has_4_field_agg = verified.statements.iter().any(|stmt| {
@@ -4175,17 +4187,16 @@ mod record_multi_spread_tests {
             let air = LinearGuard::new(air, |air| air.drop_with(alloc));
             let verified = air.body.verify().unwrap().view();
 
-            let mut call_order = Vec::new_in(alloc);
-            for stmt in verified.statements {
+            let call_order = verified.statements.iter().filter_map(|stmt| {
                 if let StmtKind::CallPoly { callee, .. } = stmt.kind {
                     if let Callee::FnItem { item, .. } = verified.callees[callee.index()] {
-                        call_order.push(air.refs[item.index()]);
+                        return Some(air.refs[item.index()]);
                     }
                 }
-            }
-            assert_eq!(
-                call_order.as_slice(),
-                &[mk_a, mk_full],
+                None
+            });
+            assert!(
+                call_order.eq([mk_a, mk_full]),
                 "even when all fields of an earlier spread are overridden, it must evaluate once before later spreads"
             );
         }

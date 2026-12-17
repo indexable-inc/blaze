@@ -160,6 +160,8 @@ pub struct TargetIn<'s> {
 pub enum RecordRefused {
     /// The part that is wrong.
     Form { why: &'static str },
+    /// Invalid UTF-8, with the byte offset relative to the manifest string table.
+    StringEncoding(core::str::Utf8Error),
     /// Its BLAKE3 is not the id it was opened as.
     NotTheId { expected: ToolchainId, found: ToolchainId },
     /// A manifest of an earlier form (`found` its first eight bytes): cut again.
@@ -173,6 +175,7 @@ impl core::fmt::Display for RecordRefused {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RecordRefused::Form { why } => write!(f, "not a toolchain manifest: {why}"),
+            RecordRefused::StringEncoding(why) => write!(f, "invalid toolchain manifest string table: {why}"),
             RecordRefused::NotTheId { expected, found } => write!(f, "its BLAKE3 is {found}, not the toolchain id {expected}"),
             RecordRefused::OldForm { found } => write!(
                 f,
@@ -313,7 +316,7 @@ pub struct ToolchainView<'b> {
     deps_at: usize,
     features_at: usize,
     cfgs_at: usize,
-    strings_at: usize,
+    strings: &'b str,
 }
 
 /// One crate of the toolchain.
@@ -427,16 +430,19 @@ impl<'b> ToolchainView<'b> {
             deps_at,
             features_at,
             cfgs_at,
-            strings_at,
+            strings: core::str::from_utf8(bytes.get(strings_at..).ok_or(form("missing string table"))?)
+                .map_err(RecordRefused::StringEncoding)?,
         };
-        // The writer appends each text once in table order. Establish disjoint ranges
-        // before scanning UTF-8, so aliases cannot amplify validation work.
+        // The writer appends each text once in table order. The whole table is UTF-8,
+        // but an individual field could still end inside a multibyte character.
         let mut cursor = 0usize;
         let mut take = |row: usize| {
             if read(row)? != cursor {
                 return Err(form("text outside string append order"));
             }
-            cursor = cursor.checked_add(read(row + 4)?).ok_or(RecordRefused::TooLarge)?;
+            let end = cursor.checked_add(read(row + 4)?).ok_or(RecordRefused::TooLarge)?;
+            view.strings.get(cursor..end).ok_or(form("invalid string range or character boundary"))?;
+            cursor = end;
             Ok(())
         };
         for c in 0..crates {
@@ -469,9 +475,6 @@ impl<'b> ToolchainView<'b> {
         };
         for c in 0..crates {
             let row = crates_at + c * CRATE;
-            for s in 0..4 {
-                view.text(row + s * 8).ok_or(form("a crate's text outside the strings"))?;
-            }
             let root = view.text(row + 32).ok_or(form("a crate's text outside the strings"))?;
             let dir = view.text(row + 40).ok_or(form("a crate's text outside the strings"))?;
             let Some(&[role, pack_kind, 0, 0, 0, 0, 0, 0]) = bytes.get(row + 48..row + 56) else {
@@ -557,13 +560,9 @@ impl<'b> ToolchainView<'b> {
                 deps_seen += dnum;
                 for d in df..deps_seen {
                     let dep = deps_at + d * DEP;
-                    view.text(dep).ok_or(form("a dependency's name outside the strings"))?;
                     if read(dep + 8)? >= n {
                         return Err(form("a dependency on no unit of its target"));
                     }
-                }
-                for f in ff..features_seen {
-                    view.text(features_at + f * FEATURE).ok_or(form("a feature outside the strings"))?;
                 }
             }
         }
@@ -617,7 +616,7 @@ impl<'b> ToolchainView<'b> {
     fn text(&self, row: usize) -> Option<&'b str> {
         let (at, len) = (le32(self.bytes, row)?, le32(self.bytes, row + 4)?);
         let end = at.checked_add(len)?;
-        core::str::from_utf8(self.bytes.get(self.strings_at..)?.get(at..end)?).ok()
+        self.strings.get(at..end)
     }
 
     pub fn crate_count(&self) -> u32 {
@@ -761,6 +760,20 @@ mod tests {
         }
         let escape = TargetIn { units: &[UnitIn { root: "..\\x", ..LIB }], ..t };
         assert!(write(&[CORE], &[escape], alloc).map(Bytes::own).is_err());
+    }
+
+    #[test]
+    fn manifest_rejects_invalid_utf8_and_split_characters() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = Bytes::own(write(&[CORE], &[], alloc).expect("valid"));
+        let end = bytes.len() - FOOTER;
+        let body = bytes.get_mut(..end).expect("body");
+        let boundary = HEADER + CRATE + CORE.name.len();
+        let pair = boundary - 1..boundary + 1;
+        body.get_mut(pair.clone()).expect("name and version").copy_from_slice(&[0xff, b'0']);
+        assert!(matches!(ToolchainView::validate_body(body), Err(RecordRefused::StringEncoding(why)) if why.valid_up_to() == CORE.name.len() - 1));
+        body.get_mut(pair).expect("name and version").copy_from_slice("é".as_bytes());
+        assert!(matches!(ToolchainView::validate_body(body), Err(RecordRefused::Form { .. })));
     }
 
     #[test]

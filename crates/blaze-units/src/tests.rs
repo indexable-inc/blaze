@@ -17,22 +17,17 @@
 //! harness can take it when one does.
 
 use core::fmt;
-use std::string::String as StdString;
 
-use blaze_own::{Alloc, String};
+use blaze_own::FixedString;
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 use blaze_text::Writes;
 
 use crate::{Angle, Area, Bytes, Count, Counted, Density, Length, Mass, Nanos, Resident, UnitsPlant, Volume, Wall};
 
-fn heap() -> Alloc<'static> {
-    blaze_own::testing::heap().alloc()
-}
-
-fn shown<T: blaze_text::Show>(x: &T) -> StdString {
-    let mut s = String::new_in(heap());
+fn shown<T: blaze_text::Show>(x: &T) -> FixedString<64> {
+    let mut s = FixedString::new();
     s.show(x);
-    StdString::from(s.as_str())
+    s
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,14 +155,14 @@ impl Counted for Cells {
 
 #[test]
 fn printing_picks_the_unit() {
-    assert_eq!(shown(&Length::<crate::Plain>::mm(2.0)), "2 mm");
-    assert_eq!(shown(&Length::<crate::Plain>::m(1.4)), "1.4 m");
-    assert_eq!(shown(&Length::<crate::Plain>::nm(-250)), "-250 nm");
-    assert_eq!(shown(&Length::<crate::Plain>::mm(-0.0125)), "-12.5 µm");
-    assert_eq!(shown(&Angle::<crate::Plain>::degrees(45.0)), "45°");
-    assert_eq!(shown(&Mass::<crate::Plain>::kg(1500.0)), "1.5 t");
-    assert_eq!(shown(&Nanos::<Wall>::new(12_500_000)), "12.5ms");
-    assert_eq!(shown(&Count::<Cells>::new(12)), "12 cells");
+    assert_eq!(shown(&Length::<crate::Plain>::mm(2.0)).text(), Ok("2 mm"));
+    assert_eq!(shown(&Length::<crate::Plain>::m(1.4)).text(), Ok("1.4 m"));
+    assert_eq!(shown(&Length::<crate::Plain>::nm(-250)).text(), Ok("-250 nm"));
+    assert_eq!(shown(&Length::<crate::Plain>::mm(-0.0125)).text(), Ok("-12.5 µm"));
+    assert_eq!(shown(&Angle::<crate::Plain>::degrees(45.0)).text(), Ok("45°"));
+    assert_eq!(shown(&Mass::<crate::Plain>::kg(1500.0)).text(), Ok("1.5 t"));
+    assert_eq!(shown(&Nanos::<Wall>::new(12_500_000)).text(), Ok("12.5ms"));
+    assert_eq!(shown(&Count::<Cells>::new(12)).text(), Ok("12 cells"));
 }
 
 #[test]
@@ -239,7 +234,7 @@ fn exceptional_derived_results_stay_finite() {
 
 #[test]
 fn printing_preserves_small_nonzero_magnitudes() {
-    assert_eq!(shown(&Area::<crate::Plain>::m2(0.0001)), "100 mm²");
-    assert_eq!(shown(&Angle::<crate::Plain>::microarcsec(-1)), "-1 µas");
-    assert_ne!(shown(&Mass::<crate::Plain>::kg(1e-10)), "0 g");
+    assert_eq!(shown(&Area::<crate::Plain>::m2(0.0001)).text(), Ok("100 mm²"));
+    assert_eq!(shown(&Angle::<crate::Plain>::microarcsec(-1)).text(), Ok("-1 µas"));
+    assert!(matches!(shown(&Mass::<crate::Plain>::kg(1e-10)).text(), Ok(text) if text != "0 g"));
 }

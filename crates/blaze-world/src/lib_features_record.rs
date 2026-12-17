@@ -305,7 +305,7 @@ pub enum FeatureRecordWhy {
     /// An unknown phase, a duplicate or out-of-order phase, or a mismatch with the world.
     Needs { at: usize, found: u32 },
     /// A name that is not UTF-8.
-    Utf8 { at: usize },
+    Utf8 { at: usize, cause: core::str::Utf8Error },
     /// A phase's list is not sorted with each name once, or a mentioned name is declared.
     Order { needs: Needs },
     /// Bytes after the last name.
@@ -324,7 +324,7 @@ impl fmt::Display for FeatureRecordError {
             FeatureRecordWhy::Key { found } => write!(f, "it states the key {found:x}"),
             FeatureRecordWhy::Phases { count } => write!(f, "unexpected phase count {count} for this world (at most {MOST_PHASES})"),
             FeatureRecordWhy::Needs { at, found } => write!(f, "byte {at}: unexpected phase {found} for this world (core then std when present, each once)"),
-            FeatureRecordWhy::Utf8 { at } => write!(f, "byte {at}: a name that is not UTF-8"),
+            FeatureRecordWhy::Utf8 { at, cause } => write!(f, "name at byte {at}: {cause}"),
             FeatureRecordWhy::Order { needs } => write!(f, "the {} phase's names are not sorted, once each, mentioned apart from declared", needs.krate()),
             FeatureRecordWhy::Trailing { at } => write!(f, "bytes after the last name, from byte {at}"),
             FeatureRecordWhy::TooLarge => write!(f, "a count or a name past a u32"),
@@ -420,7 +420,7 @@ impl<'b> Cursor<'b> {
     fn name(&mut self) -> Result<&'b str, FeatureRecordWhy> {
         let len = crate::index(self.u32()?);
         let at = self.at;
-        core::str::from_utf8(self.take(len)?).map_err(|_| FeatureRecordWhy::Utf8 { at })
+        core::str::from_utf8(self.take(len)?).map_err(|cause| FeatureRecordWhy::Utf8 { at, cause })
     }
 
     /// `count` names: refused before anything is held when the bytes left cannot hold them.
@@ -495,6 +495,13 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8]) -> Result<GuardedVec<'a, Pha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_name_keeps_its_record_offset_and_utf8_cause() {
+        let mut cursor = Cursor { bytes: &[2, 0, 0, 0, b'a', 0xff], at: 0 };
+        assert!(matches!(cursor.name(), Err(FeatureRecordWhy::Utf8 { at: 4, cause })
+            if cause.valid_up_to() == 1 && cause.error_len() == Some(1)));
+    }
 
     #[test]
     fn feature_memory_keeps_first_bytes_across_splits_and_conflicts() {

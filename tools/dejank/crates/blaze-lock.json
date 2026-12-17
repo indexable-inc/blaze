@@ -74,6 +74,17 @@
         "crates/blaze-lock/src/raw/tests.rs",
         "crates/blaze-lock/src/stall.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H393",
+      "severity": "P1",
+      "summary": "Retain stall allocation errors and check waiter retirement",
+      "mechanism": "StallError::Memory exposes AllocFailure and the wait count. Guard the long-tail test vector, test allocator refusal, distinguish saturation from underflow and handle terminal diagnostic failures without unwinding.",
+      "files": [
+        "crates/blaze-lock/src/lib.rs",
+        "crates/blaze-lock/src/stall.rs"
+      ]
     }
   ],
   "open": [],
@@ -91,6 +102,7 @@
     "H262 reviewed source only. Stall analysis uses thread lookups and sorts convoy and cycle results by unique keys. Shared map aliases introduce no enumeration here. The crate deny and nested forbid unsafe_code gates remain intact. No compilation or tests ran.",
     "H292 reviewed source through #4144, including tests in src. #4135 left LockHolder and lock_waited unchanged. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
     "H325 reviewed the six safety rules across five production files. Unsafe scopes remain confined to lock and page primitives. Stall output uses a total sort. No wire parsing, float calculations or remaining requested Stage-0 calls found. The PageVec test checks rejection before mapping or insertion. On clockless targets the timed wait test checks expiration under contention and immediate acquisition once released. No compilation or tests ran.",
-    "H353 reviewed production source only. Migrated the wait graph walk path to a guarded cap::Vec in stall.rs. The returned stalls, deadlock cycles and caller-owned snapshot keep their public vector types. Replaced five pointer casts in lib.rs and pool.rs with from_ref and addr. No compilation or tests ran."
+    "H353 reviewed production source only. Migrated the wait graph walk path to a guarded cap::Vec in stall.rs. The returned stalls, deadlock cycles and caller-owned snapshot keep their public vector types. Replaced five pointer casts in lib.rs and pool.rs with from_ref and addr. No compilation or tests ran.",
+    "H393 kept graph::snapshot_into, stall::analyze_in and Stall::Deadlock.cycle vector types for blaze-core/src/lock_tests.rs. No macros, allow attributes or blaze-std dependency. Static review only."
   ]
 }

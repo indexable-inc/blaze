@@ -90,16 +90,22 @@ impl<A: Allocator> DropWith<Alloc<'_>> for LoweredAir<A> {
     }
 }
 
-pub(crate) struct LowerFacts<A: Allocator> {
+pub(crate) struct LowerFacts {
     pub(crate) has_drop: bool,
     pub(crate) has_landing: bool,
     pub(crate) has_suspend: bool,
     pub(crate) first_suspend_span: Option<Span>,
     pub(crate) first_do_span: Option<Span>,
-    pub(crate) root_places: Vec<Option<PlaceId>, A>,
+    pub(crate) root_places: CapVec<Option<PlaceId>>,
 }
 
-impl<A: Allocator> LowerFacts<A> {
+impl DropWith<Alloc<'_>> for LowerFacts {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.root_places.drop_with(alloc);
+    }
+}
+
+impl LowerFacts {
     pub(crate) fn hints(&self) -> LoweringHints<'_> {
         LoweringHints {
             has_drop: Some(self.has_drop),
@@ -115,11 +121,11 @@ impl<A: Allocator> LowerFacts<A> {
 /// move statements into logical block order.
 pub(crate) struct DirectAirLowering<A: Allocator> {
     pub(crate) builder: AirBodyBuilder,
-    pub(crate) stmt_order: Option<Vec<u32, A>>,
-    pub(crate) facts: LowerFacts<A>,
+    pub(crate) stmt_order: Option<CapVec<u32>>,
+    pub(crate) facts: LowerFacts,
     pub(crate) air_types: PtyMap<AirTy, A>,
     pub(crate) drop_answers: PtyMap<bool, A>,
-    pub(crate) array_tys: Vec<u64, A>,
+    pub(crate) array_tys: CapVec<u64>,
     pub(crate) owner: ItemKey,
     pub(crate) entry: Option<Instance>,
     pub(crate) using_caps: UsingCapList,
@@ -133,11 +139,11 @@ impl<A: Allocator> DropWith<Alloc<'_>> for DirectAirLowering<A> {
         // As for LoweredAir, keep the allocator and owned columns visible to bootstrap.
         let _ = core::any::type_name::<A>();
         self.builder.drop_with(alloc);
-        core::mem::drop(self.stmt_order);
-        core::mem::drop(self.facts.root_places);
+        self.stmt_order.drop_with(alloc);
+        self.facts.drop_with(alloc);
         core::mem::drop(self.air_types);
         core::mem::drop(self.drop_answers);
-        core::mem::drop(self.array_tys);
+        self.array_tys.drop_with(alloc);
         core::mem::drop(self.ground_types);
         core::mem::drop(self.refs);
         core::mem::drop(self.callees);
@@ -153,7 +159,10 @@ impl<A: Allocator> DirectAirLowering<A> {
         #[cfg(test)]
         crate::lowering_counts::materialize();
         let mut builder = guard(self.builder, alloc);
-        if let Some(mut order) = self.stmt_order {
+        self.facts.drop_with(alloc);
+        self.array_tys.drop_with(alloc);
+        if let Some(order) = self.stmt_order {
+            let mut order = scratch(order, alloc);
             if order.len() != builder.0.statements.len() {
                 return Err(malformed("an AIR statement order with the wrong length"));
             }
@@ -366,7 +375,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             .subst
             .ground
             .intern_list(&stored)
-            .map_err(|_| malformed("a coroutine environment type list"))?;
+            .map_err(BuildError::Erasure)?;
         let env_ty = cx.new_type(PNode::Tuple(env_list))?;
         let env_ground = cx.ground_row(env_ty)?;
         let state_pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, env_ground))?;
@@ -377,7 +386,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             .subst
             .ground
             .intern_list(&[output_ground])
-            .map_err(|_| malformed("a coroutine's Poll argument list"))?;
+            .map_err(BuildError::Erasure)?;
         let poll = cx.new_type(PNode::Adt(items.poll, args))?;
         let poll_ground = cx.ground_row(poll)?;
         let result_ptr = cx.new_type(PNode::Ptr(Mutbl::Mut, poll_ground))?;
@@ -464,10 +473,8 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
 }
 
 mod local_gate {
-    use core::alloc::Allocator;
-
     use blaze_typeck::typed_body::{AirBodyBuilder, AirTy, Local, LocalDecl, LocalKind, Place, PlaceId};
-    use blaze_own::{Alloc, Vec};
+    use blaze_own::{Alloc, cap::Vec};
 
     use super::{BuildError, NonParamLocalKind, ix};
 
@@ -501,9 +508,9 @@ mod local_gate {
         }
     }
 
-    fn push<A: Allocator>(
+    fn push(
         air: &mut AirBodyBuilder,
-        roots: &mut Vec<Option<PlaceId>, A>,
+        roots: &mut Vec<Option<PlaceId>>,
         ty: AirTy,
         kind: LocalKind,
         mutable: bool,
@@ -522,9 +529,9 @@ mod local_gate {
         Ok(place)
     }
 
-    pub(super) fn param<A: Allocator>(
+    pub(super) fn param(
         air: &mut AirBodyBuilder,
-        roots: &mut Vec<Option<PlaceId>, A>,
+        roots: &mut Vec<Option<PlaceId>>,
         ty: AbiParamTy,
         index: u32,
         mutable: bool,
@@ -532,9 +539,9 @@ mod local_gate {
         push(air, roots, ty.air_ty(), LocalKind::Param(index), mutable)
     }
 
-    pub(super) fn non_param<A: Allocator>(
+    pub(super) fn non_param(
         air: &mut AirBodyBuilder,
-        roots: &mut Vec<Option<PlaceId>, A>,
+        roots: &mut Vec<Option<PlaceId>>,
         ty: AirTy,
         kind: NonParamLocalKind,
         mutable: bool,
@@ -679,11 +686,11 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     adts: &'b dyn Adts,
     air: Guarded<'a, AirBodyBuilder>,
     current: Option<Block>,
-    facts: LowerFacts<A>,
+    facts: Guarded<'a, LowerFacts>,
     first_suspend_block: u32,
     first_do_block: u32,
     drop_answers: PtyMap<bool, A>,
-    array_tys: Vec<u64, A>,
+    array_tys: Guarded<'a, CapVec<u64>>,
     work: Guarded<'a, LowerScratch>,
     expr_scratch: Guarded<'a, expr::ExprScratch>,
     ground_types: Vec<PTy, A>,
@@ -694,7 +701,7 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     callees: Vec<CalleeTarget, A>,
     in_defer: bool,
     using_caps: UsingCapList,
-    outline_plan: MonoOutlinePlan<A>,
+    outline_plan: MonoOutlinePlan<'a>,
     resume: Option<Block>,
     ret: Option<PlaceId>,
     ready: Option<(PlaceId, AirTy, u32)>,
@@ -773,16 +780,16 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             current: None,
             first_suspend_block: u32::MAX,
             first_do_block: u32::MAX,
-            facts: LowerFacts {
+            facts: guard(LowerFacts {
                 has_drop: false,
                 has_landing: false,
                 has_suspend: false,
                 first_suspend_span: None,
                 first_do_span: None,
-                root_places: Vec::new_in(backing),
-            },
+                root_places: CapVec::new(),
+            }, arena),
             drop_answers: PtyMap::new_in(backing),
-            array_tys: Vec::new_in(backing),
+            array_tys: guard(CapVec::new(), arena),
             work: guard(LowerScratch {
                 blocks: CapVec::new(),
                 stmt_next: CapVec::new(),
@@ -810,7 +817,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             callees: Vec::new_in(backing),
             in_defer: false,
             using_caps: UsingCapList::EMPTY,
-            outline_plan: MonoOutlinePlan::empty_in(backing),
+            outline_plan: MonoOutlinePlan::empty_in(arena),
             resume: None,
             ret: None,
             ready: None,
@@ -946,7 +953,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 .subst
                 .ground
                 .intern_list(self.subst.args)
-                .map_err(|_| malformed("the source entry's instance arguments"))?;
+                .map_err(BuildError::Erasure)?;
             Some(Instance { item: self.body.owner, args })
         } else {
             None
@@ -974,7 +981,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             };
             while at != NO_STMT {
                 if at != end && stmt_order.is_none() {
-                    let mut order = Vec::with_capacity_in(work.stmt_next.len(), self.backing);
+                    let mut order = scratch(CapVec::with_capacity(work.stmt_next.len()), alloc);
                     for previous in 0..end {
                         order.push(previous);
                     }
@@ -1007,9 +1014,9 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         let (builder, _) = LinearGuard::dismiss(self.air);
         Ok(DirectAirLowering {
             builder,
-            stmt_order,
-            facts: self.facts,
-            array_tys: self.array_tys,
+            stmt_order: stmt_order.map(LinearGuard::dismiss),
+            facts: LinearGuard::dismiss(self.facts).0,
+            array_tys: LinearGuard::dismiss(self.array_tys).0,
             drop_answers: self.drop_answers,
             air_types: self.air_types,
             owner: self.body.owner,
@@ -1040,17 +1047,17 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             StmtKind::Suspend { .. } | StmtKind::Cancelled => {
                 // Each suspension terminates its block, so the lowest block
                 // number wins even if we emit a later block first.
-                self.facts.has_suspend = true;
+                self.facts.0.has_suspend = true;
                 if block.0 < self.first_suspend_block {
                     self.first_suspend_block = block.0;
-                    self.facts.first_suspend_span = Some(span);
+                    self.facts.0.first_suspend_span = Some(span);
                 }
                 if let StmtKind::Suspend { kind, resume, drop } = stmt {
                     blocks.get_mut(resume.index()).ok_or_else(invalid)?.incoming = true;
                     blocks.get_mut(drop.index()).ok_or_else(invalid)?.incoming = true;
                     if matches!(kind, SuspendKind::Do { .. }) && block.0 < self.first_do_block {
                         self.first_do_block = block.0;
-                        self.facts.first_do_span = Some(span);
+                        self.facts.0.first_do_span = Some(span);
                     }
                 }
             }
@@ -1058,7 +1065,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             | StmtKind::DropWith { next, unwind, .. }
             | StmtKind::Assert { next, unwind, .. }
             | StmtKind::RefineCheck { next, unwind, .. } => {
-                self.facts.has_drop |= matches!(stmt, StmtKind::DropPlace { .. } | StmtKind::DropWith { .. });
+                self.facts.0.has_drop |= matches!(stmt, StmtKind::DropPlace { .. } | StmtKind::DropWith { .. });
                 blocks.get_mut(next.index()).ok_or_else(invalid)?.incoming = true;
                 if let Unwind::Cleanup(target) = unwind {
                     blocks.get_mut(target.index()).ok_or_else(invalid)?.incoming = true;
@@ -1076,7 +1083,9 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             }
             StmtKind::Assign { value, .. } => {
                 if let Value::Aggregate { kind: AggregateKind::Array, ty, .. } = value {
-                    mark_array_ty(&mut self.array_tys, ty);
+                    with alloc = self.array_tys.1 {
+                        mark_array_ty(&mut self.array_tys.0, ty);
+                    }
                 }
             }
             StmtKind::Nop
@@ -1155,13 +1164,13 @@ using alloc: Alloc<'a> {
             .ground
             .view()
             .node(self.ground_row(ty)?)
-            .map_err(|_| malformed("a type absent from the ground table"))
+            .map_err(BuildError::Erasure)
     }
 
     fn new_type(&mut self, node: PNode) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
     {
         let ty =
-            self.subst.ground.intern(node).map_err(|_| malformed("ground type table capacity"))?;
+            self.subst.ground.intern(node).map_err(BuildError::Erasure)?;
         self.air_type(ty)
     }
 
@@ -1211,7 +1220,7 @@ using alloc: Alloc<'a> {
         index: u32,
         mutable: bool,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
-        let place = local_gate::param(&mut self.air.0, &mut self.facts.root_places, ty, index, mutable)?;
+        let place = local_gate::param(&mut self.air.0, &mut self.facts.0.root_places, ty, index, mutable)?;
         if self.track_identities {
             self.work.0.local_identities.push(None);
             self.work.0.local_exprs.push(None);
@@ -1220,7 +1229,7 @@ using alloc: Alloc<'a> {
     }
 
     fn root_place(&self, local: Local) -> Result<PlaceId, BuildError> {
-        self.facts.root_places.get(local.index()).copied().flatten()
+        self.facts.0.root_places.get(local.index()).copied().flatten()
             .ok_or(malformed("an AIR local without a root place"))
     }
 
@@ -1257,7 +1266,7 @@ using alloc: Alloc<'a> {
         identity: Option<Identity>,
         expr_id: Option<ExprId>,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
-        let place = local_gate::non_param(&mut self.air.0, &mut self.facts.root_places, ty, kind, mutable)?;
+        let place = local_gate::non_param(&mut self.air.0, &mut self.facts.0.root_places, ty, kind, mutable)?;
         if self.track_identities {
             self.work.0.local_identities.push(identity);
             self.work.0.local_exprs.push(expr_id);
@@ -1462,7 +1471,7 @@ using alloc: Alloc<'a> {
 
     fn block(&mut self, kind: BlockKind) -> Result<Block, BuildError> {
         let id = Block(ix(self.work.0.blocks.len())?);
-        self.facts.has_landing |= kind != BlockKind::Normal;
+        self.facts.0.has_landing |= kind != BlockKind::Normal;
         with alloc = self.air.1 {
             self.work.0.blocks.push(PendingBlock {
                 kind, first: None, last: None, incoming: false, incoming_goto: false,

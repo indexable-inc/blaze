@@ -810,7 +810,9 @@ fn record_key_of(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprI
     let code = ContentId::of("objects test code", &owner.0.to_le_bytes());
     let instance = crate::instance_key(code, blaze_typeck::List::EMPTY, ground.view(), Alloc::global()).expect("an instance key");
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    let reads = crate::object_reads(&view, &checked, &mut subst, &FxAdts { w, lits }, Global).expect("the object reads");
+    let reads = with alloc = Alloc::global() {
+        crate::guarded::scratch(crate::object_reads(&view, &checked, &mut subst, &FxAdts { w, lits }).expect("the object reads"), alloc)
+    };
     crate::vtable::record_key(instance, &reads)
 }
 

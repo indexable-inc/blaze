@@ -21,6 +21,8 @@
 //! - [`build_witness_trampoline`]: concrete entry to a body compiled with witness tables.
 
 use core::alloc::Allocator;
+use blaze_own::{Alloc, cap::Vec as CapVec};
+use crate::guarded::{Guarded, guard, scratch as scratch_vec};
 
 use crate::cabi;
 use crate::drop_facts::needs_drop;
@@ -42,12 +44,19 @@ use crate::drop_facts::NeedsDropError;
 use crate::layout::{Prim, Refusal};
 use blaze_code::record::{TrapKind, TrapSource};
 
+fn shim_scratch<'a, T>(
+    capacity: usize,
+    arena: Alloc<'a>,
+) -> blaze_own::LinearGuard<CapVec<T>, impl FnOnce(CapVec<T>) + 'a> {
+    with alloc = arena { scratch_vec(CapVec::with_capacity(capacity), arena) }
+}
+
 mod witness;
 pub use witness::build_witness_trampoline;
 
 // A sub-union conversion needs a destination for every possible source tag.
 // Resolve the whole mapping before emitting even a single switch arm.
-fn union_remap<A: Allocator + Copy>(src: &[PTy], dst: &[PTy], alloc: A) -> Result<Vec<u32, A>, BuildError> {
+fn union_remap<'a>(src: &[PTy], dst: &[PTy], alloc: Alloc<'a>) -> Result<Guarded<'a, CapVec<u32>>, BuildError> {
     let mut index = crate::instance::PtyMap::new_in(alloc);
     for (i, &ty) in dst.iter().enumerate() {
         let tag = u32::try_from(i).map_err(|_| BuildError::Malformed { what: "a union variant index past u32" })?;
@@ -56,9 +65,10 @@ fn union_remap<A: Allocator + Copy>(src: &[PTy], dst: &[PTy], alloc: A) -> Resul
             index.set(ty, tag);
         }
     }
-    let mut tags = Vec::with_capacity_in(src.len(), alloc);
+    let mut tags = with alloc = alloc { guard(CapVec::with_capacity(src.len()), alloc) };
     for &ty in src {
-        tags.push(index.get(ty).ok_or(BuildError::Malformed { what: "a remapped union missing a source member" })?);
+        let tag = index.get(ty).ok_or(BuildError::Malformed { what: "a remapped union missing a source member" })?;
+        with alloc = alloc { tags.0.push(tag); }
     }
     Ok(tags)
 }
@@ -94,9 +104,9 @@ mod shim_plan_tests {
         let a = blaze_own::testing::heap().alloc();
         let dst = [PTy(9), PTy(2), PTy(8), PTy(3), PTy(7), PTy(4), PTy(6), PTy(5), PTy(1)];
         let tags = union_remap(&[PTy(1), PTy(9), PTy(3)], &dst, a).unwrap();
-        assert_eq!(&tags[..], &[8, 0, 3]);
+        assert_eq!(tags.0.as_slice(), &[8, 0, 3]);
         assert!(union_remap(&[PTy(2), PTy(0)], &dst, a).is_err());
-        assert_eq!(union_remap(&[PTy(1)], &[PTy(1), PTy(1)], a).unwrap()[0], 0);
+        assert_eq!(union_remap(&[PTy(1)], &[PTy(1), PTy(1)], a).unwrap().0.first().copied(), Some(0));
     }
 }
 
@@ -132,12 +142,12 @@ pub(crate) fn box_pointer_offset<A: Allocator + Copy>(
     mut ty: PTy,
     layouts: &mut Layouts<A>,
     cx: &mut LayoutCx<'_, '_>,
-    fields: &mut Vec<PTy, A>,
-) -> Result<u64, BuildError> {
+    fields: &mut CapVec<PTy>,
+) -> Result<u64, BuildError> using alloc: Alloc<'_> {
     let bad = || BuildError::Malformed { what: "an owned box without its wrapped pointer field" };
     let mut offset = 0u64;
     for _ in 0..16 {
-        let node = cx.ground.view().node(ty).map_err(|_| bad())?;
+        let node = cx.ground.view().node(ty).map_err(BuildError::Erasure)?;
         if matches!(node, PNode::Ptr(..) | PNode::Ref(..) | PNode::OutRef(_)) {
             return Ok(offset);
         }
@@ -277,7 +287,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     }
 
     fn node(&self, g: PTy) -> Result<PNode, BuildError> {
-        self.subst.ground.view().node(g).map_err(|_| self.malformed("a ground type past its table"))
+        self.subst.ground.view().node(g).map_err(BuildError::Erasure)
     }
 
     fn layout(&mut self, g: PTy) -> Result<LayoutId, BuildError> {
@@ -646,40 +656,42 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         x: V,
         lay: LayoutId,
         pass: Pass,
-        out: &mut Vec<Value, A>,
+        out: &mut CapVec<Value>,
     ) -> Result<(), BuildError> {
         match pass {
             Pass::Ignore => {}
             Pass::Scalar { .. } => {
                 let x = self.load_if_mem(x)?;
-                out.push(self.scalar(x)?);
+                with alloc = self.subst.scratch { out.push(self.scalar(x)?); }
             }
-            Pass::Wide { .. } => out.extend(self.wide_values(x)?),
+            Pass::Wide { .. } => with alloc = self.subst.scratch { out.extend_from_iter(self.wide_values(x)?) },
             Pass::Ref | Pass::Memory { .. } => {
                 let (ptr, off) = self.in_memory(x, lay)?;
-                out.push(self.offset_addr(ptr, off));
+                with alloc = self.subst.scratch { out.push(self.offset_addr(ptr, off)); }
             }
             Pass::Words { size } => {
                 let align = self.layouts.get(lay).align;
                 let (ptr, off) = self.in_memory(x, lay)?;
                 let w0 = self.read_word(ptr, off, 0, size.min(8), align)?;
-                out.push(w0);
+                with alloc = self.subst.scratch { out.push(w0); }
                 if size > 8 {
                     let w1 = self.read_word(ptr, off, 8, size - 8, align)?;
-                    out.push(w1);
+                    with alloc = self.subst.scratch { out.push(w1); }
                 }
             }
             Pass::Hfa { ty, count } => {
                 let (ptr, off) = self.in_memory(x, lay)?;
                 let elem_align = Pass::hfa_elem_align(ty);
                 for k in 0..count {
-                    out.push(self.b.load(
-                        ty,
-                        Flags::NONE,
-                        ptr,
-                        hfa_offset(off, ty, k)?,
-                        MemAttrs::aligned(elem_align),
-                    ));
+                    with alloc = self.subst.scratch {
+                        out.push(self.b.load(
+                            ty,
+                            Flags::NONE,
+                            ptr,
+                            hfa_offset(off, ty, k)?,
+                            MemAttrs::aligned(elem_align),
+                        ));
+                    }
                 }
             }
         }
@@ -725,15 +737,17 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             Pass::Hfa { ty, count } => {
                 let (ptr, off) = self.in_memory(x, lay)?;
                 let elem_align = Pass::hfa_elem_align(ty);
-                let mut vals: Vec<Value, A> = Vec::with_capacity_in(usize::from(count), self.alloc);
+                let mut vals = shim_scratch::<Value>(usize::from(count), self.subst.scratch);
                 for k in 0..count {
-                    vals.push(self.b.load(
-                        ty,
-                        Flags::NONE,
-                        ptr,
-                        hfa_offset(off, ty, k)?,
-                        MemAttrs::aligned(elem_align),
-                    ));
+                    with alloc = self.subst.scratch {
+                        vals.push(self.b.load(
+                            ty,
+                            Flags::NONE,
+                            ptr,
+                            hfa_offset(off, ty, k)?,
+                            MemAttrs::aligned(elem_align),
+                        ));
+                    }
                 }
                 self.b.ret(&vals);
             }
@@ -755,9 +769,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         sret_reuse: Option<Value>,
         extra_loc: Option<Value>,
     ) -> Result<V, BuildError> {
-        let mut passes: Vec<Pass, A> =
-            Vec::with_capacity_in(arg_passes.len() + usize::from(extra_loc.is_some()), self.alloc);
-        let mut values: Vec<Value, A> = Vec::with_capacity_in(arg_passes.len() + 2, self.alloc);
+        let mut passes = shim_scratch::<Pass>(arg_passes.len() + usize::from(extra_loc.is_some()), self.subst.scratch);
+        let mut values = shim_scratch::<Value>(arg_passes.len() + 2, self.subst.scratch);
         let sret_slot = match ret_pass {
             Pass::Ref | Pass::Memory { .. } => {
                 let ptr = match sret_reuse {
@@ -767,22 +780,24 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         self.b.slot_addr(slot)
                     }
                 };
-                values.push(ptr);
+                with alloc = self.subst.scratch { values.push(ptr); }
                 Some(ptr)
             }
             Pass::Ignore | Pass::Scalar { .. } | Pass::Wide { .. } | Pass::Words { .. } | Pass::Hfa { .. } => None,
         };
         for ((&v, &lay), &pass) in arg_vals.iter().zip(arg_lays.iter()).zip(arg_passes.iter()) {
             self.pass_arg(v, lay, pass, &mut values)?;
-            passes.push(pass);
+            with alloc = self.subst.scratch { passes.push(pass); }
         }
         if let Some(loc) = extra_loc {
-            values.push(loc);
-            passes.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
+            with alloc = self.subst.scratch {
+                values.push(loc);
+                passes.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
+            }
         }
         abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { item: None, why })?;
-        let (params, rets) = abi::sig_of_in(&passes, ret_pass, self.alloc);
-        let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let (params, rets) = abi::sig_scratch(&passes, &[], ret_pass, self.subst.scratch);
+        let sig = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         let r = match target {
             ShimTarget::Direct(rf) => self.b.call(Flags::NONE, rf, sig, &values),
             ShimTarget::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, &values),
@@ -878,7 +893,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .subst
             .ground
             .intern(PNode::Adt(loc_adt, List::EMPTY))
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let layout = self.layout(loc_ty)?;
         caller_location_at(&mut self.b, &self.layouts, layout, site).map_err(|error| match error {
             IntrinsicError::Layout(error) => layout_error(error),
@@ -897,7 +912,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .subst
             .ground
             .intern_list(&[ty])
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let may_unwind = self.adts.nounwind(item) != Some(true);
         Ok((Instance { item, args }, may_unwind))
     }
@@ -910,11 +925,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let inst = Instance { item, args: List::EMPTY };
         let loc = self.def_site_caller_arg(inst, item, None)?;
         let r = self.func_ref(inst)?;
-        let mut ps: Vec<Param, A> = Vec::with_capacity_in(1, self.alloc);
-        let mut vs: Vec<Value, A> = Vec::with_capacity_in(1, self.alloc);
+        let mut ps = shim_scratch::<Param>(1, self.subst.scratch);
+        let mut vs = shim_scratch::<Value>(1, self.subst.scratch);
         if let Some(loc) = loc {
-            ps.push(Param::of(Ty::PTR));
-            vs.push(loc);
+            with alloc = self.subst.scratch {
+                ps.push(Param::of(Ty::PTR));
+                vs.push(loc);
+            }
         }
         let sig = self.b.sig(Conv::C, Variadic::No, &ps, &[]);
         self.b.call(Flags::NONE, r, sig, &vs);
@@ -1122,7 +1139,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .ground
             .view()
             .list(list)
-            .map_err(|_| self.malformed("a `Box`'s arguments past the ground table"))?
+            .map_err(BuildError::Erasure)?
             .first()
             .ok_or(self.malformed("a `Box` without its type argument"))?;
         let pointer_bytes = self.layouts.ptr_bytes();
@@ -1180,8 +1197,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         ty: PTy,
         lay: LayoutId,
         variant: u32,
-    ) -> Result<Vec<(i32, PTy), A>, BuildError> {
-        let mut field_tys: Vec<PTy, A> = Vec::new_in(self.alloc);
+    ) -> Result<Guarded<'g, CapVec<(i32, PTy)>>, BuildError> {
+        let mut field_tys = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
         let mut closure_env: Option<(i32, LayoutId)> = None;
         let node = self.node(ty)?;
         if let PNode::Tuple(l) | PNode::Record(_, l) = node {
@@ -1190,21 +1207,23 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .ground
                 .view()
                 .list(l)
-                .map_err(|_| self.malformed("a tuple's fields past the ground table"))?;
-            field_tys.extend_from_slice(slice);
+                .map_err(BuildError::Erasure)?;
+            with alloc = self.subst.scratch { field_tys.extend_from_slice(slice); }
         } else if let PNode::Closure { owner, ordinal, args } = node {
             let facts = self.adts.facts();
             let c = facts
                 .closure(owner, ordinal)
                 .ok_or(self.malformed("a closure without facts in drop glue"))?;
-            let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
-            argv.extend_from_slice(
-                self.subst
-                    .ground
-                    .view()
-                    .list(args)
-                    .map_err(|_| self.malformed("a closure's args past the ground table"))?,
-            );
+            let mut argv = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+            with alloc = self.subst.scratch {
+                argv.extend_from_slice(
+                    self.subst
+                        .ground
+                        .view()
+                        .list(args)
+                        .map_err(BuildError::Erasure)?,
+                );
+            }
             let env =
                 ground(c.types, c.env, &argv, self.subst.ground, self.subst.scratch, facts)?;
             if let PNode::Tuple(el) = self.node(env)? {
@@ -1213,8 +1232,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .ground
                     .view()
                     .list(el)
-                    .map_err(|_| self.malformed("a closure env past the ground table"))?;
-                field_tys.extend_from_slice(slice);
+                    .map_err(BuildError::Erasure)?;
+                with alloc = self.subst.scratch { field_tys.extend_from_slice(slice); }
             }
             let raw_env_off = self
                 .layouts
@@ -1228,19 +1247,21 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             let adt =
                 self.adts.adt(key).ok_or(self.malformed("an ADT missing in drop glue"))?;
             if adt.kind == AdtKind::Union {
-                return Ok(Vec::new_in(self.alloc));
+                return Ok(guard(CapVec::new(), self.subst.scratch));
             }
             let v_idx = usize::try_from(variant)
                 .map_err(|_| self.malformed("a variant past its ADT"))?;
             let v = adt.variants.get(v_idx).ok_or(self.malformed("a variant past its ADT"))?;
-            let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
-            argv.extend_from_slice(
-                self.subst
-                    .ground
-                    .view()
-                    .list(args)
-                    .map_err(|_| self.malformed("an ADT's args past the ground table"))?,
-            );
+            let mut argv = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+            with alloc = self.subst.scratch {
+                argv.extend_from_slice(
+                    self.subst
+                        .ground
+                        .view()
+                        .list(args)
+                        .map_err(BuildError::Erasure)?,
+                );
+            }
             let fields = crate::checked_lookup::list(adt.fields, v.fields)
                 .ok_or(self.malformed("a variant's fields past its ADT"))?;
             for f in fields {
@@ -1252,7 +1273,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     self.subst.scratch,
                     self.adts.facts(),
                 )?;
-                field_tys.push(ft);
+                with alloc = self.subst.scratch { field_tys.push(ft); }
             }
         }
         let (base_off, vlay) = if let Some((env_off, env_lay)) = closure_env {
@@ -1267,7 +1288,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             };
             (0, vlay)
         };
-        let mut out: Vec<(i32, PTy), A> = Vec::new_in(self.alloc);
+        let mut out = guard(CapVec::new(), self.subst.scratch);
         for (i, &ft) in field_tys.iter().enumerate() {
             if !self.needs_drop_of(ft)? {
                 continue;
@@ -1280,7 +1301,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .and_then(|o| base_off.checked_add(o))
                 .ok_or(self.malformed("a field offset past i32"))?;
             self.check_field_alignment(lay, off, ft)?;
-            out.push((off, ft));
+            with alloc = self.subst.scratch { out.0.push((off, ft)); }
         }
         Ok(out)
     }
@@ -1328,9 +1349,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         match self.layouts.get(lay).variants {
             Variants::Single { index } => {
                 let fields = self.collect_variant_drop_fields(ty, lay, index)?;
-                let mut steps: Vec<DropStep, A> = Vec::with_capacity_in(fields.len(), self.alloc);
-                for &(off, ft) in fields.iter() {
-                    steps.push(DropStep::DropSized { ty: ft, p, off });
+                let mut steps = shim_scratch::<DropStep>(fields.0.len(), self.subst.scratch);
+                for &(off, ft) in fields.0.iter() {
+                    with alloc = self.subst.scratch { steps.push(DropStep::DropSized { ty: ft, p, off }); }
                 }
                 self.emit_drop_sequence(&steps, unwinding)
             }
@@ -1340,16 +1361,15 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     _ => Ty::I64,
                 };
                 let dmask = mask(rty.bits(self.b.ptr_bits()));
-                let mut arms: Vec<(u128, blaze_lir::Block, u32, Vec<(i32, PTy), A>), A> =
-                    Vec::new_in(self.alloc);
+                let mut arms = scratch_vec(CapVec::<(u128, blaze_lir::Block, u32, Guarded<'g, CapVec<(i32, PTy)>>)>::new(), self.subst.scratch);
                 for v in 0..count {
                     let fields = self.collect_variant_drop_fields(ty, lay, v)?;
-                    if fields.is_empty() {
+                    if fields.0.is_empty() {
                         continue;
                     }
                     let d = self.discriminant_bits(lay, v, dmask)?;
                     let blk = self.b.create_block(BlockKind::Normal);
-                    arms.push((d, blk, v, fields));
+                    with alloc = self.subst.scratch { arms.push((d, blk, v, fields)); }
                 }
                 if arms.is_empty() {
                     return Ok(());
@@ -1359,18 +1379,16 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .ok_or(
                     self.malformed("an enum without a readable discriminant in drop glue"),
                 )?;
-                let mut cases: Vec<(u128, (blaze_lir::Block, &[Value])), A> =
-                    Vec::with_capacity_in(arms.len(), self.alloc);
+                let mut cases = shim_scratch::<(u128, (blaze_lir::Block, &[Value]))>(arms.len(), self.subst.scratch);
                 for (d, blk, _, _) in arms.iter() {
-                    cases.push((*d, (*blk, &[])));
+                    with alloc = self.subst.scratch { cases.push((*d, (*blk, &[]))); }
                 }
                 self.b.switch(discr, (exit, &[]), &cases);
                 for (_, blk, v, fields) in arms.iter() {
                     self.b.begin(*blk);
-                    let mut steps: Vec<DropStep, A> =
-                        Vec::with_capacity_in(fields.len(), self.alloc);
+                    let mut steps = shim_scratch::<DropStep>(fields.0.len(), self.subst.scratch);
                     let tbi = self.layouts.is_tbi_ptr_variant(lay, *v);
-                    for &(off, ft) in fields.iter() {
+                    for &(off, ft) in fields.0.iter() {
                         let (p, off) = if tbi {
                             let flay = self.layout(ft)?;
                             if self.layouts.get(flay).is_zst() {
@@ -1382,7 +1400,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         } else {
                             (p, off)
                         };
-                        steps.push(DropStep::DropSized { ty: ft, p, off });
+                        with alloc = self.subst.scratch { steps.push(DropStep::DropSized { ty: ft, p, off }); }
                     }
                     self.emit_drop_sequence(&steps, unwinding)?;
                     self.b.jump((exit, &[]));
@@ -1486,10 +1504,10 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         steps: &[DropStep],
         unwinding: bool,
     ) -> Result<(), BuildError> {
-        let mut pads: Vec<(usize, blaze_lir::Block), A> = Vec::new_in(self.alloc);
+        let mut pads = scratch_vec(CapVec::<(usize, blaze_lir::Block)>::new(), self.subst.scratch);
         for (i, &step) in steps.iter().enumerate() {
             if let Some(pad) = self.emit_one_step(step, unwinding)? {
-                pads.push((steps.len() - i - 1, pad));
+                with alloc = self.subst.scratch { pads.push((steps.len() - i - 1, pad)); }
             }
         }
         pads.reverse();
@@ -1545,14 +1563,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         meta: Value,
         meta_ty: Ty,
     ) -> Result<(), BuildError> {
-        let mut field_tys: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut field_tys = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
         let node = self.node(g)?;
         if let PNode::Tuple(l) | PNode::Record(_, l) = node {
             let slice =
-                self.subst.ground.view().list(l).map_err(|_| {
-                    self.malformed("a DST tuple's fields past the ground table")
-                })?;
-            field_tys.extend_from_slice(slice);
+                self.subst.ground.view().list(l).map_err(BuildError::Erasure)?;
+            with alloc = self.subst.scratch { field_tys.extend_from_slice(slice); }
         } else if let PNode::Adt(key, args) = node {
             let adt =
                 self.adts.adt(key).ok_or(self.malformed("a DST ADT missing in drop glue"))?;
@@ -1565,14 +1581,16 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .variants
                 .first()
                 .ok_or(self.malformed("a DST struct without its variant"))?;
-            let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
-            argv.extend_from_slice(
-                self.subst
-                    .ground
-                    .view()
-                    .list(args)
-                    .map_err(|_| self.malformed("a DST struct's args past the ground table"))?,
-            );
+            let mut argv = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+            with alloc = self.subst.scratch {
+                argv.extend_from_slice(
+                    self.subst
+                        .ground
+                        .view()
+                        .list(args)
+                        .map_err(BuildError::Erasure)?,
+                );
+            }
             let fields = crate::checked_lookup::list(adt.fields, v.fields)
                 .ok_or(self.malformed("a DST struct's fields past its ADT"))?;
             for f in fields {
@@ -1584,7 +1602,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     self.subst.scratch,
                     self.adts.facts(),
                 )?;
-                field_tys.push(ft);
+                with alloc = self.subst.scratch { field_tys.push(ft); }
             }
         } else {
             return Err(
@@ -1595,20 +1613,22 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .split_last()
             .ok_or(self.malformed("an unsized struct or tuple with no fields"))?;
         let drop_fn = self.adts.drop_impl(g, self.subst.ground)?;
-        let mut steps: Vec<DropStep, A> = Vec::with_capacity_in(field_tys.len() + 1, self.alloc);
+        let mut steps = shim_scratch::<DropStep>(field_tys.len() + 1, self.subst.scratch);
         if let Some(item) = drop_fn {
             let args = self
                 .subst
                 .ground
                 .intern_list(&[g])
-                .map_err(|_| self.malformed("the ground table is full"))?;
+                .map_err(BuildError::Erasure)?;
             let may_unwind = self.adts.nounwind(item) != Some(true);
-            steps.push(DropStep::DropImpl {
-                instance: Instance { item, args },
-                p: data,
-                meta: Some((meta, meta_ty)),
-                may_unwind,
-            });
+            with alloc = self.subst.scratch {
+                steps.push(DropStep::DropImpl {
+                    instance: Instance { item, args },
+                    p: data,
+                    meta: Some((meta, meta_ty)),
+                    may_unwind,
+                });
+            }
         }
         for (i, &ft) in prefix_tys.iter().enumerate() {
             if !self.needs_drop_of(ft)? {
@@ -1621,7 +1641,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .and_then(|o| i32::try_from(o).ok())
                 .ok_or(self.malformed("a DST prefix field offset past i32"))?;
             self.check_field_alignment(lay, off, ft)?;
-            steps.push(DropStep::DropSized { ty: ft, p: data, off });
+            with alloc = self.subst.scratch { steps.push(DropStep::DropSized { ty: ft, p: data, off }); }
         }
         if self.needs_drop_of(tail_ty)? {
             let tail_ptr = match self.layouts.get(lay).tail {
@@ -1647,7 +1667,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     return Err(self.malformed("custom DST drop glue asked of a sized layout"));
                 }
             };
-            steps.push(DropStep::DropWide { ty: tail_ty, data: tail_ptr, meta, meta_ty });
+            with alloc = self.subst.scratch { steps.push(DropStep::DropWide { ty: tail_ty, data: tail_ptr, meta, meta_ty }); }
         }
         self.emit_drop_sequence(&steps, false)
     }
@@ -1662,17 +1682,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .subst
             .ground
             .intern(PNode::Ptr(Mutbl::Mut, g))
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let ptr_pass = self.pass_of(ptr_ty)?;
-        let (params, rets) = abi::sig_of_in(&[ptr_pass], Pass::Ignore, self.alloc);
-        let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-        self.b.set_signature(sig);
-        let entry = self.b.create_block(BlockKind::Normal);
-        self.b.begin(entry);
-        let mut vals: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            vals.push(self.b.param(p.ty));
-        }
+        let vals = self.begin_signature(&[ptr_pass], Pass::Ignore);
 
         if !self.needs_drop_of(g)? {
             self.b.ret(&[]);
@@ -1685,7 +1697,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 "a coroutine's `drop_in_place` glue is built by `build_coroutine` (`BuiltCoroutine::drop`), not `build_drop_glue`",
             ));
         } else if let PNode::Dynamic(_) = node {
-            let &[data, vt] = vals.as_slice() else {
+            let &[data, vt] = vals.0.as_slice() else {
                 return Err(
                     self.malformed("`drop_in_place::<dyn T>` without wide pointer parameters")
                 );
@@ -1694,7 +1706,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             self.b.ret(&[]);
             return Ok(());
         } else if let PNode::Slice(_) | PNode::Str = node {
-            let &[data, len] = vals.as_slice() else {
+            let &[data, len] = vals.0.as_slice() else {
                 return Err(
                     self.malformed("`drop_in_place::<[T]>` without wide pointer parameters")
                 );
@@ -1713,7 +1725,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
 
         let lay = self.layout(g)?;
         if self.layouts.get(lay).tail != Tail::Sized {
-            let &[data, meta] = vals.as_slice() else {
+            let &[data, meta] = vals.0.as_slice() else {
                 return Err(
                     self.malformed("`drop_in_place::<Dst>` without wide pointer parameters")
                 );
@@ -1725,7 +1737,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             self.b.ret(&[]);
             return Ok(());
         }
-        let &[p] = vals.as_slice() else {
+        let &[p] = vals.0.as_slice() else {
             return Err(self.malformed("`drop_in_place::<T>` without its thin pointer parameter"));
         };
 
@@ -1738,24 +1750,50 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             None
         };
         if let Some(list) = box_args {
-            let mut fields = Vec::new_in(self.alloc);
+            let mut fields = scratch_vec(CapVec::new(), self.subst.scratch);
             let mut cx = LayoutCx {
                 ground: self.subst.ground,
                 facts: self.adts.facts(),
                 scratch: self.subst.scratch,
             };
-            let offset = box_pointer_offset(g, &mut self.layouts, &mut cx, &mut fields)?;
+            let offset = with alloc = self.subst.scratch {
+                box_pointer_offset(g, &mut self.layouts, &mut cx, &mut fields)?
+            };
             let pointer_offset = i32::try_from(offset)
                 .map_err(|_| self.malformed("a `Box` pointer offset past i32"))?;
-            let mut steps: Vec<DropStep, A> = Vec::with_capacity_in(3, self.alloc);
-            steps.push(DropStep::BoxContents { list, p, pointer_offset });
+            let mut steps = shim_scratch::<DropStep>(3, self.subst.scratch);
+            with alloc = self.subst.scratch { steps.push(DropStep::BoxContents { list, p, pointer_offset }); }
             if let Some(item) = drop_fn {
                 let args = self
                     .subst
                     .ground
                     .intern_list(&[g])
-                    .map_err(|_| self.malformed("the ground table is full"))?;
+                    .map_err(BuildError::Erasure)?;
                 let may_unwind = self.adts.nounwind(item) != Some(true);
+                with alloc = self.subst.scratch {
+                    steps.push(DropStep::DropImpl {
+                        instance: Instance { item, args },
+                        p,
+                        meta: None,
+                        may_unwind,
+                    });
+                }
+            }
+            with alloc = self.subst.scratch { steps.push(DropStep::Parts { ty: g, lay, p }); }
+            self.emit_drop_sequence(&steps, false)?;
+            self.b.ret(&[]);
+            return Ok(());
+        }
+
+        let mut steps = shim_scratch::<DropStep>(2, self.subst.scratch);
+        if let Some(item) = drop_fn {
+            let args = self
+                .subst
+                .ground
+                .intern_list(&[g])
+                .map_err(BuildError::Erasure)?;
+            let may_unwind = self.adts.nounwind(item) != Some(true);
+            with alloc = self.subst.scratch {
                 steps.push(DropStep::DropImpl {
                     instance: Instance { item, args },
                     p,
@@ -1763,28 +1801,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     may_unwind,
                 });
             }
-            steps.push(DropStep::Parts { ty: g, lay, p });
-            self.emit_drop_sequence(&steps, false)?;
-            self.b.ret(&[]);
-            return Ok(());
         }
-
-        let mut steps: Vec<DropStep, A> = Vec::with_capacity_in(2, self.alloc);
-        if let Some(item) = drop_fn {
-            let args = self
-                .subst
-                .ground
-                .intern_list(&[g])
-                .map_err(|_| self.malformed("the ground table is full"))?;
-            let may_unwind = self.adts.nounwind(item) != Some(true);
-            steps.push(DropStep::DropImpl {
-                instance: Instance { item, args },
-                p,
-                meta: None,
-                may_unwind,
-            });
-        }
-        steps.push(DropStep::Parts { ty: g, lay, p });
+        with alloc = self.subst.scratch { steps.push(DropStep::Parts { ty: g, lay, p }); }
         self.emit_drop_sequence(&steps, false)?;
         self.b.ret(&[]);
         Ok(())
@@ -1803,27 +1821,31 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 what: "a closure shim whose requested trait is not weaker than its closure's trait",
             });
         }
-        let mut owner_args: Vec<PTy, A> = Vec::new_in(self.alloc);
-        owner_args.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(args)
-                .map_err(|_| self.malformed("a closure's args past the ground table"))?,
-        );
+        let mut owner_args = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            owner_args.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(args)
+                    .map_err(BuildError::Erasure)?,
+            );
+        }
         let sig_ty =
             ground(c.types, c.sig, &owner_args, self.subst.ground, self.subst.scratch, facts)?;
         let PNode::FnPtr(fl, _) = self.node(sig_ty)? else {
             return Err(self.malformed("a closure's signature is not a fn pointer"));
         };
-        let mut all_sig: Vec<PTy, A> = Vec::new_in(self.alloc);
-        all_sig.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(fl)
-                .map_err(|_| self.malformed("a closure's sig list past the ground table"))?,
-        );
+        let mut all_sig = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            all_sig.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(fl)
+                    .map_err(BuildError::Erasure)?,
+            );
+        }
         let (&output, inputs) = all_sig
             .split_last()
             .ok_or(self.malformed("a closure's signature without its output"))?;
@@ -1832,11 +1854,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .subst
                 .ground
                 .intern_list(inputs)
-                .map_err(|_| self.malformed("the ground table is full"))?;
+                .map_err(BuildError::Erasure)?;
             self.subst
                 .ground
                 .intern(PNode::Tuple(l))
-                .map_err(|_| self.malformed("the ground table is full"))?
+                .map_err(BuildError::Erasure)?
         };
         let target_kind = c.kind;
         let target_item = self
@@ -1847,7 +1869,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .subst
             .ground
             .intern_list(&[closure_ty, args_tuple])
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let target_inst = Instance { item: target_item, args: target_args };
 
         let env_lay = self.layout(closure_ty)?;
@@ -1855,7 +1877,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .subst
             .ground
             .intern(PNode::Ref(Mutbl::Not, closure_ty))
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let ptr_lay = self.layout(ptr_ty)?;
         let ptr_pass = self.pass_of(ptr_ty)?;
         let self_lay = match which {
@@ -1867,68 +1889,65 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             FnTrait::FnOnce => self.pass_of(closure_ty)?,
         };
 
-        let mut in_lays: Vec<LayoutId, A> = Vec::with_capacity_in(inputs.len(), self.alloc);
-        let mut in_passes: Vec<Pass, A> = Vec::with_capacity_in(inputs.len(), self.alloc);
-        let mut sig_passes: Vec<Pass, A> = Vec::with_capacity_in(inputs.len() + 1, self.alloc);
-        sig_passes.push(self_pass);
+        let mut in_lays = shim_scratch::<LayoutId>(inputs.len(), self.subst.scratch);
+        let mut in_passes = shim_scratch::<Pass>(inputs.len(), self.subst.scratch);
+        let mut sig_passes = shim_scratch::<Pass>(inputs.len() + 1, self.subst.scratch);
+        with alloc = self.subst.scratch { sig_passes.push(self_pass); }
         for &gi in inputs {
             let l = self.layout(gi)?;
             let p = self.pass_of(gi)?;
-            in_lays.push(l);
-            in_passes.push(p);
-            sig_passes.push(p);
+            with alloc = self.subst.scratch {
+                in_lays.push(l);
+                in_passes.push(p);
+                sig_passes.push(p);
+            }
         }
         let ret_lay = self.layout(output)?;
         let ret_pass = self.pass_of(output)?;
-        let (params, rets) = abi::sig_of_in(&sig_passes, ret_pass, self.alloc);
-        let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-        self.b.set_signature(own_sig);
-        let entry = self.b.create_block(BlockKind::Normal);
-        self.b.begin(entry);
-        let mut vals: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            vals.push(self.b.param(p.ty));
-        }
-        let mut next = vals.iter().copied();
+        let vals = self.begin_signature(&sig_passes, ret_pass);
+        let mut next = vals.0.iter().copied();
         let sret = if matches!(ret_pass, Pass::Ref | Pass::Memory { .. }) {
             Some(next.next().ok_or(self.malformed("a closure shim missing its sret pointer"))?)
         } else {
             None
         };
         let me = self.take_param(self_lay, self_pass, &mut next)?;
-        let mut arg_vals: Vec<V, A> = Vec::with_capacity_in(inputs.len() + 1, self.alloc);
-        let mut arg_lays: Vec<LayoutId, A> = Vec::with_capacity_in(inputs.len() + 1, self.alloc);
-        let mut arg_passes: Vec<Pass, A> = Vec::with_capacity_in(inputs.len() + 1, self.alloc);
+        let mut arg_vals = shim_scratch::<V>(inputs.len() + 1, self.subst.scratch);
+        let mut arg_lays = shim_scratch::<LayoutId>(inputs.len() + 1, self.subst.scratch);
+        let mut arg_passes = shim_scratch::<Pass>(inputs.len() + 1, self.subst.scratch);
 
         // If `which == FnOnce`, we own the closure environment and must drop it after calling
         // the `Fn`/`FnMut` body (and on unwind).
         let owned_env_ptr = match which {
             FnTrait::Fn | FnTrait::FnMut => {
-                arg_vals.push(me);
+                with alloc = self.subst.scratch { arg_vals.push(me); }
                 None
             }
             FnTrait::FnOnce => {
                 let (ptr, off) = self.in_memory(me, env_lay)?;
                 let addr = self.offset_addr(ptr, off);
-                arg_vals.push(V::One(addr));
+                with alloc = self.subst.scratch { arg_vals.push(V::One(addr)); }
                 Some(addr)
             }
         };
-        arg_lays.push(ptr_lay);
-        arg_passes.push(ptr_pass);
+        with alloc = self.subst.scratch {
+            arg_lays.push(ptr_lay);
+            arg_passes.push(ptr_pass);
+        }
         for (&l, &p) in in_lays.iter().zip(in_passes.iter()) {
-            arg_vals.push(self.take_param(l, p, &mut next)?);
-            arg_lays.push(l);
-            arg_passes.push(p);
+            with alloc = self.subst.scratch {
+                arg_vals.push(self.take_param(l, p, &mut next)?);
+                arg_lays.push(l);
+                arg_passes.push(p);
+            }
         }
 
         let target_ref = self.func_ref(target_inst)?;
         let env_needs_drop = owned_env_ptr.is_some() && self.needs_drop_of(closure_ty)?;
         let result = if env_needs_drop && self.panic == Panic::Unwind {
             // Invoke target so the owned closure environment is dropped even if the body unwinds.
-            let mut c_passes: Vec<Pass, A> = Vec::with_capacity_in(arg_passes.len(), self.alloc);
-            let mut c_values: Vec<Value, A> =
-                Vec::with_capacity_in(arg_passes.len() + 1, self.alloc);
+            let mut c_passes = shim_scratch::<Pass>(arg_passes.len(), self.subst.scratch);
+            let mut c_values = shim_scratch::<Value>(arg_passes.len() + 1, self.subst.scratch);
             let sret_slot = match ret_pass {
                 Pass::Ref | Pass::Memory { .. } => {
                     let p = match sret {
@@ -1938,17 +1957,17 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                             self.b.slot_addr(s)
                         }
                     };
-                    c_values.push(p);
+                    with alloc = self.subst.scratch { c_values.push(p); }
                     Some(p)
                 }
                 Pass::Ignore | Pass::Scalar { .. } | Pass::Wide { .. } | Pass::Words { .. } | Pass::Hfa { .. } => None,
             };
             for ((&v, &l), &p) in arg_vals.iter().zip(arg_lays.iter()).zip(arg_passes.iter()) {
                 self.pass_arg(v, l, p, &mut c_values)?;
-                c_passes.push(p);
+                with alloc = self.subst.scratch { c_passes.push(p); }
             }
-            let (c_params, c_rets) = abi::sig_of_in(&c_passes, ret_pass, self.alloc);
-            let c_sig = self.b.sig(Conv::C, Variadic::No, &c_params, &c_rets);
+            let (c_params, c_rets) = abi::sig_scratch(&c_passes, &[], ret_pass, self.subst.scratch);
+            let c_sig = self.b.sig(Conv::C, Variadic::No, &c_params.0, &c_rets.0);
             let normal = self.b.create_block(BlockKind::Normal);
             let pad = self.b.create_block(BlockKind::Cleanup);
             let r = self.b.invoke(Flags::NONE, target_ref, c_sig, &c_values, normal, pad);
@@ -2008,14 +2027,16 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let PNode::Tuple(tl) = self.node(tuple)? else {
             return Err(self.malformed("a fn shim's arguments not a tuple"));
         };
-        let mut inputs: Vec<PTy, A> = Vec::new_in(self.alloc);
-        inputs.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(tl)
-                .map_err(|_| self.malformed("a tuple list past the ground table"))?,
-        );
+        let mut inputs = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            inputs.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(tl)
+                    .map_err(BuildError::Erasure)?,
+            );
+        }
 
         let node = self.node(callee)?;
         let (direct_inst, callee_abi, output) = if let PNode::FnDef(item, args) = node {
@@ -2031,7 +2052,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .ground
                 .view()
                 .list(args)
-                .map_err(|_| self.malformed("a fn item's args past the ground table"))?;
+                .map_err(BuildError::Erasure)?;
             if slice != self.subst.args {
                 return Err(
                     self.malformed("a fn item shim whose args do not match `subst.args`")
@@ -2063,7 +2084,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .ground
                 .view()
                 .list(fl)
-                .map_err(|_| self.malformed("a fn ptr sig list past the ground table"))?;
+                .map_err(BuildError::Erasure)?;
             let (&output, ins) =
                 all.split_last().ok_or(self.malformed("a fn pointer without its output"))?;
             if ins.len() != inputs.len() {
@@ -2085,7 +2106,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .subst
             .ground
             .intern(PNode::Ptr(Mutbl::Not, callee))
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let self_ty = match which {
             FnTrait::Fn | FnTrait::FnMut => ptr_ty,
             FnTrait::FnOnce => callee,
@@ -2093,38 +2114,34 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let self_lay = self.layout(self_ty)?;
         let self_pass = self.pass_of(self_ty)?;
 
-        let mut in_lays: Vec<LayoutId, A> = Vec::with_capacity_in(inputs.len(), self.alloc);
-        let mut shim_passes: Vec<Pass, A> = Vec::with_capacity_in(inputs.len() + 1, self.alloc);
-        shim_passes.push(self_pass);
+        let mut in_lays = shim_scratch::<LayoutId>(inputs.len(), self.subst.scratch);
+        let mut shim_passes = shim_scratch::<Pass>(inputs.len() + 1, self.subst.scratch);
+        with alloc = self.subst.scratch { shim_passes.push(self_pass); }
         for &gi in inputs.iter() {
             let l = self.layout(gi)?;
             let p = self.pass_of(gi)?;
-            in_lays.push(l);
-            shim_passes.push(p);
+            with alloc = self.subst.scratch {
+                in_lays.push(l);
+                shim_passes.push(p);
+            }
         }
         let ret_lay = self.layout(output)?;
         let shim_ret_pass = self.pass_of(output)?;
-        let (params, rets) = abi::sig_of_in(&shim_passes, shim_ret_pass, self.alloc);
-        let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-        self.b.set_signature(own_sig);
-        let entry = self.b.create_block(BlockKind::Normal);
-        self.b.begin(entry);
-        let mut vals: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            vals.push(self.b.param(p.ty));
-        }
-        let mut next = vals.iter().copied();
+        let vals = self.begin_signature(&shim_passes, shim_ret_pass);
+        let mut next = vals.0.iter().copied();
         let sret = if matches!(shim_ret_pass, Pass::Ref | Pass::Memory { .. }) {
             Some(next.next().ok_or(self.malformed("a fn shim missing its sret pointer"))?)
         } else {
             None
         };
         let me = self.take_param(self_lay, self_pass, &mut next)?;
-        let mut arg_vals: Vec<V, A> = Vec::with_capacity_in(inputs.len(), self.alloc);
-        let mut call_passes: Vec<Pass, A> = Vec::with_capacity_in(inputs.len(), self.alloc);
+        let mut arg_vals = shim_scratch::<V>(inputs.len(), self.subst.scratch);
+        let mut call_passes = shim_scratch::<Pass>(inputs.len(), self.subst.scratch);
         for ((&gi, &l), &sp) in inputs.iter().zip(in_lays.iter()).zip(shim_passes.iter().skip(1)) {
-            arg_vals.push(self.take_param(l, sp, &mut next)?);
-            call_passes.push(self.pass_of_abi(gi, callee_abi)?);
+            with alloc = self.subst.scratch {
+                arg_vals.push(self.take_param(l, sp, &mut next)?);
+                call_passes.push(self.pass_of_abi(gi, callee_abi)?);
+            }
         }
         let (target, loc) = match direct_inst {
             Some(inst) => {
@@ -2188,8 +2205,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             ));
         }
         let n = sig.inputs.len();
-        let mut in_lays: Vec<LayoutId, A> = Vec::with_capacity_in(n, self.alloc);
-        let mut in_passes: Vec<Pass, A> = Vec::with_capacity_in(n, self.alloc);
+        let mut in_lays = shim_scratch::<LayoutId>(n, self.subst.scratch);
+        let mut in_passes = shim_scratch::<Pass>(n, self.subst.scratch);
         for &t in sig.inputs.iter() {
             let g = ground(
                 sig.types,
@@ -2201,8 +2218,10 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             )?;
             let l = self.layout(g)?;
             let p = self.pass_of(g)?;
-            in_lays.push(l);
-            in_passes.push(p);
+            with alloc = self.subst.scratch {
+                in_lays.push(l);
+                in_passes.push(p);
+            }
         }
         let output = ground(
             sig.types,
@@ -2214,24 +2233,16 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         )?;
         let ret_lay = self.layout(output)?;
         let ret_pass = self.pass_of(output)?;
-        let (params, rets) = abi::sig_of_in(&in_passes, ret_pass, self.alloc);
-        let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-        self.b.set_signature(own_sig);
-        let entry = self.b.create_block(BlockKind::Normal);
-        self.b.begin(entry);
-        let mut vals: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            vals.push(self.b.param(p.ty));
-        }
-        let mut next = vals.iter().copied();
+        let vals = self.begin_signature(&in_passes, ret_pass);
+        let mut next = vals.0.iter().copied();
         let sret = if matches!(ret_pass, Pass::Ref | Pass::Memory { .. }) {
             Some(next.next().ok_or(self.malformed("a ctor fn missing its sret pointer"))?)
         } else {
             None
         };
-        let mut fields: Vec<V, A> = Vec::with_capacity_in(n, self.alloc);
+        let mut fields = shim_scratch::<V>(n, self.subst.scratch);
         for (&l, &p) in in_lays.iter().zip(in_passes.iter()) {
-            fields.push(self.take_param(l, p, &mut next)?);
+            with alloc = self.subst.scratch { fields.push(self.take_param(l, p, &mut next)?); }
         }
         if self.layouts.get(ret_lay).is_zst() {
             self.b.ret(&[]);
@@ -2303,8 +2314,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             return Err(self.malformed("a \"rust-call\" fn taken as a fn pointer"));
         }
         let n = sig.call_inputs().count();
-        let mut in_lays: Vec<LayoutId, A> = Vec::with_capacity_in(n, self.alloc);
-        let mut in_passes: Vec<Pass, A> = Vec::with_capacity_in(n, self.alloc);
+        let mut in_lays = shim_scratch::<LayoutId>(n, self.subst.scratch);
+        let mut in_passes = shim_scratch::<Pass>(n, self.subst.scratch);
         for t in sig.call_inputs() {
             let g = ground(
                 sig.types,
@@ -2316,8 +2327,10 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             )?;
             let l = self.layout(g)?;
             let p = self.pass_of_abi(g, abi)?;
-            in_lays.push(l);
-            in_passes.push(p);
+            with alloc = self.subst.scratch {
+                in_lays.push(l);
+                in_passes.push(p);
+            }
         }
         let output = ground(
             sig.types,
@@ -2331,30 +2344,22 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let ret_pass = self.pass_of_abi(output, abi)?;
         abi::check_c_hfa_args(&in_passes)
             .map_err(|why| BuildError::CAbi { item: Some(callee), why })?;
-        let (params, rets) = abi::sig_of_in(&in_passes, ret_pass, self.alloc);
-        let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-        self.b.set_signature(own_sig);
-        let entry = self.b.create_block(BlockKind::Normal);
-        self.b.begin(entry);
-        let mut vals: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            vals.push(self.b.param(p.ty));
-        }
-        let mut next = vals.iter().copied();
+        let vals = self.begin_signature(&in_passes, ret_pass);
+        let mut next = vals.0.iter().copied();
         let sret = if matches!(ret_pass, Pass::Ref | Pass::Memory { .. }) {
             Some(next.next().ok_or(self.malformed("a reify shim missing its sret pointer"))?)
         } else {
             None
         };
-        let mut arg_vals: Vec<V, A> = Vec::with_capacity_in(n, self.alloc);
+        let mut arg_vals = shim_scratch::<V>(n, self.subst.scratch);
         for (&l, &p) in in_lays.iter().zip(in_passes.iter()) {
-            arg_vals.push(self.take_param(l, p, &mut next)?);
+            with alloc = self.subst.scratch { arg_vals.push(self.take_param(l, p, &mut next)?); }
         }
         let args = self
             .subst
             .ground
             .intern_list(self.subst.args)
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let target_inst = Instance { item: callee, args };
         let loc = self.def_site_caller_arg(target_inst, callee, Some(sig))?;
         if loc.is_none() {
@@ -2390,14 +2395,16 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         sig: Option<&FnSig<'_>>,
     ) -> Result<(), BuildError> {
         let is_fn_once = self.adts.fn_trait_method(FnTrait::FnOnce) == Some(target.item);
-        let mut target_args: Vec<PTy, A> = Vec::new_in(self.alloc);
-        target_args.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(target.args)
-                .map_err(|_| self.malformed("a vtable shim target args past ground table"))?,
-        );
+        let mut target_args = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            target_args.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(target.args)
+                    .map_err(BuildError::Erasure)?,
+            );
+        }
         let builtin_fn_once = if let (true, &[callee_ty, tuple_ty]) = (is_fn_once, target_args.as_slice()) {
             matches!(self.node(callee_ty)?, PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..))
                 .then_some((callee_ty, tuple_ty))
@@ -2405,34 +2412,38 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             None
         };
 
-        let mut arg_tys: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut arg_tys = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
         let (self_ty, output, callee_abi, has_site) = if let Some((callee_ty, tuple_ty)) =
             builtin_fn_once
         {
             let PNode::Tuple(tl) = self.node(tuple_ty)? else {
                 return Err(self.malformed("a `FnOnce` vtable shim's arguments not a tuple"));
             };
-            arg_tys.extend_from_slice(
-                self.subst
-                    .ground
-                    .view()
-                    .list(tl)
-                    .map_err(|_| self.malformed("a tuple list past the ground table"))?,
-            );
+            with alloc = self.subst.scratch {
+                arg_tys.extend_from_slice(
+                    self.subst
+                        .ground
+                        .view()
+                        .list(tl)
+                        .map_err(BuildError::Erasure)?,
+                );
+            }
             let node = self.node(callee_ty)?;
             let output = if let PNode::Closure { owner, ordinal, args } = node {
                 let facts = self.adts.facts();
                 let c = facts
                     .closure(owner, ordinal)
                     .ok_or(self.malformed("a closure without facts in vtable shim"))?;
-                let mut oa: Vec<PTy, A> = Vec::new_in(self.alloc);
-                oa.extend_from_slice(
-                    self.subst
-                        .ground
-                        .view()
-                        .list(args)
-                        .map_err(|_| self.malformed("closure args past ground table"))?,
-                );
+                let mut oa = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+                with alloc = self.subst.scratch {
+                    oa.extend_from_slice(
+                        self.subst
+                            .ground
+                            .view()
+                            .list(args)
+                            .map_err(BuildError::Erasure)?,
+                    );
+                }
                 let sig_ty =
                     ground(c.types, c.sig, &oa, self.subst.ground, self.subst.scratch, facts)?;
                 let PNode::FnPtr(fl, _) = self.node(sig_ty)? else {
@@ -2443,7 +2454,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .ground
                     .view()
                     .list(fl)
-                    .map_err(|_| self.malformed("fn ptr list past ground table"))?
+                    .map_err(BuildError::Erasure)?
                     .last()
                     .ok_or(self.malformed("closure sig without output"))?
             } else if let PNode::FnDef(_, fn_args) = node {
@@ -2454,7 +2465,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .ground
                     .view()
                     .list(fn_args)
-                    .map_err(|_| self.malformed("fn args past ground table"))?
+                    .map_err(BuildError::Erasure)?
                     != self.subst.args
                 {
                     return Err(self.malformed("a fn item vtable shim with mismatched args"));
@@ -2473,7 +2484,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .ground
                     .view()
                     .list(fl)
-                    .map_err(|_| self.malformed("fn ptr list past ground table"))?
+                    .map_err(BuildError::Erasure)?
                     .last()
                     .ok_or(self.malformed("fn ptr without output"))?
             } else {
@@ -2506,7 +2517,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 self.adts.facts(),
             )?;
             for t in inputs {
-                arg_tys.push(self.ground_sig(sig.types, t)?);
+                with alloc = self.subst.scratch { arg_tys.push(self.ground_sig(sig.types, t)?); }
             }
             if abi == Abi::RustCall {
                 let tuple_ty = arg_tys.pop().ok_or(
@@ -2517,41 +2528,37 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         "a \"rust-call\" vtable shim target's last param is not a tuple",
                     ));
                 };
-                arg_tys.extend_from_slice(
-                    self.subst
-                        .ground
-                        .view()
-                        .list(tl)
-                        .map_err(|_| self.malformed("tuple list past ground table"))?,
-                );
+                with alloc = self.subst.scratch {
+                    arg_tys.extend_from_slice(
+                        self.subst
+                            .ground
+                            .view()
+                            .list(tl)
+                            .map_err(BuildError::Erasure)?,
+                    );
+                }
             }
             (self_ty, output, abi, true)
         };
 
         let ptr_pass = Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false };
-        let mut arg_lays: Vec<LayoutId, A> = Vec::with_capacity_in(arg_tys.len(), self.alloc);
-        let mut shim_passes: Vec<Pass, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
-        shim_passes.push(ptr_pass);
+        let mut arg_lays = shim_scratch::<LayoutId>(arg_tys.len(), self.subst.scratch);
+        let mut shim_passes = shim_scratch::<Pass>(1 + arg_tys.len(), self.subst.scratch);
+        with alloc = self.subst.scratch { shim_passes.push(ptr_pass); }
         for &gi in arg_tys.iter() {
             let l = self.layout(gi)?;
             let p = self.pass_of_abi(gi, callee_abi)?;
-            arg_lays.push(l);
-            shim_passes.push(p);
+            with alloc = self.subst.scratch {
+                arg_lays.push(l);
+                shim_passes.push(p);
+            }
         }
         let ret_lay = self.layout(output)?;
         let ret_pass = self.pass_of_abi(output, callee_abi)?;
         abi::check_c_hfa_args(&shim_passes)
             .map_err(|why| BuildError::CAbi { item: Some(target.item), why })?;
-        let (params, rets) = abi::sig_of_in(&shim_passes, ret_pass, self.alloc);
-        let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-        self.b.set_signature(own_sig);
-        let entry = self.b.create_block(BlockKind::Normal);
-        self.b.begin(entry);
-        let mut vals: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            vals.push(self.b.param(p.ty));
-        }
-        let mut next = vals.iter().copied();
+        let vals = self.begin_signature(&shim_passes, ret_pass);
+        let mut next = vals.0.iter().copied();
         let sret = if matches!(ret_pass, Pass::Ref | Pass::Memory { .. }) {
             Some(next.next().ok_or(self.malformed("a vtable shim missing its sret pointer"))?)
         } else {
@@ -2563,16 +2570,20 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let self_pass = self.pass_of_abi(self_ty, callee_abi)?;
         let self_val = self.load_at(data_ptr, 0, self_lay)?;
 
-        let mut call_vals: Vec<V, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
-        let mut call_lays: Vec<LayoutId, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
-        let mut call_passes: Vec<Pass, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
-        call_vals.push(self_val);
-        call_lays.push(self_lay);
-        call_passes.push(self_pass);
+        let mut call_vals = shim_scratch::<V>(1 + arg_tys.len(), self.subst.scratch);
+        let mut call_lays = shim_scratch::<LayoutId>(1 + arg_tys.len(), self.subst.scratch);
+        let mut call_passes = shim_scratch::<Pass>(1 + arg_tys.len(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            call_vals.push(self_val);
+            call_lays.push(self_lay);
+            call_passes.push(self_pass);
+        }
         for (&l, &p) in arg_lays.iter().zip(shim_passes.iter().skip(1)) {
-            call_vals.push(self.take_param(l, p, &mut next)?);
-            call_lays.push(l);
-            call_passes.push(p);
+            with alloc = self.subst.scratch {
+                call_vals.push(self.take_param(l, p, &mut next)?);
+                call_lays.push(l);
+                call_passes.push(p);
+            }
         }
         let loc = if has_site {
             self.def_site_caller_arg(target, target.item, sig)?
@@ -2649,7 +2660,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .subst
             .ground
             .intern_list(&[ft])
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let inst = Instance { item: clone, args };
         let loc = self.def_site_caller_arg(inst, clone, None)?;
         let target_ref = self.func_ref(inst)?;
@@ -2667,8 +2678,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             )?;
             return Ok((v, None));
         }
-        let mut c_passes: Vec<Pass, A> = Vec::with_capacity_in(2, self.alloc);
-        let mut c_values: Vec<Value, A> = Vec::with_capacity_in(3, self.alloc);
+        let mut c_passes = shim_scratch::<Pass>(2, self.subst.scratch);
+        let mut c_values = shim_scratch::<Value>(3, self.subst.scratch);
         let sret_slot = match fpass {
             Pass::Ref | Pass::Memory { .. } => {
                 let p = match sret_reuse {
@@ -2678,19 +2689,23 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         self.b.slot_addr(s)
                     }
                 };
-                c_values.push(p);
+                with alloc = self.subst.scratch { c_values.push(p); }
                 Some(p)
             }
             Pass::Ignore | Pass::Scalar { .. } | Pass::Wide { .. } | Pass::Words { .. } | Pass::Hfa { .. } => None,
         };
-        c_values.push(field_ptr);
-        c_passes.push(ptr_pass);
-        if let Some(loc) = loc {
-            c_values.push(loc);
+        with alloc = self.subst.scratch {
+            c_values.push(field_ptr);
             c_passes.push(ptr_pass);
         }
-        let (c_params, c_rets) = abi::sig_of_in(&c_passes, fpass, self.alloc);
-        let c_sig = self.b.sig(Conv::C, Variadic::No, &c_params, &c_rets);
+        if let Some(loc) = loc {
+            with alloc = self.subst.scratch {
+                c_values.push(loc);
+                c_passes.push(ptr_pass);
+            }
+        }
+        let (c_params, c_rets) = abi::sig_scratch(&c_passes, &[], fpass, self.subst.scratch);
+        let c_sig = self.b.sig(Conv::C, Variadic::No, &c_params.0, &c_rets.0);
         let normal = self.b.create_block(BlockKind::Normal);
         let pad = self.b.create_block(BlockKind::Cleanup);
         let r = self.b.invoke(Flags::NONE, target_ref, c_sig, &c_values, normal, pad);
@@ -2705,7 +2720,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let &[me] = self.subst.args else {
             return Err(self.malformed("a builtin `clone` whose instance is not `[Self]`"));
         };
-        let mut fields: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut fields = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
         let mut base = 0u64;
         let mut is_union = false;
         let node = self.node(me)?;
@@ -2717,8 +2732,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .ground
                 .view()
                 .list(l)
-                .map_err(|_| self.malformed("a tuple list past the ground table"))?;
-            fields.extend_from_slice(slice);
+                .map_err(BuildError::Erasure)?;
+            with alloc = self.subst.scratch { fields.extend_from_slice(slice); }
             Some(me)
         } else if let PNode::Union(l) = node {
             is_union = true;
@@ -2727,22 +2742,24 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .ground
                 .view()
                 .list(l)
-                .map_err(|_| self.malformed("a union list past the ground table"))?;
-            fields.extend_from_slice(slice);
+                .map_err(BuildError::Erasure)?;
+            with alloc = self.subst.scratch { fields.extend_from_slice(slice); }
             if slice.is_empty() { None } else { Some(me) }
         } else if let PNode::Closure { owner, ordinal, args } = node {
             let facts = self.adts.facts();
             let c = facts
                 .closure(owner, ordinal)
                 .ok_or(self.malformed("a closure without facts in builtin `clone`"))?;
-            let mut oa: Vec<PTy, A> = Vec::new_in(self.alloc);
-            oa.extend_from_slice(
-                self.subst
-                    .ground
-                    .view()
-                    .list(args)
-                    .map_err(|_| self.malformed("closure args past ground table"))?,
-            );
+            let mut oa = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+            with alloc = self.subst.scratch {
+                oa.extend_from_slice(
+                    self.subst
+                        .ground
+                        .view()
+                        .list(args)
+                        .map_err(BuildError::Erasure)?,
+                );
+            }
             let env =
                 ground(c.types, c.env, &oa, self.subst.ground, self.subst.scratch, facts)?;
             let PNode::Tuple(el) = self.node(env)? else {
@@ -2753,8 +2770,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .ground
                 .view()
                 .list(el)
-                .map_err(|_| self.malformed("a closure env past the ground table"))?;
-            fields.extend_from_slice(slice);
+                .map_err(BuildError::Erasure)?;
+            with alloc = self.subst.scratch { fields.extend_from_slice(slice); }
             if !fields.is_empty() {
                 let lc = self.layout(me)?;
                 base = self.layouts.field_offset(lc, 0).ok_or(self.malformed(
@@ -2770,14 +2787,16 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             if adt.kind != AdtKind::Struct || adt.variants.len() != 1 {
                 return Err(self.malformed("a builtin `clone` of an ADT that is not a struct"));
             }
-            let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
-            argv.extend_from_slice(
-                self.subst
-                    .ground
-                    .view()
-                    .list(adt_args)
-                    .map_err(|_| self.malformed("an ADT's args past the ground table"))?,
-            );
+            let mut argv = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+            with alloc = self.subst.scratch {
+                argv.extend_from_slice(
+                    self.subst
+                        .ground
+                        .view()
+                        .list(adt_args)
+                        .map_err(BuildError::Erasure)?,
+                );
+            }
             for f in adt.fields.iter() {
                 let g = ground(
                     adt.types,
@@ -2787,7 +2806,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     self.subst.scratch,
                     facts,
                 )?;
-                fields.push(g);
+                with alloc = self.subst.scratch { fields.push(g); }
             }
             if fields.is_empty() { None } else { Some(me) }
         } else {
@@ -2799,16 +2818,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let me_lay = self.layout(me)?;
         let ret_pass = self.pass_of(me)?;
         let ptr_pass = Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false };
-        let (params, rets) = abi::sig_of_in(&[ptr_pass], ret_pass, self.alloc);
-        let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-        self.b.set_signature(own_sig);
-        let entry = self.b.create_block(BlockKind::Normal);
-        self.b.begin(entry);
-        let mut vals: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            vals.push(self.b.param(p.ty));
-        }
-        let mut next = vals.iter().copied();
+        let vals = self.begin_signature(&[ptr_pass], ret_pass);
+        let mut next = vals.0.iter().copied();
         let sret = if matches!(ret_pass, Pass::Ref | Pass::Memory { .. }) {
             Some(next.next().ok_or(self.malformed("a builtin `clone` missing its sret pointer"))?)
         } else {
@@ -2886,17 +2897,15 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     if cap != fields.len() {
                         return Err(self.malformed("a union layout with a mismatched member count"));
                     }
-                    let mut arms: Vec<(u128, u32, blaze_lir::Block), A> =
-                        Vec::with_capacity_in(fields.len(), self.alloc);
+                    let mut arms = shim_scratch::<(u128, u32, blaze_lir::Block)>(fields.len(), self.subst.scratch);
                     for v in 0..count {
                         let d = self.discriminant_bits(me_lay, v, dmask)?;
                         let blk = self.b.create_block(BlockKind::Normal);
-                        arms.push((d, v, blk));
+                        with alloc = self.subst.scratch { arms.push((d, v, blk)); }
                     }
-                    let mut cases: Vec<(u128, (blaze_lir::Block, &[Value])), A> =
-                        Vec::with_capacity_in(arms.len(), self.alloc);
+                    let mut cases = shim_scratch::<(u128, (blaze_lir::Block, &[Value]))>(arms.len(), self.subst.scratch);
                     for &(d, _, blk) in arms.iter() {
-                        cases.push((d, (blk, &[])));
+                        with alloc = self.subst.scratch { cases.push((d, (blk, &[]))); }
                     }
                     self.b.switch(discr, (none, &[]), &cases);
                     self.b.begin(none);
@@ -2954,8 +2963,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 self.b.slot_addr(slot)
             }
         };
-        let mut drops = Vec::new_in(self.alloc);
-        let mut pads: Vec<(usize, blaze_lir::Block), A> = Vec::new_in(self.alloc);
+        let mut drops = scratch_vec(CapVec::new(), self.subst.scratch);
+        let mut pads = scratch_vec(CapVec::<(usize, blaze_lir::Block)>::new(), self.subst.scratch);
         for (j, &ft) in fields.iter().enumerate() {
             let idx = u32::try_from(j).map_err(|_| self.malformed("a field index past u32"))?;
             let foff = self
@@ -2975,13 +2984,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             let (cloned, pad) =
                 self.call_clone_field(clone, ft, field_ptr, flay, fpass, reuse, !drops.is_empty())?;
             if let Some(pad) = pad {
-                pads.push((drops.len(), pad));
+                with alloc = self.subst.scratch { pads.push((drops.len(), pad)); }
             }
             if reuse.is_none() {
                 self.store_v(dst, off, flay, cloned)?;
             }
             if self.needs_drop_of(ft)? {
-                drops.push(DropStep::DropSized { ty: ft, p: dst, off });
+                with alloc = self.subst.scratch { drops.push(DropStep::DropSized { ty: ft, p: dst, off }); }
             }
         }
         self.emit_cleanup_ladder(&pads, |i| drops.get(i).copied())?;
@@ -3005,29 +3014,23 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let PNode::Union(dst_l_list) = self.node(dst)? else {
             return Err(self.malformed("a builtin `from` whose `Self` is not a structural union"));
         };
-        let mut dst_members: Vec<PTy, A> = Vec::new_in(self.alloc);
-        dst_members.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(dst_l_list)
-                .map_err(|_| self.malformed("a union list past the ground table"))?,
-        );
+        let mut dst_members = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+        with alloc = self.subst.scratch {
+            dst_members.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(dst_l_list)
+                    .map_err(BuildError::Erasure)?,
+            );
+        }
 
         let dst_lay = self.layout(dst)?;
         let ret_pass = self.pass_of(dst)?;
         let src_lay = self.layout(src)?;
         let src_pass = self.pass_of(src)?;
-        let (params, rets) = abi::sig_of_in(&[src_pass], ret_pass, self.alloc);
-        let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
-        self.b.set_signature(own_sig);
-        let entry = self.b.create_block(BlockKind::Normal);
-        self.b.begin(entry);
-        let mut vals: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            vals.push(self.b.param(p.ty));
-        }
-        let mut next = vals.iter().copied();
+        let vals = self.begin_signature(&[src_pass], ret_pass);
+        let mut next = vals.0.iter().copied();
         let sret = if matches!(ret_pass, Pass::Ref | Pass::Memory { .. }) {
             Some(next.next().ok_or(self.malformed("a builtin `from` missing its sret pointer"))?)
         } else {
@@ -3036,16 +3039,18 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let v = self.take_param(src_lay, src_pass, &mut next)?;
 
         let mut inject_member: Option<u32> = None;
-        let mut src_members: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut src_members = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
         let node = self.node(src)?;
         if let PNode::Union(src_l_list) = node {
-            src_members.extend_from_slice(
-                self.subst
-                    .ground
-                    .view()
-                    .list(src_l_list)
-                    .map_err(|_| self.malformed("a source union list past the ground table"))?,
-            );
+            with alloc = self.subst.scratch {
+                src_members.extend_from_slice(
+                    self.subst
+                        .ground
+                        .view()
+                        .list(src_l_list)
+                        .map_err(BuildError::Erasure)?,
+                );
+            }
             if let [only] = src_members.as_slice() {
                 let j = dst_members
                     .iter()
@@ -3110,7 +3115,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
 
         // Multi-member source sub-union -> destination super-union remapping.
-        let tags = union_remap(&src_members, &dst_members, self.alloc)?;
+        let tags = union_remap(&src_members, &dst_members, self.subst.scratch)?;
         if self.layouts.get(dst_lay).is_zst() {
             return self.ret_value(V::None, dst_lay, ret_pass, sret);
         }
@@ -3159,7 +3164,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let idx = usize::try_from(index)
                     .map_err(|_| self.malformed("a source union variant past usize"))?;
                 let &sm = src_members.get(idx).ok_or(self.malformed("a source union variant past its members"))?;
-                let &tag = tags.get(idx).ok_or(self.malformed("a source union variant past its remap"))?;
+                let &tag = tags.0.get(idx).ok_or(self.malformed("a source union variant past its remap"))?;
                 copy_member(self, index, tag, sm)?;
             }
             Variants::Multiple { tag, .. } => {
@@ -3180,19 +3185,17 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 )?;
                 let join = self.b.create_block(BlockKind::Normal);
                 let none = self.b.create_block(BlockKind::Cold);
-                let mut arms: Vec<(u128, blaze_lir::Block, u32, u32, PTy), A> =
-                    Vec::with_capacity_in(src_members.len(), self.alloc);
-                for (i_idx, (&sm, &j)) in src_members.iter().zip(tags.iter()).enumerate() {
+                let mut arms = shim_scratch::<(u128, blaze_lir::Block, u32, u32, PTy)>(src_members.len(), self.subst.scratch);
+                for (i_idx, (&sm, &j)) in src_members.iter().zip(tags.0.iter()).enumerate() {
                     let i = u32::try_from(i_idx)
                         .map_err(|_| self.malformed("a union variant index past u32"))?;
                     let d = self.discriminant_bits(src_lay, i, dmask)?;
                     let blk = self.b.create_block(BlockKind::Normal);
-                    arms.push((d, blk, i, j, sm));
+                    with alloc = self.subst.scratch { arms.push((d, blk, i, j, sm)); }
                 }
-                let mut cases: Vec<(u128, (blaze_lir::Block, &[Value])), A> =
-                    Vec::with_capacity_in(arms.len(), self.alloc);
+                let mut cases = shim_scratch::<(u128, (blaze_lir::Block, &[Value]))>(arms.len(), self.subst.scratch);
                 for &(d, blk, ..) in arms.iter() {
-                    cases.push((d, (blk, &[])));
+                    with alloc = self.subst.scratch { cases.push((d, (blk, &[]))); }
                 }
                 self.b.switch(discr, (none, &[]), &cases);
                 self.b.begin(none);
@@ -3293,7 +3296,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .subst
             .ground
             .intern_list(&[output])
-            .map_err(|_| self.malformed("the ground table is full"))?;
+            .map_err(BuildError::Erasure)?;
         let report_inst = Instance { item: report_fn, args: report_args };
         let report_loc = self.def_site_caller_arg(report_inst, report_fn, Some(report_sig))?;
         let report_ref = self.func_ref(report_inst)?;
@@ -3350,7 +3353,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let out_lay = self.layout(g_out)?;
         let p_in = self.pass_of(g_in)?;
         let p_out = self.pass_of(g_out)?;
-        let mut params = self.begin_signature(&[p_in], p_out);
+        let registers = self.begin_signature(&[p_in], p_out);
+        let mut params = registers.0.iter().copied();
         let sret = if matches!(p_out, Pass::Ref | Pass::Memory { .. }) {
             Some(
                 params
@@ -3402,15 +3406,17 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         ground(types, ty, self.subst.args, self.subst.ground, self.subst.scratch, self.adts.facts())
     }
 
-    fn begin_signature(&mut self, inputs: &[Pass], output: Pass) -> std::vec::IntoIter<Value, A> {
-        let (params, rets) = abi::sig_of_in(inputs, output, self.alloc);
-        let signature = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+    fn begin_signature(&mut self, inputs: &[Pass], output: Pass) -> Guarded<'g, CapVec<Value>> {
+        let (params, rets) = abi::sig_scratch(inputs, &[], output, self.subst.scratch);
+        let signature = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         self.b.set_signature(signature);
         let entry = self.b.create_block(BlockKind::Normal);
         self.b.begin(entry);
-        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
-        values.extend(params.iter().map(|param| self.b.param(param.ty)));
-        values.into_iter()
+        with alloc = self.subst.scratch {
+            let mut values = guard(CapVec::with_capacity(params.0.len()), self.subst.scratch);
+            values.0.extend_from_iter(params.0.iter().map(|param| self.b.param(param.ty)));
+            values
+        }
     }
 }
 

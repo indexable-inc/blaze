@@ -13,8 +13,6 @@
 //! 3. Negative soundness tests: functions using `T` throughout, calling `TypeId::of::<T>()`, or
 //!    explicitly dropping `T` mid-region are NOT unsoundly outlined.
 
-use std::vec::Vec;
-
 use blaze_typeck::{
     BinOp, Expr, ExprId, InferCtx, IntTy, ItemKey, List, Mutbl, Needs, Outcome, PNode, PortableTys,
     Stmt, UintTy,
@@ -43,6 +41,13 @@ const WRAP_C: ItemKey = ItemKey(712);
 const WRAP_A_DROP: ItemKey = ItemKey(720);
 const WRAP_B_DROP: ItemKey = ItemKey(721);
 const WRAP_C_DROP: ItemKey = ItemKey(722);
+
+fn single_outline(built: &Built<Global>) -> crate::Instance {
+    let mut outlines = built.refs.iter().filter(|r| r.item == crate::MONO_OUTLINE_ITEM);
+    let first = outlines.next().expect("thunk must call a monomorphic helper");
+    assert!(outlines.next().is_none(), "thunk must reference exactly one monomorphic helper");
+    *first
+}
 
 #[test]
 fn tracked_generic_outline_forwards_the_inherited_location() {
@@ -281,9 +286,10 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     let opts = crate::OutlineOpts::for_generic(1);
     let view = b.view(PROCESS_FN, proc_root);
     let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
-    let plan = crate::plan_mono_outlines(&exec, &proc_sig, &opts, Global);
+    let plan = crate::plan_mono_outlines(&exec, &proc_sig, &opts, blaze_own::testing::heap().alloc())
+        .expect("plan monomorphic outlines");
     assert_eq!(plan.stats.outlined_regions, 1, "must outline 1 monomorphic suffix");
-    assert_eq!(plan.regions[0].live_ins.len(), 2, "live-ins: (base: i32, extracted: i32)");
+    assert_eq!(plan.regions().first().expect("one region").live_ins().len(), 2, "live-ins: (base: i32, extracted: i32)");
 
     // Build 3 generic monomorphizations: WrapA, WrapB, WrapC.
     let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
@@ -298,12 +304,9 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     let thunk_c = build_instance(&w, &b, PROCESS_FN, proc_root, &[g_c], &mut ground).unwrap();
 
     // Rule 23 causal proof: all 3 thunks reference the EXACT SAME single `MONO_OUTLINE_ITEM` instance!
-    let mono_refs_a: Vec<_, Global> = thunk_a.refs.iter().copied().filter(|r| r.item == crate::MONO_OUTLINE_ITEM).collect_in(Global);
-    let mono_refs_b: Vec<_, Global> = thunk_b.refs.iter().copied().filter(|r| r.item == crate::MONO_OUTLINE_ITEM).collect_in(Global);
-    let mono_refs_c: Vec<_, Global> = thunk_c.refs.iter().copied().filter(|r| r.item == crate::MONO_OUTLINE_ITEM).collect_in(Global);
-    assert_eq!(mono_refs_a.len(), 1, "thunk_a must call 1 shared monomorphic helper");
-    assert_eq!(mono_refs_a, mono_refs_b, "WrapA and WrapB must share the EXACT same monomorphic helper");
-    assert_eq!(mono_refs_b, mono_refs_c, "WrapB and WrapC must share the EXACT same monomorphic helper");
+    let shared_inst = single_outline(&thunk_a);
+    assert_eq!(shared_inst, single_outline(&thunk_b), "WrapA and WrapB must share the same helper");
+    assert_eq!(shared_inst, single_outline(&thunk_c), "WrapA and WrapC must share the same helper");
 
     // Symbolic AIR lowering (effect checking with `PNode::Param(0)`) must NOT outline into
     // `MONO_OUTLINE_ITEM`, so cold-branch effects stay inline and no synthetic key leaks into reads.
@@ -327,11 +330,10 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     );
     drop(sym_air);
 
-    let shared_inst = mono_refs_a[0];
     let target = crate::mono_outline_of(shared_inst, ground.view()).expect("valid mono_outline target");
     assert_eq!(target.owner, PROCESS_FN);
     assert_eq!(target.region_index, 0);
-    assert_eq!(target.region_key, plan.regions[0].key);
+    assert_eq!(target.region_key, plan.regions().first().expect("one region").key);
 
     let shared_mono = compare_outline(
         &b.view(PROCESS_FN, proc_root), &checked, &proc_sig, shared_inst, &mut ground,
@@ -496,10 +498,11 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
     let opts = crate::OutlineOpts::for_generic(1);
     let view = b.view(COLD_CHECK_FN, root);
     let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
-    let plan = crate::plan_mono_outlines(&exec, &sig, &opts, Global);
+    let plan = crate::plan_mono_outlines(&exec, &sig, &opts, blaze_own::testing::heap().alloc())
+        .expect("plan monomorphic outlines");
     assert_eq!(plan.stats.outlined_regions, 1);
     assert_eq!(plan.stats.cold_regions, 1);
-    assert!(plan.regions[0].is_cold_suffix);
+    assert!(plan.regions().first().expect("one region").is_cold_suffix);
 
     let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let t_i32 = ground.intern(I32).unwrap();
@@ -510,16 +513,13 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
     let b2 = build_instance(&w, &b, COLD_CHECK_FN, root, &[t_i64], &mut ground).unwrap();
     let b3 = build_instance(&w, &b, COLD_CHECK_FN, root, &[t_u8], &mut ground).unwrap();
 
-    let r1: Vec<_, Global> = b1.refs.iter().copied().filter(|r| r.item == crate::MONO_OUTLINE_ITEM).collect_in(Global);
-    let r2: Vec<_, Global> = b2.refs.iter().copied().filter(|r| r.item == crate::MONO_OUTLINE_ITEM).collect_in(Global);
-    let r3: Vec<_, Global> = b3.refs.iter().copied().filter(|r| r.item == crate::MONO_OUTLINE_ITEM).collect_in(Global);
-    assert_eq!(r1.len(), 1);
-    assert_eq!(r1, r2);
-    assert_eq!(r2, r3);
+    let shared_inst = single_outline(&b1);
+    assert_eq!(shared_inst, single_outline(&b2));
+    assert_eq!(shared_inst, single_outline(&b3));
 
     // Build the ONE shared cold helper with empty substs.
     let cold_helper = compare_outline(
-        &b.view(COLD_CHECK_FN, root), &checked, &sig, r1[0], &mut ground,
+        &b.view(COLD_CHECK_FN, root), &checked, &sig, shared_inst, &mut ground,
         &TestAdts { world: &w, body: &b },
     );
     let lir = cold_helper.func.view();
@@ -561,7 +561,8 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
         let sig = w.sig(ItemKey(730)).unwrap();
         let view = b.view(ItemKey(730), root);
         let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
-        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, Global);
+        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, blaze_own::testing::heap().alloc())
+            .expect("plan monomorphic outlines");
         assert_eq!(plan.stats.outlined_regions, 0);
     }
 
@@ -587,7 +588,8 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
         let sig = w.sig(ItemKey(731)).unwrap();
         let view = b.view(ItemKey(731), root);
         let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
-        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, Global);
+        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, blaze_own::testing::heap().alloc())
+            .expect("plan monomorphic outlines");
         assert_eq!(plan.stats.outlined_regions, 0, "TypeId::of::<T>() must never be outlined");
     }
 
@@ -619,18 +621,8 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
         let sig = w.sig(ItemKey(732)).unwrap();
         let view = b.view(ItemKey(732), root);
         let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
-        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, Global);
+        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, blaze_own::testing::heap().alloc())
+            .expect("plan monomorphic outlines");
         assert_eq!(plan.stats.outlined_regions, 0, "mid-region drop of generic T must never be outlined");
     }
 }
-
-trait CollectInExt<T>: Iterator<Item = T> + Sized {
-    fn collect_in<A: core::alloc::Allocator>(self, alloc: A) -> Vec<T, A> {
-        let mut v = Vec::new_in(alloc);
-        for item in self {
-            v.push(item);
-        }
-        v
-    }
-}
-impl<T, I: Iterator<Item = T>> CollectInExt<T> for I {}

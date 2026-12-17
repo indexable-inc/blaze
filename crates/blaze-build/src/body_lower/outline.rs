@@ -33,7 +33,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             .subst
             .ground
             .intern_list(self.subst.args)
-            .map_err(|_| malformed("outline owner arguments past the type table"))?;
+            .map_err(BuildError::Erasure)?;
         let owner = Instance { item: self.body.owner, args };
         let UsingCapQuery::Known(caps) = self.adts.using_caps(owner, self.subst.ground)? else {
             return Ok(());
@@ -50,14 +50,14 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             exec,
             sig,
             &OutlineOpts::for_generic(count),
-            self.backing,
-        );
+            self.work.1,
+        )?;
         Ok(())
     }
 
     pub(super) fn outlined_suffix(&self, block: ExprId) -> Option<(usize, u32)> {
         let index = self.outline_plan.block_suffix(block)?;
-        let region = self.outline_plan.regions.get(index)?;
+        let region = self.outline_plan.regions().get(index)?;
         match region.kind {
             MonoRegionKind::BlockSuffix { split_stmt, .. } => Some((split_stmt, region.index)),
             MonoRegionKind::ColdExpr { .. } => None,
@@ -66,7 +66,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
 
     pub(super) fn outlined_cold_expr(&self, expr: ExprId) -> Option<u32> {
         let index = self.outline_plan.cold_expr(expr)?;
-        Some(self.outline_plan.regions.get(index)?.index)
+        Some(self.outline_plan.regions().get(index)?.index)
     }
 
     pub(super) fn emit_outline(
@@ -77,7 +77,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let region = self
             .outline_plan
-            .regions
+            .regions()
             .get(blaze_own::blaze_int::idx(region_index))
             .ok_or_else(|| malformed("an outlined call outside its plan"))?;
         let target = MonoOutlineTarget {
@@ -87,7 +87,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             caps: self.using_caps,
         };
         let mark = self.expr_scratch.0.operands.len();
-        for live in &region.live_ins {
+        for live in region.live_ins() {
             let place = self.binding(live.pat)?;
             self.expr_scratch.0.operands.push(if live.is_copy { Operand::Copy(place) } else { Operand::Move(place) });
         }

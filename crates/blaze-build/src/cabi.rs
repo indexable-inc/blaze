@@ -123,9 +123,11 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
     }
     // Every type met by value, by an explicit stack: unions and enums of fields refused; the
     // fundamental members counted, each a scalar layout (a newtype of one included).
-    let mut stack: Vec<PTy, A> = Vec::new_in(scratch);
-    let mut parts: Vec<PTy, A> = Vec::new_in(scratch);
-    stack.push(ty);
+    let erased = blaze_own::Erased::new(scratch);
+    let arena = erased.handle();
+    let mut stack = crate::guarded::scratch(blaze_own::cap::Vec::new(), arena);
+    let mut parts = crate::guarded::scratch(blaze_own::cap::Vec::new(), arena);
+    with alloc = arena { stack.push(ty); }
     let mut float: Option<u8> = None;
     let mut members = 0u64;
     let mut homogeneous = true;
@@ -176,13 +178,13 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
             continue;
         }
         parts.clear();
-        ls.field_types(t, cx, &mut parts)?;
+        with alloc = arena { ls.field_types(t, cx, &mut parts) }?;
         match (node, parts.first().copied()) {
             (Some(PNode::Array(_, n)), Some(e)) => {
                 let n = cx.ground.view().value_u64(n).ok_or(refused("an array whose length is not a value"))?;
                 // More than four elements is no HFA: push at most five to say so.
                 for _ in 0..n.min(5) {
-                    stack.push(e);
+                    with alloc = arena { stack.push(e); }
                 }
             }
             // A wide pointer: two non-float members.
@@ -192,7 +194,7 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
             }
             (_, Some(_)) => {
                 for &p in parts.iter().rev() {
-                    stack.push(p);
+                    with alloc = arena { stack.push(p); }
                 }
             }
         }

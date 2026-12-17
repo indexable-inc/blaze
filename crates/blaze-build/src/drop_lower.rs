@@ -10,13 +10,13 @@ use blaze_typeck::typed_body::{
     PortableTy, Proj, Range, StmtKind, SuspendKind, Unwind, Value, VerifiedLowering,
 };
 use blaze_flow::flow::{
-    Block as FlowBlock, BorrowKind as FlowBorrow, Flow, FlowBuilder, Local as FlowLocal,
+    Block as FlowBlock, BorrowKind as FlowBorrow, Bound, Flow, FlowBuilder, FlowError, Local as FlowLocal,
     Operand as FlowOperand, Place as FlowPlace, Proj as FlowProj, Span as FlowSpan,
     Stmt as FlowStmt, StmtKind as FlowStmtKind,
 };
 use blaze_flow::moves::{self, DropKind, Inits};
 use blaze_flow::record::Plant;
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, AllocFailure, Erased};
 use blaze_own::cap::Vec;
 use crate::guarded::{Guarded, guard, scratch};
 use blaze_typeck::{AdtKind, PNode, PTy};
@@ -192,9 +192,29 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
     let uncertain = uncertain.0.as_slice();
     let obligations = obligations.0.as_mut_slice();
     let error = |what| BuildError::AirDrop { statement: 0, what };
-    let flow = builder.finish().map_err(|_| error("invalid control flow for move analysis"))?;
-    let inits = moves::inits(&flow, Plant::None, alloc)
-        .map_err(|_| error("move analysis exceeded its bounds"))?;
+    let flow = builder.finish().map_err(|cause| match cause {
+        FlowError::UnfilledBlock(block) => BuildError::AirDrop {
+            statement: view.blocks.get(block.index()).map_or(0, |row| row.stmts.start),
+            what: "unfilled block in move analysis",
+        },
+        FlowError::Unterminated(block) => BuildError::AirDrop {
+            statement: view.blocks.get(block.index()).map_or(0, |row| row.stmts.start),
+            what: "unterminated block in move analysis",
+        },
+        FlowError::NotInBlock => error("invalid block nesting in move analysis"),
+        FlowError::Empty => error("move analysis has no blocks"),
+        FlowError::InvalidStageA => error("invalid Stage A tables in move analysis"),
+        FlowError::InvalidSubsetStatement(stmt) => BuildError::AirDrop {
+            // Projection can emit multiple flow statements per AIR statement.
+            statement: obligations.iter().find(|row| row.flow == stmt).map_or(0, |row| row.statement),
+            what: "move analysis subset names an unknown statement",
+        },
+    })?;
+    let inits = moves::inits(&flow, Plant::None, alloc).map_err(|cause| error(match cause {
+        Bound::InvalidFlow { table } => table,
+        Bound::Passes { what, .. } => what,
+        Bound::TierTwo { .. } => "move analysis exceeded its tier-two work budget",
+    }))?;
     let mut children = scratch(Vec::new(), cx);
     for (index, row) in view.places.iter().enumerate() {
         let pid = PlaceId(u32::try_from(index).map_err(|_| error("drop place index exceeds u32"))?);
@@ -719,7 +739,10 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         let children = children_of(self.children, path)?;
         let mut fields = scratch(Vec::new(), alloc);
         u32::try_from(types.len()).map_err(|_| "partial drop field count exceeds u32")?;
-        fields.try_reserve_exact(types.len()).map_err(|_| "cannot allocate partial drop field table")?;
+        fields.try_reserve_exact(types.len()).map_err(|cause| match cause {
+            AllocFailure::CapacityOverflow { .. } => "partial drop field table exceeds allocation size limit",
+            AllocFailure::Refused { .. } => "allocator refused partial drop field table",
+        })?;
         fields.resize(types.len(), None);
         for &(_, child, original) in children {
             if let Some(field) = self.flow.place(child).proj.and_then(&index) {

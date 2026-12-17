@@ -4,7 +4,11 @@
 use core::alloc::Allocator;
 
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, replace_linear};
 use blaze_typeck::ItemKey;
+
+use crate::guarded::scratch;
 
 use super::{
     FRAME_LEN, RelocError, ShardId, VerifiedRelocWorld, WorldFormatError, WorldItemId, key_hash,
@@ -73,6 +77,18 @@ impl core::fmt::Display for ShardError {
 }
 
 impl core::error::Error for ShardError {}
+
+fn allocation(error: AllocFailure) -> ShardError {
+    ShardError::Frame(WorldFormatError::Allocation(error))
+}
+
+fn shard_scratch<'a, T>(
+    capacity: usize,
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<CapVec<T>, impl FnOnce(CapVec<T>) + 'a>, ShardError> {
+    let values = with alloc = alloc { CapVec::try_with_capacity(capacity) }.map_err(allocation)?;
+    Ok(scratch(values, alloc))
+}
 
 /// Distinguish invalid BZRW01 bytes from a rejected directory insertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,9 +336,9 @@ impl<'a> ItemShardView<'a> {
         payload: &[u8],
         alloc: A,
     ) -> Result<ItemShardBuf<A>, ShardError> {
-        let mut items = Vec::new_in(alloc);
+        let erased = Erased::new(alloc);
         let count = usize::try_from(self.header.item_count).map_err(|_| ShardError::Overflow)?;
-        items.try_reserve_exact(count).map_err(|_| ShardError::Overflow)?;
+        let mut items = shard_scratch(count, erased.handle())?;
         let mut found = false;
         for i in 0..self.header.item_count {
             let mut item = self.item(i).ok_or(ShardError::PayloadBounds)?;
@@ -330,7 +346,7 @@ impl<'a> ItemShardView<'a> {
                 found = true;
                 item = ShardItem { key, content_hash, payload };
             }
-            items.push(item);
+            with alloc = erased.handle() { items.push(item); }
         }
         if !found {
             return Err(ShardError::MissingItem(key));
@@ -341,8 +357,15 @@ impl<'a> ItemShardView<'a> {
 
 #[derive(Debug)]
 pub struct ItemShardBuf<A: Allocator + Copy> {
-    bytes: Vec<u8, A>,
+    alloc: A,
+    bytes: CapVec<u8>,
     header: ItemShardHeader,
+}
+
+impl<A: Allocator + Copy> Drop for ItemShardBuf<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, CapVec::new()).drop_with(Erased::new(self.alloc).handle());
+    }
 }
 
 impl<A: Allocator + Copy> ItemShardBuf<A> {
@@ -376,94 +399,109 @@ fn encode_shard<A: Allocator + Copy>(
     let total_bytes = u32::try_from(total).map_err(|_| ShardError::Overflow)?;
     let capacity = FRAME_LEN.checked_add(total).ok_or(ShardError::Overflow)?;
     // The wire length can exceed Vec's maximum allocation on 32-bit hosts.
-    let mut bytes = Vec::new_in(alloc);
-    bytes.try_reserve_exact(capacity).map_err(|_| ShardError::Overflow)?;
+    let erased = Erased::new(alloc);
+    let mut bytes = shard_scratch(capacity, erased.handle())?;
     let payload_off = u32::try_from(payload_off).map_err(|_| ShardError::Overflow)?;
-    bytes.resize(FRAME_LEN, 0);
-    bytes.extend_from_slice(&MAGIC);
-    for field in [
-        VERSION,
-        index,
-        count,
-        u32::try_from(items.len()).map_err(|_| ShardError::Overflow)?,
-        u32::try_from(rows_off).map_err(|_| ShardError::Overflow)?,
-        payload_off,
-        total_bytes,
-    ] {
-        bytes.extend_from_slice(&field.to_le_bytes());
-    }
-    bytes.resize(FRAME_LEN + HEADER, 0);
-    for import in imports {
-        bytes.extend_from_slice(&import.source_shard);
-        bytes.extend_from_slice(&import.item_key.to_le_bytes());
-        bytes.extend_from_slice(&import.local_slot.to_le_bytes());
-        bytes.extend_from_slice(&import.kind.to_le_bytes());
-        bytes.extend_from_slice(&import.flags.to_le_bytes());
-    }
-    let mut offset = payload_off;
-    for item in items {
-        bytes.extend_from_slice(&item.key.0.to_le_bytes());
-        bytes.extend_from_slice(&item.content_hash.to_le_bytes());
-        bytes.extend_from_slice(&offset.to_le_bytes());
-        let len = u32::try_from(item.payload.len()).map_err(|_| ShardError::Overflow)?;
-        bytes.extend_from_slice(&len.to_le_bytes());
-        offset = offset.checked_add(len).ok_or(ShardError::Overflow)?;
-    }
-    for item in items {
-        bytes.extend_from_slice(item.payload);
+    with alloc = erased.handle() {
+        bytes.resize(FRAME_LEN, 0);
+        bytes.extend_from_slice(&MAGIC);
+        for field in [
+            VERSION,
+            index,
+            count,
+            u32::try_from(items.len()).map_err(|_| ShardError::Overflow)?,
+            u32::try_from(rows_off).map_err(|_| ShardError::Overflow)?,
+            payload_off,
+            total_bytes,
+        ] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.resize(FRAME_LEN + HEADER, 0);
+        for import in imports {
+            bytes.extend_from_slice(&import.source_shard);
+            bytes.extend_from_slice(&import.item_key.to_le_bytes());
+            bytes.extend_from_slice(&import.local_slot.to_le_bytes());
+            bytes.extend_from_slice(&import.kind.to_le_bytes());
+            bytes.extend_from_slice(&import.flags.to_le_bytes());
+        }
+        let mut offset = payload_off;
+        for item in items {
+            bytes.extend_from_slice(&item.key.0.to_le_bytes());
+            bytes.extend_from_slice(&item.content_hash.to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            let len = u32::try_from(item.payload.len()).map_err(|_| ShardError::Overflow)?;
+            bytes.extend_from_slice(&len.to_le_bytes());
+            offset = offset.checked_add(len).ok_or(ShardError::Overflow)?;
+        }
+        for item in items {
+            bytes.extend_from_slice(item.payload);
+        }
     }
     let body = bytes.get_mut(FRAME_LEN..).ok_or(ShardError::HeaderBounds)?;
     let hash = checksum(body);
     body.get_mut(32..HEADER).ok_or(ShardError::HeaderBounds)?.copy_from_slice(&hash);
     let header = decode_header(body, tag)?;
     seal_frame(&mut bytes, tag).map_err(ShardError::Frame)?;
-    Ok(ItemShardBuf { bytes, header })
+    Ok(ItemShardBuf { alloc, bytes: LinearGuard::dismiss(bytes), header })
 }
 
 pub struct ShardSetBuilder<'a, A: Allocator + Copy> {
-    items: Vec<ShardItem<'a>, A>,
+    alloc: Erased<A>,
+    items: CapVec<ShardItem<'a>>,
+}
+
+impl<A: Allocator + Copy> Drop for ShardSetBuilder<'_, A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() {
+            self.items.clear_and_free();
+        }
+    }
 }
 
 impl<'a, A: Allocator + Copy> ShardSetBuilder<'a, A> {
     pub fn new_in(alloc: A) -> Self {
-        Self { items: Vec::new_in(alloc) }
+        Self { alloc: Erased::new(alloc), items: CapVec::new() }
     }
 
     /// Payloads are borrowed until finish. The digest must commit to the item's contents.
     pub fn push_item(&mut self, key: ItemKey, content_hash: u128, payload: &'a [u8]) {
-        self.items.push(ShardItem { key, content_hash, payload });
+        with alloc = self.alloc.handle() {
+            self.items.push(ShardItem { key, content_hash, payload });
+        }
     }
 
-    pub fn finish(self) -> Result<ShardSet<A>, ShardError> {
-        let alloc = *self.items.allocator();
+    pub fn finish(mut self) -> Result<ShardSet<A>, ShardError> {
+        let alloc = *self.alloc.inner();
         let count = shard_count_for_items(self.items.len());
         let capacity = usize::try_from(count).map_err(|_| ShardError::Overflow)?;
-        let mut groups = Vec::new_in(alloc);
-        groups.try_reserve_exact(capacity).map_err(|_| ShardError::Overflow)?;
-        for _ in 0..count {
-            groups.push(Vec::new_in(alloc));
+        let tmp = self.alloc.handle();
+        let mut groups = shard_scratch(capacity, tmp)?;
+        with alloc = tmp {
+            for _ in 0..count {
+                groups.push(scratch(CapVec::new(), tmp));
+            }
         }
-        for item in self.items {
+        for &item in self.items.iter() {
             let index = shard_index_for_key(item.key, count);
             let slot = usize::try_from(index.0).map_err(|_| ShardError::Overflow)?;
-            groups.get_mut(slot).ok_or(ShardError::WrongShard(item.key))?.push(item);
+            let group = groups.get_mut(slot).ok_or(ShardError::WrongShard(item.key))?;
+            with alloc = tmp { group.try_push(item) }.map_err(|err| allocation(err.why))?;
         }
-        let mut shards = Vec::new_in(alloc);
-        let mut indices = Vec::new_in(alloc);
-        shards.try_reserve_exact(capacity).map_err(|_| ShardError::Overflow)?;
-        indices.try_reserve_exact(capacity).map_err(|_| ShardError::Overflow)?;
-        for (id, mut group) in (0..count).zip(groups) {
+        with alloc = tmp { self.items.clear_and_free(); }
+        let mut set = ShardSet::empty_in(count, alloc)?;
+        for (id, group) in (0..count).zip(groups.iter_mut()) {
             group.sort_unstable_by_key(|item| item.key);
-            indices.push(ShardIndex::from_items_in(count, &group, alloc)?);
-            shards.push(encode_shard(id, count, &group, TAG, &[], alloc)?);
+            let index = ShardIndex::from_items_in(count, group, alloc)?;
+            let shard = encode_shard(id, count, group, TAG, &[], alloc)?;
+            set.push(shard, index);
         }
-        Ok(ShardSet { shards, manifest: ShardManifest { shard_count: count, indices } })
+        Ok(set)
     }
 }
 
 #[derive(Debug)]
 pub struct ShardSet<A: Allocator + Copy> {
-    shards: Vec<ItemShardBuf<A>, A>,
+    shards: CapVec<ItemShardBuf<A>>,
     manifest: ShardManifest<A>,
 }
 
@@ -474,7 +512,33 @@ enum ShardEdit<'a> {
     Remove,
 }
 
+impl<A: Allocator + Copy> Drop for ShardSet<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.shards, CapVec::new()).drop_with(self.manifest.alloc.handle());
+    }
+}
+
 impl<A: Allocator + Copy> ShardSet<A> {
+    fn empty_in(count: u32, alloc: A) -> Result<Self, ShardError> {
+        let capacity = usize::try_from(count).map_err(|_| ShardError::Overflow)?;
+        let mut set = Self {
+            shards: CapVec::new(),
+            manifest: ShardManifest { alloc: Erased::new(alloc), shard_count: count, indices: CapVec::new() },
+        };
+        with alloc = set.manifest.alloc.handle() {
+            set.shards.try_reserve_exact(capacity).map_err(allocation)?;
+            set.manifest.indices.try_reserve_exact(capacity).map_err(allocation)?;
+        }
+        Ok(set)
+    }
+
+    fn push(&mut self, shard: ItemShardBuf<A>, index: ShardIndex<A>) {
+        with alloc = self.manifest.alloc.handle() {
+            self.shards.push(shard);
+            self.manifest.indices.push(index);
+        }
+    }
+
     /// Reopen one complete partition, in any order. Validation checks both
     /// digests once. The original frames and stored item hashes are retained.
     pub fn from_existing_shards_in(shards: &[&[u8]], alloc: A) -> Result<Self, ShardError> {
@@ -484,21 +548,20 @@ impl<A: Allocator + Copy> ShardSet<A> {
         }
         // A directory of decoded rows can exceed host capacity even when the
         // input slice of frame references fits.
-        let mut views = Vec::new_in(alloc);
-        views.try_reserve_exact(shards.len()).map_err(|_| ShardError::Overflow)?;
-        for &bytes in shards {
-            views.push(ItemShardView::from_bytes(bytes)?);
+        let erased = Erased::new(alloc);
+        let mut views = shard_scratch(shards.len(), erased.handle())?;
+        with alloc = erased.handle() {
+            for &bytes in shards {
+                views.push(ItemShardView::from_bytes(bytes)?);
+            }
         }
         views.sort_unstable_by_key(|view| view.header.shard_index);
-        let mut shards = Vec::new_in(alloc);
-        let mut indices = Vec::new_in(alloc);
-        shards.try_reserve_exact(views.len()).map_err(|_| ShardError::Overflow)?;
-        indices.try_reserve_exact(views.len()).map_err(|_| ShardError::Overflow)?;
-        for view in views {
+        let mut set = Self::empty_in(count, alloc)?;
+        for &view in views.iter() {
             let header = view.header;
             // Validated rows hash to their shard, so unique slots also
             // exclude duplicate keys across the entire partition.
-            if header.shard_count != count || usize::try_from(header.shard_index) != Ok(shards.len())
+            if header.shard_count != count || usize::try_from(header.shard_index) != Ok(set.shards.len())
             {
                 return Err(ShardError::InvalidPartition { index: header.shard_index, count });
             }
@@ -508,10 +571,12 @@ impl<A: Allocator + Copy> ShardSet<A> {
                 let item = view.item(i).ok_or(ShardError::PayloadBounds)?;
                 index.insert(item.key, item.content_hash)?;
             }
-            indices.push(index);
-            shards.push(ItemShardBuf { header, bytes: view.as_bytes().to_vec_in(alloc) });
+            let bytes = with alloc = erased.handle() {
+                CapVec::try_from_slice(view.as_bytes())
+            }.map_err(allocation)?;
+            set.push(ItemShardBuf { alloc, header, bytes }, index);
         }
-        Ok(Self { shards, manifest: ShardManifest { shard_count: count, indices } })
+        Ok(set)
     }
 
     pub fn shards(&self) -> &[ItemShardBuf<A>] {
@@ -534,9 +599,12 @@ impl<A: Allocator + Copy> ShardSet<A> {
         plan: &ShardDeltaPlan<A>,
         upserts: &[ShardItem<'_>],
     ) -> Result<(), ShardError> {
-        let alloc = *self.shards.allocator();
+        let alloc = *self.manifest.alloc.inner();
         let count = self.manifest.shard_count;
-        let mut supplied = upserts.to_vec_in(alloc);
+        let erased = Erased::new(alloc);
+        let tmp = erased.handle();
+        let supplied = with alloc = tmp { CapVec::try_from_slice(upserts) }.map_err(allocation)?;
+        let mut supplied = scratch(supplied, tmp);
         sort_unique_items(&mut supplied)?;
 
         let edit_count = plan.added_items.len()
@@ -551,8 +619,7 @@ impl<A: Allocator + Copy> ShardSet<A> {
                 return Err(ShardError::InvalidDelta);
             }
         }
-        let mut edits = Vec::new_in(alloc);
-        edits.try_reserve_exact(edit_count).map_err(|_| ShardError::Overflow)?;
+        let mut edits = shard_scratch(edit_count, tmp)?;
         let upsert = |key| {
             let slot = supplied
                 .binary_search_by_key(&key, |item| item.key)
@@ -560,24 +627,23 @@ impl<A: Allocator + Copy> ShardSet<A> {
             supplied.get(slot).copied().ok_or(ShardError::MissingUpsert(key))
         };
         for &key in &plan.added_items {
-            edits.push((shard_index_for_key(key, count), key, ShardEdit::Add(upsert(key)?)));
+            with alloc = tmp { edits.push((shard_index_for_key(key, count), key, ShardEdit::Add(upsert(key)?))); }
         }
         for &key in &plan.changed_items {
-            edits.push((shard_index_for_key(key, count), key, ShardEdit::Change(upsert(key)?)));
+            with alloc = tmp { edits.push((shard_index_for_key(key, count), key, ShardEdit::Change(upsert(key)?))); }
         }
         if edits.len() != supplied.len() {
             return Err(ShardError::InvalidDelta);
         }
         for &key in &plan.removed_items {
-            edits.push((shard_index_for_key(key, count), key, ShardEdit::Remove));
+            with alloc = tmp { edits.push((shard_index_for_key(key, count), key, ShardEdit::Remove)); }
         }
         edits.sort_unstable_by_key(|&(id, key, _)| (id, key));
         if edits.iter().zip(edits.iter().skip(1)).any(|(a, b)| a.1 == b.1) {
             return Err(ShardError::InvalidDelta);
         }
 
-        let mut staged = Vec::new_in(alloc);
-        staged.try_reserve_exact(plan.dirty_shards.len()).map_err(|_| ShardError::Overflow)?;
+        let mut staged = shard_scratch(plan.dirty_shards.len(), tmp)?;
         for group in super::key_runs(&edits, |edit| edit.0) {
             let id = group.first().ok_or(ShardError::InvalidDelta)?.0;
             if plan.dirty_shards.get(staged.len()) != Some(&id) {
@@ -588,19 +654,18 @@ impl<A: Allocator + Copy> ShardSet<A> {
             if slot >= self.manifest.indices.len() {
                 return Err(ShardError::InvalidDelta);
             }
-            let mut items = Vec::new_in(alloc);
             let added = group.iter().filter(|entry| matches!(entry.2, ShardEdit::Add(_))).count();
             let size = usize::try_from(view.header.item_count)
                 .map_err(|_| ShardError::Overflow)?
                 .checked_add(added)
                 .ok_or(ShardError::Overflow)?;
-            items.try_reserve_exact(size).map_err(|_| ShardError::Overflow)?;
+            let mut items = shard_scratch(size, tmp)?;
             let mut rows = (0..view.header.item_count)
                 .map(|i| view.item(i).ok_or(ShardError::PayloadBounds));
             let mut old = rows.next().transpose()?;
             for &(_, key, edit) in group {
                 while let Some(item) = old.filter(|item| item.key < key) {
-                    items.push(item);
+                    with alloc = tmp { items.push(item); }
                     old = rows.next().transpose()?;
                 }
                 let prior = old.filter(|item| item.key == key);
@@ -608,12 +673,12 @@ impl<A: Allocator + Copy> ShardSet<A> {
                     old = rows.next().transpose()?;
                 }
                 match (edit, prior) {
-                    (ShardEdit::Add(item), None) => items.push(item),
+                    (ShardEdit::Add(item), None) => with alloc = tmp { items.push(item) },
                     (ShardEdit::Change(item), Some(prev)) => {
                         if prev.content_hash == item.content_hash {
                             return Err(ShardError::InvalidDelta);
                         }
-                        items.push(item);
+                        with alloc = tmp { items.push(item); }
                     }
                     (ShardEdit::Remove, Some(_)) => {}
                     (ShardEdit::Add(_), Some(_))
@@ -622,19 +687,22 @@ impl<A: Allocator + Copy> ShardSet<A> {
                     }
                 }
             }
-            items.extend(old);
-            for row in rows {
-                items.push(row?);
+            with alloc = tmp {
+                items.extend_from_iter(old);
+                for row in rows {
+                    items.push(row?);
+                }
             }
             let index = ShardIndex::from_items_in(count, &items, alloc)?;
             let shard = encode_shard(id.0, count, &items, TAG, &[], alloc)?;
-            staged.push((slot, index, shard));
+            with alloc = tmp { staged.push((slot, index, shard)); }
         }
         if staged.len() != plan.dirty_shards.len() {
             return Err(ShardError::InvalidDelta);
         }
         // Both directories were bounded before staging and neither changes length.
-        for (slot, index, shard) in staged {
+        staged.reverse();
+        while let Some((slot, index, shard)) = staged.pop() {
             *self.manifest.indices.get_mut(slot).ok_or(ShardError::InvalidDelta)? = index;
             *self.shards.get_mut(slot).ok_or(ShardError::InvalidDelta)? = shard;
         }
@@ -657,7 +725,7 @@ impl<A: Allocator + Copy> ShardSet<A> {
         if entry.is_none() {
             return Err(ShardError::MissingItem(key));
         }
-        let alloc = *self.shards.allocator();
+        let alloc = *self.manifest.alloc.inner();
         let shard = self.shards.get_mut(pos).ok_or(ShardError::WrongShard(key))?;
         *shard = shard.view().rewrite_item_in(key, content_hash, payload, alloc)?;
         *entry = Some((key, content_hash));
@@ -670,13 +738,27 @@ impl<A: Allocator + Copy> ShardSet<A> {
 #[derive(Debug)]
 pub struct ShardManifest<A: Allocator + Copy> {
     shard_count: u32,
-    indices: Vec<ShardIndex<A>, A>,
+    alloc: Erased<A>,
+    indices: CapVec<ShardIndex<A>>,
+}
+
+impl<A: Allocator + Copy> Drop for ShardManifest<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.indices, CapVec::new()).drop_with(self.alloc.handle());
+    }
 }
 
 #[derive(Debug)]
 struct ShardIndex<A: Allocator + Copy> {
     partition_bits: u32,
-    entries: Vec<Option<(ItemKey, u128)>, A>,
+    alloc: A,
+    entries: CapVec<Option<(ItemKey, u128)>>,
+}
+
+impl<A: Allocator + Copy> Drop for ShardIndex<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, CapVec::new()).drop_with(Erased::new(self.alloc).handle());
+    }
 }
 
 impl<A: Allocator + Copy> ShardIndex<A> {
@@ -686,10 +768,9 @@ impl<A: Allocator + Copy> ShardIndex<A> {
             .and_then(usize::checked_next_power_of_two)
             .ok_or(ShardError::Overflow)?;
         // An index can outgrow the address space even when the wire rows fit.
-        let mut entries = Vec::new_in(alloc);
-        entries.try_reserve_exact(size).map_err(|_| ShardError::Overflow)?;
-        entries.resize(size, None);
-        Ok(Self { partition_bits: count.trailing_zeros(), entries })
+        let erased = Erased::new(alloc);
+        let entries = with alloc = erased.handle() { CapVec::try_from_elem(None, size) }.map_err(allocation)?;
+        Ok(Self { partition_bits: count.trailing_zeros(), alloc, entries })
     }
 
     fn from_items_in(count: u32, items: &[ShardItem<'_>], alloc: A) -> Result<Self, ShardError> {
@@ -742,7 +823,7 @@ impl<A: Allocator + Copy> ShardManifest<A> {
         let Some(old) = self.hash(key)? else {
             return Err(ShardError::MissingItem(key));
         };
-        let mut plan = ShardDelta::new_in(*self.indices.allocator());
+        let mut plan = ShardDelta::new_in(*self.alloc.inner());
         if old != hash {
             plan.changed_items.push(key);
             plan.dirty_shards.push(shard_index_for_key(key, self.shard_count));
@@ -753,12 +834,14 @@ impl<A: Allocator + Copy> ShardManifest<A> {
     /// Compare the complete new key set using the existing partition, even when
     /// the number of items crosses a cold-build sizing threshold.
     pub fn diff(&self, updated: &[(ItemKey, u128)]) -> Result<ShardDeltaPlan<A>, ShardError> {
-        let alloc = *self.indices.allocator();
+        let alloc = *self.alloc.inner();
         let mut next = ShardIndex::empty_in(1, updated.len(), alloc)?;
         let mut plan = ShardDelta::new_in(alloc);
-        let mut dirty = Vec::new_in(alloc);
-        dirty.try_reserve_exact(self.indices.len()).map_err(|_| ShardError::Overflow)?;
-        dirty.resize(self.indices.len(), false);
+        let erased = Erased::new(alloc);
+        let dirty = with alloc = erased.handle() {
+            CapVec::try_from_elem(false, self.indices.len())
+        }.map_err(allocation)?;
+        let mut dirty = scratch(dirty, erased.handle());
         let mut mark_dirty = |key| {
             let id = shard_index_for_key(key, self.shard_count);
             let pos = usize::try_from(id.0).map_err(|_| ShardError::Overflow)?;
@@ -781,7 +864,7 @@ impl<A: Allocator + Copy> ShardManifest<A> {
                 mark_dirty(key)?;
             }
         }
-        for (id, changed) in (0..self.shard_count).zip(dirty) {
+        for (id, &changed) in (0..self.shard_count).zip(dirty.iter()) {
             if changed {
                 plan.dirty_shards.push(ShardId(id));
             }
@@ -815,12 +898,20 @@ impl<A: Allocator + Copy> ShardDelta<A> {
     }
 }
 
+type ToolchainRow = (ContentId, ContentId, core::ops::Range<usize>);
+
 /// Portable directory of sealed toolchain units. Each row carries the full
 /// closed identity and generation, independent of any store's physical slots.
 /// Offsets keep the verified index movable with its immutable mapping.
 #[derive(Debug)]
 pub struct ToolchainShard {
-    rows: Vec<(ContentId, ContentId, core::ops::Range<usize>)>,
+    rows: CapVec<ToolchainRow>,
+}
+
+impl Drop for ToolchainShard {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rows, CapVec::new()).drop_with(Erased::new(std::alloc::Global).handle());
+    }
 }
 
 impl ToolchainShard {
@@ -850,7 +941,9 @@ impl ToolchainShard {
                 .ok_or(ShardError::Overflow)?;
         }
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(total).map_err(|_| ShardError::Overflow)?;
+        if bytes.try_reserve_exact(total).is_err() {
+            return Err(ShardError::Frame(super::reserve_failure::<u8>(total, "toolchain frame")));
+        }
         bytes.resize(FRAME_LEN, 0);
         bytes.extend_from_slice(&scope.0);
         for &(id, generation, image) in rows {
@@ -872,7 +965,8 @@ impl ToolchainShard {
         if *scope != expected.0 {
             return Err(ShardError::DigestMismatch { expected, actual: ContentId(*scope) });
         }
-        let mut rows = Vec::new();
+        let heap = Erased::new(std::alloc::Global);
+        let mut rows = scratch(CapVec::<ToolchainRow>::new(), heap.handle());
         while !tail.is_empty() {
             let (header, rest) =
                 split_field::<{ Self::ROW_HEADER }>(tail).ok_or(ShardError::HeaderBounds)?;
@@ -888,14 +982,15 @@ impl ToolchainShard {
                 return Err(ShardError::PayloadBounds);
             }
             let start = bytes.len() - rest.len();
-            rows.try_reserve(1).map_err(|_| ShardError::Overflow)?;
-            rows.push((id, generation, start..start + len));
+            with alloc = heap.handle() {
+                rows.try_push((id, generation, start..start + len)).map_err(|error| allocation(error.why))?;
+            }
             tail = rest.get(len..).ok_or(ShardError::PayloadBounds)?;
         }
         if rows.is_empty() {
             return Err(ShardError::HeaderBounds);
         }
-        Ok(Self { rows })
+        Ok(Self { rows: LinearGuard::dismiss(rows) })
     }
 
     pub fn lookup(&self, id: ContentId) -> Option<(ContentId, core::ops::Range<usize>)> {
@@ -1467,19 +1562,22 @@ impl<A: Allocator + Copy> CrateShardSplit<A> {
         public_imports: &[ShardImportEntry],
         alloc: A,
     ) -> Result<Self, ShardError> {
-        let mut public = Vec::new_in(alloc);
-        let mut private = Vec::new_in(alloc);
+        let erased = Erased::new(alloc);
+        let tmp = erased.handle();
+        let mut public = scratch(CapVec::new(), tmp);
+        let mut private = scratch(CapVec::new(), tmp);
         for entry in items {
-            match entry.visibility {
-                ShardVisibility::PublicApi => public.push(entry.item),
-                ShardVisibility::PrivateImpl => private.push(entry.item),
-            }
+            let target = match entry.visibility {
+                ShardVisibility::PublicApi => &mut public,
+                ShardVisibility::PrivateImpl => &mut private,
+            };
+            with alloc = tmp { target.try_push(entry.item) }.map_err(|err| allocation(err.why))?;
         }
         sort_unique_items(&mut public)?;
         sort_unique_items(&mut private)?;
         // A key cannot belong to both frames. Scan both sorted lists once.
         let mut remaining = private.iter().peekable();
-        for item in &public {
+        for item in public.iter() {
             while matches!(remaining.peek(), Some(entry) if entry.key < item.key) {
                 let _ = remaining.next();
             }
@@ -1487,7 +1585,8 @@ impl<A: Allocator + Copy> CrateShardSplit<A> {
                 return Err(ShardError::DuplicateItem(item.key));
             }
         }
-        let mut imports = public_imports.to_vec_in(alloc);
+        let imports = with alloc = tmp { CapVec::try_from_slice(public_imports) }.map_err(allocation)?;
+        let mut imports = scratch(imports, tmp);
         imports.sort_unstable();
         for (a, b) in imports.iter().zip(imports.iter().skip(1)) {
             if a == b {
@@ -1518,9 +1617,19 @@ enum MountedShard<'a> {
 
 /// Views stay in mount order. Only small handles move when the index grows.
 pub struct ShardMountSet<'a, A: Allocator + Copy> {
-    views: Vec<(ContentId, MountedShard<'a>), A>,
-    index: Vec<Option<MountId>, A>,
+    alloc: Erased<A>,
+    views: CapVec<(ContentId, MountedShard<'a>)>,
+    index: CapVec<Option<MountId>>,
     api_count: usize,
+}
+
+impl<A: Allocator + Copy> Drop for ShardMountSet<'_, A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() {
+            self.index.clear_and_free();
+            self.views.clear_and_free();
+        }
+    }
 }
 
 impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
@@ -1532,15 +1641,19 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
     /// Mounts within the reservation need no allocation.
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
         let capacity = capacity.min(usize::from(u16::MAX) + 1);
-        let mut index = Vec::new_in(alloc);
-        if capacity != 0 {
-            index.resize(2 * capacity.next_power_of_two(), None);
-        }
-        Self {
-            views: Vec::with_capacity_in(capacity, alloc),
-            index,
+        let mut mounts = Self {
+            alloc: Erased::new(alloc),
+            views: CapVec::new(),
+            index: CapVec::new(),
             api_count: 0,
+        };
+        if capacity != 0 {
+            with alloc = mounts.alloc.handle() {
+                mounts.views.reserve_exact(capacity);
+                mounts.index.resize(2 * capacity.next_power_of_two(), None);
+            }
         }
+        mounts
     }
 
     /// The store supplies the association between a build key and its image.
@@ -1680,10 +1793,16 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
         };
         let mount =
             MountId(u16::try_from(self.views.len()).map_err(|_| ShardError::TooManyMounts)?);
+        with alloc = self.alloc.handle() {
+            self.views.try_reserve(1).map_err(allocation)?;
+        }
         let slot = if self.views.len() == self.index.len() / 2 {
             let size = 2 * self.index.len().max(1);
-            self.index.clear();
-            self.index.resize(size, None);
+            // Keep the old directory searchable if growth is refused.
+            with alloc = self.alloc.handle() {
+                self.index.try_resize(size, None).map_err(allocation)?;
+            }
+            self.index.fill(None);
             for (old, (stored, _)) in (0..mount.0).zip(self.views.iter()) {
                 let (slot, _) = self.slot(*stored)?;
                 *self.index.get_mut(slot).ok_or(ShardError::Overflow)? = Some(MountId(old));
@@ -1694,7 +1813,7 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
         };
         let entry = self.index.get_mut(slot).ok_or(ShardError::Overflow)?;
         self.api_count += usize::from(matches!(&view, MountedShard::Api(_)));
-        self.views.push((id, view));
+        with alloc = self.alloc.handle() { self.views.push((id, view)); }
         *entry = Some(mount);
         Ok(mount)
     }

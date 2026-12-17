@@ -61,10 +61,9 @@
 //! The end state is one type `Quantity<const D: Dim, K>`, `Dim` a struct of small integer
 //! exponents (length, angle, mass, time, bytes), with `Mul` giving `Quantity<{ D1.add(D2) }, _>`.
 //! That needs `generic_const_exprs` (and `adt_const_params` for a struct-valued parameter),
-//! incomplete on the pinned nightly, so it is not used. Every public name here is a struct a
-//! future `type Length<K = Plain> = Quantity<LENGTH, K>` can stand behind with the same
-//! constructors and accessors; the integer-held ones keep their representation as a
-//! parameter of that form.
+//! incomplete on the pinned nightly, so it is not used. The derived quantities already use integer exponents
+//! for metres and kilograms, with explicit impls for cross-dimension products and quotients.
+//! Telemetry aliases bind each kind to its dimension. Authored quantities keep their integer grid.
 //!
 //! # Printing
 //!
@@ -87,9 +86,6 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
-
-#[cfg(test)]
-extern crate std;
 
 mod exact;
 mod float;

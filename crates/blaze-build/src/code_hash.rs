@@ -7,7 +7,7 @@
 use core::fmt;
 
 use blaze_ids::Hasher;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
 use blaze_own::cap::BTreeSet;
 use blaze_typeck::{ItemKey, List, Mutbl, PNode, PTy, PTys};
 
@@ -51,7 +51,11 @@ pub enum FnCodeHashError {
     MissingWorld,
     MissingBody,
     InvalidSignature,
+    /// The external code provider could not allocate.
     Alloc,
+    /// Local dependency traversal could not grow its work set.
+    Scratch(AllocFailure),
+    TypeTable(blaze_typeck::CheckError),
     Schema(SchemaHashError),
 }
 
@@ -63,12 +67,12 @@ impl FnCodeHashError {
             Self::FunctionPointer => "a fn pointer does not identify a concrete implementation",
             Self::Dynamic => "a dynamic trait object does not identify a concrete implementation",
             Self::Unresolved => "code reflection requires fully resolved generic arguments",
-            Self::InvalidArguments => "malformed type or cyclic arguments in code reflection",
+            Self::InvalidArguments | Self::TypeTable(_) => "malformed type or cyclic arguments in code reflection",
             Self::AmbiguousProjection => "cannot uniquely encode a trait-object projection",
             Self::MissingWorld => "world supplies no function code or signature facts",
             Self::MissingBody => "missing transitive implementation hash for function or closure",
             Self::InvalidSignature => "invalid function signature or closure environment",
-            Self::Alloc => "allocator refused code reflection scratch space",
+            Self::Alloc | Self::Scratch(_) => "allocator refused code reflection scratch space",
             Self::Schema(err) => err.what(),
         }
     }
@@ -76,6 +80,12 @@ impl FnCodeHashError {
 
 impl fmt::Display for FnCodeHashError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::Scratch(err) = self {
+            return write!(f, "function code hash: scratch allocation: {err}");
+        }
+        if let Self::TypeTable(err) = self {
+            return write!(f, "function code hash: invalid arguments: {err}");
+        }
         if let Self::Schema(err) = self {
             return write!(f, "function code hash: {err}");
         }
@@ -90,7 +100,7 @@ pub fn callable(
     tys: PTys<'_>,
     root: PTy,
 ) -> Result<(ItemKey, Option<u32>, List), FnCodeHashError> {
-    match tys.node(root).map_err(|_| FnCodeHashError::InvalidArguments)? {
+    match tys.node(root).map_err(FnCodeHashError::TypeTable)? {
         PNode::FnDef(item, args) => Ok((item, None, args)),
         PNode::Closure { owner, ordinal, args } => Ok((owner, Some(ordinal), args)),
         PNode::FnPtr(..) => Err(FnCodeHashError::FunctionPointer),
@@ -129,11 +139,11 @@ pub fn visit_arguments(
 
     let mut pending = guard(BTreeSet::new(), alloc);
     with alloc = alloc {
-        for &arg in tys.list(args).map_err(|_| FnCodeHashError::InvalidArguments)? {
-            pending.0.try_insert(arg).map_err(|_| FnCodeHashError::Alloc)?;
+        for &arg in tys.list(args).map_err(FnCodeHashError::TypeTable)? {
+            pending.0.try_insert(arg).map_err(|err| FnCodeHashError::Scratch(err.why))?;
         }
         while let Some(ty) = pending.0.pop_last() {
-            let node = tys.node(ty).map_err(|_| FnCodeHashError::InvalidArguments)?;
+            let node = tys.node(ty).map_err(FnCodeHashError::TypeTable)?;
             match node {
                 PNode::Adt(key, _) | PNode::FnDef(key, _)
                 | PNode::Closure { owner: key, .. } | PNode::Coroutine { owner: key, .. }
@@ -157,13 +167,13 @@ pub fn visit_arguments(
                         return Err(FnCodeHashError::InvalidArguments);
                     }
                     with alloc = alloc {
-                        pending.0.try_insert(child).map_err(|_| FnCodeHashError::Alloc)?;
+                        pending.0.try_insert(child).map_err(|err| FnCodeHashError::Scratch(err.why))?;
                     }
                     Ok(())
                 },
                 Ok(()),
             );
-            tys.children_of(node, &mut children).map_err(|_| FnCodeHashError::InvalidArguments)?;
+            tys.children_of(node, &mut children).map_err(FnCodeHashError::TypeTable)?;
             children.1?;
         }
     }

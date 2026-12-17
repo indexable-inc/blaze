@@ -44,10 +44,9 @@ const INSTANCE_DOMAIN: &str = "blaze-build instance key 3";
 /// The key of the instance `args` of the item whose code identity is `code`. `args` is a list
 /// of `ground`, which holds no parameter, hole or error ([`ground`] made it).
 pub fn instance_key(code: ContentId, args: List, ground: PTys<'_>, scratch: Alloc<'_>) -> Result<InstanceKey, BuildError> {
-    let malformed = |_| BuildError::Malformed { what: "an instance's arguments past the ground table" };
     let mut h = Hasher::new(INSTANCE_DOMAIN);
     h.id(&code);
-    let top = ground.list(args).map_err(malformed)?;
+    let top = ground.list(args).map_err(BuildError::Erasure)?;
     write_trees(&mut h, top, ground, scratch)?;
     Ok(InstanceKey(h.finish()))
 }
@@ -205,7 +204,7 @@ impl<'s> Digests<'s> {
 
     /// `t` opened: its node read and checked to have a ground form, its children stacked.
     fn open_node(&mut self, t: PTy, ground: PTys<'_>) -> Result<(), BuildError> {
-        let node = ground.node(t).map_err(|_| BuildError::Malformed { what: "an instance's arguments past the ground table" })?;
+        let node = ground.node(t).map_err(BuildError::Erasure)?;
         node_head(node)?;
         let kids_at = self.kids.len();
         with alloc = self.memo.slots.alloc {
@@ -312,10 +311,9 @@ pub fn instance_key_normalized_own(
     facts: &dyn LayoutFacts,
     scratch: Alloc<'_>,
 ) -> Result<InstanceKey, BuildError> {
-    let malformed = |_| BuildError::Malformed { what: "an instance's arguments past the ground table" };
     with alloc = scratch {
         let mut all = scratch_vec(CapVec::new(), scratch);
-        all.extend_from_slice(ground.view().list(args).map_err(malformed)?);
+        all.extend_from_slice(ground.view().list(args).map_err(BuildError::Erasure)?);
         let given = all.len();
         for (at, node) in from.nodes().enumerate() {
             if matches!(node, PNode::Alias { .. }) {
@@ -331,7 +329,7 @@ pub fn instance_key_normalized_own(
         if all.len() == given {
             return instance_key(code, args, ground.view(), scratch);
         }
-        let list = ground.intern_list(&all).map_err(|_| BuildError::Malformed { what: "the ground table is full" })?;
+        let list = ground.intern_list(&all).map_err(BuildError::Erasure)?;
         instance_key(code, list, ground.view(), scratch)
     }
 }
@@ -346,7 +344,7 @@ pub(crate) fn closure_method_instance(
 ) -> Result<Instance, BuildError> {
     let malformed = |what| BuildError::Malformed { what };
     let PNode::Closure { owner, ordinal, args } = ground.view().node(closure)
-        .map_err(|_| malformed("a closure's ground type"))?
+        .map_err(BuildError::Erasure)?
     else {
         return Err(malformed("a closure method on a non-closure type"));
     };
@@ -359,27 +357,27 @@ pub(crate) fn closure_method_instance(
     };
     let item = adts.fn_trait_method(which).ok_or(BuildError::NoLangFn { expr: None, name })?;
     let PNode::FnPtr(sig, _) = facts.types.node(facts.sig)
-        .map_err(|_| malformed("a closure's checked signature"))?
+        .map_err(BuildError::Erasure)?
     else {
         return Err(malformed("a closure signature that is not a function type"));
     };
-    let signature = facts.types.list(sig).map_err(|_| malformed("a closure's signature types"))?;
+    let signature = facts.types.list(sig).map_err(BuildError::Erasure)?;
     let (_, inputs) = signature.split_last()
         .ok_or(malformed("a closure signature without an output"))?;
     with alloc = scratch {
         let mut substitutions = scratch_vec(CapVec::new(), scratch);
         substitutions.extend_from_slice(ground.view().list(args)
-            .map_err(|_| malformed("closure generic arguments"))?);
+            .map_err(BuildError::Erasure)?);
         let mut arguments = scratch_vec(CapVec::new(), scratch);
         for &input in inputs {
             arguments.push(crate::ground(facts.types, input, &substitutions, ground, scratch, adts.facts())?);
         }
         let arguments = ground.intern_list(&arguments)
-            .map_err(|_| malformed("closure tuple arguments"))?;
+            .map_err(BuildError::Erasure)?;
         let tuple = ground.intern(PNode::Tuple(arguments))
-            .map_err(|_| malformed("closure argument tuple type"))?;
+            .map_err(BuildError::Erasure)?;
         let args = ground.intern_list(&[closure, tuple])
-            .map_err(|_| malformed("closure instance arguments"))?;
+            .map_err(BuildError::Erasure)?;
         Ok(Instance { item, args })
     }
 }
@@ -392,20 +390,18 @@ pub(crate) fn closure_method_instance(
 /// evaluator's fn pointers (blaze-consteval's `ClosureFnPointer`), so a record's fn word names
 /// the slot the run builds.
 pub fn closure_method_key_args(instance: Instance, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, BuildError> {
-    let malformed = |_| BuildError::Malformed { what: "a closure instance's arguments past the ground table" };
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
     with alloc = scratch {
         let mut own = scratch_vec(CapVec::new(), scratch);
-        own.extend_from_slice(ground.view().list(instance.args).map_err(malformed)?);
+        own.extend_from_slice(ground.view().list(instance.args).map_err(BuildError::Erasure)?);
         let of = own
             .first()
             .and_then(|&t| crate::closure_of(ground.view(), t))
             .ok_or(BuildError::Malformed { what: "a closure method instance whose self is not a closure" })?;
         let mut all = scratch_vec(CapVec::new(), scratch);
-        all.extend_from_slice(ground.view().list(of.owner_args).map_err(malformed)?);
-        all.push(ground.intern(PNode::FnDef(instance.item, List::EMPTY)).map_err(full)?);
+        all.extend_from_slice(ground.view().list(of.owner_args).map_err(BuildError::Erasure)?);
+        all.push(ground.intern(PNode::FnDef(instance.item, List::EMPTY)).map_err(BuildError::Erasure)?);
         all.extend_from_slice(&own);
-        ground.intern_list(&all).map_err(full)
+        ground.intern_list(&all).map_err(BuildError::Erasure)
     }
 }
 
@@ -420,9 +416,8 @@ pub use crate::synthetic_item::REIFY_SHIM_ITEM;
 /// The `ReifyShim` instance of `#[track_caller]` fn `callee`:
 /// `Instance { item: REIFY_SHIM_ITEM, args: [PNode::FnDef(callee.item, callee.args)] }`.
 pub fn reify_shim_instance(callee: Instance, ground: &mut PortableTys<'_>) -> Result<Instance, BuildError> {
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let fn_ty = ground.intern(PNode::FnDef(callee.item, callee.args)).map_err(full)?;
-    let args = ground.intern_list(&[fn_ty]).map_err(full)?;
+    let fn_ty = ground.intern(PNode::FnDef(callee.item, callee.args)).map_err(BuildError::Erasure)?;
+    let args = ground.intern_list(&[fn_ty]).map_err(BuildError::Erasure)?;
     Ok(Instance { item: REIFY_SHIM_ITEM, args })
 }
 
@@ -433,7 +428,7 @@ pub fn reify_shim_of(instance: Instance, ground: PTys<'_>) -> Option<Instance> {
         return None;
     }
     let &[fn_ty] = ground.list(instance.args).ok()? else { return None };
-    let PNode::FnDef(item, args) = ground.node(fn_ty).ok()? else { return None };
+    let PNode::FnDef(item, args) = ground.get(fn_ty).copied()? else { return None };
     Some(Instance { item, args })
 }
 
@@ -442,13 +437,11 @@ pub fn reify_shim_of(instance: Instance, ground: PTys<'_>) -> Option<Instance> {
 /// `REIFY_SHIM_ITEM` as a `FnDef`. Never equal to `target`'s own list: it is one longer, and the
 /// count is hashed.
 pub fn reify_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, BuildError> {
-    let malformed = |_| BuildError::Malformed { what: "a reify shim's target arguments past the ground table" };
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
     with alloc = scratch {
         let mut all = scratch_vec(CapVec::new(), scratch);
-        all.extend_from_slice(ground.view().list(target.args).map_err(malformed)?);
-        all.push(ground.intern(PNode::FnDef(REIFY_SHIM_ITEM, List::EMPTY)).map_err(full)?);
-        ground.intern_list(&all).map_err(full)
+        all.extend_from_slice(ground.view().list(target.args).map_err(BuildError::Erasure)?);
+        all.push(ground.intern(PNode::FnDef(REIFY_SHIM_ITEM, List::EMPTY)).map_err(BuildError::Erasure)?);
+        ground.intern_list(&all).map_err(BuildError::Erasure)
     }
 }
 
@@ -464,9 +457,8 @@ pub use crate::synthetic_item::VTABLE_SHIM_ITEM;
 /// The `VTableShim` instance wrapping concrete by-value callee `callee`:
 /// `Instance { item: VTABLE_SHIM_ITEM, args: [PNode::FnDef(callee.item, callee.args)] }`.
 pub fn vtable_shim_instance(callee: Instance, ground: &mut PortableTys<'_>) -> Result<Instance, BuildError> {
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let fn_ty = ground.intern(PNode::FnDef(callee.item, callee.args)).map_err(full)?;
-    let args = ground.intern_list(&[fn_ty]).map_err(full)?;
+    let fn_ty = ground.intern(PNode::FnDef(callee.item, callee.args)).map_err(BuildError::Erasure)?;
+    let args = ground.intern_list(&[fn_ty]).map_err(BuildError::Erasure)?;
     Ok(Instance { item: VTABLE_SHIM_ITEM, args })
 }
 
@@ -477,7 +469,7 @@ pub fn vtable_shim_of(instance: Instance, ground: PTys<'_>) -> Option<Instance> 
         return None;
     }
     let &[fn_ty] = ground.list(instance.args).ok()? else { return None };
-    let PNode::FnDef(item, args) = ground.node(fn_ty).ok()? else { return None };
+    let PNode::FnDef(item, args) = ground.get(fn_ty).copied()? else { return None };
     Some(Instance { item, args })
 }
 
@@ -485,14 +477,12 @@ pub fn vtable_shim_of(instance: Instance, ground: PTys<'_>) -> Option<Instance> 
 /// `VTABLE_SHIM_ITEM` as a `FnDef`, `target.item` as a `FnDef`, then `target.args`. Distinct
 /// from the owner's own list, any `FnShim`, any `ReifyShim`, and any closure method list.
 pub fn vtable_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, BuildError> {
-    let malformed = |_| BuildError::Malformed { what: "a vtable shim's target arguments past the ground table" };
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
     with alloc = scratch {
         let mut all = scratch_vec(CapVec::new(), scratch);
-        all.push(ground.intern(PNode::FnDef(VTABLE_SHIM_ITEM, List::EMPTY)).map_err(full)?);
-        all.push(ground.intern(PNode::FnDef(target.item, List::EMPTY)).map_err(full)?);
-        all.extend_from_slice(ground.view().list(target.args).map_err(malformed)?);
-        ground.intern_list(&all).map_err(full)
+        all.push(ground.intern(PNode::FnDef(VTABLE_SHIM_ITEM, List::EMPTY)).map_err(BuildError::Erasure)?);
+        all.push(ground.intern(PNode::FnDef(target.item, List::EMPTY)).map_err(BuildError::Erasure)?);
+        all.extend_from_slice(ground.view().list(target.args).map_err(BuildError::Erasure)?);
+        ground.intern_list(&all).map_err(BuildError::Erasure)
     }
 }
 
@@ -508,9 +498,8 @@ pub use crate::synthetic_item::TEST_REPORT_SHIM_ITEM;
 /// The test report shim instance wrapping monomorphic test fn `test`:
 /// `Instance { item: TEST_REPORT_SHIM_ITEM, args: [PNode::FnDef(test, List::EMPTY)] }`.
 pub fn test_report_shim_instance(test: ItemKey, ground: &mut PortableTys<'_>) -> Result<Instance, BuildError> {
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let fn_ty = ground.intern(PNode::FnDef(test, List::EMPTY)).map_err(full)?;
-    let args = ground.intern_list(&[fn_ty]).map_err(full)?;
+    let fn_ty = ground.intern(PNode::FnDef(test, List::EMPTY)).map_err(BuildError::Erasure)?;
+    let args = ground.intern_list(&[fn_ty]).map_err(BuildError::Erasure)?;
     Ok(Instance { item: TEST_REPORT_SHIM_ITEM, args })
 }
 
@@ -521,16 +510,15 @@ pub fn test_report_shim_of(instance: Instance, ground: PTys<'_>) -> Option<ItemK
         return None;
     }
     let &[fn_ty] = ground.list(instance.args).ok()? else { return None };
-    let PNode::FnDef(item, args) = ground.node(fn_ty).ok()? else { return None };
+    let PNode::FnDef(item, args) = ground.get(fn_ty).copied()? else { return None };
     (args.len == 0).then_some(item)
 }
 
 /// The list a test report shim for `test` is keyed by over `test`'s code identity:
 /// `[FnDef(TEST_REPORT_SHIM_ITEM, [])]`. Distinct from `test`'s own empty argument list.
 pub fn test_report_shim_key_args(ground: &mut PortableTys<'_>) -> Result<List, BuildError> {
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let marker = ground.intern(PNode::FnDef(TEST_REPORT_SHIM_ITEM, List::EMPTY)).map_err(full)?;
-    ground.intern_list(&[marker]).map_err(full)
+    let marker = ground.intern(PNode::FnDef(TEST_REPORT_SHIM_ITEM, List::EMPTY)).map_err(BuildError::Erasure)?;
+    ground.intern_list(&[marker]).map_err(BuildError::Erasure)
 }
 
 /// Synthetic item key naming a monomorphic region outlined from a generic function body
@@ -565,18 +553,17 @@ pub fn mono_outline_instance(target: MonoOutlineTarget, ground: &mut PortableTys
 }
 
 fn mono_outline_args(owner: ItemKey, target: MonoOutlineTarget, ground: &mut PortableTys<'_>) -> Result<List, BuildError> {
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
     let bits = target.caps.encode_bits().ok_or(BuildError::Malformed {
         what: "a custom capability in a ground outline ABI",
     })?;
-    let owner_fn = ground.intern(PNode::FnDef(owner, List::EMPTY)).map_err(full)?;
-    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
-    let u128_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U128)).map_err(full)?;
-    let idx_val = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(target.region_index) }).map_err(full)?;
-    let key_val = ground.intern(PNode::ConstValue { ty: u128_ty, bits: target.region_key.0 }).map_err(full)?;
-    let u32_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U32)).map_err(full)?;
-    let caps_val = ground.intern(PNode::ConstValue { ty: u32_ty, bits: u128::from(bits) }).map_err(full)?;
-    ground.intern_list(&[owner_fn, idx_val, key_val, caps_val]).map_err(full)
+    let owner_fn = ground.intern(PNode::FnDef(owner, List::EMPTY)).map_err(BuildError::Erasure)?;
+    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(BuildError::Erasure)?;
+    let u128_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U128)).map_err(BuildError::Erasure)?;
+    let idx_val = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(target.region_index) }).map_err(BuildError::Erasure)?;
+    let key_val = ground.intern(PNode::ConstValue { ty: u128_ty, bits: target.region_key.0 }).map_err(BuildError::Erasure)?;
+    let u32_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U32)).map_err(BuildError::Erasure)?;
+    let caps_val = ground.intern(PNode::ConstValue { ty: u32_ty, bits: u128::from(bits) }).map_err(BuildError::Erasure)?;
+    ground.intern_list(&[owner_fn, idx_val, key_val, caps_val]).map_err(BuildError::Erasure)
 }
 
 /// If `instance` is a [`MONO_OUTLINE_ITEM`] instance, returns its decoded [`MonoOutlineTarget`].
@@ -585,16 +572,16 @@ pub fn mono_outline_of(instance: Instance, ground: PTys<'_>) -> Option<MonoOutli
         return None;
     }
     let &[owner_ty, idx_ty, key_ty, caps_ty] = ground.list(instance.args).ok()? else { return None };
-    let PNode::FnDef(owner, owner_args) = ground.node(owner_ty).ok()? else { return None };
+    let PNode::FnDef(owner, owner_args) = ground.get(owner_ty).copied()? else { return None };
     if owner_args.len != 0 {
         return None;
     }
-    let PNode::ConstValue { ty: idx_ty, bits: idx_bits } = ground.node(idx_ty).ok()? else { return None };
-    let PNode::ConstValue { ty: key_ty, bits: key_bits } = ground.node(key_ty).ok()? else { return None };
-    let PNode::ConstValue { ty, bits } = ground.node(caps_ty).ok()? else { return None };
-    if ground.node(idx_ty).ok()? != PNode::Uint(blaze_typeck::UintTy::Usize)
-        || ground.node(key_ty).ok()? != PNode::Uint(blaze_typeck::UintTy::U128)
-        || ground.node(ty).ok()? != PNode::Uint(blaze_typeck::UintTy::U32)
+    let PNode::ConstValue { ty: idx_ty, bits: idx_bits } = ground.get(idx_ty).copied()? else { return None };
+    let PNode::ConstValue { ty: key_ty, bits: key_bits } = ground.get(key_ty).copied()? else { return None };
+    let PNode::ConstValue { ty, bits } = ground.get(caps_ty).copied()? else { return None };
+    if ground.get(idx_ty).copied()? != PNode::Uint(blaze_typeck::UintTy::Usize)
+        || ground.get(key_ty).copied()? != PNode::Uint(blaze_typeck::UintTy::U128)
+        || ground.get(ty).copied()? != PNode::Uint(blaze_typeck::UintTy::U32)
     {
         return None;
     }
@@ -650,33 +637,32 @@ pub fn witness_body_instance(
     bounds: &[crate::vtable::PolyWitnessBound],
     ground: &mut PortableTys<'_>,
 ) -> Result<Instance, BuildError> {
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
     if bounds.is_empty() || bounds.len() > crate::vtable::MAX_WITNESS_BOUNDS {
         return Err(BuildError::Malformed { what: "poly-witness bound count out of range (1..=MAX_WITNESS_BOUNDS)" });
     }
     let erased = ground.view().list(erased_args)
-        .map_err(|_| BuildError::Malformed { what: "witness body arguments past the ground table" })?;
+        .map_err(BuildError::Erasure)?;
     if bounds.iter().any(|b| u32_to_usize(b.param_index) >= erased.len()) {
         return Err(BuildError::Malformed { what: "a poly-witness bound param index past erased args" });
     }
-    let owner_fn = ground.intern(PNode::FnDef(owner, erased_args)).map_err(full)?;
-    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
+    let owner_fn = ground.intern(PNode::FnDef(owner, erased_args)).map_err(BuildError::Erasure)?;
+    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(BuildError::Erasure)?;
     let mut encoded_bounds = [PTy(0); crate::vtable::MAX_WITNESS_BOUNDS];
     let encoded = encoded_bounds.get_mut(..bounds.len())
         .ok_or(BuildError::Malformed { what: "too many poly-witness bounds" })?;
     for (slot, b) in encoded.iter_mut().zip(bounds) {
         let param_val = ground
             .intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(b.param_index) })
-            .map_err(full)?;
-        let principal_ex = ground.intern(PNode::ExTrait(b.principal, b.args)).map_err(full)?;
-        let ex_list = ground.intern_list(&[principal_ex]).map_err(full)?;
-        let dyn_ty = ground.intern(PNode::Dynamic(ex_list)).map_err(full)?;
-        let pair_list = ground.intern_list(&[param_val, dyn_ty]).map_err(full)?;
-        *slot = ground.intern(PNode::Tuple(pair_list)).map_err(full)?;
+            .map_err(BuildError::Erasure)?;
+        let principal_ex = ground.intern(PNode::ExTrait(b.principal, b.args)).map_err(BuildError::Erasure)?;
+        let ex_list = ground.intern_list(&[principal_ex]).map_err(BuildError::Erasure)?;
+        let dyn_ty = ground.intern(PNode::Dynamic(ex_list)).map_err(BuildError::Erasure)?;
+        let pair_list = ground.intern_list(&[param_val, dyn_ty]).map_err(BuildError::Erasure)?;
+        *slot = ground.intern(PNode::Tuple(pair_list)).map_err(BuildError::Erasure)?;
     }
-    let bounds_list = ground.intern_list(encoded).map_err(full)?;
-    let bounds_tuple = ground.intern(PNode::Tuple(bounds_list)).map_err(full)?;
-    let args = ground.intern_list(&[owner_fn, bounds_tuple]).map_err(full)?;
+    let bounds_list = ground.intern_list(encoded).map_err(BuildError::Erasure)?;
+    let bounds_tuple = ground.intern(PNode::Tuple(bounds_list)).map_err(BuildError::Erasure)?;
+    let args = ground.intern_list(&[owner_fn, bounds_tuple]).map_err(BuildError::Erasure)?;
     Ok(Instance { item: WITNESS_BODY_ITEM, args })
 }
 
@@ -686,9 +672,9 @@ pub fn witness_body_of(instance: Instance, ground: PTys<'_>) -> Option<WitnessBo
         return None;
     }
     let &[owner_ty, bounds_ty] = ground.list(instance.args).ok()? else { return None };
-    let PNode::FnDef(owner, erased_args) = ground.node(owner_ty).ok()? else { return None };
+    let PNode::FnDef(owner, erased_args) = ground.get(owner_ty).copied()? else { return None };
     let erased = ground.list(erased_args).ok()?;
-    let PNode::Tuple(bounds_list) = ground.node(bounds_ty).ok()? else { return None };
+    let PNode::Tuple(bounds_list) = ground.get(bounds_ty).copied()? else { return None };
     let entries = ground.list(bounds_list).ok()?;
     if entries.is_empty() || entries.len() > crate::vtable::MAX_WITNESS_BOUNDS {
         return None;
@@ -699,15 +685,15 @@ pub fn witness_body_of(instance: Instance, ground: PTys<'_>) -> Option<WitnessBo
         args: List::EMPTY,
     }; crate::vtable::MAX_WITNESS_BOUNDS];
     for (slot, &entry_ty) in bounds.iter_mut().zip(entries) {
-        let PNode::Tuple(pair_list) = ground.node(entry_ty).ok()? else { return None };
+        let PNode::Tuple(pair_list) = ground.get(entry_ty).copied()? else { return None };
         let &[param_ty, dyn_ty] = ground.list(pair_list).ok()? else { return None };
-        let PNode::ConstValue { ty, bits } = ground.node(param_ty).ok()? else { return None };
+        let PNode::ConstValue { ty, bits } = ground.get(param_ty).copied()? else { return None };
         let Ok(PNode::Uint(blaze_typeck::UintTy::Usize)) = ground.node(ty) else { return None };
         let param_index = u32::try_from(bits).ok()?;
         erased.get(u32_to_usize(param_index))?;
-        let PNode::Dynamic(ex_list) = ground.node(dyn_ty).ok()? else { return None };
+        let PNode::Dynamic(ex_list) = ground.get(dyn_ty).copied()? else { return None };
         let &[ex_ty] = ground.list(ex_list).ok()? else { return None };
-        let PNode::ExTrait(principal, args) = ground.node(ex_ty).ok()? else { return None };
+        let PNode::ExTrait(principal, args) = ground.get(ex_ty).copied()? else { return None };
         *slot = crate::vtable::PolyWitnessBound { param_index, principal, args };
     }
     Some(WitnessBodyTarget {
@@ -724,17 +710,16 @@ pub fn witness_body_key_args(
     target: &WitnessBodyTarget,
     ground: &mut PortableTys<'_>,
 ) -> Result<List, BuildError> {
-    let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let marker = ground.intern(PNode::FnDef(WITNESS_BODY_ITEM, List::EMPTY)).map_err(full)?;
+    let marker = ground.intern(PNode::FnDef(WITNESS_BODY_ITEM, List::EMPTY)).map_err(BuildError::Erasure)?;
     let inst = witness_body_instance(target.owner, target.erased_args, target.bounds(), ground)?;
     let &[owner_ty, bounds_ty] = ground
         .view()
         .list(inst.args)
-        .map_err(|_| BuildError::Malformed { what: "witness body args past ground table" })?
+        .map_err(BuildError::Erasure)?
     else {
         return Err(BuildError::Malformed { what: "witness body args malformed" });
     };
-    ground.intern_list(&[marker, owner_ty, bounds_ty]).map_err(full)
+    ground.intern_list(&[marker, owner_ty, bounds_ty]).map_err(BuildError::Erasure)
 }
 
 const MAX_RPITIT_NODES: usize = 1 << 16;
@@ -1218,7 +1203,7 @@ impl<'s> SparseReach<'s> {
         out.clear();
         self.stack.clear();
         self.slots.clear();
-        let root_node = from.node(root).map_err(|_| BuildError::Malformed { what: past_err })?;
+        let root_node = from.node(root).map_err(BuildError::Erasure)?;
         with alloc = self.slots.alloc { out.push(root.0); }
         if skip_children(root_node) {
             return Ok(());
@@ -1236,7 +1221,7 @@ impl<'s> SparseReach<'s> {
             self.push_unique(child.0, out);
         }
         while let Some(cur) = self.stack.pop() {
-            let node = from.node(PTy(cur)).map_err(|_| BuildError::Malformed { what: past_err })?;
+            let node = from.node(PTy(cur)).map_err(BuildError::Erasure)?;
             if skip_children(node) {
                 continue;
             }
@@ -1283,12 +1268,11 @@ fn map_list_sparse(
     ground: &mut PortableTys<'_>,
     list: &mut CapVec<PTy>,
 ) -> Result<List, BuildError> using alloc: Alloc<'_> {
-    let malformed = |_| BuildError::Malformed { what: "a type index past its table" };
     list.clear();
-    for &t in from.list(l).map_err(malformed)? {
+    for &t in from.list(l).map_err(BuildError::Erasure)? {
         list.push(*mapped.get(reach_index(reached, t)?).ok_or(BuildError::Malformed { what: "unmapped list element" })?);
     }
-    ground.intern_list(list).map_err(|_| BuildError::Malformed { what: "the ground table is full" })
+    ground.intern_list(list).map_err(BuildError::Erasure)
 }
 
 /// The one mapping of a record type's tree into another table, `Param(i)` replaced by
@@ -1301,10 +1285,6 @@ fn map_tree(
     scratch: Alloc<'_>,
     settle: Settle<'_, '_>,
 ) -> Result<PTy, BuildError> {
-    let malformed = |_| BuildError::Malformed { what: "a type index past its table" };
-    fn full<E>(_: E) -> BuildError {
-        BuildError::Malformed { what: "the ground table is full" }
-    }
     with alloc = scratch {
         let mut projections = false;
         // Collect ONLY the nodes of `from` reachable from `ty`, sorted ascending: every child has a
@@ -1323,10 +1303,12 @@ fn map_tree(
         let mut mapped = scratch_vec(CapVec::with_capacity(reached.len()), scratch);
         let mut list = scratch_vec(CapVec::new(), scratch);
         for &at in reached.iter() {
-            let raw_node = from.node(PTy(at)).map_err(malformed)?;
+            let raw_node = from.node(PTy(at)).map_err(BuildError::Erasure)?;
             if let PNode::Record(s, _) = raw_node {
                 if let Some(names) = from.record_names(s) {
-                    ground.register_record_schema(s, names).map_err(full)?;
+                    if ground.register_record_schema(s, names).is_err() {
+                        return Err(BuildError::Malformed { what: "the record schema table is full" });
+                    }
                 }
             }
             let m = |t: PTy| -> Result<PTy, BuildError> {
@@ -1374,7 +1356,7 @@ fn map_tree(
                         let ordinal = blaze_typeck::coroutine_id::coroutine_ordinal(body, e).ok_or(BuildError::Malformed {
                             what: "a future named by an expression that is neither an async block nor an async closure of its body",
                         })?;
-                        let params = ground.intern_list(args).map_err(full)?;
+                        let params = ground.intern_list(args).map_err(BuildError::Erasure)?;
                         mapped.push(crate::coroutine_identity(ground, body.owner, ordinal, params)?);
                         continue;
                     }
@@ -1428,7 +1410,7 @@ fn map_tree(
                     },
                 }),
             };
-            mapped.push(ground.intern(node).map_err(full)?);
+            mapped.push(ground.intern(node).map_err(BuildError::Erasure)?);
         }
         let top_mapped = *mapped.last().ok_or(BuildError::Malformed { what: "a type index past its table" })?;
         if let (true, Settle::Instance { facts, .. }) = (projections, settle) {
@@ -1465,13 +1447,12 @@ fn rpitit_children(
 }
 
 fn child_slices(from: PTys<'_>, node: PNode, mut emit: impl FnMut(&[PTy])) -> Result<(), BuildError> {
-    let malformed = |_| BuildError::Malformed { what: "a list past its table" };
     match node {
         PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Opaque(_, l) => {
-            emit(from.list(l).map_err(malformed)?);
+            emit(from.list(l).map_err(BuildError::Erasure)?);
         }
         PNode::Alias { args, .. } | PNode::Closure { args, .. } | PNode::Coroutine { args, .. } => {
-            emit(from.list(args).map_err(malformed)?)
+            emit(from.list(args).map_err(BuildError::Erasure)?)
         }
         PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => emit(&[t]),
         PNode::Future(_, o, i) | PNode::Array(o, i) => {
@@ -1479,11 +1460,11 @@ fn child_slices(from: PTys<'_>, node: PNode, mut emit: impl FnMut(&[PTy])) -> Re
         }
         PNode::Pat(b, l) => {
             emit(&[b]);
-            emit(from.list(l).map_err(malformed)?);
+            emit(from.list(l).map_err(BuildError::Erasure)?);
         }
-        PNode::Dynamic(l) | PNode::ExTrait(_, l) => emit(from.list(l).map_err(malformed)?),
+        PNode::Dynamic(l) | PNode::ExTrait(_, l) => emit(from.list(l).map_err(BuildError::Erasure)?),
         PNode::ExProj { args, term, .. } => {
-            emit(from.list(args).map_err(malformed)?);
+            emit(from.list(args).map_err(BuildError::Erasure)?);
             emit(&[term]);
         }
         PNode::ExAuto(_)
@@ -1613,15 +1594,17 @@ mod digest_tests {
 
     /// The control: the nodes a tree walk visits (the old `write_trees`, pre-order, no memo).
     fn tree_walk_visits(ground: PTys<'_>, top: PTy, scratch: Alloc<'_>) -> u64 {
-        let mut left: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-        left.push(top);
-        let mut kids: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+        let mut left = scratch_vec(CapVec::new(), scratch);
+        with alloc = scratch { left.push(top); }
+        let mut kids = scratch_vec(CapVec::new(), scratch);
         let mut visits = 0;
         while let Some(t) = left.pop() {
             visits += 1;
             kids.clear();
-            each_child(ground, ground.node(t).expect("a ground type"), &mut kids).expect("its children");
-            left.extend_from_slice(&kids);
+            with alloc = scratch {
+                each_child_cap(ground, ground.node(t).expect("a ground type"), &mut kids).expect("its children");
+                left.extend_from_slice(&kids);
+            }
         }
         visits
     }

@@ -19,11 +19,10 @@
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_ids::Hasher;
-use blaze_own::{Alloc, String, Vec, cap::Vec as CapVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::{String, Vec as CapVec}, replace_linear};
 use blaze_typeck::{AdtKind, ItemKey, PNode, PTy, PTys};
 
 use crate::guarded::{Guarded, guard};
@@ -79,9 +78,9 @@ pub struct HotFieldFlags {
 
 /// One field of a [`HotTypeSchema`], stored in declaration order.
 #[derive(Debug)]
-pub struct HotFieldSchema<A: Allocator> {
+pub struct HotFieldSchema {
     /// Declared identifier of the field (`"0"`, `"1"`, ... for tuple structs).
-    pub name: String<A>,
+    name: String,
     /// Stable `blaze-state` field identity derived from `name` via [`state_field_id`].
     pub field_id: u32,
     /// Deterministic 128-bit structural type hash of this field's ground type (offset-independent).
@@ -104,7 +103,13 @@ pub struct HotFieldSchema<A: Allocator> {
     pub is_immovable: bool,
 }
 
-impl<A: Allocator> PartialEq for HotFieldSchema<A> {
+impl HotFieldSchema {
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+}
+
+impl PartialEq for HotFieldSchema {
     fn eq(&self, other: &Self) -> bool {
         self.name.as_str() == other.name.as_str()
             && self.field_id == other.field_id
@@ -120,14 +125,15 @@ impl<A: Allocator> PartialEq for HotFieldSchema<A> {
     }
 }
 
-impl<A: Allocator> Eq for HotFieldSchema<A> {}
+impl Eq for HotFieldSchema {}
 
 /// Complete deterministic hot-reload schema record lowered for a `#[blaze::hot_state]` struct
 /// (or a reflected GPU uniform/storage buffer struct).
 #[derive(Debug)]
-pub struct HotTypeSchema<A: Allocator> {
+pub struct HotTypeSchema<'a> {
+    alloc: Alloc<'a>,
     /// Canonical module-qualified item path (machine-free, span-free).
-    pub type_path: String<A>,
+    type_path: String,
     /// Deterministic 128-bit hash of `type_path` ([`hash_type_path`]).
     pub type_path_hash: u128,
     /// Deterministic 128-bit structural schema hash (`digest_to_u128(schema_digest)`), matching
@@ -144,10 +150,30 @@ pub struct HotTypeSchema<A: Allocator> {
     /// Struct alignment in bytes.
     pub align: u32,
     /// Fields in declaration order.
-    pub fields: Vec<HotFieldSchema<A>, A>,
+    fields: CapVec<HotFieldSchema>,
 }
 
-impl<A: Allocator> PartialEq for HotTypeSchema<A> {
+impl HotTypeSchema<'_> {
+    pub fn type_path(&self) -> &str {
+        self.type_path.as_str()
+    }
+
+    pub fn fields(&self) -> &[HotFieldSchema] {
+        self.fields.as_slice()
+    }
+}
+
+impl Drop for HotTypeSchema<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.type_path, String::new()).drop_with(self.alloc);
+        while let Some(field) = self.fields.pop() {
+            field.name.drop_with(self.alloc);
+        }
+        with alloc = self.alloc { self.fields.clear_and_free(); }
+    }
+}
+
+impl PartialEq for HotTypeSchema<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.type_path.as_str() == other.type_path.as_str()
             && self.type_path_hash == other.type_path_hash
@@ -160,7 +186,7 @@ impl<A: Allocator> PartialEq for HotTypeSchema<A> {
     }
 }
 
-impl<A: Allocator> Eq for HotTypeSchema<A> {}
+impl Eq for HotTypeSchema<'_> {}
 
 /// Typed error returned while building or diffing a [`HotTypeSchema`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,7 +204,7 @@ pub enum HotSchemaError {
     /// Underlying structural schema hash failed.
     Schema(SchemaHashError),
     /// Allocator refused a buffer.
-    Alloc,
+    Alloc(AllocFailure),
 }
 
 impl fmt::Display for HotSchemaError {
@@ -200,7 +226,7 @@ impl fmt::Display for HotSchemaError {
                 write!(f, "hot_state schema: layout failed ({what})")
             }
             HotSchemaError::Schema(err) => write!(f, "hot_state schema: {err}"),
-            HotSchemaError::Alloc => f.write_str("hot_state schema: allocator refused allocation"),
+            HotSchemaError::Alloc(error) => write!(f, "hot_state schema: {error}"),
         }
     }
 }
@@ -249,7 +275,7 @@ pub fn build_hot_type_schema<'a, F: HotSchemaFacts>(
     tys: PTys<'_>,
     root: PTy,
     alloc: Alloc<'a>,
-) -> Result<HotTypeSchema<Alloc<'a>>, HotSchemaError> {
+) -> Result<HotTypeSchema<'a>, HotSchemaError> {
     build_struct_schema_inner(facts, tys, root, true, alloc)
 }
 
@@ -260,7 +286,7 @@ pub fn build_reflected_struct_schema<'a, F: HotSchemaFacts>(
     tys: PTys<'_>,
     root: PTy,
     alloc: Alloc<'a>,
-) -> Result<HotTypeSchema<Alloc<'a>>, HotSchemaError> {
+) -> Result<HotTypeSchema<'a>, HotSchemaError> {
     build_struct_schema_inner(facts, tys, root, false, alloc)
 }
 
@@ -270,14 +296,15 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
     root: PTy,
     require_hot_state_attr: bool,
     alloc: Alloc<'a>,
-) -> Result<HotTypeSchema<Alloc<'a>>, HotSchemaError> {
+) -> Result<HotTypeSchema<'a>, HotSchemaError> {
     let node = tys.get(root).copied().ok_or(SchemaHashError::FactsFailed {
         what: "root type handle past type table",
     })?;
     let PNode::Adt(adt, args_list) = node else {
         return Err(HotSchemaError::NotAStruct { what: "non-ADT type" });
     };
-    let arg_slice = tys.list(args_list).map_err(|_| SchemaHashError::FactsFailed {
+    let arg_slice = tys.list(args_list).map_err(|cause| SchemaHashError::TypeList {
+        cause,
         what: "ADT generic argument list past type table",
     })?;
     let adt_info = facts.adt_info(adt, arg_slice)?;
@@ -303,17 +330,15 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
         });
     }
 
-    let mut type_path = String::new_in(alloc);
-    let mut path_alloc_err = false;
+    let mut type_path = guard(String::new(), alloc);
+    let mut path_status = Ok(());
     facts.item_path(adt, &mut |piece| {
-        if !path_alloc_err && type_path.try_push_str(piece).is_err() {
-            path_alloc_err = true;
+        if path_status.is_ok() {
+            path_status = with alloc = alloc { type_path.0.try_push_str(piece) };
         }
     })?;
-    if path_alloc_err {
-        return Err(HotSchemaError::Alloc);
-    }
-    let type_path_hash = hash_type_path(type_path.as_str());
+    path_status.map_err(HotSchemaError::Alloc)?;
+    let type_path_hash = hash_type_path(type_path.0.as_str());
 
     // Canonical structural digest via `schema_hash::hash_type_schema` (identical to
     // `bstd::reflect::type_schema_hash::<T>()` and `type_schema_hash_u128::<T>()`!).
@@ -325,12 +350,24 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
         return Err(HotSchemaError::LayoutFailed { what: "invalid struct byte alignment" });
     }
 
-    let mut fields: Vec<HotFieldSchema<Alloc<'a>>, Alloc<'a>> = Vec::new_in(alloc);
-    fields.try_reserve(field_count_usize).map_err(|_| HotSchemaError::Alloc)?;
+    let fields = with alloc = alloc {
+        CapVec::try_with_capacity(field_count_usize).map_err(HotSchemaError::Alloc)?
+    };
+    let mut schema = HotTypeSchema {
+        alloc,
+        type_path: LinearGuard::dismiss(type_path).0,
+        type_path_hash,
+        schema_hash,
+        schema_digest,
+        state_schema_hash: [0; 32],
+        size,
+        align,
+        fields,
+    };
 
     let mut state_hasher = Hasher::new(STATE_SCHEMA_DOMAIN);
     state_hasher.part(b"state_struct");
-    state_hasher.part(type_path.as_str().as_bytes());
+    state_hasher.part(schema.type_path.as_str().as_bytes());
     state_hasher.part(&1u64.to_le_bytes());
 
     for f_idx in 0..vinfo.field_count {
@@ -339,18 +376,15 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
         let offset = u32::try_from(offset_u64)
             .map_err(|_| HotSchemaError::InvalidOffset { field: f_idx })?;
 
-        let mut fname = String::new_in(alloc);
-        let mut fname_err = false;
+        let mut fname = guard(String::new(), alloc);
+        let mut name_status = Ok(());
         facts.field_name_str(adt, f_idx, &mut |piece| {
-            if !fname_err && fname.try_push_str(piece).is_err() {
-                fname_err = true;
+            if name_status.is_ok() {
+                name_status = with alloc = alloc { fname.0.try_push_str(piece) };
             }
         })?;
-        if fname_err {
-            return Err(HotSchemaError::Alloc);
-        }
-
-        let field_id = state_field_id(fname.as_str());
+        name_status.map_err(HotSchemaError::Alloc)?;
+        let field_id = state_field_id(fname.0.as_str());
         let field_type_digest = hash_type_schema(facts, tys, finfo.ty, alloc)?;
         let field_type_hash = digest_to_u128(field_type_digest);
         let (fsize, falign) = facts.type_layout(finfo.ty, tys)?;
@@ -366,13 +400,13 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
         }
         let flags = facts.field_flags(adt, arg_slice, f_idx, finfo.ty, tys)?;
 
-        state_hasher.part(fname.as_str().as_bytes());
+        state_hasher.part(fname.0.as_str().as_bytes());
         state_hasher.part(&u64::from(field_id).to_le_bytes());
         state_hasher.part(&field_type_digest);
 
-        fields
-            .try_push(HotFieldSchema {
-                name: fname,
+        with alloc = alloc {
+            schema.fields.push(HotFieldSchema {
+                name: LinearGuard::dismiss(fname).0,
                 field_id,
                 field_type_hash,
                 field_type_digest,
@@ -383,25 +417,14 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
                 has_default: flags.has_default,
                 needs_drop: flags.needs_drop,
                 is_immovable: flags.is_immovable,
-            })
-            .map_err(|_| HotSchemaError::Alloc)?;
+            });
+        }
     }
-
     if size % align != 0 {
         return Err(HotSchemaError::LayoutFailed { what: "struct size is not a multiple of its alignment" });
     }
-    let state_schema_hash = state_hasher.finish().0;
-
-    Ok(HotTypeSchema {
-        type_path,
-        type_path_hash,
-        schema_hash,
-        schema_digest,
-        state_schema_hash,
-        size,
-        align,
-        fields,
-    })
+    schema.state_schema_hash = state_hasher.finish().0;
+    Ok(schema)
 }
 
 /// Classification of one field's delta between an old and new [`HotTypeSchema`].
@@ -423,8 +446,8 @@ pub enum HotFieldDeltaKind {
 
 /// One per-field entry in a [`HotSchemaDiff`].
 #[derive(Debug)]
-pub struct HotFieldDelta<A: Allocator> {
-    pub name: String<A>,
+pub struct HotFieldDelta<'s> {
+    pub name: &'s str,
     pub field_id: u32,
     pub kind: HotFieldDeltaKind,
 }
@@ -444,7 +467,8 @@ pub enum HotMigrationVerdict {
 
 /// Complete structural diff between two versions of a [`HotTypeSchema`].
 #[derive(Debug)]
-pub struct HotSchemaDiff<A: Allocator> {
+pub struct HotSchemaDiff<'a, 's> {
+    alloc: Alloc<'a>,
     pub old_schema_hash: u128,
     pub new_schema_hash: u128,
     pub old_size: u32,
@@ -452,20 +476,32 @@ pub struct HotSchemaDiff<A: Allocator> {
     pub old_align: u32,
     pub new_align: u32,
     pub verdict: HotMigrationVerdict,
-    pub deltas: Vec<HotFieldDelta<A>, A>,
+    deltas: CapVec<HotFieldDelta<'s>>,
+}
+
+impl<'s> HotSchemaDiff<'_, 's> {
+    pub fn deltas(&self) -> &[HotFieldDelta<'s>] {
+        self.deltas.as_slice()
+    }
+}
+
+impl Drop for HotSchemaDiff<'_, '_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc { self.deltas.clear_and_free(); }
+    }
 }
 
 // Index full names because field IDs can collide. Keep declaration indices
 // for output ordering and validate both sides, including newly added fields.
-fn field_index<'a, 's, A: Allocator>(
-    schema: &'s HotTypeSchema<A>,
+fn field_index<'a, 's>(
+    schema: &'s HotTypeSchema<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Guarded<'a, CapVec<(&'s str, usize)>>, HotSchemaError> {
     let mut names = guard(CapVec::new(), alloc);
     with alloc = alloc {
-        names.0.try_reserve(schema.fields.len()).map_err(|_| HotSchemaError::Alloc)?;
+        names.0.try_reserve(schema.fields.len()).map_err(HotSchemaError::Alloc)?;
         for (index, field) in schema.fields.as_slice().iter().enumerate() {
-            names.0.try_push((field.name.as_str(), index)).map_err(|_| HotSchemaError::Alloc)?;
+            names.0.push((field.name(), index));
         }
     }
     names.0.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
@@ -477,11 +513,11 @@ fn field_index<'a, 's, A: Allocator>(
 
 /// Diffs `old` and `new` [`HotTypeSchema`]s field-by-field by field name (declaration order of
 /// `new`, followed by removed fields from `old`), returning a deterministic [`HotSchemaDiff`].
-pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
-    old: &HotTypeSchema<A1>,
-    new: &HotTypeSchema<A2>,
+pub fn diff_hot_schemas<'a, 's>(
+    old: &'s HotTypeSchema<'_>,
+    new: &'s HotTypeSchema<'_>,
     alloc: Alloc<'a>,
-) -> Result<HotSchemaDiff<Alloc<'a>>, HotSchemaError> {
+) -> Result<HotSchemaDiff<'a, 's>, HotSchemaError> {
     for count in [old.fields.len(), new.fields.len()] {
         if count > MAX_HOT_FIELDS {
             return Err(HotSchemaError::TooManyFields {
@@ -492,13 +528,14 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
             });
         }
     }
-    let mut deltas: Vec<HotFieldDelta<Alloc<'a>>, Alloc<'a>> = Vec::new_in(alloc);
-    deltas
-        .try_reserve(old.fields.len().saturating_add(new.fields.len()))
-        .map_err(|_| HotSchemaError::Alloc)?;
+    // At most one delta for each new field and one per removed field.
+    let capacity = old.fields.len() + new.fields.len();
+    let mut deltas = with alloc = alloc {
+        guard(CapVec::try_with_capacity(capacity).map_err(HotSchemaError::Alloc)?, alloc)
+    };
 
     let mut manual_reason: Option<&'static str> = None;
-    let mut any_change = old.type_path.as_str() != new.type_path.as_str()
+    let mut any_change = old.type_path() != new.type_path()
         || old.type_path_hash != new.type_path_hash
         || old.state_schema_hash != new.state_schema_hash
         || old.schema_digest != new.schema_digest
@@ -509,10 +546,6 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
     let old_names = field_index(old, alloc)?;
     let new_names = field_index(new, alloc)?;
     for (index, nf) in new.fields.as_slice().iter().enumerate() {
-        let mut dname = String::new_in(alloc);
-        dname
-            .try_push_str(nf.name.as_str())
-            .map_err(|_| HotSchemaError::Alloc)?;
 
         if let Ok(pos) = old_names.0.as_slice().binary_search_by(|entry| entry.0.cmp(nf.name.as_str())) {
             let &(_, old_index) = old_names.0.as_slice().get(pos)
@@ -551,44 +584,40 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
             } else {
                 HotFieldDeltaKind::Unchanged
             };
-            deltas
-                .try_push(HotFieldDelta { name: dname, field_id: nf.field_id, kind })
-                .map_err(|_| HotSchemaError::Alloc)?;
+            with alloc = alloc {
+                deltas.0.push(HotFieldDelta { name: nf.name(), field_id: nf.field_id, kind });
+            }
         } else {
             any_change = true;
             if !nf.has_default {
                 manual_reason.get_or_insert("added field has no default");
             }
-            deltas
-                .try_push(HotFieldDelta {
-                    name: dname,
+            with alloc = alloc {
+                deltas.0.push(HotFieldDelta {
+                    name: nf.name(),
                     field_id: nf.field_id,
                     kind: HotFieldDeltaKind::Added {
                         has_default: nf.has_default,
                         new_offset: nf.offset,
                     },
-                })
-                .map_err(|_| HotSchemaError::Alloc)?;
+                });
+            }
         }
     }
 
     for of in old.fields.as_slice() {
         if new_names.0.as_slice().binary_search_by(|entry| entry.0.cmp(of.name.as_str())).is_err() {
             any_change = true;
-            let mut dname = String::new_in(alloc);
-            dname
-                .try_push_str(of.name.as_str())
-                .map_err(|_| HotSchemaError::Alloc)?;
-            deltas
-                .try_push(HotFieldDelta {
-                    name: dname,
+            with alloc = alloc {
+                deltas.0.push(HotFieldDelta {
+                    name: of.name(),
                     field_id: of.field_id,
                     kind: HotFieldDeltaKind::Removed {
                         old_offset: of.offset,
                         needs_drop: of.needs_drop,
                     },
-                })
-                .map_err(|_| HotSchemaError::Alloc)?;
+                });
+            }
         }
     }
 
@@ -608,7 +637,8 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
         old_align: old.align,
         new_align: new.align,
         verdict,
-        deltas,
+        alloc,
+        deltas: LinearGuard::dismiss(deltas).0,
     })
 }
 
@@ -782,8 +812,8 @@ mod tests {
 
         assert_eq!(s1.size, 16);
         assert_eq!(s1.align, 8);
-        assert_eq!(s1.fields.len(), 2);
-        assert_eq!(s1.fields[0].name.as_str(), "tick");
+        assert_eq!(s1.fields().len(), 2);
+        assert_eq!(s1.fields()[0].name(), "tick");
         assert_eq!(s1.fields[0].offset, 0);
         assert_eq!(s1.fields[0].size, 8);
         assert_eq!(s1.fields[0].align, 8);
@@ -794,7 +824,7 @@ mod tests {
         assert_eq!(s1.fields[1].size, 4);
         assert_eq!(s1.fields[1].align, 4);
 
-        let verdict = |other: &super::HotTypeSchema<blaze_own::Alloc<'_>>| {
+        let verdict = |other: &super::HotTypeSchema<'_>| {
             diff_hot_schemas(&s1, other, a).unwrap().verdict
         };
         assert_eq!(verdict(&s2), HotMigrationVerdict::Identical);
@@ -810,7 +840,7 @@ mod tests {
         s2.type_path_hash ^= 1;
         assert_ne!(verdict(&s2), HotMigrationVerdict::Identical);
         s2.type_path_hash ^= 1;
-        s2.type_path.try_push_str("2").unwrap();
+        with alloc = a { s2.type_path.try_push_str("2").unwrap(); }
         assert_ne!(verdict(&s2), HotMigrationVerdict::Identical);
 
         // Neither field layout nor the high digest bytes are in the short hash.
@@ -837,11 +867,11 @@ mod tests {
         let empty = TestStructFacts { fields: &[], ..facts };
         let empty_schema = build_hot_type_schema(&empty, g.view(), state_ty, a).unwrap();
         let removed = diff_hot_schemas(&s1, &empty_schema, a).unwrap();
-        assert_eq!(removed.deltas[0].name.as_str(), "tick");
-        assert_eq!(removed.deltas[1].name.as_str(), "score");
+        assert_eq!(removed.deltas()[0].name, "tick");
+        assert_eq!(removed.deltas()[1].name, "score");
 
         s2.fields[1].name.truncate(0);
-        s2.fields[1].name.try_push_str("tick").unwrap();
+        with alloc = a { s2.fields[1].name.try_push_str("tick").unwrap(); }
         for (old, new) in [(&empty_schema, &s2), (&s2, &empty_schema)] {
             assert_eq!(
                 diff_hot_schemas(old, new, a).unwrap_err(),

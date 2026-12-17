@@ -149,6 +149,10 @@ pub enum ImpliedRefused<'t> {
     TwoModuleFiles { name: &'t str, line: u32 },
     /// A `#[path]` that is no plain string, or one that leaves the pack (`..` past its top).
     ModulePath { line: u32 },
+    /// A constructed module path could not be decoded.
+    PathEncoding { line: u32, why: core::str::Utf8Error },
+    /// The scan could not allocate storage for paths or traversal state.
+    Alloc { line: u32, why: AllocFailure },
     /// More than [`MAX_FILES`] module files.
     TooManyFiles,
 }
@@ -170,6 +174,8 @@ impl core::fmt::Display for ImpliedRefused<'_> {
             }
             ImpliedRefused::TwoModuleFiles { name, line } => write!(f, "line {line}: `mod {name};` has both `{name}.rs` and `{name}/mod.rs` (E0761)"),
             ImpliedRefused::ModulePath { line } => write!(f, "line {line}: a `#[path]` that is no plain string or leaves the crate's pack"),
+            ImpliedRefused::PathEncoding { line, why } => write!(f, "line {line}: invalid module path encoding: {why}"),
+            ImpliedRefused::Alloc { line, why } => write!(f, "line {line}: while scanning modules: {why}"),
             ImpliedRefused::TooManyFiles => write!(f, "the crate's modules span more than {MAX_FILES} files"),
         }
     }
@@ -815,21 +821,13 @@ using alloc: Alloc<'a> {
 fn remember(seen: &mut BTreeSet<ThinStr>, path: &ThinStr) -> Result<(), ImpliedRefused<'static>> using alloc: Alloc<'_> {
     if let Err(err) = seen.try_insert(path.share()) {
         err.value.drop_with(alloc);
-        let why = match err.why {
-            AllocFailure::CapacityOverflow { .. } => "module path index capacity overflow",
-            AllocFailure::Refused { .. } => "allocation refused while indexing module path",
-        };
-        return Err(ImpliedRefused::Predicate { why, line: 1 });
+        return Err(scan_alloc(err.why, 1));
     }
     Ok(())
 }
 
-fn scan_alloc(err: AllocFailure, line: u32) -> ImpliedRefused<'static> {
-    let why = match err {
-        AllocFailure::CapacityOverflow { .. } => "capacity overflow while scanning modules",
-        AllocFailure::Refused { .. } => "allocation refused while scanning modules",
-    };
-    ImpliedRefused::Predicate { why, line }
+fn scan_alloc(why: AllocFailure, line: u32) -> ImpliedRefused<'static> {
+    ImpliedRefused::Alloc { why, line }
 }
 
 /// `segment` appended to the path `dir` with a `/` between.
@@ -1002,7 +1000,7 @@ fn scan_file<'t>(
                         if live != Holds::No {
                             let base: &[u8] = if inline == 0 { parent } else { dir.as_slice() };
                             let owned = module_file(name, path, base, dir.as_slice(), read, (&mut candidate, &mut path_buf), line)?;
-                            let path = core::str::from_utf8(&path_buf).map_err(|_| ImpliedRefused::ModulePath { line: line() })?;
+                            let path = core::str::from_utf8(&path_buf).map_err(|why| ImpliedRefused::PathEncoding { line: line(), why })?;
                             let path = ThinStr::try_from_str(path).map_err(|err| scan_alloc(err, line()))?;
                             if let Err(err) = found.try_push(Found { path, owned, live }) {
                                 err.value.path.drop_with(alloc);
@@ -1149,7 +1147,7 @@ fn module_file<'t>(
     let exists = |p: &[u8]| {
         core::str::from_utf8(p)
             .map(|path| read(path).is_some())
-            .map_err(|_| ImpliedRefused::ModulePath { line: line() })
+            .map_err(|why| ImpliedRefused::PathEncoding { line: line(), why })
     };
     let allocation = |err| scan_alloc(err, line());
     out.clear();
