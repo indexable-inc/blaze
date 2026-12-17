@@ -239,7 +239,7 @@ static PROBE: AtomicPtr<&'static dyn Probe> = AtomicPtr::new(ptr::null_mut());
 /// Makes `probe` the process's: every lock without its own records into it from now on. A
 /// later install replaces it (a test's, then the profiler's).
 pub fn install(probe: &'static &'static dyn Probe) {
-    PROBE.store((probe as *const &'static dyn Probe).cast_mut(), Ordering::Release);
+    PROBE.store(ptr::from_ref(probe).cast_mut(), Ordering::Release);
 }
 
 /// The process's probe, if one is installed.
@@ -515,7 +515,7 @@ impl<'a> Waiting<'a> {
                 span,
                 since_ns: start_ns,
                 deadline_ns: deadline(start_ns, limit),
-                on: graph::lock(meta.name, mode, meta as *const Meta as usize),
+                on: graph::lock(meta.name, mode, ptr::from_ref(meta).addr()),
                 holder: None,
                 site: Some(site),
             })

@@ -35,10 +35,11 @@ use blaze_lir::{
     func::{Conv, Ext, FnAttrs, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
     ty::Form,
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck::{Mutbl, PNode, PTy, PTys};
 
 use crate::abi::Pass;
+use crate::guarded::scratch;
 use crate::schema_hash::{SchemaFacts, SchemaHashError, hash_type_schema, u64_len};
 
 /// BLAKE3 derive-key domain for deterministic hot-reload function signature hashes
@@ -394,7 +395,7 @@ pub fn fn_sig_hash_from_view(view: View<'_>) -> Result<FnSigHash, HotSigError> {
     let sig_idx = usize::try_from(view.head.sig)
         .map_err(|_| HotSigError::MissingSig { sig: view.head.sig })?;
     let row = view.sigs.get(sig_idx).ok_or(HotSigError::MissingSig { sig: view.head.sig })?;
-    let conv = Conv::from_byte(row.conv).ok_or(HotSigError::UnknownConv { raw: row.conv })?;
+    Conv::from_byte(row.conv).ok_or(HotSigError::UnknownConv { raw: row.conv })?;
     let sig = view.try_sig(SigId(view.head.sig)).ok_or(HotSigError::LayoutFailed {
         what: "invalid LIR signature flags, padding or parameter span",
     })?;
@@ -404,7 +405,7 @@ pub fn fn_sig_hash_from_view(view: View<'_>) -> Result<FnSigHash, HotSigError> {
     let mut h = Hasher::new(HOT_SIG_DOMAIN);
     h.part(STREAM_LIR_SIG);
     h.update(&view.head.ptr_bits.to_le_bytes());
-    h.update(&[conv as u8, u8::from(variadic)]);
+    h.update(&[row.conv, u8::from(variadic)]);
     h.update(&abi_attrs.to_le_bytes());
 
     let mut steps = 0usize;
@@ -508,7 +509,12 @@ fn hash_pass(h: &mut Hasher, pass: ParamAbiClass) {
         ParamAbiClass::Scalar { ty, ext, agg } => {
             h.update(&[PASS_SCALAR]);
             h.update(&ty.0.to_le_bytes());
-            h.update(&[ext as u8, u8::from(agg)]);
+            let extension = match ext {
+                Ext::None => 0,
+                Ext::Zext => 1,
+                Ext::Sext => 2,
+            };
+            h.update(&[extension, u8::from(agg)]);
         }
         ParamAbiClass::Wide { metadata } => {
             h.update(&[PASS_WIDE]);
@@ -552,20 +558,16 @@ pub fn fn_sig_hash_typed(
         });
     }
 
-    let mut using_sorted: Vec<UsingParamAbi, Alloc<'_>> = Vec::new_in(alloc);
-    using_sorted
-        .try_reserve(desc.using_params.len())
-        .map_err(|_| HotSigError::Alloc)?;
-    for &u in desc.using_params {
-        using_sorted.try_push(u).map_err(|_| HotSigError::Alloc)?;
-    }
-    using_sorted.sort_unstable_by(|a, b| {
+    let mut using_sorted = with alloc = alloc {
+        scratch(Vec::try_from_slice(desc.using_params).map_err(|_| HotSigError::Alloc)?, alloc)
+    };
+    using_sorted.as_mut_slice().sort_unstable_by(|a, b| {
         a.type_hash
             .cmp(&b.type_hash)
             .then_with(|| a.mutability.cmp(&b.mutability))
             .then_with(|| a.non_escaping.cmp(&b.non_escaping))
     });
-    for pair in using_sorted.windows(2) {
+    for pair in using_sorted.as_slice().windows(2) {
         if matches!(pair, [a, b] if a.type_hash == b.type_hash) {
             return Err(HotSigError::DuplicateUsingParam);
         }
@@ -574,7 +576,21 @@ pub fn fn_sig_hash_typed(
     let mut h = Hasher::new(HOT_SIG_DOMAIN);
     h.part(STREAM_TYPED_SIG);
     h.update(&desc.ptr_bits.to_le_bytes());
-    h.update(&[desc.conv as u8, desc.flags.to_bits()]);
+    // The typed stream reserves zero for Rust, unlike the LIR stream.
+    let conv = match desc.conv {
+        CallingConv::Rust => 0,
+        CallingConv::C => 1,
+        CallingConv::SysV64 => 2,
+        CallingConv::Win64 => 3,
+        CallingConv::Aapcs => 4,
+        CallingConv::PreserveMost => 5,
+        CallingConv::BlazeResult => 6,
+        CallingConv::GpuVertex => 7,
+        CallingConv::GpuFragment => 8,
+        CallingConv::GpuKernel => 9,
+        CallingConv::GpuDevice => 10,
+    };
+    h.update(&[conv, desc.flags.to_bits()]);
 
     h.update(&u64_len(desc.params.len())?.to_le_bytes());
     for p in desc.params {
@@ -592,7 +608,11 @@ pub fn fn_sig_hash_typed(
     h.update(&u64_len(using_sorted.len())?.to_le_bytes());
     for u in using_sorted.as_slice() {
         h.update(&u.type_hash);
-        h.update(&[u.mutability as u8, u8::from(u.non_escaping)]);
+        let mutability = match u.mutability {
+            ContextAbiMut::Shared => 0,
+            ContextAbiMut::Exclusive => 1,
+        };
+        h.update(&[mutability, u8::from(u.non_escaping)]);
         h.update(&u.size.to_le_bytes());
         h.update(&u.align.to_le_bytes());
         hash_pass(&mut h, u.pass);
@@ -611,8 +631,18 @@ pub fn hash_abi_type<F: SchemaFacts>(
     root: PTy,
     alloc: Alloc<'_>,
 ) -> Result<[u8; 32], HotSigError> {
+    with alloc = alloc {
+        hash_abi_type_inner(facts, tys, root)
+    }
+}
+
+fn hash_abi_type_inner<F: SchemaFacts>(
+    facts: &F,
+    tys: PTys<'_>,
+    root: PTy,
+) -> Result<[u8; 32], HotSigError> using alloc: Alloc<'_> {
     let mut h = Hasher::new(HOT_ABI_TY_DOMAIN);
-    let mut work: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut work = scratch(Vec::new(), alloc);
     work.try_push(root).map_err(|_| HotSigError::Alloc)?;
     let mut steps = 0usize;
 
@@ -729,30 +759,34 @@ pub fn fn_sig_hash_from_ptys<F: SchemaFacts>(
     layout_of: &dyn Fn(PTy) -> Result<(u64, u64, ParamAbiClass), HotSigError>,
     alloc: Alloc<'_>,
 ) -> Result<FnSigHash, HotSigError> {
-    let mut typed_params: Vec<TypedParamAbi, Alloc<'_>> = Vec::new_in(alloc);
-    typed_params.try_reserve(params.len()).map_err(|_| HotSigError::Alloc)?;
+    let mut typed_params = with alloc = alloc {
+        scratch(Vec::try_with_capacity(params.len()).map_err(|_| HotSigError::Alloc)?, alloc)
+    };
     for &p in params {
         let type_hash = hash_abi_type(facts, tys, p, alloc)?;
         let (size, align, pass) = layout_of(p)?;
-        typed_params
-            .try_push(TypedParamAbi { type_hash, size, align, pass })
-            .map_err(|_| HotSigError::Alloc)?;
+        with alloc = alloc {
+            typed_params
+                .try_push(TypedParamAbi { type_hash, size, align, pass })
+                .map_err(|_| HotSigError::Alloc)?;
+        }
     }
 
     let ret_hash = hash_abi_type(facts, tys, ret, alloc)?;
     let (ret_size, ret_align, ret_pass) = layout_of(ret)?;
     let typed_ret = TypedParamAbi { type_hash: ret_hash, size: ret_size, align: ret_align, pass: ret_pass };
 
-    let mut typed_using: Vec<UsingParamAbi, Alloc<'_>> = Vec::new_in(alloc);
-    typed_using
-        .try_reserve(using_params.len())
-        .map_err(|_| HotSigError::Alloc)?;
+    let mut typed_using = with alloc = alloc {
+        scratch(Vec::try_with_capacity(using_params.len()).map_err(|_| HotSigError::Alloc)?, alloc)
+    };
     for &(u_ty, mutability, non_escaping) in using_params {
         let type_hash = hash_abi_type(facts, tys, u_ty, alloc)?;
         let (size, align, pass) = layout_of(u_ty)?;
-        typed_using
-            .try_push(UsingParamAbi { type_hash, mutability, non_escaping, size, align, pass })
-            .map_err(|_| HotSigError::Alloc)?;
+        with alloc = alloc {
+            typed_using
+                .try_push(UsingParamAbi { type_hash, mutability, non_escaping, size, align, pass })
+                .map_err(|_| HotSigError::Alloc)?;
+        }
     }
 
     let desc = FnSigDesc {

@@ -17,6 +17,7 @@ use blaze_lir::{
     Block, BlockKind, BuildError, Builder, Flags, FloatCond, IntCond, Op, Ty, Value as Ssa, Verified,
     VerifiedFunc, VerifyError, View,
 };
+use blaze_own::blaze_int::{Cast, idx};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
@@ -158,11 +159,11 @@ impl<'a> TypeLayout<'a> {
 
     fn variant_fields(self, index: u32) -> Option<&'a [FieldLayout]> {
         match self.kind {
-            LayoutKind::Enum(layout) => layout.variants.get(index as usize).copied(),
+            LayoutKind::Enum(layout) => layout.variants.get(idx(index)).copied(),
             LayoutKind::FlatEnum { tag: EnumTag::Single { variant, .. }, .. } => {
                 (index == variant).then_some(self.fields)
             }
-            LayoutKind::FlatEnum { variants, .. } => self.fields.get(variants.get(index as usize)?.clone()),
+            LayoutKind::FlatEnum { variants, .. } => self.fields.get(variants.get(idx(index))?.clone()),
             LayoutKind::Scalar(_)
             | LayoutKind::WidePointer(_)
             | LayoutKind::Unsized { .. }
@@ -290,7 +291,7 @@ impl UnionStageBLayout {
         for (index, &member) in member_ids.iter().enumerate() {
             fields.push(FieldLayout::byte(Some(member), payload_offset));
             variants.push(index..index + 1);
-            tags.push(index as u128);
+            tags.push(Cast::<usize, u128>::widen(index));
         }
         Ok(Self {
             size,
@@ -842,7 +843,7 @@ pub trait StageBLowerCx {
         } else {
             layout.fields
         };
-        Ok(fields.get(index as usize).copied().map(|field| FieldAt { field, container_size: layout.size }))
+        Ok(fields.get(idx(index)).copied().map(|field| FieldAt { field, container_size: layout.size }))
     }
 
     /// Return the sole present variant index when `ty` is a single-variant enum, without
@@ -1156,12 +1157,12 @@ impl BlockLiveness<'_> {
         for (w_idx, &raw_word) in row.iter().enumerate() {
             let mut word = raw_word;
             while word != 0 {
-                let bit = word.trailing_zeros() as usize;
+                let bit = idx(word.trailing_zeros());
                 word &= word - 1;
                 let ssa_idx = w_idx * 64 + bit;
                 let local = self.ssa_locals.get(ssa_idx)
                     .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA local" })?;
-                visit(*local as usize)?;
+                visit(idx(*local))?;
             }
         }
         Ok(())
@@ -1176,7 +1177,7 @@ fn for_each_air_block_succ(
     if stmts.start >= stmts.end {
         return;
     }
-    let last = view.statement_at((stmts.end - 1) as usize).kind;
+    let last = view.statement_at(idx(stmts.end - 1)).kind;
     blaze_typeck::typed_body::air_stmt_succs(view.cases, last, visit);
 }
 
@@ -1198,13 +1199,13 @@ fn compute_block_liveness(
     let allocation = || StageBError::Unsupported { statement: 0, operation: "SSA liveness allocation" };
     let mut local_to_ssa = scratch(Vec::try_from_elem(NO_SSA, view.locals.len()).map_err(|_| allocation())?, alloc);
     for (ssa_idx, &local_idx) in ssa_locals.iter().enumerate() {
-        let slot = local_to_ssa.get_mut(local_idx as usize)
+        let slot = local_to_ssa.get_mut(idx(local_idx))
             .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA local" })?;
         *slot = u32::try_from(ssa_idx)
             .map_err(|_| StageBError::Unsupported { statement: 0, operation: "SSA index" })?;
     }
     let total_words = num_blocks.checked_mul(words)
-        .filter(|&n| n <= (isize::MAX as usize) / core::mem::size_of::<u64>())
+        .filter(|&n| n <= (usize::MAX >> 1) / core::mem::size_of::<u64>())
         .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA bitset size" })?;
     let mut use_bits = scratch(Vec::try_from_elem(0u64, total_words).map_err(|_| allocation())?, alloc);
     let mut def_bits = scratch(Vec::try_from_elem(0u64, total_words).map_err(|_| allocation())?, alloc);
@@ -1212,7 +1213,7 @@ fn compute_block_liveness(
 
     #[inline]
     fn bit_word(bits: &mut [u64], base: usize, ssa_idx: u32) -> Result<&mut u64, StageBError> {
-        let i = ssa_idx as usize;
+        let i = idx(ssa_idx);
         base.checked_add(i >> 6).and_then(|index| bits.get_mut(index))
             .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA bitset word" })
     }
@@ -1220,7 +1221,7 @@ fn compute_block_liveness(
     let row_of = |place: PlaceId| view.places.get(place.index()).ok_or(StageBError::Place { place });
     let ssa_of = |local: Local| local_to_ssa.get(local.index()).copied()
         .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA local" });
-    let operands_of = |range| view.operands.get(index_range(range))
+    let operands_of = |range: Range| view.operands.get(range.range())
         .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA operands" });
     for (b, block) in view.blocks.iter().copied().enumerate() {
         let base = b * words;
@@ -1292,10 +1293,10 @@ fn compute_block_liveness(
             Value::SizeOf(_) | Value::AlignOf(_) | Value::ThreadLocalAddr(_) | Value::OffsetOf { .. } => Ok(()),
         };
 
-        if block.stmts.end as usize > view.stmt_len() || block.stmts.start > block.stmts.end {
+        if idx(block.stmts.end) > view.stmt_len() || block.stmts.start > block.stmts.end {
             return Err(StageBError::Unsupported { statement: block.stmts.start, operation: "SSA statements" });
         }
-        for stmt_idx in index_range(block.stmts).rev() {
+        for stmt_idx in block.stmts.range().rev() {
             match view.statement_at(stmt_idx).kind {
                 StmtKind::Assign { dest, value } => {
                     mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice())?;
@@ -1382,7 +1383,7 @@ fn compute_block_liveness(
                 }
                 StmtKind::InlineAsm { operands, outputs, next, unwind, .. } => {
                     if next.is_some() {
-                        let outputs = view.asm_outputs.get(index_range(outputs))
+                        let outputs = view.asm_outputs.get(outputs.range())
                             .ok_or(StageBError::Unsupported { statement: block.stmts.start, operation: "SSA outputs" })?;
                         for &out in outputs.iter().rev() {
                             if let Some(dest) = out {
@@ -1407,7 +1408,7 @@ fn compute_block_liveness(
                 }
                 StmtKind::SetDiscriminant { place, .. } => mark_use_place(place, use_bits.as_mut_slice())?,
                 StmtKind::SwitchInt { on, cases, .. } => {
-                    if view.cases.get(index_range(cases)).is_none() {
+                    if view.cases.get(cases.range()).is_none() {
                         return Err(StageBError::Unsupported { statement: block.stmts.start, operation: "SSA cases" });
                     }
                     mark_use_operand(on, use_bits.as_mut_slice())?;
@@ -1461,12 +1462,12 @@ fn compute_block_liveness(
     let mut pred_offsets = scratch(Vec::try_from_elem(0u32, offsets_len).map_err(|_| allocation())?, alloc);
     // Each offset is a prefix of the edge count. Bound both the u32 prefix
     // sum and the byte size of the eventual predecessor allocation.
-    let edge_limit = (u32::MAX as usize).min((isize::MAX as usize) / core::mem::size_of::<(u32, u32)>());
+    let edge_limit = idx(u32::MAX).min((usize::MAX >> 1) / core::mem::size_of::<(u32, u32)>());
     let mut total_edges = 0usize;
     for block in view.blocks {
         let mut error = None;
         for_each_air_block_succ(view, block.stmts, |succ, _| {
-            let succ = succ as usize;
+            let succ = idx(succ);
             if total_edges == edge_limit {
                 error = Some("predecessor edge count");
             } else if let Some(count) = succ.checked_add(1).and_then(|i| pred_offsets.get_mut(i)) {
@@ -1497,11 +1498,11 @@ fn compute_block_liveness(
         let kill = *resume_kill.get(b).ok_or_else(edge_error)?;
         let mut error = None;
         for_each_air_block_succ(view, block.stmts, |succ, is_resume| {
-            let Some(pos) = cursor.get_mut(succ as usize) else {
+            let Some(pos) = cursor.get_mut(idx(succ)) else {
                 error = Some(edge_error());
                 return;
             };
-            let Some(edge) = pred_edges.get_mut(*pos as usize) else {
+            let Some(edge) = pred_edges.get_mut(idx(*pos)) else {
                 error = Some(edge_error());
                 return;
             };
@@ -1529,18 +1530,18 @@ fn compute_block_liveness(
         let word = index % words;
         let word_error = || StageBError::Unsupported { statement: 0, operation: "SSA worklist word" };
         let delta = core::mem::take(pending.get_mut(index).ok_or_else(word_error)?);
-        let start = *pred_offsets.get(block).ok_or_else(edge_error)? as usize;
-        let end = *pred_offsets.get(block + 1).ok_or_else(edge_error)? as usize;
+        let start = idx(*pred_offsets.get(block).ok_or_else(edge_error)?);
+        let end = idx(*pred_offsets.get(block + 1).ok_or_else(edge_error)?);
         #[cfg(test)]
         {
             _stats.liveness_edges += end - start;
         }
         for &(pred, kill) in pred_edges.get(start..end).ok_or_else(edge_error)? {
-            let dest = pred as usize * words + word;
+            let dest = idx(pred) * words + word;
             let defined = *def_bits.get(dest).ok_or_else(word_error)?;
             let live = live_in.get_mut(dest).ok_or_else(word_error)?;
             let mut added = delta & !(defined | *live);
-            if kill != NO_SSA && (kill as usize >> 6) == word {
+            if kill != NO_SSA && (idx(kill) >> 6) == word {
                 added &= !(1u64 << (kill & 63));
             }
             if added != 0 {
@@ -1812,7 +1813,7 @@ using alloc: Alloc<'_> {
     let plan = opts.coroutine_ty.map(|ty| cx.coroutine_layout(ty, tys)).transpose()?;
     let (affected, flag_places) = {
         let flags = cx.drop_flags();
-        if flags.affected.iter().any(|range| flags.places.get(index_range(*range)).is_none()) {
+        if flags.affected.iter().any(|range| flags.places.get(range.range()).is_none()) {
             return Err(StageBError::Unsupported { statement: 0, operation: "drop flag range" });
         }
         let affected = scratch(
@@ -1871,6 +1872,7 @@ using alloc: Alloc<'_> {
     let mut intrinsic_inputs = scratch(Vec::new(), alloc);
     let mut asm_outputs = scratch(Vec::new(), alloc);
     let mut saved_flags = scratch(Vec::new(), alloc);
+    let mut stmt_temps = scratch(Vec::new(), alloc);
     let mut lower = Lower {
         view,
         tys,
@@ -1901,7 +1903,8 @@ using alloc: Alloc<'_> {
         intrinsic_inputs: &mut *intrinsic_inputs,
         asm_outputs: &mut *asm_outputs,
         saved_flags: &mut *saved_flags,
-        stmt_temps: blaze_own::Vec::new_in(alloc),
+        stmt_temps: &mut *stmt_temps,
+        scratch_alloc: alloc,
         statement: 0,
         address_depth: 0,
     };
@@ -2052,7 +2055,8 @@ struct Lower<'a, 'b, 's, A: Allocator + Clone, C, S: Sink<A>> {
     intrinsic_inputs: &'a mut Vec<(AirTy, IntrinsicValue)>,
     asm_outputs: &'a mut Vec<Option<Ty>>,
     saved_flags: &'a mut Vec<Ssa>,
-    stmt_temps: blaze_own::Vec<SlotId, Alloc<'s>>,
+    stmt_temps: &'a mut Vec<SlotId>,
+    scratch_alloc: Alloc<'s>,
     address_depth: usize,
     statement: u32,
 }
@@ -2062,10 +2066,6 @@ fn align_log(align: u64, ty: AirTy) -> Result<u8, StageBError> {
         return Err(StageBError::Layout { ty });
     }
     u8::try_from(align.trailing_zeros()).map_err(|_| StageBError::Layout { ty })
-}
-
-fn index_range(range: Range) -> core::ops::Range<usize> {
-    range.start as usize..range.end as usize
 }
 
 const ZST: Ssa = Ssa(u32::MAX);
@@ -2098,7 +2098,9 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let slot = self.builder.slot(size, align, SlotKind::Temp);
         if self.plan.is_some() {
             self.builder.slot_live(slot);
-            self.stmt_temps.push(slot);
+            with alloc = self.scratch_alloc {
+                self.stmt_temps.push(slot);
+            }
         }
         slot
     }
@@ -2117,7 +2119,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if block.0 == 0 {
             return Err(self.unsupported("branch to function entry"));
         }
-        self.blocks.get(block.0 as usize).copied().ok_or_else(|| self.unsupported("block target"))
+        self.blocks.get(block.index()).copied().ok_or_else(|| self.unsupported("block target"))
     }
 
     fn local_layout(&mut self, ty: AirTy) -> Result<LocalLayout, StageBError> {
@@ -3344,13 +3346,13 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                         }
                     }
                     ConstKind::Bytes(bytes) | ConstKind::CStr(bytes) => {
-                        let data = self.view.data.get(index_range(bytes))
+                        let data = self.view.data.get(bytes.range())
                             .ok_or_else(|| self.unsupported("constant byte range"))?;
                         let kind = self.cx.storage_layout(row.ty, self.tys)?.kind;
                         let length = match kind {
                             LayoutKind::Scalar(Ty::PTR) => None,
                             LayoutKind::WidePointer(metadata) if metadata == self.builder.usize_ty() => {
-                                Some(self.builder.iconst(metadata, data.len() as u128))
+                                Some(self.builder.iconst(metadata, Cast::<usize, u128>::widen(data.len())))
                             }
                             LayoutKind::Scalar(_)
                             | LayoutKind::WidePointer(_)
@@ -3457,7 +3459,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if !liveness.has_params() {
             return Ok(());
         }
-        liveness.try_for_each_live_in(target.0 as usize, |local_idx| {
+        liveness.try_for_each_live_in(target.index(), |local_idx| {
             let value = self.local_value(local_idx)
                 .ok_or_else(|| self.unsupported("missing live-in SSA local value"))?;
             self.edge_args.push(value);
@@ -3756,7 +3758,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
     }
 
     fn operand_range(&self, range: Range) -> Result<&'b [Operand], StageBError> {
-        self.view.operands.get(index_range(range)).ok_or_else(|| self.unsupported("operand range"))
+        self.view.operands.get(range.range()).ok_or_else(|| self.unsupported("operand range"))
     }
 
     fn set_tag(&mut self, place: PlaceId, variant: u32) -> Result<(), StageBError> {
@@ -3773,7 +3775,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 if (first_tagged..=last_tagged).contains(&variant) => (offset, ty, values),
             EnumTag::Niche { .. } => return Err(StageBError::Layout { ty: air_ty }),
         };
-        let bits = *values.get(variant as usize).ok_or(StageBError::Layout { ty: air_ty })?;
+        let bits = *values.get(idx(variant)).ok_or(StageBError::Layout { ty: air_ty })?;
         let addr = self.address(place)?;
         let addr = self.add_offset(addr, offset);
         let value = self.tag_bits(ty, bits)?;
@@ -3792,8 +3794,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 if values.len() != discriminants.len() || first_tagged > last_tagged {
                     return Err(StageBError::Layout { ty: air_ty });
                 }
-                let default = *discriminants.get(data_variant as usize).ok_or(StageBError::Layout { ty: air_ty })?;
-                let tagged = first_tagged as usize..=last_tagged as usize;
+                let default = *discriminants.get(idx(data_variant)).ok_or(StageBError::Layout { ty: air_ty })?;
+                let tagged = idx(first_tagged)..=idx(last_tagged);
                 let physical = values.get(tagged.clone()).ok_or(StageBError::Layout { ty: air_ty })?;
                 let logical = discriminants.get(tagged).ok_or(StageBError::Layout { ty: air_ty })?;
                 let mut comparisons = scratch(Vec::try_with_capacity(physical.len())
@@ -4512,7 +4514,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 (Target::Direct(self.builder.reference(RefKind::Func, reference)), conv, pass_witnesses)
             }
             WitnessPlan::Shared { table_arg, method_offset, conv } => {
-                let table_arg = witnesses.get(table_arg as usize).copied()
+                let table_arg = witnesses.get(idx(table_arg)).copied()
                     .ok_or(StageBError::Witness { callee })?;
                 let table = self.operand(table_arg)?;
                 if table == ZST || !self.builder.ty(table).is_ptr() {
@@ -4563,7 +4565,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if tail.is_some() && abi.variadic.is_some() {
             return Err(self.unsupported("variadic tail call"));
         }
-        let fixed = abi.variadic.map_or(regular.len(), |count| count as usize);
+        let fixed = abi.variadic.map_or(regular.len(), idx);
         let tracked = self.cx.call_tracks_caller(callee)?;
         if fixed > regular.len()
             || abi.variadic.is_some() && (!abi.nounwind || !using.is_empty() || tracked || pass_witnesses)
@@ -4692,7 +4694,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             for (i, slot) in (0u32..).zip(values.iter_mut()) {
                 *slot = if i == 0 && returns.is_empty() {
                     indirect.unwrap_or(ZST)
-                } else if i as usize >= returns.len() {
+                } else if idx(i) >= returns.len() {
                     ZST
                 } else if returns.len() == 1 {
                     value
@@ -4735,7 +4737,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             let range = self.drop_affected.get(place.index())
                 .filter(|range| range.start < range.end)
                 .ok_or_else(|| self.unsupported("missing runtime drop flag"))?;
-            let slot = self.drop_slots.get(range.start as usize)
+            let slot = self.drop_slots.get(idx(range.start))
                 .ok_or_else(|| self.unsupported("drop flag index"))?.0;
             let condition = self.load_drop_flag(slot);
             let drop = self.builder.create_block(BlockKind::Normal);
@@ -4766,7 +4768,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             }
             DropStep::Match { variants, .. } => {
                 let tag = self.discriminant(place, Ty::I128)?;
-                let indices = index_range(variants);
+                let indices = variants.range();
                 let variants = plan.variants.get(indices.clone())
                     .ok_or_else(|| self.unsupported("drop variant range"))?;
                 let after = self.builder.create_block(BlockKind::Normal);
@@ -4865,7 +4867,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         &mut self, plan: DropPlan<'_>, range: Range, context: Option<Local>, unwind: DropUnwind,
         active: &mut [bool],
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
-        let steps = plan.steps.get(index_range(range)).ok_or_else(|| self.unsupported("drop step range"))?;
+        let steps = plan.steps.get(range.range()).ok_or_else(|| self.unsupported("drop step range"))?;
         self.drop_chain(steps, unwind, |this, step, handler| {
             this.drop_step(step, plan, context, handler, active)
         })
@@ -5050,7 +5052,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             } else { value };
             self.call_args.push(value);
         }
-        let destinations = self.view.asm_outputs.get(index_range(outputs))
+        let destinations = self.view.asm_outputs.get(outputs.range())
             .ok_or_else(|| self.unsupported("assembly output range"))?;
         self.asm_outputs.clear();
         for &dest in destinations {
@@ -5182,7 +5184,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             StmtKind::SwitchInt { on, cases, otherwise } => {
                 let on = self.operand(on)?;
                 let otherwise_body = self.block(otherwise)?.body;
-                let cases_slice = self.view.cases.get(index_range(cases))
+                let cases_slice = self.view.cases.get(cases.range())
                     .ok_or_else(|| self.unsupported("switch case range"))?;
                 self.edge_args.clear();
                 self.case_ranges.clear();

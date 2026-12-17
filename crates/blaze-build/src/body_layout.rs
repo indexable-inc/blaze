@@ -2,6 +2,9 @@
 
 use core::alloc::Allocator;
 
+use blaze_own::Int;
+use crate::u32_to_usize;
+
 use blaze_code::record::{Space, Symbol, Target as RecordTarget};
 use blaze_emit::opt::direct_isel::{DirectIselOpts, DirectIselOut};
 use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Sink, Variadic};
@@ -147,11 +150,11 @@ impl<'b, A: Allocator + Copy> DirectStage<'b, A> {
         scratch: Alloc<'_>,
         alloc: A,
     ) -> Result<Self, BuildError> {
-        // Move all caches before borrowing any columns for hints or verification.
+        // Move the mutable caches and borrow the completed bitset from the guarded AIR.
         let direct = DirectHints {
             ground_to_air: core::mem::replace(&mut air.air_types, PtyMap::new_in(alloc)),
             drop_answers: core::mem::replace(&mut air.drop_answers, PtyMap::new_in(alloc)),
-            array_literal_tys: core::mem::replace(&mut air.array_tys, blaze_own::Vec::new_in(alloc)),
+            array_literal_tys: air.array_tys.as_slice(),
             hints: air.facts.hints(),
         };
         let body = verify_lowering_in(air.view(), scratch).map_err(BuildError::AirBody)?;
@@ -295,7 +298,7 @@ fn finish_stage_b<A: Allocator + Copy, L: StageBLir>(
             Some(RefKind::Vtable) => cx.vtables.len(),
             None => 0,
         };
-        if reference.place as usize >= limit {
+        if u32_to_usize(reference.place) >= limit {
             return Err(BuildError::Malformed {
                 what: "an AIR reference without a resolved directory row",
             });
@@ -593,8 +596,13 @@ struct StageInput<'b> {
 struct DirectHints<'b, A: Allocator> {
     hints: LoweringHints<'b>,
     ground_to_air: PtyMap<AirTy, A>,
-    array_literal_tys: blaze_own::Vec<u64, A>,
+    array_literal_tys: &'b [u64],
     drop_answers: PtyMap<bool, A>,
+}
+
+enum ArrayLiteralTys<'b, A: Allocator> {
+    Direct(&'b [u64]),
+    Collected(blaze_own::Vec<u64, A>),
 }
 
 pub(super) fn mark_array_ty<A: Allocator>(bits: &mut blaze_own::Vec<u64, A>, ty: AirTy) {
@@ -608,33 +616,6 @@ pub(super) fn mark_array_ty<A: Allocator>(bits: &mut blaze_own::Vec<u64, A>, ty:
     }
 }
 
-impl<A: Allocator + Copy> DirectHints<'_, A> {
-    fn collect(air: &StageInput<'_>, alloc: A) -> Result<Self, BuildError> {
-        let mut ground_to_air = PtyMap::new_in(alloc);
-        // Insert in reverse so the first AIR index wins for duplicate ground types.
-        for (idx, &ty) in air.ground_types.iter().enumerate().rev() {
-            let index = u32::try_from(idx).map_err(|_| BuildError::Malformed { what: "an AIR type index past u32" })?;
-            ground_to_air.set(ty, AirTy(index));
-        }
-        let mut array_literal_tys = blaze_own::Vec::new_in(alloc);
-        let view = air.body.view();
-        for index in 0..view.stmt_len() {
-            if let StmtKind::Assign {
-                value: Value::Aggregate { kind: AggregateKind::Array, ty, .. },
-                ..
-            } = view.statement_at(index).kind {
-                mark_array_ty(&mut array_literal_tys, ty);
-            }
-        }
-        Ok(Self {
-            hints: LoweringHints::default(),
-            ground_to_air,
-            array_literal_tys,
-            drop_answers: PtyMap::new_in(alloc),
-        })
-    }
-}
-
 struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     body: VerifiedLowering<'b>,
     hints: LoweringHints<'b>,
@@ -645,7 +626,7 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     witness_params: u32,
     ground_types: &'b [PTy],
     ground_to_air: PtyMap<AirTy, A>,
-    array_literal_tys: blaze_own::Vec<u64, A>,
+    array_literal_tys: ArrayLiteralTys<'b, A>,
     air_refs: &'b [ItemKey],
     callees: &'b [CalleeTarget],
     layout_cx: LayoutCx<'g, 't>,
@@ -735,11 +716,38 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             }
             Some(_) | None => None,
         };
-        let DirectHints { hints, ground_to_air, array_literal_tys, drop_answers } =
-            match direct {
-                Some(hints) => hints,
-                None => DirectHints::collect(air, alloc)?,
-            };
+        let (hints, ground_to_air, array_literal_tys, drop_answers) = match direct {
+            Some(direct) => (
+                direct.hints,
+                direct.ground_to_air,
+                ArrayLiteralTys::Direct(direct.array_literal_tys),
+                direct.drop_answers,
+            ),
+            None => {
+                let mut ground_to_air = PtyMap::new_in(alloc);
+                // Insert in reverse so the first AIR index wins for duplicate ground types.
+                for (idx, &ty) in air.ground_types.iter().enumerate().rev() {
+                    let index = u32::try_from(idx).map_err(|_| BuildError::Malformed { what: "an AIR type index past u32" })?;
+                    ground_to_air.set(ty, AirTy(index));
+                }
+                let mut array_literal_tys = blaze_own::Vec::new_in(alloc);
+                let view = air.body.view();
+                for index in 0..view.stmt_len() {
+                    if let StmtKind::Assign {
+                        value: Value::Aggregate { kind: AggregateKind::Array, ty, .. },
+                        ..
+                    } = view.statement_at(index).kind {
+                        mark_array_ty(&mut array_literal_tys, ty);
+                    }
+                }
+                (
+                    LoweringHints::default(),
+                    ground_to_air,
+                    ArrayLiteralTys::Collected(array_literal_tys),
+                    PtyMap::new_in(alloc),
+                )
+            }
+        };
         let drops = drop_lower::analyze_with_coroutine(
             body,
             air.ground_types,
@@ -884,13 +892,13 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             let adts = self.adts;
             let view = self.body.view();
             let source = match self.transport.as_ref().map(|transport| transport.boundary) {
-                Some(Boundary::Call { statement: original }) if statement as usize == view.stmt_len() => original,
+                Some(Boundary::Call { statement: original }) if u32_to_usize(statement) == view.stmt_len() => original,
                 Some(Boundary::Call { .. } | Boundary::Entry) | None => statement,
             };
-            if source as usize >= view.stmt_len() {
+            if u32_to_usize(source) >= view.stmt_len() {
                 return Err(BuildError::Malformed { what: "a caller location outside the statement table" });
             }
-            let row = view.statement_at(source as usize);
+            let row = view.statement_at(u32_to_usize(source));
             let site = match row.kind {
                 StmtKind::DropPlace { .. } => {
                     let glue = adts.lang_fn("drop_in_place").ok_or(BuildError::NoLangFn {
@@ -1075,7 +1083,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     // Resolving a trait method can run selection. Share only the ABI bit:
     // each tracked call still gets its own source location.
     fn reference_tracks_caller(&mut self, reference: u32) -> Result<bool, BuildError> {
-        let index = reference as usize;
+        let index = u32_to_usize(reference);
         let slot = self.ref_tracks_caller.get_mut(index).ok_or(BuildError::Malformed {
             what: "a caller tracking index past the reference table",
         })?;
@@ -1402,7 +1410,11 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn is_array_literal(&self, ty: AirTy) -> bool {
-        self.array_literal_tys.get(ty.index() / 64)
+        let words = match &self.array_literal_tys {
+            ArrayLiteralTys::Direct(words) => *words,
+            ArrayLiteralTys::Collected(bits) => bits.as_slice(),
+        };
+        words.get(ty.index() / 64)
             .map_or(false, |bits| bits & (1u64 << (ty.0 % 64)) != 0)
     }
 
@@ -1571,7 +1583,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 return Err(malformed("an untouched enum field without an ADT"));
             };
             let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-            let fields = adt.variants.get(variant as usize)
+            let fields = adt.variants.get(u32_to_usize(variant))
                 .filter(|_| adt.kind == AdtKind::Enum)
                 .ok_or_else(|| malformed("an untouched enum field without its variant"))?.fields;
             let index = fields.start.checked_add(projection.field)
@@ -1595,7 +1607,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         self.field_types.clear();
         self.layouts.field_types(owner, &mut self.layout_cx, &mut self.field_types)
             .map_err(crate::shims::layout_error)?;
-        let field = self.field_types.get(index as usize).copied()
+        let field = self.field_types.get(u32_to_usize(index)).copied()
             .ok_or_else(|| malformed("an untouched field without a ground type"))?;
         Ok((field, offset))
     }
@@ -2053,7 +2065,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let unsupported = |operation| StageBError::Unsupported { statement, operation };
         let row = *tables
             .asms
-            .get(descriptor as usize)
+            .get(u32_to_usize(descriptor))
             .ok_or_else(|| unsupported("inline assembly without a descriptor"))?;
         if row.options & AsmRec::MAY_UNWIND != 0 || unwind != Unwind::Unreachable {
             return Err(unsupported("inline assembly with an unwind edge"));
@@ -2143,9 +2155,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             return Err(unsupported("inline assembly operand count"));
         }
         for operand in operands.iter_mut().filter(|operand| operand.kind == AsmOperandKind::Sym) {
-            let reference = tables.refs.get(operand.aux as usize)
+            let reference = tables.refs.get(u32_to_usize(operand.aux))
                 .ok_or_else(|| unsupported("inline assembly symbol reference"))?;
-            let place = reference.place as usize;
+            let place = u32_to_usize(reference.place);
             operand.aux = match RefKind::from_word(reference.kind) {
                 Some(RefKind::Func) => {
                     let Some(CalleeTarget::Direct(instance)) = self.callees.get(place).copied() else {
@@ -2286,7 +2298,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             let align = u8::try_from(bytes.trailing_zeros()).map_err(|_| refuse("pointer alignment"))?;
             let data = builder.data(&message, 0, &[]);
             let data = builder.data_addr(data);
-            let len = builder.iconst(word, message.len() as u128);
+            let len = builder.iconst(word, message.len().widen_to::<u128>());
             let slot = builder.slot(bytes * 2, align, blaze_lir::func::SlotKind::Temp);
             let arg = builder.slot_addr(slot);
             builder.store(Flags::NONE, data, arg, 0, MemAttrs::aligned(align));
@@ -2520,16 +2532,16 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             }
         };
         let start = match enum_decl {
-            Some(adt) => adt.variants.get(selected as usize)
-                .ok_or(StageBError::Layout { ty })?.fields.start as usize,
+            Some(adt) => u32_to_usize(adt.variants.get(u32_to_usize(selected))
+                .ok_or(StageBError::Layout { ty })?.fields.start),
             // Structural unions are the only non-ADT multi-variant layouts.
             // Each variant contributes exactly one member to the flat list.
             None if matches!(row.variants, Variants::Multiple { .. })
-                || matches!(portable, PortableTy::Union(_)) => selected as usize,
+                || matches!(portable, PortableTy::Union(_)) => u32_to_usize(selected),
             None => 0,
         };
         if index >= len { return Ok(None); }
-        let flat = start.checked_add(index as usize).ok_or(StageBError::Layout { ty })?;
+        let flat = start.checked_add(u32_to_usize(index)).ok_or(StageBError::Layout { ty })?;
         self.single_field_at(field_id, field_owner, flat, index, ty, storage.size)
     }
 
@@ -2605,14 +2617,14 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         Fields::Array { .. } | Fields::Union { .. } => return Err(StageBError::Layout { ty }),
                     };
                     let field_start = match enum_decl {
-                        Some(adt) => adt.variants.get(variant as usize)
-                            .ok_or(StageBError::Layout { ty })?.fields.start as usize,
+                        Some(adt) => u32_to_usize(adt.variants.get(u32_to_usize(variant))
+                            .ok_or(StageBError::Layout { ty })?.fields.start),
                         None => first,
                     };
                     let start = self.fields.len();
-                    self.field_rows(variant_id, field_start, len as usize, ty)?;
+                    self.field_rows(variant_id, field_start, u32_to_usize(len), ty)?;
                     self.variants.push(start..self.fields.len());
-                    first += len as usize;
+                    first += u32_to_usize(len);
                     let logical =
                         self.layouts.discriminant(id, variant).ok_or(StageBError::Layout { ty })?;
                     self.discriminants.push(u128::from_ne_bytes(logical.to_ne_bytes()));
@@ -2682,12 +2694,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                                 StageBError::Layout { ty }
                             })?;
                         let field_start = match enum_decl {
-                            Some(adt) => adt.variants.get(index as usize)
-                                .ok_or(StageBError::Layout { ty })?.fields.start as usize,
-                            None if matches!(portable, PortableTy::Union(_)) => index as usize,
+                            Some(adt) => u32_to_usize(adt.variants.get(u32_to_usize(index))
+                                .ok_or(StageBError::Layout { ty })?.fields.start),
+                            None if matches!(portable, PortableTy::Union(_)) => u32_to_usize(index),
                             None => 0,
                         };
-                        self.field_rows(id, field_start, len as usize, ty)?;
+                        self.field_rows(id, field_start, u32_to_usize(len), ty)?;
                     }
                     Fields::Struct { .. } | Fields::Union { .. } => {}
                 }
@@ -2824,7 +2836,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 .view()
                 .blocks
                 .get(coroutine.plan.unresumed.index())
-                .map_or(false, |block| block.stmts.range().contains(&(statement as usize)))
+                .map_or(false, |block| block.stmts.range().contains(&u32_to_usize(statement)))
         }) {
             // This entry is reached by the external cancellation dispatcher before body entry.
             // Its state pointer refers to the initialized argument/upvar prefix.
@@ -2932,10 +2944,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn assert_target(&mut self, statement: u32) -> Result<DropTarget, StageBError> {
         let bad = StageBError::Unsupported { statement, operation: "AIR assertion panic target" };
         let view = self.body.view();
-        if statement as usize >= view.stmt_len() {
+        if u32_to_usize(statement) >= view.stmt_len() {
             return Err(bad);
         }
-        let StmtKind::Assert { kind, .. } = view.statement_at(statement as usize).kind
+        let StmtKind::Assert { kind, .. } = view.statement_at(u32_to_usize(statement)).kind
         else {
             return Err(bad);
         };
@@ -3097,5 +3109,5 @@ fn asm_decimal(bits: u128, format: u32) -> Option<([u8; 40], usize)> {
 
 fn asm_rows<T>(rows: &[T], first: u32, len: u32) -> Option<&[T]> {
     let end = first.checked_add(len)?;
-    rows.get(first as usize..end as usize)
+    rows.get(u32_to_usize(first)..u32_to_usize(end))
 }

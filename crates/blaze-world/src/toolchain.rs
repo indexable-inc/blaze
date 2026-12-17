@@ -312,7 +312,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 .part(krate.version.as_bytes())
                 .part(krate.lib.as_bytes())
                 // Both discriminants are #[repr(u8)] in the manifest schema.
-                .update(&[krate.role as u8, row.sysroot as u8, u8::from(row.for_host), u8::from(strip_bt)])
+                .update(&[krate.role.byte(), row.sysroot.byte(), u8::from(row.for_host), u8::from(strip_bt)])
                 .part(pack_root.as_bytes());
             hash_cfg(&mut cfg, |bytes| {
                 key.part(bytes);

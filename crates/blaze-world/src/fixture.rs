@@ -252,8 +252,8 @@ fn shelf_of(
         pack_len,
         pack,
     };
-    let lib_pack = (library.len() as u64, library_id);
-    let std_pack = (bstd.len() as u64, bstd_id);
+    let lib_pack = (u64::from_le_bytes(crate::len_bytes(library.len())), library_id);
+    let std_pack = (u64::from_le_bytes(crate::len_bytes(bstd.len())), bstd_id);
     let crates = [
         row("core", "core", "core", Role::Core, lib_pack),
         row("alloc", "alloc", "alloc", Role::Alloc, lib_pack),

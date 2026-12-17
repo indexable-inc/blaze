@@ -37,7 +37,8 @@ use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::coroutine::{CoroutineError, StateLayout};
 use blaze_lir::func::{Conv, RefKind, SlotKind};
 use blaze_lir::{BlockKind, Builder, Flags, Op, Ty};
-use blaze_own::{Alloc, Erased, Vec};
+use blaze_own::{Alloc, Erased};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{
     BodyView, Checked, Expr, ExprId, FnSig, ItemKey, List, PNode, PTy, PTys, PortableTys,
@@ -47,7 +48,7 @@ use crate::abi::{self, Pass};
 use crate::body_lower::{ReadyCoroutine, lower_ready_coroutine};
 use crate::body_layout::{CoroutineSlotMap, DirectStage, build_from_stage_b};
 use crate::coroutine_state::{StatePlan, StatePlant, UNNAMED_ACROSS};
-use crate::guarded::guard;
+use crate::guarded::{guard, scratch as scratch_vec};
 use crate::layout::{LayoutCx, LayoutError, Layouts};
 use crate::{
     Adts, AirCoroutine, AsyncItems, BuildError, Built, BuiltCoroutine, Instance, Subst,
@@ -235,6 +236,9 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     let _ = core::any::type_name::<A>();
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
+    let local_identities = scratch_vec(local_identities, scratch);
+    let local_exprs = scratch_vec(local_exprs, scratch);
+    let upvar_identities = scratch_vec(upvar_identities, scratch);
     let mut air = guard(air, scratch);
     let direct = DirectStage::verify(&mut air.0, None, scratch, alloc)?;
     let air_view = direct.body.view();
@@ -248,16 +252,18 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         })?;
         let prefix_align = env_layout.align;
 
-        let mut local_offsets: Vec<Option<u32>, A> = Vec::new_in(alloc);
-        let mut flag_offsets: Vec<Option<u32>, A> = Vec::new_in(alloc);
-        let mut rest_bases: Vec<Option<u32>, A> = Vec::new_in(alloc);
+        let mut local_offsets = scratch_vec(CapVec::<Option<u32>>::new(), scratch);
+        let mut flag_offsets = scratch_vec(CapVec::<Option<u32>>::new(), scratch);
+        let mut rest_bases = scratch_vec(CapVec::<Option<u32>>::new(), scratch);
         if let Some(plan) = planned {
-            local_offsets.resize(air_view.locals.len(), None);
-            flag_offsets.resize(air_view.places.len(), None);
-            rest_bases.resize(air_view.places.len(), None);
+            with alloc = scratch {
+                local_offsets.resize(air_view.locals.len(), None);
+                flag_offsets.resize(air_view.places.len(), None);
+                rest_bases.resize(air_view.places.len(), None);
+            }
             // local_gate creates one root per local. All projections have a parent.
             let root_places = &direct.air.facts.root_places;
-            let mut used_offsets: Vec<u32, A> = Vec::new_in(alloc);
+            let mut used_offsets = scratch_vec(CapVec::<u32>::new(), scratch);
             for (i, local) in air_view.locals.iter().enumerate() {
                 let Some(id) = local_identities.get(i).copied().flatten() else {
                     continue;
@@ -298,7 +304,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                         *local_offsets.get_mut(i).ok_or(BuildError::Malformed {
                             what: "a coroutine local outside its offset table",
                         })? = Some(row.offset);
-                        used_offsets.push(row.offset);
+                        with alloc = scratch { used_offsets.push(row.offset); }
                     }
                     let bad = || BuildError::Malformed { what: "a coroutine root outside the place table" };
                     if let Some(root) = *root_places.get(i).ok_or_else(bad)? {
@@ -583,12 +589,12 @@ pub fn coroutine_facts(
     let count = usize::try_from(generics).map_err(|_| BuildError::Malformed {
         what: "a coroutine generic count outside the address space",
     })?;
-    let mut params: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    params.try_reserve_exact(count).map_err(|_| BuildError::Malformed {
+    let mut params = scratch_vec(CapVec::<PTy>::new(), scratch);
+    with alloc = scratch { params.try_reserve_exact(count) }.map_err(|_| BuildError::Malformed {
         what: "a coroutine generic table too large to allocate",
     })?;
     for i in 0..generics {
-        params.push(out.intern(PNode::Param(i)).map_err(full)?);
+        with alloc = scratch { params.push(out.intern(PNode::Param(i)).map_err(full)?); }
     }
     let from = checked.types.view();
     if let Some(row) = ordinal.checked_sub(CLOSURE_BASE) {
@@ -634,13 +640,13 @@ pub fn coroutine_facts(
             let count = cap_elems.len().checked_add(inputs.len()).ok_or(BuildError::Malformed {
                 what: "a coroutine environment field count outside the address space",
             })?;
-            let mut fields: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-            fields.try_reserve_exact(count).map_err(|_| BuildError::Malformed {
+            let mut fields = scratch_vec(CapVec::<PTy>::new(), scratch);
+            with alloc = scratch { fields.try_reserve_exact(count) }.map_err(|_| BuildError::Malformed {
                 what: "a coroutine environment too large to allocate",
             })?;
-            fields.extend_from_slice(cap_elems);
+            with alloc = scratch { fields.extend_from_slice(cap_elems); }
             for &inp in inputs {
-                fields.push(crate::copy_written(from, inp, &params, body, out, scratch)?);
+                with alloc = scratch { fields.push(crate::copy_written(from, inp, &params, body, out, scratch)?); }
             }
             let list = out.intern_list(&fields).map_err(full)?;
             out.intern(PNode::Tuple(list)).map_err(full)?

@@ -4,7 +4,8 @@ use blaze_typeck::typed_body::{
     AirTy, BinOp, Block, BlockKind, BorrowKind, CastKind, ConstKind, LocalKind, Operand, PlaceId, Proj,
     Range, Span, StmtKind, SwitchCase, Value, ref_kind,
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, blaze_int::Cast, cap::Vec};
+use super::{Guarded, guard, scratch};
 use blaze_typeck::{
     AdtKind, BinOp as RustBin, Def, Expr, ExprId, FloatTy, List, Lit, Mutbl, Name, PNode, Pat,
     PatId, Stmt, StmtId, UintTy,
@@ -62,8 +63,8 @@ using alloc: Alloc<'a> {
         tail: Option<ExprId>,
         dest: PlaceId,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        let mut mark = self.live.len();
-        let defer_mark = self.defers.len();
+        let mut mark = self.work.0.live.len();
+        let defer_mark = self.work.0.defers.len();
         let labelled = self
             .body
             .exprs
@@ -72,7 +73,7 @@ using alloc: Alloc<'a> {
         let span = self.span(expr);
         let exit = if labelled {
             let exit = self.block(BlockKind::Normal)?;
-            self.targets.push(Target { expr, dest, head: None, exit, mark, defer_mark });
+            self.work.0.targets.push(Target { expr, dest, head: None, exit, mark, defer_mark });
             Some(exit)
         } else {
             None
@@ -86,16 +87,16 @@ using alloc: Alloc<'a> {
         let limit = suffix.map_or(list.len(), |(split, _)| split);
         let prefix = list.get(..limit).ok_or(malformed("an outline split outside its block"))?;
         for &stmt in prefix {
-            let first = self.live.len();
+            let first = self.work.0.live.len();
             self.statement(stmt, expr)?;
             if self.body.super_lets.binary_search(&stmt).is_ok() {
                 // The enclosing expression's temporary scope now owns these entries.
-                let promoted = self.live.get_mut(first..).ok_or(malformed("a super let scope"))?;
+                let promoted = self.work.0.live.get_mut(first..).ok_or(malformed("a super let scope"))?;
                 let count = promoted.len();
                 for live in promoted {
                     live.super_block = Some(expr);
                 }
-                let scope = self.live.get_mut(mark..).filter(|scope| scope.len() >= count)
+                let scope = self.work.0.live.get_mut(mark..).filter(|scope| scope.len() >= count)
                     .ok_or(malformed("a super let enclosing scope"))?;
                 scope.rotate_right(count);
                 for live in scope {
@@ -103,14 +104,14 @@ using alloc: Alloc<'a> {
                 }
                 mark += count;
                 if exit.is_some() {
-                    self.targets.last_mut().ok_or(malformed("an AIR labelled block target"))?.mark = mark;
+                    self.work.0.targets.last_mut().ok_or(malformed("an AIR labelled block target"))?.mark = mark;
                 }
             }
             if self.current.is_none() {
                 break;
             }
         }
-        let before_tail = self.live.len();
+        let before_tail = self.work.0.live.len();
         if self.current.is_some() {
             if let Some((_, region)) = suffix {
                 self.emit_outline(region, Some(dest), expr)?;
@@ -128,17 +129,17 @@ using alloc: Alloc<'a> {
                 self.drop_range(mark, before_tail, span)?;
                 self.remove_live_range(mark, before_tail)?;
             } else {
-                self.finish_initializer(mark, self.live.len(), span)?;
+                self.finish_initializer(mark, self.work.0.live.len(), span)?;
             }
             if let Some(exit) = exit {
                 self.emit(StmtKind::Goto(exit), span)?;
             }
         } else {
-            self.live.truncate(mark);
+            self.work.0.live.truncate(mark);
         }
-        self.defers.truncate(defer_mark);
+        self.work.0.defers.truncate(defer_mark);
         if let Some(exit) = exit {
-            self.targets.pop();
+            self.work.0.targets.pop();
             if self.has_jump(exit)? {
                 self.begin(exit)?;
             }
@@ -154,17 +155,17 @@ using alloc: Alloc<'a> {
             Stmt::Item => Ok(()),
             Stmt::Expr { expr, .. } => {
                 if let Expr::Defer(cleanup) = self.expr(expr)? {
-                    self.defers.push(cleanup);
+                    self.work.0.defers.push(cleanup);
                     return Ok(());
                 }
-                let mark = self.live.len();
-                let defer_mark = self.defers.len();
+                let mark = self.work.0.live.len();
+                let defer_mark = self.work.0.defers.len();
                 self.discard(expr)?;
                 if self.current.is_some() {
                     self.exit_scope(mark, defer_mark, self.span(expr))?;
                 }
-                self.live.truncate(mark);
-                self.defers.truncate(defer_mark);
+                self.work.0.live.truncate(mark);
+                self.work.0.defers.truncate(defer_mark);
                 Ok(())
             }
             Stmt::Let { pat, init, else_, .. } => {
@@ -186,7 +187,7 @@ using alloc: Alloc<'a> {
         use super::DropAction;
 
         self.schedule(place, true, span)?;
-        let live = self.live.last().ok_or(malformed("a missing scheduled binding"))?;
+        let live = self.work.0.live.last().ok_or(malformed("a missing scheduled binding"))?;
         let DropAction::Context { binding, .. } = live.drop else { return Ok(()) };
         let adts = self.adts;
         let Some(names) = adts.type_names() else { return Ok(()) };
@@ -230,7 +231,7 @@ using alloc: Alloc<'a> {
             },
         );
         if plan == DropWithPlan::ElidedBumpNoDrop {
-            let live = self.live.last_mut().ok_or(malformed("a missing scheduled binding"))?;
+            let live = self.work.0.live.last_mut().ok_or(malformed("a missing scheduled binding"))?;
             live.drop = DropAction::None;
         }
         Ok(())
@@ -252,25 +253,25 @@ using alloc: Alloc<'a> {
             self.schedule_binding(place, span)?;
             if let Some(init) = init {
                 // A reference initializer extends storage through the let scope.
-                let mark = self.live.len();
-                let defers = self.defers.len();
-                let extended = self.extended_temps(init, false)?;
-                let outer = core::mem::replace(&mut self.active_extended, extended);
+                let mark = self.work.0.live.len();
+                let defers = self.work.0.defers.len();
+                let mut extended = self.extended_temps(init, false)?;
+                blaze_own::swap_linear(&mut self.work.0.active_extended, &mut extended.0);
                 self.lower_into(init, place)?;
                 if self.current.is_some() {
-                    if self.active_extended.is_empty() {
+                    if self.work.0.active_extended.is_empty() {
                         self.exit_scope(mark, defers, self.span(init))?;
-                        self.live.truncate(mark);
-                        self.defers.truncate(defers);
+                        self.work.0.live.truncate(mark);
+                        self.work.0.defers.truncate(defers);
                     } else {
                         let start = mark.checked_sub(1).ok_or(malformed("an unscheduled let binding"))?;
-                        let scope = self.live.get_mut(start..).filter(|scope| !scope.is_empty())
+                        let scope = self.work.0.live.get_mut(start..).filter(|scope| !scope.is_empty())
                             .ok_or(malformed("a missing let initializer scope"))?;
                         scope.rotate_left(1);
-                        self.finish_initializer(start, self.live.len() - 1, span)?;
+                        self.finish_initializer(start, self.work.0.live.len() - 1, span)?;
                     }
                 }
-                self.active_extended = outer;
+                blaze_own::swap_linear(&mut self.work.0.active_extended, &mut extended.0);
             }
             return self.bind(pat, place);
         }
@@ -284,13 +285,13 @@ using alloc: Alloc<'a> {
             // A pure local place is neither read nor captured by a wildcard let.
             return Ok(());
         }
-        let mark = self.live.len();
-        let defers = self.defers.len();
-        let extended = self.extended_temps(init, self.pattern_extends_temps(pat)?)?;
-        let outer = core::mem::replace(&mut self.active_extended, extended);
+        let mark = self.work.0.live.len();
+        let defers = self.work.0.defers.len();
+        let mut extended = self.extended_temps(init, self.pattern_extends_temps(pat)?)?;
+        blaze_own::swap_linear(&mut self.work.0.active_extended, &mut extended.0);
         let source = self.place_base(init)?;
-        let after_init = self.live.len();
-        let mut choice = Vec::new_in(self.backing);
+        let after_init = self.work.0.live.len();
+        let mut choice = scratch(Vec::new(), alloc);
         self.complete_choices(pat, &mut choice)?;
         if let Some(otherwise) = else_ {
             let matched = self.block(BlockKind::Normal)?;
@@ -299,19 +300,19 @@ using alloc: Alloc<'a> {
             self.emit(StmtKind::Goto(matched), span)?;
             self.begin(failure)?;
             self.exit_scope(mark, defers, span)?;
-            if mark > self.live.len() || defers > self.defers.len() {
-                return Err(malformed("a let-else scope outside its enclosing block"));
-            }
-            let success_locals = self.live.split_off(mark);
-            let success_defers = self.defers.split_off(defers);
+            let bad_scope = || malformed("a let-else scope outside its enclosing block");
+            let success_locals = scratch(Vec::from_slice(self.work.0.live.get(mark..).ok_or_else(bad_scope)?), alloc);
+            let success_defers = scratch(Vec::from_slice(self.work.0.defers.get(defers..).ok_or_else(bad_scope)?), alloc);
+            self.work.0.live.truncate(mark);
+            self.work.0.defers.truncate(defers);
             self.discard(otherwise)?;
             if self.current.is_some() {
                 return Err(malformed("the else of an AIR let-else returned"));
             }
-            self.live.truncate(mark);
-            self.defers.truncate(defers);
-            self.live.extend(success_locals);
-            self.defers.extend(success_defers);
+            self.work.0.live.truncate(mark);
+            self.work.0.defers.truncate(defers);
+            self.work.0.live.extend_from_slice(&success_locals);
+            self.work.0.defers.extend_from_slice(&success_defers);
             self.begin(matched)?;
         } else if choice.is_empty() {
             self.bind_pattern(pat, source)?;
@@ -325,11 +326,11 @@ using alloc: Alloc<'a> {
             self.begin(matched)?;
         }
         self.finish_initializer(mark, after_init, span)?;
-        self.active_extended = outer;
+        blaze_own::swap_linear(&mut self.work.0.active_extended, &mut extended.0);
         Ok(())
     }
 
-    fn pattern_extends_temps(&self, root: PatId) -> Result<bool, BuildError> {
+    fn pattern_extends_temps(&self, root: PatId) -> Result<bool, BuildError> using alloc: Alloc<'a> {
         let mut extends = false;
         self.walk_pattern(root, |_, form| {
             // Reference patterns do not extend their initializer. In
@@ -345,10 +346,12 @@ using alloc: Alloc<'a> {
         Ok(extends)
     }
 
-    fn extended_temps(&self, expr: ExprId, extend_place: bool) -> Result<Vec<ExprId, A>, BuildError> {
-        let mut extended = Vec::new_in(self.backing);
+    fn extended_temps(&self, expr: ExprId, extend_place: bool) -> Result<Guarded<'a, Vec<ExprId>>, BuildError> using alloc: Alloc<'a> {
+        let mut extended = guard(Vec::new(), alloc);
         let mut visit = |expr| {
-            extended.push(expr);
+            with alloc = alloc {
+                extended.0.push(expr);
+            }
             false
         };
         if extend_place {
@@ -365,8 +368,8 @@ using alloc: Alloc<'a> {
         start: usize,
         end: usize,
         span: Span,
-    ) -> Result<(), BuildError> {
-        let extended = &self.active_extended;
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let extended = &self.work.0.active_extended;
         if extended.is_empty() {
             self.drop_range(start, end, span)?;
             self.remove_live_range(start, end)?;
@@ -384,8 +387,8 @@ using alloc: Alloc<'a> {
         };
         // Keep both groups in evaluation order. Only the borrowed places
         // survive the statement; sibling operands still clean up here.
-        let mut entries = Vec::new_in(self.backing);
-        let temps = self.live.get(start..end).ok_or(malformed("an initializer scope"))?;
+        let mut entries = scratch(Vec::new(), alloc);
+        let temps = self.work.0.live.get(start..end).ok_or(malformed("an initializer scope"))?;
         for entry in temps {
             if is_extended(entry)? {
                 entries.push(*entry);
@@ -397,7 +400,7 @@ using alloc: Alloc<'a> {
                 entries.push(*entry);
             }
         }
-        let scope = self.live.get_mut(start..).ok_or(malformed("an initializer scope"))?;
+        let scope = self.work.0.live.get_mut(start..).ok_or(malformed("an initializer scope"))?;
         scope.get_mut(..entries.len()).ok_or(malformed("an initializer temporary list"))?
             .copy_from_slice(&entries);
         for entry in scope {
@@ -415,12 +418,12 @@ using alloc: Alloc<'a> {
         &mut self,
         mark: usize,
         defers: usize,
-        joined: &mut Vec<super::Live, A>,
+        joined: &mut Vec<super::Live>,
         span: Span,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         self.run_defers(defers, span)?;
-        self.finish_initializer(mark, self.live.len(), span)?;
-        for mut entry in self.live.get(mark..).ok_or(malformed("an AIR branch scope"))?.iter().copied() {
+        self.finish_initializer(mark, self.work.0.live.len(), span)?;
+        for mut entry in self.work.0.live.get(mark..).ok_or(malformed("an AIR branch scope"))?.iter().copied() {
             // The merged prefix includes earlier arms' conditional entries.
             // A cleanup cached in this arm would skip those entries on unwind.
             entry.cleanup = None;
@@ -443,7 +446,7 @@ using alloc: Alloc<'a> {
         if let Expr::Let { pat, init } = form {
             let src = self.place_base(init)?;
             let cleanup = self.block(BlockKind::Normal)?;
-            let mut choice = Vec::new_in(self.backing);
+            let mut choice = scratch(Vec::new(), alloc);
             self.complete_choices(pat, &mut choice)?;
             self.test_and_bind(pat, src, cleanup, cond, &mut choice)?;
             let success = self
@@ -460,7 +463,7 @@ using alloc: Alloc<'a> {
             self.condition(rhs, fail, mark, defers)
         } else {
             let value = self.boolean_condition(cond)?;
-            if self.live.len() == mark {
+            if self.work.0.live.len() == mark {
                 return self.test_switch(value, 0, fail, self.span(cond));
             }
             let cleanup = self.block(BlockKind::Normal)?;
@@ -479,16 +482,16 @@ using alloc: Alloc<'a> {
 
     fn boolean_condition(&mut self, cond: ExprId) -> Result<Operand, BuildError> using alloc: Alloc<'a>
     {
-        let mark = self.live.len();
-        let defers = self.defers.len();
+        let mark = self.work.0.live.len();
+        let defers = self.work.0.defers.len();
         let value = self.operand(cond)?;
         let ty = self.new_type(PNode::Bool)?;
         let result = self.local(ty, NonParamLocalKind::Temp(cond.0), false)?;
         let span = self.span(cond);
         self.assign(result, Value::Use(value), span)?;
         self.exit_scope(mark, defers, span)?;
-        self.live.truncate(mark);
-        self.defers.truncate(defers);
+        self.work.0.live.truncate(mark);
+        self.work.0.defers.truncate(defers);
         Ok(Operand::Copy(result))
     }
 
@@ -503,16 +506,16 @@ using alloc: Alloc<'a> {
         let span = self.span(expr);
         let fail = self.block(BlockKind::Normal)?;
         let join = self.block(BlockKind::Normal)?;
-        let mark = self.live.len();
-        let defers = self.defers.len();
+        let mark = self.work.0.live.len();
+        let defers = self.work.0.defers.len();
         let pre_2024 = self.body.expr_edition(expr) != blaze_typeck::Edition::E2024;
         let scrutinee = if pre_2024 { Some(self.expr(cond)?) } else { None };
         let keep = if let Some(Expr::Let { pat, init }) = scrutinee {
             // Before 2024 the enclosing temporary scope owns the scrutinee,
             // including across the join when the if-let is a subexpression.
             let source = self.place_base(init)?;
-            let keep = self.live.len();
-            let mut choice = Vec::new_in(self.backing);
+            let keep = self.work.0.live.len();
+            let mut choice = scratch(Vec::new(), alloc);
             self.complete_choices(pat, &mut choice)?;
             self.test_and_bind(pat, source, fail, expr, &mut choice)?;
             keep
@@ -520,27 +523,27 @@ using alloc: Alloc<'a> {
             self.condition(cond, fail, mark, defers)?;
             mark
         };
-        let mut joined = Vec::new_in(self.backing);
+        let mut joined = scratch(Vec::new(), alloc);
         self.lower_into(then, dest)?;
         if self.current.is_some() {
             self.finish_branch(keep, defers, &mut joined, span)?;
             self.emit(StmtKind::Goto(join), span)?;
         }
-        self.live.truncate(keep);
-        self.defers.truncate(defers);
+        self.work.0.live.truncate(keep);
+        self.work.0.defers.truncate(defers);
         self.begin(fail)?;
         self.result(else_, dest, span)?;
         if self.current.is_some() {
             self.finish_branch(keep, defers, &mut joined, span)?;
             self.emit(StmtKind::Goto(join), span)?;
         }
-        self.live.truncate(keep);
-        self.defers.truncate(defers);
+        self.work.0.live.truncate(keep);
+        self.work.0.defers.truncate(defers);
         if self.has_jump(join)? {
             self.begin(join)?;
-            self.live.extend(joined);
+            self.work.0.live.extend_from_slice(&joined);
         } else {
-            self.live.truncate(mark);
+            self.work.0.live.truncate(mark);
         }
         Ok(())
     }
@@ -558,15 +561,15 @@ using alloc: Alloc<'a> {
         let or = matches!(self.expr(expr)?, Expr::Binary { op: RustBin::Or, .. });
         let span = self.span(expr);
         self.test_switch(condition, u128::from(or), short, span)?;
-        let mark = self.live.len();
-        let defers = self.defers.len();
+        let mark = self.work.0.live.len();
+        let defers = self.work.0.defers.len();
         self.lower_into(rhs, dest)?;
         if self.current.is_some() {
             self.exit_scope(mark, defers, span)?;
             self.emit(StmtKind::Goto(joined), span)?;
         }
-        self.live.truncate(mark);
-        self.defers.truncate(defers);
+        self.work.0.live.truncate(mark);
+        self.work.0.defers.truncate(defers);
         self.begin(short)?;
         let ty = self.place_row(dest)?.ty;
         let value = self.constant(ty, ConstKind::Scalar { bits: u128::from(or) })?;
@@ -584,26 +587,19 @@ using alloc: Alloc<'a> {
         let head = self.block(BlockKind::Normal)?;
         let exit = self.block(BlockKind::Normal)?;
         let span = self.span(expr);
-        self.targets.push(Target {
-            expr,
-            dest,
-            head: Some(head),
-            exit,
-            mark: self.live.len(),
-            defer_mark: self.defers.len(),
-        });
+        let mark = self.work.0.live.len();
+        let defers = self.work.0.defers.len();
+        self.work.0.targets.push(Target { expr, dest, head: Some(head), exit, mark, defer_mark: defers });
         self.emit(StmtKind::Goto(head), span)?;
         self.begin(head)?;
-        let mark = self.live.len();
-        let defers = self.defers.len();
         self.discard(body)?;
         if self.current.is_some() {
             self.exit_scope(mark, defers, span)?;
             self.emit(StmtKind::Goto(head), span)?;
         }
-        self.live.truncate(mark);
-        self.defers.truncate(defers);
-        self.targets.pop();
+        self.work.0.live.truncate(mark);
+        self.work.0.defers.truncate(defers);
+        self.work.0.targets.pop();
         if self.has_jump(exit)? {
             self.begin(exit)?;
         }
@@ -611,7 +607,7 @@ using alloc: Alloc<'a> {
     }
 
     pub(super) fn has_jump(&self, block: Block) -> Result<bool, BuildError> {
-        Ok(self.blocks.get(block.index()).ok_or(malformed("an AIR jump block"))?.incoming_goto)
+        Ok(self.work.0.blocks.get(block.index()).ok_or(malformed("an AIR jump block"))?.incoming_goto)
     }
 
     pub(super) fn lower_break(
@@ -621,7 +617,7 @@ using alloc: Alloc<'a> {
         target: ExprId,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let target = self
-            .targets
+            .work.0.targets
             .iter()
             .rev()
             .find(|t| t.expr == target)
@@ -643,7 +639,7 @@ using alloc: Alloc<'a> {
     ) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
         let target = self
-            .targets
+            .work.0.targets
             .iter()
             .rev()
             .find(|t| t.expr == target)
@@ -663,8 +659,8 @@ using alloc: Alloc<'a> {
         dest: PlaceId,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let span = self.span(expr);
-        let outer = self.live.len();
-        let outer_defers = self.defers.len();
+        let outer = self.work.0.live.len();
+        let outer_defers = self.work.0.defers.len();
         let scrutinee = self.place_base(scrutinee)?;
         let arms = self
             .body
@@ -672,26 +668,26 @@ using alloc: Alloc<'a> {
             .get(list_range(arms)?)
             .ok_or(malformed("AIR match arms"))?;
         let join = self.block(BlockKind::Normal)?;
-        let mut joined = Vec::new_in(self.backing);
+        let mut joined = scratch(Vec::new(), alloc);
         for arm in arms {
             let bindings = self.pattern_bindings(arm.pat, None)?;
-            let mut choice = Vec::new_in(self.backing);
-            if arm.guard.is_some() || !bindings.is_empty() {
+            let mut choice = scratch(Vec::new(), alloc);
+            if arm.guard.is_some() || !bindings.0.is_empty() {
                 self.complete_choices(arm.pat, &mut choice)?;
             }
             let arm_fail = self.block(BlockKind::Normal)?;
-            let mark = self.live.len();
-            let defers = self.defers.len();
+            let mark = self.work.0.live.len();
+            let defers = self.work.0.defers.len();
             let mut nested_combinations = 0;
             loop {
-                let mut next = choice.clone();
+                let mut next = scratch(choice.clone_in(), alloc);
                 let more = self.advance_choices(arm.pat, &mut next, &mut nested_combinations)?;
                 let fail = if more { self.block(BlockKind::Normal)? } else { arm_fail };
                 self.test_pattern(arm.pat, scrutinee, fail, expr, &choice)?;
                 if let Some(guard) = arm.guard {
                     self.bind_pattern_phase(arm.pat, scrutinee, BindPhase::Guard, &choice)?;
                     if !choice.is_empty() {
-                        self.alias_bindings(arm.pat, &bindings, &choice)?;
+                        self.alias_bindings(arm.pat, &bindings.0, &choice)?;
                     }
                     #[cfg(test)]
                     let guard_fail = if self.adts.planted() == crate::Planted::GuardToNextArm {
@@ -707,15 +703,15 @@ using alloc: Alloc<'a> {
                     self.bind_pattern_phase(arm.pat, scrutinee, BindPhase::Immediate, &choice)?;
                 }
                 if !choice.is_empty() {
-                    self.alias_bindings(arm.pat, &bindings, &choice)?;
+                    self.alias_bindings(arm.pat, &bindings.0, &choice)?;
                 }
                 self.lower_into(arm.body, dest)?;
                 if self.current.is_some() {
                     self.finish_branch(mark, defers, &mut joined, span)?;
                     self.emit(StmtKind::Goto(join), span)?;
                 }
-                self.live.truncate(mark);
-                self.defers.truncate(defers);
+                self.work.0.live.truncate(mark);
+                self.work.0.defers.truncate(defers);
                 self.begin(fail)?;
                 if !more {
                     break;
@@ -728,17 +724,17 @@ using alloc: Alloc<'a> {
             self.begin(join)?;
             // Only the arms introduce temporary scopes. The enclosing expression
             // may still use a borrow of the scrutinee after the match returns.
-            self.live.extend(joined);
+            self.work.0.live.extend_from_slice(&joined);
         } else {
-            self.live.truncate(outer);
-            self.defers.truncate(outer_defers);
+            self.work.0.live.truncate(outer);
+            self.work.0.defers.truncate(outer_defers);
         }
         Ok(())
     }
 
     fn walk_pattern(
         &self, root: PatId, mut visit: impl FnMut(PatId, Pat) -> Result<PatternChildren, BuildError>,
-    ) -> Result<(), BuildError> {
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         enum Work {
             Enter(PatId),
             Exit(usize),
@@ -746,8 +742,8 @@ using alloc: Alloc<'a> {
         // Each checked row enters once, so there are at most body.pats.len()
         // visits. Keep the index sparse for small patterns in large bodies.
         let mut slots = IndexSlots::new_in(self.backing);
-        let mut visited: Vec<(PatId, bool), A> = Vec::new_in(self.backing);
-        let mut work = Vec::new_in(self.backing);
+        let mut visited = scratch(Vec::<(PatId, bool)>::new(), alloc);
+        let mut work = scratch(Vec::new(), alloc);
         work.push(Work::Enter(root));
         while let Some(step) = work.pop() {
             let pat = match step {
@@ -779,18 +775,18 @@ using alloc: Alloc<'a> {
                 PatternChildren::All => {}
             }
             match form {
-                Pat::Bind { sub, .. } => work.extend(sub.map(Work::Enter)),
+                Pat::Bind { sub, .. } => work.extend_from_iter(sub.map(Work::Enter)),
                 Pat::Ref { inner, .. } => work.push(Work::Enter(inner)),
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. }
                 | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
                     let pats = self.body.pat_lists.get(list_range(elems)?)
                         .ok_or(malformed("an AIR pattern list"))?;
-                    work.extend(pats.iter().rev().copied().map(Work::Enter));
+                    work.extend_from_iter(pats.iter().rev().copied().map(Work::Enter));
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fields = self.body.field_pats.get(list_range(fields)?)
                         .ok_or(malformed("an AIR field pattern list"))?;
-                    work.extend(fields.iter().rev().map(|field| Work::Enter(field.pat)));
+                    work.extend_from_iter(fields.iter().rev().map(|field| Work::Enter(field.pat)));
                 }
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_)
                 | Pat::Range { .. } | Pat::Regex { .. } => {}
@@ -809,13 +805,15 @@ using alloc: Alloc<'a> {
             .ok_or(malformed("an AIR or-pattern alternative"))
     }
 
-    fn complete_choices(&self, root: PatId, choice: &mut Vec<Choice, A>) -> Result<(), BuildError> {
+    fn complete_choices(&self, root: PatId, choice: &mut Vec<Choice>) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let mut seen = 0;
         self.walk_pattern(root, |pat, form| {
             if let Pat::Or { alts } = form {
                 if seen == choice.len() {
                     let count = usize::try_from(alts.len).map_err(|_| malformed("an AIR or-pattern count"))?;
-                    choice.push((pat, 0, count));
+                    with alloc = alloc {
+                        choice.push((pat, 0, count));
+                    }
                 }
                 seen += 1;
                 return Ok(PatternChildren::Selected(self.chosen_pattern(pat, choice)?));
@@ -825,8 +823,8 @@ using alloc: Alloc<'a> {
     }
 
     fn advance_choices(
-        &self, root: PatId, choice: &mut Vec<Choice, A>, nested_combinations: &mut usize,
-    ) -> Result<bool, BuildError> {
+        &self, root: PatId, choice: &mut Vec<Choice>, nested_combinations: &mut usize,
+    ) -> Result<bool, BuildError> using alloc: Alloc<'a> {
         while let Some((pat, selected, count)) = choice.last_mut() {
             *selected += 1;
             if *selected < *count {
@@ -851,11 +849,13 @@ using alloc: Alloc<'a> {
 
     pub(super) fn pattern_bindings(
         &self, root: PatId, choice: Option<&[Choice]>,
-    ) -> Result<Vec<(Name, PatId), A>, BuildError> {
-        let mut bindings = Vec::new_in(self.backing);
+    ) -> Result<Guarded<'a, Vec<(Name, PatId)>>, BuildError> using alloc: Alloc<'a> {
+        let mut bindings = guard(Vec::new(), alloc);
         self.walk_pattern(root, |pat, form| {
             if let Pat::Bind { name, .. } = form {
-                bindings.push((name, pat));
+                with alloc = alloc {
+                    bindings.0.push((name, pat));
+                }
             } else if matches!(form, Pat::Or { .. }) {
                 if let Some(choice) = choice {
                     return Ok(PatternChildren::Selected(self.chosen_pattern(pat, choice)?));
@@ -868,9 +868,9 @@ using alloc: Alloc<'a> {
 
     fn alias_bindings(
         &mut self, root: PatId, all: &[(Name, PatId)], choice: &[Choice],
-    ) -> Result<(), BuildError> {
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         if !all.is_empty() {
-            for &(name, pat) in &self.pattern_bindings(root, Some(choice))? {
+            for &(name, pat) in self.pattern_bindings(root, Some(choice))?.0.iter() {
                 let place = self.binding(pat)?;
                 for &(_, alias) in all.iter().filter(|row| row.0 == name) {
                     self.bind(alias, place)?;
@@ -881,13 +881,13 @@ using alloc: Alloc<'a> {
     }
 
     fn test_and_bind(
-        &mut self, pat: PatId, source: PlaceId, fail: Block, expr: ExprId, choice: &mut Vec<Choice, A>,
+        &mut self, pat: PatId, source: PlaceId, fail: Block, expr: ExprId, choice: &mut Vec<Choice>,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         self.declare_pattern(pat)?;
         let done = self.block(BlockKind::Normal)?;
         let mut nested_combinations = 0;
         loop {
-            let mut next = choice.clone();
+            let mut next = scratch(choice.clone_in(), alloc);
             let more = self.advance_choices(pat, &mut next, &mut nested_combinations)?;
             let miss = if more { self.block(BlockKind::Normal)? } else { fail };
             self.test_pattern(pat, source, miss, expr, choice)?;
@@ -897,7 +897,7 @@ using alloc: Alloc<'a> {
                 return self.begin(done);
             }
             self.begin(miss)?;
-            *choice = next;
+            blaze_own::swap_linear(choice, &mut *next);
         }
     }
 
@@ -919,8 +919,8 @@ using alloc: Alloc<'a> {
     fn declare_pattern(&mut self, pat: PatId) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
         let bindings = self.pattern_bindings(pat, None)?;
-        for (i, &(name, pat)) in bindings.iter().enumerate() {
-            if let Some(&(_, first)) = bindings.iter().take(i).find(|row| row.0 == name) {
+        for (i, &(name, pat)) in bindings.0.iter().enumerate() {
+            if let Some(&(_, first)) = bindings.0.iter().take(i).find(|row| row.0 == name) {
                 self.bind(pat, self.binding(first)?)?;
                 continue;
             }
@@ -991,7 +991,7 @@ using alloc: Alloc<'a> {
 
     pub(super) fn bind_pattern(&mut self, pat: PatId, source: PlaceId) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
-        let mut choice = Vec::new_in(self.backing);
+        let mut choice = scratch(Vec::new(), alloc);
         self.complete_choices(pat, &mut choice)?;
         if choice.is_empty() {
             return self.bind_pattern_phase(pat, source, BindPhase::Immediate, &[]);
@@ -1093,7 +1093,7 @@ using alloc: Alloc<'a> {
             | Pat::Ref { .. }
             | Pat::Slice { .. } => {
                 let fields = self.pattern_fields(pat, source)?;
-                for &(pat, source) in &fields {
+                for &(pat, source) in fields.0.iter() {
                     self.bind_pattern_phase(pat, source, phase, choice)?;
                 }
                 Ok(())
@@ -1263,12 +1263,12 @@ using alloc: Alloc<'a> {
                     let cond = self.test_value(expr, BinOp::Eq, tag, bits)?;
                     self.test_switch(cond, 0, fail, span)?;
                 }
-                for &(pat, src) in &self.pattern_fields(pat, source)? {
+                for &(pat, src) in self.pattern_fields(pat, source)?.0.iter() {
                     self.test_pattern(pat, src, fail, expr, choice)?;
                 }
             }
             Pat::Tuple { .. } | Pat::Ref { .. } | Pat::Record { .. } => {
-                for &(pat, src) in &self.pattern_fields(pat, source)? {
+                for &(pat, src) in self.pattern_fields(pat, source)?.0.iter() {
                     self.test_pattern(pat, src, fail, expr, choice)?;
                 }
             }
@@ -1282,7 +1282,7 @@ using alloc: Alloc<'a> {
                 let op = if rest.is_some() { BinOp::Ge } else { BinOp::Eq };
                 let cond = self.test_value(expr, op, Operand::Copy(len), count)?;
                 self.test_switch(cond, 0, fail, span)?;
-                for &(pat, src) in &self.pattern_fields(pat, source)? {
+                for &(pat, src) in self.pattern_fields(pat, source)?.0.iter() {
                     self.test_pattern(pat, src, fail, expr, choice)?;
                 }
             }
@@ -1345,7 +1345,7 @@ using alloc: Alloc<'a> {
         self.constant(ty, kind)
     }
 
-    fn reject_nan_pattern(&mut self, pat: PatId, ty: AirTy) -> Result<(), BuildError> {
+    fn reject_nan_pattern(&mut self, pat: PatId, ty: AirTy) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let Some(Def::Const(item)) = self.pat_def(pat)? else {
             return Err(malformed("an AIR float pattern without its constant"));
         };
@@ -1401,7 +1401,7 @@ using alloc: Alloc<'a> {
         let span = self.pat_span(pat);
         let length = self.pattern_len(source, expr, span)?;
         let expected = self.constant(
-            self.operand_type(length)?, ConstKind::Scalar { bits: bytes.len() as u128 },
+            self.operand_type(length)?, ConstKind::Scalar { bits: Cast::<usize, u128>::widen(bytes.len()) },
         )?;
         let matches = self.test_value(expr, BinOp::Eq, length, expected)?;
         self.test_switch(matches, 0, fail, span)?;
@@ -1548,17 +1548,17 @@ using alloc: Alloc<'a> {
         &mut self,
         pat: PatId,
         source: PlaceId,
-    ) -> Result<blaze_own::Vec<(PatId, PlaceId), A>, BuildError>
+    ) -> Result<Guarded<'a, Vec<(PatId, PlaceId)>>, BuildError>
 using alloc: Alloc<'a> {
         let ty = self.place_row(source)?.ty;
-        let mut out = blaze_own::Vec::new_in(self.backing);
+        let mut out = guard(Vec::new(), alloc);
         match self.pat(pat)? {
             Pat::Ref { inner, .. } => {
                 let Some(pointee) = self.pattern_pointee(ty)? else {
                     return Err(malformed("a reference pattern of non-reference type"));
                 };
                 let ty = self.air_type(pointee)?;
-                out.push((inner, self.project(source, Proj::Deref, ty)?));
+                out.0.push((inner, self.project(source, Proj::Deref, ty)?));
             }
             Pat::Tuple { elems, rest } | Pat::TupleStruct { elems, rest, .. } => {
                 let node = self.node(ty)?;
@@ -1595,7 +1595,7 @@ using alloc: Alloc<'a> {
                     // i < elems.len, so the shifted index is strictly below count.
                     let index = if rest.map_or(false, |rest| i >= rest) { skipped + i } else { i };
                     let ty = self.field_type(ty, variant, index)?;
-                    out.push((child, self.project(src, Proj::Field(index), ty)?));
+                    out.0.push((child, self.project(src, Proj::Field(index), ty)?));
                 }
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
@@ -1607,7 +1607,7 @@ using alloc: Alloc<'a> {
                         .view()
                         .record_names(schema)
                         .ok_or(malformed("record pattern names"))?;
-                    let mut copied = blaze_own::Vec::new_in(self.backing);
+                    let mut copied = scratch(Vec::new(), alloc);
                     copied.extend_from_slice(names);
                     (0, copied)
                 } else if let PNode::Adt(item, _) = node {
@@ -1619,13 +1619,13 @@ using alloc: Alloc<'a> {
                         .get(usize::try_from(variant).map_err(|_| malformed("a brace pattern variant index"))?)
                         .ok_or(malformed("a brace pattern variant"))?
                         .fields;
-                    let mut names = blaze_own::Vec::new_in(self.backing);
+                    let mut names = scratch(Vec::new(), alloc);
                     let bad = || malformed("a brace pattern field range");
                     let start = usize::try_from(range.start).map_err(|_| bad())?;
                     let len = usize::try_from(range.len).map_err(|_| bad())?;
                     let end = start.checked_add(len).ok_or_else(bad)?;
                     let fields = adt.fields.get(start..end).ok_or_else(bad)?;
-                    names.extend(fields.iter().map(|field| field.name));
+                    names.extend_from_iter(fields.iter().map(|field| field.name));
                     (variant, names)
                 } else {
                     return Err(malformed("a brace pattern of non-aggregate type"));
@@ -1643,7 +1643,7 @@ using alloc: Alloc<'a> {
                         .ok_or(malformed("a named pattern field"))?;
                     let index = ix(index)?;
                     let ty = self.field_type(ty, variant, index)?;
-                    out.push((field.pat, self.project(src, Proj::Field(index), ty)?));
+                    out.0.push((field.pat, self.project(src, Proj::Field(index), ty)?));
                 }
             }
             Pat::Slice { elems, rest } => {
@@ -1667,13 +1667,13 @@ using alloc: Alloc<'a> {
                         if self.pat(child)? != Pat::Wild {
                             let ty = self.pattern_type(child)?.air_ty();
                             let proj = Proj::Subslice { from: j, to: elems.len - j - 1, from_end: true };
-                            out.push((child, self.project(source, proj, ty)?));
+                            out.0.push((child, self.project(source, proj, ty)?));
                         }
                         continue;
                     }
                     let from_end = rest.map_or(false, |rest| j > rest);
                     let offset = if from_end { elems.len - j } else { j };
-                    out.push((
+                    out.0.push((
                         child,
                         self.project(
                             source,

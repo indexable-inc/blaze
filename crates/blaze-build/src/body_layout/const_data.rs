@@ -2,6 +2,9 @@
 
 use core::alloc::Allocator;
 
+use blaze_own::Int;
+use crate::u32_to_usize;
+
 use crate::lower_lir::{LayoutKind, StageBError};
 use blaze_typeck::typed_body::{ConstDecl, ConstId, ConstKind};
 use blaze_lir::builder::{DataReloc, Sink};
@@ -153,7 +156,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 })?;
                 self.layouts.get(layout).size
             };
-            if evaluated.record.alloc(0).map_or(true, |root| (root.bytes.len() as u64) < required) {
+            if evaluated.record.alloc(0).map_or(true, |root| root.bytes.len().widen_to::<u64>() < required) {
                 return Err(malformed("a constant record whose root is shorter than its type"));
             }
             let root = self.emit_const_rows(builder, evaluated)?;
@@ -187,7 +190,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             if let Some(reloc) = allocation.relocs.get(*next) {
                 *next += 1;
                 if let DataTarget::Local(target) = reloc.target {
-                    let target = target as usize;
+                    let target = u32_to_usize(target);
                     let slot = rows.get_mut(target).ok_or(malformed("a local relocation beyond the allocation table"))?;
                     match *slot {
                         Allocation::Unvisited => {
@@ -216,7 +219,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             for reloc in allocation.relocs {
                 let target = match reloc.target {
                     DataTarget::Local(target) => {
-                        let Some(Allocation::Emitted(reference)) = rows.get(target as usize).copied() else {
+                        let Some(Allocation::Emitted(reference)) = rows.get(u32_to_usize(target)).copied() else {
                             return Err(malformed("a constant allocation emitted before its target"));
                         };
                         reference
@@ -234,7 +237,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                         builder.reference(RefKind::Vtable, self.record_vtable(table)?)
                     }
                 };
-                let offset = reloc.offset as usize;
+                let offset = u32_to_usize(reloc.offset);
                 let word = bytes.get_mut(offset..).and_then(|tail| tail.get_mut(..8))
                     .ok_or(malformed("a relocation past the constant allocation"))?;
                 let addend = i64::from_le_bytes(word.try_into()

@@ -7,7 +7,8 @@
 use core::alloc::Allocator;
 use core::hash::{Hash, Hasher};
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec};
+use crate::guarded::scratch;
 use blaze_typeck::{ItemKey, StableHasher};
 
 use crate::compiled_world::{TableView, WorldFnId};
@@ -330,7 +331,10 @@ impl AbiClass<'_> {
             }
         }
         let alloc = layouts.alloc();
-        let mut parts = Vec::from_slice_in(cx.ground.view().list(args).map_err(|_| invalid())?, alloc);
+        let erased = Erased::new(alloc);
+        let mut parts = with alloc = erased.handle() {
+            scratch(Vec::from_slice(cx.ground.view().list(args).map_err(|_| invalid())?), erased.handle())
+        };
         let mut pointers = 0;
         for part in parts.iter_mut() {
             let arg = cx.ground.view().node(*part).map_err(|_| invalid())?;
@@ -801,7 +805,13 @@ impl Stats {
 
     /// Fraction of bodies saved, zero for an empty session.
     pub fn dedup_ratio(&self) -> f64 {
-        self.quotient_hits() as f64 / self.nominal_instances.max(1) as f64
+        fn count(n: u64) -> f64 {
+            // Both halves are exact, so only the sum rounds.
+            let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+            f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
+                + f64::from(u32::from_le_bytes([a, b, c, d]))
+        }
+        count(self.quotient_hits()) / count(self.nominal_instances.max(1))
     }
 }
 
@@ -828,18 +838,30 @@ struct Entry<'a> {
 /// Representatives are always earlier rows or the row itself, never chains.
 /// Only eligible rows occupy the index. Its capacity follows eligible shapes.
 pub struct ShapeDeduper<'a, A: Allocator> {
-    aliases: Vec<CanonicalShapeId, A>,
-    keys: Vec<Entry<'a>, A>,
-    slots: Vec<usize, A>,
+    alloc: Erased<A>,
+    aliases: Vec<CanonicalShapeId>,
+    keys: Vec<Entry<'a>>,
+    slots: Vec<usize>,
     stats: Stats,
+}
+
+impl<A: Allocator> Drop for ShapeDeduper<'_, A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() {
+            self.aliases.clear_and_free();
+            self.keys.clear_and_free();
+            self.slots.clear_and_free();
+        }
+    }
 }
 
 impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
-            aliases: Vec::new_in(alloc),
-            keys: Vec::new_in(alloc),
-            slots: Vec::new_in(alloc),
+            alloc: Erased::new(alloc),
+            aliases: Vec::new(),
+            keys: Vec::new(),
+            slots: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -875,7 +897,7 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
             || !view.datas.is_empty() || !view.data_bytes.is_empty()
             || !view.data_relocs.is_empty() || !view.data_positions.is_empty()
             || !view.asms.is_empty() || !view.asm_operands.is_empty() || !view.intrinsics.is_empty()
-            || view.refs.iter().any(|r| r.kind != RefKind::Func as u32 || r.place >= deps.len())
+            || view.refs.iter().any(|r| RefKind::from_word(r.kind) != Some(RefKind::Func) || r.place >= deps.len())
             || (0..view.len()).any(|at| matches!(view.op(at),
                 Op::Trap | Op::Unreachable | Op::Resume | Op::Invoke | Op::InvokeIndirect
                 | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer))
@@ -935,7 +957,9 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
         }
         self.stats.nominal_instances += 1;
         self.stats.canonical_shapes += u64::from(id == nominal);
-        self.aliases.push(id);
+        with alloc = self.alloc.handle() {
+            self.aliases.push(id);
+        }
         id
     }
 
@@ -948,7 +972,9 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
         if self.keys.len() >= self.slots.len() / 2 {
             let len = self.slots.len().checked_mul(2)?.max(16);
             self.slots.clear();
-            self.slots.resize(len, 0);
+            with alloc = self.alloc.handle() {
+                self.slots.resize(len, 0);
+            }
             for (index, entry) in self.keys.iter_mut().enumerate() {
                 let head = self.slots.get_mut(entry.hash & (len - 1))?;
                 entry.next = *head;
@@ -965,7 +991,9 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
         // adversarial inputs, leaving overflow instances nominal.
         for _ in 0..32 {
             if row == 0 {
-                self.keys.push(Entry { key, representative: nominal, hash, next: *head });
+                with alloc = self.alloc.handle() {
+                    self.keys.push(Entry { key, representative: nominal, hash, next: *head });
+                }
                 *head = self.keys.len();
                 return Some(nominal);
             }

@@ -13,7 +13,11 @@
 use core::alloc::Allocator;
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Erased, Vec};
+use blaze_own::blaze_int::Cast;
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::scratch as scratch_vec;
+use crate::u32_to_usize;
 use blaze_typeck::{BodyView, ItemKey, List, Name, PNode, PTy, PTys, PortableTys, StableHasher};
 
 use crate::{Adts, BuildError, FnTrait};
@@ -112,21 +116,31 @@ struct OpenNode {
 /// stacks. All in the caller's scratch allocator; none outlives the call.
 struct Digests<'s> {
     memo: PtyMap<[u8; 32], Alloc<'s>>,
-    open: Vec<OpenNode, Alloc<'s>>,
-    kids: Vec<PTy, Alloc<'s>>,
-    done: Vec<[u8; 32], Alloc<'s>>,
+    open: CapVec<OpenNode>,
+    kids: CapVec<PTy>,
+    done: CapVec<[u8; 32]>,
     /// Nodes hashed: one per distinct type (the linear claim's measure, read by its test).
     #[cfg(test)]
     hashed: u64,
+}
+
+impl Drop for Digests<'_> {
+    fn drop(&mut self) {
+        with alloc = self.memo.slots.alloc {
+            self.open.clear_and_free();
+            self.kids.clear_and_free();
+            self.done.clear_and_free();
+        }
+    }
 }
 
 impl<'s> Digests<'s> {
     fn new_in(scratch: Alloc<'s>) -> Digests<'s> {
         Digests {
             memo: PtyMap::new_in(scratch),
-            open: Vec::new_in(scratch),
-            kids: Vec::new_in(scratch),
-            done: Vec::new_in(scratch),
+            open: CapVec::new(),
+            kids: CapVec::new(),
+            done: CapVec::new(),
             #[cfg(test)]
             hashed: 0,
         }
@@ -151,7 +165,7 @@ impl<'s> Digests<'s> {
                     return Err(BuildError::Malformed { what: "a child after its parent" });
                 }
                 match self.memo.get(child) {
-                    Some(d) => self.done.push(d),
+                    Some(d) => { with alloc = self.memo.slots.alloc { self.done.push(d); } }
                     None => self.open_node(child, ground)?,
                 }
                 continue;
@@ -182,7 +196,7 @@ impl<'s> Digests<'s> {
             self.done.truncate(o.done_at);
             self.open.pop();
             if !self.open.is_empty() {
-                self.done.push(d);
+                with alloc = self.memo.slots.alloc { self.done.push(d); }
             }
             last = d;
         }
@@ -194,9 +208,11 @@ impl<'s> Digests<'s> {
         let node = ground.node(t).map_err(|_| BuildError::Malformed { what: "an instance's arguments past the ground table" })?;
         node_head(node)?;
         let kids_at = self.kids.len();
-        each_child(ground, node, &mut self.kids)?;
-        let kids_len = self.kids.len() - kids_at;
-        self.open.push(OpenNode { ty: t, node, kids_at, kids_len, done_at: self.done.len() });
+        with alloc = self.memo.slots.alloc {
+            each_child_cap(ground, node, &mut self.kids)?;
+            let kids_len = self.kids.len() - kids_at;
+            self.open.push(OpenNode { ty: t, node, kids_at, kids_len, done_at: self.done.len() });
+        }
         Ok(())
     }
 }
@@ -209,15 +225,20 @@ fn node_head(node: PNode) -> Result<(u8, u128, Option<u32>), BuildError> {
         PNode::Char => (1, 0, None),
         PNode::Int(i) => (2, u128::from(i.code()), None),
         PNode::Uint(u) => (3, u128::from(u.code()), None),
-        PNode::Float(f) => (4, f as u128, None),
+        PNode::Float(f) => (4, match f {
+            blaze_typeck::FloatTy::F16 => 0,
+            blaze_typeck::FloatTy::F32 => 1,
+            blaze_typeck::FloatTy::F64 => 2,
+            blaze_typeck::FloatTy::F128 => 3,
+        }, None),
         PNode::Str => (5, 0, None),
         PNode::Never => (6, 0, None),
         PNode::Tuple(_) => (7, 0, None),
         PNode::Record(s, _) => (25, u128::from(s.0), None),
         PNode::Union(_) => (26, 0, None),
-        PNode::Ref(m, _) => (8, m as u128, None),
+        PNode::Ref(m, _) => (8, u128::from(m == blaze_typeck::Mutbl::Mut), None),
         PNode::OutRef(_) => (27, 0, None),
-        PNode::Ptr(m, _) => (9, m as u128, None),
+        PNode::Ptr(m, _) => (9, u128::from(m == blaze_typeck::Mutbl::Mut), None),
         // The length is the second child, a `ConstValue`.
         PNode::Array(..) => (10, 0, None),
         PNode::Slice(_) => (11, 0, None),
@@ -292,25 +313,27 @@ pub fn instance_key_normalized_own(
     scratch: Alloc<'_>,
 ) -> Result<InstanceKey, BuildError> {
     let malformed = |_| BuildError::Malformed { what: "an instance's arguments past the ground table" };
-    let mut all: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    all.extend_from_slice(ground.view().list(args).map_err(malformed)?);
-    let given = all.len();
-    for (at, node) in from.nodes().enumerate() {
-        if matches!(node, PNode::Alias { .. }) {
-            let given_args = all.get(..given).ok_or(BuildError::Malformed { what: "an instance's arguments past the ground table" })?;
-            let ty = PTy(u32::try_from(at).map_err(|_| BuildError::Malformed { what: "a type index past u32" })?);
-            let normalized = match own {
-                Some(body) => crate::instance::ground_own(from, ty, given_args, body, ground, scratch, facts)?,
-                None => crate::instance::ground(from, ty, given_args, ground, scratch, facts)?,
-            };
-            all.push(normalized);
+    with alloc = scratch {
+        let mut all = scratch_vec(CapVec::new(), scratch);
+        all.extend_from_slice(ground.view().list(args).map_err(malformed)?);
+        let given = all.len();
+        for (at, node) in from.nodes().enumerate() {
+            if matches!(node, PNode::Alias { .. }) {
+                let given_args = all.get(..given).ok_or(BuildError::Malformed { what: "an instance's arguments past the ground table" })?;
+                let ty = PTy(u32::try_from(at).map_err(|_| BuildError::Malformed { what: "a type index past u32" })?);
+                let normalized = match own {
+                    Some(body) => crate::instance::ground_own(from, ty, given_args, body, ground, scratch, facts)?,
+                    None => crate::instance::ground(from, ty, given_args, ground, scratch, facts)?,
+                };
+                all.push(normalized);
+            }
         }
+        if all.len() == given {
+            return instance_key(code, args, ground.view(), scratch);
+        }
+        let list = ground.intern_list(&all).map_err(|_| BuildError::Malformed { what: "the ground table is full" })?;
+        instance_key(code, list, ground.view(), scratch)
     }
-    if all.len() == given {
-        return instance_key(code, args, ground.view(), scratch);
-    }
-    let list = ground.intern_list(&all).map_err(|_| BuildError::Malformed { what: "the ground table is full" })?;
-    instance_key(code, list, ground.view(), scratch)
 }
 
 /// The callable entry for a closure, including the entry used for a function pointer.
@@ -343,20 +366,22 @@ pub(crate) fn closure_method_instance(
     let signature = facts.types.list(sig).map_err(|_| malformed("a closure's signature types"))?;
     let (_, inputs) = signature.split_last()
         .ok_or(malformed("a closure signature without an output"))?;
-    let mut substitutions = Vec::new_in(scratch);
-    substitutions.extend_from_slice(ground.view().list(args)
-        .map_err(|_| malformed("closure generic arguments"))?);
-    let mut arguments = Vec::new_in(scratch);
-    for &input in inputs {
-        arguments.push(crate::ground(facts.types, input, &substitutions, ground, scratch, adts.facts())?);
+    with alloc = scratch {
+        let mut substitutions = scratch_vec(CapVec::new(), scratch);
+        substitutions.extend_from_slice(ground.view().list(args)
+            .map_err(|_| malformed("closure generic arguments"))?);
+        let mut arguments = scratch_vec(CapVec::new(), scratch);
+        for &input in inputs {
+            arguments.push(crate::ground(facts.types, input, &substitutions, ground, scratch, adts.facts())?);
+        }
+        let arguments = ground.intern_list(&arguments)
+            .map_err(|_| malformed("closure tuple arguments"))?;
+        let tuple = ground.intern(PNode::Tuple(arguments))
+            .map_err(|_| malformed("closure argument tuple type"))?;
+        let args = ground.intern_list(&[closure, tuple])
+            .map_err(|_| malformed("closure instance arguments"))?;
+        Ok(Instance { item, args })
     }
-    let arguments = ground.intern_list(&arguments)
-        .map_err(|_| malformed("closure tuple arguments"))?;
-    let tuple = ground.intern(PNode::Tuple(arguments))
-        .map_err(|_| malformed("closure argument tuple type"))?;
-    let args = ground.intern_list(&[closure, tuple])
-        .map_err(|_| malformed("closure instance arguments"))?;
-    Ok(Instance { item, args })
 }
 
 /// The list a closure's `Fn*` method instance `instance` (`[closure, (A..)]`, its item the trait
@@ -369,17 +394,19 @@ pub(crate) fn closure_method_instance(
 pub fn closure_method_key_args(instance: Instance, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, BuildError> {
     let malformed = |_| BuildError::Malformed { what: "a closure instance's arguments past the ground table" };
     let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let mut own: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    own.extend_from_slice(ground.view().list(instance.args).map_err(malformed)?);
-    let of = own
-        .first()
-        .and_then(|&t| crate::closure_of(ground.view(), t))
-        .ok_or(BuildError::Malformed { what: "a closure method instance whose self is not a closure" })?;
-    let mut all: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    all.extend_from_slice(ground.view().list(of.owner_args).map_err(malformed)?);
-    all.push(ground.intern(PNode::FnDef(instance.item, List::EMPTY)).map_err(full)?);
-    all.extend_from_slice(&own);
-    ground.intern_list(&all).map_err(full)
+    with alloc = scratch {
+        let mut own = scratch_vec(CapVec::new(), scratch);
+        own.extend_from_slice(ground.view().list(instance.args).map_err(malformed)?);
+        let of = own
+            .first()
+            .and_then(|&t| crate::closure_of(ground.view(), t))
+            .ok_or(BuildError::Malformed { what: "a closure method instance whose self is not a closure" })?;
+        let mut all = scratch_vec(CapVec::new(), scratch);
+        all.extend_from_slice(ground.view().list(of.owner_args).map_err(malformed)?);
+        all.push(ground.intern(PNode::FnDef(instance.item, List::EMPTY)).map_err(full)?);
+        all.extend_from_slice(&own);
+        ground.intern_list(&all).map_err(full)
+    }
 }
 
 /// Synthetic item key naming the `ReifyShim` of a `#[track_caller]` fn item taken as a fn
@@ -417,10 +444,12 @@ pub fn reify_shim_of(instance: Instance, ground: PTys<'_>) -> Option<Instance> {
 pub fn reify_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, BuildError> {
     let malformed = |_| BuildError::Malformed { what: "a reify shim's target arguments past the ground table" };
     let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let mut all: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    all.extend_from_slice(ground.view().list(target.args).map_err(malformed)?);
-    all.push(ground.intern(PNode::FnDef(REIFY_SHIM_ITEM, List::EMPTY)).map_err(full)?);
-    ground.intern_list(&all).map_err(full)
+    with alloc = scratch {
+        let mut all = scratch_vec(CapVec::new(), scratch);
+        all.extend_from_slice(ground.view().list(target.args).map_err(malformed)?);
+        all.push(ground.intern(PNode::FnDef(REIFY_SHIM_ITEM, List::EMPTY)).map_err(full)?);
+        ground.intern_list(&all).map_err(full)
+    }
 }
 
 /// Synthetic item key naming the by-value `self` vtable shim of a trait method dispatched
@@ -458,11 +487,13 @@ pub fn vtable_shim_of(instance: Instance, ground: PTys<'_>) -> Option<Instance> 
 pub fn vtable_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, BuildError> {
     let malformed = |_| BuildError::Malformed { what: "a vtable shim's target arguments past the ground table" };
     let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let mut all: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    all.push(ground.intern(PNode::FnDef(VTABLE_SHIM_ITEM, List::EMPTY)).map_err(full)?);
-    all.push(ground.intern(PNode::FnDef(target.item, List::EMPTY)).map_err(full)?);
-    all.extend_from_slice(ground.view().list(target.args).map_err(malformed)?);
-    ground.intern_list(&all).map_err(full)
+    with alloc = scratch {
+        let mut all = scratch_vec(CapVec::new(), scratch);
+        all.push(ground.intern(PNode::FnDef(VTABLE_SHIM_ITEM, List::EMPTY)).map_err(full)?);
+        all.push(ground.intern(PNode::FnDef(target.item, List::EMPTY)).map_err(full)?);
+        all.extend_from_slice(ground.view().list(target.args).map_err(malformed)?);
+        ground.intern_list(&all).map_err(full)
+    }
 }
 
 /// Synthetic item key naming the test report shim of a `#[test]` fn returning a `T: Termination`
@@ -597,7 +628,7 @@ pub struct WitnessBodyTarget {
     pub owner: ItemKey,
     /// Ground arguments for `owner` with every witness-erased `Param(p)` replaced by `OpaqueThin`.
     pub erased_args: List,
-    /// Active witness bounds in deterministic order (`bounds[..bound_count as usize]`).
+    /// Active witness bounds in deterministic order (the first `bound_count` entries).
     pub bounds: [crate::vtable::PolyWitnessBound; crate::vtable::MAX_WITNESS_BOUNDS],
     /// Number of valid entries in `bounds` (`1..=MAX_WITNESS_BOUNDS`).
     pub bound_count: u8,
@@ -625,7 +656,7 @@ pub fn witness_body_instance(
     }
     let erased = ground.view().list(erased_args)
         .map_err(|_| BuildError::Malformed { what: "witness body arguments past the ground table" })?;
-    if bounds.iter().any(|b| b.param_index as usize >= erased.len()) {
+    if bounds.iter().any(|b| u32_to_usize(b.param_index) >= erased.len()) {
         return Err(BuildError::Malformed { what: "a poly-witness bound param index past erased args" });
     }
     let owner_fn = ground.intern(PNode::FnDef(owner, erased_args)).map_err(full)?;
@@ -673,7 +704,7 @@ pub fn witness_body_of(instance: Instance, ground: PTys<'_>) -> Option<WitnessBo
         let PNode::ConstValue { ty, bits } = ground.node(param_ty).ok()? else { return None };
         let Ok(PNode::Uint(blaze_typeck::UintTy::Usize)) = ground.node(ty) else { return None };
         let param_index = u32::try_from(bits).ok()?;
-        erased.get(param_index as usize)?;
+        erased.get(u32_to_usize(param_index))?;
         let PNode::Dynamic(ex_list) = ground.node(dyn_ty).ok()? else { return None };
         let &[ex_ty] = ground.list(ex_list).ok()? else { return None };
         let PNode::ExTrait(principal, args) = ground.node(ex_ty).ok()? else { return None };
@@ -718,41 +749,43 @@ fn walk_rpitit(
     scratch: Alloc<'_>,
     mut visit: impl FnMut(ItemKey, PTy, List),
 ) -> Result<(), &'static str> {
-    let mut work = Vec::new_in(scratch);
-    let mut arguments = Vec::new_in(scratch);
-    let mut seen = PtyMap::new_in(scratch);
-    work.push(root);
-    loop {
-        let positions = !work.is_empty();
-        let pending = if positions { &mut work } else { &mut arguments };
-        let Some(t) = pending.pop() else { break };
-        if seen.get(t).is_some() {
-            continue;
-        }
-        if seen.len() == MAX_RPITIT_NODES {
-            return Err("its return type has more type nodes than one walk visits (rule 18)");
-        }
-        seen.set(t, ());
-        let node = types.node(t).map_err(|_| RPITIT_PAST)?;
-        let pending = if positions && !matches!(node, PNode::Opaque(..)) {
-            &mut work
-        } else {
-            &mut arguments
-        };
-        let at = pending.len();
-        types.children_of(node, pending).map_err(|_| RPITIT_PAST)?;
-        let children = pending.get_mut(at..).ok_or(RPITIT_PAST)?;
-        if children.iter().any(|child| child.0 >= t.0) {
-            return Err(RPITIT_BAD_EDGE);
-        }
-        children.reverse();
-        if positions {
-            if let PNode::Opaque(k, args) = node {
-                visit(k, t, args);
+    with alloc = scratch {
+        let mut work = scratch_vec(CapVec::new(), scratch);
+        let mut arguments = scratch_vec(CapVec::new(), scratch);
+        let mut seen = PtyMap::new_in(scratch);
+        work.push(root);
+        loop {
+            let positions = !work.is_empty();
+            let pending = if positions { &mut work } else { &mut arguments };
+            let Some(t) = pending.pop() else { break };
+            if seen.get(t).is_some() {
+                continue;
+            }
+            if seen.len() == MAX_RPITIT_NODES {
+                return Err("its return type has more type nodes than one walk visits (rule 18)");
+            }
+            seen.set(t, ());
+            let node = types.node(t).map_err(|_| RPITIT_PAST)?;
+            let pending = if positions && !matches!(node, PNode::Opaque(..)) {
+                &mut work
+            } else {
+                &mut arguments
+            };
+            let at = pending.len();
+            rpitit_children(types, node, pending).map_err(|_| RPITIT_PAST)?;
+            let children = pending.get_mut(at..).ok_or(RPITIT_PAST)?;
+            if children.iter().any(|child| child.0 >= t.0) {
+                return Err(RPITIT_BAD_EDGE);
+            }
+            children.reverse();
+            if positions {
+                if let PNode::Opaque(k, args) = node {
+                    visit(k, t, args);
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The synthetic associated type's name for the trait fn's opaque `opaque`.
@@ -793,52 +826,54 @@ pub fn rpitit_opaques(
 /// Both synthetic associated types and instance layout use this correspondence.
 pub fn rpitit_place(tv: PTys<'_>, tr: PTy, iv: PTys<'_>, imp: PTy, o: ItemKey, alloc: Alloc<'_>) -> Result<PTy, &'static str> {
     const PAST: &str = "its return type or its trait fn's names a type past the heads' type table";
-    let mut work: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
-    let mut a: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    let mut b: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    work.push((tr, imp));
-    // The same trait node may be paired with different implementation nodes.
-    let mut seen = Vec::new_in(alloc);
-    let mut index = IndexSlots::new_in(alloc);
-    let hash = |&(t, i): &(PTy, PTy)| (u64::from(t.0) << 32) | u64::from(i.0);
-    while let Some((t, i)) = work.pop() {
-        let pair = (t, i);
-        let h = hash(&pair);
-        if index.find_by(&seen, h, |p| *p == pair).is_some() {
-            continue;
-        }
-        if seen.len() == MAX_RPITIT_NODES {
-            return Err("its return type has more type nodes than one walk visits (rule 18)");
-        }
-        seen.push(pair);
-        index.record_push(&seen, seen.len() - 1, h, hash);
-        let (nt, ni) = (tv.node(t).map_err(|_| PAST)?, iv.node(i).map_err(|_| PAST)?);
-        if let PNode::Opaque(k, _) = nt {
-            if k == o {
-                walk_rpitit(tv, t, alloc, |_, _, _| {})?;
-                walk_rpitit(iv, i, alloc, |_, _, _| {})?;
-                return Ok(i);
+    with alloc = alloc {
+        let mut work = scratch_vec(CapVec::new(), alloc);
+        let mut a = scratch_vec(CapVec::new(), alloc);
+        let mut b = scratch_vec(CapVec::new(), alloc);
+        work.push((tr, imp));
+        // The same trait node may be paired with different implementation nodes.
+        let mut seen = scratch_vec(CapVec::new(), alloc);
+        let mut index = IndexSlots::new_in(alloc);
+        let hash = |&(t, i): &(PTy, PTy)| (u64::from(t.0) << 32) | u64::from(i.0);
+        while let Some((t, i)) = work.pop() {
+            let pair = (t, i);
+            let h = hash(&pair);
+            if index.find_by(&seen, h, |p| *p == pair).is_some() {
+                continue;
             }
-            continue;
-        }
-        if !same_head(nt, ni) {
-            continue;
-        }
-        a.clear();
-        b.clear();
-        tv.children_of(nt, &mut a).map_err(|_| PAST)?;
-        iv.children_of(ni, &mut b).map_err(|_| PAST)?;
-        if a.len() != b.len() {
-            continue;
-        }
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            if x.0 >= t.0 || y.0 >= i.0 {
-                return Err(RPITIT_BAD_EDGE);
+            if seen.len() == MAX_RPITIT_NODES {
+                return Err("its return type has more type nodes than one walk visits (rule 18)");
             }
-            work.push((x, y));
+            seen.push(pair);
+            index.record_push(&seen, seen.len() - 1, h, hash);
+            let (nt, ni) = (tv.node(t).map_err(|_| PAST)?, iv.node(i).map_err(|_| PAST)?);
+            if let PNode::Opaque(k, _) = nt {
+                if k == o {
+                    walk_rpitit(tv, t, alloc, |_, _, _| {})?;
+                    walk_rpitit(iv, i, alloc, |_, _, _| {})?;
+                    return Ok(i);
+                }
+                continue;
+            }
+            if !same_head(nt, ni) {
+                continue;
+            }
+            a.clear();
+            b.clear();
+            rpitit_children(tv, nt, &mut a).map_err(|_| PAST)?;
+            rpitit_children(iv, ni, &mut b).map_err(|_| PAST)?;
+            if a.len() != b.len() {
+                continue;
+            }
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                if x.0 >= t.0 || y.0 >= i.0 {
+                    return Err(RPITIT_BAD_EDGE);
+                }
+                work.push((x, y));
+            }
         }
+        Err("its return type is not its trait fn's around the place of the trait fn's `impl Trait` (another type is written there), so the value it gives that `impl Trait` is not read")
     }
-    Err("its return type is not its trait fn's around the place of the trait fn's `impl Trait` (another type is written there), so the value it gives that `impl Trait` is not read")
 }
 
 /// Whether two type nodes have one constructor (their children aside): the walk of
@@ -945,19 +980,25 @@ enum Settle<'f, 'b> {
 /// `O(max_ty_index)`, avoiding megabyte dense arrays over a shared `PortableTys` table. Small
 /// maps (`<= LINEAR_LIMIT` entries) scan `entries` inline with zero hash-table allocation.
 pub(crate) struct PtyMap<V, A: Allocator> {
-    entries: Vec<(PTy, V), A>,
+    entries: CapVec<(PTy, V)>,
     /// Power-of-two hash table holding `entry_index + 1` (`0` = empty); empty while small.
     slots: IndexSlots<A>,
 }
 
 const MAP_LINEAR_LIMIT: usize = 8;
 
+impl<V, A: Allocator> Drop for PtyMap<V, A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.slots.alloc);
+        with alloc = erased.handle() {
+            self.entries.clear_and_free();
+        }
+    }
+}
+
 impl<V, A: Allocator> PtyMap<V, A> {
-    pub(crate) fn new_in(alloc: A) -> Self
-    where
-        A: Clone,
-    {
-        Self { entries: Vec::new_in(alloc.clone()), slots: IndexSlots::new_in(alloc) }
+    pub(crate) fn new_in(alloc: A) -> Self {
+        Self { entries: CapVec::new(), slots: IndexSlots::new_in(alloc) }
     }
 
     #[inline]
@@ -984,7 +1025,10 @@ impl<V, A: Allocator> PtyMap<V, A> {
             return;
         }
         let index = self.entries.len();
-        self.entries.push((key, value));
+        {
+            let erased = Erased::new(&self.slots.alloc);
+            with alloc = erased.handle() { self.entries.push((key, value)); }
+        }
         self.slots.record_push(&self.entries, index, hash, |(k, _)| u64::from(k.0));
     }
 }
@@ -993,7 +1037,7 @@ impl<V, A: Allocator> PtyMap<V, A> {
 fn hash_slot(hash: u64, len: usize) -> usize {
     let mixed = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mask = len - 1;
-    usize::try_from((mixed ^ (mixed >> 31)) & (mask as u64)).unwrap_or(0)
+    Cast::<u64, usize>::truncate(mixed ^ (mixed >> 31)) & mask
 }
 
 #[inline]
@@ -1029,12 +1073,20 @@ pub(crate) fn hash_vtable_ref(table: crate::vtable::VtableRef) -> u64 {
 /// Stays zero-allocation while `items.len() <= MAP_LINEAR_LIMIT` and promotes to a power-of-two
 /// hash table (`<= 50%` load) for amortized `O(1)` lookup and interning once a table grows.
 pub(crate) struct IndexSlots<A: Allocator> {
-    slots: Vec<u32, A>,
+    slots: CapVec<u32>,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for IndexSlots<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.slots.clear_and_free(); }
+    }
 }
 
 impl<A: Allocator> IndexSlots<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
-        Self { slots: Vec::new_in(alloc) }
+        Self { slots: CapVec::new(), alloc }
     }
 
     #[inline]
@@ -1058,7 +1110,7 @@ impl<A: Allocator> IndexSlots<A> {
             match *self.slots.get(at)? {
                 0 => return None,
                 n => {
-                    let idx = n as usize - 1;
+                    let idx = u32_to_usize(n) - 1;
                     if matches(items.get(idx)?) {
                         return Some(idx);
                     }
@@ -1078,7 +1130,7 @@ impl<A: Allocator> IndexSlots<A> {
     ) {
         // Beyond the largest representable power-of-two table, search rows directly.
         let max_slots = 1usize << (usize::BITS - 4);
-        if new_index >= items.len() || items.len() >= u32::MAX as usize || items.len() > max_slots / 2 {
+        if new_index >= items.len() || items.len() >= u32_to_usize(u32::MAX) || items.len() > max_slots / 2 {
             self.slots.clear();
             return;
         }
@@ -1116,7 +1168,10 @@ impl<A: Allocator> IndexSlots<A> {
 
     fn rehash<T>(&mut self, items: &[T], len: usize, mut hash_of: impl FnMut(&T) -> u64) {
         self.slots.clear();
-        self.slots.resize(len, 0);
+        {
+            let erased = Erased::new(&self.alloc);
+            with alloc = erased.handle() { self.slots.resize(len, 0); }
+        }
         for (row, item) in (1..=u32::MAX).zip(items) {
             self.insert(hash_of(item), row);
         }
@@ -1128,15 +1183,24 @@ impl<A: Allocator> IndexSlots<A> {
 /// Time and memory are `O(|reachable(root)|)` (never `O(root.0)`), and shared DAG nodes are
 /// deduplicated during the DFS so exponential-tree DAGs (e.g. `(T, T)` chains) stay linear.
 pub(crate) struct SparseReach<'s> {
-    stack: Vec<u32, Alloc<'s>>,
-    children: Vec<PTy, Alloc<'s>>,
+    stack: CapVec<u32>,
+    children: CapVec<PTy>,
     /// Open-addressing set over `out` (`0` = empty, else `out_index + 1`); empty while small.
     slots: IndexSlots<Alloc<'s>>,
 }
 
+impl Drop for SparseReach<'_> {
+    fn drop(&mut self) {
+        with alloc = self.slots.alloc {
+            self.stack.clear_and_free();
+            self.children.clear_and_free();
+        }
+    }
+}
+
 impl<'s> SparseReach<'s> {
     pub(crate) fn new_in(scratch: Alloc<'s>) -> Self {
-        Self { stack: Vec::new_in(scratch), children: Vec::new_in(scratch), slots: IndexSlots::new_in(scratch) }
+        Self { stack: CapVec::new(), children: CapVec::new(), slots: IndexSlots::new_in(scratch) }
     }
 
     /// Collects every node index in `from` reachable from `root` (including `root`) into `out`,
@@ -1147,7 +1211,7 @@ impl<'s> SparseReach<'s> {
         &mut self,
         from: PTys<'_>,
         root: PTy,
-        out: &mut Vec<u32, Alloc<'_>>,
+        out: &mut CapVec<u32>,
         mut skip_children: impl FnMut(PNode) -> bool,
         past_err: &'static str,
     ) -> Result<(), BuildError> {
@@ -1155,12 +1219,12 @@ impl<'s> SparseReach<'s> {
         self.stack.clear();
         self.slots.clear();
         let root_node = from.node(root).map_err(|_| BuildError::Malformed { what: past_err })?;
-        out.push(root.0);
+        with alloc = self.slots.alloc { out.push(root.0); }
         if skip_children(root_node) {
             return Ok(());
         }
         self.children.clear();
-        each_child(from, root_node, &mut self.children)?;
+        with alloc = self.slots.alloc { each_child_cap(from, root_node, &mut self.children)?; }
         if self.children.is_empty() {
             return Ok(());
         }
@@ -1177,7 +1241,7 @@ impl<'s> SparseReach<'s> {
                 continue;
             }
             self.children.clear();
-            each_child(from, node, &mut self.children)?;
+            with alloc = self.slots.alloc { each_child_cap(from, node, &mut self.children)?; }
             for i in 0..self.children.len() {
                 let child = *self.children.get(i).ok_or(BuildError::Malformed { what: past_err })?;
                 if child.0 >= cur {
@@ -1191,13 +1255,15 @@ impl<'s> SparseReach<'s> {
     }
 
     #[inline]
-    fn push_unique(&mut self, id: u32, out: &mut Vec<u32, Alloc<'_>>) {
+    fn push_unique(&mut self, id: u32, out: &mut CapVec<u32>) {
         if self.slots.find_by(out, u64::from(id), |&x| x == id).is_some() {
             return;
         }
         let index = out.len();
-        out.push(id);
-        self.stack.push(id);
+        with alloc = self.slots.alloc {
+            out.push(id);
+            self.stack.push(id);
+        }
         self.slots.record_push(out, index, u64::from(id), |&x| u64::from(x));
     }
 }
@@ -1215,8 +1281,8 @@ fn map_list_sparse(
     reached: &[u32],
     mapped: &[PTy],
     ground: &mut PortableTys<'_>,
-    list: &mut Vec<PTy, Alloc<'_>>,
-) -> Result<List, BuildError> {
+    list: &mut CapVec<PTy>,
+) -> Result<List, BuildError> using alloc: Alloc<'_> {
     let malformed = |_| BuildError::Malformed { what: "a type index past its table" };
     list.clear();
     for &t in from.list(l).map_err(malformed)? {
@@ -1239,161 +1305,186 @@ fn map_tree(
     fn full<E>(_: E) -> BuildError {
         BuildError::Malformed { what: "the ground table is full" }
     }
-    let mut projections = false;
-    // Collect ONLY the nodes of `from` reachable from `ty`, sorted ascending: every child has a
-    // strictly smaller index than its parent, so mapping `reached` in order visits every child
-    // before its parent in `O(|subtree(ty)| log |subtree(ty)|)` time and `O(|subtree(ty)|)` space.
-    let mut reached: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    let mut walk = SparseReach::new_in(scratch);
-    let skip_future_children = matches!(settle, Settle::Written(_) | Settle::Instance { own: Some(_), .. });
-    walk.collect(
-        from,
-        ty,
-        &mut reached,
-        |node| skip_future_children && matches!(node, PNode::Future(..)),
-        "a type index past its table",
-    )?;
-    let mut mapped: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(reached.len(), scratch);
-    let mut list: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    for &at in reached.iter() {
-        let raw_node = from.node(PTy(at)).map_err(malformed)?;
-        if let PNode::Record(s, _) = raw_node {
-            if let Some(names) = from.record_names(s) {
-                ground.register_record_schema(s, names).map_err(full)?;
-            }
-        }
-        let m = |t: PTy| -> Result<PTy, BuildError> {
-            mapped.get(reach_index(&reached, t)?).copied()
-                .ok_or(BuildError::Malformed { what: "a child after its parent" })
-        };
-        let node = match raw_node {
-            PNode::Param(i) | PNode::ConstParam(i) => {
-                mapped.push(*args.get(i as usize).ok_or(BuildError::UnsupportedSig { what: "a generic parameter with no argument" })?);
-                continue;
-            }
-            PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: m(ty)?, bits },
-            n @ (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never) => n,
-            PNode::Tuple(l) => PNode::Tuple(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            PNode::Record(s, l) => PNode::Record(s, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            PNode::Union(l) => PNode::Union(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            PNode::Ref(mu, t) => PNode::Ref(mu, m(t)?),
-            PNode::OutRef(t) => PNode::OutRef(m(t)?),
-            PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t)?),
-            PNode::Array(t, n) => PNode::Array(m(t)?, m(n)?),
-            PNode::Slice(t) => PNode::Slice(m(t)?),
-            PNode::Pat(t, l) => PNode::Pat(m(t)?, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            PNode::Adt(key, l) => PNode::Adt(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            PNode::FnDef(key, l) => PNode::FnDef(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            PNode::FnPtr(l, header) => PNode::FnPtr(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?, header),
-            PNode::Closure { owner, ordinal, args } => {
-                PNode::Closure { owner, ordinal, args: map_list_sparse(from, args, &reached, &mapped, ground, &mut list)? }
-            }
-            // A coroutine by identity grounds like a closure: its owner's arguments mapped
-            // (coroutine.rs, the module doc). The checker's in-body form has no identity outside
-            // its body: refused by name, never guessed.
-            PNode::Coroutine { owner, ordinal, args } => {
-                PNode::Coroutine { owner, ordinal, args: map_list_sparse(from, args, &reached, &mapped, ground, &mut list)? }
-            }
-            PNode::Future(e, ..) => match settle {
-                Settle::Instance { own: None, .. } => {
-                    return Err(BuildError::UnsupportedSig {
-                        what: "an async block's future named by its expression (only its identity, `PNode::Coroutine`, crosses a body: coroutine.rs)",
-                    });
+    with alloc = scratch {
+        let mut projections = false;
+        // Collect ONLY the nodes of `from` reachable from `ty`, sorted ascending: every child has a
+        // strictly smaller index than its parent, so mapping `reached` in order visits every child
+        // before its parent in `O(|subtree(ty)| log |subtree(ty)|)` time and `O(|subtree(ty)|)` space.
+        let mut reached = scratch_vec(CapVec::new(), scratch);
+        let mut walk = SparseReach::new_in(scratch);
+        let skip_future_children = matches!(settle, Settle::Written(_) | Settle::Instance { own: Some(_), .. });
+        walk.collect(
+            from,
+            ty,
+            &mut reached,
+            |node| skip_future_children && matches!(node, PNode::Future(..)),
+            "a type index past its table",
+        )?;
+        let mut mapped = scratch_vec(CapVec::with_capacity(reached.len()), scratch);
+        let mut list = scratch_vec(CapVec::new(), scratch);
+        for &at in reached.iter() {
+            let raw_node = from.node(PTy(at)).map_err(malformed)?;
+            if let PNode::Record(s, _) = raw_node {
+                if let Some(names) = from.record_names(s) {
+                    ground.register_record_schema(s, names).map_err(full)?;
                 }
-                // The checker's rule for the ordinal (an async block's among the body's blocks,
-                // an async closure's past `CLOSURE_BASE`), the owner's parameters (or, at an
-                // instance of the body itself, its arguments) the identity's arguments.
-                Settle::Written(body) | Settle::Instance { own: Some(body), .. } => {
-                    let ordinal = blaze_typeck::coroutine_id::coroutine_ordinal(body, e).ok_or(BuildError::Malformed {
-                        what: "a future named by an expression that is neither an async block nor an async closure of its body",
-                    })?;
-                    let params = ground.intern_list(args).map_err(full)?;
-                    mapped.push(crate::coroutine_identity(ground, body.owner, ordinal, params)?);
+            }
+            let m = |t: PTy| -> Result<PTy, BuildError> {
+                mapped.get(reach_index(&reached, t)?).copied()
+                    .ok_or(BuildError::Malformed { what: "a child after its parent" })
+            };
+            let node = match raw_node {
+                PNode::Param(i) | PNode::ConstParam(i) => {
+                    mapped.push(*args.get(u32_to_usize(i)).ok_or(BuildError::UnsupportedSig { what: "a generic parameter with no argument" })?);
                     continue;
                 }
-            },
-            PNode::Alias { trait_, name, args } => {
-                projections |= matches!(settle, Settle::Instance { .. });
-                PNode::Alias { trait_, name, args: map_list_sparse(from, args, &reached, &mapped, ground, &mut list)? }
-            }
-            // An `impl Trait` type is its hidden type at these arguments, the world's answer
-            // (`LayoutFacts::opaque_hidden`; an `async fn`'s is its coroutine, coroutine.rs).
-            // `list` holds the mapped arguments after `map_list_sparse`. Not answered: refused by
-            // name. Copied as written it is kept, revealed when an instance grounds it.
-            PNode::Opaque(key, l) => match settle {
-                Settle::Instance { facts, .. } => {
-                    map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?;
-                    // Asked at GROUND arguments, every projection among them normalized first
-                    // (as the whole type is at the end): the question names its arguments, and
-                    // a projection is no instance's argument (core's `for_each` and its inner
-                    // `fn call<T>(..) -> impl FnMut((), T)` at `T = <I as Iterator>::Item`).
-                    if projections {
-                        for t in list.iter_mut() {
-                            *t = crate::normalize::normalize_ground(ground, *t, facts, scratch)?;
-                        }
+                PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: m(ty)?, bits },
+                n @ (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never) => n,
+                PNode::Tuple(l) => PNode::Tuple(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
+                PNode::Record(s, l) => PNode::Record(s, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
+                PNode::Union(l) => PNode::Union(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
+                PNode::Ref(mu, t) => PNode::Ref(mu, m(t)?),
+                PNode::OutRef(t) => PNode::OutRef(m(t)?),
+                PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t)?),
+                PNode::Array(t, n) => PNode::Array(m(t)?, m(n)?),
+                PNode::Slice(t) => PNode::Slice(m(t)?),
+                PNode::Pat(t, l) => PNode::Pat(m(t)?, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
+                PNode::Adt(key, l) => PNode::Adt(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
+                PNode::FnDef(key, l) => PNode::FnDef(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
+                PNode::FnPtr(l, header) => PNode::FnPtr(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?, header),
+                PNode::Closure { owner, ordinal, args } => {
+                    PNode::Closure { owner, ordinal, args: map_list_sparse(from, args, &reached, &mapped, ground, &mut list)? }
+                }
+                // A coroutine by identity grounds like a closure: its owner's arguments mapped
+                // (coroutine.rs, the module doc). The checker's in-body form has no identity outside
+                // its body: refused by name, never guessed.
+                PNode::Coroutine { owner, ordinal, args } => {
+                    PNode::Coroutine { owner, ordinal, args: map_list_sparse(from, args, &reached, &mapped, ground, &mut list)? }
+                }
+                PNode::Future(e, ..) => match settle {
+                    Settle::Instance { own: None, .. } => {
+                        return Err(BuildError::UnsupportedSig {
+                            what: "an async block's future named by its expression (only its identity, `PNode::Coroutine`, crosses a body: coroutine.rs)",
+                        });
                     }
-                    mapped.push(facts.opaque_hidden(key, &list, ground)?);
-                    continue;
+                    // The checker's rule for the ordinal (an async block's among the body's blocks,
+                    // an async closure's past `CLOSURE_BASE`), the owner's parameters (or, at an
+                    // instance of the body itself, its arguments) the identity's arguments.
+                    Settle::Written(body) | Settle::Instance { own: Some(body), .. } => {
+                        let ordinal = blaze_typeck::coroutine_id::coroutine_ordinal(body, e).ok_or(BuildError::Malformed {
+                            what: "a future named by an expression that is neither an async block nor an async closure of its body",
+                        })?;
+                        let params = ground.intern_list(args).map_err(full)?;
+                        mapped.push(crate::coroutine_identity(ground, body.owner, ordinal, params)?);
+                        continue;
+                    }
+                },
+                PNode::Alias { trait_, name, args } => {
+                    projections |= matches!(settle, Settle::Instance { .. });
+                    PNode::Alias { trait_, name, args: map_list_sparse(from, args, &reached, &mapped, ground, &mut list)? }
                 }
-                Settle::Written(_) => PNode::Opaque(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            },
-            // The predicates' order is by (kind, trait, name), which no argument changes: the
-            // mapped list keeps the one form (`PortableTys::dynamic`).
-            PNode::Dynamic(l) => PNode::Dynamic(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            PNode::ExTrait(key, l) => PNode::ExTrait(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
-            PNode::ExProj { trait_, name, args, term } => {
-                PNode::ExProj { trait_, name, args: map_list_sparse(from, args, &reached, &mapped, ground, &mut list)?, term: m(term)? }
-            }
-            PNode::ExAuto(key) => PNode::ExAuto(key),
-            PNode::Foreign(key) => PNode::Foreign(key),
-            PNode::Infer => return Err(BuildError::Malformed {
-                what: match settle {
-                    Settle::Instance { own: Some(_), .. } => "an inference hole while grounding the checked body's own type",
-                    Settle::Instance { own: None, .. } => "an inference hole while grounding an instance type",
-                    Settle::Written(_) => "an inference hole while copying a checked type as written",
+                // An `impl Trait` type is its hidden type at these arguments, the world's answer
+                // (`LayoutFacts::opaque_hidden`; an `async fn`'s is its coroutine, coroutine.rs).
+                // `list` holds the mapped arguments after `map_list_sparse`. Not answered: refused by
+                // name. Copied as written it is kept, revealed when an instance grounds it.
+                PNode::Opaque(key, l) => match settle {
+                    Settle::Instance { facts, .. } => {
+                        map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?;
+                        // Asked at GROUND arguments, every projection among them normalized first
+                        // (as the whole type is at the end): the question names its arguments, and
+                        // a projection is no instance's argument (core's `for_each` and its inner
+                        // `fn call<T>(..) -> impl FnMut((), T)` at `T = <I as Iterator>::Item`).
+                        if projections {
+                            for t in list.iter_mut() {
+                                *t = crate::normalize::normalize_ground(ground, *t, facts, scratch)?;
+                            }
+                        }
+                        mapped.push(facts.opaque_hidden(key, &list, ground)?);
+                        continue;
+                    }
+                    Settle::Written(_) => PNode::Opaque(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
                 },
-            }),
-            PNode::Error => return Err(BuildError::Malformed {
-                what: match settle {
-                    Settle::Instance { own: Some(_), .. } => "an error type while grounding the checked body's own type",
-                    Settle::Instance { own: None, .. } => "an error type while grounding an instance type",
-                    Settle::Written(_) => "an error type while copying a checked type as written",
-                },
-            }),
-        };
-        mapped.push(ground.intern(node).map_err(full)?);
+                // The predicates' order is by (kind, trait, name), which no argument changes: the
+                // mapped list keeps the one form (`PortableTys::dynamic`).
+                PNode::Dynamic(l) => PNode::Dynamic(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
+                PNode::ExTrait(key, l) => PNode::ExTrait(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
+                PNode::ExProj { trait_, name, args, term } => {
+                    PNode::ExProj { trait_, name, args: map_list_sparse(from, args, &reached, &mapped, ground, &mut list)?, term: m(term)? }
+                }
+                PNode::ExAuto(key) => PNode::ExAuto(key),
+                PNode::Foreign(key) => PNode::Foreign(key),
+                PNode::Infer => return Err(BuildError::Malformed {
+                    what: match settle {
+                        Settle::Instance { own: Some(_), .. } => "an inference hole while grounding the checked body's own type",
+                        Settle::Instance { own: None, .. } => "an inference hole while grounding an instance type",
+                        Settle::Written(_) => "an inference hole while copying a checked type as written",
+                    },
+                }),
+                PNode::Error => return Err(BuildError::Malformed {
+                    what: match settle {
+                        Settle::Instance { own: Some(_), .. } => "an error type while grounding the checked body's own type",
+                        Settle::Instance { own: None, .. } => "an error type while grounding an instance type",
+                        Settle::Written(_) => "an error type while copying a checked type as written",
+                    },
+                }),
+            };
+            mapped.push(ground.intern(node).map_err(full)?);
+        }
+        let top_mapped = *mapped.last().ok_or(BuildError::Malformed { what: "a type index past its table" })?;
+        if let (true, Settle::Instance { facts, .. }) = (projections, settle) {
+            return crate::normalize::normalize_ground(ground, top_mapped, facts, scratch);
+        }
+        Ok(top_mapped)
     }
-    let top_mapped = *mapped.last().ok_or(BuildError::Malformed { what: "a type index past its table" })?;
-    if let (true, Settle::Instance { facts, .. }) = (projections, settle) {
-        return crate::normalize::normalize_ground(ground, top_mapped, facts, scratch);
-    }
-    Ok(top_mapped)
 }
 
 /// The children of `node` (of table `from`), pushed to `out`: the one order a ground type's
 /// tree is written in (here, and blaze-ladder symbols.rs's instance names).
 pub fn each_child(from: PTys<'_>, node: PNode, out: &mut Vec<PTy, Alloc<'_>>) -> Result<(), BuildError> {
+    child_slices(from, node, |children| out.extend_from_slice(children))
+}
+
+pub(crate) fn each_child_cap(
+    from: PTys<'_>, node: PNode, out: &mut CapVec<PTy>,
+) -> Result<(), BuildError> using alloc: Alloc<'_> {
+    child_slices(from, node, |children| {
+        with alloc = alloc { out.extend_from_slice(children); }
+    })
+}
+
+// Preserve the object predicate limit enforced by PTys::children_of.
+fn rpitit_children(
+    from: PTys<'_>, node: PNode, out: &mut CapVec<PTy>,
+) -> Result<(), BuildError> using alloc: Alloc<'_> {
+    if let PNode::Dynamic(list) = node {
+        if u32_to_usize(list.len) > blaze_typeck::MAX_OBJECT_PREDS {
+            return Err(BuildError::Malformed { what: "too many object predicates" });
+        }
+    }
+    each_child_cap(from, node, out)
+}
+
+fn child_slices(from: PTys<'_>, node: PNode, mut emit: impl FnMut(&[PTy])) -> Result<(), BuildError> {
     let malformed = |_| BuildError::Malformed { what: "a list past its table" };
     match node {
         PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnDef(_, l) | PNode::FnPtr(l, _) | PNode::Opaque(_, l) => {
-            out.extend_from_slice(from.list(l).map_err(malformed)?);
+            emit(from.list(l).map_err(malformed)?);
         }
         PNode::Alias { args, .. } | PNode::Closure { args, .. } | PNode::Coroutine { args, .. } => {
-            out.extend_from_slice(from.list(args).map_err(malformed)?)
+            emit(from.list(args).map_err(malformed)?)
         }
-        PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => out.push(t),
+        PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => emit(&[t]),
         PNode::Future(_, o, i) | PNode::Array(o, i) => {
-            out.push(o);
-            out.push(i);
+            emit(&[o, i]);
         }
         PNode::Pat(b, l) => {
-            out.push(b);
-            out.extend_from_slice(from.list(l).map_err(malformed)?);
+            emit(&[b]);
+            emit(from.list(l).map_err(malformed)?);
         }
-        PNode::Dynamic(l) | PNode::ExTrait(_, l) => out.extend_from_slice(from.list(l).map_err(malformed)?),
+        PNode::Dynamic(l) | PNode::ExTrait(_, l) => emit(from.list(l).map_err(malformed)?),
         PNode::ExProj { args, term, .. } => {
-            out.extend_from_slice(from.list(args).map_err(malformed)?);
-            out.push(term);
+            emit(from.list(args).map_err(malformed)?);
+            emit(&[term]);
         }
         PNode::ExAuto(_)
         | PNode::Foreign(_)

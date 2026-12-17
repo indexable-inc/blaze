@@ -98,7 +98,7 @@ pub struct Resolved<A: Allocator> {
 impl<A: Allocator> Resolved<A> {
     /// Returns zero for an unknown ID. Resolution rejects zero addresses.
     pub fn get(&self, id: SymbolId) -> u64 {
-        self.addrs.get(id.0 as usize).copied().unwrap_or(0)
+        self.addrs.get(blaze_own::blaze_int::idx(id.0)).copied().unwrap_or(0)
     }
 }
 

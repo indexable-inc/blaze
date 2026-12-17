@@ -48,7 +48,7 @@ fn signed_grid(magnitude: u128, negative: bool) -> i64 {
 
 /// An integer grid count times an exact binary scale. The product needs at most
 /// 64 + 53 bits, so even a half step beside a large odd count survives until rounding.
-fn to_grid(x: f64, count: i64, plant: impl Planted<UnitsPlant>) -> i64 {
+pub(super) fn to_grid(x: f64, count: i64, plant: impl Planted<UnitsPlant>) -> i64 {
     if x.is_nan() || count == 0 {
         return 0;
     }
@@ -109,7 +109,15 @@ fn from_grid(count: i64, unit: i64) -> f64 {
 #[blaze::pure]
 pub(crate) fn ratio(magnitude: u64, divisor: u64) -> f64 {
     if magnitude == 0 || divisor == 0 || (magnitude <= 1u64 << 53 && divisor <= 1u64 << 53) {
-        return magnitude as f64 / divisor as f64;
+        // Each half converts exactly. The sum is exact through 2^53, and
+        // larger operands here only occur opposite a zero.
+        let float = |value: u64| {
+            let [a, b, c, d, e, f, g, h] = value.to_be_bytes();
+            let hi = u32::from_be_bytes([a, b, c, d]);
+            let lo = u32::from_be_bytes([e, f, g, h]);
+            f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+        };
+        return float(magnitude) / float(divisor);
     }
     // Align the top bits 52 places apart. The quotient is in (2^51, 2^53),
     // so one more shift may be needed. The numerator uses at most 64 + 53 bits.
@@ -126,8 +134,12 @@ pub(crate) fn ratio(magnitude: u64, divisor: u64) -> f64 {
     let q = n / d;
     let twice = (n % d) * 2;
     let rounded = q + u128::from(twice > d || (twice == d && q & 1 != 0));
-    // Both the rounded significand (including a carry) and the scale are exact.
-    rounded as f64 * (1u64 << down) as f64 / (1u128 << up) as f64
+    // The rounded significand is in [2^52, 2^53]. Add it to the biased
+    // exponent minus one so the implicit bit and any carry adjust the exponent.
+    let [a, b, c, d, e, f, g, h, ..] = rounded.to_le_bytes();
+    let significand = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let exponent = 1022 + down - up;
+    f64::from_bits((u64::from(exponent) << 52) + significand)
 }
 
 /// A length: a whole number of nanometres (see the crate's doc for why).

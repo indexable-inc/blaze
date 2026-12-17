@@ -23,9 +23,10 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_ids::Hasher;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, String, Vec, cap::Vec as CapVec};
 use blaze_typeck::{AdtKind, ItemKey, PNode, PTy, PTys};
 
+use crate::guarded::{Guarded, guard};
 use crate::schema_hash::{SchemaFacts, SchemaHashError, hash_type_schema};
 
 /// BLAKE3 derive-key domain for canonical module-qualified type path hashes.
@@ -459,14 +460,16 @@ pub struct HotSchemaDiff<A: Allocator> {
 fn field_index<'a, 's, A: Allocator>(
     schema: &'s HotTypeSchema<A>,
     alloc: Alloc<'a>,
-) -> Result<Vec<(&'s str, usize), Alloc<'a>>, HotSchemaError> {
-    let mut names = Vec::new_in(alloc);
-    names.try_reserve(schema.fields.len()).map_err(|_| HotSchemaError::Alloc)?;
-    for (index, field) in schema.fields.as_slice().iter().enumerate() {
-        names.try_push((field.name.as_str(), index)).map_err(|_| HotSchemaError::Alloc)?;
+) -> Result<Guarded<'a, CapVec<(&'s str, usize)>>, HotSchemaError> {
+    let mut names = guard(CapVec::new(), alloc);
+    with alloc = alloc {
+        names.0.try_reserve(schema.fields.len()).map_err(|_| HotSchemaError::Alloc)?;
+        for (index, field) in schema.fields.as_slice().iter().enumerate() {
+            names.0.try_push((field.name.as_str(), index)).map_err(|_| HotSchemaError::Alloc)?;
+        }
     }
-    names.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
-    if names.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
+    names.0.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
+    if names.0.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
         return Err(HotSchemaError::LayoutFailed { what: "duplicate field name" });
     }
     Ok(names)
@@ -511,8 +514,8 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
             .try_push_str(nf.name.as_str())
             .map_err(|_| HotSchemaError::Alloc)?;
 
-        if let Ok(pos) = old_names.as_slice().binary_search_by(|entry| entry.0.cmp(nf.name.as_str())) {
-            let &(_, old_index) = old_names.as_slice().get(pos)
+        if let Ok(pos) = old_names.0.as_slice().binary_search_by(|entry| entry.0.cmp(nf.name.as_str())) {
+            let &(_, old_index) = old_names.0.as_slice().get(pos)
                 .ok_or(HotSchemaError::LayoutFailed { what: "invalid name index" })?;
             let of = old.fields.as_slice().get(old_index)
                 .ok_or(HotSchemaError::LayoutFailed { what: "invalid field index" })?;
@@ -570,7 +573,7 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
     }
 
     for of in old.fields.as_slice() {
-        if new_names.as_slice().binary_search_by(|entry| entry.0.cmp(of.name.as_str())).is_err() {
+        if new_names.0.as_slice().binary_search_by(|entry| entry.0.cmp(of.name.as_str())).is_err() {
             any_change = true;
             let mut dname = String::new_in(alloc);
             dname

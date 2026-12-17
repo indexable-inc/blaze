@@ -2,7 +2,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, cap::Vec};
 use blaze_typeck::{Def, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PTys, PortableTys, UnOp};
 
 use super::{BuildError, Lower, ground, ix, malformed};
@@ -90,11 +90,23 @@ fn all_fields_trivial<A: Allocator + Copy>(
     tys: PTys<'_>,
     ty: PTy,
     no_drop: bool,
-    mut adt_is_copy: Option<&mut dyn FnMut(PTy) -> bool>,
+    adt_is_copy: Option<&mut dyn FnMut(PTy) -> bool>,
     alloc: A,
 ) -> Result<bool, BuildError> {
-    let mut work = Vec::new_in(alloc);
-    let mut visited = Vec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() {
+        trivial_fields(tys, ty, no_drop, adt_is_copy)
+    }
+}
+
+fn trivial_fields(
+    tys: PTys<'_>,
+    ty: PTy,
+    no_drop: bool,
+    mut adt_is_copy: Option<&mut dyn FnMut(PTy) -> bool>,
+) -> Result<bool, BuildError> using alloc: Alloc<'_> {
+    let mut work = super::scratch(Vec::new(), alloc);
+    let mut visited = super::scratch(Vec::new(), alloc);
     let mut next = Some(ty);
     while let Some(ty) = next.take().or_else(|| work.pop()) {
         let node = tys.node(ty).map_err(|_| malformed("an AIR Copy or drop type"))?;
@@ -181,13 +193,19 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
     }
 
     pub(super) fn contains_interior_mut(&self, ty: PTy) -> Result<bool, BuildError> {
+        with alloc = self.air.1 {
+            self.check_interior_mut(ty)
+        }
+    }
+
+    fn check_interior_mut(&self, ty: PTy) -> Result<bool, BuildError> using alloc: Alloc<'_> {
         let scratch = self.subst.scratch;
         // Keep field instantiation local to this query. The overlay preserves the ground ids.
         let mut types = PortableTys::over(self.subst.ground, scratch)
             .map_err(|_| malformed("an AIR interior mutability type table"))?;
         let facts = self.adts.facts();
-        let mut work = Vec::new_in(self.backing);
-        let mut visited = Vec::new_in(self.backing);
+        let mut work = super::scratch(Vec::new(), alloc);
+        let mut visited = super::scratch(Vec::new(), alloc);
         work.push(ty);
         while let Some(ty) = work.pop() {
             match visited.binary_search(&ty) {
@@ -213,8 +231,7 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                     if args.len() != generics {
                         return Err(malformed("AIR ADT generic argument count"));
                     }
-                    let mut owned_args = Vec::new_in(self.backing);
-                    owned_args.extend_from_slice(args);
+                    let owned_args = super::scratch(Vec::from_slice(args), alloc);
                     for (i, field) in adt.fields.iter().enumerate() {
                         let i = ix(i)?;
                         work.push(ground(adt.types, field.ty, &owned_args, &mut types, scratch, facts)
@@ -224,8 +241,7 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                 PNode::Closure { owner, ordinal, args } => {
                     let closure = facts.closure(owner, ordinal).ok_or(malformed("AIR closure fields"))?;
                     let args = view.list(args).map_err(|_| malformed("AIR closure arguments"))?;
-                    let mut owned_args = Vec::new_in(self.backing);
-                    owned_args.extend_from_slice(args);
+                    let owned_args = super::scratch(Vec::from_slice(args), alloc);
                     work.push(ground(closure.types, closure.env, &owned_args, &mut types, scratch, facts)?);
                 }
                 PNode::Future(_, _, interior) => work.push(interior),
@@ -233,8 +249,7 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                     let coroutine = facts.coroutine(owner, ordinal)
                         .ok_or(malformed("AIR coroutine captures"))?;
                     let args = view.list(args).map_err(|_| malformed("AIR coroutine arguments"))?;
-                    let mut owned_args = Vec::new_in(self.backing);
-                    owned_args.extend_from_slice(args);
+                    let owned_args = super::scratch(Vec::from_slice(args), alloc);
                     work.push(ground(coroutine.types, coroutine.env, &owned_args, &mut types, scratch, facts)?);
                 }
                 PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)

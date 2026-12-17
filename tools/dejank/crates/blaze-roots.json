@@ -81,6 +81,7 @@
     "H232 (#4094) aligned glob range parsing with blaze-glob for POSIX classes. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
     "H262 reviewed source only. Root listings sort by root, path and sight before hashing. Directory validation rejects unordered names and duplicates. The unsafe_code forbid remains intact. No compilation or tests ran.",
     "H292 reviewed source through #4144, including tests in src. The blaze_glob calls match their signatures. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
-    "H325 reviewed production source through #4160 against all six safety rules. Replaced ten is_some_and calls with map_or(false, ...), checked mount and read-list lookups, and kept the refused row alongside the full list. The unsafe_code forbid remains intact. No requested Stage-0 calls remain. No compilation or tests ran."
+    "H325 reviewed production source through #4160 against all six safety rules. Replaced ten is_some_and calls with map_or(false, ...), checked mount and read-list lookups, and kept the refused row alongside the full list. The unsafe_code forbid remains intact. No requested Stage-0 calls remain. No compilation or tests ran.",
+    "H353 reviewed production source only. Removed the private vector type requirement from push_segments in path.rs and adapted mounts.rs. Both public APIs still write directly into caller-owned buffers. No private vector allocation or numeric or pointer cast required migration. No compilation or tests ran."
   ]
 }

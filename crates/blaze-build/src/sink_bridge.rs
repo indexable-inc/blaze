@@ -11,6 +11,7 @@ use blaze_lir::builder::{FuncSink, LirSink, Sink};
 use blaze_lir::func::{Conv, LirTables, LirTablesView, NONE, SigId, SlotId, SlotRec};
 use blaze_lir::op::{Field, Layout};
 use blaze_lir::{Block, BlockKind, BuildError, Flags, Op, Ty, Value, Verified, View};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::{CompactVec, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_tier::{Arch, Machine, Names};
@@ -444,7 +445,7 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
             if matches!(op, Op::Call | Op::TailCall)
                 && journal.cold_blocks.as_slice().binary_search(&self.current.0).is_err()
             {
-                let Some(callee) = extra.first().and_then(|&id| tables.refs.get(id as usize)) else {
+                let Some(callee) = extra.first().and_then(|&id| tables.refs.get(idx(id))) else {
                     self.error = Some(BuildError::Operand { op, rule: "invalid direct callee" });
                     return;
                 };

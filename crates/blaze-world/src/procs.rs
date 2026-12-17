@@ -405,8 +405,16 @@ pub fn register_macro_crates_with_probes<'u, A: core::alloc::Allocator + Copy>(
     let git_folders = git_folders(modules)?;
     let locked = LockedPackages::of(lock);
     let mut made = Registered { keys: Vec::new(), unregistered: Vec::new() };
-    let mut pins = blaze_own::Vec::<Option<blaze_own::String<A>>, A>::with_capacity_in(lock.packages.len(), alloc);
-    pins.resize_with(lock.packages.len(), || None);
+    let scratch = Erased::new(alloc);
+    let cap = scratch.handle();
+    let slots = with alloc = cap {
+        blaze_own::cap::Vec::try_from_elem(None::<blaze_own::String<A>>, lock.packages.len())
+    };
+    let slots = slots.map_err(|error| ProcsError::Store {
+        at: modules.to_path_buf(),
+        error: io::Error::new(io::ErrorKind::OutOfMemory, error),
+    })?;
+    let mut pins = LinearGuard::new(slots, move |values| values.drop_with(cap));
     for (index, unit) in crates {
         // A path package's files as they are now, from the folder `path_dir` gives.
         let path_files = |id: LockId| {
@@ -425,8 +433,7 @@ pub fn register_macro_crates_with_probes<'u, A: core::alloc::Allocator + Copy>(
             let identity = identity.with_unit_features(lock, graph, unit.package, |id| {
                 pins.as_slice().get(id.index())?.as_ref().map(|pin| pin.as_str())
             }, alloc)?;
-            let scratch = Erased::new(alloc);
-            let needs_probes = with alloc = scratch.handle() { needs_dep_probes(graph, unit) };
+            let needs_probes = with alloc = cap { needs_dep_probes(graph, unit) };
             match needs_probes {
                 Some(false) => Ok(identity),
                 Some(true) => match probes_hex {

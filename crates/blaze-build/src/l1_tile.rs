@@ -31,7 +31,7 @@ impl Slab {
 
     #[inline]
     fn take(&self, layout: Layout) -> Option<NonNull<[u8]>> {
-        let base = self.base.as_ptr() as usize;
+        let base = self.base.as_ptr().addr();
         let cursor = base.checked_add(self.used.get())?;
         let mask = layout.align() - 1;
         let start = (cursor.checked_add(mask)? & !mask).checked_sub(base)?;

@@ -87,7 +87,7 @@ impl<'a, T> ScopeVec<'a, T> {
             values.drop_with(alloc);
         }
         let values = Vec::try_with_capacity(count)?;
-        Ok(Self(LinearGuard::new((values, alloc), release::<T> as for<'b> fn((Vec<T>, Alloc<'b>)))))
+        Ok(Self(LinearGuard::new((values, alloc), release::<T>)))
     }
 }
 

@@ -21,6 +21,7 @@ use blaze_ids::{ContentId, b3};
 use blaze_typeck::ItemKey;
 
 use super::{CrateIdx, LocalItemIdx, ShardItem, WorldFnId, WorldItemId, word};
+use crate::u32_to_usize;
 
 pub const HEADER_SIZE: usize = 256;
 const MAGIC: [u8; 8] = *b"BZRW01\0\0";
@@ -51,7 +52,15 @@ const SECTIONS: [(Section, u32); 6] =
 
 impl Section {
     const fn descriptor(self) -> usize {
-        DIRECTORY + self as usize * 8
+        let ordinal = match self {
+            Crates => 0,
+            Symbols => 1,
+            Impls => 2,
+            Heads => 3,
+            Bodies => 4,
+            Code => 5,
+        };
+        DIRECTORY + ordinal * 8
     }
 
     // Widen before multiplying untrusted counts, even on 32-bit hosts.
@@ -244,7 +253,7 @@ fn bucket(hash: u64, count: u32) -> usize {
 
 fn slot(hash: u64, pilot: u32, count: u32) -> usize {
     if pilot & DIRECT != 0 {
-        return (pilot & !DIRECT) as usize;
+        return u32_to_usize(pilot & !DIRECT);
     }
     let salt = (u64::from(pilot) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     bucket(mix(hash ^ salt), count)
@@ -266,7 +275,7 @@ fn grow<A: Allocator + Copy>(out: &mut Vec<u8, A>, len: usize) -> Result<usize, 
     let start = out.len();
     let end = start.checked_add(len).ok_or(TooLarge)?;
     narrow(end)?;
-    if end > isize::MAX as usize {
+    if isize::try_from(end).is_err() {
         return Err(TooLarge);
     }
     out.resize(end, 0);
@@ -308,10 +317,12 @@ impl RelocWorldWriter<'_> {
             write_at(out, at, &entry.head.key.0.to_le_bytes())?;
             write_at(out, at + 16, &entry.head.content_hash.to_le_bytes())?;
         }
-        ids.sort_unstable_by_key(|&id| self.items.get(id as usize).map(|entry| entry.head.key.0));
+        ids.sort_unstable_by_key(|&id| {
+            self.items.get(u32_to_usize(id)).map(|entry| entry.head.key.0)
+        });
         let mut previous = None;
         for (i, &id) in ids.iter().enumerate() {
-            let key = self.items.get(id as usize).ok_or(Bounds)?.head.key;
+            let key = self.items.get(u32_to_usize(id)).ok_or(Bounds)?.head.key;
             if previous == Some(key) {
                 return Err(InvalidTable("duplicate item key"));
             }
@@ -331,7 +342,7 @@ impl RelocWorldWriter<'_> {
         owners.try_reserve_exact(n).map_err(|_| TooLarge)?;
         owners.resize(n, u32::MAX);
         for (i, symbol) in self.symbols.iter().enumerate() {
-            if symbol.item.0 as usize >= self.items.len() {
+            if u32_to_usize(symbol.item.0) >= self.items.len() {
                 return Err(InvalidTable("symbol item"));
             }
             members.push((0u64, narrow(i)?));
@@ -343,7 +354,7 @@ impl RelocWorldWriter<'_> {
             groups.clear();
             out.get_mut(pilots..pilots + 4 * n).ok_or(Bounds)?.fill(0);
             for (hash, id) in &mut members {
-                let s = self.symbols.get(*id as usize).ok_or(Bounds)?;
+                let s = self.symbols.get(u32_to_usize(*id)).ok_or(Bounds)?;
                 *hash = symbol_hash(s.parent_mod, s.name_sym, s.ns, seed);
             }
             members.sort_unstable();
@@ -361,7 +372,9 @@ impl RelocWorldWriter<'_> {
                         // can otherwise force early retries and mask a duplicate.
                         if seed == 0 {
                             let key = |id: u32| {
-                                self.symbols.get(id as usize).map(|s| (s.parent_mod, s.name_sym, s.ns))
+                                self.symbols
+                                    .get(u32_to_usize(id))
+                                    .map(|s| (s.parent_mod, s.name_sym, s.ns))
                             };
                             members.sort_unstable_by_key(|&(_, id)| key(id));
                             let mut pairs = members.iter().zip(members.iter().skip(1));
@@ -381,7 +394,7 @@ impl RelocWorldWriter<'_> {
             let mut free = 0;
             for &(core::cmp::Reverse(len), first) in &groups {
                 let end = first.checked_add(len).ok_or(TooLarge)?;
-                let group = members.get(first as usize..end as usize).ok_or(Bounds)?;
+                let group = members.get(u32_to_usize(first)..u32_to_usize(end)).ok_or(Bounds)?;
                 let &(hash, id) = group.first().ok_or(Bounds)?;
                 let b = bucket(hash, count);
                 let pilot = if len == 1 {
@@ -419,7 +432,7 @@ impl RelocWorldWriter<'_> {
             }
             write_at(out, base + 8, &seed.to_le_bytes())?;
             for (i, &owner) in owners.iter().enumerate() {
-                let s = self.symbols.get(owner as usize).ok_or(Bounds)?;
+                let s = self.symbols.get(u32_to_usize(owner)).ok_or(Bounds)?;
                 let at = pilots + n * 4 + i * 16;
                 write_word(out, at, s.parent_mod)?;
                 write_word(out, at + 4, s.name_sym)?;
@@ -432,7 +445,7 @@ impl RelocWorldWriter<'_> {
     }
 
     fn impl_key(&self, id: u32) -> Option<(u32, u32)> {
-        let row = self.impls.get(id as usize)?;
+        let row = self.impls.get(u32_to_usize(id))?;
         Some((row.trait_id, row.self_head_key))
     }
 
@@ -447,7 +460,7 @@ impl RelocWorldWriter<'_> {
         let mut bodies = Bodies.table_len(items, 0);
         let mut code = Code.table_len(narrow(self.code.len())?, 0);
         let add = |total: &mut u64, bytes: &[u8]| -> Result<(), RelocError> {
-            *total = total.checked_add(bytes.len() as u64).ok_or(TooLarge)?;
+            *total = total.checked_add(u64::from(narrow(bytes.len())?)).ok_or(TooLarge)?;
             Ok(())
         };
         for krate in self.crates {
@@ -463,12 +476,12 @@ impl RelocWorldWriter<'_> {
             add(&mut code, entry.code)?;
             add(&mut code, entry.relocations)?;
         }
-        let mut end = HEADER_SIZE as u64;
+        let mut end = u64::from(narrow(HEADER_SIZE)?);
         for len in [crates, symbols, impls, heads, bodies, code] {
             end = end.checked_add(end.wrapping_neg() & 7)
                 .and_then(|aligned| aligned.checked_add(len))
                 .ok_or(TooLarge)?;
-            if end > u64::from(u32::MAX) || end > isize::MAX as u64 {
+            if end > u64::from(u32::MAX) || isize::try_from(end).is_err() {
                 return Err(TooLarge);
             }
         }
@@ -482,7 +495,7 @@ impl RelocWorldWriter<'_> {
     ) -> Result<(), RelocError> {
         let start = table(out, self.impls.len(), 16, 8)?;
         for (i, row) in self.impls.iter().enumerate() {
-            if (row.header_off_and_flags >> 6) as usize >= self.items.len() {
+            if u32_to_usize(row.header_off_and_flags >> 6) >= self.items.len() {
                 return Err(InvalidTable("impl header"));
             }
             let at = start + 8 + i * 16;
@@ -615,7 +628,7 @@ impl RelocWorldWriter<'_> {
         bodies: bool,
     ) -> Result<(), RelocError> {
         let start = table(out, self.items.len(), 4, 8)?;
-        let rows = word(out, Symbols.descriptor()) as usize + 16;
+        let rows = u32_to_usize(word(out, Symbols.descriptor())) + 16;
         for (i, item) in self.items.iter().enumerate() {
             let off = narrow(out.len() - start)?;
             write_word(out, start + 4 + i * 4, off)?;
@@ -668,20 +681,20 @@ fn row(bytes: &[u8], id: u32, prefix: usize, width: usize) -> Option<&[u8]> {
     if id >= word(bytes, 0) {
         return None;
     }
-    let at = prefix.checked_add((id as usize).checked_mul(width)?)?;
+    let at = prefix.checked_add(u32_to_usize(id).checked_mul(width)?)?;
     bytes.get(at..at.checked_add(width)?)
 }
 
 fn span(bytes: &[u8], off: u32, len: u32) -> Option<&[u8]> {
-    bytes.get(off as usize..off.checked_add(len)? as usize)
+    bytes.get(u32_to_usize(off)..u32_to_usize(off.checked_add(len)?))
 }
 
 fn blob(bytes: &[u8], id: WorldItemId) -> Option<&[u8]> {
     if id.0 >= word(bytes, 0) {
         return None;
     }
-    let at = 4 + id.0 as usize * 4;
-    bytes.get(word(bytes, at) as usize..word(bytes, at + 4) as usize)
+    let at = 4 + u32_to_usize(id.0) * 4;
+    bytes.get(u32_to_usize(word(bytes, at))..u32_to_usize(word(bytes, at + 4)))
 }
 
 impl<'a> VerifiedRelocWorld<'a> {
@@ -740,14 +753,15 @@ impl<'a> VerifiedRelocWorld<'a> {
         let mut end = HEADER_SIZE;
         for (kind, minimum) in SECTIONS {
             let r = range(bytes, kind.descriptor());
-            let off = r.offset as usize;
+            let off = usize::try_from(r.offset).map_err(|_| Bounds)?;
             if off % 8 != 0 {
                 return Err(RelocError::Misaligned);
             }
             if off < end {
                 return Err(RelocError::Overlap);
             }
-            let next = r.offset.checked_add(r.len).ok_or(Bounds)? as usize;
+            let next = usize::try_from(r.offset.checked_add(r.len).ok_or(Bounds)?)
+                .map_err(|_| Bounds)?;
             if next > bytes.len() || r.len < minimum {
                 return Err(Bounds);
             }
@@ -766,22 +780,22 @@ impl<'a> VerifiedRelocWorld<'a> {
         let impls = section(bytes, Impls);
         let code = section(bytes, Code);
         let items = word(symbols, 0);
-        if Crates.table_len(word(crates, 0), 0) > crates.len() as u64 {
+        if Crates.table_len(word(crates, 0), 0) > u64::from(narrow(crates.len())?) {
             return Err(InvalidTable("crates"));
         }
-        if Symbols.table_len(items, word(symbols, 4)) != symbols.len() as u64 {
+        if Symbols.table_len(items, word(symbols, 4)) != u64::from(narrow(symbols.len())?) {
             return Err(InvalidTable("symbols"));
         }
-        if Impls.table_len(word(impls, 0), word(impls, 4)) != impls.len() as u64 {
+        if Impls.table_len(word(impls, 0), word(impls, 4)) != u64::from(narrow(impls.len())?) {
             return Err(InvalidTable("impls"));
         }
         for i in [Heads, Bodies] {
             let data = section(bytes, i);
-            if word(data, 0) != items || i.table_len(items, 0) > data.len() as u64 {
+            if word(data, 0) != items || i.table_len(items, 0) > u64::from(narrow(data.len())?) {
                 return Err(InvalidTable("blob directory"));
             }
         }
-        if Code.table_len(word(code, 0), 0) > code.len() as u64 {
+        if Code.table_len(word(code, 0), 0) > u64::from(narrow(code.len())?) {
             return Err(InvalidTable("code index"));
         }
         Ok(Self { bytes })
@@ -805,7 +819,7 @@ impl<'a> VerifiedRelocWorld<'a> {
         let mut name = 4 + word(crates, 0) * 52;
         let mut item = 0u32;
         for i in 0..word(crates, 0) {
-            let at = 4 + i as usize * 52;
+            let at = 4 + u32_to_usize(i) * 52;
             if word(crates, at) != i
                 || word(crates, at + 4) != name
                 || word(crates, at + 44) != item
@@ -815,13 +829,14 @@ impl<'a> VerifiedRelocWorld<'a> {
             name = name.checked_add(word(crates, at + 8)).ok_or(Bounds)?;
             item = item.checked_add(word(crates, at + 48)).ok_or(Bounds)?;
         }
-        if name as usize != crates.len() || item != n {
+        if name != narrow(crates.len())? || item != n {
             return Err(InvalidTable("crate spans"));
         }
         // Strict key order over n in-range ordinals proves a permutation.
         let mut previous = None;
-        for i in 0..n as usize {
-            let id = word(s, 16 + n as usize * 44 + i * 4);
+        let items = u32_to_usize(n);
+        for i in 0..items {
+            let id = word(s, 16 + items * 44 + i * 4);
             let identity = self.identity(id).ok_or(InvalidTable("key ordinal"))?;
             let key = u128::from_le_bytes(field(identity, 0));
             if previous.map_or(false, |k| k >= key) {
@@ -829,14 +844,15 @@ impl<'a> VerifiedRelocWorld<'a> {
             }
             previous = Some(key);
         }
-        let pilots = 16 + n as usize * 48;
+        let pilots = 16 + items * 48;
         let count = word(s, 4);
-        for i in 0..count as usize {
+        let slots = u32_to_usize(count);
+        for i in 0..slots {
             let pilot = word(s, pilots + i * 4);
             if pilot & DIRECT != 0 && pilot & !DIRECT >= count {
                 return Err(InvalidTable("direct pilot"));
             }
-            let at = pilots + count as usize * 4 + i * 16;
+            let at = pilots + slots * 4 + i * 16;
             let ns = u8::try_from(word(s, at + 8)).map_err(|_| InvalidTable("namespace"))?;
             if word(s, at + 12) >= n
                 || self.symbol_slot(word(s, at), word(s, at + 4), ns) != Some(at)
@@ -847,10 +863,10 @@ impl<'a> VerifiedRelocWorld<'a> {
         self.check_impls(n)?;
         for i in [Heads, Bodies] {
             let data = section(self.bytes, i);
-            if word(data, 4) != 8 + 4 * n || word(data, 4 + n as usize * 4) as usize != data.len() {
+            if word(data, 4) != 8 + 4 * n || word(data, 4 + items * 4) != narrow(data.len())? {
                 return Err(InvalidTable("blob bounds"));
             }
-            for j in 0..n as usize {
+            for j in 0..items {
                 let start = word(data, 4 + j * 4);
                 let end = word(data, 8 + j * 4);
                 let off = word(s, 16 + j * 12 + if i == Heads { 4 } else { 8 });
@@ -869,7 +885,7 @@ impl<'a> VerifiedRelocWorld<'a> {
             }
             next = r.reloc_off.checked_add(r.reloc_len).ok_or(Bounds)?;
         }
-        if next as usize != code.len() {
+        if next != narrow(code.len())? {
             return Err(InvalidTable("code length"));
         }
         Ok(())
@@ -878,8 +894,8 @@ impl<'a> VerifiedRelocWorld<'a> {
     fn check_impls(&self, items: u32) -> Result<(), RelocError> {
         let b = section(self.bytes, Impls);
         let count = word(b, 0);
-        let groups = word(b, 4) as usize;
-        let dir = 8 + count as usize * 16;
+        let groups = u32_to_usize(word(b, 4));
+        let dir = 8 + u32_to_usize(count) * 16;
         let postings = dir + groups * 16;
         let mut previous = None;
         let mut next = 0u32;
@@ -897,7 +913,7 @@ impl<'a> VerifiedRelocWorld<'a> {
             previous = Some(key);
             let mut last = None;
             for j in next..next + len {
-                let id = word(b, postings + j as usize * 4);
+                let id = word(b, postings + u32_to_usize(j) * 4);
                 let r = self.impl_row(id).ok_or(InvalidTable("impl ordinal"))?;
                 if last.map_or(false, |k| k >= id)
                     || (r.trait_id, r.self_head_key) != key
@@ -977,7 +993,7 @@ impl<'a> VerifiedRelocWorld<'a> {
 
     fn identity(&self, id: u32) -> Option<&'a [u8]> {
         let s = self.symbols();
-        row(s, id, 16 + word(s, 0) as usize * 12, 32)
+        row(s, id, 16 + u32_to_usize(word(s, 0)) * 12, 32)
     }
 
     pub fn item(&self, id: WorldItemId) -> Option<ShardItem<'a>> {
@@ -991,7 +1007,7 @@ impl<'a> VerifiedRelocWorld<'a> {
 
     pub fn lookup_item(&self, key: ItemKey) -> Option<WorldItemId> {
         let s = self.symbols();
-        let n = word(s, 0) as usize;
+        let n = u32_to_usize(word(s, 0));
         let order = 16 + n * 44;
         let mut lo = 0;
         let mut hi = n;
@@ -1015,13 +1031,14 @@ impl<'a> VerifiedRelocWorld<'a> {
             return None;
         }
         let hash = symbol_hash(parent, name, ns, u64::from_le_bytes(field(s, 8)));
-        let pilots = 16 + word(s, 0) as usize * 48;
+        let pilots = 16 + u32_to_usize(word(s, 0)) * 48;
         let pilot = word(s, pilots + 4 * bucket(hash, count));
         let index = slot(hash, pilot, count);
-        if index >= count as usize {
+        let slots = u32_to_usize(count);
+        if index >= slots {
             return None;
         }
-        Some(pilots + count as usize * 4 + index * 16)
+        Some(pilots + slots * 4 + index * 16)
     }
 
     pub fn lookup_symbol(&self, parent: u32, name: u32, ns: u8) -> Option<WorldItemId> {
@@ -1047,8 +1064,8 @@ impl<'a> VerifiedRelocWorld<'a> {
     /// for blanket candidates, as in the type checker's ImplTree.
     pub fn impl_postings(&self, trait_id: u32, self_head_key: u32) -> &'a [u8] {
         let b = section(self.bytes, Impls);
-        let dir = 8 + word(b, 0) as usize * 16;
-        let count = word(b, 4) as usize;
+        let dir = 8 + u32_to_usize(word(b, 0)) * 16;
+        let count = u32_to_usize(word(b, 4));
         let mut lo = 0;
         let mut hi = count;
         while lo < hi {
@@ -1059,8 +1076,9 @@ impl<'a> VerifiedRelocWorld<'a> {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => {
-                    let start = dir + count * 16 + word(b, at + 8) as usize * 4;
-                    return b.get(start..start + word(b, at + 12) as usize * 4).unwrap_or_default();
+                    let start = dir + count * 16 + u32_to_usize(word(b, at + 8)) * 4;
+                    let len = u32_to_usize(word(b, at + 12)) * 4;
+                    return b.get(start..start + len).unwrap_or_default();
                 }
             }
         }

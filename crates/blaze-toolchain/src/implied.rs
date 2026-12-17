@@ -55,7 +55,8 @@ pub enum ImplicitSysroot {
 }
 
 impl ImplicitSysroot {
-    pub(crate) const fn byte(self) -> u8 {
+    /// Stable sysroot tag shared by the manifest and world keys.
+    pub const fn byte(self) -> u8 {
         match self {
             ImplicitSysroot::None => 1,
             ImplicitSysroot::Core => 2,
@@ -725,7 +726,7 @@ using alloc: Alloc<'a> {
         file.drop_with(alloc);
     }
     let owned_refusal = |file: ThinStr, why: ImpliedRefused<'t>| {
-        CrateRefused { file: LinearGuard::new((file, alloc), release_path as for<'b> fn(ErrorPath<'b>)), why }
+        CrateRefused { file: LinearGuard::new((file, alloc), release_path), why }
     };
     // Keep the path even if indexing it failed for lack of memory.
     let refused = |file: &ThinStr, why: ImpliedRefused<'t>| {

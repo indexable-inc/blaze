@@ -116,6 +116,7 @@ use core::fmt;
 use alloc::alloc::Global;
 
 use blaze_lir::VerifyError;
+pub(crate) use blaze_own::blaze_int::idx as u32_to_usize;
 use blaze_typeck::{
     Adt, BodyView, Checked, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Mutbl, PTy, PTys,
     PatId, PortableTys,
@@ -978,7 +979,15 @@ impl Abi {
     ];
 
     pub const fn to_byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Rust => 0,
+            Self::C => 1,
+            Self::RustCall => 2,
+            Self::SysV64 => 3,
+            Self::Win64 => 4,
+            Self::Aapcs => 5,
+            Self::RustCold => 6,
+        }
     }
 
     pub const fn from_byte(byte: u8) -> Option<Self> {

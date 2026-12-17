@@ -30,6 +30,7 @@ use core::alloc::Allocator;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, RefKind};
 use blaze_lir::{Block, BuildError, Builder, Flags, Full, IntCond, Op, Ty, Value, VerifiedFunc};
+use blaze_own::blaze_int::Cast;
 
 use super::NO_MEMORY_TRAP;
 
@@ -178,7 +179,7 @@ pub fn getter<A: Allocator + Clone>(alloc: A) -> Result<VerifiedFunc<A>, BuildEr
     let one = b.iconst(Ty::I64, 1);
     let two = b.iconst(Ty::I64, 2);
     let eight = b.iconst(Ty::I64, 8);
-    let head = b.iconst(Ty::I64, TABLE_SLOTS as u128);
+    let head = b.iconst(Ty::I64, u128::from_le_bytes(i128::from(TABLE_SLOTS).to_le_bytes()));
     let none = b.icmp(IntCond::Eq, table, null);
     b.br(Flags::EXPECT_FALSE, none, (fresh, &[]), (have, &[]));
 
@@ -258,7 +259,7 @@ pub fn getter<A: Allocator + Clone>(alloc: A) -> Result<VerifiedFunc<A>, BuildEr
     // make: the thread's first touch of `index`: a copy from its row.
     b.begin(make);
     let vars = b.load(Ty::PTR, Flags::NONE, desc, DESC_VARS, at8);
-    let row_bytes = b.iconst(Ty::I64, ROW_BYTES as u128);
+    let row_bytes = b.iconst(Ty::I64, Cast::<usize, u128>::widen(ROW_BYTES));
     let row_off = b.binary(Op::Mul, Flags::NONE, index, row_bytes);
     let row = b.ptr_add(Flags::NONE, vars, row_off);
     let size = b.load(Ty::I64, Flags::NONE, row, ROW_SIZE, at8);
@@ -358,7 +359,7 @@ pub fn ender<A: Allocator + Clone>(alloc: A) -> Result<VerifiedFunc<A>, BuildErr
 
     b.begin(visit);
     let eight = b.iconst(Ty::I64, 8);
-    let head = b.iconst(Ty::I64, TABLE_SLOTS as u128);
+    let head = b.iconst(Ty::I64, u128::from_le_bytes(i128::from(TABLE_SLOTS).to_le_bytes()));
     let i_bytes = b.binary(Op::Mul, Flags::NONE, i, eight);
     let off = b.binary(Op::Add, Flags::NONE, head, i_bytes);
     let slot_at = b.ptr_add(Flags::NONE, t, off);

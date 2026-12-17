@@ -16,7 +16,9 @@ use blaze_flow::flow::{
 };
 use blaze_flow::moves::{self, DropKind, Inits};
 use blaze_flow::record::Plant;
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased};
+use blaze_own::cap::Vec;
+use crate::guarded::{Guarded, guard, scratch};
 use blaze_typeck::{AdtKind, PNode, PTy};
 
 use crate::layout::{LayoutCx, Layouts, Variants};
@@ -69,13 +71,29 @@ struct Variant {
 }
 
 pub(crate) struct DropAnalysis<A: Allocator> {
-    states: Vec<State, A>,
-    obligations: Vec<LinearObligation, A>,
-    linear_violations: Vec<LinearViolation, A>,
-    steps: Vec<DropStep, A>,
-    variants: Vec<VariantDrop, A>,
-    flags: Vec<PlaceId, A>,
-    affected: Vec<Range, A>,
+    alloc: A,
+    states: Vec<State>,
+    obligations: Vec<LinearObligation>,
+    linear_violations: Vec<LinearViolation>,
+    steps: Vec<DropStep>,
+    variants: Vec<VariantDrop>,
+    flags: Vec<PlaceId>,
+    affected: Vec<Range>,
+}
+
+impl<A: Allocator> Drop for DropAnalysis<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.states.clear_and_free();
+            self.obligations.clear_and_free();
+            self.linear_violations.clear_and_free();
+            self.steps.clear_and_free();
+            self.variants.clear_and_free();
+            self.flags.clear_and_free();
+            self.affected.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator> DropAnalysis<A> {
@@ -148,13 +166,14 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
 ) -> Result<DropAnalysis<A>, BuildError> {
     let view = body.view();
     let mut analysis = DropAnalysis {
-        states: Vec::new_in(alloc),
-        obligations: Vec::new_in(alloc),
-        linear_violations: Vec::new_in(alloc),
-        steps: Vec::new_in(alloc),
-        variants: Vec::new_in(alloc),
-        flags: Vec::new_in(alloc),
-        affected: Vec::new_in(alloc),
+        alloc,
+        states: Vec::new(),
+        obligations: Vec::new(),
+        linear_violations: Vec::new(),
+        steps: Vec::new(),
+        variants: Vec::new(),
+        flags: Vec::new(),
+        affected: Vec::new(),
     };
     if !has_drop.unwrap_or_else(|| {
         (0..view.stmt_len()).any(|index| {
@@ -163,14 +182,20 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
     }) {
         return Ok(analysis);
     }
-    let projection = Projection::new(view, coroutine_state, alloc)?;
+    let erased = Erased::new(alloc);
+    let cx = erased.handle();
+    let projection = Projection::new(view, coroutine_state, alloc, cx)?;
     let Projection { builder, places, mut obligations, uncertain, changed, env_local, .. } =
         projection.run(linear_locals)?;
+    let places = places.0.as_slice();
+    let changed = changed.0.as_slice();
+    let uncertain = uncertain.0.as_slice();
+    let obligations = obligations.0.as_mut_slice();
     let error = |what| BuildError::AirDrop { statement: 0, what };
     let flow = builder.finish().map_err(|_| error("invalid control flow for move analysis"))?;
     let inits = moves::inits(&flow, Plant::None, alloc)
         .map_err(|_| error("move analysis exceeded its bounds"))?;
-    let mut children = Vec::new_in(alloc);
+    let mut children = scratch(Vec::new(), cx);
     for (index, row) in view.places.iter().enumerate() {
         let pid = PlaceId(u32::try_from(index).map_err(|_| error("drop place index exceeds u32"))?);
         if let Some(parent) = row.parent {
@@ -179,18 +204,23 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
             }
             let parent = *places.get(parent.index()).ok_or_else(|| error("missing parent drop place"))?;
             let child = *places.get(index).ok_or_else(|| error("missing child drop place"))?;
-            children.push((parent, child, pid));
+            with alloc = cx { children.push((parent, child, pid)); }
         }
     }
     children.sort_unstable_by_key(|&(parent, child, _)| (parent.0, child.0));
-    children.dedup_by_key(|entry| (entry.0.0, entry.1.0));
-    let mut modified = Vec::new_in(alloc);
-    modified.resize(flow.places.len(), false);
-    for (&path, &changed) in places.iter().zip(&changed) {
+    // Preserve the first projection for each sorted path pair.
+    let mut previous = None;
+    children.retain_mut(|entry| {
+        let key = (entry.0.0, entry.1.0);
+        previous.replace(key) != Some(key)
+    });
+    let mut modified = scratch(Vec::new(), cx);
+    with alloc = cx { modified.resize(flow.places.len(), false); }
+    for (&path, &changed) in places.iter().zip(changed) {
         *modified.get_mut(path.index()).ok_or_else(|| error("missing modified drop path"))? |= changed;
     }
-    let mut split = Vec::new_in(alloc);
-    split.resize(flow.places.len(), false);
+    let mut split = scratch(Vec::new(), cx);
+    with alloc = cx { split.resize(flow.places.len(), false); }
     for &(parent, child, _) in children.iter().rev() {
         if !matches!(flow.place(child).proj, Some(FlowProj::Deref)) {
             let changed = *modified.get(child.index()).ok_or_else(|| error("missing modified child"))?
@@ -198,10 +228,10 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
             *split.get_mut(parent.index()).ok_or_else(|| error("missing split parent"))? |= changed;
         }
     }
-    let mut shapes = Vec::new_in(alloc);
-    shapes.resize(view.tys.len(), None);
-    let mut variants = Vec::new_in(alloc);
-    for (row, path) in view.places.iter().zip(&places) {
+    let mut shapes = scratch(Vec::new(), cx);
+    with alloc = cx { shapes.resize(view.tys.len(), None); }
+    let mut variants = scratch(Vec::new(), cx);
+    for (row, path) in view.places.iter().zip(places) {
         let shape = shapes.get_mut(row.ty.index()).ok_or_else(|| error("missing drop shape"))?;
         if !*split.get(path.index()).ok_or_else(|| error("missing split path"))? || shape.is_some() {
             continue;
@@ -224,7 +254,7 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                 } else {
                     u128::from(index)
                 };
-                variants.push(Variant { discriminant, fields: 1, inhabited });
+                with alloc = cx { variants.push(Variant { discriminant, fields: 1, inhabited }); }
             }
             *shape = Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?));
             continue;
@@ -259,7 +289,7 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                         let inhabited = layouts.variant(id, index)
                             .map_or(false, |variant| !layouts.get(variant).uninhabited);
                         let fields = usize::try_from(variant.fields.len).map_err(|_| error("enum field count exceeds usize"))?;
-                        variants.push(Variant { discriminant, fields, inhabited });
+                        with alloc = cx { variants.push(Variant { discriminant, fields, inhabited }); }
                     }
                     Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?))
                 }
@@ -267,8 +297,8 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
             }
         };
     }
-    let mut flagged = Vec::new_in(alloc);
-    flagged.resize(flow.places.len(), None);
+    let mut flagged = scratch(Vec::new(), cx);
+    with alloc = cx { flagged.resize(flow.places.len(), None); }
     obligations.sort_unstable_by_key(|row| row.statement);
     for row in obligations {
         let obligation = LinearObligation {
@@ -276,7 +306,7 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
             place: row.place,
             kind: row.kind,
         };
-        analysis.obligations.push(obligation);
+        with alloc = cx { analysis.obligations.push(obligation); }
         let error = |what| BuildError::AirDrop { statement: row.statement, what };
         let block = flow.stmt_block.get(row.flow.index()).ok_or_else(|| error("missing drop block"))?;
         let place = view.places.get(row.place.index()).ok_or_else(|| error("missing drop place"))?;
@@ -296,7 +326,7 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                 flow: &flow,
                 inits: &inits,
                 stmt: row.flow,
-                places: &places,
+                places,
                 children: &children,
                 split: &split,
                 shapes: &shapes,
@@ -304,8 +334,9 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                 #[cfg(test)]
                 planted: adts.planted(),
             };
-            drop.plan_obligation(obligation.statement, obligation.place, obligation.kind, &mut analysis, alloc)
-                .map_err(error)?
+            with alloc = cx {
+                drop.plan_obligation(obligation.statement, obligation.place, obligation.kind, &mut analysis)
+            }.map_err(error)?
         };
         let mut flag = |place: PlaceId| {
             let path = places.get(place.index()).ok_or_else(|| error("missing flag path"))?;
@@ -328,17 +359,17 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
             }
             State::Init | State::Uninit | State::Unsupported(_) | State::LinearViolation(_) => {}
         }
-        analysis.states.push(state);
+        with alloc = cx { analysis.states.push(state); }
     }
     if flagged.iter().any(Option::is_some) {
-        let mut ranges = Vec::new_in(alloc);
-        ranges.resize(flow.places.len(), Range::EMPTY);
-        let mut pending = Vec::new_in(alloc);
+        let mut ranges = scratch(Vec::new(), cx);
+        with alloc = cx { ranges.resize(flow.places.len(), Range::EMPTY); }
+        let mut pending = scratch(Vec::new(), cx);
         // A preorder puts a place's own flag first and keeps its subtree contiguous.
         let locals = u32::try_from(view.locals.len()).map_err(|_| error("drop local count exceeds u32"))?;
         let roots = (0..locals).map(|idx| flow.local_place(FlowLocal(idx)));
         for root_place in roots.chain(env_local) {
-            pending.push((root_place, false));
+            with alloc = cx { pending.push((root_place, false)); }
             while let Some((path, exiting)) = pending.pop() {
                 let range = ranges.get_mut(path.index()).ok_or_else(|| error("missing drop flag range"))?;
                 let cursor = u32::try_from(analysis.flags.len()).map_err(|_| error("drop flag count exceeds u32"))?;
@@ -347,17 +378,17 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                 } else {
                     range.start = cursor;
                     if let Some(place) = *flagged.get(path.index()).ok_or_else(|| error("missing drop flag"))? {
-                        analysis.flags.push(place);
+                        with alloc = cx { analysis.flags.push(place); }
                     }
-                    pending.push((path, true));
+                    with alloc = cx { pending.push((path, true)); }
                     for &(_, child, _) in children_of(&children, path).map_err(error)?.iter().rev() {
-                        pending.push((child, false));
+                        with alloc = cx { pending.push((child, false)); }
                     }
                 }
             }
         }
-        for path in &places {
-            analysis.affected.push(*ranges.get(path.index()).ok_or_else(|| error("missing affected range"))?);
+        for path in places {
+            with alloc = cx { analysis.affected.push(*ranges.get(path.index()).ok_or_else(|| error("missing affected range"))?); }
         }
     }
     Ok(analysis)
@@ -463,8 +494,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         place: PlaceId,
         kind: ObligationKind,
         analysis: &mut DropAnalysis<A>,
-        alloc: A,
-    ) -> Result<State, &'static str> {
+    ) -> Result<State, &'static str> using alloc: Alloc<'_> {
         let (drop_kind, path, whole) = self.kind(place)?;
         let fully_consumed = || !self.inits.drop_may_run(self.flow, self.stmt, path);
         match kind {
@@ -496,10 +526,12 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         }
         let start = analysis.steps.len();
         let variant_start = analysis.variants.len();
-        let mut steps = Vec::new_in(alloc);
-        Ok(match self.collect_open(place, drop_kind, &mut steps, analysis, alloc)
-            .and_then(|()| Self::save_steps(analysis, &steps))
-        {
+        let mut steps = scratch(Vec::new(), alloc);
+        let result = match self.collect_open(place, drop_kind, &mut steps, analysis) {
+            Ok(()) => Self::save_steps(analysis, &steps),
+            Err(what) => Err(what),
+        };
+        Ok(match result {
             Ok(range) if range.start == range.end => State::Uninit,
             Ok(range) => State::Partial(range),
             Err(what) => {
@@ -510,7 +542,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         })
     }
 
-    fn save_steps(analysis: &mut DropAnalysis<A>, steps: &[DropStep]) -> Result<Range, &'static str> {
+    fn save_steps(analysis: &mut DropAnalysis<A>, steps: &[DropStep]) -> Result<Range, &'static str> using alloc: Alloc<'_> {
         let start = analysis.steps.len();
         analysis.steps.extend_from_slice(steps);
         table_range(start, analysis.steps.len())
@@ -519,10 +551,9 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
     fn collect(
         &self,
         place: PlaceId,
-        steps: &mut Vec<DropStep, A>,
+        steps: &mut Vec<DropStep>,
         analysis: &mut DropAnalysis<A>,
-        alloc: A,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), &'static str> using alloc: Alloc<'_> {
         let (kind, path, whole) = self.kind(place)?;
         match kind {
             DropKind::Nothing if whole
@@ -531,7 +562,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
             DropKind::Flag if whole => {
                 steps.push(DropStep::Field(DropField { place, flagged: true }));
             }
-            DropKind::Nothing | DropKind::Flag | DropKind::Open => self.collect_open(place, kind, steps, analysis, alloc)?,
+            DropKind::Nothing | DropKind::Flag | DropKind::Open => self.collect_open(place, kind, steps, analysis)?,
         }
         Ok(())
     }
@@ -540,10 +571,9 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         &self,
         place: PlaceId,
         kind: DropKind,
-        steps: &mut Vec<DropStep, A>,
+        steps: &mut Vec<DropStep>,
         analysis: &mut DropAnalysis<A>,
-        alloc: A,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), &'static str> using alloc: Alloc<'_> {
         let ty = self.view.places.get(place.index()).ok_or("missing open drop place")?.ty;
         let path = *self.places.get(place.index()).ok_or("missing open drop path")?;
         let children = children_of(self.children, path)?;
@@ -563,7 +593,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                 {
                     return Err("an open Box without an initialized allocation");
                 }
-                self.collect(*original, steps, analysis, alloc)?;
+                self.collect(*original, steps, analysis)?;
                 #[cfg(test)]
                 if self.planted == crate::Planted::MovedBoxNotFreed {
                     return Ok(());
@@ -575,8 +605,8 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                     return Err("an open enum without an initialized discriminant");
                 }
                 let variants = self.variants.get(range.range()).ok_or("invalid drop variant range")?;
-                let mut arms = Vec::new_in(alloc);
-                let mut branch = Vec::new_in(alloc);
+                let mut arms = scratch(Vec::new(), alloc);
+                let mut branch = scratch(Vec::new(), alloc);
                 for (index, variant) in (0..range.len()).zip(variants) {
                     if !variant.inhabited || variant.fields == 0 {
                         continue;
@@ -604,7 +634,6 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                                 (0..variant.fields).map(|_| None),
                                 &mut branch,
                                 analysis,
-                                alloc,
                                 Self::field_index,
                             )?;
                         }
@@ -630,7 +659,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
             }
             Some(Shape::Destructor) => return Ok(()),
             Some(Shape::Struct(_)) | None => {
-                self.collect_fields(field, kind != DropKind::Nothing, steps, analysis, alloc)?;
+                self.collect_fields(field, kind != DropKind::Nothing, steps, analysis)?;
             }
         }
         Ok(())
@@ -644,10 +673,9 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         &self,
         owner: DropField,
         initialized: bool,
-        steps: &mut Vec<DropStep, A>,
+        steps: &mut Vec<DropStep>,
         analysis: &mut DropAnalysis<A>,
-        alloc: A,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), &'static str> using alloc: Alloc<'_> {
         let ty = self.view.places.get(owner.place.index()).ok_or("missing drop owner")?.ty;
         let incomplete = "partial drop requires a complete field tree without a custom destructor";
         let portable = self.view.tys.get(ty);
@@ -655,17 +683,17 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
             let Some(types) = self.view.tys.list(types) else {
                 return Err("partial drop tuple field types");
             };
-            self.collect_children(owner, None, initialized, types.map(Some), steps, analysis, alloc, Self::field_index)
+            self.collect_children(owner, None, initialized, types.map(Some), steps, analysis, Self::field_index)
         } else if let Some(PortableTy::Closure { .. }) = portable {
             // Closures have a single field, their capture tuple.
-            self.collect_children(owner, None, initialized, core::iter::once(None), steps, analysis, alloc, Self::field_index)
+            self.collect_children(owner, None, initialized, core::iter::once(None), steps, analysis, Self::field_index)
         } else if let Some(PortableTy::Adt { .. }) = portable {
             let Some(Shape::Struct(count)) = self.shapes.get(ty.index()).copied().flatten() else { return Err(incomplete) };
-            self.collect_children(owner, None, initialized, (0..count).map(|_| None), steps, analysis, alloc, Self::field_index)
+            self.collect_children(owner, None, initialized, (0..count).map(|_| None), steps, analysis, Self::field_index)
         } else if let Some(PortableTy::Array(elem, count)) = portable {
             let count = usize::try_from(count).map_err(|_| "partial array drop length")?;
             let types = (0..count).map(|_| Some(elem));
-            self.collect_children(owner, None, initialized, types, steps, analysis, alloc, |proj| {
+            self.collect_children(owner, None, initialized, types, steps, analysis, |proj| {
                 if let FlowProj::ConstantIndex { offset, from_end: false, .. } = proj {
                     Some(offset)
                 } else {
@@ -683,14 +711,13 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         variant: Option<u32>,
         initialized: bool,
         types: impl ExactSizeIterator<Item = Option<AirTy>>,
-        steps: &mut Vec<DropStep, A>,
+        steps: &mut Vec<DropStep>,
         analysis: &mut DropAnalysis<A>,
-        alloc: A,
         index: impl Fn(FlowProj) -> Option<u32>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), &'static str> using alloc: Alloc<'_> {
         let path = *self.places.get(owner.place.index()).ok_or("missing owner drop path")?;
         let children = children_of(self.children, path)?;
-        let mut fields = Vec::new_in(alloc);
+        let mut fields = scratch(Vec::new(), alloc);
         u32::try_from(types.len()).map_err(|_| "partial drop field count exceeds u32")?;
         fields.try_reserve_exact(types.len()).map_err(|_| "cannot allocate partial drop field table")?;
         fields.resize(types.len(), None);
@@ -702,13 +729,13 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                 }
             }
         }
-        for (index, (field, ty)) in fields.into_iter().zip(types).enumerate() {
+        for (index, (field, ty)) in fields.iter().copied().zip(types).enumerate() {
             if let Some(place) = field {
                 let field_ty = self.view.places.get(place.index()).ok_or("missing drop field")?.ty;
                 if matches!(ty, Some(ty) if field_ty != ty) {
                     return Err("partial drop field type differs from its parent layout");
                 }
-                self.collect(place, steps, analysis, alloc)?;
+                self.collect(place, steps, analysis)?;
             } else if initialized {
                 // A missing projection could only have been initialized or moved with its owner.
                 let field = u32::try_from(index).map_err(|_| "partial drop field index exceeds u32")?;
@@ -739,23 +766,23 @@ struct ObligationRow {
     kind: ObligationKind,
 }
 
-struct Projection<'a, A: Allocator + Copy> {
+struct Projection<'a, 's, A: Allocator + Copy> {
     view: LoweringView<'a>,
     builder: FlowBuilder<A>,
-    places: Vec<FlowPlace, A>,
-    uncertain: Vec<Option<&'static str>, A>,
-    ambiguous: Vec<bool, A>,
-    changed: Vec<bool, A>,
-    obligations: Vec<ObligationRow, A>,
+    places: Guarded<'s, Vec<FlowPlace>>,
+    uncertain: Guarded<'s, Vec<Option<&'static str>>>,
+    ambiguous: Guarded<'s, Vec<bool>>,
+    changed: Guarded<'s, Vec<bool>>,
+    obligations: Guarded<'s, Vec<ObligationRow>>,
     scratch: FlowPlace,
     env_local: Option<FlowPlace>,
     coroutine_state: Option<Local>,
-    operands: Vec<FlowOperand, A>,
-    targets: Vec<FlowBlock, A>,
+    operands: Guarded<'s, Vec<FlowOperand>>,
+    targets: Guarded<'s, Vec<FlowBlock>>,
 }
 
-impl<'a, A: Allocator + Copy> Projection<'a, A> {
-    fn new(view: LoweringView<'a>, coroutine_state: Option<Local>, alloc: A) -> Result<Self, BuildError> {
+impl<'a, 's, A: Allocator + Copy> Projection<'a, 's, A> {
+    fn new(view: LoweringView<'a>, coroutine_state: Option<Local>, alloc: A, cx: Alloc<'s>) -> Result<Self, BuildError> {
         // Points double statement IDs. Each source row adds at most five rows.
         let error = |what| BuildError::AirDrop { statement: 0, what };
         let limit = usize::try_from(u32::MAX / 10).map_err(|_| error("move analysis limit exceeds usize"))?;
@@ -791,8 +818,8 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         for _ in view.blocks {
             builder.block();
         }
-        let mut places: Vec<FlowPlace, A> = Vec::new_in(alloc);
-        let mut ambiguous: Vec<bool, A> = Vec::new_in(alloc);
+        let mut places = guard(Vec::<FlowPlace>::new(), cx);
+        let mut ambiguous = guard(Vec::<bool>::new(), cx);
         for (place_idx, row) in view.places.iter().enumerate() {
             let pid = PlaceId(u32::try_from(place_idx).map_err(|_| error("place index exceeds u32"))?);
             let is_env = is_coroutine_env_deref(view, pid, coroutine_state).map_err(error)?;
@@ -801,7 +828,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             } else {
                 match (row.parent, row.projection) {
                     (Some(parent), Some(proj)) => {
-                        let at = *places.get(parent.index()).ok_or_else(|| error("missing parent path"))?;
+                        let at = *places.0.get(parent.index()).ok_or_else(|| error("missing parent path"))?;
                         let ty = view.places.get(parent.index()).ok_or_else(|| error("missing parent place"))?.ty;
                         let aliases = match proj {
                             Proj::Index(_) | Proj::Fields(_) | Proj::Subslice { .. } => true,
@@ -830,7 +857,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                             }
                             Proj::Downcast(variant) => builder.project(at, FlowProj::Downcast(variant)),
                         };
-                        let parent_aliases = *ambiguous.get(parent.index()).ok_or_else(|| error("missing parent alias state"))?;
+                        let parent_aliases = *ambiguous.0.get(parent.index()).ok_or_else(|| error("missing parent alias state"))?;
                         (projected, aliases || parent_aliases)
                     }
                     (None, None) => (builder.local(row.local.0), false),
@@ -842,13 +869,13 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                     }
                 }
             };
-            places.push(place);
-            ambiguous.push(aliases);
+            with alloc = cx { places.0.push(place); }
+            with alloc = cx { ambiguous.0.push(aliases); }
         }
-        let mut uncertain = Vec::new_in(alloc);
-        uncertain.resize(view.locals.len(), None);
-        let mut changed = Vec::new_in(alloc);
-        changed.resize(view.places.len(), false);
+        let mut uncertain = guard(Vec::new(), cx);
+        with alloc = cx { uncertain.0.resize(view.locals.len(), None); }
+        let mut changed = guard(Vec::new(), cx);
+        with alloc = cx { changed.0.resize(view.places.len(), false); }
         Ok(Self {
             view,
             builder,
@@ -856,23 +883,23 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             uncertain,
             ambiguous,
             changed,
-            obligations: Vec::new_in(alloc),
+            obligations: guard(Vec::new(), cx),
             scratch,
             env_local,
             coroutine_state,
-            operands: Vec::new_in(alloc),
-            targets: Vec::new_in(alloc),
+            operands: guard(Vec::new(), cx),
+            targets: guard(Vec::new(), cx),
         })
     }
 
     fn place(&self, place: PlaceId) -> Result<FlowPlace, &'static str> {
-        self.places.get(place.index()).copied().ok_or("missing projected move path")
+        self.places.0.get(place.index()).copied().ok_or("missing projected move path")
     }
 
     fn mark_uncertain(&mut self, place: PlaceId, what: &'static str) -> Result<(), &'static str> {
         if !indirect(self.view, place, self.coroutine_state)? {
             let local = self.view.places.get(place.index()).ok_or("missing uncertain place")?.local;
-            *self.uncertain.get_mut(local.index()).ok_or("missing uncertain local")? = Some(what);
+            *self.uncertain.0.get_mut(local.index()).ok_or("missing uncertain local")? = Some(what);
         }
         Ok(())
     }
@@ -889,8 +916,8 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         if indirect(self.view, place, self.coroutine_state)? {
             return Ok(self.scratch);
         }
-        *self.changed.get_mut(place.index()).ok_or("missing changed place")? = true;
-        if *self.ambiguous.get(place.index()).ok_or("missing alias state")? {
+        *self.changed.0.get_mut(place.index()).ok_or("missing changed place")? = true;
+        if *self.ambiguous.0.get(place.index()).ok_or("missing alias state")? {
             self.mark_uncertain(place, what)?;
         }
         self.place(place)
@@ -910,7 +937,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
 
     fn push_operand(&mut self, operand: Operand) -> Result<(), &'static str> {
         let operand = self.operand(operand)?;
-        self.operands.push(operand);
+        with alloc = self.operands.1 { self.operands.0.push(operand); }
         Ok(())
     }
 
@@ -974,7 +1001,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
 
     fn call(&mut self, dest: Option<PlaceId>, next: Option<Block>, unwind: Unwind, span: FlowSpan) -> Result<(), &'static str> {
         if let (Some(next), Unwind::Cleanup(cleanup)) = (next, unwind) {
-            self.builder.call(&self.operands, self.scratch, span);
+            self.builder.call(&self.operands.0, self.scratch, span);
             if let Some(dest) = dest {
                 let normal = self.builder.block();
                 self.builder.switch(self.scratch, &[normal, FlowBlock(cleanup.0)], span);
@@ -989,7 +1016,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                 (Some(place), Some(_)) => self.write(place)?,
                 (None, _) | (Some(_), None) => self.scratch,
             };
-            self.builder.call(&self.operands, output, span);
+            self.builder.call(&self.operands.0, output, span);
         }
         self.finish_edge(next, unwind, span);
         Ok(())
@@ -1024,7 +1051,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         span: FlowSpan,
         linear_locals: &[Local],
     ) -> Result<(), &'static str> {
-        self.operands.clear();
+        self.operands.0.clear();
         match kind {
             StmtKind::Assign { dest, value: Value::Use(operand) } => {
                 let operand = self.operand(operand)?;
@@ -1034,7 +1061,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             StmtKind::Assign { dest, value } => {
                 self.value(value)?;
                 let dest = self.write(dest)?;
-                self.builder.aggregate(dest, &self.operands, span);
+                self.builder.aggregate(dest, &self.operands.0, span);
             }
             StmtKind::BorrowPlace { dest, place, kind, .. } => {
                 let dest = self.write(dest)?;
@@ -1081,7 +1108,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                 } else {
                     ObligationKind::DropGlue
                 };
-                self.obligations.push(ObligationRow { statement, flow, place, kind });
+                with alloc = self.obligations.1 { self.obligations.0.push(ObligationRow { statement, flow, place, kind }); }
                 self.finish_edge(Some(next), unwind, span);
             }
             StmtKind::StorageLive(local) => {
@@ -1105,7 +1132,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             StmtKind::MakeClosure { dest, captures, .. } => {
                 self.gather(captures)?;
                 let dest = self.write(dest)?;
-                self.builder.aggregate(dest, &self.operands, span);
+                self.builder.aggregate(dest, &self.operands.0, span);
             }
             StmtKind::Suspend { kind, resume, drop } => {
                 let drop = FlowBlock(drop.0);
@@ -1125,12 +1152,12 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             StmtKind::SwitchInt { on, cases, otherwise } => {
                 let operand = self.operand(on)?;
                 self.builder.assign(self.scratch, operand, span);
-                self.targets.clear();
-                self.targets.push(FlowBlock(otherwise.0));
+                self.targets.0.clear();
+                with alloc = self.targets.1 { self.targets.0.push(FlowBlock(otherwise.0)); }
                 for case in self.view.cases.get(cases.range()).ok_or("invalid switch case range")? {
-                    self.targets.push(FlowBlock(case.target.0));
+                    with alloc = self.targets.1 { self.targets.0.push(FlowBlock(case.target.0)); }
                 }
-                self.builder.switch(self.scratch, &self.targets, span);
+                self.builder.switch(self.scratch, &self.targets.0, span);
             }
             StmtKind::Goto(next) => {
                 self.builder.goto(FlowBlock(next.0), span);
@@ -1143,7 +1170,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                     self.builder.switch(self.scratch, &[FlowBlock(next.0), fail], span);
                     self.builder.start(fail);
                     self.gather(msg)?;
-                    self.builder.aggregate(self.scratch, &self.operands, span);
+                    self.builder.aggregate(self.scratch, &self.operands.0, span);
                     self.builder.goto(FlowBlock(cleanup.0), span);
                 } else {
                     self.builder.goto(FlowBlock(next.0), span);
@@ -1179,7 +1206,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             }
             StmtKind::InlineAsm { operands, outputs, next, unwind, .. } => {
                 self.gather(operands)?;
-                self.builder.call(&self.operands, self.scratch, span);
+                self.builder.call(&self.operands.0, self.scratch, span);
                 if let Some(next) = next {
                     if let Unwind::Cleanup(cleanup) = unwind {
                         let normal = self.builder.block();

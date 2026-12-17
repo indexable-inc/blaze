@@ -19,6 +19,7 @@ use blaze_ids::extent::{
 
 use super::WorldFormatError::{ChecksumMismatch, Invalid, Manifest, Overflow};
 use super::{SHARD_TARGET_ITEMS, ShardId, WorldResult, shards::shard_blocks};
+use crate::u32_to_usize;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CrateIdx(pub u32);
@@ -42,7 +43,18 @@ pub enum ShardPhase {
     Code = 3,
 }
 
-const PHASES: usize = ShardPhase::Code as usize + 1;
+impl ShardPhase {
+    const fn column(self) -> usize {
+        match self {
+            Self::Heads => 0,
+            Self::Bodies => 1,
+            Self::Lower => 2,
+            Self::Code => 3,
+        }
+    }
+}
+
+const PHASES: usize = ShardPhase::Code.column() + 1;
 const TAG: [u8; 8] = *b"BZDENS01";
 const HEADER: usize = TAG.len() + 8;
 
@@ -82,17 +94,17 @@ pub(super) struct DenseShardWorld<'a, A: Allocator + Copy> {
 
 impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
     pub(super) fn new_in(counts: &[u32], alloc: A) -> WorldResult<Self> {
-        if counts.len() > u32::MAX as usize {
+        if u32::try_from(counts.len()).is_err() {
             return Err(Overflow("dense crate count"));
         }
-        if counts.len() > isize::MAX as usize / core::mem::size_of::<CrateRange>() {
+        if counts.len() > (usize::MAX >> 1) / core::mem::size_of::<CrateRange>() {
             return Err(Overflow("dense crate directory"));
         }
         let mut crates = Vec::new_in(alloc);
         crates.try_reserve_exact(counts.len()).map_err(|_| Overflow("dense crate directory"))?;
         let mut total = 0usize;
         for &count in counts {
-            let items = count as usize;
+            let items = u32_to_usize(count);
             crates.push(CrateRange { first: total, items });
             total = total.checked_add(shard_blocks(items))
                 .ok_or(Overflow("dense shard count"))?;
@@ -112,8 +124,8 @@ impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
     /// Check the crate-local bound before indexing the flat directory, including
     /// when an empty crate shares its base with the next crate.
     fn locate(&self, id: DenseShardId) -> Option<(usize, usize)> {
-        let range = self.crates.get(id.krate.0 as usize)?;
-        let ordinal = id.shard.0 as usize;
+        let range = self.crates.get(u32_to_usize(id.krate.0))?;
+        let ordinal = u32_to_usize(id.shard.0);
         if ordinal >= shard_blocks(range.items) {
             return None;
         }
@@ -122,16 +134,17 @@ impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
     }
 
     fn slot(&self, krate: CrateIdx, item: LocalItemIdx, phase: ShardPhase) -> Option<Slot> {
-        let Ok(ordinal) = u32::try_from(item.0 as usize / SHARD_TARGET_ITEMS) else {
+        let item = u32_to_usize(item.0);
+        let Ok(ordinal) = u32::try_from(item / SHARD_TARGET_ITEMS) else {
             return None;
         };
         let id = DenseShardId { krate, shard: ShardId(ordinal) };
         let (index, count) = self.locate(id)?;
-        let local = item.0 as usize % SHARD_TARGET_ITEMS;
+        let local = item % SHARD_TARGET_ITEMS;
         if local >= count {
             return None;
         }
-        Some(Slot { id, index, count, row: phase as usize * count + local })
+        Some(Slot { id, index, count, row: phase.column() * count + local })
     }
 
     pub(super) fn get(&self, krate: CrateIdx, item: LocalItemIdx, phase: ShardPhase) -> Option<&'a [u8]> {
@@ -196,7 +209,7 @@ impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
         }
         let prefix = MANIFEST_HEADER_LEN + HEADER + (slots.len() + 1) * 4;
         let capacity = prefix.checked_add(len).ok_or(Overflow("dense frame"))?;
-        if len > u32::MAX as usize || capacity > isize::MAX as usize {
+        if u32::try_from(len).is_err() || isize::try_from(capacity).is_err() {
             return Err(Overflow("dense frame"));
         }
         let mut bytes = Vec::new_in(*self.shards.allocator());
@@ -272,5 +285,5 @@ impl<'a, A: Allocator + Copy> DenseShardWorld<'a, A> {
 
 fn offset(offsets: &[u8], i: usize) -> Option<usize> {
     let (field, _) = super::split_field::<4>(offsets.get(i.checked_mul(4)?..)?)?;
-    Some(u32::from_le_bytes(*field) as usize)
+    Some(u32_to_usize(u32::from_le_bytes(*field)))
 }

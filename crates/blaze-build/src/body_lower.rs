@@ -7,7 +7,7 @@ use blaze_typeck::typed_body::{
     ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalKind, LoweringHints, LoweringView, Operand,
     Place, PlaceId, PortableTys, Proj, Range, Span, Statement, StmtKind, SuspendKind, Unwind, Value,
 };
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec, blaze_int::idx, cap::Vec as CapVec};
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{
     BodyView, CaptureKind, Checked, Expr, ExprId, FnSig, ItemKey, List, Mutbl, PNode, PTy, Pat, PatId,
@@ -23,7 +23,7 @@ use crate::body_layout::{cached_drop_answer, mark_array_ty};
 use crate::checked_lookup::{Adjustments, adjustments, expr_def};
 use crate::coroutine_state::StatePlant;
 use crate::drop_facts::needs_drop;
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, guard, scratch};
 use crate::instance::{
     IndexSlots, Instance, MonoOutlineTarget, PtyMap, closure_method_instance, ground, ground_own,
     hash_item_key, mono_outline_instance,
@@ -163,7 +163,7 @@ impl<A: Allocator> DirectAirLowering<A> {
                 let mut at = start;
                 loop {
                     let slot = order.get_mut(at).ok_or(malformed("an AIR statement order index"))?;
-                    let next = core::mem::replace(slot, ix(at)?) as usize;
+                    let next = idx(core::mem::replace(slot, ix(at)?));
                     if next == start {
                         break;
                     }
@@ -231,14 +231,14 @@ pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
     let (source_entry, wrong_args) = match entry {
         LowerEntry::Build => {
             let count = generics.ok_or(malformed("a generic count past u32"))?;
-            if subst.args.len() != count as usize {
+            if subst.args.len() != idx(count) {
                 return Err(malformed("an instance whose argument count is not its fn's generic count"));
             }
             (true, false)
         }
         LowerEntry::Owned { source_entry } => {
             let count = generics.ok_or(malformed("generic count"))?;
-            (source_entry, subst.args.len() != count as usize)
+            (source_entry, subst.args.len() != idx(count))
         }
     };
     let variadic = adts.c_variadic(body.owner);
@@ -246,7 +246,7 @@ pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
     if wrong_args
         || sig.c_variadic != variadic.is_some()
         || input_count.checked_add(usize::from(variadic.is_some())) != Some(body.params.len())
-        || variadic.map_or(false, |fixed| fixed as usize != input_count)
+        || variadic.map_or(false, |fixed| idx(fixed) != input_count)
     {
         return Err(malformed("checked AIR function parameter count"));
     }
@@ -311,9 +311,9 @@ pub(crate) struct ReadyCoroutine<A: Allocator> {
     pub panic_returned: Option<Block>,
     pub panic_panicked: Option<Block>,
     pub poll: PTy,
-    pub local_identities: Vec<Option<Identity>, A>,
-    pub local_exprs: Vec<Option<ExprId>, A>,
-    pub upvar_identities: Vec<(PlaceId, Identity), A>,
+    pub local_identities: CapVec<Option<Identity>>,
+    pub local_exprs: CapVec<Option<ExprId>>,
+    pub upvar_identities: CapVec<(PlaceId, Identity)>,
 }
 
 #[derive(Clone, Copy)]
@@ -352,8 +352,8 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let unit_ground = cx.ground_row(unit)?;
         let cx_pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, unit_ground))?;
 
-        let mut stored = Vec::new_in(backing);
-        let mut referents = Vec::new_in(backing);
+        let mut stored = scratch(CapVec::new(), arena);
+        let mut referents = scratch(CapVec::new(), arena);
         for field in checked.env_fields_by::<blaze_typeck::Places>(expr) {
             let ty =
                 field.place_ty(checked).ok_or(malformed("a coroutine's captured place type"))?;
@@ -401,11 +401,11 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             if capture.how == CaptureKind::ByValue {
                 cx.schedule(field, false, span)?;
                 if capture.is_whole() {
-                    cx.upvar_identities.push((field, Identity::Binding(capture.base)));
+                    cx.work.0.upvar_identities.push((field, Identity::Binding(capture.base)));
                 }
             }
-            cx.capture_fields.push(capture);
-            cx.captures.push(closure::CapturePlace { field, referent });
+            cx.work.0.capture_fields.push(capture);
+            cx.work.0.captures.push(closure::CapturePlace { field, referent });
         }
 
         let ret = cx.local_with_identity(
@@ -445,9 +445,9 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let panic_returned = cx.coroutine_panic_block("panic_const_async_fn_resumed", span)?;
         let panic_panicked = cx.coroutine_panic_block("panic_const_async_fn_resumed_panic", span)?;
 
-        let local_identities = core::mem::replace(&mut cx.local_identities, Vec::new_in(backing));
-        let local_exprs = core::mem::replace(&mut cx.local_exprs, Vec::new_in(backing));
-        let upvar_identities = core::mem::replace(&mut cx.upvar_identities, Vec::new_in(backing));
+        let local_identities = scratch(blaze_own::replace_linear(&mut cx.work.0.local_identities, CapVec::new()), arena);
+        let local_exprs = scratch(blaze_own::replace_linear(&mut cx.work.0.local_exprs, CapVec::new()), arena);
+        let upvar_identities = scratch(blaze_own::replace_linear(&mut cx.work.0.upvar_identities, CapVec::new()), arena);
         Ok(ReadyCoroutine {
             air: cx.finish_direct(false)?,
             state_pointer,
@@ -456,9 +456,9 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             panic_returned,
             panic_panicked,
             poll: poll_ground,
-            local_identities,
-            local_exprs,
-            upvar_identities,
+            local_identities: LinearGuard::dismiss(local_identities),
+            local_exprs: LinearGuard::dismiss(local_exprs),
+            upvar_identities: LinearGuard::dismiss(upvar_identities),
         })
     }
 }
@@ -629,40 +629,70 @@ struct Target {
     defer_mark: usize,
 }
 
+// One teardown obligation for the whole lowering pass, including early returns.
+#[blaze::linear]
+struct LowerScratch {
+    blocks: CapVec<PendingBlock>,
+    stmt_next: CapVec<u32>,
+    type_children: CapVec<AirTy>,
+    pending_types: CapVec<types::PendingType>,
+    proj_places: CapVec<PlaceId>,
+    field_expanded_words: CapVec<u64>,
+    bindings: CapVec<Option<PlaceId>>,
+    capture_fields: CapVec<blaze_typeck::EnvField>,
+    captures: CapVec<closure::CapturePlace>,
+    live: CapVec<Live>,
+    // Places borrowed by the current let initializer, including through branch results.
+    active_extended: CapVec<ExprId>,
+    defers: CapVec<ExprId>,
+    targets: CapVec<Target>,
+    local_identities: CapVec<Option<Identity>>,
+    local_exprs: CapVec<Option<ExprId>>,
+    upvar_identities: CapVec<(PlaceId, Identity)>,
+}
+
+impl DropWith<Alloc<'_>> for LowerScratch {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.blocks.drop_with(alloc);
+        self.stmt_next.drop_with(alloc);
+        self.type_children.drop_with(alloc);
+        self.pending_types.drop_with(alloc);
+        self.proj_places.drop_with(alloc);
+        self.field_expanded_words.drop_with(alloc);
+        self.bindings.drop_with(alloc);
+        self.capture_fields.drop_with(alloc);
+        self.captures.drop_with(alloc);
+        self.live.drop_with(alloc);
+        self.active_extended.drop_with(alloc);
+        self.defers.drop_with(alloc);
+        self.targets.drop_with(alloc);
+        self.local_identities.drop_with(alloc);
+        self.local_exprs.drop_with(alloc);
+        self.upvar_identities.drop_with(alloc);
+    }
+}
+
 struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     body: &'b BodyView<'v>,
     checked: &'b Checked<'c>,
     subst: &'g mut Subst<'s, 't>,
     adts: &'b dyn Adts,
     air: Guarded<'a, AirBodyBuilder>,
-    blocks: Vec<PendingBlock, A>,
-    stmt_next: Vec<u32, A>,
     current: Option<Block>,
     facts: LowerFacts<A>,
     first_suspend_block: u32,
     first_do_block: u32,
     drop_answers: PtyMap<bool, A>,
     array_tys: Vec<u64, A>,
-    expr_scratch: expr::ExprScratch<A>,
-    type_children: Vec<AirTy, A>,
-    pending_types: Vec<types::PendingType, A>,
+    work: Guarded<'a, LowerScratch>,
+    expr_scratch: Guarded<'a, expr::ExprScratch>,
     ground_types: Vec<PTy, A>,
     air_types: PtyMap<AirTy, A>,
     refs: Vec<ItemKey, A>,
     ref_slots: IndexSlots<A>,
-    proj_places: Vec<PlaceId, A>,
     proj_slots: IndexSlots<A>,
-    field_expanded_words: Vec<u64, A>,
     callees: Vec<CalleeTarget, A>,
-    bindings: Vec<Option<PlaceId>, A>,
-    capture_fields: Vec<blaze_typeck::EnvField, A>,
-    captures: Vec<closure::CapturePlace, A>,
-    live: Vec<Live, A>,
-    // Places borrowed by the current let initializer, including through branch results.
-    active_extended: Vec<ExprId, A>,
-    defers: Vec<ExprId, A>,
     in_defer: bool,
-    targets: Vec<Target, A>,
     using_caps: UsingCapList,
     outline_plan: MonoOutlinePlan<A>,
     resume: Option<Block>,
@@ -670,9 +700,6 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     ready: Option<(PlaceId, AirTy, u32)>,
     coro: Option<CoroLower>,
     track_identities: bool,
-    local_identities: Vec<Option<Identity>, A>,
-    local_exprs: Vec<Option<ExprId>, A>,
-    upvar_identities: Vec<(PlaceId, Identity), A>,
     depth: u32,
     backing: A,
 }
@@ -734,16 +761,15 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         backing: A,
         arena: Alloc<'a>,
     ) -> Self {
-        let mut bindings = Vec::new_in(backing);
-        bindings.resize(body.pats.len(), None);
+        let bindings = with alloc = arena {
+            CapVec::from_elem(None, body.pats.len())
+        };
         Self {
             body,
             checked,
             subst,
             adts,
             air: guard(AirBodyBuilder::new(PortableTys::new()), arena),
-            blocks: Vec::new_in(backing),
-            stmt_next: Vec::new_in(backing),
             current: None,
             first_suspend_block: u32::MAX,
             first_do_block: u32::MAX,
@@ -757,25 +783,32 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             },
             drop_answers: PtyMap::new_in(backing),
             array_tys: Vec::new_in(backing),
-            expr_scratch: expr::ExprScratch::new(backing),
-            type_children: Vec::new_in(backing),
-            pending_types: Vec::new_in(backing),
+            work: guard(LowerScratch {
+                blocks: CapVec::new(),
+                stmt_next: CapVec::new(),
+                type_children: CapVec::new(),
+                pending_types: CapVec::new(),
+                proj_places: CapVec::new(),
+                field_expanded_words: CapVec::new(),
+                bindings,
+                capture_fields: CapVec::new(),
+                captures: CapVec::new(),
+                live: CapVec::new(),
+                active_extended: CapVec::new(),
+                defers: CapVec::new(),
+                targets: CapVec::new(),
+                local_identities: CapVec::new(),
+                local_exprs: CapVec::new(),
+                upvar_identities: CapVec::new(),
+            }, arena),
+            expr_scratch: guard(expr::ExprScratch::new(), arena),
             ground_types: Vec::new_in(backing),
             air_types: PtyMap::new_in(backing),
             refs: Vec::new_in(backing),
             ref_slots: IndexSlots::new_in(backing),
-            proj_places: Vec::new_in(backing),
             proj_slots: IndexSlots::new_in(backing),
-            field_expanded_words: Vec::new_in(backing),
             callees: Vec::new_in(backing),
-            bindings,
-            capture_fields: Vec::new_in(backing),
-            captures: Vec::new_in(backing),
-            live: Vec::new_in(backing),
-            active_extended: Vec::new_in(backing),
-            defers: Vec::new_in(backing),
             in_defer: false,
-            targets: Vec::new_in(backing),
             using_caps: UsingCapList::EMPTY,
             outline_plan: MonoOutlinePlan::empty_in(backing),
             resume: None,
@@ -783,9 +816,6 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             ready: None,
             coro: None,
             track_identities: false,
-            local_identities: Vec::new_in(backing),
-            local_exprs: Vec::new_in(backing),
-            upvar_identities: Vec::new_in(backing),
             depth: 0,
             backing,
         }
@@ -841,7 +871,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         } else {
             None
         };
-        let mut parameters = Vec::with_capacity_in(self.body.params.len(), self.backing);
+        let mut parameters = scratch(CapVec::with_capacity(self.body.params.len()), alloc);
         let mut tuple = None;
         let mut param = 0u32;
         for (i, ty) in sig.call_inputs().enumerate() {
@@ -851,7 +881,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 let PNode::Tuple(fields) = self.node(ty)? else {
                     return Err(malformed("a rust-call entry with a non-tuple final argument"));
                 };
-                let mark = self.expr_scratch.operands.len();
+                let mark = self.expr_scratch.0.operands.len();
                 let bad_tuple = |_| malformed("a rust-call entry tuple outside the ground table");
                 let count = self.subst.ground.view().list(fields).map_err(bad_tuple)?.len();
                 for index in 0..count {
@@ -862,7 +892,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                     param = param.checked_add(1).ok_or(malformed("an AIR parameter index past u32"))?;
                     if !naked {
                         let value = self.consume(place)?;
-                        self.expr_scratch.operands.push(value);
+                        self.expr_scratch.0.operands.push(value);
                     }
                 }
                 if !naked {
@@ -923,7 +953,8 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         };
         let mut stmt_order = None;
         let mut end = 0u32;
-        for (index, block) in self.blocks.iter().copied().enumerate() {
+        let work = &mut self.work.0;
+        for (index, block) in work.blocks.iter().copied().enumerate() {
             let start = end;
             let mut at = if let Some(first) = block.first {
                 first
@@ -938,12 +969,12 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                     return Err(malformed("an AIR statement column past u32"));
                 }
                 self.air.0.statements.push(Statement { kind: StmtKind::Unreachable, span: Span::default() });
-                self.stmt_next.push(NO_STMT);
+                work.stmt_next.push(NO_STMT);
                 at
             };
             while at != NO_STMT {
                 if at != end && stmt_order.is_none() {
-                    let mut order = Vec::with_capacity_in(self.stmt_next.len(), self.backing);
+                    let mut order = Vec::with_capacity_in(work.stmt_next.len(), self.backing);
                     for previous in 0..end {
                         order.push(previous);
                     }
@@ -962,14 +993,14 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                     }
                 }
                 end = end.checked_add(1).ok_or(malformed("an AIR statement count past u32"))?;
-                if end as usize > self.stmt_next.len() {
+                if idx(end) > work.stmt_next.len() {
                     return Err(malformed("a cycle in AIR statement links"));
                 }
-                at = *self.stmt_next.get(pos).ok_or(malformed("an AIR statement link"))?;
+                at = *work.stmt_next.get(pos).ok_or(malformed("an AIR statement link"))?;
             }
             self.air.0.blocks.push(BlockDecl { stmts: Range { start, end }, kind: block.kind });
         }
-        if end as usize != self.stmt_next.len() {
+        if idx(end) != work.stmt_next.len() {
             return Err(malformed("unlinked AIR statements"));
         }
         self.air.0.origins = ix(self.air.0.loans.len())?;
@@ -991,7 +1022,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
     }
 
     fn record_statement(&mut self, block: Block, stmt: StmtKind, span: Span) -> Result<(), BuildError> {
-        let blocks = &mut self.blocks;
+        let blocks = &mut self.work.0.blocks;
         let invalid = || malformed("an AIR control-flow target outside the block table");
         match stmt {
             StmtKind::Goto(next) => {
@@ -1182,8 +1213,8 @@ using alloc: Alloc<'a> {
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         let place = local_gate::param(&mut self.air.0, &mut self.facts.root_places, ty, index, mutable)?;
         if self.track_identities {
-            self.local_identities.push(None);
-            self.local_exprs.push(None);
+            self.work.0.local_identities.push(None);
+            self.work.0.local_exprs.push(None);
         }
         Ok(place)
     }
@@ -1228,8 +1259,8 @@ using alloc: Alloc<'a> {
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         let place = local_gate::non_param(&mut self.air.0, &mut self.facts.root_places, ty, kind, mutable)?;
         if self.track_identities {
-            self.local_identities.push(identity);
-            self.local_exprs.push(expr_id);
+            self.work.0.local_identities.push(identity);
+            self.work.0.local_exprs.push(expr_id);
         }
         Ok(place)
     }
@@ -1283,7 +1314,7 @@ using alloc: Alloc<'a> {
         let idx = base.index();
         let word = idx / 64;
         let bit = idx % 64;
-        self.field_expanded_words.get(word).map_or(false, |&w| (w & (1u64 << bit)) != 0)
+        self.work.0.field_expanded_words.get(word).map_or(false, |&w| (w & (1u64 << bit)) != 0)
     }
 
     #[inline]
@@ -1291,10 +1322,12 @@ using alloc: Alloc<'a> {
         let idx = base.index();
         let word = idx / 64;
         let bit = idx % 64;
-        if word >= self.field_expanded_words.len() {
-            self.field_expanded_words.resize(word + 1, 0);
+        if word >= self.work.0.field_expanded_words.len() {
+            with alloc = self.air.1 {
+                self.work.0.field_expanded_words.resize(word + 1, 0);
+            }
         }
-        let slot = self.field_expanded_words.get_mut(word)
+        let slot = self.work.0.field_expanded_words.get_mut(word)
             .ok_or(malformed("a missing AIR field expansion word"))?;
         *slot |= 1u64 << bit;
         Ok(())
@@ -1311,12 +1344,12 @@ using alloc: Alloc<'a> {
         let hash = hash_proj_key(base, projection);
         {
             let places = &self.air.0.places;
-            if let Some(i) = self.proj_slots.find_by(&self.proj_places, hash, |&pid| {
+            if let Some(i) = self.proj_slots.find_by(&self.work.0.proj_places, hash, |&pid| {
                 places.get(pid.index()).map_or(false, |p| {
                     p.parent == Some(base) && p.projection == Some(projection) && p.ty == ty
                 })
             }) {
-                return self.proj_places.get(i).copied().ok_or(malformed("an AIR projection slot"));
+                return self.work.0.proj_places.get(i).copied().ok_or(malformed("an AIR projection slot"));
             }
         }
         let local = self.place_row(base)?.local;
@@ -1327,10 +1360,10 @@ using alloc: Alloc<'a> {
             projection: Some(projection),
             ty,
         });
-        let proj_idx = self.proj_places.len();
-        self.proj_places.push(place);
+        let proj_idx = self.work.0.proj_places.len();
+        self.work.0.proj_places.push(place);
         let places = &self.air.0.places;
-        self.proj_slots.record_push(&self.proj_places, proj_idx, hash, |&pid| {
+        self.proj_slots.record_push(&self.work.0.proj_places, proj_idx, hash, |&pid| {
             match places.get(pid.index()).and_then(|p| p.parent.zip(p.projection)) {
                 Some((parent, proj)) => hash_proj_key(parent, proj),
                 None => 0,
@@ -1405,7 +1438,9 @@ using alloc: Alloc<'a> {
         if storage {
             self.emit(StmtKind::StorageLive(local), span)?;
         }
-        self.live.push(Live { place, drop, storage, cleanup: None, super_block: None });
+        with alloc = self.air.1 {
+            self.work.0.live.push(Live { place, drop, storage, cleanup: None, super_block: None });
+        }
         Ok(())
     }
 
@@ -1417,25 +1452,27 @@ using alloc: Alloc<'a> {
     }
 
     fn bind(&mut self, pat: PatId, place: PlaceId) -> Result<(), BuildError> {
-        *self.bindings.get_mut(pat.ix()).ok_or(malformed("a binding index"))? = Some(place);
+        *self.work.0.bindings.get_mut(pat.ix()).ok_or(malformed("a binding index"))? = Some(place);
         Ok(())
     }
 
     fn binding(&self, pat: PatId) -> Result<PlaceId, BuildError> {
-        self.bindings.get(pat.ix()).copied().flatten().ok_or(malformed("a local used before its binding"))
+        self.work.0.bindings.get(pat.ix()).copied().flatten().ok_or(malformed("a local used before its binding"))
     }
 
     fn block(&mut self, kind: BlockKind) -> Result<Block, BuildError> {
-        let id = Block(ix(self.blocks.len())?);
+        let id = Block(ix(self.work.0.blocks.len())?);
         self.facts.has_landing |= kind != BlockKind::Normal;
-        self.blocks.push(PendingBlock {
-            kind, first: None, last: None, incoming: false, incoming_goto: false,
-        });
+        with alloc = self.air.1 {
+            self.work.0.blocks.push(PendingBlock {
+                kind, first: None, last: None, incoming: false, incoming_goto: false,
+            });
+        }
         Ok(id)
     }
 
     fn begin(&mut self, block: Block) -> Result<(), BuildError> {
-        let pending = self.blocks.get(block.index()).ok_or(malformed("an AIR block index"))?;
+        let pending = self.work.0.blocks.get(block.index()).ok_or(malformed("an AIR block index"))?;
         if self.current.is_some() || pending.first.is_some() {
             return Err(malformed("an AIR block begun before its predecessor ended"));
         }
@@ -1451,13 +1488,14 @@ using alloc: Alloc<'a> {
         }
         self.record_statement(block, kind, span)?;
         let arena = self.air.1;
+        let work = &mut self.work.0;
         with alloc = arena {
             self.air.0.statements.push(Statement { kind, span });
+            work.stmt_next.push(NO_STMT);
         }
-        self.stmt_next.push(NO_STMT);
-        let pending = self.blocks.get_mut(block.index()).ok_or(malformed("an AIR block index"))?;
+        let pending = work.blocks.get_mut(block.index()).ok_or(malformed("an AIR block index"))?;
         if let Some(last) = pending.last {
-            *self.stmt_next.get_mut(last as usize).ok_or(malformed("an AIR statement predecessor"))? = at;
+            *work.stmt_next.get_mut(idx(last)).ok_or(malformed("an AIR statement predecessor"))? = at;
         } else {
             pending.first = Some(at);
         }
@@ -1515,13 +1553,13 @@ using alloc: Alloc<'a> {
 
     fn run_defers(&mut self, defer_mark: usize, span: Span) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
-        if self.in_defer || defer_mark == self.defers.len() {
+        if self.in_defer || defer_mark == self.work.0.defers.len() {
             return Ok(());
         }
         self.in_defer = true;
-        for i in (defer_mark..self.defers.len()).rev() {
-            let cleanup = *self.defers.get(i).ok_or(malformed("an AIR defer entry"))?;
-            let local_mark = self.live.len();
+        for i in (defer_mark..self.work.0.defers.len()).rev() {
+            let cleanup = *self.work.0.defers.get(i).ok_or(malformed("an AIR defer entry"))?;
+            let local_mark = self.work.0.live.len();
             self.discard(cleanup)?;
             if self.current.is_none() {
                 return Err(
@@ -1529,19 +1567,19 @@ using alloc: Alloc<'a> {
                 );
             }
             self.drop_entries(local_mark, span)?;
-            self.live.truncate(local_mark);
+            self.work.0.live.truncate(local_mark);
         }
         self.in_defer = false;
         Ok(())
     }
 
     fn drop_entries(&mut self, mark: usize, span: Span) -> Result<(), BuildError> {
-        self.drop_range(mark, self.live.len(), span)
+        self.drop_range(mark, self.work.0.live.len(), span)
     }
 
     fn drop_range(&mut self, start: usize, end: usize, span: Span) -> Result<(), BuildError> {
         for i in (start..end).rev() {
-            let live = *self.live.get(i).ok_or(malformed("an AIR live entry"))?;
+            let live = *self.work.0.live.get(i).ok_or(malformed("an AIR live entry"))?;
             if live.drop != DropAction::None {
                 let next = self.block(BlockKind::Normal)?;
                 // Later entries in this range have already been dropped. The
@@ -1563,31 +1601,33 @@ using alloc: Alloc<'a> {
     }
 
     fn remove_live_range(&mut self, start: usize, end: usize) -> Result<(), BuildError> {
-        if start > end || end > self.live.len() {
+        if start > end || end > self.work.0.live.len() {
             return Err(malformed("an AIR live range"));
         }
-        drop(self.live.drain(start..end));
-        for entry in self.live.get_mut(start..).ok_or(malformed("an AIR live suffix"))? {
+        let new_len = self.work.0.live.len() - (end - start);
+        self.work.0.live.copy_within(end.., start);
+        self.work.0.live.truncate(new_len);
+        for entry in self.work.0.live.get_mut(start..).ok_or(malformed("an AIR live suffix"))? {
             entry.cleanup = None;
         }
         Ok(())
     }
 
     fn unwind(&mut self, limit: usize, span: Span) -> Result<Unwind, BuildError> {
-        self.unwind_ranges(limit, self.live.len(), span)
+        self.unwind_ranges(limit, self.work.0.live.len(), span)
     }
 
     fn unwind_ranges(&mut self, prefix: usize, suffix: usize, span: Span) -> Result<Unwind, BuildError> {
         if self.adts.panic() == Panic::Abort {
             return Ok(Unwind::Unreachable);
         }
-        if !self.defers.is_empty() {
+        if !self.work.0.defers.is_empty() {
             return Err(BuildError::NoCleanup { what: "AIR unwind with an active defer" });
         }
         let current = self.current.take();
         let mut head = None;
-        for i in (0..prefix).chain(suffix..self.live.len()) {
-            let live = *self.live.get(i).ok_or(malformed("an AIR live entry"))?;
+        for i in (0..prefix).chain(suffix..self.work.0.live.len()) {
+            let live = *self.work.0.live.get(i).ok_or(malformed("an AIR live entry"))?;
             if live.drop == DropAction::None {
                 continue;
             }
@@ -1610,7 +1650,7 @@ using alloc: Alloc<'a> {
                 .ok_or(malformed("an AIR cleanup without a drop action"))?;
             self.emit(statement, span)?;
             if i < prefix {
-                self.live.get_mut(i).ok_or(malformed("an AIR cleanup entry"))?.cleanup = Some(block);
+                self.work.0.live.get_mut(i).ok_or(malformed("an AIR cleanup entry"))?.cleanup = Some(block);
             }
             head = Some(block);
         }

@@ -3,6 +3,7 @@
 //! would erase a nonzero value or exceed the exact integer range. Durations and byte
 //! counts use blaze-text's `duration` and `byte_count`.
 
+use blaze_own::planted::NoPlant;
 use blaze_text::{Put, Show, Writes};
 
 use crate::{
@@ -37,7 +38,7 @@ fn scaled<P: Put + ?Sized>(value: i128, unit: i128, out: &mut P) {
 fn scaled_float<P: Put + ?Sized>(x: f64, unit: f64, out: &mut P) {
     let t = core::f64::math::round(x / unit * 1000.0);
     if t.abs() < 9.0e15 && (t != 0.0 || x == 0.0) {
-        scaled(t as i128, 1000, out);
+        scaled(i128::from(crate::exact::to_grid(t, 1, NoPlant)), 1000, out);
     } else {
         out.float(x / unit);
     }

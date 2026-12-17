@@ -11,7 +11,8 @@
 //! (`type Item = <I as Iterator>::Item`), which is normalized again. That is a work list over
 //! rounds of the ground table, never a recursion, bounded by [`ROUNDS`].
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::scratch as scratch_vec;
 use blaze_typeck::{List, PNode, PTy, PortableTys};
 
 use crate::BuildError;
@@ -75,20 +76,29 @@ fn normalize_ground_steps(
     facts: &dyn LayoutFacts,
     scratch: Alloc<'_>,
 ) -> Result<(PTy, u32), BuildError> {
-    let mut top = top;
-    let mut reached: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
-    let mut walk = crate::instance::SparseReach::new_in(scratch);
-    let mut mapped: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    with alloc = scratch {
+        normalize_rounds(ground, top, facts)
+    }
+}
+
+fn normalize_rounds(
+    ground: &mut PortableTys<'_>,
+    mut top: PTy,
+    facts: &dyn LayoutFacts,
+) -> Result<(PTy, u32), BuildError> using alloc: Alloc<'_> {
+    let mut reached = scratch_vec(Vec::<u32>::new(), alloc);
+    let mut walk = crate::instance::SparseReach::new_in(alloc);
+    let mut mapped = scratch_vec(Vec::<PTy>::new(), alloc);
     // Whether each mapped type may still hold a projection (a solver's answer, or a node over one):
     // a projection whose arguments are dirty waits for the next round, so the solver is only
     // ever asked with concrete arguments.
-    let mut dirty: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
-    let mut children: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    let mut list: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    let mut dirty = scratch_vec(Vec::<bool>::new(), alloc);
+    let mut children = scratch_vec(Vec::<PTy>::new(), alloc);
+    let mut list = scratch_vec(Vec::<PTy>::new(), alloc);
     // Ground aliases already proven `NormStep::Irreducible` in an earlier round of this call:
     // skip re-querying them in O(1) when a sibling projection drives additional rounds.
     let mut irreducible: crate::instance::PtyMap<(), Alloc<'_>> =
-        crate::instance::PtyMap::new_in(scratch);
+        crate::instance::PtyMap::new_in(alloc);
     let mut last = None;
     for round in 0..ROUNDS {
         walk.collect(ground.view(), top, &mut reached, |_| false, "a type index past the ground table")?;
@@ -98,7 +108,7 @@ fn normalize_ground_steps(
         for &at in reached.iter() {
             let node = ground.view().node(PTy(at)).map_err(past)?;
             children.clear();
-            crate::instance::each_child(ground.view(), node, &mut children)?;
+            crate::instance::each_child_cap(ground.view(), node, &mut children)?;
             let mut changed = false;
             let mut child_dirty = false;
             for &c in children.iter() {
@@ -192,8 +202,8 @@ fn remap_list(
     l: List,
     reached: &[u32],
     mapped: &[PTy],
-    list: &mut Vec<PTy, Alloc<'_>>,
-) -> Result<List, BuildError> {
+    list: &mut Vec<PTy>,
+) -> Result<List, BuildError> using alloc: Alloc<'_> {
     list.clear();
     for &t in ground.view().list(l).map_err(past)? {
         list.push(*mapped.get(crate::instance::reach_index(reached, t)?).ok_or_else(|| past(()))?);

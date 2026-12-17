@@ -7,7 +7,11 @@ use blaze_typeck::typed_body::{
 };
 #[cfg(feature = "regex")]
 use blaze_typeck::typed_body::Block;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec as CapVec, blaze_int::idx};
+#[cfg(feature = "regex")]
+use blaze_own::blaze_int::Cast;
+#[cfg(test)]
+use blaze_own::Vec;
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 #[cfg(feature = "regex")]
 use blaze_typeck::regex_dfa::{
@@ -88,22 +92,33 @@ fn signed_shift_count<T: Copy>(
 
 /// Nested expressions append after their parent's mark. Commit each completed
 /// operand list to AIR as one contiguous range, then reuse that suffix.
-pub(super) struct ExprScratch<A: Allocator> {
-    pub(super) operands: Vec<Operand, A>,
-    activations: Vec<u32, A>,
-    fields: Vec<StructField, A>,
-    spreads: Vec<(AirTy, Option<usize>), A>,
-    ground: Vec<PTy, A>,
+#[blaze::linear]
+pub(super) struct ExprScratch {
+    pub(super) operands: CapVec<Operand>,
+    activations: CapVec<u32>,
+    fields: CapVec<StructField>,
+    spreads: CapVec<(AirTy, Option<usize>)>,
+    ground: CapVec<PTy>,
 }
 
-impl<A: Allocator + Copy> ExprScratch<A> {
-    pub(super) fn new(backing: A) -> Self {
+impl DropWith<Alloc<'_>> for ExprScratch {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.operands.drop_with(alloc);
+        self.activations.drop_with(alloc);
+        self.fields.drop_with(alloc);
+        self.spreads.drop_with(alloc);
+        self.ground.drop_with(alloc);
+    }
+}
+
+impl ExprScratch {
+    pub(super) fn new() -> Self {
         Self {
-            operands: Vec::new_in(backing),
-            activations: Vec::new_in(backing),
-            fields: Vec::new_in(backing),
-            spreads: Vec::new_in(backing),
-            ground: Vec::new_in(backing),
+            operands: CapVec::new(),
+            activations: CapVec::new(),
+            fields: CapVec::new(),
+            spreads: CapVec::new(),
+            ground: CapVec::new(),
         }
     }
 }
@@ -379,7 +394,7 @@ using alloc: Alloc<'a> {
             .map_err(|_| malformed("a source union member list past the ground table"))?;
         let dst_members = ground.list(dst_list)
             .map_err(|_| malformed("a target union member list past the ground table"))?;
-        let mut remap = Vec::with_capacity_in(src_members.len(), self.backing);
+        let mut remap = super::scratch(CapVec::with_capacity(src_members.len()), alloc);
         let mut identity = src_members.len() == dst_members.len();
         for (src_idx, &member) in src_members.iter().enumerate() {
             let Some(dst_idx) = dst_members.iter().position(|&dm| dm == member) else {
@@ -424,7 +439,7 @@ using alloc: Alloc<'a> {
         let done = self.block(BlockKind::Normal)?;
         let otherwise = self.block(BlockKind::Normal)?;
         let case_start = ix(self.air.0.cases.len())?;
-        for &(src_idx, _, _) in &remap {
+        for &(src_idx, _, _) in remap.iter() {
             let block = self.block(BlockKind::Normal)?;
             self.air.0.cases.push(SwitchCase {
                 value: u128::from(src_idx),
@@ -433,9 +448,9 @@ using alloc: Alloc<'a> {
         }
         let cases = Range { start: case_start, end: ix(self.air.0.cases.len())? };
         self.emit(StmtKind::SwitchInt { on: Operand::Copy(tag), cases, otherwise }, span)?;
-        for (src_idx, dst_idx, member_pty) in remap {
+        for &(src_idx, dst_idx, member_pty) in remap.iter() {
             let block = self.air.0.cases.get(cases.range())
-                .and_then(|cases| cases.get(src_idx as usize))
+                .and_then(|cases| cases.get(idx(src_idx)))
                 .ok_or(malformed("a missing union widening case"))?.target;
             self.begin(block)?;
             let member_ty = self.air_type(member_pty)?;
@@ -792,7 +807,7 @@ using alloc: Alloc<'a> {
     /// Fold only a direct usize constant, using the same ground arguments as Stage B.
     fn fixed_index(
         &mut self, operand: Operand, len: u128,
-    ) -> Result<Option<Proj>, BuildError> {
+    ) -> Result<Option<Proj>, BuildError> using alloc: Alloc<'a> {
         let Operand::Const(id) = operand else { return Ok(None) };
         let kind = self.air.0.consts.get(id.index())
             .ok_or(malformed("an AIR index constant"))?.kind;
@@ -804,7 +819,7 @@ using alloc: Alloc<'a> {
             } else if let ConstKind::Item { item, args } = kind {
                 let args = self.air.0.tys.view().list(args)
                     .ok_or(malformed("array index constant arguments"))?;
-                let ground = &mut self.expr_scratch.ground;
+                let ground = &mut self.expr_scratch.0.ground;
                 let mark = ground.len();
                 for arg in args {
                     ground.push(*self.ground_types.get(arg.index())
@@ -916,20 +931,20 @@ using alloc: Alloc<'a> {
         Ok(Some((item, args)))
     }
 
-    pub(super) fn ground_args(&mut self, args: List) -> Result<List, BuildError> {
+    pub(super) fn ground_args(&mut self, args: List) -> Result<List, BuildError> using alloc: Alloc<'a> {
         let types = self.checked.types.view();
         let args = types.list(args).map_err(|_| malformed("a call's generic argument list"))?;
-        let mark = self.expr_scratch.ground.len();
+        let mark = self.expr_scratch.0.ground.len();
         for &ty in args {
             let ground = self.ground_type(ty)?;
-            self.expr_scratch.ground.push(ground);
+            self.expr_scratch.0.ground.push(ground);
         }
         let result = self.subst
             .ground
-            .intern_list(self.expr_scratch.ground.get(mark..)
+            .intern_list(self.expr_scratch.0.ground.get(mark..)
                 .ok_or(malformed("a call argument mark"))?)
             .map_err(|_| malformed("a call's ground argument list"));
-        self.expr_scratch.ground.truncate(mark);
+        self.expr_scratch.0.ground.truncate(mark);
         result
     }
 
@@ -969,10 +984,10 @@ using alloc: Alloc<'a> {
     pub(super) fn commit_operands(&mut self, mark: usize) -> Result<Range, BuildError>
     using alloc: Alloc<'a> {
         let start = ix(self.air.0.operands.len())?;
-        let operands = self.expr_scratch.operands.get(mark..)
+        let operands = self.expr_scratch.0.operands.get(mark..)
             .ok_or(malformed("an invalid call operand mark"))?;
         self.air.0.operands.extend_from_slice(operands);
-        self.expr_scratch.operands.truncate(mark);
+        self.expr_scratch.0.operands.truncate(mark);
         Ok(Range { start, end: ix(self.air.0.operands.len())? })
     }
 
@@ -997,7 +1012,7 @@ using alloc: Alloc<'a> {
         } else {
             None
         };
-        let unwind = self.unwind(self.live.len(), span)?;
+        let unwind = self.unwind(self.work.0.live.len(), span)?;
         let dest = dest.filter(|_| next.is_some());
         let row = if matches!(self.callee_row(callee)?, Callee::Intrinsic { .. })
             && using_args.is_empty()
@@ -1120,19 +1135,19 @@ using alloc: Alloc<'a> {
                 direct.map_or(false, |(key, _)| self.adts.abi(key) == Some(Abi::RustCall))
             }
         };
-        let activation_mark = self.expr_scratch.activations.len();
-        let mark = self.expr_scratch.operands.len();
+        let activation_mark = self.expr_scratch.0.activations.len();
+        let mark = self.expr_scratch.0.operands.len();
         if let Some((_, receiver)) = prefix {
-            self.expr_scratch.operands.push(receiver);
+            self.expr_scratch.0.operands.push(receiver);
         }
         if overloaded {
             let receiver = function.ok_or(malformed("an overloaded call without a receiver"))?;
             let arg = self.call_argument(receiver)?;
-            self.expr_scratch.operands.push(arg);
+            self.expr_scratch.0.operands.push(arg);
         }
         if let Some(receiver) = receiver {
             let arg = self.call_argument(receiver)?;
-            self.expr_scratch.operands.push(arg);
+            self.expr_scratch.0.operands.push(arg);
         }
         for (i, &arg) in expressions.iter().enumerate() {
             let index = ix(i)?;
@@ -1160,10 +1175,10 @@ using alloc: Alloc<'a> {
             if spread_tuple && i + 1 == expressions.len() {
                 self.spread_call_tuple(operand, arg)?;
             } else {
-                self.expr_scratch.operands.push(operand);
+                self.expr_scratch.0.operands.push(operand);
             }
         }
-        let explicit = self.expr_scratch.operands.len().checked_sub(mark)
+        let explicit = self.expr_scratch.0.operands.len().checked_sub(mark)
             .ok_or(malformed("an invalid explicit argument mark"))?;
         for row in self.checked.call_using_args_of(expr) {
             let target = self.check_type(row.target_ty)?;
@@ -1229,14 +1244,14 @@ using alloc: Alloc<'a> {
                     self.lower_canonical_default_using(expr, target, witness_adt, by_ref)?
                 }
             };
-            self.expr_scratch.operands.push(operand);
+            self.expr_scratch.0.operands.push(operand);
         }
-        for i in activation_mark..self.expr_scratch.activations.len() {
-            let &loan = self.expr_scratch.activations.get(i)
+        for i in activation_mark..self.expr_scratch.0.activations.len() {
+            let &loan = self.expr_scratch.0.activations.get(i)
                 .ok_or(malformed("a missing two-phase activation"))?;
             self.emit(StmtKind::TwoPhaseActivate(loan), self.span(expr))?;
         }
-        self.expr_scratch.activations.truncate(activation_mark);
+        self.expr_scratch.0.activations.truncate(activation_mark);
         if dest.is_some() {
             let args = self.commit_operands(mark)?;
             let split = args.start.checked_add(ix(explicit)?)
@@ -1377,26 +1392,26 @@ using alloc: Alloc<'a> {
             }
             Ok(false)
         };
-        let mut ordered = Vec::with_capacity_in(self.live.len(), self.backing);
-        for live in &self.live {
+        let mut ordered = super::scratch(CapVec::with_capacity(self.work.0.live.len()), alloc);
+        for live in self.work.0.live.iter() {
             if kept(live)? {
                 ordered.push(*live);
             }
         }
         let mark = ordered.len();
-        for live in &self.live {
+        for live in self.work.0.live.iter() {
             if !kept(live)? {
                 ordered.push(*live);
             }
         }
-        for live in &mut ordered {
+        for live in ordered.iter_mut() {
             live.cleanup = None;
         }
-        let saved = core::mem::replace(&mut self.live, ordered);
+        blaze_own::swap_linear(&mut self.work.0.live, &mut *ordered);
         let result = self.run_defers(0, span)
             .and_then(|()| self.drop_entries(mark, span))
             .and_then(|()| self.emit(StmtKind::TailCall { callee, args }, span));
-        self.live = saved;
+        blaze_own::swap_linear(&mut self.work.0.live, &mut *ordered);
         result
     }
 
@@ -1421,7 +1436,7 @@ using alloc: Alloc<'a> {
             let ty = self.air_type(ty)?;
             let place = self.project(tuple, Proj::Field(ix(field)?), ty)?;
             let value = self.consume(place)?;
-            self.expr_scratch.operands.push(value);
+            self.expr_scratch.0.operands.push(value);
         }
         Ok(())
     }
@@ -1443,7 +1458,7 @@ using alloc: Alloc<'a> {
         let PNode::FnDef(item, generics) = self.node(self.operand_type(function)?)? else {
             return Err(self.unsupported(expr, "const_eval_select with a run-time function that is not a function item"));
         };
-        let mark = self.expr_scratch.operands.len();
+        let mark = self.expr_scratch.0.operands.len();
         self.spread_call_tuple(operand, tuple)?;
         let callee = self.direct_callee(item, generics, false)?;
         let args = self.commit_operands(mark)?;
@@ -1503,7 +1518,7 @@ using alloc: Alloc<'a> {
             if let Some((i, _)) = self.air.0.loans.iter().enumerate().skip(first).rev()
                 .find(|(_, loan)| loan.kind == BorrowKind::TwoPhase)
             {
-                self.expr_scratch.activations.push(ix(i)?);
+                self.expr_scratch.0.activations.push(ix(i)?);
             } else {
                 return Err(malformed("an AIR two-phase call argument without a reservation"));
             }
@@ -1554,11 +1569,11 @@ using alloc: Alloc<'a> {
         fields: &[ExprId],
         kind: AggregateKind,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        let mark = self.expr_scratch.operands.len();
+        let mark = self.expr_scratch.0.operands.len();
         for &field in fields {
             let operand = self.operand(field)?;
             let operand = self.freeze(operand, field)?;
-            self.expr_scratch.operands.push(operand);
+            self.expr_scratch.0.operands.push(operand);
         }
         let operands = self.commit_operands(mark)?;
         let ty = self.place_row(dest)?.ty;
@@ -1589,7 +1604,7 @@ using alloc: Alloc<'a> {
             .field_inits
             .get(super::list_range(fields)?)
             .ok_or(malformed("struct field expressions"))?;
-        let mark = self.expr_scratch.fields.len();
+        let mark = self.expr_scratch.0.fields.len();
         let node = self.node(ty)?;
         let (variant, is_union) = if let PNode::Adt(item, _) = node {
             let variant = match self.expr_def(expr) {
@@ -1607,7 +1622,7 @@ using alloc: Alloc<'a> {
             let count = usize::try_from(def.fields.len).map_err(|_| malformed("variant length"))?;
             let fields = adt.fields.get(start..).and_then(|tail| tail.get(..count))
                 .ok_or(malformed("variant field types"))?;
-            self.expr_scratch.fields.extend(fields.iter().map(|field| StructField::new(field.name)));
+            self.expr_scratch.0.fields.extend_from_iter(fields.iter().map(|field| StructField::new(field.name)));
             (variant, adt.kind == AdtKind::Union)
         } else if let PNode::Record(schema, _) = node {
             let fields = self
@@ -1616,7 +1631,7 @@ using alloc: Alloc<'a> {
                 .view()
                 .record_names(schema)
                 .ok_or(malformed("record field names"))?;
-            self.expr_scratch.fields.extend(fields.iter().copied().map(StructField::new));
+            self.expr_scratch.0.fields.extend_from_iter(fields.iter().copied().map(StructField::new));
             (0, false)
         } else {
             return Err(malformed("a struct literal of non-aggregate type"));
@@ -1628,10 +1643,10 @@ using alloc: Alloc<'a> {
             if base != StructBase::None {
                 return Err(malformed("a union initializer with a base"));
             }
-            let index = self.expr_scratch.fields.get(mark..).ok_or(malformed("union fields"))?
+            let index = self.expr_scratch.0.fields.get(mark..).ok_or(malformed("union fields"))?
                 .iter().position(|slot| slot.name == field.name)
                 .ok_or(malformed("a union initializer's selected field"))?;
-            self.expr_scratch.fields.truncate(mark);
+            self.expr_scratch.0.fields.truncate(mark);
             let index = ix(index)?;
             let field_ty = self.field_type(ty, variant, index)?;
             if dest_ty != ty {
@@ -1643,10 +1658,10 @@ using alloc: Alloc<'a> {
             let target = self.project(dest, Proj::Field(index), field_ty)?;
             return self.lower_into(field.expr, target);
         }
-        let targets = self.expr_scratch.fields.get(mark..).ok_or(malformed("struct fields"))?;
+        let targets = self.expr_scratch.0.fields.get(mark..).ok_or(malformed("struct fields"))?;
         let names = StructField::index(targets, self.backing)?;
         for field in fields {
-            let targets = self.expr_scratch.fields.get(mark..).ok_or(malformed("struct fields"))?;
+            let targets = self.expr_scratch.0.fields.get(mark..).ok_or(malformed("struct fields"))?;
             let index = names.find_by(targets, field.name.0, |slot| slot.name == field.name)
                 .ok_or(malformed("a named field absent from its constructor"))?;
             let operand = self.operand(field.expr)?;
@@ -1654,7 +1669,7 @@ using alloc: Alloc<'a> {
             // another initializer can modify its source.
             let place = self.materialize(operand, field.expr)?;
             let value = self.consume(place)?;
-            self.expr_scratch.fields.get_mut(mark..).and_then(|fields| fields.get_mut(index))
+            self.expr_scratch.0.fields.get_mut(mark..).and_then(|fields| fields.get_mut(index))
                 .ok_or(malformed("struct initializer field"))?.value = Some(value);
         }
         if let Some(spreads) = blaze_typeck::zir::multi_spread_bases(self.body, expr, base) {
@@ -1665,7 +1680,7 @@ using alloc: Alloc<'a> {
             // 3. Evaluate each spread base expression ONCE in left-to-right source order so side
             //    effects and drops happen exactly once, projecting only its winning fields
             //    and materializing before any later spread can alias.
-            let spread_mark = self.expr_scratch.spreads.len();
+            let spread_mark = self.expr_scratch.0.spreads.len();
             for (spread_idx, &spread_expr) in spreads.iter().enumerate() {
                 let spread_air_ty = self.adjusted_type(spread_expr)?;
                 let PNode::Record(spread_schema, _) = self.node(spread_air_ty)? else {
@@ -1677,7 +1692,7 @@ using alloc: Alloc<'a> {
                     .view()
                     .record_names(spread_schema)
                     .ok_or(malformed("record spread field names"))?;
-                let targets = self.expr_scratch.fields.get_mut(mark..)
+                let targets = self.expr_scratch.0.fields.get_mut(mark..)
                     .ok_or(malformed("spread target fields"))?;
                 for (src_pos, &name) in spread_names.iter().enumerate() {
                     if let Some(index) = names.find_by(targets, name.0, |slot| slot.name == name) {
@@ -1687,19 +1702,20 @@ using alloc: Alloc<'a> {
                         }
                     }
                 }
-                self.expr_scratch.spreads.push((spread_air_ty, None));
+                self.expr_scratch.0.spreads.push((spread_air_ty, None));
             }
             // Group winners in destination order without rescanning all targets per spread.
-            let sources = self.expr_scratch.spreads.get_mut(spread_mark..)
+            let scratch = &mut self.expr_scratch.0;
+            let sources = scratch.spreads.get_mut(spread_mark..)
                 .ok_or(malformed("spread sources"))?;
-            for (index, slot) in self.expr_scratch.fields.iter_mut().enumerate().skip(mark).rev() {
+            for (index, slot) in scratch.fields.iter_mut().enumerate().skip(mark).rev() {
                 if let Some((spread, _)) = slot.spread {
                     let source = sources.get_mut(spread).ok_or(malformed("winning spread"))?;
                     slot.next_winner = source.1.replace(index);
                 }
             }
             for (spread_idx, &spread_expr) in spreads.iter().enumerate() {
-                let &(spread_air_ty, mut winner) = self.expr_scratch.spreads.get(spread_mark..)
+                let &(spread_air_ty, mut winner) = self.expr_scratch.0.spreads.get(spread_mark..)
                     .and_then(|sources| sources.get(spread_idx))
                     .ok_or(malformed("spread source"))?;
                 let mut source: Option<PlaceId> = None;
@@ -1708,7 +1724,7 @@ using alloc: Alloc<'a> {
                     self.place_base(spread_expr)?;
                 }
                 while let Some(target_idx) = winner {
-                    let field = self.expr_scratch.fields.get(target_idx)
+                    let field = self.expr_scratch.0.fields.get(target_idx)
                         .ok_or(malformed("winning spread field"))?;
                     winner = field.next_winner;
                     let (_, src_field_idx) = field.spread.ok_or(malformed("missing spread source"))?;
@@ -1735,11 +1751,11 @@ using alloc: Alloc<'a> {
                     } else {
                         op
                     };
-                    self.expr_scratch.fields.get_mut(target_idx)
+                    self.expr_scratch.0.fields.get_mut(target_idx)
                         .ok_or(malformed("winning spread field"))?.value = Some(value);
                 }
             }
-            self.expr_scratch.spreads.truncate(spread_mark);
+            self.expr_scratch.0.spreads.truncate(spread_mark);
         } else if let StructBase::Expr(base) = base {
             let mut source = None;
             let (indices, tys) = self.checked.fru_fields_of(expr);
@@ -1760,8 +1776,8 @@ using alloc: Alloc<'a> {
                     self.project(src, Proj::Field(index), ty)?
                 };
                 let value = self.consume(place)?;
-                self.expr_scratch.fields.get_mut(mark..)
-                    .and_then(|fields| fields.get_mut(index as usize))
+                self.expr_scratch.0.fields.get_mut(mark..)
+                    .and_then(|fields| fields.get_mut(idx(index)))
                     .ok_or(malformed("a struct update field outside its constructor"))?.value = Some(value);
             }
             if indices.is_empty() {
@@ -1778,16 +1794,16 @@ using alloc: Alloc<'a> {
                 };
                 let item = self.item(item, ref_kind::CONST)?;
                 let value = self.constant(field_ty, ConstKind::Item { item, args })?;
-                self.expr_scratch.fields.get_mut(mark..)
-                    .and_then(|fields| fields.get_mut(index as usize))
+                self.expr_scratch.0.fields.get_mut(mark..)
+                    .and_then(|fields| fields.get_mut(idx(index)))
                     .ok_or(malformed("a default field outside its constructor"))?.value = Some(value);
             }
         }
         let start = ix(self.air.0.operands.len())?;
-        for slot in self.expr_scratch.fields.get(mark..).ok_or(malformed("struct fields"))? {
+        for slot in self.expr_scratch.0.fields.get(mark..).ok_or(malformed("struct fields"))? {
             self.air.0.operands.push(slot.value.ok_or(malformed("missing struct initializer field"))?);
         }
-        self.expr_scratch.fields.truncate(mark);
+        self.expr_scratch.0.fields.truncate(mark);
         let operands = Range { start, end: ix(self.air.0.operands.len())? };
         let kind = if matches!(self.node(ty)?, PNode::Record(..)) {
             AggregateKind::Tuple
@@ -1852,19 +1868,19 @@ using alloc: Alloc<'a> {
             let index = usize::try_from(absolute).map_err(|_| malformed("ADT field index"))?;
             let ty = adt.fields.get(index).ok_or(malformed("ADT field type"))?.ty;
             let view = self.subst.ground.view();
-            let mark = self.expr_scratch.ground.len();
-            self.expr_scratch.ground.extend_from_slice(
+            let mark = self.expr_scratch.0.ground.len();
+            self.expr_scratch.0.ground.extend_from_slice(
                 view.list(args).map_err(|_| malformed("an ADT's generic argument list"))?,
             );
             let ty = ground(
                 adt.types,
                 ty,
-                self.expr_scratch.ground.get(mark..).ok_or(malformed("ADT field arguments"))?,
+                self.expr_scratch.0.ground.get(mark..).ok_or(malformed("ADT field arguments"))?,
                 self.subst.ground,
                 self.subst.scratch,
                 self.adts.facts(),
             ).map_err(|error| error.in_field(item, absolute))?;
-            self.expr_scratch.ground.truncate(mark);
+            self.expr_scratch.0.ground.truncate(mark);
             self.air_type(ty)
         } else {
             Err(malformed("a field on a non-aggregate type"))
@@ -2113,7 +2129,7 @@ using alloc: Alloc<'a> {
                 self.begin(resume)
             }
             Expr::Defer(cleanup) => {
-                self.defers.push(cleanup);
+                self.work.0.defers.push(cleanup);
                 self.unit(dest, span)
             }
             Expr::Let { .. } => {
@@ -2146,7 +2162,7 @@ using alloc: Alloc<'a> {
         let next = self.block(BlockKind::Normal)?;
         // DropPlace deinitializes the old value on both edges. For a local
         // replacement, the cleanup ladder then drops the waiting RHS.
-        let mut unwind = self.unwind(self.live.len(), span)?;
+        let mut unwind = self.unwind(self.work.0.live.len(), span)?;
         if unwind != Unwind::Unreachable && self.place_row(target)?.parent.is_some() {
             // A projected place may be observed by its owner during cleanup.
             // Install the replacement before giving control back to that owner.
@@ -2245,8 +2261,8 @@ using alloc: Alloc<'a> {
 
     fn capture_env_tuple(&mut self, expr: ExprId) -> Result<PlaceId, BuildError>
 using alloc: Alloc<'a> {
-        let mark = self.expr_scratch.operands.len();
-        let type_mark = self.expr_scratch.ground.len();
+        let mark = self.expr_scratch.0.operands.len();
+        let type_mark = self.expr_scratch.0.ground.len();
         for field in self.checked.env_fields_by::<blaze_typeck::Places>(expr) {
             let (mut place, taken) = self.capture_source(field)?;
             for offset in taken..field.len {
@@ -2284,17 +2300,17 @@ using alloc: Alloc<'a> {
                 }
             };
             let ty = self.ground_row(self.operand_type(operand)?)?;
-            self.expr_scratch.operands.push(operand);
-            self.expr_scratch.ground.push(ty);
+            self.expr_scratch.0.operands.push(operand);
+            self.expr_scratch.0.ground.push(ty);
         }
         let span = self.span(expr);
         let list = self
             .subst
             .ground
-            .intern_list(self.expr_scratch.ground.get(type_mark..)
+            .intern_list(self.expr_scratch.0.ground.get(type_mark..)
                 .ok_or(malformed("a closure environment type mark"))?)
             .map_err(|_| malformed("the closure environment type list"))?;
-        self.expr_scratch.ground.truncate(type_mark);
+        self.expr_scratch.0.ground.truncate(type_mark);
         let tuple_ty = self.new_type(PNode::Tuple(list))?;
         let tuple = self.temp(tuple_ty, expr)?;
         let captures = self.commit_operands(mark)?;
@@ -2357,7 +2373,7 @@ using alloc: Alloc<'a> {
     pub(super) fn variant_discriminant(
         &self, item: ItemKey, variant: u32, variant_count: usize,
     ) -> Result<u128, BuildError> {
-        if variant as usize >= variant_count {
+        if idx(variant) >= variant_count {
             return Err(malformed("an AIR discriminant outside the enum variant table"));
         }
         let facts = self.adts.facts();
@@ -2397,7 +2413,7 @@ using alloc: Alloc<'a> {
         let held_ty = self.check_type(held_checked)?;
         let held_ground = self.ground_row(held_ty)?;
 
-        let op_mark = self.live.len();
+        let op_mark = self.work.0.live.len();
         let op = self.operand(operand)?;
         if self.current.is_none() {
             return Ok(());
@@ -2431,7 +2447,7 @@ using alloc: Alloc<'a> {
                     LocalKind::Temp(_)
                 )
             {
-                if let Some((idx, _)) = self.live.iter().enumerate().skip(op_mark)
+                if let Some((idx, _)) = self.work.0.live.iter().enumerate().skip(op_mark)
                     .rfind(|(_, live)| live.place == op_place && live.storage)
                 {
                     self.remove_live_range(idx, idx + 1)?;
@@ -2440,12 +2456,12 @@ using alloc: Alloc<'a> {
             }
         }
 
-        let fut_mark = self.live.len();
-        let defer_mark = self.defers.len();
+        let fut_mark = self.work.0.live.len();
+        let defer_mark = self.work.0.defers.len();
         // `fut` already had `StorageLive` emitted before `into_future`; schedule its
         // drop and `StorageDead` from here through the `Ready` edge (or cancel/unwind).
         self.schedule(fut, false, span)?;
-        if let Some(last) = self.live.last_mut() {
+        if let Some(last) = self.work.0.live.last_mut() {
             last.storage = true;
         }
 
@@ -2624,8 +2640,8 @@ using alloc: Alloc<'a> {
                 self.emit(StmtKind::StorageDead(local), span)?;
             }
             self.exit_scope(fut_mark, defer_mark, span)?;
-            self.live.truncate(fut_mark);
-            self.defers.truncate(defer_mark);
+            self.work.0.live.truncate(fut_mark);
+            self.work.0.defers.truncate(defer_mark);
             return Ok(());
         }
 
@@ -2655,13 +2671,13 @@ using alloc: Alloc<'a> {
 
     fn capture_source(&mut self, field: blaze_typeck::EnvField) -> Result<(PlaceId, u32), BuildError>
 using alloc: Alloc<'a> {
-        if let Some(place) = self.bindings.get(field.base.ix()).copied().flatten() {
+        if let Some(place) = self.work.0.bindings.get(field.base.ix()).copied().flatten() {
             return Ok((place, 0));
         }
         // A nested closure can capture a place that the enclosing closure
         // holds only by projection. Start at that field of its environment.
         let (index, outer) = self
-            .capture_fields
+            .work.0.capture_fields
             .iter()
             .copied()
             .enumerate()
@@ -2676,7 +2692,7 @@ using alloc: Alloc<'a> {
             .ok_or(malformed("a nested closure capture without an enclosing binding or capture"))?;
 
         let place = self
-            .captures
+            .work.0.captures
             .get(index)
             .map(|capture| capture.referent)
             .ok_or(malformed("an enclosing closure capture without an AIR place"))?;
@@ -2731,7 +2747,7 @@ using alloc: Alloc<'a> {
                 })
             }
             Some(Def::TyParam(index)) => {
-                let arg = self.subst.args.get(index as usize).copied()
+                let arg = self.subst.args.get(idx(index)).copied()
                     .ok_or(malformed("a const generic argument"))?;
                 self.const_arg_kind(arg)
             }
@@ -2900,7 +2916,7 @@ using alloc: Alloc<'a> {
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let span = self.span(expr);
         let next = self.block(BlockKind::Normal)?;
-        let unwind = self.unwind(self.live.len(), span)?;
+        let unwind = self.unwind(self.work.0.live.len(), span)?;
         let msg = self.ops(msg)?;
         self.emit(StmtKind::Assert { cond, expected, kind, msg, next, unwind }, span)?;
         self.begin(next)
@@ -3263,11 +3279,11 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         }
 
         // Collect all regex arms in source order and verify eligibility before emitting any AIR.
-        let mut regex_arms: Vec<RegexArm<'_>, A> = Vec::new_in(self.backing);
-        let mut regex_arm_owner: Vec<usize, A> = Vec::new_in(self.backing);
-        let mut arm_has_bindings: Vec<bool, A> = Vec::with_capacity_in(arms.len(), self.backing);
+        let mut regex_arms = super::scratch(CapVec::<RegexArm<'_>>::new(), alloc);
+        let mut regex_arm_owner = super::scratch(CapVec::<usize>::new(), alloc);
+        let mut arm_has_bindings = super::scratch(CapVec::<bool>::with_capacity(arms.len()), alloc);
         let mut wildcard_arm: Option<usize> = None;
-        let mut work: Vec<PatId, A> = Vec::new_in(self.backing);
+        let mut work = super::scratch(CapVec::<PatId>::new(), alloc);
 
         for (arm_idx, arm) in arms.iter().enumerate() {
             if wildcard_arm.is_some() {
@@ -3277,7 +3293,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             if arm.guard.is_some() {
                 return Ok(false);
             }
-            let has_binds = !self.pattern_bindings(arm.pat, None)?.is_empty();
+            let has_binds = !self.pattern_bindings(arm.pat, None)?.0.is_empty();
             arm_has_bindings.push(has_binds);
             work.clear();
             work.push(arm.pat);
@@ -3357,19 +3373,19 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
 
         // All eligibility checks passed before emitting ANY AIR — now lower the scrutinee once.
         let span = self.span(expr);
-        let outer = self.live.len();
-        let outer_defers = self.defers.len();
+        let outer = self.work.0.live.len();
+        let outer_defers = self.work.0.defers.len();
         let scrutinee_place = self.place_base(scrutinee)?;
         let Some(str_place) = self.regex_str_place(scrutinee_place)? else {
             return Err(malformed("a regex match scrutinee whose type peeled to `str` failed deref"));
         };
 
         let join = self.block(BlockKind::Normal)?;
-        let mut arm_entry_blocks: Vec<Option<Block>, A> = Vec::with_capacity_in(arms.len(), self.backing);
+        let mut arm_entry_blocks = super::scratch(CapVec::<Option<Block>>::with_capacity(arms.len()), alloc);
         for _ in 0..arms.len() {
             arm_entry_blocks.push(None);
         }
-        let mut regex_targets: Vec<Block, A> = Vec::with_capacity_in(regex_arms.len(), self.backing);
+        let mut regex_targets = super::scratch(CapVec::<Block>::with_capacity(regex_arms.len()), alloc);
         for &owner_idx in regex_arm_owner.as_slice() {
             let slot = arm_entry_blocks.get_mut(owner_idx).ok_or(malformed("a regex arm owner"))?;
             let blk = match *slot {
@@ -3399,13 +3415,13 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             span,
         )?;
 
-        for ((arm, &entry), &has_bindings) in arms.iter().zip(&arm_entry_blocks).zip(&arm_has_bindings) {
+        for ((arm, &entry), &has_bindings) in arms.iter().zip(arm_entry_blocks.iter()).zip(arm_has_bindings.iter()) {
             let Some(entry) = entry else {
                 continue;
             };
             self.begin(entry)?;
-            let mark = self.live.len();
-            let defers = self.defers.len();
+            let mark = self.work.0.live.len();
+            let defers = self.work.0.defers.len();
             if has_bindings {
                 self.bind_pattern(arm.pat, scrutinee_place)?;
             }
@@ -3414,8 +3430,8 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 self.exit_scope(mark, defers, span)?;
                 self.emit(StmtKind::Goto(join), span)?;
             }
-            self.live.truncate(mark);
-            self.defers.truncate(defers);
+            self.work.0.live.truncate(mark);
+            self.work.0.defers.truncate(defers);
         }
 
         if wildcard_arm.is_none() {
@@ -3427,8 +3443,8 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             self.begin(join)?;
             self.exit_scope(outer, outer_defers, span)?;
         }
-        self.live.truncate(outer);
-        self.defers.truncate(outer_defers);
+        self.work.0.live.truncate(outer);
+        self.work.0.defers.truncate(outer_defers);
         Ok(true)
     }
 
@@ -3476,7 +3492,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let byte_ty = self.new_type(PNode::Uint(UintTy::U8))?;
         let idx_local = self.local(usize_ty, NonParamLocalKind::Temp(expr.0), true)?;
 
-        let mut node_blocks: Vec<Block, A> = Vec::with_capacity_in(n_nodes, self.backing);
+        let mut node_blocks = super::scratch(CapVec::<Block>::with_capacity(n_nodes), alloc);
         node_blocks.push(Block(0)); // root emits in current block
         for _ in 1..n_nodes {
             node_blocks.push(self.block(BlockKind::Normal)?);
@@ -3490,7 +3506,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             }
         };
 
-        let mut work: Vec<(usize, usize, u16), A> = Vec::new_in(self.backing);
+        let mut work = super::scratch(CapVec::<(usize, usize, u16)>::new(), alloc);
         work.push((0usize, 0usize, trie.node_best_arm(0)));
 
         while let Some((node_idx, depth, best_so_far)) = work.pop() {
@@ -3504,12 +3520,12 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 continue;
             }
 
-            let d_const = self.constant(usize_ty, ConstKind::Scalar { bits: depth as u128 })?;
+            let d_const = self.constant(usize_ty, ConstKind::Scalar { bits: Cast::<usize, u128>::widen(depth) })?;
             let has_more = self.test_value(expr, BinOp::Gt, len, d_const)?;
             self.test_switch(has_more, 0, default_target, span)?;
 
             let next_depth = depth.checked_add(1).ok_or(malformed("regex suffix depth overflow"))?;
-            let offset = self.constant(usize_ty, ConstKind::Scalar { bits: next_depth as u128 })?;
+            let offset = self.constant(usize_ty, ConstKind::Scalar { bits: Cast::<usize, u128>::widen(next_depth) })?;
             self.assign(idx_local, Value::Binary { op: BinOp::Sub, lhs: len, rhs: offset }, span)?;
             let proj = Proj::Index(self.place_row(idx_local)?.local);
             let elem = self.project(str_place, proj, byte_ty)?;
@@ -3599,7 +3615,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             span,
         )?;
         let ascii_table = minterms.ascii_classes();
-        let mut class_freq: Vec<u32, A> = Vec::with_capacity_in(num_classes, self.backing);
+        let mut class_freq = super::scratch(CapVec::<u32>::with_capacity(num_classes), alloc);
         for _ in 0..num_classes {
             class_freq.push(0);
         }
@@ -3613,7 +3629,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             .max_by_key(|&(_, count)| *count)
             .map_or(0usize, |(c, _)| c);
 
-        let mut set_cls_blocks: Vec<Option<Block>, A> = Vec::with_capacity_in(num_classes, self.backing);
+        let mut set_cls_blocks = super::scratch(CapVec::<Option<Block>>::with_capacity(num_classes), alloc);
         for _ in 0..num_classes {
             set_cls_blocks.push(None);
         }
@@ -3636,7 +3652,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                     b
                 }
             };
-            self.air.0.cases.push(SwitchCase { value: byte_val as u128, target: blk });
+            self.air.0.cases.push(SwitchCase { value: Cast::<usize, u128>::widen(byte_val), target: blk });
         }
         let ascii_cases = Range { start: ascii_cases_start, end: ix(self.air.0.cases.len())? };
         self.emit(
@@ -3651,7 +3667,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         for (c_idx, blk) in set_cls_blocks.iter().enumerate() {
             let Some(b) = *blk else { continue };
             self.begin(b)?;
-            let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: c_idx as u128 })?;
+            let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: Cast::<usize, u128>::widen(c_idx) })?;
             self.assign(cls, Value::Use(c_const), span)?;
             self.emit(StmtKind::Goto(transition_block), span)?;
         }
@@ -3798,19 +3814,19 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 self.test_switch(ge_lo, 0, next_check, span)?;
                 let le_hi = self.test_value(expr, BinOp::Le, Operand::Copy(cp), c_hi)?;
                 self.test_switch(le_hi, 0, next_check, span)?;
-                let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: c_idx as u128 })?;
+                let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: Cast::<usize, u128>::widen(c_idx) })?;
                 self.assign(cls, Value::Use(c_const), span)?;
                 self.emit(StmtKind::Goto(transition_block), span)?;
                 self.begin(next_check)?;
             }
-            let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: last_non_ascii_cls as u128 })?;
+            let c_const = self.constant(u32_ty, ConstKind::Scalar { bits: Cast::<usize, u128>::widen(last_non_ascii_cls) })?;
             self.assign(cls, Value::Use(c_const), span)?;
             self.emit(StmtKind::Goto(transition_block), span)?;
         }
 
         // 4. Shared `set_state` landing pads (dead sink states short-circuit directly to `fallback`).
-        let mut set_state_blocks: Vec<Block, A> = Vec::with_capacity_in(num_states, self.backing);
-        let mut state_dispatch_blocks: Vec<Block, A> = Vec::with_capacity_in(num_states, self.backing);
+        let mut set_state_blocks = super::scratch(CapVec::<Block>::with_capacity(num_states), alloc);
+        let mut state_dispatch_blocks = super::scratch(CapVec::<Block>::with_capacity(num_states), alloc);
         for s in 0..num_states {
             if dfa.is_dead_sink(s) {
                 set_state_blocks.push(fallback);
@@ -3825,7 +3841,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 continue;
             }
             self.begin(block)?;
-            let s_const = self.constant(u32_ty, ConstKind::Scalar { bits: s as u128 })?;
+            let s_const = self.constant(u32_ty, ConstKind::Scalar { bits: Cast::<usize, u128>::widen(s) })?;
             self.assign(state, Value::Use(s_const), span)?;
             self.emit(StmtKind::Goto(loop_head), span)?;
         }
@@ -3834,7 +3850,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         self.begin(transition_block)?;
         let st_cases_start = ix(self.air.0.cases.len())?;
         for (s, &target) in state_dispatch_blocks.iter().enumerate() {
-            self.air.0.cases.push(SwitchCase { value: s as u128, target });
+            self.air.0.cases.push(SwitchCase { value: Cast::<usize, u128>::widen(s), target });
         }
         let st_cases = Range { start: st_cases_start, end: ix(self.air.0.cases.len())? };
         self.emit(
@@ -3857,7 +3873,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             for c in 1..num_classes {
                 let next_blk = transition(c)?;
                 if next_blk != default_next {
-                    self.air.0.cases.push(SwitchCase { value: c as u128, target: next_blk });
+                    self.air.0.cases.push(SwitchCase { value: Cast::<usize, u128>::widen(c), target: next_blk });
                 }
             }
             let c_cases = Range { start: c_start, end: ix(self.air.0.cases.len())? };

@@ -329,6 +329,56 @@
         "crates/blaze-build/src/using_cap.rs",
         "crates/blaze-build/src/vtable.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H353",
+      "severity": "P1",
+      "summary": "Migrate internal vectors to cap::Vec and replace 288 production as casts",
+      "mechanism": "Pass the allocation capability on growth and guard scratch vectors for teardown on early returns. Use explicit integer conversions, enum tags and pointer address operations.",
+      "files": [
+        "crates/blaze-build/src/abi_split_result.rs",
+        "crates/blaze-build/src/body_layout.rs",
+        "crates/blaze-build/src/body_layout/const_data.rs",
+        "crates/blaze-build/src/body_lower.rs",
+        "crates/blaze-build/src/body_lower/asm.rs",
+        "crates/blaze-build/src/body_lower/closure.rs",
+        "crates/blaze-build/src/body_lower/control.rs",
+        "crates/blaze-build/src/body_lower/expr.rs",
+        "crates/blaze-build/src/body_lower/fmt.rs",
+        "crates/blaze-build/src/body_lower/outline.rs",
+        "crates/blaze-build/src/body_lower/place.rs",
+        "crates/blaze-build/src/body_lower/types.rs",
+        "crates/blaze-build/src/checked_lookup.rs",
+        "crates/blaze-build/src/compiled_world/dense.rs",
+        "crates/blaze-build/src/compiled_world/mod.rs",
+        "crates/blaze-build/src/compiled_world/reloc_image.rs",
+        "crates/blaze-build/src/compiled_world/scheduler.rs",
+        "crates/blaze-build/src/compiled_world/soa.rs",
+        "crates/blaze-build/src/coroutine.rs",
+        "crates/blaze-build/src/coroutine_state.rs",
+        "crates/blaze-build/src/data.rs",
+        "crates/blaze-build/src/drop_facts.rs",
+        "crates/blaze-build/src/drop_lower.rs",
+        "crates/blaze-build/src/guarded.rs",
+        "crates/blaze-build/src/hot_schema.rs",
+        "crates/blaze-build/src/hot_sig.rs",
+        "crates/blaze-build/src/imports.rs",
+        "crates/blaze-build/src/instance.rs",
+        "crates/blaze-build/src/l1_tile.rs",
+        "crates/blaze-build/src/layout.rs",
+        "crates/blaze-build/src/lib.rs",
+        "crates/blaze-build/src/lower_lir.rs",
+        "crates/blaze-build/src/machine_lower.rs",
+        "crates/blaze-build/src/mono_outline.rs",
+        "crates/blaze-build/src/normalize.rs",
+        "crates/blaze-build/src/read_back.rs",
+        "crates/blaze-build/src/shape_mono.rs",
+        "crates/blaze-build/src/sink_bridge.rs",
+        "crates/blaze-build/src/synthetic_item.rs",
+        "crates/blaze-build/src/tls/index.rs",
+        "crates/blaze-build/src/vtable.rs"
+      ]
     }
   ],
   "open": [],
@@ -498,6 +548,7 @@
     "H232 (#4094) aligned call lowering with typeck and tightened ABI, layout, and cleanup checks. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
     "H262 reviewed source only. Instance and shape tables use probe slots for lookup. Outlines hash ordered live-ins, vtables follow slot order and shims use structural keys. Shard edits and deltas sort by stable keys, dense writes use phase and item slots, and scheduler ties use node IDs. lower_lir.rs has zero crate:: dependencies. The crate deny and module forbid unsafe_code gates remain intact. No compilation or tests ran.",
     "H292 reviewed source through #4144, including tests in src. The typed_body and regex_dfa reexports remain intact after #4114. LIR and emit signatures match. lower_lir.rs has no crate:: dependencies. All three chunk_by callers use key_runs, which returns KeyRuns without from_fn or an opaque return type. C literal syntax occurs only in comments. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No compilation or tests ran.",
-    "H325 audited and fixed 59 files across Part A and Part B. The safe-by-default audit found no remaining production panics, unchecked indexing or Stage-0 traps. Wire allocations are bounded. lower_lir.rs retains zero crate:: dependencies. The crate deny and module forbid unsafe_code gates remain intact. No compilation or tests ran."
+    "H325 audited and fixed 59 files across Part A and Part B. The safe-by-default audit found no remaining production panics, unchecked indexing or Stage-0 traps. Wire allocations are bounded. lower_lir.rs retains zero crate:: dependencies. The crate deny and module forbid unsafe_code gates remain intact. No compilation or tests ran.",
+    "H353 replaced 288 production as casts and reduced stored-allocator Vec constructor calls by a net 184. Lower transfers its allocator-owning array type bitset directly into DirectAirLowering. Public API types and the DirectAirLowering and LowerFacts fields constructed by fixtures retain their existing vector types. lower_lir.rs retains zero upward crate:: dependencies. Source review only. No compilation or tests ran."
   ]
 }

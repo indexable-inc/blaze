@@ -99,28 +99,33 @@ pub fn normalize_into<A: Allocator>(raw: &[u8], most: u32, out: &mut Vec<u8, A>)
     if core::str::from_utf8(raw).is_err() {
         return Err(PathError::NotUtf8);
     }
-    push_segments(raw, out)?;
+    push_segments(raw, out, Vec::truncate)?;
     check(out.as_slice(), most)
 }
 
 /// Appends `raw`'s segments to the canonical path in `out`, resolving `.` and `..` lexically.
-pub(crate) fn push_segments<A: Allocator>(raw: &[u8], out: &mut Vec<u8, A>) -> Result<(), PathError> {
+/// Work directly in the caller's buffer, without owning an allocator or copying the path.
+pub(crate) fn push_segments<B: AsRef<[u8]> + for<'a> Extend<&'a u8>>(
+    raw: &[u8],
+    out: &mut B,
+    truncate: impl Fn(&mut B, usize),
+) -> Result<(), PathError> {
     for segment in raw.split(|b| *b == b'/') {
         match segment {
             b"" | b"." => {}
             b".." => {
-                if out.is_empty() {
+                if out.as_ref().is_empty() {
                     return Err(PathError::Escapes);
                 }
-                let keep = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
-                out.truncate(keep);
+                let keep = out.as_ref().iter().rposition(|b| *b == b'/').unwrap_or(0);
+                truncate(out, keep);
             }
             _ if segment.contains(&0) => return Err(PathError::Nul),
             _ => {
-                if !out.is_empty() {
-                    out.push(b'/');
+                if !out.as_ref().is_empty() {
+                    out.extend(b"/".iter());
                 }
-                out.extend_from_slice(segment);
+                out.extend(segment.iter());
             }
         }
     }
