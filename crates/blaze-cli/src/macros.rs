@@ -374,17 +374,10 @@ pub(crate) fn plan_elision(
 /// graph is scratch, made over `scratch` and dropped here.
 pub(crate) fn parts(graph_source: ContentId, graph_record: &[u8], scratch: Alloc<'_>) -> Result<std::vec::Vec<(Name, ContentId), Global>, blaze_unit_graph::record::RecordRefused> {
     let decoded = blaze_unit_graph::record::decode(graph_record, scratch)?;
-    let made = parts_of(graph_source, &decoded.graph, scratch);
+    let made = parts_of_subjects(graph_source, macro_subjects(&decoded.graph), scratch);
     let mut parts = std::vec::Vec::with_capacity_in(made.len(), Global);
     parts.extend_from_slice(&made);
     Ok(parts)
-}
-
-/// The `MacroModule` parts of the decoded graph `graph` over the graph source `graph_source`
-/// ([`parts`]'s one maker): for a reader that already holds the decoded graph (engine_units.rs
-/// discover, over the names world's), so the graph section is decoded once a command.
-pub(crate) fn parts_of<A: core::alloc::Allocator>(graph_source: ContentId, graph: &blaze_unit_graph::UnitGraph<'_>, alloc: A) -> blaze_own::Vec<(Name, ContentId), A> {
-    parts_of_subjects(graph_source, macro_subjects(graph), alloc)
 }
 
 /// Each proc-macro unit's subject ([`subject`]), in the graph's order (repeats kept).
@@ -464,22 +457,22 @@ pub(crate) fn seal_part_source_with_dep_probes<'s>(
 }
 
 /// The `MacroModule` parts of the proc-macro crates `subjects` over the graph source
-/// `graph_source`: [`parts_of`] without the graph, for a reader of the crate list's macro table
+/// `graph_source`: [`parts`] without the graph, for a reader of the crate list's macro table
 /// (crate_list.rs version 6, engine_units.rs `read_back`: no graph decoded under a standing
 /// graph). Sorted by subject, each once.
-pub(crate) fn parts_of_subjects<A: core::alloc::Allocator>(graph_source: ContentId, subjects: impl Iterator<Item = ContentId>, alloc: A) -> blaze_own::Vec<(Name, ContentId), A> {
+pub(crate) fn parts_of_subjects<'s>(graph_source: ContentId, subjects: impl Iterator<Item = ContentId>, alloc: Alloc<'s>) -> crate::guarded::Scratch<'s, (Name, ContentId)> {
     let coarse_graph = CoarseDigest::new(graph_source);
-    let mut parts = blaze_own::Vec::new_in(alloc);
+    let mut parts = with alloc = alloc { crate::guarded::Scratch::new() };
     scope(|snap| {
         for subject in subjects {
             let proof = seal_part_source(snap, coarse_graph, subject);
             let source = proof.key();
             proof.discard();
-            parts.push((Name::new(Kind::MacroModule, subject), source));
+            with alloc = alloc { parts.push((Name::new(Kind::MacroModule, subject), source)); }
         }
     });
     parts.sort_unstable_by_key(|(name, _)| name.subject);
-    parts.dedup_by_key(|(name, _)| name.subject);
+    crate::guarded::dedup_sorted_by_key(&mut parts, |(name, _)| name.subject);
     parts
 }
 

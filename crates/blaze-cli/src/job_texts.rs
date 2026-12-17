@@ -212,7 +212,7 @@ pub(crate) struct JobTexts<'n> {
     /// module text: not UTF-8, or the file system's error), with its cause, in the order asked.
     /// A read of the file all the same: the job's answer, a failure too, lists it as a read
     /// file (names/scope.rs), so the file's next content asks the job again.
-    pub(crate) unread: RefCell<blaze_own::Vec<(&'n str, Unread<'n>), &'n Frame>>,
+    pub(crate) unread: RefCell<crate::guarded::Scratch<'n, Unread<'n>>>,
     /// Each checkout path read as DATA (`include_str!`, `include_bytes!`; tree 0, after `/0/`),
     /// with the checkout file whose call read it, in the order asked: no module, so never in
     /// `read` (a reader wants its bytes' digest, never its `Surface`: data_include.rs). Each
@@ -451,7 +451,7 @@ impl<'n> JobTexts<'n> {
             }
         }
         let sources = reads.iter().map(|&(path, text)| (path, text.map(str::as_bytes)))
-            .chain(unread.iter().map(|&(path, _)| (path, None)))
+            .chain(unread.iter().map(|entry| (entry.path, None)))
             .chain(data.iter().map(|&(path, _, bytes)| (path, bytes)));
         for (path, bytes) in sources {
             let Some(one) = checkout_outline(outlines, path, None, erased.handle()) else { continue };
@@ -539,11 +539,11 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         if let Some((_, text)) = self.read.borrow().iter().find(|(p, _)| *p == inner) {
             return Found::of_table(*text);
         }
-        if let Some((_, unread)) = self.unread.borrow().iter().find(|(p, _)| *p == inner) {
+        if let Some(unread) = self.unread.borrow().iter().find(|entry| entry.path == inner) {
             return Found::Unknown(*unread);
         }
         let unknown = |unread: Unread<'n>| {
-            self.unread.borrow_mut().push((unread.path, unread));
+            with alloc = self.frame.arena().alloc() { self.unread.borrow_mut().push(unread); }
             Found::Unknown(unread)
         };
         if let Some(source) = self.snapshot(inner) {
@@ -802,7 +802,7 @@ mod tests {
             env: None,
             envs: None,
             read: RefCell::new(std::vec::Vec::new()),
-            unread: RefCell::new(blaze_own::Vec::new_in(cx.frame())),
+            unread: RefCell::new(with alloc = cx.frame().arena().alloc() { crate::guarded::Scratch::new() }),
             data: RefCell::new(std::vec::Vec::new()),
             left: RefCell::new(std::vec::Vec::new()),
             procs,

@@ -726,19 +726,17 @@ fn is_link_only_manifest(dep: &layout::Dependency<'_>, members: &[layout::Member
 /// Extract candidate declared dependencies for every workspace member from `units`.
 pub(crate) fn extract_from_layout<'f>(
     units: &layout::Units<'_>,
-    paths: &blaze_own::FrameTexts<'_>,
-    texts: &blaze_own::FrameTexts<'_>,
+    paths: &crate::sweep::CapTexts<'_>,
+    texts: &crate::sweep::CapTexts<'_>,
     root_manifest_text: &str,
     frame: &'f Frame,
-) -> GuardedVec<'f, MemberDeps<'f>> {
+) -> Result<GuardedVec<'f, MemberDeps<'f>>, CliError> {
     let mut out = GuardedVec::with_capacity_in(units.members.len(), frame.arena().alloc());
     for member in units.members.iter() {
-        let id = usize::try_from(member.manifest.0).unwrap_or(usize::MAX);
-        if id >= paths.len() {
-            continue;
-        }
-        let manifest_path = frame.alloc_str(paths.text(id));
-        let manifest_text = if id < texts.len() { texts.text(id) } else { "" };
+        let id = bstd::int::idx(member.manifest.0);
+        let invalid = || CliError::Text { what: "invalid manifest index while checking unused dependencies" };
+        let manifest_path = frame.alloc_str(paths.get(id).ok_or_else(invalid)?);
+        let manifest_text = texts.get(id).ok_or_else(invalid)?;
         let manifest_name = Name::manifest(manifest_path.as_bytes());
         let dir = frame.alloc_str(member.dir.as_str());
         let package = frame.alloc_str(member.name.as_str());
@@ -804,7 +802,7 @@ pub(crate) fn extract_from_layout<'f>(
             deps,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Search parent directories deepest first. Ties keep the first manifest in layout order.

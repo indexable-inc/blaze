@@ -146,11 +146,8 @@ pub(crate) fn reason(bytes: &[u8]) -> &str {
 /// newline, onto `relro`.
 fn push_message(record: &mut Emitted<'_>, message: &str) -> Result<(), StubError> using alloc: Alloc<'_> {
     let relro = &mut record.relro;
-    let mut kept = message.len().min(MOST_MESSAGE);
-    while kept > 0 && !message.is_char_boundary(kept) {
-        kept -= 1;
-    }
-    let head = message.get(..kept).unwrap_or("");
+    let head = bstd::safety::truncate_utf8(message, MOST_MESSAGE);
+    let kept = head.len();
     relro.extend_from_slice(head.as_bytes());
     if kept < message.len() {
         let mut note: FixedString<CUT_NOTE_ROOM> = FixedString::new();

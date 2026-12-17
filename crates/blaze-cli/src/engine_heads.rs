@@ -1025,10 +1025,10 @@ impl HeadsStage {
     /// The keys of the listing records this request read or put, sorted: what the answer's root
     /// names beside the member listing rows (engine_answer.rs `save_edit`'s `row_keys`), or the
     /// next command makes each again.
-    pub(crate) fn listing_keys(&self, g: Alloc<'static>) -> Vec<Key, Alloc<'static>> {
+    pub(crate) fn listing_keys(&self, g: Alloc<'static>) -> Scratch<'static, Key> {
         match &self.listings {
             Some(listings) => listings.keys(g),
-            None => Vec::new_in(g),
+            None => with alloc = g { Scratch::new() },
         }
     }
 
@@ -3966,14 +3966,16 @@ impl Listings {
 
     /// The keys of every listing record this request read, or made and put, sorted: what the
     /// answer's root names, so each lives while the answer does and the next command reads it.
-    fn keys(&self, g: Alloc<'static>) -> Vec<Key, Alloc<'static>> {
-        let mut keys: Vec<Key, Alloc<'static>> = Vec::with_capacity_in(self.held.len(), g);
-        keys.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
-            (HeldKey::Record(key), HeldVal::Record(_) | HeldVal::Mapped { .. }) => Some(*key),
-            (HeldKey::Scope(_), _) | (HeldKey::Record(_), HeldVal::Scope(_)) => None,
-        }));
-        keys.sort_unstable();
-        keys
+    fn keys(&self, g: Alloc<'static>) -> Scratch<'static, Key> {
+        with alloc = g {
+            let mut keys = Scratch::with_capacity(self.held.len());
+            keys.extend_from_iter(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
+                (HeldKey::Record(key), HeldVal::Record(_) | HeldVal::Mapped { .. }) => Some(*key),
+                (HeldKey::Scope(_), _) | (HeldKey::Record(_), HeldVal::Scope(_)) => None,
+            }));
+            keys.sort_unstable();
+            keys
+        }
     }
 
     /// The counts as they stand.

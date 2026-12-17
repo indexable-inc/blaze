@@ -1284,7 +1284,7 @@ pub(crate) fn discover_lib_targets<'a>(
                             Need::Listing(dir) => {
                                 let listing = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
                                 let entries = listing.as_ref().map(|listing| with alloc = erased.handle() {
-                                    let mut entries = Scratch::with_capacity(listing.dirs.len());
+                                    let mut entries = Scratch::with_capacity(listing.len());
                                     entries.extend_from_iter(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
                                     entries
                                 });

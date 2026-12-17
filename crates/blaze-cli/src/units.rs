@@ -13,7 +13,7 @@
 use blaze_drive::{Locate, Name, Part, Task, WireError, WireWhy};
 use blaze_ids::ContentId;
 use blaze_manifest::layout::{self, Entry, Layout, LayoutError, Need, Pass, Source, Span};
-use blaze_own::{Alloc, FrameTexts, Vec};
+use blaze_own::{Alloc, Vec};
 use blaze_surface::Edition;
 use blaze_unit_graph::{StdIs, UnitKind, implicit};
 use bstd::cx::Cx;
@@ -456,11 +456,11 @@ impl<'a> WorkspaceUnits<'a> {
 /// manifest's units name.
 pub struct Laid<'f> {
     pub root: Made<'f>,
-    pub members: Vec<(Name, Made<'f>), &'f Frame>,
+    pub members: GuardedVec<'f, (Name, Made<'f>)>,
     /// Each non-member checkout path package's crate root path (checkout-relative) and source
     /// edition byte, from `[patch.*]` and excluded/transitive path dependencies: used to outline
     /// reached non-member checkout crates as sweep leaves without checking them as members.
-    pub path_roots: Vec<(&'f str, u8), &'f Frame>,
+    pub path_roots: GuardedVec<'f, (&'f str, u8)>,
     /// The workspace's `Cargo.lock` planned (fetch.rs): `None` when there is none, or when it
     /// is refused (then a [`crate::fetch::LOCK_UNREAD`] finding on the root's units).
     pub lock: Option<crate::fetch::Lockfile<'f>>,
@@ -547,8 +547,8 @@ pub fn lay_with_manifest<'f, 'l>(
     // Each manifest answered, in the order answered (a `ManifestId` is its index): its path,
     // its text ("" when none is there) and whether one is.
     let arena = frame.arena();
-    let mut paths: FrameTexts<'_> = FrameTexts::new();
-    let mut texts: FrameTexts<'_> = FrameTexts::new();
+    let mut paths = sweep::CapTexts::new();
+    let mut texts = sweep::CapTexts::new();
     let mut present: Scratch<'_, bool> = with alloc = alloc { Scratch::new() };
     let laid = (|| -> Result<Result<layout::Units<'l>, LayoutError<'l>>, CliError> {
         // The workspace's own members read their test, example and bench targets, and the
@@ -575,9 +575,9 @@ pub fn lay_with_manifest<'f, 'l>(
                             false => None,
                         };
                         // A path asked again is answered once (the layout keeps the first).
-                        if !(0..paths.len()).any(|i| paths.text(i) == path) {
-                            paths.push(&arena, path);
-                            texts.push(&arena, text.unwrap_or(""));
+                        if !paths.iter().any(|known| known == path) {
+                            paths.try_push(&arena, path).map_err(|_| CliError::Text { what: "cannot store workspace manifest paths in the 32-bit text slab" })?;
+                            texts.try_push(&arena, text.unwrap_or("")).map_err(|_| CliError::Text { what: "cannot store workspace manifests in the 32-bit text slab" })?;
                             with alloc = alloc { present.push(found); }
                         }
                         if let Err(error) = layout.manifest(path, text) {
@@ -588,7 +588,7 @@ pub fn lay_with_manifest<'f, 'l>(
                         let dir = dir.as_str();
                         let listing = sweep::read_listing(&cx, root, stamps, dir, rows, frame)?;
                         let entries: Option<Scratch<'_, Entry<'_>>> = listing.as_ref().map(|listing| {
-                            let mut entries = with alloc = alloc { Scratch::with_capacity(listing.dirs.len()) };
+                            let mut entries = with alloc = alloc { Scratch::with_capacity(listing.len()) };
                             with alloc = alloc { entries.extend_from_iter(listing.entries().map(|(name, is_dir)| Entry { name, is_dir })); }
                             entries
                         });
@@ -599,8 +599,8 @@ pub fn lay_with_manifest<'f, 'l>(
         }
         Err(CliError::Text { what: "the workspace's layout asked for more than 64 passes" })
     })()?;
-    let mut members = Vec::new_in(frame);
-    let mut path_roots: Vec<(&'f str, u8), &'f Frame> = Vec::new_in(frame);
+    let mut members = GuardedVec::new_in(arena.alloc());
+    let mut path_roots: GuardedVec<'f, (&'f str, u8)> = GuardedVec::new_in(arena.alloc());
     let mut member_deps: GuardedVec<'f, crate::unused_deps::MemberDeps<'f>> = GuardedVec::new_in(frame.arena().alloc());
     let mut root_made = Made::new_in(Name::units(), frame);
     let mut facts = None;
@@ -609,15 +609,16 @@ pub fn lay_with_manifest<'f, 'l>(
     let mut selected_members: Option<GuardedVec<'f, Name>> = None;
     match laid {
         Ok(units) => {
-            let root_text = usize::try_from(units.root.0).ok().filter(|&id| id < texts.len()).map_or("", |id| texts.text(id));
-            member_deps = crate::unused_deps::extract_from_layout(&units, &paths, &texts, root_text, frame);
+            let invalid_manifest = || CliError::Text { what: "invalid manifest index in the workspace layout" };
+            let root_text = texts.get(bstd::int::idx(units.root.0)).ok_or_else(invalid_manifest)?;
+            member_deps = crate::unused_deps::extract_from_layout(&units, &paths, &texts, root_text, frame)?;
             let workspace_policy = parse_root_workspace_policy(root_text, &mut root_made, frame);
             manifest_reach = reachable_for_selected_packages(&units, None, None, frame);
             if let Some(reach) = manifest_reach.as_ref() {
                 let mut picked = GuardedVec::new_in(frame.arena().alloc());
                 for (idx, member) in units.members.iter().enumerate() {
                     if reach.members.get(idx).copied().unwrap_or(false) {
-                        picked.push(Name::manifest(paths.text(bstd::int::idx(member.manifest.0)).as_bytes()));
+                        picked.push(Name::manifest(paths.get(bstd::int::idx(member.manifest.0)).ok_or_else(invalid_manifest)?.as_bytes()));
                     }
                 }
                 picked.sort_unstable();
@@ -666,7 +667,9 @@ pub fn lay_with_manifest<'f, 'l>(
                     }
                 };
                 let member_policy = MemberPolicy { gate, warnings_as_errors: workspace_policy.warnings_as_errors };
-                let made = member_units(Name::manifest(paths.text(id).as_bytes()), member, texts.text(id), toolchain, member_policy, (&units.members[..], &listed[..]), frame)?;
+                let name = Name::manifest(paths.get(id).ok_or_else(invalid_manifest)?.as_bytes());
+                let text = texts.get(id).ok_or_else(invalid_manifest)?;
+                let made = member_units(name, member, text, toolchain, member_policy, (&units.members[..], &listed[..]), frame)?;
                 *listed.get_mut(k).ok_or_else(invalid)? = Some((made.name, member_source(&made)?));
                 *made_of.get_mut(k).ok_or_else(invalid)? = Some(made);
             }
@@ -707,7 +710,8 @@ pub fn lay_with_manifest<'f, 'l>(
             match manifest.filter(|id| *id != 0 && present.get(bstd::int::idx(*id)).copied() == Some(true)) {
                 None => emit(&mut root_made),
                 Some(id) => {
-                    let name = Name::manifest(paths.text(bstd::int::idx(id)).as_bytes());
+                    let path = paths.get(bstd::int::idx(id)).ok_or(CliError::Text { what: "invalid manifest index in a layout refusal" })?;
+                    let name = Name::manifest(path.as_bytes());
                     let mut made = Made::new_in(name, frame);
                     emit(&mut made);
                     made.out = parts_out(&made.parts);
@@ -1231,11 +1235,11 @@ pub(crate) fn emit_proc_macro_lock_files<'a, 'f>(
     standing_followed: Option<&crate::sweep::Followed<'_>>,
     rows: &mut Rows<'_>,
     frame: &'f Frame,
-) -> Result<Vec<(ContentId, ContentId), &'f Frame>, CliError> {
+) -> Result<GuardedVec<'f, (ContentId, ContentId)>, CliError> {
     let roots = proc_macros.map(|(package, version)| ClosureRoot { subject: crate::macros::subject_of(package, version), package, version, own: OwnDir::In });
     let walked = closure_digests(cx, root, stamps, roots, lock, checkout_dirs, standing_followed, rows, frame)?;
-    let mut digests: Vec<(ContentId, ContentId), &'f Frame> = Vec::with_capacity_in(walked.len(), frame);
-    digests.extend(walked.iter().map(|one| (one.subject, one.digest)));
+    let mut digests = GuardedVec::with_capacity_in(walked.len(), frame.arena().alloc());
+    digests.extend_from_iter(walked.iter().map(|one| (one.subject, one.digest)));
     Ok(digests)
 }
 

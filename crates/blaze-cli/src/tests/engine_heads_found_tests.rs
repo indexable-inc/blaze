@@ -220,6 +220,7 @@ fn command(tape: &Tape, store: &mut ModelStore, features: u8, plant: Plant, heap
         store.put(*key, joined(&[&names_at.0.0, *bytes], g))?;
         keys.push(*key);
     }
+    drop(puts);
     table.mark_put(&keys);
     read_all(&table, features, g, "a dependency head put but not yet committed was not answered after its put")?;
     let counts = table.counts();

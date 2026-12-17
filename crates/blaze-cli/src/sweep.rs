@@ -20,7 +20,7 @@
 use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::{WireError, WireWhy};
 use blaze_ids::ContentId;
-use blaze_own::{BTreeMap, FrameTexts, Vec};
+use blaze_own::{AllocFailure, Arena, BTreeMap, Vec, cap};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, FsKind, Meta, ReadWrite};
@@ -605,7 +605,7 @@ pub struct Leaf {
     pub kind: LeafKind,
     pub flags: u8,
     /// The path's index in its table's names.
-    pub path: usize,
+    pub path: u32,
     pub stamp: Option<Stamp>,
     pub id: ContentId,
 }
@@ -638,9 +638,82 @@ pub enum Plant {
     AbsentForgotten,
 }
 
+/// UTF-8 runs in one frame slab. Only the matching frame may grow either column.
+/// The lifetime keeps both buffers inside that frame without storing an allocator.
+pub struct CapTexts<'f> {
+    bytes: cap::CompactVec<u8>,
+    // Bound the count as well as each offset, even for a run of empty strings.
+    ends: cap::CompactVec<u32>,
+    frame: core::marker::PhantomData<blaze_own::Brand<'f>>,
+}
+
+impl Drop for CapTexts<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.bytes, cap::CompactVec::new()).drop_in_bump();
+        blaze_own::replace_linear(&mut self.ends, cap::CompactVec::new()).drop_in_bump();
+    }
+}
+
+impl<'f> CapTexts<'f> {
+    pub(crate) fn new() -> Self {
+        Self { bytes: cap::CompactVec::new(), ends: cap::CompactVec::new(), frame: core::marker::PhantomData }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(crate) fn try_push(&mut self, arena: &Arena<'f>, text: &str) -> Result<u32, AllocFailure> {
+        let len = self.bytes.len();
+        let overflow = AllocFailure::CapacityOverflow { what: "sweep UTF-8 bytes", len, additional: text.len() };
+        let end = u32::try_from(len.checked_add(text.len()).ok_or(overflow)?).map_err(|_| overflow)?;
+        let index = u32::try_from(self.len()).map_err(|_| AllocFailure::CapacityOverflow {
+            what: "sweep text index", len: self.len(), additional: 1,
+        })?;
+        with alloc = arena.alloc() {
+            self.ends.try_reserve(1)?;
+            self.bytes.try_extend_from_slice(text.as_bytes())?;
+            if let Err(refused) = self.ends.try_push(end) {
+                self.bytes.truncate(len);
+                return Err(refused.why);
+            }
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn push(&mut self, arena: &Arena<'f>, text: &str) -> u32 {
+        match self.try_push(arena, text) {
+            Ok(index) => index,
+            Err(failure) => arena.fail(failure),
+        }
+    }
+
+    pub(crate) fn get(&self, i: usize) -> Option<&str> {
+        let end = idx(*self.ends.get(i)?);
+        let start = if i == 0 { 0 } else { idx(*self.ends.get(i - 1)?) };
+        let bytes = self.bytes.get(start..end)?;
+        match core::str::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(_) => None,
+        }
+    }
+
+    /// Only for indices returned by this table's push. Layout IDs use get.
+    pub(crate) fn text(&self, index: usize) -> &str {
+        match self.get(index) {
+            Some(text) => text,
+            None => unreachable!("invalid sweep text index {index}"),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &str> {
+        (0..self.len()).map(|i| self.text(i))
+    }
+}
+
 /// Rows in a frame: the paths in one buffer.
 pub struct Rows<'f> {
-    pub names: FrameTexts<'f>,
+    pub names: CapTexts<'f>,
     pub rows: Vec<Leaf, &'f Frame>,
     /// The checkout's workspace, when this request read its lock's bytes (the layout's
     /// [`read_manifest`] of it, or the follow of its row when its stamp did not prove it): what
@@ -654,7 +727,7 @@ const LOCK_ROW: &str = "Cargo.lock";
 
 impl<'f> Rows<'f> {
     pub fn new_in(frame: &'f Frame) -> Rows<'f> {
-        Rows { names: FrameTexts::new(), rows: Vec::new_in(frame), workspace: None }
+        Rows { names: CapTexts::new(), rows: Vec::new_in(frame), workspace: None }
     }
 
     /// Whether `path` names the workspace's `Cargo.lock` (at root or under a widened/nested manifest dir).
@@ -685,7 +758,7 @@ impl<'f> Rows<'f> {
     }
 
     pub fn path(&self, leaf: &Leaf) -> &str {
-        self.names.text(leaf.path)
+        self.names.text(idx(leaf.path))
     }
 
     pub fn push(&mut self, kind: LeafKind, flags: u8, path: &str, stamp: Option<Stamp>, id: ContentId) {
@@ -953,31 +1026,13 @@ fn look_at(
     }
 }
 
-/// `x/mod.rs` of the slot `x.rs` (or `x.bl`).
-pub fn mod_rs_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
-    let mut out = Vec::with_capacity_in(stem.len() + 7, frame);
-    out.extend_from_slice(stem.as_bytes());
-    out.extend_from_slice(b"/mod.rs");
-    out
-}
-
-/// `x.bl` of the slot `x.rs` (or `x.bl`).
-pub fn bl_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
-    let mut out = Vec::with_capacity_in(stem.len() + 3, frame);
-    out.extend_from_slice(stem.as_bytes());
-    out.extend_from_slice(b".bl");
-    out
-}
-
-/// `x/mod.bl` of the slot `x.rs` (or `x.bl`).
-pub fn mod_bl_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
-    let mut out = Vec::with_capacity_in(stem.len() + 7, frame);
-    out.extend_from_slice(stem.as_bytes());
-    out.extend_from_slice(b"/mod.bl");
-    out
+/// Alternative files in sweep variant order (1, 2, 3).
+pub(crate) fn alternate_paths<'f>(slot: &str, frame: &'f Frame) -> [&'f str; 3] {
+    [
+        real_path(slot, AT_MOD_RS, frame),
+        real_path(slot, AT_BL, frame),
+        real_path(slot, AT_MOD_RS | AT_BL, frame),
+    ]
 }
 
 /// If `real` is an alternate physical path for a canonical `x.rs` module slot
@@ -1015,14 +1070,8 @@ pub fn both_paths<'f>(
     slot: &str,
     frame: &'f Frame,
 ) -> Result<(&'f str, &'f str), Unread> {
-    let slot_in = core::str::from_utf8(Vec::from_slice_in(slot.as_bytes(), frame).into_bump_slice())
-        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
-    let mod_rs = core::str::from_utf8(mod_rs_of(slot, frame).into_bump_slice())
-        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
-    let bl = core::str::from_utf8(bl_of(slot, frame).into_bump_slice())
-        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
-    let mod_bl = core::str::from_utf8(mod_bl_of(slot, frame).into_bump_slice())
-        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
+    let slot_in: &str = frame.alloc_str(slot);
+    let [mod_rs, bl, mod_bl] = alternate_paths(slot, frame);
     let mut first = None;
     for candidate in [bl, slot_in, mod_bl, mod_rs] {
         if file_meta(cx, root, candidate)?.is_some() {
@@ -1037,34 +1086,23 @@ pub fn both_paths<'f>(
 
 /// The file a slot was found at: `x.rs`, `x/mod.rs` ([`AT_MOD_RS`]), `x.bl` ([`AT_BL`]),
 /// or `x/mod.bl` ([`AT_MOD_RS`] | [`AT_BL`]).
-pub fn real_path<'f>(slot: &str, flags: u8, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
-        (false, false) => Vec::from_slice_in(slot.as_bytes(), frame),
-        (true, false) => mod_rs_of(slot, frame),
-        (false, true) => bl_of(slot, frame),
-        (true, true) => mod_bl_of(slot, frame),
-    }
+pub(crate) fn real_path<'f>(slot: &str, flags: u8, frame: &'f Frame) -> &'f str {
+    let (stem, suffix) = real_path_parts(slot, flags);
+    let mut out = blaze_own::String::with_capacity_in(stem.len() + suffix.len(), frame);
+    out.push_str(stem);
+    out.push_str(suffix);
+    out.into_bump_str()
 }
 
-/// [`real_path`] allocated directly in `alloc`, with exact capacity and no frame copy.
-pub fn real_path_in<A: core::alloc::Allocator>(slot: &str, flags: u8, alloc: A) -> Vec<u8, A> {
-    let suffix: Option<&[u8]> = match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
-        (false, false) => None,
-        (true, false) => Some(b"/mod.rs"),
-        (false, true) => Some(b".bl"),
-        (true, true) => Some(b"/mod.bl"),
+/// The same spellings feed both frame paths and shared outline records.
+pub(crate) fn real_path_parts(slot: &str, flags: u8) -> (&str, &'static str) {
+    let suffix = match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
+        (false, false) => return (slot, ""),
+        (true, false) => "/mod.rs",
+        (false, true) => ".bl",
+        (true, true) => "/mod.bl",
     };
-    if let Some(suffix) = suffix {
-        let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
-        let mut out = Vec::with_capacity_in(stem.len() + suffix.len(), alloc);
-        out.extend_from_slice(stem.as_bytes());
-        out.extend_from_slice(suffix);
-        out
-    } else {
-        let mut out = Vec::with_capacity_in(slot.len(), alloc);
-        out.extend_from_slice(slot.as_bytes());
-        out
-    }
+    (edition::strip_source_ext(slot).map_or(slot, |(stem, _)| stem), suffix)
 }
 
 /// Where a slot is today: its flags and stamp and id, or absent. `old` is its last row.
@@ -1102,12 +1140,7 @@ fn slot_now(
     }
     // The planted bug: a probe absent last time is not looked at again.
     let forgotten = plant == Plant::AbsentForgotten && old.map_or(false, |leaf| leaf.flags & (AT_MOD_RS | AT_BL | BOTH) == 0);
-    let mod_rs = mod_rs_of(slot, frame);
-    let mod_rs = core::str::from_utf8(&mod_rs).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
-    let bl = bl_of(slot, frame);
-    let bl = core::str::from_utf8(&bl).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
-    let mod_bl = mod_bl_of(slot, frame);
-    let mod_bl = core::str::from_utf8(&mod_bl).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
+    let [mod_rs, bl, mod_bl] = alternate_paths(slot, frame);
     let (at_mod_rs, at_bl, at_mod_bl) = match forgotten {
         true => (None, None, None),
         false => (file_meta(cx, root, mod_rs)?, file_meta(cx, root, bl)?, file_meta(cx, root, mod_bl)?),
@@ -1258,8 +1291,7 @@ pub(crate) fn cargo_target_tagged(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame)
 
 pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame) -> Result<Option<Listing<'f>>, CliError> {
     let arena = frame.arena();
-    let mut names: FrameTexts<'f> = FrameTexts::new();
-    let mut kinds: Vec<bool, &Frame> = Vec::new_in(frame);
+    let mut listing = Listing::new(&arena);
     if let Some(tree) = crate::source_tree::active_source_tree() {
         if let crate::source_tree::Lookup::Hit(entries_opt) = tree.list_dir(dir) {
             let Some(entries) = entries_opt else {
@@ -1268,11 +1300,10 @@ pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame)
             let last = dir.rsplit('/').next().unwrap_or(dir);
             for (name, is_dir) in entries {
                 if wanted(last, &name, is_dir, false) {
-                    names.push(&arena, &name);
-                    kinds.push(is_dir);
+                    listing.try_push(&arena, &name, is_dir)?;
                 }
             }
-            return Ok(Some(Listing { names, dirs: kinds }));
+            return Ok(Some(listing));
         }
     }
     // The checkout's root is the `Dir` itself: always there (the command opened it).
@@ -1294,11 +1325,10 @@ pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame)
             bstd::fs::EntryKind::Other | bstd::fs::EntryKind::Gone => continue,
         };
         if wanted(last, first, is_dir, target_tagged) {
-            names.push(&arena, first);
-            kinds.push(is_dir);
+            listing.try_push(&arena, first, is_dir)?;
         }
     }
-    Ok(Some(Listing { names, dirs: kinds }))
+    Ok(Some(listing))
 }
 
 /// Whether `name`, in the checkout's root, is blaze's, git's or cargo's folder (`target` only
@@ -1340,14 +1370,31 @@ pub(crate) fn wanted(last: &str, name: &str, is_dir: bool, target_tagged: bool) 
 
 /// A directory's entries as the layout is handed them, in name order.
 pub struct Listing<'f> {
-    pub names: FrameTexts<'f>,
+    names: CapTexts<'f>,
     /// Whether entry `i` is a directory.
-    pub dirs: Vec<bool, &'f Frame>,
+    dirs: crate::guarded::Scratch<'f, bool>,
 }
 
-impl Listing<'_> {
+impl<'f> Listing<'f> {
+    pub(crate) fn new(arena: &Arena<'f>) -> Self {
+        Self { names: CapTexts::new(), dirs: with alloc = arena.alloc() { crate::guarded::Scratch::new() } }
+    }
+
+    pub(crate) fn try_push(&mut self, arena: &Arena<'f>, name: &str, is_dir: bool) -> Result<(), CliError> {
+        with alloc = arena.alloc() {
+            self.dirs.try_reserve(1).map_err(|_| CliError::Text { what: "cannot reserve directory entry flags" })?;
+            self.names.try_push(arena, name).map_err(|_| CliError::Text { what: "cannot store directory entry names in the 32-bit text slab" })?;
+            self.dirs.push(is_dir);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
-        self.dirs.iter().enumerate().map(|(i, is_dir)| (self.names.text(i), *is_dir))
+        self.names.iter().zip(self.dirs.iter().copied())
     }
 }
 
@@ -1603,14 +1650,9 @@ impl<'f> Looked<'f> {
                 LeafKind::Slot if split_above(path).is_none() => {
                     wanted.push((path, row, 0));
                     if old.flags & MODULE != 0 {
-                        let mod_rs = mod_rs_of(path, frame).into_bump_slice();
-                        let mod_rs = core::str::from_utf8(mod_rs).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
+                        let [mod_rs, bl, mod_bl] = alternate_paths(path, frame);
                         wanted.push((mod_rs, row, 1));
-                        let bl = bl_of(path, frame).into_bump_slice();
-                        let bl = core::str::from_utf8(bl).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
                         wanted.push((bl, row, 2));
-                        let mod_bl = mod_bl_of(path, frame).into_bump_slice();
-                        let mod_bl = core::str::from_utf8(mod_bl).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
                         wanted.push((mod_bl, row, 3));
                     }
                 }
@@ -1905,7 +1947,7 @@ pub struct Followed<'f> {
     /// Today's rows, one per row of the table, in its order.
     pub now: Rows<'f>,
     /// Each row's state in the table: what changed is what differs.
-    pub was: Vec<(u8, ContentId), &'f Frame>,
+    pub was: GuardedVec<'f, (u8, ContentId)>,
     /// A manifest or a listing moved: the layout is read again.
     pub layout_moved: bool,
     /// What the batched looks did ([`Walk`]); all zero under the serial control.
@@ -2021,7 +2063,7 @@ impl<S: Stamps> Follow<S> {
         let cx = cx.span("sweep: stat each path the last answer read, and read only what its stamp does not prove");
         let mut statted = 0u32;
         let mut now = Rows::new_in(frame);
-        let mut was = Vec::with_capacity_in(last.len(), frame);
+        let mut was = GuardedVec::with_capacity_in(last.len(), frame.arena().alloc());
         let mut bytes = Bytes::new_in(frame, "a file the last answer read");
         let mut layout_moved = false;
         let erased = blaze_own::Erased::new(frame);
@@ -2518,7 +2560,8 @@ impl<'f> Leaves<'f> {
 
     /// Row `k`, its `path` the row's own index.
     pub fn row(&self, k: usize) -> Leaf {
-        let absent = Leaf { kind: LeafKind::Slot, flags: ABSENT, path: k, stamp: None, id: ContentId([0; 32]) };
+        let path = u32::try_from(k).unwrap_or(u32::MAX);
+        let absent = Leaf { kind: LeafKind::Slot, flags: ABSENT, path, stamp: None, id: ContentId([0; 32]) };
         if k >= self.len() {
             return absent;
         }
@@ -2541,7 +2584,7 @@ impl<'f> Leaves<'f> {
         let stamp = Stamp::get(&row[4..4 + Stamp::BYTES]).filter(|stamp| stamp.ino != 0);
         let mut id = [0; 32];
         id.copy_from_slice(&row[4 + Stamp::BYTES..]);
-        Leaf { kind, flags: row[1], path: k, stamp, id: ContentId(id) }
+        Leaf { kind, flags: row[1], path, stamp, id: ContentId(id) }
     }
 
     /// The table of `rows`: sorted by (kind, path), one row a path of a kind (the last pushed).
@@ -2661,6 +2704,23 @@ mod tests {
     use super::*;
 
     const TICK: u64 = 1_000;
+
+    #[test]
+    fn dense_text_runs_keep_empty_and_multibyte_entries() {
+        let io = Io::simulated(SimWorld::new(8, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
+        let arena = cx.frame().arena();
+        let mut texts = CapTexts::new();
+        assert_eq!(texts.len(), 0);
+        let runs = ["", "café", "", "日", ""];
+        for (i, run) in runs.iter().enumerate() {
+            assert_eq!(idx(texts.try_push(&arena, run).expect("text")), i);
+        }
+        assert_eq!(texts.ends.as_slice(), &[0, 5, 5, 8, 8]);
+        assert_eq!(texts.bytes.as_slice(), "café日".as_bytes());
+        assert!(texts.iter().eq(runs));
+        assert_eq!(texts.get(runs.len()), None);
+    }
 
     #[test]
     fn only_a_matching_snapshot_skips_every_source_probe() {

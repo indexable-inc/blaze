@@ -3721,7 +3721,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                 },
                 frame,
             )?;
-            plan.push_env(&mut vars);
+            vars.extend(plan.env());
             plan
         };
         #[cfg(not(target_os = "linux"))]

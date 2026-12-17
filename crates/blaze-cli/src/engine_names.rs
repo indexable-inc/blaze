@@ -605,7 +605,7 @@ pub(crate) struct NamesStage<'f> {
     /// Each crate entered so far, by name: its key and out, `None` when it failed.
     made: Vec<(Name, Option<(Key, ContentId)>), &'f Frame>,
     /// Each crate's result, in the order entered.
-    pub(crate) results: Vec<Published<'f>, &'f Frame>,
+    pub(crate) results: blaze_build_script::guarded::GuardedVec<'f, Published<'f>>,
     /// What the phases' frames held, for the profile's memory lines (engine_memory.rs).
     pub(crate) memory: crate::engine_memory::NamesMemory,
     /// Wave-0 pre-pass and Kahn forward-wake parallelism stats (`names_parallel_preparse_ms`,
@@ -862,7 +862,7 @@ impl<'f> NamesStage<'f> {
                 }
             }
         }
-        NamesStage { names: Some(names), crate_names, dispatch_ranks: Vec::new_in(Global), plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), live, closed, global_pending: Vec::new_in(Global), target: None, failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), sidecars: NamesSidecars { pending: BTreeMap::new_in(Global), keys: Vec::new_in(frame) } }
+        NamesStage { names: Some(names), crate_names, dispatch_ranks: Vec::new_in(Global), plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), live, closed, global_pending: Vec::new_in(Global), target: None, failed_out: work::failed_out(), made: Vec::new_in(frame), results: blaze_build_script::guarded::GuardedVec::new_in(frame.arena().alloc()), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), sidecars: NamesSidecars { pending: BTreeMap::new_in(Global), keys: Vec::new_in(frame) } }
     }
 
     pub(crate) fn set_target(&mut self, triple: &str) {

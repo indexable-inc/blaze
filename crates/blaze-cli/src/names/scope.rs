@@ -886,7 +886,7 @@ fn blocks_differential(
                 env: env.map(|env| (job.at, env)),
                 envs: None,
                 read: RefCell::new(std::vec::Vec::new()),
-                unread: RefCell::new(blaze_own::Vec::new_in(&own)),
+                unread: RefCell::new(with alloc = own.arena().alloc() { crate::guarded::Scratch::new() }),
                 data: RefCell::new(std::vec::Vec::new()),
                 left: RefCell::new(std::vec::Vec::new()),
                 procs: crate::job_texts::Procs::of(job.procs),
@@ -944,7 +944,7 @@ fn blocks_differential(
             env: env.map(|env| (job.at, env)),
             envs: None,
             read: RefCell::new(std::vec::Vec::new()),
-            unread: RefCell::new(blaze_own::Vec::new_in(&own)),
+            unread: RefCell::new(with alloc = own.arena().alloc() { crate::guarded::Scratch::new() }),
             data: RefCell::new(std::vec::Vec::new()),
             left: RefCell::new(std::vec::Vec::new()),
             procs: crate::job_texts::Procs::of(job.procs),
@@ -1081,7 +1081,7 @@ fn resolve_single_pass(
         env: env.map(|env| (job.at, env)),
         envs: None,
         read: RefCell::new(std::vec::Vec::new()),
-        unread: RefCell::new(blaze_own::Vec::new_in(frame)),
+        unread: RefCell::new(with alloc = frame.arena().alloc() { crate::guarded::Scratch::new() }),
         data: RefCell::new(std::vec::Vec::new()),
         left: RefCell::new(std::vec::Vec::new()),
         procs: crate::job_texts::Procs::of(job.procs),
@@ -1284,8 +1284,8 @@ fn resolve_single_pass(
     }
     // A file read `Unknown` (there, not module text: job_texts.rs `unread`) is a read of the
     // file as any other, so the answer (this job's failure) is asked again when it moves.
-    for (path, _) in texts.unread.into_inner().iter() {
-        read.push(String::from(*path));
+    for entry in texts.unread.into_inner().iter() {
+        read.push(String::from(entry.path));
     }
     read.sort_unstable();
     lacked.sort_unstable();

@@ -37,7 +37,7 @@
 //! at a time as asked ([`Back`], counted): the members' units rows (their out holds the
 //! toolchain's id, which no sweep row holds), the graph's, and each `Fetch` row (its out: held, or
 //! a lasting refusal). The `MacroModule` parts come from the graph the names world already
-//! decoded (`macros::parts_of`), never a second decode, and nothing is written: no side record,
+//! decoded (`macros::parts_of_subjects`), never a second decode, and nothing is written: no side record,
 //! index or memo holds what the answer's pages hold (the deleted index saved about 7 ms of the
 //! 180 ms read back on tempo, 2026-11-19, so it was a memo of the cheap part). No held fetch is
 //! statted under the proof: its record's one look is the world's map of it (rule 74). The
@@ -68,6 +68,7 @@ use bstd::mem::Frame;
 
 use crate::fetch::FetchEnv;
 use crate::graph_payload::PayloadError;
+use crate::guarded::Scratch;
 use crate::names::{Names, NamesError};
 use crate::units::Laid;
 use crate::work::{Did, Made};
@@ -438,7 +439,7 @@ pub(crate) struct Published<'f> {
 
 /// What the stage found: every record, sorted by name, and the names world.
 pub(crate) struct Discovered<'f> {
-    pub(crate) published: Vec<Published<'f>, &'f Frame>,
+    pub(crate) published: Scratch<'f, Published<'f>>,
     /// Absent without a graph, on the ready path, or when the graph task failed.
     /// A failed world publishes the graph's failure and diagnostic instead of a record.
     pub(crate) names: Option<Names<'f>>,
@@ -452,7 +453,7 @@ pub(crate) struct Discovered<'f> {
     /// again on every command until it succeeds (fetch.md, "The rule for a failure outside the
     /// checkout"), so the Units phase puts it on the engine's owed list (engine_check.rs) and
     /// the answer's certificate does not stand while one is.
-    pub(crate) owed: Vec<Name, &'f Frame>,
+    pub(crate) owed: Scratch<'f, Name>,
 }
 
 impl<'f> Discovered<'f> {
@@ -462,12 +463,12 @@ impl<'f> Discovered<'f> {
     /// proof held.
     pub(crate) fn ready(_stood: &Stood, frame: &'f Frame) -> Discovered<'f> {
         Discovered {
-            published: Vec::new_in(frame),
+            published: with alloc = frame.arena().alloc() { Scratch::new() },
             names: None,
             units: Units::default(),
             cause: UnitsCause::ReadBack,
             plan: PlanRows { stood: true, ..PlanRows::default() },
-            owed: Vec::new_in(frame),
+            owed: with alloc = frame.arena().alloc() { Scratch::new() },
         }
     }
 }
@@ -718,7 +719,7 @@ fn read_back<'f>(
     standing: Standing<'f>,
     lockfile: &crate::fetch::Lockfile<'f>,
     graph: &crate::graph::Graph<'f>,
-    records: &mut Vec<Published<'f>, &'f Frame>,
+    records: &mut Scratch<'f, Published<'f>>,
     env: &FetchEnv<'_>,
     frame: &'f Frame,
 ) -> Result<Result<Option<Names<'f>>, UnitsCause>, CliError> {
@@ -764,12 +765,12 @@ fn read_back<'f>(
     }
     // The module lookups' parts, as graph.rs `run` names them from the same bytes, from the
     // list's proc-macro table: the graph section is not decoded.
-    let parts = crate::macros::parts_of_subjects(graph.source, made.list().macros().map(ContentId), frame);
+    let parts = crate::macros::parts_of_subjects(graph.source, made.list().macros().map(ContentId), frame.arena().alloc());
     crate::names::tell_public(store, &made);
     for (fetch, out) in standing.fetches.iter() {
         let mut record = Made::new_in(*fetch, frame);
         record.out = *out;
-        records.push(Published { name: *fetch, source: fetch.subject, wave: 0, made: Ok(record) });
+        with alloc = frame.arena().alloc() { records.push(Published { name: *fetch, source: fetch.subject, wave: 0, made: Ok(record) }); }
     }
     let mut record = Made::new_in(name, frame);
     record.out = view.out;
@@ -778,7 +779,7 @@ fn read_back<'f>(
     record.reads.extend(standing.graph_reads.iter().copied());
     record.parts.extend(parts.iter().map(|(name, source)| Part { name: *name, locate: Locate::Source(*source), place: 0 }));
     record.payload.extend_from_slice(view.payload);
-    records.push(Published { name, source: graph.source, wave: 1, made: Ok(record) });
+    with alloc = frame.arena().alloc() { records.push(Published { name, source: graph.source, wave: 1, made: Ok(record) }); }
     Ok(Ok(Some(made)))
 }
 
@@ -989,19 +990,19 @@ pub(crate) fn discover<'f>(
     let cx = cx.span(UNITS_STAGE_SPAN);
     let alloc = env.heap.alloc();
     let initial_records = laid.members.len() + 2; // root, members and unit graph
-    let mut records: Vec<Published<'f>, &'f Frame> = Vec::with_capacity_in(initial_records, frame);
+    let mut records: Scratch<'f, Published<'f>> = with alloc = frame.arena().alloc() { Scratch::with_capacity(initial_records) };
     let mut counts = Units::default();
     // The tasks owed to the next command ([`owes`]), each pushed where its result is made.
-    let mut owed: Vec<Name, &'f Frame> = Vec::with_capacity_in(initial_records, frame);
+    let mut owed: Scratch<'f, Name> = with alloc = frame.arena().alloc() { Scratch::with_capacity(initial_records) };
     // The units records, the root's and each member's.
     for unit in core::iter::once(&laid.root).chain(laid.members.iter().map(|(_, made)| made)) {
         let name = unit.name;
         let did = crate::units::copy_units(laid, unit, units, frame)?;
         if owes(name, &did) {
-            owed.push(name);
+            with alloc = frame.arena().alloc() { owed.push(name); }
         }
         let made = published(name, did)?;
-        records.push(Published { name, source: units, wave: 0, made });
+        with alloc = frame.arena().alloc() { records.push(Published { name, source: units, wave: 0, made }); }
     }
     let mut names = None;
     let mut cause = UnitsCause::NoGraph;
@@ -1075,7 +1076,7 @@ pub(crate) fn discover<'f>(
                         crate::work::held_str(words.as_str(), frame),
                     );
                     if owes(name, &did) {
-                        owed.push(name);
+                        with alloc = frame.arena().alloc() { owed.push(name); }
                     }
                     published(name, did)?
                 }
@@ -1092,7 +1093,7 @@ pub(crate) fn discover<'f>(
                             did => {
                                 // The graph whose sources were not fetched is owed with them.
                                 if owes(name, &did) {
-                                    owed.push(name);
+                                    with alloc = frame.arena().alloc() { owed.push(name); }
                                 }
                                 break published(name, did)?;
                             }
@@ -1141,8 +1142,8 @@ pub(crate) fn discover<'f>(
                         });
                         lockfile.want_ahead(pending, env);
                         let mut pending_at = 0usize;
-                        records.reserve(states.len() + 1);
-                        owed.reserve(states.len() + 1);
+                        with alloc = frame.arena().alloc() { records.reserve(states.len() + 1); }
+                        with alloc = frame.arena().alloc() { owed.reserve(states.len() + 1); }
                         for (fetch, fetch_key, state) in states.into_iter() {
                             let made = match state {
                                 WantState::Standing(out) => {
@@ -1178,7 +1179,7 @@ pub(crate) fn discover<'f>(
                                             shown.end(board.now(&env.clock));
                                             let did = did?;
                                             if owes(fetch, &did) {
-                                                owed.push(fetch);
+                                                with alloc = frame.arena().alloc() { owed.push(fetch); }
                                                 plan.owed_still = plan.owed_still.saturating_add(u32::from(again));
                                             }
                                             published(fetch, did)?
@@ -1190,7 +1191,7 @@ pub(crate) fn discover<'f>(
                                 Ok(record) => inputs.push(Input { name: fetch, at: fetch_key, out: record.out }),
                                 Err(_) => failed.push(fetch),
                             }
-                            records.push(Published { name: fetch, source: fetch.subject, wave: 0, made });
+                            with alloc = frame.arena().alloc() { records.push(Published { name: fetch, source: fetch.subject, wave: 0, made }); }
                         }
                         board.phase_ended(fetch_mark, u64::try_from(wants.len()).unwrap_or(u64::MAX), board.now(&env.clock));
                     };
@@ -1226,7 +1227,7 @@ pub(crate) fn discover<'f>(
             }
             Err(failure) => Err(failure),
         };
-        records.push(Published { name, source: graph.source, wave: 1, made });
+        with alloc = frame.arena().alloc() { records.push(Published { name, source: graph.source, wave: 1, made }); }
     }
     records.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     plan.units_read = back.read.get();
@@ -1243,7 +1244,7 @@ pub(crate) fn discover<'f>(
 fn seal_world<'f>(
     mut record: Made<'f>,
     world: Result<Names<'f>, NamesError>,
-    owed: &mut Vec<Name, &'f Frame>,
+    owed: &mut Scratch<'f, Name>,
     frame: &'f Frame,
 ) -> Result<(Made<'f>, Names<'f>), Failure<'f>> {
     let name = record.name;
@@ -1259,7 +1260,7 @@ fn seal_world<'f>(
                 // World also carries script and dependency file I/O errors as text. Without
                 // a typed distinction, no such failure can certify the next command.
                 NamesError::NoHome | NamesError::Frame | NamesError::Shelf(_) | NamesError::Toolchain(_)
-                | NamesError::Sources(_) | NamesError::SourcesDir(_) | NamesError::World(_) => owed.push(name),
+                | NamesError::Sources(_) | NamesError::SourcesDir(_) | NamesError::World(_) => with alloc = frame.arena().alloc() { owed.push(name) },
                 NamesError::Graph(_) | NamesError::NoLock | NamesError::NoMembers
                 | NamesError::SharedDirectory { .. } | NamesError::PathNotMember { .. } => {}
             }
@@ -1445,7 +1446,7 @@ mod tests {
     #[test]
     fn failed_world_refuses_the_graph_and_keeps_the_workspace_diagnostic() {
         let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
-        let mut owed = Vec::new_in(&frame);
+        let mut owed = with alloc = frame.arena().alloc() { Scratch::new() };
         let name = Name::unit_graph();
         let error = seal_world(Made::new_in(name, &frame), Err(NamesError::NoMembers), &mut owed, &frame)
             .err().expect("no record without a world");
@@ -1457,7 +1458,7 @@ mod tests {
     #[test]
     fn missing_home_leaves_the_graph_owed() {
         let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
-        let mut owed = Vec::new_in(&frame);
+        let mut owed = with alloc = frame.arena().alloc() { Scratch::new() };
         let name = Name::unit_graph();
         assert!(seal_world(Made::new_in(name, &frame), Err(NamesError::NoHome), &mut owed, &frame).is_err());
         assert_eq!(owed.as_slice(), &[name]);

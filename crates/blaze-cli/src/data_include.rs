@@ -46,8 +46,9 @@
 use blaze_drive::record::DATA_FILE;
 use blaze_ids::ContentId;
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::Vec;
 use bstd::mem::Frame;
+
+use crate::guarded::Scratch;
 
 /// One literal data include of a file's text: the literal as written (`"../a.json"`,
 /// `r#"x.bin"#`) and the byte where the call's macro name starts (the part's place).
@@ -73,9 +74,9 @@ enum At<'t> {
 /// (an item-position `include!` too: the caller skips a file it already lists as a module).
 /// Comments and string contents are tokens of their own (blaze-lex, rustc_lexer's tokens), so
 /// a call written inside a comment or a string is not listed. One pass, no recursion.
-pub(crate) fn data_includes<'t, 'f>(text: &'t str, frame: &'f Frame) -> Result<Vec<DataInclude<'t>, &'f Frame>, &'static str> {
+pub(crate) fn data_includes<'t, 'f>(text: &'t str, frame: &'f Frame) -> Result<Scratch<'f, DataInclude<'t>>, &'static str> {
     u32::try_from(text.len()).map_err(|_| "include source exceeds 32-bit offsets")?;
-    let mut found = Vec::new_in(frame);
+    let mut found = with alloc = frame.arena().alloc() { Scratch::new() };
     let mut at = At::Idle;
     let mut end = 0u32;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
@@ -96,7 +97,9 @@ pub(crate) fn data_includes<'t, 'f>(text: &'t str, frame: &'f Frame) -> Result<V
             }
             (At::Literal { place, close, literal }, TokenKind::Comma) => At::Comma { place, close, literal },
             (At::Literal { place, close, literal } | At::Comma { place, close, literal }, closing) if closing == close => {
-                found.push(DataInclude { literal, place });
+                with alloc = frame.arena().alloc() {
+                    found.try_push(DataInclude { literal, place }).map_err(|_| "cannot allocate the literal data include list")?;
+                }
                 At::Idle
             }
             // Anything else ends the call being read; the token may start the next one.

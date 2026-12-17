@@ -1095,18 +1095,7 @@ impl SourceTree {
                         Lookup::Miss => Lookup::Miss,
                     };
                 }
-                let mod_rs_bytes = sweep::mod_rs_of(path, frame);
-                let Ok(mod_rs) = core::str::from_utf8(&mod_rs_bytes) else {
-                    return Lookup::Miss;
-                };
-                let bl_bytes = sweep::bl_of(path, frame);
-                let Ok(bl) = core::str::from_utf8(&bl_bytes) else {
-                    return Lookup::Miss;
-                };
-                let mod_bl_bytes = sweep::mod_bl_of(path, frame);
-                let Ok(mod_bl) = core::str::from_utf8(&mod_bl_bytes) else {
-                    return Lookup::Miss;
-                };
+                let [mod_rs, bl, mod_bl] = sweep::alternate_paths(path, frame);
                 let at_mod_rs = self.lookup_file_digest(mod_rs);
                 let at_bl = self.lookup_file_digest(bl);
                 let at_mod_bl = self.lookup_file_digest(mod_bl);

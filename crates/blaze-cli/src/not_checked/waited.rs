@@ -12,7 +12,6 @@
 
 use blaze_drive::{Kind, Name};
 use blaze_ids::ContentId;
-use blaze_own::Vec;
 use bstd::mem::Frame;
 
 use super::CRATES_SHOWN;
@@ -87,10 +86,10 @@ pub(crate) struct Group<'f> {
 /// The waits grouped by the cause their chain ends at, in cause order. A task waiting twice (two
 /// configurations of one name) counts once. A ring of waits is a typed refusal (rule 3): no
 /// cause can be named.
-pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame) -> Result<Vec<Group<'f>, &'f Frame>, CliError> {
+pub(crate) fn groups<'f>(waits: &mut blaze_own::cap::Vec<Wait<'f>>, frame: &'f Frame) -> Result<Scratch<'f, Group<'f>>, CliError> {
     waits.sort_unstable();
-    waits.dedup_by(|a, b| a.name == b.name);
-    let waits: &Vec<Wait<'f>, &'f Frame> = waits;
+    crate::guarded::dedup_sorted_by_key(waits, |wait| wait.name);
+    let waits = waits.as_slice();
     let on_of = |name: Name| waits.binary_search_by(|w| w.name.cmp(&name)).ok().and_then(|at| waits.get(at)).map(|wait| wait.on);
     // (cause, the wait's index): each chain followed to its end, at most a step a wait.
     let alloc = blaze_own::Alloc::of(frame);
@@ -108,7 +107,7 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
         with alloc = alloc { caused.push((cause, at)); }
     }
     caused.sort_unstable();
-    let mut out: Vec<Group<'f>, &Frame> = Vec::new_in(frame);
+    let mut out = with alloc = alloc { Scratch::new() };
     for group in crate::adjacent_runs(caused.as_slice(), |a, b| a.0 == b.0) {
         let Some(&(cause, _)) = group.first() else { continue };
         let tasks = u32::try_from(group.len()).map_err(|_| CliError::Text { what: "more than 2^32 tasks waited on one cause" })?;
@@ -129,7 +128,7 @@ pub(crate) fn groups<'f>(waits: &mut Vec<Wait<'f>, &'f Frame>, frame: &'f Frame)
         crates.dedup();
         files.sort_unstable();
         files.dedup();
-        out.push(Group { cause, crates, files, items, tasks });
+        with alloc = alloc { out.push(Group { cause, crates, files, items, tasks }); }
     }
     Ok(out)
 }
@@ -203,7 +202,8 @@ mod tests {
         }
         let scope = |n: u8| Name::new(Kind::CrateScope, ContentId([n; 32]));
         let body = |n: u8| Name::new(Kind::BodyCheck, ContentId([n; 32]));
-        let mut waits = blaze_own::Vec::new_in(&frame);
+        let alloc = frame.arena().alloc();
+        let mut waits = with alloc = alloc { crate::guarded::Scratch::new() };
         for wait in [
             Wait { name: scope(1), on: root, label: "b", file: None },
             Wait { name: scope(2), on: root, label: "a", file: None },
@@ -212,7 +212,7 @@ mod tests {
             Wait { name: body(4), on: scope(1), label: "", file: Some(4) },
             Wait { name: body(5), on: scope(2), label: "", file: Some(5) },
         ] {
-            waits.push(wait);
+            with alloc = alloc { waits.push(wait); }
         }
         let all = groups(&mut waits, &frame).expect("no ring");
         assert_eq!(all.len(), 1, "{all:?}");

@@ -138,7 +138,7 @@ fn the_helper_place_is_asked_from_only_with_its_pair() {
         let mut bytes = Vec::new_in(&frame);
         Stored::encode_units(units.iter().copied(), Some(1), &mut bytes);
         if let Some(helper) = helper {
-            Stored::encode_helper(helper.encode(), &mut bytes);
+            bytes.extend_from_slice(&helper.encode());
         }
         StdVec::from(&bytes[..])
     };

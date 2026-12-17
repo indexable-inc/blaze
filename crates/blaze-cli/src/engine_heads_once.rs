@@ -1753,14 +1753,16 @@ impl<R: HeadRecords> HeadsOnce<R> {
     }
 
     /// Pending closed dependencies in key order. Keep conflicts so sealing can refuse them.
-    pub(crate) fn pending_puts<'a, A: core::alloc::Allocator>(&'a self, alloc: A) -> Vec<(Key, Key, &'a [u8]), A> {
-        let mut puts = Vec::new_in(alloc);
-        for &(key, names_at, bytes) in self.pending_closed.lock().iter() {
-            puts.push((key, names_at, self.bytes_slab.get(bytes)));
+    pub(crate) fn pending_puts<'a, 's>(&'a self, alloc: Alloc<'s>) -> Scratch<'s, (Key, Key, &'a [u8])> {
+        with alloc = alloc {
+            let mut puts = Scratch::new();
+            for &(key, names_at, bytes) in self.pending_closed.lock().iter() {
+                puts.push((key, names_at, self.bytes_slab.get(bytes)));
+            }
+            puts.sort_unstable();
+            puts.dedup();
+            puts
         }
-        puts.sort_unstable();
-        puts.dedup();
-        puts
     }
 
     /// The model store staged `keys`. The planted bug stops answering their cells now.

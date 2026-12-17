@@ -2021,7 +2021,7 @@ impl<'f> NamesWorld<'f> {
     /// named it, its build-script unit, the side of the crates that read it), sorted by subject,
     /// each once. The runs a `Script` part can name (scripts.rs `Scripts::open`), no unit of the
     /// graph walked beyond them; the list's runs table is written from it.
-    pub(crate) fn script_runs<A: core::alloc::Allocator>(&self, alloc: A) -> blaze_own::Vec<(ContentId, blaze_unit_graph::UnitId, blaze_world::Side), A> {
+    pub(crate) fn script_runs<'s>(&self, alloc: Alloc<'s>) -> crate::guarded::Scratch<'s, (ContentId, blaze_unit_graph::UnitId, blaze_world::Side)> {
         collect_script_runs_with_links(
             self.graph,
             self.scripts.iter().filter_map(|(at, name)| {
@@ -2384,10 +2384,12 @@ impl Names<'_> {
     /// it, its build-script unit, the side of the crates that read it), sorted by subject, each
     /// once: the list's runs table ([`NamesWorld::script_runs`] wrote it). The runs a `Script`
     /// part can name (scripts.rs `Scripts::open`), no unit of the graph walked beyond them.
-    pub(crate) fn script_runs<A: core::alloc::Allocator>(&self, alloc: A) -> blaze_own::Vec<(ContentId, blaze_unit_graph::UnitId, blaze_world::Side), A> {
-        let mut runs = blaze_own::Vec::with_capacity_in(self.list.runs().count(), alloc);
-        runs.extend(self.list.runs().map(|run| (ContentId(run.subject), blaze_unit_graph::UnitId(run.unit), run.side)));
-        runs
+    pub(crate) fn script_runs<'s>(&self, alloc: Alloc<'s>) -> crate::guarded::Scratch<'s, (ContentId, blaze_unit_graph::UnitId, blaze_world::Side)> {
+        with alloc = alloc {
+            let mut runs = crate::guarded::Scratch::new();
+            runs.extend_from_iter(self.list.runs().map(|run| (ContentId(run.subject), blaze_unit_graph::UnitId(run.unit), run.side)));
+            runs
+        }
     }
 
     /// The run of `subject` as the list holds it: its unit, side, package name and version, and
@@ -3050,24 +3052,26 @@ struct ComputedScript {
 /// Collects `(subject, build_script_unit, side)` for every directly-read script run plus every
 /// transitive `links_closure` producer script on the reader's `Side` (Issue #2894), sorted by
 /// `(subject, script)` and deduplicated by `subject`.
-fn collect_script_runs_with_links<A: core::alloc::Allocator>(
+fn collect_script_runs_with_links<'s>(
     graph: &blaze_unit_graph::UnitGraph<'_>,
     initial: impl IntoIterator<Item = (ContentId, blaze_unit_graph::UnitId, blaze_world::Side)>,
     heap: Alloc<'_>,
-    alloc: A,
-) -> blaze_own::Vec<(ContentId, blaze_unit_graph::UnitId, blaze_world::Side), A> {
-    let mut runs = blaze_own::Vec::new_in(alloc);
-    for (subject, script, side) in initial {
-        runs.push((subject, script, side));
-        for (input, _, _) in blaze_proc_macro::script_unit::links_closure(graph, script).iter() {
-            if let Some(producer) = crate::scripts::name_of(graph, *input, side, heap.clone()) {
-                runs.push((producer.subject, *input, side));
+    alloc: Alloc<'s>,
+) -> crate::guarded::Scratch<'s, (ContentId, blaze_unit_graph::UnitId, blaze_world::Side)> {
+    with alloc = alloc {
+        let mut runs = crate::guarded::Scratch::new();
+        for (subject, script, side) in initial {
+            runs.push((subject, script, side));
+            for (input, _, _) in blaze_proc_macro::script_unit::links_closure(graph, script).iter() {
+                if let Some(producer) = crate::scripts::name_of(graph, *input, side, heap) {
+                    runs.push((producer.subject, *input, side));
+                }
             }
         }
+        runs.sort_unstable_by_key(|(subject, script, _)| (*subject, *script));
+        crate::guarded::dedup_sorted_by_key(&mut runs, |(subject, _, _)| *subject);
+        runs
     }
-    runs.sort_unstable_by_key(|(subject, script, _)| (*subject, *script));
-    runs.dedup_by_key(|(subject, _, _)| *subject);
-    runs
 }
 
 /// Deterministic crate-key surrogate for a transitive `links_closure` producer `RunRow` that has

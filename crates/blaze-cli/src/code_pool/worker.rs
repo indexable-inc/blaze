@@ -379,11 +379,7 @@ impl fmt::Write for CappedWords {
         if text.len() <= room {
             return self.into.try_push_str(text).map_err(|_| fmt::Error);
         }
-        let mut end = room;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.into.try_push_str(&text[..end]).map_err(|_| fmt::Error)?;
+        self.into.try_push_str(bstd::safety::truncate_utf8(text, room)).map_err(|_| fmt::Error)?;
         Err(fmt::Error)
     }
 }

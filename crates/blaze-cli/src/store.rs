@@ -604,7 +604,7 @@ pub struct Clash {
     pub payload_at: Option<usize>,
     /// When the read lists differ: the names only the held record read and only the put one
     /// did, so a read list that is not a function of the key's inputs shows which reads moved.
-    pub apart: Option<Apart>,
+    pub apart: Option<blaze_own::Box<Apart, Global>>,
     /// The file a whole record's own path entry names.
     pub path: Option<blaze_own::String<Global>>,
     pub label: Option<blaze_own::String<Global>>,
@@ -617,24 +617,25 @@ pub const APART_NAMES: usize = 16;
 /// order, and how many more.
 #[derive(Debug)]
 pub struct Apart {
-    pub held: blaze_own::Vec<Name, Global>,
-    pub put: blaze_own::Vec<Name, Global>,
+    held: blaze_own::FixedVec<Name, APART_NAMES>,
+    put: blaze_own::FixedVec<Name, APART_NAMES>,
     pub more_held: usize,
     pub more_put: usize,
 }
 
 impl Apart {
     /// `held` and `put`, each sorted by name (a record's reads are): one merge.
-    fn of(held: impl Iterator<Item = Name>, put: impl Iterator<Item = Name>) -> Apart {
-        let mut apart = Apart { held: blaze_own::Vec::new_in(Global), put: blaze_own::Vec::new_in(Global), more_held: 0, more_put: 0 };
-        let keep = |list: &mut blaze_own::Vec<Name, Global>, more: &mut usize, name: Name| match list.len() < APART_NAMES {
-            true => list.push(name),
-            false => *more += 1,
+    fn of(held: impl Iterator<Item = Name>, put: impl Iterator<Item = Name>) -> blaze_own::Box<Apart, Global> {
+        let mut apart = Apart { held: blaze_own::FixedVec::new(), put: blaze_own::FixedVec::new(), more_held: 0, more_put: 0 };
+        let keep = |list: &mut blaze_own::FixedVec<Name, APART_NAMES>, more: &mut usize, name: Name| {
+            if list.try_push(name).is_err() {
+                *more += 1;
+            }
         };
         let (mut held, mut put) = (held.peekable(), put.peekable());
         loop {
             match (held.peek().copied(), put.peek().copied()) {
-                (None, None) => return apart,
+                (None, None) => return blaze_own::Box::new_in(apart, Global),
                 (Some(h), Some(p)) if h == p => {
                     held.next();
                     put.next();

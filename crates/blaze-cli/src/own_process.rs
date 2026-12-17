@@ -234,13 +234,9 @@ pub(crate) fn with_fleet_origin<T>(
     };
     let origin = crate::store::NamedOrigin::of(cx, fs, net, Some(endpoint), Some(signer), heap)?;
     let previous = FLEET_ORIGIN.with(|slot| slot.replace(origin));
-    struct RestoreOrigin(Option<crate::store::NamedOrigin>);
-    impl Drop for RestoreOrigin {
-        fn drop(&mut self) {
-            FLEET_ORIGIN.with(|slot| drop(slot.replace(self.0.take())));
-        }
-    }
-    let _restore = RestoreOrigin(previous);
+    let _restore = bstd::safety::ScopeGuard::new(previous, |previous| {
+        FLEET_ORIGIN.with(|slot| drop(slot.replace(previous)));
+    });
     run()
 }
 
@@ -5187,12 +5183,10 @@ impl fmt::Write for DockLabelBuf {
         if room == 0 {
             return Ok(());
         }
-        let mut take = s.len().min(room);
-        while take > 0 && !s.is_char_boundary(take) {
-            take -= 1;
-        }
-        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-        self.len += take;
+        let prefix = bstd::safety::truncate_utf8(s, room);
+        let end = self.len + prefix.len();
+        self.buf.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(prefix.as_bytes());
+        self.len = end;
         Ok(())
     }
 }

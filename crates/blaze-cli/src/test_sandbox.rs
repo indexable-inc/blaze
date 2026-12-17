@@ -15,9 +15,6 @@
     allow(dead_code, reason = "Linux test sandbox planner: wired in test_drive.rs on Linux and tested on all hosts")
 )]
 
-use core::alloc::Allocator;
-
-use blaze_own::Vec;
 use bstd::mem::Frame;
 
 use super::OneError;
@@ -152,25 +149,20 @@ impl<'a> LinuxSandboxPlan<'a> {
         })
     }
 
-    /// Appends the Linux test-sandbox environment variables read by `blaze-launcher` before it
+    /// The Linux test-sandbox environment variables read by `blaze-launcher` before it
     /// enters `blaze_sys::linux::confine::enter_test_sandbox`.
-    pub(crate) fn push_env<A: Allocator>(&self, out: &mut Vec<(&'a str, &'a str), A>) {
-        out.push((VAR_SANDBOX_TEMP, self.temp));
-        if let Some(dir) = self.bins_dir {
-            out.push((VAR_BINS_DIR, dir));
-        }
-        if let Some(sock_dir) = self.bins_sock_dir {
-            out.push((VAR_BINS_SOCK_DIR, sock_dir));
-        }
-        if let Some(dir) = self.bins_extent_dir {
-            out.push((VAR_BINS_EXTENT_DIR, dir));
-        }
-        if self.harnessed {
-            out.push((VAR_UNWOUND_FILE, UNWOUND_FD_ENV));
-        }
+    pub(crate) fn env(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let vars: [Option<(&'a str, &'a str)>; 5] = [
+            Some((VAR_SANDBOX_TEMP, self.temp)),
+            self.bins_dir.map(|dir| (VAR_BINS_DIR, dir)),
+            self.bins_sock_dir.map(|dir| (VAR_BINS_SOCK_DIR, dir)),
+            self.bins_extent_dir.map(|dir| (VAR_BINS_EXTENT_DIR, dir)),
+            self.harnessed.then_some((VAR_UNWOUND_FILE, UNWOUND_FD_ENV)),
+        ];
+        vars.into_iter().flatten()
     }
 
-    /// Builds the `bstd::procs::TestSandbox` configuration paired with [`Self::push_env`] so
+    /// Builds the `bstd::procs::TestSandbox` configuration paired with [`Self::env`] so
     /// `UNWOUND_FD` (`fd:4`) is always attached iff `BLAZE_LAUNCH_UNWOUND_FILE=fd:4` was emitted.
     #[cfg(target_os = "linux")]
     pub(crate) const fn bstd_sandbox(&self) -> bstd::procs::TestSandbox<'a> {
@@ -276,11 +268,14 @@ mod tests {
         assert!(plan.harnessed());
         assert_eq!(plan.keep_ro_count(), 5);
 
-        let mut env: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        env.push(("BLAZE_LAUNCH_FD", "3"));
-        env.push(("BLAZE_LAUNCH_STORE", MOCK_STORE));
-        env.push(("BLAZE_LAUNCH_WORKSPACE", "/workspace"));
-        plan.push_env(&mut env);
+        let env = with alloc = frame.arena().alloc() {
+            let mut vars = crate::guarded::Scratch::new();
+            vars.push(("BLAZE_LAUNCH_FD", "3"));
+            vars.push(("BLAZE_LAUNCH_STORE", MOCK_STORE));
+            vars.push(("BLAZE_LAUNCH_WORKSPACE", "/workspace"));
+            vars.extend_from_iter(plan.env());
+            vars
+        };
 
         assert!(env.iter().any(|&(k, v)| k == "BLAZE_LAUNCH_FD" && v == "3"));
         assert!(env.iter().any(|&(k, v)| k == "BLAZE_LAUNCH_STORE" && v == MOCK_STORE));
@@ -297,13 +292,7 @@ mod tests {
             &frame,
         ));
         assert_eq!(unharnessed.keep_ro_count(), 2);
-        let mut env2: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        unharnessed.push_env(&mut env2);
-        assert!(env2.iter().any(|&(k, v)| k == VAR_SANDBOX_TEMP && v == unharnessed.temp()));
-        assert!(!env2.iter().any(|&(k, _)| k == VAR_UNWOUND_FILE));
-        assert!(!env2.iter().any(|&(k, _)| k == VAR_BINS_DIR));
-        assert!(!env2.iter().any(|&(k, _)| k == VAR_BINS_SOCK_DIR));
-        assert!(!env2.iter().any(|&(k, _)| k == VAR_BINS_EXTENT_DIR));
+        assert!(unharnessed.env().eq([(VAR_SANDBOX_TEMP, unharnessed.temp())]));
     }
 
     #[test]

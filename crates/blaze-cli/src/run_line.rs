@@ -32,6 +32,7 @@ use bstd::clock::{Clock, Instant};
 use bstd::cx::CxSpawn;
 use bstd::env::Env;
 use bstd::out::{Out, OutError};
+use bstd::safety::{ScopeGuard, truncate_utf8};
 use bstd::{Cx, Stopped};
 
 /// Why run_line.rs drops an error on purpose ([`bstd::error::ignored`]).
@@ -197,18 +198,6 @@ impl StatusOpts {
     pub(crate) fn for_run(command: Command, view: View, quiet: bool, terminal: Terminal) -> StatusOpts {
         StatusOpts { remote: false, enabled: command == Command::Run && matches!(view, View::Person) && !quiet, terminal }
     }
-}
-
-/// Truncates `text` to the longest UTF-8 prefix fitting in `max_bytes`.
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut take = max_bytes;
-    while take > 0 && !text.is_char_boundary(take) {
-        take -= 1;
-    }
-    &text[..take]
 }
 
 /// Bounded inline writer that caps output at `N - 4` bytes and flags truncation cleanly.
@@ -779,21 +768,6 @@ impl RunStatusOut<'_, '_> {
     }
 }
 
-/// Ends the line on every way out of [`watched`]'s work, an unwind too: the ticker then ends
-/// and the scope's join returns.
-struct Over<'l, 'a> {
-    line: &'l Line<'a>,
-    cx: &'l Cx,
-}
-
-impl Drop for Over<'_, '_> {
-    fn drop(&mut self) {
-        // On the way out after `watched` finished, this writes nothing; on an unwind, the
-        // panic is the command's error, and the erase is all that is wanted of it.
-        _ = self.line.finish(self.cx);
-    }
-}
-
 /// Thread-safe progress sink for background watchers (e.g. `engine_status::watched`): updates
 /// `RunStatus` and wakes the ticker thread to draw the next frame without touching `Cx`.
 pub(crate) struct ProgressSink<'l, 'a> {
@@ -1004,15 +978,6 @@ impl<'l, 'a> PlainBuildSink<'l, 'a> {
     }
 }
 
-/// Ensures [`PlainBuildSink`]'s scoped heartbeat ticker always wakes and exits even if `work` unwinds.
-struct PlainBuildOver<'s, 'l, 'a>(&'s PlainBuildSink<'l, 'a>);
-
-impl Drop for PlainBuildOver<'_, '_, '_> {
-    fn drop(&mut self) {
-        self.0.stop_ticker();
-    }
-}
-
 impl Watch for PlainBuildSink<'_, '_> {
     fn see(&self, step: Step<'_>) {
         let now_ms = self.now_ms();
@@ -1133,7 +1098,7 @@ pub(crate) fn watched_build<R>(
                 .name(std::string::String::from("blaze build heartbeat"))
                 .spawn_scoped(scope, || sink.tick_heartbeat())
                 .map_err(|why| RunLineError::Ticker { kind: why.kind() })?;
-            let over = PlainBuildOver(&sink);
+            let over = ScopeGuard::new(&sink, |sink| sink.stop_ticker());
             let got = work(&sink, &sink);
             let done = sink.finish();
             drop(over);
@@ -1223,7 +1188,11 @@ pub(crate) fn watched_run<R>(
             .name(std::string::String::from("blaze run line"))
             .spawn_scoped(scope, || line.tick(&spawner))
             .map_err(|why| RunLineError::Ticker { kind: why.kind() })?;
-        let over = Over { line: &line, cx };
+        // On unwind erase the line and wake the ticker. Normal completion already
+        // reports any finish error and the second finish writes nothing.
+        let over = ScopeGuard::new(&line, |line| {
+            _ = line.finish(cx);
+        });
         let bg = ProgressSink { line: Some(&line) };
         let status_out = if status.enabled || status.remote {
             RunStatusOut { target: StatusTarget::Live { line: &line, cx } }
@@ -1673,7 +1642,7 @@ mod tests {
             .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
             .expect("sim host");
         let enter_pos = stderr.rfind("\x1b[?1049h").expect("EnterAltScreen present");
-        let leave_pos = stderr.rfind("\x1b[?1049l").expect("Over::drop must emit LeaveAltScreen on unwind");
+        let leave_pos = stderr.rfind("\x1b[?1049l").expect("guard must emit LeaveAltScreen on unwind");
         assert!(leave_pos > enter_pos, "LeaveAltScreen must follow EnterAltScreen after panic unwind");
         assert!(stderr.contains("\x1b[?25h"), "cursor visibility must be restored on unwind");
     }
@@ -1850,8 +1819,8 @@ mod tests {
             .script(|host| std::string::String::from_utf8_lossy(&host.err).into_owned())
             .expect("sim host");
         let enter_pos = stderr.rfind("\x1b[?1049h").expect("entered alt-screen");
-        let leave_pos = stderr.rfind("\x1b[?1049l").expect("Over::drop must leave alt-screen");
-        let clear_pos = stderr.rfind("\x1b]9;4;0\x07").expect("Over::drop must emit OSC 9;4 clear");
+        let leave_pos = stderr.rfind("\x1b[?1049l").expect("guard must leave alt-screen");
+        let clear_pos = stderr.rfind("\x1b]9;4;0\x07").expect("guard must emit OSC 9;4 clear");
         assert!(leave_pos > enter_pos && clear_pos > enter_pos);
     }
 

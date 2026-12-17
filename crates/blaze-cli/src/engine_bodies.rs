@@ -462,7 +462,7 @@ const REFUSED_CAUSES_SHOWN: usize = 16;
 pub(crate) fn plan_views<'h, P: ViewPlan>(outlined: &[Outlined<'_>], skipped: &[Name], external: &[Name], reach: Option<&Reach>, alloc: SharedAlloc<'h>) -> Result<SVec<'h, Planned>, EngineCheckError> {
     let mut planned: SVec<'h, Planned> = SVec::new_in(alloc);
     // The holders' views of the body at hand, in rank: what `P` is asked over.
-    let mut views: SVec<'h, ViewKey> = SVec::new_in(alloc);
+    let mut views = with alloc = alloc.local() { Scratch::new() };
     for one in outlined.iter() {
         // Outlines are retained for the module closure and its note, but a file exclusive to a
         // skipped target or an external checkout path package has no Bodies task.
@@ -480,7 +480,7 @@ pub(crate) fn plan_views<'h, P: ViewPlan>(outlined: &[Outlined<'_>], skipped: &[
             if let (Kind::BodyCheck, Locate::Source(source)) = (part.name.kind, part.locate) {
                 let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
                 match reach {
-                    Some(reach) => reach.views_into(one.name, cut, &mut views),
+                    Some(reach) => with alloc = alloc.local() { reach.views_into(one.name, cut, &mut views); },
                     None => views.clear(),
                 }
                 let source = crate::engine_tasks::edition_source(source, one.edition);
@@ -2872,7 +2872,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                             // `RowsIndex` already holds sorted, deduplicated entered bases for
                             // `(rank, file_name)` (derived from `task_rows` over this exact
                             // `outline_record`, `file_cuts`, and `plan_reach`), eliminating both
-                            // the `O(F * R)` linear scan and redundant `PlanCuts`/`Reach::view_in`.
+                            // the `O(F * R)` linear scan and redundant cut and view lookups.
                             matched.clear();
                             let match_base = |base: Name, matched: &mut Scratch<'static, (u32, blaze_surface::Item, bool, Name, ContentId)>| {
                                 let Ok(part_at) = outline_record.parts.binary_search_by_key(&base, |part| part.name) else {
@@ -6467,7 +6467,7 @@ fn open_stretch_records<'n>(
             env: env.map(|env| (0, env)),
             envs: None,
             read: RefCell::new(std::vec::Vec::new_in(Global)),
-            unread: RefCell::new(Vec::new_in(frame)),
+            unread: RefCell::new(with alloc = frame.arena().alloc() { crate::guarded::Scratch::new() }),
             data: RefCell::new(std::vec::Vec::new_in(Global)),
             left: RefCell::new(std::vec::Vec::new_in(Global)),
             procs: crate::job_texts::Procs::of(procs),
@@ -7932,13 +7932,7 @@ impl<'f> BodiesStage<'f> {
                     };
                     let label_of = |took: Option<u32>| took.and_then(|at| found.took.get(bstd::int::idx(at))).map_or("", |one| one.label);
                     let cells = unit_cells.as_deref().ok_or(EngineCheckError::Unplaced { body: name, what: "the body plan has no unit cells" })?;
-                    let plan_cells = || crate::engine_body_plan::Holders::cells(cells, decided, &passed, &met, frame);
-                    let ordered = || -> &'f [CellId] {
-                        let mut ids = plan_cells();
-                        ids.sort_unstable();
-                        ids.dedup();
-                        ids.into_bump_slice()
-                    };
+                    let ordered = || crate::engine_body_plan::Holders::cells(cells, decided, &passed, &met, frame);
                     match decided {
                         Decision::Taken { took, .. } => {
                             // A row at a view: checked in its own unit's world (the find `took`
@@ -7950,7 +7944,7 @@ impl<'f> BodiesStage<'f> {
                                     let owner = usize::try_from(group).ok().and_then(|at| found.groups.get(at)).and_then(|entry| entry.crates.own())
                                         .ok_or(EngineCheckError::Unplaced { body: name, what: "its member group has no checking crate" })?;
                                     let edition = owner.records.edition;
-                                    let held = plan_cells().into_bump_slice();
+                                    let held = ordered();
                                     ones.push(One { task: *task, items, group, edition, file: task_outline(handles.outlined, task)?, label: one.label, place: one.place, held, part: None, costs: one.costs, asked: one.asked });
                                     continue;
                                 }
@@ -9033,8 +9027,7 @@ impl<'f> BodiesStage<'f> {
                         Ok(record) => {
                             let erased = blaze_own::Erased::new(frame);
                             let cuts = crate::engine_plan_cfg::file_cuts(one, erased.handle())?;
-                            let mut views: Vec<ViewKey, &'r Frame> = Vec::new_in(frame);
-                            let mut ranks: Vec<u32, &'r Frame> = Vec::new_in(frame);
+                            let mut views = with alloc = erased.handle() { Scratch::new() };
                             let mut map: blaze_hash::Map<Name, StandingFileEntry, blaze_hash::BuildKeyHasher, blaze_own::Alloc<'static>> =
                                 blaze_hash::Map::new(blaze_hash::MapOpts {
                                     hasher: blaze_hash::BuildKeyHasher::default(),
@@ -9043,13 +9036,11 @@ impl<'f> BodiesStage<'f> {
                                 });
                             for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
                                 let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
-                                ranks.clear();
-                                ranks.extend(reach.body_ranks(file, cut));
-                                if ranks.len() < 2 {
+                                with alloc = erased.handle() { reach.views_into(file, cut, &mut views); }
+                                if views.len() < 2 {
                                     continue;
                                 }
-                                reach.views_into(file, cut, &mut views);
-                                for i in 0..ranks.len() {
+                                for i in 0..views.len() {
                                     let view_name = at_view(part.name, Production::view_of(&views, i));
                                     map.entry(view_name).or_insert(StandingFileEntry {
                                         base: part.name,
@@ -9084,17 +9075,14 @@ impl<'f> BodiesStage<'f> {
             };
             let erased = blaze_own::Erased::new(frame);
             let cuts = crate::engine_plan_cfg::file_cuts(one, erased.handle())?;
-            let mut views: Vec<ViewKey, &'r Frame> = Vec::new_in(frame);
-            let mut ranks: Vec<u32, &'r Frame> = Vec::new_in(frame);
+            let mut views = with alloc = erased.handle() { Scratch::new() };
             let mut found = None;
             for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
                 let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
-                ranks.clear();
-                ranks.extend(reach.body_ranks(file, cut));
-                reach.views_into(file, cut, &mut views);
-                for (i, _rank) in ranks.iter().enumerate() {
+                with alloc = erased.handle() { reach.views_into(file, cut, &mut views); }
+                for i in 0..views.len() {
                     if at_view(part.name, Production::view_of(&views, i)) == name {
-                        if ranks.len() < 2 {
+                        if views.len() < 2 {
                             return Ok(Some(None));
                         }
                         found = Some(StandingFileEntry {

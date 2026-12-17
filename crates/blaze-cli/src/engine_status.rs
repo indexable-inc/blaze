@@ -107,14 +107,12 @@ impl fmt::Write for Label {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let at = usize::from(self.len);
         let room = LABEL.checked_sub(at).ok_or(fmt::Error)?;
-        let mut take = text.len().min(room);
-        while !text.is_char_boundary(take) {
-            take -= 1;
-        }
-        let len = u8::try_from(at + take).map_err(|_| fmt::Error)?;
-        self.bytes.get_mut(at..at + take).ok_or(fmt::Error)?.copy_from_slice(&text.as_bytes()[..take]);
+        let prefix = bstd::safety::truncate_utf8(text, room);
+        let end = at + prefix.len();
+        let len = u8::try_from(end).map_err(|_| fmt::Error)?;
+        self.bytes.get_mut(at..end).ok_or(fmt::Error)?.copy_from_slice(prefix.as_bytes());
         self.len = len;
-        if take < text.len() { Err(fmt::Error) } else { Ok(()) }
+        if prefix.len() < text.len() { Err(fmt::Error) } else { Ok(()) }
     }
 }
 
@@ -1477,13 +1475,6 @@ fn run_watched<R>(
     work: impl FnOnce() -> R,
 ) -> Result<R, StatusError> {
     let spawner = cx.spawner();
-    struct Over<'b, 'r>(&'b Board<'r>, &'b Signal);
-    impl Drop for Over<'_, '_> {
-        fn drop(&mut self) {
-            self.0.finish();
-            self.1.notify_all();
-        }
-    }
     let woken = Signal::new("engine.status.tick");
     let parked = Lock::new("engine.status.park", ());
     // The watcher's context is made on its thread (as run_line.rs's ticker's); its failure is
@@ -1514,7 +1505,10 @@ fn run_watched<R>(
                 }
             })
             .map_err(|why| StatusError::Watcher { kind: why.kind() })?;
-        let over = Over(board, &woken);
+        let over = bstd::safety::ScopeGuard::new(board, |board| {
+            board.finish();
+            woken.notify_all();
+        });
         let got = work();
         drop(over);
         Ok(got)

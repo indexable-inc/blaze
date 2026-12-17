@@ -399,7 +399,7 @@ fn the_helper_place_stays_with_its_checkout_place() {
         let mut bytes = Vec::new_in(&frame);
         Stored::encode_units([(CHECKOUT, "", checkout), (HOME, "", sim(1, 1))].into_iter(), Some(7), &mut bytes);
         if let Some(place) = place {
-            Stored::encode_helper(place, &mut bytes);
+            bytes.extend_from_slice(&place);
         }
         std::vec::Vec::from(&bytes[..])
     };
@@ -463,7 +463,7 @@ fn a_new_helper_place_or_instance_is_due_even_with_zero_events() {
         let mut bytes = Vec::new_in(&frame);
         Stored::encode_units([(CHECKOUT, "", cursor)].into_iter(), Some(7), &mut bytes);
         if let Some(place) = place {
-            Stored::encode_helper(place, &mut bytes);
+            bytes.extend_from_slice(&place);
         }
         std::vec::Vec::from(&bytes[..])
     };
@@ -508,7 +508,7 @@ fn reset_sentinel_avoids_stale_checkpoint_read_and_heals_on_certificate() {
     let encoded = |cursor: Cursor, place: [u8; crate::journal_sweep::HELPER_PLACE]| {
         let mut bytes = Vec::new_in(frame);
         Stored::encode_units([(CHECKOUT, "", cursor)].into_iter(), Some(7), &mut bytes);
-        Stored::encode_helper(place, &mut bytes);
+        bytes.extend_from_slice(&place);
         std::vec::Vec::from(&bytes[..])
     };
     let old_answer = answer_key(1);

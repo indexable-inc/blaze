@@ -1103,7 +1103,7 @@ pub(crate) fn run(
                 let test_res = crate::engine_start::run_tests_status(
                     cx,
                     standing,
-                    &packages,
+                    packages,
                     None,
                     &launch,
                     clock,

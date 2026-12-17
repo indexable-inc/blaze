@@ -253,6 +253,17 @@ pub(crate) struct Outlined<'h> {
     pub(crate) made: Result<Record<SharedAlloc<'h>>, Why>,
 }
 
+impl<'h> Outlined<'h> {
+    /// Allocate the physical path directly in the shared record, without a frame copy.
+    pub(crate) fn path_in(slot: &str, flags: u8, alloc: SharedAlloc<'h>) -> SVec<'h, u8> {
+        let (stem, suffix) = crate::sweep::real_path_parts(slot, flags);
+        let mut path = SVec::with_capacity_in(stem.len() + suffix.len(), alloc);
+        path.extend_from_slice(stem.as_bytes());
+        path.extend_from_slice(suffix.as_bytes());
+        path
+    }
+}
+
 /// What every task reads besides the tables: the planner's outlines, sorted by name.
 pub(crate) struct Tasks<'p, 'h> {
     pub(crate) outlined: &'p [Outlined<'h>],

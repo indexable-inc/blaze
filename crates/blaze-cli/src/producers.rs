@@ -277,6 +277,7 @@ fn compiled_subsystem_code_ids_with(inputs: &ProducerInputs) -> Result<Subsystem
         let digest = match row {
             Row::Expander => roots(row, &const { [
                 code_id_of(blaze_expand::prepare),
+                code_id_of(blaze_expand::prepare_for_edition),
                 RESOLVE_CRATE,
             ] }),
             Row::Lowering => roots(row, &const { [

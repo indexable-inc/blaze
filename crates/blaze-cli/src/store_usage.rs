@@ -884,16 +884,16 @@ fn proportional_cols(bytes: u64, total: u64, bar_w: usize, is_root: bool) -> usi
 // ---------------------------------------------------------------------------
 
 /// Flatten visible nodes of `tree` into typed rows sorted root-first, then descending by `(bytes, path)`.
-pub(crate) fn flatten_rows<'a>(tree: &UsageTree<'a>, alloc: Alloc<'a>) -> Vec<UsageRow<'a>, Alloc<'a>> {
+fn flatten_rows<'a>(tree: &UsageTree<'a>, alloc: Alloc<'a>) -> GuardedVec<'a, UsageRow<'a>> {
     let total = tree.root.bytes;
-    let mut rows = Vec::new_in(alloc);
+    let mut rows = GuardedVec::new_in(alloc);
 
     fn visit<'a>(
         node: &UsageNode<'a>,
         total: u64,
         is_root: bool,
         alloc: Alloc<'a>,
-        out: &mut Vec<UsageRow<'a>, Alloc<'a>>,
+        out: &mut GuardedVec<'a, UsageRow<'a>>,
     ) {
         out.push(UsageRow {
             path: String::from_str_in(node.path.as_str(), alloc),
@@ -910,9 +910,9 @@ pub(crate) fn flatten_rows<'a>(tree: &UsageTree<'a>, alloc: Alloc<'a>) -> Vec<Us
     }
 
     visit(&tree.root, total, true, alloc, &mut rows);
-    if rows.len() > 1 {
+    if let Some((_, rest)) = rows.split_first_mut() {
         // Keep root at index 0; sort remaining rows descending by bytes, then path ascending.
-        rows[1..].sort_unstable_by(|a, b| {
+        rest.sort_unstable_by(|a, b| {
             b.bytes
                 .cmp(&a.bytes)
                 .then_with(|| a.path.as_str().cmp(b.path.as_str()))

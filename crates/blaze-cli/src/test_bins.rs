@@ -1938,17 +1938,13 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         // to be accepted; retry transient `EINTR` up to a small bound and propagate any real
         // kernel error via `interpret_listener_poll` (rule 3, rule 18).
         let zero = Some(Timespec { sec: 0, nsec: 0 });
-        let mut listener = ListenerPoll::Err(Errno::Intr);
-        for _ in 0..8 {
-            let mut pfd = [PollFd::new(self.listener.fd(), PollEvents::IN)];
-            match poll(&mut pfd, zero) {
-                Err(Errno::Intr) => continue,
-                res => {
-                    listener = interpret_listener_poll(res, pfd[0].found());
-                    break;
-                }
-            }
-        }
+        let mut pfd = PollFd::new(self.listener.fd(), PollEvents::IN);
+        let result = bstd::safety::eintr_retry(
+            8,
+            || poll(core::slice::from_mut(&mut pfd), zero),
+            |errno| *errno == Errno::Intr,
+        );
+        let listener = interpret_listener_poll(result, pfd.found());
         self.proto.drain_owner_evidence(suite, row, listener, entered_fns, keep, keep_detail)
     }
 

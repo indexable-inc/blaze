@@ -36,7 +36,7 @@ use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
 use blaze_build_script::guarded::GuardedVec;
-use blaze_own::{FrameTexts, Vec};
+
 
 use crate::CliError;
 use crate::sweep::{ABSENT, Leaf, LeafKind, Listing, Plant, Rows, Stamp, Stamps, dir_stamp, listing_id, look};
@@ -87,18 +87,16 @@ fn under(dir: &str, rel: &str) -> String {
 /// whose kind the listing cannot tell is refused by name. `None` when no folder is there.
 pub(crate) fn walked<'f, #[blaze::linear] P: bstd::fs::Rights>(cx: &Cx, root: &Dir<P>, at: &str, place: InPackage, frame: &'f Frame) -> Result<Option<Listing<'f>>, CliError> {
     let arena = frame.arena();
-    let mut names: FrameTexts<'f> = FrameTexts::new();
-    let mut dirs: Vec<bool, &'f Frame> = Vec::new_in(frame);
+    let mut listing = Listing::new(&arena);
     if let Some(tree) = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing()) {
         match tree.list_dir(at) {
             crate::source_tree::Lookup::Hit(Some(entries)) => {
                 for (name, is_dir) in entries {
                     if in_package(name.as_bytes(), is_dir, place) {
-                        names.push(&arena, &name);
-                        dirs.push(is_dir);
+                        listing.try_push(&arena, &name, is_dir)?;
                     }
                 }
-                return Ok(Some(Listing { names, dirs }));
+                return Ok(Some(listing));
             }
             crate::source_tree::Lookup::Hit(None) => return Ok(None),
             crate::source_tree::Lookup::Miss => return Err(CliError::MacroFiles(MacroFilesError::Gone { at: String::from(at) })),
@@ -122,10 +120,9 @@ pub(crate) fn walked<'f, #[blaze::linear] P: bstd::fs::Rights>(cx: &Cx, root: &D
         if !in_package(name.as_bytes(), is_dir, place) {
             continue;
         }
-        names.push(&arena, name);
-        dirs.push(is_dir);
+        listing.try_push(&arena, name, is_dir)?;
     }
-    Ok(Some(Listing { names, dirs }))
+    Ok(Some(listing))
 }
 
 /// A [`LeafKind::MacroFolder`] row today: `old`'s id kept, no listing, when the folder's settled
@@ -349,8 +346,8 @@ pub(crate) fn copy_standing_rows(followed: &crate::sweep::Followed<'_>, dir: &st
 
 /// All present `LeafKind::MacroFiles` rows in `rows`, sorted and deduplicated by path, for
 /// O(log N) per-closure digests ([`closure_digest`]).
-pub(crate) fn present_macro_files<'r, 'f>(rows: &'r Rows<'_>, frame: &'f Frame) -> Vec<(&'r str, ContentId), &'f Frame> {
-    let mut entries: Vec<(&'r str, ContentId), &'f Frame> = Vec::new_in(frame);
+pub(crate) fn present_macro_files<'r, 'f>(rows: &'r Rows<'_>, frame: &'f Frame) -> GuardedVec<'f, (&'r str, ContentId)> {
+    let mut entries = GuardedVec::new_in(frame.arena().alloc());
     for leaf in rows.of(LeafKind::MacroFiles) {
         if !leaf.absent() {
             entries.push((rows.path(leaf), leaf.id));

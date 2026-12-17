@@ -5,11 +5,11 @@
 //! The image itself is made by engine_native.rs `image_for`, from the engine's names and Script
 //! records, keyed by its inputs (blaze-ladder native_links.rs `program_key`, `program_image`).
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::record::Stored;
 use blaze_drive::{Input, Kind, Name};
 use blaze_ids::ContentId;
 use blaze_ladder::native_links::Platform;
-use blaze_own::Vec;
 use blaze_world::Side;
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::cx::Cx;
@@ -151,15 +151,15 @@ pub(crate) fn linked(list: &CrateList<'_>, r: usize) -> bool {
 /// `Found::closure_in`): a `#![no_core]` crate links no `core` or `std`, a `#![no_std]` one no
 /// `std` (Reference, names.preludes.extern.no_std). Its declared dependencies are walked whether
 /// handed or not, so one not handed is refused by the caller (engine_native.rs `NotHanded`).
-pub(crate) fn closure<'s>(list: &CrateList<'_>, root: usize, handed: &[[u8; 32]], scratch: &'s Frame) -> Vec<usize, &'s Frame> {
+pub(crate) fn closure<'s>(list: &CrateList<'_>, root: usize, handed: &[[u8; 32]], scratch: &'s Frame) -> GuardedVec<'s, usize> {
     let n = list.len();
     let alloc = blaze_own::Alloc::of(scratch);
-    let mut seen = blaze_build_script::guarded::GuardedVec::with_capacity_in(n, alloc);
+    let mut seen = GuardedVec::with_capacity_in(n, alloc);
     for _ in 0..n {
         seen.push(false);
     }
-    let mut order = Vec::with_capacity_in(n, scratch);
-    let mut stack = blaze_build_script::guarded::GuardedVec::with_capacity_in(n, alloc);
+    let mut order = GuardedVec::with_capacity_in(n, alloc);
+    let mut stack = GuardedVec::with_capacity_in(n, alloc);
     stack.push((root, false));
     while let Some((r, finished)) = stack.pop() {
         if finished {

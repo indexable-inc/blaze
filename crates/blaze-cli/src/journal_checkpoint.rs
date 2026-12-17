@@ -133,16 +133,19 @@ pub(crate) struct Checkpoint<'m> {
 }
 
 /// The record of a checkpoint extending `answer` at `places`: its key and bytes.
-pub(crate) fn encode<'f>(answer: Key, places: Stored<'_>, frame: &'f Frame) -> Result<(Key, Vec<u8, &'f Frame>), &'static str> {
+pub(crate) fn encode<'f>(answer: Key, places: Stored<'_>, frame: &'f Frame) -> Result<(Key, crate::guarded::Scratch<'f, u8>), &'static str> {
     let places = places.bytes();
     let len = u32::try_from(places.len()).map_err(|_| "journal checkpoint exceeds the 32-bit length field")?;
     let capacity = HEADER.checked_add(places.len()).ok_or("journal checkpoint length overflow")?;
-    let mut bytes = Vec::with_capacity_in(capacity, frame);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&answer.0.0);
-    bytes.extend_from_slice(&len.to_le_bytes());
-    bytes.extend_from_slice(places);
-    Ok((Key(ContentId::of(DOMAIN, &bytes)), bytes))
+    with alloc = frame.arena().alloc() {
+        let mut bytes = crate::guarded::Scratch::new();
+        bytes.try_reserve_exact(capacity).map_err(|_| "cannot allocate journal checkpoint bytes")?;
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&answer.0.0);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(places);
+        Ok((Key(ContentId::of(DOMAIN, &bytes)), bytes))
+    }
 }
 
 /// The checkpoint in `bytes`, used only when it extends `answer` (the module's first rule).
@@ -212,7 +215,7 @@ impl<'f> Places<'f> {
         // pair is never split. A helper's place is kept only after a `taken`, so `taken` is
         // here wherever a helper's place is.
         if let (Some(helper), Some(_)) = (helper_of_kept(older, newer), taken) {
-            Stored::encode_helper(helper, &mut bytes);
+            bytes.extend_from_slice(&helper);
         }
         Ok(Places { bytes })
     }

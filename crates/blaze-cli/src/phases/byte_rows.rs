@@ -48,12 +48,10 @@ impl Label {
 
 impl fmt::Write for Label {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut take = s.len().min(LABEL - self.len);
-        while !s.is_char_boundary(take) {
-            take -= 1;
-        }
-        self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-        self.len += take;
+        let prefix = bstd::safety::truncate_utf8(s, LABEL - self.len);
+        let end = self.len + prefix.len();
+        self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(prefix.as_bytes());
+        self.len = end;
         Ok(())
     }
 }
