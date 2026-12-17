@@ -390,6 +390,35 @@
         "crates/blaze-lir/src/simplify/reassoc.rs",
         "crates/blaze-lir/src/simplify/reassoc_tests.rs"
       ]
+    },
+    {
+      "lane": "H566d",
+      "severity": "P1",
+      "summary": "Validate BlazeResult and preserve errors from LIR construction and analysis.",
+      "mechanism": "Share the carry signature check across verifiers and selectors. Reject mixed tail transfers, retain the convention through outlining and preserve parser, verifier, allocator and solver failures.",
+      "files": [
+        "crates/blaze-lir/src/builder.rs",
+        "crates/blaze-lir/src/coroutine.rs",
+        "crates/blaze-lir/src/eval.rs",
+        "crates/blaze-lir/src/eval/vector.rs",
+        "crates/blaze-lir/src/fastpath.rs",
+        "crates/blaze-lir/src/func.rs",
+        "crates/blaze-lir/src/inline.rs",
+        "crates/blaze-lir/src/legalize/half.rs",
+        "crates/blaze-lir/src/legalize/mod.rs",
+        "crates/blaze-lir/src/legalize/parts.rs",
+        "crates/blaze-lir/src/legalize/tests.rs",
+        "crates/blaze-lir/src/legalize/vector.rs",
+        "crates/blaze-lir/src/parse.rs",
+        "crates/blaze-lir/src/pgo.rs",
+        "crates/blaze-lir/src/polyhedral.rs",
+        "crates/blaze-lir/src/simplify/aegraph.rs",
+        "crates/blaze-lir/src/simplify/dce.rs",
+        "crates/blaze-lir/src/simplify/mod.rs",
+        "crates/blaze-lir/src/summary.rs",
+        "crates/blaze-lir/src/verify.rs",
+        "crates/blaze-lir/src/verify/stream.rs"
+      ]
     }
   ],
   "open": [
@@ -719,7 +748,8 @@
     "H471 tightened packed block, operand and edge validation. Optimizer passes reject malformed inputs before analysis. Reassociation skips cyclic local trees. Inlining rechecks frame restrictions and protects escaping data addresses. Rebased memory accesses drop unproven INBOUNDS.",
     "H471 protected frozen loads and uninitialized stores, coroutine state across suspension, shared branch decisions in stream fusion and zero-trip bounds guards. PRE requires anticipation before traps or possible nontermination. Added targeted regression tests including integer and IEEE floating-point boundaries. Static review only. No builds, compiler checks or tests ran.",
     "H521 production and tests. Glob imports (use ...::*) 57 -> 0. Combined .unwrap()/.expect()/.unwrap_err()/.expect_err() calls 3379 -> 0. Verified 0 format_in!/format_into! calls, 0 macro_rules! definitions, 0 #[allow( attributes, 0 numeric as casts in code and 0 finite-enum _ => wildcards. Static review only. No builds, compiler checks, or tests ran.",
-    "H529 added compile-time size pins for hot layouts. Under default 64-bit rustc layout the two builder buffers together shrink from 240 to 192 bytes, reassociation nodes from 32 to 16, verifier block facts from 56 to 40 and optional interpreter provenance from 24 to 16 bytes per guest byte. These are source-derived sizes. No builds, compiler checks or tests ran."
+    "H529 added compile-time size pins for hot layouts. Under default 64-bit rustc layout the two builder buffers together shrink from 240 to 192 bytes, reassociation nodes from 32 to 16, verifier block facts from 56 to 40 and optional interpreter provenance from 24 to 16 bytes per guest byte. These are source-derived sizes. No builds, compiler checks or tests ran.",
+    "H566d Legalization uses the existing Full diagnostic to distinguish allocator refusal from capacity overflow. Conservative predicates still decline optimizations on missing proofs. Static review only. No builds or tests ran."
   ],
   "edition_2026_11_ready": false
 }

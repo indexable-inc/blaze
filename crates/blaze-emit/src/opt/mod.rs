@@ -123,7 +123,7 @@ use blaze_lir::{
     unswitch::unswitch_loops,
     vectorize::{auto_vectorize_loops_with_width, vectorize_iv_div_loops},
     Func, Ty, VerifiedFunc, VerifyError, View,
-    legalize::{LegalizeError, VectorTarget},
+    legalize::{LegalizeError, TableFailure, VectorTarget},
 };
 use blaze_own::{Alloc, cap};
 use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, Tier, TierError, TierName};
@@ -2044,7 +2044,13 @@ fn x64_legalize_error(error: LegalizeError) -> TierError {
             Ok(inst) => TierError::Refused { tier, inst: Some(inst), what },
             Err(_) => TierError::TooLarge { tier, what: "LIR instruction index" },
         },
-        LegalizeError::Full { table } => TierError::TooLarge { tier, what: table },
+        LegalizeError::Full { table: TableFailure::Limit(what) } => TierError::TooLarge { tier, what },
+        // Both per-instruction tables are reserved before emitting the first instruction.
+        LegalizeError::Full { table: TableFailure::Allocation { table, cause } } => TierError::Pass {
+            tier,
+            pass: "legalize_for",
+            error: SimplifyError::Build(blaze_lir::BuildError::Allocation { inst: 0, table, cause }),
+        },
         LegalizeError::Verify(why) => TierError::PassBrokeVerify { tier, pass: "legalize_for", why },
     }
 }
@@ -2131,7 +2137,7 @@ fn try_tpde_stream_x64<'a>(
             TPDE_LIMIT.fetch_add(1, Ordering::Relaxed);
             Ok(None)
         }
-        Err(TpdeX64Bail::Abi | TpdeX64Bail::Unsupported(_)) => {
+        Err(TpdeX64Bail::Abi | TpdeX64Bail::Unsupported(_) | TpdeX64Bail::Conversion { .. }) => {
             TPDE_REFUSED.fetch_add(1, Ordering::Relaxed);
             Ok(None)
         }

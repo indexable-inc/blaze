@@ -249,8 +249,11 @@ pub fn direct_entry_admission(
     if tables.head.attrs & FnAttrs::NAKED != 0 {
         return Err((Op::Param, "naked function"));
     }
-    if Conv::from_byte(sig.conv) != Some(Conv::C) || sig.bits & SigRec::VARIADIC != 0 {
-        return Err((Op::Param, "non-C or variadic function signature"));
+    let carry = sig.is_blaze_result();
+    if (Conv::from_byte(sig.conv) != Some(Conv::C) && (!carry || internal_fast))
+        || sig.bits & SigRec::VARIADIC != 0
+    {
+        return Err((Op::Param, "unsupported convention or variadic function signature"));
     }
     // Admission without a target uses the stricter AAPCS64 register layout.
     let mut walk = AbiWalk::new(Os::Linux, internal_fast);
@@ -264,7 +267,7 @@ pub fn direct_entry_admission(
 
     walk.check_areas().map_err(|err| (Op::Param, err.why()))?;
     ArgumentPlan::check_returns(sig.rets).map_err(|err| (Op::Return, err.why()))?;
-    direct_return_masks(sig.rets.iter().map(|r| Ty(r.ty))).map_err(|why| (Op::Return, why))
+    direct_return_masks(sig.register_returns(carry).iter().map(|r| Ty(r.ty))).map_err(|why| (Op::Return, why))
 }
 
 fn direct_return_masks(rets: impl Iterator<Item = Ty>) -> Result<(u32, u32), &'static str> {
@@ -298,19 +301,25 @@ pub fn direct_slot_admitted(rec: SlotRec) -> bool {
     }
 }
 
-/// Check the ABI of an outgoing C call before placing arguments. Planning without a target
+/// Check the ABI of an outgoing call before placing arguments. Planning without a target
 /// OS requires tail-call arguments to fit the stricter AAPCS64 register layout.
+/// Tail calls use the convention already checked by `direct_entry_admission`.
 pub fn direct_call_admission(
     sig: Sig<'_>, tail: bool, tables: &LirTablesView<'_>, os: Option<Os>,
 ) -> Result<(), &'static str> {
-    plan_direct_call(sig, tail, tables, os).map(|_| ())
+    let tail_carry = tail.then(|| tables.sigs.get(to_idx(tables.head.sig))
+        .is_some_and(|caller| Conv::from_byte(caller.conv) == Some(Conv::BlazeResult)));
+    plan_direct_call(sig, tail_carry, tables, os).map(|_| ())
 }
 
 fn plan_direct_call(
-    sig: Sig<'_>, tail: bool, tables: &LirTablesView<'_>, os: Option<Os>,
-) -> Result<AbiWalk, &'static str> {
-    if Conv::from_byte(sig.conv) != Some(Conv::C) || sig.bits & SigRec::VARIADIC != 0 {
-        return Err("non-C or variadic call signature");
+    sig: Sig<'_>, tail_carry: Option<bool>, tables: &LirTablesView<'_>, os: Option<Os>,
+) -> Result<(AbiWalk, bool), &'static str> {
+    let carry = sig.is_blaze_result();
+    if (Conv::from_byte(sig.conv) != Some(Conv::C) && !carry)
+        || sig.bits & SigRec::VARIADIC != 0
+    {
+        return Err("unsupported convention or variadic call signature");
     }
     let mut walk = AbiWalk::new(os.unwrap_or(Os::Linux), false);
     for param in sig.params {
@@ -319,7 +328,7 @@ fn plan_direct_call(
             return Err("unsupported call parameter type");
         }
         let plan = walk.next_param(param, tables.param_facts).map_err(|err| err.why())?;
-        if tail {
+        if tail_carry.is_some() {
             plan.tail_loc().map_err(|err| err.why())?;
         }
     }
@@ -327,18 +336,18 @@ fn plan_direct_call(
         return Err("i128 in a multi-return call");
     }
     ArgumentPlan::check_returns(sig.rets).map_err(|err| err.why())?;
-    direct_return_masks(sig.rets.iter().map(|r| Ty(r.ty)))?;
+    direct_return_masks(sig.register_returns(carry).iter().map(|r| Ty(r.ty)))?;
     walk.check_areas().map_err(|err| err.why())?;
-    if tail {
-        tables.sigs.get(to_idx(tables.head.sig)).ok_or("missing tail caller signature")?;
-        let caller = tables.sig(SigId(tables.head.sig));
-        if caller.rets.len() != sig.rets.len() || caller.rets.iter().zip(sig.rets)
+    if let Some(entry_carry) = tail_carry {
+        let caller = tables.try_sig(SigId(tables.head.sig)).ok_or("missing tail caller signature")?;
+        if entry_carry != carry
+            || caller.rets.len() != sig.rets.len() || caller.rets.iter().zip(sig.rets)
             .any(|(a, b)| a.ty != b.ty || a.kind != b.kind || a.ext != b.ext)
         {
             return Err("tail call return ABI mismatch");
         }
     }
-    Ok(walk)
+    Ok((walk, carry))
 }
 
 // -----------------------------------------------------------------------------
@@ -607,6 +616,7 @@ pub struct DirectFastIselSink<'a> {
     // Entry-block ABI parameter staging (flushed once before the first non-Param op).
     entry_params_pending: bool,
     entry_sig_id: SigId,
+    entry_carry: bool,
     entry_abi: Option<AbiWalk>,
     ret_gpr_mask: u32,
     ret_fp_mask: u32,
@@ -684,6 +694,7 @@ impl<'a> DirectFastIselSink<'a> {
             is_entry_block: false,
             entry_params_pending: false,
             entry_sig_id: SigId(0),
+            entry_carry: false,
             entry_abi: None,
             ret_gpr_mask: 0,
             ret_fp_mask: 0,
@@ -1689,20 +1700,21 @@ impl<'a> DirectFastIselSink<'a> {
             self.fail_unsupported(op, val, "C tail call from a preserve-all function");
             return;
         }
-        let layout = match plan_direct_call(sig, tail, tables, Some(self.opts.machine.os)) {
-            Ok(layout) => layout,
-            Err(what) => {
-                self.fail_unsupported(op, val, what);
-                return;
-            }
-        };
         if arg_words.len() != sig.params.len() || arg_words.iter().zip(sig.params)
             .any(|(&arg, param)| self.columns.vals.get(to_idx(arg)).map_or(true, |entry| entry.ty != Ty(param.ty)))
         {
             self.fail_unsupported(op, val, "variadic or mismatched call arguments");
             return;
         }
-
+        let (layout, call_carry) = match plan_direct_call(
+            sig, tail.then_some(self.entry_carry), tables, Some(self.opts.machine.os),
+        ) {
+            Ok(layout) => layout,
+            Err(what) => {
+                self.fail_unsupported(op, val, what);
+                return;
+            }
+        };
         let direct_target = if !is_indirect {
             let Some(ref_rec) = tables.refs.get(RefId(callee_word).index()) else {
                 self.fail_unsupported(op, val, "call target ref out of bounds");
@@ -1879,9 +1891,9 @@ impl<'a> DirectFastIselSink<'a> {
         }
 
         self.has_calls = true;
-        if let Some(target_id) = direct_target {
+        let call = if let Some(target_id) = direct_target {
             let clob = lookup_lir_call_clobbers(self.opts.call_clobbers, val.0);
-            emit_direct_call_site_raw(&mut self.mfunc, self.opts.call_mode, target_id, clob);
+            emit_direct_call_site_raw(&mut self.mfunc, self.opts.call_mode, target_id, clob)
         } else if let Some(callee_reg) = indirect_reg {
             let blr = self.mfunc.push_inst(
                 MOp::Blr { target: callee_reg },
@@ -1891,12 +1903,22 @@ impl<'a> DirectFastIselSink<'a> {
                 blr,
                 MNoteKind::CallClobbers { mask: CallClobbers::C_ABI_ARM64.clobbered.0 },
             );
-        }
+            blr
+        } else {
+            self.fail_unsupported(op, val, "missing call target");
+            return;
+        };
 
-        // Capture return value(s) from `X0..X7` / `V0..V7`.
+        // Capture X0 before materializing carry so the allocator can reuse X0
+        // for the flag. Register copies and narrow masks leave NZCV intact.
         if sig.rets.is_empty() || res_ty == Ty::NONE {
             return;
         }
+        let carry = call_carry.then(|| {
+            let vf = self.alloc_vflag();
+            self.mfunc.set_vflag_def(call, vf);
+            vf
+        });
         if let [ret] = sig.rets {
             let rty = Ty(ret.ty);
             if rty == Ty::I128 {
@@ -1913,7 +1935,9 @@ impl<'a> DirectFastIselSink<'a> {
                 self.fail_unsupported(op, val, "unsupported call return type");
                 return;
             };
-            if rty.is_vector() {
+            if let Some(vf) = carry {
+                emit_cset_raw(&mut self.mfunc, dst, vf, MCond::Hs);
+            } else if rty.is_vector() {
                 if self.mfunc.try_push_parallel_copy(&[(MReg::V(dst), MReg::vec(0))], MInstFlags::NONE).is_none() {
                     self.fail(Self::COPY_LIMIT);
                 }
@@ -1947,7 +1971,7 @@ impl<'a> DirectFastIselSink<'a> {
             let mut fr: u8 = 0;
             let mut ret_copies = LinearGuard::new(cap::Vec::<(MReg, MReg)>::new(), |v| v.drop_with(alloc));
             let mut narrow_rets = LinearGuard::new(cap::Vec::<(VReg, VReg, u32)>::new(), |v| v.drop_with(alloc));
-            for r in sig.rets {
+            for r in sig.register_returns(call_carry) {
                 let rty = Ty(r.ty);
                 let Some(cls) = vreg_class_for_ty(rty) else {
                     self.fail_unsupported(op, val, "unsupported multi-return member type");
@@ -1993,6 +2017,11 @@ impl<'a> DirectFastIselSink<'a> {
                 } else {
                     emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(raw), bits);
                 }
+            }
+            if let Some(vf) = carry {
+                let dst = self.mfunc.alloc_vreg(VRegClass::Gpr32);
+                with alloc = alloc { self.columns.call_ret_vregs.push(dst); }
+                emit_cset_raw(&mut self.mfunc, dst, vf, MCond::Hs);
             }
         }
     }
@@ -2510,8 +2539,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 return;
             }
             self.entry_sig_id = SigId(tables.head.sig);
+            let sig = tables.sig(self.entry_sig_id);
             let (ret_gpr_mask, ret_fp_mask) = match direct_entry_admission(
-                tables.sig(self.entry_sig_id), tables, self.opts.internal_fast,
+                sig, tables, self.opts.internal_fast,
             ) {
                 Ok(masks) => masks,
                 Err((op, what)) => {
@@ -2519,6 +2549,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     return;
                 }
             };
+            self.entry_carry = Conv::from_byte(sig.conv) == Some(Conv::BlazeResult);
             self.ret_gpr_mask = ret_gpr_mask;
             self.ret_fp_mask = ret_fp_mask;
             self.mfunc.ret_live_gprs = (DEFAULT_RET_LIVE_GPRS & !0xff) | ret_gpr_mask;
@@ -4232,6 +4263,18 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     self.fail_unsupported(op, val, "return values differ from entry signature");
                     return;
                 }
+                let ret_words = if self.entry_carry {
+                    let Some((&flag, values)) = ret_words.split_last() else {
+                        self.fail_unsupported(op, val, "missing result carry");
+                        return;
+                    };
+                    let constant = self.get_const_u64(Value(flag));
+                    let tag = if constant.is_some() { MReg::XZR } else { self.get_val(Value(flag), false) };
+                    self.mfunc.push_inst(super::misel::result_carry_op(tag, constant), MInstFlags::PINNED);
+                    values
+                } else {
+                    ret_words
+                };
                 for (&w, ret) in ret_words.iter().zip(rets) {
                     let rv = Value(w);
                     let rty = self.columns.vals.get(rv.index()).map_or(Ty::NONE, |e| e.ty);
@@ -4584,6 +4627,37 @@ mod tests {
                 assert_eq!(live & 0xff, mask);
                 assert_eq!(live & !0xff, super::DEFAULT_RET_LIVE_GPRS & !0xff);
             }, alloc);
+        }
+    }
+
+    #[test]
+    fn direct_result_call_forwards_only_the_ok_register_and_carry() {
+        use crate::enc;
+
+        let alloc = heap().alloc();
+        let flag = [Param::of(Ty::I1)];
+        let pair = [Param::of(Ty::I16), Param::of(Ty::I1)];
+        for (rets, mask) in [(flag.as_slice(), 0u32), (pair.as_slice(), 1u32)] {
+            let out = compile_via_direct_sink(|b| {
+                let sig = b.sig(Conv::BlazeResult, Variadic::No, &[Param::of(Ty::PTR)], rets);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let cold_storage = b.param(Ty::PTR);
+                let target = b.reference(RefKind::Func, 0);
+                let result = b.call(Flags::NONE, target, sig, &[cold_storage]);
+                if rets.len() == 1 {
+                    b.ret(&[result]);
+                } else {
+                    let ok = b.project(result, 0);
+                    let err = b.project(result, 1);
+                    b.ret(&[ok, err]);
+                }
+                assert_eq!(b.sink().mfunc.ret_live_gprs & 0xff, mask);
+            }, alloc);
+            let mut words = out.emitted.code.chunks_exact(4).map(|w| u32::from_le_bytes(must_ok(w.try_into())));
+            assert!(words.any(|word| word & !31 == enc::sf(false, enc::cset(0, enc::Cond::Hs))));
+            assert!(words.any(|word| word & !(31 << 5) == enc::sf(false, enc::cmp_imm(0, 1))));
         }
     }
 

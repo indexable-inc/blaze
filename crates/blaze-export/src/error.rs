@@ -277,6 +277,22 @@ fn platform_label(platform: Platform) -> &'static str {
 }
 
 impl ExportError {
+    /// The site of an out-of-range relocation, shared by patch and overlay diagnostics.
+    pub(crate) fn relocation_range(&self) -> Option<(Symbol, u64, &'static str)> {
+        if let Self::Patch(ImageError::A64Reach { symbol, cause })
+            | Self::Place(PlaceError::Site(ImageError::A64Reach { symbol, cause })) = *self
+        {
+            Some((symbol, cause.from, cause.what))
+        } else if let Self::Patch(ImageError::OutOfReach { symbol, at, what })
+            | Self::Place(PlaceError::Site(ImageError::OutOfReach { symbol, at, what }))
+            | Self::Displacement { symbol, at, what, .. } = *self
+        {
+            Some((symbol, at, what))
+        } else {
+            None
+        }
+    }
+
     /// Constructs [`ExportError::StaticPieUnresolvedImport`] preserving the offending symbol name.
     pub fn static_pie_unresolved(symbol: Symbol, raw_name: &[u8]) -> Self {
         let (name, name_len) = copy_inline_utf8(raw_name);
@@ -477,7 +493,31 @@ impl fmt::Display for ExportError {
     }
 }
 
-impl core::error::Error for ExportError {}
+impl core::error::Error for ExportError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::Integer { cause, .. } | Self::Displacement { cause, .. }
+            | Self::FunctionOffset { cause, .. } = self
+        {
+            Some(cause)
+        } else if let Self::Allocation { cause, .. } = self {
+            Some(cause)
+        } else if let Self::Patch(error) = self {
+            Some(error)
+        } else if let Self::Place(error) = self {
+            Some(error)
+        } else if let Self::Record { error, .. } = self {
+            Some(error)
+        } else if let Self::UnwindRows { error, .. } = self {
+            Some(error)
+        } else if let Self::Lsda { error, .. } = self {
+            Some(error)
+        } else if let Self::DebugLine(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
 
 /// Round an image offset up without wrapping into a preceding segment.
 pub(crate) fn aligned(n: u64, to: u64) -> Option<u64> {

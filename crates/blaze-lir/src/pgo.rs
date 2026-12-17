@@ -21,6 +21,7 @@ use crate::{
     inline::SiteWeights,
     lto::ModuleBody,
     op::CallKind,
+    simplify::SimplifyError,
     summary::FnSummary,
 };
 
@@ -128,7 +129,7 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
         runner: &R,
     ) -> Result<PgoSiteTable<SharedAlloc<'static>>, Self::Error> {
         let per_body = runner.par_map(module.len(), alloc, |idx, scratch| {
-            let mb = module.get(idx).ok_or(crate::summary::MalformedView {
+            let mb = module.get(idx).ok_or(SimplifyError::Refused {
                 inst: 0,
                 what: "PGO runner returned an invalid module index",
             })?;
@@ -159,7 +160,7 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
                 for at in view.block(block) {
                     if view.op(at) == Op::Call {
                         let Ok(site_inst) = u32::try_from(at) else {
-                            return Err(crate::summary::MalformedView {
+                            return Err(SimplifyError::Refused {
                                 inst: at,
                                 what: "PGO call site outside the instruction domain",
                             });
@@ -170,20 +171,19 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
                     }
                 }
             }
-            Ok::<_, crate::summary::MalformedView>((body_entry, sites))
+            Ok::<_, SimplifyError>((body_entry, sites))
         })?;
         let mut total_sites = 0usize;
         for result in per_body.iter() {
             let (_, sites) = result.as_ref().map_err(|error| *error)?;
-            total_sites = total_sites.checked_add(sites.len()).ok_or(crate::summary::MalformedView {
+            total_sites = total_sites.checked_add(sites.len()).ok_or(SimplifyError::Refused {
                 inst: 0,
                 what: "PGO site count overflow",
             })?;
         }
         let scratch = Alloc::from(alloc);
-        let Ok(buffer) = (with alloc = scratch { Vec::try_with_capacity(total_sites) }) else {
-            return Err(crate::summary::MalformedView { inst: 0, what: "PGO site allocation failed" }.into());
-        };
+        let buffer = (with alloc = scratch { Vec::try_with_capacity(total_sites) })
+            .map_err(|cause| SimplifyError::allocation(0, "PGO sites", cause))?;
         let mut raw_sites = guard_vec(buffer, scratch);
         let mut raw_bodies = crate::scratch_vec(module.len(), scratch);
         for result in per_body {

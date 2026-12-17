@@ -143,6 +143,8 @@ pub enum CallConvKind {
 /// Physical location assigned to a single parameter or return value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ArgSlot {
+    /// NZCV.C, the final i1 of a BlazeResult return.
+    Carry,
     /// AArch64 general-purpose register (`x0..x28`). For an i128 parameter
     /// this names the first of two consecutive entries in the argument pool.
     /// Return slots enumerate both physical registers for clobber accounting.
@@ -881,7 +883,12 @@ fn assign_slots(
     return_slots.reserve_exact(rets.len().max(usize::from(promoted_sret_words.unwrap_or(0))));
     let mut sret_eliminated = 0usize;
 
-    if let Some(words) = promoted_sret_words {
+    if view.try_sig(blaze_lir::func::SigId(view.head.sig)).is_some_and(|sig| sig.is_blaze_result()) {
+        if rets.len() == 2 {
+            return_slots.push(ArgSlot::Gpr(0));
+        }
+        return_slots.push(ArgSlot::Carry);
+    } else if let Some(words) = promoted_sret_words {
         for r in 0..words {
             return_slots.push(ArgSlot::Gpr(r));
         }
@@ -1042,7 +1049,7 @@ fn compute_preserved_regs(conv: CallConvKind, return_slots: &[ArgSlot]) -> RegSe
             ArgSlot::Fp(r) if r < 32 => {
                 preserved = preserved.without(Reg(32 + r));
             }
-            ArgSlot::Gpr(_) | ArgSlot::Fp(_) | ArgSlot::StackOff(_) => {}
+            ArgSlot::Gpr(_) | ArgSlot::Fp(_) | ArgSlot::StackOff(_) | ArgSlot::Carry => {}
         }
     }
     preserved
@@ -1897,6 +1904,32 @@ mod tests {
         b.store(Flags::NONE, x, out_ptr, 0, MemAttrs::aligned(3));
         b.ret(&[]);
         crate::must_ok(b.finish_checked())
+    }
+
+    #[test]
+    fn carry_does_not_consume_a_return_register_or_promote_the_error_buffer() {
+        for void in [false, true] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+            let mut cold = Param::of(Ty::PTR);
+            cold.facts.deref = 65536;
+            let returns = [Param::of(Ty::I64), Param::of(Ty::I1)];
+            let sig = b.sig(Conv::BlazeResult, Variadic::No, &[cold], &returns[usize::from(void)..]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let _cold = b.param(Ty::PTR);
+            let value = b.iconst(Ty::I64, 42);
+            let flag = b.iconst(Ty::I1, 0);
+            b.ret(&[value, flag][usize::from(void)..]);
+            let f = crate::must_ok(b.finish_checked());
+            let inputs = [pin_input(&f, &[])];
+            let plan = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
+            let Some(result) = plan.plans.first() else { panic!("missing result plan") };
+            assert_eq!(result.param_slots.as_slice(), &[ArgSlot::Gpr(0)]);
+            let expected = [ArgSlot::Gpr(0), ArgSlot::Carry];
+            assert_eq!(result.return_slots.as_slice(), &expected[usize::from(void)..]);
+            assert_eq!(plan.stats.sret_eliminated, 0);
+        }
     }
 
     #[test]

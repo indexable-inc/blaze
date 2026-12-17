@@ -15,6 +15,24 @@ use crate::{
 };
 
 #[test]
+fn table_reservation_preserves_the_allocation_failure() {
+    use blaze_own::AllocFailure;
+    use core::error::Error;
+
+    for cause in [
+        AllocFailure::CapacityOverflow { what: "u32", len: usize::MAX, additional: 1 },
+        AllocFailure::Refused { what: "u32", layout: core::alloc::Layout::new::<u32>() },
+    ] {
+        let error = LegalizeError::allocation("value map", cause);
+        assert_eq!(error.source().and_then(|e| e.downcast_ref::<AllocFailure>()), Some(&cause));
+        let message = error.to_string();
+        assert!(message.contains("value map"));
+        assert!(message.contains(cause.to_string().as_str()));
+    }
+    assert!(LegalizeError::full("instructions").source().is_none());
+}
+
+#[test]
 fn previous_legalization_version_is_rejected() {
     // Records are addressed by key. A miss rejects old code before its bytes are opened.
     let prefix = || blaze_ids::Hasher::new("legalization code record test");

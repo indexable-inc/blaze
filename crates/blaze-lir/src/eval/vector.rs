@@ -372,7 +372,8 @@ impl<A: Allocator + Clone> Run<'_, '_, A> {
                     acc = match arithmetic {
                         Arithmetic::Int => match binary(fold, acc, x, w) {
                             Ok(value) => value,
-                            Err(_) => return Err(refuse("an integer reduction that traps")),
+                            Err(Some(trap)) => return Ok(Some(Resume::Done(Outcome::Trapped(trap)))),
+                            Err(None) => return Err(refuse("an invalid integer reduction operation or lane width")),
                         },
                         Arithmetic::Float => float_bin(fold, from.lane(), acc, x).map_err(refuse)?,
                     };

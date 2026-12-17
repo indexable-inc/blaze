@@ -301,7 +301,7 @@ impl TailTarget {
         let conv = Conv::from_byte(sig.conv)?;
         match self {
             Self::Aarch64(os) => {
-                if conv != Conv::C {
+                if conv != Conv::C && !sig.is_blaze_result() {
                     return None;
                 }
                 let mut regs = crate::pass::Regs::new(os);
@@ -311,18 +311,21 @@ impl TailTarget {
                         return None;
                     }
                 }
-                Some(Conv::C)
+                Some(conv)
             }
             Self::X64 => {
                 // Use the marshaler's placement rules. A SysV i128 needs two
                 // GPRs and spills as a unit when only one register remains.
-                let abi = X64Abi::of_conv(conv)?;
+                let abi = X64Abi::of_signature(sig)?;
                 let (mut gpr, mut fp, mut stack) = (0usize, 0usize, 0u32);
                 for (i, p) in sig.params.iter().enumerate() {
                     let _ = next_x64_arg(view, abi, i, p, &mut gpr, &mut fp, &mut stack);
                     if stack != 0 {
                         return None;
                     }
+                }
+                if conv == Conv::BlazeResult {
+                    return Some(conv);
                 }
                 Some(match abi {
                     X64Abi::SysV64 => Conv::SysV64,

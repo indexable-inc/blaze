@@ -4353,9 +4353,7 @@ fn output_index(len: usize, count: usize) -> Result<u32, SimplifyError> {
 #[inline]
 fn reserve_extra(func: &mut Func<Alloc<'_>>, count: usize) -> Result<u32, SimplifyError> {
     let at = output_index(func.extra.len(), count)?;
-    func.extra.try_reserve(count).map_err(|_| SimplifyError::Refused {
-        inst: func.ops.len(), what: "aegraph operand allocation",
-    })?;
+    super::reserve_column(&mut func.extra, count, func.ops.len(), "aegraph operands")?;
     Ok(at)
 }
 
@@ -4378,15 +4376,13 @@ fn push_raw_inst(
 ) -> Result<u32, SimplifyError> {
     let id = output_index(func.ops.len(), 1)?;
     // Reserve every column before publishing any part of the instruction.
-    let refused = SimplifyError::Refused {
-        inst: func.ops.len(), what: "aegraph instruction column allocation",
-    };
-    func.ops.try_reserve(1).map_err(|_| refused)?;
-    func.flags.try_reserve(1).map_err(|_| refused)?;
-    func.tys.try_reserve(1).map_err(|_| refused)?;
-    func.data.try_reserve(1).map_err(|_| refused)?;
-    func.attrs.try_reserve(1).map_err(|_| refused)?;
-    func.locs.try_reserve(1).map_err(|_| refused)?;
+    let inst = func.ops.len();
+    super::reserve_column(&mut func.ops, 1, inst, "aegraph opcodes")?;
+    super::reserve_column(&mut func.flags, 1, inst, "aegraph flags")?;
+    super::reserve_column(&mut func.tys, 1, inst, "aegraph types")?;
+    super::reserve_column(&mut func.data, 1, inst, "aegraph data")?;
+    super::reserve_column(&mut func.attrs, 1, inst, "aegraph attributes")?;
+    super::reserve_column(&mut func.locs, 1, inst, "aegraph locations")?;
     func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
@@ -4441,7 +4437,7 @@ fn resolve_emitted_operand(
         Ok(mapped)
     } else {
         fixups.try_push(ClassFixup { in_extra, pos, target_class: root })
-            .map_err(|_| SimplifyError::Refused { inst: u32_ix(raw_inst), what: "aegraph forward fixup allocation" })?;
+            .map_err(|error| SimplifyError::allocation(u32_ix(raw_inst), "aegraph forward fixups", error.why))?;
         Ok(0)
     }
 }
@@ -4469,7 +4465,7 @@ fn resolve_class_operand(
         }
     }
     fixups.try_push(ClassFixup { in_extra, pos, target_class: root })
-        .map_err(|_| SimplifyError::Refused { inst: func.ops.len(), what: "aegraph forward fixup allocation" })?;
+        .map_err(|error| SimplifyError::allocation(func.ops.len(), "aegraph forward fixups", error.why))?;
     Ok(0)
 }
 
@@ -5141,7 +5137,12 @@ mod tests {
             let fail = FailAt::at(TestHeap, index);
             let provider = blaze_own::Erased::new(&fail);
             let mut func = Func::new_in(head, provider.handle());
-            assert!(super::try_emit_int_const(&mut func, Ty::I128, 1u128 << 100, 0).is_err());
+            assert!(matches!(
+                super::try_emit_int_const(&mut func, Ty::I128, 1u128 << 100, 0),
+                Err(crate::simplify::SimplifyError::Build(crate::BuildError::Allocation {
+                    cause: blaze_own::AllocFailure::Refused { .. }, ..
+                }))
+            ));
             assert!(func.extra.is_empty() && func.ops.is_empty() && func.flags.is_empty());
             assert!(func.tys.is_empty() && func.data.is_empty());
             assert!(func.attrs.is_empty() && func.locs.is_empty());

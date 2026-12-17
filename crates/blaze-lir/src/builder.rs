@@ -563,6 +563,8 @@ pub enum BuildError {
     Operand { op: Op, rule: &'static str },
     /// A table past what its index can name: `table` names it.
     Full { table: &'static str },
+    /// Construction failed while growing a particular LIR column or scratch table.
+    Allocation { inst: usize, table: &'static str, cause: blaze_own::AllocFailure },
     /// The target's pointers are `ptr_bits` wide and LIR has no integer type of that width
     /// (so `ptr_addr` and `usize` have no type): a target description bug.
     PtrWidth { ptr_bits: u32 },
@@ -589,6 +591,7 @@ impl core::fmt::Display for BuildError {
             BuildError::NoSignature => f.write_str("a function with no signature set"),
             BuildError::Operand { op, rule } => write!(f, "a `{}` of {rule}", op.name()),
             BuildError::Full { table } => write!(f, "more {table} than LIR can index"),
+            BuildError::Allocation { inst, table, cause } => write!(f, "instruction {inst}, {table}: {cause}"),
             BuildError::PtrWidth { ptr_bits } => {
                 write!(f, "a target with {ptr_bits}-bit pointers, which no LIR integer type is as wide as")
             }
@@ -597,7 +600,17 @@ impl core::fmt::Display for BuildError {
     }
 }
 
-impl core::error::Error for BuildError {}
+impl core::error::Error for BuildError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::Allocation { cause, .. } = self {
+            Some(cause)
+        } else if let Self::Verify(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
 
 /// Whether a signature is C's `...`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

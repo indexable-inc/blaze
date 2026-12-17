@@ -940,7 +940,9 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
         return Ok(None);
     }
     match Conv::from_byte(sig.conv) {
-        Some(Conv::C | Conv::Aapcs) => {}
+        // Both halves retain the signature's convention and return lanes.
+        // A tail transfer forwards carry without materializing the error.
+        Some(Conv::C | Conv::Aapcs | Conv::BlazeResult) => {}
         Some(Conv::Win64) => {
             opts.win64 = true;
             opts.max_int_regs = opts.max_int_regs.min(4);
@@ -949,7 +951,7 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
             opts.max_int_regs = if opts.win64 { 6 } else { opts.max_int_regs.min(6) };
             opts.win64 = false;
         }
-        Some(Conv::PreserveMost | Conv::BlazeResult | Conv::GpuVertex | Conv::GpuFragment
+        Some(Conv::PreserveMost | Conv::GpuVertex | Conv::GpuFragment
             | Conv::GpuKernel | Conv::GpuDevice) | None => return Ok(None),
     }
     // Suspension changes the identity of the frame the coroutine pass owns.
@@ -1004,7 +1006,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
     let scratch = arena.handle();
     let orig_len = bodies.len();
     let mut ids = Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: Some(orig_len) })
-        .map_err(|failure| SimplifyError::Refused { inst: 0, what: failure.what() })?;
+        .map_err(|cause| SimplifyError::allocation(0, "LTO body identities", cause))?;
     for body in bodies.iter() {
         if !ids.insert(body.id) {
             return Err(SimplifyError::Refused { inst: 0, what: "duplicate LTO body identity" });
@@ -1029,7 +1031,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
             let len = v.refs.len().checked_add(1).ok_or(INVALID_LAYOUT)?;
             let mut used = guard_vec(
                 (with alloc = scratch { cap::Vec::try_from_elem(false, len) })
-                    .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.what() })?,
+                    .map_err(|cause| SimplifyError::allocation(i, "occupied symbol numbers", cause))?,
                 scratch,
             );
             for rec in v.refs {
@@ -1044,12 +1046,11 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         let Some(split) = split_leaf_fastpath(v, sym, opts, alloc)? else { continue };
         let parent_id = parent.id;
         ids.try_reserve(1)
-            .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.what() })?;
+            .map_err(|cause| SimplifyError::allocation(i, "slow path body identity", cause))?;
         let slow_id = slow_identity(parent_id, &mut ids);
         let slow_ref = split.slow_ref;
         let mut imported_refs = Vec::new_in(alloc);
-        imported_refs.try_reserve_exact(v.refs.len())
-            .map_err(|_| SimplifyError::Refused { inst: i, what: "slow path reference allocation" })?;
+        crate::simplify::reserve_column(&mut imported_refs, v.refs.len(), i, "slow path references")?;
         for (j, &rec) in v.refs.iter().enumerate() {
             if rec.kind != RefKind::Data.to_word() {
                 let caller_ref = RefId(column_index(j)?);
@@ -1061,8 +1062,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         let summary = FnSummary::try_compute(split.slow.view(), &alloc)?;
         let fast_summary = FnSummary::try_compute(split.fast.view(), &alloc)?;
         let mut read = Vec::new_in(alloc);
-        read.try_reserve_exact(parent.read.len())
-            .map_err(|_| SimplifyError::Refused { inst: i, what: "slow path dependency allocation" })?;
+        crate::simplify::reserve_column(&mut read, parent.read.len(), i, "slow path dependencies")?;
         read.extend_from_slice(&parent.read);
         let slow = OptimizedBody {
             id: slow_id,
@@ -1077,15 +1077,14 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
             inst: 0, what: "a fast path missing its outlined function reference",
         })?;
         splits.try_push(FastpathSplitRecord { parent_id, slow_id, slow_ref })
-            .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.why.what() })?;
-        parent.imported_refs.try_reserve(1)
-            .map_err(|_| SimplifyError::Refused { inst: i, what: "fast path reference allocation" })?;
+            .map_err(|failure| SimplifyError::allocation(i, "fast path split records", failure.why))?;
+        crate::simplify::reserve_column(&mut parent.imported_refs, 1, i, "fast path references")?;
         let import = ImportedRef {
             caller_ref: slow_ref, source_body: slow_id, source_ref: ImportedRef::DIRECT_BODY_REF,
             rec,
         };
         pending.try_push((i, split.fast, import, fast_summary, slow))
-            .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.why.what() })?;
+            .map_err(|failure| SimplifyError::allocation(i, "pending fast path splits", failure.why))?;
         stats.splits += 1;
         stats.targets += split.stats.targets;
         stats.shared_insts += split.stats.shared_insts;
@@ -1093,7 +1092,7 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         stats.cold_targets += split.stats.cold_targets;
     }
     bodies.try_reserve_exact(pending.len())
-        .map_err(|failure| SimplifyError::Refused { inst: 0, what: failure.what() })?;
+        .map_err(|cause| SimplifyError::allocation(0, "outlined LTO bodies", cause))?;
     // Indices came from the unchanged original prefix. Append in record order.
     pending.as_mut_slice().reverse();
     while let Some((i, fast, import, summary, slow)) = pending.pop() {
@@ -1278,7 +1277,9 @@ mod tests {
         storage.fail_at(storage.seen());
         assert!(matches!(
             super::split_leaf_fastpaths(&mut module, FastpathOpts::default(), alloc),
-            Err(super::SimplifyError::Refused { .. })
+            Err(super::SimplifyError::Build(crate::BuildError::Allocation {
+                table: "outlined LTO bodies", cause: blaze_own::AllocFailure::Refused { .. }, ..
+            }))
         ));
         assert_eq!(module.bodies.len(), 1);
         let first = must_some(module.bodies.first());
@@ -1288,6 +1289,43 @@ mod tests {
         let result = must_ok(super::split_leaf_fastpaths(&mut module, FastpathOpts::default(), alloc));
         assert_eq!(result.splits().len(), 1);
         assert_eq!(module.bodies.len(), 2);
+    }
+
+    #[test]
+    fn carry_survives_the_outlined_tail_transfer() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let mut cold = Param::of(Ty::PTR);
+        cold.facts.deref = 65536;
+        let flag = Param::of(Ty::I1);
+        let sig = b.sig(Conv::BlazeResult, Variadic::No, &[cold, flag], &[flag]);
+        let write_error = b.sig(Conv::C, Variadic::No, &[cold], &[]);
+        b.set_signature(sig);
+        let helper = b.reference(RefKind::Func, 0);
+        let start = b.create_block(BlockKind::Normal);
+        let hit = b.create_block(BlockKind::Normal);
+        let miss = b.create_block(BlockKind::Cold);
+        b.begin(start);
+        let slot = b.param(Ty::PTR);
+        let failed = b.param(Ty::I1);
+        b.br(Flags::NONE, failed, (miss, &[]), (hit, &[]));
+        b.begin(hit);
+        let clear = b.iconst(Ty::I1, 0);
+        b.ret(&[clear]);
+        b.begin(miss);
+        let _write = b.call(Flags::NONE, helper, write_error, &[slot]);
+        let set = b.iconst(Ty::I1, 1);
+        b.ret(&[set]);
+        let f = must_ok(b.finish_checked());
+        for opts in [FastpathOpts::aarch64(), FastpathOpts::x86_64_sysv()] {
+            let split = must_some(must_ok(split_leaf_fastpath(f.view(), 1, opts, alloc)));
+            let fast = split.fast.view();
+            let slow = split.slow.view();
+            assert!(fast.sig(SigId(fast.head.sig)).is_blaze_result());
+            assert!(slow.sig(SigId(slow.head.sig)).is_blaze_result());
+            assert!(fast.ops.contains(&Op::TailCall.to_byte()));
+            assert!(fast.slots.is_empty());
+        }
     }
 
     #[test]

@@ -133,7 +133,7 @@ pub enum RelinkRequired {
     NewExternalSymbol { symbol: Symbol },
     GotEntryRequired { symbol: Symbol },
     UnsupportedReloc,
-    RelocationOutOfRange,
+    RelocationOutOfRange { error: ExportError },
     UnalignedCode { symbol: Symbol, len: u64 },
     AbiMismatch { symbol: Symbol },
     ArchitectureMismatch,
@@ -167,6 +167,13 @@ impl From<Refusal> for RelinkRequired {
             Refusal::UnresolvedPosition { .. } | Refusal::RelocLayoutChanged { .. } => Self::UnsupportedReloc,
             Refusal::MachoPatchRefused(PatchSkipReason::SignatureMissing) => Self::InvalidCodeSignature,
             Refusal::ImageMismatch => Self::ImageMismatch,
+            Refusal::Relocation { error, .. } => {
+                if error.relocation_range().is_some() {
+                    Self::RelocationOutOfRange { error }
+                } else {
+                    Self::PatchRefused(reason)
+                }
+            }
             Refusal::MachoPatchRefused(_) | Refusal::Integer { .. } | Refusal::GotStub { .. } => Self::PatchRefused(reason),
             Refusal::PatchInProgress => Self::PatchInProgress,
             Refusal::DataLayoutChanged { .. } => Self::DataLayoutChanged,
@@ -183,7 +190,7 @@ impl core::fmt::Display for RelinkRequired {
             Self::NewExternalSymbol { symbol } => write!(f, "new or stronger import of {symbol}"),
             Self::GotEntryRequired { symbol } => write!(f, "missing GOT entry or call stub for {symbol}"),
             Self::UnsupportedReloc => f.write_str("unsupported relocation or unresolved position"),
-            Self::RelocationOutOfRange => f.write_str("relocation target out of range"),
+            Self::RelocationOutOfRange { error } => write!(f, "relocation target out of range: {error}"),
             Self::UnalignedCode { symbol, len } => write!(f, "invalid code alignment for {symbol} ({len} bytes)"),
             Self::AbiMismatch { symbol } => write!(f, "ABI mismatch for {symbol}"),
             Self::ArchitectureMismatch => f.write_str("record and image architectures differ"),
@@ -206,7 +213,17 @@ impl core::fmt::Display for RelinkRequired {
     }
 }
 
-impl core::error::Error for RelinkRequired {}
+impl core::error::Error for RelinkRequired {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::PatchRefused(reason) = self {
+            Some(reason)
+        } else if let Self::RelocationOutOfRange { error } | Self::PatchWrite(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
 
 impl blaze_text::Show for RelinkRequired {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
@@ -944,20 +961,7 @@ fn plan<'a, R: ExportRunner>(
             is_x86_64: x86,
         };
         emit_function(symbol, record, address, 0, code, &sites)
-            .map_err(|error| {
-                use blaze_code::{image::ImageError, place::PlaceError};
-                let reason = if matches!(
-                    error,
-                    ExportError::Displacement { .. }
-                        | ExportError::Patch(ImageError::OutOfReach { .. })
-                        | ExportError::Place(PlaceError::Site(ImageError::OutOfReach { .. }))
-                ) {
-                    RelinkRequired::RelocationOutOfRange
-                } else {
-                    RelinkRequired::UnsupportedReloc
-                };
-                Failure::relocation(symbol, reason)
-            })?;
+            .map_err(|error| Refusal::Relocation { symbol, error })?;
         let digest = hash_fn_code(code);
         fill_traps(out.get_mut(len..).ok_or(Refusal::ImageMismatch)?, x86);
         Ok::<_, Failure>(digest)

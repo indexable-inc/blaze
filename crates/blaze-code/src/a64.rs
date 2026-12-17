@@ -2,7 +2,7 @@
 //! [`crate::image::lay_out`] and blaze-export's whole-program layout both patch through these.
 //!
 //! Each encoder takes the instruction the record holds (its registers stand) and returns it
-//! completed, or [`ImageError::OutOfReach`] naming the function and the offset. Encodings: the
+//! completed, or [`ImageError::A64Reach`] naming the function, site and target. Encodings: the
 //! Arm Architecture Reference Manual (ADRP, LDR (immediate, unsigned offset), ADD (immediate),
 //! BL, BLR, NOP).
 
@@ -48,8 +48,7 @@ pub fn write32(code: &mut [u8], at: u64, value: u32) {
 /// separate, exact form because they deliberately load into XZR.
 pub fn expect(code: &[u8], at: u64, (mask, value): (u32, u32), symbol: Symbol, want: &'static str) -> Result<u32, ImageError> {
     let invalid = ImageError::NotInstruction { symbol, at, want };
-    let offset = usize::try_from(at).map_err(|_| invalid)?;
-    if at & 3 != 0 || code.len().saturating_sub(offset) < 4 {
+    if at & 3 != 0 || Cast::<usize, u64>::widen(code.len()).saturating_sub(at) < 4 {
         return Err(invalid);
     }
     let inst = read32(code, at);
@@ -155,7 +154,7 @@ pub const fn lo12(inst: u32, to: u64, scale_log2: u8) -> Option<u32> {
 
 /// [`adrp_to`] in a placed function `symbol`: its refusal names the function and the site.
 pub fn adrp(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ImageError> {
-    adrp_to(inst, pc, to).map_err(|e| ImageError::OutOfReach { symbol, at: e.from, what: e.what })
+    adrp_to(inst, pc, to).map_err(|cause| ImageError::A64Reach { symbol, cause })
 }
 
 /// `ldr Xt, [Xn, #lo12(to)]`; `to` is 8-aligned (an import word).
@@ -179,7 +178,7 @@ pub fn add_lo12(inst: u32, to: u64) -> u32 {
 /// `bl to` at `pc`.
 pub fn bl(pc: u64, to: u64, symbol: Symbol) -> Result<u32, ImageError> {
     let imm = words(pc, to, 26, "bl (128 MiB)")
-        .map_err(|e| ImageError::OutOfReach { symbol, at: pc, what: e.what })?;
+        .map_err(|cause| ImageError::A64Reach { symbol, cause })?;
     Ok(BL.1 | imm)
 }
 

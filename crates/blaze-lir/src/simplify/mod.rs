@@ -538,4 +538,46 @@ impl fmt::Display for SimplifyError {
     }
 }
 
-impl core::error::Error for SimplifyError {}
+impl SimplifyError {
+    pub(super) fn allocation(inst: usize, table: &'static str, cause: blaze_own::AllocFailure) -> Self {
+        Self::Build(BuildError::Allocation { inst, table, cause })
+    }
+}
+
+// Stable TryReserveError is opaque and not Copy. Choose the geometric growth
+// target here so the exact failed layout survives in the tier error.
+#[inline]
+pub(super) fn reserve_column<T, A: core::alloc::Allocator>(
+    column: &mut alloc::vec::Vec<T, A>,
+    count: usize,
+    inst: usize,
+    table: &'static str,
+) -> Result<(), SimplifyError> {
+    let len = column.len();
+    if count <= column.capacity() - len {
+        return Ok(());
+    }
+    let what = core::any::type_name::<T>();
+    let overflow = || SimplifyError::allocation(inst, table, blaze_own::AllocFailure::CapacityOverflow {
+        what, len, additional: count,
+    });
+    let minimum = if core::mem::size_of::<T>() == 1 { 8 } else { 4 };
+    let target = len.checked_add(count).ok_or_else(overflow)?.max(column.capacity().saturating_mul(2)).max(minimum);
+    let Ok(layout) = core::alloc::Layout::array::<T>(target) else {
+        return Err(overflow());
+    };
+    if column.try_reserve_exact(target - len).is_err() {
+        return Err(SimplifyError::allocation(inst, table, blaze_own::AllocFailure::Refused { what, layout }));
+    }
+    Ok(())
+}
+
+impl core::error::Error for SimplifyError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Build(error) => Some(error),
+            Self::Verify(error) => Some(error),
+            Self::Refused { .. } => None,
+        }
+    }
+}

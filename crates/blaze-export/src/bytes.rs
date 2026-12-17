@@ -44,13 +44,18 @@ pub fn sleb(out: &mut Vec<u8>, value: i64) using alloc: Alloc<'_> {
 }
 
 /// Refuse invalid alignment and unrepresentable buffer lengths before resizing.
-pub fn pad(out: &mut Vec<u8>, align: usize) -> Option<()> using alloc: Alloc<'_> {
+pub(crate) fn pad<E>(
+    out: &mut Vec<u8>,
+    align: usize,
+    invalid: E,
+    allocation: impl FnOnce(blaze_own::AllocFailure) -> E,
+) -> Result<(), E> using alloc: Alloc<'_> {
     if !align.is_power_of_two() {
-        return None;
+        return Err(invalid);
     }
     let mask = align - 1;
-    let len = out.len().checked_add(mask)? & !mask;
-    out.try_resize(len, 0).ok()
+    let len = out.len().checked_add(mask).ok_or(invalid)? & !mask;
+    out.try_resize(len, 0).map_err(allocation)
 }
 
 /// Stage-0 needs an explicit guard for disjoint mutable ranges.
@@ -173,11 +178,16 @@ mod tests {
         with alloc = alloc {
             let mut bytes = Vec::new();
             bytes.push(1);
-            for align in [0, 3, 1usize << (usize::BITS - 1)] {
-                assert_eq!(pad(&mut bytes, align), None);
+            for align in [0, 3] {
+                assert_eq!(pad(&mut bytes, align, None, Some), Err(None));
                 assert_eq!(bytes.as_slice(), &[1]);
             }
-            assert_eq!(pad(&mut bytes, 4), Some(()));
+            assert!(matches!(
+                pad(&mut bytes, 1usize << (usize::BITS - 1), None, Some),
+                Err(Some(blaze_own::AllocFailure::CapacityOverflow { .. }))
+            ));
+            assert_eq!(bytes.as_slice(), &[1]);
+            assert_eq!(pad(&mut bytes, 4, None, Some), Ok(()));
             assert_eq!(bytes.as_slice(), &[1, 0, 0, 0]);
             bytes.free();
         }

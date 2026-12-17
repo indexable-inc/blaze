@@ -7,7 +7,7 @@ use blaze_own::{Int, LinearGuard, blaze_int::{Cast, idx}, cap};
 
 use blaze_lir::{
     Block, Flags, IntCond, Op, Scalar, Ty, Value, View,
-    func::{Conv, DataId, Ext, NONE, ParamKind, ParamRec, RefId, RefKind, SigId, SigRec, SlotId},
+    func::{Conv, DataId, Ext, NONE, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId},
     op::{Operands, Target},
 };
 
@@ -269,8 +269,9 @@ struct Pass<'a, 'c, A: Allocator> {
     byval_fixes: cap::Vec<(u32, Reg, u32)>,
     /// The most bytes one call's `byval` copies took.
     byval_most: u32,
-    /// The function's own returns.
-    rets: &'a [ParamRec],
+    /// The function's own convention and returns, including at tail calls.
+    sig: Sig<'a>,
+    entry_carry: bool,
     patches: cap::Vec<Patch>,
     /// Per block, its first byte (`NONE` until placed).
     block_at: cap::Vec<u32>,
@@ -509,8 +510,10 @@ pub(crate) fn run<A: Allocator>(
     let sig = view.sig(SigId(view.head.sig));
     let is_naked = (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0;
     let is_variadic = sig_rec.bits & SigRec::VARIADIC != 0;
-    if !is_naked {
-        check_sig(view, isa, sig_rec, sig.params, sig.rets)
+    let entry_carry = if is_naked {
+        false
+    } else {
+        let carry = check_sig(view, isa, sig)
             .map_err(|why| EmitError::Signature { why })?;
         if let Err(why) = check_return_widths(sig.rets) {
             // A non-returning body has no instruction to blame for its signature.
@@ -522,7 +525,8 @@ pub(crate) fn run<A: Allocator>(
             }
             return Err(EmitError::Signature { why });
         }
-    }
+        carry
+    };
 
     let original = view;
     let addresses = if isa.arch == crate::Arch::Arm64 && !is_naked {
@@ -567,7 +571,8 @@ pub(crate) fn run<A: Allocator>(
         words: cap::Vec::new(),
         byval_fixes: cap::Vec::new(),
         byval_most: 0,
-        rets: sig.rets,
+        sig,
+        entry_carry,
         patches: cap::Vec::new(),
         block_at: cap::Vec::new(),
         pool: cap::Vec::new(),
@@ -757,11 +762,14 @@ fn check_return_widths(rets: &[ParamRec]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Why a signature is outside the subset, if it is.
-fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &[ParamRec]) -> Result<(), &'static str> {
-    if Conv::from_byte(rec.conv) != Some(Conv::C) {
-        return Err("a calling convention other than the target's C one");
+/// Return whether this signature uses carry after checking the entire ABI.
+fn check_sig(view: View<'_>, isa: Isa, sig: Sig<'_>) -> Result<bool, &'static str> {
+    let carry = sig.is_blaze_result();
+    if Conv::from_byte(sig.conv) != Some(Conv::C) && !carry {
+        return Err("expected the target's C convention or a scalar BlazeResult signature");
     }
+    let params = sig.params;
+    let rets = sig.register_returns(carry);
     // A variadic signature's `params` are its declared ones, checked below as any; a call's
     // values past them are placed by pass/variadic.rs; a variadic definition is refused in
     // `emit` (`variadic::VARIADIC_DEFINITION`).
@@ -819,7 +827,7 @@ fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &
             return Err("a parameter or return that is not an integer, a pointer or a scalar float");
         }
     }
-    Ok(())
+    Ok(carry)
 }
 
 /// Where one parameter or return goes (AAPCS64 C.1..C.16): the next `x` register, an `i128`'s
@@ -1968,12 +1976,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             Op::Return => {
                 let values = o.values();
-                if values.len() != self.rets.len() {
+                let rets = self.sig.rets;
+                if values.len() != rets.len() {
                     return Err(unsupported(inst, op, "a return of other than the signature's values"));
                 }
-                let rets = self.rets;
                 let mut regs = Regs::new(self.isa.os);
-                for (value, ret) in values.iter().zip(rets) {
+                for (index, (value, ret)) in values.iter().zip(rets).enumerate() {
+                    if self.entry_carry && index + 1 == rets.len() {
+                        // Cells hold canonical i1. CMP sets C iff the tag is 1,
+                        // and neither ADD nor LDP in the epilogue writes NZCV.
+                        self.ld(X9, value);
+                        self.put(enc::cmp_imm(X9, 1));
+                        break;
+                    }
                     let reg = match regs.next(Ty(ret.ty)) {
                         Some(Loc::X(reg)) => reg,
                         Some(Loc::Pair(reg)) => {
@@ -2126,9 +2141,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         };
         let sig = view.sig(sig_id);
         let isa = self.isa;
-        check_sig(view, isa, sig_rec, sig.params, sig.rets)
-            .and_then(|()| check_return_widths(sig.rets))
-            .map_err(|why| unsupported(inst, op, why))?;
+        let carry = check_sig(view, isa, sig).map_err(|why| unsupported(inst, op, why))?;
+        check_return_widths(sig.rets).map_err(|why| unsupported(inst, op, why))?;
         let variadic = sig_rec.bits & SigRec::VARIADIC != 0;
         if args.len() < sig.params.len() || (!variadic && args.len() != sig.params.len()) {
             return Err(unsupported(inst, op, "arguments other than the signature's parameters"));
@@ -2208,12 +2222,21 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.load_callee(op, callee, area);
         self.call_row(self.here(), blocks);
         self.put(enc::blr(X16));
+        if carry {
+            // Capture before any frame adjustment. Closing the outgoing area
+            // only writes SP, and far cell stores use X16, leaving X9 live.
+            self.put(enc::cset(X9, Cond::Hs));
+        }
         self.close_varargs(area);
         // Two integer returns are a pair in one cell (lib.rs, "Pairs"); 1..=4 float returns (an
         // AAPCS64 HFA in `v0..v3`) occupy consecutive cell words; one `i128` is the cell.
         let mut regs = Regs::new(isa.os);
         let mut off = 0u32;
-        for ret in sig.rets.iter() {
+        for (index, ret) in sig.rets.iter().enumerate() {
+            if carry && index + 1 == sig.rets.len() {
+                self.st_sp(X9, self.cell_of(inst) + off);
+                break;
+            }
             let ty = Ty(ret.ty);
             match regs.next(ty).ok_or(unsupported(inst, op, "a return past the registers"))? {
                 Loc::X(reg) => {
@@ -2260,9 +2283,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             return Err(unsupported(inst, op, "a tail call whose signature index is out of range"));
         };
         let sig = view.sig(sig_id);
-        check_sig(view, isa, sig_rec, sig.params, sig.rets)
-            .and_then(|()| check_return_widths(sig.rets))
-            .map_err(|why| unsupported(inst, op, why))?;
+        let carry = check_sig(view, isa, sig).map_err(|why| unsupported(inst, op, why))?;
+        check_return_widths(sig.rets).map_err(|why| unsupported(inst, op, why))?;
         let variadic = sig_rec.bits & SigRec::VARIADIC != 0;
         if variadic {
             return Err(unsupported(inst, op, "a variadic tail call"));
@@ -2270,8 +2292,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         if args.len() != sig.params.len() {
             return Err(unsupported(inst, op, "arguments other than the signature's parameters"));
         }
-        if sig.rets.len() != self.rets.len()
-            || !sig.rets.iter().zip(self.rets).all(|(a, b)| a.ty == b.ty && a.kind == b.kind && a.ext == b.ext)
+        if carry != self.entry_carry
+            || sig.rets.len() != self.sig.rets.len()
+            || !sig.rets.iter().zip(self.sig.rets).all(|(a, b)| a.ty == b.ty && a.kind == b.kind && a.ext == b.ext)
         {
             return Err(unsupported(inst, op, "a tail call whose return signature differs from the caller"));
         }
@@ -2742,6 +2765,49 @@ mod tests {
                 assert!(outgoing.any(|w| w == enc::str(Size::X, X9, SP, at / 8)));
             }
             assert_eq!(nsaa.end(), 24);
+        }
+    }
+
+    #[test]
+    fn blaze_result_forwards_carry_without_copying_the_cold_payload() {
+        use super::{Cond, Conv, FP, Flags, LR, RefKind, SP, Ty, Via, X9, X16, enc};
+        use blaze_lir::{BlockKind, Builder, Full, builder::{Param, Variadic}};
+
+        let tag = Param::of(Ty::I1);
+        let pair = [Param::of(Ty::I32), tag];
+        for returns in [&[tag][..], &pair[..]] {
+            let emit = |bytes| {
+                let alloc = blaze_own::testing::heap().alloc();
+                let mut b = Builder::<blaze_own::Alloc<'static>, Full>::new_in(64, alloc);
+                let mut slot = Param::of(Ty::PTR);
+                slot.facts.deref = bytes;
+                let sig = b.sig(Conv::BlazeResult, Variadic::No, &[slot], returns);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let ptr = b.param(Ty::PTR);
+                let callee = b.reference(RefKind::Func, 0);
+                let result = b.call(Flags::NONE, callee, sig, &[ptr]);
+                if returns.len() == 1 {
+                    b.ret(&[result]);
+                } else {
+                    let ok = b.project(result, 0);
+                    let err = b.project(result, 1);
+                    b.ret(&[ok, err]);
+                }
+                let func = must_ok(b.finish_checked());
+                must_ok(crate::tests::emitted(func.view(), &[Via::Address]))
+            };
+            let small = emit(8);
+            let large = emit(65536);
+            assert_eq!(small.bytes.as_slice(), large.bytes.as_slice());
+            let mut words = large.bytes.chunks_exact(4);
+            assert!(words.any(|word| word == enc::blr(X16).to_le_bytes()));
+            assert_eq!(words.next(), Some(enc::cset(X9, Cond::Hs).to_le_bytes().as_slice()));
+            assert!(words.any(|word| word == enc::cmp_imm(X9, 1).to_le_bytes()));
+            for op in [enc::add_imm(SP, FP, 0, false), enc::ldp_post(FP, LR, SP, 16), enc::ret()] {
+                assert_eq!(words.next(), Some(op.to_le_bytes().as_slice()));
+            }
         }
     }
 

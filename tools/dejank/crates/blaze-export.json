@@ -372,6 +372,26 @@
         "crates/blaze-export/src/pe.rs",
         "crates/blaze-export/src/sign_adapter.rs"
       ]
+    },
+    {
+      "lane": "H566d",
+      "severity": "P1",
+      "summary": "Keep padding, identifier and relocation errors through export and patch planning.",
+      "mechanism": "Return allocation failures from alignment padding and preserve decode, integer and instruction errors through delta, overlay and relink diagnostics.",
+      "files": [
+        "crates/blaze-export/src/bytes.rs",
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/elf.rs",
+        "crates/blaze-export/src/error.rs",
+        "crates/blaze-export/src/export.rs",
+        "crates/blaze-export/src/inplace_patch.rs",
+        "crates/blaze-export/src/inplace_patch_tests.rs",
+        "crates/blaze-export/src/layout.rs",
+        "crates/blaze-export/src/macho.rs",
+        "crates/blaze-export/src/native_dylib.rs",
+        "crates/blaze-export/src/native_so.rs",
+        "crates/blaze-export/src/overlay.rs"
+      ]
     }
   ],
   "open": [],
@@ -402,7 +422,8 @@
     "H426 retained the sign, dwarf and icf adapters and crate root exports. Signature verification still calls blaze-sha256 directly. Static review found no unchecked production indexing. The UUID command table test now uses cfg(test) and checked bytes::set32 writes. No builds or tests ran.",
     "H454 static audit only. Library and unit tests use no_std. Public entry points retain their signatures and use NoPlant. The large export fixture compares bytes and metadata across worker counts.",
     "H481 static review only. Added tests for ELF load congruence, malformed ELF and unwind records, duplicate exports, inconsistent initializer counts and extents, fixups in launcher words and patch slots crossing the text boundary. No builds or tests ran.",
-    "H564c Removed 47 test .unwrap() and .expect() calls across 43 lines. All remaining .unwrap() and .expect() calls in crates/blaze-export/src/ are inside #[cfg(test)], leaving zero production calls. Static review only. No builds or tests ran."
+    "H564c Removed 47 test .unwrap() and .expect() calls across 43 lines. All remaining .unwrap() and .expect() calls in crates/blaze-export/src/ are inside #[cfg(test)], leaving zero production calls. Static review only. No builds or tests ran.",
+    "H566d retained padding allocation failures, native dylib identifier decode errors, delta patch integer conversions and relocation causes through the ARM64 slot, fixed patch and overlay paths. Strengthened padding, ARM64 reach and x86-64 displacement assertions. Static review only. No builds or tests ran."
   ],
   "h403_audit": {
     "wildcard_map_err": 19,

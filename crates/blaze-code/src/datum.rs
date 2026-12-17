@@ -92,8 +92,9 @@ pub enum DatumError {
     /// A C name target `symbol` with no name kept: a target added with [`Datum::target`]
     /// instead of [`Datum::outside`], or a names section with fewer rows than C name targets.
     NoName { symbol: Symbol },
-    /// The name kept for C name target `symbol` is not UTF-8 or does not hash to it
-    /// ([`Symbol::of_name`]).
+    /// The C name's bytes are malformed at `cause.valid_up_to()` within the name.
+    NameUtf8 { symbol: Symbol, cause: core::str::Utf8Error },
+    /// The decoded C name does not hash to `symbol` ([`Symbol::of_name`]).
     NameWrong { symbol: Symbol },
     /// The names section is not its one form (`why`): rows not end to end, text past the rows,
     /// padding not zero, or a section where the datum names no C name.
@@ -127,7 +128,8 @@ impl fmt::Display for DatumError {
             DatumError::ZeroedHolds => write!(f, "{form}: a zeroed datum keeps no bytes or words, and another's length is its bytes'"),
             DatumError::Space { space, symbol } => write!(f, "{form} names {space:?} {symbol}: a static's value naming a thread-local is not placed yet"),
             DatumError::NoName { symbol } => write!(f, "{form} names C name {symbol} and keeps no name for it (a C name is added with `Datum::outside`)"),
-            DatumError::NameWrong { symbol } => write!(f, "{form} keeps a name for C name {symbol} that is not UTF-8 or does not hash to it"),
+            DatumError::NameUtf8 { symbol, cause } => write!(f, "{form} has invalid UTF-8 for C name {symbol}: {cause}"),
+            DatumError::NameWrong { symbol } => write!(f, "{form} keeps a C name that does not hash to {symbol}"),
             DatumError::Names { why } => write!(f, "{form}'s names section is not its one form: {why}"),
             DatumError::SpaceByte { row, byte } => write!(f, "{form}'s target {row} has the unknown space {byte}"),
             DatumError::NoSuchTarget { at, target } => write!(f, "{form}'s word at {at} names target {target}, which it does not list"),
@@ -141,7 +143,15 @@ impl fmt::Display for DatumError {
     }
 }
 
-impl core::error::Error for DatumError {}
+impl core::error::Error for DatumError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let DatumError::NameUtf8 { cause, .. } = self {
+            Some(cause)
+        } else {
+            None
+        }
+    }
+}
 
 /// A datum being built. Targets may be added in any order and more than once;
 /// [`Datum::seal`] sorts, merges and renumbers them. Grow the public vectors
@@ -562,7 +572,7 @@ impl<'b> DatumView<'b> {
             if text.contains(&0) {
                 return Err(DatumError::Names { why: "a C name contains NUL" });
             }
-            let name = core::str::from_utf8(text).map_err(|_| DatumError::NameWrong { symbol })?;
+            let name = core::str::from_utf8(text).map_err(|cause| DatumError::NameUtf8 { symbol, cause })?;
             if Symbol::of_name(name) != symbol {
                 return Err(DatumError::NameWrong { symbol });
             }

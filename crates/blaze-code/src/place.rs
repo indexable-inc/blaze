@@ -59,7 +59,11 @@ impl fmt::Display for PlaceError {
     }
 }
 
-impl core::error::Error for PlaceError {}
+impl core::error::Error for PlaceError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::Site(error) = self { Some(error) } else { None }
+    }
+}
 
 impl From<ImageError> for PlaceError {
     fn from(error: ImageError) -> PlaceError {

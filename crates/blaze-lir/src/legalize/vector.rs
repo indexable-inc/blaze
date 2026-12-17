@@ -458,7 +458,7 @@ impl Out<'_, '_, '_> {
         let start = self.extra_at();
         self.push_word(id);
         let Ok(count) = u32::try_from(renamed.len()) else {
-            return Err(LegalizeError::Full { table: "asm operands" });
+            return Err(LegalizeError::full("asm operands"));
         };
         self.push_word(count);
         for &value in renamed.iter() {

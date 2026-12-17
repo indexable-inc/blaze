@@ -231,13 +231,13 @@ pub(crate) fn incoming<'a>(
     }
     let mut starts = crate::guard_vec(
         (with alloc = alloc { blaze_own::cap::Vec::try_from_elem(0u32, offsets) })
-            .map_err(|_| SimplifyError::Refused { inst: 0, what: "allocating incoming edge offsets" })?,
+            .map_err(|cause| SimplifyError::allocation(0, "incoming edge offsets", cause))?,
         alloc,
     );
     let mut args = super::scratch_vec(0, alloc);
     let mut targets_only = crate::guard_vec(
         (with alloc = alloc { blaze_own::cap::Vec::try_from_elem(true, blocks) })
-            .map_err(|_| SimplifyError::Refused { inst: 0, what: "allocating incoming edge kinds" })?,
+            .map_err(|cause| SimplifyError::allocation(0, "incoming edge kinds", cause))?,
         alloc,
     );
     super::set_at(&mut targets_only, 0, false);
@@ -274,7 +274,7 @@ pub(crate) fn incoming<'a>(
             });
         }
     });
-    allocation.map_err(|_| SimplifyError::Refused { inst: 0, what: "allocating incoming edge arguments" })?;
+    allocation.map_err(|cause| SimplifyError::allocation(0, "incoming edge arguments", cause))?;
     if let Some(inst) = invalid {
         return Err(SimplifyError::Refused { inst, what: "incoming edge outside the block table" });
     }
@@ -2131,7 +2131,12 @@ mod tests {
         for index in 0..3 {
             let fail = blaze_own::testing::FailAt::at(TestHeap, index);
             let provider = blaze_own::Erased::new(&fail);
-            assert!(incoming(&view, &[true; 2], &[NONE; 2], provider.handle()).is_err());
+            assert!(matches!(
+                incoming(&view, &[true; 2], &[NONE; 2], provider.handle()),
+                Err(crate::simplify::SimplifyError::Build(crate::BuildError::Allocation {
+                    cause: blaze_own::AllocFailure::Refused { .. }, ..
+                }))
+            ));
         }
         let provider = blaze_own::Erased::new(TestHeap);
         assert!(incoming(&view, &[true], &[NONE; 2], provider.handle()).is_err());

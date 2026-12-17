@@ -2000,6 +2000,7 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
 pub enum DeltaRefusal {
     Integer { what: &'static str, error: core::num::TryFromIntError },
     GotStub { symbol: Symbol, error: ExportError },
+    Relocation { symbol: Symbol, error: ExportError },
     /// The image length or format identity does not match the baseline.
     ImageMismatch,
     /// The slot table records an interrupted patch commit.
@@ -2040,6 +2041,7 @@ impl fmt::Display for DeltaRefusal {
         match *self {
             DeltaRefusal::Integer { what, error } => write!(f, "{what}: {error}"),
             DeltaRefusal::GotStub { symbol, error } => write!(f, "GOT stub for {symbol}: {error}"),
+            DeltaRefusal::Relocation { symbol, error } => write!(f, "relocation for {symbol}: {error}"),
             DeltaRefusal::ImageMismatch => write!(f, "image length or identity does not match the baseline SlotTable"),
             DeltaRefusal::PatchInProgress => write!(f, "the baseline SlotTable records a patch commit in progress"),
             DeltaRefusal::FunctionNotInSlots { symbol } => {
@@ -2082,7 +2084,17 @@ impl fmt::Display for DeltaRefusal {
     }
 }
 
-impl core::error::Error for DeltaRefusal {}
+impl core::error::Error for DeltaRefusal {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::Integer { error, .. } = self {
+            Some(error)
+        } else if let Self::GotStub { error, .. } | Self::Relocation { error, .. } = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
 
 /// Outcome of [`export_records_par_macho_delta`] / [`export_records_macho_delta`].
 /// Release the result or its extracted bytes with the allocator used for the patch.
@@ -2132,6 +2144,7 @@ fn map_reloc_error(symbol: Symbol, err: DeltaSlotRelocError) -> DeltaRefusal {
         DeltaSlotRelocError::ImportChanged { symbol: imp } => DeltaRefusal::ImportsChanged { symbol: imp },
         DeltaSlotRelocError::DataMissing { target } => DeltaRefusal::DataLayoutChanged { target },
         DeltaSlotRelocError::TlsMissing { symbol: tls } => DeltaRefusal::TlsLayoutChanged { symbol: tls },
+        DeltaSlotRelocError::Encoding(error) => DeltaRefusal::Relocation { symbol, error },
         DeltaSlotRelocError::BadInstructionOrSite => DeltaRefusal::RelocLayoutChanged { symbol },
     }
 }
@@ -2237,8 +2250,11 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
         if !record.relro().is_empty() || record.words() != 0 || hash_record_relro(record) != meta.relro_digest {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelroNotSupported { symbol }));
         }
-        let Ok(new_len) = u64::try_from(record.code().len()) else {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
+        let new_len = match u64::try_from(record.code().len()) {
+            Ok(value) => value,
+            Err(error) => return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::Integer {
+                what: "new code length", error,
+            })),
         };
         if new_len > prev_slot.slot_cap {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::SlotOverflow {
@@ -2279,8 +2295,11 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
                 have: prev_slot.slot_cap,
             }));
         }
-        let Ok(write_len) = usize::try_from(write_len_u64) else {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
+        let write_len = match usize::try_from(write_len_u64) {
+            Ok(value) => value,
+            Err(error) => return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::Integer {
+                what: "slot write length", error,
+            })),
         };
         let Some(next_total) = total_staging.checked_add(write_len) else {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
@@ -2371,11 +2390,17 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
         let Some(relocated) = staging.get(start..end) else {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
         };
-        let Ok(bytes_offset) = u32::try_from(patch_bytes.len()) else {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+        let bytes_offset = match u32::try_from(patch_bytes.len()) {
+            Ok(value) => value,
+            Err(error) => return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::Integer {
+                what: "patch byte offset", error,
+            })),
         };
-        let Ok(bytes_len) = u32::try_from(item.write_len) else {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+        let bytes_len = match u32::try_from(item.write_len) {
+            Ok(value) => value,
+            Err(error) => return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::Integer {
+                what: "patch byte length", error,
+            })),
         };
         patch_bytes.extend_from_slice(relocated);
         patches.push(PatchedSlot::new(

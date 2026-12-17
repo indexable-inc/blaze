@@ -539,6 +539,9 @@ fn structure_tables(view: &View<'_>) -> Result {
             return Err(row("sigs", r, "a signature index beyond u32"));
         };
         let sig = view.sig(SigId(id));
+        if Conv::from_byte(sig.conv) == Some(Conv::BlazeResult) && !sig.is_blaze_result() {
+            return Err(row("sigs", r, "BlazeResult requires plain arguments and an optional GPR followed by i1 carry"));
+        }
         let mut sret = false;
         for param in sig.params {
             match ParamKind::from_byte(param.kind) {
@@ -1675,8 +1678,12 @@ fn types<A: Allocator>(
             let args = o.values();
             arguments(view, sig, args)?;
             if matches!(op, Op::TailCall | Op::TailCallIndirect) {
+                let callee = view.sig(sig);
+                let carry = Conv::BlazeResult.to_byte();
+                let lane = |p: &crate::func::ParamRec| (p.ty, p.kind, p.ext);
                 need(
-                    view.sig(sig).rets.iter().map(|it| it.ty).eq(own.rets.iter().map(|it| it.ty)),
+                    (callee.conv == carry) == (own.conv == carry)
+                        && callee.rets.iter().map(lane).eq(own.rets.iter().map(lane)),
                     "a tail call whose callee returns other than the caller",
                 )
             } else {
@@ -1902,7 +1909,7 @@ mod tests {
     use crate::{
         builder::{AsmOperand, Builder, Full, Param, RegKind, Variadic},
         flags::IntCond,
-        func::CompoundRec,
+        func::{CompoundRec, Ext},
     };
     use blaze_own::testing::TestHeap;
 
@@ -1920,6 +1927,33 @@ mod tests {
         let err = must_err(verify_in(f.view(), TestHeap));
         assert!(matches!(err.at, At::Inst { op: name, .. } if name == op.name()), "{err}");
         err
+    }
+
+    #[test]
+    fn blaze_result_requires_carry_and_matching_tail_return_abi() {
+        let mut missing = begin_void(Conv::BlazeResult);
+        missing.ret(&[]);
+        let f = must_ok(missing.finish_unverified());
+        assert!(matches!(must_err(verify_in(f.view(), TestHeap)).at, At::Row { table: "sigs", .. }));
+
+        let tag: &[Param] = &[Param::of(Ty::I1)];
+        let signed = [Param { ext: Ext::Sext, ..Param::of(Ty::I8) }, Param::of(Ty::I1)];
+        let unsigned = [Param { ext: Ext::Zext, ..Param::of(Ty::I8) }, Param::of(Ty::I1)];
+        for (caller, callee, from, to) in [
+            (Conv::BlazeResult, Conv::C, tag, tag),
+            (Conv::C, Conv::BlazeResult, tag, tag),
+            (Conv::BlazeResult, Conv::BlazeResult, &signed, &unsigned),
+        ] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let own = b.sig(caller, Variadic::No, &[], from);
+            let target = b.sig(callee, Variadic::No, &[], to);
+            b.set_signature(own);
+            let helper = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            b.tail_call(Flags::NONE, helper, target, &[]);
+            rejected_at(b, Op::TailCall);
+        }
     }
 
     #[test]

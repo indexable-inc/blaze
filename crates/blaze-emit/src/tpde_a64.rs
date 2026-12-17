@@ -84,15 +84,18 @@ const fn is_tpde_scalar_ty(ty: Ty) -> bool {
 /// Validates a function or call signature for the zero-`MFunc` TPDE streaming subset:
 /// X0..X7 carry values. A leading indirect result pointer occupies X8 independently.
 fn sig_supports_tpde(view: View<'_>, sig_id: SigId) -> bool {
-    let Some(&sig_rec) = view.sigs.get(sig_id.index()) else {
+    let Some(sig) = view.try_sig(sig_id) else {
         return false;
     };
-    if Conv::from_byte(sig_rec.conv) != Some(Conv::C) || (sig_rec.bits & SigRec::VARIADIC) != 0 {
+    let carry = sig.is_blaze_result();
+    if (Conv::from_byte(sig.conv) != Some(Conv::C) && !carry) || (sig.bits & SigRec::VARIADIC) != 0 {
         return false;
     }
-    let sig = view.sig(sig_id);
     let sret = sig.params.first().is_some_and(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret));
-    if sig.params.len() > 8 + usize::from(sret) || sig.rets.len() > 1 || (sret && !sig.rets.is_empty()) {
+    if sig.params.len() > 8 + usize::from(sret)
+        || sig.rets.len() > 1 + usize::from(carry)
+        || (sret && !sig.rets.is_empty())
+    {
         return false;
     }
     for (i, p) in sig.params.iter().enumerate() {
@@ -162,7 +165,10 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
         let op = view.op(inst);
         let Some(&ty) = view.tys.get(inst) else { return false };
         let res_ty = Ty(ty);
-        let pair = matches!(op, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow);
+        // Calls are checked against their signatures below. Only BlazeResult
+        // can produce a pair in this subset.
+        let pair = matches!(op, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+            | Op::Call | Op::CallIndirect);
         if !pair && !res_ty.is_none() && !is_tpde_scalar_ty(res_ty) {
             return false;
         }
@@ -239,7 +245,8 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
             }
             Op::Project => {
                 let source = view.op(o.value().index());
-                if !matches!(source, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow) {
+                if !matches!(source, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+                    | Op::Call | Op::CallIndirect) {
                     return false;
                 }
             }
@@ -3867,6 +3874,47 @@ mod tests {
                 );
                 assert_eq!(out.words.len(), 2);
             }
+        }
+    }
+
+    #[test]
+    fn tpde_blaze_result_captures_and_returns_dynamic_carry() {
+        use crate::enc::{Cond, cmp_imm, cset, sf};
+        use blaze_lir::builder::{Builder, Full, Param, Variadic};
+        use blaze_lir::func::{BlockKind, Conv};
+        use blaze_lir::{Flags, Ty, verify};
+
+        let alloc = Alloc::global();
+        for with_ok in [false, true] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let flag = Param::of(Ty::I1);
+            let pair = [Param::of(Ty::I8), flag];
+            let rets = if with_ok { pair.as_slice() } else { core::slice::from_ref(&flag) };
+            let ptr = Param::of(Ty::PTR);
+            let sig = b.sig(Conv::BlazeResult, Variadic::No, &[ptr, ptr], rets);
+            let target_sig = b.sig(Conv::BlazeResult, Variadic::No, &[ptr], rets);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let cold = b.param(Ty::PTR);
+            let target = b.param(Ty::PTR);
+            let result = b.call_indirect(Flags::NONE, target, target_sig, &[cold]);
+            if with_ok {
+                let ok = b.project(result, 0);
+                let tag = b.project(result, 1);
+                b.ret(&[ok, tag]);
+            } else {
+                b.ret(&[result]);
+            }
+            let f = must_ok(b.finish_checked());
+            assert!(supports_tpde_stream(f.view()));
+            let verified = must_ok(verify(f.view()));
+            let (stream, _) = must_ok(crate::opt::misel::emit_tpde_stream_a64(
+                verified, &NoNames, arm64_machine(), crate::CallMode::GotSlot, alloc,
+            ));
+            let mut words = stream.code.chunks_exact(4).map(|bytes| u32::from_le_bytes(must_ok(bytes.try_into())));
+            assert!(words.any(|word| word & !31 == sf(false, cset(0, Cond::Hs))));
+            assert!(words.any(|word| word & !(31 << 5) == sf(false, cmp_imm(0, 1))));
         }
     }
 

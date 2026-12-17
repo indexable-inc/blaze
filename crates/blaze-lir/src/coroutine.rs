@@ -1749,14 +1749,14 @@ impl<A: Allocator> Emit<'_, '_, '_, A> {
 
 enum RewriteError {
     Invalid(&'static str),
-    Allocation(blaze_own::AllocFailure),
+    Coroutine(CoroutineError),
 }
 
 impl RewriteError {
     fn at(self, inst: u32, op: Op) -> CoroutineError {
         match self {
             Self::Invalid(why) => CoroutineError::Refused { inst, op, why },
-            Self::Allocation(why) => CoroutineError::Allocation(why),
+            Self::Coroutine(error) => error,
         }
     }
 }
@@ -1769,8 +1769,9 @@ impl<A: Allocator> RewriteSink for Emit<'_, '_, '_, A> {
         if *self.fetched_in.get(crate::index(value)).ok_or(RewriteError::Invalid("invalid operand index"))? == self.current {
             self.func.extra.push(*self.fetched.get(crate::index(value)).ok_or(RewriteError::Invalid("invalid operand index"))?);
         } else {
-            let place = index_word(self.func.extra.len()).map_err(|_| RewriteError::Invalid("extra table too large"))?;
-            self.fixups.try_push((place, false)).map_err(|error| RewriteError::Allocation(error.why))?;
+            let place = index_word(self.func.extra.len()).map_err(RewriteError::Coroutine)?;
+            self.fixups.try_push((place, false))
+                .map_err(|error| RewriteError::Coroutine(CoroutineError::Allocation(error.why)))?;
             self.func.extra.push(value);
         }
         Ok(())

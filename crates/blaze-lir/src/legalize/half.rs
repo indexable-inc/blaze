@@ -108,7 +108,7 @@ impl Out<'_, '_, '_> {
             FloatOp::Fconst | FloatOp::FconstWide | FloatOp::Bitcast => return Ok(None),
         };
         self.stats.widened = self.stats.widened.checked_add(1)
-            .ok_or(LegalizeError::Full { table: "widened operations" })?;
+            .ok_or(LegalizeError::full("widened operations"))?;
         Ok(Some(value))
     }
 

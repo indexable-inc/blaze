@@ -132,7 +132,7 @@ pub enum OverlayApplyError {
         symbol: Symbol,
         at: u64,
         what: &'static str,
-        cause: Option<core::num::TryFromIntError>,
+        cause: Option<ExportError>,
     },
     RelocationFailed { symbol: Symbol, error: ExportError },
     AddressOverflow { what: &'static str },
@@ -943,10 +943,8 @@ fn plan_overlay<'a>(
             .get_mut(off..end)
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay code slice" })?;
         emit_function(entry.symbol, entry.record, exec_addr, 0, dst, &sites).map_err(|error| {
-            if let ExportError::Patch(blaze_code::image::ImageError::OutOfReach { symbol, at, what }) = error {
-                OverlayApplyError::RelocationOutOfReach { symbol, at, what, cause: None }
-            } else if let ExportError::Displacement { symbol, at, what, cause } = error {
-                OverlayApplyError::RelocationOutOfReach { symbol, at, what, cause: Some(cause) }
+            if let Some((symbol, at, what)) = error.relocation_range() {
+                OverlayApplyError::RelocationOutOfReach { symbol, at, what, cause: Some(error) }
             } else {
                 OverlayApplyError::RelocationFailed { symbol: entry.symbol, error }
             }

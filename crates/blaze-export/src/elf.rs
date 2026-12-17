@@ -1030,7 +1030,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         dynstr_at = u64_of(meta.len(), "meta offset")?;
         dynstr_len = u64_of(dynstr.len(), "DT_STRSZ")?;
         meta.extend_from_slice(&dynstr);
-        bytes::pad(&mut meta, 8).ok_or(bad_range)?;
+        bytes::pad(&mut meta, 8, bad_range,
+            |cause| ExportError::Allocation { what: "ELF metadata padding", cause })?;
         hash_at = u64_of(meta.len(), "meta offset")?;
         let total_syms = export_sym_base.checked_add(exports.len()).ok_or(bad_range)?;
         let nbucket = u32_of(exports.len().max(1), "DT_HASH nbucket")?;
@@ -1055,7 +1056,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         for &c in chains.iter() {
             bytes::u32(&mut meta, c);
         }
-        bytes::pad(&mut meta, 8).ok_or(bad_range)?;
+        bytes::pad(&mut meta, 8, bad_range,
+            |cause| ExportError::Allocation { what: "ELF metadata padding", cause })?;
     }
     let rela_at = u64_of(meta.len(), "meta offset")?;
     let got_at = laid.got_at;
@@ -1362,7 +1364,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 // Copy `.tdata` into read-only `meta` at an `align`-aligned offset so
                 // `p_vaddr % p_align == 0` and `p_offset % p_align == 0` always hold.
                 let align_usize = usize_of(align, "PT_TLS alignment")?;
-                bytes::pad(&mut meta, align_usize).ok_or(bad_range)?;
+                bytes::pad(&mut meta, align_usize, bad_range,
+                    |cause| ExportError::Allocation { what: "ELF metadata padding", cause })?;
                 let in_meta = u64_of(meta.len(), "meta offset")?;
                 let src_at = usize_of(c_tls.vaddr - m.text_at, "native .tdata offset")?;
                 let src_len = usize_of(filesz, "native .tdata length")?;
