@@ -44,6 +44,7 @@
     "Both exporter configurations can build unwind indexes independently of the native linker.",
     "blaze-native re-exports the shared API.",
     "H218 static review covered all of src/lib.rs. ELF zero-range FDEs retain their count, a zero record length terminates the walk, and Mach-O empty rows contribute no coverage. No shared atomics or process resources are present.",
-    "H264 static audit. Reviewed the full source file against origin/main, including both LEB128 readers, allocator-backed vector operations and the test heap. No workspace signature mismatches or listed Stage-0 constructs remain. No builds or tests ran."
+    "H264 static audit. Reviewed the full source file against origin/main, including both LEB128 readers, allocator-backed vector operations and the test heap. No workspace signature mismatches or listed Stage-0 constructs remain. No builds or tests ran.",
+    "H289 static audit. Verified export ELF .eh_frame_hdr bytes 01 1b 03 3b, LE 12 + 8n bytes, PC-relative pointer and sorted data-relative pairs. Shared Mach-O v1 writer uses 28-byte header, page kind 2, 511 entries per 4096-byte page and at most three personalities. Current mblaze resolves as_chunks_mut. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran."
   ]
 }

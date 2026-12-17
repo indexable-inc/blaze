@@ -96,6 +96,7 @@
     "H218 validation was limited to static inspection and ledger checks. Compilation, runtime tests and hypervisor execution remain unverified.",
     "H264 static review against origin/main found no signature mismatches with blaze-own, blaze-ids, blaze-sim or Windows blaze-sys. Replaced seven div_ceil and three is_none_or calls. No requested Stage-0 constructs remain. No builds or tests ran.",
     "H264 WHPX (#4086 P1) in crates/blaze-spawn/src/hv_windows_whpx.rs: map_guest_region reads self.vm.ram().len() at 159, ram returns self.vm.ram() at 202 and run checks the EL1 stub via self.vm.ram() at 255. The check ends before create_vcpu(0) at 262. The two ram_mut calls are in new at 122 and ram_mut at 197.",
-    "WhpxGuestMemoryVm::ram(&self) -> &[u8] and create_vcpu(&self, u32) remain unchanged in blaze-sys. All three driver callers now have &mut self and can accept exclusive VM receivers. No workspace callers of WhpxLinuxDriver needed migration. The underlying blaze-sys P1 remains open for direct VM users."
+    "WhpxGuestMemoryVm::ram(&self) -> &[u8] and create_vcpu(&self, u32) remain unchanged in blaze-sys. All three driver callers now have &mut self and can accept exclusive VM receivers. No workspace callers of WhpxLinuxDriver needed migration. The underlying blaze-sys P1 remains open for direct VM users.",
+    "H289 static audit. Verified local BZRP LE u16 v1, tags 1..7, status 1/2, LE u32 ring framing, 1 MiB cap and exact reads. Checked ELF64 LE ET_DYN 3, AArch64 183, 64/56-byte headers and 64 KiB alignment against export. The resolver and C99 emitter handle repeat_n. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran."
   ]
 }

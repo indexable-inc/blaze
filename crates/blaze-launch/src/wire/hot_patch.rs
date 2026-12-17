@@ -288,7 +288,7 @@ impl HotPatchUp {
         from.key("ph")?;
         let said = from.uint()?;
         if said != u64::from(HOT_PATCH_SCHEMA) {
-            return Err(WireError::RunSchema { said });
+            return Err(WireError::HotPatchSchema { said });
         }
         from.key("body")?;
         from.map(1, "a hot-patch body, a map of one variant")?;

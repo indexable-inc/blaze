@@ -32,6 +32,17 @@ const CANNOT_RUN: i32 = 127;
 /// The process's standard error: the launcher's one channel, as a loader's.
 const STDERR: Fd = Fd::new(2);
 
+#[cfg(target_os = "linux")]
+const PROC_SELF_EXE: &CStr = match CStr::from_bytes_with_nul(b"/proc/self/exe\0") {
+    Ok(path) => path,
+    Err(_) => panic!("invalid procfs executable path"),
+};
+
+const LAUNCH_FD_ENV: &CStr = match CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_FD\0") {
+    Ok(name) => name,
+    Err(_) => panic!("invalid launch fd variable"),
+};
+
 /// The guest policy is already active at startup. Read only the launch protocol directly,
 /// then remove it before user code runs, without granting the guest env or env-write.
 ///
@@ -219,7 +230,7 @@ fn launcher_path() -> std::io::Result<PathBuf> {
     {
         let mut buf = [0u8; 4096];
         let len = retry_intr(|| {
-            blaze_sys::posix::io::readlink(blaze_sys::Path::new(c"/proc/self/exe"), &mut buf)
+            blaze_sys::posix::io::readlink(blaze_sys::Path::new(PROC_SELF_EXE), &mut buf)
                 .map(|exe| exe.len())
         })
         .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
@@ -464,14 +475,14 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
 
     let mut args: Vec<CString> = Vec::new();
     args.push(blaze_c.clone());
-    args.push(c"jit-exec".to_owned());
-    args.push(c"--exe".to_owned());
+    args.push(to_cstr("subcommand", b"jit-exec".to_vec()));
+    args.push(to_cstr("executable flag", b"--exe".to_vec()));
     args.push(exe_c);
-    args.push(c"--arg0".to_owned());
+    args.push(to_cstr("argv[0] flag", b"--arg0".to_vec()));
     args.push(arg0_c);
-    args.push(c"--manifest".to_owned());
+    args.push(to_cstr("manifest flag", b"--manifest".to_vec()));
     args.push(manifest_c);
-    args.push(c"--".to_owned());
+    args.push(to_cstr("argument separator", b"--".to_vec()));
     for (idx, arg) in raw_args.enumerate() {
         args.push(to_cstr(&format!("argument {}", idx + 1), arg.into_vec()));
     }
@@ -1575,7 +1586,7 @@ fn read_bundle(
     // A package upgrade may already have replaced or unlinked the pathname.
     // Linux keeps the running executable available through procfs.
     #[cfg(target_os = "linux")]
-    let path = blaze_sys::Path::new(c"/proc/self/exe");
+    let path = blaze_sys::Path::new(PROC_SELF_EXE);
     #[cfg(target_os = "macos")]
     let mut path = [0u8; 4096];
     #[cfg(target_os = "macos")]
@@ -1732,7 +1743,7 @@ pub(crate) fn main() {
     // sidecar-launched helper must discard ambient image coordinates.
     let (fd, image, digest) = unsafe {
         (
-            take_launch_var(c"BLAZE_LAUNCH_FD"),
+            take_launch_var(LAUNCH_FD_ENV),
             take_launch_var(blaze_launch::WARM_BOOT_IMAGE_ENV_C),
             take_launch_var(blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV_C),
         )

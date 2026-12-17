@@ -506,7 +506,7 @@ mod tests {
     // ghostty graphics_unicode.zig:870 "unicode diacritic sorted"
     #[test]
     fn unicode_diacritic_sorted() {
-        assert!(DIACRITICS.is_sorted());
+        assert!(DIACRITICS.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
     // ghostty graphics_unicode.zig:880 "unicode diacritic"
