@@ -33,7 +33,7 @@ use super::{
     SimplifyError,
     alias::provably_noalias_bases,
     dce::{
-        Item, NONE, ValFixup, copy_remapped_with_fixups, each, filled, for_each_use,
+        Item, NONE, ValFixup, copy_remapped_with_fixups, each, for_each_use,
         clear_code_columns, push_bin, push_br, push_icmp, push_iconst, push_inst,
     },
     at, set_at, to_idx, to_u32, trunc_u32,
@@ -510,7 +510,7 @@ fn copy_redirected_preheader_term<A: Allocator>(
 // CFG, Dominators, & Counted Natural Loop Discovery
 // ---------------------------------------------------------------------------
 
-struct CountedLoop<A: Allocator> {
+struct CountedLoop<'a> {
     header: u32,
     latch: u32,
     preheader: u32,
@@ -521,12 +521,12 @@ struct CountedLoop<A: Allocator> {
     iv_ty: Ty,
     bound: u32,
     is_signed: bool,
-    pre_args: Vec<u32, A>,
-    back_args: Vec<u32, A>,
-    exit_args: Vec<u32, A>,
-    skip_args: Vec<u32, A>,
-    in_loop: Vec<bool, A>,
-    members: Vec<u32, A>,
+    pre_args: crate::GuardedVec<'a, u32>,
+    back_args: crate::GuardedVec<'a, u32>,
+    exit_args: crate::GuardedVec<'a, u32>,
+    skip_args: crate::GuardedVec<'a, u32>,
+    in_loop: crate::GuardedVec<'a, bool>,
+    members: crate::GuardedVec<'a, u32>,
 }
 
 #[inline]
@@ -634,24 +634,24 @@ fn preheader_guards_positive(
 
 /// Discovers all single-latch, single-preheader counted natural loops `[0, bound)` (step `+1`)
 /// in `view`, supporting both `HeaderBody` and rotated (`SingleBlock` or multi-block) shapes.
-fn discover_counted_loops<A: Allocator + Copy>(
+fn discover_counted_loops<'a, A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
-    alloc: A,
-) -> (Vec<CountedLoop<A>, A>, Vec<(u32, u32), A>) {
-    let mut back_latches = Vec::new_in(alloc);
+    cfg: &CfgInfo<'a, A>,
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> (crate::GuardedVec<'a, CountedLoop<'a>>, crate::GuardedVec<'a, (u32, u32)>) {
+    let mut back_latches = super::scratch_vec(0, wave_alloc);
     let blocks = view.blocks();
-    let mut all_natural_loops: Vec<(u32, u32), A> = Vec::new_in(alloc);
-    let mut counted: Vec<CountedLoop<A>, A> = Vec::new_in(alloc);
+    let mut all_natural_loops = super::scratch_vec(0, wave_alloc);
+    let mut counted = super::scratch_vec(0, wave_alloc);
 
     for h in 1..blocks {
         let header = to_u32(h);
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let preheader = cfg.loop_entries(header, &mut back_latches);
-        for &latch in &back_latches {
-            all_natural_loops.push((header, latch));
+        let preheader = cfg.loop_entries(header, &mut back_latches, wave_alloc);
+        for &latch in back_latches.iter() {
+            with alloc = wave_alloc { all_natural_loops.push((header, latch)) };
         }
         let Some(preheader) = preheader else {
             continue;
@@ -660,7 +660,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
             continue;
         }
         let latch = at(&back_latches, 0);
-        let Some((in_loop, members)) = cfg.loop_members(header, &back_latches, alloc) else {
+        let Some((in_loop, members)) = cfg.loop_members(header, &back_latches, wave_alloc) else {
             continue;
         };
 
@@ -669,17 +669,17 @@ fn discover_counted_loops<A: Allocator + Copy>(
             continue;
         }
 
-        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), alloc) else {
+        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), wave_alloc) else {
             continue;
         };
 
         // Determine loop shape: `HeaderBody` (`latch` jumps to `header` or is a collapsed inner
         // `Br` whose other arm stays inside `in_loop`) or `Rotated` (`latch` ends in an exit `Br`).
         if let Some(back_args) =
-            read_pretested_back_edge_to_header(view, latch, header, h_params.len(), &in_loop, alloc)
+            read_pretested_back_edge_to_header(view, latch, header, h_params.len(), &in_loop, wave_alloc)
         {
             // Pre-tested loop (`HeaderBody` / multi-block with header test).
-            let Some(h_br) = read_loop_exit(view, header, &in_loop, alloc) else {
+            let Some(h_br) = read_loop_exit(view, header, &in_loop, wave_alloc) else {
                 continue;
             };
             let stay_is_then = h_br.stay_is_then;
@@ -691,7 +691,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
             // outer loop's header branch after jump-threading collapses forwarding preheaders).
             let skip_args = match pre_br_skip {
                 Some((_, _, skip_blk, sa)) if skip_blk == exit => sa,
-                Some(_) | None => Vec::new_in(alloc),
+                Some(_) | None => super::scratch_vec(0, wave_alloc),
             };
 
             // Identify primary IV `0..bound` stepping by `+1`.
@@ -721,7 +721,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
             let Some((iv_pos, iv_ty, bound, is_signed)) = found else {
                 continue;
             };
-            counted.push(CountedLoop {
+            with alloc = wave_alloc { counted.push(CountedLoop {
                 header,
                 latch,
                 preheader,
@@ -738,8 +738,8 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 skip_args,
                 in_loop,
                 members,
-            });
-        } else if let Some(l_br) = read_loop_exit(view, latch, &in_loop, alloc) {
+            }) };
+        } else if let Some(l_br) = read_loop_exit(view, latch, &in_loop, wave_alloc) {
             // Post-tested / rotated loop (single block or multiple blocks with a latch test).
             if l_br.stay != header || l_br.stay_args.len() != h_params.len() {
                 continue;
@@ -789,11 +789,11 @@ fn discover_counted_loops<A: Allocator + Copy>(
                     if !positive_const_bound(view, bound, is_signed) {
                         continue;
                     }
-                    Vec::new_in(alloc)
+                    super::scratch_vec(0, wave_alloc)
                 }
             };
 
-            counted.push(CountedLoop {
+            with alloc = wave_alloc { counted.push(CountedLoop {
                 header,
                 latch,
                 preheader,
@@ -810,7 +810,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 skip_args,
                 in_loop,
                 members,
-            });
+            }) };
         }
     }
 
@@ -1102,8 +1102,8 @@ struct AffinePtr {
     off: AffineInt,
 }
 
-struct NestRef<'a, A: Allocator> {
-    loops: [&'a CountedLoop<A>; 3],
+struct NestRef<'a, 'scratch> {
+    loops: [&'a CountedLoop<'scratch>; 3],
     in_outer: &'a [bool],
     inst_block: &'a [u32],
 }
@@ -1167,7 +1167,7 @@ fn eval_outside_stride(
 
 /// Checks if `val` is a loop-carried auxiliary linear integer IV on loop `axis` (`init == 0`,
 /// `back == Add(param, inv_step)`), returning its step `StrideTerm`.
-fn match_aux_int_iv<A: Allocator>(view: &View<'_>, val: u32, nest: &NestRef<'_, A>) -> Option<(usize, StrideTerm)> {
+fn match_aux_int_iv(view: &View<'_>, val: u32, nest: &NestRef<'_, '_>) -> Option<(usize, StrideTerm)> {
     for (axis, lp) in nest.loops.iter().enumerate() {
         let hp = view.params(Block(lp.header));
         let vi = to_idx(val);
@@ -1218,7 +1218,7 @@ enum AffFrame {
 }
 
 /// Evaluates an integer SSA expression iteratively as an affine function of `(iv0, iv1, iv2)`.
-fn eval_affine_int<A: Allocator>(view: &View<'_>, root: u32, nest: &NestRef<'_, A>) -> AffineInt {
+fn eval_affine_int(view: &View<'_>, root: u32, nest: &NestRef<'_, '_>) -> AffineInt {
     let mut frames = [AffFrame::Empty; 24];
     let mut sp = 0usize;
     let mut cur = root;
@@ -1376,11 +1376,11 @@ fn eval_affine_int<A: Allocator>(view: &View<'_>, root: u32, nest: &NestRef<'_, 
 }
 
 /// Evaluates a pointer expression `ptr + mem_off` iteratively into `(base_outside_L0, byte_affine)`.
-fn eval_affine_ptr<A: Allocator>(
+fn eval_affine_ptr(
     view: &View<'_>,
     mut ptr: u32,
     mem_off: i32,
-    nest: &NestRef<'_, A>,
+    nest: &NestRef<'_, '_>,
 ) -> Option<AffinePtr> {
     let mut acc = AffineInt::from_const(i64::from(mem_off));
     for _ in 0..16 {
@@ -1527,7 +1527,7 @@ impl GemmElem {
 
 }
 
-struct GemmKernel<A: Allocator> {
+struct GemmKernel<'a> {
     elem: GemmElem,
     a_ptr: u32,
     a_const_off: i64,
@@ -1553,29 +1553,29 @@ struct GemmKernel<A: Allocator> {
     outer_preheader: u32,
     outer_header: u32,
     outer_exit: u32,
-    outer_pre_args: Vec<u32, A>,
-    outer_exit_args: Vec<u32, A>,
+    outer_pre_args: &'a [u32],
+    outer_exit_args: &'a [u32],
 }
 
 /// Index headers and cross-block uses once. A counted loop has exactly one
 /// back edge, so a count of one excludes every other natural loop.
-struct LoopIndex<A: Allocator> {
-    descendants: Vec<[Option<usize>; 3], A>,
-    back_edges: Vec<usize, A>,
-    first_use: Vec<Option<usize>, A>,
-    uses: Vec<(u32, Option<usize>), A>,
+struct LoopIndex<'a> {
+    descendants: crate::GuardedVec<'a, [Option<usize>; 3]>,
+    back_edges: crate::GuardedVec<'a, usize>,
+    first_use: crate::GuardedVec<'a, Option<usize>>,
+    uses: crate::GuardedVec<'a, (u32, Option<usize>)>,
 }
 
-impl<A: Allocator + Copy> LoopIndex<A> {
-    fn build(
+impl<'a> LoopIndex<'a> {
+    fn build<A: Allocator + Copy>(
         view: &View<'_>,
-        cfg: &CfgInfo<A>,
-        counted: &[CountedLoop<A>],
+        cfg: &CfgInfo<'_, A>,
+        counted: &[CountedLoop<'_>],
         natural: &[(u32, u32)],
-        alloc: A,
+        wave_alloc: blaze_own::Alloc<'a>,
     ) -> Self {
-        let mut headers = filled(view.blocks(), None, &alloc);
-        let mut back_edges = filled(view.blocks(), 0usize, &alloc);
+        let mut headers = super::scratch_filled(view.blocks(), None, wave_alloc);
+        let mut back_edges = super::scratch_filled(view.blocks(), 0usize, wave_alloc);
         for (idx, lp) in counted.iter().enumerate() {
             set_at(&mut headers, to_idx(lp.header), Some(idx));
         }
@@ -1585,12 +1585,12 @@ impl<A: Allocator + Copy> LoopIndex<A> {
         }
         // Count all natural back edges, but retain only the three possible
         // nested headers (middle, inner, and optional zeroing sibling).
-        let mut descendants = Vec::new_in(alloc);
-        let mut subtree_edges = filled(view.blocks(), 0usize, &alloc);
+        let mut descendants = super::scratch_vec(0, wave_alloc);
+        let mut subtree_edges = super::scratch_filled(view.blocks(), 0usize, wave_alloc);
         for lp in counted {
             let mut nested: [Option<usize>; 3] = [None; 3];
             let mut edges = 0;
-            for &b in &lp.members {
+            for &b in lp.members.iter() {
                 if b != lp.header {
                     if let Some(child) = at(&headers, to_idx(b)) {
                         if let Some(slot) = nested.iter_mut().find(|slot| slot.is_none()) {
@@ -1600,11 +1600,11 @@ impl<A: Allocator + Copy> LoopIndex<A> {
                 }
                 edges += at(&back_edges, to_idx(b));
             }
-            descendants.push(nested);
+            with alloc = wave_alloc { descendants.push(nested) };
             set_at(&mut subtree_edges, to_idx(lp.header), edges);
         }
-        let mut first_use = filled(view.blocks(), None, &alloc);
-        let mut uses = Vec::new_in(alloc);
+        let mut first_use = super::scratch_filled(view.blocks(), None, wave_alloc);
+        let mut uses = super::scratch_vec(0, wave_alloc);
         for inst in 0..view.len() {
             let user = at(&cfg.inst_block, inst);
             for_each_use(view, inst, |v| {
@@ -1612,18 +1612,18 @@ impl<A: Allocator + Copy> LoopIndex<A> {
                 if def != to_idx(user) {
                     let next = at(&first_use, def);
                     set_at(&mut first_use, def, Some(uses.len()));
-                    uses.push((user, next));
+                    with alloc = wave_alloc { uses.push((user, next)) };
                 }
             });
         }
         Self { descendants, back_edges: subtree_edges, first_use, uses }
     }
 
-    fn closed(&self, lp: &CountedLoop<A>, expected_edges: usize) -> bool {
+    fn closed(&self, lp: &CountedLoop<'_>, expected_edges: usize) -> bool {
         if at(&self.back_edges, to_idx(lp.header)) != expected_edges {
             return false;
         }
-        for &b in &lp.members {
+        for &b in lp.members.iter() {
             let mut link = at(&self.first_use, to_idx(b));
             while let Some(i) = link {
                 let (user, next) = at(&self.uses, i);
@@ -1657,12 +1657,12 @@ fn same_dim_stride(view: &View<'_>, a: DimStride, b: DimStride) -> bool {
 /// outside-defined arguments matching `L0.exit_args`.
 fn verify_nest_cfg<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
-    l0: &CountedLoop<A>,
-    l1: &CountedLoop<A>,
-    l2: &CountedLoop<A>,
-    l_zero: Option<&CountedLoop<A>>,
-    index: &LoopIndex<A>,
+    cfg: &CfgInfo<'_, A>,
+    l0: &CountedLoop<'_>,
+    l1: &CountedLoop<'_>,
+    l2: &CountedLoop<'_>,
+    l_zero: Option<&CountedLoop<'_>>,
+    index: &LoopIndex<'_>,
 ) -> bool {
     // Check exact membership only for selected candidates.
     if !index.closed(l0, if l_zero.is_some() { 4 } else { 3 })
@@ -1748,7 +1748,7 @@ fn verify_nest_cfg<A: Allocator + Copy>(
 
     // 6. Verify every block inside L0 only uses approved terminators and never jumps outside L0
     //    except to `l0.exit`.
-    for &b32 in &l0.members {
+    for &b32 in l0.members.iter() {
         if view.block_kind(Block(b32)) != BlockKind::Normal {
             return false;
         }
@@ -1791,7 +1791,7 @@ fn verify_nest_cfg<A: Allocator + Copy>(
 
     // 7. No SSA value defined inside L0 may be used outside L0 (ensures L0's only observable
     //    effect is writing matrix C in memory).
-    for &arg in &l0.exit_args {
+    for &arg in l0.exit_args.iter() {
         if at(&l0.in_loop, to_idx(at(&cfg.inst_block, to_idx(arg)))) {
             return false;
         }
@@ -2093,14 +2093,14 @@ fn extract_gemm_input_loads(
 /// Attempts to recognize a triple-nested GEMM kernel rooted at `outer_idx` among `counted` loops
 /// (including an optional preceding sibling row-zero-init loop `for j in 0..N { C[i*ldc+j] = 0 }`
 /// inside `outer`, which turns the nest into an overwrite GEMM `C = A * B` with `flags = 0`).
-fn detect_gemm_nest<A: Allocator + Copy>(
+fn detect_gemm_nest<'a, A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
-    counted: &[CountedLoop<A>],
-    index: &LoopIndex<A>,
+    cfg: &CfgInfo<'_, A>,
+    counted: &'a [CountedLoop<'_>],
+    index: &LoopIndex<'_>,
     outer_idx: usize,
     alloc: A,
-) -> Option<GemmKernel<A>> {
+) -> Option<GemmKernel<'a>> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let l0 = counted.get(outer_idx)?;
@@ -2159,15 +2159,9 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     }
 
     // Scan every instruction in `l0`: collect all loads & stores and reject any other side effect.
-    let mut loads = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    let mut stores = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    for &b32 in &l0.members {
+    let mut loads = super::scratch_vec::<u32>(0, wave_alloc);
+    let mut stores = super::scratch_vec::<u32>(0, wave_alloc);
+    for &b32 in l0.members.iter() {
         for inst in view.block(Block(b32)) {
             let op = view.op(inst);
             if matches!(op, Op::Load | Op::Store) {
@@ -2390,7 +2384,7 @@ fn detect_gemm_nest<A: Allocator + Copy>(
         }
     }
 
-    let loop_at = |ax: usize| -> &CountedLoop<A> {
+    let loop_at = |ax: usize| -> &CountedLoop<'_> {
         if ax == 0 {
             l0
         } else if ax == 1 {
@@ -2476,8 +2470,8 @@ fn detect_gemm_nest<A: Allocator + Copy>(
         outer_preheader: l0.preheader,
         outer_header: l0.header,
         outer_exit: l0.exit,
-        outer_pre_args: Vec::from_slice_in(&l0.pre_args, alloc),
-        outer_exit_args: Vec::from_slice_in(&l0.exit_args, alloc),
+        outer_pre_args: l0.pre_args.as_slice(),
+        outer_exit_args: l0.exit_args.as_slice(),
     })
 }
 
@@ -2566,7 +2560,7 @@ fn emit_mac<A: Allocator>(
 /// Path B (universal 4x16 NEON register-blocked micro-kernel) for a single `GemmKernel`.
 fn emit_gemm_lowered<A: Allocator + Copy>(
     view: &View<'_>,
-    kernel: &GemmKernel<A>,
+    kernel: &GemmKernel<'_>,
     opts: GemmOpts,
     plan: LowerPlan,
     val_map: &[u32],
@@ -2589,18 +2583,12 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
     let min_sme2 = opts.min_sme2_dim.max(1);
     let needs_alias = plan.check_ca || plan.check_cb;
 
-    let mut pre_args_new = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(kernel.outer_pre_args.len()) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    for &a in &kernel.outer_pre_args {
+    let mut pre_args_new = super::scratch_vec::<u32>(kernel.outer_pre_args.len(), wave_alloc);
+    for &a in kernel.outer_pre_args {
         with alloc = wave_alloc { pre_args_new.push(at(val_map, to_idx(a))) };
     }
-    let mut exit_args_new = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(kernel.outer_exit_args.len()) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    for &a in &kernel.outer_exit_args {
+    let mut exit_args_new = super::scratch_vec::<u32>(kernel.outer_exit_args.len(), wave_alloc);
+    for &a in kernel.outer_exit_args {
         with alloc = wave_alloc { exit_args_new.push(at(val_map, to_idx(a))) };
     }
 
@@ -2692,7 +2680,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
     let after_dim_target = if needs_alias { alias_guard_blk } else { after_alias_target };
 
     // --- Block: `dim_guard_blk` (cheap minimum-dimension + signed + overflow guard) ---
-    let _ = begin_block(func, BlockKind::Normal);
+    begin_block(func, BlockKind::Normal);
 
     let a_base = emit_ptr_with_const_off(func, at(val_map, to_idx(kernel.a_ptr)), kernel.a_const_off);
     let b_base = emit_ptr_with_const_off(func, at(val_map, to_idx(kernel.b_ptr)), kernel.b_const_off);
@@ -2762,7 +2750,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
 
     // --- Optional Block: `alias_guard_blk` (wraparound-safe `C` vs `A` and `C` vs `B` checks) ---
     if needs_alias {
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let c_shift = kernel.elem.acc_shift();
         let in_shift = kernel.elem.input_shift();
         let c_sh_v = push_iconst(func, Ty::I64, u64::from(c_shift));
@@ -2823,7 +2811,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
     // --- Path A: Hardware Auto-SME2 Intrinsic (`[sme2_check_blk] + sme2_call_blk`) ---
     if plan.emit_sme2 {
         if plan.emit_neon {
-            let _ = begin_block(func, BlockKind::Normal);
+            begin_block(func, BlockKind::Normal);
             let k_min_mn = push_iconst(func, Ty::I64, min_sme2);
             let k_min_k = push_iconst(func, Ty::I64, 4);
             let ok_m = push_icmp(func, IntCond::Uge, m64, k_min_mn);
@@ -2834,11 +2822,11 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
             push_br(func, ok_sme2, sme2_call_blk, &[], neon_guard_blk, &[]);
         }
 
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let intr_name = kernel.elem.sme2_intrinsic().unwrap_or(SME2_GEMM_F32_INTRINSIC);
         let intr_id = ensure_sme2_intrinsic(func, intr_name);
         let flags_val = push_iconst(func, Ty::I64, u64::from(kernel.is_accumulate_into_c));
-        let _ = push_target_intrinsic(func, intr_id, &[c_base, a_base, b_base, m64, n64, k64, flags_val]);
+        push_target_intrinsic(func, intr_id, &[c_base, a_base, b_base, m64, n64, k64, flags_val]);
         push_jump(func, kernel.outer_exit, &exit_args_new);
     }
 
@@ -2846,7 +2834,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
     if plan.emit_neon {
         // 0. Optional `neon_guard_blk` (when SME2 path precedes NEON): verify `m >= 4 && n >= n_step && k >= 1`.
         if plan.emit_sme2 {
-            let _ = begin_block(func, BlockKind::Normal);
+            begin_block(func, BlockKind::Normal);
             let k_4_g = push_iconst(func, Ty::I64, 4);
             let k_nstep_g = push_iconst(func, Ty::I64, n_step);
             let k_1_g = push_iconst(func, Ty::I64, 1);
@@ -2859,7 +2847,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         }
 
         // 1. `neon_pre_blk`: precompute all byte strides, tile bounds, and zero constants once.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let sh_e = push_iconst(func, Ty::I64, u64::from(elem_shift));
         let sh_1 = push_iconst(func, Ty::I64, 1);
         let sh_2 = push_iconst(func, Ty::I64, 2);
@@ -2900,7 +2888,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         push_jump(func, i_main_head_blk, &[k_0, a_base, c_base]);
 
         // 2. `i_main_head_blk(i, a_i0, c_i0)`: 4 rows `[i, i + 4)`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let i_iv = push_param(func, Ty::I64);
         let a_i0 = push_param(func, Ty::PTR);
         let c_i0 = push_param(func, Ty::PTR);
@@ -2914,7 +2902,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         push_jump(func, j_main_head_blk, &[b_base, c_i0, c_i1, c_i2, c_i3]);
 
         // 3. `j_main_head_blk(b_j, c_j0, c_j1, c_j2, c_j3)`: load or zero-init 16 vector accumulators.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let b_j = push_param(func, Ty::PTR);
         let c_j0 = push_param(func, Ty::PTR);
         let c_j1 = push_param(func, Ty::PTR);
@@ -2922,10 +2910,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         let c_j3 = push_param(func, Ty::PTR);
         let c_j_ptrs = [c_j0, c_j1, c_j2, c_j3];
 
-        let mut k_init_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(5 + 16) },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
+        let mut k_init_args = super::scratch_vec::<u32>(5 + 16, wave_alloc);
         with alloc = wave_alloc { k_init_args.push(a_i0) };
         with alloc = wave_alloc { k_init_args.push(a_i1) };
         with alloc = wave_alloc { k_init_args.push(a_i2) };
@@ -2945,7 +2930,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
 
         // 4. `k_main_loop_blk`: THE 4x16 REGISTER-BLOCKED HOT INNER LOOP!
         //    21 params: `pa0..pa3, pb` + 16 vector accumulators `c[r][u]`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let pa0 = push_param(func, Ty::PTR);
         let pa1 = push_param(func, Ty::PTR);
         let pa2 = push_param(func, Ty::PTR);
@@ -2985,10 +2970,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         let pa3_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, pa3, k_elem_bytes);
         let pb_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, pb, ldb_bytes);
 
-        let mut k_back_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(5 + 16) },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
+        let mut k_back_args = super::scratch_vec::<u32>(5 + 16, wave_alloc);
         with alloc = wave_alloc { k_back_args.push(pa0_next) };
         with alloc = wave_alloc { k_back_args.push(pa1_next) };
         with alloc = wave_alloc { k_back_args.push(pa2_next) };
@@ -3001,7 +2983,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         push_br(func, keep_k, k_main_loop_blk, &k_back_args, j_main_store_blk, &c_next);
 
         // 5. `j_main_store_blk`: store all 16 vector accumulators back to `C` and advance `j += 64B`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let mut c_fin = [NONE; 16];
         for idx in 0..16 {
             set_at(&mut c_fin, idx, push_param(func, vec_ty));
@@ -3009,7 +2991,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         for (r, &c_ptr_r) in c_j_ptrs.iter().enumerate() {
             for u in 0..4usize {
                 let off_i32 = i32::try_from(u * 16).unwrap_or(0);
-                let _ = push_store(func, at(&c_fin, r * 4 + u), c_ptr_r, off_i32);
+                push_store(func, at(&c_fin, r * 4 + u), c_ptr_r, off_i32);
             }
         }
         let b_j_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, b_j, k_64);
@@ -3022,7 +3004,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         push_br(func, keep_j, j_main_head_blk, &next_j_args, i_main_jtail_chk_blk, &next_j_args);
 
         // 6. `i_main_jtail_chk_blk`: branch to 4-row scalar `j`-tail if `n_main < N`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let b_jt_start = push_param(func, Ty::PTR);
         let c_jt0_start = push_param(func, Ty::PTR);
         let c_jt1_start = push_param(func, Ty::PTR);
@@ -3038,7 +3020,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         );
 
         // 7. `j_tail_head_blk`: 4 rows x 1 column scalar `j`-tail.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let j_t = push_param(func, Ty::I64);
         let b_jt = push_param(func, Ty::PTR);
         let c_jt0 = push_param(func, Ty::PTR);
@@ -3058,7 +3040,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         push_jump(func, k_jtail_loop_blk, &[a_i0, a_i1, a_i2, a_i3, b_jt, s0_0, s1_0, s2_0, s3_0]);
 
         // 8. `k_jtail_loop_blk`: scalar k-loop for 4 rows x 1 tail column.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let t_pa0 = push_param(func, Ty::PTR);
         let t_pa1 = push_param(func, Ty::PTR);
         let t_pa2 = push_param(func, Ty::PTR);
@@ -3095,15 +3077,15 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         );
 
         // 9. `j_tail_store_blk`: store 4 tail scalars and advance `j += 1`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let f_s0 = push_param(func, elem_ty);
         let f_s1 = push_param(func, elem_ty);
         let f_s2 = push_param(func, elem_ty);
         let f_s3 = push_param(func, elem_ty);
-        let _ = push_store(func, f_s0, c_jt0, 0);
-        let _ = push_store(func, f_s1, c_jt1, 0);
-        let _ = push_store(func, f_s2, c_jt2, 0);
-        let _ = push_store(func, f_s3, c_jt3, 0);
+        push_store(func, f_s0, c_jt0, 0);
+        push_store(func, f_s1, c_jt1, 0);
+        push_store(func, f_s2, c_jt2, 0);
+        push_store(func, f_s3, c_jt3, 0);
         let j_t_n = push_bin(func, Op::Add, Flags::NONE, Ty::I64, j_t, k_1);
         let b_jt_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, b_jt, k_elem_bytes);
         let c_jt0_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, c_jt0, k_elem_bytes);
@@ -3121,7 +3103,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         );
 
         // 10. `i_main_latch_blk`: advance `i += 4`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let i_next = push_bin(func, Op::Add, Flags::NONE, Ty::I64, i_iv, k_4);
         let a_i0_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, a_i0, lda_bytes_4);
         let c_i0_next = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, c_i0, ldc_bytes_4);
@@ -3136,7 +3118,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         );
 
         // 11. `i_tail_chk_blk`: branch to remaining `m % 4` scalar rows or exit.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let i_rem_start = push_param(func, Ty::I64);
         let a_rem_start = push_param(func, Ty::PTR);
         let c_rem_start = push_param(func, Ty::PTR);
@@ -3150,7 +3132,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         );
 
         // 12. `i_tail_head_blk(ir, a_ir, c_ir)`: 1 row of `i in m_main..M`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let ir = push_param(func, Ty::I64);
         let a_ir = push_param(func, Ty::PTR);
         let c_ir = push_param(func, Ty::PTR);
@@ -3158,7 +3140,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         push_jump(func, j_itail_head_blk, &[k_0, b_base, c_ir]);
 
         // 13. `j_itail_head_blk(jr, b_jr, c_jr)`: 1 column of `j in 0..N` for row `ir`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let jr = push_param(func, Ty::I64);
         let b_jr = push_param(func, Ty::PTR);
         let c_jr = push_param(func, Ty::PTR);
@@ -3170,7 +3152,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         push_jump(func, k_itail_loop_blk, &[a_ir, b_jr, sr_0]);
 
         // 14. `k_itail_loop_blk(pa, pb, sr)`: scalar k-loop for row `ir`, col `jr`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let r_pa = push_param(func, Ty::PTR);
         let r_pb = push_param(func, Ty::PTR);
         let r_s = push_param(func, elem_ty);
@@ -3190,9 +3172,9 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         );
 
         // 15. `j_itail_store_blk(sr_fin)`: store `C[ir, jr]` and advance `jr += 1`.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let sr_fin = push_param(func, elem_ty);
-        let _ = push_store(func, sr_fin, c_jr, 0);
+        push_store(func, sr_fin, c_jr, 0);
         let jr_n = push_bin(func, Op::Add, Flags::NONE, Ty::I64, jr, k_1);
         let b_jr_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, b_jr, k_elem_bytes);
         let c_jr_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, c_jr, k_elem_bytes);
@@ -3200,7 +3182,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         push_br(func, keep_rj, j_itail_head_blk, &[jr_n, b_jr_n, c_jr_n], i_tail_latch_blk, &[]);
 
         // 16. `i_tail_latch_blk`: advance `ir += 1` or exit.
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let ir_n = push_bin(func, Op::Add, Flags::NONE, Ty::I64, ir, k_1);
         let a_ir_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, a_ir, lda_bytes);
         let c_ir_n = push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, c_ir, ldc_bytes);
@@ -3231,7 +3213,7 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
 /// Recognized 1D `f32` affine+ReLU epilogue loop:
 /// `for i in 0..len { out[i] = max(0.0f32, src[i] * scale + bias[i]); }` (supporting both
 /// in-place `out == src` and disjoint `out != src`).
-struct EpilogueKernel<A: Allocator> {
+struct EpilogueKernel<'a> {
     out_ptr: u32,
     out_const_off: i64,
     src_ptr: u32,
@@ -3247,8 +3229,8 @@ struct EpilogueKernel<A: Allocator> {
     preheader: u32,
     header: u32,
     exit: u32,
-    pre_args: Vec<u32, A>,
-    exit_args: Vec<u32, A>,
+    pre_args: &'a [u32],
+    exit_args: &'a [u32],
 }
 
 #[derive(Clone, Copy)]
@@ -3324,14 +3306,14 @@ fn match_f32_relu(view: &View<'_>, val: u32) -> Option<u32> {
 }
 
 /// Attempts to recognize a single-level counted `f32` affine+ReLU epilogue loop at `counted[idx]`.
-fn detect_epilogue_loop<A: Allocator + Copy>(
+fn detect_epilogue_loop<'a, A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
-    counted: &[CountedLoop<A>],
-    index: &LoopIndex<A>,
+    cfg: &CfgInfo<'_, A>,
+    counted: &'a [CountedLoop<'_>],
+    index: &LoopIndex<'_>,
     idx: usize,
     alloc: A,
-) -> Option<EpilogueKernel<A>> {
+) -> Option<EpilogueKernel<'a>> {
     let lp = counted.get(idx)?;
 
     // 1. Canonical single-level loop shape (1 block if rotated, 2 if HeaderBody), no inner loops.
@@ -3355,13 +3337,13 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
     if at(&lp.in_loop, to_idx(bound_blk)) || !cfg.dominates(bound_blk, lp.preheader) {
         return None;
     }
-    for &arg in &lp.exit_args {
+    for &arg in lp.exit_args.iter() {
         let ab = at(&cfg.inst_block, to_idx(arg));
         if at(&lp.in_loop, to_idx(ab)) || !cfg.dominates(ab, lp.preheader) {
             return None;
         }
     }
-    for &b32 in &lp.members {
+    for &b32 in lp.members.iter() {
         if view.block_kind(Block(b32)) != BlockKind::Normal {
             return None;
         }
@@ -3389,9 +3371,11 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
     }
 
     // 3. Collect all memory ops inside `lp`: require exactly 2 `f32` loads and 1 `f32` store.
-    let mut loads: Vec<u32, A> = Vec::new_in(alloc);
-    let mut stores: Vec<u32, A> = Vec::new_in(alloc);
-    for &b32 in &lp.members {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut loads = super::scratch_vec(0, wave_alloc);
+    let mut stores = super::scratch_vec(0, wave_alloc);
+    for &b32 in lp.members.iter() {
         for inst in view.block(Block(b32)) {
             let op = view.op(inst);
             if matches!(op, Op::Load | Op::Store) {
@@ -3399,9 +3383,9 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
                     return None;
                 }
                 if op == Op::Load {
-                    loads.push(to_u32(inst));
+                    with alloc = wave_alloc { loads.push(to_u32(inst)) };
                 } else {
-                    stores.push(to_u32(inst));
+                    with alloc = wave_alloc { stores.push(to_u32(inst)) };
                 }
             } else if !matches!(op, Op::Param | Op::Jump | Op::Br) && !is_pure_op(op) {
                 return None;
@@ -3472,7 +3456,7 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
     if src_load == bias_load {
         return None;
     }
-    for &ld in &loads {
+    for &ld in loads.iter() {
         if ld != src_load && ld != bias_load {
             return None;
         }
@@ -3533,14 +3517,14 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
         preheader: lp.preheader,
         header: lp.header,
         exit: lp.exit,
-        pre_args: Vec::from_slice_in(&lp.pre_args, alloc),
-        exit_args: Vec::from_slice_in(&lp.exit_args, alloc),
+        pre_args: lp.pre_args.as_slice(),
+        exit_args: lp.exit_args.as_slice(),
     })
 }
 
 /// Emits the runtime guard(s) and guarded `"blaze.sme2.epilogue_f32_relu"` call for an `EpilogueKernel`.
 fn emit_epilogue_lowered<A: Allocator + Copy>(
-    ep: &EpilogueKernel<A>,
+    ep: &EpilogueKernel<'_>,
     opts: GemmOpts,
     plan: EpiloguePlan,
     val_map: &[u32],
@@ -3552,18 +3536,12 @@ fn emit_epilogue_lowered<A: Allocator + Copy>(
     let min_len = opts.min_sme2_dim.max(1);
     let needs_alias = plan.check_out_src || plan.check_out_bias;
 
-    let mut pre_args_new = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(ep.pre_args.len()) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    for &a in &ep.pre_args {
+    let mut pre_args_new = super::scratch_vec::<u32>(ep.pre_args.len(), wave_alloc);
+    for &a in ep.pre_args {
         with alloc = wave_alloc { pre_args_new.push(at(val_map, to_idx(a))) };
     }
-    let mut exit_args_new = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(ep.exit_args.len()) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    for &a in &ep.exit_args {
+    let mut exit_args_new = super::scratch_vec::<u32>(ep.exit_args.len(), wave_alloc);
+    for &a in ep.exit_args {
         with alloc = wave_alloc { exit_args_new.push(at(val_map, to_idx(a))) };
     }
 
@@ -3583,7 +3561,7 @@ fn emit_epilogue_lowered<A: Allocator + Copy>(
     let after_dim_target = if needs_alias { alias_guard_blk } else { sme2_call_blk };
 
     // --- Block: `dim_guard_blk` ---
-    let _ = begin_block(func, BlockKind::Normal);
+    begin_block(func, BlockKind::Normal);
     let out_base = emit_ptr_with_const_off(func, at(val_map, to_idx(ep.out_ptr)), ep.out_const_off);
     let src_base = if ep.in_place_src {
         out_base
@@ -3612,7 +3590,7 @@ fn emit_epilogue_lowered<A: Allocator + Copy>(
 
     // --- Optional Block: `alias_guard_blk` ---
     if needs_alias {
-        let _ = begin_block(func, BlockKind::Normal);
+        begin_block(func, BlockKind::Normal);
         let sh2 = push_iconst(func, Ty::I64, 2);
         let bytes = push_bin(func, Op::Shl, Flags::NONE, Ty::I64, len64, sh2);
         let out_addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, out_base, 0);
@@ -3640,7 +3618,7 @@ fn emit_epilogue_lowered<A: Allocator + Copy>(
     }
 
     // --- Block: `sme2_call_blk` ---
-    let _ = begin_block(func, BlockKind::Normal);
+    begin_block(func, BlockKind::Normal);
     let intr_id = ensure_sme2_epilogue_intrinsic(func, SME2_EPILOGUE_F32_RELU_INTRINSIC);
     let scale_remapped = at(val_map, to_idx(ep.scale_val));
     let scale_bits = push_inst(func, Op::Bitcast, Flags::NONE, Ty::I32, scale_remapped, 0);
@@ -3682,8 +3660,8 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         });
     }
 
-    let cfg = CfgInfo::build(&view, alloc);
-    let (counted, all_natural_loops) = discover_counted_loops(&view, &cfg, alloc);
+    let cfg = CfgInfo::build(&view, alloc, wave_alloc);
+    let (counted, all_natural_loops) = discover_counted_loops(&view, &cfg, wave_alloc);
     if counted.is_empty() || (!opts.enable_sme2 && counted.len() < 3) {
         return Ok(GemmOutput {
             func: view.to_func_in(alloc),
@@ -3693,13 +3671,10 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
 
     // Collect up to `MAX_GEMMS_PER_FUNC` disjoint triple-nested GEMM kernels in deterministic order.
     let blocks = view.blocks();
-    let index = LoopIndex::build(&view, &cfg, &counted, &all_natural_loops, alloc);
-    let mut claimed_blocks = filled(blocks, false, &alloc);
-    let mut claimed_preheaders = filled(blocks, false, &alloc);
-    let mut kernels = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<GemmKernel<A>>| with alloc = wave_alloc { v.free() },
-    );
+    let index = LoopIndex::build(&view, &cfg, &counted, &all_natural_loops, wave_alloc);
+    let mut claimed_blocks = super::scratch_filled(blocks, false, wave_alloc);
+    let mut claimed_preheaders = super::scratch_filled(blocks, false, wave_alloc);
+    let mut kernels = super::scratch_vec::<GemmKernel<'_>>(0, wave_alloc);
 
     if counted.len() >= 3 {
         for (outer_idx, candidate) in counted.iter().enumerate() {
@@ -3717,7 +3692,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
                 continue;
             }
             set_at(&mut claimed_preheaders, to_idx(k.outer_preheader), true);
-            for &b in members {
+            for &b in members.iter() {
                 set_at(&mut claimed_blocks, to_idx(b), true);
             }
             with alloc = wave_alloc { kernels.push(k) };
@@ -3725,10 +3700,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     }
 
     // When SME2 is enabled, also collect disjoint 1D `f32` affine+ReLU epilogue loops.
-    let mut epilogues = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<EpilogueKernel<A>>| with alloc = wave_alloc { v.free() },
-    );
+    let mut epilogues = super::scratch_vec::<EpilogueKernel<'_>>(0, wave_alloc);
     if opts.enable_sme2 {
         for (idx, candidate) in counted.iter().enumerate() {
             if epilogues.len() >= MAX_GEMMS_PER_FUNC {
@@ -3745,7 +3717,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
                 continue;
             }
             set_at(&mut claimed_preheaders, to_idx(ep.preheader), true);
-            for &b in members {
+            for &b in members.iter() {
                 set_at(&mut claimed_blocks, to_idx(b), true);
             }
             with alloc = wave_alloc { epilogues.push(ep) };
@@ -3760,18 +3732,12 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     }
 
     // Plan lowering paths and compute exact appended block indices for every selected GEMM & epilogue.
-    let mut plans = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(kernels.len()) },
-        move |v: blaze_own::cap::Vec<LowerPlan>| with alloc = wave_alloc { v.free() },
-    );
-    let mut ep_plans = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(epilogues.len()) },
-        move |v: blaze_own::cap::Vec<EpiloguePlan>| with alloc = wave_alloc { v.free() },
-    );
+    let mut plans = super::scratch_vec::<LowerPlan>(kernels.len(), wave_alloc);
+    let mut ep_plans = super::scratch_vec::<EpiloguePlan>(epilogues.len(), wave_alloc);
     let mut stats = GemmStats::default();
     let mut next_blk = to_u32(blocks);
-    let mut preheader_redirect = filled(blocks, NONE, &alloc);
-    let mut preheader_old_header = filled(blocks, NONE, &alloc);
+    let mut preheader_redirect = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut preheader_old_header = super::scratch_filled(blocks, NONE, wave_alloc);
 
     for k in kernels.iter() {
         let compact_strides = k.lda.matches_bound(&view, k.k_dim)
@@ -3849,12 +3815,12 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     let mut func = view.to_func_in(alloc);
     clear_code_columns(&mut func);
 
-    let mut val_map = filled(view.len(), NONE, &alloc);
+    let mut val_map = super::scratch_filled(view.len(), NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);
-        let _ = begin_block(&mut func, view.block_kind(Block(b32)));
+        begin_block(&mut func, view.block_kind(Block(b32)));
         let range = view.block(Block(b32));
         let term = range.end - 1;
         for inst in range.start..term {
@@ -4136,7 +4102,7 @@ mod tests {
     fn max_vec_fmas_in_block(view: View<'_>, vec_ty: Ty) -> usize {
         (0..view.blocks())
             .map(|b| {
-                view.block(Block(b as u32))
+                view.block(Block(to_u32(b)))
                     .filter(|&i| view.op(i) == Op::Fma && Ty(view.tys[i]) == vec_ty)
                     .count()
             })
@@ -4148,10 +4114,10 @@ mod tests {
     fn find_intrinsic_call<'a>(view: View<'a>, name: &str) -> Option<&'a [u32]> {
         for inst in 0..view.len() {
             if view.op(inst) == Op::TargetIntrinsic {
-                let pos = view.data[inst] as usize;
+                let pos = to_idx(view.data[inst]);
                 let id = IntrinsicId(view.extra[pos]);
                 if view.intrinsic_name(id) == name.as_bytes() {
-                    let n = view.extra[pos + 1] as usize;
+                    let n = to_idx(view.extra[pos + 1]);
                     return Some(&view.extra[pos + 2..pos + 2 + n]);
                 }
             }
@@ -4172,7 +4138,7 @@ mod tests {
             .expect("SME2 f32 intrinsic call emitted");
         assert_eq!(args.len(), 7);
         // `flags` arg (index 6) must be `1` (accumulate into C).
-        assert_eq!(Narrow.const_u64(&sme2_out.func.view(), args[6] as usize), Some(1));
+        assert_eq!(Narrow.const_u64(&sme2_out.func.view(), to_idx(args[6])), Some(1));
 
         // Path B: Universal 4x16 NEON register-blocked micro-kernel.
         let neon_out = optimize_gemm_loops(func.view(), GemmOpts::neon(), TestHeap).unwrap();
@@ -4192,16 +4158,16 @@ mod tests {
         // and uses ZERO `Op::Shl` / `Op::Mul` instructions.
         let hot_blk = (0..v.blocks())
             .find(|&b| {
-                v.block(Block(b as u32))
+                v.block(Block(to_u32(b)))
                     .filter(|&i| v.op(i) == Op::Fma && Ty(v.tys[i]) == v4f32)
                     .count()
                     >= 16
             })
             .expect("hot 4x16 k-loop block");
-        assert_eq!(v.params(Block(hot_blk as u32)).len(), 21);
-        assert_eq!(v.block(Block(hot_blk as u32)).filter(|&i| v.op(i) == Op::Shl).count(), 0);
-        assert_eq!(v.block(Block(hot_blk as u32)).filter(|&i| v.op(i) == Op::Mul).count(), 0);
-        assert_eq!(v.block(Block(hot_blk as u32)).filter(|&i| v.op(i) == Op::Splat).count(), 4);
+        assert_eq!(v.params(Block(to_u32(hot_blk))).len(), 21);
+        assert_eq!(v.block(Block(to_u32(hot_blk))).filter(|&i| v.op(i) == Op::Shl).count(), 0);
+        assert_eq!(v.block(Block(to_u32(hot_blk))).filter(|&i| v.op(i) == Op::Mul).count(), 0);
+        assert_eq!(v.block(Block(to_u32(hot_blk))).filter(|&i| v.op(i) == Op::Splat).count(), 4);
     }
 
     #[test]
@@ -4216,7 +4182,7 @@ mod tests {
             .expect("SME2 f32 intrinsic call emitted for i-j-k");
         assert_eq!(args.len(), 7);
         // `flags` arg (index 6) must be `0` (overwrite C = A*B).
-        assert_eq!(Narrow.const_u64(&sme2_out.func.view(), args[6] as usize), Some(0));
+        assert_eq!(Narrow.const_u64(&sme2_out.func.view(), to_idx(args[6])), Some(0));
 
         let neon_out = optimize_gemm_loops(func.view(), GemmOpts::neon(), TestHeap).unwrap();
         verify(neon_out.func.view()).unwrap();
@@ -4252,7 +4218,7 @@ mod tests {
         let v = i32_out.func.view();
         let vec_muls = (0..v.blocks())
             .map(|b| {
-                v.block(Block(b as u32))
+                v.block(Block(to_u32(b)))
                     .filter(|&i| v.op(i) == Op::Mul && Ty(v.tys[i]) == v4i32)
                     .count()
             })
@@ -4396,13 +4362,13 @@ mod tests {
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
         let two = b.iconst(Ty::I64, 2);
-        for idx in 0..16u32 {
+        for idx in 0..16u16 {
             let va = b.iconst(Ty::I32, u128::from(idx + 1));
             let vb = b.iconst(Ty::I32, u128::from(idx * 2 + 3));
             let vc = b.iconst(Ty::I32, 0);
-            b.store(Flags::NONE, va, pa, (idx * 4) as i32, MemAttrs::aligned(2));
-            b.store(Flags::NONE, vb, pb, (idx * 4) as i32, MemAttrs::aligned(2));
-            b.store(Flags::NONE, vc, pc_raw, (idx * 4) as i32, MemAttrs::aligned(2));
+            b.store(Flags::NONE, va, pa, i32::from(idx) * 4, MemAttrs::aligned(2));
+            b.store(Flags::NONE, vb, pb, i32::from(idx) * 4, MemAttrs::aligned(2));
+            b.store(Flags::NONE, vc, pc_raw, i32::from(idx) * 4, MemAttrs::aligned(2));
         }
         let is_alias = b.icmp(IntCond::Ne, alias_mode, zero);
         let pc = b.select(Flags::NONE, is_alias, pa, pc_raw);
@@ -4876,7 +4842,7 @@ mod tests {
         let args = find_intrinsic_call(out.func.view(), SME2_GEMM_I8_I32_INTRINSIC)
             .expect("SME2 i8->i32 intrinsic emitted");
         assert_eq!(args.len(), 7);
-        assert_eq!(Narrow.const_u64(&out.func.view(), args[6] as usize), Some(1));
+        assert_eq!(Narrow.const_u64(&out.func.view(), to_idx(args[6])), Some(1));
         assert!(
             (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Umin).count() >= 2,
             "runtime alias guard must check C vs A and C vs B"
@@ -4896,7 +4862,7 @@ mod tests {
         assert_eq!(ijk_out.stats.sme2_lowered, 1);
         let ijk_args = find_intrinsic_call(ijk_out.func.view(), SME2_GEMM_I8_I32_INTRINSIC)
             .expect("SME2 i8->i32 intrinsic emitted for i-j-k");
-        assert_eq!(Narrow.const_u64(&ijk_out.func.view(), ijk_args[6] as usize), Some(0));
+        assert_eq!(Narrow.const_u64(&ijk_out.func.view(), to_idx(ijk_args[6])), Some(0));
 
         // 4. Without SME2 (`GemmOpts::neon()`), widening i8->i32 stays untouched; mixed Sext/Zext is rejected.
         let neon_only = optimize_gemm_loops(ikj_fn.view(), GemmOpts::neon(), TestHeap).unwrap();
@@ -4916,7 +4882,7 @@ mod tests {
         let args = find_intrinsic_call(out.func.view(), SME2_GEMM_U8_U32_INTRINSIC)
             .expect("SME2 u8->u32 intrinsic emitted");
         assert_eq!(args.len(), 7);
-        assert_eq!(Narrow.const_u64(&out.func.view(), args[6] as usize), Some(1));
+        assert_eq!(Narrow.const_u64(&out.func.view(), to_idx(args[6])), Some(1));
 
         let ijk_fn = build_ijk_dot_byte_gemm(Op::Zext);
         let ijk_out = optimize_gemm_loops(ijk_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
@@ -4924,7 +4890,7 @@ mod tests {
         assert_eq!(ijk_out.stats.sme2_lowered, 1);
         let ijk_args = find_intrinsic_call(ijk_out.func.view(), SME2_GEMM_U8_U32_INTRINSIC)
             .expect("SME2 u8->u32 intrinsic emitted for i-j-k");
-        assert_eq!(Narrow.const_u64(&ijk_out.func.view(), ijk_args[6] as usize), Some(0));
+        assert_eq!(Narrow.const_u64(&ijk_out.func.view(), to_idx(ijk_args[6])), Some(0));
     }
 
     #[test]
@@ -4939,7 +4905,7 @@ mod tests {
         let f32_args = find_intrinsic_call(f32_sme2.func.view(), SME2_GEMM_F32_INTRINSIC)
             .expect("SME2 f32 intrinsic emitted for sibling zero-init loop");
         assert_eq!(
-            Narrow.const_u64(&f32_sme2.func.view(), f32_args[6] as usize),
+            Narrow.const_u64(&f32_sme2.func.view(), to_idx(f32_args[6])),
             Some(0),
             "sibling zero-init loop must emit overwrite mode (flags = 0)"
         );
@@ -4959,7 +4925,7 @@ mod tests {
         let i8_args = find_intrinsic_call(i8_sme2.func.view(), SME2_GEMM_I8_I32_INTRINSIC)
             .expect("SME2 i8->i32 intrinsic emitted for sibling zero-init loop");
         assert_eq!(
-            Narrow.const_u64(&i8_sme2.func.view(), i8_args[6] as usize),
+            Narrow.const_u64(&i8_sme2.func.view(), to_idx(i8_args[6])),
             Some(0),
             "sibling zero-init i8->i32 loop must emit overwrite mode (flags = 0)"
         );
@@ -5087,7 +5053,7 @@ mod tests {
         verify(i8_out.func.view()).unwrap();
         assert_eq!(i8_out.stats.sme2_lowered, 1);
         let i8_args = find_intrinsic_call(i8_out.func.view(), SME2_GEMM_I8_I32_INTRINSIC).unwrap();
-        assert_eq!(Narrow.const_u64(&i8_out.func.view(), i8_args[6] as usize), Some(0));
+        assert_eq!(Narrow.const_u64(&i8_out.func.view(), to_idx(i8_args[6])), Some(0));
 
         // 2. Strict IEEE f32 (`+= a * b`) lowers to 4x16 NEON without FMA contraction or SME2.
         let strict_out = optimize_gemm_loops(build_collapsed(1).view(), GemmOpts::sme2(), TestHeap).unwrap();
@@ -5101,7 +5067,7 @@ mod tests {
         verify(fma_out.func.view()).unwrap();
         assert_eq!(fma_out.stats.sme2_lowered, 1);
         let fma_args = find_intrinsic_call(fma_out.func.view(), SME2_GEMM_F32_INTRINSIC).unwrap();
-        assert_eq!(Narrow.const_u64(&fma_out.func.view(), fma_args[6] as usize), Some(0));
+        assert_eq!(Narrow.const_u64(&fma_out.func.view(), to_idx(fma_args[6])), Some(0));
     }
 
     /// Builds `fn gemm_bf16_f32(c: *mut f32, a: *const u16, b: *const u16, m: u64, n: u64, k: u64)`
@@ -5429,7 +5395,7 @@ mod tests {
         let args = find_intrinsic_call(out.func.view(), SME2_GEMM_BF16_F32_INTRINSIC)
             .expect("SME2 bf16->f32 intrinsic emitted");
         assert_eq!(args.len(), 7);
-        assert_eq!(Narrow.const_u64(&out.func.view(), args[6] as usize), Some(1));
+        assert_eq!(Narrow.const_u64(&out.func.view(), to_idx(args[6])), Some(1));
         assert!(
             (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Umin).count() >= 2,
             "runtime alias guard must check C vs A and C vs B"
@@ -5464,7 +5430,7 @@ mod tests {
             let args = find_intrinsic_call(out.func.view(), SME2_GEMM_F16_F32_INTRINSIC)
                 .expect("SME2 f16->f32 intrinsic emitted");
             assert_eq!(args.len(), 7);
-            assert_eq!(Narrow.const_u64(&out.func.view(), args[6] as usize), Some(1));
+            assert_eq!(Narrow.const_u64(&out.func.view(), to_idx(args[6])), Some(1));
         }
     }
 
@@ -5491,7 +5457,7 @@ mod tests {
             .expect("SME2 f32 ReLU epilogue intrinsic emitted for in-place FmaxNum");
         assert_eq!(args1.len(), 5, "exact 5-arg C ABI: (out, src, bias, len, scale_bits)");
         assert_eq!(args1[0], args1[1], "in-place epilogue passes out == src");
-        assert_eq!(Ty(out1.func.view().tys[args1[4] as usize]), Ty::I32);
+        assert_eq!(Ty(out1.func.view().tys[to_idx(args1[4])]), Ty::I32);
         // Only `out` vs `bias` alias check is needed (in-place `out == src` needs no self-check).
         assert_eq!(
             (0..out1.func.view().len()).filter(|&i| out1.func.view().op(i) == Op::Umin).count(),

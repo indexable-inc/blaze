@@ -14,6 +14,13 @@
 use core::fmt;
 
 use crate::{BuildError, VerifyError};
+use crate::{guard_filled as scratch_filled, scratch_vec};
+
+impl<T> AsMut<[T]> for crate::GuardedVec<'_, T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
 
 #[cfg(any(test, feature = "cert"))]
 use blaze_own::{Alloc, DropWith, cap, replace_linear};

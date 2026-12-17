@@ -179,17 +179,12 @@ pub(crate) fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: 
 
 /// Per block, whether an edge path from the entry reaches it; a terminator with a `jump`
 /// choice (`jump[inst] != NONE`) has only that target as an edge. A work list.
-pub(super) fn reachable<A: Allocator + Copy>(view: &View<'_>, jump: &[u32], alloc: &A) -> Vec<bool, A> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
-    let mut seen = filled(view.blocks(), false, alloc);
-    let mut work = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(view.blocks()) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+pub(super) fn reachable<'a>(view: &View<'_>, jump: &[u32], wave_alloc: blaze_own::Alloc<'a>) -> crate::GuardedVec<'a, bool> {
+    let mut seen = super::scratch_filled(view.blocks(), false, wave_alloc);
+    let mut work = super::scratch_vec(view.blocks(), wave_alloc);
     let Some(entry) = seen.first_mut() else { return seen };
     *entry = true;
-    with alloc = wave_alloc { work.push(0) };
+    work.push(0);
     while let Some(b) = work.pop() {
         let end = view.terminator(Block(b));
         let chosen = jump.get(end).copied().unwrap_or(NONE);
@@ -199,7 +194,7 @@ pub(super) fn reachable<A: Allocator + Copy>(view: &View<'_>, jump: &[u32], allo
                 if let Some(slot) = seen.get_mut(to_idx(edge.block)) {
                     if *slot { return }
                     *slot = true;
-                    with alloc = wave_alloc { work.push(edge.block) };
+                    work.push(edge.block);
                 }
             }
         });
@@ -261,8 +256,8 @@ pub(crate) fn incoming<A: Allocator + Copy>(
 }
 
 /// Per instruction, its block.
-pub(super) fn owners<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<u32, A> {
-    let mut owner = filled(view.len(), NONE, alloc);
+pub(super) fn scratch_owners<'a>(view: &View<'_>, alloc: blaze_own::Alloc<'a>) -> crate::GuardedVec<'a, u32> {
+    let mut owner = super::scratch_filled(view.len(), NONE, alloc);
     for b in 0..view.blocks() {
         if let Some(slots) = owner.get_mut(view.block(Block(to_u32(b)))) {
             slots.fill(to_u32(b));
@@ -281,35 +276,35 @@ pub(super) fn constant_of(view: &View<'_>, value: u32) -> Option<u128> {
 }
 
 /// What a rewrite keeps and changes: [`rebuild`]'s input.
-pub(super) struct Edit<A: Allocator> {
+pub(super) struct Edit<'a> {
     /// Per block: it stays.
-    pub(super) block_kept: Vec<bool, A>,
+    pub(super) block_kept: crate::GuardedVec<'a, bool>,
     /// Per instruction: it stays (a parameter's arguments go with it).
-    pub(super) inst_kept: Vec<bool, A>,
+    pub(super) inst_kept: crate::GuardedVec<'a, bool>,
     /// Per value: the value every use of it reads instead, itself if none; never a value
     /// that itself stands for another.
-    pub(super) stands: Vec<u32, A>,
+    pub(super) stands: crate::GuardedVec<'a, u32>,
     /// Per instruction: the integer it becomes (an `iconst` or `iconst_wide` of its type).
-    pub(super) constant: Vec<Option<u128>, A>,
+    pub(super) constant: crate::GuardedVec<'a, Option<u128>>,
     /// Per instruction: [`NONE`], or for a `br` or `switch` the target ([`Edge::ordinal`])
     /// it becomes a `jump` to.
-    pub(super) jump: Vec<u32, A>,
+    pub(super) jump: crate::GuardedVec<'a, u32>,
     /// Per instruction: [`NONE`], or for a `call_indirect` the `RefId` (of `RefKind::Func`)
     /// it devirtualizes into a direct `call` of.
-    pub(super) devirt: Vec<u32, A>,
+    pub(super) devirt: crate::GuardedVec<'a, u32>,
     /// Per block: [`NONE`], or the sole-predecessor block `B` coalesced into this block across
     /// its `jump` terminator (dropping this block's `jump` and `B`'s parameters).
-    pub(super) merge_next: Vec<u32, A>,
+    pub(super) merge_next: crate::GuardedVec<'a, u32>,
     /// Per instruction: `Some([a, b, c])` when an `fadd(fmul(a, b), c)` with `Flags::CONTRACT`
     /// is fused into a single hardware `Op::Fma(a, b, c)`.
-    pub(super) fma_fuse: Vec<Option<[u32; 3]>, A>,
+    pub(super) fma_fuse: crate::GuardedVec<'a, Option<[u32; 3]>>,
     /// Per instruction: bitmask ANDed into `view.flags[inst]` (`0xFF` keeps all flags; GVN
     /// clears promise flags not shared by all merged duplicates, matching LLVM's `andIRFlags`).
-    pub(super) flags_and: Vec<u8, A>,
+    pub(super) flags_and: crate::GuardedVec<'a, u8>,
 }
 
 /// The function `view` with `edit` made, in `alloc`, verified.
-pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc: A) -> Result<Func<A>, SimplifyError> {
+pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     if edit.block_kept.first() != Some(&true) {
@@ -335,7 +330,7 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
     let has_merges = edit.merge_next.iter().any(|&m| m != NONE);
     if !has_merges {
         // Fast path: kept instructions and blocks keep their order: their new numbers are their ranks.
-        let mut new_inst = filled(len, NONE, &alloc);
+        let mut new_inst = super::scratch_filled(len, NONE, wave_alloc);
         let mut next = 0u32;
         for (slot, &keep) in new_inst.iter_mut().zip(edit.inst_kept.iter()) {
             if keep {
@@ -343,7 +338,7 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
                 next += 1;
             }
         }
-        let mut new_block = filled(blocks, NONE, &alloc);
+        let mut new_block = super::scratch_filled(blocks, NONE, wave_alloc);
         let mut next = 0u32;
         for (slot, &keep) in new_block.iter_mut().zip(edit.block_kept.iter()) {
             if keep {
@@ -365,7 +360,7 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
     }
 
     // Coalescing path: merge `A -> Jump(B, args)` chains into single blocks.
-    let mut merged_into_pred = filled(blocks, false, &alloc);
+    let mut merged_into_pred = super::scratch_filled(blocks, false, wave_alloc);
     let mut resolved_stands = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
         move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
@@ -419,8 +414,8 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
         }
     }
 
-    let mut new_block = filled(blocks, NONE, &alloc);
-    let mut new_inst = filled(len, NONE, &alloc);
+    let mut new_block = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut new_inst = super::scratch_filled(len, NONE, wave_alloc);
     let mut next_block = 0u32;
     let mut next_inst = 0u32;
     for head in 0..blocks {
@@ -478,16 +473,16 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
 }
 
 /// The output being made by [`rebuild`].
-struct Out<'v, 'e, A: Allocator + Copy> {
+struct Out<'v, 'e, 'a, 's, A: Allocator + Copy> {
     view: View<'v>,
-    edit: &'e Edit<A>,
+    edit: &'e Edit<'a>,
     stands: &'e [u32],
-    new_inst: Vec<u32, A>,
-    new_block: Vec<u32, A>,
+    new_inst: crate::GuardedVec<'s, u32>,
+    new_block: crate::GuardedVec<'s, u32>,
     func: Func<A>,
 }
 
-impl<A: Allocator + Copy> Out<'_, '_, A> {
+impl<A: Allocator + Copy> Out<'_, '_, '_, '_, A> {
     fn raw(&mut self, op: Op, flags: u8, ty: u16, data: u32, attrs: u32, loc: u32) {
         self.func.ops.push(op.to_byte());
         self.func.flags.push(flags);
@@ -1073,8 +1068,10 @@ fn dead_inner<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let len = view.len();
-    let mut jump = filled(len, NONE, &alloc);
+    let mut jump = super::scratch_filled(len, NONE, wave_alloc);
     let mut any_jump = false;
     for b in 0..view.blocks() {
         let end = view.terminator(Block(to_u32(b)));
@@ -1084,13 +1081,13 @@ fn dead_inner<A: Allocator + Copy>(
             any_jump = true;
         }
     }
-    let reached = reachable(&view, &jump, &alloc);
+    let reached = reachable(&view, &jump, wave_alloc);
     let into = incoming(&view, &reached, &jump, &alloc);
-    let owner = owners(&view, &alloc);
-    let mut live = filled(len, false, &alloc);
+    let owner = scratch_owners(&view, wave_alloc);
+    let mut live = super::scratch_filled(len, false, wave_alloc);
     let mut live_count = 0usize;
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
-    let mark = |live: &mut Vec<bool, A>, work: &mut Vec<u32, A>, live_count: &mut usize, value: u32| {
+    let mut work = super::scratch_vec(len, wave_alloc);
+    let mark = |live: &mut [bool], work: &mut crate::GuardedVec<'_, u32>, live_count: &mut usize, value: u32| {
         if let Some(slot) = live.get_mut(to_idx(value)) {
             if *slot { return }
             *slot = true;
@@ -1139,7 +1136,7 @@ fn dead_inner<A: Allocator + Copy>(
         for_each_operand_use(&view, at, |used| mark(&mut live, &mut work, &mut live_count, used));
     }
     let blocks = view.blocks();
-    let mut merge_next = filled(blocks, NONE, &alloc);
+    let mut merge_next = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut any_merge = false;
     let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
     for (a, slot) in merge_next.iter_mut().enumerate() {
@@ -1163,7 +1160,7 @@ fn dead_inner<A: Allocator + Copy>(
     if !any_jump && !any_merge && live_count == len && reached.iter().all(|&r| r) {
         return Ok(view.to_func_in(alloc));
     }
-    let mut stands = Vec::with_capacity_in(len, alloc);
+    let mut stands = super::scratch_vec(len, wave_alloc);
     for value in 0..to_u32(len) {
         stands.push(value);
     }
@@ -1171,12 +1168,12 @@ fn dead_inner<A: Allocator + Copy>(
         block_kept: reached,
         inst_kept: live,
         stands,
-        constant: filled(len, None, &alloc),
+        constant: super::scratch_filled(len, None, wave_alloc),
         jump,
-        devirt: filled(len, NONE, &alloc),
+        devirt: super::scratch_filled(len, NONE, wave_alloc),
         merge_next,
-        fma_fuse: filled(len, None, &alloc),
-        flags_and: filled(len, u8::MAX, &alloc),
+        fma_fuse: super::scratch_filled(len, None, wave_alloc),
+        flags_and: super::scratch_filled(len, u8::MAX, wave_alloc),
     };
     rebuild(view, &edit, alloc)
 }
@@ -1185,12 +1182,14 @@ fn dead_inner<A: Allocator + Copy>(
 /// sole reached predecessor) without altering any live computation, in `alloc`, verified.
 pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
     verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
-    let no_jumps = filled(len, NONE, &alloc);
-    let reached = reachable(&view, &no_jumps, &alloc);
+    let no_jumps = super::scratch_filled(len, NONE, wave_alloc);
+    let reached = reachable(&view, &no_jumps, wave_alloc);
     let into = incoming(&view, &reached, &no_jumps, &alloc);
-    let mut merge_next = filled(blocks, NONE, &alloc);
+    let mut merge_next = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut any_merge = false;
     let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
     for (a, slot) in merge_next.iter_mut().enumerate() {
@@ -1214,11 +1213,11 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     if !any_merge && reached.iter().all(|&r| r) {
         return Ok(view.to_func_in(alloc));
     }
-    let mut stands = Vec::with_capacity_in(len, alloc);
+    let mut stands = super::scratch_vec(len, wave_alloc);
     for value in 0..to_u32(len) {
         stands.push(value);
     }
-    let mut inst_kept = filled(len, false, &alloc);
+    let mut inst_kept = super::scratch_filled(len, false, wave_alloc);
     for b in 0..blocks {
         if reached.get(b) == Some(&true) {
             let range = view.block(Block(to_u32(b)));
@@ -1230,12 +1229,12 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         block_kept: reached,
         inst_kept,
         stands,
-        constant: filled(len, None, &alloc),
+        constant: super::scratch_filled(len, None, wave_alloc),
         jump: no_jumps,
-        devirt: filled(len, NONE, &alloc),
+        devirt: super::scratch_filled(len, NONE, wave_alloc),
         merge_next,
-        fma_fuse: filled(len, None, &alloc),
-        flags_and: filled(len, u8::MAX, &alloc),
+        fma_fuse: super::scratch_filled(len, None, wave_alloc),
+        flags_and: super::scratch_filled(len, u8::MAX, wave_alloc),
     };
     rebuild(view, &edit, alloc)
 }
@@ -1664,7 +1663,7 @@ pub(super) fn copy_with_source_fixups<A: Allocator>(
     inst: usize,
     val_map: &[u32],
     func: &mut Func<A>,
-    fixups: &mut Vec<(ValFixup, usize), A>,
+    fixups: &mut crate::GuardedVec<'_, (ValFixup, usize)>,
 ) -> u32 {
     copy_recording_fixups(
         view, inst, |v| EmitVal::resolve(val_map, v), None, func, |fix| fixups.push((fix, inst)), EdgeEdit::Keep,
@@ -2031,7 +2030,8 @@ mod tests {
         let view = input.view();
         let mut out = view.to_func_in(TestHeap);
         let start = out.extra.len();
-        let mut sites = Vec::new_in(TestHeap);
+        let scratch = blaze_own::Erased::new(TestHeap);
+        let mut sites = super::super::scratch_vec(0, scratch.handle());
         copy_remapped_impl::<_, core::convert::Infallible>(
             &view, view.terminator(entry), &mut out,
             |v, _, _| Ok(v),
@@ -2067,7 +2067,7 @@ mod tests {
         let c1 = b.iconst(Ty::I64, 1);
         let c4 = b.iconst(Ty::I64, 4);
         let c8 = b.iconst(Ty::I64, 8);
-        let c_neg2 = b.iconst(Ty::I64, u128::from((-2_i64) as u64));
+        let c_neg2 = b.iconst(Ty::I64, u128::from(u64::from_ne_bytes((-2_i64).to_ne_bytes())));
         let c_wide = b.iconst(Ty::I64, 1u128 << 32);
         let _d1 = b.binary(Op::Udiv, Flags::EXACT | Flags::NONZERO, x, c1);
         let _d2 = b.binary(Op::Udiv, Flags::NONE, x, c_wide);
@@ -2131,7 +2131,7 @@ mod tests {
         };
 
         let neg1_u64 = u128::from(u64::MAX);
-        let smin_u64 = i64::MIN as u64;
+        let smin_u64 = u64::from_ne_bytes(i64::MIN.to_ne_bytes());
         check_preserved(Op::Udiv, Some(0), 10, 1, Some(Trap::DivByZero));
         check_preserved(Op::Urem, Some(0), 10, 1, Some(Trap::DivByZero));
         check_preserved(Op::Sdiv, Some(0), 10, 1, Some(Trap::DivByZero));

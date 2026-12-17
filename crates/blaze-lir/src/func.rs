@@ -26,45 +26,141 @@ use crate::{
 /// "None" in a `u32` field that is a place, parent or row when it is not.
 pub const NONE: u32 = u32::MAX;
 
-macro_rules! ids {
-    ($($(#[$meta:meta])* $name:ident = $prefix:literal;)*) => {$(
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
-        #[repr(transparent)]
-        pub struct $name(pub u32);
+/// A value: the index of the instruction that makes it (a block parameter is an
+/// [`Op::Param`] instruction).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct Value(pub u32);
 
-        impl $name {
-            pub const fn index(self) -> usize {
-                self.0 as usize
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, concat!($prefix, "{}"), self.0)
-            }
-        }
-    )*};
+impl Value {
+    pub const fn index(self) -> usize {
+        crate::index(self.0)
+    }
 }
 
-ids! {
-    /// A value: the index of the instruction that makes it (a block parameter is an
-    /// [`Op::Param`] instruction).
-    Value = "v";
-    /// A block, by its place in layout order.
-    Block = "block";
-    /// A row of `refs`: a function, static or thread-local by place, or the function's own data.
-    RefId = "ref";
-    /// A row of `sigs`.
-    SigId = "s";
-    /// A row of `slots`.
-    SlotId = "ss";
-    /// A row of `intrinsics`.
-    IntrinsicId = "i";
-    /// A row of `asms`.
-    AsmId = "a";
-    /// A row of `datas`.
-    DataId = "d";
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{}", self.0)
+    }
+}
+
+/// A block, by its place in layout order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct Block(pub u32);
+
+impl Block {
+    pub const fn index(self) -> usize {
+        crate::index(self.0)
+    }
+}
+
+impl fmt::Display for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "block{}", self.0)
+    }
+}
+
+/// A row of `refs`: a function, static or thread-local by place, or the function's own data.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct RefId(pub u32);
+
+impl RefId {
+    pub const fn index(self) -> usize {
+        crate::index(self.0)
+    }
+}
+
+impl fmt::Display for RefId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ref{}", self.0)
+    }
+}
+
+/// A row of `sigs`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct SigId(pub u32);
+
+impl SigId {
+    pub const fn index(self) -> usize {
+        crate::index(self.0)
+    }
+}
+
+impl fmt::Display for SigId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "s{}", self.0)
+    }
+}
+
+/// A row of `slots`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct SlotId(pub u32);
+
+impl SlotId {
+    pub const fn index(self) -> usize {
+        crate::index(self.0)
+    }
+}
+
+impl fmt::Display for SlotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ss{}", self.0)
+    }
+}
+
+/// A row of `intrinsics`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct IntrinsicId(pub u32);
+
+impl IntrinsicId {
+    pub const fn index(self) -> usize {
+        crate::index(self.0)
+    }
+}
+
+impl fmt::Display for IntrinsicId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "i{}", self.0)
+    }
+}
+
+/// A row of `asms`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct AsmId(pub u32);
+
+impl AsmId {
+    pub const fn index(self) -> usize {
+        crate::index(self.0)
+    }
+}
+
+impl fmt::Display for AsmId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a{}", self.0)
+    }
+}
+
+/// A row of `datas`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
+#[repr(transparent)]
+pub struct DataId(pub u32);
+
+impl DataId {
+    pub const fn index(self) -> usize {
+        crate::index(self.0)
+    }
+}
+
+impl fmt::Display for DataId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "d{}", self.0)
+    }
 }
 
 /// What a block is for: how a consumer reaches and lays it out.
@@ -207,11 +303,21 @@ impl FnAttrs {
     }
 
     pub const fn with_inline(self, inline: Inline) -> FnAttrs {
-        FnAttrs((self.0 & !(0x3 << FnAttrs::INLINE_SHIFT)) | ((inline as u32) << FnAttrs::INLINE_SHIFT))
+        let bits = u32::from_le_bytes([inline.to_byte(), 0, 0, 0]);
+        FnAttrs((self.0 & !(0x3 << FnAttrs::INLINE_SHIFT)) | (bits << FnAttrs::INLINE_SHIFT))
     }
 }
 
 impl Inline {
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Hint => 1,
+            Self::Always => 2,
+            Self::Never => 3,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Inline::None => "",
@@ -554,6 +660,16 @@ pub enum RefKind {
 }
 
 impl RefKind {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::Func => 0,
+            Self::Static => 1,
+            Self::Tls => 2,
+            Self::Data => 3,
+            Self::Vtable => 4,
+        }
+    }
+
     pub const ALL: [RefKind; 5] = [RefKind::Func, RefKind::Static, RefKind::Tls, RefKind::Data, RefKind::Vtable];
 
     pub const fn from_word(word: u32) -> Option<RefKind> {
@@ -620,6 +736,13 @@ pub enum PositionField {
 }
 
 impl PositionField {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::Line => 0,
+            Self::Col => 1,
+        }
+    }
+
     pub const ALL: [PositionField; 2] = [PositionField::Line, PositionField::Col];
 
     pub const fn from_word(word: u32) -> Option<PositionField> {
@@ -702,6 +825,15 @@ pub enum SlotKind {
 }
 
 impl SlotKind {
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Self::Temp => 0,
+            Self::Named => 1,
+            Self::ArgSpill => 2,
+            Self::WorkgroupShared => 3,
+        }
+    }
+
     pub const ALL: [SlotKind; 4] = [
         SlotKind::Temp,
         SlotKind::Named,
@@ -818,6 +950,18 @@ pub enum AsmOperandKind {
 }
 
 impl AsmOperandKind {
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Self::In => 0,
+            Self::Out => 1,
+            Self::InOut => 2,
+            Self::LateOut => 3,
+            Self::InLateOut => 4,
+            Self::Sym => 5,
+            Self::Label => 6,
+        }
+    }
+
     pub const ALL: [AsmOperandKind; 7] = [
         AsmOperandKind::In,
         AsmOperandKind::Out,
@@ -1233,13 +1377,13 @@ table_columns!(define_tables);
 
 /// A column span is all or nothing, even if adding its two words would overflow.
 pub(crate) fn try_column_slice<T>(column: &[T], first: u32, len: u32) -> Option<&[T]> {
-    column.get(first as usize..)?.get(..len as usize)
+    column.get(crate::index(first)..)?.get(..crate::index(len))
 }
 
 impl<'a> LirTablesView<'a> {
     /// Distinguish empty compounds from missing records and truncated spans.
     pub fn try_members(&self, ty: Ty) -> Option<&'a [u16]> {
-        let rec = self.compounds.get(ty.compound_row()? as usize)?;
+        let rec = self.compounds.get(crate::index(ty.compound_row()?))?;
         try_column_slice(self.compound_tys, rec.first, rec.len)
     }
 
@@ -1255,12 +1399,12 @@ impl<'a> LirTablesView<'a> {
         if rec.bits & !SigRec::VARIADIC != 0 || rec.pad != [0; 2] {
             return None;
         }
-        let tail = self.sig_params.get(rec.first as usize..)?;
-        if tail.len() < rec.params as usize {
+        let tail = self.sig_params.get(crate::index(rec.first)..)?;
+        if tail.len() < usize::from(rec.params) {
             return None;
         }
-        let (params, rest) = tail.split_at(rec.params as usize);
-        let rets = rest.get(..rec.rets as usize)?;
+        let (params, rest) = tail.split_at(usize::from(rec.params));
+        let rets = rest.get(..usize::from(rec.rets))?;
         Some(Sig { conv: rec.conv, bits: rec.bits, params, rets })
     }
 
@@ -1270,17 +1414,17 @@ impl<'a> LirTablesView<'a> {
 
     /// The facts of a parameter or return, if it has any.
     pub fn facts(&self, param: &ParamRec) -> Option<&'a ParamFactsRec> {
-        self.param_facts.get(param.facts.checked_sub(1)? as usize)
+        self.param_facts.get(crate::index(param.facts.checked_sub(1)?))
     }
 
     /// Memory attributes for an `attrs` word (0 for none, else 1 + row).
     pub fn mem_attrs(&self, attrs_word: u32) -> Option<&'a MemAttrsRec> {
-        attrs_word.checked_sub(1).and_then(|row| self.mem_attrs.get(row as usize))
+        attrs_word.checked_sub(1).and_then(|row| self.mem_attrs.get(crate::index(row)))
     }
 
     /// A range field (0, or 1 + a row).
     pub fn range(&self, field: u32) -> Option<&'a RangeRec> {
-        field.checked_sub(1).and_then(|row| self.ranges.get(row as usize))
+        field.checked_sub(1).and_then(|row| self.ranges.get(crate::index(row)))
     }
 
     pub fn try_reference(&self, id: RefId) -> Option<RefRec> {
@@ -1366,7 +1510,7 @@ impl<'a> View<'a> {
         let op = Op::from_byte(*self.ops.get(inst)?)?;
         // Each of these layouts starts with the tag in extra.
         if matches!(op, Op::Icmp | Op::Fcmp | Op::AtomicRmw) {
-            let words = self.extra.get(*self.data.get(inst)? as usize..)?;
+            let words = self.extra.get(crate::index(*self.data.get(inst)?)..)?;
             let mut operands = Operands::from_words(words, self.tys, Ty::NONE);
             if op == Op::Icmp {
                 operands.try_int_cond()?;
@@ -1420,15 +1564,15 @@ impl<'a> View<'a> {
             Layout::None => {}
             Layout::Data(field) => {
                 if field == Field::Value {
-                    self.ops.get(data as usize)?;
+                    self.ops.get(crate::index(data))?;
                     f(data);
                 }
             }
             Layout::Extra(fields) => {
-                let words = self.extra.get(data as usize..)?;
+                let words = self.extra.get(crate::index(data)..)?;
                 let mut visit = |word: Word| -> Result<(), ()> {
                     if let Word::Value(value) = word {
-                        if value as usize >= self.len() {
+                        if crate::index(value) >= self.len() {
                             return Err(());
                         }
                         f(value);
@@ -1455,8 +1599,8 @@ impl<'a> View<'a> {
     /// The instructions of `block`.
     pub fn block(&self, block: Block) -> Range<usize> {
         let Some(&start) = self.block_starts.get(block.index()) else { return 0..0 };
-        let start = start as usize;
-        let end = self.block_starts.get(block.index() + 1).map_or(self.len(), |&it| it as usize);
+        let start = crate::index(start);
+        let end = self.block_starts.get(block.index() + 1).map_or(self.len(), |&it| crate::index(it));
         if start > end || end > self.len() {
             return 0..0;
         }
@@ -1521,7 +1665,7 @@ impl<'a> View<'a> {
 
     /// Instruction `inst`'s source location, if it has one.
     pub fn loc(&self, inst: usize) -> Option<SpanRef> {
-        self.spans.get(self.locs.get(inst)?.checked_sub(1)? as usize).copied()
+        self.spans.get(crate::index(self.locs.get(inst)?.checked_sub(1)?)).copied()
     }
 
     /// `asm_text[first..first + len]`.

@@ -23,7 +23,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled, push_emit_val},
+    dce::{EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, push_emit_val},
     set_at, to_idx,
 };
 use crate::{
@@ -492,7 +492,9 @@ pub fn speculative_devirt<A: Allocator + Copy>(
     if targets.is_empty() || view.head.ptr_bits != 64 {
         return Ok(DevirtOutput { func: view.to_func_in(alloc), stats: DevirtStats::default() });
     }
-    let mut sites = filled(view.len(), None, &alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut sites = crate::simplify::scratch_filled(view.len(), None, wave_alloc);
     let is_func = |r: RefId| {
         view.refs.get(r.index()).and_then(|rec| RefKind::from_word(rec.kind)) == Some(RefKind::Func)
     };
@@ -537,10 +539,10 @@ pub fn speculative_devirt<A: Allocator + Copy>(
     // and merge blocks, plus another guard and fast block for a second target.
     // Count splits before copying any edges, including forward references.
     let blocks = view.blocks();
-    let mut blk_map = Vec::with_capacity_in(blocks, alloc);
+    let mut blk_map = super::scratch_vec(blocks, wave_alloc);
     let mut next = 0usize;
     for b in 0..blocks {
-        blk_map.push(u32_of(next));
+        with alloc = wave_alloc { blk_map.push(u32_of(next)) };
         next += 1;
         for inst in view.block(Block(u32_of(b))) {
             if let Some(Some(target)) = sites.get(inst) {
@@ -563,7 +565,7 @@ pub fn speculative_devirt<A: Allocator + Copy>(
     func.block_starts.reserve(next);
     func.block_kinds.reserve(next);
 
-    let mut val_map = filled(view.len(), NONE, &alloc);
+    let mut val_map = crate::simplify::scratch_filled(view.len(), NONE, wave_alloc);
 
     let push = |f: &mut Func<A>, op: Op, fl: Flags, ty: Ty, data: u32, loc: u32| -> u32 {
         let idx = u32_of(f.ops.len());
@@ -712,12 +714,12 @@ mod tests {
             for offset in [i32::MIN, -word, 1, word, 2 * word, first - 1, first + 1, i32::MAX] {
                 assert_eq!(Method::from_ptr_bits(bits, offset), None);
                 assert_eq!(Slot::from_ptr_bits(bits, offset), None);
-                assert_eq!(Slot::from_u64_ptr_bits(bits, u64::from(offset as u32)), None);
+                assert_eq!(Slot::from_u64_ptr_bits(bits, u64::from(u32::from_ne_bytes(offset.to_ne_bytes()))), None);
             }
-            let last = (i32::MAX / word - 3) as u32;
+            let last = u32::try_from(i32::MAX / word - 3).unwrap();
             for index in [0, 1, 17, last] {
-                let offset = first + word * index as i32;
-                let wide = u64::from(offset as u32);
+                let offset = first + word * i32::try_from(index).unwrap();
+                let wide = u64::from(u32::from_ne_bytes(offset.to_ne_bytes()));
                 let method = Method::from_slot_index(bits, index).unwrap();
                 assert_eq!(method.byte_offset(), offset);
                 assert_eq!(method.method_index(bits), Some(index));
@@ -859,7 +861,7 @@ mod tests {
         b.ret(&[out]);
         let func = b.finish_checked().unwrap();
 
-        let call_inst = (0..func.view().len()).find(|&i| func.view().op(i) == Op::CallIndirect).unwrap() as u32;
+        let call_inst = u32::try_from((0..func.view().len()).find(|&i| func.view().op(i) == Op::CallIndirect).unwrap()).unwrap();
         let targets = [IndirectTarget::monomorphic(call_inst, hot_ref, cb_sig, 98)];
         let dev = speculative_devirt(func.view(), &targets, 80, TestHeap).unwrap();
         assert_eq!(dev.stats.sites_devirtualized, 1);
@@ -882,7 +884,7 @@ mod tests {
         let res2 = b2.call_indirect(Flags::NONE, fp2, cb2, &[x2]);
         b2.ret(&[res2]);
         let f2 = b2.finish_checked().unwrap();
-        let ci2 = (0..f2.view().len()).find(|&i| f2.view().op(i) == Op::CallIndirect).unwrap() as u32;
+        let ci2 = u32::try_from((0..f2.view().len()).find(|&i| f2.view().op(i) == Op::CallIndirect).unwrap()).unwrap();
         let bi = speculative_devirt(f2.view(), &[IndirectTarget::bimorphic(ci2, r1, 55, r2, 43, cb2)], 80, TestHeap).unwrap();
         assert_eq!(bi.stats.sites_devirtualized, 1);
         let direct_calls = (0..bi.func.view().len()).filter(|&i| bi.func.view().op(i) == Op::Call).count();
@@ -907,9 +909,9 @@ mod tests {
         b.ret(&[after]);
         let func = b.finish_checked().unwrap();
 
-        let call_inst = (0..func.view().len())
+        let call_inst = u32::try_from((0..func.view().len())
             .find(|&i| func.view().op(i) == Op::CallIndirect)
-            .unwrap() as u32;
+            .unwrap()).unwrap();
         let dev = direct_devirt(
             func.view(),
             &[DirectTarget::new(call_inst, callee_ref, cb_sig)],
@@ -918,7 +920,7 @@ mod tests {
         .unwrap();
         assert_eq!(dev.stats.sites_devirtualized, 1);
         let v = dev.func.view();
-        assert_eq!(v.op(call_inst as usize), Op::Call);
+        assert_eq!(v.op(usize::try_from(call_inst).unwrap()), Op::Call);
         assert_eq!(v.extra.len(), func.view().extra.len(), "in-place rewrite must not grow extra");
     }
 }

@@ -707,10 +707,14 @@ impl ValFact {
     }
 }
 
-// Operations with no operand-based scalar transfer. Keep this partition shared
-// by expression decoding and evaluation so new opcodes require review.
-macro_rules! opaque_fact_ops {
-    () => {
+// Expression decoding and evaluation share the same exhaustive opcode partition.
+enum Transfer {
+    Opaque, Count, Project, Freeze, Not, Zext, Sext, Trunc, And, Or, Xor,
+    Shl, Lshr, Ashr, Add, Sub, Mul, Udiv, Urem, Umin, Umax, UaddSat, UsubSat, Select, Icmp,
+}
+
+fn transfer(op: Op) -> Transfer {
+    match op {
         Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
         | Op::Uninit | Op::Neg | Op::Sdiv | Op::Srem | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
         | Op::SaddSat | Op::SsubSat | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow
@@ -730,17 +734,56 @@ macro_rules! opaque_fact_ops {
         | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
         | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
         | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
-        | Op::DynAlloca | Op::StackSave | Op::StackRestore
-    };
+        | Op::DynAlloca | Op::StackSave | Op::StackRestore => Transfer::Opaque,
+        Op::Clz | Op::Ctz | Op::Popcnt => Transfer::Count,
+        Op::Project => Transfer::Project,
+        Op::Freeze => Transfer::Freeze,
+        Op::Not => Transfer::Not,
+        Op::Zext => Transfer::Zext,
+        Op::Sext => Transfer::Sext,
+        Op::Trunc => Transfer::Trunc,
+        Op::And => Transfer::And,
+        Op::Or => Transfer::Or,
+        Op::Xor => Transfer::Xor,
+        Op::Shl => Transfer::Shl,
+        Op::Lshr => Transfer::Lshr,
+        Op::Ashr => Transfer::Ashr,
+        Op::Add => Transfer::Add,
+        Op::Sub => Transfer::Sub,
+        Op::Mul => Transfer::Mul,
+        Op::Udiv => Transfer::Udiv,
+        Op::Urem => Transfer::Urem,
+        Op::Umin => Transfer::Umin,
+        Op::Umax => Transfer::Umax,
+        Op::UaddSat => Transfer::UaddSat,
+        Op::UsubSat => Transfer::UsubSat,
+        Op::Select => Transfer::Select,
+        Op::Icmp => Transfer::Icmp,
+    }
 }
 
-// Scalar transfers that do not participate in backward branch refinement.
-macro_rules! other_refinement_ops {
-    () => {
-        opaque_fact_ops!()
-        | Op::Shl | Op::Ashr | Op::Mul | Op::Udiv | Op::Urem | Op::Umin | Op::Umax | Op::UaddSat | Op::UsubSat
-        | Op::Select | Op::Project | Op::Clz | Op::Ctz | Op::Popcnt
-    };
+// Only these transfers participate in backward branch refinement.
+enum Refine {
+    Other, Freeze, Not, Zext, Sext, Trunc, And, Xor, Lshr, Add, Sub, Icmp,
+}
+
+fn refinement(op: Op) -> Refine {
+    match transfer(op) {
+        Transfer::Freeze => Refine::Freeze,
+        Transfer::Not => Refine::Not,
+        Transfer::Zext => Refine::Zext,
+        Transfer::Sext => Refine::Sext,
+        Transfer::Trunc => Refine::Trunc,
+        Transfer::And => Refine::And,
+        Transfer::Xor => Refine::Xor,
+        Transfer::Lshr => Refine::Lshr,
+        Transfer::Add => Refine::Add,
+        Transfer::Sub => Refine::Sub,
+        Transfer::Icmp => Refine::Icmp,
+        Transfer::Opaque | Transfer::Count | Transfer::Project | Transfer::Shl | Transfer::Ashr
+        | Transfer::Mul | Transfer::Udiv | Transfer::Urem | Transfer::Umin | Transfer::Umax
+        | Transfer::UaddSat | Transfer::UsubSat | Transfer::Select | Transfer::Or => Refine::Other,
+    }
 }
 
 /// Soundly evaluates a scalar integer [`Op`] on already-evaluated operand facts.
@@ -761,28 +804,28 @@ pub fn eval_op_fact(
         return ValFact::UNKNOWN_ANY;
     }
     let m = width_mask(width);
-    match op {
-        Op::Freeze => a.tighten(m),
-        Op::Not => eval_not(a, m),
-        Op::Zext => eval_zext(a, src_width, width),
-        Op::Sext => eval_sext(a, src_width, width),
-        Op::Trunc => eval_trunc(a, width),
-        Op::And => eval_and(a, b, m),
-        Op::Or => eval_or(a, b, m),
-        Op::Xor => eval_xor(a, b, m),
-        Op::Shl => eval_shl(a, b, width, m),
-        Op::Lshr => eval_lshr(a, b, width, m),
-        Op::Ashr => eval_ashr(a, b, width, m),
-        Op::Add => eval_add(a, b, m),
-        Op::Sub => eval_sub(a, b, m),
-        Op::Mul => eval_mul(a, b, width, m),
-        Op::Udiv => eval_udiv(a, b, m),
-        Op::Urem => eval_urem(a, b, m),
-        Op::Umin => eval_umin(a, b, m),
-        Op::Umax => eval_umax(a, b, m),
-        Op::UaddSat => eval_uadd_sat(a, b, m),
-        Op::UsubSat => eval_usub_sat(a, b, m),
-        Op::Select => {
+    match transfer(op) {
+        Transfer::Freeze => a.tighten(m),
+        Transfer::Not => eval_not(a, m),
+        Transfer::Zext => eval_zext(a, src_width, width),
+        Transfer::Sext => eval_sext(a, src_width, width),
+        Transfer::Trunc => eval_trunc(a, width),
+        Transfer::And => eval_and(a, b, m),
+        Transfer::Or => eval_or(a, b, m),
+        Transfer::Xor => eval_xor(a, b, m),
+        Transfer::Shl => eval_shl(a, b, width, m),
+        Transfer::Lshr => eval_lshr(a, b, width, m),
+        Transfer::Ashr => eval_ashr(a, b, width, m),
+        Transfer::Add => eval_add(a, b, m),
+        Transfer::Sub => eval_sub(a, b, m),
+        Transfer::Mul => eval_mul(a, b, width, m),
+        Transfer::Udiv => eval_udiv(a, b, m),
+        Transfer::Urem => eval_urem(a, b, m),
+        Transfer::Umin => eval_umin(a, b, m),
+        Transfer::Umax => eval_umax(a, b, m),
+        Transfer::UaddSat => eval_uadd_sat(a, b, m),
+        Transfer::UsubSat => eval_usub_sat(a, b, m),
+        Transfer::Select => {
             if let Some(cv) = cond.and_then(ValFact::is_constant) {
                 if (cv & 1) != 0 {
                     return a.tighten(m);
@@ -791,9 +834,9 @@ pub fn eval_op_fact(
             }
             a.meet(b, m)
         }
-        Op::Icmp => ValFact::unknown(1),
-        Op::Clz | Op::Ctz | Op::Popcnt => ValFact::from_range(0, u128::from(width), m),
-        opaque_fact_ops!() | Op::Project => ValFact::unknown(m),
+        Transfer::Icmp => ValFact::unknown(1),
+        Transfer::Count => ValFact::from_range(0, u128::from(width), m),
+        Transfer::Opaque | Transfer::Project => ValFact::unknown(m),
     }
 }
 
@@ -1618,35 +1661,35 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
         let pos = to_idx(at(view.data, inst, 0));
         (kind, at(view.extra, pos, NONE), at(view.extra, pos.saturating_add(1), NONE), NONE)
     };
-    match op {
-        Op::Freeze => unary(ExprKind::Freeze),
-        Op::Not => unary(ExprKind::Not),
-        Op::Zext => unary(ExprKind::Zext),
-        Op::Sext => unary(ExprKind::Sext),
-        Op::Trunc => unary(ExprKind::Trunc),
-        Op::And => binary(ExprKind::And),
-        Op::Or => binary(ExprKind::Or),
-        Op::Xor => binary(ExprKind::Xor),
-        Op::Shl => binary(ExprKind::Shl),
-        Op::Lshr => binary(ExprKind::Lshr),
-        Op::Ashr => binary(ExprKind::Ashr),
-        Op::Add => binary(ExprKind::Add),
-        Op::Sub => binary(ExprKind::Sub),
-        Op::Mul => binary(ExprKind::Mul),
-        Op::Udiv => binary(ExprKind::Udiv),
-        Op::Urem => binary(ExprKind::Urem),
-        Op::Umin => binary(ExprKind::Umin),
-        Op::Umax => binary(ExprKind::Umax),
-        Op::UaddSat => binary(ExprKind::UaddSat),
-        Op::UsubSat => binary(ExprKind::UsubSat),
-        Op::Select => {
+    match transfer(op) {
+        Transfer::Freeze => unary(ExprKind::Freeze),
+        Transfer::Not => unary(ExprKind::Not),
+        Transfer::Zext => unary(ExprKind::Zext),
+        Transfer::Sext => unary(ExprKind::Sext),
+        Transfer::Trunc => unary(ExprKind::Trunc),
+        Transfer::And => binary(ExprKind::And),
+        Transfer::Or => binary(ExprKind::Or),
+        Transfer::Xor => binary(ExprKind::Xor),
+        Transfer::Shl => binary(ExprKind::Shl),
+        Transfer::Lshr => binary(ExprKind::Lshr),
+        Transfer::Ashr => binary(ExprKind::Ashr),
+        Transfer::Add => binary(ExprKind::Add),
+        Transfer::Sub => binary(ExprKind::Sub),
+        Transfer::Mul => binary(ExprKind::Mul),
+        Transfer::Udiv => binary(ExprKind::Udiv),
+        Transfer::Urem => binary(ExprKind::Urem),
+        Transfer::Umin => binary(ExprKind::Umin),
+        Transfer::Umax => binary(ExprKind::Umax),
+        Transfer::UaddSat => binary(ExprKind::UaddSat),
+        Transfer::UsubSat => binary(ExprKind::UsubSat),
+        Transfer::Select => {
             let pos = to_idx(at(view.data, inst, 0));
             let cond = at(view.extra, pos, NONE);
             let t = at(view.extra, pos.saturating_add(1), NONE);
             let f = at(view.extra, pos.saturating_add(2), NONE);
             (ExprKind::Select, t, f, cond)
         }
-        Op::Icmp if view.flags(inst) == Flags::NONE => {
+        Transfer::Icmp if view.flags(inst) == Flags::NONE => {
             let pos = to_idx(at(view.data, inst, 0));
             let Some(ic) = IntCond::from_word(at(view.extra, pos, u32::MAX)) else {
                 return (ExprKind::None, NONE, NONE, NONE);
@@ -1655,7 +1698,7 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
             let rhs = at(view.extra, pos.saturating_add(2), NONE);
             (ExprKind::Icmp(ic), lhs, rhs, NONE)
         }
-        Op::Project if view.flags(inst) == Flags::NONE => {
+        Transfer::Project if view.flags(inst) == Flags::NONE => {
             let pos = to_idx(at(view.data, inst, 0));
             let pair = at(view.extra, pos, NONE);
             let field = at(view.extra, pos.saturating_add(1), u32::MAX);
@@ -1685,10 +1728,10 @@ fn extract_expr(view: &View<'_>, inst: usize, width: u32) -> (ExprKind, u32, u32
                     };
                     (kind, a, b, NONE)
                 }
-                _ => (ExprKind::None, NONE, NONE, NONE),
+                0 | 1 | 2.. => (ExprKind::None, NONE, NONE, NONE),
             }
         }
-        opaque_fact_ops!() | Op::Clz | Op::Ctz | Op::Popcnt | Op::Icmp | Op::Project => {
+        Transfer::Opaque | Transfer::Count | Transfer::Icmp | Transfer::Project => {
             (ExprKind::None, NONE, NONE, NONE)
         }
     }
@@ -2451,12 +2494,12 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             }
             out.push(v, tightened, m);
 
-            match self.view.op(idx) {
-                Op::Freeze => {
+            match refinement(self.view.op(idx)) {
+                Refine::Freeze => {
                     v = at(self.view.data, idx, NONE);
                     fact = tightened;
                 }
-                Op::Zext => {
+                Refine::Zext => {
                     let src = at(self.view.data, idx, NONE);
                     let src_w = self.width_of(to_idx(src));
                     if src_w == 0 {
@@ -2480,7 +2523,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         src_m,
                     );
                 }
-                Op::Sext => {
+                Refine::Sext => {
                     let src = at(self.view.data, idx, NONE);
                     let src_w = self.width_of(to_idx(src));
                     if src_w == 0 || src_w > w {
@@ -2524,7 +2567,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     }
                     .tighten(src_m);
                 }
-                Op::Trunc => {
+                Refine::Trunc => {
                     let src = at(self.view.data, idx, NONE);
                     let src_w = self.width_of(to_idx(src));
                     if src_w == 0 || src_w < w {
@@ -2541,8 +2584,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         src_m,
                     );
                 }
-                other_refinement_ops!()
-                | Op::Not | Op::And | Op::Or | Op::Xor | Op::Lshr | Op::Add | Op::Sub | Op::Icmp => return,
+                Refine::Other
+                | Refine::Not | Refine::And | Refine::Xor | Refine::Lshr | Refine::Add | Refine::Sub | Refine::Icmp => return,
             }
         }
     }
@@ -2557,15 +2600,15 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             }
             let ty = Ty(at(self.view.tys, idx, 0));
             let flagless = self.view.flags(idx) == Flags::NONE;
-            match self.view.op(idx) {
-                Op::Freeze => {
+            match refinement(self.view.op(idx)) {
+                Refine::Freeze => {
                     cond_v = at(self.view.data, idx, NONE);
                 }
-                Op::Not if flagless && ty == Ty::I1 => {
+                Refine::Not if flagless && ty == Ty::I1 => {
                     cond_v = at(self.view.data, idx, NONE);
                     want_true = !want_true;
                 }
-                Op::Xor if flagless && ty == Ty::I1 => {
+                Refine::Xor if flagless && ty == Ty::I1 => {
                     let pos = to_idx(at(self.view.data, idx, 0));
                     let a = at(self.view.extra, pos, NONE);
                     let b = at(self.view.extra, pos.saturating_add(1), NONE);
@@ -2583,7 +2626,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         break;
                     }
                 }
-                Op::Icmp if flagless => {
+                Refine::Icmp if flagless => {
                     let pos = to_idx(at(self.view.data, idx, 0));
                     let Some(ic) = IntCond::from_word(at(self.view.extra, pos, u32::MAX)) else {
                         break;
@@ -2623,7 +2666,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         want_true = !want_true;
                     }
                 }
-                Op::Trunc if flagless && ty == Ty::I1 => {
+                Refine::Trunc if flagless && ty == Ty::I1 => {
                     let src = at(self.view.data, idx, NONE);
                     let si = to_idx(src);
                     if si >= self.view.len() {
@@ -2655,9 +2698,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         break;
                     }
                 }
-                other_refinement_ops!()
-                | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Xor | Op::Lshr | Op::Add
-                | Op::Sub | Op::Icmp => break,
+                Refine::Other
+                | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Xor | Refine::Lshr | Refine::Add
+                | Refine::Sub | Refine::Icmp => break,
             }
         }
         (cond_v, want_true)
@@ -2903,8 +2946,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             return;
         }
         if let Some(upper) = upper_opt {
-            match self.view.op(expr_idx) {
-                Op::Sub => {
+            match refinement(self.view.op(expr_idx)) {
+                Refine::Sub => {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
                     let sl = at(self.view.extra, epos, NONE);
                     let sr = at(self.view.extra, epos.saturating_add(1), NONE);
@@ -2914,7 +2957,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         }
                     }
                 }
-                Op::Add => {
+                Refine::Add => {
                     let epos = to_idx(at(self.view.data, expr_idx, 0));
                     let al = at(self.view.extra, epos, NONE);
                     let ar = at(self.view.extra, epos.saturating_add(1), NONE);
@@ -2930,17 +2973,17 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                         }
                     }
                 }
-                other_refinement_ops!()
-                | Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Xor | Op::Lshr
-                | Op::Icmp => {}
+                Refine::Other
+                | Refine::Freeze | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Xor | Refine::Lshr
+                | Refine::Icmp => {}
             }
         }
 
         // XOR-range identity: propagates BOTH known 1-bits and known 0-bits symmetrically between
         // `a` and `b`, and backward through `Freeze`/`Zext`/`Sext`/`Trunc`.
         let implies_zero = matches!((rel, c), (IntCond::Eq | IntCond::Ule, 0) | (IntCond::Ult, 1));
-        let xor_masks: Option<(u32, u32, u128, u128)> = match self.view.op(expr_idx) {
-            Op::Xor => {
+        let xor_masks: Option<(u32, u32, u128, u128)> = match refinement(self.view.op(expr_idx)) {
+            Refine::Xor => {
                 let (eq_mask, flip_mask) = match rel {
                     IntCond::Eq => (!c & wmask, c & wmask),
                     IntCond::Ult if c > 0 => (hi_mask_for_max(c - 1, w, wmask), 0),
@@ -2957,7 +3000,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None
                 }
             }
-            Op::Lshr if implies_zero => {
+            Refine::Lshr if implies_zero => {
                 let epos = to_idx(at(self.view.data, expr_idx, 0));
                 let inner = at(self.view.extra, epos, NONE);
                 let shift = at(self.view.extra, epos.saturating_add(1), NONE);
@@ -2976,7 +3019,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None
                 }
             }
-            Op::And if implies_zero => {
+            Refine::And if implies_zero => {
                 let epos = to_idx(at(self.view.data, expr_idx, 0));
                 let x0 = at(self.view.extra, epos, NONE);
                 let x1 = at(self.view.extra, epos.saturating_add(1), NONE);
@@ -2997,9 +3040,9 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     None
                 }
             }
-            other_refinement_ops!()
-            | Op::Freeze | Op::Not | Op::Zext | Op::Sext | Op::Trunc | Op::And | Op::Or | Op::Lshr
-            | Op::Add | Op::Sub | Op::Icmp => None,
+            Refine::Other
+            | Refine::Freeze | Refine::Not | Refine::Zext | Refine::Sext | Refine::Trunc | Refine::And | Refine::Lshr
+            | Refine::Add | Refine::Sub | Refine::Icmp => None,
         };
 
         if let Some((a, b, eq_mask, flip_mask)) = xor_masks {
@@ -4011,7 +4054,8 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ValueInfo<'id
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{BrandedAlloc, LinearGuard, testing::TestHeap};
+    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, testing::TestHeap};
+    use crate::{GuardedVec, simplify::scratch_vec};
 
     use super::{ConstRange, KnownBits, ValFact, ValueInfo, eval_icmp_facts, eval_op_fact, width_mask};
     use crate::{
@@ -4377,9 +4421,11 @@ mod tests {
 
         // Representative 4-bit abstract facts covering constants, ranges, bitmasks, sign splits,
         // and full unknown.
-        let mut facts = blaze_own::Vec::new_in(TestHeap);
+        let heap = Erased::new(TestHeap);
+        let scratch = heap.handle();
+        let mut facts = scratch_vec(0, scratch);
         for c in 0..16u128 {
-            facts.push(ValFact::constant(c, m));
+            with alloc = scratch { facts.push(ValFact::constant(c, m)) };
         }
         for (lo, hi) in [
             (0u128, 1u128),
@@ -4396,7 +4442,7 @@ mod tests {
             (10, 15),
             (12, 14),
         ] {
-            facts.push(ValFact::from_range(lo, hi, m));
+            with alloc = scratch { facts.push(ValFact::from_range(lo, hi, m)) };
         }
         for (zeros, ones) in [
             (!m | 0b0001, 0u128),        // even
@@ -4407,10 +4453,10 @@ mod tests {
             (!m, 0b0101),                // bits 0 and 2 set
             (!m | 0b1010, 0b0001),       // bits 1,3 clear, bit 0 set
         ] {
-            facts.push(ValFact::from_bits(KnownBits { zeros, ones }, m));
+            with alloc = scratch { facts.push(ValFact::from_bits(KnownBits { zeros, ones }, m)) };
         }
         for (slo, shi) in [(-2i128, 2i128), (-4, 3), (-8, 2), (-8, 6), (-7, 7), (-3, -1)] {
-            facts.push(ValFact::from_signed_range(slo, shi, m));
+            with alloc = scratch { facts.push(ValFact::from_signed_range(slo, shi, m)) };
         }
 
         let check_invariants = |f: ValFact, mask: u128, label: &str| {
@@ -4443,8 +4489,8 @@ mod tests {
         ];
 
         for &op in &bin_ops {
-            for &fa in &facts {
-                for &fb in &facts {
+            for &fa in facts.iter() {
+                for &fb in facts.iter() {
                     let res = eval_op_fact(op, w, w, fa, fb, None);
                     check_invariants(res, m, op.name());
                     for a in 0..16u128 {
@@ -4468,7 +4514,7 @@ mod tests {
 
         // Unary `Not`, `Zext` (4->8), `Sext` (4->8), `Trunc` (8->4).
         let m8 = width_mask(8);
-        for &fa in &facts {
+        for &fa in facts.iter() {
             let not_f = eval_op_fact(Op::Not, w, w, fa, ValFact::UNKNOWN_ANY, None);
             check_invariants(not_f, m, "not");
             let zext_f = eval_op_fact(Op::Zext, 8, w, fa, ValFact::UNKNOWN_ANY, None);
@@ -4507,8 +4553,8 @@ mod tests {
 
         // Exhaustive soundness check of `eval_icmp_facts` across all 10 `IntCond`s.
         for &cond in &IntCond::ALL {
-            for &fa in &facts {
-                for &fb in &facts {
+            for &fa in facts.iter() {
+                for &fb in facts.iter() {
                     if let Some(expected) = eval_icmp_facts(cond, w, fa, fb) {
                         for a in 0..16u128 {
                             if !fa.contains(a) {
@@ -4532,8 +4578,8 @@ mod tests {
 
         // Exhaustive soundness check of `eval_add_overflow_flag` for both `SaddOverflow` and `UaddOverflow`.
         for (signed, ov_op) in [(true, Op::SaddOverflow), (false, Op::UaddOverflow)] {
-            for &fa in &facts {
-                for &fb in &facts {
+            for &fa in facts.iter() {
+                for &fb in facts.iter() {
                     if let Some(expected) = super::eval_add_overflow_flag(signed, w, fa, fb) {
                         for a in 0..16u128 {
                             if !fa.contains(a) {
@@ -4576,7 +4622,7 @@ mod tests {
     fn linear_work_on_256_way_switch_and_deep_diamond_cfg() {
         use crate::{Func, Value};
 
-        fn build_switch_cfg(k: usize) -> (Func<TestHeap>, Block, blaze_own::Vec<Block, TestHeap>, Value, Value, Value) {
+        fn build_switch_cfg(k: usize, scratch: Alloc<'_>) -> (Func<TestHeap>, Block, GuardedVec<'_, Block>, Value, Value, Value) {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
             let sig = b.sig(
                 Conv::C,
@@ -4586,9 +4632,9 @@ mod tests {
             );
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
-            let mut case_blks = blaze_own::Vec::with_capacity_in(k, TestHeap);
+            let mut case_blks = scratch_vec(k, scratch);
             for _ in 0..k {
-                case_blks.push(b.create_block(BlockKind::Normal));
+                with alloc = scratch { case_blks.push(b.create_block(BlockKind::Normal)) };
             }
             let default_blk = b.create_block(BlockKind::Normal);
             let merge = b.create_block(BlockKind::Normal);
@@ -4605,10 +4651,10 @@ mod tests {
             let d3 = b.binary(Op::Add, Flags::NONE, d2, d1);
             let d4 = b.binary(Op::Add, Flags::NONE, d3, d2);
             let d5 = b.binary(Op::Add, Flags::NONE, d4, d3);
-            let mut cases = blaze_own::Vec::with_capacity_in(k, TestHeap);
+            let mut cases = scratch_vec(k, scratch);
             for (i, &cb) in case_blks.iter().enumerate() {
                 let cv = u128::try_from(i).unwrap_or(0);
-                cases.push((cv, (cb, &[][..])));
+                with alloc = scratch { cases.push((cv, (cb, &[][..]))) };
             }
             b.switch(scrutinee, (default_blk, &[]), &cases);
 
@@ -4644,15 +4690,17 @@ mod tests {
             );
             b.set_signature(sig);
             let entry = b.create_block(BlockKind::Normal);
-            let mut heads = blaze_own::Vec::with_capacity_in(depth + 1, TestHeap);
-            let mut lefts = blaze_own::Vec::with_capacity_in(depth, TestHeap);
-            let mut rights = blaze_own::Vec::with_capacity_in(depth, TestHeap);
+            let heap = Erased::new(TestHeap);
+            let scratch = heap.handle();
+            let mut heads = scratch_vec(depth + 1, scratch);
+            let mut lefts = scratch_vec(depth, scratch);
+            let mut rights = scratch_vec(depth, scratch);
             for _ in 0..depth {
-                heads.push(b.create_block(BlockKind::Normal));
-                lefts.push(b.create_block(BlockKind::Normal));
-                rights.push(b.create_block(BlockKind::Normal));
+                with alloc = scratch { heads.push(b.create_block(BlockKind::Normal)) };
+                with alloc = scratch { lefts.push(b.create_block(BlockKind::Normal)) };
+                with alloc = scratch { rights.push(b.create_block(BlockKind::Normal)) };
             }
-            heads.push(b.create_block(BlockKind::Normal));
+            with alloc = scratch { heads.push(b.create_block(BlockKind::Normal)) };
             let cold = b.create_block(BlockKind::Normal);
 
             b.begin(entry);
@@ -4720,7 +4768,9 @@ mod tests {
         }
 
         // Measure 64-way vs 256-way switch (4x scale).
-        let (f_sw64, _, _, _, _, _) = build_switch_cfg(64);
+        let heap = Erased::new(TestHeap);
+        let scratch = heap.handle();
+        let (f_sw64, _, _, _, _, _) = build_switch_cfg(64, scratch);
         let work_sw64 = BrandedAlloc::scope(TestHeap, |balloc| {
             let vi_sw64 = LinearGuard::new(ValueInfo::analyze(f_sw64.view(), balloc), |v| v.free(balloc));
             let mut q_sw64 = 0u64;
@@ -4733,7 +4783,7 @@ mod tests {
             vi_sw64.analyze_work().saturating_add(q_sw64)
         });
 
-        let (f_sw256, entry_sw, cases_sw, scrut_sw, d5_sw, _) = build_switch_cfg(256);
+        let (f_sw256, entry_sw, cases_sw, scrut_sw, d5_sw, _) = build_switch_cfg(256, scratch);
         let work_sw256 = BrandedAlloc::scope(TestHeap, |balloc| {
             let vi_sw256 = LinearGuard::new(ValueInfo::analyze(f_sw256.view(), balloc), |v| v.free(balloc));
             let mut q_sw256 = 0u64;

@@ -29,15 +29,16 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, Vec};
 
 use super::{
+    scratch_filled, scratch_vec,
     decode::{BoolMode, IntMode::ZeroIndex, disjoint_or_const},
     SimplifyError,
     alias::{LoopExtent, LoopMemAccess, provably_noalias_bases, provably_noalias_loop_accesses},
-    bce_hoist::{AssumeRel, extract_assume_rels},
+    bce_hoist::{AssumeRel, extract_scratch_rels},
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, emit_data_val, filled,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, emit_data_val,
         for_each_operand_use, for_each_use, map_data_val, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
         push_bin, push_br, push_icmp, push_iconst, push_inst,
     },
@@ -45,7 +46,7 @@ use super::{
     at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
-    Block, Flags, Func, IntCond, Op, Ty, View,
+    GuardedVec, Block, Flags, Func, IntCond, Op, Ty, View,
     cfg::CfgAnalysis,
     func::BlockKind,
     op::{ConstKind, IntExtendKind, MemoryRole},
@@ -178,9 +179,9 @@ struct UnitStrideMem {
     inner_inbounds: bool,
 }
 
-struct VecLoopPlan<A: Allocator> {
+struct VecLoopPlan<'a> {
     /// Alias facts used when accepting this plan, reused for runtime guard emission.
-    assumes: Vec<AssumeRel, A>,
+    assumes: GuardedVec<'a, AssumeRel>,
     preheader: u32,
     pre_term: PreTerm,
     shape: LoopShape,
@@ -191,7 +192,7 @@ struct VecLoopPlan<A: Allocator> {
     /// Loop-invariant upper bound (`n` for counted IV, `end_ptr` for pointer IV).
     bound: u32,
     /// Secondary lockstep pointer IVs stepping by `1 << step_shift` in sync with primary IV.
-    sec_ptr_ivs: Vec<SecPtrIv, A>,
+    sec_ptr_ivs: GuardedVec<'a, SecPtrIv>,
     /// Working scalar element type (`I8`, `I16`, `I32`, `I64`, `F32`, `F64`).
     elem_ty: Ty,
     /// 128-bit (or `vec_bytes`) working vector type (`<lanes x elem_ty>`).
@@ -201,20 +202,20 @@ struct VecLoopPlan<A: Allocator> {
     /// Number of lanes per vector (`16, 8, 4, 2`).
     lanes: u32,
     /// Original `preheader` jump arguments to `header`.
-    pre_args: Vec<u32, A>,
+    pre_args: &'a [u32],
     /// Reduction accumulators (0 for pure map/store loops, >= 1 for reduction or store+reduction loops).
-    reductions: Vec<ReductionSpec, A>,
+    reductions: GuardedVec<'a, ReductionSpec>,
     /// Unit-stride loads in body order.
-    loads: Vec<UnitStrideMem, A>,
+    loads: GuardedVec<'a, UnitStrideMem>,
     /// Unit-stride stores in body order (0 for pure reduction, >= 1 for map/SoA/store+reduction loops).
-    stores: Vec<UnitStrideMem, A>,
+    stores: GuardedVec<'a, UnitStrideMem>,
     /// All pure vectorizable body instructions (in topological body order) needed to compute
     /// `elem_val`s / `store_val`s, excluding `loads` and `reductions`.
-    vec_exprs: Vec<u32, A>,
+    vec_exprs: GuardedVec<'a, u32>,
     /// Loop-invariant scalar values referenced by `vec_exprs` that must be splatted in `vec_pre`.
-    inv_scalars: Vec<u32, A>,
+    inv_scalars: GuardedVec<'a, u32>,
     /// Original `SingleBlock` exit arguments (referencing `header` defs) for direct exit when tail is empty.
-    single_exit_args: Vec<u32, A>,
+    single_exit_args: &'a [u32],
 }
 
 #[inline]
@@ -889,7 +890,7 @@ fn is_reduction_op(op: Op, flags: Flags, elem_ty: Ty) -> bool {
 }
 
 /// Structural checks shared by vector reductions, maps and prefix scans.
-struct LoopHeader<A: Allocator> {
+struct LoopHeader<'a> {
     preheader: u32,
     pre_term_kind: PreTerm,
     shape: LoopShape,
@@ -897,15 +898,15 @@ struct LoopHeader<A: Allocator> {
     back_args_start: usize,
     cond_val: u32,
     stay_is_then: bool,
-    pre_args: Vec<u32, A>,
-    single_exit_args: Vec<u32, A>,
+    pre_args: &'a [u32],
+    single_exit_args: &'a [u32],
 }
 
 /// A candidate spans at most two blocks. For each definition record its only
 /// foreign user block, NONE for local uses only, or its own block for multiple
 /// foreign users. Edge arguments are uses in the predecessor.
-fn foreign_users<A: Allocator + Copy>(view: &View<'_>, owners: &[u32], alloc: A) -> Vec<u32, A> {
-    let mut users = filled(view.len(), NONE, &alloc);
+fn foreign_users<'a>(view: &View<'_>, owners: &[u32], scratch: Alloc<'a>) -> GuardedVec<'a, u32> {
+    let mut users = scratch_filled(view.len(), NONE, scratch);
     for inst in 0..view.len() {
         let user = at(owners, inst);
         for_each_use(view, inst, |v| {
@@ -925,14 +926,13 @@ fn escapes_loop(users: &[u32], inst: usize, owner: u32, header: u32, body: u32) 
     user != NONE && (user == owner || (user != header && user != body))
 }
 
-fn recognize_header<A: Allocator + Copy>(
-    view: &View<'_>,
+fn recognize_header<'a, A: Allocator + Copy>(
+    view: &View<'a>,
     h: usize,
     inst_block: &[u32],
     users: &[u32],
     preds: &crate::cfg::AllPreds<A>,
-    alloc: A,
-) -> Option<LoopHeader<A>> {
+) -> Option<LoopHeader<'a>> {
     let header = to_u32(h);
     if view.block_kind(Block(header)) != BlockKind::Normal {
         return None;
@@ -992,7 +992,7 @@ fn recognize_header<A: Allocator + Copy>(
     } else {
         return None;
     };
-    let pre_args = Vec::from_slice_in(view.extra.get(pre_args_start..)?.get(..h_params.len())?, alloc);
+    let pre_args = view.extra.get(pre_args_start..)?.get(..h_params.len())?;
 
     // Determine loop shape (SingleBlock or HeaderBody), accepting either branch polarity.
     let (shape, body_block, back_args_start, cond_val, stay_is_then, single_exit_args) = if latch == header {
@@ -1010,10 +1010,9 @@ fn recognize_header<A: Allocator + Copy>(
         let e_argc = to_idx(*view.extra.get(e_at.checked_add(1)?)?);
         let else_args = view.extra.get(e_at.checked_add(2)?..)?.get(..e_argc)?;
         if t_blk == header && e_blk != header && t_argc == h_params.len() {
-            let ex_args = Vec::from_slice_in(else_args, alloc);
-            (LoopShape::SingleBlock { header, exit: e_blk }, header, idx + 3, cv, true, ex_args)
+            (LoopShape::SingleBlock { header, exit: e_blk }, header, idx + 3, cv, true, else_args)
         } else if e_blk == header && t_blk != header && e_argc == h_params.len() {
-            let ex_args = Vec::from_slice_in(view.extra.get(idx + 3..e_at)?, alloc);
+            let ex_args = view.extra.get(idx + 3..e_at)?;
             (LoopShape::SingleBlock { header, exit: t_blk }, header, e_at + 2, cv, false, ex_args)
         } else {
             return None;
@@ -1083,7 +1082,7 @@ fn recognize_header<A: Allocator + Copy>(
             bat + 2,
             cv,
             stay_then,
-            Vec::new_in(alloc),
+            view.extra.get(..0)?,
         )
     };
 
@@ -1137,10 +1136,10 @@ struct Induction {
 
 /// Decode the continuation test and the IV it bounds. Only mixed-width maps
 /// may use a pointer stride different from the working element size.
-fn recognize_induction<A: Allocator>(
+fn recognize_induction(
     view: &View<'_>,
     header: u32,
-    candidate: &LoopHeader<A>,
+    candidate: &LoopHeader<'_>,
     inst_block: &[u32],
     base_elem_shift: u32,
     allow_mixed: bool,
@@ -1182,7 +1181,7 @@ fn recognize_induction<A: Allocator>(
             if !is_step1 {
                 continue;
             }
-            let start_is_zero = ZeroIndex.const_u64(view, to_idx(at(&candidate.pre_args, pos))) == Some(0);
+            let start_is_zero = ZeroIndex.const_u64(view, to_idx(at(candidate.pre_args, pos))) == Some(0);
             let bound_opt = if stay_on_cmp {
                 if raw_lhs == cmp_target && (exit_ic == IntCond::Ult || (start_is_zero && exit_ic == IntCond::Ne)) {
                     Some(raw_rhs)
@@ -1204,7 +1203,7 @@ fn recognize_induction<A: Allocator>(
             {
                 return Some(Induction {
                     iv_pos: pos, iv_inst: p_inst, iv_next_inst: back_v,
-                    iv_init: at(&candidate.pre_args, pos), bound: bnd, iv_kind: IvKind::Counted { iv_ty: p_ty },
+                    iv_init: at(candidate.pre_args, pos), bound: bnd, iv_kind: IvKind::Counted { iv_ty: p_ty },
                 });
             }
         } else if p_ty == Ty::PTR {
@@ -1240,7 +1239,7 @@ fn recognize_induction<A: Allocator>(
             {
                 return Some(Induction {
                     iv_pos: pos, iv_inst: p_inst, iv_next_inst: back_v,
-                    iv_init: at(&candidate.pre_args, pos), bound: end_val, iv_kind: IvKind::Pointer { ptr_shift },
+                    iv_init: at(candidate.pre_args, pos), bound: end_val, iv_kind: IvKind::Pointer { ptr_shift },
                 });
             }
         }
@@ -1267,15 +1266,16 @@ fn mask_op(op: Op) -> Option<MaskOp> {
     }
 }
 
-fn find_vectorizable_loop<'id, A: Allocator + Copy>(
-    view: &View<'_>,
+fn find_vectorizable_loop<'a, 'id, A: Allocator + Copy>(
+    view: &View<'a>,
     vec_bytes: u32,
     inst_block: &[u32],
     users: &[u32],
     preds: &crate::cfg::AllPreds<A>,
     #[blaze::consumes] vi: &mut Option<ValueInfo<'id>>,
     balloc: &BrandedAlloc<'id, A>,
-) -> Option<VecLoopPlan<A>> {
+    scratch: Alloc<'a>,
+) -> Option<VecLoopPlan<'a>> {
     let alloc = *balloc.alloc();
     let len = view.len();
     let mut alias_cfg = None;
@@ -1283,14 +1283,14 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
     // still permits every preheader to rescan a very large entry block.
     let mut assume_work = len.saturating_mul(4);
     // Reuse scratch and clear marks only in the candidate blocks.
-    let mut body_uses = filled(len, 0u8, &alloc);
-    let mut is_reduction_update = filled(len, false, &alloc);
-    let mut needed = filled(len, false, &alloc);
-    let mut secondary = filled(len, false, &alloc);
+    let mut body_uses = scratch_filled(len, 0u8, scratch);
+    let mut is_reduction_update = scratch_filled(len, false, scratch);
+    let mut needed = scratch_filled(len, false, scratch);
+    let mut secondary = scratch_filled(len, false, scratch);
     for h in 1..view.blocks() {
         let header = to_u32(h);
         let h_params = view.params(Block(header));
-        let Some(candidate) = recognize_header(view, h, inst_block, users, preds, alloc) else {
+        let Some(candidate) = recognize_header(view, h, inst_block, users, preds) else {
             continue;
         };
         let body_block = candidate.body_block;
@@ -1626,8 +1626,8 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         // Keep mixed-width stores, masks and pointer steps under their existing gates.
         let avx2_sum_candidate =
             vec_bytes == 32 && has_int_mem && load_count == 1 && store_count == 0 && h_params.len() == 2;
-        let mut sec_ptr_ivs: Vec<SecPtrIv, A> = Vec::new_in(alloc);
-        let mut reductions: Vec<ReductionSpec, A> = Vec::new_in(alloc);
+        let mut sec_ptr_ivs: GuardedVec<'_, SecPtrIv> = scratch_vec(0, scratch);
+        let mut reductions: GuardedVec<'_, ReductionSpec> = scratch_vec(0, scratch);
         // Every accepted accumulator is read once by its update, or twice
         // for select(cond, acc + 1, acc). Count these uses once per loop.
         for i in h_params.clone().chain(body_start..body_end) {
@@ -1671,7 +1671,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                     sec_ptr_ivs.push(SecPtrIv {
                         param_pos: pos,
                         param_inst: p_inst,
-                        init_val: at(&pre_args, pos),
+                        init_val: at(pre_args, pos),
                         step_inst: back_v,
                         step_shift,
                     });
@@ -1711,7 +1711,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                     reductions.push(ReductionSpec {
                         param_pos: pos,
                         acc_ty: p_ty,
-                        init_val: at(&pre_args, pos),
+                        init_val: at(pre_args, pos),
                         op: Op::Add,
                         flags: Flags::NONE,
                         update_inst: back_v,
@@ -1740,7 +1740,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                     reductions.push(ReductionSpec {
                         param_pos: pos,
                         acc_ty: p_ty,
-                        init_val: at(&pre_args, pos),
+                        init_val: at(pre_args, pos),
                         op: Op::Add,
                         flags: Flags::NONE,
                         update_inst: back_v,
@@ -1814,7 +1814,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                 reductions.push(ReductionSpec {
                     param_pos: pos,
                     acc_ty: p_ty,
-                    init_val: at(&pre_args, pos),
+                    init_val: at(pre_args, pos),
                     op: red_op,
                     // Scalar prefixes can all be finite while lane sums overflow to
                     // opposite infinities and their combination produces NaN.
@@ -1855,8 +1855,8 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
 
         // Match every load/store address as unit-stride at its own `mem_shift`
         // (counted `base + (row_off + i) * mem_elem_bytes` or pointer-IV `p + const_off`).
-        let mut loads: Vec<UnitStrideMem, A> = Vec::new_in(alloc);
-        let mut stores: Vec<UnitStrideMem, A> = Vec::new_in(alloc);
+        let mut loads: GuardedVec<'_, UnitStrideMem> = scratch_vec(0, scratch);
+        let mut stores: GuardedVec<'_, UnitStrideMem> = scratch_vec(0, scratch);
         for inst in body_start..body_end {
             let op = view.op(inst);
             if avx2_sum && op != Op::Load && !super::dce::removable(op) {
@@ -1988,7 +1988,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         // Only vectorize SingleBlock loops when all exit args are either outside values (<= preheader) or reduction updates.
         if matches!(shape, LoopShape::SingleBlock { .. }) {
             let mut exit_ok = true;
-            for &ea in &single_exit_args {
+            for &ea in single_exit_args.iter() {
                 let ei = to_idx(ea);
                 let eb = at(inst_block, ei);
                 if is_loop_blk(eb) {
@@ -2023,9 +2023,9 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
             set_at(&mut needed, i, false);
             set_at(&mut secondary, i, false);
         }
-        let mut stack: Vec<u32, A> = Vec::new_in(alloc);
+        let mut stack: GuardedVec<'_, u32> = scratch_vec(0, scratch);
         let mut expr_bad = false;
-        for red in &reductions {
+        for red in reductions.iter() {
             match red.input {
                 ReductionInput::Elem(ev) | ReductionInput::OrderedFadd { elem: ev, .. } => stack.push(ev),
                 ReductionInput::Fma { a, b, .. } | ReductionInput::CountCond { a, b, .. } => {
@@ -2045,12 +2045,12 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         if expr_bad {
             continue;
         }
-        for st in &stores {
+        for st in stores.iter() {
             stack.push(st.store_val);
         }
-        let mut inv_scalars: Vec<u32, A> = Vec::new_in(alloc);
+        let mut inv_scalars: GuardedVec<'_, u32> = scratch_vec(0, scratch);
         let mut seen_inv_scalars = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-        for iv in &sec_ptr_ivs {
+        for iv in sec_ptr_ivs.iter() {
             set_at(&mut secondary, to_idx(iv.param_inst), true);
             set_at(&mut secondary, to_idx(iv.step_inst), true);
         }
@@ -2294,7 +2294,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
             continue;
         }
 
-        let mut vec_exprs: Vec<u32, A> = Vec::new_in(alloc);
+        let mut vec_exprs: GuardedVec<'_, u32> = scratch_vec(0, scratch);
         if body_block != header {
             let h_end = view.block(Block(header)).end - 1;
             for inst in h_params.end..h_end {
@@ -2326,7 +2326,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                 }
                 let assumes = pre_assumes.get_or_insert_with(|| {
                     let cfg = alias_cfg.get_or_insert_with(|| CfgAnalysis::build(view, alloc));
-                    let mut rels = Vec::new_in(alloc);
+                    let mut rels = scratch_vec(0, scratch);
                     let mut cur = preheader;
                     for _ in 0..64 {
                         if to_idx(cur) >= view.blocks() {
@@ -2341,7 +2341,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                         assume_work = left;
                         for inst in block {
                             if view.op(inst) == Op::Assume {
-                                extract_assume_rels(view, at(view.data, inst), true, &mut rels);
+                                extract_scratch_rels(view, at(view.data, inst), true, &mut rels);
                             }
                         }
                         if cur == 0 {
@@ -2354,7 +2354,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                         cur = parent;
                     }
                     if let PreTerm::Br { cond, header_is_then, .. } = pre_term_kind {
-                        extract_assume_rels(view, cond, header_is_then, &mut rels);
+                        extract_scratch_rels(view, cond, header_is_then, &mut rels);
                     }
                     rels
                 });
@@ -2383,7 +2383,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
             let mut alias_unsafe = false;
             let mut alias_pairs = 0usize;
             for (si, st) in stores.iter().enumerate() {
-                for ld in &loads {
+                for ld in loads.iter() {
                     if ld.base == st.base && ld.row_idx_off == st.row_idx_off {
                         if (ld.mem_shift != st.mem_shift || ld.const_off != st.const_off || ld.inst >= st.inst)
                             && !pair_noalias(st, ld)
@@ -2450,7 +2450,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         }
 
         return Some(VecLoopPlan {
-            assumes: pre_assumes.unwrap_or_else(|| Vec::new_in(alloc)),
+            assumes: pre_assumes.unwrap_or_else(|| scratch_vec(0, scratch)),
             preheader,
             pre_term: pre_term_kind,
             shape,
@@ -2532,11 +2532,11 @@ fn extract_loop_extent_parts(view: &View<'_>, iv_kind: IvKind, iv_init: u32, bou
     }
 }
 
-fn extract_loop_extent(view: &View<'_>, plan: &VecLoopPlan<impl Allocator>) -> LoopExtent {
+fn extract_loop_extent(view: &View<'_>, plan: &VecLoopPlan<'_>) -> LoopExtent {
     extract_loop_extent_parts(view, plan.iv_kind, plan.iv_init, plan.bound)
 }
 
-struct PrefixScanPlan<A: Allocator> {
+struct PrefixScanPlan<'a> {
     preheader: u32,
     pre_term: PreTerm,
     shape: LoopShape,
@@ -2555,30 +2555,29 @@ struct PrefixScanPlan<A: Allocator> {
     store_mem_attr: u32,
     inclusive: bool,
     acc_update_inst: u32,
-    pre_args: Vec<u32, A>,
-    single_exit_args: Vec<u32, A>,
+    pre_args: &'a [u32],
+    single_exit_args: &'a [u32],
 }
 
 /// Matches a clean in-place wrapping-add prefix-scan loop (`I64` or `I32`, inclusive or
 /// exclusive, `IvKind::Pointer` or `IvKind::Counted`, `HeaderBody` or `SingleBlock`,
 /// `PreTerm::Jump` or `PreTerm::Br`) eligible for 8-way decoupled parallel prefix-scan
 /// transformation (`1` loop-carried `add` per 8 elements).
-fn find_prefix_scan_loop<'id, A: Allocator + Copy>(
-    view: &View<'_>,
+fn find_prefix_scan_loop<'a, 'id, A: Allocator + Copy>(
+    view: &View<'a>,
     inst_block: &[u32],
     users: &[u32],
     preds: &crate::cfg::AllPreds<A>,
     #[blaze::consumes] vi: &mut Option<ValueInfo<'id>>,
     balloc: &BrandedAlloc<'id, A>,
-) -> Option<PrefixScanPlan<A>> {
-    let alloc = *balloc.alloc();
+) -> Option<PrefixScanPlan<'a>> {
     for h in 1..view.blocks() {
         let header = to_u32(h);
         let h_params = view.params(Block(header));
         if h_params.len() != 2 {
             continue;
         }
-        let Some(candidate) = recognize_header(view, h, inst_block, users, preds, alloc) else {
+        let Some(candidate) = recognize_header(view, h, inst_block, users, preds) else {
             continue;
         };
         let body_block = candidate.body_block;
@@ -2653,7 +2652,7 @@ fn find_prefix_scan_loop<'id, A: Allocator + Copy>(
         if Ty(at(view.tys, acc_param_idx)) != elem_ty {
             continue;
         }
-        let acc_init = at(&pre_args, acc_pos);
+        let acc_init = at(pre_args, acc_pos);
         let acc_update = at(view.extra, back_args_start + acc_pos);
         let acc_upd_i = to_idx(acc_update);
         if at(inst_block, acc_upd_i) != body_block
@@ -2710,7 +2709,7 @@ fn find_prefix_scan_loop<'id, A: Allocator + Copy>(
 
         if matches!(shape, LoopShape::SingleBlock { .. }) {
             let mut exit_ok = true;
-            for &ea in &single_exit_args {
+            for &ea in single_exit_args.iter() {
                 let eb = at(inst_block, to_idx(ea));
                 if is_loop_blk(eb) {
                     if ea != acc_update {
@@ -2899,9 +2898,11 @@ fn emit_extent_guard<A: Allocator + Copy>(
 /// (`acc_next = acc + p07`).
 fn emit_prefix_scan_loop<A: Allocator + Copy>(
     view: &View<'_>,
-    plan: PrefixScanPlan<A>,
+    plan: PrefixScanPlan<'_>,
     alloc: A,
 ) -> Result<VectorizeOutput<A>, SimplifyError> {
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
     const SCAN_K: u64 = 8;
     let blocks = view.blocks();
     let len = view.len();
@@ -2922,7 +2923,7 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
     let scan_loop_blk = to_u32(insert_at + guard_extra + 1);
     let scan_tail_blk = if is_single { to_u32(insert_at + guard_extra + 2) } else { NONE };
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut blk_map: GuardedVec<'_, u32> = scratch_vec(blocks, scratch);
     for b in 0..blocks {
         blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + extra_blocks) });
     }
@@ -2948,7 +2949,7 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, scratch);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -2973,7 +2974,7 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
             {
                 let cond_emit = EmitVal::resolve(&val_map, cond);
                 let other_blk_new = at(&blk_map, to_idx(other_blk));
-                let mut other_args_new: Vec<EmitVal, A> = Vec::with_capacity_in(other_argc, alloc);
+                let mut other_args_new: GuardedVec<'_, EmitVal> = scratch_vec(other_argc, scratch);
                 for k in 0..other_argc {
                     other_args_new.push(EmitVal::resolve(&val_map, at(view.extra, other_args_start + k)));
                 }
@@ -2993,8 +2994,8 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
             );
 
             let fallback_args = [
-                EmitVal::resolve(&val_map, at(&plan.pre_args, 0)),
-                EmitVal::resolve(&val_map, at(&plan.pre_args, 1)),
+                EmitVal::resolve(&val_map, at(plan.pre_args, 0)),
+                EmitVal::resolve(&val_map, at(plan.pre_args, 1)),
             ];
             push_br_emit(&mut func, EmitVal::New(go_scan), scan_pre_blk, &[], orig_header_new, &fallback_args, &mut fixups);
 
@@ -3162,9 +3163,9 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
                     let mut tail_args = [EmitVal::New(0); 2];
                     set_at(&mut tail_args, plan.iv_pos, EmitVal::New(tail_iv_val));
                     set_at(&mut tail_args, plan.acc_pos, EmitVal::New(acc_final));
-                    let mut direct_exit_args: Vec<EmitVal, A> =
-                        Vec::with_capacity_in(plan.single_exit_args.len(), alloc);
-                    for &ea in &plan.single_exit_args {
+                    let mut direct_exit_args: GuardedVec<'_, EmitVal> =
+                        scratch_vec(plan.single_exit_args.len(), scratch);
+                    for &ea in plan.single_exit_args.iter() {
                         if ea == plan.acc_update_inst {
                             direct_exit_args.push(EmitVal::New(acc_final));
                         } else {
@@ -3246,6 +3247,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
     vec_bytes: u32,
     alloc: A,
 ) -> Result<VectorizeOutput<A>, SimplifyError> {
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
     if !has_vectorizable_loop_candidate(&view) {
         return Ok(VectorizeOutput {
             func: view.to_func_in(alloc),
@@ -3256,10 +3259,10 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
     let mut vi: LinearGuard<Option<ValueInfo<'_>>, _> =
         LinearGuard::new(None, |v| v.drop_with(balloc));
     let (vec_plan, scan_plan) = {
-        let inst_block = super::dce::owners(&view, &alloc);
+        let inst_block = super::dce::scratch_owners(&view, scratch);
         let preds = crate::cfg::AllPreds::build(&view, alloc);
-        let users = foreign_users(&view, &inst_block, alloc);
-        if let Some(plan) = find_vectorizable_loop(&view, vec_bytes, &inst_block, &users, &preds, &mut *vi, balloc) {
+        let users = foreign_users(&view, &inst_block, scratch);
+        if let Some(plan) = find_vectorizable_loop(&view, vec_bytes, &inst_block, &users, &preds, &mut *vi, balloc, scratch) {
             (Some(plan), None)
         } else {
             (None, find_prefix_scan_loop(&view, &inst_block, &users, &preds, &mut *vi, balloc))
@@ -3363,7 +3366,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
         (NONE, to_u32(insert_at + guard_extra + 1), to_u32(insert_at + guard_extra + 2), NONE)
     };
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut blk_map: GuardedVec<'_, u32> = scratch_vec(blocks, scratch);
     for b in 0..blocks {
         blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + extra_blocks) });
     }
@@ -3411,7 +3414,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
         }
     };
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, scratch);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -3436,7 +3439,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             {
                 let cond_emit = EmitVal::resolve(&val_map, cond);
                 let other_blk_new = at(&blk_map, to_idx(other_blk));
-                let mut other_args_new: Vec<EmitVal, A> = Vec::with_capacity_in(other_argc, alloc);
+                let mut other_args_new: GuardedVec<'_, EmitVal> = scratch_vec(other_argc, scratch);
                 for k in 0..other_argc {
                     other_args_new.push(EmitVal::resolve(&val_map, at(view.extra, other_args_start + k)));
                 }
@@ -3496,15 +3499,15 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             // checks across every non-noalias `(store, load)` and `(store_a, store_b)` pair:
             //   same-width `(store, load)` with `ld.inst < st.inst`: `(d == 0) | (umin(d, -d) >= len)`
             //   mixed-width or `(store_a, store_b)` / load-after-store: `(d_ba >= len_a) & (d_ab >= len_b)`
-            let mut pre_load_eff_bases: Vec<EmitVal, A> = Vec::new_in(alloc);
-            let mut pre_store_eff_bases: Vec<EmitVal, A> = Vec::new_in(alloc);
+            let mut pre_load_eff_bases: GuardedVec<'_, EmitVal> = scratch_vec(0, scratch);
+            let mut pre_store_eff_bases: GuardedVec<'_, EmitVal> = scratch_vec(0, scratch);
             let mut iv_init_bytes_by_shift: [Option<EmitVal>; 4] = [None; 4];
             if !plan.stores.is_empty() {
-                for st in &plan.stores {
+                for st in plan.stores.iter() {
                     let eff = emit_eff_base(&mut func, st.base, st.row_idx_off, st.mem_shift, &val_map, &mut fixups);
                     pre_store_eff_bases.push(eff);
                 }
-                for ld in &plan.loads {
+                for ld in plan.loads.iter() {
                     let existing = plan
                         .stores
                         .iter()
@@ -3831,8 +3834,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 }
             }
 
-            let mut fallback_args: Vec<EmitVal, A> = Vec::with_capacity_in(plan.pre_args.len(), alloc);
-            for &a in &plan.pre_args {
+            let mut fallback_args: GuardedVec<'_, EmitVal> = scratch_vec(plan.pre_args.len(), scratch);
+            for &a in plan.pre_args.iter() {
                 fallback_args.push(EmitVal::resolve(&val_map, a));
             }
             push_br_emit(&mut func, EmitVal::New(go_vec), vec_pre_blk, &[], orig_header_new, &fallback_args, &mut fixups);
@@ -3877,9 +3880,9 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             let mut stream_index = Map::new(MapOpts {
                 hasher: FixedState, alloc, capacity: Some(stream_count),
             });
-            let mut streams: Vec<PtrStream, A> =
-                Vec::with_capacity_in(stream_count, alloc);
-            let mut load_stream_idx: Vec<usize, A> = Vec::with_capacity_in(plan.loads.len(), alloc);
+            let mut streams: GuardedVec<'_, PtrStream> =
+                scratch_vec(stream_count, scratch);
+            let mut load_stream_idx: GuardedVec<'_, usize> = scratch_vec(plan.loads.len(), scratch);
             for (lidx, ld) in plan.loads.iter().enumerate() {
                 let key = (ld.base, ld.row_idx_off, ld.mem_shift);
                 if let Some(&si) = stream_index.get(&key) {
@@ -3912,7 +3915,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     load_stream_idx.push(si);
                 }
             }
-            let mut store_stream_idx: Vec<usize, A> = Vec::with_capacity_in(plan.stores.len(), alloc);
+            let mut store_stream_idx: GuardedVec<'_, usize> = scratch_vec(plan.stores.len(), scratch);
             for (sidx, st) in plan.stores.iter().enumerate() {
                 let key = (st.base, st.row_idx_off, st.mem_shift);
                 if let Some(&si) = stream_index.get(&key) {
@@ -4017,8 +4020,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     }
                 }
             };
-            let mut sec_ptr_ends: Vec<u32, A> = Vec::with_capacity_in(plan.sec_ptr_ivs.len(), alloc);
-            for sec in &plan.sec_ptr_ivs {
+            let mut sec_ptr_ends: GuardedVec<'_, u32> = scratch_vec(plan.sec_ptr_ivs.len(), scratch);
+            for sec in plan.sec_ptr_ivs.iter() {
                 let si_init = EmitVal::resolve(&val_map, sec.init_val);
                 let se = if streams
                     .first()
@@ -4037,8 +4040,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 sec_ptr_ends.push(se);
             }
 
-            let mut red_id_splats: Vec<EmitVal, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
-            for red in &plan.reductions {
+            let mut red_id_splats: GuardedVec<'_, EmitVal> = scratch_vec(plan.reductions.len(), scratch);
+            for red in plan.reductions.iter() {
                 if matches!(red.input, ReductionInput::OrderedFadd { .. }) || (needs_chunk && is_minmax_op(red.op)) {
                     // Ordered sums carry a scalar. Chunked extrema splat their carry in vec_chunk.
                     red_id_splats.push(EmitVal::resolve(&val_map, red.init_val));
@@ -4083,14 +4086,14 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 (NONE, NONE)
             };
             // Hoist invariant scalar splats and body constant splats once into `vec_pre`!
-            let mut inv_splat_map: Vec<(u32, u32), A> = Vec::with_capacity_in(plan.inv_scalars.len(), alloc);
-            for &sv in &plan.inv_scalars {
+            let mut inv_splat_map: GuardedVec<'_, (u32, u32)> = scratch_vec(plan.inv_scalars.len(), scratch);
+            for &sv in plan.inv_scalars.iter() {
                 let sv_data = map_data_val(func.ops.len(), &val_map, sv, &mut fixups);
                 let sp = push_inst(&mut func, Op::Splat, Flags::NONE, plan.vec_ty, sv_data, 0);
                 inv_splat_map.push((sv, sp));
             }
-            let mut body_const_splats: Vec<(usize, u32), A> = Vec::new_in(alloc);
-            for &ei in &plan.vec_exprs {
+            let mut body_const_splats: GuardedVec<'_, (usize, u32)> = scratch_vec(0, scratch);
+            for &ei in plan.vec_exprs.iter() {
                 let e = to_idx(ei);
                 if matches!(view.op(e), Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide) {
                     let c_new = copy_remapped_with_fixups(&view, e, &val_map, Some(&blk_map), &mut func, &mut fixups);
@@ -4109,13 +4112,13 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 0
             };
             let (loop_p0_end, chunk_acc_params, chunk_rem_after) = if needs_chunk {
-                let mut chunk_init_args: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(chunk_arg_count, alloc);
-                for s in &streams {
+                let mut chunk_init_args: GuardedVec<'_, EmitVal> =
+                    scratch_vec(chunk_arg_count, scratch);
+                for s in streams.iter() {
                     chunk_init_args.push(s.init_ptr);
                 }
                 chunk_init_args.push(EmitVal::New(p0_vec_bytes));
-                for red in &plan.reductions {
+                for red in plan.reductions.iter() {
                     chunk_init_args.push(EmitVal::resolve(&val_map, red.init_val));
                 }
                 push_jump_emit(&mut func, vec_chunk_blk, &chunk_init_args, &mut fixups);
@@ -4123,13 +4126,13 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 // --- Emit `vec_chunk` block (overflow-free chunking for widening `CountCond` reductions) ---
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(BlockKind::Normal.to_byte());
-                let mut chunk_ptrs: Vec<u32, A> = Vec::with_capacity_in(streams.len(), alloc);
+                let mut chunk_ptrs: GuardedVec<'_, u32> = scratch_vec(streams.len(), scratch);
                 for _ in 0..streams.len() {
                     chunk_ptrs.push(push_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0, 0));
                 }
                 let chunk_rem_bytes = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
-                let mut chunk_accs: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
-                for red in &plan.reductions {
+                let mut chunk_accs: GuardedVec<'_, u32> = scratch_vec(plan.reductions.len(), scratch);
+                for red in plan.reductions.iter() {
                     chunk_accs.push(push_inst(&mut func, Op::Param, Flags::NONE, red.acc_ty, 0, 0));
                 }
                 let cur_p0 = at(&chunk_ptrs, 0);
@@ -4138,9 +4141,9 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 let c_end = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, cur_p0, step_c);
                 let rem_after = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, chunk_rem_bytes, step_c);
 
-                let mut vloop_args: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(loop_arg_count, alloc);
-                for &cp in &chunk_ptrs {
+                let mut vloop_args: GuardedVec<'_, EmitVal> =
+                    scratch_vec(loop_arg_count, scratch);
+                for &cp in chunk_ptrs.iter() {
                     vloop_args.push(EmitVal::New(cp));
                 }
                 for ((red, &carry), &identity) in plan.reductions.iter().zip(chunk_accs.iter()).zip(red_id_splats.iter())
@@ -4161,10 +4164,10 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 push_jump_emit(&mut func, vec_loop_blk, &vloop_args, &mut fixups);
                 (c_end, chunk_accs, rem_after)
             } else {
-                let mut vec_init_args: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(loop_arg_count, alloc);
+                let mut vec_init_args: GuardedVec<'_, EmitVal> =
+                    scratch_vec(loop_arg_count, scratch);
                 if use_ptr_iv {
-                    for s in &streams {
+                    for s in streams.iter() {
                         vec_init_args.push(s.init_ptr);
                     }
                 } else {
@@ -4180,13 +4183,13 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     }
                 }
                 push_jump_emit(&mut func, vec_loop_blk, &vec_init_args, &mut fixups);
-                (p0_end, Vec::new_in(alloc), NONE)
+                (p0_end, scratch_vec(0, scratch), NONE)
             };
 
             // --- Emit `vec_loop` block (4x = 64B/iter or 2x = 32B/iter 128-bit SIMD!) ---
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(BlockKind::Normal.to_byte());
-            let mut ptr_params: Vec<u32, A> = Vec::with_capacity_in(streams.len(), alloc);
+            let mut ptr_params: GuardedVec<'_, u32> = scratch_vec(streams.len(), scratch);
             let iv_v = if use_ptr_iv {
                 for _ in 0..streams.len() {
                     ptr_params.push(push_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0, 0));
@@ -4199,8 +4202,8 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 };
                 push_inst(&mut func, Op::Param, Flags::NONE, iv_ty, 0, 0)
             };
-            let mut vacc_params: Vec<[u32; 4], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
-            for red in &plan.reductions {
+            let mut vacc_params: GuardedVec<'_, [u32; 4]> = scratch_vec(plan.reductions.len(), scratch);
+            for red in plan.reductions.iter() {
                 let mut row = [NONE; 4];
                 if matches!(red.input, ReductionInput::OrderedFadd { .. }) {
                     set_at(&mut row, 0, push_inst(&mut func, Op::Param, Flags::NONE, red.acc_ty, 0, 0));
@@ -4214,21 +4217,21 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
 
             // Emit contiguous adjacent vector loads directly off running pointers (each stream using
             // its own `mem_vec_ty` and byte stride `lanes << mem_shift`).
-            let mut vmaps: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(unroll, alloc);
+            let mut vmaps: GuardedVec<'_, GuardedVec<'_, u32>> = scratch_vec(unroll, scratch);
             for _ in 0..unroll {
-                vmaps.push(filled(len, NONE, &alloc));
+                vmaps.push(scratch_filled(len, NONE, scratch));
             }
-            for &(sv, sp) in &inv_splat_map {
-                for vm in &mut vmaps {
+            for &(sv, sp) in inv_splat_map.iter() {
+                for vm in vmaps.iter_mut() {
                     set_at(vm, to_idx(sv), sp);
                 }
             }
-            for &(e, sp) in &body_const_splats {
-                for vm in &mut vmaps {
+            for &(e, sp) in body_const_splats.iter() {
+                for vm in vmaps.iter_mut() {
                     set_at(vm, e, sp);
                 }
             }
-            let mut ptr_nexts = filled(streams.len(), NONE, &alloc);
+            let mut ptr_nexts = scratch_filled(streams.len(), NONE, scratch);
             for (lidx, ld) in plan.loads.iter().enumerate() {
                 let si = at(&load_stream_idx, lidx);
                 let vptr = at(&ptr_params, si);
@@ -4256,7 +4259,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             // `Smin`/`Smax`/`Umin`/`Umax`, `<lanes x i1>` boolean mask trees, `Zext`/`Sext`/`Trunc`,
             // `Not`, `Icmp`, and `Select`).
             let mask_ty = plan.vec_ty.with_elem(crate::ty::Scalar::I1);
-            for &ei in &plan.vec_exprs {
+            for &ei in plan.vec_exprs.iter() {
                 let e = to_idx(ei);
                 let op = view.op(e);
                 let fl = Flags(at(view.flags, e));
@@ -4267,7 +4270,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     let idx = to_idx(at(view.data, e));
                     let cond_w = at(view.extra, idx);
                     let (a, bv) = (to_idx(at(view.extra, idx + 1)), to_idx(at(view.extra, idx + 2)));
-                    for vm in &mut vmaps {
+                    for vm in vmaps.iter_mut() {
                         let dst = to_u32(func.extra.len());
                         func.extra.push(cond_w);
                         func.extra.push(at(vm, a));
@@ -4279,7 +4282,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     match mask_op(op) {
                         Some(MaskOp::Not) => {
                             let src = to_idx(at(view.data, e));
-                            for vm in &mut vmaps {
+                            for vm in vmaps.iter_mut() {
                                 let nv = push_inst(&mut func, Op::Not, fl, mask_ty, at(vm, src), 0);
                                 set_at(vm, e, nv);
                             }
@@ -4289,7 +4292,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                             let (li, ri) = (to_idx(at(view.extra, idx)), to_idx(at(view.extra, idx + 1)));
                             let lc = ZeroIndex.const_u64(&view, li).filter(|&k| k <= 1);
                             let rc = ZeroIndex.const_u64(&view, ri).filter(|&k| k <= 1);
-                            for vm in &mut vmaps {
+                            for vm in vmaps.iter_mut() {
                                 let nv = if op == Op::Xor && rc == Some(1) {
                                     push_inst(&mut func, Op::Not, Flags::NONE, mask_ty, at(vm, li), 0)
                                 } else if op == Op::Xor && lc == Some(1) {
@@ -4313,7 +4316,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                             );
                             let tc = ZeroIndex.const_u64(&view, tv).filter(|&k| k <= 1).map(|k| k == 1);
                             let fc = ZeroIndex.const_u64(&view, fv).filter(|&k| k <= 1).map(|k| k == 1);
-                            for vm in &mut vmaps {
+                            for vm in vmaps.iter_mut() {
                                 let vc = at(vm, cv);
                                 let nv = match (tc, fc) {
                                     (None, Some(false)) => {
@@ -4366,7 +4369,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         to_idx(at(view.extra, idx + 1)),
                         to_idx(at(view.extra, idx + 2)),
                     );
-                    for vm in &mut vmaps {
+                    for vm in vmaps.iter_mut() {
                         let dst = to_u32(func.extra.len());
                         func.extra.push(at(vm, cv));
                         func.extra.push(at(vm, tv));
@@ -4377,13 +4380,13 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 } else if matches!(op, Op::Zext | Op::Sext | Op::Trunc) {
                     let src = to_idx(at(view.data, e));
                     let dst_vty = lane_vec_ty(ety, plan.lanes, plan.elem_ty).unwrap_or(plan.vec_ty);
-                    for vm in &mut vmaps {
+                    for vm in vmaps.iter_mut() {
                         let nv = push_inst(&mut func, op, fl, dst_vty, at(vm, src), 0);
                         set_at(vm, e, nv);
                     }
                 } else if op == Op::Not {
                     let src = to_idx(at(view.data, e));
-                    for vm in &mut vmaps {
+                    for vm in vmaps.iter_mut() {
                         let nv = push_inst(&mut func, Op::Not, fl, plan.vec_ty, at(vm, src), 0);
                         set_at(vm, e, nv);
                     }
@@ -4394,14 +4397,14 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         to_idx(at(view.extra, idx + 1)),
                         to_idx(at(view.extra, idx + 2)),
                     );
-                    for vm in &mut vmaps {
+                    for vm in vmaps.iter_mut() {
                         let nv = push_tern(&mut func, op, fl, plan.vec_ty, at(vm, a), at(vm, bv), at(vm, cv));
                         set_at(vm, e, nv);
                     }
                 } else {
                     let idx = to_idx(at(view.data, e));
                     let (a, bv) = (to_idx(at(view.extra, idx)), to_idx(at(view.extra, idx + 1)));
-                    for vm in &mut vmaps {
+                    for vm in vmaps.iter_mut() {
                         let nv = push_bin(&mut func, op, fl, plan.vec_ty, at(vm, a), at(vm, bv));
                         set_at(vm, e, nv);
                     }
@@ -4433,14 +4436,14 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             }
 
             // Update `unroll` independent vector accumulators and test `p0_next != loop_p0_end`!
-            let mut vec_back_args: Vec<u32, A> =
-                Vec::with_capacity_in(loop_arg_count, alloc);
+            let mut vec_back_args: GuardedVec<'_, u32> =
+                scratch_vec(loop_arg_count, scratch);
             let red_arg_count = vector_arg_count(
                 pre_term_inst, if needs_chunk { streams.len() } else { 0 }, plan.reductions.len(), unroll,
             )?;
-            let mut vec_red_args: Vec<u32, A> = Vec::with_capacity_in(red_arg_count, alloc);
+            let mut vec_red_args: GuardedVec<'_, u32> = scratch_vec(red_arg_count, scratch);
             let iv_v_next = if use_ptr_iv {
-                for &pn in &ptr_nexts {
+                for &pn in ptr_nexts.iter() {
                     vec_back_args.push(pn);
                     if needs_chunk {
                         vec_red_args.push(pn);
@@ -4460,7 +4463,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             for (ridx, red) in plan.reductions.iter().enumerate() {
                 if let ReductionInput::OrderedFadd { elem, acc_is_lhs } = red.input {
                     let mut cur_acc = vacc_params.get(ridx).and_then(|row| row.first()).copied().unwrap_or(NONE);
-                    for vm in &vmaps {
+                    for vm in vmaps.iter() {
                         let v_elem = at(vm, to_idx(elem));
                         for lane in 0..plan.lanes {
                             let lane_v = push_extract(&mut func, plan.elem_ty, v_elem, lane);
@@ -4541,14 +4544,14 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             // --- Emit `vec_reduce` block (tree-reduces all accumulators; uses `vec_end` from `vec_pre`!) ---
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(BlockKind::Normal.to_byte());
-            let mut done_ptr_params: Vec<u32, A> = Vec::with_capacity_in(if needs_chunk { streams.len() } else { 0 }, alloc);
+            let mut done_ptr_params: GuardedVec<'_, u32> = scratch_vec(if needs_chunk { streams.len() } else { 0 }, scratch);
             if needs_chunk {
                 for _ in 0..streams.len() {
                     done_ptr_params.push(push_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0, 0));
                 }
             }
-            let mut done_acc_params: Vec<[u32; 4], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
-            for red in &plan.reductions {
+            let mut done_acc_params: GuardedVec<'_, [u32; 4]> = scratch_vec(plan.reductions.len(), scratch);
+            for red in plan.reductions.iter() {
                 let mut row = [NONE; 4];
                 if matches!(red.input, ReductionInput::OrderedFadd { .. }) {
                     set_at(&mut row, 0, push_inst(&mut func, Op::Param, Flags::NONE, red.acc_ty, 0, 0));
@@ -4559,7 +4562,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 }
                 done_acc_params.push(row);
             }
-            let mut red_scalar_vals: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+            let mut red_scalar_vals: GuardedVec<'_, u32> = scratch_vec(plan.reductions.len(), scratch);
             for (ridx, red) in plan.reductions.iter().enumerate() {
                 let [d0, d1, d2, d3] = done_acc_params.get(ridx).copied().unwrap_or([NONE; 4]);
                 if matches!(red.input, ReductionInput::OrderedFadd { .. }) {
@@ -4626,15 +4629,15 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 red_scalar_vals.push(final_s);
             }
 
-            let build_exit_args = |accs: &[u32]| -> Vec<EmitVal, A> {
+            let build_exit_args = |accs: &[u32]| {
                 let mut by_update = Map::new(MapOpts {
                     hasher: FixedState, alloc, capacity: Some(plan.reductions.len()),
                 });
                 for (red, &acc) in plan.reductions.iter().zip(accs.iter()) {
                     by_update.insert(red.update_inst, acc);
                 }
-                let mut args = Vec::with_capacity_in(plan.single_exit_args.len(), alloc);
-                for &ea in &plan.single_exit_args {
+                let mut args = scratch_vec(plan.single_exit_args.len(), scratch);
+                for &ea in plan.single_exit_args.iter() {
                     args.push(if let Some(&acc) = by_update.get(&ea) {
                         EmitVal::New(acc)
                     } else {
@@ -4643,9 +4646,9 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 }
                 args
             };
-            let build_tail_args = |accs: &[u32]| -> Vec<EmitVal, A> {
+            let build_tail_args = |accs: &[u32]| {
                 // Every non-IV parameter has an indexed carry in the plan.
-                let mut targs = filled(plan.pre_args.len(), EmitVal::New(vec_end), &alloc);
+                let mut targs = scratch_filled(plan.pre_args.len(), EmitVal::New(vec_end), scratch);
                 for (sec, &end) in plan.sec_ptr_ivs.iter().zip(sec_ptr_ends.iter()) {
                     set_at(&mut targs, sec.param_pos, EmitVal::New(end));
                 }
@@ -4658,26 +4661,26 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
             if needs_chunk {
                 let k_z64 = push_iconst(&mut func, Ty::I64, 0);
                 let more_chunks = push_icmp(&mut func, IntCond::Ne, chunk_rem_after, k_z64);
-                let mut chunk_back_args: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(chunk_arg_count, alloc);
-                for &dp in &done_ptr_params {
+                let mut chunk_back_args: GuardedVec<'_, EmitVal> =
+                    scratch_vec(chunk_arg_count, scratch);
+                for &dp in done_ptr_params.iter() {
                     chunk_back_args.push(EmitVal::New(dp));
                 }
                 chunk_back_args.push(EmitVal::New(chunk_rem_after));
-                for &rs in &red_scalar_vals {
+                for &rs in red_scalar_vals.iter() {
                     chunk_back_args.push(EmitVal::New(rs));
                 }
                 if is_single {
-                    let mut red_emit: Vec<EmitVal, A> = Vec::with_capacity_in(red_scalar_vals.len(), alloc);
-                    for &rs in &red_scalar_vals {
+                    let mut red_emit: GuardedVec<'_, EmitVal> = scratch_vec(red_scalar_vals.len(), scratch);
+                    for &rs in red_scalar_vals.iter() {
                         red_emit.push(EmitVal::New(rs));
                     }
                     push_br_emit(&mut func, EmitVal::New(more_chunks), vec_chunk_blk, &chunk_back_args, vec_tail_blk, &red_emit, &mut fixups);
                     // --- Emit `vec_tail` block for `SingleBlock` chunked reductions ---
                     func.block_starts.push(to_u32(func.ops.len()));
                     func.block_kinds.push(BlockKind::Normal.to_byte());
-                    let mut final_accs: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
-                    for red in &plan.reductions {
+                    let mut final_accs: GuardedVec<'_, u32> = scratch_vec(plan.reductions.len(), scratch);
+                    for red in plan.reductions.iter() {
                         final_accs.push(push_inst(&mut func, Op::Param, Flags::NONE, red.acc_ty, 0, 0));
                     }
                     let tail_args = build_tail_args(&final_accs);
@@ -4803,16 +4806,18 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<VectorizeOutput<A>, SimplifyError> {
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
     if view.head.ptr_bits != 64 || view.blocks() < 2 {
         return Ok(VectorizeOutput { func: view.to_func_in(alloc), stats: VectorizeStats::default() });
     }
     let blocks = view.blocks();
     let len = view.len();
 
-    let inst_block = super::dce::owners(&view, &alloc);
+    let inst_block = super::dce::scratch_owners(&view, scratch);
     let preds = crate::cfg::AllPreds::build(&view, alloc);
 
-    let users = foreign_users(&view, &inst_block, alloc);
+    let users = foreign_users(&view, &inst_block, scratch);
 
     struct DivSite {
         lshr_inst: u32,
@@ -4834,27 +4839,27 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         OrXor,
     }
 
-    struct IvDivPlan<A: Allocator> {
+    struct IvDivPlan<'a> {
         preheader: u32,
         header: u32,
         iv_inst: u32,
         iv_init: u32,
         bound: u32,
-        pre_args: Vec<u32, A>,
-        reductions: Vec<ReductionSpec, A>,
-        div_sites: Vec<DivSite, A>,
-        body_insts: Vec<(u32, LaneExpr), A>,
+        pre_args: &'a [u32],
+        reductions: GuardedVec<'a, ReductionSpec>,
+        div_sites: GuardedVec<'a, DivSite>,
+        body_insts: GuardedVec<'a, (u32, LaneExpr)>,
     }
 
     const U32_FAST_MAX: u64 = 1u64 << 30;
-    let found: Option<(IvDivPlan<A>, bool)> = BrandedAlloc::scope(alloc, |balloc| {
+    let found: Option<(IvDivPlan<'_>, bool)> = BrandedAlloc::scope(alloc, |balloc| {
     let mut vi: LinearGuard<Option<ValueInfo<'_>>, _> =
         LinearGuard::new(None, |v| v.drop_with(balloc));
-    let mut found: Option<IvDivPlan<A>> = None;
+    let mut found: Option<IvDivPlan<'_>> = None;
     // Each accepted body has exactly one predecessor and is visited once.
-    let mut is_red_upd = filled(len, false, &alloc);
-    let mut is_div_umulhi = filled(len, false, &alloc);
-    let mut is_div_lshr = filled(len, false, &alloc);
+    let mut is_red_upd = scratch_filled(len, false, scratch);
+    let mut is_div_umulhi = scratch_filled(len, false, scratch);
+    let mut is_div_lshr = scratch_filled(len, false, scratch);
     for h in 1..blocks {
         let header = to_u32(h);
         if view.block_kind(Block(header)) != BlockKind::Normal {
@@ -4915,7 +4920,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             continue;
         }
 
-        let pre_args = Vec::from_slice_in(view.extra.get(pre_at.checked_add(2)?..)?.get(..h_params.len())?, alloc);
+        let pre_args = view.extra.get(pre_at.checked_add(2)?..)?.get(..h_params.len())?;
 
         // Find unit-step `i64` IV.
         let mut found_iv = None;
@@ -4950,7 +4955,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         }
 
         // Match reductions (`Add`/`Xor`/`Or`/`And` on `I64`).
-        let mut reductions: Vec<ReductionSpec, A> = Vec::new_in(alloc);
+        let mut reductions: GuardedVec<'_, ReductionSpec> = scratch_vec(0, scratch);
         let mut bad = false;
         for pos in 0..h_params.len() {
             if pos == iv_pos {
@@ -4976,7 +4981,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             reductions.push(ReductionSpec {
                 param_pos: pos,
                 acc_ty: Ty::I64,
-                init_val: at(&pre_args, pos),
+                init_val: at(pre_args, pos),
                 op: bop,
                 flags: Flags::NONE,
                 update_inst: back_v,
@@ -4994,7 +4999,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         }
 
         // Match `lshr(umulhi(iv, magic64), sh64)` division sites and validate all other body ops are `<2 x i64>`-vectorizable!
-        let mut div_sites: Vec<DivSite, A> = Vec::new_in(alloc);
+        let mut div_sites: GuardedVec<'_, DivSite> = scratch_vec(0, scratch);
         for inst in body_start..body_end {
             if view.op(inst) == Op::Lshr && Ty(at(view.tys, inst)) == Ty::I64 {
                 let idx = to_idx(at(view.data, inst));
@@ -5032,7 +5037,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         }
 
         let iv_next_idx = to_idx(iv_next_inst);
-        let mut body_insts: Vec<(u32, LaneExpr), A> = Vec::new_in(alloc);
+        let mut body_insts: GuardedVec<'_, (u32, LaneExpr)> = scratch_vec(0, scratch);
         for inst in body_start..body_end {
             if inst == iv_next_idx || at(&is_red_upd, inst) || at(&is_div_umulhi, inst) {
                 continue;
@@ -5074,7 +5079,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             v == iv_inst || ((body_start..body_end).contains(&i)
                 && i != iv_next_idx && !at(&is_red_upd, i) && !at(&is_div_umulhi, i))
         };
-        for &(bi, _) in &body_insts {
+        for &(bi, _) in body_insts.iter() {
             if !at(&is_div_lshr, to_idx(bi)) {
                 for_each_use(&view, to_idx(bi), |v| {
                     if is_loop_blk(at(&inst_block, to_idx(v))) && !mapped(v) {
@@ -5089,7 +5094,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             continue;
         }
 
-        let iv_init = at(&pre_args, iv_pos);
+        let iv_init = at(pre_args, iv_pos);
         let info = ValueInfo::get_or_analyze(&mut *vi, view, balloc);
         if trip_count_provably_below(
             &view,
@@ -5130,8 +5135,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             // Track `[lo, hi]` value bounds for `iv in 0..=U32_FAST_MAX`, plus exact multiples
             // `Some((d, k))` meaning `val == k * (iv / d)` so `Sub(iv, k * (iv / d))` with `k <= d`
             // is proven non-negative (`>= 0`) without borrowing!
-            let mut bounds: Vec<Option<(u64, u64)>, A> = Vec::with_capacity_in(len, alloc);
-            let mut q_mul: Vec<Option<(u64, u64)>, A> = Vec::with_capacity_in(len, alloc);
+            let mut bounds: GuardedVec<'_, Option<(u64, u64)>> = scratch_vec(len, scratch);
+            let mut q_mul: GuardedVec<'_, Option<(u64, u64)>> = scratch_vec(len, scratch);
             for _ in 0..len {
                 bounds.push(None);
                 q_mul.push(None);
@@ -5140,7 +5145,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             let mut ok32 = true;
             // Both lists are in body order. Consume each division once.
             let mut sites = plan.div_sites.iter().peekable();
-            for &(bi, expr) in &plan.body_insts {
+            for &(bi, expr) in plan.body_insts.iter() {
                 let idx = to_idx(bi);
                 if let Some(ds) = sites.next_if(|ds| ds.lshr_inst == bi) {
                     set_at(&mut bounds, idx, Some((0, U32_FAST_MAX / ds.divisor)));
@@ -5251,7 +5256,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 }
             }
             if ok32 {
-                for red in &plan.reductions {
+                for red in plan.reductions.iter() {
                     let ReductionInput::Elem(ev) = red.input else {
                         ok32 = false;
                         break;
@@ -5299,7 +5304,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
     let vloop_blk = to_u32(insert_at + 1);
     let vred_blk = to_u32(insert_at + 2);
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut blk_map: GuardedVec<'_, u32> = scratch_vec(blocks, scratch);
     for b in 0..blocks {
         blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) });
     }
@@ -5316,7 +5321,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, scratch);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -5343,8 +5348,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             let g0 = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, has_rem, fits_u32);
             let go_vec = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, g0, enough);
 
-            let mut fb_args: Vec<EmitVal, A> = Vec::with_capacity_in(plan.pre_args.len(), alloc);
-            for &a in &plan.pre_args {
+            let mut fb_args: GuardedVec<'_, EmitVal> = scratch_vec(plan.pre_args.len(), scratch);
+            for &a in plan.pre_args.iter() {
                 fb_args.push(EmitVal::resolve(&val_map, a));
             }
             push_br_emit(&mut func, EmitVal::New(go_vec), vpre_blk, &[], orig_hdr_new, &fb_args, &mut fixups);
@@ -5385,7 +5390,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 let mut div_splats = Map::new(MapOpts {
                     hasher: FixedState, alloc, capacity: Some(plan.div_sites.len()),
                 });
-                for ds in &plan.div_sites {
+                for ds in plan.div_sites.iter() {
                     let km = push_iconst(&mut func, Ty::I32, u64::from(ds.magic32));
                     let vm = push_inst(&mut func, Op::Splat, Flags::NONE, vec32_ty, km, 0);
                     let rem_sh = ds.rshift - 32;
@@ -5398,8 +5403,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     div_splats.insert(ds.lshr_inst, (vm, vs));
                 }
 
-                let mut inv_splats: Vec<(u32, u32), A> = Vec::new_in(alloc);
-                for &(bi, _) in &plan.body_insts {
+                let mut inv_splats: GuardedVec<'_, (u32, u32)> = scratch_vec(0, scratch);
+                for &(bi, _) in plan.body_insts.iter() {
                     if div_splats.contains_key(&bi) {
                         continue;
                     }
@@ -5420,11 +5425,11 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     });
                 }
 
-                let mut vinit_args: Vec<EmitVal, A> = Vec::with_capacity_in(div_arg_count, alloc);
+                let mut vinit_args: GuardedVec<'_, EmitVal> = scratch_vec(div_arg_count, scratch);
                 vinit_args.push(iv_init_emit);
                 vinit_args.push(EmitVal::New(vi0_init));
                 let id_c = push_iconst(&mut func, Ty::I64, 0);
-                for _ in &plan.reductions {
+                for _ in plan.reductions.iter() {
                     for _ in 0..UNROLL {
                         let vacc = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, id_c, 0);
                         vinit_args.push(EmitVal::New(vacc));
@@ -5437,7 +5442,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_v = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let vi0 = push_inst(&mut func, Op::Param, Flags::NONE, vec32_ty, 0, 0);
-                let mut vacc_params: Vec<[u32; UNROLL], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+                let mut vacc_params: GuardedVec<'_, [u32; UNROLL]> = scratch_vec(plan.reductions.len(), scratch);
                 for _ in 0..plan.reductions.len() {
                     let a0 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
                     let a1 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
@@ -5446,8 +5451,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     vacc_params.push([a0, a1, a2, a3]);
                 }
 
-                let mut body_const_splats: Vec<(usize, u32), A> = Vec::new_in(alloc);
-                for &(bi, _) in &plan.body_insts {
+                let mut body_const_splats: GuardedVec<'_, (usize, u32)> = scratch_vec(0, scratch);
+                for &(bi, _) in plan.body_insts.iter() {
                     let b_idx = to_idx(bi);
                     if let Some(cval) = ZeroIndex.const_u64(&view, b_idx) {
                         let c32 = push_iconst(&mut func, Ty::I32, cval);
@@ -5456,11 +5461,11 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     }
                 }
 
-                let mut next_accs: Vec<[u32; UNROLL], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+                let mut next_accs: GuardedVec<'_, [u32; UNROLL]> = scratch_vec(plan.reductions.len(), scratch);
                 for _ in 0..plan.reductions.len() {
                     next_accs.push([NONE; UNROLL]);
                 }
-                let mut vmap = filled(len, NONE, &alloc);
+                let mut vmap = scratch_filled(len, NONE, scratch);
                 let mut cur_vi = vi0;
                 for u in 0..UNROLL {
                     let vi_u = if u == 0 {
@@ -5470,13 +5475,13 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                         cur_vi
                     };
                     set_at(&mut vmap, to_idx(plan.iv_inst), vi_u);
-                    for &(old, sp) in &inv_splats {
+                    for &(old, sp) in inv_splats.iter() {
                         set_at(&mut vmap, to_idx(old), sp);
                     }
-                    for &(b_idx, sp) in &body_const_splats {
+                    for &(b_idx, sp) in body_const_splats.iter() {
                         set_at(&mut vmap, b_idx, sp);
                     }
-                    for &(bi, _) in &plan.body_insts {
+                    for &(bi, _) in plan.body_insts.iter() {
                         let b_idx = to_idx(bi);
                         if let Some(&(vm32, vsh_opt)) = div_splats.get(&bi) {
                             let hi = push_bin(&mut func, Op::Umulhi, Flags::NONE, vec32_ty, vi_u, vm32);
@@ -5521,10 +5526,10 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 
                 let iv_next = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_v, k_step);
                 let vi0_next = push_bin(&mut func, Op::Add, Flags::NONE, vec32_ty, cur_vi, v_off4);
-                let mut vback_args: Vec<u32, A> = Vec::with_capacity_in(div_arg_count, alloc);
+                let mut vback_args: GuardedVec<'_, u32> = scratch_vec(div_arg_count, scratch);
                 vback_args.push(iv_next);
                 vback_args.push(vi0_next);
-                for row in &next_accs {
+                for row in next_accs.iter() {
                     for &v in row {
                         vback_args.push(v);
                     }
@@ -5537,9 +5542,9 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_done = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let _vi_done = push_inst(&mut func, Op::Param, Flags::NONE, vec32_ty, 0, 0);
-                let mut red_scalars: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+                let mut red_scalars: GuardedVec<'_, u32> = scratch_vec(plan.reductions.len(), scratch);
                 // All block parameters must precede the first reduction.
-                for row in &mut next_accs {
+                for row in next_accs.iter_mut() {
                     for lane in row {
                         *lane = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
                     }
@@ -5559,7 +5564,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                         &mut fixups,
                     ));
                 }
-                let mut tail_args = filled(plan.pre_args.len(), EmitVal::New(iv_done), &alloc);
+                let mut tail_args = scratch_filled(plan.pre_args.len(), EmitVal::New(iv_done), scratch);
                 for (red, &acc) in plan.reductions.iter().zip(red_scalars.iter()) {
                     set_at(&mut tail_args, red.param_pos, EmitVal::New(acc));
                 }
@@ -5589,7 +5594,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 let mut div_splats = Map::new(MapOpts {
                     hasher: FixedState, alloc, capacity: Some(plan.div_sites.len()),
                 });
-                for ds in &plan.div_sites {
+                for ds in plan.div_sites.iter() {
                     let km = push_iconst(&mut func, Ty::I64, u64::from(ds.magic32));
                     let vm = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, km, 0);
                     let ks = push_iconst(&mut func, Ty::I64, u64::from(ds.rshift));
@@ -5597,8 +5602,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     div_splats.insert(ds.lshr_inst, (vm, vs));
                 }
                 // Hoist any constant shifts / loop-invariant scalars used by `body_insts`.
-                let mut inv_splats: Vec<(u32, u32), A> = Vec::new_in(alloc);
-                for &(bi, _) in &plan.body_insts {
+                let mut inv_splats: GuardedVec<'_, (u32, u32)> = scratch_vec(0, scratch);
+                for &(bi, _) in plan.body_insts.iter() {
                     if div_splats.contains_key(&bi) {
                         continue;
                     }
@@ -5614,10 +5619,10 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     });
                 }
 
-                let mut vinit_args: Vec<EmitVal, A> = Vec::with_capacity_in(div_arg_count, alloc);
+                let mut vinit_args: GuardedVec<'_, EmitVal> = scratch_vec(div_arg_count, scratch);
                 vinit_args.push(iv_init_emit);
                 vinit_args.push(EmitVal::New(vi0_init));
-                for red in &plan.reductions {
+                for red in plan.reductions.iter() {
                     let id_c = push_iconst(&mut func, Ty::I64, if red.op == Op::And { u64::MAX } else { 0 });
                     for _ in 0..UNROLL {
                         let vacc = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, id_c, 0);
@@ -5631,7 +5636,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_v = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let vi0 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                let mut vacc_params: Vec<[u32; UNROLL], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+                let mut vacc_params: GuardedVec<'_, [u32; UNROLL]> = scratch_vec(plan.reductions.len(), scratch);
                 for _ in 0..plan.reductions.len() {
                     let a0 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
                     let a1 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
@@ -5641,8 +5646,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 }
 
                 // Hoist any loop-body constants once at the top of `vloop` (constant splat).
-                let mut body_const_splats: Vec<(usize, u32), A> = Vec::new_in(alloc);
-                for &(bi, _) in &plan.body_insts {
+                let mut body_const_splats: GuardedVec<'_, (usize, u32)> = scratch_vec(0, scratch);
+                for &(bi, _) in plan.body_insts.iter() {
                     let b_idx = to_idx(bi);
                     if matches!(view.op(b_idx), Op::Iconst | Op::IconstWide) {
                         let c_new = copy_remapped_with_fixups(&view, b_idx, &val_map, Some(&blk_map), &mut func, &mut fixups);
@@ -5653,11 +5658,11 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 
                 // Interleave lane-by-lane (`u = 0..4`) chaining `vi_{u+1} = vi_u + v_off2` so peak
                 // live vector register count stays at ~10 (ZERO stack spills on AArch64!).
-                let mut next_accs: Vec<[u32; UNROLL], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+                let mut next_accs: GuardedVec<'_, [u32; UNROLL]> = scratch_vec(plan.reductions.len(), scratch);
                 for _ in 0..plan.reductions.len() {
                     next_accs.push([NONE; UNROLL]);
                 }
-                let mut vmap = filled(len, NONE, &alloc);
+                let mut vmap = scratch_filled(len, NONE, scratch);
                 let mut cur_vi = vi0;
                 for u in 0..UNROLL {
                     let vi_u = if u == 0 {
@@ -5667,13 +5672,13 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                         cur_vi
                     };
                     set_at(&mut vmap, to_idx(plan.iv_inst), vi_u);
-                    for &(old, sp) in &inv_splats {
+                    for &(old, sp) in inv_splats.iter() {
                         set_at(&mut vmap, to_idx(old), sp);
                     }
-                    for &(b_idx, sp) in &body_const_splats {
+                    for &(b_idx, sp) in body_const_splats.iter() {
                         set_at(&mut vmap, b_idx, sp);
                     }
-                    for &(bi, _) in &plan.body_insts {
+                    for &(bi, _) in plan.body_insts.iter() {
                         let b_idx = to_idx(bi);
                         if let Some(&(vm32, vsh)) = div_splats.get(&bi) {
                             let lo32 = push_bin(&mut func, Op::And, Flags::NONE, vec_ty, vi_u, v_mask32);
@@ -5716,10 +5721,10 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 
                 let iv_next = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_v, k_step);
                 let vi0_next = push_bin(&mut func, Op::Add, Flags::NONE, vec_ty, cur_vi, v_off2);
-                let mut vback_args: Vec<u32, A> = Vec::with_capacity_in(div_arg_count, alloc);
+                let mut vback_args: GuardedVec<'_, u32> = scratch_vec(div_arg_count, scratch);
                 vback_args.push(iv_next);
                 vback_args.push(vi0_next);
-                for row in &next_accs {
+                for row in next_accs.iter() {
                     for &v in row {
                         vback_args.push(v);
                     }
@@ -5732,9 +5737,9 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_done = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let _vi_done = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                let mut red_scalars: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+                let mut red_scalars: GuardedVec<'_, u32> = scratch_vec(plan.reductions.len(), scratch);
                 // All block parameters must precede the first reduction.
-                for row in &mut next_accs {
+                for row in next_accs.iter_mut() {
                     for lane in row {
                         *lane = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
                     }
@@ -5758,7 +5763,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                         &mut fixups,
                     ));
                 }
-                let mut tail_args = filled(plan.pre_args.len(), EmitVal::New(iv_done), &alloc);
+                let mut tail_args = scratch_filled(plan.pre_args.len(), EmitVal::New(iv_done), scratch);
                 for (red, &acc) in plan.reductions.iter().zip(red_scalars.iter()) {
                     set_at(&mut tail_args, red.param_pos, EmitVal::New(acc));
                 }
@@ -5810,7 +5815,7 @@ mod tests {
         b.ret(&[good]);
         let func = b.finish_checked().unwrap();
         let view = func.view();
-        let blocks = filled(view.len(), 0u32, &TestHeap);
+        let blocks = scratch_filled(view.len(), 0u32, blaze_own::testing::heap().alloc());
         let address = |p| match_unit_stride_addr(&view, p, 0, i.0, 2, |_| false, &blocks);
         assert_eq!(address(bad.0), None);
         assert_eq!(address(good.0), Some((ptr.0, 0, None)));
@@ -6000,7 +6005,7 @@ mod tests {
         b.ret(&[good]);
         let func = b.finish_checked().unwrap();
         let view = func.view();
-        let blocks = filled(view.len(), 0u32, &TestHeap);
+        let blocks = scratch_filled(view.len(), 0u32, blaze_own::testing::heap().alloc());
         let address = |p, delta| match_unit_stride_addr(&view, p, delta, i.0, 3, |_| false, &blocks);
         assert_eq!(address(good.0, -1), Some((ptr.0, 2, None)));
         assert_eq!(address(good.0, i32::MAX), None);
@@ -6091,7 +6096,7 @@ mod tests {
         assert_eq!(out.stats.loops_vectorized, 1);
         let v = out.func.view();
         let vec_stores = (0..v.len())
-            .filter(|&i| v.op(i) == Op::Store && Ty(v.tys[v.extra[v.data[i] as usize] as usize]).is_vector())
+            .filter(|&i| v.op(i) == Op::Store && Ty(v.tys[to_idx(v.extra[to_idx(v.data[i])])]).is_vector())
             .count();
         assert_eq!(vec_stores, 4, "expected 4x-unrolled adjacent 128-bit vector stores (64B/iter)");
         // Verify compact wraparound-safe unsigned range alias check in `entry` (`sub` + `neg` + `umin`, zero `add`s).
@@ -6282,7 +6287,7 @@ mod tests {
         );
         assert_eq!(
             (0..sv.len())
-                .filter(|&k| sv.op(k) == Op::Store && Ty(sv.tys[sv.extra[sv.data[k] as usize] as usize]).is_vector())
+                .filter(|&k| sv.op(k) == Op::Store && Ty(sv.tys[to_idx(sv.extra[to_idx(sv.data[k])])]).is_vector())
                 .count(),
             4,
             "expected 4 contiguous vector stores in saxpy"
@@ -6421,7 +6426,7 @@ mod tests {
         assert_eq!((0..cv.len()).filter(|&k| cv.op(k) == Op::Smin && Ty(cv.tys[k]).is_vector()).count(), 4);
         assert_eq!(
             (0..cv.len())
-                .filter(|&k| cv.op(k) == Op::Store && Ty(cv.tys[cv.extra[cv.data[k] as usize] as usize]).is_vector())
+                .filter(|&k| cv.op(k) == Op::Store && Ty(cv.tys[to_idx(cv.extra[to_idx(cv.data[k])])]).is_vector())
                 .count(),
             4
         );
@@ -6563,7 +6568,7 @@ mod tests {
         let v = out.func.view();
         let vec_loads = (0..v.len()).filter(|&k| v.op(k) == Op::Load && Ty(v.tys[k]).is_vector()).count();
         let vec_stores = (0..v.len())
-            .filter(|&k| v.op(k) == Op::Store && Ty(v.tys[v.extra[v.data[k] as usize] as usize]).is_vector())
+            .filter(|&k| v.op(k) == Op::Store && Ty(v.tys[to_idx(v.extra[to_idx(v.data[k])])]).is_vector())
             .count();
         assert_eq!(vec_loads, 6, "expected 2x unroll (2 loads x 3 arrays)");
         assert_eq!(vec_stores, 2, "expected 2x unroll (2 adjacent stores)");
@@ -6596,8 +6601,8 @@ mod tests {
         for k in 0..36u32 {
             let va = b.iconst(Ty::I32, u128::from(k.wrapping_mul(7).wrapping_add(3)));
             let vb = b.iconst(Ty::I32, u128::from(k.wrapping_mul(11).wrapping_sub(5)));
-            b.store(Flags::NONE, va, pa, (k * 4) as i32, MemAttrs::aligned(2));
-            b.store(Flags::NONE, vb, pb, (k * 4) as i32, MemAttrs::aligned(2));
+            b.store(Flags::NONE, va, pa, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            b.store(Flags::NONE, vb, pb, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
         }
         let z32 = b.iconst(Ty::I32, 0);
         let two = b.iconst(Ty::I64, 2);
@@ -7123,7 +7128,7 @@ mod tests {
         let v2i64 = Ty::vector(Scalar::I64, 2).unwrap();
         let mut data = [0u64; 36];
         for (k, slot) in data.iter_mut().enumerate() {
-            let kk = k as u64;
+            let kk = u64::try_from(k).unwrap();
             *slot = kk
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 .wrapping_add(0xbf58_476d_1ce4_e5b9);
@@ -7141,7 +7146,7 @@ mod tests {
             let base = b.slot_addr(slot);
             for (k, &val) in data.iter().enumerate() {
                 let c = b.iconst(Ty::I64, u128::from(val));
-                b.store(Flags::NONE, c, base, (k * 8) as i32, MemAttrs::aligned(3));
+                b.store(Flags::NONE, c, base, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
             }
             let bytes = if use_mul {
                 let k8 = b.iconst(Ty::I64, 8);
@@ -7213,7 +7218,7 @@ mod tests {
 
             for &n in &[0usize, 1, 7, 8, 15, 16, 33] {
                 let expected: u64 = data[..n].iter().fold(0u64, |s, &x| s.wrapping_add(x));
-                let args = [Val::Int(n as u128)];
+                let args = [Val::Int(u128::try_from(n).unwrap())];
                 let Outcome::Returned(orig) =
                     eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
@@ -7262,7 +7267,7 @@ mod tests {
                 1 => u32::MAX,
                 2 => 50,
                 3 => 49,
-                _ => ((k as u32).wrapping_mul(37).wrapping_add(13)) % 100,
+                _ => (u32::try_from(k).unwrap().wrapping_mul(37).wrapping_add(13)) % 100,
             };
         }
 
@@ -7296,7 +7301,7 @@ mod tests {
             let base = b.slot_addr(slot);
             for (k, &val) in data.iter().enumerate() {
                 let c = b.iconst(Ty::I32, u128::from(val));
-                b.store(Flags::NONE, c, base, (k * 4) as i32, MemAttrs::aligned(2));
+                b.store(Flags::NONE, c, base, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
             }
             let k2 = b.iconst(Ty::I64, 2);
             let bytes = b.binary(Op::Shl, Flags::NONE, len, k2);
@@ -7376,8 +7381,8 @@ mod tests {
 
             let thresh_val = 50u32;
             for &n in &[0usize, 1, 7, 16, 35] {
-                let expected = data[..n].iter().filter(|&&x| x < thresh_val).count() as u64;
-                let args = [Val::Int(n as u128), Val::Int(u128::from(thresh_val))];
+                let expected = u64::try_from(data[..n].iter().filter(|&&x| x < thresh_val).count()).unwrap();
+                let args = [Val::Int(u128::try_from(n).unwrap()), Val::Int(u128::from(thresh_val))];
                 let Outcome::Returned(orig) =
                     eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
@@ -7473,8 +7478,8 @@ mod tests {
         for k in 0..20usize {
             let ca = b.fconst(Ty::F32, u128::from(xs[k].to_bits()));
             let cb = b.fconst(Ty::F32, u128::from(ys[k].to_bits()));
-            b.store(Flags::NONE, ca, pa, (k * 4) as i32, MemAttrs::aligned(2));
-            b.store(Flags::NONE, cb, pb, (k * 4) as i32, MemAttrs::aligned(2));
+            b.store(Flags::NONE, ca, pa, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
+            b.store(Flags::NONE, cb, pb, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -7550,7 +7555,7 @@ mod tests {
                 for k in 0..len {
                     expected += xs[k] * ys[k];
                 }
-                let args = [Val::Int(len as u128), Val::Int(u128::from(init_f.to_bits()))];
+                let args = [Val::Int(u128::try_from(len).unwrap()), Val::Int(u128::from(init_f.to_bits()))];
                 let Outcome::Returned(orig) =
                     eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
@@ -7606,7 +7611,7 @@ mod tests {
                 3 => 1u64 << 63,
                 4 => 0x5555_5555_5555_5555,
                 5 => 0xaaaa_aaaa_aaaa_aaaa,
-                _ => (k as u64)
+                _ => u64::try_from(k).unwrap()
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                     .wrapping_add(0xbf58_476d_1ce4_e5b9),
             };
@@ -7635,7 +7640,7 @@ mod tests {
                     let base = b.slot_addr(slot);
                     for (k, &val) in vals.iter().enumerate() {
                         let c = b.iconst(Ty::I64, u128::from(val));
-                        b.store(Flags::NONE, c, base, (k * 8) as i32, MemAttrs::aligned(3));
+                        b.store(Flags::NONE, c, base, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
                     }
                     let k3 = b.iconst(Ty::I64, 3);
                     let bytes = b.binary(Op::Shl, Flags::NONE, len, k3);
@@ -7669,7 +7674,7 @@ mod tests {
                     let base = b.slot_addr(slot);
                     for (k, &val) in vals.iter().enumerate() {
                         let c = b.iconst(Ty::I64, u128::from(val));
-                        b.store(Flags::NONE, c, base, (k * 8) as i32, MemAttrs::aligned(3));
+                        b.store(Flags::NONE, c, base, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
                     }
                     let k3 = b.iconst(Ty::I64, 3);
                     let bytes = b.binary(Op::Shl, Flags::NONE, len, k3);
@@ -7737,7 +7742,7 @@ mod tests {
 
             for &n in &[0usize, 1, 7, 8, 9, 16, 240, 250, 300] {
                 let expected: u64 = vals[..n].iter().map(|&x| u64::from(x.count_ones())).sum();
-                let args = [Val::Int(n as u128)];
+                let args = [Val::Int(u128::try_from(n).unwrap())];
                 let Outcome::Returned(orig) =
                     eval::run_in(func.view(), &args, 500_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
@@ -7759,7 +7764,7 @@ mod tests {
             *slot = if k == 0 {
                 u32::MAX
             } else {
-                (k as u32).wrapping_mul(0x9e37_79b9).wrapping_add(17)
+                u32::try_from(k).unwrap().wrapping_mul(0x9e37_79b9).wrapping_add(17)
             };
         }
         for acc_ty in [Ty::I32, Ty::I64] {
@@ -7773,7 +7778,7 @@ mod tests {
             let base = b.slot_addr(slot);
             for (k, &val) in data32.iter().enumerate() {
                 let c = b.iconst(Ty::I32, u128::from(val));
-                b.store(Flags::NONE, c, base, (k * 4) as i32, MemAttrs::aligned(2));
+                b.store(Flags::NONE, c, base, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
             }
             let k2 = b.iconst(Ty::I64, 2);
             let bytes = b.binary(Op::Shl, Flags::NONE, len, k2);
@@ -7817,7 +7822,7 @@ mod tests {
 
             for &n in &[0usize, 1, 15, 16, 17, 35] {
                 let expected: u64 = data32[..n].iter().map(|&x| u64::from(x.count_ones())).sum();
-                let args = [Val::Int(n as u128)];
+                let args = [Val::Int(u128::try_from(n).unwrap())];
                 let Outcome::Returned(orig) =
                     eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
@@ -7839,7 +7844,7 @@ mod tests {
             *slot = if k % 5 == 0 {
                 0xff
             } else {
-                (k as u8).wrapping_mul(37).wrapping_add(11)
+                u8::try_from(k).unwrap().wrapping_mul(37).wrapping_add(11)
             };
         }
         {
@@ -7853,7 +7858,7 @@ mod tests {
             let base = b.slot_addr(slot);
             for (k, &val) in data8.iter().enumerate() {
                 let c = b.iconst(Ty::I8, u128::from(val));
-                b.store(Flags::NONE, c, base, k as i32, MemAttrs::aligned(0));
+                b.store(Flags::NONE, c, base, i32::try_from(k).unwrap(), MemAttrs::aligned(0));
             }
             let z64 = b.iconst(Ty::I64, 0);
             let one64 = b.iconst(Ty::I64, 1);
@@ -7891,7 +7896,7 @@ mod tests {
 
             for &n in &[0usize, 1, 7, 63, 64, 65, 130] {
                 let expected: u64 = data8[..n].iter().map(|&x| u64::from(x.count_ones())).sum();
-                let args = [Val::Int(n as u128)];
+                let args = [Val::Int(u128::try_from(n).unwrap())];
                 let Outcome::Returned(orig) =
                     eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
@@ -7991,8 +7996,8 @@ mod tests {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, blaze_own::testing::heap().alloc());
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(ty)]);
             b.set_signature(sig);
-            let slot_a = b.slot((DOT_LEN * bytes) as u32, shift, SlotKind::Temp);
-            let slot_b = b.slot((DOT_LEN * bytes) as u32, shift, SlotKind::Temp);
+            let slot_a = b.slot(u32::try_from(DOT_LEN * bytes).unwrap(), shift, SlotKind::Temp);
+            let slot_b = b.slot(u32::try_from(DOT_LEN * bytes).unwrap(), shift, SlotKind::Temp);
             let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
             b.begin(entry);
@@ -8003,13 +8008,13 @@ mod tests {
                 let (x, y) = inputs(k);
                 let ca = b.fconst(ty, x);
                 let cb = b.fconst(ty, y);
-                b.store(Flags::NONE, ca, pa, (k * bytes) as i32, MemAttrs::aligned(shift));
-                b.store(Flags::NONE, cb, pb, (k * bytes) as i32, MemAttrs::aligned(shift));
+                b.store(Flags::NONE, ca, pa, i32::try_from(k * bytes).unwrap(), MemAttrs::aligned(shift));
+                b.store(Flags::NONE, cb, pb, i32::try_from(k * bytes).unwrap(), MemAttrs::aligned(shift));
             }
             let zero_i = b.iconst(Ty::I64, 0);
             let one_i = b.iconst(Ty::I64, 1);
             let shift_i = b.iconst(Ty::I64, u128::from(shift));
-            let stride_i = b.iconst(Ty::I64, bytes as u128);
+            let stride_i = b.iconst(Ty::I64, u128::try_from(bytes).unwrap());
             let fzero = b.fconst(ty, 0);
 
             match form {
@@ -8105,9 +8110,9 @@ mod tests {
             for k in v.block(Block(2)) {
                 if v.op(k) == Op::Fadd && Ty(v.tys[k]) == ty {
                     vloop_fadds += 1;
-                    let idx = v.data[k] as usize;
-                    let lhs = v.extra[idx] as usize;
-                    let rhs = v.extra[idx + 1] as usize;
+                    let idx = to_idx(v.data[k]);
+                    let lhs = to_idx(v.extra[idx]);
+                    let rhs = to_idx(v.extra[idx + 1]);
                     if form == DotForm::DotIndexMulRev {
                         assert_eq!(v.op(lhs), Op::Extract, "reversed Fadd(prod, acc) must keep lane on LHS");
                     } else {
@@ -8122,7 +8127,7 @@ mod tests {
             verify(legalized.view()).unwrap();
 
             for &n in &[0usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, DOT_LEN] {
-                let args = [Val::Int(n as u128)];
+                let args = [Val::Int(u128::try_from(n).unwrap())];
                 let Outcome::Returned(orig) =
                     eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                 else {
@@ -8271,7 +8276,7 @@ mod tests {
         ];
         let mut xs = [0u64; MAX_N];
         for k in 0..MAX_N {
-            xs[k] = edge_vals[k % edge_vals.len()].wrapping_add((k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            xs[k] = edge_vals[k % edge_vals.len()].wrapping_add(u64::try_from(k).unwrap().wrapping_mul(0x9e37_79b9_7f4a_7c15));
         }
 
         for rotated in [false, true] {
@@ -8283,7 +8288,7 @@ mod tests {
                 &[Param::of(Ty::I64), Param::of(Ty::I64)],
             );
             b.set_signature(sig);
-            let slot = b.slot((MAX_N * 8) as u32, 3, SlotKind::Temp);
+            let slot = b.slot(u32::try_from(MAX_N * 8).unwrap(), 3, SlotKind::Temp);
 
             let entry = b.create_block(BlockKind::Normal);
             let hdr = b.create_block(BlockKind::Normal);
@@ -8296,7 +8301,7 @@ mod tests {
             let pa = b.slot_addr(slot);
             for (k, &val) in xs.iter().enumerate() {
                 let cv = b.iconst(Ty::I64, u128::from(val));
-                b.store(Flags::NONE, cv, pa, (k * 8) as i32, MemAttrs::aligned(3));
+                b.store(Flags::NONE, cv, pa, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
             }
             let three = b.iconst(Ty::I64, 3);
             let eight = b.iconst(Ty::I64, 8);
@@ -8369,7 +8374,7 @@ mod tests {
                 }
                 let check_end = if n < MAX_N { n + 1 } else { MAX_N };
                 for check_i in 0..check_end {
-                    let args = [Val::Int(n as u128), Val::Int(check_i as u128)];
+                    let args = [Val::Int(u128::try_from(n).unwrap()), Val::Int(u128::try_from(check_i).unwrap())];
                     let Outcome::Returned(orig) =
                         eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                     else {
@@ -8405,7 +8410,7 @@ mod tests {
         let edge_vals: [u32; 6] = [u32::MAX, 0x8000_0000, 0x7fff_ffff, 0, 1, 0x1234_5678];
         let mut xs = [0u32; MAX_N];
         for k in 0..MAX_N {
-            xs[k] = edge_vals[k % edge_vals.len()].wrapping_add((k as u32).wrapping_mul(0x9e37_79b9));
+            xs[k] = edge_vals[k % edge_vals.len()].wrapping_add(u32::try_from(k).unwrap().wrapping_mul(0x9e37_79b9));
         }
 
         for inclusive in [true, false] {
@@ -8418,7 +8423,7 @@ mod tests {
                     &[Param::of(Ty::I32), Param::of(Ty::I32)],
                 );
                 b.set_signature(sig);
-                let slot = b.slot((MAX_N * 4) as u32, 2, SlotKind::Temp);
+                let slot = b.slot(u32::try_from(MAX_N * 4).unwrap(), 2, SlotKind::Temp);
                 let [entry, hdr, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
 
                 b.begin(entry);
@@ -8427,7 +8432,7 @@ mod tests {
                 let pa = b.slot_addr(slot);
                 for (k, &val) in xs.iter().enumerate() {
                     let cv = b.iconst(Ty::I32, u128::from(val));
-                    b.store(Flags::NONE, cv, pa, (k * 4) as i32, MemAttrs::aligned(2));
+                    b.store(Flags::NONE, cv, pa, i32::try_from(k * 4).unwrap(), MemAttrs::aligned(2));
                 }
                 let zero_i = b.iconst(Ty::I64, 0);
                 let one_i = b.iconst(Ty::I64, 1);
@@ -8482,7 +8487,7 @@ mod tests {
                     }
                     let check_end = if n < MAX_N { n + 1 } else { MAX_N };
                     for check_i in 0..check_end {
-                        let args = [Val::Int(n as u128), Val::Int(check_i as u128)];
+                        let args = [Val::Int(u128::try_from(n).unwrap()), Val::Int(u128::try_from(check_i).unwrap())];
                         let Outcome::Returned(orig) =
                             eval::run_in(func.view(), &args, 200_000, blaze_own::testing::heap().alloc()).unwrap()
                         else {
@@ -8666,7 +8671,7 @@ mod tests {
             (IntCond::Ugt, 7u64, false),
         ];
         for use_ptr_iv in [false, true] {
-            for &guard in &small_guards {
+            for &guard in small_guards.iter() {
                 let func = build_seed_copy(Some(guard), use_ptr_iv);
                 let out = auto_vectorize_loops(func.view(), TestHeap).unwrap();
                 verify(out.func.view()).unwrap();

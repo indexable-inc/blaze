@@ -693,7 +693,10 @@ fn corrupted_columns_case(tape: &Tape) {
         let len = column.len();
         column[at as usize % len] = word;
     }
-    let _ = verify(func.view());
+    // A mutation can still be valid. Any accepted body must remain structurally sound.
+    if let Ok(verified) = verify(func.view()) {
+        verify::structure(verified.view()).expect("verified mutated body has valid columns");
+    }
 }
 
 /// The function of the text form's example, built by hand.
@@ -930,7 +933,7 @@ fn constants_take_the_narrowest_form() {
     assert_eq!(view.op(wide.index()), Op::IconstWide);
     assert_eq!(view.operands(wide.index()).constant(), &[0u32, 1 << 8][..]);
     assert_eq!(view.data[byte.index()], 0xff, "a constant is truncated to its width");
-    let _ = verify::structure(view);
+    verify::structure(view).expect("constant columns are well formed");
 }
 
 /// The access cap (`Builder::cap_access_align`) lowers every later plain access's claimed

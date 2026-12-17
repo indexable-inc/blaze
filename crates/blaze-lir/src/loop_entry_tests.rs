@@ -198,10 +198,12 @@ fn the_variant_entered_at_any_iteration_returns_the_whole_functions_answer() {
     let sum = sum_loop();
     let nested = nested_loops();
     let float = float_loop();
-    for n in 0u64..12 {
-        for k in 0..=n {
+    for limit in 0u32..12 {
+        let n = u64::from(limit);
+        for step in 0..=limit {
+            let k = u64::from(step);
             agrees(&sum, Plant::None, &[Val::Int(n.into())], &sum_words(n, k)).unwrap_or_else(|e| panic!("sum: {e}"));
-            let x = 1.5f64 * k as f64;
+            let x = 1.5f64 * f64::from(step);
             let words = [Val::Int(n.into()), Val::Int(k.into()), Val::Int(x.to_bits().into())];
             agrees(&float, Plant::None, &[Val::Int(n.into())], &words).unwrap_or_else(|e| panic!("float: {e}"));
         }

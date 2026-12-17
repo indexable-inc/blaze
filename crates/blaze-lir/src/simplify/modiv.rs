@@ -10,13 +10,14 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{BrandedAlloc, LinearGuard, Vec};
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
     dce::{self, Edge, EdgeEdit, EmitVal, Item, NONE, ValFixup, constant_of},
     to_idx, to_u32,
     value_info::ValueInfo,
 };
 use crate::{
-    Block, Flags, Func, IntCond, Op, Ty, View,
+    GuardedVec, Block, Flags, Func, IntCond, Op, Ty, View,
     cfg::{CfgAnalysis, build_csr},
     verify_in,
 };
@@ -162,20 +163,25 @@ struct Argument {
 
 /// Virtual value numbers after the input columns let the ordinary DCE
 /// remapper fix up forward references in both original and inserted code.
-struct Plan<A: Allocator> {
-    insertions: Vec<Insertion, A>,
-    args: Vec<Argument, A>,
-    replacements: Vec<u32, A>,
+struct Plan<'a> {
+    insertions: GuardedVec<'a, Insertion>,
+    args: GuardedVec<'a, Argument>,
+    replacements: GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator + Copy> Plan<A> {
+impl Plan<'_> {
     fn insert(&mut self, before: usize, len: u32, kind: Insert) -> u32 {
         let result = to_u32(self.replacements.len() + self.insertions.len());
         self.insertions.push(Insertion { before, result, len, kind });
         result
     }
 
-    fn rewrite(mut self, view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
+    fn rewrite<A: Allocator + Copy>(
+        mut self,
+        view: View<'_>,
+        alloc: A,
+        scratch: blaze_own::Alloc<'_>,
+    ) -> Result<Func<A>, SimplifyError> {
         // A header containing only params and a terminator may also be a
         // preheader. Its new params must precede all entry computations.
         self.insertions.sort_unstable_by_key(|ins| {
@@ -188,11 +194,11 @@ impl<A: Allocator + Copy> Plan<A> {
         let slots = view.len().checked_add(self.insertions.len())
             .filter(|&n| n <= to_idx(NONE))
             .ok_or(SimplifyError::Refused { inst: view.len(), what: "too many carried remainder values" })?;
-        let mut map = dce::filled(slots, NONE, &alloc);
+        let mut map = scratch_filled(slots, NONE, scratch);
         let mut fixups = Vec::new_in(alloc);
         let mut pending = self.insertions.iter().peekable();
         let mut args = self.args.iter().peekable();
-        let mut arms = Vec::new_in(alloc);
+        let mut arms = scratch_vec(0, scratch);
         for b in 0..view.blocks() {
             out.block_starts.push(to_u32(out.ops.len()));
             for i in view.block(Block(to_u32(b))) {
@@ -256,7 +262,7 @@ impl<A: Allocator + Copy> Analysis<'_, '_, A> {
 
     /// Build all the incoming arguments together. A single unsupported arm
     /// invalidates the recurrence, including all the insertions it requested.
-    fn recurrence(&self, iv: u32, len: u32, plan: &mut Plan<A>, alloc: A) -> Option<u32> {
+    fn recurrence(&self, iv: u32, len: u32, plan: &mut Plan<'_>, alloc: A) -> Option<u32> {
         let view = &self.view;
         let cfg = self.cfg;
         let header = *self.owner.get(to_idx(iv))?;
@@ -325,7 +331,9 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     if !view.ops.contains(&Op::Urem.to_byte()) || view.ops.contains(&Op::Suspend.to_byte()) {
         return Ok(unchanged());
     }
-    let mut candidates = Vec::new_in(alloc);
+    let arena = blaze_own::Erased::new(alloc);
+    let scratch = arena.handle();
+    let mut candidates = scratch_vec(0, scratch);
     let entry = view.params(Block(0));
     for i in 0..view.len() {
         if view.op(i) != Op::Urem {
@@ -349,7 +357,7 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     if !cfg.dom_settled {
         return Ok(unchanged());
     }
-    let mut owner = dce::owners(&view, &alloc);
+    let mut owner = dce::scratch_owners(&view, scratch);
     // Invoke and AsmBr results are available only in the normal successor
     // (the first block operand), never above the defining terminator.
     for b in 0..view.blocks() {
@@ -361,15 +369,15 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     }
     // Retain each arm, including parallel edges, once. Rescanning a switch
     // for every target or a full parameter prefix for every IV is quadratic.
-    let mut param_ends = Vec::new_in(alloc);
+    let mut param_ends = scratch_vec(0, scratch);
     for b in 0..view.blocks() {
         param_ends.push(view.params(Block(to_u32(b))).end);
     }
-    let mut offsets = dce::filled(view.blocks() + 1, 0u32, &alloc);
-    let mut incoming = Vec::new_in(alloc);
+    let mut offsets = scratch_filled(view.blocks() + 1, 0u32, scratch);
+    let mut incoming = scratch_vec(0, scratch);
     let empty = Edge { block: NONE, args: None, ordinal: NONE };
-    build_csr::<(u32, Edge), _>(
-        &mut offsets, &mut incoming, |v, n| v.resize(n, (NONE, empty)),
+    if !build_csr::<(u32, Edge), _>(
+        &mut offsets, &mut *incoming, |v, n| with alloc = scratch { v.resize(n, (NONE, empty)) },
         |emit| {
             for b in 0..view.blocks() {
                 let source = to_u32(b);
@@ -380,11 +388,13 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
                 });
             }
         },
-    );
+    ) {
+        return Err(SimplifyError::Refused { inst: 0, what: "remainder incoming edges exceed CSR bounds" });
+    }
     let mut plan = Plan {
-        insertions: Vec::new_in(alloc),
-        args: Vec::new_in(alloc),
-        replacements: dce::filled(view.len(), NONE, &alloc),
+        insertions: scratch_vec(0, scratch),
+        args: scratch_vec(0, scratch),
+        replacements: scratch_filled(view.len(), NONE, scratch),
     };
     let mut stats = ModIvStats::default();
     candidates.sort_unstable();
@@ -445,5 +455,5 @@ pub fn reduce_mod_ivs<A: Allocator + Copy>(
     if stats.rem_reduced == 0 {
         return Ok(unchanged());
     }
-    Ok(ModIvOutput { func: plan.rewrite(view, alloc)?, stats })
+    Ok(ModIvOutput { func: plan.rewrite(view, alloc, scratch)?, stats })
 }

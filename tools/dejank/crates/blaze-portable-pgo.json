@@ -13,6 +13,7 @@
   "conclusions": [
     "H285 extracted portable profile encoding, verification, merging, stale matching and projection from blaze-lir.",
     "Production dependencies are blaze-ids and blaze-own. Static review only.",
-    "H319 safe-by-default & Stage-0 audit: removed all unchecked production indexing in table.rs, hardened merge/encode arithmetic and fallible BPG1 decode allocations, preserved canonical deterministic tie-breaking, #![no_std], #![forbid(unsafe_code)], and 100% public API. Static review only."
+    "H319 safe-by-default & Stage-0 audit: removed all unchecked production indexing in table.rs, hardened merge/encode arithmetic and fallible BPG1 decode allocations, preserved canonical deterministic tie-breaking, #![no_std], #![forbid(unsafe_code)], and 100% public API. Static review only.",
+    "H377 migrated four private PgoSiteTable fields and scratch buffers to cap::Vec with table Drop and guarded scratch cleanup. Preserved the public encode return type OwnVec and replaced 40 lossy map_err closures with explicit error handling. Static review only."
   ]
 }

@@ -112,7 +112,7 @@ const fn kind(op: Op) -> Option<Kind> {
     })
 }
 
-impl<A: Allocator + Clone> Run<'_, A> {
+impl<A: Allocator + Clone> Run<'_, '_, A> {
     /// Whether vector type `ty` is one the evaluator holds, or what refuses it.
     fn held(&self, inst: usize, op: Op, ty: Ty) -> Result<(), EvalError> {
         let refuse = |what| Err(EvalError::Unsupported { inst, op, what });
@@ -370,7 +370,10 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 for i in u32::from(start.is_none())..from.lanes() {
                     let x = lane(v, i, w);
                     acc = match arithmetic {
-                        Arithmetic::Int => binary(fold, acc, x, w).map_err(|_| refuse("an integer reduction that traps"))?,
+                        Arithmetic::Int => match binary(fold, acc, x, w) {
+                            Ok(value) => value,
+                            Err(_) => return Err(refuse("an integer reduction that traps")),
+                        },
                         Arithmetic::Float => float_bin(fold, from.lane(), acc, x).map_err(refuse)?,
                     };
                 }

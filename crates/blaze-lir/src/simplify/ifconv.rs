@@ -21,7 +21,7 @@ use super::{
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
-        filled, for_each_use, incoming, push_bin, push_emit_val, push_icmp_emit, push_iconst, push_jump_emit,
+        for_each_use, incoming, push_bin, push_emit_val, push_icmp_emit, push_iconst, push_jump_emit,
         push_raw_inst, push_unary_emit, reachable, removable, trivial,
     },
     stream_fusion::{known_defined, strict_operands},
@@ -173,10 +173,10 @@ enum FindOutcome {
     },
 }
 
-struct AppliedPattern<A: Allocator> {
+struct AppliedPattern<'a, A: Allocator> {
     func: Func<A>,
     reductions_canonicalized: u32,
-    taken_by_block: Vec<u16, A>,
+    taken_by_block: crate::GuardedVec<'a, u16>,
 }
 
 #[inline]
@@ -592,10 +592,12 @@ fn find_if_pattern<A: Allocator + Copy>(
         return FindOutcome::Done { predictable_preserved: 0 };
     }
 
-    let inst_block = super::dce::owners(view, &alloc);
-    let mut escapes = filled(blocks, false, &alloc);
-    let mut first_pred = filled(blocks, NONE, &alloc);
-    let mut multiple_preds = filled(blocks, false, &alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let inst_block = super::dce::scratch_owners(view, wave_alloc);
+    let mut escapes = super::scratch_filled(blocks, false, wave_alloc);
+    let mut first_pred = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut multiple_preds = super::scratch_filled(blocks, false, wave_alloc);
     for (inst, &owner) in inst_block.iter().enumerate() {
         let mut valid = true;
         for_each_use(view, inst, |v| {
@@ -1028,15 +1030,16 @@ fn emit_switch_head<A: Allocator + Copy>(
 
 /// Remaps per-block PGO taken-permille biases across `dead` (`fold_trivial = true`) or
 /// `coalesce_cfg` (`fold_trivial = false`), preserving each surviving block's terminator bias.
-fn remap_taken_for_cleanup<A: Allocator + Copy>(
+fn remap_taken_for_cleanup<'a, A: Allocator + Copy>(
     view: &View<'_>,
     taken: &[u16],
     fold_trivial: bool,
     alloc: A,
-) -> Vec<u16, A> {
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> crate::GuardedVec<'a, u16> {
     let blocks = view.blocks();
     let len = view.len();
-    let mut jump = filled(len, NONE, &alloc);
+    let mut jump = super::scratch_filled(len, NONE, wave_alloc);
     if fold_trivial {
         for b in 0..blocks {
             let end = view.terminator(Block(to_u32(b)));
@@ -1046,10 +1049,10 @@ fn remap_taken_for_cleanup<A: Allocator + Copy>(
             }
         }
     }
-    let reached = reachable(view, &jump, &alloc);
+    let reached = reachable(view, &jump, wave_alloc);
     let into = incoming(view, &reached, &jump, &alloc);
-    let mut merge_next = filled(blocks, NONE, &alloc);
-    let mut merged_into_pred = filled(blocks, false, &alloc);
+    let mut merge_next = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut merged_into_pred = super::scratch_filled(blocks, false, wave_alloc);
     for a in 0..blocks {
         if !reached.get(a).copied().unwrap_or(false) {
             continue;
@@ -1071,7 +1074,7 @@ fn remap_taken_for_cleanup<A: Allocator + Copy>(
             set_at(&mut merged_into_pred, b_idx, true);
         }
     }
-    let mut out: Vec<u16, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut out = super::scratch_vec(blocks, wave_alloc);
     for head in 0..blocks {
         if !reached.get(head).copied().unwrap_or(false)
             || merged_into_pred.get(head).copied().unwrap_or(false)
@@ -1097,15 +1100,14 @@ fn remap_taken_for_cleanup<A: Allocator + Copy>(
     out
 }
 
-fn apply_if_pattern<A: Allocator + Copy>(
+fn apply_if_pattern<'a, A: Allocator + Copy>(
     view: &View<'_>,
     pat: IfPattern,
     freeze_control: bool,
     taken_by_block: &[u16],
     alloc: A,
-) -> Result<AppliedPattern<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> Result<AppliedPattern<'a, A>, SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
     let mut func = view.to_func_in(alloc);
@@ -1119,7 +1121,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let mut param_aliases = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -1147,14 +1149,10 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 set_at(&mut val_map, inst, mapped);
             }
 
-            let copy_args = |start: usize, count: usize| -> Result<Vec<u32, A>, SimplifyError> {
+            let edge_args = |start: usize, count: usize| -> Result<&[u32], SimplifyError> {
                 let args = view.extra.get(start..).and_then(|tail| tail.get(..count))
                     .ok_or(SimplifyError::Refused { inst: term, what: "truncated if-conversion edge arguments" })?;
-                let mut out = Vec::with_capacity_in(args.len(), alloc);
-                for &arg in args {
-                    out.push(arg);
-                }
-                Ok(out)
+                Ok(args)
             };
             let (cond_old, join, t_args_old, e_args_old) = match pat {
                 IfPattern::Switch(sw) => {
@@ -1166,8 +1164,8 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     let t_argc = to_idx(at_u32(view.extra, at + 2));
                     let e_at = at + 3 + t_argc;
                     let e_argc = to_idx(at_u32(view.extra, e_at + 1));
-                    let t_args = copy_args(at + 3, t_argc)?;
-                    let e_args = copy_args(e_at + 2, e_argc)?;
+                    let t_args = edge_args(at + 3, t_argc)?;
+                    let e_args = edge_args(e_at + 2, e_argc)?;
                     (cond, join, t_args, e_args)
                 }
                 IfPattern::Triangle { cond, arm, join, arm_is_then, .. } => {
@@ -1193,12 +1191,12 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     }
                     let jat = to_idx(at_u32(view.data, aterm));
                     let argc = to_idx(at_u32(view.extra, jat + 1));
-                    let arm_args = copy_args(jat + 2, argc)?;
+                    let arm_args = edge_args(jat + 2, argc)?;
                     if arm_is_then {
-                        let dir_args = copy_args(e_at + 2, e_argc)?;
+                        let dir_args = edge_args(e_at + 2, e_argc)?;
                         (cond, join, arm_args, dir_args)
                     } else {
-                        let dir_args = copy_args(at + 3, t_argc)?;
+                        let dir_args = edge_args(at + 3, t_argc)?;
                         (cond, join, dir_args, arm_args)
                     }
                 }
@@ -1238,10 +1236,10 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     }
                     let tjat = to_idx(at_u32(view.data, tterm));
                     let tlen = to_idx(at_u32(view.extra, tjat + 1));
-                    let t_args = copy_args(tjat + 2, tlen)?;
+                    let t_args = edge_args(tjat + 2, tlen)?;
                     let ejat = to_idx(at_u32(view.data, eterm));
                     let elen = to_idx(at_u32(view.extra, ejat + 1));
-                    let e_args = copy_args(ejat + 2, elen)?;
+                    let e_args = edge_args(ejat + 2, elen)?;
                     (cond, join, t_args, e_args)
                 }
             };
@@ -1261,8 +1259,8 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
             );
             for k in 0..t_args_old.len() {
-                let tv_old = at_u32(&t_args_old, k);
-                let ev_old = at_u32(&e_args_old, k);
+                let tv_old = at_u32(t_args_old, k);
+                let ev_old = at_u32(e_args_old, k);
                 let tv = at_u32(&val_map, to_idx(tv_old));
                 let ev = at_u32(&val_map, to_idx(ev_old));
                 if tv_old == ev_old || (tv != NONE && tv == ev) {
@@ -1335,7 +1333,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
     apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand during if-conversion")?;
     verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let (d, d_taken) = if taken_by_block.is_empty() {
-        (dead(func.view(), alloc)?, Vec::new_in(alloc))
+        (dead(func.view(), alloc)?, super::scratch_vec(0, wave_alloc))
     } else {
         let mut func_taken = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
@@ -1349,13 +1347,13 @@ fn apply_if_pattern<A: Allocator + Copy>(
             };
             with alloc = wave_alloc { func_taken.push(bias) };
         }
-        let remapped = remap_taken_for_cleanup(&func.view(), &func_taken, true, alloc);
+        let remapped = remap_taken_for_cleanup(&func.view(), &func_taken, true, alloc, wave_alloc);
         (dead(func.view(), alloc)?, remapped)
     };
     let (c, c_taken) = if d_taken.is_empty() {
-        (coalesce_cfg(d.view(), alloc)?, Vec::new_in(alloc))
+        (coalesce_cfg(d.view(), alloc)?, super::scratch_vec(0, wave_alloc))
     } else {
-        let remapped = remap_taken_for_cleanup(&d.view(), &d_taken, false, alloc);
+        let remapped = remap_taken_for_cleanup(&d.view(), &d_taken, false, alloc, wave_alloc);
         (coalesce_cfg(d.view(), alloc)?, remapped)
     };
     Ok(AppliedPattern {
@@ -1698,7 +1696,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
     let blocks = view.blocks();
     let len = view.len();
 
-    let mut use_count = filled(len, 0u32, &alloc);
+    let mut use_count = super::scratch_filled(len, 0u32, wave_alloc);
     for inst in 0..len {
         for_each_use(view, inst, |v| {
             if let Some(slot) = use_count.get_mut(to_idx(v)) {
@@ -1707,7 +1705,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
         });
     }
 
-    let mut sel_depth = filled(len, 0u32, &alloc);
+    let mut sel_depth = super::scratch_filled(len, 0u32, wave_alloc);
     for b in 0..blocks {
         let range = view.block(Block(to_u32(b)));
         let (start, end) = (range.start, range.end);
@@ -1723,9 +1721,9 @@ fn balance_select_chains_once<A: Allocator + Copy>(
         }
     }
 
-    let mut claimed = filled(len, false, &alloc);
-    let mut skip = filled(len, false, &alloc);
-    let mut rewrite_idx = filled(len, NONE, &alloc);
+    let mut claimed = super::scratch_filled(len, false, wave_alloc);
+    let mut skip = super::scratch_filled(len, false, wave_alloc);
+    let mut rewrite_idx = super::scratch_filled(len, NONE, wave_alloc);
     let mut rewrites = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<BalancedSelect>| with alloc = wave_alloc { v.free() },
@@ -1763,7 +1761,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -1831,11 +1829,13 @@ pub fn if_convert_with_opts<A: Allocator + Copy>(
 ) -> Result<IfConvOutput<A>, SimplifyError> {
     let mut cur = view.to_func_in(alloc);
     let mut stats = IfConvStats::default();
-    let mut tracked_taken: Vec<u16, A> = if opts.profile.taken_permille_by_block.is_empty() {
-        Vec::new_in(alloc)
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut tracked_taken = if opts.profile.taken_permille_by_block.is_empty() {
+        super::scratch_vec(0, wave_alloc)
     } else {
         let blocks = cur.view().blocks();
-        let mut buf: Vec<u16, A> = Vec::with_capacity_in(blocks, alloc);
+        let mut buf = super::scratch_vec(blocks, wave_alloc);
         for b in 0..blocks {
             let bias = opts
                 .profile
@@ -1861,7 +1861,7 @@ pub fn if_convert_with_opts<A: Allocator + Copy>(
                 break;
             }
         };
-        let applied = apply_if_pattern(&cur.view(), pat, freeze_control, &tracked_taken, alloc)?;
+        let applied = apply_if_pattern(&cur.view(), pat, freeze_control, &tracked_taken, alloc, wave_alloc)?;
         cur = applied.func;
         tracked_taken = applied.taken_by_block;
         stats.branches_converted += 1;
@@ -1990,9 +1990,9 @@ mod tests {
         b.begin(entry);
         let key = b.param(Ty::I64);
         let arr = b.slot_addr(arr_slot);
-        for k in 0..16u64 {
+        for k in 0..16u16 {
             let v = b.iconst(Ty::I64, u128::from(k * 3 + 5));
-            b.store(Flags::NONE, v, arr, (k * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, arr, i32::from(k * 8), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let n = b.iconst(Ty::I64, 16);
@@ -2120,9 +2120,9 @@ mod tests {
         let init_acc = b.param(Ty::I64);
         let ops = b.slot_addr(ops_slot);
         b.store(Flags::NONE, first_op, ops, 0, MemAttrs::aligned(0));
-        for k in 0..13u128 {
-            let opc = b.iconst(Ty::I8, k);
-            b.store(Flags::NONE, opc, ops, (k as i32) + 1, MemAttrs::aligned(0));
+        for k in 0..13u8 {
+            let opc = b.iconst(Ty::I8, u128::from(k));
+            b.store(Flags::NONE, opc, ops, i32::from(k) + 1, MemAttrs::aligned(0));
         }
         let zero = b.iconst(Ty::I64, 0);
         let c1 = b.iconst(Ty::I64, 1);
@@ -2355,7 +2355,7 @@ mod tests {
             );
             for (idx, &arm) in arms.iter().enumerate() {
                 b.begin(arm);
-                let k = b.iconst(Ty::I64, (idx as u128 + 1) * 10);
+                let k = b.iconst(Ty::I64, (u128::try_from(idx).expect("arm index fits u128") + 1) * 10);
                 let v = b.binary(Op::Add, Flags::NONE, x, k);
                 b.jump((join, &[v]));
             }
@@ -3452,7 +3452,7 @@ mod tests {
 
         let cases: &[(u128, u128)] = &[
             (1, 0),
-            (0, u128::from(i32::MAX as u32)),
+            (0, u128::from(u32::from_ne_bytes(i32::MAX.to_ne_bytes()))),
             (1, 10),
             (0, 10),
         ];

@@ -38,7 +38,6 @@
 //! depends on a number (different allocations are unordered: memory.rs `ptr_compare`).
 //! The placement map is only an index. Its iteration order never determines an id.
 
-use alloc::vec::Vec;
 use blaze_hash::{FixedState, Map, MapOpts};
 use core::alloc::Allocator;
 
@@ -90,24 +89,24 @@ pub(super) enum Placed {
 }
 
 /// The run's data and functions: the allocations no frame closes.
-pub(super) struct Data<A: Allocator> {
+pub(super) struct Data<'s, A: Allocator> {
     /// Data and functions, by id ascending (ids are taken from `Memory::next` as placed).
-    pub(super) fixed: Vec<Alloc, A>,
+    pub(super) fixed: crate::GuardedVec<'s, Alloc>,
     /// `Memory::bytes[..end]` are the data's bytes; the stack slots' follow.
     pub(super) end: usize,
     /// Each placed allocation's id, by what it is.
     placed: Map<Placed, u32, FixedState, A>,
     /// The function each `Kind::Func { at }` names.
-    funcs: Vec<BodyId, A>,
+    funcs: crate::GuardedVec<'s, BodyId>,
 }
 
-impl<A: Allocator + Clone> Data<A> {
-    pub(super) fn new_in(alloc: A) -> Data<A> {
+impl<'s, A: Allocator + Clone> Data<'s, A> {
+    pub(super) fn new_in(alloc: A, grant: blaze_own::Alloc<'s>) -> Data<'s, A> {
         Data {
-            fixed: Vec::new_in(alloc.clone()),
+            fixed: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
             end: 0,
-            placed: Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: None }),
-            funcs: Vec::new_in(alloc),
+            placed: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            funcs: crate::guard_vec(blaze_own::cap::Vec::new(), grant),
         }
     }
 
@@ -116,7 +115,7 @@ impl<A: Allocator + Clone> Data<A> {
     }
 }
 
-impl<'a, A: Allocator + Clone> Run<'a, A> {
+impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
     /// `data_addr`, `tls_addr` or `func_addr` of its reference: the pointer to the datum or
     /// function, placed on its first reference in the run. That the reference's kind fits the
     /// operation is the verifier's ("an address of a reference of another kind"): every body a
@@ -133,7 +132,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let rec = self.view.reference(reference);
         let mismatch = "a reference the run's bodies answer with a target of another kind";
         match RefKind::from_word(rec.kind) {
-            Some(RefKind::Data) => match (rec.place as usize) < self.view.datas.len() {
+            Some(RefKind::Data) => match crate::index(rec.place) < self.view.datas.len() {
                 true => Ok(Placed::Own(self.body, rec.place)),
                 false => Err(self.refuse(inst, "a data reference past its function's data")),
             },
@@ -158,8 +157,10 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
             return Ok(id);
         }
         let id = self.make(inst, first)?;
-        let mut work = Vec::new_in(self.alloc.clone());
-        work.try_reserve(1).map_err(|_| self.refuse(inst, "a relocation queue beyond the evaluator's capacity"))?;
+        let mut work = crate::guard_vec(blaze_own::cap::Vec::new(), self.memory.grant);
+        if work.try_reserve(1).is_err() {
+            return Err(self.refuse(inst, "a relocation queue beyond the evaluator's capacity"));
+        }
         work.push((first, id));
         while let Some((what, at)) = work.pop() {
             match what {
@@ -208,18 +209,20 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
     }
 
     /// `target`'s id: placed already, or placed now and its relocations queued on `work`.
-    fn placed_or_queued<B: Allocator>(
+    fn placed_or_queued(
         &mut self,
         inst: usize,
         target: Placed,
-        work: &mut Vec<(Placed, u32), B>,
+        work: &mut blaze_own::cap::Vec<(Placed, u32)>,
     ) -> Result<u32, EvalError> {
         if let Some(id) = self.memory.data.id_of(target) {
             return Ok(id);
         }
-        work.try_reserve(1).map_err(|_| self.refuse(inst, "a relocation queue beyond the evaluator's capacity"))?;
+        if (with alloc = self.memory.grant { work.try_reserve(1) }).is_err() {
+            return Err(self.refuse(inst, "a relocation queue beyond the evaluator's capacity"));
+        }
         let id = self.make(inst, target)?;
-        work.push((target, id));
+        with alloc = self.memory.grant { work.push((target, id)); }
         Ok(id)
     }
 
@@ -249,8 +252,9 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
                 let Ok(at) = u32::try_from(self.memory.data.funcs.len()) else {
                     return Err(self.refuse(inst, "more functions over one run than it numbers"));
                 };
-                self.memory.data.funcs.try_reserve(1)
-                    .map_err(|_| self.refuse(inst, "a function table beyond the evaluator's capacity"))?;
+                if self.memory.data.funcs.try_reserve(1).is_err() {
+                    return Err(self.refuse(inst, "a function table beyond the evaluator's capacity"));
+                }
                 self.memory.data.funcs.push(body);
                 (Kind::Func { at }, &[], 0)
             }
@@ -261,18 +265,19 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Ok(size) = u32::try_from(bytes.len()) else {
             return Err(self.refuse(inst, "a datum of 2^32 bytes or more"));
         };
-        if self.view.head.ptr_bits == 32 && size > i32::MAX as u32 {
+        if self.view.head.ptr_bits == 32 && size > i32::MAX.unsigned_abs() {
             return Err(self.refuse(inst, "a datum larger than target isize::MAX"));
         }
-        self.memory.data.fixed.try_reserve(1)
-            .map_err(|_| self.refuse(inst, "a data table beyond the evaluator's capacity"))?;
+        if self.memory.data.fixed.try_reserve(1).is_err() {
+            return Err(self.refuse(inst, "a data table beyond the evaluator's capacity"));
+        }
         if self.memory.reserve_bytes(bytes.len()).is_none() {
             return Err(self.refuse(inst, "a datum exceeding the evaluator's memory capacity"));
         }
         let start = self.memory.data.end;
         // Inserted at `start`: appended, then rotated into place (`splice` needs a nightly
         // allocator bound `A` does not carry).
-        self.memory.bytes.extend(bytes.iter().copied().map(Byte::Plain));
+        self.memory.bytes.extend_from_iter(bytes.iter().copied().map(Byte::Plain));
         let Some(tail) = self.memory.bytes.get_mut(start..).filter(|tail| tail.len() >= bytes.len()) else {
             return Err(self.refuse(inst, "a datum beyond the backing store"));
         };
@@ -281,7 +286,9 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
             slot.start += bytes.len();
         }
         self.memory.data.end += bytes.len();
-        let align = u8::try_from(align).map_err(|_| self.refuse(inst, "a datum alignment beyond u8"))?;
+        let Ok(align) = u8::try_from(align) else {
+            return Err(self.refuse(inst, "a datum alignment beyond u8"));
+        };
         self.memory.data.fixed.push(Alloc { id, start, size, align, live: true, kind });
         self.memory.data.placed.insert(what, id);
         Ok(id)
@@ -293,9 +300,9 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some(alloc) = self.memory.find(datum) else {
             return Err(self.refuse(inst, "a relocation of a datum the run did not place"));
         };
-        let width = (self.view.head.ptr_bits / 8) as usize;
-        let offset = offset as usize;
-        if offset.checked_add(width).map_or(true, |end| end > alloc.size as usize) {
+        let width = crate::index(self.view.head.ptr_bits / 8);
+        let offset = crate::index(offset);
+        if offset.checked_add(width).map_or(true, |end| end > crate::index(alloc.size)) {
             return Err(self.refuse(inst, "a relocation past its datum's bytes"));
         }
         let first = alloc.start + offset;
@@ -319,8 +326,8 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some(alloc) = self.memory.find(datum) else {
             return Err(self.refuse(inst, "a source position of a datum the run did not place"));
         };
-        let offset = offset as usize;
-        if offset.checked_add(4).map_or(true, |end| end > alloc.size as usize) {
+        let offset = crate::index(offset);
+        if offset.checked_add(4).map_or(true, |end| end > crate::index(alloc.size)) {
             return Err(self.refuse(inst, "a source position past its datum's bytes"));
         }
         let first = alloc.start + offset;
@@ -403,7 +410,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         if offset != 0 {
             return undefined("a call through a pointer offset from its function");
         }
-        let &id = self.memory.data.funcs.get(at as usize)
+        let &id = self.memory.data.funcs.get(crate::index(at))
             .ok_or_else(|| self.refuse(inst, "a missing function pointer target"))?;
         let bodies: &'a dyn Bodies = self.bodies;
         let Some(view) = bodies.body(id) else {

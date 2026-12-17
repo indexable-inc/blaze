@@ -31,12 +31,14 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, cap::Vec};
+use crate::GuardedVec;
+use super::{scratch_filled, scratch_vec};
 
 use super::{
     decode::{IntMode::Fitting, const_i64},
     SimplifyError,
-    dce::{NONE, copy_remapped_checked, dead, filled, for_each_use, owners},
+    dce::{NONE, copy_remapped_checked, dead, for_each_use, scratch_owners},
     at_u16, at_u32, set_at, to_idx, to_u32, trunc_u32, trunc_u64,
 };
 use crate::{
@@ -478,35 +480,51 @@ fn checked_ptr_sum(ptr_bits: u32, off: i64, delta: i64) -> Option<i64> {
 /// Function-wide slot escape classification, `BaseObj` pointer-provenance table, and Tree Borrows
 /// (PLDI '25) protector/escape metadata (SoA flat arrays).
 pub struct AliasAnalysis<A: Allocator> {
+    allocator: Erased<A>,
     ptr_bits: u32,
-    slot_escape: Vec<SlotEscape, A>,
+    slot_escape: Vec<SlotEscape>,
     /// Per SSA instruction: canonical root memory object ([`BaseObj`]) this pointer derives from.
-    val_base: Vec<BaseObj, A>,
+    val_base: Vec<BaseObj>,
     /// Per SSA instruction: local stack slot id this pointer derives from, or `NONE`.
-    val_slot: Vec<u32, A>,
+    val_slot: Vec<u32>,
     /// Per SSA instruction: constant byte offset from canonical root `val_base[v]` when
     /// `val_off_known[v]` is `true`.
-    val_off: Vec<i64, A>,
+    val_off: Vec<i64>,
     /// Per SSA instruction: `true` iff `val_off[v]` is an exact constant offset from `val_base[v]`.
-    val_off_known: Vec<bool, A>,
+    val_off_known: Vec<bool>,
     /// Count of proven non-escaping slots (`slot_escape[s].is_non_escaping()`).
     non_escaping_count: usize,
     /// Per entry parameter: `true` iff pointer parameter carries `ParamFactsRec::NOALIAS`
     /// (protected under Tree Borrows PLDI '25).
-    param_protected: Vec<bool, A>,
+    param_protected: Vec<bool>,
     /// Per entry parameter: `true` iff pointer parameter carries `ParamFactsRec::READONLY`
     /// (enters in `BorrowState::Frozen` when protected).
-    param_readonly: Vec<bool, A>,
+    param_readonly: Vec<bool>,
     /// Per entry parameter: `true` iff pointer parameter never escapes the function (never passed
     /// to calls/invokes, stored as a value, exposed via `PtrAddr`/`Expose`, passed to block args
     /// or atomics/asm, or returned).
-    param_non_escaping: Vec<bool, A>,
+    param_non_escaping: Vec<bool>,
 }
 
 #[inline]
 fn mark_param_escaped(val_base: &[BaseObj], param_non_escaping: &mut [bool], v: usize) {
     if let Some(BaseObj::Param { index, .. }) = val_base.get(v).copied() {
         set_at(param_non_escaping, to_idx(index), false);
+    }
+}
+
+impl<A: Allocator> Drop for AliasAnalysis<A> {
+    fn drop(&mut self) {
+        with alloc = self.allocator.handle() {
+            self.slot_escape.clear_and_free();
+            self.val_base.clear_and_free();
+            self.val_slot.clear_and_free();
+            self.val_off.clear_and_free();
+            self.val_off_known.clear_and_free();
+            self.param_protected.clear_and_free();
+            self.param_readonly.clear_and_free();
+            self.param_non_escaping.clear_and_free();
+        }
     }
 }
 
@@ -517,20 +535,22 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         let nslots = view.slots.len();
         let len = view.len();
         let nparams = if view.blocks() > 0 { view.params(Block(0)).len() } else { 0 };
-        let mut slot_escape = filled(nslots, SlotEscape::NonEscaping, &alloc);
+        let wave_allocator = Erased::new(alloc);
+        let wave_alloc = wave_allocator.handle();
+        let mut slot_escape = scratch_filled(nslots, SlotEscape::NonEscaping, wave_alloc);
         // GPU `WorkgroupShared` slots are shared across workgroup lanes, never lane-private.
         for (s, rec) in view.slots.iter().enumerate() {
             if crate::func::SlotKind::from_byte(rec.kind) == Some(crate::func::SlotKind::WorkgroupShared) {
                 set_at(&mut slot_escape, s, SlotEscape::Escaped);
             }
         }
-        let mut val_base = filled(len, BaseObj::Unknown, &alloc);
-        let mut val_slot = filled(len, NONE, &alloc);
-        let mut val_off = filled(len, 0i64, &alloc);
-        let mut val_off_known = filled(len, false, &alloc);
-        let mut param_protected = filled(nparams, false, &alloc);
-        let mut param_readonly = filled(nparams, false, &alloc);
-        let mut param_non_escaping = filled(nparams, false, &alloc);
+        let mut val_base = scratch_filled(len, BaseObj::Unknown, wave_alloc);
+        let mut val_slot = scratch_filled(len, NONE, wave_alloc);
+        let mut val_off = scratch_filled(len, 0i64, wave_alloc);
+        let mut val_off_known = scratch_filled(len, false, wave_alloc);
+        let mut param_protected = scratch_filled(nparams, false, wave_alloc);
+        let mut param_readonly = scratch_filled(nparams, false, wave_alloc);
+        let mut param_non_escaping = scratch_filled(nparams, false, wave_alloc);
 
         // Seed entry parameter pointer provenance with `ParamFactsRec::NOALIAS` / `READONLY`.
         if view.blocks() > 0 {
@@ -754,7 +774,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         }
 
         let mut non_escaping_count = 0usize;
-        for &esc in &slot_escape {
+        for &esc in slot_escape.iter() {
             if esc.is_non_escaping() {
                 non_escaping_count = non_escaping_count.saturating_add(1);
             }
@@ -762,15 +782,16 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
 
         Self {
             ptr_bits: view.head.ptr_bits,
-            slot_escape,
-            val_base,
-            val_slot,
-            val_off,
-            val_off_known,
+            slot_escape: slot_escape.into_inner(),
+            val_base: val_base.into_inner(),
+            val_slot: val_slot.into_inner(),
+            val_off: val_off.into_inner(),
+            val_off_known: val_off_known.into_inner(),
             non_escaping_count,
-            param_protected,
-            param_readonly,
-            param_non_escaping,
+            param_protected: param_protected.into_inner(),
+            param_readonly: param_readonly.into_inner(),
+            param_non_escaping: param_non_escaping.into_inner(),
+            allocator: wave_allocator,
         }
     }
 
@@ -1280,18 +1301,18 @@ enum OpaqueLoop {
     Limit,
 }
 
-struct CfgInfo<A: Allocator> {
+struct CfgInfo<'a, A: Allocator> {
     /// Per instruction: owning block id.
-    inst_block: Vec<u32, A>,
+    inst_block: GuardedVec<'a, u32>,
     /// Canonical flat CSR CFG + dominators.
     graph: CfgAnalysis<A>,
     /// Loop header & irreducibility classification.
     loops: LoopAnalysis<A>,
 }
 
-impl<A: Allocator + Copy> CfgInfo<A> {
-    fn build(view: &View<'_>, alloc: A) -> Self {
-        let inst_block = owners(view, &alloc);
+impl<'a, A: Allocator + Copy> CfgInfo<'a, A> {
+    fn build(view: &View<'_>, alloc: A, scratch: Alloc<'a>) -> Self {
+        let inst_block = scratch_owners(view, scratch);
         let graph = CfgAnalysis::build(view, alloc);
         let loops = graph.loops(alloc);
         Self { inst_block, graph, loops }
@@ -1425,16 +1446,31 @@ const MAX_TRACKED_SLOTS_MATRIX: usize = 65_536;
 
 /// Flat SoA MemorySSA version graph built during forwarding.
 pub struct MemSsaGraph<A: Allocator> {
-    nodes: Vec<MemNodeKind, A>,
-    phi_args: Vec<MemVersion, A>,
+    allocator: Erased<A>,
+    nodes: Vec<MemNodeKind>,
+    phi_args: Vec<MemVersion>,
     mem_phis_inserted: u32,
+}
+
+impl<A: Allocator> Drop for MemSsaGraph<A> {
+    fn drop(&mut self) {
+        with alloc = self.allocator.handle() {
+            self.nodes.clear_and_free();
+            self.phi_args.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> MemSsaGraph<A> {
     fn new(alloc: A) -> Self {
-        let mut nodes = Vec::new_in(alloc);
-        nodes.push(MemNodeKind::LiveOnEntry);
-        Self { nodes, phi_args: Vec::new_in(alloc), mem_phis_inserted: 0 }
+        let mut graph = Self {
+            allocator: Erased::new(alloc),
+            nodes: Vec::new(),
+            phi_args: Vec::new(),
+            mem_phis_inserted: 0,
+        };
+        with alloc = graph.allocator.handle() { graph.nodes.push(MemNodeKind::LiveOnEntry) };
+        graph
     }
 
     #[inline]
@@ -1467,19 +1503,17 @@ impl<A: Allocator + Copy> MemSsaGraph<A> {
     #[inline]
     fn push_def(&mut self, inst: u32, prev: MemVersion) -> MemVersion {
         let id = MemVersion(to_u32(self.nodes.len()));
-        self.nodes.push(MemNodeKind::Def { inst, prev });
+        with alloc = self.allocator.handle() { self.nodes.push(MemNodeKind::Def { inst, prev }) };
         id
     }
 
     #[inline]
     fn push_phi(&mut self, block: u32, args: &[MemVersion]) -> MemVersion {
         let first_arg = to_u32(self.phi_args.len());
-        for &a in args {
-            self.phi_args.push(a);
-        }
+        with alloc = self.allocator.handle() { self.phi_args.extend_from_slice(args) };
         let arg_len = to_u32(args.len());
         let id = MemVersion(to_u32(self.nodes.len()));
-        self.nodes.push(MemNodeKind::Phi { block, first_arg, arg_len });
+        with alloc = self.allocator.handle() { self.nodes.push(MemNodeKind::Phi { block, first_arg, arg_len }) };
         self.mem_phis_inserted = self.mem_phis_inserted.saturating_add(1);
         id
     }
@@ -1913,10 +1947,10 @@ struct ForwardResult<A: Allocator> {
 fn forward_loads_memssa<A: Allocator + Copy>(
     view: View<'_>,
     alias: &AliasAnalysis<A>,
-    cfg: &CfgInfo<A>,
+    cfg: &CfgInfo<'_, A>,
     alloc: A,
 ) -> Result<ForwardResult<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_allocator = Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
@@ -1926,7 +1960,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
     }
 
     // Map each non-escaping slot to a compact index `0..ne_count` for SoA per-block version matrix.
-    let mut slot_to_ne = filled(nslots, NONE, &alloc);
+    let mut slot_to_ne = scratch_filled(nslots, NONE, wave_alloc);
     let mut ne_to_slot = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(alias.non_escaping_count) },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
@@ -1948,41 +1982,41 @@ fn forward_loads_memssa<A: Allocator + Copy>(
     let ne_count = ne_to_slot.len();
 
     let mut graph = MemSsaGraph::new(alloc);
-    let mut rewrites = filled(len, LoadRewrite::Keep, &alloc);
+    let mut rewrites = scratch_filled(len, LoadRewrite::Keep, wave_alloc);
     let mut forwarded = 0u32;
 
     // Per-block exit memory versions (SoA) and flat arena of exit `ActiveWrite` snapshots.
-    let mut block_exit_heap = filled(blocks, MemVersion::LIVE_ON_ENTRY, &alloc);
+    let mut block_exit_heap = scratch_filled(blocks, MemVersion::LIVE_ON_ENTRY, wave_alloc);
     let mut block_exit_slot = if track_cross_block_slots {
-        filled(blocks.saturating_mul(ne_count), MemVersion::LIVE_ON_ENTRY, &alloc)
+        scratch_filled(blocks.saturating_mul(ne_count), MemVersion::LIVE_ON_ENTRY, wave_alloc)
     } else {
-        Vec::new_in(alloc)
+        scratch_vec(0, wave_alloc)
     };
     let mut exit_write_pool = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<ActiveWrite>| with alloc = wave_alloc { v.free() },
     );
-    let mut exit_write_start = filled(blocks, 0u32, &alloc);
-    let mut exit_write_len = filled(blocks, 0u32, &alloc);
-    let mut block_done = filled(blocks, false, &alloc);
+    let mut exit_write_start = scratch_filled(blocks, 0u32, wave_alloc);
+    let mut exit_write_len = scratch_filled(blocks, 0u32, wave_alloc);
+    let mut block_done = scratch_filled(blocks, false, wave_alloc);
 
     // Scratch buffers reused across blocks (zero per-block heap churn).
     let mut cur_writes = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
         move |v: blaze_own::cap::Vec<ActiveWrite>| with alloc = wave_alloc { v.free() },
     );
-    let mut cur_slot_ver = filled(ne_count, MemVersion::LIVE_ON_ENTRY, &alloc);
+    let mut cur_slot_ver = scratch_filled(ne_count, MemVersion::LIVE_ON_ENTRY, wave_alloc);
     let mut phi_scratch = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<MemVersion>| with alloc = wave_alloc { v.free() },
     );
-    let mut loop_in_scratch = filled(blocks, false, &alloc);
+    let mut loop_in_scratch = scratch_filled(blocks, false, wave_alloc);
     let mut loop_body_scratch = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut visits_left = filled(blocks, MAX_LOOP_VISITS, &alloc);
-    let mut loop_mod_slot = filled(nslots, NONE, &alloc);
+    let mut visits_left = scratch_filled(blocks, MAX_LOOP_VISITS, wave_alloc);
+    let mut loop_mod_slot = scratch_filled(nslots, NONE, wave_alloc);
     let mut loop_heap_stores = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<MemLoc>| with alloc = wave_alloc { v.free() },
@@ -2804,7 +2838,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
     }
 
     // Pass 1a: precompute exact old->new instruction index for all emitted instructions.
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut next_idx: usize = 0;
     for inst in 0..len {
         let rw = rewrites.get(inst).copied().unwrap_or(LoadRewrite::Keep);
@@ -2878,13 +2912,13 @@ fn forward_loads_memssa<A: Allocator + Copy>(
             let rw = rewrites.get(inst).copied().unwrap_or(LoadRewrite::Keep);
             match rw {
                 LoadRewrite::Keep => {
-                    let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
+                    copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
                 }
                 LoadRewrite::ForwardVal(_) => {
                     // Eliminated: every user reads the dominating SSA value via `val_map`.
                 }
                 LoadRewrite::ConstInt { ty, value } => {
-                    let _ = emit_int_const(
+                    emit_int_const(
                         &mut func,
                         iconst_op,
                         iconst_wide_op,
@@ -3068,14 +3102,14 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
     alias: &AliasAnalysis<A>,
     alloc: A,
 ) -> Result<(Option<Func<A>>, u32), SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_allocator = Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     let nslots = view.slots.len();
 
     // Scan all reads of local stack slots (`Load`, `Memcpy`/`Memmove` `src`).
-    let mut slot_read = filled(nslots, false, &alloc);
+    let mut slot_read = scratch_filled(nslots, false, wave_alloc);
     for inst in 0..len {
         let role = view.op(inst).memory_role();
         let index = if role == MemoryRole::Load {
@@ -3091,14 +3125,14 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
         }
     }
 
-    let mut kill = filled(len, false, &alloc);
+    let mut kill = scratch_filled(len, false, wave_alloc);
     let mut killed_count = 0u32;
     let mut killed_ivs = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
         move |v: blaze_own::cap::Vec<KilledInterval>| with alloc = wave_alloc { v.free() },
     );
     // Tag overrides by block so untouched slots cost nothing at block entry.
-    let mut slot_live_after = filled(nslots, (NONE, false), &alloc);
+    let mut slot_live_after = scratch_filled(nslots, (NONE, false), wave_alloc);
 
     for b in 0..blocks {
         killed_ivs.clear();
@@ -3333,7 +3367,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
         return Ok((None, 0));
     }
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut next_idx: usize = 0;
     for inst in 0..len {
         if !at_bool(&kill, inst) {
@@ -3361,7 +3395,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
             if at_bool(&kill, inst) {
                 continue;
             }
-            let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
+            copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
         }
     }
     verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
@@ -3412,7 +3446,7 @@ fn mark_unconditional_prefix(
 /// `preheader`. Returns `None` if `root_val` depends on any loop-variant value.
 fn collect_invariant_addr_deps<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
+    cfg: &CfgInfo<'_, A>,
     in_loop: &[bool],
     hoist_to: &[u32],
     preheader: u32,
@@ -3495,10 +3529,10 @@ fn collect_invariant_addr_deps<A: Allocator + Copy>(
 fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
     view: View<'_>,
     alias: &AliasAnalysis<A>,
-    cfg: &CfgInfo<A>,
+    cfg: &CfgInfo<'_, A>,
     alloc: A,
 ) -> Result<(Option<Func<A>>, u32), SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_allocator = Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
@@ -3506,17 +3540,17 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
         return Ok((None, 0));
     }
 
-    let mut hoist_to = filled(len, NONE, &alloc);
+    let mut hoist_to = scratch_filled(len, NONE, wave_alloc);
     // `(preheader_block, rpo_idx[orig_block], orig_inst)` preserves strict SSA dominance order.
-    let mut hoisted_insts: Vec<(u32, u32, usize), A> = Vec::new_in(alloc);
+    let mut hoisted_insts = scratch_vec(0, wave_alloc);
     let mut total_hoisted = 0u32;
 
-    let mut in_loop = filled(blocks, false, &alloc);
+    let mut in_loop = scratch_filled(blocks, false, wave_alloc);
     let mut body = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut visits_left = filled(blocks, MAX_LOOP_VISITS, &alloc);
+    let mut visits_left = scratch_filled(blocks, MAX_LOOP_VISITS, wave_alloc);
     let mut store_locs = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<MemLoc>| with alloc = wave_alloc { v.free() },
@@ -3525,8 +3559,8 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<BaseObj>| with alloc = wave_alloc { v.free() },
     );
-    let mut clobbered_slots = filled(view.slots.len(), NONE, &alloc);
-    let mut reached = filled(len, NONE, &alloc);
+    let mut clobbered_slots = scratch_filled(view.slots.len(), NONE, wave_alloc);
+    let mut reached = scratch_filled(len, NONE, wave_alloc);
     // Bound pairwise disjointness proofs across the function. Reserve the
     // full comparison cost before attempting a load, never infer no-alias
     // from a partial scan.
@@ -3707,12 +3741,12 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                         set_at(&mut hoist_to, dep, preheader);
                         let db = at_u32(&cfg.inst_block, dep);
                         let drpo = cfg.graph.rpo_num(db);
-                        hoisted_insts.push((preheader, drpo, dep));
+                        with alloc = wave_alloc { hoisted_insts.push((preheader, drpo, dep)) };
                     }
                 }
                 set_at(&mut hoist_to, inst, preheader);
                 let irpo = cfg.graph.rpo_num(bb);
-                hoisted_insts.push((preheader, irpo, inst));
+                with alloc = wave_alloc { hoisted_insts.push((preheader, irpo, inst)) };
                 total_hoisted = total_hoisted.saturating_add(1);
             }
         }
@@ -3730,7 +3764,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
     hoisted_insts.sort_unstable();
 
     // Pass 1: precompute exact old->new instruction index map (layout-order independent).
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut next_idx: usize = 0;
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -3776,15 +3810,15 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
             if at_u32(&hoist_to, inst) != NONE {
                 continue;
             }
-            let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
+            copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
         }
         let h_start = hoisted_insts.partition_point(|&(pre, _, _)| pre < b32);
         let h_rest = hoisted_insts.get(h_start..).unwrap_or(&[]);
         let h_len = h_rest.partition_point(|&(pre, _, _)| pre == b32);
         for &(_, _, hi) in h_rest.get(..h_len).unwrap_or(&[]) {
-            let _ = copy_remapped_checked(&view, hi, &val_map, None, &mut func)?;
+            copy_remapped_checked(&view, hi, &val_map, None, &mut func)?;
         }
-        let _ = copy_remapped_checked(&view, term, &val_map, None, &mut func)?;
+        copy_remapped_checked(&view, term, &val_map, None, &mut func)?;
     }
 
     verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
@@ -3902,16 +3936,16 @@ fn ptrs_provably_disjoint(
 /// Check all open writer-to-reader intervals in one sweep. Readers arrive in
 /// instruction order, before grouping by slot. A position of zero can never
 /// be strictly between a writer and its reader.
-fn reject_blocked_temp_copies<A: Allocator + Copy>(
+fn reject_blocked_temp_copies(
     view: &View<'_>,
     block_of: &[u32],
     writers: &[TempWriterKind],
     readers: &[TempReader],
     ineligible: &mut [bool],
-    alloc: A,
+    wave_alloc: Alloc<'_>,
 ) {
     let Some(last) = readers.last() else { return };
-    let mut lifetime = filled(writers.len(), 0u32, &alloc);
+    let mut lifetime = scratch_filled(writers.len(), 0u32, wave_alloc);
     let mut last_reset = 0u32;
     let mut barrier = 0u32;
     let mut next = 0usize;
@@ -3980,7 +4014,9 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
         return Ok(None);
     }
 
-    let mut slot_addr_of = filled(len, NONE, &alloc);
+    let wave_allocator = Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut slot_addr_of = scratch_filled(len, NONE, wave_alloc);
     for inst in 0..len {
         if view.op(inst) == Op::SlotAddr {
             set_at(&mut slot_addr_of, inst, at_u32(view.data, inst));
@@ -3988,7 +4024,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
     }
 
     let blocks = view.blocks();
-    let mut block_of = filled(len, 0u32, &alloc);
+    let mut block_of = scratch_filled(len, 0u32, wave_alloc);
     for b in 0..blocks {
         let b32 = to_u32(b);
         for inst in view.block(Block(b32)) {
@@ -3996,14 +4032,14 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
         }
     }
 
-    let mut ineligible = filled(nslots, false, &alloc);
+    let mut ineligible = scratch_filled(nslots, false, wave_alloc);
     for (s, rec) in view.slots.iter().enumerate() {
         if crate::func::SlotKind::from_byte(rec.kind) == Some(crate::func::SlotKind::WorkgroupShared) {
             set_at(&mut ineligible, s, true);
         }
     }
-    let mut writers = filled(nslots, TempWriterKind::None, &alloc);
-    let mut readers: Vec<TempReader, A> = Vec::new_in(alloc);
+    let mut writers = scratch_filled(nslots, TempWriterKind::None, wave_alloc);
+    let mut readers = scratch_vec(0, wave_alloc);
 
     for inst in 0..len {
         let op = view.op(inst);
@@ -4095,14 +4131,14 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                 if src_slot != NONE {
                     let s_idx = to_idx(src_slot);
                     if let Some(n) = const_len.filter(|&n| slot_range_in_bounds(&view, src_slot, 0, n)) {
-                        readers.push(TempReader {
+                        with alloc = wave_alloc { readers.push(TempReader {
                             slot: src_slot,
                             inst: to_u32(inst),
                             dst,
                             len_val,
                             len: n,
                             dst_align,
-                        });
+                        }) };
                     } else {
                         set_at(&mut ineligible, s_idx, true);
                     }
@@ -4123,28 +4159,30 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
         }
     }
 
-    reject_blocked_temp_copies(&view, &block_of, &writers, &readers, &mut ineligible, alloc);
+    reject_blocked_temp_copies(&view, &block_of, &writers, &readers, &mut ineligible, wave_alloc);
     // Preserve instruction order within each slot without sorting the readers
     // or searching the full reader list for every slot.
-    let mut offsets = filled(nslots.saturating_add(1), 0u32, &alloc);
-    let mut grouped = Vec::new_in(alloc);
+    let mut offsets = scratch_filled(nslots.saturating_add(1), 0u32, wave_alloc);
+    let mut grouped = scratch_vec(0, wave_alloc);
     if let Some(&first) = readers.first() {
-        crate::cfg::build_csr(
+        if !crate::cfg::build_csr(
             &mut offsets,
-            &mut grouped,
-            |rows, n| rows.resize(n, first),
+            &mut *grouped,
+            |rows, n| with alloc = wave_alloc { rows.resize(n, first) },
             |emit| {
                 for &reader in readers.iter() {
                     emit(to_idx(reader.slot), reader);
                 }
             },
-        );
+        ) {
+            return Err(SimplifyError::Refused { inst: 0, what: "temporary copy reader index overflow" });
+        }
     }
     drop(readers);
 
-    let mut rewrites = filled(len, TempCopyRewrite::Keep, &alloc);
-    let mut inst_touched = filled(len, false, &alloc);
-    let mut slot_eliminated = filled(nslots, false, &alloc);
+    let mut rewrites = scratch_filled(len, TempCopyRewrite::Keep, wave_alloc);
+    let mut inst_touched = scratch_filled(len, false, wave_alloc);
+    let mut slot_eliminated = scratch_filled(nslots, false, wave_alloc);
     let mut eliminated_count = 0u32;
 
     for s in 0..nslots {
@@ -4315,7 +4353,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
         }
     }
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut next_idx: usize = 0;
     for inst in 0..len {
         if rewrites.get(inst).copied().unwrap_or(TempCopyRewrite::Keep) != TempCopyRewrite::Delete {
@@ -4337,7 +4375,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
     func.slots.clear();
     func.variables.clear();
 
-    let mut slot_row = filled(nslots, NONE, &alloc);
+    let mut slot_row = scratch_filled(nslots, NONE, wave_alloc);
     for (s, rec) in view.slots.iter().enumerate() {
         if !at_bool(&slot_eliminated, s) {
             set_at(&mut slot_row, s, to_u32(func.slots.len()));
@@ -4377,7 +4415,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                         func.attrs.push(at_u32(view.attrs, inst));
                         func.locs.push(loc);
                     } else {
-                        let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
+                        copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
                     }
                 }
                 TempCopyRewrite::ToMemset { dst, byte_val, len_val, dst_align } => {
@@ -4468,7 +4506,9 @@ fn compact_dead_slots<A: Allocator + Copy>(
         return Ok(None);
     }
 
-    let mut slot_used = filled(nslots, false, &alloc);
+    let wave_allocator = Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut slot_used = scratch_filled(nslots, false, wave_alloc);
     for inst in 0..len {
         if view.op(inst) == Op::SlotAddr {
             set_at(&mut slot_used, to_idx(at_u32(view.data, inst)), true);
@@ -4485,7 +4525,7 @@ fn compact_dead_slots<A: Allocator + Copy>(
         return Ok(None);
     }
 
-    let mut drop_inst = filled(len, false, &alloc);
+    let mut drop_inst = scratch_filled(len, false, wave_alloc);
     for inst in 0..len {
         if matches!(view.op(inst), Op::SlotLive | Op::SlotDead)
             && !at_bool(&slot_used, to_idx(at_u32(view.data, inst)))
@@ -4494,7 +4534,7 @@ fn compact_dead_slots<A: Allocator + Copy>(
         }
     }
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut next_idx: usize = 0;
     for inst in 0..len {
         if !at_bool(&drop_inst, inst) {
@@ -4516,7 +4556,7 @@ fn compact_dead_slots<A: Allocator + Copy>(
     func.slots.clear();
     func.variables.clear();
 
-    let mut slot_row = filled(nslots, NONE, &alloc);
+    let mut slot_row = scratch_filled(nslots, NONE, wave_alloc);
     for (s, rec) in view.slots.iter().enumerate() {
         if at_bool(&slot_used, s) {
             set_at(&mut slot_row, s, to_u32(func.slots.len()));
@@ -4550,7 +4590,7 @@ fn compact_dead_slots<A: Allocator + Copy>(
                 func.attrs.push(at_u32(view.attrs, inst));
                 func.locs.push(at_u32(view.locs, inst));
             } else {
-                let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
+                copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
             }
         }
     }
@@ -4608,17 +4648,10 @@ struct SlotAccess {
     ty: Ty,
 }
 
-struct SlotFields<A: Allocator> {
-    accesses: Vec<SlotAccess, A>,
+struct SlotFields<'a> {
+    accesses: GuardedVec<'a, SlotAccess>,
     /// Maximum exclusive end through each access, reset at slot boundaries.
-    prefix_ends: Vec<i64, A>,
-}
-
-impl<A: Allocator + Copy> SlotFields<A> {
-    #[inline]
-    fn empty(alloc: A) -> Self {
-        Self { accesses: Vec::new_in(alloc), prefix_ends: Vec::new_in(alloc) }
-    }
+    prefix_ends: GuardedVec<'a, i64>,
 }
 
 #[inline]
@@ -4651,8 +4684,8 @@ fn field_copy_ty_bytes(ty: Ty, ptr_bits: u32) -> Option<i64> {
     ty.small_copy_bytes(ptr_bits)
 }
 
-fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFields<A> {
-    let mut accesses: Vec<SlotAccess, A> = Vec::new_in(alloc);
+fn collect_slot_fields<'a>(view: &View<'_>, scratch: Alloc<'a>) -> SlotFields<'a> {
+    let mut accesses = scratch_vec(0, scratch);
     let ptr_bits = view.head.ptr_bits;
     let len = view.len();
     for inst in 0..len {
@@ -4680,15 +4713,15 @@ fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFi
             continue;
         };
         if let Some(size) = field_copy_ty_bytes(ty, ptr_bits) {
-            accesses.push(SlotAccess { slot, off, size, ty });
+            with alloc = scratch { accesses.push(SlotAccess { slot, off, size, ty }) };
         } else if matches!(ty.form(), crate::ty::Form::Scalable) {
             if let Some(rec) = view.slots.get(to_idx(slot)) {
-                accesses.push(SlotAccess { slot, off: 0, size: i64::from(rec.size), ty: Ty::NONE });
+                with alloc = scratch { accesses.push(SlotAccess { slot, off: 0, size: i64::from(rec.size), ty: Ty::NONE }) };
             }
         } else {
             let blocker_size = if ty == Ty::I1 { Some(1) } else { access_bytes(ty, ptr_bits) };
             if let Some(size) = blocker_size {
-                accesses.push(SlotAccess { slot, off, size, ty: Ty::NONE });
+                with alloc = scratch { accesses.push(SlotAccess { slot, off, size, ty: Ty::NONE }) };
             }
         }
     }
@@ -4727,7 +4760,7 @@ fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFi
         }
         accesses.truncate(write);
     }
-    let mut prefix_ends = Vec::with_capacity_in(accesses.len(), alloc);
+    let mut prefix_ends = scratch_vec(accesses.len(), scratch);
     let mut slot = NONE;
     let mut max_end = i64::MIN;
     for acc in accesses.iter() {
@@ -4736,13 +4769,13 @@ fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFi
             max_end = i64::MIN;
         }
         max_end = max_end.max(acc.off.saturating_add(acc.size));
-        prefix_ends.push(max_end);
+        with alloc = scratch { prefix_ends.push(max_end) };
     }
     SlotFields { accesses, prefix_ends }
 }
 
-fn match_slot_fields<A: Allocator>(
-    slot_fields: &SlotFields<A>,
+fn match_slot_fields(
+    slot_fields: &SlotFields<'_>,
     slot: u32,
     slot_off: i64,
     copy_len: u64,
@@ -4789,10 +4822,10 @@ fn match_slot_fields<A: Allocator>(
     }
 }
 
-fn small_memop_plan<A: Allocator>(
+fn small_memop_plan(
     view: &View<'_>,
     inst: usize,
-    slot_fields: &SlotFields<A>,
+    slot_fields: &SlotFields<'_>,
 ) -> Option<SmallCopyPlan> {
     let op = bulk_small_memop(view, inst)?;
     match op.len {
@@ -4859,20 +4892,22 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
         return Ok(elided.map(|(f, _)| f));
     }
 
+    let wave_allocator = Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let slot_fields = if has_slot_candidate {
-        collect_slot_fields(&work_view, alloc)
+        collect_slot_fields(&work_view, wave_alloc)
     } else {
-        SlotFields::empty(alloc)
+        SlotFields { accesses: scratch_vec(0, wave_alloc), prefix_ends: scratch_vec(0, wave_alloc) }
     };
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, wave_alloc);
     let mut next_idx: usize = 0;
-    let mut plans = Vec::new_in(alloc);
+    let mut plans = scratch_vec(0, wave_alloc);
     for inst in 0..len {
         if let Some(plan) = small_memop_plan(&work_view, inst, &slot_fields) {
             let expanded = usize::from(plan.len).saturating_mul(2);
             next_idx = next_idx.saturating_add(expanded);
-            plans.push((inst, plan));
+            with alloc = wave_alloc { plans.push((inst, plan)) };
         } else {
             set_at(&mut val_map, inst, to_u32(next_idx));
             next_idx = next_idx.saturating_add(1);
@@ -4951,7 +4986,7 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
                     func.locs.push(loc);
                 }
             } else {
-                let _ = copy_remapped_checked(&work_view, inst, &val_map, None, &mut func)?;
+                copy_remapped_checked(&work_view, inst, &val_map, None, &mut func)?;
             }
         }
     }
@@ -4975,6 +5010,7 @@ pub fn optimize_memssa<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<MemSsaOutput<A>, SimplifyError> {
+    let scratch = Erased::new(alloc);
     let mut stats = MemSsaStats::default();
 
     // 1. Dead-temp bulk-copy elision (`Memset -> Memcpy` / `Memcpy -> Memcpy`).
@@ -4990,7 +5026,7 @@ pub fn optimize_memssa<A: Allocator + Copy>(
     {
         let work = cur.as_ref().map_or(view, |f| f.view());
         let alias = AliasAnalysis::analyze(&work, alloc);
-        let cfg = CfgInfo::build(&work, alloc);
+        let cfg = CfgInfo::build(&work, alloc, scratch.handle());
         let (hoisted_fn, hoisted) = hoist_invariant_loads_ssa(work, &alias, &cfg, alloc)?;
         stats.loads_hoisted = hoisted;
         if let Some(f) = hoisted_fn {
@@ -5002,7 +5038,7 @@ pub fn optimize_memssa<A: Allocator + Copy>(
     {
         let work = cur.as_ref().map_or(view, |f| f.view());
         let alias = AliasAnalysis::analyze(&work, alloc);
-        let cfg = CfgInfo::build(&work, alloc);
+        let cfg = CfgInfo::build(&work, alloc, scratch.handle());
         let fwd = forward_loads_memssa(work, &alias, &cfg, alloc)?;
         stats.loads_forwarded = fwd.loads_forwarded;
         stats.mem_phis_inserted = fwd.mem_phis_inserted;
@@ -5298,7 +5334,7 @@ mod tests {
         let s = b.slot(8, 3, SlotKind::Named);
         let sp = b.slot_addr(s);
         b.store(Flags::NONE, x, sp, 0, MemAttrs::aligned(3));
-        let _ = b.call(Flags::NONE, c_ref, c_sig2, &[sp]);
+        b.call(Flags::NONE, c_ref, c_sig2, &[sp]);
         let after_call = b.load(Ty::I64, Flags::NONE, sp, 0, MemAttrs::aligned(3));
         b.ret(&[after_call]);
         let func = b.finish_checked().expect("valid escaped-slot caller");
@@ -6358,7 +6394,7 @@ mod tests {
         let esc_p = eb.param(Ty::PTR);
         let c77 = eb.iconst(Ty::I64, 77);
         eb.store(Flags::NONE, c77, esc_p, 0, MemAttrs::aligned(3));
-        let _ = eb.call(Flags::NONE, ec_ref, ec_sig, &[esc_p]);
+        eb.call(Flags::NONE, ec_ref, ec_sig, &[esc_p]);
         let after_esc = eb.load(Ty::I64, Flags::NONE, esc_p, 0, MemAttrs::aligned(3));
         eb.ret(&[after_esc]);
         let esc_fn = eb.finish_checked().expect("valid escaping noalias param fn");

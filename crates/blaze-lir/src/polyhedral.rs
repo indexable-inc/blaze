@@ -185,7 +185,7 @@ pub struct LoopDomain {
 
 impl LoopDomain {
     pub fn new(depth: u8, num_params: u8) -> Result<Self, PolyhedralError> {
-        if depth == 0 || depth as usize > MAX_DIMS || num_params as usize > MAX_PARAMS {
+        if depth == 0 || usize::from(depth) > MAX_DIMS || usize::from(num_params) > MAX_PARAMS {
             return Err(PolyhedralError::InvalidDomain);
         }
         Ok(Self { depth, num_params, constraints: [AffineConstraint::ZERO; MAX_DOMAIN_CONSTRAINTS], len: 0 })
@@ -212,23 +212,26 @@ impl LoopDomain {
         if constraints.iter().any(|c| !self.fits(&c.expr)) {
             return Err(PolyhedralError::DimensionMismatch);
         }
-        let start = self.len as usize;
+        let start = usize::from(self.len);
         let end = start.checked_add(constraints.len()).ok_or(PolyhedralError::CapacityExceeded)?;
         let dst = self.constraints.get_mut(start..end).ok_or(PolyhedralError::CapacityExceeded)?;
         dst.copy_from_slice(constraints);
-        self.len = u8::try_from(end).map_err(|_| PolyhedralError::CapacityExceeded)?;
+        let Ok(len) = u8::try_from(end) else {
+            return Err(PolyhedralError::CapacityExceeded);
+        };
+        self.len = len;
         Ok(())
     }
 
     pub fn add_rect_bound(&mut self, dim: usize, lo: i64, hi_exclusive: i64) -> Result<(), PolyhedralError> {
-        if dim >= self.depth as usize {
+        if dim >= usize::from(self.depth) {
             return Err(PolyhedralError::DimensionMismatch);
         }
         self.add_interval(AffineExpr::var(dim), lo, hi_exclusive)
     }
 
     pub fn add_param_bound(&mut self, index: usize, lo: i64, hi_exclusive: i64) -> Result<(), PolyhedralError> {
-        if index >= self.num_params as usize {
+        if index >= usize::from(self.num_params) {
             return Err(PolyhedralError::DimensionMismatch);
         }
         self.add_interval(AffineExpr::param(index), lo, hi_exclusive)
@@ -244,7 +247,7 @@ impl LoopDomain {
     }
 
     pub fn contains(&self, iters: &[i64], params: &[i64]) -> Option<bool> {
-        if iters.len() != self.depth as usize || params.len() != self.num_params as usize {
+        if iters.len() != usize::from(self.depth) || params.len() != usize::from(self.num_params) {
             return None;
         }
         for c in self.constraints() {
@@ -256,13 +259,13 @@ impl LoopDomain {
     }
 
     fn fits(&self, expr: &AffineExpr) -> bool {
-        expr.fits(self.depth as usize, self.num_params as usize)
+        expr.fits(usize::from(self.depth), usize::from(self.num_params))
     }
 
     /// Decides whether the domain contains an integer point within the given solver budget.
     pub fn feasibility(&self, budget: SolverBudget) -> Feasibility using alloc: Alloc<'_> {
         let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
-        if append_domain(&mut rows, self, 0, self.depth as usize, budget).is_none() {
+        if append_domain(&mut rows, self, 0, usize::from(self.depth), budget).is_none() {
             return Feasibility::Unknown;
         }
         Solver::new(budget, SolverPolicy::SOUND).run(&mut rows)
@@ -328,7 +331,9 @@ impl AffineAccess {
         }
         let mut subscripts = [AffineExpr::constant(0); MAX_SUBSCRIPTS];
         subscripts.get_mut(..terms.len()).ok_or(PolyhedralError::CapacityExceeded)?.copy_from_slice(terms);
-        let rank = u8::try_from(terms.len()).map_err(|_| PolyhedralError::CapacityExceeded)?;
+        let Ok(rank) = u8::try_from(terms.len()) else {
+            return Err(PolyhedralError::CapacityExceeded);
+        };
         Ok(Self { array_id, kind, rank, subscripts })
     }
 
@@ -435,7 +440,7 @@ impl Row {
     const ZERO: Self = Self { coeffs: [0; MAX_VARS], rhs: 0, equality: false };
 
     fn expression(expr: &AffineExpr, domain: &LoopDomain, offset: usize, params: usize) -> Option<Self> {
-        let depth = domain.depth as usize;
+        let depth = usize::from(domain.depth);
         let mut row = Self::ZERO;
         for (dst, &src) in row.coeffs.get_mut(offset..)?.get_mut(..depth)?.iter_mut().zip(&expr.coeffs) {
             *dst = i128::from(src);
@@ -988,7 +993,7 @@ impl AffineBoundsProof {
 }
 
 const fn all_levels(depth: u8) -> u8 {
-    u8::MAX >> (u8::BITS - depth as u32)
+    u8::MAX >> (8u8 - depth)
 }
 
 pub fn prove_loop_independence(
@@ -1063,7 +1068,9 @@ fn prove_band(
 }
 
 fn validate_accesses(domain: &LoopDomain, accesses: &[AffineAccess]) -> Result<u16, PolyhedralError> {
-    let count = u16::try_from(accesses.len()).map_err(|_| PolyhedralError::CapacityExceeded)?;
+    let Ok(count) = u16::try_from(accesses.len()) else {
+        return Err(PolyhedralError::CapacityExceeded);
+    };
     if accesses.iter().any(|a| a.subscripts().iter().any(|expr| !domain.fits(expr))) {
         return Err(PolyhedralError::DimensionMismatch);
     }
@@ -1139,11 +1146,11 @@ fn build_pair(
     policy: SolverPolicy,
 ) -> Option<()> using alloc: Alloc<'_> {
     let budget = SolverBudget::DEFAULT;
-    let depth = domain.depth as usize;
+    let depth = usize::from(domain.depth);
     let params = 2 * depth;
     append_domain(rows, domain, 0, params, budget)?;
     append_domain(rows, domain, depth, params, budget)?;
-    let level = direction.level as usize;
+    let level = usize::from(direction.level);
     for dim in 0..=level {
         let mut row = Row::ZERO;
         *row.coeffs.get_mut(dim)? = 1;
@@ -1153,7 +1160,7 @@ fn build_pair(
         push_row(rows, &row, budget)?;
     }
     if let Some(q) = direction.backward {
-        let q = q as usize;
+        let q = usize::from(q);
         let mut row = Row::ZERO;
         let sign = if policy.enable_direction_sign { 1 } else { -1 };
         *row.coeffs.get_mut(q)? = -sign;
@@ -1257,7 +1264,7 @@ fn prove_bounds(
     if !domain.fits(idx) || !domain.fits(len) {
         return Err(PolyhedralError::DimensionMismatch);
     }
-    let params = domain.depth as usize;
+    let params = usize::from(domain.depth);
     let index = Row::expression(idx, domain, 0, params).ok_or(PolyhedralError::DimensionMismatch)?;
     let mut lower = index;
     lower.rhs = lower.rhs.checked_sub(1).ok_or(PolyhedralError::Overflow)?;
@@ -1285,7 +1292,7 @@ fn bounds_violation(
 ) -> Feasibility using alloc: Alloc<'_> {
     rows.clear();
     let budget = SolverBudget::DEFAULT;
-    if append_domain(rows, domain, 0, domain.depth as usize, budget).is_none()
+    if append_domain(rows, domain, 0, usize::from(domain.depth), budget).is_none()
         || push_row(rows, violation, budget).is_none()
     {
         return Feasibility::Unknown;

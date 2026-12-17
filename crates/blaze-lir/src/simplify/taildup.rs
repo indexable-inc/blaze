@@ -28,7 +28,7 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{
-        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled, for_each_use,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, for_each_use,
         push_mapped_extra,
     },
     at, idx_or_zero as to_idx, set_at, to_u32,
@@ -73,11 +73,11 @@ enum DispatchKind {
     },
 }
 
-struct DispatchPlan<A: Allocator> {
+struct DispatchPlan<'a> {
     kind: DispatchKind,
     /// Flat CSR of promoted dispatch definitions per target block (`prom_off.len() == blocks + 1`).
-    prom_off: Vec<u32, A>,
-    prom_data: Vec<u32, A>,
+    prom_off: crate::GuardedVec<'a, u32>,
+    prom_data: crate::GuardedVec<'a, u32>,
     dup_arms: [u32; MAX_DUPLICATED_ARMS],
     dup_count: usize,
 }
@@ -297,14 +297,14 @@ fn collect_dup_arms_csr(
 }
 
 /// Packs `(target_block, promoted_val)` pairs into canonical sorted, deduplicated flat CSR.
-fn build_promoted_csr<A: Allocator + Copy>(
+fn build_promoted_csr<'a>(
     blocks: usize,
     prom_pairs: &mut [(u32, u32)],
-    alloc: A,
-) -> (Vec<u32, A>, Vec<u32, A>) {
+    alloc: blaze_own::Alloc<'a>,
+) -> (crate::GuardedVec<'a, u32>, crate::GuardedVec<'a, u32>) {
     prom_pairs.sort_unstable();
-    let mut prom_off: Vec<u32, A> = Vec::with_capacity_in(blocks.saturating_add(1), alloc);
-    let mut prom_data: Vec<u32, A> = Vec::with_capacity_in(prom_pairs.len(), alloc);
+    let mut prom_off = super::scratch_vec(blocks.saturating_add(1), alloc);
+    let mut prom_data = super::scratch_vec(prom_pairs.len(), alloc);
     let mut pi = 0usize;
     let mut prev: Option<(u32, u32)> = None;
     prom_off.push(0);
@@ -345,9 +345,9 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
 
     // Pass 1 (`O(N + E)`): map each inst -> block, track unique deduplicated predecessor per
     // block (`NONE` / sole pred / `MULTI_PRED`), and count compact back-edge `Jump` arms per target.
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut unique_pred = filled(blocks, NONE, &alloc);
-    let mut back_jump_deg = filled(blocks, 0u32, &alloc);
+    let mut inst_block = super::scratch_filled(len, 0u32, wave_alloc);
+    let mut unique_pred = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut back_jump_deg = super::scratch_filled(blocks, 0u32, wave_alloc);
     let mut total_back_jumps: usize = 0;
 
     for b in 0..blocks {
@@ -405,7 +405,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         bj_acc = bj_acc.saturating_add(at(&back_jump_deg, b));
         with alloc = wave_alloc { back_jump_off.push(bj_acc) };
     }
-    let mut back_jump_data = filled(total_back_jumps, 0u32, &alloc);
+    let mut back_jump_data = super::scratch_filled(total_back_jumps, 0u32, wave_alloc);
     for b in 1..blocks {
         let b_u32 = to_u32(b);
         if view.block_kind(Block(b_u32)) != BlockKind::Normal {
@@ -431,9 +431,9 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
     // Pass 2 (`O(N + E)`): precompute backward cross-block use counts (for O(1) inclusion-exclusion
     // non-dispatch backward-use checks) and flat CSR `ext_use` (cross-block uses keyed by `def_b >= 1`).
     let mut total_bwd: u64 = 0;
-    let mut bwd_by_def = filled(blocks, 0u32, &alloc);
-    let mut bwd_by_use = filled(blocks, 0u32, &alloc);
-    let mut ext_use_deg = filled(blocks, 0u32, &alloc);
+    let mut bwd_by_def = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut bwd_by_use = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut ext_use_deg = super::scratch_filled(blocks, 0u32, wave_alloc);
     let mut total_ext_uses: usize = 0;
 
     for ob in 0..blocks {
@@ -471,8 +471,8 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         eu_acc = eu_acc.saturating_add(at(&ext_use_deg, b));
         with alloc = wave_alloc { ext_use_off.push(eu_acc) };
     }
-    let mut ext_use_val = filled(total_ext_uses, 0u32, &alloc);
-    let mut ext_use_blk = filled(total_ext_uses, 0u32, &alloc);
+    let mut ext_use_val = super::scratch_filled(total_ext_uses, 0u32, wave_alloc);
+    let mut ext_use_blk = super::scratch_filled(total_ext_uses, 0u32, wave_alloc);
     for ob in 0..blocks {
         let ob_u32 = to_u32(ob);
         for inst in view.block(Block(ob_u32)) {
@@ -494,13 +494,13 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
 
     // Pass 3 (`O(N + E)` total across all candidates): find an eligible direct 1-block `Switch`
     // or bounded 2-block `guard(Br) -> decode(Switch)` dispatch using O(1) stamp + CSR lookups.
-    let mut sw_target_stamp = filled(blocks, 0u32, &alloc);
+    let mut sw_target_stamp = super::scratch_filled(blocks, 0u32, wave_alloc);
     let mut sw_stamp: u32 = 0;
     let mut prom_pairs = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
     );
-    let mut plan: Option<DispatchPlan<A>> = None;
+    let mut plan: Option<DispatchPlan<'_>> = None;
 
     for b in 1..blocks {
         let b_u32 = to_u32(b);
@@ -591,7 +591,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                 continue;
             }
 
-            let (prom_off, prom_data) = build_promoted_csr(blocks, &mut prom_pairs, alloc);
+            let (prom_off, prom_data) = build_promoted_csr(blocks, &mut prom_pairs, wave_alloc);
             plan = Some(DispatchPlan {
                 kind: DispatchKind::Direct { disp: b },
                 prom_off,
@@ -777,7 +777,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
                     continue;
                 }
 
-                let (prom_off, prom_data) = build_promoted_csr(blocks, &mut prom_pairs, alloc);
+                let (prom_off, prom_data) = build_promoted_csr(blocks, &mut prom_pairs, wave_alloc);
                 matched_bounded = Some(DispatchPlan {
                     kind: DispatchKind::Bounded { guard, decode: dec, decode_is_then },
                     prom_off,
@@ -798,7 +798,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
         return Ok(TailDupOutput { func: view.to_func_in(alloc), stats: TailDupStats::default() });
     };
 
-    let mut dup_arm = filled(blocks, false, &alloc);
+    let mut dup_arm = super::scratch_filled(blocks, false, wave_alloc);
     for &arm in dup_arms.get(..dup_count).unwrap_or(&[]) {
         set_at(&mut dup_arm, to_idx(arm), true);
     }
@@ -807,8 +807,8 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
     // immediately after `arm_k` so live ranges across arms stay disjoint (zero-move coalescing)
     // and hot fallthrough stays contiguous in L1i!
     let is_bounded = matches!(kind, DispatchKind::Bounded { .. });
-    let mut blk_map = filled(blocks, 0u32, &alloc);
-    let mut dup_decode_blk = filled(blocks, NONE, &alloc);
+    let mut blk_map = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut dup_decode_blk = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut next_blk = 0u32;
     for b in 0..blocks {
         set_at(&mut blk_map, b, next_blk);
@@ -831,7 +831,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     // Single `val_map` with O(1) rollback undo log (eliminates O(B * N) full-array clones!).
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut undo = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(usize, u32)>| with alloc = wave_alloc { v.free() },
@@ -1318,8 +1318,7 @@ mod tests {
             let arg1 = [s];
             let arg3 = [s, z, z];
             let target_args: &[crate::Value] = if i + 1 < 32 { &arg1 } else { &arg3 };
-            let mut cases: Vec<(u128, (Block, &[crate::Value])), TestHeap> =
-                Vec::with_capacity_in(8, alloc);
+            let mut cases = super::super::scratch_vec(8, wave_alloc_decoys);
             for c in 0u128..8 {
                 cases.push((c, (next, target_args)));
             }
@@ -1334,8 +1333,7 @@ mod tests {
         let byte = b.binary(Op::And, Flags::NONE, st, k255);
         let code = b.select(Flags::NONE, is_z, k255, byte);
         let arm_args = [rem, acc];
-        let mut cases: Vec<(u128, (Block, &[crate::Value])), TestHeap> =
-            Vec::with_capacity_in(255, alloc);
+        let mut cases = super::super::scratch_vec(255, wave_alloc_decoys);
         for c in 0u128..255 {
             let target_arm = arms[usize::try_from(c % 4).unwrap_or(0)];
             cases.push((c, (target_arm, arm_args.as_slice())));

@@ -88,7 +88,7 @@ impl Out<'_, '_, '_> {
                 if !src.is_vector() {
                     return;
                 }
-                let input = self.part(v as usize);
+                let input = self.part(crate::index(v));
                 if part != ty {
                     keep &= src.lanes() / input.lanes() == ty.lanes() / part.lanes();
                 } else if op != Op::Store
@@ -96,7 +96,7 @@ impl Out<'_, '_, '_> {
                 {
                     keep &= src == input;
                 }
-                keep &= input.is_vector() && (target.packable(input) || self.kept(v as usize));
+                keep &= input.is_vector() && (target.packable(input) || self.kept(crate::index(v)));
             });
             let Some(plan) = self.parts.get_mut(i) else {
                 self.bad_layout = Some("missing instruction in the vector partition plan");
@@ -120,7 +120,7 @@ impl Out<'_, '_, '_> {
                 }
             } else if keep {
                 view.each_value(i, |v| {
-                    let Some(p) = self.parts.get_mut(v as usize) else {
+                    let Some(p) = self.parts.get_mut(crate::index(v)) else {
                         self.bad_layout = Some("missing operand in the vector partition plan");
                         return;
                     };
@@ -152,7 +152,7 @@ impl Out<'_, '_, '_> {
                 return;
             };
             let (param, _) = self.param_layout(at);
-            let Some(src) = self.parts.get_mut(value as usize) else {
+            let Some(src) = self.parts.get_mut(crate::index(value)) else {
                 self.bad_layout = Some("missing edge argument in the vector partition plan");
                 return;
             };
@@ -178,14 +178,14 @@ impl Out<'_, '_, '_> {
     pub(super) fn edge_slots(&self, value: u32, param: usize) -> Result<(u32, u32), LegalizeError> {
         let lanes = self.ty_of(value).lanes();
         let (width, count) = self.param_layout(param);
-        let registers = self.kept(value as usize);
+        let registers = self.kept(crate::index(value));
         if width.is_vector() {
-            if self.part(value as usize) != width {
+            if self.part(crate::index(value)) != width {
                 return Err(self.refuse(param, "an incoming value cannot form the parameter's register type"));
             }
             Ok((if registers { 0 } else { lanes }, count))
         } else {
-            let start = if registers { lanes / self.part(value as usize).lanes() } else { 0 };
+            let start = if registers { lanes / self.part(crate::index(value)).lanes() } else { 0 };
             Ok((start, count))
         }
     }
@@ -194,7 +194,7 @@ impl Out<'_, '_, '_> {
         let part = self.part(inst);
         if op == Op::Store {
             let src = self.word(inst, 0);
-            let input = self.part(src as usize);
+            let input = self.part(crate::index(src));
             if input != self.ty_of(src) {
                 return self.store(inst, self.view.flags(inst).0, input);
             }
@@ -203,7 +203,7 @@ impl Out<'_, '_, '_> {
             let kind = vector::lowering(op);
             if let vector::Lowering::Reduce(each) = kind {
                 let src = self.word(inst, 0);
-                let count = self.ty_of(src).lanes() / self.part(src as usize).lanes();
+                let count = self.ty_of(src).lanes() / self.part(crate::index(src)).lanes();
                 if count > 1 {
                     let mut acc = self.copy_part(inst, op, ty, 0)?;
                     for k in 1..count {
@@ -215,7 +215,7 @@ impl Out<'_, '_, '_> {
                 }
             } else if let vector::Lowering::Seeded(_) = kind {
                 let src = self.word(inst, 1);
-                let count = self.ty_of(src).lanes() / self.part(src as usize).lanes();
+                let count = self.ty_of(src).lanes() / self.part(crate::index(src)).lanes();
                 if count > 1 {
                     let mut acc = self.get(self.word(inst, 0), 0);
                     for k in 0..count {
@@ -282,7 +282,7 @@ impl Out<'_, '_, '_> {
     }
 
     pub(super) fn piece(&mut self, old: u32, k: u32) -> u32 {
-        let start = if self.kept(old as usize) { 0 } else { self.ty_of(old).lanes() };
+        let start = if self.kept(crate::index(old)) { 0 } else { self.ty_of(old).lanes() };
         self.slot(old, start + k)
     }
 
@@ -297,7 +297,7 @@ impl Out<'_, '_, '_> {
     }
 
     pub(super) fn extract_lane(&mut self, old: u32, lane: u32, ty: Ty) -> u32 {
-        let i = old as usize;
+        let i = crate::index(old);
         // Compare masks have no insert/extract representation. Materialize just the
         // requested comparison from its data operands, retaining the native mask users.
         if ty.elem() == Scalar::I1 && self.view.op(i) == Op::Icmp {

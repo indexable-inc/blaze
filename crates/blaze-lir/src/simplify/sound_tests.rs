@@ -25,7 +25,7 @@
 use core::cell::{Cell, RefCell};
 use core::fmt;
 
-use blaze_own::{Erased, Vec as OwnVec, testing::TestHeap};
+use blaze_own::{Erased, Vec as OwnVec, testing::{TestHeap, heap}};
 use blaze_sim::{Broken, Config, Point, PointId, Tape, check, controls};
 
 use super::{
@@ -149,7 +149,7 @@ fn swap_br_arms(func: &mut Func<TestHeap>) {
         if func.view().op(inst) != Op::Br {
             continue;
         }
-        let s = func.data[inst] as usize;
+        let s = crate::index(func.data[inst]);
         if func.extra[s + 2] == 0 && func.extra[s + 4] == 0 {
             func.extra.swap(s + 1, s + 3);
         }
@@ -162,7 +162,7 @@ fn drop_edge_arg(func: &mut Func<TestHeap>) {
         if func.view().op(inst) != Op::Jump {
             continue;
         }
-        let s = func.data[inst] as usize;
+        let s = crate::index(func.data[inst]);
         if func.extra[s + 1] > 0 {
             func.extra[s + 1] -= 1;
             return;
@@ -613,6 +613,22 @@ fn co_optimize_regions_is_sound() {
     }
 }
 
+fn monomorphic_targets(
+    view: View<'_>,
+    callee: crate::func::RefId,
+    hit_percent: u8,
+) -> crate::GuardedVec<'static, IndirectTarget> {
+    let mut targets = super::scratch_vec(0, heap().alloc());
+    for inst in 0..view.len() {
+        if view.op(inst) == Op::CallIndirect {
+            let at = crate::index(view.data[inst]);
+            let sig = SigId(view.extra[at + 1]);
+            targets.push(IndirectTarget::monomorphic(crate::low32(inst), callee, sig, hit_percent));
+        }
+    }
+    targets
+}
+
 /// With no indirect-call profile, and with a monomorphic profile targeting [`PURE_REF`] at every
 /// `Op::CallIndirect` site (exercising guarded direct devirtualization under non-RPO layouts too).
 #[test]
@@ -621,14 +637,7 @@ fn speculative_devirt_is_sound() {
         speculative_devirt(v, &[], 50, TestHeap).map(|out| out.func)
     });
     pass_is_sound("speculative_devirt(monomorphic)", FIRES, |v, _| {
-        let mut targets: OwnVec<IndirectTarget, TestHeap> = OwnVec::new_in(TestHeap);
-        for inst in 0..v.len() {
-            if v.op(inst) == Op::CallIndirect {
-                let at = v.data[inst] as usize;
-                let sig = SigId(v.extra[at + 1]);
-                targets.push(IndirectTarget::monomorphic(inst as u32, PURE_REF, sig, 90));
-            }
-        }
+        let targets = monomorphic_targets(v, PURE_REF, 90);
         speculative_devirt(v, &targets, 50, TestHeap).map(|out| out.func)
     });
 }
@@ -853,14 +862,11 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
     // Reverse non-entry blocks `1..blocks` so `setup` is at `Block(blocks - 1)`.
     let view = rpo_func.view();
     let nb = view.blocks();
-    let mut order: OwnVec<u32, TestHeap> = OwnVec::with_capacity_in(nb, TestHeap);
-    for blk in 0..nb {
-        order.push(blk as u32);
-    }
-    order[1..nb].reverse();
-    let mut blk_map = super::dce::filled(nb, 0u32, &TestHeap);
-    for (new_b, &old_b) in order.iter().enumerate() {
-        blk_map[old_b as usize] = new_b as u32;
+    let alloc = heap().alloc();
+    let order = core::iter::once(0usize).chain((1..nb).rev());
+    let mut blk_map = crate::guard_filled(nb, 0u32, alloc);
+    for (new_b, old_b) in order.clone().enumerate() {
+        blk_map[old_b] = crate::low32(new_b);
     }
     let mut non_rpo = view.to_func_in(TestHeap);
     non_rpo.ops.clear();
@@ -872,19 +878,20 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
     non_rpo.locs.clear();
     non_rpo.block_starts.clear();
     non_rpo.block_kinds.clear();
-    let mut val_map = super::dce::filled(view.len(), super::dce::NONE, &TestHeap);
-    let mut fixups: OwnVec<super::dce::ValFixup, TestHeap> = OwnVec::new_in(TestHeap);
-    for &old_b in &order {
-        non_rpo.block_starts.push(non_rpo.ops.len() as u32);
-        non_rpo.block_kinds.push(view.block_kinds[old_b as usize]);
-        for inst in view.block(Block(old_b)) {
-            let m = super::dce::copy_remapped_with_fixups(
+    let mut val_map = crate::guard_filled(view.len(), super::dce::NONE, alloc);
+    let mut fixups = super::scratch_vec(0, alloc);
+    for old_b in order {
+        non_rpo.block_starts.push(crate::low32(non_rpo.ops.len()));
+        non_rpo.block_kinds.push(view.block_kinds[old_b]);
+        for inst in view.block(Block(crate::low32(old_b))) {
+            let m = super::dce::copy_recording_fixups(
                 &view,
                 inst,
-                &val_map,
+                |v| super::dce::EmitVal::resolve(&val_map, v),
                 Some(&blk_map),
                 &mut non_rpo,
-                &mut fixups,
+                |fix| fixups.push(fix),
+                super::dce::EdgeEdit::Keep,
             );
             val_map[inst] = m;
         }
@@ -894,13 +901,7 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
 
     let callees = Callees { pure: pure_fn.view(), log: pure_fn.view() };
     let v = non_rpo.view();
-    let mut devirt_targets: OwnVec<IndirectTarget, TestHeap> = OwnVec::new_in(TestHeap);
-    for inst in 0..v.len() {
-        if v.op(inst) == Op::CallIndirect {
-            let at = v.data[inst] as usize;
-            devirt_targets.push(IndirectTarget::monomorphic(inst as u32, pure_ref, SigId(v.extra[at + 1]), 95));
-        }
-    }
+    let devirt_targets = monomorphic_targets(v, pure_ref, 95);
 
     let outputs: [(&str, Func<TestHeap>); 17] = [
         ("aegraph_optimize", {
@@ -938,7 +939,7 @@ fn non_rpo_layout_survives_full_opt_pipeline() {
             [Val::Int(0), Val::Int(0), Val::Int(0)],
             [Val::Int(1), Val::Int(1), Val::Int(42)],
             [Val::Int(3), Val::Int(0x1234), Val::Int(7)],
-            [Val::Int(6), Val::Int(u64::MAX as u128), Val::Int(0x8000_0000)],
+            [Val::Int(6), Val::Int(u128::from(u64::MAX)), Val::Int(0x8000_0000)],
         ] {
             let want = eval::run_calls_in(v, random::ROOT, &args, BEFORE_FUEL, &callees, TestHeap)
                 .unwrap_or_else(|e| panic!("fixture failed eval at {args:?}: {e}"));

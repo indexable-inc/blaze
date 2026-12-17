@@ -411,8 +411,7 @@ fn gpu_postdom_convergence_property(tape: &Tape, skip_convergence_plant: bool) -
     let func = b.finish_unverified().expect("build random GPU CFG");
     let view = func.view();
     let cfg = CfgAnalysis::build(&view, &TestHeap);
-    let mut of = blaze_own::Vec::with_capacity_in(view.len(), &TestHeap);
-    of.resize(view.len(), 0u32);
+    let mut of = crate::guard_filled(view.len(), 0u32, blaze_own::testing::heap().alloc());
     for blk in 0..view.blocks() {
         for at in view.block(Block(blk as u32)) {
             of[at] = blk as u32;

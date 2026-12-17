@@ -16,6 +16,14 @@ use crate::func::{BlockKind, Conv};
 use crate::interp::{AllocId, EvalMem, EvalOutcome, NoCallees, SimVal, eval};
 use crate::{Block, Flags, Func, IntCond, Op, Ty, Value, View};
 
+fn i64_payload(value: i64) -> u128 {
+    u128::from(u64::from_ne_bytes(value.to_ne_bytes()))
+}
+
+fn index_payload(index: usize) -> u128 {
+    u128::try_from(index).expect("fixture index fits u128")
+}
+
 /// The inclusive loop must trap on its last iteration.
 fn build_bce_slice_loop<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let mut b = Builder::new_in(64, alloc);
@@ -165,14 +173,14 @@ fn the_oracle_catches_unsound_bce() {
         let bb = mb.alloc_bytes(bytes, false, 3, alloc).0;
         let before = eval(
             oob_loop.view(),
-            &[SimVal::Ptr { alloc: ba, offset: 0 }, SimVal::Scalar(len as u128)],
+            &[SimVal::Ptr { alloc: ba, offset: 0 }, SimVal::Scalar(index_payload(len))],
             &mut ma,
             &NoCallees,
             alloc,
         );
         let after = eval(
             optimized.func.view(),
-            &[SimVal::Ptr { alloc: bb, offset: 0 }, SimVal::Scalar(len as u128)],
+            &[SimVal::Ptr { alloc: bb, offset: 0 }, SimVal::Scalar(index_payload(len))],
             &mut mb,
             &NoCallees,
             alloc,
@@ -379,15 +387,15 @@ fn colored_branch_facts_diamond_and_leak_control() {
         let bb = mb.alloc_bytes(bytes, false, 3, alloc).0;
         let args_a = [
             SimVal::Ptr { alloc: ba, offset: 0 },
-            SimVal::Scalar(idx as u128),
-            SimVal::Scalar(len as u128),
-            SimVal::Scalar(tag as u64 as u128),
+            SimVal::Scalar(index_payload(idx)),
+            SimVal::Scalar(index_payload(len)),
+            SimVal::Scalar(i64_payload(tag)),
         ];
         let args_b = [
             SimVal::Ptr { alloc: bb, offset: 0 },
-            SimVal::Scalar(idx as u128),
-            SimVal::Scalar(len as u128),
-            SimVal::Scalar(tag as u64 as u128),
+            SimVal::Scalar(index_payload(idx)),
+            SimVal::Scalar(index_payload(len)),
+            SimVal::Scalar(i64_payload(tag)),
         ];
         let before = eval(kernel.view(), &args_a, &mut ma, &NoCallees, alloc);
         let after = eval(optimized.func.view(), &args_b, &mut mb, &NoCallees, alloc);
@@ -398,7 +406,7 @@ fn colored_branch_facts_diamond_and_leak_control() {
         let expected_before = if idx >= len {
             EvalOutcome::Trapped(if tag == 1 { 1 } else { 3 })
         } else {
-            EvalOutcome::Returned([elems[idx].wrapping_add(tag.wrapping_add(10)) as u64 as u128, 0], 1)
+            EvalOutcome::Returned([i64_payload(elems[idx].wrapping_add(tag.wrapping_add(10))), 0], 1)
         };
         if before.outcome != expected_before {
             return Err(Broken::Oracle(PlantDivergence::UnexpectedControlState(
@@ -408,7 +416,7 @@ fn colored_branch_facts_diamond_and_leak_control() {
         if before.outcome != after.outcome {
             if planted && tag != 1 && idx < len {
                 let leaked_expected = EvalOutcome::Returned(
-                    [elems[idx].wrapping_add(11) as u64 as u128, 0],
+                    [i64_payload(elems[idx].wrapping_add(11)), 0],
                     1,
                 );
                 if after.outcome == leaked_expected {
@@ -530,8 +538,8 @@ fn powi_uses_bounded_products_and_a_final_reciprocal() {
         (Ty::F32, "__powisf2"), (Ty::F64, "__powidf2"),
         (Ty::F32, "llvm.powi.f32.i32"), (Ty::F64, "llvm.powi.f64.i32"),
     ] {
-        let bits = |x: f64| {
-            if ty == Ty::F32 { u128::from((x as f32).to_bits()) } else { u128::from(x.to_bits()) }
+        let bits = |x: f32| {
+            if ty == Ty::F32 { u128::from(x.to_bits()) } else { u128::from(f64::from(x).to_bits()) }
         };
         for (k, muls, result) in [
             (0i32, 0, 1.0), (1, 0, -2.0), (-1, 0, -0.5), (2, 1, 4.0),
@@ -548,7 +556,7 @@ fn powi_uses_bounded_products_and_a_final_reciprocal() {
             let entry = b.create_block(BlockKind::Normal);
             b.begin(entry);
             let base = b.param(ty);
-            let exp = b.iconst(Ty::I32, k as u32 as u128);
+            let exp = b.iconst(Ty::I32, u128::from(u32::from_ne_bytes(k.to_ne_bytes())));
             let pow = b.target_intrinsic(intrinsic, &[base, exp]);
             b.ret(&[pow]);
             let original = b.finish_verified().expect("powi fixture").into_func();
@@ -560,14 +568,17 @@ fn powi_uses_bounded_products_and_a_final_reciprocal() {
             assert_eq!(count_op(view, Op::Fmul), muls);
             assert_eq!(count_op(view, Op::Fdiv), usize::from(!keep && k < 0));
             if !keep {
-                let input = if k == 0 { f64::NAN } else { -2.0 };
+                let input = if k == 0 { f32::NAN } else { -2.0 };
                 let report = eval(view, &[SimVal::Scalar(bits(input))], &mut mem, &NoCallees, alloc);
                 assert_eq!(report.outcome, EvalOutcome::Returned([bits(result), 0], 1));
                 if k == -4 {
                     // x^4 overflows, but (1/x)^4 would be a nonzero subnormal.
-                    let power = if ty == Ty::F32 { 33u64 } else { 258 };
-                    let x = f64::from_bits((1023 + power) << 52);
-                    let report = eval(view, &[SimVal::Scalar(bits(x))], &mut mem, &NoCallees, alloc);
+                    let x = if ty == Ty::F32 {
+                        u128::from((127u32 + 33) << 23)
+                    } else {
+                        u128::from((1023u64 + 258) << 52)
+                    };
+                    let report = eval(view, &[SimVal::Scalar(x)], &mut mem, &NoCallees, alloc);
                     assert_eq!(report.outcome, EvalOutcome::Returned([0, 0], 1));
                 }
             }
@@ -759,7 +770,7 @@ fn build_dst_switch_lut<'a>(
     let n = if shape == LutShape::Str { 4 } else { ints.len() - 1 };
     let mut cases: [(u128, (Block, &[Value])); 8] = [(0, (default, &[])); 8];
     for (key, case) in cases[..n].iter_mut().enumerate() {
-        *case = (min + key as u128, (b.create_block(BlockKind::Normal), &[]));
+        *case = (min + index_payload(key), (b.create_block(BlockKind::Normal), &[]));
     }
     b.begin(entry);
     let key = b.param(Ty::I32);
@@ -778,7 +789,7 @@ fn build_dst_switch_lut<'a>(
             let bytes = DST_SWITCH_STRINGS[index];
             let data = b.data(bytes, 0, &[]);
             let ptr = b.data_addr(data);
-            let len = b.iconst(Ty::I64, bytes.len() as u128);
+            let len = b.iconst(Ty::I64, index_payload(bytes.len()));
             b.ret(&[ptr, len]);
         }
     }
@@ -811,12 +822,12 @@ fn check_idiom_scalar(
 fn dense_affine_switch_uses_wrapping_arithmetic_without_data() {
     let alloc = heap().alloc();
     for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
-        let mask = super::width_mask(ty.bits(64)) as u64;
+        let mask = u64::try_from(super::width_mask(ty.bits(64))).expect("at most 64 bits");
         for step in [1i64, -1, 2, -2, 4, 8] {
             let base = if step < 0 { 1 } else { mask - 1 };
             let mut values = [93u64; 5];
-            for (i, value) in values[..4].iter_mut().enumerate() {
-                *value = base.wrapping_add((step * i as i64) as u64) & mask;
+            for (i, value) in (0i64..).zip(values[..4].iter_mut()) {
+                *value = base.wrapping_add(u64::from_ne_bytes((step * i).to_ne_bytes())) & mask;
             }
             let original = build_dst_switch_lut(&values, LutShape::Int(ty), 19, alloc);
             let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
@@ -828,7 +839,7 @@ fn dense_affine_switch_uses_wrapping_arithmetic_without_data() {
             assert!(view.datas.is_empty() && view.data_bytes.is_empty());
             let mut mem = EvalMem::new();
             for key in 18u128..=23 {
-                let index = key.wrapping_sub(19).min(4) as usize;
+                let index = usize::try_from(key.wrapping_sub(19).min(4)).expect("bounded by four");
                 check_idiom_scalar(
                     "affine switch", original.view(), view, &[SimVal::Scalar(key)],
                     u128::from(values[index]), &mut mem, alloc,
@@ -847,11 +858,11 @@ fn dense_non_affine_switch_uses_narrowest_lossless_table() {
         (Ty::I64, 3, 255, Ty::I8, Some(Op::Zext)),
         (Ty::I64, 3, 65535, Ty::I16, Some(Op::Zext)),
         (Ty::I64, 3, u64::from(u32::MAX), Ty::I32, Some(Op::Zext)),
-        (Ty::I64, 3, -128i64 as u64, Ty::I8, Some(Op::Sext)),
-        (Ty::I64, 3, -32768i64 as u64, Ty::I16, Some(Op::Sext)),
-        (Ty::I64, 3, i32::MIN as u64, Ty::I32, Some(Op::Sext)),
+        (Ty::I64, 3, u64::from_ne_bytes((-128i64).to_ne_bytes()), Ty::I8, Some(Op::Sext)),
+        (Ty::I64, 3, u64::from_ne_bytes((-32768i64).to_ne_bytes()), Ty::I16, Some(Op::Sext)),
+        (Ty::I64, 3, u64::from_ne_bytes(i64::from(i32::MIN).to_ne_bytes()), Ty::I32, Some(Op::Sext)),
         (Ty::I64, 3, 1u64 << 32, Ty::I64, None),
-        (Ty::I64, 3, -2147483649i64 as u64, Ty::I64, None),
+        (Ty::I64, 3, u64::from_ne_bytes((-2147483649i64).to_ne_bytes()), Ty::I64, None),
         // These extrema fit separately in a byte or word, but require opposite extensions.
         (Ty::I64, 253, u64::MAX, Ty::I16, Some(Op::Sext)),
         (Ty::I64, 1u64 << 31, u64::MAX, Ty::I64, None),
@@ -871,16 +882,17 @@ fn dense_non_affine_switch_uses_narrowest_lossless_table() {
         assert_eq!(view.datas[0].align, stride.trailing_zeros());
         assert_eq!(count_op(view, Op::Load), 1);
         let load = (0..view.len()).find(|&i| view.op(i) == Op::Load).expect("table load");
-        assert_eq!(view.ty(Value(load as u32)), storage);
+        let load_id = u32::try_from(load).expect("fixture load ID");
+        assert_eq!(view.ty(Value(load_id)), storage);
         if let Some(op) = extension {
             assert_eq!(view.op(load + 1), op);
-            assert_eq!(view.operands(load + 1).value(), Value(load as u32));
-            assert_eq!(view.ty(Value((load + 1) as u32)), ty);
+            assert_eq!(view.operands(load + 1).value(), Value(load_id));
+            assert_eq!(view.ty(Value(load_id + 1)), ty);
         }
         let mut mem = EvalMem::new();
         for (key, value) in values.into_iter().enumerate() {
             check_idiom_scalar(
-                "narrow switch", original.view(), view, &[SimVal::Scalar(key as u128)],
+                "narrow switch", original.view(), view, &[SimVal::Scalar(index_payload(key))],
                 u128::from(value), &mut mem, alloc,
             ).expect("the load and extension must reconstruct each result");
         }
@@ -912,6 +924,7 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
         let lhs = core::array::from_fn::<_, 8, _>(|_| tape.int_in(1u8..=254, "slice byte"));
         let strided_len = tape.int_in(2usize..=8, "slice length");
         let arm_count = tape.int_in(4usize..=8, "switch arm count");
+        let max_key = usize::try_from(u32::MAX).expect("32-bit index");
         let ints = core::array::from_fn::<_, 9, _>(|_| {
             u64::from(tape.int_in(0u32..=1_000_000, "switch result"))
         });
@@ -961,12 +974,12 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
                     scalar(&[SimVal::Scalar(u128::from(input))], 47, &mut mem)?;
                 } else if kernel == "bump" {
                     let buf = mem.alloc_bytes(words.map(i64::to_le_bytes).as_flattened(), false, 3, alloc).0;
-                    let expected = words[..n].iter().sum::<i64>() as u64 as u128;
+                    let expected = i64_payload(words[..n].iter().sum::<i64>());
                     check_idiom_scalar(
                         kernel,
                         baseline.view(),
                         optimized.view(),
-                        &[SimVal::Ptr { alloc: buf, offset: 0 }, SimVal::Scalar(n as u128)],
+                        &[SimVal::Ptr { alloc: buf, offset: 0 }, SimVal::Scalar(index_payload(n))],
                         expected,
                         &mut mem,
                         alloc,
@@ -983,30 +996,31 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
                     ] {
                         let mut rhs = lhs;
                         if let Some((index, delta)) = diff {
-                            rhs[index] = (i16::from(rhs[index]) + delta) as u8;
+                            let [low, _] = (i16::from(rhs[index]) + delta).to_le_bytes();
+                            rhs[index] = low;
                         }
                         let b = mem.alloc_bytes(&rhs, true, 0, alloc).0;
                         scalar(
                             &[
                                 SimVal::Ptr { alloc: a, offset: 0 },
                                 SimVal::Ptr { alloc: b, offset: 0 },
-                                SimVal::Scalar(len as u128),
+                                SimVal::Scalar(index_payload(len)),
                             ],
                             u128::from(expected),
                             &mut mem,
                         )?;
                     }
                 } else if kernel == "integer switch LUT" {
-                    for key in (0..=arm_count).chain(core::iter::once(u32::MAX as usize)) {
+                    for key in (0..=arm_count).chain(core::iter::once(max_key)) {
                         scalar(
-                            &[SimVal::Scalar(key as u128)],
+                            &[SimVal::Scalar(index_payload(key))],
                             u128::from(ints[key.min(arm_count)]),
                             &mut mem,
                         )?;
                     }
                 } else {
-                    for key in (0..=4).chain(core::iter::once(u32::MAX as usize)) {
-                        let args = [SimVal::Scalar(key as u128)];
+                    for key in (0..=4).chain(core::iter::once(max_key)) {
+                        let args = [SimVal::Scalar(index_payload(key))];
                         let before =
                             eval(baseline.view(), &args, &mut mem, &NoCallees, alloc)
                                 .outcome;
@@ -1088,8 +1102,8 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
         let before = eval(
             shift_dag.view(),
             &[
-                SimVal::Scalar(x as u64 as u128),
-                SimVal::Scalar(y as u64 as u128),
+                SimVal::Scalar(i64_payload(x)),
+                SimVal::Scalar(i64_payload(y)),
                 SimVal::Ptr { alloc: oa, offset: 0 },
             ],
             &mut ma,
@@ -1099,8 +1113,8 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
         let after = eval(
             shift_opt.func.view(),
             &[
-                SimVal::Scalar(x as u64 as u128),
-                SimVal::Scalar(y as u64 as u128),
+                SimVal::Scalar(i64_payload(x)),
+                SimVal::Scalar(i64_payload(y)),
                 SimVal::Ptr { alloc: ob, offset: 0 },
             ],
             &mut mb,
@@ -1131,9 +1145,9 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
         let before2 = eval(
             dist_dag.view(),
             &[
-                SimVal::Scalar(a as u64 as u128),
-                SimVal::Scalar(b_val as u64 as u128),
-                SimVal::Scalar(k as u64 as u128),
+                SimVal::Scalar(i64_payload(a)),
+                SimVal::Scalar(i64_payload(b_val)),
+                SimVal::Scalar(i64_payload(k)),
                 SimVal::Ptr { alloc: oa2, offset: 0 },
             ],
             &mut ma2,
@@ -1143,9 +1157,9 @@ fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
         let after2 = eval(
             dist_opt.func.view(),
             &[
-                SimVal::Scalar(a as u64 as u128),
-                SimVal::Scalar(b_val as u64 as u128),
-                SimVal::Scalar(k as u64 as u128),
+                SimVal::Scalar(i64_payload(a)),
+                SimVal::Scalar(i64_payload(b_val)),
+                SimVal::Scalar(i64_payload(k)),
                 SimVal::Ptr { alloc: ob2, offset: 0 },
             ],
             &mut mb2,

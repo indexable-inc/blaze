@@ -84,11 +84,17 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
 }
 
 fn read_bytes<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
-    take(bytes, N)?.try_into().map_err(|_| Error::Truncated)
+    let Ok(array) = take(bytes, N)?.try_into() else { return Err(Error::Truncated) };
+    Ok(array)
 }
 
 fn read_word(bytes: &mut &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(read_bytes(bytes)?))
+}
+
+fn wire_count(value: usize) -> Result<u32> {
+    let Ok(count) = u32::try_from(value) else { return Err(Error::CountOverflow) };
+    Ok(count)
 }
 
 fn charge(total: &mut usize, count: usize, width: usize) -> Result<()> {
@@ -178,8 +184,8 @@ fn put_groups(out: &mut impl Output, values: impl ExactSizeIterator<Item = u32>)
     }
     let tags = out.zeros(crate::arith::ceil_div_usize(n, 4));
     for (i, value) in values.enumerate() {
-        let len = 4 - (value | 1).leading_zeros() as usize / 8;
-        let code = u8::try_from(len - 1).map_err(|_| Error::CountOverflow)?;
+        let len = 4 - crate::index((value | 1).leading_zeros()) / 8;
+        let Ok(code) = u8::try_from(len - 1) else { return Err(Error::CountOverflow) };
         out.tag_bits(tags + i / 4, code << (2 * (i % 4)))?;
         out.write_bytes(value.to_le_bytes().get(..len).ok_or(Error::CountOverflow)?);
     }
@@ -298,7 +304,7 @@ fn get_rows<T: Record, A: Allocator>(col: Column<'_>, dst: &mut Vec<T, A>) -> Re
         slot.copy_from_slice(&value.to_le_bytes());
         pos += 4;
         if pos == ROW + stride {
-            let row = record_at::<T>(&scratch.0, ROW as u64).map_err(|_| Error::CorruptStream)?;
+            let Ok(row) = record_at::<T>(&scratch.0, crate::size64(ROW)) else { return Err(Error::CorruptStream) };
             dst.push(**row);
             pos = ROW;
         }
@@ -377,7 +383,10 @@ fn get_words<A: Allocator>(
 // Unassigned bytes remain invalid. The table is part of the wire version.
 const RUN: u8 = 0xbf;
 const PAIR: u8 = 0xc0;
-const _: () = assert!(Op::COUNT <= RUN as usize);
+const fn token_index(byte: u8) -> usize {
+    crate::index(u32::from_le_bytes([byte, 0, 0, 0]))
+}
+const _: () = assert!(Op::COUNT <= token_index(RUN));
 const PAIRS: [(Op, Op); 64] = {
     use Op::*;
     [
@@ -454,7 +463,7 @@ static PAIR_TOKEN: [[u8; Op::COUNT]; Op::COUNT] = {
     let mut token = PAIR;
     while i < PAIRS.len() {
         let (a, b) = PAIRS[i];
-        tokens[a.to_byte() as usize][b.to_byte() as usize] = token;
+        tokens[token_index(a.to_byte())][token_index(b.to_byte())] = token;
         token = token.wrapping_add(1);
         i += 1;
     }
@@ -580,7 +589,8 @@ impl PaletteSet {
     fn insert(&mut self, ty: u16) -> Result<bool> {
         let id = self.word.get_mut(usize::from(ty >> 6)).ok_or(Error::BadPaletteIndex)?;
         if *id == u16::MAX {
-            *id = u16::try_from(self.used).map_err(|_| Error::CountOverflow)?;
+            let Ok(value) = u16::try_from(self.used) else { return Err(Error::CountOverflow) };
+            *id = value;
             self.used += 1;
         }
         let word = self.bits.get_mut(usize::from(*id)).ok_or(Error::BadPaletteIndex)?;
@@ -613,7 +623,7 @@ fn put_types(out: &mut impl Output, tys: &[u16]) -> Result<()> {
             n += 1;
         }
     }
-    let size = u16::try_from(n).map_err(|_| Error::CountOverflow)?;
+    let Ok(size) = u16::try_from(n) else { return Err(Error::CountOverflow) };
     out.write_bytes(&size.to_le_bytes());
     let palette = palette.get(..n).ok_or(Error::BadPaletteIndex)?;
     for &ty in palette {
@@ -629,7 +639,8 @@ fn put_types(out: &mut impl Output, tys: &[u16]) -> Result<()> {
     let occupied = seen.bits.get(..seen.used).ok_or(Error::BadPaletteIndex)?;
     for (slot, &bits) in start.iter_mut().zip(occupied) {
         // Each word is nonempty, so its first index is at most 255.
-        *slot = u8::try_from(count).map_err(|_| Error::CountOverflow)?;
+        let Ok(value) = u8::try_from(count) else { return Err(Error::CountOverflow) };
+        *slot = value;
         count += bits.count_ones();
     }
     let rank = |ty: u16| -> Option<usize> {
@@ -637,7 +648,7 @@ fn put_types(out: &mut impl Output, tys: &[u16]) -> Result<()> {
         let below = (1u64 << (ty & 63)) - 1;
         let base = *start.get(id)?;
         let bits = *occupied.get(id)?;
-        Some(usize::from(base) + (bits & below).count_ones() as usize)
+        Some(usize::from(base) + crate::index((bits & below).count_ones()))
     };
     let mut by_rank = [0u8; 256];
     for (i, &ty) in (0..=u8::MAX).zip(palette) {
@@ -672,11 +683,12 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
         return Err(Error::CorruptStream);
     }
     let valid =
-        |ty: Ty| ty.is_valid() && ty.compound_row().map_or(true, |r| (r as usize) < compounds);
+        |ty: Ty| ty.is_valid() && ty.compound_row().map_or(true, |r| crate::index(r) < compounds);
     if n == 0 {
         col.exact(2 + 2 * col.n)?;
         for pair in bytes.chunks_exact(2) {
-            let ty = u16::from_le_bytes(pair.try_into().map_err(|_| Error::Truncated)?);
+            let Ok(pair) = pair.try_into() else { return Err(Error::Truncated) };
+            let ty = u16::from_le_bytes(pair);
             if !valid(Ty(ty)) {
                 return Err(Error::InvalidType);
             }
@@ -839,7 +851,8 @@ macro_rules! decode {
     };
     (compound_tys, u16, $d:ident, $f:ident) => {
         $d.compound_tys.groups($d.compound_tys.n, |v| {
-            $f.compound_tys.push(u16::try_from(v).map_err(|_| Error::InvalidType)?);
+            let Ok(ty) = u16::try_from(v) else { return Err(Error::InvalidType) };
+            $f.compound_tys.push(ty);
             Ok(())
         })?
     };
@@ -857,8 +870,8 @@ fn next_column<'a>(
     total: &mut usize,
     width: usize,
 ) -> Result<Column<'a>> {
-    let n = usize::try_from(read_word(dir)?).map_err(|_| Error::CountOverflow)?;
-    let len = usize::try_from(read_word(dir)?).map_err(|_| Error::CountOverflow)?;
+    let Ok(n) = usize::try_from(read_word(dir)?) else { return Err(Error::CountOverflow) };
+    let Ok(len) = usize::try_from(read_word(dir)?) else { return Err(Error::CountOverflow) };
     charge(total, n, width)?;
     if len > 2 * LIMIT {
         return Err(Error::CountOverflow);
@@ -883,21 +896,21 @@ macro_rules! wire {
             validate(*view)?;
             // At most five bytes per two decoded bytes (grouped u16),
             // plus the palette, spare lanes, load guard and alignment.
-            const _: () = assert!(HEADER + 3 * LIMIT + 528 * COLUMNS + DIGEST <= u32::MAX as usize);
+            const _: () = assert!(HEADER + 3 * LIMIT + 528 * COLUMNS + DIGEST <= crate::index(u32::MAX));
             let mut capacity = HEADER;
             $(
                 encode!($name, $ty, view, capacity);
                 capacity = capacity.next_multiple_of(4);
             )*
             capacity += DIGEST;
-            let mut out = Bytes::try_with_capacity_in(capacity, alloc).map_err(|_| Error::AllocationFailed)?;
+            let Ok(mut out) = Bytes::try_with_capacity_in(capacity, alloc) else { return Err(Error::AllocationFailed) };
             out.extend_from_slice(MAGIC);
             out.extend_from_slice(&[VERSION, 0]);
             out.extend_from_slice(&persist::SCHEMA.0.0);
             out.extend_from_slice(&view.head.ptr_bits.to_le_bytes());
             out.extend_from_slice(&view.head.sig.to_le_bytes());
             out.extend_from_slice(&view.head.attrs.to_le_bytes());
-            out.extend_from_slice(&u32::try_from(COLUMNS).map_err(|_| Error::CountOverflow)?.to_le_bytes());
+            out.extend_from_slice(&wire_count(COLUMNS)?.to_le_bytes());
             out.resize(HEADER, 0);
             let mut at = PREFIX;
             $(
@@ -906,8 +919,8 @@ macro_rules! wire {
                 let len = out.len() - start;
                 let desc = out.get_mut(at..at + 8).ok_or(Error::CorruptStream)?;
                 let (count, length) = desc.split_at_mut(4);
-                count.copy_from_slice(&u32::try_from(view.$name.len()).map_err(|_| Error::CountOverflow)?.to_le_bytes());
-                length.copy_from_slice(&u32::try_from(len).map_err(|_| Error::CountOverflow)?.to_le_bytes());
+                count.copy_from_slice(&wire_count(view.$name.len())?.to_le_bytes());
+                length.copy_from_slice(&wire_count(len)?.to_le_bytes());
                 at += 8;
                 out.resize(out.len().next_multiple_of(4), 0);
             )*
@@ -951,7 +964,7 @@ macro_rules! wire {
             let n = d.ops.n;
             if n == 0 || d.flags.n != n || d.tys.n != n || d.data.n != n || d.attrs.n != n
                 || d.locs.n != n || d.block_kinds.n != d.block_starts.n
-                || d.block_starts.n == 0 || d.block_starts.n > n || head.sig as usize >= d.sigs.n
+                || d.block_starts.n == 0 || d.block_starts.n > n || crate::index(head.sig) >= d.sigs.n
                 || d.compounds.n > d.compound_tys.n || (d.compounds.n == 0 && d.compound_tys.n != 0)
                 || (d.span_scopes.n != 0 && d.span_scopes.n != d.spans.n)
                 || (d.span_inlined.n != 0 && d.span_inlined.n != d.spans.n)
@@ -966,7 +979,9 @@ macro_rules! wire {
             }
             let mut f = Func::new_in(head, alloc);
             $(
-                f.$name.try_reserve_exact(d.$name.n).map_err(|_| Error::AllocationFailed)?;
+                let Ok(()) = f.$name.try_reserve_exact(d.$name.n) else {
+                    return Err(Error::AllocationFailed);
+                };
                 decode!($name, $ty, d, f);
             )*
             validate(f.view())?;
@@ -984,42 +999,42 @@ fn validate(view: View<'_>) -> Result<()> {
     use crate::{Ordering, Res, gpu_barrier};
 
     // Bound the verifier's work even for forged overlapping ranges.
-    let mut work = LIMIT as u64;
+    let mut work = crate::size64(LIMIT);
     let mut spend = |cost: u64| -> Result<()> {
         work = work.checked_sub(cost).ok_or(Error::CountOverflow)?;
         Ok(())
     };
     for r in view.datas {
-        spend(r.relocs_len as u64 + r.positions_len as u64)?;
+        spend(u64::from(r.relocs_len) + u64::from(r.positions_len))?;
         // After checking sorted positions, structure uses partition_point
         // per relocation: ceil(log2(len)) halvings and a final comparison.
         if r.positions_len != 0 {
             let probes = u32::BITS - (r.positions_len - 1).leading_zeros() + 1;
-            spend(r.relocs_len as u64 * probes as u64)?;
+            spend(u64::from(r.relocs_len) * u64::from(probes))?;
         }
     }
     for r in view.intrinsics {
-        spend(r.name_len as u64)?;
+        spend(u64::from(r.name_len))?;
     }
     for r in view.asms {
-        spend(r.pieces_len as u64 + r.operands_len as u64 + r.clobbers_len as u64)?;
+        spend(u64::from(r.pieces_len) + u64::from(r.operands_len) + u64::from(r.clobbers_len))?;
         let pieces = view
             .asm_pieces
-            .get(r.pieces_first as usize..)
-            .and_then(|s| s.get(..r.pieces_len as usize))
+            .get(crate::index(r.pieces_first)..)
+            .and_then(|s| s.get(..crate::index(r.pieces_len)))
             .ok_or(Error::CorruptStream)?;
         for p in pieces {
             if p.kind == AsmPieceRec::TEXT {
-                spend(p.b as u64)?;
+                spend(u64::from(p.b))?;
             }
         }
         let operands = view
             .asm_operands
-            .get(r.operands_first as usize..)
-            .and_then(|s| s.get(..r.operands_len as usize))
+            .get(crate::index(r.operands_first)..)
+            .and_then(|s| s.get(..crate::index(r.operands_len)))
             .ok_or(Error::CorruptStream)?;
         for o in operands {
-            spend(o.reg_len as u64)?;
+            spend(u64::from(o.reg_len))?;
         }
     }
     verify::structure(view).map_err(Error::InvalidData)?;

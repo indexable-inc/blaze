@@ -31,11 +31,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Edit, Edge, Item, NONE, coalesce_cfg, dead, each, filled, for_each_use, owners, reachable, rebuild},
+    dce::{Edit, Edge, Item, NONE, coalesce_cfg, dead, each, for_each_use, scratch_owners, reachable, rebuild},
     set_at, to_idx, to_u32,
 };
 use crate::{
@@ -115,20 +114,20 @@ struct InEdge {
 }
 
 /// Compact CFG, dominators, incoming plain edges, and instruction owners for one round.
-struct Cfg<A: Allocator> {
+struct Cfg<'a, A: Allocator> {
     inner: CfgAnalysis<A>,
-    plain_only: Vec<bool, A>,
+    plain_only: crate::GuardedVec<'a, bool>,
     /// `NONE` = 0 reachable preds; `p` = sole reachable pred `p`; `MULTI_PRED` = 2+ distinct preds.
-    unique_pred: Vec<u32, A>,
-    in_start: Vec<u32, A>,
-    in_edges: Vec<InEdge, A>,
-    owner: Vec<u32, A>,
+    unique_pred: crate::GuardedVec<'a, u32>,
+    in_start: crate::GuardedVec<'a, u32>,
+    in_edges: crate::GuardedVec<'a, InEdge>,
+    owner: crate::GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator + Copy> Cfg<A> {
-    fn build(view: &View<'_>, alloc: A) -> Result<Self, SimplifyError> {
+impl<'a, A: Allocator + Copy> Cfg<'a, A> {
+    fn build(view: &View<'_>, alloc: A, wave_alloc: blaze_own::Alloc<'a>) -> Result<Self, SimplifyError> {
         let blocks = view.blocks();
-        let owner = owners(view, &alloc);
+        let owner = scratch_owners(view, wave_alloc);
         let inner = CfgAnalysis::build(view, alloc);
         if !inner.dom_settled {
             return Err(SimplifyError::Refused {
@@ -139,7 +138,7 @@ impl<A: Allocator + Copy> Cfg<A> {
 
         // Collect `plain_only` across ALL blocks (including unreachable ones, since `verify` checks
         // non-plain edges on every block), and reachable incoming plain edge lists.
-        let mut plain_only = filled(blocks, true, &alloc);
+        let mut plain_only = crate::simplify::scratch_filled(blocks, true, wave_alloc);
         set_at(&mut plain_only, 0, false);
         for b in 0..blocks {
             let term = view.terminator(Block(to_u32(b)));
@@ -150,7 +149,7 @@ impl<A: Allocator + Copy> Cfg<A> {
             });
         }
 
-        let mut unique_pred = filled(blocks, NONE, &alloc);
+        let mut unique_pred = crate::simplify::scratch_filled(blocks, NONE, wave_alloc);
         for b in 0..blocks {
             let ps = inner.preds(to_u32(b));
             let val = match ps {
@@ -161,10 +160,10 @@ impl<A: Allocator + Copy> Cfg<A> {
             set_at(&mut unique_pred, b, val);
         }
 
-        let mut in_start = filled(blocks + 1, 0u32, &alloc);
-        let mut in_edges = Vec::new_in(alloc);
+        let mut in_start = crate::simplify::scratch_filled(blocks + 1, 0u32, wave_alloc);
+        let mut in_edges = super::scratch_vec(0, wave_alloc);
         let dummy = InEdge { pred: 0, ordinal: NONE, args_start: 0, args_len: 0 };
-        build_csr::<InEdge, _>(&mut in_start, &mut in_edges, |v, n| v.resize(n, dummy), |emit| {
+        if !build_csr::<InEdge, _>(&mut in_start, &mut in_edges, |v, n| with alloc = wave_alloc { v.resize(n, dummy) }, |emit| {
             for &pred in &inner.rpo {
                 each(view, view.terminator(Block(pred)), |item| {
                     if let Item::Edge(Edge { block, args: Some((args_start, args_len)), ordinal }) = item {
@@ -172,7 +171,9 @@ impl<A: Allocator + Copy> Cfg<A> {
                     }
                 });
             }
-        });
+        }) {
+            return Err(SimplifyError::Refused { inst: 0, what: "incoming edge count exceeds CSR bounds" });
+        }
 
         Ok(Self { inner, plain_only, unique_pred, in_start, in_edges, owner })
     }
@@ -197,27 +198,27 @@ impl<A: Allocator + Copy> Cfg<A> {
 }
 
 /// CSR mapping each instruction `v` to every reachable block `b != owner[v]` that uses `v`.
-struct CrossUses<A: Allocator> {
-    start: Vec<u32, A>,
-    blocks: Vec<u32, A>,
+struct CrossUses<'a> {
+    start: crate::GuardedVec<'a, u32>,
+    blocks: crate::GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator + Copy> CrossUses<A> {
-    fn build(view: &View<'_>, cfg: &Cfg<A>, alloc: A) -> Self {
+impl<'a> CrossUses<'a> {
+    fn build<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<'_, A>, wave_alloc: blaze_own::Alloc<'a>) -> Self {
         let len = view.len();
-        let mut pairs: Vec<(u32, u32), A> = Vec::new_in(alloc);
+        let mut pairs = super::scratch_vec(0, wave_alloc);
         for &b in cfg.inner.rpo.iter() {
             for inst in view.block(Block(b)) {
                 for_each_use(view, inst, |v| {
                     if at(&cfg.owner, to_idx(v), NONE) != b {
-                        pairs.push((v, b));
+                        with alloc = wave_alloc { pairs.push((v, b)) };
                     }
                 });
             }
         }
         pairs.sort_unstable();
         pairs.dedup();
-        let mut start = filled(len + 1, 0u32, &alloc);
+        let mut start = crate::simplify::scratch_filled(len + 1, 0u32, wave_alloc);
         for &(v, _) in pairs.iter() {
             if let Some(c) = start.get_mut(to_idx(v) + 1) {
                 *c += 1;
@@ -229,9 +230,9 @@ impl<A: Allocator + Copy> CrossUses<A> {
                 *cur += prev;
             }
         }
-        let mut blocks = Vec::with_capacity_in(pairs.len(), alloc);
+        let mut blocks = super::scratch_vec(pairs.len(), wave_alloc);
         for &(_, b) in pairs.iter() {
-            blocks.push(b);
+            with alloc = wave_alloc { blocks.push(b) };
         }
         Self { start, blocks }
     }
@@ -853,7 +854,7 @@ fn derive_edge_facts(
 /// value's definition) to `cur` must traverse each such unique incoming edge.
 fn collect_dom_edge_facts<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     mut cur: u32,
     global_vals: &[EvalVal],
     out: &mut EdgeFacts,
@@ -1126,7 +1127,7 @@ fn is_nonneg_int(view: &View<'_>, inst: usize) -> bool {
 /// offsets, so inequality alone needs an independent forward-order proof.
 fn fixed_forward_end<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     hdr: u32,
     end: usize,
     off: usize,
@@ -1457,7 +1458,7 @@ fn match_nonzero_len_guard(
 /// strictly dominated by `hdr`.
 fn find_backedge_ptr_end_guard<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     edge: InEdge,
     arg: u32,
     hdr: u32,
@@ -1495,7 +1496,7 @@ fn find_backedge_ptr_end_guard<A: Allocator + Copy>(
 /// `end_off != 0`. Returns `Some(is_ult)` when guarded.
 fn find_entry_ptr_end_guard<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     edge: InEdge,
     entry_base: u32,
     end_v: u32,
@@ -1545,7 +1546,7 @@ fn find_entry_ptr_end_guard<A: Allocator + Copy>(
 /// `vals` or via dominating branch guards (`p != null` / `ptr_addr(p) >u 0`) along `edge.pred`.
 fn is_edge_arg_nonnull<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     vals: &[EvalVal],
     edge: InEdge,
     arg: u32,
@@ -1575,7 +1576,7 @@ struct LoopPtrStep {
 /// `inst = PtrAdd(p, step)` is dominated by `body_blk`.
 fn is_top_tested_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     vals: &[EvalVal],
     induction: LoopPtrStep,
 ) -> bool {
@@ -1680,7 +1681,7 @@ fn is_top_tested_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
 /// and cannot wrap through address 0.
 fn is_bottom_tested_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     vals: &[EvalVal],
     induction: LoopPtrStep,
 ) -> bool {
@@ -1796,7 +1797,7 @@ fn is_bottom_tested_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
 /// cannot wrap through address 0.
 fn is_loop_bounded_nonnull_ptr_add<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     vals: &[EvalVal],
     inst: usize,
     inst_block: u32,
@@ -1860,7 +1861,7 @@ fn value_call_sig(view: &View<'_>, inst: usize) -> Option<SigId> {
 
 fn eval_global_inst<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     vals: &[EvalVal],
     inst: usize,
     block: u32,
@@ -1930,9 +1931,9 @@ fn eval_global_inst<A: Allocator + Copy>(
 /// Computes sound global static facts (integer constants, `null`, and provably non-null pointers,
 /// including loop-inductive `ptr_add` pointers from `slice::Iter::next`, plus `icmp`/`select`/
 /// bitwise folding over those facts).
-fn compute_global_vals<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: A) -> Vec<EvalVal, A> {
+fn compute_global_vals<'a, A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<'_, A>, wave_alloc: blaze_own::Alloc<'a>) -> crate::GuardedVec<'a, EvalVal> {
     let len = view.len();
-    let mut vals = filled(len, EvalVal::Unknown, &alloc);
+    let mut vals = crate::simplify::scratch_filled(len, EvalVal::Unknown, wave_alloc);
 
     // Entry parameters carrying `nonnull` or non-nullable `dereferenceable` facts.
     if view.blocks() > 0 {
@@ -2112,7 +2113,7 @@ fn target_by_ordinal(view: &View<'_>, term_inst: usize, want_ordinal: u32) -> Op
 /// single-edge branch facts, returning the resolved target ordinal if statically decided.
 fn eval_block_terminator<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     b: u32,
     global_vals: &[EvalVal],
     local_buf: &mut blaze_own::cap::Vec<EvalVal>,
@@ -2182,17 +2183,18 @@ fn eval_block_terminator<A: Allocator + Copy>(
 /// blocks made unreachable, returning verified LIR.
 fn fold_terminators<A: Allocator + Copy>(
     view: View<'_>,
-    jump: &[u32],
+    jump: crate::GuardedVec<'_, u32>,
     alloc: A,
+    wave_alloc: blaze_own::Alloc<'_>,
 ) -> Result<Func<A>, SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
-    let reached = reachable(&view, jump, &alloc);
-    let mut stands = Vec::with_capacity_in(len, alloc);
+    let reached = reachable(&view, &jump, wave_alloc);
+    let mut stands = super::scratch_vec(len, wave_alloc);
     for v in 0..len {
-        stands.push(to_u32(v));
+        with alloc = wave_alloc { stands.push(to_u32(v)) };
     }
-    let mut inst_kept = filled(len, false, &alloc);
+    let mut inst_kept = crate::simplify::scratch_filled(len, false, wave_alloc);
     for b in 0..blocks {
         if at(&reached, b, false) {
             for inst in view.block(Block(to_u32(b))) {
@@ -2200,18 +2202,16 @@ fn fold_terminators<A: Allocator + Copy>(
             }
         }
     }
-    let mut jump_vec = Vec::with_capacity_in(len, alloc);
-    jump_vec.extend_from_slice(jump);
     let edit = Edit {
         block_kept: reached,
         inst_kept,
         stands,
-        constant: filled(len, None, &alloc),
-        jump: jump_vec,
-        devirt: filled(len, NONE, &alloc),
-        merge_next: filled(blocks, NONE, &alloc),
-        fma_fuse: filled(len, None, &alloc),
-        flags_and: filled(len, u8::MAX, &alloc),
+        constant: crate::simplify::scratch_filled(len, None, wave_alloc),
+        jump,
+        devirt: crate::simplify::scratch_filled(len, NONE, wave_alloc),
+        merge_next: crate::simplify::scratch_filled(blocks, NONE, wave_alloc),
+        fma_fuse: crate::simplify::scratch_filled(len, None, wave_alloc),
+        flags_and: crate::simplify::scratch_filled(len, u8::MAX, wave_alloc),
     };
     rebuild(view, &edit, alloc)
 }
@@ -2427,17 +2427,18 @@ fn rewrite_two_valued_switches<A: Allocator + Copy>(
                 let extra_start = to_u32(func.extra.len());
                 let src_start = to_idx(at(view.data, inst, 0));
                 let rest = view.extra.get(src_start..).unwrap_or(&[]);
-                let taken = crate::op::walk(
+                let Ok(taken) = crate::op::walk(
                     rest,
                     fields,
                     Ty(at(view.tys, inst, 0)),
                     view.tys,
                     &mut |_| Ok::<(), ()>(()),
-                )
-                .map_err(|_| SimplifyError::Refused {
-                    inst,
-                    what: "malformed extra operands in jump_thread",
-                })?;
+                ) else {
+                    return Err(SimplifyError::Refused {
+                        inst,
+                        what: "malformed extra operands in jump_thread",
+                    });
+                };
                 if let Some(slice) = rest.get(..taken) {
                     func.extra.extend_from_slice(slice);
                 }
@@ -2468,7 +2469,7 @@ fn rewrite_two_valued_switches<A: Allocator + Copy>(
 /// successor target if `M`'s control flow is statically decided for `edge`.
 fn eval_block_for_edge<A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
+    cfg: &Cfg<'_, A>,
     m_block: u32,
     edge: InEdge,
     global_vals: &[EvalVal],
@@ -2560,22 +2561,22 @@ struct PostInEdge {
 
 /// Reusable round-level scratch buffers for building local `OldDom(m_block)` quotient CFGs
 /// in `O(|OldDom(m_block)|)` without per-candidate `O(blocks)` allocations or clears.
-struct PostScratch<A: Allocator> {
+struct PostScratch<'a> {
     /// Maps global block id -> local node id (`1..=d_len`) in `OldDom(m_block)`, or `NONE`.
-    block_to_local: Vec<u32, A>,
+    block_to_local: crate::GuardedVec<'a, u32>,
     /// `local_to_block[0] = NONE` (virtual `ROOT` contracting `V_reach(G) \ OldDom(m_block)`),
     /// `local_to_block[1] = m_block`, `local_to_block[2..]` = remaining blocks in `OldDom(m_block)`.
-    local_to_block: Vec<u32, A>,
+    local_to_block: crate::GuardedVec<'a, u32>,
     /// Reusable DFS stack for enumerating `OldDom(m_block)` from `cfg.inner.dom_children`.
-    dom_stack: Vec<u32, A>,
+    dom_stack: crate::GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator + Copy> PostScratch<A> {
-    fn new(blocks: usize, alloc: A) -> Self {
+impl<'a> PostScratch<'a> {
+    fn new(blocks: usize, wave_alloc: blaze_own::Alloc<'a>) -> Self {
         Self {
-            block_to_local: filled(blocks, NONE, &alloc),
-            local_to_block: Vec::new_in(alloc),
-            dom_stack: Vec::new_in(alloc),
+            block_to_local: crate::simplify::scratch_filled(blocks, NONE, wave_alloc),
+            local_to_block: super::scratch_vec(0, wave_alloc),
+            dom_stack: super::scratch_vec(0, wave_alloc),
         }
     }
 
@@ -2594,26 +2595,25 @@ impl<A: Allocator + Copy> PostScratch<A> {
 /// Because every block outside `D` remains reachable in `G'` without entering `D`, reachability,
 /// immediate dominators inside `D`, and dominance frontiers restricted to `D` in `Q` are 100%
 /// isomorphic to the full-function post-threading CFG `G'`, computed in `O(|D| + |E(D)| + |T|)`.
-struct PostCfg<A: Allocator> {
+struct PostCfg<'a, A: Allocator> {
     cfg: CfgAnalysis<A>,
-    in_start: Vec<u32, A>,
-    in_edges: Vec<PostInEdge, A>,
+    in_start: crate::GuardedVec<'a, u32>,
+    in_edges: crate::GuardedVec<'a, PostInEdge>,
 }
 
-impl<A: Allocator + Copy> PostCfg<A> {
+impl<'a, A: Allocator + Copy> PostCfg<'a, A> {
     /// Builds `Q` on `D = OldDom(m_block)` (pre-populated in `scratch`), with `threaded` sorted by
     /// `(pred, ordinal)` for `O(log |threaded|)` lookup. Dominance frontiers are computed lazily
     /// only when a parameter of `m_block` actually requires SSA promotion.
     fn build_dom_subgraph(
         view: &View<'_>,
-        cfg: &Cfg<A>,
+        cfg: &Cfg<'_, A>,
         m_block: u32,
         threaded: &[ThreadedEdge],
-        scratch: &PostScratch<A>,
+        scratch: &PostScratch<'_>,
         alloc: A,
+        wave_alloc: blaze_own::Alloc<'a>,
     ) -> Option<Self> {
-        let wave_allocator = blaze_own::Erased::new(alloc);
-        let wave_alloc = wave_allocator.handle();
         let q_nodes = scratch.local_to_block.len();
         let offsets = q_nodes.checked_add(1)?;
         let mut succ_start = blaze_own::LinearGuard::new(
@@ -2705,10 +2705,10 @@ impl<A: Allocator + Copy> PostCfg<A> {
         }
 
         // Tagged reachable incoming edge CSR on `Q` (preserving parallel threaded + normal edges).
-        let mut in_start = filled(q_nodes + 1, 0u32, &alloc);
-        let mut in_edges = Vec::new_in(alloc);
+        let mut in_start = crate::simplify::scratch_filled(q_nodes + 1, 0u32, wave_alloc);
+        let mut in_edges = super::scratch_vec(0, wave_alloc);
         let dummy = PostInEdge { pred: 0, is_threaded: false };
-        build_csr::<PostInEdge, _>(&mut in_start, &mut in_edges, |v, n| v.resize(n, dummy), |emit| {
+        if !build_csr::<PostInEdge, _>(&mut in_start, &mut in_edges, |v, n| with alloc = wave_alloc { v.resize(n, dummy) }, |emit| {
             for &pred in &post_cfg.rpo {
                 let ui = to_idx(pred);
                 let start = to_idx(at(&succ_start, ui, 0));
@@ -2719,7 +2719,9 @@ impl<A: Allocator + Copy> PostCfg<A> {
                     }
                 }
             }
-        });
+        }) {
+            return None;
+        }
 
         Some(Self { cfg: post_cfg, in_start, in_edges })
     }
@@ -2741,33 +2743,33 @@ impl<A: Allocator + Copy> PostCfg<A> {
 /// subtree already visited belongs to a nearer definition. An edge leaving
 /// that subtree can only introduce a definition at the same or a lower depth.
 /// Depth buckets avoid sorting and each visited block's edges are scanned once.
-struct LiveDefs<A: Allocator> {
-    heads: Vec<u32, A>,
-    next: Vec<u32, A>,
-    owner: Vec<u32, A>,
-    stack: Vec<u32, A>,
-    phis: Vec<u32, A>,
+struct LiveDefs<'a> {
+    heads: crate::GuardedVec<'a, u32>,
+    next: crate::GuardedVec<'a, u32>,
+    owner: crate::GuardedVec<'a, u32>,
+    stack: crate::GuardedVec<'a, u32>,
+    phis: crate::GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator + Copy> LiveDefs<A> {
-    fn new(nodes: usize, alloc: A) -> Self {
+impl<'a> LiveDefs<'a> {
+    fn new(nodes: usize, wave_alloc: blaze_own::Alloc<'a>) -> Self {
         Self {
-            heads: filled(nodes, NONE, &alloc),
-            next: filled(nodes, NONE, &alloc),
-            owner: filled(nodes, NONE, &alloc),
-            stack: Vec::new_in(alloc),
-            phis: Vec::new_in(alloc),
+            heads: crate::simplify::scratch_filled(nodes, NONE, wave_alloc),
+            next: crate::simplify::scratch_filled(nodes, NONE, wave_alloc),
+            owner: crate::simplify::scratch_filled(nodes, NONE, wave_alloc),
+            stack: super::scratch_vec(0, wave_alloc),
+            phis: super::scratch_vec(0, wave_alloc),
         }
     }
 
-    fn seed(&mut self, cfg: &CfgAnalysis<A>, block: u32) {
+    fn seed<A: Allocator + Copy>(&mut self, cfg: &CfgAnalysis<A>, block: u32) {
         let depth = to_idx(cfg.dom_level(block));
         set_at(&mut self.next, to_idx(block), at(&self.heads, depth, NONE));
         set_at(&mut self.heads, depth, block);
         set_at(&mut self.owner, to_idx(block), block);
     }
 
-    fn place(&mut self, post: &PostCfg<A>, live: &[bool], needed: &[u32], m: u32) -> Option<()> {
+    fn place<A: Allocator + Copy>(&mut self, post: &PostCfg<'_, A>, live: &[bool], needed: &[u32], m: u32, wave_alloc: blaze_own::Alloc<'_>) -> Option<()> {
         let cfg = &post.cfg;
         self.phis.clear();
         self.owner.fill(NONE);
@@ -2777,7 +2779,7 @@ impl<A: Allocator + Copy> LiveDefs<A> {
         for &b in needed {
             if post.incoming_of(b).iter().any(|edge| edge.is_threaded) {
                 self.seed(cfg, b);
-                self.phis.push(b);
+                with alloc = wave_alloc { self.phis.push(b) };
             }
         }
         for depth in (0..self.heads.len()).rev() {
@@ -2787,7 +2789,7 @@ impl<A: Allocator + Copy> LiveDefs<A> {
                     break;
                 }
                 set_at(&mut self.heads, depth, at(&self.next, to_idx(def), NONE));
-                self.stack.push(def);
+                with alloc = wave_alloc { self.stack.push(def) };
                 while let Some(b) = self.stack.pop() {
                     for &succ in cfg.succs(b) {
                         let idx = to_idx(succ);
@@ -2795,14 +2797,14 @@ impl<A: Allocator + Copy> LiveDefs<A> {
                             && !cfg.dominates(def, succ)
                         {
                             self.seed(cfg, succ);
-                            self.phis.push(succ);
+                            with alloc = wave_alloc { self.phis.push(succ) };
                         }
                     }
                     for &child in cfg.dom_children(b) {
                         let idx = to_idx(child);
                         if at(live, idx, false) && at(&self.owner, idx, NONE) == NONE {
                             set_at(&mut self.owner, idx, def);
-                            self.stack.push(child);
+                            with alloc = wave_alloc { self.stack.push(child) };
                         }
                     }
                 }
@@ -2834,12 +2836,12 @@ struct Promotion {
     m_param_idx: u32,
 }
 
-struct BlockPlan<A: Allocator> {
+struct BlockPlan<'a> {
     m_block: u32,
-    edges: Vec<ThreadedEdge, A>,
-    promotions: Vec<Promotion, A>,
-    hoisted: Vec<u32, A>,
-    renames: Vec<Rename, A>,
+    edges: crate::GuardedVec<'a, ThreadedEdge>,
+    promotions: crate::GuardedVec<'a, Promotion>,
+    hoisted: crate::GuardedVec<'a, u32>,
+    renames: crate::GuardedVec<'a, Rename>,
 }
 
 /// A use of an original parameter that now reads a promoted definition.
@@ -2852,8 +2854,8 @@ struct Rename {
 
 struct ThreadAnalysis<'a, 'v, A: Allocator> {
     view: &'a View<'v>,
-    cfg: &'a Cfg<A>,
-    cross: &'a CrossUses<A>,
+    cfg: &'a Cfg<'a, A>,
+    cross: &'a CrossUses<'a>,
     global_vals: &'a [EvalVal],
 }
 
@@ -2864,14 +2866,14 @@ struct ThreadAnalysis<'a, 'v, A: Allocator> {
 /// When `allow_promotions` is `false` (another block already contributed edges to the current
 /// round), any block that requires hoisting or cross-block SSA reconstruction is skipped
 /// immediately without building `PostCfg`.
-fn plan_block_threading<A: Allocator + Copy>(
+fn plan_block_threading<'a, A: Allocator + Copy>(
     analysis: &ThreadAnalysis<'_, '_, A>,
     m_block: u32,
     allow_promotions: bool,
     local_buf: &mut blaze_own::cap::Vec<EvalVal>,
-    post_scratch: &mut PostScratch<A>,
+    post_scratch: &mut PostScratch<'_>,
     cfg_alloc: A,
-) -> Option<BlockPlan<A>> using alloc: blaze_own::Alloc<'_>
+) -> Option<BlockPlan<'a>> using alloc: blaze_own::Alloc<'a>
 {
     let (view, cfg, cross, global_vals) = (analysis.view, analysis.cfg, analysis.cross, analysis.global_vals);
     if m_block == 0 || !cfg.reachable(m_block) || view.block_kind(Block(m_block)).is_landing() {
@@ -2910,8 +2912,8 @@ fn plan_block_threading<A: Allocator + Copy>(
         }
     }
 
-    let mut threaded: Vec<ThreadedEdge, A> = Vec::new_in(cfg_alloc);
-    let mut hoisted: Vec<u32, A> = Vec::new_in(cfg_alloc);
+    let mut threaded = super::scratch_vec(0, alloc);
+    let mut hoisted = super::scratch_vec(0, alloc);
 
     for &edge in in_edges {
         if edge.pred == m_block {
@@ -2984,9 +2986,9 @@ fn plan_block_threading<A: Allocator + Copy>(
         return Some(BlockPlan {
             m_block,
             edges: threaded,
-            promotions: Vec::new_in(cfg_alloc),
+            promotions: super::scratch_vec(0, alloc),
             hoisted,
-            renames: Vec::new_in(cfg_alloc),
+            renames: super::scratch_vec(0, alloc),
         });
     }
 
@@ -3000,17 +3002,17 @@ fn plan_block_threading<A: Allocator + Copy>(
     // A threaded entry into s bypasses M for every use in s's dominator
     // subtree. Index the union of these subtrees in DFS order, separately
     // for parameters (only targets that cannot accept a promoted value).
-    let mut targets: Vec<u32, A> = Vec::new_in(cfg_alloc);
+    let mut targets = super::scratch_vec(0, alloc);
     for te in threaded.iter() {
         if cfg.is_dom(te.target.block, m_block) && !cfg.is_dom(te.pred, m_block) {
             targets.push(te.target.block);
         }
     }
     targets.sort_unstable_by_key(|&s| cfg.inner.dom_tin(s));
-    let mut roots: Vec<u32, A> = Vec::new_in(cfg_alloc);
+    let mut roots = super::scratch_vec(0, alloc);
     for (is_param, defs) in [(false, params.end..term), (true, params.clone())] {
         roots.clear();
-        for &s in &targets {
+        for &s in targets.iter() {
             if is_param && s != 0 && s != m_block && at(&cfg.plain_only, to_idx(s), false)
                 && !view.block_kind(Block(s)).is_landing()
             {
@@ -3060,6 +3062,7 @@ fn plan_block_threading<A: Allocator + Copy>(
         hoisted,
         post_scratch,
         cfg_alloc,
+        alloc,
     );
     post_scratch.clear_locals();
     plan
@@ -3067,32 +3070,33 @@ fn plan_block_threading<A: Allocator + Copy>(
 
 /// Completes SSA reconstruction for candidate `m_block` using the local quotient CFG `Q` over
 /// `D = OldDom(m_block)` stored in `scratch`.
-fn plan_block_with_dom_post<A: Allocator + Copy>(
+fn plan_block_with_dom_post<'a, A: Allocator + Copy>(
     analysis: &ThreadAnalysis<'_, '_, A>,
     m_block: u32,
-    threaded: Vec<ThreadedEdge, A>,
-    mut hoisted: Vec<u32, A>,
-    scratch: &PostScratch<A>,
+    threaded: crate::GuardedVec<'a, ThreadedEdge>,
+    mut hoisted: crate::GuardedVec<'a, u32>,
+    scratch: &PostScratch<'_>,
     alloc: A,
-) -> Option<BlockPlan<A>> {
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> Option<BlockPlan<'a>> {
     let (view, cfg, cross) = (analysis.view, analysis.cfg, analysis.cross);
     let params = view.params(Block(m_block));
     let term = view.terminator(Block(m_block));
-    let post = PostCfg::build_dom_subgraph(view, cfg, m_block, &threaded, scratch, alloc)?;
+    let post = PostCfg::build_dom_subgraph(view, cfg, m_block, &threaded, scratch, alloc, wave_alloc)?;
     let q_nodes = scratch.local_to_block.len();
     let m_local: u32 = 1;
 
-    let mut in_need = filled(q_nodes, false, &alloc);
-    let mut need_list: Vec<u32, A> = Vec::new_in(alloc);
-    let mut renames = Vec::new_in(alloc);
-    let mut promotions: Vec<Promotion, A> = Vec::new_in(alloc);
+    let mut in_need = crate::simplify::scratch_filled(q_nodes, false, wave_alloc);
+    let mut need_list = super::scratch_vec(0, wave_alloc);
+    let mut renames = super::scratch_vec(0, wave_alloc);
+    let mut promotions = super::scratch_vec(0, wave_alloc);
 
     // Helper closure for computing `Need(inst)` in local `Q` indices and checking whether any
     // reachable threaded edge enters `Need(inst)`.
     let collect_need = |ext_blocks: &[u32],
-                        post: &PostCfg<A>,
+                        post: &PostCfg<'_, A>,
                         in_need: &mut [bool],
-                        need_list: &mut Vec<u32, A>|
+                        need_list: &mut blaze_own::cap::Vec<u32>|
      -> bool {
         for &b_local in need_list.iter() {
             set_at(in_need, to_idx(b_local), false);
@@ -3103,7 +3107,7 @@ fn plan_block_with_dom_post<A: Allocator + Copy>(
             let u_local = at(&scratch.block_to_local, to_idx(ub), NONE);
             if u_local != NONE && post.reachable(u_local) && !at(in_need, to_idx(u_local), true) {
                 set_at(in_need, to_idx(u_local), true);
-                need_list.push(u_local);
+                with alloc = wave_alloc { need_list.push(u_local) };
             }
         }
         if need_list.is_empty() {
@@ -3122,7 +3126,7 @@ fn plan_block_with_dom_post<A: Allocator + Copy>(
                     let p_idx = to_idx(ie.pred);
                     if !at(in_need, p_idx, true) {
                         set_at(in_need, p_idx, true);
-                        need_list.push(ie.pred);
+                        with alloc = wave_alloc { need_list.push(ie.pred) };
                     }
                 }
             }
@@ -3141,14 +3145,14 @@ fn plan_block_with_dom_post<A: Allocator + Copy>(
             continue;
         }
         if is_hoistable_const(view, inst) {
-            hoisted.push(to_u32(inst));
+            with alloc = wave_alloc { hoisted.push(to_u32(inst)) };
             continue;
         }
         return None;
     }
 
     // Pass 2: reconstruct SSA via iterated dominance frontiers on `Q` for externally used params.
-    let mut defs = LiveDefs::new(q_nodes, alloc);
+    let mut defs = LiveDefs::new(q_nodes, wave_alloc);
     for inst in params.start..params.end {
         let ext_blocks = cross.of(inst);
         if ext_blocks.is_empty() {
@@ -3158,7 +3162,7 @@ fn plan_block_with_dom_post<A: Allocator + Copy>(
             continue;
         }
 
-        defs.place(&post, &in_need, &need_list, m_local)?;
+        defs.place(&post, &in_need, &need_list, m_local, wave_alloc)?;
         let m_param_inst = to_u32(inst);
         let m_param_idx = to_u32(inst - params.start);
         // Record only real uses and new phi inputs. Emission never climbs
@@ -3166,17 +3170,17 @@ fn plan_block_with_dom_post<A: Allocator + Copy>(
         let mut record = |local: u32| {
             let owner = at(&defs.owner, to_idx(local), NONE);
             if owner != NONE && owner != m_local {
-                renames.push(Rename {
+                with alloc = wave_alloc { renames.push(Rename {
                     block: at(&scratch.local_to_block, to_idx(local), NONE),
                     param: m_param_inst,
                     definition: at(&scratch.local_to_block, to_idx(owner), NONE),
-                });
+                }) };
             }
         };
         for &b in ext_blocks {
             record(at(&scratch.block_to_local, to_idx(b), NONE));
         }
-        for &local in &defs.phis {
+        for &local in defs.phis.iter() {
             let succ = at(&scratch.local_to_block, to_idx(local), NONE);
             if succ == 0 || succ == m_block || !at(&cfg.plain_only, to_idx(succ), false)
                 || view.block_kind(Block(succ)).is_landing()
@@ -3188,7 +3192,7 @@ fn plan_block_with_dom_post<A: Allocator + Copy>(
                     record(edge.pred);
                 }
             }
-            promotions.push(Promotion { succ, m_param_inst, m_param_idx });
+            with alloc = wave_alloc { promotions.push(Promotion { succ, m_param_inst, m_param_idx }) };
         }
     }
 
@@ -3262,8 +3266,10 @@ fn apply_round<A: Allocator + Copy>(
     func.locs.reserve(total_virtual);
 
     // Virtual value map: `[0..len]` for original instructions, `[len..len + promotions.len()]` for promoted params.
-    let mut full_map = filled(total_virtual, NONE, &alloc);
-    let mut fixups: Vec<Fixup, A> = Vec::with_capacity_in(len, alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut full_map = crate::simplify::scratch_filled(total_virtual, NONE, wave_alloc);
+    let mut fixups = super::scratch_vec(len, wave_alloc);
 
     for b in 0..blocks {
         let b_u32 = to_u32(b);
@@ -3341,7 +3347,7 @@ fn apply_round<A: Allocator + Copy>(
                 Layout::Data(field) => {
                     let old_v = at(view.data, inst, 0);
                     if field == Field::Value {
-                        fixups.push(Fixup { place: func.ops.len(), in_data: true });
+                        with alloc = wave_alloc { fixups.push(Fixup { place: func.ops.len(), in_data: true }) };
                         round.resolve(b_u32, old_v, len)
                     } else {
                         old_v
@@ -3358,7 +3364,7 @@ fn apply_round<A: Allocator + Copy>(
                             Field::Value => {
                                 let old_v = at(view.extra, p, 0);
                                 scrutinee = Some(old_v);
-                                fixups.push(Fixup { place: func.extra.len(), in_data: false });
+                                with alloc = wave_alloc { fixups.push(Fixup { place: func.extra.len(), in_data: false }) };
                                 func.extra.push(round.resolve(b_u32, old_v, len));
                                 p += 1;
                             }
@@ -3369,13 +3375,13 @@ fn apply_round<A: Allocator + Copy>(
                                 p += 1;
                                 for k in 0..n {
                                     let old_v = at(view.extra, p + k, 0);
-                                    fixups.push(Fixup { place: func.extra.len(), in_data: false });
+                                    with alloc = wave_alloc { fixups.push(Fixup { place: func.extra.len(), in_data: false }) };
                                     func.extra.push(round.resolve(b_u32, old_v, len));
                                 }
                                 p += n;
                             }
                             Field::Target => {
-                                p = emit_target(view, round, b_u32, ordinal, p, &mut func, &mut fixups);
+                                p = emit_target(view, round, b_u32, ordinal, p, &mut func, &mut fixups, wave_alloc);
                                 ordinal += 1;
                             }
                             Field::Cases => {
@@ -3389,7 +3395,7 @@ fn apply_round<A: Allocator + Copy>(
                                         func.extra.push(at(view.extra, p + k, 0));
                                     }
                                     p += width;
-                                    p = emit_target(view, round, b_u32, ordinal, p, &mut func, &mut fixups);
+                                    p = emit_target(view, round, b_u32, ordinal, p, &mut func, &mut fixups, wave_alloc);
                                     ordinal += 1;
                                 }
                             }
@@ -3479,7 +3485,8 @@ fn emit_target<A: Allocator>(
     ordinal: u32,
     start: usize,
     func: &mut Func<A>,
-    fixups: &mut Vec<Fixup, A>,
+    fixups: &mut blaze_own::cap::Vec<Fixup>,
+    wave_alloc: blaze_own::Alloc<'_>,
 ) -> usize {
     let original = TargetSlice {
         block: at(view.extra, start, NONE),
@@ -3506,19 +3513,19 @@ fn emit_target<A: Allocator>(
         if view.op(idx) == Op::Uninit {
             // One freeze per argument position, never one per Uninit instruction.
             // The operand can be forward-numbered. The result is already an output ID.
-            fixups.push(Fixup { place: func.ops.len(), in_data: true });
+            with alloc = wave_alloc { fixups.push(Fixup { place: func.ops.len(), in_data: true }) };
             let ty = Ty(at(view.tys, idx, 0));
             let frozen = super::dce::push_raw_inst(func, Op::Freeze, Flags::NONE, ty, value);
             func.extra.push(frozen);
         } else {
             let arg = if params.contains(&idx) { incoming(idx - params.start) } else { value };
-            fixups.push(Fixup { place: func.extra.len(), in_data: false });
+            with alloc = wave_alloc { fixups.push(Fixup { place: func.extra.len(), in_data: false }) };
             func.extra.push(round.resolve(pred, arg, view.len()));
         }
     }
     for promo in promos {
         let arg = if found.is_some() { incoming(to_idx(promo.m_param_idx)) } else { promo.m_param_inst };
-        fixups.push(Fixup { place: func.extra.len(), in_data: false });
+        with alloc = wave_alloc { fixups.push(Fixup { place: func.extra.len(), in_data: false }) };
         func.extra.push(round.resolve(pred, arg, view.len()));
     }
     original.args_start + original.args_len
@@ -3577,8 +3584,8 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     for _round in 0..MAX_ROUNDS {
         let v = cur.view();
         let blocks = v.blocks();
-        let cfg = Cfg::build(&v, alloc)?;
-        let global_vals = compute_global_vals(&v, &cfg, alloc);
+        let cfg = Cfg::build(&v, alloc, wave_alloc)?;
+        let global_vals = compute_global_vals(&v, &cfg, wave_alloc);
         let mut local_buf = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<EvalVal>| with alloc = wave_alloc { v.free() },
@@ -3586,7 +3593,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
 
         // Phase 1: direct terminator folding for any reachable block whose `Br` or `Switch`
         // outcome is statically decided by `global_vals` or dominating single-edge branch facts.
-        let mut fold_jumps = filled(v.len(), NONE, &alloc);
+        let mut fold_jumps = crate::simplify::scratch_filled(v.len(), NONE, wave_alloc);
         let mut any_fold = false;
         for &b in cfg.inner.rpo.iter() {
             let term = v.terminator(Block(b));
@@ -3602,7 +3609,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
             }
         }
         if any_fold {
-            let folded = fold_terminators(v, &fold_jumps, alloc)?;
+            let folded = fold_terminators(v, fold_jumps, alloc, wave_alloc)?;
             let cleaned = dead(folded.view(), alloc)?;
             cur = coalesce_cfg(cleaned.view(), alloc)?;
             any_coalesced = true;
@@ -3636,8 +3643,8 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         }
 
         // Phase 2: phi-discriminant & forwarding-block edge threading (Patterns A & B).
-        let cross = CrossUses::build(&v, &cfg, alloc);
-        let mut post_scratch = PostScratch::new(blocks, alloc);
+        let cross = CrossUses::build(&v, &cfg, wave_alloc);
+        let mut post_scratch = PostScratch::new(blocks, wave_alloc);
         let mut round_edges = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<ThreadedEdge>| with alloc = wave_alloc { v.free() },
@@ -3650,10 +3657,10 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
         );
-        let mut round_renames = Vec::new_in(alloc);
+        let mut round_renames = super::scratch_vec(0, wave_alloc);
         let analysis = ThreadAnalysis { view: &v, cfg: &cfg, cross: &cross, global_vals: &global_vals };
-        let mut claimed_m = filled(blocks, false, &alloc);
-        let mut claimed_ep = filled(blocks, false, &alloc);
+        let mut claimed_m = crate::simplify::scratch_filled(blocks, false, wave_alloc);
+        let mut claimed_ep = crate::simplify::scratch_filled(blocks, false, wave_alloc);
 
         // Bottom-up walk so nested multi-level Switch chains (B0 -> B1 -> Body) thread inner B1
         // before outer B0, collapsing cross-block payload uses cleanly in consecutive rounds.
@@ -3918,7 +3925,7 @@ mod tests {
         let base = b.slot_addr(data_slot);
         for (idx, val) in [10u128, 20, 30, 40].into_iter().enumerate() {
             let c = b.iconst(Ty::I64, val);
-            b.store(Flags::NONE, c, base, (idx * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, c, base, i32::try_from(idx * 8).unwrap(), MemAttrs::aligned(3));
         }
         let eight_e = b.iconst(Ty::I64, 8);
         let byte_len = b.binary(Op::Mul, Flags::NONE, len, eight_e);
@@ -4778,7 +4785,7 @@ mod tests {
 
             b.begin(entry);
             let x0 = b.param(Ty::PTR);
-            let neg8 = b.iconst(Ty::I64, (-8i64) as u64 as u128);
+            let neg8 = b.iconst(Ty::I64, u128::from(u64::from_ne_bytes((-8i64).to_ne_bytes())));
             let end = b.ptr_add(Flags::INBOUNDS, x0, neg8);
             let zero = b.iconst(Ty::I64, 0);
             b.jump((hdr, &[x0, zero]));
@@ -5605,9 +5612,11 @@ mod tests {
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
 
-            let mut blks: Vec<Block, _> = Vec::with_capacity_in(CHAIN_BLOCKS, alloc);
+            let wave_allocator = blaze_own::Erased::new(alloc);
+            let wave_alloc = wave_allocator.handle();
+            let mut blks = crate::simplify::scratch_vec(CHAIN_BLOCKS, wave_alloc);
             for _ in 0..CHAIN_BLOCKS {
-                blks.push(b.create_block(BlockKind::Normal));
+                with alloc = wave_alloc { blks.push(b.create_block(BlockKind::Normal)) };
             }
 
             for i in 0..CHAIN_BLOCKS {
@@ -5645,9 +5654,11 @@ mod tests {
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
             b.set_signature(sig);
 
-            let mut blks: Vec<Block, _> = Vec::with_capacity_in(TOTAL_NODES, alloc);
+            let wave_allocator = blaze_own::Erased::new(alloc);
+            let wave_alloc = wave_allocator.handle();
+            let mut blks = crate::simplify::scratch_vec(TOTAL_NODES, wave_alloc);
             for _ in 0..TOTAL_NODES {
-                blks.push(b.create_block(BlockKind::Normal));
+                with alloc = wave_alloc { blks.push(b.create_block(BlockKind::Normal)) };
             }
 
             let mut x_root = None;

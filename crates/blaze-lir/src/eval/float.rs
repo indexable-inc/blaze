@@ -140,8 +140,8 @@ const fn shr_round(m: u128, s: u32, sticky: bool) -> (u128, bool, bool) {
 const fn shr_jam(m: u128, s: u32) -> u128 {
     match s {
         0 => m,
-        1..=127 => (m >> s) | (m & low(s) != 0) as u128,
-        128.. => (m != 0) as u128,
+        1..=127 => (m >> s) | if m & low(s) != 0 { 1 } else { 0 },
+        128.. => if m != 0 { 1 } else { 0 },
     }
 }
 

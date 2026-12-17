@@ -4,7 +4,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{SharedAlloc, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, LinearGuard, SharedAlloc, cap::Vec};
+use crate::guard_vec;
 use blaze_portable_pgo::table::{ParallelStaticProfile, StaticProfile};
 pub use blaze_portable_pgo::table::{
     BodyIdentity, BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_INDIRECT_TARGETS,
@@ -76,8 +77,10 @@ pub fn cfg_shape_digest_of(view: View<'_>) -> [u8; 32] {
 
 impl<A: Allocator + Copy> StaticProfile<A> for ModuleBody<A> {
     fn estimate(module: &[Self], alloc: A) -> PgoSiteTable<A> {
-        let mut raw_sites = OwnVec::new_in(alloc);
-        let mut raw_bodies = OwnVec::with_capacity_in(module.len(), alloc);
+        let arena = Erased::new(alloc);
+        let scratch = arena.handle();
+        let mut raw_sites = guard_vec(Vec::new(), scratch);
+        let mut raw_bodies = crate::scratch_vec(module.len(), scratch);
         for mb in module {
             let view = mb.func.view();
             let summary = FnSummary::compute(view, &alloc);
@@ -140,7 +143,9 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
                 10
             };
             let body_entry = BodyWeight { body: mb.id, weight: body_w };
-            let mut sites = OwnVec::new_in(alloc);
+            let mut sites = LinearGuard::new(Vec::new(), move |v: Vec<SiteEntry>| {
+                with alloc = Alloc::from(alloc) { v.free() }
+            });
             for b in 0..summary.blocks {
                 let block = Block(b);
                 let kind = view.block_kind(block);
@@ -153,14 +158,15 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
                 };
                 for at in view.block(block) {
                     if view.op(at) == Op::Call {
-                        sites.push(SiteEntry {
-                            caller: mb.id,
-                            site_inst: u32::try_from(at).map_err(|_| crate::summary::MalformedView {
+                        let Ok(site_inst) = u32::try_from(at) else {
+                            return Err(crate::summary::MalformedView {
                                 inst: at,
                                 what: "PGO call site outside the instruction domain",
-                            })?,
-                            weight: site_w,
-                        });
+                            });
+                        };
+                        with alloc = Alloc::from(alloc) {
+                            sites.push(SiteEntry { caller: mb.id, site_inst, weight: site_w })
+                        }
                     }
                 }
             }
@@ -174,9 +180,12 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
                 what: "PGO site count overflow",
             })?;
         }
-        let mut raw_sites = OwnVec::try_with_capacity_in(total_sites, alloc)
-            .map_err(|_| crate::summary::MalformedView { inst: 0, what: "PGO site allocation failed" })?;
-        let mut raw_bodies = OwnVec::with_capacity_in(module.len(), alloc);
+        let scratch = Alloc::from(alloc);
+        let Ok(buffer) = (with alloc = scratch { Vec::try_with_capacity(total_sites) }) else {
+            return Err(crate::summary::MalformedView { inst: 0, what: "PGO site allocation failed" }.into());
+        };
+        let mut raw_sites = guard_vec(buffer, scratch);
+        let mut raw_bodies = crate::scratch_vec(module.len(), scratch);
         for result in per_body {
             let (body_entry, sites) = result?;
             raw_bodies.push(body_entry);

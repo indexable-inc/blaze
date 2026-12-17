@@ -611,9 +611,10 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
     assert_eq!(merged.body_weight(id(1)), 350);
 
     // Cold-start static estimate assigns higher weight to looping bodies than straight-line bodies.
-    let mut est_mod = OwnVec::new_in(TestHeap);
-    est_mod.push(ModuleBody { id: id(10), func: build(false, |b, _sig, x, y| b.binary(Op::Add, Flags::NONE, x, y)).unwrap() });
-    est_mod.push(ModuleBody { id: id(11), func: build(false, |b, _sig, x, y| counted_loop(b, Op::Add, x, y, 4)).unwrap() });
+    let est_mod = [
+        ModuleBody { id: id(10), func: build(false, |b, _sig, x, y| b.binary(Op::Add, Flags::NONE, x, y)).unwrap() },
+        ModuleBody { id: id(11), func: build(false, |b, _sig, x, y| counted_loop(b, Op::Add, x, y, 4)).unwrap() },
+    ];
     let est = PgoSiteTable::estimate_static(&est_mod, TestHeap);
     assert!(est.body_weight(id(11)) > est.body_weight(id(10)));
     assert_eq!(est.tier_of(id(11)), crate::pgo::PgoTier::Hot);
@@ -621,7 +622,6 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
 
 #[test]
 fn bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection() {
-    use blaze_own::Vec as OwnVec;
     use crate::pgo::{
         BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_PGO_INDIRECT_SITES, PGO_MAGIC,
         PGO_VERSION, PgoRecordError, PgoSiteTable, SiteEntry,
@@ -712,7 +712,8 @@ fn bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection()
 
     // 4. Valid BLAKE3 digest over a non-canonical IndirectSiteEntry (total_count < count0 + count1)
     //    must be rejected with `MalformedEntry` (Rule 3: never silently repair corrupt records).
-    let mut crafted = OwnVec::new_in(TestHeap);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut crafted = crate::guard_vec(blaze_own::cap::Vec::new(), alloc);
     crafted.extend_from_slice(&PGO_MAGIC);
     crafted.extend_from_slice(&PGO_VERSION.to_le_bytes());
     crafted.extend_from_slice(&1u64.to_le_bytes()); // default_weight

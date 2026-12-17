@@ -50,7 +50,7 @@ pub fn write(view: View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
     header(&view, out)?;
     tables(&view, out)?;
     for b in 0..view.blocks() {
-        let block = Block(u32::try_from(b).map_err(|_| fmt::Error)?);
+        let block = Block(row(b)?);
         let kind = view.checked_block_kind(block).ok_or(fmt::Error)?;
         let range = view.block(block);
         if range.is_empty() || (b == 0 && range.start != 0) {
@@ -80,8 +80,14 @@ pub(crate) fn quoted(text: &str, out: &mut impl fmt::Write) -> fmt::Result {
     out.write_char('"')
 }
 
+fn row(index: usize) -> Result<u32, fmt::Error> {
+    let Ok(value) = u32::try_from(index) else { return Err(fmt::Error) };
+    Ok(value)
+}
+
 fn text(bytes: Option<&[u8]>) -> Result<&str, fmt::Error> {
-    core::str::from_utf8(bytes.ok_or(fmt::Error)?).map_err(|_| fmt::Error)
+    let Ok(value) = core::str::from_utf8(bytes.ok_or(fmt::Error)?) else { return Err(fmt::Error) };
+    Ok(value)
 }
 
 fn none_or(word: u32, out: &mut impl fmt::Write) -> fmt::Result {
@@ -119,7 +125,7 @@ fn header(view: &View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
         out.write_str(inline.name())?;
     }
     out.write_str("] features ")?;
-    quoted(core::str::from_utf8(view.features).map_err(|_| fmt::Error)?, out)?;
+    quoted(text(Some(view.features))?, out)?;
     out.write_char('\n')
 }
 
@@ -179,7 +185,7 @@ fn tables(view: &View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
         out.write_char('\n')?;
     }
     for (r, rec) in view.sigs.iter().enumerate() {
-        let id = crate::func::SigId(u32::try_from(r).map_err(|_| fmt::Error)?);
+        let id = crate::func::SigId(row(r)?);
         let sig = view.try_sig(id).ok_or(fmt::Error)?;
         write!(out, "sig s{r} = {} (", Conv::from_byte(rec.conv).map_or("?", Conv::name))?;
         for (i, p) in sig.params.iter().enumerate() {
@@ -218,7 +224,7 @@ fn tables(view: &View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
         }
     }
     for (r, rec) in view.datas.iter().enumerate() {
-        let id = DataId(u32::try_from(r).map_err(|_| fmt::Error)?);
+        let id = DataId(row(r)?);
         write!(
             out,
             "data d{r} = align {} bytes \"{}\" relocs [",
@@ -251,7 +257,7 @@ fn tables(view: &View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
     }
     for (r, rec) in view.intrinsics.iter().enumerate() {
         write!(out, "intrinsic i{r} = ")?;
-        let id = IntrinsicId(u32::try_from(r).map_err(|_| fmt::Error)?);
+        let id = IntrinsicId(row(r)?);
         quoted(text(view.try_intrinsic_name(id))?, out)?;
         writeln!(out, " s{}", rec.sig)?;
     }
@@ -274,7 +280,7 @@ fn tables(view: &View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
         out.write_str("] clobbers ")?;
         quoted(text(view.try_asm_str(rec.clobbers_first, rec.clobbers_len))?, out)?;
         out.write_str(" pieces [")?;
-        let id = AsmId(u32::try_from(r).map_err(|_| fmt::Error)?);
+        let id = AsmId(row(r)?);
         let pieces = view.try_asm_pieces_of(id).ok_or(fmt::Error)?;
         for (i, piece) in pieces.iter().enumerate() {
             if i > 0 {

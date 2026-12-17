@@ -9,7 +9,7 @@
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic, explicit allocator only.
 
-use core::fmt::Write as _;
+use blaze_own::text::format_into;
 
 use blaze_cert::bv_lrat::{BvCounterexample, BvOpts};
 use blaze_cert::pcc::{VerifiedArtifact, serialize_envelope};
@@ -47,19 +47,19 @@ fn format_counterexample<'a>(
     let mut first = true;
     for (name, width, val) in ce.bv_values.as_slice() {
         if !first {
-            let _ = out.write_str(", ");
+            format_into(&mut out, format_args!(", "));
         }
         first = false;
-        let _ = write!(&mut out, "{}:bv{}=0x{:x}", name.as_str(), width, val);
+        format_into(&mut out, format_args!("{}:bv{}=0x{:x}", name.as_str(), width, val));
     }
     for (name, val) in ce.bool_values.as_slice() {
         if !first {
-            let _ = out.write_str(", ");
+            format_into(&mut out, format_args!(", "));
         }
         first = false;
-        let _ = write!(&mut out, "{}:bool={}", name.as_str(), val);
+        format_into(&mut out, format_args!("{}:bool={}", name.as_str(), val));
     }
-    let _ = out.write_char(']');
+    format_into(&mut out, format_args!("]"));
     out
 }
 

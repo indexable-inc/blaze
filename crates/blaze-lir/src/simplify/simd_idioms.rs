@@ -40,7 +40,7 @@ use super::{
     alias::provably_noalias_bases,
     dce::{
         EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead,
-        filled, for_each_use, push_bin_emit, push_br_emit, push_emit_val, push_icmp_emit,
+        for_each_use, push_bin_emit, push_br_emit, push_emit_val, push_icmp_emit,
         push_jump_emit, push_mapped_extra, push_unary_emit,
         push_bin, push_br, push_icmp, push_iconst, push_inst,
     },
@@ -335,16 +335,20 @@ enum Escapes {
     Multiple,
 }
 
-struct CfgInfo<A: Allocator> {
-    inst_block: Vec<u32, A>,
-    escapes: Vec<Escapes, A>,
+struct CfgInfo<'a, A: Allocator> {
+    inst_block: crate::GuardedVec<'a, u32>,
+    escapes: crate::GuardedVec<'a, Escapes>,
     cfg: CfgAnalysis<A>,
 }
 
-fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Result<CfgInfo<A>, SimplifyError> {
+fn build_cfg_info<'a, A: Allocator + Copy>(
+    view: &View<'_>,
+    alloc: &A,
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> Result<CfgInfo<'a, A>, SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
-    let mut inst_block = filled(len, 0u32, alloc);
+    let mut inst_block = super::scratch_filled(len, 0u32, wave_alloc);
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         for inst in view.block(Block(b_u32)) {
@@ -352,7 +356,7 @@ fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Result<Cfg
         }
     }
     // Finish the owner map before indexing uses, including forward references.
-    let mut escapes = filled(blocks, Escapes::None, alloc);
+    let mut escapes = super::scratch_filled(blocks, Escapes::None, wave_alloc);
     for inst in 0..len {
         let user = at(&inst_block, inst);
         let mut invalid_owner = false;
@@ -434,7 +438,7 @@ fn unwrap_ptr_addr(view: &View<'_>, v: u32) -> u32 {
 
 /// Strips up to 2 unit-scale `Mul(x, 1)` / `Mul(1, x)` wrappers (e.g. `blaze-build`'s `stride = 1`
 /// slice-index offset before egraph folding).
-fn unwrap_unit_scale(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, mut v: u32, body: u32) -> u32 {
+fn unwrap_unit_scale(view: &View<'_>, cfg: &CfgInfo<'_, impl Allocator>, mut v: u32, body: u32) -> u32 {
     for _ in 0..2 {
         let vi = to_idx(v);
         if at(&cfg.inst_block, vi) != body || view.op(vi) != Op::Mul {
@@ -454,7 +458,7 @@ fn unwrap_unit_scale(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, mut v: u32,
 }
 
 #[inline]
-fn is_ptr_step1(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, body: u32, step_v: u32, ptr_iv: u32) -> bool {
+fn is_ptr_step1(view: &View<'_>, cfg: &CfgInfo<'_, impl Allocator>, body: u32, step_v: u32, ptr_iv: u32) -> bool {
     let si = to_idx(step_v);
     if at(&cfg.inst_block, si) != body || view.op(si) != Op::PtrAdd {
         return false;
@@ -464,7 +468,7 @@ fn is_ptr_step1(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, body: u32, step_
 }
 
 #[inline]
-fn is_int_step1(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, body: u32, step_v: u32, iv: u32) -> bool {
+fn is_int_step1(view: &View<'_>, cfg: &CfgInfo<'_, impl Allocator>, body: u32, step_v: u32, iv: u32) -> bool {
     let si = to_idx(step_v);
     if at(&cfg.inst_block, si) != body || view.op(si) != Op::Add {
         return false;
@@ -478,7 +482,7 @@ fn is_int_step1(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, body: u32, step_
 /// Matches a counted or pointer-IV byte loop (`HeaderBody` or `SingleBlock`) with 1..=3 params:
 /// - Counted `Ty::I64` IV (`iv += 1`, `iv < bound` or `iv != bound` from 0) + optional `acc`.
 /// - Pointer `Ty::PTR` IV (`p0 += 1`, `p0 != end` / `p0 < end`) + optional lockstep `p1 += 1` + optional `acc`.
-fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u32) -> Option<CountedLoop> {
+fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<'_, impl Allocator>, header: u32) -> Option<CountedLoop> {
     if view.block_kind(Block(header)) != BlockKind::Normal {
         return None;
     }
@@ -741,7 +745,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
 /// or `PtrAdd(base, Mul(iv, 1))`, or pointer-IV `p0`/`p1` with optional constant byte offset).
 fn match_unit_i8_ptr(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     lp: CountedLoop,
     ptr_v: u32,
     off: i32,
@@ -791,7 +795,7 @@ fn match_unit_i8_ptr(
 /// Checks that `load_inst` is a non-volatile `Ty::I8` unit-stride load for `lp`.
 fn match_unit_i8_load(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     load_inst: usize,
     lp: CountedLoop,
 ) -> Option<(u32, i32)> {
@@ -999,7 +1003,7 @@ struct LutPlan {
 /// (`And(Zext(load i8), 15)`), as well as optional `Mul(_, 1)` and `Sext` for `& 15`/`& 63`.
 fn match_lut_index_expr(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     idx_val: u32,
     body: u32,
 ) -> Option<(usize, LutIndexMode)> {
@@ -1070,7 +1074,7 @@ fn match_lut_index_expr(
     Some((load_cand, mode))
 }
 
-fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, enable_dotprod: bool) -> Option<LutPlan> {
+fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<'_, impl Allocator>, enable_dotprod: bool) -> Option<LutPlan> {
     for h in 1..view.blocks() {
         let Some(lp) = match_counted_loop(view, cfg, to_u32(h)) else {
             continue;
@@ -1281,12 +1285,9 @@ fn apply_lut_plan<A: Allocator + Copy>(
         NONE
     };
 
-    let mut blk_map = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+    let mut blk_map = super::scratch_vec::<u32>(blocks, wave_alloc);
     for b in 0..blocks {
-        with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + extra_blocks) }) } } };
+        with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + extra_blocks) }) };
     }
     let orig_hdr_new = at(&blk_map, to_idx(plan.lp.header));
     let orig_exit_new = if is_single { at(&blk_map, to_idx(single_exit_old)) } else { NONE };
@@ -1306,7 +1307,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
         None
     };
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -1687,6 +1688,8 @@ fn lower_lut_with_features<A: Allocator + Copy>(
         });
     }
 
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut current: Option<Func<A>> = None;
     let mut tbl_loops = 0u32;
 
@@ -1695,7 +1698,7 @@ fn lower_lut_with_features<A: Allocator + Copy>(
             Some(f) => f.view(),
             None => view,
         };
-        let cfg = build_cfg_info(&cur_view, &alloc)?;
+        let cfg = build_cfg_info(&cur_view, &alloc, wave_alloc)?;
         let Some(plan) = find_lut_plan(&cur_view, &cfg, enable_dotprod) else {
             break;
         };
@@ -1742,7 +1745,7 @@ struct DotProdPlan {
 /// Unwraps `Sext(i8_load)` or `Zext(i8_load)` (allowing 1 or 2 widening steps of the same kind).
 fn unwrap_i8_ext(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     val: u32,
     body: u32,
     want_op: Op,
@@ -1768,7 +1771,7 @@ fn unwrap_i8_ext(
 
 fn match_dot_product_term(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     term: u32,
     body: u32,
     acc_ty: Ty,
@@ -1814,7 +1817,7 @@ fn match_dot_product_term(
     None
 }
 
-fn find_dotprod_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Option<DotProdPlan> {
+fn find_dotprod_plan(view: &View<'_>, cfg: &CfgInfo<'_, impl Allocator>) -> Option<DotProdPlan> {
     for h in 1..view.blocks() {
         let Some(lp) = match_counted_loop(view, cfg, to_u32(h)) else {
             continue;
@@ -1927,9 +1930,11 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
     cursor += 1;
     let vtail_blk = if needs_vtail { to_u32(cursor) } else { NONE };
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut blk_map = super::scratch_vec(blocks, wave_alloc);
     for b in 0..blocks {
-        blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + extra_blocks) });
+        with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + extra_blocks) }) };
     }
     let orig_hdr_new = at(&blk_map, to_idx(plan.lp.header));
     let orig_exit_new = if is_single { at(&blk_map, to_idx(single_exit_old)) } else { NONE };
@@ -1943,7 +1948,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
     };
     let dot_id = ensure_intrinsic(&mut func, dot_name, &[v4i32, v16i8, v16i8], v4i32);
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -2161,6 +2166,8 @@ pub fn lower_dotprod_loops<A: Allocator + Copy>(
         });
     }
 
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut current: Option<Func<A>> = None;
     let mut dotprod_loops = 0u32;
 
@@ -2169,7 +2176,7 @@ pub fn lower_dotprod_loops<A: Allocator + Copy>(
             Some(f) => f.view(),
             None => view,
         };
-        let cfg = build_cfg_info(&cur_view, &alloc)?;
+        let cfg = build_cfg_info(&cur_view, &alloc, wave_alloc)?;
         let Some(plan) = find_dotprod_plan(&cur_view, &cfg) else {
             break;
         };
@@ -2290,7 +2297,7 @@ enum DiamondArg {
     Max,
 }
 
-struct DiamondRewrite<A: Allocator> {
+struct DiamondRewrite<'a> {
     merge_blk: u32,
     lhs: u32,
     rhs: u32,
@@ -2299,7 +2306,7 @@ struct DiamondRewrite<A: Allocator> {
     max_op: Op,
     need_min: bool,
     need_max: bool,
-    args: Vec<DiamondArg, A>,
+    args: crate::GuardedVec<'a, DiamondArg>,
 }
 
 /// Resolves a branch target `(blk, args_start, args_len)` through at most one empty trampoline
@@ -2332,12 +2339,12 @@ fn resolve_trampoline(
     Some((blk, args_start, args_len))
 }
 
-fn match_compare_swap_diamond<A: Allocator + Copy>(
+fn match_compare_swap_diamond<'a, A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
+    cfg: &CfgInfo<'_, A>,
     blk: u32,
-    alloc: A,
-) -> Option<DiamondRewrite<A>> {
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> Option<DiamondRewrite<'a>> {
     if to_idx(blk) >= view.blocks() {
         return None;
     }
@@ -2385,7 +2392,7 @@ fn match_compare_swap_diamond<A: Allocator + Copy>(
     if core::alloc::Layout::array::<DiamondArg>(t_n).is_err() {
         return None;
     }
-    let mut args: Vec<DiamondArg, A> = Vec::with_capacity_in(t_n, alloc);
+    let mut args = super::scratch_vec(t_n, wave_alloc);
     let mut need_min = false;
     let mut need_max = false;
     for (&tv, &fv) in true_args.iter().zip(false_args) {
@@ -2393,14 +2400,14 @@ fn match_compare_swap_diamond<A: Allocator + Copy>(
             if !cfg.cfg.dominates(*cfg.inst_block.get(to_idx(tv))?, blk) {
                 return None;
             }
-            args.push(DiamondArg::PassThrough(tv));
+            with alloc = wave_alloc { args.push(DiamondArg::PassThrough(tv)) };
         } else if let Some(op) = minmax_op(ord, tv, fv) {
             if op == min_op {
                 need_min = true;
-                args.push(DiamondArg::Min);
+                with alloc = wave_alloc { args.push(DiamondArg::Min) };
             } else {
                 need_max = true;
-                args.push(DiamondArg::Max);
+                with alloc = wave_alloc { args.push(DiamondArg::Max) };
             }
         } else {
             return None;
@@ -2442,14 +2449,11 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
         });
     }
 
-    let cfg = build_cfg_info(&view, &alloc)?;
+    let cfg = build_cfg_info(&view, &alloc, wave_alloc)?;
 
     // 1. Detect `Select(Icmp(ord, a, b), a, b)` / `Select(Icmp(ord, a, b), b, a)` rewrites.
-    let mut sel_rewrites: Vec<Option<SelectRewrite>, A> = filled(len, None, &alloc);
-    let mut sel_pairs = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<(u32, u32, bool)>| with alloc = wave_alloc { v.free() },
-    );
+    let mut sel_rewrites = super::scratch_filled(len, None::<SelectRewrite>, wave_alloc);
+    let mut sel_pairs = super::scratch_vec::<(u32, u32, bool)>(0, wave_alloc);
     for inst in 0..len {
         if view.op(inst) != Op::Select {
             continue;
@@ -2503,16 +2507,13 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
     }
 
     // 2. Detect conditional compare-and-swap CFG diamonds (`if a > b { swap(a, b) }`).
-    core::alloc::Layout::array::<Option<DiamondRewrite<A>>>(blocks).map_err(|_| {
-        SimplifyError::Refused { inst: 0, what: "sorting network block table too large" }
-    })?;
-    let mut diamond_rewrites = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<Option<DiamondRewrite<A>>>| with alloc = wave_alloc { v.free() },
-    );
+    let Ok(_) = core::alloc::Layout::array::<Option<DiamondRewrite<'_>>>(blocks) else {
+        return Err(SimplifyError::Refused { inst: 0, what: "sorting network block table too large" });
+    };
+    let mut diamond_rewrites = super::scratch_vec::<Option<DiamondRewrite<'_>>>(blocks, wave_alloc);
     let mut diamond_swaps = 0u32;
     for b in 0..blocks {
-        let plan = match_compare_swap_diamond(&view, &cfg, to_u32(b), alloc);
+        let plan = match_compare_swap_diamond(&view, &cfg, to_u32(b), wave_alloc);
         if plan.is_some() {
             diamond_swaps = diamond_swaps.saturating_add(1);
         }
@@ -2530,7 +2531,7 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
     let mut func = view.to_func_in(alloc);
     clear_func_code(&mut func);
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -2962,8 +2963,10 @@ fn match_crc_byte(view: &View<'_>, mut state: Value, replaced: &[u32]) -> Option
 pub fn lower_crc_unrolled<A: Allocator + Copy>(func: &mut Func<A>) -> bool {
     let view = func.view();
     let alloc = *func.allocator();
-    let mut plans = Vec::new_in(alloc);
-    let mut map = Vec::new_in(alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut plans = super::scratch_vec(0, wave_alloc);
+    let mut map = super::scratch_vec(0, wave_alloc);
     for i in 0..view.len() {
         if !matches!(view.op(i), Op::Xor | Op::Select) {
             continue;
@@ -2972,14 +2975,14 @@ pub fn lower_crc_unrolled<A: Allocator + Copy>(func: &mut Func<A>) -> bool {
             continue;
         };
         if map.is_empty() {
-            map = filled(view.len(), 0u32, &alloc);
+            map = super::scratch_filled(view.len(), 0u32, wave_alloc);
         }
         // Mark the end of each non-overlapping byte. Count the call itself plus
         // a zero byte or an existing operand. For i64 both arguments require
         // an instruction (trunc or zero), and the result requires a zext.
         let count = if view.ty(plan.acc) == Ty::I64 { 4 } else { 1 + u32::from(plan.byte.is_none()) };
         set_at(&mut map, i, count);
-        plans.push((i, plan));
+        with alloc = wave_alloc { plans.push((i, plan)) };
     }
     if plans.is_empty() {
         return false;
@@ -3089,7 +3092,7 @@ fn ordered_crc_header_args(iv_pos: usize, iv_val: EmitVal, crc_val: EmitVal) -> 
 #[inline]
 fn is_crc_lshr8(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     val: u32,
     crc_param: u32,
     body: u32,
@@ -3105,7 +3108,7 @@ fn is_crc_lshr8(
 /// Unwraps `Shl(idx, 2)` or `Mul(idx, 4)` (optionally wrapped in a single `Zext`).
 fn match_crc_table_scaled_idx(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     scaled_idx: u32,
     body: u32,
 ) -> Option<u32> {
@@ -3136,7 +3139,7 @@ fn match_crc_table_scaled_idx(
 /// `And(_, 0xff)` unless `masked_outside` is already true).
 fn is_crc_low8(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     val: u32,
     crc_param: u32,
     body: u32,
@@ -3174,7 +3177,7 @@ fn is_crc_low8(
 /// Traces a zero-extended byte value (optionally masked by `0xff`) to its non-volatile `Ty::I8` load.
 fn match_crc_byte_load_val(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     val: u32,
     body: u32,
 ) -> Option<usize> {
@@ -3211,7 +3214,7 @@ fn match_crc_byte_load_val(
 /// - `Zext(Trunc(I8, Xor(crc, Zext(b))))`
 fn match_crc_byte_xor_idx(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     idx: u32,
     crc_param: u32,
     body: u32,
@@ -3256,7 +3259,7 @@ fn match_crc_byte_xor_idx(
 /// returns `Some(len_i64)` so the fast path avoids `PtrAddr` completely (preserving provenance).
 fn match_ptr_end_len(
     view: &View<'_>,
-    cfg: &CfgInfo<impl Allocator>,
+    cfg: &CfgInfo<'_, impl Allocator>,
     p_init: u32,
     end_ptr: u32,
     preheader: u32,
@@ -3277,7 +3280,7 @@ fn match_ptr_end_len(
     }
 }
 
-fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Option<Crc32Plan> {
+fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<'_, impl Allocator>) -> Option<Crc32Plan> {
     for h in 1..view.blocks() {
         let header = to_u32(h);
         if view.block_kind(Block(header)) != BlockKind::Normal {
@@ -3883,13 +3886,15 @@ fn apply_crc32_plan<A: Allocator + Copy>(
     let verify_ieee_base = to_u32(insert_at + 3);
     let verify_cast_base = to_u32(insert_at + 10);
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut blk_map = super::scratch_vec(blocks, wave_alloc);
     for b in 0..blocks {
-        blk_map.push(if b < insert_at {
+        with alloc = wave_alloc { blk_map.push(if b < insert_at {
             to_u32(b)
         } else {
             to_u32(b + CRC32_EXTRA_BLOCKS)
-        });
+        }) };
     }
     let orig_hdr_new = at(&blk_map, to_idx(plan.header));
     let orig_exit_new = if single_exit_old != NONE {
@@ -3906,7 +3911,7 @@ fn apply_crc32_plan<A: Allocator + Copy>(
     let crc32cb_id = ensure_intrinsic(&mut func, A64_CRC32CB_INTRINSIC, &[Ty::I32, Ty::I32], Ty::I32);
     let crc32cx_id = ensure_intrinsic(&mut func, A64_CRC32CX_INTRINSIC, &[Ty::I32, Ty::I64], Ty::I32);
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let mut promoted_crc = NONE;
 
@@ -4134,6 +4139,8 @@ pub fn lower_crc32_table_loops<A: Allocator + Copy>(
         });
     }
 
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut current: Option<Func<A>> = None;
     let mut crc32_loops = 0u32;
 
@@ -4142,7 +4149,7 @@ pub fn lower_crc32_table_loops<A: Allocator + Copy>(
             Some(f) => f.view(),
             None => view,
         };
-        let cfg = build_cfg_info(&cur_view, &alloc)?;
+        let cfg = build_cfg_info(&cur_view, &alloc, wave_alloc)?;
         let Some(plan) = find_crc32_table_loop(&cur_view, &cfg) else {
             break;
         };
@@ -4256,8 +4263,8 @@ mod tests {
     fn has_intrinsic(view: &View<'_>, name: &str) -> bool {
         let want = name.as_bytes();
         view.intrinsics.iter().any(|rec| {
-            let start = rec.name_first as usize;
-            let end = start + rec.name_len as usize;
+            let start = to_idx(rec.name_first);
+            let end = start + to_idx(rec.name_len);
             view.names.get(start..end) == Some(want)
         })
     }
@@ -4269,12 +4276,12 @@ mod tests {
                 if view.op(i) != Op::TargetIntrinsic {
                     return false;
                 }
-                let id = view.extra[view.data[i] as usize] as usize;
+                let id = to_idx(view.extra[to_idx(view.data[i])]);
                 let Some(rec) = view.intrinsics.get(id) else {
                     return false;
                 };
-                let start = rec.name_first as usize;
-                let end = start + rec.name_len as usize;
+                let start = to_idx(rec.name_first);
+                let end = start + to_idx(rec.name_len);
                 view.names.get(start..end) == Some(want)
             })
             .count()
@@ -4539,9 +4546,9 @@ mod tests {
         );
 
         let vals = [-100i32, -1i32, 0i32, 42i32];
-        let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(x as u32)));
+        let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(u32::from_ne_bytes(x.to_ne_bytes()))));
         for perm in all_24_perms_4() {
-            let args = perm.map(|idx| Val::Int(u128::from(vals[idx] as u32)));
+            let args = perm.map(|idx| Val::Int(u128::from(u32::from_ne_bytes(vals[idx].to_ne_bytes()))));
             let r_orig = eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap();
             let r_opt = eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap();
             assert_eq!(r_orig, r_opt);
@@ -4602,9 +4609,9 @@ mod tests {
         );
 
         let vals = [-500i32, -7i32, 13i32, 999i32];
-        let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(x as u32)));
+        let want: [Val; 4] = vals.map(|x| Val::Int(u128::from(u32::from_ne_bytes(x.to_ne_bytes()))));
         for perm in all_24_perms_4() {
-            let args = perm.map(|idx| Val::Int(u128::from(vals[idx] as u32)));
+            let args = perm.map(|idx| Val::Int(u128::from(u32::from_ne_bytes(vals[idx].to_ne_bytes()))));
             let r_orig = eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap();
             let r_opt = eval::run_in(out.func.view(), &args, 10_000, TestHeap).unwrap();
             assert_eq!(r_orig, r_opt);
@@ -4620,9 +4627,9 @@ mod tests {
         let f4 = emit_sort4_network(Ty::I32, true, TestHeap).unwrap();
         verify(f4.view()).unwrap();
         let vals4 = [-20i32, -1i32, 7i32, 100i32];
-        let want4: [Val; 4] = vals4.map(|x| Val::Int(u128::from(x as u32)));
+        let want4: [Val; 4] = vals4.map(|x| Val::Int(u128::from(u32::from_ne_bytes(x.to_ne_bytes()))));
         for perm in all_24_perms_4() {
-            let args = perm.map(|idx| Val::Int(u128::from(vals4[idx] as u32)));
+            let args = perm.map(|idx| Val::Int(u128::from(u32::from_ne_bytes(vals4[idx].to_ne_bytes()))));
             match eval::run_in(f4.view(), &args, 10_000, TestHeap).unwrap() {
                 Outcome::Returned(r) => assert_eq!(r.as_slice(), &want4),
                 other => panic!("unexpected outcome: {other:?}"),
@@ -4639,7 +4646,7 @@ mod tests {
             for k in 0..8 {
                 let bit = (bits >> k) & 1;
                 args[k] = Val::Int(u128::from(bit));
-                ones += bit as usize;
+                ones += to_idx(bit);
             }
             let mut want = [Val::Int(0); 8];
             for k in (8 - ones)..8 {
@@ -4818,26 +4825,26 @@ mod tests {
             let v16i8 = Ty::vector(Scalar::I8, 16).unwrap();
             let vloop_blk = (0..v.blocks())
                 .find(|&b| {
-                    v.block(Block(b as u32))
+                    v.block(Block(to_u32(b)))
                         .filter(|&i| v.op(i) == Op::TargetIntrinsic)
                         .count()
                         == 4
                 })
                 .expect("expected 4x-unrolled vloop block");
-            let range = v.block(Block(vloop_blk as u32));
+            let range = v.block(Block(to_u32(vloop_blk)));
             let first_load = range
                 .clone()
                 .find(|&i| v.op(i) == Op::Load && Ty(v.tys[i]) == v16i8)
                 .expect("expected vector load in vloop");
 
-            let load_base = v.extra[v.data[first_load] as usize];
+            let load_base = v.extra[to_idx(v.data[first_load])];
             for u in 0..4usize {
                 let li = first_load + u;
                 assert_eq!(v.op(li), Op::Load, "lane {u} must be grouped load (mask={mask})");
                 assert_eq!(Ty(v.tys[li]), v16i8);
-                let lat = v.data[li] as usize;
+                let lat = to_idx(v.data[li]);
                 assert_eq!(v.extra[lat], load_base, "all 4 loads must share psrc for ldp pairing");
-                assert_eq!(v.extra[lat + 1] as i32, (u * 16) as i32);
+                assert_eq!(v.extra[lat + 1], to_u32(u * 16));
             }
             for u in 0..4usize {
                 let mi = first_load + 4 + u;
@@ -4850,13 +4857,13 @@ mod tests {
                 assert_eq!(Ty(v.tys[ti]), v16i8);
             }
             let first_store = first_load + 12;
-            let store_base = v.extra[v.data[first_store] as usize + 1];
+            let store_base = v.extra[to_idx(v.data[first_store]) + 1];
             for u in 0..4usize {
                 let si = first_store + u;
                 assert_eq!(v.op(si), Op::Store, "lane {u} must be grouped store (mask={mask})");
-                let sat = v.data[si] as usize;
+                let sat = to_idx(v.data[si]);
                 assert_eq!(v.extra[sat + 1], store_base, "all 4 stores must share pdst for stp pairing");
-                assert_eq!(v.extra[sat + 2] as i32, (u * 16) as i32);
+                assert_eq!(v.extra[sat + 2], to_u32(u * 16));
             }
         }
     }
@@ -5109,7 +5116,7 @@ mod tests {
     fn make_reflected_crc32_table(poly: u32) -> [u32; 256] {
         let mut table = [0u32; 256];
         for i in 0..256usize {
-            let mut c = i as u32;
+            let mut c = to_u32(i);
             for _ in 0..8 {
                 if (c & 1) != 0 {
                     c = (c >> 1) ^ poly;
@@ -5125,7 +5132,7 @@ mod tests {
     fn ref_crc32_with_table(bytes: &[u8], table: &[u32; 256]) -> u32 {
         let mut crc = 0xffff_ffffu32;
         for &b in bytes {
-            let idx = ((crc as u8) ^ b) as usize;
+            let idx = usize::from(crc.to_le_bytes()[0] ^ b);
             crc = table[idx] ^ (crc >> 8);
         }
         !crc
@@ -5159,12 +5166,9 @@ mod tests {
     }
 
     fn eval_crc32_func(callee: View<'_>, bytes: &[u8], align_off: usize) -> u32 {
-    let wave_allocator = blaze_own::Erased::new(TestHeap);
-    let wave_alloc = wave_allocator.handle();
-        let mut padded = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(align_off + bytes.len().max(1)) },
-            move |v: blaze_own::cap::Vec<u8>| with alloc = wave_alloc { v.free() },
-        );
+        let wave_allocator = blaze_own::Erased::new(TestHeap);
+        let wave_alloc = wave_allocator.handle();
+        let mut padded = super::super::scratch_vec::<u8>(align_off + bytes.len().max(1), wave_alloc);
         for _ in 0..align_off {
             with alloc = wave_alloc { padded.push(0xAA) };
         }
@@ -5180,9 +5184,9 @@ mod tests {
         b.begin(entry);
         let data_ref = b.data(&padded, 3, &[]);
         let base_ptr = b.data_addr(data_ref);
-        let off_v = b.iconst(Ty::I64, align_off as u128);
+        let off_v = b.iconst(Ty::I64, u128::try_from(align_off).unwrap());
         let slice_ptr = b.ptr_add(Flags::NONE, base_ptr, off_v);
-        let len_v = b.iconst(Ty::I64, bytes.len() as u128);
+        let len_v = b.iconst(Ty::I64, u128::try_from(bytes.len()).unwrap());
         let callee_sig = b.sig(
             Conv::C,
             Variadic::No,
@@ -5206,7 +5210,7 @@ mod tests {
         .unwrap();
         match outcome {
             Outcome::Returned(vals) => match vals.as_slice() {
-                [Val::Int(v)] => (*v & 0xffff_ffff) as u32,
+                [Val::Int(v)] => u32::try_from(*v & 0xffff_ffff).unwrap(),
                 other => panic!("unexpected return values: {other:?}"),
             },
             other => panic!("unexpected eval outcome: {other:?}"),
@@ -5346,7 +5350,7 @@ mod tests {
         let ieee_table = make_reflected_crc32_table(0xEDB8_8320);
         let mut payload = [0u8; 131];
         for (i, slot) in payload.iter_mut().enumerate() {
-            *slot = ((i * 73 + 19) ^ (i >> 1)) as u8;
+            *slot = ((i * 73 + 19) ^ (i >> 1)).to_le_bytes()[0];
         }
         let lengths = [0usize, 1, 7, 8, 63, 64, 65, 95, 96, 97, 131];
         let offsets = [0usize, 1, 3, 7];
@@ -5388,7 +5392,7 @@ mod tests {
         let cast_table = make_reflected_crc32_table(0x82F6_3B78);
         let mut payload = [0u8; 100];
         for (i, slot) in payload.iter_mut().enumerate() {
-            *slot = ((i * 131 + 7) & 0xff) as u8;
+            *slot = ((i * 131 + 7) & 0xff).to_le_bytes()[0];
         }
         let orig = build_crc32_single_block_br(false, &crc_table_bytes(&cast_table), false);
         let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
@@ -5421,7 +5425,7 @@ mod tests {
         // First byte `0x00` with initial `crc = 0xffff_ffff` hits `idx = 0xff ^ 0x00 = 255` immediately!
         let mut payload = [0u8; 128];
         for (i, slot) in payload.iter_mut().enumerate() {
-            *slot = (i * 17) as u8;
+            *slot = (i * 17).to_le_bytes()[0];
         }
         let orig = build_crc32_single_block_br(false, &crc_table_bytes(&tampered), false);
         let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();

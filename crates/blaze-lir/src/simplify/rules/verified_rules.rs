@@ -406,7 +406,7 @@ const _: () = {
         let mut slot = 0usize;
         let mut name = r.name.as_bytes();
         while let [byte, rest @ ..] = name {
-            slot = (slot * 31 + *byte as usize) % seen.len();
+            slot = (slot * 31 + super::rule_data::byte_to_usize(*byte)) % seen.len();
             name = rest;
         }
         let (_, bucket) = seen.split_at_mut(slot);
@@ -1160,7 +1160,7 @@ mod tests {
         // 4. `add_nuw_zero`: add_nuw(v, 0) -> v
         let eight = b.iconst(Ty::I64, 8);
         let mul8 = b.binary(Op::Mul, Flags::NONE, x, eight);
-        let mask = b.iconst(Ty::I64, (!0u64 << 3) as u128);
+        let mask = b.iconst(Ty::I64, u128::from(!0u64 << 3));
         let masked = b.binary(Op::And, Flags::NONE, mul8, mask);
         let ny = b.unary(Op::Not, Flags::NONE, y);
         let lhs_and = b.binary(Op::And, Flags::NONE, masked, y);

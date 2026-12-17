@@ -731,7 +731,7 @@ fn lower_block_inner<'a>(
             }
             CertOp::Select => {
                 let ty = cert_ty(view, inst)?;
-                let _ = lower_ty(ty)?;
+                lower_ty(ty)?;
                 let mut ops = view.operands(inst);
                 let cond = ctx.lookup(ops.value().index(), inst)?;
                 let then_val = ctx.lookup(ops.value().index(), inst)?;
@@ -745,7 +745,7 @@ fn lower_block_inner<'a>(
             }
             CertOp::Freeze => {
                 let ty = cert_ty(view, inst)?;
-                let _ = lower_ty(ty)?;
+                lower_ty(ty)?;
                 let mut ops = view.operands(inst);
                 let val = ctx.lookup(ops.value().index(), inst)?;
                 ctx.bind(inst, val);
@@ -1800,7 +1800,7 @@ fn lower_bv_block_prefix<'a, 'b>(
             CertOp::Select => {
                 ctx.bump_node()?;
                 let ty = cert_ty(view, inst)?;
-                let _ = lower_bv_ty(ty)?;
+                lower_bv_ty(ty)?;
                 let mut ops = view.operands(inst);
                 let BvVal::Bool(cond) = ctx.lookup(ops.value().index(), inst)? else {
                     return Err(CertLowerError::MalformedIr {
@@ -1819,7 +1819,7 @@ fn lower_bv_block_prefix<'a, 'b>(
             }
             CertOp::Freeze => {
                 let ty = cert_ty(view, inst)?;
-                let _ = lower_bv_ty(ty)?;
+                lower_bv_ty(ty)?;
                 let mut ops = view.operands(inst);
                 let val = ctx.lookup(ops.value().index(), inst)?;
                 ctx.bind(inst, val);
@@ -1912,7 +1912,7 @@ fn lower_bv_block_inner<'a, 'b>(
             let mut ops = view.operands(inst);
             let scrut_val = ops.value();
             let scrut_ty = view.ty(scrut_val);
-            let _ = lower_bv_ty(scrut_ty)?;
+            lower_bv_ty(scrut_ty)?;
             let scrut_width = scrut_ty.bits(view.head.ptr_bits);
             let scrut = ctx.lookup(scrut_val.index(), inst)?;
             let default_target = ops.target();
@@ -2270,7 +2270,7 @@ fn lower_bv_convert<'a, 'b>(
     let dst_ty = lower_bv_ty(cert_ty(view, inst)?)?;
     let mut ops = view.operands(inst);
     let src_v = ops.value();
-    let _ = lower_bv_ty(view.ty(src_v))?;
+    lower_bv_ty(view.ty(src_v))?;
     let src = ctx.lookup(src_v.index(), inst)?;
 
     match (op, src, dst_ty) {
@@ -2579,7 +2579,7 @@ fn detect_osr_aux(
     };
 
     let mut a_ops = after.operands(al.hdr_br_inst);
-    let _ = a_ops.value();
+    a_ops.value();
     let a_then = a_ops.target();
     let a_else = a_ops.target();
     let a_back = if al.back_is_then { a_then } else { a_else };
@@ -2607,7 +2607,7 @@ fn detect_osr_aux(
     }
 
     let mut b_ops = before.operands(bl.hdr_br_inst);
-    let _ = b_ops.value();
+    b_ops.value();
     let b_then = b_ops.target();
     let b_else = b_ops.target();
     let b_back = if bl.back_is_then { b_then } else { b_else };
@@ -3524,19 +3524,19 @@ mod tests {
         body: impl FnOnce(&mut Builder<TestHeap, Full>, &[Value]),
     ) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let mut sig_params: blaze_own::Vec<Param, TestHeap> =
-            blaze_own::Vec::with_capacity_in(params.len(), TestHeap);
+        let allocator = Erased::new(TestHeap);
+        let alloc = allocator.handle();
+        let mut sig_params = crate::simplify::scratch_vec(params.len(), alloc);
         for &ty in params {
-            sig_params.push(Param::of(ty));
+            with alloc = alloc { sig_params.push(Param::of(ty)) };
         }
         let sig = b.sig(Conv::C, Variadic::No, &sig_params, &[Param::of(ret)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
-        let mut pvals: blaze_own::Vec<Value, TestHeap> =
-            blaze_own::Vec::with_capacity_in(params.len(), TestHeap);
+        let mut pvals = crate::simplify::scratch_vec(params.len(), alloc);
         for &ty in params {
-            pvals.push(b.param(ty));
+            with alloc = alloc { pvals.push(b.param(ty)) };
         }
         body(&mut b, &pvals);
         b.finish_checked().expect("valid LIR test function")

@@ -79,12 +79,14 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         });
     }
 
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     // Backward propagation also needs edges from unreachable blocks.
     let cfg = CfgAnalysis::build(&view, alloc);
     let all_preds = AllPreds::from_cfg(&cfg, alloc);
 
     // Step 1: Seed cold blocks (entry block `0` is never cold).
-    let mut cold = filled(blocks, false, &alloc);
+    let mut cold = super::scratch_filled(blocks, false, wave_alloc);
     for b in 1..blocks {
         let blk = Block(u32_of(b));
         let kind = view.block_kind(blk);
@@ -170,9 +172,9 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
     // Step 2: Retire each cold block once. A nonempty row becomes entirely cold
     // exactly when its last neighbor retires. Forward propagation, like cfg.preds,
     // counts only reachable predecessors. Backward propagation counts every successor.
-    let mut remaining_preds = filled(blocks, 0usize, &alloc);
-    let mut remaining_succs = filled(blocks, 0usize, &alloc);
-    let mut pending = Vec::with_capacity_in(blocks, alloc);
+    let mut remaining_preds = super::scratch_filled(blocks, 0usize, wave_alloc);
+    let mut remaining_succs = super::scratch_filled(blocks, 0usize, wave_alloc);
+    let mut pending = super::scratch_vec(blocks, wave_alloc);
     for b in 1..blocks {
         set_at(&mut remaining_preds, b, cfg.preds(u32_of(b)).len());
         set_at(&mut remaining_succs, b, cfg.succs(u32_of(b)).len());
@@ -208,7 +210,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
     // If that order is not dominator-respecting (every reachable non-entry block must have at
     // least one reachable predecessor placed strictly earlier), fall back to hot-first DFS RPO
     // so downstream linear-interval register allocation and back-edge analyses remain sound.
-    let mut order: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut order = super::scratch_vec(blocks, wave_alloc);
     for b in 0..blocks {
         if !at(&cold, b, false) {
             order.push(b);
@@ -222,15 +224,15 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         }
     }
     if !is_order_dominator_valid(&cfg, &order, alloc) {
-        order = compute_hot_first_rpo(&cfg, &cold, alloc);
+        order = compute_hot_first_rpo(&cfg, &cold, wave_alloc);
     }
     let mut out_is_cold: Vec<bool, A> = Vec::with_capacity_in(blocks, alloc);
     for &old_b in order.iter() {
         out_is_cold.push(at(&cold, old_b, false));
     }
 
-    let mut new_block = filled(blocks, NONE, &alloc);
-    let mut new_inst = filled(len, NONE, &alloc);
+    let mut new_block = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut new_inst = super::scratch_filled(len, NONE, wave_alloc);
     let mut next_inst = 0u32;
     let mut blocks_sunk = 0u32;
     let mut any_change = false;
@@ -289,7 +291,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         };
         func.block_kinds.push(kind.to_byte());
         for inst in view.block(old_blk) {
-            let _ = copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
+            copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
         }
     }
 
@@ -320,7 +322,9 @@ fn is_order_dominator_valid<A: Allocator + Copy>(
     if order.first().copied() != Some(0) || order.len() != blocks {
         return false;
     }
-    let mut seen = filled(blocks, false, &alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut seen = super::scratch_filled(blocks, false, wave_alloc);
     for (p, &b) in order.iter().enumerate() {
         if at(&seen, b, true) || cfg.is_reachable(u32_of(b)) != (p < cfg.rpo.len()) {
             return false;
@@ -340,15 +344,13 @@ fn is_order_dominator_valid<A: Allocator + Copy>(
 /// Cold successors are explored first in post-order so they land last in RPO while strictly
 /// preserving dominator-before-dominated ordering for all reachable blocks (and any unreachable
 /// components appended at the tail).
-fn compute_hot_first_rpo<A: Allocator + Copy>(
+fn compute_hot_first_rpo<'a, A: Allocator + Copy>(
     cfg: &CfgAnalysis<A>,
     is_cold: &[bool],
-    alloc: A,
-) -> Vec<usize, A> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: blaze_own::Alloc<'a>,
+) -> crate::GuardedVec<'a, usize> {
     let blocks = cfg.blocks;
-    let mut visited = filled(blocks, false, &alloc);
+    let mut visited = super::scratch_filled(blocks, false, wave_alloc);
     let mut post = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
         move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
@@ -357,7 +359,7 @@ fn compute_hot_first_rpo<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
         move |v: blaze_own::cap::Vec<(usize, usize, bool)>| with alloc = wave_alloc { v.free() },
     );
-    let mut rpo: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut rpo = super::scratch_vec(blocks, wave_alloc);
 
     for root in 0..blocks {
         if at(&visited, root, true) {
@@ -409,7 +411,7 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
     }
 
     let cfg = CfgAnalysis::build(&view, alloc);
-    let mut is_cold = filled(blocks, false, &alloc);
+    let mut is_cold = super::scratch_filled(blocks, false, wave_alloc);
     let mut identity = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
         move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
@@ -426,9 +428,9 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
         return Ok(None);
     }
 
-    let order = compute_hot_first_rpo(&cfg, &is_cold, alloc);
-    let mut new_block = filled(blocks, NONE, &alloc);
-    let mut new_inst = filled(len, NONE, &alloc);
+    let order = compute_hot_first_rpo(&cfg, &is_cold, wave_alloc);
+    let mut new_block = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut new_inst = super::scratch_filled(len, NONE, wave_alloc);
     let mut old_inst_of_new: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
     let mut next_inst = 0u32;
     for (new_b, &old_b) in order.iter().enumerate() {
@@ -456,7 +458,7 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
         let old_blk = Block(u32_of(old_b));
         func.block_kinds.push(view.block_kind(old_blk).to_byte());
         for inst in view.block(old_blk) {
-            let _ = copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
+            copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
         }
     }
 
@@ -712,7 +714,8 @@ mod tests {
             }
         }, TestHeap);
         assert!(!is_order_dominator_valid(&cfg, &[0, 1, 2, 3], TestHeap));
-        let order = compute_hot_first_rpo(&cfg, &[false; 4], TestHeap);
+        let scratch = blaze_own::Erased::new(TestHeap);
+        let order = compute_hot_first_rpo(&cfg, &[false; 4], scratch.handle());
         assert_eq!(order.as_slice(), &[0, 3, 2, 1]);
         assert!(is_order_dominator_valid(&cfg, &order, TestHeap));
     }

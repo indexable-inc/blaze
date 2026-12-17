@@ -74,6 +74,17 @@ pub enum AddrSpace {
 }
 
 impl AddrSpace {
+    pub(crate) const fn to_bits(self) -> u16 {
+        match self {
+            Self::Generic => 0,
+            Self::Global => 1,
+            Self::Shared => 2,
+            Self::Constant => 3,
+            Self::Local => 4,
+            Self::Param => 5,
+        }
+    }
+
     pub const ALL: [AddrSpace; 6] = [
         AddrSpace::Generic,
         AddrSpace::Global,
@@ -120,6 +131,11 @@ pub enum Form {
     Compound,
 }
 
+const fn widen(bits: u16) -> u32 {
+    let [a, b] = bits.to_le_bytes();
+    u32::from_le_bytes([a, b, 0, 0])
+}
+
 const COMPOUND: u16 = 1 << 15;
 const ELEM_MASK: u16 = 0xf;
 const FORM_SHIFT: u16 = 4;
@@ -159,6 +175,26 @@ pub(crate) struct FloatFormat {
 }
 
 impl Scalar {
+    pub(crate) const fn to_bits(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::I1 => 1,
+            Self::I8 => 2,
+            Self::I16 => 3,
+            Self::I32 => 4,
+            Self::I64 => 5,
+            Self::I128 => 6,
+            Self::F16 => 7,
+            Self::F32 => 8,
+            Self::F64 => 9,
+            Self::F128 => 10,
+            Self::Ptr => 11,
+            Self::Tex2d => 12,
+            Self::Sampler => 13,
+            Self::Tlas => 14,
+        }
+    }
+
     pub const ALL: [Scalar; 15] = [
         Scalar::None,
         Scalar::I1,
@@ -292,12 +328,12 @@ impl Ty {
     pub const TLAS: Ty = Ty::scalar(Scalar::Tlas);
 
     pub const fn scalar(scalar: Scalar) -> Ty {
-        Ty(scalar as u16)
+        Ty(scalar.to_bits())
     }
 
     /// A scalar pointer in `space` (`Ty::ptr_in(AddrSpace::Generic) == Ty::PTR`).
     pub const fn ptr_in(space: AddrSpace) -> Ty {
-        Ty((Scalar::Ptr as u16) | ((space as u16) << ADDR_SPACE_SHIFT))
+        Ty(Scalar::Ptr.to_bits() | (space.to_bits() << ADDR_SPACE_SHIFT))
     }
 
     /// This pointer type (scalar, vector, or scalable vector of pointers) moved to `space`;
@@ -306,7 +342,7 @@ impl Ty {
         if self.0 & COMPOUND != 0 || !matches!(self.elem(), Scalar::Ptr) {
             return None;
         }
-        Some(Ty((self.0 & !ADDR_SPACE_FIELD) | ((space as u16) << ADDR_SPACE_SHIFT)))
+        Some(Ty((self.0 & !ADDR_SPACE_FIELD) | (space.to_bits() << ADDR_SPACE_SHIFT)))
     }
 
     /// The address space of a pointer type (`AddrSpace::Generic` for generic pointers and
@@ -351,16 +387,16 @@ impl Ty {
             return None;
         }
         let log2 = lanes.trailing_zeros();
-        if log2 > LANES_MASK as u32 || lanes * elem.bits(64) > VECTOR_BITS {
+        if log2 > widen(LANES_MASK) || lanes * elem.bits(64) > VECTOR_BITS {
             return None;
         }
         let [lo, hi, ..] = log2.to_le_bytes();
-        Some(Ty(elem as u16 | (form << FORM_SHIFT) | (u16::from_le_bytes([lo, hi]) << LANES_SHIFT)))
+        Some(Ty(elem.to_bits() | (form << FORM_SHIFT) | (u16::from_le_bytes([lo, hi]) << LANES_SHIFT)))
     }
 
     /// The compound type of row `row` of the function's `compounds` table.
     pub const fn compound(row: u32) -> Option<Ty> {
-        match row < COMPOUND as u32 {
+        match row < widen(COMPOUND) {
             true => {
                 let [lo, hi, ..] = row.to_le_bytes();
                 Some(Ty(COMPOUND | u16::from_le_bytes([lo, hi])))
@@ -431,7 +467,7 @@ impl Ty {
     /// The row of a compound type in its function's `compounds` table.
     pub const fn compound_row(self) -> Option<u32> {
         match self.0 & COMPOUND != 0 {
-            true => Some((self.0 & !COMPOUND) as u32),
+            true => Some(widen(self.0 & !COMPOUND)),
             false => None,
         }
     }
@@ -482,9 +518,9 @@ impl Ty {
     pub const fn with_elem(self, elem: Scalar) -> Ty {
         let keep_as = if matches!(elem, Scalar::Ptr) { self.0 & ADDR_SPACE_FIELD } else { 0 };
         match self.form() {
-            Form::Scalar => Ty((elem as u16) | keep_as),
+            Form::Scalar => Ty(elem.to_bits() | keep_as),
             Form::Vector | Form::Scalable => {
-                Ty((self.0 & !(ELEM_MASK | ADDR_SPACE_FIELD)) | (elem as u16) | keep_as)
+                Ty((self.0 & !(ELEM_MASK | ADDR_SPACE_FIELD)) | elem.to_bits() | keep_as)
             }
             Form::Compound => self,
         }
@@ -508,7 +544,11 @@ impl Ty {
                 Scalar::I128 | Scalar::F128 => Some(16),
                 Scalar::Ptr => {
                     let bytes = ptr_bits / 8;
-                    if bytes == 4 || bytes == 8 { Some(bytes as i64) } else { None }
+                    match bytes {
+                        4 => Some(4),
+                        8 => Some(8),
+                        _ => None,
+                    }
                 }
                 Scalar::None | Scalar::I1 | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
             },
@@ -539,7 +579,8 @@ const _: () = {
             assert!(format.bits == scalar.bits(64));
         }
         if let Some(bytes) = Ty::scalar(scalar).small_copy_bytes(64) {
-            assert!(bytes * 8 == scalar.bits(64) as i64);
+            let [a, b, c, d] = scalar.bits(64).to_le_bytes();
+            assert!(bytes * 8 == i64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]));
         }
         i += 1;
     }

@@ -133,12 +133,12 @@ impl Flags {
 
     /// These flags with `ordering` in the ordering field.
     pub const fn with_ordering(self, ordering: Ordering) -> Flags {
-        Flags((self.0 & !0x7) | ordering as u8)
+        Flags((self.0 & !0x7) | ordering.to_byte())
     }
 
     /// These flags with `ordering` in a `Cmpxchg`'s failure field.
     pub const fn with_failure(self, ordering: Ordering) -> Flags {
-        Flags((self.0 & !(0x7 << 3)) | ((ordering as u8) << 3))
+        Flags((self.0 & !(0x7 << 3)) | ((ordering.to_byte()) << 3))
     }
 }
 
@@ -175,6 +175,16 @@ pub enum Ordering {
 }
 
 impl Ordering {
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Self::SeqCst => 0,
+            Self::Relaxed => 1,
+            Self::Acquire => 2,
+            Self::Release => 3,
+            Self::AcqRel => 4,
+        }
+    }
+
     pub const ALL: [Ordering; 5] =
         [Ordering::SeqCst, Ordering::Relaxed, Ordering::Acquire, Ordering::Release, Ordering::AcqRel];
 
@@ -253,12 +263,23 @@ impl IntCond {
 
     /// Compact predicate code used by value numbering.
     pub const fn byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Ult => 2,
+            Self::Ule => 3,
+            Self::Ugt => 4,
+            Self::Uge => 5,
+            Self::Slt => 6,
+            Self::Sle => 7,
+            Self::Sgt => 8,
+            Self::Sge => 9,
+        }
     }
 
     /// First operand word of an integer comparison.
     pub const fn word(self) -> u32 {
-        self.byte() as u32
+        u32::from_le_bytes([self.byte(), 0, 0, 0])
     }
 
     /// The comparison that produces the opposite truth value.
@@ -353,6 +374,27 @@ pub enum FloatCond {
 }
 
 impl FloatCond {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::False => 0,
+            Self::Oeq => 1,
+            Self::Ogt => 2,
+            Self::Oge => 3,
+            Self::Olt => 4,
+            Self::Ole => 5,
+            Self::One => 6,
+            Self::Ord => 7,
+            Self::Uno => 8,
+            Self::Ueq => 9,
+            Self::Ugt => 10,
+            Self::Uge => 11,
+            Self::Ult => 12,
+            Self::Ule => 13,
+            Self::Une => 14,
+            Self::True => 15,
+        }
+    }
+
     pub const ALL: [FloatCond; 16] = [
         FloatCond::False,
         FloatCond::Oeq,
@@ -439,6 +481,22 @@ pub enum AtomicRmw {
 }
 
 impl AtomicRmw {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::Xchg => 0,
+            Self::Add => 1,
+            Self::Sub => 2,
+            Self::And => 3,
+            Self::Nand => 4,
+            Self::Or => 5,
+            Self::Xor => 6,
+            Self::Max => 7,
+            Self::Min => 8,
+            Self::Umax => 9,
+            Self::Umin => 10,
+        }
+    }
+
     pub const ALL: [AtomicRmw; 11] = [
         AtomicRmw::Xchg,
         AtomicRmw::Add,
@@ -544,6 +602,31 @@ const M: FlagKind = FlagKind::Meaning;
 const H: FlagKind = FlagKind::Hint;
 
 impl FlagClass {
+    pub(crate) const fn schema_code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Wrap => 1,
+            Self::Neg => 2,
+            Self::Div => 3,
+            Self::Rem => 4,
+            Self::Or => 5,
+            Self::Shl => 6,
+            Self::Shr => 7,
+            Self::Count => 8,
+            Self::Cvt => 9,
+            Self::Float => 10,
+            Self::PtrAdd => 11,
+            Self::Mem => 12,
+            Self::Bulk => 13,
+            Self::Atomic => 14,
+            Self::Cmpxchg => 15,
+            Self::Fence => 16,
+            Self::Br => 17,
+            Self::Select => 18,
+            Self::Call => 19,
+        }
+    }
+
     /// The single bits of the class, in the order the text form writes them. The ordering
     /// fields of `Atomic`, `Cmpxchg` and `Fence` are not among them ([`FlagClass::orderings`]).
     pub const fn named(self) -> &'static [Named] {
@@ -650,7 +733,9 @@ impl FlagClass {
         while let [(bit, _, flag_kind), rest @ ..] = named {
             let wanted = match kind {
                 None => true,
-                Some(kind) => kind as u8 == *flag_kind as u8,
+                Some(FlagKind::Promise) => matches!(*flag_kind, FlagKind::Promise),
+                Some(FlagKind::Meaning) => matches!(*flag_kind, FlagKind::Meaning),
+                Some(FlagKind::Hint) => matches!(*flag_kind, FlagKind::Hint),
             };
             if wanted {
                 mask |= bit.0;

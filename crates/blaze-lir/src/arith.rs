@@ -17,49 +17,149 @@ pub(crate) mod float;
 
 // Add the rounding bit after division so even the maximum numerator fits.
 pub(crate) const fn ceil_div_u32(n: u32, d: u32) -> u32 {
-    n / d + (n % d != 0) as u32
+    n / d + if n % d != 0 { 1 } else { 0 }
 }
 
 pub(crate) const fn ceil_div_usize(n: usize, d: usize) -> usize {
-    n / d + (n % d != 0) as usize
+    n / d + if n % d != 0 { 1 } else { 0 }
 }
 
-// Group the rejected operations by evaluator. Each dispatch still has to account for every
-// opcode, including new ones, without repeating the entire set of unrelated operations.
-macro_rules! int_binary {
-    () => {(
-        Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And
-        | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi
-        | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
-        | Op::Umax | Op::Smin | Op::Smax
-    )};
+enum IntBinary {
+    Add,
+    Sub,
+    Mul,
+    Udiv,
+    Sdiv,
+    Urem,
+    Srem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Lshr,
+    Ashr,
+    Rotl,
+    Rotr,
+    Umulhi,
+    Smulhi,
+    UaddSat,
+    SaddSat,
+    UsubSat,
+    SsubSat,
+    Umin,
+    Umax,
+    Smin,
+    Smax,
 }
 
-macro_rules! int_unary {
-    () => {(
-        Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
-    )};
+enum IntUnary {
+    Neg,
+    Not,
+    Clz,
+    Ctz,
+    Popcnt,
+    Bswap,
+    Bitrev,
 }
 
-macro_rules! int_overflow {
-    () => {(
-        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-        | Op::UmulOverflow | Op::SmulOverflow
-    )};
+enum IntOverflow {
+    UaddOverflow,
+    SaddOverflow,
+    UsubOverflow,
+    SsubOverflow,
+    UmulOverflow,
+    SmulOverflow,
 }
 
-macro_rules! float_ops {
-    () => {(
-        Op::Fconst | Op::FconstWide | Op::Fcmp | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv
-        | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign
-        | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest
-        | Op::Fround | Op::Fma | Op::Fmuladd | Op::Fpext | Op::Fptrunc | Op::FptoUi
-        | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
-    )};
+enum IntConvert {
+    Sext,
+    Zext,
+    Trunc,
 }
 
-macro_rules! other_ops {
-    () => {(
+enum Arithmetic {
+    Binary(IntBinary),
+    Unary(IntUnary),
+    Overflow(IntOverflow),
+    Convert(IntConvert),
+    Float(FloatOp),
+    Other,
+}
+
+// Keep one exhaustive dispatch for all arithmetic evaluators.
+const fn classify(op: Op) -> Arithmetic {
+    match op {
+        Op::Add => Arithmetic::Binary(IntBinary::Add),
+        Op::Sub => Arithmetic::Binary(IntBinary::Sub),
+        Op::Mul => Arithmetic::Binary(IntBinary::Mul),
+        Op::Udiv => Arithmetic::Binary(IntBinary::Udiv),
+        Op::Sdiv => Arithmetic::Binary(IntBinary::Sdiv),
+        Op::Urem => Arithmetic::Binary(IntBinary::Urem),
+        Op::Srem => Arithmetic::Binary(IntBinary::Srem),
+        Op::And => Arithmetic::Binary(IntBinary::And),
+        Op::Or => Arithmetic::Binary(IntBinary::Or),
+        Op::Xor => Arithmetic::Binary(IntBinary::Xor),
+        Op::Shl => Arithmetic::Binary(IntBinary::Shl),
+        Op::Lshr => Arithmetic::Binary(IntBinary::Lshr),
+        Op::Ashr => Arithmetic::Binary(IntBinary::Ashr),
+        Op::Rotl => Arithmetic::Binary(IntBinary::Rotl),
+        Op::Rotr => Arithmetic::Binary(IntBinary::Rotr),
+        Op::Umulhi => Arithmetic::Binary(IntBinary::Umulhi),
+        Op::Smulhi => Arithmetic::Binary(IntBinary::Smulhi),
+        Op::UaddSat => Arithmetic::Binary(IntBinary::UaddSat),
+        Op::SaddSat => Arithmetic::Binary(IntBinary::SaddSat),
+        Op::UsubSat => Arithmetic::Binary(IntBinary::UsubSat),
+        Op::SsubSat => Arithmetic::Binary(IntBinary::SsubSat),
+        Op::Umin => Arithmetic::Binary(IntBinary::Umin),
+        Op::Umax => Arithmetic::Binary(IntBinary::Umax),
+        Op::Smin => Arithmetic::Binary(IntBinary::Smin),
+        Op::Smax => Arithmetic::Binary(IntBinary::Smax),
+        Op::Neg => Arithmetic::Unary(IntUnary::Neg),
+        Op::Not => Arithmetic::Unary(IntUnary::Not),
+        Op::Clz => Arithmetic::Unary(IntUnary::Clz),
+        Op::Ctz => Arithmetic::Unary(IntUnary::Ctz),
+        Op::Popcnt => Arithmetic::Unary(IntUnary::Popcnt),
+        Op::Bswap => Arithmetic::Unary(IntUnary::Bswap),
+        Op::Bitrev => Arithmetic::Unary(IntUnary::Bitrev),
+        Op::UaddOverflow => Arithmetic::Overflow(IntOverflow::UaddOverflow),
+        Op::SaddOverflow => Arithmetic::Overflow(IntOverflow::SaddOverflow),
+        Op::UsubOverflow => Arithmetic::Overflow(IntOverflow::UsubOverflow),
+        Op::SsubOverflow => Arithmetic::Overflow(IntOverflow::SsubOverflow),
+        Op::UmulOverflow => Arithmetic::Overflow(IntOverflow::UmulOverflow),
+        Op::SmulOverflow => Arithmetic::Overflow(IntOverflow::SmulOverflow),
+        Op::Sext => Arithmetic::Convert(IntConvert::Sext),
+        Op::Zext => Arithmetic::Convert(IntConvert::Zext),
+        Op::Trunc => Arithmetic::Convert(IntConvert::Trunc),
+        Op::Fconst => Arithmetic::Float(FloatOp::Fconst),
+        Op::FconstWide => Arithmetic::Float(FloatOp::FconstWide),
+        Op::Fadd => Arithmetic::Float(FloatOp::Binary(FloatBinary::Fadd)),
+        Op::Fsub => Arithmetic::Float(FloatOp::Binary(FloatBinary::Fsub)),
+        Op::Fmul => Arithmetic::Float(FloatOp::Binary(FloatBinary::Fmul)),
+        Op::Fdiv => Arithmetic::Float(FloatOp::Binary(FloatBinary::Fdiv)),
+        Op::Frem => Arithmetic::Float(FloatOp::Binary(FloatBinary::Frem)),
+        Op::FminNum => Arithmetic::Float(FloatOp::Binary(FloatBinary::FminNum)),
+        Op::FmaxNum => Arithmetic::Float(FloatOp::Binary(FloatBinary::FmaxNum)),
+        Op::Fminimum => Arithmetic::Float(FloatOp::Binary(FloatBinary::Fminimum)),
+        Op::Fmaximum => Arithmetic::Float(FloatOp::Binary(FloatBinary::Fmaximum)),
+        Op::Fcopysign => Arithmetic::Float(FloatOp::Binary(FloatBinary::Fcopysign)),
+        Op::Fneg => Arithmetic::Float(FloatOp::Unary(FloatUnary::Fneg)),
+        Op::Fabs => Arithmetic::Float(FloatOp::Unary(FloatUnary::Fabs)),
+        Op::Sqrt => Arithmetic::Float(FloatOp::Unary(FloatUnary::Sqrt)),
+        Op::Floor => Arithmetic::Float(FloatOp::Unary(FloatUnary::Floor)),
+        Op::Ceil => Arithmetic::Float(FloatOp::Unary(FloatUnary::Ceil)),
+        Op::Ftrunc => Arithmetic::Float(FloatOp::Unary(FloatUnary::Ftrunc)),
+        Op::Nearest => Arithmetic::Float(FloatOp::Unary(FloatUnary::Nearest)),
+        Op::Fround => Arithmetic::Float(FloatOp::Unary(FloatUnary::Fround)),
+        Op::Fma => Arithmetic::Float(FloatOp::Fma),
+        Op::Fmuladd => Arithmetic::Float(FloatOp::Fmuladd),
+        Op::Fcmp => Arithmetic::Float(FloatOp::Fcmp),
+        Op::Fpext => Arithmetic::Float(FloatOp::Fpext),
+        Op::Fptrunc => Arithmetic::Float(FloatOp::Fptrunc),
+        Op::FptoUi => Arithmetic::Float(FloatOp::FptoUi),
+        Op::FptoSi => Arithmetic::Float(FloatOp::FptoSi),
+        Op::UitoFp => Arithmetic::Float(FloatOp::UitoFp),
+        Op::SitoFp => Arithmetic::Float(FloatOp::SitoFp),
+        Op::Bitcast => Arithmetic::Float(FloatOp::Bitcast),
         Op::Param | Op::Iconst | Op::IconstWide | Op::Vconst
         | Op::Null | Op::Uninit | Op::Icmp | Op::Select
         | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed
@@ -77,8 +177,8 @@ macro_rules! other_ops {
         | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
         | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
         | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave
-        | Op::StackRestore
-    )};
+        | Op::StackRestore => Arithmetic::Other,
+    }
 }
 
 /// Why a run stopped by a trap.
@@ -131,11 +231,11 @@ const fn smax(width: u32) -> i128 {
 
 /// The 256-bit product of `a` and `b`: its high and low halves.
 pub(crate) const fn wide_mul(a: u128, b: u128) -> (u128, u128) {
-    let (a1, a0) = (a >> 64, a & (u64::MAX as u128));
-    let (b1, b0) = (b >> 64, b & (u64::MAX as u128));
+    let (a1, a0) = (a >> 64, a & mask(64));
+    let (b1, b0) = (b >> 64, b & mask(64));
     let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
-    let mid = (p00 >> 64) + (p01 & (u64::MAX as u128)) + (p10 & (u64::MAX as u128));
-    let low = (p00 & (u64::MAX as u128)) | (mid << 64);
+    let mid = (p00 >> 64) + (p01 & mask(64)) + (p10 & mask(64));
+    let low = (p00 & mask(64)) | (mid << 64);
     let high = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
     (high, low)
 }
@@ -171,46 +271,44 @@ pub(crate) fn binary(op: Op, a: u128, b: u128, width: u32) -> Result<u128, Optio
     if !(1..=128).contains(&width) {
         return Err(None);
     }
+    let Arithmetic::Binary(op) = classify(op) else { return Err(None) };
     let m = mask(width);
     let (a, b) = (a & m, b & m);
     let (sa, sb) = (sext(a, width), sext(b, width));
     let clamp = |value: i128| signed_bits(value.clamp(smin(width), smax(width))) & m;
     let amount = low_u32(b % u128::from(width));
     Ok(match op {
-        Op::Add => a.wrapping_add(b) & m,
-        Op::Sub => a.wrapping_sub(b) & m,
-        Op::Mul => a.wrapping_mul(b) & m,
-        Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem if b == 0 => return Err(Some(Trap::DivByZero)),
-        Op::Udiv => a / b,
-        Op::Urem => a % b,
-        Op::Sdiv if sa == smin(width) && sb == -1 => return Err(Some(Trap::DivOverflow)),
-        Op::Sdiv => signed_bits(sa.wrapping_div(sb)) & m,
+        IntBinary::Add => a.wrapping_add(b) & m,
+        IntBinary::Sub => a.wrapping_sub(b) & m,
+        IntBinary::Mul => a.wrapping_mul(b) & m,
+        IntBinary::Udiv | IntBinary::Urem | IntBinary::Sdiv | IntBinary::Srem if b == 0 => return Err(Some(Trap::DivByZero)),
+        IntBinary::Udiv => a / b,
+        IntBinary::Urem => a % b,
+        IntBinary::Sdiv if sa == smin(width) && sb == -1 => return Err(Some(Trap::DivOverflow)),
+        IntBinary::Sdiv => signed_bits(sa.wrapping_div(sb)) & m,
         // `MIN % -1` is 0, as Cranelift's `srem` gives.
-        Op::Srem => signed_bits(sa.wrapping_rem(sb)) & m,
-        Op::And => a & b,
-        Op::Or => a | b,
-        Op::Xor => a ^ b,
-        Op::Shl => (a << amount) & m,
-        Op::Lshr => a >> amount,
-        Op::Ashr => signed_bits(sa >> amount) & m,
-        Op::Rotl | Op::Rotr if amount == 0 => a,
-        Op::Rotl => ((a << amount) | (a >> (width - amount))) & m,
-        Op::Rotr => ((a >> amount) | (a << (width - amount))) & m,
-        Op::Umulhi => mulhi(a, b, width, false),
-        Op::Smulhi => mulhi(a, b, width, true),
-        Op::Umin => a.min(b),
-        Op::Umax => a.max(b),
-        Op::Smin => signed_bits(sa.min(sb)) & m,
-        Op::Smax => signed_bits(sa.max(sb)) & m,
-        Op::UaddSat => a.saturating_add(b).min(m),
-        Op::UsubSat => a.saturating_sub(b),
-        Op::SaddSat if width == 128 => signed_bits(sa.saturating_add(sb)),
-        Op::SsubSat if width == 128 => signed_bits(sa.saturating_sub(sb)),
-        Op::SaddSat => clamp(sa + sb),
-        Op::SsubSat => clamp(sa - sb),
-        int_unary!() | int_overflow!() | Op::Sext | Op::Zext | Op::Trunc | float_ops!() | other_ops!() => {
-            return Err(None);
-        }
+        IntBinary::Srem => signed_bits(sa.wrapping_rem(sb)) & m,
+        IntBinary::And => a & b,
+        IntBinary::Or => a | b,
+        IntBinary::Xor => a ^ b,
+        IntBinary::Shl => (a << amount) & m,
+        IntBinary::Lshr => a >> amount,
+        IntBinary::Ashr => signed_bits(sa >> amount) & m,
+        IntBinary::Rotl | IntBinary::Rotr if amount == 0 => a,
+        IntBinary::Rotl => ((a << amount) | (a >> (width - amount))) & m,
+        IntBinary::Rotr => ((a >> amount) | (a << (width - amount))) & m,
+        IntBinary::Umulhi => mulhi(a, b, width, false),
+        IntBinary::Smulhi => mulhi(a, b, width, true),
+        IntBinary::Umin => a.min(b),
+        IntBinary::Umax => a.max(b),
+        IntBinary::Smin => signed_bits(sa.min(sb)) & m,
+        IntBinary::Smax => signed_bits(sa.max(sb)) & m,
+        IntBinary::UaddSat => a.saturating_add(b).min(m),
+        IntBinary::UsubSat => a.saturating_sub(b),
+        IntBinary::SaddSat if width == 128 => signed_bits(sa.saturating_add(sb)),
+        IntBinary::SsubSat if width == 128 => signed_bits(sa.saturating_sub(sb)),
+        IntBinary::SaddSat => clamp(sa + sb),
+        IntBinary::SsubSat => clamp(sa - sb),
     })
 }
 
@@ -219,6 +317,7 @@ pub(crate) fn overflow(op: Op, a: u128, b: u128, width: u32) -> Option<(u128, bo
     if !(1..=128).contains(&width) {
         return None;
     }
+    let Arithmetic::Overflow(op) = classify(op) else { return None };
     let m = mask(width);
     let (a, b) = (a & m, b & m);
     let (sa, sb) = (sext(a, width), sext(b, width));
@@ -227,21 +326,18 @@ pub(crate) fn overflow(op: Op, a: u128, b: u128, width: u32) -> Option<(u128, bo
         None => true,
     };
     Some(match op {
-        Op::UaddOverflow => {
+        IntOverflow::UaddOverflow => {
             let (sum, carry) = a.overflowing_add(b);
             (sum & m, carry || sum > m)
         }
-        Op::UsubOverflow => (a.wrapping_sub(b) & m, a < b),
-        Op::UmulOverflow => match a.checked_mul(b) {
+        IntOverflow::UsubOverflow => (a.wrapping_sub(b) & m, a < b),
+        IntOverflow::UmulOverflow => match a.checked_mul(b) {
             Some(product) => (product & m, product > m),
             None => (a.wrapping_mul(b) & m, true),
         },
-        Op::SaddOverflow => (a.wrapping_add(b) & m, signed(sa.checked_add(sb))),
-        Op::SsubOverflow => (a.wrapping_sub(b) & m, signed(sa.checked_sub(sb))),
-        Op::SmulOverflow => (a.wrapping_mul(b) & m, signed(sa.checked_mul(sb))),
-        int_binary!() | int_unary!() | Op::Sext | Op::Zext | Op::Trunc | float_ops!() | other_ops!() => {
-            return None;
-        }
+        IntOverflow::SaddOverflow => (a.wrapping_add(b) & m, signed(sa.checked_add(sb))),
+        IntOverflow::SsubOverflow => (a.wrapping_sub(b) & m, signed(sa.checked_sub(sb))),
+        IntOverflow::SmulOverflow => (a.wrapping_mul(b) & m, signed(sa.checked_mul(sb))),
     })
 }
 
@@ -249,22 +345,20 @@ pub(crate) fn unary(op: Op, a: u128, width: u32) -> Option<u128> {
     if !(1..=128).contains(&width) {
         return None;
     }
+    let Arithmetic::Unary(op) = classify(op) else { return None };
     let m = mask(width);
     let a = a & m;
     let spare = 128 - width;
     Some(match op {
-        Op::Neg => a.wrapping_neg() & m,
-        Op::Not => !a & m,
-        Op::Clz => u128::from(a.leading_zeros() - spare),
-        Op::Ctz if a == 0 => u128::from(width),
-        Op::Ctz => u128::from(a.trailing_zeros()),
-        Op::Popcnt => u128::from(a.count_ones()),
-        Op::Bswap if width < 16 => a,
-        Op::Bswap => a.swap_bytes() >> spare,
-        Op::Bitrev => a.reverse_bits() >> spare,
-        int_binary!() | int_overflow!() | Op::Sext | Op::Zext | Op::Trunc | float_ops!() | other_ops!() => {
-            return None;
-        }
+        IntUnary::Neg => a.wrapping_neg() & m,
+        IntUnary::Not => !a & m,
+        IntUnary::Clz => u128::from(a.leading_zeros() - spare),
+        IntUnary::Ctz if a == 0 => u128::from(width),
+        IntUnary::Ctz => u128::from(a.trailing_zeros()),
+        IntUnary::Popcnt => u128::from(a.count_ones()),
+        IntUnary::Bswap if width < 16 => a,
+        IntUnary::Bswap => a.swap_bytes() >> spare,
+        IntUnary::Bitrev => a.reverse_bits() >> spare,
     })
 }
 
@@ -289,12 +383,10 @@ pub(crate) fn convert(op: Op, a: u128, from: u32, to: u32) -> Option<u128> {
     if !(1..=128).contains(&from) || !(1..=128).contains(&to) {
         return None;
     }
+    let Arithmetic::Convert(op) = classify(op) else { return None };
     Some(match op {
-        Op::Sext => signed_bits(sext(a, from)) & mask(to),
-        Op::Zext | Op::Trunc => a & mask(to),
-        int_binary!() | int_unary!() | int_overflow!() | float_ops!() | other_ops!() => {
-            return None;
-        }
+        IntConvert::Sext => signed_bits(sext(a, from)) & mask(to),
+        IntConvert::Zext | IntConvert::Trunc => a & mask(to),
     })
 }
 
@@ -483,40 +575,11 @@ pub(crate) enum FloatUnary {
 }
 
 pub(crate) const fn float_op(op: Op) -> Option<FloatOp> {
-    Some(match op {
-        Op::Fconst => FloatOp::Fconst,
-        Op::FconstWide => FloatOp::FconstWide,
-        Op::Fadd => FloatOp::Binary(FloatBinary::Fadd),
-        Op::Fsub => FloatOp::Binary(FloatBinary::Fsub),
-        Op::Fmul => FloatOp::Binary(FloatBinary::Fmul),
-        Op::Fdiv => FloatOp::Binary(FloatBinary::Fdiv),
-        Op::Frem => FloatOp::Binary(FloatBinary::Frem),
-        Op::FminNum => FloatOp::Binary(FloatBinary::FminNum),
-        Op::FmaxNum => FloatOp::Binary(FloatBinary::FmaxNum),
-        Op::Fminimum => FloatOp::Binary(FloatBinary::Fminimum),
-        Op::Fmaximum => FloatOp::Binary(FloatBinary::Fmaximum),
-        Op::Fcopysign => FloatOp::Binary(FloatBinary::Fcopysign),
-        Op::Fneg => FloatOp::Unary(FloatUnary::Fneg),
-        Op::Fabs => FloatOp::Unary(FloatUnary::Fabs),
-        Op::Sqrt => FloatOp::Unary(FloatUnary::Sqrt),
-        Op::Floor => FloatOp::Unary(FloatUnary::Floor),
-        Op::Ceil => FloatOp::Unary(FloatUnary::Ceil),
-        Op::Ftrunc => FloatOp::Unary(FloatUnary::Ftrunc),
-        Op::Nearest => FloatOp::Unary(FloatUnary::Nearest),
-        Op::Fround => FloatOp::Unary(FloatUnary::Fround),
-        Op::Fma => FloatOp::Fma,
-        Op::Fmuladd => FloatOp::Fmuladd,
-        Op::Fcmp => FloatOp::Fcmp,
-        Op::Fpext => FloatOp::Fpext,
-        Op::Fptrunc => FloatOp::Fptrunc,
-        Op::FptoUi => FloatOp::FptoUi,
-        Op::FptoSi => FloatOp::FptoSi,
-        Op::UitoFp => FloatOp::UitoFp,
-        Op::SitoFp => FloatOp::SitoFp,
-        Op::Bitcast => FloatOp::Bitcast,
-        int_binary!() | int_unary!() | int_overflow!() | Op::Sext | Op::Zext | Op::Trunc
-        | other_ops!() => return None,
-    })
+    match classify(op) {
+        Arithmetic::Float(float) => Some(float),
+        Arithmetic::Binary(_) | Arithmetic::Unary(_) | Arithmetic::Overflow(_)
+        | Arithmetic::Convert(_) | Arithmetic::Other => None,
+    }
 }
 
 #[cfg(test)]

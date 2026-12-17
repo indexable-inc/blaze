@@ -107,10 +107,10 @@ fn program(case: Case) -> Func<TestHeap> {
         None
     };
 
-    let _ = b.call(Flags::NONE, shim, shim_sig, &[]);
+    b.call(Flags::NONE, shim, shim_sig, &[]);
     let dst = b.call(Flags::NONE, allocate, alloc_sig, &[len, align]);
     if case == Case::EarlyRead {
-        let _ = b.call(Flags::NONE, compare, cmp_sig, &[dst, other, len]);
+        b.call(Flags::NONE, compare, cmp_sig, &[dst, other, len]);
     }
     let size = if case == Case::DifferentLength { align } else { len };
     let flags = if case == Case::VolatileCopy { Flags::VOLATILE } else { Flags::NONE };
@@ -137,7 +137,7 @@ fn program(case: Case) -> Func<TestHeap> {
         let exit = b.create_block(BlockKind::Normal);
         b.br(Flags::NONE, bypass, (exit, &[]), (release, &[]));
         b.begin(release);
-        let _ = b.call(Flags::NONE, free, free_sig, &[merged, len, align]);
+        b.call(Flags::NONE, free, free_sig, &[merged, len, align]);
         b.jump((exit, &[]));
         b.begin(exit);
         b.ret(&[answer]);
@@ -164,7 +164,7 @@ fn program(case: Case) -> Func<TestHeap> {
             b.begin(read);
         }
         Case::OpaqueCall => {
-            let _ = b.call(Flags::NONE, opaque, opaque_sig, &[src]);
+            b.call(Flags::NONE, opaque, opaque_sig, &[src]);
         }
         Case::Plain | Case::ShortSource | Case::UnstableSource | Case::ShortCopy
         | Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullableCompare
@@ -182,12 +182,12 @@ fn program(case: Case) -> Func<TestHeap> {
         b.ret(&[dst]);
     } else {
         if case == Case::EscapeCall {
-            let _ = b.call(Flags::NONE, opaque, opaque_sig, &[dst]);
+            b.call(Flags::NONE, opaque, opaque_sig, &[dst]);
         }
         if case == Case::EscapeStore {
             b.store(Flags::NONE, dst, other, 0, MemAttrs::default());
         }
-        let _ = b.call(Flags::NONE, free, free_sig, &[dst, len, align]);
+        b.call(Flags::NONE, free, free_sig, &[dst, len, align]);
         b.ret(&[answer]);
     }
     b.finish_checked().unwrap()
@@ -218,7 +218,7 @@ fn check_compare(view: View<'_>, args: &[u32]) {
     let mut calls = (0..view.len()).filter(|&i| view.op(i) == Op::Call);
     let mut operands = view.operands(calls.next().unwrap());
     assert_eq!(view.reference(operands.reference()).place, 2);
-    let _ = operands.sig();
+    operands.sig();
     assert_eq!(operands.values().0, args);
     assert_eq!(calls.next(), None);
 }

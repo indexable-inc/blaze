@@ -24,9 +24,11 @@
 //!      with forward-operand fixups for non-RPO dominating blocks, verified with `verify_in`.
 
 use blaze_hash::{FixedState, OrderSet, OrderSetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use crate::GuardedVec;
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
     bce::{eval_const_range, implies},
 };
@@ -34,7 +36,7 @@ use crate::{
     Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
     arith::{self, low_u32},
     cfg::CfgAnalysis,
-    func::{NONE, ParamKind, RefKind, SigId},
+    func::{NONE, ParamKind, SigId},
     op::{ConstKind, Field, Layout, Res},
     verify::verify_in,
 };
@@ -292,12 +294,12 @@ impl GvnKey {
 
 /// Dominator-scoped open-addressed hash-consing table with O(block-size) rollback.
 struct ScopedGvn<'a> {
-    keys: Vec<GvnKey, Alloc<'a>>,
-    vals: Vec<u32, Alloc<'a>>,
+    keys: GuardedVec<'a, GvnKey>,
+    vals: GuardedVec<'a, u32>,
     mask: usize,
     // Inserts never overwrite a binding. Reverse insertion order restores probe
     // chains by clearing each occupied slot, without copying its 16-byte key.
-    undo: Vec<usize, Alloc<'a>>,
+    undo: GuardedVec<'a, usize>,
 }
 
 impl<'a> ScopedGvn<'a> {
@@ -309,10 +311,10 @@ impl<'a> ScopedGvn<'a> {
         let limit = 1usize << (usize::BITS - 6);
         let cap = hint_insts.saturating_mul(3).min(limit).max(32).next_power_of_two();
         Self {
-            keys: Vec::from_elem_in(GvnKey::EMPTY, cap, alloc),
-            vals: Vec::from_elem_in(NONE, cap, alloc),
+            keys: scratch_filled(cap, GvnKey::EMPTY, alloc),
+            vals: scratch_filled(cap, NONE, alloc),
             mask: cap - 1,
-            undo: Vec::with_capacity_in(hint_insts.min(cap).max(32), alloc),
+            undo: scratch_vec(hint_insts.min(cap).max(32), alloc),
         }
     }
 
@@ -422,7 +424,7 @@ impl<'a> ScopedGvn<'a> {
     #[inline]
     fn bind(&mut self, slot: usize, key: GvnKey, val: EClassId) {
         if let (Some(k), Some(v)) = (self.keys.get_mut(slot), self.vals.get_mut(slot)) {
-            self.undo.push(slot);
+            with alloc = self.undo.1 { self.undo.push(slot) };
             *k = key;
             *v = val.0;
         }
@@ -558,35 +560,35 @@ struct ColorRelation {
 /// constant-time frame pop, even when assumptions in the block made many updates.
 struct ScopedCtxEq<'a> {
     active: ColorId,
-    frames: Vec<ColorFrame, Alloc<'a>>,
-    heads: Vec<core::cell::Cell<u32>, Alloc<'a>>,
-    versions: Vec<ColorVersion, Alloc<'a>>,
-    relations: Vec<ColorRelation, Alloc<'a>>,
-    links: Vec<(EClassId, EClassId), Alloc<'a>>,
+    frames: GuardedVec<'a, ColorFrame>,
+    heads: GuardedVec<'a, core::cell::Cell<u32>>,
+    versions: GuardedVec<'a, ColorVersion>,
+    relations: GuardedVec<'a, ColorRelation>,
+    links: GuardedVec<'a, (EClassId, EClassId)>,
 }
 
 impl<'a> ScopedCtxEq<'a> {
     fn new(alloc: Alloc<'a>) -> Self {
         Self {
             active: ColorId::ROOT,
-            frames: Vec::new_in(alloc),
-            heads: Vec::new_in(alloc),
-            versions: Vec::new_in(alloc),
-            relations: Vec::new_in(alloc),
-            links: Vec::new_in(alloc),
+            frames: scratch_vec(0, alloc),
+            heads: scratch_vec(0, alloc),
+            versions: scratch_vec(0, alloc),
+            relations: scratch_vec(0, alloc),
+            links: scratch_vec(0, alloc),
         }
     }
 
     fn enter(&mut self, block: u32, edge: bool) -> u32 {
         let id = ColorId(block);
         let edge_depth = self.frames.last().map_or(0, |f| f.edge_depth) + u32::from(edge);
-        self.frames.push(ColorFrame {
+        with alloc = self.frames.1 { self.frames.push(ColorFrame {
             id,
             parent: self.active,
             fact_mark: self.relations.len(),
             link_mark: self.links.len(),
             edge_depth,
-        });
+        }) };
         self.active = id;
         edge_depth
     }
@@ -622,7 +624,7 @@ impl<'a> ScopedCtxEq<'a> {
 
     fn update(&mut self, id: EClassId, class: ColorClass) -> Result<(), SimplifyError> {
         while self.heads.len() <= id.idx() {
-            self.heads.push(core::cell::Cell::new(NONE));
+            with alloc = self.heads.1 { self.heads.push(core::cell::Cell::new(NONE)) };
         }
         let previous = self.version(id);
         if let Some(version) = self.versions.get_mut(u32_ix(previous))
@@ -635,12 +637,12 @@ impl<'a> ScopedCtxEq<'a> {
         let depth = self.frames.len().checked_sub(1).ok_or(SimplifyError::Refused {
             inst: 0, what: "aegraph update without active color",
         })?;
-        self.versions.push(ColorVersion {
+        with alloc = self.versions.1 { self.versions.push(ColorVersion {
             frame: self.active,
             depth: pool_id(depth, 0)?,
             previous,
             class,
-        });
+        }) };
         self.heads.get(id.idx()).ok_or(BAD_POOL)?.set(index);
         Ok(())
     }
@@ -712,14 +714,14 @@ impl<'a> ScopedCtxEq<'a> {
             }
         };
         parent_class.constant = const_a.or(const_b).unwrap_or(ConstId(NONE));
-        self.links.push((ca.rep, cb.rep));
+        with alloc = self.links.1 { self.links.push((ca.rep, cb.rep)) };
         self.update(child, child_class)?;
         self.update(parent, parent_class)?;
         Ok(())
     }
 
     fn record_relation(&mut self, cond: IntCond, a: EClassId, b: EClassId) {
-        self.relations.push(ColorRelation { cond, a, b });
+        with alloc = self.relations.1 { self.relations.push(ColorRelation { cond, a, b }) };
     }
 
     fn aliases<'b>(
@@ -1066,38 +1068,38 @@ const _: () = {
 
 /// Flat acyclic e-graph with union-find e-classes and linked-list e-nodes per e-class.
 struct AeGraph<'a> {
-    uf_parent: Vec<u32, Alloc<'a>>,
-    class_head: Vec<u32, Alloc<'a>>,
-    class_ty: Vec<u16, Alloc<'a>>,
-    class_owner: Vec<u32, Alloc<'a>>,
+    uf_parent: GuardedVec<'a, u32>,
+    class_head: GuardedVec<'a, u32>,
+    class_ty: GuardedVec<'a, u16>,
+    class_owner: GuardedVec<'a, u32>,
     // Byte keys keep the ordered set's hash + payload at 24 bytes without
     // u128 alignment padding. The type remains part of the node, not the key.
     constants: OrderSet<[u8; 16], FixedState, Alloc<'a>>,
-    divisions: Vec<(u64, MagicUdiv64), Alloc<'a>>,
-    class_const: Vec<ConstId, Alloc<'a>>,
-    class_shape: Vec<ClassShape, Alloc<'a>>,
-    best_node: Vec<u32, Alloc<'a>>,
-    best_cost: Vec<u32, Alloc<'a>>,
-    enodes: Vec<ENode, Alloc<'a>>,
-    enode_next: Vec<u32, Alloc<'a>>,
+    divisions: GuardedVec<'a, (u64, MagicUdiv64)>,
+    class_const: GuardedVec<'a, ConstId>,
+    class_shape: GuardedVec<'a, ClassShape>,
+    best_node: GuardedVec<'a, u32>,
+    best_cost: GuardedVec<'a, u32>,
+    enodes: GuardedVec<'a, ENode>,
+    enode_next: GuardedVec<'a, u32>,
 }
 
 impl<'a> AeGraph<'a> {
     fn new(hint_insts: usize, alloc: Alloc<'a>) -> Self {
         let cap = hint_insts.max(32).min((usize::MAX / 2) / 128);
         Self {
-            uf_parent: Vec::with_capacity_in(cap, alloc),
-            class_head: Vec::with_capacity_in(cap, alloc),
-            class_ty: Vec::with_capacity_in(cap, alloc),
-            class_owner: Vec::with_capacity_in(cap, alloc),
+            uf_parent: scratch_vec(cap, alloc),
+            class_head: scratch_vec(cap, alloc),
+            class_ty: scratch_vec(cap, alloc),
+            class_owner: scratch_vec(cap, alloc),
             constants: OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None }),
-            divisions: Vec::new_in(alloc),
-            class_const: Vec::with_capacity_in(cap, alloc),
-            class_shape: Vec::with_capacity_in(cap, alloc),
-            best_node: Vec::with_capacity_in(cap, alloc),
-            best_cost: Vec::with_capacity_in(cap, alloc),
-            enodes: Vec::with_capacity_in(cap.saturating_mul(2), alloc),
-            enode_next: Vec::with_capacity_in(cap.saturating_mul(2), alloc),
+            divisions: scratch_vec(0, alloc),
+            class_const: scratch_vec(cap, alloc),
+            class_shape: scratch_vec(cap, alloc),
+            best_node: scratch_vec(cap, alloc),
+            best_cost: scratch_vec(cap, alloc),
+            enodes: scratch_vec(cap.saturating_mul(2), alloc),
+            enode_next: scratch_vec(cap.saturating_mul(2), alloc),
         }
     }
 
@@ -1133,15 +1135,15 @@ impl<'a> AeGraph<'a> {
     #[inline]
     fn make_class(&mut self, ty: u16, owner: u32, node: ENode) -> Result<EClassId, SimplifyError> {
         let id = EClassId(pool_id(self.uf_parent.len(), 0)?);
-        self.uf_parent.push(id.0);
-        self.class_head.push(NONE);
-        self.class_ty.push(ty);
-        self.class_owner.push(owner);
-        self.class_const.push(ConstId(NONE));
-        self.class_shape.push(ClassShape::None);
-        self.best_cost.push(u32::MAX);
+        with alloc = self.uf_parent.1 { self.uf_parent.push(id.0) };
+        with alloc = self.class_head.1 { self.class_head.push(NONE) };
+        with alloc = self.class_ty.1 { self.class_ty.push(ty) };
+        with alloc = self.class_owner.1 { self.class_owner.push(owner) };
+        with alloc = self.class_const.1 { self.class_const.push(ConstId(NONE)) };
+        with alloc = self.class_shape.1 { self.class_shape.push(ClassShape::None) };
+        with alloc = self.best_cost.1 { self.best_cost.push(u32::MAX) };
         self.add_enode(id, node)?;
-        self.best_node.push(*self.class_head.get(id.idx()).ok_or(BAD_POOL)?);
+        with alloc = self.best_node.1 { self.best_node.push(*self.class_head.get(id.idx()).ok_or(BAD_POOL)?) };
         Ok(id)
     }
 
@@ -1212,8 +1214,8 @@ impl<'a> AeGraph<'a> {
         let root = self.find(class);
         let head = *self.class_head.get(root.idx()).ok_or(BAD_POOL)?;
         let node_id = pool_id(self.enodes.len(), 0)?;
-        self.enodes.push(node);
-        self.enode_next.push(head);
+        with alloc = self.enodes.1 { self.enodes.push(node) };
+        with alloc = self.enode_next.1 { self.enode_next.push(head) };
         *self.class_head.get_mut(root.idx()).ok_or(BAD_POOL)? = node_id;
         Ok(())
     }
@@ -1228,7 +1230,7 @@ impl<'a> AeGraph<'a> {
 
     fn add_division(&mut self, class: EClassId, a: EClassId, divisor: u64, plan: MagicUdiv64, is_rem: bool) -> Result<(), SimplifyError> {
         let id = pool_id(self.divisions.len(), 0)?;
-        self.divisions.push((divisor, plan));
+        with alloc = self.divisions.1 { self.divisions.push((divisor, plan)) };
         self.add_enode(class, ENode::MagicDiv64 { a, plan: DivId(id), is_rem })?;
         Ok(())
     }
@@ -1663,11 +1665,11 @@ fn memory_frontier<'a>(
     view: &View<'_>,
     dom: &CfgAnalysis<Alloc<'a>>,
     alloc: Alloc<'a>,
-) -> Result<Vec<bool, Alloc<'a>>, SimplifyError> {
+) -> Result<GuardedVec<'a, bool>, SimplifyError> {
     let blocks = view.blocks();
-    let mut heads = Vec::from_elem_in(NONE, blocks, alloc);
-    let mut next = Vec::from_elem_in(NONE, blocks, alloc);
-    let mut scheduled = Vec::from_elem_in(false, blocks, alloc);
+    let mut heads = scratch_filled(blocks, NONE, alloc);
+    let mut next = scratch_filled(blocks, NONE, alloc);
+    let mut scheduled = scratch_filled(blocks, false, alloc);
     for b in 0..blocks {
         let block = usize_u32(b);
         if dom.is_reachable(block) && view.block(Block(block)).any(|inst| {
@@ -1680,14 +1682,14 @@ fn memory_frontier<'a>(
         }
     }
 
-    let mut in_idf = Vec::from_elem_in(false, blocks, alloc);
-    let mut visited = Vec::from_elem_in(false, blocks, alloc);
-    let mut stack = Vec::new_in(alloc);
+    let mut in_idf = scratch_filled(blocks, false, alloc);
+    let mut visited = scratch_filled(blocks, false, alloc);
+    let mut stack = scratch_vec(0, alloc);
     for level in (0..blocks).rev() {
         while *heads.get(level).ok_or(BAD_BLOCK)? != NONE {
             let root = *heads.get(level).ok_or(BAD_BLOCK)?;
             *heads.get_mut(level).ok_or(BAD_BLOCK)? = *next.get(u32_ix(root)).ok_or(BAD_BLOCK)?;
-            stack.push(root);
+            with alloc = alloc { stack.push(root) };
             while let Some(u) = stack.pop() {
                 if *visited.get(u32_ix(u)).ok_or(BAD_BLOCK)? {
                     continue;
@@ -1707,7 +1709,7 @@ fn memory_frontier<'a>(
                         }
                     }
                 }
-                stack.extend_from_slice(dom.dom_children(u));
+                with alloc = alloc { stack.extend_from_slice(dom.dom_children(u)) };
             }
         }
     }
@@ -1778,30 +1780,30 @@ pub fn aegraph_optimize<'a>(
     let mut gvn = ScopedGvn::new(len, alloc);
     let mut ctx_eq = ScopedCtxEq::new(alloc);
     // Contextually-known constant condition/scrutinee recorded at `Op::Br`/`Op::Switch` sites.
-    let mut term_const = Vec::from_elem_in(ConstId(NONE), len, alloc);
-    let mut contextual_value = Vec::from_elem_in(false, len, alloc);
-    let mut contextual_term = Vec::from_elem_in(false, len, alloc);
+    let mut term_const = scratch_filled(len, ConstId(NONE), alloc);
+    let mut contextual_value = scratch_filled(len, false, alloc);
+    let mut contextual_term = scratch_filled(len, false, alloc);
     // Maps each original LIR instruction index -> its canonical e-class id (or `NONE` if unreachable).
-    let mut inst_class: Vec<u32, Alloc<'a>> = Vec::from_elem_in(NONE, len, alloc);
+    let mut inst_class: GuardedVec<'a, u32> = scratch_filled(len, NONE, alloc);
     // Intersected flags for deduplicated original instructions.
-    let mut flags_and: Vec<u8, Alloc<'a>> = Vec::from_elem_in(u8::MAX, len, alloc);
+    let mut flags_and: GuardedVec<'a, u8> = scratch_filled(len, u8::MAX, alloc);
     // Whether an original instruction is forced-kept (e.g. non-forwarded load or trapping div/rem).
-    let mut inst_kept: Vec<bool, Alloc<'a>> = Vec::from_elem_in(true, len, alloc);
+    let mut inst_kept: GuardedVec<'a, bool> = scratch_filled(len, true, alloc);
     // Whether an original `Udiv`/`Sdiv`/`Urem`/`Srem` was proven trap-free.
-    let mut trap_free: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, len, alloc);
+    let mut trap_free: GuardedVec<'a, bool> = scratch_filled(len, false, alloc);
 
     // Dominator-scoped memory forwarding state: `(ptr_cls, off, ty, align, range, val_cls)`.
     const MAX_MEM_FACTS: usize = 32;
     // Only ordinary loads consume forwarding facts. Stores without loads
     // still get their original e-class via the general memory barrier arm.
     let has_loads = view.ops.contains(&Op::Load.to_byte());
-    let mut mem_known: Vec<(u32, i32, u16, u8, u32, u32), Alloc<'a>> =
-        Vec::with_capacity_in(if has_loads { MAX_MEM_FACTS } else { 0 }, alloc);
-    let mut mem_saved: Vec<(u32, i32, u16, u8, u32, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut mem_known: GuardedVec<'a, (u32, i32, u16, u8, u32, u32)> =
+        scratch_vec(if has_loads { MAX_MEM_FACTS } else { 0 }, alloc);
+    let mut mem_saved: GuardedVec<'a, (u32, i32, u16, u8, u32, u32)> = scratch_vec(0, alloc);
     let mem_frontier = if has_loads && blocks > 1 {
         memory_frontier(&view, &dom, alloc)?
     } else {
-        Vec::new_in(alloc)
+        scratch_vec(0, alloc)
     };
 
     let mut prefixes = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None });
@@ -1814,9 +1816,9 @@ pub fn aegraph_optimize<'a>(
             mem_mark: usize,
         },
     }
-    let mut dfs: Vec<DomVisit, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
+    let mut dfs: GuardedVec<'a, DomVisit> = scratch_vec(blocks.saturating_mul(2), alloc);
     if dom.is_reachable(0) {
-        dfs.push(DomVisit::Enter(0));
+        with alloc = alloc { dfs.push(DomVisit::Enter(0)) };
     }
 
     while let Some(frame) = dfs.pop() {
@@ -1826,17 +1828,17 @@ pub fn aegraph_optimize<'a>(
                 ctx_eq.exit();
                 mem_known.clear();
                 if let Some(saved) = mem_saved.get(mem_mark..) {
-                    mem_known.extend_from_slice(saved);
+                    with alloc = alloc { mem_known.extend_from_slice(saved) };
                 }
                 mem_saved.truncate(mem_mark);
             }
             DomVisit::Enter(b) => {
                 let gvn_mark = gvn.mark();
                 let mem_mark = mem_saved.len();
-                mem_saved.extend_from_slice(&mem_known);
-                dfs.push(DomVisit::Exit { gvn_mark, mem_mark });
+                with alloc = alloc { mem_saved.extend_from_slice(&mem_known) };
+                with alloc = alloc { dfs.push(DomVisit::Exit { gvn_mark, mem_mark }) };
                 for &child in dom.dom_children(b).iter().rev() {
-                    dfs.push(DomVisit::Enter(child));
+                    with alloc = alloc { dfs.push(DomVisit::Enter(child)) };
                 }
 
                 let idom_b = dom.idom(b);
@@ -1907,7 +1909,7 @@ pub fn aegraph_optimize<'a>(
                                     }
                                     stats.cse_hits = stats.cse_hits.saturating_add(1);
                                 } else if mem_known.len() < MAX_MEM_FACTS {
-                                    mem_known.push((ptr_cls.0, off, ty.0, align, range_id, c.0));
+                                    with alloc = alloc { mem_known.push((ptr_cls.0, off, ty.0, align, range_id, c.0)) };
                                 }
                             }
                             continue;
@@ -1927,7 +1929,7 @@ pub fn aegraph_optimize<'a>(
                             if let Some((val_cls, ptr_cls, raw_off, val_ty)) = write {
                                 let off = i32::from_le_bytes(raw_off.to_le_bytes());
                                 let align = view.mem_attrs(inst).map_or(0, |m| m.align);
-                                mem_known.push((ptr_cls.0, off, val_ty, align, 0, val_cls.0));
+                                with alloc = alloc { mem_known.push((ptr_cls.0, off, val_ty, align, 0, val_cls.0)) };
                             }
                             continue;
                         }
@@ -3474,16 +3476,20 @@ fn register_folded_float<'a>(
     bits: u128,
     stats: &mut AegraphStats,
 ) -> Result<EClassId, SimplifyError> {
-    let bits = u64::try_from(bits).map_err(|_| SimplifyError::Refused {
-        inst: u32_ix(inst_u32),
-        what: "aegraph float constant exceeds 64 bits",
-    })?;
+    let Ok(bits) = u64::try_from(bits) else {
+        return Err(SimplifyError::Refused {
+            inst: u32_ix(inst_u32),
+            what: "aegraph float constant exceeds 64 bits",
+        });
+    };
     let (op, node) = match ty.elem() {
         Scalar::F32 => {
-            let narrow = u32::try_from(bits).map_err(|_| SimplifyError::Refused {
-                inst: u32_ix(inst_u32),
-                what: "aegraph f32 constant exceeds 32 bits",
-            })?;
+            let Ok(narrow) = u32::try_from(bits) else {
+                return Err(SimplifyError::Refused {
+                    inst: u32_ix(inst_u32),
+                    what: "aegraph f32 constant exceeds 32 bits",
+                });
+            };
             (Op::Fconst, ENode::F32Const(narrow))
         }
         Scalar::F64 => (Op::FconstWide, ENode::F64Const(bits)),
@@ -3900,7 +3906,7 @@ fn elaborate<'a>(
     };
 
     // 1. Fold constant `Op::Br` (or identical-target `Br`) and constant `Op::Switch` to `Jump`.
-    let mut jump_choice = Vec::from_elem_in(JumpChoice(0), len, alloc);
+    let mut jump_choice = scratch_filled(len, JumpChoice(0), alloc);
     for b in 0..blocks {
         let range = view.block(Block(usize_u32(b)));
         if range.is_empty() {
@@ -3987,11 +3993,11 @@ fn elaborate<'a>(
     }
 
     // 2. Compute post-folding reachable blocks & compact `block_map`.
-    let mut reached = Vec::from_elem_in(false, blocks, alloc);
-    let mut blk_work: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
+    let mut reached = scratch_filled(blocks, false, alloc);
+    let mut blk_work: GuardedVec<'a, u32> = scratch_vec(blocks, alloc);
     if let Some(first) = reached.get_mut(0) {
         *first = true;
-        blk_work.push(0);
+        with alloc = alloc { blk_work.push(0) };
     }
     while let Some(b) = blk_work.pop() {
         let range = view.block(Block(b));
@@ -4003,14 +4009,14 @@ fn elaborate<'a>(
             let ti = u32_ix(target_blk);
             if let Some(slot) = reached.get_mut(ti).filter(|slot| !**slot) {
                 *slot = true;
-                blk_work.push(target_blk);
+                with alloc = alloc { blk_work.push(target_blk) };
             }
         } else {
             crate::cfg::for_each_succ(view, b, |succ| {
                 let si = u32_ix(succ);
                 if let Some(slot) = reached.get_mut(si).filter(|slot| !**slot) {
                     *slot = true;
-                    blk_work.push(succ);
+                    with alloc = alloc { blk_work.push(succ) };
                 }
             });
         }
@@ -4036,7 +4042,7 @@ fn elaborate<'a>(
             }
         }
     }
-    let mut block_map = Vec::from_elem_in(NONE, blocks, alloc);
+    let mut block_map = scratch_filled(blocks, NONE, alloc);
     let mut next_blk = 0u32;
     for b in 0..blocks {
         if reached.get(b).copied().unwrap_or(false) {
@@ -4047,17 +4053,17 @@ fn elaborate<'a>(
 
     // 3. Reverse-worklist liveness over chosen `best_node`s (integrated DCE).
     let num_classes = eg.uf_parent.len();
-    let mut class_live = Vec::from_elem_in(false, num_classes, alloc);
-    let mut pinned = Vec::from_elem_in(false, len, alloc);
-    let mut work: Vec<EClassId, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
+    let mut class_live = scratch_filled(num_classes, false, alloc);
+    let mut pinned = scratch_filled(len, false, alloc);
+    let mut work: GuardedVec<'a, EClassId> = scratch_vec(len, alloc);
 
-    let mark_class = |c: EClassId, class_live: &mut [bool], work: &mut Vec<EClassId, Alloc<'a>>| {
+    let mark_class = |c: EClassId, class_live: &mut [bool], work: &mut GuardedVec<'a, EClassId>| {
         let r = eg.find_const(c);
         if !class_live.get(r.idx()).copied().unwrap_or(true) {
             if let Some(slot) = class_live.get_mut(r.idx()) {
                 *slot = true;
             }
-            work.push(r);
+            with alloc = alloc { work.push(r) };
         }
     };
 
@@ -4143,8 +4149,8 @@ fn elaborate<'a>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut class_emitted: Vec<u32, Alloc<'a>> = Vec::from_elem_in(NONE, num_classes, alloc);
-    let mut fixups: Vec<ClassFixup, Alloc<'a>> = Vec::new_in(alloc);
+    let mut class_emitted: GuardedVec<'a, u32> = scratch_filled(num_classes, NONE, alloc);
+    let mut fixups: GuardedVec<'a, ClassFixup> = scratch_vec(0, alloc);
 
     for b in 0..blocks {
         if !reached.get(b).copied().unwrap_or(false) {
@@ -4329,7 +4335,7 @@ fn resolve_emitted_operand(
     eg: &AeGraph<'_>,
     inst_class: &[u32],
     class_emitted: &[u32],
-    fixups: &mut Vec<ClassFixup, Alloc<'_>>,
+    fixups: &mut GuardedVec<'_, ClassFixup>,
     in_extra: bool,
     pos: usize,
 ) -> u32 {
@@ -4342,7 +4348,7 @@ fn resolve_emitted_operand(
     if mapped != NONE {
         mapped
     } else {
-        fixups.push(ClassFixup { in_extra, pos, target_class: root });
+        with alloc = fixups.1 { fixups.push(ClassFixup { in_extra, pos, target_class: root }) };
         0
     }
 }
@@ -4352,7 +4358,7 @@ fn resolve_class_operand(
     c: EClassId,
     eg: &AeGraph<'_>,
     class_emitted: &[u32],
-    fixups: &mut Vec<ClassFixup, Alloc<'_>>,
+    fixups: &mut GuardedVec<'_, ClassFixup>,
     in_extra: bool,
     pos: usize,
     loc: u32,
@@ -4369,7 +4375,7 @@ fn resolve_class_operand(
             return try_emit_int_const(func, Ty(ty), eg.constant_bits(val).ok_or(BAD_POOL)?, loc);
         }
     }
-    fixups.push(ClassFixup { in_extra, pos, target_class: root });
+    with alloc = fixups.1 { fixups.push(ClassFixup { in_extra, pos, target_class: root }) };
     Ok(0)
 }
 
@@ -4385,7 +4391,7 @@ fn emit_enode(
     inst_class: &[u32],
     block_map: &[u32],
     class_emitted: &[u32],
-    fixups: &mut Vec<ClassFixup, Alloc<'_>>,
+    fixups: &mut GuardedVec<'_, ClassFixup>,
     loc: u32,
     func: &mut Func<Alloc<'_>>,
 ) -> Result<u32, SimplifyError> {
@@ -4483,7 +4489,7 @@ fn emit_enode(
                 push_raw_inst(func, op, Flags::NONE, Ty::I64, at, 0, loc)
             };
             let push_bin_fix = |func: &mut Func<Alloc<'_>>,
-                                fixups: &mut Vec<ClassFixup, Alloc<'_>>,
+                                fixups: &mut GuardedVec<'_, ClassFixup>,
                                 op: Op,
                                 lhs_cls: EClassId,
                                 rhs: u32|
@@ -4573,7 +4579,7 @@ fn emit_orig_inst(
     inst_class: &[u32],
     block_map: &[u32],
     class_emitted: &[u32],
-    fixups: &mut Vec<ClassFixup, Alloc<'_>>,
+    fixups: &mut GuardedVec<'_, ClassFixup>,
     func: &mut Func<Alloc<'_>>,
 ) -> Result<u32, SimplifyError> {
     let op = view.op(inst);
@@ -4605,7 +4611,7 @@ fn emit_orig_inst(
 
             let emit_target = |at: &mut usize,
                                func: &mut Func<Alloc<'_>>,
-                               fixups: &mut Vec<ClassFixup, Alloc<'_>>| -> Result<(), SimplifyError> {
+                               fixups: &mut GuardedVec<'_, ClassFixup>| -> Result<(), SimplifyError> {
                 let raw_blk = words.get(*at).copied().unwrap_or(0);
                 let n = u32_ix(words.get(*at + 1).copied().unwrap_or(0));
                 push_extra(func, block_map.get(u32_ix(raw_blk)).copied().unwrap_or(0))?;
@@ -4709,7 +4715,6 @@ fn emit_orig_inst(
         }
     };
 
-    let _ = RefKind::Func;
     push_raw_inst(func, op, flags, ty, data, attr, loc)
 }
 
@@ -4958,7 +4963,7 @@ mod tests {
 
         b.begin(body);
         let mut v = acc;
-        for step in 0..chain_len {
+        for step in (0u128..).take(chain_len) {
             let add0 = b.binary(Op::Add, Flags::NONE, i, zero);
             let mul1 = b.binary(Op::Mul, Flags::NONE, add0, one);
             let sh = b.binary(Op::Mul, Flags::NONE, mul1, eight);
@@ -4971,7 +4976,7 @@ mod tests {
             let s2 = b.binary(Op::Add, Flags::NONE, s, dup_sum);
             let xor_z = b.binary(Op::Xor, Flags::NONE, base_sum, base_sum);
             let s3 = b.binary(Op::Add, Flags::NONE, s2, xor_z);
-            let step_c = b.iconst(Ty::I64, (step as u128) & 15);
+            let step_c = b.iconst(Ty::I64, step & 15);
             let s4 = b.binary(Op::Add, Flags::NONE, s3, step_c);
             v = b.binary(Op::Add, Flags::NONE, v, s4);
         }
@@ -5156,16 +5161,17 @@ mod tests {
             (0x1234_5678, 0x9ABC_DEF0),
         ];
         for &(x, y) in inputs {
+            let args = [x, y].map(|n| Val::Int(u128::from(u64::from_ne_bytes(n.to_ne_bytes()))));
             let ref_res = eval::run_in(
                 func.view(),
-                &[Val::Int(u128::from(x as u64)), Val::Int(u128::from(y as u64))],
+                &args,
                 10_000,
                 alloc,
             )
             .expect("reference eval");
             let opt_res = eval::run_in(
                 opt_view,
-                &[Val::Int(u128::from(x as u64)), Val::Int(u128::from(y as u64))],
+                &args,
                 10_000,
                 alloc,
             )
@@ -5316,16 +5322,17 @@ mod tests {
         verify(ov).expect("re-verify output");
 
         for &(x, y) in &[(3i64, 4i64), (-11, 29), (1000, -500)] {
+            let args = [x, y].map(|n| Val::Int(u128::from(u64::from_ne_bytes(n.to_ne_bytes()))));
             let r1 = eval::run_in(
                 func.view(),
-                &[Val::Int(u128::from(x as u64)), Val::Int(u128::from(y as u64))],
+                &args,
                 10_000,
                 alloc,
             )
             .unwrap();
             let r2 = eval::run_in(
                 ov,
-                &[Val::Int(u128::from(x as u64)), Val::Int(u128::from(y as u64))],
+                &args,
                 10_000,
                 alloc,
             )
@@ -5348,9 +5355,9 @@ mod tests {
 
         for &(n, a, k) in &[(0i64, 5i64, 9i64), (1, 10, 20), (17, -3, 42)] {
             let args = [
-                Val::Int(u128::from(n as u64)),
-                Val::Int(u128::from(a as u64)),
-                Val::Int(u128::from(k as u64)),
+                Val::Int(u128::from(u64::from_ne_bytes(n.to_ne_bytes()))),
+                Val::Int(u128::from(u64::from_ne_bytes(a.to_ne_bytes()))),
+                Val::Int(u128::from(u64::from_ne_bytes(k.to_ne_bytes()))),
             ];
             let r_ref = eval::run_in(func.view(), &args, 100_000, alloc).unwrap();
             let r_new = eval::run_in(single_out.func.view(), &args, 100_000, alloc).unwrap();

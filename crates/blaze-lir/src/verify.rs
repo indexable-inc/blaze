@@ -21,11 +21,12 @@
 //! head, and so the dominance rule above, unchanged, is what refuses in its output any value
 //! that would cross a poll outside the state.
 
-use core::alloc::Allocator;
-use blaze_own::Vec;
-use core::fmt;
+use core::{alloc::Allocator, fmt};
+
+use blaze_own::{Alloc, Erased, cap::Vec};
 
 use crate::{
+    GuardedVec, guard_vec,
     cfg::CfgAnalysis,
     flags::{Flags, Ordering},
     func::{
@@ -95,14 +96,22 @@ fn block(at: usize, rule: &'static str) -> VerifyError {
     VerifyError { at: At::Block(u32::try_from(at).unwrap_or(NONE)), rule }
 }
 
+fn walk_rule(error: WalkError<&'static str>) -> &'static str {
+    match error {
+        WalkError::Short => "operands past the end of `extra`",
+        WalkError::NoScrutinee => "cases with no scrutinee before them",
+        WalkError::Visit(rule) => rule,
+    }
+}
+
 /// Whether `first..first + len` lies in a column of `of` items.
 fn within(first: u32, len: u32, of: usize) -> bool {
-    (first as u64 + len as u64) <= of as u64
+    usize::try_from(u64::from(first) + u64::from(len)).is_ok_and(|end| end <= of)
 }
 
 /// Whether a 0-or-1-plus-row field names nothing or a row of a table of `rows`.
 fn optional(field: u32, rows: usize) -> bool {
-    field as usize <= rows
+    crate::index(field) <= rows
 }
 
 /// THE PROOF THAT A VIEW IS LIR (D163, rule 74): a [`View`] that [`verify`] checked all the
@@ -168,7 +177,6 @@ impl<A: core::alloc::Allocator> VerifiedFunc<A> {
 
     /// The function, its proof given up: changing it needs a new [`VerifiedFunc::new`].
     pub fn into_func(self) -> crate::Func<A> {
-        let _ = core::any::type_name::<A>();
         self.func
     }
 }
@@ -236,18 +244,11 @@ pub fn structure(view: View<'_>) -> Result {
                 visit(word).map_err(|rule| inst(&view, at, rule))?;
             }
             Layout::Extra(fields) => {
-                if data as usize != next_extra {
+                if crate::index(data) != next_extra {
                     return Err(inst(&view, at, "operands that do not follow the instruction before's in `extra`"));
                 }
                 let words = view.extra.get(next_extra..).ok_or_else(|| inst(&view, at, "operands past the end of `extra`"))?;
-                let taken = walk(words, fields, ty, view.tys, &mut visit).map_err(|error| {
-                    let rule = match error {
-                        WalkError::Short => "operands past the end of `extra`",
-                        WalkError::NoScrutinee => "cases with no scrutinee before them",
-                        WalkError::Visit(rule) => rule,
-                    };
-                    inst(&view, at, rule)
-                })?;
+                let taken = walk(words, fields, ty, view.tys, &mut visit).map_err(|error| inst(&view, at, walk_rule(error)))?;
                 next_extra = next_extra.checked_add(taken).ok_or_else(|| inst(&view, at, "operand offset overflow"))?;
             }
         }
@@ -284,7 +285,7 @@ fn check_ty(view: &View<'_>, ty: Ty) -> core::result::Result<(), &'static str> {
         return Err("a type of no known encoding");
     }
     match ty.compound_row() {
-        Some(row) if row as usize >= view.compounds.len() => Err("a compound type past `compounds`"),
+        Some(row) if crate::index(row) >= view.compounds.len() => Err("a compound type past `compounds`"),
         Some(_) | None => Ok(()),
     }
 }
@@ -292,17 +293,17 @@ fn check_ty(view: &View<'_>, ty: Ty) -> core::result::Result<(), &'static str> {
 /// Whether one word of an operand names something that exists.
 fn index(view: &View<'_>, word: Word, values: usize, blocks: usize) -> core::result::Result<(), &'static str> {
     let ok = match word {
-        Word::Value(value) => (value as usize) < values,
-        Word::Block(block) => (block as usize) < blocks,
+        Word::Value(value) => crate::index(value) < values,
+        Word::Block(block) => crate::index(block) < blocks,
         Word::Of(field, word) => match field {
             Field::IntCond => crate::flags::IntCond::from_word(word).is_some(),
             Field::FloatCond => crate::flags::FloatCond::from_word(word).is_some(),
             Field::Rmw => crate::flags::AtomicRmw::from_word(word).is_some(),
-            Field::Ref => (word as usize) < view.refs.len(),
-            Field::Sig => (word as usize) < view.sigs.len(),
-            Field::Slot => (word as usize) < view.slots.len(),
-            Field::Intrinsic => (word as usize) < view.intrinsics.len(),
-            Field::Asm => (word as usize) < view.asms.len(),
+            Field::Ref => crate::index(word) < view.refs.len(),
+            Field::Sig => crate::index(word) < view.sigs.len(),
+            Field::Slot => crate::index(word) < view.slots.len(),
+            Field::Intrinsic => crate::index(word) < view.intrinsics.len(),
+            Field::Asm => crate::index(word) < view.asms.len(),
             Field::Imm
             | Field::Offset
             | Field::Mask
@@ -338,7 +339,7 @@ fn structure_blocks(view: &View<'_>) -> Result {
     }
     let mut previous = None;
     for (b, (&start, &kind)) in view.block_starts.iter().zip(view.block_kinds).enumerate() {
-        if start as usize >= n {
+        if crate::index(start) >= n {
             return Err(block(b, "a block that starts past the last instruction"));
         }
         if previous.is_some_and(|prev| start <= prev) {
@@ -353,13 +354,13 @@ fn structure_blocks(view: &View<'_>) -> Result {
 }
 
 fn column_range<T>(column: &[T], first: u32, len: u32) -> Result<&[T]> {
-    column.get(first as usize..).and_then(|tail| tail.get(..len as usize))
+    column.get(crate::index(first)..).and_then(|tail| tail.get(..crate::index(len)))
         .ok_or_else(|| func("a table range past its column"))
 }
 
 fn structure_tables(view: &View<'_>) -> Result {
     let ptr_bytes = view.head.ptr_bits / 8;
-    if view.head.sig as usize >= view.sigs.len() {
+    if crate::index(view.head.sig) >= view.sigs.len() {
         return Err(func("its own signature past `sigs`"));
     }
     // Establish disjoint ranges before walking any variable-length row.
@@ -416,7 +417,7 @@ fn structure_tables(view: &View<'_>) -> Result {
     for (r, rec) in view.refs.iter().enumerate() {
         match RefKind::from_word(rec.kind) {
             None => return Err(row("refs", r, "a kind of no known meaning")),
-            Some(RefKind::Data) if rec.place as usize >= view.datas.len() => {
+            Some(RefKind::Data) if crate::index(rec.place) >= view.datas.len() => {
                 return Err(row("refs", r, "data past `datas`"));
             }
             Some(RefKind::Data | RefKind::Func | RefKind::Static | RefKind::Tls | RefKind::Vtable) => {}
@@ -428,8 +429,8 @@ fn structure_tables(view: &View<'_>) -> Result {
         }
         let relocs = column_range(view.data_relocs, rec.relocs_first, rec.relocs_len)?;
         for reloc in relocs {
-            if reloc.target as usize >= view.refs.len()
-                || reloc.offset as u64 + ptr_bytes as u64 > rec.bytes_len as u64
+            if crate::index(reloc.target) >= view.refs.len()
+                || u64::from(reloc.offset) + u64::from(ptr_bytes) > u64::from(rec.bytes_len)
             {
                 return Err(row("datas", r, "an address past its data or naming no reference"));
             }
@@ -437,8 +438,8 @@ fn structure_tables(view: &View<'_>) -> Result {
         let positions = column_range(view.data_positions, rec.positions_first, rec.positions_len)?;
         let mut end = 0u64;
         for position in positions {
-            let at = position.offset as u64;
-            if PositionField::from_word(position.field).is_none() || at + 4 > rec.bytes_len as u64 {
+            let at = u64::from(position.offset);
+            if PositionField::from_word(position.field).is_none() || at + 4 > u64::from(rec.bytes_len) {
                 return Err(row("datas", r, "a source position of no known field, or past its data"));
             }
             if at < end {
@@ -457,7 +458,7 @@ fn structure_tables(view: &View<'_>) -> Result {
         }
     }
     for (r, rec) in view.intrinsics.iter().enumerate() {
-        if rec.sig as usize >= view.sigs.len() {
+        if crate::index(rec.sig) >= view.sigs.len() {
             return Err(row("intrinsics", r, "a signature past `sigs`"));
         }
         if core::str::from_utf8(column_range(view.names, rec.name_first, rec.name_len)?).is_err() {
@@ -515,7 +516,7 @@ fn structure_tables(view: &View<'_>) -> Result {
             {
                 return Err(row("asms", r, "an operand's register that is not UTF-8, or its class or padding of no meaning"));
             }
-            if matches!(kind, AsmOperandKind::Sym) && operand.aux as usize >= view.refs.len() {
+            if matches!(kind, AsmOperandKind::Sym) && crate::index(operand.aux) >= view.refs.len() {
                 return Err(row("asms", r, "a `sym` operand naming no reference"));
             }
         }
@@ -524,7 +525,9 @@ fn structure_tables(view: &View<'_>) -> Result {
         return Err(func("target features that are not UTF-8"));
     }
     for r in 0..view.sigs.len() {
-        let id = u32::try_from(r).map_err(|_| row("sigs", r, "a signature index beyond u32"))?;
+        let Ok(id) = u32::try_from(r) else {
+            return Err(row("sigs", r, "a signature index beyond u32"));
+        };
         let sig = view.sig(SigId(id));
         let mut sret = false;
         for param in sig.params {
@@ -555,12 +558,12 @@ fn structure_tables(view: &View<'_>) -> Result {
 fn tiles(ranges: impl Iterator<Item = (u32, u32)>, total: usize) -> bool {
     let mut at = 0u64;
     for (first, len) in ranges {
-        if first as u64 != at {
+        if u64::from(first) != at {
             return false;
         }
-        at += len as u64;
+        at += u64::from(len);
     }
-    at == total as u64
+    usize::try_from(at) == Ok(total)
 }
 
 /// Each list table's rows lie one after another in their columns, in row order, and fill
@@ -603,7 +606,7 @@ fn canonical(view: &View<'_>) -> Result {
             offset += u64::from(len);
         }
     }
-    if offset != view.asm_text.len() as u64 {
+    if usize::try_from(offset) != Ok(view.asm_text.len()) {
         return Err(row("asms", 0, "asm text ranges that do not follow one another in row order"));
     }
     Ok(())
@@ -616,28 +619,28 @@ fn structure_debug(view: &View<'_>) -> Result {
         }
     }
     for (r, &scope) in view.span_scopes.iter().enumerate() {
-        if scope as u64 >= SCOPE_IN as u64 + view.scope_parents.len() as u64 {
+        if scope.checked_sub(SCOPE_IN).is_some_and(|id| crate::index(id) >= view.scope_parents.len()) {
             return Err(row("span_scopes", r, "a scope past `scope_parents`"));
         }
     }
     for (r, &inlined) in view.span_inlined.iter().enumerate() {
-        if inlined != NONE && inlined as usize >= view.inlined.len() {
+        if inlined != NONE && crate::index(inlined) >= view.inlined.len() {
             return Err(row("span_inlined", r, "an inlined body past `inlined`"));
         }
     }
     for (r, &parent) in view.scope_parents.iter().enumerate() {
-        if parent != NONE && parent as usize >= r {
+        if parent != NONE && crate::index(parent) >= r {
             return Err(row("scope_parents", r, "a parent that does not come before it"));
         }
     }
     for (r, rec) in view.inlined.iter().enumerate() {
-        if rec.parent != NONE && rec.parent as usize >= r {
+        if rec.parent != NONE && crate::index(rec.parent) >= r {
             return Err(row("inlined", r, "a parent that does not come before it"));
         }
     }
     for (r, rec) in view.variables.iter().enumerate() {
-        if rec.slot as usize >= view.slots.len()
-            || (rec.scope != NONE && rec.scope as usize >= view.scope_parents.len())
+        if crate::index(rec.slot) >= view.slots.len()
+            || (rec.scope != NONE && crate::index(rec.scope) >= view.scope_parents.len())
             || rec.param > 1
         {
             return Err(row("variables", r, "a slot or scope past its table, or a parameter flag of no meaning"));
@@ -739,12 +742,18 @@ pub fn sole_switch_default(view: &View<'_>, block: Block) -> Option<Value> {
     if reached == 1 { scrutinee } else { None }
 }
 
+fn block_id(b: usize) -> Result<u32> {
+    let Ok(id) = u32::try_from(b) else {
+        return Err(block(b, "block index overflow"));
+    };
+    Ok(id)
+}
+
 /// The block of each instruction, by layout.
-fn block_of<'a, A: Allocator>(view: &View<'_>, alloc: &'a A) -> Result<Vec<u32, &'a A>> {
-    let mut of = Vec::with_capacity_in(view.len(), alloc);
-    of.resize(view.len(), 0u32);
+fn block_of<'a>(view: &View<'_>, scratch: Alloc<'a>) -> Result<GuardedVec<'a, u32>> {
+    let mut of = guard_vec(with alloc = scratch { Vec::from_elem(0u32, view.len()) }, scratch);
     for b in 0..view.blocks() {
-        let id = u32::try_from(b).map_err(|_| block(b, "block index overflow"))?;
+        let id = block_id(b)?;
         of.get_mut(view.block(Block(id))).ok_or_else(|| block(b, "invalid block range"))?.fill(id);
     }
     Ok(of)
@@ -756,7 +765,7 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
     // Blocks: parameters at the head, one terminator at the end; landing blocks' one
     // parameter.
     for b in 0..view.blocks() {
-        let id = Block(u32::try_from(b).map_err(|_| block(b, "block index overflow"))?);
+        let id = Block(block_id(b)?);
         let range = view.block(id);
         let params = view.params(id);
         let kind = view.block_kind(id);
@@ -789,10 +798,11 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
     if !cfg.dom_settled {
         return Err(func("incomplete dominator analysis"));
     }
-    let mut pred_counts = Vec::with_capacity_in(view.blocks(), alloc);
-    pred_counts.resize(view.blocks(), 0u32);
+    let arena = Erased::new(alloc);
+    let scratch = arena.handle();
+    let mut pred_counts = guard_vec(with alloc = scratch { Vec::from_elem(0u32, view.blocks()) }, scratch);
     for b in 0..view.blocks() {
-        let b_u32 = u32::try_from(b).map_err(|_| block(b, "block index overflow"))?;
+        let b_u32 = block_id(b)?;
         let mut valid = true;
         edges(view, view.terminator(Block(b_u32)), |edge| {
             if let Some(count) = pred_counts.get_mut(edge.to.index()) {
@@ -805,10 +815,10 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
             return Err(block(b, "edge past the last block"));
         }
     }
-    let of = block_of(view, alloc)?;
+    let of = block_of(view, scratch)?;
     // Edges.
     for b in 0..view.blocks() {
-        let at = view.terminator(Block(u32::try_from(b).map_err(|_| block(b, "block index overflow"))?));
+        let at = view.terminator(Block(block_id(b)?));
         let mut bad = None;
         edges(view, at, |edge| {
             if bad.is_some() {
@@ -868,12 +878,10 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
         .map_err(|rule| inst(view, at, rule))?;
         // Even unreachable operands must name values (including variadic
         // arguments and asm inputs, which have no declared parameter type).
-        let mut bad = None;
-        let mut visit = |word: Word| -> core::result::Result<(), ()> {
+        let mut visit = |word: Word| {
             if let Word::Value(value) = word {
                 if let Some(rule) = dominance(view, &cfg, &of, value, at) {
-                    bad = Some(rule);
-                    return Err(());
+                    return Err(rule);
                 }
             }
             Ok(())
@@ -882,16 +890,13 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
             Layout::None => {}
             Layout::Data(field) => {
                 if field == Field::Value {
-                    let _ = visit(Word::Value(data));
+                    visit(Word::Value(data)).map_err(|rule| inst(view, at, rule))?;
                 }
             }
             Layout::Extra(fields) => {
-                let words = view.extra.get(data as usize..).ok_or_else(|| inst(view, at, "invalid operand offset"))?;
-                let _ = walk(words, fields, ty, view.tys, &mut visit);
+                let words = view.extra.get(crate::index(data)..).ok_or_else(|| inst(view, at, "invalid operand offset"))?;
+                walk(words, fields, ty, view.tys, &mut visit).map_err(|error| inst(view, at, walk_rule(error)))?;
             }
-        }
-        if let Some(rule) = bad {
-            return Err(inst(view, at, rule));
         }
     }
     let own_conv = Conv::from_byte(own.conv);
@@ -929,9 +934,10 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
     }
     let is_fragment = own_conv == Some(Conv::GpuFragment);
     let is_device_helper = own_conv == Some(Conv::GpuDevice);
-    let mut val_level = Vec::with_capacity_in(view.len(), alloc);
-    val_level.resize(view.len(), UNIFORM);
-    let mut required = Vec::new_in(alloc);
+    let arena = Erased::new(alloc);
+    let scratch = arena.handle();
+    let mut val_level = guard_vec(with alloc = scratch { Vec::from_elem(UNIFORM, view.len()) }, scratch);
+    let mut required = guard_vec(Vec::new(), scratch);
     // Classify stage legality, result uniformity floors and convergence in one exhaustive pass.
     for (at, level) in val_level.iter_mut().enumerate() {
         let op = view.op(at);
@@ -957,11 +963,11 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
                 return Err(inst(view, at, "`gpu_deriv` is only valid in `gpu_fragment` or `gpu_device` functions"));
             }
             Op::GpuDiscard => {}
-            Op::GpuDeriv => required.push((at, SUBGROUP)),
+            Op::GpuDeriv => with alloc = scratch { required.push((at, SUBGROUP)) },
             Op::GpuBarrier => {
                 let scope = *view.data.get(at).ok_or_else(|| func("missing barrier scope"))?;
                 let subgroup = (scope & gpu_barrier::SCOPE_MASK) == gpu_barrier::SCOPE_SUBGROUP;
-                required.push((at, if subgroup { SUBGROUP } else { UNIFORM }));
+                with alloc = scratch { required.push((at, if subgroup { SUBGROUP } else { UNIFORM })) };
             }
             Op::TexSample => {
                 let mut o = view.operands(at);
@@ -974,7 +980,7 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
                     ));
                 }
                 if implicit {
-                    required.push((at, SUBGROUP));
+                    with alloc = scratch { required.push((at, SUBGROUP)) };
                 }
             }
             Op::GpuBuiltin => {
@@ -990,7 +996,7 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
                 };
             }
             Op::SubgroupOp => {
-                required.push((at, SUBGROUP));
+                with alloc = scratch { required.push((at, SUBGROUP)) };
                 let Some(kind) = SubgroupKind::from_word(view.operands(at).imm()) else {
                     return Err(inst(view, at, "a `subgroup_op` with an unknown kind"));
                 };
@@ -1022,7 +1028,7 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
                 // nor a signature carries its attributes. Without a verified, freely movable
                 // PURE call, assume the helper could contain a workgroup barrier.
                 if !view.flags(at).contains(Flags::PURE) {
-                    required.push((at, UNIFORM));
+                    with alloc = scratch { required.push((at, UNIFORM)) };
                 }
                 if matches!(op, Op::Call | Op::CallIndirect) {
                     *level = VARYING;
@@ -1059,12 +1065,11 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
     if skip_convergence_plant || required.is_empty() {
         return Ok(());
     }
-    let mut blk_level = Vec::with_capacity_in(view.blocks(), alloc);
-    blk_level.resize(view.blocks(), UNIFORM);
+    let mut blk_level = guard_vec(with alloc = scratch { Vec::from_elem(UNIFORM, view.blocks()) }, scratch);
     verify_gpu_convergence(view, cfg, of, alloc, &mut val_level, &mut blk_level)?;
-    for &(at, req) in &required {
+    for &(at, req) in required.iter() {
         let b = *of.get(at).ok_or_else(|| func("missing instruction block"))?;
-        if cfg.is_reachable(b) && *blk_level.get(b as usize).ok_or_else(|| func("missing block level"))? > req {
+        if cfg.is_reachable(b) && *blk_level.get(crate::index(b)).ok_or_else(|| func("missing block level"))? > req {
             return Err(inst(view, at, "a convergent GPU operation inside divergent control flow"));
         }
         if cfg.is_reachable(b) && matches!(view.op(at), Op::CallIndirect | Op::TailCallIndirect) {
@@ -1082,12 +1087,12 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
 fn unvisited_postdom(next: &mut [u32], mut b: u32) -> Result<u32> {
     let invalid = || func("invalid postdominator link");
     loop {
-        let parent = *next.get(b as usize).ok_or_else(invalid)?;
+        let parent = *next.get(crate::index(b)).ok_or_else(invalid)?;
         if parent == b {
             return Ok(b);
         }
-        let grandparent = *next.get(parent as usize).ok_or_else(invalid)?;
-        *next.get_mut(b as usize).ok_or_else(invalid)? = grandparent;
+        let grandparent = *next.get(crate::index(parent)).ok_or_else(invalid)?;
+        *next.get_mut(crate::index(b)).ok_or_else(invalid)? = grandparent;
         b = grandparent;
     }
 }
@@ -1103,12 +1108,14 @@ fn verify_gpu_convergence<A: Allocator>(
     val_level: &mut [u8],
     blk_level: &mut [u8],
 ) -> Result {
-    let mut first = Vec::from_elem_in(usize::MAX, view.len(), alloc);
-    let mut uses = Vec::new_in(alloc);
+    let arena = Erased::new(alloc);
+    let scratch = arena.handle();
+    let mut first = guard_vec(with alloc = scratch { Vec::from_elem(usize::MAX, view.len()) }, scratch);
+    let mut uses = guard_vec(Vec::new(), scratch);
     let mut invalid_link = false;
     let mut link = |def: usize, user: usize| {
         if let Some(head) = first.get_mut(def) {
-            uses.push((user, *head));
+            with alloc = scratch { uses.push((user, *head)) };
             *head = uses.len() - 1;
         } else {
             invalid_link = true;
@@ -1123,7 +1130,7 @@ fn verify_gpu_convergence<A: Allocator>(
             // uniform and inherit their operands' levels.
             let ty = Ty(*view.tys.get(at).ok_or_else(|| func("missing value type"))?);
             if val_level.get(at) == Some(&UNIFORM) && !ty.is_none() {
-                view.each_value(at, |def| link(def as usize, at));
+                view.each_value(at, |def| link(crate::index(def), at));
             }
         }
         if matches!(view.op(term), Op::Br | Op::Switch) {
@@ -1149,16 +1156,21 @@ fn verify_gpu_convergence<A: Allocator>(
     if !postdom.dom_settled {
         return Err(func("incomplete postdominator analysis"));
     }
-    let exit = u32::try_from(view.blocks()).map_err(|_| func("GPU exit block overflow"))?;
-    let mut next = Vec::with_capacity_in(postdom.blocks, alloc);
+    let Ok(exit) = u32::try_from(view.blocks()) else {
+        return Err(func("GPU exit block overflow"));
+    };
+    let mut next = guard_vec(with alloc = scratch { Vec::with_capacity(postdom.blocks) }, scratch);
     for b in 0..postdom.blocks {
-        next.push(u32::try_from(b).map_err(|_| func("postdominator index overflow"))?);
+        let Ok(id) = u32::try_from(b) else {
+            return Err(func("postdominator index overflow"));
+        };
+        with alloc = scratch { next.push(id) }
     }
-    let mut work = Vec::new_in(alloc);
+    let mut work = guard_vec(Vec::new(), scratch);
     for level in [VARYING, SUBGROUP] {
         for (at, &seed) in val_level.iter().enumerate() {
             if seed == level && cfg.is_reachable(*of.get(at).ok_or_else(|| func("missing instruction block"))?) {
-                work.push(at);
+                with alloc = scratch { work.push(at) };
             }
         }
         while let Some(at) = work.pop() {
@@ -1168,7 +1180,7 @@ fn verify_gpu_convergence<A: Allocator>(
                 let current = val_level.get_mut(user).ok_or_else(|| func("missing GPU value level"))?;
                 if *current < level {
                     *current = level;
-                    work.push(user);
+                    with alloc = scratch { work.push(user) };
                 }
                 edge = following;
             }
@@ -1191,15 +1203,15 @@ fn verify_gpu_convergence<A: Allocator>(
                 let mut c = unvisited_postdom(&mut next, succ)?;
                 // Compression can skip the stop itself. Stop at any ancestor of it.
                 while c != exit && !postdom.dominates(c, stop) {
-                    *blk_level.get_mut(c as usize).ok_or_else(|| func("missing GPU block level"))? = level;
+                    *blk_level.get_mut(crate::index(c)).ok_or_else(|| func("missing GPU block level"))? = level;
                     let term = view.terminator(Block(c));
                     let current = val_level.get_mut(term).ok_or_else(|| func("missing GPU value level"))?;
                     if *current < level {
                         *current = level;
-                        work.push(term);
+                        with alloc = scratch { work.push(term) };
                     }
                     let parent = postdom.idom(c);
-                    let link = next.get_mut(c as usize).ok_or_else(|| func("invalid postdominator link"))?;
+                    let link = next.get_mut(crate::index(c)).ok_or_else(|| func("invalid postdominator link"))?;
                     *link = if parent == NONE { exit } else { parent };
                     c = unvisited_postdom(&mut next, c)?;
                 }
@@ -1215,7 +1227,7 @@ fn dominance<A: Allocator>(view: &View<'_>, cfg: &CfgAnalysis<A>, of: &[u32], va
     if view.ty(Value(value)).is_none() {
         return Some("a use of an instruction that makes no value");
     }
-    let value = value as usize;
+    let value = crate::index(value);
     let (Some(&use_block), Some(&defining_block)) = (of.get(at), of.get(value)) else {
         return Some("a value outside the block map");
     };
@@ -1584,7 +1596,7 @@ fn types<A: Allocator>(
             let mask = o.mask();
             need(
                 a == b && matches!(a.form(), Form::Vector) && matches!(ty.form(), Form::Vector) && ty.lane() == a.lane()
-                    && mask.len() == ty.lanes() as usize && mask.iter().all(|&it| it < 2 * a.lanes()),
+                    && mask.len() == crate::index(ty.lanes()) && mask.iter().all(|&it| it < 2 * a.lanes()),
                 "a shuffle whose lanes are not its operands' or its result's",
             )
         }
@@ -1663,7 +1675,7 @@ fn types<A: Allocator>(
             let operands = view.asm_operands_of(asm);
             need(
                 operands.iter().all(|it| {
-                    AsmOperandKind::from_byte(it.kind) != Some(AsmOperandKind::Label) || (it.aux as usize) < labels_len
+                    AsmOperandKind::from_byte(it.kind) != Some(AsmOperandKind::Label) || crate::index(it.aux) < labels_len
                 }),
                 "an asm label operand past its `asm_br` labels",
             )?;
@@ -1679,15 +1691,17 @@ fn types<A: Allocator>(
         }
         Op::Project => {
             let v = t(o.value());
-            let k = o.imm() as usize;
+            let k = crate::index(o.imm());
             need(view.members(v).get(k) == Some(&ty.0), "a projection of a member its compound has not")
         }
         Op::FrameAddress | Op::ReturnAddress | Op::StackPointer => need(ty == Ty::PTR, "a machine address that is not a pointer"),
         Op::Jump | Op::Unreachable | Op::Trap => Ok(()),
         Op::Br => need(t(o.value()) == Ty::I1, "a branch on a value that is not i1"),
         Op::Switch => {
-            let mut seen: Vec<u128, &A> = Vec::new_in(alloc);
-            check_literal(view, o, op, ty, |value| seen.push(value))?;
+            let arena = Erased::new(alloc);
+            let scratch = arena.handle();
+            let mut seen = guard_vec(Vec::new(), scratch);
+            check_literal(view, o, op, ty, |value| with alloc = scratch { seen.push(value) })?;
             seen.sort_unstable();
             need(seen.windows(2).all(|it| it.first() != it.last()), "two cases of one value")
         }

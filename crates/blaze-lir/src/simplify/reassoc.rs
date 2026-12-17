@@ -4,9 +4,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, cap::Vec};
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
     dce::{self, Item, NONE},
     op_latency_cycles, to_idx, to_u32,
@@ -53,7 +54,7 @@ fn eligible(view: &View<'_>, i: usize) -> bool {
 
 /// Stable order for equal-depth leaves. Bound the tiny-tree insertion sort,
 /// then use one counting pass per key byte, reusing the DFS stack as scratch.
-fn order<A: Allocator>(leaves: &mut [u32], scratch: &mut Vec<u32, A>, depth: impl Fn(u32) -> u64) -> Option<()> {
+fn order(leaves: &mut [u32], scratch: &mut Vec<u32>, depth: impl Fn(u32) -> u64) -> Option<()> using alloc: Alloc<'_> {
     if leaves.len() <= 16 {
         for i in 1..leaves.len() {
             let mut j = i;
@@ -88,11 +89,11 @@ fn order<A: Allocator>(leaves: &mut [u32], scratch: &mut Vec<u32, A>, depth: imp
     Some(())
 }
 
-fn plan<A: Allocator + Copy>(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32, A>, alloc: A) -> Option<()> {
-    let mut stack = Vec::new_in(alloc);
-    let mut inner = Vec::new_in(alloc);
-    let mut carried: Vec<(u32, u32), A> = Vec::new_in(alloc);
-    let mut dep_mask: Vec<u64, A> = Vec::new_in(alloc);
+fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()> using alloc: Alloc<'_> {
+    let mut stack = scratch_vec(0, alloc);
+    let mut inner = scratch_vec(0, alloc);
+    let mut carried: crate::GuardedVec<'_, (u32, u32)> = scratch_vec(0, alloc);
+    let mut dep_mask: crate::GuardedVec<'_, u64> = scratch_vec(0, alloc);
     for b in 0..view.blocks() {
         let range = view.block(Block(to_u32(b)));
         let mut has_tree = false;
@@ -272,16 +273,18 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
         return Ok(None);
     }
     let init = Node { depth: 0, uses: 0, role: Role::Keep };
-    let mut nodes = dce::filled(view.len(), init, &alloc);
+    let heap = Erased::new(alloc);
+    let scratch = heap.handle();
+    let mut nodes = scratch_filled(view.len(), init, scratch);
     for i in 0..view.len() {
         dce::for_each_use(&view, i, |v| {
             let Some(n) = nodes.get_mut(to_idx(v)) else { return };
             n.uses = n.uses.saturating_add(1);
         });
     }
-    let mut leaves = Vec::new_in(alloc);
+    let mut leaves = scratch_vec(0, scratch);
     let invalid = || SimplifyError::Refused { inst: 0, what: "invalid reassociation tree" };
-    plan(&view, &mut nodes, &mut leaves, alloc).ok_or_else(invalid)?;
+    with alloc = scratch { plan(&view, &mut nodes, &mut leaves) }.ok_or_else(invalid)?;
     if leaves.is_empty() {
         return Ok(None);
     }
@@ -289,7 +292,7 @@ pub(super) fn try_reassociate<A: Allocator + Copy>(
     // Pre-number all surviving definitions, including forward references in
     // non-RPO layouts. Each chain replaces exactly as many nodes as it emits
     // in its own block, so the block start and kind columns stay unchanged.
-    let mut map = dce::filled(view.len(), NONE, &alloc);
+    let mut map = scratch_filled(view.len(), NONE, scratch);
     let mut next = 0;
     let mut changed = 0;
     for (i, node) in nodes.iter().enumerate() {

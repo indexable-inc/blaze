@@ -70,7 +70,7 @@ impl Out<'_, '_, '_> {
                 let mut operands = view.operands(inst);
                 let (a, b) = (operands.value().0, operands.value().0);
                 let mask = operands.try_mask().ok_or_else(|| self.refuse(inst, "truncated shuffle mask"))?;
-                if mask.len() != n as usize {
+                if mask.len() != crate::index(n) {
                     return Err(self.refuse(inst, "a `shuffle` whose mask is not as long as its result"));
                 }
                 let from_a = self.ty_of(a).lanes();
@@ -170,7 +170,7 @@ impl Out<'_, '_, '_> {
             let mut bits = 0u128;
             for i in 0..width {
                 let at = k * width + i;
-                let word = words.get((at / 32) as usize).ok_or_else(|| self.refuse(inst, "short vector constant"))?;
+                let word = words.get(crate::index(at / 32)).ok_or_else(|| self.refuse(inst, "short vector constant"))?;
                 if (*word >> (at % 32)) & 1 == 1 {
                     bits |= 1 << i;
                 }
@@ -233,7 +233,7 @@ impl Out<'_, '_, '_> {
     fn lane_offset(&self, inst: usize, offset: u32, k: u32, size: u32) -> Result<(u32, u32), LegalizeError> {
         let overflow = self.refuse(inst, "a vector access whose lane offsets do not fit an `i32`");
         let from = k.checked_mul(size).ok_or(overflow)?;
-        let delta = i32::try_from(from).map_err(|_| overflow)?;
+        let Ok(delta) = i32::try_from(from) else { return Err(overflow) };
         let at = i32::from_ne_bytes(offset.to_ne_bytes()).checked_add(delta).ok_or(overflow)?;
         Ok((u32::from_ne_bytes(at.to_ne_bytes()), from))
     }
@@ -455,7 +455,10 @@ impl Out<'_, '_, '_> {
         };
         let start = self.extra_at();
         self.push_word(id);
-        self.push_word(u32::try_from(renamed.len()).map_err(|_| LegalizeError::Full { table: "asm operands" })?);
+        let Ok(count) = u32::try_from(renamed.len()) else {
+            return Err(LegalizeError::Full { table: "asm operands" });
+        };
+        self.push_word(count);
         for &value in renamed.iter() {
             self.push_value(value);
         }

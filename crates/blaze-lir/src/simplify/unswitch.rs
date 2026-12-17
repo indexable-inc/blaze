@@ -14,19 +14,20 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::Vec;
+use blaze_own::{Alloc, Vec};
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, br_arm_target, coalesce_cfg, copy_with_exit_args, dead,
-        each, emit_folded_br, filled, for_each_use, forward_fixups_with_aliases, push_emit_val, push_mapped_extra,
-        owners, resolve_or_forward_fixups,
+        each, emit_folded_br, for_each_use, forward_fixups_with_aliases, push_emit_val, push_mapped_extra,
+        scratch_owners, resolve_or_forward_fixups,
     },
     at, idx_or_zero as to_idx, set_at, stream_fusion::known_defined, to_u32,
 };
 use crate::{
-    Block, BlockKind, Flags, Func, Op, Ty, View,
+    GuardedVec, Block, BlockKind, Flags, Func, Op, Ty, View,
     cfg::{AllPreds, CfgAnalysis, build_csr},
     func::{Conv, SigId},
     verify,
@@ -91,7 +92,7 @@ fn is_outer_invariant(
     at(defined, vi) && ((!at(in_loop, to_idx(vb)) && vb <= preheader) || is_pure_const(view, vi))
 }
 
-enum UnswitchKind<A: Allocator> {
+enum UnswitchKind<'a> {
     /// Loop-invariant `Op::Br` inside `loop_blocks`.
     /// When `hoist_cmp` is `Some(cmp_inst)`, `cmp_inst` is a pure, flag-free `Icmp`/`Fcmp`
     /// defined inside `loop_blocks` whose operands are outer-loop-invariant (or pure constants)
@@ -115,35 +116,35 @@ enum UnswitchKind<A: Allocator> {
         inner_exit: u32,
         body_is_then: bool,
         cond_inst: u32,
-        inner_blocks: Vec<u32, A>,
-        init_args: Vec<u32, A>,
-        exit_args: Vec<u32, A>,
+        inner_blocks: GuardedVec<'a, u32>,
+        init_args: GuardedVec<'a, u32>,
+        exit_args: GuardedVec<'a, u32>,
     },
 }
 
-struct UnswitchPlan<A: Allocator> {
+struct UnswitchPlan<'a> {
     preheader: u32,
     header: u32,
     /// Blocks belonging to the natural loop (sorted ascending, `loop_blocks[0] == header`).
-    loop_blocks: Vec<u32, A>,
+    loop_blocks: GuardedVec<'a, u32>,
     /// Blocks emitted in the `L_true` copy (in emission order).
-    l_true_blocks: Vec<u32, A>,
+    l_true_blocks: GuardedVec<'a, u32>,
     /// Blocks emitted in the `L_false` copy (in emission order).
-    l_false_blocks: Vec<u32, A>,
+    l_false_blocks: GuardedVec<'a, u32>,
     /// Outside blocks (`!in_loop`) reachable from `L_true` (empty when per-copy pruning is unused).
-    reach_out_true: Vec<bool, A>,
+    reach_out_true: GuardedVec<'a, bool>,
     /// Outside blocks (`!in_loop`) reachable from `L_false` (empty when per-copy pruning is unused).
-    reach_out_false: Vec<bool, A>,
-    kind: UnswitchKind<A>,
+    reach_out_false: GuardedVec<'a, bool>,
+    kind: UnswitchKind<'a>,
     /// Block index defining each instruction in `view`.
-    inst_block: Vec<u32, A>,
+    inst_block: GuardedVec<'a, u32>,
     /// Unique external exit block (if any) that receives direct def-uses from both copies.
     direct_exit: Option<u32>,
     /// Values defined in `loop_blocks` promoted to `direct_exit` block params.
-    escaped_vals: Vec<u32, A>,
+    escaped_vals: GuardedVec<'a, u32>,
 }
 
-fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
+fn find_inner_loop_guard_candidate<'a, A: Allocator + Copy>(
     view: &View<'_>,
     defined: &[bool],
     preheader: u32,
@@ -155,10 +156,8 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
     escaped_vals: &[u32],
     in_inner: &mut [bool],
     pos_true: &mut [u32],
-    alloc: A,
-) -> Option<UnswitchKind<A>> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: Alloc<'a>,
+) -> Option<UnswitchKind<'a>> {
 
     for &ih in loop_blocks {
         if ih == header || view.block_kind(Block(ih)) != BlockKind::Normal {
@@ -207,24 +206,24 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         if n_params == 0 || to_idx(at(view.extra, oe_at + 1)) != n_params {
             continue;
         }
-        let mut init_args: Vec<u32, A> = Vec::with_capacity_in(n_params, alloc);
+        let mut init_args: GuardedVec<'_, u32> = scratch_vec(n_params, wave_alloc);
         for k in 0..n_params {
-            init_args.push(at(view.extra, oe_at + 2 + k));
+            with alloc = wave_alloc { init_args.push(at(view.extra, oe_at + 2 + k)) };
         }
 
         // Collect all blocks in the inner natural sub-loop rooted at `ih`.
-        let mut inner_blocks: Vec<u32, A> = Vec::new_in(alloc);
+        let mut inner_blocks: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
         let mut work = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
         );
         set_at(in_inner, ih_idx, true);
-        inner_blocks.push(ih);
+        with alloc = wave_alloc { inner_blocks.push(ih) };
         for &l in inner_latches.iter() {
             if !at(in_inner, to_idx(l)) {
                 set_at(in_inner, to_idx(l), true);
-                inner_blocks.push(l);
-                with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { work.push(l) } } } };
+                with alloc = wave_alloc { inner_blocks.push(l) };
+                with alloc = wave_alloc { work.push(l) };
             }
         }
         let mut bad_inner = false;
@@ -236,8 +235,8 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
                 }
                 if !at(in_inner, to_idx(p)) {
                     set_at(in_inner, to_idx(p), true);
-                    inner_blocks.push(p);
-                    with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { with alloc = wave_alloc { work.push(p) } } } };
+                    with alloc = wave_alloc { inner_blocks.push(p) };
+                    with alloc = wave_alloc { work.push(p) };
                 }
             }
             if bad_inner {
@@ -245,7 +244,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             }
         }
         if bad_inner || at(in_inner, to_idx(outer_entry_blk)) {
-            for &ib in &inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(in_inner, to_idx(ib), false);
             }
             continue;
@@ -255,7 +254,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         // Parse `ih`'s `Op::Br(cond_inst, (t_blk, t_args), (e_blk, e_args))`.
         let ih_term = view.terminator(Block(ih));
         if view.op(ih_term) != Op::Br {
-            for &ib in &inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(in_inner, to_idx(ib), false);
             }
             continue;
@@ -274,7 +273,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             } else if at(in_inner, to_idx(e_blk)) && e_blk != ih && !at(in_inner, to_idx(t_blk)) {
                 (e_blk, t_blk, false, e_argc, hat + 3, t_argc)
             } else {
-                for &ib in &inner_blocks {
+                for &ib in inner_blocks.iter() {
                     set_at(in_inner, to_idx(ib), false);
                 }
                 continue;
@@ -286,7 +285,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             || view.block_kind(Block(inner_body)) != BlockKind::Normal
             || preds.get(to_idx(inner_body)) != Some(&[ih])
         {
-            for &ib in &inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(in_inner, to_idx(ib), false);
             }
             continue;
@@ -304,7 +303,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             || cond_idx < h_body_start
             || cond_idx >= h_body_end
         {
-            for &ib in &inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(in_inner, to_idx(ib), false);
             }
             continue;
@@ -335,7 +334,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             }
         }
         if !guard_ok || !uses_ih_param {
-            for &ib in &inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(in_inner, to_idx(ib), false);
             }
             continue;
@@ -344,12 +343,12 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         // Collect `exit_args` and ensure every non-`ih_param` exit arg is available at
         // `outer_entry_blk` in `L_false` (and not a non-param instruction of `ih`).
         let Some(exit_values) = view.extra.get(exit_args_start..).and_then(|tail| tail.get(..exit_argc)) else {
-            for &ib in &inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(in_inner, to_idx(ib), false);
             }
             return None;
         };
-        let mut exit_args: Vec<u32, A> = Vec::with_capacity_in(exit_values.len(), alloc);
+        let mut exit_args: GuardedVec<'_, u32> = scratch_vec(exit_values.len(), wave_alloc);
         let mut exit_args_ok = true;
         for &ea in exit_values {
             let eai = to_idx(ea);
@@ -363,10 +362,10 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
                     break;
                 }
             }
-            exit_args.push(ea);
+            with alloc = wave_alloc { exit_args.push(ea) };
         }
         if !exit_args_ok {
-            for &ib in &inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(in_inner, to_idx(ib), false);
             }
             continue;
@@ -374,7 +373,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
 
         // Ensure `ih` is the sole exiting block of `inner_blocks` (no early exits from body).
         let mut exits_ok = true;
-        for &ib in &inner_blocks {
+        for &ib in inner_blocks.iter() {
             if ib == ih {
                 continue;
             }
@@ -400,7 +399,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             }
         }
         if !exits_ok {
-            for &ib in &inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(in_inner, to_idx(ib), false);
             }
             continue;
@@ -417,7 +416,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
         }
         set_at(pos_true, to_idx(inner_body), next_pos);
         next_pos += 1;
-        for &ib in &inner_blocks {
+        for &ib in inner_blocks.iter() {
             if ib != ih && ib != inner_body {
                 set_at(pos_true, to_idx(ib), next_pos);
                 next_pos += 1;
@@ -479,7 +478,7 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
             }
         }
 
-        for &ib in &inner_blocks {
+        for &ib in inner_blocks.iter() {
             set_at(in_inner, to_idx(ib), false);
         }
         if !uses_ok {
@@ -501,36 +500,36 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
     None
 }
 
-struct InvariantBrAnalysis<A: Allocator> {
-    l_true_blocks: Vec<u32, A>,
-    l_false_blocks: Vec<u32, A>,
-    reach_out_true: Vec<bool, A>,
-    reach_out_false: Vec<bool, A>,
+struct InvariantBrAnalysis<'a> {
+    l_true_blocks: GuardedVec<'a, u32>,
+    l_false_blocks: GuardedVec<'a, u32>,
+    reach_out_true: GuardedVec<'a, bool>,
+    reach_out_false: GuardedVec<'a, bool>,
     direct_exit: Option<u32>,
-    escaped_vals: Vec<u32, A>,
+    escaped_vals: GuardedVec<'a, u32>,
 }
 
 /// Forward BFS from `header` staying inside `in_loop`, folding `br_blk`'s terminator to
 /// `take_then` (`true` -> `then`, `false` -> `else`). Returns `(copy_blocks_sorted, in_copy, exit_from_copy)`.
-fn collect_copy_reach<A: Allocator + Copy>(
+fn collect_copy_reach<'a>(
     view: &View<'_>,
     header: u32,
     in_loop: &[bool],
     br_blk: u32,
     br_inst: usize,
     take_then: bool,
-    alloc: A,
-) -> (Vec<u32, A>, Vec<bool, A>, Vec<bool, A>) {
+    wave_alloc: Alloc<'a>,
+) -> (GuardedVec<'a, u32>, GuardedVec<'a, bool>, GuardedVec<'a, bool>) {
     let blocks = view.blocks();
-    let mut in_copy = filled(blocks, false, &alloc);
-    let mut exit_from_copy = filled(blocks, false, &alloc);
-    let mut copy_blocks: Vec<u32, A> = Vec::new_in(alloc);
-    let mut work: Vec<u32, A> = Vec::new_in(alloc);
+    let mut in_copy = scratch_filled(blocks, false, wave_alloc);
+    let mut exit_from_copy = scratch_filled(blocks, false, wave_alloc);
+    let mut copy_blocks: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
+    let mut work: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
     let (folded_target, _, _) = br_arm_target(view, br_inst, take_then, to_idx);
 
     set_at(&mut in_copy, to_idx(header), true);
-    copy_blocks.push(header);
-    work.push(header);
+    with alloc = wave_alloc { copy_blocks.push(header) };
+    with alloc = wave_alloc { work.push(header) };
 
     while let Some(u) = work.pop() {
         if u == br_blk {
@@ -538,8 +537,8 @@ fn collect_copy_reach<A: Allocator + Copy>(
             if at(in_loop, ti) {
                 if !at(&in_copy, ti) {
                     set_at(&mut in_copy, ti, true);
-                    copy_blocks.push(folded_target);
-                    work.push(folded_target);
+                    with alloc = wave_alloc { copy_blocks.push(folded_target) };
+                    with alloc = wave_alloc { work.push(folded_target) };
                 }
             } else {
                 set_at(&mut exit_from_copy, ti, true);
@@ -552,8 +551,8 @@ fn collect_copy_reach<A: Allocator + Copy>(
                     if at(in_loop, ti) {
                         if !at(&in_copy, ti) {
                             set_at(&mut in_copy, ti, true);
-                            copy_blocks.push(edge.block);
-                            work.push(edge.block);
+                            with alloc = wave_alloc { copy_blocks.push(edge.block) };
+                            with alloc = wave_alloc { work.push(edge.block) };
                         }
                     } else {
                         set_at(&mut exit_from_copy, ti, true);
@@ -567,19 +566,19 @@ fn collect_copy_reach<A: Allocator + Copy>(
 }
 
 /// Forward BFS over outside blocks (`!in_loop`) starting from every block in `seeds`.
-fn collect_outside_reach<A: Allocator + Copy>(
+fn collect_outside_reach<'a>(
     view: &View<'_>,
     in_loop: &[bool],
     seeds: &[bool],
-    alloc: A,
-) -> Vec<bool, A> {
+    wave_alloc: Alloc<'a>,
+) -> GuardedVec<'a, bool> {
     let blocks = view.blocks();
-    let mut reach = filled(blocks, false, &alloc);
-    let mut work: Vec<u32, A> = Vec::new_in(alloc);
+    let mut reach = scratch_filled(blocks, false, wave_alloc);
+    let mut work: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
     for b in 0..blocks {
         if at(seeds, b) && !at(in_loop, b) {
             set_at(&mut reach, b, true);
-            work.push(to_u32(b));
+            with alloc = wave_alloc { work.push(to_u32(b)) };
         }
     }
     while let Some(u) = work.pop() {
@@ -589,7 +588,7 @@ fn collect_outside_reach<A: Allocator + Copy>(
                 let ti = to_idx(edge.block);
                 if !at(in_loop, ti) && !at(&reach, ti) {
                     set_at(&mut reach, ti, true);
-                    work.push(edge.block);
+                    with alloc = wave_alloc { work.push(edge.block) };
                 }
             }
         });
@@ -693,7 +692,7 @@ fn check_exit_edges_have_escaped_defs(
 }
 
 /// Per-copy reachability pruning and multi-exit escape analysis for an `InvariantBr` candidate.
-fn analyze_invariant_br<A: Allocator + Copy>(
+fn analyze_invariant_br<'a, A: Allocator + Copy>(
     view: &View<'_>,
     preheader: u32,
     header: u32,
@@ -704,12 +703,13 @@ fn analyze_invariant_br<A: Allocator + Copy>(
     br_blk: u32,
     br_inst: usize,
     alloc: A,
-) -> Option<InvariantBrAnalysis<A>> {
+    wave_alloc: Alloc<'a>,
+) -> Option<InvariantBrAnalysis<'a>> {
     let blocks = view.blocks();
     let (l_true_blocks, in_l_true, exit_from_true) =
-        collect_copy_reach(view, header, in_loop, br_blk, br_inst, true, alloc);
+        collect_copy_reach(view, header, in_loop, br_blk, br_inst, true, wave_alloc);
     let (l_false_blocks, in_l_false, exit_from_false) =
-        collect_copy_reach(view, header, in_loop, br_blk, br_inst, false, alloc);
+        collect_copy_reach(view, header, in_loop, br_blk, br_inst, false, wave_alloc);
 
     // Require `br_blk` itself to be reachable from `header` in both copies.
     if !at(&in_l_true, to_idx(br_blk)) || !at(&in_l_false, to_idx(br_blk)) {
@@ -722,12 +722,12 @@ fn analyze_invariant_br<A: Allocator + Copy>(
         return None;
     }
 
-    let reach_out_true = collect_outside_reach(view, in_loop, &exit_from_true, alloc);
-    let reach_out_false = collect_outside_reach(view, in_loop, &exit_from_false, alloc);
+    let reach_out_true = collect_outside_reach(view, in_loop, &exit_from_true, wave_alloc);
+    let reach_out_false = collect_outside_reach(view, in_loop, &exit_from_false, wave_alloc);
 
-    let mut shared_escaped_vals: Vec<u32, A> = Vec::new_in(alloc);
+    let mut shared_escaped_vals: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
     let mut seen_shared_escaped_vals = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-    let mut shared_user_blocks: Vec<u32, A> = Vec::new_in(alloc);
+    let mut shared_user_blocks: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
     let mut uses_ok = true;
 
     for b in 0..blocks {
@@ -761,10 +761,10 @@ fn analyze_invariant_br<A: Allocator + Copy>(
                             return;
                         }
                         if seen_shared_escaped_vals.insert(v) {
-                            shared_escaped_vals.push(v);
+                            with alloc = wave_alloc { shared_escaped_vals.push(v) };
                         }
                         if shared_user_blocks.last() != Some(&b_u32) {
-                            shared_user_blocks.push(b_u32);
+                            with alloc = wave_alloc { shared_user_blocks.push(b_u32) };
                         }
                     } else {
                         // Dead outside block using a loop-defined value: reject so `verify()` never sees `NONE`.
@@ -814,7 +814,7 @@ fn analyze_invariant_br<A: Allocator + Copy>(
                 return None;
             }
         }
-        for &u in &shared_user_blocks {
+        for &u in shared_user_blocks.iter() {
             if u < shared_exit {
                 return None;
             }
@@ -845,14 +845,14 @@ fn analyze_invariant_br<A: Allocator + Copy>(
 
         // Prove `shared_exit` dominates every `shared_user_blocks` entry: BFS from
         // `exit_blocks \ {shared_exit}` over `!in_loop` must not reach any shared user block.
-        let mut other_seeds = filled(blocks, false, &alloc);
+        let mut other_seeds = scratch_filled(blocks, false, wave_alloc);
         for &other_ex in exit_blocks {
             if other_ex != shared_exit {
                 set_at(&mut other_seeds, to_idx(other_ex), true);
             }
         }
-        let reach_other = collect_outside_reach(view, in_loop, &other_seeds, alloc);
-        for &u in &shared_user_blocks {
+        let reach_other = collect_outside_reach(view, in_loop, &other_seeds, wave_alloc);
+        for &u in shared_user_blocks.iter() {
             if at(&reach_other, to_idx(u)) {
                 return None;
             }
@@ -870,19 +870,18 @@ fn analyze_invariant_br<A: Allocator + Copy>(
     })
 }
 
-fn find_unswitch_candidate<A: Allocator + Copy>(
+fn find_unswitch_candidate<'a, A: Allocator + Copy>(
     view: &View<'_>,
     remaining_analyses: &mut u32,
     alloc: A,
-) -> Option<UnswitchPlan<A>> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: Alloc<'a>,
+) -> Option<UnswitchPlan<'a>> {
     let blocks = view.blocks();
     if blocks < 3 {
         return None;
     }
 
-    let inst_block = owners(view, &alloc);
+    let inst_block = scratch_owners(view, wave_alloc);
     let gpu = Conv::from_byte(view.sig(SigId(view.head.sig)).conv).is_some_and(Conv::is_gpu);
     let cfg = CfgAnalysis::build(view, alloc);
     let preds = AllPreds::from_cfg(&cfg, alloc);
@@ -890,9 +889,9 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
 
     // Index cross-block uses once, including target arguments. A failed nested-guard
     // search need only inspect users of the (bounded) loop's own definitions.
-    let mut use_offsets = filled(view.len().saturating_add(1), 0u32, &alloc);
-    let mut users: Vec<u32, A> = Vec::new_in(alloc);
-    build_csr(&mut use_offsets, &mut users, |v, n| v.resize(n, NONE), |emit| {
+    let mut use_offsets = scratch_filled(view.len().saturating_add(1), 0u32, wave_alloc);
+    let mut users: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
+    if !build_csr(&mut use_offsets, &mut *users, |v, n| with alloc = wave_alloc { v.resize(n, NONE) }, |emit| {
         for (inst, &user) in inst_block.iter().enumerate() {
             for_each_use(view, inst, |v| {
                 if at(&inst_block, to_idx(v)) != user {
@@ -900,11 +899,13 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
                 }
             });
         }
-    });
+    }) {
+        return None;
+    }
 
-    let mut in_loop = filled(blocks, false, &alloc);
-    let mut in_inner = filled(blocks, false, &alloc);
-    let mut pos_true = filled(blocks, NONE, &alloc);
+    let mut in_loop = scratch_filled(blocks, false, wave_alloc);
+    let mut in_inner = scratch_filled(blocks, false, wave_alloc);
+    let mut pos_true = scratch_filled(blocks, NONE, wave_alloc);
     for h in 1..blocks {
         let header = to_u32(h);
         let mut latches = blaze_own::LinearGuard::new(
@@ -932,15 +933,15 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
         }
 
         // Collect all blocks in the natural loop.
-        let mut loop_blocks: Vec<u32, A> = Vec::new_in(alloc);
-        let mut work: Vec<u32, A> = Vec::new_in(alloc);
+        let mut loop_blocks: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
+        let mut work: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
         set_at(&mut in_loop, h, true);
-        loop_blocks.push(header);
+        with alloc = wave_alloc { loop_blocks.push(header) };
         for &l in latches.iter() {
             if !at(&in_loop, to_idx(l)) {
                 set_at(&mut in_loop, to_idx(l), true);
-                loop_blocks.push(l);
-                work.push(l);
+                with alloc = wave_alloc { loop_blocks.push(l) };
+                with alloc = wave_alloc { work.push(l) };
             }
         }
         let mut malformed = false;
@@ -952,8 +953,8 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
                 }
                 if !at(&in_loop, to_idx(p)) {
                     set_at(&mut in_loop, to_idx(p), true);
-                    loop_blocks.push(p);
-                    work.push(p);
+                    with alloc = wave_alloc { loop_blocks.push(p) };
+                    with alloc = wave_alloc { work.push(p) };
                 }
             }
             if malformed {
@@ -961,7 +962,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
             }
         }
         if malformed || loop_blocks.len() > MAX_UNSWITCH_INSTS {
-            for &bb in &loop_blocks {
+            for &bb in loop_blocks.iter() {
                 set_at(&mut in_loop, to_idx(bb), false);
             }
             continue;
@@ -973,7 +974,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
         // and its state number must identify a single suspension point.
         let mut total_insts = 0usize;
         let mut cloneable = true;
-        for &bb in &loop_blocks {
+        for &bb in loop_blocks.iter() {
             let term = view.terminator(Block(bb));
             total_insts += view.block(Block(bb)).len();
             if total_insts > MAX_UNSWITCH_INSTS
@@ -993,21 +994,21 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
             }
         }
         if !cloneable {
-            for &bb in &loop_blocks {
+            for &bb in loop_blocks.iter() {
                 set_at(&mut in_loop, to_idx(bb), false);
             }
             continue;
         }
 
         // Collect all external exit targets of edges leaving `loop_blocks`.
-        let mut exit_blocks: Vec<u32, A> = Vec::new_in(alloc);
+        let mut exit_blocks: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
         let mut seen_exit_blocks = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-        for &bb in &loop_blocks {
+        for &bb in loop_blocks.iter() {
             let term = view.terminator(Block(bb));
             each(view, term, |item| {
                 if let Item::Edge(edge) = item {
                     if !at(&in_loop, to_idx(edge.block)) && seen_exit_blocks.insert(edge.block) {
-                        exit_blocks.push(edge.block);
+                        with alloc = wave_alloc { exit_blocks.push(edge.block) };
                     }
                 }
             });
@@ -1016,7 +1017,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
         // 1. Scan for an internal `Op::Br` whose condition is defined outside the loop (`<= preheader`),
         //    or is a pure, flag-free `Op::Icmp`/`Op::Fcmp` inside the loop with invariant operands.
         //    Uses per-copy reachability pruning so multi-exit loops (e.g. bounds-check traps) qualify!
-        for &bb in &loop_blocks {
+        for &bb in loop_blocks.iter() {
             let term = view.terminator(Block(bb));
             if view.op(term) != Op::Br {
                 continue;
@@ -1060,8 +1061,9 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
                 bb,
                 term,
                 alloc,
+                wave_alloc,
             ) {
-                for &lb in &loop_blocks {
+                for &lb in loop_blocks.iter() {
                     set_at(&mut in_loop, to_idx(lb), false);
                 }
                 return Some(UnswitchPlan {
@@ -1082,9 +1084,9 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
 
         // 2. Otherwise check the single-exit escape invariant and look for a nested inner loop
         //    whose first-iteration header guard `cond(init_args)` is outer-loop-invariant.
-        let mut escaped_vals: Vec<u32, A> = Vec::new_in(alloc);
+        let mut escaped_vals: GuardedVec<'_, u32> = scratch_vec(0, wave_alloc);
         let mut first_user = NONE;
-        for &bb in &loop_blocks {
+        for &bb in loop_blocks.iter() {
             for inst in view.block(Block(bb)) {
                 let start = to_idx(at(&use_offsets, inst));
                 let end = to_idx(at(&use_offsets, inst + 1));
@@ -1096,7 +1098,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
                     }
                 }
                 if escapes {
-                    escaped_vals.push(to_u32(inst));
+                    with alloc = wave_alloc { escaped_vals.push(to_u32(inst)) };
                 }
             }
         }
@@ -1114,13 +1116,13 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
             if all_preds_in_loop {
                 Some(ex)
             } else {
-                for &bb in &loop_blocks {
+                for &bb in loop_blocks.iter() {
                     set_at(&mut in_loop, to_idx(bb), false);
                 }
                 continue;
             }
         } else {
-            for &bb in &loop_blocks {
+            for &bb in loop_blocks.iter() {
                 set_at(&mut in_loop, to_idx(bb), false);
             }
             continue;
@@ -1138,45 +1140,45 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
             &escaped_vals,
             &mut in_inner,
             &mut pos_true,
-            alloc,
+            wave_alloc,
         ) else {
-            for &bb in &loop_blocks {
+            for &bb in loop_blocks.iter() {
                 set_at(&mut in_loop, to_idx(bb), false);
             }
             continue;
         };
 
-        let mut l_true_blocks: Vec<u32, A> = Vec::with_capacity_in(loop_blocks.len(), alloc);
-        let mut l_false_blocks: Vec<u32, A> = Vec::with_capacity_in(loop_blocks.len(), alloc);
+        let mut l_true_blocks: GuardedVec<'_, u32> = scratch_vec(loop_blocks.len(), wave_alloc);
+        let mut l_false_blocks: GuardedVec<'_, u32> = scratch_vec(loop_blocks.len(), wave_alloc);
         if let UnswitchKind::InnerLoopGuard { inner_header, inner_body, ref inner_blocks, .. } = kind {
-            for &ib in inner_blocks {
+            for &ib in inner_blocks.iter() {
                 set_at(&mut in_inner, to_idx(ib), true);
             }
-            for &lb in &loop_blocks {
+            for &lb in loop_blocks.iter() {
                 if lb < inner_header && !at(&in_inner, to_idx(lb)) {
-                    l_true_blocks.push(lb);
+                    with alloc = wave_alloc { l_true_blocks.push(lb) };
                 }
             }
-            l_true_blocks.push(inner_body);
-            for &ib in inner_blocks {
+            with alloc = wave_alloc { l_true_blocks.push(inner_body) };
+            for &ib in inner_blocks.iter() {
                 if ib != inner_header && ib != inner_body {
-                    l_true_blocks.push(ib);
+                    with alloc = wave_alloc { l_true_blocks.push(ib) };
                 }
             }
-            l_true_blocks.push(inner_header);
-            for &lb in &loop_blocks {
+            with alloc = wave_alloc { l_true_blocks.push(inner_header) };
+            for &lb in loop_blocks.iter() {
                 if lb > inner_header && !at(&in_inner, to_idx(lb)) {
-                    l_true_blocks.push(lb);
+                    with alloc = wave_alloc { l_true_blocks.push(lb) };
                 }
             }
-            for &lb in &loop_blocks {
+            for &lb in loop_blocks.iter() {
                 if !at(&in_inner, to_idx(lb)) {
-                    l_false_blocks.push(lb);
+                    with alloc = wave_alloc { l_false_blocks.push(lb) };
                 }
             }
         }
 
-        for &bb in &loop_blocks {
+        for &bb in loop_blocks.iter() {
             set_at(&mut in_loop, to_idx(bb), false);
         }
         return Some(UnswitchPlan {
@@ -1185,8 +1187,8 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
             loop_blocks,
             l_true_blocks,
             l_false_blocks,
-            reach_out_true: Vec::new_in(alloc),
-            reach_out_false: Vec::new_in(alloc),
+            reach_out_true: scratch_vec(0, wave_alloc),
+            reach_out_false: scratch_vec(0, wave_alloc),
             kind,
             inst_block,
             direct_exit,
@@ -1290,15 +1292,15 @@ pub fn unswitch_loops<A: Allocator + Copy>(
     let mut remaining_analyses = MAX_REACHABILITY_ANALYSES;
 
     for _ in 0..max_loops {
-        let Some(plan) = find_unswitch_candidate(&cur.view(), &mut remaining_analyses, alloc) else {
+        let Some(plan) = find_unswitch_candidate(&cur.view(), &mut remaining_analyses, alloc, wave_alloc) else {
             break;
         };
         let v = cur.view();
         let blocks = v.blocks();
         let len = v.len();
 
-        let mut in_loop = filled(blocks, false, &alloc);
-        for &bb in &plan.loop_blocks {
+        let mut in_loop = scratch_filled(blocks, false, wave_alloc);
+        for &bb in plan.loop_blocks.iter() {
             set_at(&mut in_loop, to_idx(bb), true);
         }
 
@@ -1307,9 +1309,9 @@ pub fn unswitch_loops<A: Allocator + Copy>(
         //   L_true blocks (immediately after preheader -> hot fast loop!)
         //   L_false blocks (cold fallback loop!)
         //   remaining non-loop blocks > preheader (shifted cleanly)
-        let mut blk_map_outside = filled(blocks, NONE, &alloc);
-        let mut blk_map_true = filled(blocks, NONE, &alloc);
-        let mut blk_map_false = filled(blocks, NONE, &alloc);
+        let mut blk_map_outside = scratch_filled(blocks, NONE, wave_alloc);
+        let mut blk_map_true = scratch_filled(blocks, NONE, wave_alloc);
+        let mut blk_map_false = scratch_filled(blocks, NONE, wave_alloc);
 
         let preheader_idx = to_idx(plan.preheader);
         let mut next_blk = 0u32;
@@ -1321,11 +1323,11 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                 next_blk += 1;
             }
         }
-        for &lb in &plan.l_true_blocks {
+        for &lb in plan.l_true_blocks.iter() {
             set_at(&mut blk_map_true, to_idx(lb), next_blk);
             next_blk += 1;
         }
-        for &lb in &plan.l_false_blocks {
+        for &lb in plan.l_false_blocks.iter() {
             set_at(&mut blk_map_false, to_idx(lb), next_blk);
             next_blk += 1;
         }
@@ -1349,9 +1351,9 @@ pub fn unswitch_loops<A: Allocator + Copy>(
         func.block_starts.clear();
         func.block_kinds.clear();
 
-        let mut val_map_out = filled(len, NONE, &alloc);
-        let mut val_map_true = filled(len, NONE, &alloc);
-        let mut val_map_false = filled(len, NONE, &alloc);
+        let mut val_map_out = scratch_filled(len, NONE, wave_alloc);
+        let mut val_map_true = scratch_filled(len, NONE, wave_alloc);
+        let mut val_map_false = scratch_filled(len, NONE, wave_alloc);
         let mut fixups_out: Vec<ValFixup, A> = Vec::new_in(alloc);
         let mut fixups_true: Vec<ValFixup, A> = Vec::new_in(alloc);
         let mut fixups_false: Vec<ValFixup, A> = Vec::new_in(alloc);
@@ -1377,7 +1379,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                 let (hoisted_cond, then_header_new, else_header_new, br_flags) = match &plan.kind {
                     UnswitchKind::InvariantBr { inv_cond, br_inst, hoist_cmp } => {
                         let cond_emit = if let Some(cmp_inst) = *hoist_cmp {
-                            let mut pre_map = filled(len, NONE, &alloc);
+                            let mut pre_map = scratch_filled(len, NONE, wave_alloc);
                             for (dst, &src) in pre_map.iter_mut().zip(val_map_out.iter()) {
                                 *dst = src;
                             }
@@ -1426,7 +1428,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                         init_args,
                         ..
                     } => {
-                        let mut pre_map = filled(len, NONE, &alloc);
+                        let mut pre_map = scratch_filled(len, NONE, wave_alloc);
                         for (dst, &src) in pre_map.iter_mut().zip(val_map_out.iter()) {
                             *dst = src;
                         }
@@ -1554,7 +1556,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                     set_at(&mut val_map_false, inst, nv);
                 }
                 if plan.direct_exit == Some(b_u32) {
-                    for &ev in &plan.escaped_vals {
+                    for &ev in plan.escaped_vals.iter() {
                         let p_idx = to_u32(func.ops.len());
                         func.ops.push(Op::Param.to_byte());
                         func.flags.push(0);
@@ -1586,7 +1588,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
         // 2. Emit `L_true` clone.
         match &plan.kind {
             UnswitchKind::InvariantBr { br_inst, .. } => {
-                for &lb in &plan.l_true_blocks {
+                for &lb in plan.l_true_blocks.iter() {
                     func.block_starts.push(to_u32(func.ops.len()));
                     func.block_kinds.push(at(v.block_kinds, to_idx(lb)));
                     let range = v.block(Block(lb));
@@ -1632,7 +1634,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                 ..
             } => {
                 let ih_params = v.params(Block(*inner_header));
-                for &lb in &plan.l_true_blocks {
+                for &lb in plan.l_true_blocks.iter() {
                     func.block_starts.push(to_u32(func.ops.len()));
                     func.block_kinds.push(at(v.block_kinds, to_idx(lb)));
                     let range = v.block(Block(lb));
@@ -1760,7 +1762,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
         // 3. Emit `L_false` clone.
         match &plan.kind {
             UnswitchKind::InvariantBr { br_inst, .. } => {
-                for &lb in &plan.l_false_blocks {
+                for &lb in plan.l_false_blocks.iter() {
                     func.block_starts.push(to_u32(func.ops.len()));
                     func.block_kinds.push(at(v.block_kinds, to_idx(lb)));
                     let range = v.block(Block(lb));
@@ -1803,7 +1805,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                 ..
             } => {
                 let ih_params = v.params(Block(*inner_header));
-                for &lb in &plan.l_false_blocks {
+                for &lb in plan.l_false_blocks.iter() {
                     func.block_starts.push(to_u32(func.ops.len()));
                     func.block_kinds.push(at(v.block_kinds, to_idx(lb)));
                     let range = v.block(Block(lb));
@@ -1889,7 +1891,7 @@ pub fn unswitch_loops<A: Allocator + Copy>(
                 set_at(&mut val_map_false, inst, nv);
             }
             if plan.direct_exit == Some(b_u32) {
-                for &ev in &plan.escaped_vals {
+                for &ev in plan.escaped_vals.iter() {
                     let p_idx = to_u32(func.ops.len());
                     func.ops.push(Op::Param.to_byte());
                     func.flags.push(0);
@@ -2062,12 +2064,12 @@ mod tests {
         let keys = b.slot_addr(keys_slot);
         for k in 0..16u64 {
             let v = b.iconst(Ty::I64, u128::from(k * 7 + 3));
-            b.store(Flags::NONE, v, arr, (k * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, arr, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
         }
         let query_vals = [0u64, 3, 10, 24, 52, 73, 108, 999];
         for (k, &qv) in query_vals.iter().enumerate() {
             let v = b.iconst(Ty::I64, u128::from(qv));
-            b.store(Flags::NONE, v, keys, (k * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, v, keys, i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -2336,11 +2338,11 @@ mod tests {
         let seed_keys = [base_k, colliding_k, 303, 404, 505, 606];
         for (idx, &k) in seed_keys.iter().enumerate() {
             let mut s = (k.wrapping_mul(HASH_C) >> 44) & 15;
-            while table_keys[s as usize] != 0 {
+            while table_keys[usize::try_from(s).unwrap()] != 0 {
                 s = (s + 1) & 15;
             }
-            table_keys[s as usize] = k;
-            table_vals[s as usize] = (idx as u64 + 1) * 111 + 7;
+            table_keys[usize::try_from(s).unwrap()] = k;
+            table_vals[usize::try_from(s).unwrap()] = (u64::try_from(idx).unwrap() + 1) * 111 + 7;
         }
         let queries = [base_k, colliding_k, 999_999, 303, 888_888, 505, 777_777, 606];
 
@@ -2355,13 +2357,13 @@ mod tests {
         for (idx, (&tk, &tv)) in table_keys.iter().zip(table_vals.iter()).enumerate() {
             let kv = b.iconst(Ty::I64, u128::from(tk));
             let vv = b.iconst(Ty::I64, u128::from(tv));
-            let off = (idx * 8) as i32;
+            let off = i32::try_from(idx * 8).unwrap();
             b.store(Flags::NONE, kv, keys_ptr, off, MemAttrs::aligned(3));
             b.store(Flags::NONE, vv, vals_ptr, off, MemAttrs::aligned(3));
         }
         for (idx, &qv) in queries.iter().enumerate() {
             let q_inst = b.iconst(Ty::I64, u128::from(qv));
-            b.store(Flags::NONE, q_inst, queries_ptr, (idx * 8) as i32, MemAttrs::aligned(3));
+            b.store(Flags::NONE, q_inst, queries_ptr, i32::try_from(idx * 8).unwrap(), MemAttrs::aligned(3));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);

@@ -31,6 +31,7 @@ use alloc::{alloc::Global, vec::Vec};
 use core::alloc::Allocator;
 use core::hash::BuildHasher;
 
+use blaze_own::{Alloc, Erased, cap};
 use blaze_format::SpanRef;
 use blaze_hash::{FixedState, Map, MapOpts};
 
@@ -171,6 +172,40 @@ pub struct Full;
 #[derive(Clone, Copy, Debug)]
 pub struct RequestsOnly;
 
+/// Both block scratch columns share one owner even when the builder is abandoned
+/// before finish. Its allocator moves with the columns, so no handle escapes.
+struct BlockScratch<A: Allocator> {
+    tags: cap::Vec<u8>,
+    indices: cap::Vec<u32>,
+    alloc: A,
+}
+
+impl<A: Allocator> BlockScratch<A> {
+    fn new(alloc: A) -> Self {
+        Self { tags: cap::Vec::new(), indices: cap::Vec::new(), alloc }
+    }
+
+    fn push_tag(&mut self, tag: u8) {
+        let owner = Erased::new(&self.alloc);
+        with alloc = owner.handle() { self.tags.push(tag) }
+    }
+
+    fn push_index(&mut self, index: u32) {
+        let owner = Erased::new(&self.alloc);
+        with alloc = owner.handle() { self.indices.push(index) }
+    }
+}
+
+impl<A: Allocator> Drop for BlockScratch<A> {
+    fn drop(&mut self) {
+        let owner = Erased::new(&self.alloc);
+        with alloc = owner.handle() {
+            self.tags.clear_and_free();
+            self.indices.clear_and_free();
+        }
+    }
+}
+
 /// Stateful [`LirSink`] storing the 9 instruction/block columns of [`Func<A>`] (used by
 /// [`Full`], `MidOpt`/`Opt`/`aegraph`/LTO/`BLZLIR02`).
 pub struct FuncSink<A: Allocator = Global> {
@@ -183,10 +218,8 @@ pub struct FuncSink<A: Allocator = Global> {
     pub locs: Vec<u32, A>,
     pub block_starts: Vec<u32, A>,
     pub block_kinds: Vec<u8, A>,
-    /// Per block made (creation order): its [`BlockKind`] byte.
-    kinds_by_create: Vec<u8, A>,
-    /// Offsets in `extra` that hold creation-order [`Block`] IDs, rewritten in `finish`.
-    fixups: Vec<u32, A>,
+    /// Creation-order block kinds and offsets of block IDs in `extra` to fix up.
+    blocks: BlockScratch<A>,
     next_slot: u32,
     error: Option<BuildError>,
 }
@@ -204,8 +237,7 @@ impl<A: Allocator + Clone> FuncSink<A> {
             locs: Vec::new_in(alloc.clone()),
             block_starts: Vec::new_in(alloc.clone()),
             block_kinds: Vec::new_in(alloc.clone()),
-            kinds_by_create: Vec::new_in(alloc.clone()),
-            fixups: Vec::new_in(alloc),
+            blocks: BlockScratch::new(alloc),
             next_slot: 0,
             error: None,
         }
@@ -217,7 +249,7 @@ impl<A: Allocator + Clone> FuncSink<A> {
             self.ops.capacity(), self.flags.capacity(), self.tys.capacity(),
             self.data.capacity(), self.extra.capacity(), self.attrs.capacity(),
             self.locs.capacity(), self.block_starts.capacity(), self.block_kinds.capacity(),
-            self.kinds_by_create.capacity(), self.fixups.capacity(),
+            self.blocks.tags.capacity(), self.blocks.indices.capacity(),
         ].into_iter().map(|capacity| u32::from(capacity != 0)).sum()
     }
 
@@ -249,11 +281,11 @@ impl<A: Allocator + Clone> LirSink<A> for FuncSink<A> {
     }
 
     fn create_block(&mut self, kind: BlockKind) -> Block {
-        let Some((id, _)) = append_span(&mut self.error, self.kinds_by_create.len(), 1, "blocks") else {
+        let Some((id, _)) = append_span(&mut self.error, self.blocks.tags.len(), 1, "blocks") else {
             return Block(NONE);
         };
         let block = Block(id);
-        self.kinds_by_create.push(kind.to_byte());
+        self.blocks.push_tag(kind.to_byte());
         block
     }
 
@@ -262,7 +294,7 @@ impl<A: Allocator + Clone> LirSink<A> for FuncSink<A> {
             self.error.get_or_insert(BuildError::Full { table: "instructions" });
             return;
         };
-        let Some(&kind) = self.kinds_by_create.get(block.index()) else {
+        let Some(&kind) = self.blocks.tags.get(block.index()) else {
             self.error.get_or_insert(BuildError::NoSuchBlock { block });
             return;
         };
@@ -326,8 +358,8 @@ impl<A: Allocator + Clone> LirSink<A> for FuncSink<A> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        for &at in self.fixups.iter() {
-            let word = self.extra.get_mut(at as usize).ok_or(BuildError::Full { table: "fixups" })?;
+        for &at in self.blocks.indices.iter() {
+            let word = self.extra.get_mut(crate::index(at)).ok_or(BuildError::Full { table: "fixups" })?;
             let block = Block(*word);
             let &place = places.get(block.index()).ok_or(BuildError::NoSuchBlock { block })?;
             if place == NONE {
@@ -377,7 +409,7 @@ impl<A: Allocator + Clone> FuncSink<A> {
                         self.error.get_or_insert(BuildError::Operand { op, rule: "a fixup outside extra" });
                         return;
                     }
-                    self.fixups.push(start + rel);
+                    self.blocks.push_index(start + rel);
                 }
                 self.extra.extend_from_slice(extra);
                 start
@@ -649,7 +681,7 @@ pub struct DataPosition {
 }
 
 fn position_rec(it: &DataPosition) -> DataPositionRec {
-    DataPositionRec { item: it.item.to_le_bytes(), offset: it.offset, site: it.site, field: it.field as u32 }
+    DataPositionRec { item: it.item.to_le_bytes(), offset: it.offset, site: it.site, field: it.field.to_word() }
 }
 
 /// A piece of an `asm!` template.
@@ -687,10 +719,8 @@ pub type To<'a> = (Block, &'a [Value]);
 pub struct Builder<A: Allocator + Clone, S: Sink<A> = Full> {
     tables: LirTables<A>,
     sink: S::State,
-    /// Per block made: its place in layout order, [`NONE`] until begun.
-    places: Vec<u32, A>,
-    /// Per block made: 1 once an edge names it.
-    named: Vec<u8, A>,
+    /// Per creation-order block, whether named by an edge and its layout position (or NONE).
+    blocks: BlockScratch<A>,
     /// The block being filled, as made; [`NONE`] for none.
     current: u32,
     /// How many blocks have been begun.
@@ -740,7 +770,8 @@ fn intern<A: Allocator + Clone>(
 }
 
 fn row(len: usize, table: &'static str) -> Result<u32, BuildError> {
-    u32::try_from(len).map_err(|_| BuildError::Full { table })
+    let Ok(index) = u32::try_from(len) else { return Err(BuildError::Full { table }) };
+    Ok(index)
 }
 
 /// Validate the encoded span and the next free row before extending a column.
@@ -792,8 +823,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         Builder {
             tables: LirTables::new_in(head, alloc.clone()),
             sink,
-            places: Vec::new_in(alloc.clone()),
-            named: Vec::new_in(alloc.clone()),
+            blocks: BlockScratch::new(alloc.clone()),
             current: NONE,
             begun: 0,
             params_open: false,
@@ -894,7 +924,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         let tables = &self.tables;
         // A row whose hash was interned but never pushed (refused as `Full` below) is not `same`.
         let same = |row: u32| {
-            let Some(rec) = tables.compounds.get(row as usize) else { return false };
+            let Some(rec) = tables.compounds.get(crate::index(row)) else { return false };
             let Some(have) = try_column_slice(&tables.compound_tys, rec.first, rec.len) else {
                 return false;
             };
@@ -1007,16 +1037,22 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             self.fail(BuildError::Full { table: "parameters of a signature" });
             return SigId(0);
         };
-        let alloc = self.tables.sig_params.allocator().clone();
-        let mut recs = Vec::with_capacity_in(usize::from(n_params) + usize::from(n_rets), alloc);
+        let owner = Erased::new(self.tables.sig_params.allocator().clone());
+        let alloc = owner.handle();
+        let mut recs = crate::guard_vec(
+            with alloc = alloc { cap::Vec::with_capacity(usize::from(n_params) + usize::from(n_rets)) },
+            alloc,
+        );
         for param in params.iter().chain(rets) {
             let facts = self.facts(param.facts);
-            recs.push(ParamRec { facts, ty: param.ty.0, ext: param.ext.to_byte(), kind: param.kind.to_byte() });
+            with alloc = alloc {
+                recs.push(ParamRec { facts, ty: param.ty.0, ext: param.ext.to_byte(), kind: param.kind.to_byte() });
+            }
         }
         let hash = FixedState.hash_one((conv.to_byte(), bits, params.len(), rets.len(), recs.as_slice()));
         let tables = &self.tables;
         let same = |row: u32| {
-            let Some(have) = tables.sigs.get(row as usize) else { return false };
+            let Some(have) = tables.sigs.get(crate::index(row)) else { return false };
             let len = u32::from(n_params) + u32::from(n_rets);
             have.conv == conv.to_byte()
                 && have.bits == bits
@@ -1069,7 +1105,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
 
     /// A function, static or thread-local by its place in the instance's references.
     pub fn reference(&mut self, kind: RefKind, place: u32) -> RefId {
-        let rec = RefRec { place, kind: kind as u32 };
+        let rec = RefRec { place, kind: kind.to_word() };
         if let Some(&row) = self.ref_rows.get(&rec) {
             return RefId(row);
         }
@@ -1163,7 +1199,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// The data row a [`RefKind::Data`] reference names.
     pub fn data_of(&self, reference: RefId) -> Option<DataId> {
         let rec = self.tables.refs.get(reference.index())?;
-        (rec.kind == RefKind::Data as u32).then_some(DataId(rec.place))
+        (rec.kind == RefKind::Data.to_word()).then_some(DataId(rec.place))
     }
 
     /// A target intrinsic (`llvm.*`) of signature `sig`, made once per name and signature.
@@ -1171,7 +1207,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         let hash = FixedState.hash_one((name, sig.0));
         let tables = &self.tables;
         let same = |row: u32| {
-            let Some(rec) = tables.intrinsics.get(row as usize) else { return false };
+            let Some(rec) = tables.intrinsics.get(crate::index(row)) else { return false };
             rec.sig == sig.0 && tables.view().try_intrinsic_name(IntrinsicId(row)) == Some(name.as_bytes())
         };
         let Some((rows, _)) = append_span(
@@ -1206,7 +1242,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
 
     /// A stack slot of `size` bytes aligned to `1 << align`.
     pub fn slot(&mut self, size: u32, align: u8, kind: SlotKind) -> SlotId {
-        let rec = SlotRec { size, align, kind: kind as u8, pad: [0; 2] };
+        let rec = SlotRec { size, align, kind: kind.to_byte(), pad: [0; 2] };
         let Some((row, _)) = append_span(
             &mut self.error, self.tables.slots.len(), 1, "slots",
         ) else {
@@ -1280,7 +1316,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
                 reg_first,
                 reg_len,
                 aux: operand.aux,
-                kind: operand.kind as u8,
+                kind: operand.kind.to_byte(),
                 class: match operand.reg_kind {
                     RegKind::Reg => 0,
                     RegKind::Class => 1,
@@ -1372,12 +1408,12 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
 
     /// A block to fill later.
     pub fn create_block(&mut self, kind: BlockKind) -> Block {
-        let Some((index, _)) = append_span(&mut self.error, self.places.len(), 1, "blocks") else {
+        let Some((index, _)) = append_span(&mut self.error, self.blocks.indices.len(), 1, "blocks") else {
             return Block(NONE);
         };
         let block = Block(index);
-        self.places.push(NONE);
-        self.named.push(0);
+        self.blocks.push_index(NONE);
+        self.blocks.push_tag(0);
         let sink_block = self.sink.create_block(kind);
         if sink_block != block {
             self.fail(BuildError::Verify(VerifyError {
@@ -1390,13 +1426,13 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
 
     /// Starts filling `block`: the current block must have its terminator.
     pub fn begin(&mut self, block: Block) {
-        if block.index() >= self.places.len() {
+        if block.index() >= self.blocks.indices.len() {
             return self.fail(BuildError::NoSuchBlock { block });
         }
         if self.current != NONE && !self.ended {
             self.fail(BuildError::Unterminated { block: Block(self.current) });
         }
-        let Some(place) = self.places.get_mut(block.index()) else {
+        let Some(place) = self.blocks.indices.get_mut(block.index()) else {
             return self.fail(BuildError::NoSuchBlock { block });
         };
         if *place != NONE {
@@ -1434,7 +1470,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     }
 
     fn check_block(&mut self, block: Block) {
-        match self.named.get_mut(block.index()) {
+        match self.blocks.tags.get_mut(block.index()) {
             Some(named) => *named = 1,
             None => self.fail(BuildError::NoSuchBlock { block }),
         }
@@ -1448,7 +1484,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         flags: Flags,
         ty: Ty,
         attrs: u32,
-        write: impl FnOnce(&mut Words<A>),
+        write: impl FnOnce(&mut Words<'_>),
     ) -> Value {
         let value = Value(self.sink.value_count());
         if value.0 == NONE {
@@ -1473,9 +1509,11 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         } else if !self.params_open {
             self.fail(BuildError::LateParam { block: Block(self.current) });
         }
-        let mut words = Words::new_in(self.tables.allocator().clone());
+        let owner = Erased::new(self.tables.allocator());
+        let mut words = Words::new_in(owner.handle());
         write(&mut words);
         if let Some(error) = words.error {
+            drop(words);
             self.fail(error);
             return value;
         }
@@ -1516,8 +1554,14 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
             [] => Ty::NONE,
             [ret] => Ty(ret.ty),
             rets => {
-                let mut tys = Vec::with_capacity_in(rets.len(), self.tables.allocator().clone());
-                tys.extend(rets.iter().map(|it| Ty(it.ty)));
+                let owner = Erased::new(self.tables.allocator().clone());
+                let alloc = owner.handle();
+                let mut tys = crate::guard_vec(with alloc = alloc { cap::Vec::with_capacity(rets.len()) }, alloc);
+                with alloc = alloc {
+                    for ret in rets {
+                        tys.push(Ty(ret.ty));
+                    }
+                }
                 self.compound(&tys)
             }
         }
@@ -1577,7 +1621,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// A fixed vector constant, its bytes as little-endian words (the bits past the vector's
     /// width 0).
     pub fn vconst(&mut self, ty: Ty, words: &[u32]) -> Value {
-        if !matches!(ty.form(), Form::Vector) || words.len() != ty.const_words() as usize {
+        if !matches!(ty.form(), Form::Vector) || words.len() != crate::index(ty.const_words()) {
             self.fail(BuildError::Operand { op: Op::Vconst, rule: "words that are not its vector's" });
         }
         self.push(Op::Vconst, Flags::NONE, ty, 0, |w| words.iter().for_each(|&it| w.word(it)))
@@ -1630,7 +1674,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     pub fn icmp(&mut self, cond: IntCond, a: Value, b: Value) -> Value {
         let ty = self.ty(a).with_elem(Scalar::I1);
         self.push(Op::Icmp, Flags::NONE, ty, 0, |w| {
-            w.word(cond as u32);
+            w.word(cond.word());
             w.value(a);
             w.value(b);
         })
@@ -1639,7 +1683,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     pub fn fcmp(&mut self, cond: FloatCond, a: Value, b: Value) -> Value {
         let ty = self.ty(a).with_elem(Scalar::I1);
         self.push(Op::Fcmp, Flags::NONE, ty, 0, |w| {
-            w.word(cond as u32);
+            w.word(cond.to_word());
             w.value(a);
             w.value(b);
         })
@@ -1789,7 +1833,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         let attrs = self.mem(attrs);
         let ty = self.ty(value);
         self.push(Op::AtomicRmw, flags, ty, attrs, |w| {
-            w.word(rmw as u32);
+            w.word(rmw.to_word());
             w.value(ptr);
             w.value(value);
         })
@@ -1911,7 +1955,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// Member `k` of compound value `value`.
     pub fn project(&mut self, value: Value, k: u32) -> Value {
         let ty = self.ty(value);
-        let ty = self.members(ty).get(k as usize).map_or(Ty::NONE, |&it| Ty(it));
+        let ty = self.members(ty).get(crate::index(k)).map_or(Ty::NONE, |&it| Ty(it));
         self.push(Op::Project, Flags::NONE, ty, 0, |w| {
             w.value(value);
             w.word(k);
@@ -2018,14 +2062,14 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// GPU subgroup collective operation ([`Op::SubgroupOp`]).
     pub fn subgroup_op(&mut self, ty: Ty, kind: crate::op::SubgroupKind, args: &[Value]) -> Value {
         self.push(Op::SubgroupOp, Flags::NONE, ty, 0, |w| {
-            w.word(kind as u32);
+            w.word(kind.to_word());
             w.values(args);
         })
     }
 
     /// Reads GPU stage builtin `kind` ([`Op::GpuBuiltin`]).
     pub fn gpu_builtin(&mut self, ty: Ty, kind: crate::op::GpuBuiltinKind) -> Value {
-        self.push(Op::GpuBuiltin, Flags::NONE, ty, 0, |w| w.word(kind as u32))
+        self.push(Op::GpuBuiltin, Flags::NONE, ty, 0, |w| w.word(kind.to_word()))
     }
 
     /// Fragment shader discard terminator ([`Op::GpuDiscard`]).
@@ -2036,7 +2080,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// Fragment quad derivative ([`Op::GpuDeriv`]).
     pub fn gpu_deriv(&mut self, flags: Flags, ty: Ty, kind: crate::op::GpuDerivKind, value: Value) -> Value {
         self.push(Op::GpuDeriv, flags, ty, 0, |w| {
-            w.word(kind as u32);
+            w.word(kind.to_word());
             w.value(value);
         })
     }
@@ -2051,7 +2095,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         args: &[Value],
     ) -> Value {
         self.push(Op::TexSample, Flags::NONE, ty, 0, |w| {
-            w.word(kind as u32);
+            w.word(kind.to_word());
             w.value(tex);
             w.value(sampler);
             w.values(args);
@@ -2061,7 +2105,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// Inline hardware ray query ([`Op::RayQuery`]).
     pub fn ray_query(&mut self, ty: Ty, kind: crate::op::RayQueryKind, args: &[Value]) -> Value {
         self.push(Op::RayQuery, Flags::NONE, ty, 0, |w| {
-            w.word(kind as u32);
+            w.word(kind.to_word());
             w.values(args);
         })
     }
@@ -2137,7 +2181,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     fn finish_prepare(&mut self) -> Result<(), BuildError> {
         self.check_finish()?;
         if let Makes::Code = S::MAKES {
-            if let Some(block) = self.named.iter().zip(self.places.iter())
+            if let Some(block) = self.blocks.tags.iter().zip(self.blocks.indices.iter())
                 .position(|(&named, &place)| named != 0 && place == NONE)
             {
                 return Err(BuildError::Unbegun { block: Block(row(block, "blocks")?) });
@@ -2149,7 +2193,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// Finishes the builder by finalizing its stateful [`LirSink`].
     pub fn finish_sink(mut self) -> Result<<S::State as LirSink<A>>::Out, BuildError> {
         self.finish_prepare()?;
-        self.sink.finish(self.tables, &self.places)
+        self.sink.finish(self.tables, &self.blocks.indices)
     }
 }
 
@@ -2186,7 +2230,7 @@ impl<A: Allocator + Clone> Builder<A, Full> {
 
     fn finish_as(mut self, check: Check) -> Result<Func<A>, BuildError> {
         self.finish_prepare()?;
-        let func = self.sink.finish(self.tables, &self.places)?;
+        let func = self.sink.finish(self.tables, &self.blocks.indices)?;
         let verify_now = match check {
             Check::Always => true,
             Check::Debug => cfg!(debug_assertions),
@@ -2204,7 +2248,7 @@ impl<A: Allocator + Clone> Builder<A, RequestsOnly> {
     /// What the function refers to.
     pub fn finish(mut self) -> Result<Requests<A>, BuildError> {
         self.finish_prepare()?;
-        self.sink.finish(self.tables, &self.places)
+        self.sink.finish(self.tables, &self.blocks.indices)
     }
 }
 
@@ -2222,20 +2266,20 @@ const INLINE_FIXUP_CAP: usize = 8;
 
 /// Stack-buffered operand staging for one instruction (zero heap allocations for <= 32 operand
 /// words and <= 8 block targets; spills to `Vec` only on huge switches/calls).
-struct Words<A: Allocator + Clone> {
+struct Words<'a> {
     error: Option<BuildError>,
     inline_extra: [u32; INLINE_EXTRA_CAP],
     extra_len: usize,
-    spill_extra: Option<Vec<u32, A>>,
+    spill_extra: Option<crate::GuardedVec<'a, u32>>,
     inline_fixups: [u32; INLINE_FIXUP_CAP],
     fixups_len: usize,
-    spill_fixups: Option<Vec<u32, A>>,
-    alloc: A,
+    spill_fixups: Option<crate::GuardedVec<'a, u32>>,
+    alloc: Alloc<'a>,
 }
 
-impl<A: Allocator + Clone> Words<A> {
+impl<'a> Words<'a> {
     #[inline]
-    fn new_in(alloc: A) -> Self {
+    fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
             error: None,
             inline_extra: [0; INLINE_EXTRA_CAP],
@@ -2280,18 +2324,23 @@ impl<A: Allocator + Clone> Words<A> {
     #[inline]
     fn word(&mut self, word: u32) {
         if let Some(v) = &mut self.spill_extra {
-            if v.len() >= u32::MAX as usize {
+            if v.len() >= crate::index(u32::MAX) {
                 self.error.get_or_insert(BuildError::Full { table: "extra" });
                 return;
             }
-            v.push(word);
+            with alloc = self.alloc { v.push(word) }
         } else if let Some(slot) = self.inline_extra.get_mut(self.extra_len) {
             *slot = word;
             self.extra_len += 1;
         } else {
-            let mut v = Vec::with_capacity_in(INLINE_EXTRA_CAP * 2, self.alloc.clone());
-            v.extend_from_slice(&self.inline_extra);
-            v.push(word);
+            let mut v = crate::guard_vec(
+                with alloc = self.alloc { cap::Vec::with_capacity(INLINE_EXTRA_CAP * 2) },
+                self.alloc,
+            );
+            with alloc = self.alloc {
+                v.extend_from_slice(&self.inline_extra);
+                v.push(word);
+            }
             self.spill_extra = Some(v);
         }
     }
@@ -2322,14 +2371,19 @@ impl<A: Allocator + Clone> Words<A> {
             return;
         };
         if let Some(v) = &mut self.spill_fixups {
-            v.push(pos);
+            with alloc = self.alloc { v.push(pos) }
         } else if let Some(slot) = self.inline_fixups.get_mut(self.fixups_len) {
             *slot = pos;
             self.fixups_len += 1;
         } else {
-            let mut v = Vec::with_capacity_in(INLINE_FIXUP_CAP * 2, self.alloc.clone());
-            v.extend_from_slice(&self.inline_fixups);
-            v.push(pos);
+            let mut v = crate::guard_vec(
+                with alloc = self.alloc { cap::Vec::with_capacity(INLINE_FIXUP_CAP * 2) },
+                self.alloc,
+            );
+            with alloc = self.alloc {
+                v.extend_from_slice(&self.inline_fixups);
+                v.push(pos);
+            }
             self.spill_fixups = Some(v);
         }
         self.word(block.0);
@@ -2445,7 +2499,7 @@ mod ptr_width_tests {
             }
 
             fn value_count(&self) -> u32 {
-                self.tys.len() as u32
+                crate::low32(self.tys.len())
             }
 
             fn finish(

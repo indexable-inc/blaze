@@ -3,7 +3,8 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{SharedAlloc, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, SharedAlloc, Vec as OwnVec};
 
 /// Opaque identity of a function in the current build.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -529,16 +530,48 @@ pub trait ParallelStaticProfile<R>: Sized {
 
 /// Sorted, deterministic weights for inlining, tiering and indirect call promotion.
 pub struct PgoSiteTable<A: Allocator> {
-    sites: OwnVec<SiteEntry, A>,
-    bodies: OwnVec<BodyWeight, A>,
-    indirect_sites: OwnVec<IndirectSiteEntry, A>,
-    identities: OwnVec<BodyIdentity, A>,
+    // The table owns the grant for all four columns so callers can drop it normally.
+    alloc: A,
+    sites: Vec<SiteEntry>,
+    bodies: Vec<BodyWeight>,
+    indirect_sites: Vec<IndirectSiteEntry>,
+    identities: Vec<BodyIdentity>,
     default_weight: u64,
     total_site_weight: u64,
     total_body_weight: u64,
 }
 
+impl<A: Allocator> Drop for PgoSiteTable<A> {
+    fn drop(&mut self) {
+        let owner = Erased::new(&self.alloc);
+        with alloc = owner.handle() {
+            self.sites.clear_and_free();
+            self.bodies.clear_and_free();
+            self.indirect_sites.clear_and_free();
+            self.identities.clear_and_free();
+        }
+    }
+}
+
+fn scratch<T>(capacity: usize, cx: Alloc<'_>) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>)> {
+    let rows = with alloc = cx { Vec::with_capacity(capacity) };
+    LinearGuard::new(rows, move |rows: Vec<T>| rows.drop_with(cx))
+}
+
 impl<A: Allocator + Copy> PgoSiteTable<A> {
+    fn empty(default_weight: u64, alloc: A) -> Self {
+        Self {
+            alloc,
+            sites: Vec::new(),
+            bodies: Vec::new(),
+            indirect_sites: Vec::new(),
+            identities: Vec::new(),
+            default_weight,
+            total_site_weight: 0,
+            total_body_weight: 0,
+        }
+    }
+
     /// Builds a sorted, deduplicated PGO table from raw call-site and body weight entries.
     ///
     /// Duplicate `(caller, site_inst)` or `body` entries are summed saturatingly.
@@ -575,62 +608,57 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         default_weight: u64,
         alloc: A,
     ) -> PgoSiteTable<A> {
-        let mut sites = OwnVec::with_capacity_in(raw_sites.len(), alloc);
-        sites.extend_from_slice(raw_sites);
-        let mut bodies = OwnVec::with_capacity_in(raw_bodies.len(), alloc);
-        bodies.extend_from_slice(raw_bodies);
-        let mut indirect_sites = OwnVec::with_capacity_in(raw_indirect.len(), alloc);
-        for &(mut entry) in raw_indirect {
-            entry.normalize();
-            let [first, _] = entry.top_targets;
-            if entry.total_count > 0 && first.count > 0 {
-                indirect_sites.push(entry);
+        let owner = Erased::new(alloc);
+        let mut table = Self::empty(default_weight, alloc);
+        with alloc = owner.handle() {
+            table.sites.extend_from_slice(raw_sites);
+            table.bodies.extend_from_slice(raw_bodies);
+            table.indirect_sites.reserve_exact(raw_indirect.len());
+            for &raw in raw_indirect {
+                let mut entry = raw;
+                entry.normalize();
+                let [first, _] = entry.top_targets;
+                if entry.total_count > 0 && first.count > 0 {
+                    table.indirect_sites.push(entry);
+                }
+            }
+            table.identities.reserve_exact(raw_identities.len());
+            for &id in raw_identities {
+                if id.is_valid() {
+                    table.identities.push(id);
+                }
             }
         }
-        let mut identities = OwnVec::with_capacity_in(raw_identities.len(), alloc);
-        for &id in raw_identities {
-            if id.is_valid() {
-                identities.push(id);
-            }
-        }
+        table.finish()
+    }
 
-        match Self::canonicalize::<core::convert::Infallible>(
-            sites,
-            bodies,
-            indirect_sites,
-            identities,
-            default_weight,
-            alloc,
-            |candidates, targets| {
-                candidates.extend_from_slice(targets);
-                Ok(())
-            },
-        ) {
+    fn finish(self) -> Self {
+        let owner = Erased::new(self.alloc);
+        let cx = owner.handle();
+        match self.canonicalize::<core::convert::Infallible>(cx, |candidates, targets| {
+            with alloc = cx { candidates.extend_from_slice(targets) };
+            Ok(())
+        }) {
             Ok(table) => table,
             Err(never) => match never {},
         }
     }
 
-    // Both callers supply normalized, nonempty indirect rows and valid identities.
+    // Inputs have normalized, nonempty indirect rows and valid identities.
     // Decode reuses its validated buffers and can report failures growing scratch.
     fn canonicalize<E>(
-        mut sites: OwnVec<SiteEntry, A>,
-        mut bodies: OwnVec<BodyWeight, A>,
-        mut indirect_sites: OwnVec<IndirectSiteEntry, A>,
-        mut identities: OwnVec<BodyIdentity, A>,
-        default_weight: u64,
-        alloc: A,
-        mut append: impl FnMut(&mut OwnVec<IndirectTargetCount, A>, &[IndirectTargetCount]) -> Result<(), E>,
+        mut self,
+        cx: Alloc<'_>,
+        mut append: impl FnMut(&mut Vec<IndirectTargetCount>, &[IndirectTargetCount]) -> Result<(), E>,
     ) -> Result<Self, E> {
+        let Self { sites, bodies, indirect_sites, identities, .. } = &mut self;
         sites.sort_unstable_by(|a, b| a.caller.cmp(&b.caller).then_with(|| a.site_inst.cmp(&b.site_inst)));
         // Coalesce duplicate `(caller, site_inst)` keys in-place.
-        sites.dedup_by(|entry, kept| {
-            if (entry.caller, entry.site_inst) != (kept.caller, kept.site_inst) {
-                return false;
-            }
-            kept.weight = kept.weight.saturating_add(entry.weight);
-            true
-        });
+        crate::coalesce_sorted(
+            sites,
+            |a, b| (a.caller, a.site_inst) == (b.caller, b.site_inst),
+            |kept, entry| kept.weight = kept.weight.saturating_add(entry.weight),
+        );
 
         let mut total_site_weight = 0u64;
         for e in sites.iter() {
@@ -638,12 +666,8 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         }
 
         bodies.sort_unstable_by(|a, b| a.body.cmp(&b.body));
-        bodies.dedup_by(|entry, kept| {
-            if entry.body != kept.body {
-                return false;
-            }
+        crate::coalesce_sorted(bodies, |a, b| a.body == b.body, |kept, entry| {
             kept.weight = kept.weight.saturating_add(entry.weight);
-            true
         });
 
         let mut total_body_weight = 0u64;
@@ -655,7 +679,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             a.caller.cmp(&b.caller).then_with(|| a.site_inst.cmp(&b.site_inst))
         });
         // Rank the whole run in its first row before discarding any candidates.
-        let mut candidates = OwnVec::<IndirectTargetCount, A>::new_in(alloc);
+        let mut candidates = scratch::<IndirectTargetCount>(0, cx);
         let mut rows = indirect_sites.as_mut_slice().iter_mut().peekable();
         while let Some(entry) = rows.next() {
             let key = (entry.caller, entry.site_inst);
@@ -676,7 +700,11 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
                 }
             }
         }
-        indirect_sites.dedup_by_key(|row| (row.caller, row.site_inst));
+        crate::coalesce_sorted(
+            indirect_sites,
+            |a, b| (a.caller, a.site_inst) == (b.caller, b.site_inst),
+            |_, _| {},
+        );
 
         identities.sort_unstable_by(|a, b| {
             a.body
@@ -684,28 +712,18 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
                 .then_with(|| a.item_path_hash.cmp(&b.item_path_hash))
                 .then_with(|| a.cfg_shape_digest.cmp(&b.cfg_shape_digest))
         });
-        identities.dedup_by(|entry, kept| {
-            if entry.body != kept.body {
-                return false;
-            }
+        crate::coalesce_sorted(identities, |a, b| a.body == b.body, |kept, entry| {
             if kept.item_path_hash == [0u8; 32] {
                 kept.item_path_hash = entry.item_path_hash;
             }
             if kept.cfg_shape_digest == [0u8; 32] {
                 kept.cfg_shape_digest = entry.cfg_shape_digest;
             }
-            true
         });
 
-        Ok(PgoSiteTable {
-            sites,
-            bodies,
-            indirect_sites,
-            identities,
-            default_weight,
-            total_site_weight,
-            total_body_weight,
-        })
+        self.total_site_weight = total_site_weight;
+        self.total_body_weight = total_body_weight;
+        Ok(self)
     }
 
     /// Returns the recorded body-level weight of `body`, falling back to the sum of its call-site
@@ -915,98 +933,91 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         alloc: A,
     ) -> (PgoSiteTable<A>, StaleMatchStats) {
         let mut stats = StaleMatchStats::ZERO;
-        let mut current_bodies = OwnVec::with_capacity_in(current.len(), alloc);
-        let mut matched = OwnVec::with_capacity_in(current.len(), alloc);
-        let mut old_to_new: OwnVec<(BodyId, MatchConfidence, BodyId), A> =
-            OwnVec::with_capacity_in(current.len(), alloc);
+        let owner = Erased::new(alloc);
+        let cx = owner.handle();
+        let mut current_bodies = scratch::<BodyId>(current.len(), cx);
+        let mut matched = scratch::<(BodyId, PgoBodyMatch)>(current.len(), cx);
+        let mut old_to_new = scratch::<(BodyId, MatchConfidence, BodyId)>(current.len(), cx);
+        let mut table = Self::empty(self.default_weight, alloc);
+        with alloc = cx {
+            table.bodies.reserve_exact(self.bodies.len().saturating_add(current.len()));
+            table.sites.reserve_exact(self.sites.len());
+            table.indirect_sites.reserve_exact(self.indirect_sites.len());
+            table.identities.reserve_exact(self.identities.len().saturating_add(current.len()));
 
-        let mut raw_bodies = OwnVec::with_capacity_in(self.bodies.len().saturating_add(current.len()), alloc);
-        let mut raw_sites = OwnVec::with_capacity_in(self.sites.len(), alloc);
-        let mut raw_indirect = OwnVec::with_capacity_in(self.indirect_sites.len(), alloc);
-        let mut raw_identities =
-            OwnVec::with_capacity_in(self.identities.len().saturating_add(current.len()), alloc);
-
-        for &cur in current {
-            current_bodies.push(cur.body);
-            if cur.is_valid() {
-                raw_identities.push(cur);
-            }
-            let sym = (cur.item_path_hash != [0u8; 32]).then_some(cur.item_path_hash);
-            let cfg = (cur.cfg_shape_digest != [0u8; 32]).then_some(cur.cfg_shape_digest);
-            let hit = self.match_body(cur.body, sym, cfg, policy, &mut stats);
-            if let Some(m) = hit.filter(|m| m.decayed_weight > 0) {
-                raw_bodies.push(BodyWeight { body: cur.body, weight: m.decayed_weight });
-                matched.push((cur.body, m));
-                old_to_new.push((m.matched_body, m.confidence, cur.body));
-            }
-        }
-
-        current_bodies.sort_unstable();
-        current_bodies.dedup();
-        // Several current bodies can match one old target. The first row for
-        // each target has the strongest confidence, then the lowest BodyId.
-        old_to_new.sort_unstable();
-
-        // Remap direct & indirect call sites for matched bodies whose CFG shape stayed identical.
-        for &(cur_body, m) in matched.iter() {
-            if !matches!(m.confidence, MatchConfidence::Exact | MatchConfidence::StaleShapeExact) {
-                continue;
-            }
-            let s_start = self.sites.partition_point(|e| e.caller < m.matched_body);
-            for s in self.sites.iter().skip(s_start).take_while(|s| s.caller == m.matched_body) {
-                let w = policy.decay_weight(s.weight, m.confidence);
-                if w > 0 {
-                    raw_sites.push(SiteEntry { caller: cur_body, site_inst: s.site_inst, weight: w });
+            for &cur in current {
+                current_bodies.push(cur.body);
+                if cur.is_valid() {
+                    table.identities.push(cur);
+                }
+                let sym = (cur.item_path_hash != [0u8; 32]).then_some(cur.item_path_hash);
+                let cfg = (cur.cfg_shape_digest != [0u8; 32]).then_some(cur.cfg_shape_digest);
+                let hit = self.match_body(cur.body, sym, cfg, policy, &mut stats);
+                if let Some(m) = hit.filter(|m| m.decayed_weight > 0) {
+                    table.bodies.push(BodyWeight { body: cur.body, weight: m.decayed_weight });
+                    matched.push((cur.body, m));
+                    old_to_new.push((m.matched_body, m.confidence, cur.body));
                 }
             }
 
-            let pm = u64::from(policy.permille(m.confidence));
-            for ind in self.indirect_sites_for(m.matched_body) {
-                if let Some(mut remapped) = ind.decayed(pm, 1_000) {
-                    remapped.caller = cur_body;
-                    for slot in remapped.top_targets.iter_mut().filter(|s| s.count > 0) {
-                        let idx = old_to_new.partition_point(|row| row.0 < slot.target);
-                        if let Some(row) = old_to_new.get(idx).filter(|row| row.0 == slot.target) {
-                            slot.target = row.2;
-                        }
+            current_bodies.sort_unstable();
+            current_bodies.dedup();
+            // Several current bodies can match one old target. The first row for
+            // each target has the strongest confidence, then the lowest BodyId.
+            old_to_new.sort_unstable();
+
+            // Remap direct & indirect call sites for matched bodies whose CFG shape stayed identical.
+            for &(cur_body, m) in matched.iter() {
+                if !matches!(m.confidence, MatchConfidence::Exact | MatchConfidence::StaleShapeExact) {
+                    continue;
+                }
+                let s_start = self.sites.partition_point(|e| e.caller < m.matched_body);
+                for s in self.sites.iter().skip(s_start).take_while(|s| s.caller == m.matched_body) {
+                    let w = policy.decay_weight(s.weight, m.confidence);
+                    if w > 0 {
+                        table.sites.push(SiteEntry { caller: cur_body, site_inst: s.site_inst, weight: w });
                     }
-                    remapped.normalize();
-                    raw_indirect.push(remapped);
+                }
+
+                let pm = u64::from(policy.permille(m.confidence));
+                for ind in self.indirect_sites_for(m.matched_body) {
+                    if let Some(mut remapped) = ind.decayed(pm, 1_000) {
+                        remapped.caller = cur_body;
+                        for slot in remapped.top_targets.iter_mut().filter(|s| s.count > 0) {
+                            let idx = old_to_new.partition_point(|row| row.0 < slot.target);
+                            if let Some(row) = old_to_new.get(idx).filter(|row| row.0 == slot.target) {
+                                slot.target = row.2;
+                            }
+                        }
+                        remapped.normalize();
+                        table.indirect_sites.push(remapped);
+                    }
+                }
+            }
+
+            // Retain untouched entries for bodies not overwritten by `current`.
+            for &b in self.bodies.iter() {
+                if current_bodies.binary_search(&b.body).is_err() {
+                    table.bodies.push(b);
+                }
+            }
+            for &s in self.sites.iter() {
+                if current_bodies.binary_search(&s.caller).is_err() {
+                    table.sites.push(s);
+                }
+            }
+            for &ind in self.indirect_sites.iter() {
+                if current_bodies.binary_search(&ind.caller).is_err() {
+                    table.indirect_sites.push(ind);
+                }
+            }
+            for &id in self.identities.iter() {
+                if current_bodies.binary_search(&id.body).is_err() {
+                    table.identities.push(id);
                 }
             }
         }
-
-        // Retain untouched entries for bodies not overwritten by `current`.
-        for &b in self.bodies.iter() {
-            if current_bodies.binary_search(&b.body).is_err() {
-                raw_bodies.push(b);
-            }
-        }
-        for &s in self.sites.iter() {
-            if current_bodies.binary_search(&s.caller).is_err() {
-                raw_sites.push(s);
-            }
-        }
-        for &ind in self.indirect_sites.iter() {
-            if current_bodies.binary_search(&ind.caller).is_err() {
-                raw_indirect.push(ind);
-            }
-        }
-        for &id in self.identities.iter() {
-            if current_bodies.binary_search(&id.body).is_err() {
-                raw_identities.push(id);
-            }
-        }
-
-        let table = PgoSiteTable::new_with_identities_in(
-            raw_sites.as_slice(),
-            raw_bodies.as_slice(),
-            raw_indirect.as_slice(),
-            raw_identities.as_slice(),
-            self.default_weight,
-            alloc,
-        );
-        (table, stats)
+        (table.finish(), stats)
     }
 
     /// Returns the sorted slice of indirect / vtable call-site profiles belonging to `caller`.
@@ -1067,56 +1078,46 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         alloc: A,
     ) -> PgoSiteTable<A> {
         let den = u128::from(decay_den);
-        let mut merged_sites =
-            OwnVec::with_capacity_in(self.sites.len().saturating_add(fresh.sites.len()), alloc);
-        for s in self.sites.iter() {
-            let decayed = scale_count(s.weight, decay_num, den);
-            if decayed > 0 {
-                merged_sites.push(SiteEntry { caller: s.caller, site_inst: s.site_inst, weight: decayed });
+        let owner = Erased::new(alloc);
+        let mut table = Self::empty(fresh.default_weight, alloc);
+        with alloc = owner.handle() {
+            table.sites.reserve_exact(self.sites.len().saturating_add(fresh.sites.len()));
+            for s in self.sites.iter() {
+                let decayed = scale_count(s.weight, decay_num, den);
+                if decayed > 0 {
+                    table.sites.push(SiteEntry { caller: s.caller, site_inst: s.site_inst, weight: decayed });
+                }
+            }
+            table.sites.extend_from_slice(&fresh.sites);
+
+            table.bodies.reserve_exact(self.bodies.len().saturating_add(fresh.bodies.len()));
+            for b in self.bodies.iter() {
+                let decayed = scale_count(b.weight, decay_num, den);
+                if decayed > 0 {
+                    table.bodies.push(BodyWeight { body: b.body, weight: decayed });
+                }
+            }
+            table.bodies.extend_from_slice(&fresh.bodies);
+
+            table.indirect_sites.reserve_exact(
+                self.indirect_sites.len().saturating_add(fresh.indirect_sites.len()),
+            );
+            for ind in self.indirect_sites.iter() {
+                if let Some(decayed) = ind.decayed(decay_num, decay_den) {
+                    table.indirect_sites.push(decayed);
+                }
+            }
+            table.indirect_sites.extend_from_slice(&fresh.indirect_sites);
+
+            table.identities.reserve_exact(self.identities.len().saturating_add(fresh.identities.len()));
+            table.identities.extend_from_slice(&fresh.identities);
+            for &id in self.identities.iter() {
+                if fresh.identity_of(id.body).is_none() {
+                    table.identities.push(id);
+                }
             }
         }
-        merged_sites.extend_from_slice(&fresh.sites);
-
-        let mut merged_bodies =
-            OwnVec::with_capacity_in(self.bodies.len().saturating_add(fresh.bodies.len()), alloc);
-        for b in self.bodies.iter() {
-            let decayed = scale_count(b.weight, decay_num, den);
-            if decayed > 0 {
-                merged_bodies.push(BodyWeight { body: b.body, weight: decayed });
-            }
-        }
-        merged_bodies.extend_from_slice(&fresh.bodies);
-
-        let mut merged_indirect = OwnVec::with_capacity_in(
-            self.indirect_sites.len().saturating_add(fresh.indirect_sites.len()),
-            alloc,
-        );
-        for ind in self.indirect_sites.iter() {
-            if let Some(decayed) = ind.decayed(decay_num, decay_den) {
-                merged_indirect.push(decayed);
-            }
-        }
-        merged_indirect.extend_from_slice(&fresh.indirect_sites);
-
-        let mut merged_identities = OwnVec::with_capacity_in(
-            self.identities.len().saturating_add(fresh.identities.len()),
-            alloc,
-        );
-        merged_identities.extend_from_slice(&fresh.identities);
-        for &id in self.identities.iter() {
-            if fresh.identity_of(id.body).is_none() {
-                merged_identities.push(id);
-            }
-        }
-
-        PgoSiteTable::new_with_identities_in(
-            &merged_sites,
-            &merged_bodies,
-            &merged_indirect,
-            &merged_identities,
-            fresh.default_weight,
-            alloc,
-        )
+        table.finish()
     }
 
     /// Encodes this table into a deterministic, reboot-persistent `BPG1` v3 binary record sealed
@@ -1212,14 +1213,16 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             return Err(PgoRecordError::BadVersion(version));
         }
         let default_weight = u64::from_le_bytes(take(&mut input)?);
-        let nsites = usize::try_from(u32::from_le_bytes(take(&mut input)?))
-            .map_err(|_| PgoRecordError::LimitExceeded)?;
-        let nbodies = usize::try_from(u32::from_le_bytes(take(&mut input)?))
-            .map_err(|_| PgoRecordError::LimitExceeded)?;
-        let nindirect = usize::try_from(u32::from_le_bytes(take(&mut input)?))
-            .map_err(|_| PgoRecordError::LimitExceeded)?;
-        let nidentities = usize::try_from(u32::from_le_bytes(take(&mut input)?))
-            .map_err(|_| PgoRecordError::LimitExceeded)?;
+        let mut read_count = || {
+            let Ok(count) = usize::try_from(u32::from_le_bytes(take(&mut input)?)) else {
+                return Err(PgoRecordError::LimitExceeded);
+            };
+            Ok(count)
+        };
+        let nsites = read_count()?;
+        let nbodies = read_count()?;
+        let nindirect = read_count()?;
+        let nidentities = read_count()?;
         if nsites > MAX_PGO_SITES
             || nbodies > MAX_PGO_BODIES
             || nindirect > MAX_PGO_INDIRECT_SITES
@@ -1249,71 +1252,76 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             return Err(PgoRecordError::BadDigest);
         }
 
-        let mut raw_sites = OwnVec::try_with_capacity_in(nsites, alloc)
-            .map_err(|_| PgoRecordError::LimitExceeded)?;
-        for _ in 0..nsites {
-            let caller = take(&mut input)?;
-            let site_inst = u32::from_le_bytes(take(&mut input)?);
-            let weight = u64::from_le_bytes(take(&mut input)?);
-            raw_sites.push(SiteEntry { caller: BodyId(caller), site_inst, weight });
-        }
-        let mut raw_bodies = OwnVec::try_with_capacity_in(nbodies, alloc)
-            .map_err(|_| PgoRecordError::LimitExceeded)?;
-        for _ in 0..nbodies {
-            let body = take(&mut input)?;
-            let weight = u64::from_le_bytes(take(&mut input)?);
-            raw_bodies.push(BodyWeight { body: BodyId(body), weight });
-        }
-        let mut raw_indirect = OwnVec::try_with_capacity_in(nindirect, alloc)
-            .map_err(|_| PgoRecordError::LimitExceeded)?;
-        for _ in 0..nindirect {
-            let caller = take(&mut input)?;
-            let site_inst = u32::from_le_bytes(take(&mut input)?);
-            let mut top_targets = [IndirectTargetCount::EMPTY; MAX_INDIRECT_TARGETS];
-            for slot in &mut top_targets {
-                let target = take(&mut input)?;
-                let count = u64::from_le_bytes(take(&mut input)?);
-                *slot = IndirectTargetCount { target: BodyId(target), count };
-            }
-            let total_count = u64::from_le_bytes(take(&mut input)?);
-            let entry = IndirectSiteEntry {
-                caller: BodyId(caller),
-                site_inst,
-                top_targets,
-                total_count,
+        let owner = Erased::new(alloc);
+        let mut table = Self::empty(default_weight, alloc);
+        with alloc = owner.handle() {
+            let Ok(()) = table.sites.try_reserve_exact(nsites) else {
+                return Err(PgoRecordError::LimitExceeded);
             };
-            if !entry.is_canonical() {
-                return Err(PgoRecordError::MalformedEntry);
+            for _ in 0..nsites {
+                let caller = take(&mut input)?;
+                let site_inst = u32::from_le_bytes(take(&mut input)?);
+                let weight = u64::from_le_bytes(take(&mut input)?);
+                table.sites.push(SiteEntry { caller: BodyId(caller), site_inst, weight });
             }
-            raw_indirect.push(entry);
-        }
-        let mut raw_identities = OwnVec::try_with_capacity_in(nidentities, alloc)
-            .map_err(|_| PgoRecordError::LimitExceeded)?;
-        for _ in 0..nidentities {
-            let identity = BodyIdentity {
-                body: BodyId(take(&mut input)?),
-                item_path_hash: take(&mut input)?,
-                cfg_shape_digest: take(&mut input)?,
+            let Ok(()) = table.bodies.try_reserve_exact(nbodies) else {
+                return Err(PgoRecordError::LimitExceeded);
             };
-            if !identity.is_valid() {
-                return Err(PgoRecordError::MalformedEntry);
+            for _ in 0..nbodies {
+                let body = take(&mut input)?;
+                let weight = u64::from_le_bytes(take(&mut input)?);
+                table.bodies.push(BodyWeight { body: BodyId(body), weight });
             }
-            raw_identities.push(identity);
+            let Ok(()) = table.indirect_sites.try_reserve_exact(nindirect) else {
+                return Err(PgoRecordError::LimitExceeded);
+            };
+            for _ in 0..nindirect {
+                let caller = take(&mut input)?;
+                let site_inst = u32::from_le_bytes(take(&mut input)?);
+                let mut top_targets = [IndirectTargetCount::EMPTY; MAX_INDIRECT_TARGETS];
+                for slot in &mut top_targets {
+                    let target = take(&mut input)?;
+                    let count = u64::from_le_bytes(take(&mut input)?);
+                    *slot = IndirectTargetCount { target: BodyId(target), count };
+                }
+                let total_count = u64::from_le_bytes(take(&mut input)?);
+                let entry = IndirectSiteEntry {
+                    caller: BodyId(caller),
+                    site_inst,
+                    top_targets,
+                    total_count,
+                };
+                if !entry.is_canonical() {
+                    return Err(PgoRecordError::MalformedEntry);
+                }
+                table.indirect_sites.push(entry);
+            }
+            let Ok(()) = table.identities.try_reserve_exact(nidentities) else {
+                return Err(PgoRecordError::LimitExceeded);
+            };
+            for _ in 0..nidentities {
+                let identity = BodyIdentity {
+                    body: BodyId(take(&mut input)?),
+                    item_path_hash: take(&mut input)?,
+                    cfg_shape_digest: take(&mut input)?,
+                };
+                if !identity.is_valid() {
+                    return Err(PgoRecordError::MalformedEntry);
+                }
+                table.identities.push(identity);
+            }
+            if !input.is_empty() {
+                return Err(PgoRecordError::LengthMismatch);
+            }
         }
-        if !input.is_empty() {
-            return Err(PgoRecordError::LengthMismatch);
-        }
-        Self::canonicalize(
-            raw_sites,
-            raw_bodies,
-            raw_indirect,
-            raw_identities,
-            default_weight,
-            alloc,
-            |candidates, targets| {
-                candidates.try_extend_from_slice(targets).map_err(|_| PgoRecordError::LimitExceeded)
-            },
-        )
+        let cx = owner.handle();
+        table.canonicalize(cx, |candidates, targets| {
+            let appended = with alloc = cx { candidates.try_extend_from_slice(targets) };
+            let Ok(()) = appended else {
+                return Err(PgoRecordError::LimitExceeded);
+            };
+            Ok(())
+        })
     }
 }
 
@@ -1353,17 +1361,11 @@ mod tests {
         );
         let encoded = table.encode(TestHeap);
 
-        let copy_bytes = |src: &[u8]| -> OwnVec<u8, TestHeap> {
-            let mut v = OwnVec::with_capacity_in(src.len(), TestHeap);
-            v.extend_from_slice(src);
-            v
-        };
-
         // 1. TooShort
         assert_eq!(PgoSiteTable::decode(&[0u8; 8], TestHeap).err(), Some(PgoRecordError::TooShort));
 
         // 2. BadMagic
-        let mut bad_magic = copy_bytes(encoded.as_slice());
+        let mut bad_magic = table.encode(TestHeap);
         bad_magic[0] = b'X';
         assert_eq!(
             PgoSiteTable::decode(bad_magic.as_slice(), TestHeap).err(),
@@ -1371,7 +1373,7 @@ mod tests {
         );
 
         // 3. BadVersion
-        let mut bad_ver = copy_bytes(encoded.as_slice());
+        let mut bad_ver = table.encode(TestHeap);
         bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(
             PgoSiteTable::decode(bad_ver.as_slice(), TestHeap).err(),
@@ -1386,7 +1388,7 @@ mod tests {
         );
 
         // 5. BadDigest
-        let mut bad_digest = copy_bytes(encoded.as_slice());
+        let mut bad_digest = table.encode(TestHeap);
         let last = bad_digest.len() - 1;
         bad_digest[last] ^= 0xFF;
         assert_eq!(
@@ -1395,7 +1397,7 @@ mod tests {
         );
 
         // 6. MalformedEntry: all-zero BodyIdentity with re-sealed valid BLAKE3 digest MUST fail!
-        let mut bad_id = copy_bytes(encoded.as_slice());
+        let mut bad_id = table.encode(TestHeap);
         let id_start = 32 + 40; // header(32) + 1 body(40)
         for b in &mut bad_id[id_start + 32..id_start + 96] {
             *b = 0;

@@ -21,6 +21,18 @@ const MAX_NAME_LEN: usize = 48;
 const MAX_THEOREM_LEN: usize = 80;
 const MAX_EXHAUSTIVE_WIDTH: u8 = 8;
 
+// From<u8> is not const on the bootstrap compiler.
+pub(super) const fn byte_to_usize(value: u8) -> usize {
+    let mut bytes = 0usize.to_le_bytes();
+    let [low, ..] = &mut bytes;
+    *low = value;
+    usize::from_le_bytes(bytes)
+}
+
+const fn digit_value(value: u8) -> u64 {
+    u64::from_le_bytes([value, 0, 0, 0, 0, 0, 0, 0])
+}
+
 // Slice::get_mut is not const on the bootstrap compiler.
 const fn parser_slot<T>(items: &mut [T], index: usize) -> Option<&mut T> {
     if index >= items.len() {
@@ -43,7 +55,7 @@ impl<const N: usize> SmallStr<N> {
     }
 
     const fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > N || bytes.len() > u8::MAX as usize {
+        if bytes.len() > N || bytes.len() > byte_to_usize(u8::MAX) {
             return None;
         }
         match core::str::from_utf8(bytes) {
@@ -54,7 +66,7 @@ impl<const N: usize> SmallStr<N> {
         let mut len = 0u8;
         let mut rest = bytes;
         while let [byte, tail @ ..] = rest {
-            let Some(dest) = parser_slot(&mut buf, len as usize) else { return None };
+            let Some(dest) = parser_slot(&mut buf, byte_to_usize(len)) else { return None };
             *dest = *byte;
             len += 1;
             rest = tail;
@@ -63,11 +75,12 @@ impl<const N: usize> SmallStr<N> {
     }
 
     const fn as_bytes(&self) -> &[u8] {
-        self.buf.split_at(self.len as usize).0
+        self.buf.split_at(byte_to_usize(self.len)).0
     }
 
     fn as_str(&self) -> Result<&str, fmt::Error> {
-        core::str::from_utf8(self.as_bytes()).map_err(|_| fmt::Error)
+        let Ok(text) = core::str::from_utf8(self.as_bytes()) else { return Err(fmt::Error) };
+        Ok(text)
     }
 
     const fn is_empty(&self) -> bool {
@@ -93,6 +106,16 @@ enum Arity {
     Unary = 1,
     Binary = 2,
     Ternary = 3,
+}
+
+impl Arity {
+    const fn count(self) -> usize {
+        match self {
+            Self::Unary => 1,
+            Self::Binary => 2,
+            Self::Ternary => 3,
+        }
+    }
 }
 
 /// Pure scalar integer/bitwise/select operations supported in declarative E-Graph rules.
@@ -356,7 +379,7 @@ enum ConstPred {
 }
 
 impl ConstPred {
-    const fn check(self, c: u128, width: u32) -> bool {
+    fn check(self, c: u128, width: u32) -> bool {
         let wmask = width_mask(width);
         let v = c & wmask;
         match self {
@@ -364,10 +387,10 @@ impl ConstPred {
             Self::IsPowerOfTwo => v != 0 && (v & (v - 1)) == 0,
             Self::NonZero => v != 0,
             Self::Mask => v != 0 && (v & v.wrapping_add(1)) == 0,
-            Self::BitWidth => v == width as u128,
-            Self::LessThanWidth => v < width as u128,
+            Self::BitWidth => v == u128::from(width),
+            Self::LessThanWidth => v < u128::from(width),
             Self::AllOnes => v == wmask,
-            Self::Exact(e) => v == (e as u128 & wmask),
+            Self::Exact(e) => v == (u128::from(e) & wmask),
         }
     }
 }
@@ -492,7 +515,7 @@ impl PatExpr {
 
     const fn push(&mut self, node: PatNode) -> Option<PatIdx> {
         let idx = self.len;
-        let Some(dest) = parser_slot(&mut self.nodes, idx as usize) else { return None };
+        let Some(dest) = parser_slot(&mut self.nodes, byte_to_usize(idx)) else { return None };
         *dest = node;
         self.len += 1;
         Some(PatIdx(idx))
@@ -500,14 +523,14 @@ impl PatExpr {
 
     const fn active_nodes(&self) -> &[PatNode] {
         // Only push increments len, after obtaining the corresponding array slot.
-        self.nodes.split_at(self.len as usize).0
+        self.nodes.split_at(byte_to_usize(self.len)).0
     }
 
     const fn root_node(&self) -> Option<PatNode> {
         if self.root.0 >= self.len {
             return None;
         }
-        let [root, ..] = self.active_nodes().split_at(self.root.0 as usize).1 else { return None };
+        let [root, ..] = self.active_nodes().split_at(byte_to_usize(self.root.0)).1 else { return None };
         Some(*root)
     }
 
@@ -632,7 +655,7 @@ impl DataRule {
     }
 
     const fn cond_slice(&self) -> &[SideCond] {
-        self.conds.split_at(self.cond_len as usize).0
+        self.conds.split_at(byte_to_usize(self.cond_len)).0
     }
 }
 
@@ -971,7 +994,7 @@ const fn parse_pat_node(
         let arity = op.arity();
         let mut args = [PatIdx(0); 3];
         let mut k = 0usize;
-        while k < arity as usize {
+        while k < arity.count() {
             let (child, next_cur) = match parse_pat_node(bytes, cur, expr, is_rhs, line_no) {
                 Ok(v) => v,
                 Err(e) => return Err(e),
@@ -1001,7 +1024,7 @@ const fn parse_pat_node(
         let Some(slot) = parse_u8(slice_range(atom, 1, atom.len())) else {
             return Err(RuleParseError::InvalidPattern { line: line_no });
         };
-        if (slot as usize) >= MAX_VARS {
+        if byte_to_usize(slot) >= MAX_VARS {
             return Err(RuleParseError::InvalidPattern { line: line_no });
         }
         PatNode::Var(slot)
@@ -1062,7 +1085,7 @@ const fn parse_const_atom(atom: &[u8]) -> Option<(u8, ConstPred)> {
     let Some(slot) = parse_u8(slot_bytes) else {
         return None;
     };
-    if (slot as usize) >= MAX_CONSTS {
+    if byte_to_usize(slot) >= MAX_CONSTS {
         return None;
     }
     Some((slot, pred))
@@ -1081,7 +1104,7 @@ const fn parse_conds(
     let mut i = 0usize;
     while i <= raw.len() {
         if matches!(raw.split_at(i).1, [] | [b',', ..]) {
-            let Some(dest) = parser_slot(&mut out, len as usize) else {
+            let Some(dest) = parser_slot(&mut out, byte_to_usize(len)) else {
                 return Err(RuleParseError::TooManyConds { line: line_no });
             };
             let tok = trim_bytes(slice_range(raw, start, i));
@@ -1123,7 +1146,7 @@ const fn parse_conds(
                     return Err(RuleParseError::BadCond { line: line_no });
                 }
                 match parse_u8(slice_range(inner, 0, inner.len() - 1)) {
-                    Some(slot) if (slot as usize) < MAX_VARS => SideCond::NonZero(slot),
+                    Some(slot) if byte_to_usize(slot) < MAX_VARS => SideCond::NonZero(slot),
                     Some(_) | None => return Err(RuleParseError::BadCond { line: line_no }),
                 }
             } else if let Some(inner) = strip_prefix(tok, b"nonneg(?") {
@@ -1131,7 +1154,7 @@ const fn parse_conds(
                     return Err(RuleParseError::BadCond { line: line_no });
                 }
                 match parse_u8(slice_range(inner, 0, inner.len() - 1)) {
-                    Some(slot) if (slot as usize) < MAX_VARS => SideCond::NonNegative(slot),
+                    Some(slot) if byte_to_usize(slot) < MAX_VARS => SideCond::NonNegative(slot),
                     Some(_) | None => return Err(RuleParseError::BadCond { line: line_no }),
                 }
             } else {
@@ -1188,7 +1211,7 @@ fn format_pat_expr(expr: &PatExpr, out: &mut impl fmt::Write) -> fmt::Result {
 
 #[cfg(test)]
 fn format_pat_node(expr: &PatExpr, idx: PatIdx, out: &mut impl fmt::Write) -> fmt::Result {
-    match expr.nodes[idx.0 as usize] {
+    match expr.nodes[usize::from(idx.0)] {
         PatNode::Var(v) => write!(out, "?{v}"),
         PatNode::Const { slot, pred } => {
             write!(out, "#{slot}")?;
@@ -1207,7 +1230,7 @@ fn format_pat_node(expr: &PatExpr, idx: PatIdx, out: &mut impl fmt::Write) -> fm
         PatNode::LitAllOnes => out.write_str("-1"),
         PatNode::Op { op, args, arity } => {
             write!(out, "({}", op.as_str())?;
-            for &arg in &args[..arity as usize] {
+            for &arg in &args[..arity.count()] {
                 out.write_char(' ')?;
                 format_pat_node(expr, arg, out)?;
             }
@@ -1823,7 +1846,7 @@ pub(super) fn emit_matched_rhs(
             PatNode::Var(slot) => {
                 let orig = resolve_alias(*rhs.vars.get(usize::from(slot)).ok_or_else(invalid)?);
                 *orig_var.get_mut(i).ok_or_else(invalid)? = orig;
-                let index = usize::try_from(orig).map_err(|_| invalid())?;
+                let Ok(index) = usize::try_from(orig) else { return Err(invalid()) };
                 *val_map.get(index).ok_or_else(invalid)?
             }
             PatNode::Lit(v) => {
@@ -1888,10 +1911,12 @@ pub(super) fn emit_matched_rhs(
                         let (t_val, t_orig) = child(second)?;
                         let (f_val, f_orig) = child(third)?;
                         let extra_pos = writer.func.extra.len();
-                        let offset = u32::try_from(extra_pos).map_err(|_| super::RuleError::Malformed {
-                            pass: "rules",
-                            detail: "select operand offset exceeds u32",
-                        })?;
+                        let Ok(offset) = u32::try_from(extra_pos) else {
+                            return Err(super::RuleError::Malformed {
+                                pass: "rules",
+                                detail: "select operand offset exceeds u32",
+                            });
+                        };
                         writer.func.extra.push(c_val);
                         writer.func.extra.push(t_val);
                         writer.func.extra.push(f_val);
@@ -2030,7 +2055,7 @@ const fn parse_u64(bytes: &[u8]) -> Option<u64> {
         if b < b'0' || b > b'9' {
             return None;
         }
-        let d = (b - b'0') as u64;
+        let d = digit_value(b - b'0');
         let Some(mul) = acc.checked_mul(10) else {
             return None;
         };
@@ -2088,7 +2113,7 @@ const fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
         } else {
             return None;
         };
-        acc = (acc << 4) | (d as u64);
+        acc = (acc << 4) | digit_value(d);
         rest = tail;
     }
     Some(acc)
@@ -2288,7 +2313,7 @@ mod tests {
             (u64::MAX, u64::MAX),
             (0x5555_5555_5555_5555, 0xAAAA_AAAA_AAAA_AAAA),
             (0xDEAD_BEEF_CAFE_BABE, 0x1234_5678_9ABC_DEF0),
-            (i64::MIN as u64, 1),
+            (u64::from_ne_bytes(i64::MIN.to_ne_bytes()), 1),
         ];
         for &(vx, vy) in cases {
             let args = [LirVal::Int(u128::from(vx)), LirVal::Int(u128::from(vy))];
@@ -2431,18 +2456,21 @@ mod tests {
             };
             b.ret(&[res]);
             let func = b.finish_verified().expect("valid dst func").into_func();
-            let out = apply_rules(func.view(), RuleFuel::default(), alloc)
-                .map_err(|_| Broken::Oracle(DataRuleMismatch("apply_rules failed")))?;
+            let Ok(out) = apply_rules(func.view(), RuleFuel::default(), alloc) else {
+                return Err(Broken::Oracle(DataRuleMismatch("apply_rules failed")));
+            };
             if out.stats.egraph_rewrites_applied == 0 {
                 return Err(Broken::Oracle(DataRuleMismatch("expected DataRule rewrite to fire")));
             }
             let vx = tape.int_in(0u64..=u64::MAX, "x");
             let vy = tape.int_in(0u64..=u64::MAX, "y");
             let args = [LirVal::Int(u128::from(vx)), LirVal::Int(u128::from(vy))];
-            let before = lir_run_in(func.view(), &args, 10_000, alloc)
-                .map_err(|_| Broken::Oracle(DataRuleMismatch("eval before failed")))?;
-            let after = lir_run_in(out.func.view(), &args, 10_000, alloc)
-                .map_err(|_| Broken::Oracle(DataRuleMismatch("eval after failed")))?;
+            let Ok(before) = lir_run_in(func.view(), &args, 10_000, alloc) else {
+                return Err(Broken::Oracle(DataRuleMismatch("eval before failed")));
+            };
+            let Ok(after) = lir_run_in(out.func.view(), &args, 10_000, alloc) else {
+                return Err(Broken::Oracle(DataRuleMismatch("eval after failed")));
+            };
             if before != after {
                 return Err(Broken::Oracle(DataRuleMismatch(
                     "DataRule changed observable LIR output",

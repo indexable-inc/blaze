@@ -37,14 +37,15 @@
 
 use core::{alloc::Allocator, convert::Infallible};
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, cap::Vec};
+use crate::GuardedVec;
 
 use super::{SimplifyError, at_u16, at_u32, set_at, to_idx, to_u32};
 use crate::{
     Block, Flags, Func, Op, Ty, View,
     cfg::CfgAnalysis,
     func::NONE,
-    op::{Field, Layout, Word, walk},
+    op::{Field, Layout, Word, WalkError, walk},
     verify,
 };
 
@@ -88,16 +89,18 @@ pub fn scalar_replace_planted<A: Allocator + Copy>(
         Some(func) => func.view(),
         None => view,
     };
-    let cfg = Cfg::of(&work_view, &alloc)?;
-    let scanned = scan(work_view, &cfg, &alloc)?;
-    let split = split_accesses(&scanned, &cfg, alloc)?;
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let cfg = Cfg::of(&work_view, &alloc, wave_alloc)?;
+    let scanned = scan(work_view, &cfg, wave_alloc)?;
+    let split = split_accesses(&scanned, &cfg, alloc, wave_alloc)?;
     // Splitting leaves the block graph intact. Only the instruction indices change.
     let scanned = match split.as_ref() {
-        Some(func) => scan(func.view(), &cfg, &alloc)?,
+        Some(func) => scan(func.view(), &cfg, wave_alloc)?,
         None => scanned,
     };
     let work_view = scanned.view;
-    let mut found = find(scanned, &cfg, &alloc)?;
+    let mut found = find(scanned, &cfg, wave_alloc)?;
     if found.kept.iter().all(|&k| k) {
         if cfg!(debug_assertions) {
             verify::verify_in(work_view, alloc).map_err(SimplifyError::Verify)?;
@@ -107,7 +110,7 @@ pub fn scalar_replace_planted<A: Allocator + Copy>(
             None => view.to_func_in(alloc),
         });
     }
-    let phis = place(&work_view, &cfg, &mut found, &alloc)?;
+    let phis = place(&work_view, &cfg, &mut found, wave_alloc)?;
     if found.kept.iter().all(|&k| k) {
         if cfg!(debug_assertions) {
             verify::verify_in(work_view, alloc).map_err(SimplifyError::Verify)?;
@@ -121,12 +124,8 @@ pub fn scalar_replace_planted<A: Allocator + Copy>(
     if work_view.len().saturating_add(phis.field.len()) >= to_idx(NONE) {
         return Err(SimplifyError::Refused { inst: 0, what: "more values than LIR numbers" });
     }
-    let renamed = rename(&work_view, &cfg, &found, &phis, plant, &alloc)?;
+    let renamed = rename(&work_view, &cfg, &found, &phis, plant, wave_alloc)?;
     emit(&work_view, &found, &phis, &renamed, alloc)
-}
-
-fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
-    Vec::from_elem_in(item, len, *alloc)
 }
 
 fn layout_error(inst: usize) -> SimplifyError {
@@ -157,7 +156,12 @@ fn each_value(view: &View<'_>, at: usize, mut f: impl FnMut(usize, u32)) -> Resu
                 }
                 Ok(())
             };
-            walk(words, fields, Ty(view.tys.get(at).copied().ok_or_else(|| layout_error(at))?), view.tys, &mut visit).map(|_| ()).map_err(|_| layout_error(at))
+            let ty = Ty(view.tys.get(at).copied().ok_or_else(|| layout_error(at))?);
+            match walk(words, fields, ty, view.tys, &mut visit) {
+                Ok(_) => Ok(()),
+                Err(WalkError::Short | WalkError::NoScrutinee) => Err(layout_error(at)),
+                Err(WalkError::Visit(error)) => match error {},
+            }
         }
     }
 }
@@ -176,16 +180,21 @@ fn each_edge(view: &View<'_>, at: usize, mut f: impl FnMut(u32, bool) -> Result<
         }
         Ok(())
     };
-    walk(words, fields, Ty(view.tys.get(at).copied().ok_or_else(|| layout_error(at))?), view.tys, &mut visit).map(|_| ()).map_err(|_| layout_error(at))
+    let ty = Ty(view.tys.get(at).copied().ok_or_else(|| layout_error(at))?);
+    match walk(words, fields, ty, view.tys, &mut visit) {
+        Ok(_) => Ok(()),
+        Err(WalkError::Short | WalkError::NoScrutinee) => Err(layout_error(at)),
+        Err(WalkError::Visit(error)) => Err(error),
+    }
 }
 
 /// Resolve structural roots independently of constant offsets. Unreachable
 /// blocks can use pointers in arbitrary order or contain cycles. Mark a path
 /// before following it so a cycle resolves to NONE, then compress the path.
-fn pointer_roots<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<u32, A> {
-    let mut roots = filled(view.len(), NONE, alloc);
-    let mut seen = filled(view.len(), false, alloc);
-    let mut path = Vec::new_in(*alloc);
+fn pointer_roots<'a>(view: &View<'_>, wave_alloc: Alloc<'a>) -> GuardedVec<'a, u32> {
+    let mut roots = super::scratch_filled(view.len(), NONE, wave_alloc);
+    let mut seen = super::scratch_filled(view.len(), false, wave_alloc);
+    let mut path = super::scratch_vec(0, wave_alloc);
     for start in 0..view.len() {
         let mut at = start;
         while !at_bool(&seen, at) && at < view.len() {
@@ -268,7 +277,7 @@ fn cuts_field(fields: &[(u32, i128, u16)], slot: u32, at: i128, ptr_bits: u32) -
 }
 
 /// Zero sets must cover whole fields and exclude opaque handle values.
-fn index_nonzeroable<A: Allocator + Copy>(fields: &[(u32, i128, u16)], index: &mut Vec<(u32, i128), A>) {
+fn index_nonzeroable(fields: &[(u32, i128, u16)], index: &mut GuardedVec<'_, (u32, i128)>) {
     index.clear();
     for &(slot, offset, ty) in fields {
         if !is_zeroable_ty(Ty(ty)) {
@@ -293,23 +302,23 @@ fn invalid_zero_set(
 
 /// The function's block graph: edges both ways, reverse postorder, dominators and the
 /// dominator tree's children.
-struct Cfg<A: Allocator> {
+struct Cfg<'a, A: Allocator> {
     inner: CfgAnalysis<A>,
     /// Per block, whether every edge into it carries arguments.
-    plain_only: Vec<bool, A>,
+    plain_only: GuardedVec<'a, bool>,
     /// Per block, whether an unreachable block has an edge into it.
-    has_unreachable_pred: Vec<bool, A>,
+    has_unreachable_pred: GuardedVec<'a, bool>,
 }
 
-impl<A: Allocator + Copy> Cfg<A> {
-    fn of(view: &View<'_>, alloc: &A) -> Result<Cfg<A>, SimplifyError> {
+impl<'a, A: Allocator + Copy> Cfg<'a, A> {
+    fn of(view: &View<'_>, alloc: &A, wave_alloc: Alloc<'a>) -> Result<Cfg<'a, A>, SimplifyError> {
         let blocks = view.blocks();
         let inner = CfgAnalysis::build(view, *alloc);
         if !inner.dom_settled {
             return Err(SimplifyError::Refused { inst: 0, what: "a block graph whose dominators did not settle" });
         }
-        let mut plain_only = filled(blocks, true, alloc);
-        let mut has_unreachable_pred = filled(blocks, false, alloc);
+        let mut plain_only = super::scratch_filled(blocks, true, wave_alloc);
+        let mut has_unreachable_pred = super::scratch_filled(blocks, false, wave_alloc);
         for b in 0..blocks {
             let b_u32 = to_u32(b);
             let b_reach = inner.is_reachable(b_u32);
@@ -553,11 +562,11 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
 
     let ptr_bits = view.head.ptr_bits;
     let ptr_int = ptr_int_ty(ptr_bits);
-    let cfg = Cfg::of(view, &alloc)?;
+    let cfg = Cfg::of(view, &alloc, wave_alloc)?;
 
     // Track `(slot, offset)` for every `SlotAddr` and constant-offset `PtrAdd` in RPO.
-    let mut ptr_slot = filled(n, NONE, &alloc);
-    let mut ptr_off = filled(n, 0i128, &alloc);
+    let mut ptr_slot = super::scratch_filled(n, NONE, wave_alloc);
+    let mut ptr_off = super::scratch_filled(n, 0i128, wave_alloc);
     for &b in cfg.inner.rpo.iter() {
         for at in view.block(Block(b)) {
             if view.op(at) == Op::SlotAddr {
@@ -584,11 +593,11 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     // Pre-scan slot escape / copy / zeroset facts for validating `Memcpy`/`Memmove` partners.
     // Phi promotion reads each incoming slot before the branch, including untaken
     // edges. A slot with explicit lifetime boundaries may be dead at that point.
-    let mut lifetime_bound = filled(nslots, false, &alloc);
-    let mut slot_escapes_any = filled(nslots, false, &alloc);
-    let mut slot_copy_count = filled(nslots, 0u32, &alloc);
-    let mut partner_fields = Vec::new_in(alloc);
-    let mut slot_has_zeroset = filled(nslots, false, &alloc);
+    let mut lifetime_bound = super::scratch_filled(nslots, false, wave_alloc);
+    let mut slot_escapes_any = super::scratch_filled(nslots, false, wave_alloc);
+    let mut slot_copy_count = super::scratch_filled(nslots, 0u32, wave_alloc);
+    let mut partner_fields = super::scratch_vec(0, wave_alloc);
+    let mut slot_has_zeroset = super::scratch_filled(nslots, false, wave_alloc);
     for &b in cfg.inner.rpo.iter() {
         for at in view.block(Block(b)) {
             let op = view.op(at);
@@ -673,8 +682,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     }
     partner_fields.sort_unstable();
     partner_fields.dedup();
-    let roots = pointer_roots(view, &alloc);
-    let mut slot_used_in_unreachable = filled(nslots, false, &alloc);
+    let roots = pointer_roots(view, wave_alloc);
+    let mut slot_used_in_unreachable = super::scratch_filled(nslots, false, wave_alloc);
     for b in 0..blocks {
         if cfg.reachable(to_u32(b)) {
             continue;
@@ -691,7 +700,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     }
 
     // Precompute O(B) landing-dominance flags in RPO order (idom always precedes its children).
-    let mut dom_by_landing_tbl = filled(blocks, false, &alloc);
+    let mut dom_by_landing_tbl = super::scratch_filled(blocks, false, wave_alloc);
     for &b in cfg.inner.rpo.iter() {
         let b_idx = to_idx(b);
         let landing = view.block_kind(Block(b)).is_landing();
@@ -706,8 +715,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
 
     // Build flat CSR def-use adjacency (`use_start`/`use_edges`) and owning block (`inst_block`)
     // across ALL blocks (reachable + unreachable) once per round in O(N).
-    let mut inst_block = filled(n, NONE, &alloc);
-    let mut use_counts = filled(n + 1, 0u32, &alloc);
+    let mut inst_block = super::scratch_filled(n, NONE, wave_alloc);
+    let mut use_counts = super::scratch_filled(n + 1, 0u32, wave_alloc);
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         for inst in view.block(Block(b_u32)) {
@@ -730,8 +739,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     }
     let use_start = use_counts;
     let total_uses = to_idx(at_u32(&use_start, n));
-    let mut use_fill = filled(n, 0u32, &alloc);
-    let mut use_edges = filled(total_uses, UseEdge { user: 0, op_k: 0 }, &alloc);
+    let mut use_fill = super::scratch_filled(n, 0u32, wave_alloc);
+    let mut use_edges = super::scratch_filled(total_uses, UseEdge { user: 0, op_k: 0 }, wave_alloc);
     for b in 0..blocks {
         let b_u32 = to_u32(b);
         for inst in view.block(Block(b_u32)) {
@@ -751,9 +760,9 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
 
     // Build flat CSR incoming plain edges per block, per-slot plain-target summary, and per-slot
     // reachable non-plain-terminator use lists once per round in O(N).
-    let mut in_edge_counts = filled(blocks + 1, 0u32, &alloc);
-    let mut slot_plain_target = filled(nslots, SlotPlainTarget::None, &alloc);
-    let mut slot_use_counts = filled(nslots + 1, 0u32, &alloc);
+    let mut in_edge_counts = super::scratch_filled(blocks + 1, 0u32, wave_alloc);
+    let mut slot_plain_target = super::scratch_filled(nslots, SlotPlainTarget::None, wave_alloc);
+    let mut slot_use_counts = super::scratch_filled(nslots + 1, 0u32, wave_alloc);
     for &b in cfg.inner.rpo.iter() {
         for inst in view.block(Block(b)) {
             let op = view.op(inst);
@@ -806,8 +815,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     }
     let in_edge_start = in_edge_counts;
     let total_in_edges = to_idx(at_u32(&in_edge_start, blocks));
-    let mut in_edge_fill = filled(blocks, 0u32, &alloc);
-    let mut in_edge_data = filled(total_in_edges, PlainInEdge { args_start: 0, args_len: 0 }, &alloc);
+    let mut in_edge_fill = super::scratch_filled(blocks, 0u32, wave_alloc);
+    let mut in_edge_data = super::scratch_filled(total_in_edges, PlainInEdge { args_start: 0, args_len: 0 }, wave_alloc);
 
     for s in 0..nslots {
         let prev = at_u32(&slot_use_counts, s);
@@ -817,8 +826,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     }
     let slot_use_start = slot_use_counts;
     let total_slot_uses = to_idx(at_u32(&slot_use_start, nslots));
-    let mut slot_use_fill = filled(nslots, 0u32, &alloc);
-    let mut slot_use_data = filled(total_slot_uses, SlotUse { inst: 0, block: 0, op_k: 0, val: 0 }, &alloc);
+    let mut slot_use_fill = super::scratch_filled(nslots, 0u32, wave_alloc);
+    let mut slot_use_data = super::scratch_filled(total_slot_uses, SlotUse { inst: 0, block: 0, op_k: 0, val: 0 }, wave_alloc);
 
     for &b in cfg.inner.rpo.iter() {
         for inst in view.block(Block(b)) {
@@ -862,7 +871,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     }
 
     // Round-level plan state.
-    let mut block_plan = filled(blocks, NONE, &alloc);
+    let mut block_plan = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut plans = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<PlanMeta>| with alloc = wave_alloc { v.free() },
@@ -871,18 +880,18 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(i32, Ty)>| with alloc = wave_alloc { v.free() },
     );
-    let mut drop_inst = filled(n, false, &alloc);
-    let mut load_to_new_param = filled(n, NONE, &alloc);
-    let mut claimed_blocks = filled(blocks, false, &alloc);
-    let mut claimed_slots = filled(nslots, false, &alloc);
+    let mut drop_inst = super::scratch_filled(n, false, wave_alloc);
+    let mut load_to_new_param = super::scratch_filled(n, NONE, wave_alloc);
+    let mut claimed_blocks = super::scratch_filled(blocks, false, wave_alloc);
+    let mut claimed_slots = super::scratch_filled(nslots, false, wave_alloc);
 
     // Reusable per-candidate scratch buffers (epoch-stamped so clearing is O(1)).
     let mut incoming_slot_offs = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, i128)>| with alloc = wave_alloc { v.free() },
     );
-    let mut derived_epoch: Vec<u32, A> = filled(n, 0u32, &alloc);
-    let mut derived_val: Vec<i128, A> = filled(n, 0i128, &alloc);
+    let mut derived_epoch: GuardedVec<'_, u32> = super::scratch_filled(n, 0u32, wave_alloc);
+    let mut derived_val: GuardedVec<'_, i128> = super::scratch_filled(n, 0i128, wave_alloc);
     let mut derived_epoch_cur: u32 = 0;
     let mut bfs_work = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -896,15 +905,15 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut unique_fields: Vec<(i128, u16), A> = Vec::new_in(alloc);
-    let mut in_set_epoch: Vec<u32, A> = filled(nslots, 0u32, &alloc);
+    let mut unique_fields: GuardedVec<'_, (i128, u16)> = super::scratch_vec(0, wave_alloc);
+    let mut in_set_epoch: GuardedVec<'_, u32> = super::scratch_filled(nslots, 0u32, wave_alloc);
     let mut in_epoch: u32 = 0;
     let mut in_slots = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut slot_accesses: Vec<(u32, i128, u16), A> = Vec::new_in(alloc);
-    let mut nonzeroable = Vec::new_in(alloc);
+    let mut slot_accesses: GuardedVec<'_, (u32, i128, u16)> = super::scratch_vec(0, wave_alloc);
+    let mut nonzeroable = super::scratch_vec(0, wave_alloc);
     let mut slot_zerosets = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, i128, i128)>| with alloc = wave_alloc { v.free() },
@@ -1369,8 +1378,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     // Rewrite the function: drop promoted `ptr_phi` params and their `PtrAdd`/`Load` trees,
     // append the new scalar `Op::Param`s to each target block, and emit the corresponding
     // `Op::Load`s right before each incoming predecessor's terminator.
-    let mut out = Out::rewrite(view, alloc);
-    let mut map = filled(n + plan_fields.len(), NONE, &alloc);
+    let mut out = Out::rewrite(view, alloc, wave_alloc);
+    let mut map = super::scratch_filled(n + plan_fields.len(), NONE, wave_alloc);
     let mut edge_loads = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
@@ -1485,24 +1494,24 @@ struct FieldRec {
 }
 
 /// What the first walk found.
-struct Found<A: Allocator> {
-    copy_roots: Vec<u32, A>,
-    partial: Vec<Region<A>, A>,
+struct Found<'a> {
+    copy_roots: GuardedVec<'a, u32>,
+    partial: GuardedVec<'a, Region<'a>>,
     /// Root slot of a resolved address, for removing fully promoted pointer chains.
-    ptr_slot: Vec<u32, A>,
+    ptr_slot: GuardedVec<'a, u32>,
     /// Per slot: no accesses promoted.
-    kept: Vec<bool, A>,
-    accesses: Vec<Access, A>,
+    kept: GuardedVec<'a, bool>,
+    accesses: GuardedVec<'a, Access>,
     /// Per block reached, its accesses: `accesses[start..end]`.
-    block_acc: Vec<(u32, u32), A>,
+    block_acc: GuardedVec<'a, (u32, u32)>,
     /// Per instruction: its access, for a load, store, copy or zeroset of a slot; else [`NONE`].
-    access_of: Vec<u32, A>,
-    fields: Vec<FieldRec, A>,
+    access_of: GuardedVec<'a, u32>,
+    fields: GuardedVec<'a, FieldRec>,
     /// Per slot: its fields, `fields[first..first + count]`.
-    slot_fields: Vec<(u32, u32), A>,
+    slot_fields: GuardedVec<'a, (u32, u32)>,
 }
 
-impl<A: Allocator> Found<A> {
+impl<'a> Found<'a> {
     fn promotes(&self, slot: u32, b: u32) -> bool {
         !self.kept.get(to_idx(slot)).copied().unwrap_or(true)
             && !self.partial.iter().any(|r| r.slot == slot && r.escaped.get(to_idx(b)).copied().unwrap_or(true))
@@ -1524,21 +1533,21 @@ impl<A: Allocator> Found<A> {
 }
 
 /// The first walk's state: pointers into slots by value.
-struct Walk<'v, A: Allocator> {
+struct Walk<'v, 'a> {
     view: View<'v>,
     block: u32,
-    escapes: Vec<(u32, u32), A>,
-    kept: Vec<bool, A>,
+    escapes: GuardedVec<'a, (u32, u32)>,
+    kept: GuardedVec<'a, bool>,
     /// Per value: [`NONE`], or its row of `ptrs`: a pointer `offset` bytes into `slot`.
-    ptr_at: Vec<u32, A>,
-    roots: Vec<u32, A>,
-    ptrs: Vec<(u32, i128), A>,
-    accesses: Vec<Access, A>,
-    access_of: Vec<u32, A>,
-    block_acc: Vec<(u32, u32), A>,
+    ptr_at: GuardedVec<'a, u32>,
+    roots: GuardedVec<'a, u32>,
+    ptrs: GuardedVec<'a, (u32, i128)>,
+    accesses: GuardedVec<'a, Access>,
+    access_of: GuardedVec<'a, u32>,
+    block_acc: GuardedVec<'a, (u32, u32)>,
 }
 
-impl<A: Allocator + Copy> Walk<'_, A> {
+impl<'a> Walk<'_, 'a> {
     fn inst(&mut self, at: usize, reachable: bool) -> Result<(), SimplifyError> {
         let view = self.view;
         let op = view.op(at);
@@ -1679,8 +1688,8 @@ impl<A: Allocator + Copy> Walk<'_, A> {
 
 /// Copy partners form undirected components. Resolve them once, then propagate
 /// each round's additional vetoes by marking their representative.
-fn copy_components<A: Allocator + Copy>(slots: usize, accesses: &[Access], alloc: A) -> Vec<u32, A> {
-    let mut sets = super::mach_egraph::UnionFind::new(slots, alloc);
+fn copy_components<'a>(slots: usize, accesses: &[Access], wave_alloc: Alloc<'a>) -> GuardedVec<'a, u32> {
+    let mut sets = super::mach_egraph::UnionFind::new(slots, wave_alloc);
     for _ in 0..slots {
         sets.make_set();
     }
@@ -1689,7 +1698,7 @@ fn copy_components<A: Allocator + Copy>(slots: usize, accesses: &[Access], alloc
             sets.union(a.slot, src_slot);
         }
     }
-    let mut roots = Vec::with_capacity_in(slots, alloc);
+    let mut roots = super::scratch_vec(slots, wave_alloc);
     for s in 0..slots {
         roots.push(sets.find(to_u32(s)));
     }
@@ -1712,7 +1721,7 @@ fn propagate_kept_copies(kept: &mut [bool], roots: &[u32]) {
 /// - `Ty::PTR` and the pointer-sized integer `ptr_int` -> canonical `Ty::PTR`, OR
 /// - all fixed native 128-bit vectors (e.g. `<4 x i32>` and `<16 x i8>`, as in
 ///   `Simd::to_ne_bytes`/`from_ne_bytes`) -> canonical `<16 x i8>` (zero-cost `Op::Bitcast`).
-fn coalesce_ptr_pun_candidates<A: Allocator>(cand: &mut Vec<(u32, i128, u16), A>, ptr_int: Option<Ty>) {
+fn coalesce_ptr_pun_candidates(cand: &mut Vec<(u32, i128, u16)>, ptr_int: Option<Ty>) {
     let canonical_v16i8 = Ty::vector(crate::Scalar::I8, 16).map_or(0, |t| t.0);
     let len = cand.len();
     let mut read = 0usize;
@@ -1784,19 +1793,19 @@ const MAX_COPY_PROP_ROUNDS: usize = 64;
 const MAX_PROP_FIELDS: usize = 16_384;
 
 /// Walk reachable blocks in reverse postorder (definitions before uses), then unreachable ones.
-fn scan<'v, A: Allocator + Copy>(view: View<'v>, cfg: &Cfg<A>, alloc: &A) -> Result<Walk<'v, A>, SimplifyError> {
+fn scan<'v, 'a, A: Allocator + Copy>(view: View<'v>, cfg: &Cfg<'_, A>, wave_alloc: Alloc<'a>) -> Result<Walk<'v, 'a>, SimplifyError> {
     let (n, blocks, slots) = (view.len(), view.blocks(), view.slots.len());
     let mut w = Walk {
         view,
         block: NONE,
-        escapes: Vec::new_in(*alloc),
-        kept: filled(slots, false, alloc),
-        ptr_at: filled(n, NONE, alloc),
-        roots: pointer_roots(&view, alloc),
-        ptrs: Vec::new_in(*alloc),
-        accesses: Vec::new_in(*alloc),
-        access_of: filled(n, NONE, alloc),
-        block_acc: filled(blocks, (0u32, 0u32), alloc),
+        escapes: super::scratch_vec(0, wave_alloc),
+        kept: super::scratch_filled(slots, false, wave_alloc),
+        ptr_at: super::scratch_filled(n, NONE, wave_alloc),
+        roots: pointer_roots(&view, wave_alloc),
+        ptrs: super::scratch_vec(0, wave_alloc),
+        accesses: super::scratch_vec(0, wave_alloc),
+        access_of: super::scratch_filled(n, NONE, wave_alloc),
+        block_acc: super::scratch_filled(blocks, (0u32, 0u32), wave_alloc),
     };
     // Keep tracking addresses so copies propagate this constraint to both slots.
     for (s, slot) in view.slots.iter().enumerate() {
@@ -1838,12 +1847,13 @@ enum Split {
 }
 
 fn split_accesses<A: Allocator + Copy>(
-    scan: &Walk<'_, A>,
-    cfg: &Cfg<A>,
+    scan: &Walk<'_, '_>,
+    cfg: &Cfg<'_, A>,
     alloc: A,
+    wave_alloc: Alloc<'_>,
 ) -> Result<Option<Func<A>>, SimplifyError> {
     let view = scan.view;
-    let mut cuts = filled(view.slots.len(), Cuts::default(), &alloc);
+    let mut cuts = super::scratch_filled(view.slots.len(), Cuts::default(), wave_alloc);
     for a in scan.accesses.iter() {
         let s = to_idx(a.slot);
         let layout = cuts.get_mut(s).ok_or_else(|| layout_error(0))?;
@@ -1909,12 +1919,12 @@ fn split_accesses<A: Allocator + Copy>(
         }
     }
     let n = view.len();
-    let mut plan = filled(n, Split::Keep, &alloc);
-    let mut uses: Vec<u8, A> = Vec::new_in(alloc);
-    let mut outside: Vec<bool, A> = Vec::new_in(alloc);
+    let mut plan = super::scratch_filled(n, Split::Keep, wave_alloc);
+    let mut uses: GuardedVec<'_, u8> = super::scratch_vec(0, wave_alloc);
+    let mut outside: GuardedVec<'_, bool> = super::scratch_vec(0, wave_alloc);
     if cuts.iter().any(|c| !c.skip && c.floats != 0) {
-        uses = filled(n, 0u8, &alloc);
-        outside = filled(n, false, &alloc);
+        uses = super::scratch_filled(n, 0u8, wave_alloc);
+        outside = super::scratch_filled(n, false, wave_alloc);
         for b in 0..view.blocks() {
             let cold = cfg.reachable(to_u32(b)) && loops.depth(to_u32(b)) == 0;
             for at in view.block(Block(to_u32(b))) {
@@ -1990,7 +2000,8 @@ fn split_accesses<A: Allocator + Copy>(
                 }
             }
             o.value();
-            let last = i32::try_from(bytes(a.ty, view.head.ptr_bits)).map_err(|_| layout_error(at))? - 1;
+            let Ok(width) = i32::try_from(bytes(a.ty, view.head.ptr_bits)) else { return Err(layout_error(at)) };
+            let last = width - 1;
             if o.offset().checked_add(last).is_some() {
                 *plan.get_mut(at).ok_or_else(|| layout_error(0))? = Split::Integer(mask);
             }
@@ -2002,9 +2013,7 @@ fn split_accesses<A: Allocator + Copy>(
     emit_splits(&view, &plan, alloc).map(Some)
 }
 
-fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<Found<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
+fn find<'a, A: Allocator + Copy>(w: Walk<'_, 'a>, cfg: &Cfg<'_, A>, wave_alloc: Alloc<'a>) -> Result<Found<'a>, SimplifyError> {
     let input = w.view;
     let view = &input;
     let slots = view.slots.len();
@@ -2015,14 +2024,14 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
         }
     }
     let copy_roots = if accesses.iter().any(|a| matches!(a.kind, Kind::Copy { .. })) {
-        copy_components(slots, &accesses, *alloc)
+        copy_components(slots, &accesses, wave_alloc)
     } else {
-        Vec::new_in(*alloc)
+        super::scratch_vec(0, wave_alloc)
     };
     propagate_kept_copies(&mut kept, &copy_roots);
 
     // Direct scalar fields `(slot, offset, ty)` of slots not kept, plus copy/zeroset presence.
-    let mut cand: Vec<(u32, i128, u16), A> = Vec::new_in(*alloc);
+    let mut cand: GuardedVec<'_, (u32, i128, u16)> = super::scratch_vec(0, wave_alloc);
     let mut any_copy = false;
     let mut any_zeroset = false;
     for access in accesses.iter() {
@@ -2096,7 +2105,7 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
                 }
             }
             let before = cand.len();
-            cand.extend_from_slice(&new_fields);
+            with alloc = wave_alloc { cand.extend_from_slice(&new_fields) };
             cand.sort_unstable();
             cand.dedup();
             if cand.len() > MAX_PROP_FIELDS {
@@ -2165,7 +2174,7 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
 
     // A `ZeroSet` that straddles any field, or touches a non-zeroable field, keeps its slot.
     if any_zeroset {
-        let mut nonzeroable = Vec::new_in(*alloc);
+        let mut nonzeroable = super::scratch_vec(0, wave_alloc);
         index_nonzeroable(&cand, &mut nonzeroable);
         for access in accesses.iter() {
             let Kind::ZeroSet { len } = access.kind else { continue };
@@ -2182,8 +2191,8 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
     propagate_kept_copies(&mut kept, &copy_roots);
 
     // The fields of the slots not kept, in (slot, offset, type) order.
-    let mut fields = Vec::new_in(*alloc);
-    let mut slot_fields = filled(slots, (0u32, 0u32), alloc);
+    let mut fields = super::scratch_vec(0, wave_alloc);
+    let mut slot_fields = super::scratch_filled(slots, (0u32, 0u32), wave_alloc);
     for &(slot, offset, ty_raw) in cand.iter() {
         if kept.get(to_idx(slot)).copied().unwrap_or(true) {
             continue;
@@ -2209,10 +2218,10 @@ fn find<A: Allocator + Copy>(w: Walk<'_, A>, cfg: &Cfg<A>, alloc: &A) -> Result<
         }
     }
     let mut found = Found {
-        copy_roots, kept, accesses, block_acc, access_of, fields, slot_fields, ptr_slot, partial: Vec::new_in(*alloc),
+        copy_roots, kept, accesses, block_acc, access_of, fields, slot_fields, ptr_slot, partial: super::scratch_vec(0, wave_alloc),
     };
     if !escapes.is_empty() {
-        found.plan_regions(view, cfg, &escapes, alloc)?;
+        found.plan_regions(view, cfg, &escapes, wave_alloc)?;
     }
     Ok(found)
 }
@@ -2238,27 +2247,27 @@ fn exact_writeback_width(offset: i128, end: i128, ty: Ty, ptr_bits: u32) -> bool
         && i32::try_from(offset).is_ok()
 }
 
-struct Region<A: Allocator> {
+struct Region<'a> {
     slot: u32,
-    escaped: Vec<bool, A>,
-    boundary: Vec<bool, A>,
+    escaped: GuardedVec<'a, bool>,
+    boundary: GuardedVec<'a, bool>,
 }
 
-struct PlannedRegion<A: Allocator> {
-    region: Region<A>,
-    fields: Vec<FieldRec, A>,
+struct PlannedRegion<'a> {
+    region: Region<'a>,
+    fields: GuardedVec<'a, FieldRec>,
     store_backs: usize,
 }
 
-impl<A: Allocator + Copy> Found<A> {
-    fn plan_regions(
+impl<'a> Found<'a> {
+    fn plan_regions<A: Allocator + Copy>(
         &mut self,
         view: &View<'_>,
-        cfg: &Cfg<A>,
+        cfg: &Cfg<'_, A>,
         escapes: &[(u32, u32)],
-        alloc: &A,
+        wave_alloc: Alloc<'a>,
     ) -> Result<(), SimplifyError> {
-        let mut candidates = filled(view.slots.len(), false, alloc);
+        let mut candidates = super::scratch_filled(view.slots.len(), false, wave_alloc);
         // RPO starts at entry. Let its escapes veto every later candidate.
         for &(slot, b) in escapes.iter().rev() {
             *candidates.get_mut(to_idx(slot)).ok_or_else(|| layout_error(0))? = b != 0;
@@ -2270,15 +2279,15 @@ impl<A: Allocator + Copy> Found<A> {
                 *candidates.get_mut(to_idx(a.slot)).ok_or_else(|| layout_error(0))? = false;
             }
         }
-        let mut planned: Vec<PlannedRegion<A>, A> = Vec::new_in(*alloc);
+        let mut planned: GuardedVec<'_, PlannedRegion<'a>> = super::scratch_vec(0, wave_alloc);
         let mut total_store_backs = 0usize;
         for (s, _) in candidates.iter().enumerate().filter(|&(_, &yes)| yes).take(MAX_REGIONS) {
             let slot = to_u32(s);
             if is_shared_slot(view.slots.get(s).ok_or_else(|| layout_error(0))?) {
                 continue;
             }
-            let mut escaped = filled(view.blocks(), false, alloc);
-            let mut work = Vec::new_in(*alloc);
+            let mut escaped = super::scratch_filled(view.blocks(), false, wave_alloc);
+            let mut work = super::scratch_vec(0, wave_alloc);
             for &(other, b) in escapes {
                 if slot == other && !escaped.get(to_idx(b)).copied().ok_or_else(|| layout_error(0))? {
                     *escaped.get_mut(to_idx(b)).ok_or_else(|| layout_error(0))? = true;
@@ -2296,7 +2305,7 @@ impl<A: Allocator + Copy> Found<A> {
             if escaped.get(0).copied().ok_or_else(|| layout_error(0))? {
                 continue;
             }
-            let mut boundary = filled(view.blocks(), false, alloc);
+            let mut boundary = super::scratch_filled(view.blocks(), false, wave_alloc);
             let mut boundary_edges = 0usize;
             let mut supported = true;
             for &b in cfg.inner.rpo.iter() {
@@ -2316,7 +2325,7 @@ impl<A: Allocator + Copy> Found<A> {
                 continue;
             }
             let region = Region { slot, escaped, boundary };
-            if let Some(fields) = self.scalar_prefix(view, cfg, &region, alloc) {
+            if let Some(fields) = self.scalar_prefix(view, cfg, &region, wave_alloc) {
                 let store_backs = boundary_edges.saturating_mul(fields.len());
                 total_store_backs = total_store_backs.saturating_add(store_backs);
                 planned.push(PlannedRegion { region, fields, store_backs });
@@ -2325,7 +2334,8 @@ impl<A: Allocator + Copy> Found<A> {
         let budget = MAX_STORE_BACKS.max(MAX_STORE_BACKS_PER_INST.saturating_mul(view.len()));
         let over_budget = total_store_backs > budget;
         let mut accepted_store_backs = 0usize;
-        for plan in planned {
+        planned.reverse();
+        while let Some(plan) = planned.pop() {
             if (over_budget && plan.store_backs > MAX_SLOT_STORE_BACKS)
                 || accepted_store_backs.saturating_add(plan.store_backs) > budget
             {
@@ -2336,7 +2346,7 @@ impl<A: Allocator + Copy> Found<A> {
             let first = to_u32(self.fields.len());
             let count = to_u32(plan.fields.len());
             *self.slot_fields.get_mut(to_idx(slot)).ok_or_else(|| layout_error(0))? = (first, count);
-            self.fields.extend_from_slice(&plan.fields);
+            with alloc = wave_alloc { self.fields.extend_from_slice(&plan.fields) };
             for &b in cfg.inner.rpo.iter() {
                 if plan.region.escaped.get(to_idx(b)).copied().ok_or_else(|| layout_error(0))? {
                     continue;
@@ -2344,8 +2354,9 @@ impl<A: Allocator + Copy> Found<A> {
                 let (start, end) = self.block_acc.get(to_idx(b)).copied().ok_or_else(|| layout_error(0))?;
                 for a in self.accesses.get_mut(to_idx(start)..to_idx(end)).ok_or_else(|| layout_error(0))? {
                     if a.slot == slot && matches!(a.kind, Kind::Load | Kind::Store { .. }) {
-                        let index = plan.fields.binary_search_by_key(&a.offset, |f| f.offset)
-                            .map_err(|_| SimplifyError::Refused { inst: 0, what: "missing partial slot field" })?;
+                        let Ok(index) = plan.fields.binary_search_by_key(&a.offset, |f| f.offset) else {
+                            return Err(SimplifyError::Refused { inst: 0, what: "missing partial slot field" });
+                        };
                         a.field = first + to_u32(index);
                     }
                 }
@@ -2359,10 +2370,10 @@ impl<A: Allocator + Copy> Found<A> {
     /// Discover only fields accessed before escape. Prove definite initialization
     /// by walking paths from entry up to their first store of each field. No such
     /// path may reach a load or a boundary. This also checks zero-trip exits.
-    fn scalar_prefix(&self, view: &View<'_>, cfg: &Cfg<A>, r: &Region<A>, alloc: &A) -> Option<Vec<FieldRec, A>> {
+    fn scalar_prefix<A: Allocator + Copy>(&self, view: &View<'_>, cfg: &Cfg<'_, A>, r: &Region<'_>, wave_alloc: Alloc<'a>) -> Option<GuardedVec<'a, FieldRec>> {
         let slot = r.slot;
         let size = i128::from(view.slots.get(to_idx(slot))?.size);
-        let mut fields: Vec<FieldRec, A> = Vec::new_in(*alloc);
+        let mut fields: GuardedVec<'_, FieldRec> = super::scratch_vec(0, wave_alloc);
         let mut accesses = 0usize;
         for &b in cfg.inner.rpo.iter() {
             if r.escaped.get(to_idx(b)).copied()? {
@@ -2410,8 +2421,8 @@ impl<A: Allocator + Copy> Found<A> {
         if accesses <= fields.len() {
             return None;
         }
-        let mut seen = filled(view.blocks(), NONE, alloc);
-        let mut work = Vec::new_in(*alloc);
+        let mut seen = super::scratch_filled(view.blocks(), NONE, wave_alloc);
+        let mut work = super::scratch_vec(0, wave_alloc);
         for (fi, f) in fields.iter().enumerate() {
             let tag = to_u32(fi);
             work.push(0u32);
@@ -2443,12 +2454,12 @@ impl<A: Allocator + Copy> Found<A> {
 }
 
 /// The new block parameters: per block, `field[start[b]..start[b + 1]]`, by rising field.
-struct Phis<A: Allocator> {
-    start: Vec<u32, A>,
-    field: Vec<u32, A>,
+struct Phis<'a> {
+    start: GuardedVec<'a, u32>,
+    field: GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator> Phis<A> {
+impl<'a> Phis<'a> {
     fn of(&self, b: u32) -> Result<core::ops::Range<u32>, SimplifyError> {
         let i = to_idx(b);
         let start = self.start.get(i).copied().ok_or_else(|| layout_error(0))?;
@@ -2460,19 +2471,17 @@ impl<A: Allocator> Phis<A> {
 /// Places each field's parameters at the iterated dominance frontier of its defining blocks,
 /// where the field is live; keeps the slot of a field that would need one where an edge
 /// carries no arguments.
-fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A>, alloc: &A) -> Result<Phis<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
+fn place<'a, A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<'_, A>, found: &mut Found<'_>, wave_alloc: Alloc<'a>) -> Result<Phis<'a>, SimplifyError> {
     let blocks = view.blocks();
     let nfields = found.fields.len();
     // Defining blocks and blocks reading a field before writing it, as (field, block).
-    let mut defs: Vec<(u32, u32), A> = Vec::new_in(*alloc);
-    let mut uses: Vec<(u32, u32), A> = Vec::new_in(*alloc);
-    let mut stamp = filled(nfields, NONE, alloc);
+    let mut defs: GuardedVec<'_, (u32, u32)> = super::scratch_vec(0, wave_alloc);
+    let mut uses: GuardedVec<'_, (u32, u32)> = super::scratch_vec(0, wave_alloc);
+    let mut stamp = super::scratch_filled(nfields, NONE, wave_alloc);
     // A lifetime reset defines the entire slot. Keep one stamp per slot,
     // and test its block only when a field is actually live on an edge.
-    let mut reset_stamp = filled(found.slot_fields.len(), NONE, alloc);
-    let mut resets: Vec<(u32, u32), A> = Vec::new_in(*alloc);
+    let mut reset_stamp = super::scratch_filled(found.slot_fields.len(), NONE, wave_alloc);
+    let mut resets: GuardedVec<'_, (u32, u32)> = super::scratch_vec(0, wave_alloc);
     for &b in cfg.inner.rpo.iter() {
         let (start, end) = found.block_acc.get(to_idx(b)).copied().ok_or_else(|| layout_error(0))?;
         for access in found.accesses.get(to_idx(start)..to_idx(end)).ok_or_else(|| layout_error(0))? {
@@ -2541,21 +2550,21 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
         blaze_own::cap::Heap4::new(),
         move |q: blaze_own::cap::Heap4<(Reverse<u32>, u32)>| with alloc = wave_alloc { q.free() },
     );
-    let mut def_mark = filled(blocks, NONE, alloc);
+    let mut def_mark = super::scratch_filled(blocks, NONE, wave_alloc);
     // (field, first live outgoing edge). Index the live edges as we walk backwards
     // so a wide switch doesn't scan all its dead arms again for each field. Each
     // live-in block is popped once, so these indices fit the CFG's u32 edge space.
-    let mut live = filled(blocks, (NONE, NONE), alloc);
+    let mut live = super::scratch_filled(blocks, (NONE, NONE), wave_alloc);
     let mut edges = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
     );
-    let (mut work_mark, mut phi_mark) = (filled(blocks, NONE, alloc), filled(blocks, NONE, alloc));
+    let (mut work_mark, mut phi_mark) = (super::scratch_filled(blocks, NONE, wave_alloc), super::scratch_filled(blocks, NONE, wave_alloc));
     let mut work = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
     );
-    let mut placed: Vec<(u32, u32), A> = Vec::new_in(*alloc);
+    let mut placed: GuardedVec<'_, (u32, u32)> = super::scratch_vec(0, wave_alloc);
     let (mut d, mut u) = (0, 0);
     for f in 0..to_u32(nfields) {
         edges.clear();
@@ -2629,11 +2638,11 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
         }
     }
     propagate_kept_copies(&mut found.kept, &found.copy_roots);
-    placed.retain(|&(_, f)| found.fields.get(to_idx(f)).is_some_and(|field| {
+    placed.retain_mut(|&mut (_, f)| found.fields.get(to_idx(f)).is_some_and(|field| {
         !found.kept.get(to_idx(field.slot)).copied().unwrap_or(true)
     }));
     placed.sort_unstable();
-    let mut start = filled(blocks + 1, 0u32, alloc);
+    let mut start = super::scratch_filled(blocks + 1, 0u32, wave_alloc);
     for &(y, _) in placed.iter() {
         let count = start.get_mut(to_idx(y) + 1).ok_or_else(|| layout_error(0))?;
         *count = count.checked_add(1).ok_or_else(|| layout_error(0))?;
@@ -2643,7 +2652,7 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
         let next = start.get_mut(b + 1).ok_or_else(|| layout_error(0))?;
         *next = next.checked_add(prev).ok_or_else(|| layout_error(0))?;
     }
-    let mut field = Vec::with_capacity_in(placed.len(), *alloc);
+    let mut field = super::scratch_vec(placed.len(), wave_alloc);
     for &(_, f) in placed.iter() {
         field.push(f);
     }
@@ -2666,13 +2675,13 @@ enum Undo {
     Reset(u32, u32),
 }
 
-struct Reaching<A: Allocator> {
-    fields: Vec<(u32, Def), A>,
-    generation: Vec<u32, A>,
-    undo: Vec<Undo, A>,
+struct Reaching<'a> {
+    fields: GuardedVec<'a, (u32, Def)>,
+    generation: GuardedVec<'a, u32>,
+    undo: GuardedVec<'a, Undo>,
 }
 
-impl<A: Allocator + Copy> Reaching<A> {
+impl<'a> Reaching<'a> {
     fn read(&self, slot: u32, field: u32) -> Result<Def, SimplifyError> {
         let &(generation, value) = self.fields.get(to_idx(field)).ok_or_else(|| layout_error(0))?;
         let &active = self.generation.get(to_idx(slot)).ok_or_else(|| layout_error(0))?;
@@ -2706,42 +2715,40 @@ impl<A: Allocator + Copy> Reaching<A> {
     }
 }
 
-struct Renamed<A: Allocator> {
-    writebacks: Vec<(u32, u32, Def), A>,
+struct Renamed<'a> {
+    writebacks: GuardedVec<'a, (u32, u32, Def)>,
     /// Per access: for a load, what it reads.
-    load_def: Vec<Def, A>,
+    load_def: GuardedVec<'a, Def>,
     /// The new arguments of every plain edge of every reached block, in operand order.
-    edge_args: Vec<Def, A>,
+    edge_args: GuardedVec<'a, Def>,
     /// Per block: where its terminator's new arguments start in `edge_args`; [`NONE`] for an
     /// unreachable block, whose new arguments are undefined.
-    edge_at: Vec<u32, A>,
+    edge_at: GuardedVec<'a, u32>,
 }
 
 /// One walk down the dominator tree, an explicit stack and an undo log of field values.
-fn rename<A: Allocator + Copy>(
+fn rename<'a, A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &Cfg<A>,
-    found: &Found<A>,
-    phis: &Phis<A>,
+    cfg: &Cfg<'_, A>,
+    found: &Found<'_>,
+    phis: &Phis<'_>,
     plant: Plant,
-    alloc: &A,
-) -> Result<Renamed<A>, SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(*alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: Alloc<'a>,
+) -> Result<Renamed<'a>, SimplifyError> {
     let blocks = view.blocks();
     let mut cur = Reaching {
-        fields: filled(found.fields.len(), (0, Def::Undef), alloc),
-        generation: filled(found.slot_fields.len(), 0, alloc),
-        undo: Vec::new_in(*alloc),
+        fields: super::scratch_filled(found.fields.len(), (0, Def::Undef), wave_alloc),
+        generation: super::scratch_filled(found.slot_fields.len(), 0, wave_alloc),
+        undo: super::scratch_vec(0, wave_alloc),
     };
     let mut copy_snap = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u32, Def)>| with alloc = wave_alloc { v.free() },
     );
-    let mut load_def = filled(found.accesses.len(), Def::Undef, alloc);
-    let mut edge_args = Vec::new_in(*alloc);
-    let mut edge_at = filled(blocks, NONE, alloc);
-    let mut writebacks = Vec::new_in(*alloc);
+    let mut load_def = super::scratch_filled(found.accesses.len(), Def::Undef, wave_alloc);
+    let mut edge_args = super::scratch_vec(0, wave_alloc);
+    let mut edge_at = super::scratch_filled(blocks, NONE, wave_alloc);
+    let mut writebacks = super::scratch_vec(0, wave_alloc);
     // (block, undo length at its entry, its next child).
     let mut stack = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -2810,8 +2817,8 @@ fn rename<A: Allocator + Copy>(
                     }
                 }
             }
-            *edge_at.get_mut(to_idx(b)).ok_or_else(|| layout_error(0))? =
-                u32::try_from(edge_args.len()).map_err(|_| layout_error(0))?;
+            let Ok(start) = u32::try_from(edge_args.len()) else { return Err(layout_error(0)) };
+            *edge_at.get_mut(to_idx(b)).ok_or_else(|| layout_error(0))? = start;
             each_edge(view, view.terminator(Block(b)), |to, plain| {
                 if plain {
                     for k in phis.of(to)? {
@@ -2852,8 +2859,10 @@ fn emit_splits<A: Allocator + Copy>(
     if ids >= to_idx(NONE) {
         return Err(SimplifyError::Refused { inst: 0, what: "more split values than LIR numbers" });
     }
-    let mut map = filled(ids, NONE, &alloc);
-    let mut out = Out::rewrite(view, alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut map = super::scratch_filled(ids, NONE, wave_alloc);
+    let mut out = Out::rewrite(view, alloc, wave_alloc);
     for b in 0..view.blocks() {
         out.func.block_starts.push(to_u32(out.func.ops.len()));
         out.func.block_kinds.push(view.block_kinds.get(b).copied().ok_or_else(|| layout_error(0))?);
@@ -2888,7 +2897,7 @@ fn emit_splits<A: Allocator + Copy>(
                 } else {
                     (1, Ty::I8)
                 };
-                let delta = i32::try_from(pos).map_err(|_| layout_error(at))?;
+                let Ok(delta) = i32::try_from(pos) else { return Err(layout_error(at)) };
                 let off = offset.checked_add(delta).ok_or_else(|| layout_error(at))?;
                 let off = u32::from_ne_bytes(off.to_ne_bytes());
                 if store {
@@ -2897,8 +2906,9 @@ fn emit_splits<A: Allocator + Copy>(
                     } else {
                         let part = if let Some(bits) = constant(view, value) {
                             let mask = u32::MAX >> (32 - 8 * size);
-                            let word = u32::try_from((bits >> (8 * pos)) & i128::from(mask))
-                                .map_err(|_| layout_error(at))?;
+                            let Ok(word) = u32::try_from((bits >> (8 * pos)) & i128::from(mask)) else {
+                                return Err(layout_error(at));
+                            };
                             out.raw(Op::Iconst, 0, piece.0, word, 0, loc)
                         } else if pos == 0 {
                             let low = out.raw(Op::Trunc, 0, piece.0, value, 0, loc);
@@ -2945,16 +2955,16 @@ fn emit_splits<A: Allocator + Copy>(
 }
 
 /// The output being written.
-struct Out<A: Allocator> {
+struct Out<'a, A: Allocator> {
     func: Func<A>,
     /// The places holding an input value's number (or `len + k` for new parameter `k`), to
     /// be its number here once every block is written: (index, in `data` rather than
     /// `extra`, the input instruction it is an operand of).
-    fixups: Vec<(u32, bool, u32), A>,
+    fixups: GuardedVec<'a, (u32, bool, u32)>,
 }
 
-impl<A: Allocator + Copy> Out<A> {
-    fn rewrite(view: &View<'_>, alloc: A) -> Self {
+impl<'a, A: Allocator + Copy> Out<'a, A> {
+    fn rewrite(view: &View<'_>, alloc: A, wave_alloc: Alloc<'a>) -> Self {
         let mut func = view.to_func_in(alloc);
         func.ops.clear();
         func.flags.clear();
@@ -2965,7 +2975,7 @@ impl<A: Allocator + Copy> Out<A> {
         func.locs.clear();
         func.block_starts.clear();
         func.block_kinds.clear();
-        Self { func, fixups: Vec::new_in(alloc) }
+        Self { func, fixups: super::scratch_vec(0, wave_alloc) }
     }
 
     fn finish_rewrite(mut self, map: &[u32], redirect: &[u32]) -> Result<Func<A>, SimplifyError> {
@@ -3005,14 +3015,14 @@ impl<A: Allocator + Copy> Out<A> {
     /// and forward it through matching parameters to the old target.
     fn materialize(
         &mut self,
-        found: &Found<A>,
-        renamed: &Renamed<A>,
+        found: &Found<'_>,
+        renamed: &Renamed<'_>,
         slot_row: &[u32],
         map: &[u32],
         n: usize,
-        alloc: A,
+        wave_alloc: Alloc<'_>,
     ) -> Result<(), SimplifyError> {
-        let mut targets = Vec::new_in(alloc);
+        let mut targets = super::scratch_vec(0, wave_alloc);
         let mut writes = renamed.writebacks.as_slice();
         while let Some(&(source, ..)) = writes.first() {
             let count = writes.iter().take_while(|w| w.0 == source).count();
@@ -3062,7 +3072,7 @@ impl<A: Allocator + Copy> Out<A> {
                     }
                     let addr = self.raw(Op::SlotAddr, 0, Ty::PTR.0, slot_row.get(slot).copied().ok_or_else(|| layout_error(term))?, 0, loc);
                     let data = to_u32(self.func.extra.len());
-                    let offset = u32::try_from(rec.offset).map_err(|_| layout_error(term))?;
+                    let Ok(offset) = u32::try_from(rec.offset) else { return Err(layout_error(term)) };
                     self.func.extra.extend_from_slice(&[value, addr, offset]);
                     self.raw(Op::Store, 0, Ty::NONE.0, data, 0, loc);
                 }
@@ -3159,7 +3169,7 @@ impl<A: Allocator + Copy> Out<A> {
         words: &[u32],
         mut at: usize,
         inst: usize,
-        phis: &Phis<impl Allocator>,
+        phis: &Phis<'_>,
         extras: &[(u32, bool)],
         cursor: &mut usize,
     ) -> Result<usize, SimplifyError> {
@@ -3168,7 +3178,8 @@ impl<A: Allocator + Copy> Out<A> {
         let more = phis.of(block)?.len();
         self.func.extra.push(block);
         let total = n.checked_add(more).ok_or_else(|| layout_error(inst))?;
-        self.func.extra.push(u32::try_from(total).map_err(|_| layout_error(inst))?);
+        let Ok(total) = u32::try_from(total) else { return Err(layout_error(inst)) };
+        self.func.extra.push(total);
         at += 2;
         for _ in 0..n {
             self.value(words.get(at).copied().ok_or_else(|| layout_error(inst))?, inst);
@@ -3191,7 +3202,7 @@ impl<A: Allocator + Copy> Out<A> {
         &mut self,
         view: &View<'_>,
         at: usize,
-        phis: &Phis<impl Allocator>,
+        phis: &Phis<'_>,
         slot_row: &[u32],
         extras: &[(u32, bool)],
     ) -> Result<u32, SimplifyError> {
@@ -3458,19 +3469,19 @@ impl<A: Allocator + Copy> Out<A> {
 /// plain edge its new arguments.
 fn emit<A: Allocator + Copy>(
     view: &View<'_>,
-    found: &Found<A>,
-    phis: &Phis<A>,
-    renamed: &Renamed<A>,
+    found: &Found<'_>,
+    phis: &Phis<'_>,
+    renamed: &Renamed<'_>,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let (n, blocks) = (view.len(), view.blocks());
-    let mut out = Out::rewrite(view, alloc);
+    let mut out = Out::rewrite(view, alloc, wave_alloc);
     let func = &mut out.func;
     func.slots.clear();
     func.variables.clear();
-    let mut slot_row = filled(view.slots.len(), NONE, &alloc);
+    let mut slot_row = super::scratch_filled(view.slots.len(), NONE, wave_alloc);
     for (slot, rec) in view.slots.iter().enumerate() {
         if found.kept.get(slot).copied().ok_or_else(|| layout_error(0))? || found.partial.iter().any(|r| to_idx(r.slot) == slot) {
             *slot_row.get_mut(slot).ok_or_else(|| layout_error(0))? = to_u32(func.slots.len());
@@ -3487,9 +3498,9 @@ fn emit<A: Allocator + Copy>(
     }
     let replaced = |slot: u32| at_none(&slot_row, to_idx(slot)) == NONE;
     // Per input value (and `n + k` for new parameter `k`): its number here.
-    let mut map = filled(n + phis.field.len(), NONE, &alloc);
+    let mut map = super::scratch_filled(n + phis.field.len(), NONE, wave_alloc);
     // Per input value: the value a replaced load stands for, to follow before `map`.
-    let mut redirect = filled(n, NONE, &alloc);
+    let mut redirect = super::scratch_filled(n, NONE, wave_alloc);
     let mut cache = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(u16, u32)>| with alloc = wave_alloc { v.free() },
@@ -3656,7 +3667,7 @@ fn emit<A: Allocator + Copy>(
         }
         *word = to;
     }
-    out.materialize(found, renamed, &slot_row, &map, n, alloc)?;
+    out.materialize(found, renamed, &slot_row, &map, n, wave_alloc)?;
     let func = out.func;
     if u32::try_from(func.ops.len()).is_err() || u32::try_from(func.extra.len()).is_err() {
         return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
@@ -3706,7 +3717,7 @@ mod copy_tests {
         let view = out.view();
         verify(view).expect("output verifies");
         assert_eq!(view.slots.len(), 1);
-        assert_eq!(view.slots[0].kind, SlotKind::WorkgroupShared as u8);
+        assert_eq!(view.slots[0].kind, SlotKind::WorkgroupShared.to_byte());
         assert!((0..view.len()).any(|at| view.op(at) == Op::Store));
         let returned = view.operands(view.len() - 1).values().get(0);
         assert_eq!(view.op(returned.index()), Op::Load);

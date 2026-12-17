@@ -118,7 +118,33 @@ impl SoftFloat {
 
     /// Its bit in [`super::Legalized::routines`].
     pub const fn bit(self) -> u32 {
-        1 << self as u32
+        match self {
+            Self::AddTf3 => 1 << 0,
+            Self::SubTf3 => 1 << 1,
+            Self::MulTf3 => 1 << 2,
+            Self::DivTf3 => 1 << 3,
+            Self::ExtendHfTf2 => 1 << 4,
+            Self::TruncTfHf2 => 1 << 5,
+            Self::ExtendSfTf2 => 1 << 6,
+            Self::ExtendDfTf2 => 1 << 7,
+            Self::TruncTfSf2 => 1 << 8,
+            Self::TruncTfDf2 => 1 << 9,
+            Self::FixTfDi => 1 << 10,
+            Self::FixTfTi => 1 << 11,
+            Self::FixUnsTfDi => 1 << 12,
+            Self::FixUnsTfTi => 1 << 13,
+            Self::FloatDiTf => 1 << 14,
+            Self::FloatTiTf => 1 << 15,
+            Self::FloatUnDiTf => 1 << 16,
+            Self::FloatUnTiTf => 1 << 17,
+            Self::EqTf2 => 1 << 18,
+            Self::LtTf2 => 1 << 19,
+            Self::LeTf2 => 1 << 20,
+            Self::GtTf2 => 1 << 21,
+            Self::GeTf2 => 1 << 22,
+            Self::UnordTf2 => 1 << 23,
+            Self::FmodF128 => 1 << 24,
+        }
     }
 
     /// Its C signature as compiler_builtins declares it: parameters, then the one result.
@@ -155,8 +181,8 @@ const SIGN: u128 = 1 << 127;
 const BIAS: u128 = 16383;
 
 /// The bits of `2^k` as an `f128`.
-const fn power_of_two(k: u32) -> u128 {
-    (BIAS + k as u128) << 112
+fn power_of_two(k: u32) -> u128 {
+    (BIAS + u128::from(k)) << 112
 }
 
 impl Out<'_, '_, '_> {

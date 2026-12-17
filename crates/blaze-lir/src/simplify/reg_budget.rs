@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
-use super::dce::{Item, each, filled};
+use super::dce::{Item, each};
 use crate::{Block, Op, Ty, View, cfg::CfgAnalysis};
 
 /// One PGO + loop + register-pressure guided opportunistic JIT inline decision.
@@ -101,8 +101,10 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
     // reachable RPO traversal can be compared as interval endpoints, since a
     // dominating definition can be physically laid out after its uses.
     let cfg = CfgAnalysis::build(&view, alloc);
-    let mut last_use = filled(len, 0usize, &alloc);
-    let mut max_latch = filled(blocks, None::<usize>, &alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut last_use = crate::simplify::scratch_filled(len, 0usize, wave_alloc);
+    let mut max_latch = crate::simplify::scratch_filled(blocks, None::<usize>, wave_alloc);
     let mut pos = 0usize;
     let mut total_cycles = 0u32;
     for &b in cfg.rpo.iter() {
@@ -139,9 +141,9 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
     // In reverse RPO the stack contains merged back-edge intervals whose
     // headers follow the current definition. Extend a use inside one of these
     // intervals to its last latch, then charge pressure over [def, end).
-    let mut stack: Vec<(usize, usize), A> = Vec::new_in(alloc);
-    let mut gpr_delta = filled(pos, 0i32, &alloc);
-    let mut fpr_delta = filled(pos, 0i32, &alloc);
+    let mut stack = super::scratch_vec::<(usize, usize)>(0, wave_alloc);
+    let mut gpr_delta = crate::simplify::scratch_filled(pos, 0i32, wave_alloc);
+    let mut fpr_delta = crate::simplify::scratch_filled(pos, 0i32, wave_alloc);
     for &b in cfg.rpo.iter().rev() {
         for inst in view.block(Block(b)).rev() {
             pos -= 1;
@@ -177,7 +179,7 @@ pub fn plan_ssa_regalloc<A: Allocator + Copy>(
                 latch = latch.max(end);
                 stack.pop();
             }
-            stack.push((pos, latch));
+            with alloc = wave_alloc { stack.push((pos, latch)) };
         }
     }
 
@@ -284,14 +286,14 @@ pub fn plan_opportunistic_inlining<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Vec, testing::TestHeap};
+    use blaze_own::testing::TestHeap;
 
     use super::{RegBudget, SsaRegPlan, op_latency_cycles, plan_ssa_regalloc, u32_ix, usize_u32};
     use crate::{
         Block, BlockKind, Flags, IntCond, Op, Ty, View,
         builder::{Builder, Full, Param, Variadic},
         func::Conv,
-        simplify::dce::{Item, each, filled},
+        simplify::dce::{Item, each},
     };
 
     #[test]
@@ -322,9 +324,11 @@ block2 normal:
         if len == 0 {
             return SsaRegPlan::default();
         }
-        let mut last_use: Vec<usize, TestHeap> = Vec::with_capacity_in(len, alloc);
+        let wave_allocator = blaze_own::Erased::new(alloc);
+        let wave_alloc = wave_allocator.handle();
+        let mut last_use = crate::simplify::scratch_vec(len, wave_alloc);
         for i in 0..len {
-            last_use.push(i);
+            with alloc = wave_alloc { last_use.push(i) };
         }
         let mut total_cycles = 0u32;
         for b in 0..view.blocks() {
@@ -359,8 +363,8 @@ block2 normal:
                 });
             }
         }
-        let mut gpr_delta = filled(len + 1, 0i32, &alloc);
-        let mut fpr_delta = filled(len + 1, 0i32, &alloc);
+        let mut gpr_delta = crate::simplify::scratch_filled(len + 1, 0i32, wave_alloc);
+        let mut fpr_delta = crate::simplify::scratch_filled(len + 1, 0i32, wave_alloc);
         for inst in 0..len {
             let ty = Ty(view.tys[inst]);
             if ty == Ty::NONE || last_use[inst] <= inst {

@@ -8,15 +8,16 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Alloc, Vec};
 
 use super::{
+    scratch_filled, scratch_vec,
     SimplifyError,
-    dce::{NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled, for_each_operand_use},
+    dce::{NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, for_each_operand_use},
     set_at,
 };
 use crate::{
-    Block, Flags, Func, Op, Ty, View,
+    GuardedVec, Block, Flags, Func, Op, Ty, View,
     arith::wide_value,
     cfg::CfgAnalysis,
 };
@@ -124,15 +125,15 @@ struct BodyLimit;
 
 /// Unique natural loop headers (sorted outermost-first by ascending `rpo_num`) with their
 /// deduplicated back-edge latches packed into flat CSR.
-struct HeaderGroupedLoops<A: Allocator> {
-    headers: Vec<u32, A>,
-    latch_off: Vec<u32, A>,
-    latch_data: Vec<u32, A>,
+struct HeaderGroupedLoops<'a> {
+    headers: GuardedVec<'a, u32>,
+    latch_off: GuardedVec<'a, u32>,
+    latch_data: GuardedVec<'a, u32>,
 }
 
-impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
-    fn build(blocks: usize, dom: &CfgAnalysis<A>, alloc: &A) -> Self {
-        let mut latch_deg = filled(blocks, 0u32, alloc);
+impl<'a> HeaderGroupedLoops<'a> {
+    fn build<A: Allocator>(blocks: usize, dom: &CfgAnalysis<A>, scratch: Alloc<'a>) -> Self {
+        let mut latch_deg = scratch_filled(blocks, 0u32, scratch);
         let mut total_back_edges: usize = 0;
 
         for &b in dom.rpo.iter() {
@@ -147,15 +148,15 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
             }
         }
 
-        let mut headers: Vec<u32, A> = Vec::new_in(*alloc);
+        let mut headers = scratch_vec(0, scratch);
         if total_back_edges == 0 {
-            let mut latch_off: Vec<u32, A> = Vec::with_capacity_in(1, *alloc);
+            let mut latch_off = scratch_vec(1, scratch);
             latch_off.push(0);
-            return Self { headers, latch_off, latch_data: Vec::new_in(*alloc) };
+            return Self { headers, latch_off, latch_data: scratch_vec(0, scratch) };
         }
 
         // Collect unique headers in ascending RPO order (outermost headers strictly before inner).
-        let mut header_slot = filled(blocks, NONE, alloc);
+        let mut header_slot = scratch_filled(blocks, NONE, scratch);
         for &b in dom.rpo.iter() {
             let bi = u32_ix(b);
             if get_u32(&latch_deg, bi).unwrap_or(0) > 0 {
@@ -165,8 +166,8 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
         }
 
         let n_headers = headers.len();
-        let mut latch_off: Vec<u32, A> = Vec::with_capacity_in(n_headers.saturating_add(1), *alloc);
-        let mut latch_cur: Vec<u32, A> = Vec::with_capacity_in(n_headers, *alloc);
+        let mut latch_off = scratch_vec(n_headers.saturating_add(1), scratch);
+        let mut latch_cur = scratch_vec(n_headers, scratch);
         let mut acc = 0u32;
         latch_off.push(0);
         for &h in headers.iter() {
@@ -175,7 +176,7 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
             latch_off.push(acc);
         }
 
-        let mut latch_data = filled(total_back_edges, NONE, alloc);
+        let mut latch_data = scratch_filled(total_back_edges, NONE, scratch);
         for &b in dom.rpo.iter() {
             for &to in dom.succs(b) {
                 if dom.dominates(to, b) {
@@ -199,14 +200,14 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
 
     /// Collects all blocks in the natural loop headed by `header` (union across all `latches`)
     /// into `body_blocks` in one backward DFS over deduplicated CSR `dom.preds`.
-    fn collect_body(
+    fn collect_body<A: Allocator>(
         header: u32,
         latches: &[u32],
         dom: &CfgAnalysis<A>,
         in_loop: &mut [bool],
         remaining: &mut [u8],
-        work: &mut Vec<u32, A>,
-        body_blocks: &mut Vec<u32, A>,
+        work: &mut GuardedVec<'_, u32>,
+        body_blocks: &mut GuardedVec<'_, u32>,
     ) -> Result<(), BodyLimit> {
         body_blocks.clear();
         work.clear();
@@ -346,27 +347,29 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
         return Ok((view.to_func_in(alloc), 0));
     }
 
+    let arena = blaze_own::Erased::new(alloc);
+    let scratch = arena.handle();
     let dom = CfgAnalysis::build(&view, alloc);
-    let loops = HeaderGroupedLoops::build(blocks, &dom, &alloc);
+    let loops = HeaderGroupedLoops::build(blocks, &dom, scratch);
     if loops.headers.is_empty() {
         return Ok((view.to_func_in(alloc), 0));
     }
 
-    let inst_block = super::dce::owners(&view, &alloc);
+    let inst_block = super::dce::scratch_owners(&view, scratch);
 
     // `hoist_to[inst]` = target preheader block index, or `NONE`.
-    let mut hoist_to = filled(len, NONE, &alloc);
-    let mut hoisted_by_preheader: Vec<Vec<usize, A>, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut hoist_to = scratch_filled(len, NONE, scratch);
+    let mut hoisted_by_preheader: GuardedVec<'_, GuardedVec<'_, usize>> = scratch_vec(blocks, scratch);
     for _ in 0..blocks {
-        hoisted_by_preheader.push(Vec::new_in(alloc));
+        hoisted_by_preheader.push(scratch_vec(0, scratch));
     }
     let mut total_hoisted = 0u32;
 
-    let mut in_loop = filled(blocks, false, &alloc);
-    let mut in_any_loop = Some(filled(blocks, false, &alloc));
-    let mut remaining = filled(blocks, MAX_BODY_VISITS, &alloc);
-    let mut work: Vec<u32, A> = Vec::new_in(alloc);
-    let mut body_blocks: Vec<u32, A> = Vec::new_in(alloc);
+    let mut in_loop = scratch_filled(blocks, false, scratch);
+    let mut in_any_loop = Some(scratch_filled(blocks, false, scratch));
+    let mut remaining = scratch_filled(blocks, MAX_BODY_VISITS, scratch);
+    let mut work = scratch_vec(0, scratch);
+    let mut body_blocks = scratch_vec(0, scratch);
 
     // 1. Collect each unique natural loop body ONCE (in outermost-first RPO order), marking
     //    `in_any_loop` and recording candidate `(preheader, body_range)` for valid single-preheader
@@ -376,8 +379,8 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
         body_start: usize,
         body_end: usize,
     }
-    let mut cand_loops: Vec<CandidateLoop, A> = Vec::new_in(alloc);
-    let mut cand_bodies: Vec<u32, A> = Vec::new_in(alloc);
+    let mut cand_loops: GuardedVec<'_, CandidateLoop> = scratch_vec(0, scratch);
+    let mut cand_bodies = scratch_vec(0, scratch);
 
     for (hi, &header) in loops.headers.iter().enumerate() {
         let latches = loops.latches(hi);
@@ -392,7 +395,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
         ) {
             // A partial body proves neither invariance nor absence from all loops.
             in_any_loop = None;
-            for &bb in &body_blocks {
+            for &bb in body_blocks.iter() {
                 set_at(&mut in_loop, u32_ix(bb), false);
             }
             work.clear();
@@ -401,7 +404,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
         // Suspend replaces entry parameters on the next poll. Dominance alone cannot
         // prove a value derived from those parameters invariant across that edge.
         let mut suspends = false;
-        for &bb in &body_blocks {
+        for &bb in body_blocks.iter() {
             if let Some(membership) = &mut in_any_loop {
                 set_at(membership, u32_ix(bb), true);
             }
@@ -430,12 +433,12 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
             // transitive LICM hoisting without a fixed-point loop!
             body_blocks.sort_unstable_by_key(|&bb| dom.rpo_num(bb));
             let body_start = cand_bodies.len();
-            cand_bodies.extend_from_slice(body_blocks.as_slice());
+            with alloc = scratch { cand_bodies.extend_from_slice(body_blocks.as_slice()) };
             let body_end = cand_bodies.len();
             cand_loops.push(CandidateLoop { preheader, body_start, body_end });
         }
 
-        for &bb in &body_blocks {
+        for &bb in body_blocks.iter() {
             set_at(&mut in_loop, u32_ix(bb), false);
         }
     }
@@ -443,7 +446,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     // 2. Hoist expensive 3-4-chunk 64-bit `Op::IconstWide` constants out of ALL enclosing loops
     //    to the nearest dominating non-loop block (computed in one `O(B)` RPO pass).
     if let Some(in_any_loop) = in_any_loop.filter(|m| !m.first().copied().unwrap_or(true)) {
-        let mut outer_non_loop = filled(blocks, NONE, &alloc);
+        let mut outer_non_loop = scratch_filled(blocks, NONE, scratch);
         for &b in dom.rpo.iter() {
             let bi = u32_ix(b);
             if !in_any_loop.get(bi).copied().unwrap_or(true) {
@@ -572,7 +575,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = scratch_filled(len, NONE, scratch);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {

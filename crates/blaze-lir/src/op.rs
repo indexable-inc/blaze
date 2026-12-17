@@ -58,6 +58,31 @@ pub enum Field {
     Cases,
 }
 
+impl Field {
+    const fn schema_code(self) -> u64 {
+        match self {
+            Self::Value => 0,
+            Self::Imm => 1,
+            Self::Offset => 2,
+            Self::IntCond => 3,
+            Self::FloatCond => 4,
+            Self::Rmw => 5,
+            Self::Ref => 6,
+            Self::Sig => 7,
+            Self::Slot => 8,
+            Self::Intrinsic => 9,
+            Self::Asm => 10,
+            Self::Block => 11,
+            Self::Target => 12,
+            Self::Values => 13,
+            Self::Blocks => 14,
+            Self::Mask => 15,
+            Self::Const => 16,
+            Self::Cases => 17,
+        }
+    }
+}
+
 /// Where an instruction's operands are.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Layout {
@@ -110,6 +135,16 @@ pub enum Res {
     Any,
 }
 
+impl Res {
+    const fn schema_code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Some => 1,
+            Self::Any => 2,
+        }
+    }
+}
+
 /// Whether an instruction ends its block.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum End {
@@ -117,11 +152,29 @@ pub enum End {
     Yes,
 }
 
+impl End {
+    const fn schema_code(self) -> u64 {
+        match self {
+            Self::No => 0,
+            Self::Yes => 1,
+        }
+    }
+}
+
 /// Whether an instruction's `attrs` word may name a row of `mem_attrs`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AttrUse {
     None,
     Mem,
+}
+
+impl AttrUse {
+    const fn schema_code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Mem => 1,
+        }
+    }
 }
 
 /// What an operation takes and makes.
@@ -174,6 +227,15 @@ macro_rules! ops {
         )*];
     };
 }
+
+// Keep the explicit byte mapping synchronized with the column order.
+const _: () = {
+    let mut i = 0;
+    while i < Op::COUNT {
+        assert!(Op::ALL[i].to_byte() == i.to_le_bytes()[0]);
+        i += 1;
+    }
+};
 
 static INFO: [Info; Op::COUNT] = INFOS;
 
@@ -283,7 +345,7 @@ enum MemoryEffect {
 impl Op {
     /// What the operation takes and makes.
     pub fn info(self) -> &'static Info {
-        &INFO[self as usize]
+        &INFO[usize::from(self.to_byte())]
     }
 
     pub fn name(self) -> &'static str {
@@ -291,13 +353,173 @@ impl Op {
     }
 
     pub fn from_byte(byte: u8) -> Option<Op> {
-        Op::ALL.get(byte as usize).copied()
+        Op::ALL.get(usize::from(byte)).copied()
     }
 
     /// The byte tag of this operation in the `ops` column.
     #[inline]
     pub const fn to_byte(self) -> u8 {
-        self as u8
+        match self {
+            Self::Param => 0,
+            Self::Iconst => 1,
+            Self::IconstWide => 2,
+            Self::Fconst => 3,
+            Self::FconstWide => 4,
+            Self::Vconst => 5,
+            Self::Null => 6,
+            Self::Uninit => 7,
+            Self::Add => 8,
+            Self::Sub => 9,
+            Self::Mul => 10,
+            Self::Neg => 11,
+            Self::Udiv => 12,
+            Self::Sdiv => 13,
+            Self::Urem => 14,
+            Self::Srem => 15,
+            Self::And => 16,
+            Self::Or => 17,
+            Self::Xor => 18,
+            Self::Not => 19,
+            Self::Shl => 20,
+            Self::Lshr => 21,
+            Self::Ashr => 22,
+            Self::Rotl => 23,
+            Self::Rotr => 24,
+            Self::Umulhi => 25,
+            Self::Smulhi => 26,
+            Self::UaddSat => 27,
+            Self::SaddSat => 28,
+            Self::UsubSat => 29,
+            Self::SsubSat => 30,
+            Self::Umin => 31,
+            Self::Umax => 32,
+            Self::Smin => 33,
+            Self::Smax => 34,
+            Self::UaddOverflow => 35,
+            Self::SaddOverflow => 36,
+            Self::UsubOverflow => 37,
+            Self::SsubOverflow => 38,
+            Self::UmulOverflow => 39,
+            Self::SmulOverflow => 40,
+            Self::Clz => 41,
+            Self::Ctz => 42,
+            Self::Popcnt => 43,
+            Self::Bswap => 44,
+            Self::Bitrev => 45,
+            Self::Icmp => 46,
+            Self::Fcmp => 47,
+            Self::Select => 48,
+            Self::Zext => 49,
+            Self::Sext => 50,
+            Self::Trunc => 51,
+            Self::Fpext => 52,
+            Self::Fptrunc => 53,
+            Self::FptoUi => 54,
+            Self::FptoSi => 55,
+            Self::UitoFp => 56,
+            Self::SitoFp => 57,
+            Self::Bitcast => 58,
+            Self::Fadd => 59,
+            Self::Fsub => 60,
+            Self::Fmul => 61,
+            Self::Fdiv => 62,
+            Self::Frem => 63,
+            Self::FminNum => 64,
+            Self::FmaxNum => 65,
+            Self::Fminimum => 66,
+            Self::Fmaximum => 67,
+            Self::Fcopysign => 68,
+            Self::Fneg => 69,
+            Self::Fabs => 70,
+            Self::Sqrt => 71,
+            Self::Floor => 72,
+            Self::Ceil => 73,
+            Self::Ftrunc => 74,
+            Self::Nearest => 75,
+            Self::Fround => 76,
+            Self::Fma => 77,
+            Self::Fmuladd => 78,
+            Self::Freeze => 79,
+            Self::Assume => 80,
+            Self::PtrAdd => 81,
+            Self::PtrAddr => 82,
+            Self::Expose => 83,
+            Self::FromExposed => 84,
+            Self::PtrWithAddr => 85,
+            Self::FuncAddr => 86,
+            Self::DataAddr => 87,
+            Self::TlsAddr => 88,
+            Self::SlotAddr => 89,
+            Self::SlotLive => 90,
+            Self::SlotDead => 91,
+            Self::Load => 92,
+            Self::Store => 93,
+            Self::Memcpy => 94,
+            Self::Memmove => 95,
+            Self::Memset => 96,
+            Self::Memcmp => 97,
+            Self::AtomicLoad => 98,
+            Self::AtomicStore => 99,
+            Self::AtomicRmw => 100,
+            Self::Cmpxchg => 101,
+            Self::Fence => 102,
+            Self::Splat => 103,
+            Self::Extract => 104,
+            Self::Insert => 105,
+            Self::Shuffle => 106,
+            Self::Swizzle => 107,
+            Self::ReduceAdd => 108,
+            Self::ReduceMul => 109,
+            Self::ReduceAnd => 110,
+            Self::ReduceOr => 111,
+            Self::ReduceXor => 112,
+            Self::ReduceUmin => 113,
+            Self::ReduceUmax => 114,
+            Self::ReduceSmin => 115,
+            Self::ReduceSmax => 116,
+            Self::ReduceFadd => 117,
+            Self::ReduceFmul => 118,
+            Self::ReduceFmin => 119,
+            Self::ReduceFmax => 120,
+            Self::Bitmask => 121,
+            Self::MaskedLoad => 122,
+            Self::MaskedStore => 123,
+            Self::Gather => 124,
+            Self::Scatter => 125,
+            Self::Call => 126,
+            Self::CallIndirect => 127,
+            Self::TargetIntrinsic => 128,
+            Self::Asm => 129,
+            Self::Project => 130,
+            Self::FrameAddress => 131,
+            Self::ReturnAddress => 132,
+            Self::StackPointer => 133,
+            Self::Jump => 134,
+            Self::Br => 135,
+            Self::Switch => 136,
+            Self::Return => 137,
+            Self::Unreachable => 138,
+            Self::Trap => 139,
+            Self::Resume => 140,
+            Self::Invoke => 141,
+            Self::InvokeIndirect => 142,
+            Self::TailCall => 143,
+            Self::TailCallIndirect => 144,
+            Self::AsmBr => 145,
+            Self::Suspend => 146,
+            Self::Cancelled => 147,
+            Self::AddrSpaceCast => 148,
+            Self::GpuBarrier => 149,
+            Self::SubgroupOp => 150,
+            Self::GpuBuiltin => 151,
+            Self::GpuDiscard => 152,
+            Self::GpuDeriv => 153,
+            Self::TexSample => 154,
+            Self::RayQuery => 155,
+            Self::DynAlloca => 156,
+            Self::StackSave => 157,
+            Self::StackRestore => 158,
+        }
     }
 
     pub fn from_name(name: &str) -> Option<Op> {
@@ -1096,6 +1318,20 @@ pub enum SubgroupKind {
 }
 
 impl SubgroupKind {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::Ballot => 0,
+            Self::Shuffle => 1,
+            Self::ShuffleXor => 2,
+            Self::ReduceAdd => 3,
+            Self::ReduceMin => 4,
+            Self::ReduceMax => 5,
+            Self::PrefixAdd => 6,
+            Self::BroadcastFirst => 7,
+            Self::Elect => 8,
+        }
+    }
+
     pub const fn from_word(w: u32) -> Option<Self> {
         Some(match w {
             0 => Self::Ballot,
@@ -1128,6 +1364,20 @@ pub enum GpuBuiltinKind {
 }
 
 impl GpuBuiltinKind {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::GlobalId => 0,
+            Self::LocalId => 1,
+            Self::WorkgroupId => 2,
+            Self::SubgroupId => 3,
+            Self::SubgroupLane => 4,
+            Self::VertexId => 5,
+            Self::InstanceId => 6,
+            Self::FragCoord => 7,
+            Self::FrontFacing => 8,
+        }
+    }
+
     pub const fn from_word(w: u32) -> Option<Self> {
         Some(match w {
             0 => Self::GlobalId,
@@ -1169,6 +1419,17 @@ pub enum GpuDerivKind {
 }
 
 impl GpuDerivKind {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::Dpdx => 0,
+            Self::Dpdy => 1,
+            Self::Fwidth => 2,
+            Self::DpdxFine => 3,
+            Self::DpdyFine => 4,
+            Self::FwidthFine => 5,
+        }
+    }
+
     pub const fn from_word(w: u32) -> Option<Self> {
         Some(match w {
             0 => Self::Dpdx,
@@ -1197,6 +1458,15 @@ pub enum TexSampleKind {
 }
 
 impl TexSampleKind {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::Implicit => 0,
+            Self::Lod => 1,
+            Self::Grad => 2,
+            Self::Load => 3,
+        }
+    }
+
     pub const fn from_word(w: u32) -> Option<Self> {
         Some(match w {
             0 => Self::Implicit,
@@ -1217,6 +1487,13 @@ pub enum RayQueryKind {
 }
 
 impl RayQueryKind {
+    pub(crate) const fn to_word(self) -> u32 {
+        match self {
+            Self::Trace => 0,
+            Self::Occluded => 1,
+        }
+    }
+
     pub const fn from_word(w: u32) -> Option<Self> {
         Some(match w {
             0 => Self::Trace,
@@ -1254,17 +1531,17 @@ pub const fn table_code() -> [u64; Op::COUNT] {
         };
         let mut f = 0;
         while f < fields.len() {
-            code = code.wrapping_mul(37).wrapping_add(fields[f] as u64 + 1);
+            code = code.wrapping_mul(37).wrapping_add(fields[f].schema_code() + 1);
             f += 1;
         }
-        code = code.wrapping_mul(37).wrapping_add(info.result as u64);
-        code = code.wrapping_mul(37).wrapping_add(info.flags as u64);
-        code = code.wrapping_mul(37).wrapping_add(info.attrs as u64);
-        code = code.wrapping_mul(37).wrapping_add(info.end as u64);
+        code = code.wrapping_mul(37).wrapping_add(info.result.schema_code());
+        code = code.wrapping_mul(37).wrapping_add(info.flags.schema_code());
+        code = code.wrapping_mul(37).wrapping_add(info.attrs.schema_code());
+        code = code.wrapping_mul(37).wrapping_add(info.end.schema_code());
         let name = info.name.as_bytes();
         let mut c = 0;
         while c < name.len() {
-            code = code.wrapping_mul(131).wrapping_add(name[c] as u64);
+            code = code.wrapping_mul(131).wrapping_add(u64::from_le_bytes([name[c], 0, 0, 0, 0, 0, 0, 0]));
             c += 1;
         }
         codes[i] = code;
@@ -1328,10 +1605,10 @@ impl<'a> Iterator for Cases<'a> {
         let (value, rest) = self.words.split_at(self.width);
         let (&block, rest) = rest.split_first()?;
         let (&n, rest) = rest.split_first()?;
-        if rest.len() < n as usize {
+        if rest.len() < crate::index(n) {
             return None;
         }
-        let (args, rest) = rest.split_at(n as usize);
+        let (args, rest) = rest.split_at(crate::index(n));
         self.words = rest;
         Some((value, Target { block: Block(block), args: Values(args) }))
     }
@@ -1360,7 +1637,7 @@ impl<'a> Operands<'a> {
         let words: &'a [u32] = match op.info().layout {
             Layout::None => &[],
             Layout::Data(_) => core::slice::from_ref(data),
-            Layout::Extra(_) => view.extra.get(*data as usize..)?,
+            Layout::Extra(_) => view.extra.get(crate::index(*data)..)?,
         };
         Some(Self::from_words(words, view.tys, Ty(*view.tys.get(inst)?)))
     }
@@ -1387,7 +1664,7 @@ impl<'a> Operands<'a> {
     }
 
     fn try_list(&mut self) -> Option<&'a [u32]> {
-        let n = self.try_word()? as usize;
+        let n = crate::index(self.try_word()?);
         self.try_take_words(n)
     }
 
@@ -1532,7 +1809,7 @@ impl<'a> Operands<'a> {
     }
 
     pub fn try_constant(&mut self) -> Option<&'a [u32]> {
-        let n = self.ty.const_words() as usize;
+        let n = crate::index(self.ty.const_words());
         if n == 0 {
             return None;
         }
@@ -1549,7 +1826,7 @@ impl<'a> Operands<'a> {
 
     fn read_cases(&mut self, scrutinee: Value, check_values: bool) -> Option<Cases<'a>> {
         let ty = Ty(*self.tys.get(scrutinee.index())?);
-        let width = ty.const_words() as usize;
+        let width = crate::index(ty.const_words());
         if check_values && (width == 0 || !ty.is_int() || !ty.is_scalar()) {
             return None;
         }
@@ -1646,8 +1923,8 @@ pub fn walk<E>(
             }
             Field::Cases => {
                 let scrutinee = last_value.ok_or(WalkError::NoScrutinee)?;
-                let ty = Ty(*tys.get(scrutinee as usize).ok_or(WalkError::NoScrutinee)?);
-                let n = take(&mut at)? as usize;
+                let ty = Ty(*tys.get(crate::index(scrutinee)).ok_or(WalkError::NoScrutinee)?);
+                let n = crate::index(take(&mut at)?);
                 if n > words.len() - at {
                     return Err(WalkError::Short);
                 }
@@ -1670,7 +1947,7 @@ fn walk_list<E>(
     visit: &mut impl FnMut(Word) -> Result<(), E>,
     make: impl Fn(u32) -> Word,
 ) -> Result<(), WalkError<E>> {
-    let n = *words.get(*at).ok_or(WalkError::Short)? as usize;
+    let n = crate::index(*words.get(*at).ok_or(WalkError::Short)?);
     *at += 1;
     let list = words.get(*at..).and_then(|tail| tail.get(..n)).ok_or(WalkError::Short)?;
     for &word in list {

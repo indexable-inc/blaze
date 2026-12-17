@@ -5,7 +5,7 @@
 
 use core::fmt::Write as _;
 
-use blaze_own::{Alloc, FixedString, Vec};
+use blaze_own::{Alloc, FixedString, cap::Vec};
 
 use crate::{
     Block, BlockKind, Builder, Flags, Full, Func, IntCond, Op, Ty, View,
@@ -125,8 +125,8 @@ fn build_escaping_slot_body<'a>(alloc: Alloc<'a>) -> (Func<Alloc<'a>>, MachineSh
 }
 
 /// Collects every constant tag value stored to `tag_offset` in `view`.
-fn tag_stores<'a>(view: View<'_>, tag_offset: u32, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    let mut stored = Vec::new_in(alloc);
+fn tag_stores<'a>(view: View<'_>, tag_offset: u32, alloc: Alloc<'a>) -> crate::GuardedVec<'a, u32> {
+    let mut stored = crate::guard_vec(Vec::new(), alloc);
     for inst in 0..view.len() {
         if view.op(inst) != Op::Store {
             continue;
@@ -144,13 +144,13 @@ fn tag_stores<'a>(view: View<'_>, tag_offset: u32, alloc: Alloc<'a>) -> Vec<u32,
 }
 
 /// Extracts `(tag, target_block)` pairs from the entry `Op::Switch` of `step`.
-fn entry_switch_cases<'a>(view: View<'_>, alloc: Alloc<'a>) -> Vec<(u32, Block), Alloc<'a>> {
+fn entry_switch_cases<'a>(view: View<'_>, alloc: Alloc<'a>) -> crate::GuardedVec<'a, (u32, Block)> {
     let term = view.terminator(Block(0));
     assert_eq!(view.op(term), Op::Switch, "step entry must dispatch on state tag");
     let mut o = view.operands(term);
     let scrutinee = o.value();
     let _default = o.target();
-    let mut cases = Vec::new_in(alloc);
+    let mut cases = crate::guard_vec(Vec::new(), alloc);
     for (words, target) in o.cases(scrutinee) {
         if let Some(&tag) = words.first() {
             cases.push((tag, target.block));
@@ -361,7 +361,7 @@ fn control_skip_tag_store_and_wrong_resume_target_diverge_in_emitted_lir() {
     assert!(clean_tags.as_slice().contains(&RETURNED));
     assert!(
         !skipped_tags.as_slice().contains(&FIRST_POINT) && !skipped_tags.as_slice().contains(&(FIRST_POINT + 1)),
-        "SkipTagStore must omit suspend tag stores; got {skipped_tags:?}"
+        "SkipTagStore must omit suspend tag stores; got {:?}", skipped_tags.as_slice()
     );
     assert!(skipped_tags.as_slice().contains(&RETURNED));
 
@@ -461,12 +461,12 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
     };
 
     let mut msg = FixedString::<256>::new();
-    let _ = write!(&mut msg, "{err}");
+    assert!(write!(&mut msg, "{err}").is_ok());
     let msg = msg.text().expect("error display fits in 256 bytes");
     let mut actual_s = FixedString::<32>::new();
-    let _ = write!(&mut actual_s, "{actual}");
+    assert!(write!(&mut actual_s, "{actual}").is_ok());
     let mut largest_s = FixedString::<32>::new();
-    let _ = write!(&mut largest_s, "{largest_field_size}");
+    assert!(write!(&mut largest_s, "{largest_field_size}").is_ok());
     assert!(msg.contains(actual_s.text().unwrap_or("")), "display must name actual size: {msg}");
     assert!(msg.contains("8"), "display must name budget cap: {msg}");
     assert!(

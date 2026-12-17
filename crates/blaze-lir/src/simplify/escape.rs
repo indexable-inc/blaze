@@ -19,7 +19,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, constant_of, copy_remapped_checked, each, filled, for_each_use, owners},
+    dce::{Item, NONE, constant_of, copy_remapped_checked, each, filled, for_each_use, scratch_owners},
     at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{
@@ -87,16 +87,6 @@ fn u32_to_u8(x: u32) -> u8 {
 }
 
 #[inline]
-const fn slot_kind_byte(kind: SlotKind) -> u8 {
-    match kind {
-        SlotKind::Temp => 0,
-        SlotKind::Named => 1,
-        SlotKind::ArgSpill => 2,
-        SlotKind::WorkgroupShared => 3,
-    }
-}
-
-#[inline]
 fn at_u64(slice: &[u64], i: usize) -> u64 {
     slice.get(i).copied().unwrap_or(0)
 }
@@ -150,15 +140,15 @@ pub(crate) struct EscapeSources<A: Allocator> {
 
 /// Index each provenance edge once. Only a changed value wakes its dependents.
 /// Each taint bit can arrive once and an origin can only lose base precision or become mixed.
-fn propagate<T: Copy + Eq, A: Allocator + Copy>(
+fn propagate<T: Copy + Eq>(
     view: &View<'_>,
     state: &mut [T],
     empty: T,
-    alloc: A,
+    wave_alloc: blaze_own::Alloc<'_>,
     mut join: impl FnMut(T, T, usize) -> T,
 ) -> Option<()> {
-    let mut heads = filled(view.len(), usize::MAX, &alloc);
-    let mut links = Vec::new_in(alloc);
+    let mut heads = super::scratch_filled(view.len(), usize::MAX, wave_alloc);
+    let mut links = super::scratch_vec(0, wave_alloc);
     let mut complete = true;
     let mut link = |src: u32, dst: usize| {
         let Some(head) = heads.get_mut(to_idx(src)) else {
@@ -217,8 +207,8 @@ fn propagate<T: Copy + Eq, A: Allocator + Copy>(
         }
     }
     if !complete { return None; }
-    let mut queued = filled(state.len(), false, &alloc);
-    let mut work = Vec::new_in(alloc);
+    let mut queued = super::scratch_filled(state.len(), false, wave_alloc);
+    let mut work = super::scratch_vec(0, wave_alloc);
     for (i, (&value, pending)) in state.iter().zip(queued.iter_mut()).enumerate() {
         if value != empty {
             work.push(i);
@@ -258,7 +248,8 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
         }
     }
 
-    if propagate(&view, &mut taint, 0, alloc, |dst, src, _| dst | src).is_none() {
+    let allocator = blaze_own::Erased::new(alloc);
+    if propagate(&view, &mut taint, 0, allocator.handle(), |dst, src, _| dst | src).is_none() {
         taint.fill(u64::MAX);
         return EscapeSources { taint, local: u64::MAX, calls: u64::MAX };
     }
@@ -527,7 +518,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
         });
     }
 
-    let inst_block = owners(&view, &alloc);
+    let inst_block = scratch_owners(&view, wave_alloc);
     let mut stats = EscapeStats::default();
     let mut cands = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -589,15 +580,15 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 
     // A candidate reaching an edge already has a path to its destination.
     // The reverse path exists exactly when the two blocks share an SCC.
-    let mut offsets = Vec::new_in(alloc);
-    let mut successors = Vec::new_in(alloc);
+    let mut offsets = super::scratch_vec(0, wave_alloc);
+    let mut successors = super::scratch_vec(0, wave_alloc);
     offsets.push(0);
     for b in 0..blocks {
         crate::cfg::for_each_succ(&view, to_u32(b), |dst| successors.push(dst));
         offsets.push(to_u32(successors.len()));
     }
     let components = crate::lto::tarjan_sccs(blocks, &offsets, &successors, alloc);
-    let mut component = filled(blocks, NONE, &alloc);
+    let mut component = super::scratch_filled(blocks, NONE, wave_alloc);
     for k in 0..components.len() {
         for &b in components.component(k) {
             *component.get_mut(to_idx(b)).ok_or(SimplifyError::Refused {
@@ -607,13 +598,13 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     }
 
     // Step 2 (Phase A): Monotone fixed-point propagation of candidate pointer origins.
-    let mut origin = filled(len, Origin::None, &alloc);
-    let mut escaped = filled(cands.len(), false, &alloc);
+    let mut origin = super::scratch_filled(len, Origin::None, wave_alloc);
+    let mut escaped = super::scratch_filled(cands.len(), false, wave_alloc);
     for (id, cand) in cands.iter().enumerate() {
         set_at(&mut origin, cand.inst, Origin::Cand { id: to_u32(id), is_base: true });
     }
 
-    propagate(&view, &mut origin, Origin::None, alloc, |dst, mut src, inst| {
+    propagate(&view, &mut origin, Origin::None, wave_alloc, |dst, mut src, inst| {
         if view.op(inst) == Op::PtrAdd {
             let off = at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1);
             if let Origin::Cand { is_base, .. } = &mut src {
@@ -624,7 +615,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     }).ok_or(SimplifyError::Refused { inst: 0, what: "invalid escape analysis provenance edge" })?;
 
     // Step 3 (Phase B): Sound escape verification and dealloc matching on stabilized origins.
-    let mut dealloc_cand = filled(len, NONE, &alloc);
+    let mut dealloc_cand = super::scratch_filled(len, NONE, wave_alloc);
     let mark_escaped = |v: u32, origin: &[Origin], escaped: &mut [bool]| {
         if let Origin::Cand { id, .. } = at_origin(origin, to_idx(v)) {
             set_at(escaped, to_idx(id), true);
@@ -769,8 +760,8 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     }
 
     // Count promotable allocations.
-    let mut promote_slot = filled(len, NONE, &alloc);
-    let mut elided = filled(len, false, &alloc);
+    let mut promote_slot = super::scratch_filled(len, NONE, wave_alloc);
+    let mut elided = super::scratch_filled(len, false, wave_alloc);
     let base_slot_count = to_u32(view.slots.len());
     let mut next_slot = base_slot_count;
 
@@ -806,7 +797,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let temp_kind = slot_kind_byte(SlotKind::Temp);
+    let temp_kind = SlotKind::Temp.to_byte();
     for (id, cand) in cands.iter().enumerate() {
         if !at_bool(&escaped, id) {
             func.slots.push(SlotRec {
@@ -818,7 +809,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
         }
     }
 
-    let mut val_map = filled(len, NONE, &alloc);
+    let mut val_map = super::scratch_filled(len, NONE, wave_alloc);
     let mut next_val = 0u32;
     for inst in 0..len {
         if !at_bool(&elided, inst) {
@@ -844,7 +835,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                 func.attrs.push(0);
                 func.locs.push(at_u32(view.locs, inst));
             } else {
-                let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
+                copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
             }
         }
     }
@@ -944,7 +935,7 @@ mod tests {
         let fv = folded.view();
         assert_eq!((0..fv.len()).filter(|&i| matches!(fv.op(i), Op::Load | Op::Store | Op::SlotAddr | Op::Call)).count(), 0);
 
-        for &(a, c) in &[(0u128, 0u128), (7, 35), (123_456, 789_012), (u64::MAX as u128, 1)] {
+        for &(a, c) in &[(0u128, 0u128), (7, 35), (123_456, 789_012), (u128::from(u64::MAX), 1)] {
             let Outcome::Returned(r_stack) =
                 eval::run_in(promoted.func.view(), &[Val::Int(a), Val::Int(c)], 10_000, TestHeap).unwrap()
             else {
@@ -955,7 +946,7 @@ mod tests {
             else {
                 panic!("folded register version did not return");
             };
-            let expected = (a as u64).wrapping_add(c as u64) as u128;
+            let expected = a.wrapping_add(c) & u128::from(u64::MAX);
             assert_eq!(r_stack.as_slice(), &[Val::Int(expected)]);
             assert_eq!(r_reg.as_slice(), &[Val::Int(expected)]);
         }

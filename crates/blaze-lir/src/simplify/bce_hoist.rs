@@ -27,9 +27,10 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{BrandedAlloc, LinearGuard, Vec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec};
 
 use super::{
+    scratch_filled, scratch_vec,
     counted::{
         CfgInfo, positive_const_bound, read_header_edge, read_loop_exit, read_pretested_back_edge_to_header,
         within_nest_budget,
@@ -37,14 +38,14 @@ use super::{
     decode::{BoolMode, IntMode::Unflagged, disjoint_or_const},
     SimplifyError,
     dce::{
-        Item, NONE, ValFixup, br_arm_target, coalesce_cfg, copy_with_exit_args, dead, each, emit_folded_br, filled, for_each_use,
+        Item, NONE, ValFixup, br_arm_target, coalesce_cfg, copy_with_exit_args, dead, each, emit_folded_br, for_each_use,
         push_bin_at, push_br_at, push_icmp_at, push_iconst_at, push_inst_at, push_mapped_extra,
     },
     value_info::{ValueInfo, scalar_int_width},
     at, set_at, to_idx, to_u32, trunc_u32,
 };
 use crate::{
-    Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
+    GuardedVec, Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     cfg::CfgAnalysis,
     verify,
 };
@@ -326,7 +327,7 @@ fn preheader_guards_entry(
     }
 }
 
-struct CountedLoop<A: Allocator> {
+struct CountedLoop<'a> {
     header: u32,
     preheader: u32,
     preheader_is_jump: bool,
@@ -337,18 +338,18 @@ struct CountedLoop<A: Allocator> {
     is_signed: bool,
     scaled_ivs: [(u32, u32); 2],
     scaled_iv_len: usize,
-    pre_args: Vec<u32, A>,
-    in_loop: Vec<bool, A>,
-    loop_blocks: Vec<u32, A>,
+    pre_args: GuardedVec<'a, u32>,
+    in_loop: GuardedVec<'a, bool>,
+    loop_blocks: GuardedVec<'a, u32>,
 }
 
 /// Resolves a loop-invariant `Op::Param` on `header` (every back-edge passes the param itself) to
 /// its preheader incoming value.
-fn resolve_invariant_header_param<A: Allocator>(
+fn resolve_invariant_header_param(
     raw: u32,
     h_params: core::ops::Range<usize>,
     pre_args: &[u32],
-    back_edges: &[Vec<u32, A>],
+    back_edges: &[GuardedVec<'_, u32>],
 ) -> u32 {
     let ri = to_idx(raw);
     if ri >= h_params.start && ri < h_params.end {
@@ -368,9 +369,9 @@ fn collect_scaled_ivs<A: Allocator + Copy>(
     iv_pos: usize,
     iv_ty: Ty,
     pre_args: &[u32],
-    back_edges: &[Vec<u32, A>],
+    back_edges: &[GuardedVec<'_, u32>],
     in_loop: &[bool],
-    cfg: &CfgInfo<A>,
+    cfg: &CfgInfo<'_, A>,
 ) -> ([(u32, u32); 2], usize) {
     let mut scaled_ivs = [(NONE, NONE); 2];
     let mut scaled_iv_len = 0usize;
@@ -423,15 +424,15 @@ fn collect_scaled_ivs<A: Allocator + Copy>(
 
 /// Discovers all single-preheader counted natural loops (`start..bound`, step `+1`) with
 /// `BlockKind::Normal` headers, plus a mask of every natural loop's own header/latch exit blocks.
-fn discover_counted_loops<A: Allocator + Copy>(
+fn discover_counted_loops<'a, A: Allocator + Copy>(
     view: &View<'_>,
-    cfg: &CfgInfo<A>,
-    alloc: A,
-) -> (Vec<CountedLoop<A>, A>, Vec<bool, A>) {
-    let mut back_latches = Vec::new_in(alloc);
+    cfg: &CfgInfo<'a, A>,
+    wave_alloc: Alloc<'a>,
+) -> (GuardedVec<'a, CountedLoop<'a>>, GuardedVec<'a, bool>) {
+    let mut back_latches = scratch_vec(0, wave_alloc);
     let blocks = view.blocks();
-    let mut counted: Vec<CountedLoop<A>, A> = Vec::new_in(alloc);
-    let mut loop_header_or_exit_br = filled(blocks, false, &alloc);
+    let mut counted = scratch_vec(0, wave_alloc);
+    let mut loop_header_or_exit_br = scratch_filled(blocks, false, wave_alloc);
 
     let mut headers = 0;
     for h in 1..blocks {
@@ -439,7 +440,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
         if !cfg.graph.is_reachable(header) {
             continue;
         }
-        let preheader = cfg.loop_entries(header, &mut back_latches);
+        let preheader = cfg.loop_entries(header, &mut back_latches, wave_alloc);
         if back_latches.is_empty() {
             continue;
         }
@@ -475,7 +476,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
             continue;
         }
 
-        let Some((in_loop, mut loop_blocks)) = cfg.loop_members(header, &back_latches, alloc) else {
+        let Some((in_loop, mut loop_blocks)) = cfg.loop_members(header, &back_latches, wave_alloc) else {
             mark_header_as_exit(&mut loop_header_or_exit_br);
             continue;
         };
@@ -496,7 +497,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
         // Read preheader edge into `header`.
         // For pre-tested `HeaderBody` loops, `preheader` may end in `Op::Jump` OR any `Op::Br`
         // (e.g. a preceding sibling loop header `z_hdr` exiting directly into `k_hdr(0)`).
-        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), alloc) else {
+        let Some((pre_args, pre_br_skip)) = read_header_edge(view, preheader, header, h_params.len(), wave_alloc) else {
             mark_header_as_exit(&mut loop_header_or_exit_br);
             continue;
         };
@@ -504,11 +505,11 @@ fn discover_counted_loops<A: Allocator + Copy>(
 
         // Check pre-tested (`HeaderBody`) loop first: every back-latch either ends in
         // `Op::Jump(header, ...)` or in an `Op::Br` whose non-header arm stays inside `in_loop`.
-        let mut pretested_edges: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(back_latches.len(), alloc);
+        let mut pretested_edges = scratch_vec(back_latches.len(), wave_alloc);
         let mut all_pretested = true;
         for &bl in back_latches.iter() {
             if let Some(args) =
-                read_pretested_back_edge_to_header(view, bl, header, h_params.len(), &in_loop, alloc)
+                read_pretested_back_edge_to_header(view, bl, header, h_params.len(), &in_loop, wave_alloc)
             {
                 pretested_edges.push(args);
             } else {
@@ -519,7 +520,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
 
         if all_pretested {
             mark_header_as_exit(&mut loop_header_or_exit_br);
-            let Some(h_br) = read_loop_exit(view, header, &in_loop, alloc) else {
+            let Some(h_br) = read_loop_exit(view, header, &in_loop, wave_alloc) else {
                 continue;
             };
             let stay_is_then = h_br.stay_is_then;
@@ -585,7 +586,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
             });
         } else if back_latches.len() == 1 {
             let latch = at(&back_latches, 0);
-            let Some(l_br) = read_loop_exit(view, latch, &in_loop, alloc) else {
+            let Some(l_br) = read_loop_exit(view, latch, &in_loop, wave_alloc) else {
                 mark_header_as_exit(&mut loop_header_or_exit_br);
                 continue;
             };
@@ -702,7 +703,7 @@ fn classify_invariant<A: Allocator + Copy>(
     expected_ty: Ty,
     outer_in_loop: &[bool],
     outer_preheader: u32,
-    cfg: &CfgInfo<A>,
+    cfg: &CfgInfo<'_, A>,
 ) -> Option<TermVal> {
     let vi = to_idx(val);
     // A dispatch guard and the loop can observe different bits of Uninit.
@@ -854,7 +855,7 @@ fn eval_idx_expr<A: Allocator + Copy>(
     active_loops: &[ActiveLoop],
     outer_in_loop: &[bool],
     outer_preheader: u32,
-    cfg: &CfgInfo<A>,
+    cfg: &CfgInfo<'_, A>,
 ) -> IdxExpr {
     let mut frames = [MatchFrame::Empty; 16];
     let mut sp = 0usize;
@@ -1186,6 +1187,28 @@ pub(crate) fn extract_assume_rels<A: Allocator + Copy>(
     expect_true: bool,
     out: &mut Vec<AssumeRel, A>,
 ) {
+    extract_rels(view, cond_val, expect_true, out, |dst, rel| dst.push(rel));
+}
+
+pub(super) fn extract_scratch_rels(
+    view: &View<'_>,
+    cond_val: u32,
+    expect_true: bool,
+    out: &mut GuardedVec<'_, AssumeRel>,
+) {
+    let scratch = out.1;
+    extract_rels(view, cond_val, expect_true, &mut **out, |dst, rel| {
+        with alloc = scratch { dst.push(rel) };
+    });
+}
+
+fn extract_rels<#[blaze::linear] V: core::ops::Deref<Target = [AssumeRel]>>(
+    view: &View<'_>,
+    cond_val: u32,
+    expect_true: bool,
+    out: &mut V,
+    mut push: impl FnMut(&mut V, AssumeRel),
+) {
     let mut work = [(NONE, true); 8];
     let mut sp = 1usize;
     set_at(&mut work, 0, (cond_val, expect_true));
@@ -1234,7 +1257,7 @@ pub(crate) fn extract_assume_rels<A: Allocator + Copy>(
                 let cond = if eff_true { ic } else { ic.invert() };
                 let rel = AssumeRel { cond, a, b };
                 if !out.iter().any(|&x| x == rel) {
-                    out.push(rel);
+                    push(out, rel);
                 }
             }
         }
@@ -1542,27 +1565,26 @@ fn build_guard_cond(expr: IdxExpr, active_loops: &[ActiveLoop], len: TermVal, ty
 // Candidate Selection & Escaped-Value / Slow-Only-Sink Analysis
 // ---------------------------------------------------------------------------
 
-struct VersionPlan<A: Allocator> {
+struct VersionPlan<'a> {
     preheader: u32,
     header: u32,
     preheader_is_jump: bool,
-    pre_args: Vec<u32, A>,
-    loop_blocks: Vec<u32, A>,
-    in_loop: Vec<bool, A>,
-    checks: Vec<HoistedBranch, A>,
-    unique_guards: Vec<GuardCond, A>,
-    slow_only_sinks: Vec<bool, A>,
+    pre_args: GuardedVec<'a, u32>,
+    loop_blocks: GuardedVec<'a, u32>,
+    in_loop: GuardedVec<'a, bool>,
+    checks: GuardedVec<'a, HoistedBranch>,
+    unique_guards: GuardedVec<'a, GuardCond>,
+    slow_only_sinks: GuardedVec<'a, bool>,
     direct_exit: Option<u32>,
-    escaped_vals: Vec<u32, A>,
+    escaped_vals: GuardedVec<'a, u32>,
 }
 
-fn find_version_plan<A: Allocator + Copy>(
+fn find_version_plan<'a, A: Allocator + Copy>(
     view: &View<'_>,
     opts: BceHoistOpts,
     alloc: A,
-) -> Option<VersionPlan<A>> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+    wave_alloc: Alloc<'a>,
+) -> Option<VersionPlan<'a>> {
     let blocks = view.blocks();
     // Bound repeated CFG construction and range analysis, including newly cloned blocks.
     if !within_nest_budget(view)
@@ -1573,8 +1595,8 @@ fn find_version_plan<A: Allocator + Copy>(
         return None;
     }
 
-    let cfg = CfgInfo::build(view, alloc);
-    let (counted, loop_header_or_exit_br) = discover_counted_loops(view, &cfg, alloc);
+    let cfg = CfgInfo::build(view, alloc, wave_alloc);
+    let (mut counted, loop_header_or_exit_br) = discover_counted_loops(view, &cfg, wave_alloc);
     if counted.is_empty() {
         return None;
     }
@@ -1582,12 +1604,9 @@ fn find_version_plan<A: Allocator + Copy>(
     let value_info = LinearGuard::new(ValueInfo::analyze(*view, balloc), |v| v.free(balloc));
 
     // Order candidate loops outermost-first (descending block count, deterministic tie-break on header).
-    let mut order = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(counted.len()) },
-        move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
-    );
+    let mut order = scratch_vec::<usize>(counted.len(), wave_alloc);
     for idx in 0..counted.len() {
-        with alloc = wave_alloc { order.push(idx) };
+        order.push(idx);
     }
     order.sort_unstable_by(|&a, &b| {
         let la = counted.get(a);
@@ -1600,7 +1619,7 @@ fn find_version_plan<A: Allocator + Copy>(
     });
 
     // Discovery emits at most one loop per header, in ascending block order.
-    let mut loop_at_header = filled(blocks, None, &alloc);
+    let mut loop_at_header = scratch_filled(blocks, None, wave_alloc);
     for (li, lp) in counted.iter().enumerate() {
         set_at(&mut loop_at_header, to_idx(lp.header), Some(li));
     }
@@ -1615,7 +1634,7 @@ fn find_version_plan<A: Allocator + Copy>(
             continue;
         }
         let mut total_insts = 0usize;
-        for &bb in &outer.loop_blocks {
+        for &bb in outer.loop_blocks.iter() {
             total_insts += view.block(Block(bb)).len();
         }
         if total_insts > opts.max_loop_insts {
@@ -1632,11 +1651,8 @@ fn find_version_plan<A: Allocator + Copy>(
 
         // Pre-collect all counted loops nested inside `outer` whose `start` & `bound` are
         // invariant to `outer` (putting `outer` first so `active_at_blk.first()` is `outer`).
-        let mut nested_loops = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<(usize, ActiveLoop)>| with alloc = wave_alloc { v.free() },
-        );
-        let push_active = |li: usize, lp: &CountedLoop<A>, dst: &mut blaze_own::cap::Vec<(usize, ActiveLoop)>| {
+        let mut nested_loops = scratch_vec::<(usize, ActiveLoop)>(0, wave_alloc);
+        let push_active = |li: usize, lp: &CountedLoop<'_>, dst: &mut GuardedVec<'_, (usize, ActiveLoop)>| {
             let Some(start_tv) =
                 classify_invariant(view, lp.start, lp.iv_ty, &outer.in_loop, outer.preheader, &cfg)
             else {
@@ -1657,7 +1673,7 @@ fn find_version_plan<A: Allocator + Copy>(
                     scaled_iv_len += 1;
                 }
             }
-            with alloc = wave_alloc { dst.push((
+            dst.push((
                 li,
                 ActiveLoop {
                     iv_inst: lp.iv_inst,
@@ -1668,13 +1684,13 @@ fn find_version_plan<A: Allocator + Copy>(
                     scaled_ivs,
                     scaled_iv_len,
                 },
-            )) };
+            ));
         };
         push_active(cand_idx, outer, &mut nested_loops);
         // A natural loop contains every predecessor of each non-header member.
         // From an inner header that closure includes its latches and body:
         // the inner header cannot dominate the distinct outer header.
-        for &bb in &outer.loop_blocks {
+        for &bb in outer.loop_blocks.iter() {
             if bb == outer.header {
                 continue;
             }
@@ -1689,15 +1705,12 @@ fn find_version_plan<A: Allocator + Copy>(
         let preheader_assumes = collect_dominating_assumes(view, &cfg.graph, outer.preheader, alloc);
 
         // Scan every block in `outer.loop_blocks` for hoistable bounds-check branches.
-        let mut checks: Vec<HoistedBranch, A> = Vec::new_in(alloc);
-        let mut unique_guards: Vec<GuardCond, A> = Vec::new_in(alloc);
+        let mut checks = scratch_vec(0, wave_alloc);
+        let mut unique_guards = scratch_vec(0, wave_alloc);
         let mut seen_unique_guards = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-        let mut active_at_blk = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(nested_loops.len()) },
-            move |v: blaze_own::cap::Vec<ActiveLoop>| with alloc = wave_alloc { v.free() },
-        );
+        let mut active_at_blk = scratch_vec::<ActiveLoop>(nested_loops.len(), wave_alloc);
 
-        for &bb in &outer.loop_blocks {
+        for &bb in outer.loop_blocks.iter() {
             // Never mistake a natural loop's own header/latch exit branch for a bounds check!
             if at(&loop_header_or_exit_br, to_idx(bb)) {
                 continue;
@@ -1728,7 +1741,7 @@ fn find_version_plan<A: Allocator + Copy>(
             active_at_blk.clear();
             for &(li, al) in nested_loops.iter() {
                 if counted.get(li).is_some_and(|lp| at(&lp.in_loop, to_idx(bb))) {
-                    with alloc = wave_alloc { active_at_blk.push(al) };
+                    active_at_blk.push(al);
                 }
             }
             if active_at_blk.is_empty() || active_at_blk.len() > 3 {
@@ -1803,16 +1816,16 @@ fn find_version_plan<A: Allocator + Copy>(
         }
 
         // Identify which outside blocks are reached ONLY via hoisted-out panic edges (`slow_only_sinks`).
-        let mut fast_reaches_outside = filled(blocks, false, &alloc);
-        let mut slow_reaches_outside = filled(blocks, false, &alloc);
-        let mut trap_targets = filled(blocks, false, &alloc);
+        let mut fast_reaches_outside = scratch_filled(blocks, false, wave_alloc);
+        let mut slow_reaches_outside = scratch_filled(blocks, false, wave_alloc);
+        let mut trap_targets = scratch_filled(blocks, false, wave_alloc);
         let mut folded_checks = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-        for &ch in &checks {
+        for &ch in checks.iter() {
             folded_checks.insert(ch.br_inst, ch);
             set_at(&mut trap_targets, to_idx(ch.trap_blk), true);
         }
 
-        for &bb in &outer.loop_blocks {
+        for &bb in outer.loop_blocks.iter() {
             let term = view.terminator(Block(bb));
             let folded = folded_checks.get(&term).copied();
             let mut remaining_trap = false;
@@ -1840,7 +1853,7 @@ fn find_version_plan<A: Allocator + Copy>(
             }
         }
 
-        let mut slow_only_sinks = filled(blocks, false, &alloc);
+        let mut slow_only_sinks = scratch_filled(blocks, false, wave_alloc);
         for b in 1..blocks {
             if !at(&outer.in_loop, b) && at(&trap_targets, b) && !at(&fast_reaches_outside, b) {
                 let ps = cfg.graph.preds(to_u32(b));
@@ -1853,7 +1866,7 @@ fn find_version_plan<A: Allocator + Copy>(
         }
         // Sink membership only grows. Resume each predecessor scan at its
         // first unmarked block so even a wide join advances at most once per edge.
-        let mut sink_prefix = filled(blocks, 0usize, &alloc);
+        let mut sink_prefix = scratch_filled(blocks, 0usize, wave_alloc);
         let max_sink_rounds = blocks.min(32);
         for _ in 0..max_sink_rounds {
             let mut changed = false;
@@ -1887,10 +1900,10 @@ fn find_version_plan<A: Allocator + Copy>(
         }
 
         // Collect values defined inside `outer.in_loop` directly used in non-`slow_only_sinks` outside blocks.
-        let mut escaped_vals: Vec<u32, A> = Vec::new_in(alloc);
+        let mut escaped_vals = scratch_vec(0, wave_alloc);
         let mut seen_escaped_vals = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
-        let mut escape_use_blocks: Vec<u32, A> = Vec::new_in(alloc);
-        let mut uses_escape = filled(blocks, false, &alloc);
+        let mut escape_use_blocks = scratch_vec(0, wave_alloc);
+        let mut uses_escape = scratch_filled(blocks, false, wave_alloc);
         for b in 0..blocks {
             if at(&outer.in_loop, b) || at(&slow_only_sinks, b) {
                 continue;
@@ -1911,10 +1924,7 @@ fn find_version_plan<A: Allocator + Copy>(
             }
         }
 
-        let mut shared_exits = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-        );
+        let mut shared_exits = scratch_vec::<u32>(0, wave_alloc);
         for b in 0..blocks {
             let b32 = to_u32(b);
             let is_trap_only = at(&trap_targets, b)
@@ -1925,7 +1935,7 @@ fn find_version_plan<A: Allocator + Copy>(
                 && !is_trap_only
                 && (at(&fast_reaches_outside, b) || at(&slow_reaches_outside, b))
             {
-                with alloc = wave_alloc { shared_exits.push(b32) };
+                shared_exits.push(b32);
             }
         }
 
@@ -1963,19 +1973,14 @@ fn find_version_plan<A: Allocator + Copy>(
                 }
             }
         }
+        let outer = counted.remove_swap(cand_idx);
         return Some(VersionPlan {
             preheader: outer.preheader,
             header: outer.header,
             preheader_is_jump: outer.preheader_is_jump,
-            pre_args: Vec::from_slice_in(&outer.pre_args, alloc),
-            loop_blocks: Vec::from_slice_in(&outer.loop_blocks, alloc),
-            in_loop: {
-                let mut v = Vec::with_capacity_in(outer.in_loop.len(), alloc);
-                for &b in &outer.in_loop {
-                    v.push(b);
-                }
-                v
-            },
+            pre_args: outer.pre_args,
+            loop_blocks: outer.loop_blocks,
+            in_loop: outer.in_loop,
             checks,
             unique_guards,
             slow_only_sinks,
@@ -2207,7 +2212,7 @@ fn patch_clone<A: Allocator>(func: &mut Func<A>, fixups: &[ValFixup], val_map: &
 /// with `dead` + `coalesce_cfg`.
 fn version_loop_without_bounds_checks<A: Allocator + Copy>(
     v: &View<'_>,
-    plan: &VersionPlan<A>,
+    plan: &VersionPlan<'_>,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     let blocks = v.blocks();
@@ -2220,9 +2225,11 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
     //   3. `fast_pre` (Normal, Op::Jump -> fast_header) + `L_fast` blocks (Normal)
     //   4. `slow_pre` (Cold, Op::Jump -> slow_header) + `L_slow` blocks (Cold)
     //   5. `slow_only_sinks` blocks (remapped with `val_map_slow` / `blk_map_slow`)
-    let mut blk_map_outside = filled(blocks, NONE, &alloc);
-    let mut blk_map_fast = filled(blocks, NONE, &alloc);
-    let mut blk_map_slow = filled(blocks, NONE, &alloc);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut blk_map_outside = scratch_filled(blocks, NONE, wave_alloc);
+    let mut blk_map_fast = scratch_filled(blocks, NONE, wave_alloc);
+    let mut blk_map_slow = scratch_filled(blocks, NONE, wave_alloc);
 
     let mut next_blk = 0u32;
     for b in 0..blocks {
@@ -2239,14 +2246,14 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
 
     let fast_pre_blk = next_blk;
     next_blk += 1;
-    for &lb in &plan.loop_blocks {
+    for &lb in plan.loop_blocks.iter() {
         set_at(&mut blk_map_fast, to_idx(lb), next_blk);
         next_blk += 1;
     }
 
     let slow_pre_blk = next_blk;
     next_blk += 1;
-    for &lb in &plan.loop_blocks {
+    for &lb in plan.loop_blocks.iter() {
         set_at(&mut blk_map_slow, to_idx(lb), next_blk);
         next_blk += 1;
     }
@@ -2271,9 +2278,9 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut val_map_out = filled(len, NONE, &alloc);
-    let mut val_map_fast = filled(len, NONE, &alloc);
-    let mut val_map_slow = filled(len, NONE, &alloc);
+    let mut val_map_out = scratch_filled(len, NONE, wave_alloc);
+    let mut val_map_fast = scratch_filled(len, NONE, wave_alloc);
+    let mut val_map_slow = scratch_filled(len, NONE, wave_alloc);
 
     let mut fixups_out: Vec<ValFixup, A> = Vec::new_in(alloc);
     let mut fixups_fast: Vec<ValFixup, A> = Vec::new_in(alloc);
@@ -2337,7 +2344,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
                 );
                 set_at(&mut val_map_out, inst, nv);
             }
-            for &ev in &plan.escaped_vals {
+            for &ev in plan.escaped_vals.iter() {
                 let ev_i = to_idx(ev);
                 let new_param = push_inst_at(
                     &mut func,
@@ -2401,7 +2408,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         &mut fixups_out,
     );
 
-    for &lb in &plan.loop_blocks {
+    for &lb in plan.loop_blocks.iter() {
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at(v.block_kinds, to_idx(lb)));
         let range = v.block(Block(lb));
@@ -2447,7 +2454,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
         &mut fixups_out,
     );
 
-    for &lb in &plan.loop_blocks {
+    for &lb in plan.loop_blocks.iter() {
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(BlockKind::Cold.to_byte());
         let range = v.block(Block(lb));
@@ -2512,11 +2519,13 @@ pub fn hoist_loop_bounds_checks<A: Allocator + Copy>(
     opts: BceHoistOpts,
     alloc: A,
 ) -> Result<BceHoistOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut cur = view.to_func_in(alloc);
     let mut stats = BceHoistStats::default();
 
     for _ in 0..MAX_LOOPS_PER_FUNC {
-        let Some(plan) = find_version_plan(&cur.view(), opts, alloc) else {
+        let Some(plan) = find_version_plan(&cur.view(), opts, alloc, wave_alloc) else {
             break;
         };
         let hoisted_now = to_u32(plan.checks.len());
@@ -2524,7 +2533,7 @@ pub fn hoist_loop_bounds_checks<A: Allocator + Copy>(
             // Both Br arms already have Jump layout [block, argc, args...].
             // Reuse the chosen slice without cloning the loop or changing SSA
             // numbers. DCE compacts extra and drops unreachable panic blocks.
-            for check in &plan.checks {
+            for check in plan.checks.iter() {
                 let i = check.br_inst;
                 let (_, args, _) = br_arm_target(&cur.view(), i, check.ok_is_then, to_idx);
                 set_at(&mut cur.ops, i, Op::Jump.to_byte());
@@ -2742,10 +2751,10 @@ mod tests {
     fn find_intrinsic_call<'a>(view: View<'a>, name: &str) -> Option<&'a [u32]> {
         for inst in 0..view.len() {
             if view.op(inst) == Op::TargetIntrinsic {
-                let pos = view.data[inst] as usize;
+                let pos = to_idx(view.data[inst]);
                 let id = IntrinsicId(view.extra[pos]);
                 if view.intrinsic_name(id) == name.as_bytes() {
-                    let n = view.extra[pos + 1] as usize;
+                    let n = to_idx(view.extra[pos + 1]);
                     return Some(&view.extra[pos + 2..pos + 2 + n]);
                 }
             }
@@ -2785,11 +2794,11 @@ mod tests {
         let probe_idx = b.param(Ty::I64);
         let px = b.slot_addr(slot_x);
         let py = b.slot_addr(slot_y);
-        for k in 0..32u32 {
-            let vx = b.fconst(Ty::F32, u128::from(((k as f32) * 0.5 + 1.0).to_bits()));
-            let vy = b.fconst(Ty::F32, u128::from(((k as f32) * 1.25 - 3.0).to_bits()));
-            b.store(Flags::NONE, vx, px, (k * 4) as i32, MemAttrs::aligned(2));
-            b.store(Flags::NONE, vy, py, (k * 4) as i32, MemAttrs::aligned(2));
+        for k in 0..32u16 {
+            let vx = b.fconst(Ty::F32, u128::from((f32::from(k) * 0.5 + 1.0).to_bits()));
+            let vy = b.fconst(Ty::F32, u128::from((f32::from(k) * 1.25 - 3.0).to_bits()));
+            b.store(Flags::NONE, vx, px, i32::from(k * 4), MemAttrs::aligned(2));
+            b.store(Flags::NONE, vy, py, i32::from(k * 4), MemAttrs::aligned(2));
         }
         let zero = b.iconst(Ty::I64, 0);
         let one = b.iconst(Ty::I64, 1);
@@ -3096,11 +3105,11 @@ mod tests {
         let len_b = b.param(Ty::I64);
         let pa = b.slot_addr(slot_a);
         let pb = b.slot_addr(slot_b);
-        for k in 0..16u32 {
+        for k in 0..16u16 {
             let va = b.iconst(Ty::I32, u128::from(k * 3 + 1));
             let vb = b.iconst(Ty::I32, u128::from(k * 5 + 2));
-            b.store(Flags::NONE, va, pa, (k * 4) as i32, MemAttrs::aligned(2));
-            b.store(Flags::NONE, vb, pb, (k * 4) as i32, MemAttrs::aligned(2));
+            b.store(Flags::NONE, va, pa, i32::from(k * 4), MemAttrs::aligned(2));
+            b.store(Flags::NONE, vb, pb, i32::from(k * 4), MemAttrs::aligned(2));
         }
         let zero = b.iconst(Ty::I64, 0);
         let zero32 = b.iconst(Ty::I32, 0);
@@ -3163,7 +3172,7 @@ mod tests {
         let v = hoisted.func.view();
         let entry_ules = v
             .block(Block(0))
-            .filter(|&k| v.op(k) == Op::Icmp && IntCond::from_word(v.extra[v.data[k] as usize]) == Some(IntCond::Ule))
+            .filter(|&k| v.op(k) == Op::Icmp && IntCond::from_word(v.extra[to_idx(v.data[k])]) == Some(IntCond::Ule))
             .count();
         assert_eq!(entry_ules, 2, "duplicate (bound, len_b) guard must be deduplicated");
 
@@ -3772,7 +3781,7 @@ mod tests {
                 .expect("expected Auto-SME2 intrinsic call");
             assert_eq!(args.len(), 7);
             assert_eq!(
-                Unflagged.const_u64(&gemm.func.view(), args[6] as usize),
+                Unflagged.const_u64(&gemm.func.view(), to_idx(args[6])),
                 Some(0),
                 "sibling zero-init matmul must lower with flags = 0 (overwrite mode, is_i8={is_i8})"
             );
@@ -3808,9 +3817,9 @@ mod tests {
         let stride = b.param(Ty::I64);
         let len = b.param(Ty::I64);
         let base = b.slot_addr(slot);
-        for idx in 0..32u32 {
+        for idx in 0..32u16 {
             let v = b.iconst(Ty::I32, u128::from(idx * 7 + 3));
-            b.store(Flags::NONE, v, base, (idx * 4) as i32, MemAttrs::aligned(2));
+            b.store(Flags::NONE, v, base, i32::from(idx * 4), MemAttrs::aligned(2));
         }
         let zero = b.iconst(Ty::I64, 0);
         let zero32 = b.iconst(Ty::I32, 0);

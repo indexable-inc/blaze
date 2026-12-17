@@ -1116,13 +1116,13 @@ mod tests {
             } else {
                 -999
             };
-            let v = d.iconst(Ty::I32, u128::from(init_v as u32));
+            let v = d.iconst(Ty::I32, u128::from(u32::from_ne_bytes(init_v.to_ne_bytes())));
             let off = i32::try_from(idx * 4).expect("fixture value fits");
             d.store(Flags::NONE, v, base, off, MemAttrs::aligned(2));
         }
         let v_len = d.iconst(Ty::I64, u128::from(len));
         let v_cap = d.iconst(Ty::I64, u128::from(cap));
-        let _ = d.call(Flags::NONE, c_ref, c_sig, &[base, v_len, v_cap]);
+        d.call(Flags::NONE, c_ref, c_sig, &[base, v_len, v_cap]);
 
         let mut acc = d.iconst(Ty::I64, 0);
         for idx in 0..total_elems {
@@ -1148,7 +1148,7 @@ mod tests {
         .expect("eval driver runs");
         match outcome {
             Outcome::Returned(vals) => match vals.first().copied() {
-                Some(Val::Int(bits)) => u64::try_from(bits).expect("i64 return bits") as i64,
+                Some(Val::Int(bits)) => i64::from_ne_bytes(u64::try_from(bits).expect("i64 return bits").to_ne_bytes()),
                 other => panic!("expected Int return, got {other:?}"),
             },
             other => panic!("expected Returned, got {other:?}"),
@@ -1607,7 +1607,7 @@ mod tests {
             .expect("eval runs")
             {
                 Outcome::Returned(vals) => match vals.first().copied() {
-                    Some(Val::Int(bits)) => u64::try_from(bits).expect("i64 return bits") as i64,
+                    Some(Val::Int(bits)) => i64::from_ne_bytes(u64::try_from(bits).expect("i64 return bits").to_ne_bytes()),
                     other => panic!("unexpected return: {other:?}"),
                 },
                 other => panic!("unexpected outcome: {other:?}"),

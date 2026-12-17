@@ -5,10 +5,10 @@
 use core::alloc::Allocator;
 use core::convert::Infallible;
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec};
 
 use crate::{
-    Block, Flags, Op, Ty, View,
+    Block, Flags, Op, Ty, View, guard_vec, index,
     func::{FnAttrs, Inline, RefId, RefKind},
     op::{Field, Layout, Word, walk},
 };
@@ -64,10 +64,10 @@ pub struct FnSummary {
 #[inline]
 pub(crate) fn carried(view: View<'_>, reference: RefId) -> bool {
     let Some(rec) = view.try_reference(reference) else { return false };
-    rec.kind == RefKind::Data as u32
+    rec.kind == RefKind::Data.to_word()
         && view
             .datas
-            .get(rec.place as usize)
+            .get(index(rec.place))
             .is_some_and(|data| data.relocs_len == 0 && data.positions_len == 0)
 }
 
@@ -123,8 +123,8 @@ impl FnSummary {
         let verified = crate::verify_in(view, alloc).map_err(|error| {
             use crate::verify::At;
             let inst = match error.at {
-                At::Inst { inst, .. } => inst as usize,
-                At::Block(b) => view.block_starts.get(b as usize).copied().unwrap_or(0) as usize,
+                At::Inst { inst, .. } => index(inst),
+                At::Block(b) => index(view.block_starts.get(index(b)).copied().unwrap_or(0)),
                 At::Func | At::Row { .. } => 0,
             };
             MalformedView { inst, what: error.rule }
@@ -158,14 +158,14 @@ impl FnSummary {
         let mut h = blaze_ids::Hasher::new("blaze v2 lir fn_summary 2");
         h.update(&self.insts.to_le_bytes());
         h.update(&self.blocks.to_le_bytes());
-        let flags: u8 = (self.has_loops as u8)
-            | ((self.has_forbidden_ops as u8) << 1)
-            | ((self.has_return as u8) << 2)
-            | ((self.is_closed as u8) << 3)
-            | ((self.is_nounwind as u8) << 4)
-            | ((self.is_cold as u8) << 5)
-            | ((self.is_pure as u8) << 6);
-        h.update(&[flags, self.inline_attr as u8]);
+        let flags: u8 = u8::from(self.has_loops)
+            | (u8::from(self.has_forbidden_ops) << 1)
+            | (u8::from(self.has_return) << 2)
+            | (u8::from(self.is_closed) << 3)
+            | (u8::from(self.is_nounwind) << 4)
+            | (u8::from(self.is_cold) << 5)
+            | (u8::from(self.is_pure) << 6);
+        h.update(&[flags, self.inline_attr.to_byte()]);
         h.update(&self.const_param_mask.to_le_bytes());
         h.update(&self.sroa_ptr_param_mask.to_le_bytes());
         h.update(&self.escape_mask.to_le_bytes());
@@ -175,7 +175,7 @@ impl FnSummary {
 
 #[inline]
 fn is_int_const(view: &View<'_>, v: u32) -> bool {
-    let at = v as usize;
+    let at = index(v);
     at < view.len()
         && view.flags(at) == Flags::NONE
         && matches!(view.op(at), Op::Iconst | Op::IconstWide)
@@ -245,10 +245,12 @@ fn compute_impl<A: Allocator>(
 ) -> Result<FnSummary, MalformedView> {
     let len = view.len();
     let blocks = view.blocks();
-    let insts = u32::try_from(len)
-        .map_err(|_| MalformedView { inst: 0, what: "too many instructions" })?;
-    let block_count = u32::try_from(blocks)
-        .map_err(|_| MalformedView { inst: 0, what: "too many blocks" })?;
+    let Ok(insts) = u32::try_from(len) else {
+        return Err(MalformedView { inst: 0, what: "too many instructions" });
+    };
+    let Ok(block_count) = u32::try_from(blocks) else {
+        return Err(MalformedView { inst: 0, what: "too many blocks" });
+    };
     let attrs = FnAttrs(view.head.attrs);
 
     let mut has_forbidden_ops = (attrs.0 & FnAttrs::NAKED) != 0;
@@ -259,13 +261,17 @@ fn compute_impl<A: Allocator>(
     let tracked_params = entry_params.len().min(64);
 
     // Per-instruction dependency bitmasks (only allocated when entry has tracked params).
-    let mut const_dep: Vec<u64, &A> = if tracked_params > 0 {
-        let mut dep = Vec::try_with_capacity_in(len, alloc)
-            .map_err(|_| MalformedView { inst: 0, what: "dependency allocation failed" })?;
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let mut const_dep = if tracked_params > 0 {
+        let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(len) }) else {
+            return Err(MalformedView { inst: 0, what: "dependency allocation failed" });
+        };
+        let mut dep = guard_vec(buffer, grant);
         dep.resize(len, 0u64);
         dep
     } else {
-        Vec::new_in(alloc)
+        guard_vec(Vec::new(), grant)
     };
 
     let mut ptr_candidate = 0u64;
@@ -278,9 +284,11 @@ fn compute_impl<A: Allocator>(
         }
     }
 
-    let mut ptr_origin: Vec<u64, &A> = if ptr_candidate != 0 {
-        let mut v = Vec::try_with_capacity_in(len, alloc)
-            .map_err(|_| MalformedView { inst: 0, what: "pointer origin allocation failed" })?;
+    let mut ptr_origin = if ptr_candidate != 0 {
+        let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(len) }) else {
+            return Err(MalformedView { inst: 0, what: "pointer origin allocation failed" });
+        };
+        let mut v = guard_vec(buffer, grant);
         v.resize(len, 0u64);
         for i in 0..tracked_params {
             let p = entry_params.start + i;
@@ -291,7 +299,7 @@ fn compute_impl<A: Allocator>(
         }
         v
     } else {
-        Vec::new_in(alloc)
+        guard_vec(Vec::new(), grant)
     };
 
     let mut const_param_mask = 0u64;
@@ -332,7 +340,7 @@ fn compute_impl<A: Allocator>(
             let mut second_val = 0u32;
 
             let mut invalid_operand = false;
-            let mut visit_word = |word: Word| -> Result<(), Infallible> {
+            let mut visit_word = |word: Word| {
                 match word {
                     Word::Of(Field::Ref, r) => {
                         if !carried(view, RefId(r)) {
@@ -340,7 +348,7 @@ fn compute_impl<A: Allocator>(
                         }
                     }
                     Word::Block(to) => {
-                        if (to as usize) >= blocks {
+                        if index(to) >= blocks {
                             invalid_operand = true;
                         }
                         if to <= b {
@@ -354,7 +362,7 @@ fn compute_impl<A: Allocator>(
                             second_val = v;
                         }
                         op_val_idx = op_val_idx.saturating_add(1);
-                        let vs = v as usize;
+                        let vs = index(v);
                         invalid_operand |= vs >= len;
                         if vs >= at && tracked_params > 0 {
                             saw_forward_val_ref = true;
@@ -368,7 +376,6 @@ fn compute_impl<A: Allocator>(
                     }
                     Word::Of(..) => {}
                 }
-                Ok(())
             };
 
             let invalid = MalformedView { inst: at, what: "invalid instruction column or operand" };
@@ -376,13 +383,13 @@ fn compute_impl<A: Allocator>(
             match op.info().layout {
                 Layout::None => {}
                 Layout::Data(Field::Ref) => {
-                    let _ = visit_word(Word::Of(Field::Ref, data));
+                    visit_word(Word::Of(Field::Ref, data));
                 }
                 Layout::Data(Field::Value) => {
-                    let _ = visit_word(Word::Value(data));
+                    visit_word(Word::Value(data));
                 }
                 Layout::Data(Field::Block) => {
-                    let _ = visit_word(Word::Block(data));
+                    visit_word(Word::Block(data));
                 }
                 Layout::Data(
                     Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
@@ -390,10 +397,13 @@ fn compute_impl<A: Allocator>(
                     | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
                 ) => {}
                 Layout::Extra(fields) => {
-                    let words = view.extra.get(data as usize..)
+                    let words = view.extra.get(index(data)..)
                         .ok_or(MalformedView { inst: at, what: "invalid operand offset" })?;
                     let ty = Ty(*view.tys.get(at).ok_or(invalid)?);
-                    if walk(words, fields, ty, view.tys, &mut visit_word).is_err() {
+                    if walk(words, fields, ty, view.tys, &mut |word| {
+                        visit_word(word);
+                        Ok::<(), Infallible>(())
+                    }).is_err() {
                         return Err(MalformedView {
                             inst: at,
                             what: "operands that run past their words",
@@ -408,15 +418,15 @@ fn compute_impl<A: Allocator>(
             if tracked_params > 0 {
                 // Const-param sensitivity: Br, Switch, Select, Icmp, Fcmp.
                 if matches!(op, Op::Br | Op::Switch | Op::Select) {
-                    if (first_val as usize) < len {
-                        const_param_mask |= *const_dep.get(first_val as usize).ok_or(invalid)?;
+                    if index(first_val) < len {
+                        const_param_mask |= *const_dep.get(index(first_val)).ok_or(invalid)?;
                     }
                 } else if matches!(op, Op::Icmp | Op::Fcmp) {
-                    if (first_val as usize) < len {
-                        const_param_mask |= *const_dep.get(first_val as usize).ok_or(invalid)?;
+                    if index(first_val) < len {
+                        const_param_mask |= *const_dep.get(index(first_val)).ok_or(invalid)?;
                     }
-                    if (second_val as usize) < len {
-                        const_param_mask |= *const_dep.get(second_val as usize).ok_or(invalid)?;
+                    if index(second_val) < len {
+                        const_param_mask |= *const_dep.get(index(second_val)).ok_or(invalid)?;
                     }
                 }
                 if propagates_const_dep(op) {
@@ -427,7 +437,7 @@ fn compute_impl<A: Allocator>(
             // SROA pointer-param tracking.
             if ptr_candidate != 0 && op != Op::Param {
                 if op == Op::Load {
-                    let addr = first_val as usize;
+                    let addr = index(first_val);
                     if addr < len {
                         let origin = *ptr_origin.get(addr).ok_or(invalid)?;
                         if origin != 0 {
@@ -441,8 +451,8 @@ fn compute_impl<A: Allocator>(
                 } else if op == Op::Store {
                     // Operand 0 is stored value (escapes if it's a tracked pointer);
                     // Operand 1 is destination address (non-escaping if non-volatile).
-                    let val = first_val as usize;
-                    let addr = second_val as usize;
+                    let val = index(first_val);
+                    let addr = index(second_val);
                     if val < len {
                         ptr_escaped |= *ptr_origin.get(val).ok_or(invalid)?;
                     }
@@ -457,7 +467,7 @@ fn compute_impl<A: Allocator>(
                         }
                     }
                 } else if op == Op::PtrAdd {
-                    let base = first_val as usize;
+                    let base = index(first_val);
                     if base < len {
                         let origin = *ptr_origin.get(base).ok_or(invalid)?;
                         if origin != 0 {
@@ -487,7 +497,7 @@ fn compute_impl<A: Allocator>(
             }
             if ptr_candidate != 0 {
                 if op == Op::Load {
-                    let addr = view.operands(at).value().0 as usize;
+                    let addr = index(view.operands(at).value().0);
                     if addr < len {
                         let origin = *ptr_origin.get(addr).ok_or(invalid)?;
                         if origin != 0 {
@@ -500,8 +510,8 @@ fn compute_impl<A: Allocator>(
                     }
                 } else if op == Op::Store {
                     let mut o = view.operands(at);
-                    let val = o.value().0 as usize;
-                    let addr = o.value().0 as usize;
+                    let val = index(o.value().0);
+                    let addr = index(o.value().0);
                     if val < len {
                         ptr_escaped |= *ptr_origin.get(val).ok_or(invalid)?;
                     }
@@ -517,7 +527,7 @@ fn compute_impl<A: Allocator>(
                     }
                 } else if op == Op::PtrAdd {
                     let mut o = view.operands(at);
-                    let base = o.value().0 as usize;
+                    let base = index(o.value().0);
                     let off = o.value().0;
                     if base < len {
                         let origin = *ptr_origin.get(base).ok_or(invalid)?;
@@ -530,15 +540,15 @@ fn compute_impl<A: Allocator>(
                 }
             }
             if matches!(op, Op::Br | Op::Switch | Op::Select) {
-                let v = view.operands(at).value().0 as usize;
+                let v = index(view.operands(at).value().0);
                 if v < len {
                     const_param_mask |= *const_dep.get(v).ok_or(invalid)?;
                 }
             } else if matches!(op, Op::Icmp | Op::Fcmp) {
                 let mut o = view.operands(at);
                 o.word();
-                let a = o.value().0 as usize;
-                let b = o.value().0 as usize;
+                let a = index(o.value().0);
+                let b = index(o.value().0);
                 if a < len {
                     const_param_mask |= *const_dep.get(a).ok_or(invalid)?;
                 }
@@ -595,7 +605,7 @@ fn mark_escaped_values(
     let invalid = MalformedView { inst: at, what: "invalid pointer operand" };
     let mut origins = Some(0u64);
     view.try_each_value(at, |v| {
-        origins = origins.and_then(|mask| ptr_origin.get(v as usize).map(|&origin| mask | origin));
+        origins = origins.and_then(|mask| ptr_origin.get(index(v)).map(|&origin| mask | origin));
     }).ok_or(invalid)?;
     *ptr_escaped |= origins.ok_or(invalid)?;
     Ok(())
@@ -610,21 +620,29 @@ fn is_acyclic_kahn<A: Allocator>(
 ) -> Result<bool, MalformedView> {
     let blocks = view.blocks();
     let allocation = MalformedView { inst: 0, what: "cycle analysis allocation failed" };
-    let mut incoming = Vec::try_with_capacity_in(blocks, alloc).map_err(|_| allocation)?;
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
+    let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(blocks) }) else {
+        return Err(allocation);
+    };
+    let mut incoming = guard_vec(buffer, grant);
     incoming.resize(blocks, 0usize);
     let invalid = MalformedView { inst: 0, what: "invalid successor or edge count" };
     for b in 0..block_count {
         let mut valid = Some(());
         crate::cfg::for_each_succ(&view, b, |to| {
             valid = valid.and_then(|()| {
-                let count = incoming.get_mut(to as usize)?;
+                let count = incoming.get_mut(index(to))?;
                 *count = count.checked_add(1)?;
                 Some(())
             });
         });
         valid.ok_or(invalid)?;
     }
-    let mut ready = Vec::try_with_capacity_in(blocks, alloc).map_err(|_| allocation)?;
+    let Ok(buffer) = (with alloc = grant { Vec::try_with_capacity(blocks) }) else {
+        return Err(allocation);
+    };
+    let mut ready = guard_vec(buffer, grant);
     for (b, &count) in (0..block_count).zip(incoming.iter()) {
         if count == 0 {
             ready.push(b);
@@ -636,7 +654,7 @@ fn is_acyclic_kahn<A: Allocator>(
         let mut valid = Some(());
         crate::cfg::for_each_succ(&view, b, |to| {
             valid = valid.and_then(|()| {
-                let count = incoming.get_mut(to as usize)?;
+                let count = incoming.get_mut(index(to))?;
                 *count = count.checked_sub(1)?;
                 if *count == 0 {
                     ready.push(to);

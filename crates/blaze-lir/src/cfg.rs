@@ -92,14 +92,17 @@ pub fn for_each_succ(view: &View<'_>, block: u32, mut f: impl FnMut(u32)) {
             let Some(&ty_raw) = view.tys.get(term) else {
                 return;
             };
-            let _ = walk::<()>(words, fields, Ty(ty_raw), view.tys, &mut |word| {
+            if walk::<()>(words, fields, Ty(ty_raw), view.tys, &mut |word| {
                 if let Word::Block(to) = word {
                     if u32_ix(to) < blocks {
                         f(to);
                     }
                 }
                 Ok(())
-            });
+            }).is_err() {
+                // A malformed suffix has no further verified successors.
+                return;
+            }
         }
     }
 }
@@ -260,15 +263,17 @@ enum EdgeOrder {
 
 /// Stamp once per source, preserving the first occurrence of parallel edges.
 /// Reversing here visits even unreachable sources, in block-number order.
-fn distinct_edges<A: Allocator + Copy>(
+fn distinct_edges<A: Allocator + Copy, R>(
     blocks: usize,
     order: EdgeOrder,
     mut successors: impl FnMut(u32, &mut dyn FnMut(u32)),
     alloc: A,
-) -> (Vec<u32, A>, Vec<u32, A>) {
+    build: impl FnOnce(usize, A, &mut dyn FnMut(&mut dyn FnMut(usize, u32))) -> R,
+) -> R {
     let nodes = if matches!(order, EdgeOrder::ReverseWithExit) { blocks.saturating_add(1) } else { blocks };
-    let mut last_seen = Vec::from_elem_in(NONE, blocks, alloc);
-    block_csr(nodes, alloc, |emit| {
+    let scratch = blaze_own::Erased::new(alloc);
+    let mut last_seen = crate::guard_filled(blocks, NONE, scratch.handle());
+    build(nodes, alloc, &mut |emit| {
         last_seen.fill(NONE);
         for b in 0..blocks {
             let source = usize_u32(b);
@@ -294,32 +299,56 @@ fn distinct_edges<A: Allocator + Copy>(
 /// Distinct predecessors from all blocks, in block order. Unlike
 /// [`CfgAnalysis::preds`], includes predecessors unreachable from entry.
 pub(crate) struct AllPreds<A: Allocator> {
-    offsets: Vec<u32, A>,
-    data: Vec<u32, A>,
+    offsets: blaze_own::cap::Vec<u32>,
+    data: blaze_own::cap::Vec<u32>,
+    storage: blaze_own::Erased<A>,
+}
+
+impl<A: Allocator> Drop for AllPreds<A> {
+    fn drop(&mut self) {
+        with alloc = self.storage.handle() {
+            self.offsets.clear_and_free();
+            self.data.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> AllPreds<A> {
+    fn from_edges(
+        blocks: usize,
+        alloc: A,
+        visit: &mut dyn FnMut(&mut dyn FnMut(usize, u32)),
+    ) -> Self {
+        let storage = blaze_own::Erased::new(alloc);
+        let grant = storage.handle();
+        let mut offsets = crate::guard_filled(blocks.saturating_add(1), 0u32, grant);
+        let mut data = crate::scratch_vec(0, grant);
+        if !build_csr(&mut offsets, &mut *data, |v, n| with alloc = grant { v.resize(n, NONE) }, visit) {
+            offsets.clear();
+        }
+        Self { offsets: offsets.into_inner(), data: data.into_inner(), storage }
+    }
+
     /// Reuse the deduplicated successor rows if dominance is already available.
     pub(crate) fn from_cfg(cfg: &CfgAnalysis<A>, alloc: A) -> Self {
-        let (offsets, data) = block_csr(cfg.blocks, alloc, |emit| {
+        Self::from_edges(cfg.blocks, alloc, &mut |emit| {
             for b in 0..cfg.blocks {
                 let source = usize_u32(b);
                 for &target in cfg.succs(source) {
                     emit(u32_ix(target), source);
                 }
             }
-        });
-        Self { offsets, data }
+        })
     }
 
     pub(crate) fn build(view: &View<'_>, alloc: A) -> Self {
-        let (offsets, data) = distinct_edges(
+        distinct_edges(
             view.blocks(),
             EdgeOrder::Reverse,
             |b, emit| for_each_succ(view, b, emit),
             alloc,
-        );
-        Self { offsets, data }
+            Self::from_edges,
+        )
     }
 }
 
@@ -431,7 +460,10 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         if !Self::fits(blocks) {
             return Self::unsettled(alloc);
         }
-        let (succ_off, succ_data) = distinct_edges(blocks, EdgeOrder::Forward, for_each_succ, alloc);
+        let (succ_off, succ_data) = distinct_edges(
+            blocks, EdgeOrder::Forward, for_each_succ, alloc,
+            |nodes, alloc, visit| block_csr(nodes, alloc, visit),
+        );
         // A stateful caller can move edges between rows without changing the total.
         // Overlapping writes then leave at least one untouched sentinel in the slab.
         if CHECK_REPLAY && (!succ_off.is_sorted() || succ_data.contains(&NONE)) {
@@ -468,6 +500,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
             EdgeOrder::ReverseWithExit,
             |b, emit| for_each_succ(view, b, emit),
             alloc,
+            |nodes, alloc, visit| block_csr(nodes, alloc, visit),
         );
         Self::finish_from_succ_csr(total_nodes, virtual_exit, succ_off, succ_data, alloc)
     }
@@ -1057,8 +1090,10 @@ mod tests {
 
         b.begin(entry);
         let x = b.param(Ty::I64);
-        let mut cases: Vec<(u128, (Block, &[crate::Value])), TestHeap> =
-            Vec::with_capacity_in(256, alloc);
+        let scratch = blaze_own::Erased::new(alloc);
+        let grant = scratch.handle();
+        let mut cases: crate::GuardedVec<'_, (u128, (Block, &[crate::Value]))> =
+            crate::scratch_vec(256, grant);
         for c in 0u128..256u128 {
             let tgt = if c % 2 == 0 { even } else { odd };
             cases.push((c, (tgt, &[])));

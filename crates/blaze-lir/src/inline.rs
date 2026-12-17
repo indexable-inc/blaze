@@ -19,14 +19,15 @@ use core::fmt;
 use core::{hash::BuildHasher, hash::Hash, hash::Hasher};
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, Erased, cap};
+use crate::{GuardedVec, guard_filled, guard_vec, index, scratch_vec};
 
 use crate::{
     body::{Bodies, BodyId, Datum, DatumId, Target},
     builder::BuildError,
     func::{
         Block, BlockKind, CompoundRec, DataId, DataRec, DataRelocRec, Func, Inline,
-        InlinedRec, IntrinsicId, IntrinsicRec, NONE, ParamFactsRec, ParamKind, ParamRec, RefId,
+        InlinedRec, IntrinsicId, IntrinsicRec, NONE, ParamFactsRec, ParamKind, RefId,
         RefKind, RefRec, SCOPE_IN, SCOPE_OUTSIDE, SigId, SigRec, View,
     },
     op::{Field, Layout, Op, Word, walk},
@@ -258,7 +259,8 @@ fn inline_as<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Inlined<A>, InlineError> {
     let mut summaries: Map<BodyId, FnSummary, FixedState, A> = new_map(&alloc);
-    let (nodes, children) = plan_trivial(view, root, bodies, bound, &mut summaries, &alloc)?;
+    let scratch = Erased::new(alloc);
+    let (nodes, children) = plan_trivial(view, root, bodies, bound, &mut summaries, &alloc, scratch.handle())?;
     let (func, _imported) = emit(&nodes, &children, bodies, false, swap, &alloc)?;
     let mut read = Vec::with_capacity_in(nodes.len().saturating_sub(1), alloc);
     read.extend(nodes.iter().skip(1).map(|node| node.id));
@@ -322,8 +324,9 @@ pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy>(
     local: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: A,
 ) -> Result<GuidedInlined<A>, InlineError> {
+    let scratch = Erased::new(alloc);
     let (nodes, children) =
-        plan_guided(view, root, bodies, weights, policy, base, local, &alloc)?;
+        plan_guided(view, root, bodies, weights, policy, base, local, &alloc, scratch.handle())?;
     let (func, imported_refs) =
         emit(&nodes, &children, bodies, policy.allow_external_refs, false, &alloc)?;
     let mut read = Vec::with_capacity_in(nodes.len().saturating_sub(1), alloc);
@@ -439,11 +442,8 @@ fn too_large(table: &'static str) -> InlineError {
 }
 
 fn row(len: usize, table: &'static str) -> Result<u32, InlineError> {
-    u32::try_from(len).map_err(|_| too_large(table))
-}
-
-fn own_filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> OwnVec<T, A> {
-    OwnVec::from_elem_in(item, len, *alloc)
+    let Ok(row) = u32::try_from(len) else { return Err(too_large(table)) };
+    Ok(row)
 }
 
 /// Cached [`FnSummary`] lookup for `id`/`view`, consulting optional read-only `base` first.
@@ -492,14 +492,15 @@ fn each_operand_word(view: View<'_>, at: usize, mut visit: impl FnMut(Word)) -> 
             }
         }
         Layout::Extra(fields) => {
-            let start = usize::try_from(data).map_err(|_| invalid())?;
+            let Ok(start) = usize::try_from(data) else { return Err(invalid()) };
             let words = view.extra.get(start..).ok_or_else(invalid)?;
             let ty = Ty(*view.tys.get(at).ok_or_else(invalid)?);
-            walk(words, fields, ty, view.tys, &mut |word| -> Result<(), Infallible> {
+            let Ok(_) = walk(words, fields, ty, view.tys, &mut |word| -> Result<(), Infallible> {
                 visit(word);
                 Ok(())
-            })
-            .map_err(|_| InlineError::Refused { inst: at, what: "operands that run past their words" })?;
+            }) else {
+                return Err(InlineError::Refused { inst: at, what: "operands that run past their words" });
+            };
         }
     }
     Ok(())
@@ -544,10 +545,10 @@ fn closed_with<A: Allocator + Copy>(
 /// `blaze-emit`'s cleanup-call rule (a plain `Op::Call` inside cleanup aborts on panic rather
 /// than unwinding to an outer handler). Returns an empty vector when `view` has no cleanup or
 /// terminate blocks (fast path: zero allocation).
-fn cleanup_blocks<A: Allocator + Copy>(
+fn cleanup_blocks<'a>(
     view: View<'_>,
-    alloc: &A,
-) -> Result<OwnVec<bool, A>, InlineError> {
+    grant: Alloc<'a>,
+) -> Result<GuardedVec<'a, bool>, InlineError> {
     let blocks = view.blocks();
     let mut any = false;
     for b in 0..blocks {
@@ -558,10 +559,10 @@ fn cleanup_blocks<A: Allocator + Copy>(
         }
     }
     if !any {
-        return Ok(OwnVec::new_in(*alloc));
+        return Ok(guard_vec(cap::Vec::new(), grant));
     }
-    let mut is_cleanup = own_filled(blocks, false, alloc);
-    let mut todo: OwnVec<u32, A> = OwnVec::new_in(*alloc);
+    let mut is_cleanup = guard_filled(blocks, false, grant);
+    let mut todo = guard_vec(cap::Vec::new(), grant);
     for b in 0..blocks {
         let b_u32 = row(b, "cleanup blocks")?;
         if matches!(view.block_kind(Block(b_u32)), BlockKind::Cleanup | BlockKind::Terminate) {
@@ -702,8 +703,8 @@ fn residual_eh_with<A: Allocator + Copy>(
 /// A spliced multi-return has scalar continuation parameters and no whole
 /// value. Index non-projection uses once per caller, even for forward uses.
 /// Verification checks each projection index against the source members.
-fn unprojected_uses<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> OwnVec<bool, A> {
-    let mut used = own_filled(view.len(), false, alloc);
+fn unprojected_uses<'a>(view: View<'_>, grant: Alloc<'a>) -> GuardedVec<'a, bool> {
+    let mut used = guard_filled(view.len(), false, grant);
     for at in 0..view.len() {
         if view.op(at) != Op::Project {
             let mut missing = false;
@@ -887,20 +888,21 @@ fn check_legal(
 
 /// A direct call replaced by at most one literal cannot grow its caller.
 fn trivial_growth(body: View<'_>) -> u64 {
-    if empty_return(body).is_some() { 0 } else { body.len() as u64 }
+    if empty_return(body).is_some() { 0 } else { crate::size64(body.len()) }
 }
 
 /// The callee of the call `at` of node `n`, if the trivial site is inlined.
-fn candidate_trivial<'v, A: Allocator + Copy>(
+fn candidate_trivial<'a, 'v, A: Allocator + Copy>(
     nodes: &[Node<'v>],
     n: u32,
     at: usize,
     bodies: &'v dyn Bodies,
     bound: Bound,
     used: u64,
-    unprojected: &mut Option<OwnVec<bool, A>>,
+    unprojected: &mut Option<GuardedVec<'a, bool>>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
+    grant: Alloc<'a>,
 ) -> Result<Option<(BodyId, View<'v>, FnSummary)>, InlineError> {
     let Ok(n_idx) = usize::try_from(n) else {
         return Ok(None);
@@ -943,7 +945,7 @@ fn candidate_trivial<'v, A: Allocator + Copy>(
         return Ok(None);
     }
     if !check_legal(nodes, n, at, cs, id, callee, || {
-        unprojected.get_or_insert_with(|| unprojected_uses(view, alloc)).get(at) == Some(&false)
+        unprojected.get_or_insert_with(|| unprojected_uses(view, grant)).get(at) == Some(&false)
     })? {
         return Ok(None);
     }
@@ -951,16 +953,17 @@ fn candidate_trivial<'v, A: Allocator + Copy>(
 }
 
 /// The trivial inlining tree, in the output's layout order (preorder): node 0 is the root.
-fn plan_trivial<'v, A: Allocator + Copy>(
+fn plan_trivial<'a, 'v, A: Allocator + Copy>(
     view: View<'v>,
     root: BodyId,
     bodies: &'v dyn Bodies,
     bound: Bound,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
-) -> Result<(Vec<Node<'v>, A>, Map<(u32, usize), u32, FixedState, A>), InlineError> {
+    grant: Alloc<'a>,
+) -> Result<(GuardedVec<'a, Node<'v>>, Map<(u32, usize), u32, FixedState, A>), InlineError> {
     verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
-    let mut nodes = Vec::new_in(*alloc);
+    let mut nodes = guard_vec(cap::Vec::new(), grant);
     let mut children: Map<(u32, usize), u32, FixedState, A> = new_map(alloc);
     nodes.push(Node {
         id: root,
@@ -975,12 +978,12 @@ fn plan_trivial<'v, A: Allocator + Copy>(
         in_cleanup: false,
     });
     // Only non-root frames have a callee summary, needed once when that frame closes.
-    let mut stack = OwnVec::new_in(*alloc);
-    stack.push((0u32, 0usize, None, cleanup_blocks(view, alloc)?, None));
+    let mut stack = guard_vec(cap::Vec::new(), grant);
+    stack.push((0u32, 0usize, None, cleanup_blocks(view, grant)?, None));
     let mut used = 0u64;
     while let Some(top) = stack.last_mut() {
         let (n, at) = (top.0, top.1);
-        let node_idx = usize::try_from(n).map_err(|_| too_large("inlined bodies"))?;
+        let Ok(node_idx) = usize::try_from(n) else { return Err(too_large("inlined bodies")) };
         let caller = nodes.get(node_idx).ok_or(InlineError::Refused {
             inst: at,
             what: "caller missing from the trivial inline plan",
@@ -1007,7 +1010,7 @@ fn plan_trivial<'v, A: Allocator + Copy>(
             continue;
         }
         if let Some((id, callee, summary)) =
-            candidate_trivial(&nodes, n, at, bodies, bound, used, &mut top.2, summaries, alloc)?
+            candidate_trivial(&nodes, n, at, bodies, bound, used, &mut top.2, summaries, alloc, grant)?
         {
             // With no intervening invoke, the entire splice inherits cleanup semantics.
             let in_cleanup = if caller.in_cleanup || top.3.is_empty() {
@@ -1038,7 +1041,7 @@ fn plan_trivial<'v, A: Allocator + Copy>(
                 in_cleanup,
             });
             children.insert((n, at), child);
-            stack.push((child, 0, None, cleanup_blocks(callee, alloc)?, Some(summary)));
+            stack.push((child, 0, None, cleanup_blocks(callee, grant)?, Some(summary)));
         }
     }
     Ok((nodes, children))
@@ -1053,20 +1056,20 @@ struct BlockLoop {
 
 /// Compute natural loop depth and co-execution runs on the original CFG. Planning
 /// precedes emission, so splitting a block for a splice cannot split its run.
-fn block_loops<A: Allocator + Copy>(
+fn block_loops<'a>(
     view: View<'_>,
     inherited: u8,
-    alloc: &A,
-) -> Result<OwnVec<BlockLoop, A>, InlineError> {
+    grant: Alloc<'a>,
+) -> Result<GuardedVec<'a, BlockLoop>, InlineError> {
     let blocks = view.blocks();
-    let mut loops = own_filled(blocks, BlockLoop { depth: inherited, run: 0 }, alloc);
+    let mut loops = guard_filled(blocks, BlockLoop { depth: inherited, run: 0 }, grant);
     if blocks <= 1 {
         return Ok(loops);
     }
     let invalid = || InlineError::Refused { inst: 0, what: "invalid inline loop graph" };
     let offsets = blocks.checked_add(1).ok_or_else(invalid)?;
-    let mut edges: OwnVec<(u32, u32), A> = OwnVec::new_in(*alloc);
-    let mut succ_starts = OwnVec::with_capacity_in(offsets, *alloc);
+    let mut edges = guard_vec(cap::Vec::new(), grant);
+    let mut succ_starts = scratch_vec(offsets, grant);
     let mut any_back = false;
     for (b, info) in loops.iter_mut().enumerate() {
         let source = row(b, "inline loop blocks")?;
@@ -1075,7 +1078,7 @@ fn block_loops<A: Allocator + Copy>(
         let term = view.terminator(Block(source));
         let mut valid = true;
         each_successor(view, term, &mut |to| {
-            valid &= (to as usize) < blocks;
+            valid &= index(to) < blocks;
             any_back |= to <= source;
             edges.push((source, to));
         })?;
@@ -1089,19 +1092,19 @@ fn block_loops<A: Allocator + Copy>(
     }
 
     // Build reverse adjacency (predecessors) in CSR.
-    let mut pred_starts = own_filled(offsets, 0usize, alloc);
+    let mut pred_starts = guard_filled(offsets, 0usize, grant);
     for &(_, to) in edges.iter() {
-        *pred_starts.get_mut(to as usize + 1).ok_or_else(invalid)? += 1;
+        *pred_starts.get_mut(index(to) + 1).ok_or_else(invalid)? += 1;
     }
     let mut total = 0usize;
     for count in pred_starts.iter_mut() {
         total = total.checked_add(*count).ok_or_else(invalid)?;
         *count = total;
     }
-    let mut pred_fill = own_filled(blocks, 0usize, alloc);
-    let mut preds = own_filled(edges.len(), 0u32, alloc);
+    let mut pred_fill = guard_filled(blocks, 0usize, grant);
+    let mut preds = guard_filled(edges.len(), 0u32, grant);
     for &(from, to) in edges.iter() {
-        let t = to as usize;
+        let t = index(to);
         let fill = pred_fill.get_mut(t).ok_or_else(invalid)?;
         let pos = pred_starts.get(t).ok_or_else(invalid)?.checked_add(*fill).ok_or_else(invalid)?;
         *preds.get_mut(pos).ok_or_else(invalid)? = from;
@@ -1109,17 +1112,17 @@ fn block_loops<A: Allocator + Copy>(
     }
 
     // Iterative DFS from block 0 to find back-edges `(u -> h)` where `h` is on stack.
-    let mut state = own_filled(blocks, 0u8, alloc); // 0=unvisited, 1=on-stack, 2=done
-    let mut dfs: OwnVec<(u32, usize), A> = OwnVec::with_capacity_in(blocks, *alloc);
-    let mut back_edges: OwnVec<(u32, u32), A> = OwnVec::new_in(*alloc);
+    let mut state = guard_filled(blocks, 0u8, grant); // 0=unvisited, 1=on-stack, 2=done
+    let mut dfs = scratch_vec::<(u32, usize)>(blocks, grant);
+    let mut back_edges = guard_vec(cap::Vec::new(), grant);
     *state.first_mut().ok_or_else(invalid)? = 1;
     dfs.push((0, 0));
     while let Some(top) = dfs.last_mut() {
-        let b = top.0 as usize;
+        let b = index(top.0);
         if top.1 < *succ_starts.get(b + 1).ok_or_else(invalid)? {
             let to = edges.get(top.1).ok_or_else(invalid)?.1;
             top.1 += 1;
-            let t = to as usize;
+            let t = index(to);
             let target = state.get_mut(t).ok_or_else(invalid)?;
             match *target {
                 0 => {
@@ -1146,18 +1149,18 @@ fn block_loops<A: Allocator + Copy>(
 
     // Group back-edges by header `h` (sorted deterministically) and mark each natural loop once.
     back_edges.sort_unstable_by_key(|&(u, h)| (h, u));
-    let mut seen_stamp = own_filled(blocks, 0u32, alloc);
+    let mut seen_stamp = guard_filled(blocks, 0u32, grant);
     let mut mark = |block: u32, stamp: u32| -> Result<bool, InlineError> {
-        let seen = seen_stamp.get_mut(block as usize).ok_or_else(invalid)?;
+        let seen = seen_stamp.get_mut(index(block)).ok_or_else(invalid)?;
         if *seen == stamp {
             return Ok(false);
         }
         *seen = stamp;
-        let info = loops.get_mut(block as usize).ok_or_else(invalid)?;
+        let info = loops.get_mut(index(block)).ok_or_else(invalid)?;
         info.depth = info.depth.saturating_add(1);
         Ok(true)
     };
-    let mut work: OwnVec<u32, A> = OwnVec::with_capacity_in(blocks, *alloc);
+    let mut work = scratch_vec(blocks, grant);
     let mut pending = back_edges.iter().copied().peekable();
     while let Some(&(_, header)) = pending.peek() {
         let stamp = header.checked_add(1).ok_or_else(invalid)?;
@@ -1168,7 +1171,7 @@ fn block_loops<A: Allocator + Copy>(
             }
         }
         while let Some(x) = work.pop() {
-            let xs = x as usize;
+            let xs = index(x);
             let start = *pred_starts.get(xs).ok_or_else(invalid)?;
             let end = *pred_starts.get(xs + 1).ok_or_else(invalid)?;
             for &p in preds.get(start..end).ok_or_else(invalid)? {
@@ -1182,13 +1185,13 @@ fn block_loops<A: Allocator + Copy>(
 }
 
 /// Allocator-aware deterministic binary max-heap (zero global-heap allocations).
-struct MaxHeap<T, A: Allocator> {
-    data: OwnVec<T, A>,
+struct MaxHeap<'a, T> {
+    data: GuardedVec<'a, T>,
 }
 
-impl<T: Ord, A: Allocator + Copy> MaxHeap<T, A> {
-    fn new_in(alloc: &A) -> Self {
-        Self { data: OwnVec::new_in(*alloc) }
+impl<'a, T: Ord> MaxHeap<'a, T> {
+    fn new_in(grant: Alloc<'a>) -> Self {
+        Self { data: guard_vec(cap::Vec::new(), grant) }
     }
 
     fn push(&mut self, item: T) {
@@ -1295,8 +1298,9 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
     policy: InlinePolicy,
     base: Option<&dyn SummaryLookup>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
-    heap: &mut MaxHeap<SiteCandidate<'v>, A>,
+    heap: &mut MaxHeap<'_, SiteCandidate<'v>>,
     alloc: &A,
+    grant: Alloc<'_>,
 ) -> Result<(), InlineError> {
     let Ok(n_idx) = usize::try_from(n) else {
         return Ok(());
@@ -1313,8 +1317,8 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
         return Ok(());
     }
     let view = caller.view;
-    let loops = block_loops(view, caller.loop_depth, alloc)?;
-    let cleanup = cleanup_blocks(view, alloc)?;
+    let loops = block_loops(view, caller.loop_depth, grant)?;
+    let cleanup = cleanup_blocks(view, grant)?;
     let mut unprojected = None;
     let blocks = view.blocks();
     for b in 0..blocks {
@@ -1367,7 +1371,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 }
             }
             if !check_legal(nodes, n, at, cs, id, callee, || {
-                unprojected.get_or_insert_with(|| unprojected_uses(view, alloc)).get(at) == Some(&false)
+                unprojected.get_or_insert_with(|| unprojected_uses(view, grant)).get(at) == Some(&false)
             })? {
                 continue;
             }
@@ -1502,7 +1506,7 @@ struct ExpensiveCopies {
 
 /// Priority-scored planning for [`inline_guided`], canonicalized into DFS preorder for [`emit`].
 #[expect(clippy::too_many_arguments)]
-fn plan_guided<'v, A: Allocator + Copy>(
+fn plan_guided<'a, 'v, A: Allocator + Copy>(
     view: View<'v>,
     root: BodyId,
     bodies: &'v dyn Bodies,
@@ -1511,10 +1515,11 @@ fn plan_guided<'v, A: Allocator + Copy>(
     base: Option<&dyn SummaryLookup>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
-) -> Result<(Vec<Node<'v>, A>, Map<(u32, usize), u32, FixedState, A>), InlineError> {
+    grant: Alloc<'a>,
+) -> Result<(GuardedVec<'a, Node<'v>>, Map<(u32, usize), u32, FixedState, A>), InlineError> {
     verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
-    let mut raw_nodes: OwnVec<Node<'v>, A> = OwnVec::new_in(*alloc);
-    let mut raw_summaries: OwnVec<Option<FnSummary>, A> = OwnVec::new_in(*alloc);
+    let mut raw_nodes = guard_vec(cap::Vec::new(), grant);
+    let mut raw_summaries = guard_vec(cap::Vec::<Option<FnSummary>>::new(), grant);
     let mut raw_children: Map<(u32, usize), u32, FixedState, A> = new_map(alloc);
     raw_nodes.push(Node {
         id: root,
@@ -1530,11 +1535,11 @@ fn plan_guided<'v, A: Allocator + Copy>(
     });
     raw_summaries.push(None);
 
-    let mut heap = MaxHeap::new_in(alloc);
-    enqueue_sites(&raw_nodes, 0, 0, bodies, weights, policy, base, summaries, &mut heap, alloc)?;
+    let mut heap = MaxHeap::new_in(grant);
+    enqueue_sites(&raw_nodes, 0, 0, bodies, weights, policy, base, summaries, &mut heap, alloc, grant)?;
 
     let invalid = || InlineError::Refused { inst: 0, what: "invalid inline planning index" };
-    let mut remaining = usize::try_from(policy.max_growth).map_err(|_| invalid())?;
+    let Ok(mut remaining) = usize::try_from(policy.max_growth) else { return Err(invalid()) };
     let mut repeats: Map<BodyId, ExpensiveCopies, FixedState, A> = new_map(alloc);
     let mut insts = view.len();
     let mut blocks = view.blocks();
@@ -1576,7 +1581,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
         let mut parent = cand.parent;
         if !cand.in_cleanup {
             while !inherited && parent != 0 {
-                let ancestor = raw_nodes.get(parent as usize).ok_or_else(invalid)?;
+                let ancestor = raw_nodes.get(index(parent)).ok_or_else(invalid)?;
                 inherited = ancestor.is_invoke;
                 if ancestor.in_cleanup {
                     break;
@@ -1646,6 +1651,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
             summaries,
             &mut heap,
             alloc,
+            grant,
         )?;
     }
 
@@ -1663,9 +1669,9 @@ fn plan_guided<'v, A: Allocator + Copy>(
         matches!(node.invoke_unwind_kind, Some(BlockKind::Catch | BlockKind::Terminate))
             || (!node.is_invoke && node.in_cleanup)
     });
-    let mut alive = own_filled(raw_nodes.len(), true, alloc);
+    let mut alive = guard_filled(raw_nodes.len(), true, grant);
     if (!policy.allow_external_refs || needs_eh_prune) && raw_nodes.len() > 1 {
-        let mut node_eh = own_filled(raw_nodes.len(), ResidualEh::default(), alloc);
+        let mut node_eh = guard_filled(raw_nodes.len(), ResidualEh::default(), grant);
         for i in (1..raw_nodes.len()).rev() {
             if !*alive.get(i).ok_or_else(invalid)? {
                 continue;
@@ -1683,7 +1689,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
                 }
             }
             if needs_eh_prune {
-                let cleanup = cleanup_blocks(node.view, alloc)?;
+                let cleanup = cleanup_blocks(node.view, grant)?;
                 let eh = residual_eh_with(node.view, i_u32, &raw_children, &node_eh, &cleanup);
                 *node_eh.get_mut(i).ok_or_else(invalid)? = eh;
                 if matches!(node.invoke_unwind_kind, Some(BlockKind::Catch | BlockKind::Terminate))
@@ -1704,7 +1710,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
         }
         // Propagate dead parents downward.
         for i in 1..raw_nodes.len() {
-            let parent = raw_nodes.get(i).ok_or_else(invalid)?.parent as usize;
+            let parent = index(raw_nodes.get(i).ok_or_else(invalid)?.parent);
             let parent_alive = *alive.get(parent).ok_or_else(invalid)?;
             *alive.get_mut(i).ok_or_else(invalid)? &= parent_alive;
         }
@@ -1712,14 +1718,14 @@ fn plan_guided<'v, A: Allocator + Copy>(
 
     // Canonicalize surviving nodes into DFS preorder (children sorted by `site` ascending)
     // so `emit` visits every frame in exact layout order.
-    let mut adj: OwnVec<OwnVec<(usize, u32), A>, A> = OwnVec::with_capacity_in(raw_nodes.len(), *alloc);
+    let mut adj = scratch_vec::<GuardedVec<'_, (usize, u32)>>(raw_nodes.len(), grant);
     for _ in 0..raw_nodes.len() {
-        adj.push(OwnVec::new_in(*alloc));
+        adj.push(guard_vec(cap::Vec::new(), grant));
     }
     for i in 1..raw_nodes.len() {
         if *alive.get(i).ok_or_else(invalid)? {
             let node = raw_nodes.get(i).ok_or_else(invalid)?;
-            adj.get_mut(node.parent as usize).ok_or_else(invalid)?
+            adj.get_mut(index(node.parent)).ok_or_else(invalid)?
                 .push((node.site, row(i, "inlined bodies")?));
         }
     }
@@ -1727,21 +1733,21 @@ fn plan_guided<'v, A: Allocator + Copy>(
         list.sort_unstable_by_key(|&(site, _)| site);
     }
 
-    let mut ordered = Vec::with_capacity_in(raw_nodes.len(), *alloc);
+    let mut ordered = scratch_vec(raw_nodes.len(), grant);
     let mut children: Map<(u32, usize), u32, FixedState, A> = new_map(alloc);
-    let mut stack: OwnVec<(u32, u32), A> = OwnVec::with_capacity_in(raw_nodes.len(), *alloc);
+    let mut stack = scratch_vec::<(u32, u32)>(raw_nodes.len(), grant);
     // Stack holds `(raw_idx, new_parent_idx)`.
     stack.push((0, NONE));
     while let Some((raw_idx, new_parent)) = stack.pop() {
         let new_idx = row(ordered.len(), "inlined bodies")?;
-        let mut node = *raw_nodes.get(raw_idx as usize).ok_or_else(invalid)?;
+        let mut node = *raw_nodes.get(index(raw_idx)).ok_or_else(invalid)?;
         node.parent = new_parent;
         ordered.push(node);
         if new_parent != NONE {
             children.insert((new_parent, node.site), new_idx);
         }
         // Push children in reverse site order so pop yields ascending site order (DFS preorder).
-        for &(_, child_raw) in adj.get(raw_idx as usize).ok_or_else(invalid)?.iter().rev() {
+        for &(_, child_raw) in adj.get(index(raw_idx)).ok_or_else(invalid)?.iter().rev() {
             stack.push((child_raw, new_idx));
         }
     }
@@ -1777,16 +1783,16 @@ struct Fixup {
 }
 
 /// One node as the output has it. Frame `k` is node `k`.
-struct Frame<A: Allocator> {
+struct Frame<'a> {
     /// Whether this is the root, whose tables are the output's.
     root: bool,
     /// Per value of the body: its value here.
-    values: OwnVec<u32, A>,
+    values: GuardedVec<'a, u32>,
     /// Per block of the body: its block here.
-    blocks: OwnVec<u32, A>,
+    blocks: GuardedVec<'a, u32>,
     /// Per landing block split for inlined `Op::Resume` jumps: its `BlockKind::Cold` body block
     /// (empty when no `Op::Resume` targets any landing pad in this frame).
-    resume_bodies: OwnVec<u32, A>,
+    resume_bodies: GuardedVec<'a, u32>,
     /// The block the body's returns jump to.
     cont: u32,
     /// Continuation block parameters created for multi-return callees (`rets.len() >= 2`).
@@ -1798,9 +1804,9 @@ struct Frame<A: Allocator> {
     range_off: u32,
     mem_off: u32,
     /// Per row of the body's tables: its row here, [`NONE`] until first named.
-    refs: OwnVec<u32, A>,
-    sigs: OwnVec<u32, A>,
-    intrinsics: OwnVec<u32, A>,
+    refs: GuardedVec<'a, u32>,
+    sigs: GuardedVec<'a, u32>,
+    intrinsics: GuardedVec<'a, u32>,
 }
 
 /// Where the emission is in one frame: its body's block and next instruction.
@@ -1853,25 +1859,25 @@ fn resolve_semantic_target(
     None
 }
 
-struct Emit<'p, 'v, 'b, A: Allocator + Copy> {
+struct Emit<'a, 'p, 'v, 'b, A: Allocator + Copy> {
     nodes: &'p [Node<'v>],
     children: &'p Map<(u32, usize), u32, FixedState, A>,
     bodies: &'b dyn Bodies,
     allow_external_refs: bool,
     out: Func<A>,
-    frames: Vec<Frame<A>, A>,
+    frames: GuardedVec<'a, Frame<'a>>,
     /// Per frame: cleanup/terminate-reachable block flags (empty if the body has no cleanup blocks).
-    frame_cleanup: OwnVec<OwnVec<bool, A>, A>,
+    frame_cleanup: GuardedVec<'a, GuardedVec<'a, bool>>,
     /// Per frame: enclosing unwind landing pad inherited from an ancestor `Op::Invoke` site.
-    frame_unwind: OwnVec<Option<UnwindTarget>, A>,
+    frame_unwind: GuardedVec<'a, Option<UnwindTarget>>,
     /// `(frame, block)` landing pads that must be split into `(landing -> Jump(cold_body))`
     /// because an inlined callee's `Op::Resume` jumps into them.
     needs_resume_body: Map<(u32, u32), (), FixedState, A>,
     /// Per frame: whether `needs_resume_body` names at least one landing block in that frame.
-    frame_needs_resume_body: OwnVec<bool, A>,
-    fixups: Vec<Fixup, A>,
+    frame_needs_resume_body: GuardedVec<'a, bool>,
+    fixups: GuardedVec<'a, Fixup>,
     /// Deferred `Op::Project(spliced_multi_ret_call, k)` aliases: `(frame, proj_inst, child_frame, ret_idx)`.
-    project_aliases: OwnVec<(u32, usize, u32, u8), A>,
+    project_aliases: GuardedVec<'a, (u32, usize, u32, u8)>,
     /// O(1) interning tables for merged columns.
     compound_rows: Map<u64, u32, FixedState, A>,
     fact_rows: Map<ParamFactsRec, u32, FixedState, A>,
@@ -1888,7 +1894,7 @@ struct Emit<'p, 'v, 'b, A: Allocator + Copy> {
     imported_refs: Vec<ImportedRef, A>,
     /// Whether the output's spans have scopes: as the root's do (all or none).
     scoped: bool,
-    alloc: A,
+    grant: Alloc<'a>,
 }
 
 /// Keep the last appended index strictly below the reserved NONE sentinel.
@@ -1910,14 +1916,14 @@ fn missing(inst: usize, what: &'static str) -> InlineError {
 }
 
 fn segment<T>(column: &[T], first: u32, len: usize) -> Option<&[T]> {
-    column.get(first as usize..)?.get(..len)
+    column.get(index(first)..)?.get(..len)
 }
 
-impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
     fn seed_interners(&mut self) -> Result<(), InlineError> {
         let out = &self.out;
         for (i, rec) in out.compounds.iter().enumerate() {
-            let members = segment(&out.compound_tys, rec.first, rec.len as usize).ok_or(missing(0, "invalid compound_tys range"))?;
+            let members = segment(&out.compound_tys, rec.first, index(rec.len)).ok_or(missing(0, "invalid compound_tys range"))?;
             self.compound_rows.entry(hash_val(members)).or_insert(row(i, "compounds")?);
         }
         for (i, &rec) in out.param_facts.iter().enumerate() {
@@ -1930,23 +1936,23 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             self.sig_rows.entry(h).or_insert(row(i, "sigs")?);
         }
         for (i, rec) in out.intrinsics.iter().enumerate() {
-            let name = segment(&out.names, rec.name_first, rec.name_len as usize).ok_or(missing(0, "invalid names range"))?;
+            let name = segment(&out.names, rec.name_first, index(rec.name_len)).ok_or(missing(0, "invalid names range"))?;
             let h = hash_val((rec.sig, name));
             self.intrinsic_rows.entry(h).or_insert(row(i, "intrinsics")?);
         }
         let root_id = self.nodes.first().ok_or(missing(0, "missing root"))?.id;
         for (i, rec) in out.refs.iter().enumerate() {
             if let Some(kind) = RefKind::from_word(rec.kind) {
-                let k_idx = kind as usize;
+                let k_idx = index(rec.kind);
                 let next = rec.place.saturating_add(1);
                 let slot = self.next_place.get_mut(k_idx).ok_or(missing(0, "unknown reference kind"))?;
                 *slot = (*slot).max(next);
                 if kind == RefKind::Data {
-                    if let Some(data) = out.datas.get(rec.place as usize)
+                    if let Some(data) = out.datas.get(index(rec.place))
                         .filter(|data| data.relocs_len == 0 && data.positions_len == 0)
                     {
                         let bytes =
-                            segment(&out.data_bytes, data.bytes_first, data.bytes_len as usize).ok_or(missing(0, "invalid data_bytes range"))?;
+                            segment(&out.data_bytes, data.bytes_first, index(data.bytes_len)).ok_or(missing(0, "invalid data_bytes range"))?;
                         let h = hash_val((data.align, bytes));
                         self.plain_data_ref_rows.entry(h).or_insert(row(i, "refs")?);
                     }
@@ -1989,7 +1995,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
     }
 
     fn loc(&self, frame: u32, loc: u32) -> Result<u32, InlineError> {
-        let frame = self.frames.get(frame as usize).ok_or(missing(0, "missing location frame"))?;
+        let frame = self.frames.get(index(frame)).ok_or(missing(0, "missing location frame"))?;
         if loc == 0 || frame.drop_locs {
             return Ok(0);
         }
@@ -1997,7 +2003,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
     }
 
     fn attrs(&self, frame: u32, attrs: u32) -> Result<u32, InlineError> {
-        let frame = self.frames.get(frame as usize).ok_or(missing(0, "missing attributes frame"))?;
+        let frame = self.frames.get(index(frame)).ok_or(missing(0, "missing attributes frame"))?;
         if attrs == 0 {
             return Ok(0);
         }
@@ -2005,7 +2011,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
     }
 
     fn slot(&self, frame: u32, slot: u32) -> Result<u32, InlineError> {
-        let frame = self.frames.get(frame as usize).ok_or(missing(0, "missing slot frame"))?;
+        let frame = self.frames.get(index(frame)).ok_or(missing(0, "missing slot frame"))?;
         slot.checked_add(frame.slot_off).ok_or(too_large("slots"))
     }
 
@@ -2015,18 +2021,18 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let Some(compound) = ty.compound_row() else {
             return Ok(ty);
         };
-        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
+        if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(ty);
         }
-        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
-        let rec = *view.compounds.get(compound as usize).ok_or(missing(0, "missing compounds row"))?;
-        let members = segment(view.compound_tys, rec.first, rec.len as usize).ok_or(missing(0, "invalid compound_tys range"))?;
+        let view = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view;
+        let rec = *view.compounds.get(index(compound)).ok_or(missing(0, "missing compounds row"))?;
+        let members = segment(view.compound_tys, rec.first, index(rec.len)).ok_or(missing(0, "invalid compound_tys range"))?;
         let rows = row(self.out.compounds.len(), "compounds")?;
         let hash = hash_val(members);
         let out = &mut self.out;
         let at = match intern(&mut self.compound_rows, hash, rows, |r| {
-            let Some(it) = out.compounds.get(r as usize) else { return false };
-            segment(&out.compound_tys, it.first, it.len as usize) == Some(members)
+            let Some(it) = out.compounds.get(index(r)) else { return false };
+            segment(&out.compound_tys, it.first, index(it.len)) == Some(members)
         }) {
             Ok(at) => at,
             Err(at) => {
@@ -2045,9 +2051,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         if facts == 0 {
             return Ok(0);
         }
-        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
-        let mut rec = *view.param_facts.get(facts as usize - 1).ok_or(missing(0, "missing param_facts row"))?;
-        rec.range = remap_range(rec.range, self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.range_off)?;
+        let view = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view;
+        let mut rec = *view.param_facts.get(index(facts) - 1).ok_or(missing(0, "missing param_facts row"))?;
+        rec.range = remap_range(rec.range, self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.range_off)?;
         let at = match self.fact_rows.get(&rec) {
             Some(&at) => at,
             None => {
@@ -2062,19 +2068,19 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
     /// A signature of frame `frame`'s body, as the output names it: found in O(1) or appended.
     fn sig(&mut self, frame: u32, sig: u32) -> Result<u32, InlineError> {
-        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
+        if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(sig);
         }
-        let cached = *self.frames.get(frame as usize)
-            .and_then(|f| f.sigs.get(sig as usize)).ok_or(missing(0, "invalid frame sigs row"))?;
+        let cached = *self.frames.get(index(frame))
+            .and_then(|f| f.sigs.get(index(sig))).ok_or(missing(0, "invalid frame sigs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
-        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
-        let rec = *view.sigs.get(sig as usize).ok_or(missing(0, "missing sigs row"))?;
+        let view = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view;
+        let rec = *view.sigs.get(index(sig)).ok_or(missing(0, "missing sigs row"))?;
         let len = usize::from(rec.params) + usize::from(rec.rets);
         let source = segment(view.sig_params, rec.first, len).ok_or(missing(0, "invalid sig_params range"))?;
-        let mut params: OwnVec<ParamRec, A> = OwnVec::with_capacity_in(len, self.alloc);
+        let mut params = scratch_vec(len, self.grant);
         for param in source {
             let mut param = *param;
             param.ty = self.ty(frame, Ty(param.ty))?.0;
@@ -2085,7 +2091,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let hash = hash_val((rec.conv, rec.bits, rec.params, rec.rets, params.as_slice()));
         let out = &mut self.out;
         let at = match intern(&mut self.sig_rows, hash, rows, |r| {
-            let Some(it) = out.sigs.get(r as usize) else { return false };
+            let Some(it) = out.sigs.get(index(r)) else { return false };
             it.conv == rec.conv
                 && it.bits == rec.bits
                 && it.params == rec.params
@@ -2101,31 +2107,31 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 at
             }
         };
-        *self.frames.get_mut(frame as usize)
-            .and_then(|f| f.sigs.get_mut(sig as usize)).ok_or(missing(0, "invalid frame sigs row"))? = at;
+        *self.frames.get_mut(index(frame))
+            .and_then(|f| f.sigs.get_mut(index(sig))).ok_or(missing(0, "invalid frame sigs row"))? = at;
         Ok(at)
     }
 
     /// An intrinsic of frame `frame`'s body, as the output names it: found in O(1) or appended.
     fn intrinsic(&mut self, frame: u32, intrinsic: u32) -> Result<u32, InlineError> {
-        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
+        if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(intrinsic);
         }
-        let cached = *self.frames.get(frame as usize)
-            .and_then(|f| f.intrinsics.get(intrinsic as usize)).ok_or(missing(0, "invalid frame intrinsics row"))?;
+        let cached = *self.frames.get(index(frame))
+            .and_then(|f| f.intrinsics.get(index(intrinsic))).ok_or(missing(0, "invalid frame intrinsics row"))?;
         if cached != NONE {
             return Ok(cached);
         }
-        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
-        let rec = *view.intrinsics.get(intrinsic as usize).ok_or(missing(0, "missing intrinsics row"))?;
+        let view = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view;
+        let rec = *view.intrinsics.get(index(intrinsic)).ok_or(missing(0, "missing intrinsics row"))?;
         let name = view.intrinsic_name(IntrinsicId(intrinsic));
         let sig = self.sig(frame, rec.sig)?;
         let rows = row(self.out.intrinsics.len(), "intrinsics")?;
         let hash = hash_val((sig, name));
         let out = &mut self.out;
         let at = match intern(&mut self.intrinsic_rows, hash, rows, |r| {
-            let Some(it) = out.intrinsics.get(r as usize) else { return false };
-            it.sig == sig && segment(&out.names, it.name_first, it.name_len as usize) == Some(name)
+            let Some(it) = out.intrinsics.get(index(r)) else { return false };
+            it.sig == sig && segment(&out.names, it.name_first, index(it.name_len)) == Some(name)
         }) {
             Ok(at) => at,
             Err(at) => {
@@ -2136,8 +2142,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 at
             }
         };
-        *self.frames.get_mut(frame as usize)
-            .and_then(|f| f.intrinsics.get_mut(intrinsic as usize)).ok_or(missing(0, "invalid frame intrinsics row"))? = at;
+        *self.frames.get_mut(index(frame))
+            .and_then(|f| f.intrinsics.get_mut(index(intrinsic))).ok_or(missing(0, "invalid frame intrinsics row"))? = at;
         Ok(at)
     }
 
@@ -2149,17 +2155,17 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         frame: u32,
         reference: u32,
         inst: usize,
-        reloc_work: &mut OwnVec<(usize, u32), A>,
+        reloc_work: &mut GuardedVec<'_, (usize, u32)>,
     ) -> Result<u32, InlineError> {
-        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
+        if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(reference);
         }
-        let cached = *self.frames.get(frame as usize)
-            .and_then(|f| f.refs.get(reference as usize)).ok_or(missing(0, "invalid frame refs row"))?;
+        let cached = *self.frames.get(index(frame))
+            .and_then(|f| f.refs.get(index(reference))).ok_or(missing(0, "invalid frame refs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
-        let node = *self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?;
+        let node = *self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?;
         let view = node.view;
         let rec = view.reference(RefId(reference));
         let Some(kind) = RefKind::from_word(rec.kind) else {
@@ -2168,20 +2174,20 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
         if kind == RefKind::Data {
             let place = rec.place;
-            let data = *view.datas.get(place as usize).ok_or(missing(0, "missing data row"))?;
+            let data = *view.datas.get(index(place)).ok_or(missing(0, "missing data row"))?;
             let bytes = view.data_bytes_of(DataId(place));
             if data.relocs_len == 0 && data.positions_len == 0 {
                 let rows = row(self.out.refs.len(), "refs")?;
                 let hash = hash_val((data.align, bytes));
                 let out = &mut self.out;
                 let at = match intern(&mut self.plain_data_ref_rows, hash, rows, |r| {
-                    let Some(it) = out.refs.get(r as usize) else { return false };
-                    it.kind == RefKind::Data as u32
-                        && out.datas.get(it.place as usize).is_some_and(|have| {
+                    let Some(it) = out.refs.get(index(r)) else { return false };
+                    it.kind == RefKind::Data.to_word()
+                        && out.datas.get(index(it.place)).is_some_and(|have| {
                             have.relocs_len == 0
                                 && have.positions_len == 0
                                 && have.align == data.align
-                                && segment(&out.data_bytes, have.bytes_first, have.bytes_len as usize) == Some(bytes)
+                                && segment(&out.data_bytes, have.bytes_first, index(have.bytes_len)) == Some(bytes)
                         })
                 }) {
                     Ok(at) => at,
@@ -2201,12 +2207,12 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                             positions_len: 0,
                         });
                         out.data_bytes.extend_from_slice(bytes);
-                        out.refs.push(RefRec { place: new_place, kind: RefKind::Data as u32 });
+                        out.refs.push(RefRec { place: new_place, kind: RefKind::Data.to_word() });
                         at
                     }
                 };
-                *self.frames.get_mut(frame as usize)
-                    .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = at;
+                *self.frames.get_mut(index(frame))
+                    .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
                 return Ok(at);
             }
 
@@ -2244,9 +2250,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             }
             self.out.data_positions.extend_from_slice(positions);
             let at = append_offset(self.out.refs.len(), 1, "refs")?;
-            self.out.refs.push(RefRec { place: new_place, kind: RefKind::Data as u32 });
-            *self.frames.get_mut(frame as usize)
-                .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = at;
+            self.out.refs.push(RefRec { place: new_place, kind: RefKind::Data.to_word() });
+            *self.frames.get_mut(index(frame))
+                .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
             return Ok(at);
         }
 
@@ -2261,18 +2267,18 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let source_ref = RefId(reference);
         let semantic = resolve_semantic_target(self.bodies, node.id, source_ref, kind);
         if let Some(&existing) = semantic.and_then(|target| self.target_ref_rows.get(&(rec.kind, target))) {
-            *self.frames.get_mut(frame as usize)
-                .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = existing;
+            *self.frames.get_mut(index(frame))
+                .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = existing;
             return Ok(existing);
         }
         if let Some(&existing) = self.source_ref_rows.get(&(node.id, source_ref)) {
-            *self.frames.get_mut(frame as usize)
-                .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = existing;
+            *self.frames.get_mut(index(frame))
+                .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = existing;
             return Ok(existing);
         }
 
         // Allocate a fresh collision-free `place` in the caller's namespace for this kind.
-        let k_idx = kind as usize;
+        let k_idx = index(rec.kind);
         let next = self.next_place.get_mut(k_idx).ok_or(missing(inst, "unknown reference kind"))?;
         let new_place = *next;
         *next = new_place
@@ -2291,23 +2297,23 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             self.target_ref_rows.insert((rec.kind, target), at);
         }
         self.source_ref_rows.insert((node.id, source_ref), at);
-        *self.frames.get_mut(frame as usize)
-            .and_then(|f| f.refs.get_mut(reference as usize)).ok_or(missing(0, "invalid frame refs row"))? = at;
+        *self.frames.get_mut(index(frame))
+            .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
         Ok(at)
     }
 
     /// A reference of frame `frame`'s body named at its instruction `inst`, as the output
     /// names it.
     fn reference(&mut self, frame: u32, reference: u32, inst: usize) -> Result<u32, InlineError> {
-        if self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
+        if self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
             return Ok(reference);
         }
-        let cached = *self.frames.get(frame as usize)
-            .and_then(|f| f.refs.get(reference as usize)).ok_or(missing(0, "invalid frame refs row"))?;
+        let cached = *self.frames.get(index(frame))
+            .and_then(|f| f.refs.get(index(reference))).ok_or(missing(0, "invalid frame refs row"))?;
         if cached != NONE {
             return Ok(cached);
         }
-        let mut reloc_work: OwnVec<(usize, u32), A> = OwnVec::new_in(self.alloc);
+        let mut reloc_work = guard_vec(cap::Vec::new(), self.grant);
         let top = self.resolve_ref_step(frame, reference, inst, &mut reloc_work)?;
         let mut cursor = 0;
         while let Some(&(out_reloc_idx, callee_target)) = reloc_work.get(cursor) {
@@ -2331,7 +2337,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
     /// Appends each operand as the output names it. The mirror of [`walk`].
     fn rewrite(&mut self, frame: u32, inst: usize, words: &[u32], fields: &[Field], ty: Ty) -> Result<(), InlineError> {
-        let tys = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view.tys;
+        let tys = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view.tys;
         let mut words = words.iter();
         let end = || missing(inst, "truncated instruction operands");
         let mut scrutinee = None;
@@ -2360,7 +2366,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                     self.out.extra.push(intrinsic);
                 }
                 Field::Asm => {
-                    if !self.frames.get(frame as usize).ok_or(missing(0, "missing inline frame"))?.root {
+                    if !self.frames.get(index(frame)).ok_or(missing(0, "missing inline frame"))?.root {
                         return Err(InlineError::Refused { inst, what: "an `asm!` block in a spliced body" });
                     }
                     self.out.extra.push(*words.next().ok_or_else(end)?);
@@ -2391,7 +2397,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 }
                 Field::Cases => {
                     let value = scrutinee.ok_or(missing(inst, "missing switch scrutinee"))?;
-                    let width = Ty(*tys.get(value as usize).ok_or(missing(inst, "missing switch type"))?).const_words();
+                    let width = Ty(*tys.get(index(value)).ok_or(missing(inst, "missing switch type"))?).const_words();
                     let n = *words.next().ok_or_else(end)?;
                     self.out.extra.push(n);
                     for _ in 0..n {
@@ -2408,7 +2414,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
     /// Copies frame `frame`'s instruction `at`, its operands as the output names them.
     fn copy(&mut self, frame: u32, at: usize) -> Result<(), InlineError> {
-        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let view = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view;
         let op = view.checked_op(at).ok_or(missing(at, "invalid instruction opcode"))?;
         let original = Ty(*view.tys.get(at).ok_or(missing(at, "missing instruction type"))?);
         let raw = *view.data.get(at).ok_or(missing(at, "missing instruction data"))?;
@@ -2431,7 +2437,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             ) => return Err(InlineError::Refused { inst: at, what: "an unsupported inline operand layout" }),
             Layout::Extra(fields) => {
                 let start = row(self.out.extra.len(), "extra")?;
-                let words: &[u32] = view.extra.get(raw as usize..).ok_or(missing(at, "invalid operand offset"))?;
+                let words: &[u32] = view.extra.get(index(raw)..).ok_or(missing(at, "invalid operand offset"))?;
                 self.rewrite(frame, at, words, fields, original)?;
                 start
             }
@@ -2439,7 +2445,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         let attrs = self.attrs(frame, *view.attrs.get(at).ok_or(missing(at, "missing instruction attrs"))?)?;
         let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
         let made = self.raw(op, *view.flags.get(at).ok_or(missing(at, "missing instruction flags"))?, ty, data, attrs, loc)?;
-        *self.frames.get_mut(frame as usize)
+        *self.frames.get_mut(index(frame))
             .and_then(|f| f.values.get_mut(at)).ok_or(missing(0, "invalid frame values row"))? = made;
         Ok(())
     }
@@ -2629,9 +2635,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
     /// Frame `child`, its body's tables appended to the output's.
     fn make_frame(&mut self, child: u32) -> Result<(), InlineError> {
-        let node = *self.nodes.get(child as usize).ok_or(missing(0, "missing inline node"))?;
+        let node = *self.nodes.get(index(child)).ok_or(missing(0, "missing inline node"))?;
         let view = node.view;
-        let parent = self.nodes.get(node.parent as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let parent = self.nodes.get(index(node.parent)).ok_or(missing(0, "missing inline node"))?.view;
         let call_loc = *parent.locs.get(node.site).ok_or(missing(node.site, "missing call location"))?;
         let call_loc = self.loc(node.parent, call_loc)?;
         let out = &mut self.out;
@@ -2703,20 +2709,20 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 what: "a site the emission reached out of the plan's order",
             });
         }
-        let alloc = &self.alloc;
+        let grant = self.grant;
         let needs_rb = usize::try_from(child)
             .ok()
             .and_then(|ci| self.frame_needs_resume_body.get(ci).copied())
             .unwrap_or(false);
         let resume_bodies = if needs_rb {
-            own_filled(view.blocks(), NONE, alloc)
+            guard_filled(view.blocks(), NONE, grant)
         } else {
-            OwnVec::new_in(*alloc)
+            guard_vec(cap::Vec::new(), grant)
         };
         self.frames.push(Frame {
             root: false,
-            values: own_filled(view.len(), NONE, alloc),
-            blocks: own_filled(view.blocks(), NONE, alloc),
+            values: guard_filled(view.len(), NONE, grant),
+            blocks: guard_filled(view.blocks(), NONE, grant),
             resume_bodies,
             cont: NONE,
             cont_params: [NONE; MAX_MULTI_RET],
@@ -2725,9 +2731,9 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             span_off,
             range_off,
             mem_off,
-            refs: own_filled(view.refs.len(), NONE, alloc),
-            sigs: own_filled(view.sigs.len(), NONE, alloc),
-            intrinsics: own_filled(view.intrinsics.len(), NONE, alloc),
+            refs: guard_filled(view.refs.len(), NONE, grant),
+            sigs: guard_filled(view.sigs.len(), NONE, grant),
+            intrinsics: guard_filled(view.intrinsics.len(), NONE, grant),
         });
         Ok(())
     }
@@ -2766,7 +2772,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             return Err(InlineError::Refused { inst: at, what: "a spliced site that is not a call or invoke" });
         };
         let loc = self.loc(frame, *view.locs.get(at).ok_or(missing(at, "missing instruction locs"))?)?;
-        let body = self.nodes.get(child as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let body = self.nodes.get(index(child)).ok_or(missing(0, "missing inline node"))?.view;
         let sig = body.sig(SigId(body.head.sig));
         // Byval parameters name independent objects even when two arguments
         // alias. Materialize every copy before executing any callee code.
@@ -2777,7 +2783,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             let facts = body.facts(param).ok_or(InlineError::Refused { inst: at, what: "missing byval layout" })?;
             let slot = append_offset(self.out.slots.len(), 1, "slots")?;
             self.out.slots.push(crate::func::SlotRec {
-                size: facts.size, align: facts.align, kind: crate::func::SlotKind::Temp as u8, pad: [0; 2],
+                size: facts.size, align: facts.align, kind: crate::func::SlotKind::Temp.to_byte(), pad: [0; 2],
             });
             let ptr = self.raw(Op::SlotAddr, 0, Ty::PTR, slot, 0, loc)?;
             let len_ty = if body.head.ptr_bits == 64 { Ty::I64 } else { Ty::I32 };
@@ -2787,7 +2793,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
             self.fix_extra(frame, Fix::Value, *cs.args.get(k).ok_or(missing(at, "missing byval argument"))?)?;
             self.out.extra.push(len);
             self.raw(Op::Memcpy, 0, Ty::NONE, copy, 0, loc)?;
-            *self.frames.get_mut(child as usize)
+            *self.frames.get_mut(index(child))
                 .and_then(|f| f.values.get_mut(k)).ok_or(missing(0, "invalid frame values row"))? = ptr;
         }
         let start = row(self.out.extra.len(), "extra")?;
@@ -2795,16 +2801,16 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
         self.out.extra.push(0);
         self.raw(Op::Jump, 0, Ty::NONE, start, 0, loc)?;
         let entry = self.begin(body.block_kind(Block(0)))?;
-        *self.frames.get_mut(child as usize)
+        *self.frames.get_mut(index(child))
             .and_then(|f| f.blocks.get_mut(0)).ok_or(missing(0, "invalid frame blocks row"))? = entry;
         // A loop can execute this splice again after SlotDead. Restore the
         // fresh frame's implicit entry lifetime before any callee access.
         if !body.slots.is_empty() && body.ops.contains(&Op::SlotDead.to_byte()) {
-            let mut reopened = own_filled(body.slots.len(), false, &self.alloc);
+            let mut reopened = guard_filled(body.slots.len(), false, self.grant);
             for inst in 0..body.len() {
                 if body.op(inst) == Op::SlotDead {
                     let slot = *body.data.get(inst).ok_or(missing(inst, "missing dead slot"))?;
-                    let live = reopened.get_mut(slot as usize).ok_or(missing(inst, "invalid dead slot"))?;
+                    let live = reopened.get_mut(index(slot)).ok_or(missing(inst, "invalid dead slot"))?;
                     if !*live {
                         *live = true;
                         let cloned = self.slot(child, slot)?;
@@ -2818,11 +2824,11 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
 
     /// Frame `frame`'s `return` at `at`: a jump to its continuation.
     fn ret(&mut self, frame: u32, at: usize) -> Result<(), InlineError> {
-        let view = self.nodes.get(frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let view = self.nodes.get(index(frame)).ok_or(missing(0, "missing inline node"))?.view;
         let data = *view.data.get(at).ok_or(missing(at, "missing return data"))?;
-        let words = view.extra.get(data as usize..).ok_or(missing(at, "invalid return offset"))?;
+        let words = view.extra.get(index(data)..).ok_or(missing(at, "invalid return offset"))?;
         let (&count, values) = words.split_first().ok_or(missing(at, "missing return count"))?;
-        let values = values.get(..count as usize).ok_or(missing(at, "truncated return values"))?;
+        let values = values.get(..index(count)).ok_or(missing(at, "truncated return values"))?;
         let start = row(self.out.extra.len(), "extra")?;
         self.fix_extra(frame, Fix::Cont, 0)?;
         self.out.extra.push(count);
@@ -2908,6 +2914,8 @@ fn emit<A: Allocator + Copy>(
     if nodes.len() == 1 {
         return Ok((view.to_func_in(*alloc), Vec::new_in(*alloc)));
     }
+    let scratch = Erased::new(alloc);
+    let grant = scratch.handle();
     let mut out = view.to_func_in(*alloc);
     out.ops.clear();
     out.flags.clear();
@@ -2920,15 +2928,15 @@ fn emit<A: Allocator + Copy>(
     out.block_kinds.clear();
     // Precompute per-frame cleanup-path masks, inherited unwind landing pads, and which landing
     // pads require a split `BlockKind::Cold` body block for inlined `Op::Resume` jumps.
-    let mut frame_cleanup: OwnVec<OwnVec<bool, A>, A> = OwnVec::with_capacity_in(nodes.len(), *alloc);
+    let mut frame_cleanup = scratch_vec(nodes.len(), grant);
     for node in nodes {
-        frame_cleanup.push(cleanup_blocks(node.view, alloc)?);
+        frame_cleanup.push(cleanup_blocks(node.view, grant)?);
     }
-    let mut frame_unwind: OwnVec<Option<UnwindTarget>, A> = OwnVec::with_capacity_in(nodes.len(), *alloc);
+    let mut frame_unwind = scratch_vec::<Option<UnwindTarget>>(nodes.len(), grant);
     frame_unwind.push(None);
     for node in nodes.iter().skip(1) {
         let p = node.parent;
-        let p_idx = usize::try_from(p).map_err(|_| too_large("parent frame"))?;
+        let Ok(p_idx) = usize::try_from(p) else { return Err(too_large("parent frame")) };
         let ut = if node.is_invoke {
             let parent_view = nodes.get(p_idx).map(|n| n.view);
             parent_view
@@ -2943,7 +2951,7 @@ fn emit<A: Allocator + Copy>(
         frame_unwind.push(ut);
     }
     let mut needs_resume_body: Map<(u32, u32), (), FixedState, A> = new_map(alloc);
-    let mut frame_needs_resume_body = own_filled(nodes.len(), false, alloc);
+    let mut frame_needs_resume_body = guard_filled(nodes.len(), false, grant);
     for (f_idx, node) in nodes.iter().enumerate().skip(1) {
         let Some(Some(ut)) = frame_unwind.get(f_idx).copied() else { continue };
         if (0..node.view.len()).any(|i| node.view.op(i) == Op::Resume) {
@@ -2956,9 +2964,9 @@ fn emit<A: Allocator + Copy>(
         }
     }
     let root_resume_bodies = if frame_needs_resume_body.first().copied().unwrap_or(false) {
-        own_filled(view.blocks(), NONE, alloc)
+        guard_filled(view.blocks(), NONE, grant)
     } else {
-        OwnVec::new_in(*alloc)
+        guard_vec(cap::Vec::new(), grant)
     };
 
     let mut e = Emit {
@@ -2967,13 +2975,13 @@ fn emit<A: Allocator + Copy>(
         bodies,
         allow_external_refs,
         out,
-        frames: Vec::with_capacity_in(nodes.len(), *alloc),
+        frames: scratch_vec(nodes.len(), grant),
         frame_cleanup,
         frame_unwind,
         needs_resume_body,
         frame_needs_resume_body,
-        fixups: Vec::new_in(*alloc),
-        project_aliases: OwnVec::new_in(*alloc),
+        fixups: guard_vec(cap::Vec::new(), grant),
+        project_aliases: guard_vec(cap::Vec::new(), grant),
         compound_rows: new_map(alloc),
         fact_rows: new_map(alloc),
         sig_rows: new_map(alloc),
@@ -2984,13 +2992,13 @@ fn emit<A: Allocator + Copy>(
         next_place: [0; 5],
         imported_refs: Vec::new_in(*alloc),
         scoped: !view.span_scopes.is_empty(),
-        alloc: *alloc,
+        grant,
     };
     e.seed_interners()?;
     e.frames.push(Frame {
         root: true,
-        values: own_filled(view.len(), NONE, alloc),
-        blocks: own_filled(view.blocks(), NONE, alloc),
+        values: guard_filled(view.len(), NONE, grant),
+        blocks: guard_filled(view.blocks(), NONE, grant),
         resume_bodies: root_resume_bodies,
         cont: NONE,
         cont_params: [NONE; MAX_MULTI_RET],
@@ -2999,18 +3007,18 @@ fn emit<A: Allocator + Copy>(
         span_off: 0,
         range_off: 0,
         mem_off: 0,
-        refs: OwnVec::new_in(*alloc),
-        sigs: OwnVec::new_in(*alloc),
-        intrinsics: OwnVec::new_in(*alloc),
+        refs: guard_vec(cap::Vec::new(), grant),
+        sigs: guard_vec(cap::Vec::new(), grant),
+        intrinsics: guard_vec(cap::Vec::new(), grant),
     });
-    let mut stack: OwnVec<Cursor, A> = OwnVec::new_in(*alloc);
+    let mut stack = guard_vec(cap::Vec::new(), grant);
     let at = e.body_block(0, 0)?;
     stack.push(Cursor { frame: 0, block: 0, at });
     while let Some(&cursor) = stack.last() {
-        let body = nodes.get(cursor.frame as usize).ok_or(missing(0, "missing inline node"))?.view;
+        let body = nodes.get(index(cursor.frame)).ok_or(missing(0, "missing inline node"))?.view;
         if cursor.at == body.block(Block(cursor.block)).end {
             let next = cursor.block.checked_add(1).ok_or(too_large("blocks"))?;
-            if (next as usize) < body.blocks() {
+            if index(next) < body.blocks() {
                 let at = e.body_block(cursor.frame, next)?;
                 stack.pop();
                 stack.push(Cursor { frame: cursor.frame, block: next, at });
@@ -3033,13 +3041,13 @@ fn emit<A: Allocator + Copy>(
                 // both jumps and the continuation phi. Copy wide literals through
                 // the regular operand remapper so their extra words move with them.
                 if op == Op::Call {
-                    if let Some(result) = empty_return(nodes.get(child as usize).ok_or(missing(0, "missing inline node"))?.view) {
+                    if let Some(result) = empty_return(nodes.get(index(child)).ok_or(missing(0, "missing inline node"))?.view) {
                         e.make_frame(child)?;
                         if let EmptyReturn::Constant(value) = result {
                             e.copy(child, value)?;
-                            let made = *e.frames.get(child as usize)
+                            let made = *e.frames.get(index(child))
                                 .and_then(|f| f.values.get(value)).ok_or(missing(0, "invalid frame values row"))?;
-                            *e.frames.get_mut(cursor.frame as usize)
+                            *e.frames.get_mut(index(cursor.frame))
                                 .and_then(|f| f.values.get_mut(at)).ok_or(missing(0, "invalid frame values row"))? = made;
                         }
                         continue;
@@ -3110,7 +3118,7 @@ fn emit<A: Allocator + Copy>(
     // constants directly for SROA. Resolve in parent-first order after all
     // projections, since definitions can follow their uses in layout order.
     for (child, node) in nodes.iter().enumerate().skip(1) {
-        let parent = node.parent as usize;
+        let parent = index(node.parent);
         let caller = nodes.get(parent).ok_or(missing(node.site, "missing parent node"))?;
         let site = call_site(caller.view, node.site).ok_or(InlineError::Refused {
             inst: node.site, what: "missing spliced call arguments",
@@ -3129,7 +3137,7 @@ fn emit<A: Allocator + Copy>(
                 } else {
                     arg
                 };
-                *value = *parents.get(parent).and_then(|p| p.values.get(source as usize))
+                *value = *parents.get(parent).and_then(|p| p.values.get(index(source)))
                     .ok_or(missing(node.site, "invalid argument source"))?;
             }
         }
@@ -3137,21 +3145,21 @@ fn emit<A: Allocator + Copy>(
     // Every value and block named in a copied operand becomes its number here.
     for fixup in fixups.iter() {
         let word = match fixup.in_data {
-            true => out.data.get_mut(fixup.place as usize),
-            false => out.extra.get_mut(fixup.place as usize),
-        }.ok_or(missing(fixup.place as usize, "missing fixup destination"))?;
-        let frame = frames.get(fixup.frame as usize)
-            .ok_or(missing(fixup.place as usize, "missing fixup frame"))?;
+            true => out.data.get_mut(index(fixup.place)),
+            false => out.extra.get_mut(index(fixup.place)),
+        }.ok_or(missing(index(fixup.place), "missing fixup destination"))?;
+        let frame = frames.get(index(fixup.frame))
+            .ok_or(missing(index(fixup.place), "missing fixup frame"))?;
         let to = match fixup.fix {
-            Fix::Value => frame.values.get(*word as usize).copied(),
-            Fix::Block => frame.blocks.get(*word as usize).copied(),
+            Fix::Value => frame.values.get(index(*word)).copied(),
+            Fix::Block => frame.blocks.get(index(*word)).copied(),
             Fix::Cont => Some(frame.cont),
-            Fix::ResumeBody => frame.resume_bodies.get(*word as usize).copied(),
+            Fix::ResumeBody => frame.resume_bodies.get(index(*word)).copied(),
         };
         match to {
             Some(NONE) | None => {
                 return Err(InlineError::Refused {
-                    inst: fixup.place as usize,
+                    inst: index(fixup.place),
                     what: "an operand naming a value or block of a body that the output does not make",
                 });
             }
@@ -3179,12 +3187,12 @@ mod tests {
         BodyId([tag; 32])
     }
 
-    struct LocalBank<A: Allocator> {
-        bodies: OwnVec<(BodyId, Func<A>), A>,
-        links: OwnVec<(BodyId, RefId, BodyId), A>,
+    struct LocalBank<'a> {
+        bodies: GuardedVec<'a, (BodyId, Func<Alloc<'a>>)>,
+        links: GuardedVec<'a, (BodyId, RefId, BodyId)>,
     }
 
-    impl<A: Allocator> Bodies for LocalBank<A> {
+    impl Bodies for LocalBank<'_> {
         fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
             let &(_, _, to) = self.links.iter().find(|link| link.0 == from && link.1 == reference)?;
             let (_, func) = self.bodies.iter().find(|body| body.0 == to)?;
@@ -3192,7 +3200,7 @@ mod tests {
         }
     }
 
-    fn inline_slot_write<A: Allocator + Copy>(kind: ParamKind, alloc: A) -> Func<A> {
+    fn inline_slot_write(kind: ParamKind, alloc: Alloc<'_>) -> Func<Alloc<'_>> {
         let ptr = Param {
             kind,
             facts: Facts { size: 8, align: 3, ..Facts::default() },
@@ -3238,18 +3246,18 @@ mod tests {
         b.ret(&[value]);
         let caller = b.finish_checked().expect("slot caller builds");
 
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
         bodies.push((body_id(2), callee));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), target, body_id(2)));
         let bank = LocalBank { bodies, links };
         let guided = inline_guided(
             bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
         ).expect("inline slot writer");
         assert_eq!(guided.read[..], [body_id(2)]);
-        assert!(!guided.func.ops.contains(&(Op::Call as u8)));
-        assert_eq!(guided.func.ops.contains(&(Op::Memcpy as u8)), byval);
+        assert!(!guided.func.ops.contains(&Op::Call.to_byte()));
+        assert_eq!(guided.func.ops.contains(&Op::Memcpy.to_byte()), byval);
         verify::verify_in(guided.func.view(), alloc).expect("inlined slot write verifies");
         guided.func
     }
@@ -3261,7 +3269,7 @@ mod tests {
         let out = inline_slot_write(ParamKind::Sret, alloc);
         let scalar = crate::simplify::memssa::scalarize_small_memops(out.view(), alloc)
             .expect("scalarization succeeds").expect("the caller's constant copy length is visible");
-        assert!(!scalar.ops.contains(&(Op::Memmove as u8)));
+        assert!(!scalar.ops.contains(&Op::Memmove.to_byte()));
         let promoted = crate::simplify::scalar_replace(scalar.view(), alloc).expect("SROA succeeds");
         verify::verify_in(promoted.view(), alloc).expect("promoted return verifies");
         assert!(promoted.view().slots.is_empty());
@@ -3279,8 +3287,8 @@ mod tests {
         assert!(matches!(outcome, Outcome::Returned(values) if values[..] == [Val::Int(14)]));
         let scalar = crate::simplify::memssa::scalarize_small_memops(out.view(), alloc)
             .expect("scalarization succeeds").expect("both constant copies scalarize");
-        assert!(!scalar.ops.contains(&(Op::Memcpy as u8)));
-        assert!(!scalar.ops.contains(&(Op::Memmove as u8)));
+        assert!(!scalar.ops.contains(&Op::Memcpy.to_byte()));
+        assert!(!scalar.ops.contains(&Op::Memmove.to_byte()));
         let promoted = crate::simplify::scalar_replace(scalar.view(), alloc).expect("SROA succeeds");
         verify::verify_in(promoted.view(), alloc).expect("promoted byval verifies");
         assert!(promoted.view().slots.is_empty());
@@ -3326,10 +3334,10 @@ mod tests {
             let _call = b.call(Flags::NONE, target, call_sig, &[src]);
             b.ret(&[]);
             let caller = b.finish_checked().expect("memory caller builds");
-            let mut bodies = OwnVec::new_in(alloc);
+            let mut bodies = guard_vec(cap::Vec::new(), alloc);
             bodies.push((body_id(1), caller));
             bodies.push((body_id(2), callee));
-            let mut links = OwnVec::new_in(alloc);
+            let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
             let guided = inline_guided(
@@ -3337,8 +3345,8 @@ mod tests {
             ).expect("memory call plan");
             let out = guided.func.view();
             verify::verify_in(out, alloc).expect("memory call verifies");
-            assert_eq!(out.ops.contains(&(Op::Call as u8)), !expected);
-            assert_eq!(out.ops.contains(&(Op::Memcpy as u8)), expected);
+            assert_eq!(out.ops.contains(&Op::Call.to_byte()), !expected);
+            assert_eq!(out.ops.contains(&Op::Memcpy.to_byte()), expected);
             assert_eq!(out.slots.len(), usize::from(expected));
             if expected {
                 assert_eq!((out.slots[0].size, out.slots[0].align), (size, align));
@@ -3432,11 +3440,11 @@ mod tests {
             b.ret(&[sum]);
             b.finish_checked().expect("outer wrapper builds")
         };
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
         bodies.push((body_id(2), wide_wrap));
         bodies.push((body_id(3), outer));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         links.push((body_id(3), RefId(0), body_id(1)));
         let bank = LocalBank { bodies, links };
@@ -3597,12 +3605,12 @@ mod tests {
             b.finish_checked().expect("invoke_caller builds")
         };
 
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
         bodies.push((body_id(2), min_fn));
         bodies.push((body_id(3), lt_fn));
         bodies.push((body_id(4), invoke_caller));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         links.push((body_id(2), RefId(0), body_id(3)));
         links.push((body_id(4), RefId(0), body_id(2)));
@@ -3625,7 +3633,7 @@ mod tests {
         assert_eq!((0..out_view.len()).filter(|&i| out_view.op(i) == Op::Call).count(), 0);
         verify(out_view).expect("nested inlined func verifies");
 
-        for (x, y) in [(10u128, 3u128), (3, 10), (7, 7), (0, u64::MAX as u128)] {
+        for (x, y) in [(10u128, 3u128), (3, 10), (7, 7), (0, u128::from(u64::MAX))] {
             let args = [Val::Int(x), Val::Int(y)];
             let before = run_calls_in(root_view, body_id(1), &args, TEST_FUEL, &bank, alloc)
                 .expect("original runs");
@@ -3730,10 +3738,10 @@ mod tests {
             b.finish_checked().expect("caller builds")
         };
 
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
         bodies.push((body_id(2), helper));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
@@ -3811,10 +3819,10 @@ mod tests {
             b.finish_checked().expect("caller builds")
         };
 
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
         bodies.push((body_id(2), callee));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
@@ -3902,11 +3910,11 @@ mod tests {
             b.finish_checked().expect("top_a builds")
         };
 
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), top_a));
         bodies.push((body_id(2), mid_b));
         bodies.push((body_id(3), leaf_c));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         links.push((body_id(2), RefId(0), body_id(3)));
         let bank = LocalBank { bodies, links };
@@ -3976,10 +3984,10 @@ mod tests {
             }
             let caller = b.finish_checked().expect("caller with normal and cleanup calls");
 
-            let mut bodies = OwnVec::new_in(alloc);
+            let mut bodies = guard_vec(cap::Vec::new(), alloc);
             bodies.push((body_id(1), caller));
             bodies.push((body_id(2), callee));
-            let mut links = OwnVec::new_in(alloc);
+            let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
             let root = bank.bodies[0].1.view();
@@ -4057,12 +4065,12 @@ mod tests {
             b.finish_checked().expect("catch caller builds")
         };
 
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), make_catch_caller()));
         bodies.push((body_id(2), plain_callee));
         bodies.push((body_id(3), make_catch_caller()));
         bodies.push((body_id(4), eh_callee));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         links.push((body_id(3), RefId(0), body_id(4)));
         let bank = LocalBank { bodies, links };
@@ -4152,10 +4160,10 @@ mod tests {
             b.finish_checked().expect("multi-ret invoke caller builds")
         };
 
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
         bodies.push((body_id(2), callee));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
@@ -4219,10 +4227,10 @@ mod tests {
             b.finish_checked().expect("invoke caller builds")
         };
 
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), caller));
         bodies.push((body_id(2), callee));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
 
@@ -4331,10 +4339,10 @@ mod tests {
             b.begin(exit);
             let result = b.param(Ty::I64);
             b.ret(&[result]);
-            let mut bodies = OwnVec::new_in(alloc);
+            let mut bodies = guard_vec(cap::Vec::new(), alloc);
             bodies.push((body_id(1), b.finish_checked().expect("repeated caller builds")));
             bodies.push((body_id(2), unary_body(alloc, inline, adds, &[])));
-            let mut links = OwnVec::new_in(alloc);
+            let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), target, body_id(2)));
             let bank = LocalBank { bodies, links };
             let guided = inline_guided(
@@ -4354,11 +4362,11 @@ mod tests {
     fn repeated_copy_budget_is_per_callee() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), unary_body(alloc, Inline::None, 0, &[3, 3])));
         bodies.push((body_id(2), unary_body(alloc, Inline::None, 30, &[])));
         bodies.push((body_id(3), unary_body(alloc, Inline::None, 31, &[])));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         links.push((body_id(1), RefId(1), body_id(3)));
         let bank = LocalBank { bodies, links };
@@ -4388,10 +4396,10 @@ mod tests {
             caller.features.extend_from_slice(available.as_bytes());
             let mut leaf = unary_body(alloc, Inline::Always, 1, &[]);
             leaf.features.extend_from_slice(required.as_bytes());
-            let mut bodies = OwnVec::new_in(alloc);
+            let mut bodies = guard_vec(cap::Vec::new(), alloc);
             bodies.push((body_id(1), caller));
             bodies.push((body_id(2), leaf));
-            let mut links = OwnVec::new_in(alloc);
+            let mut links = guard_vec(cap::Vec::new(), alloc);
             links.push((body_id(1), RefId(0), body_id(2)));
             let bank = LocalBank { bodies, links };
             let guided = inline_guided(
@@ -4401,7 +4409,7 @@ mod tests {
             verify::verify_in(out, alloc).expect("feature-aware output verifies");
             assert_eq!(out.features, available.as_bytes());
             assert_eq!(!guided.read.is_empty(), expected);
-            assert_eq!(out.ops.contains(&(Op::Call as u8)), !expected);
+            assert_eq!(out.ops.contains(&Op::Call.to_byte()), !expected);
         }
     }
 
@@ -4409,8 +4417,8 @@ mod tests {
     fn large_caller_inlines_tiny_leaves_and_six_deep_always_chain() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut bodies = OwnVec::new_in(alloc);
-        let mut links = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), unary_body(alloc, Inline::None, 1000, &[100, 1])));
         bodies.push((body_id(2), unary_body(alloc, Inline::None, 22, &[])));
         assert_eq!(bodies[1].1.view().len(), 24);
@@ -4436,10 +4444,10 @@ mod tests {
     fn always_calls_stop_before_midopt_block_limit() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut bodies = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
         bodies.push((body_id(1), unary_body(alloc, Inline::None, 0, &[MAX_CALLER_BLOCKS / 2])));
         bodies.push((body_id(2), unary_body(alloc, Inline::Always, 0, &[])));
-        let mut links = OwnVec::new_in(alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         links.push((body_id(1), RefId(0), body_id(2)));
         let bank = LocalBank { bodies, links };
         let guided = inline_guided(
@@ -4456,8 +4464,8 @@ mod tests {
     fn always_fanout_respects_total_caller_ceiling() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut bodies = OwnVec::new_in(alloc);
-        let mut links = OwnVec::new_in(alloc);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
+        let mut links = guard_vec(cap::Vec::new(), alloc);
         // Leave room for a few splices. Each adds a continuation parameter as well as its body.
         bodies.push((body_id(1), unary_body(alloc, Inline::None, MAX_CALLER_INSTS - 67, &[1])));
         for tag in 2..7 {
@@ -4483,8 +4491,8 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         for direct in [true, false] {
-            let mut bodies = OwnVec::new_in(alloc);
-            let mut links = OwnVec::new_in(alloc);
+            let mut bodies = guard_vec(cap::Vec::new(), alloc);
+            let mut links = guard_vec(cap::Vec::new(), alloc);
             bodies.push((body_id(1), unary_body(alloc, Inline::Always, 0, &[1])));
             bodies.push((body_id(2), unary_body(alloc, Inline::Always, 0, &[1])));
             links.push((body_id(1), RefId(0), body_id(if direct { 1 } else { 2 })));
