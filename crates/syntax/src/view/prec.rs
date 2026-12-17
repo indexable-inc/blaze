@@ -8,7 +8,7 @@ use crate::{
 
 pub use crate::ast::prec::{ExprPrecedence, Fixity};
 
-use crate::ast::prec::{binary_precedence, expression_parens, expression_precedence};
+use crate::ast::prec::{binary_precedence, expression_precedence};
 
 pub fn precedence(expr: Expr<'_>) -> ExprPrecedence {
     expr.precedence()
@@ -24,8 +24,7 @@ fn next_token_of(node: Node<'_>) -> Option<Token<'_>> {
 }
 
 impl<'t> Expr<'t> {
-    expression_precedence!();
-    expression_parens!(Node<'t>, Expr<'_>, ast::Stmt<'t>);
+    expression_precedence!(Node<'t>, Expr<'_>, ast::Stmt<'t>);
 }
 
 impl<'t> ast::Type<'t> {

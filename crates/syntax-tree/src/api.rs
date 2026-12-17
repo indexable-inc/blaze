@@ -419,31 +419,43 @@ impl<L: Language> Iterator for SyntaxElementChildren<L> {
     }
 }
 
-macro_rules! impl_preorder {
-    ($name:ident, $item:ident) => {
-        #[derive(Debug, Clone)]
-        pub struct $name<L: Language> {
-            raw: cursor::$name,
-            _p: PhantomData<L>,
-        }
-
-        impl<L: Language> $name<L> {
-            pub fn skip_subtree(&mut self) {
-                self.raw.skip_subtree()
-            }
-        }
-
-        impl<L: Language> Iterator for $name<L> {
-            type Item = WalkEvent<$item<L>>;
-            fn next(&mut self) -> Option<Self::Item> {
-                self.raw.next().map(|it| it.map($item::from))
-            }
-        }
-    };
+#[derive(Debug, Clone)]
+pub struct Preorder<L: Language> {
+    raw: cursor::Preorder,
+    _p: PhantomData<L>,
 }
 
-impl_preorder!(Preorder, SyntaxNode);
-impl_preorder!(PreorderWithTokens, SyntaxElement);
+impl<L: Language> Preorder<L> {
+    pub fn skip_subtree(&mut self) {
+        self.raw.skip_subtree()
+    }
+}
+
+impl<L: Language> Iterator for Preorder<L> {
+    type Item = WalkEvent<SyntaxNode<L>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.raw.next().map(|it| it.map(SyntaxNode::from))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PreorderWithTokens<L: Language> {
+    raw: cursor::PreorderWithTokens,
+    _p: PhantomData<L>,
+}
+
+impl<L: Language> PreorderWithTokens<L> {
+    pub fn skip_subtree(&mut self) {
+        self.raw.skip_subtree()
+    }
+}
+
+impl<L: Language> Iterator for PreorderWithTokens<L> {
+    type Item = WalkEvent<SyntaxElement<L>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.raw.next().map(|it| it.map(SyntaxElement::from))
+    }
+}
 
 impl<L: Language> From<cursor::SyntaxElement> for SyntaxElement<L> {
     fn from(raw: cursor::SyntaxElement) -> SyntaxElement<L> {

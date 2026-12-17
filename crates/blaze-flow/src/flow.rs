@@ -1441,7 +1441,7 @@ mod tests {
         assert_eq!(air.entry(), assign);
         assert_eq!(air.nth_block_succ(entry, 0), Some(exit));
         assert_eq!(air.nth_block_succ(exit, 0), None);
-        let mut printed = blaze_own::String::new_in(alloc);
+        let mut printed = blaze_own::FixedString::<32>::new();
         air.write_place(fields, &mut printed).unwrap();
         assert_eq!(printed.as_str(), "_1.{0x10000000000000002}");
     }

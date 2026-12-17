@@ -1,6 +1,6 @@
 //! See [`Output`]
 
-use crate::{Message, SyntaxKind};
+use crate::{Message, SyntaxKind, event::OutputWords};
 
 /// Output of the parser -- a DFS traversal of a concrete syntax tree.
 ///
@@ -20,15 +20,9 @@ pub struct Output {
     /// ```
     ///
     /// A lazy node's word is followed by one more, its number of input tokens.
-    event: crate::scratch::Lent<Words>,
+    event: crate::scratch::Lent<OutputWords>,
     /// The syntax errors: most are fixed text, borrowed, and only a formatted one is owned.
     error: Vec<Message>,
-}
-
-crate::event::per_thread_buffer! {
-    /// An output's words: kept per thread at the most they ever held, back on the shelf of
-    /// the thread that drops the output.
-    Words, WORDS: u32
 }
 
 impl Default for Output {
@@ -64,7 +58,7 @@ impl Output {
     /// initial capacity avoids most of the amortized `Vec::grow` allocations
     /// during `event::process`.
     pub(crate) fn with_event_capacity(cap: usize) -> Self {
-        let mut event = crate::scratch::lend::<Words>();
+        let mut event = crate::scratch::lend::<OutputWords>();
         crate::event::reserve_hint::<u32>(&mut event, cap);
         Output { event, error: Vec::new() } // alloc: empty until the first syntax error
     }

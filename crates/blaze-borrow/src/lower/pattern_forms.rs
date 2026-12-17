@@ -52,7 +52,7 @@
 
 use blaze_flow::flow::{Block, BorrowKind, Local, Place, Proj, StmtKind};
 use blaze_flow::ScratchVec;
-use blaze_own::{BTreeSet, Vec};
+use blaze_own::{Alloc, BTreeSet, cap::Vec};
 use blaze_typeck::{ExprId, List, Mutbl, Name, PNode, Pat, PatId};
 use core::alloc::Allocator;
 
@@ -98,8 +98,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     pub(crate) fn first_binds(
         &self,
         root: PatId,
-        out: &mut Vec<(PatId, PatId), A>,
-    ) -> Result<(BTreeSet<PatId, A>, BTreeSet<PatId, A>), Refusal> {
+        out: &mut Vec<(PatId, PatId, usize)>,
+    ) -> Result<(BTreeSet<PatId, A>, BTreeSet<PatId, A>), Refusal> using alloc: Alloc<'_> {
         struct Subtree {
             pat: PatId,
             siblings: usize,
@@ -142,7 +142,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     && self.binding_ty(q)?.ty == self.pattern_type(q)?;
                 if outside.is_some() {
                     if let Some(&first) = firsts.get(&name) {
-                        out.push((q, first));
+                        out.push((q, first, steps));
                     } else {
                         firsts.insert(name, q);
                     }

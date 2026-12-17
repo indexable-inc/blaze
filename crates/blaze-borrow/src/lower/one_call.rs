@@ -16,7 +16,7 @@ use crate::relate::MOST_WALK_STEPS;
 use crate::inst::{AskArgs, ImplWhere, Keyed, SelfHead, Unkeyed};
 use blaze_flow::flow::{FlowBuilder, Origin, Place};
 use blaze_flow::ScratchVec;
-use blaze_own::{BTreeMap, BTreeSet, Vec};
+use blaze_own::{BTreeMap, BTreeSet};
 use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, RegionsUnread};
 use blaze_typeck::regions::{Arity, Count, Region, RegionCol};
 use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy, PTys, Projected};
@@ -1861,7 +1861,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let caller = BodyTypes::new(Columns::new(self.tys, &arity, &arity), &sc.bodies);
 
         // The callee's signature and clauses, in the heads' table.
-        let sig_output = match crate::inst::split_fn_col_buf(&heads, item, life.regions().col, &mut sc.inputs) {
+        let sig_output = match crate::inst::split_fn_col_into(&heads, item, life.regions().col, &mut sc.inputs) {
             Ok(out) => out,
             Err(r) => return self.one_refuse(item, OneRuleWhy::of(r), e),
         };
@@ -2901,7 +2901,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
             }
 
-            let mut clauses: Vec<crate::Clause<'_>, A> = Vec::new_in(self.alloc);
+            let mut clauses = ScratchVec::new_in(self.alloc);
             clauses.push(crate::Clause::TypeOutlives {
                 subject: crate::Side::caller(from_arg),
                 region: crate::Reg::Slot(q_slot),
@@ -3041,7 +3041,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 let mut cx = Cx { types: &unsize_types, sig_types: &heads, selected: &sel, owner: &who, origins: &sc.col, out: &mut sink };
                 let mut inst = crate::Inst {
                     item: owner,
-                    inputs: Vec::new_in(self.alloc),
+                    inputs: ScratchVec::new_in(self.alloc),
                     output: crate::Side::caller(from_arg),
                     clauses,
                     envs: crate::Envs::new_in(self.alloc),

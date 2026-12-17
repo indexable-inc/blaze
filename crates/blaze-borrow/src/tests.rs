@@ -9,7 +9,7 @@
 //! universal or `'static`, or a universal reaches another universal or `'static`.
 
 use blaze_flow::flow::Origin;
-use blaze_own::{Alloc, CollectIn as _};
+use blaze_own::{Alloc, testing::TestHeap};
 use blaze_typeck::region_facts::{Outlives, ParamsView};
 use blaze_typeck::regions::{self, Arity, Count, LifetimeParams, Region};
 use blaze_typeck::{FnPtrHeader, ItemKey, List, Mutbl, Name, PNode, PTy, PortableTys, UintTy};
@@ -60,8 +60,8 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-/// A test table's list, in the test heap ([`alloc`]).
-type SVec<T> = blaze_own::Vec<T, Alloc<'static>>;
+/// A test table's list with a zero-sized test heap allocator.
+type SVec<T> = blaze_flow::ScratchVec<T, TestHeap>;
 
 /// A set of constraints or reached origins, ordered so a failure prints them sorted.
 type BTreeSet<T> = blaze_own::BTreeSet<T, Alloc<'static>>;
@@ -187,18 +187,18 @@ struct Facts {
 impl Default for Facts {
     fn default() -> Facts {
         Facts {
-            adts: SVec::new_in(alloc()),
-            opaques: SVec::new_in(alloc()),
-            traits: SVec::new_in(alloc()),
-            aliases: SVec::new_in(alloc()),
-            fn_defs: SVec::new_in(alloc()),
+            adts: SVec::new_in(TestHeap),
+            opaques: SVec::new_in(TestHeap),
+            traits: SVec::new_in(TestHeap),
+            aliases: SVec::new_in(TestHeap),
+            fn_defs: SVec::new_in(TestHeap),
         }
     }
 }
 
 impl Facts {
     fn adt(mut self, k: ItemKey, lifetimes: u32, variances: &[Variance]) -> Facts {
-        self.adts.push((k, lifetimes, SVec::from_slice_in(variances, alloc())));
+        self.adts.push((k, lifetimes, SVec::from_slice_in(variances, TestHeap)));
         self
     }
     fn opaque(mut self, k: ItemKey, captures: u32) -> Facts {
@@ -251,7 +251,7 @@ struct Sel<'s> {
 
 impl Default for Sel<'_> {
     fn default() -> Self {
-        Sel { rows: SVec::new_in(alloc()) }
+        Sel { rows: SVec::new_in(TestHeap) }
     }
 }
 
@@ -272,7 +272,7 @@ struct Own<'s> {
 
 impl Default for Own<'_> {
     fn default() -> Self {
-        Own { bounds: SVec::new_in(alloc()) }
+        Own { bounds: SVec::new_in(TestHeap) }
     }
 }
 
@@ -337,7 +337,7 @@ const STATIC_NODE: u32 = u32::MAX;
 
 fn reach(rec: &Rec, from: u32) -> BTreeSet<u32> {
     let mut seen = BTreeSet::new_in(alloc());
-    let mut todo = SVec::from_array_in([from], alloc());
+    let mut todo = SVec::from_iter_in([from], TestHeap);
     while let Some(o) = todo.pop() {
         for &(a, b) in &rec.subsets {
             if a == o && seen.insert(b) {
@@ -410,8 +410,8 @@ fn run_in(
     args: &[Arg],
     dest: Arg,
 ) -> (Result<(), Refused>, Rec) {
-    let origins: SVec<Origin> = (0..slots).map(Origin).collect_in(alloc());
-    let mut rec = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+    let origins = SVec::from_iter_in((0..slots).map(Origin), TestHeap);
+    let mut rec = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
     let res = {
         let mut cx = Cx { types, sig_types, selected: sel, owner: own, origins: &origins, out: &mut rec };
         call(&mut cx, callee, generics, args, dest, alloc())
@@ -498,7 +498,7 @@ fn fn_item_rejects_a_local_where_static_is_wanted() {
     let (res, rec) = run(&cols, &Sel::default(), &Own::default(), 1, Callee::Fn(sig), no_generics(), &[arg(r, 0, 1)], arg(unit, 1, 0));
     assert_eq!(res, Ok(()));
     assert!(rec.subsets.is_empty());
-    assert_eq!(rec.statics, [0]);
+    assert_eq!(rec.statics.as_slice(), [0]);
     assert!(rejects(&rec, &[0], &[]));
 }
 
@@ -525,12 +525,12 @@ fn method_ties_the_traits_lifetime_to_the_callers_bound_and_the_impl() {
     let facts = Facts::default().trait_(T_DE, 1).trait_(T_VISITOR, 1).alias(T_VISITOR, VALUE, 1).adt(K_VIS, 1, &[Variance::Co]);
     let head = ImplHead { imp: IMP, lifetimes: 1, types: 0, trait_ref: ty(header, P00) };
     let sel = Sel {
-        rows: SVec::from_array_in([
+        rows: SVec::from_iter_in([
             (T_VISITOR, Some(VALUE), Selection::Impl { head, value: Some(ImplValue { value: ty(r, P0), gat_lifetimes: 0 }) }),
             (T_VISITOR, None, Selection::Impl { head, value: None }),
-        ], alloc()),
+        ], TestHeap),
     };
-    let own = Own { bounds: SVec::from_array_in([(0, T_DE, ty(ex_de, P0))], alloc()) };
+    let own = Own { bounds: SVec::from_iter_in([(0, T_DE, ty(ex_de, P0))], TestHeap) };
     let p = params(1, &[]);
     let inputs = [ty(p0, NONE), ty(p1, NONE)];
     let both = [
@@ -601,9 +601,10 @@ fn self_ref_drop_order_and_cycle_witness_use_the_lowest_remaining_index() {
         SelfRefStructSpec, verify_self_ref_struct,
     };
 
-    let fields: SVec<_> = (0..256u16)
-        .map(|i| SelfRefFieldSpec { index: FieldIdx(i), backing: BackingKind::HeapStable, needs_drop: true })
-        .collect_in(alloc());
+    let fields = SVec::from_iter_in(
+        (0..256u16).map(|i| SelfRefFieldSpec { index: FieldIdx(i), backing: BackingKind::HeapStable, needs_drop: true }),
+        TestHeap,
+    );
     let edge = |dependent, owner| SelfRefEdge {
         dependent: FieldIdx(dependent), owner: FieldIdx(owner), borrow_kind: SelfBorrowKind::RawRef,
     };
@@ -617,7 +618,7 @@ fn self_ref_drop_order_and_cycle_witness_use_the_lowest_remaining_index() {
     assert_eq!(verify_self_ref_struct(&cyclic, alloc()).err(), Some(SelfRefError::CyclicSelfDependency { cycle_field: FieldIdx(1) }));
 
     // At the field limit each field borrows every lower field, crossing all four words.
-    let mut dense = SVec::new_in(alloc());
+    let mut dense = SVec::new_in(TestHeap);
     for i in 0..256u16 {
         for j in 0..i {
             dense.push(edge(i, j));
@@ -669,7 +670,7 @@ fn closure_escape_follows_directed_bounds_through_sparse_cycles() {
     ];
     let escapes = |known: &[(Origin, Origin)]| escapes_closure(&externals, known, from, into, alloc());
     assert!(escapes(&[]));
-    let mut known = SVec::from_array_in([(from, node(0)), (owner, node(15))], alloc());
+    let mut known = SVec::from_iter_in([(from, node(0)), (owner, node(15))], TestHeap);
     for i in 0..16 {
         for j in 0..16 {
             known.push((node(i), node(j)));
@@ -694,8 +695,8 @@ fn closure_binder_fresh_order_and_lookup_agree_for_dense_and_sparse_variables() 
     for dense_prefix in [66u32, 32, 0] {
         let var = |i: u32| if i < dense_prefix { i } else { u32::MAX - i * 17 };
         let late = |i| Region::Late { binder: 0, var: var(i) };
-        let regions: SVec<_> = (0..65).map(late).collect_in(alloc());
-        let mut inputs = SVec::new_in(alloc());
+        let regions = SVec::from_iter_in((0..65).map(late), TestHeap);
+        let mut inputs = SVec::new_in(TestHeap);
         for region in &regions[..64] {
             inputs.push(Typed { ty: r, col: core::slice::from_ref(region) });
         }
@@ -821,7 +822,7 @@ fn operator_normalizes_its_output_through_the_selected_impl() {
     let header = t.extrait(T_ADD, &[rt, rt]);
     let facts = Facts::default().trait_(T_ADD, 0).alias(T_ADD, OUTPUT, 0).adt(K_TEXT, 0, &[]);
     let head = ImplHead { imp: IMP, lifetimes: 1, types: 0, trait_ref: ty(header, P00) };
-    let sel = Sel { rows: SVec::from_array_in([(T_ADD, Some(OUTPUT), Selection::Impl { head, value: Some(ImplValue { value: ty(rt, P0), gat_lifetimes: 0 }) })], alloc()) };
+    let sel = Sel { rows: SVec::from_iter_in([(T_ADD, Some(OUTPUT), Selection::Impl { head, value: Some(ImplValue { value: ty(rt, P0), gat_lifetimes: 0 }) })], TestHeap) };
     let p = params(0, &[]);
     let inputs = [ty(p0, NONE), ty(p1, NONE)];
     let sig = Sig { item: ADD, params: ParamsView::of(&p), inputs: &inputs, output: ty(out, NONE), clauses: &[] };
@@ -837,7 +838,7 @@ fn operator_normalizes_its_output_through_the_selected_impl() {
     assert!(rejects(&rec, &[0], &[2]), "a local operand reaches a destination of the caller's lifetime");
 
     // The impl not selected (generic at the call): refused by name where normalization is needed.
-    let generic = Sel { rows: SVec::from_array_in([(T_ADD, Some(OUTPUT), Selection::Not(NotSelected::Generic))], alloc()) };
+    let generic = Sel { rows: SVec::from_iter_in([(T_ADD, Some(OUTPUT), Selection::Not(NotSelected::Generic))], TestHeap) };
     let (res, _) = run(&cols, &generic, &Own::default(), 5, Callee::Operator { trait_: T_ADD, sig }, generics, &args, arg(rt, 2, 1));
     assert_eq!(res, Err(Refused::Unselected { item: ADD, node: out, trait_: T_ADD, name: Some(OUTPUT), why: NotSelected::Generic }));
 }
@@ -869,10 +870,10 @@ fn result_of_two_projections() {
         .adt(K_RESULT, 0, &[Variance::Co, Variance::Co]);
     let head = ImplHead { imp: IMP, lifetimes: 1, types: 0, trait_ref: ty(header, P0) };
     let sel = Sel {
-        rows: SVec::from_array_in([
+        rows: SVec::from_iter_in([
             (T_TR, Some(OK), Selection::Impl { head, value: Some(ImplValue { value: ty(r, P0), gat_lifetimes: 0 }) }),
             (T_TR, Some(ERR), Selection::Impl { head, value: Some(ImplValue { value: ty(unit, NONE), gat_lifetimes: 0 }) }),
-        ], alloc()),
+        ], TestHeap),
     };
     let p = params(0, &[]);
     let inputs = [ty(p0, NONE)];
@@ -909,10 +910,10 @@ fn control_flow_of_two_projections() {
         .adt(K_CF, 0, &[Variance::Co, Variance::Co]);
     let head = ImplHead { imp: IMP, lifetimes: 1, types: 0, trait_ref: ty(header, P0) };
     let sel = Sel {
-        rows: SVec::from_array_in([
+        rows: SVec::from_iter_in([
             (T_TRY, Some(RESIDUAL), Selection::Impl { head, value: Some(ImplValue { value: ty(r16, P0), gat_lifetimes: 0 }) }),
             (T_TRY, Some(OUTPUT), Selection::Impl { head, value: Some(ImplValue { value: ty(r, P0), gat_lifetimes: 0 }) }),
-        ], alloc()),
+        ], TestHeap),
     };
     let p = params(0, &[]);
     let inputs = [ty(p0, NONE)];
@@ -958,11 +959,11 @@ fn a_for_loops_into_iter_normalizes_through_a_subject_first_header() {
     let without_self = t.extrait(T_INTO, &[]);
     let facts = Facts::default().trait_(T_INTO, 0).alias(T_INTO, INTO_ITER, 0).adt(K_ITER, 1, &[Variance::Co]);
     let impl_of = |trait_ref: Typed<'static>| Sel {
-        rows: SVec::from_array_in([(
+        rows: SVec::from_iter_in([(
             T_INTO,
             Some(INTO_ITER),
             Selection::Impl { head: ImplHead { imp: IMP, lifetimes: 1, types: 0, trait_ref }, value: Some(ImplValue { value: ty(iter, P0), gat_lifetimes: 0 }) },
-        )], alloc()),
+        )], TestHeap),
     };
     let p = params(0, &[]);
     let inputs = [ty(p0, NONE)];
@@ -1158,7 +1159,7 @@ fn a_subject_first_clause_ties_through_the_impl() {
     let header = t.extrait(T_TR, &[wrap]);
     let facts = Facts::default().trait_(T_TR, 1).adt(K_WRAP, 1, &[Variance::Co]);
     let head = ImplHead { imp: IMP, lifetimes: 1, types: 0, trait_ref: ty(header, P00) };
-    let sel = Sel { rows: SVec::from_array_in([(T_TR, None, Selection::Impl { head, value: None })], alloc()) };
+    let sel = Sel { rows: SVec::from_iter_in([(T_TR, None, Selection::Impl { head, value: None })], TestHeap) };
     let p = params(1, &[]);
     let inputs = [ty(p0, NONE)];
     let clauses = [ClauseIn::TraitOf { trait_ref: ty(clause, P0), binders: 0 }];
@@ -1187,7 +1188,7 @@ fn an_unread_impl_header_is_refused_by_name() {
     let wrap = t.adt(K_WRAP, &[]);
     let ok = t.alias(T_TR, OK, &[p0]);
     let facts = Facts::default().trait_(T_TR, 0).alias(T_TR, OK, 0).adt(K_WRAP, 1, &[Variance::Co]);
-    let sel = Sel { rows: SVec::from_array_in([(T_TR, Some(OK), Selection::Not(NotSelected::HeadUnread))], alloc()) };
+    let sel = Sel { rows: SVec::from_iter_in([(T_TR, Some(OK), Selection::Not(NotSelected::HeadUnread))], TestHeap) };
     let p = params(0, &[]);
     let inputs = [ty(p0, NONE)];
     let sig = Sig { item: F_RESULT, params: ParamsView::of(&p), inputs: &inputs, output: ty(ok, NONE), clauses: &[] };
@@ -1228,14 +1229,14 @@ fn a_trait_methods_lifetimes_are_the_callers_bounds() {
     let cols = Columns::new(t.t.view(), &facts, &facts);
     let sig = Sig { item: METHOD, params: ParamsView::of(&p), inputs: &inputs, output: ty(r, P1), clauses: &tie };
 
-    let good = Own { bounds: SVec::from_array_in([(0, T_CONV, ty(clause, P01))], alloc()) };
+    let good = Own { bounds: SVec::from_iter_in([(0, T_CONV, ty(clause, P01))], TestHeap) };
     let (res, rec) = run(&cols, &Sel::default(), &good, 4, Callee::Fn(sig), generics, &args, arg(r, 3, 1));
     assert_eq!(res, Ok(()));
     assert_eq!(set(&rec), pairs(&[(0, 10), (10, 0), (1, 11), (11, 1), (2, 0), (1, 3)]));
     let from_x = reach(&rec, 2);
     assert!(from_x.contains(&10) && !from_x.contains(&11), "good: `x` reaches `'a` only: {from_x:?}");
 
-    let swapped = Own { bounds: SVec::from_array_in([(0, T_CONV, ty(clause, P10))], alloc()) };
+    let swapped = Own { bounds: SVec::from_iter_in([(0, T_CONV, ty(clause, P10))], TestHeap) };
     let (res, rec) = run(&cols, &Sel::default(), &swapped, 4, Callee::Fn(sig), generics, &args, arg(r, 3, 1));
     assert_eq!(res, Ok(()));
     assert_eq!(set(&rec), pairs(&[(0, 11), (11, 0), (1, 10), (10, 1), (2, 0), (1, 3)]));
@@ -1269,7 +1270,7 @@ fn a_lifetime_the_caller_writes_only_in_its_bound_is_tied() {
     let generics = GenericArgs { lifetimes: range(0, 1), types: &types };
     let args = [arg(p0, 1, 0), arg(r, 1, 1)];
     let cols = Columns::new(t.t.view(), &facts, &facts);
-    let own = Own { bounds: SVec::from_array_in([(0, T_VISITOR, ty(clause, P0))], alloc()) };
+    let own = Own { bounds: SVec::from_iter_in([(0, T_VISITOR, ty(clause, P0))], TestHeap) };
     let sig = Sig { item: METHOD, params: ParamsView::of(&p), inputs: &inputs, output: ty(unit, NONE), clauses: &tie };
 
     let (res, rec) = run(&cols, &Sel::default(), &own, 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
@@ -1314,7 +1315,7 @@ fn a_tie_with_no_answer_is_refused_by_name() {
     let args = [arg(p0, 1, 0), arg(r, 1, 1)];
     let (res, _) = run(&cols, &Sel::default(), &Own::default(), 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
     assert_eq!(res, Err(Refused::Unselected { item: METHOD, node: clause, trait_: T_VISITOR, name: None, why: NotSelected::NoBound }));
-    let own = Own { bounds: SVec::from_array_in([(0, T_VISITOR, ty(clause, P0))], alloc()) };
+    let own = Own { bounds: SVec::from_iter_in([(0, T_VISITOR, ty(clause, P0))], TestHeap) };
     let (res, _) = run(&cols, &Sel::default(), &own, 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
     assert_eq!(res, Ok(()), "CONTROL: the bound given");
 
@@ -1325,10 +1326,10 @@ fn a_tie_with_no_answer_is_refused_by_name() {
     let (res, _) = run(&cols, &Sel::default(), &Own::default(), 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
     assert_eq!(res, Err(Refused::Unselected { item: METHOD, node: clause, trait_: T_VISITOR, name: None, why: NotSelected::Unanswered }));
     let head = ImplHead { imp: IMP, lifetimes: 0, types: 0, trait_ref: ty(header, STATIC) };
-    let sel = Sel { rows: SVec::from_array_in([(T_VISITOR, None, Selection::Impl { head, value: None })], alloc()) };
+    let sel = Sel { rows: SVec::from_iter_in([(T_VISITOR, None, Selection::Impl { head, value: None })], TestHeap) };
     let (res, rec) = run(&cols, &sel, &Own::default(), 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
     assert_eq!(res, Ok(()), "CONTROL: the impl selected");
-    assert_eq!(rec.statics, [0], "`Visitor<'static>`: the call's `'de` is `'static`");
+    assert_eq!(rec.statics.as_slice(), [0], "`Visitor<'static>`: the call's `'de` is `'static`");
     assert!(rejects(&rec, &[1], &[]), "the local's borrow must be `'static`");
 }
 
@@ -1352,8 +1353,8 @@ fn static_in_an_invariant_input_is_one_outlives_static() {
     let cols = Columns::new(t.t.view(), &facts, &facts);
     let (res, rec) = run(&cols, &Sel::default(), &Own::default(), 1, Callee::Fn(sig), no_generics(), &[arg(hold, 0, 1)], arg(unit, 1, 0));
     assert_eq!(res, Ok(()));
-    assert!(rec.subsets.is_empty(), "`'static: '0` is emitted as nothing: {:?}", rec.subsets);
-    assert_eq!(rec.statics, [0]);
+    assert!(rec.subsets.is_empty(), "`'static: '0` is emitted as nothing: {:?}", rec.subsets.as_slice());
+    assert_eq!(rec.statics.as_slice(), [0]);
     assert!(rejects(&rec, &[0], &[]));
 
     let facts = Facts::default().adt(K_HOLD, 1, &[Variance::Contra]);
@@ -1406,7 +1407,7 @@ fn an_impls_where_clause_is_related_at_the_call() {
     let generics = GenericArgs { lifetimes: range(0, 1), types: &types };
     let args = [arg(plain, 1, 0), arg(r, 1, 1)];
     let head = ImplHead { imp: IMP, lifetimes: 1, types: 0, trait_ref: ty(header, P0) };
-    let rows = || Sel { rows: SVec::from_array_in([(T_VISITOR, None, Selection::Impl { head, value: None })], alloc()) };
+    let rows = || Sel { rows: SVec::from_iter_in([(T_VISITOR, None, Selection::Impl { head, value: None })], TestHeap) };
 
     // As heads_regions.rs `fill_clauses` files `'x: 'static`: in the parameters' outlives and
     // in the head's `outlives` (related once).
@@ -1415,13 +1416,13 @@ fn an_impls_where_clause_is_related_at_the_call() {
     let bounded = WhereSel { sel: rows(), imp: IMP, wh: ImplWhere { params: X_STATIC, outlives: X_STATIC_ROWS, views: &[] } };
     let (res, rec) = run(&cols, &bounded, &Own::default(), 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
     assert_eq!(res, Ok(()));
-    assert_eq!(rec.statics, [0], "`'x: 'static`, `'x` the call's `'de`: `'de: 'static`, once");
+    assert_eq!(rec.statics.as_slice(), [0], "`'x: 'static`, `'x` the call's `'de`: `'de: 'static`, once");
     assert!(rejects(&rec, &[1], &[]), "the local's borrow must be `'static`");
 
     let free = WhereSel { sel: rows(), imp: IMP, wh: ImplWhere::NONE };
     let (res, rec) = run(&cols, &free, &Own::default(), 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
     assert_eq!(res, Ok(()));
-    assert!(rec.statics.is_empty(), "TWIN: no where-clause, nothing asked of `'de`: {:?}", rec.statics);
+    assert!(rec.statics.is_empty(), "TWIN: no where-clause, nothing asked of `'de`: {:?}", rec.statics.as_slice());
     assert!(!rejects(&rec, &[1], &[]), "TWIN: the borrow is accepted");
 }
 
@@ -1472,7 +1473,7 @@ fn an_impls_empty_column_clause_is_tied_where_it_names_a_region() {
     let sig = Sig { item: METHOD, params: ParamsView::of(&p), inputs: &inputs, output: ty(unit, NONE), clauses: &tie };
     let other = Selection::Impl { head: ImplHead { imp: IMP, lifetimes: 0, types: 2, trait_ref: ty(other_header, NONE) }, value: None };
     let marker = Selection::Impl { head: ImplHead { imp: IMP_MARKER, lifetimes: 0, types: 0, trait_ref: ty(marker_header, STATIC) }, value: None };
-    let both = || Sel { rows: SVec::from_array_in([(T_OTHER, None, other), (T_MARKER, None, marker)], alloc()) };
+    let both = || Sel { rows: SVec::from_iter_in([(T_OTHER, None, other), (T_MARKER, None, marker)], TestHeap) };
     let call = |sel: &dyn Selected, w: PTy| {
         let types = [arg(w, 0, 1)];
         let generics = GenericArgs { lifetimes: SlotRange::EMPTY, types: &types };
@@ -1481,15 +1482,15 @@ fn an_impls_empty_column_clause_is_tied_where_it_names_a_region() {
 
     let (res, rec) = call(&WhereSel { sel: both(), imp: IMP, wh: where_marker }, wrap_ru);
     assert_eq!(res, Ok(()));
-    assert_eq!(rec.statics, [0], "`&'x u8: Marker` by `impl Marker for &'static u8`: `'x: 'static`");
+    assert_eq!(rec.statics.as_slice(), [0], "`&'x u8: Marker` by `impl Marker for &'static u8`: `'x: 'static`");
     assert!(rejects(&rec, &[0], &[]), "the local's borrow must be `'static` (rustc E0597)");
 
-    let only_other = Sel { rows: SVec::from_array_in([(T_OTHER, None, other)], alloc()) };
+    let only_other = Sel { rows: SVec::from_iter_in([(T_OTHER, None, other)], TestHeap) };
     let (res, rec) = call(&WhereSel { sel: only_other, imp: IMP, wh: where_marker }, wrap_ur);
     assert_eq!(res, Ok(()), "TWIN: `u8: Marker` names no region and asks no row");
-    assert!(rec.statics.is_empty() && !rejects(&rec, &[0], &[]), "TWIN: the borrow in `B` is free: {:?}", rec.statics);
+    assert!(rec.statics.is_empty() && !rejects(&rec, &[0], &[]), "TWIN: the borrow in `B` is free: {:?}", rec.statics.as_slice());
 
-    let only_other = Sel { rows: SVec::from_array_in([(T_OTHER, None, other)], alloc()) };
+    let only_other = Sel { rows: SVec::from_iter_in([(T_OTHER, None, other)], TestHeap) };
     let (res, _) = call(&WhereSel { sel: only_other, imp: IMP, wh: where_marker }, wrap_ru);
     assert!(
         matches!(res, Err(Refused::Unselected { trait_, why: NotSelected::Unanswered, .. }) if trait_ == T_MARKER),
@@ -1498,7 +1499,7 @@ fn an_impls_empty_column_clause_is_tied_where_it_names_a_region() {
 
     let (res, rec) = call(&WhereSel { sel: both(), imp: IMP, wh: ImplWhere::NONE }, wrap_ru);
     assert_eq!(res, Ok(()));
-    assert!(rec.statics.is_empty() && !rejects(&rec, &[0], &[]), "CONTROL: no where-clause, nothing asked of `'x`: {:?}", rec.statics);
+    assert!(rec.statics.is_empty() && !rejects(&rec, &[0], &[]), "CONTROL: no where-clause, nothing asked of `'x`: {:?}", rec.statics.as_slice());
 }
 
 /// A PROJECTION CLAUSE WITH AN EMPTY COLUMN (relate.rs `proj_of`). Rust's rule (the Reference,
@@ -1555,7 +1556,7 @@ fn a_builtin_proof_ties_only_what_names_nothing() {
     let visitor = t.extrait(T_VISITOR, &[p0]);
     let facts = Facts::default().trait_(T_TR, 0).trait_(T_VISITOR, 1).adt(K_PLAIN, 0, &[]);
     let cols = Columns::new(t.t.view(), &facts, &facts);
-    let builtin = |k: ItemKey| Sel { rows: SVec::from_array_in([(k, None, Selection::Not(NotSelected::Builtin))], alloc()) };
+    let builtin = |k: ItemKey| Sel { rows: SVec::from_iter_in([(k, None, Selection::Not(NotSelected::Builtin))], TestHeap) };
 
     let p = params(0, &[]);
     let inputs = [ty(p0, NONE)];
@@ -1565,7 +1566,7 @@ fn a_builtin_proof_ties_only_what_names_nothing() {
     let generics = GenericArgs { lifetimes: SlotRange::EMPTY, types: &types };
     let (res, rec) = run(&cols, &builtin(T_TR), &Own::default(), 0, Callee::Fn(sig), generics, &[arg(plain, 0, 0)], arg(unit, 0, 0));
     assert_eq!(res, Ok(()), "`Plain: Marker` by a builtin rule");
-    assert!(rec.subsets.is_empty() && rec.statics.is_empty(), "nothing tied: {:?}", rec.subsets);
+    assert!(rec.subsets.is_empty() && rec.statics.is_empty(), "nothing tied: {:?}", rec.subsets.as_slice());
 
     let p = params(1, &[]);
     let tie = [ClauseIn::TraitOf { trait_ref: ty(visitor, P0), binders: 0 }];
@@ -1606,7 +1607,7 @@ fn bound_regions_pair_by_renaming_not_by_index() {
     let generics = GenericArgs { lifetimes: SlotRange::EMPTY, types: &types };
     let args = [arg(plain, 0, 0)];
     let impl_of = |header: PTy, col: &'static [Region]| Sel {
-        rows: SVec::from_array_in([(T_TR, None, Selection::Impl { head: ImplHead { imp: IMP, lifetimes: 0, types: 0, trait_ref: ty(header, col) }, value: None })], alloc()),
+        rows: SVec::from_iter_in([(T_TR, None, Selection::Impl { head: ImplHead { imp: IMP, lifetimes: 0, types: 0, trait_ref: ty(header, col) }, value: None })], TestHeap),
     };
 
     const L20: &[Region] = &[Region::Late { binder: 2, var: 0 }];
@@ -1614,7 +1615,7 @@ fn bound_regions_pair_by_renaming_not_by_index() {
     let sig = Sig { item: METHOD, params: ParamsView::of(&p), inputs: &inputs, output: ty(unit, NONE), clauses: &tie };
     let (res, rec) = run(&cols, &impl_of(header_one, L20), &Own::default(), 0, Callee::Fn(sig), generics, &args, arg(unit, 0, 0));
     assert_eq!(res, Ok(()), "the impl's binder 2 and the callee's binder 2 are one binder renamed");
-    assert!(rec.subsets.is_empty() && rec.statics.is_empty(), "a renaming emits nothing: {:?}", rec.subsets);
+    assert!(rec.subsets.is_empty() && rec.statics.is_empty(), "a renaming emits nothing: {:?}", rec.subsets.as_slice());
 
     const L20_L20: &[Region] = &[Region::Late { binder: 2, var: 0 }, Region::Late { binder: 2, var: 0 }];
     const L20_L21: &[Region] = &[Region::Late { binder: 2, var: 0 }, Region::Late { binder: 2, var: 1 }];
@@ -1646,9 +1647,9 @@ fn a_const_argument_relates_nothing() {
     let b_type = t.adt(K_ARR, &[r, u8_]);
     let facts = Facts::default().adt(K_ARR, 0, &[Variance::Co, Variance::In]);
     let cols = Columns::new(t.t.view(), &facts, &facts);
-    let origins: SVec<Origin> = (0..2).map(Origin).collect_in(alloc());
+    let origins = SVec::from_iter_in((0..2).map(Origin), TestHeap);
     let go = |b: PTy| {
-        let mut rec = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+        let mut rec = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
         let res = {
             let own = Own::default();
             let sel = Sel::default();
@@ -1684,9 +1685,9 @@ fn same_alias_requires_erased_equal_subjects() {
         .adt(K_WRAP, 1, &[Variance::Co])
         .adt(K_PLAIN, 0, &[]);
     let cols = Columns::new(t.t.view(), &facts, &facts);
-    let origins: SVec<Origin> = (0..2).map(Origin).collect_in(alloc());
+    let origins = SVec::from_iter_in((0..2).map(Origin), TestHeap);
     let go = |lhs: Arg, rhs: Arg| {
-        let mut rec = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+        let mut rec = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
         let res = {
             let own = Own::default();
             let sel = Sel::default();
@@ -1767,7 +1768,7 @@ fn assoc_item_bounds_prove_alias_trait_clauses() {
     let sel_with = AssocSel { bound: Some((1, [cv])) };
     let (res, rec) = run(&cols, &sel_with, &Own::default(), 4, Callee::Fn(sig), generics, &args, dest);
     assert_eq!(res, Ok(()), "assoc item bound proves P::Searcher<'a>: Searcher<'a>: {res:?}");
-    assert!(reach(&rec, 1).contains(&0) && reach(&rec, 0).contains(&1), "slot 1 tied to 'a (slot 0): {:?}", rec.subsets);
+    assert!(reach(&rec, 1).contains(&0) && reach(&rec, 0).contains(&1), "slot 1 tied to 'a (slot 0): {:?}", rec.subsets.as_slice());
 
     let sel_without = AssocSel { bound: None };
     let (res, _) = run(&cols, &sel_without, &Own::default(), 4, Callee::Fn(sig), generics, &args, dest);
@@ -1892,7 +1893,7 @@ fn higher_ranked_clause_instantiation_and_negative_control() {
     let own_hrtb = OwnClauses { views: [ClauseView { nth: 0, binders: 1, col: ColView::of(&hrtb_col), outlives: None }] };
     let (res, rec) = run(&cols, &Sel::default(), &own_hrtb, 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
     assert_eq!(res, Ok(()), "for<'a> Tr<&'a u8> proves Tr<&'x u8>: {res:?}");
-    assert!(!rejects(&rec, &[1], &[10]), "local slot 1 does not reach any universal: {:?}", rec.subsets);
+    assert!(!rejects(&rec, &[1], &[10]), "local slot 1 does not reach any universal: {:?}", rec.subsets.as_slice());
 
     // Negative control: caller only has `Param(0): Tr<&'y u8>` (`P0` -> universal `Origin(10)`),
     // while callee demands `Param(0): for<'b> Tr<&'b u8>` (`L00` -> rigid placeholder!).
@@ -1908,7 +1909,7 @@ fn higher_ranked_clause_instantiation_and_negative_control() {
     assert_eq!(res, Ok(()), "clause Skolemization emits placeholder constraint: {res:?}");
     assert!(!rec.placeholders.is_empty(), "callee's for<'b> must create a rigid placeholder");
     let ph = rec.placeholders[0];
-    assert!(rejects(&rec, &[], &[ph, 10]), "CONTROL: fixed `'y` (Origin(10)) cannot satisfy `for<'b>` (placeholder {ph}): {:?}", rec.subsets);
+    assert!(rejects(&rec, &[], &[ph, 10]), "CONTROL: fixed `'y` (Origin(10)) cannot satisfy `for<'b>` (placeholder {ph}): {:?}", rec.subsets.as_slice());
 }
 
 /// `BinderCtx::Dynamic(In)` Skolemization: a `dyn for<'a> Tr<'a>` in an invariant position
@@ -1943,7 +1944,7 @@ fn dynamic_in_binder_skolemizes_rigidly_against_caller() {
     let ph = rec.placeholders[0];
     // Slot 3 (caller's predicate slot) is equated with the rigid placeholder `ph`:
     // if slot 3 were a caller universal (not existential), `rejects` catches it!
-    assert!(reach(&rec, 3).contains(&ph) && reach(&rec, ph).contains(&3), "slot 3 must equate with placeholder {ph}: {:?}", rec.subsets);
+    assert!(reach(&rec, 3).contains(&ph) && reach(&rec, ph).contains(&3), "slot 3 must equate with placeholder {ph}: {:?}", rec.subsets.as_slice());
     assert!(rejects(&rec, &[], &[3, ph]), "CONTROL: a caller universal at slot 3 cannot equal rigid placeholder {ph}");
 }
 
@@ -1976,14 +1977,14 @@ fn implied_alias_outlives_from_owner_signature() {
     // Impl `<[T] as Index<I>>::Output = <I as SliceIndex<[T]>>::Output`
     let header = t.extrait(T_INDEX, &[slice_t, p1]);
     let sel = Sel {
-        rows: SVec::from_array_in([(
+        rows: SVec::from_iter_in([(
             T_INDEX,
             Some(OUTPUT),
             Selection::Impl {
                 head: ImplHead { imp: IMP, lifetimes: 0, types: 2, trait_ref: ty(header, NONE) },
                 value: Some(ImplValue { value: ty(slice_idx_out, NONE), gat_lifetimes: 0 }),
             },
-        )], alloc()),
+        )], TestHeap),
     };
 
     // Callee: `fn index<'0, Self, Idx>(&'0 self, i: Idx) -> &'0 <Self as Index<Idx>>::Output`
@@ -2024,12 +2025,12 @@ fn implied_alias_outlives_from_owner_signature() {
     assert!(
         !rec.subsets.iter().any(|&(a, _)| a == 21),
         "I (Origin(21)) must NOT be constrained when Owner::sig implies `&'a I::Output`: {:?}",
-        rec.subsets,
+        rec.subsets.as_slice(),
     );
     assert!(
         rec.subsets.iter().any(|&(a, _)| a == 10),
         "implied `'a` (Origin(10)) must constrain the call's lifetime: {:?}",
-        rec.subsets,
+        rec.subsets.as_slice(),
     );
 
     // Negative control: without Owner::sig, `I` (Origin(21)) IS constrained.
@@ -2039,7 +2040,7 @@ fn implied_alias_outlives_from_owner_signature() {
     assert!(
         rec.subsets.iter().any(|&(a, _)| a == 21),
         "CONTROL: without Owner::sig, `I` (Origin(21)) must be constrained: {:?}",
-        rec.subsets,
+        rec.subsets.as_slice(),
     );
 }
 
@@ -2083,10 +2084,10 @@ fn dynamic_co_binder_skolemizes_via_canonical_dyn_placeholder() {
         }
     }
 
-    let origins: SVec<Origin> = (0..4).map(Origin).collect_in(alloc());
+    let origins = SVec::from_iter_in((0..4).map(Origin), TestHeap);
     let mut out = RecDyn {
-        rec: Rec { next: 100, subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()) },
-        dyn_ph: SVec::new_in(alloc()),
+        rec: Rec { next: 100, subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap) },
+        dyn_ph: SVec::new_in(TestHeap),
     };
     let sel = Sel::default();
     let own = Own::default();
@@ -2097,7 +2098,7 @@ fn dynamic_co_binder_skolemizes_via_canonical_dyn_placeholder() {
     assert_eq!(res, Ok(()), "shared `&dyn for<'a> Tr<'a>` lowers cleanly: {res:?}");
     assert_eq!(out.dyn_ph.len(), 1, "Dynamic(Co) must invoke dyn_placeholder(0)");
     let ph = out.dyn_ph[0].0;
-    assert!(reach(&out.rec, 3).contains(&ph) && reach(&out.rec, ph).contains(&3), "slot 3 must equate with dyn_placeholder(0) ({ph}): {:?}", out.rec.subsets);
+    assert!(reach(&out.rec, 3).contains(&ph) && reach(&out.rec, ph).contains(&3), "slot 3 must equate with dyn_placeholder(0) ({ph}): {:?}", out.rec.subsets.as_slice());
     assert!(rejects(&out.rec, &[], &[3, ph]), "CONTROL: a caller universal at slot 3 cannot equal rigid dyn_placeholder {ph}");
 }
 
@@ -2162,28 +2163,28 @@ fn higher_ranked_clause_skolemizes_and_rejects_static_escape() {
     let generics = GenericArgs { lifetimes: SlotRange::EMPTY, types: &[] };
 
     let impl_poly = Sel {
-        rows: SVec::from_array_in([(
+        rows: SVec::from_iter_in([(
             T_VISITOR,
             None,
             Selection::Impl { head: ImplHead { imp: IMP, lifetimes: 1, types: 0, trait_ref: ty(clause_tr, P0_P0) }, value: None },
-        )], alloc()),
+        )], TestHeap),
     };
     let (res, rec) = run(&cols, &impl_poly, &Own::default(), 0, Callee::Fn(sig), generics, &[], arg(unit, 0, 0));
     assert_eq!(res, Ok(()), "`for<'a> Wrap<'a>: Visitor<'a>` satisfied by `impl<'a> Visitor<'a> for Wrap<'a>`: {res:?}");
     assert!(!rec.placeholders.is_empty(), "clause binder must Skolemize to a rigid placeholder");
-    assert!(rec.statics.is_empty(), "polymorphic impl must not demand `'static`: {:?}", rec.statics);
+    assert!(rec.statics.is_empty(), "polymorphic impl must not demand `'static`: {:?}", rec.statics.as_slice());
 
     let impl_static = Sel {
-        rows: SVec::from_array_in([(
+        rows: SVec::from_iter_in([(
             T_VISITOR,
             None,
             Selection::Impl { head: ImplHead { imp: IMP, lifetimes: 0, types: 0, trait_ref: ty(clause_tr, ST_ST) }, value: None },
-        )], alloc()),
+        )], TestHeap),
     };
     let (res, rec) = run(&cols, &impl_static, &Own::default(), 0, Callee::Fn(sig), generics, &[], arg(unit, 0, 0));
     assert_eq!(res, Ok(()), "constraints emitted for borrow checker");
     let ph = rec.placeholders[0];
-    assert!(rejects(&rec, &[], &[ph]), "NEGATIVE CONTROL: `for<'a>` placeholder {ph} cannot satisfy `'static` (statics={:?}, subsets={:?})", rec.statics, rec.subsets);
+    assert!(rejects(&rec, &[], &[ph]), "NEGATIVE CONTROL: `for<'a>` placeholder {ph} cannot satisfy `'static` (statics={:?}, subsets={:?})", rec.statics.as_slice(), rec.subsets.as_slice());
 }
 
 /// Associated type item outlives bound (`trait Database { type Error: 'static; }`):
@@ -2228,11 +2229,11 @@ fn assoc_type_item_outlives_bound_proves_alias_static() {
 
     let (res, rec) = run(&cols, &sel_with, &Own::default(), 0, Callee::Fn(sig), generics, &[], arg(unit, 0, 0));
     assert_eq!(res, Ok(()), "`type Error: 'static` proves `<DB as Tr>::Error: 'static`");
-    assert!(rec.statics.is_empty(), "`DB` (param origin 20) must NOT be forced `'static`: {:?}", rec.statics);
+    assert!(rec.statics.is_empty(), "`DB` (param origin 20) must NOT be forced `'static`: {:?}", rec.statics.as_slice());
 
     let (res, rec_neg) = run(&cols, &Sel::default(), &Own::default(), 0, Callee::Fn(sig), generics, &[], arg(unit, 0, 0));
     assert_eq!(res, Ok(()), "without item bound, falls back to components");
-    assert!(rec_neg.statics.contains(&20), "NEGATIVE CONTROL: without `type Error: 'static`, `ρ_DB` (20) must outlive `'static`: {:?}", rec_neg.statics);
+    assert!(rec_neg.statics.contains(&20), "NEGATIVE CONTROL: without `type Error: 'static`, `ρ_DB` (20) must outlive `'static`: {:?}", rec_neg.statics.as_slice());
 }
 
 /// Opaque ancestor clause elaboration for `PNode::Alias` subjects (`test_tx_iterator_for_payload`
@@ -2364,10 +2365,10 @@ fn dyn_clause_skolemization_shares_canonical_placeholder_across_calls() {
         }
     }
 
-    let origins: SVec<Origin> = (0..2).map(Origin).collect_in(alloc());
+    let origins = SVec::from_iter_in((0..2).map(Origin), TestHeap);
     let mut out = RecDyn {
-        rec: Rec { next: 100, subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()) },
-        dyn_ph: SVec::new_in(alloc()),
+        rec: Rec { next: 100, subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap) },
+        dyn_ph: SVec::new_in(TestHeap),
     };
     let sel = Sel::default();
     let own = Own::default();
@@ -2456,15 +2457,15 @@ fn opaque_supertrait_static_outlives_does_not_constrain_captures() {
     let types_ok = [arg(op_static, 0, 2)];
     let (res, rec) = run(&cols, &sel, &Own::default(), 2, Callee::Fn(sig), GenericArgs { lifetimes: SlotRange::EMPTY, types: &types_ok }, &[arg(op_static, 0, 2)], arg(unit, 2, 0));
     assert_eq!(res, Ok(()), "opaque with supertrait `'static` must satisfy `T: 'static`: {res:?}");
-    assert!(rec.statics.is_empty(), "captured lifetimes must NOT be forced `'static`: {:?}", rec.statics);
+    assert!(rec.statics.is_empty(), "captured lifetimes must NOT be forced `'static`: {:?}", rec.statics.as_slice());
 
     // Negative control: `OpaquePlain<'0, '1>: 'static` MUST require both `'0: 'static` and `'1: 'static`.
     let types_plain = [arg(op_plain, 0, 2)];
     let (res_plain, rec_plain) = run(&cols, &sel, &Own::default(), 2, Callee::Fn(sig), GenericArgs { lifetimes: SlotRange::EMPTY, types: &types_plain }, &[arg(op_plain, 0, 2)], arg(unit, 2, 0));
     assert_eq!(res_plain, Ok(()));
-    let mut statics: SVec<u32> = rec_plain.statics.clone();
+    let mut statics = rec_plain.statics;
     statics.sort_unstable();
-    assert_eq!(statics, [0, 1], "NEGATIVE CONTROL: plain opaque must require both captured lifetimes to be `'static`");
+    assert_eq!(statics.as_slice(), [0, 1], "NEGATIVE CONTROL: plain opaque must require both captured lifetimes to be `'static`");
 }
 
 /// Target 4 (`validator.rs::validate_each` shape): an assumed higher-ranked GAT projection
@@ -2587,7 +2588,7 @@ fn call_in_reuses_scratch_in_bump_frame() {
     let mut scratch = crate::CallScratch::new_in(&*frame);
     let mut used_after_first = 0usize;
     for iter in 0..500usize {
-        let mut rec = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+        let mut rec = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
         let res = {
             let mut cx = Cx { types: &cols, sig_types: &cols, selected: &sel, owner: &own, origins: &origins, out: &mut rec };
             crate::call_in(&mut cx, Callee::Fn(sig), GenericArgs { lifetimes: SlotRange::EMPTY, types: &types }, &args, dest, &mut scratch)
@@ -2735,8 +2736,8 @@ fn higher_ranked_impl_projection_propagates_bound_type_param() {
     assert!(
         reach(&rec, 2).contains(&STATIC_NODE),
         "propagated R = &'2 u8 must still satisfy impl's `R: 'static` bound; statics={:?} subsets={:?}",
-        rec.statics,
-        rec.subsets,
+        rec.statics.as_slice(),
+        rec.subsets.as_slice(),
     );
 }
 
@@ -2841,8 +2842,8 @@ fn impl_header_walks_non_alias_arg_before_alias_arg() {
     assert_eq!(res, Ok(()), "deferred alias header kid must normalize after T is bound: {res:?}");
     // Soundness check: `'0` (`&'0 mut Caller`) and `'1` (`StoreContextMut<'1, Host>`) must be tied
     // invariantly (`0 <: 1` and `1 <: 0`).
-    assert!(reach(&rec, 0).contains(&1), "must constrain '0 <: '1: {:?}", rec.subsets);
-    assert!(reach(&rec, 1).contains(&0), "must constrain '1 <: '0: {:?}", rec.subsets);
+    assert!(reach(&rec, 0).contains(&1), "must constrain '0 <: '1: {:?}", rec.subsets.as_slice());
+    assert!(reach(&rec, 1).contains(&0), "must constrain '1 <: '0: {:?}", rec.subsets.as_slice());
 }
 
 /// Builtin `<dyn Tr + 't as Pointee>::Metadata` relating against `DynMetadata<dyn Tr + 'o>`
@@ -2909,8 +2910,8 @@ fn pointee_dyn_metadata_relates_dyn_object_lifetimes_soundly() {
         dest,
     );
     assert_eq!(res, Ok(()), "Pointee::Metadata for dyn Trait must relate cleanly: {res:?}");
-    assert!(reach(&rec, 0).contains(&1), "must relate DynMetadata's '0 <: dest *const dyn '1: {:?}", rec.subsets);
-    assert!(!reach(&rec, 1).contains(&0), "DynMetadata is covariant, not invariant: {:?}", rec.subsets);
+    assert!(reach(&rec, 0).contains(&1), "must relate DynMetadata's '0 <: dest *const dyn '1: {:?}", rec.subsets.as_slice());
+    assert!(!reach(&rec, 1).contains(&0), "DynMetadata is covariant, not invariant: {:?}", rec.subsets.as_slice());
 
     // Negative soundness control: mismatched `DynMetadata<dyn Other>` against `<dyn Reflect as Pointee>::Metadata` MUST fail with `Shape`.
     let bad_args = [arg(dyn_meta_other, 0, 1)];
@@ -3016,14 +3017,14 @@ fn builtin_fn_trait_peels_mut_ref_closure_and_enforces_regions() {
     let dest = arg(r_u8, 3, 1);
 
     let origins = [Origin(0), Origin(1), Origin(2), Origin(3)];
-    let mut rec = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+    let mut rec = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
     let own = ClosureOwn { sig_ty: closure_sig_ty };
     let res = {
         let mut cx = Cx { types: &cols, sig_types: &cols, selected: &FnSel, owner: &own, origins: &origins, out: &mut rec };
         call(&mut cx, Callee::Fn(sig), GenericArgs { lifetimes: SlotRange::EMPTY, types: &types }, &args, dest, alloc())
     };
     assert_eq!(res, Ok(()), "`&mut closure` must satisfy builtin FnMut + FnOnce::Output: {res:?}");
-    assert!(reach(&rec, 2).contains(&3), "closure input '2 must flow to output '3: {:?}", rec.subsets);
+    assert!(reach(&rec, 2).contains(&3), "closure input '2 must flow to output '3: {:?}", rec.subsets.as_slice());
     assert!(!reach(&rec, 0).contains(&STATIC_NODE), "plain FnMut must not require &'0 mut to be 'static");
 
     // Negative soundness control: adding `F: 'static` MUST constrain the outer `&'0 mut` reference
@@ -3034,7 +3035,7 @@ fn builtin_fn_trait_peels_mut_ref_closure_and_enforces_regions() {
         ClauseIn::TypeOutlives { subject: ty(p0, NONE), region: Region::Static },
     ];
     let static_sig = Sig { item: F_APPLY, params: ParamsView::of(&p), inputs: &inputs, output: ty(p1, NONE), clauses: &static_clauses };
-    let mut rec2 = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+    let mut rec2 = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
     let res2 = {
         let mut cx = Cx { types: &cols, sig_types: &cols, selected: &FnSel, owner: &own, origins: &origins, out: &mut rec2 };
         call(&mut cx, Callee::Fn(static_sig), GenericArgs { lifetimes: SlotRange::EMPTY, types: &types }, &args, dest, alloc())
@@ -3286,7 +3287,7 @@ fn try_as_dyn_compatible_ties_object_lifetime_invariantly() {
     );
     assert_eq!(res_info, Ok(()), "trait_info_of::<dyn DebugForm>() must prove TryAsDynCompatible: {res_info:?}");
     // Fresh late-bound origin (100) must be tied invariantly to slot 0 (`'o`).
-    assert!(reach(&rec_info, 100).contains(&0) && reach(&rec_info, 0).contains(&100), "must tie 'a == 'o: {:?}", rec_info.subsets);
+    assert!(reach(&rec_info, 100).contains(&0) && reach(&rec_info, 0).contains(&100), "must tie 'a == 'o: {:?}", rec_info.subsets.as_slice());
 
     // Positive 2: `fn try_as_dyn<'a, T: 'a, U: TryAsDynCompatible<'a>>(_: T) -> ()`
     // Called with `T = &'0 u8`, `U = dyn DebugForm + '1` -> must constrain `'0: '1`.
@@ -3302,13 +3303,13 @@ fn try_as_dyn_compatible_ties_object_lifetime_invariantly() {
         &[arg(r_u8, 0, 1)], arg(unit, 0, 0),
     );
     assert_eq!(res_try, Ok(()), "try_as_dyn with dyn DebugForm + '1 must succeed: {res_try:?}");
-    assert!(reach(&rec_try, 0).contains(&1), "T: 'a + U: TryAsDynCompatible<'a> must enforce '0: '1: {:?}", rec_try.subsets);
-    assert!(!reach(&rec_try, 1).contains(&0), "T: 'a is one-way, must not force '1: '0: {:?}", rec_try.subsets);
+    assert!(reach(&rec_try, 0).contains(&1), "T: 'a + U: TryAsDynCompatible<'a> must enforce '0: '1: {:?}", rec_try.subsets.as_slice());
+    assert!(!reach(&rec_try, 1).contains(&0), "T: 'a is one-way, must not force '1: '0: {:?}", rec_try.subsets.as_slice());
 
     // Negative soundness control 1: `try_as_dyn<'a, &'0 u8, dyn DebugForm + 'static>` MUST
     // constrain `'0: 'static` via `'0: 'a == 'u: 'static`.
     let p_early = params(1, &[]);
-    let mut rec_static = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+    let mut rec_static = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
     let clauses_static_dyn = [
         ClauseIn::TypeOutlives { subject: ty(p0, NONE), region: Region::Param(0) },
         ClauseIn::TraitOf { trait_ref: ty(try_clause_p1, &[Region::Param(0)]), binders: 0 },
@@ -3331,8 +3332,8 @@ fn try_as_dyn_compatible_ties_object_lifetime_invariantly() {
     assert!(
         reach(&rec_static, 0).contains(&STATIC_NODE),
         "CONTROL: &'local u8 -> dyn DebugForm + 'static MUST constrain 'local: 'static: subsets={:?}, statics={:?}",
-        rec_static.subsets,
-        rec_static.statics,
+        rec_static.subsets.as_slice(),
+        rec_static.statics.as_slice(),
     );
 
     // Negative soundness control 2: non-`Dynamic` subject `u8: TryAsDynCompatible<'a>` MUST be
@@ -3437,12 +3438,12 @@ fn impl_header_alias_enforces_assoc_impl_where_clauses() {
         &[arg(mut_caller, 0, 2)], arg(store_host, 2, 1),
     );
     assert_eq!(res, Ok(()), "Caller<'b, Host> with AsContext selected must succeed: {res:?}");
-    assert!(reach(&rec, 0).contains(&2) && reach(&rec, 2).contains(&0), "'0 and '2 must tie invariantly: {:?}", rec.subsets);
+    assert!(reach(&rec, 0).contains(&2) && reach(&rec, 2).contains(&0), "'0 and '2 must tie invariantly: {:?}", rec.subsets.as_slice());
     assert!(
         reach(&rec, 1).contains(&STATIC_NODE),
         "AsContext impl where-clause `'b: 'static` MUST be enforced on slot 1: subsets={:?}, statics={:?}",
-        rec.subsets,
-        rec.statics,
+        rec.subsets.as_slice(),
+        rec.statics.as_slice(),
     );
 
     // Negative soundness control: when `AsContext::Data` is `Unanswered`, MUST refuse `Unselected`
@@ -3529,11 +3530,11 @@ fn future_output_slices_trailing_slots_without_constraining_captures() {
         arg(dyn_ty, 2, 1),
     );
     assert_eq!(res, Ok(()), "block_on<PNode::Future> must succeed: {res:?}");
-    assert!(reach(&rec, 1).contains(&2), "future output slot 1 must flow to dest slot 2: {:?}", rec.subsets);
+    assert!(reach(&rec, 1).contains(&2), "future output slot 1 must flow to dest slot 2: {:?}", rec.subsets.as_slice());
     assert!(
         !reach(&rec, 0).contains(&2) && !reach(&rec, 0).contains(&1),
         "unrelated capture slot 0 must NOT be forced to outlive output/dest: {:?}",
-        rec.subsets,
+        rec.subsets.as_slice(),
     );
 
     // 2. `fn needs_static<F: Future>(f: F) -> F::Output where F::Output: 'static`:
@@ -3558,14 +3559,14 @@ fn future_output_slices_trailing_slots_without_constraining_captures() {
     assert!(
         reach(&rec_static, 1).contains(&STATIC_NODE),
         "F::Output: 'static must constrain future output slot 1 to 'static: subsets={:?}, statics={:?}",
-        rec_static.subsets,
-        rec_static.statics,
+        rec_static.subsets.as_slice(),
+        rec_static.statics.as_slice(),
     );
     assert!(
         !reach(&rec_static, 0).contains(&STATIC_NODE),
         "F::Output: 'static must NOT constrain unrelated capture slot 0 to 'static: subsets={:?}, statics={:?}",
-        rec_static.subsets,
-        rec_static.statics,
+        rec_static.subsets.as_slice(),
+        rec_static.statics.as_slice(),
     );
 
     // 3. Malformed control: a `PNode::Future` whose slot count is smaller than `count(output)`
@@ -3736,15 +3737,15 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
             r.contains(&1) || r.contains(&STATIC_NODE)
         }),
         "NEGATIVE (#25860): rigid for<'x> placeholder MUST be constrained to outlive 'b (Origin(1)) or 'static: phs={:?}, subsets={:?}, statics={:?}",
-        rec_bad.placeholders,
-        rec_bad.subsets,
-        rec_bad.statics,
+        rec_bad.placeholders.as_slice(),
+        rec_bad.subsets.as_slice(),
+        rec_bad.statics.as_slice(),
     );
 
     // 2. NEGATIVE (`FnPtr` indirect): `expand_generic(p, x)` where `p: fn(&'2 &'3 (), &'3 T) -> &'2 T`
     // (slots `[2, 3, 3, 2]`): `&'2 &'3 ()` implies `'3: '2`, so `'!x -> '3 -> '2 -> '1` (or `'!x -> '3 -> 'static`)!
     let fp_origins = [Origin(0), Origin(1), Origin(2), Origin(3), Origin(3), Origin(2)];
-    let mut rec_fp = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+    let mut rec_fp = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
     let res_fp = {
         let mut cx = Cx { types: &cols, sig_types: &cols, selected: &sel, owner: &own, origins: &fp_origins, out: &mut rec_fp };
         call(
@@ -3763,9 +3764,9 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
             r.contains(&1) || r.contains(&STATIC_NODE)
         }),
         "NEGATIVE (#25860 FnPtr): rigid for<'x> placeholder MUST be constrained to outlive 'b (Origin(1)) or 'static: phs={:?}, subsets={:?}, statics={:?}",
-        rec_fp.placeholders,
-        rec_fp.subsets,
-        rec_fp.statics,
+        rec_fp.placeholders.as_slice(),
+        rec_fp.subsets.as_slice(),
+        rec_fp.statics.as_slice(),
     );
 
     // 3. POSITIVE (`ok_hrtb`): `valid_hrtb<T, F: for<'a, 'b> Fn(&'a &'b (), &'b T) -> &'a T>(f: F, x: &'0 T) -> &'0 T`
@@ -3797,7 +3798,7 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
                 assert!(
                     !reach(&rec_hrtb, ph1).contains(&ph2),
                     "POSITIVE (ok_hrtb): goal's own `&'a &'b ()` discharges `'?b: '?a`, so {ph1:?} must not be forced to outlive {ph2:?}: subsets={:?}",
-                    rec_hrtb.subsets,
+                    rec_hrtb.subsets.as_slice(),
                 );
             }
         }
@@ -3830,7 +3831,7 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
         assert!(
             !reach(&rec_row, 0).contains(&ph),
             "POSITIVE (Row::name): goal's own `&'a Row<'r>` discharges `'r: '?a`, so 'r (Origin(0)) must not be forced to outlive placeholder {ph:?}: subsets={:?}",
-            rec_row.subsets,
+            rec_row.subsets.as_slice(),
         );
     }
 }
@@ -4059,7 +4060,7 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
     // Origin(0) is caller's `'a`; Origin(1) is closure owner slot `'c`; Origin(2) is call's `T` slot.
     // `'c: '?e` must be discharged by `'c == 'T -> '!s == '?e`, so Origin(0) must NOT reach any placeholder.
     let origins = [Origin(0), Origin(1), Origin(2)];
-    let mut rec = Rec { subsets: SVec::new_in(alloc()), statics: SVec::new_in(alloc()), placeholders: SVec::new_in(alloc()), next: 100 };
+    let mut rec = Rec { subsets: SVec::new_in(TestHeap), statics: SVec::new_in(TestHeap), placeholders: SVec::new_in(TestHeap), next: 100 };
     let own = CloOwn { sig_ty: closure_sig_ty, col: CSIG_COL, nsig: 1 };
     let res = {
         let mut cx = Cx { types: &cols, sig_types: &cols, selected: &FnSel, owner: &own, origins: &origins, out: &mut rec };
@@ -4074,10 +4075,10 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
     };
     assert_eq!(res, Ok(()), "POSITIVE (Closure): Ref::map-style closure over covariant Cov<'a> must lower cleanly: {res:?}");
     assert!(!rec.placeholders.is_empty(), "the goal must introduce a rigid lifetime");
-    assert!(reach(&rec, 1).contains(&2) && reach(&rec, 2).contains(&1), "closure and goal must agree on T: {:?}", rec.subsets);
+    assert!(reach(&rec, 1).contains(&2) && reach(&rec, 2).contains(&1), "closure and goal must agree on T: {:?}", rec.subsets.as_slice());
     let from_item = reach(&rec, 0);
     for &ph in rec.placeholders.iter() {
-        assert!(!from_item.contains(&ph), "the item lifetime must not reach the binder: {:?}", rec.subsets);
+        assert!(!from_item.contains(&ph), "the item lifetime must not reach the binder: {:?}", rec.subsets.as_slice());
     }
 
     // 2. NEGATIVE (unrelated lifetimes): `take(x: Cov<'0>, |c: &Cov<'1>| ...)` MUST still constrain
@@ -4085,7 +4086,7 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
     assert!(
         from_item.contains(&1) && rejects(&rec, &[], &[0, 1]),
         "NEGATIVE: passing Cov<'0> with callable expecting Cov<'1> must require '0: '1: subsets={:?}",
-        rec.subsets,
+        rec.subsets.as_slice(),
     );
 
     // text_in: the input and output occurrences of T have distinct owner slots.
@@ -4107,8 +4108,8 @@ fn hrtb_fn_trait_equates_covariant_arg_and_discharges_implied_bound() {
         );
         assert_eq!(res, Ok(()));
         assert!(!rec.placeholders.is_empty());
-        assert!(!rejects(&rec, &[0, 1, 2, 3], &rec.placeholders), "{:?}", rec.subsets);
-        assert!(rejects(&rec, &[2], &[1]), "the output region must outlive the input: {:?}", rec.subsets);
+        assert!(!rejects(&rec, &[0, 1, 2, 3], &rec.placeholders), "{:?}", rec.subsets.as_slice());
+        assert!(rejects(&rec, &[2], &[1]), "the output region must outlive the input: {:?}", rec.subsets.as_slice());
     }
 }
 
@@ -4162,7 +4163,7 @@ fn adversarial_hrtb_fn_ptr_lifetime_laundering_rejected() {
     assert!(
         rec.subsets.contains(&(ph, 0)),
         "contravariant HRTB check MUST emit `Placeholder('r): caller_origin` (rejecting fn(&'static str) -> for<'r> fn(&'r str)), got subsets={:?}",
-        rec.subsets
+        rec.subsets.as_slice()
     );
 }
 
@@ -4279,12 +4280,12 @@ fn issue_1636_query_data_option_static_gat_fetch_no_false_e0515() {
     assert!(
         reach(&rec, 2).contains(&4),
         "POSITIVE: world lifetime 'w (origin 2) must flow into return origin 4: subsets={:?}",
-        rec.subsets
+        rec.subsets.as_slice()
     );
     assert!(
         !reach(&rec, 1).contains(&4),
         "POSITIVE: local `&mut fetch.f1` reborrow (origin 1) MUST NOT reach return origin 4 (would cause false E0515): subsets={:?}",
-        rec.subsets
+        rec.subsets.as_slice()
     );
 
     // Negative control (rule 23): if `fetch_bad` returns `Option<Self::Item<'f, 's>>` borrowing the
@@ -4311,7 +4312,7 @@ fn issue_1636_query_data_option_static_gat_fetch_no_false_e0515() {
     assert!(
         reach(&rec_bad, 1).contains(&4),
         "CONTROL (rule 23): returning outer &'f mut borrow MUST constrain local origin 1 -> return origin 4: subsets={:?}",
-        rec_bad.subsets
+        rec_bad.subsets.as_slice()
     );
 }
 
@@ -4414,7 +4415,7 @@ fn wave19b_slice_index_exproj_alias_wf_normalizes_without_spurious_param_outlive
         arg(opt_ref_slice_u8, 1, 1),
     );
     assert!(res_ok.is_ok(), "POSITIVE: R: SliceIndex<[u8], Output = [u8]> must normalize without reading ρ_R: {res_ok:?}");
-    assert!(reach(&rec_ok, 0).contains(&1), "POSITIVE: &'0 [u8] must flow to return &'1 [u8]: {:?}", rec_ok.subsets);
+    assert!(reach(&rec_ok, 0).contains(&1), "POSITIVE: &'0 [u8] must flow to return &'1 [u8]: {:?}", rec_ok.subsets.as_slice());
 
     // NEGATIVE CONTROL 1: `R: SliceIndex<[T], Output = [T]>` normalizes to `[T]` and MUST constrain `ρ_T` (`Origin(21)`) : `'1` (return ref).
     let sig_inputs_p1 = [ty(ref_slice_p1, P0), ty(p0, NONE)];
@@ -4441,7 +4442,7 @@ fn wave19b_slice_index_exproj_alias_wf_normalizes_without_spurious_param_outlive
     assert!(
         reach(&rec_t, 21).contains(&1),
         "NEGATIVE CONTROL 1: normalized `[T]` behind `&'1` MUST emit ρ_T: '1 (21 -> 1): {:?}",
-        rec_t.subsets
+        rec_t.subsets.as_slice()
     );
 
     // NEGATIVE CONTROL 2: without `Output = [u8]` (only `R: SliceIndex<[u8]>`), `<R as SliceIndex<[u8]>>::Output`
@@ -4740,7 +4741,7 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
         arg(unit, 0, 0),
     );
     assert_eq!(res1, Ok(()), "POSITIVE (zerovec): assoc trait-only bound `type ULE: Ule` must prove ULE: 'static: {res1:?}");
-    assert!(rec1.statics.is_empty(), "POSITIVE (zerovec): must NOT require ρ_T: 'static: statics={:?}", rec1.statics);
+    assert!(rec1.statics.is_empty(), "POSITIVE (zerovec): must NOT require ρ_T: 'static: statics={:?}", rec1.statics.as_slice());
 
     // 1b. NEGATIVE CONTROL (`zerovec`): `type ULE: NoStatic` MUST still fall through and require `ρ_T(20): 'static`.
     let sel_assoc_bad = SuperSel { ule_views: &ule_views, assoc_views: &assoc_nost_views };
@@ -4758,7 +4759,7 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
     assert!(
         rec1b.statics.contains(&20),
         "NEGATIVE CONTROL: without 'static supertrait, must require ρ_T(20): 'static, got {:?}",
-        rec1b.statics
+        rec1b.statics.as_slice()
     );
 
     // 2. POSITIVE (`clap_builder`): `owner.clauses()` has `where T::ULE: Ule` (with no assoc_clauses).
@@ -4789,7 +4790,7 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
         arg(unit, 0, 0),
     );
     assert_eq!(res2, Ok(()), "POSITIVE (clap_builder): owner clause `T::ULE: Ule` must prove T::ULE: 'static: {res2:?}");
-    assert!(rec2.statics.is_empty(), "POSITIVE (clap_builder): must NOT require ρ_T: 'static: {:?}", rec2.statics);
+    assert!(rec2.statics.is_empty(), "POSITIVE (clap_builder): must NOT require ρ_T: 'static: {:?}", rec2.statics.as_slice());
 
     // 3. NEGATIVE CONTROL (slot soundness): owner clause `<T as Lifed<'a>>::A: Ule` (slot `'a` = Param(0) = Origin(0))
     //    MUST NOT prove `<T as Lifed<'b>>::A: 'static` (slot `'b` = Origin(1)).
@@ -4818,7 +4819,7 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
     assert!(
         rec3.statics.contains(&1) && rec3.statics.contains(&50),
         "NEGATIVE CONTROL: `<T as Lifed<'a>>::A: Ule` must NOT prove `<T as Lifed<'b>>::A: 'static`; statics={:?}",
-        rec3.statics
+        rec3.statics.as_slice()
     );
 
     // The associated item's own predicates must match the same lifetime too.
@@ -4924,16 +4925,16 @@ fn wave22c_toml_alias_implied_bound_emits_slot_congruence() {
         arg(unit, 0, 0),
     );
     assert_eq!(res, Ok(()), "POSITIVE (toml): RFC 1214 implied bound must discharge Output: 'o1: {res:?}");
-    assert!(!reach(&rec, 50).contains(&0), "POSITIVE (toml): must NOT demand ρ_I: 'o1: subsets={:?}", rec.subsets);
+    assert!(!reach(&rec, 50).contains(&0), "POSITIVE (toml): must NOT demand ρ_I: 'o1: subsets={:?}", rec.subsets.as_slice());
     assert!(
         reach(&rec, 10).contains(&1) && reach(&rec, 1).contains(&10),
         "SOUNDNESS: must emit invariant congruence 'i(10) == 'o2(1): subsets={:?}",
-        rec.subsets
+        rec.subsets.as_slice()
     );
     assert!(
         reach(&rec, 11).contains(&0),
         "SOUNDNESS: must emit implied bound 'a(11): 'o1(0): subsets={:?}",
-        rec.subsets
+        rec.subsets.as_slice()
     );
 }
 
@@ -5044,7 +5045,7 @@ fn wave22c_winnow_unbound_unbound_impl_header_bridges_existentially() {
     assert!(
         reach(&rec_b, 1).contains(&0),
         "NEGATIVE CONTROL (winnow): bridged 'a: 'b must constrain cp origin(1) to outlive tok origin(0): subsets={:?}",
-        rec_b.subsets
+        rec_b.subsets.as_slice()
     );
 }
 
@@ -5416,7 +5417,7 @@ fn wave26c_reflexive_from_fallback_invariant_and_sound() {
     assert!(
         reach(&rec_ref, 0).contains(&1) && reach(&rec_ref, 1).contains(&0),
         "SOUNDNESS: reflexive From<&'1 u8> for &'0 u8 MUST equate '0 and '1 invariantly: subsets={:?}",
-        rec_ref.subsets
+        rec_ref.subsets.as_slice()
     );
 
     // NEGATIVE 1: `E: From<F>` (distinct params) MUST still fail with `NoBound`.
@@ -5842,8 +5843,8 @@ fn fn_once_output_projection_is_invariant_for_fndef_and_fnptr() {
     assert!(
         reach(&rec_def, 0).contains(&STATIC_NODE),
         "NEGATIVE (FnDef): `FnOnce::Output == R` MUST constrain short val Origin(0) to 'static: statics={:?} subsets={:?}",
-        rec_def.statics,
-        rec_def.subsets,
+        rec_def.statics.as_slice(),
+        rec_def.subsets.as_slice(),
     );
 
     // 2. NEGATIVE (FnPtr): `F = fn() -> &'1 u8`, `val: &'0 u8`.
@@ -5862,7 +5863,7 @@ fn fn_once_output_projection_is_invariant_for_fndef_and_fnptr() {
     assert!(
         reach(&rec_ptr, 0).contains(&1),
         "NEGATIVE (FnPtr): `FnOnce::Output == R` MUST constrain short val Origin(0) to outlive fn output Origin(1): subsets={:?}",
-        rec_ptr.subsets,
+        rec_ptr.subsets.as_slice(),
     );
 
     // 3. POSITIVE: `fn call_out<F: FnOnce() -> R, R>(f: F) -> R` called with `static_fn` into
@@ -5891,14 +5892,14 @@ fn fn_once_output_projection_is_invariant_for_fndef_and_fnptr() {
     assert!(
         reach(&rec_ok, 4).contains(&0) && reach(&rec_ok, 4).contains(&STATIC_NODE),
         "POSITIVE: R (Origin(4)) must still equate with 'static and flow to dest Origin(0): statics={:?} subsets={:?}",
-        rec_ok.statics,
-        rec_ok.subsets,
+        rec_ok.statics.as_slice(),
+        rec_ok.subsets.as_slice(),
     );
     assert!(
         !reach(&rec_ok, 0).contains(&STATIC_NODE),
         "POSITIVE: covariant dest Origin(0) must NOT be forced to 'static: statics={:?} subsets={:?}",
-        rec_ok.statics,
-        rec_ok.subsets,
+        rec_ok.statics.as_slice(),
+        rec_ok.subsets.as_slice(),
     );
 }
 
@@ -6007,7 +6008,7 @@ fn ground_gat_requires_evidence_for_a_reference_result() {
     let views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&col), outlives: None }];
     let owner = Wave19bFoldOwn { clauses: &views };
     let row = (T_TR, Some(OUTPUT), Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Other)));
-    let sel = Sel { rows: SVec::from_array_in([row], alloc()) };
+    let sel = Sel { rows: SVec::from_iter_in([row], TestHeap) };
     let ps = params(1, &[]);
     let sig = Sig { item: F, params: ParamsView::of(&ps), inputs: &[], output: ty(gat, P0), clauses: &[] };
     let args = GenericArgs { lifetimes: range(0, 1), types: &[] };

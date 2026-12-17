@@ -13049,15 +13049,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let place = self.as_place(v, root)?;
         // Each secondary binding inside a `Pat::Or` mapped to its name's first binding in that
         // or-pattern (bindings outside `Pat::Or`, e.g. destructuring assignments, are never aliased).
-        let mut alias: Vec<(PatId, PatId), A> = Vec::new_in(self.alloc);
-        let (binds, no_peel) = self.first_binds(p, &mut alias)?;
-        // Pass only the first binding to the binding helpers. Preserve the earliest
-        // mapping even if a malformed pattern repeats an ID in multiple alternatives.
-        if !alias.is_empty() {
-            alias.sort_stable_by(|a, b| a.0.cmp(&b.0), self.alloc);
-        }
+        use blaze_own::{DropWith, Erased, LinearGuard, cap};
+        let erased = Erased::new(self.alloc);
+        let cap = erased.handle();
+        let mut alias = LinearGuard::new(cap::Vec::new(), move |rows: cap::Vec<(PatId, PatId, usize)>| {
+            rows.drop_with(cap)
+        });
+        let (binds, no_peel) = with alloc = cap { self.first_binds(p, &mut alias) }?;
+        // Traversal order breaks ties for malformed patterns that repeat an ID.
+        alias.sort_unstable_by_key(|&(id, _, order)| (id, order));
         let first_binding = |p: PatId| {
-            let i = alias.partition_point(|&(q, _)| q < p);
+            let i = alias.partition_point(|&(q, _, _)| q < p);
             alias.get(i).filter(|pair| pair.0 == p).map_or(p, |pair| pair.1)
         };
         let bind_value = |s: &mut Self, p: PatId, place: Place, ty: TyD, lt: TyD, residual: bool| -> Result<(), Refusal> {

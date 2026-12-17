@@ -66,34 +66,39 @@ fn validate_node<'t>(
     chains: &mut Vec<(Node<'t>, bool)>,
     prefixes: &mut Vec<(Node<'t>, bool)>,
 ) {
-    use crate::SyntaxKind as K;
-    macro_rules! dispatch {
-        ($($kind:ident => $ty:ident($it:ident) => $res:expr,)*) => {
-            let kind = node.kind();
-            $(if kind == K::$kind {
-                debug_assert_eq!(<ast::$ty<'_> as AstNode<'_>>::kind(), K::$kind);
-                let $it = ast::$ty::cast(node).expect("the kind casts");
-                $res;
-                return;
-            })*
-        };
-    }
-    dispatch! {
-        LITERAL => Literal(it) => validate_literal(it, errors),
-        CONST => Const(it) => validate_const(it, errors),
-        BLOCK_EXPR => BlockExpr(it) => block::validate_block_expr(it, errors),
-        FIELD_EXPR => FieldExpr(it) => validate_numeric_name(it.name_ref(), errors),
-        RECORD_EXPR_FIELD => RecordExprField(it) => validate_numeric_name(it.name_ref(), errors),
-        VISIBILITY => Visibility(it) => validate_visibility(it, errors),
-        RANGE_EXPR => RangeExpr(it) => validate_range_expr(it, errors),
-        PATH_SEGMENT => PathSegment(it) => validate_path_keywords(it, errors, prefixes),
-        REF_TYPE => RefType(it) => validate_object_bounds(it.ty(), errors),
-        PTR_TYPE => PtrType(it) => validate_object_bounds(it.ty(), errors),
-        FN_PTR_TYPE => FnPtrType(it) => validate_object_bounds(it.ret_type().and_then(|ret| ret.ty()), errors),
-        MACRO_RULES => MacroRules(it) => validate_macro_rules(it, errors),
-        LET_EXPR => LetExpr(it) => validate_let_expr(it, errors, chains),
-        DYN_TRAIT_TYPE => DynTraitType(it) => errors.extend(validate_trait_object_ty(it)),
-        IMPL_TRAIT_TYPE => ImplTraitType(it) => errors.extend(validate_impl_object_ty(it)),
+    // Read the flat tree once per descendant, including kinds stored in its side table.
+    let kind = node.kind();
+    if ast::Literal::can_cast(kind) {
+        validate_literal(ast::Literal { syntax: node }, errors);
+    } else if ast::Const::can_cast(kind) {
+        validate_const(ast::Const { syntax: node }, errors);
+    } else if ast::BlockExpr::can_cast(kind) {
+        block::validate_block_expr(ast::BlockExpr { syntax: node }, errors);
+    } else if ast::FieldExpr::can_cast(kind) {
+        validate_numeric_name(ast::FieldExpr { syntax: node }.name_ref(), errors);
+    } else if ast::RecordExprField::can_cast(kind) {
+        validate_numeric_name(ast::RecordExprField { syntax: node }.name_ref(), errors);
+    } else if ast::Visibility::can_cast(kind) {
+        validate_visibility(ast::Visibility { syntax: node }, errors);
+    } else if ast::RangeExpr::can_cast(kind) {
+        validate_range_expr(ast::RangeExpr { syntax: node }, errors);
+    } else if ast::PathSegment::can_cast(kind) {
+        validate_path_keywords(ast::PathSegment { syntax: node }, errors, prefixes);
+    } else if ast::RefType::can_cast(kind) {
+        validate_object_bounds(ast::RefType { syntax: node }.ty(), errors);
+    } else if ast::PtrType::can_cast(kind) {
+        validate_object_bounds(ast::PtrType { syntax: node }.ty(), errors);
+    } else if ast::FnPtrType::can_cast(kind) {
+        let ret = ast::FnPtrType { syntax: node }.ret_type();
+        validate_object_bounds(ret.and_then(|ret| ret.ty()), errors);
+    } else if ast::MacroRules::can_cast(kind) {
+        validate_macro_rules(ast::MacroRules { syntax: node }, errors);
+    } else if ast::LetExpr::can_cast(kind) {
+        validate_let_expr(ast::LetExpr { syntax: node }, errors, chains);
+    } else if ast::DynTraitType::can_cast(kind) {
+        errors.extend(validate_trait_object_ty(ast::DynTraitType { syntax: node }));
+    } else if ast::ImplTraitType::can_cast(kind) {
+        errors.extend(validate_impl_object_ty(ast::ImplTraitType { syntax: node }));
     }
 }
 

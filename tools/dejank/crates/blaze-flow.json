@@ -117,6 +117,7 @@
     "H351 ScratchVec pairs cap::Vec with the allocator used for growth. Its Drop implementation releases the buffer with that allocator on every return path. Index and count conversions are explicit and optional predicates use map_or. Public Flow columns, Inits::reached, saved-state fields, loan parts and finding results retain blaze_own::Vec for callers. No compilation or tests.",
     "H351 P2 files under crates/blaze-flow/src include bits.rs, cert.rs, flow.rs, lib.rs, loans.rs, loans/components.rs, loans/filter.rs, loans/points.rs, loans/solver.rs, moves.rs, record.rs, semiring.rs, soundness_oracle.rs, suspend.rs, view_borrows.rs.",
     "H391 Packed matrix builders and solvers return cap::Vec with using alloc. Shared linear guards reclaim intermediate matrices. Matrix shape, padding, coordinate, edge and allocation errors return Bound through loans and witness emission. Removed the unused panicking matrix membership helper and added invalid-matrix test cases. Kept ids! because it defines six distinct public tuple structs and their index and Display implementations. Flow columns and exported findings still cross crate boundaries. Static review only, no compilation or tests.",
-    "H391 P2 files under crates/blaze-flow/src include cert.rs, lib.rs, loans.rs, semiring.rs."
+    "H391 P2 files under crates/blaze-flow/src include cert.rs, lib.rs, loans.rs, semiring.rs.",
+    "H423 SavedPlan locals and conflicts use cap-backed ScratchVec. Test buffers use guards and FixedString. Retained ids! for the public index types and preserved external Flow and Inits contracts. Static review only, no compilation or tests."
   ]
 }

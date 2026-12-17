@@ -12,7 +12,7 @@ pub(crate) const DEPTH: usize = 8;
 /// A thread's buffers of one kind, up to `DEPTH` (the nesting depth kept warm): what a
 /// [`Shelved`] implementation keeps in its `thread_local!`, as
 /// `const { RefCell::new(Shelf::new()) }`.
-struct Shelf<B: Shelved> {
+struct Shelf<B> {
     /// `buffers[..free]` are on the shelf; the rest are `None`, lent out or never made.
     buffers: [Option<B>; DEPTH],
     free: usize,
@@ -120,60 +120,61 @@ impl<B: Shelved + fmt::Debug> fmt::Debug for Lent<B> {
     }
 }
 
-macro_rules! shelves {
-    ($($(#[$doc:meta])* $lend:ident, $shelf:ident: $buffer:ty;)*) => {
-        #[expect(
-            blaze::process_static,
-            reason = "per-thread shelves of at most DEPTH emptied buffers each; a buffer's capacity is uncapped"
-        )]
-        thread_local! {
-            $(
-                static $shelf: RefCell<Shelf<$buffer>> = const {
-                    RefCell::new(Shelf::new())
-                };
-            )*
-        }
-
-        $(
-            impl Shelved for $buffer {
-                fn empty(&mut self) {
-                    self.clear();
-                }
-
-                fn held(&self) -> usize {
-                    self.capacity()
-                }
-
-                fn unshelve() -> Option<Self> {
-                    match $shelf.try_with(|shelf| shelf.borrow_mut().take()) {
-                        Ok(buffer) => buffer,
-                        Err(_thread_ending) => None,
-                    }
-                }
-
-                fn shelve(self) {
-                    let Ok(()) = $shelf.try_with(|shelf| shelf.borrow_mut().give(self)) else {
-                        // TLS teardown: dropping the uncalled closure frees the buffer.
-                        return;
-                    };
-                }
-            }
-
-            $(#[$doc])*
-            ///
-            /// Until the returned [`Lent`] is dropped, on any thread.
-            pub(crate) fn $lend() -> Lent<$buffer> {
-                lend::<$buffer>()
-            }
-        )*
-    };
+#[expect(
+    blaze::process_static,
+    reason = "per-thread shelves of at most DEPTH emptied buffers each; a buffer's capacity is uncapped"
+)]
+thread_local! {
+    static U32S: RefCell<Shelf<Vec<u32>>> = const { RefCell::new(Shelf::new()) };
+    static U64S: RefCell<Shelf<Vec<u64>>> = const { RefCell::new(Shelf::new()) };
 }
 
-shelves! {
-    /// Lends an empty u32 buffer.
-    lend_u32s, U32S: Vec<u32>;
-    /// Lends an empty u64 buffer.
-    lend_u64s, U64S: Vec<u64>;
+type ColumnShelf<T> = &'static std::thread::LocalKey<RefCell<Shelf<Vec<T>>>>;
+
+trait Column: Sized + 'static {
+    const SHELF: ColumnShelf<Self>;
+}
+
+impl Column for u32 {
+    const SHELF: ColumnShelf<Self> = &U32S;
+}
+
+impl Column for u64 {
+    const SHELF: ColumnShelf<Self> = &U64S;
+}
+
+impl<T: Column> Shelved for Vec<T> {
+    fn empty(&mut self) {
+        self.clear();
+    }
+
+    fn held(&self) -> usize {
+        self.capacity()
+    }
+
+    fn unshelve() -> Option<Self> {
+        match T::SHELF.try_with(|shelf| shelf.borrow_mut().take()) {
+            Ok(buffer) => buffer,
+            Err(_thread_ending) => None,
+        }
+    }
+
+    fn shelve(self) {
+        let Ok(()) = T::SHELF.try_with(|shelf| shelf.borrow_mut().give(self)) else {
+            // TLS teardown: dropping the uncalled closure frees the buffer.
+            return;
+        };
+    }
+}
+
+/// Lends an empty u32 buffer until the returned [`Lent`] is dropped on any thread.
+pub(crate) fn lend_u32s() -> Lent<Vec<u32>> {
+    lend()
+}
+
+/// Lends an empty u64 buffer until the returned [`Lent`] is dropped on any thread.
+pub(crate) fn lend_u64s() -> Lent<Vec<u64>> {
+    lend()
 }
 
 pub(crate) fn with_u32s<R>(f: impl FnOnce(&mut Vec<u32>) -> R) -> R {

@@ -22,6 +22,7 @@
 use std::string::String;
 use std::vec;
 
+use blaze_own::{DropWith, LinearGuard, cap};
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{ExprId, FnPtrHeader, IntSuffix, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, UintTy};
 
@@ -30,6 +31,12 @@ use crate::lower::linear::{
 };
 use crate::lower::{AdtFacts, CalleeFacts, Facts, Plant, Region, Variance};
 use super::region_fixture::{Decls, FnHead, P0, P1, WithRegions, checked, findings};
+
+/// Own the patched column until the fixture's borrowed view is finished.
+fn fixture_copy<T: Clone>(values: &[T]) -> LinearGuard<cap::Vec<T>, fn(cap::Vec<T>)> {
+    let copy = with alloc = blaze_own::testing::heap().alloc() { cap::Vec::from_slice(values) };
+    LinearGuard::new(copy, |rows: cap::Vec<T>| rows.drop_with(blaze_own::testing::heap().alloc()))
+}
 
 #[derive(Default)]
 pub(super) struct AdvFacts {
@@ -1356,9 +1363,9 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         };
         let heap = blaze_own::testing::heap().alloc();
         let mut view = b.view(owner, root);
-        let mut ranges = blaze_own::Vec::new_in(heap);
+        let mut ranges = fixture_copy(&[]);
         if let Some((init, call)) = shared_span {
-            ranges.extend_from_slice(view.expr_ranges);
+            with alloc = heap { ranges.extend_from_slice(view.expr_ranges); }
             ranges[init.ix()] = view.expr_ranges[call.ix()];
             view.expr_ranges = ranges.as_slice();
         }
@@ -1465,11 +1472,11 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
             }
         };
         let heap = blaze_own::testing::heap().alloc();
-        let mut statements = blaze_own::Vec::new_in(heap);
+        let mut statements = fixture_copy(&[]);
         for &handle in handles {
             let local = b.local(handle);
             let reference = b.borrow(Mutbl::Not, local);
-            statements.push(b.semi(reference));
+            with alloc = heap { statements.push(b.semi(reference)); }
         }
         let f = b.path(&[maker]);
         let value = b.call(f, &[]);
@@ -1479,7 +1486,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         } else {
             value
         };
-        statements.push(b.semi(end));
+        with alloc = heap { statements.push(b.semi(end)); }
         let body = b.block(statements.as_slice(), None);
         let closure = b.closure(&[], body);
         let stmt = b.semi(closure);
@@ -1489,8 +1496,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         };
         let mut view = b.view(siblings, root);
         // Bb gives expressions disjoint one-byte ranges. The nested-flow gate checks containment.
-        let mut ranges = blaze_own::Vec::new_in(heap);
-        ranges.extend_from_slice(view.expr_ranges);
+        let mut ranges = fixture_copy(view.expr_ranges);
         ranges[closure.ix()].start = 0;
         view.expr_ranges = ranges.as_slice();
         let mut ck = checked(&fx, &view);
@@ -1805,8 +1811,7 @@ fn a_captured_empty_variant_stays_empty_only_across_unrelated_calls() {
         let heap = blaze_own::testing::heap().alloc();
         let mut view = b.view(owner, root);
         // Bb's default single-byte ranges do not express lexical containment.
-        let mut ranges = blaze_own::Vec::new_in(heap);
-        ranges.extend_from_slice(view.expr_ranges);
+        let mut ranges = fixture_copy(view.expr_ranges);
         ranges[closure.ix()].start = ranges[predicate.ix()].start;
         view.expr_ranges = ranges.as_slice();
         let mut ck = checked(&fx, &view);
@@ -1879,9 +1884,8 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
     let heap = blaze_own::testing::heap().alloc();
 
     let build_and_patch = |b: &mut Bb, owner: ItemKey, root: ExprId, brk: ExprId, val: ExprId, blk: ExprId| {
-        let mut exprs = blaze_own::Vec::new_in(heap);
         let base_view = b.view(owner, root);
-        exprs.extend_from_slice(base_view.exprs);
+        let mut exprs = fixture_copy(base_view.exprs);
         exprs[brk.ix()] = Expr::Break { value: Some(val), target: blk };
         exprs
     };

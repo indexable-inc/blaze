@@ -495,7 +495,9 @@ fn a_region_refusal_leaves_the_witness() {
     };
     let laid = case(borrow_across);
     let production = lowered(&laid);
-    assert_eq!(witness_differs(&production, w.lowered_for_oracle(), alloc()), None);
+    witness_differs(&production, w.lowered_for_oracle(), alloc(), |d| {
+        panic!("the witness despite RegionsUnread differs from production's lowering: {d}");
+    });
     assert_eq!(w.point_of().len(), 1, "one `.await`, one suspension");
     std::println!("witness despite RegionsUnread: equal to production's");
 
@@ -506,10 +508,9 @@ fn a_region_refusal_leaves_the_witness() {
     if let blaze_flow::flow::StmtKind::StorageDead(l) = planted.flow.stmts[at].kind {
         planted.flow.stmts[at].kind = blaze_flow::flow::StmtKind::StorageLive(l);
     }
-    assert!(
-        witness_differs(&planted, w.lowered_for_oracle(), alloc()).is_some(),
-        "CONTROL: a lowering with one StorageDead changed must differ from the witness"
-    );
+    let mut detected = false;
+    witness_differs(&planted, w.lowered_for_oracle(), alloc(), |_| detected = true);
+    assert!(detected, "CONTROL: a lowering with one StorageDead changed must differ from the witness");
 }
 
 /// The whole path of an auto trait on an async block's future (async plan P13).

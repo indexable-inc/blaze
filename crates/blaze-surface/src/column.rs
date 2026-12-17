@@ -11,9 +11,7 @@ pub(crate) use blaze_own::blaze_int::idx as wide;
 use crate::error::BuildError;
 use crate::scratch::{ScratchString, scratch_string};
 
-/// A finished record's bytes, as blaze-format's [`Writer::finish`] hands them back: its
-/// `std` vector until the builders write through `Writer<Own<Alloc>>` (blaze-format has the
-/// blaze-own form; the holders outside move with it), the one place this crate names `std`.
+/// A finished record's bytes, returned by [`Writer::finish`] in the caller's allocator.
 pub type RecordBytes<'a> = std::vec::Vec<u8, Alloc<'a>>;
 
 /// No row: a parent at the top, an item index not given.

@@ -1208,21 +1208,6 @@ impl<T, E> DebugForm for Result<T, E> {
     }
 }
 
-macro_rules! impl_nonzero_debug_form {
-    ($($int:ty),+ $(,)?) => {
-        $(
-            impl DebugForm for core::num::NonZero<$int> {
-                fn debug_form(&self, out: &mut dyn Put) {
-                    let _ = out.int(self.get());
-                }
-            }
-
-        )+
-    };
-}
-
-impl_nonzero_debug_form!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
-
 /// Stops the build: `name` has no debug form blaze-text can read.
 #[rustc_comptime]
 fn refuse(name: &'static str, why: &'static str) -> ! {

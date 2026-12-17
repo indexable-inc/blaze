@@ -6,6 +6,7 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
+use blaze_own::{Alloc, cap};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::flow::{BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, Point, Proj, Span, Stmt, StmtKind};
@@ -2048,18 +2049,15 @@ fn large_synthetic_flow_fits_in_small_bounded_bump_frame() {
     const STMTS_PER_BLOCK: usize = 100;
 
     let mut b = FlowBuilder::new_in(N_LOCALS, 1, alloc);
-    let mut fields = blaze_own::Vec::with_capacity_in(N_LOCALS as usize, alloc);
-    for l in 0..N_LOCALS {
-        let f = b.project(Place(l), Proj::Field(0));
-        fields.push(f);
+    let scratch = Alloc::of(&arena);
+    let mut fields = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_LOCALS as usize)) };
+    let mut bbs = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BLOCKS)) };
+    with alloc = scratch {
+        fields.extend_from_iter((0..N_LOCALS).map(|l| b.project(Place(l), Proj::Field(0))));
+        bbs.extend_from_iter((0..N_BLOCKS).map(|_| b.block()));
     }
 
-    let mut bbs = blaze_own::Vec::with_capacity_in(N_BLOCKS, alloc);
-    for _ in 0..N_BLOCKS {
-        bbs.push(b.block());
-    }
-
-    let mut check_drops = blaze_own::Vec::new_in(alloc);
+    let mut check_drops = with alloc = scratch { crate::guarded(cap::Vec::new()) };
     for bi in 0..N_BLOCKS {
         b.start(bbs[bi]);
         // 99 body statements + 1 terminator = 100 statements per block.
@@ -2077,7 +2075,7 @@ fn large_synthetic_flow_fits_in_small_bounded_bump_frame() {
         b.assign(Place(0), Operand::Move(pf), S);
         let d = b.stmt(StmtKind::Drop(p), S);
         if bi % 20 == 0 {
-            check_drops.push((d, p));
+            with alloc = scratch { check_drops.push((d, p)); }
         }
         // Terminator: last block returns; block 50 adds a loop back-edge to block 45.
         if bi + 1 == N_BLOCKS {
@@ -2564,11 +2562,11 @@ fn large_synthetic_borrow_flow_fits_in_small_bounded_bump_frame() {
         let ph_a = b.origin(true);
         let ph_b = b.origin(true);
         b.known(ph_a, ph_b);
-        let mut origs = blaze_own::Vec::with_capacity_in(N_ORIGINS, alloc);
-        origs.push(ph_a);
-        origs.push(ph_b);
-        for _ in 2..N_ORIGINS {
-            origs.push(b.origin(false));
+        let scratch = Alloc::of(&arena);
+        let mut origs = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_ORIGINS)) };
+        with alloc = scratch {
+            origs.extend_from_slice(&[ph_a, ph_b]);
+            origs.extend_from_iter((2..N_ORIGINS).map(|_| b.origin(false)));
         }
         b.mentions(0, ph_b);
         for i in 2..N_LOCALS {
@@ -2580,10 +2578,8 @@ fn large_synthetic_borrow_flow_fits_in_small_bounded_bump_frame() {
             }
         }
 
-        let mut bbs = blaze_own::Vec::with_capacity_in(N_BLOCKS, alloc);
-        for _ in 0..N_BLOCKS {
-            bbs.push(b.block());
-        }
+        let mut bbs = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BLOCKS)) };
+        with alloc = scratch { bbs.extend_from_iter((0..N_BLOCKS).map(|_| b.block())); }
 
         let mut loans_emitted = 0usize;
         for bi in 0..N_BLOCKS {
@@ -2723,10 +2719,8 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
         let args = t.below(u64::from(locals.min(5)), "args") as u32;
         let alloc = crate::test_alloc();
         let mut b = FlowBuilder::new_in(locals, args, alloc);
-        let mut places = blaze_own::Vec::with_capacity_in(locals as usize + 8, alloc);
-        for l in 0..locals {
-            places.push(Place(l));
-        }
+        let mut places = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(locals as usize + 8)) };
+        with alloc = alloc { places.extend_from_iter((0..locals).map(Place)); }
         let max_proj_base = places.len().min(8);
         for _ in 0..t.below(6, "projections") {
             let parent = places[t.index(places.len().min(max_proj_base + 4), "parent")];
@@ -2740,14 +2734,12 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
             let marked = matches!(proj, Proj::Field(_)) && t.one_in(4, "drop_field");
             let p = b.project_marked(parent, proj, marked);
             if !places.iter().any(|&x| x == p) {
-                places.push(p);
+                with alloc = alloc { places.push(p); }
             }
         }
         let n_blocks = 1 + t.below(7, "blocks") as usize;
-        let mut bbs = blaze_own::Vec::with_capacity_in(n_blocks, alloc);
-        for _ in 0..n_blocks {
-            bbs.push(b.block());
-        }
+        let mut bbs = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(n_blocks)) };
+        with alloc = alloc { bbs.extend_from_iter((0..n_blocks).map(|_| b.block())); }
         let pick_place = |t: &Tape, label| {
             if wide && t.coin("high_word_place") {
                 let lo = places.len().saturating_sub(12);
@@ -2956,17 +2948,20 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
         let locals = (2 + N_BRANCHES * 3) as u32;
         let mut b = FlowBuilder::new_in(locals, 1, alloc);
 
-        let mut b_cond = blaze_own::Vec::with_capacity_in(N_BRANCHES + 1, alloc);
-        let mut b_te = blaze_own::Vec::with_capacity_in(N_BRANCHES, alloc);
-        let mut b_fe = blaze_own::Vec::with_capacity_in(N_BRANCHES, alloc);
-        let mut b_then = blaze_own::Vec::with_capacity_in(N_BRANCHES, alloc);
-        for _ in 0..N_BRANCHES {
-            b_cond.push(b.block());
-            b_te.push(b.block());
-            b_fe.push(b.block());
-            b_then.push(b.block());
+        let scratch = Alloc::of(&arena);
+        let mut b_cond = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BRANCHES + 1)) };
+        let mut b_te = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BRANCHES)) };
+        let mut b_fe = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BRANCHES)) };
+        let mut b_then = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BRANCHES)) };
+        with alloc = scratch {
+            for _ in 0..N_BRANCHES {
+                b_cond.push(b.block());
+                b_te.push(b.block());
+                b_fe.push(b.block());
+                b_then.push(b.block());
+            }
+            b_cond.push(b.block()); // final `0; return` block
         }
-        b_cond.push(b.block()); // final `0; return` block
 
         for i in 0..N_BRANCHES {
             let base = (2 + i * 3) as u32;
@@ -3063,13 +3058,16 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
         let locals = (2 + N_BRANCHES * 2) as u32;
         let mut b = FlowBuilder::new_in(locals, 1, alloc);
 
-        let mut b_cond = blaze_own::Vec::with_capacity_in(N_BRANCHES + 1, alloc);
-        let mut b_then = blaze_own::Vec::with_capacity_in(N_BRANCHES, alloc);
-        for _ in 0..N_BRANCHES {
+        let scratch = Alloc::of(&arena);
+        let mut b_cond = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BRANCHES + 1)) };
+        let mut b_then = with alloc = scratch { crate::guarded(cap::Vec::with_capacity(N_BRANCHES)) };
+        with alloc = scratch {
+            for _ in 0..N_BRANCHES {
+                b_cond.push(b.block());
+                b_then.push(b.block());
+            }
             b_cond.push(b.block());
-            b_then.push(b.block());
         }
-        b_cond.push(b.block());
 
         for i in 0..N_BRANCHES {
             let base = (2 + i * 2) as u32;

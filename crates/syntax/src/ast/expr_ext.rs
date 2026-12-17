@@ -156,21 +156,15 @@ fn if_condition_with_if_inside() {
     assert_eq!(else_.syntax().text(), r#"{ "else" }"#);
 }
 
-// A token classifier recognizes a subset of SyntaxKind. Other tokens have no
-// entry (including trivia interleaved with the operator).
-macro_rules! classify_token {
-    ($kind:expr, $missing:expr; $($key:expr => $value:expr,)+) => {{
-        let kind = $kind;
-        $(if kind == $key { $value } else)+ { $missing }
-    }};
-}
-pub(crate) use classify_token;
-
 pub(crate) fn unary_op(kind: SyntaxKind) -> Option<UnaryOp> {
-    classify_token! { kind, None;
-        T![*] => Some(UnaryOp::Deref),
-        T![!] => Some(UnaryOp::Not),
-        T![-] => Some(UnaryOp::Neg),
+    if kind == T![*] {
+        Some(UnaryOp::Deref)
+    } else if kind == T![!] {
+        Some(UnaryOp::Not)
+    } else if kind == T![-] {
+        Some(UnaryOp::Neg)
+    } else {
+        None
     }
 }
 
@@ -207,49 +201,50 @@ fn test_prefix_expr_with_attr() {
     assert_eq!(expr.op_kind(), Some(UnaryOp::Not));
 }
 
+#[rustfmt::skip]
 pub(crate) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
     if kind.is_trivia() {
         return None;
     }
-    #[rustfmt::skip]
-    let op = classify_token! { kind, return None;
-        T![||] => BinaryOp::LogicOp(LogicOp::Or),
-        T![&&] => BinaryOp::LogicOp(LogicOp::And),
+    let ord = |ordering, strict| Some(BinaryOp::CmpOp(CmpOp::Ord { ordering, strict }));
+    let assign = |op| Some(BinaryOp::Assignment { op: Some(op) });
 
-        T![==] => BinaryOp::CmpOp(CmpOp::Eq { negated: false }),
-        T![!=] => BinaryOp::CmpOp(CmpOp::Eq { negated: true }),
-        T![<=] => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less,    strict: false }),
-        T![>=] => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: false }),
-        T![<]  => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Less,    strict: true }),
-        T![>]  => BinaryOp::CmpOp(CmpOp::Ord { ordering: Ordering::Greater, strict: true }),
+    if kind == T![||] { return Some(BinaryOp::LogicOp(LogicOp::Or)); }
+    if kind == T![&&] { return Some(BinaryOp::LogicOp(LogicOp::And)); }
 
-        T![+]  => BinaryOp::ArithOp(ArithOp::Add),
-        T![*]  => BinaryOp::ArithOp(ArithOp::Mul),
-        T![-]  => BinaryOp::ArithOp(ArithOp::Sub),
-        T![/]  => BinaryOp::ArithOp(ArithOp::Div),
-        T![%]  => BinaryOp::ArithOp(ArithOp::Rem),
-        T![<<] => BinaryOp::ArithOp(ArithOp::Shl),
-        T![>>] => BinaryOp::ArithOp(ArithOp::Shr),
-        T![^]  => BinaryOp::ArithOp(ArithOp::BitXor),
-        T![|]  => BinaryOp::ArithOp(ArithOp::BitOr),
-        T![&]  => BinaryOp::ArithOp(ArithOp::BitAnd),
+    if kind == T![==] { return Some(BinaryOp::CmpOp(CmpOp::Eq { negated: false })); }
+    if kind == T![!=] { return Some(BinaryOp::CmpOp(CmpOp::Eq { negated: true })); }
+    if kind == T![<=] { return ord(Ordering::Less,    false); }
+    if kind == T![>=] { return ord(Ordering::Greater, false); }
+    if kind == T![<]  { return ord(Ordering::Less,    true); }
+    if kind == T![>]  { return ord(Ordering::Greater, true); }
 
-        T![=]   => BinaryOp::Assignment { op: None },
-        T![+=]  => BinaryOp::Assignment { op: Some(ArithOp::Add) },
-        T![*=]  => BinaryOp::Assignment { op: Some(ArithOp::Mul) },
-        T![-=]  => BinaryOp::Assignment { op: Some(ArithOp::Sub) },
-        T![/=]  => BinaryOp::Assignment { op: Some(ArithOp::Div) },
-        T![%=]  => BinaryOp::Assignment { op: Some(ArithOp::Rem) },
-        T![<<=] => BinaryOp::Assignment { op: Some(ArithOp::Shl) },
-        T![>>=] => BinaryOp::Assignment { op: Some(ArithOp::Shr) },
-        T![^=]  => BinaryOp::Assignment { op: Some(ArithOp::BitXor) },
-        T![|=]  => BinaryOp::Assignment { op: Some(ArithOp::BitOr) },
-        T![&=]  => BinaryOp::Assignment { op: Some(ArithOp::BitAnd) },
+    if kind == T![+]  { return Some(BinaryOp::ArithOp(ArithOp::Add)); }
+    if kind == T![*]  { return Some(BinaryOp::ArithOp(ArithOp::Mul)); }
+    if kind == T![-]  { return Some(BinaryOp::ArithOp(ArithOp::Sub)); }
+    if kind == T![/]  { return Some(BinaryOp::ArithOp(ArithOp::Div)); }
+    if kind == T![%]  { return Some(BinaryOp::ArithOp(ArithOp::Rem)); }
+    if kind == T![<<] { return Some(BinaryOp::ArithOp(ArithOp::Shl)); }
+    if kind == T![>>] { return Some(BinaryOp::ArithOp(ArithOp::Shr)); }
+    if kind == T![^]  { return Some(BinaryOp::ArithOp(ArithOp::BitXor)); }
+    if kind == T![|]  { return Some(BinaryOp::ArithOp(ArithOp::BitOr)); }
+    if kind == T![&]  { return Some(BinaryOp::ArithOp(ArithOp::BitAnd)); }
 
-        T![?:]  => BinaryOp::Coalesce,
-        T![|>]  => BinaryOp::Pipe,
-    };
-    Some(op)
+    if kind == T![=]   { return Some(BinaryOp::Assignment { op: None }); }
+    if kind == T![+=]  { return assign(ArithOp::Add); }
+    if kind == T![*=]  { return assign(ArithOp::Mul); }
+    if kind == T![-=]  { return assign(ArithOp::Sub); }
+    if kind == T![/=]  { return assign(ArithOp::Div); }
+    if kind == T![%=]  { return assign(ArithOp::Rem); }
+    if kind == T![<<=] { return assign(ArithOp::Shl); }
+    if kind == T![>>=] { return assign(ArithOp::Shr); }
+    if kind == T![^=]  { return assign(ArithOp::BitXor); }
+    if kind == T![|=]  { return assign(ArithOp::BitOr); }
+    if kind == T![&=]  { return assign(ArithOp::BitAnd); }
+
+    if kind == T![?:]  { return Some(BinaryOp::Coalesce); }
+    if kind == T![|>]  { return Some(BinaryOp::Pipe); }
+    None
 }
 
 #[inline]
@@ -331,9 +326,13 @@ pub(crate) fn range_details<N, T>(
 ) -> Option<(usize, T, RangeOp)> {
     elements.enumerate().find_map(|(ix, child)| {
         let token = child.into_token()?;
-        let op = classify_token! { kind(&token), return None;
-            T![..] => RangeOp::Exclusive,
-            T![..=] => RangeOp::Inclusive,
+        let k = kind(&token);
+        let op = if k == T![..] {
+            RangeOp::Exclusive
+        } else if k == T![..=] {
+            RangeOp::Inclusive
+        } else {
+            return None;
         };
         Some((ix, token, op))
     })
@@ -419,19 +418,33 @@ pub enum LiteralKind {
 
 macro_rules! literal_kind {
     ($token:ident) => {
-        $crate::ast::expr_ext::classify_token! { $token.kind(),
-            return Err($crate::SyntaxError::new("Invalid literal token", $token.text_range()));
-            INT_NUMBER => LiteralKind::IntNumber(ast::IntNumber { syntax: $token }),
-            FLOAT_NUMBER => LiteralKind::FloatNumber(ast::FloatNumber { syntax: $token }),
-            STRING => LiteralKind::String(ast::String { syntax: $token }),
-            F_STRING => LiteralKind::FString($token),
-            REGEX_STRING => LiteralKind::RegexString($token),
-            BYTE_STRING => LiteralKind::ByteString(ast::ByteString { syntax: $token }),
-            C_STRING => LiteralKind::CString(ast::CString { syntax: $token }),
-            CHAR => LiteralKind::Char(ast::Char { syntax: $token }),
-            BYTE => LiteralKind::Byte(ast::Byte { syntax: $token }),
-            TRUE_KW => LiteralKind::Bool(true),
-            FALSE_KW => LiteralKind::Bool(false),
+        {
+            let kind = $token.kind();
+            if kind == INT_NUMBER {
+                LiteralKind::IntNumber(ast::IntNumber { syntax: $token })
+            } else if kind == FLOAT_NUMBER {
+                LiteralKind::FloatNumber(ast::FloatNumber { syntax: $token })
+            } else if kind == STRING {
+                LiteralKind::String(ast::String { syntax: $token })
+            } else if kind == F_STRING {
+                LiteralKind::FString($token)
+            } else if kind == REGEX_STRING {
+                LiteralKind::RegexString($token)
+            } else if kind == BYTE_STRING {
+                LiteralKind::ByteString(ast::ByteString { syntax: $token })
+            } else if kind == C_STRING {
+                LiteralKind::CString(ast::CString { syntax: $token })
+            } else if kind == CHAR {
+                LiteralKind::Char(ast::Char { syntax: $token })
+            } else if kind == BYTE {
+                LiteralKind::Byte(ast::Byte { syntax: $token })
+            } else if kind == TRUE_KW {
+                LiteralKind::Bool(true)
+            } else if kind == FALSE_KW {
+                LiteralKind::Bool(false)
+            } else {
+                return Err($crate::SyntaxError::new("Invalid literal token", $token.text_range()));
+            }
         }
     };
 }

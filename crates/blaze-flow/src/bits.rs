@@ -2,8 +2,6 @@
 //! structure of every dataflow here.
 #![blaze::sans_io]
 
-#[cfg(test)]
-use blaze_own::Vec;
 use core::alloc::Allocator;
 
 use crate::ScratchVec;
@@ -1210,15 +1208,14 @@ impl<A: Allocator> BlockBits<A> {
 #[cfg(test)]
 pub struct Bits<A: Allocator> {
     words: usize,
-    data: Vec<u64, A>,
+    data: ScratchVec<u64, A>,
 }
 
 #[cfg(test)]
 impl<A: Allocator> Bits<A> {
     pub fn new_in(rows: usize, cols: usize, alloc: A) -> Bits<A> {
         let words = words_for(cols);
-        let mut data = Vec::with_capacity_in(rows * words, alloc);
-        data.resize(rows * words, 0);
+        let data = ScratchVec::from_elem_in(0, rows * words, alloc);
         Bits { words, data }
     }
 
@@ -1468,10 +1465,13 @@ mod tests {
         const N_BLOCKS: usize = 4_000;
         const N_COLS: usize = 10_000;
         let mut b = FlowBuilder::new_in(1, 0, alloc);
-        let mut bbs = blaze_own::Vec::with_capacity_in(N_BLOCKS, alloc);
-        for _ in 0..N_BLOCKS {
-            bbs.push(b.block());
-        }
+        let bbs = with alloc = blaze_own::Alloc::of(&arena) {
+            let mut blocks = crate::guarded(blaze_own::cap::Vec::with_capacity(N_BLOCKS));
+            for _ in 0..N_BLOCKS {
+                blocks.push(b.block());
+            }
+            blocks
+        };
         for i in 0..N_BLOCKS {
             b.start(bbs[i]);
             if i + 1 < N_BLOCKS {

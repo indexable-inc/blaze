@@ -1,6 +1,5 @@
 //! [`Put`] writes text to an owned [`String<A>`], a capability sink ([`TextSink`]),
-//! a borrowed [`blaze_own::FrameSink`] or [`blaze_own::UnmanagedSink`], or a fixed stack
-//! buffer ([`FixedString<N>`]).
+//! or a fixed stack buffer ([`FixedString<N>`]).
 //! [`Count`] measures the output so a buffer can be sized exactly before it is filled.
 
 use core::alloc::Allocator;
@@ -100,45 +99,6 @@ impl<A: Allocator> Put for String<A> {
     #[inline]
     fn reserve(&mut self, additional: usize) {
         String::reserve(self, additional);
-    }
-}
-
-/// A string lent with its arena. If growth fails, the panic names the refusing arena.
-impl Put for blaze_own::FrameSink<'_, '_> {
-    #[inline]
-    fn put_str(&mut self, text: &str) {
-        self.push_str(text);
-    }
-
-    #[inline]
-    fn put_byte(&mut self, byte: u8) {
-        assert!(byte.is_ascii(), "blaze_text::Put::put_byte: 0x{byte:02x} is not ASCII");
-        // One ASCII byte is one character of one byte.
-        self.push_str(char::from(byte).encode_utf8(&mut [0; 4]));
-    }
-
-    #[inline]
-    fn reserve(&mut self, additional: usize) {
-        blaze_own::FrameSink::reserve(self, additional);
-    }
-}
-
-/// A string lent with its branded allocator for the duration of the write.
-impl<A: core::alloc::Allocator, I: blaze_own::LenIdx> Put for blaze_own::UnmanagedSink<'_, '_, A, I> {
-    #[inline]
-    fn put_str(&mut self, text: &str) {
-        self.push_str(text);
-    }
-
-    #[inline]
-    fn put_byte(&mut self, byte: u8) {
-        assert!(byte.is_ascii(), "blaze_text::Put::put_byte: 0x{byte:02x} is not ASCII");
-        self.push_str(char::from(byte).encode_utf8(&mut [0; 4]));
-    }
-
-    #[inline]
-    fn reserve(&mut self, additional: usize) {
-        blaze_own::UnmanagedSink::reserve(self, additional);
     }
 }
 

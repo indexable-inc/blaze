@@ -101,7 +101,7 @@ pub(crate) fn binary_precedence(op: Option<BinaryOp>) -> (ExprPrecedence, (u8, u
 // Both modules import their own expression types as `ast`. Handles take &self,
 // while copyable views take self. Keep the exhaustive expression matches shared.
 macro_rules! expression_precedence {
-    ($($borrow:tt)?) => {
+    ($node:ty, $expr:ty, $stmt:ty $(, $borrow:tt)?) => {
         pub fn precedence($($borrow)? self) -> ExprPrecedence {
             match self {
                 Expr::ClosureExpr(closure) => match closure.ret_type() {
@@ -298,12 +298,7 @@ macro_rules! expression_precedence {
             }
             false
         }
-    };
-}
-pub(crate) use expression_precedence;
 
-macro_rules! expression_parens {
-    ($node:ty, $expr:ty, $stmt:ty $(, $borrow:tt)?) => {
         // Implementation is based on
         // - https://doc.rust-lang.org/reference/expressions.html#expression-precedence
         // - https://matklad.github.io/2020/04/13/simple-but-powerful-pratt-parsing.html
@@ -600,7 +595,7 @@ macro_rules! expression_parens {
         }
     };
 }
-pub(crate) use expression_parens;
+pub(crate) use expression_precedence;
 
 pub fn precedence(expr: &ast::Expr) -> ExprPrecedence {
     expr.precedence()
@@ -612,8 +607,7 @@ fn next_token_of(node: &SyntaxNode) -> Option<ast::SyntaxToken> {
 }
 
 impl Expr {
-    expression_precedence!(&);
-    expression_parens!(&SyntaxNode, &Expr, &ast::Stmt, &);
+    expression_precedence!(&SyntaxNode, &Expr, &ast::Stmt, &);
 }
 
 impl ast::Type {

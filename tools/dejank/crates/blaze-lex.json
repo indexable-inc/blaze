@@ -127,6 +127,7 @@
     "H351 Use const-compatible table indices, explicit delimiter codes and boolean conversions in the monoid scanner. Static review covered production casts and Stage-0 calls. The lexer has no blaze-own dependency. No compilation or tests.",
     "H351 P2 files under crates/blaze-lex/src include lexer.rs, monoid.rs.",
     "H391 Iterate CPU paths directly and propagate directory, entry, file type and source read errors with paths in corpus tests. No local macro_rules definitions or production Vec. The interpolation Frame is a scanner state. This crate has no bstd dependency. Static review only, no compilation or tests.",
-    "H391 P2 files under crates/blaze-lex/src include tests.rs."
+    "H391 P2 files under crates/blaze-lex/src include tests.rs.",
+    "H423 No macro_rules definitions or blaze-own containers. The lexer's interpolation frames hold scanner state. Static review only, no compilation or tests."
   ]
 }
