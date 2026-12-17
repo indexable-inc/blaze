@@ -75,7 +75,9 @@ impl<T> Ptr<T> {
 /// A store of `T`s, each interned once.
 pub(crate) struct Values<T: ?Sized> {
     store: Store,
-    _of: PhantomData<fn() -> *const T>,
+    // Invariant: a shared store both accepts and returns T. A subtype coercion must
+    // never let another type write through the same erased store.
+    _of: PhantomData<fn() -> *mut T>,
 }
 
 impl<T: ?Sized> Values<T> {
@@ -172,7 +174,8 @@ impl<H, S> Eq for SlicePtr<H, S> {}
 /// A store of header-and-items values, each interned once.
 pub(crate) struct Slices<H, S> {
     store: Store,
-    _of: PhantomData<fn() -> (H, S)>,
+    // Invariant in both types for the same reason as Values.
+    _of: PhantomData<fn() -> *mut (H, S)>,
 }
 
 impl<H, S> Slices<H, S> {
@@ -188,7 +191,7 @@ impl<H, S> Slices<H, S> {
 }
 
 /// `H, S: Sync`: the value is read from whichever thread finds it.
-impl<H: Eq + Sync, S: Eq + Copy + Sync> Slices<H, S> {
+impl<H: Eq + Sync + 'static, S: Eq + Copy + Sync + 'static> Slices<H, S> {
     /// The one copy of `header` and `slice` in the store, under `hash`, written there if it is
     /// not; `header` is dropped when a copy is there already.
     #[inline]
@@ -201,48 +204,32 @@ impl<H: Eq + Sync, S: Eq + Copy + Sync> Slices<H, S> {
         };
         let at = match self.store.entry(hash, same) {
             Entry::Found(at) => at,
-            Entry::Vacant(vacant) => vacant.insert(layout::<H, S>(slice.len()), |to| {
-                // SAFETY: `insert` hands `write` fresh memory of `layout::<H, S>(slice.len())`,
-                // written by no one else.
-                unsafe { write::<H, S>(to, header, slice) }
-            }),
+            Entry::Vacant(vacant) => {
+                // Both structs are repr(C). Compute the tail offset and padded size together
+                // before moving the header. A hit or a panic during lookup drops it normally.
+                let length = slice.len();
+                let (layout, offset) = Layout::new::<HeaderWithLength<H>>()
+                    .extend(Layout::array::<S>(length).expect("an interned slice's layout"))
+                    .expect("an interned slice's layout");
+                vacant.insert(layout.pad_to_align(), |to| {
+                    let items = to.as_ptr().wrapping_add(offset).cast::<S>();
+                    let start = to.cast::<HeaderWithLength<H>>();
+                    // SAFETY: insert provides exclusive fresh storage with the header at
+                    // offset zero. This moves it exactly once, before publication.
+                    unsafe { start.write(HeaderWithLength { header, length }) };
+                    // SAFETY: extend reserves an aligned tail for length items, even when
+                    // empty or zero-sized. The allocation is fresh and disjoint, and S: Copy.
+                    unsafe { items.copy_from_nonoverlapping(slice.as_ptr(), length) };
+                })
+            }
         };
         SlicePtr { at, _of: PhantomData }
     }
 }
 
-/// The layout of a `Pointee<H, S>` of `len` items, as `repr(C)` lays it out.
-fn layout<H, S>(len: usize) -> Layout {
-    let (layout, _) = Layout::new::<HeaderWithLength<H>>()
-        .extend(Layout::array::<S>(len).expect("an interned slice's layout"))
-        .expect("an interned slice's layout");
-    layout.pad_to_align()
-}
-
 /// A fat pointer to the `Pointee<H, S>` at `at`, of `len` items.
 fn fat<H, S>(at: NonNull<u8>, len: usize) -> *mut Pointee<H, S> {
     ptr::slice_from_raw_parts_mut(at.as_ptr().cast::<S>(), len) as *mut Pointee<H, S>
-}
-
-/// Writes `header`, `slice.len()` and `slice`'s items at `to` as one `Pointee<H, S>`.
-///
-/// # Safety
-///
-/// `to` is writable memory of `layout::<H, S>(slice.len())` that nothing else reads or writes
-/// until the value is published.
-unsafe fn write<H, S: Copy>(to: NonNull<u8>, header: H, slice: &[S]) {
-    let fat = fat::<H, S>(to, slice.len());
-    // SAFETY: `fat` points at writable memory of `layout::<H, S>(slice.len())` (the
-    // precondition), so its `header` field is in bounds and aligned (`repr(C)`); this takes the
-    // field's address without reading it.
-    let header_at = unsafe { &raw mut (*fat).header };
-    // SAFETY: `header_at` is in bounds, aligned and not initialized yet; `write` drops nothing.
-    unsafe { header_at.write(HeaderWithLength { header, length: slice.len() }) };
-    // SAFETY: As for `header_at`: the address of the `slice` field, `slice.len()` items long.
-    let items_at = unsafe { &raw mut (*fat).slice }.cast::<S>();
-    // SAFETY: `items_at` has room for `slice.len()` items and is aligned for them, and it is
-    // fresh memory, so it cannot overlap `slice`; `S: Copy`, so copying the bytes is a copy.
-    unsafe { items_at.copy_from_nonoverlapping(slice.as_ptr(), slice.len()) };
 }
 
 /// The `Pointee<H, S>` at `at`.
@@ -252,12 +239,9 @@ unsafe fn write<H, S: Copy>(to: NonNull<u8>, header: H, slice: &[S]) {
 /// `at` points at the start of a published `Pointee<H, S>` of a [`Slices<H, S>`], which lives,
 /// unwritten, for the process.
 unsafe fn pointee<'a, H, S>(at: NonNull<u8>) -> &'a Pointee<H, S> {
-    let header = at.cast::<HeaderWithLength<H>>().as_ptr();
-    // SAFETY: `at` starts a published `Pointee<H, S>` (the precondition), which starts with its
-    // initialized `HeaderWithLength`; this takes the `length` field's address.
-    let length_at = unsafe { &raw const (*header).length };
-    // SAFETY: `length_at` is the initialized `length` of a value never written again.
-    let length = unsafe { length_at.read() };
+    // SAFETY: repr(C) puts the initialized, aligned header first. Keep the original
+    // allocation pointer for the tail, since the header reference only covers the prefix.
+    let length = unsafe { at.cast::<HeaderWithLength<H>>().as_ref() }.length;
     // SAFETY: `length` is the value's own item count, so the fat pointer covers exactly the
     // value, which lives for the process. A wrong length would read past it.
     unsafe { &*fat::<H, S>(at, length) }
@@ -274,7 +258,10 @@ struct Head {
 const _: () = assert!(size_of::<Head>() == MAX_ALIGN);
 
 fn record_layout(len: usize) -> Layout {
-    Layout::from_size_align(size_of::<Head>() + len, MAX_ALIGN).expect("an interned value's layout")
+    Layout::new::<Head>()
+        .extend(Layout::array::<u8>(len).expect("an interned value's bytes"))
+        .expect("an interned value's layout")
+        .0
 }
 
 /// A value of a [`Records`] store: its ID, order key and bytes, read in place.

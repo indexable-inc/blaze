@@ -2,6 +2,8 @@
 //! closure on its own thread, and the code it names misbehaves on purpose. The crate reads it
 //! through [`on`], which is `false` outside tests and folds away.
 
+#![forbid(unsafe_code)]
+
 #[cfg(test)]
 use core::cell::Cell;
 

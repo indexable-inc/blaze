@@ -38,7 +38,7 @@
 // buffers first (`catch_unwind`, std's), and the deprecated `set_ambient` keeps its `OnceLock`.
 // Each goes as one port with this crate's thirteen users (wave-1124-sansio, W1 group a's
 // report).
-use core::{mem::MaybeUninit, ops::Range, panic::AssertUnwindSafe, slice};
+use core::{ops::Range, panic::AssertUnwindSafe};
 use std::{
     panic::{catch_unwind, resume_unwind},
     sync::OnceLock,
@@ -126,9 +126,10 @@ pub const fn pack_64(high: u64, low: u64) -> u128 {
 ///
 /// # Safety
 ///
-/// [`Workers::run`] runs `job(at)` exactly once for each `at` in `0..jobs`, and returns (or
-/// raises a job's panic) only once every job has returned or panicked: jobs write memory the
-/// sort frees or reads once `run` returns.
+/// [`Workers::run`] must invoke only indices in `0..jobs`, at most once each, and all of
+/// them on normal return. It may catch job panics. It must publish the caller's preceding
+/// writes to each job and join all started jobs (including their writes) before returning
+/// or unwinding. The caller may immediately read or free the buffers the jobs used.
 pub unsafe trait Workers: Sync {
     /// How many jobs run at once.
     fn threads(&self) -> usize;
@@ -531,14 +532,13 @@ fn serial<E: Copy, K: Key>(items: &mut [E], key: &impl Fn(&E) -> K, scratch: &mu
     if plan.len == 0 {
         return;
     }
-    let mut store = [MaybeUninit::<u32>::uninit(); STACK_COUNTERS];
     let used = (plan.len + 1) * plan.buckets();
-    store[..used].fill(MaybeUninit::new(0));
-    // SAFETY: `plan` keeps `used` within `STACK_COUNTERS` (every 8-bit plan is at most
-    // 17 * 256), its first `used` elements were just initialized, and `MaybeUninit<u32>` has
-    // `u32`'s layout.
-    let counters = unsafe { slice::from_raw_parts_mut(store.as_mut_ptr().cast::<u32>(), used) };
-    passes(items, key, &plan, counters, scratch);
+    // Keep short, narrow sorts from having to clear the full wide counter array.
+    if used <= 5 * 256 {
+        passes(items, key, &plan, &mut [0u32; 5 * 256][..used], scratch);
+    } else {
+        passes(items, key, &plan, &mut [0u32; STACK_COUNTERS][..used], scratch);
+    }
 }
 
 /// The passes of a serial sort: `counters` is `plan.len` rows of `plan.buckets()` zeros, then
@@ -604,36 +604,30 @@ struct Parts<T> {
     len: usize,
 }
 
-// SAFETY: jobs share it only to write disjoint parts of it (each `part` and `write` caller
-// promises so), moving `T`s to the threads that write them.
+// SAFETY: safe methods only form raw pointers. Dereferences require exclusive
+// access to disjoint elements, and `Send` permits transferring those elements.
 unsafe impl<T: Copy + Send> Sync for Parts<T> {}
 
 impl<T: Copy> Parts<T> {
     fn new(of: &mut [T]) -> Parts<T> {
-        Parts { at: of.as_mut_ptr(), len: of.len() }
+        Parts { len: of.len(), at: of.as_mut_ptr() }
     }
 
-    /// # Safety
-    ///
-    /// The buffer outlives the result, its elements in `range` are initialized, and no other
-    /// reference to them is used while the result is.
-    unsafe fn part(&self, range: Range<usize>) -> *mut [T] {
+    fn part(&self, range: Range<usize>) -> *mut [T] {
         assert!(range.start <= range.end && range.end <= self.len);
-        // SAFETY: `range.start <= self.len` (just checked), so the pointer stays in the buffer
-        // or one past it.
-        let start = unsafe { self.at.add(range.start) };
+        let start = self.at.wrapping_add(range.start);
         core::ptr::slice_from_raw_parts_mut(start, range.end - range.start)
     }
 
     /// # Safety
     ///
-    /// `at < self.len`, the buffer outlives the call, and nothing else reads or writes element
-    /// `at` meanwhile.
+    /// The original buffer must still be live and exclusively writable through
+    /// this pointer at index `at`, with no concurrent access to that element.
     unsafe fn write(&self, at: usize, value: T) {
-        debug_assert!(at < self.len);
-        // SAFETY: `at < self.len`, as the caller promises, so the pointer is in the buffer.
-        let slot = unsafe { self.at.add(at) };
-        // SAFETY: in bounds and unshared, as the caller promises; `T: Copy` has no drop to skip.
+        assert!(at < self.len);
+        let slot = self.at.wrapping_add(at);
+        // SAFETY: the checked index selects a live, aligned slot (also for ZSTs)
+        // exclusively owned by this job per the caller. Copy values need no drop.
         unsafe { slot.write(value) }
     }
 }
@@ -663,20 +657,17 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     let chunk = n.div_ceil(jobs);
     let range = move |job: usize| chunk_range(n, chunk, job);
 
-    let mut surveys = vec![None; jobs];
-    {
-        let (out, src) = (Parts::new(&mut surveys), &*items);
-        workers.run(jobs, &|job| {
-            let it = survey(&src[range(job)], key);
-            // SAFETY: `job < jobs`, the length of `surveys`, which outlives the run; element
-            // `job` is this job's alone.
-            unsafe { out.write(job, it) };
-        });
-    }
+    let surveys: Vec<_> = (0..jobs).map(|_| OnceLock::new()).collect();
+    workers.run(jobs, &|job| {
+        let it = survey(&items[range(job)], key).expect("empty radix chunk");
+        assert!(surveys[job].set(it).is_ok(), "repeated radix survey");
+    });
     // Each chunk is nonempty: rounding up costs fewer than MAX_JOBS
     // elements of the last chunk, which has at least MIN_CHUNK before rounding.
-    assert!(surveys.iter().all(Option::is_some), "incomplete radix survey");
-    let Some(all) = surveys.into_iter().fold(None, merge) else { return };
+    assert!(surveys.iter().all(|it| it.get().is_some()), "incomplete radix survey");
+    let Some(all) = surveys.into_iter().map(OnceLock::into_inner).fold(None, merge) else {
+        return;
+    };
     if all.sorted {
         return;
     }
@@ -690,14 +681,11 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
     scratch.clear();
     scratch.reserve(n);
     for (pass, &shift) in plan.shifts().iter().enumerate() {
-        let (from, to) = if pass % 2 == 0 {
-            (items.as_mut_ptr(), scratch.as_mut_ptr())
+        let (src, to) = if pass % 2 == 0 {
+            (&*items, scratch.as_mut_ptr())
         } else {
-            (scratch.as_mut_ptr(), items.as_mut_ptr())
+            (&scratch[..], items.as_mut_ptr())
         };
-        // SAFETY: `from` holds `n` initialized elements (`items`, or `scratch` once the first
-        // pass has filled it), which this pass only reads; `to` is the other buffer.
-        let src: &[E] = unsafe { slice::from_raw_parts(from, n) };
         let to = Parts { at: to, len: n };
         {
             let counts = Parts::new(&mut starts);
@@ -731,7 +719,8 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
                 let rows = Parts::new(&mut starts);
                 workers.run(jobs, &|job| {
                     let row = job * buckets..(job + 1) * buckets;
-                    // SAFETY: as in the count above.
+                    // SAFETY: the prefix sum initialized this row. Each job owns
+                    // its row exclusively until the pool joins, before starts is reused.
                     let starts = unsafe { &mut *rows.part(row.clone()) };
                     let ends = &ends[row];
                     for item in &src[range(job)] {
@@ -755,7 +744,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
             // Every job has stopped (`run`'s promise); an odd pass was writing `items`, which
             // gets back the permutation `scratch` holds.
             if pass % 2 == 1 {
-                items.copy_from_slice(src);
+                items.copy_from_slice(scratch);
             }
             resume_unwind(panic);
         }
@@ -772,8 +761,8 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
         let copied = catch_unwind(AssertUnwindSafe(|| {
             workers.run(jobs, &|job| {
                 let range = range(job);
-                // SAFETY: the chunks are disjoint, `items` outlives the run, and nothing else
-                // uses it meanwhile.
+                // SAFETY: these chunks partition initialized `items`. Each job
+                // gets its own chunk once, with no other access until join.
                 unsafe { &mut *out.part(range.clone()) }.copy_from_slice(&src[range]);
             });
         }));

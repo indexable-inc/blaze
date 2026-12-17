@@ -21,6 +21,8 @@
 //!     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "findings", "suite": "stops"}'
 //!     blaze run -q -p scripts --bin lint_ratchet -- selftest
 
+#![forbid(unsafe_code)]
+
 const DOC: &str = r#"lint_ratchet: unified per-crate ratchet runner over `crates/blaze-lint` rules & scanners.
 
     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "check", "suite": "<suite>", "base": "<rev>"}'

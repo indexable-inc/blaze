@@ -1,5 +1,5 @@
 //! Module defining all known symbols required by the rest of rust-analyzer.
-#![allow(non_upper_case_globals)]
+#![expect(non_upper_case_globals, reason = "public symbol constants preserve source spelling")]
 
 use crate::{Symbol, symbol::Text};
 
@@ -14,6 +14,13 @@ impl Integer {
     pub fn as_uint(sym: &Symbol) -> Option<usize> {
         // A declared integer is one of the list's IDs; one interned at runtime is parsed.
         Self::index_of(sym).or_else(|| Self::as_uint_cold(sym))
+    }
+
+    /// `idx` when `sym` is the compiled-in `get(idx)`.
+    #[inline]
+    fn index_of(sym: &Symbol) -> Option<usize> {
+        let at = sym.static_index()?.checked_sub(Self::BASE)?;
+        (at < Self::LEN).then_some(at)
     }
 
     #[cold]
@@ -41,7 +48,6 @@ macro_rules! define_symbols {
         @PLAIN: $($name:ident,)*
     ) => {
         /// The lists, in the order their texts follow the declared ones in [`TEXTS`].
-        #[allow(non_camel_case_types, dead_code)]
         enum Lists {
             $( $list_type_name, )*
         }
@@ -70,21 +76,13 @@ macro_rules! define_symbols {
                         false => Self::create(idx),
                     }
                 }
-
-                /// `idx` when `sym` is the compiled-in `get(idx)`.
-                #[inline]
-                #[allow(dead_code)]
-                fn index_of(sym: &Symbol) -> Option<usize> {
-                    let at = sym.static_index()?.checked_sub(Self::BASE)?;
-                    (at < Self::LEN).then_some(at)
-                }
             }
         )*
 
         /// Every plain and named symbol, in declaration order: its index in [`TEXTS`], so a
         /// declared symbol's index is its ID less one ([`Symbol::declared_index`]) and a fixed
         /// set of them is a table indexed by it ([`crate::KnownNames`]).
-        #[allow(non_camel_case_types)]
+        #[expect(non_camel_case_types, reason = "declared variants match the public symbol names")]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u16)]
         pub enum Declared {

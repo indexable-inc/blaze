@@ -1,5 +1,7 @@
 //! Lean source, proof and axiom checks for the gate. Generates docs/plan/proofs.md.
 
+#![forbid(unsafe_code)]
+
 const DOC: &str = r#"lean_gate: blaze's Lean proofs, held by the gate (rule verified-compiler;
 docs/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
 Lake packages with the pinned Lean, asks Lean which axioms each named theorem rests on, and holds

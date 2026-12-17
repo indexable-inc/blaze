@@ -22,6 +22,8 @@
 //! `Global`, or `String`. For `blaze::unwritten_allocator`, use `blaze_own::cap::{Vec, String, Box}`
 //! and declare `using alloc: Alloc<'_>` on functions that allocate. The caller supplies the grant.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints.
 const DOC: &str = r#"allocs: what is left of the global heap in each crate only goes down (AGENTS.md bump-allocate).
 

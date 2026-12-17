@@ -10,6 +10,8 @@
 //! Where this differed from the Python: a manifest that is not TOML is refused in blaze-toml's
 //! words (its path, line, column and what), not tomllib's.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints: harness/v2/changed.py's docstring, with this script's commands.
 const DOC: &str = r#"changed: the packages a change touches and the packages that depend on them, in the order
 to check them: what `blaze check -p ...` takes to check a change in minutes, not the workspace

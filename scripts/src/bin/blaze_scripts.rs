@@ -15,6 +15,8 @@
 //!     (`vocab-check`), forwarding optional `base` and `root`.
 //! - Any unknown name exits 1 listing all supported scripts (no silent fallback).
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,

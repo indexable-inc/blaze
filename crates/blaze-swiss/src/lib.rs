@@ -186,9 +186,16 @@ pub struct At<const SLOTS: usize> {
 
 impl<const SLOTS: usize> At<SLOTS> {
     /// The slot's index among the table's, for a column beside the groups (a slot's hash).
+    ///
+    /// # Panics
+    ///
+    /// If the index would overflow `usize`.
     #[inline]
     pub fn index(self) -> usize {
-        self.group * SLOTS + self.slot
+        self.group
+            .checked_mul(SLOTS)
+            .and_then(|base| base.checked_add(self.slot))
+            .expect("SwissTable slot index exceeds usize")
     }
 
     /// The group's word with this slot tagged `tag`: what the inserter publishes.
@@ -346,14 +353,16 @@ impl<A: Allocator + Clone> Table<A> {
 
 /// Whether a table of `groups` takes its `len + 1`th value without starting to grow: at most
 /// three quarters full after it.
+/// Both thresholds scale the allocated group count, never the caller's length. A group
+/// occupies at least 32 bytes, so even 42 times the count fits in `usize` for a valid slice.
 fn below_growth(len: usize, groups: usize) -> bool {
-    (len + 1) * 4 <= groups * INDEX_SLOTS * 3
+    len < groups * INDEX_SLOTS * 3 / 4
 }
 
 /// Whether a table of `groups` has room for its `len + 1`th value while it grows: at most
 /// seven eighths full after it, so a probe always meets an empty slot.
 fn below_full(len: usize, groups: usize) -> bool {
-    (len + 1) * 8 <= groups * INDEX_SLOTS * 7
+    len < groups * INDEX_SLOTS * 7 / 8
 }
 
 /// [`Index::find`] in the level `groups`.
@@ -756,9 +765,11 @@ fn put(groups: &[Group], hash: u64, value: u32, publish: Ordering) {
 
 #[cfg(test)]
 mod tests {
-    use std::{boxed::Box, vec, vec::Vec};
+    use std::{vec, vec::Vec};
 
     // The index's tests alone, which a model build leaves out.
+    #[cfg(not(blaze_check))]
+    use std::boxed::Box;
     #[cfg(not(blaze_check))]
     use blaze_own::testing::heap;
 
@@ -1029,6 +1040,7 @@ mod tests {
 
     /// Few distinct hashes for many keys, some differing only in the tag or only in the home
     /// group, so tags and groups collide.
+    #[cfg(not(blaze_check))]
     fn hash_of(key: u64) -> u64 {
         match key % 3 {
             0 => key % 97,

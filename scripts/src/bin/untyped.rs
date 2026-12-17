@@ -19,6 +19,8 @@
 //! `blaze_script::ratchet`'s; `signature_end`, `bin_root`, `build_script` and the five-column
 //! list are this script's own.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints.
 const DOC: &str = r#"untyped: the function signatures whose error is untyped only go down, per crate (AGENTS.md errors-name-the-thing, rule 19).
 

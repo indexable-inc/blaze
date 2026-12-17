@@ -19,6 +19,7 @@
 //! rerun (its output's tail, the daemon's `serve.log`, the tail of its `.blaze/profile.txt`), and
 //! the steps after it run only where they still mean something; nothing is retried.
 
+#![forbid(unsafe_code)]
 #![feature(allocator_api)]
 
 /// What the usage error prints.

@@ -199,8 +199,7 @@ fn dedup_word<T: RadixKey, W: Word>(v: &mut [T]) -> usize {
     let mut kept = 1;
     let mut last = image::<T, W>(&v[0]);
     for at in 1..n {
-        // SAFETY: `at < n`.
-        let x = unsafe { *v.get_unchecked(at) };
+        let x = v[at];
         let k = image::<T, W>(&x);
         // SAFETY: `kept <= at < n`: both start at 1 and `kept` grows by at most one a step,
         // as `at` does.

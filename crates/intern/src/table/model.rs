@@ -95,7 +95,7 @@ fn model_racing_interns_get_one_id_each() {
         let table = Arc::new(Table::new(shape()));
         let histories = Arc::new(Histories::default());
         let other = {
-            let (table, histories) = (table.clone(), histories.clone());
+            let (table, histories) = (Arc::clone(&table), Arc::clone(&histories));
             thread::spawn(move || {
                 let one = run(&histories, &table, Op::Intern(1));
                 let two = run(&histories, &table, Op::Find(2));

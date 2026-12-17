@@ -15,6 +15,8 @@
 //!     blaze run -q -p scripts --bin dups -- '{"command": "jank"}'
 //!     blaze run -q -p scripts --bin dups -- selftest
 
+#![forbid(unsafe_code)]
+
 const DOC: &str = r#"dups: workspace duplication & closed-vocabulary drift checker (`blaze-lint::dup`).
 
     blaze run -q -p scripts --bin dups -- '{"command": "vocab-check", "base": "<rev>"}'

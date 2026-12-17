@@ -10,6 +10,8 @@
 //! things in two places is two gates. Now both name this runner and tools/gate.txt; the check
 //! below refuses any script, Python, bun or cargo check added beside the list in blaze.yaml.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints.
 const DOC: &str = r#"gate: runs tools/gate.txt, the one list of the tree's checks.
 

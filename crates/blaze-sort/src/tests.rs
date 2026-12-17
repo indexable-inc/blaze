@@ -459,7 +459,7 @@ fn panicking_images_preserve_the_permutation() {
     use core::cell::Cell;
     use crate::radix;
 
-    fn interrupt(mut v: [u32; 3], stop: usize, sort: impl FnOnce(&mut [u32], &dyn Fn(&u32) -> u32)) {
+    fn interrupt(mut v: [u32; 3], stop: usize, sort: impl FnOnce(&mut [u32; 3], &dyn Fn(&u32) -> u32)) {
         let mut expected = v;
         expected.sort_unstable();
         let calls = Cell::new(0usize);
@@ -486,7 +486,8 @@ fn panicking_images_preserve_the_permutation() {
     });
     interrupt([0x302, 0x101, 0x200], 11, |v, key| {
         let mut scratch = [0u32; 3];
-        // SAFETY: as above, with a separate count before each scatter.
+        // SAFETY: both arrays have three slots and are disjoint. The key returns its
+        // input or panics, so each digit agrees between counting and scattering.
         unsafe { radix::lsd_bytes(v, scratch.as_mut_ptr(), 2, |x, at| key(x).to_le_bytes()[at]) };
     });
 }

@@ -49,10 +49,10 @@ use crate::plant::{self, Plant};
 ///
 /// An implementor promises, for every value of the type:
 ///
-/// - the image is a pure function of the value: two calls on one value, or on two copies of
-///   it, give one image. The sorts count each key's digits in one pass and place it by them in
-///   another, writing without a bounds check, so an image that changed between the two would
-///   write outside the slice;
+/// - the image is a pure function of the value. Every successful call to `image` or `byte`
+///   must reflect the same image, even after a move, a copy to a different address or a
+///   panic. The sorts count digits in one pass and scatter by them in another. A changed
+///   digit could cause an out-of-bounds write or leave a slot uninitialized;
 /// - two values have one image exactly when they are the same value, nothing about them told
 ///   apart by any code (so a stable and an unstable sort give the same bytes);
 /// - where the type is `Ord`, `a.cmp(b)` is the images' order (so the front doors may sort an

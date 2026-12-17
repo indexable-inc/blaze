@@ -56,7 +56,15 @@ impl<T: SliceInternable> InternedSlice<T> {
         header: T::Header,
         slice: &[T::SliceType],
     ) -> InternedSliceRef<'a, T> {
-        let storage = T::storage();
+        Self::new_in(T::storage(), header, slice)
+    }
+
+    #[inline]
+    fn new_in<'a>(
+        storage: &InternSliceStorage<T>,
+        header: T::Header,
+        slice: &[T::SliceType],
+    ) -> InternedSliceRef<'a, T> {
         let hash = storage.key.get().hash_one(&(&header, slice));
         let ptr = storage.get().intern(hash, header, slice);
         InternedSliceRef { ptr, _marker: PhantomData }
@@ -193,10 +201,12 @@ pub struct InternSliceStorage<T: SliceInternable> {
     key: LazyKey,
 }
 
-#[allow(
-    clippy::new_without_default,
-    reason = "this a const fn, so it can't be default yet. See <https://github.com/rust-lang/rust/issues/63065>"
-)]
+impl<T: SliceInternable> Default for InternSliceStorage<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: SliceInternable> InternSliceStorage<T> {
     pub const fn new() -> Self {
         Self { store: OnceLock::new(), key: LazyKey::new() }
@@ -224,7 +234,7 @@ macro_rules! _impl_slice_internable {
         $crate::_impl_slice_internable!($tag, $h, $t);
     };
     ( $tag:ident, $h:ty, $t:ty $(,)? ) => {
-        #[allow(unreachable_pub)]
+        #[allow(unreachable_pub, reason = "the tag may be exported or used in a private module")]
         pub struct $tag;
         impl $crate::SliceInternable for $tag {
             type Header = $h;
@@ -359,17 +369,10 @@ mod tests {
 /// kept is the first intern's of each value, every other header is dropped once, equal slices
 /// get one handle, and a handle reads its header, length and items whole.
 #[cfg(all(test, blaze_check))]
-#[allow(
-    unsafe_code,
-    reason = "each execution's storage is reached through a pointer the test sets and clears"
-)]
 mod model {
-    use std::{
-        ptr,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicPtr, Ordering::Relaxed},
-        },
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
     };
 
     use blaze_check::{
@@ -389,7 +392,7 @@ mod model {
     impl Counted {
         fn new(value: u64) -> (Counted, Arc<AtomicBool>) {
             let dropped = Arc::new(AtomicBool::new(false));
-            (Counted { value, dropped: dropped.clone() }, dropped)
+            (Counted { value, dropped: Arc::clone(&dropped) }, dropped)
         }
     }
 
@@ -415,19 +418,13 @@ mod model {
 
     struct Modeled;
 
-    /// This execution's storage. A `static` one would keep the store the first execution made,
-    /// whose atomics each later execution starts again from null while its values stay.
-    static CURRENT: AtomicPtr<InternSliceStorage<Modeled>> = AtomicPtr::new(ptr::null_mut());
-
     impl SliceInternable for Modeled {
         type Header = Counted;
         type SliceType = u64;
 
         fn storage() -> &'static InternSliceStorage<Modeled> {
-            // SAFETY: `model_first_slices_race` points `CURRENT` at a storage it frees only after
-            // joining every thread that interns, and clears it first. The model's threads are
-            // coroutines on its one OS thread, so this `Relaxed` load sees that store.
-            unsafe { CURRENT.load(Relaxed).as_ref() }.expect("a model's storage")
+            static STORAGE: InternSliceStorage<Modeled> = InternSliceStorage::new();
+            &STORAGE
         }
     }
 
@@ -453,12 +450,16 @@ mod model {
         }
     }
 
-    fn intern(history: &History<Set>, value: u64) -> InternedSlice<Modeled> {
+    fn intern(
+        storage: &InternSliceStorage<Modeled>,
+        history: &History<Set>,
+        value: u64,
+    ) -> InternedSlice<Modeled> {
         let mut handle = None;
         history.record(value, |&value| {
             let (header, dropped) = Counted::new(value);
             let items = items(value);
-            let interned = InternedSlice::<Modeled>::from_header_and_slice(header, &items);
+            let interned = InternedSlice::<Modeled>::new_in(storage, header, &items);
             assert!(
                 interned.header.header.value == value
                     && interned.header.length == items.len()
@@ -474,22 +475,22 @@ mod model {
     #[test]
     fn model_first_slices_race() {
         blaze_check::model(|| {
-            let storage = Box::new(InternSliceStorage::<Modeled>::new());
-            CURRENT.store(ptr::from_ref(&*storage).cast_mut(), Relaxed);
+            // Each execution needs fresh atomics. Both coroutines own the storage
+            // even if one unwinds while the other is suspended inside an intern.
+            let storage = Arc::new(InternSliceStorage::<Modeled>::new());
             let history = Arc::new(History::<Set>::new());
             let other = {
-                let history = history.clone();
-                thread::spawn(move || [1, 2].map(|value| intern(&history, value)))
+                let history = Arc::clone(&history);
+                let storage = Arc::clone(&storage);
+                thread::spawn(move || [1, 2].map(|value| intern(&storage, &history, value)))
             };
-            let two = intern(&history, 2);
-            let one = intern(&history, 1);
+            let two = intern(&storage, &history, 2);
+            let one = intern(&storage, &history, 1);
             let [one_there, two_there] = other.join().unwrap();
             history.check(Set::default());
             assert!(one == one_there && two == two_there, "equal slices, one handle");
             assert!(one != two, "two slices, two handles");
             assert_eq!(storage.get().len(), 2, "one store, made once");
-            CURRENT.store(ptr::null_mut(), Relaxed);
-            drop(storage);
         });
     }
 }

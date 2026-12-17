@@ -204,7 +204,7 @@ impl Store {
         hash: u64,
         matches: impl FnMut(NonNull<u8>) -> bool,
     ) -> Option<NonNull<u8>> {
-        match self.tables[self.shard(hash)].load(Ordering::Acquire)?.probe(hash, matches) {
+        match self.tables[self.shard(hash)].load()?.probe(hash, matches) {
             Ok(value) => Some(value),
             Err(_) => None,
         }
@@ -221,7 +221,7 @@ impl Store {
         let slot = &self.tables[shard];
         loop {
             // Eq can itself intern into this shard. Run it outside the writer lock.
-            let miss = match slot.load(Ordering::Acquire) {
+            let miss = match slot.load() {
                 Some(table) => match table.probe(hash, &mut matches) {
                     Ok(found) => return Entry::Found(found),
                     Err(at) => Some((table, at)),
@@ -231,7 +231,7 @@ impl Store {
             let state = self.writers[shard].lock();
             // Earlier groups were full and never change. Only growth or a change to
             // the first non-full group can invalidate this miss. Tables are never reused.
-            let unchanged = match (miss, slot.load(Ordering::Relaxed)) {
+            let unchanged = match (miss, slot.load()) {
                 (None, None) => true,
                 (Some((old, at)), Some(current)) => {
                     core::ptr::eq(old, current)
@@ -251,7 +251,7 @@ impl Store {
         self.writers.iter().map(|writer| writer.lock().len).sum()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(blaze_check)))]
     fn shards(&self) -> usize {
         self.tables.len()
     }
@@ -274,8 +274,7 @@ impl Vacant<'_> {
 
     /// The table to insert one more value into, at most half full after it.
     fn table_for_one_more(&mut self) -> &'static Table {
-        // Relaxed: `self.state` holds the shard's exclusive lock, the only writer to `self.table`.
-        let current = self.table.load(Ordering::Relaxed);
+        let current = self.table.load();
         if let Some(table) = current {
             if self.state.len < table.capacity() / 2 {
                 return table;
@@ -301,7 +300,7 @@ impl Vacant<'_> {
         let grown: &'static Table = space::place(grown);
         // Release: a reader that loads the new table sees its slots and, through the lock's
         // order, the values they point to.
-        self.table.store(grown, Ordering::Release);
+        self.table.store(grown);
         grown
     }
 }
@@ -407,7 +406,7 @@ impl Bump {
 /// against a set: an insert is new exactly when the value was not there, a find sees what was
 /// inserted before it, and each value has one address and is read whole.
 #[cfg(all(test, blaze_check))]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "the model's values are `u64`s written and read through the store's raw pointers"
 )]
@@ -435,10 +434,10 @@ mod model {
         let (at, new) = match store.entry(HASH, |at| read(at) == value) {
             Entry::Found(at) => (at, false),
             Entry::Vacant(vacant) => {
-                // SAFETY: `insert` hands `write` fresh memory of `Layout::new::<u64>()`, aligned
-                // and written by no one else.
-                let at = vacant
-                    .insert(Layout::new::<u64>(), |to| unsafe { to.cast::<u64>().write(value) });
+                let at = vacant.insert(Layout::new::<u64>(), |to| {
+                    // SAFETY: `insert` provides exclusive, aligned space for one u64.
+                    unsafe { to.cast::<u64>().write(value) }
+                });
                 (at, true)
             }
         };
@@ -504,7 +503,7 @@ mod model {
             let store = Arc::new(Store::new());
             let history = Arc::new(History::<Set>::new());
             let other = {
-                let (store, history) = (store.clone(), history.clone());
+                let (store, history) = (Arc::clone(&store), Arc::clone(&history));
                 thread::spawn(move || {
                     let one = run(&history, &store, Op::Intern(1));
                     let two = run(&history, &store, Op::Find(2));
@@ -535,7 +534,7 @@ mod model {
             let before: Vec<usize> = (0..7).map(|value| intern(&store, value).0).collect();
             let history = Arc::new(History::<Set>::new());
             let other = {
-                let (store, history) = (store.clone(), history.clone());
+                let (store, history) = (Arc::clone(&store), Arc::clone(&history));
                 thread::spawn(move || {
                     [Op::Intern(7), Op::Intern(8)].map(|op| run(&history, &store, op))
                 })
@@ -568,7 +567,7 @@ mod model {
 }
 
 #[cfg(all(test, not(blaze_check)))]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "the tests' values are `u64`s written and read through the store's raw pointers"
 )]
@@ -580,17 +579,17 @@ mod tests {
     use super::*;
 
     fn read(at: NonNull<u8>) -> u64 {
-        // SAFETY: Every value of the test stores is a `u64`.
+        // SAFETY: Every published slot in these stores holds an aligned, immutable u64.
         unsafe { *at.cast::<u64>().as_ref() }
     }
 
     fn intern(store: &Store, hash: u64, value: u64) -> NonNull<u8> {
         match store.entry(hash, |at| read(at) == value) {
             Entry::Found(at) => at,
-            Entry::Vacant(vacant) => vacant
-                // SAFETY: `insert` hands `write` fresh memory of `Layout::new::<u64>()`, aligned
-                // and written by no one else.
-                .insert(Layout::new::<u64>(), |to| unsafe { to.cast::<u64>().write(value) }),
+            Entry::Vacant(vacant) => vacant.insert(Layout::new::<u64>(), |to| {
+                // SAFETY: `insert` provides exclusive, aligned space for one u64.
+                unsafe { to.cast::<u64>().write(value) }
+            }),
         }
     }
 
@@ -649,7 +648,7 @@ mod tests {
                 panic!("expected a miss");
             };
             vacant.insert(Layout::new::<u64>(), |_| {
-                let table = store.tables[store.shard(7)].load(Ordering::Acquire).unwrap();
+                let table = store.tables[store.shard(7)].load().unwrap();
                 grown = table.groups.len() == FIRST_GROUPS * 2;
                 panic!("initializer failed");
             });

@@ -1,4 +1,5 @@
 use std::{
+    mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
@@ -24,14 +25,16 @@ unsafe impl Workers for Pretend {
 /// `self.0` threads, each taking the next job until none is left.
 struct Threads(usize);
 
-// SAFETY: each index is taken once by one `fetch_add`; `thread::scope` joins every thread,
-// and raises a panic of one, before it returns.
+// SAFETY: each fetch_add returns a distinct index even including one final
+// out-of-range fetch per thread. The scope publishes the inputs and joins
+// every worker on both normal return and unwind.
 unsafe impl Workers for Threads {
     fn threads(&self) -> usize {
         self.0
     }
 
     fn run(&self, jobs: usize, job: &(dyn Fn(usize) + Sync)) {
+        assert!(self.0 > 0 && jobs <= usize::MAX - self.0, "invalid radix job count");
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..self.0 {
@@ -274,7 +277,7 @@ fn a_pool_failure_during_copy_back_preserves_the_permutation() {
 
         fn run(&self, jobs: usize, job: &(dyn Fn(usize) + Sync)) {
             // Survey, count, scatter, then copy back.
-            if self.0.fetch_add(1, Ordering::Relaxed) == 3 {
+            if jobs > 0 && self.0.fetch_add(1, Ordering::Relaxed) == 3 {
                 job(0);
                 panic!("pool failed to start the second copy");
             }
