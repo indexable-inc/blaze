@@ -1,6 +1,6 @@
 //! Sans-IO command-line argument parser for `blaze-bootstrap`.
 
-use blaze_own::{ABox, Alloc};
+use blaze_own::{Alloc, Box};
 use crate::guarded::{Buffer, Text};
 use blaze_typeck::ItemKey;
 
@@ -65,7 +65,7 @@ pub struct RunArgs<'a> {
 }
 
 /// The allocator-owning box keeps the record live until the command drops.
-pub struct Command<'a, T>(ABox<'a, T>);
+pub struct Command<'a, T>(Box<T, Alloc<'a>>);
 
 impl<T> core::ops::Deref for Command<'_, T> {
     type Target = T;
@@ -367,7 +367,7 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
         for &arg in guest {
             args.push(Text::from_str_in(arg, alloc));
         }
-        let command = ABox::new_in(RunArgs { build: parsed, opt, args }, alloc);
+        let command = Box::new_in(RunArgs { build: parsed, opt, args }, alloc);
         return Ok(CliAction::Run(Command(command)));
     }
     if parsed.check_changes.is_some()
@@ -384,7 +384,7 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
             alloc,
         )));
     }
-    Ok(CliAction::Build(Command(ABox::new_in(parsed, alloc))))
+    Ok(CliAction::Build(Command(Box::new_in(parsed, alloc))))
 }
 
 fn take_value<'a>(

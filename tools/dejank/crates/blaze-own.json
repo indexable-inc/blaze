@@ -130,52 +130,42 @@
   "open": [
     {
       "severity": "P1",
-      "summary": "H500. Migrate 26 external blaze_own::soa! invocations in 15 files to bstd::soa::Soa<T> over blaze_own::soa::SoaSlab.",
-      "blocked_by": "Move reflected field access and element teardown to fields_of::<T>() and inline for in bstd. Preserve CapCopyRows and the unmanaged arm until their callers migrate. Remove soa! after both forms and the internal tests migrate.",
-      "external_callers": {
-        "plain": {
-          "crates/blaze-ladder/src/body_ids.rs": 1,
-          "crates/blaze-ladder/src/front2/program/lazy/mod.rs": 1,
-          "crates/blaze-std/src/tests/forms.rs": 1
-        },
-        "unmanaged": {
-          "crates/blaze-abi/src/abi.rs": 1,
-          "crates/blaze-cfg-layout/src/layout.rs": 2,
-          "crates/blaze-emit/src/opt/misel.rs": 4,
-          "crates/blaze-emit/src/opt/x86_64.rs": 2,
-          "crates/blaze-lir/src/simplify/sched.rs": 2,
-          "crates/blaze-lir/src/simplify/value_info.rs": 4,
-          "crates/blaze-ra/src/mra.rs": 3,
-          "crates/blaze-run/src/parent.rs": 1,
-          "crates/blaze-run/src/registry.rs": 1,
-          "crates/blaze-run/src/slots.rs": 1,
-          "crates/blaze-run/src/tier.rs": 1,
-          "crates/blaze-toml/src/doc.rs": 1
-        }
-      },
-      "count_basis": "Repository-wide rg of Rust invocations outside the defining crate, including tests and imported macros. Excludes comments, documentation and macro definitions. The first token inside soa! distinguishes 3 plain calls from 23 unmanaged calls."
+      "summary": "H500. Migrate 26 external blaze_own::soa! invocations in 15 files to bstd::soa::Soa<T> over blaze_own::soa::SoaSlab. Repository-wide rg of Rust invocations outside the defining crate, including tests and imported macros. Excludes comments, documentation and macro definitions. The first token inside soa! distinguishes 3 plain calls from 23 unmanaged calls. The plain calls occur once each in body_ids.rs, lazy/mod.rs and forms.rs. Unmanaged calls occur four times each in misel.rs and value_info.rs, three times in mra.rs, twice each in layout.rs, x86_64.rs and sched.rs, and once in each remaining file.",
+      "files": [
+        "crates/blaze-ladder/src/body_ids.rs",
+        "crates/blaze-ladder/src/front2/program/lazy/mod.rs",
+        "crates/blaze-std/src/tests/forms.rs",
+        "crates/blaze-abi/src/abi.rs",
+        "crates/blaze-cfg-layout/src/layout.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-lir/src/simplify/sched.rs",
+        "crates/blaze-lir/src/simplify/value_info.rs",
+        "crates/blaze-ra/src/mra.rs",
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/registry.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-toml/src/doc.rs"
+      ],
+      "blocked_by": "Move reflected field access and element teardown to fields_of::<T>() and inline for in bstd. Preserve CapCopyRows and the unmanaged arm until their callers migrate. Remove soa! after both forms and the internal tests migrate."
     },
     {
       "severity": "P2",
-      "summary": "H500. Remaining macro_rules! definitions in crates/blaze-own/src and the separate blaze-sim plants! migration.",
-      "exported": ["enum_from", "format_in", "format_into", "impl_pod", "soa", "vec_in"],
-      "internal": {
-        "btree.rs": ["btree_entries", "btree_lookup", "btree_projection", "btree_range", "btree_views", "copy_tree_handle"],
-        "byte_cursor.rs": ["endian_writers"],
-        "cap.rs": ["impl_container_drop", "impl_field_drop", "impl_shared_value_traits"],
-        "indexed_soa.rs": ["branded_tuple_columns", "impl_bind_col"],
-        "macros.rs": ["impl_owner_traits", "impl_str_traits", "impl_vec_ref_iter", "impl_vec_slice_traits", "utf8_buffer_methods"],
-        "packed.rs": ["pack_int"],
-        "pod.rs": ["impl_primitive_pod"],
-        "soa.rs": ["tuple_columns"],
-        "vec.rs": ["impl_vec_iter"]
-      },
-      "plants": {
-        "definition": "crates/blaze-sim/src/control.rs",
-        "external_invocations": 113,
-        "external_files": 75,
-        "blaze_own_invocations": {"crates/blaze-own/src/tests/heap4.rs": 1}
-      },
+      "summary": "H500. Remaining macro_rules! definitions in crates/blaze-own/src and the separate blaze-sim plants! migration. The exported macros are enum_from, format_in, format_into, impl_pod, soa, vec_in. Internal macros by file include btree.rs (btree_entries, btree_lookup, btree_projection, btree_range, btree_views, copy_tree_handle), byte_cursor.rs (endian_writers), cap.rs (impl_container_drop, impl_field_drop, impl_shared_value_traits), indexed_soa.rs (branded_tuple_columns, impl_bind_col), macros.rs (impl_owner_traits, impl_str_traits, impl_vec_ref_iter, impl_vec_slice_traits, utf8_buffer_methods), packed.rs (pack_int), pod.rs (impl_primitive_pod), soa.rs (tuple_columns), vec.rs (impl_vec_iter). crates/blaze-sim/src/control.rs defines plants! with 113 external calls across 75 files, including one in crates/blaze-own/src/tests/heap4.rs.",
+      "files": [
+        "crates/blaze-own/src/btree.rs",
+        "crates/blaze-own/src/byte_cursor.rs",
+        "crates/blaze-own/src/cap.rs",
+        "crates/blaze-own/src/indexed_soa.rs",
+        "crates/blaze-own/src/macros.rs",
+        "crates/blaze-own/src/packed.rs",
+        "crates/blaze-own/src/pod.rs",
+        "crates/blaze-own/src/soa.rs",
+        "crates/blaze-own/src/vec.rs",
+        "crates/blaze-own/src/tests/heap4.rs",
+        "crates/blaze-sim/src/control.rs"
+      ],
       "blocked_by": "All six exports have external consumers. Internal generators emit repeated implementations, tuple arities or named methods. Migrate the 113 plants! calls outside blaze-sim together with its internal controls."
     },
     {
@@ -664,17 +654,6 @@
         "crates/harness/harness-native/src/app/chat/peek.rs"
       ],
       "blocked_by": "Migrate these uses of ABTreeSet with their Alloc lifetime."
-    },
-    {
-      "severity": "P2",
-      "summary": "H434. ABox appears 10 times in 4 external files.",
-      "files": [
-        "crates/blaze-bootstrap/src/cli.rs",
-        "crates/blaze-ecs/src/tests.rs",
-        "crates/blaze-scope/src/items_record.rs",
-        "crates/harness/harness-mach/src/lib.rs"
-      ],
-      "blocked_by": "Migrate these uses of ABox with their Alloc lifetime."
     },
     {
       "severity": "P2",

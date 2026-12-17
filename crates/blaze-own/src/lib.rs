@@ -196,7 +196,7 @@ pub mod xxhash;
 mod plant;
 
 pub use alloc_ref::{
-    ABTreeMap, ABTreeSet, ABox, ARc, Alloc, Bump, BumpAlloc, Erased,
+    ABTreeMap, ABTreeSet, ARc, Alloc, Bump, BumpAlloc, Erased,
     ExtendTop, Extension, Headed, Header, Provide, SharedAlloc, with_alloc,
 };
 #[cfg(any(test, feature = "std"))]
