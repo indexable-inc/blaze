@@ -8,7 +8,7 @@
 //! secondary spans, a warning and a note, and the closing line. `--bg` defaults to what
 //! `COLORFGBG` says, as `blaze` reads it.
 
-#![feature(allocator_api)]
+#![forbid(unsafe_code)]
 
 use blaze_report::Severity;
 use blaze_report::frame::words::{Area, say_into, wording};
@@ -19,63 +19,57 @@ use blaze_report::frame::{
 
 const PROJECT: &str = "/Volumes/Projects/tmp/hello-world";
 
-fn at(text: &str, needle: &str, nth: usize) -> u32 {
-    let mut from = 0;
-    for _ in 0..nth {
-        from += text[from..].find(needle).unwrap_or_else(|| panic!("{needle:?} is not in the file")) + needle.len();
-    }
-    (from + text[from..].find(needle).unwrap_or_else(|| panic!("{needle:?} is not in the file"))) as u32
+fn span<'l>(text: &str, needle: &str, nth: usize, label: &'l str) -> Result<Mark<'l>, String> {
+    let (offset, matched) = text.match_indices(needle).nth(nth)
+        .ok_or_else(|| format!("missing occurrence {} of {needle:?} in fixture", nth + 1))?;
+    // The match lies wholly inside text, so both offsets fit usize.
+    let start = u32::try_from(offset).map_err(|error| format!("fixture span start: {error}"))?;
+    let end = u32::try_from(offset + matched.len()).map_err(|error| format!("fixture span end: {error}"))?;
+    Ok(Mark { start, end, label })
 }
 
-fn span<'l>(text: &str, needle: &str, nth: usize, label: &'l str) -> Mark<'l> {
-    let start = at(text, needle, nth);
-    Mark { start, end: start + needle.len() as u32, label }
-}
-
-fn main() {
+fn main() -> Result<(), String> {
     let heap = blaze_own::Heap::process();
-    let mut level = String::from("truecolor");
+    let mut caps = Caps::RICH;
     let mut width: u16 = 100;
-    let mut bg = background(std::env::var("COLORFGBG").ok().as_deref());
+    let mut bg = match std::env::var("COLORFGBG") {
+        Ok(value) => background(Some(&value)),
+        Err(std::env::VarError::NotPresent) => background(None),
+        Err(error @ std::env::VarError::NotUnicode(_)) => return Err(format!("COLORFGBG: {error}")),
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--caps" => {
-                level = args.next().unwrap_or_default();
-                // The old names, kept.
-                level = match level.as_str() {
-                    "rich" => "truecolor".into(),
-                    "ansi" => "16".into(),
-                    _ => level,
+                caps = match args.next().as_deref() {
+                    Some("truecolor" | "rich") => Caps::RICH,
+                    Some("256") => Caps { colour: Colour::Ansi256, ..Caps::ANSI },
+                    Some("16" | "ansi") => Caps::ANSI,
+                    Some("plain") => Caps::FRAMES,
+                    Some("lines") => Caps::LINES,
+                    other => return Err(format!("--caps takes truecolor, 256, 16, plain or lines, not {other:?}")),
                 };
-                if !matches!(level.as_str(), "truecolor" | "256" | "16" | "plain" | "lines") {
-                    panic!("--caps takes truecolor, 256, 16, plain or lines, not {level:?}");
-                }
             }
-            "--width" => width = args.next().and_then(|it| it.parse().ok()).expect("--width takes a number"),
+            "--width" => {
+                let value = args.next().ok_or("--width takes a number")?;
+                width = value.parse::<u16>().map_err(|error| format!("--width {value:?}: {error}"))?;
+            }
             "--bg" => {
                 bg = match args.next().as_deref() {
                     Some("dark") => Background::Dark,
                     Some("light") => Background::Light,
                     Some("unknown") => Background::Unknown,
-                    other => panic!("--bg takes dark, light or unknown, not {other:?}"),
-                }
+                    other => return Err(format!("--bg takes dark, light or unknown, not {other:?}")),
+                };
             }
-            other => panic!("demo [--caps truecolor|256|16|plain|lines] [--width N] [--bg dark|light|unknown], not {other:?}"),
+            other => return Err(format!("demo [--caps truecolor|256|16|plain|lines] [--width N] [--bg dark|light|unknown], not {other:?}")),
         }
     }
-    let caps = match level.as_str() {
-        "truecolor" => Caps::RICH,
-        "256" => Caps { colour: Colour::Ansi256, ..Caps::ANSI },
-        "16" => Caps::ANSI,
-        "plain" => Caps::FRAMES,
-        _ => Caps::LINES,
-    };
     let caps = Caps { width, background: bg, ..caps };
 
     let main_path = format!("{PROJECT}/src/main.rs");
     let manifest_path = format!("{PROJECT}/Cargo.toml");
-    let main_rs = std::fs::read_to_string(&main_path).unwrap_or_else(|error| panic!("{main_path}: {error}"));
+    let main_rs = std::fs::read_to_string(&main_path).map_err(|error| format!("{main_path}: {error}"))?;
     // The manifest as it stood when he ran `blaze check` (the file has since lost the
     // dependency), the same text the spec tests draw.
     let manifest = String::from(
@@ -105,7 +99,7 @@ fn main() {
     ];
 
     // The owner's `?`: worded by the table, as the CLI will.
-    let refused = wording(Area::Ladder, 1).expect("ladder rule 1 has words");
+    let refused = wording(Area::Ladder, 1).ok_or("ladder rule 1 has no words")?;
     let question = "the `?` operator is not supported by this build of blaze yet";
     let first = Finding {
         severity: Severity::Error,
@@ -113,22 +107,22 @@ fn main() {
         message: question,
         file: 0,
         item: Some(0),
-        primary: span(&main_rs, "?", 0, refused.label),
+        primary: span(&main_rs, "?", 0, refused.label)?,
         secondary: &[],
         fix: &[],
     };
-    let second = Finding { primary: span(&main_rs, "?", 1, refused.label), ..first };
+    let second = Finding { primary: span(&main_rs, "?", 1, refused.label)?, ..first };
 
     let mut headline = Buffer::new(heap.alloc());
     let mut label = Buffer::new(heap.alloc());
-    let name = say_into(Area::Cli, 2, &["bstd"], &mut headline, &mut label).expect("cli rule 2 has words");
+    let name = say_into(Area::Cli, 2, &["bstd"], &mut headline, &mut label).map_err(|error| format!("cli rule 2: {error:?}"))?;
     let dependency = Finding {
         severity: Severity::Error,
         rule: name,
         message: headline.as_str(),
         file: 1,
         item: None,
-        primary: span(&manifest, "bstd", 0, label.as_str()),
+        primary: span(&manifest, "bstd", 0, label.as_str())?,
         secondary: &[],
         fix: &[],
     };
@@ -139,19 +133,20 @@ fn main() {
         message: "cannot find `undefined_rate` in this scope",
         file: 2,
         item: Some(0),
-        primary: span(ledger, "undefined_rate", 0, "not a name here"),
+        primary: span(ledger, "undefined_rate", 0, "not a name here")?,
         secondary: &[],
         fix: &[],
     };
 
-    let block_start = at(run, "async {", 0);
+    let block_start = span(run, "async {", 0, "this block")?;
+    let block_end = span(run, "    }", 0, "")?;
     let block = Finding {
         severity: Severity::Error,
         rule: "ladder:async",
         message: "an `async` block is not supported by this build of blaze yet",
         file: 3,
         item: Some(0),
-        primary: Mark { start: block_start, end: at(run, "    });", 0) + 5, label: "this block" },
+        primary: Mark { end: block_end.end, ..block_start },
         secondary: &[],
         fix: &[],
     };
@@ -162,32 +157,32 @@ fn main() {
         message: "a bare `as` cast to an integer",
         file: 4,
         item: Some(0),
-        primary: span(&long, "rows.len() as u64", 0, "use `u64::try_from` and say what happens past 2^64 rows"),
+        primary: span(&long, "rows.len() as u64", 0, "use `u64::try_from` and say what happens past 2^64 rows")?,
         secondary: &[],
         fix: &[],
     };
 
-    let clone_at = at(lint, ".clone()", 0);
-    let fix = [Edit { start: clone_at, end: clone_at + 8, insert: "" }];
+    let clone_span = span(lint, ".clone()", 0, "not needed")?;
+    let fix = [Edit { start: clone_span.start, end: clone_span.end, insert: "" }];
     let clone = Finding {
         severity: Severity::Warning,
         rule: "lint:clones",
         message: "this `.clone()` copies a vector that is only read",
         file: 5,
         item: Some(0),
-        primary: Mark { start: clone_at, end: clone_at + 8, label: "not needed" },
+        primary: clone_span,
         secondary: &[],
         fix: &fix,
     };
 
-    let others = [span(borrow, "&v[0]", 0, "borrowed here"), span(borrow, "*first", 0, "and used here")];
+    let others = [span(borrow, "&v[0]", 0, "borrowed here")?, span(borrow, "*first", 0, "and used here")?];
     let shared = Finding {
         severity: Severity::Error,
         rule: "borrow:mut-while-shared",
         message: "`v` is changed while `first` still borrows it",
         file: 6,
         item: Some(0),
-        primary: span(borrow, "v.push(1)", 0, "changed here"),
+        primary: span(borrow, "v.push(1)", 0, "changed here")?,
         secondary: &others,
         fix: &[],
     };
@@ -198,7 +193,7 @@ fn main() {
         message: "cannot find `scaling` in this scope",
         file: 7,
         item: Some(0),
-        primary: span(area, "scaling", 0, "did you mean `scale`?"),
+        primary: span(area, "scaling", 0, "did you mean `scale`?")?,
         secondary: &[],
         fix: &[],
     };
@@ -218,7 +213,7 @@ fn main() {
     let mut counts = Counts { files: 8, ..Counts::default() };
     for findings in fixtures {
         render_into(&mut out, &Input { findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] }, caps, heap.alloc())
-            .expect("every range is in its file");
+            .map_err(|error| format!("render fixture: {error:?}"))?;
         out.push_str("\n");
         for finding in findings {
             counts.add(finding.severity, !finding.fix.is_empty());
@@ -229,4 +224,5 @@ fn main() {
     }
     closing_into(&mut out, &Closing { counts, checked: 8, nanos: 2_400_000, changed: Some(0), fixes: Fixes::ByHand, coverage: None, fix_with: "" }, caps);
     print!("{}", out.as_str());
+    Ok(())
 }

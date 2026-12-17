@@ -16,18 +16,20 @@ use core::hint::black_box;
 use core::sync::atomic::{AtomicUsize, Ordering};
 // The rest is std's, the program's edge: bstd's facade depends on blaze-lex (through
 // blaze-report), so an example on bstd would link two copies of this crate. Left: the
-// command line, the directory walk and reads, `exit`, the clock, and a scope of N threads.
+// command line, the directory walk and reads, the clock, and a scope of N threads.
 use std::path::PathBuf;
 use std::time::Instant;
 
 use blaze_lex::{Cpu, FrontmatterAllowed, skip_body, tokenize, validate};
+use rustc_lexer::TokenKind;
 
 fn widest() -> Cpu {
     #[cfg(target_arch = "x86_64")]
     {
         use blaze_blake3::cpu;
         if cpu::has(cpu::Feature::Avx2) {
-            // SAFETY: the CPU said it has AVX2 just above.
+            // SAFETY: has checks AVX2 and OS support for saving YMM registers. As with
+            // the process-wide detector, we rely on a uniform ISA across worker CPUs.
             return unsafe { Cpu::avx2_unchecked() };
         }
     }
@@ -35,7 +37,8 @@ fn widest() -> Cpu {
 }
 
 fn float(n: usize) -> f64 {
-    f64::from(u32::try_from(n).expect("a count of bytes or lines under 4 GiB"))
+    // Only for approximate rates and sizes. Aggregate coverage can exceed 4 GiB.
+    n as f64
 }
 
 /// The `{` of every fn body: the first `{` after each `fn`, before any `;`.
@@ -45,14 +48,13 @@ fn fn_bodies(text: &str) -> Vec<usize> {
     let mut after_fn = false;
     for token in rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No) {
         let len = usize::try_from(token.len).expect("a token's length fits usize");
-        match token.kind {
-            rustc_lexer::TokenKind::Ident if &text[at..at + len] == "fn" => after_fn = true,
-            rustc_lexer::TokenKind::OpenBrace if after_fn => {
-                bodies.push(at);
-                after_fn = false;
-            }
-            rustc_lexer::TokenKind::Semi => after_fn = false,
-            _ => {}
+        if token.kind == TokenKind::Ident && &text[at..at + len] == "fn" {
+            after_fn = true;
+        } else if token.kind == TokenKind::OpenBrace && after_fn {
+            bodies.push(at);
+            after_fn = false;
+        } else if token.kind == TokenKind::Semi {
+            after_fn = false;
         }
         at += len;
     }
@@ -96,18 +98,16 @@ fn best(files: &[File], threads: usize, work: &(dyn Fn(&File) -> (usize, usize) 
     (fastest, bytes, lines)
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let mut stack: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if stack.is_empty() {
         stack.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library"));
     }
     let mut paths = Vec::new();
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            eprintln!("not a directory that reads: {}", dir.display());
-            std::process::exit(2);
-        };
-        for entry in entries.flatten() {
+        let entries = std::fs::read_dir(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("{}: {err}", dir.display()))?;
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
@@ -117,11 +117,20 @@ fn main() {
         }
     }
     paths.sort();
-    let files: Vec<File> = paths
-        .iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .map(|text| File { lines: text.lines().count(), bodies: fn_bodies(&text), text })
-        .collect();
+    let mut files = Vec::new();
+    for path in paths {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("skipping {}: {err}", path.display());
+                continue;
+            }
+        };
+        if u32::try_from(text.len()).is_err() {
+            return Err(format!("{} exceeds the lexer's u32 byte range", path.display()));
+        }
+        files.push(File { lines: text.lines().count(), bodies: fn_bodies(&text), text });
+    }
     let bytes: usize = files.iter().map(|it| it.text.len()).sum();
     let lines: usize = files.iter().map(|it| it.lines).sum();
     println!("{} files, {} lines, {:.1} MB", files.len(), lines, float(bytes) / 1e6);
@@ -155,15 +164,14 @@ fn main() {
                 let mut at = 0usize;
                 for token in rustc_lexer::tokenize(&f.text[body..], rustc_lexer::FrontmatterAllowed::No) {
                     at += usize::try_from(token.len).expect("fits");
-                    match token.kind {
-                        rustc_lexer::TokenKind::OpenBrace => depth += 1,
-                        rustc_lexer::TokenKind::CloseBrace => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
+                    if token.kind == TokenKind::OpenBrace {
+                        depth += 1;
+                    } else if token.kind == TokenKind::CloseBrace {
+                        // Each body begins at a verified opening brace.
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
                         }
-                        _ => {}
                     }
                 }
                 covered += at;
@@ -203,6 +211,9 @@ fn main() {
     for (name, work) in &rows {
         for threads in [1, most] {
             let (seconds, covered, covered_lines) = best(&files, threads, work.as_ref());
+            if seconds == 0.0 {
+                return Err(format!("{name}: elapsed time below clock resolution"));
+            }
             let per_line = if covered_lines == 0 {
                 String::from("-")
             } else {
@@ -219,4 +230,5 @@ fn main() {
             }
         }
     }
+    Ok(())
 }

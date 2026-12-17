@@ -95,9 +95,9 @@ fn plate(
     z1: f32,
     side: f32,
     band: usize,
+    steps: u32,
 ) {
-    let start = verts.len() as u32 - base;
-    let steps = [12, 3, 5][band];
+    let start = mesh_len(verts) - base;
     for z in [z0, z1] {
         let c = section(z, side, band);
         let fore = section((z - 0.005).max(-10.6), side, band);
@@ -133,8 +133,8 @@ fn sweep(
     width: f32,
     height: f32,
 ) {
-    let start = verts.len() as u32 - base;
     for (i, &z) in stations.iter().enumerate() {
+        let ring = mesh_len(verts) - base;
         let before = stations[i.saturating_sub(1)];
         let after = stations[(i + 1).min(stations.len() - 1)];
         let tangent = normalize(center(after) - center(before));
@@ -145,7 +145,7 @@ fn sweep(
             let p = center(z) + across * (width * c) + up * (height * s);
             verts.push(make_vertex(point(p), point(across * (c / width) + up * (s / height))));
             if i > 0 {
-                let prev = start + (i as u32 - 1) * 12;
+                let prev = ring - 12;
                 let a = prev + k;
                 let b = prev + (k + 1) % 12;
                 idx.extend_from_slice(&[a, b, a + 12, b, b + 12, a + 12]);
@@ -203,9 +203,9 @@ pub(super) fn shell(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32, st
             let (za, zb) = (span[0], span[1]);
             let mid = (za + zb) * 0.5;
             let window = (-2.15..-1.05).contains(&mid) || (3.65..4.75).contains(&mid);
-            for band in 0..3 {
+            for (band, steps) in [12, 3, 5].into_iter().enumerate() {
                 if band != 1 || !window {
-                    plate(verts, idx, base, za, zb, side, band);
+                    plate(verts, idx, base, za, zb, side, band, steps);
                 }
             }
             let lip = |z| vec3(side * hull_half_beam_cpu(z), plating_height(z), z);
@@ -331,7 +331,7 @@ fn carving(
     relief: f32,
 ) {
     let c = curve(controls);
-    let first = verts.len() as u32 - base;
+    let first = mesh_len(verts) - base;
     for i in 0..=16 {
         let t = i as f32 / 16.0;
         let u = 1.0 - t;
@@ -378,7 +378,7 @@ fn transom_badge(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u32) {
             let shoulder = hub + radial * 0.13 + across * (side * 0.175) + face * 0.015;
             let tri = if side > 0.0 { [ridge, shoulder, tip] } else { [ridge, tip, shoulder] };
             let n = normalize(cross(tri[1] - tri[0], tri[2] - tri[0]));
-            let start = verts.len() as u32 - base;
+            let start = mesh_len(verts) - base;
             for p in tri {
                 verts.push(make_vertex(point(p), point(n)));
             }
@@ -790,7 +790,7 @@ pub(super) fn sterncastle(verts: &mut Vec<RtVertex>, idx: &mut Vec<u32>, base: u
         for side in [-1.0, 1.0] {
             let p = hub + t * (0.125 * side) + d * 0.09;
             let n = normalize(cross(tip - root, p - root)) * side;
-            let start = verts.len() as u32 - base;
+            let start = mesh_len(verts) - base;
             for q in [root, tip, p] {
                 verts.push(make_vertex(point(q), point(n)));
             }

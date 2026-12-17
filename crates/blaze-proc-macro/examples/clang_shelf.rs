@@ -5,6 +5,7 @@
 //! `blaze-http`), verifies exact byte size + archive SHA-256 + per-member `shelf_programs`
 //! SHA-256s, and atomically unpacks it into `<shelf>/<sha256>/`.
 
+#![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::host_glue]
@@ -13,18 +14,24 @@ use std::process::ExitCode;
 
 use blaze_proc_macro::clang_shelf::{EnsureOutcome, ShelfMode, TlsCertPlaces, ensure_clang_shelf_at_root};
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const HOST: &str = "aarch64-apple-darwin";
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const HOST: &str = "aarch64-unknown-linux-gnu";
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const HOST: &str = "x86_64-unknown-linux-gnu";
-
 fn main() -> ExitCode {
-    let args: std::vec::Vec<std::string::String> = std::env::args().collect();
+    let host = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        (os, arch) => {
+            eprintln!("unsupported clang shelf host {arch}-{os}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let args: Vec<_> = std::env::args_os().collect();
     let [_, shelf_root] = args.as_slice() else {
         eprintln!("usage: clang_shelf <home>/{}", blaze_proc_macro::native_setting::SHELF_DIR);
         return ExitCode::from(2);
+    };
+    let Some(shelf_root) = shelf_root.to_str() else {
+        eprintln!("clang shelf path must be UTF-8");
+        return ExitCode::FAILURE;
     };
     let heap = blaze_own::Heap::process();
     let started = std::time::Instant::now();
@@ -33,7 +40,7 @@ fn main() -> ExitCode {
     };
     match ensure_clang_shelf_at_root(
         shelf_root,
-        HOST,
+        host,
         ShelfMode::Online,
         TlsCertPlaces::default(),
         heap,

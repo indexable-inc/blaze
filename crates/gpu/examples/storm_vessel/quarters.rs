@@ -17,7 +17,7 @@ impl Joinery<'_> {
         push_quad(self.vertices, self.indices, self.base, a, b, c, d);
     }
 
-    fn spindle(&mut self, a: [f32; 3], b: [f32; 3], r: f32, s: f32, sides: usize) {
+    fn spindle(&mut self, a: [f32; 3], b: [f32; 3], r: f32, s: f32, sides: u32) {
         push_tapered_cyl(
             self.vertices,
             self.indices,
@@ -31,13 +31,13 @@ impl Joinery<'_> {
     }
 
     // Turn the silhouette in one axial plane. Profiles may turn inward to model an open vessel.
-    fn turn(&mut self, x: f32, y: f32, z: f32, profile: &[(f32, f32)], sides: usize) {
+    fn turn(&mut self, x: f32, y: f32, z: f32, profile: &[(f32, f32)], sides: u32) {
         for pair in profile.windows(2) {
             self.spindle([x, y + pair[0].0, z], [x, y + pair[1].0, z], pair[0].1, pair[1].1, sides);
         }
     }
 
-    fn lid(&mut self, x: f32, y: f32, z: f32, radius: f32, sides: usize) {
+    fn lid(&mut self, x: f32, y: f32, z: f32, radius: f32, sides: u32) {
         push_disc_cap(
             self.vertices,
             self.indices,

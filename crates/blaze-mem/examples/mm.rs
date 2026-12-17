@@ -14,8 +14,6 @@
 //!
 //! Run: `blaze run --release -p blaze-mem --example mm`.
 
-#![feature(allocator_api)]
-
 use core::alloc::Layout;
 use core::{
     hint::black_box,
@@ -44,37 +42,44 @@ const TASK_BYTES: usize = 64 << 10;
 const SPAN_EVERY: usize = 256;
 const SPAN_BYTES: usize = 4 << 20;
 
-fn rusage() -> (f64, f64, u64) {
-    let Ok(usage) = blaze_sys::posix::thread::process_rusage() else {
-        return (-1.0, -1.0, 0);
-    };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rusage() -> Result<(f64, f64, i64), String> {
+    let usage = blaze_sys::posix::thread::process_rusage().map_err(|err| format!("getrusage: {err:?}"))?;
     #[cfg(target_os = "linux")]
     let (user, system, faults) = (
         usage.user[0] as f64 + usage.user[1] as f64 / 1e6,
         usage.system[0] as f64 + usage.system[1] as f64 / 1e6,
-        usage.rest[3] as u64,
+        usage.rest[3],
     );
     #[cfg(target_os = "macos")]
     let (user, system, faults) = (
         usage.user.sec as f64 + usage.user.usec as f64 / 1e6,
         usage.system.sec as f64 + usage.system.usec as f64 / 1e6,
-        usage.minflt as u64,
+        usage.minflt,
     );
-    (user, system, faults)
+    Ok((user, system, faults))
 }
 
-fn main() {
-    let threads = std::thread::available_parallelism().map_or(1, |it| it.get());
-    let nodes = Region::reserve(NODE_CAPACITY * NODE_BYTES, Tag::Query).expect("the node column");
-    let heap = Region::reserve(HEAP_BYTES, Tag::Query).expect("the row heap");
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rusage() -> Result<(f64, f64, i64), String> {
+    Err("mm requires process resource usage on Linux or macOS".into())
+}
+
+fn main() -> Result<(), String> {
+    let threads = std::thread::available_parallelism().map_err(|err| format!("parallelism: {err}"))?.get();
+    // Bound both fetch_add counters before starting workers, even on hosts with over 256 CPUs.
+    let total = threads.checked_mul(NODES_PER_THREAD).ok_or("node count overflow")?;
+    let column = total.max(NODE_CAPACITY).checked_mul(NODE_BYTES).ok_or("column size overflow")?;
+    let rows = total.div_ceil(ROW_EVERY).checked_mul(ROW_PAGE).ok_or("heap size overflow")?;
+    let nodes = Region::reserve(column, Tag::Query).map_err(|err| format!("node column: {err:?}"))?;
+    let heap = Region::reserve(rows.max(HEAP_BYTES), Tag::Query).map_err(|err| format!("row heap: {err:?}"))?;
     let next_node = AtomicUsize::new(0);
     let heap_top = AtomicUsize::new(0);
     let checksum = AtomicU64::new(0);
     let start = Barrier::new(threads + 1);
     let calls_before = syscalls::snapshot();
-    let (user_before, sys_before, faults_before) = rusage();
-    let mut began = None;
-    std::thread::scope(|scope| {
+    let (user_before, sys_before, faults_before) = rusage()?;
+    let began = std::thread::scope(|scope| {
         for _ in 0..threads {
             let (nodes, heap, next_node, heap_top, checksum, start) =
                 (&nodes, &heap, &next_node, &heap_top, &checksum, &start);
@@ -85,14 +90,15 @@ fn main() {
                     let node = next_node.fetch_add(1, Ordering::Relaxed);
                     nodes.ensure((node + 1) * NODE_BYTES).expect("the column grows");
                     let key = nodes.at(node * NODE_BYTES).cast::<AtomicU64>();
-                    // SAFETY: the place is committed (just ensured), aligned to 16 and this
-                    // thread's alone (its node was taken by the fetch_add).
+                    // SAFETY: ensure committed this fresh zero-filled slot. The page base and
+                    // 16-byte stride align it, and fetch_add assigns it to this worker alone.
                     unsafe { key.as_ref() }.store(node as u64 + 1, Ordering::Relaxed);
                     if i % ROW_EVERY == 0 {
                         let at = heap_top.fetch_add(ROW_PAGE, Ordering::Relaxed);
                         heap.ensure(at + ROW_PAGE).expect("the heap grows");
                         let row = heap.at(at).cast::<AtomicU64>();
-                        // SAFETY: committed, aligned, this thread's alone, as above.
+                        // SAFETY: ensure committed this fresh zero-filled row. Its 512-byte
+                        // stride keeps the slot aligned for AtomicU64 and fetch_add gives sole access.
                         unsafe { row.as_ref() }.store(i as u64, Ordering::Relaxed);
                     }
                     if i % TASK_EVERY == 0 {
@@ -102,15 +108,15 @@ fn main() {
                             let mut got = 0u64;
                             for _ in 0..TASK_BYTES / 256 {
                                 let ptr = frame.alloc_layout(piece);
-                                // SAFETY: 256 fresh bytes of the frame.
+                                // SAFETY: alloc_layout returned 256 unique, live bytes for this task.
                                 unsafe { ptr.as_ptr().write(1) };
                                 got += 1;
                             }
                             if span {
                                 let big = Layout::from_size_align(SPAN_BYTES, 64).expect("a layout");
                                 let ptr = frame.alloc_layout(big);
-                                // SAFETY: fresh bytes of the frame; one write a page.
                                 for page in (0..SPAN_BYTES).step_by(4096) {
+                                    // SAFETY: page is within the task's unique live SPAN_BYTES allocation.
                                     unsafe { ptr.as_ptr().add(page).write(1) };
                                 }
                                 got += 1;
@@ -123,29 +129,29 @@ fn main() {
             });
         }
         start.wait();
-        began = Some(Instant::now());
+        Instant::now()
     });
     // The scope joined every thread: the wall time is from the start to that join.
-    let wall = began.expect("the threads started").elapsed().as_secs_f64();
-    let (user, sys, faults) = rusage();
+    let wall = began.elapsed().as_secs_f64();
+    let (user, sys, faults) = rusage()?;
     let calls = syscalls::snapshot();
     println!(
         "mm: {threads} threads, {} nodes, {} MiB of row pages, {} frame tasks ({} spans)",
-        threads * NODES_PER_THREAD,
+        total,
         heap_top.load(Ordering::Relaxed) >> 20,
-        threads * NODES_PER_THREAD / TASK_EVERY,
-        threads * NODES_PER_THREAD / TASK_EVERY / SPAN_EVERY,
+        total / TASK_EVERY,
+        total / TASK_EVERY / SPAN_EVERY,
     );
     println!(
         "wall {wall:.3} s  user {:.2} s  sys {:.2} s  minor faults {}  (checksum {})",
         user - user_before,
         sys - sys_before,
-        faults - faults_before,
+        i128::from(faults) - i128::from(faults_before),
         checksum.load(Ordering::Relaxed),
     );
     println!("{:<28} {:>10} {:>12} {:>12}", "call", "count", "total ms", "slowest ms");
     for ((kind, after), (_, before)) in calls.iter().zip(calls_before.iter()) {
-        let count = after.calls - before.calls;
+        let count = after.calls.wrapping_sub(before.calls);
         if count == 0 {
             continue;
         }
@@ -153,8 +159,9 @@ fn main() {
             "{:<28} {:>10} {:>12.1} {:>12.3}",
             kind.name(),
             count,
-            (after.ns - before.ns) as f64 / 1e6,
+            after.ns.wrapping_sub(before.ns) as f64 / 1e6,
             after.max_ns as f64 / 1e6,
         );
     }
+    Ok(())
 }

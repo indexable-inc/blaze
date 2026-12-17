@@ -75,7 +75,7 @@ impl Bench for f64 {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Short(u64);
 
-// The field: pure, one-to-one, and the derived order is the field's.
+// SAFETY: projecting the sole u64 is pure and injective, and derived Ord compares that field.
 blaze_sort::radix_key!(unsafe Short => u64, |short| short.0);
 
 impl Bench for Short {
@@ -90,7 +90,7 @@ impl Bench for Short {
 
 /// The least of `ROUNDS` timings of `body`, in nanoseconds.
 fn best(mut body: impl FnMut() -> u128) -> f64 {
-    (0..ROUNDS).map(|_| body()).min().unwrap() as f64
+    (1..ROUNDS).fold(body(), |least, _| least.min(body())) as f64
 }
 
 /// Nanoseconds a key of sorting copies of `src` with `sort`, the copy's own time taken off.
@@ -130,7 +130,12 @@ fn call_cost(calls: usize, mut body: impl FnMut(usize)) -> f64 {
 }
 
 fn row(kernel: &str, ty: &str, n: usize, unit: &str, core: f64, ours: f64) {
-    println!("{kernel:<16} {ty:<10} {n:>10} {core:>10.2} {ours:>10.2} {:>7.2}x  ns/{unit}", core / ours);
+    print!("{kernel:<16} {ty:<10} {n:>10} {core:>10.2} {ours:>10.2} ");
+    if ours > 0.0 {
+        println!("{:>7.2}x  ns/{unit}", core / ours);
+    } else {
+        println!("{:>8}  ns/{unit}", "n/a");
+    }
 }
 
 fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
@@ -156,7 +161,9 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
         let already_core = sort_cost(alloc, &sorted, |v| v.sort_unstable_by(T::order));
         row("sort/sorted", name, n, "key", already_core, already);
 
-        let pairs: Vec<(T, u32), _> = src.iter().enumerate().map(|(at, &k)| (k, at as u32)).collect_in(alloc);
+        let pairs: Vec<(T, u32), _> = src.iter().enumerate()
+            .map(|(at, &k)| (k, u32::try_from(at).expect("at most 10 million keys")))
+            .collect_in(alloc);
         let core_by_key = sort_cost(alloc, &pairs, |v| v.sort_by(|a, b| T::order(&a.0, &b.0)));
         let ours_by_key = sort_cost(alloc, &pairs, |v| blaze_sort::sort_by_key_in(alloc, v, |p| p.0).unwrap());
         row("sort_by_key", name, n, "key", core_by_key, ours_by_key);
@@ -199,10 +206,10 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
         row("is_sorted", name, n, "key", core_sorted, ours_sorted);
 
         let core_min = call_cost(reps, |_| {
-            black_box(black_box(&src).iter().copied().min_by(T::order));
+            let _ = black_box(black_box(&src).iter().copied().min_by(T::order));
         }) / n as f64;
         let ours_min = call_cost(reps, |_| {
-            black_box(blaze_sort::min(black_box(&src)));
+            let _ = black_box(blaze_sort::min(black_box(&src)));
         }) / n as f64;
         row("min", name, n, "key", core_min, ours_min);
 

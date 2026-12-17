@@ -620,7 +620,7 @@ pub fn shade_seabed(p: Vec3, sun_dir: Vec3, time: f32) -> Vec3 {
     // Bioluminescent cyan-gold illumination cast by the sunken ancient sanctuary at (0, -9.2, 0)!
     let to_ruin: Vec3 = vec3(0.0, -8.2, 0.0) - p;
     let d_ruin2: f32 = dot(to_ruin, to_ruin) + 10.0;
-    let ruin_ndl: f32 = (dot(n, normalize(to_ruin)).max(0.0) * 0.65 + 0.35);
+    let ruin_ndl: f32 = dot(n, normalize(to_ruin)).max(0.0) * 0.65 + 0.35;
     col += albedo * vec3(0.24, 1.55, 1.65) * (ruin_ndl * 16.0 / d_ruin2);
 
     // Volcanic hydrothermal vents pulsing molten amber-gold in deep abyss crevices (y < -7.6 m)!
@@ -1695,8 +1695,8 @@ pub fn genesis_world_pass(
 
     // Render all 8 live glowing spinning Golden-Cyan Energy Relics & vertical light beacons!
     let uw_flag: f32 = if under_water { 1.0 } else { 0.0 };
-    for i in 0u32..8u32 {
-        let rel: Vec4 = root.relics[i as usize];
+    for i in 0..8 {
+        let rel: Vec4 = root.relics[i];
         col += eval_relic_beam(ro, init_rd, hit_dist, rel, time, uw_flag);
     }
 
@@ -1727,9 +1727,9 @@ pub fn genesis_bloom_present_pass(
 
     // Tight cross taps (+/- 2 px).
     let xl2: u32 = px.max(2u32) - 2u32;
-    let xr2: u32 = (px + 2u32).min(wm1);
+    let xr2: u32 = px + (wm1 - px).min(2u32);
     let yu2: u32 = py.max(2u32) - 2u32;
-    let yd2: u32 = (py + 2u32).min(hm1);
+    let yd2: u32 = py + (hm1 - py).min(2u32);
     let t_l: Vec3 = hdr_tex.load_texel(uvec2(xl2, py)).xyz();
     let t_r: Vec3 = hdr_tex.load_texel(uvec2(xr2, py)).xyz();
     let t_u: Vec3 = hdr_tex.load_texel(uvec2(px, yu2)).xyz();
@@ -1737,9 +1737,9 @@ pub fn genesis_bloom_present_pass(
 
     // Wide diagonal taps (+/- 5 px).
     let xl5: u32 = px.max(5u32) - 5u32;
-    let xr5: u32 = (px + 5u32).min(wm1);
+    let xr5: u32 = px + (wm1 - px).min(5u32);
     let yu5: u32 = py.max(5u32) - 5u32;
-    let yd5: u32 = (py + 5u32).min(hm1);
+    let yd5: u32 = py + (hm1 - py).min(5u32);
     let d_ul: Vec3 = hdr_tex.load_texel(uvec2(xl5, yu5)).xyz();
     let d_ur: Vec3 = hdr_tex.load_texel(uvec2(xr5, yu5)).xyz();
     let d_dl: Vec3 = hdr_tex.load_texel(uvec2(xl5, yd5)).xyz();
@@ -1747,7 +1747,7 @@ pub fn genesis_bloom_present_pass(
 
     // Horizontal anamorphic cinema flare taps (+/- 10 px).
     let xl10: u32 = px.max(10u32) - 10u32;
-    let xr10: u32 = (px + 10u32).min(wm1);
+    let xr10: u32 = px + (wm1 - px).min(10u32);
     let a_l: Vec3 = hdr_tex.load_texel(uvec2(xl10, py)).xyz();
     let a_r: Vec3 = hdr_tex.load_texel(uvec2(xr10, py)).xyz();
 
@@ -1912,7 +1912,7 @@ fn initial_spawn() -> (Vec3, f32, f32) {
 /// - 4 Deep-Sea Abyssal Reef & Sunken Sanctuary Relics
 /// - 2 Sky-Sanctuary & Gargantua Slingshot Relics
 fn build_relic_course(lap: u32) -> [Vec4; 8] {
-    let angle = (lap as f32) * 0.48;
+    let angle = to_f32(lap) * 0.48;
     let (sa, ca) = angle.sin_cos();
     let rot_xz = |x: f32, z: f32| -> Vec2 { vec2(x * ca - z * sa, x * sa + z * ca) };
     let safe_underwater = |x: f32, z: f32, desired_y: f32| -> Vec4 {
@@ -1947,10 +1947,8 @@ fn build_relic_course(lap: u32) -> [Vec4; 8] {
 }
 
 fn format_mm_ss(secs: f32) -> String {
-    let clamped = secs.max(0.0);
-    let mins = (clamped / 60.0).floor() as u32;
-    let rem = clamped - (mins as f32) * 60.0;
-    format!("{mins:02}:{rem:04.1}")
+    let tenths = (secs.max(0.0) * 10.0).round() as u64;
+    format!("{:02}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
 fn alloc_hdr_texture(metal: &MetalDevice, w: u32, h: u32) -> Result<MetalTexture2d, String> {
@@ -1964,10 +1962,8 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--smoke-frames" {
-            if let Some(v) = args.next() {
-                smoke_frames =
-                    v.parse::<u64>().map_err(|_| format!("invalid --smoke-frames: {v}"))?;
-            }
+            let v = args.next().ok_or("missing value for --smoke-frames")?;
+            smoke_frames = v.parse::<u64>().map_err(|e| format!("invalid --smoke-frames {v}: {e}"))?;
         }
     }
 
@@ -2073,7 +2069,6 @@ fn run() -> Result<(), String> {
     let mut last_tick = Instant::now();
     let mut hud_timer = Instant::now();
     let mut hud_frames: u32 = 0;
-    let mut last_cursor_locked = smoke_frames == 0;
 
     let sun_v = normalize(vec3(-0.30, 0.175, -0.938));
     let gargantua_center = vec3(0.0, 14.0, 0.0);
@@ -2087,7 +2082,6 @@ fn run() -> Result<(), String> {
         if input.should_close {
             break;
         }
-        last_cursor_locked = input.cursor_locked;
 
         // Instant zero-drag 360° FPS mouse-look (falls back to drag deltas if cursor is unlocked).
         let look_x = if input.look_dx != 0.0 { input.look_dx } else { input.drag_dx };
@@ -2315,16 +2309,16 @@ fn run() -> Result<(), String> {
         }
 
         // Relic Collection Check (distance < 2.65 m)!
-        for i in 0..8usize {
-            if relics[i].w < 0.5 {
-                let d_rel = length(cam_pos - relics[i].xyz());
+        for (i, relic) in relics.iter_mut().enumerate() {
+            if relic.w < 0.5 {
+                let d_rel = length(cam_pos - relic.xyz());
                 if d_rel < 2.65 {
-                    relics[i].w = 1.0;
+                    relic.w = 1.0;
                     collected_count += 1;
-                    collected_mask |= 1u32 << (i as u32);
-                    combo = if combo_timer > 0.0 { combo + 1 } else { 1 };
+                    collected_mask |= 1u32 << i;
+                    combo = if combo_timer > 0.0 { combo.saturating_add(1) } else { 1 };
                     combo_timer = 8.0;
-                    score += 100 * combo;
+                    score = score.saturating_add(combo.saturating_mul(100));
                     oxygen = (oxygen + 0.45).min(1.0);
                     boost_energy = (boost_energy + 0.60).min(1.0);
                     collect_flash = 1.0;
@@ -2345,9 +2339,9 @@ fn run() -> Result<(), String> {
                 Some(prev) => prev.min(completed_time),
                 None => completed_time,
             });
-            score += 1000;
+            score = score.saturating_add(1000);
             victory_flash = 1.0;
-            lap += 1;
+            lap = lap.saturating_add(1);
             run_time = 0.0;
             relics = build_relic_course(lap);
             collected_count = 0;
@@ -2405,9 +2399,17 @@ fn run() -> Result<(), String> {
 
         let slot = window.ring_slot();
         let edr_headroom = window.max_edr_headroom();
-        let aspect = (w as f32) / (h as f32);
+        let aspect = to_f32(w) / to_f32(h);
 
-        root_ring[slot].as_mut_slice()[0] = GenesisRoot {
+        let root_buf = root_ring
+            .get_mut(slot)
+            .ok_or_else(|| format!("invalid root ring slot {slot}"))?;
+        let root = root_buf
+            .try_as_mut_slice()
+            .map_err(|e| format!("root_ring[{slot}] mapping failed: {e}"))?
+            .first_mut()
+            .ok_or_else(|| format!("root_ring[{slot}] is empty"))?;
+        *root = GenesisRoot {
             cam_pos: vec4(cam_pos.x, cam_pos.y, cam_pos.z, fov_tan),
             cam_right: vec4(right.x, right.y, right.z, aspect),
             cam_up: vec4(up.x, up.y, up.z, edr_headroom),
@@ -2426,12 +2428,16 @@ fn run() -> Result<(), String> {
             relics,
         };
 
-        let tg = [((w as usize) + 7) / 8, ((h as usize) + 7) / 8, 1];
-        let p1_bufs = [(genesis_world_pass::typed::root.index(), root_ring[slot].raw_buffer_ref())];
+        let tg = [
+            usize::try_from(w.div_ceil(8)).map_err(|e| format!("threadgroup width: {e}"))?,
+            usize::try_from(h.div_ceil(8)).map_err(|e| format!("threadgroup height: {e}"))?,
+            1,
+        ];
+        let p1_bufs = [(genesis_world_pass::typed::root.index(), root_buf.raw_buffer_ref())];
         let p1_write_tex = [(genesis_world_pass::typed::hdr_tex.index(), &hdr_tex)];
 
         let p2_bufs =
-            [(genesis_bloom_present_pass::typed::root.index(), root_ring[slot].raw_buffer_ref())];
+            [(genesis_bloom_present_pass::typed::root.index(), root_buf.raw_buffer_ref())];
         let p2_read_tex = [(genesis_bloom_present_pass::typed::hdr_tex.index(), &hdr_tex)];
 
         let passes = [
@@ -2469,7 +2475,7 @@ fn run() -> Result<(), String> {
 
         let hud_dt = hud_timer.elapsed().as_secs_f64();
         if hud_dt >= 0.25 && hud_frames > 0 {
-            let fps = (hud_frames as f64) / hud_dt;
+            let fps = f64::from(hud_frames) / hud_dt;
             let time_str = format_mm_ss(run_time);
             let combo_str = if combo > 1 { format!(" | Combo x{combo}") } else { String::new() };
             let portal_str = if portal_active { " | ENTER GARGANTUA PORTAL!" } else { "" };
@@ -2477,7 +2483,7 @@ fn run() -> Result<(), String> {
                 Some(b) => format!(" | Best {}", format_mm_ss(b)),
                 None => String::new(),
             };
-            let lock_str = if !last_cursor_locked && smoke_frames == 0 {
+            let lock_str = if !input.cursor_locked && smoke_frames == 0 {
                 " | Click/Tab=lock mouse"
             } else {
                 ""

@@ -28,10 +28,10 @@ use blaze_own::{
 };
 
 /// A bump allocator over one buffer, like a task's frame: the newest block is freed, grown and
-/// shrunk in place; older frees wait for `reset`.
+/// shrunk in place; older blocks remain reserved until the buffer is dropped.
 struct Bump {
     base: NonNull<u8>,
-    cap: usize,
+    layout: Layout,
     top: Cell<usize>,
 }
 
@@ -39,15 +39,11 @@ const BUMP_ALIGN: usize = 4096;
 
 impl Bump {
     fn new(cap: usize) -> Bump {
-        let Ok(layout) = Layout::from_size_align(cap, BUMP_ALIGN) else { panic!("a bump buffer of {cap} bytes") };
-        // SAFETY: the layout is not sized 0 (the callers ask for megabytes).
-        let raw = unsafe { std::alloc::alloc(layout) };
-        let Some(base) = NonNull::new(raw) else { panic!("the system refused {cap} bytes for the bump buffer") };
-        Bump { base, cap, top: Cell::new(0) }
-    }
-
-    fn reset(&self) {
-        self.top.set(0);
+        let layout = Layout::from_size_align(cap, BUMP_ALIGN).expect("valid bump buffer layout");
+        let base = Global.allocate(layout)
+            .unwrap_or_else(|_| std::alloc::handle_alloc_error(layout))
+            .cast();
+        Bump { base, layout, top: Cell::new(0) }
     }
 
     #[inline(always)]
@@ -57,31 +53,31 @@ impl Bump {
 
     #[inline(always)]
     fn block(&self, start: usize, size: usize) -> NonNull<[u8]> {
-        // SAFETY: `start <= cap`, inside the buffer or one past it.
+        assert!(start <= self.layout.size());
+        // SAFETY: start lies in the live buffer or one past its end.
         NonNull::slice_from_raw_parts(unsafe { self.base.add(start) }, size)
     }
 }
 
 impl Drop for Bump {
     fn drop(&mut self) {
-        let Ok(layout) = Layout::from_size_align(self.cap, BUMP_ALIGN) else { return };
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { std::alloc::dealloc(self.base.as_ptr(), layout) };
+        // SAFETY: all borrowers are gone and this is the original Global allocation and layout.
+        unsafe { Global.deallocate(self.base, self.layout) };
     }
 }
 
-// SAFETY: blocks are disjoint ranges of the buffer below `top`, inside `cap`; a range is handed
-// out again only after it was freed (the newest, in place) or after `reset`, which the example
-// calls only with nothing live. Alignment up to the buffer's own is kept by rounding the offset.
+// SAFETY: blocks are disjoint ranges of the buffer below `top`, within the buffer.
+// Only deallocation or shrinking of the top block reclaims space. Offsets are aligned to powers
+// of two no larger than the alignment of the base, including during in-place resizing.
 unsafe impl Allocator for &Bump {
     #[inline(always)]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.align() > BUMP_ALIGN {
             return Err(AllocError);
         }
-        let start = self.top.get().next_multiple_of(layout.align());
+        let start = self.top.get().checked_next_multiple_of(layout.align()).ok_or(AllocError)?;
         let end = start.checked_add(layout.size()).ok_or(AllocError)?;
-        if end > self.cap {
+        if end > self.layout.size() {
             return Err(AllocError);
         }
         self.top.set(end);
@@ -99,7 +95,13 @@ unsafe impl Allocator for &Bump {
     #[inline(always)]
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let start = self.offset(ptr);
-        if start + old.size() == self.top.get() && start % new.align() == 0 && start + new.size() <= self.cap {
+        if new.align() > BUMP_ALIGN {
+            return Err(AllocError);
+        }
+        if start + old.size() == self.top.get()
+            && start % new.align() == 0
+            && new.size() <= self.layout.size() - start
+        {
             self.top.set(start + new.size());
             return Ok(self.block(start, new.size()));
         }
@@ -112,7 +114,7 @@ unsafe impl Allocator for &Bump {
     #[inline(always)]
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let start = self.offset(ptr);
-        if start % new.align() != 0 {
+        if new.align() > BUMP_ALIGN || start % new.align() != 0 {
             return Err(AllocError);
         }
         if start + old.size() == self.top.get() {
@@ -129,7 +131,8 @@ const BOXES: usize = 1 << 24;
 
 /// Nanoseconds per push: vectors of `len` built from empty, `PUSHES / len` times.
 #[inline(never)]
-fn per_push<A: Allocator + Copy>(alloc: A, len: usize, reset: &dyn Fn()) -> f64 {
+fn per_push<A: Allocator + Copy>(alloc: A, len: usize) -> f64 {
+    assert!((1..=PUSHES).contains(&len));
     let rounds = PUSHES / len;
     let start = Instant::now();
     for _ in 0..rounds {
@@ -138,10 +141,9 @@ fn per_push<A: Allocator + Copy>(alloc: A, len: usize, reset: &dyn Fn()) -> f64 
             v.push(black_box(i as u64));
         }
         black_box(v.as_slice());
-        drop(v);
-        reset();
+        // The only live allocation grows in place, so dropping it restores the bump top.
     }
-    start.elapsed().as_nanos() as f64 / (rounds * len) as f64
+    per_n(start, rounds * len)
 }
 
 /// Nanoseconds per box of `BYTES` made and dropped.
@@ -152,7 +154,7 @@ fn per_box<A: Allocator + Copy, const BYTES: usize>(alloc: A) -> f64 {
         let b = Box::new_in(black_box([7u8; BYTES]), alloc);
         black_box(&*b);
     }
-    start.elapsed().as_nanos() as f64 / BOXES as f64
+    per_n(start, BOXES)
 }
 
 /// Same allocation loop as the direct baseline, with the allocator supplied by the caller.
@@ -164,7 +166,7 @@ fn per_cap_box<const BYTES: usize>() -> f64 using alloc: Alloc<'_> {
         black_box(&*b);
         b.free();
     }
-    start.elapsed().as_nanos() as f64 / BOXES as f64
+    per_n(start, BOXES)
 }
 
 /// A value as it is, but not `TrivialClone`, so the collections take it the generic way.
@@ -206,12 +208,13 @@ fn per_value(call: impl Fn()) -> f64 {
     for _ in 0..CALLS {
         call();
     }
-    start.elapsed().as_nanos() as f64 / (CALLS * VALUES) as f64
+    per_n(start, CALLS * VALUES)
 }
 
 /// The fast paths of `blaze_own::spec` against the generic way, which `Plain` and `Hidden` force.
 fn fast_paths() {
-    let words: std::vec::Vec<u32> = (0..VALUES as u32).collect();
+    let values = u32::try_from(VALUES).expect("workload fits in u32");
+    let words: std::vec::Vec<u32> = (0..values).collect();
     let plain_words: std::vec::Vec<Plain<u32>> = words.iter().copied().map(Plain).collect();
     let bytes = std::vec![7u8; VALUES];
     let plain_bytes: std::vec::Vec<Plain<u8>> = bytes.iter().copied().map(Plain).collect();
@@ -279,13 +282,13 @@ fn fast_paths() {
     );
     row(
         "collect_in from map(range), u32",
-        best(|| per_value(|| drop(black_box((0..black_box(VALUES) as u32).map(|i| i * 3).collect_in(Global))))),
-        best(|| per_value(|| drop(black_box(Hidden((0..black_box(VALUES) as u32).map(|i| i * 3)).collect_in(Global))))),
+        best(|| per_value(|| drop(black_box((0..black_box(values)).map(|i| i * 3).collect_in(Global))))),
+        best(|| per_value(|| drop(black_box(Hidden((0..black_box(values)).map(|i| i * 3)).collect_in(Global))))),
     );
     row(
         "position of an absent byte",
-        best(|| per_value(|| drop(black_box(black_box(&byte_vec).scan_for(&3))))),
-        best(|| per_value(|| drop(black_box(black_box(&plain_byte_vec).scan_for(&Plain(3)))))),
+        best(|| per_value(|| { let _ = black_box(black_box(&byte_vec).scan_for(&3)); })),
+        best(|| per_value(|| { let _ = black_box(black_box(&plain_byte_vec).scan_for(&Plain(3))); })),
     );
     let erased = Erased::new(Global);
     with alloc = erased.handle() {
@@ -321,9 +324,10 @@ fn fast_paths() {
         );
         let mut fast_rows: cap::Soa<(u8, u32)> = cap::Soa::new();
         let mut plain_rows: cap::Soa<(Plain<u8>, u32)> = cap::Soa::new();
-        for k in 0..VALUES {
-            fast_rows.push((k as u8, k as u32));
-            plain_rows.push((Plain(k as u8), k as u32));
+        for k in 0..values {
+            let byte = k.to_le_bytes()[0];
+            fast_rows.push((byte, k));
+            plain_rows.push((Plain(byte), k));
         }
         row(
             "cap::Soa<(u8, u32)> clone_in",
@@ -375,8 +379,6 @@ fn main() {
     let bump = Bump::new(64 << 20);
     let bump_erased = Erased::new(&bump);
     let global_erased = Erased::new(Global);
-    let reset = || bump.reset();
-    let none = || {};
     // Hidden from the optimizer: each call through these is a real indirect call.
     let bump_handle: Alloc<'_> = black_box(bump_erased.handle());
     let global_handle: Alloc<'_> = black_box(global_erased.handle());
@@ -386,10 +388,10 @@ fn main() {
     for len in [16usize, 1024, 65536] {
         println!(
             "{len:>10} {:>12.2} {:>12.2} {:>12.2} {:>12.2}",
-            best(|| per_push(&bump, len, &reset)),
-            best(|| per_push(bump_handle, len, &reset)),
-            best(|| per_push(Global, len, &none)),
-            best(|| per_push(global_handle, len, &none)),
+            best(|| per_push(&bump, len)),
+            best(|| per_push(bump_handle, len)),
+            best(|| per_push(Global, len)),
+            best(|| per_push(global_handle, len)),
         );
     }
 
@@ -417,7 +419,6 @@ fn main() {
         best(|| per_box::<_, 1024>(Global)),
         best(|| with alloc = global_handle { per_cap_box::<1024>() }),
     ]);
-    bump.reset();
 
     fast_paths();
 }
@@ -479,7 +480,8 @@ fn arc_contention() {
             });
             per_n(start, PAIRS)
         });
-        println!("{threads:>8} {one:>12.2} {own:>12.2} {borrow:>12.2} {:>9.1}", one / own);
+        let ratio = if own > 0.0 { format!("{:.1}", one / own) } else { String::from("n/a") };
+        println!("{threads:>8} {one:>12.2} {own:>12.2} {borrow:>12.2} {ratio:>9}");
     }
 }
 
@@ -490,5 +492,6 @@ struct Line {
 }
 
 fn per_n(start: Instant, n: usize) -> f64 {
-    start.elapsed().as_nanos() as f64 / n as f64
+    assert!(n > 0);
+    start.elapsed().as_secs_f64() * 1e9 / n as f64
 }

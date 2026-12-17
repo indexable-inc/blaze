@@ -10,6 +10,7 @@
 //! a subtree its flags say is untouched costs one load of the flags. A fold over a list's
 //! elements interns them as a batch, prefetched (`Tys::intern_many`), so their misses overlap.
 
+#![forbid(unsafe_code)]
 #![feature(allocator_api)]
 #![expect(clippy::print_stdout, reason = "a measurement tool prints its table")]
 
@@ -19,7 +20,7 @@ use blaze_ty::{AllInvariant, IntTy, Mutability, Region, Ty, TyCx, Tys};
 
 /// `n` as a float (every count here is under 2^32).
 fn f(n: usize) -> f64 {
-    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+    f64::from(u32::try_from(n).expect("benchmark counts fit in 32 bits"))
 }
 
 fn per(start: Instant, n: usize) -> f64 {
@@ -129,8 +130,8 @@ fn main() {
     // Subst over a wide tuple where one field of 10,000 holds the parameter: the others are
     // skipped on their flags.
     let mut fields = vec![Ty::BOOL; DEEP];
-    for (i, x) in fields.iter_mut().enumerate() {
-        *x = cx.tys.array_n(Ty::BOOL, u64::try_from(i).unwrap_or(0));
+    for (i, x) in (0u64..).zip(&mut fields) {
+        *x = cx.tys.array_n(Ty::BOOL, i);
     }
     fields[DEEP / 2] = p;
     let wide = cx.tys.tuple_of(&fields);
@@ -145,8 +146,8 @@ fn main() {
     // the rest hit).
     const WIDE: usize = 1_000_000;
     let mut fields = vec![Ty::BOOL; WIDE];
-    for (i, x) in fields.iter_mut().enumerate() {
-        *x = cx.tys.array_n(p, u64::try_from(i).unwrap_or(0));
+    for (i, x) in (0u64..).zip(&mut fields) {
+        *x = cx.tys.array_n(p, i);
     }
     let wide = cx.tys.tuple_of(&fields);
     let r = cx.subst_ty(wide, args);

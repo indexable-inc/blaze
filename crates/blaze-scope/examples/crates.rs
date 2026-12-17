@@ -23,9 +23,9 @@
 //! agree, and exit 1 if any does.
 //!
 //! This file is the adapter: it reads manifests from disk into each crate's `CrateInput`
-//! (its features, dependencies and cfg), answers `SourceTexts` from disk, runs the library's
-//! fill across threads, and prints. The names themselves (walk, lowering, records, the fill
-//! and the expansions it asks for) are the library's.
+//! (its features, dependencies and cfg), answers `SourceTexts` from disk, parses files in
+//! parallel and solves names on the calling thread. The walk, lowering, records, fill
+//! and expansions belong to the library.
 //!
 //! Printed per crate: its fill line and its scopes' digest, modules, declarations, imports and
 //! how many do not resolve, macro paths unresolved, the ten most frequent causes; the total
@@ -62,34 +62,12 @@ fn g() -> Alloc<'static> {
     Alloc::global()
 }
 
-/// A value that crosses threads although its type is not `Send` or `Sync` only because it
-/// holds `Alloc` handles: the fill's task closures and what they return (`Outline`,
-/// `DeclsBuilder`, `Resolved`), all made in [`g`].
-///
-/// Every `OnGlobal` is made around values whose every allocator handle is [`g`]'s, the
-/// process's global heap, which any thread may allocate from and free to at once; `Alloc` is
-/// neither `Send` nor `Sync` only because another handle may stand for a frame one thread owns
-/// (blaze-own's `alloc_ref`). The types wrapped hold no `Rc`, `Cell` or other thread-bound
-/// state (blaze-surface, blaze-scope, blaze-zir and blaze-expand have none outside
-/// their tests; what blaze-scope's resolution shares between tasks is behind `std::sync`
-/// locks), so moving one to another thread, or reading one from several, is sound.
-struct OnGlobal<T>(T);
-
-// SAFETY: see `OnGlobal`: every allocator inside is the global heap's, and nothing else in
-// the wrapped values is bound to a thread.
-unsafe impl<T> Send for OnGlobal<T> {}
-// SAFETY: as for `Send`; a shared read clones through the global heap's handle at most.
-unsafe impl<T> Sync for OnGlobal<T> {}
-
-impl<T> std::ops::Deref for OnGlobal<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
+fn input_error(message: std::fmt::Arguments<'_>) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2);
 }
 
-
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let usage = "usage: crates [--threads 1,18] [--examples N] [--show NAME] [--verbose] [--d116-decide] [--links-agree] [--per-crate] <core|alloc|std|bstd-deps|bstd|hello|hello=DIR>...";
     let most = std::thread::available_parallelism().map_or(1, |it| it.get());
     let mut counts: Vec<usize> = vec![1];
@@ -106,7 +84,7 @@ fn main() {
                     }
                     c
                 } else {
-                    list.split(',').filter_map(|it| it.parse().ok()).collect()
+                    list.split(',').map(str::parse).collect::<Result<Vec<usize>, _>>()?
                 };
             }
             "--verbose" => VERBOSE.store(true, Ordering::Relaxed),
@@ -119,26 +97,27 @@ fn main() {
             "--show" => {
                 let _ = SHOW.set(args.next().unwrap_or_default());
             }
-            "--examples" => EXAMPLES.store(args.next().and_then(|it| it.parse().ok()).unwrap_or(3), Ordering::Relaxed),
+            "--examples" => EXAMPLES.store(args.next().ok_or(usage)?.parse()?, Ordering::Relaxed),
             _ => sets.push(arg),
         }
     }
-    if sets.is_empty() || counts.is_empty() {
+    if sets.is_empty() || counts.is_empty() || counts.contains(&0) {
         eprintln!("{usage}");
         std::process::exit(2);
     }
     for set in &sets {
         let (set, hello) = match set.split_once('=') {
-            Some(("hello", dir)) => ("hello", PathBuf::from(dir)),
+            Some(("hello", dir)) => ("hello", std::path::absolute(dir)?),
             Some(_) => {
                 eprintln!("{usage}");
                 std::process::exit(2);
             }
             None => (set.as_str(), PathBuf::from(HELLO)),
         };
-        run_set(set, &hello, &counts);
+        run_set(set, &hello, &counts)?;
     }
-    println!("\npeak memory (getrusage max RSS): {:.1} MB", peak_rss_mb());
+    println!("\npeak memory (getrusage max RSS): {:.1} MB", peak_rss_mb()?);
+    Ok(())
 }
 
 /// Examples kept per failure kind (`--examples N`).
@@ -158,7 +137,7 @@ static LINKS: std::sync::Mutex<Vec<(String, Result<blaze_scope::links::Agreed, S
 /// The D116 check's clock: nanoseconds since its first call.
 fn decide_clock() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 /// A name whose bindings in every scope are printed (`--show NAME`).
 static SHOW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -185,7 +164,7 @@ fn per_crate(whole: &Names<'_>, inputs: &[CrateInput<'static>], sysroot: Sysroot
             sysroot,
             &Disk,
             &Threads(threads),
-            &blaze_scope::crate_scope::Ready { workers: threads, rank: None, wait: std::time::Duration::from_secs(600), hooks: &blaze_scope::crate_scope::NoHooks },
+            &blaze_scope::crate_scope::Ready::serial(std::time::Duration::from_secs(600)),
             blaze_own::testing::bump(),
         ).unwrap_or_else(|(at, e)| {
             eprintln!("per crate: crate `{}`: {e:?}", inputs[at].name);
@@ -206,7 +185,7 @@ fn per_crate(whole: &Names<'_>, inputs: &[CrateInput<'static>], sysroot: Sysroot
         let bytes: Vec<Vec<u8>> = all.iter().map(|c| c.record.to_vec()).collect();
         let total: usize = bytes.iter().map(Vec::len).sum();
         println!(
-            "per crate ({threads} threads): {} crates in {ms:.1} ms, {needs} Need re-entries; {modules} module scopes, crates differing from the whole set: {differ}; records {total} bytes",
+            "per crate ({threads} outline threads): {} crates in {ms:.1} ms, {needs} Need re-entries; {modules} module scopes, crates differing from the whole set: {differ}; records {total} bytes",
             all.len()
         );
         match &first {
@@ -230,66 +209,37 @@ fn example_cap() -> usize {
     EXAMPLES.load(Ordering::Relaxed)
 }
 
-/// `f` over `0..n` on `threads` threads, each taking the next index from one counter; the
-/// results in index order.
-fn par_map<T: Send>(threads: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let next = AtomicUsize::new(0);
-    let f = &f;
-    let next = &next;
-    let parts: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(move || {
-                    let mut mine = Vec::new();
-                    loop {
-                        let at = next.fetch_add(1, Ordering::Relaxed);
-                        if at >= n {
-                            break;
-                        }
-                        mine.push((at, f(at)));
-                    }
-                    mine
-                })
-            })
-            .collect();
-        handles.into_iter().map(|it| it.join().expect("a worker thread panicked")).collect()
-    });
-    let mut all: Vec<Option<T>> = (0..n).map(|_| None).collect();
-    for part in parts {
-        for (at, value) in part {
-            all[at] = Some(value);
-        }
-    }
-    all.into_iter().map(|it| it.expect("every index is taken once")).collect()
-}
-
 fn leak(text: String) -> &'static str {
     Box::leak(text.into_boxed_str())
 }
 
-#[repr(C)]
-struct RUsage {
-    utime: [i64; 2],
-    stime: [i64; 2],
-    maxrss: i64,
-    rest: [i64; 13],
-}
+/// The process's peak resident set, in decimal MB.
+fn peak_rss_mb() -> std::io::Result<f64> {
+    #[cfg(all(target_pointer_width = "64", any(target_os = "macos", target_os = "linux")))]
+    {
+        #[repr(C)]
+        struct RUsage {
+            times: [i64; 4],
+            maxrss: i64,
+            rest: [i64; 13],
+        }
 
-unsafe extern "C" {
-    fn getrusage(who: i32, usage: *mut RUsage) -> i32;
-}
+        // SAFETY: Both LP64 ABIs take an int and a writable struct rusage pointer.
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+        }
 
-/// The process's peak resident set (`getrusage(RUSAGE_SELF)`): bytes on macOS, KiB on Linux.
-fn peak_rss_mb() -> f64 {
-    let mut usage = RUsage { utime: [0; 2], stime: [0; 2], maxrss: 0, rest: [0; 13] };
-    // SAFETY: `RUsage` has the layout of `struct rusage` on 64-bit macOS and Linux (two
-    // 16-byte `timeval`s, then fourteen `long`s); `RUSAGE_SELF` is 0 on both.
-    let status = unsafe { getrusage(0, &mut usage) };
-    if status != 0 {
-        return f64::NAN;
+        let mut usage = RUsage { times: [0; 4], maxrss: 0, rest: [0; 13] };
+        // SAFETY: RUSAGE_SELF is zero. The exclusive output holds two 16-byte
+        // timevals and fourteen aligned longs. Only maxrss is read on success.
+        if unsafe { getrusage(0, &mut usage) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let scale = if cfg!(target_os = "macos") { 1.0 } else { 1024.0 };
+        Ok(usage.maxrss as f64 * scale / 1e6)
     }
-    let bytes = if cfg!(target_os = "macos") { usage.maxrss } else { usage.maxrss * 1024 };
-    bytes as f64 / 1e6
+    #[cfg(not(all(target_pointer_width = "64", any(target_os = "macos", target_os = "linux"))))]
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unknown getrusage ABI"))
 }
 
 type Target = blaze_scope::task::Target<'static>;
@@ -332,8 +282,17 @@ fn normalize(path: &std::path::Path) -> PathBuf {
 struct Disk;
 
 impl<'a> SourceTexts<'a> for Disk {
-    fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
-        std::fs::read_to_string(path).ok().map(leak)
+    fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+        let bytes = self.read_data(krate, path, path)?;
+        Some(std::str::from_utf8(bytes).unwrap_or_else(|error| input_error(format_args!("reading {path}: {error}"))))
+    }
+
+    fn read_data(&self, _krate: usize, _from: &str, path: &str) -> Option<&'a [u8]> {
+        match std::fs::read(path) {
+            Ok(bytes) => Some(bytes.leak()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => input_error(format_args!("reading {path}: {error}")),
+        }
     }
 }
 
@@ -365,7 +324,7 @@ fn at(c: &CrateNames<'static>, loc: Loc) -> String {
     c.line_of(loc).map_or_else(|| format!("{}: file {} (not read)", c.name, loc.file), |(file, line)| format!("{}:{line}", file.shown))
 }
 
-/// Runs the fill's waves across `threads`.
+/// Runs independent file outlines across workers.
 struct Threads(usize);
 
 impl blaze_scope::task::Par for Threads {
@@ -387,9 +346,47 @@ impl blaze_scope::task::Par for Threads {
     }
 
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
-        let f = OnGlobal(f);
-        // Through `Deref`, so the closure takes the whole wrapper (which is `Sync`), not its field.
-        out.extend(par_map(self.0, n, |i| OnGlobal((*f)(i))).into_iter().map(|OnGlobal(it)| it));
+        // Par gives neither F: Sync nor T: Send. Keep these jobs on their owner.
+        blaze_scope::task::Par::map(&blaze_scope::task::Serial, n, f, out);
+    }
+
+    fn outline_files<'a>(
+        &self,
+        krate: &'a str,
+        files: &[(&'a str, &'a str)],
+        edition: Edition,
+        defaults: blaze_zir::Extensions,
+        alloc: Alloc<'a>,
+        out: &mut GuardedVec<'a, blaze_zir::file_items::Outline<'a>>,
+    ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
+        use blaze_scope::resolve::{NamesError, SharedOutline};
+        if self.0 <= 1 || files.len() <= 1 {
+            return blaze_scope::task::Par::outline_files(
+                &blaze_scope::task::Serial, krate, files, edition, defaults, alloc, out,
+            );
+        }
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for chunk in files.chunks(files.len().div_ceil(self.0)) {
+                let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    chunk.iter().map(|&(path, text)| {
+                        let extensions = edition::default_extensions_for_path(path, defaults);
+                        SharedOutline::parse_with_defaults(text, edition, extensions, blaze_own::SharedAlloc::global())
+                    }).collect::<Vec<_>>()
+                }).map_err(|error| NamesError::OutlineWorker {
+                    krate, path: chunk[0].0, why: leak(error.to_string()),
+                })?;
+                jobs.push((chunk[0].0, handle));
+            }
+            // Join in discovery order. Only the owner allocates in the resolver's frame.
+            for (path, handle) in jobs {
+                let parsed = handle.join().map_err(|_| NamesError::OutlineWorker {
+                    krate, path, why: "outline worker panicked in batch starting here",
+                })?;
+                out.extend(parsed.into_iter().map(|outline| outline.into_frame(alloc)));
+            }
+            Ok(())
+        })
     }
 }
 
@@ -408,7 +405,7 @@ const LEFT_OUT: &[(&str, &str)] = &[
 /// A workspace's layout, its manifests and listings read from disk under `anchor`.
 fn layout_of(anchor: &std::path::Path, start: &str) -> blaze_manifest::layout::Units<'static> {
     use blaze_manifest::layout::{Entry, Layout, Need, Pass};
-    let mut layout = Layout::new(start, g()).unwrap_or_else(|e| panic!("{}: {e}", anchor.display()));
+    let mut layout = Layout::new(start, g()).unwrap_or_else(|e| input_error(format_args!("{}: {e}", anchor.display())));
     for _ in 0..64 {
         let needs = match layout.pass() {
             Ok(Pass::Done(units)) => return units,
@@ -421,7 +418,12 @@ fn layout_of(anchor: &std::path::Path, start: &str) -> blaze_manifest::layout::U
         for need in needs.iter() {
             match need {
                 Need::Manifest(path) => {
-                    let text = std::fs::read_to_string(anchor.join(path.as_str())).ok();
+                    let file = anchor.join(path.as_str());
+                    let text = match std::fs::read_to_string(&file) {
+                        Ok(text) => Some(text),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => input_error(format_args!("reading {}: {error}", file.display())),
+                    };
                     if let Err(e) = layout.manifest(path.as_str(), text.as_deref()) {
                         eprintln!("{}: {e}", anchor.join(path.as_str()).display());
                         std::process::exit(2);
@@ -429,15 +431,18 @@ fn layout_of(anchor: &std::path::Path, start: &str) -> blaze_manifest::layout::U
                 }
                 Need::Listing(dir) => {
                     let mut names: Vec<(String, bool)> = Vec::new();
-                    match std::fs::read_dir(anchor.join(dir.as_str())) {
+                    let directory = anchor.join(dir.as_str());
+                    match std::fs::read_dir(&directory) {
                         Ok(entries) => {
-                            for e in entries.flatten() {
+                            for entry in entries {
+                                let e = entry.unwrap_or_else(|error| input_error(format_args!("listing {}: {error}", directory.display())));
                                 names.push((e.file_name().to_string_lossy().into_owned(), e.path().is_dir()));
                             }
                             let entries: Vec<Entry<'_>> = names.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect();
                             layout.listing(dir.as_str(), Some(&entries));
                         }
-                        Err(_) => layout.listing(dir.as_str(), None),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => layout.listing(dir.as_str(), None),
+                        Err(error) => input_error(format_args!("listing {}: {error}", directory.display())),
                     }
                 }
             }
@@ -510,7 +515,7 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
     let mut stack = roots.clone();
     // Each enabled dependency: (dependent, extern name, dependency).
     let mut edges: BTreeSet<(usize, String, usize)> = BTreeSet::new();
-    for _ in 0..64 {
+    loop {
         let before = (on.len(), defaults.len(), seen.len(), edges.len());
         while let Some(p) = stack.pop() {
             if seen.insert(p) {
@@ -589,7 +594,9 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
                 let renamed = name != package;
                 let extern_name = if renamed { lib_name(name) } else { packs.lib_of(t) };
                 edges.insert((p, extern_name, t));
-                stack.push(t);
+                if !seen.contains(&t) {
+                    stack.push(t);
+                }
             }
         }
         if (on.len(), defaults.len(), seen.len(), edges.len()) == before && stack.is_empty() {
@@ -614,7 +621,7 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
         let (name, root) = match &member.lib {
             Some(lib) => (lib_name(lib.name.as_str()), packs.anchor_of(p).join(lib.root.as_str())),
             None => {
-                let bin = member.bins.first().unwrap_or_else(|| panic!("{}: no lib and no binary", packs.dir(p).display()));
+                let bin = member.bins.first().unwrap_or_else(|| input_error(format_args!("{}: no lib and no binary", packs.dir(p).display())));
                 (lib_name(bin.name.as_str()), packs.anchor_of(p).join(bin.root.as_str()))
             }
         };
@@ -632,7 +639,7 @@ fn plan_of(set: &str, hello_dir: &std::path::Path, target: &Target) -> Plan {
     for (name, why) in LEFT_OUT {
         notes.push(format!("left out: {name} ({why})"));
     }
-    let id = |p: Option<usize>| p.map(|p| CrateId(u32::try_from(index[&p]).expect("a set's crates are counted in u32")));
+    let id = |p: Option<usize>| p.map(|p| CrateId(u32::try_from(index[&p]).unwrap_or_else(|error| input_error(format_args!("crate index: {error}")))));
     let sysroot = Sysroot { core: id(Some(core)), alloc: id(alloc), std: id(std), proc_macro: None, bstd: id(bstd) };
     Plan { packages, sysroot, notes }
 }
@@ -659,6 +666,7 @@ fn inputs_of(plan: &Plan, target: &Target) -> Vec<CrateInput<'static>> {
                 features,
                 deps: deps.leak(),
                 cfg: cfg.atoms().to_vec().leak(),
+                #[cfg(feature = "build-script")]
                 script: None,
             }
         })
@@ -693,7 +701,7 @@ impl Packages {
         let (anchor, start) = if registry {
             (dir.clone(), String::new())
         } else {
-            (PathBuf::from("/"), dir.strip_prefix("/").expect("an absolute directory").to_string_lossy().into_owned())
+            (PathBuf::from("/"), dir.strip_prefix("/").unwrap_or_else(|error| input_error(format_args!("{}: {error}", dir.display()))).to_string_lossy().into_owned())
         };
         let units = layout_of(&anchor, &start);
         let layout = self.layouts.len();
@@ -705,7 +713,7 @@ impl Packages {
             }
         }
         self.layouts.push((anchor, units));
-        *self.by_dir.get(&dir).unwrap_or_else(|| panic!("{}: no package there", dir.display()))
+        *self.by_dir.get(&dir).unwrap_or_else(|| input_error(format_args!("{}: no package there", dir.display())))
     }
 
     fn member(&self, id: usize) -> &blaze_manifest::layout::Member<'static> {
@@ -749,17 +757,21 @@ impl Packages {
                     patched
                 } else {
                     let prefix = format!("{package}-");
-                    let mut found: Vec<PathBuf> = std::fs::read_dir(library.join("vendor"))
-                        .ok()?
-                        .flatten()
-                        .map(|e| e.path())
+                    let vendor = library.join("vendor");
+                    let entries = match std::fs::read_dir(&vendor) {
+                        Ok(entries) => entries,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                        Err(error) => input_error(format_args!("listing {}: {error}", vendor.display())),
+                    };
+                    let mut found: Vec<PathBuf> = entries
+                        .map(|entry| entry.unwrap_or_else(|error| input_error(format_args!("listing {}: {error}", vendor.display()))).path())
                         .filter(|p| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&prefix)).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())))
                         .collect();
                     found.sort();
                     match found.as_slice() {
                         [one] => one.clone(),
                         [] => return None,
-                        more => panic!("library/vendor holds {} versions of `{package}`: {more:?}", more.len()),
+                        more => input_error(format_args!("library/vendor holds {} versions of `{package}`: {more:?}", more.len())),
                     }
                 };
                 return Some(self.read(&dir, true));
@@ -809,6 +821,21 @@ fn shape_name(shape: CallShape) -> &'static str {
 
 /// A note's kind (what failures are counted by) and its example.
 fn note_text(c: &CrateNames<'static>, note: &NamesNote<'static>) -> (String, String) {
+    let diagnostic_kind = |diagnostic: &Diagnostic, other: &'static str| match diagnostic {
+        Diagnostic::NoRuleMatched { .. } => "no rule matched",
+        Diagnostic::Binding { .. }
+        | Diagnostic::LeftoverTokens { .. }
+        | Diagnostic::LimitExceeded
+        | Diagnostic::UnexpectedToken { .. }
+        | Diagnostic::BadDefinition { .. }
+        | Diagnostic::CompileError { .. }
+        | Diagnostic::EnvNotDefined { .. }
+        | Diagnostic::Include { .. }
+        | Diagnostic::Derive { .. }
+        | Diagnostic::Builtin { .. }
+        | Diagnostic::ProcMacro { .. }
+        | Diagnostic::ProcMacroPanicked { .. } => other,
+    };
     let module = |m: ItemKey| c.path_of(m).map_or_else(|| format!("{:x}", m.0), str::to_string);
     match note {
         NamesNote::Lower(n) => {
@@ -845,22 +872,16 @@ fn note_text(c: &CrateNames<'static>, note: &NamesNote<'static>) -> (String, Str
                     (format!("expand error: {kind}"), format!("{at}: {macro_name}!: {error}"))
                 }
                 ExpandNote::Diagnostic { macro_name, diagnostic } => {
-                    let what = match diagnostic {
-                        Diagnostic::NoRuleMatched { .. } => "no rule matched",
-                        _ => "another diagnostic",
-                    };
+                    let what = diagnostic_kind(diagnostic, "another diagnostic");
                     (format!("macro diagnostic: {what}"), format!("{at}: {macro_name}!"))
                 }
                 ExpandNote::ForeignDollarCrate { macro_name, krate } => ("an expansion writes a macro definition mixing `$crate` from different crates".to_string(), format!("{at}: {macro_name}!: crate {krate:?}")),
                 ExpandNote::RootsLost { macro_name, lost } => ("an expansion writes another crate's root with no marks".to_string(), format!("{at}: {macro_name}!: {lost}")),
                 ExpandNote::ProcModule { macro_name, why } => ("a proc macro whose crate's module cannot run it".to_string(), format!("{at}: {macro_name}: {why:?}")),
-        ExpandNote::NestedInput { macro_name, error } => ("a nested call's input is no range of its expansion's tokens".to_string(), format!("{at}: {macro_name}!: {error}")),
+                ExpandNote::NestedInput { macro_name, error } => ("a nested call's input is no range of its expansion's tokens".to_string(), format!("{at}: {macro_name}!: {error}")),
                 ExpandNote::NotItems { macro_name, message } => ("an expansion that does not read as items (syntax errors)".to_string(), format!("{at}: {macro_name}!: {message}")),
                 ExpandNote::Failed { path, implicit, failed } => {
-                    let what = match failed.diagnostic {
-                        Diagnostic::NoRuleMatched { .. } => "no rule matched",
-                        _ => "another error",
-                    };
+                    let what = diagnostic_kind(&failed.diagnostic, "another error");
                     let implicit = if *implicit { " (implicit, D104)" } else { "" };
                     (format!("failed call: {what}"), format!("{at}: {path}{implicit}: {failed}"))
                 }
@@ -899,7 +920,8 @@ fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
     for m in c.made.values() {
         tally(m.decls.as_ref());
     }
-    let use_loc = |fragment: ItemKey, index: u32| c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(index as usize).copied());
+    let offset = |index: u32| usize::try_from(index).unwrap_or_else(|error| input_error(format_args!("scope index {index}: {error}")));
+    let use_loc = |fragment: ItemKey, index: u32| c.tables.use_locs.get(&fragment).and_then(|locs| locs.get(offset(index)).copied());
     for r in c.done.values() {
         let mpath = c.path_of(r.scope.as_ref().module).unwrap_or_default().to_string();
         for error in r.scope.as_ref().errors.iter() {
@@ -908,7 +930,7 @@ fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
                     n.unresolved += 1;
                     let fragment = site.expansion.unwrap_or(r.scope.as_ref().module);
                     let at = use_loc(fragment, site.index).map_or_else(|| mpath.clone(), |loc| at(c, loc));
-                    let seg = path.segments.get(*segment as usize).copied().unwrap_or("");
+                    let seg = path.segments.get(offset(*segment)).copied().unwrap_or("");
                     let first = path.segments.first().copied().unwrap_or("");
                     let cause = if std_absent && first == "std" {
                         n.std_absent += 1;
@@ -940,10 +962,15 @@ fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
                 }
                 ScopeError::ExternCrate { name } => add_cause(&mut n.causes, format!("extern crate `{name}` not found"), || mpath.clone()),
                 ScopeError::Duplicate { ns, name, .. } => add_cause(&mut n.fails, format!("duplicate definition ({})", ns.name()), || format!("{mpath}: {name}")),
-                other => {
-                    let kind = format!("{other:?}");
+                ScopeError::RestrictedNotAncestor { .. }
+                | ScopeError::WiderReexport { .. }
+                | ScopeError::Ambiguous { .. }
+                | ScopeError::Inconsistent { .. }
+                | ScopeError::RecursionLimit { .. }
+                | ScopeError::Refused { .. } => {
+                    let kind = format!("{error:?}");
                     let kind = kind.split([' ', '{']).next().unwrap_or("").to_string();
-                    add_cause(&mut n.fails, format!("scope error: {kind}"), || format!("{mpath}: {other:?}"));
+                    add_cause(&mut n.fails, format!("scope error: {kind}"), || format!("{mpath}: {error:?}"));
                 }
             }
         }
@@ -996,7 +1023,7 @@ fn print_top(title: &str, map: &BTreeMap<String, (usize, Vec<String>)>) {
 
 /// Every crate of `set`, resolved once per thread count; the counts and the `hello` report of
 /// the last run.
-fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
+fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) -> std::io::Result<()> {
     let target = Target::AARCH64_APPLE_DARWIN;
     println!("\n=== set `{set}` ===");
     println!("  target: {target}");
@@ -1053,7 +1080,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
             }
         }
     }
-    let Some(names) = last else { return };
+    let Some(names) = last else { return Ok(()) };
     if PER_CRATE.load(Ordering::Relaxed) {
         per_crate(&names, &inputs, plan.sysroot, thread_counts);
     }
@@ -1106,7 +1133,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
         "total", total.modules, total.decls, total.imports, total.unresolved, total.macro_paths, total.macro_unresolved, total.std_absent
     );
     println!("    (of-std: of the unresolved imports and macro paths, those naming Rust's std from a crate that is not no_std; std is not in this graph)");
-    let times: Vec<String> = times.iter().map(|(t, ms)| format!("{t} thread{}: {ms:.0} ms", if *t == 1 { "" } else { "s" })).collect();
+    let times: Vec<String> = times.iter().map(|(t, ms)| format!("{t} outline thread{}: {ms:.0} ms", if *t == 1 { "" } else { "s" })).collect();
     println!("  total time (every crate, files read to names): {}", times.join(", "));
     print_top("the ten most frequent causes of what does not resolve (crate: cause)", &total.causes);
     print_top("what the resolution could not read or do, ten largest", &total.fails);
@@ -1122,11 +1149,12 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
     if set == "hello" {
         hello_report(&names);
     }
-    println!("  peak RSS so far {:.1} MB", peak_rss_mb());
+    println!("  peak RSS so far {:.1} MB", peak_rss_mb()?);
     if disagrees {
         eprintln!("`{set}`: names at module grain disagree with the written scopes (the DISAGREES lines above)");
         std::process::exit(1);
     }
+    Ok(())
 }
 
 /// The graph, by wave: each crate, its features and the names of its dependencies.
@@ -1211,7 +1239,7 @@ fn name_in(names: &Names<'static>, f: &CrateNames<'static>, module: ItemKey, ns:
 /// scopes: the definitions of its segments, in order, as far as they resolve.
 fn resolve_written(names: &Names<'static>, f: &CrateNames<'static>, module: ItemKey, segments: &[N], bang: bool) -> Vec<ItemKey> {
     let mut out = Vec::new();
-    let last = segments.len() - 1;
+    let Some(last) = segments.len().checked_sub(1) else { return out };
     let ns_of = |at: usize| if at < last { vec![Namespace::Types] } else if bang { vec![Namespace::Macros] } else { vec![Namespace::Types, Namespace::Values] };
     let mut current: Option<ItemKey> = None;
     for (at, segment) in segments.iter().enumerate() {

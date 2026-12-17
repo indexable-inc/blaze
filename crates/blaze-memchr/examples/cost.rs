@@ -2,6 +2,8 @@
 //! portable SWAR, and the scalar oracle. The needle is at the last byte.
 //! Each measurement scans about 256 MiB per round, best of five rounds.
 
+#![forbid(unsafe_code)]
+
 use core::hint::black_box;
 use std::time::Instant;
 
@@ -18,6 +20,9 @@ fn naive(needle: u8, haystack: &[u8]) -> Option<usize> {
 
 /// Bytes per nanosecond, in hundredths, of the best of five rounds of `search`.
 fn rate(search: fn(u8, &[u8]) -> Option<usize>, haystack: &[u8]) -> u128 {
+    if haystack.is_empty() {
+        return 0;
+    }
     let reps = (ROUND_BYTES / haystack.len()).max(1);
     let want = Some(haystack.len() - 1);
     let mut best = u128::MAX;

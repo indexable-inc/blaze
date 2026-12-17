@@ -6,6 +6,7 @@
 //! from scratch (the graph is recomputed from the text, as every run does) against the same
 //! piece cache: only the cover's pieces should be recomputed, and moving the cover none.
 
+#![forbid(unsafe_code)]
 #![feature(default_field_values)]
 
 #[path = "shared/hull_model.rs"]
@@ -16,7 +17,7 @@ use std::time::Instant;
 use blaze_cad::prelude::*;
 
 fn ms(t: Instant) -> f64 {
-    t.elapsed().as_secs_f64() * 1e3
+    t.elapsed().as_secs_f64().max(1e-9) * 1e3
 }
 
 fn main() -> Result<(), ModelError> {
@@ -29,10 +30,10 @@ fn main() -> Result<(), ModelError> {
     println!("|---|---|---|---|---|---|---|---|---|");
     for (run, gap) in [("cold", 10.0), ("cover 1 mm smaller", 11.0), ("cover moved 20 mm", 11.0)] {
         let mut model = Model::new(ModelOpts { alloc, .. });
-        let hull = hull_model::build(&mut model, gap)?;
+        let (hull, cover_id) = hull_model::build(&mut model, gap)?;
         if run == "cover moved 20 mm" {
             let moved = Placement::shift(Length::mm(20.0), Length::ZERO, Length::ZERO).then_after(&hull.cover.placement);
-            model.move_part(hull.cover_id, moved)?;
+            model.move_part(cover_id, moved)?;
         }
         for part in model.parts() {
             let t = Instant::now();
@@ -48,13 +49,13 @@ fn main() -> Result<(), ModelError> {
                 s.recomputed,
                 s.reused,
                 s.triangles,
-                s.triangles as f64 / (ns / 1e9),
+                f64::from(s.triangles) / (ns / 1e9),
             );
         }
     }
 
     let mut model = Model::new(ModelOpts { alloc, .. });
-    let hull = hull_model::build(&mut model, 10.0)?;
+    let (hull, _) = hull_model::build(&mut model, 10.0)?;
     println!();
     println!("| check | boxes | ns/box | ms | verdict |");
     println!("|---|---|---|---|---|");

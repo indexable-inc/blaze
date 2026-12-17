@@ -10,6 +10,7 @@
 //! `lex (floor)  412.3 MB/s`
 //! `lint         131.0 MB/s  ratio 3.15  findings 57`
 
+#![forbid(unsafe_code)]
 #![feature(allocator_api, macro_attr)]
 
 use core::hint::black_box;
@@ -29,8 +30,9 @@ use bstd::{
 };
 
 /// Seconds from `from` to now on the monotonic clock.
-fn seconds_since(clock: &Clock, from: Instant) -> f64 {
-    clock.now().since(from).expect("the monotonic clock does not go back").as_secs_f64()
+fn seconds_since(clock: &Clock, from: Instant) -> Result<f64, Error> {
+    let elapsed = clock.now().since(from).ok_or_else(|| Error::new("monotonic clock moved backwards"))?;
+    Ok(elapsed.as_secs_f64())
 }
 
 #[bstd::main(src = dir("."))]
@@ -69,9 +71,9 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOnl
     let start = clock.now();
     let mut tokens = 0usize;
     for _ in 0..times {
-        tokens += lex_floor(black_box(text));
+        tokens = black_box(lex_floor(black_box(text)));
     }
-    let lex = seconds_since(&clock, start);
+    let lex = seconds_since(&clock, start)?;
 
     let mut findings = 0usize;
     let start = clock.now();
@@ -83,12 +85,15 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOnl
         }
         findings = found.list.len();
     }
-    let lint = seconds_since(&clock, start);
+    let lint = seconds_since(&clock, start)?;
 
+    if lex == 0.0 || lint == 0.0 {
+        return Err(Error::new("lint_speed: elapsed time below clock resolution, increase the count"));
+    }
     let bytes = text.len() as f64 * f64::from(times);
     let name = path.rsplit('/').next().unwrap_or(path);
     out.line(cx, format_args!("{name}: {} bytes, {} units, {} rules, {times} times", text.len(), units.list.len(), Rule::ALL.len()))?;
-    out.line(cx, format_args!("lex (floor)  {:.1} MB/s  tokens {}", bytes / lex / 1e6, tokens / times as usize))?;
+    out.line(cx, format_args!("lex (floor)  {:.1} MB/s  tokens {}", bytes / lex / 1e6, tokens))?;
     out.line(cx, format_args!("lint         {:.1} MB/s  ratio {:.2}  findings {findings}", bytes / lint / 1e6, lint / lex))?;
     Ok(())
 }

@@ -1349,7 +1349,6 @@ pub fn cinema_grade(c: Vec3) -> Vec3 {
 // 4. CPU-Side Symbolic Gradient Wrapper (GPU side synthesized via gpu::diff!)
 // =============================================================================
 
-#[allow(dead_code)]
 fn grad_storm_ocean_p(p: Vec3) -> Vec3 {
     eval_symbolic_grad_fn(&storm_ocean::IR, "p", &[("p", EvalVal::Vec3(p))])
         .ok()
@@ -1688,6 +1687,8 @@ pub fn sample_buoyancy_pass(
 
     let wave_y: f32 = ocean_combined_height(ha, hb, macro_h) + wake_h;
     let out_val: Vec4 = vec4(wave_y, ha, hb, 1.0);
+    // SAFETY: One 8×1×1 group writes a dedicated eight-element Vec4 ring slot.
+    // Only lanes 0..5 reach this point, each writing its own x index once.
     unsafe {
         buoyancy_out.write(idx as usize, out_val);
     }
@@ -2859,6 +2860,8 @@ pub fn storm_capture_srgb_pass(
     let b: u32 = to_u32((pow(mapped.z, 0.45454545) * 255.0 + 0.5).clamp(0.0, 255.0));
     let packed: u32 = r + g * 256u32 + b * 65536u32;
     let out_idx: u32 = py * w + px;
+    // SAFETY: The host checks w*h fits u32 and binds that many dedicated pixels.
+    // With one z layer and the bounds guard, each (px, py) owns a distinct index.
     unsafe {
         out_rgba.write(out_idx as usize, packed);
     }
@@ -3051,7 +3054,7 @@ fn generate_jonswap_h0_spectrum() -> Vec<Vec4> {
     let mut rng: u64 = 0x517C_C1B7_2722_0A95;
     let mut next_u01 = || -> f32 {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let bits = ((rng >> 40) as u32).max(1);
+        let bits = (rng >> 40).max(1);
         (bits as f32) / 16_777_216.0
     };
 
@@ -3064,10 +3067,12 @@ fn generate_jonswap_h0_spectrum() -> Vec<Vec4> {
             if (kx_u == 0 && kz_u == 0) || kx_u == N / 2 || kz_u == N / 2 {
                 continue;
             }
-            let mx = if kx_u < N / 2 { kx_u as i32 } else { kx_u as i32 - N as i32 };
-            let mz = if kz_u < N / 2 { kz_u as i32 } else { kz_u as i32 - N as i32 };
-            let kx = (mx as f32) * (TAU / L);
-            let kz = (mz as f32) * (TAU / L);
+            let frequency = |i: usize| {
+                let mode = if i < N / 2 { i as f32 } else { i as f32 - N as f32 };
+                mode * (TAU / L)
+            };
+            let kx = frequency(kx_u);
+            let kz = frequency(kz_u);
             let k2 = kx * kx + kz * kz;
             let k = k2.sqrt();
             if k < 1e-4 {
@@ -3141,9 +3146,9 @@ fn oct_encode(n: Vec3) -> u32 {
         ox = tx;
         oy = ty;
     }
-    let qx = ((ox.clamp(-1.0, 1.0) * 16000.0).round() as i32 + 16384) as u32 & 0xFFFF;
-    let qy = ((oy.clamp(-1.0, 1.0) * 16000.0).round() as i32 + 16384) as u32 & 0xFFFF;
-    qx | (qy << 16)
+    // Rounded components plus bias are exact integers in 384..=32384.
+    let quantize = |v: f32| ((v.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0) as u32;
+    quantize(ox) | (quantize(oy) << 16)
 }
 
 #[inline]
@@ -3196,6 +3201,12 @@ fn make_transform_quat_scale3(pos: [f32; 3], q: Vec4, scale: [f32; 3]) -> [[f32;
     ]
 }
 
+// All geometry is fixed by the scene below. Reject a future mesh that exceeds
+// the shader's 32-bit address space instead of wrapping into an earlier mesh.
+fn mesh_len<T>(items: &[T]) -> u32 {
+    u32::try_from(items.len()).expect("storm vessel mesh exceeds u32 offsets")
+}
+
 fn push_quad(
     verts: &mut Vec<RtVertex>,
     idxs: &mut Vec<u32>,
@@ -3210,7 +3221,7 @@ fn push_quad(
     let c = vec3(p2[0], p2[1], p2[2]);
     let n = cross(b - a, c - a);
     let na = [n.x, n.y, n.z];
-    let lb = (verts.len() as u32) - base_v;
+    let lb = mesh_len(verts) - base_v;
     verts.push(make_vertex(p0, na));
     verts.push(make_vertex(p1, na));
     verts.push(make_vertex(p2, na));
@@ -3236,7 +3247,7 @@ fn push_box(
         ([-1.0, 0.0, 0.0], [[cx - hx, cy - hy, cz - hz], [cx - hx, cy - hy, cz + hz], [cx - hx, cy + hy, cz + hz], [cx - hx, cy + hy, cz - hz]]),
     ];
     for (n, corners) in faces {
-        let lb = (verts.len() as u32) - base_v;
+        let lb = mesh_len(verts) - base_v;
         for c in corners {
             verts.push(make_vertex(c, n));
         }
@@ -3252,14 +3263,17 @@ fn push_tapered_cyl(
     p1: Vec3,
     r0: f32,
     r1: f32,
-    segs: usize,
+    segs: u32,
 ) {
     let axis = p1 - p0;
+    if segs == 0 || dot(axis, axis) == 0.0 {
+        return;
+    }
     let axis_n = normalize(axis);
     let up_ref = if axis_n.y.abs() < 0.92 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) };
     let u = normalize(cross(axis_n, up_ref));
     let v = normalize(cross(axis_n, u));
-    let lb = (verts.len() as u32) - base_v;
+    let lb = mesh_len(verts) - base_v;
     for k in 0..=segs {
         let a = TAU * (k as f32) / (segs as f32);
         let dir = u * a.cos() + v * a.sin();
@@ -3268,7 +3282,7 @@ fn push_tapered_cyl(
         verts.push(make_vertex([q0.x, q0.y, q0.z], [dir.x, dir.y, dir.z]));
         verts.push(make_vertex([q1.x, q1.y, q1.z], [dir.x, dir.y, dir.z]));
     }
-    for k in 0..segs as u32 {
+    for k in 0..segs {
         let a = lb + k * 2;
         idxs.extend_from_slice(&[a, a + 1, a + 2, a + 2, a + 1, a + 3]);
     }
@@ -3281,20 +3295,23 @@ fn push_disc_cap(
     center: Vec3,
     normal: Vec3,
     radius: f32,
-    segs: usize,
+    segs: u32,
 ) {
+    if segs == 0 || dot(normal, normal) == 0.0 {
+        return;
+    }
     let nn = normalize(normal);
     let up_ref = if nn.y.abs() < 0.92 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) };
     let u = normalize(cross(nn, up_ref));
     let v = normalize(cross(nn, u));
-    let c_idx = (verts.len() as u32) - base_v;
+    let c_idx = mesh_len(verts) - base_v;
     verts.push(make_vertex([center.x, center.y, center.z], [nn.x, nn.y, nn.z]));
     for k in 0..=segs {
         let a = TAU * (k as f32) / (segs as f32);
         let q = center + (u * a.cos() + v * a.sin()) * radius;
         verts.push(make_vertex([q.x, q.y, q.z], [nn.x, nn.y, nn.z]));
     }
-    for k in 0..segs as u32 {
+    for k in 0..segs {
         idxs.extend_from_slice(&[c_idx, c_idx + 1 + k, c_idx + 2 + k]);
     }
 }
@@ -3330,8 +3347,8 @@ fn bridge_stair_y(z: f32) -> f32 {
 /// Tunnel Frames, Companionway Stairs (Floor 1 <-> Floor 0), Exterior Bridge Stairs (Floor 1 <->
 /// Floor 2), Bulwarks, Turned Balusters, Bow Arch & Projecting Storm Bowsprit!
 fn build_storm_vessel_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
 
     // Exact sorted hull stations including porthole edges (-2.15..-1.05, +3.65..+4.75) & hatch (-1.20..+2.20)!
     let zs: [f32; 28] = [
@@ -3494,7 +3511,7 @@ fn build_storm_vessel_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
         push_tapered_cyl(verts, idxs, base_v, vec3(sx, 1.85, 3.44), vec3(sx, 2.76, 3.44), 0.042, 0.042, 8);
     }
 
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
@@ -3503,8 +3520,8 @@ fn build_storm_vessel_hull(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
 /// (filled by Mesh 8 Glass Panes!), dry varnished oak floor, overhanging roof + interior ceiling beams,
 /// mahogany helm console, brass binnacle pedestal, navigator's chart table & iron stove flue chimney!
 fn build_walk_in_wheelhouse(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
 
     // 1. Subfloor pedestal base bridging Main Deck (`y = 0.65`) up to Bridge Floor (`y = 1.85`)
     push_box(verts, idxs, base_v, [0.0, 1.24, 5.825], [2.42, 0.61, 2.38]);
@@ -3577,7 +3594,7 @@ fn build_walk_in_wheelhouse(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (
     push_tapered_cyl(verts, idxs, base_v, vec3(1.55, 4.50, 7.35), vec3(1.55, 5.55, 7.35), 0.11, 0.095, 10);
     push_tapered_cyl(verts, idxs, base_v, vec3(1.55, 5.60, 7.35), vec3(1.55, 5.76, 7.35), 0.21, 0.04, 10);
 
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
@@ -3635,8 +3652,8 @@ fn jib_cut() -> SailCut {
 
 /// Raked spruce spars, mast hoops, shroud ladders and peak lifts.
 fn build_brigantine_rig(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
     let mut spar = |a, b, r1, r2, sides| push_tapered_cyl(verts, idxs, base_v, a, b, r1, r2, sides);
     for (step, height) in [(-3.50, 14.75), (2.72, 16.20)] {
         let heel = mast_axis(step, main_deck_y_cpu(step) - 0.05);
@@ -3709,7 +3726,7 @@ fn build_brigantine_rig(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (Mesh
     spar(mast_axis(-3.50, 4.15), hook, 0.049, 0.034, 10);
     spar(mast_axis(-3.50, 3.60), hook, 0.033, 0.027, 8);
 
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
@@ -3741,12 +3758,12 @@ impl SailCut {
 
 /// Square forecourse, topsail, gaff mainsail and jib.
 fn build_brigantine_canvas(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
     const CHORD: u32 = 36;
     const SPAN: u32 = 36;
     for cut in square_sails().into_iter().chain([mainsail_cut(), jib_cut()]) {
-        let start = verts.len() as u32 - base_v;
+        let start = mesh_len(verts) - base_v;
         for row in 0..=SPAN {
             let v = row as f32 / SPAN as f32;
             for col in 0..=CHORD {
@@ -3754,7 +3771,8 @@ fn build_brigantine_canvas(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
                 let p = cut.surface(u, v);
                 let du = cut.surface((u + 0.001).min(1.0), v) - cut.surface((u - 0.001).max(0.0), v);
                 let dv = cut.surface(u, (v + 0.001).min(1.0)) - cut.surface(u, (v - 0.001).max(0.0));
-                let n = normalize(cross(dv, du));
+                // make_vertex checks the length before normalizing.
+                let n = cross(dv, du);
                 verts.push(make_vertex([p.x, p.y, p.z], [n.x, n.y, n.z]));
                 if row < SPAN && col < CHORD {
                     let a = start + row * (CHORD + 1) + col;
@@ -3775,14 +3793,14 @@ fn build_brigantine_canvas(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (M
             push_tapered_cyl(verts, idxs, base_v, a, b, 0.018, 0.018, 6);
         }
     }
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
 /// Mesh 4: Detailed 8-Spoke Brass & Mahogany Helm Wheel (mounted inside the Wheelhouse Bridge!).
 fn build_helm_wheel(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
 
     push_tapered_cyl(verts, idxs, base_v, vec3(0.0, 0.0, -0.09), vec3(0.0, 0.0, 0.09), 0.125, 0.115, 14);
     push_disc_cap(verts, idxs, base_v, vec3(0.0, 0.0, 0.09), vec3(0.0, 0.0, 1.0), 0.115, 14);
@@ -3802,14 +3820,14 @@ fn build_helm_wheel(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRang
         push_tapered_cyl(verts, idxs, base_v, dir * 0.65, dir * 0.72, 0.028, 0.014, 8);
     }
 
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
 /// Mesh 5: Ornate Hanging Brass Storm Lantern Cage (origin = suspension hook, hangs `-Y`).
 fn build_brass_lantern_cage(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
 
     push_tapered_cyl(verts, idxs, base_v, vec3(0.0, 0.0, 0.0), vec3(0.0, -0.14, 0.0), 0.018, 0.018, 8);
     push_tapered_cyl(verts, idxs, base_v, vec3(0.0, -0.13, 0.0), vec3(0.0, -0.22, 0.0), 0.055, 0.165, 12);
@@ -3827,15 +3845,15 @@ fn build_brass_lantern_cage(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (
     push_tapered_cyl(verts, idxs, base_v, vec3(0.0, -0.54, 0.0), vec3(0.0, -0.64, 0.0), 0.145, 0.165, 12);
     push_disc_cap(verts, idxs, base_v, vec3(0.0, -0.64, 0.0), vec3(0.0, -1.0, 0.0), 0.165, 12);
 
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
 /// Mesh 6: Exterior Deck Props (Anchor Capstan, Cargo Crates, Barrels, Rope Coils, Bollards)
 /// + Dry Lower-Deck Captain's Quarters Furniture (Captain's Oak Table, Bench, Bunk & Barrels)!
 fn build_deck_and_quarters_props(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
 
     // 1. Iron Anchor Capstan on the raised forecastle (`z = -7.20`)
     let cap_y = main_deck_y_cpu(-7.20);
@@ -3894,19 +3912,15 @@ fn build_deck_and_quarters_props(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>)
 
     quarters::furnish(verts, idxs, base_v);
 
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
 /// Mesh 7: Smooth UV Sphere for incandescent lantern bulbs, chart lamp & glowing bridge gauges!
-fn build_uv_sphere(
-    verts: &mut Vec<RtVertex>,
-    idxs: &mut Vec<u32>,
-    segs: usize,
-    rings: usize,
-) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+fn build_uv_sphere(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
+    let (segs, rings) = (18_u32, 10_u32);
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
     for r in 0..=rings {
         let phi = (r as f32) / (rings as f32) * PI;
         let sp = phi.sin();
@@ -3919,14 +3933,14 @@ fn build_uv_sphere(
             verts.push(make_vertex([nx, ny, nz], [nx, ny, nz]));
         }
     }
-    let stride = (segs + 1) as u32;
-    for r in 0..rings as u32 {
-        for s in 0..segs as u32 {
+    let stride = segs + 1;
+    for r in 0..rings {
+        for s in 0..segs {
             let a = r * stride + s;
             idxs.extend_from_slice(&[a, a + stride, a + 1, a + 1, a + stride, a + stride + 1]);
         }
     }
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
@@ -3934,8 +3948,8 @@ fn build_uv_sphere(
 /// Fills EVERY open cutout in the Wheelhouse Bridge (Forward, Port, Starboard & Rear panoramic
 /// windows) and all 4 Lower-Deck Waterline Portholes with ZERO opaque geometry behind them!
 fn build_ship_glass_panes(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let base_v = verts.len() as u32;
-    let base_i = idxs.len() as u32;
+    let base_v = mesh_len(verts);
+    let base_i = mesh_len(idxs);
 
     // 1. Wheelhouse Forward Panoramic Glass Panes (`z = +3.45`, `y = 2.92..4.05`)
     for (xa, xb) in [(-2.28_f32, -1.17), (-1.07, -0.03), (0.07, 1.17)] {
@@ -3959,7 +3973,7 @@ fn build_ship_glass_panes(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (Me
         }
     }
 
-    let tris = (idxs.len() as u32 - base_i) / 3;
+    let tris = (mesh_len(idxs) - base_i) / 3;
     (MeshRange { offsets: uvec4(base_v, base_i, tris, 0) }, tris as usize)
 }
 
@@ -4406,7 +4420,7 @@ fn run() -> Result<(), String> {
     let (m_wheel, t_wheel) = build_helm_wheel(&mut vertices, &mut indices);
     let (m_cage, t_cage) = build_brass_lantern_cage(&mut vertices, &mut indices);
     let (m_props, t_props) = build_deck_and_quarters_props(&mut vertices, &mut indices);
-    let (m_sphere, t_sphere) = build_uv_sphere(&mut vertices, &mut indices, 18, 10);
+    let (m_sphere, t_sphere) = build_uv_sphere(&mut vertices, &mut indices);
     let (m_glass, t_glass) = build_ship_glass_panes(&mut vertices, &mut indices);
     let meshes = [m_hull, m_cabin, m_mast, m_sail, m_wheel, m_cage, m_props, m_sphere, m_glass];
 
@@ -4423,14 +4437,19 @@ fn run() -> Result<(), String> {
 
     let build_blas = |mr: MeshRange, tris: usize| -> Result<(MetalAccelStruct, usize), String> {
         let i_start = mr.offsets.y as usize;
-        let i_end = i_start + tris * 3;
+        let mesh_indices = tris.checked_mul(3)
+            .and_then(|count| indices.get(i_start..)?.get(..count))
+            .ok_or_else(|| format!("invalid BLAS index range at {i_start} for {tris} triangles"))?;
+        let last = mesh_indices.iter().copied().max().ok_or("empty BLAS mesh")? as usize;
         let v_start = mr.offsets.x as usize;
-        let max_v = indices[i_start..i_end].iter().copied().max().unwrap_or(0) as usize + 1;
+        let mesh_vertices = vertices.get(v_start..)
+            .and_then(|tail| tail.get(..=last))
+            .ok_or_else(|| format!("invalid BLAS vertex range at {v_start} through local {last}"))?;
         let vb = metal
-            .new_typed_buffer_from_slice(&vertices[v_start..v_start + max_v])
+            .new_typed_buffer_from_slice(mesh_vertices)
             .map_err(|e| format!("BLAS vb alloc failed: {e}"))?;
         let ib = metal
-            .new_typed_buffer_from_slice(&indices[i_start..i_end])
+            .new_typed_buffer_from_slice(mesh_indices)
             .map_err(|e| format!("BLAS ib alloc failed: {e}"))?;
         metal
             .build_compacted_triangle_blas(vb.raw_buffer_ref(), vtx_stride, ib.raw_buffer_ref(), tris)
@@ -4495,7 +4514,10 @@ fn run() -> Result<(), String> {
         acceleration_structure_index: 7,
     };
     for slot in 0..FRAME_RING_LEN {
-        inst_desc_ring[slot].as_mut_slice().fill(hidden_desc);
+        inst_desc_ring[slot]
+            .try_as_mut_slice()
+            .map_err(|e| format!("initial instance descriptors[{slot}]: {e}"))?
+            .fill(hidden_desc);
     }
 
     let (tlas0, scratch0) = metal
@@ -4526,15 +4548,6 @@ fn run() -> Result<(), String> {
     let mut tex_w = window.as_ref().map(|w| w.width_px().max(1)).unwrap_or(capture_w.max(1));
     let mut tex_h = window.as_ref().map(|w| w.height_px().max(1)).unwrap_or(capture_h.max(1));
     let mut hdr_tex = alloc_hdr_texture(&metal, tex_w, tex_h)?;
-    let mut capture_buf: Option<MetalBuf<u32>> = if headless {
-        Some(
-            metal
-                .new_typed_buffer((tex_w as usize) * (tex_h as usize))
-                .map_err(|e| format!("capture_buf alloc failed: {e}"))?,
-        )
-    } else {
-        None
-    };
 
     println!(
         "NORTH SEA v4 | {gpu_name} | 128x128 SRAM Radix-2 FFT + 128x128 Wake + 64x128 Deck SWE | \
@@ -4715,13 +4728,6 @@ fn run() -> Result<(), String> {
         let h = input.drawable_height.max(1);
         if w != tex_w || h != tex_h {
             hdr_tex = alloc_hdr_texture(&metal, w, h)?;
-            if headless {
-                capture_buf = Some(
-                    metal
-                        .new_typed_buffer((w as usize) * (h as usize))
-                        .map_err(|e| format!("capture_buf realloc failed: {e}"))?,
-                );
-            }
             tex_w = w;
             tex_h = h;
         }
@@ -4731,8 +4737,10 @@ fn run() -> Result<(), String> {
 
         // Populate all Hardware-RT TLAS Instance Descriptors (opaque mask = 0x01, glass mask = 0x02!)
         {
-            let descs = inst_desc_ring[slot].as_mut_slice();
-            let metas = inst_meta_ring[slot].as_mut_slice();
+            let descs = inst_desc_ring[slot].try_as_mut_slice()
+                .map_err(|e| format!("instance descriptors[{slot}]: {e}"))?;
+            let metas = inst_meta_ring[slot].try_as_mut_slice()
+                .map_err(|e| format!("instance metadata[{slot}]: {e}"))?;
             descs.fill(hidden_desc);
             metas.fill(InstanceMeta::default());
 
@@ -4825,7 +4833,9 @@ fn run() -> Result<(), String> {
         let ship_vel_world = vec3(ship_fwd_xz.x * 2.25, ship_y_vel, ship_fwd_xz.y * 2.25);
         let ship_vel_local = quat_rotate(ship_inv_q, ship_vel_world);
 
-        root_ring[slot].as_mut_slice()[0] = StormFrameRoot {
+        let root = root_ring[slot].try_as_mut_slice()
+            .map_err(|e| format!("frame root[{slot}]: {e}"))?;
+        root[0] = StormFrameRoot {
             cam_pos: vec4(cam_pos.x, cam_pos.y, cam_pos.z, 0.60),
             cam_right: vec4(cam_right.x, cam_right.y, cam_right.z, aspect),
             cam_up: vec4(cam_up.x, cam_up.y, cam_up.z, edr_headroom),
@@ -4843,7 +4853,7 @@ fn run() -> Result<(), String> {
             sim_params: vec4(dt, ship_y_vel, ship_roll_vel, ship_pitch_vel),
         };
 
-        let tg = [((w as usize) + 7) / 8, ((h as usize) + 7) / 8, 1];
+        let tg = [w.div_ceil(8) as usize, h.div_ceil(8) as usize, 1];
         let tg_fft = [128usize, 1, 1];
         let tg_wake = [16usize, 16, 1];
         let tg_swe = [8usize, 16, 1];
@@ -4871,7 +4881,7 @@ fn run() -> Result<(), String> {
             (sample_buoyancy_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
             (
                 sample_buoyancy_pass::typed::buoyancy_out.index(),
-                buoyancy_ring.write_buf(frame_idx as u64),
+                buoyancy_ring.write_buf(total_frames),
             ),
         ];
         let p2_buoy_read_tex = [
@@ -4917,20 +4927,6 @@ fn run() -> Result<(), String> {
         let p6_present_bufs =
             [(storm_cinema_present_pass::typed::root.index(), root_ring[slot].raw_buffer_ref())];
         let p6_present_read_tex = [(storm_cinema_present_pass::typed::hdr_tex.index(), hdr_tex.raw())];
-
-        let do_capture_now = headless && total_frames == capture_frame;
-        let p7_cap_bufs = if let Some(ref cbuf) = capture_buf {
-            [
-                (storm_capture_srgb_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
-                (storm_capture_srgb_pass::typed::out_rgba.index(), cbuf.raw_buffer_ref()),
-            ]
-        } else {
-            [
-                (storm_capture_srgb_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
-                (storm_capture_srgb_pass::typed::out_rgba.index(), root_ring[slot].raw_buffer_ref()),
-            ]
-        };
-        let p7_cap_read_tex = [(storm_capture_srgb_pass::typed::hdr_tex.index(), hdr_tex.raw())];
 
         let mut graph = PassGraph::<'_, 10>::new();
         // Pass 0: 128x128 On-Chip SRAM Radix-2 GPU JONSWAP IFFT — Horizontal Rows
@@ -5052,8 +5048,8 @@ fn run() -> Result<(), String> {
                 .map_err(|e| format!("PassGraph::execute_live failed: {e}"))?;
 
             if timing.presented {
-                // Frame `frame_idx - 3` is 100% completed (zero stall, zero race on 4-slot ReadbackRing!).
-                if let Some(samples) = buoyancy_ring.read_completed(frame_idx as u64, 3) {
+                // ring_slot() waited for the submission three frames back.
+                if let Some(samples) = buoyancy_ring.read_completed(total_frames, 3) {
                     let h0 = samples[0].x;
                     let h1 = samples[1].x;
                     let h2 = samples[2].x;
@@ -5096,7 +5092,17 @@ fn run() -> Result<(), String> {
             // 100% HEADLESS GPU mode (ZERO window opened!):
             // - Warmup frames (`0..capture_frame`) run only Passes 0..4b (IFFT + buoyancy + wake + 2x deck SWE)!
             // - Target capture frame adds Pass 5 (RT world) + Pass 7 (sRGB capture) synchronously!
-            if do_capture_now {
+            if total_frames == capture_frame {
+                let path = capture_path.as_deref().ok_or("missing headless capture path")?;
+                let count = w.checked_mul(h)
+                    .ok_or_else(|| format!("capture {w}x{h} exceeds u32 pixel indices"))? as usize;
+                let cbuf: MetalBuf<u32> = metal.new_typed_buffer(count)
+                    .map_err(|e| format!("capture_buf alloc failed: {e}"))?;
+                let p7_cap_bufs = [
+                    (storm_capture_srgb_pass::typed::root.index(), root_ring[slot].raw_buffer_ref()),
+                    (storm_capture_srgb_pass::typed::out_rgba.index(), cbuf.raw_buffer_ref()),
+                ];
+                let p7_cap_read_tex = [(storm_capture_srgb_pass::typed::hdr_tex.index(), hdr_tex.raw())];
                 graph
                     .push(RtComputePass {
                         kernel: &kernel_world,
@@ -5125,30 +5131,30 @@ fn run() -> Result<(), String> {
                 let gpu_ns = graph
                     .execute_headless(&metal, &blas_refs, tlas_rebuild)
                     .map_err(|e| format!("PassGraph::execute_headless(capture) failed: {e}"))?;
-                if let (Some(path), Some(cbuf)) = (capture_path.as_deref(), capture_buf.as_ref()) {
-                    let pixels = cbuf.as_slice();
-                    let header = format!("P6\n{w} {h}\n255\n");
-                    let mut bytes = Vec::with_capacity(header.len() + (w as usize) * (h as usize) * 3);
-                    bytes.extend_from_slice(header.as_bytes());
-                    for &px in &pixels[..(w as usize) * (h as usize)] {
-                        bytes.push((px & 0xFF) as u8);
-                        bytes.push(((px >> 8) & 0xFF) as u8);
-                        bytes.push(((px >> 16) & 0xFF) as u8);
-                    }
-                    std::fs::write(path, &bytes)
-                        .map_err(|e| format!("failed to write capture PPM {path}: {e}"))?;
-                    println!(
-                        "Headless captured {w}x{h} frame {capture_frame} ({:.2} ms GPU) -> {path}",
-                        (gpu_ns as f64) / 1e6
-                    );
+                let pixels = cbuf.try_borrow_slice()
+                    .map_err(|e| format!("capture readback failed: {e}"))?;
+                let mut bytes = format!("P6\n{w} {h}\n255\n").into_bytes();
+                let rgb_len = count.checked_mul(3).ok_or("capture RGB size overflow")?;
+                bytes.try_reserve_exact(rgb_len)
+                    .map_err(|e| format!("capture PPM allocation failed: {e}"))?;
+                for &px in pixels.iter() {
+                    let [r, g, b, _] = px.to_le_bytes();
+                    bytes.extend_from_slice(&[r, g, b]);
                 }
+                std::fs::write(path, &bytes)
+                    .map_err(|e| format!("failed to write capture PPM {path}: {e}"))?;
+                println!(
+                    "Headless captured {w}x{h} frame {capture_frame} ({:.2} ms GPU) -> {path}",
+                    (gpu_ns as f64) / 1e6
+                );
                 break;
             } else {
                 // Fast headless fluid-sim warmup (IFFT + buoyancy + wake + 2x deck SWE, ~0.20 ms/frame!)
                 graph
                     .execute_headless(&metal, &blas_refs, None)
                     .map_err(|e| format!("PassGraph::execute_headless(warmup) failed: {e}"))?;
-                let samples = buoyancy_ring.read_latest_sync(frame_idx as u64);
+                let samples = buoyancy_ring.write_buf_typed(total_frames).try_borrow_slice()
+                    .map_err(|e| format!("buoyancy readback failed: {e}"))?;
                 let (h0, h1, h2, h3, h4) =
                     (samples[0].x, samples[1].x, samples[2].x, samples[3].x, samples[4].x);
                 if h0.is_finite()

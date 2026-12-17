@@ -132,9 +132,9 @@ pub fn rand01(seed: u32) -> f32 {
 /// Spatiotemporal R2 quasi-random blue-noise pixel jitter using the plastic constant $\phi_2$.
 #[gpu::helper]
 pub fn r2_jitter(px: u32, py: u32, idx: u32) -> Vec2 {
-    let sp_seed: u32 = (px * 1973u32) ^ (py * 9277u32) ^ 0x68bc21ebu32;
+    let sp_seed: u32 = px.wrapping_mul(1973u32) ^ py.wrapping_mul(9277u32) ^ 0x68bc21ebu32;
     let b0: f32 = rand01(sp_seed);
-    let b1: f32 = rand01(sp_seed + 17u32);
+    let b1: f32 = rand01(sp_seed.wrapping_add(17u32));
     let fi: f32 = to_f32(idx & 1023u32) + 0.5;
     let jx: f32 = fract(b0 + fi * 0.75487767);
     let jy: f32 = fract(b1 + fi * 0.56984029);
@@ -399,55 +399,66 @@ pub fn linear_srgb_to_p3(c: Vec3) -> Vec3 {
 // 2b. CPU-Side Symbolic + Reverse-Mode AD Wrappers (GPU side synthesized via gpu::diff!)
 // =============================================================================
 
-#[allow(non_camel_case_types)]
 #[derive(Copy, Clone, Debug)]
-struct BwdGrad_ggx_ndf {
-    #[allow(dead_code)]
-    d_ndh: f32,
+struct GgxNdfGrad {
     d_rough: f32,
 }
 
-#[allow(non_camel_case_types)]
 #[derive(Copy, Clone, Debug)]
-struct BwdGrad_torus_field_sdf {
+struct TorusFieldGrad {
     d_p: Vec3,
 }
 
 fn d_fresnel_scalar_d_cos_t(cos_t: f32, f0: f32) -> f32 {
-    eval_symbolic_grad_fn(
+    match eval_symbolic_grad_fn(
         &fresnel_scalar::IR,
         "cos_t",
         &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::F32(f0))],
-    )
-    .ok()
-    .and_then(EvalVal::as_f32)
-    .unwrap_or(0.0)
+    ) {
+        Ok(value) => value.as_f32().unwrap_or_else(|| {
+            eprintln!("fresnel_scalar expected scalar cos_t gradient, got {value:?}");
+            0.0
+        }),
+        Err(e) => {
+            eprintln!("fresnel_scalar differentiation failed: {e}");
+            0.0
+        }
+    }
 }
 
-fn bwd_ggx_ndf(ndh: f32, rough: f32, d_out: f32) -> BwdGrad_ggx_ndf {
+fn bwd_ggx_ndf(ndh: f32, rough: f32, d_out: f32) -> GgxNdfGrad {
     let grads = eval_bwd_diff_fn(
         &ggx_ndf::IR,
         &[("ndh", EvalVal::F32(ndh)), ("rough", EvalVal::F32(rough))],
         EvalVal::F32(d_out),
     );
-    match grads {
-        Ok(g) => BwdGrad_ggx_ndf {
-            d_ndh: g.get("ndh").and_then(EvalVal::as_f32).unwrap_or(0.0),
-            d_rough: g.get("rough").and_then(EvalVal::as_f32).unwrap_or(0.0),
-        },
-        Err(_) => BwdGrad_ggx_ndf { d_ndh: 0.0, d_rough: 0.0 },
-    }
+    let d_rough = match grads {
+        Ok(g) => g.get("rough").and_then(EvalVal::as_f32).unwrap_or_else(|| {
+            eprintln!("ggx_ndf expected scalar rough gradient, got {:?}", g.get("rough"));
+            0.0
+        }),
+        Err(e) => {
+            eprintln!("ggx_ndf differentiation failed: {e}");
+            0.0
+        }
+    };
+    GgxNdfGrad { d_rough }
 }
 
-fn bwd_torus_field_sdf(p: Vec3, d_out: f32) -> BwdGrad_torus_field_sdf {
+fn bwd_torus_field_sdf(p: Vec3, d_out: f32) -> TorusFieldGrad {
     let grads =
         eval_bwd_diff_fn(&torus_field_sdf::IR, &[("p", EvalVal::Vec3(p))], EvalVal::F32(d_out));
-    match grads {
-        Ok(g) => BwdGrad_torus_field_sdf {
-            d_p: g.get("p").and_then(EvalVal::as_vec3).unwrap_or(Vec3::splat(0.0)),
-        },
-        Err(_) => BwdGrad_torus_field_sdf { d_p: Vec3::splat(0.0) },
-    }
+    let d_p = match grads {
+        Ok(g) => g.get("p").and_then(EvalVal::as_vec3).unwrap_or_else(|| {
+            eprintln!("torus_field_sdf expected Vec3 p gradient, got {:?}", g.get("p"));
+            Vec3::splat(0.0)
+        }),
+        Err(e) => {
+            eprintln!("torus_field_sdf differentiation failed: {e}");
+            Vec3::splat(0.0)
+        }
+    };
+    TorusFieldGrad { d_p }
 }
 
 // =============================================================================
@@ -478,7 +489,7 @@ pub fn rt_trace_restir_pass(
         return;
     }
 
-    let spp: u32 = root.dims.w;
+    let spp: u32 = root.dims.w.max(1u32);
     let frame_idx: u32 = root.dims.z;
     let diff_mode: u32 = root.flags.x;
     let aspect: f32 = to_f32(w) / to_f32(h);
@@ -487,9 +498,10 @@ pub fn rt_trace_restir_pass(
 
     let mut s: u32 = 0u32;
     while s < spp {
+        let sample_seed: u32 = frame_idx.wrapping_mul(17u32).wrapping_add(s.wrapping_mul(31u32));
         let seed_base: u32 =
-            (px * 1973u32) ^ (py * 9277u32) ^ ((frame_idx * 17u32 + s * 31u32) * 26699u32);
-        let jit: Vec2 = r2_jitter(px, py, frame_idx * spp + s);
+            px.wrapping_mul(1973u32) ^ py.wrapping_mul(9277u32) ^ sample_seed.wrapping_mul(26699u32);
+        let jit: Vec2 = r2_jitter(px, py, frame_idx.wrapping_mul(spp).wrapping_add(s));
         let ndc_x: f32 = ((to_f32(px) + jit.x) / to_f32(w)) * 2.0 - 1.0;
         let ndc_y: f32 = 1.0 - ((to_f32(py) + jit.y) / to_f32(h)) * 2.0;
 
@@ -552,10 +564,10 @@ pub fn rt_trace_restir_pass(
                     break;
                 }
                 2u32 => {
-                    let mut ior: f32 = meta.emissive_ior.w;
+                    let mut ior: f32 = meta.emissive_ior.w.max(0.0001);
                     if ior > 2.0 {
                         if spec_ch == 3u32 {
-                            let pick_c: u32 = hash_u32(seed_base + bounce * 53u32) % 3u32;
+                            let pick_c: u32 = hash_u32(seed_base.wrapping_add(bounce * 53u32)) % 3u32;
                             spec_ch = pick_c;
                             if pick_c == 0u32 {
                                 throughput *= vec3(3.0, 0.0, 0.0);
@@ -584,7 +596,7 @@ pub fn rt_trace_restir_pass(
                     let fres: f32 = fresnel_scalar(cos_i, r0_s * r0_s);
                     let refr_d: Vec3 = refract(rd, n, eta);
                     let tir: bool = dot(refr_d, refr_d) < 0.0001;
-                    let pick_f: f32 = rand01(seed_base + bounce * 97u32);
+                    let pick_f: f32 = rand01(seed_base.wrapping_add(bounce * 97u32));
                     if tir || pick_f < fres {
                         ro = p + n * 0.002;
                         rd = normalize(reflect(rd, n));
@@ -630,7 +642,7 @@ pub fn rt_trace_restir_pass(
             }
 
             let p_off: Vec3 = p + n * 0.0025;
-            let j_seed: u32 = seed_base + bounce * 131u32;
+            let j_seed: u32 = seed_base.wrapping_add(bounce * 131u32);
             let ar_pack: Vec4 = vec4(albedo.x, albedo.y, albedo.z, rough);
             let f0_pack: Vec4 = vec4(f0.x, f0.y, f0.z, diff_scale);
 
@@ -639,12 +651,12 @@ pub fn rt_trace_restir_pass(
             let mut best_li: u32 = 0u32;
             let mut best_phat: f32 = 0.0;
             for cand in 0u32..6u32 {
-                let li: u32 = hash_u32(j_seed + cand * 73u32) & 15u32;
+                let li: u32 = hash_u32(j_seed.wrapping_add(cand * 73u32)) & 15u32;
                 let lt: PointLight = at(lights, li);
                 let phat: f32 = light_target_pdf(p_off, n, view_d, ar_pack, f0_pack, lt);
                 let wi: f32 = phat * 16.0;
                 w_sum += wi;
-                if w_sum > 0.0 && rand01(j_seed + cand * 97u32 + 5u32) * w_sum < wi {
+                if w_sum > 0.0 && rand01(j_seed.wrapping_add(cand * 97u32 + 5u32)) * w_sum < wi {
                     best_li = li;
                     best_phat = phat;
                 }
@@ -653,9 +665,9 @@ pub fn rt_trace_restir_pass(
                 let w_res: f32 = (w_sum * (1.0 / 6.0)) / best_phat;
                 let win_lt: PointLight = at(lights, best_li);
                 let l_jit: Vec3 = vec3(
-                    rand01(j_seed + 41u32) - 0.5,
-                    rand01(j_seed + 42u32) - 0.5,
-                    rand01(j_seed + 43u32) - 0.5,
+                    rand01(j_seed.wrapping_add(41u32)) - 0.5,
+                    rand01(j_seed.wrapping_add(42u32)) - 0.5,
+                    rand01(j_seed.wrapping_add(43u32)) - 0.5,
                 ) * (win_lt.pos_radius.w * 0.85);
                 let to_l: Vec3 = win_lt.pos_radius.xyz() + l_jit - p_off;
                 let dist_l: f32 = length(to_l).max(0.05);
@@ -702,7 +714,7 @@ pub fn rt_trace_restir_pass(
             if bounce >= 2u32 {
                 let p_surv: f32 =
                     throughput.x.max(throughput.y).max(throughput.z).clamp(0.05, 0.95);
-                if rand01(j_seed + 29u32) > p_surv {
+                if rand01(j_seed.wrapping_add(29u32)) > p_surv {
                     break;
                 }
                 throughput *= 1.0 / p_surv;
@@ -711,9 +723,9 @@ pub fn rt_trace_restir_pass(
             let mut next_d: Vec3 = reflect(rd, n);
             if rough > 0.05 {
                 let r_jit: Vec3 = vec3(
-                    rand01(j_seed + 11u32) - 0.5,
-                    rand01(j_seed + 12u32) - 0.5,
-                    rand01(j_seed + 13u32) - 0.5,
+                    rand01(j_seed.wrapping_add(11u32)) - 0.5,
+                    rand01(j_seed.wrapping_add(12u32)) - 0.5,
+                    rand01(j_seed.wrapping_add(13u32)) - 0.5,
                 ) * (rough * 0.24);
                 next_d = normalize(next_d + r_jit);
                 if dot(next_d, n) <= 0.0 {
@@ -936,9 +948,9 @@ fn oct_encode(n: Vec3) -> u32 {
         ox = tx;
         oy = ty;
     }
-    let qx = ((ox.clamp(-1.0, 1.0) * 16000.0).round() as i32 + 16384) as u32 & 0xFFFF;
-    let qy = ((oy.clamp(-1.0, 1.0) * 16000.0).round() as i32 + 16384) as u32 & 0xFFFF;
-    qx | (qy << 16)
+    // Round before biasing. Both lanes are exact integers in 384..=32384.
+    let pack = |v: f32| ((v.clamp(-1.0, 1.0) * 16000.0).round() + 16384.0) as u32;
+    pack(ox) | (pack(oy) << 16)
 }
 
 #[inline]
@@ -950,7 +962,7 @@ fn make_vertex(pos: [f32; 3], n: [f32; 3]) -> RtVertex {
 fn push_box(
     verts: &mut Vec<RtVertex>,
     idxs: &mut Vec<u32>,
-    base_v: u32,
+    next_vertex: &mut u32,
     center: [f32; 3],
     half: [f32; 3],
 ) {
@@ -1013,7 +1025,8 @@ fn push_box(
         ),
     ];
     for (n, corners) in faces {
-        let local_base = (verts.len() as u32) - base_v;
+        let local_base = *next_vertex;
+        *next_vertex += 4;
         for c in corners {
             verts.push(make_vertex(c, n));
         }
@@ -1028,9 +1041,7 @@ fn push_box(
     }
 }
 
-fn build_gallery_floor(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_gallery_floor(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
     let y = -1.15;
     let s = 18.0;
     let corners = [[-s, y, -s], [-s, y, s], [s, y, s], [s, y, -s]];
@@ -1038,35 +1049,24 @@ fn build_gallery_floor(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshR
         verts.push(make_vertex(c, [0.0, 1.0, 0.0]));
     }
     idxs.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    let tris = 2;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
 }
 
-fn build_gallery_pillars(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
-    push_box(verts, idxs, v0, [0.0, -1.03, 0.0], [1.15, 0.12, 1.15]);
-    push_box(verts, idxs, v0, [0.0, -0.86, 0.0], [0.85, 0.06, 0.85]);
+fn build_gallery_pillars(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
+    let mut next_vertex = 0;
+    push_box(verts, idxs, &mut next_vertex, [0.0, -1.03, 0.0], [1.15, 0.12, 1.15]);
+    push_box(verts, idxs, &mut next_vertex, [0.0, -0.86, 0.0], [0.85, 0.06, 0.85]);
     for k in 0..6 {
         let ang = (k as f32) * (TAU / 6.0) + 0.35;
         let r = 5.4;
         let x = r * ang.cos();
         let z = r * ang.sin();
-        push_box(verts, idxs, v0, [x, 0.95, z], [0.34, 2.1, 0.34]);
-        push_box(verts, idxs, v0, [x, -1.02, z], [0.48, 0.13, 0.48]);
+        push_box(verts, idxs, &mut next_vertex, [x, 0.95, z], [0.34, 2.1, 0.34]);
+        push_box(verts, idxs, &mut next_vertex, [x, -1.02, z], [0.48, 0.13, 0.48]);
     }
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
 }
 
-fn build_uv_sphere(
-    verts: &mut Vec<RtVertex>,
-    idxs: &mut Vec<u32>,
-    seg_u: usize,
-    seg_v: usize,
-) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_uv_sphere(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
+    let (seg_u, seg_v) = (64_u32, 32_u32);
     for iv in 0..=seg_v {
         let phi = PI * (iv as f32) / (seg_v as f32);
         let sin_p = phi.sin();
@@ -1079,26 +1079,18 @@ fn build_uv_sphere(
             verts.push(make_vertex([x, y, z], [x, y, z]));
         }
     }
-    let row = (seg_u + 1) as u32;
-    for iv in 0..seg_v as u32 {
-        for iu in 0..seg_u as u32 {
+    let row = seg_u + 1;
+    for iv in 0..seg_v {
+        for iu in 0..seg_u {
             let a = iv * row + iu;
             let b = a + row;
             idxs.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
     }
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
 }
 
-fn build_torus_knot(
-    verts: &mut Vec<RtVertex>,
-    idxs: &mut Vec<u32>,
-    seg_u: usize,
-    seg_v: usize,
-) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_torus_knot(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
+    let (seg_u, seg_v) = (160_u32, 32_u32);
     let knot_pos = |t: f32| -> Vec3 {
         let p = 2.0_f32;
         let q = 3.0_f32;
@@ -1126,21 +1118,17 @@ fn build_torus_knot(
             verts.push(make_vertex([p.x, p.y, p.z], [dir.x, dir.y, dir.z]));
         }
     }
-    let row = (seg_v + 1) as u32;
-    for iu in 0..seg_u as u32 {
-        for iv in 0..seg_v as u32 {
+    let row = seg_v + 1;
+    for iu in 0..seg_u {
+        for iv in 0..seg_v {
             let a = iu * row + iv;
             let b = a + row;
             idxs.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
         }
     }
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
 }
 
-fn build_crystal_gem(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRange, usize) {
-    let v0 = verts.len() as u32;
-    let i0 = idxs.len() as u32;
+fn build_crystal_gem(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) {
     let top = vec3(0.0, 1.35, 0.0);
     let bot = vec3(0.0, -1.35, 0.0);
     let mut ring = [Vec3::splat(0.0); 6];
@@ -1148,9 +1136,11 @@ fn build_crystal_gem(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRan
         let a = (k as f32) * (TAU / 6.0);
         *slot = vec3(a.cos() * 0.72, 0.0, a.sin() * 0.72);
     }
+    let mut next_vertex = 0;
     let mut push_tri = |a: Vec3, b: Vec3, c: Vec3| {
         let n = normalize(cross(b - a, c - a));
-        let base = (verts.len() as u32) - v0;
+        let base = next_vertex;
+        next_vertex += 3;
         for p in [a, b, c] {
             verts.push(make_vertex([p.x, p.y, p.z], [n.x, n.y, n.z]));
         }
@@ -1161,8 +1151,6 @@ fn build_crystal_gem(verts: &mut Vec<RtVertex>, idxs: &mut Vec<u32>) -> (MeshRan
         push_tri(top, ring[next], ring[k]);
         push_tri(bot, ring[k], ring[next]);
     }
-    let tris = (idxs.len() - i0 as usize) / 3;
-    (MeshRange { offsets: uvec4(v0, i0, tris as u32, 0) }, tris)
 }
 
 /// Builds a Metal 4×3 column-major affine transform AND the exact matching unit quaternion `q = q_y * q_x`
@@ -1215,10 +1203,8 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--smoke-frames" {
-            if let Some(v) = args.next() {
-                smoke_frames =
-                    v.parse::<u64>().map_err(|_| format!("invalid --smoke-frames: {v}"))?;
-            }
+            let v = args.next().ok_or("missing --smoke-frames value")?;
+            smoke_frames = v.parse::<u64>().map_err(|e| format!("invalid --smoke-frames {v}: {e}"))?;
         }
     }
 
@@ -1293,11 +1279,24 @@ fn run() -> Result<(), String> {
     let mut vertices: Vec<RtVertex> = Vec::with_capacity(20_000);
     let mut indices: Vec<u32> = Vec::with_capacity(80_000);
 
-    let (m_floor, t_floor) = build_gallery_floor(&mut vertices, &mut indices);
-    let (m_pillars, t_pillars) = build_gallery_pillars(&mut vertices, &mut indices);
-    let (m_knot, t_knot) = build_torus_knot(&mut vertices, &mut indices, 160, 32);
-    let (m_sphere, t_sphere) = build_uv_sphere(&mut vertices, &mut indices, 64, 32);
-    let (m_gem, t_gem) = build_crystal_gem(&mut vertices, &mut indices);
+    let mut append_mesh = |build: fn(&mut Vec<RtVertex>, &mut Vec<u32>)| -> Result<_, String> {
+        let v0 = u32::try_from(vertices.len()).map_err(|_| "vertex offset exceeds u32")?;
+        let i0 = u32::try_from(indices.len()).map_err(|_| "index offset exceeds u32")?;
+        build(&mut vertices, &mut indices);
+        u32::try_from(vertices.len()).map_err(|_| "vertex count exceeds u32")?;
+        let end = u32::try_from(indices.len()).map_err(|_| "index count exceeds u32")?;
+        let count = end - i0;
+        if count == 0 || count % 3 != 0 {
+            return Err(format!("invalid triangle index count {count} at offset {i0}"));
+        }
+        let tris = count / 3;
+        Ok((MeshRange { offsets: uvec4(v0, i0, tris, 0) }, tris as usize))
+    };
+    let (m_floor, t_floor) = append_mesh(build_gallery_floor)?;
+    let (m_pillars, t_pillars) = append_mesh(build_gallery_pillars)?;
+    let (m_knot, t_knot) = append_mesh(build_torus_knot)?;
+    let (m_sphere, t_sphere) = append_mesh(build_uv_sphere)?;
+    let (m_gem, t_gem) = append_mesh(build_crystal_gem)?;
     let meshes = [m_floor, m_pillars, m_knot, m_sphere, m_gem];
 
     let vtx_stride = core::mem::size_of::<RtVertex>();
@@ -1313,15 +1312,20 @@ fn run() -> Result<(), String> {
 
     let build_compacted_blas =
         |mr: MeshRange, tris: usize| -> Result<(MetalAccelStruct, usize), String> {
-            let i_start = mr.offsets.y as usize;
-            let i_end = i_start + tris * 3;
-            let v_start = mr.offsets.x as usize;
-            let max_v = indices[i_start..i_end].iter().copied().max().unwrap_or(0) as usize + 1;
+            let mesh_indices = indices
+                .get(mr.offsets.y as usize..)
+                .and_then(|tail| tail.get(..tris.checked_mul(3)?))
+                .ok_or("BLAS index range exceeds the scene")?;
+            let last = mesh_indices.iter().copied().max().ok_or("empty BLAS")?;
+            let mesh_vertices = vertices
+                .get(mr.offsets.x as usize..)
+                .and_then(|tail| tail.get(..=last as usize))
+                .ok_or("BLAS vertex range exceeds the scene")?;
             let vb = metal
-                .new_typed_buffer_from_slice(&vertices[v_start..v_start + max_v])
+                .new_typed_buffer_from_slice(mesh_vertices)
                 .map_err(|e| format!("BLAS vertex buffer alloc failed: {e}"))?;
             let ib = metal
-                .new_typed_buffer_from_slice(&indices[i_start..i_end])
+                .new_typed_buffer_from_slice(mesh_indices)
                 .map_err(|e| format!("BLAS index buffer alloc failed: {e}"))?;
             metal
                 .build_compacted_triangle_blas(vb.raw_buffer_ref(), vtx_stride, ib.raw_buffer_ref(), tris)
@@ -1335,12 +1339,15 @@ fn run() -> Result<(), String> {
     let (blas_gem, raw_gem) = build_compacted_blas(m_gem, t_gem)?;
     let blas_refs = [&blas_floor, &blas_pillars, &blas_knot, &blas_sphere, &blas_gem];
 
-    let total_uncompacted = raw_floor + raw_pillars + raw_knot + raw_sphere + raw_gem;
-    let total_compacted = blas_floor.size_bytes()
-        + blas_pillars.size_bytes()
-        + blas_knot.size_bytes()
-        + blas_sphere.size_bytes()
-        + blas_gem.size_bytes();
+    let total_uncompacted = [raw_floor, raw_pillars, raw_knot, raw_sphere, raw_gem]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or("uncompacted BLAS byte count overflow")?;
+    let total_compacted = blas_refs
+        .iter()
+        .map(|blas| blas.size_bytes())
+        .try_fold(0usize, usize::checked_add)
+        .ok_or("compacted BLAS byte count overflow")?;
     let knot_ratio = blas_knot.compacted_ratio(raw_knot);
     let saved_pct = if total_uncompacted > 0 {
         (1.0 - (total_compacted as f64) / (total_uncompacted as f64)) * 100.0
@@ -1395,9 +1402,12 @@ fn run() -> Result<(), String> {
 
     let update_scene = |t: f32,
                         hero_rough: f32,
-                        descs: &mut [MtlInstanceDescriptor],
-                        metas: &mut [InstanceMeta],
-                        lights: &mut [PointLight]| {
+                        desc_buf: &mut MetalBuf<MtlInstanceDescriptor>,
+                        meta_buf: &mut MetalBuf<InstanceMeta>,
+                        light_buf: &mut MetalBuf<PointLight>| -> Result<(), String> {
+        let descs = desc_buf.try_as_mut_slice().map_err(|e| format!("map descriptors: {e}"))?;
+        let metas = meta_buf.try_as_mut_slice().map_err(|e| format!("map instance metadata: {e}"))?;
+        let lights = light_buf.try_as_mut_slice().map_err(|e| format!("map lights: {e}"))?;
         let mut set_inst = |idx: usize,
                             blas_id: u32,
                             pos: [f32; 3],
@@ -1600,6 +1610,7 @@ fn run() -> Result<(), String> {
             let emissive = [color[0] * intensity * 1.35, color[1] * intensity * 1.35, color[2] * intensity * 1.35];
             set_inst(10 + k, 3, pos, 0.0, 0.0, radius, color, 0.0, emissive, 1.0, 3);
         }
+        Ok(())
     };
 
     // Initialize all 3 TLAS slots + GPU scratch buffers in the triple-buffered ring.
@@ -1608,10 +1619,10 @@ fn run() -> Result<(), String> {
         update_scene(
             0.0,
             hero_roughness,
-            inst_desc_ring[slot].as_mut_slice(),
-            inst_meta_ring[slot].as_mut_slice(),
-            lights_ring[slot].as_mut_slice(),
-        );
+            &mut inst_desc_ring[slot],
+            &mut inst_meta_ring[slot],
+            &mut lights_ring[slot],
+        )?;
     }
     let (tlas0, scratch0) = metal
         .build_instance_tlas(&blas_refs, inst_desc_ring[0].raw_buffer_ref(), NUM_INSTANCES)
@@ -1730,15 +1741,17 @@ fn run() -> Result<(), String> {
             let err = cur_ndf - target_ndf;
             opt_loss = 0.5 * err * err;
             let mut grad_loss = 0.0_f32;
-            if let Ok(grads) = eval_bwd_diff_fn(
+            let grads = eval_bwd_diff_fn(
                 &ggx_ndf::IR,
                 &[
                     ("ndh", EvalVal::F32(ndh_probe)),
                     ("rough", EvalVal::F32(hero_roughness)),
                 ],
                 EvalVal::F32(err),
-            ) {
-                grads.accum_into_f32("rough", &mut grad_loss);
+            )
+            .map_err(|e| format!("eval_bwd_diff_fn(ggx_ndf) failed: {e}"))?;
+            if !grads.accum_into_f32("rough", &mut grad_loss) {
+                return Err("ggx_ndf missing scalar roughness gradient".into());
             }
             let step = (grad_loss * 0.0018).clamp(-0.0035, 0.0035);
             hero_roughness = (hero_roughness - step).clamp(0.048, 0.45);
@@ -1763,10 +1776,10 @@ fn run() -> Result<(), String> {
         update_scene(
             sim_time,
             hero_roughness,
-            inst_desc_ring[slot].as_mut_slice(),
-            inst_meta_ring[slot].as_mut_slice(),
-            lights_ring[slot].as_mut_slice(),
-        );
+            &mut inst_desc_ring[slot],
+            &mut inst_meta_ring[slot],
+            &mut lights_ring[slot],
+        )?;
 
         let target = vec3(0.0, 0.12, 0.0);
         let eye = vec3(
@@ -1778,7 +1791,10 @@ fn run() -> Result<(), String> {
         let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
         let up = normalize(cross(right, fwd));
 
-        root_ring[slot].as_mut_slice()[0] = RtFrameRoot {
+        let root = root_ring[slot]
+            .try_as_mut_slice()
+            .map_err(|e| format!("map frame root {slot}: {e}"))?;
+        root[0] = RtFrameRoot {
             cam_pos: vec4(eye.x, eye.y, eye.z, 1.0),
             cam_right: vec4(right.x, right.y, right.z, 0.0),
             cam_up: vec4(up.x, up.y, up.z, 0.0),
@@ -1798,7 +1814,7 @@ fn run() -> Result<(), String> {
             ),
         };
 
-        let tg = [((w as usize) + 7) / 8, ((h as usize) + 7) / 8, 1];
+        let tg = [(w as usize).div_ceil(8), (h as usize).div_ceil(8), 1];
         let hist_in = &hist_tex[hist_ping];
         let hist_out = &hist_tex[1 - hist_ping];
 

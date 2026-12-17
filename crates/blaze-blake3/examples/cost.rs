@@ -24,9 +24,9 @@ fn seconds_a_call(mut f: impl FnMut()) -> f64 {
         if start.elapsed().as_secs_f64() > 0.005 {
             break;
         }
-        calls *= 2;
+        calls = calls.checked_mul(2).expect("clock failed to advance during calibration");
     }
-    calls *= 4;
+    calls = calls.checked_mul(4).expect("calibrated iteration count overflow");
     let mut best = f64::MAX;
     for _ in 0..7 {
         let start = Instant::now();
@@ -35,11 +35,15 @@ fn seconds_a_call(mut f: impl FnMut()) -> f64 {
         }
         best = best.min(start.elapsed().as_secs_f64() / calls as f64);
     }
+    assert!(best > 0.0, "measurement below clock resolution");
     best
 }
 
 fn input(len: usize, seed: u32) -> Vec<u8> {
-    (0..len as u32).map(|at| (at.wrapping_add(seed).wrapping_mul(2_654_435_761) >> 24) as u8).collect()
+    (0u32..)
+        .take(len)
+        .map(|at| at.wrapping_add(seed).wrapping_mul(2_654_435_761).to_be_bytes()[0])
+        .collect()
 }
 
 fn cell(len: usize, seconds: f64) -> String {
@@ -82,7 +86,7 @@ fn main() {
     for (name, lens) in tapes() {
         let total: usize = lens.iter().sum();
         let datas: Vec<Vec<u8>> =
-            lens.iter().enumerate().map(|(at, &len)| input(len, at as u32)).collect();
+            (0u32..).zip(&lens).map(|(at, &len)| input(len, at)).collect();
         let inputs: Vec<&[u8]> = datas.iter().map(Vec::as_slice).collect();
         let mut out = vec![[0u8; 32]; inputs.len()];
         let rate = |seconds: f64| {
@@ -135,8 +139,9 @@ mod engines {
             isas.push(detected);
         }
         #[cfg(target_arch = "x86_64")]
-        if detected.name() == "avx512f" {
-            // SAFETY: `Isa::detected` gave AVX-512F, which it gives only when it saw AVX2 too.
+        if detected.name() == "avx512f" && blaze_blake3::cpu::has(blaze_blake3::cpu::Feature::Avx2) {
+            // SAFETY: the AVX2 check covers its prerequisites and OS XMM/YMM support.
+            // As for Isa::detected(), this process requires a common ISA across its CPUs.
             isas.push(unsafe { Isa::avx2_unchecked() });
         }
         isas
@@ -208,8 +213,8 @@ mod engines {
             let scalar = Engine::new(EngineOpts { single: Single::Scalar, degree: Degree::One, pair: Pair::Lanes, isa });
             let rows = Engine::new(EngineOpts { single: Single::Rows, degree: Degree::One, pair: Pair::Lanes, isa });
             let mut block = [0; 16];
-            for (at, word) in block.iter_mut().enumerate() {
-                *word = (at as u32).wrapping_mul(0x9E37_79B9);
+            for (at, word) in (0u32..).zip(&mut block) {
+                *word = at.wrapping_mul(0x9E37_79B9);
             }
             for (label, engine) in [("scalar", scalar), ("rows", rows)] {
                 let mut cv = blaze_blake3::IV;
@@ -260,7 +265,7 @@ mod engines {
             );
             for (name, lens) in tapes() {
                 let datas: Vec<Vec<u8>> =
-                    lens.iter().enumerate().map(|(at, &len)| input(len, at as u32)).collect();
+                    (0u32..).zip(&lens).map(|(at, &len)| input(len, at)).collect();
                 let inputs: Vec<&[u8]> = datas.iter().map(Vec::as_slice).collect();
                 let mut out = vec![[0u8; 32]; inputs.len()];
                 let rates: Vec<String> = Degree::ALL
@@ -288,10 +293,8 @@ mod engines {
         println!("# the lanes kernel at the baseline (ns a block a lane, a chain of dependent ones)");
         fn at<const L: usize>() -> f64 {
             let mut rows = [[0; 16]; L];
-            for (lane, row) in rows.iter_mut().enumerate() {
-                for (word, slot) in row.iter_mut().enumerate() {
-                    *slot = (lane * 16 + word) as u32;
-                }
+            for (word, slot) in (0u32..).zip(rows.iter_mut().flatten()) {
+                *slot = word;
             }
             let message = blaze_blake3::lanes::columns(&rows);
             let mut cv = blaze_blake3::broadcast::<L>(&blaze_blake3::IV);
@@ -342,6 +345,8 @@ fn tapes() -> Vec<(String, Vec<usize>)> {
 /// BLAKE3 as its paper writes it: one block at a time, the tree built by recursion. For
 /// comparison only; the crate is held to the official vectors by its tests.
 mod reference {
+    use blaze_int::Int;
+
     const IV: [u32; 8] = [
         0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB,
         0x5BE0_CD19,
@@ -366,7 +371,7 @@ mod reference {
     fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, len: u32, flags: u32) -> [u32; 16] {
         let mut s = [
             cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], IV[0], IV[1], IV[2], IV[3],
-            counter as u32, (counter >> 32) as u32, len, flags,
+            counter.truncate_to::<u32>(), (counter >> 32).truncate_to::<u32>(), len, flags,
         ];
         let mut m = *block;
         for _ in 0..7 {
@@ -419,7 +424,7 @@ mod reference {
             }
             let last = &input[64 * (blocks - 1)..];
             let start = if blocks == 1 { CHUNK_START } else { 0 };
-            return (cv, words(last), counter, last.len() as u32, start | CHUNK_END);
+            return (cv, words(last), counter, u32::try_from(last.len()).expect("at most 64 bytes"), start | CHUNK_END);
         }
         let chunks = input.len().div_ceil(1024);
         let left_chunks = 1usize << (usize::BITS - 1 - (chunks - 1).leading_zeros());

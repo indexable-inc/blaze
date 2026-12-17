@@ -52,9 +52,10 @@ fn names() -> Names {
 }
 
 fn sent_to_a_proc_macro(names: &Names, file: &str, path: &str) -> bool {
-    let uses = Uses::of(file, blaze_surface::Edition::E2021, blaze_own::testing::heap().alloc()).expect("the file lexes");
+    let alloc = blaze_own::testing::heap().alloc();
+    let uses = Uses::of(file, blaze_surface::Edition::E2021, alloc).expect("the file lexes");
     let resolve = Resolve { names, member: 0, uses: &uses };
-    resolve.find(path, ProcKind::FnLike, blaze_own::testing::heap().alloc()).is_some()
+    resolve.find(path, ProcKind::FnLike, alloc).is_some()
 }
 
 #[test]
@@ -69,6 +70,8 @@ fn a_call_imported_from_tokio_is_not_sent_to_commonware() {
     assert!(through.keys().all(|k| k.contains("tokio::select")), "{through:?}");
     drop(through);
     assert!(names.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty());
+    // A raw identifier named `as` is a path segment, so the following alias still binds.
+    assert!(!sent_to_a_proc_macro(&names, "use tokio::r#as as select;", "select"));
     // Imported from commonware, it is commonware's (epoch/manager/actor.rs:47).
     assert!(sent_to_a_proc_macro(&names, "use commonware_macros::select;", "select"));
     // The control: with no `use`, the search by name still finds commonware's: the `use` is

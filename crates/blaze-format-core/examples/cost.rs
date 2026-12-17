@@ -19,6 +19,8 @@
 //!   namespace then `rows::prefix_in` word first; identifier-like names, many sharing a prefix
 //!   (`from_`, `try_`, `into_`), at 16, 128 and 2048 bindings.
 
+#![forbid(unsafe_code)]
+
 use std::cmp::Ordering;
 use std::hint::black_box;
 use std::time::Instant;
@@ -27,7 +29,7 @@ use blaze_format_core::rows;
 
 /// SplitMix64's `i`th output from `start`.
 fn mix(start: u64, i: u64) -> u64 {
-    let mut z = start.wrapping_add((i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut z = start.wrapping_add(i.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
@@ -51,21 +53,24 @@ fn keys(n: usize, seed: u64) -> Vec<[u8; 32]> {
 
 /// Rows of `width` bytes, each `key` first and filler after.
 fn rows_of(keys: &[[u8; 32]], width: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(keys.len() * width);
+    assert!(width >= 32, "each row holds a 32-byte key");
+    let mut out = Vec::with_capacity(keys.len().checked_mul(width).expect("row table too large"));
     for key in keys {
         out.extend_from_slice(key);
-        out.resize(out.len() + width - 32, 0x5a);
+        out.resize(out.len() + (width - 32), 0x5a);
     }
     out
 }
 
 /// The keys in a shuffled order, `count` of them (repeating).
 fn sought(keys: &[[u8; 32]], count: usize, seed: u64) -> Vec<[u8; 32]> {
+    assert!(!keys.is_empty(), "held-key queries need a nonempty table");
     (0..count as u64).map(|i| keys[(mix(seed ^ 0xabcd, i) % keys.len() as u64) as usize]).collect()
 }
 
 /// ns a call of `f` over `queries`, best of five rounds.
 fn ns_a_call<Q>(queries: &[Q], mut f: impl FnMut(&Q) -> usize) -> f64 {
+    assert!(!queries.is_empty(), "timing requires at least one query");
     let mut best = f64::MAX;
     for _ in 0..5 {
         let start = Instant::now();
@@ -74,7 +79,9 @@ fn ns_a_call<Q>(queries: &[Q], mut f: impl FnMut(&Q) -> usize) -> f64 {
             sum = sum.wrapping_add(f(black_box(query)));
         }
         black_box(sum);
-        best = best.min(start.elapsed().as_nanos() as f64 / queries.len() as f64);
+        let elapsed = start.elapsed().as_nanos();
+        assert!(elapsed > 0, "query batch took less than one clock tick");
+        best = best.min(elapsed as f64 / queries.len() as f64);
     }
     best
 }
@@ -100,6 +107,7 @@ fn find_by_halving(bytes: &[u8], width: usize, count: usize, key: &[u8; 32]) -> 
 /// before the prefix-first compare, kept here to be measured against.
 fn seek_whole_compare(rows: &[u8], width: usize, key: &[u8]) -> Result<usize, usize> {
     const FENCE: usize = 16;
+    debug_assert!(width > 0 && key.len() <= width && rows.len() % width == 0);
     let n = rows.len() / width;
     let key_of = |i: usize| &rows[i * width..i * width + key.len()];
     let want = rows::prefix(key);
@@ -124,7 +132,7 @@ fn seek_whole_compare(rows: &[u8], width: usize, key: &[u8]) -> Result<usize, us
             guesses += 1;
             match moved {
                 Some(Ordering::Less) => lo + FENCE,
-                _ => hi - 1 - FENCE,
+                Some(Ordering::Greater) | Some(Ordering::Equal) | None => hi - 1 - FENCE,
             }
         } else {
             lo + (hi - lo) / 2
@@ -171,8 +179,10 @@ fn names(n: usize, seed: u64) -> Names {
     let mut strings = String::new();
     let mut rows = Vec::with_capacity(drawn.len());
     for (ns, name) in &drawn {
-        rows.push((*ns, strings.len() as u32, name.len() as u32));
+        let at = u32::try_from(strings.len()).expect("name offset exceeds u32");
         strings.push_str(name);
+        let end = u32::try_from(strings.len()).expect("name table exceeds u32");
+        rows.push((*ns, at, end - at));
     }
     Names { strings, rows }
 }

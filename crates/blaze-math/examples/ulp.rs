@@ -3,7 +3,8 @@
 //! every run draws the same points). The platform is not the reference of truth (its libm has
 //! its own error), so a difference here of the stated bound plus the platform's (glibc and
 //! Apple's libm are under 1 ulp for these) is expected; anything larger is a bug to look at.
-//! Run with `cargo run --release -p blaze-math --example ulp`.
+
+#![forbid(unsafe_code)]
 
 use blaze_math::ulp_distance;
 
@@ -20,6 +21,7 @@ impl Draw {
 
     /// Uniform in `lo..hi`.
     fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
+        // The high 53 bits and the power-of-two denominator are exact in f64.
         let u = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
         lo + (hi - lo) * u
     }

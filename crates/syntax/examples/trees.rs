@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
@@ -19,27 +20,30 @@ use self::counting::{Counting, HELD};
 
 /// The bytes held, counted by an allocator over the system's: implementing `GlobalAlloc` is
 /// unsafe, and only this module does.
-#[allow(unsafe_code)]
 mod counting {
     use std::{
         alloc::{GlobalAlloc, Layout, System},
-        sync::atomic::{AtomicIsize, Ordering},
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     pub(super) struct Counting;
 
-    pub(super) static HELD: AtomicIsize = AtomicIsize::new(0);
+    pub(super) static HELD: AtomicUsize = AtomicUsize::new(0);
 
-    // SAFETY: every call is passed on to the system's allocator, which is what holds the memory.
+    #[expect(unsafe_code, reason = "GlobalAlloc requires unsafe forwarding to System for live-byte accounting")]
+    // SAFETY: all requests go to System unchanged. Atomic accounting cannot allocate or unwind.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            HELD.fetch_add(layout.size() as isize, Ordering::Relaxed);
             // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract (a non-zero-sized
             // `layout`), which is `System`'s too.
-            unsafe { System.alloc(layout) }
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                HELD.fetch_add(layout.size(), Ordering::Relaxed);
+            }
+            ptr
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            HELD.fetch_sub(layout.size() as isize, Ordering::Relaxed);
+            HELD.fetch_sub(layout.size(), Ordering::Relaxed);
             // SAFETY: `ptr` came from `alloc` above with `layout`, which is `System.alloc`'s, so
             // it is `System`'s to free with that layout.
             unsafe { System.dealloc(ptr, layout) }
@@ -50,18 +54,23 @@ mod counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let mut dirs = blaze_mem::scratch::Scratch::new();
     let dirs = dirs.take();
+    let mut visited = HashSet::from([dir.canonicalize()?]);
     dirs.push(dir.to_path_buf());
     while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let entries = std::fs::read_dir(&dir)?;
         let start = dirs.len();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|it| it == "rs") {
+            let metadata = std::fs::metadata(&path)?;
+            if metadata.is_dir() {
+                if visited.insert(path.canonicalize()?) {
+                    dirs.push(path);
+                }
+            } else if metadata.is_file() && path.extension().is_some_and(|it| it == "rs") {
                 out.push(path);
             }
         }
@@ -69,20 +78,21 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             tail.reverse();
         }
     }
+    Ok(())
 }
 
 struct Measured {
     parsed: Duration,
-    held: isize,
+    held: i128,
     walked: Duration,
-    held_walked: isize,
+    held_walked: i128,
     nodes: Duration,
     found: Duration,
     elements: usize,
 }
 
 fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
-    let before = HELD.load(Ordering::Relaxed);
+    let before = HELD.load(Ordering::Relaxed) as i128;
     let start = Instant::now();
     let parses: Vec<_> = texts
         .iter()
@@ -92,7 +102,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
         })
         .collect();
     let parsed = start.elapsed();
-    let held = HELD.load(Ordering::Relaxed) - before;
+    let held = HELD.load(Ordering::Relaxed) as i128 - before;
     let start = Instant::now();
     let mut elements = 0;
     for parse in &parses {
@@ -104,7 +114,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
         }
     }
     let walked = start.elapsed();
-    let held_walked = HELD.load(Ordering::Relaxed) - before;
+    let held_walked = HELD.load(Ordering::Relaxed) as i128 - before;
     let start = Instant::now();
     let mut ptrs = Vec::new();
     for parse in &parses {
@@ -131,19 +141,19 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     Measured { parsed, held, walked, held_walked, nodes, found, elements }
 }
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let mut paths = Vec::new();
     for dir in std::env::args().skip(1) {
-        files(Path::new(&dir), &mut paths);
+        files(Path::new(&dir), &mut paths)?;
     }
     let texts: Vec<Arc<str>> =
-        paths.iter().filter_map(|it| std::fs::read_to_string(it).ok()).map(Arc::from).collect();
+        paths.iter().map(|it| std::fs::read_to_string(it).map(Arc::from)).collect::<std::io::Result<_>>()?;
     let bytes: usize = texts.iter().map(|it| it.len()).sum();
     let full = measure(&texts, false);
     let outline = measure(&texts, true);
     assert_eq!(full.elements, outline.elements, "the trees have the same elements");
     let ms = |it: Duration| it.as_secs_f64() * 1e3;
-    let mb = |it: isize| it as f64 / (1 << 20) as f64;
+    let mb = |it: i128| it as f64 / (1 << 20) as f64;
     println!(
         "{} files, {:.1} MB of text, {} nodes and tokens",
         texts.len(),
@@ -162,4 +172,5 @@ fn main() {
             ms(it.found)
         );
     }
+    Ok(())
 }

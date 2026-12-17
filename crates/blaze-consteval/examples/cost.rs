@@ -11,6 +11,7 @@
 //!
 //! `COST_ONLY=<name>`: that row alone, run 20 times longer (for a profiler to attach).
 
+#![forbid(unsafe_code)]
 #![feature(macro_attr)]
 
 use core::time::Duration;
@@ -70,13 +71,13 @@ struct Unit {
 }
 
 impl Unit {
-    fn new(alloc: Alloc<'static>) -> Unit {
-        Unit {
+    fn new(alloc: Alloc<'static>) -> Result<Unit, Error> {
+        Ok(Unit {
             ground: PortableTys::new_in(alloc),
             layout: Layouts::new_in(alloc),
             codes: Codes::new_in(alloc),
-            frame: Frame::new(Tag::Mir).expect("a frame"),
-        }
+            frame: Frame::new(Tag::Mir)?,
+        })
     }
 }
 
@@ -115,7 +116,7 @@ fn main(cx: &Cx, out: Out, clock: Clock, heap: Heap, env: Env) -> Result<(), Err
     let max = w.key("MAX");
     let code = blaze_consteval::ConstWorld::code_id(&w, max);
     let n = 200_000u32;
-    let mut frame = Frame::new(Tag::Mir).expect("a frame");
+    let mut frame = Frame::new(Tag::Mir)?;
     let t = clock.now();
     let mut sink = 0u8;
     for _ in 0..n {
@@ -130,7 +131,7 @@ fn main(cx: &Cx, out: Out, clock: Clock, heap: Heap, env: Env) -> Result<(), Err
     out.line(cx, format_args!("{:<10} {:>8} {:>12} {:>10} {:>10} {:>8}", "constant", "steps", "evals/s", "ns/eval", "floor ns", "ratio"))?;
     let mut total = 0.0;
     let mut count = 0;
-    let mut unit = Unit::new(heap.alloc());
+    let mut unit = Unit::new(heap.alloc())?;
     let only = env.get(&VarName::new("COST_ONLY")?)?;
     for name in ["MAX", "MASK", "LEN", "DEFAULT", "POW", "LVL", "CRC"] {
         if only.is_some_and(|o| o != name) {
@@ -143,13 +144,16 @@ fn main(cx: &Cx, out: Out, clock: Clock, heap: Heap, env: Env) -> Result<(), Err
         for _ in 0..iters {
             assert!(eval(&w, &mut unit, item, Limits::DEFAULT));
         }
-        let ns = since(&clock, t).as_nanos() as f64 / f64::from(iters);
+        let ns = since(&clock, t).as_nanos().max(1) as f64 / f64::from(iters);
         // Both are paid, one after the other: the floor is their sum (until 2026-11-16 it was
         // the larger of the two, which flattered constants of a few steps).
         let floor = key_ns + s as f64 * STEP_FLOOR_NS;
         total += 1e9 / ns;
         count += 1;
         out.line(cx, format_args!("{name:<10} {s:>8} {:>12.0} {ns:>10.0} {floor:>10.0} {:>7.1}x", 1e9 / ns, ns / floor))?;
+    }
+    if count == 0 {
+        return Err(Error::new("COST_ONLY did not match a benchmark constant"));
     }
     out.line(cx, format_args!("mean evaluations per second {:.0}", total / f64::from(count)))?;
     Ok(())

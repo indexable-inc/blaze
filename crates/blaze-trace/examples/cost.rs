@@ -10,8 +10,6 @@
 //! (`cntvct_el0` on arm64, `rdtsc` on x86-64). A span is two entries: one at enter, one at
 //! exit. The floor line times that alone: two counter reads and two slot writes.
 
-#![feature(allocator_api)]
-
 use std::{
     hint::black_box,
     sync::{Arc, Barrier, atomic::AtomicU64},
@@ -25,7 +23,7 @@ const SPANS: u64 = 2_000_000;
 /// One edge of a span written straight into the thread's ring: the floor.
 #[inline(always)]
 fn edge(site: u64, began: bool) {
-    black_box(record::emit([0x80 | u64::from(began) | site << 32, record::counter(), site]));
+    let _ = black_box(record::emit([0x80 | u64::from(began) | site << 32, record::counter(), site]));
 }
 
 #[derive(Clone, Copy)]
@@ -162,7 +160,7 @@ static HEAD: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
 fn slot(i: u64) -> &'static [AtomicU64] {
-    let at = (i as usize & 4095) * 4;
+    let at = usize::try_from(i & 4095).expect("12-bit slot index") * 4;
     &black_box(&SLOTS)[at..at + 4]
 }
 
@@ -194,7 +192,7 @@ fn ladder_on(lines: &mut Vec<(&'static str, f64)>) {
             let s = slot(i);
             s[0].store(i << 1 | 1, Relaxed);
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: a barrier only.
+            // SAFETY: AArch64 DMB ISHST orders stores without touching registers, flags or stack.
             unsafe {
                 core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
             }
@@ -205,12 +203,12 @@ fn ladder_on(lines: &mut Vec<(&'static str, f64)>) {
         }),
     ));
     lines.push((
-        "(g4) + the head Release (the protocol)",
+        "(g4) + the head Release",
         per(|i| {
             let s = slot(i);
             s[0].store(i << 1 | 1, Relaxed);
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: a barrier only.
+            // SAFETY: AArch64 DMB ISHST orders stores without touching registers, flags or stack.
             unsafe {
                 core::arch::asm!("dmb ishst", options(nostack, preserves_flags));
             }
@@ -222,7 +220,7 @@ fn ladder_on(lines: &mut Vec<(&'static str, f64)>) {
         }),
     ));
     lines.push((
-        "(g5) the protocol, no barrier",
+        "(g5) the same stores, no barrier",
         per(|i| {
             let s = slot(i);
             s[0].store(i << 1 | 1, Relaxed);
@@ -233,19 +231,19 @@ fn ladder_on(lines: &mut Vec<(&'static str, f64)>) {
             HEAD.store(i + 1, Release);
         }),
     ));
-    lines.push(("(g) one slot write, barrier, no counter", per(|i| _ = black_box(record::emit([0x80, i, i])))));
+    lines.push(("(g) one ring write, no counter", per(|i| _ = black_box(record::emit([0x80, i, i])))));
     lines.push((
         "(h) two slot writes",
         per(|i| {
-            black_box(record::emit([0x80, i, i]));
-            black_box(record::emit([0x81, i, i]));
+            let _ = black_box(record::emit([0x80, i, i]));
+            let _ = black_box(record::emit([0x81, i, i]));
         }),
     ));
     lines.push((
         "(h2) two slot writes, two counter reads",
         per(|i| {
-            black_box(record::emit([0x80, record::counter(), i]));
-            black_box(record::emit([0x81, record::counter(), i]));
+            let _ = black_box(record::emit([0x80, record::counter(), i]));
+            let _ = black_box(record::emit([0x81, record::counter(), i]));
         }),
     ));
     lines.push((

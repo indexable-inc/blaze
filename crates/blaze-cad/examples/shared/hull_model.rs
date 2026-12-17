@@ -2,8 +2,6 @@
 //! with a rounded hatch opening, and the hatch cover in the opening. Millimetres throughout;
 //! `z` up, the keel along `x`, the deck's underside at `z = 0`.
 
-#![allow(dead_code, reason = "each example uses a different part of the shared model")]
-
 use blaze_cad::prelude::*;
 
 pub(crate) const LENGTH: f64 = 600.0;
@@ -17,13 +15,12 @@ pub(crate) const DECK: f64 = 12.0;
 pub(crate) const OPENING: [f64; 2] = [300.0, 200.0];
 pub(crate) const OPENING_CORNER: f64 = 25.0;
 
-/// The parts at their own levels (the wall check needs an exact inside) and the cover's id.
+/// The parts at their own levels (the wall check needs an exact inside).
 pub(crate) struct Hull {
     pub(crate) skin: Part<Inside>,
     pub(crate) frames: Part<Inside>,
     pub(crate) deck: Part<Inside>,
     pub(crate) cover: Part<Exact>,
-    pub(crate) cover_id: PartId,
 }
 
 fn mm(x: f64) -> Length {
@@ -35,7 +32,7 @@ fn up(z: f64) -> Placement {
 }
 
 /// The hull section, its cover `gap` millimetres in from the opening on every side.
-pub(crate) fn build(model: &mut Model<'_>, gap: f64) -> Result<Hull, ModelError> {
+pub(crate) fn build(model: &mut Model<'_>, gap: f64) -> Result<(Hull, PartId), ModelError> {
     let g = model.graph();
     let along_x = Placement::rotation(Axis::Y, Angle::degrees(90.0));
     // Everything under the deck: a box, so the cuts keep each part exact inside.
@@ -83,7 +80,7 @@ pub(crate) fn build(model: &mut Model<'_>, gap: f64) -> Result<Hull, ModelError>
     let (_, frames) = model.add(PartOpts { solid: frames, name: "frames" })?;
     let (_, deck) = model.add(PartOpts { solid: deck, name: "deck" })?;
     let (cover_id, cover) = model.add(PartOpts { solid: cover, name: "hatch cover" })?;
-    Ok(Hull { skin, frames, deck, cover, cover_id })
+    Ok((Hull { skin, frames, deck, cover }, cover_id))
 }
 
 /// A box the whole section must fit in (for transport): 800 x 800 x 500 mm.

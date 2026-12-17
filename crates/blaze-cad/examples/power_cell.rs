@@ -36,6 +36,7 @@
 //! Run:
 //!   cargo +nightly-2026-10-27 run --release -p blaze-cad --example power_cell -- target/power_cell
 
+#![forbid(unsafe_code)]
 #![feature(default_field_values)]
 
 use std::path::PathBuf;
@@ -90,7 +91,7 @@ fn build_power_cell<'a>(
     alloc: blaze_own::Alloc<'a>,
     shoulder_flare_mm: f64,
     bake_size: u32,
-) -> BuiltPowerCell<'a> {
+) -> Result<BuiltPowerCell<'a>, String> {
     let mut model = Model::new(ModelOpts { alloc, .. });
 
     // 1. Rail-guided C2 lofted housing (130 mm tall along Z, flared shoulder around Z = +20..+45 mm).
@@ -104,7 +105,7 @@ fn build_power_cell<'a>(
             },
             name: Some("cell_section"),
         })
-        .expect("cell profile");
+        .map_err(|err| format!("cell profile: {err:?}"))?;
 
     let stations = [
         GuidedStation { z: Length::mm(-65.0), profile: base_prof, .. },
@@ -135,18 +136,18 @@ fn build_power_cell<'a>(
             name: Some("power_cell_shell"),
             ..
         })
-        .expect("guided loft");
+        .map_err(|err| format!("guided loft: {err:?}"))?;
 
     // 2. Selective variable-radius recess notch on the upper side shoulder (tapered fillet along Z,
     //    crisp elsewhere).
     let notch = model
         .graph()
         .cuboid(BoxOpts { size: mm3(18.0, 26.0, 32.0), round: Length::mm(2.0), .. })
-        .expect("notch");
+        .map_err(|err| format!("notch: {err:?}"))?;
     let notch = model
         .graph()
         .place(notch, Placement::shift(Length::mm(35.0 + shoulder_flare_mm * 0.4), Length::ZERO, Length::mm(18.0)))
-        .expect("place notch");
+        .map_err(|err| format!("place notch: {err:?}"))?;
     let shell_shaped = model
         .graph()
         .variable_round_difference(
@@ -167,11 +168,11 @@ fn build_power_cell<'a>(
                 name: Some("shoulder_relief_fillet"),
             },
         )
-        .expect("variable round difference");
+        .map_err(|err| format!("variable round difference: {err:?}"))?;
 
     // Compile live shell tape to resolve parametric surface regions!
     let shell_tape = compile(model.graph_ref(), shell_shaped.id(), blaze_cad_field::CompileOpts { alloc, .. })
-        .expect("compile shell");
+        .map_err(|err| format!("compile shell: {err:?}"))?;
     let bounds = shell_tape.aabb();
 
     // 3. Resolve stable named surface regions on the live curved shell.
@@ -193,9 +194,12 @@ fn build_power_cell<'a>(
         up_hint: [0.0, 0.0, 1.0],
         ..
     });
-    let outer_frame = resolve_region(&shell_tape, &outer_reg, alloc).expect("resolve cell.outer_face");
-    let shoulder_frame = resolve_region(&shell_tape, &shoulder_reg, alloc).expect("resolve cell.shoulder");
-    let grip_frame = resolve_region(&shell_tape, &grip_reg, alloc).expect("resolve cell.grip_patch");
+    let outer_frame = resolve_region(&shell_tape, &outer_reg, alloc)
+        .map_err(|err| format!("resolve cell.outer_face: {err:?}"))?;
+    let shoulder_frame = resolve_region(&shell_tape, &shoulder_reg, alloc)
+        .map_err(|err| format!("resolve cell.shoulder: {err:?}"))?;
+    let grip_frame = resolve_region(&shell_tape, &grip_reg, alloc)
+        .map_err(|err| format!("resolve cell.grip_patch: {err:?}"))?;
 
     // 4. Derive a flush cover, recessed pocket, perimeter gap, and retaining lip from ONE outline.
     let panel_outline = Profile::RoundedRect {
@@ -218,7 +222,7 @@ fn build_power_cell<'a>(
             ..
         },
     )
-    .expect("derive panel");
+    .map_err(|err| format!("derive panel: {err:?}"))?;
 
     // 5. Draw a compound curve on the curved front shell and sweep a tapered groove along it.
     let groove_pts = [
@@ -233,7 +237,7 @@ fn build_power_cell<'a>(
         &groove_pts,
         ProjectCurveOpts { samples_per_segment: 4, alloc, scratch: alloc, .. },
     )
-    .expect("project groove curve");
+    .map_err(|err| format!("project groove curve: {err:?}"))?;
     let groove_feat = sweep_on_surface(
         model.graph(),
         &groove_curve,
@@ -246,11 +250,11 @@ fn build_power_cell<'a>(
             ..
         },
     )
-    .expect("sweep groove");
+    .map_err(|err| format!("sweep groove: {err:?}"))?;
     let host_with_groove = model
         .graph()
         .difference(derived.host_with_pocket, groove_feat.solid)
-        .expect("cut groove");
+        .map_err(|err| format!("cut groove: {err:?}"))?;
 
     // 6. Fit bounded grip ribs onto the tapered side grip patch with clean border margin.
     let grip_pts = [
@@ -280,18 +284,21 @@ fn build_power_cell<'a>(
             ..
         },
     )
-    .expect("fill grip ribs");
-    let final_housing = model.graph().union(host_with_groove, grip_pattern.solid).expect("add grip ribs");
+    .map_err(|err| format!("fill grip ribs: {err:?}"))?;
+    let final_housing = model.graph().union(host_with_groove, grip_pattern.solid)
+        .map_err(|err| format!("add grip ribs: {err:?}"))?;
 
-    let (housing_id, _) = model.add(PartOpts { solid: final_housing, name: "housing" }).expect("add housing");
-    model.set_material(housing_id, MaterialRole(0)).expect("housing mat");
-    let (cover_id, _) = model.add(PartOpts { solid: derived.flush_cover, name: "flush_cover" }).expect("add cover");
-    model.set_material(cover_id, MaterialRole(2)).expect("cover mat");
+    let (housing_id, _) = model.add(PartOpts { solid: final_housing, name: "housing" })
+        .map_err(|err| format!("add housing: {err:?}"))?;
+    model.set_material(housing_id, MaterialRole(0)).map_err(|err| format!("housing mat: {err:?}"))?;
+    let (cover_id, _) = model.add(PartOpts { solid: derived.flush_cover, name: "flush_cover" })
+        .map_err(|err| format!("add cover: {err:?}"))?;
+    model.set_material(cover_id, MaterialRole(2)).map_err(|err| format!("cover mat: {err:?}"))?;
 
     // Verify cover sits inside the derived pocket with ZERO interference!
     let clearance = model
         .no_interference(InterferenceOpts { clearance: Length::mm(0.2), scratch: alloc, .. })
-        .expect("check cover clearance");
+        .map_err(|err| format!("check cover clearance: {err:?}"))?;
     let interference_passed = clearance.verdict.passed();
 
     // 7. Multi-material regions on the single continuous housing shell (ceramic exterior, graphite
@@ -392,23 +399,28 @@ fn build_power_cell<'a>(
         },
         None,
     )
-    .expect("build power cell asset");
+    .map_err(|err| format!("build power cell asset: {err:?}"))?;
 
     // 12. Camera-aware fidelity check on the housing across Aiming, Carried, and Inspect views.
-    let rig = GameCameraRig::standard_views(&bounds, 480, 480, alloc).expect("camera rig");
-    let cam_list = [rig[0].1, rig[1].1, rig[2].1];
+    let rig = GameCameraRig::standard_views(&bounds, 480, 480, alloc)
+        .map_err(|err| format!("camera rig: {err:?}"))?;
+    let [aiming, carried, inspect, ..] = rig.as_slice() else {
+        return Err("camera rig missing gameplay views".into());
+    };
+    let cam_list = [aiming.1, carried.1, inspect.1];
+    let housing = asset.parts.as_slice().first().ok_or("missing housing")?;
     let seams = [SeamSpec::new("service_bay_seam", derived.seam_feature.region, Length::mm(1.2), Length::mm(3.0))];
     let decal_specs = [DecalSpec::new(
         "stencil_07",
         shoulder_frame.origin,
         shoulder_frame.normal,
         Length::mm(2.4),
-        asset.parts[0].texels_per_metre,
+        housing.texels_per_metre,
     )];
-    let housing_view = asset.parts[0].mesh.view();
+    let housing_view = housing.mesh.view();
     let camera_report = check_camera_fidelity(
         &shell_tape,
-        &asset.parts[0].placement,
+        &housing.placement,
         &[housing_view],
         CameraFidelityOpts {
             cameras: &cam_list,
@@ -420,26 +432,29 @@ fn build_power_cell<'a>(
             ..
         },
     )
-    .expect("camera fidelity");
+    .map_err(|err| format!("camera fidelity: {err:?}"))?;
 
-    BuiltPowerCell { asset, outer_frame, shoulder_frame, bounds, interference_passed, camera_report }
+    Ok(BuiltPowerCell { asset, outer_frame, shoulder_frame, bounds, interference_passed, camera_report })
 }
 
-fn main() {
-    let out_dir = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "target/power_cell".into()));
-    std::fs::create_dir_all(&out_dir).expect("create output dir");
+fn main() -> Result<(), String> {
+    let out_dir = PathBuf::from(std::env::args_os().nth(1).unwrap_or_else(|| "target/power_cell".into()));
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|err| format!("create output dir: {err}"))?;
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
 
     let t0 = Instant::now();
-    let rev1 = build_power_cell(alloc, 4.0, 512);
+    let rev1 = build_power_cell(alloc, 4.0, 512)?;
     let rev1_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
-    let rev2 = build_power_cell(alloc, 11.0, 512);
+    let rev2 = build_power_cell(alloc, 11.0, 512)?;
     let rev2_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
+    let housing1 = rev1.asset.parts.as_slice().first().ok_or("missing first revision housing")?;
+    let housing2 = rev2.asset.parts.as_slice().first().ok_or("missing second revision housing")?;
     println!("=== POWER CELL REV 1 (shoulder flare = 4.0 mm) [{rev1_ms:.0} ms] ===");
     println!("  cell.outer_face:  origin=({:.1}, {:.1}, {:.1}) mm  normal=({:.3}, {:.3}, {:.3})",
         rev1.outer_frame.origin.x * 1e3, rev1.outer_frame.origin.y * 1e3, rev1.outer_frame.origin.z * 1e3,
@@ -448,7 +463,7 @@ fn main() {
         rev1.shoulder_frame.origin.x * 1e3, rev1.shoulder_frame.origin.y * 1e3, rev1.shoulder_frame.origin.z * 1e3,
         rev1.shoulder_frame.normal.x, rev1.shoulder_frame.normal.y, rev1.shoulder_frame.normal.z);
     println!("  cover clearance:  {}", if rev1.interference_passed { "PASS (0.2 mm)" } else { "FAIL" });
-    println!("  decal texels:     {}", rev1.asset.parts[0].baked.as_ref().map_or(0, |b| b.decal_texels));
+    println!("  decal texels:     {}", housing1.baked.as_ref().map_or(0, |b| b.decal_texels));
     println!("{}", Shown(&rev1.asset.report));
     println!("{}", Shown(&rev1.camera_report));
 
@@ -460,27 +475,36 @@ fn main() {
         rev2.shoulder_frame.origin.x * 1e3, rev2.shoulder_frame.origin.y * 1e3, rev2.shoulder_frame.origin.z * 1e3,
         rev2.shoulder_frame.normal.x, rev2.shoulder_frame.normal.y, rev2.shoulder_frame.normal.z);
     println!("  cover clearance:  {}", if rev2.interference_passed { "PASS (0.2 mm)" } else { "FAIL" });
-    println!("  decal texels:     {}", rev2.asset.parts[0].baked.as_ref().map_or(0, |b| b.decal_texels));
+    println!("  decal texels:     {}", housing2.baked.as_ref().map_or(0, |b| b.decal_texels));
     println!("{}", Shown(&rev2.asset.report));
 
     // Write exported GLBs and baked texture maps.
-    std::fs::write(out_dir.join("power_cell_v1.glb"), &rev1.asset.glb[..]).expect("write v1 glb");
-    std::fs::write(out_dir.join("power_cell_v2.glb"), &rev2.asset.glb[..]).expect("write v2 glb");
-    if let Some(ref baked) = rev2.asset.parts[0].baked {
-        std::fs::write(out_dir.join("housing_base_colour.png"), &baked.base_colour.png[..]).expect("write base");
-        std::fs::write(out_dir.join("housing_metallic_roughness.png"), &baked.metallic_roughness.png[..]).expect("write mr");
-        std::fs::write(out_dir.join("housing_normal.png"), &baked.normal.png[..]).expect("write normal");
+    std::fs::write(out_dir.join("power_cell_v1.glb"), &rev1.asset.glb[..])
+        .map_err(|err| format!("write v1 glb: {err}"))?;
+    std::fs::write(out_dir.join("power_cell_v2.glb"), &rev2.asset.glb[..])
+        .map_err(|err| format!("write v2 glb: {err}"))?;
+    if let Some(ref baked) = housing2.baked {
+        std::fs::write(out_dir.join("housing_base_colour.png"), &baked.base_colour.png[..])
+            .map_err(|err| format!("write base: {err}"))?;
+        std::fs::write(out_dir.join("housing_metallic_roughness.png"), &baked.metallic_roughness.png[..])
+            .map_err(|err| format!("write mr: {err}"))?;
+        std::fs::write(out_dir.join("housing_normal.png"), &baked.normal.png[..])
+            .map_err(|err| format!("write normal: {err}"))?;
     }
 
     // 13 & 14. Render actual GLB bytes from saved game cameras (Aiming, Carried, Inspect, Zebra)
     //          and compose side-by-side revision comparison!
     let union_bounds = rev1.bounds.union(&rev2.bounds);
-    let rig = GameCameraRig::standard_views(&union_bounds, 360, 360, alloc).expect("rig");
+    let rig = GameCameraRig::standard_views(&union_bounds, 360, 360, alloc)
+        .map_err(|err| format!("rig: {err:?}"))?;
+    let [aiming, carried, inspect, _, _, zebra, ..] = rig.as_slice() else {
+        return Err("camera rig missing inspection views".into());
+    };
     let chosen = [
-        (Some(rig[0].0), rig[0].1), // Aiming
-        (Some(rig[1].0), rig[1].1), // Carried
-        (Some(rig[2].0), rig[2].1), // Inspect
-        (Some(rig[5].0), rig[5].1), // ZebraInspect
+        (Some(aiming.0), aiming.1), // Aiming
+        (Some(carried.0), carried.1), // Carried
+        (Some(inspect.0), inspect.1), // Inspect
+        (Some(zebra.0), zebra.1), // ZebraInspect
     ];
     let preview_opts = GlbPreviewOpts {
         supersample: 2,
@@ -489,17 +513,16 @@ fn main() {
         scratch: alloc,
         ..
     };
-    let rendered_v2 = render_glb_views(&rev2.asset.glb, &chosen, preview_opts).expect("render v2 glb views");
+    let rendered_v2 = render_glb_views(&rev2.asset.glb, &chosen, preview_opts)
+        .map_err(|err| format!("render v2 glb views: {err:?}"))?;
     std::fs::write(out_dir.join("power_cell_v2_contact_sheet.png"), &rendered_v2.contact_sheet_png[..])
-        .expect("write contact sheet");
+        .map_err(|err| format!("write contact sheet: {err}"))?;
 
-    let cmp_views = [
-        (Some(rig[2].0), rig[2].1), // Inspect
-        (Some(rig[5].0), rig[5].1), // ZebraInspect
-    ];
+    let cmp_views = [chosen[2], chosen[3]];
     let compared = compare_glb_revisions(&rev1.asset.glb, &rev2.asset.glb, &cmp_views, preview_opts)
-        .expect("compare revisions");
-    std::fs::write(out_dir.join("power_cell_v1_vs_v2.png"), &compared.sheet_png[..]).expect("write comparison");
+        .map_err(|err| format!("compare revisions: {err:?}"))?;
+    std::fs::write(out_dir.join("power_cell_v1_vs_v2.png"), &compared.sheet_png[..])
+        .map_err(|err| format!("write comparison: {err}"))?;
 
     for v in compared.views.iter() {
         println!(
@@ -516,7 +539,7 @@ fn main() {
         .asset
         .preview(
             &MATERIALS,
-            rig[2].1.view,
+            inspect.1.view,
             MeshPictureOpts {
                 alloc,
                 scratch: alloc,
@@ -528,11 +551,13 @@ fn main() {
                 ..
             },
         )
-        .expect("direct preview");
+        .map_err(|err| format!("direct preview: {err:?}"))?;
     let png = direct
         .png(PngOpts { level: blaze_deflate::Level::Fast, limits: blaze_cad_out::Limits::SHIPPED, alloc, scratch: alloc })
-        .expect("encode direct png");
-    std::fs::write(out_dir.join("power_cell_v2_direct.png"), &png[..]).expect("write direct");
+        .map_err(|err| format!("encode direct png: {err:?}"))?;
+    std::fs::write(out_dir.join("power_cell_v2_direct.png"), &png[..])
+        .map_err(|err| format!("write direct: {err}"))?;
 
     println!("wrote artifacts to {}", out_dir.display());
+    Ok(())
 }

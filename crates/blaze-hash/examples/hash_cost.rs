@@ -32,8 +32,8 @@ use blaze_hash::{HashMap, PlainKey};
 #[repr(transparent)]
 struct Digest([u8; 32]);
 
-// SAFETY: a transparent wrapper of a plain array with derived `Eq`; lifetime-free, as a
-// specialization trait's impl must be.
+// SAFETY: transparent [u8; 32] has no padding, pointers or lifetimes. All bytes
+// are initialized, and derived Eq and Hash use exactly those bytes.
 unsafe impl PlainKey for Digest {
     const UNIFORM: bool = true;
 }
@@ -56,7 +56,7 @@ impl Key for u32 {
     const NAME: &'static str = "u32";
     const SEQUENTIAL: bool = true;
     fn make(word: u64) -> u32 {
-        word as u32
+        u32::try_from(word).expect("sequential benchmark keys fit in u32")
     }
 }
 
@@ -112,6 +112,7 @@ fn keys<K: Key>(n: usize) -> (Vec<K>, Vec<K>) {
 
 /// ns per call of `look`, over at least 10^7 calls in all.
 fn time(count: usize, mut look: impl FnMut(usize) -> bool) -> f64 {
+    assert!(count > 0, "a lookup pass needs keys");
     let rounds = (10_000_000 / count).max(1);
     let start = Instant::now();
     let mut found = 0usize;
@@ -133,7 +134,7 @@ fn measure<K>(held: &[K], missed: &[K], contains: impl Fn(&K) -> bool) -> (f64, 
 
 fn row<K: Key + Hash>(n: usize) {
     let (held, missed) = keys::<K>(n);
-    let values = || held.iter().enumerate().map(|(at, key)| (*key, at as u32));
+    let values = || held.iter().copied().zip(0u32..);
 
     let mut plain: HashMap<K, u32, Global> = HashMap::new_in(Global);
     plain.extend(values());
@@ -168,7 +169,8 @@ fn row<K: Key + Hash>(n: usize) {
 }
 
 /// The best of `ROUNDS` timings of `pass` over `count` lookups: ns per lookup.
-fn best_ns(count: usize, mut pass: impl FnMut() -> usize) -> f64 {
+fn best_ns<T>(count: usize, mut pass: impl FnMut() -> T) -> f64 {
+    assert!(count > 0, "a measurement needs lookups");
     const ROUNDS: usize = 7;
     let mut best = f64::INFINITY;
     for _ in 0..ROUNDS {
@@ -176,6 +178,7 @@ fn best_ns(count: usize, mut pass: impl FnMut() -> usize) -> f64 {
         black_box(pass());
         best = best.min(start.elapsed().as_nanos() as f64 / count as f64);
     }
+    assert!(best > 0.0, "measurement below clock resolution");
     best
 }
 
@@ -184,24 +187,26 @@ fn best_ns(count: usize, mut pass: impl FnMut() -> usize) -> f64 {
 /// loads with software prefetch 16 ahead (the throughput: the latency over the misses the
 /// core overlaps). The latter is the floor of a lookup that misses once.
 fn miss_costs(words: usize) -> (f64, f64) {
+    assert!(words > 0, "a chase needs at least one word");
     // Sattolo's shuffle: one cycle through every word, so the chase visits them all.
     let mut next: Vec<u64> = (0..words as u64).collect();
     let mut state = 0x5eed;
     for at in (1..words).rev() {
         state = splitmix(state);
-        let to = (state % at as u64) as usize;
+        let to = usize::try_from(state % at as u64).expect("index below at");
         next.swap(at, to);
     }
     let steps = 2_000_000;
     let latency = best_ns(steps, || {
         let mut at = 0usize;
         for _ in 0..steps {
-            at = next[at] as usize;
+            at = usize::try_from(next[at]).expect("permutation of word indices");
         }
         at
     });
-    let picks: Vec<usize> =
-        (0..1u64 << 20).map(|at| (splitmix(at ^ 0xfeed) % words as u64) as usize).collect();
+    let picks: Vec<usize> = (0..1u64 << 20)
+        .map(|at| usize::try_from(splitmix(at ^ 0xfeed) % words as u64).expect("index below words"))
+        .collect();
     let gather = best_ns(picks.len(), || {
         let mut sum = 0u64;
         for (at, &pick) in picks.iter().enumerate() {
@@ -210,7 +215,7 @@ fn miss_costs(words: usize) -> (f64, f64) {
             }
             sum = sum.wrapping_add(next[pick]);
         }
-        sum as usize
+        sum
     });
     (latency, gather)
 }
@@ -256,7 +261,7 @@ fn shape_one(shape: Shape, map: &HashMap<u64, u32, Global>, records: &[[u64; 4]]
         for &key in queries {
             sum = sum.wrapping_add(finish(shape, records, key, map.get(&key)));
         }
-        sum as usize
+        sum
     })
 }
 
@@ -282,7 +287,7 @@ fn shape_batched<const B: usize>(
                 sum = sum.wrapping_add(finish(shape, records, key, value));
             }
         }
-        sum as usize
+        sum
     })
 }
 
@@ -295,7 +300,7 @@ fn shape_batched<const B: usize>(
 fn batch_rows() {
     let (latency, gather) = miss_costs(1 << 25);
     let work_alone = best_ns(1 << 20, || {
-        (0..1u64 << 20).fold(0u64, |sum, at| sum.wrapping_add(work(black_box(at)))) as usize
+        (0..1u64 << 20).fold(0u64, |sum, at| sum.wrapping_add(work(black_box(at))))
     });
     println!(
         "a miss over 256 MB: {latency:.1} ns alone, {gather:.2} ns overlapped ({:.1} misses \
@@ -309,10 +314,15 @@ fn batch_rows() {
     for n in [1_000, 100_000, 10_000_000] {
         let (held, missed) = keys::<u64>(n);
         let mut map: HashMap<u64, u32, Global> = HashMap::with_capacity_in(n, Global);
-        map.extend(held.iter().enumerate().map(|(at, key)| (*key, at as u32)));
+        map.extend(held.iter().copied().zip(0u32..));
         let records: Vec<[u64; 4]> = (0..n as u64).map(|at| [at; 4]).collect();
         let pick = |from: &[u64], salt: u64| -> Vec<u64> {
-            (0..1u64 << 20).map(|at| from[(splitmix(at ^ salt) % n as u64) as usize]).collect()
+            (0..1u64 << 20)
+                .map(|at| {
+                    let index = usize::try_from(splitmix(at ^ salt) % n as u64).expect("index below n");
+                    from[index]
+                })
+                .collect()
         };
         let (hits, misses) = (pick(&held, 1), pick(&missed, 2));
         let rows = [
@@ -361,22 +371,26 @@ fn batch_rows() {
 fn owned_key_rows() {
     let names: Vec<String> = (0..100_000u64).map(|at| format!("name-{}", splitmix(at))).collect();
     let mut map: HashMap<String, u32, Global> = HashMap::new_in(Global);
-    map.extend(names.iter().enumerate().map(|(at, name)| (name.clone(), at as u32)));
-    let queries: Vec<&str> =
-        (0..1u64 << 20).map(|at| names[(splitmix(at ^ 4) % 100_000) as usize].as_str()).collect();
+    map.extend(names.iter().cloned().zip(0u32..));
+    let queries: Vec<&str> = (0..1u64 << 20)
+        .map(|at| {
+            let index = usize::try_from(splitmix(at ^ 4) % names.len() as u64).expect("name index");
+            names[index].as_str()
+        })
+        .collect();
     let borrowed = best_ns(queries.len(), || {
         let mut sum = 0u32;
         for &name in &queries {
             sum = sum.wrapping_add(*map.get_or_insert_with(name, |name| (name.to_owned(), 0)));
         }
-        sum as usize
+        sum
     });
     let owned = best_ns(queries.len(), || {
         let mut sum = 0u32;
         for &name in &queries {
             sum = sum.wrapping_add(*map.entry(name.to_owned()).or_insert(0));
         }
-        sum as usize
+        sum
     });
     println!(
         "\nhit on HashMap<String, u32> of 10^5 by &str: get_or_insert_with {borrowed:.2} ns, \
