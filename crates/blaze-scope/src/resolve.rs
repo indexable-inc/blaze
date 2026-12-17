@@ -4395,6 +4395,17 @@ impl RecordMacros<'_, '_> {
 }
 
 impl<'a, S> Base<'_, 'a, S> {
+    fn keep_declarative<'c, 'm>(
+        &self, cache: &'c Prepares<'_>, item: ItemKey, mac: MacroSrc<'m>, krate: CrateItemKey,
+        runner: Option<CrateItemKey>, edition: Edition, shape: CallShape,
+    ) -> Result<Kept<'c>, ExpandNote<'m>> {
+        if !self.library_keys.contains(&Some(krate)) {
+            return cache.keep_source(item, mac, krate, runner, edition, shape);
+        }
+        let def = definition_of_in(mac, krate, runner, edition, shape, cache.alloc())?;
+        Ok(cache.keep(item, def.with_library_macro(true)))
+    }
+
     fn own_macro(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
         #[cfg(feature = "records")]
         if let Some(records) = self.record_macros {
@@ -5429,7 +5440,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     } else if let Some(&why) = lex_failures.get(&def_key) {
                         WaveDefinition::Failed(why)
                     } else {
-                        match cache.keep_source(def_key, mac, def_krate, runner, def_edition, src.kind) {
+                        match self.base.keep_declarative(cache, def_key, mac, def_krate, runner, def_edition, src.kind) {
                             Ok(kept) => WaveDefinition::Declarative(kept),
                             Err(why) => {
                                 let why: &'a ExpandNote<'a> = self.base.bump.alloc_val(why);
@@ -7602,7 +7613,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         Some(kept) => kept,
         // Declarative definitions live in `run.prepares.alloc()` (which may be shared across all
         // crates in a stage, lifetime `'p: 'a`); non-declarative definitions stay in `home`.
-        None if declarative => match run.prepares.keep_source(def_key, mac, def_krate, runner, def_edition, src.kind) {
+        None if declarative => match base.keep_declarative(run.prepares, def_key, mac, def_krate, runner, def_edition, src.kind) {
             Ok(kept) => kept,
             Err(why) => {
                 note(why);

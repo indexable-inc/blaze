@@ -4,7 +4,7 @@
 //! scope backed by a compile-time invariant lifetime `'r`:
 //!
 //! - [`LexicalRegion<'r>`]: invariant-lifetime bump handle handing out [`Alloc`], [`Bump`],
-//!   [`FrameBox`], and typed frame allocations that cannot escape the closure.
+//!   [`ABox`], and typed frame allocations that cannot escape the closure.
 //! - [`with_region`]: runs a `for<'r>` closure over a [`Frame`], resetting and trimming committed
 //!   memory down to `keep_committed` on exit or panic unwind via [`Frame::reset_guard`].
 //! - [`with_nested_region`] & [`LexicalRegion::nested`]: exclusive sub-regions that roll back
@@ -14,7 +14,7 @@
 
 use core::{fmt, marker::PhantomData};
 
-use blaze_own::{Alloc, Bump, FrameBox};
+use blaze_own::{ABox, Alloc, Bump};
 
 use crate::frame::{Frame, Marker};
 
@@ -118,8 +118,8 @@ impl LexicalRegion<'_> {
     /// Boxes `value` with a region borrow on the owner itself. Dropping the
     /// box runs the destructor, and rollback reclaims its storage.
     #[inline]
-    pub fn boxed<'a, T: 'a>(&'a self, value: T) -> FrameBox<'a, T> {
-        FrameBox::new_in(&self.arena(), value)
+    pub fn boxed<'a, T: 'a>(&'a self, value: T) -> ABox<'a, T> {
+        ABox::new_in(value, self.alloc())
     }
 
     /// Bytes currently in use in the underlying frame.
@@ -268,7 +268,7 @@ mod tests {
         let drops = Cell::new(0);
         let mut frame = Frame::new(Tag::Other).expect("reserve test frame");
         with_region(&mut frame, 0, |region| {
-            let owner: blaze_own::FrameBox<'_, _> = region.boxed(CountDrop(&drops));
+            let owner: blaze_own::ABox<'_, _> = region.boxed(CountDrop(&drops));
             assert_eq!(drops.get(), 0);
             drop(owner);
             assert_eq!(drops.get(), 1);
