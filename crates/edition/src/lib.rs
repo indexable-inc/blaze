@@ -55,6 +55,40 @@ impl Edition {
     pub const LATEST: Edition = Edition::Edition2024;
     pub const CURRENT: Edition = Edition::Edition2024;
 
+    /// Rust syntax alone never opts in to Blaze safety. Use [`PackageEdition`] for
+    /// a manifest's policy, since Blaze editions also use Rust 2024 syntax.
+    pub const fn is_blaze_safe_by_default(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether crates default to `#![forbid(unsafe_code)]`.
+    pub const fn forbids_unsafe_by_default(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether production code denies `unwrap`, `expect`, `todo!`, `unimplemented!`,
+    /// `unreachable!`, `panic!`, unchecked indexing and narrowing `as` casts.
+    pub const fn denies_prod_panics(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether matches on finite enums must name every variant explicitly.
+    pub const fn denies_finite_enum_wildcards(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether observable or hashed output requires deterministic collection order.
+    pub const fn requires_deterministic_collections(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether wire parsers must bound allocation counts and recursion depth.
+    pub const fn enforces_bounded_wire_alloc(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
     /// Decode a syntax-context discriminant. Unknown values use the default
     /// edition so they cannot enable newer syntax.
     pub fn from_u32(u32: u32) -> Edition {
@@ -262,6 +296,39 @@ impl BlazeEdition {
         "view_types",
     ];
 
+    /// Whether this edition opts in to the safety defaults introduced in `blaze-2026.11`.
+    pub const fn is_blaze_safe_by_default(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// Whether crates default to `#![forbid(unsafe_code)]`.
+    pub const fn forbids_unsafe_by_default(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether production code denies `unwrap`, `expect`, `todo!`, `unimplemented!`,
+    /// `unreachable!`, `panic!`, unchecked indexing and narrowing `as` casts.
+    pub const fn denies_prod_panics(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether matches on finite enums must name every variant explicitly.
+    pub const fn denies_finite_enum_wildcards(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether observable or hashed output requires deterministic collection order.
+    pub const fn requires_deterministic_collections(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether wire parsers must bound allocation counts and recursion depth.
+    pub const fn enforces_bounded_wire_alloc(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
     /// Whether functions in this edition have closed (declared) effects by default.
     pub const fn closed_effects_by_default(self) -> bool {
         match self {
@@ -376,6 +443,40 @@ impl PackageEdition {
     /// Whether this package uses a Blaze edition.
     pub const fn is_blaze(self) -> bool {
         self.blaze.is_some()
+    }
+
+    /// Whether the package's resolved edition enables Blaze safety defaults.
+    pub const fn is_blaze_safe_by_default(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.is_blaze_safe_by_default(),
+            None => self.syntax.is_blaze_safe_by_default(),
+        }
+    }
+
+    /// Whether crates default to `#![forbid(unsafe_code)]`.
+    pub const fn forbids_unsafe_by_default(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether production code denies `unwrap`, `expect`, `todo!`, `unimplemented!`,
+    /// `unreachable!`, `panic!`, unchecked indexing and narrowing `as` casts.
+    pub const fn denies_prod_panics(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether matches on finite enums must name every variant explicitly.
+    pub const fn denies_finite_enum_wildcards(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether observable or hashed output requires deterministic collection order.
+    pub const fn requires_deterministic_collections(self) -> bool {
+        self.is_blaze_safe_by_default()
+    }
+
+    /// Whether wire parsers must bound allocation counts and recursion depth.
+    pub const fn enforces_bounded_wire_alloc(self) -> bool {
+        self.is_blaze_safe_by_default()
     }
 
     /// Whether the manifest must reject build scripts and proc-macro targets.
@@ -697,6 +798,58 @@ mod blaze_edition_tests {
         assert_eq!(BlazeEdition::NEXT, *BlazeEdition::ALL.last().unwrap());
         assert_eq!(BlazeEdition::Blaze2026_11.rust(), Edition::Edition2024);
         assert_eq!(BlazeEdition::Blaze2027.rust(), Edition::Edition2024);
+    }
+
+    #[test]
+    fn only_blaze_editions_enable_safety_defaults() {
+        const fn syntax_policy(edition: Edition) -> [bool; 6] {
+            [
+                edition.is_blaze_safe_by_default(),
+                edition.forbids_unsafe_by_default(),
+                edition.denies_prod_panics(),
+                edition.denies_finite_enum_wildcards(),
+                edition.requires_deterministic_collections(),
+                edition.enforces_bounded_wire_alloc(),
+            ]
+        }
+
+        const fn blaze_policy(edition: BlazeEdition) -> [bool; 6] {
+            [
+                edition.is_blaze_safe_by_default(),
+                edition.forbids_unsafe_by_default(),
+                edition.denies_prod_panics(),
+                edition.denies_finite_enum_wildcards(),
+                edition.requires_deterministic_collections(),
+                edition.enforces_bounded_wire_alloc(),
+            ]
+        }
+
+        const fn package_policy(edition: PackageEdition) -> [bool; 6] {
+            [
+                edition.is_blaze_safe_by_default(),
+                edition.forbids_unsafe_by_default(),
+                edition.denies_prod_panics(),
+                edition.denies_finite_enum_wildcards(),
+                edition.requires_deterministic_collections(),
+                edition.enforces_bounded_wire_alloc(),
+            ]
+        }
+
+        const RUST_2024: [bool; 6] = syntax_policy(Edition::Edition2024);
+        const BLAZE_2026_11: [bool; 6] = blaze_policy(BlazeEdition::Blaze2026_11);
+        assert_eq!(RUST_2024, [false; 6]);
+        assert_eq!(BLAZE_2026_11, [true; 6]);
+
+        for syntax in Edition::iter() {
+            let package = PackageEdition { syntax, blaze: None };
+            assert_eq!(syntax_policy(syntax), [false; 6], "{syntax:?}");
+            assert_eq!(package_policy(package), [false; 6], "{package:?}");
+        }
+        for blaze in BlazeEdition::ALL {
+            let package = PackageEdition::of_manifest(blaze.manifest()).expect("blaze edition");
+            assert_eq!(blaze_policy(blaze), [true; 6], "{blaze:?}");
+            assert_eq!(package_policy(package), [true; 6], "{package:?}");
+        }
     }
 
     #[test]

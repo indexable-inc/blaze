@@ -31,6 +31,26 @@ rustc's design is not such a bug. Superset means blaze may also accept more than
 (new syntax, attributes, semantics) only has to work under blaze, never under rustc, as long as it
 is opt-in and changes nothing for a program that doesn't use it.
 
+**Preserve six safety guarantees by construction.** `crates/edition` defines the canonical
+policy queries on `PackageEdition`, `BlazeEdition` and `Edition`. Use `PackageEdition` for
+manifests because `Edition` records only Rust syntax. All six queries (including
+`is_blaze_safe_by_default`) return `false` for Rust 2015–2024 to preserve crates.io parity
+and `true` for `blaze-2026.11` and later Blaze editions. The compiler, lints and `bstd`
+enforce the returned policy.
+
+- Deny production `unwrap`, `expect`, `todo!`, `unimplemented!`, `unreachable!`, `panic!`,
+  unchecked indexing and narrowing `as` casts (`denies_prod_panics`).
+- Default to `#![forbid(unsafe_code)]` (`forbids_unsafe_by_default`). Use semantic
+  `Published*` atomics and `#[blaze::linear]` FDs.
+- Bound wire allocations with `WireSlice::checked_reserve_count` and recursion with
+  `Depth<MAX>` (`enforces_bounded_wire_alloc`).
+- Use `OrderMap` for output and hashes. Never depend on unordered `HashMap::iter`
+  (`requires_deterministic_collections`). Keep spans item-relative with `RelSpan`.
+- Exclude NaN and infinity with `FiniteF32`/`FiniteF64`. Require `Align` for power-of-two alignment.
+- Name every finite-enum variant (`denies_finite_enum_wildcards`). Independently, the Blaze
+  workspace bans wildcard arms on finite enums for every edition. Mark bootstrap crates
+  `#[blaze::stage0]`.
+
 See [docs/no-rustc.md](../../../docs/no-rustc.md).
 
 ## useful-not-parity (rule 5)
