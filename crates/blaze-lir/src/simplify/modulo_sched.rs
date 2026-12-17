@@ -348,6 +348,10 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         return None;
     }
 
+    // Check the complete argument run before reserving storage from its encoded count.
+    let args_at = |start: usize, count: usize| {
+        view.extra.get(start..)?.get(..count)
+    };
     let inst_block = owners(view, &alloc);
     let preds = AllPreds::build(view, alloc);
     // A definition can have at most one other user block inside either loop
@@ -400,26 +404,32 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         // Match preheader edge (`Jump` or single-target `Br` into `header`).
         let pre_term = view.terminator(Block(preheader));
         let (pre_edge, pre_args) = if view.op(pre_term) == Op::Jump {
-            let pat = to_idx(at(view.data, pre_term));
-            if at(view.extra, pat) != header {
+            let pat = to_idx(*view.data.get(pre_term)?);
+            if *view.extra.get(pat)? != header {
                 continue;
             }
-            let argc = to_idx(at(view.extra, pat + 1));
+            let argc = to_idx(*view.extra.get(pat.checked_add(1)?)?);
             if argc != h_params.len() {
                 continue;
             }
-            let mut args = Vec::with_capacity_in(argc, alloc);
-            for k in 0..argc {
-                args.push(at(view.extra, pat + 2 + k));
-            }
+            let args = copy_u32_vec(args_at(pat.checked_add(2)?, argc)?, alloc);
             (PreheaderEdge::Jump, args)
         } else if view.op(pre_term) == Op::Br {
-            let pat = to_idx(at(view.data, pre_term));
-            let t_blk = at(view.extra, pat + 1);
-            let t_argc = to_idx(at(view.extra, pat + 2));
-            let e_at = pat + 3 + t_argc;
-            let e_blk = at(view.extra, e_at);
-            let e_argc = to_idx(at(view.extra, e_at + 1));
+            let pat = to_idx(*view.data.get(pre_term)?);
+            let t_blk = *view.extra.get(pat.checked_add(1)?)?;
+            let t_argc = to_idx(*view.extra.get(pat.checked_add(2)?)?);
+            let t_start = pat.checked_add(3)?;
+            let then_args = args_at(t_start, t_argc)?;
+            if core::alloc::Layout::array::<EmitVal>(t_argc).is_err() {
+                return None;
+            }
+            let e_at = t_start.checked_add(t_argc)?;
+            let e_blk = *view.extra.get(e_at)?;
+            let e_argc = to_idx(*view.extra.get(e_at.checked_add(1)?)?);
+            let else_args = args_at(e_at.checked_add(2)?, e_argc)?;
+            if core::alloc::Layout::array::<EmitVal>(e_argc).is_err() {
+                return None;
+            }
             if (t_blk == header) == (e_blk == header) {
                 continue;
             }
@@ -427,19 +437,13 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 if t_argc != h_params.len() {
                     continue;
                 }
-                let mut args = Vec::with_capacity_in(t_argc, alloc);
-                for k in 0..t_argc {
-                    args.push(at(view.extra, pat + 3 + k));
-                }
+                let args = copy_u32_vec(then_args, alloc);
                 (PreheaderEdge::BrThen, args)
             } else {
                 if e_argc != h_params.len() {
                     continue;
                 }
-                let mut args = Vec::with_capacity_in(e_argc, alloc);
-                for k in 0..e_argc {
-                    args.push(at(view.extra, e_at + 2 + k));
-                }
+                let args = copy_u32_vec(else_args, alloc);
                 (PreheaderEdge::BrElse, args)
             }
         } else {
@@ -452,25 +456,22 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             if view.op(h_term) != Op::Br {
                 continue;
             }
-            let idx = to_idx(at(view.data, h_term));
-            let cv = at(view.extra, idx);
-            let t_blk = at(view.extra, idx + 1);
-            let t_argc = to_idx(at(view.extra, idx + 2));
-            let e_at = idx + 3 + t_argc;
-            let e_blk = at(view.extra, e_at);
-            let e_argc = to_idx(at(view.extra, e_at + 1));
+            let idx = to_idx(*view.data.get(h_term)?);
+            let cv = *view.extra.get(idx)?;
+            let t_blk = *view.extra.get(idx.checked_add(1)?)?;
+            let t_argc = to_idx(*view.extra.get(idx.checked_add(2)?)?);
+            let e_at = idx.checked_add(3)?.checked_add(t_argc)?;
+            let e_blk = *view.extra.get(e_at)?;
+            let e_argc = to_idx(*view.extra.get(e_at.checked_add(1)?)?);
             if t_blk != header || e_blk == header || t_argc != h_params.len() {
                 continue;
             }
-            let mut ex = Vec::with_capacity_in(e_argc, alloc);
-            for k in 0..e_argc {
-                ex.push(at(view.extra, e_at + 2 + k));
-            }
+            let ex = copy_u32_vec(args_at(e_at.checked_add(2)?, e_argc)?, alloc);
             (
                 LoopShape::SingleBlock { header, exit: e_blk },
                 header,
                 e_blk,
-                idx + 3,
+                idx.checked_add(3)?,
                 cv,
                 ex,
             )
@@ -487,28 +488,27 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             if view.op(h_term) != Op::Br || view.op(b_term) != Op::Jump {
                 continue;
             }
-            let hat = to_idx(at(view.data, h_term));
-            let cv = at(view.extra, hat);
-            let t_blk = at(view.extra, hat + 1);
-            let t_argc = to_idx(at(view.extra, hat + 2));
-            let e_at = hat + 3 + t_argc;
-            let e_blk = at(view.extra, e_at);
-            let e_argc = to_idx(at(view.extra, e_at + 1));
-            let bat = to_idx(at(view.data, b_term));
+            let hat = to_idx(*view.data.get(h_term)?);
+            let cv = *view.extra.get(hat)?;
+            let t_blk = *view.extra.get(hat.checked_add(1)?)?;
+            let t_argc = to_idx(*view.extra.get(hat.checked_add(2)?)?);
+            let e_at = hat.checked_add(3)?.checked_add(t_argc)?;
+            let e_blk = *view.extra.get(e_at)?;
+            let e_argc = to_idx(*view.extra.get(e_at.checked_add(1)?)?);
+            let bat = to_idx(*view.data.get(b_term)?);
             if t_blk != latch || t_argc != 0 || e_blk == header || e_blk == latch {
                 continue;
             }
-            if at(view.extra, bat) != header || to_idx(at(view.extra, bat + 1)) != h_params.len() {
+            if *view.extra.get(bat)? != header
+                || to_idx(*view.extra.get(bat.checked_add(1)?)?) != h_params.len()
+            {
                 continue;
             }
             let h_range = view.block(Block(header));
             if (h_params.end..(h_range.end - 1)).any(|inst| inst != to_idx(cv)) {
                 continue;
             }
-            let mut ex = Vec::with_capacity_in(e_argc, alloc);
-            for k in 0..e_argc {
-                ex.push(at(view.extra, e_at + 2 + k));
-            }
+            let ex = copy_u32_vec(args_at(e_at.checked_add(2)?, e_argc)?, alloc);
             // Reject if `exit_args` passes the branch condition itself.
             if ex.iter().any(|&a| a == cv) {
                 continue;
@@ -517,7 +517,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 LoopShape::HeaderBody { header, body: latch, exit: e_blk },
                 latch,
                 e_blk,
-                bat + 2,
+                bat.checked_add(2)?,
                 cv,
                 ex,
             )
@@ -541,10 +541,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             continue;
         }
 
-        let mut back_args = Vec::with_capacity_in(h_params.len(), alloc);
-        for pos in 0..h_params.len() {
-            back_args.push(at(view.extra, back_args_start + pos));
-        }
+        let back_args = copy_u32_vec(args_at(back_args_start, h_params.len())?, alloc);
 
         // Match unit-step induction variable `i` (`i_next = i + 1`).
         let mut found_iv = None;
@@ -994,6 +991,16 @@ fn pipeline_one_loop<A: Allocator + Copy>(
 
     let blocks = view.blocks();
     let len = view.len();
+    let combined_count = |base: usize, extra: usize| {
+        base.checked_add(extra)
+            .filter(|&n| u32::try_from(n).is_ok() && core::alloc::Layout::array::<EmitVal>(n).is_ok())
+            .ok_or(SimplifyError::Refused {
+                inst: to_idx(plan.iv_inst),
+                what: "pipeline argument count exceeds LIR or allocation limits",
+            })
+    };
+    let exit_count = combined_count(plan.exit_args.len(), plan.promoted_header_params.len())?;
+    let stage_count = combined_count(plan.pre_args.len(), plan.stage0_loads.len())?;
     let (header_blk, body_blk, exit_blk, has_guard) = match plan.shape {
         LoopShape::HeaderBody { header, body, exit } => (header, Some(body), exit, true),
         LoopShape::SingleBlock { header, exit } => (header, None, exit, false),
@@ -1112,8 +1119,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(BlockKind::Normal.to_byte());
                 let has_any = push_icmp_emit(&mut func, IntCond::Ult, iv_init_emit, bound_emit, &mut fixups);
-                let mut g_exit_args =
-                    Vec::with_capacity_in(plan.exit_args.len() + plan.promoted_header_params.len(), alloc);
+                let mut g_exit_args = Vec::with_capacity_in(exit_count, alloc);
                 for &ea in &plan.exit_args {
                     let ei = to_idx(ea);
                     if ei >= h_params.start && ei < h_params.end {
@@ -1159,7 +1165,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             );
             let has_two = push_icmp_emit(&mut func, IntCond::Ult, EmitVal::New(iv_1), bound_emit, &mut fixups);
             let mut pro_out = blaze_own::LinearGuard::new(
-                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len() + plan.stage0_loads.len()) },
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(stage_count) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
             );
             for &pa in &plan.pre_args {
@@ -1213,7 +1219,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             let (prefix, suffix) = plan.stage1_insts.split_at(split);
             let mut s0_map = copy_u32_vec(&val_map, alloc);
             set_at(&mut s0_map, to_idx(plan.iv_inst), i_next);
-            for (insts, stage0) in [(prefix, false), (&plan.stage0_insts[..], true), (suffix, false)] {
+            for (insts, stage0) in [(prefix, false), (plan.stage0_insts.as_slice(), true), (suffix, false)] {
                 let map = if stage0 { &mut s0_map } else { &mut s1_map };
                 for &inst in insts {
                     let si = to_idx(inst);
@@ -1225,7 +1231,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             let i_next2 = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, i_next, k1);
             let keep_kernel = push_icmp_emit(&mut func, IntCond::Ult, EmitVal::New(i_next2), bound_emit, &mut fixups);
             let mut k_out = blaze_own::LinearGuard::new(
-                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len() + plan.stage0_loads.len()) },
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(stage_count) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
             );
             for pos in 0..plan.pre_args.len() {
@@ -1277,8 +1283,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 set_at(&mut e_map, si, mapped);
             }
 
-            let mut epi_exit_args =
-                Vec::with_capacity_in(plan.exit_args.len() + plan.promoted_header_params.len(), alloc);
+            let mut epi_exit_args = Vec::with_capacity_in(exit_count, alloc);
             match plan.shape {
                 LoopShape::HeaderBody { .. } => {
                     for &ea in &plan.exit_args {

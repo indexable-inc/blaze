@@ -158,7 +158,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
     /// the scalar paths then take.
     pub(super) fn vector(&mut self, inst: usize, op: Op) -> Result<Option<Resume<A>>, EvalError> {
         let Some(kind) = kind(op) else { return Ok(None) };
-        let ty = self.view.ty(Value(inst as u32));
+        let ty = self.result_ty(inst)?;
         let ptr_bits = self.view.head.ptr_bits;
         let refuse = |what| EvalError::Unsupported { inst, op, what };
         let mut o = self.view.operands(inst);
@@ -170,7 +170,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                     return Ok(None);
                 }
                 let (bits, _) = self.vec(inst, op, a)?;
-                self.values[inst] = Some(Val::Int(bits));
+                self.set(inst, Val::Int(bits))?;
                 return Ok(Some(Resume::At(inst + 1)));
             }
             Kind::Lane(_) | Kind::Unary(_) | Kind::Ternary | Kind::Compare(_)
@@ -199,7 +199,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                     flags = with_lane(flags, i, 1, u128::from(flag));
                 }
                 let pair = self.tuple(inst, &[Val::Int(values), Val::Int(flags)])?;
-                self.values[inst] = Some(pair);
+                self.set(inst, pair)?;
                 return Ok(Some(Resume::At(inst + 1)));
             }
             Kind::Constant => wide_value(o.constant(), ty.bits(ptr_bits)),
@@ -337,7 +337,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 for i in 0..n {
                     let k = lane(index, i, iw);
                     let x = match k < u128::from(n) {
-                        true => lane(a, k as u32, w),
+                        true => lane(a, crate::arith::low_u32(k), w),
                         false => 0,
                     };
                     out = with_lane(out, i, w, x);
@@ -382,7 +382,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 v & mask(from.lanes())
             }
         };
-        self.values[inst] = Some(Val::Int(bits));
+        self.set(inst, Val::Int(bits))?;
         Ok(Some(Resume::At(inst + 1)))
     }
 }

@@ -22,7 +22,7 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
-use super::{SimplifyError, to_u32, trunc_u32};
+use super::{SimplifyError, to_idx, to_u32, trunc_u32, trunc_u64};
 use crate::{
     Block, Flags, Func, Op, Ty, View,
     arith::{sext, wide_value},
@@ -59,68 +59,77 @@ pub(super) enum Item {
 /// Hands `f` every value the instruction `inst` reads and every edge it has, in operand
 /// order. The mirror of [`crate::op::walk`] with positions, on a verified function.
 pub(super) fn each(view: &View<'_>, inst: usize, mut f: impl FnMut(Item)) {
+    let Some(&data) = view.data.get(inst) else { return };
     let fields = match view.op(inst).info().layout {
         Layout::None => return,
-        Layout::Data(Field::Value) => return f(Item::Value(view.data[inst])),
-        Layout::Data(_) => return,
+        Layout::Data(Field::Value) => return f(Item::Value(data)),
+        Layout::Data(
+            Field::Block | Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond
+            | Field::Rmw | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
+            | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+        ) => return,
         Layout::Extra(fields) => fields,
     };
-    let words = view.extra;
-    let mut at = view.data[inst] as usize;
+    let Some(mut words) = view.extra.get(to_idx(data)..) else { return };
     let mut ordinal = 0u32;
     let mut scrutinee = None;
-    let target = |at: &mut usize, ordinal: &mut u32, f: &mut dyn FnMut(Item)| {
-        let block = words[*at];
-        let n = words[*at + 1] as usize;
-        f(Item::Edge(Edge { block, args: Some((*at + 2, n)), ordinal: *ordinal }));
-        *ordinal += 1;
-        *at += 2 + n;
+    let mut target = |words: &mut &[u32], f: &mut dyn FnMut(Item)| {
+        let remaining = *words;
+        let [block, count, tail @ ..] = remaining else { return false };
+        let n = to_idx(*count);
+        let Some(rest) = tail.get(n..) else { return false };
+        let start = view.extra.len() - tail.len();
+        f(Item::Edge(Edge { block: *block, args: Some((start, n)), ordinal }));
+        ordinal += 1;
+        *words = rest;
+        true
     };
     for &field in fields {
         match field {
-            Field::Value => {
-                scrutinee = Some(words[at]);
-                f(Item::Value(words[at]));
-                at += 1;
-            }
-            Field::Block => {
-                f(Item::Edge(Edge { block: words[at], args: None, ordinal: NONE }));
-                at += 1;
-            }
-            Field::Imm
-            | Field::Offset
-            | Field::IntCond
-            | Field::FloatCond
-            | Field::Rmw
-            | Field::Ref
-            | Field::Sig
-            | Field::Slot
-            | Field::Intrinsic
-            | Field::Asm => at += 1,
-            Field::Target => target(&mut at, &mut ordinal, &mut f),
-            Field::Values => {
-                let n = words[at] as usize;
-                for k in 0..n {
-                    f(Item::Value(words[at + 1 + k]));
+            Field::Value | Field::Block | Field::Imm | Field::Offset | Field::IntCond
+            | Field::FloatCond | Field::Rmw | Field::Ref | Field::Sig | Field::Slot
+            | Field::Intrinsic | Field::Asm => {
+                let Some((&word, rest)) = words.split_first() else { return };
+                if field == Field::Value {
+                    scrutinee = Some(word);
+                    f(Item::Value(word));
+                } else if field == Field::Block {
+                    f(Item::Edge(Edge { block: word, args: None, ordinal: NONE }));
                 }
-                at += 1 + n;
+                words = rest;
             }
-            Field::Blocks => {
-                let n = words[at] as usize;
-                for k in 0..n {
-                    f(Item::Edge(Edge { block: words[at + 1 + k], args: None, ordinal: NONE }));
+            Field::Target => {
+                if !target(&mut words, &mut f) { return }
+            }
+            Field::Values | Field::Blocks | Field::Mask => {
+                let Some((&count, tail)) = words.split_first() else { return };
+                let Some(list) = tail.get(..to_idx(count)) else { return };
+                if field == Field::Values {
+                    for &value in list {
+                        f(Item::Value(value));
+                    }
+                } else if field == Field::Blocks {
+                    for &block in list {
+                        f(Item::Edge(Edge { block, args: None, ordinal: NONE }));
+                    }
                 }
-                at += 1 + n;
+                let Some(rest) = tail.get(list.len()..) else { return };
+                words = rest;
             }
-            Field::Mask => at += 1 + words[at] as usize,
-            Field::Const => at += Ty(view.tys[inst]).const_words() as usize,
+            Field::Const => {
+                let Some(&ty) = view.tys.get(inst) else { return };
+                let Some(rest) = words.get(to_idx(Ty(ty).const_words())..) else { return };
+                words = rest;
+            }
             Field::Cases => {
-                let width = scrutinee.map_or(0, |it: u32| Ty(view.tys[it as usize]).const_words()) as usize;
-                let n = words[at] as usize;
-                at += 1;
-                for _ in 0..n {
-                    at += width;
-                    target(&mut at, &mut ordinal, &mut f);
+                let Some(&ty) = scrutinee.and_then(|v| view.tys.get(to_idx(v))) else { return };
+                let width = to_idx(Ty(ty).const_words());
+                let Some((&count, tail)) = words.split_first() else { return };
+                words = tail;
+                for _ in 0..count {
+                    let Some(rest) = words.get(width..) else { return };
+                    words = rest;
+                    if !target(&mut words, &mut f) { return }
                 }
             }
         }
@@ -138,7 +147,8 @@ pub(super) fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32))
         Item::Value(v) => f(v),
         Item::Edge(edge) => {
             if let Some((start, count)) = edge.args {
-                for &arg in &view.extra[start..start + count] {
+                let Some(args) = view.extra.get(start..).and_then(|tail| tail.get(..count)) else { return };
+                for &arg in args {
                     f(arg);
                 }
             }
@@ -177,15 +187,18 @@ pub(super) fn reachable<A: Allocator + Copy>(view: &View<'_>, jump: &[u32], allo
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(view.blocks()) },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    seen[0] = true;
+    let Some(entry) = seen.first_mut() else { return seen };
+    *entry = true;
     with alloc = wave_alloc { work.push(0) };
     while let Some(b) = work.pop() {
         let end = view.terminator(Block(b));
-        let chosen = jump[end];
+        let chosen = jump.get(end).copied().unwrap_or(NONE);
         each(view, end, |item| {
             if let Item::Edge(edge) = item {
-                if (chosen == NONE || edge.ordinal == chosen) && !seen[edge.block as usize] {
-                    seen[edge.block as usize] = true;
+                if chosen != NONE && edge.ordinal != chosen { return }
+                if let Some(slot) = seen.get_mut(to_idx(edge.block)) {
+                    if *slot { return }
+                    *slot = true;
                     with alloc = wave_alloc { work.push(edge.block) };
                 }
             }
@@ -207,7 +220,8 @@ pub(crate) struct Incoming<A: Allocator> {
 impl<A: Allocator> Incoming<A> {
     /// Where the arguments of each edge into `block` start in `extra`.
     pub(crate) fn edges_into(&self, block: usize) -> &[u32] {
-        &self.args[self.starts[block] as usize..self.starts[block + 1] as usize]
+        let Some([start, end, ..]) = self.starts.get(block..) else { return &[] };
+        self.args.get(to_idx(*start)..to_idx(*end)).unwrap_or_default()
     }
 }
 
@@ -221,23 +235,23 @@ pub(crate) fn incoming<A: Allocator + Copy>(
     let mut starts = filled(blocks + 1, 0u32, alloc);
     let mut args = Vec::new_in(*alloc);
     let mut targets_only = filled(blocks, true, alloc);
-    targets_only[0] = false;
+    super::set_at(&mut targets_only, 0, false);
     crate::cfg::build_csr::<u32, _>(&mut starts, &mut args, |v, n| v.resize(n, 0u32), |emit| {
         for b in 0..blocks {
-            if !reached[b] {
+            if reached.get(b) != Some(&true) {
                 continue;
             }
             let term = view.terminator(Block(to_u32(b)));
-            let chosen = jump[term];
+            let chosen = jump.get(term).copied().unwrap_or(NONE);
             each(view, term, |item| {
                 if let Item::Edge(edge) = item {
                     if chosen != NONE && edge.ordinal != chosen {
                         return;
                     }
-                    let to = edge.block as usize;
+                    let to = to_idx(edge.block);
                     match edge.args {
                         Some((at, _)) => emit(to, to_u32(at)),
-                        None => targets_only[to] = false,
+                        None => super::set_at(&mut targets_only, to, false),
                     }
                 }
             });
@@ -250,8 +264,8 @@ pub(crate) fn incoming<A: Allocator + Copy>(
 pub(super) fn owners<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<u32, A> {
     let mut owner = filled(view.len(), NONE, alloc);
     for b in 0..view.blocks() {
-        for inst in view.block(Block(b as u32)) {
-            owner[inst] = b as u32;
+        if let Some(slots) = owner.get_mut(view.block(Block(to_u32(b)))) {
+            slots.fill(to_u32(b));
         }
     }
     owner
@@ -259,7 +273,7 @@ pub(super) fn owners<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Vec<u32
 
 /// Read only flagless scalar integer literals, with the evaluator's width rules.
 pub(super) fn constant_of(view: &View<'_>, value: u32) -> Option<u128> {
-    let at = value as usize;
+    let at = to_idx(value);
     if *view.flags.get(at)? != Flags::NONE.0 {
         return None;
     }
@@ -298,11 +312,15 @@ pub(super) struct Edit<A: Allocator> {
 pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc: A) -> Result<Func<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    if !edit.block_kept[0] {
+    if edit.block_kept.first() != Some(&true) {
         return Err(SimplifyError::Refused { inst: 0, what: "a rewrite without the entry block" });
     }
     let blocks = view.blocks();
     let len = view.len();
+    let invalid = SimplifyError::Refused { inst: 0, what: "rewrite index outside the function columns" };
+    if edit.block_kept.len() != blocks || edit.inst_kept.len() != len || edit.stands.len() != len {
+        return Err(invalid);
+    }
     let mut func = view.to_func_in(alloc);
     func.ops.clear();
     func.flags.clear();
@@ -319,25 +337,25 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
         // Fast path: kept instructions and blocks keep their order: their new numbers are their ranks.
         let mut new_inst = filled(len, NONE, &alloc);
         let mut next = 0u32;
-        for inst in 0..len {
-            if edit.inst_kept[inst] {
-                new_inst[inst] = next;
+        for (slot, &keep) in new_inst.iter_mut().zip(edit.inst_kept.iter()) {
+            if keep {
+                *slot = next;
                 next += 1;
             }
         }
         let mut new_block = filled(blocks, NONE, &alloc);
         let mut next = 0u32;
-        for b in 0..blocks {
-            if edit.block_kept[b] {
-                new_block[b] = next;
+        for (slot, &keep) in new_block.iter_mut().zip(edit.block_kept.iter()) {
+            if keep {
+                *slot = next;
                 next += 1;
             }
         }
         let mut out = Out { view, edit, stands: &edit.stands, new_inst, new_block, func };
-        for b in (0..blocks).filter(|&b| edit.block_kept[b]) {
-            out.func.block_starts.push(out.func.ops.len() as u32);
-            out.func.block_kinds.push(view.block_kinds[b]);
-            for inst in view.block(Block(b as u32)).filter(|&inst| edit.inst_kept[inst]) {
+        for b in (0..blocks).filter(|&b| edit.block_kept.get(b) == Some(&true)) {
+            out.func.block_starts.push(to_u32(out.func.ops.len()));
+            out.func.block_kinds.push(*view.block_kinds.get(b).ok_or(invalid)?);
+            for inst in view.block(Block(to_u32(b))).filter(|&inst| edit.inst_kept.get(inst) == Some(&true)) {
                 out.inst(inst)?;
             }
         }
@@ -355,19 +373,20 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
     with alloc = wave_alloc { resolved_stands.extend_from_slice(&edit.stands) };
 
     for a in 0..blocks {
-        if !edit.block_kept[a] {
+        if !*edit.block_kept.get(a).ok_or(invalid)? {
             continue;
         }
-        let b = edit.merge_next[a];
+        let b = *edit.merge_next.get(a).ok_or(invalid)?;
         if b == NONE {
             continue;
         }
-        let b_idx = b as usize;
-        merged_into_pred[b_idx] = true;
+        let b_idx = to_idx(b);
+        *merged_into_pred.get_mut(b_idx).ok_or(invalid)? = true;
         // Redirect `B`'s parameters to `A`'s `Jump` arguments.
-        let term = view.terminator(Block(a as u32));
-        let jump_at = view.data[term] as usize;
-        let arg_count = view.extra[jump_at + 1] as usize;
+        let term = view.terminator(Block(to_u32(a)));
+        let jump_at = to_idx(*view.data.get(term).ok_or(invalid)?);
+        let Some([_, count, tail @ ..]) = view.extra.get(jump_at..) else { return Err(invalid) };
+        let arg_count = to_idx(*count);
         let params = view.params(Block(b));
         if params.len() != arg_count {
             return Err(SimplifyError::Refused {
@@ -375,27 +394,27 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
                 what: "a coalesced jump given another number of arguments than its target's parameters",
             });
         }
-        for k in 0..arg_count {
-            let arg = view.extra[jump_at + 2 + k];
-            resolved_stands[params.start + k] = edit.stands[arg as usize];
+        let slots = resolved_stands.get_mut(params).ok_or(invalid)?;
+        for (slot, &arg) in slots.iter_mut().zip(tail.get(..arg_count).ok_or(invalid)?) {
+            *slot = *edit.stands.get(to_idx(arg)).ok_or(invalid)?;
         }
     }
     // Compress the entire path. Updating only v revisits every suffix of a reverse-layout chain.
     for v in 0..len {
-        let mut cur = resolved_stands[v];
+        let mut cur = *resolved_stands.get(v).ok_or(invalid)?;
         let mut steps = 0;
-        while resolved_stands[cur as usize] != cur {
+        while *resolved_stands.get(to_idx(cur)).ok_or(invalid)? != cur {
             if steps == len {
                 return Err(SimplifyError::Refused { inst: v, what: "cyclic coalesced parameter aliases" });
             }
             steps += 1;
-            cur = resolved_stands[cur as usize];
+            cur = *resolved_stands.get(to_idx(cur)).ok_or(invalid)?;
         }
         let root = cur;
         cur = to_u32(v);
-        while resolved_stands[cur as usize] != root {
-            let next = resolved_stands[cur as usize];
-            resolved_stands[cur as usize] = root;
+        while *resolved_stands.get(to_idx(cur)).ok_or(invalid)? != root {
+            let next = *resolved_stands.get(to_idx(cur)).ok_or(invalid)?;
+            *resolved_stands.get_mut(to_idx(cur)).ok_or(invalid)? = root;
             cur = next;
         }
     }
@@ -405,52 +424,52 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
     let mut next_block = 0u32;
     let mut next_inst = 0u32;
     for head in 0..blocks {
-        if !edit.block_kept[head] || merged_into_pred[head] {
+        if !*edit.block_kept.get(head).ok_or(invalid)? || *merged_into_pred.get(head).ok_or(invalid)? {
             continue;
         }
-        new_block[head] = next_block;
+        *new_block.get_mut(head).ok_or(invalid)? = next_block;
         next_block += 1;
         let mut cur = head;
         for _ in 0..blocks {
-            let range = view.block(Block(cur as u32));
-            let start = if cur == head { range.start } else { view.params(Block(cur as u32)).end };
-            let next = edit.merge_next[cur];
+            let range = view.block(Block(to_u32(cur)));
+            let start = if cur == head { range.start } else { view.params(Block(to_u32(cur))).end };
+            let next = *edit.merge_next.get(cur).ok_or(invalid)?;
             let end = if next != NONE { range.end - 1 } else { range.end };
             for inst in start..end {
-                if edit.inst_kept[inst] {
-                    new_inst[inst] = next_inst;
+                if *edit.inst_kept.get(inst).ok_or(invalid)? {
+                    *new_inst.get_mut(inst).ok_or(invalid)? = next_inst;
                     next_inst += 1;
                 }
             }
             if next == NONE {
                 break;
             }
-            cur = next as usize;
+            cur = to_idx(next);
         }
     }
 
     let mut out = Out { view, edit, stands: &resolved_stands, new_inst, new_block, func };
     for head in 0..blocks {
-        if !edit.block_kept[head] || merged_into_pred[head] {
+        if !*edit.block_kept.get(head).ok_or(invalid)? || *merged_into_pred.get(head).ok_or(invalid)? {
             continue;
         }
-        out.func.block_starts.push(out.func.ops.len() as u32);
-        out.func.block_kinds.push(view.block_kinds[head]);
+        out.func.block_starts.push(to_u32(out.func.ops.len()));
+        out.func.block_kinds.push(*view.block_kinds.get(head).ok_or(invalid)?);
         let mut cur = head;
         for _ in 0..blocks {
-            let range = view.block(Block(cur as u32));
-            let start = if cur == head { range.start } else { view.params(Block(cur as u32)).end };
-            let next = edit.merge_next[cur];
+            let range = view.block(Block(to_u32(cur)));
+            let start = if cur == head { range.start } else { view.params(Block(to_u32(cur))).end };
+            let next = *edit.merge_next.get(cur).ok_or(invalid)?;
             let end = if next != NONE { range.end - 1 } else { range.end };
             for inst in start..end {
-                if edit.inst_kept[inst] {
+                if *edit.inst_kept.get(inst).ok_or(invalid)? {
                     out.inst(inst)?;
                 }
             }
             if next == NONE {
                 break;
             }
-            cur = next as usize;
+            cur = to_idx(next);
         }
     }
     let func = out.func;
@@ -470,7 +489,7 @@ struct Out<'v, 'e, A: Allocator + Copy> {
 
 impl<A: Allocator + Copy> Out<'_, '_, A> {
     fn raw(&mut self, op: Op, flags: u8, ty: u16, data: u32, attrs: u32, loc: u32) {
-        self.func.ops.push(op as u8);
+        self.func.ops.push(op.to_byte());
         self.func.flags.push(flags);
         self.func.tys.push(ty);
         self.func.data.push(data);
@@ -480,8 +499,8 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
 
     /// The output's number of the value a use of `value` in `inst` reads.
     fn value(&self, inst: usize, value: u32) -> Result<u32, SimplifyError> {
-        let reads = self.stands[value as usize];
-        match self.new_inst[reads as usize] {
+        let mapped = self.stands.get(to_idx(value)).and_then(|&v| self.new_inst.get(to_idx(v)));
+        match mapped.copied().unwrap_or(NONE) {
             NONE => Err(SimplifyError::Refused { inst, what: "a use of a value the rewrite removed" }),
             it => Ok(it),
         }
@@ -490,7 +509,7 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
     /// Appends the target to `block` with the arguments at `extra[at..at + n]`, the arguments
     /// of removed parameters left out.
     fn target(&mut self, inst: usize, block: u32, at: usize, n: usize) -> Result<(), SimplifyError> {
-        let to = self.new_block[block as usize];
+        let to = self.new_block.get(to_idx(block)).copied().unwrap_or(NONE);
         if to == NONE {
             return Err(SimplifyError::Refused { inst, what: "an edge to a block the rewrite removed" });
         }
@@ -502,14 +521,16 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
         let count_at = self.func.extra.len();
         self.func.extra.push(0);
         let mut kept = 0u32;
-        for k in 0..n {
-            if self.edit.inst_kept[params.start + k] {
-                let value = self.value(inst, self.view.extra[at + k])?;
+        let invalid = SimplifyError::Refused { inst, what: "target arguments outside the rewrite columns" };
+        let args = self.view.extra.get(at..).and_then(|tail| tail.get(..n)).ok_or(invalid)?;
+        for (&keep, &arg) in self.edit.inst_kept.get(params).ok_or(invalid)?.iter().zip(args) {
+            if keep {
+                let value = self.value(inst, arg)?;
                 self.func.extra.push(value);
                 kept += 1;
             }
         }
-        self.func.extra[count_at] = kept;
+        *self.func.extra.get_mut(count_at).ok_or(invalid)? = kept;
         Ok(())
     }
 
@@ -517,18 +538,20 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
     fn rewrite(&mut self, inst: usize, fields: &[Field]) -> Result<(), SimplifyError> {
         let view = self.view;
         let words = view.extra;
-        let mut at = view.data[inst] as usize;
+        let invalid = SimplifyError::Refused { inst, what: "operand outside the rewrite columns" };
+        let word = |i: usize| words.get(i).copied().ok_or(invalid);
+        let mut at = to_idx(*view.data.get(inst).ok_or(invalid)?);
         let mut scrutinee = None;
         for &field in fields {
             match field {
                 Field::Value => {
-                    scrutinee = Some(words[at]);
-                    let value = self.value(inst, words[at])?;
+                    scrutinee = Some(word(at)?);
+                    let value = self.value(inst, word(at)?)?;
                     self.func.extra.push(value);
                     at += 1;
                 }
                 Field::Block => {
-                    let to = self.new_block[words[at] as usize];
+                    let to = *self.new_block.get(to_idx(word(at)?)).ok_or(invalid)?;
                     if to == NONE {
                         return Err(SimplifyError::Refused { inst, what: "an edge to a block the rewrite removed" });
                     }
@@ -545,28 +568,28 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
                 | Field::Slot
                 | Field::Intrinsic
                 | Field::Asm => {
-                    self.func.extra.push(words[at]);
+                    self.func.extra.push(word(at)?);
                     at += 1;
                 }
                 Field::Target => {
-                    let (block, n) = (words[at], words[at + 1] as usize);
+                    let (block, n) = (word(at)?, to_idx(word(at + 1)?));
                     self.target(inst, block, at + 2, n)?;
                     at += 2 + n;
                 }
                 Field::Values => {
-                    let n = words[at] as usize;
-                    self.func.extra.push(n as u32);
+                    let n = to_idx(word(at)?);
+                    self.func.extra.push(to_u32(n));
                     for k in 0..n {
-                        let value = self.value(inst, words[at + 1 + k])?;
+                        let value = self.value(inst, word(at + 1 + k)?)?;
                         self.func.extra.push(value);
                     }
                     at += 1 + n;
                 }
                 Field::Blocks => {
-                    let n = words[at] as usize;
-                    self.func.extra.push(n as u32);
+                    let n = to_idx(word(at)?);
+                    self.func.extra.push(to_u32(n));
                     for k in 0..n {
-                        let to = self.new_block[words[at + 1 + k] as usize];
+                        let to = *self.new_block.get(to_idx(word(at + 1 + k)?)).ok_or(invalid)?;
                         if to == NONE {
                             return Err(SimplifyError::Refused { inst, what: "an edge to a block the rewrite removed" });
                         }
@@ -575,24 +598,26 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
                     at += 1 + n;
                 }
                 Field::Mask => {
-                    let n = words[at] as usize;
-                    self.func.extra.extend_from_slice(&words[at..at + 1 + n]);
-                    at += 1 + n;
+                    let n = to_idx(word(at)?);
+                    let end = (at + 1).checked_add(n).ok_or(invalid)?;
+                    self.func.extra.extend_from_slice(words.get(at..end).ok_or(invalid)?);
+                    at = end;
                 }
                 Field::Const => {
-                    let n = Ty(view.tys[inst]).const_words() as usize;
-                    self.func.extra.extend_from_slice(&words[at..at + n]);
+                    let n = to_idx(Ty(*view.tys.get(inst).ok_or(invalid)?).const_words());
+                    self.func.extra.extend_from_slice(words.get(at..at + n).ok_or(invalid)?);
                     at += n;
                 }
                 Field::Cases => {
-                    let width = scrutinee.map_or(0, |it: u32| Ty(view.tys[it as usize]).const_words()) as usize;
-                    let n = words[at] as usize;
-                    self.func.extra.push(n as u32);
+                    let v = scrutinee.ok_or(invalid)?;
+                    let width = to_idx(Ty(*view.tys.get(to_idx(v)).ok_or(invalid)?).const_words());
+                    let n = to_idx(word(at)?);
+                    self.func.extra.push(to_u32(n));
                     at += 1;
                     for _ in 0..n {
-                        self.func.extra.extend_from_slice(&words[at..at + width]);
+                        self.func.extra.extend_from_slice(words.get(at..at + width).ok_or(invalid)?);
                         at += width;
-                        let (block, args) = (words[at], words[at + 1] as usize);
+                        let (block, args) = (word(at)?, to_idx(word(at + 1)?));
                         self.target(inst, block, at + 2, args)?;
                         at += 2 + args;
                     }
@@ -608,7 +633,7 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
         if ty.is_float() {
             let bits = ty.bits(self.view.head.ptr_bits);
             let le = value.to_le_bytes();
-            let word0 = u32::from_le_bytes([le[0], le[1], le[2], le[3]]);
+            let word0 = trunc_u32(trunc_u64(value));
             if bits <= 32 {
                 return self.raw(Op::Fconst, 0, ty.0, word0, 0, loc);
             }
@@ -624,14 +649,14 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
         let bits = ty.bits(self.view.head.ptr_bits);
         let value = mask_for_ty(ty, self.view.head.ptr_bits, value);
         if bits <= 32 {
-            return self.raw(Op::Iconst, 0, ty.0, value as u32, 0, loc);
+            return self.raw(Op::Iconst, 0, ty.0, trunc_u32(trunc_u64(value)), 0, loc);
         }
         match i32::try_from(sext(value, bits)) {
-            Ok(small) => self.raw(Op::Iconst, 0, ty.0, small as u32, 0, loc),
+            Ok(small) => self.raw(Op::Iconst, 0, ty.0, u32::from_ne_bytes(small.to_ne_bytes()), 0, loc),
             Err(_) => {
-                let start = self.func.extra.len() as u32;
+                let start = to_u32(self.func.extra.len());
                 for word in 0..ty.const_words() {
-                    self.func.extra.push((value >> (32 * word)) as u32);
+                    self.func.extra.push(trunc_u32(trunc_u64(value >> (32 * word))));
                 }
                 self.raw(Op::IconstWide, 0, ty.0, start, 0, loc);
             }
@@ -642,9 +667,12 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
     fn inst(&mut self, inst: usize) -> Result<(), SimplifyError> {
         let view = self.view;
         let op = view.op(inst);
-        let flags = view.flags[inst] & self.edit.flags_and.get(inst).copied().unwrap_or(u8::MAX);
-        let (ty, attrs, loc) = (view.tys[inst], view.attrs[inst], view.locs[inst]);
-        if let Some(value) = self.edit.constant[inst] {
+        let invalid = SimplifyError::Refused { inst, what: "instruction outside the rewrite columns" };
+        let flags = *view.flags.get(inst).ok_or(invalid)? & self.edit.flags_and.get(inst).copied().unwrap_or(u8::MAX);
+        let ty = *view.tys.get(inst).ok_or(invalid)?;
+        let attrs = *view.attrs.get(inst).ok_or(invalid)?;
+        let loc = *view.locs.get(inst).ok_or(invalid)?;
+        if let Some(value) = *self.edit.constant.get(inst).ok_or(invalid)? {
             self.constant(Ty(ty), value, loc);
             return Ok(());
         }
@@ -661,24 +689,24 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
             self.raw(Op::Fma, fma_flags, ty, start, 0, loc);
             return Ok(());
         }
-        let target_ref = self.edit.devirt[inst];
+        let target_ref = *self.edit.devirt.get(inst).ok_or(invalid)?;
         if target_ref != NONE {
             let words = view.extra;
-            let at = view.data[inst] as usize;
-            let sig = words[at + 1];
-            let n = words[at + 2] as usize;
-            let start = self.func.extra.len() as u32;
+            let at = to_idx(*view.data.get(inst).ok_or(invalid)?);
+            let Some([_, sig, count, tail @ ..]) = words.get(at..) else { return Err(invalid) };
+            let args = tail.get(..to_idx(*count)).ok_or(invalid)?;
+            let start = to_u32(self.func.extra.len());
             self.func.extra.push(target_ref);
-            self.func.extra.push(sig);
-            self.func.extra.push(n as u32);
-            for k in 0..n {
-                let value = self.value(inst, words[at + 3 + k])?;
+            self.func.extra.push(*sig);
+            self.func.extra.push(*count);
+            for &arg in args {
+                let value = self.value(inst, arg)?;
                 self.func.extra.push(value);
             }
             self.raw(Op::Call, flags, ty, start, attrs, loc);
             return Ok(());
         }
-        let chosen = self.edit.jump[inst];
+        let chosen = *self.edit.jump.get(inst).ok_or(invalid)?;
         if chosen != NONE {
             let mut taken = None;
             each(&view, inst, |item| {
@@ -691,17 +719,21 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
             let Some(Edge { block, args: Some((at, n)), .. }) = taken else {
                 return Err(SimplifyError::Refused { inst, what: "a jump to a target the terminator does not have" });
             };
-            let start = self.func.extra.len() as u32;
+            let start = to_u32(self.func.extra.len());
             self.target(inst, block, at, n)?;
             self.raw(Op::Jump, 0, Ty::NONE.0, start, 0, loc);
             return Ok(());
         }
         let data = match op.info().layout {
             Layout::None => 0,
-            Layout::Data(Field::Value) => self.value(inst, view.data[inst])?,
-            Layout::Data(_) => view.data[inst],
+            Layout::Data(Field::Value) => self.value(inst, *view.data.get(inst).ok_or(invalid)?)?,
+            Layout::Data(
+                Field::Block | Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond
+                | Field::Rmw | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
+                | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+            ) => *view.data.get(inst).ok_or(invalid)?,
             Layout::Extra(fields) => {
-                let start = self.func.extra.len() as u32;
+                let start = to_u32(self.func.extra.len());
                 self.rewrite(inst, fields)?;
                 start
             }
@@ -909,7 +941,7 @@ pub(crate) fn empty_return(view: View<'_>) -> Option<EmptyReturn> {
     {
         return None;
     }
-    let ret = *view.data.get(view.len() - 1)? as usize;
+    let ret = to_idx(*view.data.get(view.len() - 1)?);
     let words = view.extra.get(ret..)?;
     if sig.rets.is_empty() {
         return (*words.first()? == 0).then_some(EmptyReturn::Void);
@@ -918,7 +950,7 @@ pub(crate) fn empty_return(view: View<'_>) -> Option<EmptyReturn> {
         view.checked_op(first)?,
         Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
     );
-    (literal && *words.first()? == 1 && *words.get(1)? as usize == first)
+    (literal && *words.first()? == 1 && to_idx(*words.get(1)?) == first)
         .then_some(EmptyReturn::Constant(first))
 }
 
@@ -995,11 +1027,12 @@ pub(super) fn trivial(view: &View<'_>, inst: usize) -> u32 {
         let mut o = view.operands(inst);
         let scrutinee = o.value();
         let Some(value) = constant_of(view, scrutinee.0) else { return NONE };
-        let width = Ty(view.tys[scrutinee.index()]).bits(view.head.ptr_bits);
+        let Some(&ty) = view.tys.get(scrutinee.index()) else { return NONE };
+        let width = Ty(ty).bits(view.head.ptr_bits);
         o.target();
         let found = o.cases(scrutinee).position(|(words, _)| wide_value(words, width) == value);
         match found {
-            Some(case) => 1 + case as u32,
+            Some(case) => to_u32(case).saturating_add(1),
             None => 0,
         }
     } else {
@@ -1028,7 +1061,7 @@ fn merge_target(view: &View<'_>, term: usize, poll_params: usize) -> Option<u32>
         return None;
     }
     let target = view.operands(term).target();
-    if target.args.0.iter().any(|&v| (v as usize) < poll_params || view.op(v as usize) == Op::Uninit) {
+    if target.args.0.iter().any(|&v| to_idx(v) < poll_params || view.op(to_idx(v)) == Op::Uninit) {
         return None;
     }
     Some(target.block.0)
@@ -1044,10 +1077,10 @@ fn dead_inner<A: Allocator + Copy>(
     let mut jump = filled(len, NONE, &alloc);
     let mut any_jump = false;
     for b in 0..view.blocks() {
-        let end = view.terminator(Block(b as u32));
+        let end = view.terminator(Block(to_u32(b)));
         let chosen = trivial(&view, end);
         if chosen != NONE {
-            jump[end] = chosen;
+            *jump.get_mut(end).ok_or(SimplifyError::Refused { inst: end, what: "missing terminator" })? = chosen;
             any_jump = true;
         }
     }
@@ -1058,42 +1091,46 @@ fn dead_inner<A: Allocator + Copy>(
     let mut live_count = 0usize;
     let mut work: Vec<u32, A> = Vec::with_capacity_in(len, alloc);
     let mark = |live: &mut Vec<bool, A>, work: &mut Vec<u32, A>, live_count: &mut usize, value: u32| {
-        if !live[value as usize] {
-            live[value as usize] = true;
+        if let Some(slot) = live.get_mut(to_idx(value)) {
+            if *slot { return }
+            *slot = true;
             *live_count += 1;
             work.push(value);
         }
     };
     // The roots: every effect of a reached block, and the parameters that must stay.
-    for b in (0..view.blocks()).filter(|&b| reached[b]) {
-        let block = Block(b as u32);
+    for b in (0..view.blocks()).filter(|&b| reached.get(b) == Some(&true)) {
+        let block = Block(to_u32(b));
         for inst in view.block(block) {
-            let root = match view.op(inst) {
-                Op::Param => !into.targets_only[b],
-                Op::Assume if strip_assumes => false,
-                op => {
-                    !removable(op)
-                        && !is_trap_free_div_rem(&view, inst)
-                        && !is_pure_removable_call(&view, inst)
-                }
+            let op = view.op(inst);
+            let root = if op == Op::Param {
+                into.targets_only.get(b) != Some(&true)
+            } else if op == Op::Assume && strip_assumes {
+                false
+            } else {
+                !removable(op)
+                    && !is_trap_free_div_rem(&view, inst)
+                    && !is_pure_removable_call(&view, inst)
             };
             if root {
-                mark(&mut live, &mut work, &mut live_count, inst as u32);
+                mark(&mut live, &mut work, &mut live_count, to_u32(inst));
             }
         }
     }
     while let Some(value) = work.pop() {
-        let at = value as usize;
+        let at = to_idx(value);
         if view.op(at) == Op::Param {
             // A live parameter makes its argument on every edge into its block live.
-            let b = owner[at] as usize;
-            let k = at - view.block(Block(b as u32)).start;
+            let invalid = SimplifyError::Refused { inst: at, what: "missing live parameter or argument" };
+            let b = to_idx(*owner.get(at).ok_or(invalid)?);
+            let k = at.checked_sub(view.block(Block(to_u32(b))).start).ok_or(invalid)?;
             for &args in into.edges_into(b) {
-                mark(&mut live, &mut work, &mut live_count, view.extra[args as usize + k]);
+                let arg = *view.extra.get(to_idx(args)..).and_then(|tail| tail.get(k)).ok_or(invalid)?;
+                mark(&mut live, &mut work, &mut live_count, arg);
             }
             continue;
         }
-        if jump[at] != NONE {
+        if jump.get(at) != Some(&NONE) {
             // A `jump` now: it reads only its target's arguments, live by their parameters.
             continue;
         }
@@ -1105,21 +1142,21 @@ fn dead_inner<A: Allocator + Copy>(
     let mut merge_next = filled(blocks, NONE, &alloc);
     let mut any_merge = false;
     let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
-    for a in 0..blocks {
-        if !reached[a] {
+    for (a, slot) in merge_next.iter_mut().enumerate() {
+        if reached.get(a) != Some(&true) {
             continue;
         }
-        let term = view.terminator(Block(a as u32));
+        let term = view.terminator(Block(to_u32(a)));
         let Some(b) = merge_target(&view, term, poll_params) else { continue };
-        let b_idx = b as usize;
+        let b_idx = to_idx(b);
         if b != 0
             && b_idx != a
-            && reached[b_idx]
-            && into.targets_only[b_idx]
+            && reached.get(b_idx) == Some(&true)
+            && into.targets_only.get(b_idx) == Some(&true)
             && into.edges_into(b_idx).len() == 1
             && !view.block_kind(Block(b)).is_landing()
         {
-            merge_next[a] = b;
+            *slot = b;
             any_merge = true;
         }
     }
@@ -1127,7 +1164,7 @@ fn dead_inner<A: Allocator + Copy>(
         return Ok(view.to_func_in(alloc));
     }
     let mut stands = Vec::with_capacity_in(len, alloc);
-    for value in 0..len as u32 {
+    for value in 0..to_u32(len) {
         stands.push(value);
     }
     let edit = Edit {
@@ -1156,21 +1193,21 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
     let mut merge_next = filled(blocks, NONE, &alloc);
     let mut any_merge = false;
     let poll_params = if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)).len() } else { 0 };
-    for a in 0..blocks {
-        if !reached[a] {
+    for (a, slot) in merge_next.iter_mut().enumerate() {
+        if reached.get(a) != Some(&true) {
             continue;
         }
-        let term = view.terminator(Block(a as u32));
+        let term = view.terminator(Block(to_u32(a)));
         let Some(b) = merge_target(&view, term, poll_params) else { continue };
-        let b_idx = b as usize;
+        let b_idx = to_idx(b);
         if b != 0
             && b_idx != a
-            && reached[b_idx]
-            && into.targets_only[b_idx]
+            && reached.get(b_idx) == Some(&true)
+            && into.targets_only.get(b_idx) == Some(&true)
             && into.edges_into(b_idx).len() == 1
             && !view.block_kind(Block(b)).is_landing()
         {
-            merge_next[a] = b;
+            *slot = b;
             any_merge = true;
         }
     }
@@ -1178,15 +1215,15 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         return Ok(view.to_func_in(alloc));
     }
     let mut stands = Vec::with_capacity_in(len, alloc);
-    for value in 0..len as u32 {
+    for value in 0..to_u32(len) {
         stands.push(value);
     }
     let mut inst_kept = filled(len, false, &alloc);
     for b in 0..blocks {
-        if reached[b] {
-            for inst in view.block(Block(to_u32(b))) {
-                inst_kept[inst] = true;
-            }
+        if reached.get(b) == Some(&true) {
+            let range = view.block(Block(to_u32(b)));
+            let invalid = SimplifyError::Refused { inst: range.start, what: "invalid block range" };
+            inst_kept.get_mut(range).ok_or(invalid)?.fill(true);
         }
     }
     let edit = Edit {
@@ -1360,7 +1397,7 @@ pub(super) fn push_iconst_at<A: Allocator>(
     let data = if bits <= 32 {
         trunc_u32(val & ((1u64 << bits) - 1))
     } else if let Ok(v32) = i32::try_from(sext(u128::from(val), bits)) {
-        v32 as u32
+        u32::from_ne_bytes(v32.to_ne_bytes())
     } else {
         let idx = to_u32(func.extra.len());
         func.extra.push(trunc_u32(val));
@@ -1726,8 +1763,9 @@ where
             EdgeEdit::AppendByOrdinal(rest) => {
                 self.put_block(block)?;
                 let n = rest.iter().take_while(|pair| pair.0 == current).count();
-                arm_args = &rest[..n];
-                self.edges = EdgeEdit::AppendByOrdinal(&rest[n..]);
+                let (current_args, remaining) = rest.split_at(n);
+                arm_args = current_args;
+                self.edges = EdgeEdit::AppendByOrdinal(remaining);
             }
             EdgeEdit::Keep | EdgeEdit::Redirect { .. } | EdgeEdit::Append { .. } => self.put_block(block)?,
         }
@@ -1769,11 +1807,12 @@ pub(super) fn copy_remapped_impl<A: Allocator, E>(
     edges: EdgeEdit<'_>,
 ) -> Result<u32, E> {
     let op = view.op(inst);
-    let flags = view.flags[inst];
-    let ty = view.tys[inst];
-    let attr = view.attrs[inst];
-    let loc = view.locs[inst];
-    let inst_data = view.data[inst];
+    let (Some(&flags), Some(&ty), Some(&attr), Some(&loc), Some(&inst_data)) = (
+        view.flags.get(inst), view.tys.get(inst), view.attrs.get(inst),
+        view.locs.get(inst), view.data.get(inst),
+    ) else {
+        return Ok(NONE);
+    };
     let new_inst = func.ops.len();
     let data = match op.info().layout {
         Layout::None => 0,
@@ -1789,7 +1828,8 @@ pub(super) fn copy_remapped_impl<A: Allocator, E>(
             let dst = to_u32(func.extra.len());
             let error: core::marker::PhantomData<E> = core::marker::PhantomData;
             let mut sink = RemapSink { extra: &mut func.extra, map_val, map_blk, edges, ordinal: 0, error };
-            rewrite_fields(&view.extra[src..], fields, Ty(ty), view.tys, &mut sink)?;
+            let Some(words) = view.extra.get(src..) else { return Ok(NONE) };
+            rewrite_fields(words, fields, Ty(ty), view.tys, &mut sink)?;
             dst
         }
     };
@@ -1917,7 +1957,7 @@ pub(super) fn copy_recording_fixups<A: Allocator>(
         },
         |b, _, _| {
             Ok(match blk_map {
-                Some(m) => m[super::to_idx(b)],
+                Some(m) => m.get(to_idx(b)).copied().unwrap_or(NONE),
                 None => b,
             })
         },
@@ -1937,7 +1977,7 @@ pub(crate) fn copy_remapped_checked<A: Allocator>(
     blk_map: Option<&[u32]>,
     func: &mut Func<A>,
 ) -> Result<u32, SimplifyError> {
-    copy_remapped_impl(
+    let mapped = copy_remapped_impl(
         view,
         inst,
         func,
@@ -1953,7 +1993,11 @@ pub(crate) fn copy_remapped_checked<A: Allocator>(
             None => Ok(b),
         },
         EdgeEdit::Keep,
-    )
+    )?;
+    if mapped == NONE {
+        return Err(SimplifyError::Refused { inst, what: "unrepresentable instruction or missing input column" });
+    }
+    Ok(mapped)
 }
 
 #[cfg(test)]

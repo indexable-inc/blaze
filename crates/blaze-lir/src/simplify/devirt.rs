@@ -169,7 +169,7 @@ impl VtableMethodOffset {
         if byte_offset >> (i32::BITS - 1) != 0 {
             return None;
         }
-        Self::from_ptr_bits(ptr_bits, super::trunc_u32(byte_offset) as i32)
+        Self::from_ptr_bits(ptr_bits, i32::from_ne_bytes(super::trunc_u32(byte_offset).to_ne_bytes()))
     }
 
     pub const fn new_64(byte_offset: i32) -> Option<Self> {
@@ -180,10 +180,10 @@ impl VtableMethodOffset {
     pub const fn from_slot_index(ptr_bits: u8, method_index: u32) -> Option<Self> {
         let Some(word) = Self::word_bytes(ptr_bits) else { return None };
         let max_index = i32::MAX / word - Self::HEADER_WORDS;
-        if method_index > max_index as u32 {
+        if method_index > u32::from_ne_bytes(max_index.to_ne_bytes()) {
             return None;
         }
-        Some(Self((Self::HEADER_WORDS + method_index as i32) * word))
+        Some(Self((Self::HEADER_WORDS + i32::from_ne_bytes(method_index.to_ne_bytes())) * word))
     }
 
     pub const fn byte_offset(self) -> i32 {
@@ -194,7 +194,7 @@ impl VtableMethodOffset {
     pub const fn method_index(self, ptr_bits: u8) -> Option<u32> {
         let Some(word) = Self::word_bytes(ptr_bits) else { return None };
         let Some(offset) = Self::from_ptr_bits(ptr_bits, self.0) else { return None };
-        Some((offset.0 / word - Self::HEADER_WORDS) as u32)
+        Some(u32::from_ne_bytes((offset.0 / word - Self::HEADER_WORDS).to_ne_bytes()))
     }
 }
 
@@ -264,7 +264,7 @@ pub fn find_vtable_load_base(
     }
     let load = view.extra.get(to_idx(*view.data.get(fp_idx)?)..)?;
     let base_val = unwrap_freeze(view, *load.first()?);
-    let byte_off = *load.get(1)? as i32;
+    let byte_off = i32::from_ne_bytes(load.get(1)?.to_ne_bytes());
     let Ok(ptr_bits) = u8::try_from(view.head.ptr_bits) else { return None };
     let slot = VtableSlotOffset::from_ptr_bits(ptr_bits, byte_off)?;
     let base_idx = to_idx(base_val);

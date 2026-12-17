@@ -73,7 +73,7 @@ pub(crate) fn quoted(text: &str, out: &mut impl fmt::Write) -> fmt::Result {
         match c {
             '"' => out.write_str("\\\"")?,
             '\\' => out.write_str("\\\\")?,
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => write!(out, "\\x{:02x}", c as u32)?,
+            c if c.is_ascii_control() => write!(out, "\\x{:02x}", u32::from(c))?,
             c => out.write_char(c)?,
         }
     }

@@ -522,8 +522,8 @@ impl ValFact {
             if (cand_zeros & ones) == 0 {
                 zeros = cand_zeros;
             }
-            let u_lo = slo as u128 & mask;
-            let u_hi = shi as u128 & mask;
+            let u_lo = u128::from_ne_bytes(slo.to_ne_bytes()) & mask;
+            let u_hi = u128::from_ne_bytes(shi.to_ne_bytes()) & mask;
             let nlo = max_u128(lo, u_lo);
             let nhi = min_u128(hi, u_hi);
             if nlo <= nhi {
@@ -535,8 +535,8 @@ impl ValFact {
             if (zeros & cand_ones) == 0 {
                 ones = cand_ones;
             }
-            let u_lo = slo as u128 & mask;
-            let u_hi = shi as u128 & mask;
+            let u_lo = u128::from_ne_bytes(slo.to_ne_bytes()) & mask;
+            let u_hi = u128::from_ne_bytes(shi.to_ne_bytes()) & mask;
             let nlo = max_u128(lo, u_lo);
             let nhi = min_u128(hi, u_hi);
             if nlo <= nhi {
@@ -595,7 +595,7 @@ impl ValFact {
         }
 
         if slo == shi {
-            let c = slo as u128 & mask;
+            let c = u128::from_ne_bytes(slo.to_ne_bytes()) & mask;
             if (c & ones) == ones && (c & zeros) == 0 {
                 lo = c;
                 hi = c;
@@ -3701,10 +3701,13 @@ impl<'id> ValueInfo<'id> {
                         let cum_fact = if p != NONE {
                             let pe = at(val_ref_entries.as_slice(), start + to_idx(p), ValRefEntry::EMPTY);
                             if pe.jump_rel != NONE {
-                                let mid = val_ref_entries[start + to_idx(pe.jump_rel)];
-                                if mid.jump_len == pe.jump_len {
-                                    jump_rel = mid.jump_rel;
-                                    jump_len = 1 + 2 * pe.jump_len;
+                                if let Some(mid) = start.checked_add(to_idx(pe.jump_rel))
+                                    .and_then(|i| val_ref_entries.get(i))
+                                {
+                                    if mid.jump_len == pe.jump_len {
+                                        jump_rel = mid.jump_rel;
+                                        jump_len = 1 + 2 * pe.jump_len;
+                                    }
                                 }
                             }
                             pe.fact.refine(entry.fact, m)
@@ -3834,7 +3837,7 @@ impl<'id> ValueInfo<'id> {
             }
             // A jump is safe only when its endpoint also fails to contain b.
             let jump = to_idx(entry.jump_rel);
-            if jump < idx && slice[jump].tout < b_tout {
+            if jump < idx && slice.get(jump).is_some_and(|target| target.tout < b_tout) {
                 idx = jump;
                 continue;
             }

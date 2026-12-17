@@ -265,14 +265,14 @@ pub fn block_weighted_cost(view: &View<'_>, block: u32) -> u64 {
 /// (`max_acyclic[dst]`), eliminating per-basic-block fuel checks inside acyclic code.
 fn compute_superblock_weights<A: Allocator + Copy>(
     view: &View<'_>,
+    cfg: &CfgAnalysis<A>,
     backedges: &[(u32, u32)],
     alloc: A,
-) -> Vec<u64, A> {
+) -> Result<Vec<u64, A>, FuelError> {
     let blocks = view.blocks();
-    let cfg = CfgAnalysis::build(view, alloc);
     let mut own_cost = Vec::with_capacity_in(blocks, alloc);
     for b in 0..blocks {
-        own_cost.push(block_weighted_cost(view, b as u32));
+        own_cost.push(block_weighted_cost(view, to_u32(b)?));
     }
     let mut max_path = own_cost.clone();
 
@@ -285,23 +285,24 @@ fn compute_superblock_weights<A: Allocator + Copy>(
             let mut best_succ = 0u64;
             for &succ in cfg.succs(b) {
                 if !contains_edge(backedges, b, succ) {
-                    let s_cost = max_path.get(succ as usize).copied().unwrap_or(0);
+                    let s_cost = max_path.get(succ as usize).copied().ok_or(FuelError::TooLarge)?;
                     if s_cost > best_succ {
                         best_succ = s_cost;
                     }
                 }
             }
-            let cand = own_cost[b as usize].saturating_add(best_succ);
-            if cand > max_path[b as usize] {
-                max_path[b as usize] = cand;
+            let cand = own_cost.get(b as usize).ok_or(FuelError::TooLarge)?.saturating_add(best_succ);
+            let path = max_path.get_mut(b as usize).ok_or(FuelError::TooLarge)?;
+            if cand > *path {
+                *path = cand;
                 changed = true;
             }
         }
         if !changed {
-            break;
+            return Ok(max_path);
         }
     }
-    max_path
+    Err(FuelError::TooLarge)
 }
 
 /// Exclusive upper bound on valid LIR trap codes (matches `blaze_code::trap::DIV_ZERO`).
@@ -574,8 +575,16 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     // 1. Identify all DFS cycle-closing backedges `(src -> dst)` in the reachable CFG.
     //    By the White-Path Theorem, every directed cycle in ANY CFG (reducible or irreducible)
     //    traverses at least one edge targeting a Gray ancestor on the DFS stack.
-    let backedges = find_dfs_backedges(&view, alloc);
-    let superblock_weights = compute_superblock_weights(&view, &backedges, alloc);
+    let (backedges, superblock_weights) = {
+        let cfg = CfgAnalysis::build(&view, alloc);
+        // An incomplete CFG could hide a cycle or underestimate the cost of a path.
+        if !cfg.dom_settled {
+            return Err(FuelError::TooLarge);
+        }
+        let edges = find_dfs_backedges(&cfg, alloc)?;
+        let weights = compute_superblock_weights(&view, &cfg, &edges, alloc)?;
+        (edges, weights)
+    };
 
     // 2. Partition backedges into:
     //    - Plain (`Jump`/`Br`/`Switch`) target slots -> split via edge trampoline blocks.
@@ -584,7 +593,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     let mut trampolines: Vec<TrampolineSpec<'_>, A> = Vec::new_in(alloc);
     // Index the contiguous targets of each source block. Within each slice the
     // rewrite consumes split edges in operand order, including duplicate destinations.
-    let mut starts = Vec::with_capacity_in(orig_blocks + 1, alloc);
+    let mut starts = Vec::with_capacity_in(orig_blocks.checked_add(1).ok_or(FuelError::TooLarge)?, alloc);
     for b in 0..orig_blocks {
         starts.push(trampolines.len());
         let src = to_u32(b)?;
@@ -612,11 +621,18 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
                 )));
             }
         } else if fields.contains(&Field::Block) || fields.contains(&Field::Blocks) {
+            let mut valid = true;
             crate::cfg::for_each_succ(&view, src, |dst| {
                 if contains_edge(&backedges, src, dst) {
-                    header_check[dst as usize] = true;
+                    match header_check.get_mut(dst as usize) {
+                        Some(flag) => *flag = true,
+                        None => valid = false,
+                    }
                 }
             });
+            if !valid {
+                return Err(FuelError::InputVerify(verify::inst(&view, term, "invalid fuel successor")));
+            }
         }
     }
     starts.push(trampolines.len());
@@ -640,16 +656,14 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     let mut hdr_debit = Vec::from_elem_in(NONE, orig_blocks, alloc);
     let mut hdr_exhausted = Vec::from_elem_in(NONE, orig_blocks, alloc);
     let mut hdr_body = Vec::from_elem_in(NONE, orig_blocks, alloc);
-    blk_map[0] = entry_check_blk;
+    *blk_map.first_mut().ok_or(FuelError::EmptyFunction)? = entry_check_blk;
 
     for b in 1..orig_blocks {
-        if header_check[b] {
-            blk_map[b] = alloc_blk(&mut next_blk)?;
-            hdr_debit[b] = alloc_blk(&mut next_blk)?;
-            hdr_exhausted[b] = alloc_blk(&mut next_blk)?;
-            hdr_body[b] = alloc_blk(&mut next_blk)?;
-        } else {
-            blk_map[b] = alloc_blk(&mut next_blk)?;
+        *blk_map.get_mut(b).ok_or(FuelError::TooLarge)? = alloc_blk(&mut next_blk)?;
+        if *header_check.get(b).ok_or(FuelError::TooLarge)? {
+            *hdr_debit.get_mut(b).ok_or(FuelError::TooLarge)? = alloc_blk(&mut next_blk)?;
+            *hdr_exhausted.get_mut(b).ok_or(FuelError::TooLarge)? = alloc_blk(&mut next_blk)?;
+            *hdr_body.get_mut(b).ok_or(FuelError::TooLarge)? = alloc_blk(&mut next_blk)?;
         }
     }
 
@@ -659,7 +673,11 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
         t.exhausted_blk = alloc_blk(&mut next_blk)?;
     }
 
-    let splits = |b: usize| &trampolines[starts[b]..starts[b + 1]];
+    let splits = |b: usize| {
+        let start = *starts.get(b).ok_or(FuelError::TooLarge)?;
+        let end = *starts.get(b + 1).ok_or(FuelError::TooLarge)?;
+        trampolines.get(start..end).ok_or(FuelError::TooLarge)
+    };
 
     // 4. Clone function metadata tables and prepare any added signature rows.
     let mut out = copy_tables_empty_code(&view, alloc);
@@ -675,8 +693,8 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
             out.sig_params.push(ParamRec {
                 facts: 0,
                 ty: Ty::PTR.0,
-                ext: Ext::None as u8,
-                kind: ParamKind::Value as u8,
+                ext: Ext::None.to_byte(),
+                kind: ParamKind::Value.to_byte(),
             });
             out.sig_params.extend_from_slice(own.rets);
             let new_params = own.params.len().checked_add(1).ok_or(FuelError::TooLarge)?;
@@ -704,15 +722,15 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
             out.sig_params.push(ParamRec {
                 facts: 0,
                 ty: Ty::PTR.0,
-                ext: Ext::None as u8,
-                kind: ParamKind::Value as u8,
+                ext: Ext::None.to_byte(),
+                kind: ParamKind::Value.to_byte(),
             });
             let id = to_u32(out.sigs.len())?;
             out.sigs.push(SigRec {
                 first,
                 params: 1,
                 rets: 0,
-                conv: conv as u8,
+                conv: conv.to_byte(),
                 bits: 0,
                 pad: [0; 2],
             });
@@ -737,10 +755,10 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     begin_block(&mut out, view.block_kind(Block(0)))?;
     for old_p in entry_params.start..entry_params.end {
         let new_p = copy_remapped_with_fixups(&view, old_p, &val_map, Some(&blk_map), &mut out, &mut fixups);
-        val_map[old_p] = new_p;
+        *val_map.get_mut(old_p).ok_or(FuelError::TooLarge)? = new_p;
     }
     let fuel_ptr_val: u32 = match config.source {
-        FuelSource::Param(p) => val_map[p as usize],
+        FuelSource::Param(p) => *val_map.get(p as usize).ok_or(FuelError::TooLarge)?,
         FuelSource::AppendHiddenParam => emit_param(&mut out, Ty::PTR)?,
         FuelSource::StaticRef(ref_id) => emit_data_addr(&mut out, ref_id)?,
     };
@@ -761,7 +779,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     emit_block_body(
         &view,
         entry_params.end..entry_range.end,
-        splits(0),
+        splits(0)?,
         &mut val_map,
         &blk_map,
         &mut out,
@@ -774,7 +792,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
         let b_u32 = to_u32(b)?;
         let range = view.block(Block(b_u32));
         let kind = view.block_kind(Block(b_u32));
-        if header_check[b] {
+        if *header_check.get(b).ok_or(FuelError::TooLarge)? {
             let params = view.params(Block(b_u32));
             let cost = config
                 .cost
@@ -788,21 +806,24 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
             begin_block(&mut out, kind)?;
             for old_p in params.start..params.end {
                 let new_p = copy_remapped_with_fixups(&view, old_p, &val_map, Some(&blk_map), &mut out, &mut fixups);
-                val_map[old_p] = new_p;
+                *val_map.get_mut(old_p).ok_or(FuelError::TooLarge)? = new_p;
             }
-            let (vc, vcost) = emit_guard_check(&mut out, fuel_ptr_val, cost, hdr_exhausted[b], hdr_debit[b])?;
+            let exhausted = *hdr_exhausted.get(b).ok_or(FuelError::TooLarge)?;
+            let debit = *hdr_debit.get(b).ok_or(FuelError::TooLarge)?;
+            let body = *hdr_body.get(b).ok_or(FuelError::TooLarge)?;
+            let (vc, vcost) = emit_guard_check(&mut out, fuel_ptr_val, cost, exhausted, debit)?;
 
             begin_block(&mut out, BlockKind::Normal)?;
-            emit_guard_debit(&mut out, fuel_ptr_val, vc, vcost, hdr_body[b], &[])?;
+            emit_guard_debit(&mut out, fuel_ptr_val, vc, vcost, body, &[])?;
 
             begin_block(&mut out, BlockKind::Cold)?;
-            emit_guard_exhausted(&mut out, fuel_ptr_val, config.on_exhausted, hook_sig, hdr_body[b], &[])?;
+            emit_guard_exhausted(&mut out, fuel_ptr_val, config.on_exhausted, hook_sig, body, &[])?;
 
             begin_block(&mut out, BlockKind::Normal)?;
             emit_block_body(
                 &view,
                 params.end..range.end,
-                splits(b),
+                splits(b)?,
                 &mut val_map,
                 &blk_map,
                 &mut out,
@@ -813,7 +834,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
             emit_block_body(
                 &view,
                 range,
-                splits(b),
+                splits(b)?,
                 &mut val_map,
                 &blk_map,
                 &mut out,
@@ -829,7 +850,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
             return Err(FuelError::ZeroFuelCost);
         }
         min_charge = min_charge.min(t.cost);
-        let dst_blk = blk_map[t.target.block.0 as usize];
+        let dst_blk = *blk_map.get(t.target.block.0 as usize).ok_or(FuelError::TooLarge)?;
 
         begin_block(&mut out, BlockKind::Normal)?;
         let (vc, vcost) = emit_guard_check(&mut out, fuel_ptr_val, t.cost, t.exhausted_blk, t.debit_blk)?;
@@ -838,7 +859,7 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
         // have mappings. Both the debit and refill paths pass these same values.
         mapped_args.clear();
         for &arg in t.target.args.0 {
-            mapped_args.push(val_map[arg as usize]);
+            mapped_args.push(*val_map.get(arg as usize).ok_or(FuelError::TooLarge)?);
         }
         begin_block(&mut out, BlockKind::Normal)?;
         emit_guard_debit(&mut out, fuel_ptr_val, vc, vcost, dst_blk, &mapped_args)?;
@@ -851,12 +872,12 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     for fx in fixups.iter() {
         match *fx {
             ValFixup::Data { inst, old_val } => {
-                let mapped = val_map[old_val as usize];
-                out.data[inst] = mapped;
+                let mapped = *val_map.get(old_val as usize).ok_or(FuelError::TooLarge)?;
+                *out.data.get_mut(inst).ok_or(FuelError::TooLarge)? = mapped;
             }
             ValFixup::Extra { pos, old_val } => {
-                let mapped = val_map[old_val as usize];
-                out.extra[pos] = mapped;
+                let mapped = *val_map.get(old_val as usize).ok_or(FuelError::TooLarge)?;
+                *out.extra.get_mut(pos).ok_or(FuelError::TooLarge)? = mapped;
             }
         }
     }
@@ -939,7 +960,7 @@ fn to_u32(v: usize) -> Result<u32, FuelError> {
 /// Iterative 3-color DFS from entry block `0` collecting all cycle-closing backedges `(src, dst)`.
 ///
 /// Deterministic, zero recursion, bounded to `O(V + E)` work (rule 18 `bounded-progress`).
-fn find_dfs_backedges<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Vec<(u32, u32), A> {
+fn find_dfs_backedges<A: Allocator + Copy>(cfg: &CfgAnalysis<A>, alloc: A) -> Result<Vec<(u32, u32), A>, FuelError> {
     #[derive(Clone, Copy)]
     enum Color {
         White,
@@ -947,14 +968,13 @@ fn find_dfs_backedges<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Vec<(u3
         Black,
     }
 
-    let cfg = CfgAnalysis::build(view, alloc);
-    let blocks = view.blocks();
+    let blocks = cfg.blocks;
     let mut color = Vec::from_elem_in(Color::White, blocks, alloc);
     let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, alloc);
     let mut backedges: Vec<(u32, u32), A> = Vec::new_in(alloc);
 
-    if blocks > 0 {
-        color[0] = Color::Gray;
+    if let Some(first) = color.first_mut() {
+        *first = Color::Gray;
         stack.push((0, 0));
     }
 
@@ -963,12 +983,10 @@ fn find_dfs_backedges<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Vec<(u3
         if let Some(&v) = succs.get(next_i) {
             stack.push((u, next_i.saturating_add(1)));
             let vi = v as usize;
-            if vi >= blocks {
-                continue;
-            }
-            match color[vi] {
+            let state = color.get_mut(vi).ok_or(FuelError::TooLarge)?;
+            match *state {
                 Color::White => {
-                    color[vi] = Color::Gray;
+                    *state = Color::Gray;
                     stack.push((v, 0));
                 }
                 Color::Gray => {
@@ -977,13 +995,13 @@ fn find_dfs_backedges<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Vec<(u3
                 Color::Black => {}
             }
         } else {
-            color[u as usize] = Color::Black;
+            *color.get_mut(u as usize).ok_or(FuelError::TooLarge)? = Color::Black;
         }
     }
 
     backedges.sort_unstable();
     backedges.dedup();
-    backedges
+    Ok(backedges)
 }
 
 #[inline]
@@ -1068,7 +1086,7 @@ fn begin_block<A: Allocator>(out: &mut Func<A>, kind: BlockKind) -> Result<u32, 
     let start = to_u32(out.ops.len())?;
     let id = to_u32(out.block_starts.len())?;
     out.block_starts.push(start);
-    out.block_kinds.push(kind as u8);
+    out.block_kinds.push(kind.to_byte());
     Ok(id)
 }
 
@@ -1080,7 +1098,7 @@ fn push_inst<A: Allocator>(
     data: u32,
 ) -> Result<u32, FuelError> {
     let id = to_u32(out.ops.len())?;
-    out.ops.push(op as u8);
+    out.ops.push(op.to_byte());
     out.flags.push(flags.0);
     out.tys.push(ty.0);
     out.data.push(data);
@@ -1098,12 +1116,14 @@ fn emit_data_addr<A: Allocator>(out: &mut Func<A>, ref_id: RefId) -> Result<u32,
 }
 
 fn emit_iconst_i64<A: Allocator>(out: &mut Func<A>, val: u64) -> Result<u32, FuelError> {
-    if i32::try_from(val as i64).is_ok() {
-        push_inst(out, Op::Iconst, Flags::NONE, Ty::I64, val as u32)
+    let [a, b, c, d, e, f, g, h] = val.to_le_bytes();
+    let low = u32::from_le_bytes([a, b, c, d]);
+    if i32::try_from(i64::from_ne_bytes(val.to_ne_bytes())).is_ok() {
+        push_inst(out, Op::Iconst, Flags::NONE, Ty::I64, low)
     } else {
         let extra = to_u32(out.extra.len())?;
-        out.extra.push(val as u32);
-        out.extra.push((val >> 32) as u32);
+        out.extra.push(low);
+        out.extra.push(u32::from_le_bytes([e, f, g, h]));
         push_inst(out, Op::IconstWide, Flags::NONE, Ty::I64, extra)
     }
 }
@@ -1257,7 +1277,7 @@ impl<A: Allocator> RewriteSink for TrampolineSink<'_, '_, A> {
     }
 
     fn put_block(&mut self, block: u32) -> Result<(), FuelError> {
-        self.out.extra.push(self.blk_map[block as usize]);
+        self.out.extra.push(*self.blk_map.get(block as usize).ok_or(FuelError::TooLarge)?);
         Ok(())
     }
 
@@ -1308,15 +1328,15 @@ fn emit_block_body<A: Allocator>(
     let split_term = if splits.is_empty() { None } else { body.next_back() };
     for inst in body {
         let new_v = copy_remapped_with_fixups(view, inst, val_map, Some(blk_map), out, fixups);
-        val_map[inst] = new_v;
+        *val_map.get_mut(inst).ok_or(FuelError::TooLarge)? = new_v;
     }
     if let Some(term) = split_term {
         let dst_extra = to_u32(out.extra.len())?;
         let mut sink = TrampolineSink { remaining: splits, ordinal: 0, val_map, blk_map, out, fixups };
         rewrite_fields(
-            &view.extra[view.data[term] as usize..],
+            view.extra.get(*view.data.get(term).ok_or(FuelError::TooLarge)? as usize..).ok_or(FuelError::TooLarge)?,
             view.op(term).info().layout.fields(),
-            Ty(view.tys[term]),
+            Ty(*view.tys.get(term).ok_or(FuelError::TooLarge)?),
             view.tys,
             &mut sink,
         )?;
@@ -1325,13 +1345,13 @@ fn emit_block_body<A: Allocator>(
                 view, term, "plain branch did not consume all split targets",
             )));
         }
-        val_map[term] = to_u32(out.ops.len())?;
-        out.ops.push(view.ops[term]);
-        out.flags.push(view.flags[term]);
-        out.tys.push(view.tys[term]);
+        *val_map.get_mut(term).ok_or(FuelError::TooLarge)? = to_u32(out.ops.len())?;
+        out.ops.push(*view.ops.get(term).ok_or(FuelError::TooLarge)?);
+        out.flags.push(*view.flags.get(term).ok_or(FuelError::TooLarge)?);
+        out.tys.push(*view.tys.get(term).ok_or(FuelError::TooLarge)?);
         out.data.push(dst_extra);
-        out.attrs.push(view.attrs[term]);
-        out.locs.push(view.locs[term]);
+        out.attrs.push(*view.attrs.get(term).ok_or(FuelError::TooLarge)?);
+        out.locs.push(*view.locs.get(term).ok_or(FuelError::TooLarge)?);
     }
     Ok(())
 }

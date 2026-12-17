@@ -92,7 +92,7 @@ pub enum Outcome<A: Allocator> {
 impl<A: Allocator, B: Allocator> PartialEq<Outcome<B>> for Outcome<A> {
     fn eq(&self, other: &Outcome<B>) -> bool {
         match (self, other) {
-            (Outcome::Returned(a), Outcome::Returned(b)) => a[..] == b[..],
+            (Outcome::Returned(a), Outcome::Returned(b)) => a.as_slice() == b.as_slice(),
             (Outcome::Trapped(a), Outcome::Trapped(b)) => a == b,
             (Outcome::Undefined { inst: a, why: x }, Outcome::Undefined { inst: b, why: y }) => {
                 a == b && x == y
@@ -186,6 +186,19 @@ pub fn run_in<A: Allocator + Clone>(
 }
 
 impl<A: Allocator + Clone> Run<'_, A> {
+    fn result_ty(&self, inst: usize) -> Result<crate::Ty, EvalError> {
+        self.view.tys.get(inst).copied().map(crate::Ty)
+            .ok_or_else(|| self.refuse(inst, "a missing result type"))
+    }
+
+    fn set(&mut self, inst: usize, value: Val) -> Result<(), EvalError> {
+        let Some(dest) = self.values.get_mut(inst) else {
+            return Err(self.refuse(inst, "a result outside its frame"));
+        };
+        *dest = Some(value);
+        Ok(())
+    }
+
     fn get(&self, inst: usize, value: Value) -> Result<Val, EvalError> {
         self.values.get(value.index()).copied().flatten().ok_or(EvalError::Unset { inst, value })
     }
@@ -206,7 +219,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
 
     /// The width of instruction `inst`'s result, a scalar integer.
     fn width(&self, inst: usize) -> Result<u32, EvalError> {
-        let ty = self.view.ty(Value(inst as u32));
+        let ty = self.result_ty(inst)?;
         match ty.is_scalar() && ty.is_int() {
             true => Ok(ty.bits(self.view.head.ptr_bits)),
             false => Err(EvalError::Unsupported {
@@ -347,7 +360,8 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 if self.view.head.ptr_bits == 32 && size_u32 > i32::MAX as u32 {
                     return Err(self.refuse(inst, "a dynamic allocation larger than target isize::MAX"));
                 }
-                let align_log2 = align.trailing_zeros() as u8;
+                let align_log2 = u8::try_from(align.trailing_zeros())
+                    .map_err(|_| self.refuse(inst, "a dynamic alignment beyond u8"))?;
                 let Some(slot) = self.memory.dyn_alloc(size_u32, align_log2) else {
                     return Err(EvalError::Unsupported {
                         inst,
@@ -383,15 +397,15 @@ impl<A: Allocator + Clone> Run<'_, A> {
                     // Plain ptr_add wraps at the target address width. Provenance-free
                     // pointers store unsigned addresses, slot offsets are signed.
                     let bits = self.view.head.ptr_bits;
-                    let sum = offset.wrapping_add(by) as u128;
+                    let sum = u128::from_ne_bytes(offset.wrapping_add(by).to_ne_bytes());
                     let offset = if slot == Val::NO_SLOT {
-                        (sum & crate::arith::mask(bits)) as i128
+                        i128::from_ne_bytes((sum & crate::arith::mask(bits)).to_ne_bytes())
                     } else {
                         sext(sum, bits)
                     };
                     Val::Ptr { slot, offset }
                 } else {
-                    if sext(by as u128, self.view.head.ptr_bits) != by {
+                    if sext(u128::from_ne_bytes(by.to_ne_bytes()), self.view.head.ptr_bits) != by {
                         return undefined("an `inbounds` step outside target isize");
                     }
                     match self.inbounds(inst, slot, offset, by)? {
@@ -429,7 +443,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
             }
             Op::Null | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr => self.pointer(inst, op)?,
             Op::DataAddr | Op::TlsAddr | Op::FuncAddr => self.address_of(inst)?,
-            Op::Uninit => match self.view.ty(Value(inst as u32)).is_scalar() {
+            Op::Uninit => match self.result_ty(inst)?.is_scalar() {
                 true => Val::Uninit,
                 false => return Err(self.refuse(inst, "an `uninit` of a vector or compound")),
             },
@@ -499,7 +513,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 return Err(self.refuse(inst, "this operation"));
             }
         };
-        self.values[inst] = Some(value);
+        self.set(inst, value)?;
         Ok(Resume::At(inst + 1))
     }
 
@@ -513,7 +527,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 what: "a target given another number of arguments than its parameters",
             });
         }
-        let mut args = Vec::new_in(&self.alloc);
+        let mut args = Vec::new_in(self.alloc.clone());
         args.try_reserve_exact(to.args.len())
             .map_err(|_| self.refuse(inst, "block arguments beyond the evaluator's capacity"))?;
         for value in to.args.iter() {
@@ -521,7 +535,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
         }
         let next = params.end;
         for (param, arg) in params.zip(args) {
-            self.values[param] = Some(arg);
+            self.set(param, arg)?;
         }
         Ok(Resume::At(next))
     }
@@ -558,7 +572,7 @@ fn stack_restore_keeps_only_active_saves_of_the_current_frame() {
     let mut memory = Memory::new_in(TestHeap);
     let root = memory.next;
     let guessed = Val::Ptr { slot: root, offset: 0 };
-    memory.reserve_inputs(&[guessed]);
+    assert_eq!(memory.reserve_inputs(&[guessed]), Some(()));
     let first = memory.stack_save(root).expect("root save");
     assert!(memory.stack_restore(root, guessed).is_err());
     let child = memory.next;

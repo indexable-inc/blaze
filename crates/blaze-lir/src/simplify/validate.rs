@@ -25,7 +25,7 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
-use super::{semproof::compatible_signatures, set_at, trunc_u32};
+use super::{semproof::compatible_signatures, set_at, trunc_u32, trunc_u64};
 use crate::{
     Block, View,
     eval::{self, EvalError, Outcome, Val},
@@ -59,8 +59,8 @@ const BOUNDARY_SEEDS: [u64; 26] = [
     0x7fff_ffff,
     0x8000_0000,
     0xffff_ffff,
-    i64::MAX as u64,
-    i64::MIN as u64,
+    u64::from_le_bytes(i64::MAX.to_le_bytes()),
+    u64::from_le_bytes(i64::MIN.to_le_bytes()),
     u64::MAX,
     u64::MAX - 1,
     0x5555_5555_5555_5555,
@@ -211,11 +211,6 @@ const fn mask_u64(bits: u32) -> u64 {
     }
 }
 
-#[inline]
-fn trunc_u64(v: u128) -> u64 {
-    u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0)
-}
-
 /// Validated scalar integer ABI extracted from a pair of LIR views.
 struct ScalarAbi<A: Allocator> {
     param_bits: Vec<u32, A>,
@@ -239,7 +234,9 @@ fn check_compatible_abi<A: Allocator + Copy>(
 
     let b_params = before.params(Block(0));
     let a_params = after.params(Block(0));
-    if b_params.len() != a_params.len() {
+    // The signature bounds both argument arrays by the u16 parameter count.
+    let sig_b = before.try_sig(SigId(before.head.sig))?;
+    if b_params.len() != sig_b.params.len() || b_params.len() != a_params.len() {
         return None;
     }
 
@@ -263,11 +260,10 @@ fn check_compatible_abi<A: Allocator + Copy>(
         param_bits.push(bits);
     }
 
-    let sig_b = before.sig(SigId(before.head.sig));
     let ret_bits = match sig_b.rets.len() {
         0 => None,
         1 => {
-            let rb = Ty(sig_b.rets[0].ty);
+            let rb = Ty(sig_b.rets.first()?.ty);
             if !rb.is_scalar() || !rb.is_int() {
                 return None;
             }
@@ -498,7 +494,8 @@ pub fn validate_equivalence<A: Allocator + Copy>(
 
     // 2. Structured SMT boundary cartesian suite for wider bit-vector domains.
     {
-        let mut domains: Vec<Vec<u64, A>, A> = Vec::with_capacity_in(n_params, alloc);
+        // Each domain contains at least 0 and 1. A 64th factor overflows cart_total.
+        let mut domains: Vec<Vec<u64, A>, A> = Vec::with_capacity_in(n_params.min(63), alloc);
         let mut cart_total = 1u64;
         for &bits in abi.param_bits.as_slice() {
             let dom = boundary_values_for_width(bits, alloc);

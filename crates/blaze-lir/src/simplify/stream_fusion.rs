@@ -792,7 +792,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         };
         let t_argc = to_idx(t_argc_u32);
         let t_args_start = br_at + 3;
-        let f_at = t_args_start + t_argc;
+        let Some(f_at) = t_args_start.checked_add(t_argc) else { continue };
         let Some(&f_blk) = view.extra.get(f_at) else {
             continue;
         };
@@ -801,6 +801,10 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         };
         let f_argc = to_idx(f_argc_u32);
         let f_args_start = f_at + 2;
+        let Some(f_end) = f_args_start.checked_add(f_argc) else { continue };
+        if f_end > view.extra.len() {
+            continue;
+        }
 
         if t_blk == f_blk || t_blk == b32 || f_blk == b32 {
             continue;
@@ -868,7 +872,9 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 argc: tc,
             }
         };
-        if view.block_kind(Block(cand.join_blk)) != BlockKind::Normal {
+        if view.block_kind(Block(cand.join_blk)) != BlockKind::Normal
+            || cand.argc != view.params(Block(cand.join_blk)).len()
+        {
             continue;
         }
         // Verify every differing argument has a scalar type (`Op::Select` requires scalar/vector,

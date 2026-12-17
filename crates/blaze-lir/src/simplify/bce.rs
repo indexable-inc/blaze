@@ -613,7 +613,7 @@ impl<A: Allocator> FactView<'_, A> {
                         if idx != NONE {
                             #[cfg(test)]
                             t.work_ops.set(t.work_ops.get() + 1);
-                            if let Some(hit) = visit(t.facts[to_idx(idx)]) {
+                            if let Some(hit) = visit(*t.facts.get(to_idx(idx))?) {
                                 return Some(hit);
                             }
                         }
@@ -1305,26 +1305,33 @@ impl<A: Allocator> ActiveFacts<A> {
         self.facts.push(fact);
         let prev = self.pairs.insert(pair_key(fact.a, fact.b), idx).unwrap_or(NONE);
         self.pair_links.push(FactLink { fact_idx: idx, prev });
-        self.link(view, idx, fact.a, fact.b, fact.cond);
+        self.link(view, idx, fact.a, fact.b, fact.cond).ok_or(SimplifyError::Refused {
+            inst: to_idx(fact.a), what: "invalid BCE fact link",
+        })?;
         if fact.a != fact.b {
-            self.link(view, idx, fact.b, fact.a, fact.cond.swap());
+            self.link(view, idx, fact.b, fact.a, fact.cond.swap()).ok_or(SimplifyError::Refused {
+                inst: to_idx(fact.a), what: "invalid BCE fact link",
+            })?;
         }
         Ok(())
     }
 
-    fn link(&mut self, view: &View<'_>, fact_idx: u32, val: u32, other: u32, cond: IntCond) {
+    fn link(&mut self, view: &View<'_>, fact_idx: u32, val: u32, other: u32, cond: IntCond) -> Option<()> {
         let i = to_idx(val);
         let id = to_u32(self.links.len());
-        self.links.push(FactLink { fact_idx, prev: self.head[i] });
-        self.head[i] = id;
-        self.deg[i] += 1;
-        let first = &mut self.first[i];
+        let head = self.head.get_mut(i)?;
+        self.links.push(FactLink { fact_idx, prev: *head });
+        *head = id;
+        let degree = self.deg.get_mut(i)?;
+        *degree = degree.checked_add(1)?;
+        let first = self.first.get_mut(i)?;
         if let Some((c, width)) = const_int(view, to_idx(other)) {
             let const_id = to_u32(self.const_links.len());
-            let prev = self.const_head[i];
+            let const_head = self.const_head.get_mut(i)?;
+            let prev = *const_head;
             let mut strongest = self.const_links.get(to_idx(prev))
                 .map_or([NONE; IntCond::ALL.len()], |bounds| bounds.strongest);
-            let slot = &mut strongest[to_idx(cond.word())];
+            let slot = strongest.get_mut(to_idx(cond.word()))?;
             let old = self.facts.get(to_idx(*slot))
                 .and_then(|f| f.oriented(val))
                 .and_then(|(_, rhs)| const_int(view, to_idx(rhs)));
@@ -1332,7 +1339,7 @@ impl<A: Allocator> ActiveFacts<A> {
                 *slot = fact_idx;
             }
             self.const_links.push(ConstantBounds { fact_idx, prev, strongest });
-            self.const_head[i] = const_id;
+            *const_head = const_id;
         } else if first.ugt_nonconst == NONE && cond == IntCond::Ugt {
             first.ugt_nonconst = id;
         }
@@ -1341,6 +1348,7 @@ impl<A: Allocator> ActiveFacts<A> {
         {
             first.affine = id;
         }
+        Some(())
     }
 
     fn unlink(&mut self, val: u32) -> Option<()> {
@@ -1383,8 +1391,8 @@ impl<A: Allocator> ActiveFacts<A> {
             if id == NONE { break; }
             #[cfg(test)]
             self.work_ops.set(self.work_ops.get() + 1);
-            let link = &links[to_idx(id)];
-            if let Some(result) = visit(self.facts[to_idx(link.fact_idx)]) {
+            let link = links.get(to_idx(id))?;
+            if let Some(result) = visit(*self.facts.get(to_idx(link.fact_idx))?) {
                 return Some(result);
             }
             id = link.prev;
@@ -1528,18 +1536,18 @@ impl<A: Allocator> FactView<'_, A> {
                 let mut recent = [0usize; CANDIDATES];
                 let mut count = 0;
                 while id != NONE && count < CANDIDATES {
-                    let link = &t.links[to_idx(id)];
+                    let link = t.links.get(to_idx(id))?;
                     if to_idx(link.fact_idx) < CANDIDATES {
                         break;
                     }
-                    recent[count] = to_idx(link.fact_idx);
+                    *recent.get_mut(count)? = to_idx(link.fact_idx);
                     count += 1;
                     id = link.prev;
                 }
                 for &i in recent.iter().take(count).rev() {
                     #[cfg(test)]
                     t.work_ops.set(t.work_ops.get() + 1);
-                    if let Some(hit) = visit(t.facts[i]) {
+                    if let Some(hit) = visit(*t.facts.get(i)?) {
                         return Some(hit);
                     }
                 }
@@ -1640,10 +1648,11 @@ struct FactScopes<A: Allocator> {
 
 impl<A: Allocator + Copy> FactScopes<A> {
     fn enter(&mut self, view: &View<'_>, b: usize, derived_limit: usize) -> Result<(), SimplifyError> {
-        if let Some(f) = self.edge_intersect_fact[b] {
+        let invalid = || SimplifyError::Refused { inst: b, what: "invalid BCE block scope" };
+        if let Some(f) = *self.edge_intersect_fact.get(b).ok_or_else(invalid)? {
             self.active.push_rel(view, f)?;
         }
-        if let Some(edge) = self.branches[b] {
+        if let Some(edge) = *self.branches.get(b).ok_or_else(invalid)? {
             self.active.push_bool(edge.cv, edge.truth);
             if edge.raw != edge.cv {
                 self.active.push_bool(edge.raw, edge.raw_truth);
@@ -1652,8 +1661,8 @@ impl<A: Allocator + Copy> FactScopes<A> {
                 self.active.push_rel(view, f)?;
             }
         }
-        for i in self.ranges[b].clone().take(derived_limit) {
-            self.active.push_rel(view, self.derived[i])?;
+        for i in self.ranges.get(b).ok_or_else(invalid)?.clone().take(derived_limit) {
+            self.active.push_rel(view, *self.derived.get(i).ok_or_else(invalid)?)?;
         }
         Ok(())
     }
@@ -2457,7 +2466,9 @@ fn derive_header<A: Allocator + Copy>(
                 scopes.derived.push(RelFact { cond, a: p_inst, b: bound });
             }
         }
-        scopes.ranges[h] = start..scopes.derived.len();
+        *scopes.ranges.get_mut(h).ok_or(SimplifyError::Refused {
+            inst: h, what: "invalid BCE block index",
+        })? = start..scopes.derived.len();
     }
     Ok(())
 }
@@ -2530,7 +2541,9 @@ fn eliminate_impl<A: Allocator + Copy>(
     // where every incoming edge is guarded by `Ult`).
     for &h_u32 in cfg_analysis.rpo.iter() {
         let h = to_idx(h_u32);
-        branches[h] = unique_branch(&view, &cfg_analysis, h_u32);
+        *branches.get_mut(h).ok_or(SimplifyError::Refused {
+            inst: h, what: "invalid BCE block index",
+        })? = unique_branch(&view, &cfg_analysis, h_u32);
         if h == 0 {
             continue;
         }
@@ -2615,7 +2628,9 @@ fn eliminate_impl<A: Allocator + Copy>(
                 EdgeRhs::Param(pb) => to_u32(h_params.start + pb),
                 EdgeRhs::Inv(iv) => iv,
             };
-            edge_intersect_fact[h] = Some(RelFact {
+            *edge_intersect_fact.get_mut(h).ok_or(SimplifyError::Refused {
+                inst: h, what: "invalid BCE block index",
+            })? = Some(RelFact {
                 cond: IntCond::Ult,
                 a: to_u32(h_params.start + pa),
                 b: rhs_val,

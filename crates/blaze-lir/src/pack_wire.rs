@@ -55,7 +55,10 @@ impl fmt::Display for PackWireError {
         match self {
             Self::InvalidData(e) => write!(f, "invalid BZLP01 function: {e}"),
             Self::InvalidFlags(i) => write!(f, "invalid flags at instruction {i}"),
-            other => write!(f, "BZLP01: {other:?}"),
+            Self::BadMagic | Self::UnsupportedVersion | Self::SchemaMismatch | Self::Truncated
+            | Self::TrailingBytes | Self::CorruptStream | Self::BadPaletteIndex
+            | Self::InvalidOpcode | Self::InvalidType | Self::CountOverflow
+            | Self::AllocationFailed => write!(f, "BZLP01: {self:?}"),
         }
     }
 }
@@ -63,7 +66,12 @@ impl fmt::Display for PackWireError {
 impl core::error::Error for PackWireError {}
 
 fn word(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    // Row chunks are exactly four bytes. Read the low word of a longer suffix.
+    let mut raw = [0; 4];
+    for (slot, &byte) in raw.iter_mut().zip(bytes) {
+        *slot = byte;
+    }
+    u32::from_le_bytes(raw)
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -73,6 +81,14 @@ fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     let (prefix, tail) = bytes.split_at(n);
     *bytes = tail;
     Ok(prefix)
+}
+
+fn read_bytes<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
+    take(bytes, N)?.try_into().map_err(|_| Error::Truncated)
+}
+
+fn read_word(bytes: &mut &[u8]) -> Result<u32> {
+    Ok(u32::from_le_bytes(read_bytes(bytes)?))
 }
 
 fn charge(total: &mut usize, count: usize, width: usize) -> Result<()> {
@@ -95,14 +111,15 @@ struct Group {
 
 static GROUPS: [Group; 256] = {
     let mut table = [Group { offsets: [0; 4], masks: [0; 4], advance: 0 }; 256];
-    let mut tag = 0;
+    let mut tag = 0usize;
     while tag < 256 {
-        let mut lane = 0;
+        let mut lane = 0usize;
         while lane < 4 {
-            let len = 1 + ((tag >> (lane * 2)) & 3);
+            let [low, ..] = ((tag >> (lane * 2)) & 3usize).to_le_bytes();
+            let len = 1 + low;
             table[tag].offsets[lane] = table[tag].advance;
             table[tag].masks[lane] = u32::MAX >> (32 - 8 * len);
-            table[tag].advance += len as u8;
+            table[tag].advance += len;
             lane += 1;
         }
         tag += 1;
@@ -162,8 +179,9 @@ fn put_groups(out: &mut impl Output, values: impl ExactSizeIterator<Item = u32>)
     let tags = out.zeros(crate::arith::ceil_div_usize(n, 4));
     for (i, value) in values.enumerate() {
         let len = 4 - (value | 1).leading_zeros() as usize / 8;
-        out.tag_bits(tags + i / 4, ((len - 1) << (2 * (i % 4))) as u8)?;
-        out.write_bytes(&value.to_le_bytes()[..len]);
+        let code = u8::try_from(len - 1).map_err(|_| Error::CountOverflow)?;
+        out.tag_bits(tags + i / 4, code << (2 * (i % 4)))?;
+        out.write_bytes(value.to_le_bytes().get(..len).ok_or(Error::CountOverflow)?);
     }
     out.zeros((4 - n % 4) % 4 + 4);
     Ok(())
@@ -182,16 +200,20 @@ impl Column<'_> {
         }
         let tags = crate::arith::ceil_div_usize(n, 4);
         let codes = self.bytes.get(..tags).ok_or(Error::Truncated)?;
-        if n % 4 != 0 && codes[tags - 1] >> (2 * (n % 4)) != 0 {
+        if n % 4 != 0 && *codes.last().ok_or(Error::Truncated)? >> (2 * (n % 4)) != 0 {
             return Err(Error::CorruptStream);
         }
         // Each lane was charged at least two decoded bytes. At most LIMIT / 8
         // tags each advance by at most 16 bytes, even on a 32-bit host.
-        let size = codes.iter().map(|&tag| GROUPS[tag as usize].advance as usize).sum::<usize>();
+        let mut size = 0usize;
+        for &tag in codes {
+            let group = GROUPS.get(usize::from(tag)).ok_or(Error::CorruptStream)?;
+            size += usize::from(group.advance);
+        }
         self.exact(tags + size + 4)?;
         // Zero spare tag bits give each spare lane exactly one byte.
         let spare = tags * 4 - n;
-        if self.bytes[tags + size - spare..].iter().any(|&b| b != 0) {
+        if self.bytes.get(tags + size - spare..).ok_or(Error::Truncated)?.iter().any(|&b| b != 0) {
             return Err(Error::CorruptStream);
         }
         Ok(())
@@ -207,17 +229,17 @@ impl Column<'_> {
     // check_groups proved the length, including four readable bytes after
     // the final lane. Keep the incomplete group out of the common path.
     fn groups(self, n: usize, mut emit: impl FnMut(u32) -> Result<()>) -> Result<()> {
-        let (tags, mut data) = self.bytes.split_at(crate::arith::ceil_div_usize(n, 4));
-        for &tag in &tags[..n / 4] {
-            let (values, width) = unpack_group(tag, data);
+        let mut data = self.bytes;
+        let tags = take(&mut data, crate::arith::ceil_div_usize(n, 4))?;
+        for &tag in tags.iter().take(n / 4) {
+            let values = unpack_group(tag, &mut data)?;
             for value in values {
                 emit(value)?;
             }
-            data = &data[width..];
         }
         if n % 4 != 0 {
-            let (values, _) = unpack_group(tags[n / 4], data);
-            for &value in &values[..n % 4] {
+            let values = unpack_group(*tags.last().ok_or(Error::Truncated)?, &mut data)?;
+            for value in values.into_iter().take(n % 4) {
                 emit(value)?;
             }
         }
@@ -226,13 +248,18 @@ impl Column<'_> {
 }
 
 #[inline]
-fn unpack_group(tag: u8, data: &[u8]) -> ([u32; 4], usize) {
+fn unpack_group(tag: u8, data: &mut &[u8]) -> Result<[u32; 4]> {
     if tag == 0 {
-        return ([data[0] as u32, data[1] as u32, data[2] as u32, data[3] as u32], 4);
+        return Ok(read_bytes::<4>(data)?.map(u32::from));
     }
-    let group = &GROUPS[tag as usize];
-    let lane = |i: usize| word(&data[group.offsets[i] as usize..]) & group.masks[i];
-    ([lane(0), lane(1), lane(2), lane(3)], group.advance as usize)
+    let group = GROUPS.get(usize::from(tag)).ok_or(Error::CorruptStream)?;
+    let mut values = [0; 4];
+    for ((slot, offset), mask) in values.iter_mut().zip(group.offsets).zip(group.masks) {
+        let mut tail = data.get(usize::from(offset)..).ok_or(Error::Truncated)?;
+        *slot = read_word(&mut tail)? & mask;
+    }
+    take(data, usize::from(group.advance))?;
+    Ok(values)
 }
 
 fn zig(value: u32) -> u32 {
@@ -248,13 +275,11 @@ fn unzig(value: u32) -> u32 {
 fn put_rows<T: Record>(out: &mut impl Output, rows: &[T]) -> Result<()> {
     let bytes = bytes_of_slice(rows);
     let stride = size_of::<T>();
-    put_groups(
-        out,
-        bytes.chunks_exact(4).enumerate().map(|(i, chunk)| {
-            let prev = if i * 4 < stride { 0 } else { word(&bytes[i * 4 - stride..]) };
-            zig(word(chunk).wrapping_sub(prev))
-        }),
-    )
+    let mut preceding = bytes.chunks_exact(4);
+    put_groups(out, bytes.chunks_exact(4).enumerate().map(|(i, chunk)| {
+        let prev = if i < stride / 4 { 0 } else { preceding.next().map_or(0, word) };
+        zig(word(chunk).wrapping_sub(prev))
+    }))
 }
 
 // A single aligned row, including record_at's required header space. The
@@ -268,7 +293,7 @@ fn get_rows<T: Record, A: Allocator>(col: Column<'_>, dst: &mut Vec<T, A>) -> Re
     let mut scratch = Scratch([0; ROW + 64]);
     let mut pos = ROW;
     col.groups(col.n * stride / 4, |delta| {
-        let slot = &mut scratch.0[pos..pos + 4];
+        let slot = scratch.0.get_mut(pos..pos + 4).ok_or(Error::CorruptStream)?;
         let value = word(slot).wrapping_add(unzig(delta));
         slot.copy_from_slice(&value.to_le_bytes());
         pos += 4;
@@ -284,15 +309,15 @@ fn get_rows<T: Record, A: Allocator>(col: Column<'_>, dst: &mut Vec<T, A>) -> Re
 // Data contains inline SSA values, offsets into extra, and arbitrary bits.
 // Only Extra instructions advance the previous-offset predictor.
 fn data_transform<const ENCODE: bool>(ops: &[u8]) -> impl FnMut(u32) -> u32 + '_ {
-    let mut at = 0;
+    let mut instructions = (0u32..).zip(ops.iter().copied().filter_map(Op::from_byte));
     let mut prev = 0u32;
     move |word| {
-        let i = at;
-        at += 1;
-        match crate::op::INFOS[ops[i] as usize].layout {
+        // Both paths establish one valid opcode per word before applying the transform.
+        let Some((i, op)) = instructions.next() else { return word };
+        match op.info().layout {
             Layout::Data(field) => {
                 if field == Field::Value {
-                    (i as u32).wrapping_sub(word)
+                    i.wrapping_sub(word)
                 } else {
                     word
                 }
@@ -316,15 +341,10 @@ fn data_transform<const ENCODE: bool>(ops: &[u8]) -> impl FnMut(u32) -> u32 + '_
 // instruction. Subtraction is its own inverse, including for forward refs,
 // wide constants, counts, condition codes, target blocks and switch masks.
 fn extra_transform<'a>(ops: &'a [u8], data: &'a [u32]) -> impl FnMut(u32) -> u32 + 'a {
-    let mut starts = ops
-        .iter()
-        .enumerate()
-        .filter_map(move |(i, &op)| {
-            if matches!(crate::op::INFOS[op as usize].layout, Layout::Extra(_)) {
-                Some((data[i], i as u32))
-            } else {
-                None
-            }
+    let mut starts = (0u32..)
+        .zip(ops.iter().zip(data))
+        .filter_map(|(i, (&op, &value))| {
+            matches!(Op::from_byte(op)?.info().layout, Layout::Extra(_)).then_some((value, i))
         })
         .peekable();
     let mut owner = 0u32;
@@ -431,56 +451,61 @@ const PAIRS: [(Op, Op); 64] = {
 static PAIR_TOKEN: [[u8; Op::COUNT]; Op::COUNT] = {
     let mut tokens = [[0; Op::COUNT]; Op::COUNT];
     let mut i = 0;
+    let mut token = PAIR;
     while i < PAIRS.len() {
         let (a, b) = PAIRS[i];
-        tokens[a.to_byte() as usize][b.to_byte() as usize] = PAIR + i as u8;
+        tokens[a.to_byte() as usize][b.to_byte() as usize] = token;
+        token = token.wrapping_add(1);
         i += 1;
     }
     tokens
 };
 
 fn put_ops(out: &mut impl Output, mut ops: &[u8]) {
-    while let Some(&op) = ops.first() {
-        let run = ops.iter().take(255).take_while(|&&x| x == op).count();
+    while let Some((&op, rest)) = ops.split_first() {
+        let run = rest.iter().zip(2..=u8::MAX).take_while(|&(&x, _)| x == op)
+            .last().map_or(1, |(_, n)| n);
         if run >= 4 {
-            out.write_bytes(&[RUN, run as u8, op]);
-            ops = &ops[run..];
-            continue;
-        }
-        if ops.len() >= 2 {
-            let token = PAIR_TOKEN[op as usize][ops[1] as usize];
-            if token != 0 {
+            out.write_bytes(&[RUN, run, op]);
+            ops = ops.split_at(usize::from(run)).1;
+        } else if let Some((&next, tail)) = rest.split_first() {
+            let token = PAIR_TOKEN.get(usize::from(op))
+                .and_then(|row| row.get(usize::from(next))).copied();
+            if let Some(token @ 1..) = token {
                 out.write_bytes(&[token]);
-                ops = &ops[2..];
-                continue;
+                ops = tail;
+            } else {
+                out.write_bytes(&[op]);
+                ops = rest;
             }
+        } else {
+            out.write_bytes(&[op]);
+            ops = rest;
         }
-        out.write_bytes(&[op]);
-        ops = &ops[1..];
     }
 }
 
 fn get_ops<A: Allocator>(col: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> {
     let mut bytes = col.bytes;
     while !bytes.is_empty() {
-        let token = take(&mut bytes, 1)?[0];
+        let [token] = read_bytes::<1>(&mut bytes)?;
         let left = col.n - dst.len();
         if token >= PAIR {
             if left < 2 {
                 return Err(Error::CorruptStream);
             }
-            let (a, b) = PAIRS[(token - PAIR) as usize];
+            let &(a, b) = PAIRS.get(usize::from(token - PAIR)).ok_or(Error::InvalidOpcode)?;
             dst.extend_from_slice(&[a.to_byte(), b.to_byte()]);
         } else if token == RUN {
-            let pair = take(&mut bytes, 2)?;
-            let n = pair[0] as usize;
-            if Op::from_byte(pair[1]).is_none() {
+            let [count, opcode] = read_bytes::<2>(&mut bytes)?;
+            let n = usize::from(count);
+            if Op::from_byte(opcode).is_none() {
                 return Err(Error::InvalidOpcode);
             }
             if n < 4 || n > left {
                 return Err(Error::CorruptStream);
             }
-            dst.resize(dst.len() + n, pair[1]);
+            dst.resize(dst.len() + n, opcode);
         } else {
             if Op::from_byte(token).is_none() {
                 return Err(Error::InvalidOpcode);
@@ -501,14 +526,15 @@ fn put_flags(out: &mut impl Output, mut flags: &[u8]) {
     if flags.iter().all(|&b| b == 0) {
         return;
     }
-    while let Some(&flag) = flags.first() {
+    while let Some((&flag, rest)) = flags.split_first() {
         out.write_bytes(&[flag]);
         if flag == 0 {
-            let n = flags.iter().take(255).take_while(|&&x| x == 0).count();
-            out.write_bytes(&[n as u8]);
-            flags = &flags[n..];
+            let n = rest.iter().zip(2..=u8::MAX).take_while(|&(&x, _)| x == 0)
+                .last().map_or(1, |(_, n)| n);
+            out.write_bytes(&[n]);
+            flags = flags.split_at(usize::from(n)).1;
         } else {
-            flags = &flags[1..];
+            flags = rest;
         }
     }
 }
@@ -520,8 +546,13 @@ fn get_flags<A: Allocator>(col: Column<'_>, dst: &mut Vec<u8, A>) -> Result<()> 
         return Ok(());
     }
     while !bytes.is_empty() {
-        let flag = take(&mut bytes, 1)?[0];
-        let n = if flag == 0 { take(&mut bytes, 1)?[0] as usize } else { 1 };
+        let [flag] = read_bytes::<1>(&mut bytes)?;
+        let n = if flag == 0 {
+            let [count] = read_bytes::<1>(&mut bytes)?;
+            usize::from(count)
+        } else {
+            1
+        };
         if n == 0 || n > col.n - dst.len() {
             return Err(Error::CorruptStream);
         }
@@ -546,78 +577,89 @@ impl PaletteSet {
         Self { word: [u16::MAX; 1024], bits: [0; 257], used: 0 }
     }
 
-    fn insert(&mut self, ty: u16) -> bool {
-        let id = &mut self.word[usize::from(ty >> 6)];
+    fn insert(&mut self, ty: u16) -> Result<bool> {
+        let id = self.word.get_mut(usize::from(ty >> 6)).ok_or(Error::BadPaletteIndex)?;
         if *id == u16::MAX {
-            *id = self.used as u16;
+            *id = u16::try_from(self.used).map_err(|_| Error::CountOverflow)?;
             self.used += 1;
         }
-        let word = &mut self.bits[usize::from(*id)];
+        let word = self.bits.get_mut(usize::from(*id)).ok_or(Error::BadPaletteIndex)?;
         let bit = 1u64 << (ty & 63);
         let fresh = *word & bit == 0;
         *word |= bit;
-        fresh
+        Ok(fresh)
     }
 }
 
 // A nonempty column starts with the u16 palette size (0 means raw).
 // A singleton needs only the palette itself. Indices are low nibble first.
-fn put_types(out: &mut impl Output, tys: &[u16]) {
+fn put_types(out: &mut impl Output, tys: &[u16]) -> Result<()> {
     if tys.is_empty() {
-        return;
+        return Ok(());
     }
     let mut palette = [0u16; 256];
     let mut seen = PaletteSet::new();
     let mut n = 0;
     for &ty in tys {
-        if seen.insert(ty) {
+        if seen.insert(ty)? {
             if n == 256 {
                 out.write_bytes(&0u16.to_le_bytes());
                 for &t in tys {
                     out.write_bytes(&t.to_le_bytes());
                 }
-                return;
+                return Ok(());
             }
-            palette[n] = ty;
+            *palette.get_mut(n).ok_or(Error::BadPaletteIndex)? = ty;
             n += 1;
         }
     }
-    out.write_bytes(&(n as u16).to_le_bytes());
-    for &ty in &palette[..n] {
+    let size = u16::try_from(n).map_err(|_| Error::CountOverflow)?;
+    out.write_bytes(&size.to_le_bytes());
+    let palette = palette.get(..n).ok_or(Error::BadPaletteIndex)?;
+    for &ty in palette {
         out.write_bytes(&ty.to_le_bytes());
     }
     if n == 1 {
-        return;
+        return Ok(());
     }
     // Rank within occupied words gives a dense key. Map it back to
     // first-use order so the wire encoding stays byte-for-byte stable.
     let mut start = [0u8; 256];
-    let mut count = 0;
-    for (i, &bits) in seen.bits[..seen.used].iter().enumerate() {
+    let mut count = 0u32;
+    let occupied = seen.bits.get(..seen.used).ok_or(Error::BadPaletteIndex)?;
+    for (slot, &bits) in start.iter_mut().zip(occupied) {
         // Each word is nonempty, so its first index is at most 255.
-        start[i] = count as u8;
+        *slot = u8::try_from(count).map_err(|_| Error::CountOverflow)?;
         count += bits.count_ones();
     }
-    let rank = |ty: u16| {
-        let id = usize::from(seen.word[usize::from(ty >> 6)]);
+    let rank = |ty: u16| -> Option<usize> {
+        let id = usize::from(*seen.word.get(usize::from(ty >> 6))?);
         let below = (1u64 << (ty & 63)) - 1;
-        usize::from(start[id]) + (seen.bits[id] & below).count_ones() as usize
+        let base = *start.get(id)?;
+        let bits = *occupied.get(id)?;
+        Some(usize::from(base) + (bits & below).count_ones() as usize)
     };
     let mut by_rank = [0u8; 256];
-    for (i, &ty) in palette[..n].iter().enumerate() {
-        by_rank[rank(ty)] = i as u8;
+    for (i, &ty) in (0..=u8::MAX).zip(palette) {
+        *rank(ty).and_then(|r| by_rank.get_mut(r)).ok_or(Error::BadPaletteIndex)? = i;
     }
-    let index = |ty| by_rank[rank(ty)];
+    let index = |ty| rank(ty).and_then(|r| by_rank.get(r)).copied().ok_or(Error::BadPaletteIndex);
     if n <= 16 {
-        for pair in tys.chunks(2) {
-            let hi = if pair.len() == 2 { index(pair[1]) << 4 } else { 0 };
-            out.write_bytes(&[index(pair[0]) | hi]);
+        let mut values = tys.iter().copied();
+        while let Some(lo) = values.next() {
+            let low = index(lo)?;
+            let hi = match values.next() {
+                Some(next) => index(next)? << 4,
+                None => 0,
+            };
+            out.write_bytes(&[low | hi]);
         }
     } else {
         for &ty in tys {
-            out.write_bytes(&[index(ty)]);
+            out.write_bytes(&[index(ty)?]);
         }
     }
+    Ok(())
 }
 
 fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: usize) -> Result<()> {
@@ -625,8 +667,7 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
         return col.exact(0);
     }
     let mut bytes = col.bytes;
-    let read = |s: &[u8]| u16::from_le_bytes([s[0], s[1]]);
-    let n = read(take(&mut bytes, 2)?) as usize;
+    let n = usize::from(u16::from_le_bytes(read_bytes(&mut bytes)?));
     if n > 256 || n > col.n {
         return Err(Error::CorruptStream);
     }
@@ -635,7 +676,7 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
     if n == 0 {
         col.exact(2 + 2 * col.n)?;
         for pair in bytes.chunks_exact(2) {
-            let ty = read(pair);
+            let ty = u16::from_le_bytes(pair.try_into().map_err(|_| Error::Truncated)?);
             if !valid(Ty(ty)) {
                 return Err(Error::InvalidType);
             }
@@ -645,12 +686,13 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
     }
     let mut palette = [0u16; 256];
     let mut seen = PaletteSet::new();
-    for i in 0..n {
-        let ty = read(take(&mut bytes, 2)?);
-        if !valid(Ty(ty)) || !seen.insert(ty) {
+    let palette = palette.get_mut(..n).ok_or(Error::BadPaletteIndex)?;
+    for slot in palette.iter_mut() {
+        let ty = u16::from_le_bytes(read_bytes(&mut bytes)?);
+        if !valid(Ty(ty)) || !seen.insert(ty)? {
             return Err(Error::InvalidType);
         }
-        palette[i] = ty;
+        *slot = ty;
     }
     let payload = if n == 1 {
         0
@@ -660,33 +702,22 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
         col.n
     };
     col.exact(2 + 2 * n + payload)?;
-    // The table covers every possible byte. Accumulate the largest index
-    // and reject once per column, keeping both lookups branch-free.
-    let mut largest = 0usize;
+    let lookup = |index: u8| palette.get(usize::from(index)).copied().ok_or(Error::BadPaletteIndex);
     if n == 1 {
-        dst.resize(col.n, palette[0]);
+        dst.resize(col.n, lookup(0)?);
     } else if n <= 16 {
-        for &b in &bytes[..col.n / 2] {
-            let lo = (b & 15) as usize;
-            let hi = (b >> 4) as usize;
-            largest = largest.max(lo).max(hi);
-            dst.extend_from_slice(&[palette[lo], palette[hi]]);
+        for &b in take(&mut bytes, col.n / 2)? {
+            dst.extend_from_slice(&[lookup(b & 15)?, lookup(b >> 4)?]);
         }
         if col.n % 2 != 0 {
-            // Keep the whole byte. Any nonzero padding nibble makes the index
-            // at least 16, outside every nibble palette.
-            let index = bytes[col.n / 2] as usize;
-            largest = largest.max(index);
-            dst.push(palette[index]);
+            // A nonzero high padding nibble puts this outside every nibble palette.
+            let [last] = read_bytes::<1>(&mut bytes)?;
+            dst.push(lookup(last)?);
         }
     } else {
         for &b in bytes {
-            largest = largest.max(b as usize);
-            dst.push(palette[b as usize]);
+            dst.push(lookup(b)?);
         }
-    }
-    if largest >= n {
-        return Err(Error::BadPaletteIndex);
     }
     Ok(())
 }
@@ -735,7 +766,7 @@ macro_rules! encode {
         $out.write_bytes($v.$name)
     };
     (tys, u16, $v:ident, $out:ident) => {
-        put_types(&mut $out, $v.tys)
+        put_types(&mut $out, $v.tys)?
     };
     // Unlike tys, this count is independent of the instruction stream.
     // Require at least one input byte per member even for a constant list.
@@ -826,9 +857,8 @@ fn next_column<'a>(
     total: &mut usize,
     width: usize,
 ) -> Result<Column<'a>> {
-    let entry = take(dir, 8)?;
-    let n = word(entry) as usize;
-    let len = word(&entry[4..]) as usize;
+    let n = usize::try_from(read_word(dir)?).map_err(|_| Error::CountOverflow)?;
+    let len = usize::try_from(read_word(dir)?).map_err(|_| Error::CountOverflow)?;
     charge(total, n, width)?;
     if len > 2 * LIMIT {
         return Err(Error::CountOverflow);
@@ -867,7 +897,7 @@ macro_rules! wire {
             out.extend_from_slice(&view.head.ptr_bits.to_le_bytes());
             out.extend_from_slice(&view.head.sig.to_le_bytes());
             out.extend_from_slice(&view.head.attrs.to_le_bytes());
-            out.extend_from_slice(&(COLUMNS as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(COLUMNS).map_err(|_| Error::CountOverflow)?.to_le_bytes());
             out.resize(HEADER, 0);
             let mut at = PREFIX;
             $(
@@ -875,8 +905,9 @@ macro_rules! wire {
                 encode!($name, $ty, view, out);
                 let len = out.len() - start;
                 let desc = out.get_mut(at..at + 8).ok_or(Error::CorruptStream)?;
-                desc[..4].copy_from_slice(&(view.$name.len() as u32).to_le_bytes());
-                desc[4..].copy_from_slice(&(len as u32).to_le_bytes());
+                let (count, length) = desc.split_at_mut(4);
+                count.copy_from_slice(&u32::try_from(view.$name.len()).map_err(|_| Error::CountOverflow)?.to_le_bytes());
+                length.copy_from_slice(&u32::try_from(len).map_err(|_| Error::CountOverflow)?.to_le_bytes());
                 at += 8;
                 out.resize(out.len().next_multiple_of(4), 0);
             )*
@@ -884,7 +915,7 @@ macro_rules! wire {
                 return Err(Error::CorruptStream);
             }
             let digest = blaze_blake3::hash(&out);
-            out.extend_from_slice(&digest[..DIGEST]);
+            out.extend_from_slice(digest.get(..DIGEST).ok_or(Error::CorruptStream)?);
             Ok(out)
         }
 
@@ -893,18 +924,24 @@ macro_rules! wire {
         pub fn unpack_lir_in<A: Allocator + Copy>(buffer: &[u8], alloc: A) -> Result<Func<A>> {
             if buffer.get(..6).ok_or(Error::Truncated)? != MAGIC { return Err(Error::BadMagic); }
             if buffer.len() < HEADER { return Err(Error::Truncated); }
-            if buffer[6] != VERSION { return Err(Error::UnsupportedVersion); }
-            if buffer[7] != 0 { return Err(Error::CorruptStream); }
-            if buffer[8..40] != persist::SCHEMA.0.0 || word(&buffer[52..]) as usize != COLUMNS {
+            let mut payload = buffer;
+            let mut header = take(&mut payload, HEADER)?;
+            take(&mut header, MAGIC.len())?;
+            let [version, flags] = read_bytes::<2>(&mut header)?;
+            if version != VERSION { return Err(Error::UnsupportedVersion); }
+            if flags != 0 { return Err(Error::CorruptStream); }
+            if take(&mut header, 32)? != persist::SCHEMA.0.0 {
                 return Err(Error::SchemaMismatch);
             }
             let head = Head {
-                ptr_bits: word(&buffer[40..]),
-                sig: word(&buffer[44..]),
-                attrs: word(&buffer[48..]),
+                ptr_bits: read_word(&mut header)?,
+                sig: read_word(&mut header)?,
+                attrs: read_word(&mut header)?,
             };
-            let mut dir = &buffer[PREFIX..HEADER];
-            let mut payload = &buffer[HEADER..];
+            if usize::try_from(read_word(&mut header)?) != Ok(COLUMNS) {
+                return Err(Error::SchemaMismatch);
+            }
+            let mut dir = header;
             let mut total = 0;
             let d = Directory {
                 $( $name: next_column(&mut dir, &mut payload, &mut total, size_of::<$ty>())?, )*
@@ -923,7 +960,8 @@ macro_rules! wire {
                 return Err(Error::CorruptStream);
             }
             $( check!($name, $ty, d.$name); )*
-            if blaze_blake3::hash(&buffer[..buffer.len() - DIGEST])[..DIGEST] != *payload {
+            let content = buffer.get(..buffer.len() - DIGEST).ok_or(Error::Truncated)?;
+            if blaze_blake3::hash(content).get(..DIGEST) != Some(payload) {
                 return Err(Error::CorruptStream);
             }
             let mut f = Func::new_in(head, alloc);
@@ -987,7 +1025,7 @@ fn validate(view: View<'_>) -> Result<()> {
     verify::structure(view).map_err(Error::InvalidData)?;
     for i in 0..view.len() {
         let op = view.op(i);
-        let flags = Flags(view.flags[i]);
+        let flags = Flags(*view.flags.get(i).ok_or(Error::CorruptStream)?);
         let info = op.info();
         if info.flags.check(flags).is_some()
             || (op == Op::AtomicLoad
@@ -999,7 +1037,7 @@ fn validate(view: View<'_>) -> Result<()> {
         {
             return Err(Error::InvalidFlags(i));
         }
-        let ty = Ty(view.tys[i]);
+        let ty = Ty(*view.tys.get(i).ok_or(Error::CorruptStream)?);
         let none = ty.is_none();
         if (info.result == Res::Some && none) || (info.result == Res::None && !none) {
             return Err(Error::InvalidType);
@@ -1478,7 +1516,7 @@ mod codec_tests {
     fn palette_preserves_first_use_across_sparse_words_and_rejects_duplicates() {
         let types = [0xffff, 0x8000, 0xffc0, 0xffff, 0x8000];
         let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
-        put_types(&mut bytes, &types);
+        put_types(&mut bytes, &types).unwrap();
         assert_eq!(&bytes[..], &[3, 0, 255, 255, 0, 128, 192, 255, 0x10, 0x02, 0x01]);
         bytes[6] = 255;
         let mut decoded = Vec::new_in(TestHeap);
@@ -1496,7 +1534,7 @@ mod codec_tests {
         }
         for n in [256, 257] {
             let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
-            put_types(&mut bytes, &types[..n]);
+            put_types(&mut bytes, &types[..n]).unwrap();
             assert_eq!(&bytes[..2], if n == 256 { &[0, 1] } else { &[0, 0] });
             let mut decoded = Vec::new_in(TestHeap);
             get_types(Column { n, bytes: &bytes }, &mut decoded, 32768).unwrap();
@@ -1515,7 +1553,7 @@ mod codec_tests {
                 types.push(types[0]);
             }
             let mut bytes = Bytes::<u8, TestHeap>::new_in(TestHeap);
-            put_types(&mut bytes, &types);
+            put_types(&mut bytes, &types).unwrap();
             let count = types.len();
             let expected = match n {
                 0 => 0,

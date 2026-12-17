@@ -35,8 +35,7 @@ pub fn cfg_shape_digest_of(view: View<'_>) -> [u8; 32] {
     let blocks = view.blocks();
     let blocks_u32 = u32::try_from(blocks).unwrap_or(u32::MAX);
     h.update(&blocks_u32.to_le_bytes());
-    for b in 0..blocks {
-        let b_u32 = u32::try_from(b).unwrap_or(u32::MAX);
+    for b_u32 in 0..blocks_u32 {
         let block = Block(b_u32);
         let kind_tag: u8 = match view.block_kind(block) {
             BlockKind::Normal => 0,
@@ -92,9 +91,8 @@ impl<A: Allocator + Copy> StaticProfile<A> for ModuleBody<A> {
             };
             raw_bodies.push(BodyWeight { body: mb.id, weight: body_w });
 
-            let blocks = view.blocks();
-            for b in 0..blocks {
-                let block = Block(b as u32);
+            for b in 0..summary.blocks {
+                let block = Block(b);
                 let kind = view.block_kind(block);
                 let site_w = if is_cold || kind != BlockKind::Normal {
                     0
@@ -107,7 +105,7 @@ impl<A: Allocator + Copy> StaticProfile<A> for ModuleBody<A> {
                     if view.op(at) == Op::Call {
                         raw_sites.push(SiteEntry {
                             caller: mb.id,
-                            site_inst: at as u32,
+                            site_inst: u32::try_from(at).unwrap_or(u32::MAX),
                             weight: site_w,
                         });
                     }
@@ -127,7 +125,10 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
         runner: &R,
     ) -> Result<PgoSiteTable<SharedAlloc<'static>>, Self::Error> {
         let per_body = runner.par_map(module.len(), alloc, |idx, scratch| {
-            let mb = &module[idx];
+            let mb = module.get(idx).ok_or(crate::summary::MalformedView {
+                inst: 0,
+                what: "PGO runner returned an invalid module index",
+            })?;
             let view = mb.func.view();
             let summary = FnSummary::try_compute(view, &scratch)?;
             let is_cold = summary.is_cold;
@@ -140,9 +141,8 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
             };
             let body_entry = BodyWeight { body: mb.id, weight: body_w };
             let mut sites = OwnVec::new_in(alloc);
-            let blocks = view.blocks();
-            for b in 0..blocks {
-                let block = Block(b as u32);
+            for b in 0..summary.blocks {
+                let block = Block(b);
                 let kind = view.block_kind(block);
                 let site_w = if is_cold || kind != BlockKind::Normal {
                     0
@@ -155,7 +155,10 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
                     if view.op(at) == Op::Call {
                         sites.push(SiteEntry {
                             caller: mb.id,
-                            site_inst: at as u32,
+                            site_inst: u32::try_from(at).map_err(|_| crate::summary::MalformedView {
+                                inst: at,
+                                what: "PGO call site outside the instruction domain",
+                            })?,
                             weight: site_w,
                         });
                     }
@@ -166,9 +169,13 @@ impl<R: crate::lto::LtoRunner> ParallelStaticProfile<R> for ModuleBody<SharedAll
         let mut total_sites = 0usize;
         for result in per_body.iter() {
             let (_, sites) = result.as_ref().map_err(|error| *error)?;
-            total_sites = total_sites.saturating_add(sites.len());
+            total_sites = total_sites.checked_add(sites.len()).ok_or(crate::summary::MalformedView {
+                inst: 0,
+                what: "PGO site count overflow",
+            })?;
         }
-        let mut raw_sites = OwnVec::with_capacity_in(total_sites, alloc);
+        let mut raw_sites = OwnVec::try_with_capacity_in(total_sites, alloc)
+            .map_err(|_| crate::summary::MalformedView { inst: 0, what: "PGO site allocation failed" })?;
         let mut raw_bodies = OwnVec::with_capacity_in(module.len(), alloc);
         for result in per_body {
             let (body_entry, sites) = result?;

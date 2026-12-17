@@ -79,7 +79,8 @@ fn lex(line: &str, number: usize) -> Result<Vec<Tok<'_>>> {
                 end = i + c.len_utf8();
                 chars.next();
             }
-            toks.push(Tok::Word(&line[at..end]));
+            let word = line.get(at..end).ok_or_else(|| error(number, "a word", line))?;
+            toks.push(Tok::Word(word));
         } else if c == '"' {
             chars.next();
             // alloc: as above
@@ -100,7 +101,9 @@ fn lex(line: &str, number: usize) -> Result<Vec<Tok<'_>>> {
                             let (Some(hi), Some(lo)) = (hi, lo) else {
                                 return Err(error(number, "two hex digits after \\x", line));
                             };
-                            text.push(char::from((hi * 16 + lo) as u8));
+                            let byte = u8::try_from(hi * 16 + lo)
+                                .map_err(|_| error(number, "a hex byte", line))?;
+                            text.push(char::from(byte));
                         }
                         Some(_) | None => return Err(error(number, "an escape (\\\\, \\\" or \\xNN)", line)),
                     },
@@ -115,7 +118,7 @@ fn lex(line: &str, number: usize) -> Result<Vec<Tok<'_>>> {
             chars.next();
             toks.push(Tok::Punct(c));
         } else {
-            return Err(error(number, "a word, a string or punctuation", &line[at..]));
+            return Err(error(number, "a word, a string or punctuation", line.get(at..).unwrap_or(line)));
         }
     }
     Ok(toks)
@@ -238,10 +241,19 @@ impl<'t, 'a> Line<'t, 'a> {
         u32::try_from(len).map_err(|_| self.err("a column length that fits in u32"))
     }
 
+    /// Fill a list's reserved count word from the actual payload.
+    fn finish_list(&self, words: &mut [u32], count: usize) -> Result<()> {
+        let (slot, items) = words.get_mut(count..)
+            .and_then(|tail| tail.split_first_mut())
+            .ok_or_else(|| self.err("an operand count"))?;
+        *slot = self.column_len(items.len())?;
+        Ok(())
+    }
+
     /// Check the end before appending, keeping u32::MAX available as the end sentinel.
     fn column_start(&self, len: usize, additional: usize) -> Result<u32> {
         let first = self.column_len(len)?;
-        if additional > u32::MAX as usize - len {
+        if self.column_len(additional)? > u32::MAX - first {
             return Err(self.err("a column length that fits in u32"));
         }
         Ok(first)
@@ -321,14 +333,17 @@ impl<'t, 'a> Line<'t, 'a> {
     fn hex_words(&mut self, words: u32) -> Result<Vec<u32>> {
         let at = self.at;
         let word = self.word("a constant in hex")?;
-        let digits = word.strip_prefix("0x").filter(|it| (words as usize).checked_mul(8) == Some(it.len()));
+        let words = usize::try_from(words).map_err(|_| self.err("a representable word count"))?;
+        let digits = word.strip_prefix("0x").filter(|it| words.checked_mul(8) == Some(it.len()));
         let Some(digits) = digits else {
             self.at = at;
             return Err(self.err("a constant of its type's words in hex"));
         };
         // alloc: a constant's words, parse being a test and tool path
-        let mut out = Vec::with_capacity(words as usize);
-        for chunk in digits.as_bytes().rchunks_exact(8) {
+        let chunks = digits.as_bytes().rchunks_exact(8);
+        let mut out = Vec::new();
+        out.try_reserve_exact(chunks.len()).map_err(|_| self.err("space for constant words"))?;
+        for chunk in chunks {
             let word = blaze_hex::decode_array::<4>(chunk).map_err(|_| {
                 self.at = at;
                 self.err("a constant in hex")
@@ -766,7 +781,7 @@ fn asm<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> 
                         line.at -= 1;
                         return Err(line.err("a modifier of one character"));
                     };
-                    b = c as u32;
+                    b = u32::from(c);
                 }
                 line.punct('}', "`}`")?;
                 AsmPieceRec { kind: AsmPieceRec::OPERAND, a, b }
@@ -830,8 +845,7 @@ fn target(line: &mut Line<'_, '_>, words: &mut Vec<u32>) -> Result<()> {
         words.push(line.id("v", "a value")?);
         Ok(())
     })?;
-    words[count] = line.column_len(words.len() - count - 1)?;
-    Ok(())
+    line.finish_list(words, count)
 }
 
 fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
@@ -878,7 +892,10 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Res
                 words.push(value);
             }
             Field::Imm => words.push(line.number("an immediate")?),
-            Field::Offset => words.push(line.number::<i32>("a signed offset")? as u32),
+            Field::Offset => {
+                let offset = line.number::<i32>("a signed offset")?;
+                words.push(u32::from_ne_bytes(offset.to_ne_bytes()));
+            }
             Field::IntCond => {
                 let name = line.word("a comparison")?;
                 let cond = IntCond::from_name(name).ok_or_else(|| line.err("a comparison"))?;
@@ -916,7 +933,7 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Res
                     words.push(word);
                     Ok(())
                 })?;
-                words[count] = line.column_len(words.len() - count - 1)?;
+                line.finish_list(&mut words, count)?;
             }
             Field::Const => {
                 let constant = line.hex_words(ty.const_words())?;
@@ -937,7 +954,7 @@ fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Res
                     cases = cases.checked_add(1).ok_or_else(|| line.err("at most u32::MAX cases"))?;
                     Ok(())
                 })?;
-                words[count] = cases;
+                *words.get_mut(count).ok_or_else(|| line.err("a case count"))? = cases;
             }
         }
     }

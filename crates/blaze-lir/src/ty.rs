@@ -84,9 +84,14 @@ impl AddrSpace {
     ];
 
     pub const fn from_bits(bits: u16) -> Option<AddrSpace> {
-        match (bits as usize) < AddrSpace::ALL.len() {
-            true => Some(AddrSpace::ALL[bits as usize]),
-            false => None,
+        match bits {
+            0 => Some(AddrSpace::Generic),
+            1 => Some(AddrSpace::Global),
+            2 => Some(AddrSpace::Shared),
+            3 => Some(AddrSpace::Constant),
+            4 => Some(AddrSpace::Local),
+            5 => Some(AddrSpace::Param),
+            _ => None,
         }
     }
 
@@ -173,9 +178,23 @@ impl Scalar {
     ];
 
     pub const fn from_bits(bits: u16) -> Option<Scalar> {
-        match (bits as usize) < Scalar::ALL.len() {
-            true => Some(Scalar::ALL[bits as usize]),
-            false => None,
+        match bits {
+            0 => Some(Scalar::None),
+            1 => Some(Scalar::I1),
+            2 => Some(Scalar::I8),
+            3 => Some(Scalar::I16),
+            4 => Some(Scalar::I32),
+            5 => Some(Scalar::I64),
+            6 => Some(Scalar::I128),
+            7 => Some(Scalar::F16),
+            8 => Some(Scalar::F32),
+            9 => Some(Scalar::F64),
+            10 => Some(Scalar::F128),
+            11 => Some(Scalar::Ptr),
+            12 => Some(Scalar::Tex2d),
+            13 => Some(Scalar::Sampler),
+            14 => Some(Scalar::Tlas),
+            _ => None,
         }
     }
 
@@ -335,13 +354,17 @@ impl Ty {
         if log2 > LANES_MASK as u32 || lanes * elem.bits(64) > VECTOR_BITS {
             return None;
         }
-        Some(Ty(elem as u16 | (form << FORM_SHIFT) | ((log2 as u16) << LANES_SHIFT)))
+        let [lo, hi, ..] = log2.to_le_bytes();
+        Some(Ty(elem as u16 | (form << FORM_SHIFT) | (u16::from_le_bytes([lo, hi]) << LANES_SHIFT)))
     }
 
     /// The compound type of row `row` of the function's `compounds` table.
     pub const fn compound(row: u32) -> Option<Ty> {
         match row < COMPOUND as u32 {
-            true => Some(Ty(COMPOUND | row as u16)),
+            true => {
+                let [lo, hi, ..] = row.to_le_bytes();
+                Some(Ty(COMPOUND | u16::from_le_bytes([lo, hi])))
+            }
             false => None,
         }
     }

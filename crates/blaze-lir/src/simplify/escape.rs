@@ -156,11 +156,15 @@ fn propagate<T: Copy + Eq, A: Allocator + Copy>(
     empty: T,
     alloc: A,
     mut join: impl FnMut(T, T, usize) -> T,
-) {
+) -> Option<()> {
     let mut heads = filled(view.len(), usize::MAX, &alloc);
     let mut links = Vec::new_in(alloc);
+    let mut complete = true;
     let mut link = |src: u32, dst: usize| {
-        let head = &mut heads[to_idx(src)];
+        let Some(head) = heads.get_mut(to_idx(src)) else {
+            complete = false;
+            return;
+        };
         links.push((dst, *head));
         *head = links.len() - 1;
     };
@@ -212,30 +216,34 @@ fn propagate<T: Copy + Eq, A: Allocator + Copy>(
             | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
         }
     }
+    if !complete { return None; }
     let mut queued = filled(state.len(), false, &alloc);
     let mut work = Vec::new_in(alloc);
-    for (i, &value) in state.iter().enumerate() {
+    for (i, (&value, pending)) in state.iter().zip(queued.iter_mut()).enumerate() {
         if value != empty {
             work.push(i);
-            queued[i] = true;
+            *pending = true;
         }
     }
     while let Some(src) = work.pop() {
-        queued[src] = false;
-        let mut edge = heads[src];
+        *queued.get_mut(src)? = false;
+        let mut edge = *heads.get(src)?;
         while edge != usize::MAX {
-            let (dst, next) = links[edge];
-            let value = join(state[dst], state[src], dst);
-            if value != state[dst] {
-                state[dst] = value;
-                if !queued[dst] {
-                    queued[dst] = true;
+            let &(dst, next) = links.get(edge)?;
+            let value = join(*state.get(dst)?, *state.get(src)?, dst);
+            let current = state.get_mut(dst)?;
+            if value != *current {
+                *current = value;
+                let pending = queued.get_mut(dst)?;
+                if !*pending {
+                    *pending = true;
                     work.push(dst);
                 }
             }
             edge = next;
         }
     }
+    Some(())
 }
 
 /// Compute once for a nonempty function, before consulting any callee summaries.
@@ -250,7 +258,10 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
         }
     }
 
-    propagate(&view, &mut taint, 0, alloc, |dst, src, _| dst | src);
+    if propagate(&view, &mut taint, 0, alloc, |dst, src, _| dst | src).is_none() {
+        taint.fill(u64::MAX);
+        return EscapeSources { taint, local: u64::MAX, calls: u64::MAX };
+    }
 
     // Phase 2: inspect every use of every tainted value and record escaping parameters.
     let mut param_escapes = 0u64;
@@ -578,7 +589,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 
     // A candidate reaching an edge already has a path to its destination.
     // The reverse path exists exactly when the two blocks share an SCC.
-    let mut offsets = Vec::with_capacity_in(blocks + 1, alloc);
+    let mut offsets = Vec::new_in(alloc);
     let mut successors = Vec::new_in(alloc);
     offsets.push(0);
     for b in 0..blocks {
@@ -589,7 +600,9 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     let mut component = filled(blocks, NONE, &alloc);
     for k in 0..components.len() {
         for &b in components.component(k) {
-            component[to_idx(b)] = to_u32(k);
+            *component.get_mut(to_idx(b)).ok_or(SimplifyError::Refused {
+                inst: 0, what: "invalid escape analysis component block",
+            })? = to_u32(k);
         }
     }
 
@@ -608,7 +621,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
             }
         }
         join_origin(dst, src, &mut escaped)
-    });
+    }).ok_or(SimplifyError::Refused { inst: 0, what: "invalid escape analysis provenance edge" })?;
 
     // Step 3 (Phase B): Sound escape verification and dealloc matching on stabilized origins.
     let mut dealloc_cand = filled(len, NONE, &alloc);
@@ -714,8 +727,11 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                                         at_origin(&origin, to_idx(arg)),
                                         Origin::Cand { id: aid, .. } if aid == id
                                     );
-                                    let cand_blk = cands.get(to_idx(id)).map_or(0, |c| to_idx(c.block));
-                                    if !arg_same || component[tb] == component[cand_blk] {
+                                    let distinct = cands.get(to_idx(id))
+                                        .and_then(|c| component.get(to_idx(c.block)))
+                                        .zip(component.get(tb))
+                                        .is_some_and(|(&a, &b)| a != NONE && b != NONE && a != b);
+                                    if !arg_same || !distinct {
                                         set_at(&mut escaped, to_idx(id), true);
                                     }
                                 }

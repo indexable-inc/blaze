@@ -26,9 +26,6 @@ pub struct Judged<I> {
     pub witness: [Option<Witness<I>>; EFFECT_BITS],
 }
 
-/// The state word's index in [`EffectSet::WORDS`].
-const STATE_AT: usize = 4;
-
 /// Judges `summary` at its root.
 pub fn judge<I: Copy + Ord>(summary: &Summary<I>) -> Judged<I> {
     let mut row = summary.row;
@@ -47,7 +44,9 @@ pub fn judge<I: Copy + Ord>(summary: &Summary<I>) -> Judged<I> {
         });
         if let Some(v) = shared.min_by_key(|v| via_key(**v)) {
             row = row.union(EffectSet::STATE);
-            witness[STATE_AT] = Some(v.witness);
+            if let Some(slot) = EffectSet::STATE.first().and_then(|i| witness.get_mut(i)) {
+                *slot = Some(v.witness);
+            }
         }
     }
     Judged { row, witness }
@@ -114,7 +113,7 @@ pub fn check_declared<I: Copy>(judged: &Judged<I>, declared: Declared) -> Result
     if !device_viol.is_pure() {
         let error = EffectError::UndeclaredEffects { missing: device_viol };
         let (word, witness) = match device_viol.first().and_then(|i| EffectSet::bit(i).map(|b| (i, b))) {
-            Some((i, b)) if judged.row.contains(b) => (b, judged.witness[i]),
+            Some((i, b)) if judged.row.contains(b) => (b, judged.witness.get(i).copied().flatten()),
             Some((_, b)) => (b, None),
             None => (EffectSet::PURE, None),
         };
@@ -141,7 +140,7 @@ pub fn check_declared<I: Copy>(judged: &Judged<I>, declared: Declared) -> Result
     };
     // The first word in error; a word the body has carries its site, a stale one none.
     let (word, witness) = match set.first().and_then(|i| EffectSet::bit(i).map(|b| (i, b))) {
-        Some((i, b)) if judged.row.contains(b) => (b, judged.witness[i]),
+        Some((i, b)) if judged.row.contains(b) => (b, judged.witness.get(i).copied().flatten()),
         Some((_, b)) => (b, None),
         None => (EffectSet::PURE, None),
     };
@@ -231,7 +230,7 @@ pub fn check_bound_args<'s, I: Copy + Ord + 's>(
             continue;
         }
         let w = match (witness, extra.first()) {
-            (Some(ws), Some(i)) => ws[i],
+            (Some(ws), Some(i)) => ws.get(i).copied().flatten(),
             (None, _) | (Some(_), None) => None,
         };
         out.push(ArgViolation { arg: *a, extra, witness: w });

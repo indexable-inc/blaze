@@ -63,7 +63,7 @@ fn pointer_constant(view: &View<'_>, v: u32) -> Option<u128> {
     if view.op(i) == Op::Null {
         Some(0)
     } else if view.op(i) == Op::FromExposed {
-        constant_of(view, view.data[i])
+        constant_of(view, *view.data.get(i)?)
     } else {
         None
     }
@@ -107,12 +107,12 @@ fn origins<A: Allocator + Copy>(
     incoming: &dce::Incoming<A>,
     classify: &impl Fn(u32, usize) -> HeapFwdCallRole,
     alloc: A,
-) -> Vec<u32, A> {
+) -> Option<Vec<u32, A>> {
     let mut root = filled(view.len(), NONE, &alloc);
     for &b in &cfg.rpo {
         let block = view.block(Block(b));
         for i in block.clone() {
-            if Ty(view.tys[i]) != Ty::PTR {
+            if Ty(*view.tys.get(i)?) != Ty::PTR {
                 continue;
             }
             let op = view.op(i);
@@ -122,36 +122,36 @@ fn origins<A: Allocator + Copy>(
                     let _ = o.reference();
                     let sig = view.sig(o.sig());
                     if sig.rets.len() == 1 && size_arg < sig.params.len() {
-                        root[i] = to_u32(i);
+                        *root.get_mut(i)? = to_u32(i);
                     }
                 }
             } else if op == Op::Freeze {
-                root[i] = root[to_idx(view.data[i])];
+                *root.get_mut(i)? = *root.get(to_idx(*view.data.get(i)?))?;
             } else if op == Op::PtrAdd {
                 let mut o = view.operands(i);
                 let base = o.value().index();
                 if constant_of(view, o.value().0) == Some(0) {
-                    root[i] = root[base];
+                    *root.get_mut(i)? = *root.get(base)?;
                 }
-            } else if op == Op::Param && incoming.targets_only[to_idx(b)] {
+            } else if op == Op::Param && *incoming.targets_only.get(to_idx(b))? {
                 let mut shared = NONE;
                 for &at in incoming.edges_into(to_idx(b)) {
-                    let v = view.extra[to_idx(at) + (i - block.start)];
+                    let v = *view.extra.get(to_idx(at).checked_add(i - block.start)?)?;
                     if pointer_constant(view, v).is_some_and(|c| c != 0) {
                         continue;
                     }
-                    let r = root[to_idx(v)];
+                    let r = *root.get(to_idx(v))?;
                     if r == NONE || (shared != NONE && shared != r) {
                         shared = NONE;
                         break;
                     }
                     shared = r;
                 }
-                root[i] = shared;
+                *root.get_mut(i)? = shared;
             }
         }
     }
-    root
+    Some(root)
 }
 
 // Prefix offsets also index partial blocks. Each interval contains just
@@ -166,8 +166,10 @@ impl<A: Allocator + Copy> Clobbers<A> {
         view: &View<'_>,
         classify: &impl Fn(u32, usize) -> HeapFwdCallRole,
         alloc: A,
-    ) -> Self {
-        let mut offsets = Vec::with_capacity_in(view.len() + 1, alloc);
+    ) -> Option<Self> {
+        let len = view.len().checked_add(1)?;
+        core::alloc::Layout::array::<u32>(len).ok()?;
+        let mut offsets = Vec::with_capacity_in(len, alloc);
         let mut writes = Vec::new_in(alloc);
         for i in 0..view.len() {
             offsets.push(to_u32(writes.len()));
@@ -192,7 +194,7 @@ impl<A: Allocator + Copy> Clobbers<A> {
             }
         }
         offsets.push(to_u32(writes.len()));
-        Self { offsets, writes }
+        Some(Self { offsets, writes })
     }
 }
 
@@ -207,26 +209,26 @@ struct Scratch<A: Allocator> {
 
 // Kosaraju's second pass. Component ranks increase along all inter-component
 // edges, so an empty bypass upstream of the copy need never be searched.
-fn components<A: Allocator + Copy>(cfg: &CfgAnalysis<A>, alloc: A) -> Vec<u32, A> {
+fn components<A: Allocator + Copy>(cfg: &CfgAnalysis<A>, alloc: A) -> Option<Vec<u32, A>> {
     let mut rank = filled(cfg.blocks, NONE, &alloc);
     let mut work = Vec::new_in(alloc);
     for &b in &cfg.rpo {
-        if rank[to_idx(b)] != NONE {
+        if *rank.get(to_idx(b))? != NONE {
             continue;
         }
         let r = cfg.rpo_num(b);
-        rank[to_idx(b)] = r;
+        *rank.get_mut(to_idx(b))? = r;
         work.push(b);
         while let Some(v) = work.pop() {
             for &pred in cfg.preds(v) {
-                if rank[to_idx(pred)] == NONE {
-                    rank[to_idx(pred)] = r;
+                if *rank.get(to_idx(pred))? == NONE {
+                    *rank.get_mut(to_idx(pred))? = r;
                     work.push(pred);
                 }
             }
         }
     }
-    rank
+    Some(rank)
 }
 
 struct Analysis<'a, A: Allocator> {
@@ -245,7 +247,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         &self,
         classify: &impl Fn(u32, usize) -> HeapFwdCallRole,
         alloc: A,
-    ) -> Vec<Alternate, A> {
+    ) -> Option<Vec<Alternate, A>> {
         let view = &self.view;
         let mut alt = filled(view.len(), Alternate::None, &alloc);
         // Check each argument once, even on a switch carrying many distinct
@@ -261,16 +263,17 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         }
         while let Some((b, leaving)) = work.pop() {
             if let Some(size) = leaving {
-                zeros[to_idx(size)] -= 1;
+                let count = zeros.get_mut(to_idx(size))?;
+                *count = count.checked_sub(1)?;
                 continue;
             }
             if b != 0 {
                 if let &[pred] = self.cfg.preds(b) {
                     let succs = self.cfg.succs(pred);
                     if succs.len() == 2 {
-                        let ordinal = u32::from(succs[0] != b);
+                        let ordinal = u32::from(*succs.first()? != b);
                         if let Some(size) = zero_arm(view, view.terminator(Block(pred)), ordinal) {
-                            zeros[to_idx(size)] += 1;
+                            *zeros.get_mut(to_idx(size))? += 1;
                             work.push((b, Some(size)));
                         }
                     }
@@ -280,50 +283,63 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                 work.push((child, None));
             }
             let term = view.terminator(Block(b));
+            let mut complete = true;
             dce::each(view, term, |item| {
                 let Item::Edge(edge) = item else { return };
                 let Some((start, n)) = edge.args else { return };
                 let first = view.block(Block(edge.block)).start;
-                for (k, &v) in view.extra[start..start + n].iter().enumerate() {
-                    let p = self.root[first + k];
-                    let from = self.root[to_idx(v)];
+                let Some(inputs) = view.extra.get(start..start.saturating_add(n)) else {
+                    complete = false;
+                    return;
+                };
+                for (k, &v) in inputs.iter().enumerate() {
+                    let (Some(&p), Some(&from)) = (
+                        self.root.get(first.saturating_add(k)), self.root.get(to_idx(v)),
+                    ) else {
+                        complete = false;
+                        return;
+                    };
                     if from == p {
                         continue;
                     }
                     if from != NONE {
-                        alt[to_idx(from)] = Alternate::Unproven;
+                        let Some(slot) = alt.get_mut(to_idx(from)) else { complete = false; return };
+                        *slot = Alternate::Unproven;
                     }
                     if p == NONE || !self.cfg.is_reachable(b) {
                         continue;
                     }
                     let p = to_idx(p);
-                    if alt[p] == Alternate::Unproven {
+                    let Some(slot) = alt.get_mut(p) else { complete = false; return };
+                    if *slot == Alternate::Unproven {
                         continue;
                     }
                     let (HeapFwdCallRole::Alloc { size_arg }, args) = call(view, p, classify) else {
-                        alt[p] = Alternate::Unproven;
+                        *slot = Alternate::Unproven;
                         continue;
                     };
-                    let size = args[size_arg];
-                    let empty = zeros[to_idx(size)] != 0
+                    let Some(&size) = args.get(size_arg) else { complete = false; return };
+                    let Some(&count) = zeros.get(to_idx(size)) else { complete = false; return };
+                    let empty = count != 0
                         || zero_arm(view, term, edge.ordinal) == Some(size);
-                    alt[p] = if empty { Alternate::Empty } else { Alternate::Unproven };
+                    *slot = if empty { Alternate::Empty } else { Alternate::Unproven };
                 }
             });
+            if !complete { return None; }
         }
-        alt
+        Some(alt)
     }
 
-    fn stable(&self, copy: usize, src: u32, scratch: &mut Scratch<A>) -> bool {
-        let cb = self.owner[copy];
-        let sb = self.owner[to_idx(src)];
+    fn stable(&self, copy: usize, src: u32, scratch: &mut Scratch<A>) -> Option<()> {
+        let cb = *self.owner.get(copy)?;
+        let sb = *self.owner.get(to_idx(src))?;
         scratch.pending.clear();
         for &r in &scratch.reads {
-            let b = self.owner[r];
+            let b = *self.owner.get(r)?;
             if (b == cb && r <= copy) || !self.cfg.is_reachable(b)
-                || self.component[to_idx(b)] < self.component[to_idx(cb)]
+                || *self.component.get(to_idx(b))? < *self.component.get(to_idx(cb))?
             {
-                return false;
+                return None;
             }
             scratch.pending.push((b, r));
         }
@@ -336,14 +352,15 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         // and cannot have resolved to it, ruling out a carried old clone.
         while let Some((b, end)) = scratch.pending.pop() {
             let bi = to_idx(b);
-            if self.component[bi] < self.component[to_idx(cb)] {
+            if *self.component.get(bi)? < *self.component.get(to_idx(cb))? {
                 continue;
             }
             if b == sb && b != cb {
                 // A loop can rebind the source before the read.
-                return false;
+                return None;
             }
-            let (generation, checked) = scratch.checked[bi];
+            let slot = scratch.checked.get_mut(bi)?;
+            let (generation, checked) = *slot;
             let first = generation != copy;
             let start = if !first {
                 checked
@@ -355,21 +372,21 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             if !first && end <= start {
                 continue;
             }
-            scratch.checked[bi] = (copy, end);
+            *slot = (copy, end);
             let offsets = &self.clobbers.offsets;
-            let writes = &self.clobbers.writes[to_idx(offsets[start])..to_idx(offsets[end])];
+            let writes = self.clobbers.writes.get(to_idx(*offsets.get(start)?)..to_idx(*offsets.get(end)?))?;
             // Bound overlapping searches across the whole function. An
             // incomplete proof leaves this allocation and its uses intact.
             for &dst in writes {
                 if scratch.budget == 0 || dst == NONE || !provably_noalias_bases(&self.view, src, dst) {
-                    return false;
+                    return None;
                 }
                 scratch.budget -= 1;
             }
             if first && b != cb {
                 let preds = self.cfg.preds(b);
                 let Some(left) = scratch.budget.checked_sub(preds.len()) else {
-                    return false;
+                    return None;
                 };
                 scratch.budget = left;
                 for &pred in preds {
@@ -377,7 +394,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                 }
             }
         }
-        true
+        Some(())
     }
 
     fn source(
@@ -400,7 +417,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         // that read even when the clone is unused or only partly observed.
         let entry_facts = |v: u32| {
             let i = to_idx(v);
-            if self.owner[i] != 0 || view.op(i) != Op::Param {
+            if *self.owner.get(i)? != 0 || view.op(i) != Op::Param {
                 return None;
             }
             view.sig(SigId(view.head.sig)).params.get(i).and_then(|p| view.facts(p))
@@ -416,7 +433,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             (range.start, range.end)
         };
         let covered = |len| len == size || constant_of(view, len).is_some_and(|n| n <= min_size);
-        let member = |v: u32| self.root[to_idx(v)] == to_u32(p);
+        let member = |v: u32| self.root.get(to_idx(v)) == Some(&to_u32(p));
         let mut copy = None;
         scratch.reads.clear();
         let mut external_compare = false;
@@ -426,7 +443,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             if op == Op::Memcpy {
                 let (dst, src, n) = (o.value().0, o.value().0, o.value().0);
                 if copy.is_some() || !member(dst) || member(src) || n != size
-                    || Ty(view.tys[to_idx(src)]) != Ty::PTR || view.flags(i).contains(Flags::VOLATILE)
+                    || Ty(*view.tys.get(to_idx(src))?) != Ty::PTR || view.flags(i).contains(Flags::VOLATILE)
                 {
                     return None;
                 }
@@ -435,7 +452,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                 let addr = o.value().0;
                 let offset = u128::try_from(o.offset()).ok()?;
                 // Scalable vectors have no fixed byte extent.
-                let width = super::memssa::access_bytes(Ty(view.tys[i]), view.head.ptr_bits)?;
+                let width = super::memssa::access_bytes(Ty(*view.tys.get(i)?), view.head.ptr_bits)?;
                 if alternate == Alternate::Empty || !member(addr)
                     || offset + u128::try_from(width).ok()? > min_size || view.flags(i).contains(Flags::VOLATILE)
                 {
@@ -456,8 +473,8 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                         if args.len() != 3 || lhs_arg >= 3 || rhs_arg >= 3
                             || lhs_arg == rhs_arg || len_arg == lhs_arg || len_arg == rhs_arg
                             || member(*args.get(len_arg)?) || !(member(*args.get(lhs_arg)?) || member(*args.get(rhs_arg)?))
-                            || !covered(args[len_arg])
-                            || (alternate == Alternate::Empty && args[len_arg] != size)
+                            || !covered(*args.get(len_arg)?)
+                            || (alternate == Alternate::Empty && *args.get(len_arg)? != size)
                         {
                             return None;
                         }
@@ -475,7 +492,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                         scratch.reads.push(i);
                     }
                     HeapFwdCallRole::Dealloc { ptr_arg } => {
-                        if !Ty(view.tys[i]).is_none() || !member(*args.get(ptr_arg)?)
+                        if !Ty(*view.tys.get(i)?).is_none() || !member(*args.get(ptr_arg)?)
                             || args.iter().enumerate().any(|(k, &v)| k != ptr_arg && member(v))
                             || !matches!((layout.len(), args.len()), (1, 1) | (2, 3))
                         {
@@ -485,11 +502,11 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                         // different allocation. Only erase a free guarded by
                         // the nonempty arm of a size test in this case.
                         if alternate == Alternate::Empty {
-                            let b = self.owner[i];
+                            let b = *self.owner.get(i)?;
                             let &[pred] = self.cfg.preds(b) else { return None };
                             let succs = self.cfg.succs(pred);
                             if succs.len() != 2 || zero_arm(
-                                view, view.terminator(Block(pred)), u32::from(succs[0] == b),
+                                view, view.terminator(Block(pred)), u32::from(*succs.first()? == b),
                             ) != Some(size) {
                                 return None;
                             }
@@ -516,12 +533,12 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         let align = view.mem_attrs(ci).map_or(0, |m| m.src_align);
         let s = to_idx(src);
         let readable = if view.op(s) == Op::SlotAddr {
-            let slot = view.slots.get(to_idx(view.data[s]))?;
+            let slot = view.slots.get(to_idx(*view.data.get(s)?))?;
             // Other workgroup lanes may change shared storage after the copy.
             matches!(SlotKind::from_byte(slot.kind), Some(SlotKind::Temp | SlotKind::Named | SlotKind::ArgSpill))
                 && len <= u64::from(slot.size) && align <= slot.align
         } else if view.op(s) == Op::DataAddr {
-            super::memssa::data_speculatively_loadable(view, RefId(view.data[s]), 0, len, align)
+            super::memssa::data_speculatively_loadable(view, RefId(*view.data.get(s)?), 0, len, align)
         } else {
             let facts = entry_facts(src)?;
             // Forwarding can turn one use of src into several independent uses.
@@ -539,7 +556,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         {
             let i = to_idx(src);
             let nonnull = view.op(i) == Op::SlotAddr || (view.op(i) == Op::Param
-                && self.owner[i] == 0
+                && *self.owner.get(i)? == 0
                 && view.sig(SigId(view.head.sig)).params.get(i)
                     .and_then(|p| view.facts(p))
                     .is_some_and(|facts| facts.bits & ParamFactsRec::NONNULL != 0));
@@ -553,7 +570,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             return None;
         }
         let precedes = |def: usize, i: usize| {
-            let (a, b) = (self.owner[def], self.owner[i]);
+            let (Some(&a), Some(&b)) = (self.owner.get(def), self.owner.get(i)) else { return false };
             if a == b { def < i } else { self.cfg.dominates(a, b) }
         };
         if !precedes(to_idx(src), p) || users.iter().any(|&i| !precedes(to_idx(src), i)) {
@@ -563,13 +580,14 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         // join. Require the allocation path to copy before it can branch
         // or pass its pointer on, including to a second join.
         if alternate == Alternate::Empty {
-            if self.owner[ci] != self.owner[p] {
+            if *self.owner.get(ci)? != *self.owner.get(p)? {
                 return None;
             }
         } else if scratch.reads.iter().any(|&r| !precedes(ci, r)) {
             return None;
         }
-        self.stable(ci, src, scratch).then_some(src)
+        self.stable(ci, src, scratch)?;
+        Some(src)
     }
 }
 
@@ -592,32 +610,42 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
     let block_kept = filled(view.blocks(), true, &alloc);
     let jump = filled(view.len(), NONE, &alloc);
     let incoming = dce::incoming(&view, &block_kept, &jump, &alloc);
-    let root = origins(&view, &cfg, &incoming, &classify_call, alloc);
+    let invalid = || SimplifyError::Refused { inst: 0, what: "invalid heap forwarding table index" };
+    let root = origins(&view, &cfg, &incoming, &classify_call, alloc).ok_or_else(invalid)?;
     if !cfg.dom_settled || root.iter().all(|&r| r == NONE) {
         return Ok(HeapFwdOutput { func: view.to_func_in(alloc), stats });
     }
     let analysis = Analysis {
         view,
-        component: components(&cfg, alloc),
-        clobbers: Clobbers::build(&view, &classify_call, alloc),
+        component: components(&cfg, alloc).ok_or_else(invalid)?,
+        clobbers: Clobbers::build(&view, &classify_call, alloc).ok_or_else(invalid)?,
         cfg,
         owner: dce::owners(&view, &alloc),
         root,
     };
-    let alternates = analysis.alternates(&classify_call, alloc);
+    let alternates = analysis.alternates(&classify_call, alloc).ok_or_else(invalid)?;
     let n = view.len();
-    let mut offsets = filled(n + 1, 0u32, &alloc);
+    let mut offsets = filled(n.checked_add(1).ok_or_else(invalid)?, 0u32, &alloc);
     let mut users: Vec<usize, A> = Vec::new_in(alloc);
-    build_csr::<usize, _>(&mut offsets, &mut users, |v, len| v.resize(len, 0usize), |emit| {
+    let valid = core::cell::Cell::new(true);
+    let complete = build_csr::<usize, _>(&mut offsets, &mut users, |v, len| v.resize(len, 0usize), |emit| {
         for i in 0..n {
             dce::for_each_use(&view, i, |v| {
-                let p = analysis.root[to_idx(v)];
+                let Some(&p) = analysis.root.get(to_idx(v)) else { valid.set(false); return };
                 if p != NONE {
                     emit(to_idx(p), i);
                 }
             });
         }
     });
+    if !complete || !valid.get() {
+        return Err(invalid());
+    }
+    let users_of = |i: usize| {
+        let lo = *offsets.get(i).ok_or_else(invalid)?;
+        let hi = *offsets.get(i + 1).ok_or_else(invalid)?;
+        users.get(to_idx(lo)..to_idx(hi)).ok_or_else(invalid)
+    };
     let mut scratch = Scratch {
         reads: Vec::new_in(alloc),
         pending: Vec::new_in(alloc),
@@ -631,10 +659,10 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
             continue;
         }
         unique.clear();
-        unique.extend_from_slice(&users[to_idx(offsets[p])..to_idx(offsets[p + 1])]);
+        unique.extend_from_slice(users_of(p)?);
         unique.dedup();
-        if let Some(src) = analysis.source(p, alternates[p], &unique, &classify_call, &mut scratch) {
-            source[p] = src;
+        if let Some(src) = analysis.source(p, *alternates.get(p).ok_or_else(invalid)?, &unique, &classify_call, &mut scratch) {
+            *source.get_mut(p).ok_or_else(invalid)? = src;
             stats.clones_forwarded += 1;
         }
     }
@@ -657,31 +685,31 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
     };
     let mut attrs = Vec::from_slice_in(view.attrs, alloc);
     for (i, &r) in analysis.root.iter().enumerate() {
-        if r == NONE || source[to_idx(r)] == NONE {
+        if r == NONE || *source.get(to_idx(r)).ok_or_else(invalid)? == NONE {
             continue;
         }
-        edit.inst_kept[i] = false;
-        edit.stands[i] = source[to_idx(r)];
+        *edit.inst_kept.get_mut(i).ok_or_else(invalid)? = false;
+        *edit.stands.get_mut(i).ok_or_else(invalid)? = *source.get(to_idx(r)).ok_or_else(invalid)?;
         if to_u32(i) != r {
             continue;
         }
-        if i > view.block(Block(analysis.owner[i])).start && view.op(i - 1) == Op::Call
-            && Ty(view.tys[i - 1]).is_none()
+        if i > view.block(Block(*analysis.owner.get(i).ok_or_else(invalid)?)).start && view.op(i - 1) == Op::Call
+            && Ty(*view.tys.get(i - 1).ok_or_else(invalid)?).is_none()
             && matches!(call(&view, i - 1, &classify_call), (HeapFwdCallRole::NoAllocShim, []))
         {
-            edit.inst_kept[i - 1] = false;
+            *edit.inst_kept.get_mut(i - 1).ok_or_else(invalid)? = false;
         }
-        for &u in &users[to_idx(offsets[i])..to_idx(offsets[i + 1])] {
+        for &u in users_of(i)? {
             let op = view.op(u);
             if op == Op::Memcpy || (op == Op::Call && matches!(
                 call(&view, u, &classify_call).0, HeapFwdCallRole::Dealloc { .. }
             )) {
-                edit.inst_kept[u] = false;
+                *edit.inst_kept.get_mut(u).ok_or_else(invalid)? = false;
             } else if op == Op::Icmp {
-                edit.constant[u] = Some(u128::from(view.operands(u).int_cond() == IntCond::Ne));
+                *edit.constant.get_mut(u).ok_or_else(invalid)? = Some(u128::from(view.operands(u).int_cond() == IntCond::Ne));
             } else if matches!(op, Op::Load | Op::Memcmp) {
-                edit.flags_and[u] = 0;
-                attrs[u] = 0;
+                *edit.flags_and.get_mut(u).ok_or_else(invalid)? = 0;
+                *attrs.get_mut(u).ok_or_else(invalid)? = 0;
             }
         }
     }

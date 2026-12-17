@@ -1648,7 +1648,14 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             let loads = (0..seg_len).filter(|&i| view.op(seg_start + i) == Op::Load);
             let mut next_load = loads.skip(1);
             for i in next_load.clone() {
-                seg.pred_rems_mut()[i] += 1;
+                let count = seg.pred_rems_mut().get_mut(i).ok_or(SimplifyError::Refused {
+                    inst: seg_start + i,
+                    what: "missing load predecessor count",
+                })?;
+                *count = count.checked_add(1).ok_or(SimplifyError::Refused {
+                    inst: seg_start + i,
+                    what: "load predecessor count overflow",
+                })?;
             }
 
             let mut ready = blaze_own::LinearGuard::new(
@@ -1883,8 +1890,15 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     // below must wait for the load result (e.g. pointer chasing).
                     if view.op(seg_start + pick) == Op::Load {
                         if let Some(s) = next_load.next() {
-                            pred_rem[s] -= 1;
-                            if pred_rem[s] == 0 {
+                            let count = pred_rem.get_mut(s).ok_or(SimplifyError::Refused {
+                                inst: seg_start + s,
+                                what: "missing load successor count",
+                            })?;
+                            *count = count.checked_sub(1).ok_or(SimplifyError::Refused {
+                                inst: seg_start + s,
+                                what: "load ordering edge already released",
+                            })?;
+                            if *count == 0 {
                                 with alloc = wave_alloc { ready.push(s) };
                             }
                         }

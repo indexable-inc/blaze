@@ -22,7 +22,7 @@ use super::{
     SimplifyError,
     alias::provably_noalias_bases,
     bce_hoist::{AssumeRel, assumes_prove_ule, collect_dominating_assumes, proven_bounded_max},
-    counted::within_nest_budget,
+    counted::{edge_args_in, else_edge_at, within_nest_budget},
     dce::{
         EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, filled, owners,
         for_each_use, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
@@ -132,7 +132,7 @@ fn parse_header_branch<A: Allocator + Copy>(
     let cond_val = at_u32(view.extra, at);
     let t_blk = at_u32(view.extra, at + 1);
     let t_argc = to_idx(at_u32(view.extra, at + 2));
-    let e_at = at + 3 + t_argc;
+    let e_at = else_edge_at(view, at, t_argc)?;
     let e_blk = at_u32(view.extra, e_at);
     let e_argc = to_idx(at_u32(view.extra, e_at + 1));
 
@@ -173,10 +173,7 @@ fn parse_header_branch<A: Allocator + Copy>(
         return None;
     }
 
-    let mut exit_args: Vec<u32, A> = Vec::with_capacity_in(exit_argc, *alloc);
-    for k in 0..exit_argc {
-        exit_args.push(at_u32(view.extra, exit_start + k));
-    }
+    let exit_args = edge_args_in(view, exit_start, exit_argc, *alloc)?;
 
     Some(HeaderBranch {
         iv_inst,
@@ -315,7 +312,7 @@ fn match_indexed_access(
     }
     let ptr_at = at + usize::from(store);
     let ptr = at_u32(view.extra, ptr_at);
-    let offset = i64::from(at_u32(view.extra, ptr_at + 1) as i32);
+    let offset = i64::from(i32::from_le_bytes(at_u32(view.extra, ptr_at + 1).to_le_bytes()));
     // The displacement proof uses the generic 64-bit address space. A
     // workgroup pointer, for example, need not use that address width.
     if view.op(to_idx(ptr)) != Op::PtrAdd || Ty(at_u16(view.tys, to_idx(ptr))) != Ty::PTR {
@@ -464,10 +461,7 @@ fn parse_simple_loop<A: Allocator + Copy>(
     if h_params.is_empty() || b_argc != h_params.len() || pre_args.len() != h_params.len() {
         return None;
     }
-    let mut back_args: Vec<u32, A> = Vec::with_capacity_in(b_argc, *alloc);
-    for k in 0..b_argc {
-        back_args.push(at_u32(view.extra, bat + 2 + k));
-    }
+    let back_args = edge_args_in(view, bat + 2, b_argc, *alloc)?;
 
     let hb = parse_header_branch(view, header, &h_params, alloc)?;
     let iv_next = at_u32(&back_args, hb.iv_pos);
@@ -556,10 +550,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             continue;
         }
         let p1_argc = to_idx(at_u32(view.extra, p1_at + 1));
-        let mut pre1_args: Vec<u32, A> = Vec::with_capacity_in(p1_argc, *alloc);
-        for k in 0..p1_argc {
-            pre1_args.push(at_u32(view.extra, p1_at + 2 + k));
-        }
+        let pre1_args = edge_args_in(view, p1_at + 2, p1_argc, *alloc)?;
 
         let Some(loop1) = parse_simple_loop(view, header1, pre1, pre1_args, &preds, &inst_block, alloc) else {
             continue;
@@ -602,14 +593,12 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
                 let jat = to_idx(at_u32(view.data, ex_term));
                 let h2 = at_u32(view.extra, jat);
                 let argc2 = to_idx(at_u32(view.extra, jat + 1));
-                let mut args2: Vec<u32, A> = Vec::with_capacity_in(argc2, *alloc);
-                for k in 0..argc2 {
-                    let a = at_u32(view.extra, jat + 2 + k);
+                let args2 = edge_args_in(view, jat + 2, argc2, *alloc)?;
+                for &a in &args2 {
                     let b = at_u32(&inst_block, to_idx(a));
                     if b == loop1.header || b == loop1.body {
                         conn_ok = false;
                     }
-                    args2.push(a);
                 }
                 if !conn_ok {
                     continue;
@@ -744,7 +733,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
         // out in reverse. Require disjoint bases or a common coordinate
         // system. In a body reject recurrences and ambiguous reaching stores.
         'pairs: for (index, &a) in accesses.iter().enumerate() {
-            for &b in &accesses[index + 1..] {
+            for &b in accesses.iter().skip(index + 1) {
                 if a.store_val == NONE && b.store_val == NONE {
                     continue;
                 }
@@ -894,7 +883,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                     }
                 }
                 let mut fused_pre_args: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(plan.loop1.pre_args.len() + plan.loop2.pre_args.len(), alloc);
+                    Vec::with_capacity_in(plan.loop1.pre_args.len().saturating_add(plan.loop2.pre_args.len()).min(len), alloc);
                 for &a in &plan.loop1.pre_args {
                     fused_pre_args.push(EmitVal::resolve(&val_map, a));
                 }
@@ -965,7 +954,7 @@ pub fn fuse_adjacent_loops<A: Allocator + Copy>(
                     }
                 }
                 let mut fused_back_args: Vec<EmitVal, A> =
-                    Vec::with_capacity_in(plan.loop1.back_args.len() + plan.loop2.back_args.len(), alloc);
+                    Vec::with_capacity_in(plan.loop1.back_args.len().saturating_add(plan.loop2.back_args.len()).min(len), alloc);
                 for &a in &plan.loop1.back_args {
                     fused_back_args.push(EmitVal::resolve(&val_map, a));
                 }
@@ -1331,10 +1320,7 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                 let jat = to_idx(at_u32(view.data, ip_term));
                 let ih = at_u32(view.extra, jat);
                 let argc = to_idx(at_u32(view.extra, jat + 1));
-                let mut args: Vec<u32, A> = Vec::with_capacity_in(argc, *alloc);
-                for k in 0..argc {
-                    args.push(at_u32(view.extra, jat + 2 + k));
-                }
+                let args = edge_args_in(view, jat + 2, argc, *alloc)?;
                 (Some(ip), ih, ip, args)
             } else {
                 // Direct `outer_hdr -> inner_hdr` (only when `inner_hdr` receives args from `Br`,
@@ -1678,6 +1664,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let cmp_cond = if plan.is_signed { IntCond::Slt } else { IntCond::Ult };
     let num_red = plan.reductions.len();
+    let header_capacity = num_red.saturating_add(1).min(len);
     let normal_kind = BlockKind::Normal.to_byte();
 
     let emit_hoisted_and_inner = |func: &mut Func<A>,
@@ -1701,7 +1688,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
             set_at(val_map, hii, nv);
         }
         let mut i_entry_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
             move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
         );
         with alloc = wave_alloc { i_entry_args.push(j_body_iv_start) };
@@ -1740,7 +1727,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         let k1_i = push_iconst(func, plan.iv_ty, 1);
         let i_next = push_bin(func, Op::Add, Flags::NONE, plan.iv_ty, i_param, k1_i);
         let mut i_back_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
             move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
         );
         with alloc = wave_alloc { i_back_args.push(EmitVal::New(i_next)) };
@@ -1763,7 +1750,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         let k1_j = push_iconst(func, plan.iv_ty, 1);
         let j_next = push_bin(func, Op::Add, Flags::NONE, plan.iv_ty, j_hdr_iv, k1_j);
         let mut j_back_args = blaze_own::LinearGuard::new(
-            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
             move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
         );
         with alloc = wave_alloc { j_back_args.push(EmitVal::New(j_next)) };
@@ -1809,7 +1796,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let i_body_blk = nest_base + 3;
                 let j_latch_blk = nest_base + 4;
 
-                let mut pre_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
+                let mut pre_args: Vec<EmitVal, A> = Vec::with_capacity_in(header_capacity, alloc);
                 pre_args.push(inner_init_emit);
                 for red in &plan.reductions {
                     pre_args.push(EmitVal::resolve(&val_map, red.init_val));
@@ -1859,13 +1846,13 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let tile_latch_blk = nest_base + 7;
 
                 let clamped_tile = match (plan.iv_ty == Ty::I32, plan.is_signed) {
-                    (true, true) => tile_size.min(u64::from(i32::MAX as u32)),
+                    (true, true) => tile_size.min(u64::from(u32::MAX >> 1)),
                     (true, false) => tile_size.min(u64::from(u32::MAX)),
-                    (false, true) => tile_size.min(i64::MAX as u64),
+                    (false, true) => tile_size.min(u64::MAX >> 1),
                     (false, false) => tile_size,
                 };
 
-                let mut pre_args: Vec<EmitVal, A> = Vec::with_capacity_in(1 + num_red, alloc);
+                let mut pre_args: Vec<EmitVal, A> = Vec::with_capacity_in(header_capacity, alloc);
                 pre_args.push(outer_init_emit);
                 for red in &plan.reductions {
                     pre_args.push(EmitVal::resolve(&val_map, red.init_val));
@@ -1901,7 +1888,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let ii_sat = push_bin(&mut func, sat_op, Flags::NONE, plan.iv_ty, ii_param, k_tile);
                 let i_end = push_bin_emit(&mut func, min_op, Flags::NONE, plan.iv_ty, EmitVal::New(ii_sat), outer_bound_emit, &mut fixups);
                 let mut j_entry_args = blaze_own::LinearGuard::new(
-                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
                     move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
                 );
                 with alloc = wave_alloc { j_entry_args.push(inner_init_emit) };
@@ -1940,7 +1927,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(normal_kind);
                 let mut tile_back_args = blaze_own::LinearGuard::new(
-                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(1 + num_red) },
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(header_capacity) },
                     move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
                 );
                 with alloc = wave_alloc { tile_back_args.push(EmitVal::New(i_end)) };

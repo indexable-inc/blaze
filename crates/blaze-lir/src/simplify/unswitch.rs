@@ -343,10 +343,15 @@ fn find_inner_loop_guard_candidate<A: Allocator + Copy>(
 
         // Collect `exit_args` and ensure every non-`ih_param` exit arg is available at
         // `outer_entry_blk` in `L_false` (and not a non-param instruction of `ih`).
-        let mut exit_args: Vec<u32, A> = Vec::with_capacity_in(exit_argc, alloc);
+        let Some(exit_values) = view.extra.get(exit_args_start..).and_then(|tail| tail.get(..exit_argc)) else {
+            for &ib in &inner_blocks {
+                set_at(in_inner, to_idx(ib), false);
+            }
+            return None;
+        };
+        let mut exit_args: Vec<u32, A> = Vec::with_capacity_in(exit_values.len(), alloc);
         let mut exit_args_ok = true;
-        for k in 0..exit_argc {
-            let ea = at(view.extra, exit_args_start + k);
+        for &ea in exit_values {
             let eai = to_idx(ea);
             let eab = at(inst_block, eai);
             let is_ih_param = eab == ih && eai >= ih_params.start && eai < ih_params.end;
@@ -1084,7 +1089,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(
                 let start = to_idx(at(&use_offsets, inst));
                 let end = to_idx(at(&use_offsets, inst + 1));
                 let mut escapes = false;
-                for &user in &users[start..end] {
+                for &user in users.get(start..end)? {
                     if !at(&in_loop, to_idx(user)) {
                         first_user = first_user.min(user);
                         escapes = true;

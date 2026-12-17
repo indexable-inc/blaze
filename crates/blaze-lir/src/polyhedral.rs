@@ -34,6 +34,8 @@ impl AffineExpr {
     ///
     /// Panics if `dim` is at least `MAX_DIMS`.
     pub const fn var(dim: usize) -> Self {
+        // A zero expression for an invalid axis could certify a false proof.
+        assert!(dim < MAX_DIMS);
         let mut expr = Self::constant(0);
         expr.coeffs[dim] = 1;
         expr
@@ -45,6 +47,8 @@ impl AffineExpr {
     ///
     /// Panics if `index` is at least `MAX_PARAMS`.
     pub const fn param(index: usize) -> Self {
+        // A zero expression for an invalid axis could certify a false proof.
+        assert!(index < MAX_PARAMS);
         let mut expr = Self::constant(0);
         expr.param_coeffs[index] = 1;
         expr
@@ -96,8 +100,8 @@ impl AffineExpr {
 
     fn fits(&self, depth: usize, params: usize) -> bool {
         depth <= MAX_DIMS && params <= MAX_PARAMS
-            && self.coeffs[depth..].iter().all(|&a| a == 0)
-            && self.param_coeffs[params..].iter().all(|&a| a == 0)
+            && self.coeffs.iter().skip(depth).all(|&a| a == 0)
+            && self.param_coeffs.iter().skip(params).all(|&a| a == 0)
     }
 
     pub fn eval(&self, iters: &[i64], params: &[i64]) -> Option<i128> {
@@ -196,7 +200,8 @@ impl LoopDomain {
     }
 
     pub fn constraints(&self) -> &[AffineConstraint] {
-        &self.constraints[..self.len as usize]
+        // append commits len only after a checked copy into this array.
+        self.constraints.split_at(usize::from(self.len)).0
     }
 
     pub fn add_constraint(&mut self, constraint: AffineConstraint) -> Result<(), PolyhedralError> {
@@ -208,10 +213,10 @@ impl LoopDomain {
             return Err(PolyhedralError::DimensionMismatch);
         }
         let start = self.len as usize;
-        let end = start + constraints.len();
+        let end = start.checked_add(constraints.len()).ok_or(PolyhedralError::CapacityExceeded)?;
         let dst = self.constraints.get_mut(start..end).ok_or(PolyhedralError::CapacityExceeded)?;
         dst.copy_from_slice(constraints);
-        self.len = end as u8;
+        self.len = u8::try_from(end).map_err(|_| PolyhedralError::CapacityExceeded)?;
         Ok(())
     }
 
@@ -281,30 +286,29 @@ pub struct AffineAccess {
 }
 
 impl AffineAccess {
-    const fn new<const N: usize>(array_id: u32, kind: AccessKind, terms: [AffineExpr; N]) -> Self {
-        let mut subscripts = [AffineExpr::constant(0); MAX_SUBSCRIPTS];
-        let mut index = 0;
-        while index < N {
-            subscripts[index] = terms[index];
-            index += 1;
-        }
-        Self { array_id, kind, rank: N as u8, subscripts }
+    const fn new(array_id: u32, kind: AccessKind, x: AffineExpr, y: Option<AffineExpr>) -> Self {
+        let zero = AffineExpr::constant(0);
+        let (rank, second) = match y {
+            Some(value) => (2, value),
+            None => (1, zero),
+        };
+        Self { array_id, kind, rank, subscripts: [x, second, zero, zero] }
     }
 
     pub const fn read_1d(array_id: u32, x: AffineExpr) -> Self {
-        Self::new(array_id, AccessKind::Read, [x])
+        Self::new(array_id, AccessKind::Read, x, None)
     }
 
     pub const fn write_1d(array_id: u32, x: AffineExpr) -> Self {
-        Self::new(array_id, AccessKind::Write, [x])
+        Self::new(array_id, AccessKind::Write, x, None)
     }
 
     pub const fn read_2d(array_id: u32, x: AffineExpr, y: AffineExpr) -> Self {
-        Self::new(array_id, AccessKind::Read, [x, y])
+        Self::new(array_id, AccessKind::Read, x, Some(y))
     }
 
     pub const fn write_2d(array_id: u32, x: AffineExpr, y: AffineExpr) -> Self {
-        Self::new(array_id, AccessKind::Write, [x, y])
+        Self::new(array_id, AccessKind::Write, x, Some(y))
     }
 
     pub fn read_nd(array_id: u32, subscripts: &[AffineExpr]) -> Result<Self, PolyhedralError> {
@@ -323,8 +327,9 @@ impl AffineAccess {
             return Err(PolyhedralError::DimensionMismatch);
         }
         let mut subscripts = [AffineExpr::constant(0); MAX_SUBSCRIPTS];
-        subscripts[..terms.len()].copy_from_slice(terms);
-        Ok(Self { array_id, kind, rank: terms.len() as u8, subscripts })
+        subscripts.get_mut(..terms.len()).ok_or(PolyhedralError::CapacityExceeded)?.copy_from_slice(terms);
+        let rank = u8::try_from(terms.len()).map_err(|_| PolyhedralError::CapacityExceeded)?;
+        Ok(Self { array_id, kind, rank, subscripts })
     }
 
     pub const fn rank(&self) -> u8 {
@@ -332,7 +337,8 @@ impl AffineAccess {
     }
 
     pub fn subscripts(&self) -> &[AffineExpr] {
-        &self.subscripts[..self.rank as usize]
+        // Both constructors bound rank by MAX_SUBSCRIPTS.
+        self.subscripts.split_at(usize::from(self.rank)).0
     }
 
     /// Evaluates the active subscripts. Entries at and above `rank()` are zero.
@@ -428,20 +434,20 @@ struct Row {
 impl Row {
     const ZERO: Self = Self { coeffs: [0; MAX_VARS], rhs: 0, equality: false };
 
-    fn expression(expr: &AffineExpr, domain: &LoopDomain, offset: usize, params: usize) -> Self {
+    fn expression(expr: &AffineExpr, domain: &LoopDomain, offset: usize, params: usize) -> Option<Self> {
         let depth = domain.depth as usize;
         let mut row = Self::ZERO;
-        for (dst, &src) in row.coeffs[offset..offset + depth].iter_mut().zip(&expr.coeffs) {
+        for (dst, &src) in row.coeffs.get_mut(offset..)?.get_mut(..depth)?.iter_mut().zip(&expr.coeffs) {
             *dst = i128::from(src);
         }
-        for (dst, &src) in row.coeffs[params..params + domain.num_params as usize]
+        for (dst, &src) in row.coeffs.get_mut(params..)?.get_mut(..usize::from(domain.num_params))?
             .iter_mut().zip(&expr.param_coeffs)
         {
             *dst = i128::from(src);
         }
         // Widening an i64 leaves enough headroom to negate it.
         row.rhs = -i128::from(expr.constant);
-        row
+        Some(row)
     }
 
     fn difference(mut self, rhs: &Self) -> Option<Self> {
@@ -506,7 +512,7 @@ fn append_domain(
     budget: SolverBudget,
 ) -> Option<()> using alloc: Alloc<'_> {
     for constraint in domain.constraints() {
-        push_row(rows, &Row::expression(&constraint.expr, domain, offset, params), budget)?;
+        push_row(rows, &Row::expression(&constraint.expr, domain, offset, params)?, budget)?;
     }
     Some(())
 }
@@ -573,7 +579,7 @@ impl Solver {
             if counts.lowers == 0 || counts.uppers == 0 {
                 let mut index = 0;
                 while index < rows.len() {
-                    if rows[index].coeffs[column] == 0 {
+                    if *rows.as_slice().get(index)?.coeffs.get(column)? == 0 {
                         index += 1;
                     } else {
                         rows.remove_swap(index);
@@ -596,7 +602,7 @@ impl Solver {
     fn prepare(&self, rows: &mut Vec<Row>) -> Option<bool> {
         let mut index = 0;
         while index < rows.len() {
-            match rows[index].normalize(self.policy)? {
+            match rows.as_mut_slice().get_mut(index)?.normalize(self.policy)? {
                 RowState::Contradiction => return Some(false),
                 RowState::Tautology => { rows.remove_swap(index); }
                 RowState::Keep => index += 1,
@@ -606,13 +612,14 @@ impl Solver {
         while first < rows.len() {
             let mut second = first + 1;
             while second < rows.len() {
-                let a = &rows[first];
-                let b = &rows[second];
+                let a = rows.as_slice().get(first)?;
+                let b = rows.as_slice().get(second)?;
                 if a.equality == b.equality && a.coeffs == b.coeffs {
                     if a.equality && a.rhs != b.rhs {
                         return Some(false);
                     }
-                    rows[first].rhs = a.rhs.min(b.rhs);
+                    let tight = a.rhs.min(b.rhs);
+                    rows.as_mut_slice().get_mut(first)?.rhs = tight;
                     rows.remove_swap(second);
                 } else {
                     second += 1;
@@ -624,10 +631,10 @@ impl Solver {
         // therefore the same tight opposite pairs as multi-variable equalities.
         let mut first = 0;
         while first < rows.len() {
-            if !rows[first].equality {
+            if !rows.as_slice().get(first)?.equality {
                 for second in first + 1..rows.len() {
-                    let a = &rows[first];
-                    let b = &rows[second];
+                    let a = rows.as_slice().get(first)?;
+                    let b = rows.as_slice().get(second)?;
                     if b.equality || !a.coeffs.iter().zip(&b.coeffs)
                         .all(|(&x, &y)| x.checked_neg() == Some(y))
                     {
@@ -638,7 +645,7 @@ impl Solver {
                         return Some(false);
                     }
                     if width == 0 && self.budget.max_eq_steps != 0 {
-                        rows[first].equality = true;
+                        rows.as_mut_slice().get_mut(first)?.equality = true;
                         rows.remove_swap(second);
                         break;
                     }
@@ -668,8 +675,8 @@ impl Solver {
     }
 
     fn substitute(rows: &mut Vec<Row>, index: usize, column: usize, divisor: i128) -> Option<()> {
-        let equation = rows[index];
-        let sign = equation.coeffs[column].signum();
+        let equation = *rows.as_slice().get(index)?;
+        let sign = equation.coeffs.get(column)?.signum();
         let mut quotients = [0; MAX_VARS];
         for (q, &a) in quotients.iter_mut().zip(&equation.coeffs) {
             *q = nearest_quotient(a.checked_mul(sign)?, divisor)?;
@@ -683,7 +690,7 @@ impl Solver {
         // equation's other coefficients become centered remainders. A nonzero
         // remainder reduces the smallest pivot magnitude; otherwise GCD reduces it.
         for row in rows.as_mut_slice() {
-            let factor = row.coeffs[column];
+            let factor = *row.coeffs.get(column)?;
             if factor == 0 {
                 continue;
             }
@@ -694,7 +701,7 @@ impl Solver {
             }
             row.rhs = row.rhs.checked_sub(factor.checked_mul(constant)?)?;
             if divisor == 1 {
-                row.coeffs[column] = 0;
+                *row.coeffs.get_mut(column)? = 0;
             }
         }
         Some(())
@@ -703,9 +710,10 @@ impl Solver {
     fn split_equalities(&self, rows: &mut Vec<Row>) -> Option<bool> using alloc: Alloc<'_> {
         let mut changed = false;
         for index in 0..rows.len() {
-            if rows[index].equality {
-                rows[index].equality = false;
-                let opposite = Row::ZERO.difference(&rows[index])?;
+            let row = rows.as_mut_slice().get_mut(index)?;
+            if row.equality {
+                row.equality = false;
+                let opposite = Row::ZERO.difference(row)?;
                 push_row(rows, &opposite, self.budget)?;
                 changed = true;
             }
@@ -721,7 +729,7 @@ impl Solver {
                 if nonzero.next().is_some() {
                     continue;
                 }
-                let interval = &mut bounds[column];
+                let interval = bounds.get_mut(column)?;
                 if a > 0 {
                     let hi = row.rhs.div_euclid(a);
                     interval.upper = Some(interval.upper.map_or(hi, |old| old.min(hi)));
@@ -792,18 +800,20 @@ impl Solver {
         depth: usize,
     ) -> Option<Feasibility> using alloc: Alloc<'_> {
         let mut shadow = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
-        for row in rows.iter().filter(|row| row.coeffs[column] == 0) {
-            push_row(&mut shadow, row, self.budget)?;
+        for row in rows {
+            if *row.coeffs.get(column)? == 0 {
+                push_row(&mut shadow, row, self.budget)?;
+            }
         }
         for (lower, upper) in opposite_sign_pairs(rows, column) {
-            let a = lower.coeffs[column].checked_neg()?;
-            let b = upper.coeffs[column];
+            let a = lower.coeffs.get(column)?.checked_neg()?;
+            let b = *upper.coeffs.get(column)?;
             let divisor = gcd(a, b);
             let (left, right) = (b / divisor, a / divisor);
             let mut combined = Row::ZERO;
             for (j, dst) in combined.coeffs.iter_mut().enumerate() {
                 if j != column {
-                    *dst = weighted(left, lower.coeffs[j], right, upper.coeffs[j])?;
+                    *dst = weighted(left, *lower.coeffs.get(j)?, right, *upper.coeffs.get(j)?)?;
                 }
             }
             combined.rhs = weighted(left, lower.rhs, right, upper.rhs)?;
@@ -822,8 +832,8 @@ impl Solver {
     fn solve_gray(&mut self, rows: &[Row], column: usize, depth: usize) -> Option<Feasibility> using alloc: Alloc<'_> {
         let mut splinter = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
         for (lower, upper) in opposite_sign_pairs(rows, column) {
-            let a = lower.coeffs[column].checked_neg()?;
-            let b = upper.coeffs[column];
+            let a = lower.coeffs.get(column)?.checked_neg()?;
+            let b = *upper.coeffs.get(column)?;
             if a == 1 || b == 1 {
                 continue;
             }
@@ -861,9 +871,13 @@ fn nearest_quotient(value: i128, divisor: i128) -> Option<i128> {
 }
 
 fn opposite_sign_pairs(rows: &[Row], column: usize) -> impl Iterator<Item = (&Row, &Row)> {
-    rows.iter().filter(move |row| row.coeffs[column] < 0).flat_map(move |lower| {
-        rows.iter().filter(move |row| row.coeffs[column] > 0).map(move |upper| (lower, upper))
-    })
+    rows.iter()
+        .filter(move |row| matches!(row.coeffs.get(column), Some(&a) if a < 0))
+        .flat_map(move |lower| {
+            rows.iter()
+                .filter(move |row| matches!(row.coeffs.get(column), Some(&a) if a > 0))
+                .map(move |upper| (lower, upper))
+        })
 }
 
 fn weighted(a: i128, x: i128, b: i128, y: i128) -> Option<i128> {
@@ -1078,7 +1092,7 @@ fn dependence(
 ) -> Result<Feasibility, PolyhedralError> using alloc: Alloc<'_> {
     let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
     for (index, a) in accesses.iter().enumerate() {
-        for (offset, b) in accesses[index..].iter().enumerate() {
+        for (offset, b) in accesses.iter().skip(index).enumerate() {
             if a.array_id != b.array_id || (a.kind == AccessKind::Read && b.kind == AccessKind::Read) {
                 continue;
             }
@@ -1132,8 +1146,8 @@ fn build_pair(
     let level = direction.level as usize;
     for dim in 0..=level {
         let mut row = Row::ZERO;
-        row.coeffs[dim] = 1;
-        row.coeffs[depth + dim] = -1;
+        *row.coeffs.get_mut(dim)? = 1;
+        *row.coeffs.get_mut(depth + dim)? = -1;
         row.equality = dim != level;
         row.rhs = if row.equality { 0 } else { -1 };
         push_row(rows, &row, budget)?;
@@ -1142,14 +1156,14 @@ fn build_pair(
         let q = q as usize;
         let mut row = Row::ZERO;
         let sign = if policy.enable_direction_sign { 1 } else { -1 };
-        row.coeffs[q] = -sign;
-        row.coeffs[depth + q] = sign;
+        *row.coeffs.get_mut(q)? = -sign;
+        *row.coeffs.get_mut(depth + q)? = sign;
         row.rhs = -1;
         push_row(rows, &row, budget)?;
     }
     for (a, b) in left.subscripts().iter().zip(right.subscripts()) {
-        let mut row = Row::expression(a, domain, 0, params)
-            .difference(&Row::expression(b, domain, depth, params))?;
+        let mut row = Row::expression(a, domain, 0, params)?
+            .difference(&Row::expression(b, domain, depth, params)?)?;
         row.equality = true;
         push_row(rows, &row, budget)?;
     }
@@ -1215,8 +1229,9 @@ pub(crate) fn fusion_independent(
     let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
     for (x, y, rhs) in [(0, -1, 0), (-1, 1, -1), (1, 0, n), (-a, b, -lo), (a, -b, hi)] {
         let mut row = Row::ZERO;
-        row.coeffs[0] = x;
-        row.coeffs[1] = y;
+        let [first, second, ..] = &mut row.coeffs;
+        *first = x;
+        *second = y;
         row.rhs = rhs;
         if push_row(&mut rows, &row, budget).is_none() {
             return false;
@@ -1243,7 +1258,7 @@ fn prove_bounds(
         return Err(PolyhedralError::DimensionMismatch);
     }
     let params = domain.depth as usize;
-    let index = Row::expression(idx, domain, 0, params);
+    let index = Row::expression(idx, domain, 0, params).ok_or(PolyhedralError::DimensionMismatch)?;
     let mut lower = index;
     lower.rhs = lower.rhs.checked_sub(1).ok_or(PolyhedralError::Overflow)?;
     let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
@@ -1252,7 +1267,7 @@ fn prove_bounds(
         PolyhedralError::BoundsViolation { is_lower: true },
     )?;
     if policy.enable_upper_bound {
-        let upper = Row::expression(len, domain, 0, params)
+        let upper = Row::expression(len, domain, 0, params).ok_or(PolyhedralError::DimensionMismatch)?
             .difference(&index).ok_or(PolyhedralError::Overflow)?;
         require_unsat(
             bounds_violation(&mut rows, domain, &upper, policy),

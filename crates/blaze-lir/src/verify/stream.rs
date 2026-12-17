@@ -188,12 +188,12 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         record_suffix(&mut self.checked_compound_tys, tables.compound_tys, SIG_CHANGED)?;
         // Unlike whole-function verification, type checking runs before canonical()
         // checks the final tables. Prove each appended range once before borrowing it.
-        for sig in &tables.sigs[sigs..] {
+        for sig in tables.sigs.get(sigs..).ok_or(SIG_CHANGED)? {
             if !within(sig.first, u32::from(sig.params) + u32::from(sig.rets), tables.sig_params.len()) {
                 return Err("a signature's parameters past `sig_params`");
             }
         }
-        for rec in &tables.compounds[compounds..] {
+        for rec in tables.compounds.get(compounds..).ok_or(SIG_CHANGED)? {
             if !within(rec.first, rec.len, tables.compound_tys.len()) {
                 return Err("a compound's members past `compound_tys`");
             }
@@ -229,10 +229,11 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             self.head = Some(tables.head);
         } else if self.head != Some(tables.head) {
             return Err(func("function metadata changed after entry"));
-        } else if tables.sigs.get(tables.head.sig as usize)
-            != self.checked_sigs.get(tables.head.sig as usize)
-        {
-            return Err(func(SIG_CHANGED));
+        } else {
+            let signature = offset(tables.head.sig).map_err(func)?;
+            if tables.sigs.get(signature) != self.checked_sigs.get(signature) {
+                return Err(func(SIG_CHANGED));
+            }
         }
         facts.first_value = first;
         let edge_start = self.successors.len();
@@ -345,7 +346,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             return Err("a location past `spans`");
         }
 
-        let first_value = self.blocks[current.index()].first_value;
+        let first_value = self.blocks.get(current.index()).ok_or("an undeclared current block")?.first_value;
         let cross_uses = &mut self.cross_block_uses;
         let mut visit = |word| {
             index(&view, word, self.tys.len(), self.blocks.len())?;
@@ -353,13 +354,14 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 check_signature_use(&view, tables, row)?;
             }
             if let Word::Of(Field::Intrinsic, row) = word {
-                let rec = &view.intrinsics[row as usize];
-                if tables.intrinsics.get(row as usize) != Some(rec) {
+                let row = offset(row)?;
+                let rec = view.intrinsics.get(row).ok_or("an intrinsic past `intrinsics`")?;
+                if tables.intrinsics.get(row) != Some(rec) {
                     return Err("intrinsic tables changed after entry");
                 }
                 check_span(view.names, tables.names, rec.name_first, rec.name_len)
                     .ok_or("intrinsic name changed or past `names`")?;
-                if rec.sig as usize >= view.sigs.len() {
+                if offset(rec.sig)? >= view.sigs.len() {
                     return Err("an intrinsic's signature past `sigs`");
                 }
                 check_signature_use(&view, tables, rec.sig)?;
@@ -368,36 +370,42 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 check_asm_use(&view, tables, row)?;
             }
             if let Word::Of(Field::Slot, row) = word {
-                if tables.slots.get(row as usize) != view.slots.get(row as usize) {
+                let row = offset(row)?;
+                if tables.slots.get(row) != view.slots.get(row) {
                     return Err("slot table changed after entry");
                 }
             }
             // Compare each referenced row at use as well as the whole prefix at finish.
             // Otherwise a temporary change restored after a call could evade the check.
             if let Word::Of(Field::Ref, row) = word {
-                if tables.refs.get(row as usize) != view.refs.get(row as usize) {
+                let row = offset(row)?;
+                if tables.refs.get(row) != view.refs.get(row) {
                     return Err("reference table changed after entry");
                 }
             }
             if let Word::Value(value) = word {
-                check_compound_use(&view, tables, Ty(self.tys[value as usize]))?;
-                if self.tys[value as usize] == Ty::NONE.0 {
+                let value_ty = Ty(*self.tys.get(offset(value)?).ok_or("a use past the value table")?);
+                check_compound_use(&view, tables, value_ty)?;
+                if value_ty == Ty::NONE {
                     return Err("a use of an instruction that makes no value");
                 }
-                let edge_definition = self
+                let edge_definition = match self
                     .edge_definitions
                     .binary_search_by_key(&value, |(val, _)| val.0)
-                    .ok()
-                    .map(|index| self.edge_definitions[index].1);
+                {
+                    Ok(i) => Some(self.edge_definitions.get(i).ok_or("a missing edge definition")?.1),
+                    Err(_) => None,
+                };
                 let defining = if let Some(target) = edge_definition {
                     target
                 } else if value >= first_value {
                     current
                 } else {
-                    let ordinal = self
-                        .layout
-                        .partition_point(|id| self.blocks[id.index()].first_value <= value);
-                    self.layout[ordinal - 1]
+                    let ordinal = self.layout.partition_point(|id| {
+                        self.blocks.get(id.index()).is_some_and(|facts| facts.first_value <= value)
+                    });
+                    *self.layout.get(..ordinal).and_then(|prefix| prefix.last())
+                        .ok_or("a value without a defining block")?
                 };
                 if defining != current {
                     cross_uses.push(CrossBlockUse { defining, user: current, at });
@@ -407,7 +415,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         };
         match op.info().layout {
             Layout::None => {}
-            Layout::Data(field) => visit(inline_word(field, words[0]))?,
+            Layout::Data(field) => visit(inline_word(field, *words.first().ok_or("missing inline operand")?))?,
             Layout::Extra(fields) => {
                 let taken =
                     walk(words, fields, ty, view.tys, &mut visit).map_err(|error| match error {
@@ -425,7 +433,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         types(&view, operands, op, flags, ty, &own, self.tys.allocator())?;
         check_memory(&view, operands, op, ty, |value| {
             match self.memory_facts.binary_search_by_key(&value, |(v, _)| *v) {
-                Ok(i) => Some(self.memory_facts[i].1),
+                Ok(i) => self.memory_facts.get(i).map(|fact| fact.1),
                 Err(_) => None,
             }
         })?;
@@ -434,9 +442,9 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 self.memory_facts.push((val, fact));
             }
         }
-        let current_facts = &mut self.blocks[current.index()];
+        let current_facts = self.blocks.get_mut(current.index()).ok_or("an undeclared current block")?;
         if self.params_open && Some(&current) == self.layout.first() {
-            let count = current_facts.parameters as usize;
+            let count = offset(current_facts.parameters)?;
             if op == Op::Param {
                 if own.params.get(count).map_or(true, |param| param.ty != ty.0) {
                     return Err("an entry parameter that does not match the signature");
@@ -446,7 +454,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             }
         }
         if op == Op::Param {
-            current_facts.parameters += 1;
+            current_facts.parameters = current_facts.parameters.checked_add(1).ok_or("too many block parameters")?;
         } else {
             self.params_open = false;
         }
@@ -456,28 +464,45 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 if result.is_err() {
                     return;
                 }
-                let target = &mut self.blocks[edge.to.index()];
+                let Some(target) = self.blocks.get_mut(edge.to.index()) else {
+                    result = Err("an edge to an undeclared block");
+                    return;
+                };
                 let landing = target.kind.is_landing();
                 if Some(&edge.to) == self.layout.first() {
                     result = Err("an edge to the entry block, which has no predecessors");
                     return;
                 }
-                if self.successors.len() >= u32::MAX as usize {
+                if u32::try_from(self.successors.len()).map_or(true, |n| n == NONE) {
                     result = Err("more control-flow edges than a u32 counts");
                     return;
                 }
-                target.predecessor_count += 1;
+                let Some(count) = target.predecessor_count.checked_add(1) else {
+                    result = Err("too many incoming edges");
+                    return;
+                };
+                target.predecessor_count = count;
                 self.successors.push(edge.to.0);
                 match edge.kind {
                     EdgeKind::Plain(args) if !landing => {
-                        let types = args.iter().map(|arg| self.tys[arg.index()]);
+                        let types = args.iter().map(|arg| self.tys.get(arg.index()).copied());
                         if let Some(range) = &target.first_arguments {
-                            if !types.eq(self.argument_types[range.clone()].iter().copied()) {
+                            let Some(expected) = self.argument_types.get(range.clone()) else {
+                                result = Err("missing argument types for a block");
+                                return;
+                            };
+                            if !types.eq(expected.iter().copied().map(Some)) {
                                 result = Err("edges disagreeing on their block's parameter types");
                             }
                         } else {
                             let start = self.argument_types.len();
-                            self.argument_types.extend(types);
+                            for argument in types {
+                                let Some(ty) = argument else {
+                                    result = Err("an argument past the value table");
+                                    return;
+                                };
+                                self.argument_types.push(ty);
+                            }
                             target.first_arguments = Some(start..self.argument_types.len());
                         }
                     }
@@ -501,7 +526,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 }
             });
             result?;
-            self.blocks[current.index()].successors.end = self.successors.len();
+            self.blocks.get_mut(current.index()).ok_or("an undeclared current block")?
+                .successors.end = self.successors.len();
             self.ended = true;
         }
         Ok(())
@@ -535,9 +561,11 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         structure_tables(&view)?;
         structure_debug(&view)?;
         for (ordinal, &id) in self.layout.iter().enumerate() {
-            let facts = &self.blocks[id.index()];
-            let start = facts.first_value as usize;
-            let params = &self.tys[start..][..facts.parameters as usize];
+            let facts = self.blocks.get(id.index()).ok_or_else(|| block(ordinal, "an undeclared block"))?;
+            let start = offset(facts.first_value).map_err(func)?;
+            let count = offset(facts.parameters).map_err(func)?;
+            let params = self.tys.get(start..).and_then(|tys| tys.get(..count))
+                .ok_or_else(|| block(ordinal, "parameters past the value table"))?;
             if facts.kind.is_landing() && params != [Ty::PTR.0] {
                 return Err(block(
                     ordinal,
@@ -545,7 +573,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
                 ));
             }
             if let Some(range) = &facts.first_arguments {
-                if params != &self.argument_types[range.clone()] {
+                if self.argument_types.get(range.clone()) != Some(params) {
                     return Err(block(ordinal, "arguments that are not their block's parameters"));
                 }
             }
@@ -559,16 +587,25 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             }
         }
         if !self.cross_block_uses.is_empty() {
+            let mut complete = true;
             let cfg = CfgAnalysis::build_from_edges(
                 self.blocks.len(),
                 entry.0,
                 |id, emit| {
-                    for &target in &self.successors[self.blocks[id as usize].successors.clone()] {
+                    let Some(edges) = self.blocks.get(Block(id).index())
+                        .and_then(|facts| self.successors.get(facts.successors.clone())) else {
+                        complete = false;
+                        return;
+                    };
+                    for &target in edges {
                         emit(target);
                     }
                 },
                 *self.blocks.allocator(),
             );
+            if !complete || !cfg.dom_settled {
+                return Err(func("incomplete control-flow graph for streaming dominance checks"));
+            }
             for use_ in self.cross_block_uses {
                 if cfg.is_reachable(use_.user.0) && !cfg.dominates(use_.defining.0, use_.user.0) {
                     return Err(VerifyError {
@@ -580,6 +617,10 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         }
         Ok(())
     }
+}
+
+fn offset(row: u32) -> core::result::Result<usize, &'static str> {
+    usize::try_from(row).map_err(|_| "a table offset outside the host address range")
 }
 
 fn record_suffix<T: Copy, A: Allocator + Copy>(
@@ -599,7 +640,8 @@ fn check_span<'a, T: PartialEq>(
     first: u32,
     len: u32,
 ) -> Option<&'a [T]> {
-    let range = first as usize..(first as usize).checked_add(len as usize)?;
+    let (Ok(start), Ok(len)) = (offset(first), offset(len)) else { return None };
+    let range = start..start.checked_add(len)?;
     let expected = saved.get(range.clone())?;
     (live.get(range)? == expected).then_some(expected)
 }
@@ -612,8 +654,9 @@ fn check_compound_use(
     ty: Ty,
 ) -> core::result::Result<(), &'static str> {
     if let Some(row) = ty.compound_row() {
-        let rec = saved.compounds.get(row as usize).ok_or("a compound type past `compounds`")?;
-        if live.compounds.get(row as usize) != Some(rec) {
+        let row = offset(row)?;
+        let rec = saved.compounds.get(row).ok_or("a compound type past `compounds`")?;
+        if live.compounds.get(row) != Some(rec) {
             return Err(SIG_CHANGED);
         }
         check_span(saved.compound_tys, live.compound_tys, rec.first, rec.len).ok_or(SIG_CHANGED)?;
@@ -626,8 +669,9 @@ fn check_signature_use(
     live: &LirTablesView<'_>,
     row: u32,
 ) -> core::result::Result<(), &'static str> {
-    let rec = saved.sigs.get(row as usize).ok_or("a signature past `sigs`")?;
-    if live.sigs.get(row as usize) != Some(rec) {
+    let row = offset(row)?;
+    let rec = saved.sigs.get(row).ok_or("a signature past `sigs`")?;
+    if live.sigs.get(row) != Some(rec) {
         return Err(SIG_CHANGED);
     }
     let count = u32::from(rec.params) + u32::from(rec.rets);
@@ -643,8 +687,9 @@ fn check_asm_use(
     live: &LirTablesView<'_>,
     row: u32,
 ) -> core::result::Result<(), &'static str> {
-    let rec = saved.asms.get(row as usize).ok_or("an asm block past `asms`")?;
-    if live.asms.get(row as usize) != Some(rec) {
+    let row = offset(row)?;
+    let rec = saved.asms.get(row).ok_or("an asm block past `asms`")?;
+    if live.asms.get(row) != Some(rec) {
         return Err("assembly tables changed after entry");
     }
     let text = |first, len| {
@@ -665,8 +710,9 @@ fn check_asm_use(
     for operand in operands {
         text(operand.reg_first, operand.reg_len)?;
         if AsmOperandKind::from_byte(operand.kind) == Some(AsmOperandKind::Sym) {
-            let sym = saved.refs.get(operand.aux as usize).ok_or("a `sym` operand naming no reference")?;
-            if live.refs.get(operand.aux as usize) != Some(sym) {
+            let row = offset(operand.aux)?;
+            let sym = saved.refs.get(row).ok_or("a `sym` operand naming no reference")?;
+            if live.refs.get(row) != Some(sym) {
                 return Err("reference table changed after entry");
             }
         }
@@ -677,7 +723,7 @@ fn check_asm_use(
 fn check_native_signature(tables: &LirTablesView<'_>) -> Result {
     let sig = tables
         .sigs
-        .get(tables.head.sig as usize)
+        .get(offset(tables.head.sig).map_err(func)?)
         .copied()
         .ok_or_else(|| func("its own signature past `sigs`"))?;
     if !within(sig.first, u32::from(sig.params) + u32::from(sig.rets), tables.sig_params.len()) {

@@ -285,14 +285,12 @@ fn collect_dup_arms_csr(
     let mut arms = [0u32; MAX_DUPLICATED_ARMS];
     let mut count = 0usize;
     for &arm_u32 in csr_slice(back_jump_off, back_jump_data, header) {
-        if count >= MAX_DUPLICATED_ARMS {
-            break;
-        }
+        let Some(slot) = arms.get_mut(count) else { break };
         let arm = to_idx(arm_u32);
         if arm == skip_a || arm == skip_b {
             continue;
         }
-        arms[count] = arm_u32;
+        *slot = arm_u32;
         count += 1;
     }
     (arms, count)

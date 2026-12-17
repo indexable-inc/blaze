@@ -179,9 +179,13 @@ impl Ordering {
         [Ordering::SeqCst, Ordering::Relaxed, Ordering::Acquire, Ordering::Release, Ordering::AcqRel];
 
     pub const fn from_bits(bits: u8) -> Option<Ordering> {
-        match (bits as usize) < Ordering::ALL.len() {
-            true => Some(Ordering::ALL[bits as usize]),
-            false => None,
+        match bits {
+            0 => Some(Ordering::SeqCst),
+            1 => Some(Ordering::Relaxed),
+            2 => Some(Ordering::Acquire),
+            3 => Some(Ordering::Release),
+            4 => Some(Ordering::AcqRel),
+            _ => None,
         }
     }
 
@@ -290,9 +294,18 @@ impl IntCond {
     }
 
     pub const fn from_word(word: u32) -> Option<IntCond> {
-        match (word as usize) < IntCond::ALL.len() {
-            true => Some(IntCond::ALL[word as usize]),
-            false => None,
+        match word {
+            0 => Some(IntCond::Eq),
+            1 => Some(IntCond::Ne),
+            2 => Some(IntCond::Ult),
+            3 => Some(IntCond::Ule),
+            4 => Some(IntCond::Ugt),
+            5 => Some(IntCond::Uge),
+            6 => Some(IntCond::Slt),
+            7 => Some(IntCond::Sle),
+            8 => Some(IntCond::Sgt),
+            9 => Some(IntCond::Sge),
+            _ => None,
         }
     }
 
@@ -360,9 +373,24 @@ impl FloatCond {
     ];
 
     pub const fn from_word(word: u32) -> Option<FloatCond> {
-        match (word as usize) < FloatCond::ALL.len() {
-            true => Some(FloatCond::ALL[word as usize]),
-            false => None,
+        match word {
+            0 => Some(FloatCond::False),
+            1 => Some(FloatCond::Oeq),
+            2 => Some(FloatCond::Ogt),
+            3 => Some(FloatCond::Oge),
+            4 => Some(FloatCond::Olt),
+            5 => Some(FloatCond::Ole),
+            6 => Some(FloatCond::One),
+            7 => Some(FloatCond::Ord),
+            8 => Some(FloatCond::Uno),
+            9 => Some(FloatCond::Ueq),
+            10 => Some(FloatCond::Ugt),
+            11 => Some(FloatCond::Uge),
+            12 => Some(FloatCond::Ult),
+            13 => Some(FloatCond::Ule),
+            14 => Some(FloatCond::Une),
+            15 => Some(FloatCond::True),
+            _ => None,
         }
     }
 
@@ -426,9 +454,19 @@ impl AtomicRmw {
     ];
 
     pub const fn from_word(word: u32) -> Option<AtomicRmw> {
-        match (word as usize) < AtomicRmw::ALL.len() {
-            true => Some(AtomicRmw::ALL[word as usize]),
-            false => None,
+        match word {
+            0 => Some(AtomicRmw::Xchg),
+            1 => Some(AtomicRmw::Add),
+            2 => Some(AtomicRmw::Sub),
+            3 => Some(AtomicRmw::And),
+            4 => Some(AtomicRmw::Nand),
+            5 => Some(AtomicRmw::Or),
+            6 => Some(AtomicRmw::Xor),
+            7 => Some(AtomicRmw::Max),
+            8 => Some(AtomicRmw::Min),
+            9 => Some(AtomicRmw::Umax),
+            10 => Some(AtomicRmw::Umin),
+            _ => None,
         }
     }
 
@@ -607,17 +645,17 @@ impl FlagClass {
     }
 
     const fn mask_of(self, kind: Option<FlagKind>) -> u8 {
-        let named = self.named();
-        let (mut mask, mut i) = (0, 0);
-        while i < named.len() {
+        let mut named = self.named();
+        let mut mask = 0;
+        while let [(bit, _, flag_kind), rest @ ..] = named {
             let wanted = match kind {
                 None => true,
-                Some(kind) => kind as u8 == named[i].2 as u8,
+                Some(kind) => kind as u8 == *flag_kind as u8,
             };
             if wanted {
-                mask |= named[i].0.0;
+                mask |= bit.0;
             }
-            i += 1;
+            named = rest;
         }
         mask
     }

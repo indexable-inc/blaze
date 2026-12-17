@@ -164,7 +164,27 @@ const DATA: u32 = 32;
 pub const MIX: u128 = 0x9E37_79B9_7F4A_7C15;
 
 fn log2(bytes: u32) -> u8 {
-    bytes.trailing_zeros() as u8
+    let [log, ..] = bytes.trailing_zeros().to_le_bytes();
+    log // u32 has at most 32 trailing zeros.
+}
+
+fn draw_index(tape: &Tape, len: usize, label: &'static str) -> Result<usize, BuildError> {
+    if len == 0 {
+        return Err(generation_error("no candidates for index draw"));
+    }
+    usize::try_from(tape.below(len as u64, label)).map_err(|_| generation_error("draw exceeds index width"))
+}
+
+fn word_offset(index: impl TryInto<i32>) -> Result<i32, BuildError> {
+    let index = index.try_into().map_err(|_| generation_error("word index exceeds i32"))?;
+    index.checked_mul(8).ok_or_else(|| generation_error("word offset exceeds i32"))
+}
+
+fn draw_offset(tape: &Tape, size: u32, room: u32, label: &'static str) -> Result<i32, BuildError> {
+    let slots = room.checked_div(size).filter(|&n| n != 0)
+        .ok_or_else(|| generation_error("access does not fit memory slot"))?;
+    let offset = u64::from(size) * tape.below(u64::from(slots), label);
+    i32::try_from(offset).map_err(|_| generation_error("offset exceeds i32"))
 }
 
 /// Select from a nonempty set of candidates. Only the caller's explicit choice
@@ -175,7 +195,7 @@ fn select_value(tape: &Tape, pool: &[(Value, Ty)], ty: Ty, odds: u64, new_at: u6
     if count == 0 || tape.below(odds, "a new constant") == new_at {
         return Ok(None);
     }
-    let k = tape.below(count as u64, "which value") as usize;
+    let k = draw_index(tape, count, "which value")?;
     candidates.nth(k)
         .map(|&(value, _)| Some(value))
         .ok_or_else(|| generation_error("selected value missing from typed pool"))
@@ -239,7 +259,7 @@ impl<A: Allocator + Copy> Flat<'_, A> {
                 Ok(self.constant(tape, ty))
             }
             false => {
-                let k = tape.below(self.pool.len() as u64, "which value") as usize;
+                let k = draw_index(tape, self.pool.len(), "which value")?;
                 self.pool.get(k).map(|it| it.0)
                     .ok_or_else(|| generation_error("selected value missing from pool"))
             }
@@ -319,17 +339,17 @@ impl<A: Allocator + Copy> Flat<'_, A> {
             Draw::Load => {
                 let ty = *tape.one_of(self.vocab.stored, "load type");
                 let size = ty.bits(64) / 8;
-                let at = size * tape.below(u64::from(DATA / size), "load offset") as u32;
-                let value = self.b.load(ty, Flags::NONE, self.data, at as i32, MemAttrs::aligned(log2(size)));
+                let at = draw_offset(tape, size, DATA, "load offset")?;
+                let value = self.b.load(ty, Flags::NONE, self.data, at, MemAttrs::aligned(log2(size)));
                 self.keep(value);
             }
             Draw::Store => {
                 let ty = *tape.one_of(self.vocab.stored, "store type");
                 let size = ty.bits(64) / 8;
                 let value = self.of(tape, ty)?;
-                let at = size * tape.below(u64::from(DATA / size), "store offset") as u32;
+                let at = draw_offset(tape, size, DATA, "store offset")?;
                 let attrs = MemAttrs::aligned(log2(size));
-                self.b.store(Flags::NONE, value, self.data, at as i32, attrs);
+                self.b.store(Flags::NONE, value, self.data, at, attrs);
             }
         }
         Ok(())
@@ -365,7 +385,7 @@ impl<A: Allocator + Copy> Flat<'_, A> {
 
     /// The arguments block `to` takes, from the pool.
     fn args(&mut self, tape: &Tape, to: usize) -> Result<Vec<Value, A>, BuildError> {
-        let tys = self.block_params[to].clone();
+        let tys = self.block_params.get(to).ok_or_else(|| generation_error("missing block parameters"))?.clone();
         let mut args = Vec::with_capacity_in(tys.len(), self.alloc);
         for ty in tys {
             let value = self.of(tape, ty)?;
@@ -377,22 +397,29 @@ impl<A: Allocator + Copy> Flat<'_, A> {
     /// A forward target of block `from`. The first edge of a block whose next block nothing
     /// reaches yet goes there, so every block has a predecessor that is itself reached (by
     /// induction from the entry): no block is unreachable.
-    fn forward(&mut self, tape: &Tape, from: usize, first: bool) -> usize {
-        let to = match first && !self.reached[from + 1] {
-            true => from + 1,
-            false => from + 1 + tape.below((self.blocks.len() - from - 1) as u64, "target") as usize,
+    fn forward(&mut self, tape: &Tape, from: usize, first: bool) -> Result<usize, BuildError> {
+        let next = from.checked_add(1).ok_or_else(|| generation_error("block index overflow"))?;
+        let tail = self.reached.get_mut(next..).ok_or_else(|| generation_error("missing successor list"))?;
+        let delta = if first && tail.first() == Some(&false) {
+            0
+        } else {
+            draw_index(tape, tail.len(), "target")?
         };
-        self.reached[to] = true;
-        to
+        *tail.get_mut(delta).ok_or_else(|| generation_error("missing successor"))? = true;
+        Ok(next + delta)
+    }
+
+    fn block_id(&self, at: usize) -> Result<Block, BuildError> {
+        self.blocks.get(at).copied().ok_or_else(|| generation_error("missing generated block"))
     }
 
     /// Block `at`, after its parameters and counter: its body and its end.
     fn block(&mut self, tape: &Tape, at: usize) -> Result<(), BuildError> {
         let last = at + 1 == self.blocks.len();
-        let counted = match self.loops[at] {
+        let counted = match *self.loops.get(at).ok_or_else(|| generation_error("missing loop flag"))? {
             true => {
                 let attrs = MemAttrs::aligned(3);
-                let offset = 8 * at as i32;
+                let offset = word_offset(at)?;
                 let count = self.b.load(Ty::I64, Flags::NONE, self.counters, offset, attrs);
                 let zero = self.b.iconst(Ty::I64, 0);
                 let again = self.b.icmp(IntCond::Ne, count, zero);
@@ -414,35 +441,37 @@ impl<A: Allocator + Copy> Flat<'_, A> {
         }
         if let Some(again) = counted {
             // The back edge passes the block's own parameters, shuffled: what a swap is.
-            let (back, on) = (self.args(tape, at)?, self.forward(tape, at, true));
+            let (back, on) = (self.args(tape, at)?, self.forward(tape, at, true)?);
             let forth = self.args(tape, on)?;
-            let (this, next) = (self.blocks[at], self.blocks[on]);
-            self.b.br(Flags::NONE, again, (this, &back[..]), (next, &forth[..]));
+            let (this, next) = (self.block_id(at)?, self.block_id(on)?);
+            self.b.br(Flags::NONE, again, (this, &back), (next, &forth));
             return Ok(());
         }
         // A trap only where the next block has a predecessor already.
         match tape.below(8, "terminator") {
-            0 if self.reached[at + 1] => self.b.trap(tape.int_in(0u32..=3, "trap code")),
+            0 if self.reached.get(at + 1) == Some(&true) => self.b.trap(tape.int_in(0u32..=3, "trap code")),
             0..=3 => {
-                let on = self.forward(tape, at, true);
+                let on = self.forward(tape, at, true)?;
                 let args = self.args(tape, on)?;
-                self.b.jump((self.blocks[on], &args[..]));
+                let target = self.block_id(on)?;
+                self.b.jump((target, &args));
             }
             4..=5 => {
                 let cond = self.of(tape, Ty::I1)?;
-                let (a, b) = (self.forward(tape, at, true), self.forward(tape, at, false));
+                let (a, b) = (self.forward(tape, at, true)?, self.forward(tape, at, false)?);
                 let (then, otherwise) = (self.args(tape, a)?, self.args(tape, b)?);
-                self.b.br(Flags::NONE, cond, (self.blocks[a], &then[..]), (self.blocks[b], &otherwise[..]));
+                let targets = (self.block_id(a)?, self.block_id(b)?);
+                self.b.br(Flags::NONE, cond, (targets.0, &then), (targets.1, &otherwise));
             }
             _ => {
                 let ty = *tape.one_of(self.vocab.stored, "scrutinee type");
                 let scrutinee = self.of(tape, ty)?;
-                let default = self.forward(tape, at, true);
+                let default = self.forward(tape, at, true)?;
                 let default_args = self.args(tape, default)?;
                 let cases = tape.int_in(0usize..=3, "cases");
                 let mut targets: Vec<(u128, usize, Vec<Value, A>), A> = Vec::with_capacity_in(cases, self.alloc);
                 for case in 0..cases {
-                    let on = self.forward(tape, at, false);
+                    let on = self.forward(tape, at, false)?;
                     // Small, distinct case values, so drawn scrutinees meet them.
                     let value = case as u128 * 3 + tape.below(3, "case") as u128;
                     let args = self.args(tape, on)?;
@@ -450,9 +479,10 @@ impl<A: Allocator + Copy> Flat<'_, A> {
                 }
                 let mut cases: Vec<(u128, (Block, &[Value])), A> = Vec::with_capacity_in(targets.len(), self.alloc);
                 for (value, on, args) in targets.iter() {
-                    cases.push((*value, (self.blocks[*on], &args[..])));
+                    cases.push((*value, (self.block_id(*on)?, args)));
                 }
-                self.b.switch(scrutinee, (self.blocks[default], &default_args[..]), &cases);
+                let target = self.block_id(default)?;
+                self.b.switch(scrutinee, (target, &default_args), &cases);
             }
         }
         Ok(())
@@ -511,7 +541,8 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
     b.set_signature(sig);
     let data_slot = b.slot(DATA, 4, SlotKind::Temp);
     let acc_slot = b.slot(8, 3, SlotKind::Temp);
-    let counter_slot = b.slot(8 * n as u32, 3, SlotKind::Temp);
+    let counter_bytes = u32::try_from(word_offset(n)?).map_err(|_| generation_error("invalid counter size"))?;
+    let counter_slot = b.slot(counter_bytes, 3, SlotKind::Temp);
     let mut blocks: Vec<Block, A> = Vec::with_capacity_in(n, alloc);
     for _ in 0..n {
         blocks.push(b.create_block(BlockKind::Normal));
@@ -535,7 +566,7 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
         args.push(Val::Int(if bits == 128 { value } else { value & ((1 << bits) - 1) }));
     }
     // The entry block: its parameters, the slots' addresses, the slots' first bytes.
-    b.begin(blocks[0]);
+    b.begin(*blocks.first().ok_or_else(|| generation_error("missing entry block"))?);
     let mut entry: Vec<(Value, Ty), A> = Vec::with_capacity_in(params.len(), alloc);
     for &ty in params.iter() {
         entry.push((b.param(ty), ty));
@@ -543,12 +574,12 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
     let (data, acc, counters) = (b.slot_addr(data_slot), b.slot_addr(acc_slot), b.slot_addr(counter_slot));
     let zero = b.iconst(Ty::I64, 0);
     for at in 0..DATA / 8 {
-        b.store(Flags::NONE, zero, data, 8 * at as i32, MemAttrs::aligned(3));
+        b.store(Flags::NONE, zero, data, word_offset(at)?, MemAttrs::aligned(3));
     }
     b.store(Flags::NONE, zero, acc, 0, MemAttrs::aligned(3));
     for at in 0..n {
         let count = b.iconst(Ty::I64, u128::from(tape.int_in(0u64..=5, "loop count")));
-        b.store(Flags::NONE, count, counters, 8 * at as i32, MemAttrs::aligned(3));
+        b.store(Flags::NONE, count, counters, word_offset(at)?, MemAttrs::aligned(3));
     }
     let mut reached: Vec<bool, A> = Vec::with_capacity_in(n, alloc);
     reached.extend((0..n).map(|at| at == 0));
@@ -577,10 +608,11 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
     // What the entry block made dominates every block after it.
     g.entry = g.pool.clone();
     for at in 1..n {
-        g.b.begin(g.blocks[at]);
+        let block = g.block_id(at)?;
+        g.b.begin(block);
         g.pool = g.entry.clone();
         g.made.clear();
-        let params = g.block_params[at].clone();
+        let params = g.block_params.get(at).ok_or_else(|| generation_error("missing block parameters"))?.clone();
         for ty in params {
             let value = g.b.param(ty);
             g.pool.push((value, ty));
@@ -615,7 +647,7 @@ pub const LOG_REF: RefId = RefId(1);
 /// The memory every load and store of a [`pass_input`] reaches: `mem` and `alias = mem + 8`.
 const MEM_BYTES: u32 = 64;
 /// The bounds-checked array's elements, each an `i64`.
-const ARR_LEN: u64 = 8;
+const ARR_LEN: u32 = 8;
 /// The most dynamic part of an address into `mem` (`(v & 3) * 8`).
 const MOST_DYNAMIC: u32 = 24;
 
@@ -669,10 +701,12 @@ impl Bodies for Callees<'_> {
 /// and `y` meet different ones.
 pub fn pass_args() -> [[Val; 3]; 10] {
     const WORDS: [u128; 10] = [0, 1, 2, 3, 7, 8, 0x7f, 0x8000_0000, u64::MAX as u128, 1 << 63];
-    core::array::from_fn(|k| {
-        let (n, x, y) = (WORDS[k], WORDS[(3 * k + 1) % 10], WORDS[(7 * k + 5) % 10] & 0xffff_ffff);
-        [Val::Int(n), Val::Int(x), Val::Int(y)]
-    })
+    let [a, b, c, d, e, f, g, h, i, j] = WORDS;
+    // For row k, use (3k + 1) mod 10 and (7k + 5) mod 10 for x and y.
+    [
+        (a, b, f), (b, e, c), (c, h, j), (d, a, g), (e, d, d),
+        (f, g, a), (g, j, h), (h, c, e), (i, f, b), (j, i, i),
+    ].map(|(n, x, y)| [Val::Int(n), Val::Int(x), Val::Int(y & 0xffff_ffff)])
 }
 
 blaze_sim::points! {
@@ -933,7 +967,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 (self.alias, MEM_BYTES - 8)
             }
         };
-        let offset = size * self.tape.below(u64::from((room - MOST_DYNAMIC) / size), "offset") as u32;
+        let offset = draw_offset(self.tape, size, room - MOST_DYNAMIC, "offset")?;
         let base = match self.tape.coin("a dynamic offset") {
             false => base,
             true => {
@@ -946,7 +980,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 self.b.ptr_add(Flags::NONE, base, off)
             }
         };
-        Ok((base, offset as i32))
+        Ok((base, offset))
     }
 
     /// One straight-line operation.
@@ -1187,9 +1221,9 @@ impl<A: Allocator + Copy> Structured<'_, A> {
     }
 
     /// A loop bound: an entry `umin(n, c)` or constant, or an enclosing loop's counter.
-    fn bound(&mut self) -> Value {
-        let k = self.tape.below(self.bounds.len() as u64, "bound") as usize;
-        self.bounds[k]
+    fn bound(&mut self) -> Result<Value, BuildError> {
+        let k = draw_index(self.tape, self.bounds.len(), "bound")?;
+        self.bounds.get(k).copied().ok_or_else(|| generation_error("missing loop bound"))
     }
 
     /// `while i < bound { body; i += 1 }` over `header(i, acc[, c])`: a multi-block body
@@ -1197,7 +1231,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
     /// value, and an exit that takes the header's `acc` as an argument, reads it as an operand,
     /// or passes it on its own `jump` (the `rotate_loops` shape of 2026-11-28).
     fn top_tested_loop(&mut self, depth: u32) -> Result<(), BuildError> {
-        let bound = self.bound();
+        let bound = self.bound()?;
         let shape = self.tape.below(3, "loop shape: plain, break, two latches");
         let exit_style = self.tape.below(3, "exit: argument, operand, jump argument");
         let carried = self.tape.coin("a second carried value");
@@ -1263,11 +1297,9 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             None => None,
         };
         let one = self.b.iconst(Ty::I64, 1);
-        let back = |acc: Value, i2: Value| -> ([Value; 3], usize) {
-            match c2 {
-                Some(c2) => ([i2, acc, c2], 3),
-                None => ([i2, acc, i2], 2),
-            }
+        let back = |builder: &mut Builder<A, Full>, acc: Value, i2: Value| match c2 {
+            Some(c2) => builder.jump((header, &[i2, acc, c2])),
+            None => builder.jump((header, &[i2, acc])),
         };
         match brk {
             Some(brk) => {
@@ -1279,8 +1311,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 self.b.br(Flags::NONE, out, (brk, &[self.acc]), (latch, &[]));
                 self.b.begin(latch);
                 let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
-                let (args, len) = back(self.acc, i2);
-                self.b.jump((header, &args[..len]));
+                back(&mut self.b, self.acc, i2);
             }
             None if shape == 2 => {
                 let bit = self.b.binary(Op::And, Flags::NONE, i, one);
@@ -1289,18 +1320,15 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 self.b.br(Flags::NONE, odd, (first, &[]), (second, &[]));
                 self.b.begin(first);
                 let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
-                let (args, len) = back(self.acc, i2);
-                self.b.jump((header, &args[..len]));
+                back(&mut self.b, self.acc, i2);
                 self.b.begin(second);
                 let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
                 let u = self.b.binary(Op::Xor, Flags::NONE, self.acc, one);
-                let (args, len) = back(u, i2);
-                self.b.jump((header, &args[..len]));
+                back(&mut self.b, u, i2);
             }
             None => {
                 let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
-                let (args, len) = back(self.acc, i2);
-                self.b.jump((header, &args[..len]));
+                back(&mut self.b, self.acc, i2);
             }
         }
         self.pool.truncate(header_mark);
@@ -1338,7 +1366,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
     /// last block, and the exit takes the latch's `acc` as an argument, reads it, or passes
     /// it on its own `jump`.
     fn bottom_tested_loop(&mut self, depth: u32) -> Result<(), BuildError> {
-        let bound = self.bound();
+        let bound = self.bound()?;
         let exit_style = self.tape.below(3, "exit: argument, operand, jump argument");
         self.loop_shape(Shape::BottomTestedLoop, depth, exit_style);
         let header = self.b.create_block(BlockKind::Normal);
@@ -1461,8 +1489,14 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         let (mark, acc0) = (self.pool.len(), self.acc);
         match chain {
             false => {
-                let cases: [(u128, (Block, &[Value])); 8] = core::array::from_fn(|k| (k as u128, (blocks[k], &[][..])));
-                self.b.switch(s, (default, &[]), &cases[..arms]);
+                let mut key = 0u128;
+                let cases = blocks.map(|block| {
+                    let case = (key, (block, &[] as &[Value]));
+                    key += 1;
+                    case
+                });
+                let active = cases.get(..arms).ok_or_else(|| generation_error("too many switch arms"))?;
+                self.b.switch(s, (default, &[]), active);
             }
             true => {
                 for (k, &arm) in blocks.iter().take(arms).enumerate() {
@@ -1598,7 +1632,7 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
         if *slot != crate::simplify::dce::NONE {
             return Err(BuildError::Begun { block: Block(old_blk) });
         }
-        *slot = new_idx as u32;
+        *slot = u32::try_from(new_idx).map_err(|_| BuildError::Full { table: "blocks" })?;
     }
 
     let mut out = view.to_func_in(alloc);
@@ -1616,7 +1650,7 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for &old_blk in order {
-        out.block_starts.push(out.ops.len() as u32);
+        out.block_starts.push(u32::try_from(out.ops.len()).map_err(|_| BuildError::Full { table: "instructions" })?);
         let &kind = view.block_kinds.get(old_blk as usize)
             .ok_or_else(|| generation_error("missing block kind in permutation"))?;
         out.block_kinds.push(kind);
@@ -1629,7 +1663,7 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
                 &mut out,
                 &mut fixups,
             );
-            val_map[inst] = mapped;
+            *val_map.get_mut(inst).ok_or_else(|| generation_error("invalid permuted instruction"))? = mapped;
         }
     }
     for fixup in fixups.iter() {
@@ -1674,11 +1708,11 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
         return Err(generation_error("unexpected callee reference rows"));
     }
     let (pure_sig, log_sig) = pass_sigs(&mut b);
-    let params = [Param::of(PASS_PARAMS[0]), Param::of(PASS_PARAMS[1]), Param::of(PASS_PARAMS[2])];
+    let params = PASS_PARAMS.map(Param::of);
     let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let mem_slot = b.slot(MEM_BYTES, 3, SlotKind::Temp);
-    let arr_slot = b.slot(8 * ARR_LEN as u32, 3, SlotKind::Temp);
+    let arr_slot = b.slot(8 * ARR_LEN, 3, SlotKind::Temp);
     let trace_slot = b.slot(8, 3, SlotKind::Temp);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
@@ -1686,11 +1720,11 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
     let (mem, arr, trace) = (b.slot_addr(mem_slot), b.slot_addr(arr_slot), b.slot_addr(trace_slot));
     for k in 0..MEM_BYTES / 8 {
         let word = b.iconst(Ty::I64, 0x0101_0101_0101_0101 * u128::from(k));
-        b.store(Flags::NONE, word, mem, 8 * k as i32, MemAttrs::aligned(3));
+        b.store(Flags::NONE, word, mem, word_offset(k)?, MemAttrs::aligned(3));
     }
-    for k in 0..ARR_LEN as u32 {
+    for k in 0..ARR_LEN {
         let word = b.iconst(Ty::I64, u128::from(k) * 3 + 1);
-        b.store(Flags::NONE, word, arr, 8 * k as i32, MemAttrs::aligned(3));
+        b.store(Flags::NONE, word, arr, word_offset(k)?, MemAttrs::aligned(3));
     }
     let zero = b.iconst(Ty::I64, 0);
     b.store(Flags::NONE, zero, trace, 0, MemAttrs::aligned(3));
@@ -1746,11 +1780,11 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
     g.seq(0)?;
     // The return: the memory image and the trace, word by word, into the result.
     for k in 0..MEM_BYTES / 8 {
-        let w = g.b.load(Ty::I64, Flags::NONE, g.mem, 8 * k as i32, MemAttrs::aligned(3));
+        let w = g.b.load(Ty::I64, Flags::NONE, g.mem, word_offset(k)?, MemAttrs::aligned(3));
         g.mix(w);
     }
-    for k in 0..ARR_LEN as i32 {
-        let w = g.b.load(Ty::I64, Flags::NONE, g.arr, 8 * k, MemAttrs::aligned(3));
+    for k in 0..ARR_LEN {
+        let w = g.b.load(Ty::I64, Flags::NONE, g.arr, word_offset(k)?, MemAttrs::aligned(3));
         g.mix(w);
     }
     let t = g.b.load(Ty::I64, Flags::NONE, g.trace, 0, MemAttrs::aligned(3));
@@ -1769,16 +1803,16 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
         let n = func.view().blocks();
         let mut order: Vec<u32, A> = Vec::with_capacity_in(n, alloc);
         for blk in 0..n {
-            order.push(blk as u32);
+            order.push(u32::try_from(blk).map_err(|_| BuildError::Full { table: "blocks" })?);
         }
         if tape.coin("full reverse non-entry blocks") {
-            order[1..n].reverse();
+            order.get_mut(1..).ok_or_else(|| generation_error("missing entry"))?.reverse();
         } else {
             for i in (2..n).rev() {
-                let j = 1 + (tape.below(i as u64, "shuffle block") as usize);
+                let j = 1 + draw_index(tape, i, "shuffle block")?;
                 order.swap(i, j);
             }
-            if order[1..n].iter().enumerate().all(|(k, &blk)| blk as usize == k + 1) {
+            if order.iter().skip(1).enumerate().all(|(k, &blk)| blk as usize == k + 1) {
                 order.swap(1, n - 1);
             }
         }

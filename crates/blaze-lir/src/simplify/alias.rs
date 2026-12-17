@@ -235,7 +235,8 @@ pub fn provably_noalias_bases_with_escape(
     let ob = base_obj_of_root(view, rb);
     match (oa, ob) {
         (BaseObj::DataAddr(d1), BaseObj::DataAddr(d2)) => {
-            d1 != d2 && view.refs[to_idx(d1.0)] != view.refs[to_idx(d2.0)]
+            d1 != d2 && view.refs.get(to_idx(d1.0)).zip(view.refs.get(to_idx(d2.0)))
+                .is_some_and(|(a, b)| a != b)
         }
         (data @ BaseObj::DataAddr(_), other) | (other, data @ BaseObj::DataAddr(_)) => {
             !may_alias_base_objs(data, other, |_| false)
@@ -729,13 +730,14 @@ fn proven_u64_upper_bound(
     for &f in assumes {
         if same_sym_var(view, f.a, val) {
             if let Some(c) = Narrow.const_u64(view, to_idx(f.b)) {
+                let signed = i64::from_ne_bytes(c.to_ne_bytes());
                 match f.cond {
                     IntCond::Ule | IntCond::Eq => tighten(c),
                     IntCond::Ult if c > 0 => tighten(c - 1),
-                    IntCond::Sle if (c as i64) >= 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
+                    IntCond::Sle if signed >= 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
                         tighten(c)
                     }
-                    IntCond::Slt if (c as i64) > 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
+                    IntCond::Slt if signed > 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
                         tighten(c - 1)
                     }
                     IntCond::Ne | IntCond::Ult | IntCond::Ugt | IntCond::Uge
@@ -744,13 +746,14 @@ fn proven_u64_upper_bound(
             }
         } else if same_sym_var(view, f.b, val) {
             if let Some(c) = Narrow.const_u64(view, to_idx(f.a)) {
+                let signed = i64::from_ne_bytes(c.to_ne_bytes());
                 match f.cond {
                     IntCond::Uge | IntCond::Eq => tighten(c),
                     IntCond::Ugt if c > 0 => tighten(c - 1),
-                    IntCond::Sge if (c as i64) >= 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
+                    IntCond::Sge if signed >= 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
                         tighten(c)
                     }
-                    IntCond::Sgt if (c as i64) > 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
+                    IntCond::Sgt if signed > 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
                         tighten(c - 1)
                     }
                     IntCond::Ne | IntCond::Ult | IntCond::Ule | IntCond::Ugt
@@ -847,7 +850,7 @@ pub fn provably_noalias_loop_accesses_with_escape(
         let lo_i = if extent.iv_init == NONE {
             0u64
         } else if let Some(c) = Narrow.const_u64(view, to_idx(extent.iv_init)) {
-            if extent.is_signed && (c as i64) < 0 {
+            if extent.is_signed && i64::from_ne_bytes(c.to_ne_bytes()) < 0 {
                 return false;
             }
             c
@@ -945,8 +948,8 @@ pub fn provably_noalias_loop_accesses_with_escape(
         .is_some_and(|cap_max| {
             u128::from(max_total_coeff)
                 .checked_mul(u128::from(cap_max))
-                .and_then(|bytes| bytes.checked_add(const_span as u128))
-                .is_some_and(|total| total <= u128::from(i64::MAX as u64))
+                .and_then(|bytes| bytes.checked_add(const_span.unsigned_abs()))
+                .is_some_and(|total| total <= u128::from(i64::MAX.unsigned_abs()))
         })
 }
 

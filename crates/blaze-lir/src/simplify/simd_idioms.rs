@@ -152,7 +152,7 @@ fn push_unary<A: Allocator>(func: &mut Func<A>, op: Op, ty: Ty, a: u32) -> u32 {
 fn push_load<A: Allocator>(func: &mut Func<A>, ty: Ty, ptr: u32, off: i32, attr: u32) -> u32 {
     let idx = to_u32(func.extra.len());
     func.extra.push(ptr);
-    func.extra.push(off as u32);
+    func.extra.push(u32::from_ne_bytes(off.to_ne_bytes()));
     push_inst(func, Op::Load, Flags::NONE, ty, idx, attr)
 }
 
@@ -166,7 +166,7 @@ fn push_load_emit<A: Allocator>(
 ) -> u32 {
     let idx = to_u32(func.extra.len());
     push_emit_val(func, ptr, fixups);
-    func.extra.push(off as u32);
+    func.extra.push(u32::from_ne_bytes(off.to_ne_bytes()));
     push_inst(func, Op::Load, Flags::NONE, ty, idx, attr)
 }
 
@@ -174,7 +174,7 @@ fn push_store<A: Allocator>(func: &mut Func<A>, val: u32, ptr: u32, off: i32, at
     let idx = to_u32(func.extra.len());
     func.extra.push(val);
     func.extra.push(ptr);
-    func.extra.push(off as u32);
+    func.extra.push(u32::from_ne_bytes(off.to_ne_bytes()));
     push_inst(func, Op::Store, Flags::NONE, Ty::NONE, idx, attr)
 }
 
@@ -341,7 +341,7 @@ struct CfgInfo<A: Allocator> {
     cfg: CfgAnalysis<A>,
 }
 
-fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> CfgInfo<A> {
+fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Result<CfgInfo<A>, SimplifyError> {
     let blocks = view.blocks();
     let len = view.len();
     let mut inst_block = filled(len, 0u32, alloc);
@@ -355,10 +355,17 @@ fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> CfgInfo<A>
     let mut escapes = filled(blocks, Escapes::None, alloc);
     for inst in 0..len {
         let user = at(&inst_block, inst);
+        let mut invalid_owner = false;
         for_each_use(view, inst, |v| {
-            let owner = at(&inst_block, to_idx(v));
+            let Some(&owner) = inst_block.get(to_idx(v)) else {
+                invalid_owner = true;
+                return;
+            };
             if owner != user {
-                let entry = &mut escapes[to_idx(owner)];
+                let Some(entry) = escapes.get_mut(to_idx(owner)) else {
+                    invalid_owner = true;
+                    return;
+                };
                 *entry = match *entry {
                     Escapes::None => Escapes::One(v),
                     Escapes::One(prev) if prev == v => Escapes::One(v),
@@ -366,9 +373,12 @@ fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> CfgInfo<A>
                 };
             }
         });
+        if invalid_owner {
+            return Err(SimplifyError::Refused { inst, what: "invalid SIMD operand owner" });
+        }
     }
     let cfg = CfgAnalysis::build(view, *alloc);
-    CfgInfo { inst_block, escapes, cfg }
+    Ok(CfgInfo { inst_block, escapes, cfg })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -688,7 +698,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
     // For `SingleBlock`, ensure no instruction in `header` escapes directly to outside blocks and
     // every exit argument is either `acc_next` or ready invariant at `preheader`.
     if matches!(shape, LoopShape::SingleBlock { .. }) {
-        if cfg.escapes[to_idx(header)] != Escapes::None {
+        if *cfg.escapes.get(to_idx(header))? != Escapes::None {
             return None;
         }
         for k in 0..single_exit_argc {
@@ -794,7 +804,7 @@ fn match_unit_i8_load(
     }
     let lat = to_idx(at(view.data, load_inst));
     let ptr_v = at(view.extra, lat);
-    let off = at(view.extra, lat + 1) as i32;
+    let off = i32::from_ne_bytes(at(view.extra, lat + 1).to_ne_bytes());
     match_unit_i8_ptr(view, cfg, lp, ptr_v, off)
 }
 
@@ -807,7 +817,7 @@ fn emit_offset_base<A: Allocator>(
     if off == 0 {
         base
     } else {
-        let koff = push_iconst(func, Ty::I64, i64::from(off) as u64);
+        let koff = push_iconst(func, Ty::I64, u64::from_ne_bytes(i64::from(off).to_ne_bytes()));
         EmitVal::New(push_bin_emit(func, Op::PtrAdd, Flags::NONE, Ty::PTR, base, EmitVal::New(koff), fixups))
     }
 }
@@ -1090,7 +1100,7 @@ fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, enable_dotprod:
             let sat = to_idx(at(view.data, st));
             let val_v = at(view.extra, sat);
             let dst_ptr = at(view.extra, sat + 1);
-            let dst_off = at(view.extra, sat + 2) as i32;
+            let dst_off = i32::from_ne_bytes(at(view.extra, sat + 2).to_ne_bytes());
             if Ty(at(view.tys, to_idx(val_v))) != Ty::I8 {
                 continue;
             }
@@ -1149,7 +1159,7 @@ fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, enable_dotprod:
         }
         let llat = to_idx(at(view.data, lut_load_inst));
         let lut_ptr = to_idx(at(view.extra, llat));
-        let lut_off = at(view.extra, llat + 1) as i32;
+        let lut_off = i32::from_ne_bytes(at(view.extra, llat + 1).to_ne_bytes());
         if view.op(lut_ptr) != Op::PtrAdd {
             continue;
         }
@@ -1685,7 +1695,7 @@ fn lower_lut_with_features<A: Allocator + Copy>(
             Some(f) => f.view(),
             None => view,
         };
-        let cfg = build_cfg_info(&cur_view, &alloc);
+        let cfg = build_cfg_info(&cur_view, &alloc)?;
         let Some(plan) = find_lut_plan(&cur_view, &cfg, enable_dotprod) else {
             break;
         };
@@ -2159,7 +2169,7 @@ pub fn lower_dotprod_loops<A: Allocator + Copy>(
             Some(f) => f.view(),
             None => view,
         };
-        let cfg = build_cfg_info(&cur_view, &alloc);
+        let cfg = build_cfg_info(&cur_view, &alloc)?;
         let Some(plan) = find_dotprod_plan(&cur_view, &cfg) else {
             break;
         };
@@ -2199,14 +2209,20 @@ struct OrderCond {
 fn decode_order_cond(view: &View<'_>, cond_val: u32) -> Option<OrderCond> {
     let mut cur = to_idx(cond_val);
     let mut flip = false;
+    if cur >= view.len() {
+        return None;
+    }
 
     // Unwrap a single boolean negation (`Not(c)` or `Xor(c, 1)`).
     if view.op(cur) == Op::Not {
-        cur = to_idx(at(view.data, cur));
+        cur = to_idx(*view.data.get(cur)?);
         flip = true;
     } else if view.op(cur) == Op::Xor {
-        let xat = to_idx(at(view.data, cur));
-        let (l, r) = (at(view.extra, xat), at(view.extra, xat + 1));
+        let xat = to_idx(*view.data.get(cur)?);
+        let &[l, r, ..] = view.extra.get(xat..)? else { return None };
+        if to_idx(l) >= view.len() || to_idx(r) >= view.len() {
+            return None;
+        }
         if Narrow.const_u64(view, to_idx(r)) == Some(1) {
             cur = to_idx(l);
             flip = true;
@@ -2216,14 +2232,16 @@ fn decode_order_cond(view: &View<'_>, cond_val: u32) -> Option<OrderCond> {
         }
     }
 
-    if view.op(cur) != Op::Icmp {
+    if cur >= view.len() || view.op(cur) != Op::Icmp {
         return None;
     }
-    let cat = to_idx(at(view.data, cur));
-    let ic = IntCond::from_word(at(view.extra, cat))?;
-    let lhs = at(view.extra, cat + 1);
-    let rhs = at(view.extra, cat + 2);
-    let op_ty = Ty(at(view.tys, to_idx(lhs)));
+    let cat = to_idx(*view.data.get(cur)?);
+    let &[word, lhs, rhs, ..] = view.extra.get(cat..)? else { return None };
+    let ic = IntCond::from_word(word)?;
+    let op_ty = Ty(*view.tys.get(to_idx(lhs))?);
+    if *view.tys.get(to_idx(rhs))? != op_ty.0 {
+        return None;
+    }
     if !op_ty.is_int() || op_ty.elem() == Scalar::I1 || op_ty.compound_row().is_some() {
         return None;
     }
@@ -2292,7 +2310,10 @@ fn resolve_trampoline(
     blk: u32,
     args_start: usize,
     args_len: usize,
-) -> (u32, usize, usize) {
+) -> Option<(u32, usize, usize)> {
+    if to_idx(blk) >= view.blocks() {
+        return None;
+    }
     if args_len == 0
         && cfg.preds(blk).len() == 1
         && view.block_kind(Block(blk)) == BlockKind::Normal
@@ -2300,13 +2321,15 @@ fn resolve_trampoline(
     {
         let range = view.block(Block(blk));
         if range.len() == 1 && view.op(range.start) == Op::Jump {
-            let jat = to_idx(at(view.data, range.start));
-            let dest = at(view.extra, jat);
-            let n = to_idx(at(view.extra, jat + 1));
-            return (dest, jat + 2, n);
+            let jat = to_idx(*view.data.get(range.start)?);
+            let &[dest, count, ..] = view.extra.get(jat..)? else { return None };
+            if to_idx(dest) >= view.blocks() {
+                return None;
+            }
+            return Some((dest, jat.checked_add(2)?, to_idx(count)));
         }
     }
-    (blk, args_start, args_len)
+    Some((blk, args_start, args_len))
 }
 
 fn match_compare_swap_diamond<A: Allocator + Copy>(
@@ -2315,34 +2338,38 @@ fn match_compare_swap_diamond<A: Allocator + Copy>(
     blk: u32,
     alloc: A,
 ) -> Option<DiamondRewrite<A>> {
+    if to_idx(blk) >= view.blocks() {
+        return None;
+    }
     let term = view.terminator(Block(blk));
     if view.op(term) != Op::Br {
         return None;
     }
-    let bat = to_idx(at(view.data, term));
-    let cond_v = at(view.extra, bat);
+    let bat = to_idx(*view.data.get(term)?);
+    let cond_v = *view.extra.get(bat)?;
     let ord = decode_order_cond(view, cond_v)?;
-    let elem_ty = Ty(at(view.tys, to_idx(ord.lhs)));
+    let elem_ty = Ty(*view.tys.get(to_idx(ord.lhs))?);
     if !elem_ty.is_scalar() {
         return None;
     }
 
-    let t_blk = at(view.extra, bat + 1);
-    let t_argc = to_idx(at(view.extra, bat + 2));
-    let t_args_at = bat + 3;
-    let f_blk = at(view.extra, t_args_at + t_argc);
-    let f_argc = to_idx(at(view.extra, t_args_at + t_argc + 1));
-    let f_args_at = t_args_at + t_argc + 2;
+    let t_blk = *view.extra.get(bat.checked_add(1)?)?;
+    let t_argc = to_idx(*view.extra.get(bat.checked_add(2)?)?);
+    let t_args_at = bat.checked_add(3)?;
+    let f_at = t_args_at.checked_add(t_argc)?;
+    let f_blk = *view.extra.get(f_at)?;
+    let f_argc = to_idx(*view.extra.get(f_at.checked_add(1)?)?);
+    let f_args_at = f_at.checked_add(2)?;
 
-    let (t_dest, t_at, t_n) = resolve_trampoline(view, &cfg.cfg, t_blk, t_args_at, t_argc);
-    let (f_dest, f_at, f_n) = resolve_trampoline(view, &cfg.cfg, f_blk, f_args_at, f_argc);
-    if t_dest != f_dest || t_n != f_n || t_n == 0 {
+    let (t_dest, t_at, t_n) = resolve_trampoline(view, &cfg.cfg, t_blk, t_args_at, t_argc)?;
+    let (f_dest, f_at, f_n) = resolve_trampoline(view, &cfg.cfg, f_blk, f_args_at, f_argc)?;
+    if t_dest != f_dest || t_n != f_n || t_n == 0 || t_n != view.params(Block(t_dest)).len() {
         return None;
     }
 
     // Verify `lhs` and `rhs` dominate `blk` (always true for `Icmp` dominating `Br`).
-    if !cfg.cfg.dominates(at(&cfg.inst_block, to_idx(ord.lhs)), blk)
-        || !cfg.cfg.dominates(at(&cfg.inst_block, to_idx(ord.rhs)), blk)
+    if !cfg.cfg.dominates(*cfg.inst_block.get(to_idx(ord.lhs))?, blk)
+        || !cfg.cfg.dominates(*cfg.inst_block.get(to_idx(ord.rhs))?, blk)
     {
         return None;
     }
@@ -2353,14 +2380,17 @@ fn match_compare_swap_diamond<A: Allocator + Copy>(
         (Op::Umin, Op::Umax)
     };
 
+    let true_args = view.extra.get(t_at..)?.get(..t_n)?;
+    let false_args = view.extra.get(f_at..)?.get(..f_n)?;
+    if core::alloc::Layout::array::<DiamondArg>(t_n).is_err() {
+        return None;
+    }
     let mut args: Vec<DiamondArg, A> = Vec::with_capacity_in(t_n, alloc);
     let mut need_min = false;
     let mut need_max = false;
-    for k in 0..t_n {
-        let tv = at(view.extra, t_at + k);
-        let fv = at(view.extra, f_at + k);
+    for (&tv, &fv) in true_args.iter().zip(false_args) {
         if tv == fv {
-            if !cfg.cfg.dominates(at(&cfg.inst_block, to_idx(tv)), blk) {
+            if !cfg.cfg.dominates(*cfg.inst_block.get(to_idx(tv))?, blk) {
                 return None;
             }
             args.push(DiamondArg::PassThrough(tv));
@@ -2412,7 +2442,7 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
         });
     }
 
-    let cfg = build_cfg_info(&view, &alloc);
+    let cfg = build_cfg_info(&view, &alloc)?;
 
     // 1. Detect `Select(Icmp(ord, a, b), a, b)` / `Select(Icmp(ord, a, b), b, a)` rewrites.
     let mut sel_rewrites: Vec<Option<SelectRewrite>, A> = filled(len, None, &alloc);
@@ -2457,12 +2487,25 @@ pub fn lower_sorting_networks<A: Allocator + Copy>(
     let mut sel_swaps = 0u32;
     let pairs = sel_pairs.as_mut_slice();
     pairs.sort_unstable();
-    for group in pairs.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
-        let mins = group.iter().filter(|entry| entry.2).count();
-        sel_swaps = sel_swaps.saturating_add(to_u32(mins.max(group.len() - mins)));
+    let mut end = 0;
+    while let Some(&(lhs, rhs, is_min)) = pairs.get(end) {
+        let start = end;
+        let mut mins = usize::from(is_min);
+        end += 1;
+        while let Some(&(a, b, next_min)) = pairs.get(end) {
+            if (a, b) != (lhs, rhs) {
+                break;
+            }
+            mins += usize::from(next_min);
+            end += 1;
+        }
+        sel_swaps = sel_swaps.saturating_add(to_u32(mins.max(end - start - mins)));
     }
 
     // 2. Detect conditional compare-and-swap CFG diamonds (`if a > b { swap(a, b) }`).
+    core::alloc::Layout::array::<Option<DiamondRewrite<A>>>(blocks).map_err(|_| {
+        SimplifyError::Refused { inst: 0, what: "sorting network block table too large" }
+    })?;
     let mut diamond_rewrites = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
         move |v: blaze_own::cap::Vec<Option<DiamondRewrite<A>>>| with alloc = wave_alloc { v.free() },
@@ -3488,7 +3531,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         }
         let tlat = to_idx(at(view.data, table_load_inst));
         let t_ptr = to_idx(at(view.extra, tlat));
-        let table_off = at(view.extra, tlat + 1) as i32;
+        let table_off = i32::from_ne_bytes(at(view.extra, tlat + 1).to_ne_bytes());
         if at(&cfg.inst_block, t_ptr) != body || view.op(t_ptr) != Op::PtrAdd {
             continue;
         }
@@ -3513,7 +3556,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         // Verify `byte_load_inst` is a unit-stride byte stream driven by `iv_inst`.
         let blat = to_idx(at(view.data, byte_load_inst));
         let b_ptr = at(view.extra, blat);
-        let b_off = at(view.extra, blat + 1) as i32;
+        let b_off = i32::from_ne_bytes(at(view.extra, blat + 1).to_ne_bytes());
         let (iv_kind, src_off) = if is_ptr_iv {
             let mut cur = b_ptr;
             let mut total_off = b_off;
@@ -3588,7 +3631,8 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         // For `SingleBlock`, check exit arguments and any direct escape of `crc_next`.
         let mut direct_crc_escape = false;
         if let LoopShape::SingleBlock { exit } = shape {
-            direct_crc_escape = match cfg.escapes[h] {
+            let Some(&escapes) = cfg.escapes.get(h) else { continue };
+            direct_crc_escape = match escapes {
                 Escapes::None => false,
                 Escapes::One(v) if v == crc_next => true,
                 Escapes::One(_) | Escapes::Multiple => continue,
@@ -4098,7 +4142,7 @@ pub fn lower_crc32_table_loops<A: Allocator + Copy>(
             Some(f) => f.view(),
             None => view,
         };
-        let cfg = build_cfg_info(&cur_view, &alloc);
+        let cfg = build_cfg_info(&cur_view, &alloc)?;
         let Some(plan) = find_crc32_table_loop(&cur_view, &cfg) else {
             break;
         };
