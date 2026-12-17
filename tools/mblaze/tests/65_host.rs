@@ -54,6 +54,14 @@ fn check_enumerate_skip() {
 
 fn main() -> ExitCode {
     check_enumerate_skip();
+    // Stage 1 moves each argument into a vector that outlives the loop.
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args().skip(0) {
+        args.push(arg);
+    }
+    assert!(args[0].as_bytes()[0] != 0);
+    drop(args);
+
     // Bounds checks and element access must share one evaluation of the index.
     let next = AtomicUsize::new(0);
     let mut data = [11usize, 22, 33];
@@ -89,13 +97,16 @@ fn main() -> ExitCode {
     let root = paths.get(&42).unwrap();
     let p = Path::new("tools");
     if !fs::metadata(p).is_ok() || !fs::read_dir(root).is_ok() { return ExitCode::FAILURE; }
+    drop(paths);
     if !tools.is_absolute() || bytes.len() != text.len() { return ExitCode::FAILURE; }
+    drop(bytes);
     let dir = PathBuf::from(std::env::var("MB_HOST_TEST_DIR").unwrap());
     // Replace a hard link to this running executable. The harness executes
     // the new image and checks that the old inode is still intact.
     let replacement = fs::read(dir.join("replacement")).unwrap();
     output::write_executable(&dir.join("app"), &replacement).unwrap();
     output::write_executable(&dir.join("fresh"), &replacement).unwrap();
+    drop(replacement);
     if output::write_executable(&dir.join("empty"), b"invalid").is_ok() { return ExitCode::FAILURE; }
     ExitCode::SUCCESS
 }

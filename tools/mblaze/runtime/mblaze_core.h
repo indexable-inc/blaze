@@ -954,7 +954,7 @@ typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
 typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
 typedef struct MbParseIntError { uint8_t _invalid_integer; } MbParseIntError;
 typedef struct MbParseBoolError { uint8_t _zst; } MbParseBoolError;
-typedef struct MbParseFloatError { uint8_t _zst; } MbParseFloatError;
+typedef struct MbParseFloatError { bool _empty; } MbParseFloatError;
 typedef struct MbAddrParseError { uint8_t _zst; } MbAddrParseError;
 typedef struct MbTryReserveError { uint8_t _allocation_failed; } MbTryReserveError;
 typedef struct MbTryFromSliceError { uint8_t _zst; } MbTryFromSliceError;

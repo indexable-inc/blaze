@@ -37,7 +37,8 @@ all: mblaze
 mblaze-parallel: $(OUT)
 
 # All three entry points write the same binary. Choose one writer per make.
-ifneq ($(filter mblaze-parallel,$(MAKECMDGOALS)),)
+OBJECT_GOALS := mblaze-parallel test-diag test-ladder
+ifneq ($(filter $(OBJECT_GOALS),$(MAKECMDGOALS)),)
 mblaze: $(OUT)
 # Publish the stamp only after linking. A failed or interrupted build must
 # never leave a stamp certifying a mixture of old and new objects.
@@ -66,7 +67,7 @@ $(PARALLEL_OBJ_DIR):
 # objects on a flag mismatch, independent of the stamp's modification time.
 parallel_quote = '$(subst ','"'"',$(1))'
 parallel_flags = printf '%s\000' $(call parallel_quote,$(CC)) $(call parallel_quote,$(CFLAGS)) $(call parallel_quote,$(SANFLAGS)) $(call parallel_quote,$(MATH_LIB))
-ifneq ($(filter mblaze-parallel $(PARALLEL_OBJS),$(MAKECMDGOALS)),)
+ifneq ($(filter $(OBJECT_GOALS) $(PARALLEL_OBJS),$(MAKECMDGOALS)),)
 ifneq ($(shell $(parallel_flags) | cmp -s - "$(PARALLEL_FLAGS)" || echo changed),)
 .PHONY: force-parallel-object
 PARALLEL_FORCE := force-parallel-object
@@ -164,13 +165,20 @@ test-stage0-case: $(OUT)
 	@set -eu; cd ../..; \
 	dir=$$(mktemp -d "$(abspath $(dir $(OUT)))/mblaze-case.XXXXXX"); \
 	step=emit; trap 'rc=$$?; if test "$$rc" -ne 0; then printf "FAIL %s %s (exit %s)\n" "$$CASE" "$$step" "$$rc" >&2; fi; rm -r "$$dir"' EXIT; \
+	compile_fixture() { \
+	    step="compile $$*"; \
+	    $(CC) $(filter-out -O%,$(CFLAGS)) "$$@" -I tools/mblaze/runtime "$$dir/test.c" \
+	        tools/mblaze/runtime/mblaze_std_shim.c $(SHIM_LIBS) -o "$$dir/test"; \
+	}; \
 	for CASE in $$CASE; do \
 	    step=emit; "$(abspath $(OUT))" "tools/mblaze/tests/$$CASE.rs" -o "$$dir/test.c"; \
 	    for opt in -O0 -O1; do \
-	        step="compile $$opt"; \
-	        $(CC) $(filter-out -O%,$(CFLAGS)) $(SANFLAGS) "$$opt" -I tools/mblaze/runtime "$$dir/test.c" \
-	            tools/mblaze/runtime/mblaze_std_shim.c $(SHIM_LIBS) -o "$$dir/test"; \
+	        compile_fixture $(SANFLAGS) "$$opt"; \
 	        step="run $$opt"; "$$dir/test" > "$$dir/$$opt.stdout"; \
+	        if test "$${LEAKS:-0}" = 1 && test "$$opt" = -O0; then \
+	            $(if $(strip $(SANFLAGS)),compile_fixture -O0;) \
+	            step=leaks; leaks --atExit -- "$$dir/test"; \
+	        fi; \
 	    done; \
 	    step="compare stdout"; cmp "$$dir/-O0.stdout" "$$dir/-O1.stdout"; \
 	    printf 'PASS %s (-O0, -O1)\n' "$$CASE"; \
@@ -245,12 +253,12 @@ test-host:
 	for fixture in 64_exit_code 65_host; do \
 	    prefix="$$work/$$fixture"; \
 	    "$(abspath $(OUT))" "tools/mblaze/tests/$$fixture.rs" -o "$$prefix.c"; \
-	    $(CC) $(CFLAGS) $(SANFLAGS) -DMBLAZE_PTHREADS -I tools/mblaze/runtime "$$prefix.c" \
+	    $(CC) $(CFLAGS) $(if $(filter 1,$(LEAKS)),,$(SANFLAGS)) -DMBLAZE_PTHREADS -I tools/mblaze/runtime "$$prefix.c" \
 	        tools/mblaze/runtime/mblaze_std_shim.c $(SHIM_LIBS) -o "$$prefix"; \
 	done; \
 	mv "$$work/64_exit_code" "$$work/replacement"; \
 	ln "$$work/65_host" "$$work/app"; \
-	MB_HOST_TEST_DIR="$$work" "$$work/65_host"; \
+	MB_HOST_TEST_DIR="$$work" $(if $(filter 1,$(LEAKS)),leaks --atExit --) "$$work/65_host"; \
 	test -d "$$work/empty" && ! test "$$work/65_host" -ef "$$work/app" || exit 1; \
 	cmp "$$work/fresh" "$$work/replacement"; \
 	actual=0; "$$work/app" || actual=$$?; \

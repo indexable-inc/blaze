@@ -52,6 +52,10 @@ bool mb_prim_is_int(MbPrimKind p);
 bool mb_prim_is_signed(MbPrimKind p);
 bool mb_prim_is_unsigned(MbPrimKind p);
 bool mb_type_is_unit(const MbType *ty);
+typedef enum { PAT_BORROWS, PAT_MOVES } MbPatUse;
+bool mb_pat_has_use(const MbPat *pat, MbPatUse use);
+MbSelfKind mb_iter_consumer_self(MbStr method);
+bool mb_method_borrows_receiver(const MbExpr *e, const MbItem *fn);
 bool mb_type_eq(const MbType *a, const MbType *b);
 
 bool mb_resolve_module(

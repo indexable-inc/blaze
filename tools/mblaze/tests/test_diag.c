@@ -319,6 +319,77 @@ static void test_argument_types(char *mblaze) {
     expect_occurrences(out, "\"msg\":\"argument type mismatch in function call\"", 1u);
 }
 
+static void test_nonnull_unsized_arithmetic(char *mblaze) {
+    const char *resolve_bad =
+        "use core::ptr::NonNull;\n"
+        "trait Value { fn get(&self) -> u8; }\n"
+        "struct Wrapped<T: ?Sized> { data: T }\n"
+        "fn slice(p: NonNull<[u8]>) { unsafe { p.add(1); } }\n"
+        "fn object(p: NonNull<dyn Value>) { unsafe { p.sub(1); } }\n"
+        "fn wrapper(p: NonNull<Wrapped<[u8]>>) { unsafe { p.offset(-1); } }\n";
+    char out[16384];
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 3u);
+    expect_occurrences(out, "\"msg\":\"NonNull element arithmetic requires a sized pointee type\"", 3u);
+}
+
+static void test_slice_pointer_types(char *mblaze) {
+    const char *resolve_bad =
+        "use core::ptr::NonNull;\n"
+        "fn fat(_: *mut [u8]) {}\n"
+        "fn thin(_: *mut &[u8]) {}\n"
+        "fn wrong_fat(p: *mut &[u8]) { fat(p); }\n"
+        "fn wrong_thin(p: *mut [u8]) { thin(p); }\n"
+        "fn wrong_bound(a: *const [u8; 2]) { core::ptr::eq::<[u8; 2]>(a, a as *const [u8; 1]); }\n"
+        "fn wrong_first(a: *const [u8; 2]) { core::ptr::eq::<[u8; 1]>(a, a as *const [u8; 1]); }\n"
+        "fn inferred_bound(a: *const [u8; 2]) { core::ptr::eq(a, a as *const [u8; 1]); }\n"
+        "mod left { pub trait Same { fn get(&self) -> u8; } }\n"
+        "mod right { pub trait Same { fn get(&self) -> u8; } }\n"
+        "fn wrong_trait(a: *const dyn left::Same, b: *const dyn right::Same) { core::ptr::eq(a, b); }\n"
+        "fn address_target(a: *const [u8; 2]) { core::ptr::addr_eq::<[u8; 2], [u8; 1]>(a, a); }\n"
+        "fn missing(p: NonNull<[u8]>) { let x = p.cast(); }\n"
+        "fn inferred(p: NonNull<[u8]>) { let x: NonNull<u32> = p.cast(); }\n";
+    char out[16384];
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 8u);
+    expect_occurrences(out, "\"msg\":\"pointer comparison requires matching pointee types\"", 5u);
+    expect_occurrences(out, "\"msg\":\"argument type mismatch in function call\"", 2u);
+    expect_occurrences(out, "\"msg\":\"cannot infer destination type for NonNull::cast\"", 1u);
+}
+
+static void test_unwrap_or_default_obligations(char *mblaze) {
+    const char *resolve_bad =
+        "use core::ptr::NonNull;\n"
+        "struct NoDefault(u8);\n"
+        "fn pointer(x: Option<NonNull<u8>>) { x.unwrap_or_default(); }\n"
+        "fn reference(x: Option<&u8>) { x.unwrap_or_default(); }\n"
+        "fn array(x: Option<[NoDefault; 2]>) { x.unwrap_or_default(); }\n"
+        "fn result(x: &Result<u32, String>) { x.unwrap_or_default(); }\n"
+        "fn option(x: &mut Option<String>) { x.unwrap_or_default(); }\n";
+    char out[16384];
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 5u);
+    expect_occurrences(out, "\"msg\":\"no matching Default implementation\"", 3u);
+    expect_occurrences(out, "\"msg\":\"unwrap_or_default cannot move a non-Copy value out of a borrowed receiver\"", 2u);
+}
+
+static void test_indexed_moves(char *mblaze) {
+    const char *resolve_bad =
+        "fn consume(x: Box<u32>) { drop(x); }\n"
+        "fn explicit_drop(a: [Box<u32>; 2]) { drop(a[0]); drop(a); }\n"
+        "fn binding(a: [Box<u32>; 2]) { let b = a[0]; drop(b); drop(a); }\n"
+        "fn argument(a: [Box<u32>; 2]) { consume(a[0]); }\n"
+        "fn slice(a: &mut [Box<u32>]) { let b = a[0]; drop(b); }\n"
+        "fn field(a: [(Box<u32>, u32); 1]) { drop(a[0].0); }\n"
+        "fn pattern(a: [Option<Box<u32>>; 1]) { if let Some(b) = a[0] { drop(b); } }\n"
+        "fn receiver(a: [Option<Box<u32>>; 1]) { drop(a[0].unwrap()); }\n";
+    char out[16384];
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--check", "--jsonl-errors", NULL},
+               out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 7u);
+    expect_occurrences(out, "\"msg\":\"cannot move out of an indexed place", 7u);
+}
+
 static void test_receiver_and_trait_obligations(char *mblaze) {
     const char *resolve_bad =
         "struct Item(u8);\n"
@@ -347,6 +418,15 @@ static void test_receiver_and_trait_obligations(char *mblaze) {
         "fn copy(mut owner: Owner, src: &[Item]) { owner.items.copy_from_slice(src); }\n"
         "fn within(mut owner: Owner) { owner.items.copy_within(0..1, 1); }\n"
         "fn not_range(mut a: [u8; 2]) { a.copy_within(1usize, 0); }\n"
+        "fn narrow() { (0u16..300u16).contains(&5u8); }\n"
+        "fn ref_len(a: u8, b: u8) { (&a..&b).len(); }\n"
+        "fn ref_index(s: &[u8], a: usize, b: usize) { let r = &a..&b; let _ = &s[r]; }\n"
+        "fn ref_inclusive(s: &[u8], a: usize, b: usize) { let r = &a..=&b; let _ = &s[r]; }\n"
+        "fn ref_inline(s: &[u8], a: usize, b: usize) { let _ = &s[&a..&b]; }\n"
+        "fn ref_next(a: u8, b: u8) { let mut r = &a..&b; r.next(); }\n"
+        "fn ref_rev(a: u8, b: u8) { (&a..=&b).rev(); }\n"
+        "fn ref_from(a: u8) { (&a..).into_iter(); }\n"
+        "fn str_bound(s: &str) { (..\"z\").contains(&s); }\n"
         "struct Holder<'a> { bytes: &'a mut [u8] }\n"
         "fn slice(h: &Holder<'_>) { h.bytes.make_ascii_uppercase(); }\n"
         "fn scalar(x: &mut & &mut u8) { x.make_ascii_lowercase(); }\n"
@@ -358,7 +438,7 @@ static void test_receiver_and_trait_obligations(char *mblaze) {
     char out[16384];
     run_mblaze(mblaze, resolve_bad, (char *[]){"--check", "--jsonl-errors", NULL},
                out, sizeof(out));
-    expect_occurrences(out, "\"stage\":\"resolve\"", 24u);
+    expect_occurrences(out, "\"stage\":\"resolve\"", 33u);
     expect_occurrences(out, "does not implement trait 'Clone'", 1u);
     expect_occurrences(out, "\"msg\":\"clone requires a Clone implementation for", 5u);
     expect_occurrences(out, "\"msg\":\"copied requires Copy elements\"", 4u);
@@ -366,6 +446,11 @@ static void test_receiver_and_trait_obligations(char *mblaze) {
     expect_occurrences(out, "\"msg\":\"cycle requires a Copy iterator\"", 1u);
     expect_occurrences(out, "\"msg\":\"slice method requires Clone elements 'fill'\"", 1u);
     expect_occurrences(out, "\"msg\":\"copy_within requires a usize range\"", 1u);
+    expect_occurrences(out, "\"msg\":\"range contains argument type mismatch\"", 1u);
+    expect_occurrences(out, "\"msg\":\"range len requires integer bounds\"", 1u);
+    expect_occurrences(out, "\"msg\":\"index expression must have an unsigned integer type (e.g. usize)\"", 3u);
+    expect_occurrences(out, "\"msg\":\"range iteration requires integer or char bounds\"", 3u);
+    expect_occurrences(out, "\"msg\":\"range contains requires integer or char bounds or references to them\"", 1u);
     expect_occurrences(out, "\"msg\":\"cannot call '&mut self' method on immutable receiver 'make_ascii_uppercase'\"", 1u);
     expect_occurrences(out, "\"msg\":\"slice method requires Copy elements 'copy_from_slice'\"", 1u);
     expect_occurrences(out, "\"msg\":\"slice method requires Copy elements 'copy_within'\"", 1u);
@@ -557,6 +642,10 @@ int main(int argc, char **argv) {
     test_partial_c(mblaze);
     test_integer_match_coverage(mblaze);
     test_argument_types(mblaze);
+    test_slice_pointer_types(mblaze);
+    test_nonnull_unsized_arithmetic(mblaze);
+    test_unwrap_or_default_obligations(mblaze);
+    test_indexed_moves(mblaze);
     test_receiver_and_trait_obligations(mblaze);
     test_opaque_bounds(mblaze);
     test_deferred_assignment(mblaze);
