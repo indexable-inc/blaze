@@ -2,7 +2,7 @@
   "crate": "blaze-solve",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3974,
+  "last_pr": 4129,
   "fixed": [
     {
       "pr": 3875,
@@ -89,6 +89,7 @@
       ]
     },
     {
+      "pr": 4081,
       "lane": "H220",
       "severity": "P0",
       "summary": "Prevent capture during object projection and opaque substitution, preserve higher-ranked obligations and bound orphan walks.",
@@ -105,6 +106,32 @@
         "crates/blaze-solve/src/tests/mod.rs",
         "crates/blaze-solve/src/tests/projection.rs"
       ]
+    },
+    {
+      "pr": 4129,
+      "lane": "H247",
+      "severity": "P0",
+      "summary": "Preserve DBSP error determinism, fix GAT/const/auto-trait/unsizing soundness, verify cross-crate signature parity, and clear Stage-0 methods.",
+      "mechanism": "Preserve first-seen order in wide DBSP sums, joins and conflicting impl deltas. Separate lifetime and type/const ordinals across parent and GAT args in fold/coherence and validate projection/impl-item arities before bounds, WF and impl steps. Normalize nonrigid associated constants once for ConstEvaluatable/ConstArgHasType, reject non-type expectations, and guard canonical key bit-packing widths. Fix lifetime-prefix indexing in nested auto-trait summaries and struct unsizing, check explicit TryAsDyn lifetimes, and require dyn-compatible upcast targets. Replace is_none_or and div_ceil for Stage-0.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/auto_summary.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/dbsp_impls.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/tests/auto_copy_pub.rs",
+        "crates/blaze-solve/src/tests/canon_keys.rs",
+        "crates/blaze-solve/src/tests/cases/auto.solve",
+        "crates/blaze-solve/src/tests/coherence.rs",
+        "crates/blaze-solve/src/tests/dbsp_congruence.rs",
+        "crates/blaze-solve/src/tests/mod.rs",
+        "crates/blaze-solve/src/tests/projection.rs",
+        "crates/blaze-solve/src/why_no.rs"
+      ]
     }
   ],
   "open": [],
@@ -117,6 +144,8 @@
     "ReBound lifetime shifting and ConstArgHasType/HostEffect/TyKind::Pat goal handling are fixed by construction (#3875).",
     "Wave-2 de-jank (#3887, H25A, 38 files) cleared all remaining in-scope P0/P1 soundness bugs and O(N^3) cliffs; downstream blaze-cert auto-trait alignment landed in #3936.",
     "Wave-3 cross-crate tuple pass (#3974, H97, 13 blaze-solve files paired with 12 blaze-typeck files) closed all 4 #3930 follow-ups (const-bound slot opening, portable ReParam instantiation, explicit unused FnPtr binder counts in canonical forms, and existential lifetime argument preservation); blaze-solve is clean.",
-    "blaze-cert #4020 closed the #3974 replay follow-ups. H220 aligns solver projection shifting with certificate replay and adds nested binder, overflow, callable, well-formedness and orphan regressions. Static review only. Compilation and execution are pending Horde verification."
+    "blaze-cert #4020 closed the #3974 replay follow-ups. H220 aligns solver projection shifting with certificate replay and adds nested binder, overflow, callable, well-formedness and orphan regressions. Static review only. Compilation and execution are pending Horde verification.",
+    "H247 (#4129) preserved first-seen order for wide DBSP sums, join results and conflicting impl additions; validated projection and impl item arities; separated lifetime and type/const ordinals across parent and GAT arguments; normalized nonrigid associated constants once and guarded canonical key bit widths; fixed nested auto-trait and struct-unsizing lifetime prefixes, TryAsDyn explicit lifetimes, and upcast dyn-compatibility; replaced is_none_or and div_ceil for Stage-0.",
+    "H247 (#4129) verified blaze-own, blaze-hash, blaze-sim and downstream blaze-typeck/blaze-cert/blaze-ladder signature parity against origin/main with zero public signature or trait-default changes. Source-only audit and adversarial diff review clean; compilation and tests deferred per Horde directive."
   ]
 }
