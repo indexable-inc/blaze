@@ -605,7 +605,7 @@ impl Edit<'_> {
         if !with.lazy_nodes().is_empty() {
             let nodes = self.tree.lazy_nodes();
             let first = nodes.partition_point(|&node| node < at);
-            if nodes.get(first).is_none_or(|&node| node >= self.tree.end(at)) {
+            if nodes.get(first).map_or(true, |&node| node >= self.tree.end(at)) {
                 return None;
             }
         }

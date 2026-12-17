@@ -149,6 +149,23 @@
         "crates/parser/src/tests.rs",
         "crates/parser/src/tests/row_poly.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Keep full SIMD blocks and short tails distinct on Stage-0",
+      "mechanism": "Borrow fixed prefixes, split vector loads at known widths, retain partial words and preserve saturating event sizing. Clarified that each AVX-512 table slice provides at least 64 readable bytes. Reviewed lexer variants, raw string prefixes, ID bit counts, PHF and scratch APIs. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/parser/src/event.rs",
+        "crates/parser/src/lexed_str.rs",
+        "crates/parser/src/lexed_str/classify.rs",
+        "crates/parser/src/lexed_str/pmull_outline.rs",
+        "crates/parser/src/lexed_str/scan.rs",
+        "crates/parser/src/lib.rs",
+        "crates/parser/src/parser.rs",
+        "crates/parser/src/syntax_kind/keywords.rs",
+        "crates/parser/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -167,5 +184,5 @@
     "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
     "H215 static review only. Reviewed recursion guards and iterative recovery. Compilation and runtime checks remain pending."
   ],
-  "lane": "H215"
+  "lane": "H243"
 }

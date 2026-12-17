@@ -291,7 +291,7 @@ impl<A: Allocator + Copy> Components<A> {
                 self.target_origins[*cursor] = origin;
             }
         }
-        let words = columns.div_ceil(64);
+        let words = crate::bits::words_for(columns);
         meter.charge(words)?;
         self.scratch.resize(words, 0);
         for source in (0..self.groups.len()).rev() {

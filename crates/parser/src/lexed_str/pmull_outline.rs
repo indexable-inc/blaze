@@ -122,14 +122,18 @@ impl Masks {
     pub(super) fn read<const CHECKED: bool>(chunk: &[u8]) -> Self {
         debug_assert!(chunk.len() <= 64);
         let mut masks = Self::default();
-        let (words, tail) = chunk.as_chunks::<8>();
-        for (i, word) in words.iter().enumerate() {
-            masks.add::<CHECKED>(u64::from_le_bytes(*word), i * 8);
+        let words = chunk.chunks_exact(8);
+        let tail = words.remainder();
+        let full = words.len();
+        for (i, bytes) in words.enumerate() {
+            let mut word = [0; 8];
+            word.copy_from_slice(bytes);
+            masks.add::<CHECKED>(u64::from_le_bytes(word), i * 8);
         }
         if !tail.is_empty() {
             let mut last = [0; 8];
             last[..tail.len()].copy_from_slice(tail);
-            masks.add::<CHECKED>(u64::from_le_bytes(last), words.len() * 8);
+            masks.add::<CHECKED>(u64::from_le_bytes(last), full * 8);
         }
         masks
     }

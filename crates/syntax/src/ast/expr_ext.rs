@@ -461,7 +461,7 @@ macro_rules! standalone_block {
                 parent
                     .children()
                     .find(|it| ast::Expr::can_cast(it.kind()))
-                    .is_none_or(|it| it == *block)
+                    .map_or(true, |it| it == *block)
             }
             Some(parent) => !matches!(parent.kind(), LET_ELSE | FN | LOOP_EXPR | CONST_BLOCK_PAT),
             None => true,

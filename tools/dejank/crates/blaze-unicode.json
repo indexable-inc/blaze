@@ -36,6 +36,15 @@
       "files": [
         "crates/blaze-unicode/src/grapheme.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Preserve canonical ordering when no higher class exists",
+      "mechanism": "Use map_or with a true default in the decomposition scan. Reviewed the simulator test interface and Unicode consumers. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-unicode/src/nfd.rs"
+      ]
     }
   ],
   "open": [],

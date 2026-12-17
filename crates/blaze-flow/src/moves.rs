@@ -1246,7 +1246,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     // `single_block_entry_state` DFS traversals per `(block, place)` pair (`O(B^2 * |dl|)`).
     let mut has_origin_words: Vec<u64, A> = Vec::new_in(alloc);
     if !flow.local_origins.is_empty() && locals > 0 {
-        has_origin_words.resize(locals.div_ceil(64), 0u64);
+        has_origin_words.resize(crate::bits::words_for(locals), 0u64);
         for &(l, _) in &flow.local_origins {
             let li = l.index();
             if li < locals {
@@ -1611,7 +1611,7 @@ fn index_slice_sibling_overlap<A: Allocator>(flow: &Flow<A>, a: Place, b: Place)
 /// (e.g., `ConstantIndex` moved out by `let [row] = arr;` vs `Index` in `&mut arr[0]`)
 /// may be uninitialized in `uninit`.
 pub fn maybe_uninit<A: Allocator>(flow: &Flow<A>, uninit: &[u64], q: Place) -> bool {
-    if q.index() >= flow.places.len() || uninit.len() < flow.places.len().div_ceil(64) || flow.validate().is_err() {
+    if q.index() >= flow.places.len() || uninit.len() < crate::bits::words_for(flow.places.len()) || flow.validate().is_err() {
         return true;
     }
     (0..flow.places.len()).any(|r| {

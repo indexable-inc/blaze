@@ -61,7 +61,7 @@ pub struct SavedLocal {
 pub struct StateRecipe<A: Allocator> {
     /// Per saved local past the arguments, in local order.
     pub saved: Vec<SavedLocal, A>,
-    /// Pairwise storage-conflict bit matrix over `saved` (`saved.len() * saved.len().div_ceil(64)`
+    /// Pairwise storage-conflict bit matrix over `saved` (`saved.len() * ceil(saved.len() / 64)`
     /// words): row `i` holds bit `j` when `saved[i]` and `saved[j]` may be storage-live
     /// simultaneously. Empty when `saved` is empty or exceeded the conflict matrix cap.
     pub conflicts: Vec<u64, A>,

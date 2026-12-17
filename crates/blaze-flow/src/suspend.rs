@@ -45,7 +45,7 @@ use crate::record::Plant;
 /// at some `Suspend`, maybe storage-live and (live by use on its resume or cancel path, or
 /// maybe borrowed since its `StorageLive`).
 pub struct Saved<A: Allocator> {
-    /// One bit per local of the flow (`flow.locals.div_ceil(64)` words): bit `l` is set when
+    /// One bit per local of the flow (`ceil(flow.locals / 64)` words): bit `l` is set when
     /// local `l` is saved at some `Suspend`. Bit 0 is never set.
     pub bits: Vec<u64, A>,
     /// The number of `Suspend` statements in the body.
@@ -111,7 +111,7 @@ fn zeroed<A: Allocator>(words: usize, alloc: A) -> Vec<u64, A> {
 fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts: bool, alloc: A) -> Result<SavedPlan<A>, Bound> {
     flow.validate()?;
     let locals = usize::try_from(flow.locals).unwrap_or(usize::MAX);
-    let words = locals.div_ceil(64);
+    let words = crate::bits::words_for(locals);
     let mut out = zeroed(words, alloc);
     let suspends =
         u32::try_from(flow.stmts.iter().filter(|row| matches!(row.kind, StmtKind::Suspend { .. })).count()).unwrap_or(u32::MAX);
@@ -220,7 +220,7 @@ fn compute_conflicts<A: Allocator + Copy>(
             ordinal[local.index()] = i as u32;
         }
     }
-    let rw = n.div_ceil(64);
+    let rw = crate::bits::words_for(n);
     let mut matrix = zeroed(n * rw, alloc);
     let mut cur = zeroed(rw, alloc);
     let mark_live = |local: Local, ordinal: &[u32], cur: &mut [u64], matrix: &mut [u64]| {

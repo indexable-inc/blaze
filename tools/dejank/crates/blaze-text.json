@@ -45,6 +45,24 @@
         "crates/blaze-text/src/put.rs",
         "crates/blaze-text/src/simd.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Preserve numeric bit patterns and align quoted test imports with exports",
+      "mechanism": "Use same-width native byte conversions and bounded digit and escape windows. Qualify the blaze-own OsStr iterator. Gate the allocating quoted test and its imports with the API while retaining borrowed parsing coverage. Reviewed own, int, hex and simulator calls. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-text/src/debug.rs",
+        "crates/blaze-text/src/float/fixed.rs",
+        "crates/blaze-text/src/float/mod.rs",
+        "crates/blaze-text/src/float/parse.rs",
+        "crates/blaze-text/src/float/ryu.rs",
+        "crates/blaze-text/src/int.rs",
+        "crates/blaze-text/src/parse.rs",
+        "crates/blaze-text/src/show.rs",
+        "crates/blaze-text/src/simd.rs",
+        "crates/blaze-text/src/tests.rs"
+      ]
     }
   ],
   "open": [],

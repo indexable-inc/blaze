@@ -55,6 +55,15 @@ pub use crate::{
     syntax_kind::SyntaxKind,
 };
 
+/// Borrow a complete fixed-width prefix, leaving short input to the scalar path.
+#[inline(always)]
+fn byte_prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
+    match bytes[..bytes.len().min(N)].try_into() {
+        Ok(block) => Some(block),
+        Err(_) => None, // The prefix is shorter than N.
+    }
+}
+
 /// True if `c` is whitespace in Rust source (Unicode Pattern_White_Space as in the language reference).
 ///
 /// See <https://doc.rust-lang.org/reference/whitespace.html>.

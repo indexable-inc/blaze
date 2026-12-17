@@ -30,9 +30,9 @@ fn within_tcb_witness_budget<A: Allocator>(flow: &Flow<A>) -> bool {
     let Ok(num_origins) = usize::try_from(flow.origins) else { return false };
     let num_places = flow.places.len();
     let num_loans = flow.loans.len();
-    let lw_loc = num_locals.div_ceil(64);
-    let lw_plc = num_places.div_ceil(64);
-    let lw_loan = num_loans.div_ceil(64);
+    let lw_loc = crate::bits::words_for(num_locals);
+    let lw_plc = crate::bits::words_for(num_places);
+    let lw_loan = crate::bits::words_for(num_loans);
     let Some(base) = n.checked_mul(lw_plc.saturating_add(lw_loc.saturating_mul(2)).saturating_add(lw_loan.saturating_mul(2))) else {
         return false;
     };

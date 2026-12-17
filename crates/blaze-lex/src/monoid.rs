@@ -257,7 +257,7 @@ pub(crate) fn advance_brace_chunks(bytes: &[u8], boundary: &mut usize, depth: &m
     // Track the last chunk that contains braces. Net cancellation can make
     // a pair's summary the identity, so use the classification counts.
     let mut last_brace_chunk = None;
-    for chunk in bytes[at..].as_chunks::<16>().0 {
+    while let Some(chunk) = crate::vector::block_at::<16>(bytes, at) {
         let (summary, has_braces) = summarize_braces(chunk);
         if summary.hazard {
             break;
@@ -414,7 +414,7 @@ pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
     let mut at = 0;
     let mut boundary = 0;
     while at < bytes.len() {
-        if let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<16>) {
+        if let Some(chunk) = crate::vector::block_at::<16>(bytes, at) {
             let (hazard, summary) = summarize_brackets(chunk, |index, kind, open| {
                 nesting.observe(&mut scan, at + index, kind, open);
                 boundary = at + index + 1;

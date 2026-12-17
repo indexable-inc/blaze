@@ -87,6 +87,16 @@
         "crates/blaze-effects/src/scan.rs",
         "crates/blaze-effects/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Preserve signed scalar bits and checked overflow decisions",
+      "mechanism": "Reinterpret equal-width integers through native bytes and keep missing results conservative. Reviewed typeck expression and successor APIs, policy and effect facts. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-effects/src/marks.rs",
+        "crates/blaze-effects/src/scan.rs"
+      ]
     }
   ],
   "open": [],

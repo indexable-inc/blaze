@@ -51,7 +51,7 @@ impl<A: Allocator + Copy> Ready<A> {
         loop {
             let start = bits.len();
             levels.push(start);
-            let words = count.div_ceil(64);
+            let words = crate::bits::words_for(count);
             bits.resize(start + words, u64::MAX);
             let tail = count % 64;
             if tail != 0 {

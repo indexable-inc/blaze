@@ -292,7 +292,7 @@ impl MarksReader {
 
     fn fail(&mut self, e: MarkError) {
         // Stable record codes determine precedence across reader visitation orders.
-        if self.error.is_none_or(|prior| e.code() < prior.code()) {
+        if self.error.map_or(true, |prior| e.code() < prior.code()) {
             self.error = Some(e);
         }
     }

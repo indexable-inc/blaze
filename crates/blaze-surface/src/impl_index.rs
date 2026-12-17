@@ -554,14 +554,16 @@ fn build_impl_records<'a, 'b>(
     sorted.sort_unstable();
     let mut kept: ScratchVec<'a, ImplRow> = ScratchVec::with_capacity_in(dirty_rows.len(), alloc);
     let mut refused = LinearGuard::new(Vec::new(), |v: Vec<ImplIndexError>| v.drop_with(alloc));
-    for group in sorted.chunk_by(|a, b| a.impl_ == b.impl_) {
-        match group {
-            [row] => match check_row(krate, row) {
+    let mut pending = sorted.iter().peekable();
+    while let Some(row) = pending.next() {
+        if pending.next_if(|next| next.impl_ == row.impl_).is_some() {
+            while pending.next_if(|next| next.impl_ == row.impl_).is_some() {}
+            refused.push(ImplIndexError::DuplicateImpl { impl_: row.impl_ });
+        } else {
+            match check_row(krate, row) {
                 Ok(()) => kept.push(*row),
                 Err(error) => refused.push(error),
-            },
-            [row, ..] => refused.push(ImplIndexError::DuplicateImpl { impl_: row.impl_ }),
-            [] => {}
+            }
         }
     }
     drop(sorted);

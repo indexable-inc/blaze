@@ -312,7 +312,7 @@ pub const GRAPH_SCHEMA: SchemaHash =
 
 /// Words in a row of `bits` bits.
 pub(crate) const fn words_for(bits: usize) -> usize {
-    bits.div_ceil(64)
+    bits / 64 + (bits % 64 != 0) as usize
 }
 
 /// The slice a field `offset` bytes into a record at `record_at` holds of `len` values at

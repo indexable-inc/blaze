@@ -25,6 +25,7 @@ use core::{mem::size_of, ops::Range};
 use std::{boxed::Box, sync::OnceLock, vec::Vec};
 
 use blaze_bytes::{le::get_u32 as u32_at, Bytes};
+use blaze_ids::bits::words_for;
 
 use super::{
     block::{bytes_of, Block, Col, Viewable},
@@ -212,7 +213,7 @@ impl FlatTree {
             return Err(wrong("not a tree record of this layout"));
         }
         let len = head[1] as usize;
-        if len < HEAD * 4 || at.checked_add(len).is_none_or(|end| end > bytes.len()) {
+        if len < HEAD * 4 || at.checked_add(len).map_or(true, |end| end > bytes.len()) {
             return Err(wrong("a record's length past the end of its bytes"));
         }
         let record = Record { at, len, head: &head };
@@ -246,11 +247,11 @@ impl FlatTree {
         let parents = node_parents.len();
         let kept_words = match kept {
             0 => 0,
-            _ => parents.div_ceil(64),
+            _ => words_for(parents),
         };
         let fits = elements > 0
             && words.len() == elements
-            && nodes.len() == elements.div_ceil(64)
+            && nodes.len() == words_for(elements)
             && ranks.len() == nodes.len()
             && marks.len() == elements / MARK as usize + 1
             && bits.len() == kept_words
@@ -263,11 +264,15 @@ impl FlatTree {
                 return Err(wrong("a part that is not its lazy node over its text"));
             }
         }
-        let hashes = bytes.get(hashes_at..)
-            .and_then(|tail| tail.as_chunks::<16>().0.get(..kept))
+        let hashes = kept.checked_mul(16)
+            .and_then(|len| bytes.get(hashes_at..)?.get(..len))
             .ok_or(wrong("truncated kept hashes"))?;
-        // Block::fill visits exactly 0..hashes.len().
-        let hashes = block.fill(hashes.len(), |n| Slot::new(u128::from_le_bytes(hashes[n])));
+        // Block::fill visits exactly 0..kept, each with 16 bytes checked above.
+        let hashes = block.fill(kept, |n| {
+            let mut raw = [0; 16];
+            raw.copy_from_slice(&hashes[n * 16..(n + 1) * 16]);
+            Slot::new(u128::from_le_bytes(raw))
+        });
         let lazy = match head[3] {
             0 if record.count(Column::LazyNodes) == 0 && head[5] == 0 => None,
             1 => Some(record.lazy(&block, head[4], expand, elements)?),
@@ -376,7 +381,7 @@ impl Record<'_> {
             let end = start + count * width;
             next = end.checked_add(7).ok_or(self.wrong("tree alignment overflow"))? & !7;
             if next > self.at + self.len
-                || bytes.get(end..next).is_none_or(|pad| pad.iter().any(|&b| b != 0))
+                || bytes.get(end..next).map_or(true, |pad| pad.iter().any(|&b| b != 0))
             {
                 return Err(self.wrong("invalid tree column padding"));
             }
@@ -477,7 +482,7 @@ impl Record<'_> {
                     let Some(&(key, parent)) = far.next() else {
                         return Err(self.wrong("missing extended parent"));
                     };
-                    if key != at || at.checked_sub(parent).is_none_or(|d| d < FAR) {
+                    if key != at || at.checked_sub(parent).map_or(true, |d| d < FAR) {
                         return Err(self.wrong("invalid extended parent"));
                     }
                 } else if up > at {
@@ -524,7 +529,7 @@ impl Record<'_> {
     fn span(&self, column: Column, size: usize) -> Result<(usize, usize), ImageError> {
         let (offset, count) = (self.head[FIXED + 2 * column as usize] as usize, self.count(column));
         let end = count.checked_mul(size).and_then(|it| it.checked_add(offset));
-        if end.is_none_or(|end| end > self.len) || (count != 0 && offset < HEAD * 4) {
+        if end.map_or(true, |end| end > self.len) || (count != 0 && offset < HEAD * 4) {
             return Err(self.wrong("a column outside its record"));
         }
         Ok((self.at + offset, count))
@@ -594,9 +599,9 @@ impl Record<'_> {
             }
             previous = Some(index);
             if offset != next - self.at || len < HEAD * 4
-                || next.checked_add(len).is_none_or(|end| end > rows)
+                || next.checked_add(len).map_or(true, |end| end > rows)
                 || u32_at(bytes, next + 4) != Some(length)
-                || first != next_error || first.checked_add(count).is_none_or(|end| end > errors)
+                || first != next_error || first.checked_add(count).map_or(true, |end| end > errors)
             {
                 return Err(self.wrong("a part outside its record"));
             }

@@ -10,16 +10,13 @@ use alloc::{
     vec::Vec as StdVec,
 };
 
-use blaze_own::{
-    Alloc, Erased, FixedString, Overflow, ParseIn, Provide, String, Vec, planted::Planted,
-    testing::Counting,
-};
+use blaze_own::{Alloc, FixedString, Overflow, ParseIn, String, Vec, planted::Planted};
 use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
 
 use crate::{
-    Count, Fixed, Float, IntSyntax, Integer, Parse, ParseError, Put, Show, Shown, TextPlant, Unquoted, Writes,
+    Count, Fixed, Float, IntSyntax, Integer, Parse, ParseError, Put, Show, Shown, TextPlant, Writes,
     parse::{opt, sep_by, tag, take_while},
-    parse_all, parse_int, parse_quoted,
+    parse_all, parse_int,
 };
 
 /// The tests' allocator: blaze-own's test heap.
@@ -508,13 +505,20 @@ fn parse_stops_and_refuses_at_the_right_offset() {
 }
 
 #[test]
-fn quoted_strings_borrow_unless_escaped() {
+fn borrowed_strings_reject_escapes() {
     assert_eq!(<&str>::parse("\"abc\" rest"), Ok(("abc", " rest")));
     assert_eq!(
         <&str>::parse("\"ab\\nc\""),
         Err(ParseError { at: 3, expected: "a string without escapes (read it with `parse_quoted`)" })
     );
     assert_eq!(<&str>::parse("\"abc"), Err(ParseError { at: 4, expected: "the closing `\"`" }));
+}
+
+#[cfg(not(blaze_stage0_rustc))]
+#[test]
+fn quoted_strings_borrow_unless_escaped() {
+    use blaze_own::{Erased, Provide, testing::Counting};
+    use crate::{Unquoted, parse_quoted};
 
     let counting = Counting::new(heap());
     let erased = Erased::new(&counting);
@@ -788,7 +792,7 @@ fn everything(tape: &Tape) -> Everything {
     static CHARS: [char; 11] = ['a', '\'', '"', '\n', '\u{1b}', 'é', '\u{301}', '\u{200b}', '\u{85}', '\u{378}', '\u{1f600}'];
     let shape = match tape.below(4, "shape") {
         0 => Shape::Empty,
-        1 => Shape::Dot(Point { x: tape.next_u32("x").cast_signed(), y: tape.f64("y") }),
+        1 => Shape::Dot(Point { x: i32::from_ne_bytes(tape.next_u32("x").to_ne_bytes()), y: tape.f64("y") }),
         2 => Shape::Line {
             from: Point { x: 0, y: tape.f64("from") },
             to: Point { x: -1, y: f64::from_bits(tape.next_u64("to")) },
@@ -799,7 +803,7 @@ fn everything(tape: &Tape) -> Everything {
         },
         _ => Shape::Many(
             u16::try_from(tape.below(65_536, "u16")).unwrap_or(0),
-            tape.next_u64("i64").cast_signed(),
+            i64::from_ne_bytes(tape.next_u64("i64").to_ne_bytes()),
             *tape.one_of(&CHARS, "char"),
         ),
     };
@@ -823,7 +827,7 @@ fn everything(tape: &Tape) -> Everything {
         },
         boxed_ref: &Unit,
         generic: Generic { inner: tape.coin("generic").then_some("g") },
-        big: tape.u128("i128").cast_signed(),
+        big: i128::from_ne_bytes(tape.u128("i128").to_ne_bytes()),
         float: f32::from_bits(tape.next_u32("f32")),
     }
 }

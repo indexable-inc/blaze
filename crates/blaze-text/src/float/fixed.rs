@@ -42,12 +42,12 @@ pub(crate) fn fixed<F: Float, P: Put + ?Sized>(x: F, places: usize, out: &mut P)
     // |x| = m * 2^e.
     let (m, e) = match exponent {
         0 => (mantissa, -1074i32),
-        _ => (mantissa | (1u64 << 52), exponent.cast_signed() - 1075),
+        _ => (mantissa | (1u64 << 52), i32::from_ne_bytes(exponent.to_ne_bytes()) - 1075),
     };
     if places <= 17 {
         if e >= 0 && e <= 74 {
             let mut d = Decimal::at_end();
-            u128_into(u128::from(m) << e.cast_unsigned(), &mut d);
+            u128_into(u128::from(m) << u32::from_ne_bytes(e.to_ne_bytes()), &mut d);
             out.put_str(d.as_str());
             return zeros_after_point(places, out);
         }
@@ -97,7 +97,7 @@ fn scaled_out<P: Put + ?Sized>(scaled: u128, places: usize, out: &mut P) {
 /// The exact path, in [`Big`]: any `places`, any exponent.
 fn exact<P: Put + ?Sized>(m: u64, e: i32, places: usize, out: &mut P) {
     if e >= 0 {
-        integer_out(Big::from_u64_shl(m, e.cast_unsigned()), out);
+        integer_out(Big::from_u64_shl(m, u32::from_ne_bytes(e.to_ne_bytes())), out);
         return zeros_after_point(places, out);
     }
     let k = e.unsigned_abs();

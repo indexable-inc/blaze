@@ -196,7 +196,7 @@ macro_rules! small_unsigned {
 }
 
 macro_rules! small_signed {
-    ($($t:ident)*) => {$(
+    ($($t:ident => $u:ident),*) => {$(
         impl sealed::Sealed for $t {}
         impl Integer for $t {
             const BITS: u32 = $t::BITS;
@@ -210,7 +210,7 @@ macro_rules! small_signed {
             }
             #[inline(always)]
             fn bits(self) -> u128 {
-                self.cast_unsigned().widen_to::<u128>()
+                $u::from_ne_bytes(self.to_ne_bytes()).widen_to::<u128>()
             }
             #[inline(always)]
             fn decimal_into_planted<P: Planted<TextPlant>>(self, out: &mut Decimal, plant: P) {
@@ -221,7 +221,7 @@ macro_rules! small_signed {
 }
 
 small_unsigned!(u8 u16 u32 u64 usize);
-small_signed!(i8 i16 i32 i64 isize);
+small_signed!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, isize => usize);
 
 impl sealed::Sealed for u128 {}
 impl Integer for u128 {
@@ -257,7 +257,7 @@ impl Integer for i128 {
     }
     #[inline(always)]
     fn bits(self) -> u128 {
-        self.cast_unsigned()
+        u128::from_ne_bytes(self.to_ne_bytes())
     }
     #[inline(always)]
     fn decimal_into_planted<P: Planted<TextPlant>>(self, out: &mut Decimal, plant: P) {

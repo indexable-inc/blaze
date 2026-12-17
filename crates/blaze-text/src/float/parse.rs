@@ -134,7 +134,7 @@ impl Decimal {
         if self.decimal_point > 18 {
             return u64::MAX;
         }
-        let dp = self.decimal_point.cast_unsigned().widen_to::<u64>().truncate_to::<usize>();
+        let dp = idx(u32::from_ne_bytes(self.decimal_point.to_ne_bytes()));
         let mut n = 0u64;
         for i in 0..dp {
             n *= 10;
@@ -305,7 +305,7 @@ fn slow<F: Float>(number: &Number<'_>) -> Option<u64> {
     let mut exp2 = 0i32;
     // Shift right toward (1/2 .. 1].
     while d.decimal_point > 0 {
-        let shift = get_shift(d.decimal_point.cast_unsigned().widen_to::<u64>().truncate_to::<usize>());
+        let shift = get_shift(idx(u32::from_ne_bytes(d.decimal_point.to_ne_bytes())));
         d.right_shift(shift);
         if d.decimal_point < -DECIMAL_POINT_RANGE {
             return Some(0);
@@ -332,7 +332,7 @@ fn slow<F: Float>(number: &Number<'_>) -> Option<u64> {
     // In [1/2, 1); the binary format wants [1, 2).
     exp2 -= 1;
     while minimum_exponent + 1 > exp2 {
-        let n = (minimum_exponent + 1 - exp2).cast_unsigned().widen_to::<u64>().truncate_to::<usize>().min(MAX_SHIFT);
+        let n = idx(u32::from_ne_bytes((minimum_exponent + 1 - exp2).to_ne_bytes())).min(MAX_SHIFT);
         d.right_shift(n);
         exp2 += n.narrow_or_stop::<i32>();
     }

@@ -60,7 +60,7 @@ use std::{
 };
 
 use blaze_ids::{
-    bits::{rank_in, BitSlice, BitSliceMut},
+    bits::{rank_in, words_for, BitSlice, BitSliceMut},
     radix, Domain,
 };
 
@@ -807,11 +807,11 @@ impl FlatTree {
     {
         let Columns { words, nodes, node_parents, far, kinds, big, marks } = columns;
         let (elements, parents) = (words.count(), node_parents.count());
-        debug_assert_eq!(nodes.len(), elements.div_ceil(64), "node bits for every 64 elements");
+        debug_assert_eq!(nodes.len(), words_for(elements), "node bits for every 64 elements");
         debug_assert!((1..kept).all(|n| kept_at(n - 1).0 < kept_at(n).0), "kept nodes ascending");
         let kept_words = match kept {
             0 => 0,
-            _ => parents.div_ceil(64),
+            _ => words_for(parents),
         };
         let mut room = block::room::<u64>(0, nodes.len());
         room = block::room::<u64>(room, kept_words);
@@ -1117,8 +1117,8 @@ impl FlatTree {
     /// starts up to some offset and none after: a binary search of the kept starts, then at
     /// most [`MARK`] steps.
     fn partition_point(&self, lo: u32, hi: u32, pred: impl Fn(u32) -> bool) -> u32 {
-        let first = lo.div_ceil(MARK);
-        let last = hi.div_ceil(MARK).max(first);
+        let first = lo / MARK + u32::from(lo % MARK != 0);
+        let last = (hi / MARK + u32::from(hi % MARK != 0)).max(first);
         let n = self.marks[first as usize..last as usize].partition_point(|&it| pred(it)) as u32;
         let (mut it, mut offset) = match n {
             0 => (lo, self.offset(lo)),
@@ -1801,7 +1801,7 @@ impl FlatTree {
         radix::sort_copy_by_key_in(far, |it| it.0, &mut spare.pairs);
         radix::sort_copy_by_key_in(big, |it| it.0, &mut spare.pairs);
 
-        spare.nodes.resize((len as usize).div_ceil(64), 0);
+        spare.nodes.resize(words_for(len as usize), 0);
         let mut nodes = BitSliceMut::<usize>::from_words(&mut spare.nodes[..]);
         let ours = BitSlice::from_words(&self.nodes[..]);
         for g in splices_and_gaps() {
@@ -2099,7 +2099,7 @@ impl FlatTreeBuilder {
         let elements = len / 2;
         self.packer.reserve(elements);
         self.marks.reserve(elements / MARK as usize + 1);
-        self.spare.nodes.reserve(elements.div_ceil(64));
+        self.spare.nodes.reserve(words_for(elements));
     }
 
     /// A builder for a text of about `len` bytes.

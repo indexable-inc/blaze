@@ -963,12 +963,16 @@ pub struct OwnedFileItems(Vec<u128>);
 
 impl OwnedFileItems {
     pub fn copy_from(bytes: &[u8]) -> Result<Self, FormatError> using alloc: Alloc<'_> {
-        let (chunks, tail) = bytes.as_chunks::<16>();
-        if !tail.is_empty() || bytes.len() % blaze_format::ALIGN != 0 {
+        let chunks = bytes.chunks_exact(16);
+        if !chunks.remainder().is_empty() || bytes.len() % blaze_format::ALIGN != 0 {
             return Err(FormatError::Header("a FileItems buffer length that is not aligned"));
         }
         let mut blocks = Vec::new();
-        blocks.extend_from_iter(chunks.iter().copied().map(u128::from_ne_bytes));
+        blocks.extend_from_iter(chunks.map(|chunk| {
+            let mut block = [0; 16];
+            block.copy_from_slice(chunk);
+            u128::from_ne_bytes(block)
+        }));
         let owned = Self(blocks);
         if let Err(error) = FileItemsView::read(owned.as_bytes()) {
             owned.drop_with(alloc);

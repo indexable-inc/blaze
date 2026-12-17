@@ -87,7 +87,7 @@ pub(crate) struct TraitParamScan {
 
 /// A reverse scan needs only the number of unpaired closes to the right.
 pub(super) fn closed_curlies(inp: Tokens<'_>) -> Vec<u64> {
-    let mut closed = vec![0u64; inp.len().div_ceil(64)];
+    let mut closed = vec![0u64; blaze_ids::bits::words_for(inp.len())];
     let mut available = 0usize;
     for at in (0..inp.len()).rev() {
         let kind = inp.kind(at);

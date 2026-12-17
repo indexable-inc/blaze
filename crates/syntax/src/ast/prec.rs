@@ -459,7 +459,7 @@ macro_rules! expression_parens {
             }
             let place_of_parent = || {
                 place_of.ancestors().find(|it| {
-                    it.parent().is_none_or(|p| $($borrow)? p == parent.syntax())
+                    it.parent().map_or(true, |p| $($borrow)? p == parent.syntax())
                 })
             };
 

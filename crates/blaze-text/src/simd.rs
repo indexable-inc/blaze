@@ -34,16 +34,16 @@ pub(crate) const fn is_special(b: u8) -> bool {
 /// then byte by byte for the tail.
 #[inline]
 pub(crate) fn next_special(bytes: &[u8], mut from: usize) -> usize {
-    let Some(mut rest) = bytes.get(from..) else {
+    let Some(rest) = bytes.get(from..) else {
         return bytes.len();
     };
-    while let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
+    let mut chunks = rest.chunks_exact(16);
+    while let Some(Ok(chunk)) = chunks.next().map(<&[u8; 16]>::try_from) {
         let mask = special16(chunk);
         if mask != 0 {
             return from + blaze_int::idx(mask.trailing_zeros());
         }
         from += 16;
-        rest = tail;
     }
     next_special_scalar(bytes, from)
 }

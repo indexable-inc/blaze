@@ -84,6 +84,18 @@
         "crates/blaze-borrow/src/relate.rs",
         "crates/blaze-borrow/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Preserve lowering bounds and capture ordering on Stage-0",
+      "mechanism": "Use map_or for optional limits and compare adjacent capture keys. Reviewed typeck body and region queries, Flow, allocator calls and the linear hooks read-only. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-borrow/src/lower/closure.rs",
+        "crates/blaze-borrow/src/lower/generic_call.rs",
+        "crates/blaze-borrow/src/lower/mod.rs",
+        "crates/blaze-borrow/src/lower/state_recipe.rs"
+      ]
     }
   ],
   "open": [

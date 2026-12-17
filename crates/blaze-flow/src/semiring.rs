@@ -17,7 +17,7 @@ impl<'a> BitMatrixView<'a> {
     /// Checks the storage length and that unused bits in every row are zero.
     pub fn new(rows: usize, cols: usize, data: &'a [u64]) -> Self {
         assert_eq!(data.len(), bit_matrix_words(rows, cols));
-        let row_words = cols.div_ceil(64);
+        let row_words = crate::bits::words_for(cols);
         if cols % 64 != 0 {
             let unused = u64::MAX << (cols % 64);
             for row in data.chunks_exact(row_words) {
@@ -78,7 +78,7 @@ impl<'a> BitMatrixMut<'a> {
 /// Number of packed words required by a row-major Boolean matrix, saturating
 /// at `usize::MAX`. No slice of `u64` can have that length.
 pub fn bit_matrix_words(rows: usize, cols: usize) -> usize {
-    rows.saturating_mul(cols.div_ceil(64))
+    rows.saturating_mul(crate::bits::words_for(cols))
 }
 
 /// Allocates zeroed backing storage without storing an allocator in a matrix view.
@@ -350,7 +350,7 @@ mod tests {
         let (closure, stats) = reflexive_transitive_closure(adj.as_view(), alloc);
         assert!(stats.squaring_steps <= squaring_limit(n));
 
-        let words = n.div_ceil(64);
+        let words = crate::bits::words_for(n);
         let mut seeds = vec![0; n * words];
         for b in 0..n {
             seeds[b * words + b / 64] = 1u64 << (b % 64);

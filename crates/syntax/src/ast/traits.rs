@@ -125,7 +125,7 @@ pub trait HasAttrs: AstNode {
 fn may_start_with_inner_attr(block: &SyntaxNode) -> bool {
     block.flat()
         .and_then(|(tree, at)| tree.range(at).checked_slice(tree.text()))
-        .is_none_or(|text| crate::view::block_may_start_with_inner_attr(text, true))
+        .map_or(true, |text| crate::view::block_may_start_with_inner_attr(text, true))
 }
 
 /// Returns all attributes of this node, including inner attributes that may not be directly under this node

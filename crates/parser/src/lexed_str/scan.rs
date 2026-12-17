@@ -502,7 +502,7 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
                 }
                 b'b' if !ident_byte(bytes[i - 1])
                     && bytes[i..].starts_with(b"builtin")
-                    && bytes.get(i + 7).is_none_or(|&b| !ident_byte(b)) =>
+                    && bytes.get(i + 7).map_or(true, |&b| !ident_byte(b)) =>
                 {
                     return None;
                 }
@@ -622,7 +622,7 @@ fn suffix_end(bytes: &[u8], i: usize, classes: &mut Classes<'_>) -> Option<usize
     match bytes.get(i).copied() {
         Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
             let end = classes.next_start(i);
-            bytes.get(end).is_none_or(|&b| b < 0x80).then_some(end)
+            bytes.get(end).map_or(true, |&b| b < 0x80).then_some(end)
         }
         Some(b) if b >= 0x80 => None,
         Some(_) | None => Some(i),
@@ -756,7 +756,7 @@ fn lifetime_or_char(
     let end = suffix_end(bytes, close + 1, classes)?;
     unescape_char(text.get(at + 1..close)?)
         .err()
-        .is_none_or(|e| err_to_msg(&e, Mode::Char).is_empty())
+        .map_or(true, |e| err_to_msg(&e, Mode::Char).is_empty())
         .then_some((SyntaxKind::CHAR, end - at))
 }
 
@@ -771,7 +771,7 @@ fn prefixed(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
             Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
                 let end = classes.next_start(run + 1);
                 let name = text.get(run + 1..end)?;
-                (bytes.get(end).is_none_or(|&b| b < 0x80) && can_be_raw(name))
+                (bytes.get(end).map_or(true, |&b| b < 0x80) && can_be_raw(name))
                     .then_some((SyntaxKind::IDENT, end - at))
             }
             // Whether it is a raw identifier is Unicode's `XID_Start`.
@@ -791,7 +791,7 @@ fn prefixed(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
             let end = suffix_end(bytes, close + 1, classes)?;
             unescape_byte(text.get(run + 1..close)?)
                 .err()
-                .is_none_or(|e| err_to_msg(&e, Mode::Byte).is_empty())
+                .map_or(true, |e| err_to_msg(&e, Mode::Byte).is_empty())
                 .then_some((SyntaxKind::BYTE, end - at))
         }
         _ => None,

@@ -3,6 +3,16 @@
 
 use core::simd::{Simd, Swizzle};
 
+/// Borrow a complete vector block, leaving a short tail to the caller.
+#[inline(always)]
+pub(crate) fn block_at<const N: usize>(bytes: &[u8], at: usize) -> Option<&[u8; N]> {
+    let rest = bytes.get(at..)?;
+    match rest[..rest.len().min(N)].try_into() {
+        Ok(block) => Some(block),
+        Err(_) => None, // Fewer than N bytes remain.
+    }
+}
+
 /// A table lookup of every lane: lane `i` of the result is `table[idx[i]]`, where `table` holds
 /// one 16-entry table repeated in every 16 lanes and every index is below 16.
 ///

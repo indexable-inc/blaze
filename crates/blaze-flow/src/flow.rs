@@ -480,8 +480,8 @@ impl<A: Allocator> Flow<A> {
                 self.subsets.len(), self.local_origins.len(), self.local_no_drop_origins.len(),
                 self.known.len(), self.out_params.len(), self.field_masks.len()]
                 .iter().any(|&len| len > max)
-            || (self.origins as usize).checked_mul(self.loans.len().div_ceil(64))
-                .is_none_or(|words| words > isize::MAX as usize / 8)
+            || (self.origins as usize).checked_mul(crate::bits::words_for(self.loans.len()))
+                .map_or(true, |words| words > isize::MAX as usize / 8)
         {
             return Err(Bound::InvalidFlow { table: "dimensions" });
         }
@@ -591,8 +591,9 @@ impl<A: Allocator> Flow<A> {
             || self.subsets.iter().any(|&(s, a, b)| {
                 s.index() >= self.stmts.len() || a.0 >= self.origins || b.0 >= self.origins
             })
-            || !self.local_origins.is_sorted() || !self.local_no_drop_origins.is_sorted()
-            || !self.subsets.is_sorted_by_key(|row| row.0)
+            || self.local_origins.windows(2).any(|pair| pair[0] > pair[1])
+            || self.local_no_drop_origins.windows(2).any(|pair| pair[0] > pair[1])
+            || self.subsets.windows(2).any(|pair| pair[0].0 > pair[1].0)
         {
             return Err(Bound::InvalidFlow { table: "local and origin relations" });
         }
