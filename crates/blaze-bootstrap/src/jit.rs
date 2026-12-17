@@ -4,7 +4,7 @@ use blaze_bootstrap::cache::FnCodeCache;
 use blaze_bootstrap::codegen::{self, LazyEmitKind};
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
 use blaze_bootstrap::front::{CompiledStatic, EntryKind, LazyBody, LazyFront};
-use blaze_bootstrap::guarded::Text;
+use blaze_bootstrap::guarded::{Buffer, Text};
 use blaze_bootstrap::target::TargetSpec;
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, Words};
@@ -18,8 +18,12 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 type Result<T> = core::result::Result<T, String>;
 
+// SAFETY: mblaze_std_shim.c uses size_t for lengths, keys and addresses,
+// C bool for code, and int32_t for status. Linux AArch64 clears the cache
+// with the C compiler's two-pointer builtin.
 #[cfg(mblaze)]
 unsafe extern "C" {
+    #[cfg(target_os = "macos")]
     fn mb_std_jit_map(len: usize, code: bool) -> *mut u8;
     fn mb_std_jit_unmap(p: *mut u8, len: usize) -> i32;
     #[cfg(target_os = "macos")]
@@ -40,6 +44,8 @@ unsafe extern "C" {
     fn mb_std_jit_page_size() -> usize;
 }
 
+// SAFETY: both supported LP64 libc ABIs use 64-bit off_t and size_t,
+// 32-bit int for descriptors, flags and status, and a nonreturning abort.
 #[cfg(any(not(mblaze), target_os = "linux"))]
 unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
@@ -52,6 +58,8 @@ unsafe extern "C" {
     fn abort() -> !;
 }
 
+// SAFETY: these match the host loader, cache and pthread C ABIs. NativeKey
+// matches pthread_key_t on each host and the destructor takes one void *.
 #[cfg(not(mblaze))]
 unsafe extern "C" {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -104,14 +112,19 @@ fn external_names<'a, 's>(
 // query the same libc environment for presence, without reading its bytes.
 #[cfg(mblaze)]
 pub(super) fn environment_absent(name: &str) -> Result<bool> {
+    if name.contains('\0') {
+        return Err("NUL in environment variable name".to_owned());
+    }
     let address = lookup("getenv");
     if address == 0 {
         return Err("host getenv unavailable".to_owned());
     }
     let mut key: Vec<u8> = name.as_bytes().to_vec();
     key.push(0);
-    // SAFETY: getenv has this C ABI on both hosts. The validated key is
-    // NUL-terminated and live during the call. No returned pointer escapes.
+    // SAFETY: on LP64 AAPCS64 and SysV AMD64 all object pointers pass in GP
+    // registers identically; Stage-0's C99 indirect call uses *const u8 / *mut u8
+    // to avoid C header conflicts on char *. The validated key is NUL-terminated
+    // and live during the call. No returned pointer escapes.
     unsafe {
         let query = core::mem::transmute::<usize, extern "C" fn(*const u8) -> *mut u8>(address);
         Ok(query(key.as_ptr()).is_null())
@@ -145,8 +158,12 @@ pub(super) fn stage_is_directory(path: &str) -> Result<bool> {
     let mut key = name.as_bytes().to_vec();
     key.push(0);
     let mut stat = [0u64; 32];
-    // SAFETY: the terminated path and aligned 256-byte output live through
-    // lstat. Darwin stat64 and both Linux stat layouts fit in 144 bytes.
+    // SAFETY: both lstat symbols take (const char *, struct stat *) -> int.
+    // On LP64 AAPCS64 and SysV AMD64 all object pointers pass identically in GP
+    // registers; Stage-0's C99 indirect call uses *const u8 / *mut u64 because
+    // strict C99 headers omit struct stat. The terminated path and aligned
+    // 256-byte output live through the call; Darwin stat64 and both Linux stat
+    // layouts fit in 144 bytes.
     unsafe {
         let query = core::mem::transmute::<usize, extern "C" fn(*const u8, *mut u64) -> i32>(address);
         if query(key.as_ptr(), stat.as_mut_ptr()) != 0 {
@@ -169,6 +186,9 @@ pub(super) fn stage_is_directory(path: &str) -> Result<bool> {
 }
 
 fn lookup(name: &str) -> usize {
+    if name.contains('\0') {
+        return 0;
+    }
     let mut bytes = name.as_bytes().to_vec();
     bytes.push(0);
     // SAFETY: bytes remains NUL terminated and live throughout dlsym.
@@ -203,7 +223,6 @@ struct Slab {
     page: usize,
     #[cfg(target_os = "linux")]
     writer: usize,
-    #[cfg(target_os = "linux")]
     published: usize,
 }
 
@@ -215,6 +234,8 @@ impl Slab {
     // This packs functions densely with O(1) VMAs and no ambient write access.
     #[cfg(target_os = "linux")]
     fn linux_code(len: usize, page: usize) -> Result<Self> {
+        let file_len = i64::try_from(len)
+            .map_err(|_| format!("JIT memfd length {len} exceeds off_t"))?;
         // Strict C99 Stage-0 headers may hide these libc declarations.
         let create = lookup("memfd_create");
         let truncate = lookup("ftruncate");
@@ -225,8 +246,12 @@ impl Slab {
         const JIT_MAP_SHARED: i32 = 1;
         const JIT_PROT_NONE: i32 = 0;
         const JIT_RX: i32 = 5;
-        // SAFETY: both supported Linux ABIs use 64-bit off_t. The name is
-        // NUL-terminated. Both views cover the entire file at offset zero.
+        // SAFETY: both supported Linux LP64 ABIs use unsigned int (u32), 64-bit
+        // off_t (i64), and identical GP register passing for const char * vs
+        // *const u8 (Stage-0's C99 indirect call avoids strict-C99 header gaps).
+        // The name is NUL-terminated and both views cover the file at offset 0.
+        // Only MAP_FAILED means no mapping. On rejection unmap even a
+        // successful mapping at address zero and close the owned fd once.
         unsafe {
             let create_fd = core::mem::transmute::<usize, extern "C" fn(*const u8, u32) -> i32>(create);
             let resize_fd = core::mem::transmute::<usize, extern "C" fn(i32, i64) -> i32>(truncate);
@@ -234,29 +259,34 @@ impl Slab {
             if fd < 0 {
                 return Err("JIT memfd_create failed".to_owned());
             }
-            if resize_fd(fd, len as i64) != 0 {
+            if resize_fd(fd, file_len) != 0 {
                 let rc = close(fd);
                 return Err(format!("JIT ftruncate failed for {len} bytes (close={rc})"));
             }
             // Map writer first to keep exec near the subsequent data slab.
             let writer = mmap(core::ptr::null_mut(), len, JIT_PROT_NONE, JIT_MAP_SHARED, fd, 0) as usize;
-            if writer == usize::MAX || writer == 0 {
+            if writer == usize::MAX || writer == 0 || writer.checked_add(len).is_none() {
                 let rc = close(fd);
-                if writer == 0 { assert_eq!(munmap(writer as *mut u8, len), 0); }
-                return Err(format!("JIT writer mmap failed for {len} bytes (close={rc})"));
+                let unmap = if writer == usize::MAX { 0 } else { munmap(writer as *mut u8, len) };
+                return Err(format!("invalid JIT writer mapping {writer:#x} for {len} bytes (close={rc}, munmap={unmap})"));
             }
             let base = mmap(core::ptr::null_mut(), len, JIT_RX, JIT_MAP_SHARED, fd, 0) as usize;
             let rc = close(fd);
-            if base == usize::MAX || base == 0 || rc != 0 {
-                assert_eq!(munmap(writer as *mut u8, len), 0);
-                if base != usize::MAX { assert_eq!(munmap(base as *mut u8, len), 0); }
-                return Err(format!("JIT exec mmap or close failed (address={base:#x}, close={rc})"));
+            if base != usize::MAX && base != 0 && rc == 0 {
+                if let Some(end) = base.checked_add(len) {
+                    return Ok(Self { code: true, base, next: base, end, page, writer, published: base });
+                }
             }
-            Ok(Self { code: true, base, next: base, end: base + len, page, writer, published: base })
+            let writer_rc = munmap(writer as *mut u8, len);
+            let exec_rc = if base == usize::MAX { 0 } else { munmap(base as *mut u8, len) };
+            Err(format!("JIT exec mmap or close failed (address={base:#x}, bytes={len}, close={rc}, writer munmap={writer_rc}, exec munmap={exec_rc})"))
         }
     }
 
     fn new(len: usize, code: bool) -> Result<Self> {
+        if len == 0 {
+            return Err("empty JIT slab".to_owned());
+        }
         #[cfg(target_os = "linux")]
         let page = {
             // Stage-0's C headers do not declare personality. Query the
@@ -282,8 +312,9 @@ impl Slab {
             #[cfg(mblaze)]
             let size = unsafe { mb_std_jit_page_size() };
             #[cfg(not(mblaze))]
-            let size = unsafe { getpagesize() as usize };
-            if !size.is_power_of_two() || len % size != 0 {
+            let size = usize::try_from(unsafe { getpagesize() })
+                .map_err(|_| "negative JIT page size".to_owned())?;
+            if size < 16 || !size.is_power_of_two() || len % size != 0 {
                 return Err(format!("invalid JIT slab length {len} for page size {size}"));
             }
             size
@@ -293,10 +324,15 @@ impl Slab {
             return Self::linux_code(len, page);
         }
         // SAFETY: anonymous private mapping, no existing address replaced.
+        // Darwin reserves page zero, so the Stage-0 Darwin shim can safely
+        // use null for MAP_FAILED. Linux must distinguish these outcomes.
         let base = unsafe {
-            #[cfg(mblaze)]
-            { mb_std_jit_map(len, code) as usize }
-            #[cfg(not(mblaze))]
+            #[cfg(all(mblaze, target_os = "macos"))]
+            {
+                let ptr = mb_std_jit_map(len, code);
+                if ptr.is_null() { usize::MAX } else { ptr as usize }
+            }
+            #[cfg(any(not(mblaze), target_os = "linux"))]
             {
                 let mac = cfg!(target_os = "macos");
                 let flags = if mac { 0x1002 } else { 0x22 };
@@ -305,16 +341,26 @@ impl Slab {
                     flags | if jit { 0x800 } else { 0 }, -1, 0) as usize
             }
         };
-        if base == 0 || base == usize::MAX {
+        if base == usize::MAX {
             return Err(format!("JIT mmap failed (code={code}, bytes={len})"));
         }
+        let end = match base.checked_add(len) {
+            Some(end) if base != 0 => end,
+            Some(_) | None => {
+                // SAFETY: mmap succeeded, but this range cannot back a Rust pointer.
+                #[cfg(mblaze)]
+                let rc = unsafe { mb_std_jit_unmap(base as *mut u8, len) };
+                #[cfg(not(mblaze))]
+                let rc = unsafe { munmap(base as *mut u8, len) };
+                return Err(format!("invalid JIT mapping {base:#x} for {len} bytes (munmap={rc})"));
+            }
+        };
         Ok(Self {
-            code, base, next: base, end: base + len,
+            code, base, next: base, end,
             #[cfg(target_os = "linux")]
             page,
             #[cfg(target_os = "linux")]
             writer: 0,
-            #[cfg(target_os = "linux")]
             published: base,
         })
     }
@@ -338,19 +384,28 @@ impl Slab {
     }
 
     fn write(&self, at: usize, bytes: &[u8]) -> Result<()> {
-        assert!(at >= self.base && at <= self.next && bytes.len() <= self.next - at);
-        // SAFETY: the caller exclusively owns the reserved, unpublished range.
-        // No fallible operation runs with thread write protection disabled.
+        assert!(at >= self.published && at <= self.next && bytes.len() <= self.next - at);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: the session serializes initialization of reserved bytes from
+        // disjoint staging buffers. Data stays RW. macOS x86-64 MAP_JIT stays
+        // RWX with coherent instruction fetch. On Apple Silicon only this
+        // thread switches to write mode, restores execute mode immediately
+        // after the copy and invalidates the copied instruction range.
         unsafe {
-            if bytes.is_empty() {
-                return Ok(());
-            }
             #[cfg(target_os = "linux")]
             if self.code {
-                assert!(at >= self.published);
-                let dst = self.writer + (at - self.base);
-                let lo = dst & !(self.page - 1);
-                let len = (dst + bytes.len()).next_multiple_of(self.page) - lo;
+                // Both aliases have page-aligned bases and checked ends.
+                // Round offsets before translating into the writer mapping.
+                let offset = at - self.base;
+                let first = offset & !(self.page - 1);
+                let last = (offset + bytes.len()).checked_next_multiple_of(self.page)
+                    .ok_or_else(|| "JIT writer page rounding overflow".to_owned())?;
+                assert!(last <= self.end - self.base);
+                let dst = self.writer + offset;
+                let lo = self.writer + first;
+                let len = last - first;
                 let rc = mprotect(lo as *mut u8, len, 3);
                 if rc == 0 {
                     core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
@@ -387,18 +442,22 @@ impl Slab {
     }
 
     fn store(&self, at: usize, value: usize) {
-        assert!(!self.code && at >= self.base && at + 8 <= self.next && at % 8 == 0);
-        // SAFETY: reserved aligned word, only ever updated atomically.
+        let end = at.checked_add(core::mem::size_of::<usize>())
+            .expect("JIT atomic slot address overflow");
+        assert!(!self.code && at >= self.base && end <= self.next);
+        assert!(at % core::mem::align_of::<AtomicUsize>() == 0);
+        // SAFETY: the entire aligned word lies in the live RW data mapping.
+        // Slot updates after initialization use atomic stores exclusively.
         unsafe { (*(at as *const AtomicUsize)).store(value, Ordering::Release) }
     }
 
     // Flush the executable addresses of the entire batch before exposing
     // any of its entry points through a release store.
-    fn publish(&mut self, start: usize) {
-        #[cfg(target_os = "linux")]
+    fn publish(&mut self) {
+        let start = self.published;
+        assert!(self.code && start <= self.next && self.next <= self.end);
         if self.next > start {
-            assert!(self.code && start == self.published);
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             // SAFETY: the range belongs to the live RX mapping. Stage-0
             // uses the same compiler builtin as its C publication shim.
             unsafe {
@@ -409,25 +468,31 @@ impl Slab {
             }
             self.published = self.next;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = start;
     }
 }
 
 impl Drop for Slab {
     fn drop(&mut self) {
-        // SAFETY: the session owns this entire mapping until guest shutdown.
+        // SAFETY: after guest shutdown the session exclusively owns the
+        // original mapping and, for Linux code, its full-length writer alias.
         unsafe {
             #[cfg(mblaze)]
             let rc = mb_std_jit_unmap(self.base as *mut u8, self.end - self.base);
             #[cfg(not(mblaze))]
             let rc = munmap(self.base as *mut u8, self.end - self.base);
             #[cfg(target_os = "linux")]
-            if self.code {
-                let writer_rc = munmap(self.writer as *mut u8, self.end - self.base);
-                assert_eq!(writer_rc, 0);
+            let writer_rc = if self.code {
+                munmap(self.writer as *mut u8, self.end - self.base)
+            } else { 0 };
+            #[cfg(target_os = "macos")]
+            let writer_rc = 0;
+            if rc != 0 || writer_rc != 0 {
+                // Drop may already be unwinding. Stage-0 panics abort.
+                #[cfg(mblaze)]
+                panic!("JIT munmap failed");
+                #[cfg(not(mblaze))]
+                std::process::abort();
             }
-            assert_eq!(rc, 0);
         }
     }
 }
@@ -471,16 +536,27 @@ fn dispatch(ctx: usize, resolver: usize) -> Vec<u8> {
     out
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const SLOW_ENTRY: usize = 20;
+#[cfg(any(target_arch = "x86_64", target_os = "linux"))]
+const SLOW_ENTRY: usize = 16;
+
 #[cfg(target_arch = "aarch64")]
 fn stub(at: usize, slot: usize, common: usize, id: u32) -> Result<Vec<u8>> {
-    let page = blaze_code::a64::adrp(0x90000011, at as u64, slot as u64, Symbol([0; 32]))
+    // Only Darwin patches a running stub. Reserve a NOP for the B so the
+    // exchange never replaces an ADRP while another core is executing it.
+    let slow = at + SLOW_ENTRY;
+    let page = blaze_code::a64::adrp(0x90000011, (slow - 16) as u64, slot as u64, Symbol([0; 32]))
         .map_err(|err| format!("stub GOT: {err}"))?;
-    Ok(words(&[
+    let mut insns = [blaze_code::a64::NOP; 8];
+    let first = (SLOW_ENTRY - 16) / 4;
+    insns[first..first + 7].copy_from_slice(&[
         page, 0x91000231 | (((slot & 4095) as u32) << 10), // adrp/add x17
         0xc8dffe31, 0xd61f0220, // ldar x17,[x17]; br x17
         0x52800010 | ((id & 0xffff) << 5), 0x72a00010 | ((id >> 16) << 5),
-        branch(at + 24, common), 0xd503201f,
-    ]))
+        branch(slow + 8, common),
+    ]);
+    Ok(words(&insns))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -574,6 +650,7 @@ struct Binding {
 
 struct Imports<'a> {
     bindings: Map<Target, Binding, FixedState, Alloc<'a>>,
+    added: Vec<Target>,
     // Tier requests one value per non-local direct relocation in record
     // order, followed by relro words. A target can be both called and taken
     // by address, so never substitute a veneer for every use of a symbol.
@@ -621,23 +698,67 @@ struct JitSession<'s, 'a> {
     front: &'s mut dyn LazyFront<'a>,
     cache: Option<&'s dyn FnCodeCache>,
     tier: Tier,
+    // Delete the pthread key before unmapping its destructor or descriptor.
+    tls: Option<Tls>,
     code: Slab,
     data: Slab,
     common: usize,
     functions: Vec<Function>,
+    // Discovered static batches not yet materialized, retained across failed
+    // prepare() batches so front-end discovery never desynchronizes on retry.
+    pending_statics: Vec<Buffer<'a, CompiledStatic<'a>>>,
     imports: Imports<'a>,
     stats: Stats,
-    tls: Option<Tls>,
 }
 
 impl<'s, 'a> JitSession<'s, 'a> {
+    // Under the resolver lock only the final publication can expose this
+    // batch. Undo just its new bindings and reservations on placement error.
+    fn batch<T>(&mut self, build: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let code = self.code.next;
+        let data = self.data.next;
+        let common = self.common;
+        let functions = self.functions.len();
+        let stats = self.stats;
+        let count = self.tls.as_ref().map(|t: &Tls| t.count);
+        self.imports.added.clear();
+        let result = build(self);
+        self.imports.branches.clear();
+        self.imports.ordinal = 0;
+        if result.is_err() {
+            while let Some(target) = self.imports.added.pop() {
+                self.imports.bindings.remove(&target).expect("new JIT binding");
+            }
+            while self.functions.len() > functions {
+                self.functions.pop().expect("new JIT stub");
+            }
+            if let Some(n) = count {
+                self.tls.as_mut().expect("existing TLS descriptor").count = n;
+            } else {
+                self.tls = None;
+            }
+            self.stats = stats;
+            self.common = common;
+            self.data.next = data;
+            self.code.next = code;
+        } else {
+            self.imports.added.clear();
+            self.code.publish();
+        }
+        result
+    }
+
     fn bind(&mut self, target: Target, value: usize, lazy: Option<usize>) -> Result<()> {
+        use blaze_hash::hash_map::Entry;
+        let entry = match self.imports.bindings.entry(target) {
+            Entry::Occupied(_) => return Err(format!("duplicate JIT definition {target:?}")),
+            Entry::Vacant(entry) => entry,
+        };
         let word = self.data.reserve(8, 8)?;
         self.data.store(word, value);
         let binding = Binding { value, word, call: lazy.unwrap_or(word) };
-        if self.imports.bindings.insert(target, binding).is_some() {
-            return Err(format!("duplicate JIT definition {target:?}"));
-        }
+        entry.insert(binding);
+        self.imports.added.push(target);
         Ok(())
     }
 
@@ -659,10 +780,11 @@ impl<'s, 'a> JitSession<'s, 'a> {
                 }
                 let at = self.code.reserve(32, 16)?;
                 let slot = self.data.reserve(8, 8)?;
-                self.data.store(slot, at + 16);
                 self.code.write(at, &stub(at, slot, self.common, id)?)?;
-                self.functions.push(Function { symbol, stub: at, slot, state: FnState::Uncompiled });
+                // This private slot is unreachable until batch publication.
+                self.data.store(slot, at + SLOW_ENTRY);
                 self.bind(target, at, Some(slot))?;
+                self.functions.push(Function { symbol, stub: at, slot, state: FnState::Uncompiled });
                 self.stats.stub_allocs += 1;
                 Ok(at)
             }
@@ -676,7 +798,10 @@ impl<'s, 'a> JitSession<'s, 'a> {
                     // The bootstrap JIT does not arm OSR mid-loop, so a readable zeroed page
                     // carved from `self.data` (within `adrp`/`pc32` reach of `self.code`)
                     // satisfies every safepoint poll with zero faults.
-                    self.data.reserve(4096, 4096)?
+                    let page = self.data.reserve(4096, 4096)?;
+                    // A failed batch may have used this range for other data.
+                    self.data.write(page, &[0; 4096])?;
+                    page
                 } else {
                     lookup(lookup_name(name, cfg!(target_os = "macos")))
                 };
@@ -692,19 +817,28 @@ impl<'s, 'a> JitSession<'s, 'a> {
     }
 
     fn install(&mut self, symbol: Symbol, bytes: &[u8]) -> Result<usize> {
+        self.batch(|s: &mut Self| s.place_record(symbol, bytes))
+    }
+
+    fn place_record(&mut self, symbol: Symbol, bytes: &[u8]) -> Result<usize> {
+        self.imports.branches.clear();
+        self.imports.ordinal = 0;
         let view = read(bytes).map_err(|err| format!("JIT record {symbol}: {err:?}"))?;
         if view.code().is_empty() || view.is_x86_64() != cfg!(target_arch = "x86_64") {
             return Err(format!("empty or wrong-architecture JIT body {symbol}"));
         }
-        let code = self.code.reserve(view.code().len(), 1usize << view.code_align())?;
-        let relro = self.data.reserve(view.relro().len(), 1usize << view.relro_align())?;
+        let code_align = 1usize.checked_shl(u32::from(view.code_align()))
+            .ok_or_else(|| format!("JIT code alignment overflow for {symbol}"))?;
+        let relro_align = 1usize.checked_shl(u32::from(view.relro_align()))
+            .ok_or_else(|| format!("JIT relro alignment overflow for {symbol}"))?;
+        let code = self.code.reserve(view.code().len(), code_align)?;
+        let relro = self.data.reserve(view.relro().len(), relro_align)?;
         for i in 0..view.targets() {
             let target = view.target(i);
             self.address(target, view.name(target.symbol))?;
         }
         // Only out-of-range branches need extension. All other
         // relocation arithmetic and instruction validation belongs to tier.
-        self.imports.ordinal = 0;
         let mut ordinal = 0;
         for i in 0..view.relocs() {
             let r = view.reloc(i);
@@ -742,68 +876,78 @@ impl<'s, 'a> JitSession<'s, 'a> {
         Ok(code)
     }
 
-    fn materialize(&mut self, rows: &[CompiledStatic<'_>]) -> Result<()> {
-        let mut addresses = Vec::with_capacity(rows.len());
-        // Assign every address first, including cyclic static initializers.
-        for row in rows {
-            let at = self.data.reserve(row.bytes.len().max(1), row.align as usize)?;
-            addresses.push(at);
-            let value = if row.space == Space::Tls {
-                self.ensure_tls()?;
-                let t = self.tls.as_mut().expect("descriptor allocated");
-                if t.count >= tls::CAP as usize { return Err("JIT TLS table full".to_owned()); }
-                let index = t.count;
-                t.count += 1;
-                let len = row.bytes.len() as u64;
-                self.data.write(t.desc + tls::DESC_BYTES + index * tls::ROW_BYTES,
-                    &tls::var_row(len, u64::from(row.align), at as u64, len))?;
-                index
-            } else { at };
-            self.bind(Target { space: row.space, symbol: row.symbol }, value, None)?;
+    fn materialize(&mut self, batches: &[Buffer<'a, CompiledStatic<'a>>]) -> Result<()> {
+        let mut total = 0usize;
+        for batch in batches {
+            total += batch.len();
         }
-        for i in 0..rows.len() {
-            let row = &rows[i];
-            let at = addresses[i];
-            self.data.write(at, row.bytes.as_slice())?;
-            let outside = if !row.outside.is_empty() {
-                Some(external_names(row.outside.as_slice(), *self.imports.bindings.allocator())?)
-            } else {
-                None
-            };
-            for word in row.words.iter() {
-                let base = if let Some(target) = word.target {
-                    if target.space == Space::Tls {
-                        return Err(format!("static {} holds a thread-local address", row.symbol));
-                    }
-                    let mut name: Option<&str> = None;
-                    if matches!(target.space, Space::Outside | Space::WeakOutside) {
-                        if let Some(names) = &outside {
-                            name = names.get(&target.symbol).copied();
-                        }
-                    }
-                    self.address(target, name)?
+        let mut addresses = Vec::with_capacity(total);
+        // Assign every address first, including cyclic static initializers.
+        for batch in batches {
+            for row in batch.as_slice() {
+                let at = self.data.reserve(row.bytes.len().max(1), row.align as usize)?;
+                addresses.push(at);
+                let value = if row.space == Space::Tls {
+                    self.ensure_tls()?;
+                    let t = self.tls.as_mut().expect("descriptor allocated");
+                    if t.count >= tls::CAP as usize { return Err("JIT TLS table full".to_owned()); }
+                    let index = t.count;
+                    t.count += 1;
+                    let len = row.bytes.len() as u64;
+                    self.data.write(t.desc + tls::DESC_BYTES + index * tls::ROW_BYTES,
+                        &tls::var_row(len, u64::from(row.align), at as u64, len))?;
+                    index
                 } else { at };
-                let off = word.at as usize;
-                if off + 8 > row.bytes.len() {
-                    return Err(format!("bad relocation at {off} in {}", row.symbol));
-                }
-                self.data.write(at + off, &(base as u64).wrapping_add_signed(word.addend).to_le_bytes())?;
+                self.bind(Target { space: row.space, symbol: row.symbol }, value, None)?;
             }
         }
-        if let Some(t) = &self.tls {
-            self.data.store(t.desc + tls::DESC_COUNT as usize, t.count);
+        let mut idx = 0usize;
+        for batch in batches {
+            for row in batch.as_slice() {
+                let at = addresses[idx];
+                idx += 1;
+                self.data.write(at, row.bytes.as_slice())?;
+                let outside = if !row.outside.is_empty() {
+                    Some(external_names(row.outside.as_slice(), *self.imports.bindings.allocator())?)
+                } else {
+                    None
+                };
+                for word in row.words.iter() {
+                    let base = if let Some(target) = word.target {
+                        if target.space == Space::Tls {
+                            return Err(format!("static {} holds a thread-local address", row.symbol));
+                        }
+                        let mut name: Option<&str> = None;
+                        if matches!(target.space, Space::Outside | Space::WeakOutside) {
+                            if let Some(names) = &outside {
+                                name = names.get(&target.symbol).copied();
+                            }
+                        }
+                        self.address(target, name)?
+                    } else { at };
+                    let off = word.at as usize;
+                    if off.checked_add(8).map_or(true, |end: usize| end > row.bytes.len()) {
+                        return Err(format!("bad relocation at {off} in {}", row.symbol));
+                    }
+                    self.data.write(at + off, &(base as u64).wrapping_add_signed(word.addend).to_le_bytes())?;
+                }
+            }
         }
         Ok(())
     }
 
     fn prepare(&mut self, id: usize, symbol: Symbol) -> Result<LazyBody<'a>> {
-        let body = self.front.lower_one(symbol).map_err(|err| format!("{err}"))?;
+        let mut body = self.front.lower_one(symbol).map_err(|err| format!("{err}"))?;
+        if !body.statics.is_empty() {
+            let empty = Buffer::with_capacity_in(0, *self.imports.bindings.allocator());
+            self.pending_statics.push(core::mem::replace(&mut body.statics, empty));
+        }
         if body.function.symbol != symbol {
             return Err(format!("wrong instance lowered for {symbol}"));
         }
         if id == 0 {
             use blaze_lir::Ty;
-            use blaze_lir::func::{ParamKind, SigId};
+            use blaze_lir::func::{Conv, ParamKind, SigId};
             let view = body.function.func.view();
             let sig = view.sig(SigId(view.head.sig));
             let valid = match self.entry {
@@ -812,32 +956,44 @@ impl<'s, 'a> JitSession<'s, 'a> {
                     && sig.rets[0].ty == Ty::I32.0,
                 EntryKind::RustMain => sig.params.is_empty() && sig.rets.is_empty(),
             };
-            if !valid || sig.bits != 0 || sig.params.iter().chain(sig.rets).any(|p| p.kind != ParamKind::Value as u8) {
+            if !valid || sig.conv != Conv::C as u8 || sig.bits != 0
+                || sig.params.iter().chain(sig.rets).any(|p| p.kind != ParamKind::Value as u8)
+            {
                 return Err("run requires fn main() or C main(i32, argv) -> i32".to_owned());
             }
         }
         // A static initializer may create callable stubs or TLS helpers.
         // Publish that batch before any other resolver can see the bindings.
-        let start = self.code.next;
-        self.materialize(&body.statics)?;
-        self.code.publish(start);
+        if !self.pending_statics.is_empty() {
+            let pending = core::mem::replace(&mut self.pending_statics, Vec::new());
+            let materialized = self.batch(|s: &mut Self| s.materialize(&pending));
+            if materialized.is_err() {
+                self.pending_statics = pending;
+                materialized?;
+            }
+            if let Some(t) = &self.tls {
+                self.data.store(t.desc + tls::DESC_COUNT as usize, t.count);
+            }
+        }
         self.functions[id].state = FnState::Compiling;
         Ok(body)
     }
 
     fn complete(&mut self, id: usize, bytes: &[u8], kind: LazyEmitKind) -> Result<usize> {
         let symbol = self.functions[id].symbol;
-        let start = self.code.next;
         let addr = self.install(symbol, bytes)?;
-        self.code.publish(start);
         let f = &mut self.functions[id];
-        f.state = FnState::Ready(addr);
+        // install flushed the executable range. The stub pairs this release
+        // with LDAR on AArch64 or the ordered indirect load on x86-64.
         self.data.store(f.slot, addr);
+        f.state = FnState::Ready(addr);
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
             let jump = branch(f.stub, addr);
-            // SAFETY: one naturally aligned instruction. A racing core may
-            // execute either the old slot load or the new direct branch.
+            // SAFETY: this live 16-byte-aligned MAP_JIT stub starts with
+            // a NOP. AArch64 permits concurrent replacement of NOP by B.
+            // The old path still loads the released slot. Only this thread
+            // enables writes and it restores protection before invalidation.
             unsafe {
                 #[cfg(mblaze)]
                 mb_std_jit_begin();
@@ -872,7 +1028,14 @@ impl Drop for Tls {
             let rc = mb_std_jit_delete(self.key);
             #[cfg(not(mblaze))]
             let rc = pthread_key_delete(self.key as NativeKey);
+            // A live key could call into unmapped code. Never unwind from
+            // teardown, even during another panic. mb_std_panic aborts.
+            #[cfg(mblaze)]
             assert_eq!(rc, 0);
+            #[cfg(not(mblaze))]
+            if rc != 0 {
+                std::process::abort();
+            }
         }
     }
 }
@@ -881,17 +1044,26 @@ impl Drop for Tls {
 fn hosted_root() -> Result<u64> {
     // Self-hosted ELF binaries reserve the second of two trailing PT_TLS
     // words for an embedded runtime. Never use the host's own root.
+    // SAFETY: Linux LP64 getauxval takes and returns unsigned long.
     unsafe extern "C" { fn getauxval(tag: usize) -> usize; }
     // SAFETY: AT_PHDR, AT_PHENT, AT_PHNUM delimit the kernel's immutable
     // program headers for this ELF64 executable.
     unsafe {
         let base = getauxval(3) as *const u64;
         if !base.is_null() && getauxval(4) == 56 && !cfg!(blaze_stage0_rustc) {
-            for i in 0..getauxval(5) {
-                let ph = base.add(i * 7);
-                if *ph as u32 != 7 { continue; }
-                let size = *ph.add(5);
-                let align = *ph.add(6);
+            let words = getauxval(5).checked_mul(7)
+                .ok_or_else(|| "ELF program header count overflow".to_owned())?;
+            if (base as usize) % core::mem::align_of::<u64>() != 0 || words > isize::MAX as usize / 8
+                || (base as usize).checked_add(words * 8).is_none()
+            {
+                return Err("invalid ELF program header range".to_owned());
+            }
+            // SAFETY: the kernel supplies the contiguous table above. Its
+            // aligned extent fits isize and cannot wrap the address space.
+            for ph in core::slice::from_raw_parts(base, words).chunks_exact(7) {
+                if ph[0] as u32 != 7 { continue; }
+                let size = ph[5];
+                let align = ph[6];
                 if size < tls::ELF_TLS_ROOT_MEMSZ || size % 8 != 0 || !align.is_power_of_two() {
                     break;
                 }
@@ -917,8 +1089,8 @@ impl JitSession<'_, '_> {
         let arena = HeapArena::new();
         let (getter, ender) = codegen::tls_records(TargetSpec::host_default(), arena.alloc())
             .map_err(|err| format!("{err}"))?;
-        let destructor = self.install(codegen::tls_ender(), &ender)?;
-        let get = self.install(codegen::tls_getter(), &getter)?;
+        let destructor = self.place_record(codegen::tls_ender(), &ender)?;
+        let get = self.place_record(codegen::tls_getter(), &getter)?;
         self.bind(Target { space: Space::Func, symbol: codegen::tls_getter() }, get, None)?;
         #[cfg(all(target_os = "linux", not(mblaze)))]
         let root = hosted_root()? | tls::ROOT_OWN;
@@ -929,8 +1101,10 @@ impl JitSession<'_, '_> {
         let mut key = 0usize;
         #[cfg(not(mblaze))]
         let mut key: NativeKey = 0;
-        // SAFETY: the generated ender has pthread's void(void*) ABI. It
-        // cannot run before the first body using the key is published.
+        // SAFETY: the generated ender has pthread's void(void*) ABI. Key
+        // creation never calls it. Only the getter can set a non-null value,
+        // and the lock keeps both helpers private until batch publication.
+        // A failed batch deletes the unused key before recycling its code.
         let rc = unsafe {
             #[cfg(mblaze)]
             { mb_std_jit_key(&mut key, destructor) }
@@ -938,10 +1112,11 @@ impl JitSession<'_, '_> {
             { pthread_key_create(&mut key, core::mem::transmute::<usize, unsafe extern "C" fn(*mut u8)>(destructor)) }
         };
         if rc != 0 { return Err(format!("pthread_key_create failed ({rc})")); }
+        let tls = Tls { key: key as usize, desc, count: 0 };
         #[cfg(target_os = "macos")]
         let root = key as u64 * 8;
         self.data.write(desc, &tls::descriptor(key as u64, root, 0, tls::CAP, (desc + tls::DESC_BYTES) as u64))?;
-        self.tls = Some(Tls { key: key as usize, desc, count: 0 });
+        self.tls = Some(tls);
         Ok(())
     }
 }
@@ -949,22 +1124,39 @@ impl JitSession<'_, '_> {
 #[cfg(not(mblaze))]
 static RESOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(mblaze)]
+struct ResolverGuard;
+
+#[cfg(mblaze)]
+impl Drop for ResolverGuard {
+    fn drop(&mut self) {
+        // SAFETY: locked constructs one guard per successful acquisition
+        // and keeps it on the acquiring thread until the callback ends.
+        unsafe { mb_std_jit_unlock() };
+    }
+}
+
 // SAFETY: ctx must point to a live, stationary session accessed exclusively
 // through this function for the entire duration of guest execution.
 unsafe fn locked<'s, 'a, T>(
     ctx: *mut JitSession<'s, 'a>, f: impl FnOnce(&mut JitSession<'s, 'a>) -> T,
 ) -> T {
     #[cfg(not(mblaze))]
-    let _guard = RESOLVER.lock().expect("poisoned bootstrap JIT resolver");
+    let _guard = match RESOLVER.lock() {
+        Ok(guard) => guard,
+        // LinearGuard may need the arena lock while unwinding. Preserve
+        // the original panic and leave the mutex poisoned for later calls.
+        Err(poison) if std::thread::panicking() => poison.into_inner(),
+        Err(_) => std::process::abort(),
+    };
     #[cfg(mblaze)]
-    // SAFETY: the shim provides the same mutual exclusion as RESOLVER.
-    unsafe { mb_std_jit_lock() };
+    let _guard = {
+        // SAFETY: the shim acquires its process-wide mutex or aborts.
+        unsafe { mb_std_jit_lock() };
+        ResolverGuard
+    };
     // SAFETY: no session borrow escapes the protected callback.
-    let result = f(unsafe { &mut *ctx });
-    #[cfg(mblaze)]
-    // SAFETY: the sole mutable borrow has ended.
-    unsafe { mb_std_jit_unlock() };
-    result
+    f(unsafe { &mut *ctx })
 }
 
 enum Demand<'s, 'a> {
@@ -1020,8 +1212,8 @@ unsafe fn resolve_one(ctx: *mut JitSession<'_, '_>, id: usize) -> Result<usize> 
         // SAFETY: this resolver owns the Compiling state until commit or error.
         unsafe {
             locked(ctx, |session| {
-                drop(body.take());
                 session.functions[id].state = FnState::Uncompiled;
+                drop(body.take());
             });
         }
     }));
@@ -1033,17 +1225,19 @@ unsafe fn resolve_one(ctx: *mut JitSession<'_, '_>, id: usize) -> Result<usize> 
     // Other installs may have moved both the functions vector and code cursor.
     unsafe {
         locked(ctx, |session| {
+            // Clear the claim before disarming cleanup or running fallible
+            // installation. Only complete can publish Ready under this lock.
+            session.functions[id].state = FnState::Uncompiled;
             drop(LinearGuard::dismiss(pending.take().expect("pending JIT body")));
-            let result = session.complete(id, bytes.as_slice(), kind);
-            if result.is_err() {
-                session.functions[id].state = FnState::Uncompiled;
-            }
-            result
+            session.complete(id, bytes.as_slice(), kind)
         })
     }
 }
 
-extern "C" fn resolve(ctx: *mut u8, id: u32) -> usize {
+// Guest frames cannot unwind through this C ABI. Native Rust aborts if a
+// panic escapes resolve, and mblaze aborts directly in mb_std_panic.
+// SAFETY: only the dispatcher may call this with its embedded live context.
+unsafe extern "C" fn resolve(ctx: *mut u8, id: u32) -> usize {
     // SAFETY: run embeds its live session pointer in the dispatcher and
     // accesses it only under the resolver lock while the guest can run.
     let result = unsafe { resolve_one(ctx as *mut JitSession<'_, '_>, id as usize) };
@@ -1076,16 +1270,16 @@ pub(super) fn run<'a>(
             entry: kind,
             tier: if opt { Tier::Optimized } else { Tier::Fast },
             front, cache, code: Slab::new(CODE_BYTES, true)?, data: Slab::new(DATA_BYTES, false)?,
-            common: 0, functions: Vec::new(), stats: Stats::default(), tls: None,
+            common: 0, functions: Vec::new(), pending_statics: Vec::new(), stats: Stats::default(), tls: None,
             imports: Imports {
                 bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-                branches: Vec::new(), ordinal: 0,
+                added: Vec::new(), branches: Vec::new(), ordinal: 0,
             },
         };
         #[cfg(mblaze)]
         // SAFETY: Stage-0 stores a C function pointer in one machine word.
         let resolver = unsafe {
-            core::mem::transmute::<extern "C" fn(*mut u8, u32) -> usize, usize>(resolve)
+            core::mem::transmute::<unsafe extern "C" fn(*mut u8, u32) -> usize, usize>(resolve)
         };
         #[cfg(not(mblaze))]
         let resolver = resolve as *const () as usize;
@@ -1096,10 +1290,10 @@ pub(super) fn run<'a>(
         // SAFETY: initialize through the same pointer used by guest callbacks.
         let main: usize = unsafe {
             locked(ctx, |s| -> Result<usize> {
-                let addr = s.address(Target { space: Space::Func, symbol: entry }, None)?;
                 s.code.write(s.common, &common)?;
-                s.code.publish(s.common);
-                Ok(addr)
+                s.batch(|jit: &mut JitSession<'_, '_>| {
+                    jit.address(Target { space: Space::Func, symbol: entry }, None)
+                })
             })
         }?;
         let mut strings = Vec::with_capacity(args.len() + 1);
@@ -1110,15 +1304,22 @@ pub(super) fn run<'a>(
             strings.push(bytes);
         }
         let argc = i32::try_from(strings.len()).map_err(|_| "too many guest arguments".to_owned())?;
-        let mut argv: Vec<*const u8> = strings.iter().map(|s| s.as_ptr()).collect();
-        argv.push(core::ptr::null());
-        // SAFETY: the resolver checks the entry ABI before tail transfer.
-        // All pointers and the locked session outlive guest execution.
+        let mut argv: Vec<*mut u8> = Vec::with_capacity(strings.len() + 1);
+        for string in strings.iter_mut() {
+            argv.push(string.as_mut_ptr());
+        }
+        argv.push(core::ptr::null_mut());
+        // SAFETY: the published stub preserves C arguments and results.
+        // The resolver checks the selected entry ABI before tail transfer.
+        // C main may modify argv and its strings. Both remain exclusively
+        // lent to the guest, with a trailing null and no further growth.
+        // Production exits with the session live. Test guests must join
+        // all threads and leave no callbacks before returning.
         let code = unsafe {
             match kind {
                 EntryKind::CMain => {
-                    let call = core::mem::transmute::<usize, extern "C" fn(i32, *const *const u8) -> i32>(main);
-                    call(argc, argv.as_ptr())
+                    let call = core::mem::transmute::<usize, extern "C" fn(i32, *mut *mut u8) -> i32>(main);
+                    call(argc, argv.as_mut_ptr())
                 }
                 EntryKind::RustMain => {
                     let call = core::mem::transmute::<usize, extern "C" fn()>(main);
@@ -1172,6 +1373,7 @@ fn external_names_index_unique_symbols_and_reject_conflicts() {
 #[cfg(test)]
 #[test]
 fn lookup_name_strips_only_verbatim_macho_prefixes() {
+    assert_eq!(lookup("strlen\0suffix"), 0);
     assert_eq!(lookup_name("_strlen", true), "_strlen");
     assert_eq!(lookup_name("\x01_strlen", true), "strlen");
     assert_eq!(lookup_name("\x01__strlen", true), "_strlen");
@@ -1185,7 +1387,6 @@ mod tests {
     use super::*;
     use blaze_bootstrap::cache::{FnCacheKey, FnCacheStats};
     use blaze_bootstrap::front::CompiledFn;
-    use blaze_bootstrap::guarded::Buffer;
     use blaze_lir::builder::Variadic;
     use blaze_lir::func::Conv;
     use blaze_lir::{BlockKind, Builder, Full};
@@ -1279,10 +1480,10 @@ mod tests {
         let mut session = JitSession {
             entry: EntryKind::RustMain, front: &mut front, cache: Some(&cache), tier: Tier::Fast,
             code: Slab::new(1 << 20, true).unwrap(), data: Slab::new(1 << 20, false).unwrap(),
-            common: 0, functions: Vec::new(), stats: Stats::default(), tls: None,
+            common: 0, functions: Vec::new(), pending_statics: Vec::new(), stats: Stats::default(), tls: None,
             imports: Imports {
                 bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-                branches: Vec::new(), ordinal: 0,
+                added: Vec::new(), branches: Vec::new(), ordinal: 0,
             },
         };
         session.common = session.code.reserve(160, 16).unwrap();
@@ -1295,7 +1496,23 @@ mod tests {
         unsafe {
             locked(ctx, |s| {
                 s.code.write(s.common, &common).unwrap();
-                s.code.publish(s.common);
+                s.code.publish();
+                // Fail after writing a new stub and recording a veneer. The
+                // retry below must see only the original two functions.
+                let before = (s.code.next, s.data.next);
+                let extra = Target { space: Space::Func, symbol: Symbol([3; 32]) };
+                let failed = s.batch(|jit| {
+                    let stub = jit.address(extra, None)?;
+                    jit.imports.branches.push((0, extra, stub));
+                    jit.bind(target, stub, None)
+                });
+                assert!(failed.unwrap_err().contains("duplicate JIT definition"));
+                assert_eq!((s.code.next, s.data.next), before);
+                assert_eq!(s.code.published, before.0);
+                assert_eq!(s.functions.len(), 2);
+                assert!(s.imports.branches.is_empty());
+                assert!(!s.imports.bindings.contains_key(&extra));
+                assert_eq!(s.imports.bindings[&target].value, entry);
             });
             let error = resolve_one(ctx, 0).unwrap_err();
             assert!(error.contains("conflicting declarations"));
@@ -1370,7 +1587,8 @@ mod tests {
         id: AtomicUsize,
     }
 
-    extern "C" fn probe(ctx: *const Probe, id: u32) -> usize {
+    // SAFETY: dispatch must supply the live Probe for this test invocation.
+    unsafe extern "C" fn probe(ctx: *const Probe, id: u32) -> usize {
         let body = mixed as *const () as usize;
         // SAFETY: the test owns the live context and its aligned slot.
         unsafe {
@@ -1395,23 +1613,22 @@ mod tests {
             &body, TargetSpec::host_default(), None, Tier::Fast, alloc,
         ).unwrap();
         let view = read(bytes.as_slice()).unwrap();
-        let stride = view.code().len().next_multiple_of((1usize << view.code_align()).max(16));
+        let align = 1usize.checked_shl(u32::from(view.code_align())).unwrap();
+        let stride = view.code().len().next_multiple_of(align.max(16));
         let mut session = JitSession {
             entry: EntryKind::RustMain, front: &mut front, cache: None, tier: Tier::Fast,
             code: Slab::new(1 << 20, true).unwrap(), data: Slab::new(1 << 20, false).unwrap(),
-            common: 0, functions: Vec::new(), stats: Stats::default(), tls: None,
+            common: 0, functions: Vec::new(), pending_statics: Vec::new(), stats: Stats::default(), tls: None,
             imports: Imports {
                 bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-                branches: Vec::new(), ordinal: 0,
+                added: Vec::new(), branches: Vec::new(), ordinal: 0,
             },
         };
         let first = session.code.next;
         let mut last = first;
         let count = 8200usize;
         for i in 0..count {
-            let start = session.code.next;
             last = session.install(symbol, bytes.as_slice()).unwrap();
-            session.code.publish(start);
             assert_eq!(last, first + stride * i);
         }
         let code = &session.code;
@@ -1450,13 +1667,13 @@ mod tests {
         let start = code.reserve(bytes.len(), 16).unwrap();
         code.write(start, &bytes).unwrap();
         let entry = code.reserve(32, 16).unwrap();
-        data.store(slot, entry + 16);
+        data.store(slot, entry + SLOW_ENTRY);
         code.write(entry, &stub(entry, slot, start, 0xfedc1234).unwrap()).unwrap();
         let strlen = lookup("strlen");
         assert_ne!(strlen, 0);
         let external = code.reserve(16, 16).unwrap();
         code.write(external, &veneer(strlen)).unwrap();
-        code.publish(start);
+        code.publish();
         // SAFETY: probe returns mixed with exactly this ABI, and the veneer
         // tail-jumps to libc strlen. Mappings are live until both calls finish.
         unsafe {
@@ -1479,5 +1696,11 @@ mod tests {
         let bytes = dispatch(17, 29);
         assert_eq!(&bytes[120..128], &17usize.to_le_bytes());
         assert_eq!(&bytes[128..136], &29usize.to_le_bytes());
+        let stub = stub(4096, 8192, 0, 0).unwrap();
+        assert_eq!(stub.len(), 32);
+        #[cfg(target_os = "macos")]
+        assert_eq!(&stub[..4], &blaze_code::a64::NOP.to_le_bytes());
+        assert_eq!(&stub[SLOW_ENTRY..SLOW_ENTRY + 4], &0x52800010u32.to_le_bytes());
+        assert_eq!(&stub[SLOW_ENTRY + 8..SLOW_ENTRY + 12], &branch(4096 + SLOW_ENTRY + 8, 0).to_le_bytes());
     }
 }

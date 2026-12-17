@@ -1269,6 +1269,13 @@ fn encode_function<'s, 'a>(
                 format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
             )))?;
             if let Some(hit) = cache.get(&key, alloc) {
+                // Sync covers the cache, not the allocator inside its result.
+                // Reject foreign storage here so it drops on the calling lane.
+                if !hit.allocator().same(alloc) {
+                    return Err(BootstrapError::Emit(fmt_msg(
+                        format_args!("cache returned a record from a different allocator for `{display_name}`"), alloc,
+                    )));
+                }
                 return Ok((hit, LazyEmitKind::CacheHit));
             }
             Some((cache, key))
