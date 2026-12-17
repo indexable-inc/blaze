@@ -301,7 +301,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                         self.project(at, ty, Proj::Deref, child, false, e)?
                     } else {
                         let node = self.node(ty.ty, e)?;
-                        if let PNode::Ref(..) | PNode::Ptr(..) = node {
+                        if let PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) = node {
                             self.project(at, ty, Proj::Deref, child, false, e)?
                         } else if let PNode::Adt(k, _) = node {
                             if !self.adt_facts(k, e)?.is_box {

@@ -21,7 +21,7 @@ use blaze_typeck::{
     Seal, Segment, Shape, Stmt, StmtId, TypeAttrs, UintTy, Variant, World,
 };
 
-use crate::data::{DataAlloc, DataRecord};
+use crate::data::DataRecord;
 use crate::layout::ReprAttrs;
 use crate::test_fixtures::Fixture;
 use crate::{Abi, Adts, BuildError, Built, Instance, Intrinsic, StaticItem, Subst};
@@ -34,6 +34,23 @@ fn fixture_ok<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T 
         Ok(value) => value,
         Err(err) => panic!("{message}: {err:?}"),
     }
+}
+
+/// A fixture must answer every query. Keep pending questions distinct from checker errors.
+fn check_fixture<'a>(
+    view: &BodyView<'_>, world: &impl World, alloc: Alloc<'a>,
+) -> Result<blaze_typeck::Checked<'a>, String> {
+    let mut ty = InferCtx::new_in(alloc);
+    match blaze_typeck::check(view, world, &mut ty, &Needs::new_in(alloc), alloc) {
+        Ok(Outcome::Done(checked)) => Ok(checked),
+        Ok(Outcome::Need(needs)) => Err(format!("the check of {:?} needed {:?}", view.owner, needs.questions)),
+        Err(error) => Err(format!("the check of {:?} failed: {error:?}", view.owner)),
+    }
+}
+
+#[track_caller]
+fn checked_fixture<'a>(view: &BodyView<'_>, world: &impl World, alloc: Alloc<'a>) -> blaze_typeck::Checked<'a> {
+    fixture_ok(check_fixture(view, world, alloc), "type check")
 }
 
 /// A body under construction, with the literal values its form does not hold.
@@ -654,6 +671,10 @@ impl TestWorld {
         }
     }
 
+    fn check(&self, view: &BodyView<'_>) -> Result<blaze_typeck::Checked<'static>, String> {
+        check_fixture(view, self, blaze_own::testing::heap().alloc())
+    }
+
     fn sig(&self, key: ItemKey) -> Option<FnSig<'_>> {
         self.fns.0.iter().find(|f| f.key == key).map(|f| FnSig {
             fn_mode: f.fn_mode,
@@ -744,51 +765,31 @@ impl World for TestWorld {
     }
 
     fn impl_header(&self, _: Seal, item: ItemKey) -> Fetch<Option<ImplHeader<'_>>> {
-        if let Some(m) = self.methods.0.iter().find(|m| m.2.container == item) {
-            return Ok(Some(ImplHeader {
-                generics: 0,
-                self_ty: m.3,
-                trait_: None,
-                trait_args: blaze_typeck::ArgsAfterSelf::NONE,
-                assoc_types: &[],
-                types: self.types.view(),
-                polarity: blaze_typeck::ImplPolarity::Positive,
-                regions: None,
-            }));
-        }
-        Ok(match (item, self.deref, self.index) {
-            (DEREF_IMPL, Some((s, _)), _) => Some(ImplHeader {
-                generics: self.deref_generics,
-                self_ty: s,
-                trait_: Some(DEREF),
-                trait_args: blaze_typeck::ArgsAfterSelf::NONE,
-                assoc_types: &self.deref_assoc.0,
-                types: self.types.view(),
-                polarity: blaze_typeck::ImplPolarity::Positive,
-                regions: None,
-            }),
-            (INDEX_IMPL, _, Some((s, after))) => Some(ImplHeader {
-                generics: 0,
-                self_ty: s,
-                trait_: Some(INDEX),
-                trait_args: after,
-                assoc_types: &self.index_assoc.0,
-                types: self.types.view(),
-                polarity: blaze_typeck::ImplPolarity::Positive,
-                regions: None,
-            }),
-            (INDEX_MUT_IMPL, _, Some((s, after))) if self.index_mut_fn.is_some() => Some(ImplHeader {
-                generics: 0,
-                self_ty: s,
-                trait_: Some(INDEX_MUT),
-                trait_args: after,
-                assoc_types: &[],
-                types: self.types.view(),
-                polarity: blaze_typeck::ImplPolarity::Positive,
-                regions: None,
-            }),
-            _ => None,
-        })
+        let (self_ty, trait_, trait_args, assoc_types, generics): (_, _, _, &[(Name, PTy)], _) =
+            if let Some(m) = self.methods.0.iter().find(|m| m.2.container == item) {
+                (m.3, None, blaze_typeck::ArgsAfterSelf::NONE, &[], 0)
+            } else if item == DEREF_IMPL {
+                let Some((s, _)) = self.deref else { return Ok(None) };
+                (s, Some(DEREF), blaze_typeck::ArgsAfterSelf::NONE, self.deref_assoc.0.as_slice(), self.deref_generics)
+            } else if item == INDEX_IMPL {
+                let Some((s, after)) = self.index else { return Ok(None) };
+                (s, Some(INDEX), after, self.index_assoc.0.as_slice(), 0)
+            } else if item == INDEX_MUT_IMPL && self.index_mut_fn.is_some() {
+                let Some((s, after)) = self.index else { return Ok(None) };
+                (s, Some(INDEX_MUT), after, &[], 0)
+            } else {
+                return Ok(None);
+            };
+        Ok(Some(ImplHeader {
+            generics,
+            self_ty,
+            trait_,
+            trait_args,
+            assoc_types,
+            types: self.types.view(),
+            polarity: blaze_typeck::ImplPolarity::Positive,
+            regions: None,
+        }))
     }
 
     fn inherent(&self, _: Seal, shape: Shape, name: Name) -> Fetch<&[AssocItem]> {
@@ -870,42 +871,25 @@ impl World for TestWorld {
     }
 
     fn trait_def(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_typeck::TraitDef<'_>>> {
-        if item == INDEX && self.index.is_some() {
-            // `trait Index<Idx>`: `Self` and `Idx`.
-            return Ok(Some(blaze_typeck::TraitDef {
-                generics: 2,
-                flags: blaze_typeck::TraitFlags(0),
-                lang: Some(LangItem::Index),
-                supertraits: &[],
-                members: blaze_typeck::TraitMembers::NotKnown,
-                assoc_types: &self.index_defs.0,
-                types: self.types.view(),
-                defaults: blaze_typeck::TraitDefaults::Known(&[None]),
-            }));
-        }
-        if item == INDEX_MUT && self.index_mut_fn.is_some() {
-            // `trait IndexMut<Idx>: Index<Idx>`: `Self` and `Idx`; no goal here asks the
-            // supertrait, so it is not listed.
-            return Ok(Some(blaze_typeck::TraitDef {
-                generics: 2,
-                flags: blaze_typeck::TraitFlags(0),
-                lang: Some(LangItem::IndexMut),
-                supertraits: &[],
-                members: blaze_typeck::TraitMembers::NotKnown,
-                assoc_types: &[],
-                types: self.types.view(),
-                defaults: blaze_typeck::TraitDefaults::Known(&[None]),
-            }));
-        }
-        Ok((item == DEREF && self.deref.is_some()).then(|| blaze_typeck::TraitDef {
-            generics: 1,
+        let (lang, assoc_types, defaults, generics): (_, &[blaze_typeck::AssocTyDef], &[Option<PTy>], _) = if item == INDEX && self.index.is_some() {
+            (LangItem::Index, self.index_defs.0.as_slice(), &[None], 2)
+        } else if item == INDEX_MUT && self.index_mut_fn.is_some() {
+            // No goal in this fixture asks for the Index supertrait.
+            (LangItem::IndexMut, &[], &[None], 2)
+        } else if item == DEREF && self.deref.is_some() {
+            (LangItem::Deref, self.deref_defs.0.as_slice(), &[], 1)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(blaze_typeck::TraitDef {
+            generics,
             flags: blaze_typeck::TraitFlags(0),
-            lang: Some(LangItem::Deref),
+            lang: Some(lang),
             supertraits: &[],
             members: blaze_typeck::TraitMembers::NotKnown,
-            assoc_types: &self.deref_defs.0,
+            assoc_types,
             types: self.types.view(),
-            defaults: blaze_typeck::TraitDefaults::Known(&[]),
+            defaults: blaze_typeck::TraitDefaults::Known(defaults),
         }))
     }
 
@@ -1101,12 +1085,7 @@ fn build_instance_refusing(
     refused: &[blaze_lir::Op],
 ) -> Result<Built<Global>, String> {
     let view = body.view(owner, root);
-    let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
-    let checked = match blaze_typeck::check(&view, world, &mut ty, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-        Ok(Outcome::Done(c)) => c,
-        Ok(Outcome::Need(n)) => return Err(format!("the check needed {:?}", n.questions)),
-        Err(error) => return Err(format!("the check failed: {error:?}")),
-    };
+    let checked = world.check(&view)?;
     if !checked.diags.is_empty() {
         return Err(format!("diagnostics: {:?}", checked.diags));
     }
@@ -1177,15 +1156,7 @@ fn checked_body_streams_through_the_air_stage_b_entry() {
     let value = body.int(42, None);
     let root = body.block(&[], Some(value));
     let view = body.view(owner, root);
-    let mut infer = InferCtx::new_in(alloc);
-    let checked = match fixture_ok(
-        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
-        "type checking succeeds",
-    )
-    {
-        Outcome::Done(checked) => checked,
-        Outcome::Need(_) => panic!("a literal function needs no additional facts"),
-    };
+    let checked = fixture_ok(world.check(&view), "type check");
     let Some(sig) = world.sig(owner) else {
         panic!("the fixture signature");
     };
@@ -1235,12 +1206,7 @@ fn air_stage_b_drops_only_on_the_initializing_branch() {
     let alloc = blaze_own::testing::heap().alloc();
     let (world, body, root) = conditional_drop_case();
     let view = body.view(MAIN, root);
-    let mut infer = InferCtx::new_in(alloc);
-    let Outcome::Done(checked) =
-        fixture_ok(blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc), "type check")
-    else {
-        panic!("fixture needs additional facts");
-    };
+    let checked = fixture_ok(world.check(&view), "type check");
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
     let Some(sig) = world.sig(MAIN) else {
         panic!("fixture signature");
@@ -1316,15 +1282,7 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
         let (world, body, root) = union_case(reversed_source);
 
         let view = body.view(MAIN, root);
-        let mut infer = InferCtx::new_in(alloc);
-        let Outcome::Done(checked) =
-            fixture_ok(
-                blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
-                "type check",
-            )
-        else {
-            panic!("union widen fixture needs additional facts");
-        };
+        let checked = fixture_ok(world.check(&view), "type check");
         assert!(checked.diags.is_empty(), "diags: {:?}", checked.diags);
         assert!(
             checked.adjusts.column::<1>().iter().any(|k| matches!(k, AdjustKind::UnionWiden)),
@@ -1460,15 +1418,7 @@ fn cold_air_binds_generated_references_and_streams_the_same_record() {
         Some(value),
     );
     let view = body.view(owner, root);
-    let mut infer = InferCtx::new_in(alloc);
-    let Outcome::Done(checked) =
-        fixture_ok(
-            blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
-            "type checking",
-        )
-    else {
-        panic!("fixture needs additional facts");
-    };
+    let checked = fixture_ok(world.check(&view), "type check");
     let Some(sig) = world.sig(owner) else {
         panic!("fixture signature");
     };
@@ -2912,11 +2862,7 @@ fn drop_glue_runs_the_impl_then_the_fields_in_order() {
     }
     let root = b.block(&[], None);
     let view = b.view(DROP_IN_PLACE, root);
-    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = fixture_ok(w.check(&view), "drop_in_place check");
     let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let h = fixture_ok(ground.intern(PNode::Adt(ItemKey(10), List::EMPTY)), "intern");
     let Some(sig) = w.sig(DROP_IN_PLACE) else {
@@ -3005,11 +2951,7 @@ fn drop_glue_direct_call_elided_when_not_needs_drop_and_preserved_when_drop() {
     let root = b.block(&[s1, s2, s3, s4], None);
     let view = b.view(noop_fn, root);
     let alloc = blaze_own::testing::heap().alloc();
-    let mut cx = InferCtx::new_in(alloc);
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(alloc), alloc) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("elided check failed: {:?}", other.err()),
-    };
+    let checked = fixture_ok(w.check(&view), "elided check");
     let mut ground = PortableTys::new_in(alloc);
     let Some(sig) = w.sig(noop_fn) else {
         panic!("elided sig");
@@ -3042,11 +2984,7 @@ fn drop_glue_direct_call_elided_when_not_needs_drop_and_preserved_when_drop() {
     };
     let root2 = b2.block(&[s], None);
     let view2 = b2.view(drop_fn, root2);
-    let mut cx2 = InferCtx::new_in(alloc);
-    let checked2 = match blaze_typeck::check(&view2, &w, &mut cx2, &Needs::new_in(alloc), alloc) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("kept check failed: {:?}", other.err()),
-    };
+    let checked2 = fixture_ok(w.check(&view2), "kept check");
     let Some(sig2) = w.sig(drop_fn) else {
         panic!("kept sig");
     };
@@ -3446,11 +3384,36 @@ fn a_static_and_a_thread_local_are_places() {
 
 /// The record of one allocation of `bytes`, aligned to `2^align`, with no relocation.
 fn record(bytes: &[u8], align: u8) -> DataRecord<Global> {
-    let mut b = Vec::new_in(Global);
-    b.extend_from_slice(bytes);
-    let mut allocs = Vec::new_in(Global);
-    allocs.push(DataAlloc { bytes: b, align, mutable: false, relocs: Vec::new_in(Global) });
-    DataRecord { allocs }
+    let mut record = DataRecord::literal(bytes, Global);
+    let [root] = record.allocs.as_mut_slice() else { panic!("a literal has one allocation") };
+    root.align = align;
+    record
+}
+
+/// The same relocated function word is read directly and through a promoted borrow.
+fn function_constant() -> (TestWorld, Instance, impl Fn() -> DataRecord<Global>) {
+    use crate::data::{DataReloc, DataTarget};
+
+    let mut w = TestWorld::new();
+    let u32_ = w.ty(U32);
+    let io = fixture_ok(w.types.intern_list(&[u32_]), "a list interns");
+    let fn_ptr = PNode::FnPtr(io, blaze_typeck::FnPtrHeader::RUST);
+    w.func(1, "main", &[], fn_ptr);
+    w.func(40, "seven", &[], U32);
+    w.func(41, "F", &[], fn_ptr);
+    let key = crate::InstanceKey(blaze_ids::ContentId::of("test fn", b"seven"));
+    let word = move || {
+        let mut word = record(&[0; 8], 3);
+        let [root] = word.allocs.as_mut_slice() else { panic!("a function pointer occupies one allocation") };
+        root.relocs.push(DataReloc { offset: 0, target: DataTarget::Fn(key) });
+        word
+    };
+    w.consts.push((ItemKey(41), Some(word())));
+    let seven = Instance { item: ItemKey(40), args: List::EMPTY };
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.const_fns.0.push((key, seven));
+    }
+    (w, seven, word)
 }
 
 /// lib.rs, "Consts": `const OK: u32 = 7` is a constant of its bytes; `fn main() -> u32 {
@@ -3983,7 +3946,8 @@ fn place_native_vt<A: core::alloc::Allocator + Copy>(
                         *address
                     }
                     RelocTo::Routine(routine) => wide::routine_at(routine),
-                    other => panic!("the native run places no {other:?}"),
+                    RelocTo::Static(_) | RelocTo::SlotStub(_) | RelocTo::TlsDesc
+                    | RelocTo::TlsGetter | RelocTo::TlsIndex(_) => panic!("the native run places no {:?}", r.to),
                 };
                 let at = idx(r.at);
                 out[at..at + 8].copy_from_slice(&to.wrapping_add_signed(r.addend).to_le_bytes());
@@ -4260,11 +4224,7 @@ fn four_locals_drop_in_reverse_order_when_run() {
     }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
-    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = fixture_ok(w.check(&view), "drop_in_place check");
     let Some(sig) = w.sig(DROP_IN_PLACE) else {
         panic!("a signature");
     };
@@ -4363,11 +4323,7 @@ fn a_match_through_a_reference_binds_by_reference() {
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let checked = fixture_ok(w.check(&view), "drop_in_place check");
         let Some(sig) = w.sig(DROP_IN_PLACE) else {
             panic!("a signature");
         };
@@ -4592,11 +4548,7 @@ fn enum_glue_drops_the_live_variant() {
     }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
-    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = fixture_ok(w.check(&view), "drop_in_place check");
     let Some(sig) = w.sig(DROP_IN_PLACE) else {
         panic!("a signature");
     };
@@ -4848,11 +4800,7 @@ fn g_drops(w: &TestWorld, b: &BodyBuf, root: ExprId, types: [PNode; 3]) -> Resul
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let checked = fixture_ok(w.check(&view), "drop_in_place check");
         let Some(sig) = w.sig(DROP_IN_PLACE) else {
             panic!("a signature");
         };
@@ -5040,11 +4988,7 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("drop_in_place check failed: {:?}", other.err()),
-        };
+        let checked = fixture_ok(w.check(&view), "drop_in_place check");
         let Some(sig) = w.sig(DROP_IN_PLACE) else {
             panic!("sig");
         };
@@ -5107,11 +5051,7 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("drop_in_place check failed: {:?}", other.err()),
-        };
+        let checked = fixture_ok(w.check(&view), "drop_in_place check");
         let Some(sig) = w.sig(DROP_IN_PLACE) else {
             panic!("sig");
         };

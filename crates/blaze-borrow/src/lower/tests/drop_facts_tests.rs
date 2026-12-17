@@ -22,10 +22,17 @@ use std::vec::Vec;
 use crate::lower::{AdtFacts, CalleeFacts, DropFact, Facts, Form, Plant, Refusal};
 use super::region_fixture::{Decls, FnHead, findings};
 
+#[derive(Clone, Copy)]
+enum Destructor {
+    Struct,
+    Union,
+}
+
 /// `W`'s drop rows as given (`None`: not read).
 struct DropWorld {
     w: ItemKey,
     d: ItemKey,
+    destructor: Destructor,
     drop_args: Option<&'static [bool]>,
     drop_strict: Option<&'static [bool]>,
 }
@@ -56,7 +63,8 @@ impl Facts for DropWorld {
     fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::lower::FieldRegion]> { None }
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         if k == self.d {
-            Some(AdtFacts { copy: false, drop_impl: true, needs_drop: true, lifetimes: 1, union: false, is_enum: false, is_box: false })
+            let union = matches!(self.destructor, Destructor::Union);
+            Some(AdtFacts { copy: false, drop_impl: true, needs_drop: true, lifetimes: 1, union, is_enum: false, is_box: false })
         } else if k == self.w {
             Some(AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false })
         } else {
@@ -78,12 +86,15 @@ impl Facts for DropWorld {
     fn param_copy(&self, _: u32) -> bool { false }
 }
 
-fn run_case(drop_args: Option<&'static [bool]>, drop_strict: Option<&'static [bool]>) -> Result<Vec<String>, Refusal> {
+fn run_case(destructor: Destructor, drop_args: Option<&'static [bool]>, drop_strict: Option<&'static [bool]>) -> Result<Vec<String>, Refusal> {
     let mut fx = Fx::new();
     let u32_t = fx.u32();
     let ref_u32 = fx.r(blaze_typeck::Mutbl::Not, u32_t);
     let mut_u32 = fx.r(blaze_typeck::Mutbl::Mut, u32_t);
-    let d = fx.strukt("D", 0, &[("r", ref_u32)]);
+    let d = match destructor {
+        Destructor::Struct => fx.strukt("D", 0, &[("r", ref_u32)]),
+        Destructor::Union => fx.union_("D", &[("r", ref_u32)]),
+    };
     let dt = fx.adt(d, &[]);
     let t0 = fx.param(0);
     let w = fx.strukt("W", 1, &[("inner", t0)]);
@@ -117,7 +128,7 @@ fn run_case(drop_args: Option<&'static [bool]>, drop_strict: Option<&'static [bo
     let s_mut = b.semi(call_mut);
     let root = b.block(&[s_let, s_mut], None);
 
-    findings(&fx, &b, f, root, &DropWorld { w, d, drop_args, drop_strict }, &decls, Plant::None)
+    findings(&fx, &b, f, root, &DropWorld { w, d, destructor, drop_args, drop_strict }, &decls, Plant::None)
 }
 
 /// Class "an unanswered drop fact": the drop is related by the stricter reading and the
@@ -128,21 +139,24 @@ fn run_case(drop_args: Option<&'static [bool]>, drop_strict: Option<&'static [bo
 /// finding is the program's (`Ok`, non-empty); saying it does not, no finding.
 #[test]
 fn an_unread_drop_row_refuses_by_name_on_a_finding() {
-    let unread = run_case(None, Some(&[false]));
+    let unread = run_case(Destructor::Struct, None, Some(&[false]));
     std::println!("drop_args unread: {unread:?}");
     assert!(
         matches!(unread, Err(Refusal { form: Form::DropFactUnread { fact: DropFact::Args, .. }, .. })),
         "{unread:?}"
     );
-    let strict_unread = run_case(Some(&[true]), None);
+    let strict_unread = run_case(Destructor::Struct, Some(&[true]), None);
     std::println!("drop_strict unread: {strict_unread:?}");
     assert!(
         matches!(strict_unread, Err(Refusal { form: Form::DropFactUnread { fact: DropFact::Strict, .. }, .. })),
         "an unread drop_strict row is the stricter reading (strict), noted; never glue: {strict_unread:?}"
     );
-    let answered = crate::must_ok(run_case(Some(&[true]), Some(&[false])), "every row answered: checked");
-    assert!(!answered.is_empty(), "W drops D: the borrow of x is live across mutate");
-    assert_eq!(run_case(Some(&[false]), Some(&[false])), Ok(Vec::new()), "W drops nothing of D");
+    // A union has no field glue, but its explicit destructor can still read r.
+    for destructor in [Destructor::Struct, Destructor::Union] {
+        let answered = crate::must_ok(run_case(destructor, Some(&[true]), Some(&[false])), "every row answered: checked");
+        assert!(!answered.is_empty(), "W drops D: the borrow of x is live across mutate");
+        assert_eq!(run_case(destructor, Some(&[false]), Some(&[false])), Ok(Vec::new()), "W drops nothing of D");
+    }
 }
 
 /// Class "a misaligned drop row": a row of another length than `W`'s one argument is a
@@ -151,7 +165,7 @@ fn an_unread_drop_row_refuses_by_name_on_a_finding() {
 /// makes it fail (the row was read as absent: "every argument drops", a finding).
 #[test]
 fn a_misaligned_drop_row_is_refused() {
-    let wrong = run_case(Some(&[true, true]), Some(&[false]));
+    let wrong = run_case(Destructor::Struct, Some(&[true, true]), Some(&[false]));
     std::println!("drop_args misaligned: {wrong:?}");
     // Which refuses first, the drop walk or the drop's positions, is the lowering's order.
     assert!(
@@ -162,7 +176,7 @@ fn a_misaligned_drop_row_is_refused() {
         ),
         "{wrong:?}"
     );
-    let wrong_strict = run_case(Some(&[true]), Some(&[false, false]));
+    let wrong_strict = run_case(Destructor::Struct, Some(&[true]), Some(&[false, false]));
     std::println!("drop_strict misaligned: {wrong_strict:?}");
     assert!(
         matches!(wrong_strict, Err(Refusal { form: Form::DropFactUnaligned { fact: DropFact::Strict, row: 2, args: 1, .. }, .. })),

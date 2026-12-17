@@ -285,12 +285,6 @@ fn context_call_shortens_elements_without_returning_scratch() {
     }
 }
 
-fn assign_expr(b: &mut Bb, dummy: blaze_typeck::PatId, lhs: blaze_typeck::ExprId, rhs: blaze_typeck::ExprId) -> blaze_typeck::ExprId {
-    let at = b.local(dummy);
-    b.exprs[at.ix()] = blaze_typeck::Expr::Assign { lhs, rhs };
-    at
-}
-
 fn add_fn_traits(fx: &mut Fx) -> (ItemKey, ItemKey, ItemKey) {
     let sized = fx.tr("Sized", 1, Default::default(), &[]);
     fx.lang(LangItem::Sized, sized);
@@ -329,8 +323,8 @@ fn add_fn_traits(fx: &mut Fx) -> (ItemKey, ItemKey, ItemKey) {
 ///   `coarse.is_none()`, 0 findings (ignores `'alloc`).
 /// - NEGATIVE 1: returning `**p` (`&'b S`) as unrelated `&'c S` -> `coarse.is_none()`, fails
 ///   `UnprovenOutlives`.
-/// - NEGATIVE 2: `&mut *p` on `Pin<&'a mut &'b S>` writing `&'a S` into `&'b S` -> fails
-///   `UnprovenOutlives` (invariance preserved under `DerefMut`).
+/// - NEGATIVE 2: `**p = short` requires a separate `DerefMut` impl proof. The shared
+///   `Deref` head alone must never authorize the write.
 #[test]
 fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
     #[derive(Clone, Copy)]
@@ -351,7 +345,6 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
         let s_k = fx.strukt("S", 0, &[]);
         let st = fx.adt(s_k, &[]);
         let rs = fx.r(Mutbl::Not, st);
-        let rms = fx.r(Mutbl::Mut, st);
         let r_mut_rs = fx.r(Mutbl::Mut, rs);
         let unit = fx.unit();
 
@@ -390,7 +383,6 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
             Case::MutWriteBad => fx.func("mut_write_bad", 0, &[rmut_pin_rmut_rs, rs], unit, Default::default()),
             Case::PinBoxOk => fx.func("pin_box_ok", 0, &[ref_pin_box], rs, Default::default()),
         };
-        let _unused = rms;
         fx.finish();
 
         let mut decls = Decls::new();
@@ -456,7 +448,7 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
                 let d1 = b.deref_expr(lp);
                 let d2 = b.deref_expr(d1);
                 let ls = b.local(ps);
-                let asg = assign_expr(&mut b, pp, d2, ls);
+                let asg = b.assign_expr(d2, ls);
                 let st_a = b.semi(asg);
                 b.block(&[st_a], None)
             }
@@ -476,9 +468,9 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
     assert!(bad_ref.coarse.is_none(), "NEGATIVE: exact mapping keeps coarse=None: {:?}", bad_ref.coarse);
     assert!(bad_ref.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE: expected UnprovenOutlives, got {:?}", bad_ref.lines);
 
-    let bad_mut = crate::must_ok(run_case(Case::MutWriteBad), "NEGATIVE: writing &'a S into &'b S through Pin::deref_mut must fail");
-    assert!(bad_mut.coarse.is_none(), "NEGATIVE: exact DerefMut mapping keeps coarse=None: {:?}", bad_mut.coarse);
-    assert!(bad_mut.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE: expected UnprovenOutlives, got {:?}", bad_mut.lines);
+    let bad_mut = run_case(Case::MutWriteBad);
+    assert!(matches!(bad_mut, Err(Refusal { form: Form::CalleeUnknown, .. })),
+        "expected refusal before region checking without a selected DerefMut impl, got {bad_mut:?}");
 }
 
 /// 2. `Form::Bound` (`digest@0.11.3`, `block-buffer@0.12.1`): `InstCopy::Unknown` on an ADT
@@ -1032,7 +1024,7 @@ fn c_variadic_call_accepts_lifetime_bearing_trailing_args_soundly() {
                 let st_r = b.let_(r, None, rx);
                 let lx2 = b.local(x);
                 let two = b.int_valued(None, 2);
-                let assign = assign_expr(&mut b, x, lx2, two);
+                let assign = b.assign_expr(lx2, two);
                 let st_assign = b.semi(assign);
                 let lr = b.local(r);
                 let sys = b.int_valued(None, 202);
@@ -1820,7 +1812,7 @@ fn prettyplease_reassigned_mut_fndef_local_soundness() {
             Case::Ok | Case::BadStaticReassign => {
                 let lhs = b.local(pspace);
                 let rhs = b.path(&[if matches!(case, Case::Ok) { "f2" } else { "need_static" }]);
-                let asgn = assign_expr(&mut b, pspace, lhs, rhs);
+                let asgn = b.assign_expr(lhs, rhs);
                 let st_asgn = b.semi(asgn);
                 let lspace = b.local(pspace);
                 let ls = b.local(ps);

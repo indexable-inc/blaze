@@ -28,6 +28,21 @@ fn recipe_of(k: &Case) -> StateRecipe<Alloc<'static>> {
     state_recipe(&view, &l, blaze_own::testing::heap().alloc()).unwrap_or_else(|r| panic!("state_recipe refused: {r:?}"))
 }
 
+#[test]
+fn a_recipe_rejects_missing_suspensions_and_reserved_saved_keys() {
+    let k = case(borrow_across);
+    let view = k.b.view(k.it.owner, k.block);
+    let mut l = lowered(&k);
+    let alloc = blaze_own::testing::heap().alloc();
+    let malformed = Some(crate::lower::Refusal { form: crate::lower::Form::Malformed, range: l.range });
+    let point = crate::must_some(l.point_of.pop(), "one suspension");
+    assert_eq!(state_recipe(&view, &l, alloc).err(), malformed);
+    l.point_of.push(point);
+    let key = l.identity.iter_mut().find(|id| matches!(id, Identity::Temp(_, Role::Awaitee)));
+    *crate::must_some(key, "the awaitee is saved") = Identity::Return;
+    assert_eq!(state_recipe(&view, &l, alloc).err(), malformed);
+}
+
 /// The record's type whose node is `Uint(U8)`.
 fn u8_ty(c: &blaze_typeck::Checked<'_>) -> Option<PTy> {
     c.types.view().nodes()

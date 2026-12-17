@@ -230,18 +230,13 @@ impl<A: Allocator + Copy> ParamBounds<A> {
 impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'b, 'c, F, A, R> {
     /// The body's type parameters `t` holds (pushed to `params`; unsorted, may repeat), and
     /// whether it holds another type whose lifetimes the lowering does not count as positions:
-    /// an alias, an opaque type, a closure, a coroutine, a trait object, an inference variable,
-    /// an error, or a fn pointer whose parameters or result hold a reference.
+    /// an alias, an unresolved closure or coroutine, a trait object, an inference variable,
+    /// an error, or a function item whose generic arguments hold a reference.
     ///
     /// For a bound on the value itself, open captures only with an exact witness.
     pub(crate) fn outlives_components(&self, t: PTy, e: ExprId, params: &mut ScratchVec<u32, A>) -> Result<bool, Refusal> {
-        let mut stack = crate::lower::TyStack::new(t, self.alloc);
-        let mut steps = 0u32;
+        let mut stack = super::TypeWalk::new(t, self.alloc, super::range_of(self.body, e));
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             match self.node(t, e)? {
                 PNode::Param(u) => params.push(u),
                 PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
@@ -250,7 +245,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         return self.refuse(Form::Malformed, e);
                     };
                     let Some(tuple) = *upvars else { return Ok(true) };
-                    stack.push(tuple);
+                    stack.push(tuple)?;
                 }
                 PNode::Future(block, _, _) => {
                     if !matches!(self.expr(block)?, blaze_typeck::Expr::AsyncBlock { .. })
@@ -260,16 +255,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                     // The borrow of a by-reference capture is already a position of the
                     // value in npos. Its referent can additionally contain a caller parameter.
-                    if <blaze_typeck::ActiveEnv as blaze_typeck::EnvRule>::PLACES {
-                        for field in crate::lower::grain::capture_fields(self.ck, block) {
-                            let Some(ty) = field.place_ty(self.ck) else { return self.refuse(Form::Malformed, e) };
-                            stack.push(ty);
-                        }
-                    } else {
-                        for field in crate::lower::grain::whole_fields(self.ck, block) {
-                            let Some(ty) = field.place_ty(self.ck) else { return self.refuse(Form::Malformed, e) };
-                            stack.push(ty);
-                        }
+                    for field in self.ck.env_fields(block) {
+                        let Some(ty) = field.place_ty(self.ck) else { return self.refuse(Form::Malformed, e) };
+                        stack.push(ty)?;
                     }
                 }
                 // A bound on the value itself (`g::<impl Sized>(h(&s))`, `T: 'static`): an
@@ -277,7 +265,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 // hidden output's regions laid into them, RFC 1214 / the Reference, "impl
                 // Trait", "Capturing"), which the bound relates as it does a reference's; its
                 // type arguments are walked for the caller's parameters and for what has none.
-                PNode::Opaque(_, l) | PNode::FnPtr(l, _) => stack.extend_from_slice(self.list(l, e)?),
+                PNode::Opaque(_, l) | PNode::FnPtr(l, _) => stack.extend(self.list(l, e)?)?,
                 PNode::Alias { .. }
                 | PNode::Dynamic(_)
                 | PNode::Closure { .. }
@@ -289,11 +277,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         if self.npos(x, e)? > 0 {
                             return Ok(true);
                         }
-                        stack.push(x);
+                        stack.push(x)?;
                     }
                 }
-                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => stack.push(i),
-                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => stack.extend_from_slice(self.list(l, e)?),
+                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => stack.push(i)?,
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => stack.extend(self.list(l, e)?)?,
                 PNode::Bool
                 | PNode::Char
                 | PNode::Int(_)
@@ -746,7 +734,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// 2. Supertrait outlives of declared `ExTrait` bounds on `k` (`struct Query<D: QueryData>`),
     /// 3. Concrete non-alias struct fields of `k` holding `&'r ...Param(p)...` (e.g.
     ///    `state: &'s QueryState<D, F>` implies `D: 's` and `F: 's`, while stopping at
-    ///    `PNode::Alias`, `PNode::Opaque`, `PNode::Dynamic`, `PNode::FnPtr`, and `PNode::FnDef`).
+    ///    `PNode::Alias`, `PNode::Opaque`, `PNode::Dynamic`, and `PNode::FnDef`).
     pub(crate) fn adt_implied_param_bounds(
         &mut self,
         adt: ItemKey,
@@ -762,7 +750,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }
         let facts: &'b F = self.facts;
         let mut extracted: ScratchVec<(u32, Region), A> = ScratchVec::new_in(self.alloc);
-        extract_adt_param_outlives(facts, self.tys, adt, is_enum, &mut extracted, self.alloc);
+        if let Err(form) = extract_adt_param_outlives(facts, self.tys, adt, is_enum, &mut extracted, self.alloc) {
+            return self.refuse(form, e);
+        }
 
         self.apply_implied_bounds(args, &extracted, 0, lifetimes, lt_start, e)
     }
@@ -811,7 +801,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
 
     /// Walks a body type argument `arg` structurally and records `(u, outer)` in
     /// `self.param_implied` for every caller type parameter `PNode::Param(u)`.
-    /// Stops at opaques, closures, futures, dynamic trait objects, and fn pointers; resolves
+    /// Stops at opaques, closures, futures and dynamic trait objects. Function pointer
+    /// inputs and outputs contribute type parameters, never bound lifetimes. Resolves
     /// `PNode::Alias` through the owner's declared `ExProj` equalities (`C: Tr<Assoc = R>`)
     /// so RFC 1214 implied bounds on associated types propagate to the equated parameter.
     fn push_param_outlives_of_arg(&mut self, arg: PTy, start: u32, outer: Origin, e: ExprId) -> Result<(), Refusal> {
@@ -849,7 +840,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let Some(child) = slots.skip(1) else { return self.refuse(Form::SigUnaligned, e) };
                     stack.push((i, child));
                 }
-                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => {
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnPtr(l, _) => {
                     let Ok(own) = region_arity(t, node, &arity) else { return self.refuse(Form::UnknownAdt, e) };
                     let Some(mut children) = slots.skip(own) else { return self.refuse(Form::SigUnaligned, e) };
                     let Ok(xs) = cur_tys.list(l) else { return self.refuse(Form::Malformed, e) };
@@ -952,7 +943,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 | PNode::Str
                 | PNode::Never
                 | PNode::FnDef(_, _)
-                | PNode::FnPtr(_, _)
                 | PNode::Closure { .. }
                 | PNode::Future(_, _, _)
                 | PNode::Coroutine { .. }
@@ -990,10 +980,7 @@ fn supplemental_bounds<'a, A: Allocator>(
     alloc: A,
     mut visit: impl FnMut(ClauseView<'a>, Region),
 ) {
-    if let Ok(outs) = regions.outlives(owner) {
-        if outs.is_empty() {
-            return;
-        }
+    if let Ok(outs) = regions.outlives(owner) && !outs.is_empty() {
         let index = clause_index(views, alloc);
         for &o in outs {
             if let Outlives::Type { clause, region } = o {
@@ -1024,6 +1011,7 @@ fn map_free_region(r: Region, own: &[Region]) -> Option<Region> {
 /// 3. Concrete non-alias struct fields of `adt` enclosing `PNode::Param(p)` under `&'r` or
 ///    nested structs whose own extracted bounds imply `P: 'r` (bounded iterative worklist +
 ///    fixed-point propagation; zero recursion).
+/// Commit to `extracted` only after every structural walk succeeds.
 pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     facts: &F,
     fallback_tys: blaze_typeck::PTys<'_>,
@@ -1031,7 +1019,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     is_enum: bool,
     extracted: &mut ScratchVec<(u32, Region), A>,
     alloc: A,
-) {
+) -> Result<(), Form> {
     const MAX_ADT_DEPTH: u8 = 4;
     const MAX_VISITED_ADTS: usize = 16;
     const MAX_ADT_FIELDS: u32 = 64;
@@ -1070,10 +1058,15 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
         let mut cur_out: ScratchVec<(u32, Region), A> = ScratchVec::new_in(alloc);
 
         if let Ok(views) = regions.clauses(cur_adt) {
+            let mut declared = Ok(());
             supplemental_bounds(regions, cur_adt, views, alloc, |cv, target| {
-                if matches!(target, Region::Param(_) | Region::Static)
-                    && decompose_type_outlives(tys, &arity, cv.col.ty(), cv.col.as_slice(), target, &mut stack, &mut regs, &mut params).is_ok()
-                {
+                if declared.is_err() || !matches!(target, Region::Param(_) | Region::Static) {
+                    return;
+                }
+                declared = decompose_type_outlives(
+                    tys, &arity, cv.col.ty(), cv.col.as_slice(), target, &mut stack, &mut regs, &mut params,
+                );
+                if declared.is_ok() {
                     for &p in params.iter() {
                         if seen.insert((idx, p, target)) {
                             cur_out.push((p, target));
@@ -1081,6 +1074,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
                     }
                 }
             });
+            declared?;
             for cv in views {
                 let Ok(PNode::ExTrait(tr, list)) = tys.node(cv.col.ty()) else { continue };
                 let Ok(args) = tys.list(list) else { continue };
@@ -1103,7 +1097,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
                 let Ok(col) = regions.field(cur_adt, 0, fi) else { continue };
                 fparams.clear();
                 fnested.clear();
-                if walk_column(tys, &arity, col.ty(), col.as_slice(), None, &mut fstack, |node, own, under| {
+                walk_column(tys, &arity, col.ty(), col.as_slice(), None, &mut fstack, |node, own, under| {
                     if let (PNode::Param(p), Some(r)) = (node, under) {
                         fparams.push((p, r));
                     }
@@ -1114,39 +1108,38 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
                             }
                         }
                     }
-                    // Do not carry an enclosing reference across a projection or binder.
+                    // A late-bound reference inside a function pointer cannot replace
+                    // the enclosing free lifetime, just as in sig_param_bounds.
                     if matches!(node, PNode::Ref(..) | PNode::OutRef(_)) {
                         own.first().copied().filter(|r| matches!(r, Region::Param(_) | Region::Static)).or(under)
-                    } else if matches!(node, PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Opaque(..)
+                    } else if matches!(node, PNode::FnDef(..) | PNode::Opaque(..)
                         | PNode::Alias { .. } | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. })
                     {
                         None
                     } else {
                         under
                     }
-                }).is_ok()
-                {
-                    for &pair in fparams.iter() {
-                        if seen.insert((idx, pair.0, pair.1)) {
-                            cur_out.push(pair);
-                        }
+                })?;
+                for &pair in fparams.iter() {
+                    if seen.insert((idx, pair.0, pair.1)) {
+                        cur_out.push(pair);
                     }
-                    for &(inner_adt, inner_is_enum, args, own_slots) in fnested.iter() {
-                        let child_idx = if inner_adt == adt {
-                            0
-                        } else if let Some(&pos) = nested_indices.get(&inner_adt) {
-                            pos
-                        } else if nodes.len() < MAX_VISITED_ADTS {
-                            let pos = nodes.len();
-                            let _ = nested_indices.insert(inner_adt, pos);
-                            nodes.push((inner_adt, inner_is_enum, depth + 1));
-                            per_node.push(ScratchVec::new_in(alloc));
-                            pos
-                        } else {
-                            continue;
-                        };
-                        edges.push(NestedEdge { parent_idx: idx, child_idx, args, own_slots });
-                    }
+                }
+                for &(inner_adt, inner_is_enum, args, own_slots) in fnested.iter() {
+                    let child_idx = if inner_adt == adt {
+                        0
+                    } else if let Some(&pos) = nested_indices.get(&inner_adt) {
+                        pos
+                    } else if nodes.len() < MAX_VISITED_ADTS {
+                        let pos = nodes.len();
+                        let _ = nested_indices.insert(inner_adt, pos);
+                        nodes.push((inner_adt, inner_is_enum, depth + 1));
+                        per_node.push(ScratchVec::new_in(alloc));
+                        pos
+                    } else {
+                        continue;
+                    };
+                    edges.push(NestedEdge { parent_idx: idx, child_idx, args, own_slots });
                 }
             }
         }
@@ -1168,7 +1161,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
                 for &(ip, ir) in child_out.iter() {
                     let Some(&arg) = usize::try_from(ip).ok().and_then(|i| xs.get(i)) else { continue };
                     if let Some(mr) = map_free_region(ir, edge.own_slots) {
-                        push_structural_params(tys, arg, mr, &mut additions);
+                        push_structural_params(tys, arg, mr, &mut additions)?;
                     }
                 }
             }
@@ -1189,7 +1182,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     if let Some(root_out) = per_node.first() {
         if extracted.is_empty() {
             extracted.extend_from_slice(root_out);
-            return;
+            return Ok(());
         }
         let mut existing = BTreeSet::new_in(alloc);
         for &pair in extracted.iter() {
@@ -1201,6 +1194,7 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
             }
         }
     }
+    Ok(())
 }
 
 const MAX_EQ_STACK: usize = 64;
@@ -1398,47 +1392,33 @@ fn collect_trait_non_self_param_outlives<A: Allocator + Copy>(
 }
 
 /// Collects every `PNode::Param(p)` occurring structurally inside `root` (stopping at `Alias`,
-/// `Opaque`, `Dynamic`, `FnPtr`, and `FnDef`) into `out` paired with `region`.
-fn push_structural_params<A: Allocator>(
+/// `Opaque`, `Dynamic`, and `FnDef`) into `out` paired with `region`.
+fn push_structural_params<A: Allocator + Copy>(
     tys: PTys<'_>,
     root: PTy,
     region: Region,
     out: &mut ScratchVec<(u32, Region), A>,
-) {
-    let mut stack = [PTy(0); 32];
-    stack[0] = root;
-    let mut sp = 1usize;
-    let mut steps = 0u32;
-    while let Some(top) = sp.checked_sub(1) {
-        sp = top;
-        steps = steps.saturating_add(1);
-        if steps > 128 {
-            return;
-        }
-        let Some(&t) = stack.get(top) else { return };
-        let Ok(node) = tys.node(t) else { continue };
+) -> Result<(), Form> {
+    // Queue whole child lists. A fixed array silently dropped every sibling
+    // after the 32nd even when the complete column fit the walk budget.
+    let mut stack = crate::lower::TyStack::new(root, *out.allocator());
+    let mut remaining = crate::index32(MOST_POSITIONS - 1);
+    while let Some(t) = stack.pop() {
+        let Ok(node) = tys.node(t) else { return Err(Form::SigColumnType) };
         match node {
             PNode::Param(p) => out.push((p, region)),
             PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = c;
-                    sp += 1;
-                }
+                remaining = remaining.checked_sub(1).ok_or(Form::Bound)?;
+                stack.push(c);
             }
-            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => {
-                if let Ok(xs) = tys.list(l) {
-                    for &c in xs {
-                        if let Some(slot) = stack.get_mut(sp) {
-                            *slot = c;
-                            sp += 1;
-                        }
-                    }
-                }
+            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnPtr(l, _) => {
+                let Ok(xs) = tys.list(l) else { return Err(Form::SigColumnType) };
+                remaining = remaining.checked_sub(xs.len()).ok_or(Form::Bound)?;
+                stack.extend_from_slice(xs);
             }
             PNode::Alias { .. }
             | PNode::Opaque(_, _)
             | PNode::Dynamic(_)
-            | PNode::FnPtr(_, _)
             | PNode::FnDef(_, _)
             | PNode::Closure { .. }
             | PNode::Coroutine { .. }
@@ -1460,6 +1440,7 @@ fn push_structural_params<A: Allocator>(
             | PNode::Error => {}
         }
     }
+    Ok(())
 }
 
 /// Decomposes a declared `subject: target` (`PClause::TypeOutlives`) into its RFC 1214 outlives

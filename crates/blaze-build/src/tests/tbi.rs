@@ -2,7 +2,7 @@
 
 use super::{
     Arm, BindAnn, BodyBuf, Built, CtorKind, Expr, ExprId, Global, Intrinsic, ItemKey, List, MAIN, Mutbl, Name, PNode, Pat,
-    PatId, TestWorld, U32, U8, UintTy, build,
+    PatId, TestWorld, U32, U8, UintTy, build, variant_pat,
 };
 use blaze_emit::{EmitProfile, Isa, emit_opt_record_with_profile, emit_record};
 use blaze_launch_rt::exec::Executable;
@@ -39,12 +39,6 @@ fn match_arms(body: &mut BodyBuf, scrutinee: ExprId, arms: &[(PatId, ExprId)]) -
     }
     let Ok(len) = u32::try_from(arms.len()) else { panic!("fixture index") };
     body.e(Expr::Match { scrutinee, arms: List { start, len } })
-}
-
-fn variant_pat(body: &mut BodyBuf, name: &str, payload: PatId) -> PatId {
-    let path = body.path(name);
-    let elems = body.pats_list(&[payload]);
-    body.pat(Pat::TupleStruct { path, elems, rest: None })
 }
 
 fn make_enum(left: &str, right: &str, empty: bool) -> (TestWorld, PNode, PNode, PNode) {
@@ -141,8 +135,8 @@ fn build_match(left: &str, right: &str, empty: bool, compare: bool) -> Built<Glo
     } else {
         body.bind("b")
     };
-    let pa = variant_pat(&mut body, left, a);
-    let pb = variant_pat(&mut body, right, b);
+    let pa = variant_pat(&mut body, left, &[a]);
+    let pb = variant_pat(&mut body, right, &[b]);
     let a = body.local(a);
     let a = body.e(Expr::Unary { op: UnOp::Deref, operand: a });
     let b = body.local(b);

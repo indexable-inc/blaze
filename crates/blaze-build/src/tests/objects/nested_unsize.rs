@@ -27,17 +27,14 @@
 //! is refused there too, but by that message, not by the rule's.
 
 use alloc::alloc::Global;
-use alloc::string::String;
 use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
-use blaze_typeck::{BinOp, CtorKind, Def, Expr, ExprId, InferCtx, ItemKey, Needs, Outcome, PNode, PTy, PortableTys, UintTy};
+use blaze_typeck::{BinOp, CtorKind, Def, Expr, ExprId, ItemKey, PNode, PTy, PortableTys, UintTy};
 
-use super::super::{Tables, run_native_vt};
-use super::{object_adts, World, build, dyn_ty, ground_of, logged, world, LOG};
+use super::{World, dyn_ty, ground_of, logged, object_adts, run_with_glue, try_build, world};
 use crate::layout::{LayoutCx, Layouts};
-use crate::{Built, Subst};
 
 /// The three user structs' keys.
 struct Nested {
@@ -133,83 +130,17 @@ fn g_adt(g: &mut PortableTys<'static>, adt: ItemKey, inner: PTy) -> PTy {
     ty
 }
 
-/// Checks body `b` of `owner` and builds it: the build's refusal as its text.
-fn try_build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u128)], ground: &mut PortableTys<'static>) -> Result<Built<Global>, String> {
-    let view = b.view(owner, root);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        Ok(Outcome::Need(n)) => panic!("the check of {owner:?} needed {:?}", n.questions),
-        Err(error) => panic!("the check of {owner:?} failed: {error:?}"),
-    };
-    assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let Some(sig) = w.fx.sig_of(owner) else { panic!("the owner's signature") };
-    let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    crate::build(&view, &checked, &sig, &mut subst, &object_adts(w, lits), Global).map_err(|e| alloc::format!("{e}"))
-}
-
 /// objects.rs's `run_body` with the drop glue of the three structs at `A` and at `dyn Ob`
 /// (and `Outer<Wrap<_>>` at both) beside its own.
 fn run_nested(w: &World, n: &Nested, body: impl FnOnce(&mut Bb) -> (ExprId, StdVec<(ExprId, u128)>)) -> u64 {
-    let mut ground = PortableTys::new_in(Alloc::global());
-    let bx = &w.boxes;
-    let full = "the ground table is full";
-    let conc: StdVec<PTy> = bx.concrete.iter().map(|&(_, c)| ground_of(&w.fx, &mut ground, c)).collect();
-    let Ok(ex) = ground.intern(PNode::ExTrait(bx.ob, blaze_typeck::List::EMPTY)) else { panic!("{full}") };
-    let Ok(dyn_ob) = ground.dynamic(&[ex]) else { panic!("{full}") };
-    let mut glue_tys: StdVec<PTy> = conc.clone();
-    for &t in conc.iter().chain([dyn_ob].iter()) {
-        glue_tys.push(g_adt(&mut ground, bx.box_k, t));
-    }
-    glue_tys.push(dyn_ob);
-    for inner in [conc[0], dyn_ob] {
-        let wrap = g_adt(&mut ground, n.wrap, inner);
-        glue_tys.push(wrap);
-        glue_tys.push(g_adt(&mut ground, n.outer, wrap));
-        glue_tys.push(g_adt(&mut ground, n.two, inner));
-    }
-    let mut gb = Bb::new();
-    gb.param("p");
-    let groot = gb.block(&[], None);
-    let view = gb.view(bx.dip, groot);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
-    };
-    let Some(sig) = w.fx.sig_of(bx.dip) else { panic!("`drop_in_place`'s signature") };
-    let mut glues = StdVec::new();
-    for &t in glue_tys.iter() {
-        let Ok(args) = ground.intern_list(&[t]) else { panic!("{full}") };
-        let mut subst = Subst { args: &[t], ground: &mut ground, scratch: Alloc::global() };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &object_adts(w, &[]), Global)
-            .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
-        super::super::emits(&built, &[]);
-        glues.push((args, built));
-    }
-    let mut impl_built = StdVec::new();
-    for &(_, _, f, v) in w.impls.iter() {
-        let mut b = Bb::new();
-        b.param("self");
-        let e = b.int(None);
-        let root = b.block(&[], Some(e));
-        impl_built.push((f, build(w, &b, f, root, &[(e, v)], &mut ground)));
-    }
-    let mut b = Bb::new();
-    let (root, lits) = body(&mut b);
-    let main = try_build(w, &b, w.main, root, &lits, &mut ground).unwrap_or_else(|e| panic!("the build of `main` failed: {e}"));
-    super::super::emits(&main, &[]);
-    let mut fns: StdVec<(ItemKey, Option<blaze_typeck::List>, &Built<Global>)> = glues.iter().map(|(a, g)| (bx.dip, Some(*a), g)).collect();
-    fns.extend(impl_built.iter().map(|(f, b)| (*f, None, b)));
-    fns.push((w.main, None, &main));
-    let impls: StdVec<(ItemKey, PTy, ItemKey)> = w.impls.iter().map(|&(m, c, f, _)| (m, ground_of(&w.fx, &mut ground, c), f)).collect();
-    let (gu64, gu8) = (ground_of(&w.fx, &mut ground, w.u64_), ground_of(&w.fx, &mut ground, w.u8_));
-    let d = Some(bx.dip);
-    let sizes = [(gu64, 8, 8, None), (gu8, 1, 1, None), (conc[0], 8, 8, d), (conc[1], 8, 8, d), (conc[2], 0, 1, d)];
-    let facts = |t| w.object_trait(t);
-    let mut tables = Tables { facts: &facts, impls: &impls, sizes: &sizes, ground: &mut ground, placed: StdVec::new_in(Global) };
-    LOG.with(|l| l.borrow_mut().clear());
-    run_native_vt(&bx.host, &fns, Some(&mut tables))
+    run_with_glue(w, w.main, |ground, a, dyn_ob, glue_tys| {
+        for inner in [a, dyn_ob] {
+            let wrap = g_adt(ground, n.wrap, inner);
+            glue_tys.push(wrap);
+            glue_tys.push(g_adt(ground, n.outer, wrap));
+            glue_tys.push(g_adt(ground, n.two, inner));
+        }
+    }, body)
 }
 
 /// `let y = Wrap(900, mk_a()); let x: Wrap<dyn Ob> = y; x.1.take() + x.0 as u64`.
@@ -333,7 +264,7 @@ fn two_differing_fields_are_refused_by_name() {
     let root = b.block(&[s0, s1], Some(five));
     let refused = match try_build(&w, &b, w.main, root, &[(five, 5)], &mut ground) {
         Ok(_) => panic!("a coercion of two fields involving `T` was built"),
-        Err(text) => text,
+        Err(error) => alloc::format!("{error}"),
     };
     assert!(refused.contains("more than one field's type differs"), "{refused}");
     assert!(refused.contains("Unsized coercions"), "{refused}");

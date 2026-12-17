@@ -158,7 +158,7 @@ pub const MOST_BOUND_PAIRS: usize = 32;
 pub const MOST_IMPL_NESTING: u32 = 32;
 
 /// A region ready to emit.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum At {
     O(Origin),
     Static,
@@ -176,7 +176,20 @@ struct BoundAt {
 
 const WALK_STACK_CAP: usize = 512;
 const COMP_STACK_CAP: usize = 512;
-const MOST_FN_IMPLIED_EDGES: usize = 128;
+
+// Pair ordering groups each source's distinct outgoing edges together.
+type FnEdges<A> = blaze_own::BTreeSet<(At, At), A>;
+
+fn outgoing<A: Allocator>(edges: &FnEdges<A>, src: At) -> impl Iterator<Item = At> + '_ {
+    edges.range((src, At::O(Origin(0)))..=(src, At::Static)).map(|&(_, dst)| dst)
+}
+
+#[derive(Clone, Copy)]
+enum Callable<'a> {
+    Item(&'a [Origin]),
+    Pointer,
+    Closure,
+}
 
 /// How [`Walk::outlives`] records or emits constraints (used by [`Walk::builtin_fn_trait`] /
 /// [`Walk::relate_fn_ptr_sig`] to enforce `rust-lang/rust#25860` implied bounds without
@@ -254,9 +267,7 @@ struct Walk<'w, 'c, A: Allocator + Copy> {
     /// alpha-renaming so callable binders always become `Existential` and goal binders become
     /// `Placeholder`.
     no_bound_pair: bool,
-    outlives_log: [(At, At); MOST_FN_IMPLIED_EDGES],
-    outlives_log_len: usize,
-    outlives_log_overflow: bool,
+    outlives_log: FnEdges<A>,
     /// How many impls' where-clauses are being related around this point ([`Walk::impl_where`]).
     nested: u32,
     // Alias bounds can re-enter normalization at local depth zero.
@@ -669,11 +680,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             return Ok(());
         }
         if self.outlives_mode != OutlivesMode::Emit {
-            if let Some(edge) = self.outlives_log.get_mut(self.outlives_log_len) {
-                *edge = (la, sa);
-                self.outlives_log_len += 1;
-            } else {
-                self.outlives_log_overflow = true;
+            let added = self.outlives_log.try_insert((la, sa))
+                .map_err(|err| self.malformed(node, Bad::CallableStorage(err.why)))?;
+            if !added {
+                return Ok(());
             }
         }
         if self.outlives_mode != OutlivesMode::RecordOnly {
@@ -4274,7 +4284,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             depth += 1;
         }
         match self.node(subject)? {
-            PNode::FnPtr(..) => self.relate_fn_ptr_sig(subject, args_tuple, &akids, want_output, Variance::Co),
+            PNode::FnPtr(..) => self.relate_fn_ptr_sig(subject, args_tuple, &akids, want_output, Callable::Pointer),
             PNode::Closure { owner, ordinal, .. } if owner == self.owner.item() => {
                 let owner_ref: &'c dyn Owner = self.owner;
                 let Some(csig) = owner_ref.closure_sig(ordinal) else { return Ok(None) };
@@ -4291,7 +4301,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 // Equate that tuple with the trait argument. For &'s T this lets
                 // the goal's T: 's discharge the corresponding requirement on
                 // the closure input, even when T itself has covariant slots.
-                self.relate_fn_ptr_sig(sig_side, args_tuple, &akids, want_output, Variance::In)
+                self.relate_fn_ptr_sig(sig_side, args_tuple, &akids, want_output, Callable::Closure)
             }
             PNode::FnDef(fn_item, _) => {
                 let selected: &'c dyn Selected = self.selected;
@@ -4314,8 +4324,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     srest = r;
                     self.envs.bind_type(fn_env, k, kid).map_err(|w| self.malformed(node, w))?;
                 }
-                let mut fn_existentials = [Origin(0); MOST_BOUND_PAIRS];
-                let mut fn_ex_len = 0usize;
+                let mut fn_existentials = blaze_own::Vec::new_in(self.envs.alloc());
                 let mut early = 0u32;
                 for i in 0..params.count() {
                     let is_late = params.is_late(i).map_err(|cause| self.malformed(node, Bad::LifetimeRead { index: i, cause }))?;
@@ -4330,10 +4339,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         early += 1;
                     } else {
                         let o = self.out.fresh(Kind::Existential);
-                        if let Some(slot) = fn_existentials.get_mut(fn_ex_len) {
-                            *slot = o;
-                            fn_ex_len += 1;
-                        }
+                        fn_existentials.try_push(o)
+                            .map_err(|err| self.malformed(node, Bad::CallableStorage(err.why)))?;
                         self.envs.bind_reg(fn_env, i, Reg::Origin(o)).map_err(|w| self.malformed(node, w))?;
                     }
                 }
@@ -4345,103 +4352,20 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 if !matches!(self.node(sig_side)?, PNode::FnPtr(..)) {
                     return Err(self.malformed(sig_root, Bad::NotOfKind));
                 }
-                self.fits(sig_side)?;
-                let skids = self.kids_of(sig_side)?;
-                let Some(n_in) = skids.len().checked_sub(1) else { return Ok(None) };
-                if n_in != akids.len() {
-                    return Ok(None);
-                }
-                let saved_log = (
-                    self.outlives_mode,
-                    self.resolve_hr_in_wf,
-                    self.no_bound_pair,
-                    self.outlives_log,
-                    self.outlives_log_len,
-                    self.outlives_log_overflow,
-                );
-                let result = (|| -> Result<Option<Side<'c>>, Refused> {
-                    self.outlives_mode = OutlivesMode::EmitAndRecord;
-                    self.no_bound_pair = true;
-                    self.outlives_log_len = 0;
-                    self.outlives_log_overflow = false;
-                    let mut arest = args_tuple.slots;
-                    let mut fn_rest = sig_side.slots;
-                    for k in 0..n_in {
-                        let (arg, ar) = self.kid(args_tuple, &akids, arest, k)?;
-                        let (fin, fr) = self.kid(sig_side, &skids, fn_rest, k)?;
-                        arest = ar;
-                        fn_rest = fr;
-                        self.walk_with_binder(arg, fin, Variance::Co, BinderCtx::FnPtr(Variance::Contra), 1)?;
-                    }
-                    let (fn_out, _) = self.kid(sig_side, &skids, fn_rest, n_in)?;
-                    if let Some(term) = want_output {
-                        // Associated-type equality `<F as FnOnce<Args>>::Output == term` is
-                        // invariant, matching `proj_of`: `Co` would drop `term: fn_out` and let
-                        // callers write a shorter reference through `&mut F::Output`.
-                        self.walk_with_binder(fn_out, term, Variance::In, BinderCtx::FnPtr(Variance::Co), 1)?;
-                    }
-                    let e_arg = self.outlives_log;
-                    let e_arg_len = self.outlives_log_len;
-
-                    // Only the inputs are supplied by the caller. Assuming the requested
-                    // output is well formed would let a result justify its own bounds.
-                    self.outlives_mode = OutlivesMode::RecordOnly;
-                    self.resolve_hr_in_wf = true;
-                    self.outlives_log_len = 0;
-                    self.outlives_log_overflow = false;
-                    self.wf(args_tuple, 1)?;
-                    let a_goal = self.outlives_log;
-                    let a_goal_len = self.outlives_log_len;
-
-                    // Collect the required implied bounds of the item's signature.
-                    self.outlives_log_len = 0;
-                    self.outlives_log_overflow = false;
-                    let mut fn_wf_rest = sig_side.slots;
-                    for k in 0..n_in {
-                        let (fin, fr) = self.kid(sig_side, &skids, fn_wf_rest, k)?;
-                        fn_wf_rest = fr;
-                        self.wf(fin, 1)?;
-                    }
-                    self.wf(fn_out, 1)?;
-                    let r_fn = self.outlives_log;
-                    let r_fn_len = self.outlives_log_len;
-                    let r_fn_overflow = self.outlives_log_overflow;
-
+                let output = self.relate_fn_ptr_sig(
+                    sig_side, args_tuple, &akids, want_output, Callable::Item(fn_existentials.as_slice()),
+                )?;
+                if output.is_some() {
+                    // Explicit predicates are obligations, never assumptions for signature WF.
+                    let saved = (self.outlives_mode, self.resolve_hr_in_wf, self.no_bound_pair);
                     self.outlives_mode = OutlivesMode::Emit;
-                    if r_fn_overflow {
-                        // Overflow fallback: conservatively emit all required bounds directly.
-                        let mut fn_wf_rest2 = sig_side.slots;
-                        for k in 0..n_in {
-                            let (fin, fr) = self.kid(sig_side, &skids, fn_wf_rest2, k)?;
-                            fn_wf_rest2 = fr;
-                            self.wf(fin, 1)?;
-                        }
-                        self.wf(fn_out, 1)?;
-                    } else {
-                        self.emit_undischarged_fn_bounds(
-                            r_fn.get(..r_fn_len).ok_or(self.malformed(node, Bad::StepBound))?,
-                            fn_existentials.get(..fn_ex_len).ok_or(self.malformed(node, Bad::StepBound))?,
-                            e_arg.get(..e_arg_len).ok_or(self.malformed(node, Bad::StepBound))?,
-                            a_goal.get(..a_goal_len).ok_or(self.malformed(node, Bad::StepBound))?,
-                            false,
-                        );
-                    }
-                    // The item's explicit predicates are obligations. Check them once,
-                    // after leaving RecordOnly and consuming the signature's WF log.
                     self.resolve_hr_in_wf = false;
                     self.no_bound_pair = false;
-                    self.fn_def_where(where_, params.outlives(), fn_item, node, fn_env)?;
-                    Ok(Some(fn_out))
-                })();
-                (
-                    self.outlives_mode,
-                    self.resolve_hr_in_wf,
-                    self.no_bound_pair,
-                    self.outlives_log,
-                    self.outlives_log_len,
-                    self.outlives_log_overflow,
-                ) = saved_log;
-                result
+                    let result = self.fn_def_where(where_, params.outlives(), fn_item, node, fn_env);
+                    (self.outlives_mode, self.resolve_hr_in_wf, self.no_bound_pair) = saved;
+                    result?;
+                }
+                Ok(output)
             }
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never
             | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..)
@@ -4458,7 +4382,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         args_tuple: Side<'c>,
         akids: &Kids<'c>,
         want_output: Option<Side<'c>>,
-        input_variance: Variance,
+        callable: Callable<'_>,
     ) -> Result<Option<Side<'c>>, Refused> {
         self.fits(fn_ptr)?;
         let fkids = self.kids_of(fn_ptr)?;
@@ -4466,20 +4390,21 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if n_in != akids.len() {
             return Ok(None);
         }
+        let input_variance = match callable {
+            Callable::Closure => Variance::In,
+            Callable::Item(_) | Callable::Pointer => Variance::Co,
+        };
+        let alloc = self.envs.alloc();
         let saved_log = (
             self.outlives_mode,
             self.resolve_hr_in_wf,
             self.no_bound_pair,
-            self.outlives_log,
-            self.outlives_log_len,
-            self.outlives_log_overflow,
+            core::mem::replace(&mut self.outlives_log, FnEdges::new_in(alloc)),
         );
         let hr_before = self.hr_len;
         let result = (|| -> Result<Option<Side<'c>>, Refused> {
             self.outlives_mode = OutlivesMode::EmitAndRecord;
             self.no_bound_pair = true;
-            self.outlives_log_len = 0;
-            self.outlives_log_overflow = false;
             let mut arest = args_tuple.slots;
             let mut frest = fn_ptr.slots;
             for k in 0..n_in {
@@ -4494,34 +4419,29 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 // Associated-type equality `<F as FnOnce<Args>>::Output == term` is invariant.
                 self.walk_with_binder(fn_out, term, Variance::In, BinderCtx::FnPtr(Variance::Co), 1)?;
             }
-            let e_arg = self.outlives_log;
-            let e_arg_len = self.outlives_log_len;
-
-            let mut fn_existentials = [Origin(0); MOST_BOUND_PAIRS];
-            let mut fn_ex_len = 0usize;
-            if let Some(added) = self.hr.get(hr_before..self.hr_len) {
-                for &(_, o, kind) in added.iter().flatten() {
-                    if kind == Kind::Existential {
-                        if let Some(slot) = fn_existentials.get_mut(fn_ex_len) {
-                            *slot = o;
-                            fn_ex_len += 1;
+            let e_arg = core::mem::replace(&mut self.outlives_log, FnEdges::new_in(alloc));
+            let mut fresh = blaze_own::Vec::new_in(alloc);
+            let fn_existentials = match callable {
+                Callable::Item(origins) => origins,
+                Callable::Pointer | Callable::Closure => {
+                    let added = self.hr.get(hr_before..self.hr_len).ok_or(self.malformed(fn_ptr.ty, Bad::StepBound))?;
+                    for &(_, o, kind) in added.iter().flatten() {
+                        if kind == Kind::Existential {
+                            fresh.try_push(o)
+                                .map_err(|err| self.malformed(fn_ptr.ty, Bad::CallableStorage(err.why)))?;
                         }
                     }
+                    fresh.as_slice()
                 }
-            }
+            };
 
-            // As for FnDef, only the inputs supply assumptions.
+            // Assuming output WF would let a result justify its own bounds.
             self.outlives_mode = OutlivesMode::RecordOnly;
             self.resolve_hr_in_wf = true;
-            self.outlives_log_len = 0;
-            self.outlives_log_overflow = false;
             self.wf(args_tuple, 1)?;
-            let a_goal = self.outlives_log;
-            let a_goal_len = self.outlives_log_len;
+            let a_goal = core::mem::replace(&mut self.outlives_log, FnEdges::new_in(alloc));
 
-            // Collect required implied bounds from `fn_ptr`'s own inputs and output.
-            self.outlives_log_len = 0;
-            self.outlives_log_overflow = false;
+            // Collect required implied bounds from the callable's own inputs and output.
             let mut f_wf_rest = fn_ptr.slots;
             for k in 0..n_in {
                 let (fin, fr) = self.kid(fn_ptr, &fkids, f_wf_rest, k)?;
@@ -4529,28 +4449,16 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 self.wf(fin, 1)?;
             }
             self.wf(fn_out, 1)?;
-            let r_fn = self.outlives_log;
-            let r_fn_len = self.outlives_log_len;
-            let r_fn_overflow = self.outlives_log_overflow;
-
+            let required = core::mem::replace(&mut self.outlives_log, FnEdges::new_in(alloc));
             self.outlives_mode = OutlivesMode::Emit;
-            if r_fn_overflow {
-                let mut f_wf_rest2 = fn_ptr.slots;
-                for k in 0..n_in {
-                    let (fin, fr) = self.kid(fn_ptr, &fkids, f_wf_rest2, k)?;
-                    f_wf_rest2 = fr;
-                    self.wf(fin, 1)?;
-                }
-                self.wf(fn_out, 1)?;
-            } else {
-                self.emit_undischarged_fn_bounds(
-                    r_fn.get(..r_fn_len).ok_or(self.malformed(fn_ptr.ty, Bad::StepBound))?,
-                    fn_existentials.get(..fn_ex_len).ok_or(self.malformed(fn_ptr.ty, Bad::StepBound))?,
-                    e_arg.get(..e_arg_len).ok_or(self.malformed(fn_ptr.ty, Bad::StepBound))?,
-                    a_goal.get(..a_goal_len).ok_or(self.malformed(fn_ptr.ty, Bad::StepBound))?,
-                    input_variance == Variance::In,
-                );
-            }
+            self.emit_undischarged_fn_bounds(
+                fn_ptr.ty,
+                &required,
+                fn_existentials,
+                &e_arg,
+                &a_goal,
+                matches!(callable, Callable::Closure),
+            )?;
             Ok(Some(fn_out))
         })();
         (
@@ -4558,8 +4466,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             self.resolve_hr_in_wf,
             self.no_bound_pair,
             self.outlives_log,
-            self.outlives_log_len,
-            self.outlives_log_overflow,
         ) = saved_log;
         result
     }
@@ -4570,75 +4476,78 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// polluting the enclosing body's global `known` table.
     fn emit_undischarged_fn_bounds(
         &mut self,
-        required: &[(At, At)],
+        node: PTy,
+        required: &FnEdges<A>,
         fn_existentials: &[Origin],
-        e_arg: &[(At, At)],
-        a_goal: &[(At, At)],
+        e_arg: &FnEdges<A>,
+        a_goal: &FnEdges<A>,
         closure: bool,
-    ) {
+    ) -> Result<(), Refused> {
+        if required.is_empty() {
+            return Ok(());
+        }
+        let alloc = self.envs.alloc();
+        let item = self.item;
+        let failed = |cause| Refused::Malformed { item, node, what: Bad::CallableStorage(cause) };
+        let mut incoming = FnEdges::new_in(alloc);
+        let mut goal_incoming = FnEdges::new_in(alloc);
+        for &(upper, lower) in e_arg {
+            incoming.try_insert((lower, upper)).map_err(|err| failed(err.why))?;
+        }
+        if closure {
+            for &(upper, lower) in a_goal {
+                goal_incoming.try_insert((lower, upper)).map_err(|err| failed(err.why))?;
+            }
+        }
+
+        // A reflexive entry marks a source whose search has started. Finish
+        // that search before answering any query, or discard the cache on error.
+        let mut reached = FnEdges::new_in(alloc);
+        let mut work = blaze_own::Vec::new_in(alloc);
+        let mut reaches = |walk: &mut Self, src: At, dst: At| -> Result<bool, Refused> {
+            if reached.try_insert((src, src)).map_err(|err| failed(err.why))? {
+                work.try_push(src).map_err(|err| failed(err.why))?;
+                while let Some(cur) = work.pop() {
+                    let goals = outgoing(a_goal, cur).filter(|&next| !e_arg.contains(&(cur, next)));
+                    for next in outgoing(e_arg, cur).chain(goals) {
+                        walk.step(node, 0)?;
+                        if reached.try_insert((src, next)).map_err(|err| failed(err.why))? {
+                            work.try_push(next).map_err(|err| failed(err.why))?;
+                        }
+                    }
+                }
+            }
+            Ok(reached.contains(&(src, dst)) || reached.contains(&(src, At::Static)))
+        };
+
+        let fresh = |r| matches!(r, At::O(o) if fn_existentials.contains(&o));
         for &(long, short) in required {
-            if Self::reaches_in_graph(long, short, e_arg, a_goal) {
+            if reaches(self, long, short)? {
                 continue;
             }
-            // Supply a real witness instead of assuming an existential can be
-            // enlarged to the meet of its incoming edges. For a fresh lifetime
-            // with a unique upper bound, commit to equality by emitting the
-            // missing reverse edge. Every other requirement on the variable
-            // (including lower bounds and where clauses) sees that choice.
-            let fresh = |r| matches!(r, At::O(o) if fn_existentials.contains(&o));
-            let mut witness = None;
-            if fresh(long) {
-                for &(upper, target) in e_arg {
-                    if target == long && upper != long {
-                        if witness.map_or(false, |prev| prev != upper) {
-                            witness = None;
-                            break;
-                        }
-                        witness = Some(upper);
-                    }
-                }
+            // Commit to equality only for a unique upper bound. All other
+            // requirements on the fresh lifetime see the same choice.
+            let witness = if fresh(long) {
+                let mut uppers = outgoing(&incoming, long);
+                uppers.next().filter(|_| uppers.next().is_none())
             } else if closure && fresh(short) {
-                // A closure may have separate input/output slots for T in
-                // Fn(&'s mut T) -> &'s mut T. Given input: call (goal WF)
-                // and call == short (emitted), output: input suffices.
-                for &(upper, call) in a_goal {
-                    if e_arg.contains(&(call, short)) && e_arg.contains(&(short, call)) {
-                        if witness.map_or(false, |prev| prev != upper) {
-                            witness = None;
-                            break;
-                        }
-                        witness = Some(upper);
-                    }
-                }
-            }
-            // Rewrite only with a path from the chosen witness to the
-            // original target. No required edge participates in this proof.
-            let target = witness.filter(|&u| Self::reaches_in_graph(u, short, e_arg, a_goal)).unwrap_or(short);
+                // Separate closure slots can share a call lifetime through
+                // emitted equality. Only goal WF supplies its upper bound.
+                let mut uppers = outgoing(e_arg, short)
+                    .filter(|&call| e_arg.contains(&(call, short)))
+                    .flat_map(|call| outgoing(&goal_incoming, call));
+                uppers.next().filter(|first| uppers.all(|u| u == *first))
+            } else {
+                None
+            };
+            // No required edge participates in this proof.
+            let target = match witness {
+                Some(u) if reaches(self, u, short)? => u,
+                Some(_) | None => short,
+            };
             self.emit_at_outlives(long, target);
         }
-    }
-
-    /// Reachability uses only emitted edges and the input's local assumptions.
-    /// At most one new vertex per edge, plus the start. Enqueue each once.
-    fn reaches_in_graph(src: At, dst: At, e_arg: &[(At, At)], a_goal: &[(At, At)]) -> bool {
-        let mut queue = [src; 2 * MOST_FN_IMPLIED_EDGES + 1];
-        let mut len = 1;
-        let mut pos = 0;
-        while pos < len {
-            let Some(&cur) = queue.get(pos) else { return false };
-            if cur == dst || cur == At::Static {
-                return true;
-            }
-            pos += 1;
-            for &(u, v) in e_arg.iter().chain(a_goal.iter()) {
-                if u == cur && !queue.iter().take(len).any(|&seen| seen == v) {
-                    let Some(slot) = queue.get_mut(len) else { return false };
-                    *slot = v;
-                    len += 1;
-                }
-            }
-        }
-        false
+        Ok(())
     }
 
     /// Match a subject-first `ExTrait(ct, [c_self, c_args..])` clause against `subject: trait_ref`
@@ -5844,6 +5753,7 @@ fn walker<'w, 'c, 'k: 'c, A: Allocator + Copy>(
     impl_seen: &'w mut ScratchVec<(ItemKey, EnvId), A>,
     item: ItemKey,
 ) -> Walk<'w, 'c, A> {
+    let alloc = envs.alloc();
     Walk {
         types: cx.types,
         sig_types: cx.sig_types,
@@ -5862,9 +5772,7 @@ fn walker<'w, 'c, 'k: 'c, A: Allocator + Copy>(
         outlives_mode: OutlivesMode::Emit,
         resolve_hr_in_wf: false,
         no_bound_pair: false,
-        outlives_log: [(At::Static, At::Static); MOST_FN_IMPLIED_EDGES],
-        outlives_log_len: 0,
-        outlives_log_overflow: false,
+        outlives_log: FnEdges::new_in(alloc),
         nested: 0,
         normalizing: 0,
         erased_norm_depth: 0,

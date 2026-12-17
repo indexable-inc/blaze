@@ -1,6 +1,6 @@
 //! Calls from a generic entry body to its shared monomorphic regions.
 
-use blaze_typeck::typed_body::{Range, StmtKind};
+use blaze_typeck::typed_body::Range;
 use blaze_typeck::{ExprId, PNode, PTy, PTys};
 
 use super::{
@@ -23,7 +23,8 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         exec: &blaze_typeck::CheckedExecBody<'_>,
         sig: &FnSig<'_>,
     ) -> Result<(), BuildError> {
-        if self.subst.args.is_empty()
+        if self.adts.symbolic_air()
+            || self.subst.args.is_empty()
             || subst_has_symbolic_param(self.subst.ground.view(), self.subst.args)
             || !outline_available(self.body, self.checked, sig)
         {
@@ -94,22 +95,6 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let instance = mono_outline_instance(target, self.subst.ground)?;
         let callee = self.direct_callee(instance.item, instance.args, false)?;
         let args = self.commit_operands(mark)?;
-        if dest.is_some() {
-            return self.emit_call_ranges(callee, args, Range { start: args.end, end: args.end }, dest, expr, false);
-        }
-        let span = self.span(expr);
-        let unwind = self.unwind(self.work.0.live.len(), span)?;
-        self.emit(
-            StmtKind::CallPoly {
-                callee,
-                witness_args: Range::EMPTY,
-                using_args: Range::EMPTY,
-                args,
-                dest: None,
-                next: None,
-                unwind,
-            },
-            span,
-        )
+        self.emit_call_ranges(callee, args, Range::EMPTY, dest, expr, false)
     }
 }

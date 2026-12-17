@@ -10,7 +10,7 @@
 //! a scope's variables drop "in reverse order of declaration".
 
 use super::{
-    Alloc, BodyBuf, Global, InferCtx, MAIN, Needs, Outcome, PortableTys, SU32, Stmt, String, Subst, test_adts,
+    Alloc, BodyBuf, Global, MAIN, PortableTys, SU32, Stmt, String, Subst, test_adts,
     TestWorld, U32, UNIT, USIZE, format, g_lit, g_world,
 };
 
@@ -34,11 +34,7 @@ fn two_locals_and_a_call(panic: crate::Panic) -> String {
     stmts.push(Stmt::Expr { expr: call, semi: true });
     let root = b.block(&stmts, None);
     let view = b.view(MAIN, root);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
@@ -144,11 +140,7 @@ fn an_index_out_of_range_drops_the_live_values_when_it_unwinds() {
     let stmts = [Stmt::Let { pat: g, ty: None, init: Some(g1), else_: None }, Stmt::Let { pat: a, ty: None, init: Some(arr), else_: None }];
     let root = b.block(&stmts, Some(ai));
     let view = b.view(MAIN, root);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());

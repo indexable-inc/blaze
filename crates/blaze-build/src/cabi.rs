@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_lir::{Ty, func::{Conv, Ext as LirExt}};
+use blaze_lir::func::{Conv, Ext as LirExt};
 use blaze_typeck::{AdtKind, ItemKey, PNode, PTy};
 
 use crate::BuildError;
@@ -263,7 +263,9 @@ pub(crate) fn pass_of<A: Allocator + Copy>(
         Class::Ignore => Pass::Ignore,
         Class::Int { size: 16, .. } => return Err(refuse("a 128-bit integer (a register pair)")),
         Class::Int { size, signed } => {
-            let ext = match (size < 4, signed) {
+            // Explicit AAPCS leaves the upper register bits unspecified on
+            // both sides of the call, even for a signed narrow integer.
+            let ext = match (size < 4 && conv != Conv::Aapcs, signed) {
                 (true, true) => LirExt::Sext,
                 (true, false) => LirExt::Zext,
                 (false, _) => LirExt::None,
@@ -272,11 +274,7 @@ pub(crate) fn pass_of<A: Allocator + Copy>(
         }
         Class::Float { .. } => scalar(LirExt::None)?,
         Class::Hfa { count, size } => {
-            let ty = match size {
-                4 => Ty::F32,
-                8 => Ty::F64,
-                _ => return Err(refuse("a non-f32/f64 homogeneous float aggregate")),
-            };
+            let ty = Pass::hfa_ty(size).ok_or_else(|| refuse("an invalid homogeneous float member width"))?;
             if !(1..=4).contains(&count)
                 || layout.size != u64::from(count) * u64::from(size)
                 || layout.align < Pass::hfa_elem_align(ty)
@@ -406,7 +404,7 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                 ArgLoc::Direct { at, ext: Ext::None }
             }
             Class::Hfa { count, size } => {
-                if !(1..=4).contains(&count) || !matches!(size, 2 | 4 | 8 | 16) {
+                if !(1..=4).contains(&count) || Pass::hfa_ty(size).is_none() {
                     return Err(CAbiError::InvalidHfa { count, size });
                 }
                 let at = if !on_stack && count <= 8 - s.nsrn {

@@ -2,10 +2,12 @@
 
 use alloc::alloc::Global;
 
+use blaze_lir::{Ty, func::Conv};
 use blaze_own::Alloc;
 use blaze_typeck::{AdtKind, FloatTy, IntTy, PNode, PTy, UintTy};
 
-use super::{ArgLoc, CAbiError, Class, Ext, Place, Platform, RetLoc, assign, class_of, ret};
+use super::{ArgLoc, CAbiError, Class, Ext, Place, Platform, RetLoc, assign, class_of, pass_of, ret};
+use crate::abi::Pass;
 use crate::layout::tests::{F, G, World};
 use crate::layout::{LayoutCx, Layouts, ReprAttrs};
 
@@ -60,6 +62,44 @@ fn repeated_subtrees_count_through_four_and_still_check_late_fields() -> Result<
     let bad = g.adt(union, &[]);
     let outer = g.tuple(&[t, bad]);
     assert!(matches!(class(&w, &mut g, outer), Err(CAbiError::Refused { why: "a union", .. })));
+    Ok(())
+}
+
+#[test]
+fn explicit_aapcs_leaves_narrow_register_bits_unspecified() -> Result<(), crate::BuildError> {
+    let world = World::default();
+    let mut g = G::new();
+    let mut layouts = Layouts::new_in(Global);
+    for (node, ty) in [(U8, Ty::I8), (PNode::Int(IntTy::I16), Ty::I16)] {
+        let scalar = g.n(node);
+        let mut cx = LayoutCx { ground: &mut g.t, facts: &world, scratch: Alloc::global() };
+        assert_eq!(
+            pass_of(&mut layouts, scalar, &mut cx, Global, Conv::Aapcs, None)?,
+            Pass::Scalar { ty, ext: blaze_lir::func::Ext::None, agg: false },
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn all_hfa_widths_reach_the_lir_signature() -> Result<(), crate::BuildError> {
+    let world = World::default();
+    let mut g = G::new();
+    let mut layouts = Layouts::new_in(Global);
+    for (float, ty) in [
+        (FloatTy::F16, Ty::F16), (FloatTy::F32, Ty::F32),
+        (FloatTy::F64, Ty::F64), (FloatTy::F128, Ty::F128),
+    ] {
+        let elem = g.n(PNode::Float(float));
+        let array = g.array(elem, 4);
+        let mut cx = LayoutCx { ground: &mut g.t, facts: &world, scratch: Alloc::global() };
+        let pass = pass_of(&mut layouts, array, &mut cx, Global, Conv::Aapcs, None)?;
+        assert_eq!(pass, Pass::Hfa { ty, count: 4 });
+        let (params, returns) = crate::abi::sig_scratch(&[pass], &[], pass, cx.scratch);
+        let expected = [blaze_lir::builder::Param::of(ty); 4];
+        assert_eq!(params.0.as_slice(), &expected);
+        assert_eq!(returns.0.as_slice(), &expected);
+    }
     Ok(())
 }
 

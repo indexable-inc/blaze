@@ -211,7 +211,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let arity = FactsArity { facts };
         let heads = Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
         let mut cur_ty = out_ty;
-        for _ in 0..4 {
+        // Forwarding pointer impls compose. Bound the walk by the same depth as
+        // the slot counter, including the final trait object at that depth.
+        for _ in 0..=crate::types::MOST_DEPTH {
             match self.head_node(cur_ty, e)? {
                 PNode::Dynamic(preds) => {
                     let Ok(own) = heads.own(cur_ty) else { return Ok(Err(AwaitUnrelated::NoWrittenReturn)) };
@@ -225,8 +227,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         let (pslots, next_rest) = rest.split_at(pc.len());
                         rest = next_rest;
                         let predicate = self.head_node(pred, e)?;
-                        // A subtrait can be the principal. The projection identifies Future::Output.
-                        if let PNode::ExTrait(_, args) = predicate {
+                        // A principal subtrait can have its own parameters. Its
+                        // entire column has already been consumed above. Only
+                        // Future itself must be parameterless after Self.
+                        if let PNode::ExTrait(trait_, args) = predicate
+                            && facts.is_future_trait(trait_)
+                        {
                             if pc != SlotCount::ZERO || !self.head_list(args, e)?.is_empty() {
                                 return Ok(Err(AwaitUnrelated::NoWrittenReturn));
                             }

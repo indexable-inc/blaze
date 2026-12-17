@@ -21,7 +21,7 @@ use blaze_own::cap::Vec;
 use crate::guarded::{Guarded, guard, scratch};
 use blaze_typeck::{AdtKind, PNode, PTy};
 
-use crate::layout::{LayoutCx, Layouts, Variants};
+use crate::layout::{LayoutCx, LayoutId, Layouts, Variants};
 use crate::instance::PtyMap;
 use crate::{Adts, BuildError};
 
@@ -101,7 +101,26 @@ enum Shape {
 struct Variant {
     discriminant: u128,
     fields: usize,
-    inhabited: bool,
+}
+
+impl Variant {
+    // Keep one slot per source variant for downcast indices. An absent or
+    // uninhabited variant can never contribute a discriminant to the switch.
+    fn inhabited<A: Allocator + Copy>(
+        layouts: &Layouts<A>, id: LayoutId, index: u32, fields: usize,
+    ) -> Result<Option<Self>, &'static str> {
+        if let Variants::Single { index: present } = layouts.get(id).variants
+            && index != present
+        {
+            return Ok(None);
+        }
+        let row = layouts.variant(id, index).ok_or("a drop variant without a layout")?;
+        if layouts.get(row).uninhabited {
+            return Ok(None);
+        }
+        let value = layouts.discriminant(id, index).ok_or("a drop variant without a discriminant")?;
+        Ok(Some(Self { discriminant: u128::from_ne_bytes(value.to_ne_bytes()), fields }))
+    }
 }
 
 pub(crate) struct DropAnalysis<A: Allocator> {
@@ -357,19 +376,8 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
             let id = layouts.of(ty, layout_cx).map_err(crate::shims::layout_error)?;
             let start = variants.len();
             for index in 0..members.len() {
-                let inhabited = match layouts.get(id).variants {
-                    Variants::Multiple { .. } => layouts.variant(id, index)
-                        .map_or(false, |variant| !layouts.get(variant).uninhabited),
-                    Variants::Single { index: present } => index == present && !layouts.get(id).uninhabited,
-                };
-                let discriminant = if inhabited {
-                    let value = layouts.discriminant(id, index)
-                        .ok_or_else(|| error("a union variant without a discriminant"))?;
-                    u128::from_ne_bytes(value.to_ne_bytes())
-                } else {
-                    u128::from(index)
-                };
-                with alloc = cx { variants.push(Variant { discriminant, fields: 1, inhabited }); }
+                let variant = Variant::inhabited(layouts, id, index, 1).map_err(error)?;
+                with alloc = cx { variants.push(variant); }
             }
             *shape = Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?));
             continue;
@@ -398,13 +406,9 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                     let start = variants.len();
                     for (index, variant) in adt.variants.iter().enumerate() {
                         let index = u32::try_from(index).map_err(|_| error("enum variant index exceeds u32"))?;
-                        let value = layouts.discriminant(id, index)
-                            .ok_or_else(|| error("an enum variant without a discriminant"))?;
-                        let discriminant = u128::from_ne_bytes(value.to_ne_bytes());
-                        let inhabited = layouts.variant(id, index)
-                            .map_or(false, |variant| !layouts.get(variant).uninhabited);
                         let fields = usize::try_from(variant.fields.len).map_err(|_| error("enum field count exceeds usize"))?;
-                        with alloc = cx { variants.push(Variant { discriminant, fields, inhabited }); }
+                        let variant = Variant::inhabited(layouts, id, index, fields).map_err(error)?;
+                        with alloc = cx { variants.push(variant); }
                     }
                     Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?))
                 }
@@ -579,7 +583,7 @@ struct DropAt<'a, A: Allocator> {
     children: &'a [(FlowPlace, FlowPlace, PlaceId)],
     split: &'a [bool],
     shapes: &'a [Option<Shape>],
-    variants: &'a [Variant],
+    variants: &'a [Option<Variant>],
     #[cfg(test)]
     planted: crate::Planted,
 }
@@ -727,7 +731,8 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                 let mut arms = scratch(Vec::new(), alloc);
                 let mut branch = scratch(Vec::new(), alloc);
                 for (index, variant) in (0..range.len()).zip(variants) {
-                    if !variant.inhabited || variant.fields == 0 {
+                    let Some(variant) = variant else { continue };
+                    if variant.fields == 0 {
                         continue;
                     }
                     let downcast = children.iter().find_map(|&(_, child, original)| {
@@ -921,10 +926,11 @@ impl<'a, 's, A: Allocator + Copy> Projection<'a, 's, A> {
                 what: "AIR columns exceed move analysis bounds",
             });
         }
-        let args = view.locals.get(1..).ok_or_else(|| error("missing return local"))?.iter()
-            .take_while(|decl| matches!(decl.kind, LocalKind::Param(_)))
-            .count();
-        let args = u32::try_from(args).map_err(|_| error("argument count exceeds u32"))?;
+        // Only the argument prefix owes the caller an initialized pointee.
+        // An &out temporary forwards a borrow and is not a flow parameter.
+        let params = view.locals.get(1..).ok_or_else(|| error("missing return local"))?.iter()
+            .take_while(|decl| matches!(decl.kind, LocalKind::Param(_)));
+        let args = u32::try_from(params.clone().count()).map_err(|_| error("argument count exceeds u32"))?;
         let locals = u32::try_from(view.locals.len()).map_err(|_| error("local count exceeds u32"))?;
         let extra = u32::from(coroutine_state.is_some());
         let env_index = locals.checked_add(1).ok_or_else(|| error("scratch local exceeds u32"))?;
@@ -932,9 +938,8 @@ impl<'a, 's, A: Allocator + Copy> Projection<'a, 's, A> {
         let mut builder = FlowBuilder::new_in(count, args, alloc);
         let scratch = builder.local(locals);
         let env_local = coroutine_state.map(|_| builder.local(env_index));
-        for (index, decl) in view.locals.iter().enumerate() {
+        for (index, decl) in (1..=args).zip(params) {
             if matches!(view.tys.get(decl.ty), Some(PortableTy::OutRef(_))) {
-                let index = u32::try_from(index).map_err(|_| error("out parameter exceeds u32"))?;
                 builder.mark_out_param(FlowLocal(index));
             }
         }
@@ -1320,9 +1325,11 @@ impl<'a, 's, A: Allocator + Copy> Projection<'a, 's, A> {
                 let operand = self.operand(on)?;
                 self.builder.assign(self.scratch, operand, span);
                 self.targets.0.clear();
-                with alloc = self.targets.1 { self.targets.0.push(self.target(otherwise)); }
+                let otherwise = self.target(otherwise);
+                with alloc = self.targets.1 { self.targets.0.push(otherwise); }
                 for case in self.view.cases.get(cases.range()).ok_or("invalid switch case range")? {
-                    with alloc = self.targets.1 { self.targets.0.push(self.target(case.target)); }
+                    let target = self.target(case.target);
+                    with alloc = self.targets.1 { self.targets.0.push(target); }
                 }
                 self.builder.switch(self.scratch, &self.targets.0, span);
             }
@@ -1454,6 +1461,7 @@ mod tests {
         with alloc = alloc {
             let mut types = PortableTys::new();
             let int = types.push(PortableTy::I32);
+            let out = types.push(PortableTy::OutRef(int));
             let mut body = AirBodyBuilder::new(types);
             let ret = add_local(&mut body, int, LocalKind::Return);
             let glue = add_local(&mut body, int, LocalKind::Param(0));
@@ -1464,6 +1472,9 @@ mod tests {
             let ctx = Local(ctx_index);
             add_local(&mut body, int, LocalKind::Param(4));
             let sink = add_local(&mut body, int, LocalKind::Temp(0));
+            // Merely reserving a temporary for an &out argument must not
+            // register an out parameter in either projection pass.
+            add_local(&mut body, out, LocalKind::Temp(1));
             let linear_local = body.places[linear.index()].local;
 
             body.cases.push(SwitchCase { value: 0, target: Block(1) });
@@ -1518,9 +1529,10 @@ mod tests {
                 Ok(int) => int,
                 Err(err) => panic!("failed to intern i32: {err:?}"),
             };
+            let Ok(out) = ground.intern(PNode::OutRef(int)) else { panic!("failed to intern &out i32") };
             let mut layout_cx = LayoutCx { ground: &mut ground, facts: &adts, scratch: alloc };
             let analysis = match analyze_with_coroutine(
-                body.as_lowering(), &[int], &mut Layouts::new_in(Global), &mut layout_cx, &adts,
+                body.as_lowering(), &[int, out], &mut Layouts::new_in(Global), &mut layout_cx, &adts,
                 &[linear_local], None, None, &mut PtyMap::new_in(Global), Global,
             ) {
                 Ok(analysis) => analysis,

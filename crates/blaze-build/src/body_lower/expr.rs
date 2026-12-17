@@ -33,6 +33,27 @@ use super::{
 #[path = "fmt.rs"]
 mod fmt;
 
+/// A pointer relocation is a placeholder, never a scalar's bit pattern.
+pub(super) fn scalar_record_bits(
+    record: &dyn crate::data::DataRead, width_bytes: usize,
+) -> Result<Option<u128>, BuildError> {
+    let root = record.alloc(0).ok_or(malformed("a scalar constant without its value"))?;
+    if root.bytes.len() != width_bytes || !root.relocs.is_empty() {
+        return Ok(None);
+    }
+    record.check().map_err(|error| malformed(error.reason()))?;
+    let mut word = [0; 16];
+    word.get_mut(..width_bytes).ok_or(malformed("a scalar constant wider than u128"))?
+        .copy_from_slice(root.bytes);
+    Ok(Some(u128::from_le_bytes(word)))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum UnionRemap {
+    Widen,
+    Residual,
+}
+
 #[derive(Clone, Copy)]
 enum WriteSource {
     Ambient,
@@ -361,7 +382,7 @@ using alloc: Alloc<'a> {
                     self.consume(place)?
                 }
                 AdjustKind::UnionWiden => {
-                    self.lower_union_widen(expr, current, target, span)?
+                    self.remap_union(expr, current, target, span, UnionRemap::Widen)?
                 }
                 AdjustKind::RecordProject => {
                     return Err(self.unsupported(expr, "a structural widening adjustment"));
@@ -383,35 +404,46 @@ using alloc: Alloc<'a> {
         self.consume(dest)
     }
 
-    /// Lower `AdjustKind::UnionWiden` (`SrcUnion` -> `DstUnion`) by remapping each source union
-    /// discriminant to its canonical target union discriminant and copying the active variant's
-    /// payload into the target tagged-union slot.
-    fn lower_union_widen(
+    /// Widening must cover every input tag. A narrowed catch-all only covers
+    /// the tags left by preceding arms, which can have gaps in the source.
+    pub(super) fn remap_union(
         &mut self,
         expr: ExprId,
         current: Operand,
         target: AirTy,
         span: Span,
+        mode: UnionRemap,
     ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
         let src_ty = self.operand_type(current)?;
         if src_ty == target {
             return Ok(current);
         }
         let PNode::Union(src_list) = self.node(src_ty)? else {
-            return Err(malformed("a union widening whose source type is not a structural union"));
+            return Err(malformed("a non-union source for union remapping"));
         };
         let PNode::Union(dst_list) = self.node(target)? else {
-            return Err(malformed("a union widening whose target type is not a structural union"));
+            return Err(malformed("a non-union destination for union remapping"));
         };
         let ground = self.subst.ground.view();
         let src_members = ground.list(src_list)
             .map_err(BuildError::Erasure)?;
         let dst_members = ground.list(dst_list)
             .map_err(BuildError::Erasure)?;
-        let mut remap = super::scratch(CapVec::with_capacity(src_members.len()), alloc);
+        // Grounding preserves variant order, not PTy index order. Index the
+        // destination slice directly so its row numbers remain the ABI tags.
+        let scratch_error = |cause| BuildError::AirBody(blaze_typeck::typed_body::BodyError::Scratch(cause));
+        let destinations = IndexSlots::try_for_slice(dst_members, alloc, |ty| u64::from(ty.0))
+            .map_err(scratch_error)?;
+        let mut remap = super::scratch(
+            CapVec::try_with_capacity(src_members.len().min(dst_members.len())).map_err(scratch_error)?,
+            alloc,
+        );
         let mut identity = src_members.len() == dst_members.len();
         for (src_idx, &member) in src_members.iter().enumerate() {
-            let Some(dst_idx) = dst_members.iter().position(|&dm| dm == member) else {
+            let Some(dst_idx) = destinations.find_by(dst_members, u64::from(member.0), |&dm| dm == member) else {
+                if matches!(mode, UnionRemap::Residual) {
+                    continue;
+                }
                 return Err(malformed(
                     "a union widening whose source member is absent from the target union",
                 ));
@@ -419,7 +451,10 @@ using alloc: Alloc<'a> {
             let src_idx = ix(src_idx)?;
             let dst_idx = ix(dst_idx)?;
             identity &= src_idx == dst_idx;
-            remap.push((src_idx, dst_idx, member));
+            remap.try_push((src_idx, dst_idx, member)).map_err(|r| scratch_error(r.why))?;
+        }
+        if matches!(mode, UnionRemap::Residual) && remap.len() != dst_members.len() {
+            return Err(malformed("a residual union with members absent from the scrutinee"));
         }
         if remap.is_empty() {
             self.emit(StmtKind::Unreachable, span)?;
@@ -428,9 +463,10 @@ using alloc: Alloc<'a> {
         if identity {
             return Ok(current);
         }
+        let single_source = src_members.len() == 1;
         let src_place = self.to_place(current, expr)?;
         let dest = self.temp(target, expr)?;
-        if let &[(src_idx, dst_idx, member_pty)] = remap.as_slice() {
+        if single_source && let &[(src_idx, dst_idx, member_pty)] = remap.as_slice() {
             let member_ty = self.air_type(member_pty)?;
             if matches!(self.node(member_ty)?, PNode::Never) {
                 self.emit(StmtKind::Unreachable, span)?;
@@ -455,17 +491,17 @@ using alloc: Alloc<'a> {
         let case_start = ix(self.air.0.cases.len())?;
         for &(src_idx, _, _) in remap.iter() {
             let block = self.block(BlockKind::Normal)?;
-            self.air.0.cases.push(SwitchCase {
+            self.air.0.cases.try_push(SwitchCase {
                 value: u128::from(src_idx),
                 target: block,
-            });
+            }).map_err(|r| scratch_error(r.why))?;
         }
         let cases = Range { start: case_start, end: ix(self.air.0.cases.len())? };
         self.emit(StmtKind::SwitchInt { on: Operand::Copy(tag), cases, otherwise }, span)?;
-        for &(src_idx, dst_idx, member_pty) in remap.iter() {
+        for (case, &(src_idx, dst_idx, member_pty)) in remap.iter().enumerate() {
             let block = self.air.0.cases.get(cases.range())
-                .and_then(|cases| cases.get(idx(src_idx)))
-                .ok_or(malformed("a missing union widening case"))?.target;
+                .and_then(|cases| cases.get(case))
+                .ok_or(malformed("a missing union remapping case"))?.target;
             self.begin(block)?;
             let member_ty = self.air_type(member_pty)?;
             if matches!(self.node(member_ty)?, PNode::Never) {
@@ -849,18 +885,12 @@ using alloc: Alloc<'a> {
                 return Ok(None);
             };
             let Some(record) = record else { return Ok(None) };
-            let Some(root) = record.alloc(0) else { return Ok(None) };
-            if record.allocs() != 1 || !root.relocs.is_empty()
-                || u64::try_from(root.bytes.len()) != Ok(PTR_BYTES)
-            {
+            if record.allocs() != 1 {
                 return Ok(None);
             }
-            record.check().map_err(|error| malformed(error.reason()))?;
-            let mut word = [0; 16];
-            word.get_mut(..root.bytes.len())
-                .ok_or(malformed("an array index constant wider than u128"))?
-                .copy_from_slice(root.bytes);
-            u128::from_le_bytes(word)
+            let width = usize::try_from(PTR_BYTES).map_err(|_| malformed("an invalid pointer width"))?;
+            let Some(bits) = scalar_record_bits(record, width)? else { return Ok(None) };
+            bits
         };
         // Portable array lengths and the build target's usize are 64 bits.
         // Check the full scalar before narrowing either AIR projection field.
@@ -1140,6 +1170,15 @@ using alloc: Alloc<'a> {
                 let ty = self.adjusted_type(callee)?;
                 let node = self.node(ty)?;
                 if let PNode::FnDef(item, args) = node {
+                    // The type determines the target, but computing the function
+                    // item can still run code or check a place (e.g. table[i]()).
+                    let value = self.unadjusted_parens(callee)?;
+                    if !matches!(self.expr(value)?, Expr::Path(_)) || !self.adjustments(value).is_empty() {
+                        self.discard(value)?;
+                        if self.current.is_none() {
+                            return Ok(());
+                        }
+                    }
                     match checked {
                         Some((resolved, written)) if !through_fn_trait => {
                             Some((resolved, self.ground_args(written)?))
@@ -2087,7 +2126,9 @@ using alloc: Alloc<'a> {
                 self.call(expr, Some(dest), None, Some(receiver), args)
             }
             Expr::Unary { op, operand } => {
-                let literal_negation = matches!(self.expr(operand)?, Expr::Lit(Lit::Int(_)));
+                // Rust permits the minimum signed literal even with parentheses
+                // between the minus and its magnitude, e.g. -(128i8).
+                let literal_negation = matches!(self.expr(self.unadjusted_parens(operand)?)?, Expr::Lit(Lit::Int(_)));
                 let operand = self.operand(operand)?;
                 if let Some((item, args)) = self.callee_of(expr)? {
                     let args = self.ground_args(args)?;
@@ -3174,10 +3215,10 @@ using alloc: Alloc<'a> {
     }
 
     fn const_arg_kind(&self, arg: PTy) -> Result<ConstKind, BuildError> {
-        let node = self.subst.ground.view().node(arg);
-        if let Ok(PNode::ConstValue { bits, .. }) = node {
+        let node = self.subst.ground.view().node(arg).map_err(BuildError::Erasure)?;
+        if let PNode::ConstValue { bits, .. } = node {
             Ok(ConstKind::Scalar { bits })
-        } else if let Ok(PNode::ConstParam(index)) = node {
+        } else if let PNode::ConstParam(index) = node {
             Ok(ConstKind::Param(index))
         } else {
             Err(malformed("an AIR const argument without a value or parameter"))
@@ -4536,14 +4577,18 @@ mod record_multi_spread_tests {
             assert!(has_4_field_agg, "merged record literal must emit a 4-field Tuple aggregate");
         }
 
-        // Case 2: `.{ ..mk_a(), ..mk_full() }` where 0 fields win from `mk_a()` — `mk_a()` must
-        // STILL be evaluated exactly once before `mk_full()`.
+        // Even a fully overridden spread must run before the side effect
+        // in the second callee expression: `.{ ..mk_a(), ..{ mk_b(); mk_full }() }`.
         {
             let mut b = Bb::new();
             let p_a = b.path(&["mk_a"]);
             let call_a = b.call(p_a, &[]);
+            let p_b = b.path(&["mk_b"]);
+            let call_b = b.call(p_b, &[]);
+            let effect = b.semi(call_b);
             let p_full = b.path(&["mk_full"]);
-            let call_full = b.call(p_full, &[]);
+            let callee = b.block(&[effect], Some(p_full));
+            let call_full = b.call(callee, &[]);
             let spreads_tuple = b.tuple(&[call_a, call_full]);
             let rec = b.record_lit(&[], false);
             let root = b.block(&[], Some(rec));
@@ -4590,8 +4635,8 @@ mod record_multi_spread_tests {
                 None
             });
             assert!(
-                call_order.eq([mk_a, mk_full]),
-                "even when all fields of an earlier spread are overridden, it must evaluate once before later spreads"
+                call_order.eq([mk_a, mk_b, mk_full]),
+                "evaluate overridden spreads and direct callee effects exactly once in order"
             );
         }
     }

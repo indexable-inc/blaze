@@ -2,7 +2,7 @@
 //! (`.{ ..a, ..b }` and `.{ ..a, ..b, x: ... }`).
 
 use blaze_typeck::fixture::{Bb, Fx};
-use blaze_typeck::{Expr, ItemKey, Name, StructBase};
+use blaze_typeck::{Expr, ExprId, ItemKey, Name, StructBase};
 use std::string::String;
 use std::vec::Vec;
 
@@ -10,7 +10,7 @@ use crate::lower::{AdtFacts, CalleeFacts, Facts, Plant, Refusal};
 use super::region_fixture::{Decls, FnHead, run};
 
 struct MoveWorld {
-    non_copy: ItemKey,
+    non_copy: Option<ItemKey>,
 }
 
 impl crate::lower::LowerFacts for MoveWorld {}
@@ -36,7 +36,7 @@ impl Facts for MoveWorld {
     fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::lower::FieldLead> { None }
     fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::lower::FieldRegion]> { None }
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
-        if k == self.non_copy {
+        if Some(k) == self.non_copy {
             Some(AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false })
         } else {
             None
@@ -51,6 +51,31 @@ impl Facts for MoveWorld {
     fn drop_args(&self, _: ItemKey) -> Option<&[bool]> { Some(&[]) }
     fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> { Some(&[]) }
     fn param_copy(&self, _: u32) -> bool { false }
+}
+
+struct SpreadExprs {
+    root: ExprId,
+    record: ExprId,
+    spreads: ExprId,
+}
+
+/// Keep the spread tuple and the schema marker together. Preserve the schemas
+/// of ordinary record literals already present in the body.
+fn run_spread(
+    fx: &Fx, decls: &Decls, world: MoveWorld, b: &mut Bb, owner: ItemKey,
+    exprs: SpreadExprs,
+) -> Result<Vec<String>, Refusal> {
+    let SpreadExprs { root, record, spreads } = exprs;
+    let Some(Expr::Record { base, .. }) = b.exprs.get_mut(record.ix()) else {
+        panic!("expected a record literal");
+    };
+    *base = StructBase::Expr(spreads);
+    let mut view = b.view(owner, root);
+    let mut schemas = view.record_expr_schemas.to_vec();
+    schemas.push((record, blaze_typeck::zir::MULTI_SPREAD_RECORD_SCHEMA));
+    schemas.sort_by_key(|&(id, _)| id);
+    view.record_expr_schemas = &schemas;
+    run(fx, &view, &world, decls, Plant::None).map(|r| r.lines)
 }
 
 fn run_multi_spread_case(use_field_after: &str, override_x: bool) -> Result<Vec<String>, Refusal> {
@@ -95,17 +120,8 @@ fn run_multi_spread_case(use_field_after: &str, override_x: bool) -> Result<Vec<
     let s_take = b.semi(call_take);
     let root = b.block(&[s_let, s_take], None);
 
-    let mut view = b.view(f, root);
-    let mut exprs = view.exprs.to_vec();
-    let Expr::Record { fields, .. } = exprs[rec.ix()] else {
-        panic!("expected Expr::Record");
-    };
-    exprs[rec.ix()] = Expr::Record { fields, base: StructBase::Expr(spreads_tuple) };
-    view.exprs = &exprs;
-    let schemas = [(rec, blaze_typeck::zir::MULTI_SPREAD_RECORD_SCHEMA)];
-    view.record_expr_schemas = &schemas;
-
-    run(&fx, &view, &MoveWorld { non_copy: nc_adt }, &decls, Plant::None).map(|r| r.lines)
+    let exprs = SpreadExprs { root, record: rec, spreads: spreads_tuple };
+    run_spread(&fx, &decls, MoveWorld { non_copy: Some(nc_adt) }, &mut b, f, exprs)
 }
 
 #[test]
@@ -116,7 +132,7 @@ fn multi_spread_partial_moves_only_winning_fields_and_keeps_overridden_fields_li
 
     // NEGATIVE CONTROL (rule 23): `a.x` WAS taken by `.{ ..a, ..b }`, so reusing `a.x` must error.
     let moved = crate::must_ok(run_multi_spread_case("x", false), "borrow check runs");
-    assert!(!moved.is_empty(), "winning moved field `a.x` must be rejected on reuse");
+    assert!(moved.iter().any(|line| line.starts_with("move UseOfMoved ")), "winning moved field `a.x` must be rejected on reuse");
 
     // POSITIVE: when explicit `x: mk_nc()` also overrides `a.x`, `a.x` is not moved either.
     let explicit_override = crate::must_ok(run_multi_spread_case("x", true), "borrow check runs");
@@ -168,24 +184,13 @@ fn multi_spread_preserves_lifetimes_when_spread_order_differs_from_canonical_fie
         let rec = b.record_lit(&[], false);
         let root = b.block(&[s_local, s_a], Some(rec));
 
-        let mut view = b.view(f_dangle, root);
-        let mut exprs = view.exprs.to_vec();
-        let Expr::Record { fields, .. } = exprs[rec.ix()] else {
-            panic!("expected Expr::Record");
-        };
-        exprs[rec.ix()] = Expr::Record { fields, base: StructBase::Expr(spreads_tuple) };
-        view.exprs = &exprs;
-        let mut schemas = view.record_expr_schemas.to_vec();
-        schemas.push((rec, blaze_typeck::zir::MULTI_SPREAD_RECORD_SCHEMA));
-        schemas.sort_by_key(|&(id, _)| id);
-        view.record_expr_schemas = &schemas;
-
+        let exprs = SpreadExprs { root, record: rec, spreads: spreads_tuple };
         let diags = crate::must_ok(
-            run(&fx, &view, &MoveWorld { non_copy: ItemKey(9999) }, &decls, Plant::None),
+            run_spread(&fx, &decls, MoveWorld { non_copy: None }, &mut b, f_dangle, exprs),
             "borrow check runs",
-        ).lines;
+        );
         assert!(
-            !diags.is_empty(),
+            diags.iter().any(|line| line.starts_with("borrow Invalidated ")),
             "returning multi-spread `.{{ ..local_a, ..b }}` with a borrowed local in reversed field `z` must fail borrowck"
         );
     }
@@ -201,20 +206,11 @@ fn multi_spread_preserves_lifetimes_when_spread_order_differs_from_canonical_fie
         let rec = b.record_lit(&[], false);
         let root = b.block(&[], Some(rec));
 
-        let mut view = b.view(f_ok, root);
-        let mut exprs = view.exprs.to_vec();
-        let Expr::Record { fields, .. } = exprs[rec.ix()] else {
-            panic!("expected Expr::Record");
-        };
-        exprs[rec.ix()] = Expr::Record { fields, base: StructBase::Expr(spreads_tuple) };
-        view.exprs = &exprs;
-        let schemas = [(rec, blaze_typeck::zir::MULTI_SPREAD_RECORD_SCHEMA)];
-        view.record_expr_schemas = &schemas;
-
+        let exprs = SpreadExprs { root, record: rec, spreads: spreads_tuple };
         let diags = crate::must_ok(
-            run(&fx, &view, &MoveWorld { non_copy: ItemKey(9999) }, &decls, Plant::None),
+            run_spread(&fx, &decls, MoveWorld { non_copy: None }, &mut b, f_ok, exprs),
             "borrow check runs",
-        ).lines;
+        );
         assert!(diags.is_empty(), "returning multi-spread with input lifetime `'0` must pass: {diags:?}");
     }
 }

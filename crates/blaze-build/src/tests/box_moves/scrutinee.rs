@@ -21,7 +21,7 @@
 
 use super::super::{
     Alloc, Arm, BinOp, BindAnn, BodyBuf, Built, CtorKind, DROPPED, DROP_IN_PLACE, Expr, ExprId, FieldInit,
-    FieldPat, G_DROP, Global, InferCtx, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PatId,
+    FieldPat, G_DROP, Global, ItemKey, List, MAIN, Mutbl, Name, PNode, Pat, PatId,
     PortableTys, Stmt, Subst, T, test_adts, TestWorld, build_instance, calls_of, fixture_ok, g_lit, host_g_drop,
     run_native_with,
 };
@@ -752,11 +752,7 @@ fn a_temporary_box_scrutinee_negative_controls_and_unwind() {
         let root = b.block(&[Stmt::Expr { expr: iff, semi: true }], None);
         let mut ground = PortableTys::new_in(Alloc::global());
         let view = b.view(MAIN, root);
-        let mut cx = InferCtx::new_in(Alloc::global());
-        let checked = match blaze_typeck::check(&view, &uw, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let checked = crate::tests::checked_fixture(&view, &uw, Alloc::global());
         assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
         let Some(sig) = uw.sig(MAIN) else { panic!("a signature") };
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };

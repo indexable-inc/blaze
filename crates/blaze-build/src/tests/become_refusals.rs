@@ -3,7 +3,7 @@
 //! as a call and a return (which keeps the caller's frame across the call).
 
 use super::{
-    BodyBuf, BuildError, Built, Expr, ExprId, Global, I32, InferCtx, ItemKey, MAIN, Needs, Outcome, PNode,
+    BodyBuf, BuildError, Built, Expr, ExprId, Global, I32, ItemKey, MAIN, PNode,
     PortableTys, Subst, test_adts, TestWorld, U32, UintTy, fixture_ok,
 };
 use crate::BecomeRefusal;
@@ -12,11 +12,7 @@ use crate::BecomeRefusal;
 fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Global>, BuildError> {
     let heap = blaze_own::testing::heap().alloc();
     let view = b.view(MAIN, root);
-    let mut cx = InferCtx::new_in(heap);
-    let mut checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(heap), heap) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let mut checked = crate::tests::checked_fixture(&view, w, heap);
     let unexpected: alloc::vec::Vec<_> = checked
         .diags
         .iter()

@@ -2,8 +2,8 @@
 //! Those needing drop are destroyed in reverse order, with a drop flag under a branch.
 
 use super::{
-    Alloc, Arm, BinOp, BodyBuf, DROPPED, DROP_IN_PLACE, Edition, Expr, ExprId, G_DROP, Global, I32, InferCtx,
-    ItemKey, List, MAIN, Mutbl, Needs, Outcome, PNode, Pat, PatId, PortableTys, Scrut, Stmt, Subst, test_adts,
+    Alloc, Arm, BinOp, BodyBuf, DROPPED, DROP_IN_PLACE, Edition, Expr, ExprId, G_DROP, Global, I32,
+    ItemKey, List, MAIN, Mutbl, PNode, Pat, PatId, PortableTys, Scrut, Stmt, Subst, test_adts,
     TestWorld, UNIT, Val, build, build_instance, g_drops, g_lit, g_world, host_address, host_g_drop, match_world,
     one, run_native_with, scrut_value, variant_pat,
 };
@@ -159,11 +159,7 @@ fn borrowed_temporaries_drop_at_their_statements_end_in_reverse() {
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(Alloc::global());
-        let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
         let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
         let Ok(ty) = ground.intern(g) else { panic!("intern") };
         let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
@@ -313,11 +309,7 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(Alloc::global());
-        let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
         let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
         let Ok(ty) = ground.intern(g) else { panic!("intern") };
         let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };

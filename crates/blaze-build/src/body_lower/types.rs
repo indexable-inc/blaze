@@ -88,16 +88,13 @@ using alloc: Alloc<'a> {
             PNode::Slice(ty) => PortableTy::Slice(self.convert_type(ty, depth)?),
             PNode::Array(ty, len) => {
                 let elem = self.convert_type(ty, depth)?;
-                let length = self.subst.ground.view().node(len);
-                if let Ok(PNode::ConstValue { bits, .. }) = length {
-                    PortableTy::Array(
-                        elem,
-                        u64::try_from(bits).map_err(|_| malformed("array length past u64"))?,
-                    )
-                } else if matches!(length, Ok(PNode::ConstParam(_))) {
+                let tys = self.subst.ground.view();
+                if let Some(length) = crate::drop_facts::array_length(tys, len).map_err(BuildError::Erasure)? {
+                    PortableTy::Array(elem, length)
+                } else if matches!(tys.node(len).map_err(BuildError::Erasure)?, PNode::ConstParam(_)) {
                     PortableTy::ArrayGeneric(elem, self.convert_type(len, depth)?)
                 } else {
-                    return Err(malformed("an AIR array length without a value or parameter"));
+                    return Err(malformed("an AIR array length without a usize value or parameter"));
                 }
             }
             PNode::Pat(ty, list) => PortableTy::Pattern {
@@ -245,7 +242,8 @@ using alloc: Alloc<'a> {
                     self.air.0.tys.push(*ty);
                 }
                 PendingType::Const { ty, ground } => {
-                    let Ok(PNode::ConstValue { bits, .. }) = self.subst.ground.view().node(*ground) else {
+                    let PNode::ConstValue { bits, .. } =
+                        self.subst.ground.view().node(*ground).map_err(BuildError::Erasure)? else {
                         return Err(malformed("AIR const bits"));
                     };
                     self.air.0.tys.push_const(*ty, bits);

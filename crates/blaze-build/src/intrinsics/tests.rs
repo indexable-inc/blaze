@@ -374,6 +374,45 @@ fn reads_writes_offsets_and_transmutes_go_through_memory() {
     assert_eq!(error.to_string(), "intrinsic `transmute`: a transmute between types of different sizes (rustc's E0512)");
 }
 
+#[test]
+fn volatile_overaligned_pointer_pair_preserves_both_pointers_on_32_bit_targets() {
+    assert_eq!(
+        super::Pieces::of(8, 3, 4),
+        Some(super::Pieces { ty: Ty::PTR, int: Ty::I32, width: 4, align: 2, count: 2 }),
+    );
+}
+
+#[test]
+fn volatile_piece_width_matches_the_access_type() {
+    for bytes in [4u8, 8] {
+        for align in 0..=3 {
+            let Some(piece) = super::Pieces::of(16, align, bytes) else { panic!("small aggregate") };
+            assert_eq!(u64::from(piece.ty.bits(u32::from(bytes) * 8)), piece.width * 8);
+            assert_eq!(piece.width * piece.count, 16);
+        }
+    }
+}
+
+#[test]
+fn pointer_float_transmutes_use_integer_addresses() {
+    let mut env = Env::new();
+    let float = env.g.n(PNode::Float(blaze_typeck::FloatTy::F64));
+    let ptr = env.g.n(PNode::Ptr(blaze_typeck::Mutbl::Not, float));
+    let f = func(&[Ty::PTR], &[Ty::PTR], |b, args| {
+        let &[mut value] = args else { panic!("one pointer argument") };
+        for (from, to) in [(ptr, float), (float, ptr)] {
+            let call = Call {
+                which: Which::Transmute,
+                generics: &[GenericArg::Ty(from), GenericArg::Ty(to)],
+                args: &[Arg::Scalar(value)], ret: to, site: None,
+            };
+            value = scalar(env.built(b, &call));
+        }
+        vec![value]
+    });
+    assert_eq!(ops(&f).iter().filter(|(op, _)| *op == Op::Bitcast).count(), 2);
+}
+
 /// `copy`, `copy_nonoverlapping` and `write_bytes` are bulk operations of `count * size`
 /// bytes; `offset` promises in-bounds; `ptr_offset_from` divides exactly.
 #[test]
@@ -595,6 +634,38 @@ fn caller_location_is_a_row_of_source_positions() {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let c = Call { which: Which::CallerLocation, generics: &[], args: &[], ret: bad_r, site: Some((Site::Here(site), bad_ty)) };
     assert_eq!(rejected(env.call(&mut b, &c)).to_string(), "intrinsic `caller_location`: `Location` without its fields (filename, line, col)");
+}
+
+#[test]
+fn caller_location_uses_target_words_and_preserves_long_paths() {
+    use blaze_lir::func::DataId;
+    let mut env = Env::new();
+    env.ls = Layouts::with_ptr_bytes_in(4, Global);
+    let loc = env.w.strukt(1, &[F::RawP(0), F::Leaf(U32), F::Leaf(U32)], ReprAttrs::RUST);
+    let str_ = env.g.n(PNode::Str);
+    let loc_ty = env.g.adt(loc, &[str_]);
+    let ret = env.g.r(loc_ty);
+    let file = "src/".repeat(80);
+    let site = crate::CallerSite { file: &file, item: blaze_typeck::ItemKey(9), offset: 30 };
+    let mut b = Builder::<Global, Full>::new_in(32, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let call = Call {
+        which: Which::CallerLocation, generics: &[], args: &[], ret,
+        site: Some((Site::Here(site), loc_ty)),
+    };
+    let value = scalar(env.built(&mut b, &call));
+    b.ret(&[value]);
+    let Ok(f) = b.finish_checked() else { panic!("invalid 32-bit caller location") };
+    let view = f.view();
+    assert_eq!(view.data_bytes_of(DataId(0)).strip_suffix(&[0]), Some(file.as_bytes()));
+    let row = view.data_bytes_of(DataId(1));
+    assert_eq!(row.len(), 16);
+    let [reloc] = view.data_relocs_of(DataId(1)) else { panic!("filename address") };
+    let Ok(offset) = usize::try_from(reloc.offset) else { panic!("filename offset") };
+    assert_eq!(row.get(offset + 4..offset + 8), Some(320u32.to_le_bytes().as_slice()));
 }
 
 /// `three_way_compare`: "Does a three-way comparison between the two arguments, which must be
@@ -1111,8 +1182,8 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
 /// `va_arg` on a System V AMD64 `va_list` (psABI §3.5.7), run by the evaluator: INTEGER-class
 /// values come from the register save area while `gp_offset` leaves room, SSE-class ones while
 /// `fp_offset` does, everything else from `overflow_arg_area`, and an exhausted offset stays
-/// where it is. A 16-byte value's overflow read aligns the pointer by its address (`Expose`),
-/// which the evaluator does not give a slot, so the 8-byte paths are what it runs here.
+/// where it is. The evaluator gives slots no numeric address, so this case avoids the
+/// address calculation needed to align a 16-byte overflow read.
 #[test]
 fn va_arg_reads_a_sysv64_va_list_across_registers_and_overflow() {
     use blaze_typeck::FloatTy;
@@ -1206,6 +1277,14 @@ fn sysv64_va_arg_i128_can_start_in_an_odd_gp_slot() {
         Err(err) => panic!("compute layout: {err:?}"),
     };
     let layout = *env.ls.get(id);
+    let mut narrow = Builder::<Global, Full>::new_in(32, Global);
+    let entry = narrow.create_block(BlockKind::Normal);
+    narrow.begin(entry);
+    let cursor = narrow.null();
+    assert!(matches!(
+        super::va_arg(&mut narrow, cursor, layout, VaListAbi::SysV64),
+        Err(IntrinsicError::Unsupported { which: Which::VaArg, .. }),
+    ));
     let bits = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
     let f = func(&[], &[Ty::I128, Ty::I32], |b, _| {
         let area_slot = b.slot(176, 4, SlotKind::Temp);

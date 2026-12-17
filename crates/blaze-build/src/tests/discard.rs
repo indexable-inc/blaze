@@ -5,7 +5,7 @@
 //! statements, which the build refused with "`_` (`_ = e` is not built yet)".
 
 use super::{
-    Alloc, BodyBuf, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, InferCtx, MAIN, Needs, Outcome, PNode,
+    Alloc, BodyBuf, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, MAIN, PNode,
     PortableTys, Stmt, String, Subst, test_adts, TestWorld, UNIT, build_instance, g_lit, g_world, host_g_drop,
     run_native_with,
 };
@@ -26,11 +26,7 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, g: PNode) -> Result<Vec<i3
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(Alloc::global());
-        let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let checked = crate::tests::checked_fixture(&view, w, Alloc::global());
         let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
         let Ok(ty) = ground.intern(g) else { panic!("intern") };
         let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };

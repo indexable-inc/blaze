@@ -6,7 +6,7 @@ mod coroutine_tests;
 mod drop_facts_tests;
 mod escapes_tests;
 mod record_multi_spread_tests;
-mod region_fixture;
+pub(super) mod region_fixture;
 mod storage_end_tests;
 mod test_support;
 mod text_reader_ban_tests;

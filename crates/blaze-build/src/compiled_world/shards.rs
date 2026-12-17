@@ -449,6 +449,7 @@ fn encode_shard<A: Allocator + Copy>(
 pub struct ShardSetBuilder<'a, A: Allocator + Copy> {
     alloc: Erased<A>,
     items: CapVec<ShardItem<'a>>,
+    failure: Option<AllocFailure>,
 }
 
 impl<A: Allocator + Copy> Drop for ShardSetBuilder<'_, A> {
@@ -461,17 +462,24 @@ impl<A: Allocator + Copy> Drop for ShardSetBuilder<'_, A> {
 
 impl<'a, A: Allocator + Copy> ShardSetBuilder<'a, A> {
     pub fn new_in(alloc: A) -> Self {
-        Self { alloc: Erased::new(alloc), items: CapVec::new() }
+        Self { alloc: Erased::new(alloc), items: CapVec::new(), failure: None }
     }
 
     /// Payloads are borrowed until finish. The digest must commit to the item's contents.
+    /// The first allocation refusal closes the builder and is returned by finish.
     pub fn push_item(&mut self, key: ItemKey, content_hash: u128, payload: &'a [u8]) {
-        with alloc = self.alloc.handle() {
-            self.items.push(ShardItem { key, content_hash, payload });
+        if self.failure.is_none() {
+            let item = ShardItem { key, content_hash, payload };
+            if let Err(refused) = with alloc = self.alloc.handle() { self.items.try_push(item) } {
+                self.failure = Some(refused.why);
+            }
         }
     }
 
     pub fn finish(mut self) -> Result<ShardSet<A>, ShardError> {
+        if let Some(error) = self.failure {
+            return Err(allocation(error));
+        }
         let alloc = *self.alloc.inner();
         let count = shard_count_for_items(self.items.len());
         let capacity = usize::try_from(count).map_err(|_| ShardError::Overflow)?;
@@ -826,8 +834,8 @@ impl<A: Allocator + Copy> ShardManifest<A> {
         };
         let mut plan = ShardDelta::new_in(*self.alloc.inner());
         if old != hash {
-            plan.changed_items.push(key);
-            plan.dirty_shards.push(shard_index_for_key(key, self.shard_count));
+            push_delta(&mut plan.changed_items, key)?;
+            push_delta(&mut plan.dirty_shards, shard_index_for_key(key, self.shard_count))?;
         }
         Ok(plan)
     }
@@ -853,21 +861,21 @@ impl<A: Allocator + Copy> ShardManifest<A> {
             next.insert(key, hash)?;
             match self.hash(key)? {
                 Some(old) if old == hash => continue,
-                Some(_) => plan.changed_items.push(key),
-                None => plan.added_items.push(key),
+                Some(_) => push_delta(&mut plan.changed_items, key)?,
+                None => push_delta(&mut plan.added_items, key)?,
             }
             mark_dirty(key)?;
         }
         for entry in self.indices.iter().flat_map(|index| index.entries.iter()) {
             let Some((key, _)) = *entry else { continue };
             if next.entries.get(next.slot(key)?).ok_or(ShardError::Overflow)?.is_none() {
-                plan.removed_items.push(key);
+                push_delta(&mut plan.removed_items, key)?;
                 mark_dirty(key)?;
             }
         }
         for (id, &changed) in (0..self.shard_count).zip(dirty.iter()) {
             if changed {
-                plan.dirty_shards.push(ShardId(id));
+                push_delta(&mut plan.dirty_shards, ShardId(id))?;
             }
         }
         plan.added_items.sort_unstable();
@@ -875,6 +883,40 @@ impl<A: Allocator + Copy> ShardManifest<A> {
         plan.removed_items.sort_unstable();
         Ok(plan)
     }
+}
+
+// Public delta columns use allocator-parameterized Vec. Grow only on edits,
+// with an exact request so a refusal reports the actual allocation layout.
+fn push_delta<T, A: Allocator>(column: &mut Vec<T, A>, value: T) -> Result<(), ShardError> {
+    if column.len() == column.capacity() {
+        let additional = column.len().max(1);
+        let count = column.len().checked_add(additional).ok_or(ShardError::Overflow)?;
+        column.try_reserve_exact(additional)
+            .map_err(|_| ShardError::Frame(super::reserve_failure::<T>(count, "shard delta")))?;
+    }
+    column.push(value);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn shard_build_and_delta_planning_propagate_allocation_refusals() {
+    use alloc::alloc::Global;
+
+    let result = blaze_own::testing::every_failure(&Global, |alloc| {
+        let mut builder = ShardSetBuilder::new_in(alloc);
+        builder.push_item(ItemKey(1), 1, b"changed");
+        builder.push_item(ItemKey(2), 2, b"removed");
+        let set = builder.finish()?;
+        let manifest = set.manifest();
+        let single = manifest.single_edit(ItemKey(1), 3)?;
+        assert_eq!(single.changed_items.as_slice(), &[ItemKey(1)]);
+        let delta = manifest.diff(&[(ItemKey(1), 3), (ItemKey(3), 4), (ItemKey(4), 5)])?;
+        assert_eq!(delta.added_items.as_slice(), &[ItemKey(3), ItemKey(4)]);
+        assert_eq!(delta.removed_items.as_slice(), &[ItemKey(2)]);
+        Ok::<(), ShardError>(())
+    });
+    assert!(matches!(result, Ok(events) if events > 0), "{result:?}");
 }
 
 /// All outputs are sorted and duplicate-free, independent of submission order.

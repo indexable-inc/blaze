@@ -2583,11 +2583,16 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
     let lin = TokFacts { tok };
     let heap = blaze_own::testing::heap().alloc();
 
-    let build_and_patch = |b: &mut Bb, owner: ItemKey, root: ExprId, brk: ExprId, val: ExprId, blk: ExprId| {
-        let base_view = b.view(owner, root);
-        let mut exprs = fixture_copy(base_view.exprs);
-        exprs[brk.ix()] = Expr::Break { value: Some(val), target: blk };
-        exprs
+    let break_block = |b: &mut Bb, value: ExprId| {
+        let brk = b.break_(ExprId(0));
+        let stmt = b.semi(brk);
+        let target = b.block(&[stmt], None);
+        let Some(Expr::Break { value: slot, target: dest }) = b.exprs.get_mut(brk.ix()) else {
+            panic!("expected a break expression");
+        };
+        *slot = Some(value);
+        *dest = target;
+        target
     };
 
     // 1. NEGATIVE (borrowck UAM): `let x = 'blk: { break 'blk s; }; consume_tok(x); consume_tok(s);`
@@ -2595,9 +2600,7 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
         let mut b = Bb::new();
         let s = b.param("s");
         let s_brk = b.local(s);
-        let brk = b.break_(ExprId(0));
-        let st_brk = b.semi(brk);
-        let blk = b.block(&[st_brk], None);
+        let blk = break_block(&mut b, s_brk);
         let x = b.bind("x");
         let st_let = b.let_(x, None, blk);
         let f1 = b.path(&["consume_tok"]);
@@ -2609,9 +2612,7 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
         let c2 = b.call(f2, &[ls]);
         let st2 = b.semi(c2);
         let root = b.block(&[st_let, st1, st2], None);
-        let exprs = build_and_patch(&mut b, f_uam, root, brk, s_brk, blk);
-        let mut view = b.view(f_uam, root);
-        view.exprs = exprs.as_slice();
+        let view = b.view(f_uam, root);
         let run = crate::must_ok(super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None), "lowered");
         assert!(
             run.lines.iter().any(|l| l.contains("UseOfMoved")),
@@ -2625,15 +2626,11 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
         let mut b = Bb::new();
         let s = b.param("tok");
         let s_brk = b.local(s);
-        let brk = b.break_(ExprId(0));
-        let st_brk = b.semi(brk);
-        let blk = b.block(&[st_brk], None);
+        let blk = break_block(&mut b, s_brk);
         let x = b.bind("x");
         let st_let = b.let_(x, None, blk);
         let root = b.block(&[st_let], None);
-        let exprs = build_and_patch(&mut b, f_leak, root, brk, s_brk, blk);
-        let mut view = b.view(f_leak, root);
-        view.exprs = exprs.as_slice();
+        let view = b.view(f_leak, root);
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
@@ -2651,9 +2648,7 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
         let mut b = Bb::new();
         let s = b.param("tok");
         let s_brk = b.local(s);
-        let brk = b.break_(ExprId(0));
-        let st_brk = b.semi(brk);
-        let blk = b.block(&[st_brk], None);
+        let blk = break_block(&mut b, s_brk);
         let x = b.bind("x");
         let st_let = b.let_(x, None, blk);
         let f1 = b.path(&["consume_tok"]);
@@ -2661,9 +2656,7 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
         let c1 = b.call(f1, &[lx]);
         let st1 = b.semi(c1);
         let root = b.block(&[st_let, st1], None);
-        let exprs = build_and_patch(&mut b, f_ok, root, brk, s_brk, blk);
-        let mut view = b.view(f_ok, root);
-        view.exprs = exprs.as_slice();
+        let view = b.view(f_ok, root);
         let run = crate::must_ok(super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None), "lowered");
         assert!(run.lines.is_empty(), "clean move through tail-less labeled block must pass borrowck: {:?}", run.lines);
         let mut ck = checked(&fx, &view);

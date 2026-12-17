@@ -679,12 +679,11 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             self.push_local_origin(l, o, &live_mask, k);
         }
         self.live_mask_scratch = live_mask;
-        self.set_local(l, t, start, n);
         let identity = match l {
             Local(0) => crate::lower::Identity::Return,
             a => crate::lower::Identity::Arg(a.0),
         };
-        self.name_local(l, identity);
+        self.set_local(l, t, start, n, identity);
         Ok(())
     }
 }
@@ -4275,8 +4274,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
 
     /// A DIRECT call of the closure value laid at `cp` (`t` its type; its first `skip`
     /// positions the reference `call_done` made to it), with `args` and result `dest`
-    /// (callee_value.rs): each argument's positions related both ways with its input's
-    /// signature positions, the result's with the output's. An owner position is the value's
+    /// (callee_value.rs): relate the signature to the call using its fn pointer variance.
+    /// Inputs reverse direction, while outputs flow into the destination. An owner position is the value's
     /// own; a binder variable is one fresh origin per call; a universal region of its own
     /// relates nothing (the body proved what it returns for every choice of it).
     pub(crate) fn closure_call_sig(&mut self, t: PTy, cp: Place, skip: u32, args: &[Val], dest: Place, e: ExprId) -> Result<(), Refusal> {
@@ -4310,36 +4309,35 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }
         let base = end - nsig;
         let mut vars = BTreeMap::new_in(self.alloc);
-        let mut shared = false;
+        let mut variances = ScratchVec::new_in(self.alloc);
+        self.position_variances(TyD::of(sig), &mut variances, e)?;
+        if variances.len() != slots.len() {
+            return self.refuse(Form::Malformed, e);
+        }
         let mut at = 0usize;
-        for i in 0..=args.len() {
-            let (place, n) = if i < args.len() {
-                let n = to_usize(self.npos(inputs[i], e)?);
-                match args[i].at {
-                    At::Place(p) => (Some(p), n),
-                    At::Const => (None, n),
-                }
-            } else {
-                (Some(dest), to_usize(self.npos(output, e)?))
-            };
+        let arguments = inputs.iter().copied().zip(args.iter().map(|arg| arg.at));
+        for (i, (ty, operand)) in arguments.chain(core::iter::once((output, At::Place(dest)))).enumerate() {
+            let n = to_usize(self.npos(ty, e)?);
             let Some(next) = at.checked_add(n) else { return self.refuse(Form::Bound, e) };
             let Some(part) = slots.get(at..next) else { return self.refuse(Form::Malformed, e) };
-            let binds = part.iter().any(|s| !matches!(s, SigSlot::Late(None)));
-            if let (Some(p), true) = (place, binds) {
+            let binds = part.iter().any(|s| matches!(s, SigSlot::Owner(_) | SigSlot::Static | SigSlot::Late(Some(_))));
+            if let (At::Place(p), true) = (operand, binds) {
                 let s = self.info(p);
-                if !s.exact || to_usize(s.len) != n || s.start.checked_add(s.len).map_or(true, |end| to_usize(end) > self.origs.len()) {
+                if !s.exact || to_usize(s.len) != n {
                     return self.refuse(Form::ClosureCallUnaligned { arg: to_u32(i) }, e);
                 }
-                for (j, &slot) in part.iter().enumerate() {
+                let range = self.origin_range(s.start, n, e)?;
+                let Some(vs) = variances.get(at..next) else { return self.refuse(Form::Malformed, e) };
+                for ((&slot, &variance), index) in part.iter().zip(vs).zip(range) {
                     let target = match slot {
-                        SigSlot::Owner(k) if k < nsig => self.origs[to_usize(base + k)],
+                        SigSlot::Owner(k) if k < nsig => {
+                            let Some(&o) = self.origs.get(to_usize(base + k)) else { return self.refuse(Form::Malformed, e) };
+                            o
+                        }
                         SigSlot::Owner(_) => return self.refuse(Form::Malformed, e),
                         SigSlot::Static => self.universal(Region::Static),
                         SigSlot::Late(Some(v)) => match vars.get(&v) {
-                            Some(&o) => {
-                                shared = true;
-                                o
-                            }
+                            Some(&o) => o,
                             None => {
                                 let o = self.b.origin(false);
                                 vars.insert(v, o);
@@ -4348,20 +4346,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         },
                         SigSlot::Late(None) | SigSlot::InnerBound(..) => continue,
                     };
-                    let here = self.origs[to_usize(s.start + to_u32(j))];
-                    self.b.subset(here, target);
-                    self.b.subset(target, here);
+                    let Some(&here) = self.origs.get(index) else { return self.refuse(Form::Malformed, e) };
+                    self.relate_one(target, here, variance);
                 }
             }
             at = next;
         }
         if at != slots.len() {
             return self.refuse(Form::Malformed, e);
-        }
-        // A binder variable tied both ways to two or more positions makes them equal; Rust's
-        // call relates each argument into it and it into the result, one way: noted.
-        if shared {
-            self.coarse_step(Form::Unified { why: crate::lower::Unified::ClosureCallSig }, e);
         }
         Ok(())
     }
@@ -4799,24 +4791,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// A wrapper can hide a closure whose owner regions are needed by its body.
     /// Such a wrapper needs the selected impl's clauses at an object coercion.
     pub(crate) fn needs_closure_sig_tie(&self, t: PTy, e: ExprId) -> Result<bool, Refusal> {
-        let mut stack: ScratchVec<PTy, A> = ScratchVec::new_in(self.alloc);
-        stack.push(t);
-        let mut steps = 0u32;
+        let mut stack = super::TypeWalk::new(t, self.alloc, super::range_of(self.body, e));
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             match self.node(t, e)? {
                 PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
                     if self.sig_needs(to_usize(ordinal), e)? {
                         return Ok(true);
                     }
                 }
-                PNode::Ref(_, i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => stack.push(i),
-                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => stack.extend_from_slice(self.list(l, e)?),
+                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => {
+                    stack.push(i)?;
+                }
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => {
+                    let kids = self.list(l, e)?;
+                    stack.extend(kids)?;
+                }
                 PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
-                | PNode::Never | PNode::OutRef(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                | PNode::Never | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
                 | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
                 | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
                 | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)

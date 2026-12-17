@@ -385,8 +385,10 @@ mod await_cases {
         OpaqueOtherOutput,
         OtherProjection,
         Job,
+        GenericJob,
         OrdinaryWrapper,
         PinnedBox,
+        NestedBox,
     }
 
     // Keep the erased output type identical in all cases. The object's own lifetime
@@ -396,7 +398,7 @@ mod await_cases {
         let future = fx.tr("Future", 1, Default::default(), &["Output"]);
         let self_ty = fx.param(0);
         let bound = fx.bound(future, &[self_ty]);
-        let job = fx.tr("Job", 1, std::vec![bound], &[]);
+        let job = fx.tr("Job", if matches!(head, Head::GenericJob) { 2 } else { 1 }, std::vec![bound], &[]);
         let other = fx.tr("Other", 1, Default::default(), &["Output"]);
         let pin = fx.strukt("Pin", 1, &[]);
         let owned_box = fx.strukt("Box", 1, &[]);
@@ -420,10 +422,12 @@ mod await_cases {
                 decls.opaque_clause(key, 1, 0, 0, clause, &[P0, Region::Static]);
                 (opaque, &[P0])
             }
-            Head::OtherProjection | Head::Job | Head::OrdinaryWrapper | Head::PinnedBox => {
-                let principal = if matches!(head, Head::Job) { job } else { future };
+            Head::OtherProjection | Head::Job | Head::GenericJob | Head::OrdinaryWrapper | Head::PinnedBox | Head::NestedBox => {
+                let principal = if matches!(head, Head::Job | Head::GenericJob) { job } else { future };
                 let trait_ = if matches!(head, Head::OtherProjection) { other } else { future };
-                let tr = fx.ty(PNode::ExTrait(principal, List::EMPTY));
+                // dyn Job<&'0 u8, Output = &'static u8> + '0
+                let args = if matches!(head, Head::GenericJob) { fx.list(&[term]) } else { List::EMPTY };
+                let tr = fx.ty(PNode::ExTrait(principal, args));
                 let proj = fx.ty(PNode::ExProj { trait_, name, args: List::EMPTY, term });
                 let preds = fx.list(&[tr, proj]);
                 let object = fx.ty(PNode::Dynamic(preds));
@@ -431,9 +435,20 @@ mod await_cases {
                     fx.adt(wrapper, &[object])
                 } else {
                     let boxed = fx.adt(owned_box, &[object]);
-                    fx.adt(pin, &[boxed])
+                    let pinned = fx.adt(pin, &[boxed]);
+                    if matches!(head, Head::NestedBox) {
+                        let outer = fx.adt(owned_box, &[pinned]);
+                        fx.adt(pin, &[outer])
+                    } else {
+                        pinned
+                    }
                 };
-                (ty, &[P0, Region::Static])
+                let slots: &[Region] = if matches!(head, Head::GenericJob) {
+                    &[P0, P0, Region::Static]
+                } else {
+                    &[P0, Region::Static]
+                };
+                (ty, slots)
             }
         };
         let open = fx.func("open", 0, &[], ty, Default::default());
@@ -462,12 +477,14 @@ mod await_cases {
     fn dynamic_output_checks_the_projection_even_for_a_future_subtrait() {
         assert_eq!(output(Head::OtherProjection), Err(AwaitUnrelated::NoWrittenReturn));
         assert_eq!(output(Head::Job), Ok(std::vec![Region::Static]));
+        assert_eq!(output(Head::GenericJob), Ok(std::vec![Region::Static]));
     }
 
     #[test]
     fn dynamic_output_peels_only_known_pointer_wrappers() {
         assert_eq!(output(Head::OrdinaryWrapper), Err(AwaitUnrelated::NoWrittenReturn));
         assert_eq!(output(Head::PinnedBox), Ok(std::vec![Region::Static]));
+        assert_eq!(output(Head::NestedBox), Ok(std::vec![Region::Static]));
     }
 }
 

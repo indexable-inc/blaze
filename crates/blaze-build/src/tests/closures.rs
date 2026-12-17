@@ -280,11 +280,7 @@ fn run_progs(w: &World, progs: &[Prog<'_>]) -> (u64, usize) {
     gb.param("p");
     let groot = gb.block(&[], None);
     let gview = gb.view(w.dip, groot);
-    let mut gty = InferCtx::new_in(blaze_own::testing::heap().alloc());
-    let gchecked = match blaze_typeck::check(&gview, &w.fx, &mut gty, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
-    };
+    let gchecked = crate::tests::checked_fixture(&gview, &w.fx, blaze_own::testing::heap().alloc());
     let mut todo: StdVec<(ItemKey, List)> = main.refs.iter().map(|r| (r.item, r.args)).collect();
     // An instance is built once per KEY (instance.rs `instance_key`, as the store names it), not
     // per argument list: two instances whose keys collide would share one body here too.
@@ -1494,11 +1490,7 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
         let ret = lit(&mut b, &mut lits, 0);
         let root = b.block(&[s_decl, s_use], Some(ret));
         let view = b.view(w.main, root);
-        let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("check failed: {:?}", other.err()),
-        };
+        let checked = crate::tests::checked_fixture(&view, &w.fx, blaze_own::testing::heap().alloc());
         assert!(checked.diags.is_empty());
         // Reorder statements so `let y = x;` precedes `let x = 5;`.
         let Expr::Block { stmts, .. } = b.exprs[root.ix()] else { panic!("block") };
@@ -1532,11 +1524,7 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
         let call = b.call(fe, &[]);
         let root = b.block(&[sf], Some(call));
         let view = b.view(w.main, root);
-        let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("check failed: {:?}", other.err()),
-        };
+        let checked = crate::tests::checked_fixture(&view, &w.fx, blaze_own::testing::heap().alloc());
         assert!(checked.diags.is_empty());
         let mut table = PortableTys::new_in(blaze_own::testing::heap().alloc());
         let (kind, csig, env) = fixture_ok(
@@ -1573,11 +1561,7 @@ fn malformed_local_before_binding_and_uncaptured_non_zst_read_still_fail() {
         let call = b.call(fe, &[]);
         let root = b.block(&[s_outer, sf], Some(call));
         let view = b.view(w.main, root);
-        let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
-        let mut checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("check failed: {:?}", other.err()),
-        };
+        let mut checked = crate::tests::checked_fixture(&view, &w.fx, blaze_own::testing::heap().alloc());
         assert!(checked.diags.is_empty());
         // Strip captures so `outer` is uncaptured while read by value inside the closure.
         checked.captures.clear();

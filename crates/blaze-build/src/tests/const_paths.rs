@@ -9,10 +9,9 @@
 //! `io::Error::from_raw_os_error` reaches one).
 
 use super::{
-    Alloc, BinOp, BodyBuf, DataAlloc, DataRecord, Expr, Global, Instance, ItemKey, List, MAIN, Name, PNode,
-    PortableTys, TestWorld, U32, build, build_instance, fixture_ok, one,
+    Alloc, BinOp, BodyBuf, Expr, ItemKey, MAIN, Name, PNode, PortableTys, TestWorld, U32,
+    build, build_instance, fixture_ok, function_constant, one,
 };
-use crate::data::{DataReloc, DataTarget};
 
 /// `fn main<const N: u32>() -> u32 { N + 1 }` at `N = 41` returns 42 and at `N = 6` returns 7:
 /// the path `N` is the instance's argument. Before the `Def::TyParam` arm the build refused it
@@ -53,25 +52,7 @@ fn a_const_parameter_is_the_instances_argument() {
 /// Prints: `test tests::const_paths::a_constants_fn_pointer_is_a_reference_of_the_function ... ok`
 #[test]
 fn a_constants_fn_pointer_is_a_reference_of_the_function() {
-    let mut w = TestWorld::new();
-    let u32_ = w.ty(U32);
-    let io = fixture_ok(w.types.intern_list(&[u32_]), "a list interns");
-    let fn_ptr = PNode::FnPtr(io, blaze_typeck::FnPtrHeader::RUST);
-    w.func(1, "main", &[], fn_ptr);
-    w.func(40, "seven", &[], U32);
-    w.func(41, "F", &[], fn_ptr);
-    let key = crate::InstanceKey(blaze_ids::ContentId::of("test fn", b"seven"));
-    let mut bytes = Vec::new_in(Global);
-    bytes.extend_from_slice(&[0u8; 8]);
-    let mut relocs = Vec::new_in(Global);
-    relocs.push(DataReloc { offset: 0, target: DataTarget::Fn(key) });
-    let mut allocs = Vec::new_in(Global);
-    allocs.push(DataAlloc { bytes, align: 3, mutable: false, relocs });
-    w.consts.push((ItemKey(41), Some(DataRecord { allocs })));
-    let seven = Instance { item: ItemKey(40), args: List::EMPTY };
-    with alloc = blaze_own::testing::heap().alloc() {
-        w.const_fns.0.push((key, seven));
-    }
+    let (mut w, seven, _) = function_constant();
     let mut b = BodyBuf::new();
     let f = b.path("F");
     let root = b.e(Expr::Path(f));

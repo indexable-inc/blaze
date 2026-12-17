@@ -659,15 +659,22 @@ pub struct VwtEnumTag {
 }
 
 impl VwtEnumTag {
-    fn spec_fits(self) -> bool {
-        let (bytes, start) = match self.spec {
-            SinglePayloadTagSpec::Direct { tag_bytes } => (tag_bytes, 0),
-            SinglePayloadTagSpec::Pointer { start, .. } => (self.ptr_bytes, u128::from(start)),
-            SinglePayloadTagSpec::Niche { prim_bytes, start, .. } => (prim_bytes, start),
+    fn check_spec(self) -> Result<(), BuildError> {
+        let (offset, bytes, start) = match self.spec {
+            SinglePayloadTagSpec::Direct { tag_bytes } => (0, tag_bytes, 0),
+            SinglePayloadTagSpec::Pointer { offset, start } => (offset, self.ptr_bytes, u128::from(start)),
+            SinglePayloadTagSpec::Niche { offset, prim_bytes, start } => (offset, prim_bytes, start),
         };
-        matches!(self.ptr_bytes, 4 | 8)
+        if matches!(self.ptr_bytes, 4 | 8)
             && matches!(bytes, 1 | 2 | 4 | 8 | 16)
+            // The complete access, including the high half of a u128, must fit.
+            && crate::layout::fits_object(self.ptr_bytes, u64::from(offset) + u64::from(bytes))
             && start <= crate::layout::mask(u32::from(bytes) * 8)
+        {
+            Ok(())
+        } else {
+            Err(BuildError::Malformed { what: "a witness enum tag does not fit its target width" })
+        }
     }
 
     fn identity(self) -> (u64, u128) {
@@ -686,6 +693,7 @@ impl VwtEnumTag {
     }
 
     fn instance(self, ground: &mut PortableTys<'_>) -> Result<Instance, BuildError> {
+        self.check_spec()?;
         let full = |_| BuildError::Malformed { what: "the ground table is full" };
         let (kind, start) = self.identity();
         let ty = ground.intern(PNode::Uint(UintTy::U128)).map_err(full)?;
@@ -700,8 +708,13 @@ impl VwtEnumTag {
             return None;
         }
         let [kind, start] = ground.list(instance.args).ok()? else { return None };
-        let PNode::ConstValue { bits: kind, .. } = ground.node(*kind).ok()? else { return None };
-        let PNode::ConstValue { bits: start, .. } = ground.node(*start).ok()? else { return None };
+        // Only the pair of u128 constants emitted by instance() has this identity.
+        let word = |arg| {
+            let PNode::ConstValue { ty, bits } = ground.node(arg).ok()? else { return None };
+            (ground.node(ty).ok()? == PNode::Uint(UintTy::U128)).then_some(bits)
+        };
+        let kind = word(*kind)?;
+        let start = word(*start)?;
         let bytes = u8::try_from((kind >> 8) & 0xff).ok()?;
         let ptr_bytes = if kind & 8 != 0 { 4 } else { DEFAULT_PTR_BYTES };
         let spec = if (kind & 4) != 0 {
@@ -712,7 +725,7 @@ impl VwtEnumTag {
             SinglePayloadTagSpec::Direct { tag_bytes: bytes }
         };
         let tag = Self { is_store: kind & 1 != 0, ptr_bytes, spec };
-        (tag.spec_fits() && tag.identity() == (u64::try_from(kind).ok()?, start)).then_some(tag)
+        (tag.check_spec().is_ok() && tag.identity() == (u64::try_from(kind).ok()?, start)).then_some(tag)
     }
 
     /// Stable independently of the caller that first reached the witness table.
@@ -726,9 +739,7 @@ impl VwtEnumTag {
     /// Build a tag leaf as a verified LIR function.
     pub fn build<A: Allocator + Copy>(self, alloc: A) -> Result<Built<A>, BuildError> {
         // The caller can replace the public spec after decoding.
-        if !self.spec_fits() {
-            return Err(BuildError::Malformed { what: "a witness enum tag does not fit its target width" });
-        }
+        self.check_spec()?;
         let mut b = Builder::<A, Full>::new_in(u32::from(self.ptr_bytes) * 8, alloc);
         let addr = Param::of(Ty::PTR);
         let variant = Param::of(Ty::I32);

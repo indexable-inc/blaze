@@ -3,8 +3,8 @@
 //! natively, the drops compared.
 
 use super::{
-    Alloc, Arm, BinOp, BindAnn, BodyBuf, CtorKind, Expr, Global, InferCtx, ItemKey, List, MAIN, Name, Needs,
-    Outcome, PNode, Pat, PortableTys, Stmt, Subst, test_adts, TestWorld, UNIT, build_instance, g_lit, g_world,
+    Alloc, Arm, BinOp, BindAnn, BodyBuf, CtorKind, Expr, Global, ItemKey, List, MAIN, Name,
+    PNode, Pat, PortableTys, Stmt, Subst, test_adts, TestWorld, UNIT, build_instance, g_lit, g_world,
     variant_pat,
 };
 #[cfg(target_arch = "aarch64")]
@@ -99,11 +99,7 @@ fn a_field_moved_out_then_assigned_drops_by_its_bit() {
             }
             let groot = gb.block(&[], None);
             let view = gb.view(DROP_IN_PLACE, groot);
-            let mut cx = InferCtx::new_in(Alloc::global());
-            let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-                Ok(Outcome::Done(c)) => c,
-                other => panic!("the check did not finish: {:?}", other.err()),
-            };
+            let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
             let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
             let Ok(ty) = ground.intern(g) else { panic!("intern") };
             let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
@@ -214,11 +210,7 @@ fn whole_local_scrutinee_bound_in_or_pattern_drops_once() {
             }
             let groot = gb.block(&[], None);
             let view = gb.view(DROP_IN_PLACE, groot);
-            let mut cx = InferCtx::new_in(Alloc::global());
-            let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-                Ok(Outcome::Done(c)) => c,
-                other => panic!("the check did not finish: {:?}", other.err()),
-            };
+            let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
             let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
             let Ok(g_ty) = ground.intern(g) else { panic!("intern g") };
             let Ok(g_args) = ground.intern_list(&[g_ty]) else { panic!("intern g args") };
@@ -308,11 +300,7 @@ fn whole_local_scrutinee_or_pattern_unwind_verifies_with_flag_guard() {
     ];
     let root = b.block(&stmts, None);
     let view = b.view(MAIN, root);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());

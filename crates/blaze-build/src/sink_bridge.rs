@@ -1016,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_sink_rejects_unsupported_vector_memory_and_conversions() {
+    fn cold_sink_checks_vector_memory_and_conversion_widths() {
         use blaze_lir::builder::MemAttrs;
         use blaze_lir::ty::Scalar;
 
@@ -1032,13 +1032,16 @@ mod tests {
         enum Case { Load, Store, Convert(Op) }
 
         for (op, ty, eligible) in [
-            (Case::Load, narrow, false),
+            // Partial vectors use integer memory operations. Packed masks
+            // and vectors wider than a NEON register require materialization.
+            (Case::Load, narrow, true),
             (Case::Load, lanes, true),
+            (Case::Load, wide, false),
             (Case::Store, lanes, true),
             (Case::Store, vector(Scalar::I1), false),
             (Case::Convert(Op::Sext), wide, false),
             (Case::Convert(Op::Zext), wide, false),
-            (Case::Convert(Op::Trunc), narrow, false),
+            (Case::Convert(Op::Trunc), narrow, true),
             (Case::Convert(Op::Sext), Ty::I128, true),
             (Case::Convert(Op::Zext), Ty::I128, true),
             (Case::Convert(Op::Trunc), Ty::I1, true),
@@ -1048,7 +1051,7 @@ mod tests {
             let signature = builder.sig(Conv::C, Variadic::No, &[], &[]);
             builder.set_signature(signature);
             let block = builder.create_block(BlockKind::Normal);
-            let slot = builder.slot(16, 4, SlotKind::Temp);
+            let slot = builder.slot(32, 4, SlotKind::Temp);
             builder.begin(block);
             let ptr = builder.slot_addr(slot);
             let attrs = MemAttrs::default();
@@ -1072,7 +1075,19 @@ mod tests {
             }
             builder.ret(&[]);
             let selection = fixture_ok(builder.finish_sink(), "verify vector fixture");
-            assert_eq!(matches!(selection, ColdSelection::Direct(..)), eligible, "{op:?} {ty:?}");
+            let direct = match selection {
+                ColdSelection::Direct(_, selected) => {
+                    fixture_ok(selected, "emit admitted operation");
+                    true
+                }
+                ColdSelection::Materialized(lir) => {
+                    assert!(!super::is_verified_lir_direct_eligible(
+                        lir.verified(), Some(MACHINE.os), opts.internal_fast, alloc,
+                    ), "replay admitted rejected {op:?} {ty:?}");
+                    false
+                }
+            };
+            assert_eq!(direct, eligible, "{op:?} {ty:?}");
         }
     }
 

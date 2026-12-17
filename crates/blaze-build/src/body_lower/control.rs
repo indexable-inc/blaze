@@ -8,7 +8,7 @@ use blaze_own::{Alloc, blaze_int::Cast, cap::Vec};
 use super::{Guarded, guard, scratch};
 use blaze_typeck::{
     AdtKind, BinOp as RustBin, Def, Expr, ExprId, FloatTy, List, Lit, Mutbl, Name, PNode, Pat,
-    PatId, Stmt, StmtId, UintTy,
+    PatId, Stmt, StmtId, UintTy, UnionPat,
 };
 
 use super::{
@@ -17,9 +17,9 @@ use super::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BindPhase {
+enum BindPhase<'g> {
     Immediate,
-    Guard,
+    Guard { expr: ExprId, aliases: &'g [(Name, PatId)] },
     Commit,
     Existing,
 }
@@ -786,10 +786,8 @@ using alloc: Alloc<'a> {
                 let fail = if more { self.block(BlockKind::Normal)? } else { arm_fail };
                 self.test_pattern(arm.pat, scrutinee, fail, expr, &choice)?;
                 if let Some(guard) = arm.guard {
-                    self.bind_pattern_phase(arm.pat, scrutinee, BindPhase::Guard, &choice)?;
-                    if !choice.is_empty() {
-                        self.alias_bindings(arm.pat, &bindings.0, &choice)?;
-                    }
+                    let phase = BindPhase::Guard { expr: guard, aliases: &bindings.0 };
+                    self.bind_pattern_phase(arm.pat, scrutinee, phase, &choice)?;
                     #[cfg(test)]
                     let guard_fail = if self.adts.planted() == crate::Planted::GuardToNextArm {
                         arm_fail
@@ -972,11 +970,16 @@ using alloc: Alloc<'a> {
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         if !all.is_empty() {
             for &(name, pat) in self.pattern_bindings(root, Some(choice))?.0.iter() {
-                let place = self.binding(pat)?;
-                for &(_, alias) in all.iter().filter(|row| row.0 == name) {
-                    self.bind(alias, place)?;
-                }
+                self.alias_binding(name, pat, all)?;
             }
+        }
+        Ok(())
+    }
+
+    fn alias_binding(&mut self, name: Name, pat: PatId, all: &[(Name, PatId)]) -> Result<(), BuildError> {
+        let place = self.binding(pat)?;
+        for &(_, alias) in all.iter().filter(|row| row.0 == name) {
+            self.bind(alias, place)?;
         }
         Ok(())
     }
@@ -1038,8 +1041,37 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    fn pattern_base(&mut self, pat: PatId, mut source: PlaceId) -> Result<PlaceId, BuildError>
+    fn pattern_base(
+        &mut self, pat: PatId, mut source: PlaceId, test: Option<(ExprId, Block)>,
+    ) -> Result<PlaceId, BuildError>
 using alloc: Alloc<'a> {
+        if let Some(kind) = self.checked.union_pat_of(pat) {
+            while let Some(inner) = self.pattern_pointee(self.place_row(source)?.ty)? {
+                let inner = self.air_type(inner)?;
+                source = self.project(source, Proj::Deref, inner)?;
+            }
+            let ty = self.place_row(source)?.ty;
+            if !matches!(self.node(ty)?, PNode::Union(_)) {
+                return Err(malformed("a checked union pattern on a non-union place"));
+            }
+            // The test must dominate payload reads, including subpatterns
+            // and guard loans. Binding reuses the same checked projection.
+            if let UnionPat::Variant(variant) = kind {
+                let member = self.field_type(ty, variant, 0)?;
+                if let Some((expr, fail)) = test {
+                    let span = self.pat_span(pat);
+                    let tag_ty = self.new_type(PNode::Uint(UintTy::Usize))?;
+                    let tag = self.temp(tag_ty, expr)?;
+                    self.assign(tag, Value::Discriminant(source), span)?;
+                    let expected = self.constant(tag_ty, ConstKind::Scalar { bits: u128::from(variant) })?;
+                    let matched = self.test_value(expr, BinOp::Eq, Operand::Copy(tag), expected)?;
+                    self.test_switch(matched, 0, fail, span)?;
+                }
+                let down = self.project(source, Proj::Downcast(variant), ty)?;
+                return self.project(down, Proj::Field(0), member);
+            }
+            return Ok(source);
+        }
         let peel = match self.pat(pat)? {
             Pat::Tuple { .. }
             | Pat::TupleStruct { .. }
@@ -1109,22 +1141,63 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
+    // A guard may refer to the representative of another or-pattern alternative.
+    // Walk only the guard, since the arm body commonly reads a deferred binding.
+    fn guard_reads_binding(
+        &self, root: ExprId, name: Name, aliases: &[(Name, PatId)],
+    ) -> Result<bool, BuildError> using alloc: Alloc<'a> {
+        let mut pending = scratch(Vec::new(), alloc);
+        let mut seen = guard(blaze_own::cap::BTreeSet::new(), alloc);
+        let scratch_error = |cause| BuildError::AirBody(blaze_typeck::typed_body::BodyError::Scratch(cause));
+        pending.try_push(root).map_err(|r| scratch_error(r.why))?;
+        while let Some(id) = pending.pop() {
+            if !seen.0.try_insert(id).map_err(|r| scratch_error(r.why))? {
+                continue;
+            }
+            let expr = self.expr(id)?;
+            let mut enqueue = |child| with alloc = alloc {
+                pending.try_push(child).map_err(|r| scratch_error(r.why))
+            };
+            if let Expr::Local(local) = expr {
+                if aliases.contains(&(name, local)) {
+                    return Ok(true);
+                }
+            } else if let Expr::Asm { operands, .. } = expr {
+                let rows = self.body.asm_operands.get(list_range(operands)?)
+                    .ok_or(malformed("AIR assembly operands"))?;
+                for row in rows {
+                    enqueue(row.expr)?;
+                    if let Some(out) = row.out_expr {
+                        enqueue(out)?;
+                    }
+                }
+            } else {
+                crate::mono_outline::visit_expr_children(self.body, expr, enqueue)?;
+            }
+        }
+        Ok(false)
+    }
+
     fn bind_pattern_phase(
         &mut self,
         pat: PatId,
         source: PlaceId,
-        phase: BindPhase,
+        phase: BindPhase<'_>,
         choice: &[Choice],
     ) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
-        let source = self.pattern_base(pat, source)?;
+        let source = self.pattern_base(pat, source, None)?;
         let span = self.pat_span(pat);
         match self.pat(pat)? {
             Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => Ok(()),
-            Pat::Bind { ann, sub, .. } => {
+            Pat::Bind { name, ann, sub, .. } => {
                 let binding_ty = self.binding_type(pat)?;
                 let ty = binding_ty.air_ty();
                 let src_ty = self.place_row(source)?.ty;
+                let residual = ty != src_ty && self.checked.union_pat_of(pat) == Some(UnionPat::Residual);
+                if residual && (ann.by_ref.is_some() || !matches!(self.node(ty)?, PNode::Union(_))) {
+                    return Err(BuildError::UnsupportedPat { pat, what: "a borrowed residual union" });
+                }
                 let by_ref = ann.by_ref.or(if ty != src_ty {
                     if let PNode::Ref(mutbl, inner) = self.node(ty)? {
                         (inner == self.ground_row(src_ty)?).then_some(mutbl)
@@ -1135,9 +1208,32 @@ using alloc: Alloc<'a> {
                     None
                 });
                 let from = match (phase, by_ref) {
+                    (BindPhase::Guard { expr, aliases }, None) if residual => {
+                        // The residual may have different tag numbers and layout.
+                        // Leave the original intact on every guard failure edge.
+                        if !self.guard_reads_binding(expr, name, aliases)? {
+                            if let Some(sub) = sub {
+                                self.bind_pattern_phase(sub, source, phase, choice)?;
+                            }
+                            return Ok(());
+                        }
+                        if !super::place::is_copy_pty(
+                            self.subst.ground.view(), self.ground_row(ty)?, None, self.backing,
+                        )? {
+                            return Err(BuildError::UnsupportedPat { pat, what: "a guard reading a non-Copy residual union" });
+                        }
+                        let value = self.remap_union(
+                            expr, Operand::Copy(source), ty, span, super::expr::UnionRemap::Residual,
+                        )?;
+                        let Operand::Copy(place) = value else {
+                            return Err(malformed("a residual guard without a copied value"));
+                        };
+                        self.bind(pat, place)?;
+                        source
+                    }
                     // The guard sees the matched place through a shared loan. A failing
                     // guard never moves the place or gives the arm a value to drop.
-                    (BindPhase::Guard, None) => {
+                    (BindPhase::Guard { .. }, None) => {
                         let source_ty = self.ground_row(src_ty)?;
                         let ref_ty = self.new_type(PNode::Ref(Mutbl::Not, source_ty))?;
                         let reference = self.local(ref_ty, NonParamLocalKind::Temp(pat.0), false)?;
@@ -1149,7 +1245,7 @@ using alloc: Alloc<'a> {
                     }
                     (BindPhase::Commit, Some(_)) => source,
                     (BindPhase::Immediate | BindPhase::Existing, None | Some(_))
-                    | (BindPhase::Guard, Some(_))
+                    | (BindPhase::Guard { .. }, Some(_))
                     | (BindPhase::Commit, None) => {
                         let dest = if phase == BindPhase::Existing {
                             self.binding(pat)?
@@ -1172,12 +1268,21 @@ using alloc: Alloc<'a> {
                                 self.borrow(dest, source, Self::borrow_kind(mutbl), span)?;
                             }
                         } else {
-                            self.assign(dest, Value::Use(self.consume(source)?), span)?;
+                            let value = self.consume(source)?;
+                            let value = if residual {
+                                self.remap_union(self.body.root, value, ty, span, super::expr::UnionRemap::Residual)?
+                            } else {
+                                value
+                            };
+                            self.assign(dest, Value::Use(value), span)?;
                         }
                         self.bind(pat, dest)?;
                         if by_ref.is_some() { source } else { dest }
                     }
                 };
+                if let BindPhase::Guard { aliases, .. } = phase && !choice.is_empty() {
+                    self.alias_binding(name, pat, aliases)?;
+                }
                 if let Some(sub) = sub {
                     self.bind_pattern_phase(sub, from, phase, choice)?;
                 }
@@ -1275,11 +1380,20 @@ using alloc: Alloc<'a> {
         expr: ExprId,
         choice: &[Choice],
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        let source = self.pattern_base(pat, source)?;
+        let source = self.pattern_base(pat, source, Some((expr, fail)))?;
         let span = self.pat_span(pat);
         match self.pat(pat)? {
             Pat::Wild | Pat::Bind { sub: None, .. } => {}
-            Pat::Bind { sub: Some(sub), .. } => self.test_pattern(sub, source, fail, expr, choice)?,
+            Pat::Bind { sub: Some(sub), .. } => {
+                // A nested typed pattern uses residual tag numbers. Testing
+                // those against the original tag would select the wrong arm.
+                if self.checked.union_pat_of(pat) == Some(UnionPat::Residual)
+                    && !matches!(self.pat(sub)?, Pat::Wild)
+                {
+                    return Err(BuildError::UnsupportedPat { pat, what: "a nested residual union pattern" });
+                }
+                self.test_pattern(sub, source, fail, expr, choice)?;
+            }
             Pat::Lit(lit @ (Lit::Str | Lit::ByteStr(_))) => {
                 self.test_bytes(pat, source, lit, fail, expr)?;
             }
@@ -1466,12 +1580,9 @@ using alloc: Alloc<'a> {
             FloatTy::F64 => (64, 52),
             FloatTy::F128 => (128, 112),
         };
-        let bytes = record.alloc(0).and_then(|row| row.bytes.get(..width / 8))
-            .ok_or(malformed("an AIR float pattern constant without its bytes"))?;
-        let mut word = [0; 16];
-        word.get_mut(..bytes.len()).ok_or(malformed("an oversized AIR float pattern"))?
-            .copy_from_slice(bytes);
-        let magnitude = u128::from_le_bytes(word) & ((1u128 << (width - 1)) - 1);
+        let bits = super::expr::scalar_record_bits(record, width / 8)?
+            .ok_or(malformed("an AIR float pattern constant with incorrect width or relocations"))?;
+        let magnitude = bits & ((1u128 << (width - 1)) - 1);
         let infinity = ((1u128 << (width - fraction - 1)) - 1) << fraction;
         if magnitude > infinity {
             return Err(BuildError::UnsupportedPat { pat, what: "a NaN constant as a pattern" });

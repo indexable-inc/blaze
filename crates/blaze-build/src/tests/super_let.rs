@@ -2,8 +2,8 @@
 //! library's `pin!` needs.
 
 use super::{
-    Alloc, BodyBuf, BodyView, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32, InferCtx, ItemKey, MAIN,
-    Mutbl, Needs, Outcome, PatId, PortableTys, Stmt, StmtId, Subst, test_adts, TestWorld, UNIT, g_lit, g_world,
+    Alloc, BodyBuf, BodyView, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32, ItemKey, MAIN,
+    Mutbl, PatId, PortableTys, Stmt, StmtId, Subst, test_adts, TestWorld, UNIT, g_lit, g_world,
     host_address, host_g_drop, run_native_with,
 };
 
@@ -88,11 +88,7 @@ fn pin_macro_value_lives_past_its_block() {
     // Sorted, as `BodyView::super_lets` is: the inner blocks' statements came first.
     let super_lets = [super_v, super_w];
     let view = BodyView { super_lets: &super_lets, ..b.view(MAIN, root) };
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
@@ -112,11 +108,7 @@ fn pin_macro_value_lives_past_its_block() {
         }
         let groot = gb.block(&[], None);
         let gview = gb.view(DROP_IN_PLACE, groot);
-        let mut gcx = InferCtx::new_in(Alloc::global());
-        let gchecked = match blaze_typeck::check(&gview, &w, &mut gcx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let gchecked = crate::tests::checked_fixture(&gview, &w, Alloc::global());
         let Some(gsig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
         let Ok(ty) = ground.intern(g) else { panic!("intern") };
         let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };

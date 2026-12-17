@@ -109,7 +109,7 @@ fn trivial_fields(
     mut adt_is_copy: Option<&mut dyn FnMut(PTy) -> bool>,
 ) -> Result<bool, BuildError> using alloc: Alloc<'_> {
     let mut work = super::scratch(Vec::new(), alloc);
-    let mut visited = super::scratch(Vec::new(), alloc);
+    let mut visited = PtyMap::new_in(alloc);
     let mut next = Some(ty);
     while let Some(ty) = next.take().or_else(|| work.pop()) {
         let node = tys.node(ty).map_err(BuildError::Erasure)?;
@@ -117,10 +117,10 @@ fn trivial_fields(
             | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
             | PNode::Adt(..) | PNode::Closure { .. } | PNode::Param(_))
         {
-            match visited.binary_search(&ty) {
-                Ok(_) => continue,
-                Err(at) => visited.insert_shift(at, ty),
+            if visited.get(ty).is_some() {
+                continue;
             }
+            visited.set(ty, ());
         }
         match node {
             PNode::Bool
@@ -141,10 +141,7 @@ fn trivial_fields(
             PNode::Pat(base, _) => next = Some(base),
             PNode::Array(elem, len) => {
                 // A known empty array drops no elements, but Copy still requires T: Copy.
-                if !no_drop || !matches!(
-                    tys.node(len).map_err(BuildError::Erasure)?,
-                    PNode::ConstValue { bits: 0, .. }
-                ) {
+                if !no_drop || crate::drop_facts::array_length(tys, len).map_err(BuildError::Erasure)? != Some(0) {
                     next = Some(elem);
                 }
             }
@@ -286,8 +283,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         } else if let PNode::Array(elem, len) = node {
             // The field plan has no initialized-prefix or active-variant guard.
             // Ordinary glue cannot discharge a contextual obligation in either.
-            if !matches!(self.subst.ground.view().node(len).map_err(BuildError::Erasure)?,
-                PNode::ConstValue { bits: 0, .. })
+            if crate::drop_facts::array_length(self.subst.ground.view(), len).map_err(BuildError::Erasure)? != Some(0)
                 && self.contextual_field(elem, provider, products, depth)?
             {
                 shape = ProductShape::Unsupported("contextual drop of live array elements");
@@ -520,13 +516,20 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             .map_err(BuildError::Erasure)?;
         let facts = self.adts.facts();
         let mut work = super::scratch(Vec::new(), alloc);
-        let mut visited = super::scratch(Vec::new(), alloc);
+        let mut visited = PtyMap::new_in(alloc);
         work.push(ty);
         while let Some(ty) = work.pop() {
-            match visited.binary_search(&ty) {
-                Ok(_) => continue,
-                Err(at) => visited.insert_shift(at, ty),
+            if visited.get(ty).is_some() {
+                continue;
             }
+            // Grounding fields can keep producing fresh instantiations of
+            // recursive generic ADTs even when no type handle repeats.
+            if visited.len() >= crate::drop_facts::SEEN_CAP {
+                return Err(BuildError::UnsupportedSig {
+                    what: "interior mutability walk exceeded its distinct type limit",
+                });
+            }
+            visited.set(ty, ());
             let view = types.view();
             match view.node(ty).map_err(BuildError::Erasure)? {
                 PNode::Pat(base, _) | PNode::Array(base, _) | PNode::Slice(base) => work.push(base),

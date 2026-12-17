@@ -5,8 +5,8 @@
 
 use super::{
     Arm, BinOp, BindAnn, BodyBuf, Built, CtorKind, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32,
-    InferCtx, IntTy, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PatId, PortableTys, Stmt, Subst,
-    test_adts, TestWorld, build_instance, g_lit, g_world, host_address, host_g_drop, run_native_with,
+    IntTy, ItemKey, List, MAIN, Mutbl, Name, PNode, Pat, PatId, PortableTys, Stmt, Subst,
+    test_adts, TestWorld, build_instance, g_lit, g_world, host_address, host_g_drop, run_native_with, variant_pat,
 };
 
 /// `ref name`.
@@ -26,9 +26,7 @@ fn let_stmt(pat: PatId, init: ExprId) -> Stmt {
 /// `match scrutinee { A(ref name) => name.x, B => 0 }`.
 fn match_a_ref(b: &mut BodyBuf, scrutinee: ExprId, name: &str) -> ExprId {
     let s = ref_bind(b, name);
-    let a_path = b.path("A");
-    let subs = b.pats_list(&[s]);
-    let a_pat = b.pat(Pat::TupleStruct { path: a_path, elems: subs, rest: None });
+    let a_pat = variant_pat(b, "A", &[s]);
     let s_e = b.local(s);
     let s_x = b.field(s_e, "x");
     let b_path = b.path("B");
@@ -59,11 +57,7 @@ fn run_with_g_glues(
     }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
-    let mut cx = InferCtx::new_in(heap);
-    let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(heap), heap) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, w, heap);
     let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
     let mut built_glues = blaze_own::FixedVec::<_, 4>::new();
     for &t in glue_tys {
@@ -72,13 +66,13 @@ fn run_with_g_glues(
         let mut subst = Subst { args: &[ty], ground, scratch: heap };
         let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
-        let _ = built_glues.push((args, built));
+        assert!(built_glues.push((args, built)).is_ok(), "drop glue fixture exceeds four types");
     }
     let mut funcs = blaze_own::FixedVec::<_, 5>::new();
     for (args, built) in built_glues.as_slice() {
-        let _ = funcs.push((DROP_IN_PLACE, Some(*args), built));
+        assert!(funcs.push((DROP_IN_PLACE, Some(*args), built)).is_ok(), "missing room for drop glue");
     }
-    let _ = funcs.push((MAIN, None, main));
+    assert!(funcs.push((MAIN, None, main)).is_ok(), "missing room for main");
     DROPPED.with(|d| d.borrow_mut().clear());
     let ret = run_native_with(&[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))], funcs.as_slice());
     DROPPED.with(|d| assert_eq!(d.borrow().as_slice(), expected_dropped));

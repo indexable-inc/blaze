@@ -2179,6 +2179,40 @@ enum CopySource<'a> {
 /// Every type walk visits each node at most once per position: bounded by the table's size.
 const MOST_POSITIONS: u32 = 4096;
 
+/// Charge every scheduled node, including siblings still on the stack.
+/// Checking only popped nodes lets nested wide tuples exhaust the arena.
+struct TypeWalk<A: Allocator> {
+    pending: TyStack<A>,
+    remaining: usize,
+    limit: Refusal,
+}
+
+impl<A: Allocator> TypeWalk<A> {
+    fn new(root: PTy, alloc: A, range: Range) -> Self {
+        Self {
+            pending: TyStack::new(root, alloc),
+            remaining: crate::index32(MOST_POSITIONS - 1),
+            limit: Refusal { form: Form::Bound, range },
+        }
+    }
+
+    fn pop(&mut self) -> Option<PTy> {
+        self.pending.pop()
+    }
+
+    fn push(&mut self, ty: PTy) -> Result<(), Refusal> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(self.limit)?;
+        self.pending.push(ty);
+        Ok(())
+    }
+
+    fn extend(&mut self, items: &[PTy]) -> Result<(), Refusal> {
+        self.remaining = self.remaining.checked_sub(items.len()).ok_or(self.limit)?;
+        self.pending.extend_from_slice(items);
+        Ok(())
+    }
+}
+
 impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c, F, A, R> {
     fn take_flow(&mut self, range: Range) -> Result<Flow<A>, Refusal> {
         use blaze_flow::FlowError;
@@ -3022,7 +3056,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 facts: self.facts,
                 copy_memo: &self.copy_memo,
                 drop_memo: &self.drop_memo,
-                closures: ClosureDrop::Ignore,
+                // A moved capture can run a destructor when its closure dies.
+                // origin_live_mask excludes shared captures and signature slots.
+                closures: ClosureDrop::ByValueCaptures { owner: self.body.owner, ck: self.ck },
                 alloc: self.alloc,
             },
             root,
@@ -3076,7 +3112,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// dropping a value of type `t` keeps that origin live:
     /// - `OriginLive::Full`: live on both use and drop.
     /// - `OriginLive::NoDrop`: live on use, not on drop (RFC 1327 / dropck: references, raw
-    ///   pointers, fn pointers, unions, non-dropping fields/args of structural ADTs).
+    ///   pointers, fn pointers, Rust unions without Drop, non-dropping fields/args of structural ADTs).
     /// - `OriginLive::None`: kept in `self.origs` for subtyping/calls, but neither use nor drop
     ///   keeps it live (captured lifetimes of an `Opaque` whose item outlives bound excludes them,
     ///   rust-lang/rust#116733).
@@ -3088,7 +3124,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum DropMode {
-            /// Behind `&`/`&mut`/`*const`/`fn(..)`/union/non-dropping field: no drop runs.
+            /// Behind `&`/`&mut`/`*const`/`fn(..)` or a non-dropping field: no drop runs.
             None,
             /// Structural drop glue or `#[may_dangle]` `Drop` parameter: only inner `Drop` impls
             /// keep origins live; references and by-ref closure captures are `OriginLive::NoDrop`.
@@ -3148,15 +3184,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                 }
                 PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => todo.push(Step::Ty(i, mode)),
-                PNode::Tuple(l) | PNode::Record(_, l) => {
+                // A structural value union drops its active member, just as
+                // pty_needs_drop_noting walks all possible member types.
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                     for &x in self.list(l, e)?.iter().rev() {
                         todo.push(Step::Ty(x, mode));
-                    }
-                }
-                PNode::Union(l) => {
-                    let next = if mode == DropMode::Strict { DropMode::Strict } else { DropMode::None };
-                    for &x in self.list(l, e)?.iter().rev() {
-                        todo.push(Step::Ty(x, next));
                     }
                 }
                 PNode::Adt(k, l) => {
@@ -3172,7 +3204,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         for _ in 0..af.lifetimes {
                             todo.push(Step::Pos(OriginLive::Full));
                         }
-                    } else if mode == DropMode::None || af.union || (af.needs_drop && !af.drop_impl && !self.inst_drops(ty, k, e)) {
+                    } else if mode == DropMode::None || (!af.drop_impl && (af.union || (af.needs_drop && !self.inst_drops(ty, k, e)))) {
+                        // A Rust union has no field glue, but its own Drop
+                        // implementation may still observe the union's borrows.
                         for &x in args.iter().rev() {
                             todo.push(Step::Ty(x, DropMode::None));
                         }
@@ -3355,19 +3389,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             self.push_local_origin(l, o, &live_mask, k);
         }
         self.live_mask_scratch = live_mask;
-        self.set_local(l, t, start, n);
-        // identity.rs: every local named; a site with a sharper key renames it (`name_local`).
         let identity = match at {
             Some(Local(0)) => Identity::Return,
             Some(a) => Identity::Arg(a.0),
             None => Identity::Temp(e, Role::Value),
         };
-        self.name_local(l, identity);
+        self.set_local(l, t, start, n, identity);
         Ok(l)
     }
 
     /// Names local `l` in the table of identities (identity.rs; `LoweredAsync::identity`).
-    /// Rows not yet named hold `Return` until their `new_local_with` names them.
+    /// Rows not yet named hold `Return` until their `set_local` names them.
     fn name_local(&mut self, l: Local, id: Identity) {
         let i = crate::index32(l.0);
         if self.identity.len() <= i {
@@ -3376,7 +3408,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.identity[i] = id;
     }
 
-    fn set_local(&mut self, l: Local, t: TyD, start: u32, n: u32) {
+    // DropWith traces region pins through argument identities even when a
+    // declared signature supplies the origins instead of new_local_with.
+    fn set_local(&mut self, l: Local, t: TyD, start: u32, n: u32, identity: Identity) {
+        self.name_local(l, identity);
         let i = crate::index32(l.0);
         if self.local_ty.len() <= i {
             self.local_ty.resize(i + 1, t);
@@ -4774,8 +4809,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let o_s = self.b.origin(false);
         let start = self.origin_start(1, e)?;
         self.origs.push(o_s);
-        self.set_local(t_s, TyD { wrap: Some(Mutbl::Not), ty: pty.ty }, start, 1);
-        self.name_local(t_s, Identity::Temp(e, Role::Borrow));
+        self.set_local(t_s, TyD { wrap: Some(Mutbl::Not), ty: pty.ty }, start, 1, Identity::Temp(e, Role::Borrow));
         self.b.borrow(self.place_of(t_s), BorrowKind::Shared, p_shared, o_s, self.span(e));
         self.b.subset(o_s, primary_origin);
         let p_mut = self.project_fields(p, mut_mask);
@@ -5503,7 +5537,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             if is_out && n == 0 {
                 // The body's value has no origin position (it diverges, or the output has
                 // none): nothing borrowed can reach the return place.
-                self.set_local(l, t, self.origin_start(0, root)?, 0);
+                self.set_local(l, t, self.origin_start(0, root)?, 0, Identity::Return);
                 break;
             }
             let input = (!is_out).then_some(i);
@@ -5542,7 +5576,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
             let start = self.signature_bind_origins(l, t, n, regions, &laid, &rpit_laid, async_body, opaque, input, root)?;
-            self.set_local(l, t, start, n);
+            let identity = if is_out { Identity::Return } else { Identity::Arg(l.0) };
+            self.set_local(l, t, start, n, identity);
             if !is_out {
                 self.vars.push(l);
             }
@@ -5586,7 +5621,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let o = self.hidden_placeholder();
             self.push_local_origin(l, o, &live_mask, crate::index32(k));
         }
-        self.set_local(l, t, start, n);
+        self.set_local(l, t, start, n, Identity::Arg(l.0));
         self.vars.push(l);
         Ok(())
     }
@@ -7989,6 +8024,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if self.const_init && mutbl == Mutbl::Not && i == lo {
                         self.promote_const_init_temp(p, e, e)?;
                     }
+                    // An extending format_args! borrows its operands via adjustments.
+                    // Extend the borrowed place, not the autoref temporary.
+                    if mutbl == Mutbl::Not {
+                        self.extend_root(p, e)?;
+                    }
                     Val { at: At::Place(self.place_of(t)), ty: out }
                 }
                 AdjustKind::ReifyFnPointer
@@ -8127,30 +8167,25 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// built-in types cannot add a lifetime predicate, but an explicit impl on
     /// a captured or nested ADT can. In that case require a real witness.
     fn structural_object_auto(&self, root: PTy, e: ExprId) -> Result<bool, Refusal> {
-        let mut stack = TyStack::new(root, self.alloc);
-        let mut steps = 0u32;
+        let mut stack = TypeWalk::new(root, self.alloc, range_of(self.body, e));
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             match self.node(t, e)? {
                 PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _)
-                | PNode::Ptr(_, c) => stack.push(c),
-                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => stack.extend_from_slice(self.list(l, e)?),
+                | PNode::Ptr(_, c) => stack.push(c)?,
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => stack.extend(self.list(l, e)?)?,
                 PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
                     let Some(&ce) = self.ck.closures.column::<0>().get(crate::index32(ordinal)) else {
                         return self.refuse(Form::Malformed, e);
                     };
                     for field in grain::capture_fields(self.ck, ce) {
                         let Some(ty) = field.place_ty(self.ck) else { return self.refuse(Form::Malformed, e) };
-                        stack.push(ty);
+                        stack.push(ty)?;
                     }
                 }
                 PNode::Future(fe, _, _) => {
                     for field in grain::capture_fields(self.ck, fe) {
                         let Some(ty) = field.place_ty(self.ck) else { return self.refuse(Form::Malformed, e) };
-                        stack.push(ty);
+                        stack.push(ty)?;
                     }
                 }
                 PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
@@ -8686,17 +8721,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
     /// Whether type `t` contains a `PNode::Dynamic` anywhere inside its structural wrappers.
     fn contains_dynamic(&self, t: PTy, e: ExprId) -> Result<bool, Refusal> {
-        let mut stack = TyStack::new(t, self.alloc);
-        let mut steps = 0u32;
+        let mut stack = TypeWalk::new(t, self.alloc, range_of(self.body, e));
         while let Some(cur) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             match self.node(cur, e)? {
                 PNode::Dynamic(_) => return Ok(true),
-                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Array(i, _) | PNode::Pat(i, _) => stack.push(i),
-                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => stack.extend_from_slice(self.list(l, e)?),
+                PNode::Ref(_, i) | PNode::OutRef(i) | PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Array(i, _) | PNode::Pat(i, _) => stack.push(i)?,
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) => stack.extend(self.list(l, e)?)?,
                 PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
                 | PNode::Never | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
                 | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
@@ -8968,13 +8998,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if let Some(m) = ty.wrap {
             return Ok(m == Mutbl::Not);
         }
-        let mut stack = TyStack::new(ty.ty, self.alloc);
-        let mut steps = 0u32;
+        let mut stack = TypeWalk::new(ty.ty, self.alloc, range_of(self.body, e));
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             match self.node(t, e)? {
                 PNode::Bool
                 | PNode::Char
@@ -8989,8 +9014,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 | PNode::Ref(Mutbl::Not, _)
                 | PNode::ConstValue { .. }
                 | PNode::ConstParam(_) => {}
-                PNode::Tuple(l) | PNode::Record(_, l) => stack.extend_from_slice(self.list(l, e)?),
-                PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) => stack.push(elem),
+                PNode::Tuple(l) | PNode::Record(_, l) => stack.extend(self.list(l, e)?)?,
+                PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) => stack.push(elem)?,
                 // In Rust, `Copy` structurally requires every field to be `Copy` (E0204), and
                 // `UnsafeCell<T>` is `!Copy`, so any `Copy` ADT at `'static` is guaranteed
                 // `Freeze` + no-drop.
@@ -9688,29 +9713,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let mut ops: ScratchVec<Operand, A> = ScratchVec::new_in(self.alloc);
         let mut ps: ScratchVec<Place, A> = ScratchVec::new_in(self.alloc);
-        // The values as they go into the aggregate (for `format_args!`, the borrows).
-        let mut parts: ScratchVec<Val, A> = ScratchVec::new_in(self.alloc);
+        // Typeck's fmt_uses_of already adjusted each format argument to a shared
+        // reference. Borrowing it again ties Arguments to the autoref temporary.
         for v in vs.iter().copied() {
-            if fmt {
-                // `format_args!` borrows each argument.
-                match v.at {
-                    At::Const => ops.push(Operand::Const),
-                    At::Place(p) => {
-                        let rt = TyD { wrap: Some(Mutbl::Not), ty: v.ty.ty };
-                        let t = self.temp(rt, e)?;
-                        self.borrow(p, v.ty, BorrowKind::Shared, t, e)?;
-                        let tp = self.place_of(t);
-                        ops.push(Operand::Copy(tp));
-                        ps.push(tp);
-                        parts.push(Val { at: At::Place(tp), ty: rt });
-                    }
-                }
-            } else {
-                ops.push(self.operand(v, e)?);
-                if let At::Place(p) = v.at {
-                    ps.push(p);
-                }
-                parts.push(v);
+            ops.push(self.operand(v, e)?);
+            if let At::Place(p) = v.at {
+                ps.push(p);
             }
         }
         let t = self.temp(ty, e)?;
@@ -9719,11 +9727,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if ps.iter().any(|&p| self.callable_envs.contains_key(&self.info(p).local)) {
             let node = self.node(ty.ty, e)?;
             let order = if let PNode::Record(schema, _) = node {
-                self.record_operand_order(e, schema, parts.len())?
+                self.record_operand_order(e, schema, vs.len())?
             } else {
-                self.literal_fields(e, ty, parts.len())?.map(|(_, fields)| fields)
+                self.literal_fields(e, ty, vs.len())?.map(|(_, fields)| fields)
             };
-            for (i, part) in parts.iter().enumerate() {
+            for (i, part) in vs.iter().enumerate() {
                 if let At::Place(p) = part.at {
                     let step = if let Some(&field) = order.as_ref().and_then(|fields| fields.get(i)) {
                         Some(Proj::Field(field))
@@ -9742,7 +9750,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if let Some(h) = self.lin.as_mut() {
             h.aggregate(made, e, fmt);
         }
-        if let [v] = parts.as_slice() {
+        if let [v] = vs.as_slice() {
             if matches!(self.expr(e)?, Expr::Cast { .. }) && self.reify_fn_def_to_fn_ptr(*v, tp, ty, e)? {
                 self.push_place(tp, ty);
                 return Ok(());
@@ -9835,19 +9843,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         // unsizing to a trait object relates through `unsize_to_object`, never via `AggregateHub`.
         if !fmt
             && elems.is_none()
-            && parts.len() == 1
+            && let [part] = vs.as_slice()
             && matches!(self.expr(e)?, Expr::Cast { .. })
             && R::RELATES
             && self.contains_dynamic(ty.ty, e)?
         {
-            let p = self.as_place(parts[0], e)?;
-            match self.unsize_to_object(p, parts[0].ty, tp, ty, e)? {
+            let p = self.as_place(*part, e)?;
+            match self.unsize_to_object(p, part.ty, tp, ty, e)? {
                 UnsizeDone::ClosureSigTied => {
                     self.push_place(tp, ty);
                     return Ok(());
                 }
                 UnsizeDone::Handled => {
-                    self.closure_sig_kept(parts[0].ty.ty, e)?;
+                    self.closure_sig_kept(part.ty.ty, e)?;
                     self.push_place(tp, ty);
                     return Ok(());
                 }
@@ -9898,7 +9906,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             // `Arguments<'a>` holds each argument as `&'a T`: each position flows into `'a`,
             // nothing flows back (generic_call.rs `fmt_args_flow`, piece BR4).
-            Some(_) | None if fmt => self.fmt_args_flow(&parts, tp, e)?,
+            Some(_) | None if fmt => self.fmt_args_flow(&vs, tp, e)?,
             Some(_) | None => {
                 // Every operand's positions and the aggregate's made equal through one hub
                 // where Rust relates each field's value into its own field by variance: noted
@@ -9906,7 +9914,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // into the aggregate's one position (`unify_call`'s one-way top reference).
                 let mut held = d.len;
                 let mut one_way = false;
-                for v in parts.iter() {
+                for v in vs.iter() {
                     if let At::Place(p) = v.at {
                         let pi = self.info(p);
                         held = held.saturating_add(pi.len);
@@ -9916,7 +9924,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 if held > 2 || (held == 2 && d.len == 1 && !one_way) {
                     self.coarse_step(Form::Unified { why: Unified::AggregateHub }, e);
                 }
-                self.unify_call(&parts, tp, e)?
+                self.unify_call(&vs, tp, e)?
             }
         }
         self.push_place(tp, ty);
@@ -10855,13 +10863,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         // nested signatures, including the predicates of a nested object.
         let mut outer_binder = None;
         for (ty, mut col) in [args_match, out_match].into_iter().flatten() {
-            let mut stack = TyStack::new(ty, self.alloc);
-            let mut steps = 0;
+            let mut stack = TypeWalk::new(ty, self.alloc, range_of(self.body, e));
             while let Some(t) = stack.pop() {
-                steps += 1;
-                if steps > MOST_POSITIONS {
-                    return self.refuse(Form::Bound, e);
-                }
                 let Ok(own) = crate::RegionTypes::own(&heads, t) else { return self.refuse(Form::CalleeValueUnknown, e) };
                 if own.len() > col.len() { return self.refuse(Form::Malformed, e); }
                 let (here, rest) = col.split_at(own.len());
@@ -10879,12 +10882,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 } else {
                     col = rest;
                     let Ok(kids) = crate::RegionTypes::kids(&heads, t) else { return self.refuse(Form::CalleeValueUnknown, e) };
-                    if kids.len() > MOST_POSITIONS - steps {
-                        return self.refuse(Form::Bound, e);
-                    }
                     for i in (0..kids.len()).rev() {
                         let Some(child) = kids.get(i) else { return self.refuse(Form::Malformed, e) };
-                        stack.push(child);
+                        stack.push(child)?;
                     }
                 }
             }
@@ -12241,15 +12241,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         // Walk the column in preorder. A container consumes only its own
         // slots. Count entire subtrees only when skipping a callable binder.
-        let mut stack = TyStack::new(root, self.alloc);
+        let mut stack = TypeWalk::new(root, self.alloc, range_of(self.body, e));
         let mut rest = slots;
         let mut found: Option<(PTy, &'b [Region])> = None;
-        let mut steps = 0u32;
         while let Some(cur) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             let node = self.head_node(cur, e)?;
             if let PNode::FnPtr(list, hdr) = node {
                 // Never descend into fn pointers: their binder can shift a nested duplicate.
@@ -12303,12 +12298,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let Ok(kids) = crate::RegionTypes::kids(heads, cur) else { return Ok(None) };
             let Some(after) = rest.get(own.len()..) else { return self.refuse(Form::Malformed, e) };
             rest = after;
-            if kids.len() > MOST_POSITIONS - steps {
-                return self.refuse(Form::Bound, e);
-            }
             for k in (0..kids.len()).rev() {
                 let Some(kid) = kids.get(k) else { return self.refuse(Form::Malformed, e) };
-                stack.push(kid);
+                stack.push(kid)?;
             }
         }
         if !rest.is_empty() {
@@ -14634,6 +14626,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 Expr::Tuple { elems } | Expr::Array { elems } => {
                     stack.extend_from_slice(self.body_rows(self.body.expr_lists, elems, e)?);
                 }
+                Expr::FormatArgs { args, .. } => {
+                    // Each argument acts like an extending shared borrow, including
+                    // projections from temporaries and nested explicit borrows.
+                    let body = self.body;
+                    for &arg in self.body_rows(body.expr_lists, args, e)? {
+                        self.mark_extended_place(arg, depth)?;
+                        stack.push(arg);
+                    }
+                }
                 Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                     for f in self.body_rows(self.body.field_inits, fields, e)? {
                         stack.push(f.expr);
@@ -14665,7 +14666,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 | Expr::Return { .. } | Expr::Become { .. } | Expr::MethodCall { .. } | Expr::Field { .. }
                 | Expr::TupleField { .. } | Expr::Unary { .. } | Expr::Binary { .. } | Expr::Assign { .. }
                 | Expr::AssignOp { .. } | Expr::Repeat { .. } | Expr::Index { .. } | Expr::Closure { .. }
-                | Expr::FormatArgs { .. } | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. }
+                | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. }
                 | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. }
                 | Expr::ConstBlock { .. } | Expr::Asm { .. } => {}
             }
@@ -14731,10 +14732,5 @@ fn field_index(j: usize, written: usize, fields: usize, rest: Option<u32>) -> Op
 
 #[cfg(test)]
 mod tests;
-
-// The existing runner is private to tests. Keep both uses test-only.
-#[cfg(test)]
-#[path = "tests/region_fixture.rs"]
-mod horde_region_fixture;
 #[cfg(test)]
 mod horde_h3_soundness_tests;

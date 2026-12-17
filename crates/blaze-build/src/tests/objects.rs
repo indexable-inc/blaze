@@ -8,7 +8,7 @@ use alloc::vec::Vec as StdVec;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Alloc;
 use blaze_typeck::fixture::{Bb, Fx};
-use blaze_typeck::{ExprId, InferCtx, ItemKey, LangItem, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys, UintTy};
+use blaze_typeck::{ExprId, ItemKey, LangItem, Mutbl, PNode, PTy, PatId, PortableTys, UintTy};
 
 use super::{Tables, run_native_vt};
 use crate::test_fixtures::Fixture;
@@ -384,19 +384,24 @@ fn object_adts<'a>(w: &'a World, lits: &'a [(ExprId, u128)]) -> ObjectFixture<'a
     }
 }
 
-/// Checks body `b` of `owner` (no generics) and builds it.
-fn build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u128)], ground: &mut PortableTys<'static>) -> Built<Global> {
-    let view = b.view(owner, root);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        Ok(Outcome::Need(n)) => panic!("the check of {owner:?} needed {:?}", n.questions),
-        Err(error) => panic!("the check of {owner:?} failed: {error:?}"),
-    };
+fn checked_body(w: &World, view: &blaze_typeck::BodyView<'_>) -> blaze_typeck::Checked<'static> {
+    let checked = super::checked_fixture(view, &w.fx, Alloc::global());
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
+    checked
+}
+
+/// Checks body `b` of `owner` (no generics) and builds it.
+fn try_build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u128)], ground: &mut PortableTys<'static>) -> Result<Built<Global>, BuildError> {
+    let view = b.view(owner, root);
+    let checked = checked_body(w, &view);
     let Some(sig) = w.fx.sig_of(owner) else { panic!("the owner's signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &object_adts(w, lits), Global).unwrap_or_else(|e| panic!("the build of {owner:?} failed: {e}"));
+    crate::build(&view, &checked, &sig, &mut subst, &object_adts(w, lits), Global)
+}
+
+fn build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u128)], ground: &mut PortableTys<'static>) -> Built<Global> {
+    let built = try_build(w, b, owner, root, lits, ground)
+        .unwrap_or_else(|e| panic!("the build of {owner:?} failed: {e}"));
     super::emits(&built, &[]);
     built
 }
@@ -436,10 +441,40 @@ fn box_dyn(w: &World, b: &mut Bb) -> PTy {
     })
 }
 
+/// The glue of each of `tys` (in order: callees first), as `drop_in_place::<t>`'s instance.
+fn glues(w: &World, ground: &mut PortableTys<'static>, tys: &[PTy]) -> StdVec<(blaze_typeck::List, Built<Global>)> {
+    let bx = &w.boxes;
+    let mut gb = Bb::new();
+    gb.param("p");
+    let groot = gb.block(&[], None);
+    let view = gb.view(bx.dip, groot);
+    let checked = checked_body(w, &view);
+    let Some(sig) = w.fx.sig_of(bx.dip) else { panic!("`drop_in_place`'s signature") };
+    let mut out = StdVec::new();
+    for &t in tys {
+        let Ok(args) = ground.intern_list(&[t]) else { panic!("the ground table is full") };
+        let mut subst = Subst { args: &[t], ground: &mut *ground, scratch: Alloc::global() };
+        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &object_adts(w, &[]), Global)
+            .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
+        super::emits(&built, &[]);
+        out.push((args, built));
+    }
+    out
+}
+
 /// `owner`'s body from `body` (its root and literal values), built with every impl fn (`{ <its
 /// value> }`) and the drop glue of A, B, Z, their boxes, `Box<dyn Ob>` and `dyn Ob`, and run
 /// natively; the host's log cleared first.
 fn run_body(w: &World, owner: ItemKey, body: impl FnOnce(&mut Bb) -> (ExprId, StdVec<(ExprId, u128)>)) -> u64 {
+    run_with_glue(w, owner, |_, _, _, _| {}, body)
+}
+
+fn run_with_glue(
+    w: &World,
+    owner: ItemKey,
+    extra: impl FnOnce(&mut PortableTys<'static>, PTy, PTy, &mut StdVec<PTy>),
+    body: impl FnOnce(&mut Bb) -> (ExprId, StdVec<(ExprId, u128)>),
+) -> u64 {
     let mut ground = PortableTys::new_in(Alloc::global());
     let bx = &w.boxes;
     let full = "the ground table is full";
@@ -453,25 +488,8 @@ fn run_body(w: &World, owner: ItemKey, body: impl FnOnce(&mut Bb) -> (ExprId, St
         glue_tys.push(box_ty);
     }
     glue_tys.push(dyn_ob);
-    let mut gb = Bb::new();
-    gb.param("p");
-    let groot = gb.block(&[], None);
-    let view = gb.view(bx.dip, groot);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
-    };
-    let Some(sig) = w.fx.sig_of(bx.dip) else { panic!("`drop_in_place`'s signature") };
-    let mut glues = StdVec::new();
-    for &t in glue_tys.iter() {
-        let Ok(args) = ground.intern_list(&[t]) else { panic!("{full}") };
-        let mut subst = Subst { args: &[t], ground: &mut ground, scratch: Alloc::global() };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &object_adts(w, &[]), Global)
-            .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
-        super::emits(&built, &[]);
-        glues.push((args, built));
-    }
+    extra(&mut ground, conc[0], dyn_ob, &mut glue_tys);
+    let glues = glues(w, &mut ground, &glue_tys);
     let mut impl_built = StdVec::new();
     for &(_, _, f, v) in w.impls.iter() {
         let mut b = Bb::new();
@@ -771,10 +789,7 @@ fn records(w: &World, obj: ItemKey, method: &str) -> Records {
 /// alone: a trait edit changes none of its text) and its body's object reads.
 fn record_key_of(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u128)], ground: &mut PortableTys<'static>) -> crate::vtable::RecordKey {
     let view = b.view(owner, root);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let Ok(Outcome::Done(checked)) = blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) else {
-        panic!("the check of {owner:?}");
-    };
+    let checked = checked_body(w, &view);
     let code = ContentId::of("objects test code", &owner.0.to_le_bytes());
     let instance = match crate::instance_key(code, blaze_typeck::List::EMPTY, ground.view(), Alloc::global()) {
         Ok(value) => value,
@@ -926,17 +941,8 @@ fn a_slotless_method_on_an_object_is_refused_not_called_directly() {
         let call = b.method(re, "m", &[]);
         let root = b.block(&[s0, s1], Some(call));
         let lits = [(lit, 5u128)];
-        let view = b.view(w.main, root);
-        let mut ty = InferCtx::new_in(Alloc::global());
-        let checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check of `main` did not finish: {:?}", other.err()),
-        };
-        assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-        let Some(sig) = w.fx.sig_of(w.main) else { panic!("main's signature") };
         let mut ground = PortableTys::new_in(Alloc::global());
-        let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-        match crate::build(&view, &checked, &sig, &mut subst, &object_adts(&w, &lits), Global) {
+        match try_build(&w, &b, w.main, root, &lits, &mut ground) {
             Err(crate::BuildError::Unsupported { what, .. }) => {
                 assert!(what.contains("no vtable slot"), "refused for another reason: {what}");
             }

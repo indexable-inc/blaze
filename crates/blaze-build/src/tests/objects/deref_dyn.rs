@@ -9,7 +9,7 @@
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
-use blaze_typeck::{Expr, ExprId, InferCtx, ItemKey, LangItem, Mutbl, Name, Needs, Outcome, PNode, PTy, PortableTys, UnOp};
+use blaze_typeck::{Expr, ExprId, ItemKey, LangItem, Mutbl, Name, PNode, PTy, PortableTys, UnOp};
 
 use super::super::{Tables, run_native_vt};
 use super::{Global, World, ground_of, world};
@@ -148,11 +148,7 @@ fn dyn_deref_dispatches_via_vtable_and_records_object_read() {
     let ref_n = ib.borrow(Mutbl::Not, fld);
     let iroot = ib.block(&[], Some(ref_n));
     let iview = ib.view(dw.wrap_deref_impl, iroot);
-    let mut ity = InferCtx::new_in(Alloc::global());
-    let Ok(Outcome::Done(ichecked)) = blaze_typeck::check(&iview, &dw.w.fx, &mut ity, &Needs::new_in(Alloc::global()), Alloc::global()) else {
-        panic!("the check of wrap_deref_impl failed");
-    };
-    assert!(ichecked.diags.is_empty(), "diagnostics: {:?}", ichecked.diags);
+    let ichecked = super::checked_body(&dw.w, &iview);
     let Some(isig) = dw.w.fx.sig_of(dw.wrap_deref_impl) else { panic!("impl sig") };
     let iadts = deref_adts(&dw, &[], false);
     let mut isubst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
@@ -164,11 +160,7 @@ fn dyn_deref_dispatches_via_vtable_and_records_object_read() {
 
     let (b, root, lits) = build_sub_deref_main(&dw);
     let view = b.view(dw.w.main, root);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let Ok(Outcome::Done(checked)) = blaze_typeck::check(&view, &dw.w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) else {
-        panic!("the check of main failed");
-    };
-    assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
+    let checked = super::checked_body(&dw.w, &view);
     let Some(sig) = dw.w.fx.sig_of(dw.w.main) else { panic!("main sig") };
     let adts = deref_adts(&dw, &lits, false);
 
@@ -239,10 +231,7 @@ fn tracked_dyn_deref_slot_is_refused() {
     let mut ground = PortableTys::new_in(Alloc::global());
     let (b, root, lits) = build_sub_deref_main(&dw);
     let view = b.view(dw.w.main, root);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let Ok(Outcome::Done(checked)) = blaze_typeck::check(&view, &dw.w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) else {
-        panic!("the check of main failed");
-    };
+    let checked = super::checked_body(&dw.w, &view);
     let Some(sig) = dw.w.fx.sig_of(dw.w.main) else { panic!("main sig") };
     let adts = deref_adts(&dw, &lits, true);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };

@@ -122,6 +122,8 @@ pub enum Reg {
 /// producer, typed (rule 19), never a guess.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bad {
+    /// Storage for callable constraints or their reachability index was refused.
+    CallableStorage(blaze_own::AllocFailure),
     Narrowed(blaze_own::blaze_int::Narrowed),
     Index { value: u32, cause: core::num::TryFromIntError },
     LifetimeRead { index: u32, cause: blaze_typeck::regions::RegionError },

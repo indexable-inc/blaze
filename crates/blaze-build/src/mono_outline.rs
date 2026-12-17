@@ -866,6 +866,19 @@ fn is_break_target(body: &BodyView<'_>, block: ExprId) -> bool {
 
 fn collect_expr_children(body: &BodyView<'_>, expr: Expr, out: &mut CapVec<ExprId>)
 using alloc: Alloc<'_> {
+    let result = visit_expr_children(body, expr, |child| {
+        with alloc = alloc { out.push(child); }
+        Ok::<(), core::convert::Infallible>(())
+    });
+    match result {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+}
+
+pub(crate) fn visit_expr_children<E>(
+    body: &BodyView<'_>, expr: Expr, mut visit: impl FnMut(ExprId) -> Result<(), E>,
+) -> Result<(), E> {
     match expr {
         Expr::Missing
         | Expr::Lit(_)
@@ -887,24 +900,24 @@ using alloc: Alloc<'_> {
         | Expr::Defer(x)
         | Expr::AsyncBlock { body: x, .. }
         | Expr::Become { value: x }
-        | Expr::Let { init: x, .. } => out.push(x),
+        | Expr::Let { init: x, .. } => visit(x)?,
         Expr::Break { value, .. } | Expr::Return { value } => {
             if let Some(v) = value {
-                out.push(v);
+                visit(v)?;
             }
         }
         Expr::Binary { lhs, rhs, .. }
         | Expr::Assign { lhs, rhs }
         | Expr::AssignOp { lhs, rhs, .. }
         | Expr::Index { base: lhs, index: rhs } => {
-            out.push(lhs);
-            out.push(rhs);
+            visit(lhs)?;
+            visit(rhs)?;
         }
         Expr::If { cond, then, else_ } => {
-            out.push(cond);
-            out.push(then);
+            visit(cond)?;
+            visit(then)?;
             if let Some(el) = else_ {
-                out.push(el);
+                visit(el)?;
             }
         }
         Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
@@ -914,69 +927,76 @@ using alloc: Alloc<'_> {
                         match st {
                             Stmt::Let { init, else_, .. } => {
                                 if let Some(i) = init {
-                                    out.push(i);
+                                    visit(i)?;
                                 }
                                 if let Some(el) = else_ {
-                                    out.push(el);
+                                    visit(el)?;
                                 }
                             }
-                            Stmt::Expr { expr, .. } => out.push(expr),
+                            Stmt::Expr { expr, .. } => visit(expr)?,
                             Stmt::Item => {}
                         }
                     }
                 }
             }
             if let Some(t) = tail {
-                out.push(t);
+                visit(t)?;
             }
         }
         Expr::Match { scrutinee, arms } => {
-            out.push(scrutinee);
+            visit(scrutinee)?;
             if let Some(list) = crate::checked_lookup::list(body.arms, arms) {
                 for arm in list {
                     if let Some(g) = arm.guard {
-                        out.push(g);
+                        visit(g)?;
                     }
-                    out.push(arm.body);
+                    visit(arm.body)?;
                 }
             }
         }
         Expr::Call { callee, args } => {
-            out.push(callee);
+            visit(callee)?;
             if let Some(list) = crate::checked_lookup::list(body.expr_lists, args) {
-                out.extend_from_slice(list);
+                for &child in list {
+                    visit(child)?;
+                }
             }
         }
         Expr::MethodCall { receiver, args, .. } => {
-            out.push(receiver);
+            visit(receiver)?;
             if let Some(list) = crate::checked_lookup::list(body.expr_lists, args) {
-                out.extend_from_slice(list);
+                for &child in list {
+                    visit(child)?;
+                }
             }
         }
         Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
             if let Some(list) = crate::checked_lookup::list(body.expr_lists, elems) {
-                out.extend_from_slice(list);
+                for &child in list {
+                    visit(child)?;
+                }
             }
         }
         Expr::Repeat { elem, count, .. } => {
-            out.push(elem);
+            visit(elem)?;
             if let Some(c) = count {
-                out.push(c);
+                visit(c)?;
             }
         }
         Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
             if let Some(list) = crate::checked_lookup::list(body.field_inits, fields) {
                 for f in list {
-                    out.push(f.expr);
+                    visit(f.expr)?;
                 }
             }
             if let StructBase::Expr(b) = base {
-                out.push(b);
+                visit(b)?;
             }
         }
-        Expr::Closure { body: cb, .. } => out.push(cb),
+        Expr::Closure { body: cb, .. } => visit(cb)?,
         Expr::OffsetOf { .. } | Expr::Asm { .. } => {}
     }
+    Ok(())
 }
 
 fn record_pat_effects(

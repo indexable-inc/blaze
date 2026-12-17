@@ -16,7 +16,7 @@ use blaze_typeck::typed_body::{AirTy, ConstDecl, ConstId, ConstKind};
 use blaze_lir::builder::{DataReloc, Sink};
 use blaze_lir::func::{RefId, RefKind};
 use blaze_lir::{Builder, Value};
-use blaze_typeck::{ExprId, ItemKey};
+use blaze_typeck::{ExprId, ItemKey, PNode};
 
 use super::LowerCx;
 use crate::data::{DataRead, DataTarget};
@@ -92,7 +92,9 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 let args = self.body.tys().list(args)
                     .ok_or(malformed("an AIR constant with invalid arguments"))?;
                 let scratch = self.layout_cx.scratch;
-                let mut ground = with alloc = scratch { scratch_vec(CapVec::with_capacity(args.len()), scratch) };
+                let args_buf = with alloc = scratch { CapVec::try_with_capacity(args.len()) }
+                    .map_err(|cause| BuildError::AirStageB(StageBError::LayoutAllocation { ty: constant.ty, cause }))?;
+                let mut ground = scratch_vec(args_buf, scratch);
                 for arg in args {
                     let ty = self.ground_ty(arg)
                         .ok_or(malformed("an AIR constant argument without a ground type"))?;
@@ -172,16 +174,32 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 return Ok(builder.data_addr(reference));
             }
             let evaluated = self.evaluated(constant)?;
-            let required = if matches!(constant.kind, ConstKind::Promoted(_)) {
-                0
-            } else {
-                let layout = self.layout_id(constant.ty).map_err(|error| {
-                    self.failure.take().unwrap_or(BuildError::AirStageB(error))
-                })?;
-                self.layouts.get(layout).size
-            };
-            if evaluated.record.alloc(0).map_or(true, |root| root.bytes.len().widen_to::<u64>() < required) {
+            // A promotion returns the root address directly. Its allocation
+            // stores the borrowed value, even when that value is a ZST.
+            let mut stored = self.ground_ty(constant.ty)
+                .ok_or(malformed("a constant without a ground type"))?;
+            let promoted = matches!(constant.kind, ConstKind::Promoted(_));
+            if promoted {
+                let PNode::Ref(_, pointee) = self.ground_node(stored)? else {
+                    return Err(malformed("a promoted borrow without a reference type"));
+                };
+                stored = pointee;
+            }
+            let layout = self.layouts.of(stored, &mut self.layout_cx)
+                .map_err(crate::shims::layout_error)?;
+            let required = self.layouts.get(layout);
+            if required.tail != crate::layout::Tail::Sized {
+                return Err(BuildError::UnsupportedSig {
+                    what: "an unsized constant allocation without pointer metadata",
+                });
+            }
+            let root = evaluated.record.alloc(0)
+                .ok_or(malformed("a constant record with no root allocation"))?;
+            if root.bytes.len().widen_to::<u64>() < required.size {
                 return Err(malformed("a constant record whose root is shorter than its type"));
+            }
+            if promoted && root.align < required.align {
+                return Err(malformed("a promoted allocation under-aligned for its borrowed type"));
             }
             let root = self.emit_const_rows(builder, evaluated, constant.ty)?;
             Ok(builder.data_addr(root))
@@ -199,14 +217,13 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
         let scratch = self.layout_cx.scratch;
         let mut rows = scratch_vec(CapVec::new(), scratch);
         let count = record.allocs();
-        with alloc = scratch { rows.try_reserve_exact(count) }
-            .map_err(|cause| BuildError::AirStageB(StageBError::LayoutAllocation { ty, cause }))?;
-        with alloc = scratch { rows.resize(count, Allocation::Unvisited); }
+        let refused = |cause| BuildError::AirStageB(StageBError::LayoutAllocation { ty, cause });
+        with alloc = scratch { rows.try_resize(count, Allocation::Unvisited) }.map_err(refused)?;
         *rows.first_mut().ok_or(malformed("a constant without a root row"))? = Allocation::Visiting;
         // Walk dependencies depth-first so every local target has a LIR row
         // when its referring allocation is emitted. A back edge is a cycle.
         let mut pending = scratch_vec(CapVec::new(), scratch);
-        with alloc = scratch { pending.push((0usize, 0usize)); }
+        with alloc = scratch { pending.try_push((0usize, 0usize)) }.map_err(|e| refused(e.why))?;
         let mut bytes = scratch_vec(CapVec::new(), scratch);
         let mut relocs = scratch_vec(CapVec::new(), scratch);
         while let Some((index, next)) = pending.last_mut() {
@@ -220,7 +237,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                     match *slot {
                         Allocation::Unvisited => {
                             *slot = Allocation::Visiting;
-                            with alloc = scratch { pending.push((target, 0)); }
+                            with alloc = scratch { pending.try_push((target, 0)) }.map_err(|e| refused(e.why))?;
                         }
                         Allocation::Visiting => return Err(BuildError::UnsupportedSig {
                             what: "a constant with a cycle among its allocations",
@@ -234,8 +251,9 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 return Err(BuildError::UnsupportedSig { what: "a constant with a mutable allocation" });
             }
             bytes.clear();
-            with alloc = scratch { bytes.extend_from_slice(allocation.bytes); }
+            with alloc = scratch { bytes.try_extend_from_slice(allocation.bytes) }.map_err(refused)?;
             relocs.clear();
+            with alloc = scratch { relocs.try_reserve(allocation.relocs.len()) }.map_err(refused)?;
             for reloc in allocation.relocs {
                 let target = match reloc.target {
                     DataTarget::Local(target) => {

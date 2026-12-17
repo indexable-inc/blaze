@@ -377,11 +377,7 @@ impl<T, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
     #[inline]
     pub(crate) fn truncate(&mut self, len: usize) {
         match self {
-            Self::Inline { buf, .. } => {
-                while buf.len() > len {
-                    let _ = buf.pop();
-                }
-            }
+            Self::Inline { buf, .. } => buf.truncate(len),
             Self::Heap(v) => v.truncate(len),
         }
     }
@@ -392,9 +388,7 @@ impl<T, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
         let alloc = *alloc;
         let cap = N.saturating_mul(2).max(buf.len().saturating_add(extra));
         let mut v = ScratchVec::with_capacity_in(cap, alloc);
-        while !buf.is_empty() {
-            v.push(buf.remove_shift(0));
-        }
+        v.extend(core::mem::replace(buf, FixedVec::new()));
         *self = Self::Heap(v);
     }
 
@@ -491,7 +485,7 @@ impl<A: Allocator + Copy> EnvPools<A> {
 
 /// The most environments one call makes (rule 18; deeply chained iterator adaptors and
 /// Reth node-builder trait stacks open many nested impl/supertrait environments).
-pub const MOST_ENVS: usize = 65536;
+pub const MOST_ENVS: usize = 256usize.saturating_mul(256);
 
 #[inline]
 fn range_of(start: u32, len: u32) -> Option<core::ops::Range<usize>> {
@@ -511,9 +505,13 @@ fn pool_end(start: u32, len: u32) -> Option<usize> {
 /// Each environment's slice is sorted by (binder, variable). Dense binders also
 /// store variable i at i, so the common case needs just one probe.
 fn late_origin(late: &[(u32, u32, Origin)], binder: u32, var: u32) -> Option<Origin> {
-    if let Some(&(b, v, o)) = late.get(usize::try_from(var).ok()?) {
-        if (b, v) == (binder, var) {
-            return Some(o);
+    // A sparse variable is a u32 key even on a 16-bit target. Only the
+    // optional dense probe needs to represent it as a slice index.
+    if let Ok(index) = usize::try_from(var) {
+        if let Some(&(b, v, o)) = late.get(index) {
+            if (b, v) == (binder, var) {
+                return Some(o);
+            }
         }
     }
     match late.binary_search_by_key(&(binder, var), |&(b, v, _)| (b, v)) {
