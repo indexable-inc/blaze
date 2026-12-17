@@ -73,6 +73,15 @@
         "crates/blaze-tool-deploy/src/deploy.rs"
       ],
       "verification": "Static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H556",
+      "summary": "Borrow dry-run output and use capability strings for test formatting and mock command results.",
+      "mechanism": "Read UTF-8 under the capture lock. Keep owned buffers at JSON writer, HTTP request and shared test state boundaries.",
+      "files": [
+        "crates/blaze-tool-deploy/src/deploy.rs"
+      ],
+      "verification": "Static ownership and hygiene audit only. No builds or tests ran."
     }
   ],
   "open": [],

@@ -148,28 +148,28 @@ pub fn post_process_hdr(
             }
         }
 
-        let mut tmp = LinearGuard::new(
-            with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?,
-            move |v| v.drop_with(scratch),
-        );
-        let mut tight = LinearGuard::new(
-            with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?,
-            move |v| v.drop_with(scratch),
-        );
+        let mut tmp = with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) }?;
+        let mut tight = match with alloc = scratch { cap::Vec::try_from_elem([0.0; 3], bn) } {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                tmp.drop_with(scratch);
+                return Err(error);
+            }
+        };
 
         // Pass 1: tight crisp glow (radius 3).
         blur_separable(&bright, &mut tmp, &mut tight, bw, bh, 3);
         // Reuse the bright pass for the wide halo, then blend in place.
         let mut wide = bright;
         blur_separable(&tight, &mut tmp, &mut wide, bw, bh, 10);
-
-        let mut bloom_full = tight;
-        for (pixel, &wi) in core::iter::zip(bloom_full.iter_mut(), wide.iter()) {
-            for (channel, halo) in core::iter::zip(pixel, wi) {
-                *channel = *channel * 0.65 + halo * 0.55;
+        for (pixel, &tight_pixel) in core::iter::zip(wide.iter_mut(), tight.iter()) {
+            for (halo, channel) in core::iter::zip(pixel, tight_pixel) {
+                *halo = channel * 0.65 + *halo * 0.55;
             }
         }
-        Some((bloom_full, bw, bh))
+        tight.drop_with(scratch);
+        tmp.drop_with(scratch);
+        Some((wide, bw, bh))
     } else {
         None
     };

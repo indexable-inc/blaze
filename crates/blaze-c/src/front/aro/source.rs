@@ -342,46 +342,22 @@ impl SourceMap {
         // Match the import read list, before BOM removal and line splicing.
         let content_digest = crate::model::content_digest(raw);
 
-        let path = LinearGuard::new(
-            CompactString::try_from_str(path_str)?,
-            move |s: CompactString| s.drop_with(alloc),
-        );
-        let mut spliced = LinearGuard::new(
-            CompactVec::try_with_capacity(raw.len())?,
-            move |v: CompactVec<u8>| v.drop_with(alloc),
-        );
-        let mut splices = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<SpliceEntry>| v.drop_with(alloc),
-        );
-        let mut raw_line_starts = LinearGuard::new(
-            CompactVec::try_with_capacity(16)?,
-            move |v: CompactVec<u32>| v.drop_with(alloc),
-        );
-        raw_line_starts.try_push(0)?;
-
-        splice_phase_1_2(
-            raw,
-            &mut spliced,
-            &mut splices,
-            &mut raw_line_starts,
-        )?;
-
         let file = SourceFile {
             header,
             root,
             synthetic,
             raw_len,
             content_digest,
-            path: LinearGuard::dismiss(path),
-            spliced: LinearGuard::dismiss(spliced),
-            splices: LinearGuard::dismiss(splices),
-            raw_line_starts: LinearGuard::dismiss(raw_line_starts),
+            path: CompactString::try_from_str(path_str)?,
+            spliced: CompactVec::new(),
+            splices: CompactVec::new(),
+            raw_line_starts: CompactVec::new(),
         };
-        let file_guard = LinearGuard::new(file, move |f: SourceFile| f.drop_with(alloc));
+        let mut file = LinearGuard::new(file, move |f: SourceFile| f.drop_with(alloc));
+        let SourceFile { spliced, splices, raw_line_starts, .. } = &mut *file;
+        splice_phase_1_2(raw, spliced, splices, raw_line_starts)?;
         self.files.try_reserve(1)?;
-        let file = LinearGuard::dismiss(file_guard);
-        if let Err(refused) = self.files.try_push(file) {
+        if let Err(refused) = self.files.try_push(LinearGuard::dismiss(file)) {
             refused.value.free();
             return Err(SourceError::Alloc(refused.why));
         }
@@ -436,6 +412,10 @@ fn splice_phase_1_2(
     splices: &mut CompactVec<SpliceEntry>,
     raw_line_starts: &mut CompactVec<u32>,
 ) -> Result<(), SourceError> using alloc: Alloc<'_> {
+    spliced.try_reserve_exact(raw.len())?;
+    raw_line_starts.try_reserve_exact(16)?;
+    raw_line_starts.try_push(0)?;
+
     let offset = |n: usize| {
         let Ok(value) = u32::try_from(n) else {
             return Err(SourceError::FileTooLarge { len: n });

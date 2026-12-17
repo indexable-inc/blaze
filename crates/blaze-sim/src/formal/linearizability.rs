@@ -540,20 +540,16 @@ pub fn check_linearizability<S: SequentialSpec>(
                 }
             }
 
-            let mut minimal_ops = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<OpId>| v.drop_with(alloc),
-            );
+            let mut minimal_ops = CompactVec::new();
             for (k, op) in ops.as_slice().iter().enumerate() {
-                if minimal.contains(k) {
-                    minimal_ops
-                        .try_push(op.op_id)
-                        .map_err(|_| HistoryError::AllocFailure)?;
+                if minimal.contains(k) && minimal_ops.try_push(op.op_id).is_err() {
+                    minimal_ops.drop_with(alloc);
+                    return Err(HistoryError::AllocFailure);
                 }
             }
 
             Ok(LinearizabilityOutcome::NonLinearizable(NonLinearizableWitness {
-                minimal_ops: LinearGuard::dismiss(minimal_ops),
+                minimal_ops,
                 steps,
             }))
         }

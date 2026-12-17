@@ -562,24 +562,21 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
 
     // Namespaces: by depth (a parent is made before its children), then by new parent and name.
     let ns_len = model.namespaces.len();
-    let mut depth = crate::scoped(Vec::<u32>::with_capacity(ns_len));
-    for row in model.namespaces.iter() {
+    // Until sorted, each entry is at its original index, so parent depth is a direct lookup.
+    let mut by_depth = crate::scoped(Vec::<(u32, u32)>::with_capacity(ns_len));
+    for (k, row) in model.namespaces.iter().enumerate() {
         let d = match row.parent {
             NONE => 0,
-            parent => *depth.get(at(parent)).ok_or(ModelError::Dangling { what: "a namespace", index: parent })? + 1,
+            parent => by_depth.get(at(parent)).ok_or(ModelError::Dangling { what: "a namespace", index: parent })?.0 + 1,
         };
         if d > MOST_DEPTH {
             return Err(ModelError::TooDeep { ty: TypeId(NONE) });
         }
-        depth.push(d);
+        by_depth.push((d, count(k, "namespaces")?));
     }
     let mut ns_map = crate::scoped(Vec::<u32>::with_capacity(ns_len));
     ns_map.resize(ns_len, NONE);
     let mut namespaces = crate::scoped(Vec::<NamespaceRow>::new());
-    let mut by_depth = crate::scoped(Vec::with_capacity(ns_len));
-    for (k, &d) in depth.iter().enumerate() {
-        by_depth.push((d, count(k, "namespaces")?));
-    }
     by_depth.sort_unstable_by_key(|entry| entry.0);
     let mut level_keys = crate::scoped(Vec::new());
     for level in by_depth.as_slice().chunk_by(|a, b| a.0 == b.0) {
@@ -621,16 +618,6 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     let typedef_order = crate::scoped(sorted(
         &model.typedefs, DeclKind::Typedef, |row| row.name, |row| Ok((ns(row.ns)?, nm(row.name)?)),
     )?);
-    let mut enum_map = crate::scoped(Vec::<u32>::with_capacity(model.enums.len()));
-    enum_map.resize(model.enums.len(), NONE);
-    for (new, old) in enum_order.iter().enumerate() {
-        assign(&mut enum_map, *old, count(new, "enums")?, "enums")?;
-    }
-    let mut typedef_map = crate::scoped(Vec::<u32>::with_capacity(model.typedefs.len()));
-    typedef_map.resize(model.typedefs.len(), NONE);
-    for (new, old) in typedef_order.iter().enumerate() {
-        assign(&mut typedef_map, *old, count(new, "typedefs")?, "typedefs")?;
-    }
     // Sort declarations with the definition first, then by place. Parameter
     // spelling breaks ties in the merge below.
     let mut fn_order = crate::scoped(Vec::with_capacity(model.fns.len()));
@@ -655,15 +642,6 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     unexpressed_order.sort_unstable();
     crate::dedup(&mut unexpressed_order, |(key, _)| key);
 
-    let mut rec_map = crate::scoped(Vec::<u32>::with_capacity(model.records.len()));
-    rec_map.resize(model.records.len(), NONE);
-    let mut rec_order = crate::scoped(Vec::<u32>::with_capacity(model.records.len()));
-    for (new, old) in named_records.iter().enumerate() {
-        assign(&mut rec_map, *old, count(new, "records")?, "records")?;
-        rec_order.push(*old);
-    }
-    let mut type_memo = crate::scoped(Vec::<u32>::with_capacity(model.types.len()));
-    type_memo.resize(model.types.len(), NONE);
     let mut c = crate::scoped(Canon {
         model,
         plant,
@@ -671,15 +649,29 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
         name_map: LinearGuard::dismiss(name_map),
         header_map: LinearGuard::dismiss(header_map),
         ns_map: LinearGuard::dismiss(ns_map),
-        rec_map: LinearGuard::dismiss(rec_map),
-        enum_map: LinearGuard::dismiss(enum_map),
-        typedef_map: LinearGuard::dismiss(typedef_map),
-        type_memo: LinearGuard::dismiss(type_memo),
-        rec_order: LinearGuard::dismiss(rec_order),
+        rec_map: Vec::new(),
+        enum_map: Vec::new(),
+        typedef_map: Vec::new(),
+        type_memo: Vec::new(),
+        rec_order: LinearGuard::dismiss(named_records),
         rec_walked: 0,
         types: Vec::new(),
         type_lists: Vec::new(),
     });
+    c.enum_map.resize(model.enums.len(), NONE);
+    for (new, old) in enum_order.iter().enumerate() {
+        assign(&mut c.enum_map, *old, count(new, "enums")?, "enums")?;
+    }
+    c.typedef_map.resize(model.typedefs.len(), NONE);
+    for (new, old) in typedef_order.iter().enumerate() {
+        assign(&mut c.typedef_map, *old, count(new, "typedefs")?, "typedefs")?;
+    }
+    c.rec_map.resize(model.records.len(), NONE);
+    let canon = &mut *c;
+    for (new, old) in canon.rec_order.iter().enumerate() {
+        assign(&mut canon.rec_map, *old, count(new, "records")?, "records")?;
+    }
+    c.type_memo.resize(model.types.len(), NONE);
     // The walk that numbers types and anonymous records.
     c.drain()?;
     let mut enum_types = crate::scoped(Vec::<u32>::with_capacity(enum_order.len()));

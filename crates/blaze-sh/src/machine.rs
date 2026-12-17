@@ -13,7 +13,7 @@
 use core::cmp::Ordering;
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{ARc, Alloc, Rc, Share};
+use blaze_own::{ARc, Alloc, DropWith, Rc, Share};
 
 use crate::{MAX_BYTES, MAX_DEPTH, MAX_ITEMS, Scoped, int_float};
 
@@ -2275,10 +2275,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 (Value::Binary(a), Value::Binary(b)) => {
                     self.charge_bytes(a.len().saturating_add(b.len()), span)?;
                     with alloc = alloc {
-                        let mut out = Scoped::new(Vec::with_capacity(a.len().saturating_add(b.len()).min(MAX_BYTES)), alloc);
-                        out.inner_mut().extend_from_slice(a.as_ref());
-                        out.inner_mut().extend_from_slice(b.as_ref());
-                        Ok(Value::binary(out.as_slice(), alloc))
+                        let mut out = Vec::with_capacity(a.len().saturating_add(b.len()).min(MAX_BYTES));
+                        out.extend_from_slice(a.as_ref());
+                        out.extend_from_slice(b.as_ref());
+                        let value = Value::binary(out.as_slice(), alloc);
+                        out.drop_with(alloc);
+                        Ok(value)
                     }
                 }
                 (a, b) => binary_type_err("++", &a, &b, span, alloc),
@@ -2809,10 +2811,12 @@ fn scale_unit<'a>(
 }
 
 fn concat_text<'a>(left: &str, right: &str) -> Value<'a> using alloc: Alloc<'a> {
-    let mut out = Scoped::new(String::with_capacity(left.len().saturating_add(right.len()).min(MAX_BYTES)), alloc);
-    out.inner_mut().push_str(left);
-    out.inner_mut().push_str(right);
-    Value::string(out.as_str(), alloc)
+    let mut out = String::with_capacity(left.len().saturating_add(right.len()).min(MAX_BYTES));
+    out.push_str(left);
+    out.push_str(right);
+    let value = Value::string(out.as_str(), alloc);
+    out.drop_with(alloc);
+    value
 }
 
 fn invalid_env_pair(key: &str, value: &str) -> bool {
@@ -3122,17 +3126,16 @@ fn dp_match(
     anchored_start: bool,
     anchored_end: bool,
 ) -> bool using alloc: Alloc<'_> {
-    let mut row = Scoped::new(Vec::from_elem(false, terms.len()), alloc);
+    let mut row = Vec::from_elem(false, terms.len());
     let mut accepted = true;
     for (slot, term) in row.as_mut_slice().iter_mut().zip(terms) {
         *slot = accepted;
         accepted &= matches!(term.quant, Quant::ZeroOrMore | Quant::ZeroOrOne);
     }
-    if accepted && !anchored_end {
-        return true;
-    }
-
     for &ch in text {
+        if accepted && !anchored_end {
+            break;
+        }
         let mut advance = !anchored_start;
         for (slot, term) in row.as_mut_slice().iter_mut().zip(terms) {
             let hit = *slot && term.atom.matches(ch);
@@ -3142,12 +3145,10 @@ fn dp_match(
             advance = hit || (*slot && nullable);
         }
         accepted = advance;
-        if accepted && !anchored_end {
-            return true;
-        }
         if anchored_start && !accepted && !row.as_slice().iter().any(|&b| b) {
-            return false;
+            break;
         }
     }
+    row.drop_with(alloc);
     accepted
 }

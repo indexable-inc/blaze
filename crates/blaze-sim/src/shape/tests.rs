@@ -128,8 +128,8 @@ mod edge_first {
             }
             let mut record = Record::new();
             subject.finish(&mut record);
-            let values = crate::tests::replay_values(&record);
-            let again = draw_all(&Tape::replay(&values));
+            let replay = crate::tests::with_replay_values(&record, Tape::replay);
+            let again = draw_all(&replay);
             if again == first {
                 Ok(())
             } else {
@@ -158,8 +158,8 @@ mod edge_first {
         let Verdict::Failed(failed) = &verdict else {
             panic!("no case of {} repeated a key: {verdict:?}", Config::DEFAULT.cases)
         };
-        let values = crate::tests::replay_values(&failed.least);
-        let keys = keys_of(&Tape::replay(&values));
+        let replay = crate::tests::with_replay_values(&failed.least, Tape::replay);
+        let keys = keys_of(&replay);
         let Ok(first) = usize::try_from(failed.first_len) else {
             panic!("a u32 fits a 64-bit usize");
         };
@@ -167,7 +167,7 @@ mod edge_first {
             "shrunk from {first} to {} choices: keys {keys:?}",
             failed.least.choices.len()
         );
-        assert!(has_equal_pair(&keys), "the least tape {:?} lost the repeat: {keys:?}", values.as_slice());
+        assert!(has_equal_pair(&keys), "the least tape {:?} lost the repeat: {keys:?}", failed.least);
         assert!(
             failed.least.choices.len() < first,
             "the least tape ({} choices) is not smaller than the first failure ({first})",
@@ -220,13 +220,14 @@ mod edge_first {
             repetition,
         );
         let mut map = CountingMap::default();
-        let mut model = crate::tests::scratch_values();
+        let alloc = heap().alloc();
+        let mut model = blaze_own::cap::Vec::new();
         for (at, &(kind, key)) in ops.iter().enumerate() {
             match kind {
                 0 => {
                     map.insert(key);
                     if !model.contains(&key) {
-                        with alloc = heap().alloc() {
+                        with alloc = alloc {
                             model.push(key);
                         }
                     }
@@ -237,7 +238,9 @@ mod edge_first {
                 }
                 _ => {}
             }
-            if map.contains(key) != model.contains(&key) {
+            let held = model.contains(&key);
+            if map.contains(key) != held {
+                model.drop_with(alloc);
                 let names: Vec<String> = ops[..=at]
                     .iter()
                     .map(|&(kind, key)| format!("{} {key}", KINDS[kind]))
@@ -245,11 +248,12 @@ mod edge_first {
                 return Err(Broke::Oracle(format!(
                     "key {key} is in the map: {}, in the model: {}, after [{}]",
                     map.contains(key),
-                    model.contains(&key),
+                    held,
                     names.join(", ")
                 )));
             }
         }
+        model.drop_with(alloc);
         Ok(())
     }
 

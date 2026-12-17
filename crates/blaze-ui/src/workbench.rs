@@ -12,10 +12,10 @@
 use core::alloc::Allocator;
 use core::fmt::Write as _;
 
-use blaze_ecs::guarded::{dismiss, dismiss_in, guard, guard_in};
+use blaze_ecs::guarded::{CapStringWriter, dismiss, dismiss_in, guard, guard_in};
 use blaze_ecs::{Entity, IncrementalCount, Signal};
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, Erased, String as OwnString};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, Erased, FixedString, String as OwnString};
 
 use crate::components::{
     BadgeTone, CanvasBatch, ComputedRect, DockedIn, Focusable, Focused, Hovered, Inspects,
@@ -30,7 +30,7 @@ use crate::shaders::{
 };
 use crate::style::{Align, LayoutStyle, PaintStyle, Sizing};
 use crate::types::{Edges, Rect, Rgba, ThemeKind};
-use crate::ui::UiContext;
+use crate::ui::{UiContext, write_text};
 use crate::virtual_list::VirtualList;
 
 const TOOLBAR_H: f32 = 38.0;
@@ -133,20 +133,6 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         let mut guarded_ui = guard_in(UiContext::new_in(storage)?, alloc);
         let ui = &mut guarded_ui.0;
 
-        // Measure Rust-authored shader outputs once for the Shader IR pane.
-        let mut sdf_wgsl = OwnString::new_in(storage);
-        emit_ui_sdf_wgsl(&mut sdf_wgsl)?;
-        let sdf_wgsl_bytes = sdf_wgsl.len();
-        let mut sdf_msl = OwnString::new_in(storage);
-        emit_ui_sdf_msl(&mut sdf_msl)?;
-        let sdf_msl_bytes = sdf_msl.len();
-        let mut glyph_wgsl = OwnString::new_in(storage);
-        emit_ui_glyph_wgsl(&mut glyph_wgsl)?;
-        let glyph_wgsl_bytes = glyph_wgsl.len();
-        let mut glyph_msl = OwnString::new_in(storage);
-        emit_ui_glyph_msl(&mut glyph_msl)?;
-        let glyph_msl_bytes = glyph_msl.len();
-
         // 1. Top Toolbar
         let toolbar = ui.spawn_toolbar(ui.root, "TopToolbar", TOOLBAR_H)?;
         let _ = ui.spawn_badge(toolbar, "BrandBadge", "BLAZE UI", BadgeTone::Fire)?;
@@ -205,6 +191,20 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         let canvas_ent = ui.spawn_canvas(pane_canvas, "HybridGpuCanvas", ACT_CANVAS)?;
 
         // 4. Pane 3: Shader IR & Generated WGSL Preview
+        // Reuse the shader buffer, leaving the preview source in it last.
+        let mut shader = guard(String::new(), alloc);
+        let mut measure = |emit: fn(&mut dyn core::fmt::Write) -> core::fmt::Result| -> Result<usize, UiError> {
+            shader.0.clear();
+            let mut writer = CapStringWriter::new(&mut shader.0, alloc);
+            let result = emit(&mut writer);
+            writer.finish()?;
+            result?;
+            Ok(shader.0.len())
+        };
+        let sdf_msl_bytes = measure(emit_ui_sdf_msl)?;
+        let glyph_wgsl_bytes = measure(emit_ui_glyph_wgsl)?;
+        let glyph_msl_bytes = measure(emit_ui_glyph_msl)?;
+        let sdf_wgsl_bytes = measure(emit_ui_sdf_wgsl)?;
         let pane_shaders = ui.spawn_pane_root("Pane::ShaderIR", true)?;
         let sh_card = ui.spawn_card(
             pane_shaders,
@@ -212,7 +212,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             LayoutStyle::column().width(Sizing::FILL).pad(Edges::all(8.0)).gap(4.0),
         )?;
         let _ = ui.spawn_label(sh_card, "ShTitle", "Rust-Authored Shaders (crates/gpu -> WGSL & MSL 2.4)", false)?;
-        let mut s_buf = OwnString::new_in(storage);
+        let mut s_buf = FixedString::<64>::new();
         write!(s_buf, "{sdf_wgsl_bytes} B WGSL / {sdf_msl_bytes} B MSL 2.4")?;
         let _ = ui.spawn_property_row(sh_card, "ShRowSdf", "ui_sdf_vs/fs", s_buf.as_str())?;
         s_buf.clear();
@@ -229,8 +229,8 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             Some(ui.prefabs.panel),
         )?;
         let _ = ui.spawn_label(shader_lines_box, "WgslHead", "Generated WGSL (ui_sdf_vs + ui_sdf_fs):", true)?;
-        for (idx, line) in sdf_wgsl.as_str().lines().take(34).enumerate() {
-            let mut nm = OwnString::new_in(storage);
+        for (idx, line) in shader.0.as_str().lines().take(34).enumerate() {
+            let mut nm = FixedString::<8>::new();
             write!(nm, "WgslL{idx}")?;
             let _ = ui.spawn_label(shader_lines_box, nm.as_str(), line, false)?;
         }
@@ -532,7 +532,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
                         self.lab_edit_seq = self.lab_edit_seq.saturating_add(1);
                         let _ = self.ui.set_signal(self.lab_edit_count, self.lab_edit_seq)?;
                         if let Some(&first_row) = self.lab_vlist.pool.first() {
-                            let mut txt = OwnString::new_in(self.ui.alloc());
+                            let mut txt = FixedString::<48>::new();
                             write!(txt, "Row #000000 · patched edit #{}", self.lab_edit_seq)?;
                             let _ = self.ui.set_label_text(first_row, txt.as_str())?;
                         }
@@ -551,7 +551,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
                         let _ = self.lab_vlist.scroll_by(500.0 * 22.0, 24.0 * 22.0);
                         let _ = self.lab_vlist.sync_visible(&mut self.ui, 24.0 * 22.0, bind_lab_row)?;
                         let vis = self.lab_vlist.visible_range(24.0 * 22.0, 0);
-                        let mut s = OwnString::new_in(self.ui.alloc());
+                        let mut s = FixedString::<80>::new();
                         write!(
                             s,
                             "24 pooled ECS entities · row {}..{}",
@@ -761,35 +761,35 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             self.telemetry_syncing = false;
             return Ok(());
         }
-        let storage = self.ui.alloc();
         let ent_n = self.ui.world.live_count();
         let clip_n = self.ui.draw.clips.len();
 
         let mut any = false;
-        let mut s = OwnString::new_in(storage);
+        // The longest badge has four u32 counters and their literal labels.
+        let mut s = FixedString::<96>::new();
         write!(s, "{ent_n} ent")?;
         any |= self.ui.set_label_text(self.badge_entities, s.as_str())?;
 
-        let mut c = OwnString::new_in(storage);
-        write!(c, "{clip_n} clips")?;
-        any |= self.ui.set_label_text(self.badge_clips, c.as_str())?;
+        s.clear();
+        write!(s, "{clip_n} clips")?;
+        any |= self.ui.set_label_text(self.badge_clips, s.as_str())?;
 
-        let mut ins = OwnString::new_in(storage);
+        s.clear();
         if st.full_extract {
-            write!(ins, "full {}B", st.gpu_bytes_patched)?;
+            write!(s, "full {}B", st.gpu_bytes_patched)?;
         } else {
-            write!(ins, "Δ L:{} P:{} {}B", st.layout_nodes_visited, st.paint_nodes_visited, st.gpu_bytes_patched)?;
+            write!(s, "Δ L:{} P:{} {}B", st.layout_nodes_visited, st.paint_nodes_visited, st.gpu_bytes_patched)?;
         }
-        any |= self.ui.set_label_text(self.badge_instances, ins.as_str())?;
+        any |= self.ui.set_label_text(self.badge_instances, s.as_str())?;
 
         if st.layout_nodes_visited > 0 || st.paint_nodes_visited > 0 || st.reactive_evals > 0 {
-            let mut ls = OwnString::new_in(storage);
+            s.clear();
             write!(
-                ls,
+                s,
                 "layout: {} · paint: {} · patch: {} B · evals: {}",
                 st.layout_nodes_visited, st.paint_nodes_visited, st.gpu_bytes_patched, st.reactive_evals
             )?;
-            any |= self.ui.set_sub_text(self.lab_stat_row, ls.as_str())?;
+            any |= self.ui.set_sub_text(self.lab_stat_row, s.as_str())?;
         }
         self.telemetry_syncing = any;
         Ok(())
@@ -797,11 +797,11 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
     fn rebuild_hierarchy(&mut self) -> Result<(), UiError>
     using alloc: Alloc<'a> {
-        let storage = self.ui.alloc();
         self.ui.clear_children(self.hierarchy_list)?;
         self.tree_entities.clear();
 
-        let mut filter_lower = OwnString::new_in(storage);
+        let mut filter = guard(String::new(), alloc);
+        let filter_lower = &mut filter.0;
         if let Some(st) = self.ui.world.get::<TextInputState<A>>(self.search_input)? {
             for ch in st.text.as_str().chars() {
                 for lc in ch.to_lowercase() {
@@ -838,8 +838,9 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         }
 
         let mut rows_added: usize = 0;
-        let mut lower_scratch = OwnString::new_in(storage);
-        let mut row_name = OwnString::new_in(storage);
+        let mut scratch = guard(String::new(), alloc);
+        let lower_scratch = &mut scratch.0;
+        let mut row_name = FixedString::<16>::new();
 
         while let Some((ent, depth)) = stack.pop() {
             if rows_added >= 96 || !self.ui.world.is_alive(ent) {
@@ -880,15 +881,15 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
                 let action = ACT_TREE_ROW_BASE.saturating_add(u32::try_from(row_idx).unwrap_or(0));
 
                 // Copy strings before mutating `self.ui`.
-                let mut lbl_copy = OwnString::new_in(storage);
-                lbl_copy.try_push_str(name)?;
+                lower_scratch.clear();
+                lower_scratch.try_push_str(name)?;
                 row_name.clear();
                 write!(row_name, "TreeRow{row_idx}")?;
 
                 let row_ent = self.ui.spawn_tree_row(
                     self.hierarchy_list,
                     row_name.as_str(),
-                    lbl_copy.as_str(),
+                    lower_scratch.as_str(),
                     kind_str,
                     TreeRowState { depth, has_children, expanded: true, target: Some(ent) },
                     action,
@@ -914,7 +915,6 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
     fn rebuild_inspector(&mut self) -> Result<(), UiError>
     using alloc: Alloc<'a> {
-        let storage = self.ui.alloc();
         self.ui.clear_children(self.inspector_props)?;
         let target = self.inspected;
         if !self.ui.world.is_alive(target) {
@@ -922,8 +922,8 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             return Ok(());
         }
 
-        let mut name_s = OwnString::new_in(storage);
-        name_s.try_push_str(self.ui.world.entity_name(target).unwrap_or("Entity"))?;
+        let mut scratch = guard(String::try_from_str(self.ui.world.entity_name(target).unwrap_or("Entity"))?, alloc);
+        let buf = &mut scratch.0;
         let kind_str = self
             .ui
             .world
@@ -937,19 +937,19 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             LayoutStyle::row().width(Sizing::FILL).height(Sizing::Fixed(24.0)).align(Align::Center),
             None,
         )?;
-        let _ = self.ui.spawn_label(header, "InspName", name_s.as_str(), false)?;
+        let _ = self.ui.spawn_label(header, "InspName", buf.as_str(), false)?;
         let _ = self.ui.spawn_spacer(header)?;
         let _ = self.ui.spawn_badge(header, "InspKind", kind_str, BadgeTone::Fire)?;
 
-        let mut buf = OwnString::new_in(storage);
-        write!(buf, "slot {} · gen {}", target.slot(), target.generation())?;
+        buf.clear();
+        write_text(buf, format_args!("slot {} · gen {}", target.slot(), target.generation()))?;
         let _ = self.ui.spawn_property_row(self.inspector_props, "InspId", "Entity", buf.as_str())?;
 
         // Parent (`ChildOf`) relation
         buf.clear();
         if let Some(parent) = self.ui.world.parent_of(target)? {
             let pn = self.ui.world.entity_name(parent).unwrap_or("Entity");
-            write!(buf, "{pn} (#{})", parent.slot())?;
+            write_text(buf, format_args!("{pn} (#{})", parent.slot()))?;
         } else {
             buf.try_push_str("none (root)")?;
         }
@@ -961,7 +961,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         let isa_targets = isa_targets.0.as_slice();
         if let Some(&pf) = isa_targets.first() {
             let pn = self.ui.world.entity_name(pf).unwrap_or("Prefab");
-            write!(buf, "{pn} (live cascade)")?;
+            write_text(buf, format_args!("{pn} (live cascade)"))?;
         } else if self.ui.world.has_tag(target, self.ui.world.prefab())? {
             buf.try_push_str("Prefab (source)")?;
         } else {
@@ -976,7 +976,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         if let Some(&leaf) = docked.first() {
             buf.clear();
             let ln = self.ui.world.entity_name(leaf).unwrap_or("DockLeaf");
-            write!(buf, "{ln} (#{})", leaf.slot())?;
+            write_text(buf, format_args!("{ln} (#{})", leaf.slot()))?;
             let _ = self.ui.spawn_property_row(self.inspector_props, "InspDocked", "DockedIn", buf.as_str())?;
         }
 
@@ -1005,17 +1005,12 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         // Live ComputedRect
         if let Some(cr) = self.ui.world.get::<ComputedRect>(target)?.copied() {
             buf.clear();
-            write!(
-                buf,
-                "{:.0}×{:.0} @ ({:.0}, {:.0})",
-                cr.rect.w,
-                cr.rect.h,
-                cr.rect.x,
-                cr.rect.y,
-            )?;
+            write_text(buf, format_args!(
+                "{:.0}×{:.0} @ ({:.0}, {:.0})", cr.rect.w, cr.rect.h, cr.rect.x, cr.rect.y,
+            ))?;
             let _ = self.ui.spawn_property_row(self.inspector_props, "InspRect", "ComputedRect", buf.as_str())?;
             buf.clear();
-            write!(buf, "clip[{}] · layer {}", cr.clip_id, cr.layer)?;
+            write_text(buf, format_args!("clip[{}] · layer {}", cr.clip_id, cr.layer))?;
             let _ = self.ui.spawn_property_row(self.inspector_props, "InspClip", "GPU Clip", buf.as_str())?;
         }
 

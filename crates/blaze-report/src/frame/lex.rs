@@ -361,20 +361,29 @@ const ITEMS: &[&str] = &["enum", "fn", "impl", "macro_rules", "mod", "static", "
 fn headers_follow_nested_items_and_tables() {
     with alloc = blaze_own::testing::heap().alloc() {
         let source = "impl Thing { #[attr] fn inner() { { x } } y } z";
-        let byte = |word| frame_size(source.find(word).expect("test token"));
+        let byte = |word| super::tests::at(source, word, 0);
+        let (x, y, z) = (byte("x"), byte("y"), byte("z"));
         let classes = Classes::of(&Rust, source.as_bytes());
-        assert_eq!(classes.enclosing(None, byte("x")), Some(byte("fn")));
-        assert_eq!(classes.enclosing(None, byte("y")), Some(0));
-        assert_eq!(classes.enclosing(None, byte("z")), None);
+        let x_header = classes.enclosing(None, x);
+        let y_header = classes.enclosing(None, y);
+        let z_header = classes.enclosing(None, z);
         classes.free();
+        assert_eq!(x_header, Some(byte("fn")));
+        assert_eq!(y_header, Some(0));
+        assert_eq!(z_header, None);
 
         let source = "[table]\na.b.c = { x = [1,2], y = true }\n[next]\nvalue = 2";
-        let byte = |word| frame_size(source.find(word).expect("test token"));
+        let byte = |word| super::tests::at(source, word, 0);
+        let (y, literal, value) = (byte("y"), byte("true"), byte("value"));
         let classes = Classes::of(&Toml, source.as_bytes());
-        assert_eq!(classes.at(byte("y")), Class::Function);
-        assert_eq!(classes.at(byte("true")), Class::Keyword);
-        assert_eq!(classes.enclosing(None, byte("true")), Some(0));
-        assert_eq!(classes.enclosing(None, byte("value")), Some(byte("[next]")));
+        let key_class = classes.at(y);
+        let literal_class = classes.at(literal);
+        let literal_header = classes.enclosing(None, literal);
+        let value_header = classes.enclosing(None, value);
         classes.free();
+        assert_eq!(key_class, Class::Function);
+        assert_eq!(literal_class, Class::Keyword);
+        assert_eq!(literal_header, Some(0));
+        assert_eq!(value_header, Some(byte("[next]")));
     }
 }

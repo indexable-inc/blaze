@@ -233,21 +233,7 @@ impl BuchiAutomaton {
         req_bit: u8,
         resp_bit: u8,
     ) -> Result<BuchiAutomaton, BuchiError> using alloc: Alloc<'_> {
-        let req = PropMask::bit(req_bit)?;
-        let resp = PropMask::bit(resp_bit)?;
-
-        let mut aut = LinearGuard::new(
-            BuchiAutomaton::new(1)?,
-            move |a: BuchiAutomaton| a.drop_with(alloc),
-        );
-        let q_wait = aut.add_state(0, true)?;
-        let q_starved = aut.add_state(1u64 << 0, false)?;
-
-        aut.add_transition(q_wait, PropGuard::TRUE, q_wait, 0)?;
-        aut.add_transition(q_wait, PropGuard::new(req, resp), q_starved, 0)?;
-        aut.add_transition(q_starved, PropGuard::new(PropMask::EMPTY, resp), q_starved, 1u64 << 0)?;
-
-        Ok(LinearGuard::dismiss(aut))
+        Self::negate_weakly_fair_response(req_bit, resp_bit, &[])
     }
 
     /// Builds a 2-state Generalized Büchi Automaton (TGBA) for the negation of weakly-fair
@@ -378,9 +364,9 @@ impl<'a> DropWith<Alloc<'a>> for BuchiAutomaton {
             state_accept_masks,
             transitions,
         } = self;
-        let _g2 = LinearGuard::new(transitions, move |v| v.drop_with(alloc));
-        let _g1 = LinearGuard::new(state_accept_masks, move |v| v.drop_with(alloc));
         initial_states.drop_with(alloc);
+        state_accept_masks.drop_with(alloc);
+        transitions.drop_with(alloc);
     }
 }
 
@@ -538,14 +524,15 @@ impl<'a, S> DropWith<Alloc<'a>> for ProductGraph<S> {
             red_stack,
             sys_succ_scratch,
         } = self;
-        let _g8 = LinearGuard::new(sys_succ_scratch, move |v| v.drop_with(alloc));
-        let _g7 = LinearGuard::new(red_stack, move |v| v.drop_with(alloc));
-        let _g6 = LinearGuard::new(blue_stack, move |v| v.drop_with(alloc));
-        let _g5 = LinearGuard::new(red_visited, move |v| v.drop_with(alloc));
-        let _g4 = LinearGuard::new(on_blue_stack, move |v| v.drop_with(alloc));
-        let _g3 = LinearGuard::new(blue_visited, move |v| v.drop_with(alloc));
-        let _g2 = LinearGuard::new(edges, move |v| v.drop_with(alloc));
-        let _g1 = LinearGuard::new(edge_ranges, move |v| v.drop_with(alloc));
+        edge_ranges.drop_with(alloc);
+        edges.drop_with(alloc);
+        blue_visited.drop_with(alloc);
+        on_blue_stack.drop_with(alloc);
+        red_visited.drop_with(alloc);
+        blue_stack.drop_with(alloc);
+        red_stack.drop_with(alloc);
+        // User-defined state destructors may unwind while dropping states.
+        let _scratch = LinearGuard::new(sys_succ_scratch, move |v| v.drop_with(alloc));
         states.drop_with(alloc);
     }
 }
@@ -665,31 +652,27 @@ impl<S> ProductGraph<S> {
         let blue = self.blue_stack.as_slice();
         let bounds = self.bound_error();
         let entry_pos = blue.iter().position(|entry| entry.node == cycle_entry).ok_or(bounds)?;
-        let mut prefix = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<S>| v.drop_with(alloc),
+        let mut lasso = LinearGuard::new(
+            LassoCounterexample {
+                prefix: CompactVec::new(),
+                cycle: CompactVec::new(),
+                states_explored: self.states.len(),
+            },
+            move |l: LassoCounterexample<S>| l.drop_with(alloc),
         );
         for entry in blue.iter().take(entry_pos) {
             let state = self.states.as_slice().get(entry.node).ok_or(bounds)?;
-            prefix.try_push(state.sys.clone()).map_err(|_| BuchiError::AllocFailure)?;
+            lasso.prefix.try_push(state.sys.clone()).map_err(|_| BuchiError::AllocFailure)?;
         }
 
         // The two DFS paths share the accepting seed. Include it only on the blue path.
         let (_, red_tail) = self.red_stack.as_slice().split_first().ok_or(bounds)?;
-        let mut cycle = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<S>| v.drop_with(alloc),
-        );
         for entry in blue.iter().skip(entry_pos).chain(red_tail.iter()) {
             let state = self.states.as_slice().get(entry.node).ok_or(bounds)?;
-            cycle.try_push(state.sys.clone()).map_err(|_| BuchiError::AllocFailure)?;
+            lasso.cycle.try_push(state.sys.clone()).map_err(|_| BuchiError::AllocFailure)?;
         }
 
-        Ok(LassoCounterexample {
-            prefix: LinearGuard::dismiss(prefix),
-            cycle: LinearGuard::dismiss(cycle),
-            states_explored: self.states.len(),
-        })
+        Ok(LinearGuard::dismiss(lasso))
     }
 }
 
@@ -885,11 +868,8 @@ pub fn check_trace_lasso(
         return Err(BuchiError::InvalidLoopStart { loop_start, trace_len: props.len() });
     };
     let sys = TraceLassoSystem { props, initial, cycle_entry: (loop_start, mask) };
-    let outcome = LinearGuard::new(
-        check_liveness(&sys, neg_property, config)?,
-        move |out: LivenessOutcome<(usize, PropMask)>| out.drop_with(alloc),
-    );
-    match &*outcome {
+    let outcome = check_liveness(&sys, neg_property, config)?;
+    let result = match &outcome {
         LivenessOutcome::Violated(_) => Ok(true),
         LivenessOutcome::Holds { .. } => Ok(false),
         LivenessOutcome::BoundExceeded { product_states, transitions } => {
@@ -898,5 +878,7 @@ pub fn check_trace_lasso(
                 transitions: *transitions,
             })
         }
-    }
+    };
+    outcome.drop_with(alloc);
+    result
 }

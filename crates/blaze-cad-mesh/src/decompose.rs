@@ -470,10 +470,13 @@ impl Ctx<'_, '_, '_> {
         let points = cell_points(self, &cell, self.scratch)?;
         match convex_hull(points.as_slice(), HullOpts { limits: self.limits, alloc, scratch: self.scratch }) {
             Ok(hull) => {
-                let hull = crate::vecs::guard(hull, alloc);
-                let volume = hull.checked_volume().ok_or(DecomposeError::InvalidHull { cell })?;
-                let concavity = volume - self.grid.volume(&cell).ok_or(DecomposeError::InvalidHull { cell })?;
-                Ok(Some(ConvexPiece { hull: LinearGuard::dismiss(hull), cell, concavity }))
+                let Some(concavity) = hull.checked_volume().and_then(|volume| {
+                    self.grid.volume(&cell).map(|inside| volume - inside)
+                }) else {
+                    hull.drop_with(alloc);
+                    return Err(DecomposeError::InvalidHull { cell });
+                };
+                Ok(Some(ConvexPiece { hull, cell, concavity }))
             }
             Err(HullError::TooFewPoints { .. } | HullError::Degenerate { .. }) => Ok(None),
             Err(error) => Err(DecomposeError::Hull { cell, error }),

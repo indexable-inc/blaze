@@ -21,10 +21,10 @@ pub(crate) fn scratch_values() -> ScratchValues {
     LinearGuard::new(cap::Vec::new(), release)
 }
 
-pub(crate) fn replay_values(record: &crate::tape::Record) -> ScratchValues {
+pub(crate) fn with_replay_values<R>(record: &crate::tape::Record, read: impl FnOnce(&[u64]) -> R) -> R {
     let mut values = scratch_values();
     with alloc = heap().alloc() {
         record.values_cap(&mut values);
     }
-    values
+    read(values.as_slice())
 }

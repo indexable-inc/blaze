@@ -5,6 +5,18 @@
   "last_pr": 4083,
   "fixed": [
     {
+      "pr": 0,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove redundant guards from knot generation and field tests.",
+      "mechanism": "Build clamped knots in a preallocated capability vector and release it on extension failure. Use fixed arrays for sweep frames and release the encoding buffer before checking rollback.",
+      "files": [
+        "crates/blaze-cad-field/src/nurbs.rs",
+        "crates/blaze-cad-field/src/tests.rs"
+      ],
+      "verification": "Static review only. No builds or tests ran."
+    },
+    {
       "lane": "H399",
       "severity": "P1",
       "summary": "Port curve outputs and graph, compiler and emitter maps to capability containers. Propagate allocation failures through construction, tape encoding, evaluation and inspection.",

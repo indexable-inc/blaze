@@ -418,8 +418,9 @@ impl TermServer {
         self.update_registry(|reg| {
             let alloc = reg.allocator();
             let (resp, mutated) = reg.apply_json(raw, self.server_meta(), alloc);
-            let resp = LinearGuard::new(resp, |s| s.drop_with(alloc));
-            Ok((resp.as_str().to_owned(), mutated))
+            let reply = resp.as_str().to_owned();
+            resp.drop_with(alloc);
+            Ok((reply, mutated))
         })
         .unwrap_or_else(|failure| match failure {
             UpdateFailure::Rejected(reason) => {
@@ -439,9 +440,10 @@ impl TermServer {
         self.update_registry(|reg| {
             let alloc = reg.allocator();
             let outcome = reg.apply_osc_7770(payload, self.server_meta(), alloc);
-            let outcome = LinearGuard::new(outcome, |o| o.drop_with(alloc));
+            let mutated = outcome.mutated;
             let reply = outcome.reply_osc.as_ref().map(|s| s.as_str().to_owned());
-            Ok(((outcome.mutated, reply), outcome.mutated))
+            outcome.drop_with(alloc);
+            Ok(((mutated, reply), mutated))
         })
         .unwrap_or_else(|failure| match failure {
             UpdateFailure::Rejected(reason) => {
@@ -591,7 +593,11 @@ impl TermServer {
         self.update_registry(|reg| {
             match reg.register_symbol(name, requested_cp, width_cells, LinearGuard::dismiss(source)) {
                 Ok(rec) => Ok((SymbolSnapshot::from_record(rec), true)),
-                Err(e) => Err(LinearGuard::new(e, |e| e.drop_with(alloc)).to_string()),
+                Err(e) => {
+                    let reason = e.to_string();
+                    e.drop_with(alloc);
+                    Err(reason)
+                }
             }
         })
         .map_err(UpdateFailure::message)
@@ -613,7 +619,11 @@ impl TermServer {
         self.update_registry(|reg| {
             match reg.bind_entity(LinearGuard::dismiss(meta)) {
                 Ok(bound) => Ok((EntitySnapshot::from_meta(bound), true)),
-                Err(e) => Err(LinearGuard::new(e, |e| e.drop_with(alloc)).to_string()),
+                Err(e) => {
+                    let reason = e.to_string();
+                    e.drop_with(alloc);
+                    Err(reason)
+                }
             }
         })
         .map_err(UpdateFailure::message)

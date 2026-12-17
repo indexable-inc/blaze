@@ -416,33 +416,36 @@ fn main() -> Exit {
 #[cfg(test)]
 mod tests {
     use super::{
-        BufReader, BufReaderOpts, CliError, Cx, Frame, Io, MAX_MESSAGE_BYTES, McpCore, OwnVec,
+        BufReader, BufReaderOpts, CliError, Cx, Frame, Io, MAX_MESSAGE_BYTES, McpCore,
         Response, Step, ToolInput, decode_sibling_reply, guarded, read_bounded_line,
     };
     use bstd::input::In;
 
-    fn scripted_input(bytes: &[u8]) -> (Cx, In) {
+    fn scripted_input(bytes: &[u8]) -> Result<(Cx, In), &'static str> {
         let io = Io::simulated(bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL));
-        let Some(()) = io.with_sim(|sim| {
+        io.with_sim(|sim| {
             sim.stdin(bytes);
             sim.stdin_ends();
-        }) else { panic!("expected simulated input") };
-        let Ok(cx) = io.cx(bstd::entry::MAIN_BUDGET, bstd::mem::TASK_FRAME) else {
-            panic!("could not create input context");
-        };
-        let Ok(input) = io.need_input() else { panic!("missing simulated stdin") };
-        (cx, input)
+        }).ok_or("expected simulated input")?;
+        let cx = io.cx(bstd::entry::MAIN_BUDGET, bstd::mem::TASK_FRAME)
+            .map_err(|_| "could not create input context")?;
+        let input = io.need_input().map_err(|_| "missing simulated stdin")?;
+        Ok((cx, input))
     }
 
     #[test]
     fn bounded_lines_distinguish_crlf_overflow_and_missing_delimiter() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut bytes = OwnVec::from_elem_in(b' ', MAX_MESSAGE_BYTES, heap.shared());
-        bytes.extend_from_slice(b"\r\n");
-        bytes.resize(bytes.len() + MAX_MESSAGE_BYTES, b' ');
-        bytes.extend_from_slice(b"\rX\n{}\n  cOntent-lEngth : 2\r\n{}");
-        let (cx, input) = scripted_input(bytes.as_slice());
+        let (cx, input) = with alloc = alloc {
+            let mut bytes = guarded::Scratch::new();
+            bytes.resize(MAX_MESSAGE_BYTES, b' ');
+            bytes.extend_from_slice(b"\r\n");
+            let padded_len = bytes.len() + MAX_MESSAGE_BYTES;
+            bytes.resize(padded_len, b' ');
+            bytes.extend_from_slice(b"\rX\n{}\n  cOntent-lEngth : 2\r\n{}");
+            scripted_input(bytes.as_slice())
+        }?;
         let mut buf = [0; 257];
         let mut reader = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf })
             .map_err(|_| "empty input buffer")?;
@@ -466,11 +469,15 @@ mod tests {
     fn oversized_header_padding_and_unterminated_records_are_bounded() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut bytes = OwnVec::from_elem_in(b' ', MAX_MESSAGE_BYTES, heap.shared());
-        bytes.extend_from_slice(b"Content-Length: 2\r\n");
-        bytes.resize(bytes.len() + 2 * MAX_MESSAGE_BYTES, b' ');
-        bytes.extend_from_slice(b"{}\n");
-        let (cx, input) = scripted_input(bytes.as_slice());
+        let (cx, input) = with alloc = alloc {
+            let mut bytes = guarded::Scratch::new();
+            bytes.resize(MAX_MESSAGE_BYTES, b' ');
+            bytes.extend_from_slice(b"Content-Length: 2\r\n");
+            let padded_len = bytes.len() + 2 * MAX_MESSAGE_BYTES;
+            bytes.resize(padded_len, b' ');
+            bytes.extend_from_slice(b"{}\n");
+            scripted_input(bytes.as_slice())
+        }?;
         let mut buf = [0; 8192];
         let mut reader = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf })
             .map_err(|_| "empty input buffer")?;
@@ -538,7 +545,7 @@ mod tests {
                 "\n",
             )
             .as_bytes(),
-        );
+        )?;
         let mut buf = [0; 257];
         let mut cursor = BufReader::try_new(BufReaderOpts { inner: ToolInput(&input), buf: &mut buf })
             .map_err(|_| "empty input buffer")?;

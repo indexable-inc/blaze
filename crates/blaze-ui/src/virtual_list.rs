@@ -9,13 +9,14 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::Entity;
-use blaze_own::cap::Vec;
+use blaze_ecs::guarded::guard;
+use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, Erased};
 
 use crate::components::{ActionTag, Hidden, TreeRowState};
 use crate::error::UiError;
 use crate::types::f64_to_f32;
-use crate::ui::UiContext;
+use crate::ui::{UiContext, write_text};
 
 /// Visible slice computed by [`VirtualList::visible_range`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -267,16 +268,15 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         self.action_base = action_base;
         self.pool.clear();
         self.rows.bound_item.clear();
-        let storage = ui.alloc();
-        let mut name_buf = blaze_own::String::new_in(storage);
+        let mut name_buf = guard(String::new(), alloc);
         for i in 0..pool_size {
-            name_buf.clear();
-            core::fmt::write(&mut name_buf, format_args!("{prefix}_{i}"))?;
+            name_buf.0.clear();
+            write_text(&mut name_buf.0, format_args!("{prefix}_{i}"))?;
             let index = u32::try_from(i)?;
             let act = action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
             let row = ui.spawn_tree_row(
                 parent,
-                name_buf.as_str(),
+                name_buf.0.as_str(),
                 "",
                 "",
                 TreeRowState { depth: 0, has_children: false, expanded: false, target: None },

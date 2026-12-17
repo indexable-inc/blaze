@@ -6,6 +6,24 @@
   "last_pr": 4177,
   "fixed": [
     {
+      "lane": "H556",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove 27 stored-allocator string constructions and one outline guard.",
+      "mechanism": "Reuse capability strings through CapStringWriter and use fixed buffers for bounded text. Release outline curves on allocation failure and degenerate bounds. Preserve clip restoration, rollback, nested teardown and public text types.",
+      "files": [
+        "crates/blaze-ui/src/dock.rs",
+        "crates/blaze-ui/src/draw.rs",
+        "crates/blaze-ui/src/extract.rs",
+        "crates/blaze-ui/src/slug.rs",
+        "crates/blaze-ui/src/tests.rs",
+        "crates/blaze-ui/src/ui.rs",
+        "crates/blaze-ui/src/virtual_list.rs",
+        "crates/blaze-ui/src/workbench.rs"
+      ],
+      "verification": "Static source review only. No builds or tests ran."
+    },
+    {
       "pr": 0,
       "lane": "H520",
       "severity": "P2",

@@ -345,17 +345,18 @@ impl MuGraph {
     }
 
     pub fn clone_in(&self) -> Result<Self, MuGraphError> using alloc: Alloc<'_> {
-        let mut copy = LinearGuard::new(Self::new(), |graph: Self| graph.drop_with(alloc));
+        let mut copy = Self::new();
         let Ok(()) = copy.ops.try_extend_from_slice(self.ops.as_slice())
             .and_then(|()| copy.shapes.try_extend_from_slice(self.shapes.as_slice()))
             .and_then(|()| copy.levels.try_extend_from_slice(self.levels.as_slice()))
             .and_then(|()| copy.layouts.try_extend_from_slice(self.layouts.as_slice()))
             .and_then(|()| copy.degrees.try_extend_from_slice(self.degrees.as_slice()))
         else {
+            copy.drop_with(alloc);
             return Err(MuGraphError::Allocation);
         };
         copy.output = self.output;
-        Ok(LinearGuard::dismiss(copy))
+        Ok(copy)
     }
 
     fn inputs(&self) -> impl Iterator<Item = (u16, TensorShape)> + '_ {
@@ -601,15 +602,7 @@ impl TensorArithmetic for FieldTrial {
 }
 
 fn filled<T: Copy>(count: usize, value: T) -> Result<Vec<T>, MuGraphError> using alloc: Alloc<'_> {
-    let mut values = Vec::new();
-    if values.try_reserve_exact(count).is_err() {
-        values.drop_with(alloc);
-        return Err(MuGraphError::Allocation);
-    }
-    for _ in 0..count {
-        values.push(value);
-    }
-    Ok(values)
+    Vec::try_from_elem(value, count).map_err(|_| MuGraphError::Allocation)
 }
 
 fn live_nodes(graph: &MuGraph, output: NodeId) -> Result<Vec<bool>, MuGraphError>
@@ -966,13 +959,14 @@ pub fn verify_schwartz_zippel(
     let mut rng = SplitMix64(seed);
     for trial in 0..trials {
         let arith = FieldTrial::new(&mut rng);
-        let left = LinearGuard::new(evaluate(lhs, a, &live_a, &arith, trial)?, |v: Vec<u64>| {
-            v.drop_with(alloc);
+        let left = evaluate(lhs, a, &live_a, &arith, trial)?;
+        let difference = evaluate(rhs, b, &live_b, &arith, trial).map(|right| {
+            let index = left.iter().zip(right.iter()).position(|(a, b)| a != b);
+            right.drop_with(alloc);
+            index
         });
-        let right = LinearGuard::new(evaluate(rhs, b, &live_b, &arith, trial)?, |v: Vec<u64>| {
-            v.drop_with(alloc);
-        });
-        if let Some(elem_index) = left.iter().zip(right.iter()).position(|(a, b)| a != b) {
+        left.drop_with(alloc);
+        if let Some(elem_index) = difference? {
             return Err(MuGraphError::Inequivalent { trial, elem_index });
         }
     }
@@ -1547,10 +1541,10 @@ mod tests {
 
     fn eval_f64(graph: &MuGraph, seed: u64) -> Result<Vec<f64>, MuGraphError> using alloc: Alloc<'_> {
         let output = graph.output().ok_or(MuGraphError::ShapeMismatch)?;
-        let live = LinearGuard::new(live_nodes(graph, output)?, move |v: Vec<bool>| {
-            v.drop_with(alloc);
-        });
-        evaluate(graph, output, &live, &Reference(seed), 0)
+        let live = live_nodes(graph, output)?;
+        let result = evaluate(graph, output, &live, &Reference(seed), 0);
+        live.drop_with(alloc);
+        result
     }
 
     fn push(graph: &mut MuGraph, op: MuOp, shape: TensorShape) -> Result<NodeId, MuGraphError> using alloc: Alloc<'_> {
@@ -1611,10 +1605,15 @@ mod tests {
 
     fn reference_agrees(lhs: &MuGraph, rhs: &MuGraph, seed: u64, tolerance: f64) -> Result<bool, MuGraphError>
     using alloc: Alloc<'_> {
-        let left = LinearGuard::new(eval_f64(lhs, seed)?, move |v: Vec<f64>| v.drop_with(alloc));
-        let right = LinearGuard::new(eval_f64(rhs, seed)?, move |v: Vec<f64>| v.drop_with(alloc));
-        Ok(left.len() == right.len()
-            && left.iter().zip(right.iter()).all(|(&a, &b)| (a - b).abs() <= tolerance))
+        let left = eval_f64(lhs, seed)?;
+        let result = eval_f64(rhs, seed).map(|right| {
+            let agrees = left.len() == right.len()
+                && left.iter().zip(right.iter()).all(|(&a, &b)| (a - b).abs() <= tolerance);
+            right.drop_with(alloc);
+            agrees
+        });
+        left.drop_with(alloc);
+        result
     }
 
     #[test]
@@ -1658,16 +1657,21 @@ mod tests {
             let graph = LinearGuard::new(mlp_graph(4)?, move |v: MuGraph| v.drop_with(alloc));
             let target = TargetModel::APPLE_M4;
             let optimized = superoptimize_mugraph(&graph, &target, SuperoptBudget::RELEASE_DEFAULT)?;
-            let optimized = LinearGuard::new(optimized, move |v: VerifiedMuGraph| v.drop_with(alloc));
-            assert!(optimized.stats().verified_equivalences > 0);
-            assert_eq!(optimized.stats().global_mem_roundtrips_saved, 2);
-            assert!(reference_agrees(&graph, optimized.graph(), 83, 0.0)?);
+            let stats = optimized.stats();
+            let agrees = reference_agrees(&graph, optimized.graph(), 83, 0.0);
+            optimized.drop_with(alloc);
+            assert!(stats.verified_equivalences > 0);
+            assert_eq!(stats.global_mem_roundtrips_saved, 2);
+            assert!(agrees?);
 
             let disabled = superoptimize_mugraph(&graph, &target, SuperoptBudget::DISABLED)?;
-            let disabled = LinearGuard::new(disabled, move |v: VerifiedMuGraph| v.drop_with(alloc));
-            assert_eq!(disabled.stats(), MuGraphStats::default());
-            assert_eq!(disabled.cert(), None);
-            assert_eq!(disabled.graph().ops(), graph.ops());
+            let stats = disabled.stats();
+            let cert = disabled.cert();
+            let unchanged = disabled.graph().ops() == graph.ops();
+            disabled.drop_with(alloc);
+            assert_eq!(stats, MuGraphStats::default());
+            assert_eq!(cert, None);
+            assert!(unchanged);
         }
         Ok(())
     }
@@ -1690,13 +1694,16 @@ mod tests {
                 schwartz_zippel_trials: 2,
                 ..SuperoptBudget::RELEASE_DEFAULT
             })?;
-            let optimized = LinearGuard::new(optimized, move |v: VerifiedMuGraph| v.drop_with(alloc));
-            let cert = optimized.cert().ok_or("missing certificate")?;
+            let cert = optimized.cert();
+            let stats = optimized.stats();
+            let agrees = reference_agrees(&graph, optimized.graph(), 91, 1e-12);
+            optimized.drop_with(alloc);
+            let cert = cert.ok_or("missing certificate")?;
             assert_eq!(cert.max_degree, 2);
             assert_eq!(cert.trials, 2);
             assert_eq!(cert.sound_bits(), 118);
-            assert_eq!(optimized.stats().global_mem_roundtrips_saved, 1);
-            assert!(reference_agrees(&graph, optimized.graph(), 91, 1e-12)?);
+            assert_eq!(stats.global_mem_roundtrips_saved, 1);
+            assert!(agrees?);
         }
         Ok(())
     }
@@ -1779,14 +1786,17 @@ mod tests {
                 (&*attention, SuperoptPlant::None, ControlFinding::ReferenceMismatch),
             ] {
                 let result = search(graph, &target, policy, budget, injected).map_err(harness)?;
-                let result = LinearGuard::new(result, move |v: VerifiedMuGraph| v.drop_with(alloc));
                 if result.stats().rejected_inequivalences > 0 {
-                    if result.graph().ops() != graph.ops() {
+                    let changed = result.graph().ops() != graph.ops();
+                    result.drop_with(alloc);
+                    if changed {
                         return Err(Broken::Oracle(ControlFinding::PlantAdmitted));
                     }
                     return Err(Broken::Oracle(finding));
                 }
-                if !reference_agrees(graph, result.graph(), seed, 1e-9).map_err(harness)? {
+                let agrees = reference_agrees(graph, result.graph(), seed, 1e-9);
+                result.drop_with(alloc);
+                if !agrees.map_err(harness)? {
                     return Err(Broken::Oracle(ControlFinding::ReferenceMismatch));
                 }
             }

@@ -153,13 +153,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     fn spawn_unique<'a>(&mut self, world: &mut World<'a>, name: &str) -> Result<Entity, UiError>
     using alloc: Alloc<'a> {
         let ord = self.take_order()?;
-        if world.entity_by_name(name).is_none() {
-            Ok(world.spawn_named(name)?)
-        } else {
-            let mut uniq = blaze_own::String::new_in(self.alloc);
-            core::fmt::write(&mut uniq, format_args!("{name}#{ord}"))?;
-            Ok(world.spawn_named(uniq.as_str())?)
-        }
+        crate::ui::spawn_ordered(world, name, ord)
     }
 
     /// Spawn a new `DockLeaf` entity.

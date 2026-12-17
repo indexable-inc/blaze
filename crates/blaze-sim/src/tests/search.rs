@@ -67,14 +67,6 @@ fn least_unsorted(m: usize) -> Vec<u64> {
     }
 }
 
-/// The values a verdict's least tape holds, trailing zeros cut, or why there is none.
-fn least_of(verdict: &Verdict) -> Result<crate::tests::ScratchValues, String> {
-    let Verdict::Failed(failed) = verdict else {
-        return Err(format!("the search did not end `Failed`: {verdict:?}"));
-    };
-    Ok(crate::tests::replay_values(&failed.least))
-}
-
 /// Whether a search (with `plant`) over `body` ends on exactly `least`.
 fn ends_on(
     plant: Plant,
@@ -82,13 +74,13 @@ fn ends_on(
     least: &[u64],
 ) -> Result<(), String> {
     let verdict = search_planted(Config::DEFAULT, plant, body);
-    let values = least_of(&verdict)?;
-    match values.as_slice() == least {
+    let Verdict::Failed(failed) = &verdict else {
+        return Err(format!("the search did not end `Failed`: {verdict:?}"));
+    };
+    crate::tests::with_replay_values(&failed.least, |values| match values == least {
         true => Ok(()),
-        false => {
-            Err(format!("the search ended on {:?}, not the least failing tape {least:?}", values.as_slice()))
-        }
-    }
+        false => Err(format!("the search ended on {values:?}, not the least failing tape {least:?}")),
+    })
 }
 
 /// The invariant: a search over a body with a known least failing tape ends on exactly that tape.
@@ -180,8 +172,8 @@ fn replays_exactly(plant: Plant, t: u64) -> Result<(), String> {
     let Verdict::Failed(failed) = &found else {
         return Err(format!("the search did not end `Failed`: {found:?}"));
     };
-    let values = least_of(&found)?;
-    let config = Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(values.to_vec()) });
+    let values = crate::tests::with_replay_values(&failed.least, |values| values.to_vec());
+    let config = Config::DEFAULT.given(Given { seed: None, seeds: None, tape: Some(values) });
     let replay = search(config, |inner| at_least(inner, t));
     let Verdict::Failed(again) = &replay else {
         return Err(format!("the least tape, given back, did not fail: {replay:?}"));
@@ -363,7 +355,7 @@ fn a_given_seed_runs_alone_and_is_shrunk() {
     assert_eq!(phases.last(), Some(&Phase::Final));
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases), (Some(7), 1, 1));
-    assert_eq!(crate::tests::replay_values(&failed.least).as_slice(), &[1]);
+    assert!(crate::tests::with_replay_values(&failed.least, |values| values == [1]));
 }
 
 #[test]
@@ -373,7 +365,7 @@ fn a_given_tape_runs_alone_with_no_shrinking() {
     assert_eq!(phases, vec![Phase::Given]);
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases, failed.shrink_runs), (None, 1, 1, 0));
-    assert_eq!(crate::tests::replay_values(&failed.least).as_slice(), &[0, 5]);
+    assert!(crate::tests::with_replay_values(&failed.least, |values| values == [0, 5]));
 }
 
 #[test]

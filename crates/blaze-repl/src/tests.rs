@@ -317,6 +317,7 @@ fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
 
         // Redefine `Point` with a different layout!
         let redef = stage_ok(&session, "struct Point { x: f64, y: f64, z: f64 }");
+        let redef = LinearGuard::new(redef, |cell| cell.drop_with(alloc));
         assert_eq!(redef.stale_var_names.len(), 2);
         assert!(redef.stale_var_names.iter().any(|n| n.as_str() == "p"));
         assert!(redef.stale_var_names.iter().any(|n| n.as_str() == "w"));
@@ -331,7 +332,8 @@ fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
             }
         }
 
-        let out = session.commit(redef);
+        let out = session.commit(LinearGuard::dismiss(redef));
+        let out = LinearGuard::new(out, |out| out.drop_with(alloc));
         assert_eq!(out.evicted_slots.len(), 2);
         assert!(
             out.evicted_slots.iter().any(|e| e.name.as_str() == "p"
@@ -345,8 +347,6 @@ fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
                 && e.ptr == SlotAddr(0xA002)
                 && e.drop_fn == DropFnAddr(0xF002))
         );
-        out.drop_with(alloc);
-
         assert!(session.var("p").is_none());
         assert!(session.var("w").is_none());
         assert_eq!(session.vars().len(), 1);
@@ -358,8 +358,9 @@ fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
             Ok(_) => panic!("must reject stale hash"),
             Err(err) => err,
         };
-        assert!(matches!(err, StateError::LayoutMismatch { .. }));
+        let layout_mismatch = matches!(err, StateError::LayoutMismatch { .. });
         err.drop_with(alloc);
+        assert!(layout_mismatch);
     }
     counting.assert_empty();
 }

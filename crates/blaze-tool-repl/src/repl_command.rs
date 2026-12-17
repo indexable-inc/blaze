@@ -440,8 +440,9 @@ fn changed_paths_preserve_git_framing() {
     with alloc = alloc {
         match changed_paths("?? z\nfile\0 M  x \0", " x \0") {
             Ok(paths) => {
-                let paths = LinearGuard::new(paths, |v| v.drop_with_alloc_elems(alloc));
-                assert!(paths.iter().map(|s| s.as_str()).eq([" x ", "z\nfile"]));
+                let framed = paths.iter().map(|s| s.as_str()).eq([" x ", "z\nfile"]);
+                paths.drop_with_alloc_elems(alloc);
+                assert!(framed);
             }
             Err(err) => panic!("{}", guard(err, alloc).0.as_str()),
         }
@@ -450,10 +451,13 @@ fn changed_paths_preserve_git_framing() {
             repeated.0.push_str("x\0");
         }
         for (status, diff) in [(" M truncated", ""), ("", repeated.as_str())] {
-            let parsed = changed_paths(status, diff)
-                .map(|paths| LinearGuard::new(paths, |v| v.drop_with_alloc_elems(alloc)))
-                .map_err(|err| guard(err, alloc));
-            assert!(parsed.is_err());
+            match changed_paths(status, diff) {
+                Ok(paths) => {
+                    paths.drop_with_alloc_elems(alloc);
+                    panic!("accepted invalid git path records");
+                }
+                Err(err) => err.drop_with(alloc),
+            }
         }
     }
 }
@@ -1264,11 +1268,9 @@ fn eval_ephemeral_once(
         let resp = repl.eval_formatted(
             cx, code, false, edition, format, fs, env, net, host, clock, rng, phases, heap,
         );
-        let ok = resp.ok;
-        let write_res = emit_eval_output(cx, out, &resp, json_mode);
-        resp.drop_with(raw_alloc);
-        write_res?;
-        Ok::<Status, CliError>(if ok { Status::OK } else { Status::FAILED })
+        let resp = LinearGuard::new(resp, |r| r.drop_with(raw_alloc));
+        emit_eval_output(cx, out, &resp, json_mode)?;
+        Ok::<Status, CliError>(if resp.ok { Status::OK } else { Status::FAILED })
     }
 }
 
@@ -2069,7 +2071,8 @@ fn close_session(
         req.free();
         match close_res {
             Ok(reply) => {
-                let outcome = match &reply {
+                let reply = LinearGuard::new(reply, |r| r.drop_with(raw_alloc));
+                match &*reply {
                     SessionReply::Closed => Ok(()),
                     SessionReply::Error(msg) => {
                         Err(CliError::UsageText(crate::format_usage_text(&msg.as_str())))
@@ -2077,9 +2080,7 @@ fn close_session(
                     SessionReply::Eval(_) | SessionReply::Pong { .. } => {
                         Err(CliError::Text { what: "REPL session worker did not acknowledge close" })
                     }
-                };
-                reply.free();
-                outcome?;
+                }?;
             }
             Err(SessionRpcError::ConnectFailed(connect_error)) => {
                 lock_session(cx, clock, home_dir, sock_rel.as_str(), connect_error)?.unlock(cx)?;
@@ -2125,10 +2126,6 @@ fn reset_named_session(
     let home_dir = home.dir();
     ensure_private_repl_dir(cx, home_dir)?;
     with alloc = raw_alloc {
-        let snap_rel = LinearGuard::new(
-            session_snapshot_rel(ws_hex, name).map_err(CliError::Usage)?,
-            |s| s.drop_with(raw_alloc),
-        );
         let sock_rel = LinearGuard::new(
             session_socket_rel(ws_hex, name).map_err(CliError::Usage)?,
             |s| s.drop_with(raw_alloc),
@@ -2138,7 +2135,8 @@ fn reset_named_session(
         req.free();
         match reset_res {
             Ok(reply) => {
-                let outcome = match &reply {
+                let reply = LinearGuard::new(reply, |r| r.drop_with(raw_alloc));
+                match &*reply {
                     SessionReply::Eval(resp) => {
                         if resp.ok {
                             Ok(())
@@ -2152,21 +2150,24 @@ fn reset_named_session(
                     SessionReply::Pong { .. } | SessionReply::Closed => {
                         Err(CliError::Text { what: "unexpected reply from REPL session worker on reset" })
                     }
-                };
-                reply.free();
-                outcome?;
+                }?;
             }
             // A live worker already published its reset. Deleting that snapshot
             // here can race with the next successful evaluation.
             Err(SessionRpcError::ConnectFailed(connect_error)) => {
-                let owner = lock_session(cx, clock, home_dir, sock_rel.as_str(), connect_error)?;
+                let snap_rel = LinearGuard::new(
+                    session_snapshot_rel(ws_hex, name).map_err(CliError::Usage)?,
+                    |s| s.drop_with(raw_alloc),
+                );
                 let sp = Path::new(snap_rel.as_str())?;
-                match home_dir.remove_synced(cx, &sp) {
+                let owner = lock_session(cx, clock, home_dir, sock_rel.as_str(), connect_error)?;
+                let removed = home_dir.remove_synced(cx, &sp);
+                owner.unlock(cx)?;
+                match removed {
                     Ok(()) => {}
                     Err(err) if err.kind == FsKind::NotFound => {}
                     Err(err) => return Err(CliError::from(err)),
                 }
-                owner.unlock(cx)?;
             }
             Err(SessionRpcError::Failed(err)) => return Err(err),
         }

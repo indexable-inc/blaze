@@ -72,9 +72,10 @@ impl DropWith<Alloc<'_>> for Components {
 
 /// `view`'s components, in `alloc` (which also holds the scratch, freed before return).
 pub fn components<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
-    let spots = crate::vecs::guard(spots(view.positions(), alloc)?, alloc);
-    let halves = halves(view.triangles(), &spots.of_vertex, alloc)?;
-    components_from(halves.as_slice(), view.triangle_count(), alloc)
+    let spots = spots(view.positions(), alloc)?;
+    let halves = halves(view.triangles(), &spots.of_vertex, alloc);
+    spots.drop_with(alloc);
+    components_from(halves?.as_slice(), view.triangle_count(), alloc)
 }
 
 pub(crate) fn components_from<'a>(halves: &[Half], triangles: u32, alloc: Alloc<'a>) -> Result<Components, AllocFailure> {
@@ -226,10 +227,12 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
             non_manifold_edges += 1;
         }
     }
-    let comps = crate::vecs::guard(components_from(hs.as_slice(), triangles, scratch)?, scratch);
+    let comps = components_from(hs.as_slice(), triangles, scratch)?;
+    let components = comps.count;
+    comps.drop_with(scratch);
     let euler = i64::from(vertices) - i64::from(edges) + i64::from(triangles);
     let genus = if open_edges == 0 && non_manifold_edges == 0 {
-        let two_g = 2 * i64::from(comps.count) - euler;
+        let two_g = 2 * i64::from(components) - euler;
         if two_g >= 0 && two_g % 2 == 0 {
             // E <= 3F, C <= F, so g <= 2F and MeshView bounds F by u32::MAX / 3.
             let Ok(genus) = u32::try_from(two_g / 2) else {
@@ -248,7 +251,7 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
         vertices,
         edges,
         triangles,
-        components: comps.count,
+        components,
         open_edges,
         non_manifold_edges,
         euler,

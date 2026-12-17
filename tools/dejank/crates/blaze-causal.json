@@ -104,6 +104,16 @@
       "files": [
         "crates/blaze-causal/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Reuse the checked task count for graph assembly and remove two LinearGuard constructions in the forest simulation.",
+      "mechanism": "Pair rows with indices from the bounded task range. Save the cone length before releasing the cone and release ranked roots on both success and ordering failure. Keep guards across allocation, tape draws, decoding and assertions. Static review only.",
+      "files": [
+        "crates/blaze-causal/src/graph.rs",
+        "crates/blaze-causal/src/tests.rs"
+      ]
     }
   ],
   "open": [],

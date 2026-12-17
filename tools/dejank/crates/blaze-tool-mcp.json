@@ -62,6 +62,15 @@
         "crates/blaze-tool-mcp/src/main.rs"
       ],
       "verification": "Static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H556",
+      "summary": "Use capability vectors for both oversized framing fixtures.",
+      "mechanism": "Use guarded::Scratch during buffer growth and simulated input setup. Release the bytes on scope exit before propagating setup errors.",
+      "files": [
+        "crates/blaze-tool-mcp/src/main.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
     }
   ],
   "open": [],

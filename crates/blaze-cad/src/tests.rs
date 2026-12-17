@@ -844,8 +844,9 @@ fn export_stl_binary_valid_units_and_deterministic() {
     let mm_out1 = ok("stl mm", export_mm());
     let mm_out1 = LinearGuard::new(mm_out1, |value| value.drop_with(heap()));
     let mm_out2 = ok("stl mm deterministic", export_mm());
-    let mm_out2 = LinearGuard::new(mm_out2, |value| value.drop_with(heap()));
-    assert_eq!(mm_out1.stl.as_slice(), mm_out2.stl.as_slice(), "STL export must be byte-identical");
+    let identical = mm_out1.stl.as_slice() == mm_out2.stl.as_slice();
+    mm_out2.drop_with(heap());
+    assert!(identical, "STL export must be byte-identical");
 
     let bytes = &mm_out1.stl;
     assert!(bytes.starts_with(b"blaze-cad binary stl (mm): ball"), "unexpected header");
@@ -892,8 +893,9 @@ fn export_section_svg_box_with_hole_produces_two_contours() {
     let svg1 = ok("section svg", export());
     let svg1 = LinearGuard::new(svg1, |value| value.drop_with(heap()));
     let svg2 = ok("section svg deterministic", export());
-    let svg2 = LinearGuard::new(svg2, |value| value.drop_with(heap()));
-    assert_eq!(svg1.as_slice(), svg2.as_slice(), "SVG section export must be byte-identical");
+    let identical = svg1.as_slice() == svg2.as_slice();
+    svg2.drop_with(heap());
+    assert!(identical, "SVG section export must be byte-identical");
 
     let text = ok("utf8 svg", core::str::from_utf8(&svg1));
     assert!(text.starts_with("<?xml version=\"1.0\""), "missing xml header");
@@ -1465,8 +1467,9 @@ fn allocate_budgets_honors_explicit_caps_weights_and_total() {
 
     // When natural total already fits, zero compression occurs.
     let easy = ok("easy", allocate_budgets(&inputs, 100_000, 24, heap()));
-    let easy = LinearGuard::new(easy, |value| value.drop_with(heap()));
-    assert_eq!(easy.as_slice(), &[3_000, 20_000, 15_000, 40]);
+    let unchanged = easy.as_slice() == &[3_000, 20_000, 15_000, 40];
+    easy.drop_with(heap());
+    assert!(unchanged, "budgets changed despite fitting the total");
 }
 
 #[test]

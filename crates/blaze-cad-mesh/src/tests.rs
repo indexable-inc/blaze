@@ -538,8 +538,7 @@ fn hull_mesh(points: &[P3]) -> Result<Built, Broken<MeshBroken>> {
         roles: copies(MaterialRole(0), hull.triangles.len()),
         creases: fixture(cap::Vec::new()),
     };
-    let normals = guard(vertex_normals(&mesh.view()?, heap()).map_err(harness)?, heap());
-    mesh.normals = buffer(normals.iter().copied());
+    mesh.normals = fixture(vertex_normals(&mesh.view()?, heap()).map_err(harness)?);
     Ok(mesh)
 }
 
@@ -1498,16 +1497,19 @@ fn quant_case(tape: &Tape, plant: impl Planted<QuantPlant>) -> Result<(), Broken
     } else {
         Within::OwnBounds
     };
-    let q = guard(quantize_positions_planted(&mesh.view()?, QuantOpts { within, alloc: heap() }, plant).map_err(harness)?, heap());
+    let q = quantize_positions_planted(&mesh.view()?, QuantOpts { within, alloc: heap() }, plant).map_err(harness)?;
     for (v, (&p, &code)) in mesh.positions.iter().zip(q.values.iter()).enumerate() {
         let back = q.dequantize.apply(code);
         for axis in 0..3 {
             let error = (f64::from(back[axis]) - f64::from(p[axis])).abs();
             if error > q.bound[axis] {
-                return Err(Broken::Oracle(MeshBroken::QuantOutOfBound { vertex: v, axis, error, bound: q.bound[axis] }));
+                let bound = q.bound[axis];
+                q.drop_with(heap());
+                return Err(Broken::Oracle(MeshBroken::QuantOutOfBound { vertex: v, axis, error, bound }));
             }
         }
     }
+    q.drop_with(heap());
     Ok(())
 }
 
@@ -1701,11 +1703,15 @@ fn hull_refuses_flat_input_by_name() {
     check(Config::cases(200), |tape| {
         let count = tape.int_in(4..=20usize, "points");
         let points: Buffer<P3> = buffer((0..count).map(|_| [tape.f32_in(-1.0..=1.0, "x"), tape.f32_in(-1.0..=1.0, "y"), 0.5]));
-        match convex_hull(&points, HullOpts { limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() }).map(|h| guard(h, heap())) {
+        match convex_hull(&points, HullOpts { limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() }) {
             Err(HullError::Degenerate { .. }) => Ok(()),
-            Ok(h) => Err(Broken::Oracle(MeshBroken::HullWrong {
-                why: message(format_args!("flat input gave {:?}", Ok::<_, HullError>(h.points.len()))),
-            })),
+            Ok(h) => {
+                let count = h.points.len();
+                h.drop_with(heap());
+                Err(Broken::Oracle(MeshBroken::HullWrong {
+                    why: message(format_args!("flat input gave {:?}", Ok::<_, HullError>(count))),
+                }))
+            }
             Err(
                 err @ (HullError::TooFewPoints { .. }
                 | HullError::TooManyPoints { .. }
@@ -2847,22 +2853,25 @@ fn bake_sdf_surface_and_normal_map_distinguish_curvature_ao_and_bevels() {
         ProjectUvOpts { mode: UvMode::BoxAtlas { resolution: 64, gutter_px: 4 }, alloc: heap(), scratch: heap() },
     ), "BoxAtlas");
     let atlas_tan = ok(attach_tangents(&atlas.view(), TangentOpts { alloc: heap(), scratch: heap() }), "atlas tangents");
-    let nmap = guard(ok(bake_sdf_normal_map(
+    let nmap = ok(bake_sdf_normal_map(
         &atlas_tan.view(),
         &tape,
         BakeNormalOpts { width: 64, height: 64, max_snap: Length::mm(8.0), gutter_px: 4, alloc: heap(), scratch: heap(), .. },
-    ), "bake_sdf_normal_map"), heap());
-    assert!(nmap.covered_texels > 200, "atlas normal map must cover UV islands: {}", nmap.covered_texels);
+    ), "bake_sdf_normal_map");
+    let covered = nmap.covered_texels;
     let non_flat = nmap.pixels.chunks_exact(4).filter(|p| p[0] != 128 || p[1] != 128 || p[2] != 255).count();
+    nmap.drop_with(heap());
+    assert!(covered > 200, "atlas normal map must cover UV islands: {covered}");
     assert!(non_flat > 20, "normal map must capture non-flat SDF bevel/surface detail, got {non_flat}");
 
     // Planted control: FlatNormalMap produces zero non-flat texels.
-    let nmap_flat = guard(ok(crate::bake::bake_sdf_normal_map_planted(
+    let nmap_flat = ok(crate::bake::bake_sdf_normal_map_planted(
         &atlas_tan.view(),
         &tape,
         BakeNormalOpts { width: 64, height: 64, max_snap: Length::mm(8.0), gutter_px: 4, alloc: heap(), scratch: heap(), .. },
         BakePlant::FlatNormalMap,
-    ), "crate::bake::bake_sdf_normal_map_planted"), heap());
+    ), "crate::bake::bake_sdf_normal_map_planted");
     let non_flat_p = nmap_flat.pixels.chunks_exact(4).filter(|p| p[0] != 128 || p[1] != 128 || p[2] != 255).count();
+    nmap_flat.drop_with(heap());
     assert_eq!(non_flat_p, 0);
 }

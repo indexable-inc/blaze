@@ -2,7 +2,7 @@
 //! comments and literals opaque, even when scanning an unfinished file.
 
 use blaze_own::cap::BTreeSet;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith};
 use blaze_tool_rt::guarded::Scratch;
 use bstd::unicode::{is_xid_continue, is_xid_start};
 
@@ -198,7 +198,7 @@ pub(crate) fn index_source<'a>(
     alloc: Alloc<'a>,
 ) {
     with alloc = alloc {
-        let mut words = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
+        let mut words = BTreeSet::<&str>::new();
         let mut stream = tokens(src, false);
         let mut previous = "";
         let mut header_end = 0;
@@ -238,6 +238,7 @@ pub(crate) fn index_source<'a>(
             terms.push_str(word);
             terms.push(' ');
         }
+        words.drop_with(alloc);
     }
 }
 

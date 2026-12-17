@@ -134,6 +134,15 @@
         "crates/blaze-api/src/lib.rs",
         "crates/blaze-api/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Skip one encoded buffer guard in the allocation failure test helper.",
+      "mechanism": "Release the successful encoding immediately before counting allocation events. Keep the guard helper for buffers used across decoding and assertions. The LinearGuard constructor count is unchanged. Static review only.",
+      "files": [
+        "crates/blaze-api/src/tests.rs"
+      ]
     }
   ],
   "open": [],

@@ -1904,8 +1904,7 @@ fn sim_if_expr_signed_unsigned_oracle() {
             .map_err(|cause| {
                 broke!(oracle: "preprocessor error on valid #if expression ", format_args!("{:?}", cause))
             })?;
-            let truthy = pp.tokens().len() == 1 && pp.token_text(pp.tokens()[0]) == "OK";
-            truthy
+            matches!(pp.tokens(), [token] if pp.token_text(*token) == "OK")
         };
         counting.assert_empty();
 
@@ -2030,16 +2029,10 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                 return Err(broke!(oracle: "pack stack mismatch"));
             }
             // Verify pasted token and blue-painted recursion token.
-            let mut expected_fn = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(alloc),
-            );
-            expected_fn.push_str("fn_");
-            expected_fn.push_str(suffix_str);
-            if pp.tokens().len() < 2
-                || pp.token_text(pp.tokens()[0]) != expected_fn.as_str()
-                || pp.token_text(pp.tokens()[1]) != "REC"
-            {
+            let matches_tokens = matches!(pp.tokens(), [first, second, ..]
+                if pp.token_text(*first).strip_prefix("fn_") == Some(suffix_str)
+                    && pp.token_text(*second) == "REC");
+            if !matches_tokens {
                 return Err(broke!(oracle: "macro paste or blue-paint mismatch"));
             }
         }
@@ -2343,25 +2336,25 @@ fn standalone_buffer_finishes_probes_and_refuses_missing_or_absolute_headers() {
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
         let path = must_ok(RelPath::new("root.h"), "path");
-        let mut pp = Preprocessor::new();
+        let mut pp = crate::scoped(Preprocessor::new());
         must_ok(pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
             b"#if __has_include(<missing.h>)\n#error unexpected\n#endif\nAFTER\n"), "probe");
         assert_eq!(pp.state(), FrontState::Done);
-        assert_eq!(pp.token_text(pp.tokens()[0]), "AFTER");
-        pp.drop_with(alloc);
+        let [only] = pp.tokens() else {
+            panic!("expected exactly one token after the missing header probe");
+        };
+        assert_eq!(pp.token_text(*only), "AFTER");
 
-        let mut pp = Preprocessor::new();
+        let mut pp = crate::scoped(Preprocessor::new());
         let result = pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
             b"#include <missing.h>\n");
         assert!(matches!(result, Err(PpError::IncludeNotFound { .. })));
         assert_eq!(pp.state(), FrontState::Failed);
-        pp.drop_with(alloc);
 
-        let mut pp = Preprocessor::new();
+        let mut pp = crate::scoped(Preprocessor::new());
         let result = pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
             b"#include \"./C:/../local.h\"\n");
         assert_eq!(result, Err(PpError::Path(crate::PlaceError::Absolute)));
-        pp.drop_with(alloc);
     }
     counting.assert_empty();
 }

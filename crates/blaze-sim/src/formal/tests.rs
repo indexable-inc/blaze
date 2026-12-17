@@ -122,10 +122,9 @@ fn dpor_five_independent_threads_explore_one_trace() {
         let Ok(outcome) = explore(&model, DporConfig::new()) else {
             panic!("DPOR exploration must succeed");
         };
-        let outcome = LinearGuard::new(outcome, move |v| v.drop_with(alloc));
         let stats = outcome.stats();
-        let is_safe = matches!(&*outcome, DporOutcome::Safe { .. });
-        drop(outcome);
+        let is_safe = matches!(&outcome, DporOutcome::Safe { .. });
+        outcome.drop_with(alloc);
 
         assert!(is_safe, "independent threads must satisfy invariant");
         assert_eq!(stats.traces_explored, 1, "5 independent threads must collapse to 1 trace");
@@ -224,10 +223,9 @@ fn the_oracle_catches_dpor_planted_lost_update_in_minimal_traces() {
         let Ok(clean_out) = explore(&clean, DporConfig::new()) else {
             panic!("clean atomic model must run");
         };
-        let clean_out = LinearGuard::new(clean_out, move |v| v.drop_with(alloc));
         let clean_stats = clean_out.stats();
-        let clean_safe = matches!(&*clean_out, DporOutcome::Safe { .. });
-        drop(clean_out);
+        let clean_safe = matches!(&clean_out, DporOutcome::Safe { .. });
+        clean_out.drop_with(alloc);
         assert!(clean_safe, "atomic RMW counter must be safe");
         assert_eq!(clean_stats.traces_explored, 2);
 
@@ -236,11 +234,8 @@ fn the_oracle_catches_dpor_planted_lost_update_in_minimal_traces() {
         let Ok(bug_out) = explore(&buggy, DporConfig::new()) else {
             panic!("planted model must run");
         };
-        let bug_out = LinearGuard::new(bug_out, move |v| v.drop_with(alloc));
-        let (replay_ok, bug_traces) = match &*bug_out {
+        let (lost_update, trace_len, replay_ok, bug_traces) = match &bug_out {
             DporOutcome::Violation { violation, trace, stats } => {
-                assert!(*violation == CounterViolation::LostUpdate);
-                assert_eq!(trace.len(), 4);
                 // Replay the counterexample trace and verify it actually produces `shared == 1`.
                 let mut st = buggy.initial_state();
                 let mut i = 0usize;
@@ -248,12 +243,16 @@ fn the_oracle_catches_dpor_planted_lost_update_in_minimal_traces() {
                     buggy.step(&mut st, trace.as_slice()[i].thread);
                     i += 1;
                 }
-                (st.shared == 1, stats.traces_explored)
+                (*violation == CounterViolation::LostUpdate, trace.len(), st.shared == 1, stats.traces_explored)
             }
             DporOutcome::Safe { .. } | DporOutcome::BoundExceeded { .. } => {
+                bug_out.drop_with(alloc);
                 panic!("DPOR must catch planted lost-update race");
             }
         };
+        bug_out.drop_with(alloc);
+        assert!(lost_update);
+        assert_eq!(trace_len, 4);
         assert!(replay_ok, "counterexample trace must replay to shared == 1");
         assert_eq!(bug_traces, 2, "lost update must be caught on trace 2");
     }
@@ -321,10 +320,9 @@ fn dpor_readers_commute_without_factorial_blowup() {
         let Ok(out) = explore(&model, DporConfig::new()) else {
             panic!("readers-writer DPOR must succeed");
         };
-        let out = LinearGuard::new(out, move |v| v.drop_with(alloc));
         let stats = out.stats();
-        let is_safe = matches!(&*out, DporOutcome::Safe { .. });
-        drop(out);
+        let is_safe = matches!(&out, DporOutcome::Safe { .. });
+        out.drop_with(alloc);
         assert!(is_safe);
         // 3 readers + 1 writer: 2^3 = 8 Mazurkiewicz equivalence classes (vs 4! = 24 naive).
         assert_eq!(stats.traces_explored, 8);
@@ -457,10 +455,9 @@ fn dpor_dst_agrees_with_exhaustive_search() {
             let Ok(out) = explore(&prog, DporConfig::new()) else {
                 panic!("DPOR must not error on valid model");
             };
-            let out = LinearGuard::new(out, move |v| v.drop_with(alloc));
-            let hit = matches!(&*out, DporOutcome::Violation { .. });
+            let hit = matches!(&out, DporOutcome::Violation { .. });
             let traces = out.stats().traces_explored;
-            drop(out);
+            out.drop_with(alloc);
             assert!(traces <= 90, "DPOR must never exceed exhaustive trace count 90");
             hit
         };
@@ -535,22 +532,19 @@ fn linearizability_concurrent_register_passes_and_proof_audits() {
         ) else {
             panic!("history must be well-formed");
         };
-        let out = LinearGuard::new(out, move |v| v.drop_with(alloc));
 
-        match &*out {
+        let verified = match &out {
             LinearizabilityOutcome::Linearizable(proof) => {
                 // Pending OpId(3) MUST have been linearized before OpId(4).
-                assert!(proof.order.as_slice() == [OpId(1), OpId(2), OpId(3), OpId(4)]);
-                assert!(
-                    verify_linearization_proof(&RegisterSpec, &history, proof.order.as_slice())
+                proof.order.as_slice() == [OpId(1), OpId(2), OpId(3), OpId(4)]
+                    && verify_linearization_proof(&RegisterSpec, &history, proof.order.as_slice())
                         .is_ok()
-                );
             }
             LinearizabilityOutcome::NonLinearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => {
-                panic!("valid concurrent register history must be linearizable");
-            }
-        }
+            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+        };
+        out.drop_with(alloc);
+        assert!(verified, "valid concurrent register history must linearize in order");
     }
     counting.assert_empty();
 }
@@ -582,20 +576,18 @@ fn the_oracle_catches_linearizability_planted_stale_read() {
         ) else {
             panic!("history must be well-formed");
         };
-        let out = LinearGuard::new(out, move |v| v.drop_with(alloc));
 
-        match &*out {
+        let minimal = match &out {
             LinearizabilityOutcome::NonLinearizable(witness) => {
                 // Minimal conflicting sub-history drops OpId(1) (and even OpId(2), because
                 // Write(2) followed by Read()->1 already violates initial-state=0!).
-                assert!(witness.minimal_ops.len() <= 2);
-                assert!(witness.minimal_ops.as_slice().contains(&OpId(4)));
+                witness.minimal_ops.len() <= 2 && witness.minimal_ops.as_slice().contains(&OpId(4))
             }
             LinearizabilityOutcome::Linearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => {
-                panic!("stale read must be caught as non-linearizable");
-            }
-        }
+            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+        };
+        out.drop_with(alloc);
+        assert!(minimal, "stale read must have a minimal witness containing OpId(4)");
     }
     counting.assert_empty();
 }
@@ -687,23 +679,15 @@ fn linearizability_fifo_queue_passes_and_catches_planted_fifo_inversion() {
         ) else {
             panic!("valid FIFO history must parse");
         };
-        let out_valid = LinearGuard::new(out_valid, move |v| v.drop_with(alloc));
-        match &*out_valid {
+        let verified = match &out_valid {
             LinearizabilityOutcome::Linearizable(proof) => {
-                assert!(
-                    verify_linearization_proof(
-                        &FifoQueueSpec,
-                        &valid,
-                        proof.order.as_slice(),
-                    )
-                    .is_ok()
-                );
+                verify_linearization_proof(&FifoQueueSpec, &valid, proof.order.as_slice()).is_ok()
             }
             LinearizabilityOutcome::NonLinearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => {
-                panic!("overlapping Enq(1)/Enq(2) followed by Deq(2), Deq(1) must be linearizable");
-            }
-        }
+            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+        };
+        out_valid.drop_with(alloc);
+        assert!(verified, "overlapping Enq(1)/Enq(2) followed by Deq(2), Deq(1) must be linearizable");
 
         // Planted FIFO inversion: Enq(1) returns BEFORE Enq(2) is invoked, yet Deq() returns 2!
         let inverted = [
@@ -721,18 +705,15 @@ fn linearizability_fifo_queue_passes_and_catches_planted_fifo_inversion() {
         ) else {
             panic!("inverted FIFO history must parse");
         };
-        let out_inv = LinearGuard::new(out_inv, move |v| v.drop_with(alloc));
-        match &*out_inv {
+        let minimal = match &out_inv {
             LinearizabilityOutcome::NonLinearizable(witness) => {
-                assert!(!witness.minimal_ops.is_empty());
-                assert!(witness.minimal_ops.len() <= 3);
-                assert!(witness.minimal_ops.as_slice().contains(&OpId(3)));
+                witness.minimal_ops.len() <= 3 && witness.minimal_ops.as_slice().contains(&OpId(3))
             }
             LinearizabilityOutcome::Linearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => {
-                panic!("FIFO inversion must be caught as non-linearizable");
-            }
-        }
+            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+        };
+        out_inv.drop_with(alloc);
+        assert!(minimal, "FIFO inversion must have a minimal witness containing OpId(3)");
 
         // With minimization disabled, the full violating history `[1, 2, 3]` is preserved verbatim.
         let mut no_min = LinearizabilityConfig::new();
@@ -740,16 +721,15 @@ fn linearizability_fifo_queue_passes_and_catches_planted_fifo_inversion() {
         let Ok(out_full) = check_linearizability(&FifoQueueSpec, &inverted, no_min) else {
             panic!("inverted FIFO history must parse");
         };
-        let out_full = LinearGuard::new(out_full, move |v| v.drop_with(alloc));
-        match &*out_full {
+        let full = match &out_full {
             LinearizabilityOutcome::NonLinearizable(witness) => {
-                assert!(witness.minimal_ops.as_slice() == [OpId(1), OpId(2), OpId(3)]);
+                witness.minimal_ops.as_slice() == [OpId(1), OpId(2), OpId(3)]
             }
             LinearizabilityOutcome::Linearizable(_)
-            | LinearizabilityOutcome::BoundExceeded { .. } => {
-                panic!("FIFO inversion without minimization must report all 3 ops");
-            }
-        }
+            | LinearizabilityOutcome::BoundExceeded { .. } => false,
+        };
+        out_full.drop_with(alloc);
+        assert!(full, "FIFO inversion without minimization must report all 3 ops");
     }
     counting.assert_empty();
 }
@@ -875,8 +855,7 @@ fn linearizability_dst_concurrent_fifo_and_planted_lifo_bug() {
             ) else {
                 panic!("simulated history must be well-formed");
             };
-            let out = LinearGuard::new(out, move |v| v.drop_with(alloc));
-            match &*out {
+            let valid = match &out {
                 LinearizabilityOutcome::Linearizable(proof) => {
                     verify_linearization_proof(
                         &FifoQueueSpec,
@@ -889,7 +868,9 @@ fn linearizability_dst_concurrent_fifo_and_planted_lifo_bug() {
                 | LinearizabilityOutcome::BoundExceeded { .. } => {
                     false
                 }
-            }
+            };
+            out.drop_with(alloc);
+            valid
         };
         counting.assert_empty();
 
@@ -991,66 +972,49 @@ fn buchi_fair_scheduler_holds_and_catches_planted_starvation_lasso() {
         let Ok(neg_prop) = BuchiAutomaton::negate_always_eventually_response(PROP_REQ, PROP_ACK) else {
             panic!("negation Büchi automaton must build");
         };
-        let neg_prop = LinearGuard::new(neg_prop, move |v| v.drop_with(alloc));
 
         let trace = [PropMask::from_bits(1u64 << PROP_REQ)];
-        assert!(matches!(
-            check_trace_lasso(&[], 0, &neg_prop, BuchiConfig::new()),
-            Err(BuchiError::InvalidLoopStart { loop_start: 0, trace_len: 0 })
-        ));
-        assert!(matches!(
-            check_trace_lasso(&trace, 1, &neg_prop, BuchiConfig::new()),
-            Err(BuchiError::InvalidLoopStart { loop_start: 1, trace_len: 1 })
-        ));
+        let empty = check_trace_lasso(&[], 0, &neg_prop, BuchiConfig::new());
+        let past_end = check_trace_lasso(&trace, 1, &neg_prop, BuchiConfig::new());
 
         // A forever-pending request cannot be certified as safe by exhausting the search.
         let no_states = BuchiConfig { max_product_states: 0, ..BuchiConfig::new() };
         let no_edges = BuchiConfig { max_transitions: 0, ..BuchiConfig::new() };
-        assert!(matches!(
-            check_trace_lasso(&trace, 0, &neg_prop, no_states),
-            Err(BuchiError::BoundExceeded { product_states: 0, transitions: 0 })
-        ));
-        assert!(matches!(
-            check_trace_lasso(&trace, 0, &neg_prop, no_edges),
-            Err(BuchiError::BoundExceeded { product_states: 1, transitions: 0 })
-        ));
-        assert!(matches!(
-            check_trace_lasso(&trace, 0, &neg_prop, BuchiConfig::new()),
-            Ok(true)
-        ));
+        let states = check_trace_lasso(&trace, 0, &neg_prop, no_states);
+        let edges = check_trace_lasso(&trace, 0, &neg_prop, no_edges);
+        let pending = check_trace_lasso(&trace, 0, &neg_prop, BuchiConfig::new());
 
         // Fair round-robin: liveness holds!
         let fair_sys = RoundRobinScheduler { planted_starve_actor0: false };
         let Ok(fair_out) = check_liveness(&fair_sys, &neg_prop, BuchiConfig::new()) else {
+            neg_prop.drop_with(alloc);
             panic!("liveness check must run");
         };
-        let fair_out = LinearGuard::new(fair_out, move |v| v.drop_with(alloc));
-        let fair_holds = matches!(&*fair_out, LivenessOutcome::Holds { .. });
-        drop(fair_out);
-        assert!(fair_holds, "fair round-robin scheduler must satisfy G(req -> F ack)");
+        let fair_holds = matches!(&fair_out, LivenessOutcome::Holds { .. });
+        fair_out.drop_with(alloc);
 
         // Planted starvation: Nested-DFS finds an accepting lasso!
         let starved_sys = RoundRobinScheduler { planted_starve_actor0: true };
-        let Ok(starved_out) = check_liveness(&starved_sys, &neg_prop, BuchiConfig::new()) else {
+        let result = check_liveness(&starved_sys, &neg_prop, BuchiConfig::new());
+        neg_prop.drop_with(alloc);
+        let Ok(starved_out) = result else {
             panic!("starved liveness check must run");
         };
-        let starved_out = LinearGuard::new(starved_out, move |v| v.drop_with(alloc));
-        match &*starved_out {
+        let starved = match &starved_out {
             LivenessOutcome::Violated(lasso) => {
-                assert!(!lasso.cycle.is_empty(), "lasso cycle must be non-empty");
-                // Every state in the starvation cycle must have `acked == false`.
-                let mut i = 0usize;
-                while i < lasso.cycle.len() {
-                    assert!(!lasso.cycle.as_slice()[i].acked);
-                    i += 1;
-                }
+                !lasso.cycle.is_empty() && lasso.cycle.as_slice().iter().all(|s| !s.acked)
             }
-            LivenessOutcome::Holds { .. } | LivenessOutcome::BoundExceeded { .. } => {
-                panic!("planted starvation must produce a lasso counterexample");
-            }
-        }
+            LivenessOutcome::Holds { .. } | LivenessOutcome::BoundExceeded { .. } => false,
+        };
+        starved_out.drop_with(alloc);
 
-        drop(neg_prop);
+        assert!(matches!(empty, Err(BuchiError::InvalidLoopStart { loop_start: 0, trace_len: 0 })));
+        assert!(matches!(past_end, Err(BuchiError::InvalidLoopStart { loop_start: 1, trace_len: 1 })));
+        assert!(matches!(states, Err(BuchiError::BoundExceeded { product_states: 0, transitions: 0 })));
+        assert!(matches!(edges, Err(BuchiError::BoundExceeded { product_states: 1, transitions: 0 })));
+        assert!(matches!(pending, Ok(true)));
+        assert!(fair_holds, "fair round-robin scheduler must satisfy G(req -> F ack)");
+        assert!(starved, "planted starvation must produce a nonempty lasso cycle without an ack");
     }
     counting.assert_empty();
 }
@@ -1129,7 +1093,19 @@ fn buchi_generalized_weak_fairness_distinguishes_unfair_vs_real_livelock() {
         let Ok(neg_unfair) = BuchiAutomaton::negate_always_eventually_response(PROP_REQ, PROP_ACK) else {
             panic!("unfair negation automaton must build");
         };
-        let neg_unfair = LinearGuard::new(neg_unfair, move |v| v.drop_with(alloc));
+        let clean = NondetFairScheduler { planted_lost_wakeup: false };
+
+        // Without fairness assumption, non-deterministic scheduler CAN starve actor 0.
+        let result = check_liveness(&clean, &neg_unfair, BuchiConfig::new());
+        neg_unfair.drop_with(alloc);
+        let Ok(out_unfair) = result else {
+            panic!("unfair check must run");
+        };
+        let unfair_violated = matches!(&out_unfair, LivenessOutcome::Violated(_));
+        out_unfair.drop_with(alloc);
+        assert!(unfair_violated, "without fairness, spinning on actor 1 violates G(req -> F ack)");
+
+        // Under Generalized Büchi weak fairness (GF fair_0 ∧ GF fair_1), clean system HOLDS!
         let Ok(neg_fair) = BuchiAutomaton::negate_weakly_fair_response(
             PROP_REQ,
             PROP_ACK,
@@ -1137,62 +1113,36 @@ fn buchi_generalized_weak_fairness_distinguishes_unfair_vs_real_livelock() {
         ) else {
             panic!("generalized fair negation automaton must build");
         };
-        let neg_fair = LinearGuard::new(neg_fair, move |v| v.drop_with(alloc));
-
-        let clean = NondetFairScheduler { planted_lost_wakeup: false };
-
-        // Without fairness assumption, non-deterministic scheduler CAN starve actor 0.
-        let Ok(out_unfair) = check_liveness(&clean, &neg_unfair, BuchiConfig::new()) else {
-            panic!("unfair check must run");
-        };
-        let out_unfair = LinearGuard::new(out_unfair, move |v| v.drop_with(alloc));
-        let unfair_violated = matches!(&*out_unfair, LivenessOutcome::Violated(_));
-        drop(out_unfair);
-        assert!(unfair_violated, "without fairness, spinning on actor 1 violates G(req -> F ack)");
-
-        // Under Generalized Büchi weak fairness (GF fair_0 ∧ GF fair_1), clean system HOLDS!
         let Ok(out_fair_clean) = check_liveness(&clean, &neg_fair, BuchiConfig::new()) else {
+            neg_fair.drop_with(alloc);
             panic!("fair clean check must run");
         };
-        let out_fair_clean = LinearGuard::new(out_fair_clean, move |v| v.drop_with(alloc));
-        let fair_clean_holds = matches!(&*out_fair_clean, LivenessOutcome::Holds { .. });
-        drop(out_fair_clean);
+        let fair_clean_holds = matches!(&out_fair_clean, LivenessOutcome::Holds { .. });
+        out_fair_clean.drop_with(alloc);
+
+        // Planted lost-wakeup bug: violates liveness EVEN under weak fairness!
+        let buggy = NondetFairScheduler { planted_lost_wakeup: true };
+        let result = check_liveness(&buggy, &neg_fair, BuchiConfig::new());
+        neg_fair.drop_with(alloc);
+        let Ok(out_fair_bug) = result else {
+            panic!("fair buggy check must run");
+        };
+        let fair_livelock = match &out_fair_bug {
+            LivenessOutcome::Violated(lasso) => {
+                // Fair counterexample lasso must visit BOTH actor 0 and actor 1 in its cycle!
+                let cycle = lasso.cycle.as_slice();
+                cycle.iter().all(|s| !s.acked)
+                    && cycle.iter().any(|s| s.ran == 0)
+                    && cycle.iter().any(|s| s.ran == 1)
+            }
+            LivenessOutcome::Holds { .. } | LivenessOutcome::BoundExceeded { .. } => false,
+        };
+        out_fair_bug.drop_with(alloc);
         assert!(
             fair_clean_holds,
             "under weak fairness, clean scheduler must satisfy G(req -> F ack)"
         );
-
-        // Planted lost-wakeup bug: violates liveness EVEN under weak fairness!
-        let buggy = NondetFairScheduler { planted_lost_wakeup: true };
-        let Ok(out_fair_bug) = check_liveness(&buggy, &neg_fair, BuchiConfig::new()) else {
-            panic!("fair buggy check must run");
-        };
-        let out_fair_bug = LinearGuard::new(out_fair_bug, move |v| v.drop_with(alloc));
-        match &*out_fair_bug {
-            LivenessOutcome::Violated(lasso) => {
-                // Fair counterexample lasso must visit BOTH actor 0 and actor 1 in its cycle!
-                let mut saw_0 = false;
-                let mut saw_1 = false;
-                let mut i = 0usize;
-                while i < lasso.cycle.len() {
-                    let s = &lasso.cycle.as_slice()[i];
-                    assert!(!s.acked);
-                    if s.ran == 0 {
-                        saw_0 = true;
-                    } else {
-                        saw_1 = true;
-                    }
-                    i += 1;
-                }
-                assert!(saw_0 && saw_1, "fair livelock cycle must schedule both actors");
-            }
-            LivenessOutcome::Holds { .. } | LivenessOutcome::BoundExceeded { .. } => {
-                panic!("planted lost-wakeup livelock must be caught even under weak fairness");
-            }
-        }
-
-        drop(neg_fair);
-        drop(neg_unfair);
+        assert!(fair_livelock, "fair livelock cycle must schedule both actors without an ack");
     }
     counting.assert_empty();
 }
@@ -1259,11 +1209,11 @@ fn buchi_dst_trace_lasso_semantics() {
             let Ok(neg) = BuchiAutomaton::negate_always_eventually_response(PROP_REQ, PROP_ACK) else {
                 panic!("automaton must build");
             };
-            let neg = LinearGuard::new(neg, move |v| v.drop_with(alloc));
             let Ok(violated) = check_trace_lasso(&props[..len], loop_start, &neg, BuchiConfig::new()) else {
+                neg.drop_with(alloc);
                 panic!("trace lasso check must run");
             };
-            drop(neg);
+            neg.drop_with(alloc);
             violated
         };
         counting.assert_empty();
@@ -1292,22 +1242,23 @@ fn quorum_majority_grid_and_byzantine_verify() {
         let Ok(maj5) = QuorumSystem::majority(5, 64) else {
             panic!("majority(5) must construct");
         };
-        let maj5 = LinearGuard::new(maj5, move |v| v.drop_with(alloc));
-        let Ok(proof5) = maj5.verify_intersection() else {
+        let result = maj5.verify_intersection();
+        maj5.drop_with(alloc);
+        let Ok(proof5) = result else {
             panic!("majority(5) must intersect");
         };
         assert_eq!(proof5.node_count(), 5);
         assert_eq!(proof5.min_write_write_overlap(), 1);
         assert_eq!(proof5.min_write_read_overlap(), 1);
-        drop(maj5);
 
         // Grid 4x4 (16 nodes): writes = row ∪ col (16 quorums), reads = col (4 quorums).
         // Every two writes share at least 2 cells; every read column meets every write row in >= 1.
         let Ok(grid4) = QuorumSystem::grid(4, 4) else {
             panic!("grid(4, 4) must construct");
         };
-        let grid4 = LinearGuard::new(grid4, move |v| v.drop_with(alloc));
-        let Ok(gproof) = grid4.verify_intersection() else {
+        let result = grid4.verify_intersection();
+        grid4.drop_with(alloc);
+        let Ok(gproof) = result else {
             panic!("grid(4, 4) must intersect");
         };
         assert_eq!(gproof.node_count(), 16);
@@ -1315,32 +1266,31 @@ fn quorum_majority_grid_and_byzantine_verify() {
         assert_eq!(gproof.read_quorums(), 4);
         assert!(gproof.min_write_write_overlap() >= 2);
         assert_eq!(gproof.min_write_read_overlap(), 1);
-        drop(grid4);
 
         // Byzantine n = 4, f = 1 (q = 3): |q1 ∩ q2| >= 2 > 1.
         let Ok(byz4) = QuorumSystem::byzantine(4, 1, 64) else {
             panic!("byzantine(4, 1) must construct");
         };
-        let byz4 = LinearGuard::new(byz4, move |v| v.drop_with(alloc));
-        let Ok(bproof4) = byz4.verify_byzantine(1) else {
+        let result = byz4.verify_byzantine(1);
+        byz4.drop_with(alloc);
+        let Ok(bproof4) = result else {
             panic!("byzantine(4, 1) must survive f=1");
         };
         assert_eq!(bproof4.max_byzantine(), 1);
         assert_eq!(bproof4.min_write_write_overlap(), 2);
         assert_eq!(bproof4.min_write_read_overlap(), 2);
-        drop(byz4);
 
         // Byzantine n = 7, f = 2 (q = 5): |q1 ∩ q2| >= 3 > 2.
         let Ok(byz7) = QuorumSystem::byzantine(7, 2, 128) else {
             panic!("byzantine(7, 2) must construct");
         };
-        let byz7 = LinearGuard::new(byz7, move |v| v.drop_with(alloc));
-        let Ok(bproof7) = byz7.verify_byzantine(2) else {
+        let result = byz7.verify_byzantine(2);
+        byz7.drop_with(alloc);
+        let Ok(bproof7) = result else {
             panic!("byzantine(7, 2) must survive f=2");
         };
         assert_eq!(bproof7.max_byzantine(), 2);
         assert_eq!(bproof7.min_write_write_overlap(), 3);
-        drop(byz7);
     }
     counting.assert_empty();
 }
@@ -1359,45 +1309,43 @@ fn the_oracle_catches_quorum_planted_split_brain_and_byzantine_violations() {
         let Ok(split) = QuorumSystem::read_write_threshold(4, 2, 2, 64) else {
             panic!("n=4,r=2,w=2 must build");
         };
-        let split = LinearGuard::new(split, move |v| v.drop_with(alloc));
-        let Err(QuorumViolation::DisjointWriteWrite { w1, w2, .. }) = split.verify_intersection()
-        else {
+        let result = split.verify_intersection();
+        split.drop_with(alloc);
+        let Err(QuorumViolation::DisjointWriteWrite { w1, w2, .. }) = result else {
             panic!("n=4, r=2, w=2 must fail with DisjointWriteWrite");
         };
         assert!(w1.intersect(w2).is_empty(), "witness writes must be disjoint");
         assert_eq!(w1.len(), 2);
         assert_eq!(w2.len(), 2);
-        drop(split);
 
         // Planted stale-read bug: n = 5, r = 2, w = 3 -> writes intersect (3+3>5), reads miss!
         let Ok(stale) = QuorumSystem::read_write_threshold(5, 2, 3, 64) else {
             panic!("n=5,r=2,w=3 must build");
         };
-        let stale = LinearGuard::new(stale, move |v| v.drop_with(alloc));
-        let Err(QuorumViolation::DisjointWriteRead { w, r, .. }) = stale.verify_intersection()
-        else {
+        let result = stale.verify_intersection();
+        stale.drop_with(alloc);
+        let Err(QuorumViolation::DisjointWriteRead { w, r, .. }) = result else {
             panic!("n=5, r=2, w=3 must fail with DisjointWriteRead");
         };
         assert!(w.intersect(r).is_empty(), "witness write and read must be disjoint");
-        drop(stale);
 
         // Planted Byzantine bug: n = 3, f = 1 (q = 2) passes crash intersection, fails f=1 Byzantine!
         let Ok(weak_byz) = QuorumSystem::byzantine(3, 1, 64) else {
             panic!("byzantine(3, 1) must build");
         };
-        let weak_byz = LinearGuard::new(weak_byz, move |v| v.drop_with(alloc));
-        assert!(weak_byz.verify_intersection().is_ok());
+        let intersects = weak_byz.verify_intersection().is_ok();
+        let result = weak_byz.verify_byzantine(1);
+        weak_byz.drop_with(alloc);
+        assert!(intersects);
         let Err(ByzantineQuorumViolation::InsufficientWriteWriteOverlap {
             overlap,
             required,
             ..
-        }) = weak_byz.verify_byzantine(1)
-        else {
+        }) = result else {
             panic!("n=3, f=1 must fail Byzantine intersection with overlap=1 < required=2");
         };
         assert_eq!(overlap, 1);
         assert_eq!(required, 2);
-        drop(weak_byz);
     }
     counting.assert_empty();
 }
@@ -1412,11 +1360,11 @@ fn flp_partition_enforces_async_safety_and_explicit_liveness_escape() {
         let Ok(maj) = QuorumSystem::majority(5, 64) else {
             panic!("majority(5) must build");
         };
-        let maj = LinearGuard::new(maj, move |v| v.drop_with(alloc));
-        let Ok(qproof) = maj.verify_intersection() else {
+        let result = maj.verify_intersection();
+        maj.drop_with(alloc);
+        let Ok(qproof) = result else {
             panic!("majority(5) must intersect");
         };
-        drop(maj);
 
         let Some(gst) = GstBound::new(1_000, 25) else {
             panic!("non-zero delta must construct GstBound");
@@ -1526,10 +1474,9 @@ fn quorum_dst_threshold_intersection_iff_theorem() {
             let Ok(sys) = QuorumSystem::read_write_threshold(n, r, w, 256) else {
                 panic!("threshold quorum system must build");
             };
-            let sys = LinearGuard::new(sys, move |v| v.drop_with(alloc));
             let s = sys.verify_intersection().is_ok();
             let b = sys.verify_byzantine(f).is_ok();
-            drop(sys);
+            sys.drop_with(alloc);
             (s, b)
         };
         counting.assert_empty();

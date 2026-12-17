@@ -971,10 +971,9 @@ impl<'a> World<'a> {
         self.components_by_name.try_reserve(1)?;
         let raw_id = usize_to_u32(self.components.len()).ok_or(EcsError::ComponentCapacityExceeded)?;
         let cid = ComponentId(raw_id);
-        let owned_name = guard(CapString::try_from_str(name)?, alloc);
         let meta = ComponentMeta {
             id: cid,
-            name: dismiss(owned_name),
+            name: CapString::try_from_str(name)?,
             type_id: tid,
             size: core::mem::size_of::<T>(),
             schema_id: opts.schema_id,
@@ -1497,10 +1496,7 @@ impl<'a> World<'a> {
             list.try_push(child).map_err(|r| EcsError::Alloc(r.why))?;
             return Ok(());
         }
-        let mut list = guard(cap::Vec::<Entity>::new(), alloc);
-        list.0.try_push(child).map_err(|r| EcsError::Alloc(r.why))?;
-        insert_linear_val(&mut self.parent_children_index, parent, dismiss(list))?;
-        Ok(())
+        insert_linear_val(&mut self.parent_children_index, parent, cap::Vec::try_from_slice(&[child])?)
     }
 
     fn unlink_parent_child(&mut self, parent: Entity, child: Entity) {
@@ -1734,9 +1730,8 @@ impl<'a> World<'a> {
 
             let (slot_name, slot_owner_idx) = match self.slot_meta.get(&prefab_node) {
                 Some(meta) => {
-                    let s = guard(CapString::try_from_str(meta.name.as_str())?, alloc);
                     let owner_idx = node_by_ent.0.get(&meta.owner).copied().or(Some(0));
-                    (Some(dismiss(s)), owner_idx)
+                    (Some(CapString::try_from_str(meta.name.as_str())?), owner_idx)
                 }
                 None => (None, None),
             };
@@ -1813,30 +1808,19 @@ impl<'a> World<'a> {
                 Some(e) => e,
                 None => continue,
             };
-            let (parent_idx, use_parent_comp, slot_info, tags, pairs) = {
+            let (parent_idx, use_parent_comp, slot_name_opt, slot_owner_idx, tags, pairs) = {
                 let sp = self
                     .tree_spawners
                     .get(&root_prefab)
                     .ok_or(EcsError::DeadEntity(root_prefab))?;
                 let n = sp.nodes.get(node_idx).ok_or(EcsError::DeadEntity(root_prefab))?;
-                let mut t_copy = guard(cap::Vec::<Entity>::new(), alloc);
-                t_copy.0.try_extend_from_slice(n.tags.as_slice())?;
-                let mut p_copy = guard(cap::Vec::<(Entity, Entity, Option<usize>)>::new(), alloc);
-                p_copy.0.try_extend_from_slice(n.pairs.as_slice())?;
-                let s_info = match n.slot_name.as_ref() {
-                    Some(sn) => {
-                        let s = guard(CapString::try_from_str(sn.as_str())?, alloc);
-                        Some((dismiss(s), n.slot_owner_idx.unwrap_or(0)))
-                    }
+                let tags = guard(cap::Vec::try_from_slice(n.tags.as_slice())?, alloc);
+                let pairs = guard(cap::Vec::try_from_slice(n.pairs.as_slice())?, alloc);
+                let slot_name = match n.slot_name.as_ref() {
+                    Some(sn) => Some(guard(CapString::try_from_str(sn.as_str())?, alloc)),
                     None => None,
                 };
-                (n.parent_idx, n.use_parent_component, s_info, dismiss(t_copy), dismiss(p_copy))
-            };
-            let tags = guard(tags, alloc);
-            let pairs = guard(pairs, alloc);
-            let (slot_name_opt, slot_owner_idx) = match slot_info {
-                Some((sn, owner_idx)) => (Some(guard(sn, alloc)), owner_idx),
-                None => (None, 0),
+                (n.parent_idx, n.use_parent_component, slot_name, n.slot_owner_idx.unwrap_or(0), tags, pairs)
             };
 
             if let Some(p_idx) = parent_idx {
@@ -1865,15 +1849,14 @@ impl<'a> World<'a> {
             if let Some(slot_name) = slot_name_opt {
                 let owner_ent = spawned.0.as_slice().get(slot_owner_idx).copied().unwrap_or(root_inst);
                 self.add_pair_immediate(inst, self.builtins.slot_of, owner_ent)?;
-                let key_name = guard(CapString::try_from_str(slot_name.0.as_str())?, alloc);
+                let key_name = CapString::try_from_str(slot_name.0.as_str())?;
                 let _ = insert_linear_key(
                     &mut self.resolved_slots,
-                    SlotKey { owner: owner_ent, name: dismiss(key_name) },
+                    SlotKey { owner: owner_ent, name: key_name },
                     inst,
                 )?;
                 if owner_ent == root_inst {
-                    let map_name = guard(CapString::try_from_str(slot_name.0.as_str())?, alloc);
-                    let _ = insert_linear_key(&mut slots_map.0, dismiss(map_name), inst)?;
+                    let _ = insert_linear_key(&mut slots_map.0, dismiss(slot_name), inst)?;
                 }
             }
         }
@@ -3209,10 +3192,7 @@ impl<'a> World<'a> {
             }
             return Ok(());
         }
-        let mut list = guard(cap::Vec::<Id>::new(), alloc);
-        list.0.try_push(required).map_err(|r| EcsError::Alloc(r.why))?;
-        insert_linear_val(&mut self.with_rules, trigger, dismiss(list))?;
-        Ok(())
+        insert_linear_val(&mut self.with_rules, trigger, cap::Vec::try_from_slice(&[required])?)
     }
 
     /// Configure Flecs 4.2 `OnDeleteTarget` policy (`Remove`, `Delete`, or `Panic`) for `rel`.
@@ -3546,8 +3526,6 @@ impl<'a> World<'a> {
             list.try_push(target).map_err(|r| EcsError::Alloc(r.why))?;
             return Ok(true);
         }
-        let mut list = guard(cap::Vec::<Entity>::new(), alloc);
-        list.0.try_push(target).map_err(|r| EcsError::Alloc(r.why))?;
         let slot = self.slots.get_mut_at(u32_to_usize(rel.slot())).ok_or(EcsError::DeadEntity(rel))?;
         let sparse = match &mut slot.state {
             SlotState::Dead => return Err(EcsError::DeadEntity(rel)),
@@ -3555,7 +3533,7 @@ impl<'a> World<'a> {
                 has_sparse_pairs
             }
         };
-        insert_linear_val(&mut self.sparse_pairs, (entity, rel), dismiss(list))?;
+        insert_linear_val(&mut self.sparse_pairs, (entity, rel), cap::Vec::try_from_slice(&[target])?)?;
         *sparse = true;
         Ok(true)
     }
@@ -3714,7 +3692,7 @@ impl<'a> World<'a> {
         Ok(false)
     }
 
-    fn relation_targets(
+    pub(crate) fn relation_targets(
         &self,
         entity: Entity,
         rel: Entity,
@@ -3790,8 +3768,7 @@ impl<'a> World<'a> {
             if steps > step_cap {
                 return Err(EcsError::TraversalBoundExceeded { limit: step_cap });
             }
-            let targets = guard(self.targets_of(cur, rel)?, alloc);
-            for &t in targets.0.as_slice() {
+            for t in self.relation_targets(cur, rel)? {
                 if !visited.0.contains(&t) {
                     let _ = visited.0.try_insert(t).map_err(|r| EcsError::Alloc(r.why))?;
                     out.0.try_push(t).map_err(|r| EcsError::Alloc(r.why))?;
@@ -4858,17 +4835,13 @@ impl<'a> World<'a> {
                 list.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;
                 return Ok(());
             }
-            let mut list = guard(cap::Vec::<Entity>::new(), alloc);
-            list.0.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;
-            insert_linear_val(&mut self.children_index, target, dismiss(list))?;
+            insert_linear_val(&mut self.children_index, target, cap::Vec::try_from_slice(&[entity])?)?;
         } else if rel == self.builtins.is_a {
             if let Some(list) = flatmap_get_mut(&mut self.isa_dependents, &target) {
                 list.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;
                 return Ok(());
             }
-            let mut list = guard(cap::Vec::<Entity>::new(), alloc);
-            list.0.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;
-            insert_linear_val(&mut self.isa_dependents, target, dismiss(list))?;
+            insert_linear_val(&mut self.isa_dependents, target, cap::Vec::try_from_slice(&[entity])?)?;
         }
         Ok(())
     }

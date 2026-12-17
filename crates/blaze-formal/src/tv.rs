@@ -271,6 +271,13 @@ struct SymPool {
     remaining: usize,
 }
 
+impl<'a> DropWith<Alloc<'a>> for SymPool {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.nodes.drop_with(alloc);
+        self.ids.drop_with(alloc);
+    }
+}
+
 impl SymPool {
     fn new() -> SymPool {
         SymPool { nodes: CompactVec::new(), ids: BTreeMap::new(), remaining: MAX_SYMBOLIC_WORK }
@@ -453,6 +460,21 @@ impl SymPool {
         }
     }
 
+    fn mk_linear(
+        &mut self,
+        inputs: &[LinearTerm],
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
+        let mut const_acc = 0i64;
+        let mut terms = LinearGuard::new(
+            CompactVec::new(),
+            move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
+        );
+        for &LinearTerm { base, coeff } in inputs {
+            self.collect_linear(base, coeff, &mut const_acc, &mut terms, 0)?;
+        }
+        self.build_linear(const_acc, &mut terms)
+    }
+
     fn mk_add(
         &mut self,
         a: SymId,
@@ -461,14 +483,7 @@ impl SymPool {
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
             return self.mk_const(x.wrapping_add(y));
         }
-        let mut const_acc = 0i64;
-        let mut terms = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
-        );
-        self.collect_linear(a, 1, &mut const_acc, &mut terms, 0)?;
-        self.collect_linear(b, 1, &mut const_acc, &mut terms, 0)?;
-        self.build_linear(const_acc, &mut terms)
+        self.mk_linear(&[LinearTerm { base: a, coeff: 1 }, LinearTerm { base: b, coeff: 1 }])
     }
 
     fn mk_sub(
@@ -482,14 +497,7 @@ impl SymPool {
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
             return self.mk_const(x.wrapping_sub(y));
         }
-        let mut const_acc = 0i64;
-        let mut terms = LinearGuard::new(
-            CompactVec::new(),
-            move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
-        );
-        self.collect_linear(a, 1, &mut const_acc, &mut terms, 0)?;
-        self.collect_linear(b, -1, &mut const_acc, &mut terms, 0)?;
-        self.build_linear(const_acc, &mut terms)
+        self.mk_linear(&[LinearTerm { base: a, coeff: 1 }, LinearTerm { base: b, coeff: -1 }])
     }
 
     fn mk_mul(
@@ -511,22 +519,10 @@ impl SymPool {
         }
         // Distribute constant factor through linear combinations so `2 * (x + 1)` == `(x << 1) + 2`.
         if let Some(c) = self.as_const(a) {
-            let mut const_acc = 0i64;
-            let mut terms = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
-            );
-            self.collect_linear(b, c, &mut const_acc, &mut terms, 0)?;
-            return self.build_linear(const_acc, &mut terms);
+            return self.mk_linear(&[LinearTerm { base: b, coeff: c }]);
         }
         if let Some(c) = self.as_const(b) {
-            let mut const_acc = 0i64;
-            let mut terms = LinearGuard::new(
-                CompactVec::new(),
-                move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
-            );
-            self.collect_linear(a, c, &mut const_acc, &mut terms, 0)?;
-            return self.build_linear(const_acc, &mut terms);
+            return self.mk_linear(&[LinearTerm { base: a, coeff: c }]);
         }
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         self.intern(SymNode::Mul(lo, hi))
@@ -1086,28 +1082,23 @@ fn implication_requires_fuel_even_for_identical_obligations() {
     let erased = Erased::new(&counting);
     let handle = erased.handle();
     with alloc = handle {
-        let mut pool = LinearGuard::new(SymPool::new(), move |p: SymPool| {
-            p.nodes.drop_with(handle);
-            p.ids.drop_with(handle);
-        });
+        let mut pool = SymPool::new();
         let fact = GuardedUb { guard: None, pred: UbPred::AlwaysUb };
         pool.remaining = 1;
-        assert_eq!(ub_implied_by_source(fact, &[fact], &mut pool), Ok(true));
-        assert_eq!(
-            ub_implied_by_source(fact, &[fact], &mut pool),
-            Err(TvRejection::DepthExceeded),
-        );
+        let implied = ub_implied_by_source(fact, &[fact], &mut pool);
+        let exhausted = ub_implied_by_source(fact, &[fact], &mut pool);
         pool.remaining = 1;
-        assert_eq!(
-            pool.simplify_under_guard(None, SymId(NonZeroU32::MIN), 0),
-            Err(TvRejection::InvalidIr),
-        );
+        let missing = pool.simplify_under_guard(None, SymId(NonZeroU32::MIN), 0);
         pool.remaining = 3;
         let result = (|| {
             let cond = pool.mk_const(1)?;
             let guard = pool.intern(SymNode::Guard { parent: None, cond, nonzero: true })?;
             pool.simplify_under_guard(None, guard, 0)
         })();
+        pool.drop_with(handle);
+        assert_eq!(implied, Ok(true));
+        assert_eq!(exhausted, Err(TvRejection::DepthExceeded));
+        assert_eq!(missing, Err(TvRejection::InvalidIr));
         assert_eq!(result, Err(TvRejection::InvalidIr));
     }
     counting.assert_empty();
@@ -1164,20 +1155,24 @@ fn valid_structure(ir: &FuncIr<'_>) -> bool {
 /// A path-local environment cannot detect overlapping sibling blocks or
 /// instructions omitted from every block (including omitted UB operations).
 fn check_instruction_ownership(ir: &FuncIr<'_>) -> Result<(), TvRejection> using alloc: Alloc<'_> {
-    let mut owned = LinearGuard::new(
-        CompactVec::try_from_elem(false, ir.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
-        move |v: CompactVec<bool>| v.drop_with(alloc),
-    );
+    let mut owned = CompactVec::try_from_elem(false, ir.insts.len())
+        .map_err(|_| TvRejection::AllocFailure)?;
+    let result = check_block_ranges(ir, owned.as_mut_slice());
+    owned.drop_with(alloc);
+    result
+}
+
+fn check_block_ranges(ir: &FuncIr<'_>, owned: &mut [bool]) -> Result<(), TvRejection> {
     for block in ir.blocks {
         let start = usize::from(block.inst_start);
         let end = start.checked_add(usize::from(block.inst_len)).ok_or(TvRejection::InvalidIr)?;
-        let range = owned.as_mut_slice().get_mut(start..end).ok_or(TvRejection::InvalidIr)?;
+        let range = owned.get_mut(start..end).ok_or(TvRejection::InvalidIr)?;
         if range.contains(&true) {
             return Err(TvRejection::InvalidIr);
         }
         range.fill(true);
     }
-    if owned.as_slice().contains(&false) {
+    if owned.contains(&false) {
         return Err(TvRejection::InvalidIr);
     }
     Ok(())
@@ -1209,48 +1204,47 @@ pub fn validate_transform_planted(
     if !valid_structure(before) || !valid_structure(after) {
         return Err(TvRejection::InvalidIr);
     }
-    let mut pool = LinearGuard::new(SymPool::new(), move |p: SymPool| {
-        p.nodes.drop_with(alloc);
-        p.ids.drop_with(alloc);
-    });
+    {
+        let mut pool = LinearGuard::new(SymPool::new(), move |p: SymPool| p.drop_with(alloc));
+        let mut src_ubs = LinearGuard::new(
+            CompactVec::new(),
+            move |v: CompactVec<GuardedUb>| v.drop_with(alloc),
+        );
+        let mut dst_ubs = LinearGuard::new(
+            CompactVec::new(),
+            move |v: CompactVec<GuardedUb>| v.drop_with(alloc),
+        );
+        check_refinement(before, after, plant, &mut pool, &mut src_ubs, &mut dst_ubs)?;
+    }
 
-    let mut src_env = LinearGuard::new(
-        CompactVec::try_from_elem(None, before.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
-        move |v: CompactVec<Option<SymId>>| v.drop_with(alloc),
-    );
+    let before_digest = digest_ir(before);
+    let after_digest = digest_ir(after);
+    let proof_digest = seal_tv_proof(before_digest, after_digest);
+    Ok(ValidatedTransformProof { before_digest, after_digest, proof_digest })
+}
 
-    let mut dst_env = LinearGuard::new(
-        CompactVec::try_from_elem(None, after.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
-        move |v: CompactVec<Option<SymId>>| v.drop_with(alloc),
-    );
-
-    let mut src_ubs = LinearGuard::new(
-        CompactVec::new(),
-        move |v: CompactVec<GuardedUb>| v.drop_with(alloc),
-    );
-    let mut dst_ubs = LinearGuard::new(
-        CompactVec::new(),
-        move |v: CompactVec<GuardedUb>| v.drop_with(alloc),
-    );
-
-    let src_ret = lower_cfg(
-        before,
-        before.entry,
-        0,
-        None,
-        &mut src_env,
-        &mut pool,
-        &mut src_ubs,
-    )?;
-    let dst_ret = lower_cfg(
-        after,
-        after.entry,
-        0,
-        None,
-        &mut dst_env,
-        &mut pool,
-        &mut dst_ubs,
-    )?;
+fn check_refinement(
+    before: &FuncIr<'_>,
+    after: &FuncIr<'_>,
+    plant: impl Planted<FormalPlant>,
+    pool: &mut SymPool,
+    src_ubs: &mut CompactVec<GuardedUb>,
+    dst_ubs: &mut CompactVec<GuardedUb>,
+) -> Result<(), TvRejection> using alloc: Alloc<'_> {
+    let src_ret = {
+        let mut src_env = LinearGuard::new(
+            CompactVec::try_from_elem(None, before.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
+            move |v: CompactVec<Option<SymId>>| v.drop_with(alloc),
+        );
+        lower_cfg(before, before.entry, 0, None, &mut src_env, pool, src_ubs)?
+    };
+    let dst_ret = {
+        let mut dst_env = LinearGuard::new(
+            CompactVec::try_from_elem(None, after.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
+            move |v: CompactVec<Option<SymId>>| v.drop_with(alloc),
+        );
+        lower_cfg(after, after.entry, 0, None, &mut dst_env, pool, dst_ubs)?
+    };
 
     check_instruction_ownership(before)?;
     check_instruction_ownership(after)?;
@@ -1266,12 +1260,12 @@ pub fn validate_transform_planted(
             for i in 0..src_ubs.len() {
                 let item = *src_ubs.as_slice().get(i).ok_or(TvRejection::InvalidIr)?;
                 if let UbPred::DivSafe(_, d) = item.pred {
-                    push_ub(&mut src_ubs, GuardedUb { guard: item.guard, pred: UbPred::NonZero(d) })?;
+                    push_ub(src_ubs, GuardedUb { guard: item.guard, pred: UbPred::NonZero(d) })?;
                 }
             }
             src_ubs.as_mut_slice().sort_unstable();
             for &t_ub in dst_ubs.as_slice() {
-                if !ub_implied_by_source(t_ub, src_ubs.as_slice(), &mut pool)? {
+                if !ub_implied_by_source(t_ub, src_ubs.as_slice(), pool)? {
                     return Err(TvRejection::IntroducedUb);
                 }
             }
@@ -1283,10 +1277,7 @@ pub fn validate_transform_planted(
         }
     }
 
-    let before_digest = digest_ir(before);
-    let after_digest = digest_ir(after);
-    let proof_digest = seal_tv_proof(before_digest, after_digest);
-    Ok(ValidatedTransformProof { before_digest, after_digest, proof_digest })
+    Ok(())
 }
 
 /// Concrete interpreter for [`FuncIr`] over concrete `args` (useful for differential testing and
@@ -1301,11 +1292,15 @@ pub fn eval_ir(
     {
         return EvalOutcome::Invalid;
     }
-    let Ok(vec) = CompactVec::try_from_elem(None, ir.insts.len()) else {
+    let Ok(mut vals) = CompactVec::try_from_elem(None, ir.insts.len()) else {
         return EvalOutcome::Invalid;
     };
-    let mut vals = LinearGuard::new(vec, move |v: CompactVec<Option<i64>>| v.drop_with(alloc));
+    let outcome = eval_blocks(ir, args, vals.as_mut_slice());
+    vals.drop_with(alloc);
+    outcome
+}
 
+fn eval_blocks(ir: &FuncIr<'_>, args: &[i64], vals: &mut [Option<i64>]) -> EvalOutcome {
     let mut cur_bb = ir.entry;
     let mut steps = 0u16;
     while steps < MAX_CFG_DEPTH {
@@ -1331,13 +1326,13 @@ pub fn eval_ir(
                 },
                 IrOp::Const(c) => c,
                 IrOp::Add(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     x.wrapping_add(y)
                 }
                 IrOp::AddNsw(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     match x.checked_add(y) {
@@ -1346,13 +1341,13 @@ pub fn eval_ir(
                     }
                 }
                 IrOp::Sub(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     x.wrapping_sub(y)
                 }
                 IrOp::SubNsw(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     match x.checked_sub(y) {
@@ -1361,13 +1356,13 @@ pub fn eval_ir(
                     }
                 }
                 IrOp::Mul(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     x.wrapping_mul(y)
                 }
                 IrOp::MulNsw(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     match x.checked_mul(y) {
@@ -1376,7 +1371,7 @@ pub fn eval_ir(
                     }
                 }
                 IrOp::SDiv(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     if y == 0 || (x == i64::MIN && y == -1) {
@@ -1385,7 +1380,7 @@ pub fn eval_ir(
                     x / y
                 }
                 IrOp::Shl(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     if !(0..64).contains(&y) {
@@ -1397,7 +1392,7 @@ pub fn eval_ir(
                     x.wrapping_shl(sh)
                 }
                 IrOp::AShr(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     if !(0..64).contains(&y) {
@@ -1409,47 +1404,47 @@ pub fn eval_ir(
                     x.wrapping_shr(sh)
                 }
                 IrOp::BitAnd(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     x & y
                 }
                 IrOp::BitOr(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     x | y
                 }
                 IrOp::BitXor(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     x ^ y
                 }
                 IrOp::CmpLt(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     if x < y { 1 } else { 0 }
                 }
                 IrOp::CmpEq(a, b) => {
-                    let (Some(x), Some(y)) = (read_v(vals.as_slice(), a), read_v(vals.as_slice(), b)) else {
+                    let (Some(x), Some(y)) = (read_v(vals, a), read_v(vals, b)) else {
                         return EvalOutcome::Invalid;
                     };
                     if x == y { 1 } else { 0 }
                 }
                 IrOp::Select { cond, then_val, else_val } => {
                     let (Some(c), Some(t), Some(e)) = (
-                        read_v(vals.as_slice(), cond),
-                        read_v(vals.as_slice(), then_val),
-                        read_v(vals.as_slice(), else_val),
+                        read_v(vals, cond),
+                        read_v(vals, then_val),
+                        read_v(vals, else_val),
                     ) else {
                         return EvalOutcome::Invalid;
                     };
                     if c != 0 { t } else { e }
                 }
                 IrOp::AssumeNonZero(v) => {
-                    let Some(x) = read_v(vals.as_slice(), v) else {
+                    let Some(x) = read_v(vals, v) else {
                         return EvalOutcome::Invalid;
                     };
                     if x == 0 {
@@ -1458,7 +1453,7 @@ pub fn eval_ir(
                     x
                 }
             };
-            let Some(slot) = vals.as_mut_slice().get_mut(idx) else {
+            let Some(slot) = vals.get_mut(idx) else {
                 return EvalOutcome::Invalid;
             };
             if slot.replace(computed).is_some() {
@@ -1468,14 +1463,14 @@ pub fn eval_ir(
         }
         match block.term {
             Terminator::Return(v) => {
-                return match read_v(vals.as_slice(), v) {
+                return match read_v(vals, v) {
                     Some(res) => EvalOutcome::Value(res),
                     None => EvalOutcome::Invalid,
                 };
             }
             Terminator::Jump(next) => cur_bb = next,
             Terminator::Branch { cond, then_bb, else_bb } => {
-                let Some(c) = read_v(vals.as_slice(), cond) else {
+                let Some(c) = read_v(vals, cond) else {
                     return EvalOutcome::Invalid;
                 };
                 cur_bb = if c != 0 { then_bb } else { else_bb };

@@ -338,7 +338,7 @@ impl<A: Allocator + Copy> Outline<A> {
             }
         }
         let storage = Erased::new(alloc);
-        let mut curves = LinearGuard::new(Vec::new(), |v| v.drop_with(storage.handle()));
+        let mut curves = Vec::new();
         let [mut x0, mut y0, mut x1, mut y1] = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for c in contours.as_slice() {
             for &q in c.as_slice() {
@@ -350,14 +350,18 @@ impl<A: Allocator + Copy> Outline<A> {
                 y0 = y0.min(bottom);
                 x1 = x1.max(right);
                 y1 = y1.max(top);
-                with alloc = storage.handle() { curves.try_push(q) }.map_err(|r| UiError::Alloc(r.why))?;
+                if let Err(r) = with alloc = storage.handle() { curves.try_push(q) } {
+                    curves.drop_with(storage.handle());
+                    return Err(UiError::Alloc(r.why));
+                }
             }
         }
         if curves.is_empty() || !(x1 > x0 && y1 > y0) {
+            curves.drop_with(storage.handle());
             return Ok(None);
         }
         let bbox = [x0, y0, x1, y1];
-        Ok(Some(Self { alloc, curves: LinearGuard::dismiss(curves), bbox }))
+        Ok(Some(Self { alloc, curves, bbox }))
     }
 }
 

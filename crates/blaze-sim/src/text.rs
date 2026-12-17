@@ -34,9 +34,11 @@ pub fn write_tape(out: &mut impl fmt::Write, values: &[u64]) -> fmt::Result {
     write_runs(out, values, LEAST_RUN)
 }
 
-/// Infallible [`write_tape`] into a [`blaze_own::String`].
-pub(crate) fn write_tape_in<A: Allocator>(out: &mut blaze_own::String<A>, values: &[u64]) {
+/// The report's tape text in the driver's allocator.
+pub(crate) fn tape_text(values: &[u64]) -> blaze_own::cap::String using alloc: blaze_own::Alloc<'_> {
+    let mut out = blaze_own::cap::String::new();
     push_runs(values, LEAST_RUN, |ch| out.push(ch));
+    out
 }
 
 fn leading_zeros(values: &[u64]) -> usize {

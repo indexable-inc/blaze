@@ -343,6 +343,21 @@ impl ProofKey {
         ordered_callee_contract_digests: &[SpecDigest],
         ordered_unfolded_spec_digests: &[SpecDigest],
     ) -> ProofKey {
+        Self::derive_from_callees(
+            item_body_digest,
+            inline_spec_digest,
+            ordered_callee_contract_digests.iter(),
+            ordered_unfolded_spec_digests,
+        )
+    }
+
+    /// Hash sorted dependency records directly, without copying their digests into a second buffer.
+    pub(super) fn derive_from_callees<'a>(
+        item_body_digest: BodyDigest,
+        inline_spec_digest: SpecDigest,
+        ordered_callee_contract_digests: impl Iterator<Item = &'a SpecDigest>,
+        ordered_unfolded_spec_digests: &[SpecDigest],
+    ) -> ProofKey {
         let mut w = TaggedHasher::new(DOMAIN_PROOF_KEY);
         w.write_digest(&item_body_digest.0);
         w.write_digest(&inline_spec_digest.0);

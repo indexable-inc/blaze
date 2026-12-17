@@ -75,7 +75,7 @@ fn refuse_output<'a, E: core::fmt::Debug>(
     let a = allocator.handle();
     let fail = allocator.inner();
     let start = fail.seen();
-    drop(encoded(a, encode(a)));
+    must_ok(encode(a), "encode").drop_with(a);
     let events = fail.seen() - start;
     assert!(events > 0);
     fail.fail_at(fail.seen() + events - 1);

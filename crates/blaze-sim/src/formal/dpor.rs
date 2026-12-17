@@ -311,12 +311,13 @@ impl<S> DropWith<Alloc<'_>> for Workspace<S> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
         let Workspace { frames, trace, wut_nodes, hb_bits, race_v, used, cover_stack } = self;
-        let _g6 = LinearGuard::new(cover_stack, move |v| v.drop_with(alloc));
-        let _g5 = LinearGuard::new(used, move |v| v.drop_with(alloc));
-        let _g4 = LinearGuard::new(race_v, move |v| v.drop_with(alloc));
-        let _g3 = LinearGuard::new(hb_bits, move |v| v.drop_with(alloc));
-        let _g2 = LinearGuard::new(wut_nodes, move |v| v.drop_with(alloc));
-        let _g1 = LinearGuard::new(trace, move |v| v.drop_with(alloc));
+        trace.drop_with(alloc);
+        wut_nodes.drop_with(alloc);
+        hb_bits.drop_with(alloc);
+        race_v.drop_with(alloc);
+        used.drop_with(alloc);
+        cover_stack.drop_with(alloc);
+        // Model states can run user destructors. Release scratch storage first.
         frames.drop_with(alloc);
     }
 }
@@ -763,14 +764,11 @@ pub fn explore<M: ConcurrentModel>(
                 stats.traces_explored += 1;
             }
             if let Err(violation) = model.check(&frame.state, !any_enabled) {
-                let trace = LinearGuard::new(
-                    blaze_own::replace_linear(&mut ws.trace, CompactVec::new()),
-                    move |v: CompactVec<Event>| v.drop_with(alloc),
-                );
-                drop(ws);
+                // Run model destructors while the workspace still owns the trace.
+                ws.frames.clear();
                 return Ok(DporOutcome::Violation {
                     violation,
-                    trace: LinearGuard::dismiss(trace),
+                    trace: blaze_own::replace_linear(&mut ws.trace, CompactVec::new()),
                     stats,
                 });
             }
@@ -914,7 +912,7 @@ pub fn explore<M: ConcurrentModel>(
 #[cfg(test)]
 mod tests {
     use super::{Access, ConcurrentModel, DporConfig, DporOutcome, ObjId, ThreadId, explore};
-    use blaze_own::{DropWith, Erased, LinearGuard, testing::TestHeap};
+    use blaze_own::{DropWith, Erased, testing::TestHeap};
 
     struct Claim {
         initially_taken: bool,
@@ -956,14 +954,18 @@ mod tests {
         with alloc = alloc {
             for initially_taken in [true, false] {
                 let out = match explore(&Claim { initially_taken }, DporConfig::new()) {
-                    Ok(out) => LinearGuard::new(out, move |v| v.drop_with(alloc)),
+                    Ok(out) => out,
                     Err(_) => panic!("one-shot claim exploration failed"),
                 };
+                let safe = matches!(&out, DporOutcome::Safe { .. });
+                let violated = matches!(&out, DporOutcome::Violation { violation: 1, .. });
+                let traces = out.stats().traces_explored;
+                out.drop_with(alloc);
                 if initially_taken {
-                    assert!(matches!(&*out, DporOutcome::Safe { .. }));
+                    assert!(safe);
                 } else {
-                    assert!(matches!(&*out, DporOutcome::Violation { violation: 1, .. }));
-                    assert_eq!(out.stats().traces_explored, 2);
+                    assert!(violated);
+                    assert_eq!(traces, 2);
                 }
             }
         }
@@ -1013,14 +1015,16 @@ mod tests {
         with alloc = alloc {
             for enabler in [1, 2] {
                 let out = match explore(&GatedWrite { enabler }, DporConfig::new()) {
-                    Ok(out) => LinearGuard::new(out, move |v| v.drop_with(alloc)),
+                    Ok(out) => out,
                     Err(_) => panic!("scheduled a disabled waiter"),
                 };
-                if enabler == 1 {
-                    assert!(matches!(&*out, DporOutcome::Safe { .. }));
+                let expected = if enabler == 1 {
+                    matches!(&out, DporOutcome::Safe { .. })
                 } else {
-                    assert!(matches!(&*out, DporOutcome::Violation { violation: 1, .. }));
-                }
+                    matches!(&out, DporOutcome::Violation { violation: 1, .. })
+                };
+                out.drop_with(alloc);
+                assert!(expected);
             }
         }
     }

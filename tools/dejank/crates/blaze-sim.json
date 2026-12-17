@@ -6,6 +6,27 @@
   "last_pr": 3885,
   "fixed": [
     {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Remove 61 LinearGuard constructions and use capability strings for both tape reports.",
+      "mechanism": "Keep replay buffers guarded through callbacks and assertions and guard FIFO history across tape draws. Clean up failed formal searches and quorum construction explicitly and transfer successful witnesses. Preserve public allocator-backed APIs.",
+      "files": [
+        "crates/blaze-sim/src/check.rs",
+        "crates/blaze-sim/src/draw/tests.rs",
+        "crates/blaze-sim/src/edge_text/tests.rs",
+        "crates/blaze-sim/src/formal/buchi.rs",
+        "crates/blaze-sim/src/formal/dpor.rs",
+        "crates/blaze-sim/src/formal/linearizability.rs",
+        "crates/blaze-sim/src/formal/quorum.rs",
+        "crates/blaze-sim/src/formal/tests.rs",
+        "crates/blaze-sim/src/shape/tests.rs",
+        "crates/blaze-sim/src/tests.rs",
+        "crates/blaze-sim/src/tests/search.rs",
+        "crates/blaze-sim/src/text.rs"
+      ],
+      "verification": "Static source review only. LinearGuard references fell from 111 to 36 and constructors from 80 to 19. No builds or tests ran."
+    },
+    {
       "pr": 3885,
       "lane": "H22",
       "severity": "P0",

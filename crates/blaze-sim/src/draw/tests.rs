@@ -135,9 +135,7 @@ fn replays(seed: u64, mix: fn(&Tape) -> Vec<u64>) -> Result<(), String> {
     let first = mix(&seeded);
     let mut recorded = Record::new();
     seeded.finish(&mut recorded);
-    let values = crate::tests::replay_values(&recorded);
-
-    let replay = Tape::replay(&values);
+    let replay = crate::tests::with_replay_values(&recorded, Tape::replay);
     let again = mix(&replay);
     let mut replayed = Record::new();
     replay.finish(&mut replayed);

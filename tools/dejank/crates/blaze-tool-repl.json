@@ -74,6 +74,15 @@
         "crates/blaze-tool-repl/src/repl_driver.rs"
       ],
       "verification": "Static audit only. No builds or tests ran."
+    },
+    {
+      "lane": "H556",
+      "summary": "Guard REPL responses and unlock offline sessions before returning snapshot removal errors.",
+      "mechanism": "Replace two test path guards with explicit cleanup and add three response guards for evaluation, close and reset, a net increase of one LinearGuard. Construct and parse the snapshot path only after connection failure and before locking.",
+      "files": [
+        "crates/blaze-tool-repl/src/repl_command.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
     }
   ],
   "open": [],

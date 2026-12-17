@@ -1704,7 +1704,7 @@ mod tests {
     use bstd::path::Path;
     use bstd::test::BUDGET;
 
-    use super::{complete, completions, man};
+    use super::{Text, complete, completions, guard, man};
 
     fn sim_with(args: &[&str], envs: &[(&str, &str)]) -> Io {
         let mut world = SimWorld::new(42, Limits::USUAL);
@@ -1715,12 +1715,11 @@ mod tests {
         Io::simulated(world)
     }
 
-    fn stdout_of(io: &Io) -> OwnString<blaze_own::Alloc<'static>> {
-        let Some(stdout) = io.script(|host| {
+    fn check_stdout(io: &Io, check: impl FnOnce(&str)) {
+        let Some(()) = io.script(|host| {
             let Ok(text) = core::str::from_utf8(&host.out) else { panic!("invalid stdout UTF-8") };
-            OwnString::from_str_in(text, blaze_own::testing::heap().alloc())
+            check(text);
         }) else { panic!("expected a simulated host") };
-        stdout
     }
 
     #[test]
@@ -1753,7 +1752,7 @@ mod tests {
                 panic!("guest --help is a completion word");
             };
             assert_eq!(parsed.passthrough(), &["blaze", "run", "--help"]);
-            assert!(stdout_of(&io).is_empty());
+            check_stdout(&io, |out| assert!(out.is_empty()));
         }
         Ok(())
     }
@@ -1767,7 +1766,7 @@ mod tests {
             &cx, &io.need_args()?, &io.need_fs()?,
             io.env().as_ref(), &io.need_clock()?, &io.need_out()?, heap,
         )?;
-        assert!(stdout_of(&io).is_empty());
+        check_stdout(&io, |out| assert!(out.is_empty()));
         Ok(())
     }
 
@@ -1784,7 +1783,7 @@ mod tests {
                 &cx, &io.need_args()?, &io.need_fs()?,
                 io.env().as_ref(), &io.need_clock()?, &io.need_out()?, heap,
             ).is_err());
-            assert!(stdout_of(&io).is_empty());
+            check_stdout(&io, |out| assert!(out.is_empty()));
         }
         Ok(())
     }
@@ -1797,26 +1796,37 @@ mod tests {
             ("x ", super::MAX_WORDS),
             ("x", super::MAX_PATH_BYTES + 1),
         ] {
-            let mut line = OwnString::new_in(heap.alloc());
-            for _ in 0..count {
-                line.push_str(chunk);
+            let alloc = heap.alloc();
+            let mut line = guard(Text::new(), alloc);
+            with alloc = alloc {
+                for _ in 0..count {
+                    line.0.push_str(chunk);
+                }
             }
             let io = sim_with(&["blaze", "__complete", "--line", line.as_str()], &[]);
+            drop(line);
             let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
             let result = complete(
                 &cx, &io.need_args()?, &io.need_fs()?, io.env().as_ref(),
                 &io.need_clock()?, &io.need_out()?, heap,
             );
             assert!(matches!(result, Err(super::CliError::Usage(_))));
-            assert!(stdout_of(&io).is_empty());
+            check_stdout(&io, |out| assert!(out.is_empty()));
         }
-        let mut path = OwnString::from_str_in("a", heap.alloc());
-        for _ in 1..super::MAX_PATH_DEPTH {
-            path.push_str("/a");
+        let alloc = heap.alloc();
+        let mut path = guard(Text::new(), alloc);
+        with alloc = alloc {
+            path.0.push_str("a");
+            for _ in 1..super::MAX_PATH_DEPTH {
+                path.0.push_str("/a");
+            }
         }
-        assert!(super::bounded_path(path.as_str()));
-        path.push_str("/a");
-        assert!(!super::bounded_path(path.as_str()));
+        let at_limit = super::bounded_path(path.as_str());
+        with alloc = alloc { path.0.push_str("/a"); }
+        let past_limit = super::bounded_path(path.as_str());
+        drop(path);
+        assert!(at_limit);
+        assert!(!past_limit);
         assert!(!super::bounded_path("a\0b"));
         Ok(())
     }
@@ -1837,9 +1847,10 @@ mod tests {
             heap,
         )?;
         assert_eq!(status.0, 0);
-        let fish_out = stdout_of(&io);
-        assert!(fish_out.contains("complete -c blaze"));
-        assert!(fish_out.contains("__complete"));
+        check_stdout(&io, |fish_out| {
+            assert!(fish_out.contains("complete -c blaze"));
+            assert!(fish_out.contains("__complete"));
+        });
 
         // `--install` writes all 4 autoloaded shell completion files under HOME.
         let io = sim_with(&["blaze", "completions", "--install"], &[("HOME", "/h")]);
@@ -1885,9 +1896,10 @@ mod tests {
             heap,
         )?;
         assert_eq!(status.0, 0);
-        let page = stdout_of(&io);
-        assert!(page.contains(".TH BLAZE-BUILD 1 "));
-        assert!(page.contains("\\-\\-jit"));
+        check_stdout(&io, |page| {
+            assert!(page.contains(".TH BLAZE-BUILD 1 "));
+            assert!(page.contains("\\-\\-jit"));
+        });
 
         // `--install` writes blaze.1 and subcommand pages into $HOME/.local/share/man/man1.
         let io = sim_with(&["blaze", "man", "--install"], &[("HOME", "/h")]);
@@ -1956,7 +1968,7 @@ mod tests {
             heap,
         )?;
         assert_eq!(status.0, 0);
-        assert!(stdout_of(&io).contains("app-cli\tMain app\n"));
+        check_stdout(&io, |out| assert!(out.contains("app-cli\tMain app\n")));
 
         // 2. Cached `github:` repo completion served directly from `$HOME/.blaze/completions/`.
         let io_gh = sim_with(
@@ -2021,7 +2033,7 @@ mod tests {
             heap,
         )?;
         assert_eq!(status.0, 0);
-        assert!(stdout_of(&io_gh).contains("github:BurntSushi/ripgrep\t★ 52k · Rust\n"));
+        check_stdout(&io_gh, |out| assert!(out.contains("github:BurntSushi/ripgrep\t★ 52k · Rust\n")));
 
         // 3. Grant shorthands via Bash protocol (values only, no tab descriptions).
         let io_grant = sim_with(
@@ -2051,10 +2063,11 @@ mod tests {
             heap,
         )?;
         assert_eq!(status.0, 0);
-        let grant_out = stdout_of(&io_grant);
-        assert!(grant_out.contains("fs=ro:.\n"));
-        assert!(grant_out.contains("fs=rw:.\n"));
-        assert!(!grant_out.contains('\t'));
+        check_stdout(&io_grant, |grant_out| {
+            assert!(grant_out.contains("fs=ro:.\n"));
+            assert!(grant_out.contains("fs=rw:.\n"));
+            assert!(!grant_out.contains('\t'));
+        });
 
         let inline = sim_with(
             &["blaze", "__complete", "--shell", "bash", "--", "blaze", "run", "--grant=fs="],
@@ -2070,7 +2083,7 @@ mod tests {
             &inline.need_out()?,
             heap,
         )?;
-        assert_eq!(stdout_of(&inline).as_str(), "--grant=fs=ro:.\n--grant=fs=rw:.\n");
+        check_stdout(&inline, |out| assert_eq!(out, "--grant=fs=ro:.\n--grant=fs=rw:.\n"));
         Ok(())
     }
 
@@ -2090,19 +2103,20 @@ mod tests {
                 heap,
             )?;
             assert_eq!(status.0, 0);
-            let script = stdout_of(&io);
-            assert!(
-                script.contains("__complete"),
-                "{shell_name} completion script must invoke `blaze __complete`"
-            );
-            if shell_name == "nushell" {
-                assert!(script.contains("export extern \"blaze run\""));
-                assert!(script.contains("value:"));
-                assert!(script.contains("description:"));
-            }
-            if shell_name == "zsh" {
-                assert!(script.contains("_describe -t dynamic 'completions' entries -U"));
-            }
+            check_stdout(&io, |script| {
+                assert!(
+                    script.contains("__complete"),
+                    "{shell_name} completion script must invoke `blaze __complete`"
+                );
+                if shell_name == "nushell" {
+                    assert!(script.contains("export extern \"blaze run\""));
+                    assert!(script.contains("value:"));
+                    assert!(script.contains("description:"));
+                }
+                if shell_name == "zsh" {
+                    assert!(script.contains("_describe -t dynamic 'completions' entries -U"));
+                }
+            });
         }
         Ok(())
     }
@@ -2147,11 +2161,12 @@ mod tests {
                 heap,
             )?;
             assert_eq!(status.0, 0);
-            let out_str = stdout_of(&io);
-            assert!(
-                out_str.contains(expected),
-                "expected `{expected}` for `blaze {cmd} {token}`, got:\n{out_str}"
-            );
+            check_stdout(&io, |out_str| {
+                assert!(
+                    out_str.contains(expected),
+                    "expected `{expected}` for `blaze {cmd} {token}`, got:\n{out_str}"
+                );
+            });
         }
 
         // 2. Local workspace packages, dirs, and `.rs` files appear BEFORE pkg_index entries.
@@ -2197,18 +2212,19 @@ mod tests {
             heap,
         )?;
         assert_eq!(status.0, 0);
-        let local_out = stdout_of(&io_local);
-        let Some(rs_pos) = local_out.find("rg-demo.rs\tRust source file\n") else {
-            panic!("missing local .rs");
-        };
-        let Some(dir_pos) = local_out.find("rg-local/\tdirectory\n") else {
-            panic!("missing local dir");
-        };
-        let Some(pkg_pos) = local_out
-            .find("github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n") else {
-            panic!("missing pkg_index ripgrep");
-        };
-        assert!(rs_pos < pkg_pos && dir_pos < pkg_pos, "local targets must precede remote targets:\n{local_out}");
+        check_stdout(&io_local, |local_out| {
+            let Some(rs_pos) = local_out.find("rg-demo.rs\tRust source file\n") else {
+                panic!("missing local .rs");
+            };
+            let Some(dir_pos) = local_out.find("rg-local/\tdirectory\n") else {
+                panic!("missing local dir");
+            };
+            let Some(pkg_pos) = local_out
+                .find("github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n") else {
+                panic!("missing pkg_index ripgrep");
+            };
+            assert!(rs_pos < pkg_pos && dir_pos < pkg_pos, "local targets must precede remote targets:\n{local_out}");
+        });
 
         // 3. Optional `~/.blaze/pkg-index.bzix` live overlay is served by `blaze __complete`.
         let io_ov = sim_with(
@@ -2256,11 +2272,12 @@ mod tests {
             heap,
         )?;
         assert_eq!(status.0, 0);
-        assert!(
-            stdout_of(&io_ov).contains("github:ix-dev/livepkg\t12k★ from cdn pkg-index.bzix\n"),
-            "overlay entry missing:\n{}",
-            stdout_of(&io_ov)
-        );
+        check_stdout(&io_ov, |out| {
+            assert!(
+                out.contains("github:ix-dev/livepkg\t12k★ from cdn pkg-index.bzix\n"),
+                "overlay entry missing:\n{out}"
+            );
+        });
         Ok(())
     }
 }

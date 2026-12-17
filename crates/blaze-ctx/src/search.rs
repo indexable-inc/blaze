@@ -5,7 +5,7 @@ use core::fmt;
 
 use blaze_data::ToValue;
 use blaze_own::cap::{BTreeMap, BTreeSet};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith};
 use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 
 use crate::Text;
@@ -583,12 +583,6 @@ pub fn search<'a>(
             None => HybridWeights::LEXICAL,
         });
 
-        let query_tris = LinearGuard::new(extract_trigrams(query_tokens.as_slice()), |s| s.drop_with(alloc));
-        let mut unique_qterms = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
-        for t in query_tokens {
-            unique_qterms.insert(t);
-        }
-
         let corpus = prepare_corpus(index);
         let n_docs = corpus.len();
         if n_docs == 0 {
@@ -597,9 +591,15 @@ pub fn search<'a>(
             );
         }
 
+        let query_tris = extract_trigrams(query_tokens.as_slice());
+        let mut unique_qterms = BTreeSet::<Text<'a>>::new();
+        for t in query_tokens {
+            unique_qterms.insert(t);
+        }
+
         // Compute corpus average weighted length & document frequencies for query terms.
         let mut total_len = 0.0f64;
-        let mut df = LinearGuard::new(BTreeMap::<&str, usize>::new(), |v| v.drop_with(alloc));
+        let mut df = BTreeMap::<&str, usize>::new();
         for doc in corpus.as_slice() {
             total_len += doc.weighted_len;
             for qterm in unique_qterms.iter() {
@@ -616,7 +616,7 @@ pub fn search<'a>(
         let avgdl = (total_len / n_docs).max(1.0);
 
         // Precompute IDF per query term.
-        let mut idf = LinearGuard::new(BTreeMap::<&str, f64>::new(), |v| v.drop_with(alloc));
+        let mut idf = BTreeMap::<&str, f64>::new();
         for qterm in unique_qterms.iter() {
             let freq = score_count(df.get(qterm.as_str()).copied().unwrap_or(0));
             let num = n_docs - freq + 0.5;
@@ -624,6 +624,7 @@ pub fn search<'a>(
             let val = ln_f64((num / den) + 1.0).max(0.0);
             idf.insert(qterm.as_str(), val);
         }
+        df.drop_with(alloc);
 
         // Score every node in the corpus.
         struct ScoredCand<'b, 'idx, 'storage> {
@@ -634,10 +635,10 @@ pub fn search<'a>(
             via: Option<Text<'b>>,
         }
 
-        let mut nodes_by_id = LinearGuard::new(BTreeMap::<&str, NodeRef<'_, '_>>::new(), |v| v.drop_with(alloc));
+        let mut nodes_by_id = BTreeMap::<&str, NodeRef<'_, '_>>::new();
         let mut scored: Scratch<'a, ScoredCand<'a, '_, '_>> = Scratch::new();
         let mut section_hits: Scratch<'a, SectionHit<'a>> = Scratch::new();
-        let mut stale_counted = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
+        let mut stale_counted = BTreeSet::<&str>::new();
         let mut kb_stale_omitted = 0u32;
 
         let threshold = if opts.dense.is_some() { 0.08 } else { 0.12 };
@@ -690,12 +691,17 @@ pub fn search<'a>(
 
             // 3. Optional dense cosine similarity.
             let dense_sim = match opts.dense {
-                Some(qvec) => index
-                    .embeddings
-                    .cosine(node_id, qvec)
-                    .map_err(SearchError::Embed)?
-                    .unwrap_or(0.0)
-                    .max(0.0),
+                Some(qvec) => match index.embeddings.cosine(node_id, qvec) {
+                    Ok(score) => score.unwrap_or(0.0).max(0.0),
+                    Err(error) => {
+                        stale_counted.drop_with(alloc);
+                        nodes_by_id.drop_with(alloc);
+                        idf.drop_with(alloc);
+                        unique_qterms.drop_with(alloc);
+                        query_tris.drop_with(alloc);
+                        return Err(SearchError::Embed(error));
+                    }
+                },
                 None => 0.0,
             };
 
@@ -772,6 +778,9 @@ pub fn search<'a>(
             });
         }
 
+        idf.drop_with(alloc);
+        unique_qterms.drop_with(alloc);
+        query_tris.drop_with(alloc);
         scored.sort_unstable_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -781,7 +790,7 @@ pub fn search<'a>(
         // 4. 1-hop graph expansion from top seeds (including top crate/doc seeds for `AppliesTo` KB surfacing).
         if opts.expand_hops && !scored.is_empty() {
             let mut seeds: Scratch<'a, (&str, f64)> = Scratch::new();
-            let mut seed_ids = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
+            let mut seed_ids = BTreeSet::<&str>::new();
             for c in scored.as_slice().iter().take(6) {
                 let sid = c.node.id();
                 if seed_ids.insert(sid) {
@@ -802,10 +811,11 @@ pub fn search<'a>(
                 }
             }
 
+            seed_ids.drop_with(alloc);
             let neighbors = expand_1hop(index.edges.as_slice(), seeds.as_slice(), 16, alloc);
 
             // Track already-scored IDs so we annotate or append neighbors cleanly.
-            let mut present = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
+            let mut present = BTreeSet::<&str>::new();
             for c in scored.as_slice() {
                 present.insert(c.node.id());
             }
@@ -876,6 +886,7 @@ pub fn search<'a>(
                 }
             }
 
+            present.drop_with(alloc);
             scored.sort_unstable_by(|a, b| {
                 b.score
                     .total_cmp(&a.score)
@@ -883,6 +894,8 @@ pub fn search<'a>(
             });
         }
 
+        stale_counted.drop_with(alloc);
+        nodes_by_id.drop_with(alloc);
         let total_candidates = scored.len();
         let cap = opts.max_hits.max(1);
 
@@ -990,8 +1003,8 @@ fn score_heading<'a>(
 ) -> f64 using alloc: Alloc<'a> {
     let title_toks = tokenize(title, alloc);
     let exc_toks = tokenize(excerpt, alloc);
-    let mut title_terms = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
-    let mut exc_terms = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
+    let mut title_terms = BTreeSet::new();
+    let mut exc_terms = BTreeSet::new();
     for t in title_toks.as_slice() {
         title_terms.insert(t.as_str());
     }
@@ -1010,8 +1023,11 @@ fn score_heading<'a>(
     }
     let denom = score_count(query_terms.len().max(1));
     let lex = 0.65 * (score_count(title_hits) / denom) + 0.35 * (score_count(exc_hits) / denom);
-    let tris = LinearGuard::new(extract_trigrams(title_toks.as_slice()), |s| s.drop_with(alloc));
+    exc_terms.drop_with(alloc);
+    title_terms.drop_with(alloc);
+    let tris = extract_trigrams(title_toks.as_slice());
     let tri = trigram_similarity(query_tris, &tris);
+    tris.drop_with(alloc);
     0.70 * lex + 0.30 * tri
 }
 
@@ -1305,12 +1321,12 @@ pub fn area_report<'a>(
         let mut design_docs = Scratch::new();
 
         if let Some(c) = crate_match {
-            let mut seen_docs = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
-            let mut docs_by_id = LinearGuard::new(BTreeMap::new(), |v| v.drop_with(alloc));
+            let mut seen_docs = BTreeSet::new();
+            let mut docs_by_id = BTreeMap::new();
             for doc in index.docs.as_slice() {
                 docs_by_id.insert(doc.id.as_str(), doc);
             }
-            let mut export_names = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
+            let mut export_names = BTreeSet::new();
             for ex in c.exports.as_slice() {
                 export_names.insert(ex.name.as_str());
             }
@@ -1327,7 +1343,7 @@ pub fn area_report<'a>(
             }
 
             // Traverse graph edges connected to this crate.
-            let mut graph_kb_ids = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
+            let mut graph_kb_ids = BTreeSet::new();
             for edge in index.edges.as_slice() {
                 if edge.kind == EdgeKind::DependsOn && edge.to.as_str() == c.id.as_str() {
                     if let Some(dep_name) = edge.from.as_str().strip_prefix("crate:") {
@@ -1350,6 +1366,8 @@ pub fn area_report<'a>(
                     graph_kb_ids.insert(edge.from.as_str());
                 }
             }
+            docs_by_id.drop_with(alloc);
+            seen_docs.drop_with(alloc);
             dependents.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
 
             // Collect candidate KB notes: exact path/crate matches first (tier 0), indirect mentions second (tier 1).
@@ -1387,6 +1405,8 @@ pub fn area_report<'a>(
                 kb_cands.push((tier, idx, n));
             }
 
+            graph_kb_ids.drop_with(alloc);
+            export_names.drop_with(alloc);
             let kb = pack_area_kb(kb_cands)?;
 
             return Ok(AreaReport {

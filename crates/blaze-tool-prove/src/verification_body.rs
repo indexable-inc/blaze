@@ -3,7 +3,7 @@
 //! No lexer, parser, source locations or executable lowering are required.
 
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, TextHead};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, TextHead};
 use blaze_verify::{
     BodyDigest, CmpOp, ProofDb, ProofDbError, ProofHint, ProofKey, ProofKernel, ProveBudget,
     SpecDigest, SpecEnv, UnfoldFuel, VcKind, Verdict, VerifyError, VerifyIr, VerifyLimits,
@@ -17,6 +17,20 @@ pub use ackermann::{BvWidth, lower_verify_pred_to_bv_ackermann, prove_verify_pre
 mod lower;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn with_test_db<'a>(
+    alloc: Alloc<'a>,
+    run: impl for<'id> FnOnce(&BrandedAlloc<'id, Alloc<'a>>, &mut ProofDb<'id>),
+) {
+    BrandedAlloc::scope(alloc, |a| {
+        // Test assertions can unwind while the database still owns certificates.
+        let mut db = LinearGuard::new(ProofDb::new(blaze_verify::ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
+            db.drop_with(a);
+        });
+        run(a, &mut db);
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerificationSort {
@@ -262,7 +276,7 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
     ) -> Result<(), VerificationError> {
         let a = self.alloc;
         let vcs = blaze_verify::vc::generate_vcs_with_specs(self.ir, contract, self.env, a)?;
-        let vcs = LinearGuard::new(vcs, |v: blaze_verify::VcSet<'id>| v.free(a));
+        let vcs = LinearGuard::new(vcs, |v: blaze_verify::VcSet<'id>| v.drop_with(a));
         for vc in vcs.obligations() {
             let failure = bitvector_failure(
                 report.name, self.ir, vc.pred, self.env,
@@ -369,7 +383,7 @@ pub fn prove_verification_module<'src, 'id>(
         // Keep all definitions opaque until their termination is established.
         if let Some(width) = spec.bit_width()? {
             let vcs = blaze_verify::generate_spec_termination_vcs(&mut ir, def, &env, alloc)?;
-            let vcs = LinearGuard::new(vcs, |v: blaze_verify::VcSet<'id>| v.free(alloc));
+            let vcs = LinearGuard::new(vcs, |v: blaze_verify::VcSet<'id>| v.drop_with(alloc));
             for vc in vcs.obligations() {
                 if let Some(outcome) = bitvector_failure(
                     spec.name, &mut ir, vc.pred, &env, UnfoldFuel::Zero, width, budget, alloc,
@@ -403,9 +417,8 @@ pub fn prove_verification_body<'src, 'id>(
 ) -> Result<ObligationReport<'src>, VerificationError> {
     let specs: [VerificationSpecFn<'src>; 0] = [];
     let module = VerificationModule { specs: &specs, bodies: core::slice::from_ref(body) };
-    let reports = guard(prove_verification_module(&module, db, budget, alloc)?, *alloc.alloc());
-    let report = reports.0.as_slice().first().ok_or_else(|| VerificationError::InvalidCall(TextHead::of(body.name)))?;
-    Ok(ObligationReport {
-        name: body.name, outcome: report.outcome, failing_vc: report.failing_vc, key: report.key,
-    })
+    let reports = prove_verification_module(&module, db, budget, alloc)?;
+    let report = reports.as_slice().first().copied();
+    reports.drop_with(*alloc.alloc());
+    report.ok_or_else(|| VerificationError::InvalidCall(TextHead::of(body.name)))
 }

@@ -13,7 +13,7 @@
 )]
 
 #[cfg(feature = "edge-first")]
-use blaze_own::{DropWith, LinearGuard, testing};
+use blaze_own::{DropWith, testing};
 
 #[cfg(feature = "edge-first")]
 use crate::search::{Broke, Config, Verdict};
@@ -202,11 +202,10 @@ fn the_draws_keep_their_promises() {
         }
         let text = tape.text(sizes.clone(), "text");
         let alloc = testing::heap().alloc();
-        let name = LinearGuard::new(
-            with alloc = alloc { tape.name(sizes.clone(), "name") },
-            |v| v.drop_with(alloc),
-        );
-        for (what, count) in [("text", text.chars().count()), ("name", name.chars().count())] {
+        let name = with alloc = alloc { tape.name(sizes.clone(), "name") };
+        let name_len = name.chars().count();
+        name.drop_with(alloc);
+        for (what, count) in [("text", text.chars().count()), ("name", name_len)] {
             if !sizes.contains(&count) {
                 return Err(broke(format_args!("{what}: {count} characters outside {sizes:?}")));
             }
@@ -272,8 +271,8 @@ fn least<T>(verdict: &Verdict, draw: impl Fn(&Tape) -> T) -> (u32, u32, T) {
     let Verdict::Failed(failed) = verdict else {
         panic!("the search did not find the bug in the default case count: {verdict:?}")
     };
-    let values = crate::tests::replay_values(&failed.least);
-    (failed.case, failed.cases, draw(&Tape::replay(&values)))
+    let replay = crate::tests::with_replay_values(&failed.least, Tape::replay);
+    (failed.case, failed.cases, draw(&replay))
 }
 
 /// Whether `bytes` is at least 9 bytes of valid UTF-8 holding a character past ASCII, then one

@@ -183,6 +183,20 @@
         "crates/blaze-ctx/src/bin/blaze-ctx.rs"
       ],
       "verification": "Static review only. No builds or tests ran."
+    },
+    {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Release temporary index, graph, source and search maps and sets at their last use.",
+      "mechanism": "Remove 37 LinearGuard constructions and three guarded test sets. Consume sorted text sets in drain_sorted_text, allocate query sets only for nonempty corpora and release live query state on embedding failure.",
+      "files": [
+        "crates/blaze-ctx/src/graph.rs",
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/source.rs",
+        "crates/blaze-ctx/src/tests.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ],
+      "verification": "Static review only. No builds or tests ran."
     }
   ],
   "open": [

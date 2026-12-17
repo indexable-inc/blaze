@@ -10,6 +10,25 @@
   "fixed": [
     {
       "pr": 0,
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Use capability vectors for ZIP and PNG test data and release temporary exporter buffers explicitly.",
+      "mechanism": "Guard each ZIP entry during decoding and array construction. Guard PNG rows and pixels across allocation and filtering. Decode bounded slices with InflateInto and ZlibInto, write a stored block for the PNG filter fixture and release comparison buffers before assertions. The 3MF encoder still requires the legacy blaze-deflate output vector.",
+      "files": [
+        "crates/blaze-cad-out/src/blueprint.rs",
+        "crates/blaze-cad-out/src/flecs.rs",
+        "crates/blaze-cad-out/src/glb.rs",
+        "crates/blaze-cad-out/src/glb_read.rs",
+        "crates/blaze-cad-out/src/io_tests.rs",
+        "crates/blaze-cad-out/src/obj.rs",
+        "crates/blaze-cad-out/src/stl_read.rs",
+        "crates/blaze-cad-out/src/tests.rs",
+        "crates/blaze-cad-out/src/threemf.rs"
+      ],
+      "verification": "Static review and JSON validation only. No builds or tests ran."
+    },
+    {
+      "pr": 0,
       "lane": "H520",
       "severity": "P2",
       "summary": "Name exporter test dependencies and make success and failure checks explicit.",

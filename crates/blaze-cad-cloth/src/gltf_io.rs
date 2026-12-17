@@ -731,17 +731,20 @@ pub fn read_glb_panel_metadata(
             let layer = u8::try_from(field(entry, "layer")?)?;
             let fabric_idx = u16::try_from(field(entry, "material")?)?;
 
-            let name = with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? };
-            let name = LinearGuard::new(name, |name| name.drop_with(alloc));
-            let host_panel = match entry.get("host_panel") {
-                Some(value) => {
-                    let hs = value.as_str().ok_or(GltfIoError::UnsupportedAccessor)?;
-                    let host = with alloc = alloc { cap::Vec::try_from_slice(hs.as_bytes())? };
-                    Some(host)
-                }
+            let host_str = match entry.get("host_panel") {
+                Some(value) => Some(value.as_str().ok_or(GltfIoError::UnsupportedAccessor)?),
                 None => None,
             };
-            let panel = LoadedPanelEntry { id, name: LinearGuard::dismiss(name), kind, layer, fabric_idx, host_panel };
+            let name = with alloc = alloc { cap::Vec::try_from_slice(name_str.as_bytes())? };
+            let host_panel = host_str.map(|host| with alloc = alloc { cap::Vec::try_from_slice(host.as_bytes()) });
+            let host_panel = match host_panel.transpose() {
+                Ok(host) => host,
+                Err(error) => {
+                    name.drop_with(alloc);
+                    return Err(GltfIoError::Alloc(error));
+                }
+            };
+            let panel = LoadedPanelEntry { id, name, kind, layer, fabric_idx, host_panel };
             let inserted = with alloc = alloc { table.panels.try_push(panel) };
             if let Err(refused) = inserted {
                 refused.value.drop_with(alloc);

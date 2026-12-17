@@ -279,6 +279,17 @@
         "crates/blaze-sh/src/value.rs"
       ],
       "verification": "H520 static audit only. No builds or tests ran. Zero glob imports, format_into! calls or unwrap/expect family calls."
+    },
+    {
+      "lane": "H556",
+      "severity": "P2",
+      "summary": "Release temporary environment, concatenation and regex buffers directly.",
+      "mechanism": "Drain the environment pairs before release, copy concatenated bytes into shared values and funnel regex exits through one row release. Keep Scoped for shared syntax and protocol owners.",
+      "files": [
+        "crates/blaze-sh/src/state.rs",
+        "crates/blaze-sh/src/machine.rs"
+      ],
+      "verification": "Static exit-path and hygiene audit only."
     }
   ],
   "open": [],

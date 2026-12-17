@@ -548,15 +548,15 @@ pub fn read_obj_welded<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<We
             scratch: opts.scratch,
         },
     )?;
-    let loaded = crate::guard(loaded, opts.scratch);
     let mut mlimits = MeshLimits::SHIPPED;
     mlimits.most_triangles = opts.max_triangles;
     mlimits.most_vertices = opts.max_vertices;
-    weld(
+    let result = weld(
         loaded.as_soup(),
         WeldOpts { twins: Twins::Keep, limits: mlimits, alloc: opts.alloc, scratch: opts.scratch },
-    )
-    .map_err(ObjReadError::Weld)
+    );
+    loaded.drop_with(opts.scratch);
+    result.map_err(ObjReadError::Weld)
 }
 
 #[derive(Clone, Copy)]

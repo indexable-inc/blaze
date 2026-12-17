@@ -193,10 +193,6 @@ impl<A: Allocator + Copy> Drop for DrawList<A> {
 }
 
 impl<A: Allocator + Copy> DrawList<A> {
-    pub(crate) fn allocator(&self) -> A {
-        self.clip_stack.alloc
-    }
-
     pub fn clips(&self) -> &[ClipRectGpu] {
         self.clips.as_slice()
     }

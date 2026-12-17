@@ -919,11 +919,12 @@ fn check_causal_forest(
         }
         if row.parent_idx < 0 {
             let cone = must_ok(graph.impact_cone(row.task_idx), "compute impact cone");
-            let cone = LinearGuard::new(cone, |v| v.drop_with(alloc));
-            if cone.len() != want_fanout_total.widen_to::<usize>() {
+            let got_len = cone.len();
+            cone.drop_with(alloc);
+            if got_len != want_fanout_total.widen_to::<usize>() {
                 return Err(Broken::Oracle(CausalBroken::ImpactConeMismatch {
                     task_idx: row.task_idx,
-                    got_len: cone.len(),
+                    got_len,
                     want_len: want_fanout_total.widen_to::<usize>(),
                 }));
             }
@@ -931,7 +932,7 @@ fn check_causal_forest(
     }
 
     // 3. Verify `top_roots` deterministic ordering.
-    let top = LinearGuard::new(must_ok(graph.top_roots_planted(n, plant), "rank roots"), |v| v.drop_with(alloc));
+    let top = must_ok(graph.top_roots_planted(n, plant), "rank roots");
     for at in 1..top.len() {
         let prev = &top[at - 1];
         let curr = &top[at];
@@ -940,9 +941,11 @@ fn check_causal_forest(
                 && (prev.fanout_total > curr.fanout_total
                     || (prev.fanout_total == curr.fanout_total && prev.root_idx < curr.root_idx)));
         if !ordered {
+            top.drop_with(alloc);
             return Err(Broken::Oracle(CausalBroken::TopRootsOrderBroken { at }));
         }
     }
+    top.drop_with(alloc);
 
     Ok(())
 }

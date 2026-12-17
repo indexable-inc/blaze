@@ -702,11 +702,12 @@ fn classify_changed_file_kind(abs: &Path, leaf: &str) -> &'static str {
 fn parse_git_diff_numstat(stdout: &str) -> std::collections::HashMap<String, (u32, u32)> {
     let alloc = Alloc::global();
     let rows = with alloc = alloc { blaze_git_meta::parse_git_diff_numstat_in(stdout) };
-    let rows = LinearGuard::new(rows, |v| v.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc)));
-    rows.as_slice()
+    let stats = rows.as_slice()
         .iter()
         .map(|(path, added, deleted)| (path.as_str().to_owned(), (*added, *deleted)))
-        .collect()
+        .collect();
+    rows.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
+    stats
 }
 
 /// Run one fast bounded `git -C <work_tree> diff --numstat HEAD` for up to 32 tracked paths.
@@ -1277,8 +1278,7 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
     let text = String::from_utf8_lossy(&out.stdout);
     let alloc = Alloc::global();
     let commits = with alloc = alloc { blaze_git_meta::parse_git_log_commits_in(&text, limit) };
-    let commits = LinearGuard::new(commits, |v| v.drop_with_alloc_elems(alloc));
-    commits.as_slice()
+    let history = commits.as_slice()
         .iter()
         .map(|c| BranchCommit {
             short_sha: c.short_sha.as_str().to_owned(),
@@ -1288,7 +1288,9 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
             deleted_lines: c.stat.deleted_lines,
             files_changed: c.stat.files_changed,
         })
-        .collect()
+        .collect();
+    commits.drop_with_alloc_elems(alloc);
+    history
 }
 
 

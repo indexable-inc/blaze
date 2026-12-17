@@ -21,7 +21,7 @@ const BODY: Subject<'static> = Subject::Item { file: "src/lib.rs", item: "target
 
 fn words(finding: &Finding<'_>) -> String {
     let mut out = String::new();
-    finding.words(&mut out).expect("a cause's finding has words");
+    assert_eq!(finding.words(&mut out), Ok(()), "a cause's finding has words");
     out
 }
 

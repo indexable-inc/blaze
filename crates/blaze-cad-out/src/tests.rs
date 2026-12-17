@@ -40,7 +40,7 @@ use core::fmt;
 use blaze_cad_mesh::geom::{P3, narrow, sqrt};
 use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, TriId, check};
 use blaze_data::Value;
-use blaze_deflate::{Crc32, Level, MAX_RATIO, unzlib};
+use blaze_deflate::{Crc32, Level, MAX_RATIO, ZlibInto, adler32};
 use blaze_int::Int;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_sim::{Broken, Config, Tape, controls};
@@ -1368,8 +1368,10 @@ fn glb_case(tape: &Tape, plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
     drawn.with_scene(|scene| {
         let first = crate::guard(glb_planted(scene, glb_opts(encoding, up), plant).map_err(harness)?, heap());
         let parsed = parse(&first).map_err(|why| Broken::Oracle(OutBroken::Invalid { why }))?;
-        let second = crate::guard(glb_planted(scene, glb_opts(encoding, up), plant).map_err(harness)?, heap());
-        if first[..] != second[..] {
+        let second = glb_planted(scene, glb_opts(encoding, up), plant).map_err(harness)?;
+        let differs = first.as_slice() != second.as_slice();
+        second.drop_with(heap());
+        if differs {
             return Err(Broken::Oracle(OutBroken::NotDeterministic { what: "two exports of one scene" }));
         }
         agrees(&parsed, scene, encoding, up)
@@ -1604,14 +1606,17 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
     let stride = blaze_int::idx(width) * bpp;
     let rows = blaze_int::idx(height);
     let raw_len = (stride + 1) * rows;
-    let mut raw = blaze_own::Vec::new_in(heap());
+    let mut raw = crate::guard(checked(with alloc = heap() { cap::Vec::try_from_elem(0u8, raw_len) }, "PNG filtered rows"), heap());
     let limits = blaze_deflate::Limits { most_out: raw_len.widen_to::<u64>(), most_ratio: MAX_RATIO, most_header: 0 };
-    unzlib(&idat, limits, heap(), &mut raw).map_err(OutBroken::Inflate)?;
-    if raw.len() != raw_len {
+    let mut decoder = ZlibInto::new(limits);
+    decoder.feed(&idat, &mut raw).and_then(|_| decoder.finish()).map_err(OutBroken::Inflate)?;
+    if decoder.stream_len() != idat.len().widen_to::<u64>() {
+        return Err(bad("bytes after IDAT zlib stream"));
+    }
+    if decoder.written() != raw_len.widen_to::<u64>() {
         return Err(bad("IDAT inflates to the wrong length"));
     }
-    let mut pixels = checked(crate::work_vec(stride * rows, heap()), "PNG oracle pixels");
-    checked(with alloc = heap() { pixels.try_resize(stride * rows, 0u8) }, "initialize pixels");
+    let mut pixels = crate::guard(checked(with alloc = heap() { cap::Vec::try_from_elem(0u8, stride * rows) }, "PNG oracle pixels"), heap());
     for y in 0..rows {
         let kind = raw[y * (stride + 1)];
         for x in 0..stride {
@@ -1656,8 +1661,10 @@ fn png_case(tape: &Tape, plant: PngPlant) -> Result<(), Broken<OutBroken>> {
     let image = Image { width, height, kind, pixels: &pixels };
     let opts = PngOpts { level, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() };
     let file = crate::guard(png_planted(image, opts, plant).map_err(harness)?, heap());
-    let again = crate::guard(png_planted(image, opts, plant).map_err(harness)?, heap());
-    if file[..] != again[..] {
+    let again = png_planted(image, opts, plant).map_err(harness)?;
+    let differs = file.as_slice() != again.as_slice();
+    again.drop_with(heap());
+    if differs {
         return Err(Broken::Oracle(OutBroken::NotDeterministic { what: "two encodings of one image" }));
     }
     let decoded = crate::guard(decode_png_oracle(&file).map_err(Broken::Oracle)?, heap());
@@ -1925,8 +1932,10 @@ fn stl_case(tape: &Tape, plant: StlPlant) -> Result<(), Broken<OutBroken>> {
         .unwrap_or(&"");
     let opts = StlOpts { title, unit, limits: Limits::SHIPPED, alloc: heap() };
     let first = crate::guard(stl_planted(&verified, opts, plant).map_err(harness)?, heap());
-    let second = crate::guard(stl_planted(&verified, opts, plant).map_err(harness)?, heap());
-    if first[..] != second[..] {
+    let second = stl_planted(&verified, opts, plant).map_err(harness)?;
+    let differs = first.as_slice() != second.as_slice();
+    second.drop_with(heap());
+    if differs {
         return Err(Broken::Oracle(OutBroken::NotDeterministic { what: "two STL exports of one mesh" }));
     }
     let parsed = parse_stl(&first).map_err(|why| Broken::Oracle(OutBroken::StlInvalid { why }))?;
@@ -1974,8 +1983,10 @@ fn obj_vertex_colour_is_never_used_as_a_homogeneous_weight() {
     let coloured = b"v 1 0 0 0.5 0 1\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
     assert!(matches!(discard(read_obj(coloured, opts)), Err(ObjReadError::Syntax { line: 1, .. })));
     let weighted = b"v 1 0 0 0.5\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
-    let loaded = crate::guard(checked(read_obj(weighted, opts), "weighted vertex"), heap());
-    assert_eq!(loaded.positions[0], [2.0, 0.0, 0.0]);
+    let loaded = checked(read_obj(weighted, opts), "weighted vertex");
+    let first = loaded.positions.first().copied();
+    loaded.drop_with(heap());
+    assert_eq!(first, Some([2.0, 0.0, 0.0]));
 }
 
 #[test]
@@ -2407,8 +2418,10 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
         scratch: heap(),
     };
     let first = crate::guard(svg_planted(&grid, opts, plant).map_err(harness)?, heap());
-    let second = crate::guard(svg_planted(&grid, opts, plant).map_err(harness)?, heap());
-    if first[..] != second[..] {
+    let second = svg_planted(&grid, opts, plant).map_err(harness)?;
+    let differs = first.as_slice() != second.as_slice();
+    second.drop_with(heap());
+    if differs {
         return Err(Broken::Oracle(OutBroken::NotDeterministic { what: "two SVG exports of one grid" }));
     }
     let parsed = parse_svg(&first).map_err(|why| Broken::Oracle(OutBroken::SvgInvalid { why }))?;
@@ -2665,8 +2678,16 @@ fn craft_png_with_filters(width: u32, height: u32, colour_type: u8, row_filters:
             checked(with alloc = heap() { raw.try_push(cur.wrapping_sub(pred)) }.map_err(|r| r.why), "append PNG byte");
         }
     }
-    let mut zdata = blaze_own::Vec::new_in(heap());
-    checked(blaze_deflate::zlib(&raw, Level::Default, heap(), &mut zdata), "zlib");
+    // These tiny fixtures fit one final stored DEFLATE block in a zlib stream.
+    let len = checked(u16::try_from(raw.len()), "single stored block");
+    let mut zdata = checked(crate::work_vec(raw.len() + 11, heap()), "PNG zlib fixture");
+    with alloc = heap() {
+        checked(zdata.try_extend_from_slice(&[0x78, 0x01, 0x01]), "zlib header and final stored block");
+        checked(zdata.try_extend_from_slice(&len.to_le_bytes()), "LEN");
+        checked(zdata.try_extend_from_slice(&(!len).to_le_bytes()), "NLEN");
+        checked(zdata.try_extend_from_slice(&raw), "stored rows");
+        checked(zdata.try_extend_from_slice(&adler32(&raw).to_be_bytes()), "Adler-32");
+    }
 
     let mut out = StdVec::new();
     out.extend_from_slice(&SIGNATURE);
@@ -2927,8 +2948,10 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     ] {
         for up in [Up::Z, Up::Y] {
             let first = crate::guard(checked(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)), "glb_textured"), heap());
-            let second = crate::guard(checked(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)), "glb_textured deterministic"), heap());
-            assert_eq!(&first[..], &second[..], "textured GLB must be byte-deterministic");
+            let second = checked(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)), "glb_textured deterministic");
+            let identical = first.as_slice() == second.as_slice();
+            second.drop_with(heap());
+            assert!(identical, "textured GLB must be byte-deterministic");
 
             // Validate against independent glTF 2.0 parser.
             checked(parse(&first), "validating glTF parser");
@@ -3082,8 +3105,10 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
     }];
     let scene = Scene { parts: &parts, materials: &materials, images: &images };
     let a = crate::guard(checked(glb(&scene, glb_opts(Encoding::Float, Up::Z)), "textured glb"), heap());
-    let b = crate::guard(checked(glb(&scene, glb_opts(Encoding::Float, Up::Z)), "deterministic glb"), heap());
-    assert_eq!(&*a, &*b, "textured GLB must be byte-for-byte deterministic");
+    let b = checked(glb(&scene, glb_opts(Encoding::Float, Up::Z)), "deterministic glb");
+    let identical = a.as_slice() == b.as_slice();
+    b.drop_with(heap());
+    assert!(identical, "textured GLB must be byte-for-byte deterministic");
 
     let parsed = checked(parse(&a), "valid glTF 2.0");
     let Some(mesh) = parsed.list("meshes").first() else { panic!("missing mesh") };
@@ -3153,8 +3178,10 @@ fn flecs_v42_prefab_emits_hierarchy_materials_sockets_and_catches_planted_bugs()
         scratch: heap(),
     };
     let a = crate::guard(checked(flecs_prefab(&scene, opts), "flecs prefab"), heap());
-    let b = crate::guard(checked(flecs_prefab(&scene, opts), "deterministic flecs prefab"), heap());
-    assert_eq!(&*a, &*b, "Flecs prefab must be byte-for-byte deterministic");
+    let b = checked(flecs_prefab(&scene, opts), "deterministic flecs prefab");
+    let identical = a.as_slice() == b.as_slice();
+    b.drop_with(heap());
+    assert!(identical, "Flecs prefab must be byte-for-byte deterministic");
     let text = checked(core::str::from_utf8(&a), "valid UTF-8");
     assert!(text.contains("@tree ChildOf"), "Flecs 4.2 prefab must carry @tree ChildOf");
     assert!(text.contains("(OnInstantiate, Copy)"), "per-instance overrides must use Flecs 4.2 Copy");

@@ -500,13 +500,12 @@ impl<'v, 'r> R<'v, 'r> {
                 }
                 // The checks a typedef's target needs here, by value or in a call.
                 let target = dependency(self.v.typedefs, at(row.a))?;
+                if alias {
+                    return self.type_text(out, target.ty, by_value, call, depth + 1);
+                }
                 let mut scratch = crate::scoped(String::new());
                 self.type_text(&mut scratch, target.ty, by_value, call, depth + 1)?;
-                match alias {
-                    true => out.push_str(scratch.as_str()),
-                    false => ident(out, self.v.name(target.name))?,
-                }
-                Ok(())
+                ident(out, self.v.name(target.name))
             }
             tag::VA_LIST => self.type_text(out, row.a, by_value, call, depth + 1),
             tag::UNEXPRESSIBLE => Err(fail(Unexpressed::from_byte(row.extra).unwrap_or(Unexpressed::NotAValue))),
@@ -602,10 +601,14 @@ impl<'v, 'r> R<'v, 'r> {
         let mut unit_done = crate::scoped(Vec::<bool>::new());
         unit_done.resize(units.len(), false);
         let mut ok = true;
+        let mut field_name = crate::scoped(String::new());
+        let mut text = crate::scoped(String::new());
         for (j, field) in fields.iter().enumerate() {
+            field_name.clear();
+            text.clear();
             let part = narrow(j).unwrap_or(NONE);
             exact &= field.bitfield == 0;
-            let (want, size, align, text) = match field.bitfield {
+            let (want, size, align) = match field.bitfield {
                 // The following field's recorded offset already includes the barrier.
                 1 if field.width == 0 => continue,
                 1 => {
@@ -615,7 +618,6 @@ impl<'v, 'r> R<'v, 'r> {
                         continue;
                     }
                     *done = true;
-                    let mut text = crate::scoped(String::new());
                     let align = match unsigned_of(unit.size, unit.offset, r.pack) {
                         Some((prim, _, _)) => {
                             append(&mut text, core::format_args!("::core::primitive::{prim}"));
@@ -627,9 +629,8 @@ impl<'v, 'r> R<'v, 'r> {
                             1
                         }
                     };
-                    let mut field_name = crate::scoped(String::new());
                     append(&mut field_name, core::format_args!("__bitfield_{u}"));
-                    (u64::from(unit.offset), u64::from(unit.size), align, (field_name, text))
+                    (u64::from(unit.offset), u64::from(unit.size), align)
                 }
                 _ => {
                     // Follow by-value containment only. Rust forbids even
@@ -656,7 +657,6 @@ impl<'v, 'r> R<'v, 'r> {
                             break;
                         }
                     }
-                    let mut field_name = crate::scoped(String::new());
                     match field.name {
                         NONE => append(&mut field_name, core::format_args!("__anon_{j}")),
                         n => {
@@ -668,7 +668,6 @@ impl<'v, 'r> R<'v, 'r> {
                         }
                     }
                     let layout = self.layout(field.ty, 0);
-                    let mut text = crate::scoped(String::new());
                     let (size, align) = match (self.type_text(&mut text, field.ty, true, false, 0), layout) {
                         (Ok(()), Some((size, align, field_exact))) => {
                             exact &= field_exact;
@@ -696,7 +695,7 @@ impl<'v, 'r> R<'v, 'r> {
                         ok = false;
                         break;
                     }
-                    (offset_bits / 8, size, align, (field_name, text))
+                    (offset_bits / 8, size, align)
                 }
             };
             let eff = if pack > 0 { align.min(pack) } else { align };
@@ -725,13 +724,13 @@ impl<'v, 'r> R<'v, 'r> {
                 }
                 cur = want + size;
             }
-            append(out, core::format_args!("    pub {}: {},\n", text.0.as_str(), text.1.as_str()));
+            append(out, core::format_args!("    pub {}: {},\n", field_name.as_str(), text.as_str()));
             // A union's members are all at zero: nothing to assert.
             if field.bitfield == 0 && !union {
                 append(asserts, core::format_args!(
                     "    ::core::assert!(::core::mem::offset_of!({}, {}) == {});\n",
                     name.as_str(),
-                    text.0.as_str(),
+                    field_name.as_str(),
                     want
                 ));
             }
@@ -813,16 +812,18 @@ impl<'v, 'r> R<'v, 'r> {
                     continue;
                 }
             };
-            let mut fname = crate::scoped(String::new());
-            if ident(&mut fname, self.v.name(field.name)).is_err() {
+            let fname = self.v.name(field.name);
+            if unspellable(fname) {
                 parts.push(Fail { cause: Unexpressed::ReservedName, part });
                 continue;
             }
             let mask = if width >= u64::from(bits) { u128::MAX } else { (1u128 << width) - 1 };
             let mask_text = mask & (u128::MAX >> (128 - bits));
             let signed = scalar.flags & tag::SIGNED != 0;
-            let bare = fname.as_str().trim_start_matches("r#");
-            append(accessors, core::format_args!("    pub fn {}(&self) -> {} {{\n        ", fname.as_str(), ty.as_str()));
+            let bare = fname.trim_start_matches("r#");
+            accessors.push_str("    pub fn ");
+            ident(accessors, fname)?;
+            append(accessors, core::format_args!("(&self) -> {} {{\n        ", ty.as_str()));
             if let Conv2::Newtype(name) = conv {
                 // A typedef can name the return type but cannot construct it.
                 ident(accessors, self.v.name(name))?;
@@ -1080,17 +1081,15 @@ impl<'v, 'r> R<'v, 'r> {
             if j > 0 {
                 out.push_str(", ");
             }
-            let mut pn = crate::scoped(String::new());
             match names.get(j).copied().unwrap_or(NONE) {
-                NONE => pn.push_str("_"),
+                NONE => out.push_str("_"),
                 n => {
-                    if ident(&mut pn, self.v.name(n)).is_err() {
-                        pn.clear();
-                        pn.push_str("_");
+                    if ident(out, self.v.name(n)).is_err() {
+                        out.push_str("_");
                     }
                 }
             }
-            append(out, core::format_args!("{}: ", pn.as_str()));
+            out.push_str(": ");
             self.type_text(out, *param, true, true, 0).map_err(|e| Fail { cause: e.cause, part: narrow(j).unwrap_or(NONE) })?;
         }
         if variadic {
@@ -1202,18 +1201,15 @@ impl<'v, 'r> R<'v, 'r> {
             "/// `{name}`: entry {index} of the table `{table_name}`, as the header's macro reads it.{reads}\n///\n/// # Safety\n///\n/// `{table_name}` is null until the library's import call has filled it (numpy's\n/// `import_array()` is one), and only the header says entry {index} has this type.\n"
         ));
         // An array's address is live. A pointer table can still be uninitialized.
-        let mut check = crate::scoped(String::new());
-        if table.kind == tag::POINTER {
-            let missing = if function {
-                "::core::option::Option::None"
-            } else if self.is_const(cast_ty.a)? {
-                "::core::ptr::null()"
-            } else {
-                "::core::ptr::null_mut()"
-            };
-            append(&mut check, core::format_args!("    if table.is_null() {{ return {missing}; }}\n"));
-        }
-        let null_check = check.as_str();
+        let null_check = if table.kind != tag::POINTER {
+            ""
+        } else if function {
+            "    if table.is_null() { return ::core::option::Option::None; }\n"
+        } else if self.is_const(cast_ty.a)? {
+            "    if table.is_null() { return ::core::ptr::null(); }\n"
+        } else {
+            "    if table.is_null() { return ::core::ptr::null_mut(); }\n"
+        };
         if !function && self.ty(self.resolve(entry.a)?)?.kind != tag::FUNCTION {
             let qualifier = match (self.is_const(entry.a)?, self.is_const(cast_ty.a)?) {
                 (false, true) => ".cast_const()",
@@ -1240,31 +1236,33 @@ impl<'v, 'r> R<'v, 'r> {
             ));
             return Ok(());
         }
-        let mut params = crate::scoped(String::new());
-        let mut args = crate::scoped(String::new());
-        for (j, param) in self.v.params_of(&fty).iter().enumerate() {
+        append(out, core::format_args!("#[inline]\npub unsafe fn {name}("));
+        let params = self.v.params_of(&fty);
+        for (j, param) in params.iter().enumerate() {
             if j > 0 {
-                params.push_str(", ");
-                args.push_str(", ");
+                out.push_str(", ");
             }
-            append(&mut params, core::format_args!("a{j}: "));
-            append(&mut args, core::format_args!("a{j}"));
-            self.type_text(&mut params, *param, true, true, 0).map_err(|e| Fail { cause: e.cause, part: narrow(j).unwrap_or(NONE) })?;
+            append(out, core::format_args!("a{j}: "));
+            self.type_text(out, *param, true, true, 0).map_err(|e| Fail { cause: e.cause, part: narrow(j).unwrap_or(NONE) })?;
         }
-        let mut result = crate::scoped(String::new());
+        out.push_str(") -> ::core::option::Option<");
         if self.ty(self.resolve(fty.a)?)?.kind == tag::VOID {
-            result.push_str("()");
+            out.push_str("()");
         } else {
-            self.type_text(&mut result, fty.a, true, true, 0)?;
+            self.type_text(out, fty.a, true, true, 0)?;
         }
         append(out, core::format_args!(
-            "#[inline]\npub unsafe fn {name}({}) -> ::core::option::Option<{}> {{\n    let table = {};\n{null_check}    let entry: {} = unsafe {{ ::core::mem::transmute(table.add({index}).read()) }};\n    let f = entry?;\n    ::core::option::Option::Some(unsafe {{ f({}) }})\n}}\n",
-            params.as_str(),
-            result.as_str(),
+            "> {{\n    let table = {};\n{null_check}    let entry: {} = unsafe {{ ::core::mem::transmute(table.add({index}).read()) }};\n    let f = entry?;\n    ::core::option::Option::Some(unsafe {{ f(",
             load.as_str(),
-            cast.as_str(),
-            args.as_str()
+            cast.as_str()
         ));
+        for j in 0..params.len() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            append(out, core::format_args!("a{j}"));
+        }
+        out.push_str(") })\n}\n");
         Ok(())
     }
 
@@ -1304,11 +1302,11 @@ impl<'v, 'r> R<'v, 'r> {
         ident(&mut name, self.v.name(m.name))?;
         match m.kind {
             value::INT => {
-                let mut text = crate::scoped(String::new());
-                self.type_text(&mut text, m.ty, true, false, 0)?;
-                let mut literal = crate::scoped(String::new());
-                self.int_value(&mut literal, m.value, m.ty)?;
-                append(out, core::format_args!("pub const {}: {} = {};\n", name.as_str(), text.as_str(), literal.as_str()));
+                append(out, core::format_args!("pub const {}: ", name.as_str()));
+                self.type_text(out, m.ty, true, false, 0)?;
+                out.push_str(" = ");
+                self.int_value(out, m.value, m.ty)?;
+                out.push_str(";\n");
             }
             value::SLOT => self.render_slot(m, name.as_str(), out)?,
             value::ADDRESS_OF => {

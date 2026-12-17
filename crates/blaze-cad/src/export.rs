@@ -27,7 +27,7 @@ use blaze_cad_picture::{
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
 use crate::VecGuard;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_units::{Density, Length};
 
 use crate::{MeshPartOpts, ModelError, Part, PartBudget, mesh_part};
@@ -211,13 +211,17 @@ pub(crate) fn prepare_gpu_mesh<'s>(
 /// suitable for glTF collider meshes.
 fn hull_to_mesh<'s>(hull: &Hull, alloc: Alloc<'s>) -> Result<Mesh<'s>, ModelError> {
     let n_pts = hull.points.len();
-    let n_tris = hull.triangles.len();
+    let mut accum = with alloc = alloc { Vec::try_from_elem([0.0; 3], n_pts) }
+        .map_err(crate::allocation("collider hull normals"))?;
+    let normals = hull_normals(hull, accum.as_mut_slice(), alloc);
+    accum.drop_with(alloc);
+    let normals = normals?;
+    let mesh = hull_columns(hull, normals.as_slice(), alloc);
+    normals.drop_with(alloc);
+    mesh
+}
 
-    let mut accum: VecGuard<'s, [f64; 3]> = VecGuard::new(alloc);
-    accum.try_reserve(n_pts).map_err(crate::allocation("collider hull normals"))?;
-    for _ in 0..n_pts {
-        accum.try_push([0.0; 3]).map_err(crate::push_failure("collider hull normals"))?;
-    }
+fn hull_normals(hull: &Hull, accum: &mut [[f64; 3]], alloc: Alloc<'_>) -> Result<Vec<[f32; 3]>, ModelError> {
     let bad_index = ModelError::Argument { function: "hull_to_mesh", arg: "triangle", accepted: "indices within hull points" };
     for &[i, j, k] in hull.triangles.iter() {
         let index = |id: u32| usize::try_from(id).map_err(crate::out_of_range(bad_index));
@@ -225,35 +229,45 @@ fn hull_to_mesh<'s>(hull: &Hull, alloc: Alloc<'s>) -> Result<Mesh<'s>, ModelErro
         let point = |id: usize| hull.points.get(id).copied().map(wide).ok_or(bad_index);
         let normal = tri_normal(point(a)?, point(b)?, point(c)?);
         for id in [a, b, c] {
-            let acc = accum.as_mut_slice().get_mut(id).ok_or(bad_index)?;
+            let acc = accum.get_mut(id).ok_or(bad_index)?;
             *acc = add(*acc, normal);
         }
     }
-    let mut normals = VecGuard::new(alloc);
-    normals.try_reserve(n_pts).map_err(crate::allocation("collider hull normals"))?;
-    for &[x, y, z] in accum.as_slice().iter() {
+    let mut normals = with alloc = alloc { Vec::try_with_capacity(accum.len()) }
+        .map_err(crate::allocation("collider hull normals"))?;
+    for &[x, y, z] in accum.iter() {
         let len = blaze_math::sqrt(x * x + y * y + z * z);
         let n = if len > 0.0 && len.is_finite() {
             narrow([x / len, y / len, z / len])
         } else {
+            normals.drop_with(alloc);
             return Err(ModelError::Argument { function: "hull_to_mesh", arg: "normal", accepted: "a finite, nonzero hull normal" });
         };
-        normals.try_push(n).map_err(crate::push_failure("collider hull normals"))?;
+        let pushed = with alloc = alloc { normals.try_push(n) };
+        if let Err(err) = pushed {
+            normals.drop_with(alloc);
+            return Err(crate::push_failure("collider hull normals")(err));
+        }
     }
+    Ok(normals)
+}
 
-
-    let mut parts = VecGuard::new(alloc);
-    parts.try_reserve(n_tris).map_err(crate::allocation("collider hull parts"))?;
-    let mut roles = VecGuard::new(alloc);
-    roles.try_reserve(n_tris).map_err(crate::allocation("collider hull roles"))?;
-    for _ in 0..n_tris {
-        parts.try_push(blaze_cad_mesh::PartId(0)).map_err(crate::push_failure("collider hull parts"))?;
-        roles.try_push(MaterialRole(0)).map_err(crate::push_failure("collider hull roles"))?;
-    }
+fn hull_columns<'s>(hull: &Hull, normals: &[[f32; 3]], alloc: Alloc<'s>) -> Result<Mesh<'s>, ModelError> {
+    let n_tris = hull.triangles.len();
+    let parts = with alloc = alloc { Vec::try_from_elem(blaze_cad_mesh::PartId(0), n_tris) }
+        .map_err(crate::allocation("collider hull parts"))?;
+    let roles = with alloc = alloc { Vec::try_from_elem(MaterialRole(0), n_tris) };
+    let roles = match roles {
+        Ok(roles) => roles,
+        Err(err) => {
+            parts.drop_with(alloc);
+            return Err(crate::allocation("collider hull roles")(err));
+        }
+    };
 
     let columns = blaze_cad_mesh::Columns {
         positions: &hull.points,
-        normals: normals.as_slice(),
+        normals,
         tangents: &[],
         uvs: &[],
         colours: &[],
@@ -262,8 +276,10 @@ fn hull_to_mesh<'s>(hull: &Hull, alloc: Alloc<'s>) -> Result<Mesh<'s>, ModelErro
         roles: roles.as_slice(),
         creases: &[],
     };
-    let vecs = MeshVecs::copy_from(columns, alloc).map_err(crate::allocation("collider hull columns"))?;
-    Mesh::new(vecs).map_err(ModelError::Shape)
+    let vecs = MeshVecs::copy_from(columns, alloc);
+    roles.drop_with(alloc);
+    parts.drop_with(alloc);
+    Mesh::new(vecs.map_err(crate::allocation("collider hull columns"))?).map_err(ModelError::Shape)
 }
 
 /// Stored metadata for one generated LOD mesh before borrowing views into `blaze_cad_out::Lod`.
@@ -296,13 +312,13 @@ pub(super) fn append_lods<'s>(
             scratch: s,
         },
     )?;
-    let chain = LinearGuard::new(chain, |value| value.drop_with(s));
-    for level in chain.levels.iter().skip(1) {
+    let result = chain.levels.iter().skip(1).try_for_each(|level| {
         let mesh = prepare_gpu_mesh(&level.mesh.view(), role, optimize_gpu, cache_size, s, s)?;
         lods.try_push(ReadyLod { mesh, error: level.error, switch_distance: level.switch_distance })
-            .map_err(crate::push_failure(what))?;
-    }
-    Ok(())
+            .map_err(crate::push_failure(what))
+    });
+    chain.drop_with(s);
+    result
 }
 
 // All export decimations start from verified inputs, so losing the proof is a defect.
@@ -333,18 +349,17 @@ pub(super) fn append_colliders<'s>(
     match mode {
         ColliderMode::ConvexHull => {
             let hull = convex_hull(view.positions(), HullOpts { limits: MeshLimits::SHIPPED, alloc: s, scratch: s })?;
-            let hull = LinearGuard::new(hull, |value| value.drop_with(s));
-            append(&hull)?;
+            let result = append(&hull);
+            hull.drop_with(s);
+            result
         }
         ColliderMode::Decompose { concavity, rays } => {
             let decomp = decompose(base, DecomposeOpts { concavity, rays, limits: MeshLimits::SHIPPED, alloc: s, scratch: s })?;
-            let decomp = LinearGuard::new(decomp, |value| value.drop_with(s));
-            for piece in decomp.pieces.iter() {
-                append(&piece.hull)?;
-            }
+            let result = decomp.pieces.iter().try_for_each(|piece| append(&piece.hull));
+            decomp.drop_with(s);
+            result
         }
     }
-    Ok(())
 }
 
 pub(super) fn export_views<'v, 's>(
@@ -696,46 +711,41 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     };
     let eval_tape = simplified.as_ref().unwrap_or(&t2);
 
-    let mut xs: VecGuard<'_, f64> = VecGuard::new(s);
-    let mut ys: VecGuard<'_, f64> = VecGuard::new(s);
-    let mut zs: VecGuard<'_, f64> = VecGuard::new(s);
-    xs.try_reserve(nx_us).map_err(crate::allocation("the section's x coordinates"))?;
-    ys.try_reserve(nx_us).map_err(crate::allocation("the section's y coordinates"))?;
-    zs.try_reserve(nx_us).map_err(crate::allocation("the section's z coordinates"))?;
-    for ix in 0..nx {
-        xs.try_push(origin_u + f64::from(ix) * step).map_err(crate::push_failure("the section's x coordinates"))?;
-        ys.try_push(0.0).map_err(crate::push_failure("the section's y coordinates"))?;
-        zs.try_push(0.0).map_err(crate::push_failure("the section's z coordinates"))?;
-    }
-
-    let mut values: VecGuard<'_, f64> = VecGuard::new(s);
-    values.try_reserve(total_samples).map_err(crate::allocation("the section's sample grid"))?;
-    for _ in 0..total_samples {
-        values.try_push(0.0).map_err(crate::push_failure("the section's sample grid"))?;
-    }
-
-    for (iy, row) in (0..ny).zip(values.as_mut_slice().chunks_exact_mut(nx_us)) {
-        let y = origin_v + f64::from(iy) * step;
-        ys.as_mut_slice().fill(y);
-        eval_points(eval_tape, Points { x: xs.as_slice(), y: ys.as_slice(), z: zs.as_slice() }, row, Lanes::Eight, &mut sc)?;
-    }
-
-    let grid = SectionGrid { nx, ny, origin: [origin_u, origin_v], step, values: values.as_slice() };
-    svg(
-        &grid,
-        SvgOpts {
-            title: o.title,
-            fill: o.fill,
-            stroke: o.stroke,
-            stroke_width: o.stroke_width,
-            show_dimensions: o.show_dimensions,
-            show_grid: o.show_grid,
-            limits: o.limits,
-            alloc: o.alloc,
-            scratch: s,
-        },
-    )
-    .map_err(ModelError::Svg)
+    // Keep the three coordinate rows and the sampled grid in one scratch allocation.
+    let slots = nx_us.checked_mul(3).and_then(|rows| rows.checked_add(total_samples)).ok_or(too_large)?;
+    let mut sample = |storage: &mut [f64]| {
+        let (x, rest) = storage.split_at_mut_checked(nx_us).ok_or(too_large)?;
+        let (y, rest) = rest.split_at_mut_checked(nx_us).ok_or(too_large)?;
+        let (z, values) = rest.split_at_mut_checked(nx_us).ok_or(too_large)?;
+        for (ix, coord) in (0..nx).zip(x.iter_mut()) {
+            *coord = origin_u + f64::from(ix) * step;
+        }
+        for (iy, row) in (0..ny).zip(values.chunks_exact_mut(nx_us)) {
+            y.fill(origin_v + f64::from(iy) * step);
+            eval_points(eval_tape, Points { x, y, z }, row, Lanes::Eight, &mut sc)?;
+        }
+        let grid = SectionGrid { nx, ny, origin: [origin_u, origin_v], step, values };
+        svg(
+            &grid,
+            SvgOpts {
+                title: o.title,
+                fill: o.fill,
+                stroke: o.stroke,
+                stroke_width: o.stroke_width,
+                show_dimensions: o.show_dimensions,
+                show_grid: o.show_grid,
+                limits: o.limits,
+                alloc: o.alloc,
+                scratch: s,
+            },
+        )
+        .map_err(ModelError::Svg)
+    };
+    let mut storage = with alloc = s { Vec::try_from_elem(0.0, slots) }
+        .map_err(crate::allocation("the section's sample grid and coordinates"))?;
+    let result = sample(storage.as_mut_slice());
+    storage.drop_with(s);
+    result
 }
 
 /// A picture of `solid` (compiled with every detail) from `view`.
@@ -785,13 +795,20 @@ pub fn picture_exported_scene<'a>(
     view: View,
     o: MeshPictureOpts<'a, '_, '_>,
 ) -> Result<Picture<'a>, ModelError> {
-    let mut parts: VecGuard<'_, MeshScenePart<'_>> = VecGuard::new(o.scratch);
-    parts.try_reserve(scene.parts.len()).map_err(crate::allocation("scene preview parts"))?;
+    let scratch = o.scratch;
+    let mut parts = with alloc = scratch { Vec::try_with_capacity(scene.parts.len()) }
+        .map_err(crate::allocation("scene preview parts"))?;
     // Meshless group nodes still transform descendants. Compose once per node before
     // omitting those groups from the draw list, retaining the original scene indices.
-    let mut world: VecGuard<'_, Matrix> = VecGuard::new(o.scratch);
-    world.try_reserve(scene.parts.len()).map_err(crate::allocation("scene preview transforms"))?;
-    for p in scene.parts {
+    let world = with alloc = scratch { Vec::try_with_capacity(scene.parts.len()) };
+    let mut world: Vec<Matrix> = match world {
+        Ok(world) => world,
+        Err(err) => {
+            parts.drop_with(scratch);
+            return Err(crate::allocation("scene preview transforms")(err));
+        }
+    };
+    let built = scene.parts.iter().try_for_each(|p| {
         let local = p.transform.to_matrix();
         let matrix = match p.parent {
             None => local,
@@ -806,14 +823,17 @@ pub fn picture_exported_scene<'a>(
                 function: "picture_exported_scene", arg: "transform", accepted: "finite nonsingular world transform",
             });
         }
-        world.try_push(matrix).map_err(crate::push_failure("scene preview transforms"))?;
+        (with alloc = scratch { world.try_push(matrix) }).map_err(crate::push_failure("scene preview transforms"))?;
         if let Some(mesh) = p.mesh {
-            parts
-                .try_push(MeshScenePart { mesh, parent: None, transform: Transform::Matrix(matrix), tint_override: None })
-                .map_err(crate::push_failure("scene preview parts"))?;
+            let part = MeshScenePart { mesh, parent: None, transform: Transform::Matrix(matrix), tint_override: None };
+            (with alloc = scratch { parts.try_push(part) }).map_err(crate::push_failure("scene preview parts"))?;
         }
-    }
-    render_mesh_scene(parts.as_slice(), scene.materials, view, o).map_err(ModelError::Picture)
+        Ok(())
+    });
+    world.drop_with(scratch);
+    let result = built.and_then(|()| render_mesh_scene(parts.as_slice(), scene.materials, view, o).map_err(ModelError::Picture));
+    parts.drop_with(scratch);
+    result
 }
 
 /// 1-call 4-view (`Front`, `Right`, `Top`, `Iso`) studio sheet of `solid` with feature-edge ink

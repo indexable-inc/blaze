@@ -676,52 +676,43 @@ pub fn compile_bound_kernel_verified(
         }));
     }
 
-    let msl = if want_msl {
-        Some(
+    let mut output = LinearGuard::new(
+        CompiledGpuKernel {
+            entry_name,
+            workgroup_size: wg,
+            safety_cert,
+            msl: None,
+            wgsl: None,
+            spirv: None,
+            spirv_stats: None,
+            ptx: None,
+        },
+        |compiled: CompiledGpuKernel| compiled.drop_with(alloc),
+    );
+    if want_msl {
+        output.msl = Some(
             emit_msl(&module, safe.verified(), safe.func_idx(), emit_opts)
                 .map_err(LowerGpuError::Emit)?,
-        )
-    } else {
-        None
-    };
-    let msl_guard = LinearGuard::new(msl, |opt: Option<String>| {
-        if let Some(s) = opt {
-            s.drop_with(alloc);
-        }
-    });
+        );
+    }
 
-    let wgsl = if want_wgsl {
-        Some(
+    if want_wgsl {
+        output.wgsl = Some(
             emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts)
                 .map_err(LowerGpuError::Emit)?,
-        )
-    } else {
-        None
-    };
-    let wgsl_guard = LinearGuard::new(wgsl, |opt: Option<String>| {
-        if let Some(s) = opt {
-            s.drop_with(alloc);
-        }
-    });
+        );
+    }
 
-    let (spirv, spirv_stats) = if want_spirv {
+    if want_spirv {
         let spv = emit_spirv(&module, safe.verified(), safe.func_idx(), emit_opts)
             .map_err(LowerGpuError::Emit)?;
-        let spv_guard = LinearGuard::new(spv, |m: SpirvModule| m.drop_with(alloc));
-        let stats =
-            validate_spirv(spv_guard.as_words()).map_err(LowerGpuError::SpirvValidation)?;
-        (Some(LinearGuard::dismiss(spv_guard)), Some(stats))
-    } else {
-        (None, None)
-    };
-    let spv_guard = LinearGuard::new(spirv, |opt: Option<SpirvModule>| {
-        if let Some(m) = opt {
-            m.drop_with(alloc);
-        }
-    });
+        let spv = output.spirv.insert(spv);
+        let stats = validate_spirv(spv.as_words()).map_err(LowerGpuError::SpirvValidation)?;
+        output.spirv_stats = Some(stats);
+    }
 
-    let ptx = if want_ptx {
-        Some(
+    if want_ptx {
+        output.ptx = Some(
             emit_ptx(
                 &module,
                 safe.verified(),
@@ -732,24 +723,8 @@ pub fn compile_bound_kernel_verified(
                     .with_workgroup_size(x, y, z),
             )
             .map_err(LowerGpuError::Emit)?,
-        )
-    } else {
-        None
-    };
+        );
+    }
 
-    let msl = LinearGuard::dismiss(msl_guard);
-    let wgsl = LinearGuard::dismiss(wgsl_guard);
-    let spirv = LinearGuard::dismiss(spv_guard);
-    drop(module);
-
-    Ok(CompiledGpuKernel {
-        entry_name,
-        workgroup_size: wg,
-        safety_cert,
-        msl,
-        wgsl,
-        spirv,
-        spirv_stats,
-        ptx,
-    })
+    Ok(LinearGuard::dismiss(output))
 }

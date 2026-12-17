@@ -8,7 +8,7 @@ use core::alloc::Allocator;
 use core::fmt::Write as _;
 
 use blaze_ecs::{Entity, World};
-use blaze_own::{Alloc, String as OwnString};
+use blaze_own::{Alloc, FixedString};
 
 use crate::components::{
     Active, BadgeTone, CanvasBatch, ComputedRect, Disabled, Focused, GpuSlot, Hovered, LabelText,
@@ -152,7 +152,6 @@ pub fn extract_entities<'a, A: Allocator + Copy + 'static>(
     draw: &mut DrawList<A>,
 ) -> Result<u32, UiError>
 using alloc: Alloc<'a> {
-    let mut num_buf = OwnString::new_in(draw.allocator());
     let mut visited: u32 = 0;
 
     for &entity in paint_order {
@@ -168,7 +167,7 @@ using alloc: Alloc<'a> {
         }
 
         let (r0, g0) = draw.layer_counts(cr.layer);
-        extract_single_entity(world, entity, cr, theme, time, &mut num_buf, draw)?;
+        extract_single_entity(world, entity, cr, theme, time, draw)?;
         let (r1, g1) = draw.layer_counts(cr.layer);
         let r_len = r1.saturating_sub(r0);
         let g_len = g1.saturating_sub(g0);
@@ -232,7 +231,6 @@ using alloc: Alloc<'a> {
     scratch.advance_ratio = draw.advance_ratio;
     let [width, height] = draw.viewport.size;
     scratch.begin_frame(width, height, draw.viewport.dpr, time)?;
-    let mut num_buf = OwnString::new_in(draw.allocator());
     if !cr.rect.is_empty() {
         // Retained clip IDs refer to the live frame. Lend its table in O(1)
         // and restore both buffers before propagating an extraction error.
@@ -241,7 +239,7 @@ using alloc: Alloc<'a> {
         let mut lent = blaze_own::LinearGuard::new(&mut *scratch, |list| {
             blaze_own::swap_linear(&mut list.clips, &mut draw.clips);
         });
-        extract_single_entity(world, entity, cr, theme, time, &mut num_buf, &mut **lent)?;
+        extract_single_entity(world, entity, cr, theme, time, &mut **lent)?;
     }
 
     let (new_rects, new_glyphs) = if cr.layer > 0 {
@@ -281,7 +279,6 @@ fn extract_single_entity<'a, A: Allocator + Copy + 'static>(
     cr: ComputedRect,
     theme: &Theme,
     time: f32,
-    num_buf: &mut OwnString<A>,
     draw: &mut DrawList<A>,
 ) -> Result<(), UiError>
 using alloc: Alloc<'a> {
@@ -452,8 +449,8 @@ using alloc: Alloc<'a> {
             draw.circle(thumb_cx, track_y + 2.5, thumb_r, 0.0, theme.ink1)?;
             draw.circle(thumb_cx, track_y + 2.5, thumb_r, 1.4, theme.fire)?;
 
-            // Formatted numeric readout on right
-            num_buf.clear();
+            // An f32 needs at most 39 integer digits, a sign, a point and three decimals.
+            let mut num_buf = FixedString::<44>::new();
             let precision = usize::from(st.decimals.min(3));
             write!(num_buf, "{:.*}", precision, st.value)?;
             let _ = draw.text_max_width(

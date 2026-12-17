@@ -11,7 +11,7 @@ use core::fmt::Write as _;
 
 use blaze_ecs::IncrementalCount;
 use blaze_ecs::guarded::{guard, guard_in};
-use blaze_own::{String as OwnString, cap::Vec};
+use blaze_own::{FixedString, String as OwnString, cap::Vec};
 use blaze_own::testing::heap;
 use gpu::emit::StackWriter;
 use gpu::prelude::{Position, Vec2 as GVec2, Vec4 as GVec4, vec2 as gvec2, vec4 as gvec4};
@@ -451,8 +451,8 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() -> Resul
         let mut rows = guard(Vec::new(), alloc);
         let rows = &mut rows.0;
         rows.try_reserve_exact(3000)?;
-        let mut name_buf = OwnString::new_in(alloc);
-        let mut lbl_buf = OwnString::new_in(alloc);
+        let mut name_buf = FixedString::<8>::new();
+        let mut lbl_buf = FixedString::<16>::new();
         for i in 0u32..3000u32 {
             name_buf.clear();
             lbl_buf.clear();

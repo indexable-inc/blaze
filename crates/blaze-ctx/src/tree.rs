@@ -9,7 +9,7 @@ use core::fmt;
 use blaze_cbor::{Decoder, Event, Limits as CborLimits};
 use blaze_data::{Map, RecordBuilder, ToValue, Value};
 use blaze_own::cap::{BTreeMap, BTreeSet};
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec as DataVec};
+use blaze_own::{Alloc, DropWith, Vec as DataVec};
 use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 
 use crate::Text;
@@ -585,8 +585,8 @@ impl<'a> CtxIndex<'a> {
         alloc: Alloc<'a>,
     ) -> (Self, IndexStats) {
         with alloc = alloc {
-            let mut prev_crates = LinearGuard::new(BTreeMap::<&str, usize>::new(), |v| v.drop_with(alloc));
-            let mut prev_docs = LinearGuard::new(BTreeMap::<&str, usize>::new(), |v| v.drop_with(alloc));
+            let mut prev_crates = BTreeMap::<&str, usize>::new();
+            let mut prev_docs = BTreeMap::<&str, usize>::new();
 
             if let Some(old) = existing {
                 for (i, c) in old.crates.as_slice().iter().enumerate() {
@@ -599,10 +599,10 @@ impl<'a> CtxIndex<'a> {
 
             let mut reused = 0u32;
             let mut reindexed = 0u32;
-            let mut alive_paths = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
+            let mut alive_paths = BTreeSet::<&str>::new();
 
             // 1. Crates.
-            let mut excluded = LinearGuard::new(BTreeSet::<&str>::new(), |v| v.drop_with(alloc));
+            let mut excluded = BTreeSet::<&str>::new();
             for &path in snapshot.excluded_paths {
                 excluded.insert(path);
             }
@@ -620,6 +620,8 @@ impl<'a> CtxIndex<'a> {
                     reindexed = reindexed.saturating_add(1);
                 }
             }
+            excluded.drop_with(alloc);
+            prev_crates.drop_with(alloc);
             crates.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
 
             // 2. Docs.
@@ -636,10 +638,11 @@ impl<'a> CtxIndex<'a> {
                     reindexed = reindexed.saturating_add(1);
                 }
             }
+            prev_docs.drop_with(alloc);
             docs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
             // 3. KB notes (`agents/kb/{facts,dead_ends,baselines}.jsonl`).
-            let mut anchors = LinearGuard::new(BTreeMap::<&str, [u8; 32]>::new(), |v| v.drop_with(alloc));
+            let mut anchors = BTreeMap::<&str, [u8; 32]>::new();
             for &(path, digest) in snapshot.anchor_sha256 {
                 // Direct snapshots can bypass the CLI's anchor scan.
                 if let Ok(rel) = bstd::safety::RelPath::parse(path) {
@@ -690,6 +693,7 @@ impl<'a> CtxIndex<'a> {
                     }
                 }
             }
+            anchors.drop_with(alloc);
             notes.sort_unstable_by(|a, b| {
                 (&a.path, a.line, &a.id).cmp(&(&b.path, b.line, &b.id))
             });
@@ -719,7 +723,7 @@ impl<'a> CtxIndex<'a> {
                         removed = removed.saturating_add(1);
                     }
                 }
-                let mut alive_note_ids = LinearGuard::new(BTreeSet::new(), |v| v.drop_with(alloc));
+                let mut alive_note_ids = BTreeSet::new();
                 for note in notes.as_slice() {
                     alive_note_ids.insert(note.id.as_str());
                 }
@@ -728,7 +732,9 @@ impl<'a> CtxIndex<'a> {
                         removed = removed.saturating_add(1);
                     }
                 }
+                alive_note_ids.drop_with(alloc);
             }
+            alive_paths.drop_with(alloc);
 
             // Fast path: when an existing index matches 100% of hashes with zero additions/changes/removals,
             // reuse its prebuilt graph edges directly without re-running edge discovery.
@@ -1220,11 +1226,12 @@ fn hash_crate_snapshot(snap: &CrateSnapshot<'_>, is_excluded: bool) -> [u8; 32] 
     hasher.finalize()
 }
 
-fn drain_sorted_text<'a>(set: &mut BTreeSet<Text<'a>>) -> Scratch<'a, Text<'a>> using alloc: Alloc<'a> {
+fn drain_sorted_text<'a>(mut set: BTreeSet<Text<'a>>) -> Scratch<'a, Text<'a>> using alloc: Alloc<'a> {
     let mut out = Scratch::with_capacity(set.len().min(MAX_CACHE_RESERVE));
     while let Some(value) = set.pop_first() {
         out.push(value);
     }
+    set.drop_with(alloc);
     out
 }
 
@@ -1235,8 +1242,8 @@ fn parse_crate<'a>(
 ) -> CrateNode<'a> using alloc: Alloc<'a> {
     let fallback_name = snap.dir.rsplit('/').next().unwrap_or(snap.dir);
     let mut description = Text::new();
-    let mut deps = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
-    let mut design_docs = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
+    let mut deps = BTreeSet::<Text<'a>>::new();
+    let mut design_docs = BTreeSet::<Text<'a>>::new();
 
     // Index source even while a manifest is being edited. Only a complete parse
     // can override the directory name or contribute package metadata.
@@ -1318,8 +1325,8 @@ fn parse_crate<'a>(
         status,
         domain,
         summary,
-        design_docs: drain_sorted_text(&mut design_docs),
-        deps: drain_sorted_text(&mut deps),
+        design_docs: drain_sorted_text(design_docs),
+        deps: drain_sorted_text(deps),
         exports,
         private_fns,
         source_terms,
@@ -1410,8 +1417,8 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
     let mut headings: Scratch<'a, HeadingSlice<'a>> = Scratch::new();
     let mut title = Text::new();
     let mut first_para = Text::new();
-    let mut mentioned_crates = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
-    let mut linked_docs = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
+    let mut mentioned_crates = BTreeSet::<Text<'a>>::new();
+    let mut linked_docs = BTreeSet::<Text<'a>>::new();
     let mut body_terms = Text::new();
 
     for (idx, &raw_line) in lines.as_slice().iter().enumerate().skip(body_start) {
@@ -1508,6 +1515,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
             linked_vec.push(l);
         }
     }
+    linked_docs.drop_with(alloc);
 
     DocNode {
         id: Text::formatted(format_args!("doc:{}", snap.path)),
@@ -1522,7 +1530,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
         summary,
         line_count,
         headings,
-        mentioned_crates: drain_sorted_text(&mut mentioned_crates),
+        mentioned_crates: drain_sorted_text(mentioned_crates),
         linked_docs: linked_vec,
         body_terms,
         hash,
@@ -1650,7 +1658,7 @@ fn hash_kb_snapshot(
 /// Invalid anchors stay unresolved, so the corresponding notes cannot be marked fresh.
 pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
     with alloc = alloc {
-        let mut unique = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
+        let mut unique = BTreeSet::<Text<'a>>::new();
         for &bytes in jsonl_files {
             let Ok(text) = core::str::from_utf8(bytes) else {
                 continue;
@@ -1672,7 +1680,7 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> S
                 }
             }
         }
-        drain_sorted_text(&mut unique)
+        drain_sorted_text(unique)
     }
 }
 
@@ -1734,7 +1742,7 @@ fn parse_kb_jsonl<'a>(
         let state = Some(Text::from_str(if fresh { "fresh" } else { "stale" }));
 
         // Crates -> tags, symbols, paths (+ path_hashes keys).
-        let mut tags_set = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
+        let mut tags_set = BTreeSet::<Text<'a>>::new();
         let mut area = Text::new();
         if let Some(Value::List(crates_list)) = map.get("crates") {
             for item in crates_list.as_slice() {
@@ -1749,7 +1757,7 @@ fn parse_kb_jsonl<'a>(
             }
         }
 
-        let mut paths_set = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
+        let mut paths_set = BTreeSet::<Text<'a>>::new();
         if let Some(Value::List(plist)) = map.get("paths") {
             for item in plist.as_slice() {
                 if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
@@ -1765,7 +1773,7 @@ fn parse_kb_jsonl<'a>(
             }
         }
 
-        let mut symbols_set = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
+        let mut symbols_set = BTreeSet::<Text<'a>>::new();
         if let Some(Value::List(slist)) = map.get("symbols") {
             for item in slist.as_slice() {
                 if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
@@ -1878,10 +1886,10 @@ fn parse_kb_jsonl<'a>(
             domain: Text::from_str(dom),
             summary,
             detail,
-            tags: drain_sorted_text(&mut tags_set),
+            tags: drain_sorted_text(tags_set),
             fresh,
-            paths: drain_sorted_text(&mut paths_set),
-            symbols: drain_sorted_text(&mut symbols_set),
+            paths: drain_sorted_text(paths_set),
+            symbols: drain_sorted_text(symbols_set),
             line: u32::try_from(line_no).unwrap_or(u32::MAX),
             hash: file_hash,
         });
@@ -1961,7 +1969,7 @@ fn build_domains<'a>(
     edges: &[GraphEdge<'_>],
 ) -> Scratch<'a, DomainSummary<'a>> using alloc: Alloc<'a> {
     // Compute in-degree for crate centrality ranking within each domain.
-    let mut in_degree = LinearGuard::new(BTreeMap::<&str, u32>::new(), |v| v.drop_with(alloc));
+    let mut in_degree = BTreeMap::<&str, u32>::new();
     for e in edges {
         if e.kind == EdgeKind::DependsOn {
             if let Some(cnt) = in_degree.get_mut(e.to.as_str()) {
@@ -1982,7 +1990,7 @@ fn build_domains<'a>(
         kb_fresh: u32,
     }
 
-    let mut by_domain = LinearGuard::new(BTreeMap::<Text<'a>, Acc<'a>>::new(), |v| v.drop_with(alloc));
+    let mut by_domain = BTreeMap::<Text<'a>, Acc<'a>>::new();
     let ensure = |map: &mut BTreeMap<Text<'a>, Acc<'a>>, dom: &str| {
         if !map.contains_key(dom) {
             map.insert(
@@ -2012,6 +2020,7 @@ fn build_domains<'a>(
             acc.crates.push((deg, Text::from_str(c.name.as_str())));
         }
     }
+    in_degree.drop_with(alloc);
     for d in docs {
         ensure(&mut by_domain, d.domain.as_str());
         if let Some(acc) = by_domain.get_mut(d.domain.as_str()) {
@@ -2065,6 +2074,7 @@ fn build_domains<'a>(
         });
     }
 
+    by_domain.drop_with(alloc);
     out.sort_unstable_by(|a, b| {
         b.crate_count
             .cmp(&a.crate_count)

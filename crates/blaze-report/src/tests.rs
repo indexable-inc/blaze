@@ -405,18 +405,11 @@ fn check_cbor(report: Report) {
     // Every struct declares its fields in deterministic CBOR's key order (the shorter key first,
     // then bytewise) and its value inserts them so: the writer has nothing to put in order.
     let keys = |order: Order| {
-        use blaze_own::{DropWith, LinearGuard, cap};
-        let mut keys = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
-        for visit in Walk::new_in(&value, order, alloc) {
-            if let Visit::Key(_, key) = visit {
-                with alloc = alloc {
-                    keys.push(key);
-                }
-            }
-        }
-        keys
+        Walk::new_in(&value, order, alloc).filter_map(|visit| {
+            if let Visit::Key(_, key) = visit { Some(key) } else { None }
+        })
     };
-    assert_eq!(keys(Order::Insertion).as_slice(), keys(Order::LengthFirst).as_slice());
+    assert!(keys(Order::Insertion).eq(keys(Order::LengthFirst)));
     let bytes = blaze_cbor::to_vec_in(&value, alloc);
     // The same report gives the same bytes.
     assert_eq!(bytes.as_slice(), blaze_cbor::to_vec_in(&report.to_value(alloc), alloc).as_slice());

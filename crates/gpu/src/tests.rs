@@ -101,16 +101,12 @@ fn uniform_only_fs(v: V, g: &Globals) -> Vec4 {
 /// stride, the built-ins and the varyings as themselves.
 #[test]
 fn kinds_come_from_the_types() {
-    let kinds: Vec<Kind> = quad_vs::ENTRY.params.iter().map(|p| p.kind).collect();
-    assert_eq!(
-        kinds,
-        [
-            Kind::VertexIndex,
-            Kind::InstanceIndex,
-            Kind::Uniform { size: 32 },
-            Kind::Storage { stride: 32 }
-        ]
-    );
+    assert!(quad_vs::ENTRY.params.iter().map(|p| p.kind).eq([
+        Kind::VertexIndex,
+        Kind::InstanceIndex,
+        Kind::Uniform { size: 32 },
+        Kind::Storage { stride: 32 },
+    ]));
     assert_eq!(quad_vs::ENTRY.stage, Stage::Vertex);
     assert_eq!(quad_fs::ENTRY.stage, Stage::Fragment);
     assert_eq!(quad_fs::ENTRY.out, Out::Color);
@@ -291,18 +287,14 @@ fn a_kernel_is_compute_with_its_threads() {
     assert_eq!(flat_cs::ENTRY.threads(), Some([64, 1, 1]));
     assert_eq!(quad_fs::ENTRY.threads(), None);
     assert_eq!(light_cs::ENTRY.out, Out::Nothing);
-    let kinds: Vec<Kind> = light_cs::ENTRY.params.iter().map(|p| p.kind).collect();
-    assert_eq!(
-        kinds,
-        [
-            Kind::Thread,
-            Kind::Uniform { size: 32 },
-            Kind::Tlas,
-            Kind::Storage { stride: 32 },
-            Kind::Storage { stride: 8 },
-            Kind::RawOut { stride: 8 },
-        ]
-    );
+    assert!(light_cs::ENTRY.params.iter().map(|p| p.kind).eq([
+        Kind::Thread,
+        Kind::Uniform { size: 32 },
+        Kind::Tlas,
+        Kind::Storage { stride: 32 },
+        Kind::Storage { stride: 8 },
+        Kind::RawOut { stride: 8 },
+    ]));
 }
 
 /// What `check` refuses, each next to the same shape it accepts; the macros evaluate it in a
@@ -2920,15 +2912,21 @@ fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() -> Result<
     //    tile-aligned (32x32x32) and odd non-multiple (19x23x37) dimensions!
     for &(m, n, k, kernel_ref) in &[(32usize, 32usize, 32usize, &bound), (19, 23, 37, &bound_synth)]
     {
-        let mut a = Vec::with_capacity(m * k);
-        let mut b = Vec::with_capacity(k * n);
-        for idx in 0..(m * k) {
-            a.push(to_f32(to_u32((idx * 17 + 3) % 29)) * 0.125 - 1.5);
+        // Both cases fit a 32 × 32 buffer per matrix. Pass only the active prefix.
+        let mut a = [0.0_f32; 32 * 32];
+        let mut b = [0.0_f32; 32 * 32];
+        let a = a.get_mut(..m * k).ok_or("GEMM input A exceeds fixture")?;
+        let b = b.get_mut(..k * n).ok_or("GEMM input B exceeds fixture")?;
+        for (idx, value) in a.iter_mut().enumerate() {
+            *value = to_f32(to_u32((idx * 17 + 3) % 29)) * 0.125 - 1.5;
         }
-        for idx in 0..(k * n) {
-            b.push(to_f32(to_u32((idx * 13 + 7) % 23)) * 0.25 - 2.0);
+        for (idx, value) in b.iter_mut().enumerate() {
+            *value = to_f32(to_u32((idx * 13 + 7) % 23)) * 0.25 - 2.0;
         }
-        let mut c_ref = vec![0.0_f32; m * n];
+        let mut c_ref = [0.0_f32; 32 * 32];
+        let mut c_sched = [0.0_f32; 32 * 32];
+        let c_ref = c_ref.get_mut(..m * n).ok_or("GEMM reference exceeds fixture")?;
+        let c_sched = c_sched.get_mut(..m * n).ok_or("GEMM output exceeds fixture")?;
         for i in 0..m {
             for j in 0..n {
                 let mut acc = 0.0_f32;
@@ -2938,8 +2936,7 @@ fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() -> Result<
                 c_ref[i * n + j] = acc;
             }
         }
-        let mut c_sched = vec![0.0_f32; m * n];
-        execute_scheduled_gemm(kernel_ref, &a, &b, &mut c_sched, m, n, k)
+        execute_scheduled_gemm(kernel_ref, a, b, c_sched, m, n, k)
             .map_err(|err| format!("execute_scheduled_gemm succeeds: {err:?}"))?;
         for idx in 0..(m * n) {
             assert_eq!(
@@ -2979,40 +2976,32 @@ fn futhark_incremental_flattening_selection_and_oracle_parity_e2e() -> Result<()
 
     // 2. Verify `execute_flattened_reduce` produces bit-exact identical results across all 3
     //    versions for AddU32, MaxF32, MinF32, and exact integer-valued AddF32.
-    let (outer, inner) = (11usize, 37usize);
-    let mut in_u32 = Vec::with_capacity(outer * inner);
-    let mut in_max = Vec::with_capacity(outer * inner);
-    let mut in_min = Vec::with_capacity(outer * inner);
-    let mut in_f32 = Vec::with_capacity(outer * inner);
-    for o in 0..outer {
-        for i in 0..inner {
-            let v = to_u32((o * 31 + i * 17 + 5) % 97);
-            in_u32.push(AddU32(v));
-            let fv = to_f32(v) - 48.0;
-            in_max.push(MaxF32(fv));
-            in_min.push(MinF32(fv));
-            in_f32.push(AddF32(fv));
-        }
-    }
+    const OUTER: usize = 11;
+    const INNER: usize = 37;
+    let in_u32: [AddU32; OUTER * INNER] = core::array::from_fn(|idx| {
+        let (o, i) = (idx / INNER, idx % INNER);
+        AddU32(to_u32((o * 31 + i * 17 + 5) % 97))
+    });
+    let values = in_u32.map(|AddU32(v)| to_f32(v) - 48.0);
+    let in_max = values.map(MaxF32);
+    let in_min = values.map(MinF32);
+    let in_f32 = values.map(AddF32);
 
     let versions = [
         FlattenVersion::IntraGroupShared,
         FlattenVersion::SequentialInner,
         FlattenVersion::FlatSegmented,
     ];
-    let mut out_u32 = [vec![AddU32(0); outer], vec![AddU32(0); outer], vec![AddU32(0); outer]];
-    let mut out_max =
-        [vec![MaxF32(0.0); outer], vec![MaxF32(0.0); outer], vec![MaxF32(0.0); outer]];
-    let mut out_min =
-        [vec![MinF32(0.0); outer], vec![MinF32(0.0); outer], vec![MinF32(0.0); outer]];
-    let mut out_f32 =
-        [vec![AddF32(0.0); outer], vec![AddF32(0.0); outer], vec![AddF32(0.0); outer]];
+    let mut out_u32 = [[AddU32(0); OUTER]; 3];
+    let mut out_max = [[MaxF32(0.0); OUTER]; 3];
+    let mut out_min = [[MinF32(0.0); OUTER]; 3];
+    let mut out_f32 = [[AddF32(0.0); OUTER]; 3];
 
     for (vi, &ver) in versions.iter().enumerate() {
-        execute_flattened_reduce(ver, outer, inner, &in_u32, &mut out_u32[vi])?;
-        execute_flattened_reduce(ver, outer, inner, &in_max, &mut out_max[vi])?;
-        execute_flattened_reduce(ver, outer, inner, &in_min, &mut out_min[vi])?;
-        execute_flattened_reduce(ver, outer, inner, &in_f32, &mut out_f32[vi])?;
+        execute_flattened_reduce(ver, OUTER, INNER, &in_u32, &mut out_u32[vi])?;
+        execute_flattened_reduce(ver, OUTER, INNER, &in_max, &mut out_max[vi])?;
+        execute_flattened_reduce(ver, OUTER, INNER, &in_min, &mut out_min[vi])?;
+        execute_flattened_reduce(ver, OUTER, INNER, &in_f32, &mut out_f32[vi])?;
     }
 
     for vi in 1..3 {

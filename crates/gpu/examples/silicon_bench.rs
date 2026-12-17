@@ -575,23 +575,25 @@ fn run_agx_archive_benchmark(
     let erased = Erased::new(&arena);
     let alloc = erased.handle();
 
-    let mut graph = LinearGuard::new(ComputeGraph::new(), |g: ComputeGraph| g.drop_with(alloc));
-    with alloc = alloc {
-        let a_id = graph.input(0, Shape::d2(m, k), ScalarTy::F16, NumericPolicy::FLASH_F32);
-        let b_id = graph.input(1, Shape::d2(k, n), ScalarTy::F16, NumericPolicy::FLASH_F32);
-        let c_id = graph.matmul(a_id, b_id, false, NumericPolicy::FLASH_F32);
-        graph.set_output(c_id);
-        graph.verify().map_err(|e| format!("AGX archive bench: AIR verify failed: {e}"))?;
-        let _ = optimize_graph(&mut graph);
-    }
-
-    let spec = ProblemSpec { m, n, k, elem_bytes: 4, goal: SynthGoal::MaxThroughput };
-    let (_opt_sched, dispatch_sched) =
-        synthesize_metal_schedules(spec, live_profile, max_threads_per_tg, max_tg_mem_bytes, None)?;
-
+    let mut graph = ComputeGraph::new();
     let mut msl_src = String::new();
-    emit_compute_msl(&graph, Some(&dispatch_sched), kernel_name, &mut msl_src)
-        .map_err(|e| format!("AGX archive bench: emit_compute_msl failed: {e}"))?;
+    let emitted = (|| {
+        with alloc = alloc {
+            let a_id = graph.input(0, Shape::d2(m, k), ScalarTy::F16, NumericPolicy::FLASH_F32);
+            let b_id = graph.input(1, Shape::d2(k, n), ScalarTy::F16, NumericPolicy::FLASH_F32);
+            let c_id = graph.matmul(a_id, b_id, false, NumericPolicy::FLASH_F32);
+            graph.set_output(c_id);
+            graph.verify().map_err(|e| format!("AGX archive bench: AIR verify failed: {e}"))?;
+            let _ = optimize_graph(&mut graph);
+        }
+        let spec = ProblemSpec { m, n, k, elem_bytes: 4, goal: SynthGoal::MaxThroughput };
+        let (_opt_sched, dispatch_sched) =
+            synthesize_metal_schedules(spec, live_profile, max_threads_per_tg, max_tg_mem_bytes, None)?;
+        emit_compute_msl(&graph, Some(&dispatch_sched), kernel_name, &mut msl_src)
+            .map_err(|e| format!("AGX archive bench: emit_compute_msl failed: {e}"))
+    })();
+    graph.drop_with(alloc);
+    emitted?;
 
     // Claim a fresh directory so parallel runs cannot delete or warm each other's archive.
     let dir = std::env::temp_dir().join(format!("blaze_agx_bench_{}", std::process::id()));
@@ -1420,38 +1422,28 @@ fn run_msl41_matmul_benchmark(
     let erased = Erased::new(&arena);
     let alloc = erased.handle();
 
-    let mut graph = LinearGuard::new(ComputeGraph::new(), |g: ComputeGraph| g.drop_with(alloc));
-    with alloc = alloc {
-        let a_id = graph.input(0, Shape::d2(m, k), scalar_ty, policy);
-        let b_id = graph.input(1, Shape::d2(k, n), scalar_ty, policy);
-        let c_id = graph.matmul(a_id, b_id, false, policy);
-        graph.set_output(c_id);
-        graph.verify().map_err(|e| format!("{workload}: AIR verify failed: {e}"))?;
-        let _ = optimize_graph(&mut graph);
-    }
-
-    let spec = ProblemSpec { m, n, k, elem_bytes, goal: SynthGoal::MaxThroughput };
-    let sched = synthesize_schedule(spec, &probe.profile)
-        .map_err(|e| format!("{workload}: synthesize_schedule failed: {e}"))?;
-
+    let mut graph = ComputeGraph::new();
     let mut msl_src = String::new();
-    emit_compute_msl_for_target(
-        &graph,
-        Some(&sched),
-        kernel_name,
-        MslTarget::Msl41NeuralAccelerator,
-        mode,
-        &mut msl_src,
-    )
-    .map_err(|e| format!("{workload}: emit_compute_msl_for_target failed: {e}"))?;
-
-    let (threadgroups, threads_per_tg) = msl_dispatch_grid_for_target(
-        &graph,
-        Some(&sched),
-        MslTarget::Msl41NeuralAccelerator,
-        mode,
-        1,
-    );
+    let emitted = (|| -> Result<_, String> {
+        with alloc = alloc {
+            let a_id = graph.input(0, Shape::d2(m, k), scalar_ty, policy);
+            let b_id = graph.input(1, Shape::d2(k, n), scalar_ty, policy);
+            let c_id = graph.matmul(a_id, b_id, false, policy);
+            graph.set_output(c_id);
+            graph.verify().map_err(|e| format!("{workload}: AIR verify failed: {e}"))?;
+            let _ = optimize_graph(&mut graph);
+        }
+        let spec = ProblemSpec { m, n, k, elem_bytes, goal: SynthGoal::MaxThroughput };
+        let sched = synthesize_schedule(spec, &probe.profile)
+            .map_err(|e| format!("{workload}: synthesize_schedule failed: {e}"))?;
+        let target = MslTarget::Msl41NeuralAccelerator;
+        emit_compute_msl_for_target(&graph, Some(&sched), kernel_name, target, mode, &mut msl_src)
+            .map_err(|e| format!("{workload}: emit_compute_msl_for_target failed: {e}"))?;
+        let grid = msl_dispatch_grid_for_target(&graph, Some(&sched), target, mode, 1);
+        Ok((sched, grid))
+    })();
+    graph.drop_with(alloc);
+    let (sched, (threadgroups, threads_per_tg)) = emitted?;
 
     {
         let mut out = std::io::stdout().lock();

@@ -11,6 +11,21 @@
   "last_pr": 4098,
   "fixed": [
     {
+      "lane": "H556",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Remove 16 guard constructions and 22 test vector allocations.",
+      "mechanism": "Use fixed GEMM and reduction fixtures and compare parameter kinds directly. Release graph and evaluation scratch before propagating errors. Keep guards around complex exits and nested candidate cleanup.",
+      "files": [
+        "crates/gpu/src/emit_lir.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/tests.rs",
+        "crates/gpu/examples/silicon_bench.rs"
+      ],
+      "verification": "Static source review only. No builds or tests ran."
+    },
+    {
       "pr": 3923,
       "lane": "H38",
       "severity": "P0",
