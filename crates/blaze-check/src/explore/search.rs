@@ -367,7 +367,7 @@ fn drive<F: Fn() + 'static>(
             let depth = if executions == 0 { 1 } else { *depth };
             rt::explorer(|rt| installed(rt).path.random(run_seed, depth, steps));
         }
-        executions += 1;
+        executions = executions.checked_add(1).expect("blaze-check: execution counter exhausted");
         let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), builder.stack_size);
         if matches!(plan, Plan::Replay) {
             rt::explorer(|rt| {
@@ -417,7 +417,8 @@ fn drive<F: Fn() + 'static>(
                             Runs::Chance { nines, cap } => {
                                 let needed =
                                     priority_runs(threads_run, steps, *depth as u32, nines);
-                                if needed > cap {
+                                // MAX is also the public estimator's overflow sentinel.
+                                if needed == u64::MAX || needed > cap {
                                     return Err(Refused::PriorityBudget { needed, cap });
                                 }
                                 needed

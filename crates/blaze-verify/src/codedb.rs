@@ -19,7 +19,7 @@
 use core::marker::PhantomData;
 
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, LinearGuard, SpinMutex, SpinMutexOpts, Yield};
 
 use crate::proof_db::{BodyDigest, CertDigest, ItemId, ProofCert, ProofKey, SpecDigest};
 use crate::unsafe_prove::{AxiomReasonDigest, UnsafeObligation, UnsafeProofStatus};
@@ -52,6 +52,7 @@ impl CodeDbLimits {
 /// Typed error returned by [`CodeDb`] mutations and queries (Rules 3, 18, 19).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CodeDbError {
+    UncheckedProof,
     AllocFailure,
     TooManyItems { count: u32, limit: u32 },
     TooManyEdges { count: u32, limit: u32 },
@@ -288,11 +289,21 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for HotUnverifiedResult<'id> {
     }
 }
 
+// Key publication uses only try_lock. A concurrent writer must retry the query.
+struct KeyYield;
+
+impl Yield for KeyYield {
+    fn yield_now(&self) {
+        core::hint::spin_loop();
+    }
+}
+
 /// Content-addressed queryable code graph storing items, unsafe obligations, profile timings,
 /// proof certificates, and call edges with zero stored allocators.
 pub struct CodeDb<'id> {
     _brand: PhantomData<Brand<'id>>,
     items: CompactVec<ItemRecord>,
+    current_keys: CompactVec<SpinMutex<Option<ProofKey>, KeyYield>>,
     names: CompactVec<u8>,
     obligations: CompactVec<UnsafeObligation>,
     call_edges: CompactVec<CallEdge>,
@@ -305,6 +316,7 @@ impl<'id> CodeDb<'id> {
         CodeDb {
             _brand: PhantomData,
             items: CompactVec::new(),
+            current_keys: CompactVec::new(),
             names: CompactVec::new(),
             obligations: CompactVec::new(),
             call_edges: CompactVec::new(),
@@ -344,6 +356,12 @@ impl<'id> CodeDb<'id> {
         opts: AddItemOpts<'_>,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<ItemId, CodeDbError> {
+        // Digest fields are public data. Require the kernel token at attachment.
+        if opts.proof_status.is_proved()
+            || opts.unsafe_obligations.iter().any(|ob| ob.status.is_proved())
+        {
+            return Err(CodeDbError::UncheckedProof);
+        }
         let count = self.item_count();
         if count >= self.limits.max_items {
             return Err(CodeDbError::TooManyItems { count, limit: self.limits.max_items });
@@ -399,8 +417,9 @@ impl<'id> CodeDb<'id> {
 
         let item_id = ItemId(count);
         with alloc = *alloc.alloc() {
-            // Reserve all three buffers before publishing any part of the item.
+            // Reserve all buffers before publishing any part of the item.
             self.items.try_reserve(1).map_err(|_| CodeDbError::AllocFailure)?;
+            self.current_keys.try_reserve(1).map_err(|_| CodeDbError::AllocFailure)?;
             self.obligations.try_reserve(opts.unsafe_obligations.len())
                 .map_err(|_| CodeDbError::AllocFailure)?;
             self.names.try_extend_from_slice(name_bytes).map_err(|_| CodeDbError::AllocFailure)?;
@@ -420,6 +439,11 @@ impl<'id> CodeDb<'id> {
             unsafe_obligations: ObligationSpan { start: existing_obs, len: added_obs },
             proof_status: opts.proof_status,
         };
+        let slot = SpinMutex::new(SpinMutexOpts {
+            name: "CodeDb proof key", value: None, yielder: KeyYield, rounds: 0,
+        });
+        with alloc = *alloc.alloc() { self.current_keys.try_push(slot) }
+            .map_err(|_| CodeDbError::AllocFailure)?;
         with alloc = *alloc.alloc() { self.items.try_push(record) }
             .map_err(|_| CodeDbError::AllocFailure)?;
         Ok(item_id)
@@ -444,7 +468,7 @@ impl<'id> CodeDb<'id> {
                 }
                 with alloc = *alloc.alloc() { self.call_edges.try_insert_shift(insert_pos, edge) }
                     .map_err(|_| CodeDbError::AllocFailure)?;
-                Ok(())
+                self.invalidate_proof(caller)
             }
         }
     }
@@ -509,6 +533,10 @@ impl<'id> CodeDb<'id> {
     ) -> Result<&mut [UnsafeObligation], CodeDbError> {
         let count = self.item_count();
         let record = self.item(item_id)?;
+        let idx = usize::try_from(item_id.0)
+            .map_err(|_| CodeDbError::UnknownItem { item_id, count })?;
+        self.items.as_mut_slice().get_mut(idx)
+            .ok_or(CodeDbError::UnknownItem { item_id, count })?.proof_status = ItemProofStatus::Unverified;
         let start = usize::try_from(record.unsafe_obligations.start)
             .map_err(|_| CodeDbError::UnknownItem { item_id, count })?;
         let len = usize::try_from(record.unsafe_obligations.len)
@@ -556,9 +584,14 @@ impl<'id> CodeDb<'id> {
                 .map_err(|_| CodeDbError::AllocFailure)?;
         }
 
-        Ok(ProofKey::derive(
+        let key = ProofKey::derive(
             record.body_digest, record.spec_digest, callee_specs.as_slice(), unfolded_specs,
-        ))
+        );
+        let idx = usize::try_from(item_id.0).map_err(|_| CodeDbError::UncheckedProof)?;
+        let slot = self.current_keys.as_slice().get(idx).ok_or(CodeDbError::UncheckedProof)?;
+        let mut current = slot.try_lock().ok_or(CodeDbError::UncheckedProof)?;
+        *current = Some(key);
+        Ok(key)
     }
 
     /// Updates an item's implementation body digest without touching its specification digest.
@@ -577,8 +610,7 @@ impl<'id> CodeDb<'id> {
             .get_mut(idx)
             .ok_or(CodeDbError::UnknownItem { item_id, count })?;
         rec.body_digest = new_body_digest;
-        rec.proof_status = ItemProofStatus::Unverified;
-        Ok(())
+        self.invalidate_proof(item_id)
     }
 
     /// Updates an item's specification digest and invalidates `item_id`'s proof status.
@@ -596,7 +628,25 @@ impl<'id> CodeDb<'id> {
             .get_mut(idx)
             .ok_or(CodeDbError::UnknownItem { item_id, count })?;
         rec.spec_digest = new_spec_digest;
-        rec.proof_status = ItemProofStatus::Unverified;
+        self.invalidate_proof(item_id)?;
+        for index in 0..self.call_edges.len() {
+            let edge = self.call_edges.as_slice()[index];
+            if edge.callee == item_id {
+                self.invalidate_proof(edge.caller)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_proof(&mut self, item_id: ItemId) -> Result<(), CodeDbError> {
+        let count = self.item_count();
+        let idx = usize::try_from(item_id.0)
+            .map_err(|_| CodeDbError::UnknownItem { item_id, count })?;
+        let slot = self.current_keys.as_mut_slice().get_mut(idx).ok_or(CodeDbError::UncheckedProof)?;
+        *slot.get_mut() = None;
+        for ob in self.item_obligations_mut(item_id)? {
+            ob.status = UnsafeProofStatus::Unproven;
+        }
         Ok(())
     }
 
@@ -612,6 +662,24 @@ impl<'id> CodeDb<'id> {
                 expected: expected_key,
                 got: cert.proof_key(),
             });
+        }
+        let record = self.item(item_id)?;
+        let index = usize::try_from(item_id.0).map_err(|_| CodeDbError::UncheckedProof)?;
+        let slot = self.current_keys.as_mut_slice().get_mut(index).ok_or(CodeDbError::UncheckedProof)?;
+        if *slot.get_mut() != Some(expected_key) {
+            return Err(CodeDbError::UncheckedProof);
+        }
+        let obs = self.item_obligations(&record);
+        if obs.iter().any(|ob| ob.item_id != item_id || ob.status.is_unproven()) {
+            return Err(CodeDbError::UncheckedProof);
+        }
+        if matches!(cert.witness_kind_tag(), crate::proof_db::witness_tags::BOUNDS
+            | crate::proof_db::witness_tags::UNSAFE_DISCHARGE)
+            && !obs.iter().any(|ob| ob.status == (UnsafeProofStatus::Proved {
+                cert_digest: cert.cert_digest(),
+            }))
+        {
+            return Err(CodeDbError::UncheckedProof);
         }
         let count = self.item_count();
         let idx = usize::try_from(item_id.0)
@@ -833,6 +901,7 @@ impl<'id> CodeDb<'id> {
     /// Releases all backing buffers explicitly.
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
         self.items.drop_with(*alloc.alloc());
+        self.current_keys.drop_with(*alloc.alloc());
         self.names.drop_with(*alloc.alloc());
         self.obligations.drop_with(*alloc.alloc());
         self.call_edges.drop_with(*alloc.alloc());

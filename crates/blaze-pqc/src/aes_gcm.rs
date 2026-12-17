@@ -25,7 +25,9 @@ use core::hint::black_box;
 use blaze_blake3::Hasher as Blake3Hasher;
 use blaze_sha256::Sha256;
 
-use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes, zeroize_u64};
+use crate::ct::{
+    Choice, ct_eq_bytes, zeroize_bytes, zeroize_u16, zeroize_u32, zeroize_u64, zeroize_u128,
+};
 use crate::limb::u128_lo;
 use crate::sha3::Sha3_256;
 
@@ -181,9 +183,9 @@ fn unpack_16(planes: &[u16; 8]) -> [u8; 16] {
 /// Bitsliced multiplication in `GF(2^8) = GF(2)[x] / (x^8 + x^4 + x^3 + x + 1)` across 16 bytes
 /// in parallel using pure XOR and AND instructions (zero branches, zero tables).
 #[inline]
-fn gf256_mul_bs(mut a: [u16; 8], b: [u16; 8]) -> [u16; 8] {
+fn gf256_mul_bs(mut a: [u16; 8], b: &[u16; 8]) -> [u16; 8] {
     let mut acc = [0u16; 8];
-    for &bi in &b {
+    for &bi in b {
         acc[0] ^= a[0] & bi;
         acc[1] ^= a[1] & bi;
         acc[2] ^= a[2] & bi;
@@ -197,13 +199,14 @@ fn gf256_mul_bs(mut a: [u16; 8], b: [u16; 8]) -> [u16; 8] {
         let hi = a[7];
         a = [hi, a[0] ^ hi, a[1], a[2] ^ hi, a[3] ^ hi, a[4], a[5], a[6]];
     }
+    zeroize_u16(&mut a);
     acc
 }
 
 /// Bitsliced squaring in `GF(2^8) = GF(2)[x] / (x^8 + x^4 + x^3 + x + 1)` (linear in char. 2:
 /// 15 XOR gates, zero AND gates).
 #[inline]
-fn gf256_sq_bs(a: [u16; 8]) -> [u16; 8] {
+fn gf256_sq_bs(a: &[u16; 8]) -> [u16; 8] {
     // x^8  = x^4 + x^3 + x + 1
     // x^10 = x^6 + x^5 + x^3 + x^2
     // x^12 = x^7 + x^5 + x^3 + x + 1
@@ -224,23 +227,26 @@ fn gf256_sq_bs(a: [u16; 8]) -> [u16; 8] {
 /// multiplications + 7 squarings, mapping `0 -> 0`) followed by the FIPS 197 §5.1.1 affine map
 /// with constant `0x63`.
 #[inline]
-fn sbox_bs(x: [u16; 8]) -> [u16; 8] {
-    // Addition chain for 254 = 252 + 2:
-    let x2 = gf256_sq_bs(x);
-    let x3 = gf256_mul_bs(x2, x);
-    let x6 = gf256_sq_bs(x3);
-    let x12 = gf256_sq_bs(x6);
-    let x15 = gf256_mul_bs(x12, x3);
-    let x30 = gf256_sq_bs(x15);
-    let x60 = gf256_sq_bs(x30);
-    let x120 = gf256_sq_bs(x60);
-    let x126 = gf256_mul_bs(x120, x6);
-    let x252 = gf256_sq_bs(x126);
-    let b = gf256_mul_bs(x252, x2);
+fn sbox_bs(x: &[u16; 8]) -> [u16; 8] {
+    // Reuse a single scratch value for the addition chain ending at 254 = 252 + 2.
+    let mut x2 = gf256_sq_bs(x);
+    let mut x3 = gf256_mul_bs(x2, x);
+    let mut x6 = gf256_sq_bs(&x3);
+    let mut b = gf256_sq_bs(&x6);
+    b = gf256_mul_bs(b, &x3); // x^15
+    b = gf256_sq_bs(&b);
+    b = gf256_sq_bs(&b);
+    b = gf256_sq_bs(&b); // x^120
+    b = gf256_mul_bs(b, &x6);
+    b = gf256_sq_bs(&b);
+    b = gf256_mul_bs(b, &x2);
+    zeroize_u16(&mut x2);
+    zeroize_u16(&mut x3);
+    zeroize_u16(&mut x6);
 
     // FIPS 197 §5.1.1 affine map: s_i = b_i ^ b_{i+4} ^ b_{i+5} ^ b_{i+6} ^ b_{i+7} ^ c_i
     // with c = 0x63 = 0b0110_0011 (bits 0, 1, 5, 6 inverted).
-    [
+    let out = [
         !(b[0] ^ b[4] ^ b[5] ^ b[6] ^ b[7]),
         !(b[1] ^ b[5] ^ b[6] ^ b[7] ^ b[0]),
         b[2] ^ b[6] ^ b[7] ^ b[0] ^ b[1],
@@ -249,20 +255,24 @@ fn sbox_bs(x: [u16; 8]) -> [u16; 8] {
         !(b[5] ^ b[1] ^ b[2] ^ b[3] ^ b[4]),
         !(b[6] ^ b[2] ^ b[3] ^ b[4] ^ b[5]),
         b[7] ^ b[3] ^ b[4] ^ b[5] ^ b[6],
-    ]
+    ];
+    zeroize_u16(&mut b);
+    out
 }
 
 /// Apply the bitsliced AES S-box to all 16 bytes of `state` simultaneously.
 #[inline]
 fn sub_bytes(state: &mut [u8; 16]) {
-    let planes = pack_16(state);
-    let out_planes = sbox_bs(planes);
+    let mut planes = pack_16(state);
+    let mut out_planes = sbox_bs(&planes);
     *state = unpack_16(&out_planes);
+    zeroize_u16(&mut planes);
+    zeroize_u16(&mut out_planes);
 }
 
 /// Apply the bitsliced AES S-box to a 4-byte key-schedule word (zero table lookups).
 #[inline]
-fn sub_word(word: [u8; 4]) -> [u8; 4] {
+fn sub_word(word: &[u8; 4]) -> [u8; 4] {
     let mut block = [
         word[0], word[1], word[2], word[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
@@ -334,21 +344,19 @@ fn expand_key<const KEY: usize, const WORDS: usize, const KEYS: usize>(
 
     let mut w = [[0u8; 4]; WORDS];
     for (dst, chunk) in w.iter_mut().zip(key.chunks_exact(4)) {
-        if let Ok(arr) = <[u8; 4]>::try_from(chunk) {
-            *dst = arr;
-        }
+        dst.copy_from_slice(chunk);
     }
 
     for i in nk..WORDS {
         let mut temp = w.get(i - 1).copied().unwrap_or([0u8; 4]);
         if i % nk == 0 {
             temp = [temp[1], temp[2], temp[3], temp[0]];
-            temp = sub_word(temp);
+            temp = sub_word(&temp);
             temp[0] ^= RCON.get(i / nk - 1).copied().unwrap_or(0);
         } else if nk == 8 && i % nk == 4 {
-            temp = sub_word(temp);
+            temp = sub_word(&temp);
         }
-        let prev = w.get(i - nk).copied().unwrap_or([0u8; 4]);
+        let mut prev = w.get(i - nk).copied().unwrap_or([0u8; 4]);
         if let Some(slot) = w.get_mut(i) {
             *slot = [
                 prev[0] ^ temp[0],
@@ -357,6 +365,7 @@ fn expand_key<const KEY: usize, const WORDS: usize, const KEYS: usize>(
                 prev[3] ^ temp[3],
             ];
         }
+        zeroize_bytes(&mut prev);
         zeroize_bytes(&mut temp);
     }
 
@@ -376,10 +385,9 @@ fn expand_key<const KEY: usize, const WORDS: usize, const KEYS: usize>(
 /// FIPS 197 §5.1. The final round omits MixColumns.
 fn aes_encrypt_block<const KEYS: usize>(
     round_keys: &[[u8; 16]; KEYS],
-    input: [u8; 16],
+    mut state: [u8; 16],
 ) -> [u8; 16] {
     const { assert!(KEYS == AES128_ROUND_KEYS || KEYS == AES256_ROUND_KEYS) }
-    let mut state = input;
     add_round_key(&mut state, &round_keys[0]);
 
     for rk in round_keys.iter().skip(1).take(KEYS - 2) {
@@ -416,6 +424,7 @@ fn ghash_mul(x: u128, y: u128) -> u128 {
         let r_mask = black_box(0u128.wrapping_sub(black_box(lsb)));
         v = (v >> 1) ^ (R & r_mask);
     }
+    zeroize_u128(core::slice::from_mut(&mut v));
     z
 }
 
@@ -501,12 +510,15 @@ macro_rules! aes_gcm {
             /// and GHASH subkey `H = AES_K(0^128)` without any table lookups.
             #[must_use]
             pub fn new(mut key: [u8; $key_len]) -> Self {
-                let round_keys = expand_key::<$key_len, { $keys * 4 }, $keys>(&key);
+                let mut round_keys = expand_key::<$key_len, { $keys * 4 }, $keys>(&key);
                 zeroize_bytes(&mut key);
                 let mut h_bytes = aes_encrypt_block(&round_keys, [0u8; 16]);
-                let h = u128::from_be_bytes(h_bytes);
+                let cipher = Self { round_keys, h: u128::from_be_bytes(h_bytes) };
                 zeroize_bytes(&mut h_bytes);
-                Self { round_keys, h }
+                for rk in &mut round_keys {
+                    zeroize_bytes(rk);
+                }
+                cipher
             }
 
             /// Encrypt a single 16-byte AES block (used for QUIC RFC 9001 §5.4.3 header protection).
@@ -561,7 +573,8 @@ macro_rules! aes_gcm {
                 ];
                 ghash_update_block(&mut acc, self.h, len_block);
 
-                let s = acc.to_be_bytes();
+                let mut s = acc.to_be_bytes();
+                zeroize_u128(core::slice::from_mut(&mut acc));
                 let j0 = Self::make_counter_block(nonce, 1);
                 let mut mask = self.encrypt_block(j0);
 
@@ -569,6 +582,7 @@ macro_rules! aes_gcm {
                 for ((dst, &sb), &mb) in tag.iter_mut().zip(s.iter()).zip(mask.iter()) {
                     *dst = sb ^ mb;
                 }
+                zeroize_bytes(&mut s);
                 zeroize_bytes(&mut mask);
                 tag
             }
@@ -614,7 +628,7 @@ macro_rules! aes_gcm {
                 for rk in &mut self.round_keys {
                     zeroize_bytes(rk);
                 }
-                crate::ct::zeroize_u128(core::slice::from_mut(&mut self.h));
+                zeroize_u128(core::slice::from_mut(&mut self.h));
             }
         }
     };
@@ -686,7 +700,7 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
         (x3, x4, x9, x14) = quarter_round(x3, x4, x9, x14);
     }
 
-    let words = [
+    let mut words = [
         x0.wrapping_add(s0),
         x1.wrapping_add(s1),
         x2.wrapping_add(s2),
@@ -708,6 +722,7 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     for (dst, &w) in out.chunks_exact_mut(4).zip(words.iter()) {
         dst.copy_from_slice(&w.to_le_bytes());
     }
+    zeroize_u32(&mut words);
     out
 }
 
@@ -867,8 +882,10 @@ redacted_debug!(ChaCha20Poly1305, wipe key);
 impl ChaCha20Poly1305 {
     /// Construct a `ChaCha20Poly1305` instance from a 256-bit key.
     #[must_use]
-    pub fn new(key: [u8; CHACHA20_KEY_LEN]) -> Self {
-        Self { key }
+    pub fn new(mut key: [u8; CHACHA20_KEY_LEN]) -> Self {
+        let cipher = Self { key };
+        zeroize_bytes(&mut key);
+        cipher
     }
 
     /// Compute the 5-byte QUIC header protection mask (RFC 9001 §5.4.4) from a 16-byte sample:
@@ -901,6 +918,7 @@ impl ChaCha20Poly1305 {
         zeroize_bytes(&mut block0);
 
         let mut poly = Poly1305::new(otk);
+        zeroize_bytes(&mut otk);
         padded_blocks(aad, |block| poly.update_full_block(block));
         padded_blocks(ciphertext, |block| poly.update_full_block(block));
 
@@ -966,13 +984,16 @@ impl CascadedAead {
     /// 3-family multi-hash KDF (`SHA3-256 ⊕ BLAKE3 ⊕ SHA-256`).
     #[must_use]
     pub fn new(mut master_key: [u8; 32]) -> Self {
-        let k_chacha = multi_hash_parts(CASCADE_CHACHA_DOMAIN, &[&master_key]);
-        let k_aes = multi_hash_parts(CASCADE_AES_DOMAIN, &[&master_key]);
+        let mut k_chacha = multi_hash_parts(CASCADE_CHACHA_DOMAIN, &[&master_key]);
+        let mut k_aes = multi_hash_parts(CASCADE_AES_DOMAIN, &[&master_key]);
         zeroize_bytes(&mut master_key);
-        Self {
+        let cipher = Self {
             chacha: ChaCha20Poly1305::new(k_chacha),
             aes: Aes256Gcm::new(k_aes),
-        }
+        };
+        zeroize_bytes(&mut k_chacha);
+        zeroize_bytes(&mut k_aes);
+        cipher
     }
 
     /// Encrypt `buf` in place through both cipher layers (inner ChaCha20-Poly1305, then outer
@@ -988,9 +1009,9 @@ impl CascadedAead {
     ) -> [u8; CASCADED_TAG_LEN] {
         let lengths = TagLengths::gcm(aad.len(), buf.len(), 16)
             .expect("cascaded GCM length limit exceeded");
-        let inner_tag = self.chacha.seal_in_place(nonce, aad, buf);
+        let mut inner_tag = self.chacha.seal_in_place(nonce, aad, buf);
         self.aes.gctr_in_place(nonce, buf);
-        let outer_tag = self.aes.compute_tag(nonce, Some(&inner_tag), aad, buf, lengths);
+        let mut outer_tag = self.aes.compute_tag(nonce, Some(&inner_tag), aad, buf, lengths);
 
         let mut tag = [0u8; CASCADED_TAG_LEN];
         if let Some(dst) = tag.get_mut(..16) {
@@ -999,6 +1020,8 @@ impl CascadedAead {
         if let Some(dst) = tag.get_mut(16..32) {
             dst.copy_from_slice(&outer_tag);
         }
+        zeroize_bytes(&mut inner_tag);
+        zeroize_bytes(&mut outer_tag);
         tag
     }
 
@@ -1026,27 +1049,26 @@ impl CascadedAead {
     ) -> Result<(), AesGcmAuthError> {
         let lengths = TagLengths::gcm(aad.len(), buf.len(), 16)
             .inspect_err(|_| zeroize_bytes(buf))?;
-        let mut inner_tag = [0u8; 16];
-        let mut outer_tag = [0u8; 16];
-        if let Some(src) = tag.get(..16) {
-            inner_tag.copy_from_slice(src);
-        }
-        if let Some(src) = tag.get(16..32) {
-            outer_tag.copy_from_slice(src);
-        }
+        let (inner, outer) = tag.split_at(AES_GCM_TAG_LEN);
+        let (Ok(inner_tag), Ok(outer_tag)) =
+            (<&[u8; 16]>::try_from(inner), <&[u8; 16]>::try_from(outer))
+        else {
+            zeroize_bytes(buf);
+            return Err(AesGcmAuthError);
+        };
 
-        if !plant_skip_outer {
-            let mut expected_outer = self.aes.compute_tag(nonce, Some(&inner_tag), aad, buf, lengths);
-            verify_tag(&mut expected_outer, &outer_tag, buf)?;
+        if !cfg!(test) || !plant_skip_outer {
+            let mut expected_outer = self.aes.compute_tag(nonce, Some(inner_tag), aad, buf, lengths);
+            verify_tag(&mut expected_outer, outer_tag, buf)?;
         }
 
         self.aes.gctr_in_place(nonce, buf);
 
-        if plant_skip_inner {
+        if cfg!(test) && plant_skip_inner {
             chacha20_xor_from_one(&self.chacha.key, &nonce, buf);
             return Ok(());
         }
-        self.chacha.open_in_place(nonce, aad, buf, &inner_tag)
+        self.chacha.open_in_place(nonce, aad, buf, inner_tag)
     }
 }
 

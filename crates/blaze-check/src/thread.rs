@@ -9,6 +9,7 @@ use core::{
     cell::{Cell, RefCell},
     error::Error,
     fmt,
+    hash::{Hash, Hasher},
     num::NonZero,
     panic::Location,
     time::Duration,
@@ -142,15 +143,21 @@ impl<T> fmt::Debug for JoinHandle<T> {
 }
 
 /// `std::thread::Thread`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Thread {
     inner: Inner,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Inner {
     Std(std::thread::Thread),
     Model { tid: Tid, epoch: u64, name: Option<Arc<str>> },
+}
+
+impl fmt::Debug for Thread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Thread").field("id", &self.id()).field("name", &self.name()).finish()
+    }
 }
 
 impl Thread {
@@ -184,11 +191,31 @@ impl Thread {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ThreadId(Id);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Id {
     Std(std::thread::ThreadId),
     /// A model thread: its execution's epoch and its index.
     Model(u64, u8),
+}
+
+// Epochs distinguish stale handles, but their process-wide allocation order must
+// never influence a model's hash-based choices or its diagnostics.
+impl Hash for Id {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Id::Std(id) => id.hash(state),
+            Id::Model(_, tid) => tid.hash(state),
+        }
+    }
+}
+
+impl fmt::Debug for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Id::Std(id) => f.debug_tuple("Std").field(id).finish(),
+            Id::Model(_, tid) => f.debug_tuple("Model").field(tid).finish(),
+        }
+    }
 }
 
 /// `std::thread::current`.

@@ -252,6 +252,22 @@ pub struct ProphecyBinding {
     pub post_invariant: PredId,
 }
 
+impl ProphecyBinding {
+    fn validate(self, ir: &VerifyIr<'_>) -> Result<(), VerifyError> {
+        ir.pred(self.post_invariant)?;
+        let owner = ir.var_info(self.owner)?;
+        for var in [self.current, self.prophecy] {
+            let info = ir.var_info(var)?;
+            if self.current == self.prophecy || !info.synthetic
+                || info.source_var != self.owner || info.sort != owner.sort
+            {
+                return Err(VerifyError::InvalidVar { var, count: ir.var_count() });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One standalone verification obligation produced by [`generate_vcs`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VcObligation {
@@ -339,7 +355,11 @@ pub(crate) fn generate_vcs_budgeted<'id>(
     plant: impl Planted<VerifyPlant>,
     env: Option<&SpecEnv<'id>>,
 ) -> Result<VcSet<'id>, VerifyError> {
-    let mut budget = StepBudget::new(max_steps);
+    ir.validate_contract(contract)?;
+    ir.pred(contract.requires)?;
+    ir.pred(contract.ensures)?;
+    ir.stmt(contract.body)?;
+    let mut budget = StepBudget::new(max_steps.min(ir.limits().max_steps));
     let scratch_alloc = *alloc.alloc();
 
     let mut pending: OwnVec<PendingOb, Alloc<'_>> = OwnVec::new_in(scratch_alloc);
@@ -419,7 +439,8 @@ pub(crate) fn generate_spec_termination_vcs_budgeted<'id>(
     }
     let limits = ir.limits();
     let mut budget = StepBudget::new(max_steps.min(limits.max_steps));
-    env.check_no_mutual_recursion_budgeted(ir, &mut budget, alloc)?;
+    // Unrelated definitions must not consume this definition's proof budget.
+    env.check_no_mutual_recursion_budgeted(ir, &[def], &mut budget, alloc)?;
     let mut vc_gen = VcGen {
         env: None,
         caller: None,
@@ -614,7 +635,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> Result<OwnVec<PendingOb, Alloc<'alloc>>, VerifyError> {
         let scratch_alloc = *alloc.alloc();
-        let max_depth = self.ir.limits().max_depth;
+        let max_depth = self.ir.limits().max_depth.min(crate::ir::VerifyLimits::SHIPPED.max_depth);
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
@@ -909,7 +930,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
         depth: u32,
         scratch_alloc: Alloc<'alloc>,
     ) -> Result<(), VerifyError> {
-        let max_depth = self.ir.limits().max_depth;
+        let max_depth = self.ir.limits().max_depth.min(crate::ir::VerifyLimits::SHIPPED.max_depth);
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
@@ -1019,9 +1040,9 @@ pub(crate) fn is_const_expr(
     while sp > 0 {
         steps.step()?;
         sp -= 1;
-        let Some(&(cur, depth)) = stack.get(sp) else {
-            break;
-        };
+        let &(cur, depth) = stack.get(sp).ok_or(VerifyError::DepthExceeded {
+            depth: initial_depth, limit: max_depth,
+        })?;
         if depth > max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
@@ -1179,7 +1200,7 @@ pub(crate) fn unwrap_goal(ir: &VerifyIr<'_>, pred: PredId) -> Result<PredId, Ver
     let mut cur = pred;
     let mut depth = 0u32;
     while let Pred::Implies(_, rhs) = ir.pred(cur)? {
-        if depth > max_depth {
+        if depth >= max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
         cur = rhs;
@@ -1294,7 +1315,7 @@ pub fn prune_context_for_slice<'id>(
     let mut cur = pred;
     let mut depth = 0u32;
     while let Pred::Implies(lhs, rhs) = ir.pred(cur)? {
-        if depth > max_depth {
+        if depth >= max_depth {
             return Err(VerifyError::DepthExceeded { depth, limit: max_depth });
         }
         flatten_and_conjuncts(ir, lhs, &mut all_assumptions, depth + 1, max_depth)?;
@@ -1453,6 +1474,7 @@ pub fn lower_mut_borrow_call<'id>(
     binding: ProphecyBinding,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<StmtId, VerifyError> {
+    binding.validate(ir)?;
     let owner_e = ir.var(binding.owner, alloc)?;
     let proph_e = ir.var(binding.prophecy, alloc)?;
     let init_cur = ir.assign(binding.current, owner_e, alloc)?;
@@ -1462,8 +1484,8 @@ pub fn lower_mut_borrow_call<'id>(
 }
 
 /// Lowers an inline `&mut` borrow scope whose `borrow_body` mutates `binding.current` (`*r`)
-/// into a verified prophecy-resolution [`StmtId`] sequence:
-/// `current = owner; borrow_body; prophecy = current; assert(post_invariant, label); owner = prophecy`.
+/// into a verified prophecy-resolution [`StmtId`] sequence.
+/// The invariant relates the entry dereference to the final prophecy, as at a call.
 pub fn lower_mut_borrow_scope<'id>(
     ir: &mut VerifyIr<'id>,
     binding: ProphecyBinding,
@@ -1471,14 +1493,23 @@ pub fn lower_mut_borrow_scope<'id>(
     label: u32,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<StmtId, VerifyError> {
+    ir.stmt(borrow_body)?;
+    binding.validate(ir)?;
     let owner_e = ir.var(binding.owner, alloc)?;
     let cur_e = ir.var(binding.current, alloc)?;
     let proph_e = ir.var(binding.prophecy, alloc)?;
     let init_cur = ir.assign(binding.current, owner_e, alloc)?;
     let resolve_proph = ir.assign(binding.prophecy, cur_e, alloc)?;
-    let check_inv = ir.assert_stmt(binding.post_invariant, label, alloc)?;
+    let entry = ir.fresh_var(IntSort::Int, alloc)?;
+    let snapshot = ir.assign(entry, owner_e, alloc)?;
+    let entry_e = ir.var(entry, alloc)?;
+    let mut steps = StepBudget::new(ir.limits().max_steps);
+    let invariant = substitute_pred(
+        ir, binding.post_invariant, &[(binding.current, entry_e)], &mut steps, alloc,
+    )?;
+    let check_inv = ir.assert_stmt(invariant, label, alloc)?;
     let write_back = ir.assign(binding.owner, proph_e, alloc)?;
-    ir.seq(&[init_cur, borrow_body, resolve_proph, check_inv, write_back], alloc)
+    ir.seq(&[snapshot, init_cur, borrow_body, resolve_proph, check_inv, write_back], alloc)
 }
 
 /// Propagates a sequence of resolved `&mut` borrow [`ProphecyBinding`]s backward through
@@ -1492,8 +1523,17 @@ pub fn propagate_prophecy_bindings<'id>(
 ) -> Result<PredId, VerifyError> {
     let limits = ir.limits();
     let mut budget = StepBudget::new(limits.max_steps);
+    ir.pred(post_pred)?;
     let mut cur_pred = post_pred;
+    let mut seen = blaze_own::BTreeSet::new_in(*alloc.alloc());
     for &b in bindings.iter().rev() {
+        budget.step()?;
+        b.validate(ir)?;
+        for var in [b.current, b.prophecy] {
+            if !seen.try_insert(var).map_err(|_| VerifyError::AllocFailure)? {
+                return Err(VerifyError::InvalidVar { var, count: ir.var_count() });
+            }
+        }
         let proph_e = ir.var(b.prophecy, alloc)?;
         let owner_e = ir.var(b.owner, alloc)?;
         let renamed_post = substitute_pred(
@@ -1515,6 +1555,8 @@ pub fn generate_vcs_with_prophecies<'id>(
     prophecies: &[ProphecyBinding],
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<VcSet<'id>, VerifyError> {
+    ir.validate_contract(contract)?;
+    ir.pred(contract.requires)?;
     let propagated_ensures = propagate_prophecy_bindings(ir, prophecies, contract.ensures, alloc)?;
     let resolved_contract = FnContract { ensures: propagated_ensures, ..*contract };
     generate_vcs(ir, &resolved_contract, alloc)

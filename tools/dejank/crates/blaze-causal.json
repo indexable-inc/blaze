@@ -15,6 +15,18 @@
         "crates/blaze-causal/src/parquet.rs",
         "crates/blaze-causal/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H198",
+      "summary": "Distinguish diagnostic rebuild graphs from valid forests and reject invalid attribution at report and persistence boundaries.",
+      "mechanism": "Require dense execution indices and the canonical root sentinel. Mark repaired cycles, bad parents, inconsistent imported rows and overflowing times invalid. Check Parquet duration and descendant sums and reject invalid graphs or inconsistent metadata on export. Emit explicit uncertified TAB error documents for malformed requests and missing paths. Updated regression expectations and isolated corruption fixture encoding to tests. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-causal/src/graph.rs",
+        "crates/blaze-causal/src/model.rs",
+        "crates/blaze-causal/src/parquet.rs",
+        "crates/blaze-causal/src/tab.rs",
+        "crates/blaze-causal/src/tests.rs"
+      ]
     }
   ],
   "open": [],

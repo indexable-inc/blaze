@@ -155,7 +155,7 @@ pub enum AuthError {
     InvalidOrgId,
     /// Credential cryptographic MAC failed constant-time verification.
     InvalidSignature,
-    /// Credential expired before `now_tick`.
+    /// Tick outside the credential or minted proof's validity window.
     TokenExpired { now_tick: u64, expires_at_tick: u64 },
     /// Subject has been explicitly revoked by the gate.
     RevokedSubject { subject_id: SubjectId },
@@ -179,7 +179,7 @@ impl fmt::Display for AuthError {
             }
             AuthError::TokenExpired { now_tick, expires_at_tick } => write!(
                 f,
-                "blaze-ifc::auth: credential expired (now_tick={now_tick} > expires_at_tick={expires_at_tick})"
+                "blaze-ifc::auth: outside validity window (now_tick={now_tick}, expires_at_tick={expires_at_tick})"
             ),
             AuthError::RevokedSubject { subject_id } => {
                 write!(f, "blaze-ifc::auth: subject {} is revoked", subject_id.as_u64())
@@ -240,10 +240,12 @@ impl fmt::Debug for AuthCredential {
 /// Can ONLY be minted by [`AuthGate::verify_and_mint`] and is consumed by value by privileged
 /// operations such as [`delete_org`].
 #[must_use = "AuthProof<R> is a linear authorization proof that must be consumed"]
+#[blaze::linear]
 pub struct AuthProof<R: Role> {
     subject_id: SubjectId,
     tenant_id: TenantId,
     issued_at_tick: u64,
+    verified_at_tick: u64,
     expires_at_tick: u64,
     _role: PhantomData<fn() -> R>,
 }
@@ -281,11 +283,13 @@ impl<R: Role> AuthProof<R> {
 impl AuthProof<SuperAdmin> {
     /// Monotonically attenuate a `SuperAdmin` proof down to `Admin` (consumes `self`).
     #[inline]
+    #[blaze::consumes]
     pub fn attenuate_to_admin(self) -> AuthProof<Admin> {
         AuthProof {
             subject_id: self.subject_id,
             tenant_id: self.tenant_id,
             issued_at_tick: self.issued_at_tick,
+            verified_at_tick: self.verified_at_tick,
             expires_at_tick: self.expires_at_tick,
             _role: PhantomData,
         }
@@ -295,11 +299,13 @@ impl AuthProof<SuperAdmin> {
 impl AuthProof<Admin> {
     /// Monotonically attenuate an `Admin` proof down to `Editor` (consumes `self`).
     #[inline]
+    #[blaze::consumes]
     pub fn attenuate_to_editor(self) -> AuthProof<Editor> {
         AuthProof {
             subject_id: self.subject_id,
             tenant_id: self.tenant_id,
             issued_at_tick: self.issued_at_tick,
+            verified_at_tick: self.verified_at_tick,
             expires_at_tick: self.expires_at_tick,
             _role: PhantomData,
         }
@@ -307,11 +313,13 @@ impl AuthProof<Admin> {
 
     /// Monotonically attenuate an `Admin` proof down to `Viewer` (consumes `self`).
     #[inline]
+    #[blaze::consumes]
     pub fn attenuate_to_viewer(self) -> AuthProof<Viewer> {
         AuthProof {
             subject_id: self.subject_id,
             tenant_id: self.tenant_id,
             issued_at_tick: self.issued_at_tick,
+            verified_at_tick: self.verified_at_tick,
             expires_at_tick: self.expires_at_tick,
             _role: PhantomData,
         }
@@ -406,7 +414,8 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
             return Err(AuthError::RevocationTableFull { capacity: MAX_REVOKED });
         };
         *slot = raw;
-        self.revoked_len = self.revoked_len.saturating_add(1);
+        // The slot lookup proves revoked_len < MAX_REVOKED.
+        self.revoked_len += 1;
         Ok(())
     }
 
@@ -471,6 +480,7 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
             subject_id: cred.subject_id,
             tenant_id: cred.tenant_id,
             issued_at_tick: cred.issued_at_tick,
+            verified_at_tick: now_tick,
             expires_at_tick: cred.expires_at_tick,
             _role: PhantomData,
         })
@@ -503,11 +513,12 @@ pub struct OrgDeletionReceipt {
 /// Calling `delete_org` without an [`AuthProof<Admin>`], with an `AuthProof<Viewer>`, or twice
 /// with the same `AuthProof<Admin>` is rejected at compile time.
 pub fn delete_org(
-    proof: AuthProof<Admin>,
+    #[blaze::consumes] proof: AuthProof<Admin>,
     org_id: OrgId,
     now_tick: u64,
 ) -> Result<OrgDeletionReceipt, AuthError> {
-    if now_tick > proof.expires_at_tick || now_tick < proof.issued_at_tick {
+    // A valid credential may predate the proof. Reject backdated receipts.
+    if now_tick > proof.expires_at_tick || now_tick < proof.verified_at_tick {
         return Err(AuthError::TokenExpired {
             now_tick,
             expires_at_tick: proof.expires_at_tick,
@@ -559,6 +570,7 @@ impl core::error::Error for NonceError {}
 ///
 /// Consumed by value in [`seal_once`], making cryptographic nonce reuse a compile-time error.
 #[must_use = "FreshNonce<N> must be consumed by a single sealing operation"]
+#[blaze::linear]
 pub struct FreshNonce<const N: usize> {
     bytes: [u8; N],
     sequence: u64,
@@ -573,6 +585,7 @@ impl<const N: usize> FreshNonce<N> {
     }
 
     #[inline]
+    #[blaze::consumes]
     fn consume_bytes(mut self) -> [u8; N] {
         let out = self.bytes;
         zeroize_bytes(&mut self.bytes);
@@ -596,7 +609,8 @@ impl<const N: usize> fmt::Debug for FreshNonce<N> {
 ///
 /// Derives a static per-key IV mask via keyed BLAKE3 over `(salt, key_id)` and XORs each
 /// strictly increasing 64-bit counter value into the final 8 bytes (RFC 8446 §5.3 construction),
-/// guaranteeing mathematical injectivity (zero collisions) across the entire configured cap.
+/// guaranteeing injectivity within this generator. Use one generator per AEAD key and
+/// rotate the key before restarting the counter.
 pub struct NonceGenerator<const N: usize> {
     iv_mask: [u8; N],
     next_counter: u64,
@@ -618,7 +632,10 @@ impl<const N: usize> NonceGenerator<N> {
         }
         let mut h = Blake3Hasher::new_keyed(&salt);
         h.update(NONCE_DERIVE_DOMAIN);
-        h.update(&u64::try_from(N).unwrap_or(u64::MAX).to_le_bytes());
+        let nonce_len = u64::try_from(N).map_err(|_| NonceError::InvalidConfiguration {
+            reason: "nonce length does not fit the derivation domain",
+        })?;
+        h.update(&nonce_len.to_le_bytes());
         h.update(&key_id.to_le_bytes());
         let mut iv_mask = [0u8; N];
         h.finalize_xof().fill(&mut iv_mask);
@@ -643,16 +660,13 @@ impl<const N: usize> NonceGenerator<N> {
             return Err(NonceError::CounterExhausted { limit: self.max_nonces });
         }
         let seq = self.next_counter;
-        self.next_counter = self.next_counter.saturating_add(1);
-
         let mut bytes = self.iv_mask;
-        let ctr = seq.to_be_bytes();
-        let tail_start = N.saturating_sub(8);
-        for (idx, &cb) in ctr.iter().enumerate() {
-            if let Some(slot) = bytes.get_mut(tail_start.saturating_add(idx)) {
-                *slot ^= cb;
-            }
+        // Construction proves N >= 8. Write the low byte last in wire order.
+        for (slot, cb) in bytes.iter_mut().rev().zip(seq.to_le_bytes()) {
+            *slot ^= cb;
         }
+        // seq < max_nonces, so this cannot wrap.
+        self.next_counter += 1;
         Ok(FreshNonce { bytes, sequence: seq })
     }
 }
@@ -767,7 +781,9 @@ mod tests {
 
         // 4. Both endpoints are inclusive, and a bad signature takes priority.
         for tick in [100, 200] {
-            assert!(gate.verify_and_mint::<Admin>(&admin_cred, tenant, tick).is_ok());
+            let proof = gate.verify_and_mint::<Admin>(&admin_cred, tenant, tick).expect("endpoint");
+            let receipt = delete_org(proof, org, tick).expect("endpoint deletion");
+            assert_eq!(receipt.deleted_at_tick, tick);
         }
         assert!(matches!(
             gate.verify_and_mint::<Admin>(&admin_cred, tenant, 99),
@@ -856,6 +872,8 @@ mod tests {
         let mut gen16 = NonceGenerator::<16>::new(7, [0x42u8; 32], 4).expect("gen16");
         let n12 = gen12.next_nonce().expect("n12");
         let n16 = gen16.next_nonce().expect("n16");
-        assert_ne!(n12.bytes.get(..4), n16.bytes.get(..4));
+        let bytes12 = n12.consume_bytes();
+        let bytes16 = n16.consume_bytes();
+        assert_ne!(bytes12.get(..4), bytes16.get(..4));
     }
 }

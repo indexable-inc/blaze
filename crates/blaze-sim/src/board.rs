@@ -1147,9 +1147,11 @@ impl<P: Page> Writer<P> {
     /// A short write can leave the previous check's fields in the block. Publish
     /// the fresh state only once the whole block has landed.
     pub fn begin(&mut self, check: u32, given_run: u32, declared: Declared) -> Result<(), BoardError> {
+        self.shape.check_counts()?;
         if check == 0 {
             return Err(BoardError::Bound { what: "a check (from 1)", value: 0, bound: 1 });
         }
+        capped("the given tapes a check runs", given_run, self.shape.given_tapes)?;
         let mut block = [0u8; PROGRESS];
         block[0] = STATE_WRITING;
         let field = |at: usize| at - PROGRESS_AT;
@@ -1166,6 +1168,9 @@ impl<P: Page> Writer<P> {
     /// Case `case` starts on `tail` after `prefix`, with `tally` the cases before it.
     pub fn start_case(&mut self, case: u32, tally: Tally, tail: TailWord, prefix: &[u64]) -> Result<(), BoardError> {
         self.shape.check_counts()?;
+        if case == 0 {
+            return Err(BoardError::Bound { what: "the running case (from 1)", value: 0, bound: 1 });
+        }
         let Ok(prefix_len) = capped("a case's prefix", prefix.len(), self.shape.record_cap) else {
             return Err(BoardError::GivenTooLong {
                 tape: case,

@@ -238,6 +238,9 @@ pub struct TvCertReport {
 /// Typed error returned by translation-validation certificate emission or contract lowering.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TvCertError {
+    WitnessMismatch,
+    MissingRegister { val_id: u32 },
+    AliasedLiveRegister { reg: u8 },
     InvalidFnName,
     InvalidExprId { id: TvExprId, count: usize },
     CyclicExprDag { id: TvExprId },
@@ -289,7 +292,10 @@ impl<'a, W: Write> BoundedWriter<'a, W> {
 
 impl<W: Write> Write for BoundedWriter<'_, W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let next = self.written.saturating_add(s.len());
+        let Some(next) = self.written.checked_add(s.len()) else {
+            self.overflowed = true;
+            return Err(fmt::Error);
+        };
         if next > self.max_bytes {
             self.overflowed = true;
             return Err(fmt::Error);
@@ -382,6 +388,15 @@ fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
 
 fn validate_certificate(cert: &TvCertificate<'_>) -> Result<(), TvCertError> {
     validate_fn_name(cert.fn_name)?;
+    for count in [
+        cert.before_air.exprs.len(), cert.after_air.exprs.len(),
+        cert.before_air.insts.len(), cert.after_air.insts.len(),
+        cert.aarch64_words.len(), cert.reg_map.len(), cert.live_in.len(),
+    ] {
+        if u32::try_from(count).is_err() {
+            return Err(TvCertError::BufferLimitExceeded { limit: u32::MAX as usize });
+        }
+    }
     if cert.ret_reg > MAX_AARCH64_GPR {
         return Err(TvCertError::InvalidRegister { reg: cert.ret_reg });
     }
@@ -397,6 +412,23 @@ fn validate_certificate(cert: &TvCertificate<'_>) -> Result<(), TvCertError> {
     }
     validate_block(&cert.before_air)?;
     validate_block(&cert.after_air)?;
+    let mut live_regs = [false; 31];
+    for &val_id in cert.live_in {
+        let entry = cert.reg_map.iter().find(|entry| entry.val_id == val_id)
+            .ok_or(TvCertError::MissingRegister { val_id })?;
+        let live = &mut live_regs[usize::from(entry.reg)];
+        if *live {
+            return Err(TvCertError::AliasedLiveRegister { reg: entry.reg });
+        }
+        *live = true;
+    }
+    for node in cert.after_air.exprs {
+        if let TvExprNode::Var(val_id) = *node {
+            if !cert.reg_map.iter().any(|entry| entry.val_id == val_id) {
+                return Err(TvCertError::MissingRegister { val_id });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1062,6 +1094,13 @@ pub fn lower_pred_to_assume_hints(
     witness: AssumeWitness,
     out: &mut [Option<AssumeHint>],
 ) -> Result<AssumeLowerReport, TvCertError> {
+    let expected = match scope {
+        AssumeScope::EntryRequires => witness.requires,
+        AssumeScope::PostCallEnsures => witness.ensures,
+    };
+    if expected != Some(ProofDigest::predicate(ir, pred)?) {
+        return Err(TvCertError::WitnessMismatch);
+    }
     let mut budget = StepBudget::new(ir.limits().max_steps);
     let mut stack = [(PredId(0), false); MAX_PRED_STACK];
     let mut sp: usize = 0;
@@ -1149,6 +1188,10 @@ pub fn lower_contract_to_assume_hints(
     witness: AssumeWitness,
     out: &mut [Option<AssumeHint>],
 ) -> Result<AssumeLowerReport, TvCertError> {
+    let signature = crate::proof_db::SpecDigest::from_ir_contract(ir, contract.requires, contract.ensures)?;
+    if witness.contract != Some(signature) {
+        return Err(TvCertError::WitnessMismatch);
+    }
     let req = lower_pred_to_assume_hints(
         ir,
         contract.requires,
@@ -1163,7 +1206,12 @@ pub fn lower_contract_to_assume_hints(
         witness,
         &mut out[req.emitted..],
     )?;
-    let steps_used = req.steps_used.saturating_add(ens.steps_used);
+    let limit = ir.limits().max_steps;
+    let steps_used = req.steps_used.checked_add(ens.steps_used)
+        .ok_or(TvCertError::StepBudgetExhausted { used: u32::MAX, limit })?;
+    if steps_used > limit {
+        return Err(TvCertError::StepBudgetExhausted { used: steps_used, limit });
+    }
     let skipped_non_atomic = req.skipped_non_atomic.checked_add(ens.skipped_non_atomic)
         .ok_or(TvCertError::StepBudgetExhausted { used: steps_used, limit: ir.limits().max_steps })?;
     Ok(AssumeLowerReport { emitted: req.emitted + ens.emitted, skipped_non_atomic, steps_used })
@@ -1202,7 +1250,8 @@ pub fn assume_hint_to_tv_inst(
         if *expr_len >= exprs_out.len() {
             return Err(TvCertError::ExprBufferTooSmall { limit: exprs_out.len() });
         }
-        let id = TvExprId(*expr_len as u32);
+        let id = TvExprId(u32::try_from(*expr_len)
+            .map_err(|_| TvCertError::ExprBufferTooSmall { limit: u32::MAX as usize })?);
         exprs_out[*expr_len] = node;
         *expr_len += 1;
         Ok(id)

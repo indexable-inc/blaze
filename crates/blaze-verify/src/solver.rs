@@ -63,6 +63,9 @@ impl ProofDigest {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct AssumeWitness {
     digest: ProofDigest,
+    pub(crate) contract: Option<SpecDigest>,
+    pub(crate) requires: Option<ProofDigest>,
+    pub(crate) ensures: Option<ProofDigest>,
 }
 
 impl AssumeWitness {
@@ -78,6 +81,7 @@ impl AssumeWitness {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VerifiedProof {
     digest: ProofDigest,
+    binding: Option<(SpecDigest, ProofDigest, ProofDigest)>,
     vc_count: u32,
     steps_used: u32,
     prune_stats: PruneStats,
@@ -91,7 +95,7 @@ impl VerifiedProof {
         steps_used: u32,
         prune_stats: PruneStats,
     ) -> VerifiedProof {
-        VerifiedProof { digest, vc_count, steps_used, prune_stats }
+        VerifiedProof { digest, binding: None, vc_count, steps_used, prune_stats }
     }
 
     /// Content-addressed BLAKE3 digest of the proved predicate(s).
@@ -121,7 +125,11 @@ impl VerifiedProof {
     /// Extracts a zero-cost [`AssumeWitness`] for downstream `Op::Assume` lowering.
     #[inline]
     pub const fn assume_witness(&self) -> AssumeWitness {
-        AssumeWitness { digest: self.digest }
+        let (contract, requires, ensures) = match self.binding {
+            Some((c, r, e)) => (Some(c), Some(r), Some(e)),
+            None => (None, None, None),
+        };
+        AssumeWitness { digest: self.digest, contract, requires, ensures }
     }
 }
 
@@ -409,7 +417,8 @@ pub fn verify_contract_with_specs<'id>(
         v.drop_with(*alloc.alloc());
     });
     let mut fuel = UnfoldFuel::Zero;
-    let verdict = discharge_vcs(ir, vcs, Some(contract), alloc, |ir, pred| {
+    let verdict = discharge_vcs(ir, vcs, Some(contract), limit, alloc, |ir, pred, remaining| {
+        let budget = ProveBudget { step_fuel: u64::from(remaining), ..budget };
         let result = prove_pred_with_specs(ir, pred, env, budget, alloc)?;
         let result = LinearGuard::new(result, |r: SpecVerdict<'id>| r.free(alloc));
         fuel = fuel.max(result.fuel);
@@ -454,8 +463,8 @@ pub fn verify_spec_def_termination<'id>(
         ir, def, env, limits.max_steps, alloc,
     )?;
     let budget = ProveBudget::from_limits(limits, budget.seed);
-    let verdict = discharge_vcs(ir, vcs, None, alloc, |ir, pred| {
-        let mut steps = StepBudget::new(limits.max_steps);
+    let verdict = discharge_vcs(ir, vcs, None, limits.max_steps, alloc, |ir, pred, remaining| {
+        let mut steps = StepBudget::new(remaining);
         let lowered = lower_ite_and_bool_terms(ir, pred, &mut steps, alloc)?;
         Ok(solve_pred(ir, lowered, budget, &mut steps, &mut 0, alloc, NoPlant).0)
     })?;
@@ -515,7 +524,8 @@ fn verify_contract_budgeted<'id>(
 ) -> Result<Verdict<'id>, VerifyError> {
     let max_steps = ir.limits().with_budget(budget).max_steps;
     let vcs = generate_vcs_budgeted(ir, contract, max_steps, alloc, plant, None)?;
-    discharge_vcs(ir, vcs, Some(contract), alloc, |ir, pred| {
+    discharge_vcs(ir, vcs, Some(contract), max_steps, alloc, |ir, pred, remaining| {
+        let budget = ProveBudget { step_fuel: u64::from(remaining), ..budget };
         Ok(prove_pred_budgeted(ir, pred, budget, alloc, plant).0)
     })
 }
@@ -524,19 +534,30 @@ fn discharge_vcs<'id>(
     ir: &mut VerifyIr<'id>,
     vcs: VcSet<'id>,
     contract: Option<&FnContract>,
+    limit: u32,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
-    mut prove: impl FnMut(&mut VerifyIr<'id>, PredId) -> Result<Verdict<'id>, VerifyError>,
+    mut prove: impl FnMut(&mut VerifyIr<'id>, PredId, u32) -> Result<Verdict<'id>, VerifyError>,
 ) -> Result<Verdict<'id>, VerifyError> {
     let vcs_guard = LinearGuard::new(vcs, move |v: VcSet<'id>| v.free(alloc));
 
     let mut total_steps = vcs_guard.steps_used();
     let mut total_prune = PruneStats::ZERO;
-    let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
-    if let Some(contract) = contract {
+    let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-verify v2 VC discharge");
+    let binding = if let Some(contract) = contract {
+        let signature = SpecDigest::from_ir_contract(ir, contract.requires, contract.ensures)?;
+        hasher.update(b"contract");
+        hasher.update(signature.as_bytes());
+        hasher.update(&contract.name_len.to_le_bytes());
         hasher.update(ir.name_str(contract.name_offset, contract.name_len).as_bytes());
+        Some((
+            signature,
+            ProofDigest::predicate(ir, contract.requires)?,
+            ProofDigest::predicate(ir, contract.ensures)?,
+        ))
     } else {
         hasher.update(b"spec-termination");
-    }
+        None
+    };
     let obs = vcs_guard.obligations();
     let obligation_count = u32::try_from(obs.len()).map_err(|_| VerifyError::TooManyVcs {
         count: u32::MAX, limit: ir.limits().max_vcs,
@@ -558,10 +579,14 @@ fn discharge_vcs<'id>(
 
     for slice_obs in slices {
         for &ob in slice_obs {
-            let v = prove(ir, ob.pred)?;
+            let remaining = limit.checked_sub(total_steps)
+                .ok_or(VerifyError::StepBudgetExhausted { used: total_steps, limit })?;
+            let v = prove(ir, ob.pred, remaining)?;
             match v {
                 Verdict::Proved(proof) => {
-                    total_steps = total_steps.saturating_add(proof.steps_used());
+                    total_steps = total_steps.checked_add(proof.steps_used())
+                        .filter(|&used| used <= limit)
+                        .ok_or(VerifyError::StepBudgetExhausted { used: total_steps, limit })?;
                     total_prune = total_prune.add(proof.prune_stats());
                     hasher.update(proof.digest().as_bytes());
                 }
@@ -600,7 +625,9 @@ fn discharge_vcs<'id>(
     }
 
     let digest = ProofDigest(hasher.finalize());
-    Ok(Verdict::Proved(VerifiedProof::mint(digest, obligation_count, total_steps, total_prune)))
+    let mut proof = VerifiedProof::mint(digest, obligation_count, total_steps, total_prune);
+    proof.binding = binding;
+    Ok(Verdict::Proved(proof))
 }
 
 /// Proves a single predicate `pred` valid for ALL assignments within variable sorts.

@@ -143,6 +143,7 @@ impl Runtime {
         let me = self.tick();
         let clock = self.threads[me].clock;
         let lock = self.lock_mut(obj);
+        assert_eq!(lock.holder, Some(me as u8), "blaze-check: mutex released by a non-owner");
         lock.holder = None;
         lock.sync.join(&clock);
         self.wake(Wait::Object(obj));
@@ -173,7 +174,11 @@ impl Runtime {
                 lock.writer = Some(me as u8);
                 lock.sync.join(&lock.released_reads);
             }
-            false => lock.readers[me] += 1,
+            false => {
+                lock.readers[me] = lock.readers[me]
+                    .checked_add(1)
+                    .expect("blaze-check: read guard count exhausted");
+            }
         }
         let sync = lock.sync;
         self.threads[me].clock.join(&sync);
@@ -190,11 +195,14 @@ impl Runtime {
         let lock = self.rw_mut(obj);
         match write {
             true => {
+                assert_eq!(lock.writer, Some(me as u8), "blaze-check: write guard without owner");
                 lock.writer = None;
                 lock.sync = clock;
             }
             false => {
-                lock.readers[me] -= 1;
+                lock.readers[me] = lock.readers[me]
+                    .checked_sub(1)
+                    .expect("blaze-check: read guard without owner");
                 lock.released_reads.join(&clock);
             }
         }

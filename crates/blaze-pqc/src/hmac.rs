@@ -30,23 +30,24 @@ macro_rules! hmac_key {
             /// Derive the inner and outer key pads from `key` (RFC 2104 §2).
             #[must_use]
             pub fn new(key: &[u8]) -> Self {
-                let mut block = [0u8; $block];
+                // Normalize directly in Drop-protected storage.
+                let mut pads = Self { ipad: [0; $block], opad: [0x5c; $block] };
                 if key.len() > $block {
                     let mut digest = $digest(key);
-                    if let Some(dst) = block.get_mut(..$tag) {
-                        dst.copy_from_slice(&digest);
+                    for (dst, &byte) in pads.ipad.iter_mut().zip(digest.iter()) {
+                        *dst = byte;
                     }
                     zeroize_bytes(&mut digest);
-                } else if let Some(dst) = block.get_mut(..key.len()) {
-                    dst.copy_from_slice(key);
+                } else {
+                    for (dst, &byte) in pads.ipad.iter_mut().zip(key.iter()) {
+                        *dst = byte;
+                    }
                 }
 
-                let mut pads = Self { ipad: [0x36; $block], opad: [0x5c; $block] };
-                for ((ip, op), &kb) in pads.ipad.iter_mut().zip(pads.opad.iter_mut()).zip(block.iter()) {
-                    *ip ^= kb;
-                    *op ^= kb;
+                for (ip, op) in pads.ipad.iter_mut().zip(pads.opad.iter_mut()) {
+                    *op ^= *ip;
+                    *ip ^= 0x36;
                 }
-                zeroize_bytes(&mut block);
 
                 pads
             }

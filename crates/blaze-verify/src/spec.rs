@@ -8,7 +8,7 @@ use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, LinearGuard, Vec as OwnVec};
 
 use crate::ir::{
-    Expr, ExprId, FuncSymId, IntSort, PredId, StepBudget, VarId, VerifyError,
+    Expr, ExprId, FuncSymId, IntSort, PredId, ProveBudget, StepBudget, VarId, VerifyError,
     VerifyIr, pool_slice,
 };
 use crate::proof_db::SpecDigest;
@@ -158,17 +158,18 @@ impl<'id> SpecEnv<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<(), VerifyError> {
         let mut steps = StepBudget::new(ir.limits().max_steps);
-        self.check_no_mutual_recursion_budgeted(ir, &mut steps, alloc)
+        self.check_no_mutual_recursion_budgeted(ir, self.specs.as_slice(), &mut steps, alloc)
     }
 
     pub(crate) fn check_no_mutual_recursion_budgeted(
         &self,
         ir: &VerifyIr<'id>,
+        roots: &[SpecDef],
         steps: &mut StepBudget,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<(), VerifyError> {
         let mut walk = Walk::new(*alloc.alloc());
-        for &root in self.specs.as_slice() {
+        for &root in roots {
             if !walk.seen.contains(&(root.symbol, None)) {
                 walk.enter(root)?;
                 while let Some((caller, call)) = walk.next(ir, steps)? {
@@ -389,6 +390,7 @@ pub fn instantiate_spec_definitions<'id>(
     let mut walk = Walk::new(scratch);
     let mut prefixes = BTreeMap::new_in(scratch);
     let mut calls = BTreeSet::new_in(scratch);
+    let mut checked = BTreeSet::new_in(scratch);
     let mut digests = BTreeSet::new_in(scratch);
     let mut hypotheses = OwnVec::new_in(scratch);
     walk.push(fuel, Some(Node::Pred(pred)))?;
@@ -403,6 +405,22 @@ pub fn instantiate_spec_definitions<'id>(
                         }
                     }
                     Some(next) => {
+                        // Public callers can construct an environment without the
+                        // module driver's termination pass. Even one equation
+                        // f(x) = 1 + f(x) would make every goal provable.
+                        if checked.try_insert(call.func).map_err(|_| VerifyError::AllocFailure)? {
+                            let mut limits = ir.limits();
+                            limits.max_steps = limits.max_steps.min(steps.limit() - steps.used());
+                            let termination = crate::solver::verify_spec_def_termination(
+                                ir, def, env, ProveBudget::from_limits(limits, 0), alloc,
+                            )?;
+                            let cost = termination.verdict.proof().map(|proof| proof.steps_used());
+                            termination.free(alloc);
+                            let cost = cost.ok_or(VerifyError::InvalidSpecDef { func: call.func })?;
+                            steps.charge(cost).map_err(|(used, limit)| {
+                                VerifyError::StepBudgetExhausted { used, limit }
+                            })?;
+                        }
                         let body = substitute_expr(
                             ir, def.body, env.spec_params(def), call.start, call.len, steps, alloc,
                         )?;

@@ -205,16 +205,14 @@ fn hash_t_l<const L: usize>(pk_seed: &[u8; N], adrs: &Adrs, blocks: &[[u8; N]; L
 // WOTS+ (FIPS 205 Algorithms 4–8)
 // ---------------------------------------------------------------------------
 
-fn chain(x: [u8; N], start: u32, steps: u32, pk_seed: &[u8; N], adrs: &mut Adrs) -> [u8; N] {
-    let mut tmp = x;
+fn chain(x: &mut [u8; N], start: u32, steps: u32, pk_seed: &[u8; N], adrs: &mut Adrs) {
     let mut j = start;
     let end = start + steps;
     while j < end {
         adrs.set_hash_address(j);
-        tmp = hash_f(pk_seed, adrs, &tmp);
+        *x = hash_f(pk_seed, adrs, x);
         j += 1;
     }
-    tmp
 }
 
 /// Convert 16-byte message digest into 35 base-16 digits (32 message nibbles + 3 checksum nibbles).
@@ -252,7 +250,8 @@ fn wots_pk_gen(sk_seed: &[u8; N], pk_seed: &[u8; N], adrs: &mut Adrs) -> [u8; N]
         sk_adrs.set_chain_address(chain_idx);
         let mut sk = hash_f(pk_seed, &sk_adrs, sk_seed);
         adrs.set_chain_address(chain_idx);
-        *slot = chain(sk, 0, 15, pk_seed, adrs);
+        chain(&mut sk, 0, 15, pk_seed, adrs);
+        *slot = sk;
         zeroize_bytes(&mut sk);
     }
 
@@ -275,11 +274,11 @@ fn wots_sign(msg: &[u8; N], sk_seed: &[u8; N], pk_seed: &[u8; N], adrs: &mut Adr
         sk_adrs.set_chain_address(chain_idx);
         let mut sk = hash_f(pk_seed, &sk_adrs, sk_seed);
         adrs.set_chain_address(chain_idx);
-        let sig_i = chain(sk, 0, d, pk_seed, adrs);
-        zeroize_bytes(&mut sk);
+        chain(&mut sk, 0, d, pk_seed, adrs);
         if let Some(dst) = out.get_mut(i * N..(i + 1) * N) {
-            dst.copy_from_slice(&sig_i);
+            dst.copy_from_slice(&sk);
         }
+        zeroize_bytes(&mut sk);
     }
 }
 
@@ -292,11 +291,10 @@ fn wots_pk_from_sig(sig: &[u8], msg: &[u8; N], pk_seed: &[u8; N], adrs: &mut Adr
     for (i, (&d, slot)) in digits.iter().zip(tmp.iter_mut()).enumerate() {
         let chain_idx = u32::try_from(i).unwrap_or(0);
         adrs.set_chain_address(chain_idx);
-        let mut sig_i = [0u8; N];
         if let Some(src) = sig.get(i * N..(i + 1) * N) {
-            sig_i.copy_from_slice(src);
+            slot.copy_from_slice(src);
         }
-        *slot = chain(sig_i, d, 15 - d, pk_seed, adrs);
+        chain(slot, d, 15 - d, pk_seed, adrs);
     }
 
     let mut pk_adrs = *adrs;
@@ -625,7 +623,7 @@ fn split_digest(digest: &[u8; M_BYTES]) -> ([u8; 21], u64, u32) {
 }
 
 #[inline]
-const fn low_9_bits(x: u64) -> u32 {
+fn low_9_bits(x: u64) -> u32 {
     let [b0, b1, ..] = x.to_le_bytes();
     u32::from(u16::from_le_bytes([b0, b1])) & LEAF_MASK_9
 }
@@ -635,9 +633,15 @@ const fn low_9_bits(x: u64) -> u32 {
 // ---------------------------------------------------------------------------
 
 /// FIPS 205 `SLH-DSA-SHAKE-128s` public key (`32` bytes: `PK.seed || PK.root`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct SlhDsaShake128sPublicKey {
     bytes: [u8; SLH_DSA_SHAKE_128S_PK_LEN],
+}
+
+impl PartialEq for SlhDsaShake128sPublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
 }
 
 impl SlhDsaShake128sPublicKey {
@@ -646,10 +650,9 @@ impl SlhDsaShake128sPublicKey {
     fn parts(&self) -> ([u8; N], [u8; N]) {
         let mut pk_seed = [0u8; N];
         let mut pk_root = [0u8; N];
-        if let Some((a, b)) = self.bytes.split_at_checked(N) {
-            pk_seed.copy_from_slice(a);
-            pk_root.copy_from_slice(b);
-        }
+        let (a, b) = self.bytes.split_at(N);
+        pk_seed.copy_from_slice(a);
+        pk_root.copy_from_slice(b);
         (pk_seed, pk_root)
     }
 
@@ -757,6 +760,7 @@ impl SlhDsaShake128sSecretKey {
         }
 
         let r = prf_msg(&sk_prf, opt_rand.as_ref().unwrap_or(&pk_seed), ctx_len, ctx, msg);
+        zeroize_bytes(&mut sk_prf);
         if let Some(rand) = opt_rand.as_mut() {
             zeroize_bytes(rand);
         }
@@ -793,7 +797,6 @@ impl SlhDsaShake128sSecretKey {
         }
 
         zeroize_bytes(&mut sk_seed);
-        zeroize_bytes(&mut sk_prf);
 
         Ok(SlhDsaShake128sSignature { bytes: sig })
     }
@@ -823,21 +826,23 @@ impl SlhDsaShake128sKeyPair {
     #[must_use]
     pub fn generate(mut seed: [u8; SLH_DSA_SHAKE_128S_SEED_LEN]) -> Self {
         let mut sk_seed = [0u8; N];
-        let mut sk_prf = [0u8; N];
         let mut pk_seed = [0u8; N];
         if let Some(s) = seed.get(0..N) {
             sk_seed.copy_from_slice(s);
         }
-        if let Some(s) = seed.get(N..2 * N) {
-            sk_prf.copy_from_slice(s);
-        }
         if let Some(s) = seed.get(2 * N..3 * N) {
             pk_seed.copy_from_slice(s);
         }
+        let mut sk = SlhDsaShake128sSecretKey { bytes: [0u8; SLH_DSA_SHAKE_128S_SK_LEN] };
+        if let Some(dst) = sk.bytes.get_mut(..SLH_DSA_SHAKE_128S_SEED_LEN) {
+            dst.copy_from_slice(&seed);
+        }
+        zeroize_bytes(&mut seed);
 
         let mut top_adrs = Adrs::new();
         top_adrs.set_layer_address(u32::try_from(D - 1).unwrap_or(0));
         let pk_root = xmss_treehash(&sk_seed, &pk_seed, top_adrs, None, None);
+        zeroize_bytes(&mut sk_seed);
 
         let mut pk_bytes = [0u8; SLH_DSA_SHAKE_128S_PK_LEN];
         if let Some(s) = pk_bytes.get_mut(0..N) {
@@ -847,25 +852,11 @@ impl SlhDsaShake128sKeyPair {
             s.copy_from_slice(&pk_root);
         }
 
-        let mut sk_bytes = [0u8; SLH_DSA_SHAKE_128S_SK_LEN];
-        if let Some(s) = sk_bytes.get_mut(0..N) {
-            s.copy_from_slice(&sk_seed);
-        }
-        if let Some(s) = sk_bytes.get_mut(N..2 * N) {
-            s.copy_from_slice(&sk_prf);
-        }
-        if let Some(s) = sk_bytes.get_mut(2 * N..4 * N) {
-            s.copy_from_slice(&pk_bytes);
+        if let Some(dst) = sk.bytes.get_mut(SLH_DSA_SHAKE_128S_SEED_LEN..) {
+            dst.copy_from_slice(&pk_root);
         }
 
-        zeroize_bytes(&mut seed);
-        zeroize_bytes(&mut sk_seed);
-        zeroize_bytes(&mut sk_prf);
-
-        Self {
-            pk: SlhDsaShake128sPublicKey { bytes: pk_bytes },
-            sk: SlhDsaShake128sSecretKey { bytes: sk_bytes },
-        }
+        Self { pk: SlhDsaShake128sPublicKey { bytes: pk_bytes }, sk }
     }
 
     /// Borrow the 32-byte public key.

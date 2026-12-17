@@ -815,6 +815,12 @@ impl<T> From<*mut T> for AtomicPtr<T> {
 
 impl<T> fmt::Debug for AtomicPtr<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.load(Relaxed), f)
+        let ptr = self.load(Relaxed);
+        if rt::in_model() {
+            // Keep the modeled load, but leave host addresses out of replay reports.
+            f.write_str(if ptr.is_null() { "null" } else { "non-null" })
+        } else {
+            fmt::Debug::fmt(&ptr, f)
+        }
     }
 }

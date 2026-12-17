@@ -283,6 +283,7 @@ impl<A: Allocator> ShrinkerIn<A> {
             self.waiting,
             "blaze-sim: `ShrinkerIn::ran` with no candidate proposed: `next` proposes the case `ran` takes"
         );
+        record.check_prefix(&self.candidate);
         self.waiting = false;
         self.runs += 1;
         record.values_in(&mut self.values);

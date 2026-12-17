@@ -262,7 +262,7 @@ pub enum TerminationError {
         /// Second function in the SCC (or call edge arity mismatch).
         func_b: FuncId,
     },
-    /// A `MeasureDomain::Nat` strict decrease was claimed without proving non-negativity (`>= 0`).
+    /// A natural measure comparison lacks a non-negativity proof (`>= 0`).
     UnguardedNatMeasure {
         /// Calling function.
         caller: FuncId,
@@ -307,12 +307,14 @@ pub struct TerminationReport {
 ///
 /// The producer must include every call site (including nested calls) and every possible
 /// indirect target. Relations and guards are proof inputs supplied by the producer.
+/// A rejected insertion invalidates the graph so a truncated prefix cannot be certified.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermGraph {
     funcs: [FuncTermDecl; MAX_TERM_FUNCS],
     func_count: usize,
     calls: [CallEdgeSpec; MAX_TERM_CALLS],
     call_count: usize,
+    insertion_error: Option<TerminationError>,
 }
 
 impl TermGraph {
@@ -324,15 +326,22 @@ impl TermGraph {
             func_count: 0,
             calls: [CallEdgeSpec::EMPTY; MAX_TERM_CALLS],
             call_count: 0,
+            insertion_error: None,
         }
     }
 
     /// Registers a function declaration.
     pub fn add_func(&mut self, decl: FuncTermDecl) -> Result<(), TerminationError> {
+        if let Some(error) = self.insertion_error {
+            return Err(error);
+        }
         if self.find_func_idx(decl.id).is_some() {
-            return Err(TerminationError::DuplicateFuncId { func_id: decl.id });
+            let error = TerminationError::DuplicateFuncId { func_id: decl.id };
+            self.insertion_error = Some(error);
+            return Err(error);
         }
         if self.func_count >= MAX_TERM_FUNCS {
+            self.insertion_error = Some(TerminationError::CapacityExceeded);
             return Err(TerminationError::CapacityExceeded);
         }
         self.funcs[self.func_count] = decl;
@@ -342,7 +351,11 @@ impl TermGraph {
 
     /// Registers a call edge between two functions.
     pub fn add_call(&mut self, edge: CallEdgeSpec) -> Result<(), TerminationError> {
+        if let Some(error) = self.insertion_error {
+            return Err(error);
+        }
         if self.call_count >= MAX_TERM_CALLS {
+            self.insertion_error = Some(TerminationError::CapacityExceeded);
             return Err(TerminationError::CapacityExceeded);
         }
         self.calls[self.call_count] = edge;
@@ -389,6 +402,9 @@ fn transitive_closure(mut reach: [u64; MAX_TERM_FUNCS], n: usize) -> [u64; MAX_T
 ///   lexicographically over a well-founded `decreases(...)` measure.
 #[must_use = "termination check results must be inspected"]
 pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, TerminationError> {
+    if let Some(error) = graph.insertion_error {
+        return Err(error);
+    }
     let n = graph.func_count;
     let mut total_fns_checked = 0usize;
     let mut skipped_runtime_fns = 0usize;
@@ -497,20 +513,19 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
                     if component >= edge.arity() {
                         return Err(TerminationError::NonDecreasingCycle { func_id: edge.caller });
                     }
+                    if edge.rels[component] != MeasureRel::Unknown
+                        && graph.funcs[src].decreases.domains[component] == MeasureDomain::Nat
+                        && !edge.guarded[component]
+                    {
+                        return Err(TerminationError::UnguardedNatMeasure {
+                            caller: edge.caller,
+                            callee: edge.callee,
+                            component: u8::try_from(component)
+                                .map_err(|_| TerminationError::CapacityExceeded)?,
+                        });
+                    }
                     match edge.rels[component] {
-                        MeasureRel::StrictLt => {
-                            if graph.funcs[src].decreases.domains[component] == MeasureDomain::Nat
-                                && !edge.guarded[component]
-                            {
-                                return Err(TerminationError::UnguardedNatMeasure {
-                                    caller: edge.caller,
-                                    callee: edge.callee,
-                                    component: u8::try_from(component)
-                                        .map_err(|_| TerminationError::CapacityExceeded)?,
-                                });
-                            }
-                            endpoints[idx] = None;
-                        }
+                        MeasureRel::StrictLt => endpoints[idx] = None,
                         MeasureRel::Leq => weak[src] |= 1u64 << dst,
                         MeasureRel::Unknown => {
                             return Err(TerminationError::NonDecreasingCycle { func_id: edge.caller });

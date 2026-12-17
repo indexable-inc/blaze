@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use blaze_ed25519::sha512::{self, Sha384, Sha512};
+use blaze_ed25519::sha512::{Sha384, Sha512};
 use blaze_sha256::Sha256;
 
 use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes, zeroize_u64};
@@ -31,43 +31,37 @@ struct BigUint {
     len: usize,
 }
 
+// Own the wipe here so failed parses and all CRT temporaries are covered.
+impl Drop for BigUint {
+    fn drop(&mut self) {
+        zeroize_u64(&mut self.limbs);
+    }
+}
+
 impl BigUint {
     const fn zero(len: usize) -> Self {
         Self { limbs: [0u64; MAX_LIMBS], len }
     }
 
-    fn zeroize(&mut self) {
-        zeroize_u64(&mut self.limbs);
-        self.len = 0;
-    }
-
     fn from_be_bytes(bytes: &[u8]) -> Option<Self> {
-        let mut first_nz = 0usize;
-        while first_nz < bytes.len() && bytes[first_nz] == 0 {
-            first_nz += 1;
-        }
-        let sig = &bytes[first_nz..];
-        if sig.len() > MAX_RSA_BYTES {
+        if bytes.is_empty() || bytes.len() > MAX_RSA_BYTES {
             return None;
         }
-        if sig.is_empty() {
-            return Some(Self::zero(1));
-        }
-        let len = sig.len().div_ceil(8);
-        let mut limbs = [0u64; MAX_LIMBS];
+        let len = bytes.len().div_ceil(8);
+        let mut num = Self::zero(len);
         let mut idx = 0usize;
-        let mut end = sig.len();
+        let mut end = bytes.len();
         while end > 0 {
             let start = end.saturating_sub(8);
             let mut val = 0u64;
-            for &b in &sig[start..end] {
+            for &b in &bytes[start..end] {
                 val = (val << 8) | u64::from(b);
             }
-            limbs[idx] = val;
+            num.limbs[idx] = val;
             idx += 1;
             end = start;
         }
-        Some(Self { limbs, len })
+        Some(num)
     }
 
     fn bit_len(&self) -> usize {
@@ -86,32 +80,28 @@ impl BigUint {
         self.len > 0 && (self.limbs[0] & 1) == 1
     }
 
-    fn is_zero(&self) -> bool {
-        self.limbs[..self.len].iter().all(|&w| w == 0)
-    }
-
-    fn cmp_fixed(&self, other: &Self, n: usize) -> core::cmp::Ordering {
-        let mut i = n;
-        while i > 0 {
-            i -= 1;
-            let a = if i < self.len { self.limbs[i] } else { 0 };
-            let b = if i < other.len { other.limbs[i] } else { 0 };
-            if a != b {
-                return a.cmp(&b);
-            }
+    fn ct_eq(&self, other: &Self) -> Choice {
+        let mut diff = 0u64;
+        for i in 0..self.len.max(other.len) {
+            diff |= core::hint::black_box(self.limbs[i] ^ other.limbs[i]);
         }
-        core::cmp::Ordering::Equal
+        Choice::from_u64_eq(diff, 0)
     }
 
     fn lt(&self, other: &Self) -> bool {
-        let n = self.len.max(other.len);
-        self.cmp_fixed(other, n) == core::cmp::Ordering::Less
+        let mut borrow = 0u64;
+        for i in 0..self.len.max(other.len) {
+            let (d, b1) = self.limbs[i].overflowing_sub(other.limbs[i]);
+            let (_, b2) = d.overflowing_sub(borrow);
+            borrow = u64::from(b1) | u64::from(b2);
+        }
+        Choice::from_u64_nz(borrow).declassify_bool()
     }
 
     /// Encode into `out` big-endian; returns `false` if value exceeds `out.len()` bytes.
     fn to_be_bytes_padded(&self, out: &mut [u8]) -> bool {
         let bl = self.bit_len();
-        if bl > out.len() * 8 {
+        if bl.div_ceil(8) > out.len() {
             return false;
         }
         out.fill(0);
@@ -135,6 +125,12 @@ struct MontCtx {
     n0_inv: u64,
     r: BigUint,
     r2: BigUint,
+}
+
+impl Drop for MontCtx {
+    fn drop(&mut self) {
+        zeroize_u64(core::slice::from_mut(&mut self.n0_inv));
+    }
 }
 
 impl MontCtx {
@@ -183,14 +179,6 @@ impl MontCtx {
         Some(ctx)
     }
 
-    fn zeroize(&mut self) {
-        self.m.zeroize();
-        self.r.zeroize();
-        self.r2.zeroize();
-        self.n0_inv = 0;
-        self.n = 0;
-    }
-
     fn ct_cond_sub_raw(a: &mut BigUint, extra_carry: u64, m: &BigUint, n: usize) {
         let mut diff = [0u64; MAX_LIMBS];
         let mut borrow = 0u64;
@@ -204,6 +192,7 @@ impl MontCtx {
         for i in 0..n {
             a.limbs[i] = do_sub.select_u64(diff[i], a.limbs[i]);
         }
+        zeroize_u64(&mut diff[..n]);
     }
 
     fn add_mod_raw(a: &BigUint, b: &BigUint, m: &BigUint, n: usize) -> BigUint {
@@ -237,6 +226,7 @@ impl MontCtx {
             out.limbs[i] = u128_lo(sum);
             carry = u128_hi(sum);
         }
+        zeroize_u64(&mut diff[..n]);
         out
     }
 
@@ -317,21 +307,20 @@ impl MontCtx {
         self.mont_mul(&acc, &one)
     }
 
-    /// Reduce `x` (possibly larger than `m`, up to `2 * m.bit_len()`) modulo `m`.
-    fn reduce_wide(&self, x: &BigUint) -> BigUint {
-        let mut rem = BigUint::zero(self.n);
-        let bits = x.bit_len();
-        let mut i = bits;
+    /// Binary reduction also works for the even moduli p-1 and q-1.
+    fn reduce_wide(x: &BigUint, modulus: &BigUint) -> BigUint {
+        let mut rem = BigUint::zero(modulus.len);
+        let mut i = x.len * 64;
         while i > 0 {
             i -= 1;
             let in_bit = (x.limbs[i >> 6] >> (i & 63)) & 1;
             let mut carry = in_bit;
-            for j in 0..self.n {
+            for j in 0..modulus.len {
                 let next_carry = rem.limbs[j] >> 63;
                 rem.limbs[j] = (rem.limbs[j] << 1) | carry;
                 carry = next_carry;
             }
-            Self::ct_cond_sub_raw(&mut rem, carry, &self.m, self.n);
+            Self::ct_cond_sub_raw(&mut rem, carry, modulus, modulus.len);
         }
         rem
     }
@@ -353,12 +342,11 @@ fn mul_add_wide(a: &BigUint, b: &BigUint, add: &BigUint, out_len: usize) -> BigU
                 carry = u128_hi(prod);
             }
         }
-        let mut pos = i + b.len;
-        while carry != 0 && pos < out_len {
-            let sum = u128::from(out.limbs[pos]) + u128::from(carry);
-            out.limbs[pos] = u128_lo(sum);
-            carry = u128_hi(sum);
-            pos += 1;
+        // No earlier row reached this limb. The product fits by the
+        // factor width bound at import and h*q + m2 < p*q at signing.
+        let pos = i + b.len;
+        if pos < out_len {
+            out.limbs[pos] = carry;
         }
     }
     let mut carry = 0u64;
@@ -417,8 +405,9 @@ impl RsaHash {
                 for &p in parts {
                     h.update(p);
                 }
-                let d = h.finish();
+                let mut d = h.finish();
                 out[..32].copy_from_slice(&d);
+                zeroize_bytes(&mut d);
                 32
             }
             Self::Sha384 => {
@@ -426,8 +415,9 @@ impl RsaHash {
                 for &p in parts {
                     h.update(p);
                 }
-                let d = h.finalize();
+                let mut d = h.finalize();
                 out[..48].copy_from_slice(&d);
+                zeroize_bytes(&mut d);
                 48
             }
             Self::Sha512 => {
@@ -435,8 +425,9 @@ impl RsaHash {
                 for &p in parts {
                     h.update(p);
                 }
-                let d = h.finalize();
+                let mut d = h.finalize();
                 out[..64].copy_from_slice(&d);
+                zeroize_bytes(&mut d);
                 64
             }
         }
@@ -457,6 +448,7 @@ impl RsaHash {
             offset += take;
             counter = counter.wrapping_add(1);
         }
+        zeroize_bytes(&mut digest);
     }
 }
 
@@ -540,6 +532,7 @@ impl RsaPublicKey {
         let h_len = hash.hash_parts(&[message], &mut digest);
         let t_len = prefix.len() + h_len;
         if self.mod_bytes < t_len + 11 {
+            zeroize_bytes(&mut digest);
             return false;
         }
         let ps_len = self.mod_bytes - t_len - 3;
@@ -552,8 +545,12 @@ impl RsaPublicKey {
         exp_slice[2 + ps_len] = 0x00;
         exp_slice[3 + ps_len..3 + ps_len + prefix.len()].copy_from_slice(prefix);
         exp_slice[3 + ps_len + prefix.len()..].copy_from_slice(&digest[..h_len]);
+        zeroize_bytes(&mut digest);
 
-        ct_eq_bytes(em_slice, exp_slice).declassify_bool()
+        let valid = ct_eq_bytes(em_slice, exp_slice);
+        zeroize_bytes(exp_slice);
+        zeroize_bytes(em_slice);
+        valid.declassify_bool()
     }
 
     fn verify_pss(&self, hash: RsaHash, message: &[u8], signature: &[u8]) -> bool {
@@ -581,16 +578,12 @@ impl RsaPublicKey {
         if !m.to_be_bytes_padded(em_slice) {
             return false;
         }
-        if em_slice[em_len - 1] != 0xbc {
-            return false;
-        }
+        let trailer = Choice::from_u8_eq(em_slice[em_len - 1], 0xbc);
 
         let db_len = em_len - h_len - 1;
         let unused_bits = 8 * em_len - em_bits;
         let top_mask = 0xffu8 >> unused_bits;
-        if (em_slice[0] & !top_mask) != 0 {
-            return false;
-        }
+        let high_bits = Choice::from_u8_eq(em_slice[0] & !top_mask, 0);
 
         let mut db = [0u8; MAX_RSA_BYTES];
         let db_slice = &mut db[..db_len];
@@ -600,13 +593,9 @@ impl RsaPublicKey {
         db_slice[0] &= top_mask;
 
         let ps_len = em_len - h_len - s_len - 2;
-        for &b in &db_slice[..ps_len] {
-            if b != 0x00 {
-                return false;
-            }
-        }
-        if db_slice[ps_len] != 0x01 {
-            return false;
+        let mut padding = Choice::from_u8_eq(db_slice[ps_len], 1);
+        for &byte in &db_slice[..ps_len] {
+            padding = padding.and(Choice::from_u8_eq(byte, 0));
         }
         let salt = &db_slice[ps_len + 1..];
 
@@ -615,7 +604,12 @@ impl RsaPublicKey {
         let mut h_prime = [0u8; 64];
         let _ = hash.hash_parts(&[&[0u8; 8], &m_hash[..h_len], salt], &mut h_prime);
 
-        ct_eq_bytes(&h_prime[..h_len], h).declassify_bool()
+        let valid = trailer.and(high_bits).and(padding).and(ct_eq_bytes(&h_prime[..h_len], h));
+        zeroize_bytes(&mut m_hash);
+        zeroize_bytes(&mut h_prime);
+        zeroize_bytes(db_slice);
+        zeroize_bytes(em_slice);
+        valid.declassify_bool()
     }
 }
 
@@ -673,16 +667,6 @@ pub struct RsaSigningKey {
     pub_key_der_len: usize,
 }
 
-impl Drop for RsaSigningKey {
-    fn drop(&mut self) {
-        self.p_mont.zeroize();
-        self.q_mont.zeroize();
-        self.dp.zeroize();
-        self.dq.zeroize();
-        self.qinv.zeroize();
-    }
-}
-
 redacted_debug!(RsaSigningKey);
 
 impl RsaSigningKey {
@@ -698,7 +682,7 @@ impl RsaSigningKey {
         }
         let (n_bytes, rest) = read_der_uint_bytes::<3>(rest).ok_or(InvalidRsaKey)?;
         let (e_bytes, rest) = read_der_uint_bytes::<3>(rest).ok_or(InvalidRsaKey)?;
-        let (_d, rest) = read_der_biguint(rest).ok_or(InvalidRsaKey)?;
+        let (d, rest) = read_der_biguint(rest).ok_or(InvalidRsaKey)?;
         let (p, rest) = read_der_biguint(rest).ok_or(InvalidRsaKey)?;
         let (q, rest) = read_der_biguint(rest).ok_or(InvalidRsaKey)?;
         let (dp, rest) = read_der_biguint(rest).ok_or(InvalidRsaKey)?;
@@ -720,13 +704,35 @@ impl RsaSigningKey {
         if !p.is_odd() || !q.is_odd() || p.len > MAX_LIMBS / 2 || q.len > MAX_LIMBS / 2 {
             return Err(InvalidRsaKey);
         }
-        if !dp.lt(&p) || !dq.lt(&q) || !qinv.lt(&p) || dp.is_zero() || dq.is_zero() {
+        if !d.is_odd() || !d.lt(&n) || !qinv.lt(&p) {
             return Err(InvalidRsaKey);
         }
 
-        // Verify p * q == n so malformed private keys are rejected up front.
-        let pq = mul_add_wide(&p, &q, &BigUint::zero(1), n.len);
-        if pq.cmp_fixed(&n, n.len) != core::cmp::Ordering::Equal {
+        // Compare the entire product, including limbs above n's encoded width.
+        let zero = BigUint::zero(1);
+        let pq = mul_add_wide(&p, &q, &zero, p.len + q.len);
+        if !pq.ct_eq(&n).declassify_bool() {
+            return Err(InvalidRsaKey);
+        }
+
+        let mut one = BigUint::zero(1);
+        one.limbs[0] = 1;
+        for (factor, exponent) in [(&p, &dp), (&q, &dq)] {
+            if !one.lt(factor) || !exponent.lt(factor) {
+                return Err(InvalidRsaKey);
+            }
+            let mut order = (*factor).clone();
+            order.limbs[0] -= 1; // The factor is odd and greater than one.
+            let residue = MontCtx::reduce_wide(&d, &order);
+            let reduced_e = MontCtx::reduce_wide(&e, &order);
+            let product = mul_add_wide(&reduced_e, exponent, &zero, 2 * factor.len);
+            let inverse = MontCtx::reduce_wide(&product, &order);
+            if !residue.ct_eq(exponent).and(inverse.ct_eq(&one)).declassify_bool() {
+                return Err(InvalidRsaKey);
+            }
+        }
+        let product = mul_add_wide(&q, &qinv, &zero, p.len + q.len);
+        if !MontCtx::reduce_wide(&product, &p).ct_eq(&one).declassify_bool() {
             return Err(InvalidRsaKey);
         }
 
@@ -779,12 +785,12 @@ impl RsaSigningKey {
             return Err(InvalidRsaKey);
         }
 
-        let cp = self.p_mont.reduce_wide(&c);
-        let cq = self.q_mont.reduce_wide(&c);
-        let m1 = self.p_mont.pow_mod_ct(&cp, &self.dp, self.p_mont.m.bit_len());
-        let m2 = self.q_mont.pow_mod_ct(&cq, &self.dq, self.q_mont.m.bit_len());
+        let cp = MontCtx::reduce_wide(&c, &self.p_mont.m);
+        let cq = MontCtx::reduce_wide(&c, &self.q_mont.m);
+        let m1 = self.p_mont.pow_mod_ct(&cp, &self.dp, self.p_mont.n * 64);
+        let m2 = self.q_mont.pow_mod_ct(&cq, &self.dq, self.q_mont.n * 64);
 
-        let m2_mod_p = self.p_mont.reduce_wide(&m2);
+        let m2_mod_p = MontCtx::reduce_wide(&m2, &self.p_mont.m);
         let diff = self.p_mont.sub_mod(&m1, &m2_mod_p);
         let diff_m = self.p_mont.mont_mul(&diff, &self.p_mont.r2);
         let qinv_m = self.p_mont.mont_mul(&self.qinv, &self.p_mont.r2);
@@ -797,7 +803,7 @@ impl RsaSigningKey {
 
         // Bellcore fault countermeasure: verify s^e mod n == c before releasing signature.
         let check = self.pub_mont.pow_mod_public(&s, &self.e);
-        if check.cmp_fixed(&c, self.pub_mont.n) != core::cmp::Ordering::Equal {
+        if !check.ct_eq(&c).declassify_bool() {
             return Err(InvalidRsaKey);
         }
         if !s.to_be_bytes_padded(out) {
@@ -817,6 +823,7 @@ impl RsaSigningKey {
         let h_len = hash.hash_parts(&[message], &mut digest);
         let t_len = prefix.len() + h_len;
         if k < t_len + 11 {
+            zeroize_bytes(&mut digest);
             return Err(InvalidRsaKey);
         }
         let ps_len = k - t_len - 3;
@@ -828,6 +835,7 @@ impl RsaSigningKey {
         em_slice[2 + ps_len] = 0x00;
         em_slice[3 + ps_len..3 + ps_len + prefix.len()].copy_from_slice(prefix);
         em_slice[3 + ps_len + prefix.len()..].copy_from_slice(&digest[..h_len]);
+        zeroize_bytes(&mut digest);
 
         let res = self.raw_private_op(em_slice, &mut out[..k]);
         zeroize_bytes(em_slice);
@@ -873,6 +881,8 @@ impl RsaSigningKey {
         em_slice[0] &= 0xffu8 >> unused_bits;
         em_slice[db_len..db_len + h_len].copy_from_slice(&h[..h_len]);
         em_slice[em_len - 1] = 0xbc;
+        zeroize_bytes(&mut h);
+        zeroize_bytes(&mut m_hash);
 
         let res = self.raw_private_op(em_slice, &mut out[..k]);
         zeroize_bytes(em_slice);
@@ -933,6 +943,22 @@ fn encode_rsa_pub_der(n_bytes: &[u8], e_bytes: &[u8], out: &mut [u8]) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rsa_rejects_inconsistent_private_components() {
+        let key = include_bytes!("../tests/testdata/rsa2048.pkcs1.der");
+        let (mut rest, _) = read_der_tlv::<3>(key, 0x30).expect("sequence");
+        for field in 0..9 {
+            let (_, tail) = read_der_uint_bytes::<3>(rest).expect("integer");
+            if field >= 3 {
+                // Flip a non-parity bit while preserving the DER length and sign.
+                let mut changed = *key;
+                changed[key.len() - tail.len() - 1] ^= 2;
+                assert!(RsaSigningKey::from_pkcs1_der(&changed).is_err());
+            }
+            rest = tail;
+        }
+    }
 
     #[test]
     fn rsa_2048_openssl_oracle_and_round_trip() {

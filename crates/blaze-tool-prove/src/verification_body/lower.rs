@@ -107,7 +107,7 @@ pub(super) struct Lower<'s, 'items, 'src, 'id, 'a> {
     pub ir: &'s mut VerifyIr<'id>,
     pub env: &'s SpecEnv<'id>,
     pub module: &'s VerificationModule<'items, 'src>,
-    pub symbols: &'s mut Symbols<'src>,
+    pub symbols: &'s Symbols<'src>,
     pub owner: FuncSymId,
     pub params: &'src [VerificationParam<'src>],
     pub vars: &'s [VarId],
@@ -138,9 +138,22 @@ impl<'src, 'id, 'a> Lower<'_, '_, 'src, 'id, 'a> {
         let d = self.descend(depth)?;
         let a = self.alloc;
         Ok(match *expr {
-            Expr::Const(value) => self.ir.const_int(value, a)?,
+            Expr::Const(value) => {
+                if let Some(width) = self.width {
+                    let (min, max) = width.bounds();
+                    if !(min..=max).contains(&value) {
+                        return Err(VerifyError::InvalidSpecDef { func: self.owner }.into());
+                    }
+                }
+                self.ir.const_int(value, a)?
+            }
             Expr::Var(name) => self.ir.var(self.var(name)?, a)?,
-            Expr::Len(name) => self.ir.len(self.var(name)?, a)?,
+            Expr::Len(name) => {
+                if self.width.is_some() {
+                    return Err(VerifyError::InvalidSpecDef { func: self.owner }.into());
+                }
+                self.ir.len(self.var(name)?, a)?
+            }
             Expr::Add(x, y) => {
                 let (x, y) = (self.expr(x, d)?, self.expr(y, d)?);
                 self.ir.add(x, y, a)?
@@ -158,24 +171,12 @@ impl<'src, 'id, 'a> Lower<'_, '_, 'src, 'id, 'a> {
                 self.ir.mul(x, y, a)?
             }
             Expr::App { callee, args } => {
-                // A symbol without a definition stays uninterpreted. The
-                // solver can use congruence but cannot invent an equation.
+                // This boundary accepts resolved declarations. Inventing an
+                // opaque symbol here could hide a missing recursive edge.
                 let sym = match self.symbols.get(callee).copied() {
-                    Some(Binding::Body(..)) => return Err(Error::InvalidCall(TextHead::of(callee))),
-                    Some(Binding::Function(f, width)) => {
-                        if width != self.width { return Err(Error::InvalidCall(TextHead::of(callee))); }
-                        f
-                    }
-                    None => {
-                        let count = args.len();
-                        let n = u8::try_from(count).map_err(|_| VerifyError::TooManyArguments { count })?;
-                        let f = self.ir.add_func(callee, FuncArity::new(n), a)?;
-                        let prior = with alloc = *a.alloc() {
-                            self.symbols.try_insert(callee, Binding::Function(f, self.width))
-                        }.map_err(|_| VerifyError::AllocFailure)?;
-                        if prior.is_some() { return Err(Error::DuplicateName(TextHead::of(callee))); }
-                        f
-                    }
+                    Some(Binding::Function(f, width)) if width == self.width => f,
+                    Some(Binding::Function(..)) | Some(Binding::Body(..)) | None =>
+                        return Err(Error::InvalidCall(TextHead::of(callee))),
                 };
                 let args = self.args(args, d)?;
                 self.ir.app_n(sym, args.0.as_slice(), a)?

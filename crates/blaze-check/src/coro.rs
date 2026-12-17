@@ -320,7 +320,8 @@ mod arch {
             .page_size();
             assert!(page >= 16 && page.is_power_of_two(), "blaze-check: invalid page size {page}");
             let len = size.max(64 << 10)
-                .checked_next_multiple_of(page)
+                .checked_add(page - 1)
+                .map(|rounded| rounded & !(page - 1))
                 .and_then(|usable| usable.checked_add(page))
                 .filter(|len| *len <= isize::MAX as usize)
                 .expect("blaze-check: coroutine stack size overflow");

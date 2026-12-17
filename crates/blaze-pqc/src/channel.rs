@@ -226,12 +226,8 @@ pub fn encode_u32_frame(payload: &[u8], out: &mut [u8]) -> Result<usize, Channel
         len: payload.len(),
         max: MAX_FRAME_PAYLOAD_LEN,
     })?;
-    if let Some(hdr) = out.get_mut(..4) {
-        hdr.copy_from_slice(&len_u32.to_be_bytes());
-    }
-    if let Some(body) = out.get_mut(4..needed) {
-        body.copy_from_slice(payload);
-    }
+    *output_field(out, 0)? = len_u32.to_be_bytes();
+    out.get_mut(4..needed).ok_or(ChannelError::MalformedFrame)?.copy_from_slice(payload);
     Ok(needed)
 }
 
@@ -273,7 +269,10 @@ fn decode_length(frame: &[u8], overhead: usize) -> Result<(u32, usize), ChannelE
 }
 
 fn read_handshake(frame: &[u8], expected: usize) -> Result<[u8; X25519_PK_LEN], ChannelError> {
-    if frame.len() != expected {
+    if frame.len() > expected {
+        return Err(ChannelError::MalformedFrame);
+    }
+    if frame.len() < expected {
         return Err(ChannelError::TruncatedFrame { expected, got: frame.len() });
     }
     decode_u32_frame(frame)?;
@@ -291,9 +290,11 @@ fn read_handshake(frame: &[u8], expected: usize) -> Result<[u8; X25519_PK_LEN], 
 }
 
 fn output_field<const N: usize>(out: &mut [u8], offset: usize) -> Result<&mut [u8; N], ChannelError> {
-    out.get_mut(offset..)
-        .and_then(|tail| tail.first_chunk_mut::<N>())
-        .ok_or(ChannelError::MalformedFrame)
+    let end = offset.checked_add(N).ok_or(ChannelError::MalformedFrame)?;
+    out.get_mut(offset..end)
+        .ok_or(ChannelError::MalformedFrame)?
+        .try_into()
+        .map_err(|_| ChannelError::MalformedFrame)
 }
 
 fn write_handshake(
@@ -415,9 +416,9 @@ impl ClientHandshakeState {
         psk: Option<&Psk>,
         server_resp_frame: &[u8],
     ) -> Result<SecureChannel, ChannelError> {
+        let secrets = self.secrets.as_ref().ok_or(ChannelError::HandshakeAlreadyFinished)?;
         // 1. Validate u32 frame length, magic, and version.
         let server_x25519_pk = read_handshake(server_resp_frame, SERVER_RESP_FRAME_LEN)?;
-        let secrets = self.secrets.as_ref().ok_or(ChannelError::HandshakeAlreadyFinished)?;
 
         // 2. Verify the server's SLH-DSA-SHAKE-128s signature over the transcript BEFORE
         //    decapsulating any ciphertexts or deriving traffic keys.
@@ -525,9 +526,9 @@ impl MaxSkepticHandshake {
         let mlkem_kp = MlKem1024KeyPair::generate(mlkem_d, mlkem_z);
         zeroize_bytes(&mut mlkem_d);
         zeroize_bytes(&mut mlkem_z);
-        if let Some(dst) = out.get_mut(OFF_MLKEM..OFF_CI_FRODO) {
-            dst.copy_from_slice(mlkem_kp.encap_key().as_bytes());
-        }
+        out.get_mut(OFF_MLKEM..OFF_CI_FRODO)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(mlkem_kp.encap_key().as_bytes());
 
         // 3. Ephemeral FrodoKEM-976 key pair (written directly into `out` to avoid a 15 KB stack copy).
         let mut frodo_sk = Frodo976SecretKey::zeroed();
@@ -542,18 +543,18 @@ impl MaxSkepticHandshake {
         reader.read(&mut hqc_seed);
         let hqc_kp = Hqc128KeyPair::generate(&hqc_seed);
         zeroize_bytes(&mut hqc_seed);
-        if let Some(dst) = out.get_mut(OFF_CI_HQC..OFF_CI_MC) {
-            dst.copy_from_slice(hqc_kp.public_key().as_bytes());
-        }
+        out.get_mut(OFF_CI_HQC..OFF_CI_MC)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(hqc_kp.public_key().as_bytes());
 
         // 5. Static Classic McEliece encapsulation to the server's pinned 261 KiB PK.
         let mut mc_rand = [0u8; MCELIECE_348864_SEED_LEN];
         reader.read(&mut mc_rand);
         let (mc_ct, ss_mceliece) = mceliece::encapsulate(server_id.mc_pk, &mc_rand);
         zeroize_bytes(&mut mc_rand);
-        if let Some(dst) = out.get_mut(OFF_CI_MC..CLIENT_INIT_FRAME_LEN) {
-            dst.copy_from_slice(mc_ct.as_bytes());
-        }
+        out.get_mut(OFF_CI_MC..CLIENT_INIT_FRAME_LEN)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(mc_ct.as_bytes());
 
         // Bind ClientInit frame and server's pinned static McEliece PK into compact 32-byte hashes.
         let frame_bytes = out
@@ -642,9 +643,9 @@ impl MaxSkepticHandshake {
         reader.read(&mut mlkem_m);
         let (mlkem_ct, ss_mlkem) = mlkem_ek.encapsulate(mlkem_m);
         zeroize_bytes(&mut mlkem_m);
-        if let Some(dst) = out.get_mut(OFF_MLKEM..OFF_SR_FRODO) {
-            dst.copy_from_slice(mlkem_ct.as_bytes());
-        }
+        out.get_mut(OFF_MLKEM..OFF_SR_FRODO)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(mlkem_ct.as_bytes());
 
         // 3. FrodoKEM-976 encapsulation (ciphertext written directly into `out`).
         let frodo_out = output_field(out, OFF_SR_FRODO)?;
@@ -658,9 +659,9 @@ impl MaxSkepticHandshake {
         reader.read(&mut hqc_rand);
         let (hqc_ct, ss_hqc) = hqc_pk.encapsulate(&hqc_rand);
         zeroize_bytes(&mut hqc_rand);
-        if let Some(dst) = out.get_mut(OFF_SR_HQC..OFF_SR_SIG) {
-            dst.copy_from_slice(hqc_ct.as_bytes());
-        }
+        out.get_mut(OFF_SR_HQC..OFF_SR_SIG)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(hqc_ct.as_bytes());
 
         // 5. Classic McEliece decapsulation (constant-time implicit rejection on invalid CT).
         let ss_mceliece = mceliece::decapsulate(server_sk.mc_sk, &mc_ct);
@@ -679,9 +680,9 @@ impl MaxSkepticHandshake {
         zeroize_bytes(&mut slh_rand);
         let slh_sig = slh_sig.map_err(|_| ChannelError::SignatureVerificationFailed)?;
 
-        if let Some(dst) = out.get_mut(OFF_SR_SIG..SERVER_RESP_FRAME_LEN) {
-            dst.copy_from_slice(slh_sig.as_bytes());
-        }
+        out.get_mut(OFF_SR_SIG..SERVER_RESP_FRAME_LEN)
+            .ok_or(ChannelError::MalformedFrame)?
+            .copy_from_slice(slh_sig.as_bytes());
 
         let full_transcript_hash =
             multi_hash_combine(DOMAIN_FULL_TRANSCRIPT, &[&sig_digest, slh_sig.as_bytes()]);
@@ -748,16 +749,18 @@ fn derive_channel_keys(
     zeroize_bytes(&mut master_secret);
 
     let (tx_key, rx_key, tx_dir, rx_dir) = if is_client {
-        (c2s_key, s2c_key, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT)
+        (&c2s_key, &s2c_key, DIR_CLIENT_TO_SERVER, DIR_SERVER_TO_CLIENT)
     } else {
-        (s2c_key, c2s_key, DIR_SERVER_TO_CLIENT, DIR_CLIENT_TO_SERVER)
+        (&s2c_key, &c2s_key, DIR_SERVER_TO_CLIENT, DIR_CLIENT_TO_SERVER)
     };
+    let tx = CascadedAead::new(*tx_key);
+    let rx = CascadedAead::new(*rx_key);
     zeroize_bytes(&mut c2s_key);
     zeroize_bytes(&mut s2c_key);
 
     SecureChannel {
-        tx: CascadedAead::new(tx_key),
-        rx: CascadedAead::new(rx_key),
+        tx,
+        rx,
         tx_seq: 0,
         rx_seq: 0,
         tx_dir,
@@ -847,27 +850,19 @@ impl SecureChannel {
         let seq = self.tx_seq;
         let ct_end = RECORD_HEADER_LEN.saturating_add(plaintext.len());
 
-        if let Some(hdr_len) = out.get_mut(..4) {
-            hdr_len.copy_from_slice(&payload_len_u32.to_be_bytes());
-        }
-        if let Some(hdr_seq) = out.get_mut(4..RECORD_HEADER_LEN) {
-            hdr_seq.copy_from_slice(&seq.to_be_bytes());
-        }
+        *output_field(out, 0)? = payload_len_u32.to_be_bytes();
+        *output_field(out, 4)? = seq.to_be_bytes();
 
         let nonce = Self::make_nonce(self.tx_dir, seq);
         let aad = Self::make_aad(self.tx_dir, payload_len_u32, seq);
 
-        let tag = {
-            let ct_buf = out
-                .get_mut(RECORD_HEADER_LEN..ct_end)
-                .ok_or(ChannelError::MalformedFrame)?;
-            ct_buf.copy_from_slice(plaintext);
-            self.tx.seal_in_place(nonce, &aad, ct_buf)
-        };
-
-        if let Some(tag_dst) = out.get_mut(ct_end..total_len) {
-            tag_dst.copy_from_slice(&tag);
-        }
+        let (prefix, trailer) = out.split_at_mut(ct_end);
+        let tag_dst = output_field::<CASCADED_TAG_LEN>(trailer, 0)?;
+        let ct_buf = prefix.get_mut(RECORD_HEADER_LEN..).ok_or(ChannelError::MalformedFrame)?;
+        ct_buf.copy_from_slice(plaintext);
+        let mut tag = self.tx.seal_in_place(nonce, &aad, ct_buf);
+        *tag_dst = tag;
+        zeroize_bytes(&mut tag);
 
         self.tx_seq += 1;
         Ok(total_len)
@@ -898,7 +893,7 @@ impl SecureChannel {
         let ct_src = frame
             .get(RECORD_HEADER_LEN..ct_end)
             .ok_or(ChannelError::MalformedFrame)?;
-        let tag_arr: [u8; CASCADED_TAG_LEN] = frame
+        let tag_arr: &[u8; CASCADED_TAG_LEN] = frame
             .get(ct_end..)
             .ok_or(ChannelError::MalformedFrame)?
             .try_into()
@@ -909,7 +904,7 @@ impl SecureChannel {
 
         let nonce = Self::make_nonce(self.rx_dir, seq);
         let aad = Self::make_aad(self.rx_dir, payload_len_u32, seq);
-        if self.rx.open_in_place(nonce, &aad, out_slice, &tag_arr).is_err() {
+        if self.rx.open_in_place(nonce, &aad, out_slice, tag_arr).is_err() {
             // `CascadedAead::open_in_place` already zeroizes `out_slice`.
             return Err(ChannelError::AuthenticationFailed);
         }
@@ -1122,6 +1117,7 @@ mod tests {
         );
 
         assert!(cstate.secrets.is_none());
+        assert_eq!(cstate.finish(None, &[]).err(), Some(ChannelError::HandshakeAlreadyFinished));
         assert_eq!(
             cstate.finish(None, &sresp).err(),
             Some(ChannelError::HandshakeAlreadyFinished)

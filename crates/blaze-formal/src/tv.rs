@@ -102,7 +102,8 @@ pub struct IrBlock {
 
 /// Compact SSA/CFG function IR borrowed with zero stored allocators.
 ///
-/// Instruction `i` defines `ValId(i)`. Every operand referenced inside block `b` must be defined
+/// Block ranges partition the instructions. Instruction `i` defines `ValId(i)`.
+/// Every operand referenced inside block `b` must be defined
 /// strictly earlier along the execution path reaching `b`.
 #[derive(Clone, Copy, Debug)]
 pub struct FuncIr<'a> {
@@ -668,7 +669,7 @@ impl SymPool {
         depth: u16,
     ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if depth >= MAX_CFG_DEPTH {
-            return Ok(id);
+            return Err(TvRejection::DepthExceeded);
         }
         self.charge(1)?;
         let Some(SymNode::Select { cond, then_val, else_val }) = self.get(id) else {
@@ -793,6 +794,18 @@ fn lower_cfg(
                 pool.literal(active_guard, cond_sym)?
             };
             if let Some(nonzero) = decision {
+                // Folding a branch proves its other edge infeasible, but does
+                // not establish SSA dominance or termination of the walk there.
+                // Check both edges under the shared budget. Dead operations
+                // cannot impose UB obligations on the live execution.
+                if then_bb != else_bb {
+                    let dead = if nonzero { else_bb } else { then_bb };
+                    let mut dead_ubs = LinearGuard::new(
+                        CompactVec::new(),
+                        move |v: CompactVec<GuardedUb>| v.drop_with(alloc),
+                    );
+                    lower_cfg(ir, dead, depth + 1, active_guard, env, pool, &mut dead_ubs)?;
+                }
                 let target = if nonzero { then_bb } else { else_bb };
                 lower_cfg(ir, target, depth + 1, active_guard, env, pool, ubs)
             } else {
@@ -1091,6 +1104,28 @@ fn valid_structure(ir: &FuncIr<'_>) -> bool {
     true
 }
 
+/// A path-local environment cannot detect overlapping sibling blocks or
+/// instructions omitted from every block (including omitted UB operations).
+fn check_instruction_ownership(ir: &FuncIr<'_>) -> Result<(), TvRejection> using alloc: Alloc<'_> {
+    let mut owned = LinearGuard::new(
+        CompactVec::try_from_elem(false, ir.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
+        move |v: CompactVec<bool>| v.drop_with(alloc),
+    );
+    for block in ir.blocks {
+        let start = usize::from(block.inst_start);
+        let end = start.checked_add(usize::from(block.inst_len)).ok_or(TvRejection::InvalidIr)?;
+        let range = owned.as_mut_slice().get_mut(start..end).ok_or(TvRejection::InvalidIr)?;
+        if range.contains(&true) {
+            return Err(TvRejection::InvalidIr);
+        }
+        range.fill(true);
+    }
+    if owned.as_slice().contains(&false) {
+        return Err(TvRejection::InvalidIr);
+    }
+    Ok(())
+}
+
 /// Validates that `after` refines `before` and returns a BLAKE3-sealed Rule-74
 /// [`ValidatedTransformProof`].
 #[inline]
@@ -1160,6 +1195,9 @@ pub fn validate_transform_planted(
         &mut dst_ubs,
     )?;
 
+    check_instruction_ownership(before)?;
+    check_instruction_ownership(after)?;
+
     // If source unconditionally hits UB, target may refine it to anything!
     let source_always_ub =
         src_ubs.as_slice().contains(&GuardedUb { guard: None, pred: UbPred::AlwaysUb });
@@ -1200,7 +1238,10 @@ pub fn eval_ir(
     ir: &FuncIr<'_>,
     args: &[i64],
 ) -> EvalOutcome using alloc: Alloc<'_> {
-    if args.len() != usize::from(ir.param_count) || !valid_structure(ir) {
+    if args.len() != usize::from(ir.param_count)
+        || !valid_structure(ir)
+        || check_instruction_ownership(ir).is_err()
+    {
         return EvalOutcome::Invalid;
     }
     let Ok(vec) = CompactVec::try_from_elem(None, ir.insts.len()) else {

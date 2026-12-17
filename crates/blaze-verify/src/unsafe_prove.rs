@@ -21,7 +21,7 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith};
 use crate::ProofHint;
 use crate::hint::synthesize_proof_hint;
 use crate::ir::{
-    ExprId, Model, PredId, ProveBudget, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
+    ExprId, IntSort, Model, PredId, ProveBudget, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
 };
 use crate::proof_db::{
     BodyDigest, CertDigest, DigestComponent, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert,
@@ -307,7 +307,8 @@ impl UnsafeObligation {
         &mut self,
         reason: &str,
     ) -> Result<AxiomReasonDigest, UnsafeProveError> {
-        if reason.is_empty() {
+        if reason.trim().is_empty() {
+            self.status = UnsafeProofStatus::Unproven;
             return Err(UnsafeProveError::EmptyAxiomReason);
         }
         let digest = AxiomReasonDigest::from_reason(reason);
@@ -519,13 +520,26 @@ pub fn check_refinement<'id>(
     spec: &RefinementSpec,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<RefinementOutcome<'id>, UnsafeProveError> {
-    if spec.domain_min > spec.domain_max {
+    let sort = ir.var_info(spec.domain_var).map_err(UnsafeProveError::IrError)?.sort;
+    if spec.domain_min > spec.domain_max
+        || !sort.contains(spec.domain_min)
+        || !sort.contains(spec.domain_max)
+    {
         return Err(UnsafeProveError::InvalidDomainRange {
             min: spec.domain_min,
             max: spec.domain_max,
         });
     }
 
+    ir.pred(spec.precondition).map_err(UnsafeProveError::IrError)?;
+    ir.expr(spec.spec_output).map_err(UnsafeProveError::IrError)?;
+    let body_digest = BodyDigest::from_ir_stmt(ir, spec.impl_body, alloc)
+        .map_err(UnsafeProveError::IrError)?;
+    if body_digest != spec.impl_digest {
+        return Err(UnsafeProveError::KernelRejected(KernelReject::DigestMismatch {
+            component: DigestComponent::RefinementImpl,
+        }));
+    }
     let dom_var_e = ir.var(spec.domain_var, alloc).map_err(UnsafeProveError::IrError)?;
     let dom_min_e = ir.const_int(spec.domain_min, alloc).map_err(UnsafeProveError::IrError)?;
     let dom_max_e = ir.const_int(spec.domain_max, alloc).map_err(UnsafeProveError::IrError)?;
@@ -535,10 +549,16 @@ pub fn check_refinement<'id>(
     let full_req = ir.and(spec.precondition, dom_guard, alloc).map_err(UnsafeProveError::IrError)?;
 
     let impl_out_e = ir.var(spec.impl_output_var, alloc).map_err(UnsafeProveError::IrError)?;
-    let ensures = ir.eq(impl_out_e, spec.spec_output, alloc).map_err(UnsafeProveError::IrError)?;
+    // Evaluate the reference on entry. Otherwise WP rewrites both sides when
+    // the implementation overwrites an input used by the reference.
+    let expected = ir.fresh_var(IntSort::Int, alloc).map_err(UnsafeProveError::IrError)?;
+    let snapshot = ir.assign(expected, spec.spec_output, alloc).map_err(UnsafeProveError::IrError)?;
+    let body = ir.seq(&[snapshot, spec.impl_body], alloc).map_err(UnsafeProveError::IrError)?;
+    let expected_e = ir.var(expected, alloc).map_err(UnsafeProveError::IrError)?;
+    let ensures = ir.eq(impl_out_e, expected_e, alloc).map_err(UnsafeProveError::IrError)?;
 
     let contract = ir
-        .make_contract("refinement_check", full_req, ensures, spec.impl_body, alloc)
+        .make_contract("refinement_check", full_req, ensures, body, alloc)
         .map_err(UnsafeProveError::IrError)?;
 
     let verdict = verify_contract(ir, &contract, alloc).map_err(UnsafeProveError::IrError)?;

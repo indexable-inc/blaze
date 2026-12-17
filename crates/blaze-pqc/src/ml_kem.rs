@@ -11,6 +11,7 @@
 //!   verified `< 3329` once when constructing [`MlKem768EncapKey`] / [`MlKem1024EncapKey`].
 //! - Strict FIPS 203 §7.3 decapsulation key validation: verifies both `H(ek) == dk[h]` and the
 //!   embedded `ek` modulus check when constructing [`MlKem768DecapKey`] / [`MlKem1024DecapKey`].
+//!   Import also requires canonical private polynomial coefficients.
 //! - Constant-time implicit rejection in decapsulation: ciphertext equality comparison and
 //!   selection between `K'` and `J(z || c)` execute with zero secret-dependent branches.
 //! - Barrett modular multiplication and compression use zero variable-time division instructions.
@@ -19,6 +20,7 @@
 
 use core::fmt;
 
+use crate::ct::Choice;
 use crate::sha3::{Sha3_512, Shake128, Shake256, sha3_256, shake256_parts};
 use crate::{ct_eq, ct_eq_mask, ct_select_bytes, zeroize_bytes};
 
@@ -395,12 +397,19 @@ fn decode_pair([b0, b1, b2]: [u8; 3]) -> [u16; 2] {
     ]
 }
 
-/// Decode a full 384-byte polynomial with branchless reduction for secret coefficients.
-fn byte_decode_12_mod_q(bytes: &[u8]) -> Poly {
+fn decoded_pairs(bytes: &[u8]) -> impl Iterator<Item = [u16; 2]> + '_ {
+    bytes.chunks_exact(3).map(|chunk| {
+        let mut triple = [0; 3];
+        triple.copy_from_slice(chunk);
+        decode_pair(triple)
+    })
+}
+
+/// Key import checks canonicality before any polynomial enters the arithmetic core.
+fn byte_decode_12(bytes: &[u8]) -> Poly {
     let mut poly = Poly::ZERO;
-    for (dst, &src) in poly.0.as_chunks_mut::<2>().0.iter_mut().zip(bytes.as_chunks::<3>().0) {
-        let [x, y] = decode_pair(src);
-        *dst = [reduce_once(x), reduce_once(y)];
+    for (dst, pair) in poly.0.chunks_exact_mut(2).zip(decoded_pairs(bytes)) {
+        dst.copy_from_slice(&pair);
     }
     poly
 }
@@ -479,10 +488,9 @@ fn hash_g(a: &[u8], b: &[u8]) -> ([u8; 32], [u8; 32]) {
     let mut full = h.finalize();
     let mut first = [0u8; 32];
     let mut second = [0u8; 32];
-    if let Some((l, r)) = full.split_at_checked(32) {
-        first.copy_from_slice(l);
-        second.copy_from_slice(r);
-    }
+    let (l, r) = full.split_at(32);
+    first.copy_from_slice(l);
+    second.copy_from_slice(r);
     zeroize_bytes(&mut full);
     (first, second)
 }
@@ -496,17 +504,23 @@ fn hash_j(z: &[u8; 32], c: &[u8]) -> [u8; SHARED_SECRET_LEN] {
 // Generic FIPS 203 core parameterized over (K, DU, DV)
 // ---------------------------------------------------------------------------
 
+fn canonical_coefficients(bytes: &[u8]) -> Choice {
+    let mut valid = Choice::TRUE;
+    for [x, y] in decoded_pairs(bytes) {
+        valid = valid.and(Choice::from_u16_lt(x, Q)).and(Choice::from_u16_lt(y, Q));
+    }
+    valid
+}
+
 /// Validate `ek` per FIPS 203 §7.2: exact length and every 12-bit coefficient `< 3329`.
 fn validate_ek<const K: usize>(ek: &[u8]) -> Result<(), MlKemError> {
     let expected = 384 * K + 32;
     if ek.len() != expected {
         return Err(MlKemError::InvalidLength { expected, got: ek.len() });
     }
-    for &chunk in ek.as_chunks::<3>().0.iter().take(128 * K) {
-        let [x, y] = decode_pair(chunk);
-        if x >= Q || y >= Q {
-            return Err(MlKemError::InvalidEncapsulationKey);
-        }
+    let (t_hat, _) = ek.split_at(384 * K);
+    if !canonical_coefficients(t_hat).declassify_bool() {
+        return Err(MlKemError::InvalidEncapsulationKey);
     }
     Ok(())
 }
@@ -525,7 +539,10 @@ fn validate_dk<const K: usize>(dk: &[u8]) -> Result<(), MlKemError> {
         .ok_or(MlKemError::InvalidDecapsulationKey)?;
     validate_ek::<K>(ek).map_err(|_| MlKemError::InvalidDecapsulationKey)?;
     let h_computed = sha3_256(ek);
-    if !ct_eq(&h_computed, h_stored) {
+    // Additionally require a canonical encoding of the private NTT coefficients.
+    let (s_hat, _) = dk.split_at(dk_pke_len);
+    let valid = canonical_coefficients(s_hat).and(crate::ct::ct_eq_bytes(&h_computed, h_stored));
+    if !valid.declassify_bool() {
         return Err(MlKemError::InvalidDecapsulationKey);
     }
     Ok(())
@@ -535,7 +552,8 @@ fn validate_dk<const K: usize>(dk: &[u8]) -> Result<(), MlKemError> {
 fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
     d: &mut [u8; 32],
     z: &mut [u8; 32],
-) -> ([u8; EK_LEN], [u8; DK_LEN]) {
+    dk: &mut [u8; DK_LEN],
+) -> [u8; EK_LEN] {
     let k_byte = u8::try_from(K).unwrap_or(0);
     let (rho, mut sigma) = hash_g(d, &[k_byte]);
     zeroize_bytes(d);
@@ -554,8 +572,8 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
         nonce = nonce.wrapping_add(1);
     }
 
+    zeroize_bytes(&mut sigma);
     let mut ek = [0u8; EK_LEN];
-    let mut dk = [0u8; DK_LEN];
 
     // t_hat = A_hat * s_hat + e_hat; encode t_hat into ek and s_hat into dk_pke.
     for i in 0..K {
@@ -571,6 +589,7 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
         if let Some(slot) = ek.get_mut(i * 384..(i + 1) * 384) {
             byte_encode(&acc, 12, slot);
         }
+        acc.zeroize();
         if let Some(slot) = dk.get_mut(i * 384..(i + 1) * 384) {
             if let Some(s_i) = s_hat.get(i) {
                 byte_encode(s_i, 12, slot);
@@ -596,7 +615,6 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
     }
 
     zeroize_bytes(z);
-    zeroize_bytes(&mut sigma);
     for p in s_hat.iter_mut() {
         p.zeroize();
     }
@@ -604,7 +622,7 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
         p.zeroize();
     }
 
-    (ek, dk)
+    ek
 }
 
 /// FIPS 203 Algorithm 14 (`K-PKE.Encrypt`).
@@ -617,7 +635,7 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
     let mut t_hat = [Poly::ZERO; K];
     for (i, slot) in t_hat.iter_mut().enumerate() {
         if let Some(chunk) = ek.get(i * 384..(i + 1) * 384) {
-            *slot = byte_decode_12_mod_q(chunk);
+            *slot = byte_decode_12(chunk);
         }
     }
     let mut rho = [0u8; 32];
@@ -728,7 +746,7 @@ fn kpke_decrypt<const K: usize, const DU: u32, const DV: u32>(
 
         let mut s_i = dk_pke
             .get(i * 384..(i + 1) * 384)
-            .map(byte_decode_12_mod_q)
+            .map(byte_decode_12)
             .unwrap_or(Poly::ZERO);
         let mut prod = multiply_ntts(&s_i, &u_i);
         inner.add_assign(&prod);
@@ -798,7 +816,9 @@ fn mlkem_decaps<
     let mut ct_prime = kpke_encrypt::<K, DU, DV, CT_LEN>(ek_pke, &m_prime, &r_prime);
 
     // Constant-time selection: 0xFF if ct == ct_prime, 0x00 otherwise (with black_box barrier).
-    let eq_mask = if PLANT_SKIP_IMPLICIT_REJECT { 0xff } else { ct_eq_mask(ct, &ct_prime) };
+    let eq_mask = ct_eq_mask(ct, &ct_prime);
+    #[cfg(test)]
+    let eq_mask = if PLANT_SKIP_IMPLICIT_REJECT { 0xff } else { eq_mask };
     let mut out = [0u8; SHARED_SECRET_LEN];
     ct_select_bytes(eq_mask, &k_prime, &k_bar, &mut out);
 
@@ -821,9 +841,15 @@ macro_rules! mlkem_types {
      $ek:ident, $dk:ident, $ct:ident, $pair:ident,
      $ek_len:ident, $dk_len:ident, $ct_len:ident) => {
         /// Validated FIPS 203 ML-KEM encapsulation (public) key.
-        #[derive(Clone, PartialEq, Eq, Debug)]
+        #[derive(Clone, Eq, Debug)]
         pub struct $ek {
             bytes: [u8; $ek_len],
+        }
+
+        impl PartialEq for $ek {
+            fn eq(&self, other: &Self) -> bool {
+                ct_eq(&self.bytes, &other.bytes)
+            }
         }
 
         impl $ek {
@@ -861,9 +887,9 @@ macro_rules! mlkem_types {
             /// Decode and validate an ML-KEM decapsulation key (FIPS 203 §7.3).
             pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlKemError> {
                 validate_dk::<$k>(bytes)?;
-                let mut arr = [0u8; $dk_len];
-                arr.copy_from_slice(bytes);
-                Ok(Self { bytes: arr })
+                let mut key = Self { bytes: [0u8; $dk_len] };
+                key.bytes.copy_from_slice(bytes);
+                Ok(key)
             }
 
             /// Borrow the wire representation.
@@ -883,9 +909,15 @@ macro_rules! mlkem_types {
         redacted_debug!($dk, wipe bytes);
 
         /// FIPS 203 ciphertext.
-        #[derive(Clone, PartialEq, Eq, Debug)]
+        #[derive(Clone, Eq, Debug)]
         pub struct $ct {
             bytes: [u8; $ct_len],
+        }
+
+        impl PartialEq for $ct {
+            fn eq(&self, other: &Self) -> bool {
+                ct_eq(&self.bytes, &other.bytes)
+            }
         }
 
         impl $ct {
@@ -903,8 +935,9 @@ macro_rules! mlkem_types {
             /// (FIPS 203 Alg. 16).
             #[must_use]
             pub fn generate(mut d: [u8; 32], mut z: [u8; 32]) -> Self {
-                let (ek_bytes, dk_bytes) = mlkem_keygen::<$k, $ek_len, $dk_len>(&mut d, &mut z);
-                Self { ek: $ek { bytes: ek_bytes }, dk: $dk { bytes: dk_bytes } }
+                let mut dk = $dk { bytes: [0u8; $dk_len] };
+                let ek_bytes = mlkem_keygen::<$k, $ek_len, $dk_len>(&mut d, &mut z, &mut dk.bytes);
+                Self { ek: $ek { bytes: ek_bytes }, dk }
             }
 
             /// Borrow the encapsulation (public) key.
@@ -972,7 +1005,8 @@ mod tests {
         let mut d = [1; 32];
         let mut z = [2; 32];
         let mut m = [3; 32];
-        let (ek, dk) = mlkem_keygen::<3, MLKEM768_EK_LEN, MLKEM768_DK_LEN>(&mut d, &mut z);
+        let mut dk = [0u8; MLKEM768_DK_LEN];
+        let ek = mlkem_keygen::<3, MLKEM768_EK_LEN, MLKEM768_DK_LEN>(&mut d, &mut z, &mut dk);
         let (ct, ss) = encapsulate_768_prevalidated(&ek, &mut m);
         assert_eq!([d, z, m], [[0; 32]; 3]);
         assert_eq!(mlkem_decaps::<3, 10, 4, MLKEM768_CT_LEN, false>(&dk, ct.as_bytes()), ss);
@@ -1110,6 +1144,15 @@ mod tests {
         assert_eq!(
             MlKem768EncapKey::from_bytes(&[0u8; 10]),
             Err(MlKemError::InvalidLength { expected: MLKEM768_EK_LEN, got: 10 })
+        );
+
+        // Last private coefficient is Q, leaving the embedded ek and hash intact.
+        let mut noncanonical = *kp.decap_key().as_bytes();
+        noncanonical[1150] = (noncanonical[1150] & 0x0f) | 0x10;
+        noncanonical[1151] = 0xd0;
+        assert_eq!(
+            MlKem768DecapKey::from_bytes(&noncanonical).err(),
+            Some(MlKemError::InvalidDecapsulationKey)
         );
 
         // Corrupt H(ek) inside dk -> InvalidDecapsulationKey.

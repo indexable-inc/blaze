@@ -174,13 +174,12 @@ impl<const RATE: usize> Sponge<RATE> {
         if self.pos > 0 {
             let need = RATE - self.pos;
             let take = need.min(data.len());
-            if let Some((head, tail)) = data.split_at_checked(take) {
-                for &b in head {
-                    xor_byte_into_state(&mut self.state, self.pos, b);
-                    self.pos += 1;
-                }
-                data = tail;
+            let (head, tail) = data.split_at(take);
+            for &b in head {
+                xor_byte_into_state(&mut self.state, self.pos, b);
+                self.pos += 1;
             }
+            data = tail;
             if self.pos == RATE {
                 keccak_f1600(&mut self.state);
                 self.pos = 0;
@@ -188,17 +187,17 @@ impl<const RATE: usize> Sponge<RATE> {
         }
 
         // Absorb full rate-sized blocks lane-by-lane.
-        while let Some((block, tail)) = data.split_at_checked(RATE) {
+        let mut blocks = data.chunks_exact(RATE);
+        for block in &mut blocks {
             for (lane, chunk) in self.state.iter_mut().zip(block.chunks_exact(8)) {
                 let bytes: [u8; 8] = chunk.try_into().unwrap_or([0u8; 8]);
                 *lane ^= u64::from_le_bytes(bytes);
             }
             keccak_f1600(&mut self.state);
-            data = tail;
         }
 
         // Absorb trailing partial bytes.
-        for &b in data {
+        for &b in blocks.remainder() {
             xor_byte_into_state(&mut self.state, self.pos, b);
             self.pos += 1;
         }

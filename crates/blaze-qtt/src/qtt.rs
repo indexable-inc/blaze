@@ -200,20 +200,20 @@ pub enum QttError {
         /// The colliding binding ID.
         binding: BindingId,
     },
-    /// Malformed control-flow nesting (`Else` without `If`, unmatched `EndIf`/`EndMatch`, etc.).
+    /// Malformed control-flow nesting or inconsistent call layouts for a single callee.
     MalformedControlFlow,
-    /// Exceeded fixed `#![no_std]` capacity (`MAX_QTT_BINDINGS`, `MAX_QTT_STMTS`, or branch depth).
+    /// Exceeded fixed storage, branch depth, or the evaluator's integer range.
     CapacityExceeded,
 }
 
 /// Binary integer operator used in QTT expressions and semantic-preservation evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QttBinOp {
-    /// Wrapping/checked integer addition.
+    /// Checked integer addition.
     Add,
-    /// Wrapping/checked integer subtraction.
+    /// Checked integer subtraction.
     Sub,
-    /// Wrapping/checked integer multiplication.
+    /// Checked integer multiplication.
     Mul,
     /// Equality comparison (`1` if equal, `0` otherwise).
     Eq,
@@ -376,6 +376,8 @@ pub struct QttIr {
     param_count: usize,
     stmts: [QttStmt; MAX_QTT_STMTS],
     stmt_count: usize,
+    // A rejected append leaves a prefix which must never certify the full body.
+    capacity_exceeded: bool,
 }
 
 impl QttIr {
@@ -388,12 +390,14 @@ impl QttIr {
             param_count: 0,
             stmts: [QttStmt::Nop; MAX_QTT_STMTS],
             stmt_count: 0,
+            capacity_exceeded: false,
         }
     }
 
     /// Adds a parameter declaration to the function.
     pub fn add_param(&mut self, param: QttParam) -> Result<(), QttError> {
-        if self.param_count >= MAX_QTT_BINDINGS {
+        if self.capacity_exceeded || self.param_count >= MAX_QTT_BINDINGS {
+            self.capacity_exceeded = true;
             return Err(QttError::CapacityExceeded);
         }
         self.params[self.param_count] = param;
@@ -403,7 +407,8 @@ impl QttIr {
 
     /// Appends a statement to the function body.
     pub fn push_stmt(&mut self, stmt: QttStmt) -> Result<(), QttError> {
-        if self.stmt_count >= MAX_QTT_STMTS {
+        if self.capacity_exceeded || self.stmt_count >= MAX_QTT_STMTS {
+            self.capacity_exceeded = true;
             return Err(QttError::CapacityExceeded);
         }
         self.stmts[self.stmt_count] = stmt;
@@ -651,6 +656,9 @@ impl CheckState {
 /// and ghost-to-runtime non-interference.
 #[must_use = "QTT check results must be inspected"]
 pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
+    if ir.capacity_exceeded {
+        return Err(QttError::CapacityExceeded);
+    }
     let mut state = CheckState::new();
     // Each live tag occupies a distinct MatchArm statement. Nested matches
     // borrow the unused suffix and release it at EndMatch.
@@ -661,7 +669,7 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
         state.declare(param.id, param.qty)?;
     }
 
-    for &stmt in ir.stmts() {
+    for (position, &stmt) in ir.stmts().iter().enumerate() {
         if state.frame_depth != 0 {
             let frame = &state.frames[state.frame_depth - 1];
             if frame.kind == BranchKind::Match
@@ -690,7 +698,7 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                         state.use_binding(rhs, qty, LeakSite::RuntimeValue)?;
                     }
                     QttRhs::Call {
-                        callee_id: _,
+                        callee_id,
                         args,
                         arg_qtys,
                         arg_count,
@@ -698,6 +706,28 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                         let n = usize::from(arg_count);
                         if n > MAX_QTT_CALL_ARGS {
                             return Err(QttError::CapacityExceeded);
+                        }
+                        // A callee has one parameter layout, even across disjoint
+                        // arms. Inconsistent annotations could erase a runtime
+                        // argument at one site or weaken a linearity demand.
+                        for earlier in &ir.stmts()[..position] {
+                            if let QttStmt::Let {
+                                rhs: QttRhs::Call {
+                                    callee_id: prior,
+                                    arg_qtys: quantities,
+                                    arg_count: count,
+                                    ..
+                                },
+                                ..
+                            } = earlier
+                            {
+                                if *prior == callee_id {
+                                    if *count != arg_count || quantities[..n] != arg_qtys[..n] {
+                                        return Err(QttError::MalformedControlFlow);
+                                    }
+                                    break;
+                                }
+                            }
                         }
                         let mut idx = 0usize;
                         while idx < n {
@@ -1071,7 +1101,9 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
                 ghost_ids[ghost_id_count] = param.id;
                 ghost_id_count += 1;
                 ghost_bindings_erased += 1;
-                ghost_bytes_erased = ghost_bytes_erased.saturating_add(u64::from(param.byte_size));
+                ghost_bytes_erased = ghost_bytes_erased
+                    .checked_add(u64::from(param.byte_size))
+                    .ok_or(QttError::CapacityExceeded)?;
             }
             Qty::One => {
                 runtime_params[runtime_param_count] = ErasedParam {
@@ -1113,8 +1145,9 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
                         ghost_id_count += 1;
                         ghost_bindings_erased += 1;
                         ghost_stmts_erased += 1;
-                        ghost_bytes_erased =
-                            ghost_bytes_erased.saturating_add(u64::from(byte_size));
+                        ghost_bytes_erased = ghost_bytes_erased
+                            .checked_add(u64::from(byte_size))
+                            .ok_or(QttError::CapacityExceeded)?;
                         continue;
                     }
                     Qty::One => RuntimeQty::One,
@@ -1312,22 +1345,25 @@ impl RuntimeEvalOutcome {
     }
 }
 
-fn eval_binop(op: QttBinOp, lhs: i64, rhs: i64) -> i64 {
+fn eval_binop(op: QttBinOp, lhs: i64, rhs: i64) -> Result<i64, QttError> {
     match op {
-        QttBinOp::Add => lhs.wrapping_add(rhs),
-        QttBinOp::Sub => lhs.wrapping_sub(rhs),
-        QttBinOp::Mul => lhs.wrapping_mul(rhs),
-        QttBinOp::Eq => i64::from(lhs == rhs),
-        QttBinOp::Lt => i64::from(lhs < rhs),
+        QttBinOp::Add => lhs.checked_add(rhs),
+        QttBinOp::Sub => lhs.checked_sub(rhs),
+        QttBinOp::Mul => lhs.checked_mul(rhs),
+        QttBinOp::Eq => Some(i64::from(lhs == rhs)),
+        QttBinOp::Lt => Some(i64::from(lhs < rhs)),
     }
+    .ok_or(QttError::CapacityExceeded)
 }
 
-fn eval_call_deterministic(callee_id: u32, args: &[i64]) -> i64 {
+fn eval_call_deterministic(callee_id: u32, args: &[i64]) -> Result<i64, QttError> {
     let mut acc = i64::from(callee_id);
     for &arg in args {
-        acc = acc.wrapping_mul(31).wrapping_add(arg);
+        acc = acc.checked_mul(31)
+            .and_then(|v| v.checked_add(arg))
+            .ok_or(QttError::CapacityExceeded)?;
     }
-    acc
+    Ok(acc)
 }
 
 struct EvalEnv {
@@ -1349,8 +1385,7 @@ impl EvalEnv {
         let mut idx = 0usize;
         while idx < self.len {
             if self.ids[idx] == id {
-                self.vals[idx] = val;
-                return Ok(());
+                return Err(QttError::DuplicateBindingId { binding: id });
             }
             idx += 1;
         }
@@ -1402,7 +1437,15 @@ pub fn eval_qtt_runtime(
     check_qtt(ir)?;
     let mut env = EvalEnv::new();
     for &(id, val) in param_inputs {
+        if !ir.params().iter().any(|param| param.id == id) {
+            return Err(QttError::UnknownBinding { binding: id });
+        }
         env.set(id, val)?;
+    }
+    for param in ir.params() {
+        if param.qty.is_runtime() {
+            env.get(param.id)?;
+        }
     }
     let mut outcome = RuntimeEvalOutcome::empty();
     let mut stack = [EvalControl::EMPTY; MAX_QTT_BRANCH_DEPTH];
@@ -1418,7 +1461,7 @@ pub fn eval_qtt_runtime(
                         QttRhs::ConstInt(c) => c,
                         QttRhs::UseVar(v) => env.get(v)?,
                         QttRhs::BinaryOp { op, lhs, rhs } => {
-                            eval_binop(op, env.get(lhs)?, env.get(rhs)?)
+                            eval_binop(op, env.get(lhs)?, env.get(rhs)?)?
                         }
                         QttRhs::Call {
                             callee_id,
@@ -1436,7 +1479,7 @@ pub fn eval_qtt_runtime(
                                 }
                                 idx += 1;
                             }
-                            eval_call_deterministic(callee_id, &rt_vals[..rt_len])
+                            eval_call_deterministic(callee_id, &rt_vals[..rt_len])?
                         }
                         QttRhs::ProofWitness { subject } => {
                             return Err(QttError::GhostLeakToRuntime {
@@ -1543,7 +1586,13 @@ pub fn eval_erased_runtime(
 ) -> Result<RuntimeEvalOutcome, QttError> {
     let mut env = EvalEnv::new();
     for &(id, val) in param_inputs {
+        if !erased.runtime_params().iter().any(|param| param.id == id) {
+            return Err(QttError::UnknownBinding { binding: id });
+        }
         env.set(id, val)?;
+    }
+    for param in erased.runtime_params() {
+        env.get(param.id)?;
     }
     let mut outcome = RuntimeEvalOutcome::empty();
     let mut stack = [EvalControl::EMPTY; MAX_QTT_BRANCH_DEPTH];
@@ -1559,7 +1608,7 @@ pub fn eval_erased_runtime(
                         ErasedRhs::ConstInt(c) => c,
                         ErasedRhs::UseVar(v) => env.get(v)?,
                         ErasedRhs::BinaryOp { op, lhs, rhs } => {
-                            eval_binop(op, env.get(lhs)?, env.get(rhs)?)
+                            eval_binop(op, env.get(lhs)?, env.get(rhs)?)?
                         }
                         ErasedRhs::Call {
                             callee_id,
@@ -1573,7 +1622,7 @@ pub fn eval_erased_runtime(
                                 rt_vals[idx] = env.get(args[idx])?;
                                 idx += 1;
                             }
-                            eval_call_deterministic(callee_id, &rt_vals[..n])
+                            eval_call_deterministic(callee_id, &rt_vals[..n])?
                         }
                     };
                     env.set(dst, val)?;

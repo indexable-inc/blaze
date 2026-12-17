@@ -27,6 +27,24 @@
         "crates/blaze-sim/src/storage.rs",
         "crates/blaze-sim/src/tape.rs"
       ]
+    },
+    {
+      "lane": "H198",
+      "severity": "P1",
+      "summary": "Harden replay, corpus retention, and formal search exhaustion.",
+      "mechanism": "Validate pending proposals, prefix values and counts, board bounds, failure text and overrun precedence. Refuse incomplete corpus replays and oversized discoveries. Propagate DPOR index errors, check lasso capacity and quorum arithmetic, and restart witness minimization after deletions with explicit exhaustion reporting. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-sim/src/board.rs",
+        "crates/blaze-sim/src/check.rs",
+        "crates/blaze-sim/src/formal/buchi.rs",
+        "crates/blaze-sim/src/formal/dpor.rs",
+        "crates/blaze-sim/src/formal/linearizability.rs",
+        "crates/blaze-sim/src/formal/quorum.rs",
+        "crates/blaze-sim/src/guided.rs",
+        "crates/blaze-sim/src/search.rs",
+        "crates/blaze-sim/src/shrink.rs",
+        "crates/blaze-sim/src/tape.rs"
+      ]
     }
   ],
   "open": [

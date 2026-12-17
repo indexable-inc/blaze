@@ -339,21 +339,21 @@ fn drive_observing<O: Outcome>(
     )
 }
 
-/// How a case ended: discarded, then overran, then a panic, then what the body returned.
+/// Exhaustion takes precedence even if the body caught the panic and discarded the case.
 fn decide<O: Outcome>(
     record: &Record,
     result: std::thread::Result<O>,
     kept: Option<Kept>,
 ) -> Ended {
-    if record.discarded {
-        return Ended::Discarded;
-    }
     if record.overran {
         let text = match kept {
             Some(kept) => kept.message,
             None => "the case drew more than its bound of choices".to_owned(),
         };
         return Ended::Failed(Failure { origin: Origin::Overran, text });
+    }
+    if record.discarded {
+        return Ended::Discarded;
     }
     match result {
         Ok(outcome) => outcome.ended(),
@@ -460,7 +460,12 @@ fn search_on_board_observing<O: Outcome, P: Page>(
             let outcome = body(&tape);
             tape.finish(&mut record);
             tally.choices += drawn(&record);
-            match ended_on_board(&record, outcome) {
+            let ended = ended_on_board(&record, outcome);
+            if record.clamped != 0 || record.unused != 0 {
+                let verdict = Verdict::Misfit { clamped: record.clamped, unused: record.unused, ended };
+                return end_on_board(board, case, tally, verdict);
+            }
+            match ended {
                 Ended::Passed => tally.passed += 1,
                 Ended::Discarded => tally.discarded += 1,
                 Ended::Failed(failure) => {
@@ -566,12 +571,12 @@ fn drawn(record: &Record) -> u64 {
 /// How a case on a board ended: there is no panic to catch, and a discard or an overrun panics
 /// in the tape, so what is left is what the body returned.
 fn ended_on_board<O: Outcome>(record: &Record, outcome: O) -> Ended {
-    if record.discarded {
-        return Ended::Discarded;
-    }
     if record.overran {
         let text = "the case drew more than its bound of choices".to_owned();
         return Ended::Failed(Failure { origin: Origin::Overran, text });
+    }
+    if record.discarded {
+        return Ended::Discarded;
     }
     outcome.ended()
 }

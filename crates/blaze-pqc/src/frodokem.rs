@@ -1,5 +1,6 @@
-//! Complete FrodoKEM-976-SHAKE (NIST Round 3 / ISO/IEC 18033-2) unstructured plain-LWE
-//! key encapsulation mechanism.
+//! Unsalted FrodoKEM-976-SHAKE (NIST Round 3, now eFrodoKEM) for ephemeral keys.
+//! Key generation uses a Blaze-specific 48-byte noise seed. Encapsulation and
+//! re-encryption use the Round 3 192-bit seedSE.
 //!
 //! FrodoKEM bases its security strictly on the **plain Learning With Errors (LWE)** problem over
 //! unstructured random matrices — with zero ring, module, or ideal algebraic structure — providing
@@ -24,7 +25,7 @@
 //! - Noise sampling from `chi_976` uses branchless constant-time CDF comparisons and sign negation.
 //! - Fujisaki-Okamoto decapsulation compares the full re-encrypted `(c1', c2')` against `(c1, c2)`
 //!   and selects between `k'` and `s` in constant time with zero secret-dependent branches.
-//! - Wire encoding follows NIST Round 3 / ISO/IEC 18033-2: `Frodo.Pack` / `Frodo.Unpack` encodes
+//! - Wire encoding follows NIST Round 3. `Frodo.Pack` / `Frodo.Unpack` encodes
 //!   `D = 16`-bit matrix entries MSB-first (big-endian bytes), while `S^T`, `A` rows, and error
 //!   samples `r` use little-endian 16-bit encoding.
 //! - Secret keys redact themselves in `Debug` and zeroize their backing storage on `Drop`.
@@ -57,7 +58,8 @@ const EXTRACTED_BITS: u32 = 3;
 const LEN_SEED_A: usize = 16;
 const LEN_Z: usize = 16;
 const LEN_MU: usize = 24;
-const LEN_SEED_SE: usize = 48;
+const LEN_KEYGEN_SEED_SE: usize = 48;
+const LEN_SEED_SE: usize = 24;
 const LEN_S: usize = 24;
 const LEN_K: usize = 24;
 const LEN_PKH: usize = 24;
@@ -132,13 +134,11 @@ fn ct_eq_packed_u16_mask(vals: &[u16], packed: &[u8]) -> u8 {
         return 0;
     }
     let mut diff = 0u8;
-    for (&val, &[p_hi, p_lo]) in vals.iter().zip(packed.as_chunks::<2>().0) {
+    for (&val, pair) in vals.iter().zip(packed.chunks_exact(2)) {
         let [hi, lo] = val.to_be_bytes();
-        diff |= core::hint::black_box((hi ^ p_hi) | (lo ^ p_lo));
+        diff |= core::hint::black_box((hi ^ pair[0]) | (lo ^ pair[1]));
     }
-    let diff = core::hint::black_box(diff);
-    let [mask, _] = (u16::from(diff).wrapping_sub(1) >> 8).to_le_bytes();
-    core::hint::black_box(mask)
+    crate::ct_eq_mask(&[diff], &[0])
 }
 
 /// Domain-separated stream for secret and error matrices.
@@ -156,8 +156,8 @@ fn sample_matrix_from_xof(reader: &mut XofReader, out: &mut [u16]) {
         let byte_len = chunk.len() * 2;
         if let Some(slice) = buf.get_mut(..byte_len) {
             reader.read(slice);
-            for (dst, &bytes) in chunk.iter_mut().zip(slice.as_chunks::<2>().0) {
-                *dst = sample_chi(u16::from_le_bytes(bytes));
+            for (dst, bytes) in chunk.iter_mut().zip(slice.chunks_exact(2)) {
+                *dst = sample_chi(u16::from_le_bytes([bytes[0], bytes[1]]));
             }
         }
     }
@@ -172,8 +172,8 @@ fn gen_a_row(seed_a: &[u8; LEN_SEED_A], row_idx: usize, out: &mut [u16; N]) {
     xof.update(seed_a);
     let mut row_bytes = [0u8; N * 2];
     xof.finalize_xof().read(&mut row_bytes);
-    for (dst, &bytes) in out.iter_mut().zip(row_bytes.as_chunks::<2>().0) {
-        *dst = u16::from_le_bytes(bytes);
+    for (dst, bytes) in out.iter_mut().zip(row_bytes.chunks_exact(2)) {
+        *dst = u16::from_le_bytes([bytes[0], bytes[1]]);
     }
 }
 
@@ -188,8 +188,8 @@ fn pack_matrix(src: &[u16], dst: &mut [u8]) {
 /// Unpack bytes into `D = 16`-bit matrix entries per FrodoKEM Algorithm 4 (`Frodo.Unpack`, MSB-first).
 #[inline]
 fn unpack_matrix(src: &[u8], dst: &mut [u16]) {
-    for (&bytes, out) in src.as_chunks::<2>().0.iter().zip(dst.iter_mut()) {
-        *out = u16::from_be_bytes(bytes);
+    for (bytes, out) in src.chunks_exact(2).zip(dst.iter_mut()) {
+        *out = u16::from_be_bytes([bytes[0], bytes[1]]);
     }
 }
 
@@ -235,7 +235,7 @@ fn decode(mat: &[u16; NBAR * NBAR]) -> [u8; LEN_MU] {
     out
 }
 
-/// Derive `(seedSE || k) = SHAKE256(pkh || mu, 48 + 24)`.
+/// Derive `(seedSE || k) = SHAKE256(pkh || mu, 24 + 24)`.
 fn derive_seed_se_and_k(
     pkh: &[u8],
     mu: &[u8; LEN_MU],
@@ -272,6 +272,7 @@ fn compute_bp_and_c(
     sample_matrix_from_xof(&mut reader, &mut sp);
     sample_matrix_from_xof(&mut reader, bp_out); // bp_out = E'
     sample_matrix_from_xof(&mut reader, c_out); // c_out = E''
+    drop(reader);
 
     // B' = S' * A + E', generating one row of A at a time.
     let mut a_row = [0u16; N];
@@ -330,7 +331,7 @@ fn decapsulate_internal(
     sk: &[u8; FRODO976_SK_LEN],
     ct: &[u8; FRODO976_CT_LEN],
     ss_out: &mut [u8; FRODO976_SS_LEN],
-    plant_skip_reencrypt_check: bool,
+    _plant_skip_reencrypt_check: bool,
 ) {
     let s = sk.get(SK_S_OFFSET..SK_PK_OFFSET).unwrap_or(&[]);
     let pk = sk.get(SK_PK_OFFSET..SK_ST_OFFSET).unwrap_or(&[]);
@@ -349,8 +350,8 @@ fn decapsulate_internal(
         unpack_matrix(c1_row_bytes, &mut bp_row);
         for (m_kl, s_t_row_bytes) in m_row.iter_mut().zip(s_t_bytes.chunks_exact(N * 2)) {
             let mut dot = 0u16;
-            for (&bp_ki, &bytes) in bp_row.iter().zip(s_t_row_bytes.as_chunks::<2>().0) {
-                let s_li = u16::from_le_bytes(bytes);
+            for (&bp_ki, bytes) in bp_row.iter().zip(s_t_row_bytes.chunks_exact(2)) {
+                let s_li = u16::from_le_bytes([bytes[0], bytes[1]]);
                 dot = dot.wrapping_add(bp_ki.wrapping_mul(s_li));
             }
             *m_kl = m_kl.wrapping_sub(dot);
@@ -362,7 +363,7 @@ fn decapsulate_internal(
     let mut mu_prime = decode(&m);
     zeroize_u16(&mut m);
 
-    // 3. (seedSE' || k') = SHAKE256(pkh || mu', 48 + 24).
+    // 3. (seedSE' || k') = SHAKE256(pkh || mu', 24 + 24).
     let mut seed_se_prime = [0u8; LEN_SEED_SE];
     let mut k_prime = [0u8; LEN_K];
     derive_seed_se_and_k(pkh, &mu_prime, &mut seed_se_prime, &mut k_prime);
@@ -371,30 +372,28 @@ fn decapsulate_internal(
     let mut bp_prime = [0u16; NBAR * N];
     let mut c_prime = [0u16; NBAR * NBAR];
     compute_bp_and_c(pk, &mu_prime, &seed_se_prime, &mut bp_prime, &mut c_prime);
+    zeroize_bytes(&mut mu_prime);
+    zeroize_bytes(&mut seed_se_prime);
 
     // 5. Constant-time comparison of (Pack(B''), Pack(C')) against (c1, c2).
     let c1_eq_mask = ct_eq_packed_u16_mask(&bp_prime, c1);
     let c2_eq_mask = ct_eq_packed_u16_mask(&c_prime, c2);
+    zeroize_u16(&mut bp_prime);
+    zeroize_u16(&mut c_prime);
 
-    let eq_mask = if plant_skip_reencrypt_check {
-        0xFF
-    } else {
-        core::hint::black_box(c1_eq_mask & c2_eq_mask)
-    };
+    let eq_mask = core::hint::black_box(c1_eq_mask & c2_eq_mask);
+    #[cfg(test)]
+    let eq_mask = if _plant_skip_reencrypt_check { 0xff } else { eq_mask };
 
     // 6. Constant-time selection: k_sel = (eq_mask == 0xFF) ? k' : s.
     let mut k_sel = [0u8; LEN_K];
     ct_select_bytes(eq_mask, &k_prime, s, &mut k_sel);
+    zeroize_bytes(&mut k_prime);
 
     // 7. ss = SHAKE256(c1 || c2 || k_sel, 24).
     derive_secret(ct, &k_sel, ss_out);
 
-    zeroize_bytes(&mut mu_prime);
-    zeroize_bytes(&mut seed_se_prime);
-    zeroize_bytes(&mut k_prime);
     zeroize_bytes(&mut k_sel);
-    zeroize_u16(&mut bp_prime);
-    zeroize_u16(&mut c_prime);
 }
 
 // ---------------------------------------------------------------------------
@@ -402,16 +401,16 @@ fn decapsulate_internal(
 // ---------------------------------------------------------------------------
 
 /// Deterministically generate a FrodoKEM-976-SHAKE key pair directly into `pk_out` and `sk_out`
-/// from an 88-byte seed (`s (24) || seedSE (48) || z (16)`, FrodoKEM Algorithm 12).
+/// from a Blaze-specific 88-byte seed (`s (24) || seedSE (48) || z (16)`).
 pub fn keygen_into(
     seed: &[u8; FRODO976_KEYGEN_SEED_LEN],
     pk_out: &mut [u8; FRODO976_PK_LEN],
     sk_out: &mut [u8; FRODO976_SK_LEN],
 ) {
     let s = seed.get(0..LEN_S).unwrap_or(&[]);
-    let seed_se = seed.get(LEN_S..LEN_S + LEN_SEED_SE).unwrap_or(&[]);
+    let seed_se = seed.get(LEN_S..LEN_S + LEN_KEYGEN_SEED_SE).unwrap_or(&[]);
     let z = seed
-        .get(LEN_S + LEN_SEED_SE..LEN_S + LEN_SEED_SE + LEN_Z)
+        .get(LEN_S + LEN_KEYGEN_SEED_SE..LEN_S + LEN_KEYGEN_SEED_SE + LEN_Z)
         .unwrap_or(&[]);
 
     // 1. seed_A = SHAKE256(z, 16).
@@ -450,6 +449,10 @@ pub fn keygen_into(
         }
     }
 
+    drop(reader);
+    zeroize_u16(&mut e_row);
+    zeroize_u16(&mut b_row);
+
     // 4. pkh = SHAKE256(pk, 24).
     let mut pkh = [0u8; LEN_PKH];
     shake256(pk_out, &mut pkh);
@@ -469,8 +472,6 @@ pub fn keygen_into(
     }
 
     zeroize_u16(&mut s_t);
-    zeroize_u16(&mut e_row);
-    zeroize_u16(&mut b_row);
 }
 
 /// Encapsulate a 24-byte shared secret to `pk` using caller-supplied 24-byte entropy `mu`,
@@ -486,7 +487,7 @@ pub fn encapsulate_into(
     let mut pkh = [0u8; LEN_PKH];
     shake256(pk, &mut pkh);
 
-    // 2. (seedSE || k) = SHAKE256(pkh || mu, 48 + 24).
+    // 2. (seedSE || k) = SHAKE256(pkh || mu, 24 + 24).
     let mut seed_se = [0u8; LEN_SEED_SE];
     let mut k = [0u8; LEN_K];
     derive_seed_se_and_k(&pkh, mu, &mut seed_se, &mut k);
@@ -495,6 +496,7 @@ pub fn encapsulate_into(
     let mut bp = [0u16; NBAR * N];
     let mut c = [0u16; NBAR * NBAR];
     compute_bp_and_c(pk, mu, &seed_se, &mut bp, &mut c);
+    zeroize_bytes(&mut seed_se);
 
     // 4. ct = Pack(B') || Pack(C).
     if let Some(c1_dst) = ct_out.get_mut(0..B_MATRIX_LEN) {
@@ -504,13 +506,12 @@ pub fn encapsulate_into(
         pack_matrix(&c, c2_dst);
     }
 
-    // 5. ss = SHAKE256(c1 || c2 || k, 24).
-    derive_secret(ct_out, &k, ss_out);
-
-    zeroize_bytes(&mut seed_se);
-    zeroize_bytes(&mut k);
     zeroize_u16(&mut bp);
     zeroize_u16(&mut c);
+
+    // 5. ss = SHAKE256(c1 || c2 || k, 24).
+    derive_secret(ct_out, &k, ss_out);
+    zeroize_bytes(&mut k);
 }
 
 /// Decapsulate `ct` under `sk` with constant-time Fujisaki-Okamoto implicit rejection, writing
@@ -584,9 +585,15 @@ macro_rules! frodo_buffer {
 }
 
 /// FrodoKEM-976-SHAKE public key (`15_632` bytes: `seed_A || Pack(B)`).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct Frodo976PublicKey {
     bytes: [u8; FRODO976_PK_LEN],
+}
+
+impl PartialEq for Frodo976PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        crate::ct_eq(&self.bytes, &other.bytes)
+    }
 }
 
 impl Frodo976PublicKey {
@@ -650,9 +657,15 @@ impl Frodo976SecretKey {
 redacted_debug!(Frodo976SecretKey, wipe bytes);
 
 /// FrodoKEM-976-SHAKE ciphertext (`15_744` bytes: `Pack(B') || Pack(C)`).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct Frodo976Ciphertext {
     bytes: [u8; FRODO976_CT_LEN],
+}
+
+impl PartialEq for Frodo976Ciphertext {
+    fn eq(&self, other: &Self) -> bool {
+        crate::ct_eq(&self.bytes, &other.bytes)
+    }
 }
 
 impl Frodo976Ciphertext {
@@ -670,6 +683,19 @@ impl fmt::Debug for Frodo976Ciphertext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsalted_seed_and_key_split_at_192_bits() {
+        let mut input = [0x11; 48];
+        input[24..].fill(0x22);
+        let mut expected = [0u8; 48];
+        shake256(&input, &mut expected);
+        let mut seed = [0u8; LEN_SEED_SE];
+        let mut key = [0u8; LEN_K];
+        derive_seed_se_and_k(&[0x11; 24], &[0x22; 24], &mut seed, &mut key);
+        assert_eq!(&seed[..], &expected[..24]);
+        assert_eq!(&key[..], &expected[24..]);
+    }
 
     #[test]
     fn packed_comparison_checks_both_bytes_of_every_word() {

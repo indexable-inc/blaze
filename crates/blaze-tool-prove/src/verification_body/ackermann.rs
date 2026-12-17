@@ -82,7 +82,7 @@ struct Lower<'r, 'id, 'a> {
 
 impl<'a> Lower<'_, '_, 'a> {
     fn visit(&mut self, depth: u32) -> Result<(), BvLowerError> {
-        let limit = self.ir.limits().max_depth;
+        let limit = self.ir.limits().max_depth.min(blaze_verify::VerifyLimits::SHIPPED.max_depth);
         if depth > limit {
             return Err(VerifyError::DepthExceeded { depth, limit }.into());
         }
@@ -162,8 +162,13 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.builder.bv_ite(test, yes, no)
             }
             Expr::App { func, args_start, args_len } => {
-                let mut args = Scratch::with_capacity(usize::from(args_len));
-                for &arg in self.ir.app_args(args_start, args_len) {
+                let actual = self.ir.app_args(args_start, args_len);
+                let expected = usize::from(self.ir.func_info(func)?.arity.0);
+                if actual.len() != usize::from(args_len) || actual.len() != expected {
+                    return Err(VerifyError::InvalidSpecDef { func }.into());
+                }
+                let mut args = Scratch::with_capacity(expected);
+                for &arg in actual {
                     args.push(self.expr(arg, child)?);
                 }
                 self.application(func, args, u32::from(args_len))?

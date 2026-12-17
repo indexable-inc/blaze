@@ -347,21 +347,20 @@ fn alloc_wut_node(
     Ok(Some(idx))
 }
 
-fn append_child(nodes: &mut [WutNode], parent: u32, child: u32) {
-    let Ok(p_idx) = usize::try_from(parent) else {
-        return;
-    };
+fn append_child(nodes: &mut [WutNode], parent: u32, child: u32) -> Result<(), DporError> {
+    let p_idx = usize::try_from(parent).map_err(|_| DporError::AllocFailure)?;
     let first = nodes[p_idx].first_child;
     if first == NO_NODE {
         nodes[p_idx].first_child = child;
-        return;
+        return Ok(());
     }
     let mut cur = first;
-    while let Ok(c_idx) = usize::try_from(cur) {
+    loop {
+        let c_idx = usize::try_from(cur).map_err(|_| DporError::AllocFailure)?;
         let next = nodes[c_idx].next_sibling;
         if next == NO_NODE {
             nodes[c_idx].next_sibling = child;
-            return;
+            return Ok(());
         }
         cur = next;
     }
@@ -423,9 +422,7 @@ fn wut_has_covering_leaf(
     used: &mut [u8],
     cover_stack: &mut CompactVec<CoverStep>,
 ) -> Result<bool, DporError> using alloc: Alloc<'_> {
-    let Ok(root_idx) = usize::try_from(wut_root) else {
-        return Ok(false);
-    };
+    let root_idx = usize::try_from(wut_root).map_err(|_| DporError::AllocFailure)?;
     let root_first = nodes[root_idx].first_child;
     if root_first == NO_NODE {
         return Ok(false);
@@ -448,9 +445,7 @@ fn wut_has_covering_leaf(
             }
             continue;
         }
-        let Ok(ch_usize) = usize::try_from(ch) else {
-            break;
-        };
+        let ch_usize = usize::try_from(ch).map_err(|_| DporError::AllocFailure)?;
         let ch_node = nodes[ch_usize];
         cover_stack.as_mut_slice()[top_idx].next_child = ch_node.next_sibling;
 
@@ -530,15 +525,11 @@ fn insert_into_wut<M: ConcurrentModel>(
     // Walk down the maximal weakly-initial prefix already present in the wakeup tree.
     let mut parent = wut_root;
     loop {
-        let Ok(p_idx) = usize::try_from(parent) else {
-            break;
-        };
+        let p_idx = usize::try_from(parent).map_err(|_| DporError::AllocFailure)?;
         let mut cur_child = ws.wut_nodes.as_slice()[p_idx].first_child;
         let mut matched_child: Option<(u32, Option<usize>)> = None;
         while cur_child != NO_NODE {
-            let Ok(c_idx) = usize::try_from(cur_child) else {
-                break;
-            };
+            let c_idx = usize::try_from(cur_child).map_err(|_| DporError::AllocFailure)?;
             let node = ws.wut_nodes.as_slice()[c_idx];
             if let Some(m) = weakly_initial_step(node.event, ws.race_v.as_slice(), ws.used.as_slice())
             {
@@ -567,7 +558,7 @@ fn insert_into_wut<M: ConcurrentModel>(
             else {
                 return Ok(false);
             };
-            append_child(ws.wut_nodes.as_mut_slice(), parent, new_node);
+            append_child(ws.wut_nodes.as_mut_slice(), parent, new_node)?;
             parent = new_node;
         }
         i += 1;
@@ -754,14 +745,11 @@ pub fn explore<M: ConcurrentModel>(
         // thread to this depth's sleep set before exploring remaining siblings.
         let prev_active = ws.frames.as_slice()[depth].active_child;
         if prev_active != NO_NODE {
-            let Ok(act_idx) = usize::try_from(prev_active) else {
-                return Err(DporError::AllocFailure);
-            };
+            let act_idx = usize::try_from(prev_active).map_err(|_| DporError::AllocFailure)?;
             let act_node = ws.wut_nodes.as_slice()[act_idx];
             let root_id = ws.frames.as_slice()[depth].wut_root;
-            if let Ok(r_idx) = usize::try_from(root_id) {
-                ws.wut_nodes.as_mut_slice()[r_idx].first_child = act_node.next_sibling;
-            }
+            let r_idx = usize::try_from(root_id).map_err(|_| DporError::AllocFailure)?;
+            ws.wut_nodes.as_mut_slice()[r_idx].first_child = act_node.next_sibling;
             ws.frames.as_mut_slice()[depth].sleep.insert(act_node.event.thread);
             ws.frames.as_mut_slice()[depth].active_child = NO_NODE;
         }
@@ -771,9 +759,7 @@ pub fn explore<M: ConcurrentModel>(
         if !ws.frames.as_slice()[depth].entered {
             ws.frames.as_mut_slice()[depth].entered = true;
             let root_id = ws.frames.as_slice()[depth].wut_root;
-            let Ok(r_idx) = usize::try_from(root_id) else {
-                return Err(DporError::AllocFailure);
-            };
+            let r_idx = usize::try_from(root_id).map_err(|_| DporError::AllocFailure)?;
             let pending = ws.wut_nodes.as_slice()[r_idx].first_child;
             let frame = &ws.frames.as_slice()[depth];
             let mut any_enabled = false;
@@ -825,7 +811,7 @@ pub fn explore<M: ConcurrentModel>(
                             stats,
                         });
                     };
-                    append_child(ws.wut_nodes.as_mut_slice(), root_id, child_id);
+                    append_child(ws.wut_nodes.as_mut_slice(), root_id, child_id)?;
                 } else {
                     if any_enabled {
                         stats.sleep_blocked = stats.sleep_blocked.saturating_add(1);
@@ -852,9 +838,7 @@ pub fn explore<M: ConcurrentModel>(
 
         // Pick the next leftmost child from this node's wakeup tree, or backtrack if exhausted.
         let root_id = ws.frames.as_slice()[depth].wut_root;
-        let Ok(r_idx) = usize::try_from(root_id) else {
-            return Err(DporError::AllocFailure);
-        };
+        let r_idx = usize::try_from(root_id).map_err(|_| DporError::AllocFailure)?;
         let next_child = ws.wut_nodes.as_slice()[r_idx].first_child;
         if next_child == NO_NODE {
             let _ = ws.frames.pop();
@@ -866,9 +850,7 @@ pub fn explore<M: ConcurrentModel>(
             return Ok(DporOutcome::BoundExceeded { bound: DporBound::MaxDepth, stats });
         }
 
-        let Ok(c_idx) = usize::try_from(next_child) else {
-            return Err(DporError::AllocFailure);
-        };
+        let c_idx = usize::try_from(next_child).map_err(|_| DporError::AllocFailure)?;
         let scheduled_thread = ws.wut_nodes.as_slice()[c_idx].event.thread;
         let Some(live_access) =
             model.next_access(&ws.frames.as_slice()[depth].state, scheduled_thread)
@@ -922,7 +904,7 @@ pub fn explore<M: ConcurrentModel>(
                         });
                     };
                     stats.races_detected = stats.races_detected.saturating_add(1);
-                    append_child(ws.wut_nodes.as_mut_slice(), root_id, child);
+                    append_child(ws.wut_nodes.as_mut_slice(), root_id, child)?;
                 }
             }
         }

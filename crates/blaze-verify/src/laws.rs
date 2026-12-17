@@ -271,7 +271,7 @@ impl AlgebraicLawForm {
 pub enum LawProofHint {
     /// No explicit proof item supplied; try automatic discharge.
     Auto,
-    /// Verified external zero-TCB Lean 4 theorem (`proof name = lean:Module.theorem;`).
+    /// External Lean 4 theorem reference (`proof name = lean:Module.theorem;`).
     LeanRef(LeanTheorem),
     /// Inline proof expression extracted from `proof name = <expr>;` (requires solver/Lean check).
     InlineExpr(TextHead<128>),
@@ -389,7 +389,7 @@ pub enum NeedsProofReason {
 /// Outcome of checking one trait law obligation or running a bounded law falsifier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LawCheckResult {
-    /// Discharged automatically by the in-process deductive solver or exhaustive bounded check.
+    /// Discharged automatically by the in-process deductive solver.
     DischargedAuto { digest: ProofDigest, steps_used: u32 },
     /// Discharged by an isolated zero-TCB Lean 4 theorem reference.
     DischargedProofRef(LeanTheorem),
@@ -422,8 +422,7 @@ impl Plants for LawPlant {}
 
 /// Checks a [`LawObligation`] using deterministic [`LawFuel`] (zero wall-clock timeouts).
 ///
-/// 1. If the `impl` supplies `proof <name> = lean:Module.theorem;`, returns
-///    [`LawCheckResult::DischargedProofRef`].
+/// 1. External theorem names and unparsed expressions require independent verification.
 /// 2. If the obligation carries a recognized [`AlgebraicLawForm`], constructs the exact [`VerifyIr`]
 ///    predicate and discharges it via [`crate::solver::prove_pred`].
 /// 3. Otherwise returns [`LawCheckResult::NeedsProof`] with the obligation's deterministic digest.
@@ -433,18 +432,27 @@ pub fn check_law_obligation<'id>(
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<LawCheckResult, VerifyError> {
     match ob.proof_hint {
-        LawProofHint::LeanRef(thm) => return Ok(LawCheckResult::DischargedProofRef(thm)),
-        LawProofHint::ExternalRequired => {
+        LawProofHint::LeanRef(_) | LawProofHint::InlineExpr(_) | LawProofHint::ExternalRequired => {
             return Ok(LawCheckResult::NeedsProof {
                 obligation_digest: ob.digest(),
                 reason: NeedsProofReason::ExternalProofRequested,
                 hint: None,
             });
         }
-        LawProofHint::Auto | LawProofHint::InlineExpr(_) => {}
+        LawProofHint::Auto => {}
     }
 
-    let Some(form) = ob.algebraic_form else {
+    let Some(form) = ob.algebraic_form.filter(|_| {
+        ob.law.arity == ob.law.kind.arity()
+            && !ob.law.law_name.is_cut()
+            && ob.law.law_name.kept() == ob.law.kind.canonical_name()
+            && !ob.law.trait_name.is_cut()
+            && !ob.impl_target.is_cut()
+            && !ob.law.trait_name.kept().trim().is_empty()
+            && !ob.impl_target.kept().trim().is_empty()
+            && !ob.law.trait_name.kept().as_bytes().contains(&0)
+            && !ob.impl_target.kept().as_bytes().contains(&0)
+    }) else {
         return Ok(LawCheckResult::NeedsProof {
             obligation_digest: ob.digest(),
             reason: NeedsProofReason::NoAlgebraicForm,
@@ -468,7 +476,7 @@ pub fn check_law_obligation<'id>(
     let verdict = LinearGuard::new(prove_pred(&ir, pred, alloc), |v: Verdict<'_>| v.free(alloc));
     match &*verdict {
         Verdict::Proved(proof) => Ok(LawCheckResult::DischargedAuto {
-            digest: proof.digest(),
+            digest: ob.digest(),
             steps_used: proof.steps_used(),
         }),
         Verdict::Counterexample { model, steps_used, .. } => {
@@ -806,9 +814,11 @@ where
         };
     }
 
-    LawCheckResult::DischargedAuto {
-        digest: falsifier_pass_digest("ord", tested),
-        steps_used: tested,
+    // The sample set carries no evidence of complete domain coverage.
+    LawCheckResult::NeedsProof {
+        obligation_digest: falsifier_pass_digest("ord", tested),
+        reason: NeedsProofReason::NoAlgebraicForm,
+        hint: None,
     }
 }
 
@@ -939,9 +949,11 @@ where
         };
     }
 
-    LawCheckResult::DischargedAuto {
-        digest: falsifier_pass_digest("hash_eq", tested),
-        steps_used: tested,
+    // The sample set carries no evidence of complete domain coverage.
+    LawCheckResult::NeedsProof {
+        obligation_digest: falsifier_pass_digest("hash_eq", tested),
+        reason: NeedsProofReason::NoAlgebraicForm,
+        hint: None,
     }
 }
 
@@ -992,7 +1004,7 @@ where
     S: Fn(&P, &P) -> bool,
     W: Fn(&P, &[P]) -> Option<i64>,
 {
-    if samples.is_empty() || fuel.max_vectors == 0 {
+    if pats.is_empty() || samples.is_empty() || fuel.max_vectors == 0 {
         return LawCheckResult::NeedsProof {
             obligation_digest: falsifier_pass_digest("pattern_domain_empty_or_zero_fuel", 0),
             reason: NeedsProofReason::FuelExhausted,
@@ -1092,9 +1104,11 @@ where
         };
     }
 
-    LawCheckResult::DischargedAuto {
-        digest: falsifier_pass_digest("pattern_domain", tested),
-        steps_used: tested,
+    // The sample set carries no evidence of complete domain coverage.
+    LawCheckResult::NeedsProof {
+        obligation_digest: falsifier_pass_digest("pattern_domain", tested),
+        reason: NeedsProofReason::NoAlgebraicForm,
+        hint: None,
     }
 }
 
@@ -1104,6 +1118,14 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
     let trait_name = ob.law.trait_name.kept();
     let law_name = ob.law.law_name.kept();
     let target = ob.impl_target.kept();
+    if ob.law.trait_name.is_cut() || ob.law.law_name.is_cut() || ob.impl_target.is_cut()
+        || ob.law.arity != ob.law.kind.arity() || law_name != ob.law.kind.canonical_name()
+        || [trait_name, target].iter().any(|s| {
+            s.trim().is_empty() || s.contains("-/") || s.contains("/-") || s.chars().any(char::is_control)
+        })
+    {
+        return Err(fmt::Error);
+    }
     let theorem_leaf = match &ob.proof_hint {
         LawProofHint::LeanRef(thm) => thm.as_str().rsplit('.').next().unwrap_or(law_name),
         LawProofHint::Auto | LawProofHint::InlineExpr(_) | LawProofHint::ExternalRequired => {
@@ -1115,42 +1137,10 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
     writeln!(out, "set_option maxHeartbeats 200000")?;
     writeln!(out, "namespace BlazeLir.LawfulTraits")?;
     match ob.law.kind {
-        LawKind::OrdReflexive => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (cmp : Int → Int → Ordering) (h : ∀ a, cmp a a = Ordering.eq) (a : Int) : cmp a a = Ordering.eq := h a"
-            )?;
-        }
-        LawKind::OrdAntisymmetric => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (cmp : Int → Int → Ordering) (h : ∀ a b, cmp a b = (cmp b a).swap) (a b : Int) : cmp a b = (cmp b a).swap := h a b"
-            )?;
-        }
-        LawKind::OrdTransitive => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (le : Int → Int → Prop) (h : ∀ a b c, le a b → le b c → le a c) (a b c : Int) (hab : le a b) (hbc : le b c) : le a c := h a b c hab hbc"
-            )?;
-        }
-        LawKind::EqReflexive => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (eqv : Int → Int → Prop) (h : ∀ a, eqv a a) (a : Int) : eqv a a := h a"
-            )?;
-        }
-        LawKind::EqSymmetric => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (eqv : Int → Int → Prop) (h : ∀ a b, eqv a b → eqv b a) (a b : Int) (hab : eqv a b) : eqv b a := h a b hab"
-            )?;
-        }
-        LawKind::EqTransitive => {
-            writeln!(
-                out,
-                "theorem {theorem_leaf} (eqv : Int → Int → Prop) (h : ∀ a b c, eqv a b → eqv b c → eqv a c) (a b c : Int) (hab : eqv a b) (hbc : eqv b c) : eqv a c := h a b c hab hbc"
-            )?;
-        }
+        // A generic comparator with the law itself as a hypothesis is circular.
+        LawKind::OrdReflexive | LawKind::OrdAntisymmetric | LawKind::OrdTransitive
+        | LawKind::EqReflexive | LawKind::EqSymmetric | LawKind::EqTransitive
+        | LawKind::Custom => return Err(fmt::Error),
         LawKind::HashEqConsistent => {
             writeln!(
                 out,
@@ -1167,12 +1157,6 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
             writeln!(
                 out,
                 "theorem {theorem_leaf} (u_lo u_hi a_lo a_hi b_lo b_hi x : Int) (hu : u_lo ≤ x ∧ x ≤ u_hi) (hc : a_lo ≤ u_lo ∧ u_hi ≤ b_hi ∧ b_lo ≤ a_hi + 1) : (a_lo ≤ x ∧ x ≤ a_hi) ∨ (b_lo ≤ x ∧ x ≤ b_hi) := by omega"
-            )?;
-        }
-        LawKind::Custom => {
-            writeln!(
-                out,
-                "-- Custom law `{law_name}` on `{trait_name}` for `{target}` requires a domain-specific Lean proof."
             )?;
         }
     }
@@ -1295,11 +1279,11 @@ mod tests {
         // 1. Valid total orders pass!
         assert!(matches!(
             falsify_ord_laws(|a, b| a.cmp(&b), &samples, LawFuel::DEFAULT),
-            LawCheckResult::DischargedAuto { .. }
+            LawCheckResult::NeedsProof { reason: NeedsProofReason::NoAlgebraicForm, .. }
         ));
         assert!(matches!(
             falsify_ord_laws(|a, b| a.cmp(&b).reverse(), &samples, LawFuel::DEFAULT),
-            LawCheckResult::DischargedAuto { .. }
+            LawCheckResult::NeedsProof { reason: NeedsProofReason::NoAlgebraicForm, .. }
         ));
 
         // 2. Buggy `f32`-style `NaN` comparator (sentinel 99 always returns `Less`!):
@@ -1357,7 +1341,7 @@ mod tests {
                 &samples,
                 LawFuel::TIGHT,
             ),
-            LawCheckResult::DischargedAuto { .. }
+            LawCheckResult::NeedsProof { reason: NeedsProofReason::NoAlgebraicForm, .. }
         ));
 
         // Broken: mod-2 equality, identity hash -> `eq(0, 2) == true` but `hash(0) != hash(2)`!
@@ -1372,7 +1356,7 @@ mod tests {
                 if w.reason == WitnessReason::HashEqMismatch && w.args() == &[0, 2]
         ));
 
-        // Lean proof ref discharge + isolated Lean 4 v4.35.0 obligation emission.
+        // Unverified Lean proof reference + isolated Lean 4 v4.35.0 obligation emission.
         run_leak_checked(|alloc| {
             let thm = LeanTheorem::parse("BlazeLir.LawfulTraits.int_interval_subset_sound")
                 .expect("valid Lean theorem");
@@ -1383,7 +1367,9 @@ mod tests {
                 algebraic_form: None,
             };
             let res = check_law_obligation(&ob, LawFuel::TIGHT, alloc).unwrap();
-            assert_eq!(res, LawCheckResult::DischargedProofRef(thm));
+            assert!(matches!(res, LawCheckResult::NeedsProof {
+                reason: NeedsProofReason::ExternalProofRequested, ..
+            }));
 
             let mut buf = FixedString::<1024>::new();
             emit_lean_law_obligation(&ob, &mut buf).expect("emit Lean obligation");
@@ -1415,7 +1401,9 @@ mod tests {
                         reason: NeedsProofReason::FuelExhausted, ..
                     }));
                 } else {
-                    assert!(matches!(result, LawCheckResult::DischargedAuto { steps_used: 2, .. }));
+                    assert!(matches!(result, LawCheckResult::NeedsProof {
+                        reason: NeedsProofReason::NoAlgebraicForm, ..
+                    }));
                 }
             }
         }

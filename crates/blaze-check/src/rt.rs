@@ -392,7 +392,8 @@ impl Runtime {
             return Err(self.deadlock());
         };
         self.active = Some(next);
-        self.safe_point = self.path.pos() as u32;
+        self.safe_point = u32::try_from(self.path.pos())
+            .map_err(|_| String::from("blaze-check: DPOR schedule position exhausted"))?;
         self.record_access(next);
         if let Some(previous) = current {
             if self.threads[previous].state == State::Blocked(Wait::TimedPark) {
@@ -611,7 +612,7 @@ pub(crate) fn yield_now(at: At) -> Option<()> {
         th.state = State::Yield;
         th.behind = behind;
         th.last_yield = Some(th.clock.get(thread));
-        th.yields += 1;
+        th.yields = th.yields.checked_add(1).expect("blaze-check: yield count exhausted");
     });
     Some(())
 }

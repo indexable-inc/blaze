@@ -31,6 +31,26 @@
         "crates/blaze-verify/src/spec.rs",
         "crates/blaze-verify/src/vc.rs"
       ]
+    },
+    {
+      "lane": "H198",
+      "severity": "P0",
+      "summary": "Close unsound proof reuse, arithmetic, VC generation, law checking and SMT emission paths.",
+      "mechanism": "Reject malformed IR ranges, bindings, rewrites and budget exhaustion. Bind assume witnesses to contract predicates, quarantine decoded records until replay, invalidate stale code proofs and reject digest-only SMT witnesses. Validate termination before unfolding and snapshot entry values for refinement and prophecy checks. Reject unsupported BV operands, unsafe division and ambiguous signedness. Require proof beyond sampled laws and external theorem names. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-verify/src/codedb.rs",
+        "crates/blaze-verify/src/ir.rs",
+        "crates/blaze-verify/src/laws.rs",
+        "crates/blaze-verify/src/proof_db.rs",
+        "crates/blaze-verify/src/rewrite.rs",
+        "crates/blaze-verify/src/smtlib2.rs",
+        "crates/blaze-verify/src/solver.rs",
+        "crates/blaze-verify/src/spec.rs",
+        "crates/blaze-verify/src/tests_2040.rs",
+        "crates/blaze-verify/src/tv_cert.rs",
+        "crates/blaze-verify/src/unsafe_prove.rs",
+        "crates/blaze-verify/src/vc.rs"
+      ]
     }
   ],
   "open": [],

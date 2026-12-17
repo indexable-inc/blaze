@@ -11,7 +11,6 @@
 //! (assert (>= n 0))
 //! (assert (not (=> (and (<= 0 i) (< i n)) (< i n))))
 //! (check-sat)
-//! (get-model)
 //! ```
 
 #![blaze::sans_io]
@@ -25,8 +24,8 @@ use crate::ir::{
 };
 pub use crate::vc::{PruneStats, TheorySlice};
 use crate::vc::{
-    PrunedObligation, VcKind, is_builtin_smt_bv_op, is_const_expr, prune_and_isolate_context,
-    prune_context_for_slice,
+    PrunedObligation, VcKind, is_bitvector_func_name, is_builtin_smt_bv_op, is_const_expr,
+    prune_and_isolate_context, prune_context_for_slice,
 };
 
 /// Target SMT-LIB2 logic for emission.
@@ -90,13 +89,12 @@ impl<'a, W: Write> BoundedWriter<'a, W> {
 
 impl<W: Write> Write for BoundedWriter<'_, W> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let next = self.written.saturating_add(s.len());
-        if next > self.max_bytes {
+        if s.len() > self.max_bytes - self.written {
             self.overflowed = true;
             return Err(fmt::Error);
         }
         self.inner.write_str(s)?;
-        self.written = next;
+        self.written += s.len();
         Ok(())
     }
 }
@@ -367,7 +365,7 @@ fn emit_pruned_core<W: Write>(
         // Negated goal obligation: UNSAT iff valid.
         write_checked(&mut w, "(assert (not ")?;
         emit_pred(&mut w, ir, pruned.goal, smt_logic, scratch)?;
-        write_checked(&mut w, "))\n(check-sat)\n(get-model)\n")?;
+        write_checked(&mut w, "))\n(check-sat)\n")?;
         Ok(())
     })();
 
@@ -462,7 +460,9 @@ fn unsigned_bv_result(
         if depth > ir.limits().max_depth {
             return Err(SmtEmitError::DepthExceeded { depth, limit: ir.limits().max_depth });
         }
-        let next = depth.saturating_add(1);
+        let next = depth.checked_add(1).ok_or(SmtEmitError::DepthExceeded {
+            depth, limit: ir.limits().max_depth,
+        })?;
         match ir.expr(id).map_err(map_verify_err)? {
             Expr::Var(v) => {
                 let info = ir.var_info(v).map_err(map_verify_err)?;
@@ -473,12 +473,29 @@ fn unsigned_bv_result(
                 };
                 match sort {
                     IntSort::U64 | IntSort::Nat | IntSort::Bool => record(true)?,
-                    IntSort::Range { min, max } => record(min >= 0 && max > i128::from(i64::MAX))?,
+                    IntSort::Range { min, max } => {
+                        if min > max || min < i128::from(i64::MIN) || max > i128::from(u64::MAX)
+                            || (min < 0 && max > i128::from(i64::MAX))
+                        {
+                            return Err(SmtEmitError::IrError(VerifyError::InvalidExpr {
+                                expr: id, count: ir.expr_count(),
+                            }));
+                        }
+                        record(max > i128::from(i64::MAX))?;
+                    }
                     IntSort::Int | IntSort::I64 => record(false)?,
                 }
             }
             Expr::Len(_) | Expr::Bool(_) => record(true)?,
-            Expr::Const(_) => {}
+            // Out-of-signed-range literals cannot inherit signed order. Likewise a
+            // negative literal must not turn into a large unsigned bound.
+            Expr::Const(c) => {
+                if c < 0 {
+                    record(false)?;
+                } else if c > i128::from(i64::MAX) {
+                    record(true)?;
+                }
+            }
             Expr::Neg(a) => work.try_push((a, next)).map_err(|_| SmtEmitError::AllocFailure)?,
             Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b)
             | Expr::Ite { then_expr: a, else_expr: b, .. } => {
@@ -534,7 +551,7 @@ fn walk_pred<'a>(
         if depth > limit {
             return Err(SmtEmitError::DepthExceeded { depth, limit });
         }
-        let next = depth.saturating_add(1);
+        let next = depth.checked_add(1).ok_or(SmtEmitError::DepthExceeded { depth, limit })?;
         stack.try_reserve(6).map_err(|_| SmtEmitError::AllocFailure)?;
         match frame {
             Text(text) => visit(Token::Text(text))?,
@@ -597,7 +614,14 @@ fn walk_pred<'a>(
                 stack.push(Expression(id, depth));
             }
             Expression(id, _) => match ir.expr(id).map_err(map_verify_err)? {
-                Expr::Const(c) => visit(Token::Constant(c))?,
+                Expr::Const(c) => {
+                    if bv && (c < i128::from(i64::MIN) || c > i128::from(u64::MAX)) {
+                        return Err(SmtEmitError::IrError(VerifyError::InvalidExpr {
+                            expr: id, count: ir.expr_count(),
+                        }));
+                    }
+                    visit(Token::Constant(c))?;
+                }
                 Expr::Var(v) => visit(Token::Var(v))?,
                 Expr::Len(v) => visit(Token::Len(v))?,
                 Expr::Neg(a) => {
@@ -640,13 +664,37 @@ fn walk_pred<'a>(
                 }
                 Expr::App { func, args_start, args_len } => {
                     let args = ir.app_args(args_start, args_len);
+                    ir.check_arity(func, args.len()).map_err(map_verify_err)?;
+                    if args.len() != usize::from(args_len) {
+                        return Err(SmtEmitError::IrError(VerifyError::InvalidExpr {
+                            expr: id, count: ir.expr_count(),
+                        }));
+                    }
                     if !args.is_empty() {
                         visit(Token::Text("("))?;
                         stack.push(Text(")"));
                     }
                     let name = ir.func_name(func);
                     let builtin_arity = if name == "bvnot" { 1 } else { 2 };
-                    if bv && args_len == builtin_arity && is_builtin_smt_bv_op(name) {
+                    if is_bitvector_func_name(name) {
+                        let invalid = SmtEmitError::IrError(VerifyError::InvalidExpr {
+                            expr: id, count: ir.expr_count(),
+                        });
+                        if !bv || !is_builtin_smt_bv_op(name) || args_len != builtin_arity {
+                            return Err(invalid);
+                        }
+                        if matches!(name, "bvudiv" | "bvurem" | "bvsdiv" | "bvsrem") {
+                            // SMT totalizes division. Without a definedness obligation
+                            // only accept divisors that exclude zero and MIN / -1.
+                            let Expr::Const(divisor) = ir.expr(args[1]).map_err(map_verify_err)? else {
+                                return Err(invalid);
+                            };
+                            if divisor == 0 || (matches!(name, "bvsdiv" | "bvsrem")
+                                && (divisor == -1 || divisor == i128::from(u64::MAX)))
+                            {
+                                return Err(invalid);
+                            }
+                        }
                         visit(Token::Text(name))?;
                     } else {
                         visit(Token::Function(func))?;
@@ -698,13 +746,10 @@ fn write_sanitized_comment<W: Write>(
     s: &str,
 ) -> Result<(), SmtEmitError> {
     for b in s.bytes() {
-        if b == b'\n' || b == b'\r' {
-            write_checked(w, " ")?;
+        if b.is_ascii_graphic() {
+            w.write_char(char::from(b)).map_err(|_| SmtEmitError::WriteFailed)?;
         } else {
-            let ch = [b];
-            if let Ok(part) = core::str::from_utf8(&ch) {
-                write_checked(w, part)?;
-            }
+            write_checked(w, " ")?;
         }
     }
     Ok(())

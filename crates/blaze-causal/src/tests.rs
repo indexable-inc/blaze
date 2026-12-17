@@ -197,6 +197,7 @@ fn cycle_and_invalid_parent_resilience() {
     let t8 = task(108, "Cycle3C", "x", StageKind::Bodies, CauseKind::ReadMoved, 6);
 
     let graph = attribute_causal_forest(&[t0, t1, t2, t3, t4, t5, t6, t7, t8], alloc);
+    assert!(!graph.is_valid());
     assert_eq!(graph.len(), 9);
 
     // Self-loop, out-of-range, and negative parents are normalized to clean roots.
@@ -248,6 +249,7 @@ fn imported_cycles_and_invalid_indices_cannot_fabricate_paths() {
     rows[7].parent_idx = 5;
     rows[7].depth = u32::MAX;
     let imported = CausalGraph::from_rows(rows);
+    assert!(!imported.is_valid());
     assert!(imported.row(4).is_none());
     assert!(imported.row(6).is_none());
     assert!(imported.shortest_path_to(0).is_empty());
@@ -257,10 +259,13 @@ fn imported_cycles_and_invalid_indices_cannot_fabricate_paths() {
     let roots = imported.top_roots(8);
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].root_idx, 5);
-    let meta = CausalMeta::new(0, 0, 8, false);
+    let meta = CausalMeta::new(0, 0, 8, true);
     let tab = render_summary_tab(&imported, &meta, alloc).unwrap();
     let summary = blaze_tab::read(tab.as_bytes(), blaze_tab::Limits::SHIPPED, alloc).unwrap();
-    assert_eq!(summary.as_map().unwrap().get("roots").unwrap().as_u64(), Some(1));
+    let report = summary.as_map().unwrap();
+    assert_eq!(report.get("error").unwrap().as_str(), Some("invalid causal forest"));
+    assert_eq!(report.get("certified").unwrap().as_bool(), Some(false));
+    assert!(report.get("roots").is_none());
 }
 
 #[test]
@@ -275,6 +280,7 @@ fn cone_orders_forward_edges_by_depth_then_index_despite_repeated_task_ids() {
     inputs[4].identical = true;
     inputs[0].identical = true;
     let graph = attribute_causal_forest(&inputs, heap());
+    assert!(!graph.is_valid());
     assert_eq!(graph.impact_cone(5).as_slice(), &[1, 4, 0, 2, 3]);
     assert_eq!(graph.impact_cone(4).as_slice(), &[0, 3]);
     let root = graph.row(5).unwrap();
@@ -470,6 +476,8 @@ fn parquet_round_trip_preserves_all_25_columns_and_metadata() {
 }
 
 fn check_parquet_round_trip() using alloc: Alloc<'_> {
+    use crate::parquet::encode_causal_parquet;
+    let defaults = blaze_parquet::Options::DEFAULT;
     let mut inputs = LinearGuard::new(Vec::with_capacity(9), |v| v.drop_with(alloc));
     let stages = StageKind::ALL;
     let causes = CauseKind::ALL;
@@ -530,13 +538,18 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
         Err(CausalParquetError::MissingMeta { key: "blaze.table" })
     ));
     let inconsistent = CausalMeta::new(0, 0, 0, false);
-    let bytes = write_causal_parquet(&graph, &inconsistent, alloc).unwrap();
+    assert!(matches!(
+        write_causal_parquet(&graph, &inconsistent, alloc),
+        Err(CausalParquetError::InvalidMeta { key: "blaze.causal.total_tasks" })
+    ));
+    // Encode malformed fixtures directly to exercise the independent reader checks.
+    let bytes = encode_causal_parquet(&graph, &inconsistent, defaults).unwrap();
     assert!(matches!(
         read_causal_parquet(bytes.as_slice(), alloc),
         Err(CausalParquetError::InvalidMeta { key: "blaze.causal.total_tasks" })
     ));
 
-    // Each fixture is valid Parquet with one independently forged forest field.
+    // Reject each independently forged forest field before encoding.
     for column in ["task_idx", "parent_idx", "root_idx", "fanout_total", "subtree_dur_ns"] {
         let mut rows = blaze_own::Vec::from_slice_in(graph.rows(), alloc);
         match column {
@@ -547,7 +560,12 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
             "subtree_dur_ns" => rows[0].subtree_dur_ns = 0,
             _ => unreachable!(),
         }
-        let bytes = write_causal_parquet(&CausalGraph::from_rows(rows), &meta, alloc).unwrap();
+        let imported = CausalGraph::from_rows(rows);
+        assert!(matches!(
+            write_causal_parquet(&imported, &meta, alloc),
+            Err(CausalParquetError::Parquet(blaze_parquet::ParquetError::Corrupt { .. }))
+        ), "{column}");
+        let bytes = encode_causal_parquet(&imported, &meta, defaults).unwrap();
         assert!(matches!(
             read_causal_parquet(bytes.as_slice(), alloc),
             Err(CausalParquetError::Parquet(blaze_parquet::ParquetError::Corrupt { .. }))
@@ -573,9 +591,13 @@ fn check_parquet_round_trip() using alloc: Alloc<'_> {
         total_tasks: 0,
         certified: true,
     };
-    let bad_schema_bytes = write_causal_parquet(&empty_graph, &bad_meta, alloc).unwrap();
+    assert!(matches!(
+        write_causal_parquet(&empty_graph, &bad_meta, alloc),
+        Err(CausalParquetError::UnsupportedSchema)
+    ));
+    let bytes = encode_causal_parquet(&empty_graph, &bad_meta, defaults).unwrap();
     assert_eq!(
-        read_causal_parquet(bad_schema_bytes.as_slice(), alloc).unwrap_err(),
+        read_causal_parquet(bytes.as_slice(), alloc).unwrap_err(),
         CausalParquetError::UnsupportedSchema
     );
 }

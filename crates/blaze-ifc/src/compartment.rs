@@ -110,6 +110,7 @@ impl core::error::Error for CompartmentError {}
 pub struct CompartmentOffset {
     offset: u32,
     generation: u64,
+    empty: bool,
 }
 
 impl CompartmentOffset {
@@ -374,17 +375,20 @@ impl<const N: usize> CompartmentPod for [u32; N] {
 }
 
 /// Isolated `x26` base-relative flat memory slice owned by an [`SfiCompartment`].
+/// Generations invalidate handles on reset within this memory. Handles are relative
+/// coordinates, so the trusted adapter must never mix handles from different memories.
 pub struct CompartmentMemory<const SLICE_LEN: usize> {
     slab: [u8; SLICE_LEN],
     cursor: u32,
     generation: u64,
+    in_guest: bool,
 }
 
 impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
     /// Allocate a zero-initialized `x26` linear slice.
     #[must_use]
     pub const fn new() -> Self {
-        Self { slab: [0u8; SLICE_LEN], cursor: 0, generation: 1 }
+        Self { slab: [0u8; SLICE_LEN], cursor: 0, generation: 1, in_guest: false }
     }
 
     /// Total byte capacity of this `x26` slice.
@@ -436,7 +440,11 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
                 slice_len: SLICE_LEN,
             });
         };
-        let off = CompartmentOffset { offset: self.cursor, generation: self.generation };
+        let off = CompartmentOffset {
+            offset: self.cursor,
+            generation: self.generation,
+            empty: len == 0,
+        };
         self.cursor = next_cursor;
         Ok(off)
     }
@@ -483,8 +491,21 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         Ok(CompartmentSlice { offset, len: len_u32, generation: self.generation })
     }
 
-    /// Guest-side read of a [`CompartmentPod`] inside the isolated slice.
+    /// Raw guest-side read during [`SfiCompartment::call_sandboxed`].
+    /// Host callers must use [`Self::read_out`].
     pub fn guest_read<T: CompartmentPod>(
+        &self,
+        slot: CompartmentSlot<T>,
+    ) -> Result<T, CompartmentError> {
+        if !self.in_guest {
+            return Err(CompartmentError::ForbiddenCrossing {
+                kind: "raw guest read outside a sandboxed call",
+            });
+        }
+        self.decode_slot(slot)
+    }
+
+    fn decode_slot<T: CompartmentPod>(
         &self,
         slot: CompartmentSlot<T>,
     ) -> Result<T, CompartmentError> {
@@ -529,7 +550,7 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         value: u8,
     ) -> Result<(), CompartmentError> {
         let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
-        if offset.generation != self.generation {
+        if offset.empty || offset.generation != self.generation {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: offset.as_u32(),
                 len: 1,
@@ -561,7 +582,7 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         &self,
         slot: CompartmentSlot<T>,
     ) -> Result<Untrusted<T>, CompartmentError> {
-        let val = self.guest_read(slot)?;
+        let val = self.decode_slot(slot)?;
         Ok(Untrusted::from_boundary(val, TaintSource::SfiCompartment))
     }
 
@@ -664,6 +685,16 @@ impl<const SLICE_LEN: usize> Default for CompartmentMemory<SLICE_LEN> {
     }
 }
 
+/// Wipe both normal and exceptional exits, including unwinding through the host adapter.
+struct GuestCall<'a, const N: usize>(&'a mut CompartmentMemory<N>);
+
+impl<const N: usize> Drop for GuestCall<'_, N> {
+    fn drop(&mut self) {
+        self.0.in_guest = false;
+        self.0.reset_and_zeroize();
+    }
+}
+
 /// Typed RLBox-style Native SFI Compartment isolating C/FFI code behind a Lean-4-verified AArch64
 /// `x26` base-relative slice.
 #[must_use = "SfiCompartment holds a verified SFI sandbox instance"]
@@ -679,9 +710,14 @@ impl<'code, const SLICE_LEN: usize> SfiCompartment<'code, SLICE_LEN> {
         verified_blob: VerifiedAarch64Blob<'code>,
         fuel_budget: u64,
     ) -> Result<Self, CompartmentError> {
-        if SLICE_LEN == 0 {
+        if !SLICE_LEN.is_power_of_two() || u32::try_from(SLICE_LEN).is_err() {
             return Err(CompartmentError::InvalidConfiguration {
-                reason: "SLICE_LEN must be non-zero",
+                reason: "SLICE_LEN must be a nonzero power of two representable by the u32 cursor",
+            });
+        }
+        if verified_blob.policy() == SfiVerifyPolicy::Uxtw4GiB {
+            return Err(CompartmentError::InvalidConfiguration {
+                reason: "Uxtw4GiB requires a full 4 GiB address space",
             });
         }
         if fuel_budget == 0 {
@@ -735,7 +771,9 @@ impl<'code, const SLICE_LEN: usize> SfiCompartment<'code, SLICE_LEN> {
         &mut self.memory
     }
 
-    /// Invoke sandboxed C/FFI logic across the typed boundary:
+    /// Invoke a trusted host adapter with fresh scratch memory, wiped again on exit.
+    /// The adapter must retain the supplied memory in place and enforce execution
+    /// metering. The verified blob does not constrain arbitrary Rust closure captures.
     /// - charges a nonzero `fuel_cost` against `x27` fuel,
     /// - copies `input: In` BY VALUE (`CompartmentPod` — zero host pointers or secrets),
     /// - runs `guest_fn` with access ONLY to `&mut CompartmentMemory<SLICE_LEN>` and the relative
@@ -766,10 +804,13 @@ impl<'code, const SLICE_LEN: usize> SfiCompartment<'code, SLICE_LEN> {
                 remaining: self.fuel_remaining,
             });
         }
-        self.fuel_remaining = self.fuel_remaining.saturating_sub(fuel_cost);
-        let in_slot = self.memory.copy_in(input)?;
-        let out_slot = guest_fn(&mut self.memory, in_slot)?;
-        self.memory.read_out(out_slot)
+        self.fuel_remaining -= fuel_cost;
+        self.memory.reset_and_zeroize();
+        let call = GuestCall(&mut self.memory);
+        let in_slot = call.0.copy_in(input)?;
+        call.0.in_guest = true;
+        let out_slot = guest_fn(&mut *call.0, in_slot)?;
+        call.0.read_out(out_slot)
     }
 
     /// Explicit runtime rejection helper for dynamic FFI descriptors attempting to pass a host

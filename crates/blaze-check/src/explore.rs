@@ -85,6 +85,10 @@ impl Builder {
             "blaze-check: `model` called inside a model"
         );
         assert!(self.replay.is_some() || self.random != Some(0), "blaze-check: zero random runs");
+        assert!(
+            self.replay.is_some() || self.random.is_none() || self.pct_depth > 0,
+            "blaze-check: zero PCT depth"
+        );
         let _one = MODELS.lock();
         // dyn: the test's closure, once per model (`coro::Job::Main`).
         let main: Rc<dyn Fn()> = Rc::new(move || {
@@ -118,7 +122,7 @@ impl Builder {
                 let depth = self.pct_depth;
                 rt::explorer(|rt| installed(rt).path.random(run_seed, depth, steps));
             }
-            executions += 1;
+            executions = executions.checked_add(1).expect("blaze-check: execution counter exhausted");
             let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), self.stack_size);
             if self.replay.is_some() {
                 rt::explorer(|rt| {

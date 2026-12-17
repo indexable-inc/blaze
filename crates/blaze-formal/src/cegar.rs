@@ -226,7 +226,11 @@ fn verify_branded<'id>(
         move |o: Octagon<'id>| o.drop_with(branded),
     );
 
-    // Trivial case: empty initial or empty bad set -> immediately safe!
+    if system.config.max_abstract_states == 0 {
+        return Err(CegarError::StateLimitExceeded { limit: 0 });
+    }
+
+    // Empty initial or bad sets require no refinement.
     if init_oct.is_bottom() || bad_oct.is_bottom() {
         let digest = seal_cegar_proof(system, &[], 0);
         return Ok(CegarOutcome::Safe(CegarSafetyProof {
@@ -235,10 +239,6 @@ fn verify_branded<'id>(
             abstract_states_explored: 0,
             digest,
         }));
-    }
-
-    if system.config.max_abstract_states == 0 {
-        return Err(CegarError::StateLimitExceeded { limit: 0 });
     }
 
     let mut preds = LinearGuard::new(
@@ -309,7 +309,8 @@ fn verify_branded<'id>(
                                 }
                                 continue;
                             }
-                            if u32::try_from(nodes.len()).unwrap_or(u32::MAX)
+                            if u32::try_from(nodes.len())
+                                .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?
                                 >= system.config.max_abstract_states
                             {
                                 if truncated_limit.is_none() {
@@ -343,8 +344,10 @@ fn verify_branded<'id>(
             if let Some(limit_err) = truncated_limit {
                 return Err(limit_err);
             }
-            let explored = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
-            let predicates_used = u16::try_from(preds.len()).unwrap_or(u16::MAX);
+            let explored = u32::try_from(nodes.len())
+                .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
+            let predicates_used = u16::try_from(preds.len())
+                .map_err(|_| CegarError::Domain(FormalError::SizeOverflow))?;
             let digest = seal_cegar_proof(system, preds.as_slice(), iteration);
             return Ok(CegarOutcome::Safe(CegarSafetyProof {
                 predicates_used,

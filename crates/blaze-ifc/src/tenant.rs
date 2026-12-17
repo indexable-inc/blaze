@@ -160,14 +160,14 @@ impl<'t, T> TenantData<'t, T> {
     #[inline]
     #[must_use]
     pub fn read<'a>(&'a self, token: &TenantToken<'t>) -> &'a T {
-        debug_assert_eq!(self.tenant_id, token.tenant_id);
+        assert_eq!(self.tenant_id, token.tenant_id);
         &self.value
     }
 
     /// Transform the payload within the same tenant brand `'t`.
     #[inline]
     pub fn map<U>(self, token: &TenantToken<'t>, f: impl FnOnce(T) -> U) -> TenantData<'t, U> {
-        debug_assert_eq!(self.tenant_id, token.tenant_id);
+        assert_eq!(self.tenant_id, token.tenant_id);
         TenantData {
             value: f(self.value),
             tenant_id: self.tenant_id,
@@ -179,7 +179,7 @@ impl<'t, T> TenantData<'t, T> {
     #[inline]
     #[must_use]
     pub fn into_inner(self, token: &TenantToken<'t>) -> T {
-        debug_assert_eq!(self.tenant_id, token.tenant_id);
+        assert_eq!(self.tenant_id, token.tenant_id);
         self.value
     }
 }
@@ -221,13 +221,12 @@ impl<'t, 'w> TenantResponseWriter<'t, 'w> {
         }
         let src = data.value;
         let remaining = self.buf.len().saturating_sub(self.written);
-        if src.len() > remaining {
+        let Some(end) = self.written.checked_add(src.len()) else {
             return Err(TenantError::ResponseBufferOverflow {
                 needed: src.len(),
                 remaining,
             });
-        }
-        let end = self.written.saturating_add(src.len());
+        };
         let Some(dst) = self.buf.get_mut(self.written..end) else {
             return Err(TenantError::ResponseBufferOverflow {
                 needed: src.len(),
@@ -253,11 +252,14 @@ impl<'t, 'w> TenantResponseWriter<'t, 'w> {
     #[inline]
     #[must_use]
     pub fn written(&self) -> &[u8] {
-        self.buf.get(..self.written).unwrap_or(&[])
+        &self.buf[..self.written]
     }
 }
 
 /// Mint a fresh existential invariant tenant scope `'t` for `tenant_id`.
+///
+/// Callers must authenticate and authorize the tenant ID before minting a scope.
+/// Any caller can construct a nonzero ID. The brand only prevents scope mixups.
 ///
 /// This is the ONLY constructor for [`TenantToken<'t>`]. Because `f` must work `for<'t>`,
 /// neither the token nor any [`TenantData<'t, T>`] can escape the closure, and two scopes can
@@ -290,6 +292,18 @@ impl<const MAX_VAL: usize> StoreSlot<MAX_VAL> {
         len: 0,
         data: [0u8; MAX_VAL],
     };
+
+    fn replace(&mut self, bytes: &[u8]) -> Result<(), TenantError> {
+        let end = self.len.max(bytes.len());
+        let storage = self.data.get_mut(..end)
+            .ok_or(TenantError::ValueTooLarge { got: end, max: MAX_VAL })?;
+        // Both the old and new extents are valid before we modify the row.
+        let (dst, tail) = storage.split_at_mut(bytes.len());
+        dst.copy_from_slice(bytes);
+        zeroize_bytes(tail);
+        self.len = bytes.len();
+        Ok(())
+    }
 }
 
 /// Fixed-capacity `#![no_std]` multi-tenant KV store bridging runtime tenant ownership checks to
@@ -313,7 +327,14 @@ impl<const MAX_ENTRIES: usize, const MAX_VAL: usize> TenantStore<MAX_ENTRIES, MA
         key: u64,
         value: &TenantData<'t, &[u8]>,
     ) -> Result<(), TenantError> {
-        let bytes = value.read(token);
+        if value.tenant_id() != token.tenant_id() {
+            return Err(TenantError::CrossTenantAccessDenied {
+                requested: token.tenant_id(),
+                owner: value.tenant_id(),
+                key,
+            });
+        }
+        let bytes = value.value;
         if bytes.len() > MAX_VAL {
             return Err(TenantError::ValueTooLarge { got: bytes.len(), max: MAX_VAL });
         }
@@ -328,17 +349,7 @@ impl<const MAX_ENTRIES: usize, const MAX_VAL: usize> TenantStore<MAX_ENTRIES, MA
                         key,
                     });
                 }
-                let old_len = slot.len;
-                if let Some(dst) = slot.data.get_mut(..bytes.len()) {
-                    dst.copy_from_slice(bytes);
-                }
-                if bytes.len() < old_len {
-                    if let Some(tail) = slot.data.get_mut(bytes.len()..old_len) {
-                        zeroize_bytes(tail);
-                    }
-                }
-                slot.len = bytes.len();
-                return Ok(());
+                return slot.replace(bytes);
             }
             if !slot.occupied && free_idx.is_none() {
                 free_idx = Some(idx);
@@ -351,13 +362,10 @@ impl<const MAX_ENTRIES: usize, const MAX_VAL: usize> TenantStore<MAX_ENTRIES, MA
         let Some(slot) = self.slots.get_mut(idx) else {
             return Err(TenantError::StoreFull { capacity: MAX_ENTRIES });
         };
-        slot.occupied = true;
+        slot.replace(bytes)?;
         slot.key = key;
         slot.owner = token.tenant_id();
-        slot.len = bytes.len();
-        if let Some(dst) = slot.data.get_mut(..bytes.len()) {
-            dst.copy_from_slice(bytes);
-        }
+        slot.occupied = true;
         Ok(())
     }
 
@@ -379,7 +387,8 @@ impl<const MAX_ENTRIES: usize, const MAX_VAL: usize> TenantStore<MAX_ENTRIES, MA
                         key,
                     });
                 }
-                let slice = slot.data.get(..slot.len).unwrap_or(&[]);
+                let slice = slot.data.get(..slot.len)
+                    .ok_or(TenantError::ValueTooLarge { got: slot.len, max: MAX_VAL })?;
                 return Ok(token.tag(slice));
             }
         }

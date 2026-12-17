@@ -51,17 +51,20 @@ type Bindings<'a> = BTreeMap<VarId, ExprId, Alloc<'a>>;
 
 fn bind<'a>(
     ir: &VerifyIr<'_>,
-    pairs: impl DoubleEndedIterator<Item = (VarId, ExprId)>,
+    pairs: impl Iterator<Item = (VarId, ExprId)>,
     steps: &mut StepBudget,
     scratch: Alloc<'a>,
 ) -> Result<Bindings<'a>, VerifyError> {
     let mut bindings = BTreeMap::new_in(scratch);
-    // First binding wins for repeated keys.
-    for (var, value) in pairs.rev() {
+    let mut supplied = 0usize;
+    for (var, value) in pairs {
         steps.step()?;
         ir.var_info(var)?;
         ir.expr(value)?;
-        let _previous = bindings.try_insert(var, value).map_err(|_| VerifyError::AllocFailure)?;
+        supplied += 1;
+        if bindings.try_insert(var, value).map_err(|_| VerifyError::AllocFailure)?.is_some() {
+            return Err(VerifyError::SubstitutionArity { params: bindings.len(), args: supplied });
+        }
     }
     Ok(bindings)
 }
@@ -165,8 +168,13 @@ pub(crate) fn children(
                 visit(Node::Expr(a))?;
             }
             Expr::Neg(a) => visit(Node::Expr(a))?,
-            Expr::App { args_start, args_len, .. } => {
-                for &arg in ir.app_args(args_start, args_len).iter().rev() {
+            Expr::App { func, args_start, args_len } => {
+                let args = ir.app_args(args_start, args_len);
+                ir.check_arity(func, args.len())?;
+                if args.len() != usize::from(args_len) {
+                    return Err(VerifyError::InvalidExpr { expr: id, count: ir.expr_count() });
+                }
+                for &arg in args.iter().rev() {
                     visit(Node::Expr(arg))?;
                 }
             }
@@ -214,7 +222,8 @@ fn rewrite<'id, 'a>(
         match task {
             Task::Visit(node, depth) => {
                 let cached = done.height(node);
-                let deepest = cached.map_or(depth, |h| depth.saturating_add(h));
+                let deepest = depth.checked_add(cached.unwrap_or(0))
+                    .ok_or(VerifyError::DepthExceeded { depth: u32::MAX, limit })?;
                 if deepest > limit {
                     return Err(VerifyError::DepthExceeded { depth: deepest, limit });
                 }
@@ -222,7 +231,9 @@ fn rewrite<'id, 'a>(
                     work.try_push(Task::Finish(node)).map_err(|_| VerifyError::AllocFailure)?;
                     children(ir, node, |child| {
                         steps.step()?;
-                        work.try_push(Task::Visit(child, depth.saturating_add(1)))
+                        let next = depth.checked_add(1)
+                            .ok_or(VerifyError::DepthExceeded { depth, limit })?;
+                        work.try_push(Task::Visit(child, next))
                             .map_err(|_| VerifyError::AllocFailure)
                     })?;
                 }
@@ -231,7 +242,8 @@ fn rewrite<'id, 'a>(
                 let mut height = 0;
                 children(ir, node, |child| {
                     if let Some(h) = done.height(child) {
-                        height = height.max(h.saturating_add(1));
+                        height = height.max(h.checked_add(1)
+                            .ok_or(VerifyError::DepthExceeded { depth: h, limit })?);
                     }
                     Ok(())
                 })?;

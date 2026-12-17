@@ -242,14 +242,23 @@ pub(crate) mod run_package {
         pub(crate) manifest: Option<&'f str>,
     }
 
-    fn has_workspace_table(cx: &Cx, dir: &Dir<ReadWrite>, manifest: &str, frame: &Frame) -> bool {
-        let Ok(path) = Path::new(manifest) else { return false };
+    fn has_workspace_table(
+        cx: &Cx, dir: &Dir<ReadWrite>, manifest: &str, frame: &Frame,
+    ) -> Result<bool, CliError> {
+        let path = Path::new(manifest)?;
         let mut buf = Bytes::new_in(frame, "prove locate workspace");
-        let Ok(_) = dir.read_all(cx, &path, &mut buf) else { return false };
-        let Ok(text) = core::str::from_utf8(buf.as_slice()) else { return false };
+        if let Err(error) = dir.read_all(cx, &path, &mut buf) {
+            if error.kind == FsKind::NotFound {
+                return Ok(false);
+            }
+            return Err(CliError::Fs(error));
+        }
+        let text = core::str::from_utf8(buf.as_slice()).map_err(|_| CliError::Text {
+            what: "workspace manifest is not valid UTF-8",
+        })?;
         blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
             doc.root().get("workspace").is_some()
-        }) == Ok(true)
+        }).map_err(|error| CliError::Program(crate::ManifestRefused::of(&error, frame)))
     }
 
     pub(crate) fn locate_with_manifest<'f>(
@@ -270,8 +279,8 @@ pub(crate) mod run_package {
                 if held_manifest.is_none() {
                     let root = fs.root();
                     let sub_manifest = bstd::mem::format_in!(frame, "{}/Cargo.toml", rel.as_str());
-                    if has_workspace_table(cx, &root, "Cargo.toml", frame)
-                        && !has_workspace_table(cx, &root, sub_manifest.as_str(), frame)
+                    if has_workspace_table(cx, &root, "Cargo.toml", frame)?
+                        && !has_workspace_table(cx, &root, sub_manifest.as_str(), frame)?
                     {
                         match root.stat(cx, rel) {
                             Ok(Some(meta)) if meta.dir => {
@@ -359,9 +368,15 @@ fn run_check_hook(
     while let Some(arg) = iter.next() {
         match arg {
             "--dir" => {
+                if dir.is_some() {
+                    return Err(CliError::Usage("--check-hook: duplicate --dir"));
+                }
                 dir = Some(iter.next().ok_or(CliError::Usage("--check-hook: --dir requires a value"))?);
             }
             "--manifest-path" => {
+                if manifest_path.is_some() {
+                    return Err(CliError::Usage("--check-hook: duplicate --manifest-path"));
+                }
                 manifest_path = Some(
                     iter.next()
                         .ok_or(CliError::Usage("--check-hook: --manifest-path requires a value"))?,

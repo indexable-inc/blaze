@@ -467,11 +467,7 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
             unsat_core_digest: core_digest,
             contradiction_commitment: commitment,
         });
-        let cert_smt = match ProofKernel::check_witness(&smt_ob, &smt_ok) {
-            Ok(c) => c,
-            Err(_) => panic!("valid SmtUnsatCoreWitness must pass"),
-        };
-        assert_eq!(cert_smt.checked_rules_mask(), rule_bits::SMT_UNSAT_CORE);
+        assert!(ProofKernel::check_witness(&smt_ob, &smt_ok) == Err(KernelReject::MissingSolverProof));
 
         // Planted bad: tampered commitment byte.
         let mut bad_commit = commitment;
@@ -592,7 +588,7 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
             .unwrap_or_else(|_| panic!("proof database encoding failed"));
         assert_eq!(written, encoded.len());
 
-        let decoded = LinearGuard::new(
+        let mut decoded = LinearGuard::new(
             match ProofDb::decode(encoded.as_slice(), ProofDbLimits::SMALLEST, alloc) {
                 Ok(d) => d,
                 Err(_) => panic!("decode must succeed"),
@@ -600,6 +596,12 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
             |d: ProofDb<'_>| d.free(alloc),
         );
         assert_eq!(decoded.len(), 4);
+        assert!(decoded.entries().is_empty());
+        for cert in [c0, c1, c2, c3] {
+            assert!(decoded.get(cert.proof_key()).is_none());
+            assert!(decoded.insert(cert, alloc) == Ok(InsertOutcome::Inserted));
+        }
+        assert_eq!(decoded.entries().len(), 4);
         assert!(decoded.get(c0.proof_key()) == Some(c0));
         assert!(decoded.get(c1.proof_key()) == Some(c1));
         assert!(decoded.get(c2.proof_key()) == Some(c2));
@@ -827,10 +829,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     is_pure: true,
                     self_cpu_ns: 12_000,
                     unsafe_obligations: &[],
-                    proof_status: ItemProofStatus::Proved {
-                        cert_digest: spec_hash_cert.cert_digest(),
-                        proof_key: spec_hash_cert.proof_key(),
-                    },
+                    proof_status: ItemProofStatus::Unverified,
                 },
                 alloc,
             )
@@ -1007,7 +1006,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             cov_before
                 == ProofCoverageSummary {
                     total_items: 7,
-                    proved: 2,
+                    proved: 1,
                     unproven_unsafe: 2,
                     trusted_axioms: 1,
                 }
@@ -1105,14 +1104,14 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         }.unwrap_or_else(|_| panic!("writing proof diagnostic failed"));
         assert!(!emitted_proved);
 
-        // Updated proof coverage: 3 proved (`spec_hash`, `fast_hash`, `slice_get`), 1 unproven
+        // Updated proof coverage: 2 proved (`fast_hash`, `slice_get`), 1 unproven
         // unsafe (`ffi`), 1 trusted axiom (`arch_barrier`).
         let cov_after = code_db.query_proof_coverage();
         assert!(
             cov_after
                 == ProofCoverageSummary {
                     total_items: 7,
-                    proved: 3,
+                    proved: 2,
                     unproven_unsafe: 1,
                     trusted_axioms: 1,
                 }

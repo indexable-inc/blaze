@@ -9,8 +9,8 @@
 //! marks in this crate's tests. Every case of one phase reports the same points.
 //!
 //! A case whose coverage sets a bit no earlier case set keeps its tape in the CORPUS (at most
-//! [`GuidedConfig::corpus_tapes`] tapes, the oldest replaced when full; each cut to
-//! [`GuidedConfig::tape_choices`] choices, its trailing calm choices dropped). The next case is
+//! [`GuidedConfig::corpus_tapes`] tapes, the oldest replaced when full. A kept tape must fit
+//! [`GuidedConfig::tape_choices`] after dropping trailing calm choices). The next case is
 //! FRESH (an empty prefix on a seeded tail: always while the corpus is empty, then one case in
 //! [`GuidedConfig::fresh_one_in`]) or a MUTATION of a corpus tape: the newest tape half the time,
 //! else any; at its last choice half the time, else any; one of
@@ -71,7 +71,7 @@ pub struct GuidedConfig {
     pub most_choices: u32,
     /// The most tapes the corpus keeps (rule 18); test.md's corpus record holds 1,024.
     pub corpus_tapes: u32,
-    /// The most choices a kept tape holds; a longer one is cut.
+    /// The most choices a kept tape holds. A longer non-calm prefix is refused.
     pub tape_choices: u32,
     /// Words of coverage every case reports.
     pub coverage_words: u32,
@@ -233,7 +233,7 @@ pub enum GuidedError {
     NotProposed,
     /// `ran` after the phase was done.
     RanWhenDone,
-    /// The corpus given to `Guided::with_corpus`.
+    /// A corpus that could not be loaded or a discovery that could not be retained.
     Corpus(CorpusError),
 }
 
@@ -265,7 +265,7 @@ impl core::fmt::Display for GuidedError {
                 "blaze-sim guided phase: `Guided::ran` after the phase was done: no case was proposed"
             ),
             GuidedError::Corpus(error) => {
-                write!(f, "blaze-sim guided phase: the corpus given: {error}")
+                write!(f, "blaze-sim guided phase: corpus: {error}")
             }
         }
     }
@@ -308,11 +308,11 @@ impl core::fmt::Display for CorpusError {
             ),
             CorpusError::TooManyTapes { count, cap } => write!(
                 f,
-                "it holds {count} tapes, and this phase keeps at most {cap} (`GuidedConfig::corpus_tapes`, rule 18)"
+                "it holds {count} tapes, and this phase can replay at most {cap} within its corpus and case bounds"
             ),
             CorpusError::TapeTooLong { tape, len, cap } => write!(
                 f,
-                "its tape {tape} holds {len} choices, and this phase keeps at most {cap} a tape (`GuidedConfig::tape_choices`, rule 18)"
+                "its tape {tape} holds {len} choices, and this phase can replay at most {cap} choices per tape"
             ),
             CorpusError::Trailing { bytes } => {
                 write!(f, "{bytes} bytes follow its last tape")
@@ -566,8 +566,42 @@ impl<'m> Guided<'m> {
         if !self.ready {
             return Err(GuidedError::NotProposed);
         }
+        ended.check_record(record, self.config.most_choices);
+        let start = self.layout.scratch_at;
+        record.check_prefix(&self.memory[start..start + self.len]);
+        // Refuse an unrepresentable discovery before committing coverage or
+        // advancing the corpus. A truncated prefix can reach different code.
+        let cap = self.config.tape_choices;
+        if record.choices.len() > words(cap) && !matches!(&ended, Ended::Failed(_)) {
+            let novel = coverage.iter().enumerate().any(|(i, &bits)| {
+                bits & !self.memory[self.layout.seen_at + i] != 0
+            });
+            if novel || matches!(self.stage, Stage::Replay { .. }) {
+                let len = record.choices.iter().rposition(|c| c.value != 0).map_or(0, |i| i + 1);
+                if len > words(cap) {
+                    let tape = match self.stage {
+                        Stage::Replay { index } => index,
+                        Stage::Guide => self.kept.min(self.config.corpus_tapes - 1),
+                        Stage::Shrink | Stage::Done => unreachable!("only corpus cases are kept"),
+                    };
+                    return Err(GuidedError::Corpus(CorpusError::TapeTooLong {
+                        tape, len: count_of(len), cap,
+                    }));
+                }
+            }
+        }
         self.ready = false;
         self.ran += 1;
+        // Mutations may change the draw shape. A stored corpus replay must fit exactly.
+        if matches!(self.stage, Stage::Replay { .. }) && (record.clamped != 0 || record.unused != 0) {
+            self.verdict = Some(Verdict::Misfit {
+                clamped: record.clamped,
+                unused: record.unused,
+                ended,
+            });
+            self.stage = Stage::Done;
+            return Ok(());
+        }
         self.choices += count_of(record.choices.len());
         self.drew |= !record.choices.is_empty();
         match ended {
@@ -656,12 +690,13 @@ impl<'m> Guided<'m> {
         if form != CORPUS_FORM {
             return Err(CorpusError::Form { found: form });
         }
-        let cap = self.config.corpus_tapes;
+        // Every loaded tape must get a replay before this phase can pass.
+        let cap = self.config.corpus_tapes.min(self.config.cases);
         let count = reader.take()?;
         let Some(count) = u32::try_from(count).ok().filter(|&tapes| tapes <= cap) else {
             return Err(CorpusError::TooManyTapes { count, cap });
         };
-        let most = self.config.tape_choices;
+        let most = self.config.tape_choices.min(self.config.most_choices);
         for tape in 0..count {
             let len = reader.take()?;
             let Some(len) = u32::try_from(len).ok().filter(|&choices| choices <= most) else {
@@ -773,14 +808,14 @@ impl<'m> Guided<'m> {
         self.write_tape(base, record);
     }
 
-    /// `record`'s choices into the slot at `base`: trailing calm choices dropped, then cut to
-    /// `tape_choices`.
+    /// Store only the non-calm prefix. Its length was checked before committing the case.
     fn write_tape(&mut self, base: usize, record: &Record) {
         let mut drawn = record.choices.len();
         while drawn > 0 && record.choices[drawn - 1].value == 0 {
             drawn -= 1;
         }
-        let len = drawn.min(words(self.config.tape_choices));
+        let len = drawn;
+        assert!(len <= words(self.config.tape_choices), "guided tape exceeds its slot");
         self.memory[base] = count_of(len);
         for (choice, drawn) in record.choices.as_slice()[..len].iter().enumerate() {
             self.memory[base + 1 + 2 * choice] = drawn.value;
