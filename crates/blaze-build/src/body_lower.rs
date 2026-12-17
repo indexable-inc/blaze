@@ -246,7 +246,7 @@ pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
     if wrong_args
         || sig.c_variadic != variadic.is_some()
         || input_count.checked_add(usize::from(variadic.is_some())) != Some(body.params.len())
-        || variadic.is_some_and(|fixed| fixed as usize != input_count)
+        || variadic.map_or(false, |fixed| fixed as usize != input_count)
     {
         return Err(malformed("checked AIR function parameter count"));
     }
@@ -701,11 +701,8 @@ fn hash_proj_key(parent: PlaceId, projection: Proj) -> u64 {
     let p_hash = match projection {
         Proj::Field(index) => 1u64 ^ (u64::from(index) << 8),
         Proj::Fields(mask) => {
-            2u64
-                ^ mask.0[0]
-                ^ mask.0[1].rotate_left(13)
-                ^ mask.0[2].rotate_left(29)
-                ^ mask.0[3].rotate_left(47)
+            let [a, b, c, d] = mask.0;
+            2u64 ^ a ^ b.rotate_left(13) ^ c.rotate_left(29) ^ d.rotate_left(47)
         }
         Proj::Deref => 3u64,
         Proj::DerefBox => 4u64,
@@ -1286,18 +1283,21 @@ using alloc: Alloc<'a> {
         let idx = base.index();
         let word = idx / 64;
         let bit = idx % 64;
-        self.field_expanded_words.get(word).is_some_and(|&w| (w & (1u64 << bit)) != 0)
+        self.field_expanded_words.get(word).map_or(false, |&w| (w & (1u64 << bit)) != 0)
     }
 
     #[inline]
-    fn mark_field_child(&mut self, base: PlaceId) {
+    fn mark_field_child(&mut self, base: PlaceId) -> Result<(), BuildError> {
         let idx = base.index();
         let word = idx / 64;
         let bit = idx % 64;
         if word >= self.field_expanded_words.len() {
             self.field_expanded_words.resize(word + 1, 0);
         }
-        self.field_expanded_words[word] |= 1u64 << bit;
+        let slot = self.field_expanded_words.get_mut(word)
+            .ok_or(malformed("a missing AIR field expansion word"))?;
+        *slot |= 1u64 << bit;
+        Ok(())
     }
 
     fn intern_projection(
@@ -1312,10 +1312,11 @@ using alloc: Alloc<'a> {
         {
             let places = &self.air.0.places;
             if let Some(i) = self.proj_slots.find_by(&self.proj_places, hash, |&pid| {
-                let p = &places[pid.index()];
-                p.parent == Some(base) && p.projection == Some(projection) && p.ty == ty
+                places.get(pid.index()).map_or(false, |p| {
+                    p.parent == Some(base) && p.projection == Some(projection) && p.ty == ty
+                })
             }) {
-                return Ok(self.proj_places[i]);
+                return self.proj_places.get(i).copied().ok_or(malformed("an AIR projection slot"));
             }
         }
         let local = self.place_row(base)?.local;
@@ -1330,14 +1331,13 @@ using alloc: Alloc<'a> {
         self.proj_places.push(place);
         let places = &self.air.0.places;
         self.proj_slots.record_push(&self.proj_places, proj_idx, hash, |&pid| {
-            let p = &places[pid.index()];
-            match (p.parent, p.projection) {
-                (Some(parent), Some(proj)) => hash_proj_key(parent, proj),
-                (None, _) | (Some(_), None) => 0,
+            match places.get(pid.index()).and_then(|p| p.parent.zip(p.projection)) {
+                Some((parent, proj)) => hash_proj_key(parent, proj),
+                None => 0,
             }
         });
         if matches!(projection, Proj::Field(_)) {
-            self.mark_field_child(base);
+            self.mark_field_child(base)?;
         }
         Ok(place)
     }
@@ -1567,7 +1567,7 @@ using alloc: Alloc<'a> {
             return Err(malformed("an AIR live range"));
         }
         drop(self.live.drain(start..end));
-        for entry in &mut self.live[start..] {
+        for entry in self.live.get_mut(start..).ok_or(malformed("an AIR live suffix"))? {
             entry.cleanup = None;
         }
         Ok(())

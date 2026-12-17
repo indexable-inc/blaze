@@ -207,7 +207,7 @@ fn count(s: &str, too_big: SpecError) -> Result<(Option<Count>, &str), SpecError
         }
         return Ok((Some(Count::Is(digits.parse::<u16>().map_err(|_| too_big)?)), r));
     }
-    let starts = s.chars().next().is_some_and(|c| c == '_' || c.is_alphabetic());
+    let starts = s.chars().next().map_or(false, |c| c == '_' || c.is_alphabetic());
     let n = s.char_indices().find(|&(_, c)| !(c == '_' || c.is_alphanumeric())).map_or(s.len(), |(i, _)| i);
     if starts {
         if let Some(r) = s.get(n..).and_then(|suffix| suffix.strip_prefix('$')) {

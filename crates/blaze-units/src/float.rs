@@ -1,6 +1,5 @@
 //! The derived quantities, f64 in base units: [`Area`] (m^2), [`Volume`] (m^3), [`Mass`] (kg),
-//! [`Density`] (kg/m^3). Answers, not keys (see the crate's doc). Each constructor refuses a
-//! value that is not finite, so comparison is total on every value that exists.
+//! [`Density`] (kg/m^3). All stored results saturate at the finite endpoints and map NaN to zero.
 
 use core::{
     marker::PhantomData,
@@ -27,12 +26,8 @@ macro_rules! float_quantity {
             pub const ZERO: $name<K> = $name { $field: 0.0, kind: PhantomData };
 
             #[doc = concat!("`x` in the base unit, ", stringify!($base), ".")]
-            ///
-            /// # Panics
-            ///
-            /// When `x` is NaN or infinite.
             pub fn $base(x: f64) -> $name<K> {
-                assert!(x.is_finite(), concat!("blaze-units: ", stringify!($name), "::", stringify!($base), " of a value that is not finite"));
+                let x = if x.is_nan() { 0.0 } else { x.max(f64::MIN).min(f64::MAX) };
                 $name { $field: x, kind: PhantomData }
             }
 
@@ -43,10 +38,6 @@ macro_rules! float_quantity {
 
             $(
                 $(#[$udoc])*
-                ///
-                /// # Panics
-                ///
-                /// When `x` is NaN or infinite.
                 pub fn $unit(x: f64) -> $name<K> {
                     $name::$base(x * $per)
                 }
@@ -99,7 +90,6 @@ macro_rules! float_quantity {
         impl<K: Kind> Div<f64> for $name<K> {
             type Output = $name<K>;
             fn div(self, k: f64) -> $name<K> {
-                assert!(k.is_finite() && k != 0.0, "blaze-units: divisor must be finite and nonzero");
                 $name::$base(self.$field / k)
             }
         }

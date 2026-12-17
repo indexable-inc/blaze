@@ -269,7 +269,7 @@ impl<'w> World<'w> {
     /// Why the crate at `krate` cannot be made, when it cannot ([`Self::refused`]).
     pub fn refusal(&self, krate: usize) -> Option<&UnitsError<'w>> {
         match self.refused.binary_search_by_key(&krate, |r| r.krate) {
-            Ok(index) => Some(&self.refused[index].why),
+            Ok(index) => self.refused.get(index).map(|r| &r.why),
             Err(_) => None,
         }
     }
@@ -360,8 +360,9 @@ impl<'w> World<'w> {
 /// Lengths occupy eight little-endian bytes even on 32-bit hosts.
 fn len_bytes(n: usize) -> [u8; 8] {
     let mut bytes = [0; 8];
-    let native = n.to_le_bytes();
-    bytes[..native.len()].copy_from_slice(&native);
+    for (slot, byte) in bytes.iter_mut().zip(n.to_le_bytes()) {
+        *slot = byte;
+    }
     bytes
 }
 
@@ -691,9 +692,13 @@ fn correct_pack<'w>(
             };
             WorldError::Correction { package: &unit.name, version: &unit.version, why }
         })?;
-    let mut predicates = 0;
+    let mut predicates = 0usize;
     for (file, fixed) in files.iter() {
-        predicates += fixed.replaced.len();
+        predicates = predicates.checked_add(fixed.replaced.len()).ok_or(WorldError::Correction {
+            package: &unit.name,
+            version: &unit.version,
+            why: "source correction predicate count overflow",
+        })?;
         corrected.push((tree, bump.alloc_str(&path_of(file)), bump.alloc_str(fixed.text.as_str())));
     }
     used.push(Corrected {
@@ -724,17 +729,15 @@ impl fmt::Display for Corrected<'_> {
 
 fn push_u32(out: &mut GuardedString<'_>, mut n: u32) {
     let mut digits = [0u8; 10];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        // The remainder is one decimal digit, so its low byte is the entire value.
-        digits[at] = b'0' + (n % 10).to_le_bytes()[0];
+    for digit in digits.iter_mut().rev() {
+        let [ones, ..] = (n % 10).to_le_bytes();
+        *digit = b'0' + ones;
         n /= 10;
         if n == 0 {
             break;
         }
     }
-    for &digit in &digits[at..] {
+    for digit in digits.into_iter().skip_while(|&digit| digit == 0) {
         out.push(char::from(digit));
     }
 }
@@ -749,15 +752,18 @@ pub fn implicit_key<'w, B: AsRef<[u8]>>(toolchain: &Toolchain<'w, B>, implicit: 
         blaze_unit_graph::StdIs::Bstd(_) => (toolchain.bstd(), "bstd"),
     };
     let std = std.and_then(|at| toolchain.crates().get(at)).ok_or(WorldError::NoToolchainCrate { role })?;
-    let mut bytes = [0u8; 69];
-    bytes[..32].copy_from_slice(&std.key.0.0);
-    if matches!(implicit.std, blaze_unit_graph::StdIs::Rust) || implicit.proc_macro {
+    let pm_key = if matches!(implicit.std, blaze_unit_graph::StdIs::Rust) || implicit.proc_macro {
         let pm = toolchain
             .proc_macro()
             .and_then(|pm| toolchain.crates().get(pm))
             .ok_or(WorldError::NoToolchainCrate { role: "proc_macro" })?;
-        bytes[32..64].copy_from_slice(&pm.key.0.0);
+        pm.key.0.0
+    } else {
+        [0; 32]
+    };
+    let mut bytes = [0u8; 69];
+    for (slot, byte) in bytes.iter_mut().zip(std.key.0.0.into_iter().chain(pm_key).chain(implicit_bytes(&implicit))) {
+        *slot = byte;
     }
-    bytes[64..].copy_from_slice(&implicit_bytes(&implicit));
     Ok(CrateItemKey(ContentId::of("blaze world implicit 3", &bytes)))
 }

@@ -58,6 +58,19 @@
       "files": [
         "crates/blaze-units/src/exact.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H325",
+      "severity": "P1",
+      "summary": "Remove panics from exact and derived quantity arithmetic",
+      "mechanism": "Saturate signed grid conversions and arithmetic at the i64 endpoints. Normalize derived quantities at construction to keep stored values finite. Document signed zero, infinity and NaN behavior.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/float.rs",
+        "crates/blaze-units/src/lib.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -73,6 +86,7 @@
     "H212 (#4064) eliminated double rounding above 2^53 in Length/Angle exact integer-quotient accessors with regression coverage.",
     "H232 (#4094) extended single rounding to ratios with either operand above 2^53. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
     "H262 reviewed source only. This crate implements physical quantities. No unordered collection or worker merge feeds conversion results. The unsafe_code forbid remains intact. No compilation or tests ran.",
-    "H292 reviewed source through #4144, including tests in src. The blaze_text Show interface matches. Only documentation mentions blaze_int. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran."
+    "H292 reviewed source through #4144, including tests in src. The blaze_text Show interface matches. Only documentation mentions blaze_int. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
+    "H325 reviewed all six production files. Telemetry uses checked and saturating methods and IEEE ratios. Display converts only rounded magnitudes below 9e15 to i128. No requested Stage-0 calls, unchecked indexing, finite enum wildcards or unsafe code found. Replaced four stale panic expectations with assertions for saturation, signed zero, infinity and NaN. No compilation or tests ran."
   ]
 }

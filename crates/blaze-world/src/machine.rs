@@ -330,11 +330,12 @@ fn fill_exact(
     let mut filled = 0;
     while filled < buf.len() {
         let offset = u64::try_from(filled).map_err(|_| invalid("stored file offset overflow"))?;
-        let n = backend.read_at(path, offset, &mut buf[filled..])?;
+        let remaining = buf.get_mut(filled..).ok_or_else(|| invalid("invalid stored file offset"))?;
+        let n = backend.read_at(path, offset, remaining)?;
         if n == 0 {
             return Err(invalid("unexpected EOF reading stored file"));
         }
-        if n > buf.len() - filled {
+        if n > remaining.len() {
             return Err(invalid("inconsistent stored file read length"));
         }
         filled += n;

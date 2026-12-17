@@ -79,7 +79,7 @@ fn normalize_ground_steps(
     let mut reached: Vec<u32, Alloc<'_>> = Vec::new_in(scratch);
     let mut walk = crate::instance::SparseReach::new_in(scratch);
     let mut mapped: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    // Whether `mapped[idx]` may still hold a projection (a solver's answer, or a node over one):
+    // Whether each mapped type may still hold a projection (a solver's answer, or a node over one):
     // a projection whose arguments are dirty waits for the next round, so the solver is only
     // ever asked with concrete arguments.
     let mut dirty: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
@@ -93,11 +93,9 @@ fn normalize_ground_steps(
     for round in 0..ROUNDS {
         walk.collect(ground.view(), top, &mut reached, |_| false, "a type index past the ground table")?;
         mapped.clear();
-        mapped.extend(reached.iter().map(|&id| PTy(id)));
         dirty.clear();
-        dirty.resize(reached.len(), false);
         let mut met = false;
-        for (idx, &at) in reached.iter().enumerate() {
+        for &at in reached.iter() {
             let node = ground.view().node(PTy(at)).map_err(past)?;
             children.clear();
             crate::instance::each_child(ground.view(), node, &mut children)?;
@@ -105,40 +103,45 @@ fn normalize_ground_steps(
             let mut child_dirty = false;
             for &c in children.iter() {
                 let ci = crate::instance::reach_index(&reached, c)?;
-                changed |= mapped[ci] != c;
-                child_dirty |= dirty[ci];
+                changed |= *mapped.get(ci).ok_or_else(|| past(()))? != c;
+                child_dirty |= *dirty.get(ci).ok_or_else(|| past(()))?;
             }
             if let PNode::Alias { trait_, name, args } = node {
                 last = Some((trait_, name));
                 let args = if changed { remap_list(ground, args, &reached, &mapped, &mut list)? } else { args };
                 if child_dirty {
                     met = true;
-                    mapped[idx] = ground.intern(PNode::Alias { trait_, name, args }).map_err(full)?;
-                    dirty[idx] = true;
+                    mapped.push(ground.intern(PNode::Alias { trait_, name, args }).map_err(full)?);
+                    dirty.push(true);
                 } else if !changed && irreducible.get(PTy(at)).is_some() {
-                    mapped[idx] = PTy(at);
+                    mapped.push(PTy(at));
+                    dirty.push(false);
                 } else {
                     list.clear();
                     list.extend_from_slice(ground.view().list(args).map_err(past)?);
                     match facts.normalize(trait_, name, &list, ground)? {
                         NormStep::Reduced(normalized) => {
-                            mapped[idx] = normalized;
+                            mapped.push(normalized);
                             met = true;
-                            dirty[idx] = true;
+                            dirty.push(true);
                         }
                         NormStep::Irreducible(kept) => {
-                            mapped[idx] = kept;
+                            mapped.push(kept);
+                            dirty.push(false);
                             irreducible.set(kept, ());
                         }
                     }
                 }
                 continue;
             }
-            dirty[idx] = child_dirty;
+            dirty.push(child_dirty);
             if !changed {
+                mapped.push(PTy(at));
                 continue;
             }
-            let m = |t: PTy| -> Result<PTy, BuildError> { Ok(mapped[crate::instance::reach_index(&reached, t)?]) };
+            let m = |t: PTy| -> Result<PTy, BuildError> {
+                mapped.get(crate::instance::reach_index(&reached, t)?).copied().ok_or_else(|| past(()))
+            };
             let new = match node {
                 PNode::Tuple(l) => PNode::Tuple(remap_list(ground, l, &reached, &mapped, &mut list)?),
                 PNode::Record(s, l) => PNode::Record(s, remap_list(ground, l, &reached, &mapped, &mut list)?),
@@ -172,7 +175,7 @@ fn normalize_ground_steps(
                     return Err(BuildError::Malformed { what: "unexpected changed child during type normalization" });
                 }
             };
-            mapped[idx] = ground.intern(new).map_err(full)?;
+            mapped.push(ground.intern(new).map_err(full)?);
         }
         top = *mapped.last().ok_or(BuildError::Malformed { what: "a type index past the ground table" })?;
         if !met {
@@ -193,7 +196,7 @@ fn remap_list(
 ) -> Result<List, BuildError> {
     list.clear();
     for &t in ground.view().list(l).map_err(past)? {
-        list.push(mapped[crate::instance::reach_index(reached, t)?]);
+        list.push(*mapped.get(crate::instance::reach_index(reached, t)?).ok_or_else(|| past(()))?);
     }
     ground.intern_list(list).map_err(full)
 }

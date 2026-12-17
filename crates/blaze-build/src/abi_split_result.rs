@@ -53,7 +53,7 @@ pub enum VariantColdness {
 pub fn cold_variants(variants: &[Variant], index: usize) -> VariantColdness {
     use ColdVariantReason::{ColdAttr, ControlFlowBreak, ResultErr};
     use VariantColdness::{Cold, Hot};
-    if variants.get(index).is_some_and(|variant| variant.is_cold) {
+    if variants.get(index).map_or(false, |variant| variant.is_cold) {
         return Cold(ColdAttr);
     }
     let [first, second] = variants else { return Hot };
@@ -115,6 +115,7 @@ fn hot_field<A: Allocator + Copy>(
         }
     } else if !matches!(node, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)) {
         if let Fields::Array { elem, stride, count } = field.fields {
+            if count > 16 || stride == 0 { return Ok(false); }
             let element = layouts.get(elem).ty;
             for i in 0..count {
                 let Some(offset) = i.checked_mul(stride).and_then(|n| at.checked_add(n)) else {
@@ -126,7 +127,7 @@ fn hot_field<A: Allocator + Copy>(
         }
         let Fields::Struct { len, .. } = field.fields else { return Ok(false) };
         let plain = matches!(node, PNode::Tuple(_) | PNode::Record(..))
-            || matches!(node, PNode::Adt(key, _) if cx.facts.adt(key).is_some_and(|d| d.kind == AdtKind::Struct));
+            || matches!(node, PNode::Adt(key, _) if cx.facts.adt(key).map_or(false, |d| d.kind == AdtKind::Struct));
         if !plain {
             return Ok(false);
         }
@@ -136,7 +137,7 @@ fn hot_field<A: Allocator + Copy>(
             return Ok(false);
         }
         for (i, &child) in children.iter().enumerate() {
-            let i = i as u32;
+            let i = u32::try_from(i).map_err(|_| malformed())?;
             let Some(offset) = layouts.field_offset(id, i).and_then(|n| at.checked_add(n)) else {
                 return Ok(false);
             };
@@ -147,12 +148,12 @@ fn hot_field<A: Allocator + Copy>(
         }
         return Ok(true);
     }
-    *initialized |= (((1u32 << field.size) - 1) << at) as u16;
+    *initialized |= (u16::MAX >> (16 - field.size)) << at;
     for lane in at / 8..end / 8 + u64::from(end % 8 != 0) {
-        let ptr = pointer && (lane == at / 8 || field.pair.is_some_and(|(_, m)| m.prim == Prim::Ptr));
+        let ptr = pointer && (lane == at / 8 || field.pair.map_or(false, |(_, m)| m.prim == Prim::Ptr));
         let ty = if ptr { Ty::PTR } else { Ty::I64 };
-        let slot = &mut lanes[lane as usize];
-        if slot.is_some_and(|old| old != ty) {
+        let slot = lanes.get_mut(usize::try_from(lane).map_err(|_| malformed())?).ok_or_else(malformed)?;
+        if slot.map_or(false, |old| old != ty) {
             return Ok(false);
         }
         *slot = Some(ty);
@@ -185,7 +186,7 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
             return Ok(None);
         };
         if !matches!(row.rust_pass(cx.ground.view()), Ok(crate::abi::Pass::Ref))
-            || row.size > i32::MAX as u64 || count as usize != adt.variants.len()
+            || i32::try_from(row.size).is_err() || count as usize != adt.variants.len()
             || encoding == TagEncoding::TbiTopByte
         {
             return Ok(None);
@@ -210,7 +211,7 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
         let mut cold_size = 0;
         let mut cold_align = 0;
         for (i, def) in adt.variants.iter().enumerate() {
-            let index = i as u32;
+            let index = u32::try_from(i).map_err(|_| malformed())?;
             let variant = layouts.variant(id, index).ok_or_else(malformed)?;
             let v = *layouts.get(variant);
             if v.uninhabited {
@@ -218,7 +219,7 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
             }
             let bits = layouts.tag_write(id, index).map(|w| w.value);
             if bits.is_none() && !matches!(encoding, TagEncoding::Niche { untagged, .. } if untagged == index)
-                || tag_ty == Ty::PTR && bits.is_some_and(|value| value != 0)
+                || tag_ty == Ty::PTR && bits.map_or(false, |value| value != 0)
             {
                 return Ok(None);
             }
@@ -228,10 +229,11 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
             let mut end = 0u64;
             let mut align = 0;
             for (n, &ty) in fields.iter().enumerate() {
-                if layouts.field_bit_layout(variant, n as u32).is_some() {
+                let n = u32::try_from(n).map_err(|_| malformed())?;
+                if layouts.field_bit_layout(variant, n).is_some() {
                     return Ok(None);
                 }
-                let offset = layouts.field_offset(variant, n as u32).ok_or_else(malformed)?;
+                let offset = layouts.field_offset(variant, n).ok_or_else(malformed)?;
                 let field = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
                 let field = layouts.get(field);
                 let field_end = offset.checked_add(field.size).ok_or_else(malformed)?;
@@ -244,8 +246,8 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
                     align = align.max(field.align);
                 }
             }
-            let size = end.saturating_sub(start) as u32;
-            let payload = Payload { offset: start as u32, size, align };
+            let size = u32::try_from(end.saturating_sub(start)).map_err(|_| malformed())?;
+            let payload = Payload { offset: u32::try_from(start).map_err(|_| malformed())?, size, align };
             let mut initialized = 0;
             if coldness == VariantColdness::Hot {
                 if target.return_count(size).is_none() {
@@ -258,7 +260,9 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
                     if field.size == 0 {
                         continue;
                     }
-                    let at = layouts.field_offset(variant, n as u32).ok_or_else(malformed)? - start;
+                    let n = u32::try_from(n).map_err(|_| malformed())?;
+                    let at = layouts.field_offset(variant, n).and_then(|offset| offset.checked_sub(start))
+                        .ok_or_else(malformed)?;
                     pending.push((ty, at));
                     while let Some((child, offset)) = pending.pop() {
                         if !hot_field(layouts, cx, child, offset, &mut initialized, &mut lanes, &mut pending)? {
@@ -282,8 +286,9 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
             arms.swap(i, last);
         }
         let wire = if count <= 256 { Ty::I8 } else { Ty::I32 };
-        let returns = [Param::of(wire), Param::of(lanes[0].unwrap_or(Ty::I64)),
-            Param::of(lanes[1].unwrap_or(Ty::I64))];
+        let [first, second] = lanes;
+        let returns = [Param::of(wire), Param::of(first.unwrap_or(Ty::I64)),
+            Param::of(second.unwrap_or(Ty::I64))];
         let Some(return_count) = target.return_count(max_hot) else { return Ok(None) };
         Ok(Some(SplitColdVariantPlan {
             arms, tag_offset, tag_ty, returns, return_count, cold_size, cold_align,
@@ -294,7 +299,8 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
 impl Arm {
     fn chunks(self, returns: &[Param; 3]) -> impl Iterator<Item = (usize, i32, Ty, u128)> {
         let mut mask = u32::from(self.initialized);
-        let lanes = [returns[1].ty, returns[2].ty];
+        let [_, first, second] = returns;
+        let lanes = (first.ty, second.ty);
         core::iter::from_fn(move || {
             if mask == 0 {
                 return None;
@@ -307,10 +313,10 @@ impl Arm {
                 0..=1 => (1, Ty::I8),
                 2..=3 => (2, Ty::I16),
                 4..=7 => (4, Ty::I32),
-                8.. => (8, lanes[lane]),
+                8.. => (8, if lane == 0 { lanes.0 } else { lanes.1 }),
             };
             mask &= !(((1u32 << width) - 1) << at);
-            Some((lane + 1, (self.payload.offset + at) as i32, ty, u128::from(at % 8) * 8))
+            Some((lane + 1, i32::from_ne_bytes((self.payload.offset + at).to_ne_bytes()), ty, u128::from(at % 8) * 8))
         })
     }
 
@@ -342,10 +348,25 @@ fn merge_chunk<A: Allocator + Clone, S: Sink<A>>(
 }
 
 impl<P: Allocator> SplitColdVariantPlan<P> {
-    fn wire_bytes(&self) -> u64 { if self.returns[0].ty == Ty::I8 { 1 } else { 4 } }
+    fn wire_ty(&self) -> Ty {
+        let [wire, ..] = &self.returns;
+        wire.ty
+    }
+
+    fn wire_bytes(&self) -> u64 { if self.wire_ty() == Ty::I8 { 1 } else { 4 } }
 
     pub fn returns(&self) -> &[Param] {
-        &self.returns[..self.return_count]
+        self.return_prefix(&self.returns)
+    }
+
+    fn return_prefix<'a, T>(&self, lanes: &'a [T; 3]) -> &'a [T] {
+        let [one @ .., _, _] = lanes;
+        let [two @ .., _] = lanes;
+        match self.return_count {
+            1 => one,
+            2 => two,
+            _ => lanes,
+        }
     }
 
     pub fn cold_slot<A: Allocator + Clone, S: Sink<A>>(&self, b: &mut Builder<A, S>) -> Value {
@@ -372,7 +393,7 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
             };
             let next = b.create_block(BlockKind::Normal);
             let expected = if wire {
-                b.iconst(self.returns[0].ty, u128::from(arm.index))
+                b.iconst(self.wire_ty(), u128::from(arm.index))
             } else {
                 self.physical(b, bits)
             };
@@ -412,32 +433,35 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
                 b.ret(&[]);
                 return;
             }
-            let tag = b.iconst(self.returns[0].ty, u128::from(arm.index));
+            let tag = b.iconst(self.wire_ty(), u128::from(arm.index));
             let mut values = [tag; 3];
-            for (i, lane) in self.returns().iter().enumerate().skip(1) {
-                values[i] = if lane.ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 0) };
+            for (value, lane) in values.iter_mut().zip(self.returns()).skip(1) {
+                *value = if lane.ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 0) };
             }
             for (lane, offset, ty, shift) in arm.chunks(&self.returns) {
                 let part = b.load(ty, Flags::NONE, result, offset, mem);
-                values[lane] = merge_chunk(b, values[lane], part, ty, shift);
+                let Some(word) = values.get_mut(lane) else { return b.trap(blaze_code::trap::ABORT) };
+                *word = merge_chunk(b, *word, part, ty, shift);
             }
-            b.ret(&values[..self.returns().len()]);
+            b.ret(self.return_prefix(&values));
         });
     }
 
     pub fn reconstruct<A: Allocator + Clone, S: Sink<A>>(
         &self, b: &mut Builder<A, S>, dest: Value, cold_out_ptr: Value, values: &[Value],
     ) {
-        assert_eq!(values.len(), self.returns().len());
+        let Some(&tag) = values.first().filter(|_| values.len() == self.returns().len()) else {
+            return b.trap(blaze_code::trap::ABORT);
+        };
         let done = b.create_block(BlockKind::Normal);
         let mem = MemAttrs::default();
-        self.dispatch(b, values[0], true, |b, arm| {
+        self.dispatch(b, tag, true, |b, arm| {
             if arm.coldness != VariantColdness::Hot && arm.payload.size != 0 {
                 let dst = arm.offset_addr(b, dest);
                 arm.copy(b, dst, cold_out_ptr);
             }
             for (lane, offset, ty, shift) in arm.chunks(&self.returns) {
-                let mut part = values[lane];
+                let Some(mut part) = values.get(lane).copied() else { return b.trap(blaze_code::trap::ABORT) };
                 if shift != 0 {
                     let count = b.iconst(Ty::I64, shift);
                     part = b.binary(Op::Lshr, Flags::NONE, part, count);
@@ -496,7 +520,7 @@ impl<P: Allocator> Transport<P> {
         } else if ty != self.wire {
             return None;
         } else if self.plan.return_count == 1 {
-            (LayoutKind::Scalar(self.plan.returns[0].ty), self.plan.wire_bytes(), self.plan.wire_bytes())
+            (LayoutKind::Scalar(self.plan.wire_ty()), self.plan.wire_bytes(), self.plan.wire_bytes())
         } else {
             (LayoutKind::Aggregate, 16, 8)
         };
@@ -511,10 +535,10 @@ impl<P: Allocator> Transport<P> {
         } else if ty != self.wire {
             None
         } else if self.plan.return_count == 1 {
-            Some(CallPass::Scalar { ty: self.plan.returns[0].ty, ext: Ext::None, aggregate: false })
+            Some(CallPass::Scalar { ty: self.plan.wire_ty(), ext: Ext::None, aggregate: false })
         } else {
             Some(CallPass::Pair {
-                first: self.plan.returns[0].ty, second: self.plan.returns()[1].ty, second_offset: 8, last_bytes: None,
+                first: self.plan.wire_ty(), second: self.plan.returns().get(1)?.ty, second_offset: 8, last_bytes: None,
             })
         }
     }
@@ -523,7 +547,11 @@ impl<P: Allocator> Transport<P> {
     // operation in the same block. No cleanup or other use may intervene.
     fn direct_hot(&self, view: LoweringView<'_>, stmt: u32) -> Option<(Arm, Range)> {
         use blaze_typeck::typed_body::{AggregateKind, Value as AirValue};
-        let previous = view.statement_at(stmt.checked_sub(1)? as usize);
+        let previous = stmt.checked_sub(1)? as usize;
+        if previous >= view.stmt_len() {
+            return None;
+        }
+        let previous = view.statement_at(previous);
         let (place, index, args) = if let StmtKind::SetDiscriminant { place, variant } = previous.kind {
             (place, variant, Range::EMPTY)
         } else if let StmtKind::Assign {
@@ -533,7 +561,7 @@ impl<P: Allocator> Transport<P> {
         } else {
             return None;
         };
-        let root = view.places[place.index()];
+        let root = view.places.get(place.index())?;
         if root.local != Local(0) || root.parent.is_some() {
             return None;
         }
@@ -558,7 +586,7 @@ impl<P: Allocator> Transport<P> {
         };
         if request.diverges && self.boundary == Boundary::Entry && request.inputs.len() < 2 {
             let (arm, _) = self.direct_hot(view, request.statement).ok_or_else(bad)?;
-            let tag = b.iconst(self.plan.returns[0].ty, u128::from(arm.index));
+            let tag = b.iconst(self.plan.wire_ty(), u128::from(arm.index));
             let [_, lane] = self.plan.returns() else {
                 b.ret(&[tag]);
                 return Ok(IntrinsicResult::Diverges);
@@ -583,7 +611,7 @@ impl<P: Allocator> Transport<P> {
                 IntrinsicValue::At(addr) => {
                     let mut word = if lane.ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 0) };
                     for (_, offset, ty, shift) in arm.chunks(&self.plan.returns) {
-                        let at = offset - arm.payload.offset as i32;
+                        let at = offset - i32::try_from(arm.payload.offset).map_err(|_| bad())?;
                         let part = b.load(ty, Flags::NONE, addr, at, MemAttrs::default());
                         word = merge_chunk(b, word, part, ty, shift);
                     }
@@ -616,8 +644,8 @@ impl<P: Allocator> Transport<P> {
                         self.plan.reconstruct(b, *dest, *out, &[tag]);
                     }
                     IntrinsicValue::At(addr) if self.plan.return_count != 1 => {
-                        let tag = b.load(self.plan.returns[0].ty, Flags::NONE, addr, 0, MemAttrs::default());
-                        let word = b.load(self.plan.returns()[1].ty, Flags::NONE, addr, 8, MemAttrs::default());
+                        let tag = b.load(self.plan.wire_ty(), Flags::NONE, addr, 0, MemAttrs::default());
+                        let word = b.load(self.plan.returns().get(1).ok_or_else(bad)?.ty, Flags::NONE, addr, 8, MemAttrs::default());
                         self.plan.reconstruct(b, *dest, *out, &[tag, word]);
                     }
                     IntrinsicValue::None | IntrinsicValue::Scalar(_) | IntrinsicValue::At(_) => {
@@ -705,7 +733,8 @@ pub(crate) fn lower<R, P: Allocator>(
         Boundary::Entry => wire,
         Boundary::Call { .. } => transport.unit,
     };
-    let result_ty = view.locals[0].ty;
+    let (result, rest) = view.locals.split_first().ok_or_else(malformed)?;
+    let result_ty = result.ty;
     {
         // Local 0 remains the ABI return. Insert cold_out_ptr at 1 and move
         // the source result to the end, after all original parameters.
@@ -713,7 +742,7 @@ pub(crate) fn lower<R, P: Allocator>(
         let shift = |id: Local| if id.0 == 0 { end } else { Local(id.0 + 1) };
         locals.push(local(return_ty, LocalKind::Return));
         locals.push(local(pointer, LocalKind::Param(0)));
-        for mut row in view.locals[1..].iter().copied() {
+        for mut row in rest.iter().copied() {
             if let LocalKind::Param(n) = row.kind {
                 row.kind = LocalKind::Param(n.checked_add(1).ok_or_else(malformed)?);
             }
@@ -725,7 +754,7 @@ pub(crate) fn lower<R, P: Allocator>(
             }
             locals.push(row);
         }
-        let ty = view.locals[0].ty;
+        let ty = result_ty;
         locals.push(local(ty, LocalKind::Temp(0)));
         for place in &mut places {
             place.local = shift(place.local);
@@ -762,13 +791,17 @@ pub(crate) fn lower<R, P: Allocator>(
             if block.stmts.range().len() < 2 {
                 continue;
             }
-            let last = block.stmts.end - 1;
+            let last = block.stmts.end.checked_sub(1).ok_or_else(malformed)?;
+            if last as usize >= view.stmt_len() {
+                return Err(malformed());
+            }
+            // The overlay already replaced returns with intrinsics.
             if view.statement_at(last as usize).kind != StmtKind::Return {
                 continue;
             }
             if let Some((_, args)) = transport.direct_hot(view, last) {
-                statements[last as usize - 1].kind = StmtKind::Nop;
-                statements[last as usize].kind = StmtKind::Intrinsic {
+                statements.get_mut(last as usize - 1).ok_or_else(malformed)?.kind = StmtKind::Nop;
+                statements.get_mut(last as usize).ok_or_else(malformed)?.kind = StmtKind::Intrinsic {
                     callee: operation, args, dest: None, next: None, unwind: Unwind::Unreachable,
                 };
             }
@@ -782,7 +815,7 @@ pub(crate) fn lower<R, P: Allocator>(
             callee, witness_args, using_args, args, dest: Some(dest), next: Some(next), unwind,
         } = row.kind else { return Err(malformed()) };
         let span = row.span;
-        if places[dest.index()].ty != result_ty {
+        if places.get(dest.index()).ok_or_else(malformed)?.ty != result_ty {
             return Err(malformed());
         }
         let out = PlaceId(original_places + 3);
@@ -799,7 +832,7 @@ pub(crate) fn lower<R, P: Allocator>(
         };
         let start = air_column_start(operands.len(), args.range().len() + 4)?;
         operands.push(Operand::Copy(out));
-        operands.extend_from_slice(&view.operands[args.range()]);
+        operands.extend_from_slice(view.operands.get(args.range()).ok_or_else(malformed)?);
         let args = Range { start, end: start + 1 + args.len() };
         let start = call_stmt;
         statements.push(Statement {

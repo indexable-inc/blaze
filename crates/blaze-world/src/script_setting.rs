@@ -20,6 +20,7 @@
 //! A question none answers is the runtime's refusal naming the triple
 //! (`SpawnRefusal::CannotAnswerYet`).
 
+use core::convert::Infallible;
 use core::fmt;
 
 use blaze_build_script::guarded::GuardedVec;
@@ -131,7 +132,7 @@ pub(crate) fn feature_table_by<'w, 'a, S: FeatureRecords>(
     tool: ContentId,
     records: &mut S,
     alloc: Alloc<'a>,
-    scan: impl FnOnce(&[Phase<'a>], Alloc<'a>) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, ProbeTableError<'w, 'a>>,
+    scan: impl FnOnce(&[Phase<'a>], Alloc<'a>) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, FeatureTableError<'w, 'a, Infallible>>,
 ) -> Result<GuardedVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
     let phases = lib_features_record::phases(world, side, alloc);
     let key = features_key(world, &phases, triple, tool, alloc).map_err(FeatureTableError::Key)?;
@@ -154,29 +155,41 @@ pub(crate) fn feature_table_by<'w, 'a, S: FeatureRecords>(
     if let Some(bytes) = records.get(key).map_err(|why| FeatureTableError::Store { key, why })? {
         let listed = lib_features_record::decode(key, bytes, alloc).map_err(FeatureTableError::Record)?;
         validate(&listed).map_err(FeatureTableError::Record)?;
-        return Ok(with alloc = alloc { rows_of(triple, &listed) });
+        return (with alloc = alloc { rows_of(key, triple, &listed) }).map_err(FeatureTableError::Record);
     }
-    let listed = scan(&phases, alloc).map_err(FeatureTableError::Scan)?;
+    let listed = match scan(&phases, alloc) {
+        Ok(listed) => listed,
+        Err(FeatureTableError::Key(why)) => return Err(FeatureTableError::Key(why)),
+        Err(FeatureTableError::Scan(why)) => return Err(FeatureTableError::Scan(why)),
+        Err(FeatureTableError::Record(why)) => return Err(FeatureTableError::Record(why)),
+        Err(FeatureTableError::Store { why, .. }) => match why {},
+    };
     validate(&listed).map_err(FeatureTableError::Record)?;
     let bytes = lib_features_record::encode(key, &listed, alloc).map_err(FeatureTableError::Record)?;
+    let rows = (with alloc = alloc { rows_of(key, triple, &listed) }).map_err(FeatureTableError::Record)?;
     records.put(key, &bytes).map_err(|why| FeatureTableError::Store { key, why })?;
-    Ok(with alloc = alloc { rows_of(triple, &listed) })
+    Ok(rows)
 }
 
 /// The walk of `phases` (`lib_features_record::phases` of `world`): each phase's listing,
 /// read from the shelf's trees alone (`ShelfTexts`, the trees the key covers).
-pub(crate) fn scan_phases<'w, 'a>(world: &World<'w>, phases: &[Phase<'_>], triple: &'w str, alloc: Alloc<'a>) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, ProbeTableError<'w, 'a>> {
+pub(crate) fn scan_phases<'w, 'a>(
+    world: &World<'w>,
+    phases: &[Phase<'_>],
+    triple: &'w str,
+    alloc: Alloc<'a>,
+) -> Result<GuardedVec<'a, PhaseListing<'w, 'a>>, FeatureTableError<'w, 'a, Infallible>> {
     let texts = ShelfTexts::new(&world.texts);
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
     let mut out = GuardedVec::with_capacity_in(phases.len(), alloc);
     for phase in phases {
         for &at in phase.crates.iter() {
-            let krate = &world.crates[at];
+            let krate = phase.krate(world, at).map_err(FeatureTableError::Key)?;
             // Only a crate of `#![feature(staged_api)]` may carry a stability attribute (rustc
             // refuses one elsewhere, E0734): the registry crates beneath std (libc, cfg-if,
             // hashbrown, ...) declare no feature and are not read.
             // A missing root must reach scan, which returns ScanError::Missing.
-            if texts.read(at, krate.input.root).is_some_and(|text| !text.contains("staged_api")) {
+            if matches!(texts.read(at, krate.input.root), Some(text) if !text.contains("staged_api")) {
                 continue;
             }
             let mut atoms = GuardedVec::with_capacity_in(krate.input.cfg.len() + krate.input.features.len(), alloc);
@@ -184,7 +197,7 @@ pub(crate) fn scan_phases<'w, 'a>(world: &World<'w>, phases: &[Phase<'_>], tripl
             atoms.extend_from_iter(krate.input.features.iter().map(|feature| ("feature", Some(*feature))));
             let cfg = blaze_scope::task::Cfg::from_atoms(&atoms, alloc);
             if let Err(why) = features.scan(&texts, at, krate.input.root, &cfg) {
-                return Err(ProbeTableError { triple, krate: krate.input.name, why });
+                return Err(FeatureTableError::Scan(ProbeTableError { triple, krate: krate.input.name, why }));
             }
         }
         let listed = features.listed(alloc);
@@ -198,13 +211,16 @@ pub(crate) fn scan_phases<'w, 'a>(world: &World<'w>, phases: &[Phase<'_>], tripl
 }
 
 /// Each phase's rows (`probe_ask::feature_rows`), in phase order.
-fn rows_of<'a>(triple: &str, listed: &[PhaseListing<'_, '_>]) -> GuardedVec<'a, Row> using alloc: Alloc<'a> {
-    let count = listed.iter().map(|phase| 1 + phase.declared.len() + phase.mentioned.len()).sum();
+fn rows_of<'a>(key: ContentId, triple: &str, listed: &[PhaseListing<'_, '_>]) -> Result<GuardedVec<'a, Row>, FeatureRecordError> using alloc: Alloc<'a> {
+    let count = listed.iter().try_fold(listed.len(), |count, phase| {
+        count.checked_add(phase.declared.len())?.checked_add(phase.mentioned.len())
+    }).ok_or(FeatureRecordError { key, why: FeatureRecordWhy::TooLarge })?;
+    core::alloc::Layout::array::<Row>(count).map_err(|_| FeatureRecordError { key, why: FeatureRecordWhy::TooLarge })?;
     let mut rows = GuardedVec::with_capacity(count);
     for phase in listed {
         rows.extend_from_slice(&feature_rows(triple, phase.needs, &phase.declared, &phase.mentioned));
     }
-    rows
+    Ok(rows)
 }
 
 /// The probe table of `side` for `triple`, sorted by key: [`pinned_table`] over [`shipped`] and

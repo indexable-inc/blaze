@@ -63,6 +63,20 @@
         "crates/blaze-toolchain/src/record.rs",
         "crates/blaze-toolchain/src/shelf.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H325",
+      "severity": "P1",
+      "summary": "Check manifest reads and propagate allocation failures during module discovery",
+      "mechanism": "Decode manifest rows and pack footers through bounded slices. Mark invalid crate indices with u32::MAX and pack kind zero. Check lexer and stack access, use fallible allocation for paths, queues and target triples, and format hex with TextHead<64>.",
+      "files": [
+        "crates/blaze-toolchain/src/implied.rs",
+        "crates/blaze-toolchain/src/lib.rs",
+        "crates/blaze-toolchain/src/record.rs",
+        "crates/blaze-toolchain/src/shelf.rs",
+        "crates/blaze-toolchain/src/side.rs"
+      ]
     }
   ],
   "open": [],
@@ -78,6 +92,7 @@
     "H212 (#4064) re-verified manifest/pack size caps and BLAKE3/footer verification before trust in shelf.rs, #[path] normalization & backslash/escape rejection in implied.rs, fallible try_reserve allocations, #![forbid(unsafe_code)], and zero Stage-0 traps.",
     "H232 (#4094) corrected item and parameter cfg scope in implied dependency scanning. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
     "H262 reviewed source only. Manifest targets and cfg rows have validated order. Implied dependency traversal uses ordered sets for membership and follows the source queue. The allow attribute occurs only in fixture text. The unsafe_code forbid remains intact. No compilation or tests ran.",
-    "H292 reviewed source through #4144, including tests in src. ToolchainUnit and Sysroot fields match #4125. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran."
+    "H292 reviewed source through #4144, including tests in src. ToolchainUnit and Sysroot fields match #4125. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
+    "H325 reviewed production source against all six safety guarantees. Checked manifest fields, rows, strings, role slots and pack footers, removed is_some_and and unchecked implied-cfg indexing, and matched finite variants explicitly. Module paths, discovery queues and the brace stack now propagate allocation failures. The diagnostic path is empty if allocating the root name itself fails. Hex uses TextHead<64>, PINNED is checked at compile time, and triple collection uses fallible allocation and deduplication. ToolchainView::krate returns an invalid row (index u32::MAX, pack kind zero) for an out-of-range index. The inline crate_index_cannot_address_another_table test checks a valid row and rejects the sentinel pack kind at crate_count and u32::MAX. No compilation or tests ran."
   ]
 }

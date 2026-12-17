@@ -181,7 +181,8 @@ impl HeadParametricOracle {
             TargetAbi::Aapcs64 => 1,
             TargetAbi::SysV64 => 2,
         }]);
-        h.update(&(args.len() as u64).to_le_bytes());
+        let count = u64::try_from(args.len()).map_err(|_| CollapseRefusalReason::ParamCountMismatch)?;
+        h.update(&count.to_le_bytes());
         for (param_index, arg) in args.iter().enumerate() {
             // Function pointer metadata omits the full calling signature.
             if !arg.align.is_power_of_two() || arg.size % arg.align != 0
@@ -191,7 +192,8 @@ impl HeadParametricOracle {
                 return Err(CollapseRefusalReason::UnsupportedLayout { param_index });
             }
             h.update(&arg.size.to_le_bytes()).update(&arg.align.to_le_bytes());
-            write_class(&mut h, arg.abi_class);
+            write_class(&mut h, arg.abi_class)
+                .ok_or(CollapseRefusalReason::UnsupportedLayout { param_index })?;
             match arg.drop_glue_id {
                 DropGlueId::None => h.update(&[0]),
                 DropGlueId::Glue(id) => h.update(&[1]).id(&id),
@@ -218,7 +220,7 @@ fn write_scalar(h: &mut Hasher, scalar: Scalar) {
     };
 }
 
-fn write_class(h: &mut Hasher, class: AbiClass<'_>) {
+fn write_class(h: &mut Hasher, class: AbiClass<'_>) -> Option<()> {
     match class {
         AbiClass::Zst { align } => {
             h.update(&[0]).update(&align.to_le_bytes());
@@ -238,7 +240,7 @@ fn write_class(h: &mut Hasher, class: AbiClass<'_>) {
         }
         AbiClass::Aggregate { size, align, fields, niche } => {
             h.update(&[3]).update(&size.to_le_bytes()).update(&align.to_le_bytes());
-            h.update(&(fields.len() as u64).to_le_bytes());
+            h.update(&u64::try_from(fields.len()).ok()?.to_le_bytes());
             for field in fields {
                 h.update(&field.index.to_le_bytes()).update(&field.offset.to_le_bytes());
                 write_scalar(h, field.scalar);
@@ -252,6 +254,7 @@ fn write_class(h: &mut Hasher, class: AbiClass<'_>) {
             }
         }
     }
+    Some(())
 }
 
 #[cfg(test)]

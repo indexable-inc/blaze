@@ -40,7 +40,7 @@ use blaze_own::{Alloc, BTreeMap, btree::Entry};
 use blaze_scope::resolve::SourceTexts;
 
 use crate::script_setting::toolchain_of;
-use crate::{PackOrigin, Side, Texts, World};
+use crate::{Crate, PackOrigin, Side, Texts, World};
 
 const MAGIC: [u8; 4] = *b"BZLF";
 /// 1: the first form.
@@ -100,7 +100,7 @@ impl FeatureRecords for FeatureMemory<'_> {
     type Error = FeatureMemoryError;
 
     fn get(&mut self, key: ContentId) -> Result<Option<&[u8]>, FeatureMemoryError> {
-        Ok(self.held.get(&key.0).map(|bytes| &bytes[..]))
+        Ok(self.held.get(&key.0).map(|bytes| bytes.as_slice()))
     }
 
     fn put(&mut self, key: ContentId, bytes: &[u8]) -> Result<(), FeatureMemoryError> {
@@ -110,7 +110,7 @@ impl FeatureRecords for FeatureMemory<'_> {
                 slot.insert(GuardedVec::from_slice_in(bytes, alloc));
                 Ok(())
             }
-            Entry::Occupied(slot) if slot.get()[..] == *bytes => Ok(()),
+            Entry::Occupied(slot) if slot.get().as_slice() == bytes => Ok(()),
             Entry::Occupied(_) => Err(FeatureMemoryError { key }),
         }
     }
@@ -123,6 +123,15 @@ impl FeatureRecords for FeatureMemory<'_> {
 pub struct Phase<'a> {
     pub needs: Needs,
     pub crates: GuardedVec<'a, usize>,
+}
+
+impl Phase<'_> {
+    pub(crate) fn krate<'r, 'w>(&self, world: &'r World<'w>, at: usize) -> Result<&'r Crate<'w>, FeatureKeyError<'w>> {
+        world.crates.get(at).ok_or(FeatureKeyError::NotOnShelf {
+            krate: self.needs.krate(),
+            root: "<crate index outside world>",
+        })
+    }
 }
 
 /// The walk's phases for `side`: for core, then std, when the side has it, every toolchain
@@ -138,7 +147,7 @@ pub fn phases<'a>(world: &World<'_>, side: Side, alloc: Alloc<'a>) -> GuardedVec
         let mut stack: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
         stack.push(root);
         while let Some(at) = stack.pop() {
-            let Some(mark) = seen.get_mut(at) else {
+            let (Some(mark), Some(krate)) = (seen.get_mut(at), world.crates.get(at)) else {
                 // Preserve the broken edge for features_key to refuse before scanning.
                 crates.push(at);
                 break;
@@ -147,7 +156,7 @@ pub fn phases<'a>(world: &World<'_>, side: Side, alloc: Alloc<'a>) -> GuardedVec
                 continue;
             }
             crates.push(at);
-            stack.extend_from_iter(world.crates[at].input.deps.iter().map(|(_, dep)| *dep));
+            stack.extend_from_iter(krate.input.deps.iter().map(|(_, dep)| *dep));
         }
         out.push(Phase { needs, crates });
     }
@@ -226,8 +235,8 @@ pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, t
     }
     bytes.push(0);
     for (tree, path, text) in world.texts.corrected() {
-        let shelf = crate::index(*tree).checked_sub(1).and_then(|at| world.texts.origins().get(at)).is_some_and(|origin| matches!(origin, PackOrigin::Shelf { .. }));
-        if !shelf {
+        let origin = crate::index(*tree).checked_sub(1).and_then(|at| world.texts.origins().get(at));
+        if !matches!(origin, Some(PackOrigin::Shelf { .. })) {
             continue;
         }
         bytes.push(1);
@@ -241,10 +250,7 @@ pub fn features_key<'w>(world: &World<'w>, phases: &[Phase<'_>], triple: &str, t
         part(&mut bytes, phase.needs.krate().as_bytes());
         bytes.extend_from_slice(&crate::len_bytes(phase.crates.len()));
         for &at in phase.crates.iter() {
-            let krate = world.crates.get(at).ok_or(FeatureKeyError::NotOnShelf {
-                krate: phase.needs.krate(),
-                root: "<crate index outside world>",
-            })?;
+            let krate = phase.krate(world, at)?;
             let input = &krate.input;
             if shelf_tree(&world.texts, input.root).is_none() {
                 return Err(FeatureKeyError::NotOnShelf { krate: input.name, root: input.root });
@@ -341,7 +347,7 @@ fn u32_of(n: usize, key: ContentId) -> Result<u32, FeatureRecordError> {
 
 impl PhaseListing<'_, '_> {
     fn validate(&self) -> Result<(), FeatureRecordWhy> {
-        let once = |names: &[&str]| names.windows(2).all(|pair| pair[0] < pair[1]);
+        let once = |names: &[&str]| names.iter().zip(names.iter().skip(1)).all(|(a, b)| a < b);
         if !once(&self.declared) || !once(&self.mentioned) || self.mentioned.iter().any(|name| self.declared.binary_search(name).is_ok()) {
             return Err(FeatureRecordWhy::Order { needs: self.needs });
         }
@@ -400,15 +406,14 @@ struct Cursor<'b> {
 
 impl<'b> Cursor<'b> {
     fn take(&mut self, n: usize) -> Result<&'b [u8], FeatureRecordWhy> {
-        let end = self.at.checked_add(n).filter(|end| *end <= self.bytes.len()).ok_or(FeatureRecordWhy::Short { at: self.at.saturating_add(n) })?;
-        let taken = &self.bytes[self.at..end];
+        let end = self.at.checked_add(n).ok_or(FeatureRecordWhy::Short { at: usize::MAX })?;
+        let taken = self.bytes.get(self.at..end).ok_or(FeatureRecordWhy::Short { at: end })?;
         self.at = end;
         Ok(taken)
     }
 
     fn u32(&mut self) -> Result<u32, FeatureRecordWhy> {
-        let mut word = [0u8; 4];
-        word.copy_from_slice(self.take(4)?);
+        let word = self.take(4)?.try_into().map_err(|_| FeatureRecordWhy::Short { at: self.at })?;
         Ok(u32::from_le_bytes(word))
     }
 
@@ -421,8 +426,9 @@ impl<'b> Cursor<'b> {
     /// `count` names: refused before anything is held when the bytes left cannot hold them.
     fn names<'a>(&mut self, count: u32) -> Result<GuardedVec<'a, &'b str>, FeatureRecordWhy> using alloc: Alloc<'a> {
         let count = crate::index(count);
-        if count.saturating_mul(4) > self.bytes.len() - self.at {
-            return Err(FeatureRecordWhy::Short { at: self.at.saturating_add(count.saturating_mul(4)) });
+        let minimum = count.checked_mul(4).ok_or(FeatureRecordWhy::TooLarge)?;
+        if minimum > self.bytes.len().saturating_sub(self.at) {
+            return Err(FeatureRecordWhy::Short { at: self.at.saturating_add(minimum) });
         }
         core::alloc::Layout::array::<&str>(count).map_err(|_| FeatureRecordWhy::TooLarge)?;
         let mut out = GuardedVec::with_capacity(count);
@@ -448,8 +454,7 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8]) -> Result<GuardedVec<'a, Pha
     if version != VERSION {
         return Err(FeatureRecordWhy::Version { found: version });
     }
-    let mut found = [0u8; 32];
-    found.copy_from_slice(cursor.take(32)?);
+    let found: [u8; 32] = cursor.take(32)?.try_into().map_err(|_| FeatureRecordWhy::Short { at: cursor.at })?;
     if found != key.0 {
         return Err(FeatureRecordWhy::Key { found: ContentId(found) });
     }
@@ -465,7 +470,7 @@ fn decoded<'b, 'a>(key: ContentId, bytes: &'b [u8]) -> Result<GuardedVec<'a, Pha
         let needs = match code {
             0 => Needs::Core,
             1 => Needs::Std,
-            _ => return Err(FeatureRecordWhy::Needs { at, found: code }),
+            found => return Err(FeatureRecordWhy::Needs { at, found }),
         };
         if code < next {
             return Err(FeatureRecordWhy::Needs { at, found: code });

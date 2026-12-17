@@ -702,14 +702,13 @@ impl CallPass {
     fn result_registers(self) -> ([Param; 4], usize, Option<Param>) {
         let mut regs = self.registers(true);
         if self.indirect() {
-            return (regs, 0, Some(regs[0]));
+            return (regs, 0, regs.first().copied());
         }
         let mut len = 0;
-        for i in 0..regs.len() {
-            if !regs[i].ty.is_none() {
-                regs[len] = regs[i];
-                len += 1;
-            }
+        let source = regs;
+        for (dst, reg) in regs.iter_mut().zip(source.iter().filter(|reg| !reg.ty.is_none())) {
+            *dst = *reg;
+            len += 1;
         }
         (regs, len, None)
     }
@@ -779,7 +778,7 @@ impl CAbiRegisters {
             CallPass::Wide(_) => return Ok(self.advance_gpr_pair()),
             CallPass::Pair { first, second, last_bytes, .. } => {
                 if !first.is_float() && !second.is_float() {
-                    if last_bytes.is_some_and(|bytes| bytes < 8) && self.gpr >= 7 {
+                    if matches!(last_bytes, Some(bytes) if bytes < 8) && self.gpr >= 7 {
                         return Err("stacked C partial-word aggregate");
                     }
                     return Ok(self.advance_gpr_pair());
@@ -1196,7 +1195,8 @@ fn compute_block_liveness(
     if num_blocks <= 1 || words == 0 {
         return Ok(Vec::new());
     }
-    let mut local_to_ssa = scratch(Vec::from_elem(NO_SSA, view.locals.len()), alloc);
+    let allocation = || StageBError::Unsupported { statement: 0, operation: "SSA liveness allocation" };
+    let mut local_to_ssa = scratch(Vec::try_from_elem(NO_SSA, view.locals.len()).map_err(|_| allocation())?, alloc);
     for (ssa_idx, &local_idx) in ssa_locals.iter().enumerate() {
         let slot = local_to_ssa.get_mut(local_idx as usize)
             .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA local" })?;
@@ -1206,19 +1206,15 @@ fn compute_block_liveness(
     let total_words = num_blocks.checked_mul(words)
         .filter(|&n| n <= (isize::MAX as usize) / core::mem::size_of::<u64>())
         .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA bitset size" })?;
-    let mut use_bits = scratch(Vec::from_elem(0u64, total_words), alloc);
-    let mut def_bits = scratch(Vec::from_elem(0u64, total_words), alloc);
-    let mut resume_kill = scratch(Vec::from_elem(NO_SSA, num_blocks), alloc);
+    let mut use_bits = scratch(Vec::try_from_elem(0u64, total_words).map_err(|_| allocation())?, alloc);
+    let mut def_bits = scratch(Vec::try_from_elem(0u64, total_words).map_err(|_| allocation())?, alloc);
+    let mut resume_kill = scratch(Vec::try_from_elem(NO_SSA, num_blocks).map_err(|_| allocation())?, alloc);
 
     #[inline]
-    fn set_bit(bits: &mut [u64], base: usize, ssa_idx: u32) {
+    fn bit_word(bits: &mut [u64], base: usize, ssa_idx: u32) -> Result<&mut u64, StageBError> {
         let i = ssa_idx as usize;
-        bits[base + (i >> 6)] |= 1u64 << (i & 63);
-    }
-    #[inline]
-    fn clear_bit(bits: &mut [u64], base: usize, ssa_idx: u32) {
-        let i = ssa_idx as usize;
-        bits[base + (i >> 6)] &= !(1u64 << (i & 63));
+        base.checked_add(i >> 6).and_then(|index| bits.get_mut(index))
+            .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA bitset word" })
     }
 
     let row_of = |place: PlaceId| view.places.get(place.index()).ok_or(StageBError::Place { place });
@@ -1228,10 +1224,12 @@ fn compute_block_liveness(
         .ok_or(StageBError::Unsupported { statement: 0, operation: "SSA operands" });
     for (b, block) in view.blocks.iter().copied().enumerate() {
         let base = b * words;
+        let kill = resume_kill.get_mut(b)
+            .ok_or(StageBError::Unsupported { statement: block.stmts.start, operation: "SSA resume block" })?;
         let mark_use_local = |local: Local, use_bits: &mut [u64]| -> Result<(), StageBError> {
             let ssa = ssa_of(local)?;
             if ssa != NO_SSA {
-                set_bit(use_bits, base, ssa);
+                *bit_word(use_bits, base, ssa)? |= 1u64 << (ssa & 63);
             }
             Ok(())
         };
@@ -1255,8 +1253,9 @@ fn compute_block_liveness(
             }
             let ssa = ssa_of(row.local)?;
             if ssa != NO_SSA {
-                clear_bit(use_bits, base, ssa);
-                set_bit(def_bits, base, ssa);
+                let mask = 1u64 << (ssa & 63);
+                *bit_word(use_bits, base, ssa)? &= !mask;
+                *bit_word(def_bits, base, ssa)? |= mask;
             }
             Ok(())
         };
@@ -1327,7 +1326,7 @@ fn compute_block_liveness(
                                 if row.parent.is_none() {
                                     let ssa = ssa_of(row.local)?;
                                     if ssa != NO_SSA {
-                                        resume_kill[b] = ssa;
+                                        *kill = ssa;
                                     }
                                 } else {
                                     mark_use_place(dest, use_bits.as_mut_slice())?;
@@ -1364,7 +1363,7 @@ fn compute_block_liveness(
                                 if row.parent.is_none() {
                                     let ssa = ssa_of(row.local)?;
                                     if ssa != NO_SSA {
-                                        resume_kill[b] = ssa;
+                                        *kill = ssa;
                                     }
                                 } else {
                                     mark_use_place(dest, use_bits.as_mut_slice())?;
@@ -1433,7 +1432,7 @@ fn compute_block_liveness(
                         if row.parent.is_none() {
                             let ssa = ssa_of(row.local)?;
                             if ssa != NO_SSA {
-                                resume_kill[b] = ssa;
+                                *kill = ssa;
                             }
                         } else {
                             mark_use_place(dest, use_bits.as_mut_slice())?;
@@ -1459,7 +1458,7 @@ fn compute_block_liveness(
 
     let offsets_len = num_blocks.checked_add(1)
         .ok_or(StageBError::Unsupported { statement: 0, operation: "predecessor count" })?;
-    let mut pred_offsets = scratch(Vec::from_elem(0u32, offsets_len), alloc);
+    let mut pred_offsets = scratch(Vec::try_from_elem(0u32, offsets_len).map_err(|_| allocation())?, alloc);
     // Each offset is a prefix of the edge count. Bound both the u32 prefix
     // sum and the byte size of the eventual predecessor allocation.
     let edge_limit = (u32::MAX as usize).min((isize::MAX as usize) / core::mem::size_of::<(u32, u32)>());
@@ -1468,74 +1467,93 @@ fn compute_block_liveness(
         let mut error = None;
         for_each_air_block_succ(view, block.stmts, |succ, _| {
             let succ = succ as usize;
-            if succ >= num_blocks {
-                error = Some("SSA successor");
-            } else if total_edges == edge_limit {
+            if total_edges == edge_limit {
                 error = Some("predecessor edge count");
-            } else {
-                pred_offsets[succ + 1] += 1;
+            } else if let Some(count) = succ.checked_add(1).and_then(|i| pred_offsets.get_mut(i)) {
+                *count += 1;
                 total_edges += 1;
+            } else {
+                error = Some("SSA successor");
             }
         });
         if let Some(operation) = error {
             return Err(StageBError::Unsupported { statement: 0, operation });
         }
     }
-    for b in 0..num_blocks {
-        pred_offsets[b + 1] += pred_offsets[b];
+    let mut prefix = 0u32;
+    for offset in pred_offsets.iter_mut() {
+        prefix += *offset;
+        *offset = prefix;
     }
     // A normal return defines its destination. An unwind edge from the same
     // statement carries the old value, so keep the kill on the edge.
-    let mut pred_edges = scratch(Vec::from_elem((0u32, NO_SSA), total_edges), alloc);
-    let mut cursor = scratch(Vec::from_slice(&pred_offsets[..num_blocks]), alloc);
+    let mut pred_edges = scratch(Vec::try_from_elem((0u32, NO_SSA), total_edges).map_err(|_| allocation())?, alloc);
+    let edge_error = || StageBError::Unsupported { statement: 0, operation: "SSA predecessor edge" };
+    let starts = pred_offsets.get(..num_blocks).ok_or_else(edge_error)?;
+    let mut cursor = scratch(Vec::try_from_slice(starts).map_err(|_| allocation())?, alloc);
     for (b, block) in view.blocks.iter().enumerate() {
         let pred = u32::try_from(b)
             .map_err(|_| StageBError::Unsupported { statement: 0, operation: "predecessor block" })?;
+        let kill = *resume_kill.get(b).ok_or_else(edge_error)?;
+        let mut error = None;
         for_each_air_block_succ(view, block.stmts, |succ, is_resume| {
-            let succ = succ as usize;
-            let pos = cursor[succ] as usize;
-            cursor[succ] += 1;
-            pred_edges[pos] = (pred, if is_resume { resume_kill[b] } else { NO_SSA });
+            let Some(pos) = cursor.get_mut(succ as usize) else {
+                error = Some(edge_error());
+                return;
+            };
+            let Some(edge) = pred_edges.get_mut(*pos as usize) else {
+                error = Some(edge_error());
+                return;
+            };
+            *pos += 1;
+            *edge = (pred, if is_resume { kill } else { NO_SSA });
         });
+        if let Some(error) = error {
+            return Err(error);
+        }
     }
 
     // Propagate new bits to predecessors. Pulling all successors each time
     // one changes rescans a wide switch once per arm. Reuse the use sets
     // as pending deltas: a nonzero word has exactly one worklist entry.
-    let mut live_in = Vec::from_slice(use_bits.as_slice());
+    let mut live_in = scratch(Vec::try_from_slice(use_bits.as_slice()).map_err(|_| allocation())?, alloc);
     let mut pending = use_bits;
-    let mut worklist = scratch(Vec::with_capacity(num_blocks), alloc);
+    let mut worklist = scratch(Vec::try_with_capacity(num_blocks).map_err(|_| allocation())?, alloc);
     for (index, &bits) in pending.iter().enumerate() {
         if bits != 0 {
-            worklist.push(index);
+            worklist.try_push(index).map_err(|_| allocation())?;
         }
     }
     while let Some(index) = worklist.pop() {
         let block = index / words;
         let word = index % words;
-        let delta = core::mem::take(&mut pending[index]);
-        let start = pred_offsets[block] as usize;
-        let end = pred_offsets[block + 1] as usize;
+        let word_error = || StageBError::Unsupported { statement: 0, operation: "SSA worklist word" };
+        let delta = core::mem::take(pending.get_mut(index).ok_or_else(word_error)?);
+        let start = *pred_offsets.get(block).ok_or_else(edge_error)? as usize;
+        let end = *pred_offsets.get(block + 1).ok_or_else(edge_error)? as usize;
         #[cfg(test)]
         {
             _stats.liveness_edges += end - start;
         }
-        for &(pred, kill) in &pred_edges[start..end] {
+        for &(pred, kill) in pred_edges.get(start..end).ok_or_else(edge_error)? {
             let dest = pred as usize * words + word;
-            let mut added = delta & !(def_bits[dest] | live_in[dest]);
+            let defined = *def_bits.get(dest).ok_or_else(word_error)?;
+            let live = live_in.get_mut(dest).ok_or_else(word_error)?;
+            let mut added = delta & !(defined | *live);
             if kill != NO_SSA && (kill as usize >> 6) == word {
                 added &= !(1u64 << (kill & 63));
             }
             if added != 0 {
-                live_in[dest] |= added;
-                if pending[dest] == 0 {
-                    worklist.push(dest);
+                *live |= added;
+                let queued = pending.get_mut(dest).ok_or_else(word_error)?;
+                if *queued == 0 {
+                    worklist.try_push(dest).map_err(|_| allocation())?;
                 }
-                pending[dest] |= added;
+                *queued |= added;
             }
         }
     }
-    Ok(live_in)
+    Ok(LinearGuard::dismiss(live_in))
 }
 
 #[derive(Clone, Copy)]
@@ -1689,7 +1707,11 @@ using alloc: Alloc<'_> {
     if !matches!(opts.ptr_bits, 32 | 64) {
         return Err(StageBError::Unsupported { statement: 0, operation: "pointer width" });
     }
-    let mut locals = scratch(Vec::from_elem(LocalState::default(), view.locals.len()), alloc);
+    let mut locals = scratch(
+        Vec::try_from_elem(LocalState::default(), view.locals.len())
+            .map_err(|_| StageBError::Unsupported { statement: 0, operation: "local state allocation" })?,
+        alloc,
+    );
     if let Some(roots) = hints.root_places {
         if roots.len() != locals.len() {
             return Err(StageBError::Unsupported { statement: 0, operation: "root place count" });
@@ -1793,10 +1815,24 @@ using alloc: Alloc<'_> {
         if flags.affected.iter().any(|range| flags.places.get(index_range(*range)).is_none()) {
             return Err(StageBError::Unsupported { statement: 0, operation: "drop flag range" });
         }
-        (scratch(Vec::from_slice(flags.affected), alloc), scratch(Vec::from_slice(flags.places), alloc))
+        let affected = scratch(
+            Vec::try_from_slice(flags.affected)
+                .map_err(|_| StageBError::Unsupported { statement: 0, operation: "drop range allocation" })?,
+            alloc,
+        );
+        let places = scratch(
+            Vec::try_from_slice(flags.places)
+                .map_err(|_| StageBError::Unsupported { statement: 0, operation: "drop place allocation" })?,
+            alloc,
+        );
+        (affected, places)
     };
-    let mut drop_slots = scratch(Vec::with_capacity(flag_places.len()), alloc);
-    let has_region = plan.is_some_and(|plan| plan.region.is_some());
+    let mut drop_slots = scratch(
+        Vec::try_with_capacity(flag_places.len())
+            .map_err(|_| StageBError::Unsupported { statement: 0, operation: "drop slot allocation" })?,
+        alloc,
+    );
+    let has_region = matches!(plan, Some(plan) if plan.region.is_some());
     for &place in flag_places.iter() {
         let row = view.places.get(place.index()).ok_or(StageBError::Place { place })?;
         let local = view.locals.get(row.local.index()).ok_or(StageBError::Place { place })?;
@@ -1812,7 +1848,11 @@ using alloc: Alloc<'_> {
     let has_landing = hints.has_landing.unwrap_or_else(|| {
         view.blocks.iter().any(|block| block.kind != AirBlockKind::Normal)
     });
-    let mut blocks = scratch(Vec::with_capacity(view.blocks.len()), alloc);
+    let mut blocks = scratch(
+        Vec::try_with_capacity(view.blocks.len())
+            .map_err(|_| StageBError::Unsupported { statement: 0, operation: "block allocation" })?,
+        alloc,
+    );
     for block in view.blocks {
         let kind = match block.kind {
             AirBlockKind::Normal => BlockKind::Normal,
@@ -1970,7 +2010,8 @@ fn normalize_const_bits(bits: u128, storage_bits: u32, signed: bool, width: u8) 
     }
     if signed {
         let shift = 128 - w;
-        let sext = (((bits << shift) as i128) >> shift) as u128;
+        let signed_bits = i128::from_le_bytes((bits << shift).to_le_bytes());
+        let sext = u128::from_le_bytes((signed_bits >> shift).to_le_bytes());
         if storage_bits >= 128 {
             sext
         } else {
@@ -2117,13 +2158,16 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             .count();
         let param_capacity = param_locals.checked_mul(4).and_then(|n| n.checked_add(2))
             .ok_or_else(|| self.unsupported("entry parameter count"))?;
-        let mut params = scratch(Vec::with_capacity(param_capacity), alloc);
-        let mut arguments = scratch(Vec::with_capacity(param_locals), alloc);
-        let mut ssa_candidates = scratch(Vec::with_capacity(self.view.locals.len()), alloc);
+        let mut params = scratch(Vec::try_with_capacity(param_capacity)
+            .map_err(|_| self.unsupported("entry parameter allocation"))?, alloc);
+        let mut arguments = scratch(Vec::try_with_capacity(param_locals)
+            .map_err(|_| self.unsupported("entry argument allocation"))?, alloc);
+        let mut ssa_candidates = scratch(Vec::try_with_capacity(self.view.locals.len())
+            .map_err(|_| self.unsupported("SSA candidate allocation"))?, alloc);
         let mut registers = CAbiRegisters::default();
         let mut va_list = None;
         let tracks_caller = self.cx.entry_tracks_caller();
-        let do_machine = self.plan.is_some_and(|plan| plan.do_machine.is_some());
+        let do_machine = self.plan.map_or(false, |plan| plan.do_machine.is_some());
         let return_pass = if do_machine {
             CallPass::Ignore
         } else if let Some(ret_local) = self.return_local {
@@ -2141,12 +2185,14 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         }
         if throw_storage {
             let size = self.opts.ptr_bits / 8;
-            self.exception = Some(self.builder.slot(size, size.trailing_zeros() as u8, SlotKind::Temp));
+            let align = u8::try_from(size.trailing_zeros())
+                .map_err(|_| self.unsupported("exception slot alignment"))?;
+            self.exception = Some(self.builder.slot(size, align, SlotKind::Temp));
         }
         // Backward `live_in` bitset liveness emits only O(sum |live_in(b)|) block parameters
         // instead of O(B * L). Keep an explicit cap so pathological CFGs where >65,536
         // `(block, local)` pairs are simultaneously live still route through O(B + L) stack slots.
-        const MAX_BLOCK_PARAM_MATRIX: usize = 65_536;
+        const MAX_BLOCK_PARAM_MATRIX: u32 = 65_536;
         const MAX_LIVENESS_WORDS: usize = 262_144;
         for (index, local) in self.view.locals.iter().copied().enumerate() {
             let local_index = u32::try_from(index).map_err(|_| self.unsupported("local index"))?;
@@ -2160,7 +2206,9 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 | LocalKind::Temp(_)
                 | LocalKind::DropFlag(_) => None,
             };
-            let state = &mut self.locals[index];
+            let state = self.locals.get_mut(index).ok_or(StageBError::Unsupported {
+                statement: self.statement, operation: "entry local",
+            })?;
             state.ty = layout.ty;
             state.align_log = layout.align_log;
             // Landing blocks accept only the exception pointer. Future poll
@@ -2183,17 +2231,17 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 state.slot = Some(slot);
                 let local_id = Local(local_index);
                 self.cx.note_local_slot(local_id, slot);
-                let has_region = self.plan.is_some_and(|plan| plan.region.is_some());
+                let has_region = self.plan.map_or(false, |plan| plan.region.is_some());
                 if let Some(names) = self.slot_names.as_deref_mut().filter(|_| has_region) {
                     if let Some(offset) = self.cx.coroutine_slot_offset(local_id) {
                         names.push(SlotName { slot, offset });
                     }
                 }
                 self.stats.address_taken_locals += u32::from(state.address_taken);
-            } else if !naked && layout.ty.is_some_and(|ty| !ty.is_none()) {
+            } else if !naked && layout.ty.map_or(false, |ty| !ty.is_none()) {
                 let is_coro_param = self.plan.is_some()
                     && matches!(local.kind, LocalKind::Param(_))
-                    && pass.is_some_and(|p| p != CallPass::Ignore);
+                    && pass.map_or(false, |p| p != CallPass::Ignore);
                 if is_coro_param {
                     self.stats.ssa_promoted_locals += 1;
                 } else {
@@ -2245,16 +2293,24 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             let spill_before_liveness = self.plan.is_none()
                 && num_blocks > 1
                 && num_blocks.saturating_mul(candidate_words) > MAX_LIVENESS_WORDS;
-            if spill_before_liveness {
+            let spill_candidates = |lower: &mut Self| -> Result<(), StageBError> {
                 for &(index, size, align_log, kind) in ssa_candidates.iter() {
-                    self.locals[index as usize].slot = Some(self.builder.slot(size.max(1), align_log, kind));
+                    let state = lower.locals.get_mut(Local(index).index()).ok_or(StageBError::Unsupported {
+                        statement: lower.statement, operation: "SSA spill local",
+                    })?;
+                    state.slot = Some(lower.builder.slot(size.max(1), align_log, kind));
                 }
+                Ok(())
+            };
+            if spill_before_liveness {
+                spill_candidates(self)?;
                 (Vec::new(), Vec::new(), 0)
             } else if num_blocks <= 1 {
                 self.stats.ssa_promoted_locals += candidate_count;
                 (Vec::new(), Vec::new(), 0)
             } else {
-                let mut ssa_locals = scratch(Vec::with_capacity(ssa_candidates.len()), alloc);
+                let mut ssa_locals = scratch(Vec::try_with_capacity(ssa_candidates.len())
+                    .map_err(|_| self.unsupported("SSA local allocation"))?, alloc);
                 for &(index, _, _, _) in ssa_candidates.iter() {
                     ssa_locals.push(index);
                 }
@@ -2263,13 +2319,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     alloc,
                 );
                 // The entry block receives the function arguments, not live-in parameters.
-                let total_params = computed.iter().skip(candidate_words).fold(0usize, |sum, word| {
-                    sum.saturating_add(word.count_ones() as usize)
+                let total_params = computed.iter().skip(candidate_words).fold(0u32, |sum, word| {
+                    sum.saturating_add(word.count_ones())
                 });
                 if self.plan.is_none() && total_params > MAX_BLOCK_PARAM_MATRIX {
-                    for &(index, size, align_log, kind) in ssa_candidates.iter() {
-                        self.locals[index as usize].slot = Some(self.builder.slot(size.max(1), align_log, kind));
-                    }
+                    spill_candidates(self)?;
                     (Vec::new(), Vec::new(), 0)
                 } else {
                     self.stats.ssa_promoted_locals += candidate_count;
@@ -2293,12 +2347,13 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             {
                 return Err(StageBError::CoroutineLayout);
             }
-            result_regs[..2].fill(Param::of(Ty::I64));
+            result_regs.get_mut(..2).ok_or(StageBError::CoroutineLayout)?.fill(Param::of(Ty::I64));
             result_count = 2;
         }
         let returns = result_regs.get(..result_count).ok_or_else(|| self.unsupported("return register count"))?;
         let caller_location_at = if tracks_caller {
-            let witnesses = self.cx.entry_witnesses() as usize;
+            let witnesses = usize::try_from(self.cx.entry_witnesses())
+                .map_err(|_| self.unsupported("entry witness count"))?;
             let param = params.len().checked_sub(witnesses)
                 .ok_or_else(|| self.unsupported("tracked entry witness parameters"))?;
             let argument = arguments.len().checked_sub(witnesses)
@@ -2312,11 +2367,12 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         self.builder.set_signature(sig);
         self.builder.set_attrs(attrs);
         for (i, row) in self.view.blocks.iter().copied().enumerate() {
-            let block = self.blocks[i];
+            let block = *self.blocks.get(i).ok_or_else(|| self.unsupported("entry block"))?;
             if let Some(plan) = self.plan {
-                let is_unresumed = plan.unresumed.0 as usize == i;
-                let is_returned = plan.panic_returned.is_some_and(|b| b.0 as usize == i);
-                let is_panicked = plan.panic_panicked.is_some_and(|b| b.0 as usize == i);
+                let id = u32::try_from(i).map_err(|_| StageBError::CoroutineLayout)?;
+                let is_unresumed = plan.unresumed.0 == id;
+                let is_returned = plan.panic_returned.map_or(false, |b| b.0 == id);
+                let is_panicked = plan.panic_panicked.map_or(false, |b| b.0 == id);
                 if (is_unresumed || is_returned || is_panicked) && block.entry != block.body {
                     return Err(StageBError::CoroutineLayout);
                 }
@@ -2349,7 +2405,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     self.return_address = Some(self.builder.param(Ty::PTR));
                 }
                 // Emit all block parameters before any instructions in the entry.
-                let mut received = scratch(Vec::with_capacity(arguments.len()), alloc);
+                let mut received = scratch(Vec::try_with_capacity(arguments.len())
+                    .map_err(|_| self.unsupported("entry register allocation"))?, alloc);
                 for (index, &(_, pass, pad_gpr)) in arguments.iter().enumerate() {
                     if caller_location_at == Some(index) {
                         self.caller_location = Some(self.builder.param(Ty::PTR));
@@ -2369,9 +2426,12 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     self.store_drop_flag(slot, initialized);
                 }
                 for (&(local, pass, _), &words) in arguments.iter().zip(received.iter()) {
-                    self.locals[local.index()].param = Some(words[0]);
-                    if pass == CallPass::Indirect && self.locals[local.index()].slot.is_none()
-                        && self.locals[local.index()].ty.is_none()
+                    let state = self.locals.get_mut(local.index()).ok_or(StageBError::Unsupported {
+                        statement: self.statement, operation: "entry argument local",
+                    })?;
+                    let [first, ..] = words;
+                    state.param = Some(first);
+                    if pass == CallPass::Indirect && state.slot.is_none() && state.ty.is_none()
                     {
                         continue;
                     }
@@ -2403,7 +2463,9 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 }
                 if liveness.has_params() {
                     liveness.try_for_each_live_in(i, |local_idx| {
-                        let state = &mut self.locals[local_idx];
+                        let state = self.locals.get_mut(local_idx).ok_or(StageBError::Unsupported {
+                            statement: self.statement, operation: "live-in local",
+                        })?;
                         if let Some(ty) = state.ty {
                             state.value = Some(self.builder.param(ty));
                             state.value_gen = self.current_gen;
@@ -2412,12 +2474,15 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     })?;
                 }
             }
-            if row.stmts.start > row.stmts.end || row.stmts.end as usize > self.view.stmt_len() {
+            let end = usize::try_from(row.stmts.end)
+                .map_err(|_| self.unsupported("block statement range"))?;
+            if row.stmts.start > row.stmts.end || end > self.view.stmt_len() {
                 return Err(self.unsupported("block statement range"));
             }
             for index in row.stmts.start..row.stmts.end {
                 self.statement = index;
-                let row = *self.view.statement_at(index as usize);
+                let index = usize::try_from(index).map_err(|_| self.unsupported("statement index"))?;
+                let row = *self.view.statement_at(index);
                 self.builder.set_loc(self.cx.span_ref(row.span));
                 let constructor = match row.kind {
                     StmtKind::Assign { value: Value::Aggregate { kind: AggregateKind::Adt(variant), ty, .. }, .. } => {
@@ -2458,7 +2523,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     | StmtKind::TailCall { .. } => None,
                 };
                 if let Some((ty, variant)) = constructor {
-                    if self.cx.single_enum_variant(ty, self.tys)?.is_some_and(|present| present != variant) {
+                    if self.cx.single_enum_variant(ty, self.tys)?.map_or(false, |present| present != variant) {
                         // Specialization removed a variant with an uninhabited payload.
                         self.builder.unreachable();
                         break;
@@ -2487,7 +2552,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             };
             if let Some(Proj::Downcast(variant)) = row.projection {
                 let base_ty = self.place(parent)?.ty;
-                if self.cx.single_enum_variant(base_ty, self.tys)?.is_some_and(|present| present != variant) {
+                if self.cx.single_enum_variant(base_ty, self.tys)?.map_or(false, |present| present != variant) {
                     return Ok(true);
                 }
             }
@@ -2593,16 +2658,21 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         self.builder.store(Flags::NONE, value, address, offset, MemAttrs::default());
     }
 
+    // Stage B accepts only 32- and 64-bit targets.
+    fn pointer_bytes(&self) -> u8 {
+        if self.opts.ptr_bits == 64 { 8 } else { 4 }
+    }
+
     fn read_wide(&mut self, address: Ssa, metadata: Ty) -> [Ssa; 2] {
         let data = self.load_mem(Ty::PTR, address, 0);
-        let offset = (self.opts.ptr_bits / 8) as i32;
+        let offset = i32::from(self.pointer_bytes());
         let meta = self.load_mem(metadata, address, offset);
         [data, meta]
     }
 
     fn write_wide(&mut self, address: Ssa, [data, metadata]: [Ssa; 2]) {
         self.store_mem(data, address, 0);
-        let offset = (self.opts.ptr_bits / 8) as i32;
+        let offset = i32::from(self.pointer_bytes());
         self.store_mem(metadata, address, offset);
     }
 
@@ -2646,13 +2716,12 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if let CallPass::Scalar { ty, ext, aggregate: false } = pass {
             return Ok([self.abi_resize(value, ty, ext), ZST, ZST, ZST]);
         }
-        let fields = pass.fields((self.opts.ptr_bits / 8) as u8);
+        let fields = pass.fields(self.pointer_bytes());
         let registers = pass.registers(false);
         let mut out = [ZST; 4];
-        for i in 0..4 {
-            let ty = registers[i].ty;
-            let (offset, bytes) = fields[i];
-            out[i] = if ty.is_none() {
+        for ((slot, register), (offset, bytes)) in out.iter_mut().zip(registers).zip(fields) {
+            let ty = register.ty;
+            *slot = if ty.is_none() {
                 ZST
             } else if let Some(bytes) = bytes {
                 let mut word = None;
@@ -2682,17 +2751,18 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if pass == CallPass::Ignore {
             return Ok(());
         }
+        let [first, ..] = values;
         if pass.indirect() {
-            return self.write(place, values[0]);
+            return self.write(place, first);
         }
         if let CallPass::Scalar { ext, aggregate: false, .. } = pass {
             let ty = self.place(place)?.ty;
             let ty = self.local_layout(ty)?.ty.ok_or(StageBError::Place { place })?;
-            let value = self.abi_resize(values[0], ty, ext);
+            let value = self.abi_resize(first, ty, ext);
             return self.write(place, value);
         }
         let address = self.address(place)?;
-        for ((offset, bytes), value) in pass.fields((self.opts.ptr_bits / 8) as u8).into_iter().zip(values) {
+        for ((offset, bytes), value) in pass.fields(self.pointer_bytes()).into_iter().zip(values) {
             if value == ZST {
                 break;
             }
@@ -2715,8 +2785,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
     }
 
     fn wide_address(&mut self, words: [Ssa; 2]) -> Ssa {
-        let word_bytes = self.opts.ptr_bits / 8;
-        let slot = self.temp_slot(2 * word_bytes, word_bytes.trailing_zeros() as u8);
+        let word_bytes = self.pointer_bytes();
+        let slot = self.temp_slot(2 * u32::from(word_bytes), if word_bytes == 8 { 3 } else { 2 });
         let address = self.builder.slot_addr(slot);
         self.write_wide(address, words);
         address
@@ -2731,7 +2801,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if let Some(roots) = self.root_places {
             let place = roots.get(local.index()).copied().flatten()
                 .ok_or_else(|| self.unsupported("local root place"))?;
-            if !self.view.places.get(place.index()).is_some_and(|row| row.parent.is_none() && row.local == local) {
+            if !self.view.places.get(place.index()).map_or(false, |row| row.parent.is_none() && row.local == local) {
                 return Err(StageBError::Place { place });
             }
             return Ok(place);
@@ -3208,7 +3278,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if layout.ty == Some(Ty::NONE) {
             return Ok(());
         }
-        if value == ZST || layout.ty.is_some_and(|ty| self.builder.ty(value) != ty) {
+        if value == ZST || layout.ty.map_or(false, |ty| self.builder.ty(value) != ty) {
             return Err(StageBError::Place { place });
         }
         let (base, bit) = self.bitfield_of(place)?;
@@ -3236,7 +3306,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             Operand::Copy(place) => self.read(place),
             Operand::Move(place) => {
                 let value = self.read(place)?;
-                self.set_drop_flags(place, false);
+                self.set_drop_flags(place, false)?;
                 Ok(value)
             }
             Operand::Const(id) => {
@@ -3350,12 +3420,15 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         self.load_mem(Ty::I8, addr, 0)
     }
 
-    fn set_drop_flags(&mut self, place: PlaceId, initialized: bool) {
+    fn set_drop_flags(&mut self, place: PlaceId, initialized: bool) -> Result<(), StageBError> {
         if let Some(range) = self.drop_affected.get(place.index()) {
-            for index in range.range() {
-                self.store_drop_flag(self.drop_slots[index].0, initialized);
+            let slots = self.drop_slots.get(range.range())
+                .ok_or_else(|| self.unsupported("drop flag range"))?;
+            for &(slot, _) in slots {
+                self.store_drop_flag(slot, initialized);
             }
         }
+        Ok(())
     }
 
     fn constant(&mut self, ty: AirTy, bits: u128) -> Result<Ssa, StageBError> {
@@ -3723,7 +3796,10 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 let tagged = first_tagged as usize..=last_tagged as usize;
                 let physical = values.get(tagged.clone()).ok_or(StageBError::Layout { ty: air_ty })?;
                 let logical = discriminants.get(tagged).ok_or(StageBError::Layout { ty: air_ty })?;
-                let mut comparisons = scratch(Vec::with_capacity(physical.len()), alloc);
+                let mut comparisons = scratch(Vec::try_with_capacity(physical.len())
+                    .map_err(|_| StageBError::Unsupported {
+                        statement: self.statement, operation: "niche comparison allocation",
+                    })?, alloc);
                 for (index, (&bits, &value)) in (first_tagged..=last_tagged).zip(physical.iter().zip(logical)) {
                     if index != data_variant {
                         comparisons.push((bits, value));
@@ -3784,7 +3860,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if fields.len() != operands.len() {
             return Err(StageBError::Layout { ty });
         }
-        let mut values = scratch(Vec::with_capacity(operands.len()), alloc);
+        let mut values = scratch(Vec::try_with_capacity(operands.len())
+            .map_err(|_| self.unsupported("aggregate operand allocation"))?, alloc);
         for &operand in operands {
             values.push(self.capture_value(operand)?);
         }
@@ -4178,7 +4255,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 match self.array_shape(source)? {
                     Some((_, count)) => self.constant(ty, u128::from(count))?,
                     None if matches!(self.tys.get(source), Some(PortableTy::Slice(_) | PortableTy::Str)) => {
-                        self.slice_words(place)?[1]
+                        let [_, length] = self.slice_words(place)?;
+                        length
                     }
                     None => return Err(self.unsupported("length of a non-array or slice place")),
                 }
@@ -4214,7 +4292,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let WitnessPlan::Monomorphic { reference, .. } = self.cx.witness_for(callee, self.tys) else {
             return Err(StageBError::Witness { callee });
         };
-        let mut values = scratch(Vec::with_capacity(captures.len()), alloc);
+        let mut values = scratch(Vec::try_with_capacity(captures.len())
+            .map_err(|_| self.unsupported("closure capture allocation"))?, alloc);
         for &operand in captures {
             values.push(self.capture_value(operand)?);
         }
@@ -4328,7 +4407,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 }
             }
             if next.is_some() {
-                self.set_drop_flags(dest, true);
+                self.set_drop_flags(dest, true)?;
             }
         }
         if let Some(next) = next {
@@ -4348,7 +4427,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 return Err(self.unsupported("a by-value trait receiver outside an owned place"));
             };
             let address = self.place_address(place)?;
-            self.set_drop_flags(place, false);
+            self.set_drop_flags(place, false)?;
             [address.data, address.metadata.ok_or_else(|| self.unsupported("a trait receiver without vtable metadata"))?]
         } else {
             let ty = self.operand_ty(receiver)?;
@@ -4503,11 +4582,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             Some(ty) => self.cx.call_pass(ty, self.tys, abi)?,
             None => CallPass::Ignore,
         };
-        if tail.is_some_and(|caller_pass| caller_pass != pass) {
+        if tail.map_or(false, |caller_pass| caller_pass != pass) {
             return Err(self.unsupported("tail-call result ABI mismatch"));
         }
         let (result_regs, result_count, hidden) = pass.result_registers();
-        let returns = &result_regs[..result_count];
+        let returns = result_regs.get(..result_count).ok_or_else(|| self.unsupported("result register count"))?;
         let mut indirect = None;
         if let Some(param) = hidden {
             if abi.c_abi {
@@ -4555,7 +4634,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             }
             if pass == CallPass::Ignore {
                 if let Operand::Move(place) = arg {
-                    self.set_drop_flags(place, false);
+                    self.set_drop_flags(place, false)?;
                 }
                 continue;
             }
@@ -4593,7 +4672,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         } else {
             for &arg in witnesses {
                 if let Operand::Move(place) = arg {
-                    self.set_drop_flags(place, false);
+                    self.set_drop_flags(place, false)?;
                 }
             }
         }
@@ -4609,21 +4688,22 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         }
         let value = self.call_with_sig(target, sig, unwind);
         if let Some(dest) = dest {
-            let values = core::array::from_fn(|i| {
-                if i == 0 && returns.is_empty() {
+            let mut values = [ZST; 4];
+            for (i, slot) in (0u32..).zip(values.iter_mut()) {
+                *slot = if i == 0 && returns.is_empty() {
                     indirect.unwrap_or(ZST)
-                } else if i >= returns.len() {
+                } else if i as usize >= returns.len() {
                     ZST
                 } else if returns.len() == 1 {
                     value
                 } else {
                     // The array has exactly four ABI registers.
-                    self.builder.project(value, i as u32)
-                }
-            });
+                    self.builder.project(value, i)
+                };
+            }
             self.write_passed(dest, pass, values)?;
             if next.is_some() {
-                self.set_drop_flags(dest, true);
+                self.set_drop_flags(dest, true)?;
             }
         }
         if let Some(next) = next {
@@ -4668,11 +4748,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         };
         match step {
             DropStep::Field(_) => {
-                self.set_drop_flags(place, false);
+                self.set_drop_flags(place, false)?;
                 self.drop_one(place, context, unwind.landing)?;
             }
             DropStep::BoxFree(_) => {
-                self.set_drop_flags(place, false);
+                self.set_drop_flags(place, false)?;
                 let base = self.address(place)?;
                 let calls = scratch(Vec::from_slice(self.cx.box_drop_calls(ty)?), alloc);
                 self.drop_chain(&calls, unwind, |this, call, unwind| {
@@ -4690,26 +4770,31 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 let variants = plan.variants.get(indices.clone())
                     .ok_or_else(|| self.unsupported("drop variant range"))?;
                 let after = self.builder.create_block(BlockKind::Normal);
-                let mut cases = scratch(Vec::with_capacity(variants.len()), alloc);
+                let mut cases: LinearGuard<Vec<(u128, To<'_>)>, _> = scratch(
+                    Vec::try_with_capacity(variants.len())
+                        .map_err(|_| self.unsupported("drop case allocation"))?,
+                    alloc,
+                );
                 for variant in variants {
-                    cases.push((variant.discriminant, (self.builder.create_block(BlockKind::Normal), &[][..])));
+                    cases.push((variant.discriminant, (self.builder.create_block(BlockKind::Normal), &[])));
                 }
                 self.builder.switch(tag, (after, &[]), &cases);
                 // Each descent uses a distinct variant on this path. Sibling
                 // arms and cleanup suffixes may reuse the same subplan.
                 for (index, (&(_, (block, _)), variant)) in indices.zip(cases.iter().zip(variants)) {
-                    if active[index] {
+                    let flag = active.get_mut(index).ok_or_else(|| self.unsupported("drop variant index"))?;
+                    if *flag {
                         return Err(self.unsupported("cyclic drop plan"));
                     }
                     self.builder.begin(block);
-                    active[index] = true;
+                    *flag = true;
                     let result = self.drop_steps(plan, variant.steps, context, unwind, active);
-                    active[index] = false;
+                    *active.get_mut(index).ok_or_else(|| self.unsupported("drop variant index"))? = false;
                     result?;
                     self.builder.jump((after, &[]));
                 }
                 self.builder.begin(after);
-                self.set_drop_flags(place, false);
+                self.set_drop_flags(place, false)?;
             }
         }
         if let Some(join) = join {
@@ -4799,7 +4884,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             }
             return Ok(());
         }
-        let mut suffix = scratch(Vec::with_capacity(steps.len() - 1), alloc);
+        let mut suffix = scratch(Vec::try_with_capacity(steps.len() - 1)
+            .map_err(|_| self.unsupported("drop suffix allocation"))?, alloc);
         for _ in 1..steps.len() {
             suffix.push((
                 self.builder.create_block(BlockKind::Cleanup),
@@ -4864,11 +4950,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         {
             self.stats.elided_bump_drops = self.stats.elided_bump_drops.checked_add(1)
                 .ok_or_else(|| self.unsupported("elided bump drop count"))?;
-            self.set_drop_flags(place, false);
+            self.set_drop_flags(place, false)?;
             return self.jump(next, liveness);
         }
         if context.is_none() && needs == NeedsDrop::No {
-            self.set_drop_flags(place, false);
+            self.set_drop_flags(place, false)?;
             return self.jump(next, liveness);
         }
         let handler = DropUnwind {
@@ -4881,7 +4967,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         };
         match self.cx.drop_state(self.statement)? {
             DropState::Uninit => {
-                self.set_drop_flags(place, false);
+                self.set_drop_flags(place, false)?;
                 return self.jump(next, liveness);
             }
             state @ (DropState::Init | DropState::Maybe) => {
@@ -4919,7 +5005,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         self.append_edge_args(next, liveness)?;
         self.end_stmt_temps();
         let passed = (next_body, self.edge_args.as_slice());
-        let failed = (fail, &[][..]);
+        let failed: To<'_> = (fail, &[]);
         let (yes, no) = if expected { (passed, failed) } else { (failed, passed) };
         self.builder.br(Flags::NONE, condition, yes, no);
         self.builder.begin(fail);
@@ -4998,7 +5084,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     } else {
                         self.write(dest, value)?;
                     }
-                    self.set_drop_flags(dest, true);
+                    self.set_drop_flags(dest, true)?;
                 }
             }
             self.jump(next, liveness)?;
@@ -5023,33 +5109,33 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         match stmt {
             StmtKind::Assign { dest, value } => {
                 self.assign(dest, value)?;
-                self.set_drop_flags(dest, true);
+                self.set_drop_flags(dest, true)?;
                 self.end_stmt_temps();
             }
             StmtKind::BorrowPlace { dest, place, .. } => {
                 let addr = self.reference_value(place)?;
                 self.write(dest, addr)?;
-                self.set_drop_flags(dest, true);
+                self.set_drop_flags(dest, true)?;
                 self.end_stmt_temps();
             }
             StmtKind::LoadPlace { dest, place } | StmtKind::MovePlace { dest, place } => {
                 let value = self.read(place)?;
                 if matches!(stmt, StmtKind::MovePlace { .. }) {
-                    self.set_drop_flags(place, false);
+                    self.set_drop_flags(place, false)?;
                 }
                 self.write(dest, value)?;
-                self.set_drop_flags(dest, true);
+                self.set_drop_flags(dest, true)?;
                 self.end_stmt_temps();
             }
             StmtKind::StorePlace { place, value } => {
                 let value = self.operand(value)?;
                 self.write(place, value)?;
-                self.set_drop_flags(place, true);
+                self.set_drop_flags(place, true)?;
                 self.end_stmt_temps();
             }
             StmtKind::StorageLive(local) => {
                 if !self.drop_slots.is_empty() {
-                    self.set_drop_flags(self.root(local)?, false);
+                    self.set_drop_flags(self.root(local)?, false)?;
                 }
                 if let Some(slot) = self.locals.get(local.index()).ok_or_else(|| self.unsupported("storage local"))?.slot {
                     self.builder.slot_live(slot);
@@ -5057,7 +5143,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             }
             StmtKind::StorageDead(local) => {
                 if !self.drop_slots.is_empty() {
-                    self.set_drop_flags(self.root(local)?, false);
+                    self.set_drop_flags(self.root(local)?, false)?;
                 }
                 if let Some(slot) = self.locals.get(local.index()).ok_or_else(|| self.unsupported("storage local"))?.slot {
                     self.builder.slot_dead(slot);
@@ -5085,7 +5171,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             }
             StmtKind::MakeClosure { dest, callee, captures, .. } => {
                 self.make_closure(dest, callee, captures)?;
-                self.set_drop_flags(dest, true);
+                self.set_drop_flags(dest, true)?;
                 self.end_stmt_temps();
             }
             StmtKind::InlineAsm { asm, arch, operands, outputs, next, unwind } => {
@@ -5100,7 +5186,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     .ok_or_else(|| self.unsupported("switch case range"))?;
                 self.edge_args.clear();
                 self.case_ranges.clear();
-                self.case_ranges.reserve(cases_slice.len());
+                self.case_ranges.try_reserve(cases_slice.len())
+                    .map_err(|_| self.unsupported("switch case range allocation"))?;
                 self.append_edge_args(otherwise, liveness)?;
                 let default_end = self.edge_args.len();
                 for case in cases_slice {
@@ -5115,21 +5202,26 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 let pool = self.edge_args.as_slice();
                 let mut inline: [(u128, To<'_>); 8] = [(0, (otherwise_body, &[])); 8];
                 let mut large: LinearGuard<Vec<(u128, To<'_>)>, _> = scratch(Vec::new(), alloc);
-                let choices: &[(u128, To<'_>)] = if cases_slice.len() <= inline.len() {
-                    for (slot, (value, body, range)) in inline.iter_mut().zip(self.case_ranges.iter()) {
-                        *slot = (*value, (*body, &pool[range.clone()]));
+                let choices: &[(u128, To<'_>)] = if let Some(slots) = inline.get_mut(..cases_slice.len()) {
+                    for (slot, (value, body, range)) in slots.iter_mut().zip(self.case_ranges.iter()) {
+                        let args = pool.get(range.clone()).ok_or_else(|| self.unsupported("switch edge range"))?;
+                        *slot = (*value, (*body, args));
                     }
-                    &inline[..cases_slice.len()]
+                    slots
                 } else {
-                    large.extend_from_iter(self.case_ranges.iter().map(|(value, body, range)| {
-                        (*value, (*body, &pool[range.clone()]))
-                    }));
+                    large.try_reserve(cases_slice.len())
+                        .map_err(|_| self.unsupported("switch target allocation"))?;
+                    for (value, body, range) in self.case_ranges.iter() {
+                        let args = pool.get(range.clone()).ok_or_else(|| self.unsupported("switch edge range"))?;
+                        large.push((*value, (*body, args)));
+                    }
                     large.as_slice()
                 };
-                self.builder.switch(on, (otherwise_body, &pool[..default_end]), choices);
+                let default = pool.get(..default_end).ok_or_else(|| self.unsupported("switch default range"))?;
+                self.builder.switch(on, (otherwise_body, default), choices);
             }
             StmtKind::Return => {
-                if self.plan.is_some_and(|plan| plan.do_machine.is_some()) {
+                if self.plan.map_or(false, |plan| plan.do_machine.is_some()) {
                     let ret = self.root(Local(0))?;
                     let value = self.read(ret)?;
                     self.write_machine_out(value, self.place(ret)?.ty)?;
@@ -5178,14 +5270,16 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 match kind {
                     SuspendKind::Await if plan.do_machine.is_none() => {
                         if let Some(param) = returns.first() {
-                            pending[0] = self.tag_bits(param.ty, plan.pending_bits)?;
+                            pending = [self.tag_bits(param.ty, plan.pending_bits)?, ZST];
                         }
                     }
                     SuspendKind::Do { operand, dest } if plan.do_machine.is_some() => {
                         let value = self.operand(operand)?;
                         self.write_machine_out(value, self.operand_ty(operand)?)?;
-                        pending[0] = self.builder.iconst(Ty::I64, DO_STATUS_ASK);
-                        pending[1] = self.builder.iconst(Ty::I64, u128::from(point));
+                        pending = [
+                            self.builder.iconst(Ty::I64, DO_STATUS_ASK),
+                            self.builder.iconst(Ty::I64, u128::from(point)),
+                        ];
                         // LIR suspend edges are parameterless. Their single
                         // predecessor still supplies every live SSA definition.
                         // A normal jump from each bridge supplies the AIR
@@ -5216,7 +5310,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                             None => address,
                         };
                         self.write(dest, answer)?;
-                        self.set_drop_flags(dest, true);
+                        self.set_drop_flags(dest, true)?;
                         return self.jump(resume, liveness);
                     }
                     SuspendKind::Await | SuspendKind::Do { .. } => return Err(StageBError::CoroutineLayout),
@@ -5242,7 +5336,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 self.end_stmt_temps();
                 self.builder.trap(0xfe12);
             }
-            StmtKind::Deinit(place) => self.set_drop_flags(place, false),
+            StmtKind::Deinit(place) => self.set_drop_flags(place, false)?,
             StmtKind::TwoPhaseActivate(_) | StmtKind::FakeRead(_) | StmtKind::Nop => {}
             StmtKind::Defer(_) => return Err(self.unsupported("defer must be expanded before stage B")),
         }

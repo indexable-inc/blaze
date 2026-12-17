@@ -45,11 +45,8 @@ pub const MAX_HOT_FIELDS: usize = 1024;
 /// Extract the canonical 128-bit digest from the low 16 bytes of a 32-byte BLAKE3 hash.
 #[inline]
 pub const fn digest_to_u128(digest: [u8; 32]) -> u128 {
-    u128::from_le_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
-        digest[15],
-    ])
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ..] = digest;
+    u128::from_le_bytes([a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p])
 }
 
 /// Computes the deterministic `u128` hash of a canonical module-qualified item path
@@ -66,8 +63,8 @@ pub fn state_field_id(name: &str) -> u32 {
     let mut h = Hasher::new(STATE_SCHEMA_DOMAIN);
     h.part(STATE_FIELD_ID_DOMAIN.as_bytes());
     h.part(name.as_bytes());
-    let d = h.finish().0;
-    u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+    let [a, b, c, d, ..] = h.finish().0;
+    u32::from_le_bytes([a, b, c, d])
 }
 
 /// Per-field semantic flags recorded in [`HotFieldSchema`].
@@ -469,7 +466,7 @@ fn field_index<'a, 's, A: Allocator>(
         names.try_push((field.name.as_str(), index)).map_err(|_| HotSchemaError::Alloc)?;
     }
     names.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
-    if names.as_slice().windows(2).any(|pair| pair[0].0 == pair[1].0) {
+    if names.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
         return Err(HotSchemaError::LayoutFailed { what: "duplicate field name" });
     }
     Ok(names)
@@ -482,6 +479,16 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
     new: &HotTypeSchema<A2>,
     alloc: Alloc<'a>,
 ) -> Result<HotSchemaDiff<Alloc<'a>>, HotSchemaError> {
+    for count in [old.fields.len(), new.fields.len()] {
+        if count > MAX_HOT_FIELDS {
+            return Err(HotSchemaError::TooManyFields {
+                count: u32::try_from(count).map_err(|_| HotSchemaError::LayoutFailed {
+                    what: "field count exceeds u32",
+                })?,
+                limit: MAX_HOT_FIELDS,
+            });
+        }
+    }
     let mut deltas: Vec<HotFieldDelta<Alloc<'a>>, Alloc<'a>> = Vec::new_in(alloc);
     deltas
         .try_reserve(old.fields.len().saturating_add(new.fields.len()))

@@ -47,16 +47,18 @@ pub struct LaidState {
     pub niche: crate::StateNiche,
 }
 
+const REST_WORD_COUNT: u8 = 4;
+
 /// Number of 64-bit words in a partial-move field-flags bitset (`rest` / `Held::Moved`).
 /// Shared between `lay_state` and `walk/moves.rs` so coroutine state reservations and stack slots
 /// always agree in size.
-pub const REST_WORDS: usize = 4;
+pub const REST_WORDS: usize = REST_WORD_COUNT as usize;
 
 /// Byte size of one partial-move field-flags bitset (`REST_WORDS * 8` = 32 bytes, 8-byte aligned).
-pub const REST_BYTES: u32 = (REST_WORDS * 8) as u32;
+pub const REST_BYTES: u32 = REST_BITS / 8;
 
 /// Total bit capacity of one partial-move field-flags bitset (`REST_WORDS * 64` = 256 bits).
-pub const REST_BITS: u32 = (REST_WORDS * 64) as u32;
+pub const REST_BITS: u32 = REST_WORD_COUNT as u32 * 64;
 
 /// [`lay_state`]'s answer: the state, per saved local (the recipe's order) its field's offset,
 /// its drop flag's offset (`None`: its type needs no drop), and its [`REST_BYTES`]-byte
@@ -118,14 +120,14 @@ impl<'a> StateNames<'a> {
     /// inside `region`. Refused by name otherwise (a caller's bug: the rows come from one
     /// recipe and one [`lay_state`]).
     pub fn new(rows: &'a [StateName], region: StateRegion) -> Result<StateNames<'a>, BuildError> {
-        if rows.windows(2).any(|w| w[0].identity >= w[1].identity) {
+        if rows.iter().zip(rows.iter().skip(1)).any(|(a, b)| a.identity >= b.identity) {
             return Err(BuildError::Malformed { what: "a coroutine state's names not sorted by identity, or one identity twice" });
         }
         let inside = |at: u32, len: u32| at >= region.start && u64::from(at) + u64::from(len) <= u64::from(region.end);
         if rows.iter().any(|r| {
             !inside(r.offset, r.size)
-                || r.flag.is_some_and(|f| !inside(f, 1))
-                || r.rest.is_some_and(|w| !inside(w, REST_BYTES) || w % 8 != 0)
+                || matches!(r.flag, Some(f) if !inside(f, 1))
+                || matches!(r.rest, Some(w) if !inside(w, REST_BYTES) || w % 8 != 0)
         }) {
             return Err(BuildError::Malformed { what: "a coroutine state's saved field or flag outside its region" });
         }
@@ -188,9 +190,12 @@ pub fn lay_state_with_upvar_flags<A: Allocator + Copy>(
     }
     let mut needs_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(saved.len(), scratch);
     needs_rest.resize(saved.len(), false);
-    let mut upvar_has_flag: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(upvar_flags, scratch);
+    let mut upvar_has_flag: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
+    let mut upvar_has_rest: Vec<bool, Alloc<'_>> = Vec::new_in(scratch);
+    let too_many = |_| BuildError::UnsupportedSig { what: "a coroutine upvar table too large to allocate" };
+    upvar_has_flag.try_reserve_exact(upvar_flags).map_err(too_many)?;
+    upvar_has_rest.try_reserve_exact(upvar_flags).map_err(too_many)?;
     upvar_has_flag.resize(upvar_flags, true);
-    let mut upvar_has_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(upvar_flags, scratch);
     upvar_has_rest.resize(upvar_flags, false);
     lay_state_with_flags(env, saved, needs_flag, &needs_rest, &upvar_has_flag, &upvar_has_rest, points, scratch, alloc)
 }
@@ -241,7 +246,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     }
     // Reject oversized components before alignment. Otherwise even adding the
     // mandatory tag to a u64::MAX prefix can wrap to an empty state.
-    let count = u32::try_from(saved.len()).map_err(|_| too_big())?;
+    u32::try_from(saved.len()).map_err(|_| too_big())?;
     if env.0 >= u64::from(u32::MAX) || saved.iter().any(|f| f.0 >= u64::from(u32::MAX)) {
         return Err(too_big());
     }
@@ -268,6 +273,9 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     let mut at = start;
     let mut field: Vec<u32, A> = Vec::with_capacity_in(saved.len(), alloc);
     field.resize(saved.len(), 0);
+    let missing = || BuildError::Malformed { what: "a missing saved coroutine field" };
+    let mut order: Vec<usize, Alloc<'_>> = Vec::with_capacity_in(saved.len(), scratch);
+    order.extend(0..saved.len());
     if let Some(matrix) = conflicts {
         // Greedy falling-size, falling-align, rising-index placement: each field at the lowest
         // aligned offset >= `start` overlapping no conflicting already-placed field.
@@ -277,16 +285,13 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
             Ok::<bool, BuildError>(*word & (1u64 << (b % 64)) != 0)
         };
         let n = saved.len();
-        let mut order: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
-        order.extend(0..count);
-        order.sort_unstable_by_key(|&i| (core::cmp::Reverse(saved[i as usize].0), core::cmp::Reverse(saved[i as usize].1), i));
+        order.sort_unstable_by_key(|&i| (core::cmp::Reverse(saved.get(i).copied()), i));
         let mut placed: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
         placed.resize(n, false);
         let mut taken: Vec<(u64, u64), Alloc<'_>> = Vec::with_capacity_in(n, scratch);
         let mut max_end = start;
-        for &i in order.iter() {
-            let idx = i as usize;
-            let (size, align) = saved[idx];
+        for &idx in order.iter() {
+            let &(size, align) = saved.get(idx).ok_or_else(missing)?;
             taken.clear();
             if size > 0 {
                 for (j, ((&done, &(other_size, _)), &offset)) in
@@ -315,8 +320,8 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
                 here = align_up(end, align)?;
             }
             let end = here.checked_add(size).ok_or_else(too_big)?;
-            field[idx] = u32::try_from(here).map_err(|_| too_big())?;
-            placed[idx] = true;
+            *field.get_mut(idx).ok_or_else(missing)? = u32::try_from(here).map_err(|_| too_big())?;
+            *placed.get_mut(idx).ok_or_else(missing)? = true;
             if end > max_end {
                 max_end = end;
             }
@@ -324,14 +329,12 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
         at = max_end;
     } else {
         // The saved fields by falling alignment, then recipe index.
-        let mut order: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(saved.len(), scratch);
-        order.extend(0..count);
         // Keys are unique (the index is in them): an unstable sort is deterministic.
-        order.sort_unstable_by_key(|&i| (core::cmp::Reverse(saved[i as usize].1), i));
+        order.sort_unstable_by_key(|&i| (core::cmp::Reverse(saved.get(i).map(|row| row.1)), i));
         for &i in order.iter() {
-            let (size, align) = saved[i as usize];
+            let &(size, align) = saved.get(i).ok_or_else(missing)?;
             let here = align_up(at, align)?;
-            field[i as usize] = u32::try_from(here).map_err(|_| too_big())?;
+            *field.get_mut(i).ok_or_else(missing)? = u32::try_from(here).map_err(|_| too_big())?;
             at = here.checked_add(size).ok_or_else(too_big)?;
         }
     }
@@ -379,13 +382,13 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     let align = env.1.max(region_align).max(tag_align);
     let tag_end = tag_offset.checked_add(1u64 << tag_align).ok_or_else(too_big)?;
     let size = align_up(tag_end, align)?;
-    if size > u64::from(u32::MAX) {
-        return Err(too_big());
-    }
-    // Every value below fits: `size` does; `points + 2` does, `tags` fit an i32 tag.
-    let shape = StateShape { size: size as u32, align, tag_offset: tag_offset as u32, tag_ty };
-    let niche = crate::StateNiche { tag_offset: tag_offset as u32, tag_ty, valid_end: (tags - 1) as u32 };
-    let region = StateRegion { start: start as u32, end: tag_offset as u32, align: region_align };
+    let size = u32::try_from(size).map_err(|_| too_big())?;
+    let tag_offset = u32::try_from(tag_offset).map_err(|_| too_big())?;
+    let valid_end = u32::try_from(tags - 1).map_err(|_| too_big())?;
+    let start = u32::try_from(start).map_err(|_| too_big())?;
+    let shape = StateShape { size, align, tag_offset, tag_ty };
+    let niche = crate::StateNiche { tag_offset, tag_ty, valid_end };
+    let region = StateRegion { start, end: tag_offset, align: region_align };
     Ok(Laid { state: LaidState { shape, region, niche }, field, flag, rest, upvar_flag, upvar_rest })
 }
 

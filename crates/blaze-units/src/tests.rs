@@ -3,7 +3,7 @@
 //! - every unit constructor rounds to the nearest grid point: the value read back is within
 //!   half a grid step of the argument, judged in f64 with the conversion's own rounding allowed
 //!   (a planted truncation is caught);
-//! - the algebra of exact quantities is integer algebra: sums commute and associate, `(a + b) -
+//! - within range, exact quantities follow integer algebra: sums commute and associate, `(a + b) -
 //!   b == a`, scaling by 1 is the identity, `Length / Length` of a multiple is the factor;
 //! - `Length::mm(0.1) + Length::mm(0.2) == Length::mm(0.3)`, and the common angles are exact;
 //! - products and quotients agree with the base-unit arithmetic;
@@ -208,27 +208,33 @@ fn grid_scaling_rounds_only_once_across_the_signed_range() {
 }
 
 #[test]
-#[should_panic(expected = "outside the range held")]
-fn positive_grid_overflow_is_rejected() {
-    let _ = Length::<crate::Plain>::nm(i64::MIN) / -1.0;
+fn positive_grid_overflow_saturates() {
+    let min: Length = Length::nm(i64::MIN);
+    assert_eq!(min / -1.0, Length::nm(i64::MAX));
+    assert_eq!(-min, Length::nm(i64::MAX));
+    assert_eq!(min.abs(), Length::nm(i64::MAX));
 }
 
 #[test]
-#[should_panic(expected = "requires finite operands")]
-fn infinite_grid_divisor_cannot_erase_a_length() {
-    let _ = Length::<crate::Plain>::nm(1) / f64::INFINITY;
+fn infinite_grid_divisor_gives_zero() {
+    assert_eq!(Length::<crate::Plain>::nm(1) / f64::INFINITY, Length::ZERO);
 }
 
 #[test]
-#[should_panic(expected = "divides by zero")]
-fn signed_zero_grid_divisor_is_rejected() {
-    let _ = Length::<crate::Plain>::ZERO / -0.0;
+fn signed_zero_grid_divisor_selects_the_endpoint_except_for_zero() {
+    let one: Length = Length::nm(1);
+    assert_eq!(one / -0.0, Length::nm(i64::MIN));
+    assert_eq!(-one / -0.0, Length::nm(i64::MAX));
+    assert_eq!(Length::<crate::Plain>::ZERO / -0.0, Length::ZERO);
 }
 
 #[test]
-#[should_panic(expected = "finite and nonzero")]
-fn infinite_derived_divisor_cannot_erase_mass() {
-    let _ = Mass::<crate::Plain>::kg(2.0) / f64::NEG_INFINITY;
+fn exceptional_derived_results_stay_finite() {
+    let mass: Mass = Mass::kg(2.0);
+    assert_eq!(mass / f64::NEG_INFINITY, Mass::ZERO);
+    assert_eq!(mass / -0.0, Mass::kg(f64::MIN));
+    assert_eq!(mass * f64::INFINITY, Mass::kg(f64::MAX));
+    assert_eq!(mass * f64::NAN, Mass::ZERO);
 }
 
 #[test]

@@ -54,13 +54,18 @@ struct Registry {
 impl Registry {
     fn insert(&mut self, row: WaitRow, owner: Option<usize>) -> Registered {
         if self.free == END {
-            self.positions.push(Cell::new(END));
-            self.free = self.positions.len() - 1;
+            let index = self.positions.len();
+            if !self.positions.push(Cell::new(END)) {
+                crate::fatal(format_args!("blaze-lock: over-aligned wait position"));
+            }
+            self.free = index;
         }
         // Keep the token on the free list until row growth succeeds.
         let token = self.free;
         let at = self.rows.len();
-        self.rows.push(Entry { token, row, owner });
+        if !self.rows.push(Entry { token, row, owner }) {
+            crate::fatal(format_args!("blaze-lock: over-aligned wait entry"));
+        }
         self.free = self.positions.at(token).replace(at);
         Registered(token)
     }
@@ -202,7 +207,10 @@ pub(super) fn register_lock(meta: &super::Meta, row: WaitRow) -> Registered {
         index = waits.free_owner;
         if index == END {
             index = waits.owners.len();
-            waits.owners.push(OwnerSlot { mark: Cell::new(0), next_free: Cell::new(END) });
+            let slot = OwnerSlot { mark: Cell::new(0), next_free: Cell::new(END) };
+            if !waits.owners.push(slot) {
+                crate::fatal(format_args!("blaze-lock: over-aligned wait owner"));
+            }
         } else {
             waits.free_owner = waits.owners.at(index).next_free.replace(END);
         }

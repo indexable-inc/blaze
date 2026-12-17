@@ -217,12 +217,13 @@ mod threads {
 
     #[test]
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    #[should_panic(expected = "timed wait requires a monotonic clock")]
-    fn clockless_timed_wait_rejects_an_unmeasurable_deadline() {
+    fn clockless_contended_timed_wait_expires_immediately() {
         let lock = Mutex::new(());
-        let _held = lock.lock();
+        let held = lock.lock();
         assert!(lock.try_lock_for(core::time::Duration::ZERO).is_none());
-        drop(lock.try_lock_for(core::time::Duration::from_millis(1)));
+        assert!(lock.try_lock_for(core::time::Duration::from_millis(1)).is_none());
+        drop(held);
+        assert!(lock.try_lock_for(core::time::Duration::from_millis(1)).is_some());
     }
 }
 

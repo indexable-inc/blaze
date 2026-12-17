@@ -55,47 +55,49 @@ pub enum Sha3Fn {
 /// A call of a SHA3 intrinsic: the function at a shape. Made only from [`NAMES`]' rows
 /// ([`named`], [`all`]), so every value has its link name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Sha3Call {
+pub struct Sha3Call(&'static Sha3Row);
+
+#[derive(PartialEq, Eq, Debug)]
+struct Sha3Row {
     func: Sha3Fn,
     shape: IntShape,
-    /// The `s` spelling of `eor3`/`bcax` (the same bits as `u`; kept so the link name is exact).
-    signed: bool,
+    name: &'static str,
 }
 
-const fn row(func: Sha3Fn, shape: IntShape, signed: bool) -> Sha3Call {
-    Sha3Call { func, shape, signed }
+const fn row(func: Sha3Fn, shape: IntShape, name: &'static str) -> Sha3Row {
+    Sha3Row { func, shape, name }
 }
 
-/// The set: every call and its link name (one home for the spelling).
-const NAMES: [(Sha3Call, &str); 18] = [
-    (row(Sha3Fn::Eor3, IntShape::V16I8, false), "llvm.aarch64.crypto.eor3u.v16i8"),
-    (row(Sha3Fn::Eor3, IntShape::V8I16, false), "llvm.aarch64.crypto.eor3u.v8i16"),
-    (row(Sha3Fn::Eor3, IntShape::V4I32, false), "llvm.aarch64.crypto.eor3u.v4i32"),
-    (row(Sha3Fn::Eor3, IntShape::V2I64, false), "llvm.aarch64.crypto.eor3u.v2i64"),
-    (row(Sha3Fn::Eor3, IntShape::V16I8, true), "llvm.aarch64.crypto.eor3s.v16i8"),
-    (row(Sha3Fn::Eor3, IntShape::V8I16, true), "llvm.aarch64.crypto.eor3s.v8i16"),
-    (row(Sha3Fn::Eor3, IntShape::V4I32, true), "llvm.aarch64.crypto.eor3s.v4i32"),
-    (row(Sha3Fn::Eor3, IntShape::V2I64, true), "llvm.aarch64.crypto.eor3s.v2i64"),
-    (row(Sha3Fn::Bcax, IntShape::V16I8, false), "llvm.aarch64.crypto.bcaxu.v16i8"),
-    (row(Sha3Fn::Bcax, IntShape::V8I16, false), "llvm.aarch64.crypto.bcaxu.v8i16"),
-    (row(Sha3Fn::Bcax, IntShape::V4I32, false), "llvm.aarch64.crypto.bcaxu.v4i32"),
-    (row(Sha3Fn::Bcax, IntShape::V2I64, false), "llvm.aarch64.crypto.bcaxu.v2i64"),
-    (row(Sha3Fn::Bcax, IntShape::V16I8, true), "llvm.aarch64.crypto.bcaxs.v16i8"),
-    (row(Sha3Fn::Bcax, IntShape::V8I16, true), "llvm.aarch64.crypto.bcaxs.v8i16"),
-    (row(Sha3Fn::Bcax, IntShape::V4I32, true), "llvm.aarch64.crypto.bcaxs.v4i32"),
-    (row(Sha3Fn::Bcax, IntShape::V2I64, true), "llvm.aarch64.crypto.bcaxs.v2i64"),
-    (row(Sha3Fn::Rax1, IntShape::V2I64, false), "llvm.aarch64.crypto.rax1"),
-    (row(Sha3Fn::Xar, IntShape::V2I64, false), "llvm.aarch64.crypto.xar"),
+/// Each row keeps the exact spelling, including the signed and unsigned aliases.
+static NAMES: [Sha3Row; 18] = [
+    row(Sha3Fn::Eor3, IntShape::V16I8, "llvm.aarch64.crypto.eor3u.v16i8"),
+    row(Sha3Fn::Eor3, IntShape::V8I16, "llvm.aarch64.crypto.eor3u.v8i16"),
+    row(Sha3Fn::Eor3, IntShape::V4I32, "llvm.aarch64.crypto.eor3u.v4i32"),
+    row(Sha3Fn::Eor3, IntShape::V2I64, "llvm.aarch64.crypto.eor3u.v2i64"),
+    row(Sha3Fn::Eor3, IntShape::V16I8, "llvm.aarch64.crypto.eor3s.v16i8"),
+    row(Sha3Fn::Eor3, IntShape::V8I16, "llvm.aarch64.crypto.eor3s.v8i16"),
+    row(Sha3Fn::Eor3, IntShape::V4I32, "llvm.aarch64.crypto.eor3s.v4i32"),
+    row(Sha3Fn::Eor3, IntShape::V2I64, "llvm.aarch64.crypto.eor3s.v2i64"),
+    row(Sha3Fn::Bcax, IntShape::V16I8, "llvm.aarch64.crypto.bcaxu.v16i8"),
+    row(Sha3Fn::Bcax, IntShape::V8I16, "llvm.aarch64.crypto.bcaxu.v8i16"),
+    row(Sha3Fn::Bcax, IntShape::V4I32, "llvm.aarch64.crypto.bcaxu.v4i32"),
+    row(Sha3Fn::Bcax, IntShape::V2I64, "llvm.aarch64.crypto.bcaxu.v2i64"),
+    row(Sha3Fn::Bcax, IntShape::V16I8, "llvm.aarch64.crypto.bcaxs.v16i8"),
+    row(Sha3Fn::Bcax, IntShape::V8I16, "llvm.aarch64.crypto.bcaxs.v8i16"),
+    row(Sha3Fn::Bcax, IntShape::V4I32, "llvm.aarch64.crypto.bcaxs.v4i32"),
+    row(Sha3Fn::Bcax, IntShape::V2I64, "llvm.aarch64.crypto.bcaxs.v2i64"),
+    row(Sha3Fn::Rax1, IntShape::V2I64, "llvm.aarch64.crypto.rax1"),
+    row(Sha3Fn::Xar, IntShape::V2I64, "llvm.aarch64.crypto.xar"),
 ];
 
 /// Every call of the set, in [`NAMES`]' order.
 pub fn all() -> impl Iterator<Item = Sha3Call> {
-    NAMES.iter().map(|&(call, _)| call)
+    NAMES.iter().map(Sha3Call)
 }
 
 /// The SHA3 intrinsic whose link name is exactly `link_name`, if any.
 pub fn named(link_name: &str) -> Option<Sha3Call> {
-    NAMES.iter().find(|&&(_, name)| name == link_name).map(|&(call, _)| call)
+    all().find(|call| call.link_name() == link_name)
 }
 
 /// Why a SHA3 call's immediate was refused.
@@ -118,23 +120,22 @@ impl ImmRefused {
 
 impl Sha3Call {
     pub fn func(self) -> Sha3Fn {
-        self.func
+        self.0.func
     }
 
     /// The shape of every vector operand and of the result.
     pub fn shape(self) -> IntShape {
-        self.shape
+        self.0.shape
     }
 
     /// The `link_name` the library declares it by.
     pub fn link_name(self) -> &'static str {
-        // A `Sha3Call` is made only from a row of `NAMES` (its fields are private).
-        NAMES.iter().find(|&&(call, _)| call == self).map(|&(_, name)| name).expect("every call is a row of `NAMES`")
+        self.0.name
     }
 
     /// How many vector operands it takes (each of [`Sha3Call::shape`]).
     pub fn vectors(self) -> usize {
-        match self.func {
+        match self.0.func {
             Sha3Fn::Eor3 | Sha3Fn::Bcax => 3,
             Sha3Fn::Rax1 | Sha3Fn::Xar => 2,
         }
@@ -142,7 +143,7 @@ impl Sha3Call {
 
     /// Whether a scalar `i64` immediate follows the vectors (`xar`'s rotate amount).
     pub fn takes_imm(self) -> bool {
-        self.func == Sha3Fn::Xar
+        self.0.func == Sha3Fn::Xar
     }
 }
 
@@ -200,13 +201,13 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: Sha3
     if ops.len() != call.vectors() {
         return None;
     }
-    let ty = call.shape.ty();
-    let lane = Ty::scalar(call.shape.elem());
+    let ty = call.shape().ty();
+    let lane = Ty::scalar(call.shape().elem());
     let splat = |b: &mut Builder<A, S>, bits: u128| {
         let c = b.iconst(lane, bits);
         b.convert(Op::Splat, Flags::NONE, ty, c)
     };
-    Some(match call.func {
+    Some(match call.func() {
         Sha3Fn::Eor3 => {
             let &[a, x, c] = ops else { return None };
             let ax = b.binary(Op::Xor, Flags::NONE, a, x);

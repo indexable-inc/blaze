@@ -135,7 +135,7 @@ pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsErro
             Ok(entry) => entry,
             Err(error) => return Err(ProcsError::Store { at: listing, error }),
         };
-        if entry.file_name().to_str().is_some_and(|n| n.starts_with('.')) {
+        if matches!(entry.file_name().to_str(), Some(n) if n.starts_with('.')) {
             continue;
         }
         identities.push(entry.path().join("identity"));
@@ -185,7 +185,7 @@ fn record_git_folder(
     // lookup would depend on directory order. git_folder still resolves each exact commit.
     if !has_other {
         folders.insert(alias, folder.to_string());
-    } else if folders.get(&alias).is_some_and(|old| old != folder) {
+    } else if matches!(folders.get(&alias), Some(old) if old != folder) {
         folders.remove(&alias);
     }
     folders.insert(key, folder.to_string());
@@ -193,7 +193,7 @@ fn record_git_folder(
 }
 
 fn has_revision(folders: &BTreeMap<String, String>, prefix: &str) -> bool {
-    folders.range::<str, _>((Included(prefix), Unbounded)).next().is_some_and(|(key, _)| key.starts_with(prefix))
+    matches!(folders.range::<str, _>((Included(prefix), Unbounded)).next(), Some((key, _)) if key.starts_with(prefix))
 }
 
 fn git_folder<'a>(folders: &'a BTreeMap<String, String>, name: &str, version: &str, commit: &str) -> Option<&'a String> {
@@ -206,7 +206,7 @@ fn git_folder<'a>(folders: &'a BTreeMap<String, String>, name: &str, version: &s
         key.push_str(commit);
         folders.get(&key)
     } else {
-        folders.get(&key[..package_len])
+        folders.get(key.get(..package_len)?)
     }
 }
 
@@ -260,19 +260,26 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     let scratch = Erased::new(alloc);
     let deps_found = with alloc = scratch.handle() { unit_dep_packages(graph, unit) };
     let Some(unit_deps) = deps_found else { return Ok(Err(unpinned())) };
+    let mut has_path = matches!(locked_package.source, LockSource::Path);
     for dep in unit_deps.iter() {
         let Some(p) = lock.packages.get(dep.index()) else { return Ok(Err(missing())) };
+        has_path |= matches!(p.source, LockSource::Path);
         if matches!(p.source, LockSource::Registry { .. }) && matches!(p.checksum, Checksum::Absent) {
             return Ok(Err(Unidentified::Closure(ClosureError::Unpinned {
                 name: p.name.as_str().into(), version: p.version.to_string(),
             })));
         }
     }
-    let has_path = matches!(locked_package.source, LockSource::Path)
-        || unit_deps.iter().any(|&dep| matches!(lock.package(dep).source, LockSource::Path));
     // closure_with selects the first name/version match. Only use it when
     // that pair identifies this exact package.
-    let ambiguous = lock.named(package).any(|id| id != unit.package && lock.package(id).version == locked_package.version);
+    let mut ambiguous = false;
+    for id in lock.named(package) {
+        let Some(other) = lock.packages.get(id.index()) else { return Ok(Err(missing())) };
+        if id != unit.package && other.version == locked_package.version {
+            ambiguous = true;
+            break;
+        }
+    }
     let deps = if has_path || ambiguous {
         // Cargo.lock mixes workspace members' `dev-dependencies` and inactive optional/target
         // dependencies into `[[package]].dependencies`; walk only the UnitGraph's compiled

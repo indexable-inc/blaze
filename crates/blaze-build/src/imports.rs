@@ -96,8 +96,9 @@ pub struct Resolved<A: Allocator> {
 }
 
 impl<A: Allocator> Resolved<A> {
+    /// Returns zero for an unknown ID. Resolution rejects zero addresses.
     pub fn get(&self, id: SymbolId) -> u64 {
-        self.addrs[id.0 as usize]
+        self.addrs.get(id.0 as usize).copied().unwrap_or(0)
     }
 }
 
@@ -114,12 +115,14 @@ impl<A: Allocator + Copy> Imports<A> {
         self.rows.is_empty()
     }
 
+    /// Returns the empty string for an invalid ID or malformed row.
+    /// Interned names are always nonempty.
     pub fn name(&self, id: SymbolId) -> &str {
         let row = match usize::try_from(id.0) {
             Ok(i) => self.rows.get(i),
             Err(_) => None,
         };
-        row.and_then(|r| r.name(&self.text)).expect("symbol id must name an interned string")
+        row.and_then(|r| r.name(&self.text)).unwrap_or("")
     }
 
     /// `name`'s id, the same for the same name.
@@ -153,7 +156,8 @@ impl<A: Allocator + Copy> Imports<A> {
         let mut absent: Option<Absent<'_>> = None;
         for i in (0..=u32::MAX).take(self.rows.len()) {
             let name = self.name(SymbolId(i));
-            match lookup(name) {
+            let address = if name.is_empty() { None } else { lookup(name) };
+            match address {
                 None | Some(0) => match &mut absent {
                     Some(a) => a.others += 1,
                     None => absent = Some(Absent { name, others: 0 }),

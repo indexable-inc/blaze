@@ -148,9 +148,10 @@ pub fn read_back<A: Allocator + Clone>(
     let alloc = layouts.alloc();
     // Place every allocation at its alignment in one buffer of 16-byte words, then fill its
     // relocations: each word is the target allocation's address plus the addend it holds.
-    let mut at = Vec::with_capacity_in(record.allocs.len(), alloc.clone());
+    let mut at = Vec::new_in(alloc.clone());
     let mut end = 0u64;
     let too_large = || ReadBackError::Record { why: "an image too large for host storage" };
+    at.try_reserve_exact(record.allocs.len()).map_err(|_| too_large())?;
     let host_size = |n: u64| usize::try_from(n).map_err(|_| too_large());
     let limit = u64::try_from(isize::MAX).map_err(|_| too_large())? - 32;
     for a in record.allocs.iter() {

@@ -29,6 +29,11 @@
 #![deny(blaze::std_use)]
 #![feature(allocator_api, thread_local, cfg_target_thread_local, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+#![cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), feature(core_intrinsics))]
+#![cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    expect(internal_features, reason = "targets without a process API require an abort trap")
+)]
 
 #[cfg(test)]
 extern crate std;
@@ -49,6 +54,50 @@ pub mod raw;
 pub mod stall;
 
 pub use self::graph::{set_thread_mark, thread_mark};
+
+/// A failed kernel operation or broken lock invariant cannot unwind through a
+/// partially released lock. Avoid the heap and the runtime's own stream locks.
+#[cold]
+fn fatal(args: fmt::Arguments<'_>) -> ! {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        use core::fmt::Write;
+
+        struct Stderr;
+        impl Write for Stderr {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                #[cfg(windows)]
+                let handle = {
+                    use blaze_sys::windows::console::{StdStream, std_handle};
+                    std_handle(StdStream::Error).map_err(|_| fmt::Error)?.ok_or(fmt::Error)?
+                };
+                let mut bytes = text.as_bytes();
+                while !bytes.is_empty() {
+                    #[cfg(windows)]
+                    let written = blaze_sys::windows::fs::write_file_sync(handle, bytes);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let written = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, bytes);
+                    match written {
+                        Ok(0) | Err(_) => return Err(fmt::Error),
+                        Ok(n) => bytes = bytes.get(n..).ok_or(fmt::Error)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+        // A detached or broken stderr must not prevent termination.
+        let _ = writeln!(Stderr, "{args}");
+        #[cfg(windows)]
+        blaze_sys::windows::threading::abort();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        blaze_sys::posix::signal::abort();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = args;
+        core::intrinsics::abort()
+    }
+}
 
 /// How a lock was asked for or held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -190,7 +239,7 @@ static PROBE: AtomicPtr<&'static dyn Probe> = AtomicPtr::new(ptr::null_mut());
 /// Makes `probe` the process's: every lock without its own records into it from now on. A
 /// later install replaces it (a test's, then the profiler's).
 pub fn install(probe: &'static &'static dyn Probe) {
-    PROBE.store(ptr::from_ref(probe).cast_mut(), Ordering::Release);
+    PROBE.store((probe as *const &'static dyn Probe).cast_mut(), Ordering::Release);
 }
 
 /// The process's probe, if one is installed.
@@ -466,7 +515,7 @@ impl<'a> Waiting<'a> {
                 span,
                 since_ns: start_ns,
                 deadline_ns: deadline(start_ns, limit),
-                on: graph::lock(meta.name, mode, ptr::from_ref(meta) as usize),
+                on: graph::lock(meta.name, mode, meta as *const Meta as usize),
                 holder: None,
                 site: Some(site),
             })

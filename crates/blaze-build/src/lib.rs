@@ -982,11 +982,16 @@ impl Abi {
     }
 
     pub const fn from_byte(byte: u8) -> Option<Self> {
-        if (byte as usize) < Self::ALL.len() {
-            Some(Self::ALL[byte as usize])
-        } else {
-            None
-        }
+        Some(match byte {
+            0 => Self::Rust,
+            1 => Self::C,
+            2 => Self::RustCall,
+            3 => Self::SysV64,
+            4 => Self::Win64,
+            5 => Self::Aapcs,
+            6 => Self::RustCold,
+            7..=u8::MAX => return None,
+        })
     }
 
     pub const fn lir_conv(self) -> blaze_lir::func::Conv {
@@ -1832,7 +1837,7 @@ pub fn build_witness_body<A: Allocator + Copy>(
         .parent_count
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
-    if subst.args.len() != generics as usize {
+    if usize::try_from(generics) != Ok(subst.args.len()) {
         return Err(BuildError::Malformed {
             what: "a witness body whose argument count is not its fn's generic count",
         });
@@ -1869,7 +1874,7 @@ pub fn build_witness_trampoline<A: Allocator + Copy>(
         .parent_count
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
-    if subst.args.len() != generics as usize {
+    if usize::try_from(generics) != Ok(subst.args.len()) {
         return Err(BuildError::Malformed {
             what: "a witness trampoline whose argument count is not its fn's generic count",
         });
@@ -1944,7 +1949,7 @@ pub fn build_closure<A: Allocator + Copy>(
         .parent_count
         .checked_add(sig.own_count)
         .ok_or(BuildError::Malformed { what: "a closure owner generic count past u32" })?;
-    if subst.args.len() != generics as usize {
+    if usize::try_from(generics) != Ok(subst.args.len()) {
         return Err(BuildError::Malformed {
             what: "a closure instance with the wrong owner argument count",
         });

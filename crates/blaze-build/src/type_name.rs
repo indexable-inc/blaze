@@ -325,8 +325,8 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
             } else if matches!(kind, PNode::Uint(_)) {
                 let _ = write!(out, "{bits}");
             } else if let PNode::Int(i) = kind {
-                let w = int_bits(i);
-                let v = if w == 128 { bits as i128 } else { ((bits << (128 - w)) as i128) >> (128 - w) };
+                let shift = 128 - int_bits(i);
+                let v = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
                 let _ = write!(out, "{v}");
             } else if kind == PNode::Char {
                 let invalid = || TypeNameError::NotGround { ty: t, what: "a `char` const argument that is not a char" };
@@ -368,22 +368,14 @@ fn args(seq: &mut Vec<Piece>, list: &[PTy]) using alloc: blaze_own::Alloc<'_> {
 }
 
 fn push_width_name<A: Allocator>(out: &mut String<A>, prefix: u8, bits: u8) {
-    let mut buf = [0u8; 4];
-    buf[0] = prefix;
-    let mut len = 1usize;
+    out.push(char::from(prefix));
     if bits >= 100 {
-        buf[len] = b'0' + (bits / 100);
-        len += 1;
+        out.push(char::from(b'0' + bits / 100));
     }
     if bits >= 10 {
-        buf[len] = b'0' + ((bits / 10) % 10);
-        len += 1;
+        out.push(char::from(b'0' + (bits / 10) % 10));
     }
-    buf[len] = b'0' + (bits % 10);
-    len += 1;
-    if let Ok(s) = core::str::from_utf8(&buf[..len]) {
-        out.push_str(s);
-    }
+    out.push(char::from(b'0' + bits % 10));
 }
 
 fn push_int_name<A: Allocator>(out: &mut String<A>, i: IntTy) {
@@ -399,14 +391,14 @@ fn push_int_name<A: Allocator>(out: &mut String<A>, i: IntTy) {
 }
 
 /// The width of a signed integer type on the hosts in scope (64-bit `isize`).
-const fn int_bits(i: IntTy) -> u32 {
+fn int_bits(i: IntTy) -> u32 {
     match i {
         IntTy::I8 => 8,
         IntTy::I16 => 16,
         IntTy::I32 => 32,
         IntTy::Isize | IntTy::I64 => 64,
         IntTy::I128 => 128,
-        IntTy::Bits(w) => w.get() as u32,
+        IntTy::Bits(w) => u32::from(w.get()),
     }
 }
 

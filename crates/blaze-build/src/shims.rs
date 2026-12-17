@@ -191,6 +191,12 @@ fn second(base: i32, first: Prim, second: Prim) -> Result<i32, BuildError> {
     base.checked_add(i32::try_from(delta).map_err(|_| invalid())?).ok_or_else(invalid)
 }
 
+fn hfa_offset(base: i32, ty: Ty, lane: u8) -> Result<i32, BuildError> {
+    let invalid = || BuildError::Malformed { what: "a C HFA element offset past i32" };
+    let delta = Pass::hfa_elem_bytes(ty).checked_mul(u32::from(lane)).ok_or_else(invalid)?;
+    base.checked_add(i32::try_from(delta).map_err(|_| invalid())?).ok_or_else(invalid)
+}
+
 /// What a shim call targets.
 #[derive(Clone, Copy)]
 enum ShimTarget {
@@ -351,7 +357,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         if off == 0 {
             return ptr;
         }
-        let delta = self.b.iconst(Ty::I64, u128::from(i64::from(off) as u64));
+        let bits = u64::from_ne_bytes(i64::from(off).to_ne_bytes());
+        let delta = self.b.iconst(Ty::I64, u128::from(bits));
         self.b.ptr_add(Flags::NONE, ptr, delta)
     }
 
@@ -438,8 +445,16 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         Ok(())
     }
 
-    fn field_alignment(&self, parent: LayoutId, offset: i32) -> u8 {
-        self.layouts.get(parent).align.min(offset.trailing_zeros() as u8)
+    fn discriminant_bits(&self, layout: LayoutId, variant: u32, mask: u128) -> Result<u128, BuildError> {
+        let value = self.layouts.discriminant(layout, variant)
+            .ok_or(self.malformed("an enum variant without a layout discriminant"))?;
+        Ok(u128::from_ne_bytes(value.to_ne_bytes()) & mask)
+    }
+
+    fn field_alignment(&self, parent: LayoutId, offset: i32) -> Result<u8, BuildError> {
+        let align = u8::try_from(offset.trailing_zeros())
+            .map_err(|_| self.malformed("a field alignment past u8"))?;
+        Ok(self.layouts.get(parent).align.min(align))
     }
 
     fn check_field_alignment(
@@ -449,7 +464,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         field_ty: PTy,
     ) -> Result<(), BuildError> {
         let field = self.layout(field_ty)?;
-        if self.field_alignment(parent, offset) < self.layouts.get(field).align {
+        if self.field_alignment(parent, offset)? < self.layouts.get(field).align {
             return Err(BuildError::UnsupportedSig {
                 what: "a shim that would form a reference to an unaligned packed field",
             });
@@ -510,9 +525,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 2 => Ty::I32,
                 _ => Ty::I64,
             };
-            let log_u8 = log as u8;
-            let tz_u8 = (start + pos).trailing_zeros().min(7) as u8;
-            let a = align.min(log_u8).min(tz_u8);
+            let a = u8::try_from(log.min((start + pos).trailing_zeros()).min(u32::from(align)))
+                .map_err(|_| self.malformed("a C register alignment past u8"))?;
             let delta = i32::try_from(start + pos)
                 .map_err(|_| self.malformed("a C register offset past i32"))?;
             let at = off.checked_add(delta).ok_or(self.malformed("a C register offset past i32"))?;
@@ -544,9 +558,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 2 => Ty::I32,
                 _ => Ty::I64,
             };
-            let log_u8 = log as u8;
-            let tz_u8 = (start + pos).trailing_zeros().min(7) as u8;
-            let a = align.min(log_u8).min(tz_u8);
+            let a = u8::try_from(log.min((start + pos).trailing_zeros()).min(u32::from(align)))
+                .map_err(|_| self.malformed("a C register alignment past u8"))?;
             let mut x = word;
             if pos > 0 {
                 let by = self.b.iconst(Ty::I64, u128::from(pos * 8));
@@ -609,9 +622,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             Pass::Hfa { ty, count } => {
                 let slot = self.new_slot(lay, SlotKind::Temp)?;
                 let ptr = self.b.slot_addr(slot);
-                let elem_bytes = Pass::hfa_elem_bytes(ty) as i32;
                 let elem_align = Pass::hfa_elem_align(ty);
-                for k in 0..i32::from(count) {
+                for k in 0..count {
                     let lane = next.next().ok_or(
                         self.malformed("a C HFA shim parameter missing its float register"),
                     )?;
@@ -619,7 +631,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         Flags::NONE,
                         lane,
                         ptr,
-                        k * elem_bytes,
+                        hfa_offset(0, ty, k)?,
                         MemAttrs::aligned(elem_align),
                     );
                 }
@@ -659,16 +671,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             }
             Pass::Hfa { ty, count } => {
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let elem_bytes = Pass::hfa_elem_bytes(ty) as i32;
                 let elem_align = Pass::hfa_elem_align(ty);
-                for k in 0..i32::from(count) {
+                for k in 0..count {
                     out.push(self.b.load(
                         ty,
                         Flags::NONE,
                         ptr,
-                        off.checked_add(k * elem_bytes).ok_or(BuildError::Malformed {
-                            what: "a C HFA element offset past i32",
-                        })?,
+                        hfa_offset(off, ty, k)?,
                         MemAttrs::aligned(elem_align),
                     ));
                 }
@@ -715,17 +724,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             }
             Pass::Hfa { ty, count } => {
                 let (ptr, off) = self.in_memory(x, lay)?;
-                let elem_bytes = Pass::hfa_elem_bytes(ty) as i32;
                 let elem_align = Pass::hfa_elem_align(ty);
                 let mut vals: Vec<Value, A> = Vec::with_capacity_in(usize::from(count), self.alloc);
-                for k in 0..i32::from(count) {
+                for k in 0..count {
                     vals.push(self.b.load(
                         ty,
                         Flags::NONE,
                         ptr,
-                        off.checked_add(k * elem_bytes).ok_or(BuildError::Malformed {
-                            what: "a C HFA element offset past i32",
-                        })?,
+                        hfa_offset(off, ty, k)?,
                         MemAttrs::aligned(elem_align),
                     ));
                 }
@@ -821,14 +827,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             Pass::Hfa { ty, count } => {
                 let slot = self.new_slot(ret_lay, SlotKind::Temp)?;
                 let ptr = self.b.slot_addr(slot);
-                let elem_bytes = Pass::hfa_elem_bytes(ty) as i32;
                 let elem_align = Pass::hfa_elem_align(ty);
                 if count == 1 {
                     self.b.store(Flags::NONE, r, ptr, 0, MemAttrs::aligned(elem_align));
                 } else {
-                    for k in 0..u32::from(count) {
-                        let lane = self.b.project(r, k);
-                        let off = k as i32 * elem_bytes;
+                    for k in 0..count {
+                        let lane = self.b.project(r, u32::from(k));
+                        let off = hfa_offset(0, ty, k)?;
                         self.b.store(Flags::NONE, lane, ptr, off, MemAttrs::aligned(elem_align));
                     }
                 }
@@ -845,7 +850,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         site_item: ItemKey,
         sig: Option<&FnSig<'_>>,
     ) -> Result<Option<Value>, BuildError> {
-        if !sig.is_some_and(FnSig::tracks_caller)
+        if !sig.map_or(false, FnSig::tracks_caller)
             && !self.adts.using_caps(callee, self.subst.ground)?.tracks_caller()
         {
             return Ok(None);
@@ -1123,7 +1128,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let pointer_bytes = self.layouts.ptr_bytes();
         let metadata_offset = pointer_offset.checked_add(i32::from(pointer_bytes))
             .ok_or(self.malformed("a `Box` pointer metadata offset past i32"))?;
-        let pointer_align = MemAttrs::aligned(pointer_bytes.trailing_zeros() as u8);
+        let pointer_align = MemAttrs::aligned(u8::try_from(pointer_bytes.trailing_zeros())
+            .map_err(|_| self.malformed("a pointer alignment past u8"))?);
         let node = self.node(t)?;
         if let PNode::Dynamic(_) = node {
             let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
@@ -1314,7 +1320,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             }
             return Ok(());
         } else if let PNode::Adt(key, _) = node {
-            if self.adts.adt(key).is_some_and(|a| a.kind == AdtKind::Union) {
+            if matches!(self.adts.adt(key), Some(a) if a.kind == AdtKind::Union) {
                 return Ok(());
             }
         }
@@ -1341,11 +1347,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     if fields.is_empty() {
                         continue;
                     }
-                    let d = self
-                        .layouts
-                        .discriminant(lay, v)
-                        .ok_or(self.malformed("an enum variant without a layout discriminant"))? as u128
-                        & dmask;
+                    let d = self.discriminant_bits(lay, v, dmask)?;
                     let blk = self.b.create_block(BlockKind::Normal);
                     arms.push((d, blk, v, fields));
                 }
@@ -2126,7 +2128,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
         let (target, loc) = match direct_inst {
             Some(inst) => {
-                let loc = if sig.is_some_and(FnSig::tracks_caller)
+                let loc = if sig.map_or(false, FnSig::tracks_caller)
                     || self.adts.using_caps(inst, self.subst.ground)?.tracks_caller()
                 {
                     let name = match which {
@@ -2180,7 +2182,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .parent_count
             .checked_add(sig.own_count)
             .ok_or(self.malformed("a generic count past u32"))?;
-        if self.subst.args.len() != generics as usize {
+        if usize::try_from(generics) != Ok(self.subst.args.len()) {
             return Err(self.malformed(
                 "a ctor fn instance whose argument count is not its type's generic count",
             ));
@@ -2267,7 +2269,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .field_offset(vlay, idx)
                     .and_then(|o| i32::try_from(o).ok())
                     .ok_or(self.malformed("a ctor field offset past i32"))?;
-                let align = self.field_alignment(ret_lay, off).min(self.layouts.get(flay).align);
+                let align = self.field_alignment(ret_lay, off)?.min(self.layouts.get(flay).align);
                 self.store_v_aligned(dst, off, flay, align, fv)?;
             }
             self.write_tag(ret_lay, variant, dst)?;
@@ -2291,7 +2293,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .parent_count
             .checked_add(sig.own_count)
             .ok_or(self.malformed("a generic count past u32"))?;
-        if self.subst.args.len() != generics as usize {
+        if usize::try_from(generics) != Ok(self.subst.args.len()) {
             return Err(
                 self.malformed("a reify shim whose argument count is not its fn's generic count")
             );
@@ -2606,7 +2608,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             };
             let bits = self.b.iconst(ty, tag.value);
             // A niche can occupy a packed field at an unaligned offset.
-            let align = tag.scalar.prim.align().min(self.field_alignment(lay, at));
+            let align = tag.scalar.prim.align().min(self.field_alignment(lay, at)?);
             self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(align));
         }
         Ok(())
@@ -2881,14 +2883,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     let none = self.b.create_block(BlockKind::Cold);
                     let cap = usize::try_from(count)
                         .map_err(|_| self.malformed("too many union variants"))?;
+                    if cap != fields.len() {
+                        return Err(self.malformed("a union layout with a mismatched member count"));
+                    }
                     let mut arms: Vec<(u128, u32, blaze_lir::Block), A> =
-                        Vec::with_capacity_in(cap, self.alloc);
+                        Vec::with_capacity_in(fields.len(), self.alloc);
                     for v in 0..count {
-                        let d = self
-                            .layouts
-                            .discriminant(me_lay, v)
-                            .ok_or(self.malformed("an enum variant without a layout discriminant"))? as u128
-                            & dmask;
+                        let d = self.discriminant_bits(me_lay, v, dmask)?;
                         let blk = self.b.create_block(BlockKind::Normal);
                         arms.push((d, v, blk));
                     }
@@ -3184,11 +3185,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 for (i_idx, (&sm, &j)) in src_members.iter().zip(tags.iter()).enumerate() {
                     let i = u32::try_from(i_idx)
                         .map_err(|_| self.malformed("a union variant index past u32"))?;
-                    let d = self
-                        .layouts
-                        .discriminant(src_lay, i)
-                        .ok_or(self.malformed("an enum variant without a layout discriminant"))? as u128
-                        & dmask;
+                    let d = self.discriminant_bits(src_lay, i, dmask)?;
                     let blk = self.b.create_block(BlockKind::Normal);
                     arms.push((d, blk, i, j, sm));
                 }

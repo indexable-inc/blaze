@@ -2,9 +2,9 @@
 //! (one pack) and bstd (another), all target-side, cut for one triple. The one home of the
 //! fixture: blaze-world's tests open it from memory, blaze-cli's write it into a home.
 //!
-//! These infallible test builders assert that the caller supplied a valid synthetic
-//! manifest and pack (at most 64 files, 1 MiB and 256 bytes per path). Malformed
-//! fixtures panic at construction, before any shelf or source reader runs.
+//! The fixture API signals refusal with empty bytes or an empty shelf. Neither
+//! can be opened as a valid record. Packs allow 64 files, 1 MiB and 256 bytes
+//! per path.
 
 use std::string::{String as StdString, ToString};
 use std::vec::Vec as StdVec;
@@ -16,13 +16,13 @@ use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn};
 use blaze_toolchain::{ToolchainId, ToolchainView};
 
 pub(crate) fn manifest_bytes(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>) -> StdVec<u8> {
-    let bytes = record::write(crates, targets, alloc).expect("a toolchain record");
+    let Ok(bytes) = record::write(crates, targets, alloc) else { return StdVec::new() };
     let bytes = LinearGuard::new(bytes, move |bytes| bytes.drop_with(alloc));
     bytes.as_slice().to_vec()
 }
 
 /// A tree pack of `files` (path, text), built in `alloc` (a test's, from
-/// `blaze_own::testing::heap()`).
+/// `blaze_own::testing::heap()`). Returns empty bytes if construction fails.
 pub fn pack(files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
     pack_with_source(Kind::Tree, [7; 32], files, alloc)
 }
@@ -35,11 +35,16 @@ pub(crate) fn registry_pack(files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<
 
 fn pack_with_source(kind: Kind, source: [u8; 32], files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
     let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-    let mut builder = Builder::new(kind, source, limits, 0, alloc).expect("a builder");
+    let Ok(mut builder) = Builder::new(kind, source, limits, 0, alloc) else { return StdVec::new() };
     for (path, text) in files {
-        builder.file(path, Mode::File, text.as_bytes()).expect("a file");
+        if builder.file(path, Mode::File, text.as_bytes()).is_err() {
+            return StdVec::new();
+        }
     }
-    builder.finish().expect("a pack").to_vec()
+    match builder.finish() {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => StdVec::new(),
+    }
 }
 
 /// The text of the fixture's core: its prelude modules, and two items with heads a member body
@@ -232,8 +237,10 @@ fn shelf_of(
         ],
         alloc,
     );
-    let digest = |p: &[u8]| blaze_toolchain::shelf::pack_digest(p).expect("a pack's footer");
-    let row = |name: &'static str, lib: &'static str, dir: &'static str, role: Role, p: &[u8]| CrateIn {
+    let (Some(library_id), Some(bstd_id)) = (blaze_toolchain::shelf::pack_digest(&library), blaze_toolchain::shelf::pack_digest(&bstd)) else {
+        return (ToolchainView::id_of_bytes(&[]), StdVec::new());
+    };
+    let row = |name: &'static str, lib: &'static str, dir: &'static str, role: Role, (pack_len, pack)| CrateIn {
         name,
         version: "1.0.0",
         edition: "2024",
@@ -242,24 +249,20 @@ fn shelf_of(
         dir,
         role,
         pack_kind: 3,
-        pack_len: p.len() as u64,
-        pack: digest(p),
+        pack_len,
+        pack,
     };
+    let lib_pack = (library.len() as u64, library_id);
+    let std_pack = (bstd.len() as u64, bstd_id);
     let crates = [
-        row("core", "core", "core", Role::Core, &library),
-        row("alloc", "alloc", "alloc", Role::Alloc, &library),
-        row("std", "std", "std", Role::Std, &library),
-        row("proc_macro", "proc_macro", "proc_macro", Role::ProcMacro, &library),
-        row("blaze-std", "bstd", "crates/blaze-std", Role::Bstd, &bstd),
-        row("cfg_if", "cfg_if", "cfg_if", Role::Library, &library),
-        row("blaze-ids", "blaze_ids", "crates/blaze-ids", Role::Blaze, &bstd),
+        row("core", "core", "core", Role::Core, lib_pack),
+        row("alloc", "alloc", "alloc", Role::Alloc, lib_pack),
+        row("std", "std", "std", Role::Std, lib_pack),
+        row("proc_macro", "proc_macro", "proc_macro", Role::ProcMacro, lib_pack),
+        row("blaze-std", "bstd", "crates/blaze-std", Role::Bstd, std_pack),
+        row("cfg_if", "cfg_if", "cfg_if", Role::Library, lib_pack),
+        row("blaze-ids", "blaze_ids", "crates/blaze-ids", Role::Blaze, std_pack),
     ];
-    // Plain: the five crates it always was.
-    let crates = match shape {
-        Shape::Plain => &crates[..5],
-        Shape::StdDep => &crates[..6],
-        Shape::BstdNamesStd => &crates[..],
-    };
     let lib = |krate: u32, deps: &'static [(&'static str, u32)]| UnitIn {
         krate,
         kind: blaze_toolchain::UnitKind::Lib,
@@ -300,12 +303,17 @@ fn shelf_of(
         Shape::BstdNamesStd => &names_std,
     };
     let cut: StdVec<TargetIn<'_>> = targets.iter().map(|(triple, cfg)| TargetIn { triple, units, cfg }).collect();
+    // Each shape has one unit per crate, in the same order.
+    let Some(crates) = crates.get(..units.len()) else { return (ToolchainView::id_of_bytes(&[]), StdVec::new()) };
     let manifest = manifest_bytes(crates, &cut, alloc);
     let id = ToolchainView::id_of_bytes(&manifest);
     let mut files = StdVec::new();
+    if manifest.is_empty() {
+        return (id, files);
+    }
     files.push((blaze_toolchain::Hex::of(&id.0).as_str().to_string(), manifest));
-    for p in [library, bstd] {
-        files.push((blaze_toolchain::Hex::of(&digest(&p)).as_str().to_string(), p));
+    for (digest, p) in [(library_id, library), (bstd_id, bstd)] {
+        files.push((blaze_toolchain::Hex::of(&digest).as_str().to_string(), p));
     }
     (id, files)
 }

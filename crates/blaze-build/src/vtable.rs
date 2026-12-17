@@ -214,11 +214,11 @@ impl<'a> Shape<'a> {
             seen.0.push((principal, TraitArgs::Principal));
             stack.0.push((principal, 0, true, TraitArgs::Principal));
         }
-        while let Some(&(t, next, first, at)) = stack.0.last() {
+        while let Some(frame) = stack.0.last_mut() {
+            let (t, next, first, at) = *frame;
             let o = facts(t).ok_or(VtableError::NoTrait(t))?;
             if let Some(&s) = o.supers.get(next) {
-                let top = stack.0.len() - 1;
-                stack.0[top].1 = next + 1;
+                frame.1 = next + 1;
                 let is_first = next == 0;
                 let bad = VtableError::SuperArg { trait_: t, super_: s.trait_ };
                 let written = o.tys.list(s.args).map_err(|_| bad)?;
@@ -468,23 +468,28 @@ impl<A: Allocator + Copy> Vtable<A> {
         let len = table_bytes(shape.words.len(), header_words)
             .map_err(|_| BuildError::Malformed { what: "a vtable past the relocation byte limit" })?;
         let words = len / WORD_BYTES as usize;
-        let mut bytes = Vec::with_capacity_in(len, alloc);
-        bytes.resize(len, 0u8);
-        bytes[8..16].copy_from_slice(&size.to_le_bytes());
-        bytes[16..24].copy_from_slice(&align.to_le_bytes());
-        let mut relocs = Vec::with_capacity_in(words, alloc);
+        let too_large = |_| BuildError::Malformed { what: "a vtable too large for host storage" };
+        let mut bytes = Vec::new_in(alloc);
+        bytes.try_reserve_exact(len).map_err(too_large)?;
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.extend_from_slice(&align.to_le_bytes());
+        let mut relocs = Vec::new_in(alloc);
+        relocs.try_reserve_exact(words).map_err(too_large)?;
         if let Some(glue) = drop {
             relocs.push((0, VtableTarget::Fn(glue)));
         }
         if let Some((_, layout)) = witness {
-            let extra = layout.niche.map_or(0, |niche| niche.available().min(u128::from(u64::MAX)) as u64);
-            bytes[24..32].copy_from_slice(&extra.to_le_bytes());
+            let extra = layout.niche.map_or(0, |niche| u64::try_from(niche.available()).unwrap_or(u64::MAX));
+            bytes.extend_from_slice(&extra.to_le_bytes());
             let spec = SinglePayloadTagSpec::of(&layout)?;
             let get = VwtEnumTag { is_store: false, spec }.instance(ground)?;
             let store = VwtEnumTag { is_store: true, spec }.instance(ground)?;
-            relocs.push((WITNESS_GET_TAG_OFFSET as u32, VtableTarget::Fn(get)));
-            relocs.push((WITNESS_STORE_TAG_OFFSET as u32, VtableTarget::Fn(store)));
+            let invalid = |_| BuildError::Malformed { what: "a negative witness tag offset" };
+            relocs.push((u32::try_from(WITNESS_GET_TAG_OFFSET).map_err(invalid)?, VtableTarget::Fn(get)));
+            relocs.push((u32::try_from(WITNESS_STORE_TAG_OFFSET).map_err(invalid)?, VtableTarget::Fn(store)));
         }
+        bytes.resize(len, 0u8);
         let mut with_args = with alloc = scratch {
             crate::guarded::guard(blaze_own::cap::Vec::with_capacity(1 + args.len()), scratch)
         };
@@ -654,9 +659,9 @@ impl VwtEnumTag {
         let [kind, start] = ground.list(instance.args).ok()? else { return None };
         let PNode::ConstValue { bits: kind, .. } = ground.node(*kind).ok()? else { return None };
         let PNode::ConstValue { bits: start, .. } = ground.node(*start).ok()? else { return None };
-        let bytes = (kind >> 8) as u8;
+        let bytes = u8::try_from((kind >> 8) & 0xff).ok()?;
         let spec = if (kind & 2) != 0 {
-            SinglePayloadTagSpec::Niche { offset: (kind >> 16) as u32, prim_bytes: bytes, start }
+            SinglePayloadTagSpec::Niche { offset: u32::try_from(kind >> 16).ok()?, prim_bytes: bytes, start }
         } else {
             SinglePayloadTagSpec::Direct { tag_bytes: bytes }
         };
@@ -675,12 +680,13 @@ impl VwtEnumTag {
     /// Build a tag leaf as a verified LIR function.
     pub fn build<A: Allocator + Copy>(self, alloc: A) -> Result<Built<A>, BuildError> {
         let mut b = Builder::<A, Full>::new_in(64, alloc);
-        let params = [Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::I32)];
+        let addr = Param::of(Ty::PTR);
+        let variant = Param::of(Ty::I32);
         let rets = [Param::of(Ty::I32)];
         let sig = if self.is_store {
-            b.sig(Conv::C, Variadic::No, &params, &[])
+            b.sig(Conv::C, Variadic::No, &[addr, variant, Param::of(Ty::I32)], &[])
         } else {
-            b.sig(Conv::C, Variadic::No, &params[..2], &rets)
+            b.sig(Conv::C, Variadic::No, &[addr, variant], &rets)
         };
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
@@ -708,7 +714,7 @@ impl VwtEnumTag {
                 b.br(Flags::NONE, same, (done, &[]), (empty, &[]));
                 b.begin(empty);
                 let (addr, offset) = tag_addr(&mut b, addr, offset);
-                let lo = b.iconst(word, start as u64 as u128);
+                let lo = b.iconst(word, start & u128::from(u64::MAX));
                 b.store(Flags::NONE, lo, addr, offset, mem);
                 if bytes == 16 {
                     let hi = b.iconst(Ty::I64, start >> 64);
@@ -733,7 +739,7 @@ impl VwtEnumTag {
             let tag = if let Some((offset, start)) = niche {
                 let (addr, offset) = tag_addr(&mut b, addr, offset);
                 let lo = b.load(word, Flags::NONE, addr, offset, mem);
-                let start_lo = b.iconst(word, start as u64 as u128);
+                let start_lo = b.iconst(word, start & u128::from(u64::MAX));
                 let mut absent = b.icmp(IntCond::Eq, lo, start_lo);
                 if bytes == 16 {
                     let hi = b.load(Ty::I64, Flags::NONE, addr, offset + 8, mem);
@@ -767,11 +773,12 @@ impl VwtEnumTag {
 }
 
 fn tag_addr<A: Allocator + Copy>(b: &mut Builder<A, Full>, addr: Value, offset: u32) -> (Value, i32) {
-    if offset <= (i32::MAX - 8) as u32 {
-        (addr, offset as i32)
-    } else {
-        let offset = b.iconst(Ty::I64, u128::from(offset));
-        (b.ptr_add(Flags::NONE, addr, offset), 0)
+    match i32::try_from(offset) {
+        Ok(off) if off <= i32::MAX - 8 => (addr, off),
+        Ok(_) | Err(_) => {
+            let offset = b.iconst(Ty::I64, u128::from(offset));
+            (b.ptr_add(Flags::NONE, addr, offset), 0)
+        }
     }
 }
 
@@ -857,9 +864,9 @@ impl PolyWitness {
         slot_mask: Option<u64>,
         concrete_args: &[PTy],
     ) -> Result<VtableRef, BuildError> {
-        let concrete = *concrete_args
-            .get(bound.param_index as usize)
-            .ok_or(BuildError::Malformed { what: "a poly-witness bound param index past concrete args" })?;
+        let invalid = || BuildError::Malformed { what: "a poly-witness bound param index past concrete args" };
+        let index = usize::try_from(bound.param_index).map_err(|_| invalid())?;
+        let concrete = *concrete_args.get(index).ok_or_else(invalid)?;
         Ok(VtableRef { concrete, principal: bound.principal, args: bound.args, slot_mask })
     }
 }

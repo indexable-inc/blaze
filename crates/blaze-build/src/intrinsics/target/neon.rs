@@ -130,17 +130,21 @@ pub enum NeonShape {
 /// A call of a NEON integer intrinsic: the function at a shape. Made only from [`NAMES`]'s
 /// rows ([`named`], [`all`]), so every value has its link name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct NeonCall {
+pub struct NeonCall(&'static NeonRow);
+
+#[derive(PartialEq, Eq, Debug)]
+struct NeonRow {
     func: NeonFn,
     shape: NeonShape,
+    name: &'static str,
 }
 
-const fn vrow(func: NeonFn, shape: IntShape) -> NeonCall {
-    NeonCall { func, shape: NeonShape::Vec(shape) }
+const fn vrow(func: NeonFn, shape: IntShape, name: &'static str) -> NeonRow {
+    NeonRow { func, shape: NeonShape::Vec(shape), name }
 }
 
-const fn s32(func: NeonFn) -> NeonCall {
-    NeonCall { func, shape: NeonShape::ScalarI32 }
+const fn s32(func: NeonFn, name: &'static str) -> NeonRow {
+    NeonRow { func, shape: NeonShape::ScalarI32, name }
 }
 
 /// The set: every call and its link name (one home for the spelling). `tbl1..=tbl4` and
@@ -148,104 +152,104 @@ const fn s32(func: NeonFn) -> NeonCall {
 /// shape; the pairwise maximum and minimum at the six the library declares (no 64-bit lanes: A64
 /// has none); the narrowing right shifts at `v8i8`, `v4i16`, `v2i32` (plus scalar `.i32` for
 /// `sqshrn` and `uqshrn`).
-const NAMES: [(NeonCall, &str); 87] = [
-    (vrow(NeonFn::Tbl1, IntShape::V8I8), "llvm.aarch64.neon.tbl1.v8i8"),
-    (vrow(NeonFn::Tbl1, IntShape::V16I8), "llvm.aarch64.neon.tbl1.v16i8"),
-    (vrow(NeonFn::Tbx1, IntShape::V8I8), "llvm.aarch64.neon.tbx1.v8i8"),
-    (vrow(NeonFn::Tbx1, IntShape::V16I8), "llvm.aarch64.neon.tbx1.v16i8"),
-    (vrow(NeonFn::Tbl2, IntShape::V8I8), "llvm.aarch64.neon.tbl2.v8i8"),
-    (vrow(NeonFn::Tbl2, IntShape::V16I8), "llvm.aarch64.neon.tbl2.v16i8"),
-    (vrow(NeonFn::Tbx2, IntShape::V8I8), "llvm.aarch64.neon.tbx2.v8i8"),
-    (vrow(NeonFn::Tbx2, IntShape::V16I8), "llvm.aarch64.neon.tbx2.v16i8"),
-    (vrow(NeonFn::Tbl3, IntShape::V8I8), "llvm.aarch64.neon.tbl3.v8i8"),
-    (vrow(NeonFn::Tbl3, IntShape::V16I8), "llvm.aarch64.neon.tbl3.v16i8"),
-    (vrow(NeonFn::Tbx3, IntShape::V8I8), "llvm.aarch64.neon.tbx3.v8i8"),
-    (vrow(NeonFn::Tbx3, IntShape::V16I8), "llvm.aarch64.neon.tbx3.v16i8"),
-    (vrow(NeonFn::Tbl4, IntShape::V8I8), "llvm.aarch64.neon.tbl4.v8i8"),
-    (vrow(NeonFn::Tbl4, IntShape::V16I8), "llvm.aarch64.neon.tbl4.v16i8"),
-    (vrow(NeonFn::Tbx4, IntShape::V8I8), "llvm.aarch64.neon.tbx4.v8i8"),
-    (vrow(NeonFn::Tbx4, IntShape::V16I8), "llvm.aarch64.neon.tbx4.v16i8"),
-    (vrow(NeonFn::Ushl, IntShape::V8I8), "llvm.aarch64.neon.ushl.v8i8"),
-    (vrow(NeonFn::Ushl, IntShape::V16I8), "llvm.aarch64.neon.ushl.v16i8"),
-    (vrow(NeonFn::Ushl, IntShape::V4I16), "llvm.aarch64.neon.ushl.v4i16"),
-    (vrow(NeonFn::Ushl, IntShape::V8I16), "llvm.aarch64.neon.ushl.v8i16"),
-    (vrow(NeonFn::Ushl, IntShape::V2I32), "llvm.aarch64.neon.ushl.v2i32"),
-    (vrow(NeonFn::Ushl, IntShape::V4I32), "llvm.aarch64.neon.ushl.v4i32"),
-    (vrow(NeonFn::Ushl, IntShape::V1I64), "llvm.aarch64.neon.ushl.v1i64"),
-    (vrow(NeonFn::Ushl, IntShape::V2I64), "llvm.aarch64.neon.ushl.v2i64"),
-    (vrow(NeonFn::Sshl, IntShape::V8I8), "llvm.aarch64.neon.sshl.v8i8"),
-    (vrow(NeonFn::Sshl, IntShape::V16I8), "llvm.aarch64.neon.sshl.v16i8"),
-    (vrow(NeonFn::Sshl, IntShape::V4I16), "llvm.aarch64.neon.sshl.v4i16"),
-    (vrow(NeonFn::Sshl, IntShape::V8I16), "llvm.aarch64.neon.sshl.v8i16"),
-    (vrow(NeonFn::Sshl, IntShape::V2I32), "llvm.aarch64.neon.sshl.v2i32"),
-    (vrow(NeonFn::Sshl, IntShape::V4I32), "llvm.aarch64.neon.sshl.v4i32"),
-    (vrow(NeonFn::Sshl, IntShape::V1I64), "llvm.aarch64.neon.sshl.v1i64"),
-    (vrow(NeonFn::Sshl, IntShape::V2I64), "llvm.aarch64.neon.sshl.v2i64"),
-    (vrow(NeonFn::Umaxp, IntShape::V8I8), "llvm.aarch64.neon.umaxp.v8i8"),
-    (vrow(NeonFn::Umaxp, IntShape::V16I8), "llvm.aarch64.neon.umaxp.v16i8"),
-    (vrow(NeonFn::Umaxp, IntShape::V4I16), "llvm.aarch64.neon.umaxp.v4i16"),
-    (vrow(NeonFn::Umaxp, IntShape::V8I16), "llvm.aarch64.neon.umaxp.v8i16"),
-    (vrow(NeonFn::Umaxp, IntShape::V2I32), "llvm.aarch64.neon.umaxp.v2i32"),
-    (vrow(NeonFn::Umaxp, IntShape::V4I32), "llvm.aarch64.neon.umaxp.v4i32"),
-    (vrow(NeonFn::Uminp, IntShape::V8I8), "llvm.aarch64.neon.uminp.v8i8"),
-    (vrow(NeonFn::Uminp, IntShape::V16I8), "llvm.aarch64.neon.uminp.v16i8"),
-    (vrow(NeonFn::Uminp, IntShape::V4I16), "llvm.aarch64.neon.uminp.v4i16"),
-    (vrow(NeonFn::Uminp, IntShape::V8I16), "llvm.aarch64.neon.uminp.v8i16"),
-    (vrow(NeonFn::Uminp, IntShape::V2I32), "llvm.aarch64.neon.uminp.v2i32"),
-    (vrow(NeonFn::Uminp, IntShape::V4I32), "llvm.aarch64.neon.uminp.v4i32"),
-    (vrow(NeonFn::Smaxp, IntShape::V8I8), "llvm.aarch64.neon.smaxp.v8i8"),
-    (vrow(NeonFn::Smaxp, IntShape::V16I8), "llvm.aarch64.neon.smaxp.v16i8"),
-    (vrow(NeonFn::Smaxp, IntShape::V4I16), "llvm.aarch64.neon.smaxp.v4i16"),
-    (vrow(NeonFn::Smaxp, IntShape::V8I16), "llvm.aarch64.neon.smaxp.v8i16"),
-    (vrow(NeonFn::Smaxp, IntShape::V2I32), "llvm.aarch64.neon.smaxp.v2i32"),
-    (vrow(NeonFn::Smaxp, IntShape::V4I32), "llvm.aarch64.neon.smaxp.v4i32"),
-    (vrow(NeonFn::Sminp, IntShape::V8I8), "llvm.aarch64.neon.sminp.v8i8"),
-    (vrow(NeonFn::Sminp, IntShape::V16I8), "llvm.aarch64.neon.sminp.v16i8"),
-    (vrow(NeonFn::Sminp, IntShape::V4I16), "llvm.aarch64.neon.sminp.v4i16"),
-    (vrow(NeonFn::Sminp, IntShape::V8I16), "llvm.aarch64.neon.sminp.v8i16"),
-    (vrow(NeonFn::Sminp, IntShape::V2I32), "llvm.aarch64.neon.sminp.v2i32"),
-    (vrow(NeonFn::Sminp, IntShape::V4I32), "llvm.aarch64.neon.sminp.v4i32"),
-    (vrow(NeonFn::Sqdmulh, IntShape::V4I16), "llvm.aarch64.neon.sqdmulh.v4i16"),
-    (vrow(NeonFn::Sqdmulh, IntShape::V8I16), "llvm.aarch64.neon.sqdmulh.v8i16"),
-    (vrow(NeonFn::Sqdmulh, IntShape::V2I32), "llvm.aarch64.neon.sqdmulh.v2i32"),
-    (vrow(NeonFn::Sqdmulh, IntShape::V4I32), "llvm.aarch64.neon.sqdmulh.v4i32"),
-    (vrow(NeonFn::Sqrdmulh, IntShape::V4I16), "llvm.aarch64.neon.sqrdmulh.v4i16"),
-    (vrow(NeonFn::Sqrdmulh, IntShape::V8I16), "llvm.aarch64.neon.sqrdmulh.v8i16"),
-    (vrow(NeonFn::Sqrdmulh, IntShape::V2I32), "llvm.aarch64.neon.sqrdmulh.v2i32"),
-    (vrow(NeonFn::Sqrdmulh, IntShape::V4I32), "llvm.aarch64.neon.sqrdmulh.v4i32"),
-    (vrow(NeonFn::Sqshrn, IntShape::V8I8), "llvm.aarch64.neon.sqshrn.v8i8"),
-    (vrow(NeonFn::Sqshrn, IntShape::V4I16), "llvm.aarch64.neon.sqshrn.v4i16"),
-    (vrow(NeonFn::Sqshrn, IntShape::V2I32), "llvm.aarch64.neon.sqshrn.v2i32"),
-    (s32(NeonFn::Sqshrn), "llvm.aarch64.neon.sqshrn.i32"),
-    (vrow(NeonFn::Uqshrn, IntShape::V8I8), "llvm.aarch64.neon.uqshrn.v8i8"),
-    (vrow(NeonFn::Uqshrn, IntShape::V4I16), "llvm.aarch64.neon.uqshrn.v4i16"),
-    (vrow(NeonFn::Uqshrn, IntShape::V2I32), "llvm.aarch64.neon.uqshrn.v2i32"),
-    (s32(NeonFn::Uqshrn), "llvm.aarch64.neon.uqshrn.i32"),
-    (vrow(NeonFn::Sqshrun, IntShape::V8I8), "llvm.aarch64.neon.sqshrun.v8i8"),
-    (vrow(NeonFn::Sqshrun, IntShape::V4I16), "llvm.aarch64.neon.sqshrun.v4i16"),
-    (vrow(NeonFn::Sqshrun, IntShape::V2I32), "llvm.aarch64.neon.sqshrun.v2i32"),
-    (vrow(NeonFn::Sqrshrn, IntShape::V8I8), "llvm.aarch64.neon.sqrshrn.v8i8"),
-    (vrow(NeonFn::Sqrshrn, IntShape::V4I16), "llvm.aarch64.neon.sqrshrn.v4i16"),
-    (vrow(NeonFn::Sqrshrn, IntShape::V2I32), "llvm.aarch64.neon.sqrshrn.v2i32"),
-    (vrow(NeonFn::Uqrshrn, IntShape::V8I8), "llvm.aarch64.neon.uqrshrn.v8i8"),
-    (vrow(NeonFn::Uqrshrn, IntShape::V4I16), "llvm.aarch64.neon.uqrshrn.v4i16"),
-    (vrow(NeonFn::Uqrshrn, IntShape::V2I32), "llvm.aarch64.neon.uqrshrn.v2i32"),
-    (vrow(NeonFn::Sqrshrun, IntShape::V8I8), "llvm.aarch64.neon.sqrshrun.v8i8"),
-    (vrow(NeonFn::Sqrshrun, IntShape::V4I16), "llvm.aarch64.neon.sqrshrun.v4i16"),
-    (vrow(NeonFn::Sqrshrun, IntShape::V2I32), "llvm.aarch64.neon.sqrshrun.v2i32"),
-    (vrow(NeonFn::Rshrn, IntShape::V8I8), "llvm.aarch64.neon.rshrn.v8i8"),
-    (vrow(NeonFn::Rshrn, IntShape::V4I16), "llvm.aarch64.neon.rshrn.v4i16"),
-    (vrow(NeonFn::Rshrn, IntShape::V2I32), "llvm.aarch64.neon.rshrn.v2i32"),
+static NAMES: [NeonRow; 87] = [
+    vrow(NeonFn::Tbl1, IntShape::V8I8, "llvm.aarch64.neon.tbl1.v8i8"),
+    vrow(NeonFn::Tbl1, IntShape::V16I8, "llvm.aarch64.neon.tbl1.v16i8"),
+    vrow(NeonFn::Tbx1, IntShape::V8I8, "llvm.aarch64.neon.tbx1.v8i8"),
+    vrow(NeonFn::Tbx1, IntShape::V16I8, "llvm.aarch64.neon.tbx1.v16i8"),
+    vrow(NeonFn::Tbl2, IntShape::V8I8, "llvm.aarch64.neon.tbl2.v8i8"),
+    vrow(NeonFn::Tbl2, IntShape::V16I8, "llvm.aarch64.neon.tbl2.v16i8"),
+    vrow(NeonFn::Tbx2, IntShape::V8I8, "llvm.aarch64.neon.tbx2.v8i8"),
+    vrow(NeonFn::Tbx2, IntShape::V16I8, "llvm.aarch64.neon.tbx2.v16i8"),
+    vrow(NeonFn::Tbl3, IntShape::V8I8, "llvm.aarch64.neon.tbl3.v8i8"),
+    vrow(NeonFn::Tbl3, IntShape::V16I8, "llvm.aarch64.neon.tbl3.v16i8"),
+    vrow(NeonFn::Tbx3, IntShape::V8I8, "llvm.aarch64.neon.tbx3.v8i8"),
+    vrow(NeonFn::Tbx3, IntShape::V16I8, "llvm.aarch64.neon.tbx3.v16i8"),
+    vrow(NeonFn::Tbl4, IntShape::V8I8, "llvm.aarch64.neon.tbl4.v8i8"),
+    vrow(NeonFn::Tbl4, IntShape::V16I8, "llvm.aarch64.neon.tbl4.v16i8"),
+    vrow(NeonFn::Tbx4, IntShape::V8I8, "llvm.aarch64.neon.tbx4.v8i8"),
+    vrow(NeonFn::Tbx4, IntShape::V16I8, "llvm.aarch64.neon.tbx4.v16i8"),
+    vrow(NeonFn::Ushl, IntShape::V8I8, "llvm.aarch64.neon.ushl.v8i8"),
+    vrow(NeonFn::Ushl, IntShape::V16I8, "llvm.aarch64.neon.ushl.v16i8"),
+    vrow(NeonFn::Ushl, IntShape::V4I16, "llvm.aarch64.neon.ushl.v4i16"),
+    vrow(NeonFn::Ushl, IntShape::V8I16, "llvm.aarch64.neon.ushl.v8i16"),
+    vrow(NeonFn::Ushl, IntShape::V2I32, "llvm.aarch64.neon.ushl.v2i32"),
+    vrow(NeonFn::Ushl, IntShape::V4I32, "llvm.aarch64.neon.ushl.v4i32"),
+    vrow(NeonFn::Ushl, IntShape::V1I64, "llvm.aarch64.neon.ushl.v1i64"),
+    vrow(NeonFn::Ushl, IntShape::V2I64, "llvm.aarch64.neon.ushl.v2i64"),
+    vrow(NeonFn::Sshl, IntShape::V8I8, "llvm.aarch64.neon.sshl.v8i8"),
+    vrow(NeonFn::Sshl, IntShape::V16I8, "llvm.aarch64.neon.sshl.v16i8"),
+    vrow(NeonFn::Sshl, IntShape::V4I16, "llvm.aarch64.neon.sshl.v4i16"),
+    vrow(NeonFn::Sshl, IntShape::V8I16, "llvm.aarch64.neon.sshl.v8i16"),
+    vrow(NeonFn::Sshl, IntShape::V2I32, "llvm.aarch64.neon.sshl.v2i32"),
+    vrow(NeonFn::Sshl, IntShape::V4I32, "llvm.aarch64.neon.sshl.v4i32"),
+    vrow(NeonFn::Sshl, IntShape::V1I64, "llvm.aarch64.neon.sshl.v1i64"),
+    vrow(NeonFn::Sshl, IntShape::V2I64, "llvm.aarch64.neon.sshl.v2i64"),
+    vrow(NeonFn::Umaxp, IntShape::V8I8, "llvm.aarch64.neon.umaxp.v8i8"),
+    vrow(NeonFn::Umaxp, IntShape::V16I8, "llvm.aarch64.neon.umaxp.v16i8"),
+    vrow(NeonFn::Umaxp, IntShape::V4I16, "llvm.aarch64.neon.umaxp.v4i16"),
+    vrow(NeonFn::Umaxp, IntShape::V8I16, "llvm.aarch64.neon.umaxp.v8i16"),
+    vrow(NeonFn::Umaxp, IntShape::V2I32, "llvm.aarch64.neon.umaxp.v2i32"),
+    vrow(NeonFn::Umaxp, IntShape::V4I32, "llvm.aarch64.neon.umaxp.v4i32"),
+    vrow(NeonFn::Uminp, IntShape::V8I8, "llvm.aarch64.neon.uminp.v8i8"),
+    vrow(NeonFn::Uminp, IntShape::V16I8, "llvm.aarch64.neon.uminp.v16i8"),
+    vrow(NeonFn::Uminp, IntShape::V4I16, "llvm.aarch64.neon.uminp.v4i16"),
+    vrow(NeonFn::Uminp, IntShape::V8I16, "llvm.aarch64.neon.uminp.v8i16"),
+    vrow(NeonFn::Uminp, IntShape::V2I32, "llvm.aarch64.neon.uminp.v2i32"),
+    vrow(NeonFn::Uminp, IntShape::V4I32, "llvm.aarch64.neon.uminp.v4i32"),
+    vrow(NeonFn::Smaxp, IntShape::V8I8, "llvm.aarch64.neon.smaxp.v8i8"),
+    vrow(NeonFn::Smaxp, IntShape::V16I8, "llvm.aarch64.neon.smaxp.v16i8"),
+    vrow(NeonFn::Smaxp, IntShape::V4I16, "llvm.aarch64.neon.smaxp.v4i16"),
+    vrow(NeonFn::Smaxp, IntShape::V8I16, "llvm.aarch64.neon.smaxp.v8i16"),
+    vrow(NeonFn::Smaxp, IntShape::V2I32, "llvm.aarch64.neon.smaxp.v2i32"),
+    vrow(NeonFn::Smaxp, IntShape::V4I32, "llvm.aarch64.neon.smaxp.v4i32"),
+    vrow(NeonFn::Sminp, IntShape::V8I8, "llvm.aarch64.neon.sminp.v8i8"),
+    vrow(NeonFn::Sminp, IntShape::V16I8, "llvm.aarch64.neon.sminp.v16i8"),
+    vrow(NeonFn::Sminp, IntShape::V4I16, "llvm.aarch64.neon.sminp.v4i16"),
+    vrow(NeonFn::Sminp, IntShape::V8I16, "llvm.aarch64.neon.sminp.v8i16"),
+    vrow(NeonFn::Sminp, IntShape::V2I32, "llvm.aarch64.neon.sminp.v2i32"),
+    vrow(NeonFn::Sminp, IntShape::V4I32, "llvm.aarch64.neon.sminp.v4i32"),
+    vrow(NeonFn::Sqdmulh, IntShape::V4I16, "llvm.aarch64.neon.sqdmulh.v4i16"),
+    vrow(NeonFn::Sqdmulh, IntShape::V8I16, "llvm.aarch64.neon.sqdmulh.v8i16"),
+    vrow(NeonFn::Sqdmulh, IntShape::V2I32, "llvm.aarch64.neon.sqdmulh.v2i32"),
+    vrow(NeonFn::Sqdmulh, IntShape::V4I32, "llvm.aarch64.neon.sqdmulh.v4i32"),
+    vrow(NeonFn::Sqrdmulh, IntShape::V4I16, "llvm.aarch64.neon.sqrdmulh.v4i16"),
+    vrow(NeonFn::Sqrdmulh, IntShape::V8I16, "llvm.aarch64.neon.sqrdmulh.v8i16"),
+    vrow(NeonFn::Sqrdmulh, IntShape::V2I32, "llvm.aarch64.neon.sqrdmulh.v2i32"),
+    vrow(NeonFn::Sqrdmulh, IntShape::V4I32, "llvm.aarch64.neon.sqrdmulh.v4i32"),
+    vrow(NeonFn::Sqshrn, IntShape::V8I8, "llvm.aarch64.neon.sqshrn.v8i8"),
+    vrow(NeonFn::Sqshrn, IntShape::V4I16, "llvm.aarch64.neon.sqshrn.v4i16"),
+    vrow(NeonFn::Sqshrn, IntShape::V2I32, "llvm.aarch64.neon.sqshrn.v2i32"),
+    s32(NeonFn::Sqshrn, "llvm.aarch64.neon.sqshrn.i32"),
+    vrow(NeonFn::Uqshrn, IntShape::V8I8, "llvm.aarch64.neon.uqshrn.v8i8"),
+    vrow(NeonFn::Uqshrn, IntShape::V4I16, "llvm.aarch64.neon.uqshrn.v4i16"),
+    vrow(NeonFn::Uqshrn, IntShape::V2I32, "llvm.aarch64.neon.uqshrn.v2i32"),
+    s32(NeonFn::Uqshrn, "llvm.aarch64.neon.uqshrn.i32"),
+    vrow(NeonFn::Sqshrun, IntShape::V8I8, "llvm.aarch64.neon.sqshrun.v8i8"),
+    vrow(NeonFn::Sqshrun, IntShape::V4I16, "llvm.aarch64.neon.sqshrun.v4i16"),
+    vrow(NeonFn::Sqshrun, IntShape::V2I32, "llvm.aarch64.neon.sqshrun.v2i32"),
+    vrow(NeonFn::Sqrshrn, IntShape::V8I8, "llvm.aarch64.neon.sqrshrn.v8i8"),
+    vrow(NeonFn::Sqrshrn, IntShape::V4I16, "llvm.aarch64.neon.sqrshrn.v4i16"),
+    vrow(NeonFn::Sqrshrn, IntShape::V2I32, "llvm.aarch64.neon.sqrshrn.v2i32"),
+    vrow(NeonFn::Uqrshrn, IntShape::V8I8, "llvm.aarch64.neon.uqrshrn.v8i8"),
+    vrow(NeonFn::Uqrshrn, IntShape::V4I16, "llvm.aarch64.neon.uqrshrn.v4i16"),
+    vrow(NeonFn::Uqrshrn, IntShape::V2I32, "llvm.aarch64.neon.uqrshrn.v2i32"),
+    vrow(NeonFn::Sqrshrun, IntShape::V8I8, "llvm.aarch64.neon.sqrshrun.v8i8"),
+    vrow(NeonFn::Sqrshrun, IntShape::V4I16, "llvm.aarch64.neon.sqrshrun.v4i16"),
+    vrow(NeonFn::Sqrshrun, IntShape::V2I32, "llvm.aarch64.neon.sqrshrun.v2i32"),
+    vrow(NeonFn::Rshrn, IntShape::V8I8, "llvm.aarch64.neon.rshrn.v8i8"),
+    vrow(NeonFn::Rshrn, IntShape::V4I16, "llvm.aarch64.neon.rshrn.v4i16"),
+    vrow(NeonFn::Rshrn, IntShape::V2I32, "llvm.aarch64.neon.rshrn.v2i32"),
 ];
 
 /// Every call of the set, in [`NAMES`]' order.
 pub fn all() -> impl Iterator<Item = NeonCall> {
-    NAMES.iter().map(|&(call, _)| call)
+    NAMES.iter().map(NeonCall)
 }
 
 /// The NEON integer intrinsic whose link name is exactly `link_name`, if any.
 pub fn named(link_name: &str) -> Option<NeonCall> {
-    NAMES.iter().find(|&&(_, name)| name == link_name).map(|&(call, _)| call)
+    all().find(|call| call.link_name() == link_name)
 }
 
 impl IntShape {
@@ -284,7 +288,7 @@ impl IntShape {
     pub fn ty(self) -> Ty {
         // Every shape is a power-of-two lane count of at most 128 bits, which LIR has
         // (`Ty::vector`: at most `VECTOR_BITS`).
-        Ty::vector(self.elem(), self.lanes()).expect("a NEON shape is an LIR vector")
+        Ty::vector(self.elem(), self.lanes()).unwrap_or(Ty::NONE)
     }
 }
 
@@ -350,17 +354,17 @@ pub fn shift_amount<A: Allocator + Clone, S: Sink<A>>(b: &Builder<A, S>, imm: Va
 
 impl NeonCall {
     pub fn func(self) -> NeonFn {
-        self.func
+        self.0.func
     }
 
     /// The result shape (vector or scalar `i32`).
     pub fn result_shape(self) -> NeonShape {
-        self.shape
+        self.0.shape
     }
 
     /// The vector result shape, or `None` for scalar `.i32` narrowing shifts.
     pub fn vec_shape(self) -> Option<IntShape> {
-        match self.shape {
+        match self.0.shape {
             NeonShape::Vec(s) => Some(s),
             NeonShape::ScalarI32 => None,
         }
@@ -368,14 +372,14 @@ impl NeonCall {
 
     /// Whether this intrinsic operates on a scalar `i64`/`u64` -> `i32`/`u32`.
     pub fn is_scalar(self) -> bool {
-        matches!(self.shape, NeonShape::ScalarI32)
+        matches!(self.0.shape, NeonShape::ScalarI32)
     }
 
     /// Maximum valid shift immediate (`1..=max`) if this call takes a trailing constant `i32`
     /// shift amount, or `None` for non-immediate NEON intrinsics.
     pub fn shift_imm_max(self) -> Option<u32> {
-        NarrowShiftKind::of(self.func)?;
-        Some(match self.shape {
+        NarrowShiftKind::of(self.0.func)?;
+        Some(match self.0.shape {
             NeonShape::Vec(s) => s.width(),
             NeonShape::ScalarI32 => 32,
         })
@@ -383,18 +387,17 @@ impl NeonCall {
 
     /// The `link_name` the library declares it by.
     pub fn link_name(self) -> &'static str {
-        // A `NeonCall` is made only from a row of `NAMES` (its fields are private).
-        NAMES.iter().find(|&&(call, _)| call == self).map(|&(_, name)| name).expect("every call is a row of `NAMES`")
+        self.0.name
     }
 
     /// The shapes of its vector operands, in order; the result is of [`NeonCall::result_shape`].
     /// Empty for scalar `.i32` calls.
     pub fn operands(self) -> &'static [IntShape] {
         use IntShape::*;
-        let NeonShape::Vec(shape) = self.shape else {
+        let NeonShape::Vec(shape) = self.0.shape else {
             return &[];
         };
-        match (self.func, shape) {
+        match (self.0.func, shape) {
             (NeonFn::Tbl1, V8I8) => &[V16I8, V8I8],
             (NeonFn::Tbl1, V16I8) => &[V16I8, V16I8],
             (NeonFn::Tbx1, V8I8) => &[V8I8, V16I8, V8I8],
@@ -412,43 +415,34 @@ impl NeonCall {
             (NeonFn::Tbx4, V8I8) => &[V8I8, V16I8, V16I8, V16I8, V16I8, V8I8],
             (NeonFn::Tbx4, V16I8) => &[V16I8, V16I8, V16I8, V16I8, V16I8, V16I8],
             (
-                NeonFn::Sqshrn
-                | NeonFn::Uqshrn
-                | NeonFn::Sqshrun
-                | NeonFn::Sqrshrn
-                | NeonFn::Uqrshrn
-                | NeonFn::Sqrshrun
-                | NeonFn::Rshrn,
-                V8I8,
-            ) => &[V8I16],
+                NeonFn::Tbl1 | NeonFn::Tbl2 | NeonFn::Tbl3 | NeonFn::Tbl4
+                | NeonFn::Tbx1 | NeonFn::Tbx2 | NeonFn::Tbx3 | NeonFn::Tbx4,
+                V4I16 | V8I16 | V2I32 | V4I32 | V1I64 | V2I64,
+            ) => &[],
             (
-                NeonFn::Sqshrn
-                | NeonFn::Uqshrn
-                | NeonFn::Sqshrun
-                | NeonFn::Sqrshrn
-                | NeonFn::Uqrshrn
-                | NeonFn::Sqrshrun
-                | NeonFn::Rshrn,
-                V4I16,
-            ) => &[V4I32],
+                NeonFn::Sqshrn | NeonFn::Uqshrn | NeonFn::Sqshrun | NeonFn::Sqrshrn
+                | NeonFn::Uqrshrn | NeonFn::Sqrshrun | NeonFn::Rshrn,
+                result,
+            ) => match result {
+                V8I8 => &[V8I16],
+                V4I16 => &[V4I32],
+                V2I32 => &[V2I64],
+                V16I8 | V8I16 | V4I32 | V1I64 | V2I64 => &[],
+            },
             (
-                NeonFn::Sqshrn
-                | NeonFn::Uqshrn
-                | NeonFn::Sqshrun
-                | NeonFn::Sqrshrn
-                | NeonFn::Uqrshrn
-                | NeonFn::Sqrshrun
-                | NeonFn::Rshrn,
-                V2I32,
-            ) => &[V2I64],
-            (_, V8I8) => &[V8I8, V8I8],
-            (_, V16I8) => &[V16I8, V16I8],
-            (_, V4I16) => &[V4I16, V4I16],
-            (_, V8I16) => &[V8I16, V8I16],
-            (_, V2I32) => &[V2I32, V2I32],
-            (_, V4I32) => &[V4I32, V4I32],
-            (_, V1I64) => &[V1I64, V1I64],
-            (_, V2I64) => &[V2I64, V2I64],
+                NeonFn::Ushl | NeonFn::Sshl | NeonFn::Umaxp | NeonFn::Uminp
+                | NeonFn::Smaxp | NeonFn::Sminp | NeonFn::Sqdmulh | NeonFn::Sqrdmulh,
+                result,
+            ) => match result {
+                V8I8 => &[V8I8, V8I8],
+                V16I8 => &[V16I8, V16I8],
+                V4I16 => &[V4I16, V4I16],
+                V8I16 => &[V8I16, V8I16],
+                V2I32 => &[V2I32, V2I32],
+                V4I32 => &[V4I32, V4I32],
+                V1I64 => &[V1I64, V1I64],
+                V2I64 => &[V2I64, V2I64],
+            },
         }
     }
 }
@@ -458,13 +452,13 @@ impl NeonCall {
 /// [`shift_amount`]): the result, an LIR vector or scalar of the call's shape. See the module doc
 /// for each function's rule.
 pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: NeonCall, ops: &[Value], imm: u32) -> Option<Value> {
-    if let Some(kind) = NarrowShiftKind::of(call.func) {
+    if let Some(kind) = NarrowShiftKind::of(call.0.func) {
         let &[a] = ops else { return None };
         let max = call.shift_imm_max()?;
         if imm < 1 || imm > max {
             return None;
         }
-        let (wide_ty, narrow_ty, narrow_width) = match call.shape {
+        let (wide_ty, narrow_ty, narrow_width) = match call.0.shape {
             NeonShape::ScalarI32 => (Ty::I64, Ty::I32, 32),
             NeonShape::Vec(narrow) => {
                 let &[wide] = call.operands() else { return None };
@@ -473,41 +467,41 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: Neon
         };
         return Some(narrow_shift_core(b, wide_ty, narrow_ty, narrow_width, kind, a, imm));
     }
-    let NeonShape::Vec(shape) = call.shape else {
+    let NeonShape::Vec(shape) = call.0.shape else {
         return None;
     };
-    match call.func {
+    match call.0.func {
         NeonFn::Tbl1 => {
             let &[table, index] = ops else { return None };
             Some(table_lookup(b, shape, table, index))
         }
         NeonFn::Tbx1 => {
             let &[default, table, index] = ops else { return None };
-            Some(table_lookup_ext_n(b, shape, default, &[table], index))
+            table_lookup_ext_n(b, shape, default, &[table], index)
         }
         NeonFn::Tbl2 => {
             let &[t0, t1, index] = ops else { return None };
-            Some(table_lookup_n(b, shape, &[t0, t1], index))
+            table_lookup_n(b, shape, &[t0, t1], index)
         }
         NeonFn::Tbx2 => {
             let &[default, t0, t1, index] = ops else { return None };
-            Some(table_lookup_ext_n(b, shape, default, &[t0, t1], index))
+            table_lookup_ext_n(b, shape, default, &[t0, t1], index)
         }
         NeonFn::Tbl3 => {
             let &[t0, t1, t2, index] = ops else { return None };
-            Some(table_lookup_n(b, shape, &[t0, t1, t2], index))
+            table_lookup_n(b, shape, &[t0, t1, t2], index)
         }
         NeonFn::Tbx3 => {
             let &[default, t0, t1, t2, index] = ops else { return None };
-            Some(table_lookup_ext_n(b, shape, default, &[t0, t1, t2], index))
+            table_lookup_ext_n(b, shape, default, &[t0, t1, t2], index)
         }
         NeonFn::Tbl4 => {
             let &[t0, t1, t2, t3, index] = ops else { return None };
-            Some(table_lookup_n(b, shape, &[t0, t1, t2, t3], index))
+            table_lookup_n(b, shape, &[t0, t1, t2, t3], index)
         }
         NeonFn::Tbx4 => {
             let &[default, t0, t1, t2, t3, index] = ops else { return None };
-            Some(table_lookup_ext_n(b, shape, default, &[t0, t1, t2, t3], index))
+            table_lookup_ext_n(b, shape, default, &[t0, t1, t2, t3], index)
         }
         NeonFn::Ushl => {
             let &[a, x] = ops else { return None };
@@ -519,27 +513,27 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: Neon
         }
         NeonFn::Umaxp => {
             let &[a, x] = ops else { return None };
-            Some(pairwise(b, shape, Op::Umax, a, x))
+            pairwise(b, shape, Op::Umax, a, x)
         }
         NeonFn::Uminp => {
             let &[a, x] = ops else { return None };
-            Some(pairwise(b, shape, Op::Umin, a, x))
+            pairwise(b, shape, Op::Umin, a, x)
         }
         NeonFn::Smaxp => {
             let &[a, x] = ops else { return None };
-            Some(pairwise(b, shape, Op::Smax, a, x))
+            pairwise(b, shape, Op::Smax, a, x)
         }
         NeonFn::Sminp => {
             let &[a, x] = ops else { return None };
-            Some(pairwise(b, shape, Op::Smin, a, x))
+            pairwise(b, shape, Op::Smin, a, x)
         }
         NeonFn::Sqdmulh => {
             let &[a, x] = ops else { return None };
-            Some(sqdmulh(b, shape, false, a, x))
+            sqdmulh(b, shape, false, a, x)
         }
         NeonFn::Sqrdmulh => {
             let &[a, x] = ops else { return None };
-            Some(sqdmulh(b, shape, true, a, x))
+            sqdmulh(b, shape, true, a, x)
         }
         NeonFn::Sqshrn | NeonFn::Uqshrn | NeonFn::Sqshrun | NeonFn::Sqrshrn
         | NeonFn::Uqrshrn | NeonFn::Sqrshrun | NeonFn::Rshrn => None,
@@ -554,18 +548,14 @@ const MOST_LANES: usize = 16;
 /// = operand2:operand1; Elem[result, e] = Max(Elem[concat, 2*e], Elem[concat, 2*e+1])`, the
 /// operands read unsigned or signed by the name; so the even lanes of the concatenation against
 /// the odd ones, each a `shuffle` (whose mask indexes `a`'s lanes, then `x`'s).
-fn pairwise<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, op: Op, a: Value, x: Value) -> Value {
-    let n = shape.lanes() as usize;
-    let mut even = [0u32; MOST_LANES];
-    let mut odd = [0u32; MOST_LANES];
-    for e in 0..n {
-        even[e] = 2 * e as u32;
-        odd[e] = 2 * e as u32 + 1;
-    }
+fn pairwise<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, op: Op, a: Value, x: Value) -> Option<Value> {
+    const EVEN: [u32; MOST_LANES] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
+    const ODD: [u32; MOST_LANES] = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31];
+    let Ok(n) = usize::try_from(shape.lanes()) else { return None };
     let ty = shape.ty();
-    let first = b.shuffle(ty, a, x, &even[..n]);
-    let second = b.shuffle(ty, a, x, &odd[..n]);
-    b.binary(op, Flags::NONE, first, second)
+    let first = b.shuffle(ty, a, x, EVEN.get(..n)?);
+    let second = b.shuffle(ty, a, x, ODD.get(..n)?);
+    Some(b.binary(op, Flags::NONE, first, second))
 }
 
 /// `tbl1`: `table` a `<16 x i8>`, `index` of `shape` (`V8I8` or `V16I8`, the rows of [`NAMES`]).
@@ -590,16 +580,20 @@ fn table_lookup<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: 
 /// (`V8I8` or `V16I8`). Because `16 * k <= 48 <= 256 - 16`, for every `u8` index and `k in 0..4`,
 /// `index.wrapping_sub(16 * k) < 16` iff `16 * k <= index < 16 * (k + 1)`, so OR-ing each slice's
 /// `Swizzle` result is bit-exact across all 256 byte indices (yielding 0 for `index >= 16 * N`).
-fn table_lookup_n<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, tables: &[Value], index: Value) -> Value {
-    let mut acc = table_lookup(b, shape, tables[0], index);
-    for (k, &table) in tables.iter().enumerate().skip(1) {
-        let off_lane = b.iconst(Ty::I8, (k * 16) as u128);
+fn table_lookup_n<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, tables: &[Value], index: Value) -> Option<Value> {
+    let (&first, rest) = tables.split_first()?;
+    if rest.len() > 3 {
+        return None;
+    }
+    let mut acc = table_lookup(b, shape, first, index);
+    for (&table, offset) in rest.iter().zip([16u128, 32, 48]) {
+        let off_lane = b.iconst(Ty::I8, offset);
         let off = b.convert(Op::Splat, Flags::NONE, shape.ty(), off_lane);
         let shifted = b.binary(Op::Sub, Flags::NONE, index, off);
         let part = table_lookup(b, shape, table, shifted);
         acc = b.binary(Op::Or, Flags::NONE, acc, part);
     }
-    acc
+    Some(acc)
 }
 
 /// `tbx1..=tbx4`: `default` and `index` of `shape` (`V8I8` or `V16I8`), `tables` (`1..=4`)
@@ -611,12 +605,13 @@ fn table_lookup_ext_n<A: Allocator + Clone, S: Sink<A>>(
     default: Value,
     tables: &[Value],
     index: Value,
-) -> Value {
-    let looked = table_lookup_n(b, shape, tables, index);
-    let limit_lane = b.iconst(Ty::I8, (tables.len() * 16) as u128);
+) -> Option<Value> {
+    let looked = table_lookup_n(b, shape, tables, index)?;
+    let Ok(count) = u8::try_from(tables.len()) else { return None };
+    let limit_lane = b.iconst(Ty::I8, u128::from(count) * 16);
     let limit = b.convert(Op::Splat, Flags::NONE, shape.ty(), limit_lane);
     let in_range = b.icmp(IntCond::Ult, index, limit);
-    b.select(Flags::NONE, in_range, looked, default)
+    Some(b.select(Flags::NONE, in_range, looked, default))
 }
 
 /// `ushl` (`signed` false) or `sshl` (`signed` true) of `a` by `by`, both of `shape`.
@@ -675,11 +670,11 @@ fn sqdmulh<A: Allocator + Clone, S: Sink<A>>(
     rounding: bool,
     a: Value,
     x: Value,
-) -> Value {
+) -> Option<Value> {
     let width = shape.width();
     let wide_elem = if shape.elem() == Scalar::I16 { Scalar::I32 } else { Scalar::I64 };
     let wide_lane = Ty::scalar(wide_elem);
-    let wide_ty = Ty::vector(wide_elem, shape.lanes()).expect("doubled NEON lane width fits LIR vector");
+    let wide_ty = Ty::vector(wide_elem, shape.lanes())?;
     let splat_w = |b: &mut Builder<A, S>, bits: u128| {
         let c = b.iconst(wide_lane, bits);
         b.convert(Op::Splat, Flags::NONE, wide_ty, c)
@@ -695,7 +690,7 @@ fn sqdmulh<A: Allocator + Clone, S: Sink<A>>(
     let shifted = b.binary(Op::Ashr, Flags::NONE, prod, sh);
     let max_val = splat_w(b, (1u128 << (width - 1)) - 1);
     let sat = b.binary(Op::Smin, Flags::NONE, shifted, max_val);
-    b.convert(Op::Trunc, Flags::NONE, shape.ty(), sat)
+    Some(b.convert(Op::Trunc, Flags::NONE, shape.ty(), sat))
 }
 
 /// Semantics of a NEON narrowing right shift (`sqshrn`, `uqshrn`, `sqshrun`, `sqrshrn`,
@@ -751,7 +746,6 @@ fn narrow_shift_core<A: Allocator + Clone, S: Sink<A>>(
     a: Value,
     shift: u32,
 ) -> Value {
-    debug_assert!((1..=narrow_width).contains(&shift));
     let lane_ty = wide_ty.lane();
     let konst = |b: &mut Builder<A, S>, bits: u128| {
         let c = b.iconst(lane_ty, bits);

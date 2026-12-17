@@ -84,7 +84,8 @@ pub fn type_id_hash(t: PTy, ground: PTys<'_>, scratch: Alloc<'_>) -> Result<u128
 /// stop after the instance names. Never a table index: two tables give one digest for one
 /// structure (rule 25). The one identity form of [`instance_key`] and [`type_id_hash`].
 fn write_trees(h: &mut Hasher, top: &[PTy], ground: PTys<'_>, scratch: Alloc<'_>) -> Result<(), BuildError> {
-    h.update(&(top.len() as u64).to_le_bytes());
+    let count = u64::try_from(top.len()).map_err(|_| BuildError::Malformed { what: "too many ground types" })?;
+    h.update(&count.to_le_bytes());
     let mut digests = Digests::new_in(scratch);
     for &t in top {
         let d = digests.of(t, ground)?;
@@ -110,8 +111,7 @@ struct OpenNode {
 /// type's id (0 empty, else row + 1; a power of two long, at most half full), and the walk's
 /// stacks. All in the caller's scratch allocator; none outlives the call.
 struct Digests<'s> {
-    memo: Vec<(PTy, [u8; 32]), Alloc<'s>>,
-    slots: Vec<u32, Alloc<'s>>,
+    memo: PtyMap<[u8; 32], Alloc<'s>>,
     open: Vec<OpenNode, Alloc<'s>>,
     kids: Vec<PTy, Alloc<'s>>,
     done: Vec<[u8; 32], Alloc<'s>>,
@@ -123,8 +123,7 @@ struct Digests<'s> {
 impl<'s> Digests<'s> {
     fn new_in(scratch: Alloc<'s>) -> Digests<'s> {
         Digests {
-            memo: Vec::new_in(scratch),
-            slots: Vec::new_in(scratch),
+            memo: PtyMap::new_in(scratch),
             open: Vec::new_in(scratch),
             kids: Vec::new_in(scratch),
             done: Vec::new_in(scratch),
@@ -133,52 +132,10 @@ impl<'s> Digests<'s> {
         }
     }
 
-    fn slot(t: PTy, len: usize) -> usize {
-        let h = u64::from(t.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        ((h ^ (h >> 31)) as usize) & (len - 1)
-    }
-
-    fn get(&self, t: PTy) -> Option<[u8; 32]> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let mask = self.slots.len() - 1;
-        let mut at = Digests::slot(t, self.slots.len());
-        loop {
-            match self.slots[at] {
-                0 => return None,
-                n if self.memo[n as usize - 1].0 == t => return Some(self.memo[n as usize - 1].1),
-                _ => at = (at + 1) & mask,
-            }
-        }
-    }
-
-    fn put(&mut self, t: PTy, d: [u8; 32]) {
-        if (self.memo.len() + 1) * 2 > self.slots.len() {
-            let len = (self.slots.len() * 2).max(16);
-            self.slots.clear();
-            self.slots.resize(len, 0);
-            for row in 0..self.memo.len() {
-                let mut at = Digests::slot(self.memo[row].0, len);
-                while self.slots[at] != 0 {
-                    at = (at + 1) & (len - 1);
-                }
-                self.slots[at] = row as u32 + 1;
-            }
-        }
-        let mask = self.slots.len() - 1;
-        let mut at = Digests::slot(t, self.slots.len());
-        while self.slots[at] != 0 {
-            at = (at + 1) & mask;
-        }
-        self.slots[at] = self.memo.len() as u32 + 1;
-        self.memo.push((t, d));
-    }
-
     /// `t`'s digest: post-order, children in order, by a stack of open nodes (no recursion);
     /// a type met again is its memo.
     fn of(&mut self, t: PTy, ground: PTys<'_>) -> Result<[u8; 32], BuildError> {
-        if let Some(d) = self.get(t) {
+        if let Some(d) = self.memo.get(t) {
             return Ok(d);
         }
         self.open_node(t, ground)?;
@@ -193,7 +150,7 @@ impl<'s> Digests<'s> {
                 if child.0 >= o.ty.0 {
                     return Err(BuildError::Malformed { what: "a child after its parent" });
                 }
-                match self.get(child) {
+                match self.memo.get(child) {
                     Some(d) => self.done.push(d),
                     None => self.open_node(child, ground)?,
                 }
@@ -220,7 +177,7 @@ impl<'s> Digests<'s> {
             {
                 self.hashed += 1;
             }
-            self.put(o.ty, d);
+            self.memo.set(o.ty, d);
             self.kids.truncate(o.kids_at);
             self.done.truncate(o.done_at);
             self.open.pop();
@@ -674,7 +631,9 @@ pub fn witness_body_instance(
     let owner_fn = ground.intern(PNode::FnDef(owner, erased_args)).map_err(full)?;
     let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
     let mut encoded_bounds = [PTy(0); crate::vtable::MAX_WITNESS_BOUNDS];
-    for (idx, b) in bounds.iter().enumerate() {
+    let encoded = encoded_bounds.get_mut(..bounds.len())
+        .ok_or(BuildError::Malformed { what: "too many poly-witness bounds" })?;
+    for (slot, b) in encoded.iter_mut().zip(bounds) {
         let param_val = ground
             .intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(b.param_index) })
             .map_err(full)?;
@@ -682,9 +641,9 @@ pub fn witness_body_instance(
         let ex_list = ground.intern_list(&[principal_ex]).map_err(full)?;
         let dyn_ty = ground.intern(PNode::Dynamic(ex_list)).map_err(full)?;
         let pair_list = ground.intern_list(&[param_val, dyn_ty]).map_err(full)?;
-        encoded_bounds[idx] = ground.intern(PNode::Tuple(pair_list)).map_err(full)?;
+        *slot = ground.intern(PNode::Tuple(pair_list)).map_err(full)?;
     }
-    let bounds_list = ground.intern_list(&encoded_bounds[..bounds.len()]).map_err(full)?;
+    let bounds_list = ground.intern_list(encoded).map_err(full)?;
     let bounds_tuple = ground.intern(PNode::Tuple(bounds_list)).map_err(full)?;
     let args = ground.intern_list(&[owner_fn, bounds_tuple]).map_err(full)?;
     Ok(Instance { item: WITNESS_BODY_ITEM, args })
@@ -708,7 +667,7 @@ pub fn witness_body_of(instance: Instance, ground: PTys<'_>) -> Option<WitnessBo
         principal: ItemKey(0),
         args: List::EMPTY,
     }; crate::vtable::MAX_WITNESS_BOUNDS];
-    for (idx, &entry_ty) in entries.iter().enumerate() {
+    for (slot, &entry_ty) in bounds.iter_mut().zip(entries) {
         let PNode::Tuple(pair_list) = ground.node(entry_ty).ok()? else { return None };
         let &[param_ty, dyn_ty] = ground.list(pair_list).ok()? else { return None };
         let PNode::ConstValue { ty, bits } = ground.node(param_ty).ok()? else { return None };
@@ -718,13 +677,13 @@ pub fn witness_body_of(instance: Instance, ground: PTys<'_>) -> Option<WitnessBo
         let PNode::Dynamic(ex_list) = ground.node(dyn_ty).ok()? else { return None };
         let &[ex_ty] = ground.list(ex_list).ok()? else { return None };
         let PNode::ExTrait(principal, args) = ground.node(ex_ty).ok()? else { return None };
-        bounds[idx] = crate::vtable::PolyWitnessBound { param_index, principal, args };
+        *slot = crate::vtable::PolyWitnessBound { param_index, principal, args };
     }
     Some(WitnessBodyTarget {
         owner,
         erased_args,
         bounds,
-        bound_count: entries.len() as u8,
+        bound_count: u8::try_from(entries.len()).ok()?,
     })
 }
 
@@ -980,13 +939,6 @@ enum Settle<'f, 'b> {
     Written(&'f BodyView<'b>),
 }
 
-/// Fibonacci multiplicative hash slot for a `u32` type index in a power-of-two table.
-#[inline]
-fn u32_slot(id: u32, len: usize) -> usize {
-    let h = u64::from(id).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    ((h ^ (h >> 31)) as usize) & (len - 1)
-}
-
 /// Sparse open-addressing map keyed by [`PTy`], in caller-named allocator `A`.
 ///
 /// Memory and lookup time scale with the number of inserted types (`O(|entries|)`) rather than
@@ -995,7 +947,7 @@ fn u32_slot(id: u32, len: usize) -> usize {
 pub(crate) struct PtyMap<V, A: Allocator> {
     entries: Vec<(PTy, V), A>,
     /// Power-of-two hash table holding `entry_index + 1` (`0` = empty); empty while small.
-    slots: Vec<u32, A>,
+    slots: IndexSlots<A>,
 }
 
 const MAP_LINEAR_LIMIT: usize = 8;
@@ -1005,7 +957,7 @@ impl<V, A: Allocator> PtyMap<V, A> {
     where
         A: Clone,
     {
-        Self { entries: Vec::new_in(alloc.clone()), slots: Vec::new_in(alloc) }
+        Self { entries: Vec::new_in(alloc.clone()), slots: IndexSlots::new_in(alloc) }
     }
 
     #[inline]
@@ -1018,89 +970,38 @@ impl<V, A: Allocator> PtyMap<V, A> {
     where
         V: Copy,
     {
-        if self.slots.is_empty() {
-            for &(k, v) in self.entries.iter() {
-                if k == key {
-                    return Some(v);
-                }
-            }
-            return None;
-        }
-        let mask = self.slots.len() - 1;
-        let mut at = u32_slot(key.0, self.slots.len());
-        loop {
-            match self.slots[at] {
-                0 => return None,
-                n if self.entries[n as usize - 1].0 == key => return Some(self.entries[n as usize - 1].1),
-                _ => at = (at + 1) & mask,
-            }
-        }
+        let index = self.slots.find_by(&self.entries, u64::from(key.0), |&(k, _)| k == key)?;
+        Some(self.entries.get(index)?.1)
     }
 
     #[inline]
     pub(crate) fn set(&mut self, key: PTy, value: V) {
-        if self.slots.is_empty() {
-            for (k, v) in self.entries.iter_mut() {
-                if *k == key {
-                    *v = value;
-                    return;
-                }
-            }
-            if self.entries.len() < MAP_LINEAR_LIMIT {
-                self.entries.push((key, value));
-                return;
-            }
-            self.rehash(32);
+        let hash = u64::from(key.0);
+        if let Some(entry) = self.slots.find_by(&self.entries, hash, |entry| entry.0 == key)
+            .and_then(|index| self.entries.get_mut(index))
+        {
+            entry.1 = value;
+            return;
         }
-        let mask = self.slots.len() - 1;
-        let mut at = u32_slot(key.0, self.slots.len());
-        loop {
-            match self.slots[at] {
-                0 => break,
-                n if self.entries[n as usize - 1].0 == key => {
-                    self.entries[n as usize - 1].1 = value;
-                    return;
-                }
-                _ => at = (at + 1) & mask,
-            }
-        }
-        if (self.entries.len() + 1) * 2 > self.slots.len() {
-            self.rehash(self.slots.len() * 2);
-            let mask = self.slots.len() - 1;
-            at = u32_slot(key.0, self.slots.len());
-            while self.slots[at] != 0 {
-                at = (at + 1) & mask;
-            }
-        }
-        self.slots[at] = self.entries.len() as u32 + 1;
+        let index = self.entries.len();
         self.entries.push((key, value));
-    }
-
-    fn rehash(&mut self, len: usize) {
-        self.slots.clear();
-        self.slots.resize(len, 0);
-        let mask = len - 1;
-        for row in 0..self.entries.len() {
-            let mut at = u32_slot(self.entries[row].0.0, len);
-            while self.slots[at] != 0 {
-                at = (at + 1) & mask;
-            }
-            self.slots[at] = row as u32 + 1;
-        }
+        self.slots.record_push(&self.entries, index, hash, |(k, _)| u64::from(k.0));
     }
 }
 
 #[inline]
 fn hash_slot(hash: u64, len: usize) -> usize {
     let mixed = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    ((mixed ^ (mixed >> 31)) as usize) & (len - 1)
+    let mask = len - 1;
+    usize::try_from((mixed ^ (mixed >> 31)) & (mask as u64)).unwrap_or(0)
 }
 
 #[inline]
 #[blaze::max_complexity(O(1))]
 pub(crate) fn hash_item_key(key: ItemKey) -> u64 {
-    let lo = key.0 as u64;
-    let hi = (key.0 >> 64) as u64;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = key.0.to_le_bytes();
+    let lo = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let hi = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
     lo ^ hi.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
@@ -1154,7 +1055,7 @@ impl<A: Allocator> IndexSlots<A> {
         let mask = self.slots.len() - 1;
         let mut at = hash_slot(hash, self.slots.len());
         loop {
-            match self.slots[at] {
+            match *self.slots.get(at)? {
                 0 => return None,
                 n => {
                     let idx = n as usize - 1;
@@ -1175,8 +1076,9 @@ impl<A: Allocator> IndexSlots<A> {
         hash: u64,
         hash_of: impl FnMut(&T) -> u64,
     ) {
-        debug_assert!(new_index < items.len());
-        if items.len() >= u32::MAX as usize {
+        // Beyond the largest representable power-of-two table, search rows directly.
+        let max_slots = 1usize << (usize::BITS - 4);
+        if new_index >= items.len() || items.len() >= u32::MAX as usize || items.len() > max_slots / 2 {
             self.slots.clear();
             return;
         }
@@ -1193,24 +1095,30 @@ impl<A: Allocator> IndexSlots<A> {
             self.rehash(items, cap, hash_of);
             return;
         }
+        match u32::try_from(new_index + 1) {
+            Ok(row) => self.insert(hash, row),
+            Err(_) => self.clear(),
+        }
+    }
+
+    fn insert(&mut self, hash: u64, row: u32) {
         let mask = self.slots.len() - 1;
         let mut at = hash_slot(hash, self.slots.len());
-        while self.slots[at] != 0 {
+        while let Some(slot) = self.slots.get_mut(at) {
+            if *slot == 0 {
+                *slot = row;
+                return;
+            }
             at = (at + 1) & mask;
         }
-        self.slots[at] = new_index as u32 + 1;
+        self.clear();
     }
 
     fn rehash<T>(&mut self, items: &[T], len: usize, mut hash_of: impl FnMut(&T) -> u64) {
         self.slots.clear();
         self.slots.resize(len, 0);
-        let mask = len - 1;
-        for (idx, item) in items.iter().enumerate() {
-            let mut at = hash_slot(hash_of(item), len);
-            while self.slots[at] != 0 {
-                at = (at + 1) & mask;
-            }
-            self.slots[at] = idx as u32 + 1;
+        for (row, item) in (1..=u32::MAX).zip(items) {
+            self.insert(hash_of(item), row);
         }
     }
 }
@@ -1223,14 +1131,12 @@ pub(crate) struct SparseReach<'s> {
     stack: Vec<u32, Alloc<'s>>,
     children: Vec<PTy, Alloc<'s>>,
     /// Open-addressing set over `out` (`0` = empty, else `out_index + 1`); empty while small.
-    slots: Vec<u32, Alloc<'s>>,
+    slots: IndexSlots<Alloc<'s>>,
 }
-
-const REACH_LINEAR_LIMIT: usize = 16;
 
 impl<'s> SparseReach<'s> {
     pub(crate) fn new_in(scratch: Alloc<'s>) -> Self {
-        Self { stack: Vec::new_in(scratch), children: Vec::new_in(scratch), slots: Vec::new_in(scratch) }
+        Self { stack: Vec::new_in(scratch), children: Vec::new_in(scratch), slots: IndexSlots::new_in(scratch) }
     }
 
     /// Collects every node index in `from` reachable from `root` (including `root`) into `out`,
@@ -1259,7 +1165,7 @@ impl<'s> SparseReach<'s> {
             return Ok(());
         }
         for i in 0..self.children.len() {
-            let child = self.children[i];
+            let child = *self.children.get(i).ok_or(BuildError::Malformed { what: past_err })?;
             if child.0 >= root.0 {
                 return Err(BuildError::Malformed { what: "a child after its parent" });
             }
@@ -1273,7 +1179,7 @@ impl<'s> SparseReach<'s> {
             self.children.clear();
             each_child(from, node, &mut self.children)?;
             for i in 0..self.children.len() {
-                let child = self.children[i];
+                let child = *self.children.get(i).ok_or(BuildError::Malformed { what: past_err })?;
                 if child.0 >= cur {
                     return Err(BuildError::Malformed { what: "a child after its parent" });
                 }
@@ -1286,50 +1192,13 @@ impl<'s> SparseReach<'s> {
 
     #[inline]
     fn push_unique(&mut self, id: u32, out: &mut Vec<u32, Alloc<'_>>) {
-        if self.slots.is_empty() {
-            if out.iter().any(|&x| x == id) {
-                return;
-            }
-            if out.len() < REACH_LINEAR_LIMIT {
-                out.push(id);
-                self.stack.push(id);
-                return;
-            }
-            self.rehash(64, out);
+        if self.slots.find_by(out, u64::from(id), |&x| x == id).is_some() {
+            return;
         }
-        let mask = self.slots.len() - 1;
-        let mut at = u32_slot(id, self.slots.len());
-        loop {
-            match self.slots[at] {
-                0 => break,
-                n if out[n as usize - 1] == id => return,
-                _ => at = (at + 1) & mask,
-            }
-        }
-        if (out.len() + 1) * 2 > self.slots.len() {
-            self.rehash(self.slots.len() * 2, out);
-            let mask = self.slots.len() - 1;
-            at = u32_slot(id, self.slots.len());
-            while self.slots[at] != 0 {
-                at = (at + 1) & mask;
-            }
-        }
-        self.slots[at] = out.len() as u32 + 1;
+        let index = out.len();
         out.push(id);
         self.stack.push(id);
-    }
-
-    fn rehash(&mut self, len: usize, out: &[u32]) {
-        self.slots.clear();
-        self.slots.resize(len, 0);
-        let mask = len - 1;
-        for (row, &id) in out.iter().enumerate() {
-            let mut at = u32_slot(id, len);
-            while self.slots[at] != 0 {
-                at = (at + 1) & mask;
-            }
-            self.slots[at] = row as u32 + 1;
-        }
+        self.slots.record_push(out, index, u64::from(id), |&x| u64::from(x));
     }
 }
 
@@ -1351,7 +1220,7 @@ fn map_list_sparse(
     let malformed = |_| BuildError::Malformed { what: "a type index past its table" };
     list.clear();
     for &t in from.list(l).map_err(malformed)? {
-        list.push(mapped[reach_index(reached, t)?]);
+        list.push(*mapped.get(reach_index(reached, t)?).ok_or(BuildError::Malformed { what: "unmapped list element" })?);
     }
     ground.intern_list(list).map_err(|_| BuildError::Malformed { what: "the ground table is full" })
 }
@@ -1385,19 +1254,21 @@ fn map_tree(
         "a type index past its table",
     )?;
     let mut mapped: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(reached.len(), scratch);
-    mapped.resize(reached.len(), PTy(u32::MAX));
     let mut list: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    for (idx, &at) in reached.iter().enumerate() {
+    for &at in reached.iter() {
         let raw_node = from.node(PTy(at)).map_err(malformed)?;
         if let PNode::Record(s, _) = raw_node {
             if let Some(names) = from.record_names(s) {
                 ground.register_record_schema(s, names).map_err(full)?;
             }
         }
-        let m = |t: PTy| -> Result<PTy, BuildError> { Ok(mapped[reach_index(&reached, t)?]) };
+        let m = |t: PTy| -> Result<PTy, BuildError> {
+            mapped.get(reach_index(&reached, t)?).copied()
+                .ok_or(BuildError::Malformed { what: "a child after its parent" })
+        };
         let node = match raw_node {
             PNode::Param(i) | PNode::ConstParam(i) => {
-                mapped[idx] = *args.get(i as usize).ok_or(BuildError::UnsupportedSig { what: "a generic parameter with no argument" })?;
+                mapped.push(*args.get(i as usize).ok_or(BuildError::UnsupportedSig { what: "a generic parameter with no argument" })?);
                 continue;
             }
             PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: m(ty)?, bits },
@@ -1437,7 +1308,7 @@ fn map_tree(
                         what: "a future named by an expression that is neither an async block nor an async closure of its body",
                     })?;
                     let params = ground.intern_list(args).map_err(full)?;
-                    mapped[idx] = crate::coroutine_identity(ground, body.owner, ordinal, params)?;
+                    mapped.push(crate::coroutine_identity(ground, body.owner, ordinal, params)?);
                     continue;
                 }
             },
@@ -1461,7 +1332,7 @@ fn map_tree(
                             *t = crate::normalize::normalize_ground(ground, *t, facts, scratch)?;
                         }
                     }
-                    mapped[idx] = facts.opaque_hidden(key, &list, ground)?;
+                    mapped.push(facts.opaque_hidden(key, &list, ground)?);
                     continue;
                 }
                 Settle::Written(_) => PNode::Opaque(key, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
@@ -1490,7 +1361,7 @@ fn map_tree(
                 },
             }),
         };
-        mapped[idx] = ground.intern(node).map_err(full)?;
+        mapped.push(ground.intern(node).map_err(full)?);
     }
     let top_mapped = *mapped.last().ok_or(BuildError::Malformed { what: "a type index past its table" })?;
     if let (true, Settle::Instance { facts, .. }) = (projections, settle) {

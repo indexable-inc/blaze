@@ -146,7 +146,9 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                             Variants::Multiple { tag, .. } => layouts.variant_of_tag(id, check.fill(tag.prim.bits())),
                         };
                         // No variant: an empty enum, or a direct tag no discriminant equals.
-                        let Some(variant) = v.and_then(|v| adt.variants.get(v as usize)) else { return Ok(false) };
+                        let Some(index) = v else { return Ok(false) };
+                        let index = usize::try_from(index).map_err(|_| refuse(Refusal::Malformed("variant index exceeds usize")))?;
+                        let Some(variant) = adt.variants.get(index) else { return Ok(false) };
                         Some(variant.fields)
                     }
                 }
@@ -186,7 +188,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
         parts.clear();
         layouts.field_types(t, cx, &mut parts)?;
         let fields = match held {
-            None => &parts[..],
+            None => parts.as_slice(),
             Some(r) => crate::checked_lookup::list(&parts, r).ok_or(refuse(Refusal::Malformed("a variant's fields past their column")))?,
         };
         todo.extend_from_slice(fields);

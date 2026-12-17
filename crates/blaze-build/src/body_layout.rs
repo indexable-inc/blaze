@@ -323,7 +323,7 @@ impl Names for DirectoryNames {
             Outside::Tls(_) | Outside::TlsDesc | Outside::TlsGetter => return None,
         };
         let mut key = [0; 32];
-        key[..4].copy_from_slice(&place.to_le_bytes());
+        key.get_mut(..4)?.copy_from_slice(&place.to_le_bytes());
         Some(Named::Symbol(Symbol(key)))
     }
 
@@ -599,10 +599,13 @@ struct DirectHints<'b, A: Allocator> {
 
 pub(super) fn mark_array_ty<A: Allocator>(bits: &mut blaze_own::Vec<u64, A>, ty: AirTy) {
     let word = ty.index() / 64;
-    if word >= bits.len() {
-        bits.resize(word + 1, 0);
+    let mask = 1u64 << (ty.0 % 64);
+    if let Some(slot) = bits.get_mut(word) {
+        *slot |= mask;
+    } else {
+        bits.resize(word, 0);
+        bits.push(mask);
     }
-    bits[word] |= 1u64 << (ty.0 % 64);
 }
 
 impl<A: Allocator + Copy> DirectHints<'_, A> {
@@ -793,7 +796,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn has_outline(&self) -> bool {
-        self.entry.is_some_and(|entry| entry.item == crate::MONO_OUTLINE_ITEM)
+        self.entry.map_or(false, |entry| entry.item == crate::MONO_OUTLINE_ITEM)
             || self.callees.iter().any(|target| {
                 matches!(target, CalleeTarget::Direct(instance) if instance.item == crate::MONO_OUTLINE_ITEM)
             })
@@ -1400,7 +1403,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
 
     fn is_array_literal(&self, ty: AirTy) -> bool {
         self.array_literal_tys.get(ty.index() / 64)
-            .is_some_and(|bits| bits & (1u64 << (ty.0 % 64)) != 0)
+            .map_or(false, |bits| bits & (1u64 << (ty.0 % 64)) != 0)
     }
 
     /// Index the declaration order used by Layouts::parts without grounding siblings.
@@ -1652,8 +1655,9 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 let bytes = if target == Target::X86Pshufb128 { 16 } else { 32 };
                 let vector = Ty::vector(blaze_lir::Scalar::I8, bytes)
                     .ok_or_else(|| refuse("a pshufb vector width"))?;
-                let a = self.load_target_vector(builder, args[0], vector)?;
-                let b = self.load_target_vector(builder, args[1], vector)?;
+                let &[left, right] = args else { return Err(refuse("pshufb operand count")); };
+                let a = self.load_target_vector(builder, left, vector)?;
+                let b = self.load_target_vector(builder, right, vector)?;
                 let value = target::build_x86_pshufb(builder, target, vector, a, b);
                 self.store_target_vector(builder, result_ty()?, value)?
             }
@@ -1668,31 +1672,33 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                     &[] | &[_, _, _, _, ..] => Err(refuse("unsupported float intrinsic arity")),
                 };
                 let mut operands = [Ssa(0); 3];
+                let operands = operands.get_mut(..args.len()).ok_or_else(|| refuse("float intrinsic operand count"))?;
                 if let Some(lanes) = call.shape.lanes() {
                     let stride = call.shape.stride();
-                    let bytes = lanes * stride;
+                    let bytes = lanes.checked_mul(stride).ok_or_else(|| refuse("float vector size"))?;
+                    let stride_align = u8::try_from(stride.trailing_zeros()).map_err(|_| refuse("float lane alignment"))?;
                     let mut addresses = [(Ssa(0), 0); 3];
                     for (&arg, address) in args.iter().zip(&mut addresses) {
                         *address = self.target_place(arg, bytes)?;
                     }
                     let (dest, align) = self.target_temp(builder, result_ty()?, bytes)?;
                     for lane in 0..lanes {
-                        let offset = (lane * stride) as i32;
-                        for (&(addr, align), value) in addresses[..args.len()].iter().zip(&mut operands) {
-                            *value = builder.load(elem, Flags::NONE, addr, offset, MemAttrs::aligned(align.min(stride.trailing_zeros() as u8)));
+                        let offset = i32::try_from(lane * stride).map_err(|_| refuse("float lane offset"))?;
+                        for (&(addr, align), value) in addresses.iter().zip(operands.iter_mut()) {
+                            *value = builder.load(elem, Flags::NONE, addr, offset, MemAttrs::aligned(align.min(stride_align)));
                         }
-                        let value = emit(builder, &operands[..args.len()])?;
-                        builder.store(Flags::NONE, value, dest, offset, MemAttrs::aligned(align.min(stride.trailing_zeros() as u8)));
+                        let value = emit(builder, operands)?;
+                        builder.store(Flags::NONE, value, dest, offset, MemAttrs::aligned(align.min(stride_align)));
                     }
                     IntrinsicValue::At(dest)
                 } else {
-                    for (i, operand) in operands[..args.len()].iter_mut().enumerate() {
+                    for (i, operand) in operands.iter_mut().enumerate() {
                         *operand = scalar(i)?;
                         if builder.ty(*operand) != elem {
                             return Err(refuse("a target float intrinsic operand type"));
                         }
                     }
-                    IntrinsicValue::Scalar(emit(builder, &operands[..args.len()])?)
+                    IntrinsicValue::Scalar(emit(builder, operands)?)
                 }
             }
             Target::Neon(call) => {
@@ -1702,8 +1708,9 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 arity(count + usize::from(max.is_some()))?;
                 let mut operands = [Ssa(0); 6];
                 if call.is_scalar() {
-                    operands[0] = scalar(0)?;
-                    if builder.ty(operands[0]) != Ty::I64 {
+                    let first = operands.first_mut().ok_or_else(|| refuse("missing NEON operand"))?;
+                    *first = scalar(0)?;
+                    if builder.ty(*first) != Ty::I64 {
                         return Err(refuse("a scalar NEON intrinsic operand type"));
                     }
                 } else {
@@ -1715,7 +1722,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                     Some(max) => target::neon::shift_amount(builder, scalar(count)?, max).map_err(|e| refuse(e.why()))?,
                     None => 0,
                 };
-                let value = target::neon::build(builder, call, &operands[..count], shift)
+                let value = target::neon::build(builder, call, operands.get(..count).ok_or_else(|| refuse("vector operand count"))?, shift)
                     .ok_or_else(|| refuse("a malformed NEON intrinsic"))?;
                 if call.is_scalar() { IntrinsicValue::Scalar(value) } else { self.store_target_vector(builder, result_ty()?, value)? }
             }
@@ -1723,13 +1730,13 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 let count = call.vectors();
                 arity(count + usize::from(call.takes_imm()))?;
                 let mut operands = [Ssa(0); 3];
-                for (&arg, operand) in args[..count].iter().zip(&mut operands) {
+                for (&arg, operand) in args.iter().take(count).zip(&mut operands) {
                     *operand = self.load_target_vector(builder, arg, call.shape().ty())?;
                 }
                 let rotate = if call.takes_imm() {
                     target::sha3::rotate_amount(builder, scalar(count)?).map_err(|e| refuse(e.why()))?
                 } else { 0 };
-                let value = target::sha3::build(builder, call, &operands[..count], rotate)
+                let value = target::sha3::build(builder, call, operands.get(..count).ok_or_else(|| refuse("vector operand count"))?, rotate)
                     .ok_or_else(|| refuse("a malformed SHA3 intrinsic"))?;
                 self.store_target_vector(builder, result_ty()?, value)?
             }
@@ -1740,7 +1747,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 for (&arg, operand) in args.iter().zip(&mut operands) {
                     *operand = self.load_target_vector(builder, arg, call.shape().ty())?;
                 }
-                let value = target::sha2::build(builder, call, &operands[..count])
+                let value = target::sha2::build(builder, call, operands.get(..count).ok_or_else(|| refuse("vector operand count"))?)
                     .ok_or_else(|| refuse("a malformed SHA2 intrinsic"))?;
                 self.store_target_vector(builder, result_ty()?, value)?
             }
@@ -1760,8 +1767,9 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                         builder.store(Flags::NONE, hi, dest, 8, attrs);
                     }
                     target::pmull::PmullFn::PmullV8I16 => {
-                        let (a, _) = self.target_place(args[0], 8)?;
-                        let (b, _) = self.target_place(args[1], 8)?;
+                        let &[left, right] = args else { return Err(refuse("pmull operand count")); };
+                        let (a, _) = self.target_place(left, 8)?;
+                        let (b, _) = self.target_place(right, 8)?;
                         for lane in 0..8 {
                             let left = builder.load(Ty::I8, Flags::NONE, a, lane, MemAttrs::default());
                             let right = builder.load(Ty::I8, Flags::NONE, b, lane, MemAttrs::default());
@@ -1874,11 +1882,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             Pass::Ref => CallPass::Indirect,
             Pass::Memory { size, align } => CallPass::Memory { size, align },
             Pass::Words { size } if size == 0 || size > 16 => return Err(error()),
-            Pass::Words { size } if size <= 8 => CallPass::Word(size as u8),
+            Pass::Words { size } if size <= 8 => CallPass::Word(u8::try_from(size).map_err(|_| error())?),
             Pass::Words { size } => CallPass::Pair {
-                first: Ty::I64, second: Ty::I64, second_offset: 8, last_bytes: Some((size - 8) as u8),
+                first: Ty::I64, second: Ty::I64, second_offset: 8, last_bytes: Some(u8::try_from(size - 8).map_err(|_| error())?),
             },
-            Pass::Hfa { ty, count } => CallPass::Hfa { ty, count, stride: Pass::hfa_elem_bytes(ty) as u8 },
+            Pass::Hfa { ty, count } => CallPass::Hfa { ty, count, stride: u8::try_from(Pass::hfa_elem_bytes(ty)).map_err(|_| error())? },
         })
     }
 
@@ -1992,7 +2000,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         if !const_data::scalar_layout(layout.size, layout.kind) || layout.size > 16 {
             return Err(missing());
         }
-        self.evaluated_scalar(row, layout.size as usize).map_err(|error| {
+        self.evaluated_scalar(row, usize::try_from(layout.size).map_err(|_| missing())?).map_err(|error| {
             self.failure = Some(error);
             missing()
         })
@@ -2073,7 +2081,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 ),
                 ASM_CONST_PIECE => {
                     let (bytes, start) = constants.next().ok_or_else(|| unsupported("inline assembly constant"))?;
-                    AsmPiece::Text(core::str::from_utf8(&bytes[*start..])
+                    AsmPiece::Text(core::str::from_utf8(bytes.get(*start..).ok_or_else(|| unsupported("inline assembly constant offset"))?)
                         .map_err(|_| unsupported("inline assembly constant text"))?)
                 }
                 AsmPieceRec::OPERAND if piece.a < row.operands_len => AsmPiece::Operand {
@@ -2275,17 +2283,18 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             })?;
             let word = builder.usize_ty();
             let bytes = builder.ptr_bits() / 8;
-            let align = bytes.trailing_zeros() as u8;
+            let align = u8::try_from(bytes.trailing_zeros()).map_err(|_| refuse("pointer alignment"))?;
             let data = builder.data(&message, 0, &[]);
             let data = builder.data_addr(data);
             let len = builder.iconst(word, message.len() as u128);
             let slot = builder.slot(bytes * 2, align, blaze_lir::func::SlotKind::Temp);
             let arg = builder.slot_addr(slot);
             builder.store(Flags::NONE, data, arg, 0, MemAttrs::aligned(align));
-            builder.store(Flags::NONE, len, arg, bytes as i32, MemAttrs::aligned(align));
+            builder.store(Flags::NONE, len, arg, i32::try_from(bytes).map_err(|_| refuse("pointer size"))?, MemAttrs::aligned(align));
             let mut values = [arg; 2];
+            let [_, caller] = &mut values;
             let count = if target.tracks_caller {
-                values[1] = match request.inherited {
+                *caller = match request.inherited {
                     Some(value) => value,
                     None => self.caller_location_at(builder, request.statement)?,
                 };
@@ -2293,9 +2302,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             } else {
                 1
             };
-            let sig = builder.sig(target.conv, Variadic::No, &[Param::of(Ty::PTR); 2][..count], &[]);
+            let sig = builder.sig(target.conv, Variadic::No, [Param::of(Ty::PTR); 2].get(..count).ok_or_else(|| refuse("panic parameter count"))?, &[]);
             let reference = builder.reference(RefKind::Func, target.reference);
-            builder.call(Flags::NONE, reference, sig, &values[..count]);
+            builder.call(Flags::NONE, reference, sig, values.get(..count).ok_or_else(|| refuse("panic argument count"))?);
             builder.unreachable();
             return Ok(IntrinsicResult::Diverges);
         }
@@ -2313,7 +2322,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         })?;
                         let discriminant = self.layouts.discriminant(id, variant)
                             .ok_or_else(|| refuse("an intrinsic const argument without an enum discriminant"))?;
-                        GenericArg::Const(discriminant as u128)
+                        GenericArg::Const(u128::from_ne_bytes(discriminant.to_ne_bytes()))
                     }
                     PNode::Float(_) | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
                     | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_)
@@ -2550,7 +2559,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 {
                     let (_, enum_decl) = self.unwrap_field_owner(row.ty);
                     let variant = usize::try_from(index).map_err(|_| StageBError::Layout { ty })?;
-                    if enum_decl.is_some_and(|adt| adt.variants.get(variant).is_none()) {
+                    if enum_decl.map_or(false, |adt| adt.variants.get(variant).is_none()) {
                         return Err(StageBError::Layout { ty });
                     }
                 }
@@ -2606,7 +2615,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     first += len as usize;
                     let logical =
                         self.layouts.discriminant(id, variant).ok_or(StageBError::Layout { ty })?;
-                    self.discriminants.push(logical as u128);
+                    self.discriminants.push(u128::from_ne_bytes(logical.to_ne_bytes()));
                     let bits = match (encoding, self.layouts.tag_write(id, variant)) {
                         (_, Some(write)) => write.value,
                         // The data variant and absent variants outside the niche interval have no tag.
@@ -2684,7 +2693,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 }
                 match self.layouts.discriminant(id, index) {
                     Some(discriminant) => LayoutKind::FlatEnum {
-                        tag: EnumTag::Single { variant: index, discriminant: discriminant as u128 },
+                        tag: EnumTag::Single { variant: index, discriminant: u128::from_ne_bytes(discriminant.to_ne_bytes()) },
                         variants: &[],
                     },
                     None => storage.kind,
@@ -2723,9 +2732,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             }
             Some(CalleeTarget::Indirect) => WitnessPlan::Indirect { conv: Conv::C },
             Some(CalleeTarget::WitnessSlot { slot, .. }) => {
-                match crate::vtable::PolyWitness::method_offset(slot) {
+                match crate::vtable::PolyWitness::method_offset(slot).and_then(|offset| {
+                    u32::try_from(offset).map_err(|_| BuildError::Malformed { what: "negative witness method offset" })
+                }) {
                     Ok(offset) => WitnessPlan::ErasedMethod {
-                        method_offset: offset as u32,
+                        method_offset: offset,
                         conv: Conv::C,
                     },
                     Err(error) => {
@@ -2808,12 +2819,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
-        if self.coroutine.is_some_and(|coroutine| {
+        if self.coroutine.map_or(false, |coroutine| {
             self.body
                 .view()
                 .blocks
                 .get(coroutine.plan.unresumed.index())
-                .is_some_and(|block| block.stmts.range().contains(&(statement as usize)))
+                .map_or(false, |block| block.stmts.range().contains(&(statement as usize)))
         }) {
             // This entry is reached by the external cancellation dispatcher before body entry.
             // Its state pointer refers to the initialized argument/upvar prefix.
@@ -3069,16 +3080,17 @@ fn asm_decimal(bits: u128, format: u32) -> Option<([u8; 40], usize)> {
     let mut bytes = [0; 40];
     let mut start = bytes.len();
     loop {
-        start -= 1;
-        bytes[start] = b'0' + (magnitude % 10) as u8;
+        start = start.checked_sub(1)?;
+        let Ok(digit) = u8::try_from(magnitude % 10) else { return None };
+        *bytes.get_mut(start)? = b'0' + digit;
         magnitude /= 10;
         if magnitude == 0 {
             break;
         }
     }
     if negative {
-        start -= 1;
-        bytes[start] = b'-';
+        start = start.checked_sub(1)?;
+        *bytes.get_mut(start)? = b'-';
     }
     Some((bytes, start))
 }

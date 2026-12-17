@@ -234,7 +234,7 @@ using alloc: Alloc<'a> {
 
     pub(super) fn finish_refs(&mut self) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
-        if !self.refs.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        if !self.refs.windows(2).all(|pair| matches!(pair, [a, b] if a.0 < b.0)) {
             self.canonicalize_refs()?;
         }
         // Append in discovery order so both type handles and const payload indices

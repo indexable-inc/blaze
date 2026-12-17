@@ -59,6 +59,21 @@
         "crates/blaze-lock/src/pool.rs",
         "crates/blaze-lock/src/raw.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H325",
+      "severity": "P1",
+      "summary": "Check lock registry and stall traversal access and remove production panic paths",
+      "mechanism": "Use checked page-vector access and reject over-aligned pushes. Borrow visit state during stall analysis. Report unrecoverable lock failures directly to stderr on supported hosts before aborting. Replace ptr::from_ref with typed pointer casts.",
+      "files": [
+        "crates/blaze-lock/src/graph.rs",
+        "crates/blaze-lock/src/lib.rs",
+        "crates/blaze-lock/src/pool.rs",
+        "crates/blaze-lock/src/raw.rs",
+        "crates/blaze-lock/src/raw/tests.rs",
+        "crates/blaze-lock/src/stall.rs"
+      ]
     }
   ],
   "open": [],
@@ -74,6 +89,7 @@
     "H212 (#4064) enforced pre-retry deadline expiration checks in raw.rs/lib.rs, fixed an unwind token leak in graph.rs, cleared cancelled holder attribution and aligned waiter timestamps in lib.rs, and clarified ambiguous convoy-head display in stall.rs.",
     "H232 (#4094) verified ARM64 weak-memory ordering, cross-crate signature parity, and Stage-0 split_at_checked compatibility with no findings or code changes.",
     "H262 reviewed source only. Stall analysis uses thread lookups and sorts convoy and cycle results by unique keys. Shared map aliases introduce no enumeration here. The crate deny and nested forbid unsafe_code gates remain intact. No compilation or tests ran.",
-    "H292 reviewed source through #4144, including tests in src. #4135 left LockHolder and lock_waited unchanged. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran."
+    "H292 reviewed source through #4144, including tests in src. #4135 left LockHolder and lock_waited unchanged. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
+    "H325 reviewed the six safety rules across five production files. Unsafe scopes remain confined to lock and page primitives. Stall output uses a total sort. No wire parsing, float calculations or remaining requested Stage-0 calls found. The PageVec test checks rejection before mapping or insertion. On clockless targets the timed wait test checks expiration under contention and immediate acquisition once released. No compilation or tests ran."
   ]
 }

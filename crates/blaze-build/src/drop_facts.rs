@@ -164,7 +164,7 @@ pub fn needs_drop<'g, E>(
                 }
                 args.clear();
                 args.extend_from_slice(ground_tys.view().list(l).map_err(malformed("an ADT's arguments past the ground table"))?);
-                if adt.generics as usize != args.len() {
+                if usize::try_from(adt.generics) != Ok(args.len()) {
                     return Err(NeedsDropError::Malformed { what: "an ADT type whose argument count is not its ADT's generic count" });
                 }
                 for variant in adt.variants {

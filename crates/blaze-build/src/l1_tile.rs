@@ -22,6 +22,9 @@ struct Slab {
 
 impl Slab {
     fn new(size: usize, align: usize) -> Result<Self, AllocError> {
+        if size == 0 {
+            return Err(AllocError);
+        }
         let layout = Layout::from_size_align(size, align).map_err(|_| AllocError)?;
         Ok(Self { base: Global.allocate(layout)?.cast(), layout, used: Cell::new(0) })
     }
@@ -47,6 +50,9 @@ impl Slab {
 impl Drop for Slab {
     #[expect(unsafe_code, reason = "return the owned slab to its original allocator")]
     fn drop(&mut self) {
+        if self.layout.size() == 0 {
+            return;
+        }
         // SAFETY: the sole owner releases the original allocation with its exact layout.
         // A published slab drops only on exclusive reset or arena destruction.
         unsafe { Global.deallocate(self.base, self.layout) };
@@ -66,7 +72,13 @@ impl Default for L1TileArena {
         let heap = Erased::new(Global);
         Self {
             header: Header::of::<Self>(),
-            primary: Slab::new(L1_TILE_BYTES, L1_TILE_ALIGN).expect("cannot allocate L1 tile"),
+            // Default cannot return AllocError. A zero-sized slab owns no memory
+            // and propagates that failure on each nonempty allocation.
+            primary: Slab::new(L1_TILE_BYTES, L1_TILE_ALIGN).unwrap_or_else(|AllocError| Slab {
+                base: NonNull::dangling(),
+                layout: Layout::new::<()>(),
+                used: Cell::new(0),
+            }),
             overflow: with alloc = heap.handle() { RefCell::new(Vec::new()) },
         }
     }
@@ -131,6 +143,9 @@ unsafe impl Allocator for L1TileArena {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
             return Global.allocate(layout);
+        }
+        if self.primary.layout.size() == 0 {
+            return Err(AllocError);
         }
         match self.primary.take(layout) {
             Some(block) => Ok(block),

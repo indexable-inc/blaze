@@ -60,14 +60,14 @@ use crate::{
 fn valid_coroutine_columns(exprs: &[Expr], checked: &Checked<'_>) -> bool {
     let witnesses = &checked.coroutine_witnesses;
     let closures = checked.closures.column::<0>();
-    witnesses.windows(2).all(|pair| pair[0].0 < pair[1].0)
+    witnesses.iter().zip(witnesses.iter().skip(1)).all(|(a, b)| a.0 < b.0)
         && witnesses.iter().all(|row| {
             matches!(
                 exprs.get(row.0.ix()),
                 Some(Expr::AsyncBlock { .. } | Expr::Closure { is_async: true, .. })
             )
         })
-        && closures.windows(2).all(|pair| pair[0] < pair[1])
+        && closures.iter().zip(closures.iter().skip(1)).all(|(a, b)| a < b)
         && closures.iter().all(|e| matches!(exprs.get(e.ix()), Some(Expr::Closure { .. })))
 }
 
@@ -295,7 +295,9 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                 };
                 if let Some(row) = matched {
                     if size > 0 {
-                        local_offsets[i] = Some(row.offset);
+                        *local_offsets.get_mut(i).ok_or(BuildError::Malformed {
+                            what: "a coroutine local outside its offset table",
+                        })? = Some(row.offset);
                         used_offsets.push(row.offset);
                     }
                     let bad = || BuildError::Malformed { what: "a coroutine root outside the place table" };
@@ -390,7 +392,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         .ok_or(BuildError::Malformed { what: "Stage B returned no coroutine state layout" })?;
     let state = StateShape::of(state_layout);
     let niche = niche_of(state_layout);
-    if planned.is_some_and(|plan| (plan.laid.shape, plan.laid.niche) != (state, niche)) {
+    if matches!(planned, Some(plan) if (plan.laid.shape, plan.laid.niche) != (state, niche)) {
         return Err(BuildError::Unsupported {
             expr,
             what: "an AIR coroutine whose split state differs from its pre-laid state",
@@ -581,7 +583,10 @@ pub fn coroutine_facts(
     let count = usize::try_from(generics).map_err(|_| BuildError::Malformed {
         what: "a coroutine generic count outside the address space",
     })?;
-    let mut params: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(count, scratch);
+    let mut params: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    params.try_reserve_exact(count).map_err(|_| BuildError::Malformed {
+        what: "a coroutine generic table too large to allocate",
+    })?;
     for i in 0..generics {
         params.push(out.intern(PNode::Param(i)).map_err(full)?);
     }
@@ -626,8 +631,13 @@ pub fn coroutine_facts(
                 .view()
                 .list(cap_list)
                 .map_err(|_| BuildError::Malformed { what: "a capture list past the table" })?;
-            let mut fields: Vec<PTy, Alloc<'_>> =
-                Vec::with_capacity_in(cap_elems.len() + inputs.len(), scratch);
+            let count = cap_elems.len().checked_add(inputs.len()).ok_or(BuildError::Malformed {
+                what: "a coroutine environment field count outside the address space",
+            })?;
+            let mut fields: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+            fields.try_reserve_exact(count).map_err(|_| BuildError::Malformed {
+                what: "a coroutine environment too large to allocate",
+            })?;
             fields.extend_from_slice(cap_elems);
             for &inp in inputs {
                 fields.push(crate::copy_written(from, inp, &params, body, out, scratch)?);

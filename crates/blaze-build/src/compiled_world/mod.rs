@@ -57,7 +57,7 @@ impl<'a, T, K: PartialEq, F: FnMut(&T) -> K> Iterator for KeyRuns<'a, T, F> {
         let rows = self.rows;
         let first = (self.key)(rows.first()?);
         let mut end = 1;
-        while end < rows.len() && (self.key)(&rows[end]) == first {
+        while matches!(rows.get(end), Some(row) if (self.key)(row) == first) {
             end += 1;
         }
         let (run, rest) = rows.split_at(end);
@@ -102,7 +102,9 @@ pub fn item_key_from_content_id(id: ContentId) -> ItemKey {
 /// Zero-extend a portable key for transport. This cannot recover a truncated digest.
 pub fn content_id_from_item_key(key: ItemKey) -> ContentId {
     let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(&key.0.to_le_bytes());
+    for (dst, src) in bytes.iter_mut().zip(key.0.to_le_bytes()) {
+        *dst = src;
+    }
     ContentId(bytes)
 }
 
@@ -135,7 +137,8 @@ impl<A: core::alloc::Allocator + Copy> ShardSet<A> {
             next = index + 1;
         }
         for &id in &plan.dirty_shards {
-            enqueue(id, shards[id.0 as usize].as_bytes()).map_err(EnqueueError::Sink)?;
+            let shard = shards.get(id.0 as usize).ok_or(EnqueueError::InvalidShard(id))?;
+            enqueue(id, shard.as_bytes()).map_err(EnqueueError::Sink)?;
         }
         Ok(())
     }
@@ -168,13 +171,20 @@ type WorldResult<T> = core::result::Result<T, WorldFormatError>;
 
 /// Borrow a fixed-width wire field and the unconsumed suffix.
 fn split_field<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
-    let field = bytes.get(..N)?.try_into().expect("field width");
-    Some((field, &bytes[N..]))
+    let Ok(field) = bytes.get(..N)?.try_into() else {
+        return None;
+    };
+    Some((field, bytes.get(N..)?))
 }
 
 /// Read a fixed field after bounding its enclosing header or row.
 fn word(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(bytes[off..off + 4].try_into().expect("validated world word"))
+    // Callers validate the containing record first. A missing field is an
+    // out-of-range offset or count, never an implicit zero.
+    match bytes.get(off..).and_then(split_field::<4>) {
+        Some((field, _)) => u32::from_le_bytes(*field),
+        None => u32::MAX,
+    }
 }
 
 // One versioned eight-byte contract and one inline read-only extent. The manifest root
@@ -196,9 +206,12 @@ fn seal_frame(bytes: &mut [u8], tag: [u8; 8]) -> WorldResult<()> {
         &entry,
     )
     .map_err(WorldFormatError::Manifest)?;
-    bytes[..MANIFEST_HEADER_LEN].copy_from_slice(&header);
-    bytes[MANIFEST_HEADER_LEN..ENTRY_OFF].copy_from_slice(&tag);
-    bytes[ENTRY_OFF..FRAME_LEN].copy_from_slice(&entry);
+    let frame = bytes.get_mut(..FRAME_LEN).ok_or(WorldFormatError::Invalid("frame length"))?;
+    let (header_out, rest) = frame.split_at_mut(MANIFEST_HEADER_LEN);
+    let (tag_out, entry_out) = rest.split_at_mut(tag.len());
+    header_out.copy_from_slice(&header);
+    tag_out.copy_from_slice(&tag);
+    entry_out.copy_from_slice(&entry);
     Ok(())
 }
 

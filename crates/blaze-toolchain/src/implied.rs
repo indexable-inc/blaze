@@ -104,7 +104,7 @@ pub struct CrateRefused<'t, 'a> {
 }
 
 impl CrateRefused<'_, '_> {
-    /// The path in the pack, including after the scan queue has been released.
+    /// The path in the pack, or empty if the root path itself could not be allocated.
     pub fn file(&self) -> &str {
         self.file.0.as_str()
     }
@@ -220,6 +220,10 @@ impl<'t> Lexer<'t> {
         line_of(self.text, at)
     }
 
+    fn token_text(&self, start: usize) -> Result<&'t str, ImpliedRefused<'t>> {
+        self.text.get(start..self.at).ok_or_else(|| ImpliedRefused::Unclosed { what: "token", line: self.line(start) })
+    }
+
     /// Past whitespace and comments (inner and outer doc comments are attributes that give no
     /// sysroot, so they are passed like comments).
     fn trivia(&mut self) -> Result<(), ImpliedRefused<'t>> {
@@ -271,8 +275,9 @@ impl<'t> Lexer<'t> {
                     self.at += 2;
                 }
                 Some(b'"') => {
+                    let text = self.token_text(open + 1)?;
                     self.at += 1;
-                    return Ok((&self.text[open + 1..self.at - 1], escaped));
+                    return Ok((text, escaped));
                 }
                 Some(_) => self.at += 1,
             }
@@ -297,7 +302,7 @@ impl<'t> Lexer<'t> {
             match self.byte(self.at) {
                 None => return Err(ImpliedRefused::Unclosed { what: "raw string", line: self.line(open) }),
                 Some(b'"') if (1..=hashes).all(|k| self.byte(self.at + k) == Some(b'#')) => {
-                    let text = &self.text[start..self.at];
+                    let text = self.token_text(start)?;
                     self.at += 1 + hashes;
                     return Ok(text);
                 }
@@ -335,7 +340,7 @@ impl<'t> Lexer<'t> {
             return Ok(());
         }
         // A lifetime or a label.
-        while self.byte(self.at).is_some_and(ident_byte) {
+        while self.byte(self.at).map_or(false, ident_byte) {
             self.at += 1;
         }
         Ok(())
@@ -356,16 +361,16 @@ impl<'t> Lexer<'t> {
                 Tok::Lit
             }
             b'0'..=b'9' => {
-                while self.byte(self.at).is_some_and(ident_byte) {
+                while self.byte(self.at).map_or(false, ident_byte) {
                     self.at += 1;
                 }
                 Tok::Lit
             }
             c if ident_byte(c) => {
-                while self.byte(self.at).is_some_and(ident_byte) {
+                while self.byte(self.at).map_or(false, ident_byte) {
                     self.at += 1;
                 }
-                let word = &self.text[start..self.at];
+                let word = self.token_text(start)?;
                 match (word, self.byte(self.at)) {
                     ("b" | "c", Some(b'"')) => {
                         self.quoted()?;
@@ -381,13 +386,13 @@ impl<'t> Lexer<'t> {
                             if word == "r" { Tok::Str(text) } else { Tok::Lit }
                         }
                         // `r#ident`: a raw identifier.
-                        None if word == "r" && self.byte(self.at + 1).is_some_and(ident_byte) => {
+                        None if word == "r" && self.byte(self.at + 1).map_or(false, ident_byte) => {
                             self.at += 1;
                             let name = self.at;
-                            while self.byte(self.at).is_some_and(ident_byte) {
+                            while self.byte(self.at).map_or(false, ident_byte) {
                                 self.at += 1;
                             }
-                            Tok::Raw(&self.text[name..self.at])
+                            Tok::Raw(self.token_text(name)?)
                         }
                         None => Tok::Ident(word),
                     },
@@ -457,19 +462,19 @@ impl<'t> Holds<'t> {
 
     /// Both: `No` wins over an unknown, which wins over `Yes`.
     fn and(self, other: Holds<'t>) -> Holds<'t> {
-        match (self, other) {
-            (Holds::No, _) | (_, Holds::No) => Holds::No,
-            (Holds::Unknown(e), _) | (_, Holds::Unknown(e)) => Holds::Unknown(e),
-            (Holds::Yes, Holds::Yes) => Holds::Yes,
+        match self {
+            Holds::No => Holds::No,
+            Holds::Yes => other,
+            Holds::Unknown(_) => if other == Holds::No { Holds::No } else { self },
         }
     }
 
     /// Either: `Yes` wins over an unknown, which wins over `No`.
     fn or(self, other: Holds<'t>) -> Holds<'t> {
-        match (self, other) {
-            (Holds::Yes, _) | (_, Holds::Yes) => Holds::Yes,
-            (Holds::Unknown(e), _) | (_, Holds::Unknown(e)) => Holds::Unknown(e),
-            (Holds::No, Holds::No) => Holds::No,
+        match self {
+            Holds::Yes => Holds::Yes,
+            Holds::No => other,
+            Holds::Unknown(_) => if other == Holds::Yes { Holds::Yes } else { self },
         }
     }
 
@@ -541,10 +546,8 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
                         if !matches!(name, "all" | "any" | "not") {
                             Holds::Unknown(Undecided::Predicate(name, lx.text, at))
                         } else {
-                            if depth == MAX_DEPTH {
-                                return Err(ImpliedRefused::TooDeep { line: lx.line(at) });
-                            }
-                            stack[depth] = (kind, Holds::of(kind == Combine::All), 0);
+                            let slot = stack.get_mut(depth).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
+                            *slot = (kind, Holds::of(kind == Combine::All), 0);
                             depth += 1;
                             continue;
                         }
@@ -566,7 +569,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
             Tok::Punct(b',') if depth > 0 => continue,
             Tok::Close(b')') if depth > 0 => {
                 depth -= 1;
-                let (kind, acc, n) = stack[depth];
+                let &(kind, acc, n) = stack.get(depth).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
                 if kind == Combine::Not && n != 1 {
                     return Err(ImpliedRefused::Predicate { why: "`not(..)` of other than one predicate", line: lx.line(at) });
                 }
@@ -579,7 +582,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
         if depth == 0 {
             return Ok(value);
         }
-        let top = &mut stack[depth - 1];
+        let top = stack.get_mut(depth - 1).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(at) })?;
         top.2 += 1;
         top.1 = match top.0 {
             Combine::All => top.1.and(value),
@@ -638,17 +641,15 @@ impl Ranges {
     }
 
     fn push<'t>(&mut self, range: (usize, usize), depth: usize, text: &str, at: usize) -> Result<(), ImpliedRefused<'t>> {
-        if self.len == MAX_DEPTH {
-            return Err(ImpliedRefused::TooDeep { line: line_of(text, at) });
-        }
-        self.items[self.len] = (range, depth);
+        let slot = self.items.get_mut(self.len).ok_or_else(|| ImpliedRefused::TooDeep { line: line_of(text, at) })?;
+        *slot = (range, depth);
         self.len += 1;
         Ok(())
     }
 
     fn pop(&mut self) -> Option<((usize, usize), usize)> {
         self.len = self.len.checked_sub(1)?;
-        Some(self.items[self.len])
+        self.items.get(self.len).copied()
     }
 }
 
@@ -693,15 +694,16 @@ fn expand<'t>(
         let mut parts = Ranges::new();
         let pred = cfg_attr_parts(&mut lx, &mut parts, depth + 1)?;
         let mut any = false;
-        for &(part, _) in &parts.items[..parts.len] {
-            any |= word_of(text, part)?.is_some_and(|(w, _)| w == "cfg_attr" || relevant(w));
+        let parts = parts.items.get(..parts.len).ok_or_else(|| ImpliedRefused::TooDeep { line: lx.line(range.0) })?;
+        for &(part, _) in parts {
+            any |= word_of(text, part)?.map_or(false, |(w, _)| w == "cfg_attr" || relevant(w));
         }
         if !any {
             continue;
         }
         let mut p = Lexer { text, at: pred, end: range.1 };
         if predicate(&mut p, cfg)? {
-            for &(part, child_depth) in &parts.items[..parts.len] {
+            for &(part, child_depth) in parts {
                 work.push(part, child_depth, text, part.0)?;
             }
         }
@@ -722,15 +724,18 @@ using alloc: Alloc<'a> {
     fn release_path(#[blaze::consumes] (file, alloc): ErrorPath<'_>) {
         file.drop_with(alloc);
     }
+    let owned_refusal = |file: ThinStr, why: ImpliedRefused<'t>| {
+        CrateRefused { file: LinearGuard::new((file, alloc), release_path as for<'b> fn(ErrorPath<'b>)), why }
+    };
     // Keep the path even if indexing it failed for lack of memory.
     let refused = |file: &ThinStr, why: ImpliedRefused<'t>| {
-        CrateRefused { file: LinearGuard::new((file.share(), alloc), release_path as for<'b> fn(ErrorPath<'b>)), why }
+        owned_refusal(file.share(), why)
     };
     // Each file: its pack path, whether its own module's children sit beside it (a root, a
     // `mod.rs`, or a file a `#[path]` loads: rustc's owned directory) or under its stem, and
     // whether the `mod` that loads it is live (`Unknown` under a profile's atom).
     let release = move |v: Vec<Found<'t>>| v.drop_with_fn(alloc, |f| f.path.drop_with(alloc));
-    let mut files = LinearGuard::new(Vec::with_capacity(1), release);
+    let mut files = LinearGuard::new(Vec::new(), release);
     let mut found = LinearGuard::new(Vec::new(), release);
     // The queue and the index share each path. Preserve first-discovery order for diagnostics.
     // A file reached both as `mod x;` and by `#[path = "x.rs"]` has
@@ -745,18 +750,21 @@ using alloc: Alloc<'a> {
     };
     let mut owned_paths = LinearGuard::new(BTreeSet::new(), release_index);
     let mut stem_paths = LinearGuard::new(BTreeSet::new(), release_index);
-    files.push(Found { path: ThinStr::from_str(root), owned: true, live: Holds::Yes });
-    remember(&mut owned_paths, &files[0].path).map_err(|why| refused(&files[0].path, why))?;
+    let root = ThinStr::try_from_str(root).map_err(|err| owned_refusal(ThinStr::empty(), scan_alloc(err, 1)))?;
+    files.try_push(Found { path: root, owned: true, live: Holds::Yes })
+        .map_err(|err| owned_refusal(err.value.path, scan_alloc(err.why, 1)))?;
     let mut unique_files = 1;
     let mut facts = RootFacts { sysroot: ImplicitSysroot::Std, extern_core: false, extern_alloc: false, extern_std: false };
     let mut dir = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     let mut next = 0;
-    while next < files.len() {
+    while let Some(entry) = files.get(next) {
         let at = next;
         next += 1;
-        let current = &files[at].path;
+        let current = &entry.path;
+        if at == 0 {
+            remember(&mut owned_paths, current).map_err(|why| refused(current, why))?;
+        }
         let shown = current.as_str();
-        let path = shown.as_bytes();
         let Some(text) = read(shown) else {
             // A module file was found by `read` before it was listed: only the root can be absent.
             return Err(refused(current, ImpliedRefused::NoRoot));
@@ -770,15 +778,16 @@ using alloc: Alloc<'a> {
         } else {
             0
         };
-        let cut = path.iter().rposition(|b| *b == b'/');
-        let parent = &path[..cut.unwrap_or(0)];
+        let (parent, name) = shown.rsplit_once('/').unwrap_or(("", shown));
+        let parent = parent.as_bytes();
+        let name = name.as_bytes();
         dir.clear();
-        dir.extend_from_slice(parent);
-        let name = &path[cut.map_or(0, |c| c + 1)..];
-        if !files[at].owned && name != b"mod.rs".as_slice() {
-            push_segment(&mut dir, name.strip_suffix(b".rs".as_slice()).unwrap_or(name));
+        dir.try_extend_from_slice(parent).map_err(|err| refused(current, scan_alloc(err, 1)))?;
+        if !entry.owned && name != b"mod.rs".as_slice() {
+            push_segment(&mut dir, name.strip_suffix(b".rs".as_slice()).unwrap_or(name))
+                .map_err(|err| refused(current, scan_alloc(err, 1)))?;
         }
-        scan_file(text, start, cfg, files[at].live, parent, &mut dir, &read, &mut facts, &mut found).map_err(|why| refused(current, why))?;
+        scan_file(text, start, cfg, entry.live, parent, &mut dir, &read, &mut facts, &mut found).map_err(|why| refused(current, why))?;
         found.reverse();
         while let Some(file) = found.pop() {
             let file = LinearGuard::new(file, move |f: Found<'t>| f.path.drop_with(alloc));
@@ -788,13 +797,14 @@ using alloc: Alloc<'a> {
             }
             if !other.contains(file.path.as_str()) {
                 if unique_files == MAX_FILES {
-                    return Err(refused(&files[at].path, ImpliedRefused::TooManyFiles));
+                    let source = files.get(at).ok_or_else(|| refused(&file.path, ImpliedRefused::NoRoot))?;
+                    return Err(refused(&source.path, ImpliedRefused::TooManyFiles));
                 }
                 unique_files += 1;
             }
             remember(seen, &file.path).map_err(|why| refused(&file.path, why))?;
-            files.reserve(1);
-            files.push(LinearGuard::dismiss(file));
+            files.try_push(LinearGuard::dismiss(file))
+                .map_err(|err| owned_refusal(err.value.path, scan_alloc(err.why, 1)))?;
         }
     }
     Ok(facts)
@@ -813,16 +823,24 @@ fn remember(seen: &mut BTreeSet<ThinStr>, path: &ThinStr) -> Result<(), ImpliedR
     Ok(())
 }
 
-/// `segment` appended to the path `dir` with a `/` between.
-fn push_segment(dir: &mut Vec<u8>, segment: &[u8]) using alloc: Alloc<'_> {
-    if !dir.is_empty() {
-        dir.push(b'/');
-    }
-    dir.extend_from_slice(segment);
+fn scan_alloc(err: AllocFailure, line: u32) -> ImpliedRefused<'static> {
+    let why = match err {
+        AllocFailure::CapacityOverflow { .. } => "capacity overflow while scanning modules",
+        AllocFailure::Refused { .. } => "allocation refused while scanning modules",
+    };
+    ImpliedRefused::Predicate { why, line }
 }
 
-/// `path` with its `.` and `..` segments taken out, into `out`; `None` when a `..` leaves the top.
-fn normalized(path: &[u8], out: &mut Vec<u8>) -> Option<()> using alloc: Alloc<'_> {
+/// `segment` appended to the path `dir` with a `/` between.
+fn push_segment(dir: &mut Vec<u8>, segment: &[u8]) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    if !dir.is_empty() {
+        dir.try_push(b'/').map_err(|err| err.why)?;
+    }
+    dir.try_extend_from_slice(segment)
+}
+
+/// Remove `.` and `..` segments, refusing a `..` that leaves the top.
+fn normalized(path: &[u8], out: &mut Vec<u8>, line: &impl Fn() -> u32) -> Result<(), ImpliedRefused<'static>> using alloc: Alloc<'_> {
     out.clear();
     for segment in path.split(|b| *b == b'/') {
         match segment {
@@ -830,14 +848,14 @@ fn normalized(path: &[u8], out: &mut Vec<u8>) -> Option<()> using alloc: Alloc<'
             b".." => {
                 let cut = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
                 if out.is_empty() {
-                    return None;
+                    return Err(ImpliedRefused::ModulePath { line: line() });
                 }
                 out.truncate(cut);
             }
-            _ => push_segment(out, segment),
+            _ => push_segment(out, segment).map_err(|err| scan_alloc(err, line()))?,
         }
     }
-    Some(())
+    Ok(())
 }
 
 /// One brace a file's scan is inside: whether what it holds is live, the length of the
@@ -981,20 +999,23 @@ fn scan_file<'t>(
                 match after {
                     Tok::Punct(b';') => {
                         if live != Holds::No {
-                            let base: &[u8] = if inline == 0 { parent } else { &dir[..] };
-                            let owned = module_file(name, path, base, &dir[..], read, (&mut candidate, &mut path_buf), line)?;
-                            found.reserve(1);
+                            let base: &[u8] = if inline == 0 { parent } else { dir.as_slice() };
+                            let owned = module_file(name, path, base, dir.as_slice(), read, (&mut candidate, &mut path_buf), line)?;
                             let path = core::str::from_utf8(&path_buf).map_err(|_| ImpliedRefused::ModulePath { line: line() })?;
-                            let path = ThinStr::from_str(path);
-                            found.push(Found { path, owned, live });
+                            let path = ThinStr::try_from_str(path).map_err(|err| scan_alloc(err, line()))?;
+                            if let Err(err) = found.try_push(Found { path, owned, live }) {
+                                err.value.path.drop_with(alloc);
+                                return Err(scan_alloc(err.why, line()));
+                            }
                         }
                         prefix = Prefix::Start;
                         pending_live = Holds::Yes;
                         pending_path = None;
                     }
                     Tok::Open(b'{') => {
-                        braces.push(Brace { live, dir_len: dir.len(), group, module: true });
-                        push_segment(dir, path.unwrap_or(name).as_bytes());
+                        braces.try_push(Brace { live, dir_len: dir.len(), group, module: true })
+                            .map_err(|err| scan_alloc(err.why, line()))?;
+                        push_segment(dir, path.unwrap_or(name).as_bytes()).map_err(|err| scan_alloc(err, line()))?;
                         inline += 1;
                         group = 0;
                         prefix = Prefix::Start;
@@ -1077,7 +1098,8 @@ fn scan_file<'t>(
                 lx.at = save;
             }
             Tok::Open(b'{') => {
-                braces.push(Brace { live, dir_len: dir.len(), group, module: false });
+                braces.try_push(Brace { live, dir_len: dir.len(), group, module: false })
+                    .map_err(|err| scan_alloc(err.why, line()))?;
                 group = 0;
                 pending_live = Holds::Yes;
                 pending_path = None;
@@ -1128,36 +1150,37 @@ fn module_file<'t>(
             .map(|path| read(path).is_some())
             .map_err(|_| ImpliedRefused::ModulePath { line: line() })
     };
+    let allocation = |err| scan_alloc(err, line());
     out.clear();
     if let Some(path) = path {
         scratch.clear();
-        scratch.extend_from_slice(base);
-        push_segment(scratch, path.as_bytes());
-        normalized(scratch, out).ok_or_else(|| ImpliedRefused::ModulePath { line: line() })?;
+        scratch.try_extend_from_slice(base).map_err(allocation)?;
+        push_segment(scratch, path.as_bytes()).map_err(allocation)?;
+        normalized(scratch, out, &line)?;
         if !exists(out)? {
             return Err(ImpliedRefused::ModuleFile { name, line: line() });
         }
         return Ok(true);
     }
-    normalized(dir, scratch).ok_or_else(|| ImpliedRefused::ModulePath { line: line() })?;
-    push_segment(scratch, name.as_bytes());
+    normalized(dir, scratch, &line)?;
+    push_segment(scratch, name.as_bytes()).map_err(allocation)?;
     let stem = scratch.len();
-    scratch.extend_from_slice(b".rs");
+    scratch.try_extend_from_slice(b".rs").map_err(allocation)?;
     let flat = exists(scratch)?;
     scratch.truncate(stem);
-    scratch.extend_from_slice(b"/mod.rs");
+    scratch.try_extend_from_slice(b"/mod.rs").map_err(allocation)?;
     let nested = exists(scratch)?;
     match (flat, nested) {
         (true, true) => Err(ImpliedRefused::TwoModuleFiles { name, line: line() }),
         (false, false) => Err(ImpliedRefused::ModuleFile { name, line: line() }),
         (true, false) => {
             scratch.truncate(stem);
-            scratch.extend_from_slice(b".rs");
-            out.extend_from_slice(scratch);
+            scratch.try_extend_from_slice(b".rs").map_err(allocation)?;
+            out.try_extend_from_slice(scratch).map_err(allocation)?;
             Ok(false)
         }
         (false, true) => {
-            out.extend_from_slice(scratch);
+            out.try_extend_from_slice(scratch).map_err(allocation)?;
             Ok(true)
         }
     }
@@ -1172,11 +1195,11 @@ fn root_inner<'t>(text: &'t str, cfg: Cfg<'_>) -> Result<(ImplicitSysroot, usize
     }
     let mut lx = Lexer { text, at, end: text.len() };
     // A shebang: `#!` not followed (past whitespace and comments) by `[`.
-    if text[at..].starts_with("#!") {
+    if text.get(at..).map_or(false, |tail| tail.starts_with("#!")) {
         let mut probe = Lexer { text, at: at + 2, end: text.len() };
         probe.trivia()?;
         if probe.byte(probe.at) != Some(b'[') {
-            while lx.byte(lx.at).is_some_and(|c| c != b'\n') {
+            while lx.byte(lx.at).map_or(false, |c| c != b'\n') {
                 lx.at += 1;
             }
         }
@@ -1241,24 +1264,28 @@ pub fn first_in_cycle(deps: &[&[u32]], alloc: Alloc<'_>) -> Result<Option<usize>
         let mut states = LinearGuard::new(Vec::try_from_elem(State::New, deps.len())?, move |v: Vec<State>| v.drop_with(alloc));
         let mut stack = LinearGuard::new(Vec::new(), move |v: Vec<(usize, usize)>| v.drop_with(alloc));
         for root in 0..deps.len() {
-            if matches!(states[root], State::Done) {
+            let Some(state) = states.get_mut(root) else { return Ok(Some(root)) };
+            if matches!(*state, State::Done) {
                 continue;
             }
-            states[root] = State::Visiting;
+            *state = State::Visiting;
             stack.try_push((root, 0)).map_err(|e| e.why)?;
             while let Some(&mut (unit, ref mut next)) = stack.last_mut() {
-                let Some(&dep) = deps[unit].get(*next) else {
-                    states[unit] = State::Done;
+                let Some(edges) = deps.get(unit) else { return Ok(Some(root)) };
+                let Some(&dep) = edges.get(*next) else {
+                    let Some(state) = states.get_mut(unit) else { return Ok(Some(root)) };
+                    *state = State::Done;
                     stack.pop();
                     continue;
                 };
                 *next += 1;
                 let Ok(dep) = usize::try_from(dep) else { return Ok(Some(root)) };
-                match states.get(dep) {
-                    Some(State::Done) => continue,
-                    Some(State::Visiting) | None => return Ok(Some(root)),
-                    Some(State::New) => {
-                        states[dep] = State::Visiting;
+                let Some(state) = states.get_mut(dep) else { return Ok(Some(root)) };
+                match *state {
+                    State::Done => continue,
+                    State::Visiting => return Ok(Some(root)),
+                    State::New => {
+                        *state = State::Visiting;
                         stack.try_push((dep, 0)).map_err(|e| e.why)?;
                     }
                 }

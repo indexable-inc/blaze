@@ -202,7 +202,7 @@ pub fn listing_digest<'n>(names: impl IntoIterator<Item = &'n str>) -> Result<Di
     let mut h = blaze_blake3::Hasher::new_derive_key("blaze-roots listing 1");
     let mut before: Option<&str> = None;
     for (at, name) in names.into_iter().enumerate() {
-        if before.is_some_and(|before| before.as_bytes() >= name.as_bytes()) {
+        if before.map_or(false, |before| before.as_bytes() >= name.as_bytes()) {
             return Err(NotSorted { at });
         }
         part(&mut h, name.as_bytes());

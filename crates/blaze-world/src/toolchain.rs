@@ -110,9 +110,9 @@ impl ToolchainCrate<'_> {
     /// Individual rows still require the full feature- and cfg-closed unit key.
     pub fn shard_scope(id: ToolchainId, target: ContentId, compiler: ContentId) -> ContentId {
         let mut bytes = [0u8; 96];
-        bytes[..32].copy_from_slice(&id.0);
-        bytes[32..64].copy_from_slice(&target.0);
-        bytes[64..].copy_from_slice(&compiler.0);
+        for (slot, digest) in bytes.chunks_exact_mut(32).zip([&id.0, &target.0, &compiler.0]) {
+            slot.copy_from_slice(digest);
+        }
         ContentId::of("blaze toolchain shard scope 1", &bytes)
     }
 
@@ -242,7 +242,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         // Reuse the buffers across rows. Only the populated slices live in the toolchain.
         let mut base = GuardedString::with_capacity(16);
         let mut features = GuardedVec::new();
-        let mut cfg = GuardedVec::with_capacity(cfg_target.len() + PROFILE.len() + 1);
+        let cfg_capacity = cfg_target.len().checked_add(PROFILE.len() + 1).ok_or_else(too_large)?;
+        let mut cfg = GuardedVec::with_capacity(cfg_capacity);
         let mut deps = GuardedVec::new();
         for (u, ((row, &keep), slot)) in all.iter().zip(keep_unit.iter()).zip(at.iter_mut()).enumerate() {
             let proc_macro = row.kind == UnitKind::ProcMacro;
@@ -276,7 +277,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             // component so e.g. `src_alt` does not stand in for `src`.
             let dir = krate.dir.trim_end_matches('/');
             let relative;
-            let pack_root = if dir.is_empty() || row.root.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')) {
+            let pack_root = if dir.is_empty() || matches!(row.root.strip_prefix(dir), Some(rest) if rest.starts_with('/')) {
                 row.root
             } else {
                 relative = join(dir, row.root);
@@ -364,40 +365,41 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         state.resize(crates.len(), Visit::New);
         let mut path = GuardedVec::new();
         let mut bytes = GuardedVec::new();
+        let missing_row = || crate::manifest_error(id, location, RecordRefused::Form { why: "missing kept toolchain dependency row" });
         for root in 0..crates.len() {
-            let visit = &mut state[root];
+            let visit = state.get_mut(root).ok_or_else(missing_row)?;
             if matches!(*visit, Visit::Keyed) {
                 continue;
             }
             *visit = Visit::Active;
             path.push((root, 0usize));
             while let Some((c, edge)) = path.pop() {
-                let deps = &mut raw_deps[c];
+                let deps = raw_deps.get_mut(c).ok_or_else(missing_row)?;
                 if let Some(&(_, d)) = deps.get(edge) {
-                    path.push((c, edge + 1));
-                    let visit = &mut state[d];
+                    path.push((c, edge.checked_add(1).ok_or_else(too_large)?));
+                    let visit = state.get_mut(d).ok_or_else(missing_row)?;
                     match *visit {
                         Visit::New => {
                             *visit = Visit::Active;
                             path.push((d, 0));
                         }
-                        Visit::Active => return Err(WorldError::ToolchainCycle { krate: crates[d].name }),
+                        Visit::Active => return Err(WorldError::ToolchainCycle { krate: crates.get(d).ok_or_else(missing_row)?.name }),
                         Visit::Keyed => {}
                     }
                     continue;
                 }
                 // Hand the resolver the same order we hash, including when two
                 // edges have the same extern name but different targets.
-                deps.sort_unstable_by_key(|&(name, d)| (name, crates[d].global_shard_seed()));
+                deps.sort_unstable_by_key(|&(name, d)| (name, crates.get(d).map(ToolchainCrate::global_shard_seed)));
                 bytes.clear();
-                bytes.extend_from_slice(&crates[c].key.0.0);
+                bytes.extend_from_slice(&crates.get(c).ok_or_else(missing_row)?.key.0.0);
                 for &(name, d) in deps.iter() {
                     bytes.extend_from_slice(&u64::try_from(name.len()).map_err(|_| too_large())?.to_le_bytes());
                     bytes.extend_from_slice(name.as_bytes());
-                    bytes.extend_from_slice(&crates[d].global_shard_seed().0);
+                    bytes.extend_from_slice(&crates.get(d).ok_or_else(missing_row)?.global_shard_seed().0);
                 }
-                crates[c].key = CrateItemKey(ContentId::of("blaze toolchain crate 3", &bytes));
-                state[c] = Visit::Keyed;
+                crates.get_mut(c).ok_or_else(missing_row)?.key = CrateItemKey(ContentId::of("blaze toolchain crate 3", &bytes));
+                *state.get_mut(c).ok_or_else(missing_row)? = Visit::Keyed;
             }
         }
         for (c, deps) in crates.iter_mut().zip(raw_deps) {

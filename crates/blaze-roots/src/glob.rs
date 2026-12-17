@@ -72,8 +72,8 @@ fn mixed_double_star(segment: &str) -> bool {
                         if let Some(high) = chars.as_str().strip_prefix('-') {
                             // As in blaze_glob's class_item, a POSIX name cannot be
                             // a range endpoint. Leave the dash and name as separate items.
-                            let named = high.strip_prefix("[:").is_some_and(|rest| {
-                                rest.split_inclusive(['[', ']']).next().is_some_and(|part| part.ends_with(":]"))
+                            let named = high.strip_prefix("[:").map_or(false, |rest| {
+                                rest.split_inclusive(['[', ']']).next().map_or(false, |part| part.ends_with(":]"))
                             });
                             if !high.starts_with(']') && !named {
                                 chars.next();
@@ -103,9 +103,9 @@ impl<'g> Glob<'g> {
         let literal = |tail: &str| !tail.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
         let kind = if pattern.is_literal() {
             MatchKind::Literal
-        } else if text.strip_prefix("**/").is_some_and(literal) {
+        } else if text.strip_prefix("**/").map_or(false, literal) {
             MatchKind::PathSuffix
-        } else if text.strip_prefix('*').is_some_and(literal) {
+        } else if text.strip_prefix('*').map_or(false, literal) {
             MatchKind::NameSuffix
         } else {
             MatchKind::General
@@ -124,10 +124,10 @@ impl<'g> Glob<'g> {
             MatchKind::Literal => name == self.as_str(),
             MatchKind::PathSuffix => self.as_str().strip_prefix("**/")
                 .and_then(|tail| name.strip_suffix(tail))
-                .is_some_and(|head| head.is_empty() || head.ends_with('/')),
+                .map_or(false, |head| head.is_empty() || head.ends_with('/')),
             MatchKind::NameSuffix => !name.is_empty() && self.as_str().strip_prefix('*')
                 .and_then(|tail| name.strip_suffix(tail))
-                .is_some_and(|head| !head.contains('/')),
+                .map_or(false, |head| !head.contains('/')),
             MatchKind::General => self.0.matches(name),
         }
     }
