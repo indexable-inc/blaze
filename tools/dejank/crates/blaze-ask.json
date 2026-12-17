@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ask",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 4127,
+  "wave": 3,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -16,6 +16,18 @@
         "crates/blaze-ask/src/need.rs",
         "crates/blaze-ask/src/sim_tests.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate unchecked indexing across ask, counts, and need",
+      "mechanism": "Replaced 65 unchecked indexing sites across ask.rs, counts.rs, and need.rs with checked .get/.get_mut accessors.",
+      "files": [
+        "crates/blaze-ask/src/ask.rs",
+        "crates/blaze-ask/src/counts.rs",
+        "crates/blaze-ask/src/need.rs"
+      ]
     }
   ],
   "open": [],
@@ -26,6 +38,7 @@
   },
   "conclusions": [
     "All 6 source files audited and cleared of P0/P1 defects; finite-enum wildcards eliminated (#3914).",
-    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

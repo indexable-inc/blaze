@@ -1,8 +1,8 @@
 {
   "crate": "blaze-hw-probe",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4127,
+  "wave": 4,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -29,6 +29,18 @@
         "crates/blaze-hw-probe/src/profile.rs",
         "crates/blaze-hw-probe/src/synth.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate narrowing casts and unchecked indexing in hardware probe",
+      "mechanism": "Replaced 16 narrowing casts and 2 unchecked indexing sites across probe.rs, profile.rs, and synth.rs with checked/widening conversions and safe accessors.",
+      "files": [
+        "crates/blaze-hw-probe/src/probe.rs",
+        "crates/blaze-hw-probe/src/profile.rs",
+        "crates/blaze-hw-probe/src/synth.rs"
+      ]
     }
   ],
   "open": [],
@@ -39,6 +51,7 @@
   },
   "conclusions": [
     "No unsafe code, FFI, sysctl, or CPUID exists in blaze-hw-probe; all 5 source files audited and cleared of P0/P1 defects (#3914).",
-    "H249 (#4127) removed Stage-0-incompatible div_ceil, is_multiple_of, and midpoint calls and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) removed Stage-0-incompatible div_ceil, is_multiple_of, and midpoint calls and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

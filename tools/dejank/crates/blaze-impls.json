@@ -2,7 +2,7 @@
   "crate": "blaze-impls",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4127,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -35,6 +35,7 @@
   },
   "conclusions": [
     "All 3 source files audited and cleared of P0/P1 defects; candidate iteration remains lazy and terminates on errors (#3914).",
-    "H249 (#4127) replaced Stage-0-incompatible is_none_or in lib.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) replaced Stage-0-incompatible is_none_or in lib.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

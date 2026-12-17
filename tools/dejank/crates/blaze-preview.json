@@ -1,8 +1,8 @@
 {
   "crate": "blaze-preview",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4127,
+  "wave": 6,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -49,6 +49,17 @@
         "crates/blaze-preview/src/lib.rs",
         "crates/blaze-preview/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate remaining expect calls and width-dependent casts in preview",
+      "mechanism": "Replaced 5 .expect() calls and 2 width-dependent casts across highlight.rs and lib.rs with checked/fallible conversions and safe control flow.",
+      "files": [
+        "crates/blaze-preview/src/highlight.rs",
+        "crates/blaze-preview/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -62,6 +73,7 @@
     "H202 static review only. Markdown processing is iterative. Standalone and embedded HTML use HtmlLimits::SHIPPED. Added URL policy assertions without running them.",
     "H221 applied a common 8 KiB destination limit and URL checks in markdown.rs to Markdown and HTML links and images. Reject whitespace, parent path segments, path entities, malformed percent escapes, encoded controls and encoded path delimiters. Preserve labels, query separators and quoted image titles. Added regression cases in tests.rs.",
     "H221 static review of production sources and the manifest only. No compilation or tests ran. blaze_data::Map iterates in insertion order, so table and field selection preserves source order. Markdown processing is iterative and HTML rendering uses HtmlLimits::SHIPPED. Preview produces structured GPU data and performs no filesystem resolution or browser markup emission. No listed Stage-0 traps or finite-enum wildcard arms remain.",
-    "H249 (#4127) aligned TOML preview with upstream blaze-toml without the unavailable data feature, bounded version/path allocations, and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) aligned TOML preview with upstream blaze-toml without the unavailable data feature, bounded version/path allocations, and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

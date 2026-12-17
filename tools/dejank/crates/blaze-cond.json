@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cond",
   "status": "clean",
-  "wave": 6,
-  "last_pr": 4127,
+  "wave": 7,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -43,6 +43,20 @@
       "files": [
         "crates/blaze-cond/src/bdd.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate remaining unchecked BDD/CFG/ISOP indexing and cap untrusted allocations",
+      "mechanism": "Replaced 64 unchecked accesses and 2 uncapped reservations across bdd.rs, cfg.rs, isop.rs, portable.rs, and space.rs with checked accessors and bounded reservations.",
+      "files": [
+        "crates/blaze-cond/src/bdd.rs",
+        "crates/blaze-cond/src/cfg.rs",
+        "crates/blaze-cond/src/isop.rs",
+        "crates/blaze-cond/src/portable.rs",
+        "crates/blaze-cond/src/space.rs"
+      ]
     }
   ],
   "open": [
@@ -65,6 +79,7 @@
     "All 10 source files audited with zero remaining P0/P1 defects; finite VarKind matching is explicit and portable encoding is preserved (#3914).",
     "Escaped cfg string literal P1 from #3890 closed in blaze-cond (#3955); blaze-unit-graph/src/cfg_matrix.rs can migrate from cfg::parse to cfg::parse_cfg in a follow-up lane.",
     "H221 static audit. The cfg reader rejects malformed identifiers and bare CR after line continuations. Core alphabetic and alphanumeric checks approximate Unicode identifiers because full XID tables are unavailable in the current dependencies. Failed ISOP construction clears partial cubes. Target lookup rejects contradictory and out-of-domain witnesses. Reviewed empty folds, negation arity, nesting limits, BDD collision checks, variable ordering and canonical import.",
-    "H249 (#4127) replaced Stage-0-incompatible div_ceil in bdd.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) replaced Stage-0-incompatible div_ceil in bdd.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }

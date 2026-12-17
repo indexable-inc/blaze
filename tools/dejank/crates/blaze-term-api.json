@@ -1,8 +1,8 @@
 {
   "crate": "blaze-term-api",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4127,
+  "wave": 5,
+  "last_pr": 4177,
   "fixed": [
     {
       "pr": 3914,
@@ -28,6 +28,18 @@
         "crates/blaze-term-api/src/registry.rs",
         "crates/blaze-term-api/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4177,
+      "lane": "H300",
+      "severity": "P1",
+      "summary": "Eliminate unchecked split, cap untrusted allocations, and make enum match exhaustive",
+      "mechanism": "Replaced 1 unchecked split, added 6 allocation caps, and eliminated 1 finite-enum wildcard arm across lib.rs, protocol.rs, and registry.rs.",
+      "files": [
+        "crates/blaze-term-api/src/lib.rs",
+        "crates/blaze-term-api/src/protocol.rs",
+        "crates/blaze-term-api/src/registry.rs"
+      ]
     }
   ],
   "open": [],
@@ -41,6 +53,7 @@
   "conclusions": [
     "All 4 source files audited and cleared of P0/P1 framing, protocol-ambiguity, persistence, and quadratic-cliff defects (#3914).",
     "H202 static audit simplified the final base64 quartet split in crates/blaze-term-api/src/registry.rs for Stage-0 using the existing nonempty and alignment checks. JSON input retains the 4 MiB message limit and 128-level depth limit.",
-    "H249 (#4127) removed Stage-0-incompatible div_ceil/is_none_or and aligned test input signatures (source-only audit; compilation and tests deferred per Horde directive)."
+    "H249 (#4127) removed Stage-0-incompatible div_ceil/is_none_or and aligned test input signatures (source-only audit; compilation and tests deferred per Horde directive).",
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
   ]
 }
