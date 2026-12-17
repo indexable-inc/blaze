@@ -48,7 +48,7 @@ use crate::{CliError, run_package};
 use super::{
     BuildMode, ExportCliError, ExportPhaseTimes, TargetTriple, check_export_flags, check_for_start,
     export_program, format_build_phases_line, format_link_phases_line, format_lto_phases_line,
-    select_build_mode,
+    output_path_in, select_build_mode,
 };
 use super::assemble::{
     AssemblePayload, AssembleRowInput, AssembledRecord, code_touches_tls, datum_to_export,
@@ -58,7 +58,7 @@ use super::assemble::{
 use super::jit::{JitRootBudget, JitRootsCommitted, plan_jit_build_pgo_warmup};
 use super::link::{
     self, CliExportRunner, DeltaLinkReport, DeltaSkipNote, IncrementalPatchAttempt, OutputTarget,
-    SLOTS_SIDECAR_SUFFIX, link_export_program, parse_output_target, read_existing_output_file,
+    SLOTS_SIDECAR_SUFFIX, ensure_output_parent_dir, link_export_program, parse_output_target, read_existing_output_file,
     select_incremental_layout, try_incremental_patch_link, write_executable, write_export_outputs,
     write_export_outputs_slices_send,
 };
@@ -192,10 +192,12 @@ fn usage_message<T>(result: Result<T, CliError>) -> &'static str {
 }
 
 #[test]
-fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_conflicts() {
+fn select_build_mode_uses_host_default_accepts_aot_experimental_and_refuses_conflicts() {
     let host = must_some(TargetTriple::host(), "supported host target");
-    assert_eq!(must_ok(select_build_mode(host, false, false, false), "default"), BuildMode::JitOnCall);
-    assert_eq!(must_ok(select_build_mode(host, true, false, false), "--jit"), BuildMode::JitOnCall);
+    if host != TargetTriple::Aarch64PcWindowsMsvc {
+        assert_eq!(must_ok(select_build_mode(host, false, false, false), "default"), BuildMode::JitOnCall);
+        assert_eq!(must_ok(select_build_mode(host, true, false, false), "--jit"), BuildMode::JitOnCall);
+    }
     assert_eq!(must_ok(select_build_mode(host, false, true, false), "--aot-experimental"), BuildMode::StandaloneAot);
     assert_eq!(must_ok(select_build_mode(host, false, true, true), "--aot-experimental --release"), BuildMode::StandaloneAot);
     let msg = usage_message(select_build_mode(host, true, true, false));
@@ -219,22 +221,18 @@ fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_confli
 #[test]
 fn windows_arm64_defaults_to_standalone_and_diagnoses_launcher_modes() {
     let target = TargetTriple::Aarch64PcWindowsMsvc;
-    assert_eq!(select_build_mode(target, false, false, false).expect("default"), BuildMode::StandaloneAot);
-    assert_eq!(select_build_mode(target, false, true, false).expect("standalone"), BuildMode::StandaloneAot);
-    match bstd::test::expect_err(select_build_mode(target, true, false, false)) {
-        CliError::Usage(msg) => assert!(msg.contains("--jit"), "got {msg:?}"),
-        other => panic!("expected Usage error, got {other:?}"),
-    }
+    assert_eq!(must_ok(select_build_mode(target, false, false, false), "default"), BuildMode::StandaloneAot);
+    assert_eq!(must_ok(select_build_mode(target, false, true, false), "standalone"), BuildMode::StandaloneAot);
+    let msg = usage_message(select_build_mode(target, true, false, false));
+    assert!(msg.contains("--jit"), "got {msg:?}");
     let flags = crate::Flags { active_target: Some(target), compile_all: true, ..crate::Flags::empty() };
-    match bstd::test::expect_err(check_export_flags(&flags)) {
-        CliError::Usage(msg) => assert!(msg.contains("--compile-all"), "got {msg:?}"),
-        other => panic!("expected Usage error, got {other:?}"),
-    }
+    let msg = usage_message(check_export_flags(&flags));
+    assert!(msg.contains("--compile-all"), "got {msg:?}");
 }
 
 #[test]
 fn executable_suffix_follows_target_and_preserves_explicit_paths() {
-    let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+    let frame = must_ok(Frame::with_reserve(1 << 16, bstd::mem::Tag::Other), "frame");
     let windows = TargetTriple::Aarch64PcWindowsMsvc;
     let linux = TargetTriple::Aarch64UnknownLinuxGnu;
     let mut flags = crate::Flags::empty();
@@ -483,14 +481,14 @@ fn windows_output_uses_the_same_directory_for_both_separators() {
 
     let heap = blaze_own::testing::heap();
     let io = Io::simulated(SimWorld::new(304, Limits::USUAL));
-    let fs = io.fs().expect("sim fs");
-    io.with_test_workers(core::num::NonZeroU32::new(1).expect("one worker"), |cx| {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    let fs = must_some(io.fs(), "sim fs");
+    io.with_test_workers(must_some(core::num::NonZeroU32::new(1), "one worker"), |cx| {
+        let frame = must_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other), "frame");
         let path = r"D:\dir\name.exe";
-        ensure_output_parent_dir(cx, &fs, path, heap).expect("create output directory");
-        write_executable(cx, &fs, path, b"PE bytes", heap).expect("publish executable");
-        let bytes = read_existing_output_file(cx, &fs, "D:/dir/name.exe", &frame, "exe", heap)
-            .expect("read executable").expect("present");
+        must_ok(ensure_output_parent_dir(cx, &fs, path, heap), "create output directory");
+        must_ok(write_executable(cx, &fs, path, b"PE bytes", heap), "publish executable");
+        let read = read_existing_output_file(cx, &fs, "D:/dir/name.exe", &frame, "exe", heap);
+        let bytes = must_some(must_ok(read, "read executable"), "present");
         assert_eq!(bytes.as_slice(), b"PE bytes");
     });
 }
