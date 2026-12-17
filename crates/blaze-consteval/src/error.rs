@@ -102,7 +102,7 @@ pub enum Refusal<'a> {
     NonzeroOnZero { name: &'static str },
     /// The constant panicked: the message's parts.
     Panic { parts: Vec<PanicPart<'a>, Alloc<'a>> },
-    /// An implicit discriminant one past its `repr` type's largest value.
+    /// A discriminant outside the range of its representation.
     DiscriminantOverflow { variant: u32 },
 
     // Bounds (rule 18).
@@ -248,7 +248,7 @@ impl fmt::Display for ConstError<'_> {
                 Ok(())
             }
             Refusal::DiscriminantOverflow { variant } => {
-                write!(f, "variant {variant}'s implicit discriminant overflows its `repr` type")
+                write!(f, "variant {variant}'s discriminant does not fit its `repr` type")
             }
             Refusal::StepLimit { limit } => write!(f, "more than {limit} steps"),
             Refusal::MemoryLimit { limit } => write!(f, "more than {limit} live bytes"),

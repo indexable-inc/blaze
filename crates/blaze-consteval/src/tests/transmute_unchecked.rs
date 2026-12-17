@@ -42,6 +42,22 @@ fn transmute_unchecked_reads_by_layout() {
     assert_eq!(eval_int(&mut w, "BITS"), Ok(u128::from(1f32.to_bits())), "through a `const fn`");
 }
 
+#[test]
+fn nan_bits_are_deterministic_after_arithmetic_and_conversion() {
+    let mut w = world();
+    w.konst("N", "f32", "transmute::<u32, f32>(0xffc0_0123u32)");
+    w.konst("SAME", "u32", "transmute::<f32, u32>(N as f32)");
+    w.konst("SUM", "u32", "transmute::<f32, u32>(N + 1.0f32)");
+    w.konst("WIDE", "u64", "transmute::<f64, u64>(N as f64)");
+    w.konst("DIV", "u64", "transmute::<f64, u64>(0.0f64 / 0.0f64)");
+    w.build();
+    assert_eq!(eval_int(&mut w, "SAME"), Ok(0xffc0_0123));
+    assert_eq!(eval_int(&mut w, "SUM"), Ok(0x7fc0_0000));
+    for name in ["WIDE", "DIV"] {
+        assert_eq!(eval_int(&mut w, name), Ok(0x7ff8_0000_0000_0000));
+    }
+}
+
 /// The checks are `transmute`'s: different sizes, an invalid `bool`, are refused by name.
 /// Prints `test tests::transmute_unchecked::transmute_unchecked_checks_as_transmute ... ok`.
 #[test]

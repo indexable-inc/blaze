@@ -69,3 +69,32 @@ fn compare_bytes_orders_unsigned_bytes() {
     assert_eq!(eval_int(&mut w, "EQUAL"), Ok(0), "the first two bytes only");
     assert!(refusal(&mut w, "PAST").contains("OutOfBounds"), "a range past the arrays is refused: {}", refusal(&mut w, "PAST"));
 }
+
+#[test]
+fn wrapping_offset_preserves_provenance_but_does_not_grant_access() {
+    let mut w = world();
+    let elem = w.fx.param(0);
+    let ptr = w.fx.ty(PNode::Ptr(Mutbl::Not, elem));
+    let count = w.ty("isize");
+    w.intrinsic("arith_offset", 1, &[ptr, count], ptr, Intrinsic::ArithOffset);
+    w.intrinsic("offset", 1, &[ptr, count], ptr, Intrinsic::Offset);
+    w.konst("BACK", "u32", "{
+        let a = [7u32, 11];
+        let before = arith_offset(&raw const a[0], -1isize);
+        unsafe { *arith_offset(before, 2isize) }
+    }");
+    w.konst("OUTSIDE", "u32", "{
+        let a = 7u32;
+        unsafe { *arith_offset(&raw const a, -1isize) }
+    }");
+    w.konst("CHECKED", "u32", "{
+        let a = 7u32;
+        let past = arith_offset(&raw const a, 2isize);
+        unsafe { *offset(past, -2isize) }
+    }");
+    w.build();
+    assert_eq!(eval_int(&mut w, "BACK"), Ok(11));
+    for name in ["OUTSIDE", "CHECKED"] {
+        assert!(refusal(&mut w, name).contains("OutOfBounds"));
+    }
+}

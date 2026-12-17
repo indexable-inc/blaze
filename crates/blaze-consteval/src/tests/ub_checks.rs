@@ -75,3 +75,19 @@ fn an_unknown_intrinsic_is_named_in_every_root() {
     assert_eq!(refusal(&mut w, "E1"), want, "the first root");
     assert_eq!(refusal(&mut w, "E2"), want, "the second root, from the kept code");
 }
+
+#[test]
+fn copied_constants_cannot_publish_writable_temporaries() {
+    let mut w = world();
+    let cell = w.strukt("UnsafeCell", &[("value", "u8")]);
+    w.unsafe_cell_is(cell);
+    w.strukt("Wrapper", &[("cell", "UnsafeCell")]);
+    w.konst("CELL", "&Wrapper", "&Wrapper { cell: UnsafeCell { value: 1 } }");
+    w.konst("MUTABLE", "&mut u8", "&mut 1u8");
+    w.konst("EMPTY", "&mut ()", "&mut ()");
+    w.build();
+    for name in ["CELL", "MUTABLE"] {
+        assert_eq!(w.eval(name).expect_err(name).refusal, Refusal::WriteToImmutable);
+    }
+    w.eval("EMPTY").expect("zero-sized borrow");
+}
