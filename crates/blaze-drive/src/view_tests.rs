@@ -8,9 +8,9 @@
 //! crate of its own": every (body, holder) reads that unit's answer. The planted control is the
 //! rule before D191: the first holder checks alone and the others take its row.
 
-use std::collections::BTreeMap;
-use std::format;
-use std::vec::Vec;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};

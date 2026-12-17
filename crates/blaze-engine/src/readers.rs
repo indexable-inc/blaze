@@ -30,6 +30,7 @@ use blaze_own::{Alloc, BTreeMap, DropWith, LinearGuard, SharedAlloc};
 
 use crate::engine::{CellId, Plant, SMap};
 use crate::last::{guard_column, guarded_column, try_guarded_column};
+use crate::pages::bep7::{opt_u32, sat_usize};
 use crate::runs::newest_by;
 
 /// The bytes an edge needs at the least: a cell and a reader, as the engine names them.
@@ -81,16 +82,15 @@ impl From<blaze_own::AllocFailure> for ReaderIndexOverflow {
 }
 
 fn name_index(i: usize) -> Result<u32, ReaderIndexOverflow> {
-    u32::try_from(i).map_err(|_| ReaderIndexOverflow::NameIndexOverflow(i))
+    opt_u32(i).ok_or(ReaderIndexOverflow::NameIndexOverflow(i))
 }
 
 fn cell_index(i: usize) -> Result<u32, ReaderIndexOverflow> {
-    u32::try_from(i).map_err(|_| ReaderIndexOverflow::CellIndexOverflow(i))
+    opt_u32(i).ok_or(ReaderIndexOverflow::CellIndexOverflow(i))
 }
 
 fn rank_of(map: &[u32], id: u32) -> Result<u32, ReaderIndexOverflow> {
-    let i = usize::try_from(id).map_err(|_| ReaderIndexOverflow::MissingRank(id))?;
-    map.get(i).copied().ok_or(ReaderIndexOverflow::MissingRank(id))
+    map.get(sat_usize(id)).copied().ok_or(ReaderIndexOverflow::MissingRank(id))
 }
 
 /// Tail buffer capacity retained after a seal (bytes): larger tails are released back to the
@@ -540,11 +540,10 @@ impl<'a> ReaderEdits<'a> {
     pub fn edits_of(&self, cell: CellId) -> Option<Edits<'_>> {
         match &self.repr {
             EditsRepr::Compact(CompactParts { edges, cells, names, .. }) => {
-                let of_idx = u32::try_from(names.binary_search(&cell.of).ok()?).ok()?;
-                let cell_idx = u32::try_from(
+                let of_idx = opt_u32(names.binary_search(&cell.of).ok()?)?;
+                let cell_idx = opt_u32(
                     cells.binary_search_by(|cc| cc.of.cmp(&of_idx).then_with(|| cc.cell.cmp(&cell.cell))).ok()?,
-                )
-                .ok()?;
+                )?;
                 let slice = edges.cell(cell_idx)?;
                 (slice.len != 0).then_some(Edits { slice: EditsSlice::Compact { edges: slice, names: names.as_slice() } })
             }
@@ -1020,7 +1019,7 @@ impl<'e> Edits<'e> {
     pub fn get(&self, reader: &Name) -> Option<bool> {
         match self.slice {
             EditsSlice::Compact { edges, names } => {
-                let nr = u32::try_from(names.binary_search(reader).ok()?).ok()?;
+                let nr = opt_u32(names.binary_search(reader).ok()?)?;
                 let at = edges.partition_point(|edge| edge_reader(edge) < nr)?;
                 let edge = *edges.get(at)?;
                 (edge_reader(edge) == nr).then_some(edge_reads(edge))
@@ -1158,15 +1157,12 @@ impl<'a> Paired<'a> {
             return Ok(id);
         }
         let id = name_index(self.names.len())?;
-        // Grow the reverse map before publishing a dense ID. A refused map
-        // allocation must not leave a duplicate name on the next insertion.
+        // Reserve the dense slot before publishing its ID. The push cannot grow.
         let had_map = self.name_map.capacity();
-        if self.name_map.len() == had_map {
-            self.name_map.try_reserve(1)?;
-        }
         let had_vec = self.names.capacity();
-        with alloc = self.alloc.local() { self.names.try_push(name) }.map_err(|r| r.why)?;
-        let _ = self.name_map.insert(key, id);
+        with alloc = self.alloc.local() { self.names.try_reserve(1) }?;
+        self.name_map.try_get_or_insert_with(&key, |&key| (key, id))?;
+        with alloc = self.alloc.local() { self.names.push(name) };
         self.allocations = self.allocations.saturating_add(u64::from(self.names.capacity() != had_vec))
             .saturating_add(u64::from(self.name_map.capacity() != had_map));
         Ok(id)
@@ -1178,12 +1174,10 @@ impl<'a> Paired<'a> {
         }
         let cid = cell_index(self.cells.len())?;
         let had_map = self.cell_map.capacity();
-        if self.cell_map.len() == had_map {
-            self.cell_map.try_reserve(1)?;
-        }
         let had_vec = self.cells.capacity();
-        with alloc = self.alloc.local() { self.cells.try_push(key) }.map_err(|r| r.why)?;
-        let _ = self.cell_map.insert(key, cid);
+        with alloc = self.alloc.local() { self.cells.try_reserve(1) }?;
+        self.cell_map.try_get_or_insert_with(&key, |&key| (key, cid))?;
+        with alloc = self.alloc.local() { self.cells.push(key) };
         self.allocations = self.allocations.saturating_add(u64::from(self.cells.capacity() != had_vec))
             .saturating_add(u64::from(self.cell_map.capacity() != had_map));
         Ok(cid)
@@ -1212,7 +1206,7 @@ impl<'a> Paired<'a> {
         if self.tail.len() == self.tail.capacity() {
             self.reserve_tail(1)?;
         }
-        let place = u32::try_from(self.tail.len()).map_err(|_| ReaderIndexOverflow::TailIndexOverflow(self.tail.len()))?;
+        let place = opt_u32(self.tail.len()).ok_or(ReaderIndexOverflow::TailIndexOverflow(self.tail.len()))?;
         with alloc = self.alloc.local() { self.tail.push(try_tail_pack(cell, reader, reads, place)?) };
         self.writes = self.writes.saturating_add(1);
         Ok(())
@@ -1307,7 +1301,7 @@ impl<'a> Paired<'a> {
         });
         for (rank, &id) in name_order.iter().enumerate() {
             let missing = ReaderIndexOverflow::MissingRank(id);
-            let idx = usize::try_from(id).map_err(|_| missing)?;
+            let idx = sat_usize(id);
             with alloc = cap { sorted_names.push(*names.get(idx).ok_or(missing)?) };
             *name_rank.get_mut(idx).ok_or(missing)? = name_index(rank)?;
         }
@@ -1354,7 +1348,7 @@ impl<'a> Paired<'a> {
         }
         for (rank, &id) in cell_order.iter().enumerate() {
             let missing = ReaderIndexOverflow::MissingRank(id);
-            let idx = usize::try_from(id).map_err(|_| missing)?;
+            let idx = sat_usize(id);
             with alloc = cap { sorted_cells.push(*cells.get(idx).ok_or(missing)?) };
             *cell_rank.get_mut(idx).ok_or(missing)? = cell_index(rank)?;
         }
@@ -1570,7 +1564,7 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         scratch.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         for &(reader_id, _, reads) in newest_by(scratch, |write| write.0) {
             let missing = ReaderIndexOverflow::MissingRank(reader_id);
-            let id = usize::try_from(reader_id).map_err(|_| missing)?;
+            let id = sat_usize(reader_id);
             out.try_push((*names.get(id).ok_or(missing)?, reads)).map_err(|r| r.why)?;
         }
         // Preserve exact ascending `Name` order (Rule 25).

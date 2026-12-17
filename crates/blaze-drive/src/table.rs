@@ -442,8 +442,8 @@ impl<K: Hashed, A: Allocator + Clone> Set<K, A> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::format;
+    use alloc::collections::BTreeMap;
+    use alloc::format;
 
     use blaze_own::Alloc;
     use blaze_sim::{Broke, Config as SimConfig, check};

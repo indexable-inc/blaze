@@ -22,7 +22,6 @@
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::cells::Cell;
@@ -463,16 +462,14 @@ fn moved_back(history: &[BTreeMap<CellId, ContentId>], from: u64, to: u64, id: &
 }
 
 /// Request `k`'s entries: the generation form's are a superset of the digest form's, and each
-/// extra one is identical and explained by a move-back. Gives the extras' count.
-fn judge(k: u64, mem: &Finished<'static>, by_gen: &Finished<'static, GenLast>, before: &Before, history: &[BTreeMap<CellId, ContentId>]) -> Result<u64, Broke> {
+/// extra one is identical and explained by a move-back.
+fn judge(k: u64, mem: &Finished<'static>, by_gen: &Finished<'static, GenLast>, before: &Before, history: &[BTreeMap<CellId, ContentId>]) -> Result<(), Broke> {
     let ours: BTreeSet<Name> = mem.entered.iter().copied().collect();
     let theirs: BTreeSet<Name> = by_gen.entered.iter().copied().collect();
     for name in ours.iter() {
         oracle(theirs.contains(name), || format!("request {k}: the digest form entered {name:?} and the generation form did not: a stale answer"))?;
     }
-    let mut extras = 0u64;
     for name in theirs.difference(&ours) {
-        extras += 1;
         let identical = by_gen.causes.iter().any(|entered| entered.name == *name && entered.identical);
         oracle(identical, || format!("request {k}: {name:?}, entered by generation alone, came out other bytes than its last row"))?;
         let explained = before.get(name).is_some_and(|(serial, reads)| reads.iter().any(|id| moved_back(history, *serial, k, id)));
@@ -480,7 +477,7 @@ fn judge(k: u64, mem: &Finished<'static>, by_gen: &Finished<'static, GenLast>, b
             format!("request {k}: {name:?}, entered by generation alone, read no cell that moved after its row and back: a move-back is the rule's only cost")
         })?;
     }
-    Ok(extras)
+    Ok(())
 }
 
 /// Every cell's digest in the generation form: the history the test keeps (the form does not).
@@ -488,17 +485,9 @@ fn digests(by_gen: &GenLast) -> BTreeMap<CellId, ContentId> {
     by_gen.cells.iter().map(|(id, (digest, _))| (*id, *digest)).collect()
 }
 
-/// What the clean twin counts across its histories.
-#[derive(Default)]
-struct Tally {
-    extras: u64,
-    entered: u64,
-    histories: u64,
-}
-
 /// One history (sim.rs's mix, as last_sim.rs's twin), each request on `Engine<Answer>` with no bug
 /// and on `Engine<GenLast>` with `bug`, judged after each.
-fn gen_twin(tape: &Tape, bug: Bug, tally: &mut Tally) -> Result<(), Broke> {
+fn gen_twin(tape: &Tape, bug: Bug) -> Result<(), Broke> {
     let mut world = first_world(tape);
     let everything: BTreeSet<usize> = (0..world.crates.len()).collect();
     let mut mem = Answer::new_in(alloc());
@@ -532,38 +521,32 @@ fn gen_twin(tape: &Tape, bug: Bug, tally: &mut Tally) -> Result<(), Broke> {
         let ours = request(&world, mem, &changed, scope.clone(), Plant::None, pool).map_err(|error| Broke::Harness(format!("request {k} by digest failed: {error}")))?;
         let theirs = request(&world, by_gen,&changed, scope, bug.plant(), pool).map_err(|error| Broke::Oracle(format!("request {k} by generation failed: {error}")))?;
         last_plans = plans;
-        tally.extras += judge(k, &ours, &theirs, &before, &history)?;
-        tally.entered += crate::pages::bep7::sat_u64(theirs.entered.len());
+        judge(k, &ours, &theirs, &before, &history)?;
         same_tables(k, &ours.answer, &theirs.answer)?;
         history.push(digests(&theirs.answer));
         mem = ours.answer;
         by_gen = theirs.answer;
     }
-    tally.histories += 1;
     Ok(())
 }
 
-/// Expected: "extra entries by generation: E of N over H histories", E a small share of N (each a
-/// body text that moved and moved back while its crate was out of scope, or the like), and ok.
 #[test]
 fn generation_form_enters_a_superset() {
-    let mut tally = Tally::default();
-    check(SimConfig::cases(300), |tape| gen_twin(tape, Bug::None, &mut tally));
-    println!("extra entries by generation: {} of {} over {} histories", tally.extras, tally.entered, tally.histories);
+    check(SimConfig::cases(300), |tape| gen_twin(tape, Bug::None));
 }
 
 /// A cell re-made to equal bytes advances its generation: a reader is entered with nothing it
 /// read ever taking another digest (caught by the explanation of extras).
 #[test]
 fn control_identical_remakes_moving_are_caught() {
-    control(SimConfig::cases(300), Bug::None, Bug::IdenticalMoves, "", |tape, bug| gen_twin(tape, bug, &mut Tally::default()));
+    control(SimConfig::cases(300), Bug::None, Bug::IdenticalMoves, "", gen_twin);
 }
 
 /// `Overlay::saw` takes a reader of the last answer to have seen a cell this request moved: the
 /// reader is never entered (a stale answer).
 #[test]
 fn control_saw_ignoring_the_request_is_caught() {
-    control(SimConfig::cases(300), Bug::None, Bug::SawIgnoresRequest, "", |tape, bug| gen_twin(tape, bug, &mut Tally::default()));
+    control(SimConfig::cases(300), Bug::None, Bug::SawIgnoresRequest, "", gen_twin);
 }
 
 /// Skipping a cell's `moved_at` generation bump on a real digest change leaves generation-checked
@@ -571,7 +554,7 @@ fn control_saw_ignoring_the_request_is_caught() {
 /// answer immediately (Rule 43 planted-bug control).
 #[test]
 fn control_skip_generation_bump_is_caught() {
-    control(SimConfig::cases(300), Bug::None, Bug::SkipGenerationBump, "", |tape, bug| gen_twin(tape, bug, &mut Tally::default()));
+    control(SimConfig::cases(300), Bug::None, Bug::SkipGenerationBump, "", gen_twin);
 }
 
 /// The fixture's tool, file and two heads: `SECOND` reads `FIRST`'s cell, both at Heads wave 0.
@@ -705,7 +688,7 @@ fn control_serial_at_the_end_is_caught() {
         panic!("the clean same-request history broke: {broke:?}");
     }
     match same_request_history(Bug::SerialAtEnd) {
-        Err(Broke::Oracle(why)) => println!("plant SerialAtEnd caught: {why}"),
+        Err(Broke::Oracle(_)) => {}
         other @ (Ok(_) | Err(_)) => panic!("the row's serial from the request's end was not caught: {other:?}"),
     }
 }

@@ -127,6 +127,7 @@ impl Profile {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn profile_totals_saturate() {
     let mut profile = Profile::default();

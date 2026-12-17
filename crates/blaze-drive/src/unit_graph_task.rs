@@ -251,7 +251,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             let Some(locked) = self.lock.packages.get(id.index()) else {
                 return UnitGraphTaskError::InvalidLockId { id };
             };
-            packages.push(blaze_own::format_in!(alloc, "{} {}", locked.name, locked.version));
+            packages.push(blaze_own::text::format(alloc, format_args!("{} {}", locked.name, locked.version)));
         }
         let findings = core::mem::replace(&mut self.findings, with alloc = alloc { Scratch::from_iter([]) });
         UnitGraphTaskError::Missing { packages, findings }

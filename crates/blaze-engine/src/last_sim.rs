@@ -11,12 +11,10 @@
 //! [`rows_touched_by_one_edit`] is the cost claim: one edit to a 2,000-task answer asks for a
 //! twentieth of its rows or fewer.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ::alloc::collections::{BTreeMap, BTreeSet};
 use ::alloc::format;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
-use std::sync::Mutex;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::key::{ABSENT, Key, Name};
@@ -72,8 +70,8 @@ pub(crate) struct SimLast {
     owed_cells: StdVec<(u32, u64)>,
     /// By task.
     findings: StdVec<u32>,
-    /// The distinct rows asked for.
-    touched_rows: Mutex<BTreeSet<u32>>,
+    /// One flag per dense task handle. Worker views share this oracle.
+    touched_rows: StdVec<AtomicBool>,
     touched_reads: AtomicU64,
     touched_readers: AtomicU64,
 }
@@ -157,6 +155,7 @@ impl SimLast {
         let findings = answer.with_findings.iter().map(task).collect();
         SimLast {
             serial: answer.serial.0,
+            touched_rows: names.iter().map(|_| AtomicBool::new(false)).collect(),
             names,
             cells,
             rows,
@@ -166,7 +165,6 @@ impl SimLast {
             owed,
             owed_cells,
             findings,
-            touched_rows: Mutex::new(BTreeSet::new()),
             touched_reads: AtomicU64::new(0),
             touched_readers: AtomicU64::new(0),
         }
@@ -228,7 +226,9 @@ impl SimLast {
     }
 
     fn touch(&self, task: u32) {
-        self.touched_rows.lock().expect("touched-row accounting poisoned").insert(task);
+        if let Some(flag) = self.touched_rows.get(sat_usize(task)) {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     fn found_row(&self, task: u32) -> Option<&SimRow> {
@@ -464,7 +464,7 @@ impl LastAnswer for SimLast {
     }
 
     fn touched(&self) -> Touched {
-        let rows = sat_u64(self.touched_rows.lock().expect("touched-row accounting poisoned").len());
+        let rows = sat_u64(self.touched_rows.iter().filter(|flag| flag.load(Ordering::Relaxed)).count());
         Touched { rows, reads: self.touched_reads.load(Ordering::Relaxed), readers: self.touched_readers.load(Ordering::Relaxed), bytes: 0 }
     }
 }
@@ -818,7 +818,6 @@ fn control_stale_readers_are_caught() {
 /// One crate of 134 files, seven items each (sig `id % 4`: no derive; body 1: no finding, no
 /// constant; no references): 2,011 tasks. One body edit enters its outline and its body, and asks
 /// the last answer for a twentieth of its rows or fewer.
-/// Expected: "rows touched T of 2011" with T below 100.
 #[test]
 fn rows_touched_by_one_edit() {
     let mut next = 0u32;
@@ -849,7 +848,6 @@ fn rows_touched_by_one_edit() {
         Err(error) => panic!("the edit failed: {error}"),
     };
     let touched = after.touched.rows;
-    println!("rows touched {touched} of {total} (entered {}, reads walked {}, readers {})", after.report.entered, after.touched.reads, after.touched.readers);
     assert_eq!(after.report.entered, 2, "one body edit enters its outline and its body: {:?}", &after.entered[..]);
     assert!(touched * 20 < sat_u64(total), "rows touched {touched} of {total}: one edit asked for a twentieth of the answer or more");
 }
@@ -934,5 +932,4 @@ fn encode_changes_repages_when_growing_from_small_base() {
     assert!(repaged.bits > base_root.bits, "growing from tiny base must increase bits: {} -> {}", base_root.bits, repaged.bits);
     assert_eq!(repaged.bits, expected.bits, "repaged bits match full encode");
     assert_eq!(repaged.root, expected.root, "repaged root is byte-for-byte identical to full encode");
-    println!("repaged {} -> {} bits ({} bytes, {} pages), root matches full encode", base_root.bits, repaged.bits, repaged.bytes, repaged.pages.len());
 }

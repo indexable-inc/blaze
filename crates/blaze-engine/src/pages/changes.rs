@@ -3344,10 +3344,10 @@ where
     }
     let mut sorted_cells = guarded_column(new_cells.len(), alloc.local());
     for cid in new_cells.iter() {
-        let of = staged.id_of(cid.of).ok_or(PagesError::Total {
+        let of = staged.table().id_of(cid.of).ok_or(PagesError::Total {
             page: content_page_of(cid.of, last.bits), field: "cell owner in task table",
         })?;
-        if staged.cell_no_of_parts(of, cid.cell).is_none() {
+        if staged.table().cell_no_of_parts(of, cid.cell).is_none() {
             with alloc = alloc.local() { sorted_cells.push((of, cid.cell)) };
         }
     }
@@ -3368,8 +3368,8 @@ where
             }
         }
     }
-    let (chunk_keys, chunk_puts) = staged.stage_dirty(alloc)?;
-    let mut encoded = encode_changes_inner(kept, last, Some((&staged, chunk_keys)), alloc, &mut get_record, run_pages)?;
+    let (chunk_keys, chunk_puts) = staged.table().stage_dirty(alloc)?;
+    let mut encoded = encode_changes_inner(kept, last, Some((staged.table(), chunk_keys)), alloc, &mut get_record, run_pages)?;
     // Drop callback captures before publishing in case a destructor unwinds.
     core::mem::drop(get_record);
     // Insert dirty BEXT chunks before the final root record in durable order.

@@ -1,6 +1,11 @@
 {
   "crate": "blaze-engine",
   "status": "dirty",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Host tests still use std for threads, timing, synchronization, panic recovery and benchmark reporting.",
+    "pages::encode_par, encode_at_bits and encode_planted panic through require_whole_answer on encoding failure. CLI callers still use these infallible entry points."
+  ],
   "wave": 4,
   "last_pr": 4077,
   "fixed": [
@@ -296,6 +301,34 @@
         "crates/blaze-engine/src/shell_sim.rs",
         "crates/blaze-engine/src/task_table.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H436",
+      "severity": "P2",
+      "summary": "Replace TaskEdit and DeltaRecord dereferencing with explicit reads and migrate test oracles to alloc and core",
+      "mechanism": "Use TaskEdit::table and DeltaRecord::fields. Keep count and capacity context on conversion failure, propagate allocation errors in reader and projection maps, and document the unwrap expectation on require_whole_answer. Use local Cell and RefCell counters, atomic flags for Sync readers and kept::File::new for replay. Track distinct known task IDs in SimLast and let unknown IDs return a miss without indexing past the flags. Remove print-only diagnostics.",
+      "files": [
+        "crates/blaze-engine/src/action_sched.rs",
+        "crates/blaze-engine/src/delta_answer.rs",
+        "crates/blaze-engine/src/finish_scale_sim.rs",
+        "crates/blaze-engine/src/headers_sim.rs",
+        "crates/blaze-engine/src/last_gen_sim.rs",
+        "crates/blaze-engine/src/last_sim.rs",
+        "crates/blaze-engine/src/lib.rs",
+        "crates/blaze-engine/src/overlay.rs",
+        "crates/blaze-engine/src/owed_by_generation_sim.rs",
+        "crates/blaze-engine/src/owed_rows_sim.rs",
+        "crates/blaze-engine/src/pages.rs",
+        "crates/blaze-engine/src/pages/changes.rs",
+        "crates/blaze-engine/src/pages_sim.rs",
+        "crates/blaze-engine/src/plan_file_sim.rs",
+        "crates/blaze-engine/src/project.rs",
+        "crates/blaze-engine/src/readers.rs",
+        "crates/blaze-engine/src/readers_sim.rs",
+        "crates/blaze-engine/src/shell_sim.rs",
+        "crates/blaze-engine/src/task_table.rs"
+      ]
     }
   ],
   "open": [
@@ -322,6 +355,7 @@
     "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in #3958 (H94), panicking ReaderIndex/ReaderEdits wrappers retired in #4035 (H164), and deep cache-key/invalidation, concurrency, rollback, memory-retention, and Stage-0/wildcard sweep completed in H204. Remaining open items are the blaze-cli migration off pages::encode_par (crates/blaze-cli/src/engine_answer.rs:4691) and the v1 sim-kept.tapes refresh from #3885."
   },
   "conclusions": [
+    "H436 found 0 numeric or pointer as casts in production and 0 in tests, removed 0. Static review of #4267 found lint issues and no compile or callsite type mismatch. No external DeltaRecord uses found. The CLI retains encode_par, encode_at_bits and encode_planted. Test-only extern crate std remains for real threads, Instant, shared job locking, OnceLock, catch_unwind and the ignored page benchmark report. Keep explicit derives for Rust 2024 until the edition change enables redundant_auto_derive. No builds, compiler checks or tests ran.",
     "H390 changes 37 public callable signatures including 2 ReaderIndex methods, plus 13 existing public types counted once each. Removed 111 map_err(|_| ...) sites and added 11 contextual conversions for a net reduction of 100. Handled 1 ignored scheduler Result. Replaced 0 macros and removed 0 allow attributes. External callers retain encode_par, encode_at_bits, encode_planted and after_with. Static review only.",
     "H347 found no production numeric or pointer casts. The source scan includes simulations. Public pages::encode_par remains unchanged. Runs::into_sorted copies a single sealed run into the public SVec. Static review only. No compilation or tests ran.",
     "H301 preserved the CLI signature of pages::encode_par. The four infallible wrappers can still panic on encoding failure. Migrating CLI callers to try_encode_par remains open. Static review only. No builds, compiler checks or tests ran.",
@@ -334,6 +368,10 @@
     {
       "lane": "H390",
       "summary": "Migrate engine-only vector and encoding APIs and retain allocation and overflow details"
+    },
+    {
+      "lane": "H436",
+      "summary": "Replace TaskEdit and DeltaRecord dereferencing with explicit reads and migrate test oracles to alloc and core"
     }
   ]
 }

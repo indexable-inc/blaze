@@ -1,6 +1,10 @@
 {
   "crate": "blaze-drive",
   "status": "dirty",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Encoded implements Deref in record.rs for blaze-cli callers in front_load.rs and engine_answer.rs. Migrate those callers to Encoded::try_as_slice before removing Deref."
+  ],
   "wave": 4,
   "last_pr": 4077,
   "fixed": [
@@ -114,16 +118,34 @@
         "crates/blaze-drive/src/view_tests.rs",
         "crates/blaze-drive/src/wire.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H436",
+      "severity": "P2",
+      "summary": "Move test imports to alloc and preserve wire error context",
+      "mechanism": "Replace the test extern crate std with alloc, gate the profile test, propagate condition model failures, and use the formatting function directly. Validate wire counts and split words while retaining invalid values. Add a split boundary test and document the unwrap expectation on Encoded::as_slice.",
+      "files": [
+        "crates/blaze-drive/src/condition.rs",
+        "crates/blaze-drive/src/lib.rs",
+        "crates/blaze-drive/src/profile.rs",
+        "crates/blaze-drive/src/record.rs",
+        "crates/blaze-drive/src/table.rs",
+        "crates/blaze-drive/src/unit_graph_task.rs",
+        "crates/blaze-drive/src/verified.rs",
+        "crates/blaze-drive/src/view_tests.rs",
+        "crates/blaze-drive/src/wire.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "Handle Encoded::try_as_slice before publication and retire the infallible byte accessor",
+      "summary": "Migrate CLI callers to Encoded::try_as_slice and remove Encoded's Deref implementation before enabling blaze-2026.11.",
       "files": [
         "crates/blaze-drive/src/record.rs"
       ],
-      "blocked_by": "CLI callers in units.rs and engine_store.rs consume record bytes directly."
+      "blocked_by": "blaze-cli/src/front_load.rs:393 requires Deref<Target = [u8]> and engine_answer.rs:7154 coerces &Encoded to a slice. units.rs and engine_store.rs also consume record bytes. The edition gate on Deref implementations cannot be suppressed."
     },
     {
       "severity": "P2",
@@ -131,7 +153,7 @@
       "files": [
         "crates/blaze-drive/src/not_run.rs"
       ],
-      "blocked_by": "crates/blaze-cli/src/not_checked.rs reports every by_cause error as a cycle, including NotRunError::Alloc."
+      "blocked_by": "crates/blaze-cli/src/not_checked.rs:57 reports every by_cause error as a cycle, including NotRunError::Alloc."
     }
   ],
   "placement": {
@@ -140,6 +162,7 @@
     "notes": "H13 (#3879) and H45 (#3902) fixes landed, Wave-3 clean sign-off recorded (#3943), and H204 hardened verification bypass gating, unit-graph session/lock validation, cycle reporting, saturating profile counters, view holder bounds, and exhaustive Stage-0-clean matches."
   },
   "conclusions": [
+    "H436 found 0 numeric or pointer as casts in production and 0 in tests, removed 0. Static review of #4267 found lint issues and no compile or callsite type mismatch. Zero std:: uses or extern crate std remain. Encoded still implements Deref for blaze-cli front_load.rs:393 and engine_answer.rs:7154, blocking the edition change. not_checked.rs:57 still reports NotRunError::Alloc as a cycle. Keep explicit derives for Rust 2024 until the edition change enables redundant_auto_derive. No builds, compiler checks or tests ran.",
     "H390 changes 4 public callable signatures and 2 existing error enums (NotRunError and WireWhy). TableError is new. Removed 4 map_err(|_| ...) sites, 0 macros and 0 allow attributes. No ignored Result was found. External callers need no signature restoration. Static review only.",
     "H347 found no production numeric or pointer casts. The source scan includes test modules. Public task fields, fetch index and Table::take_all retain their allocator-bearing types. Static review only. No compilation or tests ran.",
     "H301 reserves Base for a present holder at rank zero. A missing rank, including zero in an empty plan, hashes the rank and holder list in a separate domain so lookups miss planned rows. Callers need try_index to distinguish refusal from an empty plan. Static review only. No builds, compiler checks or tests ran.",
@@ -153,6 +176,10 @@
     {
       "lane": "H390",
       "summary": "Make table insertion and fetch failure recording fallible and guard dense entries"
+    },
+    {
+      "lane": "H436",
+      "summary": "Move test imports to alloc and preserve wire error context"
     }
   ]
 }

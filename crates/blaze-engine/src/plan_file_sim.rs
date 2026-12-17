@@ -27,7 +27,6 @@
 
 use ::alloc::collections::BTreeMap;
 use ::alloc::vec::Vec as StdVec;
-use std::println;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};
@@ -263,7 +262,6 @@ fn a_found_file_is_planned_as_the_walk_plans_it() {
     let literal = fresh(TEXTS, Plans::Literal);
     let found = fresh(TEXTS, Plans::Found);
     let (rows_l, rows_f) = (seen(&literal.answer), seen(&found.answer));
-    println!("literal rows {:?}\nfound rows {:?}", rows_l.keys().collect::<StdVec<_>>(), rows_f.keys().collect::<StdVec<_>>());
     assert_eq!(rows_l, rows_f, "the found file's rows are the literal plan's");
     assert!(rows_f.get(&B).is_some_and(|row| !row.7), "B's row is a planned row, never an inline one");
     assert_eq!(plan_of(&literal.answer, B), plan_of(&found.answer, B), "B's plan is the literal plan's");
