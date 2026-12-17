@@ -1,6 +1,8 @@
 {
   "crate": "blaze-lazy-demand",
   "status": "clean",
+  "lane": "H458",
+  "edition_2026_11_ready": true,
   "wave": 3,
   "last_pr": 4060,
   "fixed": [
@@ -54,16 +56,25 @@
       "files": [
         "crates/blaze-lazy-demand/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H458",
+      "severity": "P1",
+      "summary": "Remove direct bstd paths from demand analysis and its tests.",
+      "mechanism": "Accept Provide for Arena, use Alloc for skipped files and sets, and preserve duplicate binding order with blaze_own::Vec::try_sort_stable_by. Tests use Erased<HeapArena>, explicit formatting and bump-backed strings. The existing blaze-std dependency pulls in blaze-mem, enabling blaze-own/std for HeapArena.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "DemandPlan.skipped_module_files retains Vec<Name, &Frame>. The analyzer still declines pruning via Option when graph construction or solving fails.",
+      "summary": "The analyzer still declines pruning via Option when graph construction or solving fails.",
       "files": [
         "crates/blaze-lazy-demand/src/lib.rs"
       ],
-      "blocked_by": "One external analyzer call at crates/blaze-cli/src/engine_check.rs:10915 and one field read at :10931."
+      "blocked_by": "The analyzer caller in crates/blaze-cli/src/engine_check.rs matches Option and returns default counters on None."
     },
     {
       "severity": "P2",
@@ -80,6 +91,7 @@
     "notes": "Extracted cleanly from blaze-cli as #![no_std] #![blaze::sans_io] in #3871."
   },
   "conclusions": [
+    "H458 static audit/refactor only. No local builds, checks or tests ran. Verified the CLI Frame provider, skipped_module_files.as_slice(), attribute re-export and live streaming signatures. No caller or manifest changes needed. No direct std or bstd references, numeric or pointer casts, macro definitions, allow attributes or unsafe code found.",
     "Pure #![no_std] #![blaze::sans_io] demand state machine with zero open P0/P1 issues and optimal crate boundary (#3871).",
     "Wave-3 H178 (#4060) hardened blaze-lazy-demand against hostile Rust source and degenerate/cyclic demand graphs with zero remaining P0/P1s.",
     "H227 source review only. File offsets are confined to source slicing. Attribute recursion already has a 64-level budget.",

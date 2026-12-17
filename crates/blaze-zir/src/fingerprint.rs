@@ -61,17 +61,26 @@ fn kind(view: ZirView<'_>, item: usize) -> ItemKind {
 fn signature_nodes<'a>(view: ZirView<'a>, item: usize) -> impl Iterator<Item = usize> + 'a {
     let range = view.item_sig_range.get(item).copied().unwrap_or_default().as_range();
     let end = range.end;
+    let mut pointer_end = 0;
     range.take_while(move |&inst| inst < view.tags.len()).filter(move |&inst| {
         view.inst_item.get(inst).is_some_and(|&owner| wide(owner) == item)
             && view.tags.get(inst).is_some_and(|&tag| {
                 let tag = ZirTag::from_byte(tag);
                 if tag != Some(ZirTag::Token) {
+                    // A function pointer can qualify both itself and its own
+                    // parameters. Neither qualifier belongs to the outer body.
+                    if inst >= pointer_end && tag != Some(ZirTag::MacroCall) {
+                        if let Some(&data) = view.data.get(inst) {
+                            if data & 0xffff == u64::from(u16::from(K::FN_PTR_TYPE)) {
+                                let size = usize::try_from(data >> 32).unwrap_or(usize::MAX);
+                                pointer_end = inst.saturating_add(size);
+                            }
+                        }
+                    }
                     return tag != Some(ZirTag::MacroCall);
                 }
-                // The parser remaps only real function and parameter qualifiers.
-                // Both make a call depend on compile-time work in this body.
                 if view.data.get(inst) == Some(&u64::from(u16::from(K::COMPTIME_KW))) {
-                    return true;
+                    return inst >= pointer_end;
                 }
                 // Unlike async, gen has no instruction flag. The parser emits
                 // the modifier and fn as adjacent tokens, even across trivia.
@@ -944,7 +953,7 @@ mod tests {
         stream.open(Delim::Brace, root).unwrap();
         stream.ident("x", marked).unwrap();
         stream.close(Delim::Brace, root).unwrap();
-        let origins = (0..stream.len()).map(|i| TokenOrigin::Def(i as u32));
+        let origins = (0..stream.len()).map(|i| TokenOrigin::Def(u32::try_from(i).unwrap()));
         let expansion = crate::expand::test_expansion(stream, origins, None);
         let slab = guard(crate::ZirSlab::from_expansion(
             &expansion, Edition::Edition2021, crate::Extensions::NONE, Fragment::Items,

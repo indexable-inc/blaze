@@ -905,7 +905,7 @@ mod tests {
             let view = lowered.view();
             assert!(view.diags.is_empty(), "{text}: {:?}", view.diags);
             assert!((0..view.types.len()).any(|i| {
-                let Ok(TypeRef::Ref { mutbl, inner, .. }) = view.ty(TypeId(i as u32)) else {
+                let Ok(TypeRef::Ref { mutbl, inner, .. }) = view.ty(TypeId(u32::try_from(i).unwrap())) else {
                     return false;
                 };
                 mutbl == expected && matches!(view.ty(inner), Ok(TypeRef::Path(_)))
@@ -968,7 +968,7 @@ mod tests {
             for view in [plain.view(), expanded.view()] {
                 assert!(view.diags.is_empty(), "{text}: {:?}", view.diags);
                 assert!((0..view.exprs.len()).any(|i| {
-                    matches!(view.expr(ExprId(i as u32)), Ok(Expr::Record { .. }))
+                    matches!(view.expr(ExprId(u32::try_from(i).unwrap())), Ok(Expr::Record { .. }))
                 }), "{text}");
             }
         }

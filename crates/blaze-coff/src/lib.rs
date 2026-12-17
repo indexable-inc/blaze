@@ -24,9 +24,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 /// `IMAGE_FILE_MACHINE_AMD64`.
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 /// `IMAGE_FILE_MACHINE_ARM64`.
@@ -1536,7 +1533,7 @@ fn arm64_ldst_scale(insn: u32) -> u32 {
     }
 }
 
-// ---- Internal Helpers (0 `as` casts, 0 `unsafe`, 0 allocations) ----
+// ---- Internal helpers ----
 
 fn u32_to_usize(value: u32) -> Option<usize> {
     let Ok(offset) = usize::try_from(value) else {

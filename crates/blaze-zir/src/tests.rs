@@ -78,7 +78,7 @@ fn verification_is_inherited_by_deferred_bodies_and_record_replay() {
             assert!(body.diags.is_empty(), "{:?}", body.diags);
             for expected in [body::BlockKind::Ghost, body::BlockKind::Proof] {
                 assert!((0..body.exprs.len()).any(|i| {
-                    matches!(body.expr(body::ExprId(i as u32)), Ok(body::Expr::Block { kind, .. }) if kind == expected)
+                    matches!(body.expr(body::ExprId(u32::try_from(i).unwrap())), Ok(body::Expr::Block { kind, .. }) if kind == expected)
                 }));
             }
         }
@@ -151,7 +151,8 @@ fn expanding_begins_once_for_lexed_and_folded_paths() {
         assert_eq!(a.ids, b.ids);
         assert_eq!(a.rows, b.rows);
         for i in 0..a.rows.len() {
-            assert_eq!(a.row_range(i as u32), b.row_range(i as u32));
+            let i = u32::try_from(i).unwrap();
+            assert_eq!(a.row_range(i), b.row_range(i));
         }
     }
 }
@@ -181,7 +182,7 @@ fn blaze_edition_records_lower_from_deferred_bodies() {
     let view = lowered.view();
     assert!(view.diags.is_empty(), "{:?}", view.diags);
     let mut records = (0..view.exprs.len()).filter_map(|i| {
-        let Expr::Record { fields, base } = view.expr(ExprId(i as u32)).expect("expression row")
+        let Expr::Record { fields, base } = view.expr(ExprId(u32::try_from(i).unwrap())).expect("expression row")
             else { return None };
         Some((fields, base))
     });
@@ -194,7 +195,7 @@ fn blaze_edition_records_lower_from_deferred_bodies() {
         (&["a"][..], false, ""),
     ] {
         let (fields, base) = records.next().expect("record expression");
-        assert_eq!(fields.len as usize, names.len());
+        assert_eq!(usize::try_from(fields.len).unwrap(), names.len());
         if !names.is_empty() {
             for (&row, expected_name) in view.rows(fields).unwrap().iter().zip(names) {
                 let field = FieldInit::decode(row).unwrap();
@@ -246,7 +247,7 @@ fn blaze_edition_inferred_enum_variants_lower_to_zir() {
     assert!(view.diags.is_empty(), "{:?}", view.diags);
 
     let mut expr_variants = (0..view.exprs.len()).filter_map(|i| {
-        let Expr::InferredVariant { name, fields, base } = view.expr(ExprId(i as u32)).expect("expr row")
+        let Expr::InferredVariant { name, fields, base } = view.expr(ExprId(u32::try_from(i).unwrap())).expect("expr row")
             else { return None };
         Some((view.name_text(name).unwrap(), fields, base))
     });
@@ -270,7 +271,7 @@ fn blaze_edition_inferred_enum_variants_lower_to_zir() {
     assert!(expr_variants.next().is_none());
 
     let mut pat_variants = (0..view.pats.len()).filter_map(|i| {
-        let Pat::InferredVariant { name, kind } = view.pat(PatId(i as u32)).expect("pat row")
+        let Pat::InferredVariant { name, kind } = view.pat(PatId(u32::try_from(i).unwrap())).expect("pat row")
             else { return None };
         Some((view.name_text(name).unwrap(), kind))
     });
@@ -319,7 +320,7 @@ fn regex_patterns_lower_to_zir_and_round_trip() {
     assert!(view.diags.is_empty(), "unexpected diagnostics: {:?}", view.diags);
 
     let mut regex_pats = (0..view.pats.len()).filter_map(|i| {
-        let Pat::Regex { pattern, hashes } = view.pat(PatId(i as u32)).expect("pat row")
+        let Pat::Regex { pattern, hashes } = view.pat(PatId(u32::try_from(i).unwrap())).expect("pat row")
             else { return None };
         // Verify encode/decode round-trip on the decoded form directly.
         let encoded = Pat::Regex { pattern, hashes }.encode();
@@ -365,7 +366,7 @@ fn signature_flags_and_parameter_rows_keep_source_order() {
     for i in 0..2 {
         let copy = params.start + i;
         let original = (0..params.start).find(|&j| {
-            view.rows[j as usize] == view.rows[copy as usize]
+            view.rows[usize::try_from(j).unwrap()] == view.rows[usize::try_from(copy).unwrap()]
                 && view.row_range(j).unwrap() == view.row_range(copy).unwrap()
         });
         assert!(original.is_some());
@@ -386,7 +387,7 @@ fn associated_items_keep_source_ranges_out_of_rows() {
     for (i, &row) in view.rows(items).unwrap().iter().enumerate() {
         let item = view.local_item(row).unwrap();
         assert_eq!(view.text_at(item.range).unwrap(), "");
-        let range = view.row_range(items.start + i as u32).unwrap();
+        let range = view.row_range(items.start + u32::try_from(i).unwrap()).unwrap();
         assert_eq!(view.text_at(range).unwrap(), expected[i]);
     }
 }
@@ -457,7 +458,7 @@ fn or_pattern_activates_first_binding_over_outer_local() {
     ).expect("or pattern");
     let view = lowered.view();
     let mut bindings = (0..view.pats.len()).filter_map(|i| {
-        let id = PatId(i as u32);
+        let id = PatId(u32::try_from(i).unwrap());
         let Pat::Bind { shadows, .. } = view.pat(id).unwrap() else { return None };
         Some((id, shadows))
     });
@@ -466,7 +467,7 @@ fn or_pattern_activates_first_binding_over_outer_local() {
     assert_eq!(shadow, Some(outer));
     assert_eq!(bindings.next().unwrap().1, None);
     let resolved = (0..view.exprs.len()).find_map(|i| {
-        let Expr::Local { pat, .. } = view.expr(ExprId(i as u32)).unwrap() else { return None };
+        let Expr::Local { pat, .. } = view.expr(ExprId(u32::try_from(i).unwrap())).unwrap() else { return None };
         Some(pat)
     });
     assert_eq!(resolved, Some(first));
@@ -483,7 +484,7 @@ fn qualified_path_keeps_absolute_prefix_arguments_and_ranges() {
     ).expect("qualified path");
     let view = lowered.view();
     let path = (0..view.exprs.len()).find_map(|i| {
-        let Expr::Path(p) = view.expr(ExprId(i as u32)).unwrap() else { return None };
+        let Expr::Path(p) = view.expr(ExprId(u32::try_from(i).unwrap())).unwrap() else { return None };
         Some(view.path(p).unwrap())
     }).unwrap();
     assert!(path.absolute);
@@ -495,7 +496,7 @@ fn qualified_path_keeps_absolute_prefix_arguments_and_ranges() {
         assert_eq!(name, &"abcdefghijklmnop"[i..i + 1]);
         assert_eq!(segment.has_args, i == 6);
         assert_eq!(segment.args.len, if i == 6 { 1 } else { 0 });
-        let range = view.row_range(path.segments.start + i as u32).unwrap();
+        let range = view.row_range(path.segments.start + u32::try_from(i).unwrap()).unwrap();
         let expected = match i {
             0 => "::a",
             6 => "g::<u8>",
@@ -664,6 +665,34 @@ fn comptime_body_edits_invalidate_callers_but_aliases_stay_items() {
     ] {
         let file = guard(with alloc = alloc { ZirFile::parse(invalid) }, alloc);
         assert!(matches!(&*file, Err(ParseError::Syntax { .. })));
+        let partial = with alloc = alloc {
+            guard(lower::parse(invalid, Edition::CURRENT, Extensions::UNIQ, VerificationEnabled::Disabled, false), alloc)
+        };
+        assert!(matches!(&*partial, Err(ParseError::Syntax { .. })));
+    }
+}
+
+#[test]
+fn pointer_qualifiers_do_not_enable_metatype_values_in_the_enclosing_body() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for ext in [Extensions::NONE, Extensions::UNIQ] {
+        with alloc = alloc {
+            let valid = "fn good(f: comptime fn(type) -> type, g: fn(comptime x: u8)) {}";
+            let parsed = guard(lower::parse(valid, Edition::CURRENT, ext, VerificationEnabled::Disabled, false), alloc);
+            assert!(parsed.is_ok(), "{valid}");
+            for src in [
+                "fn bad(f: comptime fn()) { type::make(); }",
+                "fn bad(f: fn(comptime x: u8)) { type::make(); }",
+            ] {
+                let eager = guard(lower::parse(src, Edition::CURRENT, ext, VerificationEnabled::Disabled, false), alloc);
+                assert!(matches!(&*eager, Err(ParseError::Syntax { .. })), "{src}");
+                let file = guard(lower_file(src.as_bytes(), Edition::CURRENT, ext).unwrap(), alloc);
+                let slab = guard(file.lower_body(ItemIdx(0)), alloc);
+                assert!(matches!(&*slab, Err(ParseError::Syntax { .. })), "{src}");
+                let replay = file.lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc).unwrap();
+                assert!(replay.view().diags().any(|d| d.unwrap().kind == body::DiagKind::Syntax), "{src}");
+            }
+        }
     }
 }
 
@@ -689,6 +718,14 @@ fn deferred_metatype_value_inherits_the_function_qualifier() {
     }
     assert!(found);
     let slab = guard(with alloc = alloc { file.lower_body(ItemIdx(0)).unwrap() }, alloc);
+    assert!(!slab.view().tags.is_empty());
+
+    let partial = guard(with alloc = alloc {
+        lower_file(src.as_bytes(), Edition::CURRENT, Extensions::UNIQ).unwrap()
+    }, alloc);
+    let replay = partial.lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc).unwrap();
+    assert!(replay.view().diags.is_empty());
+    let slab = guard(with alloc = alloc { partial.lower_body(ItemIdx(0)).unwrap() }, alloc);
     assert!(!slab.view().tags.is_empty());
 }
 
@@ -793,7 +830,7 @@ fn item_body_feed_matches_eager_outlined_and_text_inputs() {
         assert_eq!(lowered.exprs, expected_body.exprs);
         assert_eq!(lowered.paths, expected_body.paths);
         for i in 0..lowered.exprs.len() {
-            let expr = body::ExprId(i as u32);
+            let expr = body::ExprId(u32::try_from(i).unwrap());
             assert_eq!(lowered.expr_range(expr), expected_body.expr_range(expr));
         }
     }
@@ -809,8 +846,9 @@ fn deferred_trait_item_replays_using_generics_closures_and_nested_items() {
         .expect("outlined trait"), alloc);
     let index = 2;
     assert_eq!(eager.item_name_text(index), "f");
-    assert_eq!(eager.item_parent(index as u32), Some(1));
-    assert_eq!(eager.item_parent(index as u32 + 1), Some(index as u32));
+    let method = u32::try_from(index).unwrap();
+    assert_eq!(eager.item_parent(method), Some(1));
+    assert_eq!(eager.item_parent(method + 1), Some(method));
     for file in [&*eager, &*lazy] {
         let bytes = blaze_format::to_bytes(file, blaze_format::Own(alloc));
         let zir = ZirView::read(&bytes).expect("trait record");
@@ -843,13 +881,13 @@ fn records_refuse_invalid_item_replay_roots() {
         let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
         assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("item instruction ranges"))));
         file.item_sig_range[0] = root;
-        let lazy = file.item_body_range[0].start as usize;
+        let lazy = usize::try_from(file.item_body_range[0].start).unwrap();
         let first = file.inst_tokens[lazy + 1];
         file.inst_tokens[lazy + 1] = file.inst_tokens[lazy + 2];
         let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
         assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("deferred token row"))));
         file.inst_tokens[lazy + 1] = first;
-        file.data[lazy] = (file.data[lazy] & !0xffff) | parser::SyntaxKind::IF_EXPR as u64;
+        file.data[lazy] = (file.data[lazy] & !0xffff) | u64::from(u16::from(parser::SyntaxKind::IF_EXPR));
         let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
         assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("deferred function body"))));
     }
@@ -878,7 +916,7 @@ fn machine_item_can_be_selected_for_direct_signature_lowering() {
         .expect("machine source"), alloc);
     let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
     let view = ZirView::read(&bytes).expect("machine record");
-    assert_eq!(view.item_kind[1], ItemKind::Machine as u8);
+    assert_eq!(view.item_kind[1], ItemKind::Machine.byte());
     assert_eq!(view.item_name_text(1), "State");
     let signature = view.lower_item_signature(1, &mut TestCfg, alloc).expect("machine signature");
     assert_ne!(signature.view().head[body::head::MACHINE], body::NONE);
@@ -908,7 +946,7 @@ fn item_topology_round_trips_as_a_preorder_forest() {
         assert_eq!(view.item_parent(u32::MAX), None);
         assert_eq!(view.item_first_child(u32::MAX), None);
         for (i, &parent) in view.item_parent.iter().enumerate() {
-            let i = i as u32;
+            let i = u32::try_from(i).unwrap();
             assert_eq!(reopened.parent(i).unwrap_or(NONE), parent);
             assert_eq!(view.item_parent(i), reopened.parent(i));
             assert_eq!(view.item_first_child(i), reopened.first_child(i));
@@ -1026,13 +1064,13 @@ fn dispatch_syntax_survives_the_record() {
         let view = ZirView::read(&bytes).expect("dispatch record reopens");
         assert!(view == file.view());
         let mut closures = view.tags.iter().zip(view.flags).filter_map(|(&tag, &flags)| {
-            (tag == ZirTag::Closure as u8).then_some(flags & inst_flags::MOVE)
+            (tag == ZirTag::Closure.byte()).then_some(flags & inst_flags::MOVE)
         });
         assert_eq!(closures.next(), Some(0));
         assert_eq!(closures.next(), Some(inst_flags::MOVE));
         assert_eq!(closures.next(), None);
         for tag in [ZirTag::TraitSig, ZirTag::ImplHead, ZirTag::Receiver, ZirTag::MethodCall] {
-            assert!(view.tags.contains(&(tag as u8)), "{tag:?}");
+            assert!(view.tags.contains(&tag.byte()), "{tag:?}");
         }
     }
 }
@@ -1063,11 +1101,11 @@ fn record_view_borrows_the_encoded_columns() {
         let root = blaze_format::open::<ZirRecord>(mapped).unwrap();
         let root_at = Verified::at(root);
         let record = Verified::get(root);
-        let base = mapped.as_ptr() as usize;
-        let data = addr_of!(record.data) as usize - base;
-        let column_fields = [addr_of!(record.flags) as usize - base, addr_of!(record.holes) as usize - base];
+        let base = mapped.as_ptr().addr();
+        let data = addr_of!(record.data).addr() - base;
+        let column_fields = [addr_of!(record.flags).addr() - base, addr_of!(record.holes).addr() - base];
         let header = blaze_format::header(mapped).unwrap();
-        let header_base = addr_of!(header) as usize;
+        let header_base = addr_of!(header).addr();
         let view = ZirFlatView::open_verified(root).expect("valid BZZIR01 record");
         assert!(view == file.view());
         assert!(ZirFlatView::from_bytes(mapped).unwrap() == view);
@@ -1077,14 +1115,14 @@ fn record_view_borrows_the_encoded_columns() {
             view.item_sig_hash.as_ptr().cast(), view.token_ranges.as_ptr().cast()]
         {
             assert!(mapped.as_ptr_range().contains(&column));
-            assert_eq!(column as usize & 7, 0);
+            assert_eq!(column.addr() & 7, 0);
         }
-        let lines = view.line_starts.as_ptr() as usize - base;
-        let source = view.strings.as_ptr() as usize - base;
-        let kind = view.item_kind.as_ptr() as usize - base;
-        let flags = view.flags.as_ptr() as usize - base;
-        let token = view.tags.iter().position(|&tag| tag == ZirTag::Token as u8).unwrap();
-        let item_flags_at = view.item_flags.as_ptr() as usize - base;
+        let lines = view.line_starts.as_ptr().addr() - base;
+        let source = view.strings.as_ptr().addr() - base;
+        let kind = view.item_kind.as_ptr().addr() - base;
+        let flags = view.flags.as_ptr().addr() - base;
+        let token = view.tags.iter().position(|&tag| tag == ZirTag::Token.byte()).unwrap();
+        let item_flags_at = view.item_flags.as_ptr().addr() - base;
         for end in [0, blaze_format::HEADER_LEN - 1, n - 1] {
             assert!(matches!(ZirFlatView::from_bytes(&mapped[..end]),
                 Err(ZirRecordError::Format(FormatError::Header(_)))));
@@ -1092,17 +1130,17 @@ fn record_view_borrows_the_encoded_columns() {
         mapped[root_at] ^= 1;
         assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("BZZIR01 magic"))));
         mapped.copy_from_slice(&bytes);
-        mapped[addr_of!(header.schema) as usize - header_base] ^= 1;
+        mapped[addr_of!(header.schema).addr() - header_base] ^= 1;
         assert!(matches!(ZirFlatView::from_bytes(mapped),
             Err(ZirRecordError::Format(FormatError::Schema { .. }))));
         mapped.copy_from_slice(&bytes);
         // The envelope fixes byte order. A big-endian length must fail before the root walk.
-        let len = addr_of!(header.len) as usize - header_base;
+        let len = addr_of!(header.len).addr() - header_base;
         mapped[len..len + 8].reverse();
         assert!(matches!(ZirFlatView::from_bytes(mapped),
             Err(ZirRecordError::Format(FormatError::Header(_)))));
         mapped.copy_from_slice(&bytes);
-        let root_field = addr_of!(header.root) as usize - header_base;
+        let root_field = addr_of!(header.root).addr() - header_base;
         mapped[root_field..root_field + 8].fill(0xff);
         assert!(matches!(ZirFlatView::from_bytes(mapped),
             Err(ZirRecordError::Format(FormatError::OutOfBounds { .. }))));
@@ -1123,7 +1161,7 @@ fn record_view_borrows_the_encoded_columns() {
         // These offsets are individually in bounds but overlap, or refer to an empty column.
         for field in column_fields {
             mapped.copy_from_slice(&bytes);
-            let relative = blaze_format::HEADER_LEN as i32 - field as i32;
+            let relative = i32::try_from(blaze_format::HEADER_LEN).unwrap() - i32::try_from(field).unwrap();
             mapped[field..field + 4].copy_from_slice(&relative.to_le_bytes());
             assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("ZIR column offset"))));
         }
@@ -1164,8 +1202,8 @@ fn capability_clauses_lower_in_source_order() {
         assert_eq!(eager.item_count(), 5);
         assert_eq!(eager.item_sig_tokens.as_slice(), outline.item_sig_tokens.as_slice());
         for file in [&*eager, &*outline] {
-            assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::UsingClause as u8).count(), 3);
-            assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::Capability as u8).count(), 3);
+            assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::UsingClause.byte()).count(), 3);
+            assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::Capability.byte()).count(), 3);
         }
     }
 }
@@ -1182,7 +1220,7 @@ fn mapped_outline_keeps_exact_rows_and_deferred_diagnostics() {
         assert!(outline.errors_exact().is_none());
         let diagnostics = outline.errors_with_bodies_exact().expect("deferred syntax error");
         assert!(diagnostics.errors().iter().all(|error| {
-            error.range.start >= text.find("let").unwrap() as u32 && !diagnostics.message(error).is_empty()
+            error.range.start >= u32::try_from(text.find("let").unwrap()).unwrap() && !diagnostics.message(error).is_empty()
         }));
         assert!(outline.surface_items().any(|entry| entry.name == "last"));
         assert_eq!(outline.surface(), file.view().outline().surface());
@@ -1203,7 +1241,7 @@ fn outlines_lower_bodies_without_changing_parent_columns() {
         let tags = file.tags.as_ptr();
         let hash = file.item_body_hash[0];
         let body = guard(file.lower_body(ItemIdx(0)).expect("lower body"), alloc);
-        assert!(body.file.tags.contains(&(ZirTag::Binary as u8)));
+        assert!(body.file.tags.contains(&ZirTag::Binary.byte()));
         assert_eq!(file.tags.as_ptr(), tags);
         assert_eq!(file.item_body_hash[0], hash);
     }
@@ -1244,7 +1282,7 @@ fn records_refuse_empty_lazy_body_token_ranges() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut file = guard(lower_file(b"fn f() {}", Edition::CURRENT, Extensions::NONE).expect("outline"), alloc);
-        let lazy = file.item_body_range[0].start as usize;
+        let lazy = usize::try_from(file.item_body_range[0].start).unwrap();
         file.inst_tokens[lazy].end = file.inst_tokens[lazy].start;
         let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
         assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("deferred function body"))));
@@ -1331,9 +1369,9 @@ fn item_attributes_are_structured_and_borrowed_after_round_trip() {
                 "Handle" => assert_eq!(metadata.repr.flags, repr_flags::TRANSPARENT),
                 "Tag" => assert_eq!(metadata.repr.flags, repr_flags::U16),
                 "Columns" => assert_eq!(metadata.repr.flags, repr_flags::SOA | repr_flags::WIRE),
-                "value" if file.item_kind[item] == ItemKind::Fn as u8 => {
+                "value" if file.item_kind[item] == ItemKind::Fn.byte() => {
                     assert_eq!(metadata.blaze, blaze_flags::PURE | blaze_flags::NOALLOC);
-                    let inst = file.item_sig_range[item].start as usize;
+                    let inst = usize::try_from(file.item_sig_range[item].start).unwrap();
                     assert_ne!(file.flags[inst] & inst_flags::PURE, 0);
                 }
                 "value" if file.item_parent[item] == 0 => {
@@ -1391,14 +1429,14 @@ fn metadata_does_not_read_nested_or_conditional_attributes() {
                 _ => assert_eq!(metadata, ItemMetadata::default()),
             }
         }
-        assert!(file.tags.contains(&(ZirTag::CfgGate as u8)));
-        assert_eq!(file.tags.iter().filter(|&&t| t == ZirTag::MacroCall as u8).count(), 2);
+        assert!(file.tags.contains(&ZirTag::CfgGate.byte()));
+        assert_eq!(file.tags.iter().filter(|&&t| t == ZirTag::MacroCall.byte()).count(), 2);
         let view = file.view();
         let future = file.tags.iter().enumerate().find(|&(i, &t)|
-            t == ZirTag::Attr as u8 && file.inst_tokens[i].as_range().any(|token|
+            t == ZirTag::Attr.byte() && file.inst_tokens[i].as_range().any(|token|
                 view.raw_token_text(token) == "future")).expect("future attribute row").0;
-        let span = view.file_span(ZirInst(future as u32));
-        assert_eq!(&file.strings[span.lo as usize..span.hi as usize],
+        let span = view.file_span(ZirInst(u32::try_from(future).unwrap()));
+        assert_eq!(&file.strings[usize::try_from(span.lo).unwrap()..usize::try_from(span.hi).unwrap()],
             b"#[blaze::future(payload = \"exact spelling\")]");
     }
 }
@@ -1898,7 +1936,7 @@ fn elvis_pipe_errdefer_fstring_and_delegation_lower_cleanly_in_zir() {
     assert!(pv.unhandled.is_empty(), "pipe unhandled: {:?}", pv.unhandled);
     let mut expected_counts = [1u32, 2].into_iter();
     for i in 0..pv.exprs.len() {
-        let e = pv.expr(body::ExprId(i as u32)).expect("expr");
+        let e = pv.expr(body::ExprId(u32::try_from(i).unwrap())).expect("expr");
         assert!(!matches!(e, body::Expr::Binary { .. }), "pipe must not remain a Binary node");
         if let body::Expr::Call { args, .. } = e {
             assert_eq!(expected_counts.next(), Some(args.len), "unexpected pipe call arity");
@@ -1944,7 +1982,7 @@ fn elvis_pipe_errdefer_fstring_and_delegation_lower_cleanly_in_zir() {
     assert!(fv.diags.is_empty(), "f-string diags: {:?}", fv.diags);
     assert!(fv.unhandled.is_empty(), "f-string unhandled: {:?}", fv.unhandled);
     let fmt_row = (0..fv.exprs.len()).find_map(|i| {
-        let body::Expr::FormatArgs { row } = fv.expr(body::ExprId(i as u32)).expect("expression row")
+        let body::Expr::FormatArgs { row } = fv.expr(body::ExprId(u32::try_from(i).unwrap())).expect("expression row")
             else { return None };
         Some(row)
     }).expect("f-string must lower to Expr::FormatArgs");
@@ -1986,7 +2024,7 @@ fn input_mark_preserves_nested_call_order_and_ends() {
     let call = |text: &str| nested::NestedCall {
         block: 0,
         path: Range::new(0, 1),
-        range: Range::new(0, text.len() as u32),
+        range: Range::new(0, u32::try_from(text.len()).unwrap()),
         expr: false,
         attrs: Range::new(0, 0),
         elem_attrs: Range::new(0, 0),
@@ -1997,7 +2035,7 @@ fn input_mark_preserves_nested_call_order_and_ends() {
     let mark = input_mark(&text, &call(&text), &mut |path, range| {
         let start = 3 + 3 * seen;
         let end = text.len() - 2 - seen;
-        assert_eq!(range, Range::new(start as u32, end as u32));
+        assert_eq!(range, Range::new(u32::try_from(start).unwrap(), u32::try_from(end).unwrap()));
         if seen == depth {
             assert_eq!(path.kind, PathKind::Abs);
             assert_eq!(path.segments(), &["a", "b"]);
@@ -2013,7 +2051,7 @@ fn input_mark_preserves_nested_call_order_and_ends() {
     let broken = "m!(a![b!{x]  ";
     let mark = input_mark(broken, &call(broken), &mut |path, range| {
         if path.segments() == &["a"] {
-            assert_eq!(range, Range::new(3, broken.len() as u32));
+            assert_eq!(range, Range::new(3, u32::try_from(broken.len()).unwrap()));
             true
         } else {
             false
@@ -2052,7 +2090,7 @@ fn cfg_unescapes_string_values_and_refuses_malformed_raw_literals_without_panick
     let ev = escaped_body.view();
     assert!(ev.diags.is_empty(), "escaped cfg diags: {:?}", ev.diags);
     let has_return = (0..ev.exprs.len()).any(|i| {
-        matches!(ev.expr(body::ExprId(i as u32)), Ok(body::Expr::Return { .. }))
+        matches!(ev.expr(body::ExprId(u32::try_from(i).unwrap())), Ok(body::Expr::Return { .. }))
     });
     assert!(has_return, "guarded return statement must survive escaped cfg predicate");
 

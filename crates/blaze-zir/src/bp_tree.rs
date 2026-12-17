@@ -685,6 +685,7 @@ fn word(bytes: &[u8], index: usize) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syntax::wide;
     use crate::scratch::vector;
 
     #[derive(Clone, Copy, Debug)]
@@ -698,7 +699,7 @@ mod tests {
 
     fn random(seed: &mut u64, limit: u32) -> u32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        ((*seed >> 32) % u64::from(limit)) as u32
+        u32::try_from((*seed >> 32) % u64::from(limit)).unwrap()
     }
 
     #[derive(Default)]
@@ -713,10 +714,10 @@ mod tests {
     fn reference_lca(rows: &[Reference], u: u32, v: u32) -> Option<u32> {
         let (mut u, mut v) = (u, v);
         while u != v {
-            if rows[u as usize].depth >= rows[v as usize].depth {
-                u = rows[u as usize].parent?;
+            if rows[wide(u)].depth >= rows[wide(v)].depth {
+                u = rows[wide(u)].parent?;
             } else {
-                v = rows[v as usize].parent?;
+                v = rows[wide(v)].parent?;
             }
         }
         Some(u)
@@ -729,7 +730,7 @@ mod tests {
     fn verify_tree<'a>(nodes: u32, shape: Shape, mut seed: u64) -> BpTree<'a> using alloc: Alloc<'a> {
         // Generate a pointer-style tree in insertion order, then number it in DFS preorder.
         // The extra adjacency list is a virtual root for the forest.
-        let mut children = guard(Vec::<Guarded<'_, Vec<u32>>>::with_capacity(nodes as usize + 1), alloc);
+        let mut children = guard(Vec::<Guarded<'_, Vec<u32>>>::with_capacity(wide(nodes) + 1), alloc);
         for _ in 0..=nodes {
             children.push(vector::<u32>(alloc));
         }
@@ -743,28 +744,28 @@ mod tests {
                 (Shape::Forest, _) if random(&mut seed, 7) == 0 => nodes,
                 (Shape::Forest, _) => random(&mut seed, node),
             };
-            children[parent as usize].push(node);
+            children[wide(parent)].push(node);
         }
         let mut builder = BpTreeBuilder::new();
         let mut rows = vector::<Reference>(alloc);
-        let mut last_child = guard(Vec::<Option<u32>>::from_elem(None, nodes as usize + 1), alloc);
+        let mut last_child = guard(Vec::<Option<u32>>::from_elem(None, wide(nodes) + 1), alloc);
         let mut stack = vector::<(u32, Option<u32>, core::slice::Iter<'_, u32>)>(alloc);
-        stack.push((nodes, None, children[nodes as usize].iter()));
+        stack.push((nodes, None, children[wide(nodes)].iter()));
         while let Some((old_parent, parent, siblings)) = stack.last_mut() {
             if let Some(&child) = siblings.next() {
-                let id = rows.len() as u32;
+                let id = u32::try_from(rows.len()).unwrap();
                 let parent = *parent;
-                let depth = parent.map_or(0, |p: u32| rows[p as usize].depth + 1);
-                if let Some(previous) = last_child[*old_parent as usize].replace(id) {
-                    rows[previous as usize].next = Some(id);
+                let depth = parent.map_or(0, |p: u32| rows[wide(p)].depth + 1);
+                if let Some(previous) = last_child[wide(*old_parent)].replace(id) {
+                    rows[wide(previous)].next = Some(id);
                 } else if let Some(parent) = parent {
-                    rows[parent as usize].first = Some(id);
+                    rows[wide(parent)].first = Some(id);
                 }
                 rows.push(Reference { parent, depth, ..Reference::default() });
                 assert_eq!(builder.open(), Ok(id));
-                stack.push((child, Some(id), children[child as usize].iter()));
+                stack.push((child, Some(id), children[wide(child)].iter()));
             } else if let Some((_, Some(id), _)) = stack.pop() {
-                rows[id as usize].size = rows.len() as u32 - id;
+                rows[wide(id)].size = u32::try_from(rows.len()).unwrap() - id;
                 builder.close().unwrap();
             }
         }
@@ -780,7 +781,7 @@ mod tests {
         assert_eq!(view.depth(nodes), 0);
         assert_eq!(view.lca(0, nodes), None);
         for (index, row) in rows.iter().enumerate() {
-            let v = index as u32;
+            let v = u32::try_from(index).unwrap();
             assert_eq!(view.parent(v), row.parent, "{shape:?} parent({v})");
             assert_eq!(view.first_child(v), row.first, "{shape:?} first_child({v})");
             assert_eq!(view.next_sibling(v), row.next, "{shape:?} next_sibling({v})");
@@ -834,13 +835,13 @@ mod tests {
         let view = BpTreeView::from_bytes(tree.as_bytes()).unwrap();
         assert_eq!(view.len(), NODES);
         let bytes = tree.as_bytes().len();
-        let bits_per_node = (bytes * 8) as f64 / f64::from(view.len());
+        let bits_per_node = f64::from(u32::try_from(bytes * 8).unwrap()) / f64::from(view.len());
         assert!((2.1..=2.3).contains(&bits_per_node));
-        assert!((bytes * 8) * 100 < view.len() as usize * 235);
+        assert!((bytes * 8) * 100 < wide(view.len()) * 235);
         let mut visits = 0;
-        assert_eq!(view.fwd_search(1, 0, &mut || visits += 1), Some(2 * NODES as usize));
+        assert_eq!(view.fwd_search(1, 0, &mut || visits += 1), Some(2 * wide(NODES)));
         let blocks = view.layout.root().blocks;
-        let height = (blocks - 1).ilog2() as usize + 1;
+        let height = wide((blocks - 1).ilog2()) + 1;
         // Includes rejected segments and the two boundary leaves. Each leaf inspects at most
         // BLOCK bits, so the bound rules out a scan across all blocks.
         assert!(visits <= 4 * height + 1 && visits < blocks / 2, "{visits} RMM segments");

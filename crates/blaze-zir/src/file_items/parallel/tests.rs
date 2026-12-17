@@ -65,11 +65,11 @@ fn assert_ranges(text: &str, ranges: &[Range]) {
     for range in ranges {
         assert_eq!(range.start, end, "ranges must cover the source without gaps");
         assert!(range.start <= range.end);
-        assert!(text.is_char_boundary(range.start as usize));
-        assert!(text.is_char_boundary(range.end as usize));
+        assert!(text.is_char_boundary(usize::try_from(range.start).unwrap()));
+        assert!(text.is_char_boundary(usize::try_from(range.end).unwrap()));
         end = range.end;
     }
-    assert_eq!(end as usize, text.len());
+    assert_eq!(usize::try_from(end).unwrap(), text.len());
 }
 
 fn assert_parity(
@@ -82,9 +82,9 @@ fn assert_parity(
     assert_eq!(parallel.surface(), serial.surface());
     // Outline::eq deliberately excludes topology; compare its encoding and navigation too.
     assert_eq!(parallel.topology(), serial.topology());
-    assert_eq!(parallel.topology().len() as usize, parallel.len());
+    assert_eq!(usize::try_from(parallel.topology().len()).unwrap(), parallel.len());
     for (at, item) in parallel.items().iter().enumerate() {
-        let at = ItemIndex(at as u32);
+        let at = ItemIndex(u32::try_from(at).unwrap());
         assert_eq!(parallel.parent(at), item.parent);
         assert_eq!(parallel.parent(at), serial.parent(at));
         assert_eq!(parallel.first_child(at), serial.first_child(at));
@@ -129,7 +129,8 @@ fn check_case(text: &str, edition: Edition, bodies: Bodies, extensions: Extensio
 fn trailing_trivia_at_a_part_boundary_allows_assembly() {
     let first = "fn first() {} /* trailing { } */ // comment\n  ";
     let text = concat!("fn first() {} /* trailing { } */ // comment\n  ", "fn second() {}");
-    let ranges = [Range::new(0, first.len() as u32), Range::new(first.len() as u32, text.len() as u32)];
+    let split = u32::try_from(first.len()).unwrap();
+    let ranges = [Range::new(0, split), Range::new(split, u32::try_from(text.len()).unwrap())];
     let alloc = heap().alloc();
     let serial = file_items::outline(text, Edition::E2024, alloc);
     let parallel = with alloc = alloc {
@@ -244,9 +245,9 @@ fn speculative_starts_inside_tokens_preserve_utf8_and_real_cuts() {
         let token_end = text.len();
         with alloc = alloc { text.push_str(close); text.push_str("fn real_é() {}\n"); }
         let starts = with alloc = alloc { crate::chunk_starts(&text, 16) };
-        assert!(starts.iter().any(|&start| open.len() <= start as usize && (start as usize) < token_end),
+        assert!(starts.iter().any(|&start| (open.len()..token_end).contains(&usize::try_from(start).unwrap())),
             "fixture must actually start a speculative scan inside a token");
-        assert!(starts.iter().all(|&start| text.is_char_boundary(start as usize)));
+        assert!(starts.iter().all(|&start| text.is_char_boundary(usize::try_from(start).unwrap())));
         for bodies in [Bodies::Skipped, Bodies::Parsed] {
             check_case(&text, Edition::E2024, bodies, Extensions::NONE, &[0, 1, 2, 16, 257]);
         }

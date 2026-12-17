@@ -130,9 +130,11 @@ pub fn outline_token_record<'a>(
     let input = tokens
         .parser_tokens()
         .ok_or(TokenOutlineRefused::NotWhole { offset: tokens.offset(), tokens: count })?;
-    let mut adapted = crate::scratch::vector::<u32>(alloc);
+    let words = tokens.words(TokenRange::new(0, count))
+        .map_err(|range| TokenOutlineRefused::Steps { read: range.start, tokens: count })?;
+    let mut adapted = vector::<u32>(alloc);
     let input = crate::syntax::metatype_tokens(
-        input, tokens.words(tokens.all()), true, parser::Extensions::NONE, false, &mut adapted,
+        input, words, true, parser::Extensions::NONE, false, &mut adapted,
     );
     let output = TopEntryPoint::SourceFile.parse(input.with_verification(verification));
     let mut out = TokenOutline {
@@ -230,13 +232,14 @@ pub fn outline_token_record<'a>(
 
 #[cfg(test)]
 #[test]
-fn split_fields_preserve_following_siblings_and_item_extents() {
+fn split_fields_and_metatypes_preserve_following_siblings_and_item_extents() {
     use blaze_expand::{OriginMaps, TokenOrigin, Transparency, lex, token_record};
     use blaze_own::testing::{TestArena, TestArenaOpts};
 
     for text in [
         "fn first() { x.0.1 } fn next() {}",
         "fn first() { x.0. field } fn next() {}",
+        "comptime fn first(T: type) -> type { T } fn next() {}",
     ] {
         let storage = TestArena::new(TestArenaOpts { .. });
         let arena = storage.arena();
@@ -249,7 +252,7 @@ fn split_fields_preserve_following_siblings_and_item_extents() {
                 .expect("fixture token record");
             let tokens = Tokens::open(record).expect("record opens");
             let outline = outline_token_record(tokens, crate::detect_verification_enabled(text))
-                .expect("balanced field exits");
+                .expect("balanced item events");
             assert!(outline.errors().is_empty(), "{text}");
             let entries = outline.entries();
             assert_eq!(entries.len(), 2, "{text}");

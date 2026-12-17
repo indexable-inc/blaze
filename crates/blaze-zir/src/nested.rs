@@ -5054,7 +5054,7 @@ mod tests {
         let out = with alloc = heap.alloc() { super::scan(text) };
         assert_eq!(out.end, super::NestedEnd::Whole);
         assert_eq!(out.items.len(), 7);
-        let gate = |i: usize| out.blocks[out.items[i].block as usize].attrs.of(text);
+        let gate = |i: usize| out.blocks[usize::try_from(out.items[i].block).unwrap()].attrs.of(text);
         assert_eq!(out.items[0].kind, super::NestedKind::Impl);
         assert_eq!(gate(0), "#[cfg(any())]");
         assert_eq!(gate(1), "#[cfg(b)]");
@@ -5265,7 +5265,7 @@ mod tests {
         assert!(out.writes());
         assert_eq!(out.calls.len(), 3);
         let attrs = out.calls[0].elem_attrs;
-        assert_eq!(&text[attrs.start as usize..attrs.end as usize], "#[cfg(a)]");
+        assert_eq!(&text[usize::try_from(attrs.start).unwrap()..usize::try_from(attrs.end).unwrap()], "#[cfg(a)]");
         assert_eq!(out.blocks[1].parent, Some(0));
         assert_eq!(out.blocks[1].elem_attrs, attrs);
         assert_eq!(out.calls[1].block, 1);

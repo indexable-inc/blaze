@@ -29,9 +29,9 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// blaze: the tests' `format!`, `String` and `test_utils`.
+// blaze: only the test fixtures and snapshots need owned strings.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 #[cfg(test)]
 mod tests;
