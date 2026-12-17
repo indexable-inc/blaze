@@ -39,8 +39,8 @@
 //! one writer's value, and [`Verified::check`] refuses any other arrangement (a pad not zero, a
 //! section not where the one before ends, a row out of order, a range a byte long too many).
 //!
-//! [`Verified::check`] is the one maker of the proof every reader takes, O(the record) with no
-//! allocation, made once where the bytes enter the process; [`DepRecord::open`] of a proof is
+//! [`Verified::check`] checks the entire record without allocation. [`Verified::check_header`]
+//! checks the header, crate name and module index up front. [`DepRecord::open`] of either proof is
 //! O(1). An exports record's scopes carry no textual scope and no marks (another crate reads a
 //! module's names, never its `macro_rules!` order: crate_scope.rs `write_records_in`), and the check
 //! refuses one that does, so [`ExportsScope`] answers those reads empty exactly as the scope does.
@@ -649,6 +649,18 @@ fn increasing(bytes: &[u8], head: &Head, section: usize) -> Result<(), RecordRea
     Ok(())
 }
 
+/// The same module checks guard full verification and lazy bitmap publication.
+fn read_module(part: &[u8], module: ItemKey, holds: Holds) -> Result<ScopeView<'_>, RecordRead> {
+    let view = ScopeView::read(part).map_err(|error| RecordRead::Scope { module, error })?;
+    if view.module() != module {
+        return Err(RecordRead::NotItsScope { module, found: view.module() });
+    }
+    if holds == Holds::Exports && (view.textual().next().is_some() || view.marks().next().is_some()) {
+        return Err(RecordRead::NotExports { module });
+    }
+    Ok(view)
+}
+
 /// `bytes` checked whole: O(the record), no allocation. Every range a row or the header names
 /// lies inside what holds it and every text range is UTF-8; every keyed table is strictly
 /// increasing; every module's `ModuleScope` record reads by its own check ([`ScopeView::read`])
@@ -696,13 +708,7 @@ fn check<'a>(bytes: &'a [u8], holds: Holds) -> Result<Verified<'a>, RecordRead> 
             return Err(RecordRead::Past { table: "module scope", at: row + 36 });
         }
         zeros(bytes, blob_at + end..blob_at + scope_end, "module scope pad")?;
-        let view = ScopeView::read(&bytes[blob_at + at..blob_at + end]).map_err(|error| RecordRead::Scope { module, error })?;
-        if view.module() != module {
-            return Err(RecordRead::NotItsScope { module, found: view.module() });
-        }
-        if holds == Holds::Exports && (view.textual().next().is_some() || view.marks().next().is_some()) {
-            return Err(RecordRead::NotExports { module });
-        }
+        let view = read_module(&bytes[blob_at + at..blob_at + end], module, holds)?;
         let mut bloom_bytes = [0u8; 16];
         bloom_bytes.copy_from_slice(&bytes[row + 48..row + 64]);
         let stored_bloom = u128::from_le_bytes(bloom_bytes);
@@ -802,10 +808,17 @@ fn check<'a>(bytes: &'a [u8], holds: Holds) -> Result<Verified<'a>, RecordRead> 
     Ok(Verified { bytes, head, name, mode: CheckMode::Full(strings) })
 }
 
-/// Checks only the header, alignment, section bounds, and crate name UTF-8 in O(1) without
-/// faulting body pages (rule 74: CAS segments are already BLAKE3-verified on open/fetch).
+/// Check the module index once per proof so binary search can establish absence
+/// without reading any module's scope.
 fn check_header_only(bytes: &[u8]) -> Result<Verified<'_>, RecordRead> {
     let head = Head::read(bytes, Holds::Exports)?;
+    increasing(bytes, &head, MODULES)?;
+    lazy_with_ordered_modules(bytes, head)
+}
+
+/// The module index was checked on this immutable mapping. Validate the crate
+/// name on the current borrow before exposing it as a string.
+fn lazy_with_ordered_modules(bytes: &[u8], head: Head) -> Result<Verified<'_>, RecordRead> {
     let (strings_len, strings_at) = head.sections[STRINGS];
     let name_end = head.name.0.checked_add(head.name.1).filter(|e| *e <= strings_len).ok_or(RecordRead::Past { table: "crate name", at: NAME_AT })?;
     let name_slice = bytes.get(strings_at + head.name.0..strings_at + name_end).ok_or(RecordRead::Past { table: "crate name", at: NAME_AT })?;
@@ -814,10 +827,8 @@ fn check_header_only(bytes: &[u8]) -> Result<Verified<'_>, RecordRead> {
     Ok(Verified { bytes, head, name, mode: CheckMode::Lazy(&[]) })
 }
 
-/// Whether a [`Verified`] exports record proof checked every byte up front (`Full`, from
-/// [`Verified::check`]) or checked header + section bounds + crate name in O(1) and verifies each
-/// accessed module scope, variant run, and macro row lazily on demand (`Lazy`, from
-/// [`Verified::check_header`] / [`Verified::check_header_with_bitmap`]).
+/// `Full` carries all verified strings from [`Verified::check`]. `Lazy` carries the optional
+/// scope verification bitmap after [`Verified::check_header`] checks the module index.
 #[derive(Clone, Copy, Debug)]
 enum CheckMode<'a> {
     Full(&'a str),
@@ -876,8 +887,8 @@ impl<'a> Verified<'a> {
         check(bytes, Holds::Exports)
     }
 
-    /// Checks only the header, alignment, section bounds, and crate name UTF-8 in O(1) without
-    /// touching body pages (rule 74: CAS segments are already BLAKE3-verified on open/fetch).
+    /// Checks the header, alignment, section bounds, crate name UTF-8 and strict module key
+    /// order in time linear in the crate name length and module count.
     /// Accessed module scopes, enum variants, and macro rows are validated lazily on demand.
     pub fn check_header(bytes: &'a [u8]) -> Result<Verified<'a>, RecordRead> {
         check_header_only(bytes)
@@ -909,7 +920,7 @@ impl<'a> Verified<'a> {
     {
         let CheckMode::Lazy(_) = self.mode else { return self };
         // SAFETY: for_record checks the still-borrowed allocation, length and key.
-        // The distinct BZCS magic fixes the format. Only DepRecord::view publishes
+        // The distinct BZCS magic fixes the format. Only DepRecord::try_view publishes
         // these private bits, after checking the corresponding exports scope.
         let words = unsafe { cache.for_record(self.bytes, self.head.key) };
         let Some(words) = words else { return self };
@@ -936,13 +947,29 @@ impl<'a> Verified<'a> {
 /// A checked exports record header tied to the immutable address and length of the bytes that
 /// passed [`CheckedHead::check`] or [`CheckedHead::check_header`] (such as a record inside a
 /// shared `AppendVec` store arena). This token has no borrow of the original allocation.
-/// A rebind must therefore recheck the supplied bytes at the original verification level.
+/// Discard the token if the mapping is replaced or its module keys can change.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedHead {
     head: Head,
     addr: usize,
     len: usize,
     full: bool,
+}
+
+/// The slice identity matched but its contents no longer match the proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RebindError {
+    Read(RecordRead),
+    HeaderMismatch,
+}
+
+impl core::fmt::Display for RebindError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Read(error) => write!(f, "invalid exports record during rebind: {error:?}"),
+            Self::HeaderMismatch => f.write_str("exports record header changed during rebind"),
+        }
+    }
 }
 
 impl CheckedHead {
@@ -953,31 +980,61 @@ impl CheckedHead {
         Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: true })
     }
 
-    /// Checks only the header, section bounds, and crate name UTF-8 in O(1) (rule 74), deferring
-    /// per-module `ScopeView::read` checks until accessed.
+    /// Performs the same checks as [`Verified::check_header`], including module key order.
     pub fn check_header(bytes: &[u8]) -> Result<CheckedHead, RecordRead> {
         let head = check_header_only(bytes)?.head;
         Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: false })
     }
 
-    /// Recheck the current borrow. A buffer can be modified or replaced at the same address
-    /// between calls, so the cached address and length alone cannot justify unchecked reads.
-    pub fn rebind<'a>(self, bytes: &'a [u8]) -> Option<Verified<'a>> {
+    /// A different address or length is a cache miss. Header proofs reuse the immutable
+    /// mapping's checked module order in O(1) with respect to module count. Only the
+    /// header and crate name are read again. Full proofs revalidate the entire record
+    /// because they authorize unchecked reads from the current borrow.
+    pub fn try_rebind<'a>(self, bytes: &'a [u8]) -> Result<Option<Verified<'a>>, RebindError> {
         if bytes.as_ptr().addr() != self.addr || bytes.len() != self.len {
-            return None;
+            return Ok(None);
         }
-        let proof = if self.full { Verified::check(bytes) } else { Verified::check_header(bytes) }.ok()?;
-        (proof.head == self.head).then_some(proof)
+        if !self.full {
+            let head = Head::read(bytes, Holds::Exports).map_err(RebindError::Read)?;
+            if head != self.head {
+                return Err(RebindError::HeaderMismatch);
+            }
+            return lazy_with_ordered_modules(bytes, head).map(Some).map_err(RebindError::Read);
+        }
+        let proof = Verified::check(bytes).map_err(RebindError::Read)?;
+        if proof.head != self.head {
+            return Err(RebindError::HeaderMismatch);
+        }
+        Ok(Some(proof))
     }
 
-    /// Rechecks as in [`Self::rebind`] with a branded per-module verification bitmap when
-    /// checked header-only, so each accessed module verifies at most once across readers.
-    pub fn rebind_with_bitmap<'a, const WORDS: usize>(self, bytes: &'a [u8], bitmap: &'a ModuleBitmap<'a, WORDS>) -> Option<Verified<'a>> {
-        let mut proof = self.rebind(bytes)?;
+    /// Like [`Self::try_rebind`], treating validation errors as cache misses.
+    pub fn rebind<'a>(self, bytes: &'a [u8]) -> Option<Verified<'a>> {
+        match self.try_rebind(bytes) {
+            Ok(proof) => proof,
+            Err(_) => None,
+        }
+    }
+
+    /// Attach the branded per-module verification bitmap to a lazy proof.
+    pub fn try_rebind_with_bitmap<'a, const WORDS: usize>(
+        self,
+        bytes: &'a [u8],
+        bitmap: &'a ModuleBitmap<'a, WORDS>,
+    ) -> Result<Option<Verified<'a>>, RebindError> {
+        let Some(mut proof) = self.try_rebind(bytes)? else { return Ok(None) };
         if !self.full {
             proof.mode = CheckMode::Lazy(bitmap.slice_for(bytes));
         }
-        Some(proof)
+        Ok(Some(proof))
+    }
+
+    /// Like [`Self::try_rebind_with_bitmap`], treating validation errors as cache misses.
+    pub fn rebind_with_bitmap<'a, const WORDS: usize>(self, bytes: &'a [u8], bitmap: &'a ModuleBitmap<'a, WORDS>) -> Option<Verified<'a>> {
+        match self.try_rebind_with_bitmap(bytes, bitmap) {
+            Ok(proof) => proof,
+            Err(_) => None,
+        }
     }
 }
 
@@ -986,7 +1043,7 @@ impl CheckedHead {
 /// then one module row found and its scope searched in place. No allocation.
 pub(crate) fn inner_binds(inner: &[u8], module: ItemKey, name: &str) -> Result<bool, RecordRead> {
     let record = DepRecord::open(check(inner, Holds::Inner)?);
-    Ok(record.view(module, false).map_or(false, |v| v.bindings().any(|e| e.name == name)))
+    Ok(record.try_view(module)?.map_or(false, |v| v.bindings().any(|e| e.name == name)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1064,37 +1121,39 @@ impl<'a> DepRecord<'a> {
     }
 
     /// The module's scope in place, whatever record the check was of.
-    fn view(&self, module: ItemKey, exports_only: bool) -> Option<ScopeView<'a>> {
+    fn try_view(&self, module: ItemKey) -> Result<Option<ScopeView<'a>>, RecordRead> {
         let bytes: &'a [u8] = self.bytes;
         let (count, at) = self.head.sections[MODULES];
-        let index = find_row(bytes, at, MODULE_ROW, count, module)?;
+        let Some(index) = find_row(bytes, at, MODULE_ROW, count, module) else { return Ok(None) };
         let row = at + index * MODULE_ROW;
         let rel = idx(le32(bytes, row + 32));
         let len = idx(le32(bytes, row + 36));
-        if rel.checked_add(len).map_or(true, |end| end > self.head.sections[BLOB].0) {
-            return None;
-        }
-        let start = self.head.sections[BLOB].1.checked_add(rel)?;
-        let part = bytes.get(start..start.checked_add(len)?)?;
+        let (blob_len, blob_at) = self.head.sections[BLOB];
+        let past = || RecordRead::Past { table: "module scope", at: row + 36 };
+        let end = rel.checked_add(len).filter(|e| *e <= blob_len).ok_or_else(past)?;
+        // Head::read validated the entire blob range.
+        let part = bytes.get(blob_at + rel..blob_at + end).ok_or_else(past)?;
         // SAFETY: Full verified this exact immutable row. Lazy only invokes reopen
         // after acquiring the bit published by a successful exports check of this row.
         let reopen = || unsafe { ScopeView::trusted(part) };
-        match self.mode {
-            CheckMode::Full(_) => Some(reopen()),
-            CheckMode::Lazy(words) => verify_module(words, index, || {
-                ScopeView::read(part).ok().filter(|view| {
-                    view.module() == module && (!exports_only || (view.textual().next().is_none() && view.marks().next().is_none()))
-                })
-            }, reopen),
-        }
+        let view = match self.mode {
+            CheckMode::Full(_) => reopen(),
+            CheckMode::Lazy(words) => verify_module(words, index, || read_module(part, module, Holds::Exports), reopen)?,
+        };
+        Ok(Some(view))
     }
 
-    /// The module's finished scope, viewed in place; `None` for a module the record does not
-    /// hold (no other crate can walk into it).
+    /// Read a finished exports scope. Only a missing row returns `Ok(None)`.
+    pub fn try_scope(&self, module: ItemKey) -> Result<Option<ExportsScope<'a>>, RecordRead> {
+        Ok(self.try_view(module)?.map(ExportsScope))
+    }
+
+    /// Like [`Self::try_scope`], treating unreadable scopes as absent.
     pub fn scope(&self, module: ItemKey) -> Option<ExportsScope<'a>> {
-        // An exports record's: `Verified::check` (or lazy `view` check) refused any scope with a
-        // textual scope or a mark, so the view answers those empty, as the scope does.
-        self.view(module, true).map(ExportsScope)
+        match self.try_scope(module) {
+            Ok(scope) => scope,
+            Err(_) => None,
+        }
     }
 
     /// Reads the canonical 128-bit export Bloom mask for `module` directly from its fixed-width
@@ -1573,13 +1632,16 @@ mod bzcs_v12_export_bloom_tests {
         let lazy = Verified::check_header(original).expect("exports header");
         let cache = lazy.new_module_cache(alloc);
         let record = DepRecord::open(lazy.bind_cache(&cache));
-        assert!(record.scope(root).is_some());
-        assert!(record.scope(root).is_some());
+        assert!(matches!(record.try_scope(root), Ok(Some(_))));
+        assert!(matches!(record.try_scope(root), Ok(Some(_))));
+        assert!(matches!(record.try_scope(key("missing")), Ok(None)));
         let blob_at = idx(le32(&raw, field_of(BLOB) + 4));
         raw[blob_at] ^= 1;
         let copied = crate::resolve::aligned(&raw, bump);
         let other = Verified::check_header(copied).expect("intact outer header");
-        assert!(DepRecord::open(other.bind_cache(&cache)).scope(root).is_none());
+        let corrupt = DepRecord::open(other.bind_cache(&cache));
+        assert!(matches!(corrupt.try_scope(root), Err(RecordRead::Scope { module, .. }) if module == root));
+        assert!(corrupt.scope(root).is_none());
         assert!(Verified::check(copied).is_err());
         raw[blob_at] ^= 1;
         let mod_at = idx(le32(&raw, field_of(MODULES) + 4));

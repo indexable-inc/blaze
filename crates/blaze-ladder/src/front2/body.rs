@@ -4055,7 +4055,8 @@ pub fn from_value<'a>(x: &'a [u32]) -> &'a S<'a> {
         let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
 
         // Locate `impl<'a> S<'a>` and ensure its head + `S::new` member fn head.
-        let impl_lib = names.krate(0).tables.impls[0].key;
+        let user = crate::must_some(names.try_krate(0), "user crate");
+        let impl_lib = crate::must_some(user.tables.impls.first(), "user impl").key;
         crate::must_ok(store.ensure(&names, &mut front.keys, super::Want::Impl(impl_lib)), "impl head");
         let new_ck = crate::must_some(front.keys.filed_member(checker_of(impl_lib), MemberKind::Fn, "new"), "`S::new` filed on impl");
         let new_body = crate::must_ok(lower_member(&names, &prepared, &mut front.keys, &mut store, new_ck), "lower_member `S::new`");

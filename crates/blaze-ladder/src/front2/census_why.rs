@@ -364,7 +364,10 @@ fn header_path<'n>(names: &'n Names<'n>, impl_: LibKey, why: &str, block: &mut W
         block.line(format_args!("not recorded: the crate of impl {impl_:x}"));
         return;
     };
-    let c = names.krate(krate);
+    let Some(c) = names.try_krate(krate) else {
+        block.line(format_args!("not recorded: crate {krate}"));
+        return;
+    };
     // The module the path was read in: the PathError's, which the gap holds as text only.
     let module_token = why.find("PathError { module: ").and_then(|at| key_parts(why.get(at..)?).next());
     let mut module = None;
@@ -583,7 +586,10 @@ fn refused_range<'n>(names: &'n Names<'n>, owner: LibKey, written_by: Option<Opt
         None => block.line(format_args!("not recorded: the range {start}..{end} is not in its text ({} bytes)", text.len())),
     }
     let Some(krate) = names.crate_of(owner) else { return };
-    let c = names.krate(krate);
+    let Some(c) = names.try_krate(krate) else {
+        block.line(format_args!("not recorded: crate {krate}"));
+        return;
+    };
     let by = match written_by {
         Some(by) => by,
         None => match names.place(owner).map(|p| p.at) {
@@ -742,7 +748,10 @@ fn place_line(names: &Names<'_>, key: LibKey, out: &mut String) using alloc: All
         out.push_str("(no place)");
         return;
     };
-    let c = names.krate(place.krate);
+    let Some(c) = names.try_krate(place.krate) else {
+        let _ = write!(TextWriter(out, alloc), "(no crate {})", place.krate);
+        return;
+    };
     match place.at {
         At::File(file) => match c.files.get(u32_idx(file)) {
             Some(f) => {

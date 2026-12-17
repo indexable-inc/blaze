@@ -171,9 +171,9 @@ pub struct CheckTimings {
 pub trait FrontEnd {
     fn fn_count(&self) -> usize;
     fn function(&self, i: usize) -> Option<FnFacts<'_>>;
-    /// Purity of a constant call in the caller's edition. Missing heads
-    /// cannot certify a call, including one explicitly marked const.
-    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision>;
+    /// Purity of a constant call in the caller's edition. An error identifies
+    /// the item whose head or defining unit is missing.
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Result<blaze_driver::world_hooks::ConstCallDecision, ItemKey>;
     /// All declaration flags, including the mode used to select executable owners.
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_>;
     /// For a C-variadic foreign fn `key` (`...` last), its declared parameter count; `None`

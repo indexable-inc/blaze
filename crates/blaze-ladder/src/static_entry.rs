@@ -48,7 +48,8 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
 
-use super::{Cursor, Declared, EncodedRecord, ENTRY_FORM, EntryError, VtableDatum, canonical_vtables, each_key, put_statics};
+use super::{Cursor, Declared, ENTRY_FORM, EntryError, VtableDatum, canonical_vtables, each_key, put_statics};
+use crate::body_ids::EntryBuffer;
 use crate::guarded::{Covariant, guard};
 use crate::seam::SeamData;
 use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol};
@@ -139,7 +140,7 @@ impl DeclaredName<'_, '_> {
 
 /// A static's entry from the evaluator's record of its initializer, `value`, and its kind (the
 /// module doc).
-pub fn make_static_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a>) -> Result<EncodedRecord<'a>, StaticRecordError> {
+pub fn make_static_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a>) -> Result<EntryBuffer<'a>, StaticRecordError> {
     make_static_entry_with_targets(value, kind, |_| Ok(None), |_| Ok(None), |_| None, &[], &[], alloc)
 }
 
@@ -155,7 +156,7 @@ pub fn make_static_entry_with_targets<'a, 's, F, V, S>(
     extra_declared: &[Declared<'_>],
     vtables: &[VtableDatum<'_>],
     alloc: Alloc<'a>,
-) -> Result<EncodedRecord<'a>, StaticRecordError>
+) -> Result<EntryBuffer<'a>, StaticRecordError>
 where
     F: FnMut(InstanceKey) -> Result<Option<StaticFnTarget<'a, 's>>, SymbolError>,
     V: FnMut(VtableKey) -> Result<Option<Symbol>, SymbolError>,
@@ -179,7 +180,7 @@ where
 /// template's, shared by every thread, which is right only while that allocation is immutable:
 /// a mutable one is refused, and so is a word naming the value's own bytes (each copy would
 /// point at the template, not at itself).
-pub fn make_template_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a>) -> Result<EncodedRecord<'a>, StaticRecordError> {
+pub fn make_template_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a>) -> Result<EntryBuffer<'a>, StaticRecordError> {
     make_template_entry_with_targets(value, kind, |_| Ok(None), |_| Ok(None), |_| None, &[], &[], alloc)
 }
 
@@ -194,7 +195,7 @@ pub fn make_template_entry_with_targets<'a, 's, F, V, S>(
     extra_declared: &[Declared<'_>],
     vtables: &[VtableDatum<'_>],
     alloc: Alloc<'a>,
-) -> Result<EncodedRecord<'a>, StaticRecordError>
+) -> Result<EntryBuffer<'a>, StaticRecordError>
 where
     F: FnMut(InstanceKey) -> Result<Option<StaticFnTarget<'a, 's>>, SymbolError>,
     V: FnMut(VtableKey) -> Result<Option<Symbol>, SymbolError>,
@@ -222,7 +223,7 @@ fn datum_entry<'a, 's, F, V, S>(
     extra_declared: &[Declared<'_>],
     vtables: &[VtableDatum<'_>],
     alloc: Alloc<'a>,
-) -> Result<EncodedRecord<'a>, StaticRecordError>
+) -> Result<EntryBuffer<'a>, StaticRecordError>
 where
     F: FnMut(InstanceKey) -> Result<Option<StaticFnTarget<'a, 's>>, SymbolError>,
     V: FnMut(VtableKey) -> Result<Option<Symbol>, SymbolError>,
@@ -321,32 +322,32 @@ where
         }
     }
     let sealed = d.seal().map_err(StaticRecordError::Datum)?;
-    let mut out = EncodedRecord::new_in(alloc);
-    out.extend_from_slice(&STATIC_ENTRY_MAGIC);
-    out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+    let mut out = EntryBuffer::new_in(alloc);
+    out.extend_from_slice_in(&STATIC_ENTRY_MAGIC);
+    out.extend_from_slice_in(&ENTRY_FORM.to_le_bytes());
     let datum_len_at = out.len();
-    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice_in(&0u32.to_le_bytes());
     let datum_start = out.len();
-    sealed.encode(&mut out);
+    sealed.encode(&mut (&mut *out, alloc));
     let datum_len = u32::try_from(out.len() - datum_start).map_err(|_| too_large("datum"))?;
     out.as_mut_slice().get_mut(datum_len_at..datum_start).ok_or_else(|| too_large("datum"))?.copy_from_slice(&datum_len.to_le_bytes());
     declared.0.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
     declared.0.dedup_with(drop);
-    out.extend_from_slice(&u32::try_from(declared.0.len()).map_err(|_| too_large("declared instances"))?.to_le_bytes());
+    out.extend_from_slice_in(&u32::try_from(declared.0.len()).map_err(|_| too_large("declared instances"))?.to_le_bytes());
     for (tabled, name) in declared.0.iter() {
-        out.extend_from_slice(&tabled.0.to_le_bytes());
+        out.extend_from_slice_in(&tabled.0.to_le_bytes());
         let name = name.as_slice();
-        out.extend_from_slice(&u32::try_from(name.len()).map_err(|_| too_large("declared instance's name"))?.to_le_bytes());
-        out.extend_from_slice(name);
+        out.extend_from_slice_in(&u32::try_from(name.len()).map_err(|_| too_large("declared instance's name"))?.to_le_bytes());
+        out.extend_from_slice_in(name);
     }
-    put_statics(&statics.0, |bytes| out.extend_from_slice(bytes), alloc).map_err(too_large)?;
+    put_statics(&statics.0, |bytes| out.extend_from_slice_in(bytes), alloc).map_err(too_large)?;
     let mut carried = with alloc = alloc { guard(CapVec::from_slice(vtables), alloc) };
     let tables = canonical_vtables(&mut carried.0);
-    out.extend_from_slice(&u32::try_from(tables.len()).map_err(|_| too_large("vtables"))?.to_le_bytes());
+    out.extend_from_slice_in(&u32::try_from(tables.len()).map_err(|_| too_large("vtables"))?.to_le_bytes());
     for v in tables {
-        out.extend_from_slice(&v.symbol.0);
-        out.extend_from_slice(&u32::try_from(v.datum.len()).map_err(|_| too_large("vtable's datum"))?.to_le_bytes());
-        out.extend_from_slice(v.datum);
+        out.extend_from_slice_in(&v.symbol.0);
+        out.extend_from_slice_in(&u32::try_from(v.datum.len()).map_err(|_| too_large("vtable's datum"))?.to_le_bytes());
+        out.extend_from_slice_in(v.datum);
     }
     Ok(out)
 }

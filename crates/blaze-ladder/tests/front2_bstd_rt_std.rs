@@ -95,7 +95,11 @@ fn check_rt(arena: Arena<'_>) using alloc: Alloc<'static> {
             panic!("bstd's `mod rt`: {mods:?}")
         });
     println!("bstd rt module {rt:?}");
-    println!("bstd rt `std` solved binding: {:?}", names.lookup(rt, Namespace::Types, "std"));
+    let binding = match names.try_lookup(rt, Namespace::Types, "std") {
+        Ok(binding) => binding,
+        Err(error) => panic!("bstd rt `std` lookup failed: {error:?}"),
+    };
+    println!("bstd rt `std` solved binding: {binding:?}");
 
     // bstd is the owner (reader 0), as when its own bodies are checked; then every other crate.
     let mut kept = Kept {

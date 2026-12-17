@@ -1251,8 +1251,19 @@ impl<'a> Names<'a> {
         &self.crates
     }
 
-    /// Requires a crate index from this graph. For untrusted indices use
-    /// `names.crates().get(index)` before reading the edition or root.
+    pub fn try_krate(&self, krate: usize) -> Option<&'a CrateNames<'a>> {
+        self.crates.get(krate).copied()
+    }
+
+    pub fn try_edition(&self, krate: usize) -> Option<Edition> {
+        self.try_krate(krate).map(|c| c.edition)
+    }
+
+    pub fn try_root(&self, krate: usize) -> Option<ItemKey> {
+        self.try_krate(krate).map(|c| c.root)
+    }
+
+    /// Requires a crate index from this graph. For untrusted indices use [`Names::try_krate`].
     pub fn krate(&self, krate: usize) -> &'a CrateNames<'a> {
         self.crates[krate]
     }
@@ -1332,15 +1343,6 @@ impl<'a> Names<'a> {
 
     pub fn notes(&self, krate: usize) -> &[NamesNote<'a>] {
         self.crates.get(krate).map(|c| c.notes.as_slice()).unwrap_or(&[])
-    }
-
-    /// Best-effort probe for examples and external tests. `None` includes refused reads.
-    /// Use [`Names::try_lookup`] before inferring absence or trying another scope.
-    pub fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Option<Binding> {
-        match self.try_lookup(module, ns, name) {
-            Ok(found) => found,
-            Err(_) => None,
-        }
     }
 
     /// Read a module or enum's own binding, then its glob edges. A completed miss is
@@ -2428,11 +2430,11 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     // macro-written aliases and omits nameable but unimported sysroot crates.
     #[cfg(feature = "records")]
     let code_externs = (|| {
-        let unit = graph.get(id);
+        let unit = graph.get(id)?;
         if unit.name != input.name || unit.edition != edition || unit.implicit != input.implicit {
             return None;
         }
-        let externs = graph.externs(id, root_attrs);
+        let externs = graph.try_externs(id, root_attrs)?;
         let injected = |name: &str| externs.prelude.binary_search_by(|d| d.name.cmp(name)).is_ok();
         if externs.dropped.iter().any(|d| d.why == ExternGone::NotInGraph && !injected(d.name)) {
             return None;
@@ -2577,7 +2579,7 @@ pub enum BodySolveError<'a> {
     /// The held body's owning file or expansion text was absent or out of bounds (D189).
     #[cfg(feature = "records")]
     HeldBodySource { body: ItemKey, why: &'static str },
-    /// The expansion carrying this body has malformed origin data.
+    /// An expansion read while solving this body has malformed origin data.
     #[cfg(feature = "records")]
     Origins { body: ItemKey, error: crate::expansion_origins::OriginsError },
 }
@@ -2964,16 +2966,29 @@ pub struct ExpansionSlice<'a> {
 #[cfg(feature = "records")]
 pub trait ExpansionSlices<'a> {
     fn expansion(&self, call: ItemKey) -> Option<ExpansionSlice<'a>>;
+
+    fn try_expansion(&self, call: ItemKey) -> Result<Option<ExpansionSlice<'a>>, crate::expansion_origins::OriginsError> {
+        Ok(self.expansion(call))
+    }
 }
 
 #[cfg(feature = "records")]
 impl<'a> ExpansionSlices<'a> for CrateNames<'a> {
     fn expansion(&self, call: ItemKey) -> Option<ExpansionSlice<'a>> {
-        let made = self.expansions.get(&call)?.made?;
+        match self.try_expansion(call) {
+            Ok(slice) => slice,
+            Err(_) => None,
+        }
+    }
+
+    fn try_expansion(&self, call: ItemKey) -> Result<Option<ExpansionSlice<'a>>, crate::expansion_origins::OriginsError> {
+        let Some(made) = self.expansions.get(&call).and_then(|entry| entry.made) else {
+            return Ok(None);
+        };
         // As in the record writer, only rewritten or unplaced text may omit its origins.
         // Corrupt origins invalidate the entire slice.
-        let parts = crate::expansion_origins::stored_parts(made.origins).ok()?;
-        Some(ExpansionSlice { text: made.text, origins: (!parts.0.is_empty()).then_some(parts) })
+        let parts = crate::expansion_origins::stored_parts(made.origins)?;
+        Ok(Some(ExpansionSlice { text: made.text, origins: (!parts.0.is_empty()).then_some(parts) }))
     }
 }
 
@@ -2986,7 +3001,7 @@ pub struct RecordHost<'a> {
     pub items: crate::items_record::ItemsRecord<'a>,
     pub tree: TreeRecord<'a>,
     expansions: &'a dyn ExpansionSlices<'a>,
-    expansion_reads: core::cell::RefCell<HashMap<ItemKey, Option<ExpansionSlice<'a>>, Alloc<'a>>>,
+    expansion_reads: core::cell::RefCell<HashMap<ItemKey, ExpansionSlice<'a>, Alloc<'a>>>,
     pub(crate) files: &'a [&'a SourceFile<'a>],
     file_index: &'a FileIndex<'a>,
 }
@@ -3030,20 +3045,23 @@ impl<'a> RecordHost<'a> {
         Ok(RecordHost { names, items, tree: record, expansions, expansion_reads, files, file_index })
     }
 
-    fn expansion_at(&self, call: ItemKey) -> Option<ExpansionSlice<'a>> {
+    fn expansion_at(&self, call: ItemKey) -> Result<Option<ExpansionSlice<'a>>, crate::expansion_origins::OriginsError> {
         if let Some(&read) = self.expansion_reads.borrow().get(&call) {
-            return read;
+            return Ok(Some(read));
         }
-        let read = self.expansions.expansion(call);
+        // Legacy readers can report a transient load failure as absence.
+        let Some(read) = self.expansions.try_expansion(call)? else {
+            return Ok(None);
+        };
         self.expansion_reads.borrow_mut().insert(call, read);
-        read
+        Ok(Some(read))
     }
 
-    fn read_text(&self, of: crate::items_record::TextOf<'_>) -> Option<&'a str> {
-        match of {
+    fn read_text(&self, of: crate::items_record::TextOf<'_>) -> Result<Option<&'a str>, crate::expansion_origins::OriginsError> {
+        Ok(match of {
             crate::items_record::TextOf::File { index, .. } => self.file_at(index).map(|f| f.text),
-            crate::items_record::TextOf::Expansion { call } => self.expansion_at(call).map(|e| e.text),
-        }
+            crate::items_record::TextOf::Expansion { call } => self.expansion_at(call)?.map(|e| e.text),
+        })
     }
 
     pub(crate) fn held_source(
@@ -3058,7 +3076,9 @@ impl<'a> RecordHost<'a> {
                 (file.text, None)
             }
             HeldBodySource::Expansion(call) => {
-                let expansion = self.expansion_at(call).ok_or_else(|| missing("expansion record missing"))?;
+                let expansion = self.expansion_at(call)
+                    .map_err(|error| BodySolveError::Origins { body: row.key, error })?
+                    .ok_or_else(|| missing("expansion record missing"))?;
                 (expansion.text, Some(expansion))
             }
         };
@@ -3241,7 +3261,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     let crate_root = with alloc = alloc { guard(CrateRootBuilder::from(&root_view), alloc) };
 
     let base_tables = Tables::with_by_place_in(alloc, false);
-    let record_macros = RecordMacros { host, error: core::cell::RefCell::new(None) };
+    let record_macros = RecordMacros { host, body: at, error: core::cell::RefCell::new(None) };
 
     let mut made_before: HashMap<ItemKey, MadeModule<'a>, Alloc<'a>> = HashMap::new_in(alloc);
     let mut chain_made: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
@@ -3387,7 +3407,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
             crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, root_module, btree, &expand, work.alloc(), alloc)
         });
         if let Some(error) = record_macros.error.borrow_mut().take() {
-            return Err(BodySolveError::Items { body: at, error });
+            return Err(error);
         }
         let solved = solved.map_err(|error| BodySolveError::Cells { body: at, error })?;
         (solved.scopes, solved.made_outside, outermost, finished.read(), enums.read())
@@ -3591,7 +3611,7 @@ fn root_record_of<'a>(
         arbitrary_ints: attrs.arbitrary_ints || default_arbitrary_ints,
         recursion_limit,
     };
-    let plan = root_plan(graph, id, root_attrs, built, notes, bump)?;
+    let plan = root_plan(graph, id, input.name, root_attrs, built, notes, bump)?;
     // From 2018 the injected item's name is def-site (rustc's `std_inject`: `ident_span = if
     // edition >= Edition2018 { span } else { call_site }`, `span` with the pass's def-site
     // context): a name the root writes itself is a different name and stands, no duplicate.
@@ -4282,20 +4302,22 @@ fn root_binds_type(root: &DeclsBuilder<'_, &str>, name: &str) -> bool {
 fn root_plan<'a>(
     graph: &CrateGraph<'a, &'a str>,
     id: CrateId,
+    krate: &'a str,
     attrs: RootAttrs,
     built: &Built<'_, 'a>,
     notes: &mut GuardedVec<'a, NamesNote<'a>>,
     bump: Bump<'a>,
 ) -> Result<RootPlan<'a, 'a>, NamesError<'a>> {
     let alloc = bump.alloc();
-    let externs = graph.externs(id, attrs);
-    let krate = graph.get(id).name;
+    let unit = graph.get(id).ok_or(NamesError::NotResolved { krate })?;
+    let externs = graph.try_externs(id, attrs).ok_or(NamesError::NotResolved { krate })?;
     notes.extend(externs.dropped.iter().map(|d| NamesNote::ExternDropped { krate, name: d.name, why: d.why }));
     let root_of = |c: CrateId| built.at(c.index()).map(|f| (f.key(), f.root()));
     // A crate the plan names is finished before this one; one that is not is refused by name,
     // never left out of the root (its paths would then resolve to nothing, with no word why).
     let finished = |d: &GraphDep<&'a str>| {
-        root_of(d.krate).ok_or(NamesError::DepNotFinished { krate, name: d.name, dep: graph.get(d.krate).name })
+        let dep = graph.get(d.krate).ok_or(NamesError::NoSuchDep { krate, name: d.name, index: d.krate.index() })?;
+        root_of(d.krate).ok_or(NamesError::DepNotFinished { krate, name: d.name, dep: dep.name })
     };
     let mut extern_prelude = GuardedVec::new_in(alloc);
     for d in externs.prelude.iter() {
@@ -4310,7 +4332,7 @@ fn root_plan<'a>(
     let macro_use = externs.macro_use.and_then(|c| root_of(c).map(|it| it.1));
     // Blaze still injects the root item `extern crate std` without importing
     // its macros. Only Rust's `#![no_std]` switches the item to `core`.
-    let cap_prelude = graph.get(id).implicit.std.blaze_edition().filter(|edition| edition.forces_cap_prelude());
+    let cap_prelude = unit.implicit.std.blaze_edition().filter(|edition| edition.forces_cap_prelude());
     let injected = externs.std_prelude.map(|_| if attrs.no_std && cap_prelude.is_none() { "core" } else { "std" });
     let prelude = externs.std_prelude.map(|p| {
         let mut why = GuardedString::new_in(alloc);
@@ -4478,16 +4500,29 @@ fn blocks_of<'a, S: SourceTexts<'a>, P: Par>(
 #[cfg(feature = "records")]
 struct RecordMacros<'r, 'a> {
     host: &'r RecordHost<'a>,
-    error: core::cell::RefCell<Option<crate::items_record::ItemsRecordError>>,
+    body: ItemKey,
+    // The text callback returns only Option. Keep its first error ahead of any
+    // missing-text error the items reader reports in response.
+    error: core::cell::RefCell<Option<BodySolveError<'a>>>,
 }
 
 #[cfg(feature = "records")]
-impl RecordMacros<'_, '_> {
+impl<'a> RecordMacros<'_, 'a> {
+    fn read_text(&self, of: crate::items_record::TextOf<'_>) -> Option<&'a str> {
+        match self.host.read_text(of) {
+            Ok(text) => text,
+            Err(error) => {
+                self.error.borrow_mut().get_or_insert(BodySolveError::Origins { body: self.body, error });
+                None
+            }
+        }
+    }
+
     fn read<T>(&self, result: Result<T, crate::items_record::ItemsRecordError>) -> Option<T> {
         match result {
             Ok(value) => Some(value),
             Err(error) => {
-                self.error.borrow_mut().get_or_insert(error);
+                self.error.borrow_mut().get_or_insert(BodySolveError::Items { body: self.body, error });
                 None
             }
         }
@@ -4505,7 +4540,7 @@ impl<'a, S> Base<'_, 'a, S> {
     fn own_macro(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
         #[cfg(feature = "records")]
         if let Some(records) = self.record_macros {
-            return records.read(records.host.items.macro_src(def, &|of| records.host.read_text(of))).flatten();
+            return records.read(records.host.items.macro_src(def, &|of| records.read_text(of))).flatten();
         }
         self.tables.macros.get(&def).copied()
     }

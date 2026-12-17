@@ -278,6 +278,8 @@ pub enum ItemsRecordError {
     Unaligned,
     /// Not `BZIT` and this version.
     NotThisRecord,
+    /// The items record belongs to a different crate than requested.
+    WrongCrateKey,
     /// Two expansion rows have the same call key or are in descending order.
     ExpansionOrder { row: usize },
     /// A section, a row's string or a row's index runs past its table.
@@ -324,6 +326,40 @@ pub enum ItemsRecordError {
     FileItemsSurfaceConflict { file: u32, expected: ContentId, found: ContentId },
     FileItemsBuild { file: u32, why: blaze_surface::BuildError },
     FileItemsRead { file: u32, why: blaze_format::FormatError },
+}
+
+impl core::fmt::Display for ItemsRecordError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::WrongCrateKey => f.write_str("items record has the wrong crate key"),
+            Self::Column { .. }
+            | Self::RefusalFormat { .. }
+            | Self::TooBig { .. }
+            | Self::NotListed { .. }
+            | Self::NoOutline { .. }
+            | Self::Unaligned
+            | Self::NotThisRecord
+            | Self::ExpansionOrder { .. }
+            | Self::Short { .. }
+            | Self::Utf8 { .. }
+            | Self::Byte { .. }
+            | Self::ImplFlags { .. }
+            | Self::NoPlace { .. }
+            | Self::Gone { .. }
+            | Self::Stale { .. }
+            | Self::Range { .. }
+            | Self::NotPackagePath { .. }
+            | Self::RootMark { .. }
+            | Self::Roots { .. }
+            | Self::ForeignAbi { .. }
+            | Self::LinkageCfg { .. }
+            | Self::Generics { .. }
+            | Self::FileItemsUnavailable { .. }
+            | Self::FileItemsSurfaceConflict { .. }
+            | Self::FileItemsBuild { .. }
+            | Self::FileItemsRead { .. } => core::fmt::Debug::fmt(self, f),
+        }
+    }
 }
 
 /// Why a loader ([`LoadItems::file_items`]) could not serve a file's `FileItems`, as plain
@@ -2961,12 +2997,11 @@ pub struct ItemsDecoded {
     pub string_checks: usize,
 }
 
-/// A text as a reader saw it the one time it asked: checked once, then answered from here.
+/// The digest check for an expansion whose text was available.
 #[derive(Clone, Copy)]
 enum Seen<'a> {
     Fresh(&'a str),
     Stale { saw: ContentId, found: ContentId },
-    Gone,
 }
 
 type FileSource<'a> = dyn Fn(u32, PackagePath<'a>, ContentId, Edition, Option<edition::BlazeEdition>) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> + 'a;
@@ -3370,9 +3405,8 @@ impl<'a> VerifiedItems<'a> {
 
 /// One crate's items record, read in place (D114 rule 1, a record is its own index): a row, a
 /// file's rows, an owner's members ([`Members`]) and an expansion are each found by binary search
-/// and read from the bytes each time asked. Opening allocates nothing. The cfg atoms are made
-/// the first time asked, and each text is checked against its digest the first time asked; both
-/// are kept for the rest of the command.
+/// and read from the bytes each time asked. Opening allocates nothing. The reader retains cfg
+/// atoms from the first request and digest checks from the first load of each text.
 pub struct ItemsRecord<'a> {
     edition: Edition,
     std: blaze_unit_graph::StdIs,
@@ -3391,8 +3425,7 @@ pub struct ItemsRecord<'a> {
     /// per accessed slice in [`ItemsRecord::str_at`] when opened via [`VerifiedItems::check_header`].
     strings: StringsMode<'a>,
     atoms: OnceCell<GuardedVec<'a, (&'a str, Option<&'a str>)>>,
-    /// Each text asked, by where it is, as its one check saw it: empty, and unallocated, until
-    /// the first text is asked.
+    /// Checked expansion texts by call. Loader misses leave the entry vacant.
     seen: RefCell<HashMap<ItemKey, Seen<'a>, Alloc<'a>>>,
     // Different calls can share one expansion record. Retain the verified bytes
     // so a loader serving different text for the same expected id is still checked.
@@ -3921,9 +3954,9 @@ impl<'a> ItemsRecord<'a> {
         }
     }
 
-    /// The whole text `at`, from `read`, checked against the digest its row holds the first
-    /// time it is asked. A text that is not the one the record saw is refused
-    /// ([`ItemsRecordError::Stale`]) every time it is asked.
+    /// Return the whole text at `at`. Cache the first expansion digest check, including
+    /// [`ItemsRecordError::Stale`]. A loader can report a read error through `None`,
+    /// so return [`ItemsRecordError::Gone`] for that request and retry on the next.
     pub fn whole(&self, at: At, read: &dyn Fn(TextOf<'_>) -> Option<&'a str>) -> Result<&'a str, ItemsRecordError> {
         let call_key = match at {
             At::File(file) => return Ok(self.snapshot(file, Snapshot::text)?),
@@ -3936,8 +3969,10 @@ impl<'a> ItemsRecord<'a> {
         let seen = match known {
             Some(seen) => seen,
             None => {
-                let row = self.expansion(call_key).ok_or(ItemsRecordError::Gone { krate: self.key, file, call })?;
-                let seen = self.check_expansion(read(TextOf::Expansion { call: call_key }), row.id);
+                let gone = || ItemsRecordError::Gone { krate: self.key, file, call };
+                let row = self.expansion(call_key).ok_or_else(gone)?;
+                let text = read(TextOf::Expansion { call: call_key }).ok_or_else(gone)?;
+                let seen = self.check_expansion(text, row.id);
                 self.seen.borrow_mut().insert(call_key, seen);
                 seen
             }
@@ -3945,12 +3980,10 @@ impl<'a> ItemsRecord<'a> {
         match seen {
             Seen::Fresh(text) => Ok(text),
             Seen::Stale { saw, found } => Err(ItemsRecordError::Stale { krate: self.key, file, call, saw, found }),
-            Seen::Gone => Err(ItemsRecordError::Gone { krate: self.key, file, call }),
         }
     }
 
-    fn check_expansion(&self, text: Option<&'a str>, saw: ContentId) -> Seen<'a> {
-        let Some(text) = text else { return Seen::Gone };
+    fn check_expansion(&self, text: &'a str, saw: ContentId) -> Seen<'a> {
         if self.verified_expansions.borrow().0.get(&saw).map_or(false, |&held| held == text) {
             return Seen::Fresh(text);
         }
@@ -4390,8 +4423,8 @@ impl<'a> ItemsRecord<'a> {
     }
 }
 
-/// Where a reader gets a crate's items record and the texts its rows point into: through the
-/// caller's effect layer (a kept file, the store), the first time each is asked.
+/// Load a crate's items record and the texts its rows point into on demand through the
+/// caller's effect layer (a kept file, the store).
 pub trait LoadItems<'a>: 'a {
     /// The items record of the crate at `krate` (an index of the keys the reader was given),
     /// 16-aligned, or `None` when none is kept.
@@ -4410,7 +4443,7 @@ pub trait LoadItems<'a>: 'a {
     fn file(&self, krate: usize, path: PackagePath<'_>) -> Option<&'a str>;
 
     /// The text the macro call `call` of the crate expanded to, from the expansion's own
-    /// record.
+    /// record. The reader may retry after `None`.
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<&'a str>;
 
     /// Return the FileItems and surface for this file of the snapshot. A text-backed loader
@@ -4450,16 +4483,9 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
         self.crates.crate_of(key)
     }
 
-    /// The crate's record, opened on first ask. This optional view returns `None`
-    /// for unreadable records. Fallible queries retain the cached opening error.
-    pub fn record(&self, krate: usize) -> Option<&ItemsRecord<'a>> {
-        match self.checked_record(krate) {
-            Ok(record) => record,
-            Err(_) => None,
-        }
-    }
-
-    fn checked_record(&self, krate: usize) -> Result<Option<&ItemsRecord<'a>>, ItemsRecordError> {
+    /// Open once and retain validation errors. Missing records return `Ok(None)`.
+    /// A record for another crate returns [`ItemsRecordError::WrongCrateKey`].
+    pub fn checked_record(&self, krate: usize) -> Result<Option<&ItemsRecord<'a>>, ItemsRecordError> {
         let Some(slot) = self.open.get(krate) else { return Ok(None) };
         slot
             .get_or_init(|| {
@@ -4478,7 +4504,11 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
                         Err(error) => return Some(Err(error)),
                     }
                 };
-                (record.key() == expected).then_some(Ok(record))
+                if record.key() == expected {
+                    Some(Ok(record))
+                } else {
+                    Some(Err(ItemsRecordError::WrongCrateKey))
+                }
             })
             .as_ref()
             .map(|answer| answer.as_ref().map_err(Clone::clone))
@@ -4631,7 +4661,8 @@ mod twins {
         }
         let id = ContentId::of("blaze-scope malformed items test", b"crate");
         let items = super::RecordItems::new(&[blaze_id::CrateItemKey(id)], Truncated, crate::tests::SyncFrame::leaked());
-        assert!(items.record(0).is_none());
+        assert!(matches!(items.checked_record(1), Ok(None)));
+        assert!(matches!(items.checked_record(0), Err(super::ItemsRecordError::Unaligned | super::ItemsRecordError::NotThisRecord)));
         assert!(matches!(items.item(ItemKey(id)), Err(super::ItemsRecordError::Unaligned | super::ItemsRecordError::NotThisRecord)));
         assert!(items.file_now(0, 0).is_err());
         assert_eq!(items.decoded().crates, 0);

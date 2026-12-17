@@ -528,7 +528,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let names = crate::must_ok(resolve_crates(&crates, Sysroot::default(), &Files, &Serial, erased.bump()), "resolve app and dep");
         let prepared = super::Prepares::new_in(erased.bump());
-        let dep = super::ScopedBy { names: &names, module: names.root(1), prepared: Some(prepared), blocks: None };
+        let dep = super::ScopedBy { names: &names, module: crate::must_some(names.try_root(1), "dep root"), prepared: Some(prepared), blocks: None };
         assert!(matches!(
             dep.resolve("write", PathAt::default(), blaze_expand::ProcKind::FnLike, alloc),
             Ok(Resolved::Prepared(_))
@@ -550,7 +550,7 @@ mod tests {
         let library = crate::must_ok(resolve_crates(&crates, sysroot, &Files, &Serial, erased.bump()), "resolve with core");
         let fresh = super::Prepares::new_in(erased.bump());
         for cache in [Some(prepared), None, Some(fresh)] {
-            let app = super::ScopedBy { names: &library, module: library.root(0), prepared: cache, blocks: None };
+            let app = super::ScopedBy { names: &library, module: crate::must_some(library.try_root(0), "app root"), prepared: cache, blocks: None };
             match app.resolve("dep::write", PathAt::default(), blaze_expand::ProcKind::FnLike, alloc) {
                 Ok(Resolved::Def(def)) => assert!(def.is_library_macro()),
                 Ok(Resolved::Prepared(p)) => assert!(p.def().is_library_macro()),

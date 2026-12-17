@@ -1965,7 +1965,7 @@ pub fn own() {}
         let names = crate::must_ok(resolve_crates(&inputs, Sysroot::default(), &FILES, &Serial, erased.bump()), "resolve");
         let out_frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "out frame");
         let out_erased = Erased::new(&out_frame);
-        let links = crate::must_ok(scope_links(names.krate(0), out_erased.bump()), "scope_links");
+        let links = crate::must_ok(scope_links(crate::must_some(names.try_krate(0), "root crate"), out_erased.bump()), "scope_links");
         assert_eq!(
             links.foreign.as_slice(),
             ["wasmtime_jit_debug_descriptor_50_0_1", "wasmtime_libunwind_50_0_1"],

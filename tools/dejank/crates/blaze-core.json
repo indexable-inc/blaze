@@ -584,6 +584,15 @@
         "crates/blaze-core/src/tests.rs",
         "crates/blaze-core/src/uring.rs"
       ]
+    },
+    {
+      "lane": "H580b",
+      "severity": "P3",
+      "summary": "Verified and documented exact 11/11 trap-code parity with blaze-code and the matching AArch64 brk mask and opcode.",
+      "mechanism": "Strengthened TrapCode::ALL_KNOWN tests to compare each code and name with the expected pair, check decoding round trips and require unique, nonempty names distinct from OTHER. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-core/src/interrupt/fault.rs"
+      ]
     }
   ],
   "open": [],

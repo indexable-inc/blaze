@@ -311,7 +311,7 @@ impl<'n> Index<'n> {
                         h.part(value.as_bytes());
                     }
                 }
-                let externs = solved.graph().externs(id, c.root_attrs);
+                let externs = solved.graph().try_externs(id, c.root_attrs)?;
                 // Same sorted graph edges as Linked::of. Include both the
                 // prelude and what explicit extern declarations can name.
                 for edges in [externs.prelude.as_slice(), externs.deps.as_slice()] {

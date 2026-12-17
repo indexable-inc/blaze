@@ -274,7 +274,7 @@ fn renamed<'n, S: NamesSource<'n>>(names: S, krate: usize, lib: LibKey, text: &s
 pub fn is_panic_runtime(names: &Names<'_>, krate: usize) -> bool {
     // The root file is the first a crate's resolution reads (blaze-scope resolve.rs: the
     // root's file is added to the empty set first, index 0).
-    let Some(root) = names.krate(krate).files.first() else { return false };
+    let Some(root) = names.try_krate(krate).and_then(|c| c.files.first()) else { return false };
     runtime_attr(root.text, &root.outline)
 }
 

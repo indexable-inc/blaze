@@ -249,7 +249,7 @@ fn check_items(names: &Names<'_>, cfg: &[(&str, Option<&str>)], sources: &[Sourc
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
     let mut world = ProjectWorld::new(names, &frame, sources, g).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(g);
-    let base = UnitBase { source: source(), relative: ByPlace::of_names(names, 0, g), cfg, edition: Edition::E2024 };
+    let base = UnitBase { source: source(), relative: ByPlace::of_names(names, 0, g).must("root crate"), cfg, edition: Edition::E2024 };
     let test_atom = atom_digest("test", None);
     let mut out = Vec::new();
     for name in ITEMS {
@@ -320,7 +320,7 @@ fn lib_and_test_units_share_what_reads_no_test() {
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).must("the command's frame");
         let mut world = ProjectWorld::new(names, &frame, sources, g).unwrap_or_else(|e| panic!("front2: {e}"));
         let bodies = world.bodies(g);
-        let base = UnitBase { source: source(), relative: ByPlace::of_names(names, 0, g), cfg, edition: Edition::E2024 };
+        let base = UnitBase { source: source(), relative: ByPlace::of_names(names, 0, g).must("root crate"), cfg, edition: Edition::E2024 };
         let test_atom = atom_digest("test", None);
         let mut test = Vec::new();
         for name in ITEMS {

@@ -15,7 +15,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// Maximum frame-pointer return addresses printed per fatal signal report.
 pub const MAX_FAULT_FRAMES: usize = 12;
 
-/// Trap codes emitted by Blaze codegen (mirrors `crates/blaze-code/src/trap.rs`, one home).
+/// Verified 1:1 mirror of `crates/blaze-code/src/trap.rs`, covering all 11 codes in
+/// `Reason::ALL_KNOWN` and the `brk` mask `0xffe0_001f` and opcode `0xd420_0000`.
+/// Kept local only because `blaze-core` does not yet depend on `blaze-code` in `Cargo.toml`.
 pub const TRAP_ABORT: u32 = 0xfe00;
 pub const TRAP_NO_MEMORY: u32 = 0xfe01;
 pub const TRAP_SET_FAILED: u32 = 0xfe02;
@@ -733,14 +735,14 @@ mod tests {
             (0xff02, "UNREACHABLE"),
         ];
         assert_eq!(TrapCode::ALL_KNOWN.len(), cases.len());
-        for (i, trap) in TrapCode::ALL_KNOWN.iter().enumerate() {
-            let (code, name) = cases[i];
-            assert_eq!(trap.code(), code);
-            assert!(TrapCode::ALL_KNOWN[..i].iter().all(|prior| prior.code() != code));
-            let decoded = TrapCode::decode(code);
-            assert_eq!(decoded, *trap);
-            assert_eq!(decoded.code(), code);
-            assert_eq!(decoded.name(), trap_reason_name(code));
+        for (i, (&trap, expected)) in TrapCode::ALL_KNOWN.iter().zip(cases).enumerate() {
+            let code = trap.code();
+            let name = trap.name();
+            assert_eq!((code, name), expected);
+            assert_eq!(TrapCode::decode(code), trap);
+            assert!(!name.is_empty());
+            assert_ne!(name, "OTHER");
+            assert!(TrapCode::ALL_KNOWN.iter().take(i).all(|prior| prior.name() != name));
             let word = 0xd420_0000 | (code << 5);
             assert_eq!(decode_aarch64_brk(word), Some(code));
             assert_eq!(trap_reason_name(code), name);
