@@ -1,10 +1,10 @@
-//! Shared slice-backed CSR row iterator for [`crate::FrameLists`] and [`crate::UnmanagedLists`].
+//! Shared slice-backed CSR row iterator for [`crate::cap::Lists`] and [`crate::UnmanagedLists`].
 
 use core::iter::FusedIterator;
 
 use crate::Int;
 
-/// The rows of a flat CSR list (`FrameLists` or `UnmanagedLists`), in order.
+/// The rows of a flat CSR list (`cap::Lists` or `UnmanagedLists`), in order.
 pub struct Iter<'a, T> {
     items: &'a [T],
     ends: &'a [u32],

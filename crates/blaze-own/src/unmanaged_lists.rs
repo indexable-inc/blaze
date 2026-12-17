@@ -2,13 +2,14 @@
 //!
 //! Replaces `Vec<Vec<T>>` with two flat arrays (`items: UnmanagedVecIdx<'id, T, u32>` +
 //! `ends: UnmanagedVecIdx<'id, u32, u32>`, **32 bytes total**, zero stored allocator, `NonNull` niche
-//! preserved). Shares [`crate::lists::Iter`] with [`crate::FrameLists`].
+//! preserved). Shares [`crate::lists::Iter`] with [`crate::cap::Lists`].
 //!
 //! Zero `unsafe` code; all allocation lives inside [`UnmanagedVecIdx`].
 
 use core::{alloc::Allocator, fmt, mem::DropGuard};
 
 use crate::{
+    blaze_int::idx,
     brand::{BrandedAlloc, DropWith, LinearGuard},
     error::{AllocFailure, fail_in},
     indexed_vec::UnmanagedVecIdx,
@@ -116,7 +117,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
 
     #[inline]
     fn start(&self, row: usize) -> usize {
-        self.ends.get(..row).and_then(|ends| ends.last()).map_or(0, |&end| end as usize)
+        self.ends.get(..row).and_then(|ends| ends.last()).map_or(0, |&end| idx(end))
     }
 
     fn discard_unfinished_row(&mut self) {
@@ -127,14 +128,14 @@ impl<'id, T> UnmanagedLists<'id, T> {
     /// Row `row`'s elements, or `None` if `row >= self.len()`.
     #[inline]
     pub fn get(&self, row: usize) -> Option<&[T]> {
-        let end = *self.ends.get(row)? as usize;
+        let end = idx(*self.ends.get(row)?);
         self.items.as_slice().get(self.start(row)..end)
     }
 
     /// Mutable view of row `row`'s elements, or `None` if `row >= self.len()`.
     #[inline]
     pub fn get_mut(#[blaze::consumes] &mut self, row: usize) -> Option<&mut [T]> {
-        let end = *self.ends.get(row)? as usize;
+        let end = idx(*self.ends.get(row)?);
         let start = self.start(row);
         self.items.as_mut_slice().get_mut(start..end)
     }
@@ -221,7 +222,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
         if lower > 0 {
             self.items.try_reserve(alloc, lower)?;
         }
-        let max_items = u32::MAX as usize;
+        let max_items = idx(u32::MAX);
         let mut cut = DropGuard::new(&mut self.items, |items| items.truncate(start));
         for item in iter {
             if cut.len() >= max_items {
@@ -287,7 +288,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
         if self.ends.pop().is_none() {
             return false;
         }
-        let start = self.ends.last().map_or(0, |&end| end as usize);
+        let start = self.ends.last().map_or(0, |&end| idx(end));
         self.items.truncate(start);
         true
     }

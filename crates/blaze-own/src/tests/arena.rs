@@ -5,23 +5,19 @@
 //! | container | plant | the line whose removal makes the control fail |
 //! |---|---|---|
 //! | `FrameVecIdx` | `Plant::FrameRemoveSwaps` | indexed_vec.rs, `FrameVecIdx::remove_shift`: `return self.raw.remove_swap(index);` |
-//! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant, and `grow_in_place`'s early return |
-//! | `FrameDeque` | `Plant::FrameDequeExtendWrapsToFront` | frame_deque.rs, `FrameDeque::try_extend`: the write before the head under the plant |
 //! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
 //! | `FrameSortedMap` | `Plant::FrameSortedInsertAppends` | frame_sorted.rs, `FrameSortedMap::put`: the `at` the search gave (the plant puts a new key at the end) |
-//! | `FrameLists` | `Plant::FrameListsPopKeepsItems` | frame_flat.rs, `FrameLists::pop_row`: `self.items.truncate(start)` |
 //!
 //! Growth asks the arena first to grow the block where it lies ([`crate::ExtendTop`]), which
 //! only its newest block may: `two_arenas_case` holds that over two vectors and two arenas of
-//! one lifetime, and `a_lone_growing_vector_takes_its_final_size_once` that a lone vector (a
-//! string, a ring) takes about 1x its final size of the arena, not 2x.
+//! one lifetime. `a_lone_growing_vector_takes_its_final_size_once` checks that a lone vector
+//! or string takes about 1x its final size in the arena.
 //!
 //! That the brand keeps a container inside its arena's borrow is a compile-time fact: the
 //! `compile_fail` examples on [`Arena`] (a vector outliving its arena, a slice frozen out of
 //! one), beside the passing one.
 
 use std::{
-    collections::VecDeque as StdDeque,
     format,
     panic::{AssertUnwindSafe, catch_unwind},
     string::String as StdString,
@@ -32,7 +28,7 @@ use blaze_sim::{Broke, Tape};
 
 use super::{Token, cases, panics, same, tokens};
 use crate::{
-    AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameLists, FrameSortedMap, FrameSortedSet, FrameTexts,
+    AllocFailure, Arena, Erased, FrameBox, FrameSortedMap, FrameSortedSet, FrameTexts,
     FrameVecIdx, Inline, cap,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
@@ -68,8 +64,6 @@ fn arena_handles_are_small_and_keep_their_niches() {
     assert_eq!(size_of::<cap::CompactString>(), 16);
     assert_eq!(size_of::<Option<cap::CompactString>>(), 16);
     assert_eq!(size_of::<crate::FrameSink<'_, '_>>(), 16);
-    assert_eq!(size_of::<FrameDeque<'_, u64>>(), 24);
-    assert_eq!(size_of::<Option<FrameDeque<'_, u64>>>(), 24);
 }
 
 #[test]
@@ -554,7 +548,7 @@ fn the_oracle_catches_an_extension_without_the_top_check() {
 
 /// The footprint: a vector grown alone takes one block of its final capacity of the arena (1x),
 /// where one that is never the newest block leaves every old block behind (about 2x). The same
-/// for a string and a ring.
+/// holds for a string.
 #[test]
 fn a_lone_growing_vector_takes_its_final_size_once() {
     const N: u64 = 10_000;
@@ -595,20 +589,6 @@ fn a_lone_growing_vector_takes_its_final_size_once() {
         s.push_str(&arena, "x");
     }
     assert_eq!(text.used(), s.capacity(), "a string: 1x");
-
-    let ring = TestArena::new(opts());
-    let arena = ring.arena();
-    let mut q = FrameDeque::<u64>::new();
-    for i in 0..N {
-        // Both ends, so the ring wraps when it grows and the wrapped part moves within the block.
-        if i % 3 == 0 { q.push_front(&arena, i) } else { q.push_back(&arena, i) }
-    }
-    assert_eq!(ring.used(), q.capacity() * 8, "a ring: 1x");
-    let mut model = StdDeque::new();
-    for i in 0..N {
-        if i % 3 == 0 { model.push_front(i) } else { model.push_back(i) }
-    }
-    assert!(q.iter().copied().eq(model.iter().copied()), "the wrapped values moved in place, in order");
 }
 
 /// A test arena takes chunks as it needs them, gives all but the first back on `reset`, and
@@ -705,109 +685,10 @@ fn arena_string_refuses_a_piece_whole_and_checks_boundaries() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// FrameDeque.
-
-fn frame_deque_case(tape: &Tape) -> Result<(), Broke> {
-    tokens::fresh();
-    in_arena(|arena| {
-        {
-            let mut ours: FrameDeque<'_, Token> = FrameDeque::new();
-            let mut model: StdDeque<u64> = StdDeque::new();
-            for _ in 0..tape.index(64, "steps") {
-                let v = tape.below(1000, "value");
-                match tape.below(9, "op") {
-                    0 | 1 => {
-                        ours.push_back(&arena, Token::new(v));
-                        model.push_back(v);
-                    }
-                    6 => {
-                        // An exact hint: one reserve, then the items run across the block's end
-                        // when the ring wraps.
-                        let k = tape.index(9, "k") as u64;
-                        ours.extend(&arena, (0..k).map(|i| Token::new(v + i)));
-                        model.extend((0..k).map(|i| v + i));
-                    }
-                    7 => {
-                        // A filter promises nothing: the ring grows part way through.
-                        let k = tape.index(9, "k") as u64;
-                        ours.try_extend(&arena, (0..k).filter(|i| i % 3 != 2).map(|i| Token::new(v + i)))
-                            .map_err(|failure| Broke::Oracle(format!("try_extend of {k} refused: {failure:?}")))?;
-                        model.extend((0..k).filter(|i| i % 3 != 2).map(|i| v + i));
-                    }
-                    2 | 3 => {
-                        ours.push_front(&arena, Token::new(v));
-                        model.push_front(v);
-                    }
-                    4 => same("pop_front", ours.pop_front().map(|t| t.value).into_iter(), model.pop_front().into_iter())?,
-                    5 => same("pop_back", ours.pop_back().map(|t| t.value).into_iter(), model.pop_back().into_iter())?,
-                    _ if tape.coin("clear") => {
-                        ours.clear();
-                        model.clear();
-                    }
-                    _ => {
-                        let at = tape.index(model.len() + 1, "at");
-                        same("get", ours.get(at).map(|t| t.value).into_iter(), model.get(at).copied().into_iter())?;
-                    }
-                }
-                same("the ring", ours.iter().map(|t| t.value), model.iter().copied())?;
-                same("the ring backwards", ours.iter().rev().map(|t| t.value), model.iter().rev().copied())?;
-                same("front", ours.front().map(|t| t.value).into_iter(), model.front().copied().into_iter())?;
-                same("back", ours.back().map(|t| t.value).into_iter(), model.back().copied().into_iter())?;
-                tokens::check(model.len())?;
-            }
-        }
-        tokens::check(0)
-    })
-}
-
-/// The refinement: `FrameDeque` matches std's `VecDeque` through wraps and growth (an `extend`
-/// across the wrap, and one that grows part way), runs every drop once, and never calls the
-/// arena back.
-#[test]
-fn frame_deque_matches_std() {
-    blaze_sim::check(cases(300), frame_deque_case);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_deque_matches_std`")]
-fn the_oracle_catches_a_deque_growth_that_keeps_the_wrap() {
-    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_deque_case(tape));
-    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameDequeGrowKeepsWrap, "differs from the model", run);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_deque_matches_std`")]
-fn the_oracle_catches_a_deque_extend_that_wraps_to_the_front() {
-    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_deque_case(tape));
-    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameDequeExtendWrapsToFront, "differs from the model", run);
-}
-
-#[test]
-fn frame_deque_refusals_keep_the_ring() {
-    let inline = Inline::<32>::new();
-    let counted = Erased::new(CountingBump::new(&inline));
-    let arena = Arena::of_frame(&counted);
-    let mut q = FrameDeque::<u64>::new();
-    q.push_back(&arena, 2);
-    q.push_front(&arena, 1);
-    q.push_back(&arena, 3);
-    q.push_front(&arena, 0);
-    let refused = q.try_push_back(&arena, 4).expect_err("four `u64`s fill 32 bytes");
-    assert_eq!(refused.value, 4);
-    let refused = q.try_push_front(&arena, 9).expect_err("still full");
-    assert_eq!(refused.value, 9);
-    assert!(q.iter().copied().eq([0, 1, 2, 3]));
-    assert_eq!(q.pop_front(), Some(0));
-    q.push_back(&arena, 4);
-    assert!(q.iter().copied().eq([1, 2, 3, 4]), "the room a pop left wraps");
-    counted.inner().assert_never_freed();
-}
-
-// ---------------------------------------------------------------------------------------------
 // `FrameSortedMap` and `FrameSortedSet`.
 
 /// A sorted map of `u16` to `Token` against a `BTreeMap` of the values, and a sorted set of the
-/// keys against a `BTreeSet`: insert, get-or-insert, entry, remove, pop, retain, range, every
+/// keys against a `BTreeSet`: insert, get-or-insert, remove, pop, retain, range, every
 /// key looked up and the walk compared in order after every step; no arena call-back.
 fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
     tokens::fresh();
@@ -829,20 +710,12 @@ fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
                         return Err(Broke::Oracle(format!("set insert {key}: newness differs from the model")));
                     }
                 }
-                2 => {
+                2 | 3 => {
                     let got = ours.get_or_insert_with(&arena, &key, |k| (*k, Token::new(v))).value;
                     let want = *model.entry(key).or_insert(v);
                     set.insert(&arena, key);
                     if got != want {
                         return Err(Broke::Oracle(format!("get_or_insert_with {key}: {got}, differs from the model's {want}")));
-                    }
-                }
-                3 => {
-                    let got = ours.entry(&arena, key).and_modify(|t| t.value += 7).or_insert_with(|| Token::new(v)).value;
-                    let want = *model.entry(key).and_modify(|held| *held += 7).or_insert(v);
-                    set.insert(&arena, key);
-                    if got != want {
-                        return Err(Broke::Oracle(format!("entry {key}: {got}, differs from the model's {want}")));
                     }
                 }
                 4 | 5 => {
@@ -890,16 +763,11 @@ fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
     })
 }
 
-/// `FrameTexts` against a `Vec<String>` and `FrameLists` of `Token`s against a `Vec<Vec<u64>>`:
-/// push, pop, clear, every row and string read back and the walks compared after every step,
-/// the tokens counted; no arena call-back.
-fn frame_flat_case(tape: &Tape) -> Result<(), Broke> {
-    tokens::fresh();
+/// Compare `FrameTexts` with a `Vec<String>` after each push, pop, lookup or clear.
+fn frame_texts_case(tape: &Tape) -> Result<(), Broke> {
     in_arena(|arena| {
         let mut texts = FrameTexts::new();
-        let mut lists: FrameLists<'_, Token> = FrameLists::new();
         let mut model_texts: StdVec<StdString> = StdVec::new();
-        let mut model_lists: StdVec<StdVec<u64>> = StdVec::new();
         for _ in 0..tape.index(60, "steps") {
             match tape.below(6, "op") {
                 0 | 1 => {
@@ -908,64 +776,34 @@ fn frame_flat_case(tape: &Tape) -> Result<(), Broke> {
                         return Err(Broke::Oracle(format!("push {text:?}: the index differs from the model")));
                     }
                     model_texts.push(StdString::from(text));
-                    let n = tape.index(6, "row len");
-                    let v = tape.below(1000, "v");
-                    let row: StdVec<u64> = (0..n as u64).map(|i| v + i).collect();
-                    if lists.push_row(&arena, row.iter().map(|&x| Token::new(x))) != model_lists.len() {
-                        return Err(Broke::Oracle(StdString::from("push_row: the index differs from the model")));
-                    }
-                    model_lists.push(row);
                 }
                 2 | 3 => {
-                    if texts.pop() != model_texts.pop().is_some() || lists.pop_row() != model_lists.pop().is_some() {
+                    if texts.pop() != model_texts.pop().is_some() {
                         return Err(Broke::Oracle(StdString::from("pop: differs from the model")));
                     }
                 }
                 4 => {
                     let at = tape.index(8, "row");
-                    match (lists.get_mut(at), model_lists.get_mut(at)) {
-                        (Some(ours), Some(theirs)) => {
-                            ours.iter_mut().for_each(|t| t.value += 1);
-                            theirs.iter_mut().for_each(|x| *x += 1);
-                        }
-                        (None, None) => {}
-                        (Some(_), None) | (None, Some(_)) => {
-                            return Err(Broke::Oracle(format!("get_mut {at}: differs from the model")));
-                        }
+                    if texts.get(at) != model_texts.get(at).map(StdString::as_str) {
+                        return Err(Broke::Oracle(format!("get {at}: differs from the model")));
                     }
                 }
                 _ => {
                     texts.clear();
-                    lists.clear();
                     model_texts.clear();
-                    model_lists.clear();
                 }
             }
             if !texts.iter().eq(model_texts.iter().map(StdString::as_str)) || texts.len() != model_texts.len() {
                 return Err(Broke::Oracle(format!("the texts {texts:?} differ from the model's {model_texts:?}")));
             }
-            let rows: StdVec<StdVec<u64>> = lists.iter().map(|row| row.iter().map(|t| t.value).collect()).collect();
-            if rows != model_lists {
-                return Err(Broke::Oracle(format!("the rows {rows:?} differ from the model's {model_lists:?}")));
-            }
-            tokens::check(model_lists.iter().map(StdVec::len).sum())?;
         }
-        drop(lists);
-        tokens::check(0)
+        Ok(())
     })
 }
 
 #[test]
-fn frame_texts_and_lists_match_std() {
-    blaze_sim::check(cases(300), frame_flat_case);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_texts_and_lists_match_std`")]
-fn the_oracle_catches_a_pop_row_that_keeps_its_items() {
-    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_flat_case(tape));
-    // The kept items are still live when the step's count is taken: the token book sees them.
-    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameListsPopKeepsItems, "never dropped", run);
+fn frame_texts_match_std() {
+    blaze_sim::check(cases(300), frame_texts_case);
 }
 
 #[test]

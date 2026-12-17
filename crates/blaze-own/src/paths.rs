@@ -8,7 +8,7 @@
 
 use core::{cmp::Ordering, fmt, ops::Range, str};
 
-use crate::vec::out_of_bounds;
+use crate::{blaze_int::idx, vec::out_of_bounds};
 
 /// A directory of a [`PathsView`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -139,7 +139,7 @@ fn run(ends: &[u32], i: usize, first: u32) -> Option<Range<u32>> {
 fn check_names(ends: &[u32], bytes: &[u8], rule: &'static str) -> Result<(), BadColumns> {
     let mut start = 0usize;
     for (i, &end) in ends.iter().enumerate() {
-        let end = end as usize;
+        let end = idx(end);
         if bytes.get(start..end).map_or(true, |name| str::from_utf8(name).is_err()) {
             return Err(BadColumns { rule, at: i });
         }
@@ -170,30 +170,30 @@ impl<'a> PathsView<'a> {
         let view = PathsView { cols };
         let (mut dirs_at, mut files_at) = (1u32, 0u32);
         for (d, (&dirs_to, &files_to)) in cols.dirs_end.iter().zip(cols.files_end).enumerate() {
-            if dirs_to < dirs_at || dirs_to as usize > dirs || files_to < files_at || files_to as usize > files {
+            if dirs_to < dirs_at || idx(dirs_to) > dirs || files_to < files_at || idx(files_to) > files {
                 return bad("the runs rise within the rows", d);
             }
             for c in dirs_at..dirs_to {
-                if cols.dir_parent.get(c as usize).map(|&id| id as usize) != Some(d) || c as usize <= d {
-                    return bad("a subdirectory's run is its parent's, after it", c as usize);
+                if cols.dir_parent.get(idx(c)).map(|&id| idx(id)) != Some(d) || idx(c) <= d {
+                    return bad("a subdirectory's run is its parent's, after it", idx(c));
                 }
                 let name = view.dir_name(DirId(c));
                 if name.is_empty() || name.contains('/') || (c > dirs_at && view.dir_name(DirId(c - 1)) >= name) {
-                    return bad("a run's names are sorted, unrepeated, not empty, with no `/`", c as usize);
+                    return bad("a run's names are sorted, unrepeated, not empty, with no `/`", idx(c));
                 }
             }
             for f in files_at..files_to {
-                if cols.file_dir.get(f as usize).map(|&id| id as usize) != Some(d) {
-                    return bad("a file's run is its directory's", f as usize);
+                if cols.file_dir.get(idx(f)).map(|&id| idx(id)) != Some(d) {
+                    return bad("a file's run is its directory's", idx(f));
                 }
                 let name = view.name(PathId(f));
                 if name.is_empty() || name.contains('/') || (f > files_at && view.name(PathId(f - 1)) >= name) {
-                    return bad("a run's names are sorted, unrepeated, not empty, with no `/`", f as usize);
+                    return bad("a run's names are sorted, unrepeated, not empty, with no `/`", idx(f));
                 }
             }
             (dirs_at, files_at) = (dirs_to, files_to);
         }
-        if dirs_at as usize != dirs || files_at as usize != files {
+        if idx(dirs_at) != dirs || idx(files_at) != files {
             return bad("the runs cover every row", dirs);
         }
         Ok(view)
@@ -217,30 +217,30 @@ impl<'a> PathsView<'a> {
 
     /// Returns no parent for the root or an id outside this view.
     pub fn dir_parent(&self, d: DirId) -> Option<DirId> {
-        let parent = *self.cols.dir_parent.get(d.0 as usize)?;
+        let parent = *self.cols.dir_parent.get(idx(d.0))?;
         (d != DirId::ROOT).then_some(DirId(parent))
     }
 
     /// Returns an empty name for the root. Panics for an invalid directory id.
     pub fn dir_name(&self, d: DirId) -> &'a str {
-        let Some(bytes) = run(self.cols.dir_name_ends, d.0 as usize, 0)
-            .and_then(|range| self.cols.dir_name_bytes.get(range.start as usize..range.end as usize))
-        else { out_of_bounds("PathsView::dir_name", d.0 as usize, self.dirs()) };
+        let Some(bytes) = run(self.cols.dir_name_ends, idx(d.0), 0)
+            .and_then(|range| self.cols.dir_name_bytes.get(idx(range.start)..idx(range.end)))
+        else { out_of_bounds("PathsView::dir_name", idx(d.0), self.dirs()) };
         // SAFETY: `new` checked every name run is UTF-8.
         unsafe { str::from_utf8_unchecked(bytes) }
     }
 
     /// Panics if the file id is outside this view.
     pub fn parent(&self, p: PathId) -> DirId {
-        self.cols.file_dir.get(p.0 as usize).copied().map(DirId)
-            .unwrap_or_else(|| out_of_bounds("PathsView::parent", p.0 as usize, self.len()))
+        self.cols.file_dir.get(idx(p.0)).copied().map(DirId)
+            .unwrap_or_else(|| out_of_bounds("PathsView::parent", idx(p.0), self.len()))
     }
 
     /// Panics for an invalid file id.
     pub fn name(&self, p: PathId) -> &'a str {
-        let Some(bytes) = run(self.cols.file_name_ends, p.0 as usize, 0)
-            .and_then(|range| self.cols.file_name_bytes.get(range.start as usize..range.end as usize))
-        else { out_of_bounds("PathsView::name", p.0 as usize, self.len()) };
+        let Some(bytes) = run(self.cols.file_name_ends, idx(p.0), 0)
+            .and_then(|range| self.cols.file_name_bytes.get(idx(range.start)..idx(range.end)))
+        else { out_of_bounds("PathsView::name", idx(p.0), self.len()) };
         // SAFETY: `new` called `check_names` on these file name columns, validating
         // each run as UTF-8 with the same boundaries used here.
         unsafe { str::from_utf8_unchecked(bytes) }
@@ -249,16 +249,16 @@ impl<'a> PathsView<'a> {
     /// Directory `d`'s subdirectories, in name order. Panics for an invalid directory id.
     pub fn child_dirs(&self, d: DirId) -> core::iter::Map<Range<u32>, fn(u32) -> DirId> {
         let to_dir: fn(u32) -> DirId = DirId;
-        run(self.cols.dirs_end, d.0 as usize, 1)
-            .unwrap_or_else(|| out_of_bounds("PathsView::child_dirs", d.0 as usize, self.dirs()))
+        run(self.cols.dirs_end, idx(d.0), 1)
+            .unwrap_or_else(|| out_of_bounds("PathsView::child_dirs", idx(d.0), self.dirs()))
             .map(to_dir)
     }
 
     /// Directory `d`'s files, in name order. Panics for an invalid directory id.
     pub fn files_in(&self, d: DirId) -> core::iter::Map<Range<u32>, fn(u32) -> PathId> {
         let to_path: fn(u32) -> PathId = PathId;
-        run(self.cols.files_end, d.0 as usize, 0)
-            .unwrap_or_else(|| out_of_bounds("PathsView::files_in", d.0 as usize, self.dirs()))
+        run(self.cols.files_end, idx(d.0), 0)
+            .unwrap_or_else(|| out_of_bounds("PathsView::files_in", idx(d.0), self.dirs()))
             .map(to_path)
     }
 
@@ -277,12 +277,12 @@ impl<'a> PathsView<'a> {
     }
 
     pub fn find_dir(&self, parent: DirId, name: &str) -> Option<DirId> {
-        let range = run(self.cols.dirs_end, parent.0 as usize, 1)?;
+        let range = run(self.cols.dirs_end, idx(parent.0), 1)?;
         Self::search(range, name, |c| self.dir_name(DirId(c))).map(DirId)
     }
 
     pub fn find(&self, dir: DirId, name: &str) -> Option<PathId> {
-        let range = run(self.cols.files_end, dir.0 as usize, 0)?;
+        let range = run(self.cols.files_end, idx(dir.0), 0)?;
         Self::search(range, name, |f| self.name(PathId(f))).map(PathId)
     }
 
@@ -302,8 +302,8 @@ impl<'a> PathsView<'a> {
 
     /// Emits nothing for the root. Panics for an invalid directory id.
     pub fn write_dir(&self, d: DirId, put: &mut impl FnMut(&str)) {
-        let parent = |id: u32| self.cols.dir_parent.get(id as usize).copied()
-            .unwrap_or_else(|| out_of_bounds("PathsView::write_dir", id as usize, self.dirs()));
+        let parent = |id: u32| self.cols.dir_parent.get(idx(id)).copied()
+            .unwrap_or_else(|| out_of_bounds("PathsView::write_dir", idx(id), self.dirs()));
         write_dir(d.0, &parent, &|id| self.dir_name(DirId(id)), put);
     }
 

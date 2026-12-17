@@ -1,11 +1,11 @@
 //! ECS / Flecs-style archetypal enum storage: each variant of an enum lives in its own dense,
-//! tightly typed [`Vec`](crate::Vec) column addressed by a 4-byte [`ArchetypeHandle`].
+//! tightly typed [`Vec`](crate::cap::Vec) column addressed by a 4-byte [`ArchetypeHandle`].
 //!
 //! In a standard Rust `Vec<E>`, every element pays for the largest variant's size and alignment,
 //! and sweeping one variant branches on every element's tag. Archetypal storage splits `E` by
 //! discriminant:
 //!
-//! - A 4-byte payload variant lives in `Vec<u32, A>` — never paying a single byte of padding for a
+//! - A 4-byte payload variant lives in `cap::Vec<u32>` — never paying a single byte of padding for a
 //!   64-byte sibling variant.
 //! - A unit variant stores only a `u32` instance counter — zero bytes per element!
 //! - Sweeping all instances of one variant is a branch-free contiguous slice loop
@@ -15,7 +15,7 @@
 //! # Example
 //!
 //! ```
-//! use blaze_own::{ArchetypeHandle, Inline, archetypal};
+//! use blaze_own::{ArchetypeHandle, Erased, Inline, archetypal};
 //!
 //! archetypal! {
 //!     pub enum ExprStore, #[derive(Debug, PartialEq, Eq)] ExprRef {
@@ -33,33 +33,49 @@
 //! }
 //!
 //! let arena = Inline::<1024>::new();
-//! let mut store = ExprStore::new_in(&arena);
-//! let h_empty: ArchetypeHandle = store.push_empty();
-//! let h_lit = store.push_lit(42);
-//! let h_call = store.push_call(7, 3);
+//! let erased = Erased::new(&arena);
+//! let mut store = ExprStore::new();
+//! with alloc = erased.handle() {
+//!     let h_empty: ArchetypeHandle = store.push_empty();
+//!     let h_lit = store.push_lit(42);
+//!     let h_call = store.push_call(7, 3);
 //!
-//! assert_eq!(store.len(), 3);
-//! assert_eq!(store.get_lit(h_lit), Some(&42));
-//! assert_eq!(store.get_lit(h_call), None);
-//! assert_eq!(store.get(h_empty), Some(ExprRef::Empty));
-//! assert_eq!(store.get(h_call), Some(ExprRef::Call(&Call { callee: 7, args: 3 })));
-//! assert_eq!(store.lit_slice(), &[42]);
+//!     assert_eq!(store.len(), 3);
+//!     assert_eq!(store.get_lit(h_lit), Some(&42));
+//!     assert_eq!(store.get_lit(h_call), None);
+//!     assert_eq!(store.get(h_empty), Some(ExprRef::Empty));
+//!     assert_eq!(store.get(h_call), Some(ExprRef::Call(&Call { callee: 7, args: 3 })));
+//!     assert_eq!(store.lit_slice(), &[42]);
+//!     store.free();
+//! }
 //! ```
 //!
-//! # Future replacement via comptime reflection
+//! Unit-only views can outlive the store.
 //!
-//! Once `edition = "blaze-2026.11"` comptime reflection (`type_info`) lands broadly across the
-//! workspace, a generic `Archetypal<E, A>` synthesized directly from `E`'s reflected variants will
-//! replace the [`archetypal!`] macro with zero caller change.
+//! ```
+//! use blaze_own::{Erased, Inline, archetypal};
+//!
+//! archetypal! {
+//!     pub enum FlagStore, FlagRef {
+//!         unit { On => push_on / get_on }
+//!     }
+//! }
+//!
+//! let arena = Inline::<64>::new();
+//! let erased = Erased::new(&arena);
+//! let mut store = FlagStore::new();
+//! let on = with alloc = erased.handle() { store.push_on() };
+//! let view: Option<FlagRef> = store.get(on);
+//! store.drop_in_bump();
+//! assert!(matches!(view, Some(FlagRef::On)));
+//! ```
 
-pub use core::alloc::Allocator;
-pub use core::marker::PhantomData;
 use core::{fmt, mem::size_of};
 
 /// Maximum row index representable inside an [`ArchetypeHandle`] (`(1 << 24) - 1 = 16,777,215`).
 pub const MAX_ROWS_PER_VARIANT: u32 = (1 << 24) - 1;
 
-/// Maximum number of variants addressable by an [`ArchetypeHandle`] (`u8::MAX as usize + 1 = 256`).
+/// Maximum number of variants addressable by an [`ArchetypeHandle`] (all 256 byte values).
 pub const MAX_VARIANTS: usize = 256;
 
 /// Compact 4-byte handle addressing one element in an archetypal store.
@@ -153,12 +169,12 @@ fn __overflow_variant(variant: &'static str, row: usize) -> ! {
     )
 }
 
-/// Defines an archetypal enum store with one dense [`Vec`](crate::Vec) column per payload variant
+/// Defines an archetypal enum store with one dense [`Vec`](crate::cap::Vec) column per payload variant
 /// and a zero-byte-per-element `u32` counter per unit variant.
 ///
 /// Mirrors [`soa!`](crate::soa!): `macro_rules!` cannot synthesize snake_case method names from
 /// variant names, so each variant lists its accessor names after `=>`, grouped into optional
-/// `unit { .. }`, `tuple { .. }`, and `struct { .. }` sections (single-pass, zero macro recursion):
+/// `unit { .. }`, `tuple { .. }`, and `struct { .. }` sections:
 ///
 /// - `unit { Empty => push_empty / get_empty / empty_count, }` (or omit `/ empty_count`)
 /// - `tuple { Lit(u64) => push_lit / get_lit / lit_slice / lit_slice_mut, }`
@@ -167,15 +183,40 @@ fn __overflow_variant(variant: &'static str, row: usize) -> ! {
 /// Generates:
 /// - A payload struct `$vis struct $Variant { $($vis $field: $fty),* }` for each struct variant.
 /// - A typed reference view enum `$vis enum $Ref<'a>` (`#[derive(Clone, Copy)]` plus any attributes
-///   placed before `$Ref`).
-/// - The store `$vis struct $Store<A: Allocator>` with `new_in(alloc: A)` (`A: Clone`), `len()`,
+///   placed before `$Ref`). Unit-only views have no lifetime because they borrow no payload.
+/// - The store `$vis struct $Store` with allocation-free `const fn new()`, `len()`,
 ///   `is_empty()`, `clear()`, `get(&self, h: ArchetypeHandle) -> Option<$Ref<'_>>`, and the
 ///   per-variant push, get, and slice accessors.
 ///
-/// All generated code is 100% safe Rust.
+/// Supply the same live allocator for all pushes and for `free()` or `DropWith<Alloc<'_>>`.
+/// For bump storage, `drop_in_bump()` runs payload destructors before bulk reclamation.
+/// As with [`cap::Vec`](crate::cap::Vec), payloads must support ordinary drop.
 #[macro_export]
 macro_rules! archetypal {
+    // Only payload variants borrow from the store. Keep a unit-only view exhaustive.
     (
+        $(#[$store_meta:meta])*
+        $vis:vis enum $Store:ident, $(#[$ref_meta:meta])* $Ref:ident {
+            unit $units:tt
+            $(tuple { $(,)? })?
+            $(struct { $(,)? })?
+        }
+    ) => {
+        $crate::archetypal! {
+            @emit 'static [] [] []
+            $(#[$store_meta])*
+            $vis enum $Store, $(#[$ref_meta])* $Ref { unit $units }
+        }
+    };
+    ( $(#[$store_meta:meta])* $vis:vis enum $($body:tt)* ) => {
+        $crate::archetypal! {
+            @emit 'a [<'a>] [<'static>] [<'_>]
+            $(#[$store_meta])*
+            $vis enum $($body)*
+        }
+    };
+    (
+        @emit $lt:lifetime [$($decl:tt)*] [$($static_args:tt)*] [$($borrow:tt)*]
         $(#[$store_meta:meta])*
         $vis:vis enum $Store:ident, $(#[$ref_meta:meta])* $Ref:ident {
             $(
@@ -214,21 +255,21 @@ macro_rules! archetypal {
         #[doc = concat!("Borrowed reference view of one element in `", stringify!($Store), "`.")]
         #[derive(Clone, Copy)]
         $(#[$ref_meta])*
-        $vis enum $Ref<'a> {
+        $vis enum $Ref $($decl)* {
             $($(
                 $(#[$umeta])*
                 $UVariant,
             )*)?
             $($(
                 $(#[$tmeta])*
-                $TVariant(&'a $tty),
+                $TVariant(&$lt $tty),
             )*)?
             $($(
-                $SVariant(&'a $SVariant),
+                $SVariant(&$lt $SVariant),
             )*)?
         }
 
-        impl $Ref<'static> {
+        impl $Ref $($static_args)* {
             #[doc(hidden)]
             #[inline(always)]
             const fn __blaze_archetypal_tag(name: &'static str) -> u8 {
@@ -244,27 +285,53 @@ macro_rules! archetypal {
         }
 
         $(#[$store_meta])*
-        $vis struct $Store<A: $crate::archetypal::Allocator> {
+        #[blaze::linear]
+        $vis struct $Store {
             $($( $uget: u32, )*)?
-            $($( $tslice: $crate::Vec<$tty, A>, )*)?
-            $($( $sslice: $crate::Vec<$SVariant, A>, )*)?
-            _alloc: $crate::archetypal::PhantomData<A>,
+            $($( $tslice: $crate::cap::Vec<$tty>, )*)?
+            $($( $sslice: $crate::cap::Vec<$SVariant>, )*)?
         }
 
-        impl<A: $crate::archetypal::Allocator + Clone> $Store<A> {
+        impl<'a> $crate::DropWith<$crate::Alloc<'a>> for $Store {
             #[inline]
-            $vis fn new_in(alloc: A) -> Self {
-                let _ = &alloc;
-                Self {
-                    $($( $uget: 0, )*)?
-                    $($( $tslice: $crate::Vec::new_in(alloc.clone()), )*)?
-                    $($( $sslice: $crate::Vec::new_in(alloc.clone()), )*)?
-                    _alloc: $crate::archetypal::PhantomData,
-                }
+            #[blaze::consumes]
+            fn drop_with(self, cx: $crate::Alloc<'a>) {
+                with alloc = cx { self.free() }
             }
         }
 
-        impl<A: $crate::archetypal::Allocator> $Store<A> {
+        impl $Store {
+            #[inline]
+            $vis const fn new() -> Self {
+                Self {
+                    $($( $uget: 0, )*)?
+                    $($( $tslice: $crate::cap::Vec::new(), )*)?
+                    $($( $sslice: $crate::cap::Vec::new(), )*)?
+                }
+            }
+
+            #[inline]
+            #[blaze::consumes]
+            $vis fn free(self) using alloc: $crate::Alloc<'_> {
+                let _ = alloc;
+                let Self { $($( $uget: _, )*)? $($( $tslice, )*)? $($( $sslice, )*)? } = self;
+                // Arm every column before running any payload destructor, including on unwind.
+                let _columns = (
+                    $($( $crate::LinearGuard::new($tslice, |v| $crate::DropWith::drop_with(v, alloc)), )*)?
+                    $($( $crate::LinearGuard::new($sslice, |v| $crate::DropWith::drop_with(v, alloc)), )*)?
+                );
+            }
+
+            #[inline]
+            #[blaze::consumes]
+            $vis fn drop_in_bump(self) {
+                let Self { $($( $uget: _, )*)? $($( $tslice, )*)? $($( $sslice, )*)? } = self;
+                let _columns = (
+                    $($( $crate::LinearGuard::new($tslice, |v| v.drop_in_bump()), )*)?
+                    $($( $crate::LinearGuard::new($sslice, |v| v.drop_in_bump()), )*)?
+                );
+            }
+
             #[inline]
             fn __blaze_archetypal_handle(
                 &self,
@@ -287,7 +354,7 @@ macro_rules! archetypal {
             #[inline]
             $vis fn len(&self) -> usize {
                 0usize
-                    $($( .saturating_add(self.$uget as usize) )*)?
+                    $($( .saturating_add($crate::blaze_int::Cast::<u32, usize>::widen(self.$uget)) )*)?
                     $($( .saturating_add(self.$tslice.len()) )*)?
                     $($( .saturating_add(self.$sslice.len()) )*)?
             }
@@ -305,7 +372,7 @@ macro_rules! archetypal {
             }
 
             #[inline]
-            $vis fn get(&self, h: $crate::archetypal::ArchetypeHandle) -> Option<$Ref<'_>> {
+            $vis fn get(&self, h: $crate::archetypal::ArchetypeHandle) -> Option<$Ref $($borrow)*> {
                 $($(
                     if h.tag() == const { $Ref::__blaze_archetypal_tag(stringify!($UVariant)) } {
                         return (h.row() < self.$uget).then_some($Ref::$UVariant);
@@ -313,12 +380,12 @@ macro_rules! archetypal {
                 )*)?
                 $($(
                     if h.tag() == const { $Ref::__blaze_archetypal_tag(stringify!($TVariant)) } {
-                        return self.$tslice.get(h.row() as usize).map($Ref::$TVariant);
+                        return self.$tslice.get($crate::blaze_int::Cast::<u32, usize>::widen(h.row())).map($Ref::$TVariant);
                     }
                 )*)?
                 $($(
                     if h.tag() == const { $Ref::__blaze_archetypal_tag(stringify!($SVariant)) } {
-                        return self.$sslice.get(h.row() as usize).map($Ref::$SVariant);
+                        return self.$sslice.get($crate::blaze_int::Cast::<u32, usize>::widen(h.row())).map($Ref::$SVariant);
                     }
                 )*)?
                 None
@@ -326,8 +393,9 @@ macro_rules! archetypal {
 
             $($(
                 #[inline]
-                $vis fn $upush(&mut self) -> $crate::archetypal::ArchetypeHandle {
-                    let row = self.$uget as usize;
+                $vis fn $upush(&mut self) -> $crate::archetypal::ArchetypeHandle using alloc: $crate::Alloc<'_> {
+                    let _ = alloc;
+                    let row = $crate::blaze_int::Cast::<u32, usize>::widen(self.$uget);
                     let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($UVariant)) },
                         row,
@@ -355,7 +423,9 @@ macro_rules! archetypal {
 
             $($(
                 #[inline]
-                $vis fn $tpush(&mut self, value: $tty) -> $crate::archetypal::ArchetypeHandle {
+                $vis fn $tpush(&mut self, value: $tty) -> $crate::archetypal::ArchetypeHandle
+                using alloc: $crate::Alloc<'_>
+                {
                     let row = self.$tslice.len();
                     let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($TVariant)) },
@@ -371,7 +441,7 @@ macro_rules! archetypal {
                     if h.tag() != const { $Ref::__blaze_archetypal_tag(stringify!($TVariant)) } {
                         return None;
                     }
-                    self.$tslice.get(h.row() as usize)
+                    self.$tslice.get($crate::blaze_int::Cast::<u32, usize>::widen(h.row()))
                 }
 
                 #[inline]
@@ -387,7 +457,9 @@ macro_rules! archetypal {
 
             $($(
                 #[inline]
-                $vis fn $spush(&mut self, $( $sfield: $sfty ),*) -> $crate::archetypal::ArchetypeHandle {
+                $vis fn $spush(&mut self, $( $sfield: $sfty ),*) -> $crate::archetypal::ArchetypeHandle
+                using alloc: $crate::Alloc<'_>
+                {
                     let row = self.$sslice.len();
                     let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($SVariant)) },
@@ -403,7 +475,7 @@ macro_rules! archetypal {
                     if h.tag() != const { $Ref::__blaze_archetypal_tag(stringify!($SVariant)) } {
                         return None;
                     }
-                    self.$sslice.get(h.row() as usize)
+                    self.$sslice.get($crate::blaze_int::Cast::<u32, usize>::widen(h.row()))
                 }
 
                 #[inline]
@@ -425,14 +497,17 @@ mod tests {
     use core::mem::size_of;
 
     use super::*;
-    use crate::{Vec, testing};
+    use crate::{Alloc, DropWith, Erased, Inline, cap::Vec, testing};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct BigPayload {
         bytes: [u8; 64],
     }
 
+    // The crate-root tool attribute prevents local recursion via `$crate::archetypal!`.
+    // Test both expansions directly here and the public matchers in the doctests.
     archetypal! {
+        @emit 'a [<'a>] [<'static>] [<'_>]
         enum NodeStore, #[derive(Debug, PartialEq, Eq)] NodeRef {
             unit {
                 Empty => push_empty / get_empty / empty_count,
@@ -469,14 +544,22 @@ mod tests {
 
     #[test]
     fn archetypal_mixed_unit_small_struct_and_large_variants() {
-        let alloc = testing::heap().alloc();
-        let mut store = NodeStore::new_in(alloc);
+        let count = testing::Counting::new(testing::heap().alloc());
+        let erased = Erased::new(&count);
+        with alloc = erased.handle() {
+            exercise_mixed_store();
+        }
+        count.assert_empty();
+    }
+
+    fn exercise_mixed_store() using alloc: Alloc<'_> {
+        let mut store = NodeStore::new();
         assert!(store.is_empty());
         assert_eq!(store.len(), 0);
 
         let h_empty_0 = store.push_empty();
         let h_empty_1 = store.push_empty();
-        let mut small_handles = Vec::new_in(alloc);
+        let mut small_handles = Vec::new();
         for v in 0..100u32 {
             small_handles.push(store.push_small(v * 10));
         }
@@ -521,6 +604,10 @@ mod tests {
         assert_eq!(store.get(h_large), Some(NodeRef::Large(&BigPayload { bytes: [0xAB; 64] })));
         assert_eq!(store.get_large(h_call), None);
         assert_eq!(store.large_slice().len(), 1);
+        store.large_slice_mut().fill(BigPayload { bytes: [0; 64] });
+        store.call_slice_mut().fill(Call { callee: 9, args: 4 });
+        assert_eq!(store.get_large(h_large), Some(&BigPayload { bytes: [0; 64] }));
+        assert_eq!(store.get_call(h_call), Some(&Call { callee: 9, args: 4 }));
 
         // Out-of-bounds row on valid tag and unknown tag both return None.
         let oob_small = ArchetypeHandle::new(small_handles[0].tag(), 999).unwrap();
@@ -541,24 +628,96 @@ mod tests {
         assert_eq!(store.empty_count(), 0);
         assert_eq!(store.get(h_empty_0), None);
         assert_eq!(store.get(small_handles[0]), None);
+        small_handles.free();
+        store.free();
+    }
+
+    #[test]
+    fn unit_only_view_outlives_the_store() {
+        archetypal! {
+            @emit 'static [] [] []
+            enum FlagStore, #[derive(Debug, PartialEq, Eq)] FlagRef {
+                unit {
+                    Off => push_off / get_off,
+                    On => push_on / get_on / on_count,
+                }
+            }
+        }
+        let count = testing::Counting::new(testing::heap().alloc());
+        let erased = Erased::new(&count);
+        let mut store = FlagStore::new();
+        let (off, on) = with alloc = erased.handle() {
+            (store.push_off(), store.push_on())
+        };
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.on_count(), 1);
+        assert_eq!(store.get_off(off), Some(()));
+        assert_eq!(store.get_on(off), None);
+        let view: Option<FlagRef> = store.get(on);
+        store.clear();
+        assert!(store.is_empty());
+        assert_eq!(store.get(on), None);
+        store.drop_in_bump();
+        assert_eq!(view, Some(FlagRef::On));
+        count.assert_empty();
     }
 
     #[test]
     fn unit_variant_allocates_zero_bytes() {
         let count = testing::Counting::new(testing::heap().alloc());
-        let mut store = NodeStore::new_in(&count);
-        for _ in 0..10_000 {
-            let _ = store.push_empty();
+        let erased = Erased::new(&count);
+        let mut store = const { NodeStore::new() };
+        with alloc = erased.handle() {
+            for _ in 0..10_000 {
+                let _ = store.push_empty();
+            }
+            assert_eq!(store.empty_count(), 10_000);
+            assert_eq!(store.len(), 10_000);
+            assert_eq!(count.live(), 0);
+            store.free();
         }
-        assert_eq!(store.empty_count(), 10_000);
-        assert_eq!(store.len(), 10_000);
-        // Zero allocations performed for 10,000 unit-variant elements!
-        assert_eq!(count.live(), 0);
+        count.assert_empty();
+    }
+
+    #[test]
+    fn contextual_drop_releases_all_columns() {
+        let count = testing::Counting::new(testing::heap().alloc());
+        let erased = Erased::new(&count);
+        let cx = erased.handle();
+        let mut store = NodeStore::new();
+        with alloc = cx {
+            store.push_small(1);
+            store.push_large(BigPayload { bytes: [2; 64] });
+            store.push_call(3, 4);
+        }
+        assert_eq!(count.live(), 3);
+        store.drop_with(cx);
+        count.assert_empty();
+    }
+
+    #[test]
+    fn bump_drop_leaves_storage_for_bulk_reset() {
+        let mut arena = Inline::<4096>::new();
+        {
+            let erased = Erased::new(&arena);
+            let mut store = NodeStore::new();
+            with alloc = erased.handle() {
+                store.push_small(7);
+                store.push_call(8, 9);
+            }
+            let used = arena.used();
+            assert!(used > 0);
+            store.drop_in_bump();
+            assert_eq!(arena.used(), used);
+        }
+        arena.reset();
+        assert_eq!(arena.used(), 0);
     }
 
     #[test]
     #[should_panic(expected = "MAX_ROWS_PER_VARIANT")]
     fn make_handle_panics_on_row_overflow() {
-        let _ = __make_handle(0, (MAX_ROWS_PER_VARIANT as usize) + 1, "Overflow");
+        let max = crate::blaze_int::Cast::<u32, usize>::widen(MAX_ROWS_PER_VARIANT);
+        let _ = __make_handle(0, max + 1, "Overflow");
     }
 }

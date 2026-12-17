@@ -3,13 +3,13 @@
 //!   accounting, nested linear rows, `every_failure`, `blaze-sim` property test)
 //! - `soa! { unmanaged ... }` & `soa! { frame ... }` + allocator-free `indexed_soa` (`with_soa_branded`,
 //!   `with_soa_branded_mut`, `with_soa_cols!`, distinct `'alloc` vs `'len` brands)
-//! - `UnmanagedLists` & `FrameLists` (`Counting::assert_empty()`, panic rollback, `every_failure`,
+//! - `UnmanagedLists` (`Counting::assert_empty()`, panic rollback, `every_failure`,
 //!   `blaze-sim` property test)
-//! - `UnmanagedBuckets` & `FrameBuckets` (exact 1-allocation proof, `BucketCounts` two-pass scatter,
+//! - `cap::Buckets` (exact 1-allocation proof, `BucketCounts` two-pass scatter,
 //!   `BucketBuilder` arena-scratch 1-alloc scatter, underflow/abort drop accounting, `every_failure`,
 //!   `blaze-sim` property test)
-//! - `UnmanagedBitCol`, `FrameBitCol`, `UnmanagedSmallTagCol`, `FrameSmallTagCol` (`Counting::assert_empty()`,
-//!   word boundaries, `and_with`/`or_with`, `every_failure`, `blaze-sim` property tests)
+//! - `UnmanagedBitCol`, `cap::BitCol`, `cap::SmallTagCol` (`Counting::assert_empty()`,
+//!   word boundaries, `and_with`, `blaze-sim` property tests)
 //! - Ordered removal and panic-safe teardown of nested capability vectors.
 
 use core::{
@@ -26,9 +26,8 @@ use blaze_sim::{Broke, Tape};
 
 use super::{cases, same};
 use crate::{
-    AllocFailure, Arena, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased, FrameBitCol,
-    FrameBuckets, FrameLists, FrameSmallTagCol, FrameSoa, Inline, UnmanagedBitCol,
-    UnmanagedBuckets, UnmanagedLists, UnmanagedSmallTagCol, UnmanagedStringIdx, cap, soa,
+    AllocFailure, Arena, BrandedAlloc, BucketBuilder, BucketCounts, DropWith, Erased, FrameSoa,
+    Inline, UnmanagedBitCol, UnmanagedLists, UnmanagedStringIdx, cap, soa,
     testing::{Counting, CountingBump, TestHeap, every_failure},
     with_soa_branded, with_soa_branded_mut, with_soa_cols,
 };
@@ -82,19 +81,17 @@ fn unmanaged_dod_sizes_and_niches() {
 
     assert_eq!(size_of::<UnmanagedLists<'_, u64>>(), 32);
     assert_eq!(size_of::<Option<UnmanagedLists<'_, u64>>>(), 32);
-    assert_eq!(size_of::<FrameLists<'_, u64>>(), 32);
+    assert_eq!(size_of::<cap::Lists<u64>>(), 32);
 
-    assert_eq!(size_of::<UnmanagedBuckets<'_, u64, 4>>(), 32);
-    assert_eq!(size_of::<Option<UnmanagedBuckets<'_, u64, 4>>>(), 32);
-    assert_eq!(size_of::<UnmanagedBuckets<'_, u64, 7>>(), 48);
-    assert_eq!(size_of::<FrameBuckets<'_, u64, 4>>(), 32);
-    assert_eq!(size_of::<FrameBuckets<'_, u64, 7>>(), 48);
+    assert_eq!(size_of::<cap::Buckets<u64, 4>>(), 32);
+    assert_eq!(size_of::<Option<cap::Buckets<u64, 4>>>(), 32);
+    assert_eq!(size_of::<cap::Buckets<u64, 7>>(), 48);
 
     assert_eq!(size_of::<UnmanagedBitCol<'_>>(), 24);
     assert_eq!(size_of::<Option<UnmanagedBitCol<'_>>>(), 24);
-    assert_eq!(size_of::<FrameBitCol<'_>>(), 24);
-    assert_eq!(size_of::<UnmanagedSmallTagCol<'_, 2>>(), 24);
-    assert_eq!(size_of::<FrameSmallTagCol<'_, 4>>(), 24);
+    assert_eq!(size_of::<cap::BitCol>(), 24);
+    assert_eq!(size_of::<cap::SmallTagCol<2>>(), 24);
+    assert_eq!(size_of::<cap::SmallTagCol<4>>(), 24);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -419,10 +416,10 @@ fn branded_indexing_works_with_unmanaged_and_frame_soa_and_bit_col() {
     });
     counting.assert_empty();
 
-    // Same for `soa! { frame ... }` + `FrameSoa` + `FrameBitCol`.
+    // Same for `soa! { frame ... }` + `FrameSoa` + `cap::BitCol`.
     in_counting_arena(|arena| {
         let mut temps = TempRows::from_elem_in(&arena, TempRow { offset: 5, tag: 0 }, 5);
-        let mut mask = FrameBitCol::from_elem_in(&arena, true, 5);
+        let mut mask = with alloc = arena.alloc() { cap::BitCol::from_elem(true, 5) };
         let res = with_soa_cols!(
             |len|
             mut ts = &mut temps,
@@ -444,13 +441,34 @@ fn branded_indexing_works_with_unmanaged_and_frame_soa_and_bit_col() {
         assert_eq!(res, Ok(2));
         assert_eq!(temps.offsets(), &[5, 10, 5, 10, 5]);
         assert_eq!(temps.tags(), &[0, 7, 0, 7, 0]);
+        mask.drop_with(arena);
         Ok(())
     })
     .unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4. UnmanagedLists & FrameLists (zero-leak, rollback, every_failure, blaze-sim).
+// 4. UnmanagedLists (zero-leak, rollback, every_failure, blaze-sim).
+
+#[test]
+fn clear_detaches_rows_before_panicking_item_drop() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("injected item drop panic");
+        }
+    }
+
+    BrandedAlloc::scope(TestHeap, |alloc| {
+        let mut lists = UnmanagedLists::new();
+        lists.push_row(alloc, [PanicOnDrop]);
+        assert!(catch_unwind(AssertUnwindSafe(|| lists.clear())).is_err());
+        assert_eq!(lists.len(), 0);
+        assert_eq!(lists.items_len(), 0);
+        assert!(lists.iter().next().is_none());
+        lists.free(alloc);
+    });
+}
 
 #[test]
 fn unmanaged_lists_ops_rollback_every_failure_and_zero_leaks() {
@@ -576,11 +594,11 @@ fn unmanaged_lists_matches_vec_of_vecs_under_blaze_sim() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 5. UnmanagedBuckets & FrameBuckets (1-allocation proof, BucketCounts, BucketBuilder, Drop/abort,
+// 5. cap::Buckets (1-allocation proof, BucketCounts, BucketBuilder, Drop/abort,
 //    every_failure, and blaze-sim property tests).
 
 #[test]
-fn unmanaged_buckets_single_allocation_and_drop_safety() {
+fn cap_buckets_single_allocation_and_drop_safety() {
     #[derive(Debug)]
     struct Item<'a>(&'a AtomicUsize, u32);
     impl PartialEq for Item<'_> {
@@ -597,14 +615,14 @@ fn unmanaged_buckets_single_allocation_and_drop_safety() {
 
     let drops = AtomicUsize::new(0);
     let counting = Counting::new(TestHeap);
-    BrandedAlloc::scope(&counting, |alloc| {
-
+    let heap = Erased::new(&counting);
+    with alloc = heap.handle() {
         // Path 1: Two-pass `BucketCounts` -> strictly 1 heap allocation!
         let mut counts = BucketCounts::<7>::new();
         counts.add(0, 2);
         counts.add(3, 3);
         counts.add(6, 1);
-        let mut writer = counts.begin_unmanaged::<Item<'_>, _>(alloc);
+        let mut writer = cap::BucketWriter::begin(counts);
         assert_eq!(counting.allocations(), 1);
         assert_eq!(counting.live(), 1);
         writer.push(3, Item(&drops, 30));
@@ -614,7 +632,7 @@ fn unmanaged_buckets_single_allocation_and_drop_safety() {
         writer.push(0, Item(&drops, 2));
         writer.push(3, Item(&drops, 32));
         assert!(writer.is_complete());
-        let buckets = writer.finish(alloc);
+        let buckets = writer.finish();
         assert_eq!(counting.allocations(), 1, "two-pass scatter must allocate exactly once");
         assert_eq!(counting.live(), 1);
         assert_eq!(buckets.bucket(0).len(), 2);
@@ -625,22 +643,22 @@ fn unmanaged_buckets_single_allocation_and_drop_safety() {
         assert_eq!([buckets.bucket(3)[0].1, buckets.bucket(3)[1].1, buckets.bucket(3)[2].1], [30, 31, 32]);
         assert_eq!(buckets.bucket(6).len(), 1);
         assert_eq!(buckets.bucket(6)[0].1, 60);
-        buckets.drop_with(alloc);
+        buckets.free();
         assert_eq!(drops.load(Relaxed), 6);
 
         // Aborted partial writer drops every written item and frees the slab with zero leaks.
-        let mut partial = counts.begin_unmanaged::<Item<'_>, _>(alloc);
+        let mut partial = cap::BucketWriter::begin(counts);
         partial.push(0, Item(&drops, 100));
         partial.push(3, Item(&drops, 200));
         assert!(!partial.is_complete());
         let partial = match partial.try_finish() {
             Ok(done) => {
-                done.free(alloc);
+                done.free();
                 panic!("incomplete writer must not seal");
             }
             Err(partial) => partial,
         };
-        partial.abort(alloc);
+        partial.abort();
         assert_eq!(drops.load(Relaxed), 8);
 
         // Path 2: One-pass arena-scratch `BucketBuilder` -> 1 exact-size heap allocation!
@@ -653,11 +671,11 @@ fn unmanaged_buckets_single_allocation_and_drop_safety() {
         builder.push(&arena, 0, Item(&drops, 10));
         builder.push(&arena, 2, Item(&drops, 21));
         builder.push(&arena, 3, Item(&drops, 30));
-        let built = builder.finish_unmanaged(alloc);
+        let built = builder.finish();
         assert_eq!(
             counting.allocations() - allocs_before,
             1,
-            "BucketBuilder::finish_unmanaged must perform strictly 1 heap allocation"
+            "BucketBuilder::finish must perform strictly 1 heap allocation"
         );
         assert_eq!(built.bucket(0).len(), 1);
         assert_eq!(built.bucket(0)[0].1, 10);
@@ -666,31 +684,33 @@ fn unmanaged_buckets_single_allocation_and_drop_safety() {
         assert_eq!([built.bucket(2)[0].1, built.bucket(2)[1].1], [20, 21]);
         assert_eq!(built.bucket(3).len(), 1);
         assert_eq!(built.bucket(3)[0].1, 30);
-        built.drop_with(alloc);
+        built.free();
         assert_eq!(drops.load(Relaxed), 12);
-    });
+    };
     counting.assert_empty();
 }
 
 #[test]
-fn unmanaged_buckets_every_failure_and_blaze_sim() {
+fn cap_buckets_every_failure_and_blaze_sim() {
     let res = every_failure(&TestHeap, |alloc| -> Result<(), AllocFailure> {
-        BrandedAlloc::scope(alloc, |branded| {
+        let erased = Erased::new(alloc);
+        with alloc = erased.handle() {
             let pairs = [(2usize, 10u32), (0, 20), (2, 30), (3, 40), (0, 50)];
-            let b = UnmanagedBuckets::<u32, 4>::try_from_tagged_slice_in(branded, &pairs)?;
+            let b = cap::Buckets::<u32, 4>::try_from_tagged_slice(&pairs)?;
             assert_eq!(b.bucket(0), &[20, 50]);
             assert_eq!(b.bucket(1), &[]);
             assert_eq!(b.bucket(2), &[10, 30]);
             assert_eq!(b.bucket(3), &[40]);
-            b.free(branded);
+            b.free();
             Ok(())
-        })
+        }
     });
-    assert!(res.is_ok(), "UnmanagedBuckets every_failure leaked: {res:?}");
+    assert!(res.is_ok(), "cap::Buckets every_failure leaked: {res:?}");
 
     blaze_sim::check(cases(150), |t: &Tape| -> Result<(), Broke> {
         let counting = Counting::new(TestHeap);
-        let res = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broke> {
+        let erased = Erased::new(&counting);
+        let res = with alloc = erased.handle() {
             in_counting_arena(|arena| {
                 let mut builder: BucketBuilder<'_, u64, 7> = BucketBuilder::new();
                 let mut model: [StdVec<u64>; 7] = Default::default();
@@ -702,37 +722,37 @@ fn unmanaged_buckets_every_failure_and_blaze_sim() {
                     model[b].push(v);
                 }
                 let allocs_before = counting.allocations();
-                let buckets = builder.finish_unmanaged(alloc);
+                let buckets = builder.finish();
                 let expected_allocs = usize::from(n > 0);
                 if counting.allocations() - allocs_before != expected_allocs {
-                    buckets.free(alloc);
-                    return Err(Broke::Oracle("UnmanagedBuckets allocated more than once".into()));
+                    buckets.free();
+                    return Err(Broke::Oracle("cap::Buckets allocated more than once".into()));
                 }
                 for (k, exp) in model.iter().enumerate() {
                     if buckets.bucket(k) != exp.as_slice() {
-                        buckets.free(alloc);
+                        buckets.free();
                         return Err(Broke::Oracle(format!("bucket {k} mismatch")));
                     }
                 }
                 let rev_collected: StdVec<&[u64]> = buckets.iter_buckets().rev().collect();
                 for (i, exp) in model.iter().rev().enumerate() {
                     if rev_collected[i] != exp.as_slice() {
-                        buckets.free(alloc);
+                        buckets.free();
                         return Err(Broke::Oracle("iter_buckets().rev() mismatch".into()));
                     }
                 }
-                buckets.free(alloc);
+                buckets.free();
                 Ok(())
             })
-        });
+        };
         counting.assert_empty();
         res
     });
 
-    // Also test `FrameBuckets` under `blaze-sim`.
+    // Also scatter into the scratch arena without any allocator callbacks.
     blaze_sim::check(cases(100), |t: &Tape| -> Result<(), Broke> {
         in_counting_arena(|arena| {
-            let mut builder: BucketBuilder<'_, u32, 5> = BucketBuilder::new();
+            let mut builder: BucketBuilder<'_, u32, 5> = BucketBuilder::with_capacity_in(&arena, 32);
             let mut model: [StdVec<u32>; 5] = Default::default();
             let n = t.index(32, "n");
             for _ in 0..n {
@@ -741,19 +761,21 @@ fn unmanaged_buckets_every_failure_and_blaze_sim() {
                 builder.push(&arena, b, v);
                 model[b].push(v);
             }
-            let buckets: FrameBuckets<'_, u32, 5> = builder.finish_frame(&arena);
+            let buckets = with alloc = arena.alloc() { builder.finish() };
             for (k, exp) in model.iter().enumerate() {
                 if buckets.bucket(k) != exp.as_slice() {
-                    return Err(Broke::Oracle(format!("FrameBuckets bucket {k} mismatch")));
+                    buckets.drop_with(arena);
+                    return Err(Broke::Oracle(format!("arena bucket {k} mismatch")));
                 }
             }
+            buckets.drop_with(arena);
             Ok(())
         })
     });
 }
 
 // ---------------------------------------------------------------------------------------------
-// 6. UnmanagedBitCol, FrameBitCol, UnmanagedSmallTagCol, FrameSmallTagCol.
+// 6. UnmanagedBitCol and cap::SmallTagCol.
 
 #[test]
 fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
@@ -776,9 +798,10 @@ fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
 
     blaze_sim::check(cases(150), |t: &Tape| -> Result<(), Broke> {
         let counting = Counting::new(TestHeap);
-        let res = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broke> {
+        let erased = Erased::new(&counting);
+        let res = BrandedAlloc::scope(&counting, |branded| -> Result<(), Broke> {
             let mut bits = UnmanagedBitCol::new();
-            let mut tags = UnmanagedSmallTagCol::<4>::new();
+            let mut tags = cap::SmallTagCol::<4>::new();
             let mut model_bits: StdVec<bool> = StdVec::new();
             let mut model_tags: StdVec<u8> = StdVec::new();
             let steps = t.index(90, "steps");
@@ -788,8 +811,8 @@ fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
                         0..=2 => {
                             let b = t.bool("bit");
                             let tag = t.int::<u8>("tag") & 0x0F;
-                            bits.push(alloc, b);
-                            tags.push(alloc, tag);
+                            bits.push(branded, b);
+                            with alloc = erased.handle() { tags.push(tag) };
                             model_bits.push(b);
                             model_tags.push(tag);
                         }
@@ -824,30 +847,36 @@ fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
                             return Err(Broke::Oracle("UnmanagedBitCol get mismatch".into()));
                         }
                         if tags.get(i) != Some(model_tags[i]) {
-                            return Err(Broke::Oracle("UnmanagedSmallTagCol get mismatch".into()));
+                            return Err(Broke::Oracle("cap::SmallTagCol get mismatch".into()));
                         }
                     }
                 }
                 Ok(())
             })();
-            bits.free(alloc);
-            tags.free(alloc);
+            bits.free(branded);
+            tags.drop_with(erased.handle());
             run
         });
         counting.assert_empty();
         res
     });
 
-    // Also verify `FrameSmallTagCol` across 1/2/4-bit widths with zero arena callbacks.
+    // Also verify `cap::SmallTagCol` across 1/2/4-bit widths with zero arena callbacks.
     in_counting_arena(|arena| {
-        let mut t1 = FrameSmallTagCol::<1>::new();
-        let mut t2 = FrameSmallTagCol::<2>::new();
-        let mut t4 = FrameSmallTagCol::<4>::new();
-        for i in 0..70u8 {
-            t1.push(&arena, i & 1);
-            t2.push(&arena, i & 3);
-            t4.push(&arena, i & 15);
-        }
+        let (mut t1, mut t2, mut t4) = with alloc = arena.alloc() {
+            (
+                cap::SmallTagCol::<1>::with_capacity(70),
+                cap::SmallTagCol::<2>::with_capacity(70),
+                cap::SmallTagCol::<4>::with_capacity(70),
+            )
+        };
+        with alloc = arena.alloc() {
+            for i in 0..70u8 {
+                t1.push(i & 1);
+                t2.push(i & 3);
+                t4.push(i & 15);
+            }
+        };
         for i in 0..70usize {
             assert_eq!(t1.get(i), Some((i as u8) & 1));
             assert_eq!(t2.get(i), Some((i as u8) & 3));
@@ -857,6 +886,9 @@ fn unmanaged_bit_col_and_small_tag_col_zero_leaks_and_blaze_sim() {
         assert_eq!(t4.len(), 17);
         assert_eq!(t4.get(16), Some(0));
         assert_eq!(t4.get(17), None);
+        t1.drop_with(arena);
+        t2.drop_with(arena);
+        t4.drop_with(arena);
         Ok(())
     })
     .unwrap();

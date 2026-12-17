@@ -34,20 +34,12 @@ pub(crate) enum Plant {
     /// `FrameVecIdx::remove_shift` takes the last element into the hole (a `remove_swap`), so the order
     /// after it changes.
     FrameRemoveSwaps,
-    /// `FrameDeque`'s growth copies a full ring as it lies in the block, as if it never wrapped.
-    FrameDequeGrowKeepsWrap,
-    /// `FrameDeque::extend` puts each item it writes past the block's end at the front of the
-    /// ring (the free slot before the head), not after the back.
-    FrameDequeExtendWrapsToFront,
     /// An `Inline` buffer grows any of its blocks in place (`ExtendTop`), not only the newest:
     /// the grown block runs over the blocks after it.
     ExtendIgnoresTop,
     /// `FrameSortedMap`'s insert of a new key puts it at the end, not where the search left
     /// off, so the keys stop being sorted.
     FrameSortedInsertAppends,
-    /// `FrameLists::pop_row` takes the row's end off but leaves its items, so the next row
-    /// starts with them.
-    FrameListsPopKeepsItems,
 }
 
 std::thread_local! {

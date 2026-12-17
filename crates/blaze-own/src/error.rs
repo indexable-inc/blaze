@@ -87,4 +87,4 @@ pub(crate) fn abort_count_overflow(what: &'static str) -> ! {
 
 /// The most owners a count holds before [`abort_count_overflow`]: std's bound, so the count can
 /// never wrap even with every thread racing past it at once.
-pub(crate) const MOST_COUNT: usize = isize::MAX as usize;
+pub(crate) const MOST_COUNT: usize = usize::MAX >> 1;

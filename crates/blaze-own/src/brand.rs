@@ -309,8 +309,8 @@ pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
 /// 1. **An arena container never frees, shrinks, or calls `grow` through the arena.** Its
 ///    `Drop` runs element destructors only, and no block is ever handed back to an allocator,
 ///    so never to one that did not make it. Growth first asks the arena it was handed to
-///    extend the block where it lies ([`BrandedBump::try_extend_top`], `FrameVecIdx::try_grow_cold`
-///    and `FrameDeque::try_grow_to`), and otherwise allocates a fresh block and copies. The
+///    extend the block in place (see [`BrandedBump::try_extend_top`] and
+///    `RawParts::try_grow_in_bump`), and otherwise allocates a fresh block and copies. The
 ///    request is safe to make of any arena, even one that did not make the block: each arena
 ///    decides on addresses alone and says yes only for the block that ends at its own cursor,
 ///    inside the bytes it handed out ([`ExtendTop`]: `Inline`, blaze-mem's `Frame` and

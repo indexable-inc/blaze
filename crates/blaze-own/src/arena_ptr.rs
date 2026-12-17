@@ -22,6 +22,7 @@ use core::{
 };
 
 use crate::{
+    blaze_int::idx,
     brand::{Brand, DropWith, with_brand},
     error::{AllocFailure, fail},
     indexed_vec::LenIdx,
@@ -38,15 +39,15 @@ const SLOT_ALIGN: usize = 1 << SLOT_SHIFT;
 pub const SLAB_ALIGN: usize = 64;
 /// Maximum addressable slab size in bytes (32 GiB - 8 B on 64-bit; `isize::MAX` on 32-bit).
 pub const MAX_ARENA_BYTES: usize = {
-    let max_by_u32 = (u32::MAX as usize).saturating_mul(SLOT_ALIGN);
-    let max_isize = isize::MAX as usize;
+    let max_by_u32 = idx(u32::MAX).saturating_mul(SLOT_ALIGN);
+    let max_isize = crate::error::MOST_COUNT;
     if max_by_u32 < max_isize { max_by_u32 } else { max_isize }
 };
 
 /// Base-anchored contiguous bump arena paired with an invariant [`Brand<'id>`].
 ///
 /// Reserves the first 8 bytes (slot 0) so every real allocation has a non-zero 8-byte slot index
-/// (`NonZeroU32`), decoding in a single shift-add (`base + ((off as usize) << 3)`).
+/// (`NonZeroU32`), decoding in a single shift-add (`base + (idx(off) << 3)`).
 ///
 /// [`ArenaBase::scope`] and [`ArenaBase::try_scope`] generate a fresh brand for each slab.
 /// A copied marker cannot distinguish overlapping slot ranges in different slabs.
@@ -194,7 +195,7 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
     }
 
     /// Allocates raw bytes for `layout` inside the slab, returning its non-zero 8-byte slot
-    /// offset (`byte_offset = (off.get() as usize) << 3`).
+    /// offset (`byte_offset = idx(off.get()) << 3`).
     fn alloc_slot(&self, layout: Layout, what: &'static str) -> Result<NonZeroU32, AllocFailure> {
         debug_assert!(layout.size() > 0);
         let refused = AllocFailure::Refused { what, layout };
@@ -232,7 +233,7 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
     #[inline(always)]
     unsafe fn ptr_from_slot<T>(&self, off: NonZeroU32, count: usize) -> NonNull<T> {
         // An overflowing or out-of-slab offset leaves zero available bytes.
-        let byte_off = (off.get() as usize).saturating_mul(SLOT_ALIGN);
+        let byte_off = idx(off.get()).saturating_mul(SLOT_ALIGN);
         let available = self.top.get().saturating_sub(byte_off);
         assert!(count > 0 && count <= available / size_of::<T>().max(1), "slot extends past arena");
         assert!(align_of::<T>() <= SLAB_ALIGN && byte_off % align_of::<T>() == 0, "misaligned arena slot");
@@ -306,7 +307,7 @@ impl<A: Allocator> Drop for ArenaBase<'_, A> {
 /// 4-byte compressed pointer into an [`ArenaBase<'id, A>`] (`Option<Ref32<'_, T>>` is also
 /// 4 bytes via `NonZeroU32`).
 ///
-/// Decodes in one shift-add (`base + ((off.get() as usize) << 3)`), addressing up to 32 GiB.
+/// Decodes in one shift-add (`base + (idx(off.get()) << 3)`), addressing up to 32 GiB.
 pub struct Ref32<'id, T> {
     off: NonZeroU32,
     _brand: Brand<'id>,
@@ -866,7 +867,7 @@ mod tests {
             assert_eq!(arena.used_bytes(), used_before);
 
             // u16 overflow refuses cleanly without truncation.
-            let err = ArenaVec::<u32>::try_with_capacity_in(&arena, u16::MAX as usize + 1)
+            let err = ArenaVec::<u32>::try_with_capacity_in(&arena, usize::from(u16::MAX) + 1)
                 .unwrap_err();
             assert!(matches!(err, AllocFailure::CapacityOverflow { .. }));
         });

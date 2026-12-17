@@ -56,7 +56,7 @@ use core::{
 };
 
 use crate::{
-    FrameBitCol, FrameSoa, FrameVecIdx, LenIdx, Soa, UnmanagedBitCol, cap,
+    FrameSoa, FrameVecIdx, LenIdx, Soa, UnmanagedBitCol, cap,
     UnmanagedVecIdx, Vec,
     bit_col::{bit_count_ones_in, bit_eq, tail_mask},
     blaze_int::Cast,
@@ -393,7 +393,7 @@ impl<'id> BrandedLen<'id> {
     #[inline(always)]
     pub const fn check_usize(&self, raw: usize) -> Option<BrandedIdx<'id>> {
         if raw < self.0 {
-            // `raw < self.0 <= MAX_BRANDED_LEN == u32::MAX as usize`, so narrowing is exact.
+            // `raw < self.0 <= MAX_BRANDED_LEN`, so narrowing is exact.
             Some(BrandedIdx(Cast::<usize, u32>::narrow_or_stop(raw), PhantomData))
         } else {
             None
@@ -479,7 +479,7 @@ impl<'id> BrandedLen<'id> {
     /// Verifies `col.len() == self.len()` **once** and returns a bounds-check-free
     /// [`BrandedBitCol<'a, 'id>`].
     ///
-    /// Works identically with [`UnmanagedBitCol`] and [`FrameBitCol`].
+    /// Works identically with [`UnmanagedBitCol`] and [`cap::BitCol`].
     #[inline]
     pub fn bind_bit_col<'a, B: BitColView>(
         &self,
@@ -499,7 +499,7 @@ impl<'id> BrandedLen<'id> {
     /// Verifies `col.len() == self.len()` **once** and returns an allocator-free bounds-check-free
     /// mutable [`BrandedBitColMut<'a, 'id>`].
     ///
-    /// Works identically with [`UnmanagedBitCol`] and [`FrameBitCol`].
+    /// Works identically with [`UnmanagedBitCol`] and [`cap::BitCol`].
     #[inline]
     pub fn bind_bit_col_mut<'a, B: BitColViewMut>(
         &self,
@@ -856,7 +856,7 @@ impl_soa_view!([C: Columns, A: Allocator] Soa<C, A>);
 impl_soa_view!([C: Columns] cap::Soa<C>);
 impl_soa_view!([C: Columns] FrameSoa<'_, C>);
 
-/// Sealed view over any bit-packed column ([`UnmanagedBitCol`], [`FrameBitCol`]).
+/// Sealed view over any bit-packed column ([`UnmanagedBitCol`], [`cap::BitCol`]).
 pub trait BitColView: sealed_branded::Sealed {
     #[doc(hidden)]
     fn bit_col_len(&self) -> usize;
@@ -864,7 +864,7 @@ pub trait BitColView: sealed_branded::Sealed {
     fn bit_col_words(&self) -> &[u64];
 }
 
-/// Mutable sealed view over any bit-packed column ([`UnmanagedBitCol`], [`FrameBitCol`]).
+/// Mutable sealed view over any bit-packed column ([`UnmanagedBitCol`], [`cap::BitCol`]).
 pub trait BitColViewMut: BitColView {
     #[doc(hidden)]
     fn bit_col_words_mut(&mut self) -> &mut [u64];
@@ -894,7 +894,6 @@ macro_rules! impl_bit_col_view {
 
 impl_bit_col_view!(cap::BitCol);
 impl_bit_col_view!(UnmanagedBitCol<'_>);
-impl_bit_col_view!(FrameBitCol<'_>);
 
 /// Allocator-free borrowed SoA table bound to a [`BrandedLen<'id>`].
 ///
@@ -1217,7 +1216,7 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
 /// Allocator-free mutable bit-packed boolean column whose length is statically proven equal to
 /// `len('id)`.
 ///
-/// Works identically over [`UnmanagedBitCol`] and [`FrameBitCol`].
+/// Works identically over [`UnmanagedBitCol`] and [`cap::BitCol`].
 /// [`BrandedBitColMut::get`] and [`BrandedBitColMut::set`] perform **zero** runtime bounds checks.
 pub struct BrandedBitColMut<'a, 'id> {
     words: &'a mut [u64],
@@ -1383,7 +1382,7 @@ pub fn with_soa_branded_mut<S: SoaViewMut, R>(
 
 /// Uniform binding adapter used by [`with_soa_cols!`] to bind immutable slices, mutable slices,
 /// [`Vec`], [`cap::VecIdx`], arrays, [`cap::Soa`], [`Soa`], [`cap::BitCol`],
-/// [`UnmanagedBitCol`]/[`FrameBitCol`], and [`soa!`]-generated tables without recursive macro dispatch.
+/// [`UnmanagedBitCol`], and [`soa!`]-generated tables without recursive macro dispatch.
 pub trait BindCol<'id>: Sized {
     /// The resulting branded column handle (`BrandedCol`, `BrandedColMut`, `BrandedSoa`,
     /// `BrandedSoaMut`, `BrandedBitCol`, or `BrandedBitColMut`).
@@ -1476,10 +1475,6 @@ impl_bind_col!(['a, 'id] cap::BitCol =>
     BrandedBitColMut<'a, 'id>, bind_bit_col_mut
 );
 impl_bind_col!(['a, 'alloc, 'id] UnmanagedBitCol<'alloc> =>
-    BrandedBitCol<'a, 'id>, bind_bit_col;
-    BrandedBitColMut<'a, 'id>, bind_bit_col_mut
-);
-impl_bind_col!(['a, 'frame, 'id] FrameBitCol<'frame> =>
     BrandedBitCol<'a, 'id>, bind_bit_col;
     BrandedBitColMut<'a, 'id>, bind_bit_col_mut
 );
@@ -1785,7 +1780,7 @@ mod tests {
             let inline = Inline::<2048>::new();
             let erased = crate::Erased::new(&inline);
             let arena = crate::Arena::of_frame(&erased);
-            let mut flags = FrameBitCol::from_elem_in(&arena, false, n);
+            let mut flags = with alloc = arena.alloc() { cap::BitCol::from_elem(false, n) };
             let mut vals = Vec::from_elem_in(0u32, n, &inline);
 
             let set_count = with_soa_cols!(
@@ -1815,7 +1810,7 @@ mod tests {
             );
             assert_eq!(set_count, Ok(n - n / 2));
 
-            // Immutable `&FrameBitCol` binding via `with_soa_cols!`.
+            // Immutable `&cap::BitCol` binding via `with_soa_cols!`.
             let read_back = with_soa_cols!(
                 |len|
                 bits = &flags,
@@ -1834,17 +1829,19 @@ mod tests {
             );
             let expected_sum: u64 = (0..n).filter(|i| i % 2 == 0).map(|i| (i as u64) + 1).sum();
             assert_eq!(read_back, Ok(expected_sum));
+            crate::DropWith::drop_with(flags, arena);
         }
 
-        // Length mismatch rejects `&FrameBitCol` and `&mut FrameBitCol`.
+        // Length mismatch rejects `&cap::BitCol` and `&mut cap::BitCol`.
         let inline = Inline::<256>::new();
         let erased = crate::Erased::new(&inline);
         let arena = crate::Arena::of_frame(&erased);
-        let mut short_bits = FrameBitCol::from_elem_in(&arena, true, 3);
+        let mut short_bits = with alloc = arena.alloc() { cap::BitCol::from_elem(true, 3) };
         let vals = [1u32, 2, 3, 4];
         let mismatch_ro = with_soa_cols!(|len| _v = &vals, _b = &short_bits => len.len());
         assert_eq!(mismatch_ro, Err(LenMismatch { expected: 4, actual: 3 }));
         let mismatch_rw = with_soa_cols!(|len| _v = &vals, mut _b = &mut short_bits => len.len());
         assert_eq!(mismatch_rw, Err(LenMismatch { expected: 4, actual: 3 }));
+        crate::DropWith::drop_with(short_bits, arena);
     }
 }

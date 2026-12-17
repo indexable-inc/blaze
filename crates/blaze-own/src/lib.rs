@@ -24,14 +24,15 @@
 //! | [`Heap4`] | a 4-ary min-heap in one vector, the priority queue; its plant on the [`planted`] seam |
 //! | [`CloneIn`], [`Share`], [`DefaultIn`], [`FromIn`], [`IntoIn`], [`FromStrIn`], [`ToOwnedIn`] | std's `Clone`, `Default`, `From`, `Into`, `FromStr`, and `ToOwned` with the allocator named; `Share` the copy that is another handle ([`make`]) |
 //! | [`Soa`], [`soa!`] | a struct-of-arrays vector: one packed column per field in one allocation; the macro names its rows and columns |
-//! | [`UnmanagedBitCol`], [`FrameBitCol`], [`UnmanagedSmallTagCol`], [`FrameSmallTagCol`], [`ArchetypeHandle`], [`archetypal!`] | zero-stored-allocator bit-packed boolean and small-tag columns (8x–64x smaller than `Vec<bool>`/`Vec<u8>`) and archetype-partitioned enum storage (`archetypal!`) |
+//! | [`cap::BitCol`], [`cap::SmallTagCol`], [`UnmanagedBitCol`] | packed booleans and small integer tags |
+//! | [`ArchetypeHandle`], [`archetypal!`] | enum storage with a separate vector for each variant |
 //! | [`String`], [`format_in!`], [`format_into!`] | UTF-8 text over [`Vec<u8, A>`](Vec); `blaze_mem` re-exports it, keeping only `OsString` and `PathBuf` |
 //! | [`FixedVec`] | up to `N` values inline, no allocator; a push past `N` is refused with [`Full`], the value handed back |
 //! | [`Packed`], [`Pack`] | values of different sizes end to end in one byte buffer, each its own size; iterated, not indexed, with an optional checkpoint every `K` values for seeking |
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/plan/design/drop-with.md`) |
 //! | [`LenIdx`], [`cap::VecIdx`], [`cap::StringIdx`] | choose the width of the length and capacity fields |
-//! | [`Arena`], [`FrameSink`], [`FrameBytes`], [`FrameDeque`], [`FrameBox`] | borrowed arena storage and its output adapters |
+//! | [`Arena`], [`FrameSink`], [`FrameBytes`], [`FrameTexts`], [`FrameBox`] | borrowed arena storage and its output adapters |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`] | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
@@ -152,7 +153,6 @@ pub mod fixed;
 pub mod found;
 pub mod frame_box;
 pub mod frame_bytes;
-pub mod frame_deque;
 pub mod frame_flat;
 pub mod frame_sorted;
 pub mod indexed_string;
@@ -218,22 +218,16 @@ pub use blaze_memchr::blaze_int::{self, Idx, Int};
 pub use arc::Arc;
 pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, ArenaVecIdx, Ref32};
-pub use bit_col::{
-    FrameBitCol, FrameSmallTagCol, OnesIter, UnmanagedBitCol, UnmanagedSmallTagCol,
-};
-pub use buckets::{
-    BucketBuilder, BucketCounts, BucketsIter, FrameBucketWriter, FrameBuckets,
-    UnmanagedBucketWriter, UnmanagedBuckets,
-};
+pub use bit_col::{OnesIter, UnmanagedBitCol};
+pub use buckets::{BucketBuilder, BucketCounts, BucketsIter};
 pub use boxed::{Box, CallOnce};
 pub use brand::{
     Arena, Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard, replace_linear, swap_linear,
     take_option, with_brand,
 };
 pub use frame_box::FrameBox;
-pub use frame_deque::FrameDeque;
-pub use frame_flat::{FrameLists, FrameTexts};
-pub use frame_sorted::{FrameSortedEntry, FrameSortedMap, FrameSortedSet, OccupiedFrameSortedEntry, VacantFrameSortedEntry};
+pub use frame_flat::FrameTexts;
+pub use frame_sorted::{FrameSortedMap, FrameSortedSet};
 pub use frame_bytes::FrameBytes;
 pub use indexed_string::{FrameSink, FrameStringIdx, UnmanagedSink, UnmanagedStringIdx};
 pub use btree::{BTreeMap, BTreeSet};

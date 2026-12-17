@@ -1,150 +1,61 @@
-//! Single-allocation fixed-`K` disjoint same-type buckets: [`UnmanagedBuckets<'id, T, K>`]
-//! (heap/linear with [`DropWith`]) and [`FrameBuckets<'a, T, K>`] (bump/frame arena).
-//!
-//! Eliminates structs carrying several separate vector fields of
-//! the same element type (such as diff partitions `added`/`removed`/`modified`/...) by packing
-//! all `K` buckets end to end into **one** backing buffer alongside an inline `ends: [u32; K]`
-//! offset table so `bucket(k) -> &[T]` is O(1) zero-copy!
-//!
-//! Two ergonomic single-final-allocation construction paths:
-//! 1. **Two-pass zero-scratch [`BucketCounts<K>`]**: count per bucket, call
-//!    [`BucketCounts::begin_unmanaged`] / [`BucketCounts::begin_frame`], push items directly into
-//!    their final contiguous slots, then [`UnmanagedBucketWriter::finish`] /
-//!    [`FrameBucketWriter::finish`] (**1 allocation, 0 scratch**).
-//! 2. **One-pass arena-scratch [`BucketBuilder<'a, T, K>`]**: push `(bucket, item)` into a bump
-//!    arena scratch buffer (validating `bucket < K` and accumulating counts on the fly), then call
-//!    [`BucketBuilder::finish_unmanaged`] / [`BucketBuilder::finish_frame`] to scatter all `N`
-//!    items in O(N) into **1 exact-size final allocation**, preserving per-bucket insertion order.
+//! Fixed-count buckets share one final allocation in [`Buckets`].
+//! Count first with [`BucketCounts`] and scatter with [`BucketWriter`], or
+//! buffer a single pass in arena scratch with [`BucketBuilder`].
 
-#[cfg(target_pointer_width = "64")]
-use core::mem::size_of;
-use core::{
-    alloc::Allocator,
-    fmt,
-    iter::FusedIterator,
-    mem::{DropGuard, MaybeUninit},
-    ops::Range,
-    ptr,
-};
+use core::{alloc::Allocator, iter::FusedIterator, marker::PhantomData, ops::Range};
 
 use crate::{
-    brand::{BrandedAlloc, BrandedBump, DropWith},
+    Alloc, Brand, BrandedBump, DropWith, Erased, Int, LinearGuard,
+    cap::{BucketWriter, Buckets, CompactVec},
     error::{AllocFailure, fail_in},
-    indexed_vec::{FrameVecIdx, UnmanagedVecIdx},
     vec::{Refused, out_of_bounds},
 };
 
 const BUCKETS_WHAT: &str = "Buckets items (bucket ends are u32: at most u32::MAX total items)";
 
-/// Computes `(starts, ends, total)` prefix sums from per-bucket counts, failing cleanly on `u32`
-/// overflow.
-fn prefix_sums<const K: usize>(counts: &[u32; K]) -> Result<([u32; K], [u32; K], usize), AllocFailure> {
-    let mut starts = [0u32; K];
-    let mut ends = [0u32; K];
-    let mut sum = 0u32;
-    for ((start, end), &count) in starts.iter_mut().zip(&mut ends).zip(counts) {
-        *start = sum;
-        let Some(next) = sum.checked_add(count) else {
-            return Err(AllocFailure::CapacityOverflow {
-                what: BUCKETS_WHAT,
-                len: sum as usize,
-                additional: count as usize,
-            });
-        };
-        *end = next;
-        sum = next;
-    }
-    Ok((starts, ends, sum as usize))
-}
-
 #[inline]
 pub(crate) fn bucket_range(ends: &[u32], k: usize) -> Option<Range<usize>> {
-    let end = *ends.get(k)? as usize;
-    let start = ends.get(..k)?.last().copied().unwrap_or(0) as usize;
+    let end = ends.get(k)?.widen_to::<usize>();
+    let start = ends.get(..k)?.last().copied().unwrap_or(0).widen_to::<usize>();
     Some(start..end)
 }
 
-/// Drops initialized slots `[starts[k]..write_at[k])` for every bucket `k` inside `slots`.
-///
-/// # Safety
-///
-/// The ranges `starts[k]..write_at[k]` for `k < K` must be disjoint, in bounds and
-/// filled with initialized `T`s. Ownership of those values passes to this function.
-unsafe fn drop_partial_buckets<T, const K: usize>(
-    slots: &mut [MaybeUninit<T>],
-    starts: &[u32; K],
-    write_at: &mut [u32; K],
-) {
-    let drop_bucket = |(&start, cursor): (&u32, &mut u32)| {
-        let written = core::mem::replace(cursor, start);
-        let len = slots.len();
-        let initialized = slots.get_mut(start as usize..written as usize)
-            .unwrap_or_else(|| out_of_bounds("drop_partial_buckets", written as usize, len));
-        // SAFETY: exactly this prefix holds live, exclusively owned Ts. Slice
-        // drop also visits the rest of the prefix if a destructor unwinds.
-        unsafe {
-            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
-                initialized.as_mut_ptr().cast::<T>(),
-                initialized.len(),
-            ));
-        }
-    };
-    // Advancing first leaves only the later buckets for the unwind guard.
-    let buckets = starts.iter().zip(write_at);
-    let mut pending = DropGuard::new((buckets, drop_bucket), |(rest, drop_bucket)| rest.for_each(drop_bucket));
-    while let Some(bucket) = pending.0.next() {
-        (pending.1)(bucket);
-    }
-}
+/// Exact-size double-ended iterator over all `K` slices, including empty buckets.
+pub struct BucketsIter<'a, T, const K: usize>(crate::lists::Iter<'a, T>);
 
-/// Exact-size double-ended iterator over the `K` bucket slices of an [`UnmanagedBuckets`] or
-/// [`FrameBuckets`].
-pub struct BucketsIter<'a, T, const K: usize> {
-    items: &'a [T],
-    ends: &'a [u32; K],
-    front: usize,
-    back: usize,
+impl<T, const K: usize> Buckets<T, K> {
+    /// Like [`Self::iter`], retaining the number of buckets in the iterator type.
+    #[inline]
+    pub fn iter_buckets(&self) -> BucketsIter<'_, T, K> {
+        BucketsIter(self.iter())
+    }
 }
 
 impl<'a, T, const K: usize> Iterator for BucketsIter<'a, T, K> {
     type Item = &'a [T];
 
     #[inline]
-    fn next(&mut self) -> Option<&'a [T]> {
-        if self.front >= self.back {
-            return None;
-        }
-        let k = self.front;
-        self.front += 1;
-        self.items.get(bucket_range(self.ends, k)?)
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.back - self.front;
-        (rem, Some(rem))
+        self.0.size_hint()
     }
 }
 
-impl<'a, T, const K: usize> DoubleEndedIterator for BucketsIter<'a, T, K> {
+impl<T, const K: usize> DoubleEndedIterator for BucketsIter<'_, T, K> {
     #[inline]
-    fn next_back(&mut self) -> Option<&'a [T]> {
-        if self.front >= self.back {
-            return None;
-        }
-        self.back -= 1;
-        self.items.get(bucket_range(self.ends, self.back)?)
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back()
     }
 }
 
 impl<T, const K: usize> ExactSizeIterator for BucketsIter<'_, T, K> {}
 impl<T, const K: usize> FusedIterator for BucketsIter<'_, T, K> {}
 
-// ---------------------------------------------------------------------------------------------
-// Two-pass counting builder (`BucketCounts<K>` -> `UnmanagedBucketWriter` / `FrameBucketWriter`).
-
-/// Zero-allocation per-bucket counter for two-pass single-allocation scatter into
-/// [`UnmanagedBuckets<'id, T, K>`] or [`FrameBuckets<'a, T, K>`].
+/// Zero-allocation per-bucket counter. Pass the result to [`BucketWriter::try_begin`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BucketCounts<const K: usize> {
     counts: [u32; K],
@@ -199,8 +110,8 @@ impl<const K: usize> BucketCounts<K> {
         let Some(next) = count.checked_add(n) else {
             return Err(AllocFailure::CapacityOverflow {
                 what: BUCKETS_WHAT,
-                len: *count as usize,
-                additional: n as usize,
+                len: count.widen_to::<usize>(),
+                additional: n.widen_to::<usize>(),
             });
         };
         *count = next;
@@ -237,64 +148,13 @@ impl<const K: usize> BucketCounts<K> {
     #[inline]
     pub fn total(&self) -> usize {
         let mut sum = 0usize;
-        for &c in &self.counts {
-            sum = sum.checked_add(c as usize).unwrap_or_else(|| crate::error::fail(
-                AllocFailure::CapacityOverflow { what: "BucketCounts::total", len: sum, additional: c as usize }
+        for &count in &self.counts {
+            let c = count.widen_to::<usize>();
+            sum = sum.checked_add(c).unwrap_or_else(|| crate::error::fail(
+                AllocFailure::CapacityOverflow { what: "BucketCounts::total", len: sum, additional: c }
             ));
         }
         sum
-    }
-
-    /// Allocates **1** exact-size backing slab in `alloc` and returns an
-    /// [`UnmanagedBucketWriter`] ready for O(1) per-bucket scatter writes.
-    pub fn try_begin_unmanaged<'id, T, A: Allocator>(
-        &self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<UnmanagedBucketWriter<'id, T, K>, AllocFailure> {
-        let (starts, ends, total) = prefix_sums(&self.counts)?;
-        let mut slots = UnmanagedVecIdx::<MaybeUninit<T>, u32>::try_with_capacity_in(alloc, total)?;
-        // SAFETY: `try_with_capacity_in(alloc, total)` ensured `capacity >= total` and
-        // `MaybeUninit<T>` requires no initialization.
-        unsafe { slots.set_len_uninit(total) };
-        Ok(UnmanagedBucketWriter { slots, starts, write_at: starts, ends })
-    }
-
-    /// [`BucketCounts::try_begin_unmanaged`], panicking with [`AllocFailure`] on overflow/OOM.
-    #[track_caller]
-    pub fn begin_unmanaged<'id, T, A: Allocator>(
-        &self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> UnmanagedBucketWriter<'id, T, K> {
-        match self.try_begin_unmanaged(alloc) {
-            Ok(writer) => writer,
-            Err(failure) => fail_in(failure, alloc.alloc()),
-        }
-    }
-
-    /// Allocates **1** exact-size backing slab in `arena` and returns a [`FrameBucketWriter`]
-    /// ready for O(1) per-bucket scatter writes.
-    pub fn try_begin_frame<'a, T, A: Allocator>(
-        &self,
-        arena: &BrandedBump<'a, A>,
-    ) -> Result<FrameBucketWriter<'a, T, K>, AllocFailure> {
-        let (starts, ends, total) = prefix_sums(&self.counts)?;
-        let mut slots = FrameVecIdx::<MaybeUninit<T>, u32>::try_with_capacity_in(arena, total)?;
-        // SAFETY: `try_with_capacity_in(arena, total)` ensured `capacity >= total` and
-        // `MaybeUninit<T>` requires no initialization.
-        unsafe { slots.set_len_uninit(total) };
-        Ok(FrameBucketWriter { slots, starts, write_at: starts, ends })
-    }
-
-    /// [`BucketCounts::try_begin_frame`], panicking with [`AllocFailure`], naming the arena.
-    #[track_caller]
-    pub fn begin_frame<'a, T, A: Allocator>(
-        &self,
-        arena: &BrandedBump<'a, A>,
-    ) -> FrameBucketWriter<'a, T, K> {
-        match self.try_begin_frame(arena) {
-            Ok(writer) => writer,
-            Err(failure) => fail_in(failure, arena.inner()),
-        }
     }
 }
 
@@ -305,182 +165,19 @@ impl<const K: usize> Default for BucketCounts<K> {
     }
 }
 
-/// Linear single-allocation scatter writer producing [`UnmanagedBuckets<'id, T, K>`].
-///
-/// Every slot written by [`push`](Self::push) lands directly in its final contiguous bucket slice.
-/// Consume via [`try_finish`](Self::try_finish), [`finish`](Self::finish), or [`abort`](Self::abort)
-/// / [`DropWith`].
-#[blaze::linear]
-pub struct UnmanagedBucketWriter<'id, T, const K: usize> {
-    slots: UnmanagedVecIdx<'id, MaybeUninit<T>, u32>,
-    starts: [u32; K],
-    write_at: [u32; K],
-    ends: [u32; K],
-}
-
-// Only the unmanaged writer consumes linear arguments. Both advance the cursor after writing.
-macro_rules! bucket_writer_methods {
-    ($operation:literal, $($attr:tt)*) => {
-        /// Writes `item` into the next free slot of `bucket` in O(1).
-        ///
-        /// # Panics
-        ///
-        /// Panics if `bucket >= K` or `bucket` has already received its promised count.
-        #[track_caller]
-        #[inline]
-        pub fn push($($attr)* &mut self, bucket: usize, $($attr)* item: T) {
-            let (Some(cursor), Some(&end), Some(&start)) =
-                (self.write_at.get_mut(bucket), self.ends.get(bucket), self.starts.get(bucket))
-            else {
-                out_of_bounds($operation, bucket, K);
-            };
-            let pos = *cursor;
-            assert!(
-                pos < end,
-                "{}: bucket {} exceeded promised count {}",
-                $operation,
-                bucket,
-                end - start
-            );
-            let len = self.slots.len();
-            let Some(slot) = self.slots.as_mut_slice().get_mut(pos as usize) else {
-                out_of_bounds($operation, pos as usize, len);
-            };
-            slot.write(item);
-            *cursor = pos + 1;
-        }
-
-        /// Returns `true` iff every bucket has received its exact promised count.
-        #[inline]
-        pub fn is_complete(&self) -> bool {
-            self.write_at == self.ends
-        }
-    };
-}
-
-impl<'id, T, const K: usize> UnmanagedBucketWriter<'id, T, K> {
-    bucket_writer_methods!("UnmanagedBucketWriter::push", #[blaze::consumes]);
-
-    /// Seals the writer into [`UnmanagedBuckets<'id, T, K>`] if every bucket received its exact
-    /// promised count; otherwise returns `Err(self)` unchanged so the caller can keep writing or
-    /// [`abort`](Self::abort) without leaking.
-    #[blaze::consumes]
-    pub fn try_finish(self) -> Result<UnmanagedBuckets<'id, T, K>, Self> {
-        if !self.is_complete() {
-            return Err(self);
-        }
-        let Self { slots, ends, .. } = self;
-        // SAFETY: `write_at == ends` for every bucket `0..K`, and `[starts[k]..ends[k])`
-        // partitions `0..slots.len()` with zero gaps, so every slot in `slots` is initialized.
-        let items = unsafe { slots.assume_init() };
-        Ok(UnmanagedBuckets { items, ends })
-    }
-
-    /// Seals the writer into [`UnmanagedBuckets<'id, T, K>`]. If any bucket was under-filled,
-    /// cleanly drops all written items and frees the slab in `alloc` before panicking.
-    #[track_caller]
-    #[blaze::consumes]
-    pub fn finish<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) -> UnmanagedBuckets<'id, T, K> {
-        match self.try_finish() {
-            Ok(buckets) => buckets,
-            Err(incomplete) => {
-                incomplete.abort(alloc);
-                panic!("UnmanagedBucketWriter::finish: not all buckets reached their promised count");
-            }
-        }
-    }
-
-    /// Aborts writing, dropping every already-written item and freeing the single slab in `alloc`.
-    #[blaze::consumes]
-    pub fn abort<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
-        let mut slots = crate::brand::LinearGuard::new(self.slots, |slots| slots.free(alloc));
-        // SAFETY: each cursor advances only after writing within its bucket. The
-        // prefixes are disjoint and the guard frees only MaybeUninit storage.
-        unsafe { drop_partial_buckets(slots.as_mut_slice(), &self.starts, &mut self.write_at) };
-    }
-}
-
-impl<'a, 'id, T, const K: usize, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for UnmanagedBucketWriter<'id, T, K>
-{
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.abort(cx);
-    }
-}
-
-/// Arena-backed single-allocation scatter writer producing [`FrameBuckets<'a, T, K>`].
-///
-/// Dropping an unfinished `FrameBucketWriter` drops every already-written item without calling
-/// `deallocate` on the bump arena.
-pub struct FrameBucketWriter<'a, T, const K: usize> {
-    slots: FrameVecIdx<'a, MaybeUninit<T>, u32>,
-    starts: [u32; K],
-    write_at: [u32; K],
-    ends: [u32; K],
-}
-
-impl<'a, T, const K: usize> FrameBucketWriter<'a, T, K> {
-    bucket_writer_methods!("FrameBucketWriter::push",);
-
-    /// Seals the writer into [`FrameBuckets<'a, T, K>`] if every bucket received its promised
-    /// count; otherwise returns `Err(self)`.
-    pub fn try_finish(self) -> Result<FrameBuckets<'a, T, K>, Self> {
-        if !self.is_complete() {
-            return Err(self);
-        }
-        let this = core::mem::ManuallyDrop::new(self);
-        // SAFETY: `this` is wrapped in `ManuallyDrop`, so its `Drop` will not run; `slots` and
-        // `ends` are read out once and every slot in `0..slots.len()` is initialized.
-        let slots = unsafe { core::ptr::read(&this.slots) };
-        let ends = this.ends;
-        // SAFETY: `write_at == ends` guarantees all slots `0..slots.len()` are initialized.
-        let items = unsafe { slots.assume_init() };
-        Ok(FrameBuckets { items, ends })
-    }
-
-    /// Seals the writer into [`FrameBuckets<'a, T, K>`], panicking (after dropping partial items)
-    /// if any bucket was under-filled.
-    #[track_caller]
-    pub fn finish(self) -> FrameBuckets<'a, T, K> {
-        match self.try_finish() {
-            Ok(buckets) => buckets,
-            Err(incomplete) => {
-                drop(incomplete);
-                panic!("FrameBucketWriter::finish: not all buckets reached their promised count");
-            }
-        }
-    }
-}
-
-impl<T, const K: usize> Drop for FrameBucketWriter<'_, T, K> {
-    fn drop(&mut self) {
-        // SAFETY: each cursor advances only after writing within its bucket. The
-        // prefixes are disjoint and dropping the MaybeUninit slots cannot drop T again.
-        unsafe { drop_partial_buckets(self.slots.as_mut_slice(), &self.starts, &mut self.write_at) };
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// One-pass arena-scratch builder (`BucketBuilder<'a, T, K>`).
-
-/// One-pass arena-scratch builder for [`UnmanagedBuckets<'id, T, K>`] and
-/// [`FrameBuckets<'b, T, K>`].
-///
-/// Accumulates tagged `(bucket, item)` pairs inside a temporary bump arena (`&Arena<'a>`) while
-/// maintaining exact per-bucket counts, then scatters all items in O(N) into **1 exact-size final
-/// allocation** (`finish_unmanaged` / `finish_frame`), preserving per-bucket insertion order.
+/// Stages tagged values in a bump arena, then scatters them into [`Buckets`]
+/// in insertion order. The final allocation can outlive the scratch arena.
 pub struct BucketBuilder<'a, T, const K: usize> {
-    tagged: FrameVecIdx<'a, (u32, T), u32>,
+    tagged: CompactVec<(u32, T)>,
     counts: BucketCounts<K>,
+    _brand: PhantomData<Brand<'a>>,
 }
 
 impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
     /// Creates an empty builder with zero allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { tagged: FrameVecIdx::new(), counts: BucketCounts::new() }
+        Self { tagged: CompactVec::new(), counts: BucketCounts::new(), _brand: PhantomData }
     }
 
     /// Creates an empty builder pre-sized for `capacity` tagged items in `arena`.
@@ -489,10 +186,9 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
         arena: &BrandedBump<'a, A>,
         capacity: usize,
     ) -> Result<Self, AllocFailure> {
-        Ok(Self {
-            tagged: FrameVecIdx::try_with_capacity_in(arena, capacity)?,
-            counts: BucketCounts::new(),
-        })
+        let scratch = Erased::new(arena.inner());
+        let tagged = with alloc = scratch.handle() { CompactVec::try_with_capacity(capacity) }?;
+        Ok(Self { tagged, counts: BucketCounts::new(), _brand: PhantomData })
     }
 
     /// [`BucketBuilder::try_with_capacity_in`], panicking with [`AllocFailure`], naming the arena.
@@ -538,7 +234,7 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
         if bucket >= K {
             out_of_bounds("BucketBuilder::push", bucket, K);
         }
-        if self.tagged.len() >= u32::MAX as usize {
+        if self.tagged.len() >= u32::MAX.widen_to::<usize>() {
             return Err(Refused {
                 value: item,
                 why: AllocFailure::CapacityOverflow {
@@ -554,7 +250,9 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
                 why: AllocFailure::CapacityOverflow { what: "BucketBuilder bucket index", len: 0, additional: bucket },
             });
         };
-        if let Err(refused) = self.tagged.try_push(arena, (tag, item)) {
+        // SAFETY: the brand keeps every scratch block live for 'a. Growth can
+        // switch arenas, and Drop leaves each block to the arena that owns it.
+        if let Err(refused) = unsafe { self.tagged.try_push_in_bump(arena, (tag, item)) } {
             return Err(Refused { value: refused.value.1, why: refused.why });
         }
         self.counts.inc(bucket);
@@ -570,55 +268,32 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
         }
     }
 
-    /// Scatters all buffered items into a **single** exact-size heap allocation in `alloc`,
-    /// preserving per-bucket insertion order. On OOM, all buffered items are dropped cleanly with
-    /// zero leaks.
-    pub fn try_finish_unmanaged<'id, A: Allocator>(
-        self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<UnmanagedBuckets<'id, T, K>, AllocFailure> {
-        let mut writer = self.counts.try_begin_unmanaged::<T, A>(alloc)?;
-        for (bucket, item) in self.tagged {
-            writer.push(bucket as usize, item);
+    /// Allocates the final slab once. On failure, dropping the builder drops
+    /// all staged values and leaves the scratch block to its arena.
+    pub fn try_finish(mut self) -> Result<Buckets<T, K>, AllocFailure> using alloc: Alloc<'_> {
+        let writer = BucketWriter::try_begin(self.counts)?;
+        let mut guard = LinearGuard::new(writer, |writer| writer.drop_with(alloc));
+        // Pop transfers ownership without cloning. Reverse once for FIFO order.
+        self.tagged.as_mut_slice().reverse();
+        while let Some((bucket, item)) = self.tagged.pop() {
+            guard.push(bucket.widen_to::<usize>(), item);
         }
-        Ok(writer.finish(alloc))
+        Ok(LinearGuard::dismiss(guard).finish())
     }
 
-    /// [`BucketBuilder::try_finish_unmanaged`], panicking with [`AllocFailure`] on overflow/OOM.
+    /// [`Self::try_finish`], panicking with the allocation failure on error.
     #[track_caller]
-    pub fn finish_unmanaged<'id, A: Allocator>(
-        self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> UnmanagedBuckets<'id, T, K> {
-        match self.try_finish_unmanaged(alloc) {
+    pub fn finish(self) -> Buckets<T, K> using alloc: Alloc<'_> {
+        match self.try_finish() {
             Ok(buckets) => buckets,
-            Err(failure) => fail_in(failure, alloc.alloc()),
+            Err(failure) => fail_in(failure, &alloc),
         }
     }
+}
 
-    /// Scatters all buffered items into a **single** exact-size allocation in `out_arena`,
-    /// preserving per-bucket insertion order.
-    pub fn try_finish_frame<'b, A: Allocator>(
-        self,
-        out_arena: &BrandedBump<'b, A>,
-    ) -> Result<FrameBuckets<'b, T, K>, AllocFailure> {
-        let mut writer = self.counts.try_begin_frame::<T, A>(out_arena)?;
-        for (bucket, item) in self.tagged {
-            writer.push(bucket as usize, item);
-        }
-        Ok(writer.finish())
-    }
-
-    /// [`BucketBuilder::try_finish_frame`], panicking with [`AllocFailure`], naming the arena.
-    #[track_caller]
-    pub fn finish_frame<'b, A: Allocator>(
-        self,
-        out_arena: &BrandedBump<'b, A>,
-    ) -> FrameBuckets<'b, T, K> {
-        match self.try_finish_frame(out_arena) {
-            Ok(buckets) => buckets,
-            Err(failure) => fail_in(failure, out_arena.inner()),
-        }
+impl<T, const K: usize> Drop for BucketBuilder<'_, T, K> {
+    fn drop(&mut self) {
+        crate::replace_linear(&mut self.tagged, CompactVec::new()).drop_in_bump();
     }
 }
 
@@ -629,287 +304,35 @@ impl<T, const K: usize> Default for BucketBuilder<'_, T, K> {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Finished containers: `UnmanagedBuckets<'id, T, K>` and `FrameBuckets<'a, T, K>`.
-
-/// Single-allocation, zero-stored-allocator linear container of `K` disjoint same-type buckets.
-///
-/// Packs all `K` buckets end to end inside one [`UnmanagedVecIdx<'id, T, u32>`] with inline `ends: [u32; K]`
-/// so [`bucket(k)`](Self::bucket) is O(1) zero-copy (`size = 16 + align_up(4*K, 8)` bytes; e.g.,
-/// **32 B** for `K = 4`, **48 B** for `K = 7` vs 112 B + 7 heap allocations for 7 separate vectors).
-/// Consume via [`UnmanagedBuckets::free`], [`UnmanagedBuckets::free_elements_with`], or
-/// [`DropWith::drop_with`] with `&BrandedAlloc<'id, A>`.
-#[blaze::linear]
-pub struct UnmanagedBuckets<'id, T, const K: usize> {
-    items: UnmanagedVecIdx<'id, T, u32>,
-    ends: [u32; K],
-}
-
-/// Single-allocation, zero-stored-allocator bump-arena container of `K` disjoint same-type buckets.
-pub struct FrameBuckets<'a, T, const K: usize> {
-    items: FrameVecIdx<'a, T, u32>,
-    ends: [u32; K],
-}
-
-// Bucket boundaries are independent of storage. Keep allocation and teardown in the
-// concrete impls and preserve the unmanaged receiver annotations on mutable views.
-macro_rules! bucket_views {
-    ($name:ident, $vec:ident, $lt:lifetime, $($attr:tt)*) => {
-        impl<$lt, T, const K: usize> $name<$lt, T, K> {
-            /// Creates empty buckets with zero allocations.
-            #[inline]
-            pub const fn new() -> Self {
-                Self { items: $vec::new(), ends: [0; K] }
-            }
-
-            /// Number of buckets (`K`).
-            #[inline]
-            pub const fn num_buckets(&self) -> usize {
-                K
-            }
-
-            /// Total number of items across all `K` buckets.
-            #[inline]
-            pub fn len(&self) -> usize {
-                self.items.len()
-            }
-
-            /// Returns `true` iff all `K` buckets are empty.
-            #[inline]
-            pub fn is_empty(&self) -> bool {
-                self.items.is_empty()
-            }
-
-            /// All items concatenated in bucket order `0..K`.
-            #[inline]
-            pub fn items(&self) -> &[T] {
-                self.items.as_slice()
-            }
-
-            /// Mutable view of all items concatenated in bucket order `0..K`.
-            #[inline]
-            pub fn items_mut($($attr)* &mut self) -> &mut [T] {
-                self.items.as_mut_slice()
-            }
-
-            /// Exclusive `u32` end offsets of each bucket in [`Self::items`].
-            #[inline]
-            pub const fn ends(&self) -> &[u32; K] {
-                &self.ends
-            }
-
-            /// Zero-copy slice view of bucket `k`, or `None` if `k >= K`.
-            #[inline]
-            pub fn get(&self, k: usize) -> Option<&[T]> {
-                self.items.as_slice().get(bucket_range(&self.ends, k)?)
-            }
-
-            /// Mutable zero-copy slice view of bucket `k`, or `None` if `k >= K`.
-            #[inline]
-            pub fn get_mut($($attr)* &mut self, k: usize) -> Option<&mut [T]> {
-                let range = bucket_range(&self.ends, k)?;
-                self.items.as_mut_slice().get_mut(range)
-            }
-
-            /// Zero-copy O(1) slice view of bucket `k`.
-            ///
-            /// # Panics
-            ///
-            /// Panics if `k >= K`.
-            #[track_caller]
-            #[inline]
-            pub fn bucket(&self, k: usize) -> &[T] {
-                self.get(k).unwrap_or_else(|| out_of_bounds(concat!(stringify!($name), "::bucket"), k, K))
-            }
-
-            /// Mutable zero-copy O(1) slice view of bucket `k`.
-            ///
-            /// # Panics
-            ///
-            /// Panics if `k >= K`.
-            #[track_caller]
-            #[inline]
-            pub fn bucket_mut($($attr)* &mut self, k: usize) -> &mut [T] {
-                self.get_mut(k).unwrap_or_else(|| out_of_bounds(concat!(stringify!($name), "::bucket_mut"), k, K))
-            }
-
-            /// Number of items in bucket `k`.
-            #[track_caller]
-            #[inline]
-            pub fn bucket_len(&self, k: usize) -> usize {
-                self.get(k).unwrap_or_else(|| out_of_bounds(concat!(stringify!($name), "::bucket_len"), k, K)).len()
-            }
-
-            /// Iterates over all `K` bucket slices in order `0..K`.
-            #[inline]
-            pub fn iter_buckets(&self) -> BucketsIter<'_, T, K> {
-                BucketsIter { items: self.items.as_slice(), ends: &self.ends, front: 0, back: K }
-            }
-
-            /// Drops all items and zeroes all bucket ends while keeping the backing allocation.
-            pub fn clear(&mut self) {
-                self.ends = [0; K];
-                self.items.clear();
-            }
-        }
-
-        impl<T: fmt::Debug, const K: usize> fmt::Debug for $name<'_, T, K> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_list().entries(self.iter_buckets()).finish()
-            }
-        }
-
-        impl<T: PartialEq, const K: usize> PartialEq<$name<'_, T, K>> for $name<'_, T, K> {
-            #[inline]
-            fn eq(&self, other: &$name<'_, T, K>) -> bool {
-                self.ends == other.ends && self.items.as_slice() == other.items.as_slice()
-            }
-        }
-
-        impl<T: Eq, const K: usize> Eq for $name<'_, T, K> {}
-    };
-}
-
-bucket_views!(UnmanagedBuckets, UnmanagedVecIdx, 'id, #[blaze::consumes]);
-bucket_views!(FrameBuckets, FrameVecIdx, 'a,);
-
-impl<'id, T, const K: usize> UnmanagedBuckets<'id, T, K> {
-    /// Builds `UnmanagedBuckets` in **1 allocation** from a slice of `(bucket, item)` pairs
-    /// (two passes: count then scatter, preserving per-bucket order).
-    ///
-    /// # Panics
-    ///
-    /// Panics if any pair names `bucket >= K`.
-    #[track_caller]
-    pub fn try_from_tagged_slice_in<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-        pairs: &[(usize, T)],
-    ) -> Result<Self, AllocFailure>
-    where
-        T: Clone,
-    {
-        let mut counts = BucketCounts::<K>::new();
-        for &(bucket, _) in pairs {
-            counts.try_inc(bucket)?;
-        }
-        let mut writer = counts.try_begin_unmanaged::<T, A>(alloc)?;
-        // Guard `writer` so a panicking `T::clone` cleans up already-written slots and frees the slab.
-        let mut guard = crate::brand::LinearGuard::new(writer, |w| w.abort(alloc));
-        for (bucket, item) in pairs {
-            let cloned = item.clone();
-            guard.push(*bucket, cloned);
-        }
-        writer = crate::brand::LinearGuard::dismiss(guard);
-        Ok(writer.finish(alloc))
-    }
-
-    /// [`UnmanagedBuckets::try_from_tagged_slice_in`], panicking with [`AllocFailure`] on OOM.
-    #[track_caller]
-    pub fn from_tagged_slice_in<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-        pairs: &[(usize, T)],
-    ) -> Self
-    where
-        T: Clone,
-    {
-        match Self::try_from_tagged_slice_in(alloc, pairs) {
-            Ok(buckets) => buckets,
-            Err(failure) => fail_in(failure, alloc.alloc()),
-        }
-    }
-
-    /// Tears down nested linear/unmanaged elements via `f(elem, alloc)` and zeroes all bucket
-    /// ends while keeping the backing allocation.
-    pub fn clear_elements_with<A: Allocator>(
-        #[blaze::consumes] &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        f: impl FnMut(T, &BrandedAlloc<'id, A>),
-    ) {
-        self.ends = [0; K];
-        self.items.clear_elements_with(alloc, f);
-    }
-
-    /// Consumes the buckets, dropping all elements and freeing the single backing slab in `alloc`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.items.free(alloc);
-    }
-
-    /// Consumes the buckets, tearing down nested linear/unmanaged elements via
-    /// [`DropWith::drop_with`] and freeing the single backing slab in `alloc`.
-    #[inline]
-    #[blaze::consumes]
-    pub fn free_elements_with<'a, A: Allocator>(self, alloc: &'a BrandedAlloc<'id, A>)
-    where
-        T: DropWith<&'a BrandedAlloc<'id, A>>,
-    {
-        self.items.free_elements_with(alloc);
-    }
-}
-
-impl<'a, 'id, T, const K: usize, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for UnmanagedBuckets<'id, T, K>
-{
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
-
-impl<'a, T, const K: usize> FrameBuckets<'a, T, K> {
-    /// Builds `FrameBuckets` in **1 allocation** from a slice of `(bucket, item)` pairs.
-    #[track_caller]
-    pub fn try_from_tagged_slice_in<A: Allocator>(
-        arena: &BrandedBump<'a, A>,
-        pairs: &[(usize, T)],
-    ) -> Result<Self, AllocFailure>
-    where
-        T: Clone,
-    {
-        let mut counts = BucketCounts::<K>::new();
-        for &(bucket, _) in pairs {
-            counts.try_inc(bucket)?;
-        }
-        let mut writer = counts.try_begin_frame::<T, A>(arena)?;
-        for (bucket, item) in pairs {
-            writer.push(*bucket, item.clone());
-        }
-        Ok(writer.finish())
-    }
-
-    /// [`FrameBuckets::try_from_tagged_slice_in`], panicking with [`AllocFailure`], naming the arena.
-    #[track_caller]
-    pub fn from_tagged_slice_in<A: Allocator>(
-        arena: &BrandedBump<'a, A>,
-        pairs: &[(usize, T)],
-    ) -> Self
-    where
-        T: Clone,
-    {
-        match Self::try_from_tagged_slice_in(arena, pairs) {
-            Ok(buckets) => buckets,
-            Err(failure) => fail_in(failure, arena.inner()),
-        }
-    }
-}
-
-impl<T, const K: usize> Default for FrameBuckets<'_, T, K> {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<UnmanagedBuckets<'_, u64, 4>>() == 32);
-    assert!(size_of::<Option<UnmanagedBuckets<'_, u64, 4>>>() == 32);
-    assert!(size_of::<UnmanagedBuckets<'_, u64, 7>>() == 48);
-    assert!(size_of::<Option<UnmanagedBuckets<'_, u64, 7>>>() == 48);
-    assert!(size_of::<FrameBuckets<'_, u64, 4>>() == 32);
-    assert!(size_of::<Option<FrameBuckets<'_, u64, 4>>>() == 32);
-    assert!(size_of::<FrameBuckets<'_, u64, 7>>() == 48);
-    assert!(size_of::<Option<FrameBuckets<'_, u64, 7>>>() == 48);
+    use core::mem::size_of;
+
+    assert!(size_of::<Buckets<u64, 4>>() == 32);
+    assert!(size_of::<Option<Buckets<u64, 4>>>() == 32);
+    assert!(size_of::<Buckets<u64, 7>>() == 48);
+    assert!(size_of::<Option<Buckets<u64, 7>>>() == 48);
 };
+
+#[cfg(test)]
+#[test]
+fn builder_grows_across_scratch_arenas() {
+    use crate::{Arena, Inline, testing::CountingBump};
+
+    let a = Inline::<1024>::new();
+    let b = Inline::<1024>::new();
+    let first = Erased::new(CountingBump::new(&a));
+    let second = Erased::new(CountingBump::new(&b));
+    let left = Arena::of_frame(&first);
+    let right = Arena::of_frame(&second);
+    let mut builder = BucketBuilder::<u32, 2>::with_capacity_in(&left, 1);
+    builder.push(&left, 1, 10);
+    builder.push(&right, 0, 20);
+    builder.push(&left, 1, 30);
+    let buckets = with alloc = right.alloc() { builder.finish() };
+    assert_eq!(buckets.as_slice(), &[20, 10, 30]);
+    buckets.drop_with(right);
+    for arena in [first.inner(), second.inner()] {
+        assert_eq!((arena.frees(), arena.grows(), arena.shrinks()), (0, 0, 0));
+    }
+}
