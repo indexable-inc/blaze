@@ -98,13 +98,10 @@ impl<'io> LeasedBuf<'io> {
         ReturnBuf { lease: self }
     }
 
-    /// Consumes this lease when returning it to its originating [`BufferRing`],
-    /// yielding its `(ring_id, group, buf_id)` coordinates.
+    /// Discharge a completed return or a terminal rejection.
     #[blaze::consumes]
     #[inline]
-    fn into_parts(self) -> (u32, RingGroupId, RingBufId) {
-        (self.ring_id, self.group, self.buf_id)
-    }
+    fn finish_return(self) {}
 
     #[cfg(test)]
     #[inline]
@@ -338,11 +335,23 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
         Err(LeaseError::InconsistentSlots)
     }
 
-    /// Returns a leased Rx buffer to the ring, consuming the linear [`ReturnBuf`] request.
+    /// Return to a known owner. Errors consume the request too. Use
+    /// [`Self::try_release`] when dispatching between rings sharing a brand.
     #[blaze::consumes]
     #[inline]
     pub fn release(&mut self, req: ReturnBuf<'io>) -> Result<(), LeaseError> {
         self.release_with(req, NoPlant)
+    }
+
+    /// Preserve a rejected return so the caller can still drain its owner.
+    /// Neither the slot nor the outstanding count changes on error.
+    #[blaze::consumes]
+    pub fn try_release(&mut self, req: ReturnBuf<'io>) -> Result<(), (ReturnBuf<'io>, LeaseError)> {
+        if let Err(error) = self.release_slot(&req.lease, NoPlant) {
+            return Err((req, error));
+        }
+        req.into_lease().finish_return();
+        Ok(())
     }
 
     /// Returns a leased Rx buffer through the [`Planted`] seam for planted-bug controls.
@@ -352,8 +361,18 @@ impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
         req: ReturnBuf<'io>,
         plant: P,
     ) -> Result<(), LeaseError> {
-        let (ring_id, group, buf_id) = req.into_lease().into_parts();
-        if ring_id != self.ring_id || group != self.group || buf_id.0 >= self.count {
+        let result = self.release_slot(&req.lease, plant);
+        req.into_lease().finish_return();
+        result
+    }
+
+    fn release_slot<P: Planted<LeasePlant>>(
+        &mut self,
+        lease: &LeasedBuf<'io>,
+        plant: P,
+    ) -> Result<(), LeaseError> {
+        let buf_id = lease.buf_id;
+        if lease.ring_id != self.ring_id || lease.group != self.group || buf_id.0 >= self.count {
             return Err(LeaseError::InvalidBufId { buf_id });
         }
         let idx = usize::from(buf_id.0);

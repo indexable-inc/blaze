@@ -33,7 +33,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -51,6 +51,11 @@ use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
 use blaze_toolchain::side::{SideTriple, TargetSide, cut_triples};
 use blaze_toolchain::ToolchainView;
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
+
+#[path = "../regular.rs"]
+mod regular;
+#[path = "../staging.rs"]
+mod staging;
 
 const SCRIPT: &str = "toolchain_cut";
 const TREE_LIMITS: PackLimits = PackLimits { most_files: 200_000, most_bytes: 1 << 30, most_path: 4096 };
@@ -152,11 +157,23 @@ fn optional<T>(path: &Path, result: io::Result<T>) -> Option<T> {
     }
 }
 
-/// Bound both the reported size and reads from a growing cache file.
-fn read_limited(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let file = optional(path, fs::File::open(path))?;
-    let meta = file.metadata().unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    if !meta.is_file() || meta.len() > limit {
+fn open_input(path: &Path) -> Option<(fs::File, fs::Metadata)> {
+    let expected = optional(path, fs::symlink_metadata(path))?;
+    let file = regular::open_regular(path, &expected).unwrap_or_else(|e| fail(&e));
+    Some((file, expected))
+}
+
+fn finish_read(path: &Path, expected: &fs::Metadata) {
+    let current = fs::symlink_metadata(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+    if !regular::same_file(expected, &current) {
+        fail(&format!("{}: file changed during read", path.display()));
+    }
+}
+
+/// Take length and executable bits from the file verified against the open handle.
+fn read_limited(path: &Path, limit: u64) -> Option<(Vec<u8>, fs::Metadata)> {
+    let (file, meta) = open_input(path)?;
+    if meta.len() > limit {
         fail(&format!("{}: expected a regular file of at most {limit} bytes", path.display()));
     }
     let mut bytes = Vec::new();
@@ -166,7 +183,21 @@ fn read_limited(path: &Path, limit: u64) -> Option<Vec<u8>> {
     if actual != meta.len() {
         fail(&format!("{}: file length changed during read", path.display()));
     }
-    Some(bytes)
+    finish_read(path, &meta);
+    Some((bytes, meta))
+}
+
+fn required_bytes(path: &Path, limit: u64) -> Vec<u8> {
+    read_limited(path, limit).unwrap_or_else(|| fail(&format!("{}: missing file", path.display()))).0
+}
+
+fn read_text(path: &Path) -> Option<String> {
+    let (bytes, _) = read_limited(path, TREE_LIMITS.most_bytes)?;
+    Some(String::from_utf8(bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display()))))
+}
+
+fn required_text(path: &Path) -> String {
+    read_text(path).unwrap_or_else(|| fail(&format!("{}: missing file", path.display())))
 }
 
 /// The caller chooses the parent directory. Reject a redirected root even
@@ -223,7 +254,7 @@ impl Files<'_> {
         match self {
             Files::Disk(anchor) => {
                 let file = under(anchor, path);
-                optional(&file, fs::read_to_string(&file))
+                read_text(&file)
             }
             Files::Pack(view) => {
                 let file = view.read(path, Kept(Tag::Store))
@@ -299,7 +330,7 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
     let mut found = None;
     for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
         let path = under(tree, rel);
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let text = required_text(&path);
         let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         if let Some(target) = data.get("targets").and_then(|t| t.get(triple)) {
             found = Some((path, target.clone()));
@@ -349,7 +380,7 @@ fn recorded_targets(tree: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
         let path = under(tree, rel);
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let text = required_text(&path);
         let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         let Some(targets) = data.get("targets").and_then(|t| t.as_map()) else {
             fail(&format!("{}: no `targets` object", path.display()))
@@ -382,7 +413,7 @@ struct Side {
 
 fn side(origin: Origin, dir: &Path, alloc: Alloc<'static>) -> Side {
     let path = under(dir, "Cargo.lock");
-    let bytes: &'static [u8] = std::fs::read(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display()))).leak();
+    let bytes: &'static [u8] = required_bytes(&path, TREE_LIMITS.most_bytes).leak();
     let lock: &'static Lock<'static> = match Lock::read(bytes, alloc) {
         Ok(lock) => Box::leak(Box::new(lock)),
         Err(e) => fail(&format!("{}: {e}", path.display())),
@@ -398,6 +429,17 @@ fn registry_components(name: &str, version: &str) -> bool {
         && !version.is_empty() && version.bytes().all(|b| ordinary(b) || matches!(b, b'.' | b'+'))
 }
 
+/// Allow the three HTTP status digits and probe one byte beyond the limit.
+fn read_response(input: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+    let cap = limit.checked_add(4).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid response limit"))?;
+    let mut bytes = Vec::new();
+    input.take(cap).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))? == cap {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized curl response"));
+    }
+    Ok(bytes)
+}
+
 /// Keep curl away from the filesystem. A failed attempt cannot leave a partial
 /// cache file. Only publish the SHA-256 checked archive in `answer`.
 fn fetch_crate(what: &str, name: &str, version: &str) -> Vec<u8> {
@@ -408,34 +450,41 @@ fn fetch_crate(what: &str, name: &str, version: &str) -> Vec<u8> {
         .args(["-q", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
                "-fsSL", "--max-time", "60", "--max-filesize", &limit,
                "--write-out", "%{http_code}", "--", &url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit());
     // A pipe cannot rewind partial responses between curl retries.
     let mut delays = [1u64, 2, 4].into_iter();
     let mut output = loop {
-        let attempt = command.output().unwrap_or_else(|e| fail(&format!("{what}: running curl for {url}: {e}")));
-        if attempt.status.success() {
+        let mut child = command.spawn().unwrap_or_else(|e| fail(&format!("{what}: running curl for {url}: {e}")));
+        // Drop the read end and reap before reporting any pipe or size error.
+        let response = child.stdout.take().ok_or_else(|| io::Error::other("missing curl stdout"))
+            .and_then(|stdout| read_response(stdout, blaze_fetch::Limits::REAL.crate_most));
+        let status = child.wait().unwrap_or_else(|e| fail(&format!("{what}: waiting for curl for {url}: {e}")));
+        let attempt = response.unwrap_or_else(|e| fail(&format!("{what}: reading curl for {url}: {e}")));
+        if status.success() {
             break attempt;
         }
-        let http = match attempt.stdout.last_chunk::<3>() {
+        let http = match attempt.last_chunk::<3>() {
             Some(code) if code.iter().all(u8::is_ascii_digit) => std::str::from_utf8(code).unwrap_or_else(|e| fail(&format!("{what}: curl {url}: invalid HTTP status: {e}"))),
-            Some(_) => fail(&format!("{what}: curl {url} exited with {} and an invalid HTTP status", attempt.status)),
+            Some(_) => fail(&format!("{what}: curl {url} exited with {status} and an invalid HTTP status")),
             None => "unknown",
         };
-        let transient = match attempt.status.code() {
+        let transient = match status.code() {
             Some(22) => matches!(http, "408" | "429" | "500" | "502" | "503" | "504"),
             Some(6 | 7 | 18 | 28 | 52 | 55 | 56 | 92) => true,
             Some(_) | None => false,
         };
         let Some(delay) = delays.next().filter(|_| transient) else {
-            fail(&format!("{what}: curl {url} exited with {} (HTTP {http})", attempt.status));
+            fail(&format!("{what}: curl {url} exited with {status} (HTTP {http})"));
         };
         drop(attempt);
         std::thread::sleep(std::time::Duration::from_secs(delay));
     };
     // curl --fail still accepts a redirect without a Location. A complete
     // static.crates.io archive request must end in HTTP 200.
-    let Some(archive) = output.stdout.strip_suffix(b"200") else {
-        let digits = output.stdout.last_chunk::<3>().unwrap_or_else(|| fail(&format!("{what}: curl returned no HTTP status")));
+    let Some(archive) = output.strip_suffix(b"200") else {
+        let digits = output.last_chunk::<3>().unwrap_or_else(|| fail(&format!("{what}: curl returned no HTTP status")));
         if !digits.iter().all(u8::is_ascii_digit) {
             fail(&format!("{what}: curl {url}: invalid HTTP status"));
         }
@@ -447,8 +496,8 @@ fn fetch_crate(what: &str, name: &str, version: &str) -> Vec<u8> {
     if bytes == 0 || bytes > blaze_fetch::Limits::REAL.crate_most {
         fail(&format!("{what}: curl {url}: invalid archive length {length} (limit {limit})"));
     }
-    output.stdout.truncate(length);
-    output.stdout
+    output.truncate(length);
+    output
 }
 
 /// The package a need names: a vendored copy under `library/vendor`, or a registry crate's
@@ -473,7 +522,7 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
             let source_id = SourceId::Crate { name, version: &version, sha256 };
             let cached = || source.sources.and_then(|sources| {
                 let path = under(sources, &format!("{:x}", source_id.key()));
-                read_limited(&path, UnpackLimits::REAL.pack.most_bytes).map(|bytes| (path, bytes))
+                read_limited(&path, UnpackLimits::REAL.pack.most_bytes).map(|(bytes, _)| (path, bytes))
             });
             // Use the same verified snapshot for every target in this cut.
             let (pack, view): (&'static [u8], PackView<'static>) = if let Some(&pack) = side.packs.get(&id) {
@@ -506,7 +555,7 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
                 let cached = read_limited(&file, blaze_fetch::Limits::REAL.crate_most);
                 let publish = cached.is_none() && source.cache_downloads;
                 let archive = match cached {
-                    Some(bytes) => bytes,
+                    Some((bytes, _)) => bytes,
                     None if source.fetch && p.source.is_crates_io() => fetch_crate(&what, name, &version),
                     None if source.fetch => fail(&format!("{what}: cannot download an alternate registry crate from crates.io")),
                     None => fail(&format!("{what}: {} not found and fetch disabled", file.display())),
@@ -518,7 +567,7 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
                 let (pack, _) = unpack::crate_record(name, &version, sha256, &archive, &UnpackLimits::REAL, alloc)
                     .unwrap_or_else(|e| fail(&format!("{what}: {}", blaze_text::Shown(&e))));
                 if publish {
-                    fs::create_dir_all(registry).unwrap_or_else(|e| fail(&format!("{}: {e}", registry.display())));
+                    staging::create_dir_all(registry).unwrap_or_else(|e| fail(&e));
                     publish_file(&file, &archive, false);
                 }
                 let pack: &'static [u8] = pack.leak_static();
@@ -552,7 +601,7 @@ fn package_folder(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
     while let Some(dir) = stack.pop() {
         let at = under(root, &dir);
         let manifest = under(&at, "Cargo.toml");
-        if let Some(text) = optional(&manifest, fs::read_to_string(&manifest)) {
+        if let Some(text) = read_text(&manifest) {
             let matches_name = blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, alloc, |doc| {
                 doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) == Some(name)
             }).unwrap_or_else(|e| fail(&format!("{}: {}", manifest.display(), e.display(&text))));
@@ -580,7 +629,7 @@ fn package_folder(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
 /// The folder (relative to `root`) a `[patch.<source>]` table of `root/Cargo.toml` gives `name`.
 fn patched(root: &Path, name: &str, alloc: Alloc<'_>) -> Option<String> {
     let path = under(root, "Cargo.toml");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+    let text = required_text(&path);
     let found = blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, alloc, |doc| {
         let patches = doc.root().get("patch")?;
         patches.children().find_map(|source| source.get(name)?.get("path")?.as_str().map(str::to_string))
@@ -672,34 +721,50 @@ fn is_executable(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Publish complete bytes in a single same-directory rename. Exclusive creation
-/// refuses even a dangling symlink at the temporary name. Clean up before fail()
-/// because script failures exit the process without running destructors.
+/// Match exact bytes, including EOF, without allocating another pack-sized buffer.
+fn verify_bytes(input: impl Read, mut expected: &[u8]) -> io::Result<()> {
+    let mut reader = io::BufReader::new(input);
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return if expected.is_empty() {
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated file"))
+            };
+        }
+        expected = expected.strip_prefix(chunk)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file differs from verified bytes"))?;
+        let consumed = chunk.len();
+        reader.consume(consumed);
+    }
+}
+
+fn verify_existing(path: &Path, bytes: &[u8]) -> Option<fs::Metadata> {
+    let (file, meta) = open_input(path)?;
+    verify_bytes(file, bytes).unwrap_or_else(|e| fail(&format!("{}: shelf verification: {e}", path.display())));
+    finish_read(path, &meta);
+    Some(meta)
+}
+
+/// Keep script failure (process exit) outside the staging guard's lifetime.
 fn publish_file(path: &Path, bytes: &[u8], executable: bool) {
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_else(|e| fail(&format!("{}: temporary file timestamp: {e}", path.display())));
-    let temporary = path.with_file_name(format!(".toolchain-cut.{}.{}.tmp", std::process::id(), stamp.as_nanos()));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
-        .unwrap_or_else(|e| fail(&format!("creating {} for {}: {e}", temporary.display(), path.display())));
-    let result = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
+    staging::stage(path, |file| {
+        let context = |e: io::Error| format!("staging {}: {e}", path.display());
+        file.write_all(bytes).map_err(context)?;
+        file.rewind().map_err(context)?;
+        verify_bytes(&mut *file, bytes).map_err(context)?;
         #[cfg(unix)]
         if executable {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+            file.set_permissions(fs::Permissions::from_mode(0o755)).map_err(context)?;
         }
         #[cfg(not(unix))]
         let _ = executable;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if let Err(e) = result {
-        if let Err(cleanup) = fs::remove_file(&temporary) {
-            fail(&format!("publishing {}: {e}; removing {}: {cleanup}", path.display(), temporary.display()));
-        }
-        fail(&format!("publishing {}: {e}", path.display()));
-    }
+        Ok(())
+    })
+    .and_then(|file| file.publish())
+    .unwrap_or_else(|e| fail(&e));
 }
 
 /// Strips a single trailing `\r\n` or `\n` from `crates/blaze-toolchain/PINNED`.
@@ -734,8 +799,7 @@ fn walk(top: &Path, package: &str, out: &mut Vec<(String, Vec<u8>, Mode)>) {
                 let target = target.to_str().unwrap_or_else(|| fail(&format!("{path}: non-UTF-8 symlink target")));
                 out.push((path, target.as_bytes().to_vec(), Mode::Link));
             } else if kind.is_file() {
-                let bytes = read_limited(&entry.path(), TREE_LIMITS.most_bytes).unwrap_or_else(|| fail(&format!("{path}: file disappeared during walk")));
-                let meta = entry.metadata().unwrap_or_else(|e| fail(&format!("{}: {e}", entry.path().display())));
+                let (bytes, meta) = read_limited(&entry.path(), TREE_LIMITS.most_bytes).unwrap_or_else(|| fail(&format!("{path}: file disappeared during walk")));
                 let exec = is_executable(&meta);
                 out.push((path, bytes, if exec { Mode::Exec } else { Mode::File }));
             } else {
@@ -775,7 +839,7 @@ fn crate_files(top: &Path, dir: &str) -> Vec<(String, Vec<u8>, Mode)> {
             }
             // Textual matches include examples and cfg-disabled includes.
             let path = under(top, &single);
-            let Some(bytes) = read_limited(&path, TREE_LIMITS.most_bytes) else { continue };
+            let Some((bytes, _)) = read_limited(&path, TREE_LIMITS.most_bytes) else { continue };
             files.insert(single.clone(), (bytes, Mode::File));
             fresh.push(single);
         }
@@ -862,8 +926,11 @@ fn reaches(text: &str) -> Vec<(bool, &str)> {
 fn verify_vendor(dir: &str, pin: &Checksum<'_>, files: &[(String, Vec<u8>, Mode)]) {
     let Checksum::Sha256(pin) = pin else { fail(&format!("{dir}: no registry checksum in Cargo.lock")) };
     let inventory = format!("{dir}/.cargo-checksum.json");
-    let (_, bytes, _) = files.iter().find(|(path, _, _)| path == &inventory)
+    let (_, bytes, kind) = files.iter().find(|(path, _, _)| path == &inventory)
         .unwrap_or_else(|| fail(&format!("{inventory}: missing vendor inventory")));
+    if !matches!(kind, Mode::File | Mode::Exec) {
+        fail(&format!("{inventory}: expected a regular inventory file"));
+    }
     let text = std::str::from_utf8(bytes).unwrap_or_else(|e| fail(&format!("{inventory}: {e}")));
     let data = blaze_script::json::parse(text).unwrap_or_else(|e| fail(&format!("{inventory}: {e}")));
     if data.get("package").and_then(blaze_script::Value::as_str) != Some(pin.as_str()) {
@@ -1023,10 +1090,7 @@ fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTree
 fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
     let name = blaze_hex::Hex(digest);
     let path = under(shelf, &name.to_string());
-    if let Some(there) = optional(&path, fs::read(&path)) {
-        if there != bytes {
-            fail(&format!("{}: a file under this digest holds other bytes; remove it", path.display()));
-        }
+    if verify_existing(&path, bytes).is_some() {
         return false;
     }
     publish_file(&path, bytes, false);
@@ -1039,7 +1103,7 @@ fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
 /// must have. Written to a temporary name and renamed; a helper already there is compared.
 fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) -> String {
     let json = |path: &Path| -> blaze_script::Value {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let text = required_text(path);
         blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
     };
     let marker = under(prefix, "blaze-llvm.json");
@@ -1057,26 +1121,24 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) -> String {
         ))
     };
     let from = under(prefix, member);
-    let bytes = std::fs::read(&from).unwrap_or_else(|e| fail(&format!("{}: {e}", from.display())));
+    let bytes = required_bytes(&from, TREE_LIMITS.most_bytes);
     let got = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
     if got.as_str() != want {
         fail(&format!("{}: sha256 {got}, {} pins {want} for {target}", from.display(), pin_path.display()));
     }
     let dir = under(shelf, &format!("cfront/{want}"));
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
+    staging::create_dir_all(&dir).unwrap_or_else(|e| fail(&e));
     let path = under(&dir, "blaze-cfront");
-    if let Some(there) = optional(&path, fs::read(&path)) {
-        if there != bytes {
-            fail(&format!("{}: a helper under this digest holds other bytes; remove it", path.display()));
-        }
+    if let Some(meta) = verify_existing(&path, &bytes) {
         #[cfg(unix)]
         let usable = {
             use std::os::unix::fs::PermissionsExt;
-            fs::metadata(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display()))).permissions().mode() & 0o7777 == 0o755
+            meta.permissions().mode() & 0o7777 == 0o755
         };
         #[cfg(not(unix))]
-        let usable = true;
+        let usable = meta.is_file();
         if usable {
+            staging::sync_dir(&dir).unwrap_or_else(|e| fail(&e));
             return format!("{} (already there)", path.display());
         }
     }
@@ -1155,7 +1217,7 @@ fn main() {
                 let view = PackView::open_verified(pack).unwrap_or_else(|e| fail(&format!("{}: {}", row.5, blaze_text::Shown(&e))));
                 let manifest = Files::Pack(view).read("Cargo.toml").unwrap_or_else(|| fail(&format!("{}: shared pack has no Cargo.toml", row.5)));
                 let path = under(&library.dir, &format!("{}/Cargo.toml", row.5));
-                if fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display()))) != manifest {
+                if required_text(&path) != manifest {
                     fail(&format!("{}: vendored manifest differs from shared registry pack", path.display()));
                 }
                 row.5.clear();
@@ -1356,7 +1418,7 @@ fn main() {
 
     let pinned_path = under(&tree, "crates/blaze-toolchain/PINNED");
     if args.check {
-        let pinned = std::fs::read(&pinned_path).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
+        let pinned = required_bytes(&pinned_path, 66);
         // The pin file is the 64 digits and an optional LF or CRLF newline.
         let pin = blaze_hex::decode_lower_array::<32>(strip_pin_newline(&pinned))
             .unwrap_or_else(|e| fail(&format!("{}: invalid toolchain pin: {e}", pinned_path.display())));
@@ -1367,7 +1429,7 @@ fn main() {
         return;
     }
     let shelf = directory_root(&args.shelf);
-    std::fs::create_dir_all(&shelf).unwrap_or_else(|e| fail(&format!("{}: {e}", shelf.display())));
+    staging::create_dir_all(&shelf).unwrap_or_else(|e| fail(&e));
     let mut written = 0usize;
     for (digest, pack) in &packs {
         if place(&shelf, digest, pack) {
@@ -1376,6 +1438,10 @@ fn main() {
     }
     let cfront = (!args.cfront.is_empty()).then(|| place_cfront(&tree, &shelf, &directory_root(&args.cfront)));
     let existing = packs.len().checked_sub(written).unwrap_or_else(|| fail("inconsistent shelf file count"));
+    // A retry may reuse files whose rename succeeded but directory sync failed.
+    if written == 0 {
+        staging::sync_dir(&shelf).unwrap_or_else(|e| fail(&e));
+    }
     let added = place(&shelf, &id.0, manifest);
     written = written.checked_add(usize::from(added)).unwrap_or_else(|| fail("shelf file count exceeds usize"));
     let existing = existing.checked_add(usize::from(!added)).unwrap_or_else(|| fail("shelf file count exceeds usize"));
@@ -1392,6 +1458,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curl_limit_includes_only_three_status_digits() -> io::Result<()> {
+        assert_eq!(read_response(b"abc200".as_slice(), 3)?.as_slice(), b"abc200".as_slice());
+        assert!(read_response(b"abcd200".as_slice(), 3).is_err());
+        assert!(read_response(b"".as_slice(), u64::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shelf_bytes_require_exact_contents_and_eof() -> io::Result<()> {
+        let bytes = vec![42u8; 65_537];
+        verify_bytes(bytes.as_slice(), &bytes)?;
+        verify_bytes(b"".as_slice(), b"")?;
+        assert!(verify_bytes(b"pa".as_slice(), b"pack").is_err());
+        assert!(verify_bytes(b"pack!".as_slice(), b"pack").is_err());
+        assert!(verify_bytes(b"pAck".as_slice(), b"pack").is_err());
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

@@ -3,7 +3,7 @@
   "edition_2026_11_ready": true,
   "edition_2026_11_blockers": [],
   "status": "dirty",
-  "lane": "H438",
+  "lane": "H487",
   "wave": 4,
   "last_pr": 3971,
   "fixed": [
@@ -169,6 +169,20 @@
         "crates/blaze-machine/src/tests/task_frame.rs",
         "crates/blaze-machine/src/tests/terminals.rs"
       ]
+    },
+    {
+      "lane": "H487",
+      "severity": "P1",
+      "summary": "Prevent invalid checkpoint restore, non-replayable live answers, false clean hibernation and lost cross-ring returns.",
+      "mechanism": "Validate checkpoint framing and canonical codec round trips before replacement or restore. Reserve the empty zero-ID marker for absence, invalidate mid-step checkpoints on answers and stops, and deliver the same owned answer live and on replay. Failed codecs leave a pending request. Validate the remaining suffix before replay hibernation. BufferRing::try_release returns rejected requests to the caller.",
+      "files": [
+        "crates/blaze-machine/src/durable/codec.rs",
+        "crates/blaze-machine/src/durable/handler.rs",
+        "crates/blaze-machine/src/durable/journal.rs",
+        "crates/blaze-machine/src/lease.rs",
+        "crates/blaze-machine/tests/journal_soundness.rs",
+        "crates/blaze-machine/tests/lease_soundness.rs"
+      ]
     }
   ],
   "open": [
@@ -192,6 +206,7 @@
     "durable.rs, myhill_nerode.rs (with independent proof verifier in verify.rs), and tests.rs decomposed cleanly in H122 (#3971), with H209 tightening durable replay/checkpoint/hibernation, Buchi witness validation, Lean keyword escaping, and Script/drive edge cases; crates/blaze-machine/src/race.rs remains strictly untouched for HC12.",
     "H338 reviewed all 14 in-scope production modules without compilation. Public declarations and tests are unchanged. Infallible TaskFrame methods retain DMA preconditions and one live-pair invariant panic. The HC12 race.rs exclusion remains open.",
     "H367 found no legacy allocator-storing vectors in scope and preserved all public signatures. The remaining class_members push emits at most one item per input with the same capacity bound. Static review only. No builds or tests ran, and race.rs remained excluded.",
-    "H438 static audit found edition_2026_11_ready=true. The read-only review of race.rs confirmed that cancel_all returns a tuple of cancellation receipts. Dev features enable std only in dependencies. No builds or tests ran."
+    "H438 static audit found edition_2026_11_ready=true. The read-only review of race.rs confirmed that cancel_all returns a tuple of cancellation receipts. Dev features enable std only in dependencies. No builds or tests ran.",
+    "H487 static review preserved the v1 journal layout and existing public signatures. Ten public integration tests cover journal framing, codec failures, checkpoint validity, replay, fuel and cancellation, lease routing and DMA abandonment. Buffer leases use linear tokens and ring identity without clock-based expiry. Legacy release and discard still consume rejected requests. The existing let-chain in excluded race.rs remains. No builds or tests ran."
   ]
 }

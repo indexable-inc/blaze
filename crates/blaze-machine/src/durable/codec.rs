@@ -1,6 +1,17 @@
 //! Fixed-buffer serialization, canonical CBOR primitives and SHA-256.
 
-use super::DurableError;
+use super::{DurableCodec, DurableError};
+
+/// Require the owned codec to reproduce the bytes before committing or using them.
+pub(super) fn decode_canonical<A: DurableCodec, const P: usize>(bytes: &[u8]) -> Result<A, DurableError> {
+    let value = A::decode_durable(bytes)?;
+    let mut buf = [0; P];
+    let len = value.encode_durable(&mut buf)?;
+    if encoded(&buf, len)? != bytes {
+        return Err(DurableError::CodecDecode { why: "noncanonical durable payload" });
+    }
+    Ok(value)
+}
 
 pub(super) fn encoded(buf: &[u8], len: usize) -> Result<&[u8], DurableError> {
     buf.get(..len).ok_or(DurableError::PayloadTooLarge { actual: len, cap: buf.len() })
