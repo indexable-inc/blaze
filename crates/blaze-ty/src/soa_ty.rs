@@ -22,7 +22,8 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_int::Cast;
-use blaze_own::{Erased, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{AllocFailure, Erased};
 
 use crate::guarded::GuardedVec;
 
@@ -401,7 +402,7 @@ pub enum SoaLayoutError {
     InvalidSubByteBits { field_id: u16, bits: u8 },
     /// Total physical column count exceeded `u16::MAX`.
     TooManyColumns { count: usize },
-    /// Row stride byte sum overflowed `u64`.
+    /// A layout dimension or allocation size exceeded its representable range.
     LayoutOverflow,
     /// Caller's allocator refused memory while building the layout plan.
     AllocFailed,
@@ -434,13 +435,26 @@ impl fmt::Display for SoaLayoutError {
             Self::TooManyColumns { count } => {
                 write!(f, "Soa<T> physical column count {count} exceeds {}", u16::MAX)
             }
-            Self::LayoutOverflow => write!(f, "Soa<T> row stride overflowed u64"),
+            Self::LayoutOverflow => write!(f, "Soa<T> layout exceeds representable bounds"),
             Self::AllocFailed => write!(f, "allocator refused memory for SoaLayoutPlan"),
         }
     }
 }
 
 impl core::error::Error for SoaLayoutError {}
+
+impl SoaLayoutError {
+    fn allocation(cause: AllocFailure) -> Self {
+        match cause {
+            AllocFailure::CapacityOverflow { .. } => Self::LayoutOverflow,
+            AllocFailure::Refused { .. } => Self::AllocFailed,
+        }
+    }
+
+    fn overflow(_: core::num::TryFromIntError) -> Self {
+        Self::LayoutOverflow
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PendingCol {
@@ -471,9 +485,10 @@ impl PendingCol {
 /// `bool` bit-packing, and row-wise sub-byte numeric column packing (`u1`, `u2`, `u4`, `i4`, ...).
 #[derive(Debug)]
 pub struct SoaLayoutPlan<A: Allocator> {
-    places: Vec<ColumnPlace, A>,
-    by_id: Vec<(u16, usize), A>,
-    physical_cols: Vec<PhysicalCol, A>,
+    alloc: Erased<A>,
+    places: Vec<ColumnPlace>,
+    by_id: Vec<(u16, usize)>,
+    physical_cols: Vec<PhysicalCol>,
     bitpack_word: BitPackWord,
     direct_col_count: u16,
     bitpack_word_count: u16,
@@ -483,6 +498,16 @@ pub struct SoaLayoutPlan<A: Allocator> {
     row_stride: u64,
     slab_align: u32,
     any_needs_drop: bool,
+}
+
+impl<A: Allocator> Drop for SoaLayoutPlan<A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() {
+            self.places.clear_and_free();
+            self.physical_cols.clear_and_free();
+            self.by_id.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> SoaLayoutPlan<A> {
@@ -497,9 +522,27 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
         bitpack_word: BitPackWord,
         alloc: A,
     ) -> Result<Self, SoaLayoutError> {
+        // Own the buffers before the first allocation so every early return frees them.
+        let mut plan = Self {
+            alloc: Erased::new(alloc),
+            places: Vec::new(),
+            by_id: Vec::new(),
+            physical_cols: Vec::new(),
+            bitpack_word,
+            direct_col_count: 0,
+            bitpack_word_count: 0,
+            sub_byte_col_count: 0,
+            bool_field_count: 0,
+            zst_field_count: 0,
+            row_stride: 0,
+            slab_align: 1,
+            any_needs_drop: false,
+        };
+        let handle = plan.alloc.handle();
         // 1. Validate descriptors & detect duplicate field_ids without recursion or stops.
-        let mut by_id: Vec<(u16, usize), A> = Vec::try_with_capacity_in(fields.len(), alloc)
-            .map_err(|_| SoaLayoutError::AllocFailed)?;
+        with alloc = handle {
+            plan.by_id.try_reserve_exact(fields.len()).map_err(SoaLayoutError::allocation)?;
+        }
         for (i, fi) in fields.iter().enumerate() {
             if fi.bits_per_elem > 7 || (fi.bits_per_elem > 0 && fi.is_bool) {
                 return Err(SoaLayoutError::InvalidSubByteBits {
@@ -528,10 +571,12 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
                     bits: fi.bits_per_elem,
                 });
             }
-            by_id.try_push((fi.field_id, i)).map_err(|_| SoaLayoutError::AllocFailed)?;
+            with alloc = handle {
+                plan.by_id.try_push((fi.field_id, i)).map_err(|err| SoaLayoutError::allocation(err.why))?;
+            }
         }
-        by_id.as_mut_slice().sort_unstable();
-        for pair in by_id.as_slice().windows(2) {
+        plan.by_id.as_mut_slice().sort_unstable();
+        for pair in plan.by_id.as_slice().windows(2) {
             if let [(left, _), (right, _)] = pair {
                 if left == right {
                     return Err(SoaLayoutError::DuplicateFieldId { field_id: *left });
@@ -540,24 +585,14 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
         }
 
         // 2. Partition fields into Direct columns, BitPacked bools, SubBytePacked columns, and ZSTs.
-        let scratch = Erased::new(alloc);
-        let mut pending = GuardedVec::try_with_capacity_in(fields.len(), scratch.handle())
-            .map_err(|_| SoaLayoutError::AllocFailed)?;
+        let mut pending = GuardedVec::try_with_capacity_in(fields.len(), handle)
+            .map_err(SoaLayoutError::allocation)?;
         let bits_per_word = bitpack_word.bits_per_word();
-        let mut direct_count: u16 = 0;
-        let mut sub_byte_count: u16 = 0;
-        let mut bool_count: u16 = 0;
-        let mut zst_count: u16 = 0;
-        // Elided fields still use the slab base as their address at offset zero.
-        let mut slab_align: u32 = 1;
-        let mut any_needs_drop = false;
 
         for &f in fields {
-            if f.needs_drop {
-                any_needs_drop = true;
-            }
+            plan.any_needs_drop |= f.needs_drop;
             if f.is_bool {
-                bool_count = bool_count
+                plan.bool_field_count = plan.bool_field_count
                     .checked_add(1)
                     .ok_or(SoaLayoutError::TooManyColumns { count: fields.len() })?;
             } else if f.bits_per_elem > 0 {
@@ -571,13 +606,14 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
                             signed: f.signed,
                         },
                     })
-                    .map_err(|_| SoaLayoutError::AllocFailed)?;
-                sub_byte_count = sub_byte_count
+                    .map_err(|err| SoaLayoutError::allocation(err.why))?;
+                plan.sub_byte_col_count = plan.sub_byte_col_count
                     .checked_add(1)
                     .ok_or(SoaLayoutError::TooManyColumns { count: fields.len() })?;
             } else if f.size == 0 {
-                slab_align = slab_align.max(f.align);
-                zst_count = zst_count
+                // Elided fields still use the slab base as their address at offset zero.
+                plan.slab_align = plan.slab_align.max(f.align);
+                plan.zst_field_count = plan.zst_field_count
                     .checked_add(1)
                     .ok_or(SoaLayoutError::TooManyColumns { count: fields.len() })?;
             } else {
@@ -587,15 +623,16 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
                         elem_align: f.align,
                         kind: PhysicalColKind::Direct { field_id: f.field_id },
                     })
-                    .map_err(|_| SoaLayoutError::AllocFailed)?;
-                direct_count = direct_count
+                    .map_err(|err| SoaLayoutError::allocation(err.why))?;
+                plan.direct_col_count = plan.direct_col_count
                     .checked_add(1)
                     .ok_or(SoaLayoutError::TooManyColumns { count: fields.len() })?;
             }
         }
 
         let bpw_u16 = u16::from(bits_per_word);
-        let bitpack_word_count = if bool_count == 0 {
+        let bool_count = plan.bool_field_count;
+        plan.bitpack_word_count = if bool_count == 0 {
             0
         } else {
             let full = bool_count / bpw_u16;
@@ -603,18 +640,17 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
             if rem == 0 { full } else { full.saturating_add(1) }
         };
 
-        for word_idx in 0..bitpack_word_count {
+        for word_idx in 0..plan.bitpack_word_count {
             let remaining = bool_count.saturating_sub(word_idx.saturating_mul(bpw_u16));
             let bit_count_u16 = if remaining >= bpw_u16 { bpw_u16 } else { remaining };
-            let bit_count = u8::try_from(bit_count_u16)
-                .map_err(|_| SoaLayoutError::LayoutOverflow)?;
+            let bit_count = u8::try_from(bit_count_u16).map_err(SoaLayoutError::overflow)?;
             pending
                 .try_push(PendingCol {
                     elem_size: bitpack_word.byte_size(),
                     elem_align: bitpack_word.align(),
                     kind: PhysicalColKind::BitPackWord { word_idx, bit_count },
                 })
-                .map_err(|_| SoaLayoutError::AllocFailed)?;
+                .map_err(|err| SoaLayoutError::allocation(err.why))?;
         }
 
         if pending.len() > usize::from(u16::MAX) {
@@ -625,41 +661,43 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
         pending.as_mut_slice().sort_unstable_by(PendingCol::cmp_layout);
 
         // 4. Finalize physical columns, prefix byte sums, and slab alignment.
-        let mut physical_cols: Vec<PhysicalCol, A> =
-            Vec::try_with_capacity_in(pending.len(), alloc)
-                .map_err(|_| SoaLayoutError::AllocFailed)?;
-        let mut row_stride: u64 = 0;
+        with alloc = handle {
+            plan.physical_cols.try_reserve_exact(pending.len())
+                .map_err(SoaLayoutError::allocation)?;
+        }
 
         for (idx, col) in pending.as_slice().iter().enumerate() {
-            let col_idx = u16::try_from(idx)
-                .map_err(|_| SoaLayoutError::TooManyColumns { count: pending.len() })?;
-            if col.elem_align > slab_align {
-                slab_align = col.elem_align;
-            }
-            physical_cols
-                .try_push(PhysicalCol {
+            let Ok(col_idx) = u16::try_from(idx) else {
+                return Err(SoaLayoutError::TooManyColumns { count: pending.len() });
+            };
+            plan.slab_align = plan.slab_align.max(col.elem_align);
+            with alloc = handle {
+                plan.physical_cols.try_push(PhysicalCol {
                     col_idx,
                     elem_size: col.elem_size,
                     elem_align: col.elem_align,
-                    row_prefix: row_stride,
+                    row_prefix: plan.row_stride,
                     kind: col.kind,
                 })
-                .map_err(|_| SoaLayoutError::AllocFailed)?;
-            row_stride = row_stride
+                .map_err(|err| SoaLayoutError::allocation(err.why))?;
+            }
+            plan.row_stride = plan.row_stride
                 .checked_add(u64::from(col.elem_size))
                 .ok_or(SoaLayoutError::LayoutOverflow)?;
         }
 
         // 5. Build logical `ColumnPlace` table in declaration order pointing into final `col_idx`s.
-        let mut places: Vec<ColumnPlace, A> = Vec::try_with_capacity_in(fields.len(), alloc)
-            .map_err(|_| SoaLayoutError::AllocFailed)?;
+        with alloc = handle {
+            plan.places.try_reserve_exact(fields.len()).map_err(SoaLayoutError::allocation)?;
+        }
 
         // cmp_layout ignores element size and orders columns by (alignment, kind, id).
         let column = |elem_align, kind| {
             let key = PendingCol { elem_size: 0, elem_align, kind };
-            let idx = pending.as_slice().binary_search_by(|p| p.cmp_layout(&key))
-                .map_err(|_| SoaLayoutError::LayoutOverflow)?;
-            u16::try_from(idx).map_err(|_| SoaLayoutError::LayoutOverflow)
+            let Ok(idx) = pending.as_slice().binary_search_by(|p| p.cmp_layout(&key)) else {
+                return Err(SoaLayoutError::LayoutOverflow);
+            };
+            u16::try_from(idx).map_err(SoaLayoutError::overflow)
         };
         let mut next_bool = 0u16;
         for &f in fields {
@@ -667,7 +705,7 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
             let storage = if f.is_bool {
                 let word_idx = next_bool / bpw_u16;
                 let bit_idx = u8::try_from(next_bool % bpw_u16)
-                    .map_err(|_| SoaLayoutError::LayoutOverflow)?;
+                    .map_err(SoaLayoutError::overflow)?;
                 next_bool += 1; // bounded by the checked bool_count above
                 let word_col = column(bitpack_word.align(), PhysicalColKind::BitPackWord {
                     word_idx, bit_count: 0,
@@ -684,25 +722,14 @@ impl<A: Allocator + Copy> SoaLayoutPlan<A> {
                 let col_idx = column(f.align, PhysicalColKind::Direct { field_id })?;
                 SoaColStorage::Direct { col_idx, size: f.size, align: f.align }
             };
-            places
-                .try_push(ColumnPlace { field_id: f.field_id, storage })
-                .map_err(|_| SoaLayoutError::AllocFailed)?;
+            with alloc = handle {
+                plan.places.try_push(ColumnPlace { field_id, storage })
+                    .map_err(|err| SoaLayoutError::allocation(err.why))?;
+            }
         }
 
-        Ok(Self {
-            places,
-            by_id,
-            physical_cols,
-            bitpack_word,
-            direct_col_count: direct_count,
-            bitpack_word_count,
-            sub_byte_col_count: sub_byte_count,
-            bool_field_count: bool_count,
-            zst_field_count: zst_count,
-            row_stride,
-            slab_align,
-            any_needs_drop,
-        })
+        drop(pending);
+        Ok(plan)
     }
 }
 

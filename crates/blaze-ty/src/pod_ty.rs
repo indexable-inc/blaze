@@ -722,7 +722,7 @@ impl<'a> LayoutByteMap<'a> {
         let mut max_align: u32 = 1;
 
         for (idx, field_map) in fields.iter().enumerate() {
-            let field_idx = u32::try_from(idx).map_err(|_| PodViolation::LayoutOverflow)?;
+            let field_idx = u32::try_from(idx).map_err(PodViolation::overflow)?;
             let natural_align = field_map.align;
             let field_align = match packed_max_align {
                 Some(cap) => natural_align.min(cap),
@@ -861,7 +861,7 @@ impl<'a> LayoutByteMap<'a> {
     /// Total layout size as `u32`.
     #[inline]
     pub fn size_u32(&self) -> Result<u32, PodViolation> {
-        u32::try_from(self.bytes.len()).map_err(|_| PodViolation::LayoutOverflow)
+        u32::try_from(self.bytes.len()).map_err(PodViolation::overflow)
     }
 
     /// Natural alignment in bytes (always `>= 1`).
@@ -1090,6 +1090,12 @@ pub enum PodViolation {
     LayoutOverflow,
 }
 
+impl PodViolation {
+    fn overflow(_: core::num::TryFromIntError) -> Self {
+        Self::LayoutOverflow
+    }
+}
+
 impl fmt::Display for PodViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -1264,7 +1270,7 @@ pub fn check_pod_layout(map: &LayoutByteMap<'_>) -> Result<PodProof, PodViolatio
     }
     for (idx, &b) in map.bytes.iter().enumerate() {
         if !b.is_all_bits_valid() {
-            let off = u32::try_from(idx).map_err(|_| PodViolation::LayoutOverflow)?;
+            let off = u32::try_from(idx).map_err(PodViolation::overflow)?;
             let (field, ty) = map.owner_at(off);
             return Err(PodViolation::RestrictedBitPattern { field, ty });
         }
@@ -1301,7 +1307,7 @@ pub fn check_zeroable_layout(map: &LayoutByteMap<'_>) -> Result<ZeroableProof, P
     }
     for (idx, &b) in map.bytes.iter().enumerate() {
         if !b.is_zero_valid() {
-            let off = u32::try_from(idx).map_err(|_| PodViolation::LayoutOverflow)?;
+            let off = u32::try_from(idx).map_err(PodViolation::overflow)?;
             let (field, ty) = map.owner_at(off);
             return Err(PodViolation::RestrictedBitPattern { field, ty });
         }
@@ -1376,8 +1382,10 @@ pub fn check_safe_transmute(
         return Err(TransmuteViolation::PointerOrRef { offset });
     }
 
-    let src_size = src.size_u32().map_err(|_| TransmuteViolation::UnsizedOrOpaque)?;
-    let dst_size = dst.size_u32().map_err(|_| TransmuteViolation::UnsizedOrOpaque)?;
+    // The transmute diagnostic can only describe layouts with u32 byte offsets.
+    let (Ok(src_size), Ok(dst_size)) = (u32::try_from(src.size()), u32::try_from(dst.size())) else {
+        return Err(TransmuteViolation::UnsizedOrOpaque);
+    };
     if src_size != dst_size {
         return Err(TransmuteViolation::SizeMismatch { src_size, dst_size });
     }

@@ -168,7 +168,8 @@ struct Names<'a> {
 impl<'a> Names<'a> {
     fn new_in(alloc: Alloc<'a>) -> LinearGuard<Self, for<'b> fn(Names<'b>)> {
         let names = Self { index: BTreeMap::new(), rows: Vec::new(), text: Vec::new(), alloc };
-        LinearGuard::new(names, release_names as for<'b> fn(Names<'b>))
+        let release: for<'b> fn(Names<'b>) = release_names;
+        LinearGuard::new(names, release)
     }
 }
 

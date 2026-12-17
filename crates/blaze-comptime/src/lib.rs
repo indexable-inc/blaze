@@ -49,6 +49,15 @@ pub mod wire;
 #[cfg(all(test, feature = "protocol"))]
 mod tests;
 
+// Protocol widths and type keys use fixed-size integers even on 32-bit hosts.
+fn wide(n: u32) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+fn len64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
 #[cfg(feature = "protocol")]
 pub use call::{Answer, Call, CallKind, ClockKind, FileKind, Stream, SysError, Want, Words};
 #[cfg(feature = "protocol")]

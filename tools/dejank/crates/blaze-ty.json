@@ -1,5 +1,6 @@
 {
   "crate": "blaze-ty",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
   "last_pr": 3944,
@@ -48,6 +49,36 @@
         "crates/blaze-ty/src/unsafe_cap.rs",
         "crates/blaze-ty/src/view_ty.rs"
       ]
+    },
+    {
+      "lane": "H489",
+      "severity": "P2",
+      "summary": "Remove numeric casts and all four declarative macros, migrate internal buffers and locally used APIs to capability vectors, and distinguish allocation failures from overflow",
+      "mechanism": "Kept integer and float codes, const descriptor tables, transparent pool handles and wire tags explicit. InternPool shares one allocator provider across six capability vectors and guards scratch storage. Context and SoA scratch buffers use capability vectors. InlineFnSig parameters and LiteralWidenPlan remaps now use GuardedVec. The resolve_clause_in, resolve_params_in, canonical_layout, missing_members, eval_fields_of and eval_hot_fields APIs intentionally switch to GuardedVec results, including field lookup callback buffers where applicable. Checked conversions preserve representation and bounds. SoA and impl-index allocation errors distinguish capacity overflow from allocator refusal. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-ty/src/context_ty.rs",
+        "crates/blaze-ty/src/cx.rs",
+        "crates/blaze-ty/src/effect_ty.rs",
+        "crates/blaze-ty/src/guarded.rs",
+        "crates/blaze-ty/src/ids.rs",
+        "crates/blaze-ty/src/impl_index.rs",
+        "crates/blaze-ty/src/inline_closure.rs",
+        "crates/blaze-ty/src/kind.rs",
+        "crates/blaze-ty/src/lit_union.rs",
+        "crates/blaze-ty/src/mode_ty.rs",
+        "crates/blaze-ty/src/pat_ty.rs",
+        "crates/blaze-ty/src/pod_ty.rs",
+        "crates/blaze-ty/src/quant_ty.rs",
+        "crates/blaze-ty/src/snapshot.rs",
+        "crates/blaze-ty/src/soa_ty.rs",
+        "crates/blaze-ty/src/tests.rs",
+        "crates/blaze-ty/src/type_desc.rs",
+        "crates/blaze-ty/src/type_set.rs",
+        "crates/blaze-ty/src/unified.rs",
+        "crates/blaze-ty/src/union_ty.rs",
+        "crates/blaze-ty/src/unsafe_cap.rs",
+        "crates/blaze-ty/src/view_ty.rs"
+      ]
     }
   ],
   "open": [
@@ -66,6 +97,50 @@
         "crates/blaze-ty/src/syscall_ty.rs"
       ],
       "blocked_by": "Cross-crate manifest wiring to blaze-sys"
+    },
+    {
+      "severity": "P2",
+      "summary": "InternPool and TraitImplIndex still return allocator-owning vectors from encode_flat_aligned.",
+      "files": [
+        "crates/blaze-ty/src/snapshot.rs",
+        "crates/blaze-ty/src/impl_index.rs"
+      ],
+      "blocked_by": "crates/blaze-ladder/src/front2/buckets/records.rs:3900–3911, independent_pages_keep_their_own_schema_and_lifetime, borrows both results for SharedPages::open_pool and open_impl_index and relies on ordinary drop."
+    },
+    {
+      "severity": "P2",
+      "summary": "InternPool::encode_snapshot and encode_snapshot_with_remap retain allocator-owning image and remap vectors.",
+      "files": [
+        "crates/blaze-ty/src/unified.rs"
+      ],
+      "blocked_by": "crates/blaze-consteval/src/machine/code.rs:738 (immutable_values_share_rows_and_retain_exact_bits) and crates/blaze-consteval/src/machine/late_tests.rs:213 (mixed_instances_keep_their_order_and_wide_bits_in_the_live_pool) borrow images and index remaps with ordinary drop. The latter also calls encode_snapshot(...).as_slice() at line 229. Generic InternPool<A> callers include code.rs:463 and portable.rs:93–241."
+    },
+    {
+      "severity": "P2",
+      "summary": "GuardedVec still exposes slice Deref and DerefMut.",
+      "files": [
+        "crates/blaze-ty/src/guarded.rs"
+      ],
+      "blocked_by": "crates/blaze-typeck/src/zir.rs:1212 scratch_vec callers at 1682–1706 use segs.len(), iter(), get_mut() and &segs. Line 2768 uses synth_spread_tuples.iter()."
+    },
+    {
+      "severity": "P2",
+      "summary": "TyCx::take_goals, SafetyContract::obligations, TryWidenPlan and MatchExhaustiveness retain allocator-owning vectors.",
+      "files": [
+        "crates/blaze-ty/src/cx.rs",
+        "crates/blaze-ty/src/unsafe_cap.rs",
+        "crates/blaze-ty/src/union_ty.rs"
+      ],
+      "blocked_by": "crates/blaze-typeck/src/infer/terms.rs:903 passes &mut self.goals to take_goals. crates/blaze-typeck/src/rules/unsafe_contracts.rs:499–501 accepts &SafetyContract<A> in discharge_safety_contract. crates/blaze-typeck/src/rules/union_try.rs:57,135 stores TryWidenPlan<Alloc<'a>> and MatchExhaustiveness<Alloc<'a>>. Lines 338, 474 and 490 inspect RemapTags and MissingMembers as slices."
+    },
+    {
+      "severity": "P2",
+      "summary": "Public unit errors still collapse invalid UTF-8 and integer parsing into LiteralUnionError::InvalidWireValue and unrepresentable layout sizes into TransmuteViolation::UnsizedOrOpaque.",
+      "files": [
+        "crates/blaze-ty/src/lit_union.rs",
+        "crates/blaze-ty/src/pod_ty.rs"
+      ],
+      "blocked_by": "Retaining detailed causes requires changing the public error variants."
     }
   ],
   "placement": {

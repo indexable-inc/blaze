@@ -11,6 +11,8 @@
 
 use core::fmt;
 
+use crate::{len64, wide};
+
 use blaze_blake3::Hasher;
 use blaze_own::cap::{BTreeMap, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, TextHead};
@@ -71,7 +73,7 @@ impl TypeKey {
     /// Deterministic key for a primitive type.
     pub fn of_primitive(prim: PrimType) -> Self {
         let mut h = Hasher::new_derive_key(TYPE_KEY_DOMAIN);
-        h.update(&[0u8, prim as u8]);
+        h.update(&[0u8, prim.as_u8()]);
         Self(h.finalize())
     }
 
@@ -80,7 +82,7 @@ impl TypeKey {
     pub fn of_named(canonical_path: &str) -> Self {
         let mut h = Hasher::new_derive_key(TYPE_KEY_DOMAIN);
         h.update(&[1u8]);
-        h.update(&(canonical_path.len() as u64).to_le_bytes());
+        h.update(&len64(canonical_path.len()).to_le_bytes());
         h.update(canonical_path.as_bytes());
         Self(h.finalize())
     }
@@ -131,7 +133,7 @@ impl TypeKey {
         let mut h = Hasher::new_derive_key(TYPE_KEY_DOMAIN);
         h.update(&[7u8]);
         h.update(&ctor_key.0);
-        h.update(&(arg_keys.len() as u64).to_le_bytes());
+        h.update(&len64(arg_keys.len()).to_le_bytes());
         for arg in arg_keys {
             h.update(&arg.0);
         }
@@ -187,16 +189,16 @@ impl SynthesizedStructKey {
     {
         let mut h = Hasher::new_derive_key(SYNTHESIZED_STRUCT_DOMAIN);
         h.update(&comptime_fn_key.0);
-        h.update(&(arg_type_keys.len() as u64).to_le_bytes());
+        h.update(&len64(arg_type_keys.len()).to_le_bytes());
         for arg in arg_type_keys {
             h.update(&arg.0);
         }
-        h.update(&[repr as u8]);
-        h.update(&(fields.len() as u64).to_le_bytes());
+        h.update(&[repr.as_u8()]);
+        h.update(&len64(fields.len()).to_le_bytes());
         for (name, vis, ty_key) in fields {
-            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(&len64(name.len()).to_le_bytes());
             h.update(name.as_bytes());
-            h.update(&[vis as u8]);
+            h.update(&[vis.as_u8()]);
             h.update(&ty_key.0);
         }
         Self(h.finalize())
@@ -251,16 +253,16 @@ impl SynthesizedEnumKey {
     {
         let mut h = Hasher::new_derive_key(SYNTHESIZED_ENUM_DOMAIN);
         h.update(&comptime_fn_key.0);
-        h.update(&u64::try_from(arg_type_keys.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(&len64(arg_type_keys.len()).to_le_bytes());
         for arg in arg_type_keys {
             h.update(&arg.0);
         }
-        h.update(&u64::try_from(enum_name.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(&len64(enum_name.len()).to_le_bytes());
         h.update(enum_name.as_bytes());
         h.update(&[repr.as_u8()]);
-        h.update(&u64::try_from(variants.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(&len64(variants.len()).to_le_bytes());
         for (name, disc) in variants {
-            h.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+            h.update(&len64(name.len()).to_le_bytes());
             h.update(name.as_bytes());
             h.update(&disc.to_le_bytes());
         }
@@ -372,6 +374,15 @@ pub enum FieldVis {
 }
 
 impl FieldVis {
+    pub(crate) const fn as_u8(self) -> u8 {
+        match self {
+            Self::Private => 0,
+            Self::Pub => 1,
+            Self::PubCrate => 2,
+            Self::PubSuper => 3,
+        }
+    }
+
     /// Canonical Rust visibility spelling (`""` for private).
     #[inline]
     pub const fn as_str(self) -> &'static str {
@@ -402,6 +413,15 @@ pub enum StructRepr {
 }
 
 impl StructRepr {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Rust => 0,
+            Self::C => 1,
+            Self::Packed => 2,
+            Self::Wire => 3,
+        }
+    }
+
     /// Canonical `#[repr(...)]` spelling.
     #[inline]
     pub const fn as_str(self) -> &'static str {
@@ -442,6 +462,32 @@ pub enum PrimType {
 }
 
 impl PrimType {
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Bool => 0,
+            Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 => 3,
+            Self::I64 => 4,
+            Self::I128 => 5,
+            Self::Isize => 6,
+            Self::U8 => 7,
+            Self::U16 => 8,
+            Self::U32 => 9,
+            Self::U64 => 10,
+            Self::U128 => 11,
+            Self::Usize => 12,
+            Self::F16 => 13,
+            Self::F32 => 14,
+            Self::F64 => 15,
+            Self::F128 => 16,
+            Self::Char => 17,
+            Self::Str => 18,
+            Self::Unit => 19,
+            Self::Never => 20,
+        }
+    }
+
     /// Canonical Rust type spelling.
     #[inline]
     pub const fn as_str(self) -> &'static str {
@@ -1085,8 +1131,8 @@ impl ComptimeTypeArena {
     /// Borrows the UTF-8 string stored at `span`.
     #[inline]
     pub fn str_at(&self, span: TextSpan) -> &str {
-        let start = span.start as usize;
-        let end = start.saturating_add(span.len as usize);
+        let start = wide(span.start);
+        let end = start.saturating_add(wide(span.len));
         match self.text.as_slice().get(start..end) {
             Some(bytes) => core::str::from_utf8(bytes).unwrap_or(""),
             None => "",
@@ -1096,20 +1142,20 @@ impl ComptimeTypeArena {
     /// Returns the kind of `ty`, if valid.
     #[inline]
     pub fn kind_of(&self, ty: ComptimeType) -> Option<TypeExprKind> {
-        self.ty_kinds.as_slice().get(ty.0 as usize).copied()
+        self.ty_kinds.as_slice().get(wide(ty.0)).copied()
     }
 
     /// Returns the deterministic [`TypeKey`] of `ty`, if valid.
     #[inline]
     pub fn key_of(&self, ty: ComptimeType) -> Option<TypeKey> {
-        self.ty_keys.as_slice().get(ty.0 as usize).copied()
+        self.ty_keys.as_slice().get(wide(ty.0)).copied()
     }
 
     /// Returns the generic argument slice of a `TypeExprKind::GenericApp`.
     #[inline]
     pub fn generic_args_of(&self, start: u32, len: u32) -> &[ComptimeType] {
-        let lo = start as usize;
-        let hi = lo.saturating_add(len as usize);
+        let lo = wide(start);
+        let hi = lo.saturating_add(wide(len));
         self.generic_args.as_slice().get(lo..hi).unwrap_or(&[])
     }
 
@@ -1210,8 +1256,8 @@ impl ComptimeTypeArena {
     /// Returns the fields of a synthesized struct entry.
     #[inline]
     pub fn synthesized_fields(&self, entry: &SynthesizedStructEntry) -> &[SynthesizedField] {
-        let lo = entry.fields_start as usize;
-        let hi = lo.saturating_add(entry.fields_len as usize);
+        let lo = wide(entry.fields_start);
+        let hi = lo.saturating_add(wide(entry.fields_len));
         self.fields.as_slice().get(lo..hi).unwrap_or(&[])
     }
 
@@ -1233,8 +1279,8 @@ impl ComptimeTypeArena {
             return Some(self.synthesized_fields(entry));
         }
         let src = self.source_entry(ty)?;
-        let lo = src.fields_start as usize;
-        let hi = lo.saturating_add(src.fields_len as usize);
+        let lo = wide(src.fields_start);
+        let hi = lo.saturating_add(wide(src.fields_len));
         self.fields.as_slice().get(lo..hi)
     }
 
@@ -1299,7 +1345,7 @@ impl ComptimeTypeArena {
             };
         }
         let id = u32::try_from(self.ty_kinds.len()).map_err(|_| TypeSynthesisError::AllocFailed)?;
-        self.ty_kinds.try_push(kind).map_err(|_| TypeSynthesisError::AllocFailed)?;
+        self.ty_kinds.try_push(kind).map_err(|r| r.why)?;
         if self.ty_keys.try_push(key).is_err() {
             let _ = self.ty_kinds.pop();
             return Err(TypeSynthesisError::AllocFailed);
@@ -1503,7 +1549,7 @@ impl ComptimeTypeArena {
         );
         for &f in fields {
             docs.try_push(DocumentedFieldDesc { field: f, doc: "" })
-                .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                .map_err(|r| r.why)?;
         }
         self.register_source_struct_with_docs(name, key, repr, docs.as_slice())
     }
@@ -1593,7 +1639,7 @@ impl ComptimeTypeArena {
                             vis: f.vis,
                             doc: f_doc,
                         })
-                        .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                        .map_err(|r| r.why)?;
                 }
                 self.source_structs
                     .try_push(SourceStructEntry {
@@ -1604,7 +1650,7 @@ impl ComptimeTypeArena {
                         fields_start,
                         fields_len,
                     })
-                    .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                    .map_err(|r| r.why)?;
                 self.publish_metadata(key, self.source_structs.len() - 1);
                 Ok(ty)
             }
@@ -1679,7 +1725,7 @@ impl ComptimeTypeArena {
             let k = self
                 .key_of(arg)
                 .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: i, handle: arg })?;
-            arg_keys.try_push(k).map_err(|_| TypeSynthesisError::AllocFailed)?;
+            arg_keys.try_push(k).map_err(|r| r.why)?;
         }
 
         // Resolve field type keys.
@@ -1691,7 +1737,7 @@ impl ComptimeTypeArena {
             let k = self
                 .key_of(f.ty)
                 .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: i, handle: f.ty })?;
-            field_keys.try_push(k).map_err(|_| TypeSynthesisError::AllocFailed)?;
+            field_keys.try_push(k).map_err(|r| r.why)?;
         }
 
         let synth_key = SynthesizedStructKey::derive(
@@ -1766,7 +1812,7 @@ impl ComptimeTypeArena {
                             vis: f.vis,
                             doc: doc_span,
                         })
-                        .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                        .map_err(|r| r.why)?;
                 }
 
                 let args_start = u32::try_from(self.synth_arg_keys.len())
@@ -1788,7 +1834,7 @@ impl ComptimeTypeArena {
                         args_len,
                         ty,
                     })
-                    .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                    .map_err(|r| r.why)?;
                 self.publish_metadata(synth_key.as_type_key(), self.synthesized.len() - 1);
                 Ok(ty)
             }
@@ -1852,7 +1898,7 @@ impl ComptimeTypeArena {
             let k = self
                 .key_of(arg)
                 .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: i, handle: arg })?;
-            arg_keys.try_push(k).map_err(|_| TypeSynthesisError::AllocFailed)?;
+            arg_keys.try_push(k).map_err(|r| r.why)?;
         }
 
         let enum_key = SynthesizedEnumKey::derive(
@@ -1913,7 +1959,7 @@ impl ComptimeTypeArena {
                             field_ty_key,
                             byte_offset,
                         })
-                        .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                        .map_err(|r| r.why)?;
                 }
 
                 let args_start = u32::try_from(self.synth_arg_keys.len())
@@ -1939,7 +1985,7 @@ impl ComptimeTypeArena {
                         source_struct,
                         ty,
                     })
-                    .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                    .map_err(|r| r.why)?;
                 self.publish_metadata(enum_key.as_type_key(), self.synthesized_enums.len() - 1);
                 Ok(ty)
             }
@@ -2288,7 +2334,7 @@ impl ComptimeTypeArena {
             CapVec::<(ComptimeType, usize)>::new(),
             move |v: CapVec<(ComptimeType, usize)>| with alloc = alloc { v.free() },
         );
-        stack.try_push((root, 0)).map_err(|_| TypeSynthesisError::AllocFailed)?;
+        stack.try_push((root, 0)).map_err(|r| r.why)?;
         while let Some((cur, depth)) = stack.pop() {
             if *visits >= MAX_CYCLE_VISITS {
                 return Err(TypeSynthesisError::VisitLimitExceeded { max_visits: MAX_CYCLE_VISITS });
@@ -2312,7 +2358,7 @@ impl ComptimeTypeArena {
                     if let Some(fields) = self.fields_of(cur) {
                         for f in fields {
                             stack.try_push((f.ty, depth + 1))
-                                .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                                .map_err(|r| r.why)?;
                         }
                     }
                 }
@@ -2325,7 +2371,7 @@ impl ComptimeTypeArena {
                         for f in self.synthesized_fields(entry) {
                             stack
                                 .try_push((f.ty, depth + 1))
-                                .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                                .map_err(|r| r.why)?;
                         }
                     }
                 }
@@ -2333,7 +2379,7 @@ impl ComptimeTypeArena {
                 TypeExprKind::OptionOf(inner) | TypeExprKind::ArrayOf { elem: inner, .. } => {
                     stack
                         .try_push((inner, depth + 1))
-                        .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                        .map_err(|r| r.why)?;
                 }
                 TypeExprKind::GenericApp { ctor_key, args_start, args_len, .. } => {
                     if !is_indirect_generic_ctor(ctor_key) {
@@ -2815,7 +2861,7 @@ fn push_pascal_variant_name(
     let candidate = core::str::from_utf8(&out.as_slice()[start..]).unwrap_or("");
     if candidate.is_empty() {
         out.try_extend_from_slice(b"Field")?;
-        push_u64_decimal(u64::try_from(field_index).unwrap_or(u64::MAX), out)?;
+        push_u64_decimal(len64(field_index), out)?;
     } else if validate_ident(candidate).is_err() {
         // Prefix with `"Field"` when PascalCase hits a keyword (`Self`) or leading digit (`_1` -> `1`).
         let mut tmp = LinearGuard::new(
@@ -2831,7 +2877,7 @@ fn push_pascal_variant_name(
 }
 
 /// Appends decimal ASCII digits of `n` to `out` without `core::fmt`.
-fn push_u64_decimal(mut n: u64, out: &mut CapVec<u8>) -> Result<(), AllocFailure>
+pub(crate) fn push_u64_decimal(mut n: u64, out: &mut CapVec<u8>) -> Result<(), AllocFailure>
 using alloc: Alloc<'_>
 {
     let mut buf = [0u8; 20];
@@ -2841,7 +2887,8 @@ using alloc: Alloc<'_>
     }
     while n > 0 {
         i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
+        let [digit, ..] = (n % 10).to_le_bytes();
+        buf[i] = b'0' + digit;
         n /= 10;
     }
     out.try_extend_from_slice(&buf[i..])
@@ -2853,8 +2900,8 @@ using alloc: Alloc<'_>
 {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for &b in bytes {
-        out.try_push(HEX[(b >> 4) as usize]).map_err(|r| r.why)?;
-        out.try_push(HEX[(b & 0x0f) as usize]).map_err(|r| r.why)?;
+        out.try_push(HEX[usize::from(b >> 4)]).map_err(|r| r.why)?;
+        out.try_push(HEX[usize::from(b & 0x0f)]).map_err(|r| r.why)?;
     }
     Ok(())
 }
@@ -3672,7 +3719,7 @@ pub fn synthesize_key_of(
             offset = align_up_u32(offset, align)?;
             snapshot
                 .try_push((f.name, f.ty, f.ty_key, offset))
-                .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                .map_err(|r| r.why)?;
             offset = offset.checked_add(sz).ok_or(TypeSynthesisError::LayoutOverflow)?;
         }
         // Even when every field fits, the trailing padding may not.
@@ -3716,7 +3763,7 @@ pub fn synthesize_key_of(
         let fhi = field_name_bytes.len();
         field_name_ranges
             .try_push((flo, fhi))
-            .map_err(|_| TypeSynthesisError::AllocFailed)?;
+            .map_err(|r| r.why)?;
 
         let vlo = variant_bytes.len();
         push_pascal_variant_name(raw_name, i, &mut variant_bytes)?;
@@ -3745,7 +3792,7 @@ pub fn synthesize_key_of(
             let lo = variant_bytes.len();
             push_pascal_variant_name(arena.str_at(span), i, &mut variant_bytes)?;
             variant_bytes.try_extend_from_slice(b"_")?;
-            push_u64_decimal(u64::try_from(i).expect("bounded variant index"), &mut variant_bytes)?;
+            push_u64_decimal(len64(i), &mut variant_bytes)?;
             variant_ranges[i] = (lo, variant_bytes.len());
         }
     }
@@ -3770,9 +3817,9 @@ pub fn synthesize_key_of(
         let fname = core::str::from_utf8(&field_name_bytes.as_slice()[flo..fhi]).unwrap_or("");
         variants
             .try_push(EnumVariantDesc::unit(vname, disc))
-            .map_err(|_| TypeSynthesisError::AllocFailed)?;
+            .map_err(|r| r.why)?;
         meta.try_push((fname, disc, fty, fkey, foffset))
-            .map_err(|_| TypeSynthesisError::AllocFailed)?;
+            .map_err(|r| r.why)?;
     }
 
     // Rust forbids `#[repr(u8)]` on 0-variant enums (`E0084`), so empty structs use `EnumRepr::Rust`.
@@ -3822,7 +3869,7 @@ pub fn synthesize_pick(
             let found = &fields[position];
             picked
                 .try_push((found.name, found.ty, found.vis, found.doc))
-                .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                .map_err(|r| r.why)?;
         }
     }
 
@@ -3864,7 +3911,7 @@ pub fn synthesize_omit(
         for (i, f) in fields.iter().enumerate() {
             if !selected[i] {
                 kept.try_push((f.name, f.ty, f.vis, f.doc))
-                    .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                    .map_err(|r| r.why)?;
             }
         }
     }
@@ -3902,13 +3949,13 @@ fn synthesize_from_snapshot(
         let lo = name_bytes.len();
         name_bytes.try_extend_from_slice(name.as_bytes())?;
         let hi = name_bytes.len();
-        name_ranges.try_push((lo, hi)).map_err(|_| TypeSynthesisError::AllocFailed)?;
+        name_ranges.try_push((lo, hi)).map_err(|r| r.why)?;
 
         let doc = arena.str_at(doc_span);
         let dlo = doc_bytes.len();
         doc_bytes.try_extend_from_slice(doc.as_bytes())?;
         let dhi = doc_bytes.len();
-        doc_ranges.try_push((dlo, dhi)).map_err(|_| TypeSynthesisError::AllocFailed)?;
+        doc_ranges.try_push((dlo, dhi)).map_err(|r| r.why)?;
     }
 
     let mut descs = LinearGuard::new(
@@ -3924,8 +3971,8 @@ fn synthesize_from_snapshot(
         let name = core::str::from_utf8(&name_bytes.as_slice()[lo..hi]).unwrap_or("");
         let (dlo, dhi) = doc_ranges.as_slice()[i];
         let doc = core::str::from_utf8(&doc_bytes.as_slice()[dlo..dhi]).unwrap_or("");
-        descs.try_push(FieldDesc { name, ty, vis }).map_err(|_| TypeSynthesisError::AllocFailed)?;
-        docs.try_push(doc).map_err(|_| TypeSynthesisError::AllocFailed)?;
+        descs.try_push(FieldDesc { name, ty, vis }).map_err(|r| r.why)?;
+        docs.try_push(doc).map_err(|r| r.why)?;
     }
 
     arena.struct_from_with_docs(
@@ -3967,7 +4014,7 @@ using alloc: Alloc<'_>
         for f in fields {
             src_fields
                 .try_push((f.name, f.ty, f.vis, f.doc))
-                .map_err(|_| TypeSynthesisError::AllocFailed)?;
+                .map_err(|r| r.why)?;
         }
     }
 
@@ -3981,7 +4028,7 @@ using alloc: Alloc<'_>
         let new_ty = map_field_ty(arena, fty, alloc)?;
         mapped
             .try_push((name_span, new_ty, vis, doc_span))
-            .map_err(|_| TypeSynthesisError::AllocFailed)?;
+            .map_err(|r| r.why)?;
     }
 
     synthesize_from_snapshot(arena, comptime_fn_key, target, repr, mapped.as_slice())

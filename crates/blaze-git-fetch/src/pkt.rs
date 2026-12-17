@@ -8,7 +8,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{AllocFailure, Int, Vec};
 
 /// One pkt-line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,7 +44,7 @@ pub fn data<B: Allocator>(payload: &[u8], out: &mut Vec<u8, B>) -> Result<(), Pk
         return Err(PktWhy::Length);
     }
     out.try_reserve(payload.len() + 4).map_err(PktWhy::Alloc)?;
-    out.extend_from_slice(&hex4(payload.len() + 4));
+    out.extend_from_slice(&hex4(payload.len() + 4)?);
     out.extend_from_slice(payload);
     Ok(())
 }
@@ -59,7 +59,7 @@ pub fn line<B: Allocator>(parts: &[&[u8]], out: &mut Vec<u8, B>) -> Result<(), P
         len += part.len();
     }
     out.try_reserve(len + 4).map_err(PktWhy::Alloc)?;
-    out.extend_from_slice(&hex4(len + 4));
+    out.extend_from_slice(&hex4(len + 4)?);
     for part in parts {
         out.extend_from_slice(part);
     }
@@ -75,9 +75,9 @@ pub fn delim<B: Allocator>(out: &mut Vec<u8, B>) -> Result<(), PktWhy> {
 }
 
 /// A line's four-digit length; the callers hold it to [`MOST`] + 4, under `u16::MAX`.
-fn hex4(n: usize) -> [u8; 4] {
-    let Ok(n) = u16::try_from(n) else { unreachable!("a pkt-line's length is at most MOST + 4") };
-    blaze_hex::encode_u16(n)
+fn hex4(n: usize) -> Result<[u8; 4], PktWhy> {
+    let Ok(n) = u16::try_from(n) else { return Err(PktWhy::Length) };
+    Ok(blaze_hex::encode_u16(n))
 }
 
 /// Reads pkt-lines from a whole response.
@@ -103,7 +103,10 @@ impl<'a> Lines<'a> {
             return Ok(None);
         }
         let head = rest.get(..4).ok_or(PktWhy::Truncated)?;
-        let len = usize::from(u16::from_be_bytes(blaze_hex::decode_array::<2>(head).map_err(|_| PktWhy::Length)?));
+        // With four input bytes and a fixed two-byte output, only a bad digit
+        // can fail. Leave the cursor on the offending header for the caller.
+        let Ok(raw) = blaze_hex::decode_array::<2>(head) else { return Err(PktWhy::Length) };
+        let len = usize::from(u16::from_be_bytes(raw));
         let pkt = match len {
             0 => Pkt::Flush,
             1 => Pkt::Delim,
@@ -149,7 +152,7 @@ pub fn sideband<B: Allocator>(lines: &mut Lines<'_>, most: u64, out: &mut Vec<u8
             Pkt::Data([]) => return Err(PktWhy::Unexpected),
             Pkt::Data([1, rest @ ..]) => {
                 let size = out.len().checked_add(rest.len()).ok_or(PktWhy::Length)?;
-                if u64::try_from(size).map_err(|_| PktWhy::Length)? > most {
+                if size.widen_to::<u64>() > most {
                     return Err(PktWhy::Length);
                 }
                 out.try_extend_from_slice(rest).map_err(PktWhy::Alloc)?;

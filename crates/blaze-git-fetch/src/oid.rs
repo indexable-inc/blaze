@@ -51,7 +51,7 @@ pub fn oid_of(kind: Kind, bytes: &[u8]) -> Oid {
     let mut n = bytes.len();
     loop {
         at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
+        digits[at] = b'0' + (n % 10).to_le_bytes()[0];
         n /= 10;
         if n == 0 {
             break;

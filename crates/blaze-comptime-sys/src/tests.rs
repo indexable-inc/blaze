@@ -32,7 +32,7 @@ pub(crate) fn open_for_child_read() -> (Sys<'static>, Fd) {
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
     drive(&mut sys, &mut host).unwrap();
     sys.open(crate::consts(Os::Mac).at_fdcwd, b"a.txt", 0).unwrap();
-    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd = Fd(drive_int(&mut sys, &mut host));
     (sys, fd)
 }
 
@@ -93,8 +93,10 @@ struct Host {
     truncation_calls: Option<StdVec<String>>,
 }
 
+type Reply = LinearGuard<Vec<u8>, fn(Vec<u8>)>;
+
 impl Host {
-    fn answer(&mut self, body: &[u8]) -> Result<StdVec<u8>, Broken<SysBroken>> {
+    fn answer(&mut self, body: &[u8]) -> Result<Reply, Broken<SysBroken>> {
         let call = read_call(body, WireLimits::SHIPPED).map_err(harness)?;
         let listing: StdVec<u8>;
         let answer = match call {
@@ -121,7 +123,10 @@ impl Host {
                         Answer::Stat { kind: FileKind::File, len: 1024 }
                     }
                     (Want::Read, Some((_, bytes)), _) => Answer::File { bytes },
-                    (Want::Stat, Some((_, bytes)), _) => Answer::Stat { kind: FileKind::File, len: bytes.len() as u64 },
+                    (Want::Stat, Some((_, bytes)), _) => Answer::Stat {
+                        kind: FileKind::File,
+                        len: u64::try_from(bytes.len()).map_err(harness)?,
+                    },
                     (Want::Read, None, true) => Answer::Error(SysError::IsADir),
                     (Want::Stat, None, true) => Answer::Stat { kind: FileKind::Dir, len: 0 },
                     (Want::List, None, true) => {
@@ -171,10 +176,13 @@ impl Host {
             | Call::TrackEnv { .. } | Call::TrackPath { .. } | Call::Return { .. } | Call::Exit { .. }
             | Call::Denied { .. } => return Err(harness(call)),
         };
-        let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
+        let mut out: Reply = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap()));
         with alloc = heap() { write_answer(&answer, &mut out, WireLimits::SHIPPED).map_err(harness)?; }
-        let (body, _) = split_frame(&out, WireLimits::SHIPPED).map_err(harness)?.ok_or_else(|| harness("no frame"))?;
-        Ok(body.to_vec())
+        let (body, end) = split_frame(&out, WireLimits::SHIPPED).map_err(harness)?.ok_or_else(|| harness("no frame"))?;
+        let len = body.len();
+        out.copy_within(end - len..end, 0);
+        out.truncate(len);
+        Ok(out)
     }
 }
 
@@ -205,6 +213,10 @@ fn int(ret: Option<Result<Ret, Errno>>) -> Result<i64, Errno> {
         Some(Err(errno)) => Err(errno),
         None => Err(Errno::Io),
     }
+}
+
+fn drive_int(sys: &mut Sys<'_>, host: &mut Host) -> i32 {
+    i32::try_from(int(drive(sys, host).unwrap()).unwrap()).expect("descriptor or PID must fit a C int")
 }
 
 /// The model's lexical join, written apart from sys.rs.
@@ -257,15 +269,16 @@ fn case(tape: &Tape, plant: impl Planted<SysPlant>) -> Result<(), Broken<SysBrok
                 let got = int(drive(&mut sys, &mut host)?);
                 match (file, got) {
                     (Some((_, bytes)), Ok(fd)) => {
-                        while fds.len() <= fd as usize {
+                        let fd = usize::try_from(fd).map_err(harness)?;
+                        while fds.len() <= fd {
                             fds.push(None);
                         }
                         descs.push(Desc { bytes, at: 0 });
-                        fds[fd as usize] = Some(descs.len() - 1);
+                        fds[fd] = Some(descs.len() - 1);
                     }
                     // A directory opens too (a stub): the model tracks no bytes for it.
                     (None, Ok(fd)) if DIRS.contains(&path.as_str()) => {
-                        sys.close(Fd(fd as i32)).map_err(harness)?;
+                        sys.close(Fd(i32::try_from(fd).map_err(harness)?)).map_err(harness)?;
                     }
                     (None, Err(Errno::NoEnt)) => {}
                     (file, got) => {
@@ -275,7 +288,8 @@ fn case(tape: &Tape, plant: impl Planted<SysPlant>) -> Result<(), Broken<SysBrok
             }
             Op::Read { fd, len } => {
                 let mut buf = vec![0u8; len];
-                let got = sys.read(Fd(fd as i32), &mut buf, None);
+                let raw_fd = i32::try_from(fd).map_err(harness)?;
+                let got = sys.read(Fd(raw_fd), &mut buf, None);
                 match fds.get(fd).copied().flatten() {
                     Some(at) => {
                         let desc = &mut descs[at];
@@ -285,7 +299,7 @@ fn case(tape: &Tape, plant: impl Planted<SysPlant>) -> Result<(), Broken<SysBrok
                         desc.at += expected.len();
                         let got = buf[..got.map_err(harness)?].to_vec();
                         if got != expected {
-                            return Err(Broken::Oracle(SysBroken::Read { fd: fd as i32, expected, got }));
+                            return Err(Broken::Oracle(SysBroken::Read { fd: raw_fd, expected, got }));
                         }
                     }
                     None if fd < 3 => {}
@@ -297,17 +311,18 @@ fn case(tape: &Tape, plant: impl Planted<SysPlant>) -> Result<(), Broken<SysBrok
                 }
             }
             Op::Seek { fd, to } => {
-                let got = sys.lseek(Fd(fd as i32), to, 0);
+                let got = sys.lseek(Fd(i32::try_from(fd).map_err(harness)?), to, 0);
                 if let Some(at) = fds.get(fd).copied().flatten() {
-                    descs[at].at = to as usize;
-                    if got != Ok(to as u64) {
+                    descs[at].at = usize::try_from(to).map_err(harness)?;
+                    if got != Ok(u64::try_from(to).map_err(harness)?) {
                         return Err(harness(format!("lseek {fd} {to}: {got:?}")));
                     }
                 }
             }
             Op::Dup(fd) => {
                 if let Some(at) = fds.get(fd).copied().flatten() {
-                    let new = sys.dup(Fd(fd as i32), 0).map_err(harness)?.0 as usize;
+                    let new = sys.dup(Fd(i32::try_from(fd).map_err(harness)?), 0).map_err(harness)?;
+                    let new = usize::try_from(new.0).map_err(harness)?;
                     while fds.len() <= new {
                         fds.push(None);
                     }
@@ -316,7 +331,7 @@ fn case(tape: &Tape, plant: impl Planted<SysPlant>) -> Result<(), Broken<SysBrok
             }
             Op::Close(fd) => {
                 if fd >= 3 && fds.get(fd).copied().flatten().is_some() {
-                    sys.close(Fd(fd as i32)).map_err(harness)?;
+                    sys.close(Fd(i32::try_from(fd).map_err(harness)?)).map_err(harness)?;
                     fds[fd] = None;
                 }
             }
@@ -415,7 +430,7 @@ fn emfile_does_not_leak_held_bytes() {
     }
 
     // Close fd 3: held bytes must be 0, so reopening fits cleanly.
-    sys.close(Fd(fd3 as i32)).unwrap();
+    sys.close(Fd(i32::try_from(fd3).unwrap())).unwrap();
     sys.open(-2, b"a.txt", 0).unwrap();
     let reopened = int(drive(&mut sys, &mut host).unwrap()).unwrap();
     assert_eq!(reopened, 3);
@@ -431,7 +446,7 @@ fn out_write_ftruncate_and_pipe_enforce_caps_and_compact() {
     // Open an output file via O_CREAT | O_TRUNC | O_RDWR.
     let c = crate::MAC;
     sys.open(c.at_fdcwd, b"/out/f", c.o_rdwr | c.o_creat | c.o_trunc).unwrap();
-    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd = Fd(drive_int(&mut sys, &mut host));
 
     // Checked overflow on write offset returns EFBIG.
     sys.write(fd, b"abc", Some(u64::MAX - 1)).unwrap();
@@ -530,7 +545,7 @@ fn readdir_is_o1_and_rewinddir_resets_cursor() {
     drive(&mut sys, &mut host).unwrap();
 
     sys.opendir(b"/pkg").unwrap();
-    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd = Fd(drive_int(&mut sys, &mut host));
 
     let read_all = |sys: &mut Sys<'_>| -> StdVec<(StdVec<u8>, u64, u64)> {
         let mut out = StdVec::new();
@@ -565,13 +580,13 @@ fn open_trunc_uses_stat_and_single_rtt_setlen() {
     // O_WRONLY | O_CREAT | O_TRUNC collapses to a single SetLen(0) round trip.
     host.truncation_calls.as_mut().unwrap().clear();
     sys.open(c.at_fdcwd, b"/out/a", c.o_wronly | c.o_creat | c.o_trunc).unwrap();
-    let fd1 = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd1 = Fd(drive_int(&mut sys, &mut host));
     assert_eq!(host.truncation_calls.as_ref().unwrap().as_slice(), &["SetLen(\"/out/a\", 0)"]);
 
     // O_WRONLY | O_TRUNC (without O_CREAT) uses Want::Stat, never Want::Read, then SetLen(0).
     host.truncation_calls.as_mut().unwrap().clear();
     sys.open(c.at_fdcwd, b"/out/b", c.o_wronly | c.o_trunc).unwrap();
-    let fd2 = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd2 = Fd(drive_int(&mut sys, &mut host));
     assert_eq!(host.truncation_calls.as_ref().unwrap().as_slice(), &["Look(\"/out/b\", Stat)", "SetLen(\"/out/b\", 0)"]);
 
     sys.close(fd1).unwrap();
@@ -691,7 +706,7 @@ fn in_memory_round_trip_open_read_stat_getenv_through_sys_and_host() {
 
     // `open` + `read` + `fstat` + `close`.
     sys.open(at_fdcwd, b"a.txt", 0).unwrap();
-    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd = Fd(drive_int(&mut sys, &mut host));
     assert!(fd.0 >= 3);
 
     let mut buf = [0u8; 32];
@@ -729,13 +744,12 @@ fn in_memory_round_trip_open_read_stat_getenv_through_sys_and_host() {
 pub(crate) mod child_transport_tests {
     use core::cell::Cell;
     use core::ffi::{CStr, c_char, c_int, c_void};
-    use std::vec::Vec as StdVec;
 
     use blaze_comptime::wire::split_frame;
     use blaze_comptime::{Nanos, WireLimits};
     use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
-    use super::{Host, heap};
+    use super::{Host, Reply, heap};
     use crate::child::{self, ChildFault, Real, Transport, TransportError, TransportSlot};
     use crate::{Errno, Limits, Os};
 
@@ -756,7 +770,7 @@ pub(crate) mod child_transport_tests {
     /// # Safety
     /// No inputs are accessed. The mock returns MAP_FAILED without mapping.
     unsafe extern "C" fn dummy_mmap(_: *mut c_void, _: usize, _: c_int, _: c_int, _: c_int, _: i64) -> *mut c_void {
-        usize::MAX as *mut c_void
+        core::ptr::without_provenance_mut(usize::MAX)
     }
 
     /// # Safety
@@ -773,24 +787,31 @@ pub(crate) mod child_transport_tests {
 
     pub(crate) struct MockTransport {
         host: Host,
-        pending: StdVec<u8>,
+        pending: Option<Reply>,
     }
 
     impl Transport for MockTransport {
         fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
             assert!(matches!(child::argv(), Err(ChildFault::Reentered)));
             let (body, _) = split_frame(frame, WireLimits::SHIPPED)
-                .map_err(|_| TransportError::Frame)?
+                .map_err(|error| {
+                    std::eprintln!("mock transport received a malformed frame: {error:?}");
+                    TransportError::Frame
+                })?
                 .ok_or(TransportError::Frame)?;
-            let reply = self.host.answer(body).map_err(|_| TransportError::Frame)?;
-            self.pending = reply;
+            let reply = self.host.answer(body).map_err(|error| {
+                std::eprintln!("mock host could not answer the request: {error:?}");
+                TransportError::Frame
+            })?;
+            self.pending = Some(reply);
             Ok(())
         }
 
         fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
             into.clear();
-            into.extend_from_slice(&self.pending);
-            self.pending.clear();
+            if let Some(reply) = self.pending.take() {
+                into.extend_from_slice(&reply);
+            }
             Ok(())
         }
 
@@ -811,7 +832,7 @@ pub(crate) mod child_transport_tests {
     fn child_mock_transport_round_trip_open_read_stat_getenv() {
         let os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Linux };
         let alloc = heap();
-        let transport = TransportSlot::Mock(MockTransport { host: Host::default(), pending: StdVec::new() });
+        let transport = TransportSlot::Mock(MockTransport { host: Host::default(), pending: None });
         let real = Real {
             errno: mock_errno_ptr,
             mmap: dummy_mmap,
@@ -949,7 +970,7 @@ pub(crate) mod child_transport_tests {
             assert_eq!(c_close(fd), 0);
             let protect: unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int =
                 core::mem::transmute(child::function_ptr("mprotect").unwrap());
-            assert_eq!(protect(1 as *mut c_void, 4096, 1), -1);
+            assert_eq!(protect(core::ptr::without_provenance_mut(1), 4096, 1), -1);
             assert_eq!(mock_errno(), Errno::Inval.code(os));
         }
         drop(cleanup);
@@ -966,7 +987,7 @@ fn readonly_creation_and_append_do_not_grant_write_access() {
         drive(&mut sys, &mut host).unwrap();
         for path in [&b"a.txt"[..], &b"/dev/null"[..]] {
             sys.open(c.at_fdcwd, path, c.o_creat | c.o_append).unwrap();
-            let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+            let fd = Fd(drive_int(&mut sys, &mut host));
             assert_eq!(sys.read(fd, &mut [], None), Ok(0));
             sys.write(fd, b"x", None).unwrap();
             assert_eq!(sys.result(), Ok(Err(Errno::BadF)));
@@ -975,7 +996,7 @@ fn readonly_creation_and_append_do_not_grant_write_access() {
             sys.close(fd).unwrap();
         }
         sys.open(c.at_fdcwd, b"/dev/null", c.o_wronly).unwrap();
-        let null = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+        let null = Fd(drive_int(&mut sys, &mut host));
         assert_eq!(sys.read(null, &mut [0], None), Err(Errno::BadF));
         sys.opendir(b"/dev/null").unwrap();
         assert_eq!(sys.result(), Ok(Err(Errno::NotDir)));
@@ -996,7 +1017,7 @@ fn pending_create_and_write_keep_their_descriptor_slot() {
     let flags = c.o_creat | c.o_trunc | c.o_rdwr;
     sys.open(c.at_fdcwd, b"/out/f", flags).unwrap();
     assert_eq!(sys.dup(Fd(1), 0), Err(Errno::Again));
-    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd = Fd(drive_int(&mut sys, &mut host));
     sys.open(c.at_fdcwd, b"/out/g", flags).unwrap();
     assert_eq!(sys.result(), Ok(Err(Errno::MFile))); // no SetLen sent
     assert_eq!(sys.dup(fd, 4), Err(Errno::Inval));
@@ -1004,7 +1025,7 @@ fn pending_create_and_write_keep_their_descriptor_slot() {
     assert_eq!(sys.close(fd), Err(Errno::Again));
     assert_eq!(sys.dup2(Fd(0), fd), Err(Errno::Again));
     assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(1));
-    assert_eq!(sys.lseek(fd, i64::MAX, 0), Ok(i64::MAX as u64));
+    assert_eq!(sys.lseek(fd, i64::MAX, 0), Ok(i64::MAX.cast_unsigned()));
     assert_eq!(sys.read(fd, &mut [0], None), Ok(0));
     assert_eq!(sys.lseek(fd, 1, 1), Err(Errno::Inval));
     sys.write(fd, &[], None).unwrap();
@@ -1024,7 +1045,7 @@ fn positional_append_follows_the_target_and_pipes_cannot_seek() {
         let mut sys = Sys::new(SysOpts { os, limits: Limits { page: 4096, .. }, alloc: heap(), .. });
         drive(&mut sys, &mut host).unwrap();
         sys.open(c.at_fdcwd, b"a.txt", c.o_rdwr | c.o_append).unwrap();
-        let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+        let fd = Fd(drive_int(&mut sys, &mut host));
         sys.write(fd, b"X", Some(0)).unwrap();
         assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(1));
         assert_eq!(sys.lseek(fd, 0, 1), Ok(0));
@@ -1045,14 +1066,14 @@ fn directory_listings_count_until_the_last_duplicate_closes() {
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits, alloc: heap(), .. });
     drive(&mut sys, &mut host).unwrap();
     sys.opendir(b"/pkg").unwrap();
-    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd = Fd(drive_int(&mut sys, &mut host));
     let alias = sys.dup(fd, 0).unwrap();
     sys.close(fd).unwrap();
     sys.opendir(b"/pkg").unwrap();
     assert_eq!(drive(&mut sys, &mut host).unwrap(), Some(Err(Errno::FBig)));
     sys.close(alias).unwrap();
     sys.opendir(b"/pkg").unwrap();
-    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(fd.0 as i64));
+    assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(i64::from(fd.0)));
     sys.opendir(b"/pkg/src").unwrap();
     assert_eq!(drive(&mut sys, &mut host).unwrap(), Some(Err(Errno::FBig)));
 }
@@ -1072,7 +1093,7 @@ fn missing_cwd_allows_startup_and_absolute_chdir() {
     let actions = sys.actions_new();
     sys.actions_chdir(actions, b"/pkg/src").unwrap();
     sys.spawn(b"command", b"", b"", Some(actions)).unwrap();
-    let pid = int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32;
+    let pid = drive_int(&mut sys, &mut host);
     assert_eq!(sys.waitpid(pid), Ok((pid, 9)));
     assert!(sys.cwd().is_empty());
     sys.chdir(b"/pkg").unwrap();
@@ -1133,7 +1154,7 @@ fn path_and_regular_write_respect_the_whole_request_frame() {
     assert!(sys.next_effect().is_none());
     assert_eq!(sys.result(), Ok(Err(Errno::NameTooLong)));
     sys.open(c.at_fdcwd, b"/out/f", c.o_rdwr | c.o_creat | c.o_trunc).unwrap();
-    let fd = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fd = Fd(drive_int(&mut sys, &mut host));
     // WriteFile with this path and offset zero leaves five bytes of payload.
     sys.write(fd, b"123456", None).unwrap();
     assert!(sys.next_effect().is_none());
@@ -1213,7 +1234,7 @@ fn spawn_snapshots_ordered_actions_and_reserves_both_streams() {
         assert_eq!(sys.poll_one(write, 1), 0);
         let mut buf = [0; 5];
         if most_file == 5 && most_held == 5 {
-            let pid = result.unwrap() as i32;
+            let pid = i32::try_from(result.unwrap()).unwrap();
             assert_eq!(sys.waitpid(pid), Ok((pid, 9)));
             assert_eq!(sys.read(read, &mut buf, None), Ok(5));
             assert_eq!(&buf, b"12345");
@@ -1268,7 +1289,7 @@ fn wait_any_skips_targeted_children_and_finds_later_spawns() {
     let mut pids = [0; 3];
     for pid in &mut pids {
         sys.spawn(b"command", b"", b"", Some(actions)).unwrap();
-        *pid = int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32;
+        *pid = drive_int(&mut sys, &mut host);
     }
     assert_eq!(sys.waitpid(pids[1]), Ok((pids[1], 9)));
     assert_eq!(sys.waitpid(pids[1]), Err(Errno::Child));
@@ -1276,7 +1297,7 @@ fn wait_any_skips_targeted_children_and_finds_later_spawns() {
     assert_eq!(sys.waitpid(-1), Ok((pids[2], 9)));
     assert_eq!(sys.waitpid(-1), Err(Errno::Child));
     sys.spawn(b"command", b"", b"", Some(actions)).unwrap();
-    let pid = int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32;
+    let pid = drive_int(&mut sys, &mut host);
     assert_eq!(sys.waitpid(-1), Ok((pid, 9)));
 }
 
@@ -1288,9 +1309,9 @@ fn independent_opens_share_bytes_and_caps_but_keep_offsets() {
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits, alloc: heap(), .. });
     drive(&mut sys, &mut host).unwrap();
     sys.open(c.at_fdcwd, b"a.txt", 0).unwrap();
-    let reader = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let reader = Fd(drive_int(&mut sys, &mut host));
     sys.open(c.at_fdcwd, b"./a.txt", c.o_wronly | c.o_append).unwrap();
-    let writer = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let writer = Fd(drive_int(&mut sys, &mut host));
     let alias = sys.dup(writer, 0).unwrap();
     sys.close(writer).unwrap();
     sys.write(alias, b"!", None).unwrap();
@@ -1312,7 +1333,7 @@ fn independent_opens_share_bytes_and_caps_but_keep_offsets() {
     assert_eq!(sys.result(), Ok(Err(Errno::RoFs)));
     assert_eq!(sys.fstat(reader).unwrap().len, 1);
     sys.open(c.at_fdcwd, b"a.txt", flags).unwrap();
-    let trunc = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let trunc = Fd(drive_int(&mut sys, &mut host));
     assert_eq!(sys.fstat(reader).unwrap().len, 0);
     sys.write(trunc, &[7; 12], None).unwrap();
     assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(12));
@@ -1337,9 +1358,9 @@ fn rename_and_unlink_never_retarget_a_live_file_to_its_replacement() {
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
     drive(&mut sys, &mut host).unwrap();
     sys.open(c.at_fdcwd, b"a.txt", c.o_rdwr).unwrap();
-    let source = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let source = Fd(drive_int(&mut sys, &mut host));
     sys.open(c.at_fdcwd, b"src/b.rs", c.o_rdwr).unwrap();
-    let old = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let old = Fd(drive_int(&mut sys, &mut host));
     sys.rename(c.at_fdcwd, b"a.txt", c.at_fdcwd, b"src/b.rs").unwrap();
     answer_file_operation(&mut sys, Answer::Done);
     assert_eq!(sys.result(), Ok(Ok(Ret::Int(0))));
@@ -1355,7 +1376,7 @@ fn rename_and_unlink_never_retarget_a_live_file_to_its_replacement() {
     assert_eq!(sys.result(), Ok(Ok(Ret::Int(0))));
     assert_eq!(sys.fstat(source).unwrap().len, 3);
     sys.open(c.at_fdcwd, b"src/b.rs", c.o_rdwr).unwrap();
-    let fresh = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let fresh = Fd(drive_int(&mut sys, &mut host));
     assert_eq!(sys.fstat(fresh).unwrap().len, 0);
 }
 
@@ -1365,7 +1386,7 @@ fn rename_moves_cwd_and_directory_bases_only_after_commit() {
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: Limits { page: 16384, .. }, alloc: heap(), .. });
     drive(&mut sys, &mut host).unwrap();
     sys.opendir(b"src").unwrap();
-    let dir = Fd(int(drive(&mut sys, &mut host).unwrap()).unwrap() as i32);
+    let dir = Fd(drive_int(&mut sys, &mut host));
     sys.chdir(b"src").unwrap();
     assert_eq!(int(drive(&mut sys, &mut host).unwrap()), Ok(0));
     let at = crate::MAC.at_fdcwd;

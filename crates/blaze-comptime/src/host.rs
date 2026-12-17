@@ -26,13 +26,14 @@
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 use blaze_roots::{Checked, Digest, Full, ReadList, ReadListOpts, Refused, RelPath, RootId, RootKind, Seen, listing_digest};
 
 use crate::call::{Answer, Call, CallKind, ClockKind, FileKind, Stream, SysError, Want, Words};
 use crate::grant::{EnvValue, Grants, Spawns};
 use crate::plant::HostPlant;
 use crate::wire::{WireError, WireLimits, read_call, write_answer};
+use crate::{len64, wide};
 
 /// A time on the request clock, in nanoseconds.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -248,7 +249,8 @@ pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>)))
+    let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    LinearGuard::new((value, alloc), cleanup)
 }
 
 /// A finished run.
@@ -496,17 +498,9 @@ pub struct Host<'g, 'a, P: Planted<HostPlant> = NoPlant> {
     findings: Findings<'a>,
     buffers: Guard<'a, RunOutput>,
     exit: Option<i32>,
-    /// Running sum of `file.data.len() as u64` across `files`.
+    /// Total data bytes across `files`.
     out_bytes: u64,
     random_at: u64,
-}
-
-fn wide(n: u32) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX)
-}
-
-fn len64(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 fn len32(n: usize) -> u32 {
@@ -958,7 +952,9 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                     }
                     Some(name)
                 });
-                listing_digest(unique).map(|digest| Seen::Listing { digest }).map_err(|_| Crash::Listing)
+                // The public crash code carries no index for the out-of-order name.
+                listing_digest(unique).map(|digest| Seen::Listing { digest })
+                    .map_err(|blaze_roots::NotSorted { at: _ }| Crash::Listing)
             },
         };
         let pushed = match seen {
@@ -1188,7 +1184,7 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                 }
                 let data = &mut self.buffers.0.files[at].data;
                 let more = target.saturating_sub(data.len());
-                data.try_reserve(more).map_err(|_| SysError::NoSpace)?;
+                data.try_reserve(more).map_err(output_allocation_error)?;
                 Ok(at)
             }
             None if self.work.0.scratch.is_empty() => Err(SysError::IsADir),
@@ -1224,10 +1220,10 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         };
         // Reserve before transferring a linear path into the table. A failed
         // insert cannot release the nested buffer on its own.
-        self.buffers.0.files.try_reserve(1).map_err(|_| SysError::NoSpace)?;
+        self.buffers.0.files.try_reserve(1).map_err(output_allocation_error)?;
         // The path allocation may fail or unwind before the table owns the data.
-        let data = guard(Vec::try_with_capacity(capacity).map_err(|_| SysError::NoSpace)?, alloc);
-        let path = Vec::try_from_slice(&self.work.0.scratch).map_err(|_| SysError::NoSpace)?;
+        let data = guard(Vec::try_with_capacity(capacity).map_err(output_allocation_error)?, alloc);
+        let path = Vec::try_from_slice(&self.work.0.scratch).map_err(output_allocation_error)?;
         let (data, _) = LinearGuard::dismiss(data);
         self.buffers.0.files.insert_shift(pos, OutFile { path, data, dir });
         Ok(pos)
@@ -1275,7 +1271,7 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
                         if rest.len() > room {
                             return Err(SysError::TooLarge);
                         }
-                        file.path.try_reserve(growth).map_err(|_| SysError::NoSpace)?;
+                        file.path.try_reserve(growth).map_err(output_allocation_error)?;
                     }
                 }
             }
@@ -1302,6 +1298,13 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         }
         self.buffers.0.files.sort_unstable_by(|a, b| a.path.as_slice().cmp(b.path.as_slice()));
         Ok(())
+    }
+}
+
+// Protocol v3 reports output storage exhaustion as ENOSPC for either cause.
+fn output_allocation_error(error: AllocFailure) -> SysError {
+    match error {
+        AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => SysError::NoSpace,
     }
 }
 

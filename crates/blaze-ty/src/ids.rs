@@ -291,38 +291,113 @@ pub enum Mutability {
     Mut,
 }
 
-macro_rules! codes {
-    ($(#[$m:meta])* $name:ident { $($v:ident = $c:literal),* $(,)? }) => {
-        $(#[$m])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        pub enum $name { $($v),* }
-
-        impl $name {
-            /// Its code in a type's payload column.
-            pub const fn code(self) -> u32 {
-                match self { $($name::$v => $c),* }
-            }
-
-            /// The variant of a code, if one has it.
-            pub const fn of_code(code: u32) -> Option<$name> {
-                match code { $($c => Some($name::$v),)* _ => None }
-            }
-        }
-    };
+/// Signed integers, in `rustc_type_ir::IntTy`'s order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum IntTy {
+    Isize,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
 }
 
-codes!(
-    /// Signed integers, in `rustc_type_ir::IntTy`'s order.
-    IntTy { Isize = 0, I8 = 1, I16 = 2, I32 = 3, I64 = 4, I128 = 5 }
-);
-codes!(
-    /// Unsigned integers, in `rustc_type_ir::UintTy`'s order.
-    UintTy { Usize = 0, U8 = 1, U16 = 2, U32 = 3, U64 = 4, U128 = 5 }
-);
-codes!(
-    /// Floats, in `rustc_type_ir::FloatTy`'s order.
-    FloatTy { F16 = 0, F32 = 1, F64 = 2, F128 = 3 }
-);
+impl IntTy {
+    /// Its code in a type's payload column.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Isize => 0,
+            Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 => 3,
+            Self::I64 => 4,
+            Self::I128 => 5,
+        }
+    }
+
+    /// The variant of a code, if one has it.
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Isize),
+            1 => Some(Self::I8),
+            2 => Some(Self::I16),
+            3 => Some(Self::I32),
+            4 => Some(Self::I64),
+            5 => Some(Self::I128),
+            _ => None,
+        }
+    }
+}
+
+/// Unsigned integers, in `rustc_type_ir::UintTy`'s order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum UintTy {
+    Usize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+}
+
+impl UintTy {
+    /// Its code in a type's payload column.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Usize => 0,
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 3,
+            Self::U64 => 4,
+            Self::U128 => 5,
+        }
+    }
+
+    /// The variant of a code, if one has it.
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Usize),
+            1 => Some(Self::U8),
+            2 => Some(Self::U16),
+            3 => Some(Self::U32),
+            4 => Some(Self::U64),
+            5 => Some(Self::U128),
+            _ => None,
+        }
+    }
+}
+
+/// Floats, in `rustc_type_ir::FloatTy`'s order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum FloatTy {
+    F16,
+    F32,
+    F64,
+    F128,
+}
+
+impl FloatTy {
+    /// Its code in a type's payload column.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::F16 => 0,
+            Self::F32 => 1,
+            Self::F64 => 2,
+            Self::F128 => 3,
+        }
+    }
+
+    /// The variant of a code, if one has it.
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::F16),
+            1 => Some(Self::F32),
+            2 => Some(Self::F64),
+            3 => Some(Self::F128),
+            _ => None,
+        }
+    }
+}
 
 /// How a relation passes through a position (`rustc_type_ir::Variance`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

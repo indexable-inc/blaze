@@ -86,7 +86,8 @@ pub enum TreeWhy {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TreeError {
     path: [u8; 96],
-    len: u8,
+    len: usize,
+    utf8: Option<core::str::Utf8Error>,
     pub why: TreeWhy,
 }
 
@@ -97,27 +98,27 @@ impl TreeError {
 
     fn new(path: &[u8], why: TreeWhy) -> TreeError {
         let mut copy = [0u8; 96];
-        let len = path.len().min(96);
+        let len = path.len().min(copy.len());
         copy[..len].copy_from_slice(&path[..len]);
-        TreeError { path: copy, len: len as u8, why }
+        TreeError { path: copy, len, utf8: None, why }
     }
 
     fn child(parent: &[u8], name: &[u8], why: TreeWhy) -> TreeError {
         let mut error = TreeError::new(parent, why);
-        let mut len = usize::from(error.len);
+        let mut len = error.len;
         if len > 0 && len < error.path.len() {
             error.path[len] = b'/';
             len += 1;
         }
         let take = name.len().min(error.path.len() - len);
         error.path[len..len + take].copy_from_slice(&name[..take]);
-        error.len = (len + take) as u8;
+        error.len = len + take;
         error
     }
 
     /// The path's bytes, as far as kept.
     pub fn path(&self) -> &[u8] {
-        &self.path[..usize::from(self.len)]
+        &self.path[..self.len]
     }
 }
 
@@ -126,7 +127,7 @@ impl fmt::Display for TreeError {
         f.write_str("git tree at `")?;
         for &b in self.path() {
             match b {
-                b' '..=b'~' => write!(f, "{}", b as char)?,
+                b' '..=b'~' => write!(f, "{}", char::from(b))?,
                 _ => write!(f, "\\x{b:02x}")?,
             }
         }
@@ -153,7 +154,11 @@ impl fmt::Debug for TreeError {
     }
 }
 
-impl core::error::Error for TreeError {}
+impl core::error::Error for TreeError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(self.utf8.as_ref()?)
+    }
+}
 
 /// One directory being walked: its bytes, the next entry's offset, and its path's length.
 struct Open<B: Allocator> {
@@ -227,8 +232,9 @@ fn walk<S, B: Allocator + Clone>(
         .and_then(Oid::parse_hex)
         .ok_or(at_root(TreeWhy::Commit))?;
     drop(body);
-    let mut path: Vec<u8, B> = Vec::new_in(alloc.clone());
-    let mut stack: Vec<Open<B>, B> = Vec::new_in(alloc.clone());
+    let storage = blaze_own::Erased::new(&alloc);
+    let mut path = crate::scratch::<u8>(storage.handle());
+    let mut stack = crate::scratch::<Open<B>>(storage.handle());
     // Each file can consume at most most_depth ancestors. Charge even empty
     // directories, so repeated references to empty subtrees cannot escape the budget.
     let mut dirs_left = u64::from(limits.most_files.max(1)) * u64::from(limits.most_depth);
@@ -237,7 +243,7 @@ fn walk<S, B: Allocator + Clone>(
         let mut tree = Vec::new_in(alloc.clone());
         read(source, oid, Kind::Tree, path, &mut tree)?;
         let mut remaining = tree.as_slice();
-        let mut names = Vec::new_in(alloc.clone());
+        let mut names = crate::scratch::<&str>(storage.handle());
         while !remaining.is_empty() {
             let (mode, bytes, _, next) = entry(remaining).ok_or_else(|| TreeError::new(path, TreeWhy::Entry))?;
             remaining = &remaining[next..];
@@ -245,7 +251,10 @@ fn walk<S, B: Allocator + Clone>(
             if path.len() + usize::from(!path.is_empty()) + bytes.len() > usize::from(limits.most_path) {
                 return Err(refuse(TreeWhy::PathOver { most: limits.most_path }));
             }
-            let name = core::str::from_utf8(bytes).map_err(|_| refuse(TreeWhy::Name))?;
+            let name = core::str::from_utf8(bytes).map_err(|cause| TreeError {
+                utf8: Some(cause),
+                ..refuse(TreeWhy::Name)
+            })?;
             if !good_name(name, plant) {
                 return Err(refuse(TreeWhy::Name));
             }
@@ -259,12 +268,13 @@ fn walk<S, B: Allocator + Clone>(
                 files_left = files_left.checked_sub(1)
                     .ok_or_else(|| refuse(TreeWhy::FilesOver { most: limits.most_files }))?;
             }
-            names.try_push(name).map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
+            with alloc = storage.handle() { names.try_push(name) }
+                .map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
         }
         // Check every sibling before delivering any, including symlink/directory
         // conflicts. Keep the original bytes in Git order for the actual walk.
         names.as_mut_slice().sort_unstable_by(|a, b| folded(a).cmp(folded(b)));
-        for pair in names.windows(2) {
+        for pair in names.as_slice().windows(2) {
             if folded(pair[0]).eq(folded(pair[1])) {
                 return Err(TreeError::child(path, pair[1].as_bytes(), TreeWhy::Name));
             }
@@ -272,25 +282,31 @@ fn walk<S, B: Allocator + Clone>(
         drop(names);
         Ok(Open { tree, pos: 0, path_len: path.len() })
     };
-    stack.try_push(open(source, root, b"", 0)?).map_err(|r| at_root(TreeWhy::Alloc(r.why)))?;
-    while let Some(top) = stack.last_mut() {
+    let first = open(source, root, b"", 0)?;
+    with alloc = storage.handle() { stack.try_push(first) }
+        .map_err(|r| at_root(TreeWhy::Alloc(r.why)))?;
+    while let Some(top) = stack.as_mut_slice().last_mut() {
         if top.pos == top.tree.len() {
-            stack.pop();
+            drop(stack.pop());
             continue;
         }
         let base = top.path_len;
         path.truncate(base);
-        let (mode, name, oid, next) = entry(&top.tree[top.pos..]).ok_or(TreeError::new(&path, TreeWhy::Entry))?;
+        let (mode, name, oid, next) = entry(&top.tree[top.pos..])
+            .ok_or_else(|| TreeError::new(path.as_slice(), TreeWhy::Entry))?;
         top.pos += next;
         if base > 0 {
-            path.try_push(b'/').map_err(|r| TreeError::new(&[], TreeWhy::Alloc(r.why)))?;
+            with alloc = storage.handle() { path.try_push(b'/') }
+                .map_err(|r| TreeError::new(&[], TreeWhy::Alloc(r.why)))?;
         }
-        path.try_extend_from_slice(name).map_err(|e| TreeError::new(&[], TreeWhy::Alloc(e)))?;
-        let refuse = |why| TreeError::new(&path, why);
+        with alloc = storage.handle() { path.try_extend_from_slice(name) }
+            .map_err(|e| TreeError::new(&[], TreeWhy::Alloc(e)))?;
+        let refuse = |why| TreeError::new(path.as_slice(), why);
         let mode = match mode {
             0o040000 => {
-                let child = open(source, oid, &path, stack.len())?;
-                stack.try_push(child).map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
+                let child = open(source, oid, path.as_slice(), stack.len())?;
+                with alloc = storage.handle() { stack.try_push(child) }
+                    .map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
                 continue;
             }
             0o100644 | 0o100664 => Mode::File,
@@ -299,7 +315,10 @@ fn walk<S, B: Allocator + Clone>(
             0o160000 => Mode::Submodule,
             mode => return Err(refuse(TreeWhy::Mode { mode })),
         };
-        let text = core::str::from_utf8(&path).map_err(|_| refuse(TreeWhy::Name))?;
+        let text = core::str::from_utf8(path.as_slice()).map_err(|cause| TreeError {
+            utf8: Some(cause),
+            ..refuse(TreeWhy::Name)
+        })?;
         visit(source, text, mode, oid)?;
     }
     Ok(())
@@ -412,20 +431,25 @@ mod tests {
     #[test]
     fn preflight_reports_the_bounded_entry_path() {
         let run = |head: &[u8], limits: Limits| {
-            let mut child = head.to_vec();
-            child.extend_from_slice(&[1; 20]);
-            let mut root = b"40000 src\0".to_vec();
-            root.extend_from_slice(&oid_of(Kind::Tree, &child).0);
-            let body = std::format!("tree {}\n", oid_of(Kind::Tree, &root));
+            let heap = blaze_own::testing::heap().alloc();
+            let mut child = crate::scratch::<u8>(heap);
+            let mut root = crate::scratch::<u8>(heap);
+            with alloc = heap {
+                child.extend_from_slice(head);
+                child.extend_from_slice(&[1; 20]);
+                root.extend_from_slice(b"40000 src\0");
+                root.extend_from_slice(&oid_of(Kind::Tree, child.as_slice()).0);
+            }
+            let body = std::format!("tree {}\n", oid_of(Kind::Tree, root.as_slice()));
             walk_with(
                 oid_of(Kind::Commit, body.as_bytes()),
                 limits,
-                blaze_own::testing::heap().alloc(),
+                heap,
                 |_, kind, path, out| {
                     let bytes: &[u8] = match kind {
                         Kind::Commit => body.as_bytes(),
-                        Kind::Tree if path.is_empty() => &root,
-                        Kind::Tree => &child,
+                        Kind::Tree if path.is_empty() => root.as_slice(),
+                        Kind::Tree => child.as_slice(),
                         Kind::Blob | Kind::Tag => panic!("unexpected read"),
                     };
                     out.try_extend_from_slice(bytes).map_err(|e| TreeError::new(path, TreeWhy::Alloc(e)))
@@ -441,7 +465,9 @@ mod tests {
         assert_eq!(run(file, Limits { most_files: 0, ..limits }).path(), b"src/a");
         assert_eq!(run(b"40000 sub\0", Limits { most_depth: 1, ..limits }).path(), b"src/sub");
         assert_eq!(run(b"100644 ..\0", limits).path(), b"src/..");
-        assert_eq!(run(b"100644 \xff\0", limits).path(), b"src/\xff");
+        let invalid = run(b"100644 \xff\0", limits);
+        assert_eq!(invalid.path(), b"src/\xff");
+        assert!(core::error::Error::source(&invalid).is_some());
         let error = TreeError::child(&[b'x'; 94], b"abc", TreeWhy::Name);
         assert_eq!(&error.path()[94..], b"/a");
         assert_eq!(TreeError::child(&[b'x'; 100], b"a", TreeWhy::Name).path(), &[b'x'; 96]);
@@ -449,19 +475,22 @@ mod tests {
 
     #[test]
     fn validate_before_visiting() {
-        let mut tree = std::vec::Vec::new();
-        for head in [&b"120000 Link\0"[..], b"100644 other\0", b"40000 link\0"] {
-            tree.extend_from_slice(head);
-            tree.extend_from_slice(&[1; 20]);
+        let heap = blaze_own::testing::heap().alloc();
+        let mut tree = crate::scratch::<u8>(heap);
+        with alloc = heap {
+            for head in [&b"120000 Link\0"[..], b"100644 other\0", b"40000 link\0"] {
+                tree.extend_from_slice(head);
+                tree.extend_from_slice(&[1; 20]);
+            }
         }
-        let root = oid_of(Kind::Tree, &tree);
+        let root = oid_of(Kind::Tree, tree.as_slice());
         let body = std::format!("tree {root}\n\n");
         let commit = oid_of(Kind::Commit, body.as_bytes());
         let run = |want: Oid, commit_bytes: &[u8], tree_bytes: &[u8], limits: Limits| {
             walk_with(
                 want,
                 limits,
-                blaze_own::testing::heap().alloc(),
+                heap,
                 |_, kind, path, out| {
                     let bytes = match kind {
                         Kind::Commit => commit_bytes,
@@ -475,30 +504,34 @@ mod tests {
             .map_err(|e| e.why)
         };
         let limits = Limits::SHIPPED;
-        assert_eq!(run(commit, body.as_bytes(), &tree, limits), Err(TreeWhy::Name));
-        assert_eq!(run(commit, b"", &tree, limits), Err(TreeWhy::Read(PackWhy::Id { want: commit })));
+        assert_eq!(run(commit, body.as_bytes(), tree.as_slice(), limits), Err(TreeWhy::Name));
+        assert_eq!(run(commit, b"", tree.as_slice(), limits), Err(TreeWhy::Read(PackWhy::Id { want: commit })));
         assert_eq!(run(commit, body.as_bytes(), b"", limits), Err(TreeWhy::Read(PackWhy::Id { want: root })));
         let malformed = std::format!("tree {root}extra\n");
         let bad = malformed.as_bytes();
-        assert_eq!(run(oid_of(Kind::Commit, bad), bad, &tree, limits), Err(TreeWhy::Commit));
+        assert_eq!(run(oid_of(Kind::Commit, bad), bad, tree.as_slice(), limits), Err(TreeWhy::Commit));
 
-        let mut unicode = std::vec::Vec::new();
-        for head in ["100644 CAFÉ\0", "100644 café\0"] {
-            unicode.extend_from_slice(head.as_bytes());
-            unicode.extend_from_slice(&[1; 20]);
+        let mut unicode = crate::scratch::<u8>(heap);
+        with alloc = heap {
+            for head in ["100644 CAFÉ\0", "100644 café\0"] {
+                unicode.extend_from_slice(head.as_bytes());
+                unicode.extend_from_slice(&[1; 20]);
+            }
         }
-        let body = std::format!("tree {}\n", oid_of(Kind::Tree, &unicode));
+        let body = std::format!("tree {}\n", oid_of(Kind::Tree, unicode.as_slice()));
         let commit = oid_of(Kind::Commit, body.as_bytes());
-        assert_eq!(run(commit, body.as_bytes(), &unicode, limits), Err(TreeWhy::Name));
+        assert_eq!(run(commit, body.as_bytes(), unicode.as_slice(), limits), Err(TreeWhy::Name));
 
-        let mut dirs = std::vec::Vec::new();
-        for name in [b"40000 a\0", b"40000 b\0"] {
-            dirs.extend_from_slice(name);
-            dirs.extend_from_slice(&oid_of(Kind::Tree, b"").0);
+        let mut dirs = crate::scratch::<u8>(heap);
+        with alloc = heap {
+            for name in [b"40000 a\0", b"40000 b\0"] {
+                dirs.extend_from_slice(name);
+                dirs.extend_from_slice(&oid_of(Kind::Tree, b"").0);
+            }
         }
-        let body = std::format!("tree {}\n", oid_of(Kind::Tree, &dirs));
+        let body = std::format!("tree {}\n", oid_of(Kind::Tree, dirs.as_slice()));
         let commit = oid_of(Kind::Commit, body.as_bytes());
         let bounded = Limits { most_files: 1, most_depth: 1, ..limits };
-        assert_eq!(run(commit, body.as_bytes(), &dirs, bounded), Err(TreeWhy::FilesOver { most: 1 }));
+        assert_eq!(run(commit, body.as_bytes(), dirs.as_slice(), bounded), Err(TreeWhy::FilesOver { most: 1 }));
     }
 }

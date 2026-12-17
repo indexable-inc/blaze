@@ -4,7 +4,6 @@
 //! Canonical ids are local to this image. Solver markers are task-local caches.
 
 use blaze_id::{ContentId, ItemKey};
-use blaze_int::len32;
 
 use crate::guarded::GuardedVec;
 use crate::ids::{MOST_ROWS, PRESETS, TAG_CONST, TAG_LIST, TAG_REGION, TAG_TY, ix};
@@ -59,7 +58,10 @@ pub enum SnapshotError {
 use SnapshotError::{Bounds, Kind, Order, Properties, Reference};
 
 fn narrow(n: usize) -> Result<u32, SnapshotError> {
-    len32(n).map_err(|_| Bounds)
+    match u32::try_from(n) {
+        Ok(count) => Ok(count),
+        Err(_) => Err(Bounds),
+    }
 }
 
 fn align(n: usize) -> Result<usize, SnapshotError> {

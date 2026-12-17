@@ -3,7 +3,7 @@
 
 use blaze_id::ItemKey;
 use blaze_int::{Int, len32};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
 use blaze_own::cap::{CompactVec, Soa};
 
 use crate::guarded::{Guard, GuardedVec, guard};
@@ -281,7 +281,10 @@ pub enum ImplIndexError {
 }
 
 fn index_count(n: usize) -> Result<u32, ImplIndexError> {
-    len32(n).map_err(|_| ImplIndexError::Overflow)
+    match u32::try_from(n) {
+        Ok(count) => Ok(count),
+        Err(_) => Err(ImplIndexError::Overflow),
+    }
 }
 
 /// Column bounds and zero padding are determined solely by the row counts.
@@ -360,7 +363,10 @@ impl TraitImplIndex<'_> {
             size = index_end(size, count)?.1;
         }
         let mut out = blaze_own::Vec::new_in(alloc);
-        out.try_reserve_exact(size).map_err(|_| ImplIndexError::Allocation)?;
+        out.try_reserve_exact(size).map_err(|cause| match cause {
+            AllocFailure::CapacityOverflow { .. } => ImplIndexError::Overflow,
+            AllocFailure::Refused { .. } => ImplIndexError::Allocation,
+        })?;
         out.resize(size, 0u8);
         out[..8].copy_from_slice(INDEX_MAGIC);
         out[8..12].copy_from_slice(&1u32.to_le_bytes());

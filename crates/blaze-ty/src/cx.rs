@@ -264,7 +264,7 @@ impl<'a> TyCx<'a> {
     /// bridge, reading the binding log) turns back into a term. `None` past the variable count.
     pub fn var_node(&self, v: crate::infer::VarId) -> Option<Node> {
         use crate::ids::VarKind;
-        if v.index as usize >= self.vars.var_count(v.kind) {
+        if crate::ids::ix(v.index) >= self.vars.var_count(v.kind) {
             return None;
         }
         let (rows, k, tag) = match v.kind {

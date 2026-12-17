@@ -526,7 +526,8 @@ fn node_at_round_trips_every_node_and_refuses_the_rest() {
             let at = m.draw(tape, 3, vars.len(), 2);
             build(&mut cx.tys, &m, at, &vars, None);
         }
-        let _ = cx.tys.const_value(Ty::uint(UintTy::Usize), u128::from(tape.index(9, "len") as u32));
+        let len = blaze_int::Cast::<usize, u128>::widen(tape.index(9, "len"));
+        let _ = cx.tys.const_value(Ty::uint(UintTy::Usize), len);
         let classes = [
             (crate::ids::TAG_TY, cx.tys.ty.len()),
             (crate::ids::TAG_REGION, cx.tys.re.len()),
@@ -584,7 +585,8 @@ fn tape_op(tape: &Tape, cx: &mut TyCx<'_>, v: &Tape4) {
         let b = if tape.coin("const b var") {
             v.consts[tape.index(v.consts.len(), "const b")]
         } else {
-            cx.tys.const_value(Ty::uint(UintTy::Usize), u128::from(tape.index(3, "value") as u32))
+            let value = blaze_int::Cast::<usize, u128>::widen(tape.index(3, "value"));
+            cx.tys.const_value(Ty::uint(UintTy::Usize), value)
         };
         let _ = cx.eq(a.arg(), b.arg(), &mut AllInvariant);
         return;
