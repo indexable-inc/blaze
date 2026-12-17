@@ -3438,7 +3438,7 @@ impl<'a> TargetTable<'a> {
         }
         let idx = u32_of(self.targets.len())
             .ok_or(TierError::TooLarge { tier: TIER, what: "targets" })?;
-        with alloc = self.targets.1 { self.targets.push(target); }
+        with alloc = self.targets.allocator() { self.targets.push(target); }
         Ok(idx)
     }
 
@@ -3460,7 +3460,7 @@ impl<'a> TargetTable<'a> {
                 .ok_or(TierError::TooLarge { tier: TIER, what: "outside name text" })?;
             let len = u32_of(c_name.len())
                 .ok_or(TierError::TooLarge { tier: TIER, what: "outside name text" })?;
-            with alloc = self.text.1 {
+            with alloc = self.text.allocator() {
                 self.text.extend_from_slice(c_name.as_bytes());
                 self.names.push((sym, start, len));
             }

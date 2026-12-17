@@ -5,7 +5,6 @@
 
 use core::fmt;
 
-use blaze_c::{CDialect, CSafetyMode, FrontState, NONE};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, DropWith, LinearGuard, Refused};
 
@@ -16,6 +15,7 @@ use super::ast::{
 use super::lex::{Keyword as K, Lang, TokenKind as T};
 use super::pp::{PpError, PpToken, Preprocessor, Sym};
 use super::source::Span;
+use crate::{CDialect, CSafetyMode, FrontState, NONE, at};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParseError {
@@ -434,7 +434,7 @@ impl Parser<'_> {
         let Some(token) = self.token(offset).filter(|token| token.kind == T::Ident) else {
             return false;
         };
-        if let Some(&Some(is_typedef)) = self.visible.get(token.sym.0 as usize) {
+        if let Some(&Some(is_typedef)) = self.visible.get(at(token.sym.0)) {
             return is_typedef;
         }
         matches!(self.bytes(token), b"int8_t" | b"uint8_t" | b"int16_t" | b"uint16_t"
@@ -459,7 +459,7 @@ impl Parser<'_> {
         is_typedef: bool,
     ) -> Result<(), ParseError> using alloc: Alloc<'_> {
         if !name.is_none() {
-            let index = name.0 as usize;
+            let index = at(name.0);
             while self.visible.len() <= index {
                 self.visible.try_push(None)?;
             }
@@ -475,7 +475,7 @@ impl Parser<'_> {
     fn leave_scope(&mut self, scope: usize) -> Result<(), ParseError> {
         while self.bindings.len() > scope {
             let binding = self.bindings.pop().ok_or_else(|| self.expected("scoped binding"))?;
-            let Some(slot) = self.visible.as_mut_slice().get_mut(binding.name.0 as usize) else {
+            let Some(slot) = self.visible.as_mut_slice().get_mut(at(binding.name.0)) else {
                 return Err(self.expected("valid binding slot"));
             };
             *slot = binding.previous;
@@ -629,15 +629,17 @@ impl Parser<'_> {
                 ) => break,
             }
         }
-        let quals = flags & QUALIFIERS;
+        let Ok(quals) = u8::try_from(flags & QUALIFIERS) else {
+            return Err(self.expected("type qualifiers"));
+        };
         let mut builtin_kind = None;
         if ty.is_none() {
             let kind = (!builtin.is_empty()).then(|| builtin.kind()).flatten()
                 .ok_or_else(|| self.expected("C type specifier"))?;
-            ty = self.ast.push_builtin_ty(kind, quals as u8, NONE, self.through_previous(span))?;
+            ty = self.ast.push_builtin_ty(kind, quals, NONE, self.through_previous(span))?;
             builtin_kind = Some(kind);
         } else if quals != 0 {
-            ty = self.ast.push_qualified_ty(ty, quals as u8, self.through_previous(span))?;
+            ty = self.ast.push_qualified_ty(ty, quals, self.through_previous(span))?;
         }
         Ok(Specifiers { ty, builtin: builtin_kind, record, span, flags, is_typedef, safety })
     }
@@ -651,8 +653,8 @@ impl Parser<'_> {
     // target-dependent sizes need semantic evaluation by the layout provider.
     fn check_literal_bound(&self, id: NodeId, allow_zero: bool) -> Result<Option<u64>, ParseError> {
         let row = self.ast.get(id).ok_or(AstError::InvalidNode { id })?;
-        let negated = row.kind == NodeKind::ExprUnary && row.flags == UnaryOp::Neg as u16;
-        let positive = row.kind == NodeKind::ExprUnary && row.flags == UnaryOp::Plus as u16;
+        let negated = row.kind == NodeKind::ExprUnary && row.flags == UnaryOp::Neg.code();
+        let positive = row.kind == NodeKind::ExprUnary && row.flags == UnaryOp::Plus.code();
         let operand = if negated || positive { NodeId(row.lhs) } else { id };
         if let Some((value, unsigned)) = self.ast.int_lit_value(operand) {
             if (value == 0 && !allow_zero) || (value != 0 && negated && !unsigned) {
@@ -776,13 +778,13 @@ impl Parser<'_> {
 
     fn record_pack(&self, start_pos: usize) -> Result<Option<u32>, ParseError> {
         let events = self.pp.pack_events();
-        let start = events.partition_point(|event| event.token_index as usize <= start_pos);
+        let start = events.partition_point(|event| at(event.token_index) <= start_pos);
         let previous = start.checked_sub(1)
             .and_then(|i| events.get(i))
             .and_then(|event| event.pack);
         // The AST can record one packing alignment per definition.
         if events.iter().skip(start)
-            .take_while(|event| (event.token_index as usize) < self.pos)
+            .take_while(|event| at(event.token_index) < self.pos)
             .any(|event| event.pack != previous)
         {
             return Err(self.expected("constant packing throughout a record definition"));
@@ -802,7 +804,7 @@ impl Parser<'_> {
             check_chain(ops.len() + 1)?;
             let span = self.span();
             self.pos += 1;
-            let quals = self.qualifiers();
+            let quals = self.qualifiers()?;
             ops.try_push(Derived::Pointer { quals, span: self.through_previous(span) })?;
         }
         let pointer_end = ops.len();
@@ -878,13 +880,16 @@ impl Parser<'_> {
         Ok(name)
     }
 
-    fn qualifiers(&mut self) -> u8 {
+    fn qualifiers(&mut self) -> Result<u8, ParseError> {
         let mut quals = 0;
         while let Some(flag) = self.keyword(0).and_then(qualifier) {
-            quals |= flag as u8;
+            quals |= flag;
             self.pos += 1;
         }
-        quals
+        let Ok(quals) = u8::try_from(quals) else {
+            return Err(self.expected("pointer qualifiers"));
+        };
+        Ok(quals)
     }
 
     fn apply_declarator(
@@ -1074,7 +1079,7 @@ impl Parser<'_> {
         depth: usize,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let scope = self.bindings.len();
-        for index in 0..params.len as usize {
+        for index in 0..at(params.len) {
             let &param = self.ast.list(params).get(index)
                 .ok_or_else(|| self.expected("valid function parameter"))?;
             let row = self.ast.get(param).ok_or(AstError::InvalidNode { id: param })?;
@@ -1476,7 +1481,8 @@ impl Parser<'_> {
                 .ok_or_else(|| self.expected("character literal"))?;
             // The lexer returns a sign- or zero-extended 32-bit C value.
             // Store its bit pattern, including negative plain-char promotions.
-            self.ast.push_char_lit(value as u32, span)?
+            let (bits, _) = crate::model::split(u64::from_ne_bytes(value.to_ne_bytes()));
+            self.ast.push_char_lit(bits, span)?
         } else if token.kind == T::Ident {
             let keyword = self.keyword(0);
             if matches!(keyword, Some(K::True | K::False)) {

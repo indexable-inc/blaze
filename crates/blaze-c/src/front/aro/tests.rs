@@ -1,14 +1,10 @@
 //! Unit tests, zero-stored-allocator layout proofs, leak-checked `Counting::assert_empty()`
-//! runs, and `blaze-sim` property tests for `blaze-c-front`.
+//! runs, and `blaze-sim` property tests for `front::aro`.
 
 #![blaze::sans_io]
 
 use core::mem::size_of;
 
-use blaze_c::{
-    CAbi, CDialect, CSafetyMode, CTarget, Define, DefineValue, Endian, FileNo, FrontEffect, FrontState,
-    HeaderId, Place, RelPath, Request, Root, Scalar, SearchList,
-};
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
@@ -24,6 +20,10 @@ use super::pp::{
 };
 use super::source::{SourceMap, Span};
 use super::{AroFrontEnd, FrontParseError, ParseError};
+use crate::{
+    CAbi, CDialect, CSafetyMode, CTarget, Define, DefineValue, Endian, FileNo, FrontEffect, FrontState,
+    HeaderId, Place, RelPath, Request, Root, Scalar, SearchList,
+};
 
 fn arm64_macos_target() -> CTarget<'static> {
     CTarget {
@@ -100,19 +100,6 @@ fn render_tokens(pp: &Preprocessor) -> CompactString using alloc: Alloc<'_> {
     out
 }
 
-fn push_i64_decimal(
-    out: &mut CompactString,
-    v: i64,
-) using alloc: Alloc<'_> {
-    if v < 0 {
-        out.push('-');
-        let mag = v.unsigned_abs();
-        push_u64_decimal(out, mag);
-    } else {
-        push_u64_decimal(out, v as u64);
-    }
-}
-
 fn push_u64_decimal(
     out: &mut CompactString,
     mut v: u64,
@@ -125,7 +112,7 @@ fn push_u64_decimal(
     let mut i = buf.len();
     while v > 0 {
         i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
+        buf[i] = b'0' + u8::try_from(v % 10).expect("decimal digit");
         v /= 10;
     }
     let s = core::str::from_utf8(&buf[i..]).expect("ASCII");
@@ -201,7 +188,7 @@ fn phase_1_2_line_splicing_and_item_relative_spans() {
             .add_file(Root::Package, RelPath::new("dir/splice.h").expect("path"), raw)
             .expect("add file");
         let sf = sm.get(id).expect("exists");
-        assert_eq!(sf.content_digest(), blaze_c::model::content_digest(raw));
+        assert_eq!(sf.content_digest(), crate::model::content_digest(raw));
         assert_eq!(sf.spliced_bytes(), b"int a;\nfoo = 1;\nbar");
         assert_eq!(sf.header(), HeaderId(0));
 
@@ -220,7 +207,7 @@ fn phase_1_2_line_splicing_and_item_relative_spans() {
         assert_eq!(t_foo.bytes(sf.spliced_bytes()), b"foo");
         let s_foo = sf.span_of(t_foo.start, t_foo.end());
         // Raw bytes for `fo\  \r\no` start right after `\xEF\xBB\xBFint a;\r\n` (3 + 8 = 11), len = 8
-        assert_eq!(&raw[s_foo.at as usize..s_foo.end() as usize], b"fo\\  \r\no");
+        assert_eq!(&raw[crate::at(s_foo.at)..crate::at(s_foo.end())], b"fo\\  \r\no");
         assert_eq!(sf.line_col(s_foo.at), (2, 1));
         assert_eq!(sf.logical_line(t_foo.start), 2);
         // The `o` byte at `t_foo.start + 2` lives on physical line 3!
@@ -528,11 +515,11 @@ fn object_rescan_limits_hide_set_growth() {
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
         let mut src = CompactString::new();
-        for i in 0..=super::pp::MAX_EXPANSION_DEPTH {
+        for i in 0..=u64::try_from(super::pp::MAX_EXPANSION_DEPTH).expect("depth fits u64") {
             src.push_str("#define M");
-            push_u64_decimal(&mut src, i as u64);
+            push_u64_decimal(&mut src, i);
             src.push_str(" M");
-            push_u64_decimal(&mut src, i as u64 + 1);
+            push_u64_decimal(&mut src, i + 1);
             src.push('\n');
         }
         src.push_str("M0\n");
@@ -960,7 +947,7 @@ fn include_paths_reject_drive_prefixes_after_normalization() {
                 arm64_macos_target(), CDialect::C11, Lang::C,
                 RelPath::new("header.h").expect("path"), source,
             ).expect_err("drive prefix");
-            assert!(matches!(error, PpError::Path(blaze_c::PlaceError::Absolute)));
+            assert!(matches!(error, PpError::Path(crate::PlaceError::Absolute)));
             pp.drop_with(alloc);
         }
     }
@@ -1077,7 +1064,7 @@ USER_DEF
         let mut guarded_reads = 0u32;
 
         while state == FrontState::Reading {
-            // Verify `next_front_effect` constructs a real `blaze_c::FrontEffect::Read`.
+            // Verify `next_front_effect` constructs a real `crate::FrontEffect::Read`.
             let mut search_list = SearchList::new(alloc);
             let effect = pp
                 .next_front_effect(&mut search_list)
@@ -1093,7 +1080,7 @@ USER_DEF
                 guarded_reads += 1;
             }
 
-            // Probe search dirs in exact order, matching `blaze_c::import::Import`.
+            // Probe search dirs in exact order, matching `crate::import::Import`.
             let mut candidate = LinearGuard::new(
                 CompactString::new(),
                 move |s: CompactString| s.drop_with(alloc),
@@ -1335,13 +1322,19 @@ int sum(const int a[], int n) {
         let pointer = ast.get(NodeId(parameter.rhs)).expect("decayed pointer");
         assert_eq!(pointer.kind, NodeKind::TyPointer);
         let int = ast.get(NodeId(pointer.lhs)).expect("pointed-to type");
-        assert_eq!(int.flags, BuiltinTyKind::Int as u16 | (super::ast::DeclFlags::CONST << 8));
+        assert_eq!(int.flags, BuiltinTyKind::Int.code() | (super::ast::DeclFlags::CONST << 8));
 
-        let mut seen = [false; NodeKind::ExprVaArg as usize + 1];
+        let mut seen = [
+            (NodeKind::StmtFor, false), (NodeKind::StmtIf, false), (NodeKind::StmtWhile, false),
+            (NodeKind::StmtDoWhile, false), (NodeKind::StmtReturn, false), (NodeKind::StmtContinue, false),
+            (NodeKind::StmtBreak, false), (NodeKind::StmtEmpty, false), (NodeKind::ExprIndex, false),
+        ];
         let mut saw_offsets = false;
         let mut saw_add_assign = false;
         ast.walk_preorder(root, |row, _| {
-            seen[row.kind as usize] = true;
+            for (kind, visited) in &mut seen {
+                *visited |= *kind == row.kind;
+            }
             if row.kind == NodeKind::VarDecl {
                 let decl = ast.var_decl(row.id).expect("variable");
                 if interner.get_bytes(decl.name) == b"offsets" {
@@ -1359,8 +1352,8 @@ int sum(const int a[], int n) {
                 let init = ast.var_decl(parts.init).expect("loop initializer");
                 assert_eq!(interner.get_bytes(init.name), b"i");
                 assert_eq!(ast.int_lit_value(init.init), Some((0, false)));
-                assert_eq!(ast.get(parts.cond).expect("condition").flags, BinaryOp::Lt as u16);
-                assert_eq!(ast.get(parts.step).expect("step").flags, UnaryOp::PreInc as u16);
+                assert_eq!(ast.get(parts.cond).expect("condition").flags, BinaryOp::Lt.code());
+                assert_eq!(ast.get(parts.step).expect("step").flags, UnaryOp::PreInc.code());
                 assert_eq!(ast.get(parts.body).expect("body").kind, NodeKind::StmtCompound);
             }
             if row.kind == NodeKind::StmtIf {
@@ -1368,19 +1361,15 @@ int sum(const int a[], int n) {
                 assert_eq!(ast.get(arms.then_stmt).expect("then arm").kind, NodeKind::StmtContinue);
                 assert_eq!(arms.else_stmt, NodeId::NONE);
             }
-            if row.kind == NodeKind::ExprBinary && row.flags == BinaryOp::AddAssign as u16 {
+            if row.kind == NodeKind::ExprBinary && row.flags == BinaryOp::AddAssign.code() {
                 saw_add_assign = true;
             }
         })
         .expect("walk");
         assert!(saw_offsets);
         assert!(saw_add_assign);
-        for kind in [
-            NodeKind::StmtFor, NodeKind::StmtIf, NodeKind::StmtWhile, NodeKind::StmtDoWhile,
-            NodeKind::StmtReturn, NodeKind::StmtContinue, NodeKind::StmtBreak, NodeKind::StmtEmpty,
-            NodeKind::ExprIndex,
-        ] {
-            assert!(seen[kind as usize], "preorder missed {kind:?}");
+        for (kind, visited) in seen {
+            assert!(visited, "preorder missed {kind:?}");
         }
         front.drop_with(alloc);
     }
@@ -1475,11 +1464,11 @@ __attribute__((blaze_safety("raw"))) static Count read_entry(struct Entry *p) {
             }
             if row.kind == NodeKind::ExprMember {
                 assert_eq!(interner.get_bytes(Sym(row.rhs)), b"value");
-                members[row.flags as usize] = true;
+                members[usize::from(row.flags)] = true;
                 if row.flags == 1 {
                     let base = ast.get(NodeId(row.lhs)).expect("arrow base");
                     assert_eq!(base.kind, NodeKind::ExprBinary);
-                    assert_eq!(base.flags, BinaryOp::Add as u16);
+                    assert_eq!(base.flags, BinaryOp::Add.code());
                 }
             }
             seen[0] |= row.kind == NodeKind::ExprSizeofType;
@@ -1831,12 +1820,14 @@ fn sim_if_expr_signed_unsigned_oracle() {
         let a_bits = if a_neg { 0u64.wrapping_sub(a_mag) } else { a_mag };
         let b_bits = if b_neg { 0u64.wrapping_sub(b_mag) } else { b_mag };
         let promoted_u = a_uns || b_uns;
+        let a_signed = i64::from_ne_bytes(a_bits.to_ne_bytes());
+        let b_signed = i64::from_ne_bytes(b_bits.to_ne_bytes());
 
         let expected: bool = match op {
-            0 => if promoted_u { a_bits < b_bits } else { (a_bits as i64) < (b_bits as i64) },
-            1 => if promoted_u { a_bits <= b_bits } else { (a_bits as i64) <= (b_bits as i64) },
-            2 => if promoted_u { a_bits > b_bits } else { (a_bits as i64) > (b_bits as i64) },
-            3 => if promoted_u { a_bits >= b_bits } else { (a_bits as i64) >= (b_bits as i64) },
+            0 => if promoted_u { a_bits < b_bits } else { a_signed < b_signed },
+            1 => if promoted_u { a_bits <= b_bits } else { a_signed <= b_signed },
+            2 => if promoted_u { a_bits > b_bits } else { a_signed > b_signed },
+            3 => if promoted_u { a_bits >= b_bits } else { a_signed >= b_signed },
             4 => a_bits == b_bits,
             5 => a_bits != b_bits,
             6 => a_bits.wrapping_add(b_bits) != 0,
@@ -1899,7 +1890,9 @@ fn sim_if_expr_signed_unsigned_oracle() {
                 RelPath::new("sim_if.h").expect("path"),
                 src.as_str().as_bytes(),
             )
-            .map_err(|_| broke!(oracle: "preprocessor error on valid #if expression"))?;
+            .map_err(|cause| {
+                broke!(oracle: "preprocessor error on valid #if expression ", format_args!("{:?}", cause))
+            })?;
             let truthy = pp.tokens().len() == 1 && pp.token_text(pp.tokens()[0]) == "OK";
             truthy
         };
@@ -1952,7 +1945,7 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                     0 => {
                         // push, align
                         src.push_str("#pragma pack(push, ");
-                        push_u64_decimal(&mut src, align_val as u64);
+                        push_u64_decimal(&mut src, u64::from(align_val));
                         src.push_str(")\n");
                         model_stack.push((0, model_pack));
                         model_pack = Some(align_val);
@@ -1963,7 +1956,7 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                         let tag = if label <= 1 { 1 } else { 2 };
                         src.push_str(if tag == 1 { "L1" } else { "L2" });
                         src.push_str(", ");
-                        push_u64_decimal(&mut src, align_val as u64);
+                        push_u64_decimal(&mut src, u64::from(align_val));
                         src.push_str(")\n");
                         model_stack.push((tag, model_pack));
                         model_pack = Some(align_val);
@@ -1995,7 +1988,7 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                             model_pack = None;
                         } else {
                             src.push_str("#pragma pack(");
-                            push_u64_decimal(&mut src, align_val as u64);
+                            push_u64_decimal(&mut src, u64::from(align_val));
                             src.push_str(")\n");
                             model_pack = Some(align_val);
                         }
@@ -2003,7 +1996,7 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                 }
                 // Emit a marker token at each step so pack events stay distinct.
                 src.push_str("t");
-                push_i64_decimal(&mut src, step as i64);
+                push_u64_decimal(&mut src, u64::try_from(step).expect("step fits u64"));
                 src.push('\n');
             }
 
@@ -2018,7 +2011,9 @@ fn sim_pragma_pack_stack_and_macro_pasting_oracle() {
                 RelPath::new("sim_pack.h").expect("path"),
                 src.as_str().as_bytes(),
             )
-            .map_err(|_| broke!(oracle: "preprocess failed on valid pack/macro program"))?;
+            .map_err(|cause| {
+                broke!(oracle: "preprocess failed on valid pack/macro program ", format_args!("{:?}", cause))
+            })?;
 
             if pp.current_pack() != model_pack {
                 return Err(broke!(oracle: "pack stack mismatch"));
@@ -2108,7 +2103,9 @@ fn sim_deterministic_include_dag_and_read_lists() {
                             lang: Lang::C,
                         },
                     )
-                    .map_err(|_| broke!(oracle: "begin failed"))?;
+                    .map_err(|cause| {
+                        broke!(oracle: "begin failed ", format_args!("{:?}", cause))
+                    })?;
                 let mut fno = 0u32;
                 while st == FrontState::Reading {
                     let pending = pp
@@ -2152,11 +2149,15 @@ fn sim_deterministic_include_dag_and_read_lists() {
                                 PpInput::File { file: FileNo(fno), place, text: bytes },
                             );
                             fno += 1;
-                            step_res.map_err(|_| broke!(oracle: "step file failed"))?
+                            step_res.map_err(|cause| {
+                                broke!(oracle: "step file failed ", format_args!("{:?}", cause))
+                            })?
                         }
                         None => pp
                             .step(PpInput::Missing)
-                            .map_err(|_| broke!(oracle: "unexpected missing"))?,
+                            .map_err(|cause| {
+                                broke!(oracle: "unexpected missing ", format_args!("{:?}", cause))
+                            })?,
                     };
                 }
                 if st != FrontState::Done {
@@ -2344,7 +2345,7 @@ fn standalone_buffer_finishes_probes_and_refuses_missing_or_absolute_headers() {
         let mut pp = Preprocessor::new();
         let result = pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
             b"#include \"./C:/../local.h\"\n");
-        assert_eq!(result, Err(PpError::Path(blaze_c::PlaceError::Absolute)));
+        assert_eq!(result, Err(PpError::Path(crate::PlaceError::Absolute)));
         pp.drop_with(alloc);
     }
     counting.assert_empty();

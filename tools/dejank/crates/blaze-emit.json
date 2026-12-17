@@ -1,6 +1,6 @@
 {
   "crate": "blaze-emit",
-  "status": "dirty",
+  "status": "clean",
   "wave": 3,
   "last_pr": 4130,
   "fixed": [
@@ -339,12 +339,9 @@
   ],
   "open": [],
   "placement": {
-    "optimal": false,
-    "split_candidates": [
-      "blaze-ra",
-      "blaze-cfg-layout"
-    ],
-    "notes": "H318 extracted both encoders and ABI planning. blaze-ra still needs MFunc separated from SME2 and SFI emission and mra_chordal detached from scratch_vec. blaze-cfg-layout still needs the PGO successor walk and scalar helpers used by layout."
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The emitter owns instruction selection, tier policy, final encoding, SFI metering and native execution tests. It consumes the shared CFG layout, machine IR, register allocator, ABI and encoder crates."
   },
   "conclusions": [
     "H138 audited production and test sources. Production has zero unsafe constructs and lib.rs enforces #![cfg_attr(not(test), forbid(unsafe_code))]. This was a source audit only. Compilation, Miri and native execution were not run.",
@@ -366,6 +363,7 @@
     "H200 found no issues in ARM64 encoding bounds (B/BL/B.cond/CBZ/CBNZ/TBZ/TBNZ/ADR/ADRP/LDR/STR/LDUR/STUR/LDP/STP/ADD/SUB) or x86-64 encoding bounds (disp8/disp32/rel32/REX/ModRM/SIB/EVEX). The static audit also found ABI, stack, shrink-wrap, parallel-move, swap-cycle, division, shift and FP-conversion paths clean.",
     "H200 swept 62 production and test files (29,771 lines) for Stage-0 compatibility and finite-enum wildcards. Found 0 if let/while let chains, 0 + use<, 0 #[allow(], 0 split_at_checked/first_chunk*/last_chunk*, 5 Stage-0-supported checked_next_multiple_of calls and 0 forbidden finite-enum _ => arms. H200 used static source audit only, with no local builds or tests per Horde policy.",
     "H263 reviewed 100 Rust files against the sibling sources at local origin/main, including test and SFI paths. No signature mismatch or remaining listed Stage-0 construct was found. All five checked alignments now reject zero and overflow. Static audit only. Stage 3 and Stage 4 bytes were not compared.",
-    "H318 moved instruction encoding and ABI planning into blaze-enc-a64, blaze-enc-x64 and blaze-abi. blaze-emit re-exports the existing module paths and retains LIR Spectre policy, SFI verification, selector integration and native execution tests. Static review only."
+    "H318 moved instruction encoding and ABI planning into blaze-enc-a64, blaze-enc-x64 and blaze-abi. blaze-emit re-exports the existing module paths and retains LIR Spectre policy, SFI verification, selector integration and native execution tests. Static review only.",
+    "H340 moved block layout and CFG traversal into blaze-cfg-layout and machine SSA and register allocation into blaze-ra. The existing opt paths remain available. Static review only."
   ]
 }

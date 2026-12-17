@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), forbid(unsafe_code))]
 //! Pressure capping and chordal coloring for the AArch64 register banks.
 //!
 //! The sweeps are linear in program points and input segments for the fixed-size
@@ -980,27 +979,35 @@ pub(super) fn allocate<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing {
     use blaze_own::Alloc;
+    use blaze_tier::{CallClobbers, Os};
+
+    #[cfg(test)]
     use blaze_sim::{Broke, Config, Tape};
-    use blaze_tier::{CallClobbers, Os, RegSet};
+    #[cfg(test)]
+    use blaze_tier::RegSet;
+    #[cfg(test)]
+    use super::{Csr, fill_csr, lex_bfs, pressure_witness, verify_peo_chordal};
+    #[cfg(test)]
+    use crate::{mfunc::VecAluOp, mra::allocate_mfunc};
 
-    use super::{AllocLoc, Csr, NONE, PReg, RegBank, Vec, VRegMeta, fill_csr, lex_bfs, pressure_witness};
-    use super::{meta_ranges, reg_hw, scratch_vec, to_idx, verify_peo_chordal};
-    use crate::opt::mfunc::{
-        AddrMode, FpAluOp, MBlock, MFunc, MFuncOpts, MInstFlags, MOp, MReg, MemSize, VRegClass, VecAluOp, mverify,
+    use super::{AllocLoc, ChordalRaStats, NONE, PReg, RegBank, Vec, VRegMeta};
+    use super::{meta_ranges, reg_hw, scratch_vec, to_idx};
+    use crate::mfunc::{
+        AddrMode, FpAluOp, MBlock, MFunc, MFuncOpts, MInstFlags, MOp, MReg, MVerifyError,
+        MemSize, VRegClass, mverify,
     };
-    use crate::opt::mra::{MRaOpts, MRaOut, allocate_mfunc, allocate_mfunc_with, visit_op_defs, visit_op_uses};
+    use crate::mra::{MRaError, MRaOpts, MRaOut, allocate_mfunc_with, visit_op_defs, visit_op_uses};
 
-    fn test_alloc() -> Alloc<'static> {
-        blaze_own::testing::heap().alloc()
-    }
+    use crate::mra::fixtures::test_alloc;
 
     fn new_ssa() -> MFunc<'static> {
         MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: true, ret_live_gprs: 1, alloc: test_alloc() })
     }
 
+    #[cfg(test)]
     fn check_graph(n: usize, edges: &[(usize, usize, ())], want: Option<usize>) {
         with alloc = test_alloc() {
             let mut off = scratch_vec(Vec::from_elem(0, n + 1));
@@ -1390,27 +1397,25 @@ mod tests {
         f.rebuild_cfg(test_alloc());
     }
 
-    #[test]
-    fn chordal_preserves_incoming_return_gpr() {
-        crate::opt::mra::tests::check_return_passthrough(|f, opts| {
-            let out = allocate_mfunc_with::<false>(f, opts, test_alloc(), |input, m, r, loc, linear| {
-                assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(0));
-                // Reproduce the original omission in the certificate too. The
-                // oracle must catch the overwrite without relying on the mask.
-                with alloc = test_alloc() {
-                    let mut broken = scratch_vec(Vec::from_elem(m[0], m.len()));
-                    broken.copy_from_slice(m);
-                    broken[0].forbidden_phys.0 &= !1;
-                    let mut assigned = scratch_vec(Vec::from_elem(AllocLoc::Unassigned, loc.len()));
-                    assigned.copy_from_slice(loc);
-                    assigned[0] = AllocLoc::Reg(PReg::Gpr(0));
-                    assert_eq!(oracle(input, opts, &broken, r, &assigned, linear),
-                        Err("overlapping live virtual registers share a physical register"));
-                }
-            }).expect("chordal allocation");
-            assert_eq!(out.stats.chordal.chordal_fns, 1);
-            out
-        });
+    #[cfg(feature = "test-support")]
+    pub fn allocate_passthrough(f: &mut MFunc<'static>, opts: MRaOpts<'static>) -> MRaOut {
+        let out = allocate_mfunc_with::<false>(f, opts, test_alloc(), |input, m, r, loc, linear| {
+            assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(0));
+            // Reproduce the original omission in the certificate too. The
+            // oracle must catch the overwrite without relying on the mask.
+            with alloc = test_alloc() {
+                let mut broken = scratch_vec(Vec::from_elem(m[0], m.len()));
+                broken.copy_from_slice(m);
+                broken[0].forbidden_phys.0 &= !1;
+                let mut assigned = scratch_vec(Vec::from_elem(AllocLoc::Unassigned, loc.len()));
+                assigned.copy_from_slice(loc);
+                assigned[0] = AllocLoc::Reg(PReg::Gpr(0));
+                assert_eq!(oracle(input, opts, &broken, r, &assigned, linear),
+                    Err("overlapping live virtual registers share a physical register"));
+            }
+        }).expect("chordal allocation");
+        assert_eq!(out.stats.chordal.chordal_fns, 1);
+        out
     }
 
     #[test]
@@ -1438,15 +1443,15 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Default)]
-    struct Shape {
-        gprs: u16,
-        fps: u16,
-        rounds: u16,
-        arms: u8,
-        nested: bool,
-        call: Option<CallClobbers>,
-        fixed: bool,
-        reserved: u32,
+    pub struct Shape {
+        pub gprs: u16,
+        pub fps: u16,
+        pub rounds: u16,
+        pub arms: u8,
+        pub nested: bool,
+        pub call: Option<CallClobbers>,
+        pub fixed: bool,
+        pub reserved: u32,
     }
 
     struct Fixture {
@@ -1602,9 +1607,50 @@ mod tests {
         assert_eq!(out.clobbers.clobbered.0, writes);
     }
 
-    fn check_fixture(input: &mut Fixture, shape: Shape) -> Result<MRaOut, Broke> {
+    enum FixtureError {
+        Input(MVerifyError),
+        Allocation(MRaError),
+        Output(MVerifyError),
+        Violation(&'static str),
+        EmptyGraph(ChordalRaStats),
+        ExcessColors(ChordalRaStats),
+    }
+
+    impl core::fmt::Debug for FixtureError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Input(why) => write!(f, "input verification: {why:?}"),
+                Self::Allocation(why) => write!(f, "allocation: {why:?}"),
+                Self::Output(why) => write!(f, "output verification: {why:?}"),
+                Self::Violation(why) => f.write_str(why),
+                Self::EmptyGraph(stats) => write!(f, "expected a nonempty chordal graph: {stats:?}"),
+                Self::ExcessColors(stats) => write!(f, "color count exceeds clique width: {stats:?}"),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl From<FixtureError> for Broke {
+        fn from(error: FixtureError) -> Self {
+            let message = alloc::format!("{error:?}");
+            if matches!(error, FixtureError::Input(_)) {
+                Broke::Harness(message)
+            } else {
+                Broke::Oracle(message)
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn allocated_loop(shape: Shape) -> (MFunc<'static>, MRaOut) {
+        let mut input = fixture(shape);
+        let out = check_fixture(&mut input, shape).expect("verified allocation");
+        (input.func, out)
+    }
+
+    fn check_fixture(input: &mut Fixture, shape: Shape) -> Result<MRaOut, FixtureError> {
         assert!(input.func.is_ssa);
-        mverify(&input.func).map_err(|why| Broke::Harness(format!("input verification: {why:?}")))?;
+        mverify(&input.func).map_err(FixtureError::Input)?;
         let mut valid = Err("allocation bypassed observation");
         let opts = MRaOpts {
             call_clobbers: input.calls.as_slice(),
@@ -1631,23 +1677,23 @@ mod tests {
                     }
                 }
             }
-        }).map_err(|why| Broke::Oracle(format!("allocation: {why:?}")))?;
-        let frame = valid.map_err(|why| Broke::Oracle(why.into()))?;
+        }).map_err(FixtureError::Allocation)?;
+        let frame = valid.map_err(FixtureError::Violation)?;
         check_rewrite(&input.func, &out, frame, shape.call);
-        mverify(&input.func).map_err(|why| Broke::Oracle(format!("output verification: {why:?}")))?;
+        mverify(&input.func).map_err(FixtureError::Output)?;
         if input.func.is_ssa || !input.func.copy_pairs.is_empty()
             || input.func.ops.iter().any(|op| matches!(op, MOp::ParallelCopy { .. }))
         {
-            return Err(Broke::Oracle("allocation left unlowered machine SSA".into()));
+            return Err(FixtureError::Violation("allocation left unlowered machine SSA"));
         }
         let stats = out.stats.chordal;
         if stats.chordal_fns != 1 || stats.max_clique_width == 0 {
-            return Err(Broke::Oracle(format!("expected a nonempty chordal graph: {stats:?}")));
+            return Err(FixtureError::EmptyGraph(stats));
         }
         if shape.call.is_none() && shape.reserved == 0 && !shape.fixed
             && stats.spills_inserted == 0 && stats.colors_used != stats.max_clique_width
         {
-            return Err(Broke::Oracle(format!("color count exceeds clique width: {stats:?}")));
+            return Err(FixtureError::ExcessColors(stats));
         }
         Ok(out)
     }
@@ -1901,77 +1947,35 @@ mod tests {
         assert_eq!(regs[0], Some(512 * 17 + 512 * 513 / 2));
     }
 
-    #[test]
-    fn up_to_ten_thousand_instructions_have_linear_ranges_and_rewrite_size() {
-        // Keep the first value live for the whole chain. Each subsequent
-        // definition interferes with it and dies at the next instruction.
-        use core::alloc::{AllocError, Allocator, Layout};
-        use core::cell::Cell;
-        use core::ptr::NonNull;
-        use blaze_own::{Erased, testing::TestHeap};
-
-        // Count cumulative allocation traffic, including all growth and temporary
-        // graph storage. Allocator's default grow, grow_zeroed and shrink
-        // allocate the replacement through this wrapper before freeing the old block.
-        struct Traffic(Cell<usize>);
-
-        // SAFETY: All allocations and deallocations use the same TestHeap and
-        // unmodified layout. The counter is private to this single-threaded test.
-        unsafe impl Allocator for Traffic {
-            fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-                let total = self.0.get().checked_add(layout.size()).ok_or(AllocError)?;
-                let block = TestHeap.allocate(layout)?;
-                self.0.set(total);
-                Ok(block)
-            }
-
-            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-                // SAFETY: The caller supplies a live block returned by TestHeap.
-                unsafe { TestHeap.deallocate(ptr, layout); }
-            }
+    #[cfg(feature = "test-support")]
+    pub fn sparse_chain(n: usize, alloc: Alloc<'_>, traffic: &core::cell::Cell<usize>) -> usize {
+        let mut f = MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: true, ret_live_gprs: 1, alloc });
+        let entry = f.new_block(false);
+        f.begin_block(entry);
+        let base = gpr(&mut f);
+        add_imm(&mut f, base, MReg::gpr(0), 1);
+        let mut last = base;
+        for _ in 0..n - 3 {
+            last = sum(&mut f, last, base);
         }
-
-        let mut baseline = 0;
-        for n in [1_000usize, 2_000, 4_000, 8_000, 10_000] {
-            let traffic = Erased::new(Traffic(Cell::new(0)));
-            let alloc = traffic.handle();
-            let mut f = MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: true, ret_live_gprs: 1, alloc });
-            let entry = f.new_block(false);
-            f.begin_block(entry);
-            let base = gpr(&mut f);
-            add_imm(&mut f, base, MReg::gpr(0), 1);
-            let mut last = base;
-            for _ in 0..n - 3 {
-                last = sum(&mut f, last, base);
-            }
-            finish(&mut f, entry, last, false);
-            assert_eq!(f.ops.len(), n);
-            let opts = MRaOpts::default();
-            traffic.inner().0.set(0);
-            let out = allocate_mfunc_with::<false>(&mut f, opts, alloc, |input, m, r, loc, linear| {
-                assert_eq!(m.len(), n - 2);
-                assert_eq!(r.len(), m.len());
-                assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(0));
-            }).expect("large sparse interference graph");
-            let bytes = traffic.inner().0.get();
-            assert!(bytes > 0);
-            if n == 1_000 {
-                baseline = bytes;
-            } else {
-                // Doublings keep geometric buffers at matching fill ratios.
-                // The final 10k case straddles an extra capacity boundary.
-                let factor = if n == 10_000 { 2 } else { 1 };
-                let budget = baseline * (n / 1_000) * factor * 115 / 100;
-                assert!(bytes <= budget, "{n} instructions allocated {bytes} bytes (limit {budget})");
-            }
-            check_rewrite(&f, &out, 0, None);
-            assert_eq!(f.ops.len(), n);
-            assert_eq!(to_idx(out.stats.vregs_allocated), n - 2);
-            assert_eq!(out.stats.chordal.chordal_fns, 1);
-            assert_eq!(out.stats.chordal.max_clique_width, 2);
-            assert_eq!(out.stats.chordal.colors_used, 2);
-            assert_eq!(mverify(&f), Ok(()));
-        }
+        finish(&mut f, entry, last, false);
+        assert_eq!(f.ops.len(), n);
+        let opts = MRaOpts::default();
+        traffic.set(0);
+        let out = allocate_mfunc_with::<false>(&mut f, opts, alloc, |input, m, r, loc, linear| {
+            assert_eq!(m.len(), n - 2);
+            assert_eq!(r.len(), m.len());
+            assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(0));
+        }).expect("large sparse interference graph");
+        let bytes = traffic.get();
+        check_rewrite(&f, &out, 0, None);
+        assert_eq!(f.ops.len(), n);
+        assert_eq!(to_idx(out.stats.vregs_allocated), n - 2);
+        assert_eq!(out.stats.chordal.chordal_fns, 1);
+        assert_eq!(out.stats.chordal.max_clique_width, 2);
+        assert_eq!(out.stats.chordal.colors_used, 2);
+        assert_eq!(mverify(&f), Ok(()));
+        bytes
     }
 
     #[test]
@@ -1999,59 +2003,5 @@ mod tests {
             check_fixture(&mut fixture(shape), shape)?;
             Ok(())
         });
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fn native_parity(shape: Shape) -> MRaOut {
-        use crate::opt::mra::tests::{compile_executable, junk_callee};
-
-        let mut input = fixture(shape);
-        let out = check_fixture(&mut input, shape).expect("verified allocation");
-        let alloc = test_alloc();
-        let callee = junk_callee(alloc);
-        let exec = compile_executable(&input.func, &out, alloc);
-        // SAFETY: Both mappings are live AAPCS64 functions. The caller takes X0 and X1
-        // as inputs, returns X0, and the frame saves modified nonvolatile registers and LR.
-        let call: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
-        for base in [0u64, 1, 42, 0x1234] {
-            let swap = if shape.rounds % 2 == 0 { 2 * 5 + 19 } else { 2 * 19 + 5 };
-            let gprs: u64 = (1..=u64::from(shape.gprs))
-                .map(|i| if i % 4 == 0 { i } else { base + i })
-                .sum();
-            let fps: u64 = (1..=u64::from(shape.fps)).map(|i| base + i).sum();
-            assert_eq!(call(base, callee.code_address()), swap + gprs + fps);
-        }
-        out
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[test]
-    fn apple_silicon_unspilled_loop_with_phi_swaps() {
-        let out = native_parity(Shape { gprs: 18, fps: 12, rounds: 7, arms: 3, ..Shape::default() });
-        assert_eq!(out.stats.chordal.spills_inserted, 0);
-        assert_eq!(out.stats.chordal.colors_used, out.stats.chordal.max_clique_width);
-        assert!(out.stats.chordal.coalesced_copies > 0);
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[test]
-    fn apple_silicon_spills_both_banks_across_calls() {
-        let out = native_parity(Shape {
-            gprs: 38, fps: 33, rounds: 4, arms: 2, call: Some(CallClobbers::C_ABI_ARM64),
-            ..Shape::default()
-        });
-        assert!(out.stats.chordal.spills_inserted > 0 && out.spill_bytes > 0);
-        assert_ne!(out.used_callee_saved_fps, 0);
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[test]
-    fn apple_silicon_nested_loop_preserves_live_values_across_calls() {
-        let out = native_parity(Shape {
-            gprs: 4, fps: 3, rounds: 5, arms: 4, nested: true, call: Some(CallClobbers::C_ABI_ARM64),
-            ..Shape::default()
-        });
-        assert_ne!(out.used_callee_saved_gprs, 0);
-        assert_eq!(out.stats.chordal.spills_inserted, 0);
     }
 }

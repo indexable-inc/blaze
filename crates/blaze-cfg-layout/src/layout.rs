@@ -1,9 +1,7 @@
-#![forbid(unsafe_code)]
 //! Unified, deterministic, SoA **`BlockFreq` + Newell–Pupyrev `Ext-TSP` Basic-Block Layout Engine**
 //! for `TierName::Optimizer` (shared by AArch64 and x86-64 emitters).
 //!
-//! The shared CFG walk lives in pgo. Layout adds BPG2 edge weights and the
-//! scalar table helpers, independent of either selector.
+//! Layout and profile-guided tier selection share the same successor walk.
 //!
 //! Replaces both `isel.rs::compute_hot_emit_layout` and
 //! `release_opts.rs::{compute_block_order, hoist_multi_pred_br_latches}` with a single
@@ -40,13 +38,13 @@
 //!    - Pins entry block `0` at `order[0]`, sinks all cold blocks to the tail in deterministic RPO
 //!      order, and marks rotated multi-pred latches in `is_loop_hdr` for 16B alignment.
 
+use core::alloc::Allocator;
 use core::cmp::Reverse;
 
 use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa};
 
-use super::pgo::for_each_succ;
 use crate::scalar::{
     at_bool, at_u8, at_u32, at_u64, at_u128, at_usize, has_flag, set_at, set_flag, to_idx,
     u32_or_max as u32_of,
@@ -118,9 +116,70 @@ const COMPACT_FAST_PATH_MIN_SLOW_BYTES: u32 = 16;
 /// while_back_ext`).
 const MAX_ENTRY_DEPTH_DIST: u8 = 2;
 
+/// Verified LIR block IDs index the view's block table in both directions.
+#[inline]
+pub fn for_each_succ(view: &View<'_>, block: usize, mut f: impl FnMut(usize)) {
+    let Ok(src) = u32::try_from(block) else { return };
+    blaze_lir::cfg::for_each_succ(view, src, |dst| {
+        // The CFG walker only visits successors below view.blocks().
+        f(dst as usize);
+    });
+}
+
+/// Forward-only layouts are acyclic by construction. Reordered blocks can have
+/// backward edges even when the CFG is acyclic.
+pub fn has_backward_edge(view: View<'_>) -> bool {
+    for b in 0..view.blocks() {
+        let Ok(b_u32) = u32::try_from(b) else {
+            return true;
+        };
+        let mut has_backedge = false;
+        blaze_lir::cfg::for_each_succ(&view, b_u32, |s| {
+            if s <= b_u32 {
+                has_backedge = true;
+            }
+        });
+        if has_backedge {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect any cycle in verified LIR, including irreducible cycles. Avoid a full
+/// function summary: its escape fixed point may rescan a reversed chain of
+/// block arguments once per block. Kahn's algorithm visits each edge twice.
+pub fn view_has_loops<A: Allocator>(view: View<'_>, alloc: &A) -> bool {
+    if !has_backward_edge(view) {
+        return false;
+    }
+    let blocks = view.blocks();
+    let mut incoming = Vec::from_elem_in(0usize, blocks, alloc);
+    for block in 0..blocks {
+        for_each_succ(&view, block, |to| incoming[to] += 1);
+    }
+    let mut ready = Vec::with_capacity_in(blocks, alloc);
+    for (block, &count) in incoming.iter().enumerate() {
+        if count == 0 {
+            ready.push(block);
+        }
+    }
+    let mut remaining = blocks;
+    while let Some(block) = ready.pop() {
+        remaining -= 1;
+        for_each_succ(&view, block, |to| {
+            incoming[to] -= 1;
+            if incoming[to] == 0 {
+                ready.push(to);
+            }
+        });
+    }
+    remaining != 0
+}
+
 /// Unified basic-block emission order, loop/cold metadata, block frequencies, and flat CSR edge
 /// weights produced by [`compute_block_layout`] / [`compute_block_layout_with_pgo`].
-pub(crate) struct BlockLayout<'a> {
+pub struct BlockLayout<'a> {
     pub order: Vec<usize, Alloc<'a>>,
     pub loop_depth: Vec<u32, Alloc<'a>>,
     pub is_loop_hdr: Vec<bool, Alloc<'a>>,
@@ -136,7 +195,7 @@ pub(crate) struct BlockLayout<'a> {
 impl<'a> BlockLayout<'a> {
     /// Returns the total solved edge weight from `src` to `dst` (`0` if no edge or out of bounds).
     #[inline]
-    pub(crate) fn edge_weight_between(&self, src: usize, dst: usize) -> u64 {
+    pub fn edge_weight_between(&self, src: usize, dst: usize) -> u64 {
         let (Some(&start), Some(&end)) = (self.edge_off.get(src), self.edge_off.get(src.saturating_add(1))) else {
             return 0;
         };
@@ -158,7 +217,7 @@ impl<'a> BlockLayout<'a> {
 /// Skips zero-cost SSA pseudo-ops, conversions, addressing (`PtrAdd`), unconditional `Jump`, and
 /// immediate shifts that fold into addressing modes or barrel-shifter operands.
 #[inline]
-pub(crate) fn block_size_bytes(view: &View<'_>, block: usize) -> u32 {
+pub fn block_size_bytes(view: &View<'_>, block: usize) -> u32 {
     if block >= view.blocks() {
         return 4;
     }
@@ -168,14 +227,14 @@ pub(crate) fn block_size_bytes(view: &View<'_>, block: usize) -> u32 {
 
 /// Computes the unified `BlockFreq` + Newell–Pupyrev `Ext-TSP` basic-block layout using static
 /// Wu–Larus + loop-nest branch probabilities (zero PGO callback overhead).
-pub(crate) fn compute_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -> BlockLayout<'a> {
+pub fn compute_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -> BlockLayout<'a> {
     compute_block_layout_with_pgo(view, None, alloc)
 }
 
 /// Maps a `BPG2` [`Bpg2View`] [`blaze_bpg2::BranchEntropyEntry`] for `src_block` in `body` to
 /// `(taken, not_taken)` branch counts for [`compute_block_layout_with_pgo`].
 #[inline]
-pub(crate) fn bpg2_branch_weights(
+pub fn bpg2_branch_weights(
     view: &View<'_>,
     profile: Bpg2View<'_>,
     body: impl Into<Bpg2BodyKey>,
@@ -187,7 +246,7 @@ pub(crate) fn bpg2_branch_weights(
 /// Computes the unified `BlockFreq` + Newell–Pupyrev `Ext-TSP` basic-block layout driven by
 /// persisted `BPG2` branch counts (`BranchEntropyEntry::{taken, not_taken}`) for `body`,
 /// falling back to static Wu–Larus + loop-nest heuristics for branches absent from `profile`.
-pub(crate) fn compute_block_layout_with_bpg2<'a>(
+pub fn compute_block_layout_with_bpg2<'a>(
     view: &View<'_>,
     profile: Bpg2View<'_>,
     body: impl Into<Bpg2BodyKey>,
@@ -203,7 +262,7 @@ pub(crate) fn compute_block_layout_with_bpg2<'a>(
 /// Fast `O(V + E)` RPO-only basic-block layout for `EmitProfile::Fast` cold compilation:
 /// skips instruction body scanning, backward natural-loop BFS, Wu–Larus frequency solving, and
 /// Ext-TSP chain merging while preserving entry block `0` first and exact block coverage.
-pub(crate) fn compute_fast_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -> BlockLayout<'a> {
+pub fn compute_fast_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -> BlockLayout<'a> {
     let blocks = view.blocks();
     if blocks == 0 {
         let mut edge_off = Vec::with_capacity_in(1, alloc);
@@ -273,7 +332,7 @@ pub(crate) fn compute_fast_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -
 
 /// Computes the unified `BlockFreq` + Newell–Pupyrev `Ext-TSP` basic-block layout with optional
 /// PGO branch weights `branch_weights(src_block, then_target_block) -> Option<(taken, not_taken)>`.
-pub(crate) fn compute_block_layout_with_pgo<'a>(
+pub fn compute_block_layout_with_pgo<'a>(
     view: &View<'_>,
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     alloc: Alloc<'a>,
@@ -1965,7 +2024,7 @@ mod tests {
     use super::{block_size_bytes, compute_block_layout, compute_block_layout_with_pgo};
 
     fn test_alloc() -> Alloc<'static> {
-        Alloc::global()
+        blaze_own::testing::heap().alloc()
     }
 
     fn idx_of(blk: Block) -> usize {

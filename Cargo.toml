@@ -216,9 +216,11 @@ blaze-build.opt-level = 2
 blaze-lir.opt-level = 2
 blaze-portable-pgo.opt-level = 2
 blaze-abi.opt-level = 2
+blaze-cfg-layout.opt-level = 2
 blaze-emit.opt-level = 2
 blaze-enc-a64.opt-level = 2
 blaze-enc-x64.opt-level = 2
+blaze-ra.opt-level = 2
 blaze-ed25519.opt-level = 2
 blaze-pqc.opt-level = 2
 blaze-bzip2.opt-level = 2
@@ -369,7 +371,6 @@ blaze-build-script = { path = "crates/blaze-build-script", features = ["runner"]
 blaze-bytes = { path = "crates/blaze-bytes" }
 blaze-bzip2 = { path = "crates/blaze-bzip2" }
 blaze-c = { path = "crates/blaze-c" }
-blaze-c-front = { path = "crates/blaze-c-front" }
 blaze-cad = { path = "crates/blaze-cad" }
 blaze-cad-cloth = { path = "crates/blaze-cad-cloth" }
 blaze-cad-field = { path = "crates/blaze-cad-field" }
@@ -383,6 +384,7 @@ blaze-cas = { path = "crates/blaze-cas" }
 blaze-causal = { path = "crates/blaze-causal" }
 blaze-cbor = { path = "crates/blaze-cbor" }
 blaze-cert = { path = "crates/blaze-cert" }
+blaze-cfg-layout = { path = "crates/blaze-cfg-layout" }
 blaze-check = { path = "crates/blaze-check" }
 blaze-cli = { path = "crates/blaze-cli" }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
@@ -478,6 +480,7 @@ blaze-qtt = { path = "crates/blaze-qtt" }
 blaze-query = { path = "crates/blaze-query" }
 blaze-queue = { path = "crates/blaze-queue" }
 blaze-quic = { path = "crates/blaze-quic" }
+blaze-ra = { path = "crates/blaze-ra" }
 blaze-radix = { path = "crates/blaze-radix" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-record = { path = "crates/blaze-record" }

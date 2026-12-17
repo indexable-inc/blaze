@@ -1,6 +1,6 @@
 [package]
-name = "blaze-c-front"
-description = "Pure-Rust Aro-style C11/C23/GNU (with C++ token support) lexer, sans-IO preprocessor, source map, and compact branded SoA AST — `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero stored allocators"
+name = "blaze-ra"
+description = "AArch64 machine SSA, verification and register allocation"
 publish = false
 
 version.workspace = true
@@ -14,10 +14,14 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-blaze-c.workspace = true
-blaze-hash.workspace = true
-blaze-ids.workspace = true
+blaze-cfg-layout.workspace = true
+blaze-enc-a64.workspace = true
 blaze-own.workspace = true
+blaze-tier.workspace = true
+
+[features]
+# Shared fixtures for the native execution and allocation harnesses in blaze-emit.
+test-support = ["blaze-own/testing"]
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }

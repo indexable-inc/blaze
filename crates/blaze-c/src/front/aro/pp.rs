@@ -1,6 +1,6 @@
 //! Sans-IO C11/C23/GNU preprocessor state machine with **zero stored allocators**.
 //!
-//! Yields [`blaze_c::FrontEffect::Read`] (and a zero-allocation [`PendingRead`] view) whenever
+//! Yields [`crate::FrontEffect::Read`] (and a zero-allocation [`PendingRead`] view) whenever
 //! a root header, `#include`, `#include_next`, `__has_include`, or `__has_include_next` needs
 //! filesystem bytes, preserving exact quoted vs. angled search order, `#pragma once`, and
 //! classic `#ifndef GUARD` / `#define GUARD` include-guard memoization.
@@ -17,11 +17,7 @@
 
 use core::fmt;
 
-use blaze_c::front::SearchDir;
-use blaze_c::{
-    CDataModel, CDialect, CTarget, Dir, Endian, FileNo, FrontEffect, FrontState, HeaderId, IntKind, NONE, Place,
-    PlaceError, RelPath, Request, Root, SearchList, path_digest,
-};
+use blaze_format_core::derive_record::usize_to_u64;
 use blaze_hash::fnv1a_64;
 use blaze_ids::ContentId;
 use blaze_own::cap::{CompactString, CompactVec};
@@ -33,6 +29,11 @@ use super::lex::{
     parse_target_char_literal,
 };
 use super::source::{SourceError, SourceMap, Span};
+use crate::front::SearchDir;
+use crate::{
+    CDataModel, CDialect, CTarget, Dir, Endian, FileNo, FrontEffect, FrontState, HeaderId, IntKind, NONE, Place,
+    PlaceError, RelPath, Request, Root, SearchList, at, path_digest,
+};
 
 /// Deterministic `__DATE__` string (Rule 25 & Rule 75: zero host clock).
 pub const FIXED_DATE: &str = "\"Jan  1 1970\"";
@@ -66,7 +67,7 @@ const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HIDE_SYMBOLS: usize = 4 * MAX_EXPANDED_TOKENS;
 
 /// Interned symbol handle (`4 B`, `Copy`). [`Sym::NONE`] denotes no symbol.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(PartialOrd, Ord)]
 pub struct Sym(pub u32);
 
 impl Sym {
@@ -79,7 +80,6 @@ impl Sym {
 }
 
 /// Interned Prosser hide-set handle (`4 B`, `Copy`). [`HideSetId::EMPTY`] is the empty set.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct HideSetId(pub u32);
 
 impl HideSetId {
@@ -94,6 +94,14 @@ pub struct Interner {
     spans: CompactVec<(u32, u32)>,
     /// Open-addressed power-of-two bucket table storing `sym_id + 1` (`0` = empty).
     buckets: CompactVec<u32>,
+}
+
+/// Preserve the entire u32 range for compact lengths, including the last offset.
+fn compact_len(len: usize, what: &'static str) -> Result<u32, AllocFailure> {
+    let Ok(value) = u32::try_from(len) else {
+        return Err(AllocFailure::CapacityOverflow { what, len, additional: 0 });
+    };
+    Ok(value)
 }
 
 impl Interner {
@@ -125,11 +133,11 @@ impl Interner {
         if sym.is_none() {
             return b"";
         }
-        let Some(&(start, len)) = self.spans.get(sym.0 as usize) else {
+        let Some(&(start, len)) = self.spans.get(at(sym.0)) else {
             return b"";
         };
-        let s = start as usize;
-        let e = s.saturating_add(len as usize);
+        let s = at(start);
+        let e = s.saturating_add(at(len));
         self.bytes.as_slice().get(s..e).unwrap_or(b"")
     }
 
@@ -146,7 +154,7 @@ impl Interner {
             return None;
         }
         let mask = cap - 1;
-        let mut idx = (fnv1a_64(text) as usize) & mask;
+        let mut idx = at(crate::model::split(fnv1a_64(text)).0) & mask;
         for _ in 0..cap {
             let slot = *self.buckets.get(idx)?;
             if slot == 0 {
@@ -168,7 +176,7 @@ impl Interner {
         }
         // Buckets store the symbol plus one, so NONE cannot be a symbol.
         let symbols = self.spans.len();
-        if symbols >= NONE as usize {
+        if symbols >= at(NONE) {
             return Err(AllocFailure::CapacityOverflow {
                 what: "Interner symbols (one-based index exceeds u32)",
                 len: symbols,
@@ -176,21 +184,21 @@ impl Interner {
             });
         }
         let offset = self.bytes.len();
-        if offset > u32::MAX as usize || text.len() > u32::MAX as usize - offset {
+        if offset > at(u32::MAX) || text.len() > at(u32::MAX) - offset {
             return Err(AllocFailure::CapacityOverflow {
                 what: "Interner bytes (end offset exceeds u32)",
                 len: offset,
                 additional: text.len(),
             });
         }
-        let sym_id = symbols as u32;
-        let start = offset as u32;
-        let len = text.len() as u32;
+        let sym_id = compact_len(symbols, "Interner symbols")?;
+        let start = compact_len(offset, "Interner byte offset")?;
+        let len = compact_len(text.len(), "Interner text")?;
         // Grow hash table at 70% load factor.
-        let need_grow = (symbols as u64 + 1) * 10 >= self.buckets.len() as u64 * 7;
+        let need_grow = (u64::from(sym_id) + 1) * 10 >= usize_to_u64(self.buckets.len()) * 7;
         if need_grow {
             let capacity = self.buckets.len();
-            let new_cap = capacity.checked_mul(2).filter(|&n| n <= NONE as usize)
+            let new_cap = capacity.checked_mul(2).filter(|&n| n <= at(NONE))
                 .ok_or(AllocFailure::CapacityOverflow {
                     what: "Interner bucket count", len: capacity, additional: capacity,
                 })?.max(64);
@@ -208,7 +216,7 @@ impl Interner {
             what: "Interner bucket", len: cap, additional: 1,
         };
         let mask = cap.checked_sub(1).ok_or(full)?;
-        let mut idx = (fnv1a_64(text) as usize) & mask;
+        let mut idx = at(crate::model::split(fnv1a_64(text)).0) & mask;
         for _ in 0..cap {
             let slot = buckets.get_mut(idx).ok_or(full)?;
             if *slot == 0 {
@@ -228,9 +236,9 @@ impl Interner {
         for _ in 0..new_cap {
             next.try_push(0).map_err(|r| r.why)?;
         }
-        for sym_idx in 0..self.spans.len() {
+        for sym_idx in 0..compact_len(self.spans.len(), "Interner symbols")? {
             // CompactVec lengths are u32, so every index is below NONE.
-            let sym = Sym(sym_idx as u32);
+            let sym = Sym(sym_idx);
             Self::insert_bucket(next.as_mut_slice(), self.get_bytes(sym), sym.0)?;
         }
         let old = blaze_own::replace_linear(&mut self.buckets, LinearGuard::dismiss(next));
@@ -256,7 +264,6 @@ impl<'a> DropWith<Alloc<'a>> for Interner {
 }
 
 /// A preprocessed output token (`20 B`, `Copy`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PpToken {
     pub span: Span,
     pub sym: Sym,
@@ -295,11 +302,11 @@ impl HideSetPool {
         if id.0 == 0 {
             return &[];
         }
-        let Some(&(start, len)) = self.ranges.get((id.0 - 1) as usize) else {
+        let Some(&(start, len)) = self.ranges.get(at(id.0 - 1)) else {
             return &[];
         };
-        let s = start as usize;
-        let e = s.saturating_add(len as usize);
+        let s = at(start);
+        let e = s.saturating_add(at(len));
         self.elems.as_slice().get(s..e).unwrap_or(&[])
     }
 
@@ -320,7 +327,7 @@ impl HideSetPool {
         if existing_len >= MAX_EXPANSION_DEPTH || self.elems.len() + existing_len >= MAX_HIDE_SYMBOLS {
             return Err(PpError::ExpansionLimitExceeded { span });
         }
-        let start = self.elems.len() as u32;
+        let start = compact_len(self.elems.len(), "hide set elements")?;
         self.elems.try_reserve(existing_len + 1)?;
         // Copy sorted elements, inserting `sym` in order.
         let mut inserted = false;
@@ -335,9 +342,9 @@ impl HideSetPool {
         if !inserted {
             self.elems.try_push(sym).map_err(|r| r.why)?;
         }
-        let len = (existing_len + 1) as u32;
+        let len = compact_len(existing_len + 1, "hide set size")?;
         self.ranges.try_push((start, len)).map_err(|r| r.why)?;
-        Ok(HideSetId(self.ranges.len() as u32))
+        Ok(HideSetId(compact_len(self.ranges.len(), "hide set ranges")?))
     }
 
     fn union(
@@ -354,7 +361,7 @@ impl HideSetPool {
         }
         let alen = self.slice(a).len();
         let blen = self.slice(b).len();
-        let start = self.elems.len() as u32;
+        let start = compact_len(self.elems.len(), "hide set elements")?;
         let bounds = PpError::ExpansionLimitExceeded { span };
         if self.elems.len() + alen + blen > MAX_HIDE_SYMBOLS {
             return Err(bounds);
@@ -391,14 +398,14 @@ impl HideSetPool {
                 }
                 (false, false) => break,
             };
-            if pushed as usize >= MAX_EXPANSION_DEPTH {
+            if at(pushed) >= MAX_EXPANSION_DEPTH {
                 return Err(PpError::ExpansionLimitExceeded { span });
             }
             self.elems.try_push(next).map_err(|r| r.why)?;
             pushed += 1;
         }
         self.ranges.try_push((start, pushed)).map_err(|r| r.why)?;
-        Ok(HideSetId(self.ranges.len() as u32))
+        Ok(HideSetId(compact_len(self.ranges.len(), "hide set ranges")?))
     }
 
     fn intersect(
@@ -415,7 +422,7 @@ impl HideSetPool {
         }
         let alen = self.slice(a).len();
         let blen = self.slice(b).len();
-        let start = self.elems.len() as u32;
+        let start = compact_len(self.elems.len(), "hide set elements")?;
         let (mut i, mut j) = (0usize, 0usize);
         let mut pushed = 0u32;
         let bounds = PpError::ExpansionLimitExceeded { span };
@@ -440,7 +447,7 @@ impl HideSetPool {
             return Ok(HideSetId::EMPTY);
         }
         self.ranges.try_push((start, pushed)).map_err(|r| r.why)?;
-        Ok(HideSetId(self.ranges.len() as u32))
+        Ok(HideSetId(compact_len(self.ranges.len(), "hide set ranges")?))
     }
 
     #[blaze::consumes]
@@ -477,7 +484,6 @@ pub enum BuiltinMacro {
 }
 
 /// One macro entry stored flat in [`MacroTable`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MacroDef {
     pub name: Sym,
     pub span: Span,
@@ -512,11 +518,11 @@ impl MacroTable {
         if sym.is_none() {
             return None;
         }
-        let idx = *self.by_sym.get(sym.0 as usize)?;
+        let idx = *self.by_sym.get(at(sym.0))?;
         if idx == NONE {
             return None;
         }
-        self.defs.get(idx as usize)
+        self.defs.get(at(idx))
     }
 
     #[inline]
@@ -528,8 +534,8 @@ impl MacroTable {
     pub fn params_of(&self, def: &MacroDef) -> &[Sym] {
         match def.kind {
             MacroKind::Function { params_start, params_len, .. } => {
-                let s = params_start as usize;
-                let e = s.saturating_add(params_len as usize);
+                let s = at(params_start);
+                let e = s.saturating_add(at(params_len));
                 self.params.as_slice().get(s..e).unwrap_or(&[])
             }
             MacroKind::Object | MacroKind::Builtin(_) => &[],
@@ -538,8 +544,8 @@ impl MacroTable {
 
     #[inline]
     pub fn body_of(&self, def: &MacroDef) -> &[PpToken] {
-        let s = def.body_start as usize;
-        let e = s.saturating_add(def.body_len as usize);
+        let s = at(def.body_start);
+        let e = s.saturating_add(at(def.body_len));
         self.body.as_slice().get(s..e).unwrap_or(&[])
     }
 
@@ -553,22 +559,26 @@ impl MacroTable {
         body: &[PpToken],
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         // CompactVec stores u32 lengths. Check the borrowed slices before appending.
-        let body_start = self.body.len() as u32;
-        let body_len = u32::try_from(body.len()).map_err(|_| AllocFailure::CapacityOverflow {
-            what: "macro replacement", len: self.body.len(), additional: body.len(),
-        })?;
+        let body_start = compact_len(self.body.len(), "macro replacement")?;
+        let Ok(body_len) = u32::try_from(body.len()) else {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "macro replacement", len: self.body.len(), additional: body.len(),
+            });
+        };
         let kind = if is_fn {
-            let params_start = self.params.len() as u32;
-            let params_len = u32::try_from(params.len()).map_err(|_| AllocFailure::CapacityOverflow {
-                what: "macro parameters", len: self.params.len(), additional: params.len(),
-            })?;
+            let params_start = compact_len(self.params.len(), "macro parameters")?;
+            let Ok(params_len) = u32::try_from(params.len()) else {
+                return Err(AllocFailure::CapacityOverflow {
+                    what: "macro parameters", len: self.params.len(), additional: params.len(),
+                });
+            };
             self.params.try_extend_from_slice(params)?;
             MacroKind::Function { params_start, params_len, variadic }
         } else {
             MacroKind::Object
         };
         self.body.try_extend_from_slice(body)?;
-        let def_idx = self.defs.len() as u32;
+        let def_idx = compact_len(self.defs.len(), "macro definitions")?;
         self.defs
             .try_push(MacroDef { name, span, kind, body_start, body_len })
             .map_err(|r| r.why)?;
@@ -580,7 +590,7 @@ impl MacroTable {
         name: Sym,
         builtin: BuiltinMacro,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-        let def_idx = self.defs.len() as u32;
+        let def_idx = compact_len(self.defs.len(), "macro definitions")?;
         self.defs
             .try_push(
                 MacroDef {
@@ -599,7 +609,7 @@ impl MacroTable {
         if name.is_none() {
             return;
         }
-        if let Some(slot) = self.by_sym.get_mut(name.0 as usize) {
+        if let Some(slot) = self.by_sym.get_mut(at(name.0)) {
             *slot = NONE;
         }
     }
@@ -611,10 +621,10 @@ impl MacroTable {
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         if name.is_none() {
             return Err(AllocFailure::CapacityOverflow {
-                what: "reserved macro symbol", len: NONE as usize, additional: 1,
+                what: "reserved macro symbol", len: at(NONE), additional: 1,
             });
         }
-        let target = name.0 as usize;
+        let target = at(name.0);
         if target >= self.by_sym.len() {
             let grow = target + 1 - self.by_sym.len();
             self.by_sym.try_reserve(grow)?;
@@ -647,7 +657,6 @@ impl<'a> DropWith<Alloc<'a>> for MacroTable {
 }
 
 /// A `#pragma pack` alignment change recorded at a specific output token index.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PackEvent {
     /// Index into [`Preprocessor::tokens`] where this pack alignment took effect.
     pub token_index: u32,
@@ -663,7 +672,6 @@ struct PackEntry {
 }
 
 /// Non-fatal preprocessor diagnostic (e.g. `#warning`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PpWarning {
     pub span: Span,
     pub message: Sym,
@@ -825,7 +833,7 @@ impl<'m> PendingRead<'m> {
         self.dirs.get(k)?.dir(self.dirs_text)
     }
 
-    /// Populates `out` and yields a [`blaze_c::FrontEffect::Read`] borrowing `self` and `out`.
+    /// Populates `out` and yields a [`crate::FrontEffect::Read`] borrowing `self` and `out`.
     pub fn to_front_effect<'b>(
         &self,
         out: &'m mut SearchList<'b>,
@@ -1014,16 +1022,18 @@ impl StringList {
 
     fn get(&self, idx: usize) -> Option<&str> {
         let &(start, len) = self.ranges.get(idx)?;
-        let s = start as usize;
-        let e = s.saturating_add(len as usize);
+        let s = at(start);
+        let e = s.saturating_add(at(len));
         self.bytes.as_str().get(s..e)
     }
 
     fn push(&mut self, text: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-        let start = self.bytes.len() as u32;
-        let len = u32::try_from(text.len()).map_err(|_| AllocFailure::CapacityOverflow {
-            what: "header path", len: self.bytes.len(), additional: text.len(),
-        })?;
+        let start = compact_len(self.bytes.len(), "header path")?;
+        let Ok(len) = u32::try_from(text.len()) else {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "header path", len: self.bytes.len(), additional: text.len(),
+            });
+        };
         self.bytes.try_push_str(text)?;
         self.ranges.try_push((start, len)).map_err(|r| r.why)
     }
@@ -1036,7 +1046,6 @@ impl StringList {
 }
 
 /// 64-bit signed/unsigned `#if` constant expression value.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PpValue {
     pub bits: u64,
     pub unsigned: bool,
@@ -1045,7 +1054,7 @@ pub struct PpValue {
 impl PpValue {
     #[inline]
     pub const fn signed(v: i64) -> PpValue {
-        PpValue { bits: v as u64, unsigned: false }
+        PpValue { bits: u64::from_le_bytes(v.to_le_bytes()), unsigned: false }
     }
 
     #[inline]
@@ -1258,7 +1267,7 @@ impl Preprocessor {
         }
     }
 
-    /// Populates `search_buf` and returns [`blaze_c::FrontEffect::Read`] when [`FrontState::Reading`].
+    /// Populates `search_buf` and returns [`crate::FrontEffect::Read`] when [`FrontState::Reading`].
     pub fn next_front_effect<'a, 'b>(
         &'a self,
         search_buf: &'a mut SearchList<'b>,
@@ -1567,18 +1576,18 @@ impl Preprocessor {
         if !self.wchar_kind.is_signed(abi.char_signed) {
             self.define_simple_text("__WCHAR_UNSIGNED__", "1")?;
         }
-        self.define_u64("__SIZEOF_SHORT__", abi.short.size as u64)?;
-        self.define_u64("__SIZEOF_INT__", abi.int.size as u64)?;
-        self.define_u64("__SIZEOF_LONG__", abi.long.size as u64)?;
-        self.define_u64("__SIZEOF_LONG_LONG__", abi.long_long.size as u64)?;
-        self.define_u64("__SIZEOF_FLOAT__", abi.float.size as u64)?;
-        self.define_u64("__SIZEOF_DOUBLE__", abi.double.size as u64)?;
-        self.define_u64("__SIZEOF_LONG_DOUBLE__", abi.long_double.size as u64)?;
-        self.define_u64("__SIZEOF_SIZE_T__", abi.pointer.size as u64)?;
-        self.define_u64("__SIZEOF_PTRDIFF_T__", abi.pointer.size as u64)?;
+        self.define_u64("__SIZEOF_SHORT__", u64::from(abi.short.size))?;
+        self.define_u64("__SIZEOF_INT__", u64::from(abi.int.size))?;
+        self.define_u64("__SIZEOF_LONG__", u64::from(abi.long.size))?;
+        self.define_u64("__SIZEOF_LONG_LONG__", u64::from(abi.long_long.size))?;
+        self.define_u64("__SIZEOF_FLOAT__", u64::from(abi.float.size))?;
+        self.define_u64("__SIZEOF_DOUBLE__", u64::from(abi.double.size))?;
+        self.define_u64("__SIZEOF_LONG_DOUBLE__", u64::from(abi.long_double.size))?;
+        self.define_u64("__SIZEOF_SIZE_T__", u64::from(abi.pointer.size))?;
+        self.define_u64("__SIZEOF_PTRDIFF_T__", u64::from(abi.pointer.size))?;
         self.define_u64("__BIGGEST_ALIGNMENT__", u64::from(abi.biggest_alignment()))?;
         if let Some(i128_s) = abi.int128 {
-            self.define_u64("__SIZEOF_INT128__", i128_s.size as u64)?;
+            self.define_u64("__SIZEOF_INT128__", u64::from(i128_s.size))?;
         }
         match model {
             CDataModel::Lp64 => {
@@ -1769,7 +1778,7 @@ impl Preprocessor {
             },
             move |s: CompactString| s.drop_with(alloc),
         );
-        let cond_base = self.cond_stack.len() as u32;
+        let cond_base = compact_len(self.cond_stack.len(), "conditional stack")?;
         let frame = IncludeFrame {
             header,
             path_digest,
@@ -1797,7 +1806,7 @@ impl Preprocessor {
     fn run_until_wait(&mut self) -> Result<(), PpError> using alloc: Alloc<'_> {
         loop {
             if self.frames.is_empty() {
-                if (self.next_root_header as usize) < self.root_headers.len() {
+                if at(self.next_root_header) < self.root_headers.len() {
                     let idx = self.next_root_header;
                     self.next_root_header = idx.checked_add(1).ok_or(SourceError::TooManyFiles)?;
                     self.request_root_header(idx)?;
@@ -1817,7 +1826,7 @@ impl Preprocessor {
                 }
                 FrameStep::FinishedFrame => {
                     let frame = self.frames.pop().ok_or(PpError::OutOfState { state: self.state })?;
-                    let cond_base = frame.cond_base as usize;
+                    let cond_base = at(frame.cond_base);
                     let guard = frame.guard;
                     let digest = frame.path_digest;
                     frame.drop_with(alloc);
@@ -1835,7 +1844,7 @@ impl Preprocessor {
     fn request_root_header(&mut self, index: u32) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.reads_left = self.reads_left.checked_sub(1).ok_or(SourceError::TooManyFiles)?;
         self.pending.clear();
-        let name = self.root_headers.get(index as usize).ok_or(PlaceError::Empty)?;
+        let name = self.root_headers.get(at(index)).ok_or(PlaceError::Empty)?;
         let _ = RelPath::new(name)?;
         self.pending.name.try_push_str(name)?;
         self.pending.push_dir(Dir { root: Root::Package, path: None })?;
@@ -1861,9 +1870,9 @@ impl Preprocessor {
         self.frames.get_mut_at(index)
     }
 
-    fn current_file_cond_depth(&self) -> u32 {
+    fn current_file_cond_depth(&self) -> usize {
         let base = self.frames.last().map_or(0, |f| f.cond_base);
-        (self.cond_stack.len() as u32).saturating_sub(base)
+        self.cond_stack.len().saturating_sub(at(base))
     }
 
     fn process_current_frame(&mut self) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
@@ -2083,7 +2092,7 @@ impl Preprocessor {
                 );
                 self.read_directive_line(header, &mut rest)?;
                 let parent_active = self.is_active_branch();
-                if cond_depth as usize >= MAX_COND_DEPTH {
+                if cond_depth >= MAX_COND_DEPTH {
                     return Err(PpError::CondDepthExceeded { span: hash_span });
                 }
 
@@ -2141,7 +2150,7 @@ impl Preprocessor {
                     move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
                 self.read_directive_line(header, &mut rest)?;
-                let base = self.frames.last().map_or(0, |f| f.cond_base) as usize;
+                let base = self.frames.last().map_or(0, |f| at(f.cond_base));
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
@@ -2178,7 +2187,7 @@ impl Preprocessor {
                     move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
                 self.read_directive_line(header, &mut rest)?;
-                let base = self.frames.last().map_or(0, |f| f.cond_base) as usize;
+                let base = self.frames.last().map_or(0, |f| at(f.cond_base));
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
@@ -2202,7 +2211,7 @@ impl Preprocessor {
                     move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
                 self.read_directive_line(header, &mut rest)?;
-                let base = self.frames.last().map_or(0, |f| f.cond_base) as usize;
+                let base = self.frames.last().map_or(0, |f| at(f.cond_base));
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
@@ -2325,7 +2334,9 @@ impl Preprocessor {
                 let state_error = PpError::OutOfState { state: self.state };
                 let end = self.frames.last().ok_or(state_error)?.pos.saturating_sub(1);
                 let phys = i64::from(self.sources.get(header).ok_or(state_error)?.logical_line(end));
-                let delta = i32::try_from(i64::from(line_no) - (phys + 1)).map_err(|_| malformed())?;
+                let Ok(delta) = i32::try_from(i64::from(line_no) - (phys + 1)) else {
+                    return Err(malformed());
+                };
                 if let Some(f) = self.current_frame_mut() {
                     f.line_delta = delta;
                     if let Some(tok) = filename {
@@ -2618,7 +2629,7 @@ impl Preprocessor {
             match self.frames.last().and_then(|f| f.search_slot) {
                 None => 0,
                 Some(u32::MAX) => return Ok(()), // past Shelf
-                Some(i) => (i as usize).checked_add(1).ok_or(limit)?,
+                Some(i) => at(i).checked_add(1).ok_or(limit)?,
             }
         } else {
             if !angled {
@@ -2649,7 +2660,7 @@ impl Preprocessor {
             let start = match self.frames.last().and_then(|f| f.search_slot) {
                 None => 0,
                 Some(u32::MAX) => return Ok(Some(u32::MAX)),
-                Some(i) => i as usize + 1,
+                Some(i) => at(i) + 1,
             };
             start.checked_add(slot).ok_or(PpError::OutOfState { state: self.state })?
         } else if angled {
@@ -2898,17 +2909,14 @@ impl Preprocessor {
         if v == 0 {
             return Ok(None);
         }
-        if matches!(v, 1 | 2 | 4 | 8 | 16) {
-            u32::try_from(v).map(Some).map_err(|_| PpError::InvalidPackAlignment { span: tok.span, value: v })
-        } else {
-            Err(PpError::InvalidPackAlignment { span: tok.span, value: v })
-        }
+        let Ok(alignment @ (1 | 2 | 4 | 8 | 16)) = u32::try_from(v) else {
+            return Err(PpError::InvalidPackAlignment { span: tok.span, value: v });
+        };
+        Ok(Some(alignment))
     }
 
     fn set_pack(&mut self, pack: Option<u32>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-        let token_index = u32::try_from(self.output.len()).map_err(|_| AllocFailure::CapacityOverflow {
-            what: "pragma pack token index", len: self.output.len(), additional: 0,
-        })?;
+        let token_index = compact_len(self.output.len(), "pragma pack token index")?;
         self.current_pack = pack;
         if let Some(last) = self.pack_events.last_mut().filter(|last| {
             last.token_index == token_index
@@ -3002,7 +3010,7 @@ impl Preprocessor {
                     out.try_push(ExpToken { tok: expanded, hide: cur.hide })?;
                 }
                 MacroKind::Object => {
-                    Self::charge(&mut self.expansion_left, def.body_len as usize, cur.tok.span)?;
+                    Self::charge(&mut self.expansion_left, at(def.body_len), cur.tok.span)?;
                     let next_hide = self.hides.insert(cur.hide, def.name, cur.tok.span)?;
                     let mut rep = LinearGuard::new(
                         CompactVec::new(),
@@ -3047,7 +3055,7 @@ impl Preprocessor {
                     )?;
 
                     // Validate argument count.
-                    let formal_count = params_len as usize;
+                    let formal_count = at(params_len);
                     let is_variadic = variadic.is_some();
                     let raw_arg_count = arg_ranges.len();
 
@@ -3069,9 +3077,10 @@ impl Preprocessor {
                         && !self.gnu_extensions() && !self.dialect.is_c23();
                     let expected = params_len.checked_add(u32::from(require_tail))
                         .ok_or(PpError::ExpansionLimitExceeded { span: cur.tok.span })?;
-                    if actual_args < expected as usize || (!is_variadic && actual_args > formal_count) {
-                        let got = u32::try_from(actual_args)
-                            .map_err(|_| PpError::ExpansionLimitExceeded { span: cur.tok.span })?;
+                    if actual_args < at(expected) || (!is_variadic && actual_args > formal_count) {
+                        let Ok(got) = u32::try_from(actual_args) else {
+                            return Err(PpError::ExpansionLimitExceeded { span: cur.tok.span });
+                        };
                         return Err(PpError::MacroArgCountMismatch {
                             span: cur.tok.span,
                             expected,
@@ -3126,9 +3135,11 @@ impl Preprocessor {
         let flags = orig_flags.with(TokenFlags::EXPANDED).without(TokenFlags::START_OF_LINE);
         match b {
             BuiltinMacro::Line => {
-                let phys = self.sources.line_col(span).0 as i64;
-                let delta = self.frames.last().map_or(0, |f| f.line_delta) as i64;
-                let line = (phys + delta).max(1) as u64;
+                let phys = i64::from(self.sources.line_col(span).0);
+                let delta = self.frames.last().map_or(0, |f| i64::from(f.line_delta));
+                let Ok(line) = u64::try_from((phys + delta).max(1)) else {
+                    return Err(PpError::InvalidExpr { span });
+                };
                 let mut tmp = [0u8; 24];
                 let s = format_u64_ascii(line, &mut tmp)?;
                 let sym = self.interner.intern(s.as_bytes())?;
@@ -3160,7 +3171,7 @@ impl Preprocessor {
                 Ok(PpToken::new(TokenKind::StrLit, span, sym, flags))
             }
             BuiltinMacro::Counter => {
-                let v = self.counter as u64;
+                let v = u64::from(self.counter);
                 self.counter = self.counter.checked_add(1).ok_or(PpError::ExpansionLimitExceeded { span })?;
                 let mut tmp = [0u8; 24];
                 let s = format_u64_ascii(v, &mut tmp)?;
@@ -3168,7 +3179,7 @@ impl Preprocessor {
                 Ok(PpToken::new(TokenKind::Number, span, sym, flags))
             }
             BuiltinMacro::IncludeLevel => {
-                let lvl = self.frames.len().saturating_sub(1) as u64;
+                let lvl = usize_to_u64(self.frames.len().saturating_sub(1));
                 let mut tmp = [0u8; 24];
                 let s = format_u64_ascii(lvl, &mut tmp)?;
                 let sym = self.interner.intern(s.as_bytes())?;
@@ -3280,8 +3291,12 @@ impl Preprocessor {
     ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         let mut paren_depth: u32 = 0;
         // Half-open ranges keep the end offset representable without adding a length.
-        let offset = |len: usize| u32::try_from(len)
-            .map_err(|_| PpError::ExpansionLimitExceeded { span: call_span });
+        let offset = |len: usize| {
+            let Ok(value) = u32::try_from(len) else {
+                return Err(PpError::ExpansionLimitExceeded { span: call_span });
+            };
+            Ok(value)
+        };
         let mut cur_start = offset(arg_tokens.len())?;
         loop {
             let Some(mut et) = self.pull_next_exp_token(header, pending, can_pull_from_file)?
@@ -3322,10 +3337,10 @@ impl Preprocessor {
         out: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let invalid = || PpError::MalformedDirective { span: call_span };
-        let mut positions = 0..def.body_len as usize;
+        let mut positions = 0..at(def.body_len);
         while let Some(i) = positions.next() {
-            let body = self.macros.body.as_slice().get(def.body_start as usize..)
-                .and_then(|s| s.get(..def.body_len as usize)).ok_or_else(invalid)?;
+            let body = self.macros.body.as_slice().get(at(def.body_start)..)
+                .and_then(|s| s.get(..at(def.body_len))).ok_or_else(invalid)?;
             let raw_t = *body.get(i).ok_or_else(invalid)?;
             // Check for `##` token pasting in object-like macro body.
             if raw_t.kind == TokenKind::HashHash {
@@ -3358,7 +3373,6 @@ impl Preprocessor {
     }
 
     // function macro substitution inputs and scratch buffers
-    #[allow(clippy::too_many_arguments)]
     fn substitute_fn_body(
         &mut self,
         header: HeaderId,
@@ -3376,17 +3390,17 @@ impl Preprocessor {
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         // Charge discarded tokens and placemakers too. Each identifier can
         // scan the full parameter list, so count each block of 32 comparisons.
-        let formal_count = params_len as usize;
-        let work = (def.body_len as usize).saturating_mul(1 + formal_count / 32);
+        let formal_count = at(params_len);
+        let work = at(def.body_len).saturating_mul(1 + formal_count / 32);
         Self::charge(&mut self.expansion_left, work, call_span)?;
         let invalid = || PpError::MalformedDirective { span: call_span };
         let va_raw = match arg_ranges.get(formal_count) {
-            Some(&(start, _)) => arg_tokens.get(start as usize..).ok_or_else(invalid)?,
+            Some(&(start, _)) => arg_tokens.get(at(start)..).ok_or_else(invalid)?,
             None => &[],
         };
         let positional = |idx: usize| {
             let &(start, end) = arg_ranges.get(idx).ok_or_else(invalid)?;
-            arg_tokens.get(start as usize..end as usize).ok_or_else(invalid)
+            arg_tokens.get(at(start)..at(end)).ok_or_else(invalid)
         };
         // Cache each argument's prescan once, including empty expansions. Raw-only
         // uses (#, ##) and discarded arguments must never advance __COUNTER__.
@@ -3412,8 +3426,8 @@ impl Preprocessor {
             CompactVec::new(),
             move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
-        let body_len = def.body_len as usize;
-        let body_start = def.body_start as usize;
+        let body_len = at(def.body_len);
+        let body_start = at(def.body_start);
         let replacement = |table: &MacroTable, i: usize| {
             table.body.as_slice().get(body_start..).and_then(|s| s.get(i)).copied().ok_or_else(invalid)
         };
@@ -3465,7 +3479,7 @@ impl Preprocessor {
 
         // Helper closure to look up a parameter index by symbol.
         let param_of = |sym: Sym, table: &MacroTable| -> Result<Option<ParamRef>, PpError> {
-            let params_slice = table.params.as_slice().get(params_start as usize..)
+            let params_slice = table.params.as_slice().get(at(params_start)..)
                 .and_then(|s| s.get(..formal_count)).ok_or_else(invalid)?;
             if variadic == Some(sym) {
                 return Ok(Some(ParamRef::Variadic));
@@ -3709,7 +3723,7 @@ impl Preprocessor {
         let mut lex = Lexer::new(bytes, self.dialect, self.lang);
         let rt = lex.next_token();
         if matches!(rt.kind, TokenKind::Invalid | TokenKind::Eof | TokenKind::Newline)
-            || rt.start != 0 || rt.len as usize != bytes.len()
+            || rt.start != 0 || at(rt.len) != bytes.len()
         {
             return Err(PpError::MalformedDirective { span });
         }
@@ -4287,7 +4301,7 @@ impl<'a> ExprEval<'a> {
                 // char32_t and unsigned 32-bit wchar_t do not promote to int.
                 let unsigned = t.kind == TokenKind::U32CharLit
                     || (t.kind == TokenKind::WideCharLit && self.pp.wchar_kind == IntKind::UInt);
-                Ok(PpValue { bits: v as u64, unsigned })
+                Ok(PpValue { bits: u64::from_le_bytes(v.to_le_bytes()), unsigned })
             }
             TokenKind::Ident => {
                 // C23 / C++ `true` = 1, `false` = 0; any remaining unknown identifier = 0.
@@ -4347,7 +4361,7 @@ fn apply_binop(
     use BinaryOp as B;
     let unsigned = a.unsigned || b.unsigned;
     let (x, y) = (a.bits, b.bits);
-    let (sx, sy) = (x as i64, y as i64);
+    let (sx, sy) = (i64::from_le_bytes(x.to_le_bytes()), i64::from_le_bytes(y.to_le_bytes()));
     let invalid = || PpError::InvalidExpr { span };
     let boolean = |v: bool| PpValue::signed(i64::from(v));
     // Unevaluated operands still contribute their type to the conditional operator.
@@ -4379,9 +4393,9 @@ fn apply_binop(
                 return Err(invalid());
             }
             let bits = if op == B::Shr {
-                if a.unsigned { x >> y } else { (sx >> y) as u64 }
+                if a.unsigned { x >> y } else { u64::from_le_bytes((sx >> y).to_le_bytes()) }
             } else {
-                if !a.unsigned && x > (i64::MAX as u64 >> y) {
+                if !a.unsigned && x > ((u64::MAX >> 1) >> y) {
                     return Err(invalid());
                 }
                 x << y
@@ -4415,7 +4429,7 @@ fn resume_lexer<'src>(
     dialect: CDialect,
     lang: Lang,
 ) -> Result<OffsetLexer<'src>, PpError> {
-    let tail = src.get(pos as usize..).ok_or(PpError::MalformedDirective { span: Span::SYNTHETIC })?;
+    let tail = src.get(at(pos)..).ok_or(PpError::MalformedDirective { span: Span::SYNTHETIC })?;
     Ok(OffsetLexer { inner: Lexer::new(tail, dialect, lang), base: pos, at_line_start })
 }
 
@@ -4482,7 +4496,9 @@ fn normalize_include_name(
             "" | "." => continue,
             ".." => {
                 if segs.pop().is_none() {
-                    let at = u32::try_from(start).map_err(|_| PlaceError::TooLong)?;
+                    let Ok(at) = u32::try_from(start) else {
+                        return Err(PpError::Path(PlaceError::TooLong));
+                    };
                     return Err(PpError::Path(PlaceError::Parent { at }));
                 }
             }
@@ -4513,7 +4529,10 @@ fn format_u64_ascii(mut val: u64, buf: &mut [u8; 24]) -> Result<&str, PpError> {
     loop {
         let (digit, rest) = remaining.split_last_mut()
             .ok_or(PpError::InvalidExpr { span: Span::SYNTHETIC })?;
-        *digit = b'0' + (val % 10) as u8;
+        let Ok(remainder) = u8::try_from(val % 10) else {
+            return Err(PpError::InvalidExpr { span: Span::SYNTHETIC });
+        };
+        *digit = b'0' + remainder;
         remaining = rest;
         val /= 10;
         if val == 0 {
@@ -4522,7 +4541,10 @@ fn format_u64_ascii(mut val: u64, buf: &mut [u8; 24]) -> Result<&str, PpError> {
     }
     let start = remaining.len();
     let digits = buf.get(start..).ok_or(PpError::InvalidExpr { span: Span::SYNTHETIC })?;
-    core::str::from_utf8(digits).map_err(|_| PpError::InvalidExpr { span: Span::SYNTHETIC })
+    let Ok(text) = core::str::from_utf8(digits) else {
+        return Err(PpError::InvalidExpr { span: Span::SYNTHETIC });
+    };
+    Ok(text)
 }
 
 /// Known Clang/GCC builtins reported by `__has_builtin(x)`.
@@ -4629,5 +4651,5 @@ fn has_feature_or_extension(name: &[u8]) -> bool {
 /// Names accepted by the declaration model. The lexer also accepts extended spellings.
 #[inline]
 pub fn is_valid_c_ident(bytes: &[u8]) -> bool {
-    core::str::from_utf8(bytes).is_ok_and(blaze_c::model::is_c_identifier)
+    core::str::from_utf8(bytes).is_ok_and(crate::model::is_c_identifier)
 }

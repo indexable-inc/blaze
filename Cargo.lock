@@ -305,17 +305,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-c-front"
-version = "0.0.0"
-dependencies = [
- "blaze-c",
- "blaze-hash",
- "blaze-ids",
- "blaze-own",
- "blaze-sim",
-]
-
-[[package]]
 name = "blaze-cad"
 version = "0.0.0"
 dependencies = [
@@ -479,6 +468,16 @@ dependencies = [
  "blaze-int",
  "blaze-own",
  "blaze-solve",
+]
+
+[[package]]
+name = "blaze-cfg-layout"
+version = "0.0.0"
+dependencies = [
+ "blaze-bpg2",
+ "blaze-code",
+ "blaze-lir",
+ "blaze-own",
 ]
 
 [[package]]
@@ -806,6 +805,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-abi",
  "blaze-bpg2",
+ "blaze-cfg-layout",
  "blaze-code",
  "blaze-emit",
  "blaze-enc-a64",
@@ -813,6 +813,7 @@ dependencies = [
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
+ "blaze-ra",
  "blaze-sfi-verify",
  "blaze-sim",
  "blaze-sys",
@@ -1730,6 +1731,17 @@ dependencies = [
  "blaze-pqc",
  "blaze-sha256",
  "blaze-tls",
+]
+
+[[package]]
+name = "blaze-ra"
+version = "0.0.0"
+dependencies = [
+ "blaze-cfg-layout",
+ "blaze-enc-a64",
+ "blaze-own",
+ "blaze-sim",
+ "blaze-tier",
 ]
 
 [[package]]

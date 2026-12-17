@@ -37,19 +37,17 @@ use blaze_abi::plans;
 pub use blaze_abi::{abi, soft_fp_abi};
 pub use blaze_enc_a64::sme2;
 pub(crate) use blaze_enc_x64::enc_x64;
+pub use crate::{cfg_layout, layout, mra, mra_chordal, mra_fast};
 
 pub mod direct_isel;
 pub mod edge_csel;
 pub mod facile;
 mod frame;
-mod layout;
 mod lir_helpers;
 pub mod mfmt;
 pub mod mfunc;
 pub mod misel;
 pub mod mopt;
-pub mod mra;
-mod mra_chordal;
 pub mod msched;
 mod pair_accesses;
 pub mod pgo;
@@ -69,6 +67,12 @@ pub use pgo::{
 
 #[cfg(test)]
 mod fallback_tests;
+#[cfg(test)]
+mod mra_chordal_tests;
+#[cfg(test)]
+mod mra_fast_tests;
+#[cfg(test)]
+mod mra_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
