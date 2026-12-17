@@ -343,9 +343,16 @@ impl Files {
         match self {
             Files::Folder(root) | Files::Member { workspace: root, .. } => Ok(match self.real(root, rel)? {
                 Real::Found(real, top) => match stat_of(&real, true, &top, self.seen().mount(), rel)? {
-                    Some(Found::File(_)) => Some(fs::read(real).map_err(|error| {
-                        format!("cannot read `{}/{}`: {error}", self.seen().mount(), rel.display())
-                    })?),
+                    Some(Found::File(_)) => {
+                        let relative = real.strip_prefix(&top).map_err(|e| e.to_string())?;
+                        let read = || -> std::io::Result<Option<Vec<u8>>> {
+                            let dir = crate::include_reads::open_root(&top)?;
+                            let Some(file) = crate::include_reads::open_native(&dir, relative)? else { return Ok(None) };
+                            let meta = file.metadata()?;
+                            crate::include_reads::read_bytes(file, &meta).map(Some)
+                        };
+                        read().map_err(|error| format!("cannot read `{}/{}`: {error}", self.seen().mount(), rel.display()))?
+                    }
                     Some(Found::Folder | Found::Link(_) | Found::Loop) | None => None,
                 },
                 Real::Missing | Real::Loop => None,
@@ -1047,10 +1054,10 @@ impl Sandbox {
                                 if is_abs {
                                     parts.truncate(1);
                                 }
-                                for part in norm.as_os_str().as_encoded_bytes().split(|&b| b == b'/' || b == b'\\').rev() {
-                                    if !part.is_empty() {
-                                        pending.push(bytes_to_os_string(part));
-                                    }
+                                // The link text is a host path. A backslash on Unix
+                                // belongs to the filename, not to a path separator.
+                                for part in norm.components().rev() {
+                                    pending.push(part.as_os_str().to_os_string());
                                 }
                             } else if meta.file_type().is_dir() {
                                 // A later ".." can erase this component from the final subject.
@@ -1198,9 +1205,9 @@ impl System for Sandbox {
                     return Ok(Err(Errno::NOTDIR));
                 }
                 let Some(bytes) = self.package.files.bytes(&rel).map_err(|why| self.refuse(why))? else {
-                    let kind = if follow { "stat" } else { "lstat" };
-                    self.record(Self::subject(kind, &rel), None);
-                    return Ok(Err(Errno::IO));
+                    // A later absent path would return NOENT, not this run's IO.
+                    // No single read can witness the change between stat and read.
+                    return Err(self.refuse(format!("file changed while opening {}", rel.display())));
                 };
                 self.record(Self::subject("file", &rel), Some(digest(&bytes)));
                 Opened { bytes, pos: 0, rights_base, rights_inheriting, dir: None }
@@ -2281,6 +2288,24 @@ mod dir_fd_tests {
         fs::remove_file(parts.join("link")).expect("unlink");
         symlink("sub", parts.join("link")).expect("retarget link");
         assert_ne!(answer_now(&pkg, &link_read.subject), Ok(link_read.digest), "retargeting intermediate symlink must invalidate link read");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intermediate_link_preserves_backslashes_in_unix_names() {
+        let tree = make_workspace("link_backslash");
+        let parts = tree.ws.join("crates/m/parts");
+        let folder = parts.join(r"sub\folder");
+        fs::create_dir(&folder).expect("directory with a backslash");
+        fs::write(folder.join("input"), b"one").expect("file");
+        symlink(r"sub\folder", parts.join("via")).expect("link");
+        let (pkg, mut sandbox) = member_sandbox(&tree);
+        let fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts/via/input", READ_ONLY).expect("not stopped").expect("file");
+        assert_eq!(read_all(&mut sandbox, fd).as_slice(), b"one");
+        let read = sandbox.reads.iter().find(|r| r.subject == r"file:crates/m/parts/sub\folder/input").expect("resolved file");
+        assert_eq!(answer_now(&pkg, &read.subject), Ok(read.digest));
+        fs::write(folder.join("input"), b"two").expect("edit file");
+        assert_ne!(answer_now(&pkg, &read.subject), Ok(read.digest));
     }
 
     /// Codex Round 4 P2 #1: a missing intermediate component before `..` (`missing/../a.rs`)

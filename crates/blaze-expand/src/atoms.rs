@@ -83,7 +83,7 @@ pub enum AtomsError {
     TextLeft { end: usize, len: usize },
     /// Atom `atom`'s word is no token kind's.
     Word { atom: usize, word: u32 },
-    /// Atom `atom` is no literal and has a suffix length.
+    /// The suffix cuts a scalar, exceeds the literal, or belongs to a nonliteral.
     Suffix { atom: usize },
     /// A stream's rows are `len` bytes: not a whole number of rows.
     CutRow { len: usize },
@@ -103,7 +103,7 @@ impl fmt::Display for AtomsError {
             AtomsError::TextEnd { atom } => write!(f, "atom {atom}'s text ends before the atom before it, past the text, or inside a character"),
             AtomsError::TextLeft { end, len } => write!(f, "an atom table's last atom ends at byte {end} of a text of {len} bytes"),
             AtomsError::Word { atom, word } => write!(f, "atom {atom}'s word {word:#x} is no token kind's"),
-            AtomsError::Suffix { atom } => write!(f, "atom {atom} is no literal and has a suffix length"),
+            AtomsError::Suffix { atom } => write!(f, "atom {atom} has an invalid literal suffix boundary"),
             AtomsError::CutRow { len } => write!(f, "token rows of {len} bytes are not a whole number of {ROW}-byte rows"),
             AtomsError::NoSuchAtom { row, id } => write!(f, "token row {row} names atom {id}, past its table's atoms"),
             AtomsError::TooLarge => write!(f, "an atom table passed 2^32 atoms or bytes of text"),
@@ -130,6 +130,18 @@ fn word_of(kind: TokenKind) -> (u32, u32) {
         TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => 0,
     };
     (token_word(kind), suffix_len)
+}
+
+fn validate_text(kind: TokenKind, text: &str, suffix: usize, atom: usize) -> Result<(), AtomsError> {
+    if suffix != 0 && (!matches!(kind, TokenKind::Literal { .. }) || suffix > text.len()
+        || !text.is_char_boundary(text.len() - suffix))
+    {
+        return Err(AtomsError::Suffix { atom });
+    }
+    if matches!(kind, TokenKind::Ident { .. }) {
+        crate::tokens::Ident::check(text).map_err(AtomsError::Stream)?;
+    }
+    Ok(())
 }
 
 /// An atom table read in place, proved: every atom's word is a kind's, every text a whole
@@ -159,9 +171,7 @@ impl<'t> Atoms<'t> {
                 return Err(AtomsError::TextEnd { atom });
             }
             let kind = token_of(word).ok_or(AtomsError::Word { atom, word })?;
-            if !matches!(kind, TokenKind::Literal { .. }) && u32_at(row, 8) != 0 {
-                return Err(AtomsError::Suffix { atom });
-            }
+            validate_text(kind, &whole[start..end], wide(u32_at(row, 8)), atom)?;
             start = end;
         }
         if start != text.len() {
@@ -425,6 +435,7 @@ impl<'b> AtomsBuilder<'b> {
     /// The id of the atom `kind` with `text` is, interned now when it is new: ids count from 0
     /// in interning order ([`Built::ids`] gives each its place in the table written).
     pub fn intern(&mut self, kind: TokenKind, text: &str) -> Result<u32, AtomsError> {
+        validate_text(kind, text, wide(word_of(kind).1), self.len())?;
         self.intern_bytes(kind, text.as_bytes())
     }
 
@@ -646,6 +657,24 @@ mod tests {
     #[test]
     fn control_a_dropped_spacing_is_caught() {
         blaze_sim::control(Config::cases(256), AtomPlant::None, AtomPlant::SpacingDropped, "a stream read back from its rows is not the stream", rows_read_back);
+    }
+
+    #[test]
+    fn atom_validation_precedes_any_use_of_its_text() {
+        let mut builder = AtomsBuilder::new_in(blaze_own::testing::heap().alloc(), 7);
+        let name = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
+        assert!(builder.intern(name, "k#fn").is_err());
+        let mut row = [0u8; super::ATOM];
+        row[..4].copy_from_slice(&super::token_word(name).to_le_bytes());
+        row[4] = 4;
+        assert!(Atoms::of(&row, b"k#fn").is_err());
+        for suffix_len in [1u32, 5] {
+            let lit = TokenKind::Literal { kind: LitKind::Integer, suffix_len, spacing: Spacing::Alone };
+            assert_eq!(builder.intern(lit, "12é"), Err(AtomsError::Suffix { atom: 0 }));
+            row[..4].copy_from_slice(&super::token_word(lit).to_le_bytes());
+            row[8..].copy_from_slice(&suffix_len.to_le_bytes());
+            assert_eq!(Atoms::of(&row, "12é".as_bytes()).err(), Some(AtomsError::Suffix { atom: 0 }));
+        }
     }
 
     /// A table cut, or changed in one field, is refused by name; a row past the table too.

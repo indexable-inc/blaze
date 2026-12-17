@@ -12,7 +12,7 @@ use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::literal::{Buf, string_value};
-use crate::tokens::{Delim, TokenKind, TokenStream};
+use crate::tokens::{Delim, Ident, TokenKind, TokenStream};
 
 /// Why a predicate has no outcome.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,6 +80,43 @@ fn eval_version(kind: crate::tokens::LitKind, body: &str) -> Option<bool> {
     #[cfg(not(feature = "pins"))]
     let release: Option<(u16, u16, u16)> = None;
     Some(valid && digits && part >= 1 && release.is_some_and(|v| v >= (parts[0], parts[1], parts[2])))
+}
+
+#[cfg(test)]
+#[test]
+fn cfg_rejects_crossed_groups_before_asking_for_an_atom() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let ctx = crate::Ctx::root(crate::Edition::E2021);
+    let mut stream = TokenStream::new_in(alloc);
+    stream.ident("all", ctx).unwrap();
+    stream.open(Delim::Paren, ctx).unwrap();
+    stream.open(Delim::Invisible, ctx).unwrap();
+    stream.ident("on", ctx).unwrap();
+    stream.close(Delim::Paren, ctx).unwrap();
+    stream.close(Delim::Invisible, ctx).unwrap();
+    assert_eq!(cfg_predicate(&stream, alloc, &mut |_, _| Err(())), Err(CfgPredicateError::Malformed { token: 4 }));
+}
+
+#[cfg(test)]
+#[test]
+fn cfg_attr_does_not_cut_a_forwarded_group_at_an_inner_comma() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let edition = crate::Edition::E2021;
+    let ctx = crate::Ctx::root(edition);
+    let source = crate::lex("#[cfg_attr(on, a, b)]", edition, alloc).unwrap();
+    let mut attr = TokenStream::new_in(alloc);
+    for at in 0..source.len() {
+        if source.text_at(at) == "a" {
+            attr.open(Delim::Invisible, ctx).unwrap();
+        }
+        attr.push_from(&source, at).unwrap();
+        if source.text_at(at) == "b" {
+            attr.close(Delim::Invisible, ctx).unwrap();
+        }
+    }
+    let metas = cfg_attr_metas_with_version(&attr, false, alloc, &mut |_, _| Ok::<bool, ()>(true)).unwrap();
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0], 6..11);
 }
 
 #[cfg(test)]
@@ -201,7 +238,7 @@ impl Truth for Tri {
     }
 }
 
-/// The outcome of the predicate `tokens`, asking `atom(name, value)` for each atom (`value` is
+/// The outcome of the predicate `tokens`, asking `atom(name, value)` for each atom (`name` is NFC, `value` is
 /// a `name = "value"` atom's string, unescaped). Trailing commas are taken; an empty `any()` is
 /// false and an empty `all()` true. Unstable `version(..)` is rejected unless
 /// [`cfg_predicate_with_version`] is called with `cfg_version = true`.
@@ -285,14 +322,23 @@ fn predicate_in<V: Truth, E>(
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<V, E>,
     on_cfg_version: &mut dyn FnMut(),
 ) -> Result<V, CfgPredicateError<E>> using alloc: Alloc<'_> {
-    let list = tokens.tokens().get(..range.end).unwrap_or(&[]);
+    let list = tokens.tokens();
+    if list.get(range.clone()).is_none() {
+        return Err(CfgPredicateError::Malformed { token: u32::try_from(range.end).unwrap_or(u32::MAX) });
+    }
     // Macro-by-example captures (`$s:expr`, `$m:meta`, `$l:literal`) wrap substituted tokens in
     // invisible `Delim::Invisible` groups (e.g. `#[cfg(all(feature = $algo_s))]`); skip them while
     // preserving original token indices for error reporting.
     let mut real = guard(CapVec::<usize>::new(), alloc);
-    for i in range.start..list.len() {
+    for i in range.clone() {
         if !matches!(list[i].kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)) {
             real.0.push(i);
+        }
+    }
+    // Removing the markers must not turn a crossed group into a valid predicate.
+    if real.0.len() != range.len() {
+        if let Some(token) = tokens.unbalanced_range(range.clone()) {
+            return Err(CfgPredicateError::Malformed { token });
         }
     }
     let raw = |pos: usize| real.0.get(pos).copied().unwrap_or(range.end);
@@ -300,12 +346,13 @@ fn predicate_in<V: Truth, E>(
     let malformed = |pos: usize| CfgPredicateError::Malformed { token: u32::try_from(raw(pos)).unwrap_or(u32::MAX) };
     let mut stack = guard(CapVec::<Open<V>>::new(), alloc);
     let mut value_buf = Buf::new_in(alloc);
+    let mut name_buf = Buf::new_in(alloc);
     let mut pos = 0usize;
     loop {
         // A predicate starts here: a group opens, or an atom gives a value.
         let token = tok(pos).ok_or(malformed(pos))?;
         let TokenKind::Ident { .. } = token.kind else { return Err(malformed(pos)) };
-        let name = tokens.text_of(token);
+        let name = Ident(tokens.text_of(token)).nfc(&mut name_buf);
         let next = tok(pos + 1).map(|t| t.kind);
         let op = match name {
             "any" => Some(Op::Any),
@@ -455,7 +502,7 @@ fn cfg_attr_metas_in<E>(
     let list = attr.tokens();
     let is_hash = matches!(list.first().map(|t| t.kind), Some(TokenKind::Punct { char: '#', .. }));
     let is_bracket = matches!(list.get(1).map(|t| t.kind), Some(TokenKind::Open(Delim::Bracket)));
-    if !(is_hash && is_bracket && attr.close_of(1) == Some(list.len().wrapping_sub(1))) {
+    if !(is_hash && is_bracket && attr.close_of(1) == Some(list.len().wrapping_sub(1))) || attr.unbalanced().is_some() {
         return Err(CfgAttrError::NotCfgAttr);
     }
     let index = |at: usize| u32::try_from(at).unwrap_or(u32::MAX);
@@ -486,14 +533,14 @@ fn cfg_attr_metas_in<E>(
         let (mut start, mut depth) = (inside.start, 0u32);
         for at in inside.clone() {
             match list[at].kind {
-                TokenKind::Open(d) if d != Delim::Invisible => depth += 1,
-                TokenKind::Close(d) if d != Delim::Invisible => depth = depth.saturating_sub(1),
+                TokenKind::Open(_) => depth += 1,
+                TokenKind::Close(_) => depth -= 1,
                 // astlog-ignore: expand-hand-extent (LEFT: cfg_attr's metas by depth-0 commas; to move onto the MetaItem tree's CFG_ATTR_META with a CfgAttrError variant and blaze-ladder foreign_locals.rs in one batch)
                 TokenKind::Punct { char: ',', .. } if depth == 0 => {
                     pieces.push(start..at);
                     start = at + 1;
                 }
-                _ => {}
+                TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } => {}
             }
         }
         pieces.push(start..inside.end);

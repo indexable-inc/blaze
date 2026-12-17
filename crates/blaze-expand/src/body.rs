@@ -240,12 +240,15 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
 
 /// Whether a renderer that keeps the stream's spacing writes no space between `written` and
 /// `next`, the token written after it: `written` is not `Alone` (it touched `next` where it
-/// was read), unless the two would lex back as another token. The one such pair is an integer
+/// was read), unless the two would lex back as another token. One such pair is an integer
 /// with no suffix before a `.`: rustc's lexer reads `999.` that a space or an operator follows
 /// as the float `999.`, so core's `999.try_into()`, whose `.` is `Alone` before an identifier,
 /// would be written `999. try_into()` and not parse; `999 .try_into()` lexes as its tokens.
 /// blaze-scope resolve.rs `render_with` (an item expansion's text) asks it.
 pub fn glued_in_text(written: TokenKind, next: TokenKind) -> bool {
+    if let (TokenKind::Punct { char: '\'', spacing }, TokenKind::Ident { .. }) = (written, next) {
+        return spacing == crate::tokens::Spacing::Joint;
+    }
     if let (TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, .. }, TokenKind::Punct { char: '.', .. }) = (written, next) {
         return false;
     }
@@ -377,6 +380,41 @@ mod tests {
     use super::{glued_in_text, spell_token};
     use crate::literal::Buf;
     use crate::tokens::{Edition, LitKind, TokenKind, lex};
+
+    #[test]
+    fn only_a_joint_quote_forms_a_lifetime_in_text() {
+        use crate::tokens::{Raw, Spacing};
+        let name = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
+        for spacing in [Spacing::Alone, Spacing::JointHidden, Spacing::Joint] {
+            let quote = TokenKind::Punct { char: '\'', spacing };
+            assert_eq!(glued_in_text(quote, name), spacing == Spacing::Joint);
+        }
+    }
+
+    #[test]
+    fn a_stray_quote_cannot_consume_an_empty_group_or_its_fragment_bit() {
+        use crate::{Ctx, Delim, OriginMaps, Spacing, TokenOrigin, TokenStream, Transparency};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut stream = TokenStream::new_in(alloc);
+        let ctx = Ctx::root(Edition::E2021);
+        stream.punct('\'', Spacing::Alone, ctx).unwrap();
+        stream.open(Delim::Invisible, ctx).unwrap();
+        stream.close(Delim::Invisible, ctx).unwrap();
+        stream.punct('\'', Spacing::Joint, ctx).unwrap();
+        stream.ident("a", ctx).unwrap();
+        let parser = super::parser_words(&stream, alloc);
+        assert_eq!(&parser.word_at[..], &[0, 1, 1, 1, 1, 2]);
+        assert_eq!(parser::word_kind(parser.words[0]), parser::SyntaxKind::ERROR);
+        assert_eq!(parser::word_kind(parser.words[1]), parser::SyntaxKind::LIFETIME_IDENT);
+        assert_ne!(parser.words[1] & parser::FRAGMENT, 0);
+        assert!(parser.source_tokens(&stream).eq([0..1, 3..5]));
+        let origins = [TokenOrigin::Made(Transparency::Transparent); 5];
+        let bytes = crate::token_record(blaze_own::testing::arena(), &stream, &origins, &OriginMaps::NONE).unwrap();
+        let record = blaze_tokens::Tokens::open(bytes).unwrap();
+        assert_eq!(record.len(), 2);
+        assert_eq!(record.word(0), parser.words[0]);
+        assert_eq!(record.word(1), parser.words[1]);
+    }
 
     /// core's `_fmt_inner` (library/core/src/fmt/num.rs) holds `999.try_into()` and
     /// `1_00_00.try_into()`: written with the stream's spacing they read `999. try_into ..`,

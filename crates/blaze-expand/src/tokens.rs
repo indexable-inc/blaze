@@ -346,7 +346,7 @@ impl Mark {
 
 pub(crate) use crate::atoms::hash_bytes;
 
-/// Borrow a name for matching only. The stream retains the original spelling for
+/// Borrow a name for semantic use. The stream retains the original spelling for
 /// rendering, source positions and record keys. Rawness is a separate token bit.
 #[derive(Clone, Copy, Eq)]
 pub(crate) struct Ident<'a>(pub(crate) &'a str);
@@ -358,6 +358,32 @@ impl PartialEq for Ident<'_> {
 }
 
 impl<'a> Ident<'a> {
+    /// Materialize the symbol seen by a macro, without rewriting its source token.
+    pub(crate) fn nfc<'s>(self, scratch: &'s mut Buf<'_>) -> &'s str where 'a: 's {
+        if self.0.is_ascii() {
+            return self.0;
+        }
+        let arena = scratch.allocator();
+        let mut parts = guard(CapVec::<char>::new(), arena);
+        with alloc = arena {
+            for c in blaze_unicode::nfd_chars(self.0) {
+                parts.0.push(c);
+            }
+        }
+        scratch.clear();
+        for &c in blaze_unicode::compose_nfd(parts.0.as_mut_slice()) {
+            scratch.push_char(c);
+        }
+        scratch.as_str()
+    }
+
+    pub(crate) fn check(text: &str) -> Result<(), StreamError> {
+        if text.starts_with("k#") {
+            return Err(StreamError::ForcedKeyword);
+        }
+        Ok(())
+    }
+
     /// Fold the same scalar values for ASCII and non-ASCII spellings (e.g. K and K).
     pub(crate) fn hash(self, seed: u64) -> u64 {
         let step = |h: u64, c: u64| (h ^ c).wrapping_mul(0x100_0000_01b3);
@@ -725,7 +751,7 @@ impl<'a> TokenStream<'a> {
 
     /// Strip only invisible groups enclosing the entire range. A leading
     /// opener is a wrapper iff it stays open until the final run of closes.
-    /// Count depth like `close_of`, including on malformed input.
+    /// A malformed group never acts as a wrapper.
     pub(crate) fn peel_invisible(&self, range: core::ops::Range<usize>) -> core::ops::Range<usize> {
         if range.len() < 2 {
             return range;
@@ -734,6 +760,9 @@ impl<'a> TokenStream<'a> {
         let mut wrappers = 0;
         while wrappers < tokens.len() && tokens[wrappers].kind == TokenKind::Open(Delim::Invisible) {
             wrappers += 1;
+        }
+        if wrappers == 0 || self.unbalanced_range(range.clone()).is_some() {
+            return range;
         }
         let mut depth = wrappers;
         for token in &tokens[wrappers..] {
@@ -754,18 +783,35 @@ impl<'a> TokenStream<'a> {
 
     /// The index of the delimiter that closes the group opened at `open`.
     pub fn close_of(&self, open: usize) -> Option<usize> {
-        let mut depth = 0u32;
-        for (at, token) in self.tokens().iter().enumerate().skip(open) {
+        let TokenKind::Open(first) = self.tokens().get(open)?.kind else { return None };
+        // Keep ordinary lookups allocation-free. For deeper groups use the full
+        // pair checker once the candidate end is known.
+        let mut stack = [first; 32];
+        let mut depth = 1usize;
+        let mut deep = false;
+        for (at, token) in self.tokens().iter().enumerate().skip(open + 1) {
             match token.kind {
-                TokenKind::Open(_) => depth += 1,
-                TokenKind::Close(_) => {
-                    depth = depth.checked_sub(1)?;
+                TokenKind::Open(delim) => {
+                    if let Some(slot) = stack.get_mut(depth) {
+                        *slot = delim;
+                    } else {
+                        deep = true;
+                    }
+                    depth += 1;
+                }
+                TokenKind::Close(delim) => {
+                    depth -= 1;
+                    if stack.get(depth).is_some_and(|&expected| expected != delim) {
+                        return None;
+                    }
                     if depth == 0 {
+                        if deep && self.unbalanced_range(open..at + 1).is_some() {
+                            return None;
+                        }
                         return Some(at);
                     }
                 }
-                _ if depth == 0 => return None,
-                _ => {}
+                TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. } => {}
             }
         }
         None
@@ -779,14 +825,21 @@ impl<'a> TokenStream<'a> {
     /// Also report each matched pair, so a reader can index groups during validation.
     pub(crate) fn check_groups(&self, pair: impl FnMut(u32, u32)) -> Option<u32> {
         with alloc = self.allocator() {
-            self.unbalanced_in(pair)
+            self.unbalanced_in(0..self.len(), pair)
         }
     }
 
-    fn unbalanced_in(&self, mut pair: impl FnMut(u32, u32)) -> Option<u32> using alloc: Alloc<'_> {
+    pub(crate) fn unbalanced_range(&self, range: core::ops::Range<usize>) -> Option<u32> {
+        with alloc = self.allocator() {
+            self.unbalanced_in(range, |_, _| {})
+        }
+    }
+
+    fn unbalanced_in(&self, range: core::ops::Range<usize>, mut pair: impl FnMut(u32, u32)) -> Option<u32> using alloc: Alloc<'_> {
         let mut open = guard(CapVec::<u32>::new(), alloc);
-        for (at, token) in self.tokens().iter().enumerate() {
-            match token.kind {
+        let end = range.end;
+        for at in range {
+            match self.tokens()[at].kind {
                 TokenKind::Open(_) => open.0.push(index(at)),
                 TokenKind::Close(delim) => {
                     let Some(start) = open.0.pop() else { return Some(index(at)) };
@@ -795,10 +848,10 @@ impl<'a> TokenStream<'a> {
                     }
                     pair(start, index(at));
                 }
-                _ => {}
+                TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. } => {}
             }
         }
-        (!open.0.is_empty()).then(|| index(self.len()))
+        (!open.0.is_empty()).then(|| index(end))
     }
 
     /// Whether a context of the table is this stream's own expansion's ([`MarkOf::This`]).
@@ -903,6 +956,9 @@ impl<'a> TokenStream<'a> {
         tail: &str,
         ctx: Ctx,
     ) -> Result<(), StreamError> {
+        if matches!(kind, TokenKind::Ident { .. }) {
+            Ident::check(head)?;
+        }
         if ctx.node().is_some_and(|at| at as usize >= self.contexts().len()) {
             return Err(StreamError::NoSuchContext { ctx: ctx.0 });
         }
@@ -1093,6 +1149,36 @@ impl<'a> TokenStream<'a> {
     /// [`MarkOf::Outer`] of `key`. An expansion's tokens are sealed so before they are the
     /// input of another call.
     pub fn seal(&mut self, key: ContentId) {
+        if !self.has_own_marks() {
+            return;
+        }
+        if self.contexts().iter().any(|node| node.mark.of == MarkOf::Outer(key)) {
+            // A collision can also merge children of the newly equal parents.
+            // Intern in parent order, keeping the old numbering until the map is complete.
+            let alloc = self.allocator();
+            let mut sealed = TokenStream::new_in(alloc);
+            let mut ids = guard(CapVec::<Ctx>::new(), alloc);
+            with alloc = alloc {
+                ids.0.reserve_exact(self.contexts().len());
+                for mut node in self.contexts().iter().copied() {
+                    if let Some(at) = node.parent.node() {
+                        node.parent = ids.0[at as usize];
+                    }
+                    if node.mark.of == MarkOf::This {
+                        node.mark.of = MarkOf::Outer(key);
+                    }
+                    ids.0.push(sealed.context(node).expect("parent precedes child and sealing cannot grow the table"));
+                }
+            }
+            for token in self.tables.0.tokens.iter_mut() {
+                if let Some(at) = token.ctx.node() {
+                    token.ctx = ids.0[at as usize];
+                }
+            }
+            core::mem::swap(&mut self.tables.0.contexts, &mut sealed.tables.0.contexts);
+            core::mem::swap(&mut self.tables.0.context_slots, &mut sealed.tables.0.context_slots);
+            return;
+        }
         self.tables.0.context_slots.clear();
         for node in self.tables.0.contexts.iter_mut() {
             if node.mark.of == MarkOf::This {
@@ -1653,6 +1739,38 @@ mod text_tests {
     use crate::atoms::{Atoms, AtomsBuilder};
 
     #[test]
+    fn forced_keywords_follow_the_lexer_but_never_become_one_name() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for edition in [Edition::E2015, Edition::E2018] {
+            let stream = lex_inside("k#fn", edition, alloc).unwrap();
+            assert_eq!(stream.len(), 3);
+            assert_eq!(stream.text_at(0), "k");
+            assert!(matches!(stream.tokens()[1].kind, TokenKind::Punct { char: '#', .. }));
+            assert_eq!(stream.text_at(2), "fn");
+        }
+        for edition in [Edition::E2021, Edition::E2024] {
+            assert!(lex_inside("k#fn", edition, alloc).is_err());
+            let mut stream = TokenStream::new_in(alloc);
+            assert_eq!(stream.ident("k#fn", Ctx::root(edition)), Err(StreamError::ForcedKeyword));
+            assert!(stream.is_empty());
+            stream.ident("r#fn", Ctx::root(edition)).unwrap();
+            assert!(matches!(stream.tokens()[0].kind, TokenKind::Ident { raw: Raw::Yes, .. }));
+        }
+    }
+
+    #[test]
+    fn symbols_compose_without_changing_token_spelling() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut scratch = Buf::new_in(alloc);
+        for (source, symbol) in [("cafe\u{301}", "café"), ("각", "각"), ("K", "K")] {
+            let stream = lex_inside(source, Edition::E2021, alloc).unwrap();
+            assert_eq!(Ident(stream.text_at(0)).nfc(&mut scratch), symbol);
+            assert_eq!(Ident(source).hash(7), Ident(symbol).hash(7));
+            assert_eq!(stream.text_at(0), source);
+        }
+    }
+
+    #[test]
     fn inside_uses_the_real_end_for_comments_and_places() {
         use crate::origin_column::input_places;
         let alloc = blaze_own::testing::heap().alloc();
@@ -1731,6 +1849,27 @@ mod text_tests {
     }
 
     #[test]
+    fn transparent_marks_keep_the_parser_edition_and_local_inner_flag() {
+        let arena = blaze_own::testing::arena();
+        let mut stream = TokenStream::new_in(arena.alloc());
+        let mark = Mark {
+            of: MarkOf::This,
+            transparency: Transparency::Transparent,
+            edition: Edition::E2024,
+            site: DefSite { krate: CrateItemKey(ContentId([3; 32])), module: None },
+            local_inner: true,
+        };
+        let ctx = stream.context(CtxNode { parent: Ctx::root(Edition::E2015), mark }).unwrap();
+        stream.ident("gen", ctx).unwrap();
+        let origins = [crate::TokenOrigin::Made(Transparency::Transparent)];
+        let bytes = crate::token_record(arena, &stream, &origins, &crate::OriginMaps::NONE).unwrap();
+        let record = blaze_tokens::Tokens::open(bytes).unwrap();
+        assert_eq!(record.edition(0), Edition::E2024);
+        assert_eq!(record.mark(0), Some(crate::token_record::record_mark(mark)));
+        assert_eq!(stream.non_transparent_mark(ctx), None);
+    }
+
+    #[test]
     fn context_indices_survive_rollback_copy_and_sealing_equal_marks() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut stream = TokenStream::new_in(alloc);
@@ -1770,11 +1909,29 @@ mod text_tests {
             assert_eq!(stream.context(outer(n)).expect("lookup").node(), Some(n + 2));
         }
         assert_eq!(stream.context(outer(count + 7)).expect("reinsert").node(), Some(count + 2));
+        let parent = stream.context(outer(0)).unwrap();
+        let child = stream.context(CtxNode { parent: own, ..outer(3) }).unwrap();
+        let duplicate = stream.context(CtxNode { parent, ..outer(3) }).unwrap();
+        stream.ident("child", duplicate).unwrap();
         stream.seal(ContentId([0; 32]));
+        let canonical = stream.context(CtxNode { parent: own, ..outer(3) }).unwrap();
+        assert_eq!(stream.tokens()[0].ctx, canonical);
+        assert_eq!(stream.tokens()[0].ctx.raw() + 1, child.raw());
         assert_eq!(stream.context(outer(0)), Ok(own));
         let mut copy = stream.clone_in(alloc);
         assert_eq!(copy.context(outer(0)), Ok(own));
         assert_eq!(copy, stream);
+        let last = copy.context(outer(count + 7)).unwrap();
+        copy.ident("sealed", last).unwrap();
+        let mut expansion = crate::Expansion::new_in(alloc);
+        expansion.tokens = copy.clone_in(alloc);
+        for _ in 0..2 {
+            expansion.origins.push(crate::TokenOrigin::Made(Transparency::Transparent));
+        }
+        let bytes = expansion.write_record(blaze_own::testing::arena(), &crate::OriginMaps::NONE).unwrap();
+        let read = crate::Expansion::read_record(&bytes, alloc).unwrap();
+        assert_eq!(read, expansion);
+        assert_eq!(read.tokens.tokens()[1].ctx, last);
         copy.clear();
         assert_eq!(copy.context(outer(7)), Ok(first));
     }

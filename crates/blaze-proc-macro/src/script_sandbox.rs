@@ -321,7 +321,8 @@ fn missing(error: &std::io::Error) -> bool {
 /// `rel` of the tree at `root`, every link resolved: one `realpath` of an absolute path, held
 /// inside the root by a prefix check against the root resolved once ([`RealRoot`]). A link out
 /// of the tree, or one whose target leaves it, is [`TreeFault::Outside`].
-fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted<TreePlant>) -> Result<Option<(PathBuf, std::fs::Metadata)>, TreeFault> {
+pub(crate) fn disk_node(root: &RealRoot, rel: impl AsRef<Path>, plant: impl blaze_own::planted::Planted<TreePlant>) -> Result<Option<(PathBuf, std::fs::Metadata)>, TreeFault> {
+    let rel = rel.as_ref();
     let fault = |op, error| TreeFault::Io { path: PathBuf::from(rel), op, error };
     let real = match std::fs::canonicalize(root.path().join(rel)) {
         Ok(path) => path,
@@ -335,7 +336,7 @@ fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted
     // sees (blaze_build_script::served): absent, reached by name or through a link. Without
     // this a run read `.blaze/profile.txt`, which every command rewrites (turso c1851p).
     if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next()) {
-        if !served_at_root(root, first.as_encoded_bytes()) {
+        if !served_at_root(root, first.as_encoded_bytes())? {
             return Ok(None);
         }
     }
@@ -349,22 +350,34 @@ fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted
 /// Whether the root entry `name` of the tree at `root` is served (blaze_build_script::served):
 /// for a `target`, its `CACHEDIR.TAG`'s first bytes are read, as many as the signature has, so
 /// every answer under `target` is a function of the tag (tagging it later moves them).
-fn served_at_root(root: &RealRoot, name: &[u8]) -> bool {
+pub(crate) fn served_at_root(root: &RealRoot, name: &[u8]) -> Result<bool, TreeFault> {
     use blaze_build_script::served::{self, CACHEDIR_SIGNATURE, CARGO_TARGET, CACHEDIR_TAG, RootName};
     use std::io::Read as _;
     if served::root_name(name) != RootName::Target {
-        return served::served_at_root(name, None);
+        return Ok(served::served_at_root(name, None));
+    }
+    // Checking the tag is itself a read. Resolve it inside the checkout without
+    // recursing through disk_node (which asks this question for every target path).
+    let tag = Path::new(CARGO_TARGET).join(CACHEDIR_TAG);
+    let fault = |op, error| TreeFault::Io { path: tag.clone(), op, error };
+    let real = match std::fs::canonicalize(root.path().join(&tag)) {
+        Ok(path) => path,
+        Err(error) if missing(&error) => return Ok(served::served_at_root(name, None)),
+        Err(error) => return Err(fault("resolve", error)),
+    };
+    if !real.starts_with(root.path()) {
+        return Err(TreeFault::Outside(tag));
+    }
+    if !std::fs::symlink_metadata(&real).map_err(|error| fault("stat", error))?.is_file() {
+        return Err(fault("read", std::io::Error::new(std::io::ErrorKind::InvalidData, "cache tag is not a regular file")));
     }
     let mut head = [0u8; CACHEDIR_SIGNATURE.len()];
-    let mut len = 0;
-    if let Ok(file) = std::fs::File::open(root.path().join(CARGO_TARGET).join(CACHEDIR_TAG)) {
-        let mut bounded = file.take(head.len() as u64);
-        while let Ok(read @ 1..) = bounded.read(&mut head[len..]) {
-            len += read;
-        }
-        return served::served_at_root(name, Some(&head[..len]));
+    let (mut file, _) = crate::include_reads::open_artifact(&real).map_err(|error| fault("open", error))?;
+    match file.read_exact(&mut head) {
+        Ok(()) => Ok(served::served_at_root(name, Some(&head))),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(served::served_at_root(name, None)),
+        Err(error) => Err(fault("read", error)),
     }
-    served::served_at_root(name, None)
 }
 
 pub const NOT_A_FILE: ContentId = ContentId([0xA1; 32]);
@@ -429,21 +442,34 @@ impl Tree {
         }
     }
 
-    /// Returns `true` when every component from the tree root to `rel` exists and is not a
+    /// Returns `true` only when every component from the tree root to `rel` exists and is not a
     /// symlink (always `true` for in-memory trees). A direct path's content/stat/listing can
     /// only move when the checkout journal reports a change to `rel` or one of its ancestors.
     pub fn is_direct(&self, rel: &str) -> bool {
         match self {
             Tree::Mem { .. } => true,
             Tree::Dir(root) => {
-                if rel.is_empty() {
-                    return true;
-                }
-                if rel.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+                // A tag edit changes visibility without changing the root's stamp
+                // or that of any path below target.
+                if rel.split('/').next() == Some(blaze_build_script::served::CARGO_TARGET)
+                    || (!rel.is_empty() && rel.split('/').any(|part| part.is_empty() || part == "." || part == ".."))
+                {
                     return false;
                 }
                 match disk_node(root, rel, blaze_own::planted::NoPlant) {
-                    Ok(Some((real, _))) => real == root.path().join(rel),
+                    Ok(Some((real, meta))) => {
+                        if real != root.path().join(rel) {
+                            return false;
+                        }
+                        // A listing reports the resolved kind of each link. Its
+                        // target can change independently of the folder stamp.
+                        !meta.is_dir() || std::fs::read_dir(real).is_ok_and(|mut entries| entries.all(|entry| {
+                            entry.is_ok_and(|entry| {
+                                !(rel.is_empty() && entry.file_name() == blaze_build_script::served::CARGO_TARGET)
+                                    && entry.file_type().is_ok_and(|kind| !kind.is_symlink())
+                            })
+                        }))
+                    }
                     Ok(None) | Err(_) => false,
                 }
             }
@@ -473,7 +499,8 @@ impl Tree {
                 if meta.is_dir() {
                     return Ok(None);
                 }
-                std::fs::read(path).map(|bytes| Some(Cow::Owned(bytes))).map_err(|error| TreeFault::Io { path: PathBuf::from(rel), op: "read", error })
+                crate::include_reads::read_artifact(&path).map(|bytes| Some(Cow::Owned(bytes)))
+                    .map_err(|error| TreeFault::Io { path: PathBuf::from(rel), op: "read", error })
             }
             Tree::Mem { files, .. } => {
                 if let Some((submodule, commit)) = self.submodule_covering(rel) {
@@ -493,24 +520,26 @@ impl Tree {
                 let Some((real, meta)) = disk_node(root, rel, blaze_own::planted::NoPlant)? else { return Ok(None) };
                 if meta.is_dir() {
                     let dir = std::fs::read_dir(&real).map_err(|error| fault("list", error))?;
-                    let mut entries = dir.map(|entry| {
+                    let mut entries = Vec::new();
+                    for entry in dir {
                         let entry = entry.map_err(|error| fault("list", error))?;
-                        let kind = match std::fs::metadata(entry.path()) {
-                            Ok(meta) if meta.is_dir() => Filetype::Directory,
-                            Ok(_) => Filetype::RegularFile,
-                            Err(error) if missing(&error) => Filetype::RegularFile,
-                            Err(error) => return Err(fault("stat a directory entry of", error)),
+                        let name = entry.file_name();
+                        if real.as_path() == root.path() && !served_at_root(root, name.as_encoded_bytes())? {
+                            continue;
+                        }
+                        let kind = entry.file_type().map_err(|error| fault("stat a directory entry of", error))?;
+                        let is_dir = if kind.is_symlink() {
+                            let child = Path::new(rel).join(&name);
+                            disk_node(root, child, blaze_own::planted::NoPlant)?.is_some_and(|(_, meta)| meta.is_dir())
+                        } else {
+                            kind.is_dir()
                         };
-                        Ok((entry.file_name().into_encoded_bytes(), kind))
-                    }).collect::<Result<Vec<_>, TreeFault>>()?;
-                    // The root's listing names neither folder `disk_node` serves as absent.
-                    if real.as_path() == root.path() {
-                        entries.retain(|(name, _)| served_at_root(root, name));
+                        entries.push((name.into_encoded_bytes(), if is_dir { Filetype::Directory } else { Filetype::RegularFile }));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     return Ok(Some(Node::Folder(entries)));
                 }
-                let bytes = std::fs::read(&real).map_err(|error| fault("read", error))?;
+                let bytes = crate::include_reads::read_artifact(&real).map_err(|error| fault("read", error))?;
                 Ok(Some(Node::File(Cow::Owned(bytes))))
             }
             Tree::Mem { files, submodules, .. } => {
@@ -882,8 +911,10 @@ fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
 /// sweep computes for the same path (blaze-cli engine_script_reads.rs), so one cell holds one
 /// digest whoever made it (rule 21).
 pub fn file_answer(bytes: &[u8]) -> ContentId {
-    ContentId::of("blaze build-script read", bytes)
+    ContentId::of(READ_DOMAIN, bytes)
 }
+
+pub(crate) const READ_DOMAIN: &str = "blaze build-script read";
 
 /// The answer a run records for a `stat:` read: a folder's is its kind alone (the [`Filestat`]
 /// handed out says size 0 and no time, inode or count, so nothing inside it is observed); a
@@ -899,7 +930,7 @@ pub fn stat_answer(is_dir: bool, size: u64) -> ContentId {
 /// whether it is a folder through any link), in name order: [`listing_digest`]'s bytes, one
 /// level, each entry not a folder counted a regular file as [`Tree::node`] lists it.
 pub fn listing_answer<'e>(entries: impl IntoIterator<Item = (&'e [u8], bool)>) -> ContentId {
-    let mut names = blaze_ids::Hasher::new("blaze build-script read");
+    let mut names = blaze_ids::Hasher::new(READ_DOMAIN);
     for (name, is_dir) in entries {
         let kind = if is_dir { Filetype::Directory } else { Filetype::RegularFile };
         names.update(name).update(&[0, kind as u8]);
@@ -915,6 +946,13 @@ pub struct UnknownSubject(pub String);
 pub fn answer_now(tree: &Tree, subject: &str) -> Result<Option<ContentId>, UnknownSubject> {
     let unknown = || UnknownSubject(subject.to_owned());
     let (kind, rel) = subject.split_once(':').ok_or_else(unknown)?;
+    if kind == "direct" {
+        let Tree::Dir(root) = tree else { return Err(unknown()) };
+        let source = crate::include_reads::open_root(root.path()).map_err(|_| unknown())?;
+        return crate::script::direct_answer(root, &source, rel, READS_CAP, |_| {})
+            .map(|(digest, _)| Some(digest))
+            .map_err(|_| unknown());
+    }
     if matches!(kind, "git" | "git-scope") {
         let (folder, command) = match kind {
             "git" => {
@@ -1839,12 +1877,13 @@ impl GitFiles for GitView<'_> {
             }
             let start = into.len();
             use std::io::Read as _;
-            let read = std::fs::File::open(&path).and_then(|mut file| {
+            let read = crate::include_reads::open_artifact(&path).and_then(|(file, meta)| {
+                let mut file = file.take(meta.len().saturating_add(1));
                 let mut chunk = [0u8; 16 << 10];
                 loop {
                     let n = file.read(&mut chunk)?;
                     if n == 0 {
-                        return Ok(());
+                        return crate::include_reads::verify_unchanged(&file, &meta);
                     }
                     if into.try_reserve(n).is_err() {
                         return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
@@ -1879,10 +1918,14 @@ impl GitFiles for GitView<'_> {
             Tree::Dir(root) => {
                 let Some(path) = self.inside(root, rel) else { return false };
                 // The last part is not followed either: a link here is not a file.
-                if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
-                    return false;
-                }
-                let Ok(file) = std::fs::File::open(path) else { return false };
+                let (file, _) = match crate::include_reads::open_artifact(&path) {
+                    Ok(opened) => opened,
+                    Err(error) if missing(&error) => return false,
+                    Err(_) => {
+                        self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                        return false;
+                    }
+                };
                 let start = into.len();
                 if into.try_reserve(len).is_err() {
                     return false;
@@ -2071,7 +2114,14 @@ impl GitFiles for GitView<'_> {
             into[start..].sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             return;
         }
-        let Ok(Some(Node::Folder(entries))) = self.tree.node(rel) else { return };
+        let entries = match self.tree.node(rel) {
+            Ok(Some(Node::Folder(entries))) => entries,
+            Ok(None | Some(Node::File(_))) => return,
+            Err(_) => {
+                self.fault.get_or_insert(git::Refused::CannotAnswerYet);
+                return;
+            }
+        };
         for (name, _) in entries {
             if let Ok(name) = core::str::from_utf8(&name) {
                 into.push(blaze_build_script::guarded::GuardedString::from_str(name));
@@ -2386,5 +2436,12 @@ mod submodule_tests {
             assert!(msg.contains("abababababababababababababababababababab"), "{msg}");
             assert!(tree.file_bytes(bad).is_err());
         }
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut view = GitView::for_fact(&tree, alloc);
+        with alloc = alloc {
+            let mut names = crate::guarded::Scratch::new();
+            view.list("v8", &mut names);
+        }
+        assert!(matches!(view.fault, Some(git::Refused::CannotAnswerYet)));
     }
 }

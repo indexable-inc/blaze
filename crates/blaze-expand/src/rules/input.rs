@@ -15,6 +15,8 @@ use crate::{
     tokens::{Delim, Edition, Ident, LitKind, Raw, Spacing, TokenKind, TokenStream, WholeText, parser_edition},
 };
 
+const JOINT_QUOTE: TokenKind = TokenKind::Punct { char: '\'', spacing: Spacing::Joint };
+
 /// Where a token of the view is from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Src {
@@ -271,6 +273,11 @@ impl<'c, 'f> View<'c, 'f> {
         super::glued_len(|i| (i < end).then(|| self.kind(i)), at)
     }
 
+    pub(super) fn lifetime_at(&self, at: u32, end: u32) -> bool {
+        end.saturating_sub(at) >= 2 && self.kind(at) == JOINT_QUOTE
+            && matches!(self.kind(at + 1), TokenKind::Ident { .. })
+    }
+
     /// The parser's words of the tokens `from..to` in `self.window`, padded: what [`words_of`]
     /// gives those tokens in the whole input ([`words_range`]).
     fn make_window(&mut self, from: u32, to: u32) {
@@ -280,8 +287,7 @@ impl<'c, 'f> View<'c, 'f> {
             let window = &mut storage.0;
             window.clear();
             window.reserve((to - from) as usize + Tokens::PAD);
-            let lifetime = lifetime_name_at(|at| self.kind(at), from);
-            words_range(from, to, lifetime, |at| (self.kind(at), self.text(at), self.edition(at)),
+            words_range(from, to, self.len(), |at| (self.kind(at), self.text(at), self.edition(at)),
                 |word| window.push(word), |_| {});
             for _ in 0..Tokens::PAD {
                 window.push(Tokens::EOF_WORD);
@@ -419,12 +425,12 @@ impl<'c, 'f> View<'c, 'f> {
                     {
                         joins = Joins::Yes;
                     }
-                    let n = match kind {
-                        SyntaxKind::LIFETIME_IDENT => 2,
-                        _ => n_input_tokens,
-                    };
-                    for _ in 0..n {
+                    for _ in 0..n_input_tokens {
                         cursor.skip_invisible(self);
+                        // Count source tokens, even when recovery remaps the parser word.
+                        if self.lifetime_at(cursor.at, cursor.end) {
+                            cursor.bump_or_end(self);
+                        }
                         cursor.bump_or_end(self);
                     }
                 }
@@ -569,7 +575,7 @@ pub(crate) fn words_of<'s>(
     mut push_word: impl FnMut(u32),
     mut push_at: impl FnMut(u32),
 ) -> u32 {
-    let len = words_range(0, n, false, token, &mut push_word, &mut push_at);
+    let len = words_range(0, n, n, token, &mut push_word, &mut push_at);
     push_at(len);
     for _ in 0..Tokens::PAD {
         push_word(Tokens::EOF_WORD);
@@ -577,32 +583,22 @@ pub(crate) fn words_of<'s>(
     len
 }
 
-/// Whether the token at `at` is a lifetime's name to [`words_of`]: the tokens just before it
-/// are an odd number of `'`. A `'` makes the next token its name whatever that is, and a name
-/// (another `'` too) makes nothing of the token after it, so the conversion's state before a
-/// token is the parity of the run of `'` that ends there.
-pub(crate) fn lifetime_name_at(kind: impl Fn(u32) -> TokenKind, at: u32) -> bool {
-    let mut run = 0u32;
-    while run < at && matches!(kind(at - 1 - run), TokenKind::Punct { char: '\'', .. }) {
-        run += 1;
-    }
-    run % 2 == 1
-}
-
 /// [`words_of`] for the tokens `from..to` alone, appended to `words` with no padding: the same
-/// words the whole conversion gives those tokens, given `lifetime`
-/// ([`lifetime_name_at`] of `from`), but for one flag: a word right after an invisible group
+/// words the whole conversion gives those tokens, looking one token either side for split
+/// lifetimes, but for one flag: a word right after an invisible group
 /// that ends at `from` is not flagged [`parser::FRAGMENT`] here (a reader of a window does not
 /// count its first token's flag: `Tokens::without_first_fragment`).
 fn words_range<'s>(
     from: u32,
     to: u32,
-    mut lifetime: bool,
+    n: u32,
     token: impl Fn(u32) -> (TokenKind, &'s str, Edition),
     mut push_word: impl FnMut(u32),
     mut push_at: impl FnMut(u32),
 ) -> u32 {
     let mut len = 0;
+    let mut lifetime = from > 0 && from < to && matches!(token(from).0, TokenKind::Ident { .. })
+        && token(from - 1).0 == JOINT_QUOTE;
     // Invisible delimiters take no space. Mark the next emitted word at the source.
     let mut fragment = 0;
     for at in from..to {
@@ -612,11 +608,14 @@ fn words_range<'s>(
         let plain = |kind: SyntaxKind| parser::word(kind, SyntaxKind::EOF, edition);
         let word = match kind {
             TokenKind::Ident { .. } if lifetime => plain(SyntaxKind::LIFETIME_IDENT),
-            TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_)
-            | TokenKind::Literal { .. } if lifetime => plain(SyntaxKind::ERROR),
             TokenKind::Punct { char: '\'', .. } => {
-                lifetime = true;
-                continue;
+                // Only a name can complete a lifetime. In particular, swallowing an
+                // invisible opener here would erase its FRAGMENT bit and unpair its close.
+                if kind == JOINT_QUOTE && at + 1 < n && matches!(token(at + 1).0, TokenKind::Ident { .. }) {
+                    lifetime = true;
+                    continue;
+                }
+                plain(SyntaxKind::ERROR)
             }
             TokenKind::Punct { char, spacing } => {
                 let mut word = plain(SyntaxKind::from_char(char).unwrap_or(SyntaxKind::ERROR));
@@ -822,7 +821,7 @@ mod tests {
         let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
         let (open, close) = (TokenKind::Open(Delim::Invisible), TokenKind::Close(Delim::Invisible));
         let toks: [(TokenKind, &str); 22] = [
-            (punct('\''), ""),
+            (joint('\''), ""),
             (ident, "a"),
             (punct('\''), ""),
             (punct('\''), ""),
@@ -853,13 +852,13 @@ mod tests {
             let mut offsets = guard(CapVec::<u32>::new(), alloc);
             let (whole, word_at) = (&mut words.0, &mut offsets.0);
             words_of(n, token, |word| whole.push(word), |at| word_at.push(at));
+            assert_eq!(&word_at[..5], &[0, 0, 1, 2, 3], "only the joint quote shares its name's word");
             let mut windows = 0;
             for from in 0..n {
                 for to in from..=n {
                     let mut window = guard(CapVec::<u32>::new(), alloc);
                     let window = &mut window.0;
-                    let lifetime = lifetime_name_at(|at| toks[at as usize].0, from);
-                    words_range(from, to, lifetime, token, |word| window.push(word), |_| {});
+                    words_range(from, to, n, token, |word| window.push(word), |_| {});
                     let mut expected = guard(CapVec::<u32>::new(), alloc);
                     let expected = &mut expected.0;
                     expected.extend_from_slice(&whole[word_at[from as usize] as usize..word_at[to as usize] as usize]);

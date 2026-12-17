@@ -898,6 +898,9 @@ fn safety_marker_controls_verified_safe_dispatch() {
 }
 
 /// Helper calling `(*cb).comptime_frame` with one encoded `Call` and decoding the `Answer`.
+///
+/// # Safety
+/// The callback table and its exclusive context must belong to the active host invocation.
 unsafe fn send_inproc_call<'a>(
     cb: &BlazePmHostCallbacks,
     call: &Call<'_>,
@@ -926,6 +929,9 @@ unsafe fn send_inproc_call<'a>(
 
 /// Fake in-process `VerifiedSafe` proc macro exercising `BlazePmHostCallbacks::comptime_frame`
 /// for `Hello`, `Cwd`, `Env`, `Look(Read)`, `Look(Stat)`, and `Look(List)`.
+///
+/// # Safety
+/// The host must keep the table and its exclusive context live until return.
 unsafe extern "C-unwind" fn fake_comptime_macro_ok(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -987,6 +993,9 @@ unsafe extern "C-unwind" fn fake_comptime_macro_ok(
 }
 
 /// Fake in-process proc macro that attempts an out-of-tree escape via `comptime_frame`.
+///
+/// # Safety
+/// The host must keep the table and its exclusive context live until return.
 unsafe extern "C-unwind" fn fake_comptime_macro_escape(
     cb: *const BlazePmHostCallbacks,
     _decls: *const c_void,
@@ -1478,6 +1487,8 @@ std::thread_local! {
     static INPROC_PARITY: core::cell::RefCell<Option<InprocParityHarness>> = const { core::cell::RefCell::new(None) };
 }
 
+/// # Safety
+/// Keep the callback and its exclusive context live through parity_inproc_clear on this thread.
 unsafe extern "C" fn parity_inproc_install(cb: InprocFrameFn, ctx: *mut u8) -> core::ffi::c_int {
     INPROC_PARITY.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -1490,6 +1501,8 @@ unsafe extern "C" fn parity_inproc_install(cb: InprocFrameFn, ctx: *mut u8) -> c
     })
 }
 
+/// # Safety
+/// Clear on the installing thread after all callback calls have returned.
 unsafe extern "C" fn parity_inproc_clear() {
     INPROC_PARITY.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
@@ -1500,7 +1513,9 @@ unsafe extern "C" fn parity_inproc_clear() {
     });
 }
 
-fn pump_sys_over_inproc_cb(sys: &mut Sys<'_>, cb: InprocFrameFn, ctx: *mut u8, now: &mut u64) {
+/// # Safety
+/// Pass the installed callback and its live, exclusive context on the installing thread.
+unsafe fn pump_sys_over_inproc_cb(sys: &mut Sys<'_>, cb: InprocFrameFn, ctx: *mut u8, now: &mut u64) {
     for _ in 0..64 {
         let Some(GuestEffect::Send { frame }) = sys.next_effect() else {
             break;
@@ -1527,6 +1542,8 @@ fn pump_sys_over_inproc_cb(sys: &mut Sys<'_>, cb: InprocFrameFn, ctx: *mut u8, n
     }
 }
 
+/// # Safety
+/// Run between installation and clearing on the installing thread, without reentry.
 unsafe extern "C-unwind" fn parity_inproc_entry() -> core::ffi::c_int {
     let (cb, ctx, ops, out_dir, explicit_exit_unwind) = INPROC_PARITY.with(|slot| {
         let guard = slot.borrow();
@@ -1543,12 +1560,14 @@ unsafe extern "C-unwind" fn parity_inproc_entry() -> core::ffi::c_int {
     let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: sys_limits(), wire: WireLimits::SHIPPED, alloc });
     let mut now = 0u64;
     // Handshake: Hello + Cwd.
-    pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+    // SAFETY: The runner owns this callback and context through this synchronous invocation.
+    unsafe { pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now) };
 
     let mut digest_acc = blaze_ids::Hasher::new("comptime-script-parity-digest 1");
     for &op in &ops {
         let leaked = run_parity_op_on_sys(&mut sys, op, &out_dir, &mut digest_acc, |s| {
-            pump_sys_over_inproc_cb(s, cb, ctx, &mut now);
+            // SAFETY: The runner owns this callback and context through this synchronous invocation.
+            unsafe { pump_sys_over_inproc_cb(s, cb, ctx, &mut now) };
             Ok::<(), ()>(())
         })
         .expect("inproc pump");
@@ -1565,12 +1584,14 @@ unsafe extern "C-unwind" fn parity_inproc_entry() -> core::ffi::c_int {
     let summary_hex = blaze_hex::Hex(&digest_acc.finish().0).to_string();
     let line = format!("cargo:rustc-env=SIM_DIGEST={summary_hex}\n");
     sys.write(Fd(1), line.as_bytes(), None).expect("write stdout");
-    pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+    // SAFETY: The runner owns this callback and context through this synchronous invocation.
+    unsafe { pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now) };
     let _ = sys.result().expect("stdout result");
 
     if explicit_exit_unwind {
         sys.exit(0).expect("exit 0");
-        pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+        // SAFETY: The runner owns this callback and context through this synchronous invocation.
+        unsafe { pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now) };
         // Mirrors `InprocTransport::end(0)` unwinding after `Call::Exit { code: 0 }`.
         panic!("blaze-comptime-sys: in-process compile-time child exited with status 0");
     }
@@ -1956,11 +1977,14 @@ fn inproc_script_panic_and_exit_codes_turn_into_typed_errors() {
     }
 
     // 2. Non-zero exit return code from `entry` (after Hello handshake) returns `ComptimeScriptError::Exit { code: 7 }`.
+    /// # Safety
+    /// The host supplies its live, exclusive callback context for this call.
     unsafe extern "C" fn handshake_install(cb: InprocFrameFn, ctx: *mut u8) -> core::ffi::c_int {
         let alloc = heap();
         let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: sys_limits(), wire: WireLimits::SHIPPED, alloc });
         let mut now = 0u64;
-        pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+        // SAFETY: The runner owns this callback and context through this synchronous invocation.
+        unsafe { pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now) };
         0
     }
     unsafe extern "C-unwind" fn nonzero_exit_entry() -> core::ffi::c_int {
@@ -1990,18 +2014,37 @@ fn inproc_script_panic_and_exit_codes_turn_into_typed_errors() {
     );
 
     // The protocol and the ABI must agree on success before publishing outputs.
+    /// # Safety
+    /// The host supplies its live, exclusive callback context for this call.
     unsafe extern "C" fn finished_install(cb: InprocFrameFn, ctx: *mut u8) -> core::ffi::c_int {
         let alloc = heap();
         let mut sys = Sys::new(SysOpts { os: Os::Mac, limits: sys_limits(), wire: WireLimits::SHIPPED, alloc });
         let mut now = 0;
-        pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+        // SAFETY: The runner owns this callback and context through this synchronous invocation.
+        unsafe { pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now) };
         sys.exit(0).expect("exit 0");
-        pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now);
+        // SAFETY: The runner owns this callback and context through this synchronous invocation.
+        unsafe { pump_sys_over_inproc_cb(&mut sys, cb, ctx, &mut now) };
         0
     }
     // SAFETY: finished_install uses the callback synchronously and retains no pointers.
     unsafe { run_traced_inproc_fn(&traced, finished_install, ok_entry, None, alloc) }
         .expect("matching successful exits");
+    /// # Safety
+    /// The installed callback and its exclusive context must remain live until return.
+    unsafe extern "C" fn ignored_rejection(cb: InprocFrameFn, ctx: *mut u8) -> core::ffi::c_int {
+        // SAFETY: This forwards the installer's live callback and context synchronously.
+        unsafe { finished_install(cb, ctx) };
+        let mut reply = core::ptr::null();
+        let mut len = 0;
+        // SAFETY: The context is still installed. The empty request needs no storage
+        // and the two reply slots are distinct and writable.
+        let _ = unsafe { cb(ctx, core::ptr::null(), 0, &mut reply, &mut len) };
+        0
+    }
+    // SAFETY: The installer uses the callback on this thread and retains no pointers.
+    let rejected = unsafe { run_traced_inproc_fn(&traced, ignored_rejection, ok_entry, None, alloc) };
+    assert!(matches!(rejected, Err(ComptimeScriptError::Inproc { .. })));
     let failing_entries: [InprocScriptMainFn; 2] = [panicking_entry, nonzero_exit_entry];
     for entry in failing_entries {
         // SAFETY: the same synchronous installer, and entry unwinds through the C-unwind ABI.

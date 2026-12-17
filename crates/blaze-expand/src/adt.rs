@@ -420,7 +420,10 @@ impl Reader<'_, '_> {
     fn assoc_types(&self, ty: usize, params: &[Param], assoc: &mut Vec<Range<usize>>) using alloc: Alloc<'_> {
         let t = self.tree;
         let is_type_param = |at: usize| {
-            params.iter().any(|p| matches!(p.kind, ParamKind::Type { .. }) && self.stream.text_at(p.name.start) == self.stream.text_at(at))
+            params.iter().any(|p| {
+                matches!(p.kind, ParamKind::Type { .. })
+                    && blaze_unicode::eq_canonical(self.stream.text_at(p.name.start), self.stream.text_at(at))
+            })
         };
         if !params.iter().any(|p| matches!(p.kind, ParamKind::Type { .. })) {
             return;

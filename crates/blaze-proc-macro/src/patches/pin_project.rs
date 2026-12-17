@@ -251,7 +251,7 @@ pub(crate) fn emit_pin_project(plan: &PinProjectPlan) -> String {
         if qualifier.is_empty() {
             let _ = write!(out, "::core::pin::Pin::{access}(self)");
         } else {
-            // SAFETY in the emitted code: the exclusive reference only borrows
+            // SAFETY: The emitted exclusive reference only borrows
             // disjoint fields, and the generated coherence guards protect pinned fields.
             let _ = write!(out, "unsafe {{ ::core::pin::Pin::{access}(self) }}");
         }
@@ -264,7 +264,7 @@ pub(crate) fn emit_pin_project(plan: &PinProjectPlan) -> String {
             }
             let borrow = format!("&{qualifier}{receiver}.{}", field.name);
             if field.pinned {
-                // SAFETY in the emitted code: each field is aligned and structurally
+                // SAFETY: Each projected field is aligned and structurally
                 // pinned by the guarded Drop and Unpin implementations below.
                 let _ = write!(out, "unsafe {{ ::core::pin::Pin::new_unchecked({borrow}) }},");
             } else {
@@ -303,6 +303,8 @@ pub(crate) fn emit_pin_project(plan: &PinProjectPlan) -> String {
     };
     unpin_predicates.push(format!("{fields}: ::core::marker::Unpin"));
     let unpin_where = unpin_predicates.join(", ");
+    // SAFETY: The emitted UnsafeUnpin requires every pinned field to be Unpin.
+    // The Drop guard prevents competing destructors and PinnedDrop moves nothing.
     let _ = write!(out,
         "impl{projection_decl} ::core::marker::Unpin for {original_ty} where {unpin_where} {{}}
          unsafe impl{projection_decl} ::pin_project::UnsafeUnpin for {original_ty} where {unpin_where} {{}}

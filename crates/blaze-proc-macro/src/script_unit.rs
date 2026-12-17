@@ -909,8 +909,8 @@ fn digest_script(
     script_root: &str,
     mut reads: Option<&mut crate::include_reads::ReadSet>,
 ) -> std::io::Result<String> {
-    use crate::include_reads::{Scope, open_relative, open_root, verify_unchanged};
-    use std::io::{Error, ErrorKind, Read};
+    use crate::include_reads::{Scope, open_relative, open_root, read_bytes};
+    use std::io::{Error, ErrorKind};
     let mut includes = std::collections::BTreeSet::new();
     let package = pkg_dir.canonicalize()?;
     let package_dir = open_root(&package)?;
@@ -925,11 +925,7 @@ fn digest_script(
             Error::new(ErrorKind::NotFound, format!("missing script input: {name}"))
         })?;
         let before = file.metadata()?;
-        let mut input = file.take(before.len().saturating_add(1));
-        let mut bytes = Vec::new();
-        input.read_to_end(&mut bytes)?;
-        verify_unchanged(&input, &before)?;
-        Ok(bytes)
+        read_bytes(file, &before)
     };
     let (root, canonical) = script_module_file(&package, Path::new(script_root))?.ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing script root: {}", package.join(script_root).display()))

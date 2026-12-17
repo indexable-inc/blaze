@@ -136,6 +136,18 @@ fn canonical_names_match_without_rewriting_tokens_or_literal_bodies() {
 }
 
 #[test]
+fn concat_normalizes_the_whole_new_name_but_preserves_forwarded_spelling() {
+    let out = check(
+        "($x:ident)=>{ $x ${concat($x, _suffix)} ${concat(\u{1100}, \u{1161}, \u{11a8})} }",
+        &tokens("cafe\u{301}"),
+        Some(0),
+    );
+    assert_eq!(out.tokens.text_at(0), "cafe\u{301}");
+    assert_eq!(out.tokens.text_at(1), "café_suffix");
+    assert_eq!(out.tokens.text_at(2), "각");
+}
+
+#[test]
 fn literal_patterns_and_separators_distinguish_the_suffix_boundary() {
     for (body, matched, rejected) in [
         (r#"("ab") => { 1 }; ($t:tt) => { 2 }"#, r#""ab""#, r#""a"b"#),
@@ -247,6 +259,18 @@ fn crate_raw_and_invisible_tokens_keep_their_hygiene() {
     let out = check(FORWARD, &input, Some(0));
     assert_eq!(out.tokens, input);
     assert_eq!(out.origins[3], TokenOrigin::Input(3));
+}
+
+#[test]
+fn only_joint_apostrophes_form_lifetimes() {
+    let body = "($l:lifetime)=>{life}; ($q:tt $i:ident)=>{separate}";
+    check(body, &tokens("'a"), Some(0));
+    for spacing in [Spacing::Alone, Spacing::JointHidden] {
+        let mut input = TokenStream::new_in(alloc());
+        input.punct('\'', spacing, ROOT).unwrap();
+        input.ident("a", ROOT).unwrap();
+        check(body, &input, Some(1));
+    }
 }
 
 #[test]

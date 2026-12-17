@@ -1,8 +1,8 @@
 {
   "crate": "blaze-expand",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3882,
+  "wave": 3,
+  "last_pr": 4042,
   "fixed": [
     {
       "pr": 3876,
@@ -45,27 +45,74 @@
         "crates/blaze-expand/tests/kept.rs",
         "crates/blaze-expand/tests/rules_diff.expected"
       ]
-    }
-  ],
-  "open": [
+    },
     {
-      "severity": "P2",
-      "summary": "Sync root Cargo.lock to record blaze-unicode dependency added to blaze-expand in #3882 during unified build pass",
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P1",
+      "summary": "Reject inconsistent parser projections, crossed delimiters, and invalid atom boundaries",
+      "mechanism": "Validate visible and invisible pairs together and compare embedded parser words, lexemes, groups, contexts, spacing and origins with stream columns. Require Spacing::Joint for lifetime apostrophes in the cursor, matcher and renderer. Commit earlier cfg_attr replacements and rebase the error index when a later attribute is malformed. Reject malformed suffix offsets and forced keywords at stream and atom entry.",
       "files": [
-        "Cargo.lock",
-        "crates/blaze-expand/Cargo.toml"
-      ],
-      "blocked_by": "Deferred to unified end-of-wave build pass per Horde strict crate scope."
+        "crates/blaze-expand/src/tokens.rs",
+        "crates/blaze-expand/src/atoms.rs",
+        "crates/blaze-expand/src/error.rs",
+        "crates/blaze-expand/src/rules/failure.rs",
+        "crates/blaze-expand/src/rules/input.rs",
+        "crates/blaze-expand/src/rules/matcher.rs",
+        "crates/blaze-expand/src/rules/mod.rs",
+        "crates/blaze-expand/src/rules/oracle_tests.rs",
+        "crates/blaze-expand/src/body.rs",
+        "crates/blaze-expand/src/token_record.rs",
+        "crates/blaze-expand/src/record.rs",
+        "crates/blaze-expand/src/kept.rs",
+        "crates/blaze-expand/src/failed.rs",
+        "crates/blaze-expand/src/cfg.rs",
+        "crates/blaze-expand/src/derive.rs",
+        "crates/blaze-expand/src/item.rs"
+      ]
+    },
+    {
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P1",
+      "summary": "Compose macro-visible names while retaining source tokens",
+      "mechanism": "Use NFC for cfg atoms, resolver paths, stringify names and suffixes, generated derive names and concatenations. Compare generic parameter names canonically. Document the generated allocator safety contract.",
+      "files": [
+        "crates/blaze-expand/src/tokens.rs",
+        "crates/blaze-expand/src/literal.rs",
+        "crates/blaze-expand/src/adt.rs",
+        "crates/blaze-expand/src/builtin.rs",
+        "crates/blaze-expand/src/cfg.rs",
+        "crates/blaze-expand/src/derive.rs",
+        "crates/blaze-expand/src/item.rs",
+        "crates/blaze-expand/src/rules/transcribe.rs",
+        "crates/blaze-expand/src/rules/oracle_tests.rs",
+        "crates/blaze-expand/src/global_allocator.rs"
+      ]
+    },
+    {
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P2",
+      "summary": "Preserve sealed contexts and validate source indexes in expansion records",
+      "mechanism": "Deduplicate equivalent contexts and remap parent and token IDs consistently. On write and mapped read, validate every non-generated stream origin against its source before projection, including lifetime names and invisible delimiters. Check record indexes only for projected words. Without source maps, require matching source kinds and indexes consistent with a mapping that starts at zero and advances by at most one per source token. Return a record error when the aligned copy of a kept entry cannot be allocated.",
+      "files": [
+        "crates/blaze-expand/src/tokens.rs",
+        "crates/blaze-expand/src/token_record.rs",
+        "crates/blaze-expand/src/record.rs",
+        "crates/blaze-expand/src/kept.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "All 8 Wave-2 P0/P1 bugs fixed in #3882 (H26). Root Cargo.lock needs blaze-unicode added to blaze-expand during the unified build pass."
+    "notes": "The stream owns delimiter and identifier invariants. The record writer and readers share the parser projection. Source spelling remains available for rendering and keys."
   },
   "conclusions": [
     "Macro literal suffix_len matching and committed-arm transcription fallthrough are fixed and oracle-tested (#3876).",
     "All 8 Wave-2 P0/P1 macro_rules, derive(Eq), lex_inside, Unicode canonical identifier, unbounded cfg(version), linear concat_bytes!, and cfg-attr removal bugs are fixed (#3882).",
-    "Build-pass note: Cargo.lock needs blaze-unicode added under blaze-expand during the unified end-of-wave build pass."
+    "Cargo.lock already lists blaze-unicode for blaze-expand. H131 covers semantic names, lifetime spacing, stream origins, parser projection integrity and partial attribute rewrites. Regression cases await integration testing."
   ]
 }

@@ -1230,14 +1230,14 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         let sep = match self.kind(*c) {
             Some(TokenKind::Ident { .. }) => Sep::Ident(tok),
             Some(TokenKind::Literal { .. }) => Sep::Literal(tok),
-            Some(TokenKind::Punct { char, .. }) => {
+            Some(TokenKind::Punct { char, spacing }) => {
                 let len = self.glued(*c).expect("the token is punctuation");
                 c.at += u32::from(len);
                 return Ok(match (len, char) {
                     (1, '*') => Ok(RepKind::ZeroOrMore),
                     (1, '+') => Ok(RepKind::OneOrMore),
                     (1, '?') => Ok(RepKind::ZeroOrOne),
-                    (1, '\'') => {
+                    (1, '\'') if spacing == Spacing::Joint => {
                         let name = self.expect_ident(c, true).ok_or(DefError::InvalidRepeat)?;
                         Err(Sep::Lifetime { quote: tok, name })
                     }

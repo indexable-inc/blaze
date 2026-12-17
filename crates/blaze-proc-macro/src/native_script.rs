@@ -9,14 +9,14 @@
 //!   (`/target/debug/build/<name>-<config>/out`, `/package` or `/workspace/<dir>`), so every run of one key gives
 //!   the same bytes (rule 25);
 //! - every file it left under `OUT_DIR`, but clang's `-MD` dependency files, as a stored file
-//!   of the record (name, length, mode, SHA-256), its bytes renamed into the home's file area
-//!   and streamed once for the digest, never held ([`store_out_dir`]: librocksdb-sys leaves an
+//!   of the record (name, length, mode, SHA-256), its bytes streamed into private staging
+//!   and hashed in the same pass, never held ([`store_out_dir`]: librocksdb-sys leaves an
 //!   810 MB archive);
 //! - the `-MD` dependency files read into the headers read (each sysroot file's path under the
 //!   sysroot and the SHA-256 of its bytes, [`headers_digest`]) and removed: they hold real
 //!   paths.
 //!
-//! Files are read through the effect layer (a world rooted at each folder). A non-zero exit is
+//! Output publication pins native folders and files by handle. A non-zero exit is
 //! a typed failure with the end of its standard error; it is never tried again as wasm (rule 3).
 
 use core::time::Duration;
@@ -104,8 +104,7 @@ pub struct NativeScript<'s> {
     pub limits: RunLimits,
     pub deadline: Duration,
     /// The home's file area (`<store>/build-script/files`, canonical, made): where each file
-    /// the script leaves in `OUT_DIR` goes, by digest ([`store_out_dir`]); on the volume of
-    /// `c.out_dir`.
+    /// the script leaves in `OUT_DIR` goes, by digest ([`store_out_dir`]).
     pub files: &'s str,
     /// Reusable filesystem-root capability opened once per command (`record::open_fs_root`),
     /// shared across all build scripts so no nested `Io::native` / `io_uring` ring is created.
@@ -361,9 +360,17 @@ pub(crate) fn listed_workspace_with_dirs(
     let Some(crate::script_sandbox::Node::Folder(names)) = tree.node("").map_err(|e| failed(e.to_string()))? else {
         return Err(failed("missing workspace directory".to_owned()));
     };
-    list_files(root, folder, true, |path| {
+    let entries = list_files(root, folder, true, |path| {
         path.contains('/') || names.binary_search_by(|(name, _)| name.as_slice().cmp(path.as_bytes())).is_ok()
-    })
+    })?;
+    // A native process can read a link's spelling or descend through a directory
+    // link. Neither observation is represented by a file digest at the link name.
+    for entry in &entries {
+        if !matches!(entry.kind, bstd::fs::EntryKind::Dir | bstd::fs::EntryKind::File) {
+            return Err(failed(format!("cannot certify workspace entry {} ({:?})", entry.name, entry.kind)));
+        }
+    }
+    Ok(entries)
 }
 
 /// Only the run's own scratch directory is reserved. A script owns every other subtree.
@@ -371,7 +378,7 @@ fn listed_under_out_dir(root: &bstd::fs::Dir<bstd::fs::ReadWrite>, folder: &str)
     list_files(root, folder, false, |path| path != BLAZE_TMP_DIR)
 }
 
-fn list_files(
+pub(crate) fn list_files(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     folder: &str,
     include_dirs: bool,
@@ -463,21 +470,6 @@ pub struct StoredOutputs {
     pub bytes: u64,
     /// Files whose digest the area held already (left where they were).
     pub present: usize,
-}
-
-/// The longest folder both canonical paths are under (`/` at least).
-fn common_folder<'p>(a: &'p str, b: &str) -> &'p str {
-    let ends = a.match_indices('/').map(|(at, _)| at).filter(|at| *at > 0).chain(core::iter::once(a.len()));
-    let mut best = "/";
-    for end in ends {
-        let prefix = &a[..end];
-        let holds = b.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-        if !holds {
-            break;
-        }
-        best = prefix;
-    }
-    best
 }
 
 /// Detect a nonempty host path in generated output.
@@ -628,12 +620,9 @@ fn build_forbidden_hosts<'a, 's>(c: &CInputs<'s>, linux_cfg_dir: Option<&'s str>
 /// `area` at `<area>/<sha256 hex>` (`blaze_build_script::outputs::FILE_AREA` under the
 /// store).
 ///
-/// No byte of a file passes through the command's memory but one [`CHUNK`] at a time, for its
-/// digest, through one buffer of a named arena (its high-water mark is
-/// [`StoredOutputs::peak`]); and none is copied: the file is renamed into the area (one name
-/// change, on the one volume both folders are under: a second volume is the driver's error,
-/// naming both, and nothing copies in its place, rule 3). A digest the area holds already
-/// leaves the file where it was (`OUT_DIR` is emptied before the key's next run). A link, or
+/// Native publication streams one [`CHUNK`] at a time from one confined handle into
+/// exclusive staging in the area. Only the staged inode can become the digest name.
+/// The original stays in the run folder for normal cleanup. A link, or
 /// anything else that is not a plain file, is refused by name: its target is not an output
 /// the record can hold. No length is limited; the count of files is (`limits.files`).
 ///
@@ -664,14 +653,22 @@ fn store_out_dir_checked<'a>(
         return Ok(StoredOutputs { peak: 0, files: 0, bytes: 0, present: 0 });
     }
     let failed = |why: std::string::String| NativeScriptError::Files { folder: out_dir.to_owned(), why };
-    let top = common_folder(out_dir, area);
-    let under = |path: &str| path.get(top.len()..).unwrap_or("").trim_start_matches('/').to_owned();
-    let (out_rel, area_rel) = (under(out_dir), under(area));
+    use crate::include_reads::{open_native, open_relative, open_root, stage_file, verify_unchanged};
+    use std::io::{Read, Write};
     let io = fs_root.world();
-    let root = subdir_for_abs(fs_root, top).map_err(|e| failed(crate::record::home_why_str(&e.why).to_owned()))?;
+    // Sim owns an in-memory filesystem. Never interpret its names as native paths.
+    let native = if io.with_sim(|_| ()).is_some() {
+        None
+    } else {
+        let pin = |dir: &str| open_root(Path::new(dir)).map_err(|e| failed(format!("{dir}: {e}")));
+        Some((pin(out_dir)?, pin(area)?))
+    };
     let mem = io.mem().ok_or_else(|| failed("the world over it offers no memory to stream a digest through".to_owned()))?;
     let arena = mem.arena(DIGEST_ARENA_NAME, DIGEST_ARENA).map_err(|e| failed(format!("{e:?}")))?;
     let mut chunk = arena.bytes();
+    if native.is_some() {
+        chunk.grow_zeroed(CHUNK).map_err(|e| failed(format!("{e:?}")))?;
+    }
     let max_needle = forbidden_hosts.iter().map(|h| h.len()).max().unwrap_or(0);
     let keep = max_needle.saturating_sub(1);
     let (mut tail, mut bridge) = with alloc = alloc {
@@ -683,51 +680,89 @@ fn store_out_dir_checked<'a>(
             return Err(NativeScriptError::NotAFile { folder: out_dir.to_owned(), name: file.name.clone(), kind: file.kind });
         }
         let named = |why: std::string::String| failed(format!("{}: {why}", file.name));
-        bstd::path::Path::new(&file.name).map_err(|_| named("invalid OUT_DIR entry".to_owned()))?;
+        let from = bstd::path::Path::new(&file.name).map_err(|_| named("invalid OUT_DIR entry".to_owned()))?;
         stored.bytes = stored.bytes.checked_add(file.len).ok_or_else(|| named("output byte count overflow".to_owned()))?;
-        // An hour for one file's digest and rename: a deadline, never a hang (rule 18); an
-        // 810 MB archive hashes in seconds.
         let cx = io.cx(Duration::from_secs(3600), TASK_FRAME).map_err(|_| named("its world stopped".to_owned()))?;
-        let joined = |rel: &str, name: &str| if rel.is_empty() { name.to_owned() } else { format!("{rel}/{name}") };
-        let from_text = joined(&out_rel, &file.name);
-        let from = bstd::path::Path::new(&from_text).map_err(|_| named("not a relative path".to_owned()))?;
-        let mut stream = |path: &bstd::path::Path, hosts: &[&str]| -> Result<[u8; 32], NativeScriptError> {
-            let opened = root.open_read(&cx, path).map_err(|e| named(e.to_string()))?;
-            let mut sha = blaze_sha256::Sha256::new();
-            let mut at = 0u64;
-            tail.clear();
-            loop {
-                chunk.clear();
-                let n = opened.read_at(&cx, at, CHUNK, &mut chunk).map_err(|e| named(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                let host = with alloc = alloc {
-                    scan_stream_chunk(chunk.as_slice(), hosts, max_needle, &mut tail, &mut bridge)
-                };
-                if let Some(host) = host {
-                    return Err(NativeScriptError::HostPath { file: file.name.as_str().into(), host: host.into() });
-                }
-                sha.update(chunk.as_slice());
-                at = at.checked_add(n as u64).filter(|end| *end <= file.len)
-                    .ok_or_else(|| named(format!("{path:?} grew past {} bytes", file.len)))?;
+        tail.clear();
+        let mut scan = |data: &[u8]| -> Result<(), NativeScriptError> {
+            let host = with alloc = alloc {
+                scan_stream_chunk(data, forbidden_hosts, max_needle, &mut tail, &mut bridge)
+            };
+            if let Some(host) = host {
+                return Err(NativeScriptError::HostPath { file: file.name.as_str().into(), host: host.into() });
             }
-            if at != file.len {
-                return Err(named(format!("{path:?} expected {} bytes and read {at}", file.len)));
-            }
-            Ok(sha.finish())
+            Ok(())
         };
-        let sha256 = stream(&from, forbidden_hosts)?;
-        let to_text = joined(&area_rel, &blaze_hex::Hex(&sha256).to_string());
-        let to = bstd::path::Path::new(&to_text).map_err(|_| named(format!("{to_text}: not a relative path")))?;
-        match root.stat(&cx, &to).map_err(|e| named(e.to_string()))? {
-            Some(meta) => {
-                if meta.dir || meta.len != file.len || stream(&to, &[])? != sha256 {
-                    return Err(named(format!("{area}/{}: stored bytes disagree with their digest", blaze_hex::Hex(&sha256))));
+        let corrupt = |leaf: &str| named(format!("{area}/{leaf}: stored bytes disagree with their digest"));
+        let (sha256, present) = if let Some((source, dest)) = &native {
+            let read_error = |e: std::io::Error| named(e.to_string());
+            let write_error = |e: std::io::Error| named(format!("{area}: {e}"));
+            let input = open_native(source, Path::new(&file.name)).map_err(read_error)?
+                .ok_or_else(|| named("output disappeared".to_owned()))?;
+            let buffer = chunk.as_mut_slice();
+            let mut stream = |input: std::fs::File, mut stage: Option<&mut std::fs::File>| {
+                let before = input.metadata().map_err(read_error)?;
+                if before.len() != file.len {
+                    return Err(named(format!("expected {} bytes, found {}", file.len, before.len())));
                 }
-                stored.present += 1;
+                let mut input = input.take(file.len.saturating_add(1));
+                let mut sha = blaze_sha256::Sha256::new();
+                loop {
+                    cx.check().map_err(|e| named(format!("{e:?}")))?;
+                    let n = input.read(buffer).map_err(read_error)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let data = &buffer[..n];
+                    if let Some(output) = stage.as_mut() {
+                        scan(data)?;
+                        output.write_all(data).map_err(write_error)?;
+                    }
+                    sha.update(data);
+                }
+                verify_unchanged(&input, &before).map_err(read_error)?;
+                Ok(sha.finish())
+            };
+            stage_file(dest, write_error, |stage| {
+                let digest = stream(input, Some(stage))?;
+                let leaf = blaze_hex::Hex(&digest).to_string();
+                if let Some(existing) = open_relative(dest, &leaf).map_err(write_error)? {
+                    if stream(existing, None)? != digest {
+                        return Err(corrupt(&leaf));
+                    }
+                    return Ok((None, (digest, true)));
+                }
+                Ok((Some(leaf), (digest, false)))
+            })?
+        } else {
+            // The simulator can snapshot a whole virtual file in one effect.
+            let dir = |path| subdir_for_abs(fs_root, path).map_err(|e| named(crate::record::home_why_str(&e.why).to_owned()));
+            let source = dir(out_dir)?;
+            let dest = dir(area)?;
+            let mut snapshot = cx.bytes();
+            let n = source.read_all_confined(&cx, &from, &mut snapshot).map_err(|e| named(e.to_string()))?;
+            if u64::try_from(n) != Ok(file.len) {
+                return Err(named(format!("expected {} bytes, found {n}", file.len)));
             }
-            None => root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No).map_err(|e| named(format!("renamed into the file area {area}: {e}")))?,
+            scan(snapshot.as_slice())?;
+            let digest = blaze_sha256::digest(snapshot.as_slice());
+            let leaf = blaze_hex::Hex(&digest).to_string();
+            let to = bstd::path::Path::new(&leaf).map_err(|_| named("invalid digest name".to_owned()))?;
+            let present = dest.stat(&cx, &to).map_err(|e| named(e.to_string()))?.is_some();
+            if present {
+                let mut existing = cx.bytes();
+                dest.read_all_confined(&cx, &to, &mut existing).map_err(|e| named(e.to_string()))?;
+                if existing.as_slice() != snapshot.as_slice() {
+                    return Err(corrupt(&leaf));
+                }
+            } else {
+                dest.publish(&cx, &to, bstd::fs::Content::bytes(snapshot.as_slice()), Durable::No)
+                    .map_err(|e| named(e.to_string()))?;
+            }
+            (digest, present)
+        };
+        if present {
+            stored.present += 1;
         }
         let mode = if file.executable { FileMode::Executable } else { FileMode::Plain };
         outputs.add_stored(&file.name, file.len, mode, sha256, limits, alloc).map_err(|e| named(format!("{e:?}")))?;
@@ -752,7 +787,7 @@ mod stored_tests {
 
     use crate::guarded::{Scratch, guard};
 
-    use super::{DIGEST_ARENA, NativeScriptError, StoredOutputs, common_folder, listed_under, store_out_dir};
+    use super::{DIGEST_ARENA, NativeScriptError, StoredOutputs, listed_under, store_out_dir};
     #[cfg(target_os = "macos")]
     use super::{BLAZE_TMP_DIR, OutDir};
     #[cfg(target_os = "macos")]
@@ -811,6 +846,23 @@ mod stored_tests {
         let entries = super::listed_under_out_dir(&dir, &out).expect("outputs");
         assert!(entries.iter().map(|file| file.name.as_str()).eq(expected));
         assert!(listed_under(&dir, &out).expect("workspace").is_empty());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coarse_workspace_reads_refuse_directory_links() {
+        use crate::script_sandbox::{RealRoot, Tree};
+        let (root, out, _) = folders("workspace-link");
+        let checkout = root.join("out");
+        std::fs::create_dir(checkout.join("nested")).expect("directory");
+        let tree = Tree::Dir(RealRoot::resolve(&checkout).expect("workspace"));
+        let (_io, fs_root) = crate::record::native_fs_root_for_test(&root).expect("fs root");
+        let dir = crate::record::subdir_for_abs(&fs_root, &out).expect("workspace dir");
+        let entries = super::listed_workspace_with_dirs(&dir, &out, &tree).expect("direct subtree");
+        assert_eq!(entries[0].name, "nested");
+        std::os::unix::fs::symlink("nested", checkout.join("alias")).expect("link");
+        assert!(super::listed_workspace_with_dirs(&dir, &out, &tree).is_err());
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -883,8 +935,8 @@ mod stored_tests {
     /// The librocksdb.a stop (an 810 MB archive read whole into a 1 GiB arena): a 64 MiB file,
     /// written here in 1 MiB chunks, is recorded with its length and streamed digest while the
     /// digest arena's HIGH-WATER MARK (`StoredOutputs::peak`, the arena's `used()` after the
-    /// last file: the most it ever held) stays under 1 MiB, within 240 s; its bytes are renamed
-    /// into the area, not copied. Expected line:
+    /// last file: the most it ever held) stays under 1 MiB, within 240 s; only the private copy
+    /// enters the area. Expected line:
     /// `test native_script::stored_tests::a_64_mib_file_is_stored_through_under_1_mib ... ok`.
     #[test]
     fn a_64_mib_file_is_stored_through_under_1_mib() {
@@ -920,7 +972,7 @@ mod stored_tests {
         assert_eq!((file.len, file.mode, file.sha256), (64 * MIB as u64, FileMode::Plain, expected));
         assert!(outputs.files.is_empty(), "nothing of it is held inline");
         assert_eq!(in_area.ok(), Some(64 * MIB as u64), "its bytes are in the area under its digest");
-        assert!(!left, "renamed, not copied");
+        assert!(left, "the run retains its own inode until cleanup");
         assert!(started.elapsed() < Duration::from_secs(240), "took {:?}", started.elapsed());
     }
 
@@ -975,6 +1027,23 @@ mod stored_tests {
         assert_eq!(listed[0].3, sha.finish());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn area_refuses_equal_length_corruption_and_links_to_the_right_bytes() {
+        let (root, out, files) = folders("corrupt-area");
+        let source = root.join("out/input");
+        std::fs::write(&source, b"abc").expect("input");
+        let target = std::path::Path::new(&files).join(format!("{}", blaze_hex::Hex(&blaze_sha256::digest(b"abc"))));
+        let alloc = blaze_own::testing::heap().alloc();
+        let try_store = || store(&out, &files, &mut Outputs::new_in("/out", alloc));
+        std::fs::write(&target, b"xyz").expect("corruption");
+        assert!(try_store().is_err());
+        std::fs::remove_file(&target).expect("remove");
+        std::os::unix::fs::symlink(&source, &target).expect("link");
+        assert!(try_store().is_err());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
     /// A link left in `OUT_DIR` is refused naming it (its target is not the script's output);
     /// a folder is walked (the round-trip test stores `sub/tool`).
     #[cfg(unix)]
@@ -993,11 +1062,17 @@ mod stored_tests {
     }
 
     #[test]
-    fn the_common_folder_is_a_whole_part() {
-        assert_eq!(common_folder("/a/b/out", "/a/b/files"), "/a/b");
-        assert_eq!(common_folder("/a/bc/out", "/a/b/files"), "/a");
-        assert_eq!(common_folder("/x/out", "/y/files"), "/");
-        assert_eq!(common_folder("/a/b", "/a/b/files"), "/a/b");
+    fn an_open_writer_cannot_change_published_bytes() {
+        let (root, out, files) = folders("open-writer");
+        let mut writer = std::fs::File::create(root.join("out/input")).expect("create");
+        writer.write_all(b"abc").expect("write");
+        let alloc = blaze_own::testing::heap().alloc();
+        store(&out, &files, &mut Outputs::new_in("/out", alloc)).expect("store");
+        writer.write_all(b"def").expect("append after publication");
+        drop(writer);
+        let leaf = blaze_hex::Hex(&blaze_sha256::digest(b"abc")).to_string();
+        assert_eq!(std::fs::read(root.join("files").join(leaf)).expect("stored bytes"), b"abc");
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     /// Streaming host-path scan rejects any kept `OUT_DIR` file embedding a forbidden host
@@ -1032,6 +1107,8 @@ mod stored_tests {
             matches!(&err, NativeScriptError::HostPath { file, host } if file == "leaked.so" && host == needle),
             "expected HostPath(leaked.so, {needle}), got {err:?}"
         );
+
+        assert_eq!(std::fs::read_dir(&files).expect("area").count(), 0, "failed staging cleaned up");
 
         // Control: removing the leaked file and writing a clean file passes.
         std::fs::remove_file(format!("{out}/leaked.so")).expect("rm leaked.so");
@@ -1590,7 +1667,9 @@ impl RootFiles for OutDir<'_> {
         let mut buf = vec![0u8; CHUNK];
         for file in listed.iter().filter(|file| file.kind == bstd::fs::EntryKind::File) {
             let path = RelPath::new(&file.name, blaze_roots::Limits::SHIPPED.most_path).map_err(|_| self.refused(FilesOp::ListOutput, None))?;
-            let mut opened = std::fs::File::open(Path::new(self.folder).join(&file.name)).map_err(|e| self.refused(FilesOp::ListOutput, Some(&e)))?;
+            let failed = |e| self.refused(FilesOp::ListOutput, Some(&e));
+            let (opened, meta) = crate::include_reads::open_artifact(&Path::new(self.folder).join(&file.name)).map_err(failed)?;
+            let mut opened = opened.take(meta.len().saturating_add(1));
             let mut hasher = bstd::digest::Blake3::new();
             let mut len = 0u64;
             loop {
@@ -1601,6 +1680,7 @@ impl RootFiles for OutDir<'_> {
                 hasher.update(&buf[..n]);
                 len += n as u64;
             }
+            crate::include_reads::verify_unchanged(&opened, &meta).map_err(failed)?;
             each(path, Digest(hasher.finalize()), len)?;
         }
         Ok(())
@@ -1742,7 +1822,7 @@ fn collect_outputs(
             let cx = world.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
             let path = bstd::path::Path::new(name).map_err(|_| failed("not a relative path".to_owned()))?;
             let mut bytes = Bytes::new_in(cx.frame(), "a native build script's dependency file");
-            root.read_all(&cx, &path, &mut bytes).map_err(|e| failed(e.to_string()))?;
+            root.read_all_confined(&cx, &path, &mut bytes).map_err(|e| failed(e.to_string()))?;
             if let Some(read) = clang_reads(c, name, bytes.as_slice(), alloc) {
                 for word in read.iter() {
                     let input = Path::new(word.as_str());

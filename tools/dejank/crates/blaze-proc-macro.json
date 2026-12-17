@@ -1,8 +1,8 @@
 {
   "crate": "blaze-proc-macro",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3963,
+  "wave": 4,
+  "last_pr": 4042,
   "fixed": [
     {
       "pr": 3866,
@@ -128,18 +128,105 @@
         "crates/blaze-proc-macro/src/table.rs",
         "crates/blaze-proc-macro/src/wire.rs"
       ]
+    },
+    {
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P1",
+      "summary": "Verify native objects, package trees, toolchain members and installed sysroots",
+      "mechanism": "Normalize aliases from verified programs in private staging and verify aliases on publication, cache hits and concurrent wins. Require a direct regular marker file in staged and installed sysroots. Preserve and hash unmanaged trees when both stamps and the external receipt are absent. For managed trees, verify the archive stamp and compare the live digest with the tree stamp and archive-keyed receipt. Compare staged packages against all inputs. Replay every successful discovery compile, including source-only depfiles, and compare dependency and search facts before and after replay. Include hidden directories and empty search subtrees.",
+      "files": [
+        "crates/blaze-proc-macro/src/native_c.rs",
+        "crates/blaze-proc-macro/src/native_c_tasks.rs",
+        "crates/blaze-proc-macro/src/native_script.rs",
+        "crates/blaze-proc-macro/src/native_unit.rs",
+        "crates/blaze-proc-macro/src/native_setting.rs",
+        "crates/blaze-proc-macro/src/native_facts.rs",
+        "crates/blaze-proc-macro/src/clang_shelf.rs",
+        "crates/blaze-proc-macro/src/clang_shelf_tests.rs",
+        "crates/blaze-proc-macro/src/include_reads.rs",
+        "crates/blaze-proc-macro/src/script_unit.rs"
+      ]
+    },
+    {
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P1",
+      "summary": "Publish the bytes hashed from a single open output and retain directory handles for native writes",
+      "mechanism": "Stream each confined output into exclusive staging while hashing the same bytes. Publish the staged file and clean up on error. Create, rename and remove temporary C objects relative to the opened store directory. Create shim subdirectories beneath the opened work root without following links.",
+      "files": [
+        "crates/blaze-proc-macro/src/native_script.rs",
+        "crates/blaze-proc-macro/src/native_c.rs",
+        "crates/blaze-proc-macro/src/native_facts.rs",
+        "crates/blaze-proc-macro/src/include_reads.rs"
+      ]
+    },
+    {
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P1",
+      "summary": "Track the directory runner and reject incomplete sandbox reads",
+      "mechanism": "Run directly from the real package directory to preserve manifest paths, modes and timestamps. Snapshot the full recursive workspace grant, including .blaze and tagged target directories. Include executable bits in both the private snapshot and replay facts. Use distinct direct read subjects so the virtual sandbox retains its filtered view. Handle in-tree links and enforce READS_CAP. Open sandbox package files component by component beneath the pinned root using native names. Avoid stale link and cache-tag stamps and reject unresolved submodule reads.",
+      "files": [
+        "crates/blaze-proc-macro/src/script.rs",
+        "crates/blaze-proc-macro/src/script_tests.rs",
+        "crates/blaze-proc-macro/src/script_sandbox.rs",
+        "crates/blaze-proc-macro/src/script_sandbox/served_tests.rs",
+        "crates/blaze-proc-macro/src/sandbox.rs"
+      ]
+    },
+    {
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P0",
+      "summary": "Respect callback buffer contracts and stop after rejected exchanges",
+      "mechanism": "Check FFI input ranges, copy replies into uninitialized guest storage without forming references, clear stale worker replies and prevent publication after ignored frame failures. Document raw pointer ownership and generated unsafe contracts.",
+      "files": [
+        "crates/blaze-proc-macro/src/host.rs",
+        "crates/blaze-proc-macro/src/confined_worker.rs",
+        "crates/blaze-proc-macro/src/hook.rs",
+        "crates/blaze-proc-macro/src/comptime_script.rs",
+        "crates/blaze-proc-macro/src/comptime_script_tests.rs",
+        "crates/blaze-proc-macro/src/tests.rs",
+        "crates/blaze-proc-macro/src/patches/pin_project.rs",
+        "crates/blaze-proc-macro/src/patches/zerocopy_derive.rs"
+      ]
+    },
+    {
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P1",
+      "summary": "Apply bridge normalization consistently across identifier entry points",
+      "mechanism": "Retain original spellings for SpanSourceText. Normalize imported and client-created symbols to NFC, including LiteralFromStr suffixes after validation. Refuse forced keywords disguised as identifier text and rotate the host cache version.",
+      "files": [
+        "crates/blaze-proc-macro/src/server.rs",
+        "crates/blaze-proc-macro/src/wire.rs",
+        "crates/blaze-proc-macro/src/record.rs"
+      ]
+    },
+    {
+      "pr": 4042,
+      "lane": "H131",
+      "severity": "P2",
+      "summary": "Repair unreadable cached executables",
+      "mechanism": "Inspect ownership and mode before opening a potential hit, recheck the descriptor before comparing bytes and atomically replace stale shims.",
+      "files": [
+        "crates/blaze-proc-macro/src/script.rs",
+        "crates/blaze-proc-macro/src/script_tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Three waves landed (#3866, #3881, #3926); core protocol/sandbox/worker and script/native/clang/comptime/patches audited and adversarially reviewed across all 52 touched files."
+    "notes": "Native stores share no-follow file reads. The direct runner observes the checkout in place. The bridge and worker share callback buffer validation."
   },
   "conclusions": [
     "comptime_script reads are TOCTOU-free, edition/provenance keys are complete, and in-process callback contexts are serialized through cleanup (#3866, #3926).",
     "Server::import runs in O(N) and server/confined_worker/record/table/sandbox/VFS/dep_mount/spawn_route enforce strict framing, digest verification, and non-quadratic tracking (#3866, #3926).",
     "script.rs, native_*, clang_shelf, probe_clang, comptime_patch, and patches/* enforce complete cache/SDK/sysroot keys, validated paths/deletions, and sound derive/patch guards (#3881, #3926).",
-    "Compile-time include_str!/include_bytes!/include! read sets are canonically captured, digested, published as optional BZIR01 sidecars, and re-verified on module/script load without breaking legacy signatures; bridge NFC normalization, empty span endpoints, join hygiene, forced-keyword refusal, canonical token/origin decoding (HOST_VERSION=10), and 7-crate token/syntax/unicode seams are verified (#3963)."
+    "Compile-time include_str!/include_bytes!/include! read sets are canonically captured, digested, published as optional BZIR01 sidecars, and re-verified on module/script load without breaking legacy signatures; bridge NFC normalization, empty span endpoints, join hygiene, forced-keyword refusal, canonical token/origin decoding (HOST_VERSION=10), and 7-crate token/syntax/unicode seams are verified (#3963).",
+    "H131 records direct workspace inputs, checks installed native artifacts and rejects invalid callback replies. New regression cases await integration testing. Unstamped user SDKs without a receipt retain their live tree identity even in the default location. Managed sysroots installed before the external receipt was introduced require reinstallation. The archive pin authenticates the download and the local receipt records the extracted tree digest. The bridge host version is 11."
   ]
 }

@@ -24,13 +24,13 @@ use crate::{
     error::StreamError,
     extent::ExtentError,
     guarded::{Guarded, GuardedVec, guard},
-    tokens::{Ctx, Delim, Edition, TokenKind, TokenStream, index},
+    tokens::{Ctx, Delim, Edition, Ident, TokenKind, TokenStream, index},
 };
 
 /// Why an item's attributes leave no answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ItemAttrsError<E> {
-    /// A stream the walk builds passed its tables' limits.
+    /// The walk encountered a malformed group or could not build a stream.
     Stream(StreamError),
     /// The `#[cfg_attr(..)]` at this token of the item (as it stood then) has no answer.
     CfgAttr { token: u32, error: CfgAttrError<E> },
@@ -69,7 +69,7 @@ impl<E: fmt::Debug> fmt::Display for ItemAttrsError<E> {
 #[derive(Debug)]
 pub enum NextAttr<'a> {
     /// `#[path]` or `#[path(args)]` (any delimiter), the attribute the tokens `attr` of
-    /// [`ItemAttrs::item`]: an attribute macro when `path` (as written, `::` kept, no spaces)
+    /// [`ItemAttrs::item`]: an attribute macro when `path` (NFC names, `::` kept, no spaces)
     /// resolves to one; then [`ItemAttrs::attr_call`] is its call.
     Call { path: crate::GuardedString<'a>, attr: Range<u32> },
     /// A `#[cfg(..)]` of the item is false: the item is gone, nothing of it expands.
@@ -177,7 +177,7 @@ impl<'a> ItemAttrs<'a> {
         let alloc = self.item.allocator();
         loop {
             let at = self.at;
-            let Some(close) = outer_attr(&self.item, at) else { return Ok(NextAttr::End) };
+            let Some(close) = outer_attr(&self.item, at)? else { return Ok(NextAttr::End) };
             let meta = meta_at(&self.item, at + 1, close);
             match meta_name(&self.item, &meta) {
                 "cfg_attr" => {
@@ -193,7 +193,17 @@ impl<'a> ItemAttrs<'a> {
                     // prefix even when the next predicate fails or removes the item.
                     let mut end = at;
                     let outcome = loop {
-                        let Some(last) = outer_attr(&self.item, end) else { break Ok(true) };
+                        let last = match outer_attr(&self.item, end) {
+                            Ok(Some(last)) => last,
+                            Ok(None) => break Ok(true),
+                            Err(mut error) => {
+                                // The malformed group follows the prefix we are about to cut.
+                                if let StreamError::MalformedAttribute { token } = &mut error {
+                                    *token = index(at);
+                                }
+                                break Err(ItemAttrsError::Stream(error));
+                            }
+                        };
                         let inner = meta_at(&self.item, end + 1, last);
                         if meta_name(&self.item, &inner) != "cfg" {
                             break Ok(true);
@@ -272,7 +282,18 @@ impl<'a> ItemAttrs<'a> {
         let mut copied = 0;
         let mut at = from;
         let mut outcome = Ok(());
-        while let Some(close) = outer_attr(&self.item, at) {
+        loop {
+            let close = match outer_attr(&self.item, at) {
+                Ok(Some(close)) => close,
+                Ok(None) => break,
+                Err(mut error) => {
+                    if let StreamError::MalformedAttribute { token } = &mut error {
+                        *token = index(out.len() + (at - copied));
+                    }
+                    outcome = Err(ItemAttrsError::Stream(error));
+                    break;
+                }
+            };
             let meta = meta_at(&self.item, at + 1, close);
             if meta_name(&self.item, &meta) != "cfg_attr" {
                 at = close + 1;
@@ -332,6 +353,9 @@ impl<'a> ItemAttrs<'a> {
     pub fn attr_call(&self, attr: Range<u32>) -> Result<AttrCall<'a>, StreamError> {
         let alloc = self.item.allocator();
         let (start, end) = (attr.start as usize, attr.end as usize);
+        if start >= end || outer_attr(&self.item, start)? != Some(end - 1) {
+            return Err(StreamError::MalformedAttribute { token: attr.start });
+        }
         let tokens = attr_copy(&self.item, start, end - 1, meta_at(&self.item, start + 1, end - 1))?;
         let (path_range, args) = match attr_call(&tokens) {
             Some((path, Some(r))) => (Some(path), Some(tokens.copy_in(r.start as usize..r.end as usize, alloc)?)),
@@ -342,7 +366,10 @@ impl<'a> ItemAttrs<'a> {
         let mut derives_taken = 0;
         let mut at = 0;
         // The outer attributes before the call, each read once: a derive is cut, the rest kept.
-        while let Some(close) = outer_attr(&self.item, at).filter(|&close| close < start) {
+        while at < start {
+            let Some(close) = outer_attr(&self.item, at)?.filter(|&close| close < start) else {
+                return Err(StreamError::MalformedAttribute { token: attr.start });
+            };
             let written = attr_copy(&self.item, at, close, meta_at(&self.item, at + 1, close))?;
             let derive = with alloc = alloc {
                 derive_meta(&written, 2..index(written.len() - 1))
@@ -404,7 +431,7 @@ impl<'a> ItemAttrs<'a> {
         let alloc = self.item.allocator();
         let mut uses = with alloc = alloc { GuardedVec::empty() };
         let mut at = 0;
-        while let Some(close) = outer_attr(&self.item, at) {
+        while let Some(close) = outer_attr(&self.item, at)? {
             let attr = attr_copy(&self.item, at, close, meta_at(&self.item, at + 1, close))?;
             let derive = with alloc = alloc {
                 derive_meta(&attr, 2..index(attr.len() - 1))
@@ -430,11 +457,14 @@ impl<'a> ItemAttrs<'a> {
 }
 
 /// The `]` of the attribute `#[..]` at `at` of `item`, when one starts there.
-fn outer_attr(item: &TokenStream<'_>, at: usize) -> Option<usize> {
+fn outer_attr(item: &TokenStream<'_>, at: usize) -> Result<Option<usize>, StreamError> {
     let list = item.tokens();
     let hash = matches!(list.get(at).map(|t| t.kind), Some(TokenKind::Punct { char: '#', .. }));
     let bracket = matches!(list.get(at + 1).map(|t| t.kind), Some(TokenKind::Open(Delim::Bracket)));
-    if hash && bracket { item.close_of(at + 1) } else { None }
+    if !hash || !bracket {
+        return Ok(None);
+    }
+    item.close_of(at + 1).map(Some).ok_or(StreamError::MalformedAttribute { token: index(at) })
 }
 
 /// The meta of the attribute whose `[` is at `open` and `]` at `close` (`cfg(x)` of
@@ -442,6 +472,34 @@ fn outer_attr(item: &TokenStream<'_>, at: usize) -> Option<usize> {
 /// writes a `$attr:meta` fragment (libc's `s!`, pin-project-lite).
 fn meta_at(item: &TokenStream<'_>, open: usize, close: usize) -> Range<usize> {
     item.peel_invisible(open + 1..close)
+}
+
+#[cfg(test)]
+#[test]
+fn missing_attribute_close_is_not_the_end_of_the_walk() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for source in ["#[bad]", "#[first] #[bad]", "#[cfg(enabled)] #[bad]"] {
+        let stream = crate::lex(source, Edition::E2021, alloc).expect("attributes");
+        let mut walk = ItemAttrs::new(stream.copy_in(0..stream.len() - 1, alloc).expect("truncated stream"));
+        let mut atom = |_: &str, _: Option<&str>| Ok::<bool, ()>(true);
+        let token = if source.starts_with("#[first]") { 4 } else { 0 };
+        assert_eq!(walk.next(&mut atom).expect_err("unclosed attribute"),
+            ItemAttrsError::Stream(StreamError::MalformedAttribute { token }));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn missing_close_after_cfg_attr_keeps_the_replacement_and_rebases_the_error() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let item = crate::lex("#[first] #[cfg_attr(all(), second)] #[third] #[bad]", Edition::E2021, alloc).unwrap();
+    let mut walk = ItemAttrs::new(item.copy_in(0..item.len() - 1, alloc).unwrap());
+    assert_eq!(walk.next(&mut |_, _| Ok::<bool, ()>(true)).expect_err("unclosed attribute"),
+        ItemAttrsError::Stream(StreamError::MalformedAttribute { token: 12 }));
+    let words = walk.item().tokens().iter()
+        .filter(|token| matches!(token.kind, TokenKind::Ident { .. }))
+        .map(|token| walk.item().text_of(token));
+    assert!(words.eq(["first", "second", "third", "bad"]));
 }
 
 #[cfg(test)]
@@ -466,7 +524,8 @@ fn cfg_holds<E>(
 ) -> Result<bool, ItemAttrsError<E>> {
     let open = meta.start + 1;
     let inside = match item.close_of(open) {
-        Some(end) if end < meta.end && matches!(item.tokens()[open].kind, TokenKind::Open(Delim::Paren)) => open + 1..end,
+        Some(end) if end + 1 == meta.end && matches!(item.tokens()[open].kind, TokenKind::Open(Delim::Paren))
+            && item.tokens()[end].kind == TokenKind::Close(Delim::Paren) => open + 1..end,
         Some(_) | None => open..open,
     };
     cfg_predicate_at_with_version(item, inside, cfg_version, alloc, atom).map_err(|error| ItemAttrsError::Cfg { token: index(at), error })
@@ -499,13 +558,15 @@ fn attr_copy<'a>(item: &TokenStream<'a>, at: usize, close: usize, meta: Range<us
     Ok(out)
 }
 
-/// A path's tokens as written: `::` kept, no spaces (a `$` then `crate` as `$crate`).
+/// A path for resolution, with NFC names, `::` kept and no spaces (a `$` then `crate` as `$crate`).
 fn path_text<'a>(attr: &TokenStream<'_>, path: Range<u32>, alloc: Alloc<'a>) -> crate::GuardedString<'a> {
     let mut out = crate::GuardedString::new_in(alloc);
+    let mut scratch = crate::GuardedString::new_in(alloc);
     for at in path {
         match attr.tokens()[at as usize].kind {
             TokenKind::Punct { char, .. } => out.push_char(char),
-            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
+            TokenKind::Ident { .. } => out.push_str(Ident(attr.text_at(at as usize)).nfc(&mut scratch)),
+            TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
                 out.push_str(attr.text_at(at as usize));
             }
         }
@@ -673,6 +734,35 @@ fn derive_input<'a, E>(
         out.push_from(item, t)?;
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+#[test]
+fn cfg_cannot_silently_discard_trailing_tokens() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let item = crate::lex("#[cfg(on) extra] struct S;", Edition::E2021, alloc).expect("item");
+    let mut walk = ItemAttrs::new(item);
+    assert!(matches!(walk.next(&mut |_, _| Ok::<bool, ()>(true)),
+        Err(ItemAttrsError::Cfg { error: CfgPredicateError::Malformed { .. }, .. })));
+}
+
+#[cfg(test)]
+#[test]
+fn resolution_normalizes_names_but_keeps_cfg_strings_and_input_spelling() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let item = crate::lex(
+        "#[cfg(cafe\u{301} = \"e\u{301}\")] #[a::r#e\u{301}] struct S;",
+        Edition::E2021,
+        alloc,
+    ).expect("item");
+    let mut walk = ItemAttrs::new(item);
+    let next = walk.next(&mut |name, value| {
+        assert_eq!((name, value), ("café", Some("e\u{301}")));
+        Ok::<bool, ()>(true)
+    }).expect("attribute");
+    let NextAttr::Call { path, .. } = next else { panic!("missing attribute") };
+    assert_eq!(path.as_str(), "a::é");
+    assert_eq!(walk.item().text_at(5), "e\u{301}");
 }
 
 #[cfg(test)]

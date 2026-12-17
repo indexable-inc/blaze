@@ -20,7 +20,7 @@ use crate::{
     guarded::{Guarded, guard},
     literal::Buf,
     expansion::TokenOrigin,
-    tokens::{Ctx, Delim, LitKind, Raw, Spacing, StreamMark, TokenKind, WholeText, index, probe_row, row_slot},
+    tokens::{Ctx, Delim, Ident, LitKind, Raw, Spacing, StreamMark, TokenKind, WholeText, index, probe_row, row_slot},
 };
 
 /// One repetition's place: rustc's `NestingState`.
@@ -966,7 +966,9 @@ fn concat<'f, B: Values>(
             }
         }
     }
-    let mut s = text.as_str();
+    // Composition can cross element boundaries (e.g. two Hangul jamo).
+    let mut normalized = Buf::new_in(Alloc::of(engine.frame));
+    let mut s = Ident(text.as_str()).nfc(&mut normalized);
     if !rustc_lexer::is_ident(s) {
         let msg = Msg::Static("`${concat(..)}` is not generating a valid identifier");
         err = err.or(Some(CallError::Binding(func.origin(), msg)));

@@ -318,7 +318,18 @@ impl<'e> KeptEntry<'e> {
 
     /// The expansion, read back and checked once.
     pub fn expansion<'a>(&self, alloc: Alloc<'a>) -> Result<Expansion<'a>, RecordError> {
-        Expansion::read_columns(self.columns, alloc)
+        // Entries in a byte slice need not start on a format boundary. Only
+        // copy the embedded view when it cannot be opened in place.
+        let aligned;
+        let bytes = if self.tokens.as_ptr().align_offset(TOKENS_ALIGN) == 0 {
+            self.tokens
+        } else {
+            aligned = blaze_format::AlignedIn::try_copy_from(self.tokens, alloc)
+                .map_err(RecordError::AlignmentCopy)?;
+            &aligned[..]
+        };
+        let record = Tokens::open(bytes).map_err(|error| RecordError::Tokens { error })?;
+        Expansion::read_columns(self.columns, record, alloc)
     }
 }
 

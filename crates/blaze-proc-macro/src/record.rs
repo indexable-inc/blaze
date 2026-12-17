@@ -961,7 +961,7 @@ fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
 /// produced under the earlier bridge semantics.
 /// 10: NFC-normalize bridge identifiers, preserve empty span endpoints and join hygiene,
 /// refuse forced keywords, and require canonical stored token bytes.
-pub const HOST_VERSION: u32 = 10;
+pub const HOST_VERSION: u32 = 11;
 
 /// The base of `call`'s record: computed from text, before the run.
 pub fn base_key(module_wasm_sha256: &str, export: &Exported, edition: Edition, call: &ProcCall<'_>) -> ContentId {

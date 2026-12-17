@@ -354,7 +354,7 @@ pub(crate) fn read_artifact(path: &Path) -> io::Result<Vec<u8>> {
     read_bytes(file, &meta)
 }
 
-fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bytes(file: File, meta: &fs::Metadata) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut input = file.take(meta.len().saturating_add(1));
     input.read_to_end(&mut bytes)?;
@@ -379,9 +379,14 @@ fn file_digest(root: &File, path: &str) -> io::Result<Option<[u8; 32]>> {
 /// Open a regular package input relative to a pinned directory, without following links.
 pub(crate) fn open_relative(root: &File, path: &str) -> io::Result<Option<File>> {
     validate(path)?;
+    open_native(root, Path::new(path))
+}
+
+pub(crate) fn open_native(root: &File, path: &Path) -> io::Result<Option<File>> {
     let mut parent = None;
-    let mut parts = path.split('/').peekable();
+    let mut parts = path.components().peekable();
     while let Some(part) = parts.next() {
+        let std::path::Component::Normal(part) = part else { return Err(invalid("invalid package path")) };
         let directory = parts.peek().is_some();
         let file = match child(parent.as_ref().unwrap_or(root), part, directory) {
             Ok(file) => file,
@@ -452,21 +457,22 @@ pub(crate) fn open_root(root: &Path) -> io::Result<File> {
     let mut dir = options.open(base)?;
     for part in components {
         let std::path::Component::Normal(part) = part else { return Err(invalid("invalid include root")) };
-        dir = child(&dir, part.to_str().ok_or_else(|| invalid("non-UTF-8 include root"))?, true)?;
+        dir = child(&dir, part, true)?;
     }
     Ok(dir)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn child(_dir: &File, _name: &str, _directory: bool) -> io::Result<File> {
+fn child(_dir: &File, _name: &std::ffi::OsStr, _directory: bool) -> io::Result<File> {
     Err(io::Error::new(ErrorKind::Unsupported, "handle-relative include reads unavailable"))
 }
 
 #[cfg(unix)]
-fn child(dir: &File, name: &str, directory: bool) -> io::Result<File> {
+fn child(dir: &File, name: &std::ffi::OsStr, directory: bool) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use blaze_sys::posix::io::{OpenFlags, openat};
-    let name = std::ffi::CString::new(name).map_err(|_| invalid("NUL in include name"))?;
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| invalid("NUL in include name"))?;
     let flags = OpenFlags::READ | OpenFlags::NO_FOLLOW | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
     let flags = if directory { flags | OpenFlags::DIRECTORY } else { flags };
     let fd = openat(blaze_sys::Fd::new(dir.as_raw_fd()), blaze_sys::Path::new(&name), flags, 0)
@@ -485,11 +491,12 @@ fn reject_reparse(meta: &fs::Metadata) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn child(dir: &File, name: &str, directory: bool) -> io::Result<File> {
+fn child(dir: &File, name: &std::ffi::OsStr, directory: bool) -> io::Result<File> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use blaze_sys::windows::{Handle, fs as win, open_beneath};
     let kind = if directory { win::FILE_DIRECTORY_FILE } else { win::FILE_NON_DIRECTORY_FILE };
-    let wide: Vec<_> = name.encode_utf16().collect();
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<_> = name.encode_wide().collect();
     let handle = open_beneath(
         Handle::from_raw(dir.as_raw_handle()), &wide,
         win::FILE_READ_DATA | win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE,
@@ -500,4 +507,175 @@ fn child(dir: &File, name: &str, directory: bool) -> io::Result<File> {
     let file = unsafe { File::from_raw_handle(handle.into_raw().raw()) };
     reject_reparse(&file.metadata()?)?;
     Ok(file)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) use publication::{ensure_child, stage_file};
+
+#[cfg(feature = "runtime")]
+mod publication {
+    use super::*;
+
+    fn leaf(name: &str) -> io::Result<()> {
+        validate(name)?;
+        if name.contains(['/', '\\']) {
+            return Err(invalid("expected a single directory entry"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn errno(error: blaze_sys::Errno) -> io::Error {
+        io::Error::from_raw_os_error(i32::from(error.raw()))
+    }
+
+    #[cfg(unix)]
+    fn fd(file: &File) -> blaze_sys::Fd {
+        use std::os::fd::AsRawFd;
+        blaze_sys::Fd::new(file.as_raw_fd())
+    }
+
+    #[cfg(windows)]
+    fn handle(file: &File) -> blaze_sys::windows::Handle {
+        use std::os::windows::io::AsRawHandle;
+        blaze_sys::windows::Handle::from_raw(file.as_raw_handle())
+    }
+
+    #[cfg(windows)]
+    fn create(dir: &File, name: &str, directory: bool) -> io::Result<File> {
+        use blaze_sys::windows::{fs as win, open_beneath};
+        use std::os::windows::io::FromRawHandle;
+        let (kind, access, disposition, share) = if directory {
+            (win::FILE_DIRECTORY_FILE, win::FILE_READ_DATA, win::FILE_OPEN_IF, win::FILE_SHARE_READ)
+        } else {
+            (win::FILE_NON_DIRECTORY_FILE, win::FILE_WRITE_DATA | win::DELETE, win::FILE_CREATE, 0)
+        };
+        let wide: Vec<_> = name.encode_utf16().collect();
+        let opened = open_beneath(
+            handle(dir), &wide, access | win::FILE_READ_ATTRIBUTES | win::SYNCHRONIZE, share, disposition,
+            win::FILE_SYNCHRONOUS_IO_NONALERT | win::FILE_OPEN_REPARSE_POINT | kind,
+        ).map_err(|error| io::Error::from_raw_os_error(error.0 as i32))?;
+        // SAFETY: transfer the newly created handle to its sole owner.
+        let file = unsafe { File::from_raw_handle(opened.into_raw().raw()) };
+        if directory {
+            reject_reparse(&file.metadata()?)?;
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn ensure_child(dir: &File, name: &str) -> io::Result<File> {
+        leaf(name)?;
+        #[cfg(unix)]
+        {
+            let entry = std::ffi::CString::new(name)?;
+            if let Err(error) = blaze_sys::posix::io::mkdirat(fd(dir), blaze_sys::Path::new(&entry), 0o700).map_err(errno) {
+                if error.kind() != ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+            child(dir, name.as_ref(), true)
+        }
+        #[cfg(windows)]
+        { create(dir, name, true) }
+        #[cfg(not(any(unix, windows)))]
+        { Err(io::Error::new(ErrorKind::Unsupported, "handle-relative directory creation unavailable")) }
+    }
+
+    #[cfg(windows)]
+    fn rename(dir: &File, file: &File, name: &str) -> io::Result<()> {
+        use blaze_sys::windows::{Handle, fs as win};
+        #[repr(C)]
+        struct Rename {
+            flags: u32,
+            root: Handle,
+            bytes: u32,
+            name: [u16; 255],
+        }
+        let mut info = Rename {
+            flags: win::FILE_RENAME_FLAG_REPLACE_IF_EXISTS | win::FILE_RENAME_FLAG_POSIX_SEMANTICS,
+            root: handle(dir), bytes: 0, name: [0; 255],
+        };
+        for (index, unit) in name.encode_utf16().enumerate() {
+            *info.name.get_mut(index).ok_or_else(|| invalid("publication name too long"))? = unit;
+            info.bytes += 2;
+        }
+        // SAFETY: FILE_RENAME_INFO has this C layout. Its counted UTF-16 leaf
+        // fits in the inline array, and both handles remain live across the call.
+        unsafe {
+            win::SetFileInformationByHandle(handle(file), win::FileRenameInfoEx,
+                core::ptr::from_ref(&info).cast(), core::mem::size_of::<Rename>() as u32)
+        }.ok().map_err(|error| io::Error::from_raw_os_error(error.0 as i32))
+    }
+
+    /// A writer chooses a final leaf after streaming, or None for an existing hit.
+    /// All namespace operations use the same directory, including error cleanup.
+    pub(crate) fn stage_file<T, E: core::fmt::Display>(
+        dir: &File,
+        io_error: impl Fn(io::Error) -> E,
+        write: impl FnOnce(&mut File) -> Result<(Option<String>, T), E>,
+    ) -> Result<T, E> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut attempts = 0;
+        let (mut temp, entry) = loop {
+            let part = format!(".part.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            #[cfg(unix)]
+            let entry = std::ffi::CString::new(part).map_err(|_| io_error(invalid("invalid staging name")))?;
+            #[cfg(unix)]
+            let opened = {
+                use std::os::fd::FromRawFd;
+                use blaze_sys::posix::io::{OpenFlags, openat};
+                let flags = OpenFlags::WRITE | OpenFlags::NO_FOLLOW | OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::CLOSE_ON_EXEC;
+                openat(fd(dir), blaze_sys::Path::new(&entry), flags, 0o600).map_err(errno)
+                    // SAFETY: openat returns a fresh owned descriptor, consumed once.
+                    .map(|file| unsafe { File::from_raw_fd(file.into_raw()) })
+            };
+            #[cfg(not(unix))]
+            let entry = ();
+            #[cfg(windows)]
+            let opened = create(dir, &part, false);
+            #[cfg(not(any(unix, windows)))]
+            let opened: io::Result<File> = Err(io::Error::new(ErrorKind::Unsupported, "handle-relative staging unavailable"));
+            match opened {
+                Ok(file) => break (file, entry),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && attempts < 128 => attempts += 1,
+                Err(e) => return Err(io_error(e)),
+            }
+        };
+        #[cfg(not(unix))]
+        let () = entry;
+
+        let result = write(&mut temp).and_then(|(name, value)| {
+            if let Some(name) = name {
+                leaf(&name).map_err(&io_error)?;
+                #[cfg(unix)]
+                {
+                    let to = std::ffi::CString::new(name).map_err(|_| io_error(invalid("invalid publication name")))?;
+                    blaze_sys::posix::proc::rename_at(fd(dir), blaze_sys::Path::new(&entry), fd(dir), blaze_sys::Path::new(&to))
+                        .map_err(|e| io_error(errno(e)))?;
+                }
+                #[cfg(windows)]
+                rename(dir, &temp, &name).map_err(&io_error)?;
+                return Ok(Ok(value));
+            }
+            Ok(Err(value))
+        });
+        let discarded = match result {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(value)) => Ok(value),
+            Err(error) => Err(error),
+        };
+        #[cfg(unix)]
+        let cleanup = blaze_sys::posix::proc::unlink_at(fd(dir), blaze_sys::Path::new(&entry), blaze_sys::posix::proc::Unlink::File).map_err(errno);
+        #[cfg(windows)]
+        let cleanup = blaze_sys::windows::fs::dispose_posix(handle(&temp)).map_err(|e| io::Error::from_raw_os_error(e.0 as i32));
+        #[cfg(any(unix, windows))]
+        if let Err(error) = cleanup {
+            return Err(io_error(match discarded {
+                Ok(_) => error,
+                Err(cause) => io::Error::new(error.kind(), format!("{cause}; removing staged file: {error}")),
+            }));
+        }
+        discarded
+    }
 }

@@ -76,6 +76,14 @@ pub type ComptimeFrameFn = unsafe extern "C" fn(
 
 /// Shared `#[repr(C)]` host callback ABI passed to a native proc-macro shared library's
 /// `blaze_proc_macro_expand` entry point (shared with `blaze-cli/src/native_module_compile.rs`).
+///
+/// # Safety
+/// Callbacks run serially on the expanding thread with the original exclusive `ctx`.
+/// Each nonempty input must be initialized, immutable and contained in one live allocation
+/// for the call. Writable buffers must be disjoint from inputs and host storage. Supply
+/// the advertised capacity, or for `reply` the size returned by the preceding `dispatch`.
+/// Frame out-pointers must be aligned, writable and distinct. Copy the returned frame
+/// before calling back again or returning from the expansion.
 #[repr(C)]
 pub struct BlazePmHostCallbacks {
     pub ctx: *mut u8,
@@ -318,9 +326,10 @@ impl NativeLib {
                 Ok(c) => c,
                 Err(_err) => return Err(on_err(&format!("{}: path contains interior NUL byte", path.display()))),
             };
-            // SAFETY: Clear stale `dlerror` and open the verified shared library.
+            // SAFETY: Reading and clearing the thread-local loader error takes no pointers.
             let prev = unsafe { blaze_sys::posix::thread::dlerror() };
             drop(prev);
+            // SAFETY: The caller verified the module and c_path stays NUL-terminated through dlopen.
             let handle = unsafe { blaze_sys::posix::thread::dlopen(c_path.as_ptr(), dlopen_flags()) };
             if handle.is_null() {
                 return Err(on_err(&format!("dlopen({}) failed: {}", path.display(), last_dlerror())));
@@ -359,9 +368,10 @@ impl NativeLib {
     pub(crate) fn lookup(&self, name: &CStr) -> Option<*mut c_void> {
         #[cfg(unix)]
         {
-            // SAFETY: `self.handle` is a live `dlopen` handle and `name` is NUL-terminated.
+            // SAFETY: Reading and clearing the thread-local loader error takes no pointers.
             let prev = unsafe { blaze_sys::posix::thread::dlerror() };
             drop(prev);
+            // SAFETY: self keeps the library loaded and name is a live NUL-terminated CStr.
             let sym = unsafe { blaze_sys::posix::thread::dlsym(self.handle, name.as_ptr()) };
             if sym.is_null() { None } else { Some(sym) }
         }
@@ -371,8 +381,7 @@ impl NativeLib {
             let sym = unsafe {
                 blaze_sys::windows::system::GetProcAddress(self.handle, name.as_ptr().cast::<u8>())
             }?;
-            // SAFETY: `GetProcAddress` returns the raw symbol address.
-            Some(unsafe { core::mem::transmute::<unsafe extern "system" fn() -> isize, *mut c_void>(sym) })
+            Some(sym as *mut c_void)
         }
     }
 
@@ -910,12 +919,29 @@ pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> Str
     }
 }
 
+/// Validate the representable bounds before borrowing an ABI input. Empty buffers may be null.
+///
+/// # Safety
+/// For non-null inputs of representable length the guest must supply one initialized,
+/// immutable allocation covering the input for `'a`, bounded by the synchronous callback.
+pub(crate) unsafe fn callback_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() || len > isize::MAX as usize || (ptr as usize).checked_add(len).is_none() {
+        return None;
+    }
+    // SAFETY: Non-null, non-wrapping byte range within isize. The caller guarantees its
+    // allocation, initialization, immutability and lifetime. Bytes require alignment one.
+    Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+}
+
 /// Writes `value` into `[into..into+value.len()]` when `value.len() <= capacity`, returning
 /// `value.len()` as `isize` (or `-2` on overflow / null non-empty destination).
 ///
 /// # Safety
 /// When `!value.is_empty()` and `value.len() <= capacity`, `into` must be valid for writes of
-/// `value.len()` bytes.
+/// `value.len()` bytes and disjoint from `value` and `ctx`.
 pub(crate) unsafe fn write_sized_reply(ctx: Option<&mut CallContext>, into: *mut u8, capacity: usize, value: &[u8]) -> isize {
     let Ok(n) = isize::try_from(value.len()) else {
         if let Some(ctx) = ctx {
@@ -930,10 +956,9 @@ pub(crate) unsafe fn write_sized_reply(ctx: Option<&mut CallContext>, into: *mut
             }
             return -2;
         }
-        // SAFETY: Caller guarantees `into` is valid for writes of `value.len()` bytes (checked
-        // non-null and `value.len() <= capacity` above).
-        let dst = unsafe { core::slice::from_raw_parts_mut(into, value.len()) };
-        dst.copy_from_slice(value);
+        // SAFETY: The caller supplies disjoint writable storage, checked for null and
+        // capacity above. The destination may be uninitialized until this copy.
+        unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), into, value.len()) };
     }
     n
 }
@@ -992,17 +1017,11 @@ unsafe extern "C" fn host_dispatch(ctx_ptr: *mut u8, request: *const u8, len: us
             ctx.reply.clear();
             return 0;
         }
-        if len > 0 && request.is_null() {
-            ctx.stop = Some(Stop("null request buffer passed to host dispatch".to_owned()));
+        // SAFETY: The guest keeps the request buffer immutable and live for this callback.
+        let Some(req) = (unsafe { callback_bytes(request, len) }) else {
+            ctx.stop = Some(Stop("null or oversized request buffer passed to host dispatch".to_owned()));
             ctx.reply.clear();
             return 0;
-        }
-        // SAFETY: Checked `len == 0` or `request` non-null; the guest guarantees `[request..request+len]`
-        // is readable for the duration of this synchronous callback.
-        let req = if len == 0 {
-            &[][..]
-        } else {
-            unsafe { core::slice::from_raw_parts(request, len) }
         };
         dispatch_from_host(ctx, req)
     }));
@@ -1021,7 +1040,7 @@ unsafe extern "C" fn host_reply(ctx_ptr: *mut u8, into: *mut u8) {
     if ctx_ptr.is_null() {
         return;
     }
-    // SAFETY: `ctx_ptr` points to the stack-local `CallContext` in `expand_with_fn`.
+    // SAFETY: The serial callback has exclusive access to the live CallContext in expand_with_fn.
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| {
         if !ctx.reply.is_empty() {
@@ -1030,10 +1049,9 @@ unsafe extern "C" fn host_reply(ctx_ptr: *mut u8, into: *mut u8) {
                 ctx.reply.clear();
                 return;
             }
-            // SAFETY: Checked non-null; guest allocates at least the byte length returned by the
-            // immediately preceding `host_dispatch`.
-            let dst = unsafe { core::slice::from_raw_parts_mut(into, ctx.reply.len()) };
-            dst.copy_from_slice(&ctx.reply);
+            // SAFETY: The guest provides a disjoint allocation of the size returned by
+            // dispatch. Copy directly into its potentially uninitialized storage.
+            unsafe { core::ptr::copy_nonoverlapping(ctx.reply.as_ptr(), into, ctx.reply.len()) };
         }
         ctx.reply.clear();
     }));
@@ -1048,22 +1066,16 @@ unsafe extern "C" fn host_output(ctx_ptr: *mut u8, bytes: *const u8, len: usize)
     if ctx_ptr.is_null() {
         return;
     }
-    // SAFETY: `ctx_ptr` points to the stack-local `CallContext` in `expand_with_fn`.
+    // SAFETY: The serial callback has exclusive access to the live CallContext in expand_with_fn.
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| {
         if ctx.stop.is_some() {
             return;
         }
-        if len > 0 && bytes.is_null() {
-            ctx.stop = Some(Stop("null output buffer passed to host output".to_owned()));
+        // SAFETY: The guest keeps the output buffer immutable and live for this callback.
+        let Some(slice) = (unsafe { callback_bytes(bytes, len) }) else {
+            ctx.stop = Some(Stop("null or oversized output buffer passed to host output".to_owned()));
             return;
-        }
-        // SAFETY: Checked `len == 0` or `bytes` non-null; guest guarantees `[bytes..bytes+len]`
-        // is readable for the duration of this synchronous callback.
-        let slice = if len == 0 {
-            &[][..]
-        } else {
-            unsafe { core::slice::from_raw_parts(bytes, len) }
         };
         output_from_host(ctx, slice);
     }));
@@ -1077,21 +1089,16 @@ unsafe extern "C" fn host_env_var(ctx_ptr: *mut u8, name: *const u8, len: usize,
     if ctx_ptr.is_null() {
         return -1;
     }
-    // SAFETY: `ctx_ptr` points to the stack-local `CallContext` in `expand_with_fn`.
+    // SAFETY: The serial callback has exclusive access to the live CallContext in expand_with_fn.
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| {
         if ctx.stop.is_some() {
             return -1;
         }
-        if len > 0 && name.is_null() {
-            ctx.stop = Some(Stop("null variable name passed to host env_var".to_owned()));
+        // SAFETY: The guest keeps the name buffer immutable and live for this callback.
+        let Some(name_bytes) = (unsafe { callback_bytes(name, len) }) else {
+            ctx.stop = Some(Stop("null or oversized variable name passed to host env_var".to_owned()));
             return -1;
-        }
-        // SAFETY: Checked `len == 0` or `name` non-null; guest guarantees `[name..name+len]` is readable.
-        let name_bytes = if len == 0 {
-            &[][..]
-        } else {
-            unsafe { core::slice::from_raw_parts(name, len) }
         };
         let Ok(name_str) = core::str::from_utf8(name_bytes) else {
             ctx.stop = Some(Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name_bytes))));
@@ -1125,7 +1132,7 @@ unsafe extern "C" fn host_current_dir(ctx_ptr: *mut u8, into: *mut u8, capacity:
     if ctx_ptr.is_null() {
         return -1;
     }
-    // SAFETY: `ctx_ptr` points to the stack-local `CallContext` in `expand_with_fn`.
+    // SAFETY: The serial callback has exclusive access to the live CallContext in expand_with_fn.
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| {
         if ctx.stop.is_some() {
@@ -1351,19 +1358,18 @@ unsafe extern "C" fn host_comptime_frame(
         *reply_ptr_out = core::ptr::null();
         *reply_len_out = 0;
     }
-    // SAFETY: `ctx_ptr` points to the stack-local `CallContext` in `expand_with_fn`.
+    // SAFETY: The serial callback has exclusive access to the live CallContext in expand_with_fn.
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| -> core::ffi::c_int {
         if ctx.stop.is_some() || ctx.sandbox.env_refused.is_some() || ctx.sandbox.refused.is_some() {
             return -1;
         }
-        if req_len == 0 || req_ptr.is_null() {
-            ctx.stop.get_or_insert_with(|| Stop("empty or null request passed to host comptime_frame".to_owned()));
+        // SAFETY: The guest keeps the request immutable and live through handle_comptime_frame.
+        let req = unsafe { callback_bytes(req_ptr, req_len) };
+        let Some(req) = req.filter(|bytes| !bytes.is_empty()) else {
+            ctx.stop.get_or_insert_with(|| Stop("empty, null or oversized request passed to host comptime_frame".to_owned()));
             return -1;
-        }
-        // SAFETY: Checked `req_len > 0` and `req_ptr` non-null; guest guarantees `[req_ptr..req_ptr+req_len]`
-        // is readable for the duration of this synchronous callback.
-        let req = unsafe { core::slice::from_raw_parts(req_ptr, req_len) };
+        };
         let rc = handle_comptime_frame(ctx, req);
         if rc != 0 {
             return rc;

@@ -102,7 +102,7 @@ pub fn pins_digest(pins: Option<&FactPins>, alloc: Alloc<'_>) -> ContentId {
 
 /// The exact image copied for a run, or the image the command would deploy today.
 pub fn image_digest(path: &Path) -> std::io::Result<ContentId> {
-    Ok(file_answer(&std::fs::read(path)?))
+    Ok(file_answer(&crate::include_reads::read_artifact(path)?))
 }
 
 /// Why the fact shim cannot be placed, prepared or read; each names the path.
@@ -145,26 +145,29 @@ fn files(path: &str) -> impl FnOnce(std::io::Error) -> NativeFactsError + '_ {
 /// placed file's real path. Called once per command at its edge so concurrent or upgraded `blaze`
 /// commands never overwrite one another's shim image mid-run.
 pub fn place_shim(work: &str, from: &str) -> Result<std::string::String, NativeFactsError> {
-    let bytes = std::fs::read(Path::new(from)).map_err(|e| NativeFactsError::NoShim { path: from.to_owned(), why: e.to_string() })?;
+    let bytes = crate::include_reads::read_artifact(Path::new(from)).map_err(|e| NativeFactsError::NoShim { path: from.to_owned(), why: e.to_string() })?;
     let digest = file_answer(&bytes);
     let mut hex_place = [0u8; 2 * 32];
     let hex = blaze_hex::encode_array_str(&digest.0, &mut hex_place);
     let folder = format!("{work}/{SHIM_IN_WORK}/{hex}");
-    std::fs::create_dir_all(&folder).map_err(files(&folder))?;
+    let root = crate::include_reads::open_root(Path::new(work)).map_err(files(work))?;
+    let shims = crate::include_reads::ensure_child(&root, SHIM_IN_WORK).map_err(files(&folder))?;
+    let dir = crate::include_reads::ensure_child(&shims, hex).map_err(files(&folder))?;
     let path = format!("{folder}/{SHIM_NAME}");
-    let current = match std::fs::read(Path::new(&path)) {
-        Ok(contents) => contents == bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(files(&path)(e)),
+    let current = match crate::include_reads::open_relative(&dir, SHIM_NAME).map_err(files(&path))? {
+        Some(file) => {
+            let metadata = file.metadata().map_err(files(&path))?;
+            crate::include_reads::read_bytes(file, &metadata).map_err(files(&path))? == bytes
+        }
+        None => false,
     };
     if !current {
-        let side = format!("{path}.new.{}.{:p}", std::process::id(), bytes.as_ptr());
-        let mut temp = std::fs::File::create_new(&side).map_err(files(&side))?;
-        temp.write_all(&bytes).map_err(files(&side))?;
-        #[cfg(unix)]
-        temp.set_permissions(std::fs::Permissions::from_mode(0o755)).map_err(files(&side))?;
-        drop(temp);
-        std::fs::rename(&side, &path).map_err(files(&path))?;
+        crate::include_reads::stage_file(&dir, std::convert::identity, |temp| {
+            temp.write_all(&bytes)?;
+            #[cfg(unix)]
+            temp.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            Ok((Some(SHIM_NAME.to_owned()), ()))
+        }).map_err(files(&path))?;
     }
     placed_shim(work, Some(hex))
 }
@@ -178,7 +181,15 @@ pub fn placed_shim(work: &str, digest_hex: Option<&str>) -> Result<std::string::
     if digest_hex.is_some() && (hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(NativeFactsError::NoShim { path, why: "invalid fact shim digest".to_owned() });
     }
-    let real = std::fs::canonicalize(&path).map_err(|e| NativeFactsError::NoShim { path: path.clone(), why: e.to_string() })?;
+    let failed = |e: std::io::Error| NativeFactsError::NoShim { path: path.clone(), why: e.to_string() };
+    let real = std::fs::canonicalize(&path).map_err(failed)?;
+    let root = std::fs::canonicalize(work).map_err(failed)?;
+    if real != root.join(SHIM_IN_WORK).join(hex).join(SHIM_NAME) {
+        return Err(NativeFactsError::NoShim { path, why: "redirected fact shim".to_owned() });
+    }
+    if digest_hex.is_some() && !blaze_hex::is_encoding(hex, &image_digest(&real).map_err(failed)?.0) {
+        return Err(NativeFactsError::NoShim { path, why: "fact shim does not match its digest".to_owned() });
+    }
     real.to_str().map(str::to_owned).ok_or(NativeFactsError::NoShim { path, why: "its real path is not UTF-8".to_owned() })
 }
 
@@ -239,7 +250,23 @@ pub fn prepare_with_probes(
     let snapshot = format_scratch(alloc, format_args!("{folder}/{SHIM_NAME}"));
     // Copy before granting execute. Upgrading the deployed path, even in place, cannot
     // replace the image the run uses. The script may write only to log/ and OUT_DIR.
-    std::fs::copy(shim, snapshot.0.as_str()).map_err(files(shim))?;
+    let (image, meta) = crate::include_reads::open_artifact(Path::new(shim)).map_err(files(shim))?;
+    let mut image = image.take(meta.len().saturating_add(1));
+    let mut output = std::fs::File::create_new(snapshot.0.as_str()).map_err(files(snapshot.0.as_str()))?;
+    std::io::copy(&mut image, &mut output).map_err(files(snapshot.0.as_str()))?;
+    crate::include_reads::verify_unchanged(&image, &meta).map_err(files(shim))?;
+    output.set_permissions(meta.permissions()).map_err(files(snapshot.0.as_str()))?;
+    drop(output);
+    // The deployed path can be modified between command setup and this run.
+    let deployed = Path::new(shim);
+    if let Some(folder) = deployed.parent() {
+        if folder.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(SHIM_IN_WORK)) {
+            let digest = image_digest(Path::new(snapshot.0.as_str())).map_err(files(snapshot.0.as_str()))?;
+            if !folder.file_name().and_then(|name| name.to_str()).is_some_and(|hex| blaze_hex::is_encoding(hex, &digest.0)) {
+                return Err(NativeFactsError::NoShim { path: shim.to_owned(), why: "copied fact shim does not match its digest".to_owned() });
+            }
+        }
+    }
     let bin = format!("{folder}/{BIN_DIR}");
     let log_dir = format!("{folder}/{LOG_DIR}");
     std::fs::create_dir_all(&bin).map_err(files(&bin))?;
@@ -319,20 +346,14 @@ fn rpc_token_for(folder: &str, checker_id: &ContentId) -> [u8; RPC_TOKEN_LEN] {
 // Both files are child-writable. Open nonblocking before checking the descriptor
 // so a FIFO cannot strand the parent in open() or a subsequent join().
 fn read_child_file(path: &str, cap: usize) -> std::io::Result<std::vec::Vec<u8>> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(OpenFlags::NONBLOCK.with(OpenFlags::NO_FOLLOW).bits() as core::ffi::c_int);
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > cap as u64 {
+    let (file, meta) = crate::include_reads::open_artifact(Path::new(path))?;
+    if meta.len() > cap as u64 {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
     }
     let mut bytes = std::vec::Vec::new();
-    file.take((cap as u64).saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() > cap {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-    }
+    let mut input = file.take(meta.len().saturating_add(1));
+    input.read_to_end(&mut bytes)?;
+    crate::include_reads::verify_unchanged(&input, &meta)?;
     Ok(bytes)
 }
 
@@ -743,6 +764,34 @@ mod rustc_probe_tests {
         probe::{Row, Table},
     };
     use blaze_ids::ContentId;
+
+    #[cfg(unix)]
+    #[test]
+    fn placed_shim_rejects_mutation_and_redirection() {
+        let root = std::env::temp_dir().join(format!("blaze-fact-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("work");
+        let root = root.canonicalize().expect("real work");
+        let source = root.join("shim");
+        std::fs::write(&source, b"abc").expect("image");
+        let work = root.to_str().expect("utf8");
+        let from = source.to_str().expect("utf8");
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).expect("decoy");
+        let linked = root.join(super::SHIM_IN_WORK);
+        std::os::unix::fs::symlink(&outside, &linked).expect("redirected folder");
+        assert!(super::place_shim(work, from).is_err());
+        std::fs::remove_dir(&outside).expect("no digest folder created through the link");
+        std::fs::remove_file(linked).expect("remove redirection");
+        let path = super::place_shim(work, from).expect("publish");
+        let digest = format!("{}", blaze_hex::Hex(&super::file_answer(b"abc").0));
+        std::fs::write(&path, b"xyz").expect("mutate");
+        assert!(super::placed_shim(work, Some(&digest)).is_err());
+        std::fs::remove_file(&path).expect("remove");
+        std::os::unix::fs::symlink(&source, &path).expect("link");
+        assert!(super::place_shim(work, from).is_err());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
 
     #[test]
     fn prepare_with_probes_writes_table_and_reads_accepts_rustc_probe_entries() {

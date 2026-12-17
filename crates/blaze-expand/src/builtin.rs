@@ -21,7 +21,7 @@ use crate::{
     extent::{After, ExtentError, ExtentWhy, Prefix, Tree, Words},
     literal::{self, Buf, LitError},
     nested,
-    tokens::{Delim, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
+    tokens::{Delim, Ident, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
 };
 
 /// What a builtin did: its expansion is in `out`, or it needs its nested calls expanded.
@@ -972,7 +972,6 @@ fn asm(out: &mut Out<'_, '_>, keyword: &str) -> Result<(), ExpandError> {
     out.made(TokenKind::Close(Delim::Paren), "", MADE)
 }
 
-/// `stringify!`: the input's text, spaced as rustc spaces it.
 /// `builtin # pattern_type ( input )`, the form the parser reads a pattern type in
 /// (`T is PAT`; library/core/src/pat.rs: "Creates a pattern type. `type Positive =
 /// std::pat::pattern_type!(i32 is 1..);`"): the input's tokens kept, each from its place, so
@@ -993,6 +992,7 @@ fn pattern_type(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
     out.made(TokenKind::Close(Delim::Paren), "", MADE)
 }
 
+/// `stringify!` prints NFC identifiers and preserves literal contents.
 fn stringify(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
     let input = out.call.input();
     let mut text = Buf::new_in(out.alloc);
@@ -1020,6 +1020,7 @@ pub(crate) fn stringified(
     // Per open group: whether its brace was written spaced. The tree before a group is not
     // needed once the group starts, so it is not kept.
     let mut levels = guard(Vec::<bool>::new(), alloc);
+    let mut scratch = Buf::new_in(alloc);
     let mut prev: Option<Printed> = None;
     let mut prev_joint_dot = false;
     for (at, token) in tokens.iter().enumerate() {
@@ -1091,11 +1092,13 @@ pub(crate) fn stringified(
                 if raw == Raw::Yes {
                     into.push_str("r#");
                 }
-                into.push_str(stream.text_of(token));
+                into.push_str(Ident(stream.text_of(token)).nfc(&mut scratch));
             }
             TokenKind::Literal { kind, suffix_len, .. } => {
-                crate::rules::write_literal(into, kind, stream.text_of(token), suffix_len)
+                let (body, suffix) = Ident::literal(stream.text_of(token), suffix_len);
+                crate::rules::write_literal(into, kind, body, 0)
                     .expect("writing to a `Buf` does not fail");
+                into.push_str(suffix.nfc(&mut scratch));
             }
             TokenKind::Close(_) => unreachable!("a close is written above"),
         }
@@ -1292,6 +1295,17 @@ fn test_builtin(which: BuiltinFn, alloc: Alloc<'_>) -> crate::MacroDefinition<'_
         transparency: None,
     };
     MacroDefinition::builtin_fn(which, at, alloc)
+}
+
+#[cfg(test)]
+#[test]
+fn stringify_normalizes_only_identifiers_and_retains_rawness() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let input = crate::lex("cafe\u{301} r#e\u{301} \"e\u{301}\"e\u{301}", crate::Edition::E2021, alloc).expect("input");
+    let mut text = Buf::new_in(alloc);
+    stringified(&input, alloc, &mut text).expect("stringify");
+    assert_eq!(text.as_str(), "café r#é \"e\u{301}\"é");
+    assert_eq!(input.text_at(0), "cafe\u{301}");
 }
 
 #[cfg(test)]

@@ -169,7 +169,7 @@ pub(crate) fn emit_zerocopy(plan: &ZerocopyPlan) -> String {
         }
         output.push_str("), \"zerocopy: struct has padding\");\n");
     }
-    // These are trait impls in the consuming crate. The field bounds and layout
+    // SAFETY: For the generated unsafe impls the field bounds and layout
     // assertions above establish the invariants required by the zerocopy traits.
     let mut emit_impl = |trait_name: &str, body: &str| {
         let _ = writeln!(

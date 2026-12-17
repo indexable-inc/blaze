@@ -318,6 +318,77 @@ fn a_git_fact_reruns_its_script_only_when_its_answer_changes() {
 }
 
 #[test]
+#[cfg(unix)]
+fn direct_workspace_run_preserves_manifest_and_records_bounded_live_inputs() {
+    let (root, tree) = checkout("direct-work", &[("inner/.input", "abc\n"), (".blaze/input", "hidden\n"),
+        ("target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n"),
+        ("target/input", "built\n")]);
+    fs::create_dir(root.join("empty")).expect("empty folder");
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    fs::set_permissions(root.join("inner/.input"), fs::Permissions::from_mode(0o755)).expect("executable input");
+    symlink("inner/.input", root.join("link")).expect("file alias");
+    symlink("inner", root.join("alias")).expect("directory alias");
+    symlink(".", root.join("loop")).expect("root alias");
+    let Tree::Dir(real) = &tree else { panic!("expected a checkout") };
+    let exact = crate::script::direct_reads(real, 12).expect("exactly twelve reads");
+    assert_eq!(exact.len(), 12);
+    let input = |rows: &[(crate::script_sandbox::Read, Option<[u8; 32]>)]| {
+        let (read, sha) = rows.iter().find(|(read, _)| read.subject == "direct:inner/.input").expect("input");
+        (read.digest, *sha)
+    };
+    assert!(matches!(crate::script::direct_reads(real, 11), Err(ScriptWhy::Load(msg)) if msg.contains("READS_CAP")));
+    let store = folder("direct-store");
+    let (_world, fs_root) = crate::record::native_fs_root_for_test(&store).expect("native fs root");
+    let rt = ScriptRuntime::new(&store, fs_root).expect("runtime");
+    let bin = br#"#!/bin/sh
+set -eu
+test -d empty
+test -x inner/.input
+read -r hidden < .blaze/input
+read -r built < target/input
+test "$hidden" = hidden
+test "$built" = built
+printf '%s' "$CARGO_MANIFEST_DIR" > "$OUT_DIR/root"
+read -r value < link
+printf '%s' "$value" > "$OUT_DIR/result"
+"#;
+    let loaded = rt.load("demo", bin).expect("stage script");
+    let request = script("demo", tree.clone(), vec![("OUT_DIR".to_owned(), "/target/demo/out".to_owned())]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let env = blaze_build_script::Env { vars: blaze_build_script::guarded::GuardedVec::new_in(alloc) };
+    let run = rt.run(&loaded, request.clone(), &env, alloc).expect("direct run");
+    assert_eq!(run.outputs.file("result"), Some(&b"abc"[..]));
+    let subjects: Vec<&str> = run.reads.iter().map(|r| r.subject.as_str()).collect();
+    assert_eq!(run.outputs.file("root"), Some(root.as_os_str().as_encoded_bytes()));
+    assert_eq!(subjects, [
+        "direct:", "direct:.blaze", "direct:.blaze/input", "direct:alias", "direct:empty",
+        "direct:inner", "direct:inner/.input", "direct:link", "direct:loop", "direct:target",
+        "direct:target/CACHEDIR.TAG", "direct:target/input",
+    ]);
+    for read in &run.reads {
+        assert_eq!(answer_now(&tree, &read.subject), Ok(read.digest));
+    }
+    fs::set_permissions(root.join("inner/.input"), fs::Permissions::from_mode(0o644)).expect("chmod only");
+    let changed = crate::script::direct_reads(real, 12).expect("rescan after chmod");
+    assert_ne!(input(&exact).0, input(&changed).0);
+    assert_ne!(input(&exact).1, input(&changed).1);
+    assert_eq!(answer_now(&tree, "direct:inner/.input"), Ok(input(&changed).0));
+    fs::set_permissions(root.join("inner/.input"), fs::Permissions::from_mode(0o755)).expect("restore mode");
+    fs::write(root.join(".blaze/input"), "edited").expect("edit hidden input");
+    fs::write(root.join("target/input"), "edited").expect("edit tagged input");
+    fs::write(root.join("inner/.input"), "def\n").expect("same length edit");
+    fs::write(root.join("empty/new"), "").expect("new entry");
+    for subject in ["direct:inner/.input", "direct:empty", "direct:.blaze/input", "direct:target/input"] {
+        let read = run.reads.iter().find(|r| r.subject == subject).expect("tracked input");
+        assert_ne!(answer_now(&tree, subject), Ok(read.digest));
+    }
+    symlink(&store, root.join("escape")).expect("outside link");
+    assert!(matches!(rt.run(&loaded, request, &env, alloc), Err(e) if matches!(e.why, ScriptWhy::Refused(_))));
+    fs::remove_dir_all(root).expect("remove workspace");
+    fs::remove_dir_all(store).expect("remove store");
+}
+
+#[test]
 fn native_script_runtime_rejects_stale_wasm_stages_and_dedups_and_refuses_open_store() {
     let store = folder("native-script-rt");
     let sim_io = bstd::io::Io::sim(1);
@@ -339,6 +410,25 @@ fn native_script_runtime_rejects_stale_wasm_stages_and_dedups_and_refuses_open_s
     assert_eq!(first.sha256, second.sha256);
     assert_eq!(first.program, second.program);
     assert_eq!(rt.code_key(bin), rt.code_key(bin));
+
+    let mut changed = bin.to_vec();
+    changed[0] = b'?';
+    fs::write(&first.program, changed).expect("same length mutation");
+    assert!(rt.load("demo 0.1.0", bin).expect("repair stale bytes").compiled);
+    assert_eq!(fs::read(&first.program).expect("staged bytes"), bin);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&first.program, fs::Permissions::from_mode(0)).expect("unreadable cache entry");
+        assert!(rt.load("demo 0.1.0", bin).expect("repair unreadable entry").compiled);
+        assert_eq!(fs::read(&first.program).expect("repaired binary"), bin);
+        let other = store.join("other");
+        fs::rename(&first.program, &other).expect("move binary");
+        std::os::unix::fs::symlink(&other, &first.program).expect("link identical binary");
+        assert!(rt.load_path("demo 0.1.0", &first.program).is_err());
+        assert!(rt.load("demo 0.1.0", bin).expect("replace link").compiled);
+        assert!(fs::symlink_metadata(&first.program).expect("staged file").is_file());
+    }
 
     // 3. `load_path` refuses stale `.wasm` files on disk and accepts native binaries.
     let loaded_from_path = rt.load_path("demo 0.1.0", &first.program).expect("load_path");
