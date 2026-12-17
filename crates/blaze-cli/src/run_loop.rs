@@ -585,10 +585,10 @@ mod tests {
 
     use super::{
         Alloc, Bounds, Deadline, Duration, Exit, GRACE, LoopError, Needs, ParentError, Plant, Ran,
-        Resolve, RunChild, TICK, WRITE_BOUND, drive_with, relay_pipes,
+        Resolve, TICK, WRITE_BOUND, drive_with, relay_pipes,
     };
     #[cfg(unix)]
-    use super::{Allocator, Message, RunError, RunFault, RunStep, Waited, Write, drive};
+    use super::{Allocator, Message, RunChild, RunError, RunFault, RunStep, Waited, Write, drive};
     #[cfg(unix)]
     use crate::guarded::Scratch;
     use crate::run_parent::Resolved;

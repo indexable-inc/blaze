@@ -221,6 +221,13 @@ fn exec_or_spawn_inherited(
     }
 }
 
+/// Windows exposes exception codes as negative i32 values. Clamping those
+/// to zero would report a crashed verifier as a successful check.
+fn verify_status(code: Option<i32>) -> Status {
+    let Some(code) = code else { return Status::FAILED };
+    Status(u8::try_from(code.min(255)).unwrap_or(1))
+}
+
 /// Runs the post-`blaze check` verification hook through sibling `blaze-prove --check-hook`.
 ///
 /// - When `explicit_verify` is `true` (`blaze check --verify`), a missing `blaze-prove` binary
@@ -293,10 +300,7 @@ pub fn run_check_verify_hook(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     match cmd.status() {
-        Ok(status) => {
-            let code = status.code().unwrap_or(1);
-            Ok(Status(u8::try_from(code.clamp(0, 255)).unwrap_or(1)))
-        }
+        Ok(status) => Ok(verify_status(status.code())),
         Err(spawn_err) => {
             err.line(
                 cx,
@@ -313,11 +317,20 @@ pub fn run_check_verify_hook(
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Caps, Forwarding, MissingTool, SiblingTool, forwarded_args,
-        render_missing_tool_fix_box, resolve_external_with, resolve_tool_with,
+        Args, Caps, Forwarding, MissingTool, SiblingTool, Status, forwarded_args,
+        render_missing_tool_fix_box, resolve_external_with, resolve_tool_with, verify_status,
     };
     use crate::parse_util::{external_candidate, transport_args};
     use blaze_tool_rt::guarded;
+
+    #[test]
+    fn verification_only_succeeds_on_a_zero_exit() {
+        assert_eq!(verify_status(Some(0)), Status::OK);
+        assert_eq!(verify_status(Some(21)), Status(21));
+        assert_eq!(verify_status(Some(256)), Status(255));
+        assert_eq!(verify_status(Some(0xc000_0005u32.cast_signed())), Status::FAILED);
+        assert_eq!(verify_status(None), Status::FAILED);
+    }
 
     #[test]
     fn resolves_sibling_binary_path_and_prefers_current_exe_dir() -> Result<(), MissingTool<'static>> {
