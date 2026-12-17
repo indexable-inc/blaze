@@ -1,5 +1,9 @@
 {
   "crate": "blaze-typeck",
+  "notes": [
+    "Resolved inherent integer methods that can trap require / {panic} for both dot and UFCS calls. Explicit calls carry a method witness separate from implicit overflow proofs.",
+    "H551 checks arithmetic panic and divergence in effect rows. Direct recursion needs one shared ranking. Indirect self-calls and self-callbacks charge diverge. Function pointers to the owner must declare diverge. Each loop needs independent termination evidence, including loops marked ForIndices. Iterator checks use resolved identities. Monotone loops require inherent primitive methods without mutable receiver borrows and verify Option::Some for split_first. Named arguments retain symmetric pairs and a single positional argument before a named suffix. Raw identifiers omit r# for hashing and underscore opt-outs but retain it in fixes. Replacing fixture names clears stale opt-outs. A bare underscore cannot bind a label or appear in a suggested edit. Static review only."
+  ],
   "status": "clean",
   "wave": 3,
   "last_pr": 3974,

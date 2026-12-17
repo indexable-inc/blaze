@@ -118,6 +118,32 @@ pub enum ArithOverflowMode {
     CheckedByDefault, ProvenNoOverflow, ExplicitWrapping, ExplicitSaturating, ExplicitChecked,
 }
 
+pub const UNPROVED_ARITH_PANIC_WITNESS: &str = "unproved arithmetic adds / {panic}; prove bounds via IntPatTy, use .checked_* / .wrapping_* / .saturating_*, or declare / {panic}";
+
+impl ArithOverflowMode {
+    /// Wrapping and saturation still trap on a zero divisor. Only wrapping
+    /// shifts handle out-of-range counts.
+    fn traps_for_op(self, op: CheckedArithOp) -> bool {
+        use CheckedArithOp::{Add, Sub, Mul, Div, Rem, Shl, Shr};
+        match self {
+            Self::CheckedByDefault => true,
+            Self::ProvenNoOverflow | Self::ExplicitChecked => false,
+            Self::ExplicitWrapping => match op {
+                Add | Sub | Mul | Shl | Shr => false,
+                Div | Rem => true,
+            },
+            Self::ExplicitSaturating => match op {
+                Add | Sub | Mul => false,
+                Div | Rem | Shl | Shr => true,
+            },
+        }
+    }
+
+    fn requires_panic_for_op(self, op: CheckedArithOp) -> bool {
+        self.traps_for_op(op)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProvenNoOverflowToken {
     expr_index: u32,
@@ -245,6 +271,20 @@ pub struct OverflowWitness {
     pub lhs: IntInterval,
     pub rhs: IntInterval,
     pub reason: OverflowReason,
+}
+
+pub struct PanicEffectWitness<'a>(&'a OverflowWitness);
+
+impl OverflowWitness {
+    pub fn panic_effect_witness(&self) -> PanicEffectWitness<'_> {
+        PanicEffectWitness(self)
+    }
+}
+
+impl fmt::Display for PanicEffectWitness<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {UNPROVED_ARITH_PANIC_WITNESS}", self.0)
+    }
 }
 
 impl fmt::Display for OverflowWitness {
@@ -491,6 +531,21 @@ pub fn is_explicit_overflow_method(name: &str) -> Option<ExplicitOverflowMode> {
     }
 }
 
+/// Strict methods trap on overflow. A zero divisor can also trap independently of overflow.
+pub const TRAPPING_EXPLICIT_METHODS: &[&str] = &[
+    "wrapping_div", "wrapping_div_euclid", "wrapping_rem", "wrapping_rem_euclid",
+    "saturating_div",
+    "overflowing_div", "overflowing_div_euclid", "overflowing_rem", "overflowing_rem_euclid",
+    "strict_add", "strict_sub", "strict_mul",
+    "strict_div", "strict_div_euclid", "strict_rem", "strict_rem_euclid",
+    "strict_shl", "strict_shr", "strict_neg", "strict_pow",
+    "strict_add_signed", "strict_add_unsigned", "strict_sub_signed", "strict_sub_unsigned",
+];
+
+pub fn is_trapping_explicit_method(name: &str) -> bool {
+    TRAPPING_EXPLICIT_METHODS.contains(&name)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckedArithEntry {
     expr_index: u32,
@@ -498,19 +553,22 @@ pub struct CheckedArithEntry {
     int_kind: IntKind,
     ptr_bits: Option<TargetPtrBits>,
     mode: ArithOverflowMode,
+    traps: bool,
 }
 
 impl CheckedArithEntry {
     pub fn proven(token: ProvenNoOverflowToken) -> Self {
         let ProvenNoOverflowToken { expr_index, op, int_kind, ptr_bits } = token;
-        Self { expr_index, op, int_kind, ptr_bits, mode: ArithOverflowMode::ProvenNoOverflow }
+        Self { expr_index, op, int_kind, ptr_bits, mode: ArithOverflowMode::ProvenNoOverflow, traps: false }
     }
 
     pub fn checked_by_default(expr_index: u32, op: CheckedArithOp, int_kind: IntKind) -> Option<Self> {
         if !int_kind.is_valid() {
             return None;
         }
-        Some(Self { expr_index, op, int_kind, ptr_bits: None, mode: ArithOverflowMode::CheckedByDefault })
+        Some(Self {
+            expr_index, op, int_kind, ptr_bits: None, mode: ArithOverflowMode::CheckedByDefault, traps: true,
+        })
     }
 
     pub fn explicit(
@@ -524,7 +582,30 @@ impl CheckedArithEntry {
             ExplicitOverflowMode::Saturating => ArithOverflowMode::ExplicitSaturating,
             ExplicitOverflowMode::Checked => ArithOverflowMode::ExplicitChecked,
         };
-        Some(Self { expr_index, op, int_kind, ptr_bits: None, mode })
+        Some(Self { expr_index, op, int_kind, ptr_bits: None, mode, traps: mode.requires_panic_for_op(op) })
+    }
+
+    /// Strict, overflowing and checked methods share a mode but can differ in panic behavior.
+    pub fn explicit_for_method(
+        expr_index: u32, op: CheckedArithOp, int_kind: IntKind, method: &str,
+    ) -> Option<Self> {
+        use CheckedArithOp::{Add, Sub, Mul, Div, Rem, Shl, Shr};
+        let mode = is_explicit_overflow_method(method)?;
+        let (_, suffix) = method.split_once('_')?;
+        let matches_op = match op {
+            Add => matches!(suffix, "add" | "add_signed" | "add_unsigned"),
+            Sub => matches!(suffix, "sub" | "sub_signed" | "sub_unsigned"),
+            Mul => suffix == "mul",
+            Div => matches!(suffix, "div" | "div_euclid"),
+            Rem => matches!(suffix, "rem" | "rem_euclid"),
+            Shl => suffix == "shl",
+            Shr => suffix == "shr",
+        };
+        if !matches_op {
+            return None;
+        }
+        let entry = Self::explicit(expr_index, op, int_kind, mode)?;
+        Some(Self { traps: is_trapping_explicit_method(method), ..entry })
     }
 
     pub fn expr_index(&self) -> u32 { self.expr_index }
@@ -532,6 +613,8 @@ impl CheckedArithEntry {
     pub fn int_kind(&self) -> IntKind { self.int_kind }
     pub fn ptr_bits(&self) -> Option<TargetPtrBits> { self.ptr_bits }
     pub fn mode(&self) -> ArithOverflowMode { self.mode }
+    pub const fn traps_in_all_builds(&self) -> bool { self.traps }
+    pub const fn requires_panic_effect(&self) -> bool { self.traps }
     pub fn proven_no_overflow(&self) -> bool { matches!(self.mode, ArithOverflowMode::ProvenNoOverflow) }
 }
 
@@ -553,6 +636,12 @@ impl CheckedArithTable {
 
     pub const fn new_for_target(target_ptr_bits: Option<TargetPtrBits>) -> Self {
         Self { target_ptr_bits, entries: Vec::new() }
+    }
+
+    pub fn entries(&self) -> &[CheckedArithEntry] { self.entries.as_slice() }
+
+    pub fn requires_panic_effect(&self) -> bool {
+        self.entries().iter().any(CheckedArithEntry::requires_panic_effect)
     }
 
     fn position(&self, expr_index: u32) -> usize {
@@ -590,7 +679,14 @@ impl DropWith<Alloc<'_>> for CheckedArithTable {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ArithOverflowMode, CheckedArithEntry, CheckedArithInsertError, CheckedArithOp,
+        CheckedArithTable, ExplicitOverflowMode, IntInterval, IntKind, IntVal, OverflowReason,
+        OverflowWitness, ProvenNoOverflowToken, TargetPtrBits, is_explicit_overflow_method,
+        is_trapping_explicit_method, prove_no_overflow, prove_no_overflow_for_expr, prove_no_overflow_for_target,
+    };
+    use blaze_own::DropWith;
+    use core::fmt;
     use ExplicitOverflowMode::{Checked, Saturating, Wrapping};
     use CheckedArithOp::{Add, Sub, Mul, Div, Rem, Shl, Shr};
     use IntKind::{I8, I32, I128, U8, U32, U128};
@@ -748,6 +844,76 @@ mod tests {
     }
 
     #[test]
+    fn panic_effect_witness_includes_the_failed_bound() -> fmt::Result {
+        let Err(witness) = prove_no_overflow(Add, U32, IntInterval::full(U32), u(1, 1)) else {
+            panic!("expected an unproved addition");
+        };
+        let mut expected = Expected("lhs in 0..=u32::MAX, rhs in 1..=1 -> sum may overflow u32::MAX: unproved arithmetic adds / {panic}; prove bounds via IntPatTy, use .checked_* / .wrapping_* / .saturating_*, or declare / {panic}");
+        write!(&mut expected, "{}", witness.panic_effect_witness())?;
+        assert!(expected.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn only_default_addition_checks_trap_and_require_panic() -> Result<(), OverflowWitness> {
+        let (proof, _) = prove_no_overflow(Add, U32, u(0, 100), u(1, 10))?;
+        for (entry, traps) in [
+            (CheckedArithEntry::checked_by_default(0, Add, U32), true),
+            (Some(CheckedArithEntry::proven(proof)), false),
+            (CheckedArithEntry::explicit(0, Add, U32, Wrapping), false),
+            (CheckedArithEntry::explicit(0, Add, U32, Saturating), false),
+            (CheckedArithEntry::explicit(0, Add, U32, Checked), false),
+        ] {
+            let Some(entry) = entry else { panic!("expected a valid u32 addition") };
+            assert_eq!(entry.mode().traps_for_op(Add), traps);
+            assert_eq!(entry.mode().requires_panic_for_op(Add), traps);
+            assert_eq!(entry.traps_in_all_builds(), traps);
+            assert_eq!(entry.requires_panic_effect(), traps);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_method_must_match_operation() {
+        assert_eq!(CheckedArithEntry::explicit_for_method(0, Div, U32, "wrapping_add"), None);
+        assert_eq!(CheckedArithEntry::explicit_for_method(0, Mul, U32, "checked_pow"), None);
+    }
+
+    #[test]
+    fn explicit_method_panic_effects() -> Result<(), &'static str> {
+        let alloc = heap().alloc();
+        for (name, op, traps) in [
+            ("strict_mul", Mul, true), ("strict_sub_signed", Sub, true),
+            ("overflowing_div", Div, true), ("overflowing_div_euclid", Div, true),
+            ("overflowing_rem", Rem, true), ("overflowing_rem_euclid", Rem, true),
+            ("overflowing_mul", Mul, false), ("carrying_mul", Mul, false),
+            ("carrying_add", Add, false), ("borrowing_sub", Sub, false),
+            ("wrapping_add_signed", Add, false), ("checked_sub_unsigned", Sub, false),
+            ("wrapping_div", Div, true), ("wrapping_div_euclid", Div, true),
+            ("wrapping_rem", Rem, true), ("wrapping_rem_euclid", Rem, true),
+            ("saturating_div", Div, true), ("checked_div", Div, false),
+            ("wrapping_add", Add, false), ("saturating_add", Add, false),
+            ("wrapping_shl", Shl, false), ("wrapping_shr", Shr, false),
+        ] {
+            let entry = CheckedArithEntry::explicit_for_method(0, op, U32, name).ok_or(name)?;
+            assert_eq!(is_trapping_explicit_method(name), traps, "{name}");
+            assert_eq!(entry.traps_in_all_builds(), traps, "{name}");
+            assert_eq!(entry.requires_panic_effect(), traps, "{name}");
+            with alloc = alloc {
+                let mut table = CheckedArithTable::new();
+                assert_eq!(table.try_push(entry), Ok(()));
+                assert_eq!(table.requires_panic_effect(), traps, "{name}");
+                table.drop_with(alloc);
+            }
+        }
+        for name in ["strict_mul", "strict_rem_euclid", "overflowing_mul", "carrying_add", "borrowing_sub"] {
+            assert_eq!(is_explicit_overflow_method(name), Some(Checked));
+            assert_eq!(is_trapping_explicit_method(name), name.starts_with("strict_"), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exact_witnesses() -> fmt::Result {
         for (op, kind, lhs, rhs, text) in [
             (Add, IntKind::UnsignedBits(24), u(0, 0xff_ffff), u(1, 1),
@@ -801,6 +967,8 @@ mod tests {
                      "strict_bogus", "overflowing_ilog", "strict_ilog2", "carrying_sub", "borrowing_mul",
                      "saturating_div_euclid", "checked_add_extra", "checked_ilog3"] {
             assert_eq!(is_explicit_overflow_method(name), None);
+            assert!(!is_trapping_explicit_method(name), "{name}");
+            assert_eq!(CheckedArithEntry::explicit_for_method(0, Add, U32, name), None);
         }
     }
 
@@ -833,7 +1001,13 @@ mod tests {
             for mode in [Wrapping, Saturating, Checked] {
                 let valid = mode != Saturating || matches!(op, Add | Sub | Mul | Div);
                 assert_eq!(mode.supports_op(op), valid);
-                assert_eq!(CheckedArithEntry::explicit(7, op, U32, mode).is_some(), valid);
+                let entry = CheckedArithEntry::explicit(7, op, U32, mode);
+                assert_eq!(entry.is_some(), valid);
+                if let Some(entry) = entry {
+                    let traps = mode != Checked && matches!(op, Div | Rem);
+                    assert_eq!(entry.traps_in_all_builds(), traps);
+                    assert_eq!(entry.requires_panic_effect(), traps);
+                }
             }
         }
     }
@@ -897,9 +1071,12 @@ mod tests {
         let alloc = heap().alloc();
         with alloc = alloc {
             let mut table = CheckedArithTable::new();
+            assert!(!table.requires_panic_effect());
             for entry in [row, other, revised] {
                 assert_eq!(table.try_push(entry), Ok(()));
             }
+            assert_eq!(table.entries(), &[other, revised]);
+            assert!(table.requires_panic_effect());
             assert_eq!(table.lookup(7), Some(revised));
             assert_eq!(table.lookup(2), Some(other));
             assert_eq!(table.lookup(4), None);

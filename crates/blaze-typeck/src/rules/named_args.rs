@@ -59,6 +59,11 @@ impl DropWith<Alloc<'_>> for ArgBindingPlan {
     }
 }
 
+/// Some worlds retain a wildcard key in the parameter name column.
+fn param_label(name: Option<Name>) -> Option<Name> {
+    name.filter(|&name| name != Name::of("_"))
+}
+
 /// Bind explicit arguments after removing the receiver and ambient capabilities.
 pub fn bind_named_call_args(
     params: &[Option<Name>], args: &[CallArgSpec],
@@ -67,7 +72,7 @@ pub fn bind_named_call_args(
     let mut by_name = crate::zir::Guarded::new(blaze_hash::cap::Map::<Name, usize>::new(), alloc);
     if args.iter().any(|arg| arg.label.is_some()) {
         for (slot, &name) in params.iter().enumerate() {
-            if let Some(name) = name {
+            if let Some(name) = param_label(name) {
                 let previous = by_name.value_mut().try_insert(name, slot).map_err(|r| ArgBindingError::Alloc(r.why))?;
                 if previous.is_some() {
                     return Err(DuplicateLabel(name));
@@ -98,7 +103,7 @@ pub fn bind_named_call_args(
             .map_err(|r| ArgBindingError::Alloc(r.why))?;
     }
     if let Some(index) = inverse.iter().position(|&i| i == usize::MAX) {
-        return Err(params.get(index).copied().flatten().map_or(ArityMismatch, MissingRequiredParam));
+        return Err(params.get(index).copied().and_then(param_label).map_or(ArityMismatch, MissingRequiredParam));
     }
     Ok(ArgBindingPlan {
         source_order: LinearGuard::dismiss(slots),
@@ -123,7 +128,7 @@ impl NamedArgFix {
                 write!(f, "{}: ", self.0)
             }
         }
-        (Name::of(spelling) == self.name).then_some(Insertion(spelling))
+        (Name::of(parameter_text(spelling)) == self.name).then_some(Insertion(spelling))
     }
 }
 
@@ -134,22 +139,58 @@ pub struct AdjacentSameTypeRun {
     pub end_param_exclusive: usize,
 }
 
+/// Ordered pairs whose conventional roles permit a two-slot positional run.
+pub const CANONICAL_SYMMETRIC_PAIRS: [(Name, Name); 9] = [
+    (Name::of("a"), Name::of("b")),
+    (Name::of("lhs"), Name::of("rhs")),
+    (Name::of("left"), Name::of("right")),
+    (Name::of("x"), Name::of("y")),
+    (Name::of("lo"), Name::of("hi")),
+    (Name::of("min"), Name::of("max")),
+    (Name::of("first"), Name::of("second")),
+    (Name::of("p"), Name::of("q")),
+    (Name::of("u"), Name::of("v")),
+];
+
+pub fn is_canonical_symmetric_pair(first: Name, second: Name) -> bool {
+    CANONICAL_SYMMETRIC_PAIRS.contains(&(first, second))
+}
+
+pub(crate) fn parameter_text(spelling: &str) -> &str {
+    spelling.strip_prefix("r#").unwrap_or(spelling)
+}
+
+pub fn is_positional_opt_out_name(name: &str) -> bool {
+    parameter_text(name).starts_with('_')
+}
+
 /// Only the positional prefix is in canonical parameter order. Unresolved
-/// inputs interrupt runs, and names never determine diagnostic eligibility.
+/// inputs and explicit opt-outs interrupt runs. A named suffix cannot turn
+/// the first two slots of a longer run into a symmetric pair.
 fn positional_runs<'s>(
-    types: &'s [Option<Ty>], args: &[CallArgSpec],
+    types: &'s [Option<Ty>], params: &'s [Option<Name>], opt_outs: &'s [bool], args: &[CallArgSpec],
 ) -> impl Iterator<Item = AdjacentSameTypeRun> + 's {
     let positional = args.iter().take_while(|arg| arg.label.is_none()).count().min(types.len());
+    let eligible_type = move |i: usize| {
+        if opt_outs.get(i) == Some(&true) || params.get(i) == Some(&Some(Name::of("_"))) {
+            None
+        } else {
+            types.get(i).copied().flatten()
+        }
+    };
     let mut start = 0;
     core::iter::from_fn(move || {
         while start < positional {
             let first = start;
             start += 1;
-            if let Some(&Some(ty)) = types.get(first) {
-                while start < positional && types.get(start) == Some(&Some(ty)) {
+            if let Some(ty) = eligible_type(first) {
+                while start < positional && eligible_type(start) == Some(ty) {
                     start += 1;
                 }
-                if start - first >= 2 {
+                let pair = start - first == 2 && eligible_type(start) != Some(ty)
+                    && matches!((params.get(first), params.get(first + 1)),
+                        (Some(&Some(a)), Some(&Some(b))) if is_canonical_symmetric_pair(a, b));
+                if start - first >= 2 && !pair {
                     return Some(AdjacentSameTypeRun { start_param: first, end_param_exclusive: start });
                 }
             }
@@ -165,7 +206,15 @@ pub fn check_adjacent_same_type_positional<'s>(
     types: &'s [Option<Ty>], params: &'s [Option<Name>], args: &'s [CallArgSpec],
 ) -> Result<impl Iterator<Item = (AdjacentSameTypeRun, NamedArgFix)> + 's, AllocFailure>
 using alloc: Alloc<'_> {
-    let mut runs = positional_runs(types, args).peekable();
+    check_adjacent_same_type_positional_with_opt_outs(types, params, &[], args)
+}
+
+/// As above, with explicit positional opt-outs aligned to the parameter slots.
+pub fn check_adjacent_same_type_positional_with_opt_outs<'s>(
+    types: &'s [Option<Ty>], params: &'s [Option<Name>], opt_outs: &'s [bool], args: &'s [CallArgSpec],
+) -> Result<impl Iterator<Item = (AdjacentSameTypeRun, NamedArgFix)> + 's, AllocFailure>
+using alloc: Alloc<'_> {
+    let mut runs = positional_runs(types, params, opt_outs, args).peekable();
     let mut current = runs.next().filter(|run| {
         // Macro expansion can map several arguments to one insertion point.
         // Check the unedited prefix and any existing labels as well.
@@ -176,7 +225,7 @@ using alloc: Alloc<'_> {
                 return false;
             }
             previous = Some(start);
-            i < run.start_param || arg.label.is_some() || params.get(i).is_some_and(Option::is_some)
+            i < run.start_param || arg.label.is_some() || params.get(i).copied().and_then(param_label).is_some()
         })
     });
     if let Some(first) = current {
@@ -184,7 +233,7 @@ using alloc: Alloc<'_> {
         post_fix_specs.try_extend_from_slice(args)?;
         for (index, spec) in post_fix_specs.iter_mut().enumerate().skip(first.start_param) {
             if spec.label.is_none() {
-                spec.label = params.get(index).copied().flatten();
+                spec.label = params.get(index).copied().and_then(param_label);
             }
         }
         match bind_named_call_args(params, &post_fix_specs) {
@@ -201,7 +250,7 @@ using alloc: Alloc<'_> {
         if runs.peek().is_some_and(|run| run.start_param == slot) {
             current = runs.next();
         }
-        let name = (*params.get(slot)?)?;
+        let name = param_label(*params.get(slot)?)?;
         slot += 1;
         Some((current?, NamedArgFix { expr, span_start, name }))
     }))
@@ -330,6 +379,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             // never suppress a diagnostic on the declared fixed parameters.
             let params = self.reads.fn_param_names(site.callee)?
                 .and_then(|names| names.get(offset..offset + fixed)).unwrap_or(&[]);
+            let opt_outs = self.reads.fn_param_positional_opt_out(site.callee)?
+                .and_then(|flags| flags.get(offset..)).unwrap_or(&[]);
             let mut types = crate::scratch_vec(self.alloc);
             let mut specs = crate::scratch_vec(self.alloc);
             let mut previous_end = 0;
@@ -356,7 +407,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     specs.try_push(spec).map_err(|r| table_alloc(r.why))?;
                 }
             }
-            for run in positional_runs(&types, &specs) {
+            for run in positional_runs(&types, params, opt_outs, &specs) {
                 let bad = CheckError::Malformed(Malformed::Expr(site.call));
                 let ty = types.get(run.start_param).copied().flatten().ok_or(bad)?;
                 let expr = specs.get(run.start_param).ok_or(bad)?.expr;
@@ -367,7 +418,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 self.diag(DiagCode::AdjacentSameTypePositionalArgs, At::Expr(expr), about);
             }
             let edits = with alloc = self.alloc {
-                check_adjacent_same_type_positional(&types, params, &specs)
+                check_adjacent_same_type_positional_with_opt_outs(&types, params, opt_outs, &specs)
             }.map_err(table_alloc)?;
             // Expanded calls can share offsets. Invalidate both batches and
             // keep recording offsets so later collisions also suppress edits.
@@ -400,12 +451,142 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ArgBindingError, ArgSlotMapping, CallArgSpec, CheckError, DiagCode, DropWith,
+        ExprId, LinearGuard, Malformed, Name, NamedArgFix, bind_named_call_args,
+    };
     use crate::body::IntSuffix;
     use crate::fixture::{Bb, Fx};
     use crate::ids::{Edition, UintTy};
     use crate::portable::PNode;
-    use crate::world::Needs;
+    use crate::world::{Needs, Question, Reads};
+
+    fn positional_call<const N: usize>(
+        names: [Option<&str>; N], diagnostics: usize, fixes: usize,
+    ) -> Result<(), CheckError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let u = fx.usize();
+        let unit = fx.unit();
+        let f = fx.func("f", 0, &[u; N], unit, [].into());
+        if names.contains(&Some("_")) {
+            // Legacy worlds can supply the wildcard key without the flag column.
+            fx.set_param_names(f, &names.map(|name| name.map(Name::of)));
+        } else {
+            fx.set_param_name_texts(f, &names);
+        }
+        let owner = fx.func("caller", 0, &[], unit, [].into());
+        fx.finish();
+        let mut body = Bb::new();
+        body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let callee = body.path(&["f"]);
+        let args = names.map(|_| body.int(Some(IntSuffix::Uint(UintTy::Usize))));
+        let root = body.call(callee, &args);
+        let mut cx = crate::InferCtx::analysis_in(alloc);
+        let (out, report) = crate::check_with_named_args(
+            &body.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), &[], alloc,
+        )?;
+        let report = LinearGuard::new(report, |v| v.drop_with(alloc));
+        let crate::Outcome::Done(result) = out else {
+            return Err(CheckError::Malformed(Malformed::HoleInAnswer));
+        };
+        assert_eq!(result.diags.len(), diagnostics, "{names:?} {:?}", result.diags);
+        assert!(result.diags.iter().all(|d| d.code == DiagCode::AdjacentSameTypePositionalArgs));
+        assert_eq!(report.fixes.len(), fixes, "{names:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_identifier_opt_out_uses_the_binding_name() {
+        assert!(super::is_positional_opt_out_name("r#_offset"));
+        assert!(!super::is_positional_opt_out_name("r#offset"));
+    }
+
+    #[test]
+    fn positional_exemptions_apply_only_to_complete_pairs_and_opted_out_slots() -> Result<(), CheckError> {
+        for pair in [
+            ["a", "b"], ["lhs", "rhs"], ["left", "right"], ["x", "y"], ["lo", "hi"],
+            ["min", "max"], ["first", "second"], ["p", "q"], ["u", "v"],
+            ["_offset", "_len"], ["_", "len"], ["offset", "_len"], ["r#_offset", "len"],
+            ["r#x", "y"],
+        ] {
+            positional_call(pair.map(Some), 0, 0)?;
+        }
+        positional_call(["offset", "_gap", "len"].map(Some), 0, 0)?;
+        positional_call(["_pad", "offset", "len"].map(Some), 1, 2)?;
+        for pair in [
+            ["offset", "len"], ["src", "dst"], ["start", "end"], ["width", "height"],
+            ["row", "col"], ["key", "val"], ["from", "to"], ["old", "new"], ["b", "a"],
+        ] {
+            positional_call(pair.map(Some), 1, 2)?;
+        }
+        positional_call([None, None], 1, 0)?;
+        positional_call(["a", "b", "c"].map(Some), 1, 3)?;
+        positional_call(["x", "y", "z"].map(Some), 1, 3)?;
+        positional_call(["src", "dst", "off", "len"].map(Some), 1, 4)
+    }
+
+    #[test]
+    fn raw_label_insertion_preserves_the_source_spelling() {
+        let fix = NamedArgFix { expr: ExprId(1), span_start: 1, name: Name::of("type") };
+        let rendered = fix.insertion("r#type").map(|edit| std::format!("{edit}"));
+        assert_eq!(rendered.as_deref(), Some("r#type: "));
+        assert!(fix.insertion("r#other").is_none());
+    }
+
+    #[test]
+    fn replacing_parameter_names_clears_positional_opt_outs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let unit = fx.unit();
+        let item = fx.func("f", 0, &[unit, unit], unit, [].into());
+        fx.set_param_name_texts(item, &[Some("r#_offset"), Some("len")]);
+        fx.finish();
+        {
+            let mut reads = Reads::new_in(&fx, alloc);
+            assert_eq!(reads.fn_param_positional_opt_out(item), Ok(Some([true, false].as_slice())));
+        }
+        fx.set_param_names(item, &[Some(Name::of("offset")), Some(Name::of("len"))]);
+        let mut reads = Reads::new_in(&fx, alloc);
+        assert_eq!(reads.fn_param_positional_opt_out(item), Ok(None));
+    }
+
+    #[test]
+    fn changing_only_a_positional_flag_invalidates_the_signature_digest() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let unit = fx.unit();
+        let item = fx.func("f", 0, &[unit, unit], unit, [].into());
+        fx.set_param_name_texts(item, &[Some("offset"), Some("len")]);
+        fx.finish();
+        let digest = |world: &Fx| {
+            let mut reads = Reads::new_in(world, alloc);
+            assert!(matches!(reads.fn_sig(item), Ok(Some(_))));
+            let (kept, _) = reads.finish(alloc);
+            kept.hash_of(&Question::FnSig(item))
+        };
+        let original = digest(&fx);
+        assert!(original.is_some());
+        fx.set_param_positional_opt_out(item, &[true, false]);
+        assert_ne!(digest(&fx), original);
+    }
+
+    #[test]
+    fn wildcard_slots_bind_only_positionally() -> Result<(), ArgBindingError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let wildcard = Name::of("_");
+        let len = Name::of("len");
+        let params = [Some(wildcard), Some(wildcard), Some(len)];
+        let first = CallArgSpec { expr: ExprId(1), label: None, span_start: Some(1) };
+        let second = CallArgSpec { expr: ExprId(2), label: None, span_start: Some(2) };
+        let last = CallArgSpec { expr: ExprId(3), label: Some(len), span_start: Some(3) };
+        let plan = with alloc = alloc { bind_named_call_args(&params, &[first, second, last]) }?;
+        plan.drop_with(alloc);
+        let labeled = CallArgSpec { label: Some(wildcard), ..second };
+        let result = with alloc = alloc { bind_named_call_args(&params, &[first, labeled, last]) };
+        assert_eq!(result.map(|plan| plan.drop_with(alloc)), Err(ArgBindingError::UnknownLabel(wildcard)));
+        Ok(())
+    }
 
     #[test]
     fn labels_bind_once_and_keep_source_order() -> Result<(), ArgBindingError> {
@@ -560,6 +741,7 @@ mod tests {
         for (names, missing_span) in [
             ([None, None, flag_name], false),
             ([offset, len, None], false),
+            ([offset, len, Some(Name::of("_"))], false),
             ([offset, offset, flag_name], false),
             ([offset, len, flag_name], true),
         ] {

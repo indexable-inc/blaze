@@ -1,4 +1,4 @@
-//! Effect rows on settled calls. A signature's single tail ranges over the
+//! Effect rows on intrinsic operations and settled calls. A signature's single tail ranges over the
 //! union of its callbacks, including any variables they forward.
 
 use blaze_own::{Alloc, blaze_int::idx, cap::Vec};
@@ -130,7 +130,7 @@ pub fn decode_zir_effect_row(
 struct Node {
     row: EffectRowSet,
     first: Option<usize>,
-    charge_at: Option<crate::ExprId>,
+    charge_at: Option<(crate::ExprId, bool)>,
 }
 
 const TABLE_LIMIT: CheckError = CheckError::Limit(Limit::Table);
@@ -201,12 +201,22 @@ impl FreshVars {
 impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     fn invocation_row(
         &mut self, item: crate::ItemKey, fresh: &mut FreshVars, allowed: EffectRowSet,
+        ranked: bool, default: EffectRow,
     ) -> Result<EffectRow, Stop> {
-        let row = self.reads.fn_effect_row(item)?.unwrap_or(EffectRow::PURE);
-        if item == self.body.owner {
+        let row = self.reads.fn_effect_row(item)?.unwrap_or(default);
+        if item != self.body.owner {
+            return Ok(fresh.freshen_callee_row(row, allowed)?);
+        }
+        // Only direct calls outside closures participate in the descent proof.
+        // Keep the owner's tail when charging an unranked recursive invocation.
+        if ranked {
             return Ok(row);
         }
-        Ok(fresh.freshen_callee_row(row, allowed)?)
+        let base = row.base().union(EffectSet::DIVERGE);
+        Ok(match row {
+            EffectRow::Concrete(_) => EffectRow::concrete(base),
+            EffectRow::Poly { var, .. } => EffectRow::poly(base, var),
+        })
     }
 
     fn callable_bounds(&mut self, owner: crate::ItemKey, param: u32) -> Result<bool, Stop> {
@@ -290,31 +300,68 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         Ok(Some(EffectRow::concrete(effects)))
     }
 
-    fn require_effects(&mut self, call: crate::ExprId, required: EffectRowSet, allowed: EffectRowSet) {
+    fn require_effects(
+        &mut self, call: crate::ExprId, required: EffectRowSet, allowed: EffectRowSet, arithmetic: bool,
+    ) {
         if let Err(violation) = subset(required, allowed) {
             let missing = violation.required.base().difference(violation.allowed.base());
-            let about = match missing.first().and_then(|i| EffectSet::WORDS.get(i)) {
-                Some(&(word, _bit)) => About::name(crate::Name::of(word)),
-                None => About::Rule {
+            let about = if arithmetic && missing.contains(EffectSet::PANIC) {
+                About::Rule {
+                    rule: "checked-arith-panic",
+                    says: blaze_air::checked_arith::UNPROVED_ARITH_PANIC_WITNESS,
+                }
+            } else if let Some(&(word, _bit)) = missing.first().and_then(|i| EffectSet::WORDS.get(i)) {
+                About::name(crate::Name::of(word))
+            } else {
+                About::Rule {
                     rule: "effect-row",
                     says: "the caller must allow the required effect variable",
-                },
+                }
             };
             self.diag(DiagCode::EffectRowViolation, At::Expr(call), about);
         }
     }
 
-    pub(crate) fn check_effect_rows(&mut self) -> Result<(), Stop> {
+    // Seed latent effects before propagating calls and checking pointer coercions.
+    fn intrinsic_effect(
+        &mut self, expr: crate::ExprId, effect: EffectSet, allowed: EffectRowSet,
+        count: usize, nodes: &mut [Node],
+    ) -> Result<(), Stop> {
+        let required = EffectRowSet::concrete(effect);
+        if let Some(closure) = *self.expr_closures.get(expr.ix()).ok_or(TABLE_LIMIT)? {
+            let index = self.closure_effect_node(closure, count)?;
+            let node = nodes.get_mut(index).ok_or(TABLE_LIMIT)?;
+            node.row = node.row.union(required).map_err(|_| TABLE_LIMIT)?;
+        } else {
+            self.require_effects(expr, required, allowed, effect == EffectSet::PANIC);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_effect_rows(&mut self, descent: &[super::checked_arith::StrictDecrease]) -> Result<(), Stop> {
+        use crate::columns::AdjustKind;
+        use crate::expr_buckets::ExprArchetype;
         let direct = self.call_sites.len();
         let count = direct.checked_add(self.indirect_calls.len()).ok_or(TABLE_LIMIT)?;
-        if count == 0 {
+        // Only implicit operators have witnesses before the direct-call pass.
+        let trapping = self.arith_policy != crate::CheckedArithPolicy::DenyUnproved
+            && !self.arith_report.witnesses.is_empty();
+        let loops = self.expr_buckets.has(ExprArchetype::Loop);
+        if count == 0 && !trapping && !loops && !self.adjust.column::<1>().contains(&AdjustKind::ReifyFnPointer) {
             return Ok(());
         }
         let owner_row = self.reads.fn_effect_row(self.body.owner)?;
         let allowed = match owner_row {
             Some(row) => EffectRowSet::from_row(row),
             None if self.reads.tracks_effect_rows() => EffectRowSet::PURE,
-            None => return Ok(()),
+            None => {
+                // Arithmetic reports still include explicit traps without effect tracking.
+                for i in 0..direct {
+                    let site = *self.call_sites.get(i).ok_or(TABLE_LIMIT)?;
+                    self.is_trapping_integer_call(site)?;
+                }
+                return Ok(());
+            }
         };
         let mut fresh = FreshVars::default();
         let alloc = self.alloc;
@@ -328,9 +375,25 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             with alloc = alloc { nodes.try_resize(len, Node { row: EffectRowSet::PURE, first: None, charge_at: None }) }
                 .map_err(table_alloc)?;
         }
+        if trapping {
+            for i in 0..self.arith_report.witnesses.len() {
+                let expr = self.arith_report.witnesses.get(i).ok_or(TABLE_LIMIT)?.0;
+                self.intrinsic_effect(expr, EffectSet::PANIC, allowed, count, &mut nodes)?;
+            }
+        }
+        if loops {
+            let mut unbounded = crate::scratch_vec(alloc);
+            self.collect_unbounded_loops(&mut unbounded)?;
+            for &expr in unbounded.iter() {
+                self.intrinsic_effect(expr, EffectSet::DIVERGE, allowed, count, &mut nodes)?;
+            }
+        }
+        let ranked = self.recursion_decreases(descent)?;
         for i in 0..count {
-            let (call, enclosing, row) = if let Some(&site) = self.call_sites.get(i) {
-                let callee = self.invocation_row(site.callee, &mut fresh, allowed)?;
+            let (call, enclosing, row, arithmetic) = if let Some(&site) = self.call_sites.get(i) {
+                let callee = self.invocation_row(
+                    site.callee, &mut fresh, allowed, ranked && site.enclosing_closure.is_none(), EffectRow::PURE,
+                )?;
                 callbacks.clear();
                 if let EffectRow::Poly { .. } = callee {
                     // The receiver occupies signature slot zero but has no
@@ -376,7 +439,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         }
                         for ty in raw_callback.then_some(raw).into_iter().chain(adjusted) {
                             let row = if let TyView::FnDef(item, _) = self.view(ty) {
-                                self.invocation_row(item, &mut fresh, allowed)?
+                                self.invocation_row(item, &mut fresh, allowed, false, EffectRow::PURE)?
                             } else if let Some(row) = self.indirect_row(ty, count, i, &mut nodes, &mut edges)? {
                                 row
                             } else {
@@ -387,8 +450,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     }
                 }
                 let subst = unify_callback_row_vars(callee, &callbacks).map_err(|_| TABLE_LIMIT)?;
-                let row = instantiate_effect_row(callee, subst).map_err(|_| TABLE_LIMIT)?;
-                (site.call, site.enclosing_closure, row)
+                let mut row = instantiate_effect_row(callee, subst).map_err(|_| TABLE_LIMIT)?;
+                let arithmetic = self.is_trapping_integer_call(site)?;
+                if arithmetic {
+                    row = row.union(EffectSet::PANIC.into()).map_err(|_| TABLE_LIMIT)?;
+                }
+                (site.call, site.enclosing_closure, row, arithmetic)
             } else {
                 let &IndirectCall { call, enclosing_closure, receiver, method } =
                     self.indirect_calls.get(i - direct).ok_or(TABLE_LIMIT)?;
@@ -396,7 +463,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     let ty = if self.is_err(ty) { self.checked_expr_ty(expr)? } else { ty };
                     let ty = self.peel_refs_resolved(ty)?;
                     if let TyView::FnDef(item, _) = self.view(ty) {
-                        Some(self.invocation_row(item, &mut fresh, allowed)?)
+                        Some(self.invocation_row(item, &mut fresh, allowed, false, EffectRow::PURE)?)
                     } else {
                         self.indirect_row(ty, count, i, &mut nodes, &mut edges)?
                     }
@@ -406,23 +473,21 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 let row = if let Some(row) = inferred {
                     row
                 } else if let Some(item) = method {
-                    let declared = self.reads.fn_effect_row(item)?
-                        .unwrap_or(EffectRow::concrete(EffectSet::HOST_ALL));
-                    if item == self.body.owner { declared } else { fresh.freshen_callee_row(declared, allowed)? }
+                    self.invocation_row(item, &mut fresh, allowed, false, EffectRow::concrete(EffectSet::HOST_ALL))?
                 } else {
                     EffectRow::concrete(EffectSet::HOST_ALL)
                 };
-                (call, enclosing_closure, EffectRowSet::from_row(row))
+                (call, enclosing_closure, EffectRowSet::from_row(row), false)
             };
             if nodes.is_empty() {
-                self.require_effects(call, row, allowed);
+                self.require_effects(call, row, allowed, arithmetic);
             } else {
                 nodes.get_mut(i).ok_or(TABLE_LIMIT)?.row = row;
                 if let Some(closure) = enclosing {
                     let target = self.closure_effect_node(closure, count)?;
                     with alloc = alloc { connect(&mut nodes, &mut edges, i, target) }?;
                 } else {
-                    nodes.get_mut(i).ok_or(TABLE_LIMIT)?.charge_at = Some(call);
+                    nodes.get_mut(i).ok_or(TABLE_LIMIT)?.charge_at = Some((call, arithmetic));
                 }
             }
         }
@@ -431,12 +496,19 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         // A pointer contract applies even when the pointer is never called.
         // Only committed adjustments survive inference and branch joins.
-        if !self.closures.is_empty() {
-            for i in 0..self.adjust.len() {
-                let (&expr, &kind, &target) = self.adjust.get(i).ok_or(TABLE_LIMIT)?;
-                if kind != crate::columns::AdjustKind::ClosureFnPointer {
-                    continue;
+        for i in 0..self.adjust.len() {
+            let (&expr, &kind, &target) = self.adjust.get(i).ok_or(TABLE_LIMIT)?;
+            if kind == AdjustKind::ReifyFnPointer {
+                // Reification erases the identity needed to prove recursive descent.
+                let source = self.checked_expr_ty(expr)?;
+                if let TyView::FnDef(item, _) = self.view(source)
+                    && item == self.body.owner
+                {
+                    let ptr = self.ty.shallow_resolve(target);
+                    let allowed = self.ty.declared_fn_effects(ptr).unwrap_or(EffectSet::HOST_ALL);
+                    self.require_effects(expr, EffectSet::DIVERGE.into(), allowed.into(), false);
                 }
+            } else if kind == AdjustKind::ClosureFnPointer {
                 let (source, owner) = self.closure_pointer_source(i, expr)?;
                 if self.is_err(source) {
                     continue;
@@ -461,8 +533,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // A closure body is latent. Only an invocation or a propagating
         // higher-order call transfers its effects into the enclosing function.
         for node in nodes.iter().take(count) {
-            if let Some(call) = node.charge_at {
-                self.require_effects(call, node.row, allowed);
+            if let Some((call, arithmetic)) = node.charge_at {
+                self.require_effects(call, node.row, allowed, arithmetic);
             }
         }
         Ok(())
@@ -659,7 +731,7 @@ mod tests {
         let g = fx.func("g", 0, &[], unit, [].into());
         let row = EffectRow::poly(EffectSet::PURE, EffectVar(0));
         fx.set_effect_row(f, row);
-        fx.set_effect_row(g, row);
+        fx.set_effect_row(g, EffectRow::poly(EffectSet::DIVERGE, EffectVar(0)));
         fx.finish();
         for (name, violations) in [("f", 1), ("g", 0)] {
             let mut body = Bb::new();
@@ -896,12 +968,24 @@ mod tests {
         let owner = fx.func("owner", 0, &[], unit, [].into());
         fx.set_effect_row(read, EffectRow::concrete(EffectSet::BLOCK));
         fx.finish();
-        for budget in [EffectSet::PURE, EffectSet::BLOCK] {
+        for (required, budget) in [
+            (EffectSet::BLOCK, EffectSet::PURE), (EffectSet::BLOCK, EffectSet::BLOCK),
+            (EffectSet::PANIC, EffectSet::PURE), (EffectSet::PANIC, EffectSet::PANIC),
+        ] {
             let mut body = Bb::new();
             body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
-            let path = body.path(&["read"]);
-            let call = body.call(path, &[]);
-            let closure = body.closure(&[], call);
+            let value = if required == EffectSet::PANIC {
+                // No calls or captures. The arithmetic site alone seeds the closure.
+                let max = body.int_valued(Some(crate::IntSuffix::Uint(crate::UintTy::U32)), u128::from(u32::MAX));
+                let one = body.int_valued(None, 1);
+                let sum = body.bin(crate::BinOp::Add, max, one);
+                let discard = body.semi(sum);
+                body.block(&[discard], None)
+            } else {
+                let path = body.path(&["read"]);
+                body.call(path, &[])
+            };
+            let closure = body.closure(&[], value);
             let binding = body.bind("pointer");
             let stmt = body.let_(binding, None, closure);
             let root = body.block(&[stmt], None);
@@ -954,8 +1038,99 @@ mod tests {
         m.run()?;
         assert!(!m.call_sites.is_empty());
         assert!(m.adjust.column::<1>().contains(&crate::columns::AdjustKind::ClosureFnPointer));
-        m.check_effect_rows()?;
+        m.check_effect_rows(&[])?;
         assert!(m.diags.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn owner_pointer_cannot_erase_recursive_divergence() -> Result<(), Stop> {
+        use crate::columns::AdjustKind;
+        use crate::diag::At;
+        use crate::machine::Plant;
+        use crate::world::Reads;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        for (effects, violations) in [(EffectSet::PURE, 1), (EffectSet::DIVERGE, 0)] {
+            let mut fx = Fx::new();
+            let unit = fx.unit();
+            let owner = fx.func("f", 0, &[], unit, [].into());
+            fx.set_effect_row(owner, EffectRow::concrete(effects));
+            fx.finish();
+            let mut body = Bb::new();
+            body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+            let init = body.path(&["f"]);
+            let binding = body.bind("p");
+            let callee = body.local(binding);
+            let call = body.call(callee, &[]);
+            let mut types = InferCtx::analysis_in(alloc);
+            let tys = &mut types.terms.cx.tys;
+            let io = tys.mk_ty_list(&[blaze_ty::Ty::UNIT]);
+            let header = blaze_ty::FnHeader::RUST.with_effects(effects);
+            let ptr = crate::Ty(tys.fn_ptr(io, header).node().bits());
+            let reads = Reads::new_in(&fx, alloc);
+            let mut m = Machine::new_in(body.view(owner, call), reads, &mut types, Plant::None, alloc)?;
+            // The portable fixture header has no effect bits. Drive the typed
+            // let steps directly with the marked type for `let p: fn() / e = f; p()`.
+            m.push_coercible(init, ptr)?;
+            m.run()?;
+            m.push_pat(binding, ptr, 0)?;
+            m.run()?;
+            m.push_has_type(call, m.common.unit)?;
+            m.run()?;
+            assert!(m.adjust.column::<1>().contains(&AdjustKind::ReifyFnPointer));
+            assert_eq!(m.indirect_calls.len(), 1);
+            m.check_effect_rows(&[])?;
+            assert_eq!(m.diags.len(), violations);
+            for diag in m.diags.iter() {
+                assert_eq!(diag.code, DiagCode::EffectRowViolation);
+                assert_eq!(diag.at, At::Expr(init));
+                assert_eq!(diag.name, Some(Name::of("diverge")));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polymorphic_self_callback_requires_diverge() -> Result<(), CheckError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let unit = fx.unit();
+        let callback = fx.param(0);
+        let once = fx.tr("FnOnce", 2, [].into(), &["Output"]);
+        fx.lang(LangItem::FnOnce, once);
+        let args = fx.param(1);
+        let sup = fx.bound(once, &[callback, args]);
+        let mutable = fx.tr("FnMut", 2, [sup].into(), &[]);
+        fx.lang(LangItem::FnMut, mutable);
+        let sup = fx.bound(mutable, &[callback, args]);
+        let shared = fx.tr("Fn", 2, [sup].into(), &[]);
+        fx.lang(LangItem::Fn, shared);
+        let bound = fx.bound(shared, &[callback, unit]);
+        let output = fx.proj(once, &[callback, unit], "Output", unit);
+        let invoke = fx.func("invoke", 1, &[callback], unit, [bound, output].into());
+        fx.set_effect_row(invoke, EffectRow::poly(EffectSet::PURE, EffectVar(0)));
+        let owner = fx.func("f", 0, &[], unit, [].into());
+        let other = fx.func("other", 0, &[], unit, [].into());
+        fx.set_effect_row(owner, EffectRow::PURE);
+        fx.set_effect_row(other, EffectRow::PURE);
+        fx.finish();
+        for (name, violations) in [("f", 1), ("other", 0)] {
+            let mut body = Bb::new();
+            body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+            let callee = body.path(&["invoke"]);
+            let arg = body.path(&[name]);
+            let root = body.call(callee, &[arg]);
+            let mut types = InferCtx::analysis_in(alloc);
+            let result = check(&body.view(owner, root), &fx, &mut types, &Needs::new_in(alloc), alloc)?;
+            let Outcome::Done(checked) = result else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+            assert_eq!(checked.diags.len(), violations, "{:?}", checked.diags);
+            for diag in checked.diags.iter() {
+                assert_eq!(diag.code, DiagCode::EffectRowViolation);
+                assert_eq!(diag.node, Some(crate::Node::Expr(root)));
+                assert_eq!(diag.name, Some(Name::of("diverge")));
+            }
+        }
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use blaze_air::{
     AirBody, AirBodyBuilder, AirBodyView, AirTy, AssertKind, BinOp, Block, BlockDecl, BlockKind, BorrowKind,
     Callee, CalleeId, CastKind, ClosureKind, ConstDecl, ConstId, ConstKind, ItemId, LoanDecl,
     Local, LocalDecl, LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range,
-    RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind,
+    RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, UnOp, Unwind, Value, ref_kind,
 };
 use blaze_ids::Fingerprint;
 use blaze_own::{Alloc, LinearGuard};
@@ -45,11 +45,93 @@ const WRITER: AirTy = AirTy(18);
 const WRITER_REF: AirTy = AirTy(19);
 const WRITER_PTR: AirTy = AirTy(20);
 const MEMO_FN: AirTy = AirTy(21);
+const ITER: AirTy = AirTy(22);
+const ITER_REF: AirTy = AirTy(23);
+const OPTION: AirTy = AirTy(24);
+const BOXED_CELL: AirTy = AirTy(25);
 const SUB_ROOTS: u32 = 1024;
 
+const ASCENDING: u128 = 0xa0;
+const CHECKED_ASCENT: u128 = 0xa1;
+const DESCENDING: u128 = 0xa2;
+const HALVING: u128 = 0xa3;
+const STATIONARY: u128 = 0xa4;
+const SKIPPED_STEP: u128 = 0xa5;
+const WRONG_DIRECTION: u128 = 0xa6;
+const WRAPPING: u128 = 0xa7;
+const CHECKED_WRAP: u128 = 0xa8;
+const SPIN: u128 = 0xa9;
+const NESTED: u128 = 0xaa;
+const INNER_SPIN: u128 = 0xab;
+const SHRINK: u128 = 0xac;
+const ITERATE: u128 = 0xad;
+const RESET_ITER: u128 = 0xae;
+const IRREDUCIBLE: u128 = 0xaf;
+const NEXT: u128 = 0xb0;
+const RECUR: u128 = 0xb1;
+const SHARED_NEXT: u128 = 0xb2;
+const CHECKED_RECUR: u128 = 0xb3;
+const TRAPPING_RECUR: u128 = 0xb4;
+const DECREASES: u128 = 0xb5;
+const CERTIFIED_CALL: u128 = 0xb6;
+const EVEN: u128 = 0xb7;
+const ODD: u128 = 0xb8;
+const FIRST: u128 = 0xb9;
+const SECOND: u128 = 0xba;
+const UNGUARDED: u128 = 0xbb;
+const TWICE: u128 = 0xbc;
+const ALIASED: u128 = 0xbd;
+const NOT_NEXT: u128 = 0xbe;
+const TWO_LATCHES: u128 = 0xbf;
+const RESET: u128 = 0xc0;
+const MEASURED_LOOP: u128 = 0xc1;
+const OWNED_NEXT: u128 = 0xc2;
+const WHOLE_SLICE: u128 = 0xc3;
+const SLICE_TAIL: u128 = 0xc4;
+const ALTERNATING: u128 = 0xc5;
+const LOCAL_LEFT: u128 = 0xc6;
+const LOCAL_RIGHT: u128 = 0xc7;
+const SHARED_LEFT: u128 = 0xc8;
+const SHARED_RIGHT: u128 = 0xc9;
+const MISMATCH_LEFT: u128 = 0xca;
+const MISMATCH_RIGHT: u128 = 0xcb;
+const RAW_TAIL: u128 = 0xcc;
+const TRIM_END: u128 = 0xcd;
+const ABSOLUTE_END: u128 = 0xce;
+const BARE_DOWNCAST: u128 = 0xcf;
+const INDIRECT_SELF: u128 = 0xd0;
+const UNRANKED_CALL: u128 = 0xd1;
+const ALIASED_ITER: u128 = 0xd2;
+const MUTATING_ITER_LOOP: u128 = 0xd3;
+const UNCERTIFIED_CALL: u128 = 0xd4;
+
+const SHRINK_TWO_WEAK: u128 = 0xd5;
+const SHRINK_TWO: u128 = 0xd6;
+const SHIFT_LOOP_31: u128 = 0xd7;
+const SHIFT_LOOP_32: u128 = 0xd8;
+const RAW_TWO_WEAK: u128 = 0xd9;
+const RAW_TWO: u128 = 0xda;
+const SHIFT_RECUR_31: u128 = 0xdb;
+const SHIFT_RECUR_32: u128 = 0xdc;
+const COMMON_SECOND: u128 = 0xdd;
+const INTRINSIC_SELF: u128 = 0xde;
+const CHECKED_SHRINK_TWO: u128 = 0xdf;
+const PATTERN_LOOP_1: u128 = 0xe0;
+const PATTERN_LOOP_32: u128 = 0xe1;
+const PATTERN_RECUR_1: u128 = 0xe2;
+const PATTERN_RECUR_32: u128 = 0xe3;
+
 const KEYS: &[u128] = &[
-    0x03, 0x04, 0x05, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50,
+    0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21,
+    0x30, 0x31, 0x40, 0x50,
     0x51, 0x60, 0x61, 0x68, 0x72, 0x99,
+    NEXT, RECUR, SHARED_NEXT, CHECKED_RECUR, TRAPPING_RECUR, DECREASES, CERTIFIED_CALL,
+    EVEN, ODD, FIRST, SECOND, UNGUARDED, NOT_NEXT,
+    OWNED_NEXT, WHOLE_SLICE, SLICE_TAIL, ALTERNATING, LOCAL_LEFT, LOCAL_RIGHT,
+    SHARED_LEFT, SHARED_RIGHT, MISMATCH_LEFT, MISMATCH_RIGHT,
+    RAW_TAIL, TRIM_END, ABSOLUTE_END, BARE_DOWNCAST, INDIRECT_SELF, UNRANKED_CALL,
+    UNCERTIFIED_CALL, RAW_TWO_WEAK, RAW_TWO, SHIFT_RECUR_31, SHIFT_RECUR_32,
+    COMMON_SECOND, INTRINSIC_SELF, PATTERN_RECUR_1, PATTERN_RECUR_32,
 ];
 
 /// The world: bodies by key, statics, foreign functions, and callable bounds.
@@ -75,7 +157,12 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
     let mut tys = PortableTys::new();
     for ty in [
         PortableTy::Unit,
-        if matches!(inst, 0x83 | 0x8e | 0x8f) { PortableTy::I32 } else { PortableTy::U32 },
+        match inst {
+            0x83 | 0x8e | 0x8f => PortableTy::I32,
+            SHIFT_LOOP_31 | SHIFT_LOOP_32 | SHIFT_RECUR_31 | SHIFT_RECUR_32
+            | PATTERN_LOOP_1 | PATTERN_LOOP_32 | PATTERN_RECUR_1 | PATTERN_RECUR_32 => PortableTy::Usize,
+            _ => PortableTy::U32,
+        },
         PortableTy::Adt { item: item(0x03), args: Range::EMPTY },
         PortableTy::SharedRef(CELL),
         PortableTy::RawConst(CELL),
@@ -96,16 +183,20 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
         PortableTy::MutRef(WRITER),
         PortableTy::RawMut(WRITER),
         PortableTy::FnDef { item: item(0x40), args: Range::EMPTY },
+        PortableTy::Adt { item: item(0x06), args: Range::EMPTY },
+        PortableTy::MutRef(ITER),
+        PortableTy::Adt { item: item(0x07), args: Range::EMPTY },
+        PortableTy::Adt { item: item(0x08), args: Range::EMPTY },
     ] {
         tys.push(ty);
     }
     let mut f = Fixture { body: AirBodyBuilder::new(tys), block_start: 0 };
     for &key in KEYS {
         let kind = match key {
-            0x03 | 0x04 | 0x05 => ref_kind::ADT,
+            0x03..=0x08 => ref_kind::ADT,
             0x20 | 0x21 => ref_kind::STATIC,
             0x30 | 0x31 => ref_kind::CLOSURE_OWNER,
-            0x60 => ref_kind::INTRINSIC,
+            0x60 | INTRINSIC_SELF => ref_kind::INTRINSIC,
             _ => ref_kind::FN,
         };
         f.body.refs.push(RefEntry::new(Fingerprint(key), Range::EMPTY, 0, kind, 0));
@@ -505,9 +596,347 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             );
             f.call(0x50, &[], (2, 3));
         }
+        ASCENDING | CHECKED_ASCENT | DESCENDING | HALVING | STATIONARY | SKIPPED_STEP
+        | WRONG_DIRECTION | WRAPPING | CHECKED_WRAP | TWICE | ALIASED => {
+            let i = f.local(WORD, LocalKind::Param(0));
+            let n = f.local(WORD, LocalKind::Param(1));
+            let skip = f.local(BOOL, LocalKind::Param(2));
+            let (cmp, bound) = match inst {
+                CHECKED_ASCENT => (BinOp::Lt, f.word(100)),
+                DESCENDING => (BinOp::Gt, f.word(0)),
+                HALVING => (BinOp::Ne, f.word(0)),
+                WRAPPING | CHECKED_WRAP => (BinOp::Le, Operand::Copy(n)),
+                _ => (BinOp::Lt, Operand::Copy(n)),
+            };
+            let checked = matches!(inst, CHECKED_ASCENT | CHECKED_WRAP);
+            let exit = if checked || inst == SKIPPED_STEP { Block(3) } else { Block(2) };
+            f.branch(i, cmp, bound, exit, Block(1));
+            if inst == SKIPPED_STEP {
+                f.switch(Operand::Copy(skip), Block(2), Block(0));
+            }
+            if inst == ALIASED {
+                let ptr = f.local(MUT_WORD_PTR, LocalKind::Temp(0));
+                f.assign(ptr, Value::RawAddress { place: i, mutable: true }, (2, 3));
+            }
+            if checked {
+                let result = f.checked(i, BinOp::Add, 2);
+                f.assign(i, Value::Use(result), (4, 5));
+            } else if inst != STATIONARY {
+                let op = match inst {
+                    DESCENDING | WRONG_DIRECTION => BinOp::Sub,
+                    HALVING => BinOp::Shr,
+                    _ => BinOp::Add,
+                };
+                let rhs = f.word(if inst == WRAPPING { 2 } else { 1 });
+                f.assign(i, Value::Binary { op, lhs: Operand::Copy(i), rhs }, (4, 5));
+                if inst == TWICE {
+                    f.assign(i, Value::Binary { op, lhs: Operand::Copy(i), rhs }, (5, 6));
+                }
+            }
+            f.stmt(StmtKind::Goto(Block(0)), (5, 6));
+        }
+        TWO_LATCHES | RESET => {
+            let n = f.local(WORD, LocalKind::Param(0));
+            let choose = f.local(BOOL, LocalKind::Param(1));
+            let positive = f.local(BOOL, LocalKind::Temp(0));
+            let copy = f.local(BOOL, LocalKind::Temp(1));
+            let exit = f.local(BOOL, LocalKind::Temp(2));
+            let zero = f.word(0);
+            f.assign(positive, Value::Binary {
+                op: BinOp::Lt, lhs: zero, rhs: Operand::Copy(n),
+            }, (0, 1));
+            f.assign(copy, Value::Use(Operand::Copy(positive)), (1, 2));
+            f.assign(exit, Value::Unary { op: UnOp::Not, operand: Operand::Copy(copy) }, (2, 3));
+            f.switch(Operand::Copy(exit), Block(1), Block(4));
+            f.switch(Operand::Copy(choose), Block(2), Block(3));
+            for op in [BinOp::Sub, BinOp::Div] {
+                let rhs = f.word(if op == BinOp::Div { 2 } else { 1 });
+                f.assign(n, Value::Binary { op, lhs: Operand::Copy(n), rhs }, (3, 4));
+                if inst == RESET && op == BinOp::Div {
+                    f.assign(n, Value::Use(rhs), (4, 5));
+                }
+                f.stmt(StmtKind::Goto(Block(0)), (5, 6));
+            }
+        }
+        MEASURED_LOOP => {
+            let n = f.local(WORD, LocalKind::Param(0));
+            let zero = f.word(0);
+            f.branch(n, BinOp::Gt, zero, Block(2), Block(1));
+            f.assign(n, Value::Use(zero), (2, 3));
+            f.stmt(StmtKind::Goto(Block(0)), (3, 4));
+        }
+        SPIN => f.stmt(StmtKind::Goto(Block(0)), (0, 1)),
+        IRREDUCIBLE => {
+            let choose = f.local(BOOL, LocalKind::Param(0));
+            f.switch(Operand::Copy(choose), Block(1), Block(2));
+            f.stmt(StmtKind::Goto(Block(2)), (1, 2));
+            f.stmt(StmtKind::Goto(Block(1)), (2, 3));
+        }
+        NESTED | INNER_SPIN => {
+            let i = f.local(WORD, LocalKind::Param(0));
+            let n = f.local(WORD, LocalKind::Param(1));
+            let j = f.local(WORD, LocalKind::Temp(0));
+            let one = f.word(1);
+            let zero = f.word(0);
+            f.branch(i, BinOp::Lt, Operand::Copy(n), Block(5), Block(1));
+            f.assign(j, Value::Use(zero), (2, 3));
+            f.stmt(StmtKind::Goto(Block(2)), (3, 4));
+            f.branch(j, BinOp::Lt, Operand::Copy(i), Block(4), Block(3));
+            if inst == NESTED {
+                f.assign(j, Value::Binary { op: BinOp::Add, lhs: Operand::Copy(j), rhs: one }, (4, 5));
+            }
+            f.stmt(StmtKind::Goto(Block(2)), (5, 6));
+            f.assign(i, Value::Binary { op: BinOp::Add, lhs: Operand::Copy(i), rhs: one }, (6, 7));
+            f.stmt(StmtKind::Goto(Block(0)), (7, 8));
+        }
+        SHIFT_LOOP_31 | SHIFT_LOOP_32 | SHIFT_RECUR_31 | SHIFT_RECUR_32
+        | PATTERN_LOOP_1 | PATTERN_LOOP_32 | PATTERN_RECUR_1 | PATTERN_RECUR_32 => {
+            let ty = if matches!(
+                inst, PATTERN_LOOP_1 | PATTERN_LOOP_32 | PATTERN_RECUR_1 | PATTERN_RECUR_32
+            ) {
+                f.body.tys.push(PortableTy::Pattern { base: WORD, members: Range::EMPTY })
+            } else {
+                WORD
+            };
+            let n = f.local(ty, LocalKind::Param(0));
+            let zero = f.word(0);
+            f.branch(n, BinOp::Gt, zero, Block(2), Block(1));
+            let rhs = f.word(match inst {
+                PATTERN_LOOP_1 | PATTERN_RECUR_1 => 1,
+                SHIFT_LOOP_31 | SHIFT_RECUR_31 => 31,
+                _ => 32,
+            });
+            let shifted = Value::Binary { op: BinOp::Shr, lhs: Operand::Copy(n), rhs };
+            if matches!(inst, SHIFT_LOOP_31 | SHIFT_LOOP_32 | PATTERN_LOOP_1 | PATTERN_LOOP_32) {
+                f.assign(n, shifted, (2, 3));
+                f.stmt(StmtKind::Goto(Block(0)), (3, 4));
+            } else {
+                let tmp = f.local(ty, LocalKind::Temp(0));
+                f.assign(tmp, shifted, (2, 3));
+                f.call(inst, &[Operand::Copy(tmp)], (3, 4));
+            }
+        }
+        SHRINK | SHRINK_TWO_WEAK | SHRINK_TWO | CHECKED_SHRINK_TWO => {
+            let slice = f.body.tys.push(PortableTy::Slice(WORD));
+            let shared = f.body.tys.push(PortableTy::SharedRef(slice));
+            let rem = f.local(shared, LocalKind::Param(0));
+            let data = f.project(rem, Proj::Deref, slice);
+            let len = f.local(WORD, LocalKind::Temp(0));
+            let (op, bound) = if inst == SHRINK_TWO {
+                (BinOp::Ge, f.word(2))
+            } else {
+                (BinOp::Gt, f.word(0))
+            };
+            f.assign(len, Value::Len(data), (0, 1));
+            let exit = if inst == CHECKED_SHRINK_TWO { Block(3) } else { Block(2) };
+            f.branch(len, op, bound, exit, Block(1));
+            if inst == CHECKED_SHRINK_TWO {
+                let current = f.local(WORD, LocalKind::Temp(1));
+                let cond = f.local(BOOL, LocalKind::Temp(2));
+                let rhs = f.word(2);
+                f.assign(current, Value::Len(data), (2, 3));
+                f.assign(cond, Value::Binary {
+                    op: BinOp::Ge, lhs: Operand::Copy(current), rhs,
+                }, (3, 4));
+                f.stmt(StmtKind::Assert {
+                    cond: Operand::Copy(cond),
+                    expected: true,
+                    kind: AssertKind::Bounds,
+                    msg: Range::EMPTY,
+                    next: Block(2),
+                    unwind: Unwind::Unreachable,
+                }, (4, 5));
+            }
+            let to = u32::from(inst != SHRINK);
+            let tail = f.project(data, Proj::Subslice { from: 1, to, from_end: true }, slice);
+            f.borrow(rem, tail, BorrowKind::Shared);
+            f.stmt(StmtKind::Goto(Block(0)), (4, 5));
+        }
+        ITERATE | RESET_ITER | NOT_NEXT | ALIASED_ITER | MUTATING_ITER_LOOP => {
+            let iter = f.local(ITER, LocalKind::Param(0));
+            let initial = f.local(ITER, LocalKind::Param(1));
+            let shared = f.local(CONST_CELL_PTR, LocalKind::Param(2));
+            let receiver = f.local(ITER_REF, LocalKind::Temp(0));
+            let option = f.local(OPTION, LocalKind::Temp(1));
+            let tag = f.local(WORD, LocalKind::Temp(2));
+            let header = u32::from(inst == ALIASED_ITER);
+            if inst == ALIASED_ITER {
+                // A preheader address escapes the loop-local use checks.
+                let ptr_ty = f.body.tys.push(PortableTy::RawMut(ITER));
+                let ptr = f.local(ptr_ty, LocalKind::Temp(3));
+                f.assign(ptr, Value::RawAddress { place: iter, mutable: true }, (0, 1));
+                f.stmt(StmtKind::Goto(Block(header)), (0, 1));
+            }
+            f.borrow(receiver, iter, BorrowKind::Mut);
+            let callee = f.callee(if inst == NOT_NEXT { NOT_NEXT } else { NEXT });
+            let args = f.operands(&[Operand::Move(receiver)]);
+            f.stmt(StmtKind::CallPoly {
+                callee,
+                witness_args: Range::EMPTY,
+                using_args: Range::EMPTY,
+                args,
+                dest: Some(option),
+                next: Some(Block(header + 1)),
+                unwind: Unwind::Continue,
+            }, (1, 2));
+            f.assign(tag, Value::Discriminant(option), (2, 3));
+            f.switch(Operand::Copy(tag), Block(header + 3), Block(header + 2));
+            if inst == RESET_ITER {
+                f.assign(iter, Value::Use(Operand::Copy(initial)), (4, 5));
+            } else if inst == MUTATING_ITER_LOOP {
+                let writable = f.local(MUT_WORD_PTR, LocalKind::Temp(3));
+                f.assign(writable, Value::Cast {
+                    kind: CastKind::PtrToPtr, operand: Operand::Copy(shared), ty: MUT_WORD_PTR,
+                }, (4, 5));
+            }
+            f.stmt(StmtKind::Goto(Block(header)), (5, 6));
+        }
+        BARE_DOWNCAST => {
+            let value = f.local(OPTION, LocalKind::Param(0));
+            let variant = f.project(value, Proj::Downcast(1), OPTION);
+            f.call(inst, &[Operand::Move(variant)], (0, 1));
+        }
+        INDIRECT_SELF => {
+            let args = Range::EMPTY;
+            let ty = f.body.tys.push(PortableTy::FnDef { item: item(inst), args });
+            let function = f.constant(ty, ConstKind::FnItem { item: item(inst), args });
+            let callee = CalleeId(fixture_index(f.body.callees.len()));
+            f.body.callees.push(Callee::Value(function));
+            f.stmt(StmtKind::TailCall { callee, args }, (0, 1));
+        }
+        SHARED_NEXT | OWNED_NEXT => {
+            // The recursive link is either &Node (possibly cyclic) or Box<Node>.
+            let (link, hop) = if inst == SHARED_NEXT {
+                (SHARED_CELL, Proj::Deref)
+            } else {
+                (BOXED_CELL, Proj::DerefBox)
+            };
+            let node = f.local(link, LocalKind::Param(0));
+            let data = f.project(node, hop, CELL);
+            let has_next = f.project(data, Proj::Field(1), BOOL);
+            f.switch(Operand::Copy(has_next), Block(2), Block(1));
+            let next = f.project(data, Proj::Field(0), link);
+            let arg = if inst == SHARED_NEXT { Operand::Copy(next) } else { Operand::Move(next) };
+            f.call(inst, &[arg], (0, 1));
+        }
+        WHOLE_SLICE | SLICE_TAIL | RAW_TAIL | TRIM_END | ABSOLUTE_END | RAW_TWO_WEAK | RAW_TWO => {
+            let slice = f.body.tys.push(PortableTy::Slice(WORD));
+            let raw = matches!(inst, RAW_TAIL | RAW_TWO_WEAK | RAW_TWO);
+            let pointer = f.body.tys.push(if raw {
+                PortableTy::RawConst(slice)
+            } else {
+                PortableTy::SharedRef(slice)
+            });
+            let param = f.local(pointer, LocalKind::Param(0));
+            let data = f.project(param, Proj::Deref, slice);
+            let len = f.local(WORD, LocalKind::Temp(0));
+            let (op, bound) = if inst == RAW_TWO {
+                (BinOp::Ge, f.word(2))
+            } else {
+                (BinOp::Gt, f.word(0))
+            };
+            f.assign(len, Value::Len(data), (0, 1));
+            f.branch(len, op, bound, Block(2), Block(1));
+            let from = u32::from(inst == SLICE_TAIL || raw);
+            let to = u32::from(matches!(inst, TRIM_END | ABSOLUTE_END | RAW_TWO_WEAK | RAW_TWO));
+            let from_end = inst != ABSOLUTE_END;
+            let part = f.project(data, Proj::Subslice { from, to, from_end }, slice);
+            let arg = if raw {
+                let dest = f.local(pointer, LocalKind::Temp(1));
+                f.assign(dest, Value::RawAddress { place: part, mutable: false }, (2, 3));
+                dest
+            } else {
+                f.borrow_shared(part, pointer)
+            };
+            f.call(inst, &[Operand::Copy(arg)], (3, 4));
+        }
+        COMMON_SECOND => {
+            let a = f.local(WORD, LocalKind::Param(0));
+            let b = f.local(WORD, LocalKind::Param(1));
+            let x = f.local(WORD, LocalKind::Temp(0));
+            let y = f.local(WORD, LocalKind::Temp(1));
+            let zero = f.word(0);
+            let one = f.word(1);
+            f.branch(b, BinOp::Gt, zero, Block(5), Block(1));
+            f.assign(y, Value::Binary { op: BinOp::Sub, lhs: Operand::Copy(b), rhs: one }, (2, 3));
+            f.branch(a, BinOp::Gt, zero, Block(4), Block(2));
+            f.assign(x, Value::Binary { op: BinOp::Sub, lhs: Operand::Copy(a), rhs: one }, (3, 4));
+            f.call(inst, &[Operand::Copy(x), Operand::Copy(y)], (4, 5));
+            f.stmt(StmtKind::Return, (5, 6));
+            f.call(inst, &[one, Operand::Copy(y)], (6, 7));
+        }
+        ALTERNATING => {
+            // (1, 0) -> (0, 1) -> (1, 0), despite a strict decrease on each edge.
+            let a = f.local(WORD, LocalKind::Param(0));
+            let b = f.local(WORD, LocalKind::Param(1));
+            let x = f.local(WORD, LocalKind::Temp(0));
+            let y = f.local(WORD, LocalKind::Temp(1));
+            let zero = f.word(0);
+            let one = f.word(1);
+            f.branch(a, BinOp::Gt, zero, Block(3), Block(1));
+            f.assign(x, Value::Binary { op: BinOp::Sub, lhs: Operand::Copy(a), rhs: one }, (2, 3));
+            f.call(inst, &[Operand::Copy(x), one], (3, 4));
+            f.stmt(StmtKind::Return, (4, 5));
+            f.branch(b, BinOp::Gt, zero, Block(5), Block(4));
+            f.assign(y, Value::Binary { op: BinOp::Sub, lhs: Operand::Copy(b), rhs: one }, (6, 7));
+            f.call(inst, &[one, Operand::Copy(y)], (7, 8));
+        }
+        RECUR | INTRINSIC_SELF => f.call(inst, &[], (0, 1)),
+        DECREASES | CERTIFIED_CALL | UNRANKED_CALL | UNCERTIFIED_CALL | LOCAL_LEFT | LOCAL_RIGHT
+        | SHARED_LEFT | SHARED_RIGHT | MISMATCH_LEFT | MISMATCH_RIGHT => {
+            // f(n) calls f(0) only for positive n. The supplied proof covers
+            // this decrease, which isn't a subtraction, shift or division.
+            let n = f.local(WORD, LocalKind::Param(0));
+            let zero = f.word(0);
+            f.branch(n, BinOp::Gt, zero, Block(2), Block(1));
+            let target = match inst {
+                LOCAL_LEFT => LOCAL_RIGHT,
+                LOCAL_RIGHT => LOCAL_LEFT,
+                SHARED_LEFT => SHARED_RIGHT,
+                SHARED_RIGHT => SHARED_LEFT,
+                MISMATCH_LEFT => MISMATCH_RIGHT,
+                MISMATCH_RIGHT => MISMATCH_LEFT,
+                direct => direct,
+            };
+            f.call(target, &[zero], (2, 3));
+        }
+        CHECKED_RECUR | TRAPPING_RECUR | UNGUARDED => {
+            let n = f.local(WORD, LocalKind::Param(0));
+            if inst == CHECKED_RECUR {
+                let zero = f.word(0);
+                f.branch(n, BinOp::Gt, zero, Block(3), Block(1));
+            }
+            let smaller = if inst == UNGUARDED {
+                let tmp = f.local(WORD, LocalKind::Temp(0));
+                let rhs = f.word(1);
+                f.assign(tmp, Value::Binary { op: BinOp::Sub, lhs: Operand::Copy(n), rhs }, (1, 2));
+                Operand::Copy(tmp)
+            } else {
+                f.checked(n, BinOp::Sub, 1)
+            };
+            f.call(inst, &[smaller], (4, 5));
+        }
+        EVEN | ODD | FIRST | SECOND => {
+            let a = f.local(WORD, LocalKind::Param(0));
+            let b = f.local(WORD, LocalKind::Param(1));
+            let n = if inst == SECOND { b } else { a };
+            let tmp = f.local(WORD, LocalKind::Temp(0));
+            let zero = f.word(0);
+            let rhs = f.word(1);
+            f.branch(n, BinOp::Gt, zero, Block(2), Block(1));
+            f.assign(tmp, Value::Binary { op: BinOp::Sub, lhs: Operand::Copy(n), rhs }, (2, 3));
+            let args = if inst == SECOND { [a, tmp] } else { [tmp, b] };
+            let target = match inst {
+                EVEN => ODD,
+                ODD => EVEN,
+                FIRST => SECOND,
+                _ => FIRST,
+            };
+            f.call(target, &args.map(Operand::Copy), (3, 4));
+        }
         _ => panic!("no body k{inst:x}"),
     }
-    if !matches!(inst, 0x75 | 0x82 | 0x8c | 0x90) {
+    if !matches!(inst, 0x75 | 0x82 | 0x8c | 0x90 | INDIRECT_SELF) {
         f.stmt(StmtKind::Return, (0, 0));
     }
     let Fixture { body, .. } = f;
@@ -564,7 +993,7 @@ impl Fixture {
         let id = CalleeId(fixture_index(self.body.callees.len()));
         let item = item(key);
         let args = Range::EMPTY;
-        let callee = if key == 0x60 {
+        let callee = if matches!(key, 0x60 | INTRINSIC_SELF) {
             Callee::Intrinsic { item, args }
         } else {
             Callee::FnItem { item, args }
@@ -580,7 +1009,7 @@ impl Fixture {
         let next = Some(Block(fixture_index(self.body.blocks.len() + 1)));
         let dest = Some(PlaceId(0));
         let unwind = Unwind::Continue;
-        let stmt = if key == 0x60 {
+        let stmt = if matches!(key, 0x60 | INTRINSIC_SELF) {
             StmtKind::Intrinsic { callee, args, dest, next, unwind }
         } else {
             StmtKind::CallPoly {
@@ -598,14 +1027,55 @@ impl Fixture {
 
     fn borrow_shared(&mut self, place: PlaceId, ty: AirTy) -> PlaceId using alloc: Alloc<'_> {
         let dest = self.local(ty, LocalKind::Temp(1));
+        self.borrow(dest, place, BorrowKind::Shared);
+        dest
+    }
+
+    fn borrow(&mut self, dest: PlaceId, place: PlaceId, kind: BorrowKind) using alloc: Alloc<'_> {
         let statement = fixture_index(self.body.statements.len());
         let loan = fixture_index(self.body.loans.len());
-        let kind = BorrowKind::Shared;
         let origin = self.body.origins;
         self.body.origins += 1;
         self.body.loans.push(LoanDecl { place, kind, origin, statement });
         self.stmt(StmtKind::BorrowPlace { dest, place, kind, loan }, (0, 3));
-        dest
+    }
+
+    fn word(&mut self, bits: u128) -> Operand using alloc: Alloc<'_> {
+        self.constant(WORD, ConstKind::Scalar { bits })
+    }
+
+    fn switch(&mut self, on: Operand, zero: Block, otherwise: Block) using alloc: Alloc<'_> {
+        let start = fixture_index(self.body.cases.len());
+        self.body.cases.push(SwitchCase { value: 0, target: zero });
+        let cases = Range { start, end: start + 1 };
+        self.stmt(StmtKind::SwitchInt { on, cases, otherwise }, (1, 2));
+    }
+
+    fn branch(&mut self, input: PlaceId, op: BinOp, rhs: Operand, no: Block, yes: Block)
+    using alloc: Alloc<'_> {
+        let cond = self.local(BOOL, LocalKind::Temp(fixture_index(self.body.locals.len())));
+        self.assign(cond, Value::Binary { op, lhs: Operand::Copy(input), rhs }, (0, 1));
+        self.switch(Operand::Copy(cond), no, yes);
+    }
+
+    fn checked(&mut self, input: PlaceId, op: BinOp, step: u128) -> Operand using alloc: Alloc<'_> {
+        let fields = self.body.tys.push_list(&[WORD, BOOL]);
+        let ty = self.body.tys.push(PortableTy::Tuple(fields));
+        let pair = self.local(ty, LocalKind::Temp(fixture_index(self.body.locals.len())));
+        let result = self.project(pair, Proj::Field(0), WORD);
+        let overflow = self.project(pair, Proj::Field(1), BOOL);
+        let rhs = self.word(step);
+        self.assign(pair, Value::CheckedBinary { op, lhs: Operand::Copy(input), rhs }, (2, 3));
+        let next = Block(fixture_index(self.body.blocks.len() + 1));
+        self.stmt(StmtKind::Assert {
+            cond: Operand::Copy(overflow),
+            expected: false,
+            kind: AssertKind::Overflow(op),
+            msg: Range::EMPTY,
+            next,
+            unwind: Unwind::Unreachable,
+        }, (3, 4));
+        Operand::Copy(result)
     }
 
     fn assign(&mut self, dest: PlaceId, value: Value, span: (u32, u32)) using alloc: Alloc<'_>
@@ -630,6 +1100,7 @@ impl Fixture {
 struct Facts<'a> {
     body: AirBodyView<'a>,
     width: Option<u32>,
+    inst: u128,
 }
 
 impl EffectFacts for Facts<'_> {
@@ -637,13 +1108,46 @@ impl EffectFacts for Facts<'_> {
     type Need = u128;
     type Error = Infallible;
 
+    fn is_finite_iterator(&self, ty: AirTy) -> bool {
+        ty == ITER
+    }
+
+    fn is_iterator_next(&self, callee: Callee) -> bool {
+        matches!(callee, Callee::FnItem { item: id, .. } if id == item(NEXT))
+    }
+
+    fn has_termination_measure(&self) -> bool {
+        matches!(self.inst, DECREASES | MEASURED_LOOP | LOCAL_LEFT | LOCAL_RIGHT
+            | SHARED_LEFT | SHARED_RIGHT | INDIRECT_SELF | INTRINSIC_SELF)
+    }
+
+    fn shared_termination_measure(&self) -> Option<u8> {
+        match self.inst {
+            CERTIFIED_CALL | UNCERTIFIED_CALL | SHARED_LEFT | SHARED_RIGHT | MISMATCH_LEFT => Some(1),
+            MISMATCH_RIGHT => Some(2),
+            _ => None,
+        }
+    }
+
+    fn is_terminating_call(&self, callee: Callee) -> bool {
+        let Callee::FnItem { item: id, .. } = callee else { return false };
+        matches!(
+            self.body.refs.get(id.index()).map(|entry| entry.fingerprint().0),
+            Some(CERTIFIED_CALL | UNRANKED_CALL | ALTERNATING | SHARED_LEFT | SHARED_RIGHT
+                | MISMATCH_LEFT | MISMATCH_RIGHT)
+        )
+    }
+
     fn int_width(&self, ty: AirTy) -> Option<(bool, u32)> {
-        self.width.filter(|_| ty == WORD).map(|width| {
-            (matches!(self.body.tys.get(ty), Some(PortableTy::I32)), width)
-        })
+        let portable = self.body.tys.get(ty)?;
+        let word = ty == WORD || matches!(portable, PortableTy::Pattern { base: WORD, .. });
+        self.width.filter(|_| word).map(|width| (portable == PortableTy::I32, width))
     }
 
     fn shape(&self, ty: AirTy) -> Result<Answer<Shape, u128>, Infallible> {
+        if ty == BOXED_CELL {
+            return Ok(Answer::Have(Shape::Boxed { pointee: CELL }));
+        }
         let Some(ty) = self.body.tys.get(ty) else { panic!("missing fixture type {ty:?}") };
         Ok(Answer::Have(match ty {
             PortableTy::Unit | PortableTy::U32 | PortableTy::I32 => Shape::Scalar,
@@ -686,6 +1190,7 @@ impl EffectFacts for Facts<'_> {
             }
         };
         Ok(Answer::Have(match self.body.refs[item.index()].fingerprint().0 {
+            NEXT | NOT_NEXT => Target::Row { row: EffectSet::PURE, from: RowFrom::Trusted },
             0x40 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Trusted },
             0x50 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Foreign },
             0x51 => Target::Row { row: EffectSet::BLOCK, from: RowFrom::Foreign },
@@ -779,7 +1284,16 @@ impl<'w> Source for Src<'w> {
         let body = guard(fixture(inst), alloc);
         let verified =
             body.verify().unwrap_or_else(|e| panic!("k{inst:x} AIR verification failed: {e:?}"));
-        let facts = Facts { body: verified.view(), width: None };
+        let facts = Facts {
+            body: verified.view(),
+            width: match inst {
+                SHIFT_LOOP_31 | SHIFT_LOOP_32 => None,
+                SHIFT_RECUR_31 | SHIFT_RECUR_32 | PATTERN_LOOP_1 | PATTERN_LOOP_32
+                | PATTERN_RECUR_1 | PATTERN_RECUR_32 => Some(64),
+                _ => (inst >= ASCENDING).then_some(32),
+            },
+            inst,
+        };
         Ok(match scan(verified, &facts)? {
             Answer::Have(mut s) => {
                 if matches!(inst, 0x64..=0x67 | 0x69 | 0x6a) {
@@ -828,7 +1342,7 @@ fn substitutions_join_in_argument_and_root_order() {
     with alloc = alloc {
         let body = guard(fixture(0x7a), alloc);
         let Ok(verified) = body.verify() else { panic!("expected substitution fixture") };
-        let facts = Facts { body: verified.view(), width: None };
+        let facts = Facts { body: verified.view(), width: None, inst: 0x7a };
         let Ok(Answer::Have(result)) = scan(verified, &facts) else {
             panic!("expected a completed substitution scan");
         };
@@ -856,6 +1370,132 @@ fn substitutions_join_in_argument_and_root_order() {
 fn assert_folding_keeps_the_definition_of_a_temp_dropped_at_scope_exit() {
     assert!(!judged(0x76).row.contains(EffectSet::PANIC));
     assert!(judged(0x77).row.contains(EffectSet::PANIC));
+}
+
+#[test]
+fn unsigned_loops_prove_progress_on_every_latch() {
+    for body in [ASCENDING, DESCENDING, HALVING, CHECKED_ASCENT, TWO_LATCHES, MEASURED_LOOP] {
+        assert_eq!(judged(body).row, EffectSet::PURE, "k{body:x}");
+    }
+    // Overflow exits the loop by panicking. It cannot wrap around to the header.
+    assert_eq!(judged(CHECKED_WRAP).row, EffectSet::PANIC);
+    for body in [
+        STATIONARY, SKIPPED_STEP, WRONG_DIRECTION, WRAPPING, TWICE, ALIASED, SPIN, IRREDUCIBLE, RESET,
+    ] {
+        assert_eq!(judged(body).row, EffectSet::DIVERGE, "k{body:x}");
+    }
+}
+
+#[test]
+fn bounded_outer_loop_requires_a_terminating_inner_loop() {
+    assert_eq!(judged(NESTED).row, EffectSet::PURE);
+    assert_eq!(judged(INNER_SPIN).row, EffectSet::DIVERGE);
+}
+
+#[test]
+fn usize_shift_must_decrease_even_on_32_bit_targets() {
+    assert_eq!(judged(SHIFT_LOOP_31).row, EffectSet::PURE);
+    assert_eq!(judged(SHIFT_LOOP_32).row, EffectSet::DIVERGE);
+    assert_eq!(judged(SHIFT_RECUR_31).row, EffectSet::PURE);
+    assert_eq!(judged(SHIFT_RECUR_32).row, EffectSet::DIVERGE);
+}
+
+#[test]
+fn pattern_usize_shifts_use_portable_width_even_with_64_bit_facts() {
+    assert_eq!(judged(PATTERN_LOOP_1).row, EffectSet::PURE);
+    assert_eq!(judged(PATTERN_LOOP_32).row, EffectSet::DIVERGE);
+    assert_eq!(judged(PATTERN_RECUR_1).row, EffectSet::PURE);
+    assert_eq!(judged(PATTERN_RECUR_32).row, EffectSet::DIVERGE);
+}
+
+#[test]
+fn slice_guard_must_cover_the_sum_of_both_trims() {
+    assert_eq!(judged(SHRINK_TWO_WEAK).row, EffectSet::DIVERGE);
+    assert_eq!(judged(SHRINK_TWO).row, EffectSet::PURE);
+    assert_eq!(judged(CHECKED_SHRINK_TWO).row, EffectSet::PANIC);
+    assert_eq!(judged(RAW_TWO_WEAK).row, EffectSet::DIVERGE);
+    assert_eq!(judged(RAW_TWO).row, EffectSet::PURE);
+}
+
+#[test]
+fn subslice_and_finite_iterator_loops_consume_the_remainder() {
+    assert_eq!(judged(SHRINK).row, EffectSet::PURE);
+    assert_eq!(judged(ITERATE).row, EffectSet::PURE);
+    assert_eq!(judged(RESET_ITER).row, EffectSet::DIVERGE);
+    assert_eq!(judged(ALIASED_ITER).row, EffectSet::DIVERGE);
+    let row = judged(MUTATING_ITER_LOOP).row;
+    assert!(row.contains(EffectSet::STATE));
+    assert!(row.contains(EffectSet::DIVERGE));
+    assert_eq!(judged(NOT_NEXT).row, EffectSet::DIVERGE);
+}
+
+#[test]
+fn recursive_edges_require_a_verified_or_strictly_smaller_argument() {
+    for body in [CHECKED_RECUR, DECREASES, CERTIFIED_CALL] {
+        assert_eq!(judged(body).row, EffectSet::PURE, "k{body:x}");
+    }
+    assert_eq!(judged(TRAPPING_RECUR).row, EffectSet::PANIC);
+    assert_eq!(judged(UNGUARDED).row, EffectSet::DIVERGE);
+    assert_eq!(judged(RECUR).row, EffectSet::DIVERGE);
+    assert_eq!(judged(INDIRECT_SELF).row, EffectSet::DIVERGE);
+    assert_eq!(judged(INTRINSIC_SELF).row, EffectSet::DIVERGE);
+    assert_eq!(judged(UNRANKED_CALL).row, EffectSet::DIVERGE);
+    assert_eq!(judged(UNCERTIFIED_CALL).row, EffectSet::DIVERGE);
+}
+
+#[test]
+fn downcasting_the_same_value_does_not_prove_descent() {
+    assert_eq!(judged(BARE_DOWNCAST).row, EffectSet::DIVERGE);
+}
+
+#[test]
+fn recursion_requires_owned_descent_or_a_strict_subslice() {
+    assert_eq!(judged(SHARED_NEXT).row, EffectSet::DIVERGE);
+    assert_eq!(judged(OWNED_NEXT).row, EffectSet::PURE);
+    assert_eq!(judged(WHOLE_SLICE).row, EffectSet::DIVERGE);
+    assert_eq!(judged(SLICE_TAIL).row, EffectSet::PURE);
+    assert_eq!(judged(RAW_TAIL).row, EffectSet::PURE);
+    assert_eq!(judged(TRIM_END).row, EffectSet::PURE);
+    // s[..1] is the entire input when the slice has length one.
+    assert_eq!(judged(ABSOLUTE_END).row, EffectSet::DIVERGE);
+}
+
+#[test]
+fn self_calls_need_a_common_decreasing_parameter() {
+    use crate::RecursionMeasure::StrictlySmallerParams;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut src = Src { world: &WORLD };
+        for (inst, mask) in [(ALTERNATING, 0b01), (COMMON_SECOND, 0b11)] {
+            let Ok(Answer::Have(known)) = src.ask(inst) else { panic!("expected a body") };
+            let known = guard(known, alloc);
+            let Known::Scan(scan) = &*known else { panic!("expected a scan") };
+            let [first, second] = scan.calls.as_slice() else { panic!("expected two branches") };
+            assert_eq!(first.measure, StrictlySmallerParams(mask));
+            assert_eq!(second.measure, StrictlySmallerParams(0b10));
+        }
+    }
+    assert_eq!(judged(ALTERNATING).row, EffectSet::DIVERGE);
+    assert_eq!(judged(COMMON_SECOND).row, EffectSet::PURE);
+}
+
+#[test]
+fn mutual_calls_require_a_shared_termination_proof() {
+    for body in [LOCAL_LEFT, LOCAL_RIGHT, MISMATCH_LEFT, MISMATCH_RIGHT] {
+        assert_eq!(judged(body).row, EffectSet::DIVERGE, "k{body:x}");
+    }
+    for body in [SHARED_LEFT, SHARED_RIGHT] {
+        assert_eq!(judged(body).row, EffectSet::PURE, "k{body:x}");
+    }
+}
+
+#[test]
+fn both_mutual_calls_must_decrease_the_same_parameter() {
+    assert_eq!(judged(EVEN).row, EffectSet::PURE);
+    assert_eq!(judged(ODD).row, EffectSet::PURE);
+    assert_eq!(judged(FIRST).row, EffectSet::DIVERGE);
+    assert_eq!(judged(SECOND).row, EffectSet::DIVERGE);
 }
 
 #[test]
@@ -1468,7 +2108,14 @@ impl Source for Ring {
         }
         assert!(inst < self.bodies);
         let target = if inst == 0 { self.bodies - 1 } else { inst - 1 };
-        let call = Call { at, target, allocator: false, subs_start: 0, subs_end: self.subs_end };
+        let call = Call {
+            at,
+            target,
+            allocator: false,
+            measure: crate::RecursionMeasure::None,
+            subs_start: 0,
+            subs_end: self.subs_end,
+        };
         Ok(Answer::Have(Known::Scan(Scan {
             row: EffectSet::PURE,
             witness: [None; crate::EFFECT_BITS],
@@ -1556,7 +2203,7 @@ fn dense_call_substitutions_exhaust_the_scan_budget() {
         // 1024 roots at each of 1024 calls exceed 128 visits per AIR row.
         let body = guard(fixture(0x86), alloc);
         let Ok(verified) = body.verify() else { panic!("expected dense call fixture") };
-        let facts = Facts { body: verified.view(), width: None };
+        let facts = Facts { body: verified.view(), width: None, inst: 0x86 };
         match scan(verified, &facts) {
             Err(error) => assert_eq!(error, ScanError::TooManySubs),
             Ok(Answer::Need(_)) => panic!("unexpected pending fixture"),
@@ -1610,7 +2257,7 @@ fn signed_division_and_remainder_overflow_cannot_prune_effects() {
         for inst in [0x8e, 0x8f] {
             let body = guard(fixture(inst), alloc);
             let Ok(verified) = body.verify() else { panic!("expected signed overflow") };
-            let facts = Facts { body: verified.view(), width: Some(32) };
+            let facts = Facts { body: verified.view(), width: Some(32), inst };
             let Ok(Answer::Have(result)) = scan(verified, &facts) else {
                 panic!("expected a completed overflow scan");
             };
@@ -1628,7 +2275,7 @@ fn unsupported_integer_widths_keep_both_switch_arms() {
             let body = guard(fixture(inst), alloc);
             for width in [0, 32, 128, 129] {
                 let Ok(verified) = body.verify() else { panic!("expected integer comparison") };
-                let facts = Facts { body: verified.view(), width: Some(width) };
+                let facts = Facts { body: verified.view(), width: Some(width), inst };
                 let Ok(Answer::Have(result)) = scan(verified, &facts) else {
                     panic!("expected a completed comparison scan");
                 };

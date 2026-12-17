@@ -1506,8 +1506,15 @@ pub trait World {
 
     fn fn_sig(&self, seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>>;
     /// Names aligned with `FnSig::inputs`, including the receiver and trailing capabilities.
-    /// A missing column means labels are unavailable. A missing slot means an unnamed pattern.
+    /// A missing column means labels are unavailable. Wildcards retain `_` for positional
+    /// opt-out, while unnamed and destructured parameters have no name.
     fn fn_param_names(&self, _: Seal, _: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+        Ok(None)
+    }
+
+    /// Explicit positional opt-out flags (`_`-prefixed parameter names) aligned with
+    /// `FnSig::inputs`. `None` means no separate opt-out column is supplied.
+    fn fn_param_positional_opt_out(&self, _: Seal, _: ItemKey) -> Fetch<Option<&[bool]>> {
         Ok(None)
     }
 
@@ -1832,6 +1839,7 @@ pub trait Holed {
 struct FnFacts<'w> {
     sig: Option<FnSig<'w>>,
     names: Option<&'w [Option<Name>]>,
+    positional_opt_out: Option<&'w [bool]>,
     effects: Option<EffectRow>,
     using_caps: Option<ConstUsingCaps>,
 }
@@ -1847,41 +1855,65 @@ impl Holed for FnFacts<'_> {
 pub fn extract_param_names_from_zir(
     view: &blaze_zir::ZirBodyView<'_>,
 ) -> Result<blaze_own::cap::Vec<Option<Name>>, crate::zir::Refused> using alloc: Alloc<'_> {
-    use blaze_zir::body::form::{BadRow, NONE, Param, Pat, PatId};
+    use blaze_zir::body::form::Pat;
+    param_column(view, |using_name, pat| {
+        if let Some(index) = using_name {
+            return Ok(Some(Name(view.name(index)?)));
+        }
+        let Some(id) = pat else { return Ok(None) };
+        let pat = view.pat(id)?;
+        if let Pat::Bind { name, .. } = pat {
+            return Ok(Some(Name(view.name(name)?)));
+        }
+        Ok(matches!(pat, Pat::Wild).then(|| Name::of("_")))
+    })
+}
+
+/// Wildcards and underscore-prefixed bindings explicitly permit positional arguments.
+pub fn extract_param_positional_opt_out_from_zir(
+    view: &blaze_zir::ZirBodyView<'_>,
+) -> Result<blaze_own::cap::Vec<bool>, crate::zir::Refused> using alloc: Alloc<'_> {
+    use blaze_zir::body::form::Pat;
+    param_column(view, |_, pat| {
+        let Some(id) = pat else { return Ok(false) };
+        let pat = view.pat(id)?;
+        if let Pat::Bind { name, .. } = pat {
+            let text = view.name_text(name)?;
+            return Ok(crate::rules::named_args::is_positional_opt_out_name(text));
+        }
+        Ok(matches!(pat, Pat::Wild))
+    })
+}
+
+/// Keep anonymous slots, capability inputs and the variadic marker aligned across columns.
+fn param_column<T: Copy>(
+    view: &blaze_zir::ZirBodyView<'_>,
+    project: impl Fn(Option<blaze_zir::body::NameIdx>, Option<crate::PatId>) -> Result<T, crate::zir::Refused>,
+) -> Result<blaze_own::cap::Vec<T>, crate::zir::Refused> using alloc: Alloc<'_> {
+    use blaze_zir::body::form::{NONE, Param, PatId};
     use blaze_zir::body::view::head;
 
-    let binding = |id: Option<PatId>| -> Result<Option<Name>, BadRow> {
-        if let Some(id) = id {
-            if let Pat::Bind { name, .. } = view.pat(id)? {
-                return Ok(Some(Name(view.name(name)?)));
-            }
-        }
-        Ok(None)
-    };
-    let mut names = crate::scratch_vec(alloc);
+    let mut column = crate::scratch_vec(alloc);
     let params = view.list(head::PARAMS);
     match view.head_opt(head::MODE) {
         Some(0) => {
             for &node in view.rows(params)? {
                 let param = Param::decode(node)?;
                 if !param.variadic {
-                    let name = match param.using_name {
-                        Some(index) => Some(Name(view.name(index)?)),
-                        None => binding(param.pat)?,
-                    };
-                    names.try_push(name).map_err(|r| crate::error::table_alloc(r.why))?;
+                    let value = project(param.using_name, param.pat)?;
+                    column.try_push(value).map_err(|r| crate::error::table_alloc(r.why))?;
                 }
             }
         }
         Some(1) => {
             for &raw in view.ids(params)? {
-                let name = binding((raw != NONE).then_some(PatId(raw)))?;
-                names.try_push(name).map_err(|r| crate::error::table_alloc(r.why))?;
+                let value = project(None, (raw != NONE).then_some(PatId(raw)))?;
+                column.try_push(value).map_err(|r| crate::error::table_alloc(r.why))?;
             }
         }
         Some(_) | None => return Err(crate::zir::Refused::NoBody),
     }
-    Ok(blaze_own::LinearGuard::dismiss(names))
+    Ok(blaze_own::LinearGuard::dismiss(column))
 }
 
 #[cfg(test)]
@@ -1898,9 +1930,15 @@ fn zir_names_preserve_unnamed_slots_in_signatures_and_bodies() -> Result<(), bla
     }
 
     let alloc = blaze_own::testing::heap().alloc();
-    let src = "fn read(offset: usize, _: usize, checked: bool) {}";
+    let src = "fn read(offset: usize, _: usize, (x, y): (usize, usize), _checked: bool, r#_offset: usize) {}";
     let edition = blaze_surface::Edition::E2024;
-    let expected = [Some(Name::of("offset")), None, Some(Name::of("checked"))];
+    let expected = [
+        Some(Name::of("offset")),
+        Some(Name::of("_")),
+        None,
+        Some(Name::of("_checked")),
+        Some(Name::of("_offset")),
+    ];
     let signature = lower_signature(src, edition, &mut NoCfg, alloc)?;
     let body = lower_body(src, edition, &mut NoCfg, &mut NoModule, alloc)?;
     for view in [signature.view(), body.view()] {
@@ -1908,6 +1946,11 @@ fn zir_names_preserve_unnamed_slots_in_signatures_and_bodies() -> Result<(), bla
         assert_eq!(names.as_ref().map(|v| v.as_slice()), Ok(expected.as_slice()));
         if let Ok(names) = names {
             names.drop_with(alloc);
+        }
+        let flags = with alloc = alloc { extract_param_positional_opt_out_from_zir(&view) };
+        assert_eq!(flags.as_ref().map(|v| v.as_slice()), Ok([false, true, false, true, true].as_slice()));
+        if let Ok(flags) = flags {
+            flags.drop_with(alloc);
         }
     }
     Ok(())
@@ -2991,6 +3034,7 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
             Ok(FnFacts {
                 sig,
                 names: world.fn_param_names(Self::seal(), item)?,
+                positional_opt_out: world.fn_param_positional_opt_out(Self::seal(), item)?,
                 effects: world.fn_effect_row(Self::seal(), item)?,
                 using_caps: world.fn_using_caps(Self::seal(), item)?,
             })
@@ -3003,18 +3047,23 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
             if !tracks_effects
                 && !tracks_caps
                 && facts.names.is_none()
+                && facts.positional_opt_out.is_none()
                 && facts.effects.is_none()
                 && facts.using_caps.is_none()
             {
                 return Ok(Some(rooted));
             }
-            let mut hash = StableHasher::new("typeck fn signature and call metadata v3");
+            let mut hash = StableHasher::new("typeck fn signature and call metadata v4");
             hash.u64(rooted);
             hash.tag(u8::from(tracks_effects));
             hash.tag(u8::from(tracks_caps));
             hash.tag(u8::from(facts.names.is_some()));
             if let Some(names) = facts.names {
                 names.hash_into(&mut hash);
+            }
+            hash.tag(u8::from(facts.positional_opt_out.is_some()));
+            if let Some(flags) = facts.positional_opt_out {
+                flags.hash_into(&mut hash);
             }
             match facts.effects {
                 None => hash.tag(0),
@@ -3042,6 +3091,10 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
 
     pub fn fn_param_names(&mut self, item: ItemKey) -> Result<Option<&'w [Option<Name>]>, Stop> {
         Ok(self.fn_facts(item)?.names)
+    }
+
+    pub fn fn_param_positional_opt_out(&mut self, item: ItemKey) -> Result<Option<&'w [bool]>, Stop> {
+        Ok(self.fn_facts(item)?.positional_opt_out)
     }
 
     pub fn tracks_effect_rows(&self) -> bool {

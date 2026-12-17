@@ -2,8 +2,7 @@
 //!
 //! A callee is settled before its callers; the bodies of one cycle are settled together, each
 //! starting from its own scan and taking its callees' rows and `state` through their parameters
-//! until nothing grows. A call inside a cycle is `diverge`: it may be entered again before it
-//! returns, and no measure is proved.
+//! until nothing grows. A recursive edge adds `diverge` unless a termination measure covers it.
 //!
 //! Tarjan's explicit stack pauses at the exact edge that needs another record. Within a cycle,
 //! each word and each parameter mode propagates only to calls that depend on it.
@@ -15,7 +14,7 @@ use blaze_ty::effect_ty::{EFFECT_BITS, EffectSet};
 
 use crate::facts::{Answer, Unseen};
 use crate::guard;
-use crate::scan::{Cause, Root, Scan, Sub, Via, Witness};
+use crate::scan::{Cause, RecursionMeasure, Root, Scan, Sub, Via, Witness};
 
 /// What a body instance's summary says: its words with the first site of each, and `state`
 /// reached through each parameter (judged at the root by the parameter's type).
@@ -343,11 +342,52 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
         Some(())
     }
 
+    /// Even a single body needs one measure across all its recursive calls.
+    /// Otherwise a step on one parameter could reset the one decreased by the next call.
+    fn uniform_decrease(&self, members: &[u32]) -> Option<bool> {
+        let mut common = None;
+        for &n in members {
+            let scan = self.nodes.get(usize_of(n))?.scan.as_ref()?;
+            for call in scan.calls.iter() {
+                let callee = self.find(call.target)?;
+                if self.nodes.get(usize_of(callee))?.mark.is_some() {
+                    // A body ranking has no identity outside its own self-edges.
+                    // Shared IDs and parameter positions have distinct namespaces.
+                    let previous = common.unwrap_or(call.measure);
+                    common = Some(match call.measure {
+                        RecursionMeasure::None => return Some(false),
+                        RecursionMeasure::StrictlySmallerParams(call_mask) => {
+                            let RecursionMeasure::StrictlySmallerParams(mask) = previous else {
+                                return Some(false);
+                            };
+                            let intersection = mask & call_mask;
+                            if intersection == 0 {
+                                return Some(false);
+                            }
+                            RecursionMeasure::StrictlySmallerParams(intersection)
+                        }
+                        RecursionMeasure::ExplicitDecreases if members.len() != 1 || callee != n => {
+                            return Some(false);
+                        }
+                        RecursionMeasure::ExplicitDecreases | RecursionMeasure::SharedMeasure(_) => {
+                            if previous != call.measure {
+                                return Some(false);
+                            }
+                            call.measure
+                        }
+                    });
+                }
+            }
+        }
+        Some(common.is_some())
+    }
+
     /// Every outgoing edge now points to a settled node or to this component. A mark is
     /// still present exactly for the latter among those targets (Tarjan's root condition).
     /// A host callee's own `ItemRow::Trusted` settles its summary because it promises `bound` to callers (see `marks.rs`).
     /// A `DEVICE` body cannot mask `DEVICE_FORBIDDEN` effects from its scan or its callees' settled summaries.
     fn settle(&mut self, members: &[u32]) -> Option<()> using alloc: Alloc<'_> {
+        let decreasing = self.uniform_decrease(members)?;
         let mut edges = guard(Vec::<Dependency>::new(), alloc);
         for &n in members {
             let scan = self.nodes.get(usize_of(n))?.scan.as_ref()?;
@@ -376,7 +416,10 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
             }
             for (site, call) in scan.calls.iter().enumerate() {
                 let callee = self.find(call.target)?;
-                if self.nodes.get(usize_of(callee))?.mark.is_some() && !mask.contains(EffectSet::DIVERGE) {
+                if !decreasing
+                    && self.nodes.get(usize_of(callee))?.mark.is_some()
+                    && !mask.contains(EffectSet::DIVERGE)
+                {
                     let w = Witness { at: call.at, cause: Cause::Recursion { callee: call.target } };
                     let _grew = summary.word(EffectSet::DIVERGE, w);
                 }
@@ -526,11 +569,14 @@ struct Dependency {
 }
 
 impl Dependency {
-    fn order<I: Copy>(self, nodes: &[Node<I>]) -> Option<(I, u32, u32, I, bool, Option<Sub>)> {
+    fn order<I: Copy>(
+        self,
+        nodes: &[Node<I>],
+    ) -> Option<(I, u32, u32, I, bool, RecursionMeasure, Option<Sub>)> {
         let node = nodes.get(usize_of(self.caller))?;
         let scan = node.scan.as_ref()?;
         let c = scan.calls.get(self.site)?;
-        Some((node.inst, c.at.lo, c.at.hi, c.target, c.allocator, self.sub))
+        Some((node.inst, c.at.lo, c.at.hi, c.target, c.allocator, c.measure, self.sub))
     }
 
     fn input(self) -> Change {

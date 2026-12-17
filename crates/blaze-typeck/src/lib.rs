@@ -148,10 +148,11 @@ pub use rules::{checked_arith, comptime_types, const_requires, const_try, contex
 pub use checked_arith::{CheckedArithPolicy, CheckedArithReport};
 pub use named_args::{
     AdjacentSameTypeRun, ArgBindingError, ArgBindingPlan, ArgSlotMapping, CallArgSpec, NamedArgFix,
-    bind_named_call_args, check_adjacent_same_type_positional,
+    CANONICAL_SYMMETRIC_PAIRS, bind_named_call_args, check_adjacent_same_type_positional,
+    check_adjacent_same_type_positional_with_opt_outs, is_canonical_symmetric_pair, is_positional_opt_out_name,
 };
 pub use rules::using_regions::{UsingMissingWitness, format_add_using_witness};
-pub use world::extract_param_names_from_zir;
+pub use world::{extract_param_names_from_zir, extract_param_positional_opt_out_from_zir};
 pub use rules::region_escape::RegionEscapeError;
 pub use error::AllocationCause;
 #[cfg(feature = "contracts")]
@@ -594,6 +595,7 @@ pub fn check_with_checked_arith<'a, W: World, C: TypeCtx>(
 #[test]
 fn extras_keep_source_order_and_target_proofs_together() -> Result<(), CheckError> {
     use blaze_air::checked_arith::TargetPtrBits;
+    use blaze_ty::effect_ty::{EffectRow, EffectSet};
     use fixture::{Bb, Fx};
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -603,6 +605,7 @@ fn extras_keep_source_order_and_target_proofs_together() -> Result<(), CheckErro
     let unit = fx.unit();
     let f = fx.func("f", 0, &[n, flag], unit, [].into());
     let owner = fx.func("caller", 0, &[], unit, [].into());
+    fx.set_effect_row(owner, EffectRow::concrete(EffectSet::PANIC));
     let a = Name::of("a");
     let b = Name::of("b");
     fx.set_param_names(f, &[Some(a), Some(b)]);
