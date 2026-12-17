@@ -20,6 +20,7 @@
 //! - [`limits`]: a component's caps drawn by a simulation ([`Limits`], [`SimLimits`],
 //!   `Tape::limit`, `Tape::tiny_cap`, `Tape::tiny_cap_or_shipped`) and typed reach points
 //!   ([`points!`], `Tape::reach`, `Config::must_reach_points`).
+//! - [`error_fault`]: draw or sweep a finite error union and track injection and recovery by slot.
 //! - [`storage`]: durable-storage fault and corruption injection helpers ([`StorageFaultSwarm`],
 //!   [`StorageFault`], [`StorageFaultPoint`], [`StorageFaultTarget`]) for missing artifacts, torn
 //!   tail writes, stale manifest roots, reordered syncs, and mid-GC crash recovery.
@@ -87,6 +88,7 @@ pub mod differ;
 pub mod draw;
 mod edge_ints;
 mod edge_text;
+pub mod error_fault;
 pub mod flight;
 pub mod guided;
 pub mod kept;
@@ -128,6 +130,9 @@ pub use storage::{
 pub use differ::{Answer, Approved, Differ, Pair, Side, differ, differ_all};
 pub use any_in::AnyIn;
 pub use draw::Any;
+pub use error_fault::{
+    ErrorVariantSet, FaultSiteId, UnionFaultCoverage, UnionFaultSpec, inject_union_error,
+};
 pub use flight::{Flight, Nanos};
 pub use scaling::{
     Axis, AxisError, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, check_axis,
