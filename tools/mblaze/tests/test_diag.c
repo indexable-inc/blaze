@@ -287,11 +287,15 @@ static void test_argument_types(char *mblaze) {
         "fn immutable_index() { let options = [None; 2]; options[0].get_or_insert(42u32); }\n"
         "fn wrong_payload() { let mut option = Some(42u32); option.get_or_insert(true); }\n"
         "fn expecting_u32(_: u32) {}\n"
-        "fn wrong_width() { expecting_u32(42u64); }\n";
+        "fn wrong_width() { expecting_u32(42u64); }\n"
+        "fn wrong_box_type() { core::hint::black_box::<u32>(1u8); }\n"
+        "fn extra_box_type() { core::hint::black_box::<u8, u32>(1u8); }\n";
     char out[16384];
 
     run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
-    expect_occurrences(out, "\"stage\":\"resolve\"", 4u);
+    expect_occurrences(out, "\"stage\":\"resolve\"", 6u);
+    expect_occurrences(out, "\"msg\":\"argument type mismatch in black_box\"", 1u);
+    expect_occurrences(out, "\"msg\":\"black_box takes at most one type argument\"", 1u);
     expect_occurrences(out, "\"msg\":\"Option insertion requires a mutable receiver\"", 2u);
     expect_occurrences(out, "\"msg\":\"Option insertion requires a matching payload\"", 1u);
     expect_occurrences(out, "\"msg\":\"argument type mismatch in function call\"", 1u);

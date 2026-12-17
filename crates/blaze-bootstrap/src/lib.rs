@@ -24,6 +24,14 @@
 #![forbid(unsafe_code)]
 #![deny(blaze::std_use)]
 
+pub(crate) use blaze_own::blaze_int::idx as index;
+
+/// Keep counts in hashes and records independent of the host pointer width.
+#[inline]
+pub const fn len64(value: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(value)
+}
+
 pub mod buckets;
 pub mod cache;
 pub mod cli;

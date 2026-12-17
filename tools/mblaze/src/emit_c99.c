@@ -9368,8 +9368,39 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 mb_strbuf_push_cstr(em->out, "(void)0;\n");
                 return mb_str_empty();
             }
-            if (e->rt_method == MB_RT_INT_TO_LE_METH) {
-                return emit_expr(em, e->args[0]);
+            if (e->rt_method == MB_RT_HINT_BLACK_BOX) {
+                const MbType *ty = e->resolved_ty;
+                MbStr value = emit_expr(em, e->args[0]);
+                /* Thin pointers include pointers to arrays, whose C declarators
+                 * end in dimensions. Fat pointers are structs in this ABI. */
+                if ((ty->kind == MB_TY_RAW_PTR || ty->kind == MB_TY_REF) &&
+                    (type_ends_with_star(ty) || (ty->inner != NULL && ty->inner->kind == MB_TY_ARRAY))) {
+                    mb_strbuf_init(&sb);
+                    mb_strbuf_push_char(&sb, '(');
+                    push_c_decl(&sb, ty, mb_str_empty());
+                    mb_strbuf_push_cstr(&sb, ty->is_mut ? ")mb_black_box_ptr(" : ")mb_black_box_const_ptr(");
+                    mb_strbuf_push_str(&sb, value);
+                    mb_strbuf_push_char(&sb, ')');
+                    return emit_value_temp(em, ty, finish_expr_buffer(em, &sb));
+                }
+                if (ty->kind != MB_TY_PRIM) {
+                    MbStr tmp = emit_value_temp(em, ty, value);
+                    iter_line(em, iter_format(em, "mb_black_box_bytes(&%s, sizeof(%s));", tmp.ptr, tmp.ptr));
+                    return tmp;
+                }
+                if (is_wide_int(ty)) {
+                    /* The two-limb representation has no scalar runtime helper. */
+                    MbStr tmp = em_fresh_tmp(em, "_mb_opaque");
+                    iter_line(em, iter_format(em, "volatile %s %s = %.*s;", prim_c_name(ty->prim),
+                                              tmp.ptr, (int)value.len, value.ptr));
+                    return emit_value_temp(em, ty, tmp);
+                }
+                if (mb_prim_is_int(ty->prim) || ty->prim == MB_PRIM_BOOL || ty->prim == MB_PRIM_CHAR ||
+                    ty->prim == MB_PRIM_F32 || ty->prim == MB_PRIM_F64) {
+                    return emit_value_temp(em, ty, iter_format(em, "mb_black_box_%s(%.*s)",
+                        prim_slice_suffix(ty->prim), (int)value.len, value.ptr));
+                }
+                return value;
             }
             if (e->rt_method == MB_RT_NONZERO_NEW_UNCHECKED) {
                 const MbItem *nst = em->prog->structs[e->resolved_struct_idx];
@@ -10893,6 +10924,24 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 res = mb_arena_copy_str(em->arena, mb_strbuf_as_str(&sb));
                 mb_strbuf_free(&sb);
                 return res;
+            }
+            if (e->rt_method == MB_RT_PTR_READ_VOLATILE || e->rt_method == MB_RT_PTR_WRITE_VOLATILE) {
+                bool write = e->rt_method == MB_RT_PTR_WRITE_VOLATILE;
+                const MbType *ty = e->lhs->resolved_ty->inner;
+                /* Evaluate the address before any value side effects, and force
+                 * even an unused volatile read at its Rust evaluation point. */
+                MbStr ptr = emit_value_temp(em, e->lhs->resolved_ty, recv);
+                mb_strbuf_init(&sb);
+                mb_strbuf_push_cstr(&sb, write ? "*(volatile " : "*(const volatile ");
+                push_c_val_type(&sb, ty);
+                mb_strbuf_push_cstr(&sb, " *)");
+                mb_strbuf_push_str(&sb, ptr);
+                MbStr access = finish_expr_buffer(em, &sb);
+                if (!write) { return emit_value_temp(em, ty, access); }
+                MbStr value = emit_expr_as(em, e->args[0], ty);
+                iter_line(em, iter_format(em, "%.*s = %.*s;", (int)access.len, access.ptr,
+                                          (int)value.len, value.ptr));
+                return mb_str_empty();
             }
             if (e->rt_method == MB_RT_PTR_READ) {
                 mb_strbuf_init(&sb);

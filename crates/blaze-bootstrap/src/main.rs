@@ -38,11 +38,13 @@ use blaze_bootstrap::graph::{
     select_target_bin, topo_sort, unique_bin_owner, unit_kind_label,
 };
 use blaze_bootstrap::guarded::Buffer;
+use blaze_bootstrap::len64;
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
 use blaze_bootstrap::target::TargetSpec;
 use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::Lock;
+use blaze_own::blaze_int::idx as index;
 use blaze_own::{Alloc, Bump, DropWith, Heap, HeapArena, LinearGuard, cap};
 use blaze_pack::{PackView, SourceId};
 use blaze_scope::GuardedString;
@@ -150,12 +152,19 @@ fn drive<'a>(
     } else {
         None
     };
-    let fn_cache = if args.print_closure || check_items.is_some() {
+    let disk_cache = if args.print_closure || check_items.is_some() {
         None
     } else if let Some(dir) = cache_dir {
         Some(DiskFnCache::open(dir, alloc)?)
     } else {
         None
+    };
+    let fn_cache = match disk_cache.as_ref() {
+        Some(disk) => {
+            let cache: &dyn FnCodeCache = disk;
+            Some(cache)
+        }
+        None => None,
     };
 
     let target = match args.target.as_ref() {
@@ -545,7 +554,7 @@ fn drive<'a>(
             |entry, kind, front| {
                 jit::run(
                     front, entry, kind, bin_name, run.args.as_slice(),
-                    fn_cache.as_ref().map(|c| c as &dyn FnCodeCache), run.opt, trace, alloc,
+                    fn_cache, run.opt, trace, alloc,
                 )
             },
         );
@@ -579,7 +588,7 @@ fn drive<'a>(
     let linked = emit_and_link(
         &view, &emit, bin_name, target, alloc, trace, &mut progress,
         heap, jobs, workers::run, &workers::BootstrapExportRunner { jobs },
-        fn_cache.as_ref().map(|c| c as &dyn FnCodeCache),
+        fn_cache,
     )?;
 
     // Stage 7: Write verified executable to `--out` or `<out_dir>/<bin_name>`.
@@ -862,10 +871,10 @@ fn script_inputs<'a, R: Records<'a>>(
             .part(unit.root.as_bytes()).opt_part(member.map(|dir| dir.as_bytes()))
             .part(unit_kind_label(unit).as_bytes())
             .part(&[u8::from(unit.for_host), u8::from(unit.feature_side == blaze_unit_graph::HostFeatureSide::Host)])
-            .part(&(unit.edition.syntax.number() as u64).to_le_bytes())
+            .part(&len64(unit.edition.syntax.number()).to_le_bytes())
             .opt_part(unit.edition.blaze.map(|edition| edition.manifest().as_bytes()))
             .opt_part(unit.links.as_ref().map(|links| links.as_bytes()))
-            .part(&(unit.features.len() as u64).to_le_bytes());
+            .part(&len64(unit.features.len()).to_le_bytes());
         for feature in unit.features.iter() {
             key.part(b"feature").part(feature.as_bytes());
         }
@@ -896,11 +905,11 @@ fn script_inputs<'a, R: Records<'a>>(
                 key.id(&entry.blake3.id());
             }
         }
-        key.part(&(unit.cfg.len() as u64).to_le_bytes());
+        key.part(&len64(unit.cfg.len()).to_le_bytes());
         for atom in unit.cfg.iter() {
             key.part(b"cfg").part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|s| s.as_bytes()));
         }
-        key.part(&(unit.deps.len() as u64).to_le_bytes());
+        key.part(&len64(unit.deps.len()).to_le_bytes());
         for dep in unit.deps.iter() {
             let input = units.get(dep.unit.index()).copied().flatten().ok_or_else(|| BootstrapError::Units(fmt_msg(
                 format_args!("missing script input for {}", dep.name.as_str()), alloc,

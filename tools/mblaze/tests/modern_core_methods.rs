@@ -1,3 +1,9 @@
+use core::hint::black_box;
+use core::ptr;
+use core::ptr::{read_volatile, write_volatile};
+use std::hint::black_box as std_black_box;
+use std::ptr::{read_volatile as load, write_volatile as store};
+
 const CEIL: u128 = u128::MAX.div_ceil(2);
 const ROUNDED: i32 = (-23i32).next_multiple_of(-8);
 const CHECKED: Option<u8> = 255u8.checked_next_multiple_of(2);
@@ -65,7 +71,45 @@ fn split_index(calls: &mut usize) -> usize {
     1
 }
 
+struct Count {
+    value: usize,
+}
+
 fn main() {
+    let diff = core::hint::black_box(0xabu8 ^ 0xcdu8);
+    assert_eq!(diff, 0x66u8);
+    let explicit = black_box::<u32>(1);
+    assert_eq!(explicit, 1u32);
+    assert_eq!(black_box(i64::MIN), i64::MIN);
+    assert_eq!(black_box(usize::MAX), usize::MAX);
+    assert_eq!(black_box(u128::MAX), u128::MAX);
+    let mut evaluations = 0usize;
+    let count = black_box(Count { value: split_index(&mut evaluations) });
+    assert_eq!(count.value, 1usize);
+    assert_eq!(evaluations, 1usize);
+    let sample = std_black_box(SAMPLE);
+    assert_eq!(sample[1], 2u8);
+    let mut secret = black_box([0xabu8, 0xcdu8]);
+    let p = black_box(secret.as_mut_ptr());
+    unsafe {
+        assert_eq!(read_volatile(p.add(1)), 0xcdu8);
+        write_volatile(p.add(1), 1u8);
+        assert_eq!(load(p.add(1)), 1u8);
+        ptr::write_volatile(p.add(1), 0u8);
+        assert_eq!(core::ptr::read_volatile(p), 0xabu8);
+        assert_eq!(p.add(1).read_volatile(), 0u8);
+        p.write_volatile(0u8);
+    }
+    let mut wide = u128::MAX;
+    unsafe {
+        store(black_box(&mut wide), 1u128);
+        assert_eq!(read_volatile(black_box(&wide)), 1u128);
+        write_volatile::<u128>(&mut wide, u128::MAX);
+        assert_eq!(ptr::read_volatile(&wide), u128::MAX);
+        ptr::write_volatile(&mut wide, 0u128);
+    }
+    assert_eq!(wide, 0u128);
+    assert_eq!(secret[0], 0u8);
     integers(u128::MAX, i128::MIN);
     predicates(even);
     let (head, end) = SPLIT.unwrap();
@@ -74,7 +118,7 @@ fn main() {
     check_chunks::<2>(SAMPLE);
 
     let mut words = [1u32, 2, 3, 4, 5];
-    let p: *const u32 = words.as_ptr();
+    let p: *const u32 = black_box(words.as_ptr());
     let q: *mut u32 = words.as_mut_ptr();
     let same: *mut u32 = q.with_addr(p.addr());
     assert!(same.is_aligned());

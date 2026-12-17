@@ -95,7 +95,7 @@ pub use parallel::{BodyRunner, BodySlot, FrozenBodies, SerialRunner};
 
 /// Queue references and WorldFnId use u32. Keep the new count representable
 /// too, without imposing a smaller limit on unrelated specializations.
-const MAX_REACHABLE_INSTANCES: usize = u32::MAX as usize;
+const MAX_REACHABLE_INSTANCES: usize = crate::index(u32::MAX);
 const MAX_INSTANCE_RECURSION: usize = 128;
 
 fn can_discover_instance(count: usize, depth: usize) -> bool {
@@ -169,7 +169,7 @@ fn source_anchor<'a>(
     let (loc, fixed) = info.local_location
         .or_else(|| locations.locate(info.krate, key, info.text))
         .ok_or(SiteGap::NoAnchor { item })?;
-    let file = names.crates().get(info.krate).and_then(|c| c.files.get(loc.file as usize))
+    let file = names.crates().get(info.krate).and_then(|c| c.files.get(crate::index(loc.file)))
         .ok_or(SiteGap::NoShownFile { item, krate: info.krate, file: loc.file })?;
     Ok((*file, loc.offset, fixed))
 }
@@ -586,7 +586,7 @@ impl<M: core::ops::Deref<Target = [Option<ScopeItemKey>]>> BlockText<'_, M> {
         {
             let block = calls.get(i)?.block;
             let n = calls.get(..i)?.iter().filter(|c| c.block == block).count();
-            ((*self.modules.get(block as usize)?)?, n)
+            ((*self.modules.get(crate::index(block))?)?, n)
         } else {
             let n = self.nested.head_calls.iter()
                 .position(|c| c.path.start == start || c.range.start == start)?;
@@ -649,8 +649,8 @@ impl<'n> BodyScopes<'_, 'n> {
         }
         // The nested-item scanner omits leading documentation comments.
         let edition = world.names.edition(info.krate);
-        let a = signature_start(declared.text, edition, world.alloc)? as usize;
-        let b = signature_start(info.text, edition, world.alloc)? as usize;
+        let a = crate::index(signature_start(declared.text, edition, world.alloc)?);
+        let b = crate::index(signature_start(info.text, edition, world.alloc)?);
         (declared.text.get(a..)? == info.text.get(b..)?).then_some(found.key)
     }
 
@@ -669,7 +669,7 @@ impl<'n> BodyScopes<'_, 'n> {
         let alloc = self.scope.names.alloc();
         let call = match at {
             CallAt::Item { start } => self.hand.as_ref().and_then(|h| h.call_key(self.krate.key, start)),
-            CallAt::Expansion { expansion, start } => expanded.get(expansion as usize)
+            CallAt::Expansion { expansion, start } => expanded.get(crate::index(expansion))
                 .ok_or("missing expansion writer")?.call_key(
                     self.krate.key, start.checked_add(WRAP_OPEN).ok_or("expansion call offset overflow")?,
                 ),
@@ -680,7 +680,7 @@ impl<'n> BodyScopes<'_, 'n> {
             let module = match (call, block.parent, ordinal) {
                 (Some(key), Some(parent), Some(n)) => {
                     let name = expansion_block_name(key, n, alloc);
-                    (*modules.get(parent as usize).ok_or("missing expansion parent block")?).map(|outer| {
+                    (*modules.get(crate::index(parent)).ok_or("missing expansion parent block")?).map(|outer| {
                         blaze_scope::task::key_of(self.krate.key, outer, "mod", name.as_str(), 0)
                     }).filter(|key| self.krate.chains.get(key).is_some())
                 }
@@ -694,7 +694,7 @@ impl<'n> BodyScopes<'_, 'n> {
         // Items which require their own module must have one.
         for item in scan.nested.items.iter() {
             if item.block != 0 && item.kind.makes_module()
-                && modules.get(item.block as usize).ok_or("missing expansion item block")?.is_none()
+                && modules.get(crate::index(item.block)).ok_or("missing expansion item block")?.is_none()
             {
                 return Err("scope did not index an expansion block containing a module-level declaration");
             }
@@ -720,12 +720,12 @@ impl<'n> BodyScopes<'_, 'n> {
                             view.expansion_call_at(j).map_err(|_| "missing expansion call")?,
                         )?;
                     }
-                    expanded.get(expansion as usize).ok_or("missing expansion")?
+                    expanded.get(crate::index(expansion)).ok_or("missing expansion")?
                         .at_open(open.checked_add(WRAP_OPEN).ok_or("expansion block offset overflow")?)
                 }
             };
             let parent = match view.scope(id).map_err(|_| "invalid scope")?.parent {
-                Some(p) => *modules.get(p.0 as usize).ok_or("missing parent scope")?,
+                Some(p) => *modules.get(crate::index(p.0)).ok_or("missing parent scope")?,
                 None => self.scope.module,
             };
             modules.push(own.unwrap_or(parent));
@@ -754,7 +754,7 @@ impl<'d, 'n: 'd> MacroNames<'d> for BodyScopes<'_, 'n> {
         loop {
             let pos = offset.checked_add(WRAP_OPEN).ok_or("expansion offset overflow")?;
             let end = pos.checked_add(1).ok_or("expansion range overflow")?;
-            if let Some(module) = expanded.get(writer as usize).ok_or("missing expansion writer")?.enclosing(pos, end, 1) {
+            if let Some(module) = expanded.get(crate::index(writer)).ok_or("missing expansion writer")?.enclosing(pos, end, 1) {
                 return Ok(Some(module));
             }
             match expansions.call_at(writer).ok_or("missing parent call")? {
@@ -851,7 +851,7 @@ impl ValueNames for ModuleValues<'_, '_> {
             for u in block {
                 let site = match modules.as_ref() {
                     Some(m) => {
-                        let Some(&site) = m.get(u.scope.0 as usize) else { return Some(ValueName::Need) };
+                        let Some(&site) = m.get(crate::index(u.scope.0)) else { return Some(ValueName::Need) };
                         site
                     }
                     None => self.module,
@@ -978,7 +978,7 @@ impl<'n> BlockUses<'n> {
         modules: Option<&[ScopeItemKey]>,
     ) -> Option<&mut BlockAliases<'n>> {
         let site = match modules {
-            Some(m) => *m.get(scope.0 as usize)?,
+            Some(m) => *m.get(crate::index(scope.0))?,
             None => self.module,
         };
         let key = (scope, site, modules.is_some(), view.rows.len());
@@ -1454,7 +1454,7 @@ impl BootstrapWorld<'_, '_> {
         // Only blocks inside this body precede its generic parameters. A full
         // module lookup would also find items inherited through the module glob.
         let Some(imports) = self.block_imports.get(&owner) else { return false };
-        let Some(&visible) = imports.get(scope.0 as usize) else { return false };
+        let Some(&visible) = imports.get(crate::index(scope.0)) else { return false };
         // index_block_imports appends the enclosing item's imports last.
         let Ok(inherited) = self.declaration_imports(owner) else { return false };
         let Some(count) = visible.len().checked_sub(inherited.len()) else { return false };
@@ -1482,7 +1482,7 @@ impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
         alloc: Alloc<'_>,
     ) -> Result<blaze_scope::names::Resolved, blaze_scope::names::PathError> {
         if let Some((owner, scope)) = block {
-            if let Some(imports) = self.block_imports.get(&owner).and_then(|sets| sets.get(scope.0 as usize)) {
+            if let Some(imports) = self.block_imports.get(&owner).and_then(|sets| sets.get(crate::index(scope.0))) {
                 if let Some(found) = imported_path(self.names, imports, ns, written, alloc) {
                     return Ok(found);
                 }
@@ -1706,7 +1706,7 @@ fn crate_code_inputs<'n>(
         return None;
     }
     for module in c.tree.modules.iter() {
-        c.files.get(module.file as usize)?;
+        c.files.get(crate::index(module.file))?;
         c.decls.get(&module.key)?;
         c.done.get(&module.key)?;
     }
@@ -1804,7 +1804,7 @@ fn crate_code_inputs<'n>(
                 At::File(index) => index,
                 At::Expansion(call) => c.tables.calls.get(&call)?.loc.file,
             };
-            let from = c.files.get(file as usize)?;
+            let from = c.files.get(crate::index(file))?;
             let path = blaze_scope::included::included_file(
                 env.read_folder(), Some(env.seen()), from.path, written, arena.alloc(),
             )?;
@@ -2664,7 +2664,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let c = self.names.krate(info.krate);
         let owner = info.container.and_then(|key| self.items.get(&key)).unwrap_or(&info);
         let path = match self.names.place(owner.scope_key).map(|p| p.at) {
-            Some(At::File(file)) => c.files.get(file as usize).map(|f| f.path),
+            Some(At::File(file)) => c.files.get(crate::index(file)).map(|f| f.path),
             Some(At::Expansion(call)) => c.tables.calls.get(&call).map(|src| src.written),
             None => None,
         };
@@ -2858,7 +2858,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 member_preds.push(PClause::Trait { trait_: meta, args: self_args });
             }
         }
-        let mut identity = Buffer::with_capacity_in(generics as usize, self.alloc);
+        let mut identity = Buffer::with_capacity_in(crate::index(generics), self.alloc);
         for i in 0..generics {
             let node = scope.identity_param(i);
             identity.push(self.tys.intern(node).map_err(|e| BootstrapError::Front(
@@ -3268,7 +3268,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let Ok(range) = view.name_range(name) else { return };
         let Ok(written) = view.text_at(range) else { return };
         let text = match view.item_relative(range) {
-            Some(r) => info.text.get(r.start as usize..r.end as usize)
+            Some(r) => info.text.get(crate::index(r.start)..crate::index(r.end))
                 .unwrap_or_else(|| self.bump.alloc_str(written)),
             None => self.bump.alloc_str(written),
         };
@@ -3307,7 +3307,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         // Fields may reference Self through a pointer or function signature.
         // The type used there is the same instantiation returned by a constructor.
         let generics = scope.total_count();
-        let mut param_tys = Buffer::with_capacity_in(generics as usize, self.alloc);
+        let mut param_tys = Buffer::with_capacity_in(crate::index(generics), self.alloc);
         let alloc = self.alloc;
         let bad = |err| BootstrapError::Front(fmt_msg(
             format_args!("constructing Self for {:?}: {err:?}", info.name), alloc,
@@ -3528,9 +3528,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         // Synthesize constructor `FnSig`s for tuple structs and tuple enum variants.
 
         for &(ckey, vidx, fstart, flen) in ctor_records.iter() {
-            let mut c_inputs = Buffer::with_capacity_in(flen as usize, self.alloc);
-            let lo = fstart as usize;
-            let slice = fields.get(lo..).and_then(|tail| tail.get(..flen as usize))
+            let mut c_inputs = Buffer::with_capacity_in(crate::index(flen), self.alloc);
+            let lo = crate::index(fstart);
+            let slice = fields.get(lo..).and_then(|tail| tail.get(..crate::index(flen)))
                 .ok_or_else(|| BootstrapError::Front(fmt_msg(
                     format_args!("invalid constructor field range for {ckey:?}"), alloc,
                 )))?;
@@ -3662,7 +3662,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 // Fill omitted trailing trait arguments from the trait's declared defaults
                 // (e.g. `impl Add for T` fills `Rhs = Self`).
                 if let Some(tr_def) = ctx.buckets.traits.get(&tr) {
-                    let expected = tr_def.generics as usize;
+                    let expected = crate::index(tr_def.generics);
                     while full_args.len() < expected {
                         let def_idx = full_args.len().saturating_sub(1);
                         let Some(Some(def_ty)) = tr_def.defaults.get(def_idx).copied() else {
@@ -4582,7 +4582,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
             let spelling = child.text(block, child.name.ok_or_else(malformed)?);
             let name = blaze_scope::task::unraw(spelling);
-            let text = block.get(child.range.start as usize..child.range.end as usize).ok_or_else(malformed)?;
+            let text = block.get(crate::index(child.range.start)..crate::index(child.range.end)).ok_or_else(malformed)?;
             let key = anon_const_key(block_key, 11, child.range.start);
             if self.items.get(&key).is_some() {
                 // The export pass filed this declaration and its lexical binding.
@@ -4668,9 +4668,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut outer_imports: &'n [BlockImport<'n>] = &[];
         if let Some(&(outer, block)) = self.enclosing_blocks.get(&owner) {
             outer_traits = *self.block_traits.get(&outer)
-                .and_then(|sets| sets.get(block.0 as usize)).ok_or_else(invalid)?;
+                .and_then(|sets| sets.get(crate::index(block.0))).ok_or_else(invalid)?;
             outer_imports = *self.block_imports.get(&outer)
-                .and_then(|sets| sets.get(block.0 as usize)).ok_or_else(invalid)?;
+                .and_then(|sets| sets.get(crate::index(block.0))).ok_or_else(invalid)?;
         }
         let traits = self.module_traits(info.module, None, scratch).map_err(|why| {
             BootstrapError::Front(fmt_msg(
@@ -4695,12 +4695,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             let id = ScopeId(u32::try_from(i).map_err(|_| invalid())?);
             let block = view.scope(id).map_err(|_| invalid())?;
             let inherited = match block.parent {
-                Some(p) => *sets.get(p.0 as usize).ok_or_else(invalid)?,
+                Some(p) => *sets.get(crate::index(p.0)).ok_or_else(invalid)?,
                 None => root,
             };
             let mut added = Buffer::new_in(scratch);
             let parent_imports = match block.parent {
-                Some(p) => *imports.get(p.0 as usize).ok_or_else(invalid)?,
+                Some(p) => *imports.get(crate::index(p.0)).ok_or_else(invalid)?,
                 None => outer_imports,
             };
             let mut declarations = Buffer::new_in(scratch);
@@ -4808,7 +4808,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
     /// A local item's signature sees the block declaring it, before its own body exists.
     fn declaration_imports(&self, key: ItemKey) -> Result<&'n [BlockImport<'n>], BootstrapError<'n>> {
         let Some(&(owner, scope)) = self.enclosing_blocks.get(&key) else { return Ok(&[]) };
-        self.block_imports.get(&owner).and_then(|sets| sets.get(scope.0 as usize)).copied()
+        self.block_imports.get(&owner).and_then(|sets| sets.get(crate::index(scope.0))).copied()
             .ok_or_else(|| BootstrapError::Front(fmt_msg(
                 format_args!("missing declaration scope {scope:?} of {key:?} in {owner:?}"), self.alloc,
             )))
@@ -4871,12 +4871,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         for (i, &ns) in body.path_ns.iter().enumerate() {
             // Projected ranges lose the identity of blocks introduced by a macro.
             let path = body.paths.get(i).ok_or_else(invalid)?;
-            let site = *modules.get(path.scope.0 as usize).ok_or_else(invalid)?;
+            let site = *modules.get(crate::index(path.scope.0)).ok_or_else(invalid)?;
             let mut local_def = None;
             if ns == PathNs::Value && path.segments.len == 1 && path.anchor.is_none()
                 && !path.inferred_enum
             {
-                let name = body.segments.get(path.segments.start as usize).ok_or_else(invalid)?.name;
+                let name = body.segments.get(crate::index(path.segments.start)).ok_or_else(invalid)?.name;
                 if let Some(key) = self.block_value(owner, path.scope, name) {
                     local_def = Some(match self.items.get(&key).ok_or_else(invalid)?.detail {
                         ItemDetail::Fn { .. } => Def::Fn(key),
@@ -5112,10 +5112,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     if let Some(&value) = self.block_values.get(&(owner, id.0, name)) {
                         return Some(value);
                     }
-                    at = *parents.get(id.0 as usize)?;
-                    let visible = *imports.get(id.0 as usize)?;
+                    at = *parents.get(crate::index(id.0))?;
+                    let visible = *imports.get(crate::index(id.0))?;
                     let inherited = match at {
-                        Some(parent) => *imports.get(parent.0 as usize)?,
+                        Some(parent) => *imports.get(crate::index(parent.0))?,
                         None => match self.declaration_imports(owner) {
                             Ok(outer) => outer,
                             Err(_) => return None,
@@ -5157,7 +5157,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut rendered = Text::new_in(alloc);
         let mut from = 0;
         for (start, mark) in marks.as_mut_slice().iter_mut() {
-            let at = *start as usize;
+            let at = crate::index(*start);
             let rest = source.get(at..).ok_or_else(|| invalid("mark offset"))?;
             if rest.strip_prefix("$crate").map_or(false, |after| after.trim_start().starts_with("::")) {
                 rendered.push_str(source.get(from..at).ok_or_else(|| invalid("mark order"))?);
@@ -5189,7 +5189,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             format_args!("invalid local item in {:?} at {:?}", owner.name, local.range), self.alloc,
         ));
         let range = view.item_relative(local.range).ok_or_else(invalid)?;
-        let text = owner.text.get(range.start as usize..range.end as usize).ok_or_else(invalid)?;
+        let text = owner.text.get(crate::index(range.start)..crate::index(range.end)).ok_or_else(invalid)?;
         Ok((text, owner.local_marks))
     }
 
@@ -5210,7 +5210,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             format_args!("invalid local item ({stage}) in {:?} at {:?}", owner.name, local.range), alloc,
         ));
         let krate = self.names.krate(owner.krate);
-        let module = *modules.get(block.0 as usize).ok_or_else(|| invalid("module"))?;
+        let module = *modules.get(crate::index(block.0)).ok_or_else(|| invalid("module"))?;
         let (text, local_marks) = self.local_item_source(owner, view, local)?;
         let outline = blaze_zir::file_items::outline_item(text, krate.edition, self.alloc);
         let mut children = outline.children(None);
@@ -5249,7 +5249,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         // Its source occurrence and the module copy denote one definition.
         let parent = view.scope(block).map_err(|_| invalid("block"))?.parent;
         let inherited = match parent {
-            Some(id) => *modules.get(id.0 as usize).ok_or_else(|| invalid("parent module"))?,
+            Some(id) => *modules.get(crate::index(id.0)).ok_or_else(|| invalid("parent module"))?,
             None => owner.module,
         };
         if module != inherited {
@@ -5655,7 +5655,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             Some(AnonSource::Written(_)) | None => None,
                         };
                         let site = match scope {
-                            Some(block) => *modules.get(block.0 as usize).ok_or_else(bad_block)?,
+                            Some(block) => *modules.get(crate::index(block.0)).ok_or_else(bad_block)?,
                             None => module,
                         };
                         let origin = if range.in_expansion() {
@@ -5786,12 +5786,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         );
                         use blaze_typeck::{Cause, CheckError, Malformed, Recorded};
                         let site = if let CheckError::UnknownInCleanBody { at: Recorded::ExprTy(expr) } = &err {
-                            tc_body.expr_ranges.get(expr.0 as usize)
+                            tc_body.expr_ranges.get(crate::index(expr.0))
                         } else if let CheckError::Malformed(Malformed::ArrayLength { cause, .. }) = &err {
                             match cause {
                                 Cause::Expr(expr) | Cause::Clause { expr, .. } =>
-                                    tc_body.expr_ranges.get(expr.0 as usize),
-                                Cause::Pat(pat) => tc_body.pat_ranges.get(pat.0 as usize),
+                                    tc_body.expr_ranges.get(crate::index(expr.0)),
+                                Cause::Pat(pat) => tc_body.pat_ranges.get(crate::index(pat.0)),
                                 Cause::Written(range) => Some(range),
                                 Cause::Body => None,
                             }
@@ -5803,7 +5803,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             Err(gap) => append_msg(&mut message, format_args!(" source unavailable: {gap:?}")),
                         }
                         if let Some(site) = site {
-                            if let Some(source) = text.get(site.start as usize..site.end as usize) {
+                            if let Some(source) = text.get(crate::index(site.start)..crate::index(site.end)) {
                                 append_msg(&mut message, format_args!(" + {}..{} {source:?}", site.start, site.end));
                             }
                         }
@@ -5951,7 +5951,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 {
                     continue;
                 }
-                let Some(source) = text.get(site.start as usize..site.end as usize) else { continue };
+                let Some(source) = text.get(crate::index(site.start)..crate::index(site.end)) else { continue };
                 let Some(&ty) = checked.expr_ty.get(i) else { continue };
                 if let Ok(node) = types.node(ty) {
                     append_msg(&mut message, format_args!("\n  expression {i} {source:?} {node:?}"));
@@ -5969,8 +5969,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 }
             }
             for diag in checked.diags.iter().take(16) {
-                let start = diag.at.start as usize;
-                let end = diag.at.end as usize;
+                let start = crate::index(diag.at.start);
+                let end = crate::index(diag.at.end);
                 if let Some(fragment) = text.get(start..end).filter(|s| s.len() <= 96) {
                     append_msg(&mut message, format_args!("\n  {:?} at {start}..{end} {fragment:?}", diag.code));
                 }
@@ -6196,12 +6196,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 append_msg(message, format_args!("\n  cannot inspect world type {i}: {why:?}"));
                 return;
             }
-            let hit = i == array.0 as usize || children.iter().any(|t| {
-                matches!(contains.get(t.0 as usize), Some(&true))
+            let hit = i == crate::index(array.0) || children.iter().any(|t| {
+                matches!(contains.get(crate::index(t.0)), Some(&true))
             });
             contains.push(hit);
         }
-        let hit = |t: PTy| matches!(contains.get(t.0 as usize), Some(&true));
+        let hit = |t: PTy| matches!(contains.get(crate::index(t.0)), Some(&true));
         let mut owners: Buffer<'_, ItemKey> = Buffer::new_in(self.alloc);
         let pending = self.pending_signatures.borrow();
         for &key in self.items.keys() {
@@ -6258,7 +6258,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
     /// Field indices refer to the ADT's flat field table, across all variants.
     fn describe_field(&self, adt: ItemKey, field: u32, message: &mut Text<'_>) {
-        let ty = self.adts.get(&adt).and_then(|a| a.fields.get(field as usize))
+        let ty = self.adts.get(&adt).and_then(|a| a.fields.get(crate::index(field)))
             .map(|f| self.tys.view().node(f.ty));
         self.describe_item("ADT", adt, message);
         append_msg(message, format_args!(" field {field} {ty:?}"));
@@ -6349,7 +6349,7 @@ impl World for BootstrapWorld<'_, '_> {
 
     fn traits_in_scope(&self, _seal: Seal, scope: ScopeId) -> Fetch<&[ItemKey]> {
         let owner = self.active_owner.ok_or(Missing)?;
-        self.block_traits.get(&owner).and_then(|sets| sets.get(scope.0 as usize))
+        self.block_traits.get(&owner).and_then(|sets| sets.get(crate::index(scope.0)))
             .copied().ok_or(Missing)
     }
 
@@ -6360,7 +6360,7 @@ impl World for BootstrapWorld<'_, '_> {
         path: PathIdx,
         segments: &[Name],
     ) -> Fetch<PathAnswer> {
-        let Some(&(ns, mark, module, local_def)) = self.active_paths.get(path.0 as usize) else {
+        let Some(&(ns, mark, module, local_def)) = self.active_paths.get(crate::index(path.0)) else {
             return Ok(Err(PathMiss::Whole));
         };
         // Typeck synthesizes these names outside ZIR's name table. Scope takes
@@ -6602,7 +6602,7 @@ impl World for BootstrapWorld<'_, '_> {
         let Some(entry) = self.checked_bodies.get(&owner) else {
             return Err(Missing);
         };
-        let row = ordinal as usize;
+        let row = crate::index(ordinal);
         if row >= entry.checked.closures.len() {
             return Ok(None);
         }
@@ -6813,7 +6813,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
         let Some(scope) = p.scope else { return Ok(None) };
         let range = view.site(view.path_range(path)?)?;
         let invalid = || Refused::Form { what: "invalid alias path index", range };
-        let module = *self.modules.get(scope.0 as usize).ok_or_else(invalid)?;
+        let module = *self.modules.get(crate::index(scope.0)).ok_or_else(invalid)?;
         let mut texts = Buffer::new_in(self.alloc);
         if p.absolute {
             texts.push("{{root}}");
@@ -6958,7 +6958,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
             return Err(Refused::Form { what: "unevaluated local array length", range: view.site(range)? });
         }
         if let Some(resolved) = scope.and_then(|scope| {
-            let site = *self.modules.get(scope.0 as usize)?;
+            let site = *self.modules.get(crate::index(scope.0))?;
             self.ctx.path(Some((self.owner, scope)), site, Namespace::Values, written, self.alloc).ok()
         }) {
             let key = to_tc_key(resolved.def.key);
@@ -7243,7 +7243,7 @@ impl blaze_build::type_name::TypeNames for WorldLayoutFacts<'_, '_, '_> {
         for _ in 0..=self.world.items.len() {
             if let Some(&(adt, index, _)) = self.world.variant_parents.get(&at) {
                 let Some(info) = self.world.items.get(&adt) else { return false };
-                let Some(v) = self.world.names.variants(info.scope_key).and_then(|vs| vs.get(index as usize)) else {
+                let Some(v) = self.world.names.variants(info.scope_key).and_then(|vs| vs.get(crate::index(index))) else {
                     return false;
                 };
                 suffix.push(blaze_scope::task::unraw(v.name));
@@ -7283,7 +7283,7 @@ impl blaze_build::type_name::TypeNames for WorldLayoutFacts<'_, '_, '_> {
 
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
         let Some(info) = self.world.items.get(&adt) else { return false };
-        let Some(v) = self.world.names.variants(info.scope_key).and_then(|vs| vs.get(variant as usize)) else {
+        let Some(v) = self.world.names.variants(info.scope_key).and_then(|vs| vs.get(crate::index(variant))) else {
             return false;
         };
         out(blaze_scope::task::unraw(v.name));
@@ -7632,7 +7632,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
         let range = zir.expr_range(expr).ok()?;
         let text = zir.text_at(range).ok()?;
         let checked = &self.world.checked_bodies.get(&owner)?.checked;
-        let ty = *checked.expr_ty.get(expr.0 as usize)?;
+        let ty = *checked.expr_ty.get(crate::index(expr.0))?;
         parse_float_bits(text, checked.types.view().node(ty).ok()?, self.facts.scratch)
     }
 
@@ -7641,7 +7641,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
         let range = zir.pat_range(pat).ok()?;
         let text = zir.text_at(range).ok()?;
         let checked = &self.world.checked_bodies.get(&owner)?.checked;
-        let ty = *checked.pat_ty.get(pat.0 as usize)?;
+        let ty = *checked.pat_ty.get(crate::index(pat.0))?;
         // AIR applies the sign of a NegLit after reading the magnitude.
         let magnitude = text.trim_start().trim_start_matches('-');
         parse_float_bits(magnitude, checked.types.view().node(ty).ok()?, self.facts.scratch)
@@ -7815,24 +7815,17 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
     }
 
     fn const_record(&self, item: ItemKey, args: &[PTy]) -> Option<&dyn DataRead> {
-        if args.is_empty() {
+        let rkey = if args.is_empty() {
             let ikey = instance_key(item_symbol_id(item), List::EMPTY, PTys::EMPTY, self.facts.scratch).ok()?;
-            let rkey = RecordKey::of(ikey);
-            return self
-                .world
-                .const_store
-                .records
-                .get(&rkey)
-                .map(|r| &r.data as &dyn DataRead);
-        }
-        let mut key_vec = Buffer::with_capacity_in(args.len(), self.facts.scratch);
-        key_vec.extend_from_slice(args);
-        let rkey = self.pre_eval_consts.get(&(item, key_vec))?;
-        self.world
-            .const_store
-            .records
-            .get(rkey)
-            .map(|r| &r.data as &dyn DataRead)
+            RecordKey::of(ikey)
+        } else {
+            let mut key_vec = Buffer::with_capacity_in(args.len(), self.facts.scratch);
+            key_vec.extend_from_slice(args);
+            *self.pre_eval_consts.get(&(item, key_vec))?
+        };
+        let record = self.world.const_store.records.get(&rkey)?;
+        let data: &dyn DataRead = &record.data;
+        Some(data)
     }
 
     fn promoted_record(&self, owner: ItemKey, borrow: ExprId, args: &[PTy]) -> Option<&dyn DataRead> {
@@ -7936,7 +7929,7 @@ fn body_const_recipe<'n>(
     for &borrow in entry.checked.promoted.iter() {
         // An explicit borrow evaluates the operand including its adjustments. For
         // indexing and implicit borrows the builder applies the outer adjustments.
-        let expr = entry.tc_body.exprs.get(borrow.0 as usize).ok_or_else(|| BootstrapError::Front(fmt_msg(
+        let expr = entry.tc_body.exprs.get(crate::index(borrow.0)).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("invalid promoted expression {borrow:?} in {owner:?}"), alloc,
         )))?;
         let (root, skip_adjusts) = if let blaze_typeck::Expr::Ref { operand, .. } = expr {
@@ -7965,7 +7958,7 @@ fn body_const_recipe<'n>(
     // AIR uses the enclosing struct expression's ADT arguments for the
     // default constant, independently of the enclosing function's args.
     for (&expr, &item) in checked.default_fields.column::<0>().iter().zip(checked.default_fields.column::<2>()) {
-        let ty = *checked.expr_ty.get(expr.0 as usize).ok_or_else(|| BootstrapError::Build(fmt_msg(
+        let ty = *checked.expr_ty.get(crate::index(expr.0)).ok_or_else(|| BootstrapError::Build(fmt_msg(
             format_args!("missing field default type at {expr:?} in {owner:?}"), alloc,
         )))?;
         let node = checked_tys.node(ty);
@@ -8199,7 +8192,7 @@ fn describe_checked_types(
         children.clear();
         let invalid = matches!(node, PNode::Error | PNode::Infer)
             || types.children_of(node, &mut children).is_err()
-            || children.iter().any(|ty| !matches!(bad.get(ty.0 as usize), Some(&false)));
+            || children.iter().any(|ty| !matches!(bad.get(crate::index(ty.0)), Some(&false)));
         bad.push(invalid);
     }
     let body = entry.body_view();
@@ -8211,13 +8204,13 @@ fn describe_checked_types(
         };
         let mut shown = 0;
         for (i, &ty) in rows.iter().enumerate() {
-            if matches!(bad.get(ty.0 as usize), Some(&false)) { continue; }
+            if matches!(bad.get(crate::index(ty.0)), Some(&false)) { continue; }
             // A struct pattern's `..` survives as an unused placeholder row.
             if pattern && matches!(body.pats.get(i), Some(blaze_typeck::Pat::Missing)) { continue; }
             append_msg(message, format_args!("\n  {kind} {i} {ty:?} {:?}", types.node(ty)));
             if let Some(site) = sites.get(i) {
-                let start = site.start as usize;
-                let end = site.end as usize;
+                let start = crate::index(site.start);
+                let end = crate::index(site.end);
                 let fragment = entry.text.get(start..end).filter(|text| text.len() <= 120);
                 append_msg(message, format_args!(" at {start}..{end} {fragment:?}"));
             }
@@ -8260,7 +8253,7 @@ impl<'a> Binding<'a> {
         Ok(match self {
             Self::Local(id) => Target {
                 space: Space::Func,
-                symbol: functions.get(id.0 as usize).ok_or_else(|| BootstrapError::Build(fmt_msg(
+                symbol: functions.get(crate::index(id.0)).ok_or_else(|| BootstrapError::Build(fmt_msg(
                     format_args!("missing local function {} for data relocation", id.0), *outside.allocator(),
                 )))?.symbol,
             },
@@ -8443,11 +8436,11 @@ impl<'s, 'a> Reachability<'s, 'a> {
             prior = 0;
         } else {
             node = *self.nodes.get(root)?;
-            if self.queue.get(node.row as usize)?.1.item == item {
-                prior = node.count as usize;
+            if self.queue.get(crate::index(node.row))?.1.item == item {
+                prior = crate::index(node.count);
                 node.count = node.count.checked_add(1)?;
             } else {
-                let branch = (bits & 1) as usize;
+                let branch = usize::from(bits & 1 != 0);
                 let slot = node.children.get_mut(branch)?;
                 let (child, count) = self.increment_path(*slot, row, item, bits >> 1)?;
                 *slot = child;
@@ -8564,8 +8557,8 @@ impl<'s, 'a> Reachability<'s, 'a> {
 #[test]
 fn wide_reachability_is_limited_by_row_capacity() {
     assert!(can_discover_instance(1 << 20, 0));
-    assert!(can_discover_instance(u32::MAX as usize - 1, MAX_INSTANCE_RECURSION));
-    assert!(!can_discover_instance(u32::MAX as usize, 0));
+    assert!(can_discover_instance(crate::index(u32::MAX) - 1, MAX_INSTANCE_RECURSION));
+    assert!(!can_discover_instance(crate::index(u32::MAX), 0));
     assert!(!can_discover_instance(1 << 20, MAX_INSTANCE_RECURSION + 1));
 }
 
@@ -8579,7 +8572,7 @@ fn recursion_limit_counts_ancestors_not_siblings() {
     for chain in [false, true] {
         let mut seen = with alloc = alloc { Reachability::new(items.len()) };
         for i in 0..=MAX_INSTANCE_RECURSION + 1 {
-            let n = ground.usize_value(i as u64).unwrap();
+            let n = ground.usize_value(crate::len64(i)).unwrap();
             let instance = Instance { item: ItemKey(1), args: ground.intern_list(&[n]).unwrap() };
             let key = seen.key(instance, ground.view(), alloc).unwrap();
             let result = seen.discover(&items, key, instance, alloc);
@@ -8731,9 +8724,9 @@ fn changed_keys<'a>(
         if *count != 0 && *start == 0 {
             return Err(BootstrapError::Cli(fmt_msg(format_args!("zero first line for {path}"), alloc)));
         }
-        let first = if *count == 0 { *start as usize } else { *start as usize - 1 };
+        let first = if *count == 0 { crate::index(*start) } else { crate::index(*start) - 1 };
         let file = files.get_mut(index).ok_or_else(|| missing_file(path))?;
-        file.edits.push((first, first + *count as usize));
+        file.edits.push((first, first + crate::index(*count)));
     }
     let mut active: Buffer<'a, bool> = Buffer::new_in(alloc);
     for krate in world.names.crates() {
@@ -8762,7 +8755,7 @@ fn changed_keys<'a>(
         };
         let Some(path) = file.path.strip_prefix("/workspace/") else { continue };
         let Some(&index) = paths.get(path) else { continue };
-        if files.get_mut(index).ok_or_else(|| missing_file(path))?.intersects(offset as usize, info.text.len()) {
+        if files.get_mut(index).ok_or_else(|| missing_file(path))?.intersects(crate::index(offset), info.text.len()) {
             keys.push(key);
         }
     }
@@ -8778,10 +8771,10 @@ fn changed_keys<'a>(
         let path = path.as_str();
         let file = paths.get(path).and_then(|&index| files.get(index)).ok_or_else(|| missing_file(path))?;
         let (ranges, first, end) = if *count == 0 {
-            (file.interiors.as_slice(), *start as usize, *start as usize + 1)
+            (file.interiors.as_slice(), crate::index(*start), crate::index(*start) + 1)
         } else {
-            let first = *start as usize - 1;
-            (file.bodies.as_slice(), first, first + *count as usize)
+            let first = crate::index(*start) - 1;
+            (file.bodies.as_slice(), first, first + crate::index(*count))
         };
         let mut cursor = first;
         let mut i = ranges.partition_point(|range| range.1 <= cursor);
@@ -8950,7 +8943,7 @@ fn pointer_template_eligible<'s>(
     }
     let (file, start, fixed) = source_anchor(world.names, &world.locations, &world.items, item).ok()?;
     let text = world.items.get(&item)?.text;
-    let at = start as usize;
+    let at = crate::index(start);
     let end = at.checked_add(text.len())?;
     if fixed || file.text.get(at..end)? != text {
         return None;
@@ -8987,14 +8980,14 @@ fn pointer_template_body(body: blaze_lir::Verified<'_>) -> bool {
         return false;
     }
     let signature = view.sig(SigId(view.head.sig));
-    if signature.conv != Conv::C as u8 || signature.bits != 0
+    if !matches!(Conv::from_byte(signature.conv), Some(Conv::C)) || signature.bits != 0
         || signature.params.len() != 1 || signature.rets.len() != 1
     {
         return false;
     }
     let Some(&arg) = signature.params.first() else { return false };
-    if arg.ty != Ty::PTR.0 || arg.kind != ParamKind::Value as u8
-        || arg.ext != Ext::None as u8 || signature.rets.first() != Some(&arg)
+    if arg.ty != Ty::PTR.0 || !matches!(ParamKind::from_byte(arg.kind), Some(ParamKind::Value))
+        || !matches!(Ext::from_byte(arg.ext), Some(Ext::None)) || signature.rets.first() != Some(&arg)
     {
         return false;
     }
@@ -9024,7 +9017,7 @@ fn pointer_template_body(body: blaze_lir::Verified<'_>) -> bool {
             }
         } else if op == Op::SlotAddr {
             let Some(slot) = view.slots.get(view.operands(at).slot().index()) else { return false };
-            if slot.kind == SlotKind::WorkgroupShared as u8 || slot.size != 8 {
+            if matches!(SlotKind::from_byte(slot.kind), Some(SlotKind::WorkgroupShared)) || slot.size != 8 {
                 return false;
             }
         } else if op != Op::Param && op != Op::Jump {
@@ -9189,7 +9182,7 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
         let mut items = Buffer::with_capacity_in(capacity, alloc);
         let mut functions = Buffer::with_capacity_in(state.seen.refs.len(), alloc);
         for &callee in state.seen.refs.iter() {
-            let index = callee as usize;
+            let index = crate::index(callee);
             let (name, item) = state.seen.lazy_name(&state.world, index)?;
             if let Named::Symbol(symbol) = name {
                 items.push((symbol, item));
@@ -9243,12 +9236,12 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
                     }
                 }?;
                 let past = SiteGap::Placement { item, gap: blaze_build::PositionGap::PastText };
-                if site as usize > length {
+                if crate::index(site) > length {
                     return Err(past);
                 }
                 let source = files.entry(file.id)
                     .or_insert_with(|| crate::codegen::IndexedSource::new(file.text, storage));
-                source.position(start.checked_add(site).ok_or(past)? as usize).ok_or(past)
+                source.position(crate::index(start.checked_add(site).ok_or(past)?)).ok_or(past)
             });
         };
         for pos in function.func.view().data_positions {
@@ -10138,7 +10131,7 @@ fn walk<'a>(
                                     | blaze_scope::resolve::NamesNote::Made { .. }
                                     | blaze_scope::resolve::NamesNote::ExternDropped { .. } => return false,
                                 };
-                                c.files.get(loc.file as usize).map_or(false, |f| f.path.ends_with("panicking.rs"))
+                                c.files.get(crate::index(loc.file)).map_or(false, |f| f.path.ends_with("panicking.rs"))
                             });
                             // Choose a stable module when multiple scopes report errors.
                             let mut first_module: Option<ContentId> = None;
@@ -10291,17 +10284,17 @@ fn walk<'a>(
             let mut words = Buffer::with_capacity_in(data_alloc.relocs.len(), alloc);
             let mut outside = Buffer::new_in(alloc);
             for reloc in data_alloc.relocs.iter() {
-                let at = reloc.offset as usize;
+                let at = crate::index(reloc.offset);
                 let addend = crate::consteval::decode_static_addend(rec, alloc_idx, at)
                     .ok_or_else(|| BootstrapError::Build(fmt_msg(
                         format_args!("invalid or uninitialized pointer in static {st_item:?} allocation {alloc_idx} at {at}"),
                         alloc,
                     )))?;
                 let target = match reloc.target {
-                    DataTarget::Local(idx) if idx as usize == alloc_idx => None,
+                    DataTarget::Local(idx) if crate::index(idx) == alloc_idx => None,
                     DataTarget::Local(idx) => Some(Target {
                         space: if idx == 0 { root_space } else { Space::Static },
-                        symbol: *sub_symbols.get(idx as usize).ok_or_else(|| BootstrapError::Build(fmt_msg(
+                        symbol: *sub_symbols.get(crate::index(idx)).ok_or_else(|| BootstrapError::Build(fmt_msg(
                             format_args!("bad sub-allocation {idx} in static {st_item:?}"), alloc,
                         )))?,
                     }),
@@ -10362,7 +10355,7 @@ fn resolve_method(
     if let Err(ResolveError::NoImpl { trait_, .. }) = result {
         if let Some(sig) = world.fn_sigs.get(&item).filter(|sig| sig.has_body) {
             let all = ground.view().list(args)?;
-            let parent = all.get(..sig.parent_count as usize).ok_or(ResolveError::NotGround { item })?;
+            let parent = all.get(..crate::index(sig.parent_count)).ok_or(ResolveError::NotGround { item })?;
             if holds(world, trait_, parent, ground, scratch)? {
                 return Ok(blaze_typeck::Resolved { item, args });
             }
@@ -10526,9 +10519,9 @@ fn copy_reachable<'a>(
     ));
     // Only a leading RefId can be rewritten. Reject a later edge even if
     // the layout also has a leading reference.
-    let fields = |op: u8| blaze_lir::op::INFOS.get(op as usize).map(|info| info.layout.fields());
+    let fields = |op: u8| blaze_lir::op::INFOS.get(usize::from(op)).map(|info| info.layout.fields());
     if places.is_empty() {
-        if view.refs.iter().any(|rec| rec.kind == RefKind::Func as u32) {
+        if view.refs.iter().any(|rec| matches!(RefKind::from_word(rec.kind), Some(RefKind::Func))) {
             return Err(bad_ref());
         }
         return Ok(original.to_verified_in(alloc));
@@ -10549,20 +10542,20 @@ fn copy_reachable<'a>(
         }
     }
     for reloc in view.data_relocs {
-        *ids.get_mut(reloc.target as usize).ok_or_else(bad_ref)? = 0;
+        *ids.get_mut(crate::index(reloc.target)).ok_or_else(bad_ref)? = 0;
     }
     for operand in view.asm_operands {
-        if operand.kind == AsmOperandKind::Sym as u8 {
-            *ids.get_mut(operand.aux as usize).ok_or_else(bad_ref)? = 0;
+        if matches!(AsmOperandKind::from_byte(operand.kind), Some(AsmOperandKind::Sym)) {
+            *ids.get_mut(crate::index(operand.aux)).ok_or_else(bad_ref)? = 0;
         }
     }
 
     places.fill(u32::MAX);
     let mut kept = 0;
     for (rec, id) in view.refs.iter().zip(ids.iter_mut()) {
-        if rec.kind == RefKind::Func as u32 {
+        if matches!(RefKind::from_word(rec.kind), Some(RefKind::Func)) {
             if *id == u32::MAX { continue; }
-            *places.get_mut(rec.place as usize).ok_or_else(bad_ref)? = 0;
+            *places.get_mut(crate::index(rec.place)).ok_or_else(bad_ref)? = 0;
         }
         *id = kept;
         kept += 1;
@@ -10574,20 +10567,20 @@ fn copy_reachable<'a>(
             next += 1;
         }
     }
-    if kept as usize == view.refs.len() && next as usize == places.len() {
+    if crate::index(kept) == view.refs.len() && crate::index(next) == places.len() {
         return Ok(original.to_verified_in(alloc));
     }
 
     let mut compact = view.to_func_in(scratch);
     for (&rec, &id) in view.refs.iter().zip(ids.iter()) {
         if id == u32::MAX { continue; }
-        let row = compact.refs.get_mut(id as usize).ok_or_else(bad_ref)?;
+        let row = compact.refs.get_mut(crate::index(id)).ok_or_else(bad_ref)?;
         *row = rec;
-        if rec.kind == RefKind::Func as u32 {
-            row.place = *places.get(rec.place as usize).ok_or_else(bad_ref)?;
+        if matches!(RefKind::from_word(rec.kind), Some(RefKind::Func)) {
+            row.place = *places.get(crate::index(rec.place)).ok_or_else(bad_ref)?;
         }
     }
-    compact.refs.truncate(kept as usize);
+    compact.refs.truncate(crate::index(kept));
     // Read from the original, even if two calls share an extra offset.
     for (at, &op) in view.ops.iter().enumerate() {
         if !matches!(fields(op).ok_or_else(bad_ref)?.first(), Some(Field::Ref)) { continue; }
@@ -10597,17 +10590,17 @@ fn copy_reachable<'a>(
             Layout::Data(_) => *compact.data.get_mut(at).ok_or_else(bad_ref)? = id,
             Layout::Extra(_) => {
                 let offset = *view.data.get(at).ok_or_else(bad_ref)?;
-                *compact.extra.get_mut(offset as usize).ok_or_else(bad_ref)? = id;
+                *compact.extra.get_mut(crate::index(offset)).ok_or_else(bad_ref)? = id;
             }
             Layout::None => return Err(bad_ref()),
         }
     }
     for reloc in compact.data_relocs.iter_mut() {
-        reloc.target = *ids.get(reloc.target as usize).ok_or_else(bad_ref)?;
+        reloc.target = *ids.get(crate::index(reloc.target)).ok_or_else(bad_ref)?;
     }
     for operand in compact.asm_operands.iter_mut() {
-        if operand.kind == AsmOperandKind::Sym as u8 {
-            operand.aux = *ids.get(operand.aux as usize).ok_or_else(bad_ref)?;
+        if matches!(AsmOperandKind::from_byte(operand.kind), Some(AsmOperandKind::Sym)) {
+            operand.aux = *ids.get(crate::index(operand.aux)).ok_or_else(bad_ref)?;
         }
     }
     let verified = blaze_lir::verify_in(compact.view(), scratch).map_err(|err| {
@@ -10638,7 +10631,7 @@ pub(crate) fn prepare_inline_body<'a>(
     };
     let view = original.view();
     let inline = FnAttrs(view.head.attrs).inline();
-    let limit = blaze_lir::inline::InlinePolicy::default().max_callee_insts as usize;
+    let limit = crate::index(blaze_lir::inline::InlinePolicy::default().max_callee_insts);
     // Keep eliminating ABI slots even when the hint alone would admit a
     // repeat. Slot-free hinted wrappers may still shrink by pruning guards.
     if view.len() <= blaze_lir::inline::TINY_INSTS || view.len() > limit
@@ -10717,9 +10710,9 @@ fn unused_place_before_relocation_and_asm_symbol_shifts_both_targets() {
     ).unwrap();
     let view = func.view();
     assert_eq!(places, [u32::MAX, 0, 1]);
-    assert_eq!(view.refs[view.data_relocs[0].target as usize].place, 0);
-    assert_eq!(view.refs[view.asm_operands[0].aux as usize].place, 1);
-    assert_eq!(view.reference(view.operands(ptr.index()).reference()).kind, RefKind::Data as u32);
+    assert_eq!(view.refs[crate::index(view.data_relocs[0].target)].place, 0);
+    assert_eq!(view.refs[crate::index(view.asm_operands[0].aux)].place, 1);
+    assert_eq!(RefKind::from_word(view.reference(view.operands(ptr.index()).reference()).kind), Some(RefKind::Data));
 }
 
 #[cfg(test)]
@@ -10766,7 +10759,7 @@ fn dead_call_never_reaches_discovery_and_live_places_keep_fifo_order() {
     let mut ground = PortableTys::new_in(alloc);
     let args = ground.intern_list(&[]).unwrap();
     let (func, _) = seen.prepare_edges(raw.verified(), &[], "wrapper", arena.bump(), 3, |seen, place| {
-        let instance = Instance { item: ItemKey(10 + place as u128), args };
+        let instance = Instance { item: ItemKey(10 + u128::from(crate::len64(place))), args };
         let key = seen.key(instance, ground.view(), alloc)?;
         seen.discover(&items, key, instance, alloc)
     }).unwrap();
@@ -10781,7 +10774,7 @@ fn dead_call_never_reaches_discovery_and_live_places_keep_fifo_order() {
     assert_eq!(calls.next(), Some(0));
     assert_eq!(calls.next(), None);
     assert_eq!(view.refs.len(), 3);
-    assert_eq!(view.refs[1].kind, RefKind::Static as u32);
+    assert_eq!(RefKind::from_word(view.refs[1].kind), Some(RefKind::Static));
     assert_eq!(view.refs[1].place, 0);
 }
 
@@ -10949,7 +10942,7 @@ impl<'s, 'a> Reachability<'s, 'a> {
         let mut start = 0;
         for (row, &binding) in self.bindings.iter().enumerate() {
             let Binding::Local(id) = binding else { continue };
-            let index = id.0 as usize;
+            let index = crate::index(id.0);
             let function = functions.get_mut(index).ok_or_else(invalid)?;
             let item = self.queue.get(row).ok_or_else(invalid)?.1.item;
             let owner = outlines.intern(front, &mut world, item)?;
@@ -10961,7 +10954,7 @@ impl<'s, 'a> Reachability<'s, 'a> {
             let end = *self.ends.get(index).ok_or_else(invalid)?;
             let edges = self.refs.get(start..end).ok_or_else(invalid)?;
             for (place, &target) in edges.iter().enumerate() {
-                match *self.bindings.get(target as usize).ok_or_else(invalid)? {
+                match *self.bindings.get(crate::index(target)).ok_or_else(invalid)? {
                     Binding::Local(callee) => deps.push(callee),
                     Binding::Foreign(name) => {
                         let place = u32::try_from(place).map_err(|_| BootstrapError::Build(fmt_msg(

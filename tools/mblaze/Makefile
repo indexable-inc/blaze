@@ -386,7 +386,7 @@ $(STAGE1_GRAPH): $(OUT) ../../Cargo.toml ../../Cargo.lock $(STAGE1_MANIFESTS) | 
 	trap 'rm -f "$$raw" "$$tmp"' EXIT; \
 	tmp=$$(mktemp "$@.XXXXXX"); \
 	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph > "$$raw"; \
-	awk 'BEGIN { expected = 54; printf "STAGE1_CRATES :=" } \
+	awk 'BEGIN { expected = 60; printf "STAGE1_CRATES :=" } \
 		{ if (NF != 3 || !sub(/^\(/, "", $$3) || !sub(/\/src\/lib\.rs\)$$/, "", $$3)) \
 		    { print "Invalid Stage-1 graph row: " $$0 > "/dev/stderr"; exit 1 } \
 		  printf " %s", $$3 } \

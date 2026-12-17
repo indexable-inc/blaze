@@ -21,7 +21,7 @@ use blaze_export::{
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::body::{Bodies, BodyId};
-use blaze_lir::func::{FnAttrs, RefId, RefKind};
+use blaze_lir::func::{AsmOperandKind, FnAttrs, RefId, RefKind};
 use blaze_lir::inline::{GuidedInlined, ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided};
 use blaze_lir::simplify::{TrapOrigin, bind_traps, restore_traps};
 use blaze_lir::{Op, Verified, View, verify_in};
@@ -92,9 +92,10 @@ impl<'a> IndexedSource<'a> {
             let end = self.col_checkpoints.partition_point(|cp: &(u32, u32)| cp.0 <= offset);
             if end > 0 {
                 let &(byte, count) = self.col_checkpoints.get(end - 1)?;
-                if byte as usize >= from {
-                    from = byte as usize;
-                    chars = count as usize;
+                let byte = crate::index(byte);
+                if byte >= from {
+                    from = byte;
+                    chars = crate::index(count);
                 }
             }
         }
@@ -112,7 +113,7 @@ fn source_position(
     let item = ItemKey(key);
     let id = view.lookup_item(item).ok_or(SiteGap::NoRow { item })?;
     let row = view.outline(id).ok_or(SiteGap::NoRow { item })?;
-    let source = match files.get(row.file_id as usize).ok_or(SiteGap::NoAnchor { item })? {
+    let source = match files.get(crate::index(row.file_id)).ok_or(SiteGap::NoAnchor { item })? {
         Ok(source) => source,
         Err(gap) => return Err(*gap),
     };
@@ -121,7 +122,7 @@ fn source_position(
     if site > row.span_len {
         return Err(past);
     }
-    let at = row.span_start.checked_add(site).ok_or(past)? as usize;
+    let at = crate::index(row.span_start.checked_add(site).ok_or(past)?);
     source.position(at).ok_or(past)
 }
 
@@ -170,7 +171,7 @@ fn indexed_positions_bound_long_line_scans() {
     let source = IndexedSource::new(text, arena.alloc());
     assert_eq!(source.col_checkpoints.len(), 5);
     for at in 0..=text.len() {
-        assert_eq!(source.position(at), Some((1, at as u32 + 1)));
+        assert_eq!(source.position(at), Some((1, u32::try_from(at).unwrap() + 1)));
     }
     assert_eq!(source.position(text.len() + 1), None);
 }
@@ -274,7 +275,7 @@ impl BootstrapDeclares<'_, '_> {
                 let Some(t) = word.target else { continue };
                 if t.space != Space::Func { continue; }
                 let id = self.function(BodyId(t.symbol.0))?;
-                *taken.get_mut(id.0 as usize)? = true;
+                *taken.get_mut(crate::index(id.0))? = true;
             }
         }
         for (i, f) in self.program.functions.iter().enumerate() {
@@ -282,9 +283,9 @@ impl BootstrapDeclares<'_, '_> {
             let deps = self.view.fn_emit_view(WorldFnId(u32::try_from(i).ok()?))?.air_deps;
             let mut mark = |reference: RefId| {
                 let rec = body.refs.get(reference.index())?;
-                if rec.kind == RefKind::Func as u32 {
+                if RefKind::from_word(rec.kind)? == RefKind::Func {
                     if let Binding::Local(id) = resolve_place(f.foreign, deps, rec.place)? {
-                        *taken.get_mut(id.0 as usize)? = true;
+                        *taken.get_mut(crate::index(id.0))? = true;
                     }
                 }
                 Some(())
@@ -298,7 +299,7 @@ impl BootstrapDeclares<'_, '_> {
                 mark(RefId(reloc.target))?;
             }
             for op in body.asm_operands {
-                if op.kind == blaze_lir::func::AsmOperandKind::Sym as u8 {
+                if AsmOperandKind::from_byte(op.kind)? == AsmOperandKind::Sym {
                     mark(RefId(op.aux))?;
                 }
             }
@@ -359,7 +360,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     // Other identities escape via static/vtable (4, 5), export (6), entry (7)
     // or a relocation in the caller's own constant (8).
     for i in 0..9u32 {
-        let symbol = Symbol([i as u8; 32]);
+        let symbol = Symbol([u8::try_from(i).unwrap(); 32]);
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let params = [Param::of(Ty::PTR)];
         let sig = b.sig(Conv::C, Variadic::No, &params, &params);
@@ -394,8 +395,8 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     }
     let mut statics = Buffer::new_in(alloc);
     for (space, index) in [(Space::Static, 4usize), (Space::Vtable, 5usize)] {
-        let symbol = Symbol([index as u8 + 5; 32]);
-        let item = ItemKey(index as u128);
+        let symbol = Symbol([u8::try_from(index).unwrap() + 5; 32]);
+        let item = ItemKey(u128::try_from(index).unwrap());
         let target = Target { space: Space::Func, symbol: functions[index].symbol };
         let word = DataWord { at: 0, target: Some(target), addend: 0 };
         statics.push(CompiledStatic {
@@ -479,7 +480,7 @@ impl<'s, 'a> TrapSources<'s, 'a> {
         // Sparse and unsorted inputs are legal. Match apply_trap_sources'
         // first-row rule for duplicate ordinals.
         for source in traps {
-            let slot = base.checked_add(source.ordinal as usize).and_then(|i| self.sources.get_mut(i))
+            let slot = base.checked_add(crate::index(source.ordinal)).and_then(|i| self.sources.get_mut(i))
                 .ok_or(InlineError::Refused { inst: 0, what: "trap ordinal outside original inline body" })?;
             if slot.is_none() {
                 *slot = Some(source);
@@ -502,7 +503,7 @@ impl<'s, 'a> TrapSources<'s, 'a> {
             restore_traps(&mut func.ops, &mut func.data, &self.origins, |inst, ordinal, index| {
                 if let Some(index) = index {
                     // Every Unreachable origin stores the slot pushed by bind.
-                    match self.sources.get(index as usize).copied() {
+                    match self.sources.get(crate::index(index)).copied() {
                         Some(Some(source)) => traps.push(TrapSource { ordinal, ..*source }),
                         Some(None) => {}
                         None => missing = Some(inst),
@@ -553,14 +554,14 @@ impl Bodies for InlineBodies<'_, '_, '_, '_> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
         let runtime = self.runtime;
         let id = runtime.function(from)?;
-        let caller = runtime.program.functions.get(id.0 as usize)?;
+        let caller = runtime.program.functions.get(crate::index(id.0))?;
         let rec = caller.func.view().refs.get(reference.index())?;
-        if rec.kind != RefKind::Func as u32 {
+        if RefKind::from_word(rec.kind)? != RefKind::Func {
             return None;
         }
         let deps = runtime.view.fn_emit_view(id)?.air_deps;
         let Binding::Local(to) = resolve_place(caller.foreign, deps, rec.place)? else { return None };
-        let callee = runtime.program.functions.get(runtime.canonical(to.0 as usize)?)?;
+        let callee = runtime.program.functions.get(runtime.canonical(crate::index(to.0))?)?;
         let view = callee.func.view();
         if !can_inline(view.head.attrs) || !self.policy.admits_body(view) {
             return None;
@@ -596,15 +597,23 @@ impl Names for BootstrapNames<'_, '_> {
             Outside::TlsDesc => return Some(Named::Symbol(self.runtime.descriptor)),
             Outside::TlsGetter => return Some(Named::Symbol(self.runtime.getter)),
         };
+        // Keep the wire values in RefKind::ALL order.
+        let word: u32 = match kind {
+            RefKind::Func => 0,
+            RefKind::Static => 1,
+            RefKind::Tls => 2,
+            RefKind::Data => 3,
+            RefKind::Vtable => 4,
+        };
         let ((body, deps), place) = match self.imports.binary_search_by_key(
-            &(kind as u32, place), |r| (r.rec.kind, r.rec.place),
+            &(word, place), |r| (r.rec.kind, r.rec.place),
         ) {
             Ok(i) => {
                 let import = self.imports.get(i)?;
                 let id = self.runtime.function(import.source_body)?;
-                let body = program.functions.get(id.0 as usize)?;
+                let body = program.functions.get(crate::index(id.0))?;
                 if import.source_ref == ImportedRef::DIRECT_BODY_REF {
-                    let index = self.runtime.canonical(id.0 as usize)?;
+                    let index = self.runtime.canonical(crate::index(id.0))?;
                     return (kind == RefKind::Func).then_some(Named::Symbol(program.functions.get(index)?.symbol));
                 }
                 let source = body.func.view().refs.get(import.source_ref.index())?;
@@ -621,18 +630,21 @@ impl Names for BootstrapNames<'_, '_> {
             RefKind::Func => {
                 match resolve_place(body.foreign, deps, place)? {
                     Binding::Foreign(name) => Some(Named::C(name)),
-                    Binding::Local(id) => Some(Named::Symbol(program.functions.get(self.runtime.canonical(id.0 as usize)?)?.symbol)),
+                    Binding::Local(id) => {
+                        let index = self.runtime.canonical(crate::index(id.0))?;
+                        Some(Named::Symbol(program.functions.get(index)?.symbol))
+                    }
                 }
             }
             RefKind::Static => {
-                program.static_symbols.get(body.statics.get(place as usize)?).copied()
+                program.static_symbols.get(body.statics.get(crate::index(place))?).copied()
             }
             RefKind::Vtable => {
-                let table = body.vtables.get(place as usize)?;
+                let table = body.vtables.get(crate::index(place))?;
                 Some(Named::Symbol(*program.vtable_symbols.get(table)?))
             }
             RefKind::Tls => {
-                let key = body.thread_locals.get(place as usize)?;
+                let key = body.thread_locals.get(crate::index(place))?;
                 match *program.static_symbols.get(key)? {
                     Named::Symbol(symbol) => Some(Named::Symbol(symbol)),
                     Named::C(_) | Named::WeakC(_) => None,
@@ -806,7 +818,7 @@ struct TlsNames<'a>(&'a [&'a str]);
 impl Names for TlsNames<'_> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
         match of {
-            Outside::Func(place) => Some(Named::C(*self.0.get(place as usize)?)),
+            Outside::Func(place) => Some(Named::C(*self.0.get(crate::index(place))?)),
             Outside::TlsDesc => Some(Named::Symbol(tls_descriptor())),
             Outside::TlsGetter => Some(Named::Symbol(tls_getter())),
             Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_) => None,
@@ -1023,8 +1035,8 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     for (i, display_name) in ["caller", "from_raw_parts", "check_language_ub"].into_iter().enumerate() {
         // Isolate the wrapper's remapped trap in the five-copy case.
         let sourced = sourced && (repeated.is_none() || i == 1);
-        let id = WorldFnId(i as u32);
-        let symbol = Symbol([i as u8; 32]);
+        let id = WorldFnId(u32::try_from(i).unwrap());
+        let symbol = Symbol([u8::try_from(i).unwrap(); 32]);
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I8)]);
         b.set_signature(sig);
@@ -1179,7 +1191,7 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     if sourced && repeated.is_some() {
         assert_eq!(traps.len(), 5);
         for (index, trap) in traps.iter().enumerate() {
-            assert_eq!(*trap, TrapSource { ordinal: index as u32, ..wrapper });
+            assert_eq!(*trap, TrapSource { ordinal: u32::try_from(index).unwrap(), ..wrapper });
         }
     } else if sourced {
         // Each wrapper's unsourced first sink leaves a gap. Its leaf's
@@ -1359,10 +1371,10 @@ struct LazyDirectory<'s, 'a> {
 impl Names for LazyDirectory<'_, '_> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
         match of {
-            Outside::Func(p) => self.body.functions.get(p as usize).copied(),
-            Outside::Static(p) => self.body.static_names.get(p as usize).copied(),
-            Outside::Tls(p) => self.body.tls_names.get(p as usize).copied(),
-            Outside::Vtable(p) => self.body.vtable_names.get(p as usize).copied().map(Named::Symbol),
+            Outside::Func(p) => self.body.functions.get(crate::index(p)).copied(),
+            Outside::Static(p) => self.body.static_names.get(crate::index(p)).copied(),
+            Outside::Tls(p) => self.body.tls_names.get(crate::index(p)).copied(),
+            Outside::Vtable(p) => self.body.vtable_names.get(crate::index(p)).copied().map(Named::Symbol),
             Outside::TlsDesc => Some(Named::Symbol(self.descriptor)),
             Outside::TlsGetter => Some(Named::Symbol(self.getter)),
         }
@@ -1460,7 +1472,7 @@ mod cache_tests {
             let arena = HeapArena::new();
             let frame = encode_cache_entry(key, bytes, arena.alloc()).unwrap();
             let mut entry = self.0.try_lock().unwrap();
-            let slot = entry.stats.stores as usize % 2;
+            let slot = entry.stats.stores % 2;
             entry.frames[slot][..frame.len()].copy_from_slice(frame.as_slice());
             entry.lengths[slot] = frame.len();
             entry.stats.stores += 1;
@@ -1743,7 +1755,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     let mut symbol_names: Buffer<'a, (Symbol, &str)> = Buffer::with_capacity_in(fn_count, alloc);
     let mut exports: Buffer<'a, CExport<'_>> = Buffer::new_in(alloc);
 
-    if view.air_bodies().len() as usize != program.functions.len() {
+    if crate::index(view.air_bodies().len()) != program.functions.len() {
         return Err(BootstrapError::Emit(fmt_msg(format_args!(
             "AIR row count {} differs from LIR body count {}", view.air_bodies().len(), program.functions.len(),
         ), alloc)));
@@ -2015,7 +2027,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                         .ok_or_else(|| BootstrapError::Export(fmt_msg(
                             format_args!("no placement for exported static `{name}`"), alloc,
                         )))?;
-                    let size = st.bytes.len() as u64;
+                    let size = crate::len64(st.bytes.len());
                     identity.part(name.as_bytes()).part(&home.to_le_bytes()).part(&size.to_le_bytes());
                     rows.push(DataSymbol { name, home, size, writable: st.mutable });
                 }
@@ -2042,7 +2054,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                     }
                 }
             }
-            exported.len = out_bytes.len() as u64;
+            exported.len = crate::len64(out_bytes.len());
         }
     }
     drop(captured);
@@ -2181,7 +2193,7 @@ fn elf_data_symbols(
     }
     let strings = elf_section(&mut headers, image, names_at, b".strtab", 3)?;
     let symbols = elf_section(&mut headers, image, names_at, b".symtab", 2)?;
-    let names_len = (image.len() - names_at) as u64;
+    let names_len = crate::len64(image.len() - names_at);
     write_field(&mut headers, names + 32, &names_len.to_le_bytes())?;
 
     for (index, &section) in sections.iter().enumerate() {
@@ -2192,7 +2204,7 @@ fn elf_data_symbols(
                 start = start.min(row.home);
                 end = end.max(row.home.checked_add(row.size.max(1)).ok_or("ELF static end overflow")?);
             }
-            if end > names_at as u64 {
+            if end > crate::len64(names_at) {
                 return Err("exported static outside ELF file-backed data");
             }
             let at = usize::from(section) * 64;
@@ -2235,14 +2247,14 @@ fn elf_data_symbols(
         (symbols, sym_at, sym_size, 8u8),
     ] {
         let at = usize::from(section) * 64;
-        write_field(&mut headers, at + 24, &(offset as u64).to_le_bytes())?;
-        write_field(&mut headers, at + 32, &(size as u64).to_le_bytes())?;
+        write_field(&mut headers, at + 24, &crate::len64(offset).to_le_bytes())?;
+        write_field(&mut headers, at + 32, &crate::len64(size).to_le_bytes())?;
         write_field(&mut headers, at + 48, &[align])?;
     }
     let new_shoff = aligned_offset(image.len(), 8).ok_or("ELF section alignment overflow")?;
     if new_shoff > MAX_IMAGE_LEN - headers.len() { return Err("ELF section directory too large"); }
     image.resize(new_shoff, 0);
-    write_field(image, 40, &(new_shoff as u64).to_le_bytes())?;
+    write_field(image, 40, &crate::len64(new_shoff).to_le_bytes())?;
     write_field(image, 60, &(symbols + 1).to_le_bytes())?;
     image.extend_from_slice(&headers);
     Ok(())
@@ -2269,7 +2281,7 @@ fn macho_data_symbols(
     let mut writable = None;
     let mut ordinal = 0u8;
     let mut cmd = 32usize;
-    let commands_end = cmd.checked_add(image_u32(image, 20)? as usize)
+    let commands_end = cmd.checked_add(crate::index(image_u32(image, 20)?))
         .ok_or("Mach-O load command directory overflow")?;
     if commands_end > image.len() {
         return Err("truncated Mach-O load command directory");
@@ -2279,7 +2291,7 @@ fn macho_data_symbols(
             return Err("truncated Mach-O load command");
         }
         let kind = image_u32(image, cmd)?;
-        let size = image_u32(image, cmd + 4)? as usize;
+        let size = crate::index(image_u32(image, cmd + 4)?);
         let minimum = match kind {
             0x19 => 72,
             0x02 | 0x1b => 24,
@@ -2297,7 +2309,7 @@ fn macho_data_symbols(
             } else if segment.starts_with(b"__TEXT\0") {
                 text_len = Some(image_u64(image, cmd + 48)?);
             }
-            let count = image_u32(image, cmd + 64)? as usize;
+            let count = crate::index(image_u32(image, cmd + 64)?);
             if (size - 72) % 80 != 0 || count != (size - 72) / 80 {
                 return Err("truncated Mach-O section directory");
             }
@@ -2334,19 +2346,19 @@ fn macho_data_symbols(
     let link = linkedit.ok_or("missing Mach-O __LINKEDIT")?;
     let text = text_len.ok_or("missing Mach-O __TEXT")?;
     let id = uuid.ok_or("missing Mach-O LC_UUID")?;
-    let start = image_u32(image, sym + 8)? as usize;
-    let count = image_u32(image, sym + 12)? as usize;
-    let strings = image_u32(image, sym + 16)? as usize;
-    let strings_end = strings.checked_add(image_u32(image, sym + 20)? as usize)
+    let start = crate::index(image_u32(image, sym + 8)?);
+    let count = crate::index(image_u32(image, sym + 12)?);
+    let strings = crate::index(image_u32(image, sym + 16)?);
+    let strings_end = strings.checked_add(crate::index(image_u32(image, sym + 20)?))
         .ok_or("Mach-O string table overflow")?;
-    let undef = image_u32(image, dysym + 24)? as usize;
-    let indirect = image_u32(image, dysym + 56)? as usize;
-    let indirect_count = image_u32(image, dysym + 60)? as usize;
+    let undef = crate::index(image_u32(image, dysym + 24)?);
+    let indirect = crate::index(image_u32(image, dysym + 56)?);
+    let indirect_count = crate::index(image_u32(image, dysym + 60)?);
     if image_u32(image, dysym + 20)? != 0 || undef > count
         || start < cmd || strings_end > image.len()
         || count.checked_mul(16).and_then(|n| start.checked_add(n)) != Some(indirect)
         || indirect_count.checked_mul(4).and_then(|n| indirect.checked_add(n)) != Some(strings)
-        || aligned_offset(strings_end, 16) != Some(image_u32(image, sig + 8)? as usize)
+        || aligned_offset(strings_end, 16) != Some(crate::index(image_u32(image, sig + 8)?))
     {
         return Err("unexpected Mach-O executable symbol table layout");
     }
@@ -2366,13 +2378,13 @@ fn macho_data_symbols(
     image.as_mut_slice().copy_within(insert..strings_end, insert + shift);
     for i in 0..indirect_count {
         let at = indirect + shift + i * 4;
-        let old = image_u32(image, at)?;
+        let old = crate::index(image_u32(image, at)?);
         // INDIRECT_SYMBOL_LOCAL and INDIRECT_SYMBOL_ABS are flags, not rows.
-        if old & 0xc000_0000 == 0 && (old as usize) >= undef {
-            if old as usize >= count || old as usize + rows.len() >= 0x4000_0000 {
+        if old & 0xc000_0000 == 0 && old >= undef {
+            if old >= count || old + rows.len() >= 0x4000_0000 {
                 return Err("invalid Mach-O indirect symbol index");
             }
-            image_offset(image, at, old as usize + rows.len())?;
+            image_offset(image, at, old + rows.len())?;
         }
     }
     for (i, row) in rows.iter().enumerate() {
@@ -2400,10 +2412,11 @@ fn macho_data_symbols(
     image_offset(image, sig + 8, limit)?;
     if limit > MAX_IMAGE_LEN { return Err("Mach-O image too large"); }
     image.resize(limit, 0);
-    let signature_len = sign::len(identifier, limit as u64);
+    let limit = crate::len64(limit);
+    let signature_len = sign::len(identifier, limit);
     let size = usize::try_from(signature_len).map_err(|_| "Mach-O signature too large")?;
     image_offset(image, sig + 12, size)?;
-    let signed = (limit as u64).checked_add(signature_len).ok_or("Mach-O signed size overflow")?;
+    let signed = limit.checked_add(signature_len).ok_or("Mach-O signed size overflow")?;
     let link_size = signed.checked_sub(image_u64(image, link + 40)?).ok_or("invalid __LINKEDIT offset")?;
     let mapped = link_size.checked_add(macho::PAGE - 1).map(|n| n & !(macho::PAGE - 1)).ok_or("Mach-O segment alignment overflow")?;
     write_field(image, link + 32, &mapped.to_le_bytes())?;

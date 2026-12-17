@@ -1,4 +1,19 @@
+struct Relative<'a>(&'a str);
+
+impl<'a> Relative<'a> {
+    fn segments(&self) -> core::str::Split<'a, char> {
+        self.0.split('/')
+    }
+}
+
 fn main() {
+    let path = Relative("a/b/c.txt");
+    let mut parts = path.segments();
+    assert_eq!(parts.next(), Some("a"));
+    assert_eq!(parts.next(), Some("b"));
+    assert_eq!(parts.next(), Some("c.txt"));
+    assert_eq!(parts.next(), None);
+
     let pattern = "--";
     let mut split = "--a----b--".split(pattern);
     assert_eq!(split.next(), Some(""));

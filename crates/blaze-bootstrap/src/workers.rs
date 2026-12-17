@@ -56,7 +56,7 @@ struct Task<'s, T, F> {
 unsafe extern "C" fn run_task<T: Send, F: Fn(&mut T) + Sync>(ptr: *mut u8) {
     // SAFETY: the callback contract permits this reborrow. Only the Send
     // slot and a shared reference to the Sync function cross threads.
-    let task = unsafe { &mut *(ptr as *mut Task<'_, T, F>) };
+    let task = unsafe { &mut *ptr.cast::<Task<'_, T, F>>() };
     (task.run)(task.slot);
 }
 
@@ -85,7 +85,7 @@ fn dispatch<T: Send, F: Fn(&mut T) + Sync>(slots: &mut [T], f: F) {
     // mblaze panics abort, so no unwind crosses the C callback boundary.
     unsafe {
         mb_std_run_workers(
-            entries.as_mut_ptr() as *mut u8, entries.len(),
+            entries.as_mut_ptr().cast::<u8>(), entries.len(),
             core::mem::size_of::<Task<'_, T, F>>(), run_task::<T, F>,
         );
     }

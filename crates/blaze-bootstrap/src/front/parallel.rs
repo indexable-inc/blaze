@@ -385,8 +385,9 @@ fn node_list(node: &mut PNode) -> Option<&mut List> {
 
 impl<'a> Delta<'a> {
     fn note(&mut self, list: List) -> Option<()> {
-        if list.len != 0 && list.start as usize >= self.base_lists {
-            let slot = self.lists.get_mut(list.start as usize - self.base_lists)?;
+        let start = crate::index(list.start);
+        if list.len != 0 && start >= self.base_lists {
+            let slot = self.lists.get_mut(start - self.base_lists)?;
             if slot.len != 0 && *slot != list { return None; }
             *slot = list;
         }
@@ -450,7 +451,7 @@ impl<'a> Delta<'a> {
             if list.len == 0 {
                 for len in 1..=(count - i).min(32) {
                     let row = ground.intern_list(delta.entries.get(i..i + len)?).ok()?;
-                    if row.start as usize == base_lists + i {
+                    if crate::index(row.start) == base_lists + i {
                         *list = row;
                         break;
                     }
@@ -460,11 +461,11 @@ impl<'a> Delta<'a> {
                 // A subrange is not an interned key. Reject it even when its
                 // offset happens to be the start of a longer row.
                 let row = *list;
-                let end = i.checked_add(row.len as usize)?;
+                let end = i.checked_add(crate::index(row.len))?;
                 let entries = delta.entries.get(i..end)?;
                 if ground.intern_list(entries).ok()? != row { return None; }
             }
-            let end = i.checked_add(list.len as usize)?;
+            let end = i.checked_add(crate::index(list.len))?;
             if delta.lists.get(i + 1..end)?.iter().any(|row| row.len != 0) { return None; }
             i = end;
         }
@@ -472,8 +473,9 @@ impl<'a> Delta<'a> {
     }
 
     fn list(&self, list: List) -> Option<List> {
-        if list.len == 0 || (list.start as usize) < self.base_lists { return Some(list); }
-        let row = *self.lists.get(list.start as usize - self.base_lists)?;
+        let start = crate::index(list.start);
+        if list.len == 0 || start < self.base_lists { return Some(list); }
+        let row = *self.lists.get(start - self.base_lists)?;
         if row.len != list.len { return None; }
         Some(row)
     }
@@ -491,7 +493,7 @@ impl<'a> Delta<'a> {
         // before publishing anything. Only the serial walk can diagnose
         // exhaustion at the exact operation that exceeds a table limit.
         let view = ground.view();
-        let limit = u32::MAX as usize;
+        let limit = crate::index(u32::MAX);
         if view.len().checked_add(self.nodes.len())? > limit
             || view.lists_len().checked_add(self.entries.len())? > limit
             || view.record_schemas_len().checked_add(self.schemas.len())? > limit
@@ -512,7 +514,7 @@ impl<'a> Delta<'a> {
         // as soon as its children are available, keeping both orders intact.
         loop {
             while at < self.entries.len() {
-                let end = at.checked_add(self.lists.get(at)?.len as usize)?;
+                let end = at.checked_add(crate::index(self.lists.get(at)?.len))?;
                 if end <= at || end > self.entries.len() { return None; }
                 while cursor < end {
                     let ty = self.entries.get_mut(cursor)?;
@@ -569,7 +571,8 @@ impl<'a> Delta<'a> {
 }
 
 fn remap(ty: PTy, base: usize, mapped: &[PTy]) -> Option<PTy> {
-    if (ty.0 as usize) < base { Some(ty) } else { mapped.get(ty.0 as usize - base).copied() }
+    let index = crate::index(ty.0);
+    if index < base { Some(ty) } else { mapped.get(index - base).copied() }
 }
 
 #[cfg(test)]
