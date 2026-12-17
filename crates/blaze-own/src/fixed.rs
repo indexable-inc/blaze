@@ -448,7 +448,7 @@ impl<const BYTES: usize> crate::alloc_ref::ExtendTop for &Inline<BYTES> {
             return Ok(None);
         };
         // A block of this buffer ends at or below the top; one that ends exactly there is the
-        // newest (blocks never overlap). The planted bug of the two-vector control drops that
+        // newest (blocks never overlap). The planted bug of the two-block control drops that
         // check: any block of the buffer grows over whatever follows it.
         #[cfg(test)]
         let newest = if crate::plant::on(crate::plant::Plant::ExtendIgnoresTop) {

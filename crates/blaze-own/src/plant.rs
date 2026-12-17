@@ -31,9 +31,6 @@ pub(crate) enum Plant {
     /// An `Alloc` handle's `grow` entry allocates a fresh block instead: the old bytes are lost
     /// and the old block is never freed.
     HandleGrowAllocates,
-    /// `FrameVecIdx::remove_shift` takes the last element into the hole (a `remove_swap`), so the order
-    /// after it changes.
-    FrameRemoveSwaps,
     /// An `Inline` buffer grows any of its blocks in place (`ExtendTop`), not only the newest:
     /// the grown block runs over the blocks after it.
     ExtendIgnoresTop,

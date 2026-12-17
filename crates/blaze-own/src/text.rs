@@ -240,7 +240,6 @@ impl<A: Allocator> fmt::Debug for FromUtf8Error<A> {
 impl<A: Allocator> core::error::Error for FromUtf8Error<A> {}
 
 impl_str_traits!(A, B: Allocator, String<A>, String<B>);
-impl_str_fmt!(A: Allocator, String<A>);
 
 impl<A: Allocator> DerefMut for String<A> {
     #[inline]

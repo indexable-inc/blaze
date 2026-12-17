@@ -102,23 +102,22 @@ macro_rules! impl_vec_slice_traits {
                 self.as_slice().hash(state);
             }
         }
-    };
-}
 
-// Vec's indexing has its own effect annotations. Only the LenIdx families share these impls.
-macro_rules! impl_vec_index {
-    ($vec:ty) => {
-        impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for $vec {
+        impl<T, I: $bound, Idx: SliceIndex<[T]>> Index<Idx> for $vec {
             type Output = Idx::Output;
 
             #[inline]
+            #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+            #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
             fn index(&self, index: Idx) -> &Self::Output {
                 Index::index(self.as_slice(), index)
             }
         }
 
-        impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for $vec {
+        impl<T, I: $bound, Idx: SliceIndex<[T]>> IndexMut<Idx> for $vec {
             #[inline]
+            #[blaze::pure(trusted = "core::slice::SliceIndex is sealed; slice indexing never blocks, suspends, or mutates ambient state")]
+            #[blaze::noalloc(trusted = "core::slice::SliceIndex is sealed; slice indexing never allocates")]
             fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
                 IndexMut::index_mut(self.as_mut_slice(), index)
             }
@@ -512,11 +511,7 @@ macro_rules! impl_str_traits {
                 self.as_str().hash(state);
             }
         }
-    };
-}
 
-macro_rules! impl_str_fmt {
-    ($param:ident: $bound:ident, $string:ty) => {
         impl<$param: $bound> fmt::Debug for $string {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 fmt::Debug::fmt(self.as_str(), f)

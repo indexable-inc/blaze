@@ -1,20 +1,8 @@
-//! Arena placement and branded collections are checked against std models. A counting bump
-//! rejects unexpected deallocation, growth and shrink calls. Capability strings exercise
-//! ordinary allocator growth separately, including multibyte truncation and refusal.
-//!
-//! | container | plant | the line whose removal makes the control fail |
-//! |---|---|---|
-//! | `FrameVecIdx` | `Plant::FrameRemoveSwaps` | indexed_vec.rs, `FrameVecIdx::remove_shift`: `return self.raw.remove_swap(index);` |
-//! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
-//!
-//! Growth asks the arena first to grow the block where it lies ([`crate::ExtendTop`]), which
-//! only its newest block may: `two_arenas_case` holds that over two vectors and two arenas of
-//! one lifetime. `a_lone_growing_vector_takes_its_final_size_once` checks that a lone vector
-//! takes about 1x its final size in the arena.
-//!
-//! The `compile_fail` examples on [`Arena`] show that arena-backed values cannot outlive
-//! the arena borrow.
+//! Arena placement, in-place extension of the newest block, and capability strings.
+//! The placement tests count unexpected deallocations and resizes. String tests
+//! compare with std, including multibyte truncation and refusal.
 
+use core::alloc::{Allocator, Layout};
 use std::{
     format,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -24,17 +12,14 @@ use std::{
 
 use blaze_sim::{Broke, Tape};
 
-use super::{Token, cases, panics, same, tokens};
+use super::{cases, same};
 use crate::{
-    AllocFailure, Arena, Erased, Inline, cap,
-    indexed_vec::FrameVecIdx,
+    AllocFailure, Arena, Erased, ExtendTop, Inline, cap,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
 };
 
-/// Older arena blocks stay live until reset. Allow for repeated growth and rebuilding
-/// the vector from its owning iterator across all 48 steps.
-const ROOM: usize = 1 << 18;
+const ROOM: usize = 256;
 
 /// Runs `case` over an arena of an `Inline` buffer whose frees, grows and shrinks are counted,
 /// then requires that none was made.
@@ -53,7 +38,7 @@ fn in_arena(case: impl for<'a> FnOnce(Arena<'a>) -> Result<(), Broke>) -> Result
 }
 
 // ---------------------------------------------------------------------------------------------
-// The handle, its flag and `put`.
+// The handle and placement operations.
 
 #[test]
 fn arena_handles_are_small_and_keep_their_niches() {
@@ -76,7 +61,8 @@ fn put_moves_and_copies_into_the_arena() -> Result<(), Broke> {
         same("put", [*one].into_iter(), [42].into_iter())?;
         same("put_slice", slice.iter().copied(), [9, 2, 3].into_iter())?;
         same("put_str", text.chars(), "héllo".chars())?;
-        same("put of a unit and an empty slice", [*unit == (), empty.is_empty()].into_iter(), [true, true].into_iter())
+        let () = *unit;
+        same("put of an empty slice", [empty.len()].into_iter(), [0].into_iter())
     })
 }
 
@@ -105,370 +91,63 @@ fn put_refuses_whole_when_the_arena_is_full() {
     let inline = Inline::<16>::new();
     let erased = Erased::new(&inline);
     let arena = Arena::of_frame(&erased);
-    let _first = arena.put([0u64; 2]);
+    let first = arena.put([1u64, 2]);
     let refused = arena.try_put(5u64).expect_err("the buffer is full");
     assert_eq!(refused.value, 5, "the value comes back");
     assert!(matches!(refused.why, AllocFailure::Refused { .. }));
     assert!(matches!(arena.try_put_slice(&[1u8]), Err(AllocFailure::Refused { .. })));
     assert!(matches!(arena.try_put_str("x"), Err(AllocFailure::Refused { .. })));
+    assert!(matches!(arena.try_put_slice_clone(&[Plain(1)]), Err(AllocFailure::Refused { .. })));
+    assert!(matches!(arena.try_put_iter([1u64]), Err(AllocFailure::Refused { .. })));
+    assert_eq!(*first, [1, 2], "refusal leaves existing storage intact");
 }
 
-// ---------------------------------------------------------------------------------------------
-// Branded vector operations.
-
-fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
-    tokens::fresh();
-    in_arena(|arena| {
-        {
-            let mut ours: FrameVecIdx<'_, Token, u32> = FrameVecIdx::new();
-            let mut model: StdVec<u64> = StdVec::new();
-            for _ in 0..tape.index(48, "steps") {
-                let len = model.len();
-                let v = tape.below(6, "value");
-                match tape.below(13, "op") {
-                    0 | 1 => {
-                        ours.push(&arena, Token::new(v));
-                        model.push(v);
-                    }
-                    2 => {
-                        let at = tape.index(len + 1, "at");
-                        ours.try_insert_shift(&arena, at, Token::new(v)).expect("room for insertion");
-                        model.insert(at, v);
-                    }
-                    3 if len > 0 => {
-                        let at = tape.index(len, "at");
-                        same("remove", [ours.remove_shift(at).value].into_iter(), [model.remove(at)].into_iter())?;
-                    }
-                    4 => {
-                        let m = tape.below(3, "m") + 2;
-                        ours.retain(|t| t.value % m != 0);
-                        model.retain(|x| x % m != 0);
-                    }
-                    5 => {
-                        let k = tape.index(6, "k");
-                        let iter = (0..k).map(|i| Token::new(v * u64::try_from(i).unwrap()));
-                        ours.try_extend(&arena, iter).expect("room for extension");
-                        model.extend((0..k).map(|i| v * u64::try_from(i).unwrap()));
-                    }
-                    6 => {
-                        let k = tape.index(6, "k");
-                        ours.reserve(&arena, k);
-                        if ours.capacity() < len + k {
-                            return Err(Broke::Oracle(format!("no room for {k} after reserve")));
-                        }
-                    }
-                    7 => {
-                        let mut copy = FrameVecIdx::<_, u32>::new();
-                        copy.extend_from_slice(&arena, ours.as_slice());
-                        same("copy", copy.iter().map(|t| t.value), model.iter().copied())?;
-                        tokens::check(2 * len)?;
-                    }
-                    8 => {
-                        let n = tape.index(len + 1, "len");
-                        ours.truncate(n);
-                        model.truncate(n);
-                    }
-                    9 => {
-                        same("pop", ours.pop().map(|t| t.value).into_iter(), model.pop().into_iter())?;
-                    }
-                    10 => {
-                        let n = tape.index(len + 6, "n");
-                        ours.resize(&arena, n, Token::new(v));
-                        model.resize(n, v);
-                    }
-                    11 => {
-                        // Taken by value: some from the front, some from the back, the rest
-                        // dropped with the iterator; the front ones become the vector.
-                        let k = tape.index(len + 1, "front");
-                        let j = tape.index(len - k + 1, "back");
-                        let mut it = core::mem::take(&mut ours).into_iter();
-                        let front: StdVec<Token> = it.by_ref().take(k).collect();
-                        let back: StdVec<u64> = it.by_ref().rev().take(j).map(|t| t.value).collect();
-                        same("into_iter's rest", it.as_slice().iter().map(|t| t.value), model[k..len - j].iter().copied())?;
-                        same("into_iter's back", back.into_iter(), model[len - j..].iter().rev().copied())?;
-                        same("into_iter's length", [it.len()].into_iter(), [len - k - j].into_iter())?;
-                        drop(it);
-                        ours.try_extend(&arena, front).expect("room for the retained prefix");
-                        model.truncate(k);
-                    }
-                    _ => {
-                        ours.clear();
-                        model.clear();
-                    }
-                }
-                same("the vector", ours.iter().map(|t| t.value), model.iter().copied())?;
-                tokens::check(model.len())?;
-            }
-            let mut rebuilt = FrameVecIdx::<u64, u32>::new();
-            rebuilt.extend_from_slice(&arena, &model);
-            let frozen: &[u64] = rebuilt.into_slice();
-            same("into_slice", frozen.iter().copied(), model.iter().copied())?;
-        }
-        tokens::check(0)
-    })
-}
-
-/// The vector matches std's model, drops each item once and never calls the arena back.
-#[test]
-fn frame_vec_matches_std() {
-    blaze_sim::check(cases(300), frame_vec_case);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_vec_matches_std`")]
-fn the_oracle_catches_a_remove_that_swaps() {
-    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_vec_case(tape));
-    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameRemoveSwaps, "differs from the model", run);
-}
-
-/// Ten tokens `0..10` in `arena`.
-fn ten<'a>(arena: &Arena<'a>) -> FrameVecIdx<'a, Token, u32> {
-    let mut v = FrameVecIdx::new();
-    v.try_extend(arena, (0..10).map(Token::new)).expect("room for ten tokens");
-    v
-}
-
-#[test]
-fn frame_vec_stays_whole_when_user_code_panics() -> Result<(), Broke> {
-    tokens::fresh();
-    in_arena(|arena| {
-        // A predicate that panics: what was seen and kept, then what was not yet seen.
-        let mut v = ten(&arena);
-        panics(|| {
-            v.retain(|t| {
-                assert!(t.value != 6, "in the predicate");
-                t.value % 2 == 0
-            })
-        })?;
-        same("after a panicking retain", v.iter().map(|t| t.value), [0, 2, 4, 6, 7, 8, 9].into_iter())?;
-        tokens::check(7)?;
-        drop(v);
-
-        // Dropping a rejected element can panic. Retain must preserve the untouched tail.
-        let mut v = ten(&arena);
-        tokens::panic_on_drop(3);
-        panics(|| v.retain(|t| t.value % 2 == 0))?;
-        same("after a panicking drop", v.iter().map(|t| t.value), [0, 2, 4, 5, 6, 7, 8, 9].into_iter())?;
-        tokens::check(8)?;
-        drop(v);
-
-        // An iterator that panics in an extend: what it gave before stays.
-        let mut v: FrameVecIdx<'_, Token, u32> = FrameVecIdx::new();
-        panics(|| {
-            let items = (0..10).map(|i| if i == 5 { panic!("in the iterator") } else { Token::new(i) });
-            v.try_extend(&arena, items).expect("room for ten tokens");
-        })?;
-        same("after a panicking extend", v.iter().map(|t| t.value), 0..5)?;
-        drop(v);
-        tokens::check(0)
-    })
-}
-
-/// A preallocated vector clones each item once.
-#[test]
-fn frame_vec_extend_from_slice_clones_once() -> Result<(), Broke> {
-    tokens::fresh();
-    in_arena(|arena| {
-        let items: StdVec<Token> = (0..5).map(Token::new).collect();
-        let mut copied = FrameVecIdx::<_, u32>::with_capacity_in(&arena, items.len());
-        copied.extend_from_slice(&arena, &items);
-        tokens::check(10)?;
-        same("extend_from_slice", copied.iter().map(|t| t.value), 0..5)?;
-        same("preallocated capacity", [copied.capacity()].into_iter(), [5].into_iter())?;
-        drop((copied, items));
-        tokens::check(0)
-    })
-}
-
-#[test]
-fn frame_vec_additions_stay_whole_when_user_code_panics() -> Result<(), Broke> {
-    tokens::fresh();
-    in_arena(|arena| {
-        // A clone that panics in a resize: none added, the value dropped.
-        let mut v = ten(&arena);
-        tokens::panic_on_clone(77);
-        panics(|| v.resize(&arena, 14, Token::new(77)))?;
-        same("after a panicking resize", v.iter().map(|t| t.value), 0..10)?;
-        tokens::check(10)?;
-
-        // Each successfully cloned element must remain initialized after unwinding.
-        let source: StdVec<Token> = (1..6).map(Token::new).collect();
-        tokens::panic_on_clone(3);
-        panics(|| v.extend_from_slice(&arena, &source))?;
-        drop(source);
-        same("after a panicking slice extension", v.iter().map(|t| t.value), (0..10).chain(1..3))?;
-        tokens::check(12)?;
-        drop(v);
-
-        // A drop that panics in an owning iterator's drop: the rest are still dropped.
-        let mut it = ten(&arena).into_iter();
-        drop(it.next());
-        tokens::panic_on_drop(4);
-        panics(|| drop(it))?;
-        tokens::check(0)
-    })
-}
-
-/// Every refused growth leaves the vector as it was: the `try_` forms of the added methods over
-/// a buffer that holds four `u64`s.
-#[test]
-fn frame_vec_refusals_keep_the_contents() {
-    let inline = Inline::<32>::new();
-    let counted = Erased::new(CountingBump::new(&inline));
-    let arena = Arena::of_frame(&counted);
-    let mut v = FrameVecIdx::<u64, u32>::new();
-    v.try_extend(&arena, [10, 20, 30, 40]).expect("four fit");
-    let refused = v.try_insert_shift(&arena, 1, 15).expect_err("a fifth does not");
-    assert_eq!(refused.value, 15);
-    assert!(matches!(refused.why, AllocFailure::Refused { .. }));
-    assert_eq!(v.as_slice(), [10, 20, 30, 40]);
-    assert!(matches!(v.try_extend(&arena, [50, 60]), Err(AllocFailure::Refused { .. })));
-    assert_eq!(v.as_slice(), [10, 20, 30, 40], "nothing pushed past the room");
-    let refused = v.try_push(&arena, 25).expect_err("no room");
-    assert_eq!(refused.value, 25);
-    assert_eq!(v.as_slice(), [10, 20, 30, 40]);
-    assert!(FrameVecIdx::<u64, u32>::try_with_capacity_in(&arena, 1).is_err(), "a second vector gets no room");
-    assert!(matches!(v.try_resize(&arena, 6, 0), Err(AllocFailure::Refused { .. })));
-    assert!(matches!(v.try_extend_from_slice(&arena, &[1, 2]), Err(AllocFailure::Refused { .. })));
-    assert!(arena.try_put_slice_clone(&[1u64]).is_err());
-    assert!(arena.try_put_iter([1u64]).is_err());
-    assert_eq!(v.as_slice(), [10, 20, 30, 40], "every refusal left the vector");
-    v.try_resize(&arena, 4, 0).expect("the same length needs no room");
-    // The ones that need no room still work.
-    assert_eq!(v.remove_shift(0), 10);
-    v.try_insert_shift(&arena, 0, 5).expect("the room `remove_shift` left");
-    assert_eq!(v.as_slice(), [5, 20, 30, 40]);
-    counted.inner().assert_never_freed();
-}
-
-#[test]
-fn into_slice_outlives_the_vector() {
-    let arena = testing::arena();
-    let frozen: &'static mut [u32] = {
-        let mut v = FrameVecIdx::<u32, u32>::new();
-        v.try_extend(&arena, 0..5).expect("room for five values");
-        v.into_slice()
-    };
-    let mut later = FrameVecIdx::<u32, u32>::new();
-    later.try_extend(&arena, 100..200).expect("room for a second vector");
-    frozen[0] = 9;
-    assert_eq!(frozen, [9, 1, 2, 3, 4]);
-    assert_eq!(later.len(), 100);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Growing the newest block in place.
-
-/// Two vectors and two arenas of one lifetime; each step pushes onto one vector through either
-/// arena, one value at a time. The model knows which vector's block is each arena's newest (a
-/// vector's block becomes the newest of the arena it was grown through, and stops being any
-/// arena's when it moves), and holds that a growth is in place exactly when the vector's block
-/// was the newest of the arena it was grown through: never another arena's block, never an
-/// older block of the same arena. The contents hold too (an in-place growth over another
-/// vector's block would overwrite it).
+/// Only the newest block of the matching arena may grow in place.
 fn two_arenas_case(tape: &Tape) -> Result<(), Broke> {
-    // At most 576 values a vector, so capacities up to 1024 `u64`s: both vectors' blocks in one
-    // arena come to 32 KiB at the most, so no growth is refused for want of room.
-    let (first, second) = (Inline::<{ 1 << 16 }>::new(), Inline::<{ 1 << 16 }>::new());
-    let (first, second) = (Erased::new(CountingBump::new(&first)), Erased::new(CountingBump::new(&second)));
-    let arenas = [Arena::of_frame(&first), Arena::of_frame(&second)];
-    let counted = [first.inner(), second.inner()];
-    let mut ours: [FrameVecIdx<'_, u64, u32>; 2] = [FrameVecIdx::new(), FrameVecIdx::new()];
-    let mut model: [StdVec<u64>; 2] = [StdVec::new(), StdVec::new()];
-    // The vector whose block is each arena's newest, if one's is.
-    let mut newest: [Option<usize>; 2] = [None, None];
-    for step in 0..tape.index(64, "steps") {
-        let (v, k) = (tape.index(2, "vector"), tape.index(2, "arena"));
-        for i in 0..u64::try_from(tape.index(9, "pushes")).unwrap() + 1 {
-            let (ptr, cap, extends) = (ours[v].as_ptr(), ours[v].capacity(), counted[k].extends());
-            let value = u64::try_from(step).unwrap() * 16 + i;
-            ours[v].push(&arenas[k], value);
-            model[v].push(value);
-            if ours[v].capacity() == cap {
-                continue;
-            }
-            let expected = cap > 0 && newest[k] == Some(v);
-            let in_place = cap > 0 && ours[v].as_ptr() == ptr;
-            if in_place != (counted[k].extends() > extends) {
-                return Err(Broke::Harness(format!("vector {v}: the pointer and arena {k}'s count disagree")));
-            }
-            if in_place && !expected {
-                return Err(Broke::Oracle(format!(
-                    "vector {v} grew in place a block that was not its arena's newest (arena {k}, newest {:?})",
-                    newest[k]
-                )));
-            }
-            if !in_place && expected {
-                return Err(Broke::Oracle(format!("vector {v}, the newest block of arena {k}, moved instead of growing")));
-            }
-            // Its block is now the newest of `k`, and no longer any block of the other arena's.
-            for (at, slot) in newest.iter_mut().enumerate() {
-                if at != k && *slot == Some(v) && !in_place {
-                    *slot = None;
-                }
-            }
-            newest[k] = Some(v);
+    let first = Inline::<256>::new();
+    let second = Inline::<256>::new();
+    let owner = Erased::new(CountingBump::new(&first));
+    let other = Erased::new(CountingBump::new(&second));
+    let arena = Arena::of_frame(&owner).alloc();
+    let foreign = Arena::of_frame(&other).alloc();
+    let old = Layout::new::<u64>();
+    let new = Layout::array::<u64>(2 + tape.index(16, "words"))
+        .map_err(|_| Broke::Harness("invalid block layout".into()))?;
+    let older = arena.allocate(old).map_err(|_| Broke::Harness("first block refused".into()))?;
+    let top = arena.allocate(old).map_err(|_| Broke::Harness("second block refused".into()))?;
+    let used = first.used();
+    // SAFETY: both nonempty blocks are exclusively owned, with unchanged alignment
+    // and increasing size. ExtendTop permits querying a different live arena.
+    unsafe {
+        if !matches!(foreign.extend_top(top.cast(), old, new), Ok(None)) {
+            return Err(Broke::Oracle("foreign arena did not decline the block".into()));
         }
-        for at in 0..2 {
-            same("a vector over two arenas", ours[at].iter().copied(), model[at].iter().copied())?;
+        if !matches!(arena.extend_top(older.cast(), old, new), Ok(None)) {
+            return Err(Broke::Oracle("extended an older block".into()));
+        }
+        let Ok(Some(grown)) = arena.extend_top(top.cast(), old, new) else {
+            return Err(Broke::Oracle("newest block did not grow".into()));
+        };
+        if grown.cast::<u8>() != top.cast::<u8>() || grown.len() != new.size() {
+            return Err(Broke::Oracle("wrong address or size after growth".into()));
         }
     }
-    for bump in counted {
-        let (frees, grows, shrinks) = (bump.frees(), bump.grows(), bump.shrinks());
-        if frees + grows + shrinks > 0 {
-            return Err(Broke::Oracle(format!("called the arena back: {frees} deallocate, {grows} grow, {shrinks} shrink")));
-        }
+    if first.used() != used + (new.size() - old.size()) || owner.inner().extends() != 1 || other.inner().extends() != 0 {
+        return Err(Broke::Oracle("extension charged the wrong amount or arena".into()));
     }
     Ok(())
 }
 
-/// The refinement: growth is in place exactly for the newest block of the arena grown through.
 #[test]
-fn two_vectors_in_two_arenas_grow_in_place_only_at_the_top() {
-    blaze_sim::check(cases(300), two_arenas_case);
+fn only_the_newest_block_grows_in_place() {
+    blaze_sim::check(cases(32), two_arenas_case);
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "a planted bug: two vectors overlap on purpose; its clean half is `two_vectors_in_two_arenas_grow_in_place_only_at_the_top`")]
+#[cfg_attr(miri, ignore = "the planted bug grants overlapping blocks")]
 fn the_oracle_catches_an_extension_without_the_top_check() {
     let run = |tape: &Tape, p: Plant| plant::with(p, || two_arenas_case(tape));
-    blaze_sim::control(cases(300), Plant::Clean, Plant::ExtendIgnoresTop, "was not its arena's newest", run);
-}
-
-/// The footprint: a vector grown alone takes one block of its final capacity of the arena (1x),
-/// where one that is never the newest block leaves every old block behind (about 2x).
-#[test]
-fn a_lone_growing_vector_takes_its_final_size_once() {
-    const N: u64 = 10_000;
-    let opts = || TestArenaOpts { chunk: 1 << 20 };
-
-    let lone = TestArena::new(opts());
-    let arena = lone.arena();
-    let mut v = FrameVecIdx::<u64, u32>::new();
-    for i in 0..N {
-        v.push(&arena, i);
-    }
-    let block = v.capacity() * 8;
-    assert_eq!(v.capacity(), 16_384, "doubling from 4");
-    assert_eq!(lone.used(), block, "1x: every growth in place, nothing left behind");
-    assert!(v.iter().copied().eq(0..N));
-
-    // Another block after each growth: the vector is never the newest, so each growth moves.
-    let crowded = TestArena::new(opts());
-    let arena = crowded.arena();
-    let mut w = FrameVecIdx::<u64, u32>::new();
-    let mut fences = 0;
-    for i in 0..N {
-        let cap = w.capacity();
-        w.push(&arena, i);
-        if w.capacity() != cap {
-            arena.put(0u64);
-            fences += 1;
-        }
-    }
-    // Capacities 4, 8, .., 16_384 are all left in the arena: 2 * 16_384 - 4 of them.
-    assert_eq!(crowded.used(), (2 * 16_384 - 4) * 8 + fences * 8, "about 2x: every old block left behind");
-    assert!(w.iter().copied().eq(0..N));
+    blaze_sim::control(cases(32), Plant::Clean, Plant::ExtendIgnoresTop, "extended an older block", run);
 }
 
 /// A test arena takes chunks as it needs them, gives all but the first back on `reset`, and

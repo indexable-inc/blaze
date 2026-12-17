@@ -1,7 +1,7 @@
 //! Single-slab storage for [`crate::cap::Soa`] using the alignment-sorted layout in [`crate::soa`](mod@crate::soa).
 
 use core::{
-    alloc::{Allocator, Layout},
+    alloc::Allocator,
     any::type_name,
     fmt,
     marker::PhantomData,
@@ -15,8 +15,9 @@ use crate::{
     brand::{BrandedAlloc, DropWith},
     error::{AllocFailure, fail_in},
     soa::{
-        CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Iter, col_start_in, dangling_for,
-        growth_capacity, layout_for, scratch_layout, shift, starts_in,
+        CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Field, Iter, checked_row_size,
+        col_prefix, column_start, dangling_slab, growth_capacity_aligned, most_size, row_align,
+        scratch_layout, shift, shift_columns, slab_layout, starts_in,
     },
     vec::out_of_bounds,
     Alloc, Erased, LinearGuard, cap::CompactVec,
@@ -44,179 +45,328 @@ impl<C: Columns> CompactRaw<'_, C> {
     }
 }
 
-/// Shared 16-byte single-slab SoA storage (`base`, `len: u32`, `cap: u32`).
-/// Owners implement teardown. The ownership marker preserves drop checking of the rows.
-///
-/// # Invariants
-///
-/// - When `C::ROW_SIZE == 0`: `cap == u32::MAX`, `base == dangling_for::<C>()`, and nothing is
-///   allocated. The first `len` rows still own their ZSTs, including any drop glue.
-/// - When `C::ROW_SIZE != 0 && cap == 0`: `len == 0`, `base == dangling_for::<C>()`, and nothing
-///   is allocated.
-/// - Otherwise `base` is a live block allocated for `layout_for::<C>(idx(cap))` by the
-///   matching allocator/arena, column `field` starts at
-///   `col_start_in::<C>(base, idx(cap), field)`, `len <= cap`, and rows `0..len` of every
-///   column hold initialized values.
-pub(crate) struct RawSoa<C: Columns> {
+/// Allocator-free storage for one column per field, with a u32 row count and capacity.
+/// The owner supplies the same declaration-ordered field layouts on every operation,
+/// maintains the initialized prefix, and drops its values before freeing the slab.
+/// Each field must describe its actual type's size and power-of-two alignment,
+/// with size a multiple of alignment. This applies even to all-ZST rows.
+/// There is no automatic teardown. Empty and all-ZST slabs never allocate.
+#[must_use]
+pub struct SoaSlab {
     base: NonNull<u8>,
-    pub(crate) len: u32,
-    pub(crate) cap: u32,
-    _owns: PhantomData<C>,
+    len: u32,
+    cap: u32,
 }
 
-impl<C: Columns> RawSoa<C> {
-    #[inline]
-    pub(crate) const fn new() -> Self {
+impl SoaSlab {
+    /// All-ZST rows have the full representable capacity from the start.
+    pub const fn new(fields: &[Field]) -> Self {
         Self {
-            base: dangling_for::<C>(),
+            base: dangling_slab(fields),
             len: 0,
-            cap: if C::ROW_SIZE == 0 { u32::MAX } else { 0 },
-            _owns: PhantomData,
+            cap: if most_size(fields) == 0 { u32::MAX } else { 0 },
         }
     }
 
     #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         idx(self.len)
     }
 
     #[inline(always)]
-    pub(crate) fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         idx(self.cap)
     }
 
     #[inline(always)]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline(always)]
-    pub(crate) fn cols(&self) -> Cols {
-        starts_in::<C>(self.base, self.capacity())
+    pub const fn base(&self) -> NonNull<u8> {
+        self.base
     }
 
     #[inline(always)]
-    fn col_start(&self, field: usize) -> *mut u8 {
-        col_start_in::<C>(self.base, self.capacity(), field)
-    }
-
-    #[inline(always)]
-    fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
-        (self.base, self.len(), self.capacity())
-    }
-
-    #[inline(always)]
-    pub(crate) fn needs_to_grow(&self, additional: usize) -> bool {
+    pub const fn needs_to_grow(&self, additional: usize) -> bool {
         additional > idx(self.cap - self.len)
     }
 
+    /// # Safety
+    /// `len <= capacity()`. Every field of rows `0..len` must be initialized.
+    /// The owner is responsible for any values removed from the prefix.
     #[inline]
-    fn current_layout(&self) -> Option<Layout> {
-        if C::ROW_SIZE == 0 || self.cap == 0 {
-            return None;
+    pub unsafe fn set_len(&mut self, len: usize) {
+        let Ok(count) = u32::try_from(len) else {
+            out_of_bounds("SoaSlab::set_len", len, self.capacity());
+        };
+        debug_assert!(count <= self.cap);
+        self.len = count;
+    }
+
+    /// The column start, or an aligned sentinel for an empty allocation or ZST.
+    /// Only the original field list and a valid index identify usable storage.
+    #[inline]
+    pub fn col_ptr(&self, fields: &[Field], field: usize) -> *mut u8 {
+        let Some(info) = fields.get(field) else {
+            out_of_bounds("SoaSlab::col_ptr", field, fields.len());
+        };
+        if self.cap == 0 || info.size == 0 {
+            return dangling_slab(fields).as_ptr();
         }
-        layout_for::<C>(self.capacity())
+        // Safe even when given unrelated metadata. Dereferencing requires the real layout.
+        column_start(self.base, self.capacity(), col_prefix(fields, field))
     }
 
-    pub(crate) fn checked_len(len: usize) -> Result<u32, AllocFailure> {
-        u32::try_from(len).map_err(|_| AllocFailure::CapacityOverflow {
-            what: type_name::<C>(), len: 0, additional: len,
-        })
+    /// # Safety
+    /// Supply the original valid fields and a column with `T`'s size and alignment,
+    /// even for a ZST or empty slice. Its first `len()` values must be initialized
+    /// as `T` and shared for the duration of the borrow.
+    #[inline]
+    pub unsafe fn col_slice<T>(&self, fields: &[Field], field: usize) -> &[T] {
+        // SAFETY: the caller establishes type, initialized prefix and shared access.
+        unsafe { slice::from_raw_parts(self.col_ptr(fields, field).cast::<T>(), self.len()) }
     }
 
-    /// Called only after `needs_to_grow`. For all-ZST rows the request then exceeds
-    /// u32::MAX and must return overflow before constructing an allocation layout.
-    fn plan_grow(&self, additional: usize, exact: bool) -> Result<(u32, Layout), AllocFailure> {
-        let what = type_name::<C>();
+    /// # Safety
+    /// Supply the original valid fields and a column with `T`'s size and alignment,
+    /// even for a ZST or empty slice. Its first `len()` values must be initialized
+    /// as `T` and exclusively borrowed for the duration of the slice.
+    #[inline]
+    pub unsafe fn col_slice_mut<T>(&mut self, fields: &[Field], field: usize) -> &mut [T] {
+        // SAFETY: the caller establishes type, initialized prefix and exclusive access.
+        unsafe { slice::from_raw_parts_mut(self.col_ptr(fields, field).cast::<T>(), self.len()) }
+    }
+
+    /// Moves overlapping ranges in every column without changing the length.
+    ///
+    /// # Safety
+    /// Supply the original fields. Both ranges must fit in capacity, with initialized
+    /// source rows and exclusive access. Retire overwritten values and treat source
+    /// rows outside the destination as moved out. Restore the prefix before reading it.
+    pub unsafe fn shift_all(&mut self, fields: &[Field], src: usize, dst: usize, count: usize) {
+        // SAFETY: caller guarantees valid ranges within each column.
+        unsafe { shift_columns(fields, |i| self.col_ptr(fields, i), src, dst, count) };
+    }
+
+    /// # Safety
+    /// Both slabs use `fields`. The destination is empty, disjoint and holds at least
+    /// `self.len()` rows. Retire the source unless every field is trivially cloneable.
+    unsafe fn copy_columns_to(&self, fields: &[Field], dst: &mut Self) {
+        if !self.is_empty() {
+            for (field, info) in fields.iter().enumerate() {
+                if info.size != 0 {
+                    let prefix = col_prefix(fields, field);
+                    // SAFETY: both column ranges fit and the allocations are disjoint.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            column_start(self.base, self.capacity(), prefix),
+                            column_start(dst.base, dst.capacity(), prefix),
+                            info.size * self.len(),
+                        );
+                    }
+                }
+            }
+        }
+        dst.len = self.len;
+    }
+
+    /// # Safety
+    /// Supply the original allocator and fields, exclusive access to all initialized
+    /// rows and a target at least as large as the length, for a non-ZST row.
+    unsafe fn resize_in<A: Allocator>(
+        &mut self,
+        alloc: &A,
+        fields: &[Field],
+        target: usize,
+        what: &'static str,
+        overflow: AllocFailure,
+    ) -> Result<(), AllocFailure> {
+        let mut next = Self::new(fields);
+        if target != 0 {
+            let cap = u32::try_from(target).map_err(|_| overflow)?;
+            let layout = slab_layout(fields, target).ok_or(overflow)?;
+            let block = alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
+            next.base = block.cast::<u8>();
+            next.cap = cap;
+            // SAFETY: the new allocation is disjoint and holds at least len rows.
+            unsafe { self.copy_columns_to(fields, &mut next) };
+        }
+        // Publish before deallocation in case it unwinds. The old rows have moved.
+        let old = core::mem::replace(self, next);
+        // SAFETY: caller supplied the original allocator and layout. No live values remain.
+        unsafe { old.free_slab_in(alloc, fields) };
+        Ok(())
+    }
+
+    /// # Safety
+    /// Same requirements as `try_grow_in`.
+    unsafe fn grow_named<A: Allocator>(
+        &mut self,
+        alloc: &A,
+        fields: &[Field],
+        additional: usize,
+        exact: bool,
+        what: &'static str,
+    ) -> Result<(), AllocFailure> {
+        if !self.needs_to_grow(additional) {
+            return Ok(());
+        }
         let len = self.len();
         let overflow = AllocFailure::CapacityOverflow { what, len, additional };
         let needed = len.checked_add(additional).ok_or(overflow)?;
         if needed > idx(u32::MAX) {
             return Err(overflow);
         }
-        debug_assert!(C::ROW_SIZE != 0 && needed > self.capacity());
+        // All-ZST rows already have u32::MAX capacity.
         let target = if exact {
             needed
         } else {
-            growth_capacity::<C>(self.capacity(), needed).min(idx(u32::MAX))
+            let size = checked_row_size(fields).ok_or(overflow)?;
+            growth_capacity_aligned(size, row_align(fields), self.capacity(), needed).min(idx(u32::MAX))
         };
-        let layout = layout_for::<C>(target).ok_or(overflow)?;
-        let cap_u32 = u32::try_from(target).map_err(|_| overflow)?;
-        Ok((cap_u32, layout))
+        // SAFETY: target exceeds capacity and the caller supplies the slab's allocator and fields.
+        unsafe { self.resize_in(alloc, fields, target, what, overflow) }
     }
 
-    /// Copies all `self.len` live rows of every column into `new_base` (sized for `new_cap`).
+    /// Reserves additional rows. Failure leaves the slab unchanged.
     ///
     /// # Safety
-    ///
-    /// `new_cap >= self.len()`. For nonzero-sized rows, `new_base` points to an empty,
-    /// non-overlapping slab of `layout_for::<C>(new_cap)`. For ZSTs no bytes are copied.
-    /// The caller must retire the old rows without dropping them unless all columns
-    /// can be trivially cloned.
-    #[inline]
-    unsafe fn copy_columns_to(&self, new_base: NonNull<u8>, new_cap: usize) {
-        let len = self.len();
-        if len == 0 {
-            return;
-        }
-        for (field, info) in C::FIELDS.iter().enumerate() {
-            if info.size == 0 {
-                continue;
-            }
-            // SAFETY: old column holds `len` values of `info.size` bytes; new slab has room for
-            // `new_cap >= len` in a disjoint allocation.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.col_start(field),
-                    col_start_in::<C>(new_base, new_cap, field),
-                    info.size * len,
-                );
-            }
-        }
-    }
-
-    /// # Safety
-    /// The old slab (if any) belongs to `alloc`. The replacement must hold the
-    /// live rows at capacity `new_cap`, or be dangling when both len and cap are zero.
-    unsafe fn install_slab<A: Allocator>(&mut self, alloc: &A, new_base: NonNull<u8>, new_cap: u32) {
-        // Publish the live slab first. If deallocation unwinds, the owner must
-        // never expose a pointer to the retired rows.
-        let old_base = self.base;
-        let old_layout = self.current_layout();
-        self.base = new_base;
-        self.cap = new_cap;
-        if let Some(old_layout) = old_layout {
-            // SAFETY: caller guarantees `old_base` belongs to `alloc` with this layout.
-            unsafe { alloc.deallocate(old_base, old_layout) };
-        }
-    }
-
-    /// Replaces a heap slab, leaving the old slab untouched on allocation failure.
-    ///
-    /// # Safety
-    /// The old slab (if any) belongs to `alloc`, `new_cap >= self.len`, and `new_layout` is
-    /// the nonzero layout for `new_cap` rows of `C`.
-    unsafe fn replace_slab<A: Allocator>(
+    /// Use the original field layouts and allocator. All counted rows must be initialized
+    /// and movable, with no outstanding references or other live values in the allocation.
+    pub unsafe fn try_grow_in<A: Allocator>(
         &mut self,
         alloc: &A,
-        new_cap: u32,
-        new_layout: Layout,
+        fields: &[Field],
+        additional: usize,
+        exact: bool,
     ) -> Result<(), AllocFailure> {
-        let block = alloc
-            .allocate(new_layout)
-            .map_err(|_| AllocFailure::Refused { what: type_name::<C>(), layout: new_layout })?;
-        let new_base = block.cast::<u8>();
-        // SAFETY: `new_base` is a fresh slab for `new_cap >= self.len()`.
-        unsafe { self.copy_columns_to(new_base, idx(new_cap)) };
-        // SAFETY: all rows are in the replacement and the caller supplies the old allocator.
-        unsafe { self.install_slab(alloc, new_base, new_cap) };
-        Ok(())
+        // SAFETY: forwarded unchanged from the caller.
+        unsafe { self.grow_named(alloc, fields, additional, exact, type_name::<Self>()) }
     }
 
-    /// Grows the single slab in `alloc` to fit at least `self.len() + additional` rows.
+    /// # Safety
+    /// As for `try_grow_in`, with the original allocator supplied by the capability.
+    pub unsafe fn try_grow(
+        &mut self,
+        fields: &[Field],
+        additional: usize,
+        exact: bool,
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        // SAFETY: the caller guarantees that this capability owns the slab.
+        unsafe { self.try_grow_in(&alloc, fields, additional, exact) }
+    }
+
+    /// # Safety
+    /// Same requirements as `try_shrink_to_in`.
+    unsafe fn shrink_named<A: Allocator>(
+        &mut self,
+        alloc: &A,
+        fields: &[Field],
+        min_cap: usize,
+        what: &'static str,
+    ) -> Result<(), AllocFailure> {
+        let len = self.len();
+        let target = min_cap.max(len);
+        if target >= self.capacity() || most_size(fields) == 0 {
+            return Ok(());
+        }
+        let overflow = AllocFailure::CapacityOverflow { what, len, additional: target - len };
+        // SAFETY: target holds all live rows and the caller supplies matching metadata.
+        unsafe { self.resize_in(alloc, fields, target, what, overflow) }
+    }
+
+    /// Shrinks to at least `max(min_cap, len())`. Failure leaves the slab unchanged.
     ///
     /// # Safety
-    /// If `self.current_layout()` is `Some(old)`, `self.base` was allocated in `alloc` with `old`.
+    /// Use the original field layouts and allocator. All counted rows must be initialized
+    /// and movable, with no outstanding references or other live values in the allocation.
+    pub unsafe fn try_shrink_to_in<A: Allocator>(
+        &mut self,
+        alloc: &A,
+        fields: &[Field],
+        min_cap: usize,
+    ) -> Result<(), AllocFailure> {
+        // SAFETY: forwarded unchanged from the caller.
+        unsafe { self.shrink_named(alloc, fields, min_cap, type_name::<Self>()) }
+    }
+
+    /// # Safety
+    /// As for `try_shrink_to_in`, with the original allocator supplied by the capability.
+    pub unsafe fn try_shrink_to(
+        &mut self,
+        fields: &[Field],
+        min_cap: usize,
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        // SAFETY: the caller guarantees that this capability owns the slab.
+        unsafe { self.try_shrink_to_in(&alloc, fields, min_cap) }
+    }
+
+    /// Releases only the allocation, without running field destructors.
+    ///
+    /// # Safety
+    /// Use the original allocator and layouts. All values must already have been
+    /// dropped or moved out, and no references into the slab may remain.
+    pub unsafe fn free_slab_in<A: Allocator>(self, alloc: &A, fields: &[Field]) {
+        if let Some(layout) = slab_layout(fields, self.capacity()) {
+            // SAFETY: matching metadata reconstructs the exact live allocation.
+            unsafe { alloc.deallocate(self.base, layout) };
+        }
+    }
+
+    /// # Safety
+    /// As for `free_slab_in`, with the original allocator supplied by the capability.
+    pub unsafe fn free_slab(self, fields: &[Field]) using alloc: Alloc<'_> {
+        // SAFETY: caller retired all values and guarantees allocator identity.
+        unsafe { self.free_slab_in(&alloc, fields) };
+    }
+}
+
+/// Typed owner of the initialized prefix. The marker preserves drop checking of the rows.
+pub(crate) struct RawSoa<C: Columns> {
+    pub(crate) slab: SoaSlab,
+    _owns: PhantomData<C>,
+}
+
+impl<C: Columns> RawSoa<C> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { slab: SoaSlab::new(C::FIELDS), _owns: PhantomData }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.slab.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slab.capacity()
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slab.is_empty()
+    }
+
+    #[inline(always)]
+    pub(crate) fn cols(&self) -> Cols {
+        starts_in::<C>(self.slab.base(), self.capacity())
+    }
+
+    #[inline(always)]
+    fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
+        (self.slab.base(), self.len(), self.capacity())
+    }
+
+    #[inline(always)]
+    pub(crate) fn needs_to_grow(&self, additional: usize) -> bool {
+        self.slab.needs_to_grow(additional)
+    }
+
+    /// # Safety
+    /// Any live allocation belongs to `alloc` and has no outstanding borrows.
     #[cold]
     #[inline(never)]
     pub(crate) unsafe fn try_grow_in<A: Allocator>(
@@ -225,62 +375,40 @@ impl<C: Columns> RawSoa<C> {
         additional: usize,
         exact: bool,
     ) -> Result<(), AllocFailure> {
-        // A satisfied request includes every representable all-ZST length.
-        if !self.needs_to_grow(additional) {
-            return Ok(());
-        }
-        let (new_cap, new_layout) = self.plan_grow(additional, exact)?;
-        // SAFETY: the request exceeded capacity, so a successful plan has nonzero
-        // row size and fits all live rows. The caller supplies the slab's allocator.
-        unsafe { self.replace_slab(alloc, new_cap, new_layout) }
+        // SAFETY: C fixes the field layouts and the owner maintains the initialized prefix.
+        unsafe { self.slab.grow_named(alloc, C::FIELDS, additional, exact, type_name::<C>()) }
     }
 
-    /// Shrinks the single slab in `alloc` to `max(min_cap, self.len())`.
-    ///
     /// # Safety
-    /// If `self.current_layout()` is `Some(old)`, `self.base` was allocated in `alloc` with `old`.
+    /// Any live allocation belongs to `alloc` and has no outstanding borrows.
     pub(crate) unsafe fn try_shrink_to_in<A: Allocator>(
         &mut self,
         alloc: &A,
         min_cap: usize,
     ) -> Result<(), AllocFailure> {
-        let target = min_cap.max(self.len());
-        if C::ROW_SIZE == 0 || target >= self.capacity() {
-            return Ok(());
-        }
-        if target == 0 {
-            // SAFETY: `self.len() == 0` and caller guarantees the old slab belongs to `alloc`.
-            unsafe { self.install_slab(alloc, dangling_for::<C>(), 0) };
-            return Ok(());
-        }
-        // `target < self.capacity()`, so it fits in u32 and in the current slab.
-        let target_u32 = Self::checked_len(target)?;
-        let new_layout = layout_for::<C>(target).ok_or(AllocFailure::CapacityOverflow {
-            what: type_name::<C>(), len: self.len(), additional: target - self.len(),
-        })?;
-        // SAFETY: target is nonzero and at least len. The caller supplies the slab's allocator.
-        unsafe { self.replace_slab(alloc, target_u32, new_layout) }
+        // SAFETY: C fixes the field layouts and the owner maintains the initialized prefix.
+        unsafe { self.slab.shrink_named(alloc, C::FIELDS, min_cap, type_name::<C>()) }
     }
 
     /// # Safety
     ///
-    /// `self.len < self.cap`, so row `self.len` of every column is in bounds and empty.
+    /// `self.slab.len < self.slab.cap`, so row `self.slab.len` of every column is in bounds and empty.
     #[inline]
     pub(crate) unsafe fn push_unchecked(&mut self, row: C) {
         let len = self.len();
-        debug_assert!(self.len < self.cap);
+        debug_assert!(self.slab.len < self.slab.cap);
         // SAFETY: caller guarantees `len < cap`.
         unsafe { row.write(self.cols(), len) };
-        self.len += 1;
+        self.slab.len += 1;
     }
 
     #[inline]
     pub(crate) fn pop(&mut self) -> Option<C> {
-        if self.len == 0 {
+        if self.slab.len == 0 {
             return None;
         }
-        self.len -= 1;
-        // SAFETY: row `self.len` held initialized values no longer counted by `self.len`.
+        self.slab.len -= 1;
+        // SAFETY: row `self.slab.len` held initialized values no longer counted by `self.slab.len`.
         Some(unsafe { C::read(self.cols(), self.len()) })
     }
 
@@ -289,7 +417,7 @@ impl<C: Columns> RawSoa<C> {
         if row >= self.len() {
             return None;
         }
-        // SAFETY: `row < self.len` holds initialized values; `&self` prevents mutation.
+        // SAFETY: `row < self.slab.len` holds initialized values; `&self` prevents mutation.
         Some(unsafe { C::get(self.cols(), row) })
     }
 
@@ -298,7 +426,7 @@ impl<C: Columns> RawSoa<C> {
         if row >= self.len() {
             return None;
         }
-        // SAFETY: `row < self.len` holds initialized values; `&mut self` ensures exclusive access.
+        // SAFETY: `row < self.slab.len` holds initialized values; `&mut self` ensures exclusive access.
         Some(unsafe { C::get_mut(self.cols(), row) })
     }
 
@@ -308,7 +436,7 @@ impl<C: Columns> RawSoa<C> {
             out_of_bounds("Soa::replace", row, self.len());
         }
         let cols = self.cols();
-        // SAFETY: `row < self.len` holds initialized values; read out then immediately written.
+        // SAFETY: `row < self.slab.len` holds initialized values; read out then immediately written.
         unsafe {
             let old = C::read(cols, row);
             new.write(cols, row);
@@ -330,13 +458,13 @@ impl<C: Columns> RawSoa<C> {
         let last = len - 1;
         let cols = self.cols();
         // SAFETY: `row` and `last` hold values; `row` is read out, `last` moves into `row` if
-        // distinct, and `self.len` drops by one.
+        // distinct, and `self.slab.len` drops by one.
         unsafe {
             let taken = C::read(cols, row);
             if row != last {
                 C::read(cols, last).write(cols, row);
             }
-            self.len -= 1;
+            self.slab.len -= 1;
             taken
         }
     }
@@ -352,7 +480,7 @@ impl<C: Columns> RawSoa<C> {
         unsafe {
             let taken = C::read(cols, row);
             shift::<C>(cols, row + 1, row, len - row - 1);
-            self.len -= 1;
+            self.slab.len -= 1;
             taken
         }
     }
@@ -372,18 +500,18 @@ impl<C: Columns> RawSoa<C> {
             shift::<C>(cols, row, row + 1, len - row);
             new.write(cols, row);
         }
-        self.len += 1;
+        self.slab.len += 1;
     }
 
     pub(crate) fn truncate(&mut self, new_len: usize) {
         let Ok(shorter) = u32::try_from(new_len) else { return };
         let old = self.len();
-        if shorter >= self.len {
+        if shorter >= self.slab.len {
             return;
         }
         // Update length first so a panicking drop leaves only the kept prefix counted.
-        self.len = shorter;
-        // SAFETY: rows `new_len..old` held values no longer counted by `self.len`.
+        self.slab.len = shorter;
+        // SAFETY: rows `new_len..old` held values no longer counted by `self.slab.len`.
         unsafe { C::drop_rows(self.cols(), new_len, old) };
     }
 
@@ -393,12 +521,7 @@ impl<C: Columns> RawSoa<C> {
         C: ColumnAt<I>,
     {
         // SAFETY: column `I` holds `len` aligned values of `ColumnAt<I>::T`; `&self` forbids writes.
-        unsafe {
-            slice::from_raw_parts(
-                self.col_start(I).cast::<<C as ColumnAt<I>>::T>(),
-                self.len(),
-            )
-        }
+        unsafe { self.slab.col_slice(C::FIELDS, I) }
     }
 
     #[inline]
@@ -408,12 +531,7 @@ impl<C: Columns> RawSoa<C> {
     {
         // SAFETY: the sealed tuple maps I to this aligned field, with exactly len
         // initialized elements. &mut self excludes all other access to the column.
-        unsafe {
-            slice::from_raw_parts_mut(
-                self.col_start(I).cast::<<C as ColumnAt<I>>::T>(),
-                self.len(),
-            )
-        }
+        unsafe { self.slab.col_slice_mut(C::FIELDS, I) }
     }
 
     #[inline]
@@ -441,10 +559,10 @@ impl<C: Columns> RawSoa<C> {
             return;
         }
         let cols = self.cols();
-        let total = self.len;
-        self.len = 0;
+        let total = self.slab.len;
+        self.slab.len = 0;
         let compact = CompactRaw::<C> {
-            len: &mut self.len,
+            len: &mut self.slab.len,
             cols,
             read: 0,
             write: 0,
@@ -484,12 +602,11 @@ impl<C: Columns> RawSoa<C> {
         if C::trivial() {
             // SAFETY: the empty destination fits every row, with disjoint storage for
             // non-ZSTs. All fields are TrivialClone, so the original rows stay live.
-            unsafe { src.copy_columns_to(self.base, self.capacity()) };
-            self.len = src.len;
+            unsafe { src.slab.copy_columns_to(C::FIELDS, &mut self.slab) };
         } else {
             for row in src.iter() {
                 let cloned = C::clone_row(row);
-                // SAFETY: `self.len < src.len <= self.cap`.
+                // SAFETY: `self.slab.len < src.len <= self.slab.cap`.
                 unsafe { self.push_unchecked(cloned) };
             }
         }
@@ -499,7 +616,7 @@ impl<C: Columns> RawSoa<C> {
     ///
     /// # Safety
     ///
-    /// Every row in `0..self.len` holds initialized values owned by `self`.
+    /// Every row in `0..self.slab.len` holds initialized values owned by `self`.
     pub(crate) unsafe fn drop_elements(&mut self) {
         self.truncate(0);
     }
@@ -508,22 +625,14 @@ impl<C: Columns> RawSoa<C> {
     ///
     /// # Safety
     ///
-    /// If `self.current_layout()` is `Some(layout)`, `self.base` is a live block allocated by
-    /// `alloc` for `layout`, freed at most once.
-    pub(crate) unsafe fn free_in<A: Allocator>(mut self, alloc: &A) {
-        let base = self.base;
+    /// Any live allocation belongs to `alloc` and has no outstanding borrows.
+    pub(crate) unsafe fn free_in<A: Allocator>(self, alloc: &A) {
         let len = self.len();
         let cols = self.cols();
-        let layout = self.current_layout();
-        self.len = 0;
-        self.cap = if C::ROW_SIZE == 0 { u32::MAX } else { 0 };
-        self.base = dangling_for::<C>();
-
-        let _dealloc = DropGuard::new(layout, |layout| {
-            if let Some(layout) = layout {
-                // SAFETY: caller guarantees `base` was allocated by `alloc` with `layout`.
-                unsafe { alloc.deallocate(base, layout) };
-            }
+        let _dealloc = DropGuard::new(self.slab, |slab| {
+            // SAFETY: the caller supplies the matching allocator. The rows are retired
+            // before the guard runs, including when a destructor unwinds.
+            unsafe { slab.free_slab_in(alloc, C::FIELDS) };
         });
 
         if len > 0 {
@@ -551,10 +660,11 @@ impl<C: Columns> crate::cap::Soa<C> {
             return Ok(());
         }
         self.try_reserve(new_len - cur)?;
-        let count = RawSoa::<C>::checked_len(new_len)?;
         // SAFETY: reserve ensured capacity for new_len rows. Copy columns cannot drop or panic.
-        unsafe { C::fill(row, self.raw.cols(), cur, new_len) };
-        self.raw.len = count;
+        unsafe {
+            C::fill(row, self.raw.cols(), cur, new_len);
+            self.raw.slab.set_len(new_len);
+        }
         Ok(())
     }
 
@@ -633,7 +743,7 @@ impl<C: Columns> crate::cap::Soa<C> {
     ) {
         let cols = self.raw.cols();
         let len = self.raw.len();
-        self.raw.len = 0;
+        self.raw.slab.len = 0;
         let mut guard = DropGuard::new((len, f), |(mut remaining, mut f)| {
             while remaining > 0 {
                 remaining -= 1;
