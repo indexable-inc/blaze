@@ -67,7 +67,7 @@ pub const MOST_SEGS: usize = 8;
 /// The most leaves answered inside one another (an impl header that itself needs a leaf):
 /// past this the innermost is `ConstFail::QPathDepth` (rule 18).
 const NESTING_LIMIT: u32 = 16;
-pub const MOST_NESTED: usize = NESTING_LIMIT as usize;
+pub const MOST_NESTED: usize = blaze_own::blaze_int::idx(NESTING_LIMIT);
 
 /// One `<T as Trait>::NAME` in an expression's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

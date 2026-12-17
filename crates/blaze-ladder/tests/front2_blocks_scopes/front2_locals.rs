@@ -63,9 +63,7 @@ use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
-const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
-    Ok(())
-}
+const MAIN: &str = "fn main() {}
 fn local_fn() -> u8 { fn inner() -> u8 { 1 } inner() }
 fn local_fn_before() -> u8 { let x = inner(); fn inner() -> u8 { 1 } x }
 fn local_const() -> u8 { const K: u8 = 2; K }
@@ -212,7 +210,7 @@ fn items_inside_bodies_through_front2() {
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/locs/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user = UserCrate { name: "locs", dir: "/locs/", root: "/locs/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();

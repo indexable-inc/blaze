@@ -65,7 +65,7 @@ fn written_in_header<'n, S: NamesSource<'n>>(names: S, k: LibKey, start: u32, en
     let it = names.signature_text_of(k).ok_or("the impl has no text")?;
     let header = it.impl_header.ok_or("the impl's row has no header text")?;
     let at = header_at(it.text, header).ok_or("the header's text is not in the impl's text")?;
-    let (start, end) = (start as usize, end as usize);
+    let (start, end) = (blaze_own::blaze_int::idx(start), blaze_own::blaze_int::idx(end));
     if start >= end || start < at || end > at + header.len() {
         return Err("a member's range, or one past the header");
     }
@@ -75,7 +75,7 @@ fn written_in_header<'n, S: NamesSource<'n>>(names: S, k: LibKey, start: u32, en
 /// Where `header` starts in `text`: where it lies in the same buffer (the record's header span
 /// is inside the item's span), else its first occurrence; `None` when it is not there at all.
 fn header_at(text: &str, header: &str) -> Option<usize> {
-    let same = (header.as_ptr() as usize).checked_sub(text.as_ptr() as usize);
+    let same = header.as_ptr().addr().checked_sub(text.as_ptr().addr());
     if let Some(off) = same {
         if text.get(off..).is_some_and(|tail| tail.starts_with(header)) {
             return Some(off);

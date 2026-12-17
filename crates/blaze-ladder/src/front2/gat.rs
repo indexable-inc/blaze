@@ -110,7 +110,7 @@ impl AssocWhere {
     }
 
     fn push(&mut self, o: Outlives, at: Range) -> Result<(), Why> {
-        let Some(slot) = self.clauses.get_mut(self.len as usize) else {
+        let Some(slot) = self.clauses.get_mut(usize::from(self.len)) else {
             return Err(Why::Unsupported("more than 8 outlives where clauses on one associated type", at));
         };
         *slot = o;
@@ -201,7 +201,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
             let Some(declared) = self.heads.assoc_generics(owner, name) else {
                 return Err(Why::Unsupported("a binding with type arguments of an associated type whose own parameters are not on record", r));
             };
-            if declared as usize != own {
+            if blaze_own::blaze_int::idx(declared) != own {
                 return Err(Why::Program("a binding of a generic associated type is written with another count of type arguments than the associated type declares".into(), r));
             }
             let of_trait = tys.view().list(oargs).map_err(|_| Why::Program("a bound's trait arguments are past the type table".into(), r))?;

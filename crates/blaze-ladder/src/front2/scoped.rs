@@ -23,6 +23,7 @@
 //! A `macro_rules!` or `macro` is lexed and compiled once per build, not at each call:
 //! [`Prepares`] holds each by the key of the item that defines it.
 
+use blaze_own::blaze_int::idx as u32_idx;
 use blaze_expand::{DefAt, DefSite, Export, LocalInner, MacroDefinition, ProcKind};
 use blaze_id::ItemKey;
 use blaze_own::{Alloc, cap::Vec};
@@ -39,6 +40,8 @@ use blaze_zir::body::scope_origin::CallAt;
 use crate::guarded::{Guarded, guard};
 
 use super::source::NamesSource;
+
+pub(super) const FORBIDDEN_MACRO: &str = "MacrosForbiddenInBlazeEdition";
 
 /// The macro names of one module, from the source `S`.
 pub struct ScopedBy<'d, 'n: 'd, S> {
@@ -171,7 +174,7 @@ impl BlockModules for BodyBlocks<'_> {
         // Each step goes to an earlier expansion (a call is read before the expansion it
         // makes), so the walk takes at most one step per expansion.
         for _ in 0..=expansions.len() {
-            let one = read.made.0.get(e as usize).and_then(|m| m.as_ref()).ok_or("an expansion of the chain was not read")?;
+            let one = read.made.0.get(u32_idx(e)).and_then(|m| m.as_ref()).ok_or("an expansion of the chain was not read")?;
             let nested = &one.blocks.nested;
             let pos = at.checked_add(blaze_scope::expanded_blocks::WRAP_OPEN).ok_or("an expansion position exceeds u32")?;
             // The innermost block holding the call: the last in text order of those holding it.
@@ -179,14 +182,14 @@ impl BlockModules for BodyBlocks<'_> {
             // Block 0 stands for the calling block (expanded_blocks.rs `wrapped`), whose names
             // are the writer's, read after this loop.
             while let Some(i) = b.filter(|i| *i != 0) {
-                if one.blocks.ordinals.get(i as usize).copied().flatten().is_some() {
-                    match one.modules.as_slice().get(i as usize).copied().flatten() {
+                if one.blocks.ordinals.get(u32_idx(i)).copied().flatten().is_some() {
+                    match one.modules.as_slice().get(u32_idx(i)).copied().flatten() {
                         Some(module) => return Ok(Some(module)),
                         None if binds(nested, i) => return Err(UNFILED_BLOCK),
                         None => {}
                     }
                 }
-                b = nested.blocks.get(i as usize).and_then(|blk| blk.parent);
+                b = nested.blocks.get(u32_idx(i)).and_then(|blk| blk.parent);
             }
             match expansions.call_at(e).ok_or("an expansion's call is not in the body's text")? {
                 CallAt::Item { .. } => return Ok(None),
@@ -209,7 +212,7 @@ impl<'a> BodyBlocks<'a> {
     /// Reads the blocks of expansion `e` and of every expansion whose text holds a call of
     /// the chain to it, writers first, each once.
     fn read_chain(&self, read: &mut ReadExpansions<'a>, expansions: blaze_zir::body::Expansions<'_>, e: u32) -> Result<(), &'static str> {
-        let place = |j: u32| -> Option<(u32, u32)> { Some((*expansions.starts.get(j as usize)?, u32::try_from(expansions.text(j)?.len()).ok()?)) };
+        let place = |j: u32| -> Option<(u32, u32)> { Some((*expansions.starts.get(u32_idx(j))?, u32::try_from(expansions.text(j)?.len()).ok()?)) };
         // An entry read from another lowering's expansions: read all again.
         let mut stale = false;
         for (j, p) in read.at.0.iter().enumerate() {
@@ -223,7 +226,7 @@ impl<'a> BodyBlocks<'a> {
             read.made.0.clear();
             read.at.0.clear();
         }
-        let wanted = (e as usize).checked_add(1).ok_or("an expansion index exceeds the address space")?;
+        let wanted = u32_idx(e).checked_add(1).ok_or("an expansion index exceeds the address space")?;
         let additional = wanted.saturating_sub(read.made.0.len());
         if additional != 0 {
             with alloc = self.alloc {
@@ -238,7 +241,7 @@ impl<'a> BodyBlocks<'a> {
         let mut chain = guard(Vec::new(), self.alloc);
         let mut j = e;
         for _ in 0..=expansions.len() {
-            if read.made.0.get(j as usize).is_some_and(|m| m.is_some()) {
+            if read.made.0.get(u32_idx(j)).is_some_and(|m| m.is_some()) {
                 break;
             }
             with alloc = self.alloc {
@@ -251,8 +254,8 @@ impl<'a> BodyBlocks<'a> {
         }
         for &j in chain.0.iter().rev() {
             let one = super::scope_table::expanded(self.krate, &self.nested, Some(self.hand.as_ref()), &expansions, j, read.made.0.as_slice(), self.alloc).map_err(|r| r.form())?;
-            let made = read.made.0.as_mut_slice().get_mut(j as usize).ok_or("missing expansion block slot")?;
-            let at = read.at.0.as_mut_slice().get_mut(j as usize).ok_or("missing expansion position slot")?;
+            let made = read.made.0.as_mut_slice().get_mut(u32_idx(j)).ok_or("missing expansion block slot")?;
+            let at = read.at.0.as_mut_slice().get_mut(u32_idx(j)).ok_or("missing expansion position slot")?;
             *made = Some(one);
             *at = place(j);
         }
@@ -373,6 +376,22 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
             Some(_) | None => self.names.macro_at(module, written),
         }
         .map_err(|e| NoMacro::Names(macro_lookup_error(MacroDefError::Path(e))))?;
+        // ZIR's cfg-aware BodyCx does not forward the host edition. Check the
+        // caller here, before consulting the definition's shared preparation cache.
+        let edition = self.names.crate_of(self.module).and_then(|krate| self.names.blaze_edition(krate));
+        if blaze_expand::denies_rust_macros(edition) {
+            let cause = match found.src.map(|src| src.body) {
+                Some(MacroBody::Rules(_) | MacroBody::Macro2 { .. }) if self.names.library_macros(found.krate) => None,
+                Some(MacroBody::Rules(_)) => Some("the calling edition forbids `macro_rules!`"),
+                Some(MacroBody::Macro2 { .. }) => Some("the calling edition forbids `macro`"),
+                Some(MacroBody::Proc { .. }) => Some("the calling edition forbids procedural macros"),
+                None if found.proc_key.is_some() => Some("the calling edition forbids procedural macros"),
+                None | Some(MacroBody::BuiltinFn(_) | MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_)) => None,
+            };
+            if let Some(cause) = cause {
+                return Err(NoMacro::Names(MacroLookupError::Refused { category: FORBIDDEN_MACRO, cause }));
+            }
+        }
         let Some(src) = found.src else {
             // A procedural macro with no source row: its crate's runner, by the name it is
             // defined under. The last segment is that name unless a `use .. as` renamed it,
@@ -456,6 +475,65 @@ mod tests {
     use crate::guarded::{Guarded, guard};
 
     use super::{BlockModules, UNFILED_BLOCK, body_blocks};
+
+    #[test]
+    fn a_blaze_body_refuses_a_macro_already_prepared_by_its_rust_dependency() {
+        use crate::front2::body::{BodyError, lower_fn};
+        use crate::front2::heads::Store;
+        use crate::front2::keys::Keys;
+        use blaze_scope::graph::Sysroot;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+        use blaze_zir::body::by_name::{MacroNames, PathAt, Resolved};
+
+        struct Files;
+        impl<'a> SourceTexts<'a> for Files {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                match (krate, path) {
+                    // The spelling of a standard macro grants no exemption.
+                    (0, "/app/lib.rs") => Some("#![no_core]\npub fn f() -> u8 { dep::write!() }"),
+                    (1, "/dep/lib.rs") => Some("#![no_core]\n#[macro_export]\nmacro_rules! write { () => { 7 } }"),
+                    _ => None,
+                }
+            }
+        }
+        let implicit = |manifest| {
+            let package = edition::PackageEdition::of_manifest(manifest).expect("known edition");
+            blaze_unit_graph::implicit(package, &blaze_unit_graph::UnitKind::Lib)
+        };
+        let crates = [
+            CrateInput {
+                name: "app", key: CrateItemKey(key(b"app")), edition: blaze_surface::Edition::E2024,
+                implicit: implicit("blaze-2026.11"), root: "/app/lib.rs", shown_from: "/app/",
+                features: &[], deps: &[("dep", 1)], cfg: &[], script: None,
+            },
+            CrateInput {
+                name: "dep", key: CrateItemKey(key(b"dep")), edition: blaze_surface::Edition::E2024,
+                implicit: implicit("2024"), root: "/dep/lib.rs", shown_from: "/dep/",
+                features: &[], deps: &[], cfg: &[], script: None,
+            },
+        ];
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let names = resolve_crates(&crates, Sysroot::default(), &Files, &Serial, erased.bump()).expect("resolve app and dep");
+        let prepared = super::Prepares::new_in(erased.bump());
+        let dep = super::ScopedBy { names: &names, module: names.root(1), prepared: Some(prepared), blocks: None };
+        assert!(matches!(
+            dep.resolve("write", PathAt::default(), blaze_expand::ProcKind::FnLike, alloc),
+            Ok(Resolved::Prepared(_))
+        ));
+        let (item, _, _) = names.items(0)
+            .find(|(key, _, _)| names.item_text(*key).and_then(|row| row.name) == Some("f"))
+            .expect("app function");
+        let mut store = Store::new(None, &frame, alloc);
+        let mut keys = Keys::new_in(alloc);
+        match lower_fn(&names, prepared, &mut keys, &mut store, item) {
+            Err(BodyError::Calls { errors, .. }) => assert!(errors.iter().any(|error| error.why.contains(super::FORBIDDEN_MACRO))),
+            Err(other) => panic!("unexpected refusal: {other}"),
+            Ok(_) => panic!("the Blaze caller expanded the Rust macro"),
+        };
+    }
 
     fn key(s: &[u8]) -> ContentId {
         ContentId::of("blaze-ladder scoped test", s)

@@ -273,7 +273,7 @@ pub fn unify_pattern(
     };
     match pn {
         tc::PNode::Param(i) | tc::PNode::ConstParam(i) => {
-            let Some(slot) = subst.get_mut(i as usize) else {
+            let Some(slot) = subst.get_mut(blaze_own::blaze_int::idx(i)) else {
                 return false;
             };
             match *slot {
@@ -407,7 +407,7 @@ where
                     ok = false;
                     break;
                 };
-                let Some(inner_ty) = subst.get(p_idx as usize).copied().flatten() else {
+                let Some(inner_ty) = subst.get(blaze_own::blaze_int::idx(p_idx)).copied().flatten() else {
                     ok = false;
                     break;
                 };
@@ -627,7 +627,7 @@ pub(crate) fn copy_ty_into_portable<'a>(
     };
     let mapped = match node {
         tc::PNode::Param(i) | tc::PNode::ConstParam(i) => {
-            if let Some(&rep) = subst_args.get(i as usize) {
+            if let Some(&rep) = subst_args.get(blaze_own::blaze_int::idx(i)) {
                 return Some(rep);
             }
             node

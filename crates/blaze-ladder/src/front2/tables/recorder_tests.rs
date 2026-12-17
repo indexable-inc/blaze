@@ -40,12 +40,12 @@ fn read_of(i: u32) -> TableRead {
         2 => {
             let mut item = [0u8; 16];
             item[..4].copy_from_slice(&i.to_be_bytes());
-            TableRead::Head { item, part: (i % 7) as u8 }
+            TableRead::Head { item, part: u8::try_from(i % 7).expect("part below seven") }
         }
         _ => {
             let mut krate = [0u8; 16];
             krate[..4].copy_from_slice(&i.to_be_bytes());
-            TableRead::Impls { krate, bucket: [(i % 251) as u8; 16] }
+            TableRead::Impls { krate, bucket: [u8::try_from(i % 251).expect("bucket below 251"); 16] }
         }
     }
 }
@@ -79,10 +79,10 @@ fn a_hundred_thousand_reads_of_fifty_cells_keep_fifty() {
 #[test]
 fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
     let read = |i: u32| -> (ItemKey, Namespace, &'static str) {
-        let at = (i * 7 + i / 5) as usize % NAMES.len();
+        let at = blaze_own::blaze_int::idx(i * 7 + i / 5) % NAMES.len();
         // The module and namespace are functions of the name: 37 distinct reads in all.
         let ns = if at % 2 == 0 { Namespace::Types } else { Namespace::Values };
-        (key((at % 3) as u32), ns, NAMES[at])
+        (key(u32::try_from(at % 3).expect("module below three")), ns, NAMES[at])
     };
     let r = Recorder::new(RecorderOpts { alloc: a() });
     let walk = NamesInto(&r);
@@ -121,8 +121,8 @@ fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
 #[test]
 fn a_mixed_tape_finishes_as_the_whole_tape_sorted() {
     blaze_sim::check(blaze_sim::Config::DEFAULT, |tape| {
-        let pool = tape.below(64, "pool") as u32 + 1;
-        let len = tape.below(2_000, "len") as usize;
+        let pool = u32::try_from(tape.below(64, "pool")).expect("pool below 64") + 1;
+        let len = tape.below(2_000, "len");
         let planted = tape.below(2, "plant") == 1;
         let dropped = NameCell::Item { key: key(0) };
         let r = Recorder::new(RecorderOpts { alloc: a() });
@@ -132,7 +132,7 @@ fn a_mixed_tape_finishes_as_the_whole_tape_sorted() {
         let alloc = a();
         let mut oracle = Covariant::new(Vec::new(), alloc);
         for _ in 0..len {
-            let read = read_of(tape.below(u64::from(pool), "read") as u32);
+            let read = read_of(u32::try_from(tape.below(u64::from(pool), "read")).expect("read below pool"));
             r.read(read);
             if !(planted && read == TableRead::Names(dropped)) {
                 with alloc = alloc {
@@ -144,7 +144,7 @@ fn a_mixed_tape_finishes_as_the_whole_tape_sorted() {
         dedup_sorted(&mut oracle);
         let (list, tally) = r.finish_tallied().expect("within the cap");
         assert_eq!(&list[..], &oracle[..], "the old recorder's list");
-        assert_eq!(tally.kept as usize, oracle.len());
+        assert_eq!(usize::try_from(tally.kept).expect("kept count"), oracle.len());
     });
 }
 

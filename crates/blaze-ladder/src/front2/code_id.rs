@@ -491,11 +491,11 @@ pub fn hash_local_node(
             h.update(&[0u8]);
         }
     }
-    h.update(&(read_list_digests.len() as u64).to_le_bytes());
+    h.update(&blaze_own::Int::widen_to::<u64>(read_list_digests.len()).to_le_bytes());
     for digest in read_list_digests {
         h.update(digest);
     }
-    h.update(&(const_data_digests.len() as u64).to_le_bytes());
+    h.update(&blaze_own::Int::widen_to::<u64>(const_data_digests.len()).to_le_bytes());
     for digest in const_data_digests {
         h.update(digest);
     }
@@ -585,7 +585,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
     let mut h = Hasher::new(CODE_ID_CLOSURE_DOMAIN);
     hash_build_env(&mut h, env);
     h.update(&root_symbol);
-    h.update(&(reached.0.len() as u64).to_le_bytes());
+    h.update(&blaze_own::Int::widen_to::<u64>(reached.0.len()).to_le_bytes());
 
     let mut edges = guard(Vec::new(), alloc);
     let mut dyn_traits = guard(Vec::new(), alloc);
@@ -619,7 +619,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
         }
         edges.sort_unstable();
         dedup_sorted(edges);
-        h.update(&(edges.len() as u64).to_le_bytes());
+        h.update(&blaze_own::Int::widen_to::<u64>(edges.len()).to_le_bytes());
         for &edge in edges.iter() {
             match edge {
                 CodeEdge::Direct { target } => {
@@ -636,7 +636,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
 
         dyn_traits.sort_unstable();
         dedup_sorted(dyn_traits);
-        h.update(&(dyn_traits.len() as u64).to_le_bytes());
+        h.update(&blaze_own::Int::widen_to::<u64>(dyn_traits.len()).to_le_bytes());
         for trait_id in dyn_traits.iter() {
             h.update(trait_id);
         }
@@ -647,7 +647,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
         }
         ffis.sort_unstable();
         dedup_sorted(ffis);
-        h.update(&(ffis.len() as u64).to_le_bytes());
+        h.update(&blaze_own::Int::widen_to::<u64>(ffis.len()).to_le_bytes());
         for ffi in ffis.iter() {
             let Some(c_unit_digest) = ffi.c_unit_digest else {
                 return Err(CodeIdError::UnpinnedFfi {

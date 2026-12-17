@@ -121,9 +121,9 @@ fn an_rc_across_an_await_is_not_send() {
     assert_eq!(types.diagnostics.len(), 1, "held_across: one diagnostic: {types:?}");
     let d = &types.diagnostics[0];
     assert_eq!(d.code, "E0277", "held_across: {types:?}");
-    let call = item.find("spawn(").expect("the call") as u32;
-    let call_end = item.rfind(");").expect("the call's end") as u32 + 1;
-    let covered = item.get(d.start as usize..d.end as usize).unwrap_or("<out of range>");
+    let call = u32::try_from(item.find("spawn(").expect("the call")).expect("source offset");
+    let call_end = u32::try_from(item.rfind(");").expect("the call's end")).expect("source offset") + 1;
+    let covered = item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("<out of range>");
     assert!(d.start >= call && d.end <= call_end && d.end > d.start, "the E0277 at {}..{} ({covered:?}) is not inside the `spawn(..)` call {call}..{call_end} of {item:?}", d.start, d.end);
     assert!(d.text.contains("Send"), "the E0277 names the unmet `Send` goal: {:?}", d.text);
     // The why-chain's held-slot step (src/front2/stalled_goals.rs `held_slots`): "`r`

@@ -104,7 +104,7 @@ pub fn declared_at<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Box<str> {
     };
     let line = names
         .item_start(lib)
-        .and_then(|(_, start)| names.file_text(place.krate, file)?.get(..start as usize))
+        .and_then(|(_, start)| names.file_text(place.krate, file)?.get(..blaze_own::blaze_int::idx(start)))
         .map(|before| before.bytes().filter(|&b| b == b'\n').count() + 1);
     match line {
         Some(line) => format!("{shown}:{line}").into_boxed_str(),

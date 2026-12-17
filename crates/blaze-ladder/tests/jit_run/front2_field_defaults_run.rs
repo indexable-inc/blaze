@@ -2226,7 +2226,7 @@ fn exec_bzcode10_walk(
             }
             let idx = self.got_values.len();
             assert!(idx < self.got_cap, "GOT capacity exceeded");
-            let slot = self.got_base + (idx as u64) * 8;
+            let slot = self.got_base + u64::try_from(idx).expect("GOT slot") * 8;
             self.got_slots.insert(target, slot);
             self.got_values.push((slot, val));
             Ok(slot)
@@ -2254,10 +2254,10 @@ fn exec_bzcode10_walk(
         layout.push((c_off, r_off));
     }
     let mut memory = Code::map(align_up(off, pg)).expect("map");
-    let base = memory.base() as u64;
+    let base = u64::try_from(memory.base()).expect("code address or offset");
     let mut homes = HashMap::new();
     for (i, &(symbol, _)) in members.iter().enumerate() {
-        homes.insert(Target { space: Space::Func, symbol }, base + layout[i].0 as u64);
+        homes.insert(Target { space: Space::Func, symbol }, base + u64::try_from(layout[i].0).expect("code address or offset"));
     }
     let mut table = Table { homes, got_base: base, got_slots: HashMap::new(), got_values: Vec::new(), got_cap };
     for (i, &(symbol, view)) in members.iter().enumerate() {
@@ -2274,7 +2274,7 @@ fn exec_bzcode10_walk(
         blaze_tier::record::place_resolved(
             &view,
             symbol,
-            At { code: base + c_off as u64, relro: base + r_off as u64 },
+            At { code: base + u64::try_from(c_off).expect("code address or offset"), relro: base + u64::try_from(r_off).expect("code address or offset") },
             &mut table,
             &mut code,
             &mut relro,
@@ -2287,12 +2287,12 @@ fn exec_bzcode10_walk(
         }
     }
     for &(slot, val) in &table.got_values {
-        memory.write((slot - base) as usize, &val.to_le_bytes()).expect("write got");
+        memory.write(usize::try_from(slot - base).expect("GOT offset"), &val.to_le_bytes()).expect("write got");
     }
     let addr = table.homes[&Target { space: Space::Func, symbol: walk.symbol(0) }];
     // SAFETY: row zero is the fixture’s no-argument i32 entry. Its code and
     // resolved imports remain mapped in memory through the call.
-    let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
+    let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(usize::try_from(addr).expect("entry address")) };
     main_fn()
 }
 

@@ -115,6 +115,7 @@ fn the_hosted_args_see_the_same_vector() {
     let hosting = Hosting::new(Io::sim(1), argv.strings().map(String::from).collect(), Vec::new(), 4096, heap.shared());
     let table = hosting.table();
     let c = argv.c();
+    let argc = u64::try_from(c.argc).expect("nonnegative argc");
     let mut index = 0u64;
     loop {
         // SAFETY: the table's own `arg` with its own host, which lives (`hosting`).
@@ -125,15 +126,15 @@ fn the_hosted_args_see_the_same_vector() {
         assert_eq!(answer.code, code::OK, "HOSTED ARGS: argument {index} refused");
         // SAFETY: an `OK` answer wrote `value` bytes at the start of the exchange, which holds
         // `exchange_len >= value` bytes (hosting.rs `answer_with`).
-        let hosted = unsafe { core::slice::from_raw_parts(table.exchange, answer.value as usize) }.to_vec();
-        assert!((index as usize) < c.argc as usize, "HOSTED ARGS: the host has more arguments than argc {}", c.argc);
+        let hosted = unsafe { core::slice::from_raw_parts(table.exchange, usize::try_from(answer.value).expect("argument length")) }.to_vec();
+        assert!(index < argc, "HOSTED ARGS: the host has more arguments than argc {}", c.argc);
         // SAFETY: `argv` holds `argc + 1` pointers, each below `argc` to a NUL-ended string,
         // alive while `argv` is (crate::argv invariants 1 to 3).
-        let from_c = unsafe { core::ffi::CStr::from_ptr((*c.argv.as_ptr().add(index as usize)).cast()) }.to_bytes().to_vec();
+        let from_c = unsafe { core::ffi::CStr::from_ptr((*c.argv.as_ptr().add(usize::try_from(index).expect("argument index"))).cast()) }.to_bytes().to_vec();
         assert_eq!(hosted, from_c, "HOSTED ARGS: argument {index}");
         index += 1;
     }
-    assert_eq!(index, c.argc as u64, "HOSTED ARGS: the host answered {index} arguments, argc is {}", c.argc);
+    assert_eq!(index, argc, "HOSTED ARGS: the host answered {index} arguments, argc is {}", c.argc);
     drop(table);
     drop(hosting);
     println!("HOSTED ARGS: the table's {index} arguments equal the C argv's");

@@ -89,7 +89,7 @@ fn origins_of(call: ItemKey, bump: blaze_own::Bump<'static>) -> &'static [u8] {
     for i in 0..MARKS {
         let start = 2 * i;
         let mut module = [0u8; 32];
-        module[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        module[..4].copy_from_slice(&(u32::try_from(i).expect("mark index")).to_be_bytes());
         let mark = TextMark {
             site: DefSite { krate: CrateItemKey(ContentId([7; 32])), module: Some(ItemKey(ContentId(module))) },
             transparency: Transparency::SemiOpaque,
@@ -97,7 +97,7 @@ fn origins_of(call: ItemKey, bump: blaze_own::Bump<'static>) -> &'static [u8] {
             local_inner: false,
             hygiene: 0,
         };
-        column.push(start, start + 1, TextOrigin::Def(i as u32), Some(mark)).expect("rows in order");
+        column.push(start, start + 1, TextOrigin::Def(u32::try_from(i).expect("mark index")), Some(mark)).expect("rows in order");
     }
     let place = CallInText { text: Some(At::File(0)), item: ItemIndex(0), input_start: 0, input_len: 0 };
     write(call, Some(place), InputShape::Inside, "m", false, &column, bump).expect("the origins' bytes")
@@ -163,7 +163,7 @@ fn an_expansion_asked_five_hundred_times_is_opened_once() {
         let row = ask * (MARKS / ASKS);
         let mark = marks.column.mark(row).expect("every row has a mark");
         let mut module = [0u8; 32];
-        module[..4].copy_from_slice(&(row as u32).to_be_bytes());
+        module[..4].copy_from_slice(&(u32::try_from(row).expect("mark index")).to_be_bytes());
         assert_eq!(mark.site.module, Some(ItemKey(ContentId(module))), "row {row}'s mark");
     }
     assert_eq!(records.opened().origins, 1, "one open for {ASKS} asks of one expansion");

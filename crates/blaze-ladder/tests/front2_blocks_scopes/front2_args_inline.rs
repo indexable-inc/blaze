@@ -88,7 +88,7 @@ fn findings() -> Vec<(String, Result<Vec<(String, String, String)>, String>)> {
             Err(format!("{v:?}"))
         } else {
             let text = names.item_text(item).map(|t| t.text).unwrap_or("");
-            Ok(v.findings.iter().map(|f| (f.lint.to_string(), f.text.as_str().to_string(), text.get(f.start as usize..f.end as usize).unwrap_or("?").to_string())).collect())
+            Ok(v.findings.iter().map(|f| (f.lint.to_string(), f.text.as_str().to_string(), text.get(usize::try_from(f.start).expect("source offset")..usize::try_from(f.end).expect("source offset")).unwrap_or("?").to_string())).collect())
         };
         out.push((name, got));
     }

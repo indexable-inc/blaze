@@ -325,7 +325,7 @@ fn build_records() -> (&'static Names<'static>, &'static Records<'static>) {
         input("dep", "/dep/lib.rs", &[("core", CORE_AT)]),
         input("core", "/core/lib.rs", &[]),
     ];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), alloc: None, std: None, proc_macro: None, bstd: None };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("crate index"))), alloc: None, std: None, proc_macro: None, bstd: None };
     let bump = blaze_own::testing::bump();
     let names: &'static Names<'static> = bump.alloc_val(
         resolve_crates(&crates, sysroot, &Texts, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}")),

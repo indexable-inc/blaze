@@ -91,8 +91,8 @@ fn free_fns(names: &Names<'_>) -> Vec<(String, blaze_id::ItemKey)> {
         let free = item.parent.map_or(true, |p| !matches!(outline.item(p).detail, ItemDetail::Impl | ItemDetail::Trait | ItemDetail::ExternBlock { .. }));
         if matches!(item.detail, ItemDetail::Fn { .. }) && free {
             // The name's range is relative to the item's own start (rule 71).
-            let at = item.range.start as usize;
-            let name = item.name.map_or("", |r| &text[at + r.start as usize..at + r.end as usize]);
+            let at = usize::try_from(item.range.start).expect("source offset");
+            let name = item.name.map_or("", |r| &text[at + usize::try_from(r.start).expect("source offset")..at + usize::try_from(r.end).expect("source offset")]);
             out.push((String::from(name), key));
         }
     }

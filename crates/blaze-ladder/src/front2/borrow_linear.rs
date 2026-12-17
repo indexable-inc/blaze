@@ -1524,7 +1524,7 @@ mod tests {
         with alloc = alloc {
             for key in [CAP_VEC, TOK] {
                 let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
-                let index = s.nodes.len() as u32;
+                let index = u32::try_from(s.nodes.len()).unwrap();
                 s.index.push((key, index));
                 s.nodes.push(Node { key, adt, variants: Some((0, 0)), inert: false });
             }
@@ -1532,7 +1532,7 @@ mod tests {
             for param in [t, e] {
                 let field = ty_holds(&s, store.view(), param, 0).unwrap();
                 holds = holds.union(field);
-                s.variants.push((s.fields.len() as u32, 1));
+                s.variants.push((u32::try_from(s.fields.len()).unwrap(), 1));
                 s.fields.push((param, field));
             }
             let adt = LinearAdt { is_enum: true, variants: 2, holds, ..unmarked() };
@@ -1615,7 +1615,7 @@ mod tests {
         with alloc = alloc {
             let holds = Holds { fixed: HOLDS_LINEAR, ..Holds::default() };
             for (key, self_ty) in [(CAP_VEC, cap), (TOK, tok)] {
-                let index = s.nodes.len() as u32;
+                let index = u32::try_from(s.nodes.len()).unwrap();
                 let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
                 s.index.push((key, index));
                 s.nodes.push(Node { key, adt, variants: Some((0, 0)), inert: false });
@@ -1629,7 +1629,7 @@ mod tests {
             s.variants.extend_from_slice(&[(0, 1), (1, 1), (0, 2)]);
             for (key, start, variants) in [(EITHER, 0, 2), (PAIR, 2, 1)] {
                 let adt = LinearAdt { is_enum: true, variants, holds, ..unmarked() };
-                s.index.push((key, s.nodes.len() as u32));
+                s.index.push((key, u32::try_from(s.nodes.len()).unwrap()));
                 s.nodes.push(Node { key, adt, variants: Some((start, variants)), inert: false });
             }
         }

@@ -2692,7 +2692,7 @@ fn uint_tag(u: UintTy) -> u8 {
     u.code_u8()
 }
 
-pub(super) const fn fn_mode_byte(mode: tc::FnMode) -> u8 {
+pub(crate) const fn fn_mode_byte(mode: tc::FnMode) -> u8 {
     match mode {
         tc::FnMode::Exec => 0,
         tc::FnMode::Proof => 1,
@@ -2700,7 +2700,7 @@ pub(super) const fn fn_mode_byte(mode: tc::FnMode) -> u8 {
     }
 }
 
-pub(super) fn float_tag(f: FloatTy) -> u8 {
+pub(crate) fn float_tag(f: FloatTy) -> u8 {
     match f {
         FloatTy::F16 => 0,
         FloatTy::F32 => 1,
@@ -2709,7 +2709,7 @@ pub(super) fn float_tag(f: FloatTy) -> u8 {
     }
 }
 
-fn mutbl_tag(m: tc::Mutbl) -> u8 {
+pub(crate) fn mutbl_tag(m: tc::Mutbl) -> u8 {
     match m {
         tc::Mutbl::Not => 0,
         tc::Mutbl::Mut => 1,
@@ -6560,7 +6560,7 @@ mod region_tests {
                 assert_ne!(w.name(), u.name(), "ORACLE: {w:?} and {u:?} share a name");
             }
         }
-        assert_eq!(Unlaid::of_bytes(Unlaid::ALL.len() as u8, [0; Unlaid::DETAIL]), None, "CONTROL: a byte past the kinds read as one");
+        assert_eq!(Unlaid::of_bytes(u8::try_from(Unlaid::ALL.len()).expect("unlaid tag count"), [0; Unlaid::DETAIL]), None, "CONTROL: a byte past the kinds read as one");
     }
 
     /// `NotLaid` carries its cause and its signature part through its detail bytes, every cause
@@ -6591,7 +6591,7 @@ mod region_tests {
         assert_eq!(classes.len(), NotLaidWhy::ALL.len() * 4, "ORACLE: two causes or parts share a class");
         let good = Unlaid::NotLaid { why: NotLaidWhy::ProjectionBoundElsewhere, part: SigPart::Output }.detail();
         let mut bad = good;
-        bad[0] = NotLaidWhy::ALL.len() as u8;
+        bad[0] = u8::try_from(NotLaidWhy::ALL.len()).expect("reason count");
         assert_eq!(Unlaid::of_bytes(0, bad), None, "CONTROL: a cause byte past the causes read as one");
         let mut bad = good;
         bad[1] = 4;

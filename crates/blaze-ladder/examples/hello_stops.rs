@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match program.entry() {
                     None => writeln!(lines, "ENTRY: none (the root did not check or was left out); entry module appended: {appended}"),
                     Some(i) => {
-                        let f = program.function(i);
+                        let f = program.function(i).ok_or_else(|| format!("missing entry row {i} in survey of {} functions", program.fn_count()))?;
                         writeln!(lines, "ENTRY: row {i} `{}` export {:?} kind {:?} of {} fns; entry module appended: {appended}", f.path, f.export, f.kind, program.fn_count())
                     }
                 }?;

@@ -118,26 +118,21 @@ fn trait_const_has_one_value_per_instance() {
 
     // The bstd half: the library's trait and impls, the program's statics (hello's shape).
     let mut refused: Vec<String> = Vec::new();
-    // Each static tried in order, its refusal kept whole on one line (a macro: the records'
-    // borrow is not held across the calls).
-    macro_rules! eval {
-        ($name:literal, $k:expr) => {
-            match consts.value(&mut records, prepared, $k) {
-                Ok(rec) => Some(root_bytes(rec)),
-                Err(e) => {
-                    let why = format!("{e}").replace('\n', " ");
-                    note(&format!("{}: refused: {why}", $name));
-                    refused.push(format!("{}: {why}", $name));
-                    None
-                }
-            }
-        };
-    }
-    let want_out = eval!("OUT_KIND", out_kind);
-    let want_clock = eval!("CLOCK_KIND", clock_kind);
-    let got_selected = eval!("SELECTED", selected);
-    let got_name = eval!("OUT_NAME", out_name);
-    let got_manifest = eval!("MANIFEST", manifest);
+    let [want_out, want_clock, got_selected, got_name, got_manifest] = [
+        ("OUT_KIND", out_kind),
+        ("CLOCK_KIND", clock_kind),
+        ("SELECTED", selected),
+        ("OUT_NAME", out_name),
+        ("MANIFEST", manifest),
+    ].map(|(name, key)| match consts.value(&mut records, prepared, key) {
+        Ok(rec) => Some(root_bytes(rec)),
+        Err(e) => {
+            let why = format!("{e}").replace('\n', " ");
+            note(&format!("{name}: refused: {why}"));
+            refused.push(format!("{name}: {why}"));
+            None
+        }
+    });
     assert!(refused.is_empty(), "every static has a value (the Reference, \"Static items\"); refused: {refused:#?}");
     let kind = records.keys.filed_member(grant, MemberKind::Const, "KIND").expect("Grant's head was made, and KIND filed");
     let at_out = consts.trait_const_value(&mut records, prepared, kind, unit(out)).map(root_bytes).unwrap_or_else(|e| panic!("<Out as Grant>::KIND: {e}"));

@@ -984,7 +984,7 @@ mod tests {
         assert_eq!(left, key(0, 4), "identical semantic inputs share the value");
         assert_ne!(left, ask.need, "the unmarked root selects the calling crate");
         assert_ne!(left, key(0, 5), "the left root selects a different defining crate");
-        assert_ne!(left, key(expr.rfind("crate").expect("second root") as u32, 4), "the foreign root now qualifies B");
+        assert_ne!(left, key(u32::try_from(expr.rfind("crate").expect("second root")).expect("root offset"), 4), "the foreign root now qualifies B");
     }
 
     #[test]
@@ -995,7 +995,7 @@ mod tests {
         let base = Ask::of(module, PNode::Uint(tc::UintTy::Usize), parser::Edition::Edition2021, expr).expect("usize anon const");
         let item_a = LibKey(ContentId([2; 32]));
         let item_b = LibKey(ContentId([3; 32]));
-        let owner = |item, offset| HeadOwner { item, offset, len: expr.len() as u32, expansion: None };
+        let owner = |item, offset| HeadOwner { item, offset, len: u32::try_from(expr.len()).expect("expression length"), expansion: None };
         let empty = || Covariant::new(CapVec::new(), alloc);
         let a_at_10 = base.clone().in_head_item(owner(item_a, 10), None, None, empty(), alloc);
         let a_at_10_again = base.clone().in_head_item(owner(item_a, 10), None, None, empty(), alloc);

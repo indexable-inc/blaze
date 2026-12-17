@@ -151,7 +151,7 @@ fn closure_signature_regions_from_the_expecting_clause() {
                 assert!(verdict.refused.is_none(), "{name}: refused {:?}", verdict.refused);
                 assert!(
                     verdict.findings.iter().any(|d| {
-                        let site = text.get(d.start as usize..d.end as usize);
+                        let site = text.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset"));
                         d.code == code && (name != "control_conflict" || site.is_some_and(|s| s.contains('v')))
                     }),
                     "{name}: expected {code}, got {:?}",

@@ -43,7 +43,7 @@ use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
-const EDITION: &str = "blaze-2026.11";
+const EDITION: &str = "2024";
 
 /// The most constants one fn's lowering may need evaluated before it converts.
 const MOST_LENS: u32 = 8;
@@ -128,7 +128,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
                     break match check_body(&mut records, &body, &scope) {
                         Ok(done) if done.diags.is_empty() => "clean".to_string(),
                         Ok(done) => {
-                            let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(d.at.start as usize..d.at.end as usize).unwrap_or("?"))).collect();
+                            let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(usize::try_from(d.at.start).expect("source offset")..usize::try_from(d.at.end).expect("source offset")).unwrap_or("?"))).collect();
                             format!("diags {d:?}")
                         }
                         Err(CheckFail::Diags { diags, .. }) => format!("diags {diags:?}"),

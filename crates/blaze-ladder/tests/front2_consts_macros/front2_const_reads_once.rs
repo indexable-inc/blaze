@@ -95,7 +95,7 @@ fn a_constant_body_reads_the_same_in_any_order() {
     let want = |name: &str| -> u128 {
         match name {
             "LIMIT" => 19998,
-            "FLOOR" => (-19998i64) as u64 as u128,
+            "FLOOR" => u128::from(u64::from_ne_bytes((-19998i64).to_ne_bytes())),
             _ => 19999,
         }
     };
@@ -111,7 +111,7 @@ fn a_constant_body_reads_the_same_in_any_order() {
             let got = consts.value(&mut records, prepared, key).map(|r| int_of(r));
             println!("order {order:?}: {name}: {got:?}");
             match got {
-                Ok(Some(v)) if v & u64::MAX as u128 == want(name) & u64::MAX as u128 => {}
+                Ok(Some(v)) if v & u128::from(u64::MAX) == want(name) & u128::from(u64::MAX) => {}
                 Ok(other) => failed.push(format!("order {order:?}: {name} = {other:?}, want {}", want(name))),
                 Err(e) => failed.push(format!("order {order:?}: {name}: {e}")),
             }

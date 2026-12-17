@@ -45,6 +45,7 @@
 //!   - Observed drop glue for `T: Drop` (`needs_drop == true`) keeps the argument concrete.
 //! - [`CanonLevel::Concrete`] -> [`CanonTy::Concrete`]`(arg.ty)`: default whenever uncertain.
 
+use blaze_own::blaze_int::idx as u32_idx;
 use core::fmt;
 
 use blaze_build::abi::Pass;
@@ -503,7 +504,7 @@ impl NicheShape {
         NicheShape {
             offset: n.offset,
             // Prim::Int stores a u8 width. All other primitives are at most 16 bytes.
-            scalar_bytes: n.scalar.prim.size() as u8,
+            scalar_bytes: blaze_own::blaze_int::Cast::<u64, u8>::truncate(n.scalar.prim.size()),
             valid_start: n.scalar.valid.start,
             valid_end: n.scalar.valid.end,
         }
@@ -512,7 +513,7 @@ impl NicheShape {
     /// Standard non-null 8-byte pointer niche (`offset = 0`, `1..=u64::MAX`), shared by `&T`,
     /// `&mut T`, `NonNull<T>`, `Box<T>`, `fn()`, and `NonZero<u64>` / `NonZero<usize>`.
     pub const NON_NULL_PTR: NicheShape =
-        NicheShape { offset: 0, scalar_bytes: 8, valid_start: 1, valid_end: u64::MAX as u128 };
+        NicheShape { offset: 0, scalar_bytes: 8, valid_start: 1, valid_end: blaze_own::blaze_int::Cast::<u64, u128>::widen(u64::MAX) };
 
     /// Standard `bool` niche (`offset = 0`, `0..=1`, `None` encoded as `2`).
     pub const BOOL: NicheShape = NicheShape { offset: 0, scalar_bytes: 1, valid_start: 0, valid_end: 1 };
@@ -1047,8 +1048,8 @@ pub fn analyze_adt_fields<'a>(
     if input.param_count > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: input.param_count });
     }
-    let mut out = Covariant::new(with alloc = alloc { CapVec::with_capacity(input.param_count as usize) }, alloc);
-    with alloc = alloc { out.resize(input.param_count as usize, AdtParamUse::Unused) }
+    let mut out = Covariant::new(with alloc = alloc { CapVec::with_capacity(u32_idx(input.param_count)) }, alloc);
+    with alloc = alloc { out.resize(u32_idx(input.param_count), AdtParamUse::Unused) }
     if facts.phantom_data() == Some(input.key) {
         return Ok(out);
     }
@@ -1085,7 +1086,7 @@ pub fn analyze_adt_graph<'a>(
             }
             total_params = total_params.checked_add(a.param_count).ok_or(PolyError::TableFull)?;
         }
-        let total_params = total_params as usize;
+        let total_params = u32_idx(total_params);
         let mut uses = Covariant::new(
             CapVec::try_with_capacity(total_params).map_err(|_| PolyError::TableFull)?,
             alloc,
@@ -1103,7 +1104,7 @@ pub fn analyze_adt_graph<'a>(
         for &(key, a) in sorted_order.iter() {
             keys.push((key, offset, a.param_count, a.has_drop_impl));
             if external_facts.non_null() == Some(key) && a.param_count > 0 {
-                *uses.get_mut(offset as usize).ok_or(PolyError::TableFull)? = AdtParamUse::OpaquePtr;
+                *uses.get_mut(u32_idx(offset)).ok_or(PolyError::TableFull)? = AdtParamUse::OpaquePtr;
             }
             offset += a.param_count;
         }
@@ -1118,8 +1119,8 @@ pub fn analyze_adt_graph<'a>(
                     continue;
                 }
                 let (_, start, len, mut has_drop) = *keys.as_slice().get(pos).ok_or(PolyError::TableFull)?;
-                let start = start as usize;
-                let len = len as usize;
+                let start = u32_idx(start);
+                let len = u32_idx(len);
                 scratch_out.clear();
                 scratch_out.extend_from_slice(uses.as_slice().get(start..start + len).ok_or(PolyError::TableFull)?);
                 let graph_lookup = AdtGraphView { keys: keys.as_slice(), uses: uses.as_slice() };
@@ -1158,7 +1159,7 @@ impl<'a> AdtGraphView<'a> {
     fn get(&self, adt: ItemKey) -> Option<(&'a [AdtParamUse], bool)> {
         let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
         let (_, start, len, has_drop) = *self.keys.get(idx)?;
-        Some((self.uses.get(start as usize..start.checked_add(len)? as usize)?, has_drop))
+        Some((self.uses.get(u32_idx(start)..u32_idx(start.checked_add(len)?))?, has_drop))
     }
 }
 
@@ -1228,7 +1229,7 @@ fn walk_usage(
                 let constant = matches!(node, PNode::ConstParam(_));
                 match &mut target {
                     UsageTarget::Fields { out, .. } => {
-                        let Some(slot) = out.get_mut(index as usize) else {
+                        let Some(slot) = out.get_mut(u32_idx(index)) else {
                             let param_count = u32::try_from(out.len()).map_err(|_| PolyError::TableFull)?;
                             return Err(PolyError::ParamOutOfRange { index, param_count });
                         };
@@ -1240,7 +1241,7 @@ fn walk_usage(
                         if constant && ctx == WalkCtx::Phantom {
                             continue;
                         }
-                        let Some(slot) = out.get_mut(index as usize) else {
+                        let Some(slot) = out.get_mut(u32_idx(index)) else {
                             let param_count = u32::try_from(out.len()).map_err(|_| PolyError::TableFull)?;
                             return Err(PolyError::ParamOutOfRange { index, param_count });
                         };
@@ -1608,8 +1609,8 @@ impl<'a> FnAnalysis<'a> {
     /// Generic arguments passed on `edge`, empty for an invalid range.
     #[inline]
     pub fn edge_arg_slice(&self, edge: &CallEdge) -> &[PTy] {
-        let start = edge.args_start as usize;
-        let end = start.saturating_add(edge.args_len as usize);
+        let start = u32_idx(edge.args_start);
+        let end = start.saturating_add(u32_idx(edge.args_len));
         self.edge_args.as_slice().get(start..end).unwrap_or_default()
     }
 }
@@ -1684,7 +1685,7 @@ impl<'a> PropagatedUsage<'a> {
     #[inline]
     pub fn get_index(&self, fn_idx: usize) -> &[ParamUse] {
         self.by_order.as_slice().get(fn_idx).and_then(|&(start, len)| {
-            self.usage.as_slice().get(start as usize..start.checked_add(len)? as usize)
+            self.usage.as_slice().get(u32_idx(start)..u32_idx(start.checked_add(len)?))
         }).unwrap_or_default()
     }
 
@@ -1693,7 +1694,7 @@ impl<'a> PropagatedUsage<'a> {
     pub fn get(&self, item: ItemKey) -> Option<&[ParamUse]> {
         let pos = self.index.binary_search_by_key(&item, |row| row.0).ok()?;
         let (_, start, len) = *self.index.as_slice().get(pos)?;
-        self.usage.as_slice().get(start as usize..start.checked_add(len)? as usize)
+        self.usage.as_slice().get(u32_idx(start)..u32_idx(start.checked_add(len)?))
     }
 }
 
@@ -1721,7 +1722,7 @@ pub fn propagate_call_graph<'a, 't>(
     }
     with alloc = alloc {
         let mut usage = Covariant::new(
-            CapVec::try_with_capacity(total_params as usize).map_err(|_| PolyError::TableFull)?,
+            CapVec::try_with_capacity(u32_idx(total_params)).map_err(|_| PolyError::TableFull)?,
             alloc,
         );
         let mut by_order = Covariant::new(CapVec::with_capacity(analyses.len()), alloc);
@@ -1746,23 +1747,23 @@ pub fn propagate_call_graph<'a, 't>(
                     continue;
                 }
                 let (c_start, c_len) = *by_order.as_slice().get(caller_idx).ok_or(PolyError::TableFull)?;
-                let c_start = c_start as usize;
-                let c_len = c_len as usize;
+                let c_start = u32_idx(c_start);
+                let c_len = u32_idx(c_len);
                 next_caller.clear();
                 next_caller.extend_from_slice(usage.as_slice().get(c_start..c_start + c_len).ok_or(PolyError::TableFull)?);
                 let caller_tys = tys_of(caller_idx);
 
                 for edge in caller.call_edges.iter() {
                     let edge_args = caller.edge_arg_slice(edge);
-                    if edge_args.len() != edge.args_len as usize {
-                        return Err(PolyError::ArgCountMismatch { expected: edge.args_len as usize, got: edge_args.len() });
+                    if edge_args.len() != u32_idx(edge.args_len) {
+                        return Err(PolyError::ArgCountMismatch { expected: u32_idx(edge.args_len), got: edge_args.len() });
                     }
                     let callee_slice = index
                         .binary_search_by_key(&edge.callee, |row| row.0)
                         .ok()
                         .and_then(|pos| {
                             let (_, s, l) = *index.as_slice().get(pos)?;
-                            usage.as_slice().get(s as usize..s.checked_add(l)? as usize)
+                            usage.as_slice().get(u32_idx(s)..u32_idx(s.checked_add(l)?))
                         });
 
                     // Missing and arity-mismatched callees both force every argument concrete.
@@ -1944,7 +1945,7 @@ pub fn witness_fn_symbol(
         if !arg_slice.is_empty() {
             encode_ground_forest(arg_slice, ground, &mut bytes)?;
         }
-        h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
+        h.update(&blaze_own::Int::widen_to::<u64>(bytes.len()).to_le_bytes()).update(bytes.as_slice());
         let count = u32::try_from(bounds.len()).map_err(|_| PolyError::TableFull)?;
         h.update(&count.to_le_bytes());
         for b in bounds {
@@ -1957,7 +1958,7 @@ pub fn witness_fn_symbol(
             if !b_args.is_empty() {
                 encode_ground_forest(b_args, ground, &mut bytes)?;
             }
-            h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
+            h.update(&blaze_own::Int::widen_to::<u64>(bytes.len()).to_le_bytes()).update(bytes.as_slice());
         }
         Ok(Symbol(h.finish().0))
     }
@@ -1970,7 +1971,7 @@ pub fn usage_digest(item: ItemKey, usage: &[ParamUse]) -> ContentId {
     // Preserve existing digests for representable counts, including u32::MAX.
     match u32::try_from(usage.len()) {
         Ok(count) => h.update(&count.to_le_bytes()),
-        Err(_) => h.update(&(usage.len() as u64).to_le_bytes()),
+        Err(_) => h.update(&blaze_own::Int::widen_to::<u64>(usage.len()).to_le_bytes()),
     };
     for &u in usage {
         h.update(&u.bits().to_le_bytes());
@@ -2418,7 +2419,7 @@ pub fn poly_body_text_digest(
     h.update(&sig.parent_count.to_le_bytes());
     h.update(&sig.own_count.to_le_bytes());
     h.update(&sig.declared_count.to_le_bytes());
-    h.update(&[sig.fn_mode as u8, u8::from(sig.self_param), sig.header.bits(), u8::from(sig.c_variadic)]);
+    h.update(&[crate::front2::head_record::fn_mode_byte(sig.fn_mode), u8::from(sig.self_param), sig.header.bits(), u8::from(sig.c_variadic)]);
     let count = u32::try_from(sig.legacy_const_generics.len()).map_err(|_| PolyError::TableFull)?;
     h.update(&count.to_le_bytes());
     for &pos in sig.legacy_const_generics {
@@ -2614,9 +2615,9 @@ fn witness_text_usage<'a>(
     if param_count_u32 > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: param_count_u32 });
     }
-    let param_count = param_count_u32 as usize;
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let param_count = u32_idx(param_count_u32);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
 
     let mut usage = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count) }, alloc);
     let fill_concrete = |u: &mut Covariant<'a, CapVec<ParamUse>>, flag: ParamUse| {
@@ -2655,8 +2656,8 @@ fn witness_text_usage<'a>(
                     let args = sig.types.list(l).map_err(|_| PolyError::TyList(l))?;
                     if let &[ty] = args {
                         if let PNode::Param(p) = sig.types.node(ty).map_err(|_| PolyError::Ty(ty))? {
-                            if (p as usize) < param_count {
-                                input_kind = SigInputKind::Phantom { param: p as usize };
+                            if u32_idx(p) < param_count {
+                                input_kind = SigInputKind::Phantom { param: u32_idx(p) };
                             }
                         }
                     }
@@ -2992,9 +2993,9 @@ pub fn analyze_witness_free_plan<'a>(
     if param_count_u32 > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: param_count_u32 });
     }
-    let param_count = blaze_own::blaze_int::idx(param_count_u32);
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let param_count = u32_idx(param_count_u32);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
 
     let concrete_plan = |flag: ParamUse| -> WitnessFreePlan<'a> {
         let mut u = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count) }, alloc);
@@ -3421,8 +3422,8 @@ fn match_special_witness_free_plan<'a>(
     body: &[(&str, parser::SyntaxKind)],
     alloc: Alloc<'a>,
 ) -> Result<Option<WitnessFreePlan<'a>>, PolyError> {
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
     let param_count = parent_count + own_count;
     let tys = sig.types;
     let inner = strip_unsafe_and_semi(body);
@@ -3855,8 +3856,8 @@ fn analyze_witness_free_pure_layout<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Option<Covariant<'a, CapVec<ParamUse>>>, PolyError> {
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
     let param_count = parent_count + own_count;
 
     if !witness_body_allowed(body, is_impl_method) {
@@ -3915,7 +3916,7 @@ fn analyze_witness_free_pure_layout<'a>(
             node
         };
         if let PNode::Param(p) = target {
-            let pi = blaze_own::blaze_int::idx(p);
+            let pi = u32_idx(p);
             if pi >= parent_count {
                 if let Some(slot) = usage.get_mut(pi) {
                     *slot |= ParamUse::BY_VALUE | ParamUse::DROP_GLUE;
@@ -4138,8 +4139,8 @@ fn analyze_witness_free_impl_and_adts<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Option<(Covariant<'a, CapVec<ParamUse>>, Covariant<'a, CapVec<ItemKey>>)>, PolyError> {
-    let parent_count = blaze_own::blaze_int::idx(sig.parent_count);
-    let own_count = blaze_own::blaze_int::idx(sig.own_count);
+    let parent_count = u32_idx(sig.parent_count);
+    let own_count = u32_idx(sig.own_count);
     let param_count = parent_count + own_count;
     if param_count == 0 {
         return Ok(None);
@@ -4287,7 +4288,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
 fn thin_param(tys: PTys<'_>, node: PNode, count: usize) -> Result<Option<(usize, bool)>, PolyError> {
     if let PNode::Ref(_, inner) | PNode::Ptr(_, inner) = node {
         if let PNode::Param(p) = tys.node(inner).map_err(|_| PolyError::Ty(inner))? {
-            let index = blaze_own::blaze_int::idx(p);
+            let index = u32_idx(p);
             if index < count {
                 return Ok(Some((index, matches!(node, PNode::Ptr(..)))));
             }
@@ -4346,7 +4347,7 @@ impl<'f, 's, 'a> WitnessWalk<'f, 's, 'a> {
                 | PNode::Infer
                 | PNode::Error => {}
                 PNode::Param(i) | PNode::ConstParam(i) => {
-                    let Some(slot) = usage.get_mut(blaze_own::blaze_int::idx(i)) else {
+                    let Some(slot) = usage.get_mut(u32_idx(i)) else {
                         return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
                     };
                     let layout = if strict {
@@ -4579,7 +4580,7 @@ fn match_nonnull_transmute_as_ptr(
     let PNode::Param(out_p) = sig.types.node(out_inner).ok()? else {
         return None;
     };
-    let p_idx = blaze_own::blaze_int::idx(out_p);
+    let p_idx = u32_idx(out_p);
     let t_name = (*param_names.get(p_idx)?)?;
     // Input must be an `OpaquePtr` ADT (like `NonNull<T>`).
     let PNode::Adt(adt_k, args_l) = sig.types.node(*sig.inputs.first()?).ok()? else {
@@ -5116,7 +5117,7 @@ fn mark_all_params_in_ty(
             }
             let node = tys.node(ty).map_err(|_| PolyError::Ty(ty))?;
             if let PNode::Param(i) | PNode::ConstParam(i) = node {
-                let Some(slot) = usage.get_mut(blaze_own::blaze_int::idx(i)) else {
+                let Some(slot) = usage.get_mut(u32_idx(i)) else {
                     return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
                 };
                 *slot |= if matches!(node, PNode::ConstParam(_)) { ParamUse::CONST_PARAM } else { flag };
@@ -5697,8 +5698,8 @@ pub fn analyze_checked_body<'a>(
     if param_count > MAX_GENERIC_PARAMS {
         return Err(PolyError::TooManyParams { count: param_count });
     }
-    let mut local_use = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count as usize) }, alloc);
-    with alloc = alloc { local_use.resize(param_count as usize, ParamUse::NONE) }
+    let mut local_use = Covariant::new(with alloc = alloc { CapVec::with_capacity(u32_idx(param_count)) }, alloc);
+    with alloc = alloc { local_use.resize(u32_idx(param_count), ParamUse::NONE) }
     let mut call_edges = Covariant::new(CapVec::new(), alloc);
     let mut edge_args = Covariant::new(CapVec::new(), alloc);
 
@@ -6046,7 +6047,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
     }
 
     fn mark_param(&mut self, index: u32, flag: ParamUse) -> Result<(), PolyError> {
-        let Some(slot) = self.local_use.get_mut(index as usize) else {
+        let Some(slot) = self.local_use.get_mut(u32_idx(index)) else {
             return Err(PolyError::ParamOutOfRange { index, param_count: u32::try_from(self.local_use.len()).map_err(|_| PolyError::TableFull)? });
         };
         *slot |= flag;
@@ -6337,9 +6338,9 @@ impl WitnessPlan<'_> {
     /// A spec outside this plan's argument storage yields an empty slice.
     #[inline]
     pub fn bound_args(&self, bound: WitnessBoundSpec) -> &[PTy] {
-        let start = bound.args_start as usize;
+        let start = u32_idx(bound.args_start);
         self.bound_arg_tys.as_slice().get(start..)
-            .and_then(|args| args.get(..bound.args_len as usize))
+            .and_then(|args| args.get(..u32_idx(bound.args_len)))
             .unwrap_or_default()
     }
 }
@@ -6422,7 +6423,7 @@ fn witness_enum_is_single_payload(
 ) -> bool {
     payloads.iter().filter(|&&payload| match payload {
         WitnessEnumPayload::Empty => true,
-        WitnessEnumPayload::Parameter(i) => args.get(i as usize).is_some_and(|&arg| {
+        WitnessEnumPayload::Parameter(i) => args.get(u32_idx(i)).is_some_and(|&arg| {
             let node = tys.node(arg);
             matches!(node, Ok(PNode::Tuple(List::EMPTY)))
                 || matches!(node, Ok(PNode::Adt(k, List::EMPTY)) if facts.witness_trivial_zst(k))
@@ -6485,7 +6486,7 @@ fn mark_compound_embedded_params(
         match node {
             PNode::Param(p) => {
                 if embedded {
-                    if let Some(slot) = local_use.get_mut(p as usize) {
+                    if let Some(slot) = local_use.get_mut(u32_idx(p)) {
                         slot.join_assign(ParamUse::COMPOUND_EMBED);
                     }
                 }
@@ -6527,7 +6528,7 @@ fn mark_compound_embedded_params(
                             let mut payloads_ok = true;
                             for &payload in payloads.iter() {
                                 if let WitnessEnumPayload::Parameter(idx) = payload {
-                                    let Some(&arg) = args.get(blaze_own::blaze_int::idx(idx)) else {
+                                    let Some(&arg) = args.get(u32_idx(idx)) else {
                                         payloads_ok = false;
                                         break;
                                     };
@@ -6544,7 +6545,7 @@ fn mark_compound_embedded_params(
                                 for (i, &arg) in args.iter().enumerate() {
                                     let index = u32::try_from(i).map_err(|_| PolyError::TyList(l))?;
                                     if payloads.contains(&WitnessEnumPayload::Parameter(index)) {
-                                        let param = if let Ok(PNode::Param(p)) = tys.node(arg) { local_use.get_mut(p as usize) } else { None };
+                                        let param = if let Ok(PNode::Param(p)) = tys.node(arg) { local_use.get_mut(u32_idx(p)) } else { None };
                                         if let Some(slot) = param {
                                             slot.join_assign(ParamUse::WITNESS_REF | ParamUse::BY_VALUE);
                                         } else {
@@ -6667,8 +6668,8 @@ pub fn analyze_witness_plan<'a>(
         }
     }
 
-    let mut local_use = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count as usize) }, alloc);
-    with alloc = alloc { local_use.resize(param_count as usize, ParamUse::NONE) }
+    let mut local_use = Covariant::new(with alloc = alloc { CapVec::with_capacity(u32_idx(param_count)) }, alloc);
+    with alloc = alloc { local_use.resize(u32_idx(param_count), ParamUse::NONE) }
     let mut call_edges = Covariant::new(CapVec::new(), alloc);
     let mut edge_args = Covariant::new(CapVec::new(), alloc);
     let mut embed_stack = Covariant::new(CapVec::new(), alloc);
@@ -6928,7 +6929,7 @@ pub fn analyze_witness_plan<'a>(
     }
 
     // 8. Finalize per-parameter levels and retain witness bounds for `WitnessRef` and `WitnessByVal`.
-    let mut levels = Covariant::new(with alloc = alloc { CapVec::with_capacity(param_count as usize) }, alloc);
+    let mut levels = Covariant::new(with alloc = alloc { CapVec::with_capacity(u32_idx(param_count)) }, alloc);
     let mut has_witness_param = false;
     for &u in local_use.iter() {
         let lvl = u.level();
@@ -6949,7 +6950,7 @@ pub fn analyze_witness_plan<'a>(
     let mut kept = 0;
     for read in 0..bounds.len() {
         let bound = *bounds.as_slice().get(read).ok_or(PolyError::TableFull)?;
-        let p = bound.param_index as usize;
+        let p = u32_idx(bound.param_index);
         let invalid = PolyError::ParamOutOfRange { index: bound.param_index, param_count };
         if matches!(levels.as_slice().get(p).ok_or(invalid)?, CanonLevel::WitnessRef | CanonLevel::WitnessByVal) {
             *has_bound.get_mut(p).ok_or(invalid)? = true;
@@ -7008,8 +7009,9 @@ impl CanonStats {
         if self.unique_canonical == 0 {
             100
         } else {
-            let ratio = (self.total_instances as u128 * 100) / self.unique_canonical as u128;
-            if ratio > usize::MAX as u128 { usize::MAX } else { ratio as usize }
+            let total = blaze_own::blaze_int::Cast::<usize, u128>::widen(self.total_instances);
+            let unique = blaze_own::blaze_int::Cast::<usize, u128>::widen(self.unique_canonical);
+            blaze_own::blaze_int::Cast::<u128, usize>::saturate(total * 100 / unique)
         }
     }
 }
@@ -7091,7 +7093,7 @@ impl<'a> CanonTable<'a> {
                 *slot = link;
                 return Ok(true);
             }
-            if self.symbols.as_slice().get(*slot as usize - 1).ok_or(PolyError::TableFull)? == &sym {
+            if self.symbols.as_slice().get(u32_idx(*slot) - 1).ok_or(PolyError::TableFull)? == &sym {
                 return Ok(false);
             }
             at = (at + 1) & mask;
@@ -7103,7 +7105,7 @@ impl<'a> CanonTable<'a> {
 fn sym_slot(s: Symbol, mask: usize) -> usize {
     let [a, b, c, d, e, f, g, h, ..] = s.0;
     // Only the low bits selected by the table mask are part of the slot.
-    (u64::from_le_bytes([a, b, c, d, e, f, g, h]) as usize) & mask
+    blaze_own::Int::truncate_to::<usize>(u64::from_le_bytes([a, b, c, d, e, f, g, h])) & mask
 }
 
 // ---------------------------------------------------------------------------
@@ -7141,7 +7143,7 @@ fn encode_ground_forest(
     let mut frames = Covariant::new(CapVec::new(), alloc);
     let mut kids = Covariant::new(CapVec::new(), alloc);
     // Each completed subtree leaves one ID. Completed roots stay below the active frames.
-    let mut done = Covariant::new(CapVec::<u32>::with_capacity(top.len().min(MAX_GENERIC_PARAMS as usize)), alloc);
+    let mut done = Covariant::new(CapVec::<u32>::with_capacity(top.len().min(u32_idx(MAX_GENERIC_PARAMS))), alloc);
 
     for &root in top {
         if let Some(&existing) = memo.get().0.get(&root) {
@@ -7150,9 +7152,9 @@ fn encode_ground_forest(
         }
         open_forest_node(root, ground, &mut node_buf, &mut frames, &mut kids, &done)?;
         while let Some(&f) = frames.last() {
-            let have = done.len().checked_sub(f.done_at as usize).ok_or(PolyError::Ty(f.ty))?;
-            if have < f.kids_len as usize {
-                let at = (f.kids_at as usize).checked_add(have).ok_or(PolyError::Ty(f.ty))?;
+            let have = done.len().checked_sub(u32_idx(f.done_at)).ok_or(PolyError::Ty(f.ty))?;
+            if have < u32_idx(f.kids_len) {
+                let at = u32_idx(f.kids_at).checked_add(have).ok_or(PolyError::Ty(f.ty))?;
                 let child = *kids.as_slice().get(at).ok_or(PolyError::Ty(f.ty))?;
                 match memo.get().0.get(&child) {
                     Some(&id) => done.push(id),
@@ -7161,15 +7163,15 @@ fn encode_ground_forest(
                 continue;
             }
             node_buf.extend_from_slice(&f.kids_len.to_le_bytes());
-            for id in done.as_slice().get(f.done_at as usize..).ok_or(PolyError::Ty(f.ty))? {
+            for id in done.as_slice().get(u32_idx(f.done_at)..).ok_or(PolyError::Ty(f.ty))? {
                 node_buf.extend_from_slice(&id.to_le_bytes());
             }
             let bytes = node_buf.as_slice().get(f.head_at..).ok_or(PolyError::Ty(f.ty))?;
             let id = write_forest_node(&mut spans, &mut by_bytes, bytes, out, base)?;
             memo.insert(f.ty, id);
             node_buf.truncate(f.head_at);
-            kids.truncate(f.kids_at as usize);
-            done.truncate(f.done_at as usize);
+            kids.truncate(u32_idx(f.kids_at));
+            done.truncate(u32_idx(f.done_at));
             done.push(id);
             frames.pop();
         }
@@ -7214,14 +7216,14 @@ fn encode_pnode_head(node: PNode, out: &mut CapVec<u8>, ground: bool) -> Result<
         PNode::Char => out.push(1),
         PNode::Int(i) => out.extend_from_slice(&[2, i.code_u8()]),
         PNode::Uint(u) => out.extend_from_slice(&[3, u.code_u8()]),
-        PNode::Float(x) => out.extend_from_slice(&[4, x as u8]),
+        PNode::Float(x) => out.extend_from_slice(&[4, crate::front2::head_record::float_tag(x)]),
         PNode::Str => out.push(5),
         PNode::Never => out.push(6),
         PNode::Tuple(_) => out.push(7),
-        PNode::Ref(m, _) => out.extend_from_slice(&[8, m as u8]),
+        PNode::Ref(m, _) => out.extend_from_slice(&[8, crate::front2::head_record::mutbl_tag(m)]),
         // Ground forests reserve 27 for OutRef. Signature streams use 27 for Param.
         PNode::OutRef(_) => out.push(if ground { 27 } else { 33 }),
-        PNode::Ptr(m, _) => out.extend_from_slice(&[9, m as u8]),
+        PNode::Ptr(m, _) => out.extend_from_slice(&[9, crate::front2::head_record::mutbl_tag(m)]),
         PNode::Array(..) => out.push(10),
         PNode::Slice(_) => out.push(11),
         PNode::Adt(k, _) => {
@@ -7318,9 +7320,9 @@ fn write_forest_node(
     let head = by_bytes.entry(blaze_hash::fnv1a_64(node_bytes)).or_insert(0);
     let mut link = *head;
     while link != 0 {
-        let &(start, len, next) = spans.as_slice().get(link as usize - 1).ok_or(PolyError::TableFull)?;
-        let at = base.checked_add(start as usize).ok_or(PolyError::TableFull)?;
-        let end = at.checked_add(len as usize).ok_or(PolyError::TableFull)?;
+        let &(start, len, next) = spans.as_slice().get(u32_idx(link) - 1).ok_or(PolyError::TableFull)?;
+        let at = base.checked_add(u32_idx(start)).ok_or(PolyError::TableFull)?;
+        let end = at.checked_add(u32_idx(len)).ok_or(PolyError::TableFull)?;
         if out.as_slice().get(at..end).ok_or(PolyError::TableFull)? == node_bytes {
             return Ok(link - 1);
         }

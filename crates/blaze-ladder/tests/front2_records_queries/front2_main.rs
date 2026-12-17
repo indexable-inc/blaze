@@ -533,7 +533,7 @@ impl<'n> WalkHooks<'n> for HisMain<'n> {
                     | Why::TypeMacro(_, r)
                     | Why::PatternType(_, r)
                     | Why::ConstPath(_, r)
-                    | Why::NeedConst(_, r) => text.get(r.start as usize..r.end as usize),
+                    | Why::NeedConst(_, r) => text.get(usize::try_from(r.start).expect("source offset")..usize::try_from(r.end).expect("source offset")),
                     Why::Need(_) | Why::Regions(_) => None,
                 };
                 out.push_str(&format!("WORK LIST (one failure): the head of {}: {why:?}, at `{}`\n", shown(names, crate_names, k), at.unwrap_or("?")));

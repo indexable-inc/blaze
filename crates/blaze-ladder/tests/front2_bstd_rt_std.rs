@@ -174,25 +174,27 @@ fn check_rt(arena: Arena<'_>) using alloc: Alloc<'static> {
     let mut keep = Covariant::new(Vec::with_capacity(all.len()), alloc);
     keep.resize(all.len(), false);
     let mut todo = Covariant::new(Vec::new(), alloc);
-    todo.extend_from_iter([sys.core.0 as usize, sys.alloc.0 as usize, sys.bstd.0 as usize]);
+    let [core, alloc_unit, bstd, std_unit] = [sys.core.0, sys.alloc.0, sys.bstd.0, sys.std.0]
+        .map(|id| usize::try_from(id).expect("sysroot unit index"));
+    todo.extend_from_iter([core, alloc_unit, bstd]);
     while let Some(u) = todo.pop() {
         if keep[u] {
             continue;
         }
         keep[u] = true;
         if all[u].kind != blaze_toolchain::UnitKind::ProcMacro {
-            todo.extend_from_iter(all[u].deps().map(|(_, d)| d as usize));
+            todo.extend_from_iter(all[u].deps().map(|(_, d)| usize::try_from(d).expect("dependency index")));
         }
     }
     let mut bstd_deps = Covariant::new(Vec::new(), alloc);
-    bstd_deps.extend_from_iter(all[sys.bstd.0 as usize].deps().map(|(n, _)| n));
+    bstd_deps.extend_from_iter(all[bstd].deps().map(|(n, _)| n));
     let mut std_by = Covariant::new(Vec::new(), alloc);
     std_by.extend_from_iter((0..all.len()).filter(|&u| keep[u] && all[u].deps().any(|(_, d)| d == sys.std.0)).map(|u| view.krate(all[u].krate).lib));
-    println!("blaze program closure: std kept {}; bstd's row edges {bstd_deps:?}; std named by {std_by:?}", keep[sys.std.0 as usize]);
+    println!("blaze program closure: std kept {}; bstd's row edges {bstd_deps:?}; std named by {std_by:?}", keep[std_unit]);
     // bstd's own row names no `std` (blaze-toolchain implied.rs reads `extern crate` in the root
     // module only, and bstd writes it in `rt`): std is in the closure through the crates under
     // bstd that name it. Were it not, `extern crate std;` in `rt` would bind nothing.
-    assert!(keep[sys.std.0 as usize], "Rust's std is in a blaze program's toolchain closure");
+    assert!(keep[std_unit], "Rust's std is in a blaze program's toolchain closure");
 }
 
 /// blaze-toolchain implied.rs `crate_facts` over the INSTALLED shelf's packs, every target-side
@@ -257,9 +259,10 @@ fn check_shelf() using alloc: Alloc<'_> {
     }
     println!("crate facts on the shelf: {read} libraries read, edges gained {gained:?}");
     assert!(refused.is_empty(), "refused: {refused:#?}");
-    let lib = view.krate(all[sys.bstd.0 as usize].krate).lib;
+    let bstd = usize::try_from(sys.bstd.0).expect("bstd unit index");
+    let lib = view.krate(all[bstd].krate).lib;
     assert!(
-        deps[sys.bstd.0 as usize].contains(&sys.std.0),
+        deps[bstd].contains(&sys.std.0),
         "bstd ({lib}) reaches std (explicit or implied): gained {gained:?}"
     );
     let mut slices = Covariant::new(Vec::with_capacity(deps.len()), alloc);

@@ -1906,7 +1906,7 @@ fn match_arm_rest_pattern_reports_exact_span() {
             .find(|d| d.code == "linear")
             .unwrap_or_else(|| panic!("{fn_name}: expected linear finding, got {borrows:?}"));
         let slice = item_text
-            .get(finding.start as usize..finding.end as usize)
+            .get(usize::try_from(finding.start).expect("source offset")..usize::try_from(finding.end).expect("source offset"))
             .unwrap_or_else(|| panic!("{fn_name}: span {}..{} out of bounds for `{item_text}`", finding.start, finding.end));
         assert!(
             slice.contains("Slots::B") && slice.contains(".."),

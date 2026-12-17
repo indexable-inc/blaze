@@ -286,7 +286,7 @@ fn unit_struct_patterns_through_front2() {
             Ok(body) => {
                 let view = body.lowered.view();
                 let binds = (0..view.pats.len()).any(|i| {
-                    matches!(view.pat(blaze_zir::body::PatId(i as u32)), Ok(blaze_zir::body::Pat::Bind { name, .. }) if view.name_text(name) == Ok(bound))
+                    matches!(view.pat(blaze_zir::body::PatId(u32::try_from(i).expect("PatId index"))), Ok(blaze_zir::body::Pat::Bind { name, .. }) if view.name_text(name) == Ok(bound))
                 });
                 let spell = Spelling::of(&view).expect("spelling");
                 let scope = body.scope(&spell);

@@ -249,7 +249,7 @@ fn bound_trait(about: &str) -> String {
 
 /// The source text at an item-relative range of `text`, on one line, cut to 60 characters.
 fn source_at(text: &str, start: u32, end: u32) -> String {
-    let at = text.get(start as usize..end as usize).unwrap_or("(past the item's text)");
+    let at = text.get(usize::try_from(start).expect("source offset")..usize::try_from(end).expect("source offset")).unwrap_or("(past the item's text)");
     short(&at.split_whitespace().collect::<Vec<_>>().join(" "), 60)
 }
 
@@ -428,16 +428,16 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     let pos = |key: blaze_id::ItemKey, text: &str| -> (u32, u32, u32, String) {
         let mut k = key;
         let mut inner: Option<u32> = None;
-        let mut sub_text = text.as_ptr() as usize;
+        let mut sub_text = text.as_ptr().addr();
         for _ in 0..16 {
             let Some(p) = names.place(k) else { break };
             let Some((base, _)) = cn.outline_at(p.at) else { break };
-            let b = base.as_ptr() as usize;
-            let off = if sub_text >= b && sub_text <= b + base.len() { (sub_text - b) as u32 } else { 0 };
+            let b = base.as_ptr().addr();
+            let off = if sub_text >= b && sub_text <= b + base.len() { u32::try_from(sub_text - b).expect("source offset") } else { 0 };
             match p.at {
                 At::File(f) => {
-                    let line = base.as_bytes()[..off as usize].iter().filter(|c| **c == b'\n').count() + 1;
-                    let path = cn.files.get(f as usize).map_or("?", |s| s.path);
+                    let line = base.as_bytes()[..usize::try_from(off).expect("source offset")].iter().filter(|c| **c == b'\n').count() + 1;
+                    let path = cn.files.get(usize::try_from(f).expect("file index")).map_or("?", |s| s.path);
                     let shown = match inner {
                         Some(i) => format!("{path}:{line} (in a macro expansion, offset {i})"),
                         None => format!("{path}:{line}"),
@@ -447,7 +447,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
                 At::Expansion(call) => {
                     inner.get_or_insert(off);
                     k = call;
-                    sub_text = names.item_text(call).map_or(0, |t| t.text.as_ptr() as usize);
+                    sub_text = names.item_text(call).map_or(0, |t| t.text.as_ptr().addr());
                 }
             }
         }

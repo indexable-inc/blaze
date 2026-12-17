@@ -595,7 +595,7 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                     }
                     IntTy::Bits(w) => {
                         let shift = 128 - u32::from(w.get());
-                        let v = ((bits << shift) as i128) >> shift;
+                        let v = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
                         format_into(out, format_args!("{v}"));
                     }
                 }

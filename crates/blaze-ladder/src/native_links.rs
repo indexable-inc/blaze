@@ -49,7 +49,7 @@ const HEAD: usize = 8;
 /// The digest a `Links` part's source and out are: of the table's whole bytes.
 pub fn table_digest(table: &[u8]) -> ContentId {
     let mut h = Hasher::new(DIGEST_DOMAIN);
-    h.update(&(table.len() as u64).to_le_bytes()).update(table);
+    h.update(&blaze_own::Int::widen_to::<u64>(table.len()).to_le_bytes()).update(table);
     h.finish()
 }
 

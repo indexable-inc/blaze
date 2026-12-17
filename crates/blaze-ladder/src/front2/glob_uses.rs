@@ -39,6 +39,7 @@
 //! block's glob (the macro resolver asks the module); a written TYPE whose first segment only a
 //! block's glob imports ([`TYPE_THROUGH_GLOB`]: the type builder reads at one module).
 
+use blaze_own::blaze_int::idx as u32_idx;
 use blaze_zir::nested::Nested;
 use blaze_id::CrateItemKey;
 use blaze_id::ItemKey as LibKey;
@@ -176,8 +177,8 @@ fn through<'n, 'a, S: NamesSource<'n>>(paths: &Paths<S>, globs: &[(&UseAt<'a>, S
         // (`super::*`, `crate::*`) names a module.
         if !start.path.iter().all(|s| is_head(s)) {
             match start.walk(paths, &start.path, Ns::Type) {
-                Ok(t) if t.consumed as usize == start.path.len() && matches!(t.kind, Kind::Module | Kind::Enum) => {}
-                Ok(t) if t.consumed as usize == start.path.len() => return Err(gap(NOT_A_MODULE)),
+                Ok(t) if u32_idx(t.consumed) == start.path.len() && matches!(t.kind, Kind::Module | Kind::Enum) => {}
+                Ok(t) if u32_idx(t.consumed) == start.path.len() => return Err(gap(NOT_A_MODULE)),
                 Ok(_) | Err(_) => return Err(gap(TARGET)),
             }
         }
@@ -187,7 +188,7 @@ fn through<'n, 'a, S: NamesSource<'n>>(paths: &Paths<S>, globs: &[(&UseAt<'a>, S
             path.push(name);
         }
         let target = match start.walk(paths, &path, ns) {
-            Ok(t) if t.consumed as usize == path.len() => t,
+            Ok(t) if u32_idx(t.consumed) == path.len() => t,
             // The walk stopped before the name (an enum's associated item is no import), or
             // the name is not there or not visible from here: this glob does not import it.
             Ok(_) | Err(ResolveError::Path(_)) => continue,
@@ -260,7 +261,7 @@ pub fn lookup<'n, 'a, S: NamesSource<'n>>(paths: &Paths<S>, module: LibKey, uses
         for u in block.iter().filter(|u| u.bound == Some(name)) {
             let start = start_of(paths, module, uses, u, alloc)?;
             match start.walk(paths, &start.path, ns) {
-                Ok(target) if target.consumed as usize == start.path.len() => {
+                Ok(target) if u32_idx(target.consumed) == start.path.len() => {
                     if of_namespace(paths, &target, ns) {
                         return Ok(Some(Hit { abs: start.abs, at: start.at, dollar: start.dollar, path: start.path, target }));
                     }
@@ -422,7 +423,7 @@ where
             with alloc = alloc { uses.push(UseAt { depth, bound: None, start, written, item: row.key, range: row.range }) };
             has_glob_or_direct = true;
         }
-        at = b.parents.get(here as usize).copied().flatten();
+        at = b.parents.get(u32_idx(here)).copied().flatten();
         depth += 1;
     }
     if !has_glob_or_direct {

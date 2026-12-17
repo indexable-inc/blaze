@@ -128,14 +128,14 @@ fn differences(whole: &Front2Program<'_>, wi: usize, lazy: &LazyProgram<'_>, li:
         (Some((wb, _)), Some((lb, _))) => {
             same("body exprs", format!("{}", wb.exprs.len()), format!("{}", lb.exprs.len()));
             same("body pats", format!("{}", wb.pats.len()), format!("{}", lb.pats.len()));
-            for e in 0..wb.exprs.len() as u32 {
+            for e in 0..u32::try_from(wb.exprs.len()).expect("body length") {
                 let e = ExprId(e);
                 same("int_lit", format!("{:?}", whole.int_lit(key, e)), format!("{:?}", lazy.int_lit(key, e)));
                 same("string", format!("{:?}", whole.string(key, e)), format!("{:?}", lazy.string(key, e)));
                 same("float_lit", format!("{:?}", whole.float_lit(key, e)), format!("{:?}", lazy.float_lit(key, e)));
                 same("format_template", format!("{:?}", whole.format_template(key, e).map(<[_]>::len)), format!("{:?}", lazy.format_template(key, e).map(<[_]>::len)));
             }
-            for p in 0..wb.pats.len() as u32 {
+            for p in 0..u32::try_from(wb.pats.len()).expect("body length") {
                 let p = PatId(p);
                 same("int_pat", format!("{:?}", whole.int_pat(key, p)), format!("{:?}", lazy.int_pat(key, p)));
                 same("float_pat", format!("{:?}", whole.float_pat(key, p)), format!("{:?}", lazy.float_pat(key, p)));

@@ -199,7 +199,7 @@ fn walks_way<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, target: Lower
                     continue;
                 }
                 shown += 1;
-                let node = tc::Node::Expr(tc::ExprId(i as u32));
+                let node = tc::Node::Expr(tc::ExprId(u32::try_from(i).expect("ExprId index")));
                 let at = v.expr_ranges.get(i).copied().unwrap_or_default();
                 print!("  expr #{i} {} at {}..{} (range shared by {}): `", tc::expr_form(x), at.start, at.end, tc::range_shared(&v, node));
                 if tc::sketch(&v, node, &|n| spell.get(n).ok(), &mut Stdout).is_err() {

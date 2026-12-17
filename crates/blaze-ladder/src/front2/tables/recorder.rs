@@ -1805,8 +1805,8 @@ mod tests {
             assert_eq!(&owned_reads[..], &pooled_reads[..], "identical read list for module {m:?}");
             assert_eq!(pooled_reads.len(), names.len());
         }
-        assert_eq!(shared.derived(), names.len() as u64, "each (ns, name) hashed once across all 3 modules");
-        assert_eq!(placements, (mods.len() * names.len()) as u32, "each distinct (module, ns, name) placed once per recorder");
+        assert_eq!(shared.derived(), blaze_own::Int::widen_to::<u64>(names.len()), "each (ns, name) hashed once across all 3 modules");
+        assert_eq!(placements, u32::try_from(mods.len() * names.len()).expect("placement count"), "each distinct (module, ns, name) placed once per recorder");
     }
 
     /// `seed_preplaced` inserts pre-placed cells directly without duplicate offers and warms
@@ -1967,9 +1967,8 @@ mod tests {
         let mut pool = super::Covariant::new(super::Vec::new(), alloc);
         for i in 0..160u16 {
             let mut bytes = [0u8; 32];
-            bytes[30] = (i >> 8) as u8;
-            bytes[31] = (i & 0xff) as u8;
-            bytes[3] = (i.wrapping_mul(37) & 0xff) as u8;
+            bytes[30..32].copy_from_slice(&i.to_be_bytes());
+            bytes[3] = i.wrapping_mul(37).to_le_bytes()[0];
             let read = TableRead::Names(NameCell::Module { module: ItemKey(ContentId(bytes)) });
             with alloc = alloc {
                 pool.push(read);

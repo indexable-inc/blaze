@@ -177,7 +177,7 @@ fn boxed_return_values_keep_the_future_output_and_stream_item() {
         assert!(types.gaps.is_empty() && types.refused.is_none() && types.undecided.is_empty(), "{name}: {types:?}");
         let [diag] = types.diagnostics.as_slice() else { panic!("{name}: expected one type mismatch, got {types:?}") };
         assert_eq!(diag.code, "E0308", "{name}: {types:?}");
-        assert_eq!(item.get(diag.start as usize..diag.end as usize), Some("value"), "{name}: {types:?}");
+        assert_eq!(item.get(usize::try_from(diag.start).expect("source offset")..usize::try_from(diag.end).expect("source offset")), Some("value"), "{name}: {types:?}");
     }
     let types = world.check(body("absent"), alloc);
     assert!(types.gaps.is_empty() && types.refused.is_none() && types.undecided.is_empty(), "{types:?}");

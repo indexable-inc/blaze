@@ -84,7 +84,7 @@ fn check_bodies(cases: &[&str]) {
             let [error] = &types.diagnostics[..] else { panic!("{name}: expected one mismatch: {types:?}") };
             assert_eq!(error.code, "E0308", "{types:?}");
             let expr = if name == "missing_await" { "f()" } else { "false" };
-            assert_eq!(item.get(error.start as usize..error.end as usize), Some(expr), "{types:?}");
+            assert_eq!(item.get(usize::try_from(error.start).expect("source offset")..usize::try_from(error.end).expect("source offset")), Some(expr), "{types:?}");
         } else if name == "needs_shared" {
             assert!(types.diagnostics.iter().any(|d| d.code == "E0277" && d.text.contains("AsyncFn")), "{name}: {types:?}");
         } else {

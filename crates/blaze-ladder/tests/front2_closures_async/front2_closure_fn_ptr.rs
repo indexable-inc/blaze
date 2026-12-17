@@ -112,7 +112,7 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
     let body = lower_fn(&names, prepared, &mut front.keys, &mut store, pick).unwrap_or_else(|e| panic!("pick lowers: {e}"));
     let block = {
         let view = body.lowered.view();
-        let at = (0..view.exprs.len() as u32)
+        let at = (0..u32::try_from(view.exprs.len()).expect("expression count"))
             .find(|&i| matches!(view.expr(blaze_typeck::ExprId(i)), Ok(blaze_zir::body::Expr::Block { kind: blaze_zir::body::BlockKind::Const, .. })))
             .expect("`pick`'s const block");
         blaze_typeck::ExprId(at)

@@ -293,7 +293,7 @@ mod native_harness {
         if n == 0 { return dst; }
         // SAFETY: Op::Memset supplies a destination writable for n bytes.
         unsafe {
-            core::ptr::write_bytes(dst, c as u8, n);
+            core::ptr::write_bytes(dst, c.to_le_bytes()[0], n);
         }
         dst
     }
@@ -305,15 +305,14 @@ mod native_harness {
     pub(crate) struct EmptyBind;
     impl Bind for EmptyBind {
         fn address(&mut self, name: &str, _cname: &core::ffi::CStr) -> Result<u64, BindError> {
-            match name {
-                "memcpy" | "_memcpy" => Ok(test_memcpy as *const () as usize as u64),
-                "memmove" | "_memmove" => Ok(test_memmove as *const () as usize as u64),
-                "memset" | "_memset" => Ok(test_memset as *const () as usize as u64),
-                "_Unwind_Resume" | "__Unwind_Resume" => {
-                    Ok(test_unwind_resume as *const () as usize as u64)
-                }
-                _ => Err(BindError::NotFound),
-            }
+            let address = match name {
+                "memcpy" | "_memcpy" => test_memcpy as *const (),
+                "memmove" | "_memmove" => test_memmove as *const (),
+                "memset" | "_memset" => test_memset as *const (),
+                "_Unwind_Resume" | "__Unwind_Resume" => test_unwind_resume as *const (),
+                _ => return Err(BindError::NotFound),
+            };
+            Ok(u64::try_from(address.expose_provenance()).expect("host function address"))
         }
     }
 
@@ -370,8 +369,8 @@ mod native_harness {
         let mut sym_to_slot = HashMap::new();
         for row in 0..walk.len() {
             let sym = walk.symbol(row);
-            decls.push(Declared { symbol: WireSymbol(sym.0), slot: Slot(row as u32) });
-            sym_to_slot.insert(sym.0, SlotId(row as u32));
+            decls.push(Declared { symbol: WireSymbol(sym.0), slot: Slot(u32::try_from(row).expect("slot index")) });
+            sym_to_slot.insert(sym.0, SlotId(u32::try_from(row).expect("slot index")));
         }
 
         let mut wire = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
@@ -413,7 +412,7 @@ mod native_harness {
             let code = view.record.bytes();
             let rec_id = RecordId(blaze_ids::b3::hash(code));
             records.map.insert(rec_id.0, code.to_vec());
-            fn_records.push((Slot(row as u32), rec_id));
+            fn_records.push((Slot(u32::try_from(row).expect("slot index")), rec_id));
         }
 
         if !vtable_items.is_empty() {
@@ -513,7 +512,7 @@ mod native_harness {
         let funcs = with alloc = a {
             let mut funcs = Covariant::new(CapVec::<Callee<'_>>::with_capacity(built.funcs.len()), a);
             for place in 0..built.funcs.len() {
-                funcs.push(built.callee_at(place as u32).expect("built callee"));
+                funcs.push(built.callee_at(u32::try_from(place).expect("slot index")).expect("built callee"));
             }
             funcs
         };
@@ -629,7 +628,7 @@ pub fn main() -> u64 {
         let placed = native_harness::place_walk_natively(&walk, &store, false);
         let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(entry_thunk as usize) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(entry_thunk).expect("thunk address")) };
         let got = main_fn();
         assert_eq!(got, 106 + 112 + 117 + 347, "native ARM64 execution of 4-type witness generics mismatch");
 
@@ -641,7 +640,7 @@ pub fn main() -> u64 {
             let slot = placed.sym_to_slot[&walk.symbol(row).0];
             let thunk = placed.mem.thunk(slot);
             // SAFETY: each `score::<T>(&T) -> u64` takes a thin 8-byte pointer and returns `u64`.
-            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
             // Probe with 10 so A/B/C/D are uniquely distinguishable regardless of Walk order.
             let probe = 10u64;
             results.push(f_score(&probe as *const u64));
@@ -654,7 +653,7 @@ pub fn main() -> u64 {
             let slot = placed.sym_to_slot[&walk.symbol(row).0];
             let thunk = placed.mem.thunk(slot);
             // SAFETY: the same live score thunks take one pointer to a u64-sized value.
-            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+            let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
             let probe = 5u64;
             results5.push(f_score(&probe as *const u64));
         }
@@ -755,7 +754,7 @@ pub fn main() -> u64 {
         let slot = placed.sym_to_slot[&walk.symbol(row).0];
         let thunk = placed.mem.thunk(slot);
         // SAFETY: `score::<T>(&T) -> u64` on 8-byte thin pointer.
-        let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+        let f_score: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
         match f_score(&probe_arg as *const u64) {
             1021 => row_a = Some(row), // A(10) -> 10 + 11 + 1000 = 1021
             1030 => row_b = Some(row), // B(10) -> 10 * 3 + 1000 = 1030
@@ -774,11 +773,11 @@ pub fn main() -> u64 {
     let thunk_b = placed.mem.thunk(slot_b);
     let thunk_c = placed.mem.thunk(slot_c);
     // SAFETY: each thunk has signature `extern "C" fn(*const u64) -> u64` in `NativeMemory`.
-    let fn_a: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_a as usize) };
+    let fn_a: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk_a).expect("thunk address")) };
     // SAFETY: slot B is another score(&B) -> u64 in the live mapping.
-    let fn_b: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_b as usize) };
+    let fn_b: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk_b).expect("thunk address")) };
     // SAFETY: slot C is another score(&C) -> u64 in the live mapping.
-    let fn_c: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(thunk_c as usize) };
+    let fn_c: extern "C" fn(*const u64) -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk_c).expect("thunk address")) };
     assert!(100 >= TIER_UP_CALL_THRESHOLD);
     for i in 0..100u64 {
         let arg = i;
@@ -818,7 +817,7 @@ pub fn main() -> u64 {
         "Tier-1 specialized score::<A> MUST NOT call 1× witness body"
     );
     assert!(
-        !built_a.func.view().ops.iter().any(|&op| op == Op::CallIndirect as u8 || op == Op::TailCall as u8),
+        !built_a.func.view().ops.iter().any(|&op| op == Op::CallIndirect.to_byte() || op == Op::TailCall.to_byte()),
         "Tier-1 specialized score::<A> MUST devirtualize indirect trait call into direct monomorphic call"
     );
 
@@ -1137,7 +1136,7 @@ pub fn main() -> u64 {
         let placed = native_harness::place_walk_natively(&walk_pos, &store_pos, false);
         let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(entry_thunk as usize) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(entry_thunk).expect("thunk address")) };
         assert_eq!(main_fn(), 71, "multi-trait + &mut T native ARM64 execution mismatch");
     }
 
@@ -1388,7 +1387,7 @@ pub fn main() -> u64 {
         let placed = native_harness::place_walk_natively(&walk, &store, false);
         let entry_thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: `main` is `fn() -> u64` placed in `NativeMemory` on Apple Silicon ARM64.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(entry_thunk as usize) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(entry_thunk).expect("thunk address")) };
         let got = main_fn();
         let expected_score: u64 = 77 + 46 + 172 + 1220; // = 1515
         let expected_drops: u64 = 2;
@@ -1572,7 +1571,7 @@ pub fn main() -> u64 {
             // buffer starts with a C-layout tracker and spans three initialized ARM64 words.
             // Both trackers use copies of one pointer to the live, serially updated counter.
             let f_ptr: extern "C" fn(*mut ProbeBuf, *mut ProbeBuf) -> u64 =
-                unsafe { core::mem::transmute(thunk as usize) };
+                unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
             let _ = f_ptr(&mut pa as *mut ProbeBuf, &mut pb as *mut ProbeBuf);
             if drops == 2 {
                 row_drop = Some((row, built));
@@ -1592,13 +1591,13 @@ pub fn main() -> u64 {
 
     // SAFETY: the live scalar row has two I8 arguments and one I64 result.
     let fn_u8: extern "C" fn(u8, u8) -> u64 =
-        unsafe { core::mem::transmute(placed.mem.thunk(slot_u8) as usize) };
+        unsafe { core::mem::transmute(usize::try_from(placed.mem.thunk(slot_u8)).expect("thunk address")) };
     // SAFETY: the non-dropping pointer row takes two live three-word arrays.
     let fn_arr: extern "C" fn(*mut [u64; 3], *mut [u64; 3]) -> u64 =
-        unsafe { core::mem::transmute(placed.mem.thunk(slot_arr) as usize) };
+        unsafe { core::mem::transmute(usize::try_from(placed.mem.thunk(slot_arr)).expect("thunk address")) };
     // SAFETY: the dropping pointer row takes two C-layout trackers with a live counter.
     let fn_drop: extern "C" fn(*mut HostDropTracker, *mut HostDropTracker) -> u64 =
-        unsafe { core::mem::transmute(placed.mem.thunk(slot_drop) as usize) };
+        unsafe { core::mem::transmute(usize::try_from(placed.mem.thunk(slot_drop)).expect("thunk address")) };
 
     // Call `swap_and_score::<u8>` hot (>= 64 calls: 100 calls) on its cold trampoline!
     assert!(100 >= TIER_UP_CALL_THRESHOLD);
@@ -1635,7 +1634,7 @@ pub fn main() -> u64 {
             .view()
             .ops
             .iter()
-            .any(|&op| op == Op::CallIndirect as u8 || op == Op::DynAlloca as u8),
+            .any(|&op| op == Op::CallIndirect.to_byte() || op == Op::DynAlloca.to_byte()),
         "Tier-1 specialized swap_and_score::<u8> MUST devirtualize indirect call and eliminate Op::DynAlloca"
     );
 
@@ -1746,8 +1745,8 @@ fn assert_collection_witness_program(
         .filter(|(_, bodies, _)| *bodies != 0)
         .map(|(_, _, rows)| *rows)
         .sum();
-    assert_eq!(stats.unique_witness_bodies as usize, expected_bodies, "collection witness bodies: {stats:?}");
-    assert_eq!(stats.witness_trampolines as usize, expected_trampolines, "collection witness trampolines: {stats:?}");
+    assert_eq!(usize::try_from(stats.unique_witness_bodies).expect("witness count"), expected_bodies, "collection witness bodies: {stats:?}");
+    assert_eq!(usize::try_from(stats.witness_trampolines).expect("witness count"), expected_trampolines, "collection witness trampolines: {stats:?}");
     for &(name, bodies, rows) in owners {
         let owner = fn_named(&f, name);
         assert_eq!(walk_has_witness_body_for(&walk, owner), bodies, "witness bodies for `{name}`");
@@ -1760,7 +1759,7 @@ fn assert_collection_witness_program(
         let placed = native_harness::place_walk_natively(&walk, &store, false);
         let thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: this fixture's `main` is `fn() -> u64`, placed in native ARM64 memory.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
         let got = main_fn();
         assert_eq!(got % 1_000_000, expected_score, "native collection score/layout mismatch (raw={got})");
         assert_eq!(got / 1_000_000, expected_drops, "native collection drop count mismatch (raw={got})");
@@ -2289,7 +2288,7 @@ pub fn main() -> u64 {
         let placed = native_harness::place_walk_natively(&walk, &store, false);
         let thunk = placed.mem.thunk(blaze_run::SlotId(0));
         // SAFETY: this fixture's `main` is `fn() -> u64`, placed in native ARM64 memory.
-        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(usize::try_from(thunk).expect("thunk address")) };
         let got = main_fn();
         // s_map: 15 + 12 + 27 + 1 = 55; s_cf: 9 + 6 = 15; r_inf: 15; r_u8: 116 -> total 201, drops 2
         bstd::test::assert_eq!(got % 1_000_000, 201, "native score mismatch");

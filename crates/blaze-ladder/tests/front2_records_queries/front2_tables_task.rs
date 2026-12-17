@@ -222,7 +222,7 @@ fn kept() -> &'static Kept {
 
 fn kept_with_app(app: &'static str) -> &'static Kept {
     let crates = [input("app", "/app/lib.rs", &[("core", CORE_AT)]), input("core", "/core/lib.rs", &[])];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("crate index"))), ..Sysroot::default() };
     let names: &'static Names<'static> = Box::leak(Box::new(resolve_crates(&crates, sysroot, &Texts(app), &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"))));
     let g = a();
     let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), keys: Vec::new(), crate_names: Vec::new() };
@@ -728,7 +728,7 @@ fn the_result_carries_the_verdicts_lines() {
     };
     let wrong = run(records, Some(tables), item("wrong_one"), &body_frame(None), &MapMake { edited: Vec::new() });
     assert!(wrong.done.findings > 0, "`wrong_one` has findings");
-    assert_eq!(wrong.said.len(), wrong.done.findings as usize, "one line a finding: {:?}", wrong.said);
+    assert_eq!(wrong.said.len(), usize::try_from(wrong.done.findings).expect("wrong.done.findings fits usize"), "one line a finding: {:?}", wrong.said);
     let first = wrong.said.first().expect("a line");
     assert!(matches!(first.what, SaidWhat::Type { .. }) && first.end > first.start && !first.words.is_empty(), "a type error with its range and words: {first:?}");
     let clean = run(records, Some(tables), item("go"), &body_frame(None), &MapMake { edited: Vec::new() });

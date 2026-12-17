@@ -188,11 +188,11 @@ impl Toolchain {
         // list: std because Rust-edition crates name it implicitly, proc_macro for self-compiled proc-macros.
         let mut keep = vec![false; all.len()];
         let mut todo = vec![
-            sys.bstd.0 as usize,
-            sys.core.0 as usize,
-            sys.alloc.0 as usize,
-            sys.std.0 as usize,
-            sys.proc_macro.0 as usize,
+            blaze_own::blaze_int::idx(sys.bstd.0),
+            blaze_own::blaze_int::idx(sys.core.0),
+            blaze_own::blaze_int::idx(sys.alloc.0),
+            blaze_own::blaze_int::idx(sys.std.0),
+            blaze_own::blaze_int::idx(sys.proc_macro.0),
         ];
         while let Some(u) = todo.pop() {
             let seen = keep.get_mut(u).ok_or_else(bad_unit)?;
@@ -204,7 +204,7 @@ impl Toolchain {
             // name), but what it is built from is the host's: not followed.
             let row = all.get(u).ok_or_else(bad_unit)?;
             if row.kind != UnitKind::ProcMacro {
-                todo.extend(row.deps().map(|(_, d)| d as usize));
+                todo.extend(row.deps().map(|(_, d)| blaze_own::blaze_int::idx(d)));
             }
         }
         let mut cfg: Vec<(String, Option<String>)> = view
@@ -239,7 +239,7 @@ impl Toolchain {
                 shown_from: base,
                 features: row.features().map(str::to_owned).collect(),
                 // A proc macro's dependencies are the host's, not in this graph.
-                deps: if proc_macro { Vec::new() } else { row.deps().map(|(n, d)| (n.to_owned(), d as usize)).collect() },
+                deps: if proc_macro { Vec::new() } else { row.deps().map(|(n, d)| (n.to_owned(), blaze_own::blaze_int::idx(d))).collect() },
                 implicit,
                 key: CrateItemKey(unit_key(&krate.pack, row.kind, krate.edition, row.features(), cfg.iter().map(|(n, v)| (n.as_str(), v.as_deref())))),
                 pack,
@@ -627,7 +627,7 @@ mod tests {
                 dir: "",
                 role,
                 pack_kind: 3,
-                pack_len: pack.len() as u64,
+                pack_len: blaze_own::Int::widen_to::<u64>(pack.len()),
                 pack: pack_digest,
             };
             let crates = [

@@ -436,7 +436,7 @@ fn tracked_call(f: &Fixture, want: (u32, u32)) -> Tracked {
     let mut program = RecordsProgram::from_records(names.records, names.frame, names.lang_crates, Some(main), alloc()).unwrap_or_else(|e| panic!("the lazy program over records: {e}"));
     program.check_one(main).unwrap_or_else(|e| panic!("`main`'s check: {e}")).expect("`main` is a fn of the program");
     let i = program.fn_index(main).expect("`main` has a row once checked");
-    let exprs = program.function(i).expect("indexed function row").body.expect("`main`'s body is live until `done`").0.exprs.len() as u32;
+    let exprs = u32::try_from(program.function(i).expect("indexed function row").body.expect("`main`'s body is live until `done`").0.exprs.len()).expect("expression count");
     let mut placed = Vec::new();
     for e in 0..exprs {
         if let Ok(site) = program.caller_site(main, ExprId(e)) {
@@ -452,7 +452,7 @@ fn tracked_call(f: &Fixture, want: (u32, u32)) -> Tracked {
 /// The line and column (from 1, the column in chars) of the first `here()` in `text`.
 fn call_place(text: &str) -> (u32, u32) {
     let (n, line) = text.lines().enumerate().find(|(_, l)| l.contains("here() as i32")).expect("the call");
-    (n as u32 + 1, line.find("here()").expect("the call") as u32 + 1)
+    (u32::try_from(n + 1).expect("line number"), u32::try_from(line.find("here()").expect("the call") + 1).expect("column"))
 }
 
 /// A `#[track_caller]` fn's caller observed over NAMES RECORDS (the lazy program `Maker` makes,
@@ -1442,7 +1442,7 @@ fn a_static_is_a_record_of_its_own_named_by_the_code() {
     assert_eq!((at_view.datum.place(), at_view.datum.bytes(), at_view.datum.words()), (Place::ReadOnly, &[0u8; 8][..], 1), "AT is one word, its bytes zero");
     let word = at_view.datum.word(0);
     assert_eq!((word.at, word.addend), (0, 0));
-    assert_eq!(at_view.datum.target(word.target as usize), Target { space: Space::Static, symbol: static_symbol(greeting) }, "AT's word names GREETING");
+    assert_eq!(at_view.datum.target(usize::try_from(word.target).expect("target index")), Target { space: Space::Static, symbol: static_symbol(greeting) }, "AT's word names GREETING");
     let mut at_statics = Vec::new();
     at_view.each_static(|k| at_statics.push(k));
     assert_eq!(at_statics, [greeting], "AT declares GREETING");
@@ -1679,7 +1679,7 @@ fn a_vtable_is_a_datum_its_namer_carries() {
     assert_eq!(named.len(), 1, "main's record names one vtable");
     let mut carried = Vec::new();
     entry.each_vtable(|symbol, datum| -> Result<(), ()> {
-        carried.push((symbol, datum.place(), datum.bytes().to_vec(), (0..datum.words()).map(|i| (datum.word(i).at, datum.target(datum.word(i).target as usize))).collect::<Vec<_>>()));
+        carried.push((symbol, datum.place(), datum.bytes().to_vec(), (0..datum.words()).map(|i| (datum.word(i).at, datum.target(usize::try_from(datum.word(i).target).expect("target index")))).collect::<Vec<_>>()));
         Ok(())
     }, |e| panic!("main's vtables: {e}")).expect("read");
     assert_eq!(carried.len(), 1, "main's entry carries one vtable");
@@ -2858,7 +2858,7 @@ fn a_run_reads_a_chain_of_300_bodies_from_their_records_with_no_checker_round() 
     let f = fixture(&chain(LINKS));
     let b = builder();
     let entry = fn_named(&f, "main");
-    let bodies = (LINKS + 1) as u64;
+    let bodies = u64::try_from(LINKS + 1).expect("body count");
     let (counts, equal, read_checked, typing) = kind_walk("chain", &f, entry, &b, |_| None, None).unwrap_or_else(|e| panic!("chain: the walk: {e}"));
     assert!(counts.made > 0, "chain: the walk makes: {counts}");
     assert_eq!(equal, counts.make_calls(), "chain: every make compared: {counts}");

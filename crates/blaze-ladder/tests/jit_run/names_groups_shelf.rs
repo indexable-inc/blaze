@@ -63,14 +63,11 @@ fn the_shelf_s_crates_are_written_per_group() {
     // Each line printed is kept too, and written to `names_groups_shelf.out` in the temp
     // directory: the build queue shows a passing test's output to no one.
     let mut said = String::new();
-    macro_rules! say {
-        ($($t:tt)*) => {{
-            let line = format!($($t)*);
-            println!("{line}");
-            said.push_str(&line);
-            said.push('\n');
-        }};
-    }
+    let mut say = |line: &str| {
+        println!("{line}");
+        said.push_str(line);
+        said.push('\n');
+    };
     let mut seen = Vec::new();
     for (a, b) in first.crates().iter().zip(second.crates().iter()) {
         assert_eq!(a.name, b.name);
@@ -80,7 +77,7 @@ fn the_shelf_s_crates_are_written_per_group() {
         let largest = a.groups.iter().max_by_key(|grp| grp.members.len());
         let (n, path) = largest.map_or((0, String::new()), |grp| (grp.members.len(), a.path_of(grp.members[0]).map_or_else(|| format!("{:?}", grp.members[0]), ToString::to_string)));
         let per = if a.groups.is_empty() { 0 } else { bytes / a.groups.len() };
-        say!("GROUPS {}: {} modules, {} groups ({members} members), largest {n} members ({path}), {bytes} bytes ({per} per group), {reads} reads", a.name, a.done.len(), a.groups.len());
+        say(&format!("GROUPS {}: {} modules, {} groups ({members} members), largest {n} members ({path}), {bytes} bytes ({per} per group), {reads} reads", a.name, a.done.len(), a.groups.len()));
         assert_eq!(a.groups.len(), b.groups.len(), "`{}`: two solves cut two ways", a.name);
         for (x, y) in a.groups.iter().zip(b.groups.iter()) {
             assert!(x.members == y.members && x.bytes == y.bytes, "`{}`: two solves of one text wrote other group records (rule 25)", a.name);
@@ -91,7 +88,7 @@ fn the_shelf_s_crates_are_written_per_group() {
     for name in ["core", "libc"] {
         assert!(seen.contains(&name), "no crate `{name}` in the graph: {seen:?}");
     }
-    say!("GROUPS SOLVE: {plain_s:.2} s without the pass, {grouped_s:.2} s with it");
+    say(&format!("GROUPS SOLVE: {plain_s:.2} s without the pass, {grouped_s:.2} s with it"));
     let out = std::env::temp_dir().join("names_groups_shelf.out");
     std::fs::write(&out, said).unwrap_or_else(|e| panic!("writing {}: {e}", out.display()));
 }

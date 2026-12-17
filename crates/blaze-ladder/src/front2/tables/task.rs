@@ -2825,14 +2825,14 @@ mod read_id_tests {
                 // by earlier siblings in the same entry while keeping every fresh cell.
                 assert!(
                     together.read_tally.offered < alone.read_tally.offered
-                        && together.read_tally.offered >= fresh.len() as u64,
+                        && together.read_tally.offered >= blaze_own::Int::widen_to::<u64>(fresh.len()),
                     "recorder-persistent filters should cut redundant offers on sibling {label}: offered={}, alone={}, fresh={}",
                     together.read_tally.offered,
                     alone.read_tally.offered,
                     fresh.len()
                 );
             }
-            assert_eq!(together.read_tally.kept, fresh.len() as u64);
+            assert_eq!(together.read_tally.kept, blaze_own::Int::widen_to::<u64>(fresh.len()));
             assert_eq!(together.out, alone.out);
             assert_eq!(together.said.iter().filter(|line| matches!(line.what, SaidWhat::Type { code: "E0308" })).count(), usize::from(label == "right"));
             if label == "right" {
@@ -2854,11 +2854,11 @@ mod read_id_tests {
         assert_eq!(memo.id(read).unwrap(), Some(expected));
         assert_eq!(memo.counts(), (1, 1));
         for at in 1..=ReadIds::LIMIT {
-            memo.id(TableRead::Head { item: (at as u128).to_be_bytes(), part: 0 }).unwrap();
+            memo.id(TableRead::Head { item: blaze_own::Int::widen_to::<u128>(at).to_be_bytes(), part: 0 }).unwrap();
         }
         assert_eq!(memo.ids.len(), 1, "the first miss at capacity resets the table");
         assert_eq!(memo.id(read).unwrap(), Some(expected));
-        assert_eq!(memo.counts(), (ReadIds::LIMIT as u64 + 2, 1));
+        assert_eq!(memo.counts(), (blaze_own::Int::widen_to::<u64>(ReadIds::LIMIT) + 2, 1));
         std::println!("read ID unchanged after 65,536 entries and a reset");
     }
 

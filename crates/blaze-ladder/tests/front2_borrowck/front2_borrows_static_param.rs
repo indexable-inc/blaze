@@ -59,7 +59,7 @@ fn caller_traited<U: Clone>(u: U) {
 ";
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(d.start as usize..d.end as usize).unwrap_or("<out of range>"))).collect();
+    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("<out of range>"))).collect();
     format!("{found:?} refused {:?}", v.refused)
 }
 

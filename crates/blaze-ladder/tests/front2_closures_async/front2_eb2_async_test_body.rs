@@ -84,5 +84,5 @@ fn exact_pattern_infers_the_async_test_conversion_target() {
     let (item, open) = check("unknown_length");
     let [error] = &open.diagnostics[..] else { panic!("a rest cannot determine the scrutinee type: {open:?}") };
     assert_eq!(error.code, "E0282");
-    assert_eq!(item.get(error.start as usize..error.end as usize), Some("[_, ..]"));
+    assert_eq!(item.get(usize::try_from(error.start).expect("source offset")..usize::try_from(error.end).expect("source offset")), Some("[_, ..]"));
 }

@@ -137,7 +137,7 @@ impl Asks {
     pub fn most_asks_again(&self) -> usize {
         match self {
             Asks::Again => super::world_items::MOST_IMPORTS_A_QUESTION,
-            Asks::Once { board, .. } => board.table().capacity() as usize,
+            Asks::Once { board, .. } => blaze_own::blaze_int::idx(board.table().capacity()),
         }
     }
 

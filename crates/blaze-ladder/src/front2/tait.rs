@@ -86,7 +86,7 @@ pub(super) fn alias_opaques<'a>(tys: &mut PortableTys<'_>, v: &ZirBodyView<'_>, 
 /// as its opaques' identity (every parameter in scope is captured, as a fn's return opaque
 /// captures its fn's: heads.rs `fn_head`'s `ident`).
 fn identity(tys: &mut PortableTys<'_>, generics: u32, consts: &[(u32, PTy)], alloc: Alloc<'_>) -> Result<List, Why> {
-    let mut l: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in((generics as usize).min(1024), alloc);
+    let mut l: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(blaze_own::blaze_int::idx(generics).min(1024), alloc);
     for i in 0..generics {
         let node = if consts.iter().any(|&(c, _)| c == i) { PNode::ConstParam(i) } else { PNode::Param(i) };
         l.push(intern(tys, node)?);

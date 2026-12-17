@@ -94,7 +94,7 @@ fn a_tracked_callers_line_is_placed_and_its_record_does_not_move() {
 fn line_col_of(text: &str, needle: &str) -> (u32, u32) {
     for (idx, line) in text.lines().enumerate() {
         if let Some(col) = line.find(needle) {
-            return (idx as u32 + 1, col as u32 + 1);
+            return (u32::try_from(idx + 1).expect("line"), u32::try_from(col + 1).expect("column"));
         }
     }
     panic!("needle `{needle}` not found in fixture");

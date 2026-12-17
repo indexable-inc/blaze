@@ -64,11 +64,11 @@ fn open_toolchain() -> Toolchain {
 /// tests/front2_const_open.rs `check_fns` does: its name and its outcome ("clean", the
 /// diagnostics, or the failure as printed). The test is the entry: the allocator it names
 /// here is handed down to every call.
-fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
+fn check_fns(edition: &str, text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let alloc = test_alloc();
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(edition).expect("a known edition");
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
@@ -103,7 +103,7 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
                     break match check_body(&mut records, &body, &scope) {
                         Ok(done) if done.diags.is_empty() => "clean".to_string(),
                         Ok(done) => {
-                            let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(d.at.start as usize..d.at.end as usize).unwrap_or("?"))).collect();
+                            let d: Vec<String> = done.diags.iter().map(|d| format!("{} at {:?}: `{}`", d.code.code(), d.at, text.get(usize::try_from(d.at.start).expect("source offset")..usize::try_from(d.at.end).expect("source offset")).unwrap_or("?"))).collect();
                             format!("diags {d:?}")
                         }
                         Err(CheckFail::Diags { diags, .. }) => format!("diags {diags:?}"),
@@ -168,7 +168,7 @@ fn mac_two(b: m::Buf<2>) -> u8 { m::by_macro(b) }
 fn mac_three(b: m::Buf<3>) -> u8 { m::by_macro(b) }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["fn_two", "fn_three", "mac_two", "mac_three"]);
+    let got = check_fns("2024", TEXT, &["fn_two", "fn_three", "mac_two", "mac_three"]);
     expect("alias const fn", &got, &[true, false, true, false]);
 }
 
@@ -203,7 +203,7 @@ fn sig_two(b: [u8; 2]) -> u8 { m::W::pick(b) }
 fn sig_three(b: [u8; 3]) -> u8 { m::W::pick(b) }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["header_eight", "header_seven", "sig_two", "sig_three"]);
+    let got = check_fns("2024", TEXT, &["header_eight", "header_seven", "sig_two", "sig_three"]);
     expect("size_of head", &got, &[true, false, true, false]);
 }
 
@@ -231,7 +231,7 @@ fn shl_four(a: [u8; 4]) -> u8 { m::shl(a) }
 fn shl_five(a: [u8; 5]) -> u8 { m::shl(a) }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["nested_two", "nested_three", "shl_four", "shl_five"]);
+    let got = check_fns("2024", TEXT, &["nested_two", "nested_three", "shl_four", "shl_five"]);
     expect("nested length", &got, &[true, false, true, false]);
 }
 
@@ -259,7 +259,7 @@ mk!();
 use m::{arg_seven, arg_six, rep_eight, rep_seven};
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["rep_eight", "rep_seven", "arg_six", "arg_seven"]);
+    let got = check_fns("2024", TEXT, &["rep_eight", "rep_seven", "arg_six", "arg_seven"]);
     expect("body anon", &got, &[true, false, true, false]);
 }
 
@@ -287,7 +287,7 @@ fn twenty_two() { need::<a::S>() }
 fn twenty_three() { need23::<a::S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["twenty_two", "twenty_three"]);
+    let got = check_fns("2024", TEXT, &["twenty_two", "twenty_three"]);
     for (n, o) in &got {
         assert!(!o.contains("unread as written"), "`{n}`: the impl's header must read: {o}");
     }
@@ -334,7 +334,7 @@ fn thirty_two() { need::<p::P>() }
 fn thirty_three() { need33::<p::P>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["thirty_two", "thirty_three"]);
+    let got = check_fns("2024", TEXT, &["thirty_two", "thirty_three"]);
     for (n, o) in &got {
         assert!(!o.contains("Nested"), "`{n}`: the constant needed itself: {o}");
     }
@@ -363,7 +363,7 @@ fn sixteen() { need16::<S>() }
 fn seventeen() { need17::<S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["sixteen", "seventeen"]);
+    let got = check_fns(EDITION, TEXT, &["sixteen", "seventeen"]);
     expect("block stmt arg", &got, &[true, false]);
 }
 
@@ -476,7 +476,7 @@ fn s1_ok() { need_ok1::<S1>() }
 fn s2_ok() { need_ok2::<S2>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["addr_ok", "wide_fails", "s1_ok", "s2_ok"]);
+    let got = check_fns(EDITION, TEXT, &["addr_ok", "wide_fails", "s1_ok", "s2_ok"]);
     expect("head anon block module", &got, &[true, false, true, true]);
 }
 
@@ -547,7 +547,7 @@ fn addr_ok() { need_into_bytes::<AddressSpace>() }
 fn padded_fails() { need_into_bytes::<PaddedEnum>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["addr_ok", "padded_fails"]);
+    let got = check_fns("2024", TEXT, &["addr_ok", "padded_fails"]);
     expect("macro expanded head anon block", &got, &[true, false]);
 }
 
@@ -571,7 +571,7 @@ fn ok_len() -> [u8; VAL] { [0u8; 2] }
 fn bad_len() -> [u8; VAL] { [0u8; 3] }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_len", "bad_len"]);
+    let got = check_fns("2024", TEXT, &["ok_len", "bad_len"]);
     expect("top-level const macro call", &got, &[true, false]);
 }
 
@@ -625,7 +625,7 @@ fn local_exact_ok() { need_local_exact::<S>() }
 fn local_fixed_wrong() { need_local_fixed::<S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["exact_ok", "fixed_wrong", "local_exact_ok", "local_fixed_wrong"]);
+    let got = check_fns(EDITION, TEXT, &["exact_ok", "fixed_wrong", "local_exact_ok", "local_fixed_wrong"]);
     expect("multiline head anon line/column", &got, &[true, false, true, false]);
 }
 
@@ -657,7 +657,7 @@ fn call_ok() { ok_fn() }
 fn call_bad() { bad_fn() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["call_ok", "call_bad"]);
+    let got = check_fns(EDITION, TEXT, &["call_ok", "call_bad"]);
     expect("body-free fn where const block", &got, &[true, false]);
 }
 
@@ -731,7 +731,7 @@ fn inherent_ok() { need_inherent_ok::<S>() }
 fn inherent_bad() { need_inherent_bad::<S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["qpath_ok", "qpath_bad", "inherent_ok", "inherent_bad"]);
+    let got = check_fns(EDITION, TEXT, &["qpath_ok", "qpath_bad", "inherent_ok", "inherent_bad"]);
     expect("head anon const across substitution", &got, &[true, false, true, false]);
 }
 
@@ -812,8 +812,8 @@ fn main() {}
     assert_ne!(consts_before[0].0, consts_after[0].0, "inserting a blank line must change the cached head anon const key");
     assert_ne!(meaning_before, meaning_after, "frozen impl head meaning must reflect the new line number");
 
-    expect("before blank line", &check_fns(BEFORE, &["at_3", "at_4"]), &[true, false]);
-    expect("after blank line", &check_fns(AFTER, &["at_3", "at_4"]), &[false, true]);
+    expect("before blank line", &check_fns(EDITION, BEFORE, &["at_3", "at_4"]), &[true, false]);
+    expect("after blank line", &check_fns(EDITION, AFTER, &["at_3", "at_4"]), &[false, true]);
 }
 
 /// Round 3 P1 #1: moving an unchanged module across `#[path = "..."]` files keeps the enclosing
@@ -924,7 +924,7 @@ impl Check<{ file!().len() }> for S {}
     assert_ne!(consts_short[0].0, consts_long[0].0, "different shown filenames must produce distinct head anon const keys");
     assert_eq!(
         consts_long[0].1 - consts_short[0].1,
-        ("much_longer_file.rs".len() - "a.rs".len()) as u128,
+        u128::try_from("much_longer_file.rs".len() - "a.rs".len()).expect("filename length delta"),
         "evaluated file!().len() must reflect the exact filename length delta"
     );
     assert_ne!(meaning_short, meaning_long, "frozen impl head meaning must reflect the new file!().len()");
@@ -1004,6 +1004,7 @@ fn check_inherent_fn_ok() { S::inherent_fn() }
 fn main() {}
 ";
     let got = check_fns(
+        EDITION,
         TEXT,
         &[
             "check_assoc_ty_ok",
@@ -1083,6 +1084,7 @@ fn trait_ok(s: &S) { s.ping() }
 fn main() {}
 ";
     let got = check_fns(
+        EDITION,
         TEXT,
         &[
             "alias_ok",
@@ -1123,7 +1125,7 @@ fn ok_len() -> [u8; DEF_N] { [0u8; 2] }
 fn bad_len() -> [u8; DEF_N] { [0u8; 3] }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_len", "bad_len"]);
+    let got = check_fns(EDITION, TEXT, &["ok_len", "bad_len"]);
     expect("nominal field default const block", &got, &[true, false]);
 
     // Also verify the frozen/seeded store path (`ensure_field_default_head_anon`).
@@ -1195,7 +1197,7 @@ fn ok_holds() { need_ok::<S>() }
 fn false_rejected() { need_false::<S>() }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_holds", "false_rejected"]);
+    let got = check_fns(EDITION, TEXT, &["ok_holds", "false_rejected"]);
     expect("where const local enum", &got, &[true, false]);
 }
 
@@ -1316,9 +1318,9 @@ fn ok_holds() { need_ok::<S>() }
 fn main() {}
 ";
 
-    let got_5 = check_fns(ON_LINE_5, &["ok_holds"]);
+    let got_5 = check_fns(EDITION, ON_LINE_5, &["ok_holds"]);
     expect("where const line 5", &got_5, &[true]);
-    let got_6 = check_fns(ON_LINE_6, &["ok_holds"]);
+    let got_6 = check_fns(EDITION, ON_LINE_6, &["ok_holds"]);
     expect("where const line 6", &got_6, &[false]);
 
     // Also verify persisted `PClause::Const` keys differ and frozen/seeded reconstruction matches.
@@ -1528,7 +1530,7 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
@@ -1704,7 +1706,7 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
@@ -1824,7 +1826,7 @@ fn bad_local_static() -> &'static [u8; 3] {
 }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_outer", "bad_local_fn", "bad_local_const", "bad_local_static"]);
+    let got = check_fns(EDITION, TEXT, &["ok_outer", "bad_local_fn", "bad_local_const", "bad_local_static"]);
     expect("local fn/const/static head const blocks", &got, &[true, false, false, false]);
 }
 
@@ -2120,6 +2122,7 @@ fn default_bad() -> [u8; DEF_N] { [0u8; 3] }
 fn main() {}
 ";
     let got = check_fns(
+        "2024",
         TEXT,
         &["alias_ok", "alias_bad", "tuple_ok", "tuple_bad", "fn_ok", "fn_bad", "default_ok", "default_bad"],
     );
@@ -2187,6 +2190,7 @@ fn cfg_attr_bad() { g([0u8; 2], [0u8; 3]); }
 fn main() {}
 ";
     let got = check_fns(
+        "2024",
         TEXT,
         &[
             "fn_ok", "fn_bad", "struct_ok", "struct_bad", "tuple_ok", "tuple_bad",
@@ -2259,7 +2263,7 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
@@ -2353,7 +2357,7 @@ fn tup_ok(t: Tup) -> [u8; 2] { t.0 }
 fn tup_bad(t: Tup) -> [u8; 3] { t.0 }
 fn main() {}
 ";
-    let got = check_fns(text, &["alias_ok", "alias_bad", "ret_ok", "ret_bad", "tup_ok", "tup_bad"]);
+    let got = check_fns("2024", text, &["alias_ok", "alias_bad", "ret_ok", "ret_bad", "tup_ok", "tup_bad"]);
     expect("type macro in head with item-declaring const block", &got, &[true, false, true, false, true, false]);
 }
 
@@ -2373,7 +2377,7 @@ fn ok_def(s: S) -> &'static [u8; 2] { s.0 }
 fn bad_def(s: S) -> &'static [u8; 3] { s.0 }
 fn main() {}
 ";
-    let got = check_fns(text, &["ok_def", "bad_def"]);
+    let got = check_fns(EDITION, text, &["ok_def", "bad_def"]);
     expect("generic default with owned lifetime and item-declaring const block", &got, &[true, false]);
 }
 
@@ -2855,7 +2859,7 @@ fn ok_len() -> parent::inner::Arr { [0u8; 2] }
 fn wrong_inner_len() -> parent::inner::Arr { [0u8; 99] }
 fn main() {}
 ";
-    let got = check_fns(TEXT, &["ok_len", "wrong_inner_len"]);
+    let got = check_fns("2024", TEXT, &["ok_len", "wrong_inner_len"]);
     expect("super::make_len!() in inner module", &got, &[true, false]);
 }
 
@@ -3036,7 +3040,7 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
@@ -3234,7 +3238,7 @@ fn main() {}
 
     let alloc = test_alloc();
     let tc = open_toolchain();
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
     let dep_files = [("/dep/src/lib.rs", DEP)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };

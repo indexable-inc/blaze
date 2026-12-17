@@ -224,7 +224,7 @@ fn by_first_appearance(col: &[Region]) -> Vec<Region> {
                     seen.push(r);
                     seen.len() - 1
                 });
-                Region::Param(i as u32)
+                Region::Param(u32::try_from(i).expect("Region::Param index"))
             }
             other => other,
         })

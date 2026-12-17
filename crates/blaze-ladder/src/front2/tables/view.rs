@@ -331,6 +331,14 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         })
     }
 
+    fn library_macros(self, krate: usize) -> bool {
+        self.root(krate);
+        if let Some(prefix) = self.prefix(krate) {
+            self.reads.read(TableRead::Names(NameCell::Lang { krate: prefix }));
+        }
+        self.records.library_macros(krate)
+    }
+
     /// Reads every crate's name: every crate's root cell.
     fn sysroot_std(self) -> Option<Option<usize>> {
         for krate in 0..self.records.crate_count() {

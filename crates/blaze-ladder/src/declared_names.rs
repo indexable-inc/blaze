@@ -128,7 +128,7 @@ impl Declares for DeclaredNames<'_> {
         }
         let first = self.rows.partition_point(|r| r.symbol < target.symbol);
         let row = self.rows.as_slice().get(first..)?.iter().take_while(|r| r.symbol == target.symbol).find(|r| r.kind.space() == target.space)?;
-        let name = self.text.as_slice().get(row.at as usize..row.at as usize + row.len as usize)?;
+        let name = self.text.as_slice().get(blaze_own::blaze_int::idx(row.at)..blaze_own::blaze_int::idx(row.at) + blaze_own::blaze_int::idx(row.len))?;
         Some(Declare { kind: row.kind, item: row.item, name })
     }
 }

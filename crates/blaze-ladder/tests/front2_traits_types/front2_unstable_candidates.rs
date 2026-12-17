@@ -27,9 +27,7 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, BodyVerdict, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
 
-macro_rules! candidates {
-    () => {
-        r#"
+const PLAIN: &str = r#"
 use std::collections::HashMap;
 pub trait MapExt<K, V> {
     fn try_insert(&mut self, k: K, v: V) -> Result<(), u8>;
@@ -56,13 +54,7 @@ pub fn by_path() -> Result<DynVec<u8>, u8> {
     DynVec::try_with_capacity_in(4, 0u8)
 }
 fn main() {}
-"#
-    };
-}
-
-const PLAIN: &str = candidates!();
-const MAP_FEATURE: &str = concat!("#![feature(map_try_insert)]\n", candidates!());
-const IMPLIED_FEATURE: &str = concat!("#![feature(allocator_api)]\n", candidates!());
+"#;
 
 const CONTROL: &str = r#"
 use std::collections::HashMap;
@@ -92,7 +84,7 @@ fn main() {}
 "#;
 
 /// Checks each of `bodies` of the one-crate program `source`, handing each verdict to `see`.
-fn check_each(source: &'static str, bodies: &[&str], see: &mut dyn FnMut(&str, &BodyVerdict<'_>)) {
+fn check_each(source: &str, bodies: &[&str], see: &mut dyn FnMut(&str, &BodyVerdict<'_>)) {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
     let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
@@ -133,11 +125,11 @@ fn an_unstable_inherent_item_yields_to_a_trait_without_its_feature() {
 
 #[test]
 fn the_feature_or_its_implied_by_makes_the_inherent_item_the_pick() {
-    check_each(MAP_FEATURE, &["by_method", "by_path"], &mut |name, v| match name {
+    check_each(&format!("#![feature(map_try_insert)]\n{PLAIN}"), &["by_method", "by_path"], &mut |name, v| match name {
         "by_method" => mismatch("TWIN map_try_insert", name, v),
         _ => clean("TWIN map_try_insert", name, v),
     });
-    check_each(IMPLIED_FEATURE, &["by_method", "by_path"], &mut |name, v| match name {
+    check_each(&format!("#![feature(allocator_api)]\n{PLAIN}"), &["by_method", "by_path"], &mut |name, v| match name {
         "by_path" => mismatch("TWIN allocator_api (implied_by)", name, v),
         _ => clean("TWIN allocator_api (implied_by)", name, v),
     });

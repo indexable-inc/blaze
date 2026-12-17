@@ -277,7 +277,7 @@ fn an_items_record_is_opened_once() {
     let mut rows = 0usize;
     for read in 0..READS {
         let items = records.items_record(0).expect("app's items record");
-        let index = (read % files) as u32;
+        let index = u32::try_from(read % files).expect("file index");
         assert!(matches!(items.file_surface(index), Ok(Some(_))), "file {index} of app reads");
         rows += 1;
         // Questions of the records between the reads: they share the one open.
@@ -292,7 +292,7 @@ fn an_items_record_is_opened_once() {
     let mut per_read = 0usize;
     for read in 0..READS {
         let items = items_record::ItemsRecord::open(items_bytes, a).expect("app's items record opens");
-        assert!(matches!(items.file_surface((read % files) as u32), Ok(Some(_))));
+        assert!(matches!(items.file_surface(u32::try_from(read % files).expect("file index")), Ok(Some(_))));
         per_read += items.decoded().crates;
     }
     assert_eq!(per_read, READS, "an open per read is counted per read");

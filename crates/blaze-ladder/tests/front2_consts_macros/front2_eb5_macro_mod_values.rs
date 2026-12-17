@@ -47,7 +47,7 @@ fn macro_generated_slots_bytes_are_values_in_front2() {
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let root = "/eb5/src/main.rs";
     let files = [(root.to_string(), SOURCE.to_string())];
-    let edition = edition::PackageEdition::of_manifest("blaze-2026.11").expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest("2024").expect("a known edition");
     let user = UserCrate { name: "eb5", dir: "/eb5/", root, files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).expect("fixture and standard library");
     let crates = inputs.crates();

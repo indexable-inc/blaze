@@ -167,7 +167,7 @@ fn names() -> &'static Names<'static> {
         input("a", "/a/lib.rs", &[("core", CORE_AT)]),
         input("b", "/b/lib.rs", &[("core", CORE_AT)]),
     ];
-    let sysroot = Sysroot { core: Some(CrateId(CORE_AT as u32)), ..Sysroot::default() };
+    let sysroot = Sysroot { core: Some(CrateId(u32::try_from(CORE_AT).expect("crate index"))), ..Sysroot::default() };
     let names = resolve_crates(&crates, sysroot, &Texts, &Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     Box::leak(Box::new(names))
 }
@@ -567,8 +567,8 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
     distinct.sort_unstable();
     distinct.dedup();
     println!("LOOKUPS: {} questions, {} lookups in one index, {} distinct (crate, bucket) read", forward_index.bucket_asks(), forward_index.bucket_lookups(), distinct.len());
-    assert_eq!(forward_index.bucket_asks() as usize, asks.len(), "every question is asked by bucket");
-    assert_eq!(forward_index.bucket_lookups() as usize, distinct.len(), "one index looks each (crate, bucket) up once");
+    assert_eq!(usize::try_from(forward_index.bucket_asks()).expect("bucket count"), asks.len(), "every question is asked by bucket");
+    assert_eq!(usize::try_from(forward_index.bucket_lookups()).expect("bucket count"), distinct.len(), "one index looks each (crate, bucket) up once");
     assert_eq!(reversed_index.bucket_lookups(), forward_index.bucket_lookups(), "the lookups do not depend on the order asked");
     let before = forward_index.bucket_lookups();
     for q in asks.iter() {
@@ -684,7 +684,7 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
         assert_eq!(t.negatives, fitting, "{q:?}: the tables' negatives are not the index's at the question's shape");
         // ONE PROBE per (crate, bucket) a question reads: its bucket reads are distinct.
         let distinct = t.reads.iter().filter(|r| r.bucket == r.answer && r.answer > 1).count();
-        assert_eq!(*lookups as usize, distinct, "{q:?}: a bucket was read twice for one question");
+        assert_eq!(usize::try_from(*lookups).expect("bucket count"), distinct, "{q:?}: a bucket was read twice for one question");
     }
     // `NotTr: Tr` finds `impl !Tr for NotTr` in the tables too; `A: Tr` does not.
     assert!(tables_alone[4].0.negatives.contains(&not_tr), "the tables lack `impl !Tr for NotTr` at `NotTr`");

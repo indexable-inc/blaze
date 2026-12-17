@@ -53,7 +53,7 @@ use super::{BodyAt, BodyRef, ProjectWorld};
 /// `None` else. The one home of "where in its file is this text" for [`list_bodies`] and
 /// [`ProjectWorld::each_body`].
 pub fn offset_in(base: &str, text: &str) -> Option<u32> {
-    let (b, t) = (base.as_ptr() as usize, text.as_ptr() as usize);
+    let (b, t) = (base.as_ptr().addr(), text.as_ptr().addr());
     if t >= b && t + text.len() <= b + base.len() { u32::try_from(t - b).ok() } else { None }
 }
 

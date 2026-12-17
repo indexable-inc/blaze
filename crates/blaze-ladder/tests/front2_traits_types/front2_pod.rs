@@ -214,15 +214,13 @@ fn pod_and_zeroable_end_to_end_and_head_record_roundtrip() {
     // 2. End-to-end body checks through `ProjectWorld`.
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("ProjectWorld");
 
-    macro_rules! check_fn {
-        ($name:expr) => {{
-            let lib = resolve_in(Namespace::Values, &[$name]);
-            let v = world.check(BodyRef::Free(lib), alloc);
-            assert!(v.refused.is_none(), "{} refused: {:?}", $name, v.refused);
-            assert!(v.diagnostics.is_empty(), "{} diags: {:?}", $name, v.diagnostics);
-            v
-        }};
-    }
+    let mut check_fn = |name: &str| {
+        let lib = resolve_in(Namespace::Values, &[name]);
+        let v = world.check(BodyRef::Free(lib), alloc);
+        assert!(v.refused.is_none(), "{} refused: {:?}", name, v.refused);
+        assert!(v.diagnostics.is_empty(), "{} diags: {:?}", name, v.diagnostics);
+        v
+    };
 
     // Clean cases: 0 findings!
     for clean in [
@@ -232,12 +230,12 @@ fn pod_and_zeroable_end_to_end_and_head_record_roundtrip() {
         "use_good_zero_bool",
         "use_good_zero_enum",
     ] {
-        let v = check_fn!(clean);
+        let v = check_fn(clean);
         assert!(v.findings.is_empty(), "{clean} must have 0 findings, got: {:?}", v.findings);
     }
 
     // Rejected `#[blaze::pod]` cases:
-    let v_rust = check_fn!("use_bad_rust_repr");
+    let v_rust = check_fn("use_bad_rust_repr");
     assert_eq!(v_rust.findings.len(), 1, "BadRustRepr: {:?}", v_rust.findings);
     assert_eq!(v_rust.findings[0].lint, "pod-invariant");
     assert!(
@@ -246,7 +244,7 @@ fn pod_and_zeroable_end_to_end_and_head_record_roundtrip() {
         v_rust.findings[0].text
     );
 
-    let v_pad = check_fn!("use_bad_padded");
+    let v_pad = check_fn("use_bad_padded");
     assert_eq!(v_pad.findings.len(), 1, "BadPadded: {:?}", v_pad.findings);
     assert_eq!(v_pad.findings[0].lint, "pod-invariant");
     assert!(
@@ -265,7 +263,7 @@ fn pod_and_zeroable_end_to_end_and_head_record_roundtrip() {
         ("use_bad_nonzero", "restricted valid bit patterns"),
         ("use_bad_cell", "UnsafeCell"),
     ] {
-        let v = check_fn!(fn_name);
+        let v = check_fn(fn_name);
         assert_eq!(v.findings.len(), 1, "{fn_name}: {:?}", v.findings);
         assert_eq!(v.findings[0].lint, "pod-invariant", "{fn_name} lint");
         assert!(
@@ -281,7 +279,7 @@ fn pod_and_zeroable_end_to_end_and_head_record_roundtrip() {
         ("use_bad_zero_nonzero", "restricted valid bit patterns"),
         ("use_bad_zero_enum", "restricted valid bit patterns"),
     ] {
-        let v = check_fn!(fn_name);
+        let v = check_fn(fn_name);
         assert_eq!(v.findings.len(), 1, "{fn_name}: {:?}", v.findings);
         assert_eq!(v.findings[0].lint, "zeroable-invariant", "{fn_name} lint");
         assert!(

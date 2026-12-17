@@ -38,7 +38,7 @@ use blaze_ladder::front2::keys::{MemberKind, checker_of};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::body_macros::Prepares;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Int};
 use blaze_scope::resolve::{At, Names};
 use blaze_surface::ItemDetail;
 
@@ -149,7 +149,8 @@ fn tally_lines(label: &str, recs: &[&Rec], out: &mut String) {
     let rounds: Vec<u64> = recs.iter().map(|r| r.tally.checks).collect();
     let mut hist = [0usize; 6];
     for &n in &rounds {
-        hist[n.clamp(1, 6) as usize - 1] += 1;
+        let bucket = usize::try_from(n).unwrap_or(hist.len()).clamp(1, hist.len());
+        hist[bucket - 1] += 1;
     }
     out.push_str(&format!(
         "{label} rounds: {} checks for {} bodies; bodies by rounds 1:{} 2:{} 3:{} 4:{} 5:{} 6+:{}\n",
@@ -284,7 +285,7 @@ fn dist(label: &str, mut v: Vec<u64>) -> String {
         "{label}: n {}, total {}, mean {}, p50 {}, p90 {}, p99 {}, max {}",
         v.len(),
         ms(sum),
-        us(if v.is_empty() { 0 } else { sum / v.len() as u64 }),
+        us(sum.checked_div(v.len().widen_to::<u64>()).unwrap_or(0)),
         us(pct(&v, 50)),
         us(pct(&v, 90)),
         us(pct(&v, 99)),
@@ -492,18 +493,18 @@ fn main() -> Result<(), String> {
     let pos = |key: blaze_id::ItemKey, text: &str| -> (u32, usize, usize) {
         let mut k = key;
         let mut inner: Option<usize> = None;
-        let mut sub_text = text.as_ptr() as usize;
+        let mut sub_text = text.as_ptr().addr();
         for _ in 0..16 {
             let Some(p) = names.place(k) else { break };
             let Some((base, _)) = cn.outline_at(p.at) else { break };
-            let b = base.as_ptr() as usize;
+            let b = base.as_ptr().addr();
             let off = sub_text.checked_sub(b).filter(|&offset| offset <= base.len()).unwrap_or(0);
             match p.at {
                 At::File(f) => return (f, off, inner.map_or(0, |i| i + 1)),
                 At::Expansion(call) => {
                     inner.get_or_insert(off);
                     k = call;
-                    sub_text = names.item_text(call).map_or(0, |t| t.text.as_ptr() as usize);
+                    sub_text = names.item_text(call).map_or(0, |t| t.text.as_ptr().addr());
                 }
             }
         }

@@ -68,7 +68,7 @@ fn with_closure() {
 /// One body's verdict as the line the test prints: each finding's code and the text its range
 /// covers in the body's item text.
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
-    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(d.start as usize..d.end as usize).unwrap_or("<out of range>"))).collect();
+    let found: Vec<String> = v.findings.iter().map(|d| format!("{} at {:?}", d.code, item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("<out of range>"))).collect();
     format!("{found:?} refused {:?}", v.refused)
 }
 
@@ -114,7 +114,7 @@ fn own_bodies_move_and_borrow_checked() {
     assert_eq!(v.findings.len(), 1, "moved: {}", shown(item, &v));
     let d = v.findings[0];
     assert_eq!(d.code, "E0382", "moved: {}", shown(item, &v));
-    let second = item.find("let c = a").expect("the second use") as u32 + "let c = ".len() as u32;
+    let second = u32::try_from(item.find("let c = a").expect("the second use") + "let c = ".len()).expect("source offset");
     assert!(d.start <= second && d.end >= second + 1, "the range {}..{} of {item:?} is not the second `a` at {second}", d.start, d.end);
 
     // A mutable borrow while a shared one is live: one E0502 at `&mut c`.
@@ -127,7 +127,7 @@ fn own_bodies_move_and_borrow_checked() {
     assert_eq!(v.findings.len(), 1, "both: {}", shown(item, &v));
     let d = v.findings[0];
     assert_eq!(d.code, "E0502", "both: {}", shown(item, &v));
-    let covered = item.get(d.start as usize..d.end as usize).unwrap_or("");
+    let covered = item.get(usize::try_from(d.start).expect("source offset")..usize::try_from(d.end).expect("source offset")).unwrap_or("");
     assert!(covered.contains("&mut c"), "the range {}..{} of {item:?} is {covered:?}, not `&mut c`", d.start, d.end);
 
     // A clean body: checked to its end, no finding.

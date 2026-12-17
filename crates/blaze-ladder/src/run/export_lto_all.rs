@@ -3964,7 +3964,7 @@ struct EmitTargets<'a> {
 // Batch and frontier tables stay alive and immutable throughout one emit. Their
 // addresses are local membership keys only, never part of output order or cache keys.
 fn first_source<T>(seen: &mut Guarded<'_, CapSet<[usize; 2]>>, source: &[T]) -> bool {
-    !source.is_empty() && (with alloc = seen.1 { seen.0.insert([source.as_ptr() as usize, source.len()]) })
+    !source.is_empty() && (with alloc = seen.1 { seen.0.insert([source.as_ptr().addr(), source.len()]) })
 }
 
 /// First declaration wins. Only append imported symbol text when its row wins too.

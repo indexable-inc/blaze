@@ -42,6 +42,7 @@
 //!   borrow rows that `check_borrows` files with `file_borrow_reads` (one row per fact; a fact
 //!   with two answers refuses the list by name).
 
+use blaze_own::blaze_int::idx as u32_idx;
 use std::alloc::Global;
 use std::string::String;
 use std::vec::Vec;
@@ -204,7 +205,7 @@ fn storage_tuple<'a>(
     })?;
     // The witness lays one argument per captured place field (`coroutine.rs::run_async`).
     let rows = done.env_fields_by::<tc::Places>(block).count();
-    if rows != w.args() as usize {
+    if rows != u32_idx(w.args()) {
         return Err(invalid);
     }
     let mut types = guard(CapVec::new(), alloc);
@@ -233,7 +234,7 @@ fn storage_tuple<'a>(
     }
     for l in w.args().checked_add(1).ok_or(invalid)?..w.locals() {
         let source = if saved.is_saved(blaze_flow::Local(l)) {
-            match w.identity().get(l as usize).ok_or(invalid)? {
+            match w.identity().get(u32_idx(l)).ok_or(invalid)? {
                 Identity::Binding(p) => Storage::Binding(*p),
                 Identity::Temp(e, Role::Awaitee) => Storage::Awaitee(*e),
                 Identity::Temp(e, Role::Value | Role::Borrow | Role::Pin | Role::Result) => Storage::Temporary(*e),
@@ -242,9 +243,9 @@ fn storage_tuple<'a>(
         } else {
             continue;
         };
-        let ty = *w.local_ty().get(l as usize).ok_or(invalid)?;
+        let ty = *w.local_ty().get(u32_idx(l)).ok_or(invalid)?;
         done.types.view().node(ty)?;
-        let ty = match *w.local_wrap().get(l as usize).ok_or(invalid)? {
+        let ty = match *w.local_wrap().get(u32_idx(l)).ok_or(invalid)? {
             Some(m) => out.intern(tc::PNode::Ref(m, ty))?,
             None => ty,
         };
@@ -359,7 +360,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     // decision's own `OpaqueHiddenUnknown` gaps (opaque_auto.rs `after_auto_gap`), each round
     // adding one opaque or ending, so the rounds are bounded by the opaques it can name.
     let mut leaks = r.store.hidden.new_leaks();
-    leaks.extend_from_slice(r.store.hidden.leaking());
+    leaks.extend_from_slice_in(r.store.hidden.leaking());
     for _ in 0..MOST_ROUNDS {
         r.store.hidden.set_leaking(&leaks);
         let mut failed_fields = guard(CapVec::new(), scratch);
@@ -396,7 +397,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                     questions.push(q);
                     return Decision::Refused(Refused::Check(CheckFail::NothingToFill { owner, questions }));
                 }
-                made += fills.len() as u64;
+                made += blaze_own::Int::widen_to::<u64>(fills.len());
                 if let Err(fail) = make_all(r, fills, owner) {
                     return Decision::Refused(Refused::Check(fail));
                 }
@@ -486,7 +487,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             let mut text = with alloc = alloc { Covariant::new(CapString::from_str(&about), alloc) };
             let mut notes = Covariant::new(CapVec::new(), alloc);
             // The places the chain's held values name, as data (rule 19: which value, where).
-            let steps = d.why.and_then(|w| why.get(w.start as usize..(w.start as usize).saturating_add(w.len as usize))).unwrap_or(&[]);
+            let steps = d.why.and_then(|w| why.get(u32_idx(w.start)..u32_idx(w.start).saturating_add(u32_idx(w.len)))).unwrap_or(&[]);
             for step in steps {
                 let tc::WhyReached::CoroutineSlot { coroutine, slot } = step.reached else { continue };
                 let Some(h) = held.iter().find(|h| h.coroutine == coroutine && h.slot == slot) else { continue };
@@ -527,7 +528,7 @@ impl AsyncInteriors<'_> {
     fn held_slots<'n, S: NamesSource<'n>>(
         &self, r: &Records<'_, 'n, S>, tys: tc::PTys<'_>, body: &tc::BodyView<'_>, item: &str,
     ) -> Result<Vec<HeldSlot>, tc::CheckError> {
-        let snippet = |at: tc::Range| item.get(at.start as usize..at.end as usize);
+        let snippet = |at: tc::Range| item.get(u32_idx(at.start)..u32_idx(at.end));
         let mut out = Vec::new();
         for &(block, interior) in self.exact.iter() {
             let tc::PNode::Tuple(list) = tys.node(interior)? else {
@@ -601,7 +602,7 @@ impl AsyncInteriors<'_> {
         &self, block: tc::ExprId, field: tc::PTy, body: &tc::BodyView<'_>, item: &str, text: &mut CapString,
     ) -> Result<(), tc::CheckError> using alloc: Alloc<'_> {
         let snippet = |at: Option<&tc::Range>, bad| {
-            at.and_then(|r| item.get(r.start as usize..r.end as usize)).ok_or(tc::CheckError::Malformed(bad))
+            at.and_then(|r| item.get(u32_idx(r.start)..u32_idx(r.end))).ok_or(tc::CheckError::Malformed(bad))
         };
         let mut saved = false;
         for &(b, ty, source) in self.fields.iter() {
@@ -709,7 +710,7 @@ fn main() {}
             let view = lowered.typeck.view(tc::PTys::EMPTY);
             for (i, x) in view.exprs.iter().enumerate() {
                 if let tc::Expr::AsyncBlock { .. } = x {
-                    let block = tc::ExprId(i as u32);
+                    let block = tc::ExprId(u32::try_from(i).expect("block index"));
                     let at = *view.expr_ranges.get(block.ix()).expect("the block's range");
                     with alloc = alloc {
                         interiors.refused.push((block, tc::CheckError::FutureWitness { reason: PLANTED_WITNESS_REFUSAL, at }));

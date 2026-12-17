@@ -93,7 +93,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
                 whole.push(made);
             }
             let own = whole.len() - first_own;
-            if declared as usize != own {
+            if blaze_own::blaze_int::idx(declared) != own {
                 return Err(Why::Program(
                     format!("`{shown}`: an associated type bound is written with {own} type or const arguments on an associated type that declares {declared}").into_boxed_str(),
                     r,
