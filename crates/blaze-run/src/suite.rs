@@ -50,15 +50,20 @@ pub fn entered<'a>(
 
 /// Sorts what `out` holds from `first` on, and keeps each value once.
 fn sort_tail<T: Ord + Copy>(out: &mut Vec<T>, first: usize) {
-    out[first..].sort_unstable();
-    let mut kept = first;
-    for at in first..out.len() {
-        if kept == first || out[kept - 1] != out[at] {
-            out[kept] = out[at];
+    let Some(tail) = out.as_mut_slice().get_mut(first..) else { return };
+    tail.sort_unstable();
+    let mut kept = 0;
+    let mut previous = None;
+    let mut at = 0;
+    while let Some(&item) = tail.get(at) {
+        if previous != Some(item) {
+            tail.swap(kept, at);
+            previous = Some(item);
             kept += 1;
         }
+        at += 1;
     }
-    out.truncate(kept);
+    out.truncate(first + kept);
 }
 
 /// A test's last outcome.

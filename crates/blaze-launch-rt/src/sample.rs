@@ -77,6 +77,14 @@ impl<T, A: Allocator> Slots<T, A> {
         }
         Ok(slots)
     }
+
+    fn full(&self) -> SampleError {
+        // Only try_new builds Slots, from a u32 count.
+        match u32::try_from(self.len()) {
+            Ok(capacity) => SampleError::Full { capacity },
+            Err(_) => SampleError::Alloc { what: "the sampler's thread table", count: self.len() as u64 },
+        }
+    }
 }
 
 impl<T, A: Allocator> Deref for Slots<T, A> {
@@ -106,7 +114,7 @@ fn claim_slot<'a, T>(
 ) -> Option<(usize, &'a T)> {
     let rotation = Rotation { start: cursor.fetch_add(1, Ordering::Relaxed) };
     rotation.pass(slots.len()).find_map(|at| {
-        let slot = &slots[at];
+        let slot = slots.get(at)?;
         claim(slot).then_some((at, slot))
     })
 }

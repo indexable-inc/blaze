@@ -398,9 +398,9 @@ impl<'a> Capture<'a> {
     fn take(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
         self.total = self.total.saturating_add(bytes.len() as u64);
-        if bytes.len() >= OUTPUT_CAP {
+        if let Some(tail) = bytes.last_chunk::<OUTPUT_CAP>() {
             self.tail.clear();
-            self.tail.extend_from_slice(&bytes[bytes.len() - OUTPUT_CAP..]);
+            self.tail.extend_from_slice(tail);
             return;
         }
         self.tail.extend_from_slice(bytes);
@@ -541,10 +541,11 @@ impl<'a> Pool<'a> {
         Ok(())
     }
 
-    fn find(&self, child: ChildId) -> Result<usize, PoolError> {
+    fn find(&mut self, child: ChildId) -> Result<(usize, &mut Live<'a>), PoolError> {
         self.live
-            .iter()
-            .position(|live| live.child == child && live.state != State::Forking)
+            .iter_mut()
+            .enumerate()
+            .find(|(_, live)| live.child == child && live.state != State::Forking)
             .ok_or(PoolError::UnknownChild { child })
     }
 
@@ -557,8 +558,7 @@ impl<'a> Pool<'a> {
         now: Nanos,
         out: &mut impl Extend<Effect>,
     ) -> Result<(), PoolError> {
-        let at = self.find(child)?;
-        let live = &mut self.live[at];
+        let (_, live) = self.find(child)?;
         match stream {
             Stream::Report if !live.report_open => return Err(PoolError::Closed { child, stream }),
             Stream::Output if !live.output_open => return Err(PoolError::Closed { child, stream }),
@@ -584,8 +584,7 @@ impl<'a> Pool<'a> {
 
     /// End of one of `child`'s pipes.
     pub fn closed(&mut self, child: ChildId, stream: Stream, now: Nanos) -> Result<(), PoolError> {
-        let at = self.find(child)?;
-        let live = &mut self.live[at];
+        let (at, live) = self.find(child)?;
         let open = match stream {
             Stream::Report => &mut live.report_open,
             Stream::Output => &mut live.output_open,
@@ -600,8 +599,7 @@ impl<'a> Pool<'a> {
 
     /// `child` was reaped with `status`.
     pub fn exited(&mut self, child: ChildId, status: Status, now: Nanos, out: &mut impl Extend<Effect>) -> Result<(), PoolError> {
-        let at = self.find(child)?;
-        let live = &mut self.live[at];
+        let (at, live) = self.find(child)?;
         if live.exited.is_some() {
             return Err(PoolError::ExitedTwice { child });
         }
@@ -634,8 +632,7 @@ impl<'a> Pool<'a> {
     /// run whose pipes outlived it.
     pub fn tick(&mut self, now: Nanos, out: &mut impl Extend<Effect>) {
         let mut at = 0;
-        while at < self.live.len() {
-            let live = &mut self.live[at];
+        while let Some(live) = self.live.get_mut(at) {
             if live.decided {
                 at += 1;
                 continue;
@@ -651,13 +648,12 @@ impl<'a> Pool<'a> {
                 }
                 State::Forking | State::Running | State::Dumping { .. } | State::Killed { .. } | State::LateExit { .. } => {}
             }
-            let live = &self.live[at];
             let leftover_due = live.leftover.is_some_and(|due| now >= due);
             let kill_due = matches!(live.state, State::Killed { at: killed } if now >= killed.after(GRACE));
             if leftover_due || kill_due {
                 self.settle(at, now);
             }
-            if self.live[at].decided && self.live[at].exited.is_some() {
+            if self.live.get(at).is_some_and(|row| row.decided && row.exited.is_some()) {
                 self.live.remove_swap(at);
                 continue;
             }
@@ -698,12 +694,10 @@ impl<'a> Pool<'a> {
     }
 
     fn settle_if_whole(&mut self, at: usize, now: Nanos) {
-        let live = &self.live[at];
-        if live.decided || live.exited.is_none() || live.report_open || live.output_open {
-            return;
+        if self.live.get(at).is_some_and(|live| !live.decided && live.exited.is_some() && !live.report_open && !live.output_open) {
+            self.settle(at, now);
+            self.live.remove_swap(at);
         }
-        self.settle(at, now);
-        self.live.remove_swap(at);
     }
 
     /// Decides the run at `at` and hands its result on.
@@ -717,7 +711,7 @@ impl<'a> Pool<'a> {
         let killed_stands = self.plant == Plant::KilledReportStands;
         #[cfg(not(test))]
         let killed_stands = false;
-        let live = &mut self.live[at];
+        let Some(live) = self.live.get_mut(at) else { return };
         live.decided = true;
         self.pending.remove(&live.row);
         let report = core::mem::replace(&mut live.report, GuardedVec::new_in(alloc));

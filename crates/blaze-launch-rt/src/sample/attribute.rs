@@ -204,14 +204,17 @@ pub(crate) fn attribute_with<'a>(
     let mut profile = Profile::new_in(alloc);
     leaves.sort_unstable();
     for run in leaves.chunk_by(|a, b| a == b) {
-        let samples = count(run.len(), run[0], None)?;
-        profile.rows.push(ProfileRow { symbol: run[0], samples });
+        if let Some(&symbol) = run.first() {
+            let samples = count(run.len(), symbol, None)?;
+            profile.rows.push(ProfileRow { symbol, samples });
+        }
     }
     pairs.sort_unstable();
     for run in pairs.chunk_by(|a, b| a == b) {
-        let (caller, callee) = run[0];
-        let samples = count(run.len(), callee, Some(caller))?;
-        profile.edges.push(EdgeRow { caller, callee, samples });
+        if let Some(&(caller, callee)) = run.first() {
+            let samples = count(run.len(), callee, Some(caller))?;
+            profile.edges.push(EdgeRow { caller, callee, samples });
+        }
     }
     Ok((profile, summary))
     }
@@ -278,24 +281,24 @@ impl fmt::Display for AttributeError {
             AttributeError::EmptyRange { symbol, low, high } => write!(
                 f,
                 "attribution (D100 point 4): the placed range of {:02x?} is empty ({low:#x}..{high:#x})",
-                &symbol.0[..8]
+                symbol.0.first_chunk::<8>().ok_or(fmt::Error)?
             ),
             AttributeError::Overlap { first, second, at } => write!(
                 f,
                 "attribution (D100 point 4): the placed range of {:02x?} begins at {at:#x}, inside that of {:02x?}",
-                &second.0[..8],
-                &first.0[..8]
+                second.0.first_chunk::<8>().ok_or(fmt::Error)?,
+                first.0.first_chunk::<8>().ok_or(fmt::Error)?
             ),
             AttributeError::TooMany { symbol, caller: None, samples } => write!(
                 f,
                 "attribution (D100 point 4): {:02x?} has {samples} samples, past a profile row's u32",
-                &symbol.0[..8]
+                symbol.0.first_chunk::<8>().ok_or(fmt::Error)?
             ),
             AttributeError::TooMany { symbol, caller: Some(caller), samples } => write!(
                 f,
                 "attribution (D100 point 4): the edge {:02x?} -> {:02x?} has {samples} samples, past a profile edge's u32",
-                &caller.0[..8],
-                &symbol.0[..8]
+                caller.0.first_chunk::<8>().ok_or(fmt::Error)?,
+                symbol.0.first_chunk::<8>().ok_or(fmt::Error)?
             ),
         }
     }

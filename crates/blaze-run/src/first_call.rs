@@ -131,8 +131,8 @@ impl fmt::Display for Error {
                     f,
                     "slot {} was given record {} while its first record {} is placed: a later tier is published through `Slots`",
                     slot.0,
-                    blaze_hex::Hex(&other.0[..4]),
-                    blaze_hex::Hex(&first.0[..4])
+                    blaze_hex::Hex(other.0.first_chunk::<4>().ok_or(fmt::Error)?),
+                    blaze_hex::Hex(first.0.first_chunk::<4>().ok_or(fmt::Error)?)
                 )
             }
         }

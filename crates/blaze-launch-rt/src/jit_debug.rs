@@ -108,6 +108,8 @@ pub enum JitError {
     NoFile { file: u32 },
     /// A size is past what its field holds.
     TooLarge { what: &'static str },
+    /// Reserving the ELF object's output buffer failed.
+    Allocation { bytes: usize },
     /// The descriptor is claimed already (one writer a process).
     Taken,
     /// The architecture does not emit a host ELF JIT debug object (e.g. GPU targets).
@@ -128,10 +130,11 @@ impl fmt::Display for JitError {
             JitError::Position { at, offset } => write!(f, "the function at {at:#x} has a position row at {offset} out of order or past its code {rule}"),
             JitError::NoPosition { at, offset } => write!(f, "the function at {at:#x} has no position row at or before offset {offset} {rule}"),
             JitError::NoLine { instance, offset } => {
-                write!(f, "no item text is known for instance {:02x?}.. (offset {offset}): its lines cannot be printed (rule 71) {rule}", &instance.0[..4])
+                write!(f, "no item text is known for instance {:02x?}.. (offset {offset}): its lines cannot be printed (rule 71) {rule}", instance.0.split_at(4).0)
             }
             JitError::NoFile { file } => write!(f, "no path is known for file {file} {rule}"),
             JitError::TooLarge { what } => write!(f, "the debugger object's {what} is past what its field holds {rule}"),
+            JitError::Allocation { bytes } => write!(f, "could not reserve {bytes} bytes for the ELF object {rule}"),
             JitError::Taken => write!(f, "the JIT debug descriptor is claimed already: the control thread is its one writer {rule}"),
             JitError::UnsupportedArch(arch) => write!(f, "no ELF JIT debug object for architecture {arch:?} {rule}"),
         }
@@ -232,12 +235,12 @@ fn patch_len(out: &mut cap::Vec<u8>, at: usize, what: &'static str) -> Result<()
 
 fn uleb(out: &mut cap::Vec<u8>, value: u64) using alloc: Alloc<'_> {
     let (bytes, len) = blaze_leb128::encode_u64(value);
-    out.extend_from_slice(&bytes[..len]);
+    out.extend_from_slice(bytes.split_at(len).0);
 }
 
 fn ileb(out: &mut cap::Vec<u8>, value: i64) using alloc: Alloc<'_> {
     let (bytes, len) = blaze_leb128::encode_i64(value);
-    out.extend_from_slice(&bytes[..len]);
+    out.extend_from_slice(bytes.split_at(len).0);
 }
 
 /// Checks the batch: sorted, disjoint, non-empty, names without NUL, positions sorted and
@@ -302,14 +305,7 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
             files.push(at.file);
         }
         files.sort_unstable();
-        let mut unique = 0;
-        for read in 0..files.len() {
-            if unique == 0 || files[read] != files[unique - 1] {
-                files[unique] = files[read];
-                unique += 1;
-            }
-        }
-        files.truncate(unique);
+        files.dedup();
 
         // The line table: DWARF 4 section 6.2.4's header, then the rows with standard opcodes.
         let unit = line.len();
@@ -319,7 +315,7 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
         let header_len_at = line.len();
         line.extend_from_slice(&0u32.to_le_bytes());
         line.extend_from_slice(&[1, 1, 1]);
-        line.push((-5i8) as u8);
+        line.extend_from_slice(&(-5i8).to_le_bytes());
         line.push(14);
         line.push(13);
         line.extend_from_slice(&c::STANDARD_LENGTHS);
@@ -400,7 +396,7 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
         Arch::X86_64 => c::EM_X86_64,
         Arch::Nvptx64 | Arch::Amdgpu => return Err(JitError::UnsupportedArch(arch)),
     };
-    let mut out = guard(cap::Vec::with_capacity(total), alloc);
+    let mut out = guard(cap::Vec::try_with_capacity(total).map_err(|_| JitError::Allocation { bytes: total })?, alloc);
     out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     u16le(&mut out, c::ET_EXEC);
     u16le(&mut out, em);
@@ -409,10 +405,10 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
     u64le(&mut out, 0);
     u64le(&mut out, shoff as u64);
     u32le(&mut out, 0);
-    u16le(&mut out, c::EHDR as u16);
+    u16le(&mut out, u16::try_from(c::EHDR).map_err(|_| too_large)?);
     u16le(&mut out, 0);
     u16le(&mut out, 0);
-    u16le(&mut out, c::SHDR as u16);
+    u16le(&mut out, u16::try_from(c::SHDR).map_err(|_| too_large)?);
     u16le(&mut out, 8);
     u16le(&mut out, 7);
     for (&offset, part) in offsets.iter().zip(parts.iter()) {
@@ -432,8 +428,8 @@ pub fn object(batch: &[Code<'_>], arch: Arch, lines: &impl Lines) -> Result<cap:
         (c::SHT_PROGBITS, 0, 0, offsets[4], line.len() as u64, 0, 0, 1, 0),
         (c::SHT_STRTAB, 0, 0, offsets[5], c::SHSTRTAB.len() as u64, 0, 0, 1, 0),
     ];
-    for (i, &(kind, flags, addr, offset, size, link, sh_info, align, entsize)) in headers.iter().enumerate() {
-        u32le(&mut out, c::NAME_AT[i]);
+    for (name, &(kind, flags, addr, offset, size, link, sh_info, align, entsize)) in c::NAME_AT.into_iter().zip(headers.iter()) {
+        u32le(&mut out, name);
         u32le(&mut out, kind);
         u64le(&mut out, flags);
         u64le(&mut out, addr);

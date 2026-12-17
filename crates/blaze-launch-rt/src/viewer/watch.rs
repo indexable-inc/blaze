@@ -252,7 +252,8 @@ mod linux {
                     Err(errno) => return Err(refused("read(the runs directory's inotify)", errno)),
                 };
                 if got != 0 {
-                    let lost_dir = InotifyEvents::new(&bytes[..got]).any(|event| event.mask.bits() & gone != 0);
+                    let batch = bytes.get(..got).ok_or_else(|| refused("inotify read length", Errno::Inval))?;
+                    let lost_dir = InotifyEvents::new(batch).any(|event| event.mask.bits() & gone != 0);
                     seen.push(if lost_dir { Seen::DirGone } else { Seen::DirChanged });
                 }
             }

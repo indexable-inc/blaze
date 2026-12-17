@@ -203,8 +203,10 @@ impl core::error::Error for PollError {}
 /// The register a saved pair's DWARF number names.
 fn saved_dst(dwarf: u16) -> Result<Dst, PollError> {
     match dwarf {
-        19..=28 => Ok(Dst::X(dwarf as u8)),
-        d if (reg::V8..reg::V8 + 8).contains(&d) => Ok(Dst::D((d - 64) as u8)),
+        19..=28 => u8::try_from(dwarf).map(Dst::X).map_err(|_| PollError::SavedRegister { dwarf }),
+        d if (reg::V8..reg::V8 + 8).contains(&d) => {
+            u8::try_from(d - 64).map(Dst::D).map_err(|_| PollError::SavedRegister { dwarf })
+        }
         _ => Err(PollError::SavedRegister { dwarf }),
     }
 }
@@ -315,11 +317,13 @@ fn plan_moves(
         let from = match live.place {
             Place::Reg(r) => match r.class() {
                 // The poll's ADRP overwrote x16 before the faulting load.
-                RegClass::Gpr if r.hw() < 29 && r.hw() != 16 => Src::Word(regs.x[r.hw() as usize]),
+                RegClass::Gpr if r.hw() < 29 && r.hw() != 16 => Src::Word(*regs.x.get(usize::from(r.hw()))
+                    .ok_or(PollError::Register { header: poll.header, reg: r.0 })?),
                 RegClass::Gpr => return Err(PollError::Register { header: poll.header, reg: r.0 }),
                 RegClass::Fpr => match available {
                     RegisterSet::GeneralOnly => return Err(PollError::MissingFpContext { header: poll.header }),
-                    RegisterSet::Full => Src::Word(regs.d[r.hw() as usize]),
+                    RegisterSet::Full => Src::Word(*regs.d.get(usize::from(r.hw()))
+                        .ok_or(PollError::Register { header: poll.header, reg: r.0 })?),
                 },
             },
             Place::Cell { sp_offset } => {
@@ -340,7 +344,7 @@ fn plan_moves(
             }
         };
         let to = match i < ARG_REGS {
-            true => Dst::X(i as u8),
+            true => Dst::X(u8::try_from(i).map_err(|_| PollError::TooManyMoves)?),
             false => Dst::Stack(new_sp + 8 * (i - ARG_REGS) as u64),
         };
         resume.push(Move { from, to })?;
@@ -361,17 +365,19 @@ fn plan_moves(
 /// written. Stops at the first address `mem` refuses.
 pub fn apply<M: StackMemory>(resume: &Resume, regs: &mut ThreadRegs, mem: &mut M) -> Result<(), PollError> {
     let mut words = [0u64; MAX_MOVES];
-    for (i, m) in resume.moves().iter().enumerate() {
-        words[i] = match m.from {
+    for (m, word) in resume.moves().iter().zip(&mut words) {
+        *word = match m.from {
             Src::Word(word) => word,
             Src::Stack(at) => mem.read(at).ok_or(PollError::Stack { at })?,
         };
     }
-    for (i, m) in resume.moves().iter().enumerate() {
+    for (m, &word) in resume.moves().iter().zip(&words) {
         match m.to {
-            Dst::X(n) => regs.x[n as usize] = words[i],
-            Dst::D(n) => regs.d[n as usize] = words[i],
-            Dst::Stack(at) => mem.write(at, words[i]).ok_or(PollError::Stack { at })?,
+            Dst::X(n) => *regs.x.get_mut(usize::from(n))
+                .ok_or(PollError::SavedRegister { dwarf: u16::from(n) })? = word,
+            Dst::D(n) => *regs.d.get_mut(usize::from(n))
+                .ok_or(PollError::SavedRegister { dwarf: 64 + u16::from(n) })? = word,
+            Dst::Stack(at) => mem.write(at, word).ok_or(PollError::Stack { at })?,
         }
     }
     Ok(())
@@ -521,7 +527,7 @@ pub fn ensure_poll_page_near(hint: usize) -> u64 {
                 0,
             )
         }
-        .map(|mapped| mapped.as_ptr() as usize)
+        .map(|mapped| mapped.as_ptr().expose_provenance())
     });
     match result {
         Ok(base) => base as u64,
@@ -682,7 +688,8 @@ impl OsrRegistry {
         let (idx, slot) = loop {
             let idx = self.record_count();
             let Some(slot) = self.records.get(idx) else { return false };
-            for prior in &self.records[checked..idx] {
+            let Some(new) = self.records.get(checked..idx) else { return false };
+            for prior in new {
                 if code_base < prior.code_end.load(Ordering::Relaxed) && prior.code_start.load(Ordering::Relaxed) < end {
                     return false;
                 }
@@ -721,7 +728,8 @@ impl OsrRegistry {
             let existing = self.variant_count();
             // The count publishes immutable keys. If a concurrent writer won
             // with our key, update its entry instead of creating a duplicate.
-            for prior in &self.variants[checked..existing] {
+            let Some(new) = self.variants.get(checked..existing) else { return false };
+            for prior in new {
                 if prior.fast_base.load(Ordering::Relaxed) == fast_base && prior.header.load(Ordering::Relaxed) == header {
                     prior.entry.store(variant_entry, Ordering::Release);
                     return true;
@@ -756,8 +764,7 @@ impl OsrRegistry {
 impl PlacedRecords for OsrRegistry {
     fn holding(&self, pc: u64) -> Option<(u64, RecordView<'_>)> {
         let count = self.record_count();
-        for i in 0..count {
-            let slot = &self.records[i];
+        for slot in self.records.iter().take(count) {
             if slot.state.load(Ordering::Acquire) != SLOT_READY {
                 continue;
             }
@@ -777,8 +784,7 @@ impl PlacedRecords for OsrRegistry {
 
     fn variant(&self, base: u64, header: u32) -> Option<u64> {
         let count = self.variant_count();
-        for i in 0..count {
-            let slot = &self.variants[i];
+        for slot in self.variants.iter().take(count) {
             if slot.state.load(Ordering::Acquire) != SLOT_READY {
                 continue;
             }

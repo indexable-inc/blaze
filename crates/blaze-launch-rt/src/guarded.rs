@@ -83,7 +83,11 @@ pub(crate) fn write_fmt(text: &mut blaze_own::cap::String, args: core::fmt::Argu
         }
     }
 
-    core::fmt::write(&mut Writer { text, alloc }, args).expect("formatting into a growable string failed");
+    // Writer never refuses a string. Surface a broken Display implementation
+    // in the diagnostic itself instead of unwinding the viewer.
+    if core::fmt::write(&mut Writer { text, alloc }, args).is_err() {
+        text.push_str("<formatting failed>");
+    }
 }
 
 #[cfg(unix)]

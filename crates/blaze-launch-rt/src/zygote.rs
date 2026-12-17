@@ -67,7 +67,11 @@ pub struct Monotonic;
 impl Clock for Monotonic {
     fn now(&self) -> Result<Nanos, i32> {
         match io::clock_gettime(io::ClockId::Monotonic) {
-            Ok(at) => Ok(Nanos((at.sec as u64).saturating_mul(1_000_000_000).saturating_add(at.nsec as u64))),
+            Ok(at) => {
+                let sec = u64::try_from(at.sec).map_err(|_| i32::from(Errno::Inval.raw()))?;
+                let nsec = u64::try_from(at.nsec).map_err(|_| i32::from(Errno::Inval.raw()))?;
+                Ok(Nanos(sec.saturating_mul(1_000_000_000).saturating_add(nsec)))
+            }
             Err(err) => Err(i32::from(err.raw())),
         }
     }
@@ -356,7 +360,7 @@ impl Drop for Unreaped {
         let report = |call: &str, err: Errno| {
             let mut line = Line { bytes: [0; 256], len: 0 };
             let _ = writeln!(line, "blaze: cleanup of child {pid}: {call} failed: errno {}", err.raw());
-            write_all(2, &line.bytes[..line.len]);
+            line.say();
         };
         if let Err(err) = kill_group(pid) {
             report("kill_group", err);
@@ -503,8 +507,9 @@ struct Wake {
 impl Wake {
     fn new<'s>() -> Result<Wake, DriverError<'s>> {
         let ends = pipe(None)?;
-        parent_end(ends[1].fd(), None)?;
-        WAKE.compare_exchange(-1, ends[1].fd().raw(), Ordering::SeqCst, Ordering::SeqCst)
+        let [_, write] = &ends;
+        parent_end(write.fd(), None)?;
+        WAKE.compare_exchange(-1, write.fd().raw(), Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| sys_err("claim SIGCHLD pipe", Errno::Busy, None))?;
         let mut action = signal::sigaction::DEFAULT;
         action.sa_sigaction = on_child as extern "C" fn(c_int) as usize;
@@ -542,7 +547,7 @@ impl Drop for Wake {
             if let Err(err) = signal::set_mask(signal::SIG_SETMASK, &mask) {
                 let mut line = Line { bytes: [0; 256], len: 0 };
                 let _ = writeln!(line, "blaze: could not restore signal mask: errno {}", err.raw());
-                write_all(2, &line.bytes[..line.len]);
+                line.say();
             }
         }
         // SAFETY: restore the process's own action returned by installation,
@@ -555,7 +560,7 @@ impl Drop for Wake {
             // The handler may still be installed. Leave its slot disabled.
             let mut line = Line { bytes: [0; 256], len: 0 };
             let _ = writeln!(line, "blaze: could not restore SIGCHLD action: errno {}", err.raw());
-            write_all(2, &line.bytes[..line.len]);
+            line.say();
             return;
         }
         WAKE.store(-1, Ordering::SeqCst);
@@ -583,8 +588,12 @@ pub fn run<'s, S: Suite>(
         pool.ask(one.row, one.test, one.budget).map_err(DriverError::Pool)?;
     }
     let wake_guard = Wake::new()?;
-    let wake = wake_guard.ends[0].fd();
+    let [read, _] = &wake_guard.ends;
+    let wake = read.fd();
 
+    let child_pid = |child: ChildId| {
+        pid_t::try_from(child.0).map_err(|_| sys_err("child pid", Errno::Overflow, None))
+    };
     let mut gate = Gate::new();
     let mut effects = guard(cap::Vec::<Effect>::new(), alloc);
     let mut pipes = guard(cap::Vec::<Pipes>::new(), alloc);
@@ -596,9 +605,8 @@ pub fn run<'s, S: Suite>(
         let now = read_clock(clock)?;
         pool.tick(now, &mut effects);
         pool.pump(&mut effects);
-        let mut at = 0;
-        while at < effects.len() {
-            match effects[at] {
+        for &effect in effects.iter() {
+            match effect {
                 Effect::Fork { row } => {
                     let (made, child) = fork_one(suite, row, &mut gate, alloc)?;
                     // The pool routes bytes by pid, even while draining a
@@ -612,7 +620,7 @@ pub fn run<'s, S: Suite>(
                 }
                 Effect::Stacks { child } => {
                     // Signal to a child of ours; ESRCH (already gone) changes nothing.
-                    match signal::kill(child.0 as pid_t, signal::SIGQUIT) {
+                    match signal::kill(child_pid(child)?, signal::SIGQUIT) {
                         Ok(()) | Err(Errno::Srch) => {}
                         Err(err) => return Err(sys_err("kill(SIGQUIT)", err, None)),
                     }
@@ -621,10 +629,9 @@ pub fn run<'s, S: Suite>(
                     // Our child's process group (its pid, set by both sides before any test code
                     // ran), through blaze-sys's one group kill (D177). A group already gone
                     // (ESRCH) is the end the kill asks for; any other answer is named.
-                    kill_group(child.0 as pid_t).map_err(|err| sys_err("kill_group", err, None))?;
+                    kill_group(child_pid(child)?).map_err(|err| sys_err("kill_group", err, None))?;
                 }
             }
-            at += 1;
         }
         effects.clear();
         while let Some(finished) = pool.next_finished() {
@@ -687,14 +694,7 @@ pub fn run<'s, S: Suite>(
                 }
             })?;
         }
-        let mut kept = 0;
-        for at in 0..pipes.len() {
-            if pipes[at].report.is_some() || pipes[at].output.is_some() {
-                pipes.swap(kept, at);
-                kept += 1;
-            }
-        }
-        pipes.truncate(kept);
+        pipes.retain_mut(|pipe| pipe.report.is_some() || pipe.output.is_some());
         // bytes and exited can both request group kills. Dispatch those
         // before waitpid releases the leader's pid for reuse by another
         // process group, even if the clock or another callback fails.
@@ -702,7 +702,7 @@ pub fn run<'s, S: Suite>(
             for &effect in pending.iter() {
                 match effect {
                     Effect::Kill { child } => {
-                        kill_group(child.0 as pid_t).map_err(|err| sys_err("kill_group", err, None))?;
+                        kill_group(child_pid(child)?).map_err(|err| sys_err("kill_group", err, None))?;
                     }
                     Effect::Stacks { .. } | Effect::Fork { .. } => {
                         return Err(sys_err("unexpected effect while draining pipes", Errno::Inval, None));
@@ -715,8 +715,8 @@ pub fn run<'s, S: Suite>(
         flush_kills(&mut effects)?;
         // A callback's unrelated child belongs to its own waiter.
         let mut at = 0;
-        while at < children.len() {
-            let exited = match children[at].exited() {
+        while let Some(child) = children.as_mut_slice().get_mut(at) {
+            let exited = match child.exited() {
                 Ok(Some(exited)) => exited,
                 Ok(None) => {
                     at += 1;
@@ -733,9 +733,10 @@ pub fn run<'s, S: Suite>(
             };
             // A child can exit during the pipe drain, after both the poll
             // timestamp and its deadline. Give the pool the observation time.
-            pool.exited(ChildId(exited.pid as u32), status, read_clock(clock)?, &mut effects).map_err(DriverError::Pool)?;
+            let pid = u32::try_from(exited.pid).map_err(|_| sys_err("waitid pid", Errno::Overflow, None))?;
+            pool.exited(ChildId(pid), status, read_clock(clock)?, &mut effects).map_err(DriverError::Pool)?;
             flush_kills(&mut effects)?;
-            children[at].reap().map_err(|err| sys_err("waitpid", err, None))?;
+            child.reap().map_err(|err| sys_err("waitpid", err, None))?;
             drop(children.remove_swap(at));
         }
     }
@@ -772,7 +773,8 @@ fn fork_one<'s, S: Suite>(
             return Err(sys_err("setpgid", err, Some(row)));
         }
     }
-    Ok((Pipes { row, child: ChildId(pid as u32), report: Some(report), output: Some(output) }, unreaped))
+    let pid = u32::try_from(pid).map_err(|_| sys_err("fork pid", Errno::Overflow, Some(row)))?;
+    Ok((Pipes { row, child: ChildId(pid), report: Some(report), output: Some(output) }, unreaped))
 }
 
 // In a child.
@@ -874,11 +876,21 @@ struct Line {
     len: usize,
 }
 
+impl Line {
+    fn say(&self) {
+        if let Some(bytes) = self.bytes.get(..self.len) {
+            write_all(2, bytes);
+        }
+    }
+}
+
 impl fmt::Write for Line {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let take = text.len().min(self.bytes.len() - self.len);
-        self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
-        self.len += take;
+        let rest = self.bytes.get_mut(self.len..).ok_or(fmt::Error)?;
+        for (dst, byte) in rest.iter_mut().zip(text.bytes()) {
+            *dst = byte;
+            self.len += 1;
+        }
         Ok(())
     }
 }
@@ -887,7 +899,10 @@ fn write_all(fd: c_int, mut bytes: &[u8]) {
     let fd = Fd::new(fd);
     while !bytes.is_empty() {
         match io::write(fd, bytes) {
-            Ok(wrote) if wrote > 0 => bytes = &bytes[wrote..],
+            Ok(wrote) if wrote > 0 => {
+                let Some(rest) = bytes.get(wrote..) else { return };
+                bytes = rest;
+            }
             Err(Errno::Intr) => continue,
             Ok(_) | Err(_) => {
                 // The pipe's reader is gone (the zygote ended): nothing can hear this child.
@@ -901,7 +916,7 @@ fn write_all(fd: c_int, mut bytes: &[u8]) {
 fn setup_failed(row: u32, step: &Step<'_>, errno: i32) -> ! {
     let mut line = Line { bytes: [0; 256], len: 0 };
     let _ = writeln!(line, "blaze: test row {row}: could not make {}: errno {errno}", step.name());
-    write_all(2, &line.bytes[..line.len]);
+    line.say();
     // Ends this child at once: no atexit handler of the zygote's runs here.
     signal::exit_now(SETUP + step.index())
 }
@@ -930,8 +945,11 @@ fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report
             Step::Signals => signals(),
             Step::Descriptors => descriptors(report, output, alloc),
             Step::TempFolder { path } => {
-                temp_path = guard(c_text(path), alloc);
-                folder(path, alloc)
+                let Some(text) = c_text(path) else {
+                    setup_failed(row, &step, i32::from(Errno::Overflow.raw()));
+                };
+                temp_path = guard(text, alloc);
+                folder(temp_path.as_slice())
             }
             Step::Environment { vars, temp } => environment(vars, temp, alloc, &mut env_keep),
             Step::Sandbox { profile } => sandbox(profile, temp_path.as_slice(), alloc),
@@ -993,7 +1011,7 @@ fn write_report(running: &mut Running<'_, '_, '_>, ending: Ending<'_>) -> i32 {
         Err(error) => {
             let mut line = Line { bytes: [0; 256], len: 0 };
             let _ = writeln!(line, "blaze: test row {}: no report: {error}", ROW.load(Ordering::Relaxed));
-            write_all(2, &line.bytes[..line.len]);
+            line.say();
             SETUP + 7
         }
     }
@@ -1010,19 +1028,20 @@ fn write_stacks() {
     let mut count = 0;
     let bounds = sample::Bounds { low: low as u64, high: high as u64 };
     let mut fp = sys::frame_pointer() as u64;
-    while count < FRAMES_CAP && sample::frame_ret_address(fp, bounds).is_some() {
+    for frame in &mut frames {
+        if sample::frame_ret_address(fp, bounds).is_none() {
+            break;
+        }
         // A plausible frame pointer can still name unmapped or uninitialized
         // storage. Only consume a whole record copied by the kernel.
         let Some(record) = sample::read_word::<16>(fp) else { break };
-        let mut word = [0; 8];
-        word.copy_from_slice(&record[..8]);
-        let next = u64::from_ne_bytes(word);
-        word.copy_from_slice(&record[8..]);
-        let back = u64::from_ne_bytes(word);
+        let [next, back] = record.as_chunks::<8>().0 else { break };
+        let next = u64::from_ne_bytes(*next);
+        let back = u64::from_ne_bytes(*back);
         if back == 0 {
             break;
         }
-        frames[count] = back;
+        *frame = back;
         count += 1;
         if next <= fp {
             break;
@@ -1030,8 +1049,11 @@ fn write_stacks() {
         fp = next;
     }
     let mut message = [0u8; STACKS_CAP];
-    if let Ok(len) = wire::encode_stacks_into(ROW.load(Ordering::Relaxed), &frames[..count], &mut message) {
-        write_all(3, &message[..len]);
+    let Some(stack) = frames.get(..count) else { return };
+    if let Ok(len) = wire::encode_stacks_into(ROW.load(Ordering::Relaxed), stack, &mut message) {
+        if let Some(bytes) = message.get(..len) {
+            write_all(3, bytes);
+        }
     }
 }
 
@@ -1129,7 +1151,7 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
         if got >= room {
             return Some(i32::from(Errno::Overflow.raw()));
         }
-        for one in &list[..got] {
+        for one in list.iter().take(got) {
             if one.proc_fd > 3 {
                 // SAFETY: the single-threaded child owns each listed fd
                 // once. Signals have been reset, and ExitOnUnwind prevents
@@ -1146,21 +1168,19 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
 }
 
 /// A NUL-terminated copy of `text` in `alloc`.
-fn c_text(text: &str) -> cap::Vec<u8> using alloc: Alloc<'_> {
-    let mut out = cap::Vec::with_capacity(text.len() + 1);
+fn c_text(text: &str) -> Option<cap::Vec<u8>> using alloc: Alloc<'_> {
+    let size = text.len().checked_add(1).filter(|n| *n <= isize::MAX as usize)?;
+    let mut out = cap::Vec::with_capacity(size);
     out.extend_from_slice(text.as_bytes());
     out.push(0);
-    out
+    Some(out)
 }
 
-fn folder(path: &str, alloc: Alloc<'_>) -> Option<i32> {
-    with alloc = alloc {
-    let path = guard(c_text(path), alloc);
-    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(path.as_slice()) else {
+fn folder(path: &[u8]) -> Option<i32> {
+    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(path) else {
         return Some(i32::from(Errno::Inval.raw()));
     };
     proc::make_dir_mode(Path::new(cstr), 0o700).err().map(|err| i32::from(err.raw()))
-    }
 }
 
 fn environment<'a>(
@@ -1170,8 +1190,17 @@ fn environment<'a>(
     keep: &mut Option<Environment<'a>>,
 ) -> Option<i32> {
     with alloc = alloc {
-    let mut lines = Covariant::new(cap::Vec::with_capacity(vars.len() + 1), alloc);
-    let mut texts = guard(cap::Vec::with_capacity(vars.len() + 2), alloc);
+    // TMPDIR adds one line and the C pointer table has a trailing null.
+    let Some(slots) = vars.len().checked_add(2) else {
+        return Some(i32::from(Errno::Overflow.raw()));
+    };
+    if core::alloc::Layout::array::<Guarded<'a, cap::Vec<u8>>>(slots - 1).is_err()
+        || core::alloc::Layout::array::<*mut c_char>(slots).is_err()
+    {
+        return Some(i32::from(Errno::Overflow.raw()));
+    }
+    let mut lines = Covariant::new(cap::Vec::with_capacity(slots - 1), alloc);
+    let mut texts = guard(cap::Vec::with_capacity(slots), alloc);
     for (name, value) in vars.iter().copied().chain([("TMPDIR", temp)]) {
         let size = name.len().checked_add(value.len()).and_then(|n| n.checked_add(2));
         let Some(size) = size.filter(|n| *n <= isize::MAX as usize) else {
@@ -1210,7 +1239,10 @@ fn sandbox(profile: &str, temp: &[u8], alloc: Alloc<'_>) -> Option<i32> {
     {
         with alloc = alloc {
         let _ = temp;
-        let text = guard(c_text(profile), alloc);
+        let Some(text) = c_text(profile) else {
+            return Some(i32::from(Errno::Overflow.raw()));
+        };
+        let text = guard(text, alloc);
         let Ok(c_profile) = core::ffi::CStr::from_bytes_with_nul(text.as_slice()) else {
             return Some(i32::from(Errno::Inval.raw()));
         };
@@ -1221,7 +1253,7 @@ fn sandbox(profile: &str, temp: &[u8], alloc: Alloc<'_>) -> Option<i32> {
             // Seatbelt supplies a diagnostic, not a POSIX errno.
             let mut line = Line { bytes: [0; 256], len: 0 };
             let _ = write!(line, "blaze: test row {}: Seatbelt refused the sandbox profile", ROW.load(Ordering::Relaxed));
-            write_all(2, &line.bytes[..line.len]);
+            line.say();
             if !refused.said.is_empty() {
                 write_all(2, b": ");
                 write_all(2, refused.said);

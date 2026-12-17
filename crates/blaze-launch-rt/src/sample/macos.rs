@@ -80,7 +80,7 @@ pub(crate) fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
     // source address and copies at most N bytes into the exclusive local
     // array. Both it and the aligned size output live until the trap returns.
     let status = unsafe {
-        mach_vm_read_overwrite(mach_task_self(), at, N as u64, word.as_mut_ptr() as u64, &mut copied)
+        mach_vm_read_overwrite(mach_task_self(), at, N as u64, word.as_mut_ptr().expose_provenance() as u64, &mut copied)
     };
     (status == KERN_SUCCESS && copied == N as u64).then_some(word)
 }
@@ -141,7 +141,7 @@ fn current_port(thread: u32) -> Result<Port, SampleError> {
     // control pass takes ownership of the returned user reference.
     let port = unsafe { mach_thread_self() };
     if port == 0 || port == Port::MAX {
-        return Err(SampleError::Kernel { call: "mach_thread_self", code: port as i32, thread });
+        return Err(SampleError::Kernel { call: "mach_thread_self", code: port.cast_signed(), thread });
     }
     Ok(port)
 }
@@ -174,7 +174,7 @@ impl<A: Allocator> Threads<A> {
         let Some((at, slot)) = super::claim_slot(&self.slots, &self.cursor, |slot| {
             slot.phase.compare_exchange(FREE, WRITING, Ordering::Acquire, Ordering::Relaxed).is_ok()
         }) else {
-            return Err(SampleError::Full { capacity: self.slots.len() as u32 });
+            return Err(self.slots.full());
         };
         let port = current_port(index).inspect_err(|_| slot.phase.store(FREE, Ordering::Release))?;
         slot.port.store(port, Ordering::Relaxed);
@@ -412,7 +412,7 @@ fn sample_one<R: Allocator>(
         return Ok(Sampled::Taken);
     }
     if got == KERN_SUCCESS {
-        return Err(SampleError::Kernel { call: "thread_get_state word count", code: count as i32, thread });
+        return Err(SampleError::Kernel { call: "thread_get_state word count", code: count.cast_signed(), thread });
     }
     if gone(got) {
         return Ok(Sampled::Ended);

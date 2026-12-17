@@ -158,7 +158,7 @@ impl<const N: usize> Table<N> {
     /// Linear in the rows: it runs once, on the way to a stop.
     pub fn which(&self, address: usize) -> Option<Retired> {
         let published = self.published.load(Ordering::Acquire);
-        self.rows[..published].iter().map(Row::load).find(|it| it.holds(address))
+        self.rows.iter().take(published).map(Row::load).find(|it| it.holds(address))
     }
 
     /// How many ranges are retired.
@@ -192,7 +192,7 @@ impl<const N: usize> Appender<'_, N> {
         }
         // Only this appender stores `published`, so a relaxed load reads its own last store.
         let n = self.table.published.load(Ordering::Relaxed);
-        let earlier = self.table.rows[..n].iter().map(Row::load).find(|it| {
+        let earlier = self.table.rows.iter().take(n).map(Row::load).find(|it| {
             it.start < range.end() && range.start < it.end()
         });
         if let Some(earlier) = earlier {
@@ -282,25 +282,25 @@ impl Cursor<'_> {
 
     fn decimal(&mut self, mut n: u64) {
         let mut digits = [0u8; 20];
-        let mut first = digits.len();
-        loop {
-            first -= 1;
-            digits[first] = b'0' + (n % 10) as u8;
+        let mut count = 0;
+        for digit in digits.iter_mut().rev() {
+            *digit = b'0' + (n % 10) as u8;
+            count += 1;
             n /= 10;
             if n == 0 {
                 break;
             }
         }
-        self.bytes(&digits[first..]);
+        let (_, used) = digits.split_at(digits.len() - count);
+        self.bytes(used);
     }
 
     /// `0x` and every nibble of the address, so the line has one width for every address.
     fn hex(&mut self, n: usize) {
         const NIBBLES: usize = 2 * size_of::<usize>();
-        let mut text = [0u8; 2 + NIBBLES];
-        text[0] = b'0';
-        text[1] = b'x';
-        for (i, to) in text[2..].iter_mut().enumerate() {
+        self.bytes(b"0x");
+        let mut text = [0u8; NIBBLES];
+        for (i, to) in text.iter_mut().enumerate() {
             let nibble = (n >> (4 * (NIBBLES - 1 - i))) & 0xf;
             *to = blaze_hex::digit(nibble as u8);
         }

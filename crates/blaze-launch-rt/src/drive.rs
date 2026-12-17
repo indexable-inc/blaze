@@ -235,30 +235,29 @@ impl core::error::Error for EditError {}
 
 /// A registration can still read slot words after the embedded driver shuts down.
 /// Keep both views mapped until the last owner of the table goes away.
-pub(crate) struct DeferredCode(Option<Code>);
+pub(crate) struct DeferredCode(blaze_own::LinearGuard<Code, fn(Code)>);
 
 impl DeferredCode {
-    /// Keep both views under rollback until construction succeeds.
-    pub(crate) fn unpublished(len: usize, data: usize) -> Result<Self, crate::sys::SysError> {
-        Code::map_with_data(len, data).map(|code| Self(Some(code)))
-    }
-
-    pub(crate) fn code(&mut self) -> &mut Code {
-        self.0.as_mut().expect("publish consumes the mapping guard")
-    }
-
-    pub(crate) fn publish(mut self) -> Code {
-        self.0.take().expect("publish consumes the mapping guard")
-    }
-}
-
-impl Drop for DeferredCode {
-    fn drop(&mut self) {
-        if let Some(code) = self.0.take() {
+    fn retiring(code: Code) -> Self {
+        fn release(code: Code) {
             // SAFETY: either construction failed before publication or
             // Driver::release required quiescence and Shared has no readers.
             unsafe { code.release() };
         }
+        Self(blaze_own::LinearGuard::new(code, release))
+    }
+
+    /// Keep both views under rollback until construction succeeds.
+    pub(crate) fn unpublished(len: usize, data: usize) -> Result<Self, crate::sys::SysError> {
+        Code::map_with_data(len, data).map(Self::retiring)
+    }
+
+    pub(crate) fn code(&mut self) -> &mut Code {
+        &mut self.0
+    }
+
+    pub(crate) fn publish(self) -> Code {
+        blaze_own::LinearGuard::dismiss(self.0)
     }
 }
 
@@ -401,7 +400,7 @@ impl Driver {
         // The stubs hand this pointer to `table::resolve` for as long as the mapping is live:
         // one count of the `Arc` is held until explicit shutdown after guest execution ends.
         let context = Arc::as_ptr(&shared).expose_provenance() as u64;
-        let entry = arch::resolver as usize as u64;
+        let entry = (arch::resolver as *const ()).expose_provenance() as u64;
         code.write(layout.stubs, &arch::stub_head(context, entry))?;
         let stub_context = ManuallyDrop::new(Arc::clone(&shared));
         Ok(Driver {
@@ -440,10 +439,12 @@ impl Driver {
     /// atomic gate edit transitions cleanly from `body_addr` to the newly compiled body.
     pub(crate) fn set_initial_target(&mut self, slot: Slot, body_addr: usize) {
         let idx = slot.0 as usize;
-        if self.initial_targets.len() <= idx {
-            self.initial_targets.resize(idx + 1, None);
+        if let Some(entry) = self.initial_targets.get_mut(idx) {
+            *entry = Some(body_addr);
+        } else {
+            self.initial_targets.resize(idx, None);
+            self.initial_targets.push(Some(body_addr));
         }
-        self.initial_targets[idx] = Some(body_addr);
     }
 
     /// Reclaims the stub reference and retires the mapping with the last table reader.
@@ -454,9 +455,9 @@ impl Driver {
     /// continue accessing slot words, and they cannot execute the returned addresses.
     pub(crate) unsafe fn release(self) {
         let Driver { code, stub_context, shared, .. } = self;
-        let mut deferred = shared.deferred_code.lock().expect("driver owns the only teardown");
-        assert!(deferred.is_none(), "driver released twice");
-        *deferred = Some(DeferredCode(Some(code)));
+        // Only this consuming method can write the deferred mapping.
+        let mut deferred = shared.deferred_code.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *deferred = Some(DeferredCode::retiring(code));
         drop(deferred);
         drop(ManuallyDrop::into_inner(stub_context));
     }
@@ -700,11 +701,11 @@ impl Driver {
         let words = self.code.base() as u64;
         let thunks = (self.code.base() + self.thunks) as u64;
         let slots = self.core.declared();
-        for index in 0..self.out.len() {
-            match self.out[index] {
+        for &write in self.out.iter() {
+            match write {
                 Write::Place { bind, range } => {
                     let bind = binds.get(bind as usize)
-                        .ok_or(Error::Write { during: "stage", write: self.out[index] })?;
+                        .ok_or(Error::Write { during: "stage", write })?;
                     let slot = bind.slot;
                     let place = Place { at: base + range.at, words, thunks, slots };
                     self.scratch.clear();
@@ -729,7 +730,7 @@ impl Driver {
                 Write::GateEntry { gate, entry, old, new } => {
                     let offset = gate.at + GATE_HEAD + u64::from(entry) * GATE_ENTRY;
                     let slot = binds.get(entry as usize)
-                        .ok_or(Error::Write { during: "stage", write: self.out[index] })?.slot;
+                        .ok_or(Error::Write { during: "stage", write })?.slot;
                     let old = self.address(slot, old) as u64;
                     let code = arch::gate_entry(base + offset, base + gate.at, old, base + new.at)
                         .map_err(Error::Reach)?;
@@ -752,13 +753,13 @@ impl Driver {
     /// Carries out the writes of a `declare`, a `commit`, an `abort` or a `collect`, in the
     /// order given: the stores a running thread can see, and what is freed.
     fn switch(&mut self, during: &'static str, records: &mut dyn Records) -> Result<(), Error> {
-        for index in 0..self.out.len() {
-            match self.out[index] {
+        for &write in self.out.iter() {
+            match write {
                 // The word is 8 bytes times the slot into the mapping; a slot past the table
                 // is past the words, which `store` cannot tell from the stubs after them.
                 Write::Slot { slot, to } => {
                     if self.shared.word(slot).is_none() {
-                        return Err(Error::Write { during, write: self.out[index] });
+                        return Err(Error::Write { during, write });
                     }
                     let address = self.address(slot, to) as u64;
                     self.code.store(slot.0 as usize * 8, address)?;

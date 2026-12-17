@@ -17,6 +17,7 @@
 //!   exact length, and full BLAKE3 digest of the opened descriptor before `dlopen`.
 
 use core::fmt;
+use std::io::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_launch::bundle_archive::{
@@ -171,12 +172,14 @@ pub fn verify_native_entry<'a>(
     Ok(VerifiedNative { entry, check })
 }
 
-fn trim_slashes(raw: &[u8]) -> &[u8] {
-    let mut end = raw.len();
-    while end > 1 && raw[end - 1] == b'/' {
-        end -= 1;
+fn trim_slashes(mut raw: &[u8]) -> &[u8] {
+    while let Some(rest) = raw.strip_suffix(b"/") {
+        if rest.is_empty() {
+            break;
+        }
+        raw = rest;
     }
-    &raw[..end]
+    raw
 }
 
 fn has_dotdot_segment(path: &[u8]) -> bool {
@@ -204,7 +207,7 @@ pub fn resolve_cache_root(
         if end > max_root_len {
             return Err(BundleNativeError::PathTooLong);
         }
-        out[*len..end].copy_from_slice(part);
+        out.get_mut(*len..end).ok_or(BundleNativeError::PathTooLong)?.copy_from_slice(part);
         *len = end;
         Ok(())
     };
@@ -242,28 +245,12 @@ pub fn resolve_cache_root(
         }
         push(out, &mut len, b"blaze-bundle-native-")?;
         let mut digits = [0u8; 20];
-        let n = format_u64(u64::from(uid), &mut digits);
-        push(out, &mut len, &digits[..n])?;
+        let mut dst = digits.as_mut_slice();
+        write!(dst, "{uid}").map_err(|_| BundleNativeError::PathTooLong)?;
+        let n = 20 - dst.len();
+        push(out, &mut len, digits.get(..n).ok_or(BundleNativeError::PathTooLong)?)?;
     }
     Ok(len)
-}
-
-fn format_u64(mut value: u64, out: &mut [u8; 20]) -> usize {
-    if value == 0 {
-        out[0] = b'0';
-        return 1;
-    }
-    let mut rev = [0u8; 20];
-    let mut n = 0usize;
-    while value > 0 {
-        rev[n] = b'0' + (value % 10) as u8;
-        value /= 10;
-        n += 1;
-    }
-    for i in 0..n {
-        out[i] = rev[n - 1 - i];
-    }
-    n
 }
 
 fn write_all(fd: Fd, mut bytes: &[u8]) -> Result<(), BundleNativeError> {
@@ -275,7 +262,10 @@ fn write_all(fd: Fd, mut bytes: &[u8]) -> Result<(), BundleNativeError> {
                     errno: i32::from(Errno::Inval.raw()),
                 });
             }
-            Ok(n) => bytes = &bytes[n..],
+            Ok(n) => bytes = bytes.get(n..).ok_or(BundleNativeError::Io {
+                op: "write native library byte count",
+                errno: i32::from(Errno::Io.raw()),
+            })?,
             Err(Errno::Intr) => continue,
             Err(err) => {
                 return Err(BundleNativeError::Io {
@@ -337,9 +327,10 @@ fn ensure_cache_root_dir(cache_root: &[u8]) -> Result<OwnedFd, BundleNativeError
     }
     let mut prefix = [0u8; PATH_MOST];
     // Create ancestor directories up to (and including) `cache_root`.
-    for i in 1..cache_root.len() {
-        if cache_root[i] == b'/' {
-            let p = Path::in_buffer(&cache_root[..i], &mut prefix)
+    for (i, &byte) in cache_root.iter().enumerate().skip(1) {
+        if byte == b'/' {
+            let ancestor = cache_root.get(..i).ok_or(BundleNativeError::PathTooLong)?;
+            let p = Path::in_buffer(ancestor, &mut prefix)
                 .map_err(|_| BundleNativeError::PathTooLong)?;
             match make_dir_mode(p, MODE_PRIVATE_DIR) {
                 Ok(()) | Err(Errno::Exist | Errno::IsDir | Errno::Acces | Errno::Perm) => {}
@@ -384,8 +375,12 @@ fn verify_existing_cached_file(
                 match read(fd, &mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        hasher.update(&buf[..n]);
-                        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                        let chunk = buf.get(..n).ok_or(BundleNativeError::CacheCorrupt { index })?;
+                        total += u64::try_from(n).map_err(|_| BundleNativeError::CacheCorrupt { index })?;
+                        if total > expected_size {
+                            return Err(BundleNativeError::CacheCorrupt { index });
+                        }
+                        hasher.update(chunk);
                     }
                     Err(Errno::Intr) => continue,
                     Err(err) => {
@@ -427,12 +422,10 @@ pub fn materialize_verified_to_cache(
     if final_len >= PATH_MOST {
         return Err(BundleNativeError::PathTooLong);
     }
-    out_path[..cache_root.len()].copy_from_slice(cache_root);
-    out_path[cache_root.len()] = b'/';
-    out_path[cache_root.len() + 1..cache_root.len() + 65].copy_from_slice(&digest_hex);
-    out_path[cache_root.len() + 65] = b'/';
-    out_path[cache_root.len() + 66..final_len].copy_from_slice(name_bytes);
-    out_path[final_len] = 0;
+    let mut dst = out_path.as_mut_slice();
+    for part in [cache_root, b"/", &digest_hex, b"/", name_bytes, b"\0"] {
+        dst.write_all(part).map_err(|_| BundleNativeError::PathTooLong)?;
+    }
 
     let root_dir = ensure_cache_root_dir(cache_root)?;
     let slot_dir = open_verified_private_dir(root_dir.fd(), &digest_hex)?;
@@ -470,24 +463,14 @@ pub fn materialize_verified_to_cache(
 
     // First unpack: write to a unique temp file in `slot_dir`, tighten mode to `0500`, and
     // publish atomically via exclusive rename so an already-dlopen'd vnode is never replaced.
-    let pid = u64::try_from(getpid()).unwrap_or(0);
+    let pid = getpid();
     let seq = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = [0u8; 64];
-    let mut tmp_len = 0usize;
-    tmp_name[..5].copy_from_slice(b".tmp.");
-    tmp_len += 5;
-    let mut digits = [0u8; 20];
-    let pid_n = format_u64(pid, &mut digits);
-    tmp_name[tmp_len..tmp_len + pid_n].copy_from_slice(&digits[..pid_n]);
-    tmp_len += pid_n;
-    tmp_name[tmp_len] = b'.';
-    tmp_len += 1;
-    let seq_n = format_u64(seq, &mut digits);
-    tmp_name[tmp_len..tmp_len + seq_n].copy_from_slice(&digits[..seq_n]);
-    tmp_len += seq_n;
-
+    let mut dst = tmp_name.as_mut_slice();
+    write!(dst, ".tmp.{pid}.{seq}").map_err(|_| BundleNativeError::PathTooLong)?;
+    let tmp_len = 64 - dst.len();
     let mut tmp_buf = [0u8; 128];
-    let tmp_path = Path::in_buffer(&tmp_name[..tmp_len], &mut tmp_buf)
+    let tmp_path = Path::in_buffer(tmp_name.get(..tmp_len).ok_or(BundleNativeError::PathTooLong)?, &mut tmp_buf)
         .map_err(|_| BundleNativeError::PathTooLong)?;
 
     let create_flags = OpenFlags::WRITE
@@ -613,13 +596,10 @@ fn try_materialize_memfd(
     }
     // Verify `/proc/self/fd/<fd>` is mounted and visible before handing off to `dlopen`.
     let mut proc_buf = [0u8; 48];
-    const PREFIX: &[u8] = b"/proc/self/fd/";
-    proc_buf[..PREFIX.len()].copy_from_slice(PREFIX);
-    let mut digits = [0u8; 20];
-    let n = format_u64(u64::try_from(fd.fd().raw()).unwrap_or(0), &mut digits);
-    proc_buf[PREFIX.len()..PREFIX.len() + n].copy_from_slice(&digits[..n]);
+    let path = crate::native_lib::format_proc_fd_path(fd.fd().raw(), &mut proc_buf)
+        .ok_or(BundleNativeError::PathTooLong)?;
     let mut cbuf = [0u8; 64];
-    let proc_path = Path::in_buffer(&proc_buf[..PREFIX.len() + n], &mut cbuf)
+    let proc_path = Path::in_buffer(path, &mut cbuf)
         .map_err(|_| BundleNativeError::PathTooLong)?;
     if stat_at(CWD, proc_path, 0).is_err() {
         return Ok(None);
@@ -709,20 +689,22 @@ pub fn load_bundle_natives(
         };
         let mut file_path = [0u8; PATH_MOST];
         let (path_len, _) = materialize_verified_to_cache(
-            &cache_root_buf[..root_len],
+            cache_root_buf.get(..root_len).ok_or(RunModeError::BundleNative(BundleNativeError::PathTooLong))?,
             verified,
             &mut file_path,
         )
         .map_err(RunModeError::BundleNative)?;
 
+        let path = file_path.get(..path_len)
+            .ok_or(RunModeError::BundleNative(BundleNativeError::PathTooLong))?;
         match entry.kind() {
             NativeArtifactKind::Bnl2Dylib => {
-                natives.open_path(&file_path[..path_len], record)?;
+                natives.open_path(path, record)?;
                 primary_index = Some(index);
                 primary_record = Some(record);
             }
             NativeArtifactKind::DynamicLib => {
-                natives.open_auxiliary_path(&file_path[..path_len], record)?;
+                natives.open_auxiliary_path(path, record)?;
             }
             NativeArtifactKind::StaticArchive => {
                 return Err(RunModeError::BundleNative(BundleNativeError::UnlinkedStaticArchive { index }));

@@ -28,8 +28,7 @@
 
 use core::fmt;
 
-use blaze_hash::hash_map::Entry;
-use blaze_hash::{FixedState, Map, MapOpts, OrderSet, OrderSetOpts};
+use blaze_hash::{FixedState, OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith, LinearGuard, VecDeque};
 
@@ -184,6 +183,7 @@ pub enum JitSchedError {
 
 impl fmt::Display for JitSchedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let prefix = |Symbol([hi, lo, ..])| u16::from_be_bytes([hi, lo]);
         match *self {
             JitSchedError::ZeroCompileWorkers => {
                 write!(f, "JitScheduler requires at least 1 Tier-0 compile worker")
@@ -196,14 +196,12 @@ impl fmt::Display for JitSchedError {
             }
             JitSchedError::CompileWorkerMismatch { worker, assigned, reported } => write!(
                 f,
-                "compile worker {} reported completion for run {} ({:02x}{:02x}..) while assigned run {} ({:02x}{:02x}..)",
+                "compile worker {} reported completion for run {} ({:04x}..) while assigned run {} ({:04x}..)",
                 worker.0,
                 reported.run.0,
-                reported.symbol.0[0],
-                reported.symbol.0[1],
+                prefix(reported.symbol),
                 assigned.run.0,
-                assigned.symbol.0[0],
-                assigned.symbol.0[1],
+                prefix(assigned.symbol),
             ),
             JitSchedError::InvalidTierUpWorker { worker, count } => {
                 write!(f, "tier-up worker {} is out of range (count {count})", worker.0)
@@ -213,14 +211,12 @@ impl fmt::Display for JitSchedError {
             }
             JitSchedError::TierUpWorkerMismatch { worker, assigned, reported } => write!(
                 f,
-                "tier-up worker {} reported completion for run {} ({:02x}{:02x}..) while assigned run {} ({:02x}{:02x}..)",
+                "tier-up worker {} reported completion for run {} ({:04x}..) while assigned run {} ({:04x}..)",
                 worker.0,
                 reported.run.0,
-                reported.symbol.0[0],
-                reported.symbol.0[1],
+                prefix(reported.symbol),
                 assigned.run.0,
-                assigned.symbol.0[0],
-                assigned.symbol.0[1],
+                prefix(assigned.symbol),
             ),
         }
     }
@@ -541,19 +537,20 @@ pub struct JitScheduler<'a> {
     alloc: Alloc<'a>,
     compile_idle: GuardedVec<'a, JitWorkerId>,
     compile_busy: GuardedVec<'a, Option<JobKey>>,
-    jobs: Map<JobKey, CompileJobState<'a>, FixedState, Alloc<'a>>,
+    // Tick and shutdown emit effects in dense row order, independent of hash buckets.
+    jobs: OrderMap<JobKey, CompileJobState<'a>, FixedState, Alloc<'a>>,
     demand_queue: VecDeque<JobKey, Alloc<'a>>,
     spec_queue: GuardedVec<'a, JobKey>,
-    blocked: Map<JobKey, BlockedDemand<'a>, FixedState, Alloc<'a>>,
+    blocked: OrderMap<JobKey, BlockedDemand<'a>, FixedState, Alloc<'a>>,
     busy_demand_count: usize,
     busy_spec_count: usize,
     tier_up_idle: GuardedVec<'a, TierUpWorkerId>,
     tier_up_busy: GuardedVec<'a, Option<JobKey>>,
-    tier_up_jobs: Map<JobKey, TierUpEntry, FixedState, Alloc<'a>>,
+    tier_up_jobs: OrderMap<JobKey, TierUpEntry, FixedState, Alloc<'a>>,
     tier_up_queue: GuardedVec<'a, JobKey>,
     tier_up_inflight: usize,
-    osr_urgency: Map<JobKey, u8, FixedState, Alloc<'a>>,
-    osr_jobs: Map<OsrJobKey, OsrJobEntry, FixedState, Alloc<'a>>,
+    osr_urgency: OrderMap<JobKey, u8, FixedState, Alloc<'a>>,
+    osr_jobs: OrderMap<OsrJobKey, OsrJobEntry, FixedState, Alloc<'a>>,
     osr_deferred: GuardedVec<'a, DeferredOsr>,
     osr_inflight: usize,
     next_seq: u64,
@@ -623,19 +620,19 @@ impl<'a> JitScheduler<'a> {
             alloc,
             compile_idle,
             compile_busy,
-            jobs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            jobs: OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: None }),
             demand_queue: VecDeque::new_in(alloc),
             spec_queue: GuardedVec::new(),
-            blocked: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            blocked: OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: None }),
             busy_demand_count: 0,
             busy_spec_count: 0,
             tier_up_idle,
             tier_up_busy,
-            tier_up_jobs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            tier_up_jobs: OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: None }),
             tier_up_queue: GuardedVec::new(),
             tier_up_inflight: 0,
-            osr_urgency: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            osr_jobs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            osr_urgency: OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: None }),
+            osr_jobs: OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: None }),
             osr_deferred: GuardedVec::new(),
             osr_inflight: 0,
             next_seq: 0,
@@ -835,7 +832,7 @@ impl<'a> JitScheduler<'a> {
 
     fn wake_resumed(&mut self, run: RunId, symbol: Symbol, out: &mut impl Extend<JitEffect>) {
         let key = JobKey { run, symbol };
-        if let Some(blk) = self.blocked.remove(&key) {
+        if let Some(blk) = self.blocked.swap_remove(&key) {
             for waiter in blk.waiters.iter().copied() {
                 out.extend([JitEffect::WakeWaiter { run, symbol, waiter }]);
             }
@@ -852,7 +849,7 @@ impl<'a> JitScheduler<'a> {
         out: &mut impl Extend<JitEffect>,
     ) {
         let key = JobKey { run, symbol };
-        if let Some(blk) = self.blocked.remove(&key) {
+        if let Some(blk) = self.blocked.swap_remove(&key) {
             for waiter in blk.waiters.iter().copied() {
                 out.extend([JitEffect::FailDemand { run, symbol, waiter, why }]);
             }
@@ -890,7 +887,7 @@ impl<'a> JitScheduler<'a> {
         out: &mut impl Extend<JitEffect>,
     ) {
         let key = JobKey { run, symbol };
-        let Some(blk) = self.blocked.remove(&key) else {
+        let Some(blk) = self.blocked.swap_remove(&key) else {
             return;
         };
         if let Some(job) = self.jobs.get_mut(&key) {
@@ -1041,7 +1038,7 @@ impl<'a> JitScheduler<'a> {
                 if let Some(job) = self.jobs.get_mut(&old).filter(|job| job.status == CompileStatus::Queued) {
                     job.dependents.shift_remove(&symbol_key);
                     if job.dependents.is_empty() && job.waiters.is_empty() {
-                        self.jobs.remove(&old);
+                        self.jobs.swap_remove(&old);
                         self.demand_queue.retain(|key| *key != old);
                         out.extend([JitEffect::AbandonQueued { run: old.run, symbol: old.symbol }]);
                     }
@@ -1143,7 +1140,7 @@ impl<'a> JitScheduler<'a> {
             }
             if let Some(idx) = worst_idx.filter(|_| weight > worst_score.0) {
                 let evicted = self.spec_queue.remove_swap(idx);
-                self.jobs.remove(&evicted);
+                self.jobs.swap_remove(&evicted);
                 out.extend([JitEffect::EvictSpeculative { run: evicted.run, symbol: evicted.symbol }]);
             } else {
                 out.extend([JitEffect::EvictSpeculative { run: key.run, symbol: key.symbol }]);
@@ -1219,8 +1216,13 @@ impl<'a> JitScheduler<'a> {
                 break;
             };
             if let Some(job) = self.jobs.get_mut(&key) {
+                let Some(busy) = self.compile_busy.get_mut(worker.0 as usize) else {
+                    self.compile_idle.push(worker);
+                    self.demand_queue.push_front(key);
+                    break;
+                };
                 job.status = CompileStatus::Running { worker, started_at: self.last_now };
-                self.compile_busy[worker.0 as usize] = Some(key);
+                *busy = Some(key);
                 self.busy_demand_count += 1;
                 out.extend([JitEffect::DispatchCompile {
                     worker,
@@ -1271,8 +1273,13 @@ impl<'a> JitScheduler<'a> {
                 break;
             };
             if let Some(job) = self.jobs.get_mut(&key) {
+                let Some(busy) = self.compile_busy.get_mut(worker.0 as usize) else {
+                    self.compile_idle.push(worker);
+                    self.spec_queue.push(key);
+                    break;
+                };
                 job.status = CompileStatus::Running { worker, started_at: self.last_now };
-                self.compile_busy[worker.0 as usize] = Some(key);
+                *busy = Some(key);
                 self.busy_spec_count += 1;
                 out.extend([JitEffect::DispatchCompile {
                     worker,
@@ -1306,7 +1313,7 @@ impl<'a> JitScheduler<'a> {
         self.compile_idle.push(worker);
 
         let completed_key = assigned;
-        if let Some(job) = self.jobs.remove(&completed_key) {
+        if let Some(job) = self.jobs.swap_remove(&completed_key) {
             match job.class {
                 JobClass::Demand => self.busy_demand_count = self.busy_demand_count.saturating_sub(1),
                 JobClass::Speculative => self.busy_spec_count = self.busy_spec_count.saturating_sub(1),
@@ -1359,9 +1366,11 @@ impl<'a> JitScheduler<'a> {
                 }
                 for dep_key in job.dependents.iter().copied() {
                     // A timed-out demand can be replaced while its old dependency still runs.
-                    let Entry::Occupied(entry) = self.blocked.entry(dep_key) else { continue };
-                    if entry.get().waiting_on == Some(completed_key) {
-                        let blk = entry.remove();
+                    let Some((index, _, entry)) = self.blocked.get_full(&dep_key) else { continue };
+                    if entry.waiting_on != Some(completed_key) {
+                        continue;
+                    }
+                    if let Some((_, blk)) = self.blocked.swap_remove_index(index) {
                         for waiter in blk.waiters.iter().copied() {
                             out.extend([JitEffect::FailDemand {
                                 run: dep_key.run,
@@ -1492,8 +1501,13 @@ impl<'a> JitScheduler<'a> {
                 break;
             };
             if let Some(entry) = self.tier_up_jobs.get_mut(&key) {
+                let Some(busy) = self.tier_up_busy.get_mut(worker.0 as usize) else {
+                    self.tier_up_idle.push(worker);
+                    self.tier_up_queue.push(key);
+                    break;
+                };
                 entry.status = TierUpStatus::Running(worker);
-                self.tier_up_busy[worker.0 as usize] = Some(key);
+                *busy = Some(key);
                 out.extend([JitEffect::DispatchTierUp {
                     worker,
                     run: key.run,
@@ -1532,7 +1546,7 @@ impl<'a> JitScheduler<'a> {
             .get(&assigned)
             .is_some_and(|entry| matches!(entry.status, TierUpStatus::Closing(_)));
         if is_closing {
-            self.tier_up_jobs.remove(&assigned);
+            self.tier_up_jobs.swap_remove(&assigned);
             self.tier_up_inflight = self.tier_up_inflight.saturating_sub(1);
         } else if let Some(entry) = self.tier_up_jobs.get_mut(&assigned) {
             if ok {
@@ -1585,7 +1599,7 @@ impl<'a> JitScheduler<'a> {
         // loops (`loop_depth == 0`) trigger immediately (`1 > 0`) while inner loops
         // (`loop_depth >= 1`) defer. A repeat request for an already-deferred loop escalates
         // urgency by +1 (clamped to `OSR_URGENCY_MAX`).
-        let existing_deferred = self.osr_deferred.iter().position(|d| d.key == osr_key);
+        let existing_deferred = self.osr_deferred.iter_mut().find(|d| d.key == osr_key);
         let urgency = match self.osr_urgency.get_mut(&job_key) {
             Some(u) => {
                 if existing_deferred.is_some() && *u < OSR_URGENCY_MAX {
@@ -1599,10 +1613,9 @@ impl<'a> JitScheduler<'a> {
             }
         };
 
-        if let Some(pos) = existing_deferred {
+        if let Some(entry) = existing_deferred {
             // A repeat can unlock several depths at saturation. Keep it in the
             // queue so all newly eligible loops dispatch outermost-first.
-            let entry = &mut self.osr_deferred[pos];
             entry.slot = slot;
             entry.loop_depth = entry.loop_depth.min(loop_depth);
             self.dispatch_eligible_osr_for(job_key, out);
@@ -1710,9 +1723,7 @@ impl<'a> JitScheduler<'a> {
                 continue;
             }
             let started_at = job.status.started_at();
-            let mut keep = 0usize;
-            for i in 0..job.waiters.len() {
-                let w = job.waiters[i];
+            job.waiters.retain(|&w| {
                 let (dl, effective_bound) = waiter_deadline(started_at, w.asked_at, bound);
                 if now.0 >= dl.0 {
                     out.extend([JitEffect::FailDemand {
@@ -1721,12 +1732,9 @@ impl<'a> JitScheduler<'a> {
                         waiter: w,
                         why: DemandFailWhy::Overran { bound: effective_bound },
                     }]);
-                } else {
-                    job.waiters[keep] = w;
-                    keep += 1;
                 }
-            }
-            job.waiters.truncate(keep);
+                now.0 < dl.0
+            });
             if job.class == JobClass::Demand
                 && job.status == CompileStatus::Queued
                 && job.waiters.is_empty()
@@ -1737,7 +1745,7 @@ impl<'a> JitScheduler<'a> {
         }
 
         for key in keys.as_slice().iter().copied() {
-            self.jobs.remove(&key);
+            self.jobs.swap_remove(&key);
             out.extend([JitEffect::AbandonQueued { run: key.run, symbol: key.symbol }]);
         }
 
@@ -1752,9 +1760,7 @@ impl<'a> JitScheduler<'a> {
                 .waiting_on
                 .and_then(|dep| self.jobs.get(&dep))
                 .and_then(|dep_job| dep_job.status.started_at());
-            let mut keep = 0usize;
-            for i in 0..blk.waiters.len() {
-                let w = blk.waiters[i];
+            blk.waiters.retain(|&w| {
                 let (dl, effective_bound) = waiter_deadline(dep_started, w.asked_at, bound);
                 if now.0 >= dl.0 {
                     out.extend([JitEffect::FailDemand {
@@ -1763,18 +1769,15 @@ impl<'a> JitScheduler<'a> {
                         waiter: w,
                         why: DemandFailWhy::Overran { bound: effective_bound },
                     }]);
-                } else {
-                    blk.waiters[keep] = w;
-                    keep += 1;
                 }
-            }
-            blk.waiters.truncate(keep);
+                now.0 < dl.0
+            });
             if blk.waiters.is_empty() {
                 keys.push(key);
             }
         }
         for key in keys.as_slice().iter().copied() {
-            self.blocked.remove(&key);
+            self.blocked.swap_remove(&key);
         }
 
         // A queued dependency can have no direct waiters. Drop its stale edges
@@ -1789,7 +1792,7 @@ impl<'a> JitScheduler<'a> {
                 };
                 job.dependents.retain(|symbol| blocked.get(symbol).is_some_and(|blk| blk.waiting_on == Some(*key)));
                 if job.waiters.is_empty() && job.dependents.is_empty() {
-                    jobs.remove(key);
+                    jobs.swap_remove(key);
                     out.extend([JitEffect::AbandonQueued { run: key.run, symbol: key.symbol }]);
                     return false;
                 }
@@ -1802,20 +1805,15 @@ impl<'a> JitScheduler<'a> {
 
     fn on_run_ended(&mut self, run: RunId, out: &mut impl Extend<JitEffect>) using alloc: Alloc<'_> {
         // Evict queued speculative jobs for `run`.
-        let mut keep_spec = 0usize;
         let mut keys = LinearGuard::new(CapVec::<JobKey>::new(), |v| v.drop_with(alloc));
-        for i in 0..self.spec_queue.len() {
-            let key = self.spec_queue[i];
+        self.spec_queue.retain(|&key| {
             if key.run == run {
                 keys.push(key);
-            } else {
-                self.spec_queue[keep_spec] = key;
-                keep_spec += 1;
             }
-        }
-        self.spec_queue.truncate(keep_spec);
+            key.run != run
+        });
         for key in keys.as_slice().iter().copied() {
-            self.jobs.remove(&key);
+            self.jobs.swap_remove(&key);
             out.extend([JitEffect::EvictSpeculative { run: key.run, symbol: key.symbol }]);
         }
 
@@ -1823,7 +1821,7 @@ impl<'a> JitScheduler<'a> {
         let jobs = &mut self.jobs;
         self.demand_queue.retain(|key| {
             if key.run == run {
-                jobs.remove(key);
+                jobs.swap_remove(key);
                 out.extend([JitEffect::AbandonQueued { run: key.run, symbol: key.symbol }]);
             }
             key.run != run
@@ -1843,7 +1841,7 @@ impl<'a> JitScheduler<'a> {
             }
         }
         for key in keys.as_slice().iter().copied() {
-            self.blocked.remove(&key);
+            self.blocked.swap_remove(&key);
         }
 
         // Retire queued and terminal (`Done`/`Skipped`) tier-up entries for `run` immediately;
@@ -1886,7 +1884,7 @@ impl<'a> JitScheduler<'a> {
             }
         }
         for key in keys.as_slice().iter().copied() {
-            self.tier_up_jobs.remove(&key);
+            self.tier_up_jobs.swap_remove(&key);
         }
 
         // Clear OSR urgency, deferred requests, and in-flight/ready entries for `run`.
@@ -1898,7 +1896,7 @@ impl<'a> JitScheduler<'a> {
             }
         }
         for key in keys.as_slice().iter().copied() {
-            self.osr_urgency.remove(&key);
+            self.osr_urgency.swap_remove(&key);
         }
         let mut dead_osr = LinearGuard::new(CapVec::<OsrJobKey>::new(), |v| v.drop_with(alloc));
         for (&key, entry) in self.osr_jobs.iter() {
@@ -1910,7 +1908,7 @@ impl<'a> JitScheduler<'a> {
             }
         }
         for key in dead_osr.as_slice().iter().copied() {
-            self.osr_jobs.remove(&key);
+            self.osr_jobs.swap_remove(&key);
         }
     }
 }

@@ -250,8 +250,8 @@ impl<'s, 'a> Child<'s, 'a> {
     pub fn new(spec: Spec<'s>, alloc: Alloc<'a>) -> Result<Child<'s, 'a>, ChildError<'s>> {
         let mut profile = GuardedString::new_in(alloc);
         write_profile(spec.temp, spec.control, |text| profile.push_str(text))?;
-        for (at, pair) in spec.env.windows(2).enumerate() {
-            if pair[0].0 >= pair[1].0 {
+        for (at, (a, b)) in spec.env.iter().zip(spec.env.iter().skip(1)).enumerate() {
+            if a.0 >= b.0 {
                 return Err(ChildError::EnvOrder { at: at + 1 });
             }
         }
@@ -320,13 +320,26 @@ impl<'s, 'a> Child<'s, 'a> {
         self.at = At::Reported;
         entered.sort_unstable();
         let mut unique = 0;
-        for at in 0..entered.len() {
-            if unique == 0 || entered[unique - 1] != entered[at] {
-                entered[unique] = entered[at];
+        let mut previous = None;
+        let mut at = 0;
+        while let Some(&name) = entered.get(at) {
+            if previous != Some(name) {
+                let len = entered.len();
+                let dst = entered.get_mut(unique).ok_or(ReportError::Wire(WireError::Buffer { len, least: unique + 1 }))?;
+                *dst = name;
+                previous = Some(name);
                 unique += 1;
             }
+            at += 1;
         }
-        let mut reads = GuardedVec::with_capacity_in(self.reads.len(), alloc);
+        let entered = entered.get(..unique).ok_or(ReportError::Wire(WireError::Buffer { len: entered.len(), least: unique }))?;
+        let mut reads = GuardedVec::new_in(alloc);
+        reads.try_reserve(self.reads.len()).map_err(|_| {
+            ReportError::Wire(WireError::Buffer {
+                len: 0,
+                least: self.reads.len().saturating_mul(core::mem::size_of::<ReadName>()),
+            })
+        })?;
         reads.extend(self.reads.iter().copied());
         reads.sort_unstable();
         let outcome = match (&self.refused, ending) {
@@ -335,7 +348,7 @@ impl<'s, 'a> Child<'s, 'a> {
             (None, Ending::Panicked { message, at }) => Outcome::Panicked { message: capped(message), at },
         };
         let report =
-            Report { row: self.spec.row, outcome, keep: self.keep, entered: &entered[..unique], reads: reads.as_slice() };
+            Report { row: self.spec.row, outcome, keep: self.keep, entered, reads: reads.as_slice() };
         wire::encode(&report, alloc).map_err(ReportError::Wire)
     }
 }

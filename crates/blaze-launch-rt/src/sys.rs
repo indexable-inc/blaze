@@ -571,7 +571,7 @@ fn coalesce_live_span(
     let mut hi = end;
     let mut write_idx = 0usize;
     for read_idx in 0..*len {
-        let (s_lo, s_hi) = spans[read_idx];
+        let Some(&(s_lo, s_hi)) = spans.get(read_idx) else { break };
         let prev_end = hi.min(s_hi);
         let next_start = lo.max(s_lo);
         if next_start <= prev_end
@@ -580,27 +580,34 @@ fn coalesce_live_span(
             lo = lo.min(s_lo);
             hi = hi.max(s_hi);
         } else {
-            spans[write_idx] = (s_lo, s_hi);
+            // write_idx never exceeds the checked read_idx.
+            if write_idx != read_idx {
+                spans.swap(write_idx, read_idx);
+            }
             write_idx += 1;
         }
     }
     *len = write_idx;
     let evicted = if *len == PATCH_BATCH_CAP {
-        let first = spans[0];
-        for i in 1..PATCH_BATCH_CAP {
-            spans[i - 1] = spans[i];
-        }
+        let [first, ..] = *spans;
+        spans.rotate_left(1);
         *len -= 1;
         Some(first)
     } else {
         None
     };
-    let mut pos = *len;
-    while pos > 0 && spans[pos - 1].0 > lo {
-        spans[pos] = spans[pos - 1];
-        pos -= 1;
+    // Eviction above always leaves one spare slot. Carry the displaced
+    // span to its successor until we reach that slot.
+    let mut pending = (lo, hi);
+    for (at, span) in spans.iter_mut().enumerate() {
+        if at == *len {
+            *span = pending;
+            break;
+        }
+        if pending.0 < span.0 {
+            core::mem::swap(span, &mut pending);
+        }
     }
-    spans[pos] = (lo, hi);
     *len += 1;
     evicted
 }
@@ -668,8 +675,7 @@ impl<'a> CodePatchBatch<'a> {
     /// `sys_icache_invalidate` calls performed (causal counter, Rule 23).
     pub fn finish(mut self) -> Result<usize, SysError> {
         self.finished = true;
-        for i in 0..self.len {
-            let (lo, hi) = self.spans[i];
+        for &(lo, hi) in self.spans.iter().take(self.len) {
             if hi > lo {
                 self.flush_span(lo, hi)?;
                 self.flushes += 1;
@@ -688,8 +694,7 @@ impl Drop for CodePatchBatch<'_> {
         if !self.finished && self.len > 0 {
             // A later write can fail after earlier spans were staged. Preserve
             // the caller's error and still drain those spans on every build.
-            for i in 0..self.len {
-                let (lo, hi) = self.spans[i];
+            for &(lo, hi) in self.spans.iter().take(self.len) {
                 if hi > lo {
                     let _ = self.flush_span(lo, hi);
                 }
@@ -1909,6 +1914,20 @@ unsafe impl<T: Send> Send for Handoff<T> {}
 // survives a wait or unlock. Only owned T values cross threads.
 unsafe impl<T: Send> Sync for Handoff<T> {}
 
+// The infallible handoff cannot return a value or safely unwind once OS lock
+// ownership or notification is uncertain. This also runs during TLS teardown.
+#[cold]
+fn handoff_failed(call: &str, status: i32) -> ! {
+    crate::stub_wait::Line::new()
+        .text("blaze: handoff ")
+        .text(call)
+        .text(" failed with status ")
+        .text(if status < 0 { "-" } else { "" })
+        .number(u64::from(status.unsigned_abs()))
+        .text("\n")
+        .stop()
+}
+
 /// RAII mutex guard for [`Handoff`]; unlocks automatically on drop (including unwind).
 struct HandoffGuard<'a, T> {
     handoff: &'a Handoff<T>,
@@ -1931,7 +1950,9 @@ impl<T> HandoffGuard<'_, T> {
             os_pthread::pthread_cond_wait(self.handoff.sync.cond.get(), self.handoff.sync.lock.get())
         };
         #[cfg(unix)]
-        assert_eq!(status, 0, "pthread_cond_wait");
+        if status != 0 {
+            handoff_failed("pthread_cond_wait", status);
+        }
         #[cfg(windows)]
         // SAFETY: `lock` is held exclusively by this guard and both `cond` and `lock` live at
         // fixed addresses; `SleepConditionVariableSRW` releases and re-acquires `lock`.
@@ -1944,7 +1965,9 @@ impl<T> HandoffGuard<'_, T> {
             )
         };
         #[cfg(windows)]
-        assert!(slept.is_true(), "SleepConditionVariableSRW failed with {}", errno());
+        if !slept.is_true() {
+            handoff_failed("SleepConditionVariableSRW", errno());
+        }
     }
 }
 
@@ -1954,7 +1977,9 @@ impl<T> Drop for HandoffGuard<'_, T> {
         // SAFETY: held by this thread, acquired in `Handoff::lock`.
         let status = unsafe { os_pthread::pthread_mutex_unlock(self.handoff.sync.lock.get()) };
         #[cfg(unix)]
-        assert_eq!(status, 0, "pthread_mutex_unlock");
+        if status != 0 {
+            handoff_failed("pthread_mutex_unlock", status);
+        }
         #[cfg(windows)]
         // SAFETY: held exclusively by this thread, acquired in `Handoff::lock`.
         unsafe { blaze_sys::windows::threading::ReleaseSRWLockExclusive(self.handoff.sync.lock.get()) };
@@ -1984,7 +2009,9 @@ impl<T> Handoff<T> {
         // contract); locking it is sound from any thread.
         let status = unsafe { os_pthread::pthread_mutex_lock(self.sync.lock.get()) };
         #[cfg(unix)]
-        assert_eq!(status, 0, "pthread_mutex_lock");
+        if status != 0 {
+            handoff_failed("pthread_mutex_lock", status);
+        }
         #[cfg(windows)]
         // SAFETY: `SRWLOCK_INIT` is statically initialized at a fixed address.
         unsafe { blaze_sys::windows::threading::AcquireSRWLockExclusive(self.sync.lock.get()) };
@@ -2001,7 +2028,9 @@ impl<T> Handoff<T> {
         // SAFETY: a statically initialized condition variable at a fixed address.
         let status = unsafe { os_pthread::pthread_cond_signal(self.sync.cond.get()) };
         #[cfg(unix)]
-        assert_eq!(status, 0, "pthread_cond_signal");
+        if status != 0 {
+            handoff_failed("pthread_cond_signal", status);
+        }
         #[cfg(windows)]
         // SAFETY: a statically initialized Windows `CONDITION_VARIABLE` at a fixed address.
         unsafe { blaze_sys::windows::threading::WakeConditionVariable(self.sync.cond.get()) };

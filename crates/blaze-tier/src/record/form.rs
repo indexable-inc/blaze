@@ -427,6 +427,7 @@ pub struct Sealed<'a> {
     record: Emitted<'a>,
     /// The unwind frame's word (`Frame::word`), 0 for none: computed once by the seal.
     unwind_word: u32,
+    counts: [u32; SECTIONS],
 }
 
 impl<'a> Sealed<'a> {
@@ -462,10 +463,18 @@ pub fn seal_x86_64<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
     with alloc = e.alloc { seal_for_arch(e, true) }
 }
 
+fn section_name(section: usize) -> &'static str {
+    SECTION_NAME.get(section).copied().unwrap_or("section")
+}
+
+fn section_count(section: usize, len: usize) -> Result<u32, FormError> {
+    u32::try_from(len).map_err(|_| FormError::TooLarge { what: section_name(section) })
+}
+
 fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, FormError> using alloc: Alloc<'a> {
     e.is_x86_64 = is_x64;
     e.finish_emission()?;
-    let lens = [
+    let lengths: [usize; SECTIONS] = [
         e.code.len(),
         e.relro.len(),
         e.targets.len(),
@@ -486,49 +495,49 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
         e.position_slots.len(),
         e.text.len(),
     ];
-    for (section, &len) in lens.iter().enumerate() {
-        if u32::try_from(len).is_err() {
-            return Err(FormError::TooLarge { what: SECTION_NAME[section] });
-        }
+    let mut counts = [0u32; SECTIONS];
+    for (section, (out, len)) in counts.iter_mut().zip(lengths).enumerate() {
+        *out = section_count(section, len)?;
     }
     // The targets by value through an index list; equal targets become one; every index renumbered.
+    // finish_emission bounded the target count before these scratch allocations.
+    let too_many = FormError::TooLarge { what: section_name(TARGETS) };
     let mut order = LinearGuard::new(cap::Vec::<u32>::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
     for i in 0..e.targets.len() {
-        order.push(u32::try_from(i).expect("target index fits in u32"));
+        order.push(u32::try_from(i).map_err(|_| too_many)?);
     }
-    order.sort_unstable_by(|&a, &b| {
-        let a = usize::try_from(a).expect("target index fits in usize");
-        let b = usize::try_from(b).expect("target index fits in usize");
-        e.targets[a].cmp(&e.targets[b])
-    });
+    let target = |index: u32| match usize::try_from(index) {
+        Ok(i) => e.targets.get(i),
+        Err(_) => None,
+    };
+    order.sort_unstable_by(|&a, &b| target(a).cmp(&target(b)));
     let mut renumber = LinearGuard::new(cap::Vec::from_elem(0u32, e.targets.len()), move |v| v.drop_with(alloc));
     let mut sorted = LinearGuard::new(cap::Vec::with_capacity(e.targets.len()), move |v| v.drop_with(alloc));
     for &old in order.iter() {
-        let old = usize::try_from(old).expect("target index fits in usize");
-        let t = e.targets[old];
+        let old = usize::try_from(old).map_err(|_| too_many)?;
+        let &t = e.targets.get(old).ok_or(too_many)?;
         if sorted.last() != Some(&t) {
             sorted.push(t);
         }
-        renumber[old] = u32::try_from(sorted.len() - 1).expect("sealed target index fits in u32");
+        let last = sorted.len().checked_sub(1).ok_or(too_many)?;
+        *renumber.get_mut(old).ok_or(too_many)? = u32::try_from(last).map_err(|_| too_many)?;
     }
     drop(order);
     for reloc in e.relocs.iter_mut() {
         if reloc.target == OWN_CODE || reloc.target == OWN_RELRO {
             continue;
         }
-        match renumber.get(usize::try_from(reloc.target).expect("record index fits in usize")) {
-            Some(&new) => reloc.target = new,
-            None => return Err(FormError::NoSuchTarget { at: reloc.at, target: reloc.target }),
-        }
+        let missing = FormError::NoSuchTarget { at: reloc.at, target: reloc.target };
+        let index = usize::try_from(reloc.target).map_err(|_| missing)?;
+        reloc.target = *renumber.get(index).ok_or(missing)?;
     }
     for word in e.words.iter_mut() {
         if word.target == OWN_CODE || word.target == OWN_RELRO {
             continue;
         }
-        match renumber.get(usize::try_from(word.target).expect("record index fits in usize")) {
-            Some(&new) => word.target = new,
-            None => return Err(FormError::NoSuchTarget { at: word.at, target: word.target }),
-        }
+        let missing = FormError::NoSuchTarget { at: word.at, target: word.target };
+        let index = usize::try_from(word.target).map_err(|_| missing)?;
+        word.target = *renumber.get(index).ok_or(missing)?;
     }
     drop(renumber);
     replace_linear(&mut e.targets, LinearGuard::dismiss(sorted)).drop_with(alloc);
@@ -540,8 +549,11 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
     e.traps.sort_unstable_by_key(|t| t.at);
     for trap in e.traps.iter_mut() {
         if let Some(subject) = trap.subject.as_mut() {
-            let kept = usize::try_from(subject.count).expect("subject count fits in usize").min(SUBJECT_SHOWN);
-            subject.discriminants[kept..].fill(0);
+            for (index, d) in (0u32..).zip(subject.discriminants.iter_mut()) {
+                if index >= subject.count {
+                    *d = 0;
+                }
+            }
         }
     }
     e.position_slots.sort_unstable_by_key(|s| (s.part, s.at));
@@ -551,7 +563,7 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
     let text = LinearGuard::new(replace_linear(&mut e.text, cap::Vec::new()), move |v| v.drop_with(alloc));
     names.sort_unstable_by_key(|n| n.0);
     for group in names.chunk_by(|a, b| a.0 == b.0) {
-        let (symbol, start, len) = group[0];
+        let Some((&(symbol, start, len), others)) = group.split_first() else { continue };
         let used = e.targets.binary_search(&Target { space: Space::Outside, symbol }).is_ok()
             || e.targets.binary_search(&Target { space: Space::WeakOutside, symbol }).is_ok();
         if !used {
@@ -559,7 +571,7 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
         }
         let name = |at: u32, len: u32| super::text_bytes(&text, at, len).ok_or(FormError::NameText { symbol });
         let bytes = name(start, len)?;
-        for &(_, other, size) in &group[1..] {
+        for &(_, other, size) in others {
             if (other, size) != (start, len) && name(other, size)? != bytes {
                 return Err(FormError::NameText { symbol });
             }
@@ -576,8 +588,13 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
         Some(frame) => frame.word().map_err(FormError::Unwind)?,
         None => 0,
     };
+    // Store the canonical counts after merging targets and rebuilding names.
+    counts[TARGETS] = section_count(TARGETS, e.targets.len())?;
+    counts[NAMES] = section_count(NAMES, e.names.len())?;
+    counts[DECLARED] = section_count(DECLARED, e.declared.len())?;
+    counts[TEXT] = section_count(TEXT, e.text.len())?;
     check(&Mem(&e))?;
-    Ok(Sealed { record: e, unwind_word })
+    Ok(Sealed { record: e, unwind_word, counts })
 }
 
 /// Owned encoding. Only the allocator, independent of the input record, must stay live.
@@ -655,29 +672,8 @@ pub fn encode(s: &Sealed<'_>, out: &mut impl RecordSink) {
     out.extend_from_slice(&MAGIC);
     put32(out, r.frame);
     put32(out, s.unwind_word);
-    let counts = [
-        r.code.len(),
-        r.relro.len(),
-        r.targets.len(),
-        r.relocs.len(),
-        r.words.len(),
-        r.pads.len(),
-        r.unwind.len(),
-        r.loops.len(),
-        r.live.len(),
-        r.polls.len(),
-        r.frames.len(),
-        r.positions.len(),
-        r.reads.len(),
-        r.names.len(),
-        r.declared.len(),
-        r.traps.len(),
-        subjects_of(&r.traps),
-        r.position_slots.len(),
-        r.text.len(),
-    ];
-    for count in counts {
-        put32(out, u32::try_from(count).expect("section length fits in u32"));
+    for count in s.counts {
+        put32(out, count);
     }
     // The flags, the alignments' word, the reserved word.
     put32(out, if s.is_x86_64() { FLAG_X86_64 } else { 0 });
@@ -810,35 +806,40 @@ fn put_trap(out: &mut impl RecordSink, t: &TrapRow) {
 
 /// Whether a trap row's bytes are of the one form [`put_trap`] writes: a known kind and held
 /// tag, the zero byte, the register only under tag 1, the offset only under tag 2, the item 0
-/// where the site is none. `Err` is the first wrong byte, for [`FormError::Tag`].
-fn check_trap_bytes(b: &[u8]) -> Result<(), u8> {
-    if TrapKind::from_wire_byte(b[4]).is_none() {
-        return Err(b[4]);
+/// where the site is none. [`FormError::Tag`] reports the first wrong byte.
+fn check_trap_bytes(b: &[u8], row: usize) -> Result<(), FormError> {
+    let [kind, tag, reg, zero] = try_field::<4>(b, 4)?;
+    if TrapKind::from_wire_byte(kind).is_none() {
+        return Err(tag_error(TRAPS, row, kind));
     }
-    let (tag, reg, zero) = (b[5], b[6], b[7]);
     if tag > 2 {
-        return Err(tag);
+        return Err(tag_error(TRAPS, row, tag));
     }
     if zero != 0 || (tag != 1 && reg != 0) {
-        return Err(if zero != 0 { zero } else { reg });
+        return Err(tag_error(TRAPS, row, if zero != 0 { zero } else { reg }));
     }
-    if tag != 2 && get32(b, 12) != 0 {
-        return Err(b[12..16].iter().copied().find(|&x| x != 0).unwrap_or(0));
+    if tag != 2 {
+        if let Some(byte) = try_field::<4>(b, 12)?.into_iter().find(|&x| x != 0) {
+            return Err(tag_error(TRAPS, row, byte));
+        }
     }
-    if get32(b, 8) == NO_SITE && b[16..32].iter().any(|&x| x != 0) {
-        return Err(b[16..32].iter().copied().find(|&x| x != 0).unwrap_or(0));
+    if try_get32(b, 8)? == NO_SITE {
+        if let Some(byte) = try_field::<16>(b, 16)?.into_iter().find(|&x| x != 0) {
+            return Err(tag_error(TRAPS, row, byte));
+        }
     }
     Ok(())
 }
 
 /// A trap row's bytes as the row (its subject `None`: the view adds it).
 fn trap_of_bytes(b: &[u8]) -> TrapRow {
-    let Some(kind) = TrapKind::from_wire_byte(b[4]) else {
+    let [kind, tag, reg, _] = get32(b, 4).to_le_bytes();
+    let Some(kind) = TrapKind::from_wire_byte(kind) else {
         unreachable!("read checked every trap row's kind byte");
     };
-    let held = match b[5] {
+    let held = match tag {
         0 => Held::Unknown,
-        1 => Held::Reg(b[6]),
+        1 => Held::Reg(reg),
         _ => Held::Stack(get32(b, 12)),
     };
     let site = match get32(b, 8) {
@@ -849,25 +850,27 @@ fn trap_of_bytes(b: &[u8]) -> TrapRow {
 }
 
 /// Whether a slot row's bytes are of the one form: a known part and field, six zero bytes.
-fn check_slot_bytes(b: &[u8]) -> Result<(), u8> {
-    if b[24] > 1 {
-        return Err(b[24]);
+fn check_slot_bytes(b: &[u8], row: usize) -> Result<(), FormError> {
+    let [part, field_tag] = try_field::<2>(b, 24)?;
+    if part > 1 {
+        return Err(tag_error(SLOTS, row, part));
     }
-    if b[25] > 1 {
-        return Err(b[25]);
+    if field_tag > 1 {
+        return Err(tag_error(SLOTS, row, field_tag));
     }
-    match b[26..32].iter().copied().find(|&x| x != 0) {
-        Some(byte) => Err(byte),
+    match try_field::<6>(b, 26)?.into_iter().find(|&x| x != 0) {
+        Some(byte) => Err(tag_error(SLOTS, row, byte)),
         None => Ok(()),
     }
 }
 
 fn slot_of_bytes(b: &[u8]) -> PositionRow {
-    let part = match b[24] {
+    let [part, field_tag] = field::<2>(b, 24);
+    let part = match part {
         0 => PositionPart::Code,
         _ => PositionPart::Relro,
     };
-    let field = match b[25] {
+    let field = match field_tag {
         0 => PositionField::Line,
         _ => PositionField::Col,
     };
@@ -904,24 +907,43 @@ fn up8(n: u64) -> Option<u64> {
     Some(n.checked_add(7)? & !7)
 }
 
-fn get32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+fn try_field<const N: usize>(b: &[u8], at: usize) -> Result<[u8; N], FormError> {
+    b.get(at..).and_then(|tail| tail.first_chunk::<N>()).copied().ok_or_else(|| short_field(b, at, N))
+}
+
+fn short_field(b: &[u8], at: usize, width: usize) -> FormError {
+    if let Some(end) = at.checked_add(width) {
+        if let (Ok(need), Ok(have)) = (u64::try_from(end), u64::try_from(b.len())) {
+            return FormError::Length { need, have };
+        }
+    }
+    FormError::TooLarge { what: "record" }
+}
+
+fn try_get32(b: &[u8], at: usize) -> Result<u32, FormError> {
+    try_field(b, at).map(u32::from_le_bytes)
+}
+
+// Only used with the fixed header or a complete row of the declared width.
+// All field offsets are layout constants, independent of wire values.
+fn field<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    try_field(b, at).expect("field exceeds fixed record layout")
+}
+
+pub(super) fn get32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(field(b, at))
 }
 
 fn get64(b: &[u8], at: usize) -> u64 {
-    u64::from(get32(b, at)) | (u64::from(get32(b, at + 4)) << 32)
+    u64::from_le_bytes(field(b, at))
 }
 
-fn bytes32(b: &[u8], at: usize) -> [u8; 32] {
-    let mut s = [0u8; 32];
-    s.copy_from_slice(&b[at..at + 32]);
-    s
+pub(super) fn bytes32(b: &[u8], at: usize) -> [u8; 32] {
+    field(b, at)
 }
 
-fn bytes16(b: &[u8], at: usize) -> [u8; 16] {
-    let mut s = [0u8; 16];
-    s.copy_from_slice(&b[at..at + 16]);
-    s
+pub(super) fn bytes16(b: &[u8], at: usize) -> [u8; 16] {
+    field(b, at)
 }
 
 /// A kind's byte and its scale byte.
@@ -1202,8 +1224,8 @@ pub fn read_preverified(proof: VerifiedRecordBytes<'_>) -> Result<RecordView<'_>
 /// counts or rows, retaining the wire reader's error precedence.
 pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     let bytes = prefix(bytes)?;
-    let body = bytes.len() - DIGEST;
-    if digest(&bytes[..body]) != bytes[body..] {
+    let (body, trailer) = bytes.split_at(bytes.len() - DIGEST);
+    if digest(body).as_slice() != trailer {
         return Err(FormError::Digest);
     }
     let view = layout(bytes)?;
@@ -1212,13 +1234,11 @@ pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
 }
 
 fn prefix(bytes: &[u8]) -> Result<&[u8], FormError> {
-    let least = u64::try_from(HEAD + DIGEST).expect("header and digest length fit in u64");
+    let least = u64::try_from(HEAD + DIGEST).map_err(|_| FormError::TooLarge { what: "record" })?;
     let have = u64::try_from(bytes.len()).map_err(|_| FormError::TooLarge { what: "record" })?;
-    if bytes.len() < MAGIC.len() {
-        return Err(FormError::Length { need: least, have });
-    }
-    if bytes[..8] != MAGIC {
-        return Err(match form_number(&bytes[..8]) {
+    let head = bytes.get(..MAGIC.len()).ok_or(FormError::Length { need: least, have })?;
+    if head != MAGIC.as_slice() {
+        return Err(match form_number(head) {
             Some(found) => FormError::OtherForm { found, reads: FORM_NUMBER },
             None => FormError::Magic,
         });
@@ -1234,28 +1254,29 @@ fn prefix(bytes: &[u8]) -> Result<&[u8], FormError> {
 fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     let oversized = FormError::TooLarge { what: "record" };
     let have = u64::try_from(bytes.len()).map_err(|_| oversized)?;
-    let frame = get32(bytes, 8);
-    let unwind_frame = Frame::of_word(get32(bytes, 12)).map_err(FormError::Unwind)?;
-    let flags = get32(bytes, FLAGS_AT);
+    let frame = try_get32(bytes, 8)?;
+    let unwind_frame = Frame::of_word(try_get32(bytes, 12)?).map_err(FormError::Unwind)?;
+    let flags = try_get32(bytes, FLAGS_AT)?;
     if flags & !FLAG_X86_64 != 0 {
         return Err(FormError::Flags { flags });
     }
     // The alignments' word: code, relro, two zero bytes.
-    let (code_align, relro_align) = (bytes[ALIGNS_AT], bytes[ALIGNS_AT + 1]);
-    let after_aligns = get32(bytes, ALIGNS_AT) & 0xFFFF_0000;
+    let aligns = try_get32(bytes, ALIGNS_AT)?;
+    let [code_align, relro_align, _, _] = aligns.to_le_bytes();
+    let after_aligns = aligns & 0xFFFF_0000;
     if after_aligns != 0 {
         return Err(FormError::Reserved { word: after_aligns });
     }
-    let reserved = get32(bytes, RESERVED_AT);
+    let reserved = try_get32(bytes, RESERVED_AT)?;
     if reserved != 0 {
         return Err(FormError::Reserved { word: reserved });
     }
     let mut spans = [(0u64, 0u64); SECTIONS];
     let mut at = u64::try_from(HEAD).map_err(|_| oversized)?;
-    for (i, span) in spans.iter_mut().enumerate() {
-        let error = FormError::TooLarge { what: SECTION_NAME[i] };
-        let count = u64::from(get32(bytes, 16 + 4 * i));
-        let stride = u64::try_from(ROW[i]).map_err(|_| error)?;
+    for (i, ((span, width), what)) in spans.iter_mut().zip(ROW).zip(SECTION_NAME).enumerate() {
+        let error = FormError::TooLarge { what };
+        let count = u64::from(try_get32(bytes, 16 + 4 * i)?);
+        let stride = u64::try_from(width).map_err(|_| error)?;
         let used = count.checked_mul(stride).ok_or(error)?;
         let end = at.checked_add(used).ok_or(error)?;
         *span = (at, end);
@@ -1277,94 +1298,95 @@ fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     Ok(RecordView { bytes, frame, unwind_frame, flags, code_align, relro_align, parts })
 }
 
+fn tag_error(section: usize, row: usize, byte: u8) -> FormError {
+    match u32::try_from(row) {
+        Ok(row) => FormError::Tag { section: section_name(section), row, byte },
+        Err(_) => FormError::TooLarge { what: section_name(section) },
+    }
+}
+
 fn validate_rows(view: &RecordView<'_>) -> Result<(), FormError> {
     let parts = &view.parts;
-    let tag = |section: usize, row: usize, byte: u8| FormError::Tag {
-        section: SECTION_NAME[section],
-        row: u32::try_from(row).expect("section row index fits in u32"),
-        byte,
-    };
     // The writer zeroes unused fields and inter-section padding. Check them
     // once at admission, keeping warm opens independent of body pages.
     let zeros = |section: usize, row: usize, bytes: &[u8]| {
         for &byte in bytes {
             if byte != 0 {
-                return Err(tag(section, row, byte));
+                return Err(tag_error(section, row, byte));
             }
         }
         Ok(())
     };
     let mut at = HEAD;
     for (section, part) in parts.iter().enumerate() {
-        let error = FormError::TooLarge { what: SECTION_NAME[section] };
+        let error = FormError::TooLarge { what: section_name(section) };
         let end = at.checked_add(part.len()).ok_or(error)?;
         at = end.checked_add(7).ok_or(error)? & !7;
         zeros(section, view.rows_of(section), view.bytes.get(end..at).ok_or(error)?)?;
     }
     for row in 0..view.rows_of(TARGETS) {
-        let b = view.row_of(TARGETS, row);
-        if Space::from_wire_byte(b[0]).is_none() {
-            return Err(tag(TARGETS, row, b[0]));
+        let b = view.try_row_of(TARGETS, row)?;
+        let [space] = try_field::<1>(b, 0)?;
+        if Space::from_wire_byte(space).is_none() {
+            return Err(tag_error(TARGETS, row, space));
         }
-        zeros(TARGETS, row, &b[1..8])?;
+        zeros(TARGETS, row, &try_field::<7>(b, 1)?)?;
     }
     for row in 0..view.rows_of(RELOCS) {
-        let b = view.row_of(RELOCS, row);
-        if b[4] > 1 {
-            return Err(tag(RELOCS, row, b[4]));
+        let b = view.try_row_of(RELOCS, row)?;
+        let [part, kind, scale, pad] = try_field::<4>(b, 4)?;
+        if part > 1 {
+            return Err(tag_error(RELOCS, row, part));
         }
-        if kind_of(b[5], b[6]).is_none() {
-            return Err(tag(RELOCS, row, b[5]));
+        if kind_of(kind, scale).is_none() {
+            return Err(tag_error(RELOCS, row, kind));
         }
-        zeros(RELOCS, row, &b[7..8])?;
-        zeros(RELOCS, row, &b[12..16])?;
+        zeros(RELOCS, row, &[pad])?;
+        zeros(RELOCS, row, &try_field::<4>(b, 12)?)?;
     }
     for row in 0..view.rows_of(ROWS) {
-        let code = get32(view.row_of(ROWS, row), 12);
+        let code = try_get32(view.try_row_of(ROWS, row)?, 12)?;
         if Action::of_code(code).is_none() {
-            return Err(tag(ROWS, row, code.min(255).to_le_bytes()[0]));
+            return Err(tag_error(ROWS, row, code.min(255).to_le_bytes()[0]));
         }
     }
     for row in 0..view.rows_of(LIVE) {
-        let b = view.row_of(LIVE, row);
-        match b[4] {
-            0 | 2 => zeros(LIVE, row, &b[5..8])?,
-            1 => zeros(LIVE, row, &b[6..12])?,
-            byte => return Err(tag(LIVE, row, byte)),
+        let b = view.try_row_of(LIVE, row)?;
+        let [place] = try_field::<1>(b, 4)?;
+        match place {
+            0 | 2 => zeros(LIVE, row, &try_field::<3>(b, 5)?)?,
+            1 => zeros(LIVE, row, &try_field::<6>(b, 6)?)?,
+            byte => return Err(tag_error(LIVE, row, byte)),
         }
     }
     for row in 0..view.rows_of(FRAMES) {
-        zeros(FRAMES, row, &view.row_of(FRAMES, row)[12..16])?;
+        zeros(FRAMES, row, &try_field::<4>(view.try_row_of(FRAMES, row)?, 12)?)?;
     }
     for row in 0..view.rows_of(DECLARED) {
-        if let Err(byte) = declared::check_row_bytes(view.row_of(DECLARED, row)) {
-            return Err(tag(DECLARED, row, byte));
+        if let Err(byte) = declared::check_row_bytes(view.try_row_of(DECLARED, row)?) {
+            return Err(tag_error(DECLARED, row, byte));
         }
     }
     for row in 0..view.rows_of(TRAPS) {
-        if let Err(byte) = check_trap_bytes(view.row_of(TRAPS, row)) {
-            return Err(tag(TRAPS, row, byte));
-        }
+        check_trap_bytes(view.try_row_of(TRAPS, row)?, row)?;
     }
     for row in 0..view.rows_of(SLOTS) {
-        if let Err(byte) = check_slot_bytes(view.row_of(SLOTS, row)) {
-            return Err(tag(SLOTS, row, byte));
-        }
+        check_slot_bytes(view.try_row_of(SLOTS, row)?, row)?;
     }
     // Each subject row after the one before it and at a trap row's offset, so the view's
     // `trap` finds a row's subject by halving and none is left over. The trap rows' order is
     // `check`'s; a subject row is searched among them only after it held.
     for row in 0..view.rows_of(SUBJECTS) {
-        let at = get32(view.row_of(SUBJECTS, row), 0);
-        if row > 0 && get32(view.row_of(SUBJECTS, row - 1), 0) >= at {
-            return Err(FormError::SubjectRow { row: u32::try_from(row).expect("record index fits in u32") });
+        let at = try_get32(view.try_row_of(SUBJECTS, row)?, 0)?;
+        if row > 0 && try_get32(view.try_row_of(SUBJECTS, row - 1)?, 0)? >= at {
+            return Err(FormError::SubjectRow { row: section_count(SUBJECTS, row)? });
         }
     }
     check(view)?;
     for row in 0..view.rows_of(SUBJECTS) {
-        let at = get32(view.row_of(SUBJECTS, row), 0);
+        let at = try_get32(view.try_row_of(SUBJECTS, row)?, 0)?;
         if search(view.traps(), |i| get32(view.row_of(TRAPS, i), 0), &at).is_none() {
-            return Err(FormError::SubjectRow { row: u32::try_from(row).expect("record index fits in u32") });
+            return Err(FormError::SubjectRow { row: section_count(SUBJECTS, row)? });
         }
     }
     Ok(())
@@ -1402,14 +1424,26 @@ impl<'b> RecordView<'b> {
         self.parts[RELRO]
     }
 
+    fn section(&self, section: usize) -> Result<(&'b [u8], usize), FormError> {
+        let error = FormError::TooLarge { what: section_name(section) };
+        let part = self.parts.get(section).copied().ok_or(error)?;
+        let width = ROW.get(section).copied().filter(|&w| w != 0).ok_or(error)?;
+        Ok((part, width))
+    }
+
     fn rows_of(&self, section: usize) -> usize {
-        self.parts[section].len() / ROW[section]
+        let (part, width) = self.section(section).expect("invalid record section");
+        part.len() / width
+    }
+
+    fn try_row_of(&self, section: usize, i: usize) -> Result<&'b [u8], FormError> {
+        let (part, width) = self.section(section)?;
+        let start = i.checked_mul(width).ok_or(FormError::TooLarge { what: section_name(section) })?;
+        part.get(start..).and_then(|tail| tail.get(..width)).ok_or_else(|| short_field(part, start, width))
     }
 
     fn row_of(&self, section: usize, i: usize) -> &'b [u8] {
-        assert!(i < self.rows_of(section), "record row index out of bounds");
-        let at = i * ROW[section];
-        &self.parts[section][at..at + ROW[section]]
+        self.try_row_of(section, i).expect("record row index out of bounds")
     }
 
     pub fn targets(&self) -> usize {
@@ -1418,7 +1452,8 @@ impl<'b> RecordView<'b> {
 
     pub fn target(&self, i: usize) -> Target {
         let b = self.row_of(TARGETS, i);
-        let Some(space) = Space::from_wire_byte(b[0]) else {
+        let [space] = field::<1>(b, 0);
+        let Some(space) = Space::from_wire_byte(space) else {
             unreachable!("read checked every target's space byte");
         };
         Target { space, symbol: Symbol(bytes32(b, 8)) }
@@ -1430,10 +1465,11 @@ impl<'b> RecordView<'b> {
 
     pub fn reloc(&self, i: usize) -> Reloc {
         let b = self.row_of(RELOCS, i);
-        let Some(kind) = kind_of(b[5], b[6]) else {
+        let [part, kind, scale, _] = get32(b, 4).to_le_bytes();
+        let Some(kind) = kind_of(kind, scale) else {
             unreachable!("read checked every relocation's kind and scale bytes");
         };
-        Reloc { at: get32(b, 0), in_relro: b[4] == 1, kind, target: get32(b, 8), addend: get64(b, 16).cast_signed() }
+        Reloc { at: get32(b, 0), in_relro: part == 1, kind, target: get32(b, 8), addend: i64::from_le_bytes(field(b, 16)) }
     }
 
     pub fn words(&self) -> usize {
@@ -1442,7 +1478,7 @@ impl<'b> RecordView<'b> {
 
     pub fn word(&self, i: usize) -> Word {
         let b = self.row_of(WORDS, i);
-        Word { at: get32(b, 0), target: get32(b, 4), addend: get64(b, 8).cast_signed() }
+        Word { at: get32(b, 0), target: get32(b, 4), addend: i64::from_le_bytes(field(b, 8)) }
     }
 
     pub fn pads(&self) -> usize {
@@ -1481,9 +1517,10 @@ impl<'b> RecordView<'b> {
 
     pub fn live(&self, i: usize) -> Live {
         let b = self.row_of(LIVE, i);
-        let place = match b[4] {
+        let [place, reg] = field::<2>(b, 4);
+        let place = match place {
             0 => Place::Cell { sp_offset: get32(b, 8) },
-            1 => Place::Reg(Reg(b[5])),
+            1 => Place::Reg(Reg(reg)),
             2 => Place::Slot { sp_offset: get32(b, 8) },
             _ => unreachable!("read checked every live value's place byte"),
         };
@@ -1623,7 +1660,7 @@ impl<'b> RecordView<'b> {
 
     /// Zero-copy [`Unwind`] view over this record's unwind frame and rows (AArch64 or x86-64).
     pub fn unwind(&self) -> Result<Unwind<'b>, UnwindError> {
-        let code_len = u32::try_from(self.parts[CODE].len()).expect("code length fits in u32");
+        let code_len = get32(self.bytes, 16 + 4 * CODE);
         from_raw_rows(self.unwind_frame, self.parts[ROWS], code_len, self.is_x86_64())
     }
 
@@ -1708,8 +1745,6 @@ fn search<T: Ord>(n: usize, get: impl Fn(usize) -> T, key: &T) -> Option<usize> 
 /// encoded one ([`RecordView`]) are checked by the one [`check`].
 trait Rows {
     fn is_x86_64(&self) -> bool;
-    fn code_len(&self) -> u32;
-    fn relro_len(&self) -> u32;
     fn frame_of_unwind(&self) -> Option<Frame>;
     fn targets(&self) -> usize;
     fn target(&self, i: usize) -> Target;
@@ -1754,12 +1789,6 @@ struct Mem<'r, 'a>(&'r Emitted<'a>);
 impl Rows for Mem<'_, '_> {
     fn is_x86_64(&self) -> bool {
         self.0.is_x86_64
-    }
-    fn code_len(&self) -> u32 {
-        u32::try_from(self.0.code.len()).expect("section length fits in u32")
-    }
-    fn relro_len(&self) -> u32 {
-        u32::try_from(self.0.relro.len()).expect("section length fits in u32")
     }
     fn frame_of_unwind(&self) -> Option<Frame> {
         self.0.unwind_frame
@@ -1871,12 +1900,6 @@ impl Rows for Mem<'_, '_> {
 impl Rows for RecordView<'_> {
     fn is_x86_64(&self) -> bool {
         RecordView::is_x86_64(self)
-    }
-    fn code_len(&self) -> u32 {
-        u32::try_from(self.parts[CODE].len()).expect("section length fits in u32")
-    }
-    fn relro_len(&self) -> u32 {
-        u32::try_from(self.parts[RELRO].len()).expect("section length fits in u32")
     }
     fn frame_of_unwind(&self) -> Option<Frame> {
         self.unwind_frame
@@ -2213,15 +2236,15 @@ mod arch_reloc_tests {
 fn check(r: &impl Rows) -> Result<(), FormError> {
     let is_x64 = r.is_x86_64();
     let arch = if is_x64 { Arch::X86_64 } else { Arch::Arm64 };
-    let code = r.code_len();
-    let relro = r.relro_len();
+    let code = section_count(CODE, r.code_bytes().len())?;
+    let relro = section_count(RELRO, r.relro_bytes().len())?;
     for i in 1..r.targets() {
         if r.target(i - 1) >= r.target(i) {
-            return Err(FormError::TargetsUnsorted { row: u32::try_from(i).expect("record index fits in u32") });
+            return Err(FormError::TargetsUnsorted { row: section_count(TARGETS, i)? });
         }
     }
     let target_of = |at: u32, index: u32| -> Result<Target, FormError> {
-        let slot = usize::try_from(index).expect("target index fits in usize");
+        let slot = usize::try_from(index).map_err(|_| FormError::NoSuchTarget { at, target: index })?;
         match slot < r.targets() {
             true => Ok(r.target(slot)),
             false => Err(FormError::NoSuchTarget { at, target: index }),
@@ -2230,7 +2253,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
     // Relocations: sorted by (offset, part), each field inside its part, apart from the one
     // before it in that part.
     let mut prev: Option<(u32, bool)> = None;
-    let mut ends = [0u64; 2];
+    let (mut code_end, mut relro_end) = (0u64, 0u64);
     for i in 0..r.relocs() {
         let x = r.reloc(i);
         let key = (x.at, x.in_relro);
@@ -2260,11 +2283,11 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         if end > u64::from(part) {
             return Err(FormError::RelocOutside { at: x.at, kind: x.kind });
         }
-        let slot = usize::from(x.in_relro);
-        if u64::from(x.at) < ends[slot] {
+        let previous_end = if x.in_relro { &mut relro_end } else { &mut code_end };
+        if u64::from(x.at) < *previous_end {
             return Err(FormError::RelocsOverlap { at: x.at });
         }
-        ends[slot] = end;
+        *previous_end = end;
         let import = is_import(x.kind);
         // x86-64 `Pc32`/`GotPc32` relocations follow ELF's `S + A - P` convention where the
         // 4-byte displacement sits at the end of the instruction (`RIP = P + 4`), so a zero
@@ -2341,8 +2364,8 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
             };
             if !valid {
                 return Err(FormError::Tag {
-                    section: SECTION_NAME[LIVE],
-                    row: u32::try_from(i).expect("record index fits in u32"),
+                    section: section_name(LIVE),
+                    row: section_count(LIVE, i)?,
                     byte: reg,
                 });
             }
@@ -2361,7 +2384,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         if h.at >= code || (!is_x64 && (h.at % INST != 0 || code - h.at < INST)) {
             return Err(FormError::LoopOutside { at: h.at });
         }
-        let header = u32::try_from(i).map_err(|_| FormError::TooLarge { what: SECTION_NAME[LOOPS] })?;
+        let header = section_count(LOOPS, i)?;
         let range = h.live_range(r.lives()).ok_or(FormError::LiveRange { header })?;
         let (from, to) = (range.start, range.end);
         if from == to {
@@ -2391,18 +2414,19 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         if poll_outside {
             return Err(FormError::PollOutside { at: p.at });
         }
-        if usize::try_from(p.header).expect("record index fits in usize") >= r.loops() {
+        if !matches!(usize::try_from(p.header), Ok(header) if header < r.loops()) {
             return Err(FormError::PollHeader { at: p.at, header: p.header });
         }
     }
     // The position map.
     for i in 0..r.inline_frames() {
         let fr = r.inline_frame(i);
-        if fr.parent != OUTERMOST && usize::try_from(fr.parent).expect("record index fits in usize") >= i {
-            return Err(FormError::FrameParent { frame: u32::try_from(i).expect("record index fits in u32"), parent: fr.parent });
+        let frame = section_count(FRAMES, i)?;
+        if fr.parent != OUTERMOST && fr.parent >= frame {
+            return Err(FormError::FrameParent { frame, parent: fr.parent });
         }
         if fr.call_lo > fr.call_hi {
-            return Err(FormError::FrameSpan { frame: u32::try_from(i).expect("record index fits in u32") });
+            return Err(FormError::FrameSpan { frame });
         }
     }
     let mut previous_at = None;
@@ -2415,7 +2439,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         if p.at >= code {
             return Err(FormError::PositionOutside { at: p.at });
         }
-        if p.frame != OUTERMOST && usize::try_from(p.frame).expect("record index fits in usize") >= r.inline_frames() {
+        if p.frame != OUTERMOST && !matches!(usize::try_from(p.frame), Ok(frame) if frame < r.inline_frames()) {
             return Err(FormError::PositionFrame { at: p.at, frame: p.frame });
         }
         if p.span_lo > p.span_hi {
@@ -2424,7 +2448,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
     }
     for i in 1..r.reads() {
         if r.read_row(i - 1).fact >= r.read_row(i).fact {
-            return Err(FormError::ReadsUnsorted { row: u32::try_from(i).expect("record index fits in u32") });
+            return Err(FormError::ReadsUnsorted { row: section_count(READS, i)? });
         }
     }
     let (code_align, relro_align) = r.aligns();
@@ -2464,7 +2488,7 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
         Some(frame) => if is_x64 { frame.x64_prologue() } else { frame.prologue() },
         None if rows == 0 => 0,
         None => return Err(FormError::Unwind(UnwindError::PadsWithoutFrame {
-            pads: u32::try_from(rows).expect("record index fits in u32"),
+            pads: section_count(ROWS, rows)?,
         })),
     };
     // Consumers may use either table. Validate each independently, including
@@ -2520,8 +2544,7 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
 }
 
 fn subject_tail_is_zero(subject: &Subject) -> bool {
-    let kept = usize::try_from(subject.count).expect("subject count fits in usize").min(SUBJECT_SHOWN);
-    subject.discriminants[kept..].iter().all(|&d| d == 0)
+    (0u32..).zip(subject.discriminants.iter()).all(|(index, &d)| index < subject.count || d == 0)
 }
 
 /// Trap rows: by offset, one a `brk` (ARM64, 4B aligned) or `ud2` (x86-64, 2B unaligned), each
@@ -2625,7 +2648,7 @@ fn check_names(r: &impl Rows) -> Result<(), FormError> {
     for i in 0..r.names() {
         let (symbol, at, len) = r.name_row(i);
         if i > 0 && r.name_row(i - 1).0 >= symbol {
-            return Err(FormError::NamesUnsorted { row: u32::try_from(i).expect("record index fits in u32") });
+            return Err(FormError::NamesUnsorted { row: section_count(NAMES, i)? });
         }
         let bytes = super::text_bytes(text, at, len).ok_or(FormError::NameText { symbol })?;
         if bytes.contains(&0) || core::str::from_utf8(bytes).is_err() {

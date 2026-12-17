@@ -135,13 +135,24 @@ impl Drop for AdoptedMain {
 }
 
 #[cfg(unix)]
+pub(crate) fn published_key(encoded: usize) -> thread::pthread_key_t {
+    let Some(raw) = encoded.checked_sub(1) else {
+        crate::stub_wait::Line::new().text("blaze: missing guest pthread teardown key\n").stop();
+    };
+    match thread::pthread_key_t::try_from(raw) {
+        Ok(key) => key,
+        Err(_) => crate::stub_wait::Line::new().text("blaze: invalid guest pthread key\n").stop(),
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn ensure_key(
     slot: &AtomicUsize,
     destructor: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> Result<thread::pthread_key_t, i32> {
     let existing = slot.load(Ordering::Acquire);
     if existing != 0 {
-        return Ok((existing - 1) as thread::pthread_key_t);
+        return Ok(published_key(existing));
     }
     #[cfg(target_os = "macos")]
     let key = thread::key_create(destructor).map_err(|error| i32::from(error.raw()))?;
@@ -172,7 +183,7 @@ pub(crate) fn ensure_key(
                     return Err(refused);
                 }
             }
-            Ok((winner - 1) as thread::pthread_key_t)
+            Ok(published_key(winner))
         }
     }
 }
@@ -224,11 +235,9 @@ pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
 #[cfg(unix)]
 // SAFETY: callers hand off a unique Box::into_raw value on its owning thread.
 unsafe fn arm_ending(ending: *mut Ending) {
-    let Some(key) = KEY.load(Ordering::Acquire).checked_sub(1) else {
-        crate::stub_wait::Line::new().text("blaze: missing guest pthread teardown key\n").stop();
-    };
+    let key = published_key(KEY.load(Ordering::Acquire));
     // SAFETY: adoption published this key with the Ending destructor.
-    unsafe { bind_key(key as thread::pthread_key_t, ending.cast()) };
+    unsafe { bind_key(key, ending.cast()) };
 }
 
 /// Returning with an unbound table loses TLS identity. Returning with an unbound
@@ -251,7 +260,8 @@ pub(crate) unsafe fn bind_key(key: thread::pthread_key_t, value: *mut c_void) {
     require_binding(errno, |error| {
         crate::stub_wait::Line::new()
             .text("blaze: pthread_setspecific failed with errno ")
-            .number(error as u64)
+            .text(if error < 0 { "-" } else { "" })
+            .number(u64::from(error.unsigned_abs()))
             .text("\n")
             .stop()
     });

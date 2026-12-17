@@ -386,20 +386,19 @@ impl<'a, R: Ring> Pump<'a, R> {
             }
             let collect_after = self.config.collect_after;
             let runs = &mut self.runs.get_mut().0;
-            let mut kept = 0;
-            for at in 0..runs.len() {
-                if runs[at].dead_since.is_some_and(|dead| dead.saturating_add(collect_after) <= now) {
-                    let stem = core::mem::replace(&mut runs[at].id, guard(String::new(), self.alloc));
-                    self.actions.get_mut().0.push(Action::Remove { stem });
+            let before = runs.len();
+            let actions = &mut self.actions.get_mut().0;
+            let owner = self.alloc;
+            runs.retain_mut(|run| {
+                if run.dead_since.is_some_and(|dead| dead.saturating_add(collect_after) <= now) {
+                    let stem = core::mem::replace(&mut run.id, guard(String::new(), owner));
+                    with alloc = owner { actions.push(Action::Remove { stem }); }
+                    false
                 } else {
-                    if kept != at {
-                        runs.swap(kept, at);
-                    }
-                    kept += 1;
+                    true
                 }
-            }
-            if kept != runs.len() {
-                runs.truncate(kept);
+            });
+            if before != runs.len() {
                 self.runs_changed = true;
             }
             self.settle();
@@ -439,14 +438,7 @@ impl<'a, R: Ring> Pump<'a, R> {
     /// Viewer `conn` is gone.
     pub fn viewer_left(&mut self, conn: ConnId) {
         let viewers = &mut self.viewers.get_mut().0;
-        let mut kept = 0;
-        for at in 0..viewers.len() {
-            if viewers[at] != conn {
-                viewers.swap(kept, at);
-                kept += 1;
-            }
-        }
-        viewers.truncate(kept);
+        viewers.retain_mut(|id| *id != conn);
         self.settle();
     }
 
@@ -555,14 +547,7 @@ impl<'a, R: Ring> Pump<'a, R> {
     pub fn attached(&mut self, stem: &str, ring: R, meta: RunMeta<'a>) {
         with alloc = self.alloc {
             let attaching = &mut self.attaching.get_mut().0;
-            let mut kept = 0;
-            for at in 0..attaching.len() {
-                if attaching[at].stem.get().0.as_str() != stem {
-                    attaching.swap(kept, at);
-                    kept += 1;
-                }
-            }
-            attaching.truncate(kept);
+            attaching.retain_mut(|entry| entry.stem.get().0.as_str() != stem);
             let Err(at) = self.run_at(stem) else {
                 return;
             };

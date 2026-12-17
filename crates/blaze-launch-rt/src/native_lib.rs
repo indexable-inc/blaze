@@ -117,15 +117,20 @@ impl Said {
             len -= 1;
         }
         let mut bytes = [0u8; SAID_MOST];
-        bytes[..len].copy_from_slice(&text.as_bytes()[..len]);
-        Said { bytes, len: len as u16, cut: len < text.len() }
+        const { assert!(SAID_MOST <= u16::MAX as usize) };
+        let mut copied = 0u16;
+        for (dst, &src) in bytes.iter_mut().zip(text.as_bytes()).take(len) {
+            *dst = src;
+            copied += 1;
+        }
+        Said { bytes, len: copied, cut: len < text.len() }
     }
 }
 
 impl fmt::Display for Said {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // The bytes are a prefix of a `&str` cut at a character boundary (`Said::new`).
-        let text = core::str::from_utf8(&self.bytes[..usize::from(self.len)]).map_err(|_| fmt::Error)?;
+        let text = core::str::from_utf8(self.bytes.get(..usize::from(self.len)).ok_or(fmt::Error)?).map_err(|_| fmt::Error)?;
         write!(f, "`{text}{}`", if self.cut { "..." } else { "" })
     }
 }
@@ -392,10 +397,12 @@ pub fn record_path(folder: &[u8], id: RecordId, out: &mut [u8; PATH_MOST]) -> Re
     if len + 1 > PATH_MOST || folder.contains(&0) {
         return Err(RunModeError::StorePath { len: len + 1 });
     }
-    out[..folder.len()].copy_from_slice(folder);
-    out[folder.len()] = b'/';
-    out[folder.len() + 1..len].copy_from_slice(&blaze_hex::encode_array::<32, 64>(&id.0));
-    out[len] = 0;
+    use std::io::Write as _;
+    let digest = blaze_hex::encode_array::<32, 64>(&id.0);
+    let mut dst = out.as_mut_slice();
+    for part in [folder, b"/", &digest, b"\0"] {
+        dst.write_all(part).map_err(|_| RunModeError::StorePath { len: len + 1 })?;
+    }
     Ok(len)
 }
 
@@ -425,9 +432,9 @@ pub struct DlNatives {
     /// On Linux, retain sealed memfd descriptors for the process's life so `/proc/self/fd/<N>`
     /// pathnames are never reused across multiple `dlopen` calls (preventing glibc handle aliasing).
     #[cfg(target_os = "linux")]
-    memfds: [Option<blaze_sys::posix::io::OwnedFd>; MAX_AUX_HANDLES + 1],
+    primary_memfd: Option<blaze_sys::posix::io::OwnedFd>,
     #[cfg(target_os = "linux")]
-    memfd_len: usize,
+    auxiliary_memfds: [Option<blaze_sys::posix::io::OwnedFd>; MAX_AUX_HANDLES],
     /// Load base address (`dli_fbase`) of the opened native image, matching its `__dso_handle`
     /// (`Synthetic::DsoHandle`, ELF/Mach-O header at offset 0).
     base: Option<u64>,
@@ -458,7 +465,7 @@ impl DlNatives {
             return Err(RunModeError::StorePath { len });
         }
         let mut copy = [0u8; PATH_MOST];
-        copy[..folder.len()].copy_from_slice(folder);
+        copy.get_mut(..folder.len()).ok_or(RunModeError::StorePath { len })?.copy_from_slice(folder);
         Ok(DlNatives {
             folder: copy,
             folder_len: folder.len(),
@@ -466,9 +473,9 @@ impl DlNatives {
             extra_handles: [core::ptr::null_mut(); MAX_AUX_HANDLES],
             extra_len: 0,
             #[cfg(target_os = "linux")]
-            memfds: [const { None }; MAX_AUX_HANDLES + 1],
+            primary_memfd: None,
             #[cfg(target_os = "linux")]
-            memfd_len: 0,
+            auxiliary_memfds: [const { None }; MAX_AUX_HANDLES],
             base: None,
             descriptor_at: core::ptr::null(),
             layout: None,
@@ -488,9 +495,9 @@ impl DlNatives {
             extra_handles: [core::ptr::null_mut(); MAX_AUX_HANDLES],
             extra_len: 0,
             #[cfg(target_os = "linux")]
-            memfds: [const { None }; MAX_AUX_HANDLES + 1],
+            primary_memfd: None,
             #[cfg(target_os = "linux")]
-            memfd_len: 0,
+            auxiliary_memfds: [const { None }; MAX_AUX_HANDLES],
             base: None,
             descriptor_at: core::ptr::null(),
             layout: None,
@@ -530,7 +537,9 @@ impl DlNatives {
         if path.is_empty() || path.len() >= PATH_MOST || path.contains(&0) {
             return Err(RunModeError::Native(NativeError::Path { record, len: path.len() + 1 }));
         }
-        cpath[..path.len()].copy_from_slice(path);
+        cpath.get_mut(..path.len())
+            .ok_or(RunModeError::Native(NativeError::Path { record, len: path.len() + 1 }))?
+            .copy_from_slice(path);
         match self.open_primary_cstr(&cpath, record) {
             Ok(base) => {
                 self.opened = Some((record, base));
@@ -554,10 +563,17 @@ impl DlNatives {
         if path.is_empty() || path.len() >= PATH_MOST || path.contains(&0) {
             return Err(RunModeError::Native(NativeError::Path { record, len: path.len() + 1 }));
         }
-        cpath[..path.len()].copy_from_slice(path);
+        cpath.get_mut(..path.len())
+            .ok_or(RunModeError::Native(NativeError::Path { record, len: path.len() + 1 }))?
+            .copy_from_slice(path);
         match self.dlopen_cstr(&cpath, record) {
             Ok(handle) => {
-                self.extra_handles[self.extra_len] = handle;
+                let slot = self.extra_handles.get_mut(self.extra_len).ok_or_else(|| {
+                    RunModeError::Native(NativeError::Refused {
+                        record, said: Said::new("too many auxiliary embedded native libraries"),
+                    })
+                })?;
+                *slot = handle;
                 self.extra_len += 1;
                 Ok(())
             }
@@ -572,13 +588,16 @@ impl DlNatives {
     #[cfg(target_os = "linux")]
     pub fn open_memfd(&mut self, fd: blaze_sys::posix::io::OwnedFd, record: RecordId) -> Result<u64, RunModeError> {
         let mut proc_path = [0u8; 48];
-        let len = format_proc_fd_path(fd.fd().raw(), &mut proc_path);
-        let base = self.open_path(&proc_path[..len], record)?;
-        if self.memfd_len < self.memfds.len() {
-            self.memfds[self.memfd_len] = Some(fd);
-            self.memfd_len += 1;
+        let path = format_proc_fd_path(fd.fd().raw(), &mut proc_path)
+            .ok_or(RunModeError::Native(NativeError::Path { record, len: 48 }))?;
+        let was_closed = self.handle.is_null();
+        let result = self.open_path(path, record);
+        // dlopen commits the handle before dlsym and dladdr can refuse the
+        // descriptor. Pin its path even on those errors, never on a retry.
+        if was_closed && !self.handle.is_null() {
+            self.primary_memfd = Some(fd);
         }
-        Ok(base)
+        result
     }
 
     /// Opens an auxiliary embedded dynamic library from a sealed Linux executable memfd via
@@ -587,18 +606,25 @@ impl DlNatives {
     #[cfg(target_os = "linux")]
     pub fn open_auxiliary_memfd(&mut self, fd: blaze_sys::posix::io::OwnedFd, record: RecordId) -> Result<(), RunModeError> {
         let mut proc_path = [0u8; 48];
-        let len = format_proc_fd_path(fd.fd().raw(), &mut proc_path);
-        self.open_auxiliary_path(&proc_path[..len], record)?;
-        if self.memfd_len < self.memfds.len() {
-            self.memfds[self.memfd_len] = Some(fd);
-            self.memfd_len += 1;
-        }
+        let path = format_proc_fd_path(fd.fd().raw(), &mut proc_path)
+            .ok_or(RunModeError::Native(NativeError::Path { record, len: 48 }))?;
+        let index = self.extra_len;
+        self.open_auxiliary_path(path, record)?;
+        let slot = self.auxiliary_memfds.get_mut(index).ok_or_else(|| {
+            RunModeError::Native(NativeError::Refused {
+                record, said: Said::new("too many embedded native memfds"),
+            })
+        })?;
+        *slot = Some(fd);
         Ok(())
     }
 
     /// The `dlerror` text of the last failed `dlopen`, for the driver's message.
     pub fn said(&self) -> &str {
-        core::str::from_utf8(&self.said[..self.said_len]).unwrap_or("(dlerror's text is not UTF-8)")
+        let Some(bytes) = self.said.get(..self.said_len) else {
+            return "(invalid dlerror length)";
+        };
+        core::str::from_utf8(bytes).unwrap_or("(dlerror's text is not UTF-8)")
     }
 
     #[cfg(unix)]
@@ -613,7 +639,9 @@ impl DlNatives {
         // SAFETY: as above: a NUL-terminated string.
         let bytes = unsafe { core::ffi::CStr::from_ptr(text) }.to_bytes();
         let n = bytes.len().min(SAID_MOST);
-        self.said[..n].copy_from_slice(&bytes[..n]);
+        for (dst, &src) in self.said.iter_mut().zip(bytes) {
+            *dst = src;
+        }
         self.said_len = n;
     }
 
@@ -626,7 +654,8 @@ impl DlNatives {
         impl fmt::Write for Buf<'_> {
             fn write_str(&mut self, s: &str) -> fmt::Result {
                 let take = s.len().min(self.dst.len().saturating_sub(self.len));
-                self.dst[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+                self.dst.get_mut(self.len..self.len + take).ok_or(fmt::Error)?
+                    .copy_from_slice(s.as_bytes().get(..take).ok_or(fmt::Error)?);
                 self.len += take;
                 Ok(())
             }
@@ -673,18 +702,15 @@ impl DlNatives {
                 return Err(NativeError::Path { record, len: cstr.to_bytes().len() });
             };
             let mut wide = [0u16; PATH_MOST];
-            let mut wlen = 0usize;
-            for unit in text.encode_utf16() {
-                if wlen + 1 >= wide.len() {
-                    return Err(NativeError::Path { record, len: wlen + 1 });
-                }
-                wide[wlen] = unit;
+            // UTF-16 code unit count cannot exceed the UTF-8 byte count.
+            let mut wlen = 1usize;
+            for (dst, unit) in wide.iter_mut().zip(text.encode_utf16()) {
+                *dst = unit;
                 wlen += 1;
             }
-            wide[wlen] = 0;
-            wlen += 1;
-            // SAFETY: `wide[..wlen]` is NUL-terminated UTF-16 naming the verified library file.
-            match unsafe { blaze_sys::windows::system::load_library_w(&wide[..wlen]) } {
+            let path = wide.get(..wlen).ok_or(NativeError::Path { record, len: wlen })?;
+            // SAFETY: the final zero follows the encoded, verified library path.
+            match unsafe { blaze_sys::windows::system::load_library_w(path) } {
                 Ok(handle) => Ok(handle),
                 Err(err) => {
                     self.keep_win_error(err);
@@ -750,26 +776,15 @@ impl DlNatives {
 }
 
 #[cfg(target_os = "linux")]
-fn format_proc_fd_path(fd: core::ffi::c_int, out: &mut [u8; 48]) -> usize {
-    const PREFIX: &[u8] = b"/proc/self/fd/";
-    out[..PREFIX.len()].copy_from_slice(PREFIX);
-    let mut digits = [0u8; 16];
-    let mut n = u64::try_from(fd).unwrap_or(0);
-    let mut d = 0usize;
-    if n == 0 {
-        digits[0] = b'0';
-        d = 1;
-    } else {
-        while n > 0 {
-            digits[d] = b'0' + (n % 10) as u8;
-            n /= 10;
-            d += 1;
-        }
+pub(crate) fn format_proc_fd_path(fd: core::ffi::c_int, out: &mut [u8; 48]) -> Option<&[u8]> {
+    use std::io::Write as _;
+    let capacity = out.len();
+    let mut dst = out.as_mut_slice();
+    if write!(dst, "/proc/self/fd/{fd}").is_err() {
+        return None;
     }
-    for i in 0..d {
-        out[PREFIX.len() + i] = digits[d - 1 - i];
-    }
-    PREFIX.len() + d
+    let written = capacity - dst.len();
+    out.get(..written)
 }
 
 impl Natives for DlNatives {
@@ -784,7 +799,9 @@ impl Natives for DlNatives {
             return Err(NativeError::Twice { record });
         }
         let mut path = [0u8; PATH_MOST];
-        if record_path(&self.folder[..self.folder_len], record, &mut path).is_err() {
+        let folder = self.folder.get(..self.folder_len)
+            .ok_or(NativeError::Path { record, len: self.folder_len + 66 })?;
+        if record_path(folder, record, &mut path).is_err() {
             // `new` checked the length; kept named all the same.
             return Err(NativeError::Path { record, len: self.folder_len + 66 });
         }
@@ -852,7 +869,7 @@ impl Natives for DlNatives {
             return None;
         }
         let mut cname = [0u8; NAME_MOST];
-        cname[..name.len()].copy_from_slice(name.as_bytes());
+        cname.get_mut(..name.len())?.copy_from_slice(name.as_bytes());
         #[cfg(unix)]
         {
             if !self.handle.is_null() {
@@ -865,7 +882,7 @@ impl Natives for DlNatives {
                     return Some(found);
                 }
             }
-            for &aux in &self.extra_handles[..self.extra_len] {
+            for &aux in self.extra_handles.iter().take(self.extra_len) {
                 // SAFETY: each auxiliary handle came from a live `dlopen` call in declared bundle
                 // order and is never closed for the process's life; `cname` is NUL-terminated.
                 let address = unsafe { dyld::dlsym(aux, cname.as_ptr().cast()) };
@@ -884,7 +901,7 @@ impl Natives for DlNatives {
                     return Some((proc_fn as *const ()).expose_provenance() as u64);
                 }
             }
-            for &aux in &self.extra_handles[..self.extra_len] {
+            for &aux in self.extra_handles.iter().take(self.extra_len) {
                 // SAFETY: `aux` is a live `HMODULE` and `cname` is NUL-terminated.
                 if let Some(proc_fn) = unsafe {
                     blaze_sys::windows::system::GetProcAddress(aux, cname.as_ptr())

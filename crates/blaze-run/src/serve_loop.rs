@@ -590,7 +590,7 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
         let mut at = heap.len() - 1;
         while at > 0 {
             let up = (at - 1) / 2;
-            if heap[up] <= heap[at] {
+            if !heap.get(up).is_some_and(|parent| *parent > entry) {
                 break;
             }
             heap.swap(up, at);
@@ -600,28 +600,26 @@ impl<'a, H: Handles, P: Planted<ServePlant>> ServeLoop<'a, H, P> {
     }
 
     fn heap_pop(&mut self) -> Option<(Nanos, ChildId)> {
-        let len = self.deadlines.len();
-        if len == 0 {
-            return None;
-        }
-        self.deadlines.as_mut_slice().swap(0, len - 1);
-        let top = self.deadlines.pop();
+        let last = self.deadlines.pop()?;
         let heap = self.deadlines.as_mut_slice();
+        let Some(first) = heap.first_mut() else { return Some(last) };
+        let top = core::mem::replace(first, last);
         let mut at = 0;
         loop {
             let left = 2 * at + 1;
-            if left >= heap.len() {
-                break;
-            }
+            let Some(left_child) = heap.get(left) else { break };
             let right = left + 1;
-            let least = if right < heap.len() && heap[right] < heap[left] { right } else { left };
-            if heap[at] <= heap[least] {
+            let (least, child) = match heap.get(right) {
+                Some(other) if other < left_child => (right, other),
+                Some(_) | None => (left, left_child),
+            };
+            if last <= *child {
                 break;
             }
             heap.swap(at, least);
             at = least;
         }
-        top
+        Some(top)
     }
 }
 

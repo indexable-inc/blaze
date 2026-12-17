@@ -329,7 +329,7 @@ extern "C" fn traced_malloc(size: usize) -> *mut c_void {
             current_thread_id(),
             AllocOp::Malloc,
             now_ns(),
-            ptr as usize as u64,
+            ptr.addr() as u64,
             size as u64,
             frames,
         ));
@@ -349,7 +349,7 @@ extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
             current_thread_id(),
             AllocOp::Calloc,
             now_ns(),
-            ptr as usize as u64,
+            ptr.addr() as u64,
             total as u64,
             frames,
         ));
@@ -369,7 +369,7 @@ unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_voi
             current_thread_id(),
             AllocOp::Realloc,
             now_ns(),
-            out as usize as u64,
+            out.addr() as u64,
             size as u64,
             frames,
         ));
@@ -395,7 +395,7 @@ unsafe extern "C" fn traced_posix_memalign(
             current_thread_id(),
             AllocOp::PosixMemalign,
             now_ns(),
-            ptr as usize as u64,
+            ptr.addr() as u64,
             size as u64,
             frames,
         ));
@@ -413,7 +413,7 @@ unsafe extern "C" fn traced_free(ptr: *mut c_void) {
             current_thread_id(),
             AllocOp::Free,
             now_ns(),
-            ptr as usize as u64,
+            ptr.addr() as u64,
             0,
             frames,
         ));
@@ -435,8 +435,8 @@ unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> i
         IoOp::Read,
         end,
         end.saturating_sub(start),
-        fd as i64 as u64,
-        ret as i64 as u64,
+        i64::from(fd).cast_unsigned(),
+        ret.cast_unsigned() as u64,
         lr,
     ));
     ret
@@ -455,8 +455,8 @@ unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -
         IoOp::Write,
         end,
         end.saturating_sub(start),
-        fd as i64 as u64,
-        ret as i64 as u64,
+        i64::from(fd).cast_unsigned(),
+        ret.cast_unsigned() as u64,
         lr,
     ));
     ret
@@ -475,8 +475,8 @@ unsafe extern "C" fn traced_close(fd: c_int) -> c_int {
         IoOp::Close,
         end,
         end.saturating_sub(start),
-        fd as i64 as u64,
-        ret as i64 as u64,
+        i64::from(fd).cast_unsigned(),
+        i64::from(ret).cast_unsigned(),
         lr,
     ));
     ret
@@ -499,8 +499,8 @@ unsafe extern "C" fn traced_connect(
         IoOp::Connect,
         end,
         end.saturating_sub(start),
-        fd as i64 as u64,
-        ret as i64 as u64,
+        i64::from(fd).cast_unsigned(),
+        i64::from(ret).cast_unsigned(),
         lr,
     ));
     ret
@@ -519,8 +519,8 @@ unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
         IoOp::Getenv,
         end,
         end.saturating_sub(start),
-        name as usize as u64,
-        ret as usize as u64,
+        name.addr() as u64,
+        ret.addr() as u64,
         lr,
     ));
     ret
@@ -618,7 +618,7 @@ fn clear_lock_holder(mutex_addr: u64, tid: u32) {
 unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let lr = caller_return_addr();
     let tid = current_thread_id();
-    let addr = mutex as usize as u64;
+    let addr = mutex.addr() as u64;
     let (prev_holder_tid, prev_holder_pc) = read_lock_holder(addr);
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `pthread_mutex_lock` contract.
@@ -642,7 +642,7 @@ unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pth
 #[cfg(unix)]
 // SAFETY: Caller owns the initialized mutex and keeps it live through release.
 unsafe extern "C" fn traced_mutex_unlock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
-    let addr = mutex as usize as u64;
+    let addr = mutex.addr() as u64;
     clear_lock_holder(addr, current_thread_id());
     // SAFETY: forwarded from caller with POSIX `pthread_mutex_unlock` contract.
     unsafe { blaze_sys::posix::thread::pthread_mutex_unlock(mutex) }
@@ -701,15 +701,14 @@ impl Table {
     pub fn bind(os: Os) -> Result<Table, TableError> {
         let mut table = Table { os, data: [("", 0); MOST_DATA_ROWS], count: 0 };
         for row in NAMES.iter().filter(|row| row.how == How::Data && row.on.has(os)) {
-            if table.count == MOST_DATA_ROWS {
-                return Err(TableError::TooManyData { os, most: MOST_DATA_ROWS });
-            }
+            let dest = table.data.get_mut(table.count)
+                .ok_or(TableError::TooManyData { os, most: MOST_DATA_ROWS })?;
             let at = match binding(row.c, os) {
                 Ok(Binding::Here(at)) => at,
                 Ok(Binding::Own) => return Err(TableError::DataUnbound { name: row.c, why: Unbound::NotInTable }),
                 Err(refused) => return Err(TableError::DataUnbound { name: row.c, why: refused.why }),
             };
-            table.data[table.count] = (row.c, at);
+            *dest = (row.c, at);
             table.count += 1;
         }
         Ok(table)
@@ -740,7 +739,7 @@ impl Bind for Table {
 
     fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
         // A data row: the address `bind` took on the layer's thread; the cell is not touched.
-        if let Some(&(_, at)) = self.data[..self.count].iter().find(|(row, _)| *row == name) {
+        if let Some(&(_, at)) = self.data.iter().take(self.count).find(|(row, _)| *row == name) {
             return Ok(at as u64);
         }
         if matches!(find(name, self.os), Ok(row) if row.how == How::Data) {

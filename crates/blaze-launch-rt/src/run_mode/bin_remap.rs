@@ -177,7 +177,8 @@ fn install_scratch(alloc: Alloc<'static>) -> Result<&'static ScratchPool, BinRem
             ptr
         }
         Err(existing) => {
-            let base = NonNull::new(pool.get().0[0].base).ok_or(BinRemapError::ScratchAllocFailed)?;
+            let base = pool.get().0.first().and_then(|slot| NonNull::new(slot.base))
+                .ok_or(BinRemapError::ScratchAllocFailed)?;
             // SAFETY: the losing pool was never visible. Slot zero starts its entire private mapping.
             unsafe { io::munmap(base, SCRATCH_SLOTS * SCRATCH_SLOT_BYTES) }
                 .map_err(|_| BinRemapError::ScratchAllocFailed)?;
@@ -427,9 +428,9 @@ fn embedded_entry<'a>(mut entries: &'a [Entry], input: &[u8]) -> Option<&'a Entr
     let mut matched = None;
     for (i, &byte) in input.iter().enumerate() {
         let lo = entries.partition_point(|e| e.guest.get().0.get(i).copied() < Some(byte));
-        entries = &entries[lo..];
+        entries = entries.get(lo..)?;
         let n = entries.partition_point(|e| e.guest.get().0.get(i) == Some(&byte));
-        entries = &entries[..n];
+        entries = entries.get(..n)?;
         let Some(first) = entries.first() else { break };
         if first.guest.len() == i + 1 && input.get(i + 1).is_none_or(|&b| !is_path_cont(b)) {
             matched = Some(first);
@@ -464,7 +465,7 @@ fn measure_rewrite(input: &[u8], entries: &[Entry]) -> Result<MeasureResult, ()>
             break;
         };
         let prev_ok = hit == 0 || input.get(hit - 1).is_none_or(|&b| !is_path_cont(b));
-        let matched = if prev_ok { embedded_entry(entries, &input[hit..]) } else { None };
+        let matched = if prev_ok { embedded_entry(entries, input.get(hit..).ok_or(())?) } else { None };
         let Some(entry) = matched else {
             let copy_end = hit + GUEST_PREFIX.len();
             if changed {
@@ -521,7 +522,7 @@ fn rewrite_bytes(
             break;
         };
         let prev_ok = hit == 0 || input.get(hit - 1).is_none_or(|&b| !is_path_cont(b));
-        let matched = if prev_ok { embedded_entry(entries, &input[hit..]) } else { None };
+        let matched = if prev_ok { embedded_entry(entries, input.get(hit..).ok_or(())?) } else { None };
         let Some(entry) = matched else {
             let copy_end = hit + GUEST_PREFIX.len();
             if changed {
@@ -1503,12 +1504,12 @@ pub(crate) fn open_needs_mode(oflag: c_int) -> bool {
     #[cfg(target_os = "linux")]
     {
         // Linux UAPI __O_TMPFILE plus the architecture-specific O_DIRECTORY.
-        let tmpfile = 0o20000000 | io::OpenFlags::DIRECTORY.bits() as c_int;
+        let tmpfile = 0o20000000 | io::OpenFlags::DIRECTORY.bits().cast_signed();
         if oflag & tmpfile == tmpfile {
             return true;
         }
     }
-    oflag & io::OpenFlags::CREATE.bits() as c_int != 0
+    oflag & io::OpenFlags::CREATE.bits().cast_signed() != 0
 }
 
 // Darwin's 16-bit mode_t undergoes C integer promotion. Linux mode_t is unsigned int.

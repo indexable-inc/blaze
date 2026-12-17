@@ -79,16 +79,17 @@ impl core::error::Error for Bad {}
 
 fn head(major: u8, value: u64, out: &mut GuardedVec<'_, u8>) {
     let major = major << 5;
+    let [_, _, _, _, a, b, c, d] = value.to_be_bytes();
     match value {
-        0..=23 => out.push(major | value as u8),
-        24..=0xff => out.extend_from_slice(&[major | 24, value as u8]),
+        0..=23 => out.push(major | d),
+        24..=0xff => out.extend_from_slice(&[major | 24, d]),
         0x100..=0xffff => {
             out.push(major | 25);
-            out.extend_from_slice(&(value as u16).to_be_bytes());
+            out.extend_from_slice(&[c, d]);
         }
         0x1_0000..=0xffff_ffff => {
             out.push(major | 26);
-            out.extend_from_slice(&(value as u32).to_be_bytes());
+            out.extend_from_slice(&[a, b, c, d]);
         }
         _ => {
             out.push(major | 27);

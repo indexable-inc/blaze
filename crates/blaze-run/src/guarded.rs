@@ -75,13 +75,15 @@ impl<'a, T> GuardedVec<'a, T> {
     // elements stay initialized until truncate, including on predicate panic.
     fn compact(&mut self, mut keep: impl FnMut(&T, Option<&T>) -> bool) {
         let mut kept: usize = 0;
-        for i in 0..self.len() {
-            if keep(&self[i], kept.checked_sub(1).map(|last| &self[last])) {
+        let mut i = 0;
+        while let Some(item) = self.get(i) {
+            if keep(item, kept.checked_sub(1).and_then(|last| self.get(last))) {
                 if kept != i {
                     self.swap(kept, i);
                 }
                 kept += 1;
             }
+            i += 1;
         }
         self.truncate(kept);
     }

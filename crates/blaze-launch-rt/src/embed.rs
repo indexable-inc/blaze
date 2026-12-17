@@ -53,6 +53,7 @@ impl ImageCache {
         &self,
         digest: [u8; 32],
         prepare: impl FnOnce() -> Result<CachedImage, E>,
+        mismatch: impl FnOnce() -> E,
     ) -> Result<Arc<CachedImage>, E> {
         // The lock protects only replacement of a complete immutable Arc.
         let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -60,7 +61,9 @@ impl ImageCache {
             return Ok(Arc::clone(image));
         }
         let image = Arc::new(prepare()?);
-        assert_eq!(image.digest(), digest, "image prepared for a different record");
+        if image.digest() != digest {
+            return Err(mismatch());
+        }
         let mut last = lock();
         if let Some(existing) = last.as_ref().filter(|existing| existing.digest() == digest) {
             return Ok(Arc::clone(existing));
@@ -513,13 +516,14 @@ impl fmt::Display for EmbedError {
             EmbedError::Sys(why) => write!(f, "embedded runtime OS mapping error: {why}"),
             EmbedError::Store(why) => write!(f, "embedded runtime store read error: {why}"),
             EmbedError::RecordNotFound { id } => {
-                write!(f, "embedded runtime record {} not found in store", blaze_hex::Hex(&id.0[..8]))
+                let prefix = id.0.first_chunk::<8>().ok_or(fmt::Error)?;
+                write!(f, "embedded runtime record {} not found in store", blaze_hex::Hex(prefix))
             }
             EmbedError::DigestMismatch { what, expected, got } => write!(
                 f,
                 "embedded runtime {what} BLAKE3 digest mismatch (expected {}, got {})",
-                blaze_hex::Hex(&expected[..8]),
-                blaze_hex::Hex(&got[..8]),
+                blaze_hex::Hex(expected.first_chunk::<8>().ok_or(fmt::Error)?),
+                blaze_hex::Hex(got.first_chunk::<8>().ok_or(fmt::Error)?),
             ),
             EmbedError::PageSizeMismatch { image, host } => write!(
                 f,
@@ -852,8 +856,11 @@ impl EmbeddedRuntime {
             (other, _) => EmbedError::Bzex(other),
         };
         if let Some(expected) = opts.expected_digest {
-            let image = IMAGE_CACHE.get_or_prepare(expected, || CachedImage::new(boot_bytes, expected))
-                .map_err(verify_error)?;
+            let image = IMAGE_CACHE.get_or_prepare(
+                expected,
+                || CachedImage::new(boot_bytes, expected),
+                || BzexError::DigestMismatch,
+            ).map_err(verify_error)?;
             // The bytes API promises to check the caller's actual input, even
             // when an earlier launch already authenticated the requested id.
             if image.view().raw() != boot_bytes {
@@ -929,7 +936,8 @@ impl EmbeddedRuntime {
         }
 
         let layout = DriverLayout {
-            slots: bzex::MOST_SLOTS as u32,
+            slots: u32::try_from(bzex::MOST_SLOTS)
+                .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "slot capacity" }))?,
             stubs: usize::try_from(geom.stubs)
                 .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "stubs" }))?,
             thunks: usize::try_from(geom.thunks)
@@ -1553,10 +1561,12 @@ impl EmbeddedRuntime {
         }
         for (p, &slot) in prepared.iter().zip(&target_slots) {
             let idx = slot.0 as usize;
-            if self.placed_slots.len() <= idx {
-                self.placed_slots.resize(idx + 1, false);
+            if let Some(placed) = self.placed_slots.get_mut(idx) {
+                *placed = true;
+            } else {
+                self.placed_slots.resize(idx, false);
+                self.placed_slots.push(true);
             }
-            self.placed_slots[idx] = true;
             if let Some(ref name) = p.name {
                 self.by_name.insert(name.clone(), slot);
             }
@@ -1838,17 +1848,18 @@ mod tests {
         let bytes = build_test_bzex(&[("answer", emit_ret_const(42))], "host_sym");
         let id = bzex::record_id(&bytes);
         let mut winner = None;
+        let mismatch = || BzexError::DigestMismatch;
         let image = cache.get_or_prepare(id, || {
             // Simulate a second miss publishing while the first is preparing.
-            winner = Some(cache.get_or_prepare(id, || CachedImage::new(&bytes, id))?);
+            winner = Some(cache.get_or_prepare(id, || CachedImage::new(&bytes, id), mismatch)?);
             CachedImage::new(&bytes, id)
-        }).expect("race");
+        }, mismatch).expect("race");
         assert!(Arc::ptr_eq(&image, &winner.expect("winner")));
-        let hit = cache.get_or_prepare(id, || Err(())).expect("no new read");
+        let hit = cache.get_or_prepare(id, || Err(()), || ()).expect("no new read");
         assert!(Arc::ptr_eq(&image, &hit));
         let next = build_test_bzex(&[("answer", emit_ret_const(43))], "host_sym");
         let next_id = bzex::record_id(&next);
-        cache.get_or_prepare(next_id, || CachedImage::new(&next, next_id)).expect("replace");
+        cache.get_or_prepare(next_id, || CachedImage::new(&next, next_id), mismatch).expect("replace");
         assert_eq!(image.view().raw(), bytes.as_slice());
     }
 

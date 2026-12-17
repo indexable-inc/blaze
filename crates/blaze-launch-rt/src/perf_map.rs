@@ -157,9 +157,9 @@ pub fn format_perf_map_path(pid: u32, out: &mut [u8]) -> Result<usize, PerfMapEr
     let mut digits = [0u8; 10];
     let mut n = 0usize;
     let mut v = pid;
-    loop {
+    for digit in &mut digits {
         let rem = u8::try_from(v % 10).unwrap_or(0);
-        digits[n] = b'0' + rem;
+        *digit = b'0' + rem;
         n += 1;
         v /= 10;
         if v == 0 {
@@ -175,37 +175,11 @@ pub fn format_perf_map_path(pid: u32, out: &mut [u8]) -> Result<usize, PerfMapEr
             have: out.len(),
         });
     }
-    let mut pos = 0usize;
-    out[pos..pos + prefix.len()].copy_from_slice(prefix);
-    pos += prefix.len();
-    while n > 0 {
-        n -= 1;
-        out[pos] = digits[n];
-        pos += 1;
+    let path = prefix.iter().chain(digits.iter().take(n).rev()).chain(suffix);
+    for (dest, byte) in out.iter_mut().zip(path) {
+        *dest = *byte;
     }
-    out[pos..pos + suffix.len()].copy_from_slice(suffix);
-    pos += suffix.len();
-    Ok(pos)
-}
-
-/// Formats lowercase hex without `0x` prefix into `digits` and returns the written slice length.
-fn encode_hex_u64(value: u64, buf: &mut [u8; 16]) -> usize {
-    let mut n = 0usize;
-    let mut started = false;
-    let mut shift = 60u32;
-    loop {
-        let nibble = u8::try_from((value >> shift) & 0xf).unwrap_or(0);
-        if nibble != 0 || started || shift == 0 {
-            started = true;
-            buf[n] = blaze_hex::digit(nibble);
-            n += 1;
-        }
-        if shift == 0 {
-            break;
-        }
-        shift -= 4;
-    }
-    n
+    Ok(needed)
 }
 
 /// Formats one standard `/tmp/perf-<pid>.map` line into `out`:
@@ -217,10 +191,12 @@ pub fn format_perf_map_line(entry: &PerfMapEntry, out: &mut [u8]) -> Result<usiz
     if entry.size == 0 || entry.pc_end().is_none() {
         return Err(PerfMapError::EmptyOrOverflowRange);
     }
-    let mut start_hex = [0u8; 16];
-    let start_len = encode_hex_u64(entry.pc_start, &mut start_hex);
-    let mut size_hex = [0u8; 16];
-    let size_len = encode_hex_u64(entry.size, &mut size_hex);
+    let start = blaze_hex::encode_u64(entry.pc_start);
+    let size = blaze_hex::encode_u64(entry.size);
+    let start_len = (64 - entry.pc_start.leading_zeros()).div_ceil(4).max(1);
+    let size_len = (64 - entry.size.leading_zeros()).div_ceil(4);
+    let start_len = usize::try_from(start_len).map_err(|_| PerfMapError::EmptyOrOverflowRange)?;
+    let size_len = usize::try_from(size_len).map_err(|_| PerfMapError::EmptyOrOverflowRange)?;
     let sym_bytes = if entry.symbol.is_empty() {
         b"<unnamed>".as_slice()
     } else {
@@ -235,25 +211,20 @@ pub fn format_perf_map_line(entry: &PerfMapEntry, out: &mut [u8]) -> Result<usiz
         });
     }
 
-    let mut pos = 0usize;
-    out[pos..pos + start_len].copy_from_slice(&start_hex[..start_len]);
-    pos += start_len;
-    out[pos] = b' ';
-    pos += 1;
-    out[pos..pos + size_len].copy_from_slice(&size_hex[..size_len]);
-    pos += size_len;
-    out[pos] = b' ';
-    pos += 1;
-    for &b in sym_bytes {
-        out[pos] = match b {
-            b'\n' | b'\r' | 0 => b'_',
-            other => other,
-        };
-        pos += 1;
+    let symbol = sym_bytes.iter().map(|&b| match b {
+        b'\n' | b'\r' | 0 => b'_',
+        other => other,
+    });
+    let line = start.into_iter().skip(16 - start_len)
+        .chain([b' '])
+        .chain(size.into_iter().skip(16 - size_len))
+        .chain([b' '])
+        .chain(symbol)
+        .chain([b'\n']);
+    for (dest, byte) in out.iter_mut().zip(line) {
+        *dest = byte;
     }
-    out[pos] = b'\n';
-    pos += 1;
-    Ok(pos)
+    Ok(needed)
 }
 
 /// Parses a single `perf-<pid>.map` line (`<hex_start> <hex_size> <symbol>`) back into
@@ -308,7 +279,7 @@ impl<const N: usize> PerfMapIndex<N> {
 
     /// Sorted active entries.
     pub fn entries(&self) -> &[PerfMapEntry] {
-        &self.entries[..self.len]
+        self.entries.split_at(self.len).0
     }
 
     /// Inserts `entry`, keeping entries strictly ascending and non-overlapping.
@@ -322,34 +293,32 @@ impl<const N: usize> PerfMapIndex<N> {
         if self.len >= N {
             return Err(PerfMapError::TableFull { capacity: N });
         }
-        let active = &self.entries[..self.len];
+        let active = self.entries();
         let pos = active.partition_point(|existing| existing.pc_start < entry.pc_start);
-        if let Some(prev_idx) = pos.checked_sub(1) {
-            let prev_end = self.entries[prev_idx].pc_end().unwrap_or(u64::MAX);
+        if let Some(prev) = active.split_at(pos).0.last() {
+            let prev_end = prev.pc_end().unwrap_or(u64::MAX);
             if prev_end > entry.pc_start {
                 return Err(PerfMapError::Overlap {
                     pc_start: entry.pc_start,
                 });
             }
         }
-        if pos < self.len && end > self.entries[pos].pc_start {
+        if active.get(pos).is_some_and(|next| end > next.pc_start) {
             return Err(PerfMapError::Overlap {
                 pc_start: entry.pc_start,
             });
         }
-        let mut idx = self.len;
-        while idx > pos {
-            self.entries[idx] = self.entries[idx - 1];
-            idx -= 1;
+        let mut carry = entry;
+        for slot in self.entries.iter_mut().take(self.len + 1).skip(pos) {
+            core::mem::swap(slot, &mut carry);
         }
-        self.entries[pos] = entry;
         self.len += 1;
         Ok(())
     }
 
     /// `O(log N)` binary search for the entry covering `pc`.
     pub fn lookup(&self, pc: u64) -> Option<&PerfMapEntry> {
-        let active = &self.entries[..self.len];
+        let active = self.entries();
         let idx = active.partition_point(|entry| entry.pc_start <= pc);
         let prev = idx.checked_sub(1)?;
         let candidate = active.get(prev)?;
@@ -376,7 +345,7 @@ pub fn write_perf_map_entries(pid: u32, entries: &[PerfMapEntry]) -> Result<usiz
     let mut path_raw = [0u8; PERF_MAP_PATH_MAX];
     let path_len = format_perf_map_path(pid, &mut path_raw)?;
     let mut path_nul = [0u8; PERF_MAP_PATH_MAX + 1];
-    let path = Path::in_buffer(&path_raw[..path_len], &mut path_nul)
+    let path = Path::in_buffer(path_raw.split_at(path_len).0, &mut path_nul)
         .map_err(|e| PerfMapError::Syscall { errno: i32::from(e.raw()) })?;
     let flags = OpenFlags::WRITE
         | OpenFlags::CREATE
@@ -390,7 +359,7 @@ pub fn write_perf_map_entries(pid: u32, entries: &[PerfMapEntry]) -> Result<usiz
     let mut line_buf = [0u8; PERF_MAP_LINE_MAX];
     for entry in entries {
         let len = format_perf_map_line(entry, &mut line_buf)?;
-        let mut remaining = &line_buf[..len];
+        let mut remaining = line_buf.split_at(len).0;
         while !remaining.is_empty() {
             match io::write(file.fd(), remaining) {
                 Ok(0) => {
@@ -399,8 +368,9 @@ pub fn write_perf_map_entries(pid: u32, entries: &[PerfMapEntry]) -> Result<usiz
                     });
                 }
                 Ok(n) => {
-                    total_written += n;
-                    remaining = &remaining[n..];
+                    let invalid = PerfMapError::Syscall { errno: i32::from(Errno::Io.raw()) };
+                    remaining = remaining.get(n..).ok_or(invalid)?;
+                    total_written = total_written.checked_add(n).ok_or(invalid)?;
                 }
                 Err(Errno::Intr) => continue,
                 Err(e) => {
@@ -470,7 +440,7 @@ impl JitDebugMetadataEntry {
         let mut symbol = [0u8; SYMBOL_TEXT_CAP];
         let src = entry.symbol.as_bytes();
         let copy_len = src.len().min(SYMBOL_TEXT_CAP);
-        symbol[..copy_len].copy_from_slice(&src[..copy_len]);
+        symbol.split_at_mut(copy_len).0.copy_from_slice(src.split_at(copy_len).0);
         Ok(Self {
             pc_start: entry.pc_start,
             pc_end,
@@ -485,7 +455,7 @@ impl JitDebugMetadataEntry {
     /// Returns the stored symbol name.
     pub fn symbol_str(&self) -> &str {
         let len = usize::from(self.symbol_len).min(SYMBOL_TEXT_CAP);
-        core::str::from_utf8(&self.symbol[..len]).unwrap_or("")
+        core::str::from_utf8(self.symbol.split_at(len).0).unwrap_or("")
     }
 }
 
@@ -523,7 +493,8 @@ pub fn build_gdb_jit_elf_object(
         frames: &[],
     };
     let mut codes = [dummy_code; MAX_GDB_JIT_BATCH];
-    for (i, entry) in entries.iter().enumerate() {
+    let codes = codes.split_at_mut(entries.len()).0;
+    for (code, entry) in codes.iter_mut().zip(entries) {
         let len = u32::try_from(entry.size).map_err(|_| JitError::TooLarge {
             what: "function code length",
         })?;
@@ -532,7 +503,7 @@ pub fn build_gdb_jit_elf_object(
         } else {
             entry.symbol.as_bytes()
         };
-        codes[i] = Code {
+        *code = Code {
             at: entry.pc_start,
             len,
             instance: InstanceKey([0; 32]),
@@ -541,7 +512,7 @@ pub fn build_gdb_jit_elf_object(
             frames: &[],
         };
     }
-    jit_debug::object(&codes[..entries.len()], arch, &SymbolOnlyLines)
+    jit_debug::object(codes, arch, &SymbolOnlyLines)
 }
 
 /// Builds an in-memory ELF64 symbol object for a sorted slice of [`PerfMapEntry`] items and

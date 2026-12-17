@@ -76,6 +76,43 @@
       "files": [
         "crates/blaze-run/src/jit_sched.rs"
       ]
+    },
+    {
+      "lane": "H327",
+      "severity": "P1",
+      "summary": "Make JIT timeout and shutdown effects deterministic and check runtime and record access.",
+      "mechanism": "Ordered hash maps keep scheduler effects independent of hash bucket order. Checked ranges, iterators and length conversions protect runtime tables and wire records. Source review covered all 31 production files, including property-sim, and found no dependency signature mismatches. Public signatures are unchanged. No compilation or tests were run.",
+      "files": [
+        "crates/blaze-run/src/child.rs",
+        "crates/blaze-run/src/events.rs",
+        "crates/blaze-run/src/first_call.rs",
+        "crates/blaze-run/src/guarded.rs",
+        "crates/blaze-run/src/head.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/judge.rs",
+        "crates/blaze-run/src/lib.rs",
+        "crates/blaze-run/src/offer.rs",
+        "crates/blaze-run/src/oscall.rs",
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/parent/declare.rs",
+        "crates/blaze-run/src/plan.rs",
+        "crates/blaze-run/src/postings.rs",
+        "crates/blaze-run/src/promote.rs",
+        "crates/blaze-run/src/property.rs",
+        "crates/blaze-run/src/registry.rs",
+        "crates/blaze-run/src/report.rs",
+        "crates/blaze-run/src/report/steps.rs",
+        "crates/blaze-run/src/result.rs",
+        "crates/blaze-run/src/serve_loop.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/suite.rs",
+        "crates/blaze-run/src/tapes.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-run/src/viewer.rs",
+        "crates/blaze-run/src/warm_reuse.rs",
+        "crates/blaze-run/src/wire.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ]
     }
   ],
   "open": [

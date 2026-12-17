@@ -212,9 +212,9 @@ impl fmt::Display for WireError {
 
 impl core::error::Error for WireError {}
 
-fn digest(header: &[u8], body: &[u8]) -> [u8; 32] {
+fn digest(header: &[u8; DIGESTED], body: &[u8]) -> [u8; 32] {
     let mut hasher = blaze_blake3::Hasher::new();
-    hasher.update(&header[..DIGESTED]);
+    hasher.update(header);
     hasher.update(body);
     hasher.finalize()
 }
@@ -228,17 +228,15 @@ fn wire_len(what: &'static str, len: usize, cap: usize) -> Result<u32, WireError
 
 /// The header's first 24 bytes.
 fn head(kind: u8, row: u32, body: u32) -> [u8; DIGESTED] {
-    let mut out = [0; DIGESTED];
-    out[..4].copy_from_slice(&MAGIC);
-    out[4..8].copy_from_slice(&VERSION.to_le_bytes());
-    out[8] = kind;
-    out[12..16].copy_from_slice(&row.to_le_bytes());
-    out[16..20].copy_from_slice(&body.to_le_bytes());
-    out
+    let [a, b, c, d] = MAGIC;
+    let [v0, v1, v2, v3] = VERSION.to_le_bytes();
+    let [r0, r1, r2, r3] = row.to_le_bytes();
+    let [b0, b1, b2, b3] = body.to_le_bytes();
+    [a, b, c, d, v0, v1, v2, v3, kind, 0, 0, 0, r0, r1, r2, r3, b0, b1, b2, b3, 0, 0, 0, 0]
 }
 
 fn sorted<T: Ord>(items: &[T], what: &'static str) -> Result<(), WireError> {
-    match items.windows(2).position(|pair| pair[0] >= pair[1]) {
+    match items.iter().zip(items.iter().skip(1)).position(|(a, b)| a >= b) {
         Some(at) => Err(WireError::Order { what, at: at + 1 }),
         None => Ok(()),
     }
@@ -289,8 +287,10 @@ pub fn encode<'b>(report: &Report<'_>, alloc: Alloc<'b>) -> Result<GuardedVec<'b
         body.extend_from_slice(&name.0);
     }
     body.extend_from_slice(text.as_bytes());
-    let sum = digest(&first, &body[HEADER..]);
-    body[DIGESTED..HEADER].copy_from_slice(&sum);
+    let short = WireError::Buffer { len: body.len(), least: HEADER + body_len };
+    let (header, payload) = body.as_mut_slice().split_first_chunk_mut::<HEADER>().ok_or(short)?;
+    let (_, sum) = header.split_at_mut(DIGESTED);
+    sum.copy_from_slice(&digest(&first, payload));
     Ok(body)
 }
 
@@ -298,33 +298,32 @@ pub fn encode<'b>(report: &Report<'_>, alloc: Alloc<'b>) -> Result<GuardedVec<'b
 /// into `out`, which needs [`STACKS_CAP`] bytes at most; the length written. Allocates nothing
 /// and takes no lock: a signal handler calls it.
 pub fn encode_stacks_into(row: u32, frames: &[u64], out: &mut [u8]) -> Result<usize, WireError> {
-    let frames = &frames[..frames.len().min(FRAMES_CAP)];
-    let body_len = STACKS_FIXED + frames.len() * 8;
+    let count = frames.len().min(FRAMES_CAP);
+    let body_len = STACKS_FIXED + count * 8;
     let len = HEADER + body_len;
-    if out.len() < len {
-        return Err(WireError::Buffer { len: out.len(), least: len });
-    }
+    let short = WireError::Buffer { len: out.len(), least: len };
+    let message = out.get_mut(..len).ok_or(short)?;
+    let (header, body) = message.split_first_chunk_mut::<HEADER>().ok_or(short)?;
+    let (prefix, sum) = header.split_at_mut(DIGESTED);
     let first = head(KIND_STACKS, row, wire_len("body", body_len, STACKS_CAP - HEADER)?);
-    let count = wire_len("frame count", frames.len(), FRAMES_CAP)?;
-    out[..DIGESTED].copy_from_slice(&first);
-    out[HEADER..HEADER + 4].copy_from_slice(&count.to_le_bytes());
-    out[HEADER + 4..HEADER + 8].copy_from_slice(&[0; 4]);
-    for (at, frame) in frames.iter().enumerate() {
-        let from = HEADER + STACKS_FIXED + at * 8;
-        out[from..from + 8].copy_from_slice(&frame.to_le_bytes());
+    let count = wire_len("frame count", count, FRAMES_CAP)?;
+    prefix.copy_from_slice(&first);
+    let (fixed, addresses) = body.split_first_chunk_mut::<STACKS_FIXED>().ok_or(short)?;
+    fixed.copy_from_slice(&u64::from(count).to_le_bytes());
+    for (slot, frame) in addresses.chunks_exact_mut(8).zip(frames) {
+        slot.copy_from_slice(&frame.to_le_bytes());
     }
-    let sum = digest(&first, &out[HEADER..len]);
-    out[DIGESTED..HEADER].copy_from_slice(&sum);
+    sum.copy_from_slice(&digest(&first, body));
     Ok(len)
 }
 
 /// How much of `stream`'s front is one message: checks the header's fixed fields and the body's
 /// cap, not the digest or the body ([`open`] does, once the message is whole).
 pub fn frame(stream: &[u8]) -> Result<Frame, WireError> {
-    if stream.len() < HEADER {
+    let Some(prefix) = stream.first_chunk::<HEADER>() else {
         return Ok(Frame::Need { least: HEADER });
-    }
-    let (_, body) = header(stream)?;
+    };
+    let (_, body) = header(prefix)?;
     match stream.len() >= HEADER + body {
         true => Ok(Frame::Whole { len: HEADER + body }),
         false => Ok(Frame::Need { least: HEADER + body }),
@@ -332,15 +331,15 @@ pub fn frame(stream: &[u8]) -> Result<Frame, WireError> {
 }
 
 /// The header's checks: magic, version, kind, zero bytes; the kind and the body's length.
-fn header(bytes: &[u8]) -> Result<(u8, usize), WireError> {
-    if bytes[..4] != MAGIC {
+fn header(bytes: &[u8; HEADER]) -> Result<(u8, usize), WireError> {
+    if !bytes.starts_with(&MAGIC) {
         return Err(WireError::NotThis);
     }
     let version = le32(bytes, 4);
     if version != VERSION {
         return Err(WireError::Version { found: version });
     }
-    let kind = bytes[8];
+    let &[_, _, _, _, _, _, _, _, kind, ..] = bytes;
     let cap = match kind {
         KIND_ENDED => ENDED_BODY_CAP,
         KIND_STACKS => STACKS_CAP - HEADER,
@@ -357,7 +356,8 @@ fn header(bytes: &[u8]) -> Result<(u8, usize), WireError> {
 }
 
 fn zero(bytes: &[u8], from: usize, to: usize) -> Result<(), WireError> {
-    match bytes[from..to].iter().position(|byte| *byte != 0) {
+    let field = bytes.get(from..to).ok_or(WireError::Short { len: bytes.len(), least: to })?;
+    match field.iter().position(|byte| *byte != 0) {
         Some(at) => Err(WireError::NotZero { at: from + at }),
         None => Ok(()),
     }
@@ -373,19 +373,18 @@ pub fn open(bytes: &[u8]) -> Result<Message<'_>, WireError> {
 /// `Plant::TrustTornReport` passes false.
 pub(crate) fn open_with(bytes: &[u8], check_digest: bool) -> Result<Message<'_>, WireError> {
     let len = bytes.len();
-    if len < HEADER {
-        return Err(WireError::Short { len, least: HEADER });
-    }
-    let (kind, body_len) = header(bytes)?;
+    let short = WireError::Short { len, least: HEADER };
+    let (prefix, body) = bytes.split_first_chunk::<HEADER>().ok_or(short)?;
+    let (kind, body_len) = header(prefix)?;
     let want = HEADER + body_len;
     if len != want {
         return Err(WireError::Length { want, len });
     }
-    let body = &bytes[HEADER..];
-    if check_digest && digest(bytes, body) != word(bytes, DIGESTED) {
+    let (first, sum) = prefix.split_first_chunk::<DIGESTED>().ok_or(short)?;
+    if check_digest && digest(first, body).as_slice() != sum {
         return Err(WireError::Digest);
     }
-    let row = le32(bytes, 12);
+    let row = le32(prefix, 12);
     match kind {
         KIND_ENDED => open_ended(row, body).map(Message::Ended),
         _ => open_stacks(row, body).map(Message::Stacks),
@@ -394,9 +393,7 @@ pub(crate) fn open_with(bytes: &[u8], check_digest: bool) -> Result<Message<'_>,
 
 fn open_ended(row: u32, body: &[u8]) -> Result<TestEnded<'_>, WireError> {
     let len = body.len();
-    if len < ENDED_FIXED {
-        return Err(WireError::Short { len, least: ENDED_FIXED });
-    }
+    let (body, payload) = body.split_first_chunk::<ENDED_FIXED>().ok_or(WireError::Short { len, least: ENDED_FIXED })?;
     let at = |offset: usize| HEADER + offset;
     let text_len = le32(body, 4) as usize;
     let entered = le32(body, 8) as usize;
@@ -411,13 +408,14 @@ fn open_ended(row: u32, body: &[u8]) -> Result<TestEnded<'_>, WireError> {
         return Err(WireError::TooLong { what: "read count", len: reads, cap: READS_CAP });
     }
     let want = ENDED_FIXED + NAME * (entered + reads) + text_len;
+    let mismatch = WireError::Length { want: HEADER + want, len: HEADER + len };
     if len != want {
-        return Err(WireError::Length { want: HEADER + want, len: HEADER + len });
+        return Err(mismatch);
     }
     zero(body, 52, ENDED_FIXED).map_err(|_| WireError::NotZero { at: at(52) })?;
-    let Some(keep) = not_kept_of(body[3]) else { return Err(WireError::Tag { at: at(3), byte: body[3] }) };
-    let outcome_tag = body[0];
-    let place = match (body[1], outcome_tag) {
+    let &[outcome_tag, place_tag, refusal_tag, keep_tag, ..] = body;
+    let keep = not_kept_of(keep_tag).ok_or(WireError::Tag { at: at(3), byte: keep_tag })?;
+    let place = match (place_tag, outcome_tag) {
         (0, _) => {
             zero(body, 16, 52).map_err(|_| WireError::NotZero { at: at(16) })?;
             None
@@ -427,20 +425,20 @@ fn open_ended(row: u32, body: &[u8]) -> Result<TestEnded<'_>, WireError> {
         (byte, _) => return Err(WireError::Tag { at: at(1), byte }),
     };
     let names_end = ENDED_FIXED + NAME * (entered + reads);
-    let entered_bytes = &body[ENDED_FIXED..ENDED_FIXED + NAME * entered];
-    let read_bytes = &body[ENDED_FIXED + NAME * entered..names_end];
+    let (entered_bytes, rest) = payload.split_at_checked(NAME * entered).ok_or(mismatch)?;
+    let (read_bytes, text_bytes) = rest.split_at_checked(NAME * reads).ok_or(mismatch)?;
     in_order(entered_bytes, "entered function")?;
     in_order(read_bytes, "outside read")?;
-    let text = core::str::from_utf8(&body[names_end..]).map_err(|_| WireError::NotUtf8 { at: at(names_end) })?;
+    let text = core::str::from_utf8(text_bytes).map_err(|_| WireError::NotUtf8 { at: at(names_end) })?;
     let outcome = match outcome_tag {
-        RETURNED if text_len == 0 && body[2] == 0 => Outcome::Returned,
-        RETURNED if body[2] != 0 => return Err(WireError::NotZero { at: at(2) }),
+        RETURNED if text_len == 0 && refusal_tag == 0 => Outcome::Returned,
+        RETURNED if refusal_tag != 0 => return Err(WireError::NotZero { at: at(2) }),
         RETURNED => return Err(WireError::NotZero { at: at(4) }),
-        PANICKED if body[2] != 0 => return Err(WireError::NotZero { at: at(2) }),
+        PANICKED if refusal_tag != 0 => return Err(WireError::NotZero { at: at(2) }),
         PANICKED => Outcome::Panicked { message: text, at: place },
-        REFUSED => match refusal_of(body[2]) {
+        REFUSED => match refusal_of(refusal_tag) {
             Some(refusal) => Outcome::Refused { refusal, what: text },
-            None => return Err(WireError::Tag { at: at(2), byte: body[2] }),
+            None => return Err(WireError::Tag { at: at(2), byte: refusal_tag }),
         },
         byte => return Err(WireError::Tag { at: at(0), byte }),
     };
@@ -448,22 +446,13 @@ fn open_ended(row: u32, body: &[u8]) -> Result<TestEnded<'_>, WireError> {
 }
 
 fn in_order(names: &[u8], what: &'static str) -> Result<(), WireError> {
-    let count = names.len() / NAME;
-    let mut at = 1;
-    while at < count {
-        if names[(at - 1) * NAME..at * NAME] >= names[at * NAME..(at + 1) * NAME] {
-            return Err(WireError::Order { what, at });
-        }
-        at += 1;
-    }
-    Ok(())
+    let (names, _) = names.as_chunks::<NAME>();
+    sorted(names, what)
 }
 
 fn open_stacks(row: u32, body: &[u8]) -> Result<Stacks<'_>, WireError> {
     let len = body.len();
-    if len < STACKS_FIXED {
-        return Err(WireError::Short { len, least: STACKS_FIXED });
-    }
+    let (body, frames) = body.split_first_chunk::<STACKS_FIXED>().ok_or(WireError::Short { len, least: STACKS_FIXED })?;
     let count = le32(body, 0) as usize;
     if count > FRAMES_CAP {
         return Err(WireError::TooLong { what: "frame count", len: count, cap: FRAMES_CAP });
@@ -473,5 +462,5 @@ fn open_stacks(row: u32, body: &[u8]) -> Result<Stacks<'_>, WireError> {
         return Err(WireError::Length { want: HEADER + want, len: HEADER + len });
     }
     zero(body, 4, 8).map_err(|_| WireError::NotZero { at: HEADER + 4 })?;
-    Ok(Stacks { row, frames: &body[STACKS_FIXED..] })
+    Ok(Stacks { row, frames })
 }
