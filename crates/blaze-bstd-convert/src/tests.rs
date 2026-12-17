@@ -221,7 +221,9 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
     assert_eq!(conv.total_external_edges_after, 0);
     assert!(conv.files.contains_key("crates/demo-derive/src/comptime_migration.rs"));
     let machines = &conv.files["crates/demo-bot/src/sans_io_machines.rs"];
-    assert_eq!(machines.matches("extern crate alloc;").count(), 1);
+    assert!(machines.contains("#![no_std]\n#![forbid(unsafe_code)]"), "{machines}");
+    assert!(machines.contains("bstd::cap::Vec<u8>"), "{machines}");
+    assert!(!machines.contains("extern crate alloc;"), "{machines}");
     assert!(machines.contains("phase: T0,"), "{machines}");
     assert!(machines.contains("pub core__: BotCore<"), "{machines}");
     assert_eq!(machines.matches("pub core_handle:").count(), 1);
@@ -255,6 +257,98 @@ fn colocated_inserts_preserve_input_order() {
 }
 
 #[test]
+fn package_editions_are_local_and_repeatable() {
+    let convert = |text: &str| rewrite_manifest(text, &[], &[], false, None, &[], &[], None, heap());
+    let workspace = "[workspace.package]\nedition = '2024'\n";
+    assert_eq!(convert(workspace), workspace);
+    for edition in ["", "edition = '2021'", "edition.workspace = true", "edition = { workspace = true }",
+        "[package.edition]\nworkspace = true"]
+    {
+        let src = format!("[package] # keep\nname = 'sample'\n{edition}\n{workspace}");
+        let out = convert(&src);
+        assert!(out.contains("edition = \"blaze-2026.11\""), "{out}");
+        assert!(out.ends_with(workspace), "{out}");
+        assert_eq!(convert(&out), out);
+    }
+}
+
+#[test]
+fn converted_library_uses_a_capability_vector_and_explicit_integer_conversion() {
+    let mut snap = WorkspaceSnapshot::default();
+    snap.files.insert("Cargo.toml".to_owned(), "[package]\nname = 'bytes'\nedition = '2024'\n".to_owned());
+    snap.files.insert("src/lib.rs".to_owned(), r#"//! Byte buffer
+pub fn bytes(n: u32) -> Vec<u8> {
+    Vec::with_capacity(n as usize)
+}
+"#.to_owned());
+    let analysis = analyze_workspace(&snap, heap());
+    let result = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap());
+    assert!(result.files["Cargo.toml"].contains("edition = \"blaze-2026.11\""));
+    let code = &result.files["src/lib.rs"];
+    assert!(code.contains("#![no_std]\n#![forbid(unsafe_code)]"), "{code}");
+    assert!(code.contains("-> bstd::cap::Vec<u8>"), "{code}");
+    assert!(code.contains("with alloc = alloc"), "{code}");
+    assert!(code.contains("bstd::cap::Vec::with_capacity(bstd::int::Cast::<u32, usize>::widen(n))"), "{code}");
+    assert!(!code.contains(" as ") && !code.contains("allow("), "{code}");
+    assert!(SourceFile::parse(code, Edition::CURRENT).errors_with_bodies().is_empty(), "{code}");
+}
+
+#[test]
+fn vector_parameters_and_results_share_the_element_lifetime() {
+    let src = "fn echo(items: Vec<String>) -> Vec<String> { items }";
+    let strategy = AllocStrategy::ExplicitAllocHandle;
+    let (once, _, remaining) = rewrite_rust_source(src, &[], strategy);
+    let ty = "bstd::cap::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>>";
+    let signature = format!("fn echo<'a>(items: {ty}, alloc: bstd::mem::Alloc<'a>) -> {ty}");
+    assert!(!remaining && once.contains(&signature), "{once}");
+    assert_eq!(rewrite_rust_source(&once, &[], strategy).0, once);
+}
+
+#[test]
+fn byte_fields_and_repeated_elements_do_not_store_a_grant() {
+    let src = "pub struct Buffer { bytes: Vec<u8> } impl Buffer {}";
+    let mut out = String::new();
+    let stats = crate::rewrite::rewrite_struct_alloc_fields_into(src, &mut out);
+    assert_eq!(stats.structs_changed, 1);
+    assert_eq!(out, "pub struct Buffer { bytes: bstd::cap::Vec<u8> } impl Buffer {}");
+
+    let strategy = AllocStrategy::ExplicitAllocHandle;
+    let (once, _, remaining) = rewrite_rust_source("fn bytes() -> Vec<u8> { vec![7; 3] }", &[], strategy);
+    assert!(!remaining, "{once}");
+    assert!(once.contains("bstd::cap::Vec::from_elem(7, 3)"), "{once}");
+    assert_eq!(once.matches("with alloc = alloc").count(), 1);
+    assert_eq!(rewrite_rust_source(&once, &[], strategy).0, once);
+}
+
+#[test]
+fn unsupported_conversions_preserve_the_snapshot() {
+    for input in [
+        "pub fn address(p: *const u8) -> usize { p as usize }",
+        "fn shadow(x: u8) -> u32 { let x = 1.0; x as u32 }",
+        "#[allow (dead_code)] fn unused() {}",
+    ] {
+        let mut snap = WorkspaceSnapshot::default();
+        snap.files.insert("Cargo.toml".to_owned(), "[package]\nname = 'demo'\n".to_owned());
+        snap.files.insert("src/lib.rs".to_owned(), input.to_owned());
+        let analysis = analyze_workspace(&snap, heap());
+        let result = convert_workspace(&snap, &analysis, &Decisions::default(), None, heap());
+        assert!(result.crate_summaries.is_empty(), "{input}");
+        assert_eq!(result.files, snap.files);
+    }
+}
+
+#[test]
+fn byte_reader_lifts_into_a_capability_vector() {
+    let source = r#"pub fn load() -> Result<Vec<u8>, String> { std::fs::read("f") }"#;
+    let machines = crate::compile_file_functions_opts(source, None, None, crate::SmAllocMode::BstdExplicitAlloc)
+        .expect("byte reader lifts");
+    let machine = machines.first().expect("load");
+    assert!(machine.sans_io_code.contains("bstd::cap::Vec<u8>"));
+    assert!(machine.bstd_driver_code.contains("bstd::cap::Vec::try_from_slice(b.as_slice())"));
+    assert!(machine.sim_test_code.contains("bstd::cap::Vec::new()"));
+}
+
+#[test]
 fn manifest_additions_converge_on_the_first_pass() {
     let src = "[package]\nname = 'sample'\n";
     let features = ["requests".to_owned(), "requests".to_owned()];
@@ -284,7 +378,8 @@ sample = "unchanged"
     let bin = "[[bin]]\nname = \"demo\"\n";
     let src = format!("{package}[dependencies] # keep this comment\nrsa = \"1\"\n{bin}");
     let out = rewrite_manifest(&src, &[], &[], true, None, &[], &[], None, heap());
-    assert!(out.starts_with(package), "{out}");
+    let expected = package.replacen("[package]\n", "[package]\nedition = \"blaze-2026.11\"\n", 1);
+    assert!(out.starts_with(expected.as_str()), "{out}");
     assert!(out.contains("# keep this comment"), "{out}");
     assert!(out.ends_with(bin), "{out}");
     let added = blaze_toml::Document::with_parsed(&out, blaze_toml::Limits::CARGO, heap(), |doc| {
@@ -346,7 +441,7 @@ fn f(alloc: bstd::mem::Alloc<'_>) {
     assert!(rewritten.contains("use core::mem::swap;"));
     assert!(rewritten.contains("use bstd::map::HashMap;"));
     assert!(rewritten.contains("bstd::digest::blake3"));
-    assert!(rewritten.contains("bstd::vec::Vec::new_in(alloc)"));
+    assert!(rewritten.contains("bstd::cap::Vec::new()"));
     assert!(rewritten.contains("bstd::map::MapOpts"));
     assert!(rewritten.contains("m: bstd::map::Map<u32, u32, bstd::hash::FixedState, bstd::mem::Alloc<'_>>"), "{rewritten}");
 
@@ -474,7 +569,7 @@ pub fn record_metric(label: &str) -> u64 {
     assert!(rewritten.contains("clock.now().since_start().saturating_sub(now.since_start())"), "{rewritten}");
     assert!(rewritten.contains("bstd::mem::format_in!(alloc,"), "format! rewritten to format_in!:\n{rewritten}");
     assert!(
-        rewritten.contains("bstd::vec::Vec::with_capacity_in(8, alloc)"),
+        rewritten.contains("bstd::cap::Vec::with_capacity(8)"),
         "Vec::with_capacity rewritten:\n{rewritten}"
     );
     let parsed = SourceFile::parse(&rewritten, Edition::CURRENT);
@@ -784,7 +879,7 @@ fn smoke_root_boundary() {
 
     // 3. Cross-file caller `build_labels` gets explicit `Vec<String>` return type AND forwards `alloc` to `format::format_label(i, alloc)`.
     assert!(
-        lib_rs.contains("pub fn build_labels<'a>(n: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::vec::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::Alloc<'a>>"),
+        lib_rs.contains("pub fn build_labels<'a>(n: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::cap::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>>"),
         "build_labels signature:\n{lib_rs}"
     );
     assert!(lib_rs.contains("format::format_label(i, alloc)"), "cross-file call forwarded:\n{lib_rs}");
@@ -792,11 +887,14 @@ fn smoke_root_boundary() {
     // 4. Transitive caller `timed_build` gets BOTH `alloc` (from `build_labels`) and `clock` (from `Instant::now()`),
     //    rewrites its tuple return type, and forwards `alloc` to `build_labels(n, alloc)`.
     assert!(
-        lib_rs.contains("pub fn timed_build<'a>(n: u32, alloc: bstd::mem::Alloc<'a>, clock: &bstd::clock::Clock) -> (u64, bstd::vec::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::Alloc<'a>>)"),
+        lib_rs.contains("pub fn timed_build<'a>(n: u32, alloc: bstd::mem::Alloc<'a>, clock: &bstd::clock::Clock) -> (u64, bstd::cap::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>>)"),
         "timed_build signature:\n{lib_rs}"
     );
     assert!(lib_rs.contains("build_labels(n, alloc)"), "transitive call forwarded:\n{lib_rs}");
     assert!(lib_rs.contains("clock.now()"), "clock.now rewritten:\n{lib_rs}");
+    assert!(lib_rs.contains("bstd::int::Cast::<u32, usize>::widen(n)"), "{lib_rs}");
+    assert!(lib_rs.contains("bstd::int::Cast::<u128, u64>::truncate("), "{lib_rs}");
+    assert!(!lib_rs.contains(" as "), "{lib_rs}");
 
     // 5. `env::var("APP_TAG")` rewritten to `env.get(&bstd::var!("APP_TAG"))` + threads `env: &bstd::env::Env`.
     assert!(lib_rs.contains("env.get(&bstd::var!(\"APP_TAG\"))"), "env.get rewritten:\n{lib_rs}");
@@ -820,7 +918,7 @@ fn smoke_root_boundary() {
 }
 
 #[test]
-fn cross_crate_propagation_struct_alloc_parameterization_and_collect_in() {
+fn cross_crate_propagation_struct_alloc_parameterization_and_vector_collection() {
     let mut files = BTreeMap::new();
     // Crate 1: `core-fmt` exports `pub fn make_id(n: u32) -> String`
     files.insert(
@@ -905,10 +1003,10 @@ pub fn make_qualified(n: u32) -> String {
         core_rs.contains("pub fn make_id<'a>(n: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::mem::String<bstd::mem::Alloc<'a>>"),
         "core-fmt::make_id rewritten:\n{core_rs}"
     );
-    assert!(app_rs.contains("use bstd::vec::CollectIn as _;"), "CollectIn trait imported:\n{app_rs}");
+    assert!(!app_rs.contains("CollectIn"), "{app_rs}");
     assert!(app_rs.contains("pub struct Cache<'a>"), "Cache parameterized:\n{app_rs}");
     assert!(
-        app_rs.contains("pub items: bstd::vec::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::Alloc<'a>>"),
+        app_rs.contains("pub items: bstd::cap::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>>"),
         "Cache.items field rewritten:\n{app_rs}"
     );
     assert!(
@@ -918,7 +1016,7 @@ pub fn make_qualified(n: u32) -> String {
     assert!(app_rs.contains("impl<'a> Cache<'a>"), "impl<'a> Cache<'a> updated:\n{app_rs}");
     assert!(app_rs.contains("pub struct FfiHeader {"), "#[repr(C)] FfiHeader untouched:\n{app_rs}");
     assert!(app_rs.contains("make_id(i, alloc)"), "imported cross-crate call forwarded:\n{app_rs}");
-    assert!(app_rs.contains(".collect_in(alloc)"), ".collect::<Vec<_>>() rewritten to .collect_in(alloc):\n{app_rs}");
+    assert!(app_rs.contains(".fold(bstd::cap::Vec::new()"), "{app_rs}");
     assert!(
         app_rs.contains("pub fn make_qualified<'a>(n: u32, alloc: bstd::mem::Alloc<'a>) -> bstd::mem::String<bstd::mem::Alloc<'a>>"),
         "cross-crate caller signature propagated:\n{app_rs}"
@@ -1071,7 +1169,7 @@ fn return_type_edits_ignore_foreign_paths_and_const_token_trees() {
     assert_eq!(rewrite_return_type_with_alloc("other::Vec<u8>", "'a"), None);
     let input = "(Vec<u8,>, Wrap<{ f(1, 2) }>, items!(String, Vec<u8>))";
     let output = rewrite_return_type_with_alloc(input, "'a").expect("standard Vec");
-    assert!(output.contains("bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>"), "{output}");
+    assert!(output.contains("bstd::cap::Vec<u8,>"), "{output}");
     assert!(output.ends_with("Wrap<{ f(1, 2) }>, items!(String, Vec<u8>))"), "{output}");
 }
 
@@ -1097,10 +1195,10 @@ fn path_replacement_does_not_expand_its_own_output() {
 }
 
 #[test]
-fn grouped_trait_import_is_reused_by_collect() {
+fn vector_collection_preserves_existing_grouped_imports() {
     let src = "use bstd::vec::{CollectIn as _};\nfn f() { let _ = (0..2).collect::<Vec<_>>(); }";
     let (once, _, _) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
-    assert!(once.contains(".collect_in(alloc)"), "{once}");
+    assert!(once.contains(".fold(bstd::cap::Vec::new()"), "{once}");
     assert_eq!(once.matches("CollectIn").count(), 1, "{once}");
     let (twice, _, _) = rewrite_rust_source(&once, &[], AllocStrategy::ExplicitAllocHandle);
     assert_eq!(twice, once);
@@ -1110,8 +1208,8 @@ fn grouped_trait_import_is_reused_by_collect() {
 fn conditional_collect_import_does_not_cover_unconditional_call() {
     let src = "#[cfg(test)]\nuse bstd::vec::CollectIn as _;\nfn f() { let _ = (0..2).collect::<Vec<_>>(); }";
     let (once, _, _) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
-    assert!(once.starts_with("use bstd::vec::CollectIn as _;\n#[cfg(test)]"), "{once}");
-    assert!(once.contains(".collect_in(alloc)"), "{once}");
+    assert!(once.starts_with("#[cfg(test)]\nuse bstd::vec::CollectIn as _;"), "{once}");
+    assert!(once.contains(".fold(bstd::cap::Vec::new()"), "{once}");
     let (twice, _, _) = rewrite_rust_source(&once, &[], AllocStrategy::ExplicitAllocHandle);
     assert_eq!(twice, once);
 }
@@ -1133,10 +1231,11 @@ type VecLike = Vec<u8>;
 #[test]
 fn comments_and_strings_are_not_crate_attributes() {
     let attr = "#![cfg_attr(not(test), /*keep*/ no_std)]\n";
-    assert_eq!(crate::rewrite::insert_no_std_header(attr, false), attr);
+    let modern = crate::rewrite::insert_no_std_header(attr, false);
+    assert_eq!(modern.trim(), "#![no_std]\n#![forbid(unsafe_code)]");
     let src = "//! #![no_std]\n#![doc = \"extern crate alloc;\"]\n/// attached\npub struct Item;";
     let output = crate::rewrite::insert_no_std_header(src, true);
-    assert!(output.contains("#![cfg_attr(not(test), no_std)]\nextern crate alloc;\n/// attached"), "{output}");
+    assert!(output.contains("#![no_std]\n#![forbid(unsafe_code)]\nextern crate alloc;\n/// attached"), "{output}");
     assert_eq!(crate::rewrite::insert_no_std_header(&output, true), output);
 }
 
@@ -1175,12 +1274,13 @@ fn an_unsupported_policy_never_selects_a_different_hasher() {
 }
 
 #[test]
-fn frame_owned_results_borrow_the_context() {
+fn vector_storage_has_no_allocator_lifetime() {
     let src = "fn out() -> Vec<u8> { vec![1] }";
     let (code, _, remaining) = rewrite_rust_source(src, &[], AllocStrategy::CxFrameScratch);
     assert!(!remaining, "{code}");
-    assert!(code.contains("fn out<'a>(cx: &'a bstd::Cx) -> bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>"), "{code}");
-    assert!(code.contains("bstd::vec::vec_in![bstd::mem::Alloc::of(cx.frame()); 1]"), "{code}");
+    assert!(code.contains("fn out(cx: &bstd::Cx) -> bstd::cap::Vec<u8>"), "{code}");
+    assert!(code.contains("with alloc = bstd::mem::Alloc::of(cx.frame())"), "{code}");
+    assert!(code.contains("[1].into_iter().fold(bstd::cap::Vec::new()"), "{code}");
     assert_eq!(rewrite_rust_source(&code, &[], AllocStrategy::CxFrameScratch).0, code);
 }
 

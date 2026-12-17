@@ -974,6 +974,12 @@ fn a_fetch_of_a_pinned_commit_with_another_tree_is_refused() {
 
 #[test]
 fn days_count_and_turn() {
+    for invalid in ["0000-01-01", "2024-+1-02", "2024-12-+1", "+024-01-01", "é24-01-01", "2024-1-01"] {
+        assert!(matches!(Date::parse(invalid), Err(why) if why.text == invalid));
+    }
+    for valid in ["0001-01-01", "0099-10-31", "2000-02-29", "9999-12-31"] {
+        assert_eq!(Date::parse(valid).map(|date| date.to_string()), Ok(valid.to_owned()));
+    }
     let last = Date { year: u16::MAX, month: 12, day: 31 };
     assert_eq!(last.next(), last);
     assert_eq!(Date::from_unix_days(0).to_string(), "1970-01-01");

@@ -454,26 +454,25 @@ impl<'a> CfgBuilder<'a> {
                 let idx = self.iter_counter;
                 self.iter_counter = idx.checked_add(1)?;
                 let items_var = format!("__for_items_{idx}");
-                let pos_var = format!("__for_idx_{idx}");
-                // supported_effects admits only an owned Vec<String>. Moving
-                // it preserves its allocator and avoids a second collection.
-                let items_init = format!("let {items_var} = {iter_expr};");
-                let pos_init = format!("let mut {pos_var}: usize = 0;");
-                let loop_cond = format!("{pos_var} < {items_var}.len()");
-                let elem_bind = format!("let {pat} = {items_var}[{pos_var}].clone();");
-                let pos_inc = format!("{pos_var} += 1;");
+                let item_var = format!("__for_item_{idx}");
+                // Only an owned Vec<String> is admitted. Reverse once, then move
+                // each element out in source order without a clone or index.
+                let items_init = format!("let mut {items_var} = {iter_expr};");
+                let reverse = format!("{items_var}.reverse();");
+                let loop_cond = format!("let Some({item_var}) = {items_var}.pop()");
+                let elem_bind = format!("let {pat} = {item_var};");
 
                 self.push_stmt(PureStmt {
                     code: items_init,
                     defined_var: Some(items_var),
-                    is_mut: false,
+                    is_mut: true,
                     var_type: Some("Vec<String>".to_owned()),
                 })?;
                 self.push_stmt(PureStmt {
-                    code: pos_init,
-                    defined_var: Some(pos_var),
-                    is_mut: true,
-                    var_type: Some("usize".to_owned()),
+                    code: reverse,
+                    defined_var: None,
+                    is_mut: false,
+                    var_type: None,
                 })?;
 
                 let header_bb = self.new_block();
@@ -496,12 +495,6 @@ impl<'a> CfgBuilder<'a> {
                     defined_var: simple_pat,
                     is_mut: false,
                     var_type: Some("String".to_owned()),
-                })?;
-                self.push_stmt(PureStmt {
-                    code: pos_inc,
-                    defined_var: None,
-                    is_mut: false,
-                    var_type: None,
                 })?;
                 if let Some(body) = for_expr.loop_body() {
                     self.lower_unit_block(&body)?;

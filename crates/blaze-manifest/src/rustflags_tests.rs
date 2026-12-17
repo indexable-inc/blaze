@@ -166,6 +166,19 @@ fn string_sources_join_segments_and_leave_cfg_literals_for_the_cfg_parser() {
 }
 
 #[test]
+fn config_errors_keep_the_source_span_and_decoded_word_offset_separate() {
+    let mut config = RustflagsConfig::new(blaze_own::testing::heap().alloc());
+    let text = r#"[build]
+rustflags = "\u0061b 'bad"
+"#;
+    assert!(matches!(
+        config.read("config.toml", text),
+        Err(RustflagsError::InvalidWord { at, offset: 3, key, .. })
+            if text.find('"') == Some(at) && key.as_str() == "build.rustflags"
+    ));
+}
+
+#[test]
 fn malformed_string_flags_fail_but_delimited_arguments_are_literal() {
     for plain in ["bad'", "bad\"", "bad\\", "bad\0arg", "--cfg key=\"bad\\", "--cfg ''"] {
         let env = RustflagsEnv { plain: Some(plain), ..RustflagsEnv::default() };

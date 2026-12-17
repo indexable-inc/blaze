@@ -325,7 +325,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
                 QuestionOption {
                     key: "explicit_alloc_handle".to_owned(),
                     label: "Thread `alloc: bstd::mem::Alloc<'_>` (Recommended)".to_owned(),
-                    impact: "One-word Copy allocator handle; zero generics added, works with `cx.frame()` or `Heap`.".to_owned(),
+                    impact: "Supply the allocator at growth sites. A `bstd::cap::Vec<T>` stores no allocator.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {
@@ -345,13 +345,13 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
         questions.push(Question {
             id: "alloc:struct_fields".to_owned(),
             category: QuestionCategory::Allocator,
-            prompt: "Parameterize plain owned-heap structs (`Vec<T>`, `String`, `Box<T>`, `HashMap`, `BTreeMap` fields) with `<'a>` and explicit `bstd::mem::Alloc<'a>` fields + `impl<'a>` blocks?".to_owned(),
+            prompt: "Convert owned collection fields to bstd and update matching impls?".to_owned(),
             affected: vec![format!("non-serde, non-repr(C) domain structs across {} crates", analysis.crates.len())],
             options: vec![
                 QuestionOption {
                     key: "parameterize_struct_fields".to_owned(),
-                    label: "Parameterize heap structs with `<'a>` and `bstd::mem::Alloc<'a>` (Recommended)".to_owned(),
-                    impact: "Rewrites `struct Foo { items: Vec<String> }` -> `struct Foo<'a> { items: bstd::vec::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::Alloc<'a>> }` and updates matching `impl<'a> Foo<'a>` blocks.".to_owned(),
+                    label: "Convert supported collection fields (Recommended)".to_owned(),
+                    impact: "A `Vec<u8>` field becomes `bstd::cap::Vec<u8>`. Fields that retain an allocator borrow introduce a lifetime on the struct and its impls.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {

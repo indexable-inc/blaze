@@ -15,11 +15,12 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::num::TryFromIntError;
 
 use blaze_cond::Atom;
 use blaze_cond::cfg::{self, Op};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, Arena, DropWith, Erased, Inline, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, Arena, DropWith, Erased, Inline, LinearGuard, Refused};
 
 /// Hard cap on distinct boolean variables (base atoms + Tseitin auxiliaries) per planning call.
 pub const MAX_VARS: usize = 4_096;
@@ -148,10 +149,10 @@ impl OwnedCfgAtom {
     fn try_from_spec(spec: CfgAtomSpec<'_>) -> Result<Self, CfgMatrixError>
     using alloc: Alloc<'_>
     {
-        let name = CapString::try_from_str(spec.name).map_err(|_| CfgMatrixError::AllocFailed)?;
+        let name = CapString::try_from_str(spec.name)?;
         let name_guard = LinearGuard::new(name, move |s: CapString| s.drop_with(alloc));
         let value = match spec.value {
-            Some(v) => Some(CapString::try_from_str(v).map_err(|_| CfgMatrixError::AllocFailed)?),
+            Some(v) => Some(CapString::try_from_str(v)?),
             None => None,
         };
         Ok(Self { name: LinearGuard::dismiss(name_guard), value })
@@ -259,7 +260,9 @@ pub(crate) fn holds(cfg_expr: &str, has: impl for<'s> Fn(Atom<'s>) -> bool) -> R
                 any
             }
         };
-        stack.try_push(value).map_err(|_| error)?;
+        if stack.try_push(value).is_err() {
+            return Err(error);
+        }
     }
     let [value] = stack.as_slice() else { return Err(malformed) };
     Ok(*value)
@@ -394,8 +397,35 @@ pub enum CfgMatrixError {
     ClauseLimitExceeded,
     /// Internal SAT solver invariant violation (defensive; never silently returns `Unsat` or skips coverage).
     SolverInvariant,
-    /// Caller allocator refused growth.
+    /// General allocation refusal retained for existing callers. Planning
+    /// reports the specific cause through `Allocation`.
     AllocFailed,
+    /// Allocation with its exact capacity or layout refusal.
+    Allocation(AllocFailure),
+    /// A SAT or branch index cannot be represented by its storage type.
+    IndexOverflow(TryFromIntError),
+    /// A parsed atom is absent from the canonical universe.
+    MissingAtom { insertion_index: usize },
+}
+
+impl From<AllocFailure> for CfgMatrixError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
+}
+
+// Only copyable solver values may be discarded here. Owned atoms and slices
+// must still release the returned value with their allocation grant.
+impl<T: Copy> From<Refused<T>> for CfgMatrixError {
+    fn from(refused: Refused<T>) -> Self {
+        Self::Allocation(refused.why)
+    }
+}
+
+impl From<TryFromIntError> for CfgMatrixError {
+    fn from(error: TryFromIntError) -> Self {
+        Self::IndexOverflow(error)
+    }
 }
 
 impl fmt::Display for CfgMatrixError {
@@ -417,6 +447,9 @@ impl fmt::Display for CfgMatrixError {
             Self::SolverInvariant => {
                 f.write_str("cfg matrix planner hit an internal SAT invariant violation")
             }
+            Self::Allocation(error) => write!(f, "cfg matrix planner allocation failed: {error}"),
+            Self::IndexOverflow(error) => write!(f, "cfg matrix index out of range: {error}"),
+            Self::MissingAtom { insertion_index } => write!(f, "cfg atom missing at universe index {insertion_index}"),
             Self::AllocFailed => f.write_str("cfg matrix planner allocator refused growth"),
         }
     }
@@ -434,7 +467,7 @@ struct Lit(u32);
 
 #[inline]
 fn idx(v: u32) -> Result<usize, CfgMatrixError> {
-    usize::try_from(v).map_err(|_| CfgMatrixError::SolverInvariant)
+    usize::try_from(v).map_err(CfgMatrixError::IndexOverflow)
 }
 
 fn clause<'a>(lits: &'a [Lit], offs: &[u32], ci: usize) -> Result<&'a [Lit], CfgMatrixError> {
@@ -488,9 +521,9 @@ impl Cnf {
     using alloc: Alloc<'_>
     {
         let mut offs = CapVec::new();
-        if offs.try_push(0).is_err() {
+        if let Err(refused) = offs.try_push(0) {
             offs.free();
-            return Err(CfgMatrixError::AllocFailed);
+            return Err(CfgMatrixError::Allocation(refused.why));
         }
         Ok(Self { num_vars, lits: CapVec::new(), offs, trivially_unsat: false })
     }
@@ -516,7 +549,7 @@ impl Cnf {
         }
         let mut tmp = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
         for &l in raw {
-            tmp.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
+            tmp.try_push(l)?;
         }
         tmp.as_mut_slice().sort_unstable();
         tmp.dedup();
@@ -529,10 +562,10 @@ impl Cnf {
             }
         }
         for &l in tmp.as_slice() {
-            self.lits.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
+            self.lits.try_push(l)?;
         }
-        let end = u32::try_from(self.lits.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
-        self.offs.try_push(end).map_err(|_| CfgMatrixError::AllocFailed)?;
+        let end = u32::try_from(self.lits.len())?;
+        self.offs.try_push(end)?;
         Ok(())
     }
 
@@ -578,7 +611,7 @@ impl Cnf {
         }
         let mut alo = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
         for &v in vars {
-            alo.try_push(Lit::pos(v)).map_err(|_| CfgMatrixError::AllocFailed)?;
+            alo.try_push(Lit::pos(v))?;
         }
         self.add_clause(alo.as_slice())?;
         self.add_at_most_one(vars)
@@ -615,22 +648,22 @@ using alloc: Alloc<'_>
     if cnf.trivially_unsat {
         return Ok(SatOutcome::Unsat);
     }
-    let nvars = usize::try_from(cnf.num_vars).map_err(|_| CfgMatrixError::TooManyVars { count: MAX_VARS + 1 })?;
+    let nvars = usize::try_from(cnf.num_vars)?;
 
     let mut lits = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
     let mut offs = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
     for &l in cnf.lits.as_slice() {
-        lits.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
+        lits.try_push(l)?;
     }
     for &o in cnf.offs.as_slice() {
-        offs.try_push(o).map_err(|_| CfgMatrixError::AllocFailed)?;
+        offs.try_push(o)?;
     }
 
     // Append assumptions as unit clauses so level-0 propagation simplifies immediately.
     for &a in assumptions {
-        lits.try_push(a).map_err(|_| CfgMatrixError::AllocFailed)?;
-        let end = u32::try_from(lits.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
-        offs.try_push(end).map_err(|_| CfgMatrixError::AllocFailed)?;
+        lits.try_push(a)?;
+        let end = u32::try_from(lits.len())?;
+        offs.try_push(end)?;
     }
 
     let mut vals = LinearGuard::new(CapVec::<i8>::new(), move |v: CapVec<i8>| v.drop_with(alloc));
@@ -638,10 +671,10 @@ using alloc: Alloc<'_>
     let mut reasons = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
     let mut seen = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
     for _ in 0..nvars {
-        vals.try_push(0).map_err(|_| CfgMatrixError::AllocFailed)?;
-        levels.try_push(0).map_err(|_| CfgMatrixError::AllocFailed)?;
-        reasons.try_push(NO_REASON).map_err(|_| CfgMatrixError::AllocFailed)?;
-        seen.try_push(0).map_err(|_| CfgMatrixError::AllocFailed)?;
+        vals.try_push(0)?;
+        levels.try_push(0)?;
+        reasons.try_push(NO_REASON)?;
+        seen.try_push(0)?;
     }
 
     let mut trail = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
@@ -692,17 +725,17 @@ using alloc: Alloc<'_>
                     continue;
                 }
                 if unassigned == 0 {
-                    conflict = Some(u32::try_from(ci).map_err(|_| CfgMatrixError::SolverInvariant)?);
+                    conflict = Some(u32::try_from(ci)?);
                     break;
                 }
                 if unassigned == 1 {
-                    let cur_level = u32::try_from(trail_lim.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
+                    let cur_level = u32::try_from(trail_lim.len())?;
                     let v = unit_lit.var(nvars)?;
                     *vals.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? = if unit_lit.is_neg() { -1 } else { 1 };
                     *levels.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? = cur_level;
                     *reasons.as_mut_slice().get_mut(v).ok_or(CfgMatrixError::SolverInvariant)? =
-                        u32::try_from(ci).map_err(|_| CfgMatrixError::SolverInvariant)?;
-                    trail.try_push(unit_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
+                        u32::try_from(ci)?;
+                    trail.try_push(unit_lit)?;
                 }
             }
             if conflict.is_some() {
@@ -712,7 +745,7 @@ using alloc: Alloc<'_>
 
         // 2. Conflict analysis (1-UIP clause learning + non-chronological backjump).
         if let Some(mut confl_ci) = conflict {
-            let cur_level = u32::try_from(trail_lim.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
+            let cur_level = u32::try_from(trail_lim.len())?;
             if cur_level == 0 {
                 return Ok(SatOutcome::Unsat);
             }
@@ -722,7 +755,7 @@ using alloc: Alloc<'_>
             *fuel -= 1;
 
             learnt.clear();
-            learnt.try_push(Lit(0)).map_err(|_| CfgMatrixError::AllocFailed)?;
+            learnt.try_push(Lit(0))?;
             let mut counter = 0usize;
             let mut pivot: Option<Lit> = None;
             let mut trail_rev = trail.as_slice().iter().rev();
@@ -744,7 +777,7 @@ using alloc: Alloc<'_>
                         if level == cur_level {
                             counter += 1;
                         } else {
-                            learnt.try_push(q).map_err(|_| CfgMatrixError::AllocFailed)?;
+                            learnt.try_push(q)?;
                         }
                     }
                 }
@@ -796,19 +829,19 @@ using alloc: Alloc<'_>
             if learned_count >= MAX_LEARNED_CLAUSES {
                 return Err(CfgMatrixError::ClauseLimitExceeded);
             }
-            let reason_ci = u32::try_from(offs.len().saturating_sub(1)).map_err(|_| CfgMatrixError::ClauseLimitExceeded)?;
+            let reason_ci = u32::try_from(offs.len().saturating_sub(1))?;
             for &l in learnt.as_slice() {
-                lits.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
+                lits.try_push(l)?;
             }
-            let end = u32::try_from(lits.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
-            offs.try_push(end).map_err(|_| CfgMatrixError::AllocFailed)?;
+            let end = u32::try_from(lits.len())?;
+            offs.try_push(end)?;
             learned_count += 1;
 
             let av = asserting.var(nvars)?;
             *vals.as_mut_slice().get_mut(av).ok_or(CfgMatrixError::SolverInvariant)? = if asserting.is_neg() { -1 } else { 1 };
             *levels.as_mut_slice().get_mut(av).ok_or(CfgMatrixError::SolverInvariant)? = bt_level;
             *reasons.as_mut_slice().get_mut(av).ok_or(CfgMatrixError::SolverInvariant)? = reason_ci;
-            trail.try_push(asserting).map_err(|_| CfgMatrixError::AllocFailed)?;
+            trail.try_push(asserting)?;
             qhead = trail.len().saturating_sub(1);
             need_propagate = true;
             continue;
@@ -823,7 +856,7 @@ using alloc: Alloc<'_>
             // Complete model found!
             let mut model = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
             for &val in vals.as_slice() {
-                model.try_push(u8::from(val > 0)).map_err(|_| CfgMatrixError::AllocFailed)?;
+                model.try_push(u8::from(val > 0))?;
             }
             return Ok(SatOutcome::Sat(LinearGuard::dismiss(model)));
         }
@@ -834,13 +867,13 @@ using alloc: Alloc<'_>
         }
         *fuel -= 1;
 
-        trail_lim.try_push(trail.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
-        let new_level = u32::try_from(trail_lim.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
-        let decision = Lit::neg(u32::try_from(var).map_err(|_| CfgMatrixError::SolverInvariant)?);
+        trail_lim.try_push(trail.len())?;
+        let new_level = u32::try_from(trail_lim.len())?;
+        let decision = Lit::neg(u32::try_from(var)?);
         *vals.as_mut_slice().get_mut(var).ok_or(CfgMatrixError::SolverInvariant)? = -1;
         *levels.as_mut_slice().get_mut(var).ok_or(CfgMatrixError::SolverInvariant)? = new_level;
         *reasons.as_mut_slice().get_mut(var).ok_or(CfgMatrixError::SolverInvariant)? = NO_REASON;
-        trail.try_push(decision).map_err(|_| CfgMatrixError::AllocFailed)?;
+        trail.try_push(decision)?;
         qhead = trail.len().saturating_sub(1);
         need_propagate = true;
     }
@@ -876,15 +909,15 @@ using alloc: Alloc<'_>
     let atom = OwnedCfgAtom::try_from_spec(spec)?;
     if let Err(refused) = raw.try_push(Some(atom)) {
         refused.value.drop_with(alloc);
-        return Err(CfgMatrixError::AllocFailed);
+        return Err(CfgMatrixError::Allocation(refused.why));
     }
     Ok(())
 }
 
 // Variable numbers are the canonical positions after deduplication.
 fn atom_var(universe: &[OwnedCfgAtom], spec: CfgAtomSpec<'_>) -> Result<u32, CfgMatrixError> {
-    let index = atom_position(universe, spec).map_err(|_| CfgMatrixError::SolverInvariant)?;
-    u32::try_from(index).map_err(|_| CfgMatrixError::SolverInvariant)
+    let index = atom_position(universe, spec).map_err(|insertion_index| CfgMatrixError::MissingAtom { insertion_index })?;
+    u32::try_from(index).map_err(CfgMatrixError::IndexOverflow)
 }
 
 fn collect_group_vars(
@@ -897,7 +930,7 @@ using alloc: Alloc<'_>
     vars.clear();
     for &spec in group {
         let var = atom_var(universe, spec)?;
-        vars.try_push(var).map_err(|_| CfgMatrixError::AllocFailed)?;
+        vars.try_push(var)?;
     }
     vars.as_mut_slice().sort_unstable();
     vars.dedup();
@@ -918,15 +951,15 @@ using alloc: Alloc<'_>
     for &op in ops {
         match op {
             Op::True => {
-                stack.try_push(TseitinVal::Const(true)).map_err(|_| CfgMatrixError::AllocFailed)?;
+                stack.try_push(TseitinVal::Const(true))?;
             }
             Op::False => {
-                stack.try_push(TseitinVal::Const(false)).map_err(|_| CfgMatrixError::AllocFailed)?;
+                stack.try_push(TseitinVal::Const(false))?;
             }
             Op::Atom(atom) => {
                 let spec = CfgAtomSpec::from_cond_atom(atom);
                 let val = TseitinVal::Lit(Lit::pos(atom_var(universe, spec)?));
-                stack.try_push(val).map_err(|_| CfgMatrixError::AllocFailed)?;
+                stack.try_push(val)?;
             }
             Op::Not => {
                 let top = stack.pop().ok_or(CfgMatrixError::SolverInvariant)?;
@@ -934,7 +967,7 @@ using alloc: Alloc<'_>
                     TseitinVal::Const(b) => TseitinVal::Const(!b),
                     TseitinVal::Lit(l) => TseitinVal::Lit(l.negate()),
                 };
-                stack.try_push(neg).map_err(|_| CfgMatrixError::AllocFailed)?;
+                stack.try_push(neg)?;
             }
             Op::All(count) => {
                 let n = idx(count)?;
@@ -946,7 +979,7 @@ using alloc: Alloc<'_>
                         TseitinVal::Const(false) => any_false = true,
                         TseitinVal::Const(true) => {}
                         TseitinVal::Lit(l) => {
-                            operand_lits.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
+                            operand_lits.try_push(l)?;
                         }
                     }
                 }
@@ -962,13 +995,13 @@ using alloc: Alloc<'_>
                     clause_buf.clear();
                     for &l in operand_lits.as_slice() {
                         cnf.add_clause(&[Lit::neg(z), l])?;
-                        clause_buf.try_push(l.negate()).map_err(|_| CfgMatrixError::AllocFailed)?;
+                        clause_buf.try_push(l.negate())?;
                     }
-                    clause_buf.try_push(Lit::pos(z)).map_err(|_| CfgMatrixError::AllocFailed)?;
+                    clause_buf.try_push(Lit::pos(z))?;
                     cnf.add_clause(clause_buf.as_slice())?;
                     TseitinVal::Lit(Lit::pos(z))
                 };
-                stack.try_push(out).map_err(|_| CfgMatrixError::AllocFailed)?;
+                stack.try_push(out)?;
             }
             Op::Any(count) => {
                 let n = idx(count)?;
@@ -980,7 +1013,7 @@ using alloc: Alloc<'_>
                         TseitinVal::Const(true) => any_true = true,
                         TseitinVal::Const(false) => {}
                         TseitinVal::Lit(l) => {
-                            operand_lits.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
+                            operand_lits.try_push(l)?;
                         }
                     }
                 }
@@ -994,15 +1027,15 @@ using alloc: Alloc<'_>
                 } else {
                     let z = cnf.alloc_var()?;
                     clause_buf.clear();
-                    clause_buf.try_push(Lit::neg(z)).map_err(|_| CfgMatrixError::AllocFailed)?;
+                    clause_buf.try_push(Lit::neg(z))?;
                     for &l in operand_lits.as_slice() {
                         cnf.add_clause(&[l.negate(), Lit::pos(z)])?;
-                        clause_buf.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
+                        clause_buf.try_push(l)?;
                     }
                     cnf.add_clause(clause_buf.as_slice())?;
                     TseitinVal::Lit(Lit::pos(z))
                 };
-                stack.try_push(out).map_err(|_| CfgMatrixError::AllocFailed)?;
+                stack.try_push(out)?;
             }
         }
     }
@@ -1054,9 +1087,9 @@ using alloc: Alloc<'_>
 
     for (idx, atom) in universe.iter().enumerate() {
         let spec = atom.as_spec();
-        let v = u32::try_from(idx).map_err(|_| CfgMatrixError::SolverInvariant)?;
+        let v = u32::try_from(idx)?;
         match (spec.name, spec.value) {
-            ("target_os", Some(_)) => os_vars.try_push(v).map_err(|_| CfgMatrixError::AllocFailed)?,
+            ("target_os", Some(_)) => os_vars.try_push(v)?,
             ("target_arch" | "target_endian" | "target_pointer_width" | "target_vendor" | "target_env" | "target_abi", Some(_)) => {
                 // The universe is sorted by name, then value.
                 if property != Some(spec.name) {
@@ -1064,7 +1097,7 @@ using alloc: Alloc<'_>
                     group.clear();
                     property = Some(spec.name);
                 }
-                group.try_push(v).map_err(|_| CfgMatrixError::AllocFailed)?;
+                group.try_push(v)?;
             }
             ("target_family", Some("unix")) => unix_family = Some(v),
             ("target_family", Some("windows")) => windows_family = Some(v),
@@ -1171,7 +1204,7 @@ using alloc: Alloc<'_>
         // Sort indices by OwnedCfgAtom's spec order. Each take leaves a vacant
         // slot so the guard owns exactly the atoms still awaiting transfer.
         let mut order = LinearGuard::new(CapVec::<usize>::new(), move |v: CapVec<usize>| v.drop_with(alloc));
-        order.try_extend_from_iter(0..raw.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
+        order.try_extend_from_iter(0..raw.len())?;
         order.as_mut_slice().sort_unstable_by(|&a, &b| raw.as_slice().get(a).cmp(&raw.as_slice().get(b)));
         for &index in order.as_slice() {
             let slot = raw.as_mut_slice().get_mut(index).ok_or(CfgMatrixError::SolverInvariant)?;
@@ -1182,7 +1215,7 @@ using alloc: Alloc<'_>
                 atom.drop_with(alloc);
             } else if let Err(refused) = universe.try_push(atom) {
                 refused.value.drop_with(alloc);
-                return Err(CfgMatrixError::AllocFailed);
+                return Err(CfgMatrixError::Allocation(refused.why));
             }
         }
     }
@@ -1191,7 +1224,7 @@ using alloc: Alloc<'_>
     }
 
     let base_var_count = universe.len();
-    let base_vars_u32 = u32::try_from(base_var_count).map_err(|_| CfgMatrixError::TooManyVars { count: base_var_count })?;
+    let base_vars_u32 = u32::try_from(base_var_count)?;
 
     // 2. Build base CNF from constraints + optional standard Rust platform axioms.
     let mut cnf = LinearGuard::new(Cnf::try_new(base_vars_u32)?, move |c: Cnf| c.drop_with(alloc));
@@ -1240,7 +1273,7 @@ using alloc: Alloc<'_>
         let arena = Arena::of_frame(&erased);
         let ops = parse_cfg_ops(arena, branch_index, expr)?;
         let tval = encode_cfg_expr(ops, universe.as_slice(), &mut cnf)?;
-        let branch_u32 = u32::try_from(branch_index).map_err(|_| CfgMatrixError::AllocFailed)?;
+        let branch_u32 = u32::try_from(branch_index)?;
         let reachable = match tval {
             TseitinVal::Const(true) => true,
             TseitinVal::Const(false) => false,
@@ -1255,16 +1288,16 @@ using alloc: Alloc<'_>
         // The default model predates Tseitin variables. Never evaluate a
         // proven-dead negated auxiliary as though its missing value were false.
         let proven = if reachable { tval } else { TseitinVal::Const(false) };
-        branch_vals.try_push(proven).map_err(|_| CfgMatrixError::AllocFailed)?;
+        branch_vals.try_push(proven)?;
         if !reachable {
-            let owned_expr = CapString::try_from_str(expr).map_err(|_| CfgMatrixError::AllocFailed)?;
+            let owned_expr = CapString::try_from_str(expr)?;
             let dead = UnreachableCfg { branch_index: branch_u32, expr: owned_expr };
             if let Err(refused) = unreachable_cfgs.try_push(dead) {
                 refused.value.drop_with(alloc);
-                return Err(CfgMatrixError::AllocFailed);
+                return Err(CfgMatrixError::Allocation(refused.why));
             }
         } else if let TseitinVal::Lit(lit) = tval {
-            obligations.try_push(lit).map_err(|_| CfgMatrixError::AllocFailed)?;
+            obligations.try_push(lit)?;
         }
     }
 
@@ -1276,7 +1309,7 @@ using alloc: Alloc<'_>
             if let SatOutcome::Sat(m) = solve_cnf(&cnf, &[lit], &mut fuel)? {
                 m.drop_with(alloc);
                 // Input atoms were deduplicated above. Each polarity occurs once.
-                obligations.try_push(lit).map_err(|_| CfgMatrixError::AllocFailed)?;
+                obligations.try_push(lit)?;
             }
         }
     }
@@ -1286,7 +1319,7 @@ using alloc: Alloc<'_>
     let ob_count = obligations.len();
     let mut covered = LinearGuard::new(CapVec::<usize>::new(), move |v: CapVec<usize>| v.drop_with(alloc));
     for _ in 0..ob_count {
-        covered.try_push(0).map_err(|_| CfgMatrixError::AllocFailed)?;
+        covered.try_push(0)?;
     }
 
     let mut raw_models = LinearGuard::new(
@@ -1299,12 +1332,12 @@ using alloc: Alloc<'_>
         // Still emit one valid default slice (the base model) when constraints are satisfiable.
         let mut copy = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
         for &b in base_model.as_slice() {
-            copy.try_push(b).map_err(|_| CfgMatrixError::AllocFailed)?;
+            copy.try_push(b)?;
         }
         let m = LinearGuard::dismiss(copy);
         if let Err(refused) = raw_models.try_push(m) {
             refused.value.drop_with(alloc);
-            return Err(CfgMatrixError::AllocFailed);
+            return Err(CfgMatrixError::Allocation(refused.why));
         }
     } else {
         let drop_model = move |m: CapVec<u8>| m.drop_with(alloc);
@@ -1317,7 +1350,7 @@ using alloc: Alloc<'_>
             }
             fuel -= 1;
             cube.clear();
-            cube.try_push(seed_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
+            cube.try_push(seed_lit)?;
 
             // Start with a valid model for `seed_lit`.
             let SatOutcome::Sat(initial_model) = solve_cnf(&cnf, cube.as_slice(), &mut fuel)? else {
@@ -1343,16 +1376,18 @@ using alloc: Alloc<'_>
                 // Fast check: if `best_model` already satisfies `cand_lit`, lock it in for free!
                 let already_sat = model_satisfies_lit(best_model.as_slice(), cand_lit)?;
                 if already_sat {
-                    cube.try_push(cand_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
+                    cube.try_push(cand_lit)?;
                     continue;
                 }
-                cube.try_push(cand_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
+                cube.try_push(cand_lit)?;
                 match solve_cnf(&cnf, cube.as_slice(), &mut fuel)? {
                     SatOutcome::Sat(new_model) => {
                         blaze_own::replace_linear(&mut *best_model, new_model).drop_with(alloc);
                     }
                     SatOutcome::Unsat => {
-                        let _ = cube.pop();
+                        if cube.pop() != Some(cand_lit) {
+                            return Err(CfgMatrixError::SolverInvariant);
+                        }
                     }
                 }
             }
@@ -1368,7 +1403,7 @@ using alloc: Alloc<'_>
             let finished = LinearGuard::dismiss(best_model);
             if let Err(refused) = raw_models.try_push(finished) {
                 refused.value.drop_with(alloc);
-                return Err(CfgMatrixError::AllocFailed);
+                return Err(CfgMatrixError::Allocation(refused.why));
             }
         }
     }
@@ -1377,7 +1412,7 @@ using alloc: Alloc<'_>
     //    completely covered by the remaining slices (yields an inclusion-minimal covering set).
     let mut keep = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
     for _ in 0..raw_models.len() {
-        keep.try_push(1).map_err(|_| CfgMatrixError::AllocFailed)?;
+        keep.try_push(1)?;
     }
     if raw_models.len() > 1 && ob_count > 0 {
         for (candidate, raw_model) in raw_models.as_slice().iter().enumerate() {
@@ -1426,7 +1461,7 @@ using alloc: Alloc<'_>
                 let owned = OwnedCfgAtom::try_from_spec(atom.as_spec())?;
                 if let Err(refused) = active_atoms.try_push(owned) {
                     refused.value.drop_with(alloc);
-                    return Err(CfgMatrixError::AllocFailed);
+                    return Err(CfgMatrixError::Allocation(refused.why));
                 }
             }
         }
@@ -1440,8 +1475,8 @@ using alloc: Alloc<'_>
                 TseitinVal::Lit(lit) => model_satisfies_lit(model.as_slice(), lit)?,
             };
             if holds {
-                let bi_u32 = u32::try_from(bi).map_err(|_| CfgMatrixError::AllocFailed)?;
-                covered_branches.try_push(bi_u32).map_err(|_| CfgMatrixError::AllocFailed)?;
+                let bi_u32 = u32::try_from(bi)?;
+                covered_branches.try_push(bi_u32)?;
             }
         }
         let slice = CfgSlice {
@@ -1450,7 +1485,7 @@ using alloc: Alloc<'_>
         };
         if let Err(refused) = slices.try_push(slice) {
             refused.value.drop_with(alloc);
-            return Err(CfgMatrixError::AllocFailed);
+            return Err(CfgMatrixError::Allocation(refused.why));
         }
     }
 
@@ -1472,7 +1507,7 @@ using alloc: Alloc<'_>
         let next = slices.remove_swap(best);
         if let Err(refused) = sorted_slices.try_push(next) {
             refused.value.drop_with(alloc);
-            return Err(CfgMatrixError::AllocFailed);
+            return Err(CfgMatrixError::Allocation(refused.why));
         }
     }
 
@@ -1481,7 +1516,7 @@ using alloc: Alloc<'_>
     } else {
         1u128 << base_var_count
     };
-    let slice_len_u128 = u128::try_from(sorted_slices.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
+    let slice_len_u128 = u128::try_from(sorted_slices.len())?;
     let pruned_count = u64::try_from(raw_combos.saturating_sub(slice_len_u128)).unwrap_or(u64::MAX);
 
     Ok(CfgMatrixPlan {
@@ -1504,6 +1539,24 @@ fn model_satisfies_lit(model: &[u8], lit: Lit) -> Result<bool, CfgMatrixError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cfg_growth_preserves_the_allocator_refusal() {
+        let failing = blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 0);
+        let erased = Erased::new(failing);
+        with alloc = erased.handle() {
+            match plan_cfg_matrix(&[], &CfgConstraints::EMPTY, 100) {
+                Err(CfgMatrixError::Allocation(AllocFailure::Refused { layout, .. })) => {
+                    assert!(layout.size() >= core::mem::size_of::<u32>());
+                }
+                Err(error) => panic!("expected the first clause offset allocation to fail, got {error}"),
+                Ok(plan) => {
+                    plan.free();
+                    panic!("planning succeeded despite a refused allocation");
+                }
+            }
+        }
+    }
 
     #[test]
     fn variable_limit_reports_the_exact_distinct_count() {

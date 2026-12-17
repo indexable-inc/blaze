@@ -25,7 +25,6 @@
 
 use alloc::{borrow::ToOwned, format, string::{String, ToString}, vec::Vec};
 use alloc::alloc::Global;
-use core::fmt::Write as _;
 
 use blaze_fetch::Digest;
 use blaze_manifest::lock::is_git_url;
@@ -174,22 +173,30 @@ impl SourcePins {
 
     /// The two tables as `blaze.lock` holds them, each only when it has a pin, keys sorted.
     pub fn render(&self, out: &mut String) {
+        let field = |out: &mut String, key: &str, value: &str| {
+            out.push_str(key);
+            out.push_str(" = ");
+            out.push_str(&quoted(value));
+            out.push('\n');
+        };
         let mut url: Option<&str> = None;
         for pin in &self.git {
             if url != Some(pin.url.as_str()) {
-                _ = write!(out, "\n[git.{}]\n", quoted(&pin.url));
+                out.push_str("\n[git.");
+                out.push_str(&quoted(&pin.url));
+                out.push_str("]\n");
                 url = Some(&pin.url);
             }
-            _ = writeln!(out, "{} = {}", pin.commit, quoted(&pin.tree.to_string()));
+            field(out, &pin.commit, &pin.tree.to_string());
         }
         if let Some(db) = &self.advisories {
             out.push_str("\n[advisories]\n");
-            if let Some((url, commit)) = &db.from {
-                _ = writeln!(out, "commit = {}", quoted(commit));
-                _ = writeln!(out, "tree = {}", quoted(&db.tree.to_string()));
-                _ = writeln!(out, "url = {}", quoted(url));
-            } else {
-                _ = writeln!(out, "tree = {}", quoted(&db.tree.to_string()));
+            if let Some((_, commit)) = &db.from {
+                field(out, "commit", commit);
+            }
+            field(out, "tree", &db.tree.to_string());
+            if let Some((url, _)) = &db.from {
+                field(out, "url", url);
             }
         }
     }

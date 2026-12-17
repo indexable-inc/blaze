@@ -57,7 +57,7 @@ pub struct CompiledStateMachine {
 pub enum SmAllocMode {
     /// True `bstd`-native explicit allocator: `Machine<'a>` carries `alloc: bstd::mem::Alloc<'a>`,
     /// strings are `bstd::mem::String<bstd::mem::Alloc<'a>>`, vectors are
-    /// `bstd::vec::Vec<T, bstd::mem::Alloc<'a>>`, and formatting uses `bstd::mem::format_in!`.
+    /// `bstd::cap::Vec<T>`, and formatting uses `bstd::mem::format_in!`.
     BstdExplicitAlloc,
     /// Plain `String` / `Vec<T>` (zero `bstd` dependency; useful for standalone verification or
     /// incremental pass-1 migration before allocator threading).
@@ -217,10 +217,16 @@ fn compile_fn_with_context(
     });
     // The generated items declare only the allocator lifetime. A source
     // generic would be unbound, and a local named alloc would shadow the grant.
-    let shadows_alloc = alloc_mode == SmAllocMode::BstdExplicitAlloc
-        && func.syntax().descendants().filter_map(ast::IdentPat::cast)
-            .any(|pat| pat.name().is_some_and(|name| name.text().trim_start_matches("r#") == "alloc"));
-    if unsupported_params || func.generic_param_list().is_some() || shadows_alloc || !supported_effects(&body, &cfg) {
+    let shadows_generated = func.syntax().descendants().filter_map(ast::IdentPat::cast)
+        .any(|pat| pat.name().is_some_and(|name| {
+            let text = name.text();
+            let ident = text.trim_start_matches("r#");
+            (alloc_mode == SmAllocMode::BstdExplicitAlloc && ident == "alloc")
+                || matches!(ident, "__res" | "__effect")
+                || ident.starts_with("__for_item_")
+                || ident.starts_with("__for_items_")
+        }));
+    if unsupported_params || func.generic_param_list().is_some() || shadows_generated || !supported_effects(&body, &cfg) {
         return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
     }
     if let Some(open) = open_block_reached(&cfg) {
@@ -246,10 +252,10 @@ fn compile_fn_with_context(
 
     let sans_io_code = emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode, &loops)
         .ok_or_else(unsupported)?;
-    let bstd_driver_code = emit_bstd_driver(&cfg, &effect_kinds, alloc_mode);
+    let bstd_driver_code = emit_bstd_driver(&cfg, &effect_kinds, alloc_mode).ok_or_else(unsupported)?;
     let sim_test_code = emit_sim_test(&cfg, &effect_kinds, alloc_mode);
     for code in [&sans_io_code, &bstd_driver_code, &sim_test_code] {
-        if !emit::portable_machine(code) {
+        if !emit::portable_machine(code, alloc_mode) {
             return Err(unsupported());
         }
     }

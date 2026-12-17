@@ -35,6 +35,15 @@ enum CapParam {
     Rng,
 }
 
+fn contains_cap_vector(ty: &ast::Type) -> bool {
+    ty.syntax().descendants().filter_map(ast::PathType::cast).any(|ty| {
+        ty.path().is_some_and(|path| {
+            path.segments().filter_map(|seg| seg.name_ref().map(|name| name.text().to_owned()))
+                .eq(["bstd", "cap", "Vec"])
+        })
+    })
+}
+
 impl CapParam {
     const fn param_name(self) -> &'static str {
         match self {
@@ -119,7 +128,7 @@ fn collect_cross_crate_imports(
 
 /// Pass B (SOTA 1): whole-workspace cross-crate call-graph fixpoint that:
 /// 1. Detects direct capability/allocator uses introduced by Pass A in every threadable function
-///    (including `.collect_in(alloc)`),
+///    (including the `with alloc` bindings around vector operations),
 /// 2. Propagates those parameters upward through both intra-crate AND cross-crate workspace-internal
 ///    callers (`other_crate::foo(...)` and `use other_crate::foo; foo(...)`) to a fixpoint,
 /// 3. Rewrites every affected function's `ParamList`, generic lifetime (`'a` / `'alloc`), and
@@ -329,7 +338,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 let Some(ty) = stmt.ty() else { continue };
                 let range = ty.syntax().text_range();
                 if typed_locals.contains(&(file_idx, range.start())) {
-                    if let Some(replacement) = rewrite_owned_type(&ty.syntax().text().to_string(), "'_", &shadowed) {
+                    if let Some((replacement, _)) = rewrite_owned_type(&ty.syntax().text().to_string(), "'_", &shadowed) {
                         edits.push(SpanEdit { start: range.start().into(), end: range.end().into(), replacement });
                     }
                 }
@@ -342,37 +351,29 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
 
                 let mut alloc_lt: Option<String> = None;
                 if added.contains(&CapParam::Alloc) || added.contains(&CapParam::Cx) {
-                    if let Some(ret_ty) = func.ret_type().and_then(|r| r.ty()) {
-                        let raw_ret = ret_ty.syntax().text().to_string();
-                        let chosen_lt = pick_fresh_alloc_lifetime(&func);
-                        if let Some(rewritten_ret) = rewrite_owned_type(&raw_ret, &chosen_lt, &shadowed) {
-                            if let Some(gpl) = func.generic_param_list() {
-                                if let Some(langle) = gpl.l_angle_token() {
-                                    let pos: usize = langle.text_range().end().into();
-                                    let has_any = gpl.generic_params().next().is_some();
-                                    let rep = if has_any {
-                                        format!("{chosen_lt}, ")
-                                    } else {
-                                        chosen_lt.to_owned()
-                                    };
-                                    edits.push(SpanEdit { start: pos, end: pos, replacement: rep });
-                                }
-                            } else if let Some(name_tok) = func.name() {
-                                let pos: usize = name_tok.syntax().text_range().end().into();
-                                edits.push(SpanEdit {
-                                    start: pos,
-                                    end: pos,
-                                    replacement: format!("<{chosen_lt}>"),
-                                });
-                            }
-                            alloc_lt = Some(chosen_lt);
-                            let rrange = ret_ty.syntax().text_range();
-                            edits.push(SpanEdit {
-                                start: rrange.start().into(),
-                                end: rrange.end().into(),
-                                replacement: rewritten_ret,
-                            });
+                    let chosen_lt = pick_fresh_alloc_lifetime(&func);
+                    let mut needs_lifetime = false;
+                    let inputs = plist.params().filter_map(|param| param.ty()).filter(contains_cap_vector);
+                    let output = func.ret_type().and_then(|ret| ret.ty());
+                    for ty in inputs.chain(output) {
+                        let raw = ty.syntax().text().to_string();
+                        if let Some((replacement, stores_alloc)) = rewrite_owned_type(&raw, &chosen_lt, &shadowed) {
+                            needs_lifetime |= stores_alloc;
+                            let range = ty.syntax().text_range();
+                            edits.push(SpanEdit { start: range.start().into(), end: range.end().into(), replacement });
                         }
+                    }
+                    if needs_lifetime {
+                        let (pos, replacement) = if let Some(gpl) = func.generic_param_list() {
+                            let pos = usize::from(gpl.l_angle_token()?.text_range().end());
+                            let separator = if gpl.generic_params().next().is_some() { ", " } else { "" };
+                            (pos, format!("{chosen_lt}{separator}"))
+                        } else {
+                            let pos = usize::from(func.name()?.syntax().text_range().end());
+                            (pos, format!("<{chosen_lt}>"))
+                        };
+                        edits.push(SpanEdit { start: pos, end: pos, replacement });
+                        alloc_lt = Some(chosen_lt);
                     }
                 }
 
@@ -574,6 +575,15 @@ fn scan_body_caps_and_callees(
             continue;
         }
         if let Some(stmt) = ast::LetStmt::cast(node.clone()) {
+            if alloc_strategy != AllocStrategy::KeepAllocForNow {
+                if let Some(ty) = stmt.ty() {
+                    // Vector constructors no longer carry an allocator argument.
+                    // Their element type can still contain allocator-owning fields.
+                    if contains_cap_vector(&ty) {
+                        on_typed_local(ty);
+                    }
+                }
+            }
             if let (Some(pat), Some(scope)) = (stmt.pat(), node.parent()) {
                 for binding in pat.syntax().descendants().filter_map(ast::IdentPat::cast) {
                     if let Some(name) = binding.name() {
@@ -606,7 +616,13 @@ fn scan_body_caps_and_callees(
                 on_typed_local(ty);
             }
         };
-        if node.kind() == SyntaxKind::CALL_EXPR {
+        if node.kind() == SyntaxKind::WITH_BINDING && alloc_strategy != AllocStrategy::KeepAllocForNow {
+            if node.children().find_map(ast::Name::cast).is_some_and(|name| name.text() == "alloc") {
+                if let Some(expr) = node.children().find_map(ast::Expr::cast) {
+                    record_alloc(allocator_cap(expr.syntax().text()));
+                }
+            }
+        } else if node.kind() == SyntaxKind::CALL_EXPR {
             let Some(call) = ast::CallExpr::cast(node.clone()) else { continue };
             let Some(compact) = called_path(&call) else { continue };
             let cleaned = compact.strip_prefix("::").unwrap_or(&compact);

@@ -145,6 +145,8 @@ pub enum SourceError<'a> {
     TwoInCommit { package: Text<'a>, version: Text<'a>, first: Text<'a>, second: Text<'a> },
     /// A manifest of the record is not UTF-8.
     NotUtf8 { package: Text<'a>, path: Text<'a> },
+    /// A manifest failed UTF-8 decoding at a known byte offset.
+    ManifestEncoding { package: Text<'a>, path: Text<'a>, error: core::str::Utf8Error },
     /// The layout refused the package's manifests.
     Layout { package: Text<'a>, version: Text<'a>, error: LayoutError<'a> },
     /// The layout did not end within [`LAYOUT_PASSES`] passes.
@@ -172,6 +174,9 @@ impl fmt::Display for SourceError<'_> {
                 write!(f, "{package} {version}: two directories of its git commit hold it: `{first}` and `{second}`")
             }
             SourceError::NotUtf8 { package, path } => write!(f, "{package}: `{path}` in its record is not UTF-8"),
+            SourceError::ManifestEncoding { package, path, error } => {
+                write!(f, "{package}: `{path}` in its record is not UTF-8: {error}")
+            }
             SourceError::Layout { package, version, error } => write!(f, "{package} {version}: {error}"),
             SourceError::LayoutPasses { package, version } => write!(f, "{package} {version}: no layout after {LAYOUT_PASSES} passes"),
         }
@@ -199,7 +204,9 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         place.resize(lock.packages.len(), Where::Path);
         let mut git: Scratch<'a, (Oid, u32)> = scratch(alloc);
         for (at, unit) in plan.units.iter().enumerate() {
-            let at = u32::try_from(at).map_err(|_| SourceError::Plan { why: own("too many fetch units", alloc) })?;
+            let at = u32::try_from(at).map_err(|error| SourceError::Plan {
+                why: blaze_own::format_in!(alloc, "fetch unit index {at} exceeds u32: {error}"),
+            })?;
             match unit {
                 plan::Unit::Crate { package, .. } => {
                     let slot = place.as_mut_slice().get_mut(package.index()).ok_or_else(|| SourceError::Plan {
@@ -221,8 +228,8 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
                     let oid = Oid::parse_hex(commit.as_bytes()).ok_or_else(|| SourceError::Plan {
                         why: blaze_own::format_in!(alloc, "{}: pack store cannot represent Git commit {commit}", p.name),
                     })?;
-                    let i = git.as_slice().binary_search_by_key(&oid, |pair| pair.0).map_err(|_| SourceError::Plan {
-                        why: blaze_own::format_in!(alloc, "{}: fetch plan omitted Git commit {commit}", p.name),
+                    let i = git.as_slice().binary_search_by_key(&oid, |pair| pair.0).map_err(|position| SourceError::Plan {
+                        why: blaze_own::format_in!(alloc, "{}: fetch plan omitted Git commit {commit} at position {position}", p.name),
                     })?;
                     let (_, at) = git.get(i).ok_or_else(|| SourceError::Plan {
                         why: blaze_own::format_in!(alloc, "{}: invalid plan index for Git commit {commit}", p.name),
@@ -394,8 +401,8 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
             }
         }
         Some(plan::Unit::Git { commit, .. }) => {
-            let at = commits.binary_search_by_key(commit, |c| c.commit).map_err(|_| SourceError::Plan {
-                why: blaze_own::format_in!(alloc, "{name}: source index omitted Git commit {commit}"),
+            let at = commits.binary_search_by_key(commit, |c| c.commit).map_err(|position| SourceError::Plan {
+                why: blaze_own::format_in!(alloc, "{name}: source index omitted Git commit {commit} at position {position}"),
             })?;
             let state = commits.get_mut(at).ok_or_else(|| SourceError::Plan {
                 why: blaze_own::format_in!(alloc, "{name}: invalid source index for Git commit {commit}"),
@@ -482,6 +489,13 @@ fn member_version<'m>(m: &'m blaze_manifest::layout::Member<'_>) -> &'m str {
     m.version.as_ref().map_or("0.0.0", |v| v.as_str())
 }
 
+/// Both the commit scan and the layout read the original manifest bytes.
+fn manifest_text<'b, 'a>(bytes: &'b [u8], package: &str, path: &str, alloc: Alloc<'a>) -> Result<&'b str, SourceError<'a>> {
+    core::str::from_utf8(bytes).map_err(|error| SourceError::ManifestEncoding {
+        package: own(package, alloc), path: own(path, alloc), error,
+    })
+}
+
 /// Every `(package.name, directory)` of a commit's record, sorted. A manifest that does not
 /// parse names no package here (cargo skips a nested manifest it cannot read the same way); a
 /// package that lives only in one is then [`SourceError::NoManifest`], never guessed.
@@ -501,8 +515,7 @@ fn scan<'a>(view: &PackView<'_>, package: &str, version: &Text<'a>) -> Result<Sc
         let bytes = entry
             .read_in(alloc)
             .map_err(|why| SourceError::Refused { package: own(package, alloc), version: own(version.as_str(), alloc), why })?;
-        let text = core::str::from_utf8(bytes.as_slice())
-            .map_err(|_| SourceError::NotUtf8 { package: own(package, alloc), path: own(entry.path, alloc) })?;
+        let text = manifest_text(bytes.as_slice(), package, entry.path, alloc)?;
         let Ok(Some(name)) = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
             doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(|name| own(name, alloc))
         }) else {
@@ -530,10 +543,7 @@ fn lay_out<'a>(view: &PackView<'_>, start: &str, package: &str, version: &Text<'
                         .read(path, alloc)
                         .map_err(|why| SourceError::Refused { package: own(package, alloc), version: own(version.as_str(), alloc), why })?;
                     let text = match loaded.as_ref() {
-                        Some(file) => Some(
-                            core::str::from_utf8(file.bytes.as_slice())
-                                .map_err(|_| SourceError::NotUtf8 { package: own(package, alloc), path: path.clone() })?,
-                        ),
+                        Some(file) => Some(manifest_text(file.bytes.as_slice(), package, path.as_str(), alloc)?),
                         None => None,
                     };
                     reader.manifest(path, text).map_err(refused)?;
@@ -597,16 +607,20 @@ fn own<'a>(s: &str, alloc: Alloc<'a>) -> Text<'a> {
     String::from_str_in(s, alloc)
 }
 
-fn version_text<'a>(package: &LockPackage<'_>, alloc: Alloc<'a>) -> Text<'a> {
-    let mut v = String::new_in(alloc);
-    let _ = core::fmt::Write::write_fmt(&mut v, format_args!("{}", package.version));
-    v
+pub(crate) fn version_text<'a>(package: &LockPackage<'_>, alloc: Alloc<'a>) -> Text<'a> {
+    blaze_own::format_in!(alloc, "{}", package.version)
 }
 
 fn shown<'a, T: blaze_text::Show + Clone>(value: &T, alloc: Alloc<'a>) -> Text<'a> {
-    let mut v = String::new_in(alloc);
-    let _ = core::fmt::Write::write_fmt(&mut v, format_args!("{}", blaze_text::Shown(value.clone())));
-    v
+    blaze_own::format_in!(alloc, "{}", blaze_text::Shown(value.clone()))
+}
+
+#[test]
+fn manifest_encoding_keeps_the_failure_offset_and_path() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let result = manifest_text(b"ok\xff", "shared", "a/Cargo.toml", alloc);
+    assert!(matches!(result, Err(SourceError::ManifestEncoding { package, path, error })
+        if package.as_str() == "shared" && path.as_str() == "a/Cargo.toml" && error.valid_up_to() == 2));
 }
 
 #[test]

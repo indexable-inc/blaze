@@ -20,6 +20,7 @@ use blaze_bstd_convert::{
         render_analysis_json, render_analysis_markdown, render_conversion_markdown,
         render_questions_markdown,
     },
+    rewrite::{insert_no_std_header, machine_imports, modern_source_issue, rewrite_manifest, rewrite_rust_no_std_core},
 };
 
 const USAGE: &str = "\
@@ -35,25 +36,22 @@ USAGE:
   blaze-bstd-convert verify      <converted-dir>
 ";
 
-macro_rules! outputln {
-    ($($arg:tt)*) => {
-        writeln!(io::stdout(), $($arg)*).map_err(|e| format!("write stdout: {e}"))?
-    };
+fn output(args: std::fmt::Arguments<'_>) -> Result<(), String> {
+    io::stdout().write_fmt(args).map_err(|e| format!("write stdout: {e}"))
 }
 
-macro_rules! output {
-    ($($arg:tt)*) => {
-        write!(io::stdout(), $($arg)*).map_err(|e| format!("write stdout: {e}"))?
-    };
+fn output_line(args: std::fmt::Arguments<'_>) -> Result<(), String> {
+    output(format_args!("{args}\n"))
 }
 
 fn main() -> ExitCode {
     match execute().and_then(|()| io::stdout().flush().map_err(|e| format!("flush stdout: {e}"))) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "error: {err}");
-            ExitCode::FAILURE
-        }
+        Err(err) => match writeln!(io::stderr(), "error: {err}") {
+            Ok(()) => ExitCode::FAILURE,
+            // A separate status distinguishes failure to report the diagnostic.
+            Err(_) => ExitCode::from(2),
+        },
     }
 }
 
@@ -66,7 +64,7 @@ fn execute() -> Result<(), String> {
         args.push(arg);
     }
     if matches!(args.first().map(String::as_str), None | Some("-h" | "--help" | "help")) {
-        output!("{USAGE}");
+        output(format_args!("{USAGE}"))?;
         return Ok(());
     }
 
@@ -88,9 +86,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let snap = load_analysis_inputs(Path::new(root), alloc)?;
             let analysis = analyze_workspace(&snap, alloc);
             if json {
-                outputln!("{}", render_analysis_json(&analysis, alloc).map_err(|e| e.to_string())?);
+                output_line(format_args!("{}", render_analysis_json(&analysis, alloc).map_err(|e| e.to_string())?))?;
             } else {
-                output!("{}", render_analysis_markdown(&analysis));
+                output(format_args!("{}", render_analysis_markdown(&analysis)))?;
             }
             Ok(())
         }
@@ -104,9 +102,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                 let defaults = Decisions::from_recommended(&questions);
                 let json = defaults.to_json(alloc).map_err(|e| e.to_string())?;
                 write_new(Path::new(path), &json, None)?;
-                outputln!("Wrote recommended decisions template ({} questions) to {path}", questions.len());
+                output_line(format_args!("Wrote recommended decisions template ({} questions) to {path}", questions.len()))?;
             } else {
-                output!("{}", render_questions_markdown(&questions));
+                output(format_args!("{}", render_questions_markdown(&questions)))?;
             }
             Ok(())
         }
@@ -120,7 +118,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let decisions = run_interactive_qa(&questions)?;
             let json = decisions.to_json(alloc).map_err(|e| e.to_string())?;
             write_new(Path::new(out_path), &json, None)?;
-            outputln!("\nSaved {} answers to {out_path}.", decisions.answers.len());
+            output_line(format_args!("\nSaved {} answers to {out_path}.", decisions.answers.len()))?;
             Ok(())
         }
         "lift" => {
@@ -138,20 +136,30 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             if machines.is_empty() {
                 return Err(format!("no effectful / IO functions found in {file}"));
             }
+            let mut imports = BTreeSet::new();
             for sm in &machines {
-                outputln!("// ==========================================================================");
-                outputln!(
+                for part in [&sm.sans_io_code, &sm.bstd_driver_code, &sm.sim_test_code] {
+                    machine_imports(part, &mut imports);
+                }
+            }
+            output_line(format_args!("#![no_std]\n#![forbid(unsafe_code)]\n"))?;
+            for import in imports {
+                output_line(format_args!("{import}"))?;
+            }
+            for sm in &machines {
+                output_line(format_args!("// =========================================================================="))?;
+                output_line(format_args!(
                     "// Function `{}` -> `{}` ({} states, max {} live vars saved / {} total locals)",
                     sm.fn_name,
                     sm.machine_name,
                     sm.state_count,
                     sm.liveness.max_live_at_suspend,
                     sm.liveness.total_locals
-                );
-                outputln!("// ==========================================================================\n");
-                outputln!("{}", sm.sans_io_code);
-                outputln!("{}", sm.bstd_driver_code);
-                outputln!("{}", sm.sim_test_code);
+                ))?;
+                output_line(format_args!("// ==========================================================================\n"))?;
+                output_line(format_args!("{}", sm.sans_io_code))?;
+                output_line(format_args!("{}", sm.bstd_driver_code))?;
+                output_line(format_args!("{}", sm.sim_test_code))?;
             }
             Ok(())
         }
@@ -240,14 +248,22 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             if result.crate_summaries.is_empty() {
                 return Err("conversion refused, no files written".to_owned());
             }
+            for krate in &analysis.crates {
+                if filter.as_ref().is_some_and(|names| !names.contains(&krate.name)) {
+                    continue;
+                }
+                let path = &krate.manifest_path;
+                let manifest = result.files.get(path).ok_or_else(|| format!("missing {path}"))?;
+                require_modern_edition(path, manifest, alloc)?;
+            }
             for (path, text) in &result.files {
                 if path.ends_with(".rs") && snap.files.get(path) != Some(text) {
-                    require_valid_source(path, text)?;
+                    require_modern_source(path, text)?;
                 }
             }
             write_output_dir(Path::new(out_dir), &result.files, filter.as_ref(), &analysis)?;
-            output!("{}", render_conversion_markdown(&result));
-            outputln!("\nConverted Rust sources and Cargo.toml files written to `{out_dir}`. Assets and other files are excluded.");
+            output(format_args!("{}", render_conversion_markdown(&result)))?;
+            output_line(format_args!("\nConverted Rust sources and Cargo.toml files written to `{out_dir}`. Assets and other files are excluded."))?;
             Ok(())
         }
         other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
@@ -298,15 +314,15 @@ fn run_interactive_qa(questions: &[blaze_bstd_convert::Question]) -> Result<Deci
     let mut lines = stdin.lock();
     let mut answers = BTreeMap::new();
 
-    outputln!("Interactive `blaze-bstd-convert` Q&A ({} decisions). Press Enter for recommended.\n", questions.len());
+    output_line(format_args!("Interactive `blaze-bstd-convert` Q&A ({} decisions). Press Enter for recommended.\n", questions.len()))?;
     for (idx, q) in questions.iter().enumerate() {
-        outputln!("[{}/{}] {} ({})", idx + 1, questions.len(), q.id, q.category.as_str());
-        outputln!("  {}", q.prompt);
+        output_line(format_args!("[{}/{}] {} ({})", idx + 1, questions.len(), q.id, q.category.as_str()))?;
+        output_line(format_args!("  {}", q.prompt))?;
         for (oi, opt) in q.options.iter().enumerate() {
             let rec = if opt.recommended { " [default]" } else { "" };
-            outputln!("    {}) {}{} — {}", oi + 1, opt.label, rec, opt.impact);
+            output_line(format_args!("    {}) {}{} — {}", oi + 1, opt.label, rec, opt.impact))?;
         }
-        output!("  Choice [1-{} / Enter for default]: ", q.options.len());
+        output(format_args!("  Choice [1-{} / Enter for default]: ", q.options.len()))?;
         io::stdout().flush().map_err(|e| format!("prompt {}: {e}", q.id))?;
         let mut input = String::new();
         let n = (&mut lines).take(4097).read_line(&mut input)
@@ -330,7 +346,7 @@ fn run_interactive_qa(questions: &[blaze_bstd_convert::Question]) -> Result<Deci
         } else {
             return Err(format!("invalid choice {line} for {}", q.id));
         };
-        outputln!("  -> selected `{chosen}`\n");
+        output_line(format_args!("  -> selected `{chosen}`\n"))?;
         answers.insert(q.id.clone(), chosen);
     }
 
@@ -492,7 +508,7 @@ fn write_output_dir(
     fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let meta = fs::symlink_metadata(out_dir).map_err(|e| format!("stat {}: {e}", out_dir.display()))?;
     let mut entries = fs::read_dir(out_dir).map_err(|e| format!("read {}: {e}", out_dir.display()))?;
-    if !meta.is_dir() || entries.next().is_some() {
+    if !meta.is_dir() || entries.next().transpose().map_err(|e| format!("read {}: {e}", out_dir.display()))?.is_some() {
         return Err(format!("output must be an empty directory: {}", out_dir.display()));
     }
 
@@ -554,8 +570,11 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
         if !rel.starts_with("src/") || !rel.ends_with(".rs") || rel.starts_with("src/bin/") || rel == "src/main.rs" {
             continue;
         }
-        require_valid_source(rel, content)?;
-        let (new_src, edits, rem_std, needs_alloc) = blaze_bstd_convert::rewrite::rewrite_rust_no_std_core(content);
+        let (new_src, edits, rem_std, needs_alloc) = rewrite_rust_no_std_core(content);
+        let root = require_modern_source(rel, &new_src)?;
+        if root.syntax().descendants_with_tokens().any(|item| item.kind() == syntax::SyntaxKind::UNSAFE_KW) {
+            return Err(format!("{rel}: unsafe code conflicts with #![forbid(unsafe_code)]"));
+        }
         total_edits = total_edits.checked_add(edits).ok_or("too many source edits")?;
         if rem_std {
             any_remaining_std = true;
@@ -576,10 +595,17 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
             .cloned()
             .or_else(|| snap.files.get(&lib_rel).cloned())
         {
-            let with_hdr = blaze_bstd_convert::rewrite::insert_no_std_header(&lib_src, any_needs_alloc);
+            let with_hdr = insert_no_std_header(&lib_src, any_needs_alloc);
             if with_hdr != lib_src {
                 rewritten_files.insert(lib_rel, with_hdr);
                 graduated = true;
+            }
+            // Stage the edition with the library and publish it last. This mode
+            // only targets core + alloc and must not add a bstd dependency.
+            let updated = rewrite_manifest(toml, &[], &[], false, None, &[], &[], None, alloc);
+            require_modern_edition("Cargo.toml", &updated, alloc)?;
+            if &updated != toml {
+                rewritten_files.insert("Cargo.toml".to_owned(), updated);
             }
         }
     }
@@ -592,13 +618,12 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
         }
         let mut planned = Vec::new();
         for (rel, content) in &rewritten_files {
-            require_valid_source(rel, content)?;
             let dest = crate_dir.join(rel);
             let meta = fs::symlink_metadata(&dest).map_err(|e| format!("stat {}: {e}", dest.display()))?;
             if !meta.is_file() || meta.permissions().readonly() {
                 return Err(format!("source changed or unwritable: {}", dest.display()));
             }
-            let tmp = dest.with_extension(format!("rs.{}.tmp", std::process::id()));
+            let tmp = crate_dir.join(format!("{rel}.{}.tmp", std::process::id()));
             planned.push((tmp, dest, content, meta, rel));
         }
         // Stage every file before publishing any. A failed write must never
@@ -620,7 +645,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
             }
             for (tmp, dest, _, _, _) in planned.iter().rev() {
                 fs::rename(tmp, dest).map_err(|e| format!("replace {} from {}: {e}", dest.display(), tmp.display()))?;
-                let _published = staged.pop();
+                staged.pop().ok_or("publication lost its staged path")?;
             }
             Ok(())
         })();
@@ -634,8 +659,8 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
         }
     }
 
-    outputln!(
-        "{}: {} AST edits across {} files | remaining_std={} | needs_alloc={} | graduated_no_std={} ({})",
+    output_line(format_args!(
+        "{}: {} AST edits | {} files changed | remaining_std={} | needs_alloc={} | graduated_no_std={} ({})",
         crate_dir.display(),
         total_edits,
         rewritten_files.len(),
@@ -643,8 +668,26 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
         any_needs_alloc,
         graduated,
         if write { "WROTE" } else { "dry-run" }
-    );
+    ))?;
     Ok(())
+}
+
+fn require_modern_edition(path: &str, text: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
+    let modern = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
+        doc.root().get("package").and_then(|p| p.get("edition")).and_then(|e| e.as_str()) == Some("blaze-2026.11")
+    }).map_err(|e| format!("parse {path}: {e:?}"))?;
+    if !modern {
+        return Err(format!("{path}: failed to set edition to blaze-2026.11, no files written"));
+    }
+    Ok(())
+}
+
+fn require_modern_source(path: &str, text: &str) -> Result<syntax::SourceFile, String> {
+    let root = require_valid_source(path, text)?;
+    if let Some(issue) = modern_source_issue(&root) {
+        return Err(format!("{path}: {issue}, no files written"));
+    }
+    Ok(root)
 }
 
 fn require_valid_source(path: &str, content: &str) -> Result<syntax::SourceFile, String> {
@@ -731,21 +774,21 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
         }
     }
 
-    outputln!("# blaze-bstd-convert Verification Report\n");
-    outputln!("- **Cargo.toml files parsed cleanly**: {} / {toml_total} ({toml_errors} errors)", toml_total.saturating_sub(toml_errors));
-    outputln!("- **Rust `.rs` files parsed cleanly**: {} / {rs_total} ({rs_parse_errors} files with syntax errors)", rs_total.saturating_sub(rs_parse_errors));
-    outputln!("- **Generated `sans_io_machines.rs` files**: {sm_files} ({sm_parse_errors} parse errors, {sm_duplicate_names} duplicate machine names, {sm_bounded_unreachables} depth-limit hits)");
-    outputln!("- **Crates graduated to `no_std`**: {no_std_crates}");
+    output_line(format_args!("# blaze-bstd-convert Verification Report\n"))?;
+    output_line(format_args!("- **Cargo.toml files parsed cleanly**: {} / {toml_total} ({toml_errors} errors)", toml_total.saturating_sub(toml_errors)))?;
+    output_line(format_args!("- **Rust `.rs` files parsed cleanly**: {} / {rs_total} ({rs_parse_errors} files with syntax errors)", rs_total.saturating_sub(rs_parse_errors)))?;
+    output_line(format_args!("- **Generated `sans_io_machines.rs` files**: {sm_files} ({sm_parse_errors} parse errors, {sm_duplicate_names} duplicate machine names, {sm_bounded_unreachables} depth-limit hits)"))?;
+    output_line(format_args!("- **Crates graduated to `no_std`**: {no_std_crates}"))?;
     if !sm_error_samples.is_empty() {
-        outputln!("\nSample `sans_io_machines.rs` parse errors:");
+        output_line(format_args!("\nSample `sans_io_machines.rs` parse errors:"))?;
         for s in &sm_error_samples {
-            outputln!("  - {s}");
+            output_line(format_args!("  - {s}"))?;
         }
     }
     if !rs_error_samples.is_empty() {
-        outputln!("\nSample rewritten `.rs` parse errors:");
+        output_line(format_args!("\nSample rewritten `.rs` parse errors:"))?;
         for s in &rs_error_samples {
-            outputln!("  - {s}");
+            output_line(format_args!("  - {s}"))?;
         }
     }
     if toml_total == 0 || rs_total == 0 || toml_errors > 0 || rs_parse_errors > 0

@@ -14,7 +14,7 @@
 //! `std`, `alloy`, `account-ext` and `test-utils = ["std", "alloy"]`, and (in the real crate)
 //! an item a dependent's test reaches only where `feature = "test-utils"` holds on `codecs`.
 
-use super::{Opts, Own as _, P, a, dep, features_of, lines, ok, opts, pkg, solve, solve_by};
+use super::{Opts, Own as _, P, a, dep, features_of, fixture, lines, ok, opts, pkg, solve, solve_by};
 use crate::input::{CfgAtom, Resolver};
 use crate::{Plant, UnitGraph, UnitKind};
 
@@ -75,14 +75,14 @@ fn a_test_unit_sees_the_dev_dependencys_features_and_the_library_build_does_not(
     let w = world();
     assert_eq!(
         ok(&w, &with(false, false, &[], Plant::None)),
-        vec_t!["codecs 1.0.0 lib target [account-ext,alloy] -> ".own(), "prim 1.0.0 lib target [codec,default] -> codecs=codecs".own()]
+        fixture(["codecs 1.0.0 lib target [account-ext,alloy] -> ".own(), "prim 1.0.0 lib target [codec,default] -> codecs=codecs".own()])
     );
     let tests = with(true, false, &[], Plant::None);
-    let want = vec_t![
+    let want = fixture([
         "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".own(),
         "prim 1.0.0 lib target [codec,default] -> codecs=codecs".own(),
         "prim 1.0.0 test target [codec,default] -> codecs=codecs".own(),
-    ];
+    ]);
     assert_eq!(ok(&w, &tests), want);
     // The fixpoint is the same whichever order the work is taken in.
     let first = match solve_by(&w, &tests, &mut |_| 0) {
@@ -107,14 +107,14 @@ fn a_test_unit_sees_the_dev_dependencys_features_and_the_library_build_does_not(
 #[test]
 fn the_optional_entry_off_leaves_the_library_without_it_and_the_harness_with_it() {
     let w = world();
-    assert_eq!(ok(&w, &with(false, true, &[], Plant::None)), vec_t!["prim 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(ok(&w, &with(false, true, &[], Plant::None)), fixture(["prim 1.0.0 lib target [] -> ".own()]));
     assert_eq!(
         ok(&w, &with(true, true, &[], Plant::None)),
-        vec_t![
+        fixture([
             "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".own(),
             "prim 1.0.0 lib target [] -> ".own(),
             "prim 1.0.0 test target [] -> codecs=codecs".own(),
-        ]
+        ])
     );
 }
 
@@ -127,12 +127,12 @@ fn the_optional_entry_off_leaves_the_library_without_it_and_the_harness_with_it(
 #[test]
 fn a_weak_feature_waits_for_dep_colon() {
     let w = world();
-    assert_eq!(ok(&w, &with(false, true, &["test-utils"], Plant::None)), vec_t!["prim 1.0.0 lib target [test-utils] -> ".own()]);
+    assert_eq!(ok(&w, &with(false, true, &["test-utils"], Plant::None)), fixture(["prim 1.0.0 lib target [test-utils] -> ".own()]));
     let on = with(false, false, &["test-utils"], Plant::None);
-    let want = vec_t![
+    let want = fixture([
         "codecs 1.0.0 lib target [account-ext,alloy,std,test-utils] -> ".own(),
         "prim 1.0.0 lib target [codec,default,test-utils] -> codecs=codecs".own(),
-    ];
+    ]);
     assert_eq!(ok(&w, &on), want);
     let first = match solve_by(&w, &on, &mut |_| 0) {
         Ok(g) => lines(&g),
@@ -153,11 +153,11 @@ fn control_without_dev_unification_the_harness_loses_the_feature() {
     let planted = with(true, false, &[], Plant::DevIgnored);
     assert_eq!(
         ok(&w, &planted),
-        vec_t![
+        fixture([
             "codecs 1.0.0 lib target [account-ext,alloy] -> ".own(),
             "prim 1.0.0 lib target [codec,default] -> codecs=codecs".own(),
             "prim 1.0.0 test target [codec,default] -> codecs=codecs".own(),
-        ]
+        ])
     );
     let g = graph(&w, &planted);
     assert!(!has_cfg(&g, "codecs", &UnitKind::Lib, &CfgAtom::pair("feature", "test-utils", a())), "the plant took no effect: {:#?}", lines(&g));
@@ -178,7 +178,7 @@ fn two_members_unify_one_dependency() {
     ];
     assert_eq!(
         ok(&w, &opts(Resolver::V2)),
-        vec_t!["m1 1.0.0 lib target [] -> s=s".own(), "m2 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [a,b] -> ".own()]
+        fixture(["m1 1.0.0 lib target [] -> s=s".own(), "m2 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [a,b] -> ".own()])
     );
 }
 
@@ -197,13 +197,13 @@ fn build_and_dev_dependency_features_do_not_cross() {
     ];
     assert_eq!(
         ok(&w, &Opts { tests: true, ..opts(Resolver::V2) }),
-        vec_t![
+        fixture([
             "app 1.0.0 lib target [] -> s=s".own(),
             "app 1.0.0 build host [] -> s=s".own(),
             "app 1.0.0 test target [] -> s=s".own(),
             "s 1.0.0 lib target [dev] -> ".own(),
             "s 1.0.0 lib host [host-only] -> ".own(),
-        ]
+        ])
     );
 }
 
@@ -216,6 +216,6 @@ fn a_dev_dependency_for_another_platform_takes_no_part() {
     let w = [pkg("app").member().dep(dep("s")).dep(dep("s").dev().on("cfg(windows)").features(&["win"])), pkg("s").feature("win", &[])];
     assert_eq!(
         features_of(&ok(&w, &Opts { tests: true, ..opts(Resolver::V2) }), "s "),
-        vec_t!["s 1.0.0 lib target [] -> ".own()]
+        fixture(["s 1.0.0 lib target [] -> ".own()])
     );
 }

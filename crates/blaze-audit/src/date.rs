@@ -46,19 +46,20 @@ impl Date {
     /// `YYYY-MM-DD`, exactly: four, two and two digits, a real day.
     pub fn parse(text: &str) -> Result<Date, NotADate> {
         let refused = || NotADate { text: text.to_owned() };
-        let bytes = text.as_bytes();
-        if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
-            return Err(refused());
-        }
-        let digits = |range: core::ops::Range<usize>| -> Option<u16> {
-            let part = text.get(range)?;
-            part.bytes().all(|it| it.is_ascii_digit()).then(|| part.parse().ok()).flatten()
-        };
-        let (Some(year), Some(month), Some(day)) = (digits(0..4), digits(5..7), digits(8..10)) else {
+        let &[a, b, c, d, b'-', e, f, b'-', g, h] = text.as_bytes() else {
             return Err(refused());
         };
-        let month = u8::try_from(month).map_err(|_| refused())?;
-        let day = u8::try_from(day).map_err(|_| refused())?;
+        // Each pair fits directly in u8, including leading zeroes.
+        let pair = |tens: u8, ones: u8| {
+            if tens.is_ascii_digit() && ones.is_ascii_digit() {
+                Ok((tens - b'0') * 10 + (ones - b'0'))
+            } else {
+                Err(refused())
+            }
+        };
+        let year = u16::from(pair(a, b)?) * 100 + u16::from(pair(c, d)?);
+        let month = pair(e, f)?;
+        let day = pair(g, h)?;
         if year == 0 || !(1..=12).contains(&month) || day == 0 || day > days_in(year, month) {
             return Err(refused());
         }

@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use blaze_data::{Map, ToValue, Value};
 pub use blaze_lint_defs::batteries::{BATTERY_REPLACEMENTS, BatteryCategory, BatteryReplacement};
@@ -386,8 +386,10 @@ impl BatteryAuditReport {
     /// `bstd::*` replacements, and total crates.io packages eliminated.
     pub fn format_human(&self) -> String {
         let mut out = String::new();
-        let _ = self.format_human_into(&mut out);
-        out
+        match self.format_human_into(&mut out) {
+            Ok(()) => out,
+            Err(why) => format!("Cannot format battery audit report: {why}"),
+        }
     }
 
     /// Appends [`Self::format_human`] into any `core::fmt::Write` sink.
@@ -482,15 +484,7 @@ mod tests {
     }
 
     fn path_pkg(name: &str, version: &str, deps: &[&str]) -> String {
-        let mut s = format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n");
-        if !deps.is_empty() {
-            s.push_str("dependencies = [\n");
-            for dep in deps {
-                let _ = writeln!(s, " \"{dep}\",");
-            }
-            s.push_str("]\n");
-        }
-        s
+        with_deps(format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"), deps)
     }
 
     fn crates_io_pkg(name: &str, version: &str, deps: &[&str]) -> String {
@@ -498,13 +492,19 @@ mod tests {
     }
 
     fn crates_io_pkg_with_registry(registry: &str, name: &str, version: &str, deps: &[&str]) -> String {
-        let mut s = format!(
+        let s = format!(
             "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"{registry}\"\nchecksum = \"{SUM}\"\n"
         );
+        with_deps(s, deps)
+    }
+
+    fn with_deps(mut s: String, deps: &[&str]) -> String {
         if !deps.is_empty() {
             s.push_str("dependencies = [\n");
             for dep in deps {
-                let _ = writeln!(s, " \"{dep}\",");
+                s.push_str(" \"");
+                s.push_str(dep);
+                s.push_str("\",\n");
             }
             s.push_str("]\n");
         }

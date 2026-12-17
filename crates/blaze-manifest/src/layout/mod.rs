@@ -559,11 +559,14 @@ impl<'a> Layout<'a> {
         if self.by_path.contains_key(path.as_str()) {
             return Ok(());
         }
-        let id = ManifestId(u32::try_from(self.manifests.len()).map_err(|_| LayoutError::Expected {
-            at: Span::new(ManifestId(u32::MAX), 0, 0),
-            key: "workspace",
-            kind: "small enough for every manifest to have a distinct 32-bit ID",
-        })?);
+        let Ok(index) = u32::try_from(self.manifests.len()) else {
+            return Err(LayoutError::Expected {
+                at: Span::new(ManifestId(u32::MAX), 0, 0),
+                key: "workspace",
+                kind: "small enough for every manifest to have a distinct 32-bit ID",
+            });
+        };
+        let id = ManifestId(index);
         let answer = match text {
             Some(text) => Answer::Read(raw::read(text, id, &path, self.alloc)?),
             None => Answer::Missing,
@@ -673,16 +676,31 @@ struct LocalPackage<'l, 'a> {
 
 impl<'l, 'a> LocalPackage<'l, 'a> {
     fn validate(&self, dep: &RawDep<'a>, alloc: Alloc<'a>) -> Result<(), LayoutError<'a>> {
-        use blaze_semver::{Limits, Version, VersionReq};
+        use blaze_semver::{Limits, Version, VersionReq, What};
         if self.name != dep.package.as_ref().unwrap_or(&dep.key).as_str() {
             return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package at the dependency path" });
         }
         if let Some(req) = &dep.version {
-            let req = VersionReq::parse_in(req, Limits::CARGO, alloc)
-                .map_err(|_| LayoutError::Expected { at: dep.span, key: "version", kind: "a version requirement" })?;
+            // Keep the CLI's exhaustive LayoutError match and the dependency's source span.
+            let invalid = |key: &'static str, error: blaze_semver::Error| LayoutError::Expected {
+                at: dep.span,
+                key,
+                kind: match error.what {
+                    What::End => "complete (the version ended early)",
+                    What::LeadingZero => "free of leading zeros in version numbers",
+                    What::Overflow => "within the 64-bit version number limit",
+                    What::Unexpected(_) => "valid semver (unexpected character)",
+                    What::EmptyIdentifier => "free of empty version identifiers",
+                    What::TooManyComparators { .. } => "within the comparator count limit",
+                    What::TooLong { .. } => "within the version text length limit",
+                    What::WildcardNotAlone => "a single comparator when using `*`",
+                    What::AfterWildcard => "free of numbers after a wildcard",
+                    What::ExpectedComma(_) => "a comma-separated list of comparators",
+                },
+            };
+            let req = VersionReq::parse_in(req, Limits::CARGO, alloc).map_err(|error| invalid("version", error))?;
             let text = self.version.map_or("0.0.0", |v| v.as_str());
-            let version = Version::parse_in(text, Limits::CARGO, alloc)
-                .map_err(|_| LayoutError::Expected { at: dep.span, key: "path", kind: "a package with a valid version" })?;
+            let version = Version::parse_in(text, Limits::CARGO, alloc).map_err(|error| invalid("path", error))?;
             if !req.matches(&version) {
                 return Err(LayoutError::Expected { at: dep.span, key: "version", kind: "satisfied by the package at the dependency path" });
             }
@@ -793,12 +811,16 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         match layout.listings.get(dir) {
             Some(entries) => Some(entries.as_ref().map(|it| it.as_slice())),
             None => {
-                if !self.pending_listings.contains_key(dir) {
-                    self.pending_listings.insert(String::from_str_in(dir, layout.alloc), ());
-                    self.needs.push(Need::Listing(String::from_str_in(dir, self.alloc())));
-                }
+                self.queue_missing_listing(dir);
                 None
             }
+        }
+    }
+
+    fn queue_missing_listing(&mut self, dir: &str) {
+        if !self.pending_listings.contains_key(dir) {
+            self.pending_listings.insert(String::from_str_in(dir, self.layout.alloc), ());
+            self.needs.push(Need::Listing(String::from_str_in(dir, self.layout.alloc)));
         }
     }
 
@@ -808,15 +830,21 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         let alloc = self.alloc();
         let src = file(dir, "src", alloc);
         let bin = file(&src, "bin", alloc);
+        let extras = role == MemberRole::Workspace && self.layout.test_targets;
+        let mut request = |path: &str| {
+            if !self.layout.listings.contains_key(path) {
+                self.queue_missing_listing(path);
+            }
+        };
         // The package's own directory: whether `build.rs` is there.
-        let _ = self.list(dir);
-        let _ = self.list(&src);
-        let _ = self.list(&bin);
+        request(dir);
+        request(&src);
+        request(&bin);
         // `tests/`, `examples/`, `benches/`: the integration tests, examples and benches, when
         // they are read at all (workspace members only).
-        if role == MemberRole::Workspace && self.layout.test_targets {
+        if extras {
             for kind in ExtraKind::ALL {
-                let _ = self.list(&file(dir, kind.dir(), alloc));
+                request(&file(dir, kind.dir(), alloc));
             }
         }
     }

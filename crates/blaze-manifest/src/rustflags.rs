@@ -238,7 +238,12 @@ fn value_of<'a>(file: &str, key: &str, item: blaze_toml::Item<'_, '_, '_>, alloc
     let not = || RustflagsError::NotFlags { file: String::from_str_in(file, alloc), key: String::from_str_in(key, alloc), at: item.span().start };
     if let Some(text) = item.as_str() {
         let mut list = Vec::new_in(alloc);
-        words(text, alloc, |word| list.push(word)).map_err(|_| not())?;
+        words(text, alloc, |word| list.push(word)).map_err(|offset| RustflagsError::InvalidWord {
+            file: String::from_str_in(file, alloc),
+            key: String::from_str_in(key, alloc),
+            at: item.span().start,
+            offset,
+        })?;
         return Ok(Value { list, string: true });
     }
     if item.kind() != Kind::Array {
@@ -498,6 +503,8 @@ pub enum RustflagsError<'a> {
     Toml { file: Text<'a>, error: blaze_toml::Error },
     /// Wrong type, embedded NUL, unmatched quote or dangling escape.
     NotFlags { file: Text<'a>, key: Text<'a>, at: usize },
+    /// TOML escapes can change the length. Keep the source position and decoded offset separate.
+    InvalidWord { file: Text<'a>, key: Text<'a>, at: usize, offset: usize },
     /// A string over an array (or the reverse) in two files.
     Mixed { key: Text<'a> },
     /// An invalid include path or table.
@@ -520,6 +527,7 @@ impl fmt::Display for RustflagsError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RustflagsError::Toml { file, error } => write!(f, "{}: {error}", file.as_str()),
+            RustflagsError::InvalidWord { file, key, at, offset } => write!(f, "{} byte {at}: invalid rustflags in `{}` at decoded byte {offset} (NUL, unmatched quote or dangling escape)", file.as_str(), key.as_str()),
             RustflagsError::NotFlags { file, key, at } => write!(f, "{} byte {at}: invalid rustflags in `{}`; expected a string with balanced quotes and escapes or an array of strings, without NUL", file.as_str(), key.as_str()),
             RustflagsError::Mixed { key } => write!(f, "`{}`: a string in one config file and an array in another, which cargo refuses to merge", key.as_str()),
             RustflagsError::Include { file, at } => write!(f, "{} byte {at}: expected a relative include path without parent segments or a table with that path and an optional boolean", file.as_str()),

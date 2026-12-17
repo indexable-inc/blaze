@@ -1,7 +1,6 @@
 //! Cargo dependency retention and lossless manifest updates.
 
 use alloc::{borrow::ToOwned, collections::BTreeSet, format, string::String, vec::Vec};
-use core::fmt::Write as _;
 
 use blaze_own::Alloc;
 use blaze_toml::{Document, Item, Limits, Origin};
@@ -51,8 +50,8 @@ fn protected_in(root: Item<'_, '_, '_>, section: &str) -> BTreeSet<String> {
     protected
 }
 
-/// Losslessly rewrite a crate's `Cargo.toml` using `blaze_toml::Document` spans, the
-/// document parsed and edited in `alloc` (scratch: nothing made in it outlives the call).
+/// Set the package's Blaze edition and rewrite dependencies using `blaze_toml::Document` spans.
+/// The document uses `alloc` for scratch storage only. Virtual workspaces stay unchanged.
 #[expect(
     clippy::too_many_arguments,
     reason = "single manifest transformation entry point covering normal deps, build deps, bstd features, and blaze C units"
@@ -86,9 +85,15 @@ pub fn rewrite_manifest(
             return src.to_owned();
         }
     }
-    // Finish removals first. Their spans belong to the original document only.
+    // Edition and removal spans belong to the original document only.
     let Ok(Some(mut current)) = Document::with_parsed(src, Limits::CARGO, alloc, |doc| {
+        if doc.root().get("workspace").is_some() && doc.root().get("package").is_none() {
+            return None;
+        }
         let mut edits = Vec::new();
+        if let Some(package) = doc.root().get("package") {
+            set_package_edition(src, package, &mut edits)?;
+        }
         for (section, names) in [("dependencies", remove_deps), ("build-dependencies", remove_build_deps)] {
             let Some(table) = doc.root().get(section) else { continue };
             if !table.is_table() {
@@ -115,7 +120,7 @@ pub fn rewrite_manifest(
                 if table.origin() == Origin::Inline {
                     inline.push((item, remove));
                 } else if remove {
-                    remove_dependency_lines(src, item, &mut edits)?;
+                    remove_item_lines(src, item, &mut edits)?;
                 }
             }
             if inline.iter().any(|&(_, remove)| remove) {
@@ -181,9 +186,8 @@ pub fn rewrite_manifest(
                         current.insert_str(pos, &format!("{entry}{comma}"));
                     }
                     Origin::Header => {
-                        if insert_after_header(&mut current, range.end, &entry).is_none() {
-                            return src.to_owned();
-                        }
+                        let Some(edit) = after_header(&current, range.end, &entry) else { return src.to_owned() };
+                        current.insert_str(edit.start, &edit.replacement);
                     }
                     Origin::Dotted if in_inline => {
                         let Some(key) = current.get(range.clone()) else { return src.to_owned() };
@@ -239,7 +243,9 @@ pub fn rewrite_manifest(
         };
         if !requested.is_empty() {
             let features: Vec<String> = requested.into_iter().map(toml_string).collect();
-            let _ = write!(spec, ", features = [{}]", features.join(", "));
+            spec.push_str(", features = [");
+            spec.push_str(&features.join(", "));
+            spec.push(']');
         }
         additions.push(format!("{bstd_key} = {{ {spec} }}"));
     }
@@ -258,9 +264,10 @@ pub fn rewrite_manifest(
             Origin::Header => {
                 // Only the parser can tell a header from text in a multiline value.
                 // Insert immediately after its physical line, including any comment.
-                if insert_after_header(&mut current, span.end, &additions.join("\n")).is_none() {
+                let Some(edit) = after_header(&current, span.end, &additions.join("\n")) else {
                     return src.to_owned();
-                }
+                };
+                current.insert_str(edit.start, &edit.replacement);
             }
             Origin::Implicit => {
                 current.push_str("\n[dependencies]\n");
@@ -270,7 +277,9 @@ pub fn rewrite_manifest(
             Origin::Dotted => {
                 let mut entries = String::new();
                 for entry in additions {
-                    let _ = writeln!(entries, "dependencies.{entry}");
+                    entries.push_str("dependencies.");
+                    entries.push_str(&entry);
+                    entries.push('\n');
                 }
                 let pos = current.strip_prefix('\u{feff}').map_or(0, |_| '\u{feff}'.len_utf8());
                 current.insert_str(pos, &entries);
@@ -301,9 +310,9 @@ pub fn rewrite_manifest(
 }
 
 // The apps workspace uses blaze-toml's reader without the optional data/editor feature.
-// A dotted dependency can have unrelated assignments between its fields. Delete only
+// A dotted table can have unrelated assignments between its fields. Delete only
 // physical headers and assignments, using the value end to skip multiline content.
-fn remove_dependency_lines(src: &str, item: Item<'_, '_, '_>, edits: &mut Vec<SpanEdit>) -> Option<()> {
+fn remove_item_lines(src: &str, item: Item<'_, '_, '_>, edits: &mut Vec<SpanEdit>) -> Option<()> {
     let mut pending = Vec::from([item]);
     while let Some(node) = pending.pop() {
         match node.origin() {
@@ -378,15 +387,59 @@ fn after_open(text: &str, span: core::ops::Range<usize>, open: char) -> Option<u
     start.checked_add(open.len_utf8())
 }
 
-fn insert_after_header(text: &mut String, end: usize, entries: &str) -> Option<()> {
-    let pos = match text.get(end..)?.find('\n') {
-        Some(offset) => end.checked_add(offset)?.checked_add(1)?,
-        None => {
-            text.push('\n');
-            text.len()
-        }
+fn after_header(text: &str, end: usize, entries: &str) -> Option<SpanEdit> {
+    let (pos, prefix) = match text.get(end..)?.find('\n') {
+        Some(offset) => (end.checked_add(offset)?.checked_add(1)?, ""),
+        None => (text.len(), "\n"),
     };
-    text.insert_str(pos, &format!("{entries}\n"));
+    Some(SpanEdit { start: pos, end: pos, replacement: format!("{prefix}{entries}\n") })
+}
+
+// Override inherited editions locally so unselected workspace members keep their edition.
+fn set_package_edition(src: &str, package: Item<'_, '_, '_>, edits: &mut Vec<SpanEdit>) -> Option<()> {
+    const EDITION: &str = "\"blaze-2026.11\"";
+    if !package.is_table() {
+        return None;
+    }
+    if let Some(edition) = package.get("edition") {
+        if edition.as_str().is_some() {
+            let span = edition.span();
+            if src.get(span.clone())? != EDITION {
+                edits.push(SpanEdit { start: span.start, end: span.end, replacement: EDITION.to_owned() });
+            }
+            return Some(());
+        }
+        let workspace = edition.get("workspace")?;
+        if edition.len() != 1 || workspace.as_bool() != Some(true) {
+            return None;
+        }
+        match edition.origin() {
+            Origin::Dotted | Origin::Inline => {
+                // A dotted table's own span covers only its first key.
+                let end = if edition.origin() == Origin::Dotted { workspace.span().end } else { edition.span().end };
+                edits.push(SpanEdit {
+                    start: edition.key_span().start, end, replacement: format!("edition = {EDITION}"),
+                });
+                return Some(());
+            }
+            Origin::Header => remove_item_lines(src, edition, edits)?,
+            Origin::Implicit | Origin::Value => return None,
+        }
+    }
+    let entry = format!("edition = {EDITION}");
+    edits.push(match package.origin() {
+        Origin::Header => after_header(src, package.span().end, &entry)?,
+        Origin::Dotted | Origin::Implicit => {
+            let pos = src.strip_prefix('\u{feff}').map_or(0, |_| '\u{feff}'.len_utf8());
+            SpanEdit { start: pos, end: pos, replacement: format!("package.{entry}\n") }
+        }
+        Origin::Inline => {
+            let pos = after_open(src, package.span(), '{')?;
+            let comma = if package.is_empty() { "" } else { ", " };
+            SpanEdit { start: pos, end: pos, replacement: format!("{entry}{comma}") }
+        }
+        Origin::Value => return None,
+    });
     Some(())
 }
 
@@ -402,7 +455,7 @@ pub(crate) fn toml_string(value: &str) -> String {
             '\r' => quoted.push_str("\\r"),
             '\t' => quoted.push_str("\\t"),
             '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}' => {
-                let _ = write!(quoted, "\\u{:04X}", u32::from(ch));
+                quoted.push_str(&format!("\\u{:04X}", u32::from(ch)));
             }
             other => quoted.push(other),
         }

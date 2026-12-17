@@ -103,10 +103,15 @@ fn tree() -> Tree<'static> {
     }
 }
 
+fn manifest_path<'u>(units: &'u Units<'_>, id: super::ManifestId) -> &'u str {
+    let index = usize::try_from(id.0).expect("manifest ID fits usize");
+    units.manifests.get(index).expect("manifest belongs to these units").as_str()
+}
+
 /// The text a span covers.
 fn spanned<'t>(units: &Units<'_>, tree: &Tree<'t>, span: super::Span) -> &'t str {
-    let path = units.manifests[span.manifest.0 as usize].as_str();
-    &tree.file(path).unwrap()[span.range()]
+    let path = manifest_path(units, span.manifest);
+    tree.file(path).and_then(|text| text.get(span.range())).expect("valid span in fixture manifest")
 }
 
 const EDITIONS: [&str; 6] = ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"];
@@ -334,7 +339,7 @@ fn a_workspace_from_a_member() {
     // The start, the manifests above it, `crates/`, then the members' `src/` and their own
     // `src/bin/`, then the path dependency's `src/`.
     assert!(passes <= 6, "{passes} passes");
-    assert_eq!(units.manifests[units.root.0 as usize].as_str(), "ws/Cargo.toml");
+    assert_eq!(manifest_path(&units, units.root), "ws/Cargo.toml");
     let names: std::vec::Vec<&str> = units.members.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, ["app", "shared-lib", "other"]);
 
@@ -380,7 +385,7 @@ fn an_excluded_package_is_its_own_workspace() {
     let (units, _) = tree().read("ws/crates/skip").unwrap();
     assert_eq!(units.members.len(), 1);
     assert_eq!(units.members[0].name.as_str(), "skip");
-    assert_eq!(units.manifests[units.root.0 as usize].as_str(), "ws/crates/skip/Cargo.toml");
+    assert_eq!(manifest_path(&units, units.root), "ws/crates/skip/Cargo.toml");
 }
 
 #[test]
@@ -731,7 +736,7 @@ b64.workspace = true
         ],
     };
     let (units, _) = tree.read_opts("crates/shell", true, true).expect("the nested workspace with its path packages");
-    assert_eq!(units.manifests[units.root.0 as usize].as_str(), "crates/shell/Cargo.toml", "the nested workspace is its own root");
+    assert_eq!(manifest_path(&units, units.root), "crates/shell/Cargo.toml", "the nested workspace is its own root");
     assert!(units.members.iter().map(|m| m.name.as_str()).eq(["shell"]), "a path package outside the root's folder is no member");
     match &units.members[0].dependencies[0].source {
         Source::Path(dir) => assert_eq!(dir.as_str(), "crates/bgit"),
@@ -928,7 +933,7 @@ cfg-if = "1"
         ],
     };
     let (units, _) = tree.read_opts("workspaces/w", true, true).expect("nested workspace resolves parent path dep and patch");
-    assert_eq!(units.manifests[units.root.0 as usize].as_str(), "workspaces/w/Cargo.toml");
+    assert_eq!(manifest_path(&units, units.root), "workspaces/w/Cargo.toml");
     assert_eq!(units.members.len(), 1);
     assert_eq!(units.members[0].dir.as_str(), "workspaces/w/app");
     assert!(units.outside_patches.is_empty());
@@ -1460,6 +1465,25 @@ alias = { workspace = true, optional = true, features = ["extra"] }
             assert_eq!(app.features[0].enables[0].as_str(), "dep:alias");
         }
     }
+}
+
+#[test]
+fn workspace_errors_distinguish_bad_exclusions_and_version_requirements() {
+    let bad_glob = Tree { files: &[("Cargo.toml", "[workspace]\nexclude = ['crates/[abc']\n")] };
+    assert!(matches!(
+        bad_glob.read(""),
+        Err(LayoutError::Expected { key: "workspace.exclude", kind, .. }) if kind.contains("closing")
+    ));
+    let bad_req = Tree {
+        files: &[
+            ("Cargo.toml", "[workspace]\n[package]\nname = 'app'\n[dependencies]\nx = { path = 'x', version = '01' }\n"),
+            ("x/Cargo.toml", "[package]\nname = 'x'\nversion = '1.0.0'\n"),
+        ],
+    };
+    assert!(matches!(
+        bad_req.read(""),
+        Err(LayoutError::Expected { key: "version", kind, .. }) if kind.contains("leading zeros")
+    ));
 }
 
 #[test]

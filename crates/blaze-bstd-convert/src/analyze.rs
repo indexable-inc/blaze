@@ -1157,9 +1157,11 @@ fn truncate_snippet(node: &syntax::SyntaxNode) -> String {
                 space = false;
             }
             if text.len() + ch.len_utf8() > LIMIT {
-                while text.len() > LIMIT - 3 {
-                    let _ = text.pop();
+                let mut end = LIMIT - 3;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
                 }
+                text.truncate(end);
                 text.push_str("...");
                 return text;
             }
@@ -1502,16 +1504,16 @@ fn classify_primitive_pairs(
     }
 }
 
-fn write_pascal_id(snake: &str, out: &mut impl core::fmt::Write) {
+fn write_pascal_id(snake: &str, out: &mut String) {
     let mut cap = true;
     for c in snake.chars() {
         if c == '_' {
             cap = true;
         } else if cap {
-            let _ = out.write_char(c.to_ascii_uppercase());
+            out.push(c.to_ascii_uppercase());
             cap = false;
         } else {
-            let _ = out.write_char(c);
+            out.push(c);
         }
     }
 }

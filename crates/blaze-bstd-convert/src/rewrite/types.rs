@@ -26,24 +26,32 @@ pub struct StructAllocStats {
     pub edits_applied: usize,
 }
 
-/// SOTA 2: Parameterize plain owned-heap structs (`struct Foo { items: Vec<String>, ... }`) with
-/// an explicit allocator lifetime `struct Foo<'a>` and `bstd::mem::Alloc<'a>` field types, and
-/// update matching inherent `impl<'a> Foo<'a>` blocks in the same file.
+/// Rewrite owned fields to bstd. Only containers that store their allocator need
+/// a lifetime on the struct and its inherent impls. A vector of bytes needs none.
 ///
 /// Skips `#[repr(C)]`, `#[repr(transparent)]`, `Serialize`/`Deserialize`/`Copy` derives, structs
 /// already carrying `'a` or an `Allocator` parameter, and `#[cfg(test)]` items.
-/// Writes the rewritten source into `out` and returns [`StructAllocStats`].
+/// Returns zero edits if the sink rejects the output.
 pub fn rewrite_struct_alloc_fields_into(
     src: &str,
     out: &mut impl core::fmt::Write,
 ) -> StructAllocStats {
-    let Some(root) = super::parsed_source(src) else {
-        let _ = out.write_str(src);
-        return StructAllocStats::default();
+    let (rewritten, stats) = match struct_alloc_edits(src) {
+        Some((text, stats)) => (Some(text), stats),
+        None => (None, StructAllocStats::default()),
     };
+    match out.write_str(rewritten.as_deref().unwrap_or(src)) {
+        Ok(()) => stats,
+        Err(_) => StructAllocStats::default(),
+    }
+}
+
+fn struct_alloc_edits(src: &str) -> Option<(String, StructAllocStats)> {
+    let root = super::parsed_source(src)?;
     let mut edits: Vec<SpanEdit> = Vec::new();
     let shadowed = shadowed_names(&root);
     let mut parameterized_structs = BTreeSet::new();
+    let mut structs_changed = 0usize;
 
     // 1. Inspect structs and rewrite owned-heap fields + add `'a` lifetime param.
     for node in root.syntax().descendants() {
@@ -87,10 +95,12 @@ pub fn rewrite_struct_alloc_fields_into(
 
         let lt = fresh_alloc_lifetime(core::iter::once(st_syn));
         let mut field_edits: Vec<SpanEdit> = Vec::new();
+        let mut stores_alloc = false;
         for field in rfl.fields() {
             if let Some(ty) = field.ty() {
                 let raw = ty.syntax().text().to_string();
-                if let Some(rewritten) = rewrite_owned_type(&raw, &lt, &shadowed) {
+                if let Some((rewritten, stored)) = rewrite_owned_type(&raw, &lt, &shadowed) {
+                    stores_alloc |= stored;
                     let r = ty.syntax().text_range();
                     field_edits.push(SpanEdit {
                         start: r.start().into(),
@@ -101,6 +111,11 @@ pub fn rewrite_struct_alloc_fields_into(
             }
         }
         if field_edits.is_empty() {
+            continue;
+        }
+        structs_changed = structs_changed.checked_add(1)?;
+        edits.extend(field_edits);
+        if !stores_alloc {
             continue;
         }
 
@@ -116,13 +131,11 @@ pub fn rewrite_struct_alloc_fields_into(
             let pos: usize = name_tok.syntax().text_range().end().into();
             edits.push(SpanEdit { start: pos, end: pos, replacement: format!("<{lt}>") });
         }
-        edits.extend(field_edits);
         parameterized_structs.insert((st_syn.parent().map(|p| p.text_range().start()), sname));
     }
 
-    if parameterized_structs.is_empty() {
-        let _ = out.write_str(src);
-        return StructAllocStats::default();
+    if edits.is_empty() {
+        return None;
     }
 
     // 2. Update matching inherent `impl` blocks in the same file (`impl Foo` -> `impl<'a> Foo<'a>`).
@@ -165,15 +178,7 @@ pub fn rewrite_struct_alloc_fields_into(
     }
 
     let edits_applied = edits.len();
-    let structs_changed = parameterized_structs.len();
-    let Some(rewritten) = try_apply_span_edits(src, edits) else {
-        let _ = out.write_str(src);
-        return StructAllocStats::default();
-    };
-    if out.write_str(&rewritten).is_err() {
-        return StructAllocStats::default();
-    }
-    StructAllocStats { structs_changed, edits_applied }
+    Some((try_apply_span_edits(src, edits)?, StructAllocStats { structs_changed, edits_applied }))
 }
 
 pub(super) fn pick_fresh_alloc_lifetime(func: &ast::Fn) -> String {
@@ -206,7 +211,7 @@ fn fresh_alloc_lifetime<'a>(scopes: impl Iterator<Item = &'a syntax::SyntaxNode>
 
 /// Recursively rewrite an owned-heap return type (`String`, `Vec<T>`, `Box<T>`, `Arc<T>`, `Rc<T>`,
 /// `BTreeMap<K, V>`, `BTreeSet<T>`, `HashMap<K, V>`, `HashSet<T>`, nested inside `Result`,
-/// `Option`, tuples, etc.) into explicit-allocator `bstd` types parameterized by `bstd::mem::Alloc<lt>`.
+/// `Option`, tuples, etc.) into `bstd` types. Only stored allocators use `bstd::mem::Alloc<lt>`.
 /// Returns `None` if no heap container was rewritten.
 pub fn rewrite_return_type_with_alloc(ty_text: &str, lt: &str) -> Option<String> {
     if !crate::source_fits(lt) {
@@ -216,10 +221,11 @@ pub fn rewrite_return_type_with_alloc(ty_text: &str, lt: &str) -> Option<String>
     if lifetime.len() != 1 || lifetime.kind(0) != SyntaxKind::LIFETIME_IDENT || lifetime.error(0).is_some() {
         return None;
     }
-    rewrite_owned_type(ty_text, lt, &BTreeSet::new())
+    rewrite_owned_type(ty_text, lt, &BTreeSet::new()).map(|(text, _)| text)
 }
 
-pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<String>) -> Option<String> {
+/// Return the rewritten type and whether it introduces the allocator lifetime.
+pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<String>) -> Option<(String, bool)> {
     // Parse a single type and walk only its owned type arguments. In particular,
     // commas inside const expressions, token trees and comments are never separators.
     const PREFIX: &str = "type Output = ";
@@ -235,6 +241,7 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
     }
     let mut pending = vec![ty];
     let mut lifetime_budget = super::MAX_EXPANSION_BYTES;
+    let mut stores_alloc = false;
     let mut edits = Vec::new();
     while let Some(ty) = pending.pop() {
         if matches!(ty.syntax().kind(), SyntaxKind::TUPLE_TYPE | SyntaxKind::PAREN_TYPE) {
@@ -253,6 +260,7 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
         }
         let Some(list) = segment.generic_arg_list() else {
             if matches!(head, "String" | "std::string::String" | "alloc::string::String") {
+                stores_alloc = true;
                 lifetime_budget = lifetime_budget.checked_sub(lt.len())?;
                 edits.push(SpanEdit {
                     start,
@@ -270,7 +278,10 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
             }
         }
         let (target, hash) = match (head, arity) {
-            ("Vec" | "std::vec::Vec" | "alloc::vec::Vec", 1) => ("bstd::vec::Vec", ""),
+            ("Vec" | "std::vec::Vec" | "alloc::vec::Vec", 1) => {
+                edits.push(SpanEdit { start, end, replacement: "bstd::cap::Vec".to_owned() });
+                continue;
+            }
             ("Box" | "std::boxed::Box" | "alloc::boxed::Box", 1) => ("bstd::boxed::Box", ""),
             // Pass A may already have mapped the qualified type. Match only
             // the original arity so an explicit allocator is never duplicated.
@@ -290,6 +301,7 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
             }
             _ => continue,
         };
+        stores_alloc = true;
         lifetime_budget = lifetime_budget.checked_sub(lt.len())?;
         let close = list.r_angle_token()?;
         let pos = usize::from(close.text_range().start()).checked_sub(PREFIX.len())?;
@@ -301,5 +313,8 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
             replacement: format!("{separator}{hash}bstd::mem::Alloc<{lt}>"),
         });
     }
-    if edits.is_empty() { None } else { try_apply_span_edits(ty_text, edits) }
+    if edits.is_empty() {
+        return None;
+    }
+    Some((try_apply_span_edits(ty_text, edits)?, stores_alloc))
 }

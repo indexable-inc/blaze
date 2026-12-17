@@ -127,7 +127,7 @@ pub(super) fn supported_effects(body: &ast::BlockExpr, cfg: &SmCfg) -> bool {
             }
         }
     }
-    !names.contains("__effect") && !names.contains("__res")
+    true
 }
 
 pub(super) fn extract_effect_expr(source: &LineIndex, expr: &ast::Expr) -> Option<(EffectCall, UnwrapMode)> {

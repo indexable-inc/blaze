@@ -386,7 +386,10 @@ impl<'a> Lock<'a> {
     ///
     /// An out-of-range id violates this accessor's precondition.
     pub fn package(&self, id: LockId) -> &LockPackage<'a> {
-        &self.packages[id.index()]
+        match self.get_package(id) {
+            Some(package) => package,
+            None => panic!("invalid LockId {} for a lock with {} packages", id.0, self.packages.len()),
+        }
     }
 
     /// The one package a dependency entry names (`NAME`, `NAME VERSION` or

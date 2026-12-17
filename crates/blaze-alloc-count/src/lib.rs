@@ -46,10 +46,12 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::{Cell, RefCell};
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 use std::alloc::System;
+use std::backtrace::Backtrace;
+use std::collections::TryReserveError;
 use std::rc::Rc;
-use std::{backtrace::Backtrace, sync::{Once, OnceLock}};
+use std::sync::{Once, OnceLock};
 
 /// The system allocator, counting each thread's allocations while [`measure`] runs on it.
 pub struct Counting;
@@ -107,18 +109,19 @@ impl Drop for RestoreMeasurement {
         // Restore both locals before releasing the inner site. Even the last
         // Rc's destructor must run outside the enclosing allocation budget.
         own(|| {
-            let _ = ACTIVE.try_with(|active| {
+            // If ACTIVE is gone the thread can no longer record allocations.
+            let Ok(()) = ACTIVE.try_with(|active| {
                 if let (Some(outer), Some(inner)) = (&mut self.outer, active.get()) {
                     outer.include(inner.used);
                 }
                 active.set(self.outer);
-            });
+            }) else { return };
             if let Some(previous) = self.site.take() {
-                let _ = SITE.try_with(|site| {
+                let Ok(()) = SITE.try_with(|site| {
                     if let Ok(mut slot) = site.try_borrow_mut() {
                         *slot = previous;
                     }
-                });
+                }) else { return };
             }
         });
     }
@@ -146,25 +149,45 @@ fn install_panic_hook() {
             if let Some(report) = panic_report() {
                 own(|| {
                     use std::io::Write as _;
-                    let _ = writeln!(std::io::stderr(), "{report}");
+                    // The original hook has already run. A failed diagnostic
+                    // must never cause a second panic or repeat a partial write.
+                    let Ok(()) = writeln!(std::io::stderr(), "{report}") else { return };
                 });
             }
         }));
     });
 }
 
-fn write_traces(out: &mut String, traces: &[(usize, Rc<Backtrace>)]) {
-    // Repeatedly rendering the same backtrace can exceed String's capacity
-    // even when every trace entry fit. Keep the prefix on allocation failure.
-    struct Report<'a>(&'a mut String);
-    impl core::fmt::Write for Report<'_> {
-        fn write_str(&mut self, text: &str) -> core::fmt::Result {
-            self.0.try_reserve(text.len()).map_err(|_| core::fmt::Error)?;
-            self.0.push_str(text);
-            Ok(())
+// Repeatedly rendering one backtrace can exhaust String capacity. fmt::Error
+// stops formatting, while the report retains the prefix and the exact cause.
+#[derive(Default)]
+struct Report {
+    text: String,
+    failure: Option<TryReserveError>,
+}
+
+impl fmt::Write for Report {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if let Err(error) = self.text.try_reserve(text.len()) {
+            self.failure = Some(error);
+            return Err(fmt::Error);
         }
+        self.text.push_str(text);
+        Ok(())
     }
-    let mut report = Report(out);
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)?;
+        if let Some(error) = &self.failure {
+            write!(f, "\n(allocation report truncated: {error})")?;
+        }
+        Ok(())
+    }
+}
+
+fn write_traces(report: &mut Report, traces: &[(usize, Rc<Backtrace>)]) {
     for (n, (size, trace)) in traces.iter().enumerate() {
         let index = n.saturating_add(1);
         if write!(report, "\nallocation {index} ({size} bytes):\nmeasurement site:\n{trace}").is_err() {
@@ -175,21 +198,24 @@ fn write_traces(out: &mut String, traces: &[(usize, Rc<Backtrace>)]) {
 
 /// The traces this thread's last measurement kept, if it kept any. `try_`: a panic may come
 /// from inside the trace list's own borrow, or from a thread being torn down.
-fn panic_report() -> Option<String> {
+fn panic_report() -> Option<Report> {
     own(|| {
         let report = TRACES.try_with(|traces| {
-            let traces = traces.try_borrow().ok()?;
+            let Ok(traces) = traces.try_borrow() else { return None };
             if traces.is_empty() {
                 return None;
             }
-            let mut out = format!(
+            let mut out = Report::default();
+            if write!(
+                out,
                 "this thread's last allocation measurement made {} traced allocations:",
                 traces.len()
-            );
-            write_traces(&mut out, &traces);
+            ).is_ok() {
+                write_traces(&mut out, &traces);
+            }
             Some(out)
         });
-        report.ok().flatten()
+        report.unwrap_or(None)
     })
 }
 
@@ -209,7 +235,8 @@ fn own<R>(f: impl FnOnce() -> R) -> R {
     impl Drop for RestoreOwn {
         fn drop(&mut self) {
             if let Some(previous) = self.0 {
-                let _ = OWN.try_with(|own| own.set(previous));
+                // A destroyed key suppresses recording permanently in record().
+                let Ok(()) = OWN.try_with(|own| own.set(previous)) else { return };
             }
         }
     }
@@ -245,14 +272,14 @@ fn record(size: usize) {
                     let Ok(slot) = site.try_borrow() else { return None };
                     slot.as_ref().map(Rc::clone)
                 }) else { return };
-                let _ = TRACES.try_with(|traces| {
+                let Ok(()) = TRACES.try_with(|traces| {
                     let Ok(mut traces) = traces.try_borrow_mut() else { return };
                     // A failed trace allocation must not prevent System from
                     // handling the original request, including returning null.
                     if traces.try_reserve(1).is_ok() {
                         traces.push((size, trace));
                     }
-                });
+                }) else { return };
             });
             // GlobalAlloc forbids unwinding. Abort before dropping an unknown
             // panic payload, which could itself panic.
@@ -345,14 +372,16 @@ fn measure_traced<R>(f: impl FnOnce() -> R) -> (R, Used, usize) {
 }
 
 /// Where each allocation traced since `start` came from, or how to see it.
-fn traces_since(start: usize) -> String {
+fn traces_since(start: usize) -> Report {
     own(|| {
         TRACES.try_with(|traces| {
-            let Ok(traces) = traces.try_borrow() else { return String::new() };
+            let Ok(traces) = traces.try_borrow() else { return Report::default() };
+            let mut out = Report::default();
             let Some(recent) = traces.get(start..).filter(|slice| !slice.is_empty()) else {
-                return "\n(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)".to_owned();
+                out.text = "\n(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)"
+                    .to_owned();
+                return out;
             };
-            let mut out = String::new();
             write_traces(&mut out, recent);
             out
         }).unwrap_or_default()
@@ -379,11 +408,14 @@ pub fn assert_at_most<R>(max: u64, what: &str, f: impl FnOnce() -> R) -> R {
     if used.allocations > max {
         let traces = traces_since(start);
         // The message carries them, so the panic hook does not print them again.
-        let _ = own(|| TRACES.try_with(|t| {
-            if let Ok(mut traces) = t.try_borrow_mut() {
-                traces.truncate(start);
-            }
-        }));
+        own(|| {
+            // After teardown the panic hook cannot see TRACES either.
+            let Ok(()) = TRACES.try_with(|t| {
+                if let Ok(mut traces) = t.try_borrow_mut() {
+                    traces.truncate(start);
+                }
+            }) else { return };
+        });
         panic!(
             "{what}: {} allocations ({} bytes), budget {max}{traces}",
             used.allocations, used.bytes
@@ -402,6 +434,14 @@ mod tests {
     thread_local! {
         // `BLAZE_ALLOC_TRACE` for this thread alone: setting the variable would reach every test.
         pub(super) static FORCE_TRACE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[test]
+    fn truncated_report_keeps_its_prefix_and_reservation_error() {
+        let error = String::new().try_reserve(usize::MAX).expect_err("capacity overflow");
+        let expected = format!("prefix\n(allocation report truncated: {error})");
+        let report = Report { text: "prefix".to_owned(), failure: Some(error) };
+        assert_eq!(report.to_string(), expected);
     }
 
     #[test]
@@ -427,16 +467,17 @@ mod tests {
         FORCE_TRACE.with(|f| f.set(true));
         let (_, used) = measure(|| Box::new([0u8; 24]));
         let report = panic_report();
-        let _ = std::panic::catch_unwind(|| {
+        let failed = std::panic::catch_unwind(|| {
             assert_at_most(0, "a box", || Box::new(1u8));
         });
         let after_assert = panic_report();
         FORCE_TRACE.with(|f| f.set(false));
         assert_eq!(used.allocations, 1);
-        let report = report.expect("a traced measurement's report");
+        assert!(failed.is_err(), "the box must exceed the budget");
+        let report = report.expect("a traced measurement's report").to_string();
         assert!(report.contains("made 1 traced allocations"), "{report}");
         assert!(report.contains("allocation 1 (24 bytes):\n"), "{report}");
-        assert_eq!(after_assert, None, "assert_at_most's message has its traces");
+        assert!(after_assert.is_none(), "assert_at_most's message has its traces");
     }
 
     #[test]
@@ -493,7 +534,8 @@ mod tests {
     fn an_inner_measure_keeps_the_outer_largest() {
         let ((), outer) = measure(|| {
             let _a = std::hint::black_box(Vec::<u8>::with_capacity(500));
-            let _ = measure(|| Box::new(1u8));
+            let (_, inner) = measure(|| Box::new(1u8));
+            assert_eq!(inner.largest, 1);
         });
         assert_eq!(outer.largest, 500);
     }
@@ -501,7 +543,7 @@ mod tests {
     #[test]
     fn tracing_a_backtrace_does_not_recapture_under_its_lock() {
         FORCE_TRACE.with(|f| f.set(true));
-        let _ = measure(Backtrace::force_capture);
+        drop(measure(Backtrace::force_capture));
         FORCE_TRACE.with(|f| f.set(false));
     }
 

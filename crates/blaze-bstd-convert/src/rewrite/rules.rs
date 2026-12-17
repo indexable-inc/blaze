@@ -7,7 +7,6 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::fmt::Write as _;
 
 use syntax::{
     AstNode, SourceFile, SyntaxKind,
@@ -131,15 +130,20 @@ fn rewrite_use(
             Some((p, a)) => (p, Some(a)),
             None => (leaf.as_str(), None),
         };
-        let (mut mapped, std, needs_alloc) = map_path(path, strategy, rewrites, budget);
+        let (mut mapped, std, needs_alloc) = if matches!(strategy, Some(AllocStrategy::ExplicitAllocHandle | AllocStrategy::CxFrameScratch))
+            && matches!(path.trim_start_matches("::"), "std::vec::Vec" | "alloc::vec::Vec")
+        {
+            ("bstd::cap::Vec".to_owned(), false, false)
+        } else {
+            map_path(path, strategy, rewrites, budget)
+        };
         remaining |= std;
         alloc |= needs_alloc;
         changed |= mapped != path;
         let old_name = path.rsplit("::").next().unwrap_or(path);
-        if let Some(name) = alias {
-            let _ = write!(mapped, " as {name}");
-        } else if mapped.rsplit("::").next() != Some(old_name) {
-            let _ = write!(mapped, " as {old_name}");
+        if alias.is_some() || mapped.rsplit("::").next() != Some(old_name) {
+            mapped.push_str(" as ");
+            mapped.push_str(alias.unwrap_or(old_name));
         }
         targets.push(mapped);
     }
@@ -403,34 +407,56 @@ pub(super) fn is_cfg_test_item(node: &syntax::SyntaxNode) -> bool {
     false
 }
 
-/// Insert `#![cfg_attr(not(test), no_std)]` (and optional `extern crate alloc;`) cleanly after
+/// Insert `#![no_std]`, `#![forbid(unsafe_code)]` and optional `extern crate alloc;` after
 /// leading crate doc comments (`//!`) and inner attributes (`#![...]`).
 pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
     let Some(root) = super::parsed_source(lib_src) else { return lib_src.to_owned() };
-    let already_no_std = root.syntax().children().filter_map(ast::Attr::cast).any(|a| {
-        matches!(compact_path(a.syntax()).as_str(),
-            "#![no_std]" | "#![cfg_attr(not(test),no_std)]" | "#![cfg_attr(not(test),no_std,)]")
-    });
+    if root.syntax().descendants_with_tokens().any(|item| item.kind() == SyntaxKind::UNSAFE_KW)
+        || super::modern_source_issue(&root).is_some()
+    {
+        return lib_src.to_owned();
+    }
+    let mut already_no_std = false;
+    let mut forbidden = false;
+    let mut edits = Vec::new();
+    for attr in root.syntax().children().filter_map(ast::Attr::cast) {
+        match compact_path(attr.syntax()).as_str() {
+            "#![no_std]" => already_no_std = true,
+            "#![forbid(unsafe_code)]" | "#![forbid(unsafe_code,)]" => forbidden = true,
+            "#![cfg_attr(not(test),no_std)]" | "#![cfg_attr(not(test),no_std,)]" => {
+                let range = attr.syntax().text_range();
+                edits.push(SpanEdit {
+                    start: range.start().into(),
+                    end: range.end().into(),
+                    replacement: String::new(),
+                });
+            }
+            _ => {}
+        }
+    }
     let already_alloc = root.syntax().children().filter_map(ast::ExternCrate::cast).any(|e| {
         e.rename().is_none() && e.name_ref().is_some_and(|name| name.text().to_string() == "alloc")
     });
-    if already_no_std && (!add_extern_alloc || already_alloc) {
+    if edits.is_empty() && already_no_std && forbidden && (!add_extern_alloc || already_alloc) {
         return lib_src.to_owned();
     }
     let pos = after_header_insert_pos(&root, lib_src);
-    let (Some(before), Some(after)) = (lib_src.get(..pos), lib_src.get(pos..)) else { return lib_src.to_owned() };
-    let mut out = before.to_owned();
-    if !out.is_empty() && !out.ends_with('\n') {
+    let Some(before) = lib_src.get(..pos) else { return lib_src.to_owned() };
+    let mut out = String::new();
+    if !before.is_empty() && !before.ends_with('\n') {
         out.push('\n');
     }
     if !already_no_std {
-        out.push_str("#![cfg_attr(not(test), no_std)]\n");
+        out.push_str("#![no_std]\n");
+    }
+    if !forbidden {
+        out.push_str("#![forbid(unsafe_code)]\n");
     }
     if add_extern_alloc && !already_alloc {
         out.push_str("extern crate alloc;\n");
     }
-    out.push_str(after);
-    out
+    edits.push(SpanEdit { start: pos, end: pos, replacement: out });
+    super::apply_span_edits(lib_src, edits)
 }
 
 /// Map a single leaf path under `std::` (e.g. `mem::swap`, `collections::HashMap`, `fs::read`)
@@ -481,7 +507,8 @@ pub(super) fn flatten_use_tree(prefix: &str, tree: &ast::UseTree, out: &mut Vec<
             }
             if let Some(rename) = tree.rename() {
                 let alias = rename.name().map(|n| n.text().to_string()).unwrap_or_else(|| "_".to_owned());
-                let _ = write!(leaf, " as {alias}");
+                leaf.push_str(" as ");
+                leaf.push_str(&alias);
             }
             if !leaf.is_empty() {
                 out.push(leaf);
@@ -508,7 +535,7 @@ pub(super) fn shadowed_names(root: &SourceFile) -> BTreeSet<String> {
                 if let Some((_, alias)) = path.split_once(" as ") {
                     shadowed.insert(alias.trim_start_matches("r#").to_owned());
                 } else if !path.starts_with("std::") && !path.starts_with("alloc::") && !path.starts_with("rand::")
-                    && !matches!(path, "bstd::map::HashMap" | "bstd::set::HashSet" | "bstd::map::BTreeMap"
+                    && !matches!(path, "bstd::cap::Vec" | "bstd::map::HashMap" | "bstd::set::HashSet" | "bstd::map::BTreeMap"
                         | "bstd::set::BTreeSet" | "bstd::boxed::Arc" | "bstd::boxed::Rc")
                 {
                     if let Some(name) = path.rsplit("::").next() {
@@ -521,8 +548,36 @@ pub(super) fn shadowed_names(root: &SourceFile) -> BTreeSet<String> {
     shadowed
 }
 
+/// Preserve an explicit element type without accepting an allocator argument.
+fn vector_element(src: &str, path: &ast::Path) -> Option<(usize, ast::Type)> {
+    let seg = path.segment()?;
+    let start = usize::from(path.syntax().text_range().start());
+    let end = usize::from(seg.name_ref()?.syntax().text_range().end());
+    if !matches!(src.get(start..end)?, "Vec" | "std::vec::Vec" | "alloc::vec::Vec" | "::std::vec::Vec" | "::alloc::vec::Vec") {
+        return None;
+    }
+    let list = seg.generic_arg_list()?;
+    let mut args = list.generic_args();
+    let ast::GenericArg::TypeArg(arg) = args.next()? else { return None };
+    if args.next().is_some() {
+        return None;
+    }
+    Some((end, arg.ty()?))
+}
+
+fn collect_vector(element: &str) -> String {
+    let mut method = "fold(bstd::cap::Vec::".to_owned();
+    if element != "_" {
+        method.push('<');
+        method.push_str(element);
+        method.push_str(">::");
+    }
+    method.push_str("new(), |mut items, item| { items.push(item); items })");
+    method
+}
+
 /// Pass A: rewrite paths, grouped `use`, direct implicit-alloc expressions, and direct capability
-/// calls inside threadable functions without modifying function signatures yet.
+/// calls inside threadable functions. Pass B adds and forwards parameters.
 pub(super) fn rewrite_rust_source_expressions(
     src: &str,
     crate_rewrites: &[(&str, &str)],
@@ -536,7 +591,15 @@ pub(super) fn rewrite_rust_source_expressions(
     let Some(root) = super::parsed_source(src) else {
         return (src.to_owned(), 0, true);
     };
-    let mut collect_imports = BTreeMap::new();
+    // Vec owns no allocator. Bind once around the whole body, including later
+    // pushes and teardown. Keep the explicit ABI used by the call-graph pass.
+    let mut vector_bodies = BTreeMap::new();
+    let mut bind_vector = |func: &ast::Fn| {
+        if let Some(body) = func.body() {
+            let range = body.syntax().text_range();
+            vector_bodies.insert(range.start(), range.end());
+        }
+    };
     let mut replaced_generics = BTreeSet::new();
     let shadowed = shadowed_names(&root);
     if shadowed.contains("std") || shadowed.contains("*") {
@@ -570,7 +633,7 @@ pub(super) fn rewrite_rust_source_expressions(
             continue;
         }
         // The receiver precedes the turbofish and can still need edits. Skip
-        // only the generic arguments owned by a collect_in replacement.
+        // only the generic arguments owned by a collect replacement.
         if node.kind() == SyntaxKind::GENERIC_ARG_LIST && replaced_generics.remove(&start) {
             covered_until = end;
             continue;
@@ -588,6 +651,20 @@ pub(super) fn rewrite_rust_source_expressions(
                 if let Some(name) = path.first_segment().and_then(|s| s.name_ref()) {
                     if shadowed.contains(&name.text().to_string()) {
                         continue;
+                    }
+                }
+                if alloc_arg.is_some() && node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH_TYPE) {
+                    if let (Some((head_end, _)), Some(func)) = (vector_element(src, &path), enclosing_threadable_fn(&node)) {
+                        let position = node.ancestors().find(|a| matches!(a.kind(),
+                            SyntaxKind::PARAM | SyntaxKind::LET_STMT | SyntaxKind::RET_TYPE | SyntaxKind::FN
+                        ));
+                        if let Some(position) = position.filter(|p| p.kind() != SyntaxKind::FN) {
+                            edits.push(SpanEdit { start, end: head_end, replacement: "bstd::cap::Vec".to_owned() });
+                            if position.kind() != SyntaxKind::RET_TYPE {
+                                bind_vector(&func);
+                            }
+                            continue;
+                        }
                     }
                 }
                 has_remaining_std |= rewrite_path(&path, src, Some(alloc_strategy), crate_rewrites, &mut budget, &mut edits).0;
@@ -620,6 +697,18 @@ pub(super) fn rewrite_rust_source_expressions(
                 Some(_) | None => bare,
             };
             let mut iter = args.args();
+            if alloc_arg.is_some() && path.starts_with("Vec::<")
+                && (path.ends_with(">::new") || path.ends_with(">::with_capacity"))
+            {
+                if let Some(owner) = callee.path().and_then(|p| p.qualifier()) {
+                    if let Some((head_end, _)) = vector_element(src, &owner) {
+                        bind_vector(&func);
+                        edits.push(SpanEdit { start, end: head_end, replacement: "bstd::cap::Vec".to_owned() });
+                        covered_until = head_end;
+                        continue;
+                    }
+                }
+            }
             let Some(arg) = iter.next() else {
                 if src.get(start..end).map_or(true, |text| text.contains('/')) {
                     continue;
@@ -640,7 +729,10 @@ pub(super) fn rewrite_rust_source_expressions(
                     }
                     ("SystemTime::now" | "std::time::SystemTime::now", Some(_) | None) => "clock.wall()".to_owned(),
                     ("rand::thread_rng" | "rand::rng" | "thread_rng", Some(_) | None) => "rng".to_owned(),
-                    ("Vec::new", Some(a)) => format!("bstd::vec::Vec::new_in({a})"),
+                    ("Vec::new" | "Vec::default", Some(_)) => {
+                        bind_vector(&func);
+                        "bstd::cap::Vec::new()".to_owned()
+                    }
                     ("String::new", Some(a)) => format!("bstd::mem::String::new_in({a})"),
                     ("BTreeMap::new", Some(a)) => format!("bstd::map::BTreeMap::new_in({a})"),
                     ("BTreeSet::new", Some(a)) => format!("bstd::set::BTreeSet::new_in({a})"),
@@ -682,7 +774,10 @@ pub(super) fn rewrite_rust_source_expressions(
                     }
                     ("env.get(&bstd::var!(".to_owned(), "))".to_owned())
                 }
-                ("Vec::with_capacity", Some(a)) => ("bstd::vec::Vec::with_capacity_in(".to_owned(), format!(", {a})")),
+                ("Vec::with_capacity", Some(_)) => {
+                    bind_vector(&func);
+                    ("bstd::cap::Vec::with_capacity(".to_owned(), ")".to_owned())
+                }
                 ("String::with_capacity", Some(a)) => ("bstd::mem::String::with_capacity_in(".to_owned(), format!(", {a})")),
                 ("String::from", Some(a)) if string => ("bstd::mem::String::from_str_in(".to_owned(), format!(", {a})")),
                 ("Box::new", Some(a)) => ("bstd::boxed::Box::new_in(".to_owned(), format!(", {a})")),
@@ -754,23 +849,40 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let Some(a) = alloc_arg else { continue };
             if method == "collect" && !shadowed.contains("Vec") {
-                if let Some(generic) = mc.generic_arg_list() {
-                    let ty: String = generic.syntax().text().to_string().split_whitespace().collect();
-                    if matches!(ty.as_str(), "::<Vec<_>>" | "::<std::vec::Vec<_>>" | "::<alloc::vec::Vec<_>>") {
-                        replaced_generics.insert(usize::from(generic.syntax().text_range().start()));
-                        edits.push(SpanEdit {
-                            start: name.syntax().text_range().start().into(),
-                            end,
-                            replacement: format!("collect_in({a})"),
-                        });
-                        // A root import is invisible inside inline modules.
-                        // Insert once per scope, after its inner attributes.
-                        let Some(scope) = node.ancestors().find(|ancestor| {
-                            matches!(ancestor.kind(), SyntaxKind::ITEM_LIST | SyntaxKind::SOURCE_FILE)
-                        }) else { return (src.to_owned(), 0, true) };
-                        collect_imports.insert(scope.text_range().start(), scope);
+                let element = if let Some(generic) = mc.generic_arg_list() {
+                    let mut args = generic.generic_args();
+                    let Some(ast::GenericArg::TypeArg(arg)) = args.next() else { continue };
+                    let Some(ast::Type::PathType(ty)) = arg.ty() else { continue };
+                    if args.next().is_some() {
+                        continue;
                     }
-                }
+                    let Some((_, elem)) = ty.path().and_then(|p| vector_element(src, &p)) else { continue };
+                    replaced_generics.insert(usize::from(generic.syntax().text_range().start()));
+                    elem.syntax().text().to_string()
+                } else {
+                    // Only a direct initializer or tail expression has an
+                    // unambiguous destination type without type checking.
+                    let ty = if let Some(stmt) = node.parent().and_then(ast::LetStmt::cast) {
+                        stmt.ty()
+                    } else if func.body().and_then(|body| body.tail_expr())
+                        .is_some_and(|tail| tail.syntax().text_range() == range)
+                    {
+                        func.ret_type().and_then(|ret| ret.ty())
+                    } else {
+                        None
+                    };
+                    let Some(ast::Type::PathType(ty)) = ty else { continue };
+                    if ty.path().and_then(|p| vector_element(src, &p)).is_none() {
+                        continue;
+                    }
+                    "_".to_owned()
+                };
+                edits.push(SpanEdit {
+                    start: name.syntax().text_range().start().into(),
+                    end,
+                    replacement: collect_vector(&element),
+                });
+                bind_vector(&func);
             } else if mc.generic_arg_list().is_none() {
                 if matches!(method.as_str(), "to_string" | "to_owned")
                     && recv.syntax().kind() == SyntaxKind::LITERAL && receiver.starts_with('"')
@@ -778,15 +890,14 @@ pub(super) fn rewrite_rust_source_expressions(
                     edits.push(SpanEdit { start, end, replacement: format!("bstd::mem::String::from_str_in({}, {a})", receiver) });
                     covered_until = end;
                 } else if method == "to_vec" && ast::ArrayExpr::cast(recv.syntax().clone()).is_some() {
-                    edits.push(SpanEdit { start, end: start, replacement: "bstd::vec::Vec::from_slice_in(&(".to_owned() });
-                    edits.push(SpanEdit { start: recv_end, end, replacement: format!("), {a})") });
+                    bind_vector(&func);
+                    edits.push(SpanEdit { start, end: start, replacement: "bstd::cap::Vec::from_slice(&(".to_owned() });
+                    edits.push(SpanEdit { start: recv_end, end, replacement: "))".to_owned() });
                 }
             }
         } else if let Some(mc) = ast::MacroCall::cast(node.clone()) {
             let Some(a) = alloc_arg else { continue };
-            if enclosing_threadable_fn(&node).is_none() {
-                continue;
-            }
+            let Some(func) = enclosing_threadable_fn(&node) else { continue };
             let Some(path) = mc.path() else { continue };
             let name = path.syntax().text().to_string();
             let Some(tt) = mc.token_tree() else { continue };
@@ -807,8 +918,24 @@ pub(super) fn rewrite_rust_source_expressions(
             else { return (src.to_owned(), 0, true) };
             let replacement = match name.as_str() {
                 "format" | "std::format" | "alloc::format" => format!("bstd::mem::format_in!({a}, {inner})"),
-                "vec" | "std::vec" | "alloc::vec" if inner.trim().is_empty() => format!("bstd::vec::Vec::new_in({a})"),
-                "vec" | "std::vec" | "alloc::vec" => format!("bstd::vec::vec_in![{a}; {inner}]"),
+                "vec" | "std::vec" | "alloc::vec" => {
+                    bind_vector(&func);
+                    // A semicolon inside a nested expression is not the repeat separator.
+                    let separator = tt.syntax().children_with_tokens().find(|t| t.kind() == SyntaxKind::SEMICOLON);
+                    if inner.trim().is_empty() {
+                        "bstd::cap::Vec::new()".to_owned()
+                    } else if let Some(semi) = separator {
+                        let range = semi.text_range();
+                        let (Some(value), Some(count)) = (
+                            src.get(open.saturating_add(1)..usize::from(range.start())),
+                            src.get(usize::from(range.end())..end.saturating_sub(1)),
+                        ) else { return (src.to_owned(), 0, true) };
+                        format!("bstd::cap::Vec::from_elem({value},{count})")
+                    } else {
+                        // Move the elements, as vec![...] does, without requiring Clone.
+                        format!("[{inner}].into_iter().{}", collect_vector("_"))
+                    }
+                }
                 _ => continue,
             };
             edits.push(SpanEdit { start, end, replacement });
@@ -819,32 +946,12 @@ pub(super) fn rewrite_rust_source_expressions(
     if budget.is_none() {
         return (src.to_owned(), 0, true);
     }
-    for scope in collect_imports.into_values() {
-        // Inspect the entire scope once, including imports below the call.
-        let imported = scope.children().filter_map(ast::Use::cast).any(|item| {
-            // A conditional import may be absent when the rewritten call is compiled.
-            if item.syntax().children().filter_map(ast::Attr::cast).any(|attr| {
-                attr.path().and_then(|path| path.segment()).and_then(|seg| seg.name_ref())
-                    .is_some_and(|name| matches!(name.text(), "cfg" | "cfg_attr"))
-            }) {
-                return false;
-            }
-            let Some(tree) = item.use_tree() else { return false };
-            let mut leaves = Vec::new();
-            flatten_use_tree("", &tree, &mut leaves);
-            leaves.iter().any(|leaf| {
-                let path = leaf.split_once(" as ").map_or(leaf.as_str(), |(path, _)| path);
-                path.trim_start_matches("::") == "bstd::vec::CollectIn"
-            })
-        });
-        if imported {
-            continue;
+    if let Some(alloc) = alloc_arg {
+        for (start, end) in vector_bodies {
+            let (start, end) = (usize::from(start), usize::from(end));
+            edits.push(SpanEdit { start, end: start, replacement: format!("{{ with alloc = {alloc} ") });
+            edits.push(SpanEdit { start: end, end, replacement: " }".to_owned() });
         }
-        let Some(first) = scope.children().find_map(ast::Item::cast) else {
-            return (src.to_owned(), 0, true);
-        };
-        let pos = usize::from(first.syntax().text_range().start());
-        edits.push(SpanEdit { start: pos, end: pos, replacement: "use bstd::vec::CollectIn as _;\n".to_owned() });
     }
     let count = edits.len();
     let Some(rewritten) = try_apply_span_edits(src, edits) else {

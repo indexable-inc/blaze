@@ -21,7 +21,7 @@
 
 use alloc::{borrow::ToOwned, format, string::String, string::ToString, vec::Vec};
 use alloc::alloc::Global;
-use core::fmt::Write as _;
+use core::fmt;
 
 use blaze_data::{Map, ToValue, Value};
 use blaze_own::CollectIn;
@@ -306,85 +306,93 @@ impl Report {
     /// The report for people: the answer first, then each finding, then what was not checked.
     pub fn text(&self) -> String {
         let mut out = String::new();
+        match self.write_text(&mut out) {
+            Ok(()) => out,
+            Err(why) => format!("Cannot format audit report: {why}"),
+        }
+    }
+
+    fn write_text(&self, out: &mut impl fmt::Write) -> fmt::Result {
         let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
-        _ = write!(
+        write!(
             out,
             "blaze audit: {}, {}, {} accepted, over {} locked",
             plural(self.errors, "error"),
             plural(self.warnings, "warning"),
             self.accepted,
             plural(self.packages, "package")
-        );
+        )?;
         match &self.database {
             Some(db) => {
-                _ = write!(out, "; advisories from `{}` ({}, {} withdrawn", db.path, db.advisories, db.withdrawn);
+                write!(out, "; advisories from `{}` ({}, {} withdrawn", db.path, db.advisories, db.withdrawn)?;
                 if let (Some(newest), Some(age)) = (&db.newest, db.age_days) {
-                    _ = write!(out, ", newest {newest}, {age} days old");
+                    write!(out, ", newest {newest}, {age} days old")?;
                 }
-                out.push(')');
+                out.write_char(')')?;
             }
-            None => out.push_str("; no advisory database"),
+            None => out.write_str("; no advisory database")?,
         }
-        out.push('\n');
+        out.write_char('\n')?;
         for finding in &self.findings {
             let severity = match finding.severity {
                 Severity::Error => "error",
                 Severity::Warning => "warning",
                 Severity::Accepted => "accepted",
             };
-            _ = write!(out, "\n{severity}[{}]", finding.rule);
+            write!(out, "\n{severity}[{}]", finding.rule)?;
             if let Some(id) = &finding.advisory {
-                _ = write!(out, " {id}");
+                write!(out, " {id}")?;
             }
-            if finding.package.is_empty() {
-            } else if finding.version.is_empty() {
-                _ = write!(out, " `{}`", finding.package);
-            } else {
-                _ = write!(out, " `{} {}`", finding.package, finding.version);
+            if !finding.package.is_empty() {
+                if finding.version.is_empty() {
+                    write!(out, " `{}`", finding.package)?;
+                } else {
+                    write!(out, " `{} {}`", finding.package, finding.version)?;
+                }
             }
             if !finding.title.is_empty() {
-                _ = write!(out, ": {}", finding.title);
+                write!(out, ": {}", finding.title)?;
             }
-            out.push('\n');
-            _ = writeln!(out, "  {}", finding.said);
+            out.write_char('\n')?;
+            writeln!(out, "  {}", finding.said)?;
             if finding.chain.len() > 1 {
-                _ = writeln!(out, "  via {}", finding.chain.join(" → "));
+                writeln!(out, "  via {}", finding.chain.join(" → "))?;
             }
             match (&finding.fix, &finding.change) {
                 (Some(fix), Some(change)) => {
-                    _ = writeln!(out, "  fixed in {fix}: {change}");
+                    writeln!(out, "  fixed in {fix}: {change}")?;
                 }
                 (Some(fix), None) => {
-                    _ = writeln!(out, "  fixed in {fix}, a semver-incompatible upgrade");
+                    writeln!(out, "  fixed in {fix}, a semver-incompatible upgrade")?;
                 }
                 (None, _) if finding.advisory.is_some() && finding.rule != crate::UNMAINTAINED => {
-                    _ = writeln!(out, "  no fixed version");
+                    writeln!(out, "  no fixed version")?;
                 }
                 (None, _) => {}
             }
             if !finding.functions.is_empty() {
-                _ = writeln!(out, "  affected functions: {} (whether the build reaches them was not checked)", finding.functions.join(", "));
+                writeln!(out, "  affected functions: {} (whether the build reaches them was not checked)", finding.functions.join(", "))?;
             }
             if let Some(accept) = &finding.accepted {
                 match &finding.expired {
                     Some(day) => {
-                        _ = writeln!(out, "  accepted until {day}, which has passed: {}", accept.reason);
+                        writeln!(out, "  accepted until {day}, which has passed: {}", accept.reason)?;
                     }
                     None => {
-                        _ = writeln!(out, "  accepted until {}: {}", accept.until, accept.reason);
+                        writeln!(out, "  accepted until {}: {}", accept.until, accept.reason)?;
                     }
                 }
             }
             if let Some(url) = &finding.url {
-                _ = writeln!(out, "  {url}");
+                writeln!(out, "  {url}")?;
             }
         }
         if !self.not_checked.is_empty() {
-            out.push('\n');
+            out.write_char('\n')?;
             for said in &self.not_checked {
-                _ = writeln!(out, "not checked: {said}");
+                writeln!(out, "not checked: {said}")?;
             }
         }
-        out
+        Ok(())
     }
 }
