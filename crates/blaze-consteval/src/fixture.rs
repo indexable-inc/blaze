@@ -359,6 +359,7 @@ impl Types for Names<'_> {
 /// A checked body and what it borrows.
 struct Body {
     key: ItemKey,
+    blaze_edition: Option<BlazeEdition>,
     text: String,
     hash: ContentId,
     body: Guarded<'static, TypeckBody>,
@@ -681,7 +682,7 @@ impl World {
         }
     }
 
-    /// Set the package policy for const evaluation. By default the fixture uses Rust rules.
+    /// Set the package policy for pending checks and const evaluation. Defaults to Rust rules.
     pub fn blaze_edition(&mut self, edition: BlazeEdition) {
         self.blaze_edition = Some(edition);
         self.clear_records();
@@ -1129,7 +1130,8 @@ impl World {
         let alloc = heap();
         let PendingBody { text, body, tys, lits } = pending;
         let checked = {
-            let bv = body.view(tys.view());
+            let mut bv = body.view(tys.view());
+            bv.blaze_edition = self.blaze_edition;
             let mut cx = InferCtx::new_in(alloc);
             match check(&bv, &self.fx, &mut cx, &Needs::new_in(alloc), alloc) {
                 Ok(blaze_typeck::Outcome::Done(c)) => c,
@@ -1140,7 +1142,11 @@ impl World {
         if let Some(d) = checked.diags.first() {
             return Err(Skip::Diag(d.code, d.at));
         }
-        with alloc = heap() { self.tables.bodies.push(Body { key, hash: hash_text(&text), text, body, tys, checked, lits }); }
+        with alloc = heap() {
+            self.tables.bodies.push(Body {
+                key, blaze_edition: self.blaze_edition, hash: hash_text(&text), text, body, tys, checked, lits,
+            });
+        }
         Ok(())
     }
 
@@ -1542,7 +1548,11 @@ impl ConstWorld for World {
     }
 
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
-        Ok(self.tables.bodies.iter().find(|b| b.key == item).map(|b| Typed::new(b.body.view(b.tys.view()), &b.checked, &b.text, b.lits.lend(), b.hash)))
+        Ok(self.tables.bodies.iter().find(|b| b.key == item).map(|b| {
+            let mut view = b.body.view(b.tys.view());
+            view.blaze_edition = b.blaze_edition;
+            Typed::new(view, &b.checked, &b.text, b.lits.lend(), b.hash)
+        }))
     }
 
     fn fn_kind(&self, item: ItemKey) -> FnKind {

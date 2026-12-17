@@ -44,7 +44,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// consequent, then the end (`C::IfLetEnd`), which places the `else` block at the fail list.
     pub(super) fn if_let(&mut self, cc: &mut Cc<'w, '_>, e: ExprId, cond: ExprId) -> R<'a, ()> {
         let Expr::If { then, .. } = self.expr_c(cc, e)? else { return Err(malformed("an `if let` that is not an `if`")) };
-        let dst = self.reg(cc, Kind::V);
+        let dst = self.reg(cc, Kind::V)?;
         let fail = self.list(cc);
         with alloc = self.alloc {
             cc.tasks.try_push(C::IfLetEnd { e, dst, fail })?;
@@ -106,14 +106,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             C::CondBool { fail, .. } => {
                 let g = self.pop_r(cc)?;
-                let j = self.emit(code, cc, Op::Branch { cond: g, when: false, to: u32::MAX });
-                self.to_list(cc, fail, j);
+                let j = self.emit(code, cc, Op::Branch { cond: g, when: false, to: u32::MAX })?;
+                self.to_list(cc, fail, j)?;
             }
             C::IfLetEnd { e, dst, fail } => {
                 let Expr::If { else_, .. } = self.expr_c(cc, e)? else { return Err(malformed("an `if let` end task")) };
                 let t = self.pop_r(cc)?;
-                self.emit(code, cc, Op::Move { dst, src: t });
-                let end = self.jump(code, cc);
+                self.emit(code, cc, Op::Move { dst, src: t })?;
+                let end = self.jump(code, cc)?;
                 self.patch(code, cc, fail)?;
                 match else_ {
                     Some(x) => {

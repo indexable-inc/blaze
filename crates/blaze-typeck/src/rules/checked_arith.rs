@@ -15,7 +15,7 @@ use crate::error::{CheckError, Malformed, Stop, table_alloc};
 use crate::expr_buckets::ExprArchetype;
 use crate::ids::{ExprId, IntTy, Name, UintTy};
 use crate::machine::Machine;
-use crate::ty::{Ty, TyView, TypeCtx};
+use crate::ty::{Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,12 +151,19 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
     }
 
+    // An odd number of const-set members plus the Never tag also has even length.
+    fn range_endpoint_count(&self, list: TyList) -> Option<u32> {
+        let n = self.ty.list_len(list);
+        (n >= 2 && n % 2 == 0
+            && matches!(self.ty.view(self.ty.list_get(list, 0)), TyView::ConstValue { .. }))
+            .then_some(n)
+    }
+
     pub(super) fn arithmetic_base(&mut self, op: BinOp, t: Ty) -> Ty {
         if self.body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default)
             && operation(op).is_some()
             && let TyView::Pat(base, list) = self.view(t)
-            && self.ty.list_len(list) >= 2 && self.ty.list_len(list) % 2 == 0
-            && matches!(self.ty.view(self.ty.list_get(list, 0)), TyView::ConstValue { .. })
+            && self.range_endpoint_count(list).is_some()
             && self.arithmetic_kind(t).is_some()
         {
             return base;
@@ -170,43 +177,58 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         &mut self, ty: Ty, kind: IntKind, buf: &'s mut [IntInterval],
     ) -> Result<&'s [IntInterval], CheckError> {
         let TyView::Pat(_, list) = self.view(ty) else { return Ok(&[]) };
-        let n = self.ty.list_len(list);
-        if n % 2 != 0 {
-            return Ok(&[]);
-        }
-        let domain = kind.full_interval_for_target(self.target_ptr_bits);
+        let Some(n) = self.range_endpoint_count(list) else { return Ok(&[]) };
         let width = if matches!(kind, IntKind::Isize | IntKind::Usize)
             && self.target_ptr_bits == Some(TargetPtrBits::Bits32) { 32 } else { kind.bit_width() };
         if !(1..=128).contains(&width) {
             return Ok(&[]);
         }
         let shift = 128 - width;
-        let decode = |bits: u128| -> Option<IntVal> {
+        // Flip the sign bit so unsigned ranks follow numeric order. This lets
+        // us test adjacency across zero and up to u128::MAX without overflow.
+        let mask = u128::MAX >> shift;
+        let sign = if kind.is_signed() { 1_u128 << (width - 1) } else { 0 };
+        let rank = |bits: u128| -> Option<u128> {
+            if bits > mask {
+                let raw = i128::from_ne_bytes(bits.to_ne_bytes());
+                if !kind.is_signed() || raw != (raw << shift) >> shift {
+                    return None;
+                }
+            }
+            Some((bits & mask) ^ sign)
+        };
+        let decode = |rank: u128| -> IntVal {
+            let bits = rank ^ sign;
             if kind.is_signed() {
                 let raw = i128::from_ne_bytes(bits.to_ne_bytes());
-                let value = (raw << shift) >> shift;
-                (bits <= (u128::MAX >> shift) || raw == value).then_some(value.into())
+                ((raw << shift) >> shift).into()
             } else {
-                (bits <= (u128::MAX >> shift)).then_some(bits.into())
+                bits.into()
             }
         };
         let limit = CheckError::Limit(crate::error::Limit::PatternRanges);
-        let mut used = 0;
-        for i in (0..n).step_by(2) {
+        let mut ranks = [(0_u128, 0_u128); crate::portable::MAX_PATTERN_RANGES];
+        let pairs = usize::try_from(n / 2).map_err(|_| limit)?;
+        let ranks = ranks.get_mut(..pairs).ok_or(limit)?;
+        for (slot, i) in ranks.iter_mut().zip((0..n).step_by(2)) {
             let a = self.ty.list_get(list, i);
             let b = self.ty.list_get(list, i + 1);
             let TyView::ConstValue { bits: start, .. } = self.view(a) else { return Ok(&[]) };
             let TyView::ConstValue { bits: end, .. } = self.view(b) else { return Ok(&[]) };
-            let Some((lo, hi)) = decode(start).zip(decode(end)) else { return Ok(&[]) };
-            if lo <= hi {
-                *buf.get_mut(used).ok_or(limit)? = IntInterval { lo, hi };
+            let Some((lo, hi)) = rank(start).zip(rank(end)) else { return Ok(&[]) };
+            *slot = (lo, hi);
+        }
+        let (runs, count) = crate::portable::canonical_ranges(width, ranks)?;
+        let mut used = count;
+        for (i, &(lo, hi)) in runs.get(..count).ok_or(limit)?.iter().enumerate() {
+            // Canonicalization puts the only wrapping run first. Send its
+            // high half to the end to keep the linear intervals sorted.
+            let start = if lo > hi {
+                *buf.get_mut(count).ok_or(limit)? = IntInterval { lo: decode(lo), hi: decode(mask) };
                 used += 1;
-            } else {
-                let Some([low, high, ..]) = buf.get_mut(used..) else { return Err(limit) };
-                *low = IntInterval { lo: domain.lo, hi };
-                *high = IntInterval { lo, hi: domain.hi };
-                used += 2;
-            }
+                0
+            } else { lo };
+            *buf.get_mut(i).ok_or(limit)? = IntInterval { lo: decode(start), hi: decode(hi) };
         }
         buf.get(..used).ok_or(limit)
     }
@@ -611,9 +633,35 @@ mod tests {
         let crate::Outcome::Done(checked) = crate::check(&body, &fx, &mut cx, &needs, alloc)? else {
             return Err(CheckError::Malformed(Malformed::HoleInAnswer));
         };
-        // The retried call has two positional i32 arguments and no parameter names.
-        assert!(checked.diags.iter().map(|d| d.code).eq([DiagCode::AdjacentSameTypePositionalArgs]));
+        // Without parameter names, both i32 arguments remain positional on retry.
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
         Ok(())
+    }
+
+    #[test]
+    fn integer_const_set_does_not_consume_range_slots() -> Result<(), CheckError> {
+        let mut fx = Fx::new();
+        let base = fx.u32();
+        let mut members = [0_u128; 33];
+        for (slot, digest) in members.iter_mut().zip(1_u128..) {
+            *slot = digest;
+        }
+        let set = fx.t.pattern_const_set(base, &members)?;
+        let owner = fx.func("f", 0, &[set], base, [].into());
+        fx.finish();
+        let mut b = safe_body();
+        let p = b.param("x");
+        let x = b.local(p);
+        let stmt = b.semi(x);
+        // A binary expression triggers interval collection for the whole body.
+        let lhs = b.int_valued(Some(crate::body::IntSuffix::Uint(UintTy::U32)), 1);
+        let rhs = b.int_valued(None, 2);
+        let sum = b.e(Expr::Binary { op: BinOp::Add, lhs, rhs });
+        let root = b.block(&[stmt], Some(sum));
+        inspect(&fx, &b, owner, root, CheckedArithPolicy::RecordAndWitness, |c, r| {
+            assert!(c.diags.is_empty(), "{:?}", c.diags);
+            assert!(r.table.lookup(sum.0).is_some_and(|entry| entry.proven_no_overflow()));
+        })
     }
 
     #[test]
@@ -1008,6 +1056,32 @@ mod tests {
                     assert!(c.diags.iter().all(|d| d.code == DiagCode::PatternNotBase));
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_compound_division_can_cross_zero_but_not_a_gap() -> Result<(), CheckError> {
+        for (ranges, fits) in [
+            ([(128, 127)].as_slice(), true),
+            ([(128, 255), (1, 127)].as_slice(), false),
+        ] {
+            let mut fx = Fx::new();
+            let base = fx.ty(PNode::Int(IntTy::I8));
+            let bounded = fx.t.pattern(base, base, 8, ranges)?;
+            let unit = fx.unit();
+            let owner = fx.func("halve", 0, &[bounded], unit, [].into());
+            fx.finish();
+            let mut b = safe_body();
+            let p = b.param_mut("x");
+            let lhs = b.local(p);
+            let rhs = b.int_valued(None, 2);
+            let root = b.e(Expr::AssignOp { op: BinOp::Div, lhs, rhs });
+            inspect(&fx, &b, owner, root, CheckedArithPolicy::DenyUnproved, |c, r| {
+                assert!(r.table.lookup(root.0).is_some_and(|entry| entry.proven_no_overflow()));
+                assert_eq!(c.diags.len(), usize::from(!fits), "{:?}", c.diags);
+                assert!(c.diags.iter().all(|d| d.code == DiagCode::PatternNotBase));
+            })?;
         }
         Ok(())
     }

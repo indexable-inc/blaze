@@ -52,15 +52,29 @@ impl crate::BodyView<'_> {
     ) -> Result<crate::Outcome<'a>, crate::zir::ZirTypeckError<'a>> {
         use crate::zir::{Refused, ZirTypeckError, check_lowering};
         check_lowering(signature)?;
-        self.check_result_signature(signature).map_err(ZirTypeckError::Typeck)?;
-        crate::check_body(self, world, hints, alloc).map_err(|e| ZirTypeckError::Typeck(Refused::Check(e)))
+        let verified_private_sig = self.check_result_signature(signature).map_err(ZirTypeckError::Typeck)?;
+        crate::infer::with_worker(alloc, |cx| {
+            crate::run_with_reports(
+                self, crate::Reads::new_in(world, alloc), cx, hints, crate::Plant::None,
+                crate::stalled::Interior::Gap, None, crate::CheckExtras::default(), None, verified_private_sig, alloc,
+            ).map(|(outcome, _)| outcome)
+        }).map_err(|e| ZirTypeckError::Typeck(Refused::Check(e)))
     }
 
-    fn check_result_signature(&self, signature: &blaze_zir::ZirBodyView<'_>) -> Result<(), crate::zir::Refused> {
+    fn check_result_signature(&self, signature: &blaze_zir::ZirBodyView<'_>) -> Result<bool, crate::zir::Refused> {
+        use blaze_zir::body::form::BadRow;
+        use blaze_zir::body::view::head;
         use blaze_zir::body::{FnResultError, Vis};
+        if signature.head_opt(head::MODE) != Some(0) || signature.fn_param_rows().is_none() {
+            return Err(BadRow { column: "function signature", tag: u16::MAX }.into());
+        }
+        // vis() defaults to Private on unreadable rows. Validate it before
+        // granting inference, even when only name resolution recognizes Result.
+        signature.vis_is_pkg().ok_or(BadRow { column: "function visibility", tag: u16::MAX })?;
+        let verified_private_sig = signature.vis() != Vis::Pub;
         match signature.fn_result_error()? {
             FnResultError::Inferred { err, .. } => {
-                if signature.vis() == Vis::Pub && !self.package_edition().allows_pub_signature_inference() {
+                if !verified_private_sig && !self.package_edition().allows_pub_signature_inference() {
                     return Err(crate::zir::Refused::Form {
                         what: "public Result error inference in this edition",
                         range: signature.site(signature.type_range(err)?)?,
@@ -75,7 +89,7 @@ impl crate::BodyView<'_> {
             }
             FnResultError::Explicit { .. } | FnResultError::NotResult => {}
         }
-        Ok(())
+        Ok(verified_private_sig)
     }
 }
 
@@ -226,7 +240,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let output_kind = sig.types.node(sig.output)?;
                 let is_result_err_infer = if let crate::PNode::Adt(k, args) = output_kind {
                     matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
-                        && matches!(self.try_kind(k)?, Some(TryFamily::CoreResult | TryFamily::LocalResult))
+                        && matches!(self.try_candidate(k)?, Some(TryFamily::CoreResult | TryFamily::LocalResult))
                 } else {
                     false
                 };
@@ -248,16 +262,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 } else {
                     self.lower_sig_ty(sig.types, sig.output, out_cause)?
                 };
-                if has_output_infer {
+                // FnSig and BodyView erase visibility. Only the original signature
+                // can authorize a non-public hole in a legacy edition.
+                if is_result_err_infer
+                    && !(self.body.package_edition().allows_pub_signature_inference() || self.verified_private_sig)
+                {
+                    let code = DiagCode::AnnotationsNeeded;
+                    self.diag(code, At::Body, About::Rule {
+                        rule: code.code(),
+                        says: "Write an explicit Result error type in this edition.",
+                    });
+                } else if has_output_infer {
                     self.inferred_output_ty = Some(output);
-                }
-                if is_result_err_infer {
-                    if let TyView::Adt(_, args) = self.view(output) {
-                        if self.ty.list_len(args) == 2 {
-                            let ev = self.ty.list_get(args, 1);
-                            if self.is_ty_var(ev) {
-                                self.inferred_err_var = Some(ev);
-                            }
+                    if is_result_err_infer && let TyView::Adt(_, args) = self.view(output)
+                        && self.ty.list_len(args) == 2
+                    {
+                        let ev = self.ty.list_get(args, 1);
+                        if self.is_ty_var(ev) {
+                            self.inferred_err_var = Some(ev);
                         }
                     }
                 }
@@ -966,7 +988,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let residual = site.residual_operand(&self.body).ok_or(malformed)?;
         let operand = self.checked_expr_ty(site.operand)?;
-        if self.const_block_depth == 0 && (self.ret_sites.len() != 1 || !self.owner_discharges_const_try()?) {
+        let discharge = self.body.package_edition().is_blaze()
+            && (self.const_block_depth != 0 || (self.ret_sites.len() == 1 && self.owner_discharges_const_try()?));
+        if !discharge {
             let Some(&ret) = self.ret_sites.last() else { return Ok(None) };
             // The closure tail can determine the output after the generated return.
             // Keep its inference variable even if an earlier arm provides a hint.
@@ -1478,6 +1502,40 @@ mod union_tests {
 
     #[test]
     fn public_and_private_result_holes_collect_both_question_marks() -> Result<(), &'static str> {
+        check_result_holes(Some(edition::BlazeEdition::Blaze2026_11), RESULT_SIGNATURES)
+    }
+
+    #[test]
+    fn legacy_result_holes_require_a_verified_private_signature() -> Result<(), &'static str> {
+        check_result_holes(None, RESULT_SIGNATURES)
+    }
+
+    enum Legacy {
+        Infer,
+        RefuseSignature,
+        RequireAnnotations,
+    }
+
+    const RESULT_SIGNATURES: &[(&str, Legacy)] = &[
+        ("fn f() -> Result<i32, _> {}", Legacy::Infer),
+        ("pub fn f() -> Result<i32, _> {}", Legacy::RefuseSignature),
+    ];
+
+    // ZIR lowers one item. The fixture's resolved output models `use Result as R;`.
+    #[test]
+    fn legacy_private_renamed_result_infers_union() -> Result<(), &'static str> {
+        check_result_holes(None, &[("fn f() -> R<i32, _> {}", Legacy::Infer)])
+    }
+
+    #[test]
+    fn legacy_public_renamed_result_requires_annotations() -> Result<(), &'static str> {
+        check_result_holes(None, &[("pub fn f() -> R<i32, _> {}", Legacy::RequireAnnotations)])
+    }
+
+    fn check_result_holes(
+        blaze: Option<edition::BlazeEdition>,
+        signatures: &[(&str, Legacy)],
+    ) -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let (mut fx, items) = rung_7c();
         let i = fx.ty(PNode::Int(IntTy::I32));
@@ -1496,7 +1554,7 @@ mod union_tests {
 
         let mut builder = Bb::new();
         builder.body_edition(crate::Edition::E2024);
-        builder.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        builder.blaze_edition(blaze);
         let first = builder.path(&["first"]);
         let lhs = builder.call(first, &[]);
         let first_site = builder.try_op(lhs);
@@ -1507,16 +1565,34 @@ mod union_tests {
         let ok = builder.path(&["Ok"]);
         let tail = builder.call(ok, &[second_site]);
         let root = builder.block(&[stmt], Some(tail));
-        let mut body = builder.view(owner, root);
+        let body = builder.view(owner, root);
         let hints = Needs::new_in(alloc);
-        for source in ["fn f() -> Result<i32, _> {}", "pub fn f() -> Result<i32, _> {}"] {
+        for (source, legacy) in signatures {
             let signature = lower_signature_with_extensions(
                 source, blaze_surface::Edition::E2024, body.package_edition().default_extensions(),
                 &mut Config, alloc,
             ).map_err(|_| "signature lowering")?;
             let view = signature.view();
+            if blaze.is_none() && matches!(legacy, Legacy::RefuseSignature) {
+                assert!(matches!(body.check_with_zir_signature(&view, &fx, &hints, alloc),
+                    Err(crate::zir::ZirTypeckError::Typeck(crate::zir::Refused::Form { .. }))));
+                let mut ctx = crate::InferCtx::new_in(alloc);
+                let (outcome, report) = crate::check_with_extras(
+                    &body, &fx, &mut ctx, &hints, crate::CheckExtras::default(), alloc,
+                ).map_err(|_| "legacy check")?;
+                let _report = crate::zir::Guarded::new(report, alloc);
+                let Outcome::Done(legacy) = outcome else { return Err("missing legacy facts") };
+                assert!(legacy.diags.iter().any(|d| d.code == crate::diag::DiagCode::AnnotationsNeeded));
+                assert!(legacy.inferred_output.is_none());
+                continue;
+            }
             let Outcome::Done(checked) = body.check_with_zir_signature(&view, &fx, &hints, alloc)
                 .map_err(|_| "signature check")? else { return Err("missing facts") };
+            if blaze.is_none() && matches!(legacy, Legacy::RequireAnnotations) {
+                assert!(checked.diags.iter().any(|d| d.code == crate::diag::DiagCode::AnnotationsNeeded));
+                assert!(checked.inferred_output.is_none());
+                continue;
+            }
             assert!(checked.diags.is_empty(), "{:?}", checked.diags);
             let types = checked.types.view();
             let output = checked.inferred_output.ok_or("missing inferred output")?;
@@ -1533,11 +1609,6 @@ mod union_tests {
             assert_eq!(members.len(), 2);
             for expected in [a_key, b_key] {
                 assert!(members.iter().any(|&m| matches!(types.node(m), Ok(PNode::Adt(k, _)) if k == expected)));
-            }
-            if view.vis() == blaze_zir::body::Vis::Pub {
-                body.blaze_edition = None;
-                assert!(matches!(body.check_with_zir_signature(&view, &fx, &hints, alloc),
-                    Err(crate::zir::ZirTypeckError::Typeck(crate::zir::Refused::Form { .. }))));
             }
         }
         Ok(())

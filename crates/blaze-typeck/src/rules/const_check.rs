@@ -23,7 +23,7 @@ use blaze_ty::effect_ty::EffectRow;
 use crate::body::Expr;
 use crate::diag::{About, At, ConstCallOp, DiagCode};
 use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
-use crate::ids::{ExprId, ItemKey, PatId};
+use crate::ids::{ExprId, ItemKey, LangItem, Name, PatId};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyView, TypeCtx};
 use crate::world::{ConstCallStatus, Def, World};
@@ -90,6 +90,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         ctor_exprs.sort_unstable();
         ctor_exprs.dedup();
 
+        // Only overloaded indexing projects Index::Output. Builtin array and
+        // slice access never does, even through an autoderef. Collect once so
+        // the context walk need not scan every projection at every index.
+        let mut overloaded = crate::scratch_vec::<ExprId>(alloc);
+        if check_calls {
+            for &(e, tr, name, _) in self.projected.iter() {
+                if name == Some(Name::of("Output")) && matches!(body.expr(e)?, Expr::Index { .. })
+                    && self.reads.lang_item(LangItem::Index)? == Some(tr)
+                {
+                    with alloc = alloc { overloaded.try_push(e) }.map_err(|r| table_alloc(r.why))?;
+                }
+            }
+            overloaded.sort_unstable();
+        }
+
         // Call checking pauses in closures, but a capture must still be local to the
         // surrounding inline constant. Keep those two contexts independent.
         let mut stack = crate::scratch_vec::<(ExprId, bool, Option<ExprId>, bool)>(alloc);
@@ -143,6 +158,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 At::Expr(e),
                                 About::ConstCall(ConstCallOp::NonConst(None)),
                             );
+                        }
+                    }
+                } else if matches!(x, Expr::Index { .. }) && overloaded.binary_search(&e).is_ok() {
+                    let (lang, name) = if self.index_mut.binary_search(&e).is_ok() {
+                        (LangItem::IndexMut, Name::of("index_mut"))
+                    } else {
+                        (LangItem::Index, Name::of("index"))
+                    };
+                    if let Some(tr) = self.need_lang(lang, At::Expr(e))? {
+                        if let Some(item) = self.reads.assoc_item(tr, name)?.map(|method| method.item) {
+                            self.check_const_callee(e, item)?;
+                        } else {
+                            self.diag(DiagCode::NoMethod, At::Expr(e), About::name(name));
                         }
                     }
                 } else if matches!(x, Expr::MethodCall { .. } | Expr::Binary { .. } | Expr::Unary { .. } | Expr::AssignOp { .. }) {
@@ -250,5 +278,62 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         Err(CheckError::Limit(Limit::Table).into())
+    }
+}
+
+#[test]
+fn const_index_checks_the_selected_place_method_and_skips_builtin_access() {
+    use crate::body::IntSuffix;
+    use crate::diag::{Because, Node};
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{Mutbl, UintTy};
+    use crate::infer::InferPlant;
+    use crate::machine::Plant;
+
+    let mut fx = Fx::new();
+    fx.set_const_strict(true);
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let (p0, p1) = (fx.param(0), fx.param(1));
+    let index = fx.tr("Index", 2, Default::default(), &["Output"]);
+    fx.lang(LangItem::Index, index);
+    let bound = fx.bound(index, &[p0, p1]);
+    let index_mut = fx.tr("IndexMut", 2, [bound].into(), &[]);
+    fx.lang(LangItem::IndexMut, index_mut);
+    let output = fx.alias(index, "Output", &[p0, p1]);
+    let (receiver, result) = (fx.r(Mutbl::Not, p0), fx.r(Mutbl::Not, output));
+    let read = fx.trait_fn(index, "index", true, &[receiver, p1], result);
+    let (receiver, result) = (fx.r(Mutbl::Mut, p0), fx.r(Mutbl::Mut, output));
+    let write = fx.trait_fn(index_mut, "index_mut", true, &[receiver, p1], result);
+    let (word, size) = (fx.u32(), fx.usize());
+    let array = fx.array(word, 1);
+    let table = fx.strukt("Table", 0, &[("cells", array)]);
+    let ty = fx.adt(table, &[]);
+    fx.imp("Index for Table", 0, ty, Some((index, &[size])), &[("Output", word)], Default::default());
+    fx.imp("IndexMut for Table", 0, ty, Some((index_mut, &[size])), &[], Default::default());
+    let owner = fx.func("f", 0, &[ty, array], word, Default::default());
+    fx.set_const_fn(owner);
+    fx.finish();
+
+    // t[0] = a[0]; t[0]
+    let mut b = Bb::new();
+    let (t, a) = (b.param_mut("t"), b.param("a"));
+    let at = |b: &mut Bb, param| {
+        let base = b.local(param);
+        let zero = b.int_valued(Some(IntSuffix::Uint(UintTy::Usize)), 0);
+        b.index(base, zero)
+    };
+    let lhs = at(&mut b, t);
+    let rhs = at(&mut b, a);
+    let assign = b.e(Expr::Assign { lhs, rhs });
+    let stmt = b.semi(assign);
+    let tail = at(&mut b, t);
+    let root = b.block(&[stmt], Some(tail));
+    let (checked, _) = crate::suite::check_body_by(&fx, &b, owner, root, Plant::None, InferPlant::None, false);
+    assert_eq!(checked.diags.len(), 2, "{:?}", checked.diags);
+    for (expr, method) in [(lhs, write), (tail, read)] {
+        assert!(checked.diags.iter().any(|d| d.code == DiagCode::NonConstCall
+            && d.node == Some(Node::Expr(expr))
+            && d.because == Some(Because::ConstCall(ConstCallOp::NonConst(Some(method))))));
     }
 }

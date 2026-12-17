@@ -16,7 +16,7 @@ use blaze_build::code_hash::{self, FnCode, FnCodeHashError};
 use blaze_build::data::DataRead;
 use blaze_build::vtable::{VtableKey, VtableRef, vtable_key};
 use blaze_build::{Instance, InstanceKey, instance_key};
-use blaze_hash::{HashMap, HashSet, IndexSet};
+use blaze_hash::{HashMap, HashSet, cap::OrderSet};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{Alloc, AllocFailure, DropWith, LenIdx, LinearGuard, Vec, cap};
 use blaze_ty::unified::{ConstValId, ConstValRef};
@@ -965,6 +965,13 @@ impl Place {
     }
 }
 
+/// How to protect a fresh temporary after borrowing its projected place.
+enum SharedTemp {
+    InteriorMutable(PTy),
+    Freeze,
+    Promote(u64),
+}
+
 /// What a register holds, flattened to 32 bytes (down from 80 bytes).
 #[derive(Clone, Copy, Debug)]
 enum Out {
@@ -1054,6 +1061,8 @@ struct Frame {
     pc: u32,
     base: u32,
     locals: u32,
+    temps: u32,
+    allocs: u32,
     dst: Reg,
 }
 
@@ -1090,13 +1099,15 @@ pub(crate) struct Work<K: Allocator + Copy> {
     regs: cap::Vec<Out>,
     locals: cap::Vec<Option<AllocId>>,
     temps: cap::Vec<AllocId>,
+    /// One immutable referent per (code, pc) for this evaluation.
+    promoted_sites: HashMap<u64, AllocId, K>,
     decoded: HashMap<RecordKey, AllocId, K>,
-    /// Queue of reachable allocations and their indices in the result record.
-    order: IndexSet<AllocId, K>,
+    /// Reachability queue for escape walks and final result record indices.
+    order: OrderSet<AllocId>,
     statics: HashMap<ItemKey, (AllocId, StaticLayout), K>,
     /// Self-references formed by transmute, including discarded results.
     /// Park these with the initializer across missing dependencies.
-    deferred: IndexSet<(Place, PTy, bool), K>,
+    deferred: OrderSet<(Place, PTy, bool)>,
     fns: HashMap<InstanceKey, (Instance, AllocId), K>,
     vtables: HashMap<VtableKey, (ConstVtable, AllocId), K>,
     /// Cached immutable string/byte-string literal allocations by `(code_idx << 32) | pc`.
@@ -1120,6 +1131,8 @@ impl<K: Allocator + Copy> Drop for Work<K> {
         blaze_own::replace_linear(&mut self.regs, cap::Vec::new()).drop_with(alloc);
         blaze_own::replace_linear(&mut self.locals, cap::Vec::new()).drop_with(alloc);
         blaze_own::replace_linear(&mut self.temps, cap::Vec::new()).drop_with(alloc);
+        blaze_own::replace_linear(&mut self.order, OrderSet::new()).drop_with(alloc);
+        blaze_own::replace_linear(&mut self.deferred, OrderSet::new()).drop_with(alloc);
     }
 }
 
@@ -1131,10 +1144,11 @@ impl<K: Allocator + Copy> Work<K> {
             regs: cap::Vec::new(),
             locals: cap::Vec::new(),
             temps: cap::Vec::new(),
+            promoted_sites: HashMap::new_in(alloc),
             decoded: HashMap::new_in(alloc),
-            order: IndexSet::new_in(alloc),
+            order: OrderSet::new(),
             statics: HashMap::new_in(alloc),
-            deferred: IndexSet::new_in(alloc),
+            deferred: OrderSet::new(),
             fns: HashMap::new_in(alloc),
             vtables: HashMap::new_in(alloc),
             strs: HashMap::new_in(alloc),
@@ -1152,6 +1166,7 @@ impl<K: Allocator + Copy> Work<K> {
         self.regs.clear();
         self.locals.clear();
         self.temps.clear();
+        self.promoted_sites.clear();
         self.decoded.clear();
         self.order.clear();
         self.statics.clear();
@@ -1266,8 +1281,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     /// Deduplicate on insertion, sort once when publishing the record.
-    fn read_add(&mut self, id: ContentId) {
+    fn read_add(&mut self, id: ContentId) -> R<'a, ()> {
+        self.work.reads.try_reserve(1)?;
         self.work.reads.insert(id);
+        Ok(())
     }
 
     // ---- The evaluation ----
@@ -1435,25 +1452,30 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         let c = codes.list.get(host_index(ci)).ok_or(malformed("a callee past the code table"))?;
         // What the code read, once per evaluation: its body, and the records its compile read.
+        self.work.entered.try_reserve(1)?;
         if self.work.entered.insert(ci) {
             self.stable_prefix &= c.complete;
             self.world.entered_body(c.item);
-            self.read_add(c.hash);
+            self.read_add(c.hash)?;
             for &r in c.reads.iter() {
-                self.read_add(r);
+                self.read_add(r)?;
             }
         }
         let need = host_index(base.checked_add(c.regs).ok_or(malformed("register count overflow"))?);
         let locals = u32::from_usize(self.work.locals.len()).ok_or(malformed("local base overflow"))?;
+        let temps = u32::from_usize(self.work.temps.len()).ok_or(malformed("temporary base overflow"))?;
+        let allocs = u32::from_usize(self.work.mem.alloc_count()).ok_or(malformed("allocation base overflow"))?;
         let slots = locals.checked_add(c.slots).ok_or(malformed("local count overflow"))?;
         with alloc = self.work.mem.storage() {
             if self.work.regs.len() < need {
                 self.work.regs.try_resize(need, Out::Zst)?;
             }
             self.work.locals.try_resize(host_index(slots), None)?;
-            self.work.frames.try_push(Frame { code: ci, pc: 0, base, locals, dst })?;
+            self.work.frames.try_push(Frame { code: ci, pc: 0, base, locals, temps, allocs, dst })?;
         }
+        self.work.mem.set_frame_floor((self.work.frames.len() > 1).then_some(allocs));
         if !self.work.active.is_empty() {
+            self.work.active.try_reserve(1)?;
             *self.work.active.entry(c.item).or_insert(0) += 1;
         }
         Ok(())
@@ -1468,6 +1490,17 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         self.steps += n;
         Ok(())
+    }
+
+    /// Account for compaction even if the subsequent allocation fails.
+    #[inline]
+    fn grow_memory<T>(&mut self, grow: impl FnOnce(&mut Memory<K>) -> Result<T, Refusal<'static>>) -> R<'a, T> {
+        let limit = self.limits.steps;
+        self.work.mem.set_step_budget(limit.saturating_sub(self.steps), limit);
+        let result = grow(&mut self.work.mem);
+        let steps = self.work.mem.take_compact_steps();
+        self.charge_steps(steps)?;
+        Ok(result?)
     }
 
     // Not inlined: inside `value_of`'s large frame the loop's values were spilled and reloaded
@@ -1654,7 +1687,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let id = match self.work.strs.get(&cache_key) {
                     Some(&id) => id,
                     None => {
-                        let id = self.work.mem.literal(bytes)?;
+                        self.work.strs.try_reserve(1)?;
+                        let id = self.grow_memory(|mem| mem.literal(bytes))?;
+                        self.work.mem.mark_escaped(id);
                         self.work.strs.insert(cache_key, id);
                         id
                     }
@@ -1673,13 +1708,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Op::Local { dst, slot, ty } => {
                 let i = host_index(f.locals.checked_add(slot).ok_or(malformed("local index overflow"))?);
-                let local = self.work.locals.get_mut(i).ok_or(malformed("a local past its frame"))?;
-                let id = match *local {
+                let id = match *self.work.locals.get(i).ok_or(malformed("a local past its frame"))? {
                     Some(id) => id,
                     None => {
                         let t = code_row(&code.tys, ty, "invalid code row in tys")?;
-                        let id = self.work.mem.allocate(t.size, t.align, true, Origin::Local)?;
-                        *local = Some(id);
+                        let id = self.grow_memory(|mem| mem.allocate(t.size, t.align, true, Origin::Local))?;
+                        *self.work.locals.get_mut(i).ok_or(malformed("a local past its frame"))? = Some(id);
                         id
                     }
                 };
@@ -1752,26 +1786,44 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         }
                     }
                 }
-                let size = self.reference_access(pl, pointee, align)?;
-                let v = self.borrow(&mut pl)?;
-                match kind {
-                    code::BorrowKind::Mutable => {
-                        if size != 0 {
-                            self.require_writable(pl, size)?;
+                let mut temporary = None;
+                if pl.alloc != NO_ALLOC && matches!(kind, code::BorrowKind::Shared | code::BorrowKind::SharedPromoted) {
+                    if let Out::Temporary(_, root) = self.reg_out(b, src)? {
+                        let has_cells = self.interior_mut(root)?;
+                        if !has_cells && matches!(kind, code::BorrowKind::SharedPromoted) {
+                            let site = (u64::from(f.code) << 32) | u64::from(f.pc);
+                            // Redirect before validating the projection and taking its
+                            // address so the unused temporary can be recycled.
+                            match self.work.promoted_sites.get(&site) {
+                                Some(&id) if self.work.mem.get(id)?.live => pl.alloc = id.0,
+                                Some(_) | None => temporary = Some(SharedTemp::Promote(site)),
+                            }
+                        } else if has_cells {
+                            temporary = Some(SharedTemp::InteriorMutable(root));
+                        } else {
+                            temporary = Some(SharedTemp::Freeze);
                         }
                     }
-                    code::BorrowKind::SharedBinding => {}
-                    code::BorrowKind::Shared => {
-                        if pl.alloc != NO_ALLOC {
-                            if let Out::Temporary(_, root) = self.reg_out(b, src)? {
-                                let has_cells = self.interior_mut(root)?;
-                                let a = self.work.mem.get_mut(AllocId(pl.alloc))?;
-                                if has_cells {
-                                    a.shared_root = Some(root);
-                                } else {
-                                    a.mutable = false;
-                                }
-                            }
+                }
+                let size = self.reference_access(pl, pointee, align)?;
+                let v = self.borrow(&mut pl)?;
+                if matches!(kind, code::BorrowKind::Mutable) && size != 0 {
+                    self.require_writable(pl, size)?;
+                }
+                // A decoded constant now points at its private copy.
+                if let Some(action) = temporary {
+                    let id = AllocId(pl.alloc);
+                    let a = self.work.mem.get_mut(id)?;
+                    match action {
+                        SharedTemp::InteriorMutable(root) => a.shared_root = Some(root),
+                        SharedTemp::Freeze => a.mutable = false,
+                        SharedTemp::Promote(site) => {
+                            a.mutable = false;
+                            a.promoted = true;
+                            self.work.promoted_sites.try_reserve(1)?;
+                            with alloc = self.work.mem.storage() { self.work.order.try_insert(id)?; }
+                            self.escape_relocs(0)?;
+                            self.work.promoted_sites.insert(site, id);
                         }
                     }
                 }
@@ -2044,12 +2096,17 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }
                 }
                 self.work.frames.pop();
+                let caller = self.work.frames.last().copied();
+                let needs_reclaim = caller.is_some() && self.work.mem.alloc_count() != host_index(f.allocs);
+                if needs_reclaim {
+                    self.reclaim_temps(f, v)?;
+                }
                 while self.work.locals.len() > host_index(f.locals) {
                     if let Some(Some(id)) = self.work.locals.pop() {
-                        self.work.mem.kill(id);
+                        self.work.mem.kill_tracked(id);
                     }
                 }
-                return match self.work.frames.last() {
+                return match caller {
                     None => match v.to_val() {
                         Some(val) => {
                             self.result = val;
@@ -2057,24 +2114,28 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         }
                         None => Err(malformed("a body whose value is a place")),
                     },
-                    Some(c) => {
-                        let at = c.base;
-                        self.set(at, f.dst, v)?;
+                    Some(parent) => {
+                        if needs_reclaim {
+                            self.work.mem.reclaim_frame_allocs(host_index(f.allocs));
+                        }
+                        let parent_floor = (self.work.frames.len() > 1).then_some(parent.allocs);
+                        self.work.mem.set_frame_floor(parent_floor);
+                        self.set(parent.base, f.dst, v)?;
                         Ok(Flow::Moved)
                     }
                 };
             }
             Op::Mark { dst } => self.set(b, dst, Out::Int(host_count(self.work.temps.len())))?,
             Op::Kill { mark } => {
-                // An expression statement's temporaries end with it (the Reference, "Temporary
-                // scopes"); no `let` extends them.
+                // The site cache owns promoted storage until reset.
                 let Out::Int(n) = self.reg_out(b, mark)? else {
                     return Err(malformed("a statement mark that is not a count"));
                 };
                 let n = usize::try_from(n).map_err(malformed_integer("temporary mark past usize"))?;
                 while self.work.temps.len() > n {
-                    if let Some(id) = self.work.temps.pop() {
-                        self.work.mem.kill(id);
+                    let id = self.work.temps.pop().ok_or(malformed("missing statement temporary"))?;
+                    if !self.work.mem.is_promoted(id) {
+                        self.work.mem.kill_tracked(id);
                     }
                 }
             }
@@ -2324,8 +2385,107 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     // ---- Memory ----
 
+    fn queue_relocs(&mut self, id: AllocId, floor: u32) -> R<'a, ()> {
+        let visits = self.work.mem.relocs(id)?.len();
+        self.charge_steps(host_count(visits))?;
+        let work = &mut *self.work;
+        with alloc = work.mem.storage() {
+            for &(_, target) in work.mem.relocs(id)? {
+                if target.0 >= floor {
+                    work.order.try_insert(target)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Escaping pointers reserve their identities even when their storage dies.
+    /// Walk each allocation once, including cycles and already escaped targets.
+    fn escape_relocs(&mut self, floor: u32) -> R<'a, ()> {
+        let mut next = 0;
+        while let Some(&id) = self.work.order.get_index(next) {
+            next += 1;
+            self.work.mem.mark_escaped(id);
+            self.queue_relocs(id, floor)?;
+        }
+        self.work.order.clear();
+        Ok(())
+    }
+
+    /// Only the by-value aggregate transfers temporary storage to the caller.
+    /// Its relocations expose pointers, but the backing id itself need not escape.
+    fn reclaim_temps(&mut self, f: Frame, value: Out) -> R<'a, ()> {
+        let end = u32::from_usize(self.work.mem.alloc_count()).ok_or(malformed("allocation count overflow"))?;
+        let count = end.checked_sub(f.allocs).ok_or(malformed("frame allocation base past memory"))?;
+        self.charge_steps(u64::from(count))?;
+        let mem = &mut self.work.mem;
+        let mut seed = |id: AllocId| -> R<'a, ()> {
+            if id.0 >= f.allocs {
+                if id.0 >= end {
+                    return Err(malformed("return pointer past memory"));
+                }
+                mem.mark_escaped(id);
+            }
+            Ok(())
+        };
+        let mut keep_mem = None;
+        match value {
+            Out::Ptr(p) => seed(p.alloc)?,
+            Out::Pair(pair) => {
+                for word in [pair.first(), pair.second()] {
+                    if let Scalar::Ptr(p) = word {
+                        seed(p.alloc)?;
+                    }
+                }
+            }
+            Out::Place(pl) | Out::Temporary(pl, _) | Out::Indirect(pl, ..) => {
+                if pl.alloc != NO_ALLOC {
+                    seed(AllocId(pl.alloc))?;
+                }
+                if let Some(Scalar::Ptr(p)) = pl.meta() {
+                    seed(p.alloc)?;
+                }
+            }
+            Out::Mem(p) => keep_mem = (p.alloc.0 >= f.allocs).then_some(p.alloc),
+            Out::Zst | Out::Int(_) | Out::Int128(_) => {}
+        }
+
+        with alloc = mem.storage() {
+            for i in f.allocs..end {
+                let id = AllocId(i);
+                if mem.is_escaped(id) {
+                    self.work.order.try_insert(id)?;
+                }
+            }
+        }
+        if let Some(id) = keep_mem {
+            self.queue_relocs(id, f.allocs)?;
+        }
+        self.escape_relocs(f.allocs)?;
+
+        let work = &mut *self.work;
+        let mut aggregate = None;
+        while work.temps.len() > host_index(f.temps) {
+            let id = work.temps.pop().ok_or(malformed("missing frame temporary"))?;
+            if Some(id) == keep_mem {
+                aggregate = Some(id);
+            } else if !work.mem.is_promoted(id) {
+                work.mem.kill_tracked(id);
+            }
+        }
+        if let Some(id) = aggregate {
+            with alloc = work.mem.storage() { work.temps.try_push(id)?; }
+        }
+        Ok(())
+    }
+
     fn temp_i(&mut self, t: TyInfo) -> R<'a, Pointer> {
-        let id = self.work.mem.allocate(t.size, t.align, true, Origin::Data)?;
+        self.temp_region(t.size, t.align)
+    }
+
+    fn temp_region(&mut self, size: u64, align: u8) -> R<'a, Pointer> {
+        with alloc = self.work.mem.storage() { self.work.temps.try_reserve(1)?; }
+        let id = self.grow_memory(|mem| mem.allocate(size, align, true, Origin::Data))?;
         with alloc = self.work.mem.storage() { self.work.temps.try_push(id)?; }
         Ok(Pointer { alloc: id, offset: 0 })
     }
@@ -2352,7 +2512,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Some(row) => body.adjusts.2.get(row),
             None => body.expr_ty.get(root.ix()),
         }.ok_or(malformed("a static initializer without a root type"))?;
-        self.read_add(body.hash);
+        self.read_add(body.hash)?;
         let ty = blaze_build::ground(body.types, *ty, &[], self.ground, self.alloc, world)
             .map_err(|error| {
                 if let blaze_build::BuildError::Erasure(cause) = error {
@@ -2363,6 +2523,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }))
                 }
             })?;
+        self.work.statics.try_reserve(1)?;
+        self.work.mem.mark_escaped(id);
         self.work.statics.insert(item, (id, StaticLayout::Declared(ty)));
         Ok(Some(ty))
     }
@@ -2388,6 +2550,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         if let Some(ty) = declared {
             if !matches!(self.node(ty)?, PNode::Foreign(..)) && !layout::is_unsized(world, self.ground, ty, self.alloc)? {
                 let (size, align) = self.size_align(ty)?;
+                self.work.statics.try_reserve(1)?;
+                self.work.mem.mark_escaped(id);
                 self.work.statics.insert(item, (id, StaticLayout::Known(ty, size, align)));
                 return Ok((size, align));
             }
@@ -2412,7 +2576,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let key = RecordKey::for_target_layout(self.instance(item, List::EMPTY)?, self.target);
         let world = self.world;
         let rec = world.record(key).map_err(|_| Stop::Need(Need { kind: NeedKind::Value, item, args: List::EMPTY }))?;
-        self.read_add(key.0);
+        self.read_add(key.0)?;
         if rec.key != key {
             return Err(malformed("a static record for another instance"));
         }
@@ -2557,9 +2721,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Repr::Mem(n) => {
                 let ptr = self.loaded_ptr(pl)?;
                 let align = t.align.max(self.place_align_log2(ptr)?);
-                let id = self.work.mem.allocate(t.size, align, true, Origin::Data)?;
-                with alloc = self.work.mem.storage() { self.work.temps.try_push(id)?; }
-                let to = Pointer { alloc: id, offset: 0 };
+                let to = self.temp_region(t.size, align)?;
                 self.work.mem.copy(ptr, to, n)?;
                 Val::Mem(to)
             }
@@ -2703,11 +2865,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let allocation = self.work.mem.get(id)?;
         if allocation.decoded_root {
             let (size, align) = (allocation.len(), allocation.align_log2);
-            let copy = self.work.mem.allocate(size, align, true, Origin::Data)?;
-            with alloc = self.work.mem.storage() { self.work.temps.try_push(copy)?; }
-            self.work.mem.copy(Pointer { alloc: id, offset: 0 }, Pointer { alloc: copy, offset: 0 }, size)?;
-            pl.alloc = copy.0;
+            let copy = self.temp_region(size, align)?;
+            self.work.mem.copy(Pointer { alloc: id, offset: 0 }, copy, size)?;
+            pl.alloc = copy.alloc.0;
         }
+        self.work.mem.mark_addr_taken(AllocId(pl.alloc));
         let ptr = Pointer { alloc: AllocId(pl.alloc), offset: pl.offset };
         Ok(match pl.meta() {
             Some(m) => Val::pair(Scalar::Ptr(ptr), m),
@@ -2721,7 +2883,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let id = match self.work.fns.get(&named.key) {
             Some(&(_, id)) => id,
             None => {
-                let id = self.work.mem.allocate(0, 0, false, Origin::Fn(named.key))?;
+                self.work.fns.try_reserve(1)?;
+                let id = self.grow_memory(|mem| mem.allocate(0, 0, false, Origin::Fn(named.key)))?;
+                self.work.mem.mark_escaped(id);
                 self.work.fns.insert(named.key, (named.instance, id));
                 id
             }
@@ -2740,7 +2904,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 id
             }
             None => {
-                let id = self.work.mem.allocate(0, 0, false, Origin::Vtable(named.key))?;
+                self.work.vtables.try_reserve(1)?;
+                let id = self.grow_memory(|mem| mem.allocate(0, 0, false, Origin::Vtable(named.key)))?;
+                self.work.mem.mark_escaped(id);
                 self.work.vtables.insert(named.key, (named, id));
                 id
             }
@@ -2751,6 +2917,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn static_alloc(&mut self, item: ItemKey, mutable: bool, layout: StaticLayout) -> R<'a, AllocId> {
         if let Some(&(id, known)) = self.work.statics.get(&item) {
             if matches!(known, StaticLayout::Relocation) && matches!(layout, StaticLayout::Declared(_)) {
+                self.work.statics.try_reserve(1)?;
+                self.work.mem.mark_escaped(id);
                 self.work.statics.insert(item, (id, layout));
             }
             if mutable {
@@ -2758,10 +2926,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             return Ok(id);
         }
-        let id = self.work.mem.allocate(0, 0, false, Origin::Static(item))?;
+        self.work.statics.try_reserve(1)?;
+        let id = self.grow_memory(|mem| mem.allocate(0, 0, false, Origin::Static(item)))?;
         let a = self.work.mem.get_mut(id)?;
         a.loaded = false;
         a.mut_static = mutable;
+        self.work.mem.mark_escaped(id);
         self.work.statics.insert(item, (id, layout));
         Ok(id)
     }
@@ -2805,6 +2975,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         // The `TypeId`s its bytes hold, learned: a reflection intrinsic asked of one resolves it
         // here as if this evaluation had made it (the bits are the type's, in every evaluation).
         for t in record.type_ids.iter() {
+            self.work.type_ids.try_reserve(1)?;
             if *self.work.type_ids.entry(t.bits).or_insert(t.target) != t.target {
                 return Err(malformed("different types named by one type id"));
             }
@@ -2815,11 +2986,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             self.check_extent(size, a.align)?;
             let id = match (i == 0, root) {
                 (true, Some(r)) => {
-                    self.work.mem.resize_unloaded(r, size)?;
+                    self.grow_memory(|mem| mem.resize_unloaded(r, size))?;
                     self.work.mem.get_mut(r)?.align_log2 = a.align;
                     r
                 }
-                (true, None) | (false, None | Some(_)) => self.work.mem.allocate(size, a.align, false, Origin::Data)?,
+                (true, None) | (false, None | Some(_)) => self.grow_memory(|mem| mem.allocate(size, a.align, false, Origin::Data))?,
             };
             with alloc = self.alloc { ids.try_push(id)?; }
         }
@@ -2863,11 +3034,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             self.retry_const = true;
             return Err(Stop::Need(Need { kind: NeedKind::Value, item, args }));
         };
-        self.read_add(key.0);
+        self.read_add(key.0)?;
         if rec.key != key {
             return Err(malformed("a constant record for another instance"));
         }
+        self.work.decoded.try_reserve(1)?;
         let id = self.decode(rec, None)?;
+        self.work.mem.mark_escaped(id);
         self.work.decoded.insert(key, id);
         self.work.mem.get_mut(id)?.decoded_root = true;
         Ok(Place::of(Pointer { alloc: id, offset: 0 }))
@@ -3700,6 +3873,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }));
                 }
                 let frt_bits = frt_hash(tid, variant, field);
+                self.work.type_ids.try_reserve(1)?;
                 self.work.type_ids.entry(frt_bits).or_insert(TypeIdTarget::Field { base, variant, field });
                 self.write_type_id(frt_bits, rt)
             }
@@ -3975,6 +4149,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     for frame in self.work.frames.iter() {
                         let index = host_index(frame.code);
                         let item = codes.list.get(index).ok_or(malformed("missing active code"))?.item;
+                        self.work.active.try_reserve(1)?;
                         let count = self.work.active.entry(item).or_insert(0);
                         *count = count.checked_add(1).ok_or(malformed("active frame count overflow"))?;
                     }
@@ -3986,7 +4161,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let code = self.world.transitive_code_id(owner, &dependencies)
                     .map_err(|error| unsupported(error.what()))?;
                 let digest = reflected_instance(code, ordinal, args, self.ground.view(), self.alloc)?;
-                self.read_add(code);
+                self.read_add(code)?;
                 let hash = if i == Intrinsic::BlazeFnCodeHash {
                     self.fn_code_hash(f, owner, ordinal, args, digest)?
                 } else {
@@ -4159,6 +4334,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     key_failure(error)
                 }
             })?;
+        self.work.type_ids.try_reserve(1)?;
         self.work.type_ids.entry(bits).or_insert(TypeIdTarget::Ty(t));
         Ok(bits)
     }
@@ -4189,7 +4365,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         if let (Ok(v_idx), Ok(f_idx)) = (u32::try_from(raw_variant), u32::try_from(raw_field)) {
             match self.ground.view().get(t).copied().map(reflected_fields) {
                 Some(ReflectedFields::Adt(adt_key)) => {
-                    self.read_add(self.world.code_id(adt_key));
+                    self.read_add(self.world.code_id(adt_key))?;
                     let adt = self
                         .world
                         .adt(adt_key)
@@ -4323,6 +4499,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         reserve(1)?;
         while let Some(ty) = work.pop() {
+            seen.try_reserve(1)?;
             if !seen.insert(ty) {
                 continue;
             }
@@ -4343,7 +4520,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     with alloc = self.alloc { work.try_push(elem)?; }
                 }
                 PNode::Adt(adt_key, args_list) => {
-                    self.read_add(self.world.code_id(adt_key));
+                    self.read_add(self.world.code_id(adt_key))?;
                     reserve(host_index(args_list.len))?;
                     with alloc = self.alloc { work.try_extend_from_slice(type_list(self.ground.view(), args_list).ok_or(malformed("schema arguments past the ground table"))?)?; }
                     let world = self.world;
@@ -4365,7 +4542,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             Ok(())
                         }, &mut discr_reads, self.alloc, self.plant)?;
                         for id in discr_reads.iter().copied() {
-                            self.read_add(id);
+                            self.read_add(id)?;
                         }
                     }
                     let variants_start = variants.len();
@@ -4520,13 +4697,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// `text` as a `&'static str`: one immutable allocation of its bytes.
     fn static_str(&mut self, text: &[u8]) -> R<'a, Val> {
         let (id, len) = self.static_bytes(text)?;
+        self.work.mem.mark_escaped(id);
         Ok(Val::pair(Scalar::Ptr(Pointer { alloc: id, offset: 0 }), Scalar::Int(u128::from(len))))
     }
 
     /// One immutable allocation holding `text`, and its length.
     fn static_bytes(&mut self, text: &[u8]) -> R<'a, (AllocId, u64)> {
         let len = host_count(text.len());
-        let id = self.work.mem.allocate(len, 0, true, Origin::Data)?;
+        let id = self.grow_memory(|mem| mem.allocate(len, 0, true, Origin::Data))?;
         if len > 0 {
             self.work.mem.fill(id, text, &[])?;
         }
@@ -4548,7 +4726,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     TypeNameError::NoName { .. } | TypeNameError::NotGround { .. }
                     | TypeNameError::PastTable { .. } | TypeNameError::TooLong => unsupported(error.what()),
                 })?;
+                self.work.type_names.try_reserve(1)?;
                 let (id, len) = self.static_bytes(text.as_bytes())?;
+                self.work.mem.mark_escaped(id);
                 self.work.type_names.insert(t, (id, len));
                 (id, len)
             }
@@ -4677,7 +4857,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         // little-endian words as `write_type_id` lays them.
         let count = host_count(inputs.len());
         let bytes = count.checked_mul(16).ok_or(malformed("function pointer inputs size overflow"))?;
-        let ids = self.work.mem.allocate(bytes, 3, true, Origin::Data)?;
+        let ids = self.grow_memory(|mem| mem.allocate(bytes, 3, true, Origin::Data))?;
         for (k, &input) in (0..count).zip(inputs) {
             let bits = self.record_type_id(input)?;
             let at = Pointer { alloc: ids, offset: 16 * k };
@@ -4785,7 +4965,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             let dyn_off = self.field_offset(kind_ty, v_idx, 0)?;
             let slice_ty = self.field_ty(dyn_ty, 0, 0)?;
             let slice_off = self.field_offset(dyn_ty, 0, 0)?;
-            let empty_id = self.work.mem.allocate(0, 3, false, Origin::Data)?;
+            let empty_id = self.grow_memory(|mem| mem.allocate(0, 3, false, Origin::Data))?;
             let empty = Val::pair(Scalar::Ptr(Pointer { alloc: empty_id, offset: 0 }), Scalar::Int(0));
             self.store(Place::of(kp.at(dyn_off).at(slice_off)), slice_ty, empty)?;
         }
@@ -4907,7 +5087,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let root = match whole {
             Some(id) => id,
             None => {
-                let root = self.work.mem.allocate(size, align, true, Origin::Data)?;
+                let root = self.grow_memory(|mem| mem.allocate(size, align, true, Origin::Data))?;
                 self.store(Place::of(Pointer { alloc: root, offset: 0 }), t, v)?;
                 root
             }
@@ -4925,7 +5105,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         };
         let root = p.alloc;
         // First discovery assigns the record index, including back edges to the root.
-        self.work.order.insert(root);
+        with alloc = self.work.mem.storage() { self.work.order.try_insert(root)?; }
         // blaze-build's data form holds core's `Vec` in the caller's allocator.
         let mut allocs = alloc::vec::Vec::new_in(self.alloc);
         let mut init_masks = Vec::new_in(self.alloc);
@@ -4965,7 +5145,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         if !t.live {
                             return Err(Stop::Refused(Refusal::Dangling));
                         }
-                        let (at, _) = self.work.order.insert_full(target);
+                        let (at, _) = with alloc = self.work.mem.storage() { self.work.order.try_insert_full(target)? };
                         DataTarget::Local(u32::from_usize(at).ok_or(unsupported("constant allocation index past u32"))?)
                     }
                 };
@@ -5632,7 +5812,7 @@ mod validity {
                             Ok(())
                         }, &mut reads, m.alloc, m.plant)?;
                         for &id in reads.iter() {
-                            m.read_add(id);
+                            m.read_add(id)?;
                         }
                     } else {
                         // A structural union's direct discriminants are its variant indices.
@@ -5833,6 +6013,7 @@ mod validity {
                     charge(self, 1)?;
                     pl.alloc = root.alloc.0;
                     let visit = (pl, target, shared);
+                    seen.try_reserve(1)?;
                     seen.insert(visit);
                     with alloc = self.alloc { todo.try_push(visit)?; }
                     next += 1;
@@ -5910,7 +6091,13 @@ mod validity {
                                     match walk {
                                         Walk::Transmute => {
                                             charge(self, 1)?;
-                                            self.work.deferred.insert((referent, target, mutbl == Mutbl::Not));
+                                            self.work.mem.mark_escaped(AllocId(referent.alloc));
+                                            if let Some(Scalar::Ptr(p)) = referent.meta() {
+                                                self.work.mem.mark_escaped(p.alloc);
+                                            }
+                                            with alloc = self.work.mem.storage() {
+                                                self.work.deferred.try_insert((referent, target, mutbl == Mutbl::Not))?;
+                                            }
                                             if self.work.deferred.len() > MOST_PARTS {
                                                 return Err(unsupported("more than 2^20 deferred static projections"));
                                             }
@@ -5921,6 +6108,7 @@ mod validity {
                                 }
                             }
                             let visit = (referent, target, mutbl == Mutbl::Not);
+                            seen.try_reserve(1)?;
                             if seen.insert(visit) {
                                 charge(self, 1)?;
                                 with alloc = self.alloc { todo.try_push(visit)?; }
@@ -6069,6 +6257,13 @@ mod validity {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+impl<A: Allocator + Copy> Codes<A> {
+    pub(crate) fn alloc_count(&self) -> usize {
+        self.work.mem.alloc_count()
     }
 }
 

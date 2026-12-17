@@ -14,6 +14,12 @@ use crate::const_requires::{BuiltinPredicate, ConstevalRequiresEvaluator};
 use crate::fixture::World;
 use crate::{At, ConstWorld, Refusal, host_index};
 
+fn const_try_world() -> World {
+    let mut w = World::new();
+    w.blaze_edition(BlazeEdition::Blaze2026_11);
+    w
+}
+
 /// Concrete instantiations of Result<u32, E> and Result<Infallible, E>.
 fn result_branch(w: &mut World, error: &str) {
     w.enum_("Infallible", None, &[]);
@@ -34,7 +40,7 @@ fn result_branch(w: &mut World, error: &str) {
 
 #[test]
 fn continue_unwraps_in_const_static_and_inline_const() {
-    let mut w = World::new();
+    let mut w = const_try_world();
     result_branch(&mut w, "i32");
     w.const_fn("ok_fn", &[], "Result", "{ Result::Ok(73) }");
     w.konst("P", "u32", "ok_fn()?");
@@ -49,8 +55,7 @@ fn continue_unwraps_in_const_static_and_inline_const() {
 
 #[test]
 fn pure_parse_and_from_str_execute_without_const_qualifiers() {
-    let mut w = World::new();
-    w.blaze_edition(BlazeEdition::Blaze2026_11);
+    let mut w = const_try_world();
     result_branch(&mut w, "i32");
     let from_str = w.plain_fn(
         "from_str", &[("raw", "&str")], "Result",
@@ -73,6 +78,7 @@ fn check_failure(
     let failure = error.as_const_try_failure().ok_or_else(|| alloc::format!("{error}"))?;
     assert_eq!((failure.kind, failure.payload), (kind, payload));
     let Ok(Some(typed)) = w.body(item) else { return Err(String::from("missing BAD body")) };
+    assert_eq!(typed.body.blaze_edition, Some(BlazeEdition::Blaze2026_11));
     let root = typed.body.root;
     let Some(&range) = typed.body.expr_ranges.get(root.ix()) else { return Err(String::from("missing span")) };
     assert_eq!(typed.text.get(host_index(range.start)..host_index(range.end)), Some(source));
@@ -98,7 +104,7 @@ fn result_break_reports_exact_error_value_and_question_span() -> Result<(), Stri
         ("Offset", "Offset { index: 9 }", ConstTryPayload::from_variant("Offset", 0, Some(9))),
         ("(u32, u32)", "(1, 2)", ConstTryPayload::Opaque),
     ] {
-        let mut w = World::new();
+        let mut w = const_try_world();
         w.strukt("Offset", &[("index", "u32")]);
         w.enum_("ParseError", None, &[("Empty", &[], None), ("At", &["i16"], None)]);
         result_branch(&mut w, ty);
@@ -111,7 +117,7 @@ fn result_break_reports_exact_error_value_and_question_span() -> Result<(), Stri
 
 #[test]
 fn option_break_and_continue() -> Result<(), String> {
-    let mut w = World::new();
+    let mut w = const_try_world();
     w.enum_("Option", None, &[("Some", &["u32"], None), ("None", &[], None)]);
     let flow = w.enum_("ControlFlow", None, &[("Continue", &["u32"], None), ("Break", &["Option"], None)]);
     let branch = w.const_fn(
@@ -135,7 +141,7 @@ fn single_none_requires_an_option_adt() -> Result<(), String> {
         ("Option", ConstTryKind::OptionNone, ConstTryPayload::None),
         ("Custom", ConstTryKind::ResultErr, ConstTryPayload::from_variant("None", 0, None)),
     ] {
-        let mut w = World::new();
+        let mut w = const_try_world();
         w.enum_(name, None, &[("None", &[], None)]);
         let flow = w.enum_("ControlFlow", None, &[("Continue", &["u32"], None), ("Break", &[name], None)]);
         let branch = w.const_fn("branch", &[("r", name)], "ControlFlow", "{ ControlFlow::Break(r) }");
@@ -153,7 +159,7 @@ fn known_adt_keys_distinguish_two_variant_lookalikes() -> Result<(), String> {
         ("Maybe", "Maybe::None?", ConstTryPayload::from_variant("None", 1, None)),
         ("Outcome", "Outcome::Err(-7)?", ConstTryPayload::from_variant("Err", 1, Some(-7))),
     ] {
-        let mut w = World::new();
+        let mut w = const_try_world();
         let option = w.enum_("Option", None, &[("Some", &["u32"], None), ("None", &[], None)]);
         let result = w.enum_("Result", None, &[("Ok", &["u32"], None), ("Err", &["i32"], None)]);
         w.enum_("Maybe", None, &[("Some", &["u32"], None), ("None", &[], None)]);
@@ -175,7 +181,7 @@ fn custom_residual_preserves_none_and_err_variants() -> Result<(), String> {
         ("Residual::None", ConstTryPayload::from_variant("None", 1, None)),
         ("Residual::Err(-7)", ConstTryPayload::from_variant("Err", 2, Some(-7))),
     ] {
-        let mut w = World::new();
+        let mut w = const_try_world();
         w.enum_("Residual", None, &[("Ok", &["u32"], None), ("None", &[], None), ("Err", &["i32"], None)]);
         let flow = w.enum_("ControlFlow", None, &[("Continue", &["u32"], None), ("Break", &["Residual"], None)]);
         let branch = w.const_fn("branch", &[("r", "Residual")], "ControlFlow", "{ ControlFlow::Break(r) }");
@@ -189,7 +195,7 @@ fn custom_residual_preserves_none_and_err_variants() -> Result<(), String> {
 
 #[test]
 fn ordinary_const_fn_still_calls_from_residual() {
-    let mut w = World::new();
+    let mut w = const_try_world();
     result_branch(&mut w, "u32");
     let conversion = w.const_fn(
         "from_residual", &[("r", "Residual")], "Result",

@@ -1937,8 +1937,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             Lit::ByteStr(n) => tc::Lit::ByteStr(n),
             Lit::Int(s) => tc::Lit::Int(s),
             Lit::Float(f) => tc::Lit::Float(f),
-            // `b'x'` is a `u8` literal (the reference, "Byte literals"): to the checker it is
-            // `97u8`. Its value is read from the text at the node's range, as every literal's.
+            // Byte literals have type u8. Expressions and patterns share the decoder in pat_end.
             Lit::Byte => tc::Lit::Int(Some(tc::IntSuffix::Uint(tc::UintTy::U8))),
             Lit::CStr => tc::Lit::CStr,
         })
@@ -1951,9 +1950,9 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::Lit(l) => {
                 // Conversion visits ids in order. Read the magnitude once, even for
                 // literals inside parentheses or beneath unary negation.
-                if matches!(l, Lit::Int(_)) {
-                    if let Some((value, _)) = int_literal(self.v.text_at(r)?.trim()) {
-                        self.out.call_arg_ints.try_push((e, value)).map_err(|r| crate::error::table_alloc(r.why))?;
+                if matches!(l, Lit::Int(_) | Lit::Byte) {
+                    if let Some(PatEnd::Int { neg: false, magnitude }) = pat_end(self.v.text_at(r)?) {
+                        self.out.call_arg_ints.try_push((e, magnitude)).map_err(|r| crate::error::table_alloc(r.why))?;
                     }
                 }
                 tc::Expr::Lit(self.lit(l, r)?)
@@ -4003,6 +4002,28 @@ mod record_ops_tests {
         fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
             blaze_zir::body::CfgAnswer::Yes
         }
+    }
+
+    #[test]
+    fn byte_arithmetic_keeps_exact_operand_magnitudes() -> Result<(), &'static str> {
+        use blaze_zir::body::{NoModule, lower_body_with_extensions};
+        let alloc = blaze_own::testing::heap().alloc();
+        let lowered = success(lower_body_with_extensions(
+            r"fn f() { b'A' + 1u8; b'\xff' - 1u8; }",
+            blaze_surface::Edition::E2024, blaze_zir::Extensions::ALL_BLAZE, &mut TestCfg, &mut NoModule, alloc,
+        ));
+        let source = lowered.view();
+        assert!(source.diags.is_empty(), "{:?}", source.diags);
+        let mut tys = PortableTys::new_in(alloc);
+        let mut env = RecordTestTypes::new(alloc);
+        let body = success(with alloc = alloc { to_typeck(&source, tc::ItemKey(1), &mut tys, &mut env) });
+        let input = body.view(tys.view());
+        let operands = input.exprs.iter().filter_map(|expr| {
+            let tc::Expr::Binary { lhs, rhs, .. } = expr else { return None };
+            Some((input.call_arg_int(*lhs), input.call_arg_int(*rhs)))
+        });
+        assert!(operands.eq([(Some(65), Some(1)), (Some(255), Some(1))]));
+        Ok(())
     }
 
     #[test]

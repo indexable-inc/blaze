@@ -361,7 +361,7 @@ fn run<'a, 'w, W: World, C: TypeCtx>(
     interior: stalled::Interior,
     alloc: Alloc<'a>,
 ) -> Result<(Outcome<'a>, Option<crate::zir::Guarded<'a, AskLog>>), CheckError> {
-    run_with_reports(body, reads, ty, hints, plant, interior, None, CheckExtras::default(), None, alloc)
+    run_with_reports(body, reads, ty, hints, plant, interior, None, CheckExtras::default(), None, false, alloc)
 }
 
 /// Checks one body and returns the late lint findings separately from the checked record.
@@ -382,7 +382,7 @@ pub fn check_with_typed_lints<'a, W: World, C: TypeCtx>(
     let lints = rules::dispatch::LintRun { active, source, findings: &mut findings };
     let reads = Reads::new_in(world, alloc);
     let (outcome, _) = run_with_reports(
-        body, reads, ty, hints, Plant::None, stalled::Interior::Gap, Some(lints), CheckExtras::default(), None, alloc,
+        body, reads, ty, hints, Plant::None, stalled::Interior::Gap, Some(lints), CheckExtras::default(), None, false, alloc,
     )?;
     if matches!(&outcome, Outcome::Need(_)) {
         findings.clear();
@@ -537,7 +537,7 @@ pub fn check_with_extras<'a, W: World, C: TypeCtx>(
     let config = CheckExtras { named_specs: Some(&sorted), ..extras };
     let (outcome, _) = run_with_reports(
         body, Reads::new_in(world, alloc), ty, hints, Plant::None, stalled::Interior::Gap,
-        None, config, Some(&mut report), alloc,
+        None, config, Some(&mut report), false, alloc,
     )?;
     if matches!(&outcome, Outcome::Need(_)) {
         return Ok((outcome, CheckExtrasReport::new()));
@@ -660,6 +660,7 @@ fn run_with_reports<'a, 'w, W: World, C: TypeCtx>(
     lints: LintRunOpt<'_>,
     extras: CheckExtras<'_>,
     report: Option<&mut CheckExtrasReport>,
+    verified_private_sig: bool,
     alloc: Alloc<'a>,
 ) -> Result<(Outcome<'a>, Option<crate::zir::Guarded<'a, AskLog>>), CheckError> {
     if hints.questions.is_empty() {
@@ -674,6 +675,7 @@ fn run_with_reports<'a, 'w, W: World, C: TypeCtx>(
     // whole walk (the deepest of the check: a debug build gives each `Machine` value, the
     // `Result` it comes in and the one `writeback` takes, a slot of this frame).
     let mut m = machine_boxed(*body, reads, ty, plant, alloc)?;
+    m.verified_private_sig = verified_private_sig;
     m.interior = interior;
     m.arg_specs = extras.named_specs.unwrap_or_default();
     m.arith_policy = extras.arith_policy;

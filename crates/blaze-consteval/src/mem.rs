@@ -76,6 +76,14 @@ pub struct Allocation {
     pub align_log2: u8,
     pub(crate) mutable: bool,
     pub(crate) live: bool,
+    /// Even a dead allocation can still occupy a hole below a live region.
+    pub(crate) in_regions: bool,
+    /// Memory, a cache or a caller can retain this id indefinitely.
+    pub(crate) escaped_mem: bool,
+    /// A register may retain this id until the frame returns.
+    pub(crate) addr_taken: bool,
+    /// Only a shared borrow of a temporary can extend its storage lifetime.
+    pub(crate) promoted: bool,
     pub origin: Origin,
     /// A static's bytes have been read from its record.
     pub(crate) loaded: bool,
@@ -101,14 +109,16 @@ impl Allocation {
 /// The memory of one evaluation, under a bound on live bytes. Every allocation's bytes are a
 /// region of one heap, with one bit per heap byte for written or not. Regions are handed out
 /// at the heap's end and given back in stack order: a dead region at the end is cut off, as
-/// temporaries and locals die last made, first ended. An allocation's id is never reused, so a
-/// pointer to an ended one stays `Dangling` whatever its region holds now.
+/// temporaries and locals die last made, first ended. Compaction closes interior holes.
+/// Only unobservable trailing ids are recycled, so escaped pointers stay `Dangling`.
 ///
 /// One `Memory` serves every evaluation of a unit, kept with its code ([`crate::Codes`]):
 /// [`Memory::reset`] empties it and keeps its vectors' room, so an evaluation grows nothing it
 /// grew before.
 pub struct Memory<A: Allocator + Clone> {
     layout: TargetLayout,
+    /// First id owned by a non-root frame, including zero. Root and public callers use None.
+    frame_floor: Option<u32>,
     pub(crate) allocs: Vec<Allocation>,
     /// Each allocation's pointer slots, sorted by offset, by id. The vectors outlive
     /// [`Memory::reset`] with their room, so storing a pointer allocates nothing once warm.
@@ -125,6 +135,10 @@ pub struct Memory<A: Allocator + Clone> {
     scratch: Vec<(u64, AllocId)>,
     live_bytes: u64,
     limit: u64,
+    step_limit: u64,
+    step_budget_remaining: u64,
+    /// Compaction work still to be charged to the machine.
+    steps_used: u64,
     // One allocator for the heap and all its tables. A handle borrows this
     // header only for the duration of a growth or teardown operation.
     alloc: Erased<A>,
@@ -176,6 +190,7 @@ impl<A: Allocator + Clone> Memory<A> {
     pub fn new_for_layout_in(limit: u64, layout: TargetLayout, alloc: A) -> Memory<A> {
         Memory {
             layout,
+            frame_floor: None,
             allocs: Vec::new(),
             relocs: Vec::new(),
             heap: Vec::new(),
@@ -185,6 +200,9 @@ impl<A: Allocator + Clone> Memory<A> {
             scratch: Vec::new(),
             live_bytes: 0,
             limit,
+            step_limit: u64::MAX,
+            step_budget_remaining: u64::MAX,
+            steps_used: 0,
             alloc: Erased::new(alloc),
         }
     }
@@ -210,16 +228,63 @@ impl<A: Allocator + Clone> Memory<A> {
             r.clear();
         }
         self.allocs.clear();
+        self.frame_floor = None;
         self.heap_len = 0;
         self.regions.clear();
         self.scratch.clear();
         self.live_bytes = 0;
         self.limit = limit;
+        self.set_step_budget(u64::MAX, u64::MAX);
+        self.steps_used = 0;
+    }
+
+    pub(crate) fn set_step_budget(&mut self, remaining: u64, limit: u64) {
+        self.step_limit = limit;
+        self.step_budget_remaining = remaining;
+    }
+
+    pub(crate) fn take_compact_steps(&mut self) -> u64 {
+        core::mem::take(&mut self.steps_used)
     }
 
     /// The live bytes now: what the bound is held against.
     pub fn live_bytes(&self) -> u64 {
         self.live_bytes
+    }
+
+    pub(crate) fn alloc_count(&self) -> usize {
+        self.allocs.len()
+    }
+
+    pub(crate) fn set_frame_floor(&mut self, floor: Option<u32>) {
+        self.frame_floor = floor;
+    }
+
+    fn store_escapes(&self, dst: AllocId) -> bool {
+        match self.frame_floor {
+            None => true,
+            Some(floor) => dst.0 < floor,
+        }
+    }
+
+    pub(crate) fn mark_escaped(&mut self, id: AllocId) {
+        if let Some(a) = self.allocs.get_mut(host_index(id.0)) {
+            a.escaped_mem = true;
+        }
+    }
+
+    pub(crate) fn mark_addr_taken(&mut self, id: AllocId) {
+        if let Some(a) = self.allocs.get_mut(host_index(id.0)) {
+            a.addr_taken = true;
+        }
+    }
+
+    pub(crate) fn is_escaped(&self, id: AllocId) -> bool {
+        self.allocs.get(host_index(id.0)).is_some_and(|a| a.escaped_mem)
+    }
+
+    pub(crate) fn is_promoted(&self, id: AllocId) -> bool {
+        self.allocs.get(host_index(id.0)).is_some_and(|a| a.promoted)
     }
 
     #[inline]
@@ -267,7 +332,7 @@ impl<A: Allocator + Clone> Memory<A> {
         let mut mask = blaze_own::Vec::try_with_capacity_in(words, alloc)
             .map_err(|error| memory_failure(error, self.limit))?;
         mask.resize(words, 0u64);
-        copy_init_bits(&self.init, a.start, &mut mask, 0, a.len)?;
+        copy_init_bits(Some(&self.init), a.start, &mut mask, 0, a.len)?;
         Ok(mask)
     }
 
@@ -320,6 +385,54 @@ impl<A: Allocator + Clone> Memory<A> {
         Ok(())
     }
 
+    /// Slide live regions down in heap order. Relocations are allocation-relative.
+    fn compact(&mut self) -> Result<(), Refusal<'static>> {
+        // Reserve the entire sweep before moving even the first region.
+        let mut packed = 0u64;
+        let mut moved_bytes = 0u64;
+        for &id in self.regions.iter() {
+            let a = self.get(id)?;
+            if a.live {
+                if a.len != 0 && a.start > packed {
+                    moved_bytes = moved_bytes.checked_add(a.len).ok_or(BAD_HEAP)?;
+                }
+                packed = packed.checked_add(a.len).ok_or(BAD_HEAP)?;
+            }
+        }
+        let cost = host_count(self.regions.len()) + moved_bytes.div_ceil(64);
+        let limit = self.step_limit;
+        let remaining = self.step_budget_remaining.checked_sub(cost).ok_or(Refusal::StepLimit { limit })?;
+        self.steps_used = self.steps_used.checked_add(cost).ok_or(Refusal::StepLimit { limit })?;
+        self.step_budget_remaining = remaining;
+
+        let mut write_pos = 0u64;
+        let mut kept = 0;
+        for i in 0..self.regions.len() {
+            let id = *self.regions.get(i).ok_or(BAD_HEAP)?;
+            let a = self.allocs.get_mut(host_index(id.0)).ok_or(BAD_HEAP)?;
+            if !a.live {
+                a.in_regions = false;
+            } else {
+                if a.len != 0 && a.start > write_pos {
+                    let end = a.start.checked_add(a.len).ok_or(BAD_HEAP)?;
+                    let source = heap_index(a.start)?..heap_index(end)?;
+                    if source.end > self.heap.len() {
+                        return Err(BAD_HEAP);
+                    }
+                    self.heap.copy_within(source, heap_index(write_pos)?);
+                    shift_init_bits_left(&mut self.init, a.start, write_pos, a.len)?;
+                }
+                a.start = write_pos;
+                write_pos = write_pos.checked_add(a.len).ok_or(BAD_HEAP)?;
+                *self.regions.get_mut(kept).ok_or(BAD_HEAP)? = id;
+                kept += 1;
+            }
+        }
+        self.regions.truncate(kept);
+        self.heap_len = heap_index(write_pos)?;
+        Ok(())
+    }
+
     /// A fresh region of `size` bytes at the heap's logical end, none written.
     /// Thus every checked subrange fits usize and has a corresponding init
     /// word. Live regions are disjoint, so their total also fits the heap.
@@ -327,8 +440,12 @@ impl<A: Allocator + Clone> Memory<A> {
         let limit = self.limit;
         let live = self.live_bytes.checked_add(size).filter(|&n| n <= limit)
             .ok_or(Refusal::MemoryLimit { limit })?;
-        let start = host_count(self.heap_len);
-        let end = start.checked_add(size).filter(|&n| n <= host_count(usize::MAX >> 1))
+        let mut start = host_count(self.heap_len);
+        if start.checked_add(size).map_or(true, |end| end > limit) {
+            self.compact()?;
+            start = host_count(self.heap_len);
+        }
+        let end = start.checked_add(size).filter(|&n| n <= limit && n <= host_count(usize::MAX >> 1))
             .ok_or(Refusal::MemoryLimit { limit })?;
         let end = heap_index(end)?;
         let words = words_for(end);
@@ -364,6 +481,8 @@ impl<A: Allocator + Clone> Memory<A> {
         with alloc = self.alloc.handle() {
             self.allocs.push(Allocation {
                 start, len: size, align_log2, mutable, live: true, origin, loaded: true,
+                in_regions: true, addr_taken: false, promoted: false,
+                escaped_mem: matches!(origin, Origin::Static(_) | Origin::Fn(_) | Origin::Vtable(_)),
                 mut_static: false, record_mutable: false, shared_root: None, decoded_root: false,
             });
             if self.relocs.len() < self.allocs.len() {
@@ -374,8 +493,7 @@ impl<A: Allocator + Clone> Memory<A> {
         Ok(id)
     }
 
-    /// Ends an allocation: later uses of a pointer into it are `Dangling`. Dead regions at the
-    /// heap's end go back to it without shrinking or zeroing the backing buffer.
+    /// Ends an allocation. Its bytes can be reused, but its id stays dangling.
     pub fn kill(&mut self, id: AllocId) {
         if let Some(a) = self.allocs.get_mut(host_index(id.0)) {
             if a.live {
@@ -386,15 +504,42 @@ impl<A: Allocator + Clone> Memory<A> {
                 }
             }
         }
+        self.drain_dead_regions_tail();
+    }
+
+    /// Only the machine tracks which ids can still be observed after a kill.
+    pub(crate) fn kill_tracked(&mut self, id: AllocId) {
+        self.kill(id);
+        self.reclaim_allocs_tail(0, false);
+    }
+
+    fn drain_dead_regions_tail(&mut self) {
         while let Some(&top) = self.regions.last() {
-            let Ok(a) = self.get(top) else { break };
+            let Some(a) = self.allocs.get_mut(host_index(top.0)) else { break };
             if a.live {
                 break;
             }
             let Ok(start) = heap_index(a.start) else { break };
+            a.in_regions = false;
             self.heap_len = start;
             self.regions.pop();
         }
+    }
+
+    fn reclaim_allocs_tail(&mut self, min_len: usize, ignore_addr_taken: bool) {
+        while self.allocs.len() > min_len {
+            let Some(a) = self.allocs.last() else { break };
+            if a.live || a.in_regions || a.escaped_mem || (a.addr_taken && !ignore_addr_taken) {
+                break;
+            }
+            // The corresponding relocation vector was cleared by kill. Keep its capacity.
+            self.allocs.pop();
+        }
+    }
+
+    pub(crate) fn reclaim_frame_allocs(&mut self, min_allocs: usize) {
+        self.drain_dead_regions_tail();
+        self.reclaim_allocs_tail(min_allocs, true);
     }
 
     /// The pointer slots of allocation `id`, sorted by offset.
@@ -572,6 +717,11 @@ impl<A: Allocator + Clone> Memory<A> {
         };
         let end = p.offset + size;
         let (lo, hi) = self.prepare_relocs(p, end, usize::from(matches!(v, Scalar::Ptr(_))))?;
+        if let Scalar::Ptr(q) = v {
+            if self.store_escapes(p.alloc) {
+                self.mark_escaped(q.alloc);
+            }
+        }
         self.deinit_clobbered_reloc_fragments(p, end, lo, hi)?;
         let r = self.relocs.get_mut(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
         with alloc = self.alloc.handle() {
@@ -656,6 +806,12 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let to = self.writable(dst, size)? + dst.offset;
         let (lo, hi) = self.prepare_relocs(dst, dst.offset + size, self.scratch.len())?;
+        if self.store_escapes(dst.alloc) {
+            for i in 0..self.scratch.len() {
+                let &(_, target) = self.scratch.get(i).ok_or(BAD_RELOC)?;
+                self.mark_escaped(target);
+            }
+        }
         if from != to {
             let source = heap_index(from)?..heap_index(from + size)?;
             let dest = heap_index(to)?;
@@ -667,7 +823,9 @@ impl<A: Allocator + Clone> Memory<A> {
             // reverse order when destination overlaps the tail of the source.
             if self.all_init(from, from + size) {
                 self.set_init(to, to + size, true)?;
-            } else if to > from && to < from + size {
+            } else if to < from {
+                shift_init_bits_left(&mut self.init, from, to, size)?;
+            } else if to < from + size {
                 for k in (0..size).rev() {
                     let on = self.is_init(from + k);
                     self.set_init(to + k, to + k + 1, on)?;
@@ -713,7 +871,7 @@ impl<A: Allocator + Clone> Memory<A> {
             return Err(Refusal::Malformed { what: "a record's initialization mask of the wrong length" });
         }
         let start = self.fill_data(id, bytes, relocs, Some(mask))?;
-        copy_init_bits(mask, 0, &mut self.init, start, host_count(bytes.len()))?;
+        copy_init_bits(Some(mask), 0, &mut self.init, start, host_count(bytes.len()))?;
         Ok(())
     }
 
@@ -775,6 +933,9 @@ impl<A: Allocator + Clone> Memory<A> {
             r.clear();
             r.extend_from_slice(relocs);
         }
+        for &(_, target) in relocs {
+            self.mark_escaped(target);
+        }
         self.get_mut(id)?.loaded = true;
         Ok(start)
     }
@@ -788,8 +949,9 @@ impl<A: Allocator + Clone> Memory<A> {
         if a.loaded || a.len != 0 {
             return Err(Refusal::Malformed { what: "a static's allocation resized twice" });
         }
-        let i = self.regions.iter().rposition(|&r| r == id).ok_or(BAD_HEAP)?;
         let start = self.region(size)?;
+        // region may have compacted away holes before this zero-length region.
+        let i = self.regions.iter().rposition(|&r| r == id).ok_or(BAD_HEAP)?;
         // Its region is now the heap's last: keep `regions` in heap order.
         self.regions.get_mut(i..).ok_or(BAD_HEAP)?.rotate_left(1);
         let a = self.get_mut(id)?;
@@ -799,14 +961,22 @@ impl<A: Allocator + Clone> Memory<A> {
     }
 }
 
-/// Copy between heap-relative and allocation-relative masks. Stop at the next
+/// Moving toward lower addresses in ascending order preserves unread source bits.
+fn shift_init_bits_left(bits: &mut [u64], from: u64, to: u64, len: u64) -> Result<(), Refusal<'static>> {
+    if to > from {
+        return Err(BAD_MASK);
+    }
+    copy_init_bits(None, from, bits, to, len)
+}
+
+/// Copy from another mask or in place (src = None). Stop at the next
 /// word boundary of either side, preserving bits belonging to adjacent allocations.
-fn copy_init_bits(src: &[u64], mut from: u64, dst: &mut [u64], mut to: u64, mut len: u64) -> Result<(), Refusal<'static>> {
+fn copy_init_bits(src: Option<&[u64]>, mut from: u64, dst: &mut [u64], mut to: u64, mut len: u64) -> Result<(), Refusal<'static>> {
     while len != 0 {
         let (read, write) = (from % 64, to % 64);
         let n = len.min(64 - read.max(write));
         let mask = u64::MAX >> (64 - n);
-        let bits = (src.get(heap_index(from / 64)?).ok_or(BAD_MASK)? >> read) & mask;
+        let bits = (src.unwrap_or(dst).get(heap_index(from / 64)?).ok_or(BAD_MASK)? >> read) & mask;
         let word = dst.get_mut(heap_index(to / 64)?).ok_or(BAD_MASK)?;
         *word = (*word & !(mask << write)) | (bits << write);
         from += n;
@@ -854,6 +1024,174 @@ fn splice_relocs_shifted(
 mod tests {
     use super::{Memory, Origin, PTR, Pointer, Refusal, Scalar};
     use crate::{PtrBytes, TargetLayout};
+
+    #[test]
+    fn only_tracked_kills_recycle_unborrowed_ids() -> Result<(), Refusal<'static>> {
+        let mut mem = Memory::new_in(4, blaze_own::testing::heap().alloc());
+        let first = mem.allocate(4, 2, true, Origin::Data)?;
+        let stale = Pointer { alloc: first, offset: 0 };
+        mem.kill(first);
+        let next = mem.allocate(4, 2, true, Origin::Data)?;
+        assert_ne!(next, first);
+        mem.write(Pointer { alloc: next, offset: 0 }, 4, Scalar::Int(42))?;
+        assert_eq!(mem.read(stale, 4), Err(Refusal::Dangling));
+
+        mem.reset(4);
+        let tracked = mem.allocate(4, 2, true, Origin::Data)?;
+        mem.kill_tracked(tracked);
+        assert_eq!(mem.allocate(4, 2, true, Origin::Data)?, tracked);
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_stores_escape_only_across_the_frame_boundary() -> Result<(), Refusal<'static>> {
+        let mut mem = Memory::new_in(32, blaze_own::testing::heap().alloc());
+        let outer = Pointer { alloc: mem.allocate(PTR, 3, true, Origin::Local)?, offset: 0 };
+        let local = Pointer { alloc: mem.allocate(PTR, 3, true, Origin::Local)?, offset: 0 };
+        mem.set_frame_floor(Some(local.alloc.0));
+        let other = Pointer { alloc: mem.allocate(PTR, 3, true, Origin::Local)?, offset: 0 };
+        let target = Pointer { alloc: mem.allocate(PTR, 3, true, Origin::Data)?, offset: 0 };
+        mem.write(local, PTR, Scalar::Ptr(target))?;
+        mem.copy(local, other, PTR)?;
+        assert!(!mem.is_escaped(target.alloc));
+        mem.copy(other, outer, PTR)?;
+        assert!(mem.is_escaped(target.alloc));
+        assert!(!mem.is_escaped(local.alloc));
+        mem.write(outer, PTR, Scalar::Ptr(local))?;
+        assert!(mem.is_escaped(local.alloc));
+        mem.reset(32);
+        assert_eq!(mem.frame_floor, None);
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_temps_reuse_ids_only_after_return() -> Result<(), Refusal<'static>> {
+        let mut mem = Memory::new_in(72, blaze_own::testing::heap().alloc());
+        let caller = mem.allocate(8, 3, true, Origin::Local)?;
+        mem.mark_addr_taken(caller);
+        mem.kill_tracked(caller);
+        let base = mem.alloc_count();
+        assert_eq!(base, 1);
+        mem.set_frame_floor(Some(1));
+        for _ in 0..2000 {
+            let local = mem.allocate(8, 3, true, Origin::Local)?;
+            let array = mem.allocate(64, 0, true, Origin::Data)?;
+            mem.mark_addr_taken(array);
+            let slot = Pointer { alloc: local, offset: 0 };
+            mem.write(slot, PTR, Scalar::Ptr(Pointer { alloc: array, offset: 0 }))?;
+            mem.kill_tracked(local);
+            mem.kill_tracked(array);
+            assert_eq!(mem.alloc_count(), base + 2);
+            assert_eq!(mem.bytes(array), Err(Refusal::Dangling));
+            mem.reclaim_frame_allocs(base);
+            assert_eq!(mem.alloc_count(), base);
+            assert_eq!(mem.heap_len, 0);
+        }
+        assert_eq!(mem.bytes(caller), Err(Refusal::Dangling));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_pointer_ids_survive_frame_reclamation() -> Result<(), Refusal<'static>> {
+        let mut mem = Memory::new_in(16, blaze_own::testing::heap().alloc());
+        let slot = mem.allocate(PTR, 3, true, Origin::Data)?;
+        let first = mem.allocate(4, 2, true, Origin::Local)?;
+        let second = mem.allocate(4, 2, true, Origin::Local)?;
+        let p = Pointer { alloc: slot, offset: 0 };
+        mem.write(p, PTR, Scalar::Ptr(Pointer { alloc: first, offset: 0 }))?;
+        mem.fill(slot, &[0; 8], &[(0, second)])?;
+        assert!(mem.is_escaped(first));
+        assert!(mem.is_escaped(second));
+        mem.kill_tracked(second);
+        mem.kill_tracked(first);
+        mem.reclaim_frame_allocs(1);
+        mem.allocate(8, 3, true, Origin::Data)?;
+        assert_eq!(mem.bytes(first), Err(Refusal::Dangling));
+        assert_eq!(mem.bytes(second), Err(Refusal::Dangling));
+        Ok(())
+    }
+
+    #[test]
+    fn heap_growth_within_limit_costs_no_compaction_steps_cold_or_warm() -> Result<(), Refusal<'static>> {
+        let limit = 8192;
+        let mut mem = Memory::new_in(limit, blaze_own::testing::heap().alloc());
+        for _ in 0..2 {
+            let hole = mem.allocate(1, 0, true, Origin::Local)?;
+            mem.allocate(1, 0, true, Origin::Data)?;
+            mem.kill(hole);
+            mem.allocate(4096, 0, true, Origin::Data)?;
+            assert_eq!(mem.take_compact_steps(), 0);
+            mem.reset(limit);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_reserves_steps_before_mutating_memory() -> Result<(), Refusal<'static>> {
+        let mut mem = Memory::new_in(3, blaze_own::testing::heap().alloc());
+        let first = mem.allocate(1, 0, true, Origin::Local)?;
+        let second = mem.allocate(1, 0, true, Origin::Local)?;
+        let last = mem.allocate(1, 0, true, Origin::Data)?;
+        mem.fill(last, &[42], &[])?;
+        mem.kill(first);
+
+        // Three regions and two moved bytes, rounded together, cost four steps.
+        mem.set_step_budget(6, 19);
+        mem.compact()?;
+        assert_eq!(mem.take_compact_steps(), 4);
+        mem.kill(second);
+        let mask = mem.init.first().copied();
+        // Two regions and one moved byte cost three, with only two left.
+        assert_eq!(mem.compact(), Err(Refusal::StepLimit { limit: 19 }));
+        assert_eq!(mem.take_compact_steps(), 0);
+        assert_eq!(mem.step_budget_remaining, 2);
+        assert_eq!(mem.regions.as_slice(), &[second, last]);
+        assert!(mem.get(second)?.in_regions);
+        assert_eq!(mem.get(last)?.start, 1);
+        assert_eq!(mem.heap_len, 2);
+        assert_eq!(mem.heap.as_slice(), &[0, 42, 42]);
+        assert_eq!(mem.init.first().copied(), mask);
+
+        mem.set_step_budget(3, 19);
+        mem.compact()?;
+        assert_eq!(mem.step_budget_remaining, 0);
+        assert_eq!(mem.bytes(last)?, &[42]);
+        mem.reset(3);
+        assert_eq!(mem.take_compact_steps(), 0);
+        assert_eq!(mem.step_budget_remaining, u64::MAX);
+        assert_eq!(mem.step_limit, u64::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn resize_compacts_hole_below_live_region_preserving_mask() -> Result<(), Refusal<'static>> {
+        let mut mem = Memory::new_in(137, blaze_own::testing::heap().alloc());
+        let prefix = mem.allocate(3, 0, true, Origin::Data)?;
+        mem.fill(prefix, &[1, 2, 3], &[])?;
+        let hole = mem.allocate(5, 0, true, Origin::Local)?;
+        let unloaded = mem.allocate(0, 0, false, Origin::Data)?;
+        mem.get_mut(unloaded)?.loaded = false;
+        let pinned = mem.allocate(129, 0, true, Origin::Data)?;
+        let p = Pointer { alloc: pinned, offset: 0 };
+        mem.write(p, 1, Scalar::Int(42))?;
+        mem.write(p.at(60), PTR, Scalar::Ptr(p))?;
+        mem.write(p.at(128), 1, Scalar::Int(99))?;
+        mem.kill(hole);
+        mem.resize_unloaded(unloaded, 5)?;
+        assert_eq!(mem.heap_len, 137);
+        assert_eq!(mem.live_bytes(), 137);
+        assert!(!mem.get(hole)?.in_regions);
+        assert_eq!(mem.get(pinned)?.start, 3);
+        assert_eq!(mem.get(unloaded)?.start, 132);
+        assert_eq!(mem.regions.last(), Some(&unloaded));
+        assert_eq!(mem.read(Pointer { alloc: prefix, offset: 0 }, 3), Ok(Scalar::Int(0x030201)));
+        assert_eq!(mem.read(p, 1), Ok(Scalar::Int(42)));
+        assert_eq!(mem.read(p.at(59), 1), Err(Refusal::Uninit { offset: 59 }));
+        assert_eq!(mem.read(p.at(60), PTR), Ok(Scalar::Ptr(p)));
+        assert_eq!(mem.read(p.at(68), 1), Err(Refusal::Uninit { offset: 68 }));
+        assert_eq!(mem.read(p.at(128), 1), Ok(Scalar::Int(99)));
+        Ok(())
+    }
 
     #[test]
     fn allocation_checks_target_bounds_before_memory_limit() {
