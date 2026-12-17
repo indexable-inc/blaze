@@ -19,6 +19,7 @@ use core::fmt;
 
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
+use crate::safety::WireSlice;
 
 /// Stable schema version of [`PureIr`].
 pub const PURE_IR_VERSION: u32 = 1;
@@ -634,45 +635,32 @@ pub fn encode_pure_ir_v1(verified: &VerifiedPureIr<'_>) -> Vec<u8> using alloc: 
     out
 }
 
-struct WireReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
+struct PureIrReader<'a>(WireSlice<'a>);
 
-impl<'a> WireReader<'a> {
-    #[inline]
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], PureIrWireError> {
-        let end = self.pos.checked_add(N).ok_or(PureIrWireError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(PureIrWireError::Truncated)?;
-        self.pos = end;
-        let mut arr = [0u8; N];
-        arr.copy_from_slice(slice);
-        Ok(arr)
-    }
-
+impl PureIrReader<'_> {
     #[inline]
     fn u8(&mut self) -> Result<u8, PureIrWireError> {
-        Ok(self.take::<1>()?[0])
+        self.0.take_u8().ok_or(PureIrWireError::Truncated)
     }
 
     #[inline]
     fn u32(&mut self) -> Result<u32, PureIrWireError> {
-        Ok(u32::from_le_bytes(self.take::<4>()?))
+        self.0.take_u32_le().ok_or(PureIrWireError::Truncated)
     }
 
     #[inline]
     fn i32(&mut self) -> Result<i32, PureIrWireError> {
-        Ok(i32::from_le_bytes(self.take::<4>()?))
+        Ok(i32::from_le_bytes(self.0.take_array().ok_or(PureIrWireError::Truncated)?))
     }
 
     #[inline]
     fn u64(&mut self) -> Result<u64, PureIrWireError> {
-        Ok(u64::from_le_bytes(self.take::<8>()?))
+        self.0.take_u64_le().ok_or(PureIrWireError::Truncated)
     }
 
     #[inline]
     fn i64(&mut self) -> Result<i64, PureIrWireError> {
-        Ok(i64::from_le_bytes(self.take::<8>()?))
+        Ok(i64::from_le_bytes(self.0.take_array().ok_or(PureIrWireError::Truncated)?))
     }
 
     #[inline]
@@ -684,8 +672,8 @@ impl<'a> WireReader<'a> {
 /// Decodes and verifies a `BZPI01` binary buffer into an [`OwnedVerifiedPureIr`].
 pub fn decode_pure_ir_v1(bytes: &[u8]) -> Result<OwnedVerifiedPureIr, PureIrWireError>
 using alloc: Alloc<'_> {
-    let mut r = WireReader { bytes, pos: 0 };
-    if r.take::<6>()? != PURE_IR_WIRE_MAGIC {
+    let mut r = PureIrReader(WireSlice::new(bytes));
+    if r.0.take_array::<6>().ok_or(PureIrWireError::Truncated)? != PURE_IR_WIRE_MAGIC {
         return Err(PureIrWireError::BadMagic);
     }
     let version = r.u32()?;
@@ -722,16 +710,19 @@ using alloc: Alloc<'_> {
 
     let mut ir = LinearGuard::new(PureIr::new(), |ir: PureIr| ir.drop_with(alloc));
     ir.version = version;
-    ir.params.reserve((n_params as usize).min(bytes.len() - r.pos));
+    ir.params.reserve(
+        r.0.checked_reserve_count(n_params as usize, 1).ok_or(PureIrWireError::Truncated)?,
+    );
     for _ in 0..n_params {
         let tag = r.u8()?;
         let ty = PureTy::from_byte(tag).ok_or(PureIrWireError::InvalidTypeTag(tag))?;
         ir.params.push(ty);
     }
 
-    // Even the shortest node uses three bytes. A truncated header alone
-    // must not trigger a reservation for a million nodes.
-    ir.nodes.reserve((n_nodes as usize).min((bytes.len() - r.pos) / 3));
+    // The shortest node is a type tag, a ConstBool tag and one value byte.
+    ir.nodes.reserve(
+        r.0.checked_reserve_count(n_nodes as usize, 3).ok_or(PureIrWireError::Truncated)?,
+    );
     for _ in 0..n_nodes {
         let ty_tag = r.u8()?;
         let ty = PureTy::from_byte(ty_tag).ok_or(PureIrWireError::InvalidTypeTag(ty_tag))?;
@@ -769,12 +760,14 @@ using alloc: Alloc<'_> {
         ir.nodes.push(PureNode { ty, op });
     }
 
-    ir.returns.reserve((n_returns as usize).min((bytes.len() - r.pos) / 4));
+    ir.returns.reserve(
+        r.0.checked_reserve_count(n_returns as usize, 4).ok_or(PureIrWireError::Truncated)?,
+    );
     for _ in 0..n_returns {
         ir.returns.push(r.val_id()?);
     }
 
-    if r.pos != r.bytes.len() {
+    if !r.0.is_empty() {
         return Err(PureIrWireError::TrailingBytes);
     }
     verify_pure_ir(&ir).map_err(PureIrWireError::Verify)?;

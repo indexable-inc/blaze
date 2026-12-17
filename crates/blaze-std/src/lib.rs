@@ -433,6 +433,8 @@ pub(crate) mod rt;
 pub mod roots;
 /// Fast sans-IO HTTP URL router (`Static > :param > *wildcard`, 404 vs 405 `Allow`).
 pub mod router;
+/// Checked numeric values, recursion limits, bounded wire reads and named atomics.
+pub mod safety;
 /// Compiler-enforced constant-time secrets (`Secret<T>`, `SecretBytes<N>`) and volatile zeroize-on-drop.
 pub mod secret;
 pub mod simd;
@@ -1168,6 +1170,10 @@ pub use crate::{
     net::HostPort,
     path::Path,
     pending::Pending,
+    safety::{
+        Align, Depth, DepthExceeded, FiniteF32, FiniteF64, MonotonicCounter, PublishedBool,
+        PublishedU64, PublishedUsize, WireSlice,
+    },
     task::{Scope, Task},
 };
 #[cfg(feature = "requests")]
