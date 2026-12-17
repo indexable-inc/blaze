@@ -6,9 +6,10 @@
 //!
 //! The API is typed per operation, never a `syscall(n, a, b, c)` passthrough: a function takes
 //! an [`Fd`], a [`Path`] (a NUL-terminated view, never allocated here), flags as typed sets and
-//! a [`Timespec`], and returns `Result<T, Errno>`. No function here allocates or panics; each
-//! is marked `#[blaze::noalloc]` and `#[blaze::nopanic]`, and its doc comment says which effect
-//! or wait uses it.
+//! a [`Timespec`], and returns `Result<T, Errno>`. System calls are marked
+//! `#[blaze::noalloc]` and `#[blaze::nopanic]`. Each documents its effect or wait. On macOS,
+//! `fork_atomic_swap` guarantees both properties only for the child code after `fork` returns
+//! because libSystem runs application-defined `pthread_atfork` handlers during `fork`.
 //!
 //! | target | how | built in slice 1 |
 //! |---|---|---|

@@ -651,7 +651,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         if let Some(idx) = self.find_live(path) {
             if truncate {
                 let tick = self.next_tick();
-                if let Some(entry) = self.live.get_mut(idx) {
+                if let Some(entry) = self.live.get_mut_at(idx) {
                     entry.live_bytes.clear();
                     entry.modified_ns = tick;
                 }
@@ -729,7 +729,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
             message: "write end overflow".into(),
         })?;
         let tick = self.next_tick();
-        let Some(entry) = self.live.get_mut(idx) else {
+        let Some(entry) = self.live.get_mut_at(idx) else {
             return Err(FsError::NotFound { path: path.share() });
         };
         if end > entry.live_bytes.len() {
@@ -751,7 +751,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         let Some(idx) = self.find_live(path) else {
             return Err(FsError::NotFound { path: path.share() });
         };
-        let Some(entry) = self.live.get_mut(idx) else {
+        let Some(entry) = self.live.get_mut_at(idx) else {
             return Err(FsError::NotFound { path: path.share() });
         };
         let ino = entry.ino;
@@ -777,7 +777,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         };
         let replaced = if from == to { None } else { self.find_live(to) };
         let tick = self.next_tick();
-        let Some(entry) = self.live.get_mut(from_idx) else {
+        let Some(entry) = self.live.get_mut_at(from_idx) else {
             return Err(FsError::NotFound { path: from.share() });
         };
         if from != to {
@@ -785,9 +785,17 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         }
         entry.changed_ns = tick;
         if let Some(to_idx) = replaced {
-            // Both indices came from this unchanged list. Keep the source in the target slot.
-            self.live.as_mut_slice().swap(from_idx, to_idx);
-            self.live.remove_swap(from_idx).drop_with(self.alloc);
+            let source = self.live.remove_swap(from_idx);
+            // A target in the old last slot moved to the source slot.
+            let target_idx = if to_idx == self.live.len() { from_idx } else { to_idx };
+            let Some(target) = self.live.get_mut_at(target_idx) else {
+                source.drop_with(self.alloc);
+                return Err(FsError::Io {
+                    path: Some(to.share()),
+                    message: "lost in-memory rename target".into(),
+                });
+            };
+            replace_linear(target, source).drop_with(self.alloc);
         }
         Ok(())
     }

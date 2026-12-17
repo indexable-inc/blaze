@@ -505,16 +505,20 @@ impl Aux {
 /// `(p_memsz, p_align)` of the first `PT_TLS` (`p_type == 7`) entry, if present.
 #[blaze::noalloc]
 #[blaze::nopanic]
-pub fn parse_elf64_pt_tls(phdrs: &[u8]) -> Option<(u64, u64)> {
+pub fn parse_elf64_pt_tls(mut phdrs: &[u8]) -> Option<(u64, u64)> {
     const ELF64_PHDR_SIZE: usize = 56;
     const PT_TLS: u32 = 7;
-    for entry in phdrs.chunks_exact(ELF64_PHDR_SIZE) {
+    while let Some(entry) = phdrs.get(..ELF64_PHDR_SIZE) {
         let Ok(kind) = entry.get(..4)?.try_into() else { return None };
         if u32::from_le_bytes(kind) == PT_TLS {
             let Ok(size) = entry.get(40..48)?.try_into() else { return None };
             let Ok(align) = entry.get(48..)?.try_into() else { return None };
             return Some((u64::from_le_bytes(size), u64::from_le_bytes(align)));
         }
+        let Some(rest) = phdrs.get(ELF64_PHDR_SIZE..) else {
+            break;
+        };
+        phdrs = rest;
     }
     None
 }

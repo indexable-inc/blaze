@@ -48,7 +48,7 @@ pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
         // SAFETY: Mach validates the source in this task. The distinct 16-byte
         // destination and size output stay writable throughout the synchronous copy.
         let status = unsafe {
-            crate::macos::cold::mach_vm_read_overwrite()(mach_task_self(), at, 16, dest, &mut copied)
+            crate::macos::cold::read_vm(mach_task_self(), at, 16, dest, &mut copied)
         };
         if status != KERN_SUCCESS || copied != 16 {
             return None;

@@ -197,8 +197,8 @@ impl<'a> InMemoryDirectNet<'a> {
             return false;
         };
         let removed = self.conns.remove_swap(idx);
-        if let Some(tok) = removed.peer {
-            if let Some(peer) = self.conns.as_mut_slice().iter_mut().find(|conn| conn.token == tok) {
+        if let Some(peer_idx) = removed.peer.and_then(|tok| self.find_conn_idx(tok)) {
+            if let Some(peer) = self.conns.get_mut_at(peer_idx) {
                 peer.peer = None;
             }
         }
@@ -249,7 +249,7 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
         let Some(idx) = self.find_listener_idx(listener) else {
             return Err(NetError::Closed);
         };
-        let Some(entry) = self.listeners.get_mut(idx) else {
+        let Some(entry) = self.listeners.get_mut_at(idx) else {
             return Err(NetError::Closed);
         };
         if entry.pending.is_empty() {
@@ -291,7 +291,7 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
                 read_pos: 0,
             });
         }
-        if let Some(listener) = self.listeners.get_mut(listener_idx) {
+        if let Some(listener) = self.listeners.get_mut_at(listener_idx) {
             with alloc = self.alloc { listener.pending.push((server_tok, peer_addr)); }
         }
         Ok(client_tok)
@@ -318,7 +318,7 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
         if let Some(cap) = self.max_write_chunk {
             n = n.min(cap);
         }
-        if let (Some(peer), Some(chunk)) = (self.conns.get_mut(peer_idx), src.get(..n)) {
+        if let (Some(peer), Some(chunk)) = (self.conns.get_mut_at(peer_idx), src.get(..n)) {
             with alloc = self.alloc {
                 peer.inbox.try_extend_from_slice(chunk).map_err(|error| NetError::Io {
                     addr: None,
@@ -334,7 +334,7 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
             return Err(NetError::Closed);
         };
         let max_read_chunk = self.max_read_chunk;
-        let Some(entry) = self.conns.get_mut(idx) else {
+        let Some(entry) = self.conns.get_mut_at(idx) else {
             return Err(NetError::Closed);
         };
         if dst.is_empty() {

@@ -499,7 +499,7 @@ impl<T, A: Allocator> RawTable<T, A> {
     pub(crate) fn try_reserve_before<C>(
         &mut self,
         additional: usize,
-        context: &mut C,
+        #[blaze::consumes] context: &mut C,
         hasher: impl Fn(&C, &T) -> u64,
         before_commit: impl FnOnce(&mut C, &A) -> Result<(), AllocFailure>,
     ) -> Result<(), AllocFailure> {
@@ -537,7 +537,7 @@ impl<T, A: Allocator> RawTable<T, A> {
     fn resize<C>(
         &mut self,
         capacity: usize,
-        context: &mut C,
+        #[blaze::consumes] context: &mut C,
         hasher: impl Fn(&C, &T) -> u64,
         before_commit: impl FnOnce(&mut C, &A) -> Result<(), AllocFailure>,
     ) -> Result<(), AllocFailure> {

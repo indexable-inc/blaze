@@ -147,9 +147,11 @@ impl BulkReader for MacosBulkReader<'_> {
             });
         }
         let mut successes = 0usize;
-        for (index, (request, outcome)) in requests.iter().zip(outcomes).enumerate() {
+        let mut index = 0usize;
+        while let (Some(request), Some(outcome)) = (requests.get(index), outcomes.get_mut(index)) {
             *outcome = self.read_request(request, index, pool);
             successes = successes.saturating_add(usize::from(outcome.is_ok()));
+            index = index.saturating_add(1);
         }
         Ok(successes)
     }

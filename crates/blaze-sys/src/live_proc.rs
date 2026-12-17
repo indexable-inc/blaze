@@ -211,8 +211,10 @@ fn load_x100(value: f64) -> u32 {
     }
     // A positive normal binary64 in [1, 2^32) has exponent 0..=31.
     // Restore the implicit leading one and discard the fractional bits.
+    const LEADING_ONE: u64 = 1 << 52;
+    const FRACTION_MASK: u64 = LEADING_ONE - 1;
     let bits = rounded.to_bits();
-    let significand = (1 << 52) | (bits & ((1 << 52) - 1));
+    let significand = LEADING_ONE | (bits & FRACTION_MASK);
     let [shift, ..] = (1023_u64 + 52).wrapping_sub(bits >> 52).to_le_bytes();
     let [a, b, c, d, ..] = significand.wrapping_shr(u32::from(shift)).to_le_bytes();
     u32::from_le_bytes([a, b, c, d])
