@@ -119,9 +119,13 @@ impl Patterns {
     fn domains_in<'l>(&self, line: &'l str) -> Vec<&'l str> {
         let mut out = Vec::new();
         let mut from = 0;
-        while let Some(at) = line[from..].find('"').map(|at| from + at) {
-            let free = !line[..at].chars().next_back().is_some_and(|c| is_word(c) || c == '"');
-            match self.domain.captures(&line[at..]).filter(|_| free) {
+        for (at, _) in line.match_indices('"') {
+            if at < from {
+                continue;
+            }
+            let (prefix, suffix) = line.split_at(at);
+            let free = !prefix.chars().next_back().is_some_and(|c| is_word(c) || c == '"');
+            match self.domain.captures(suffix).filter(|_| free) {
                 Some(found) => {
                     out.push(found.get(1).map_or("", |m| m.as_str()));
                     from = at + found.get(0).map_or(1, |m| m.end());
@@ -134,7 +138,8 @@ impl Patterns {
 }
 
 fn test_path(parts: &[String]) -> bool {
-    let (name, dirs) = parts.split_last().map_or(("", &[][..]), |(name, dirs)| (name.as_str(), dirs));
+    let Some((name, dirs)) = parts.split_last() else { return false };
+    let name = name.as_str();
     dirs.iter().any(|part| TEST_DIRS.contains(&part.as_str()) || part.ends_with("_tests") || part.ends_with("_test"))
         || TEST_FILES.contains(&name)
         || name.ends_with("_tests.rs")
@@ -169,7 +174,7 @@ fn scan(p: &Patterns, root: &Path) -> Found {
         let mut test_line: Option<usize> = None;
         for (at, line) in lines.iter().enumerate() {
             if line.contains("cfg(") && p.cfg_test.is_match(line) {
-                let following = lines[at + 1..].iter().find(|it| !strip(it).starts_with("#[")).copied().unwrap_or("");
+                let following = lines.iter().skip(at + 1).find(|it| !strip(it).starts_with("#[")).copied().unwrap_or("");
                 if p.module.is_match(following) {
                     tests_from = tests_from.or(Some(at));
                 } else {

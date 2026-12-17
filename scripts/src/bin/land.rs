@@ -105,7 +105,7 @@ impl Input for Asked {
                     )));
                 }
             },
-            Some(other) => {
+            Some(other @ (Value::Null | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_))) => {
                 return Err(InputError(format!(
                     "{} is a bool or positive int, not {}",
                     f.at("follow"),
@@ -170,14 +170,14 @@ fn write_stderr_line(line: &str) {
 fn tail_chars(text: &str, max_chars: usize) -> &str {
     let mut indices = text.char_indices().rev();
     match indices.nth(max_chars.saturating_sub(1)) {
-        Some((byte_idx, _)) => &text[byte_idx..],
+        Some((byte_idx, _)) => text.get(byte_idx..).unwrap_or_else(|| fail(SCRIPT, "invalid UTF-8 tail boundary")),
         None => text,
     }
 }
 
 fn short_oid(oid: &str) -> &str {
     match oid.char_indices().nth(10) {
-        Some((byte_idx, _)) => &oid[..byte_idx],
+        Some((byte_idx, _)) => oid.get(..byte_idx).unwrap_or_else(|| fail(SCRIPT, "invalid object ID boundary")),
         None => oid,
     }
 }
@@ -201,8 +201,7 @@ fn run_checked(argv: &[&str], cwd: &Path) -> String {
 }
 
 fn gh(args: &[&str], cwd: &Path) -> Result<String, String> {
-    let mut argv = Vec::with_capacity(args.len() + 1);
-    argv.push("gh");
+    let mut argv = vec!["gh"];
     argv.extend_from_slice(args);
     let (status, out, err) = run_cmd(&argv, cwd)?;
     if status != 0 {
@@ -295,7 +294,7 @@ fn parse_required_checks(text: &str) -> Result<Vec<RequiredCheck>, String> {
     let Some(items) = parsed.as_list() else {
         return Err("required-checks response is not a JSON array".to_owned());
     };
-    let mut out = Vec::with_capacity(items.len());
+    let mut out = Vec::new();
     for item in items.iter() {
         let Value::Map(map) = item else {
             return Err("required-checks entry is not a JSON object".to_owned());
@@ -542,9 +541,12 @@ fn follow_waiter(number: u64, cwd: &Path) -> ! {
             Err(e) => fail(SCRIPT, &format!("opening {}: {e}", log_path.display())),
         };
         // Keep offsets in file bytes even when lossy decoding replaces invalid UTF-8.
-        let complete_len = bytes[pending_len..].iter().rposition(|&b| b == b'\n')
-            .map_or(0, |idx| pending_len + idx + 1);
-        let complete = String::from_utf8_lossy(&bytes[..complete_len]);
+        let complete_len = bytes.iter().enumerate().skip(pending_len).rev()
+            .find_map(|(idx, &byte)| (byte == b'\n').then_some(idx + 1))
+            .unwrap_or(0);
+        let complete_bytes = bytes.get(..complete_len)
+            .unwrap_or_else(|| fail(SCRIPT, &format!("invalid line boundary in {}", log_path.display())));
+        let complete = String::from_utf8_lossy(complete_bytes);
         let consumed = u64::try_from(read).unwrap_or_else(|e| fail(SCRIPT, &format!("log offset: {e}")));
         position = position.checked_add(consumed)
             .unwrap_or_else(|| fail(SCRIPT, &format!("log offset overflow in {}", log_path.display())));
@@ -1004,7 +1006,7 @@ fn selftest() {
     let checks = parse_required_checks(r#"[{"name":"ci","bucket":"pass","link":"https://example.com"}]"#);
     expect(
         SCRIPT,
-        checks.as_ref().is_ok_and(|c| c.len() == 1 && c[0].bucket == "pass"),
+        checks.as_ref().is_ok_and(|c| matches!(c.as_slice(), [only] if only.bucket == "pass")),
         "parse_required_checks decodes checks",
     );
     expect(SCRIPT, parse_required_checks("not json").is_err(), "parse_required_checks refuses invalid JSON");

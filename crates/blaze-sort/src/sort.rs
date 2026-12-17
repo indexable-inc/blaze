@@ -83,7 +83,7 @@ pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFa
         if crate::is_sorted(v) {
             return Ok(());
         }
-        if v.windows(2).all(|pair| pair[0].cmp_image(&pair[1]).is_ge()) {
+        if v.iter().zip(v.iter().skip(1)).all(|(a, b)| a.cmp_image(b).is_ge()) {
             v.reverse();
             return Ok(());
         }

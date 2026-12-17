@@ -459,8 +459,8 @@ impl<T, A: Allocator, const CAP: usize> Drop for SegQueue<T, A, CAP> {
                 let next = current.next.load(Ordering::Relaxed);
                 if cfg!(blaze_check) || core::mem::needs_drop::<T>() {
                     let limit = if next.is_null() { end } else { CAP };
-                    while offset < limit {
-                        let value = current.slots[offset].value.get_mut();
+                    for slot in current.slots.iter_mut().take(limit).skip(offset) {
+                        let value = slot.value.get_mut();
                         offset += 1;
                         sync::read(value);
                         // SAFETY: no push is still in flight, so linked blocks

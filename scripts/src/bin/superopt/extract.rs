@@ -250,8 +250,7 @@ fn tokenize_expr(s: &str) -> Option<Vec<Tok>> {
     let bytes = s.as_bytes();
     let mut i = 0;
     let mut toks = Vec::new();
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if matches!(b, b' ' | b'\t') {
             i += 1;
             continue;
@@ -315,12 +314,10 @@ fn tokenize_expr(s: &str) -> Option<Vec<Tok>> {
             }
             b'0'..=b'9' => {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
+                while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
                     i += 1;
                 }
-                let raw = &s[start..i];
+                let raw = s.get(start..i)?;
                 let clean = raw
                     .trim_end_matches("u64")
                     .trim_end_matches("i64")
@@ -337,10 +334,10 @@ fn tokenize_expr(s: &str) -> Option<Vec<Tok>> {
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
                     i += 1;
                 }
-                let id = &s[start..i];
+                let id = s.get(start..i)?;
                 if matches!(id, "as" | "if" | "else" | "match" | "mut" | "ref" | "true" | "false") {
                     return None;
                 }
@@ -368,7 +365,9 @@ impl<'a> ExprParser<'a> {
         if self.nodes.len() >= 32 {
             return None;
         }
-        let id = self.nodes.len() as u8;
+        let Ok(id) = u8::try_from(self.nodes.len()) else {
+            return None;
+        };
         self.nodes.push(node);
         Some(id)
     }
@@ -486,7 +485,9 @@ impl<'a> ExprParser<'a> {
             }
             Tok::Ident(name) => {
                 self.pos += 1;
-                let next_id = self.vars.len() as u8;
+                let Ok(next_id) = u8::try_from(self.vars.len()) else {
+                    return None;
+                };
                 let slot = *self.vars.entry(name).or_insert(next_id);
                 if usize::from(slot) >= MAX_SLICE_VARS {
                     return None;

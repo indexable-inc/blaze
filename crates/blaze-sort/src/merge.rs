@@ -23,6 +23,7 @@ pub(crate) const RUN: usize = 20;
 
 /// Stable insertion sort by `is_less`, by swaps: a panic in `is_less` leaves a permutation.
 pub(crate) fn insertion<T>(v: &mut [T], is_less: &mut impl FnMut(&T, &T) -> bool) {
+    // j starts below len and decreases only when positive, keeping both neighbors in range.
     for i in 1..v.len() {
         let mut j = i;
         while j > 0 && is_less(&v[j], &v[j - 1]) {
@@ -55,7 +56,9 @@ pub(crate) fn sort<T>(
     let mut width = RUN;
     while width < n {
         let mut start = 0;
-        while start + width < n {
+        // width is positive and start <= n. The guard gives 0 < mid < n,
+        // and the clamped end keeps both complete and short final runs inside v.
+        while width < n - start {
             let mid = start + width;
             let end = (mid + width).min(n);
             if is_less(&v[mid], &v[mid - 1]) {

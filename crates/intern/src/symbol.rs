@@ -61,8 +61,15 @@ mod text {
     /// The symbol table's shape: the compiled-in texts first, every value text.
     fn shape() -> Shape {
         Shape {
-            statics: symbols::STATIC as u32,
-            static_bytes: |id| symbols::TEXTS[id as usize - 1].str.as_bytes(),
+            statics: u32::try_from(symbols::STATIC)
+                .unwrap_or_else(|error| crate::space::capacity_exhausted(error)),
+            static_bytes: |id| {
+                let text = id.checked_sub(1).and_then(|i| symbols::TEXTS.get(i as usize));
+                match text {
+                    Some(text) => text.str.as_bytes(),
+                    None => crate::space::capacity_exhausted(format_args!("invalid static ID {id}")),
+                }
+            },
             key: order_key,
         }
     }
@@ -255,7 +262,10 @@ impl Symbol {
     #[inline]
     pub fn declared_index(&self) -> Option<u16> {
         let index = self.id() as usize - 1;
-        (index < symbols::DECLARED).then(|| index as u16)
+        if index >= symbols::DECLARED {
+            return None;
+        }
+        Some(u16::try_from(index).unwrap_or_else(|error| crate::space::capacity_exhausted(error)))
     }
 
     /// The symbol's index in [`symbols::TEXTS`] when it is compiled in.
@@ -293,10 +303,12 @@ impl KnownNames {
     pub const fn new(members: &[symbols::Declared]) -> KnownNames {
         assert!(members.len() < KnownNames::NONE as usize, "fewer than 65535 members");
         let mut by_declared = [KnownNames::NONE; symbols::DECLARED];
-        let mut i = members.len();
-        while i > 0 {
-            i -= 1;
-            by_declared[members[i] as usize] = i as u16;
+        // Declared is dense from zero and generated together with DECLARED.
+        // The length guard keeps every position below the sentinel.
+        let mut remaining = members;
+        while let [prefix @ .., last] = remaining {
+            by_declared[*last as usize] = prefix.len() as u16;
+            remaining = prefix;
         }
         KnownNames { by_declared }
     }

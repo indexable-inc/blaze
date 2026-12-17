@@ -138,6 +138,8 @@ macro_rules! find_lanes {
             let blocks = hay.chunks_exact(4 * $lanes);
             let rest = blocks.remainder();
             for (b, block) in blocks.enumerate() {
+                // chunks_exact guarantees four complete vectors. Both search
+                // orders below are permutations of their four valid indices.
                 let hits = [
                     V::from_slice(block).simd_eq(splat),
                     V::from_slice(&block[$lanes..]).simd_eq(splat),

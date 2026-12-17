@@ -90,7 +90,7 @@ use blaze_script::{
     json,
     pystr::{lstrip, splitlines, strip},
     read_text,
-    regex::Regex,
+    regex::{Captures, Regex},
 };
 
 const SCRIPT: &str = "invariants";
@@ -237,34 +237,41 @@ fn inferred(p: &Patterns, text: &str) -> &'static str {
     "tested"
 }
 
+fn required_capture<'a>(captures: &Captures<'a>, index: usize) -> &'a str {
+    captures.get(index).unwrap_or_else(|| fail(SCRIPT, &format!("missing required group {index} in {captures:?}"))).as_str()
+}
+
 /// The statements and the controls of one file; `Err` is the refusal, the Python's `SystemExit`.
 fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>), String> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut controls: Vec<String> = Vec::new();
     let lines = splitlines(text);
-    let mut i = 0;
-    while i < lines.len() {
-        if lines[i].contains("the_oracle_catches_") {
-            if let Some(control) = p.control.captures(lines[i]) {
-                controls.push(control[1].to_owned());
+    let mut i = 0usize;
+    while let Some(&line) = lines.get(i) {
+        if line.contains("the_oracle_catches_") {
+            if let Some(control) = p.control.captures(line) {
+                controls.push(required_capture(&control, 1).to_owned());
             }
         }
-        let opened = if lines[i].contains("/// The ") { p.open.captures(lines[i]) } else { None };
-        let Some(opened) = opened.filter(|_| !(i > 0 && lines[i - 1].trim_start().starts_with("///") && p.doc.is_match(lines[i - 1]))) else {
+        let opened = if line.contains("/// The ") { p.open.captures(line) } else { None };
+        let Some(opened) = opened.filter(|_| {
+            !i.checked_sub(1).and_then(|prev| lines.get(prev))
+                .is_some_and(|prev| prev.trim_start().starts_with("///") && p.doc.is_match(prev))
+        }) else {
             i += 1;
             continue;
         };
         let start = i;
         let mut words: Vec<&str> = vec![opened.get(4).map_or("", |m| m.as_str())];
         i += 1;
-        while i < lines.len() {
-            let Some(more) = p.doc.captures(lines[i]) else { break };
+        while let Some(&line) = lines.get(i) {
+            let Some(more) = p.doc.captures(line) else { break };
             words.push(more.get(1).map_or("", |m| m.as_str()));
             i += 1;
         }
         let mut attr_depth: usize = 0;
-        while i < lines.len() {
-            let trimmed = lstrip(lines[i]);
+        while let Some(&line) = lines.get(i) {
+            let trimmed = lstrip(line);
             if attr_depth > 0 {
                 for ch in trimmed.chars() {
                     if ch == '[' {
@@ -293,7 +300,7 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
             }
             break;
         }
-        let item = if i < lines.len() { p.item.captures(lines[i]) } else { None };
+        let item = lines.get(i).and_then(|line| p.item.captures(line));
         let Some(item) = item else {
             return Err(format!(
                 "{SCRIPT}: {path}:{}: the statement is on no fn, struct, enum, trait or type",
@@ -301,7 +308,7 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
             ));
         };
         let statement: Vec<&str> = words.iter().map(|w| strip(w)).filter(|w| !w.is_empty()).collect();
-        let kind = &opened[1];
+        let kind = required_capture(&opened, 1);
         let kind = kind.strip_prefix("reference ").unwrap_or(kind);
         let level = match opened.get(2) {
             Some(said) if !said.as_str().is_empty() => said.as_str(),
@@ -318,7 +325,7 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
         entries.push(Entry {
             kind: kind.to_owned(),
             krate: crate_of(path),
-            item: item[1].to_owned(),
+            item: required_capture(&item, 1).to_owned(),
             statement: statement.join(" "),
             path: path.to_owned(),
             line: start + 1,
@@ -393,12 +400,12 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
             continue;
         }
         let Some(item) = p.item.captures(line) else { continue };
-        let name = item[1].to_owned();
+        let name = required_capture(&item, 1).to_owned();
         // The attribute and comment lines above the item, then its doc comment.
         let mut top = at;
         let mut attrs: Vec<&str> = Vec::new();
-        while top > 0 {
-            let above = lstrip(lines[top - 1]);
+        while let Some(&above) = top.checked_sub(1).and_then(|prev| lines.get(prev)) {
+            let above = lstrip(above);
             if !(above.starts_with("#[") || (above.starts_with("//") && !above.starts_with("///"))) {
                 break;
             }
@@ -406,11 +413,11 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
             top -= 1;
         }
         let mut doc: Vec<(usize, &str)> = Vec::new();
-        while top > 0 {
-            if !lstrip(lines[top - 1]).starts_with("///") {
+        while let Some(&above) = top.checked_sub(1).and_then(|prev| lines.get(prev)) {
+            if !lstrip(above).starts_with("///") {
                 break;
             }
-            let Some(said) = p.doc.captures(lines[top - 1]) else { break };
+            let Some(said) = p.doc.captures(above) else { break };
             doc.push((top - 1, said.get(1).map_or("", |m| m.as_str())));
             top -= 1;
         }
@@ -439,9 +446,9 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
                 continue;
             }
             let Some(effect) = p.effect.captures(attr) else { continue };
-            let said = format!("`{name}` is {}", &effect[1]);
+            let said = format!("`{name}` is {}", required_capture(&effect, 1));
             match p.trusted.captures(effect.get(2).map_or("", |m| m.as_str())) {
-                Some(why) => claim("trusted", "unverified", said, vec![why[1].to_owned()], at),
+                Some(why) => claim("trusted", "unverified", said, vec![required_capture(&why, 1).to_owned()], at),
                 None => claim("checked", "checked", said, vec![], at),
             }
         }
@@ -627,7 +634,7 @@ fn base_ledger(p: &Patterns, text: &str) -> Option<(BTreeMap<String, String>, BT
     let mut open = BTreeMap::new();
     for line in splitlines(body) {
         if let Some(row) = p.row.captures(line) {
-            levels.insert(row[1].to_owned(), row[2].to_owned());
+            levels.insert(required_capture(&row, 1).to_owned(), required_capture(&row, 2).to_owned());
             continue;
         }
         let cells: Vec<&str> = line.split('|').map(strip).collect();
@@ -756,7 +763,8 @@ fn find(p: &Patterns, root: &Path) -> Found {
                 }
                 let mut guard = slots_ref.lock().unwrap_or_else(|e| fail(SCRIPT, &format!("scan results: {e}")));
                 for (idx, res) in local {
-                    guard[idx] = Some(res);
+                    let slot = guard.get_mut(idx).unwrap_or_else(|| fail(SCRIPT, &format!("missing scan slot {idx}")));
+                    *slot = Some(res);
                 }
             }).unwrap_or_else(|e| fail(SCRIPT, &format!("start scan worker: {e}")));
             handles.push(worker);
@@ -804,7 +812,7 @@ fn problems(found: &Found, root: Option<&Path>) -> Vec<String> {
     }
     let mut ids: Vec<String> = found.entries.iter().map(Entry::id).collect();
     ids.sort_unstable();
-    let twice: BTreeSet<&String> = ids.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| &pair[0]).collect();
+    let twice: BTreeSet<&String> = ids.iter().zip(ids.iter().skip(1)).filter_map(|(a, b)| (a == b).then_some(a)).collect();
     out.extend(twice.iter().map(|i| format!("{i}: two statements have this id; rename one item")));
     let stated: BTreeSet<&str> =
         found.entries.iter().filter(|e| e.kind != "model").map(|e| e.path.as_str()).collect();
@@ -961,8 +969,9 @@ fn selftest(p: &Patterns) {
         shape == [("invariant", "reads_hand_back_what_was_put", 3), ("model", "Model", 11)],
         &format!("two statements: {entries:?}"),
     );
-    expect(entries[0].statement == "a read hands back the bytes put, whatever the faults.", &entries[0].statement);
-    expect(entries[0].id() == "blaze-cas::reads_hand_back_what_was_put", &entries[0].id());
+    let [first, second] = entries.as_slice() else { fail(SCRIPT, "expected two selftest entries") };
+    expect(first.statement == "a read hands back the bytes put, whatever the faults.", &first.statement);
+    expect(first.id() == "blaze-cas::reads_hand_back_what_was_put", &first.id());
     expect(controls == ["the_oracle_catches_a_failed_load_kept"], &format!("{controls:?}"));
     let in_file = |its: Vec<String>| BTreeMap::from([("crates/blaze-cas/src/pool/tests.rs".to_owned(), its)]);
     let found =
@@ -986,7 +995,7 @@ fn selftest(p: &Patterns) {
         "a control with no statement is a problem",
     );
     let twice = Found {
-        entries: vec![entries[0].clone(), entries[0].clone()],
+        entries: vec![first.clone(), first.clone()],
         controls: in_file(controls.clone()),
         claims: vec![],
         tests: BTreeMap::new(),
@@ -1009,7 +1018,7 @@ fn selftest(p: &Patterns) {
         Err(e) => expect(e.contains("a.rs:1"), &format!("the refusal names the place: {e}")),
     }
     expect(
-        entries[0].level == "tested" && entries[1].level.is_empty(),
+        first.level == "tested" && second.level.is_empty(),
         &format!("a property test on the tape is tested, a model has no level: {entries:?}"),
     );
     let (plain, _) = scanned(p, "a.rs", "/// The invariant: x.\n#[test]\nfn t() { assert_eq!(f(1), 2); }\n");
@@ -1104,8 +1113,9 @@ fn claims_selftest(p: &Patterns) {
         shape.iter().map(|(id, held, level)| (id.as_str(), *held, *level)).eq(want.iter().copied()),
         &format!("each way a claim is held: {shape:?}"),
     );
-    expect(claims[2].text == "Symmetric." && claims[2].evidence == ["`tests::mixes_either_way`"], &format!("{:?}", claims[2]));
-    expect(claims[1].evidence == ["the arena is warm"], &format!("a trusted attribute's reason: {:?}", claims[1]));
+    let [_, trusted, symmetric, ..] = claims.as_slice() else { fail(SCRIPT, "missing selftest claims") };
+    expect(symmetric.text == "Symmetric." && symmetric.evidence == ["`tests::mixes_either_way`"], &format!("{:?}", symmetric));
+    expect(trusted.evidence == ["the arena is warm"], &format!("a trusted attribute's reason: {:?}", trusted));
     let (_, named) = scan_claims(p, "crates/a/src/x.rs", "#[test]\nfn t() {}\nfn helper() {}\n");
     expect(named == ["t"], &format!("a test by its attribute: {named:?}"));
     let (_, oracles) = scan_claims(p, "crates/a/src/tests.rs", "fn mixes_either_way() {}\n");
@@ -1117,9 +1127,9 @@ fn claims_selftest(p: &Patterns) {
     let mut found = Found { entries: vec![], controls: BTreeMap::new(), claims, tests };
     leveled(&mut found, &theorems);
     let levels: Vec<&str> = found.claims.iter().map(|c| c.level.as_str()).collect();
-    expect(levels[2] == "simulated" && levels[3] == "proved" && levels[6] == "none", &format!("levels from pointers: {levels:?}"));
+    expect(levels.get(2).copied() == Some("simulated") && levels.get(3).copied() == Some("proved") && levels.get(6).copied() == Some("none"), &format!("levels from pointers: {levels:?}"));
     let alone = claim_problems(&found, &theorems, None);
-    expect(alone.len() == 1 && alone[0].contains("`tests::gone`"), &format!("a pointer that names nothing: {alone:?}"));
+    expect(alone.len() == 1 && alone.first().is_some_and(|problem| problem.contains("`tests::gone`")), &format!("a pointer that names nothing: {alone:?}"));
     let ledger = format!("# Invariants\n\n{}", claims_listing(&found));
     expect(ledger.contains("| a | 2 | 2 | 1 | 1 | 0 | 1 | 0 | 1 |"), &ledger);
     let held = |text: &str| base_ledger(p, text);
@@ -1127,14 +1137,14 @@ fn claims_selftest(p: &Patterns) {
     let same = claim_problems(&found, &theorems, held(&ledger));
     expect(same.len() == 1, &format!("the same claims hold against their own ledger: {same:?}"));
     let mut down = found.claims.clone();
-    down[3].level = "tested".to_owned();
+    down.get_mut(3).unwrap_or_else(|| fail(SCRIPT, "missing fourth selftest claim")).level = "tested".to_owned();
     let lowered = Found { entries: vec![], controls: BTreeMap::new(), claims: down, tests: BTreeMap::new() };
     expect(
         claim_problems(&lowered, &theorems, held(&ledger)).iter().any(|it| it.contains("a::mix::mix#4's level went down")),
         "a level going down is refused",
     );
     let mut more = found.claims.clone();
-    let mut extra = more[5].clone();
+    let mut extra = more.get(5).unwrap_or_else(|| fail(SCRIPT, "missing sixth selftest claim")).clone();
     extra.n = 8;
     more.push(extra);
     let grown = Found { entries: vec![], controls: BTreeMap::new(), claims: more, tests: BTreeMap::new() };

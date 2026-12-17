@@ -93,8 +93,8 @@ fn offset_count(rows: usize) -> Result<usize, EncError> {
     Ok(count)
 }
 
-/// Each string's end, from a 0 before the first.
-fn ends<'a>(strs: &[&[u8]]) -> Result<LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>, EncError>
+/// Each string's end, from a 0 before the first, and the total bytes for sizing.
+fn ends<'a>(strs: &[&[u8]]) -> Result<(LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>, usize), EncError>
 using alloc: Alloc<'a> {
     let mut ends = super::scratch(offset_count(strs.len())?)?;
     let mut at = 0u64;
@@ -106,20 +106,18 @@ using alloc: Alloc<'a> {
         })?;
         ends.push(at);
     }
-    Ok(ends)
+    Ok((ends, usize::try_from(at).unwrap_or(usize::MAX)))
 }
 
 /// Bytes the plain column of `strs` takes.
 fn plain_size(strs: &[&[u8]]) -> Result<usize, EncError> using alloc: Alloc<'_> {
-    let ends = ends(strs)?;
-    let total = usize::try_from(ends[strs.len()]).unwrap_or(usize::MAX);
+    let (ends, total) = ends(strs)?;
     Ok(total.saturating_add(9).saturating_add(ints_size(&ends, IntPolicy::CONSTANT, alloc)?))
 }
 
 /// FSST's table for `strs` from its sample, and the bytes its column is estimated to take.
 fn fsst_estimate(strs: &[&[u8]]) -> Result<(Table, usize), EncError> using alloc: Alloc<'_> {
-    let ends = ends(strs)?;
-    let total = usize::try_from(ends[strs.len()]).unwrap_or(usize::MAX);
+    let (ends, total) = ends(strs)?;
     let stride = (total / fsst::SAMPLE).max(1);
     let mut sample = super::scratch::<&[u8]>(0)?;
     let mut raw = 0usize;
@@ -158,13 +156,13 @@ fn write_plain(
     strs: &[&[u8]],
     #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<(), EncError> using alloc: Alloc<'_> {
-    let ends = ends(strs)?;
+    let (ends, _) = ends(strs)?;
     out.put(&[KIND_PLAIN])?;
     out.put(&len32(strs.len(), "a string column")?.to_le_bytes())?;
     let size_at = out.len();
     out.put(&[0; 4])?;
     let offsets = encode_ints(&ends, IntPolicy::CONSTANT, out)?;
-    patch32(out, size_at, len32(offsets.bytes, "a string column's offsets")?);
+    patch32(out, size_at, len32(offsets.bytes, "a string column's offsets")?)?;
     for s in strs {
         out.put(s)?;
     }
@@ -190,7 +188,7 @@ fn write_fsst(
     out.put(&[0; 4])?;
     table.write(out.zeros(table.size())?);
     let offsets = encode_ints(&ends, IntPolicy::CONSTANT, out)?;
-    patch32(out, size_at, len32(offsets.bytes, "a string column's offsets")?);
+    patch32(out, size_at, len32(offsets.bytes, "a string column's offsets")?)?;
     out.put(&codes)
 }
 
@@ -232,13 +230,10 @@ using alloc: Alloc<'_> {
                 codes_size.saturating_add(plain_size(dict.values())?),
                 codes_size.saturating_add(dict_fsst_size),
             ];
-            let mut best = 0;
-            for k in 1..sizes.len() {
-                if sizes[k] < sizes[best] {
-                    best = k;
-                }
-            }
-            StrScheme::ALL[best]
+            StrScheme::ALL.into_iter().zip(sizes)
+                .min_by_key(|&(_, size)| size)
+                .map(|(scheme, _)| scheme)
+                .ok_or(EncError::Corrupt { what: "no string schemes", at: start })?
         }
     };
     let mut symbols = 0;
@@ -269,7 +264,7 @@ using alloc: Alloc<'_> {
                 write_plain(dict.values(), out)?;
             }
             let size = len32(out.len() - inner_at, "a dictionary's strings")?;
-            patch32(out, size_at, size);
+            patch32(out, size_at, size)?;
             let mut codes = super::scratch(strs.len())?;
             for &c in dict.codes() {
                 codes.push(u64::from(c));
@@ -299,7 +294,8 @@ impl<'a> Flat<'a> {
             KIND_PLAIN => (None, 5, 9),
             KIND_FSST => {
                 let table_size = blaze_int::idx(read32(bytes, 5, "a symbol table's size")?);
-                let (decoder, size) = Decoder::open(&bytes[13.min(bytes.len())..], at + 13)?;
+                let table = bytes.get(13..).ok_or(corrupt("a missing symbol table", 13))?;
+                let (decoder, size) = Decoder::open(table, at + 13)?;
                 if size != table_size {
                     return Err(corrupt("a symbol table of another size", 5));
                 }
@@ -308,7 +304,8 @@ impl<'a> Flat<'a> {
             _ => return Err(corrupt("not a plain or FSST string column", 0)),
         };
         let offsets_size = blaze_int::idx(read32(bytes, offsets_size_at, "an offsets column's size")?);
-        let (offsets, size) = IntView::open_at(&bytes[offsets_at.min(bytes.len())..], at + offsets_at)?;
+        let encoded = bytes.get(offsets_at..).ok_or(corrupt("missing string offsets", offsets_at))?;
+        let (offsets, size) = IntView::open_at(encoded, at + offsets_at)?;
         if size != offsets_size || offsets.len().checked_sub(1) != Some(n) {
             return Err(corrupt("offsets of another size or count", offsets_at));
         }
@@ -326,11 +323,11 @@ impl<'a> Flat<'a> {
 
     /// Where string `i`'s bytes or codes are, clamped inside them.
     #[inline(always)]
-    fn range(&self, i: usize) -> (usize, usize) {
+    fn range(&self, i: usize) -> Option<&'a [u8]> {
         let clamp = |v: u64| usize::try_from(v).unwrap_or(usize::MAX).min(self.bytes.len());
         let (start, end) = self.offsets.offsets(i);
         let end = clamp(end);
-        (clamp(start).min(end), end)
+        self.bytes.get(clamp(start).min(end)..end)
     }
 
     /// The buffer string `i` may need, or zero for an absent row.
@@ -340,21 +337,18 @@ impl<'a> Flat<'a> {
         }
         match self.fsst {
             None => 0,
-            Some(_) => {
-                let (s, e) = self.range(i);
-                Decoder::bound(&self.bytes[s..e])
-            }
+            Some(_) => self.range(i).map_or(0, Decoder::bound),
         }
     }
 
     #[inline(always)]
     fn get<'b>(&'b self, i: usize, buf: &'b mut [u8]) -> Result<&'b [u8], EncError> {
-        let (s, e) = self.range(i);
+        let bytes = self.range(i).ok_or(EncError::Corrupt { what: "invalid string offsets", at: i })?;
         match &self.fsst {
-            None => Ok(&self.bytes[s..e]),
+            None => Ok(bytes),
             Some(decoder) => {
-                let n = decoder.decode(&self.bytes[s..e], buf, i)?;
-                Ok(&buf[..n])
+                let n = decoder.decode(bytes, buf, i)?;
+                buf.get(..n).ok_or(EncError::Buffer { index: i, need: n, have: buf.len() })
             }
         }
     }
@@ -374,11 +368,13 @@ impl<'a> StrView<'a> {
             KIND_DICT => {
                 let n = blaze_int::idx(read32(bytes, 1, "a string column's count")?);
                 let inner_size = blaze_int::idx(read32(bytes, 5, "a dictionary's strings' size")?);
-                let (strings, size) = Flat::open(&bytes[9.min(bytes.len())..], 9)?;
+                let rest = bytes.get(9..).ok_or(EncError::Corrupt { what: "missing dictionary strings", at: 9 })?;
+                let (strings, size) = Flat::open(rest, 9)?;
                 if size != inner_size {
                     return Err(EncError::Corrupt { what: "a dictionary's strings of another size", at: 5 });
                 }
-                let (codes, codes_size) = IntView::open_at(&bytes[9 + size..], 9 + size)?;
+                let encoded = rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: 9 + size })?;
+                let (codes, codes_size) = IntView::open_at(encoded, 9 + size)?;
                 if codes.len() != n || (strings.len() == 0 && n > 0) {
                     return Err(EncError::Corrupt { what: "a dictionary's codes of another count", at: 1 });
                 }

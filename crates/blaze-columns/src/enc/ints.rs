@@ -118,9 +118,16 @@ using alloc: Alloc<'_> {
     for (b, chunk) in values.chunks(BLOCK).enumerate() {
         let plan = choose(chunk, policy);
         let start = len32(out.len() - bodies, "an integer column's bytes")?;
-        plan.write_body(chunk, out.zeros(plan.size(chunk.len()) - ENTRY)?);
-        plan.write_entry(start, &mut out[dir + ENTRY * b..dir + ENTRY * (b + 1)]);
-        counts[Scheme::ALL.iter().position(|&s| s == plan.scheme()).unwrap_or(0)] += 1;
+        plan.write_body(chunk, out.zeros(plan.size(chunk.len()) - ENTRY)?)?;
+        let at = dir + ENTRY * b;
+        let slot = out.get_mut(at..at + ENTRY).ok_or(EncError::Corrupt {
+            what: "a missing block directory entry", at,
+        })?;
+        plan.write_entry(start, slot);
+        let count = Scheme::ALL.iter().zip(counts.iter_mut())
+            .find_map(|(&s, count)| (s == plan.scheme()).then_some(count))
+            .ok_or(EncError::Corrupt { what: "an unlisted block scheme", at })?;
+        *count += 1;
     }
     out.put(&[0; PAD])?;
     Ok(counts)
@@ -175,7 +182,7 @@ using alloc: Alloc<'_> {
             let values_at = out.len();
             write_blocks(&distinct, policy, out)?;
             let size = len32(out.len() - values_at, "a dictionary's values")?;
-            patch32(out, size_at, size);
+            patch32(out, size_at, size)?;
             (true, write_blocks(&codes, policy, out)?)
         }
     };
@@ -236,10 +243,11 @@ impl<'a> Blocks<'a> {
             end = e.at + block::check(&e, rest, n, at.saturating_add(place))?;
         }
         let size = data + end + PAD;
-        match bytes.get(data + end..size) {
-            Some(pad) if pad.iter().all(|&byte| byte == 0) => Ok((Blocks { dir, bodies: &bytes[data..size], len }, size)),
-            Some(_) | None => Err(corrupt("a column without its padding", data + end)),
+        let bodies = bytes.get(data..size).ok_or(corrupt("a column without its padding", data + end))?;
+        if bodies.iter().skip(end).any(|&byte| byte != 0) {
+            return Err(corrupt("a column without its padding", data + end));
         }
+        Ok((Blocks { dir, bodies, len }, size))
     }
 
     pub fn len(&self) -> usize {
@@ -298,11 +306,14 @@ impl<'a> IntView<'a> {
                 let len = blaze_int::idx(read32(bytes, 1, "a column's length")?);
                 let values_size = blaze_int::idx(read32(bytes, 5, "a dictionary's values size")?);
                 let values_at = at.saturating_add(9);
-                let (values, size) = Blocks::open(&bytes[9..], values_at)?;
+                let rest = bytes.get(9..).ok_or(EncError::Corrupt { what: "missing dictionary values", at: values_at })?;
+                let (values, size) = Blocks::open(rest, values_at)?;
                 if size != values_size {
                     return Err(EncError::Corrupt { what: "a dictionary's values of another size", at: at.saturating_add(5) });
                 }
-                let (codes, codes_size) = Blocks::open(&bytes[9 + size..], values_at.saturating_add(size))?;
+                let codes_at = values_at.saturating_add(size);
+                let encoded = rest.get(size..).ok_or(EncError::Corrupt { what: "missing dictionary codes", at: codes_at })?;
+                let (codes, codes_size) = Blocks::open(encoded, codes_at)?;
                 if codes.len != len || (values.len == 0 && len > 0) {
                     return Err(EncError::Corrupt { what: "a dictionary's codes of another length", at: at.saturating_add(1) });
                 }
@@ -388,7 +399,7 @@ impl<'a> IntView<'a> {
                     return 0;
                 }
                 let n = codes.decode_block(b, out, vector);
-                for v in &mut out[..n] {
+                for v in out.iter_mut().take(n) {
                     *v = values.get(code_index(*v, values.len));
                 }
                 n

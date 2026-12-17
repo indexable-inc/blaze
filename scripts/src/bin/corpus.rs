@@ -937,7 +937,8 @@ fn check_linux_tmpfs_mount(root: &Path, shared_store: bool) -> Result<(), String
         }
     }
     // Shared runs can use disk-backed scratch under /tmp when /dev/shm is unavailable.
-    if best_fstype != "tmpfs" && !(shared_store && root.starts_with(ALLOWED_TMPFS_PREFIXES[0])) {
+    let [tmp_prefix, _] = ALLOWED_TMPFS_PREFIXES;
+    if best_fstype != "tmpfs" && !(shared_store && root.starts_with(tmp_prefix)) {
         return Err(format!(
             "refusing root {}: mount {best_mount} has filesystem type `{best_fstype}`, expected `tmpfs`",
             root.display()
@@ -2299,7 +2300,7 @@ fn normalize_error_text(raw: &str) -> String {
     let scope = lower
         .find("the names record of crate")
         .and_then(|start| {
-            lower[start..].find("could not be read:").map(|offset| {
+            lower.get(start..)?.find("could not be read:").map(|offset| {
                 (
                     "ScopeRefusal: names record could not be read",
                     start + offset + "could not be read:".len(),
@@ -2314,8 +2315,10 @@ fn normalize_error_text(raw: &str) -> String {
                 )
             })
         });
-    if let Some((label, cause_start)) = scope {
-        let cause = clean[cause_start..].split(" (engine_bodies.rs").next().unwrap_or("").trim();
+    if let Some((label, cause)) = scope.and_then(|(label, start)| {
+        clean.get(start..).map(|tail| (label, tail))
+    }) {
+        let cause = cause.split(" (engine_bodies.rs").next().unwrap_or("").trim();
         return truncate_chars(
             &format!("{label}: {}", normalize_diagnostic(cause)),
             MAX_SIGNATURE_CHARS,
@@ -2391,15 +2394,15 @@ fn strip_blaze_diag_noise(s: &str) -> String {
     let mut out = String::with_capacity(cur.len());
     let bytes = cur.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while let Some(rest) = cur.get(i..) {
         let mut matched = false;
         for tag in [
             "PTy(", "PExpr(", "PPat(", "PStmt(", "PItem(", "Local(", "Block(", "ItemKey(", "DefId(",
         ] {
-            if cur[i..].starts_with(tag) {
+            if rest.starts_with(tag) {
                 let num_start = i + tag.len();
                 let mut num_end = num_start;
-                while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                while bytes.get(num_end).is_some_and(u8::is_ascii_digit) {
                     num_end += 1;
                 }
                 if num_end > num_start && bytes.get(num_end) == Some(&b')') {
@@ -2412,7 +2415,7 @@ fn strip_blaze_diag_noise(s: &str) -> String {
             }
         }
         if !matched {
-            if let Some(ch) = cur[i..].chars().next() {
+            if let Some(ch) = rest.chars().next() {
                 out.push(ch);
                 i += ch.len_utf8();
             } else {
@@ -2424,19 +2427,13 @@ fn strip_blaze_diag_noise(s: &str) -> String {
 }
 
 fn normalize_panic_thread_name(s: &str) -> String {
-    let Some(start) = s.find("thread '") else {
+    let Some((prefix, thread)) = s.split_once("thread '") else {
         return s.to_owned();
     };
-    let after = start + "thread '".len();
-    let Some(rel_end) = s[after..].find("' panicked") else {
+    let Some((_, suffix)) = thread.split_once("' panicked") else {
         return s.to_owned();
     };
-    let end = after + rel_end;
-    let mut out = String::with_capacity(s.len());
-    out.push_str(&s[..after]);
-    out.push_str("<thread>");
-    out.push_str(&s[end..]);
-    out
+    format!("{prefix}thread '<thread>' panicked{suffix}")
 }
 
 fn normalize_token(tok: &str) -> String {
@@ -2451,7 +2448,7 @@ fn normalize_token(tok: &str) -> String {
     }) {
         let path = file.replace('\\', "/");
         if let Some(file_tail) =
-            path.find("crates/blaze-").map(|pos| &path[pos..]).filter(|file| file.contains("/src/"))
+            path.find("crates/blaze-").and_then(|pos| path.get(pos..)).filter(|file| file.contains("/src/"))
         {
             return format!("{prefix}{file_tail}.rs:<line>{suffix}");
         }
@@ -3312,7 +3309,7 @@ fn is_ident_continue(b: u8) -> bool {
 }
 
 fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i] != b'\n' {
+    while bytes.get(i).is_some_and(|&b| b != b'\n') {
         i += 1;
     }
     i
@@ -3321,28 +3318,29 @@ fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
 fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 2;
     let mut depth = 1usize;
-    while i + 1 < bytes.len() && depth > 0 {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+    while depth > 0 {
+        let Some(pair) = bytes.get(i..i + 2) else { return bytes.len() };
+        if pair == b"/*" {
             depth += 1;
             i += 2;
-        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+        } else if pair == b"*/" {
             depth -= 1;
             i += 2;
         } else {
             i += 1;
         }
     }
-    if depth > 0 { bytes.len() } else { i }
+    i
 }
 
 fn skip_quoted_string(bytes: &[u8], quote_pos: usize) -> usize {
     let mut i = quote_pos + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'\\' {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        if bytes[i] == b'"' {
+        if byte == b'"' {
             return i + 1;
         }
         i += 1;
@@ -3370,8 +3368,8 @@ fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     j += 1;
-    while j < bytes.len() {
-        if bytes[j] == b'"' {
+    while let Some(&byte) = bytes.get(j) {
+        if byte == b'"' {
             let mut k = j + 1;
             let mut matched = 0usize;
             while matched < hashes && bytes.get(k) == Some(&b'#') {
@@ -3396,7 +3394,7 @@ fn try_skip_char_literal(src: &str, quote_pos: usize) -> Option<usize> {
             return None;
         }
         i += 1;
-        while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+        while bytes.get(i).is_some_and(|&b| b != b'\'' && b != b'\n') {
             i += 1;
         }
         if bytes.get(i) == Some(&b'\'') {
@@ -3407,7 +3405,7 @@ fn try_skip_char_literal(src: &str, quote_pos: usize) -> Option<usize> {
     if next == b'\'' || next == b'\n' {
         return None;
     }
-    let ch = src[quote_pos + 1..].chars().next()?;
+    let ch = src.get(quote_pos + 1..)?.chars().next()?;
     let end = quote_pos + 1 + ch.len_utf8();
     if bytes.get(end) == Some(&b'\'') {
         Some(end + 1)
@@ -3429,7 +3427,7 @@ fn try_skip_non_code(src: &str, pos: usize) -> Option<usize> {
     if b == b'"' {
         return Some(skip_quoted_string(bytes, pos));
     }
-    let prev_ident = pos > 0 && is_ident_continue(bytes[pos - 1]);
+    let prev_ident = pos.checked_sub(1).and_then(|p| bytes.get(p)).copied().is_some_and(is_ident_continue);
     if !prev_ident {
         if let Some(end) = try_skip_raw_string(bytes, pos) {
             return Some(end);
@@ -3448,12 +3446,12 @@ fn try_skip_non_code(src: &str, pos: usize) -> Option<usize> {
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
+    while let Some(&byte) = bytes.get(i) {
+        if byte.is_ascii_whitespace() {
             i += 1;
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i = skip_line_comment(bytes, i + 2);
-        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i = skip_block_comment(bytes, i);
         } else {
             break;
@@ -3469,14 +3467,14 @@ fn find_matching_delim(src: &str, open_pos: usize, open: u8, close: u8) -> Optio
     }
     let mut depth = 1usize;
     let mut i = open_pos + 1;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(next) = try_skip_non_code(src, i) {
             i = next;
             continue;
         }
-        if bytes[i] == open {
+        if byte == open {
             depth += 1;
-        } else if bytes[i] == close {
+        } else if byte == close {
             depth -= 1;
             if depth == 0 {
                 return Some(i);
@@ -3489,7 +3487,7 @@ fn find_matching_delim(src: &str, open_pos: usize, open: u8, close: u8) -> Optio
 
 fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
-    while i < bytes.len() && is_ident_continue(bytes[i]) {
+    while bytes.get(i).copied().is_some_and(is_ident_continue) {
         i += 1;
     }
     i
@@ -3502,6 +3500,13 @@ fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
 /// while `Names`/`Expand` evaluate it to `false` in both `Target::Lib` and `Target::TestLib`.
 const DISABLED_TEST_CFG_ATOM: &str = "feature = \"__blaze_corpus_disabled_test\"";
 
+/// The scanner uses byte offsets. Validate both ends before copying a token as UTF-8.
+fn cfg_span(src: &str, span: std::ops::Range<usize>) -> &str {
+    src.get(span.clone()).unwrap_or_else(|| {
+        fail(SCRIPT, &format!("invalid cfg rewrite span {span:?} in {} bytes", src.len()))
+    })
+}
+
 /// Rewrites bare `test` cfg predicate atoms to [`DISABLED_TEST_CFG_ATOM`] inside a `cfg(...)` /
 /// `cfg!(...)` predicate, preserving comments, string literals, `feature = "test"`, `test_debug`,
 /// `foo::test`, and `$test`.
@@ -3511,34 +3516,34 @@ fn rewrite_cfg_predicate(pred: &str) -> String {
     let mut i = 0usize;
     let mut prev_sig: Option<u8> = None;
 
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(end) = try_skip_non_code(pred, i) {
-            out.push_str(&pred[i..end]);
-            if !bytes[i].is_ascii_whitespace() && !(bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(&b'/' | &b'*'))) {
+            out.push_str(cfg_span(pred, i..end));
+            if !byte.is_ascii_whitespace() && !(byte == b'/' && matches!(bytes.get(i + 1), Some(&b'/' | &b'*'))) {
                 prev_sig = Some(b'"');
             }
             i = end;
             continue;
         }
-        if bytes[i].is_ascii_whitespace() {
-            out.push(char::from(bytes[i]));
+        if byte.is_ascii_whitespace() {
+            out.push(char::from(byte));
             i += 1;
             continue;
         }
         // Preserve raw identifiers like `r#test` verbatim.
-        if bytes[i] == b'r'
+        if byte == b'r'
             && bytes.get(i + 1) == Some(&b'#')
             && bytes.get(i + 2).is_some_and(|&b| is_ident_start(b))
         {
             let end = scan_ident_end(bytes, i + 2);
-            out.push_str(&pred[i..end]);
+            out.push_str(cfg_span(pred, i..end));
             prev_sig = Some(b'a');
             i = end;
             continue;
         }
-        if is_ident_start(bytes[i]) {
+        if is_ident_start(byte) {
             let end = scan_ident_end(bytes, i);
-            let ident = &pred[i..end];
+            let ident = cfg_span(pred, i..end);
             if ident == "test"
                 && !matches!(prev_sig, Some(b':' | b'=' | b'$' | b'.'))
             {
@@ -3556,10 +3561,10 @@ fn rewrite_cfg_predicate(pred: &str) -> String {
             i = end;
             continue;
         }
-        if let Some(ch) = pred[i..].chars().next() {
+        if let Some(ch) = cfg_span(pred, i..pred.len()).chars().next() {
             out.push(ch);
             if ch.is_ascii() {
-                prev_sig = Some(bytes[i]);
+                prev_sig = Some(byte);
             }
             i += ch.len_utf8();
         } else {
@@ -3579,12 +3584,12 @@ fn cfg_attr_parts(inner: &str) -> Vec<&str> {
     let mut brace = 0usize;
     let mut i = 0usize;
 
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(end) = try_skip_non_code(inner, i) {
             i = end;
             continue;
         }
-        match bytes[i] {
+        match byte {
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
             b'[' => bracket += 1,
@@ -3592,14 +3597,14 @@ fn cfg_attr_parts(inner: &str) -> Vec<&str> {
             b'{' => brace += 1,
             b'}' => brace = brace.saturating_sub(1),
             b',' if paren == 0 && bracket == 0 && brace == 0 => {
-                parts.push(&inner[seg_start..i]);
+                parts.push(cfg_span(inner, seg_start..i));
                 seg_start = i + 1;
             }
             _ => {}
         }
         i += 1;
     }
-    parts.push(&inner[seg_start..]);
+    parts.push(cfg_span(inner, seg_start..inner.len()));
     parts
 }
 
@@ -3632,14 +3637,14 @@ fn rewrite_cfg_attr_inner(inner: &str) -> String {
         let bytes = item.as_bytes();
         let start = skip_ws_and_comments(bytes, 0);
         let ident_end = scan_ident_end(bytes, start);
-        let ident = &item[start..ident_end];
+        let ident = cfg_span(item, start..ident_end);
         let after_ident = skip_ws_and_comments(bytes, ident_end);
         if ident == "test" && after_ident == bytes.len() {
-            out.push_str(&item[..start]);
+            out.push_str(cfg_span(item, 0..start));
             out.push_str("cfg(");
             out.push_str(DISABLED_TEST_CFG_ATOM);
             out.push(')');
-            out.push_str(&item[ident_end..]);
+            out.push_str(cfg_span(item, ident_end..item.len()));
             continue;
         }
         if matches!(ident, "cfg" | "cfg_attr") {
@@ -3647,9 +3652,9 @@ fn rewrite_cfg_attr_inner(inner: &str) -> String {
             if let Some(end) = close.filter(|&pos| {
                 skip_ws_and_comments(bytes, pos + 1) == bytes.len()
             }) {
-                out.push_str(&item[..after_ident + 1]);
-                pending.push(Piece::Literal(&item[end..]));
-                let args = &item[after_ident + 1..end];
+                out.push_str(cfg_span(item, 0..after_ident + 1));
+                pending.push(Piece::Literal(cfg_span(item, end..item.len())));
+                let args = cfg_span(item, after_ident + 1..end);
                 if ident == "cfg" {
                     out.push_str(&rewrite_cfg_predicate(args));
                 } else {
@@ -3676,26 +3681,26 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
 
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(end) = try_skip_non_code(src, i) {
-            out.push_str(&src[i..end]);
+            out.push_str(cfg_span(src, i..end));
             i = end;
             continue;
         }
 
         // Preserve raw identifiers (`r#cfg`, `r#test`) verbatim.
-        if bytes[i] == b'r'
+        if byte == b'r'
             && bytes.get(i + 1) == Some(&b'#')
             && bytes.get(i + 2).is_some_and(|&b| is_ident_start(b))
         {
             let end = scan_ident_end(bytes, i + 2);
-            out.push_str(&src[i..end]);
+            out.push_str(cfg_span(src, i..end));
             i = end;
             continue;
         }
 
         // Handle attributes `#[...]` and `#![...]`.
-        if bytes[i] == b'#' {
+        if byte == b'#' {
             let mut j = i + 1;
             let is_inner = bytes.get(j) == Some(&b'!');
             if is_inner {
@@ -3703,12 +3708,12 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
             }
             j = skip_ws_and_comments(bytes, j);
             if let Some(close_bracket) = find_matching_delim(src, j, b'[', b']') {
-                let attr_inner = &src[j + 1..close_bracket];
+                let attr_inner = cfg_span(src, j + 1..close_bracket);
                 let inner_bytes = attr_inner.as_bytes();
                 let name_start = skip_ws_and_comments(inner_bytes, 0);
-                if name_start < inner_bytes.len() && is_ident_start(inner_bytes[name_start]) {
+                if inner_bytes.get(name_start).copied().is_some_and(is_ident_start) {
                     let name_end = scan_ident_end(inner_bytes, name_start);
-                    let name = &attr_inner[name_start..name_end];
+                    let name = cfg_span(attr_inner, name_start..name_end);
                     let after_name = skip_ws_and_comments(inner_bytes, name_end);
 
                     if !is_inner && name == "test" && after_name >= inner_bytes.len() {
@@ -3725,30 +3730,31 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
                     if let Some(close_paren) = close.filter(|&pos| {
                         skip_ws_and_comments(inner_bytes, pos + 1) >= inner_bytes.len()
                     }) {
-                        let arg_inner = &attr_inner[after_name + 1..close_paren];
+                        let arg_inner = cfg_span(attr_inner, after_name + 1..close_paren);
                         let rewritten = if name == "cfg" {
                             rewrite_cfg_predicate(arg_inner)
                         } else {
                             rewrite_cfg_attr_inner(arg_inner)
                         };
-                        out.push_str(&src[i..j + 1 + after_name + 1]);
+                        out.push_str(cfg_span(src, i..j + 1 + after_name + 1));
                         out.push_str(&rewritten);
-                        out.push_str(&attr_inner[close_paren..]);
+                        out.push_str(cfg_span(attr_inner, close_paren..attr_inner.len()));
                         out.push(']');
                         i = close_bracket + 1;
                         continue;
                     }
                 }
-                out.push_str(&src[i..=close_bracket]);
+                out.push_str(cfg_span(src, i..close_bracket + 1));
                 i = close_bracket + 1;
                 continue;
             }
         }
 
         // Handle `cfg!(...)` / `cfg![...]` / `cfg!{...}` macro expressions.
-        if bytes[i] == b'c'
-            && src[i..].starts_with("cfg")
-            && (i == 0 || (!is_ident_continue(bytes[i - 1]) && bytes[i - 1] != b'.'))
+        if byte == b'c'
+            && bytes.get(i..i + 3) == Some(b"cfg".as_slice())
+            && !i.checked_sub(1).and_then(|p| bytes.get(p))
+                .is_some_and(|&b| is_ident_continue(b) || b == b'.')
             && bytes.get(i + 3).map_or(true, |&b| !is_ident_continue(b))
         {
             let bang_pos = skip_ws_and_comments(bytes, i + 3);
@@ -3763,18 +3769,18 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
                 if let Some(close_pos) = delims.and_then(|(open, close)| {
                     find_matching_delim(src, delim_pos, open, close)
                 }) {
-                    let pred = &src[delim_pos + 1..close_pos];
+                    let pred = cfg_span(src, delim_pos + 1..close_pos);
                     let rewritten = rewrite_cfg_predicate(pred);
-                    out.push_str(&src[i..delim_pos + 1]);
+                    out.push_str(cfg_span(src, i..delim_pos + 1));
                     out.push_str(&rewritten);
-                    out.push(char::from(bytes[close_pos]));
+                    out.push_str(cfg_span(src, close_pos..close_pos + 1));
                     i = close_pos + 1;
                     continue;
                 }
             }
         }
 
-        if let Some(ch) = src[i..].chars().next() {
+        if let Some(ch) = cfg_span(src, i..src.len()).chars().next() {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -5515,7 +5521,7 @@ fn parse_json_report_results(text: &str) -> Result<Vec<CrateResult>, String> {
         .and_then(Value::as_list)
         .ok_or_else(|| "JSON report must contain a results array".to_owned())?;
     let mut seen = BTreeSet::new();
-    let mut rows = Vec::with_capacity(results.len());
+    let mut rows = Vec::new();
     for (idx, value) in results.iter().enumerate() {
         let row =
             CrateResult::from_json_value(value).map_err(|e| format!("results[{idx}]: {e}"))?;
@@ -5848,7 +5854,7 @@ fn run_corpus(mut args: Args) {
             }
         } else {
             std::thread::scope(|scope| {
-                let mut warmups = Vec::with_capacity(shard_count);
+                let mut warmups = Vec::new();
                 for (shard_idx, shard_env) in shard_envs.iter().enumerate() {
                     let work_root_ref = &work_root;
                     let logs_dir_ref = &logs_dir;
@@ -5904,11 +5910,11 @@ fn run_corpus(mut args: Args) {
     let total_target = specs.len();
 
     let next_idx = AtomicUsize::new(0);
-    let results_buf: Mutex<Vec<CrateResult>> = Mutex::new(Vec::with_capacity(pending.len()));
+    let results_buf: Mutex<Vec<CrateResult>> = Mutex::new(Vec::new());
     let progress_buf: Mutex<Vec<String>> = Mutex::new(Vec::new());
     if !pending.is_empty() {
         std::thread::scope(|scope| {
-            let mut workers = Vec::with_capacity(worker_count);
+            let mut workers = Vec::new();
             for (worker_id, worker_env_ref) in
                 shard_env_refs.iter().copied().cycle().take(worker_count).enumerate()
             {
@@ -6354,10 +6360,8 @@ fn run_selftest_cases() {
     ];
     let clusters = build_pareto_clusters(&cluster_rows, &Args::default());
     check(
-        clusters.len() == 2
-            && clusters[0].impacted_crates == 2
-            && clusters[0].signature == sig_a
-            && clusters[1].impacted_crates == 1,
+        matches!(clusters.as_slice(), [first, second]
+            if first.impacted_crates == 2 && first.signature == sig_a && second.impacted_crates == 1),
         "Pareto cluster leaderboard ranks largest failure cluster first",
     );
 
@@ -6440,9 +6444,9 @@ fn run_suite_selftest_cases() {
     check(
         parse_flagship_manifest(&manifest).is_ok_and(|repos| {
             repos.iter().map(|repo| repo.name.as_str()).eq(names)
-                && repos[4].weight == 5
-                && repos[4].check_args == ["--allow-unsafe"]
-                && repos[4].env.len() == 2
+                && repos.get(4).is_some_and(|repo| {
+                    repo.weight == 5 && repo.check_args == ["--allow-unsafe"] && repo.env.len() == 2
+                })
         }),
         "flagship parses ten records, argument words and environment pairs",
     );
@@ -6455,7 +6459,7 @@ fn run_suite_selftest_cases() {
         check(
             load_flagship_manifest(on_disk).is_ok_and(|repos| {
                 repos.iter().map(|repo| repo.name.as_str()).eq(names)
-                    && repos[4].check_args.is_empty()
+                    && repos.get(4).is_some_and(|repo| repo.check_args.is_empty())
             }),
             "checked-in flagship pins match the expected repositories and Tokio uses default flags",
         );
@@ -6615,11 +6619,11 @@ fn run_report_selftest_cases() {
     ];
     let clusters = build_pareto_clusters(&examples, &args);
     check(
-        clusters.len() == 2
-            && clusters[0].rank == 1
-            && clusters[0].impacted_crates == 4
-            && clusters[0].examples == ["b@1.0.0", "aa@1.0.0", "c@1.0.0"]
-            && clusters[0].repro_cmd.contains("--suite crater --only b@1.0.0"),
+        matches!(clusters.as_slice(), [first, _]
+            if first.rank == 1
+                && first.impacted_crates == 4
+                && first.examples == ["b@1.0.0", "aa@1.0.0", "c@1.0.0"]
+                && first.repro_cmd.contains("--suite crater --only b@1.0.0")),
         "blast-radius ranking chooses the three smallest repros and pins the quickest example",
     );
 
@@ -6638,13 +6642,11 @@ fn run_report_selftest_cases() {
     ];
     let diff = diff_reports(&baseline, &current);
     check(
-        diff.regressions.as_slice() == &current[..1]
-            && diff.fixes.as_slice() == &current[1..2]
-            && diff.new_clusters.len() == 1
-            && diff.new_clusters[0].signature == "new error"
-            && diff.new_clusters[0].impacted_crates == 2
-            && diff.resolved_clusters.len() == 1
-            && diff.resolved_clusters[0].signature == "old error"
+        current.get(..1) == Some(diff.regressions.as_slice())
+            && current.get(1..2) == Some(diff.fixes.as_slice())
+            && matches!(diff.new_clusters.as_slice(), [new]
+                if new.signature == "new error" && new.impacted_crates == 2)
+            && matches!(diff.resolved_clusters.as_slice(), [old] if old.signature == "old error")
             && diff.baseline_pass_rate_tenths == 667
             && diff.current_pass_rate_tenths == 500
             && diff.pass_rate_delta_tenths == -167,

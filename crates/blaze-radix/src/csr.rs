@@ -85,7 +85,7 @@ impl<T, A: Allocator> Csr<T, A> {
         let csr = Csr { starts, items };
         let end = csr.starts.last().copied().unwrap_or(0);
         if csr.starts.first().is_some_and(|&it| it != 0)
-            || csr.starts.windows(2).any(|pair| pair[0] > pair[1])
+            || csr.starts.iter().zip(csr.starts.iter().skip(1)).any(|(a, b)| a > b)
             || usize::try_from(end) != Ok(csr.items.len())
         {
             panic!("CSR starts that are not a prefix sum over {} items", csr.items.len());
@@ -124,7 +124,8 @@ impl<T, A: Allocator> Csr<T, A> {
     /// Row `row`'s items, panics past the rows.
     #[inline]
     pub fn row(&self, row: usize) -> &[T] {
-        &self.items[self.range(row)]
+        let Some(items) = self.get(row) else { panic!("invalid CSR row {row}") };
+        items
     }
 
     /// Row `row`'s items, `None` past the rows.
@@ -162,13 +163,18 @@ impl<T, A: Allocator> Csr<T, A> {
         let mut compact = Compact { csr: self, read: 0, write: 0, next: 0 };
         for row in 0..rows {
             compact.next = row + 1;
-            let end = compact.csr.starts[compact.next] as usize;
-            compact.csr.starts[row] = compact.write as u32;
+            // rows() excludes the final boundary, so both row and next exist.
+            let end = compact.csr.starts[compact.next];
+            compact.csr.starts[row] = compact.write;
             let start = compact.read;
             let items = &mut compact.csr.items;
             while compact.read < end {
-                if compact.read == start || items[compact.read] != items[compact.write - 1] {
-                    items.swap(compact.write, compact.read);
+                // write <= read < end <= items.len(). After the first item
+                // of this row there is always a retained predecessor.
+                let read = compact.read as usize;
+                let write = compact.write as usize;
+                if compact.read == start || items[read] != items[write - 1] {
+                    items.swap(write, read);
                     compact.write += 1;
                 }
                 compact.read += 1;
@@ -181,8 +187,8 @@ impl<T, A: Allocator> Csr<T, A> {
 /// still belongs to the unread suffix, along with every following row.
 struct Compact<'a, T, A: Allocator> {
     csr: &'a mut Csr<T, A>,
-    read: usize,
-    write: usize,
+    read: u32,
+    write: u32,
     next: usize,
 }
 
@@ -192,11 +198,12 @@ impl<T, A: Allocator> Drop for Compact<'_, T, A> {
         if removed == 0 {
             return;
         }
-        for boundary in &mut self.csr.starts[self.next..] {
-            *boundary -= removed as u32;
+        for boundary in self.csr.starts.iter_mut().skip(self.next) {
+            *boundary -= removed;
         }
         let items = &mut self.csr.items;
-        for at in self.read..items.len() {
+        let removed = removed as usize;
+        for at in self.read as usize..items.len() {
             items.swap(at - removed, at);
         }
         items.truncate(items.len() - removed);
@@ -299,16 +306,18 @@ pub fn group_into<T, I, S, V, B>(
     }
     starts.push(offset);
     let pending = Pending { starts, items, cursors };
-    let room = &mut pending.items.spare_capacity_mut()[..total];
+    let room = pending.items.spare_capacity_mut();
     let mut placed = 0usize;
     for (row, item) in pairs {
         let Ok(row) = usize::try_from(row) else { changed() };
         let Some(cursor) = pending.cursors.get_mut(row) else { changed() };
         let at = *cursor;
+        // The cursor lookup proves row < rows and starts has rows + 1 entries.
         if at >= pending.starts[row + 1] {
             changed();
         }
-        room[at as usize].write(item);
+        let Some(slot) = room.get_mut(at as usize) else { changed() };
+        slot.write(item);
         *cursor = at + 1;
         placed += 1;
     }
@@ -335,6 +344,7 @@ impl<T, S: Allocator, V: Allocator> Drop for Pending<'_, T, S, V> {
             let room = self.items.spare_capacity_mut();
             // Drain before dropping values so even a panicking destructor leaves no rows.
             for (start, &end) in self.starts.drain(..).zip(self.cursors.iter()) {
+                // Only successful writes advance end, so start <= end <= room.len().
                 for slot in &mut room[start as usize..end as usize] {
                     // SAFETY: each cursor advances only after a write. Row ranges are disjoint
                     // and the vector's length is still zero, so this is the only drop.

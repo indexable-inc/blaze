@@ -867,7 +867,7 @@ impl Input for QueryArgs {
         if table_names.is_empty() {
             return Err(InputError(format!("{} must name at least one table", f.at("tables"))));
         }
-        let mut tables = Vec::with_capacity(table_names.len());
+        let mut tables = Vec::with_capacity(ALL_TABLES.len());
         for name in &table_names {
             let Some(kind) = TableKind::from_name(name) else {
                 return Err(InputError(format!("unknown table {name:?}")));
@@ -959,12 +959,12 @@ impl Input for RefreshArgs {
             validate_id(single, &f.at("id"))?;
         }
         let ids_raw = f.strs("ids")?;
-        let mut ids = Vec::with_capacity(ids_raw.len());
+        let mut ids = Vec::new();
         let mut seen = BTreeSet::new();
-        for (idx, item) in ids_raw.iter().enumerate() {
-            validate_id(item, &format!("{}[{idx}]", f.at("ids")))?;
+        for (idx, item) in ids_raw.into_iter().enumerate() {
+            validate_id(&item, &format!("{}[{idx}]", f.at("ids")))?;
             if seen.insert(item.clone()) {
-                ids.push(item.clone());
+                ids.push(item);
             }
         }
         if id.is_some() && !ids.is_empty() {
@@ -1120,7 +1120,7 @@ fn dead_end_to_value(entry: &DeadEndEntry) -> Value {
 }
 
 fn baseline_to_value(entry: &BaselineEntry) -> Result<Value, String> {
-    let mut breakdown = Vec::with_capacity(entry.breakdown.len());
+    let mut breakdown = Vec::new();
     for item in &entry.breakdown {
         let mut item_fields = BTreeMap::new();
         item_fields.insert("component", json::text(&item.component));
@@ -1424,7 +1424,7 @@ fn save_dead_ends(root: &Path, entries: &mut [DeadEndEntry]) -> Result<(), Strin
 
 fn save_baselines(root: &Path, entries: &mut [BaselineEntry]) -> Result<(), String> {
     entries.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut values = Vec::with_capacity(entries.len());
+    let mut values = Vec::new();
     for entry in entries.iter() {
         values.push(baseline_to_value(entry)?);
     }
@@ -1573,57 +1573,68 @@ fn entry_searchable_text(entry: &TableEntry) -> String {
 }
 
 struct Bm25Doc {
-    tf: BTreeMap<String, usize>,
-    len: usize,
+    tf: BTreeMap<String, f64>,
+    len: f64,
 }
 
 struct Bm25Corpus {
     docs: Vec<Bm25Doc>,
-    df: BTreeMap<String, usize>,
+    df: BTreeMap<String, f64>,
+    doc_count: f64,
     avgdl: f64,
 }
 
 impl Bm25Corpus {
     fn build(entries: &[TableEntry]) -> Result<Bm25Corpus, String> {
-        let mut docs = Vec::with_capacity(entries.len());
-        let mut df: BTreeMap<String, usize> = BTreeMap::new();
-        let mut total_len = 0usize;
+        // Both frequency counts are bounded by the corpus totals. Stop before
+        // adding a unit would lose precision in the scoring representation.
+        const MAX_EXACT_COUNT: f64 = 9_007_199_254_740_992.0;
+        let mut docs = Vec::new();
+        let mut df = BTreeMap::new();
+        let mut doc_count = 0.0f64;
+        let mut total_len = 0.0f64;
         for entry in entries {
+            if doc_count == MAX_EXACT_COUNT {
+                return Err("BM25 document count exceeds exact range".to_owned());
+            }
+            doc_count += 1.0;
             let text = entry_searchable_text(entry);
-            let toks = tokenize_identifiers(&text);
-            let len = toks.len();
-            total_len = total_len.checked_add(len).ok_or("BM25 token count overflow")?;
-            let mut tf: BTreeMap<String, usize> = BTreeMap::new();
-            for tok in toks {
-                *tf.entry(tok).or_insert(0) += 1;
+            let mut len = 0.0;
+            let mut tf = BTreeMap::new();
+            for tok in tokenize_identifiers(&text) {
+                if total_len == MAX_EXACT_COUNT {
+                    return Err("BM25 token count exceeds exact range".to_owned());
+                }
+                total_len += 1.0;
+                len += 1.0;
+                *tf.entry(tok).or_insert(0.0) += 1.0;
             }
             for term in tf.keys() {
-                *df.entry(term.clone()).or_insert(0) += 1;
+                *df.entry(term.clone()).or_insert(0.0) += 1.0;
             }
             docs.push(Bm25Doc { tf, len });
         }
         let avgdl = if docs.is_empty() {
             1.0
         } else {
-            (total_len as f64 / docs.len() as f64).max(1.0)
+            (total_len / doc_count).max(1.0)
         };
-        Ok(Bm25Corpus { docs, df, avgdl })
+        Ok(Bm25Corpus { docs, df, doc_count, avgdl })
     }
 
     fn score(&self, doc: &Bm25Doc, query_terms: &[String]) -> f64 {
         if query_terms.is_empty() || self.docs.is_empty() {
             return 0.0;
         }
-        let n = self.docs.len() as f64;
-        let dl = doc.len as f64;
+        let n = self.doc_count;
+        let dl = doc.len;
         let mut sum = 0.0f64;
         for term in query_terms {
-            let Some(&tf_raw) = doc.tf.get(term) else {
+            let Some(&tf) = doc.tf.get(term) else {
                 continue;
             };
-            let df_raw = self.df.get(term).copied().unwrap_or(0) as f64;
+            let df_raw = self.df.get(term).copied().unwrap_or(0.0);
             let idf = ((n - df_raw + 0.5) / (df_raw + 0.5) + 1.0).ln();
-            let tf = tf_raw as f64;
             let num = tf * (BM25_K1 + 1.0);
             let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / self.avgdl));
             sum += idf * (num / denom);
@@ -2516,7 +2527,7 @@ fn run_prune(args: &PruneArgs) -> Result<PruneReport, String> {
 
     let before_count = loaded.entries.len();
     let mut hash_cache = BTreeMap::new();
-    let mut kept = Vec::with_capacity(before_count);
+    let mut kept = Vec::new();
     let mut dropped = Vec::new();
     let mut dropped_migrated = 0usize;
     let mut dropped_missing = 0usize;

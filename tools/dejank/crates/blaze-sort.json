@@ -85,6 +85,22 @@
         "crates/blaze-sort/src/sort.rs",
         "crates/blaze-sort/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Bound comparison, merge and radix traversal and remove narrowing digit casts.",
+      "mechanism": "Use adjacent iterators and checked splits, compare merge widths against the remaining length, extract bytes from little-endian images and guard radix stack depth.",
+      "files": [
+        "crates/blaze-sort/src/compare.rs",
+        "crates/blaze-sort/src/key.rs",
+        "crates/blaze-sort/src/lib.rs",
+        "crates/blaze-sort/src/merge.rs",
+        "crates/blaze-sort/src/radix.rs",
+        "crates/blaze-sort/src/search.rs",
+        "crates/blaze-sort/src/sort.rs"
+      ]
     }
   ],
   "open": [],
@@ -99,6 +115,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited worst-case O(N log N) bounds, ZST/edge cases, and Stage-0 compatibility.",
     "H241 found no workspace API drift in allocation, hashing, byte search, RNG or simulation calls.",
-    "H278 source review, 9 files. Allocator, hash, byte search, RNG and simulation APIs match. No Stage-0 changes needed."
+    "H278 source review, 9 files. Allocator, hash, byte search, RNG and simulation APIs match. No Stage-0 changes needed.",
+    "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed key widths, SIMD lanes, deterministic ordering and scratch bounds."
   ]
 }

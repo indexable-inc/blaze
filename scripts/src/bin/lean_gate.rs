@@ -100,8 +100,8 @@ impl Find {
             Find::Bare(word) => code
                 .match_indices(word)
                 .filter(|(at, _)| {
-                    let before = code[..*at].chars().next_back();
-                    let after = code[at + word.len()..].chars().next();
+                    let before = code.get(..*at).and_then(|s| s.chars().next_back());
+                    let after = code.get(at + word.len()..).and_then(|s| s.chars().next());
                     !before.is_some_and(|c| is_word(c) || c == '.' || c == '\'')
                         && !after.is_some_and(|c| is_word(c) || c == '\'')
                 })
@@ -288,7 +288,8 @@ fn refused_words(p: &Patterns, path: &str, text: &str, allow: &[Allow]) -> Vec<S
             continue;
         }
         for start in find.starts(&code) {
-            let line = code[..start].matches('\n').count() + 1;
+            let prefix = code.get(..start).unwrap_or_else(|| fail(SCRIPT, &format!("{path}: invalid match offset {start}")));
+            let line = prefix.matches('\n').count() + 1;
             out.push(format!("{path}:{line}: `{word}`: a proof may not say it (allowed only by an entry of {LIST}'s `allow`)"));
         }
     }
@@ -296,7 +297,7 @@ fn refused_words(p: &Patterns, path: &str, text: &str, allow: &[Allow]) -> Vec<S
 }
 
 fn module_path(root: &Path, t: &Theorem) -> Option<PathBuf> {
-    let unders = PACKAGES.iter().find(|(name, _, _)| *name == t.package).map_or(&[][..], |(_, _, unders)| unders);
+    let (_, _, unders) = PACKAGES.iter().find(|(name, _, _)| *name == t.package)?;
     unders
         .iter()
         .map(|under| root.join(under).join(format!("{}.lean", t.module.replace('.', "/"))))
@@ -306,19 +307,18 @@ fn module_path(root: &Path, t: &Theorem) -> Option<PathBuf> {
 /// The statement of `name` as its module states it: from `theorem` up to its `:=` or `where`.
 /// The module may state it by a suffix of its full name (inside a namespace); the longest wins.
 fn statement(p: &Patterns, text: &str, name: &str) -> Option<String> {
-    let parts: Vec<&str> = name.split('.').collect();
-    for at in 0..parts.len() {
+    for short in std::iter::successors(Some(name), |&s| s.split_once('.').map(|(_, rest)| rest)) {
         // Python's `^theorem <short>(?=[\s:({\[])` in multiline mode.
-        let needle = format!("theorem {}", parts[at..].join("."));
-        let found = text.match_indices(&needle).map(|(start, _)| start).find(|start| {
-            let line_start = *start == 0 || text[..*start].ends_with('\n');
-            let next = text[start + needle.len()..].chars().next();
-            line_start && next.is_some_and(|c| is_space(c) || matches!(c, ':' | '(' | '{' | '['))
+        let needle = format!("theorem {short}");
+        let found = text.match_indices(&needle).find_map(|(start, _)| {
+            let line_start = start == 0 || text.get(..start)?.ends_with('\n');
+            let next = text.get(start + needle.len()..)?.chars().next()?;
+            (line_start && (is_space(next) || matches!(next, ':' | '(' | '{' | '['))).then_some(start)
         });
         let Some(start) = found else { continue };
-        let rest = &text[start..];
+        let rest = text.get(start..)?;
         let said = match p.statement_end.find(rest) {
-            Some(end) => &rest[..end.start()],
+            Some(end) => rest.get(..end.start())?,
             None => rest,
         };
         return Some(rstrip(said).to_owned());
@@ -375,7 +375,9 @@ fn py_index<'v>(value: &'v Value, key: &str) -> Result<&'v Value, String> {
         Value::Map(map) => map.get(key).ok_or_else(|| repr_str(key)),
         Value::List(_) => Err("list indices must be integers or slices, not str".to_owned()),
         Value::Text(_) => Err("string indices must be integers, not 'str'".to_owned()),
-        other => Err(format!("'{}' object is not subscriptable", py_type(other))),
+        Value::Null | Value::Bool(_) | Value::Float(_) | Value::Int(_) | Value::Bytes(_) => {
+            Err(format!("'{}' object is not subscriptable", py_type(value)))
+        }
     }
 }
 
@@ -403,7 +405,9 @@ fn pinned_of(manifest: &str) -> Result<Vec<(Value, Value)>, String> {
         Value::List(items) => items.iter().cloned().collect(),
         Value::Map(map) => map.iter().map(|(k, _)| json::text(k)).collect(),
         Value::Text(s) => s.chars().map(|c| json::text(c.encode_utf8(&mut [0; 4]))).collect(),
-        other => return Err(format!("'{}' object is not iterable", py_type(other))),
+        Value::Null | Value::Bool(_) | Value::Float(_) | Value::Int(_) | Value::Bytes(_) => {
+            return Err(format!("'{}' object is not iterable", py_type(packages)));
+        }
     };
     let mut pinned: Vec<(Value, Value)> = Vec::new();
     for item in &items {
@@ -632,12 +636,9 @@ fn axiom_problems(theorems: &[&Theorem], said: &Said, allowed: &[String]) -> Vec
 
 /// The last `n` characters of `text`, as Python's `text[-n:]`.
 fn tail(text: &str, n: usize) -> &str {
-    let count = text.chars().count();
-    if count <= n {
-        return text;
-    }
-    let skip = text.char_indices().nth(count - n).map_or(text.len(), |(at, _)| at);
-    &text[skip..]
+    let Some(last) = n.checked_sub(1) else { return "" };
+    let Some((start, _)) = text.char_indices().nth_back(last) else { return text };
+    text.get(start..).unwrap_or_else(|| fail(SCRIPT, "invalid log tail boundary"))
 }
 
 fn lake_run(argv: &[String], cwd: &Path) -> (i32, String) {
@@ -859,7 +860,7 @@ fn repr_said(said: &Said) -> String {
         .iter()
         .map(|(name, axioms)| {
             let inner: Vec<String> = axioms.iter().map(|a| repr_str(a)).collect();
-            let tuple = if inner.len() == 1 { format!("({},)", inner[0]) } else { format!("({})", inner.join(", ")) };
+            let tuple = if let [one] = inner.as_slice() { format!("({one},)") } else { format!("({})", inner.join(", ")) };
             format!("{}: {tuple}", repr_str(name))
         })
         .collect();
@@ -963,12 +964,13 @@ fn selftest(p: &Patterns) {
     let sorried = axioms_said(p, "'Blaze.Mir.run_mono' depends on axioms: [sorryAx]\n");
     let wrong = axiom_problems(&refs, &sorried, &listed.axioms);
     expect(
-        wrong.len() == 2 && wrong[0].contains("`sorryAx`") && wrong[1].contains("printed no axioms"),
+        matches!(wrong.as_slice(), [first, second] if first.contains("`sorryAx`") && second.contains("printed no axioms")),
         &format!("a sorry and a missing theorem: {}", repr_strs(&wrong)),
     );
+    let [run_mono, _] = &theorems;
     let native = axioms_said(p, "'Blaze.Mir.run_mono' depends on axioms: [propext, Lean.ofReduceBool]\n");
     expect(
-        axiom_problems(&refs[..1], &native, &listed.axioms).first().is_some_and(|w| w.contains("`Lean.ofReduceBool`")),
+        axiom_problems(&[run_mono], &native, &listed.axioms).first().is_some_and(|w| w.contains("`Lean.ofReduceBool`")),
         "native evaluation is refused",
     );
     let shown = table(&listed, &said);
@@ -976,7 +978,7 @@ fn selftest(p: &Patterns) {
 
     let both = list_problems(p, &listed);
     expect(both.is_empty(), &repr_strs(&both));
-    let twice = Listed { axioms: axioms_allowed.clone(), theorems: vec![theorems[0].clone(), theorems[0].clone()], allow: Vec::new() };
+    let twice = Listed { axioms: axioms_allowed.clone(), theorems: vec![run_mono.clone(), run_mono.clone()], allow: Vec::new() };
     expect(list_problems(p, &twice).iter().any(|w| w.contains("listed twice")), "a theorem listed twice");
     let bare = Listed { axioms: Vec::new(), theorems: theorems.to_vec(), allow: Vec::new() };
     expect(list_problems(p, &bare).iter().any(|w| w.contains("`axioms` is empty")), "no allowed axioms is a problem");
@@ -1005,7 +1007,7 @@ fn selftest(p: &Patterns) {
     expect(text.contains("2 theorems: 2 in `lean`, 0 in `lean/analysis`.") && text.contains("-- not found in its module"), &text);
     let given = input::parse::<Args>(r#"{"command": "check", "packages": ["core"]}"#, SCRIPT);
     let packages: Vec<String> = given.packages.iter().map(|it| repr_str(it)).collect();
-    let tuple = if packages.len() == 1 { format!("({},)", packages[0]) } else { format!("({})", packages.join(", ")) };
+    let tuple = if let [one] = packages.as_slice() { format!("({one},)") } else { format!("({})", packages.join(", ")) };
     expect(
         given.root == "." && given.lake.is_empty() && given.packages == ["core"],
         &format!(

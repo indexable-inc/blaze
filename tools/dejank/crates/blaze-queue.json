@@ -73,6 +73,17 @@
         "crates/blaze-queue/src/lib.rs",
         "crates/blaze-queue/src/seg.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Bound ring and segment cleanup by the live slots.",
+      "mechanism": "Iterate the split ring in head order and limit each segment traversal to its initialized range. Advance before invoking a destructor so cleanup can resume during unwinding.",
+      "files": [
+        "crates/blaze-queue/src/array.rs",
+        "crates/blaze-queue/src/seg.rs"
+      ]
     }
   ],
   "open": [],
@@ -87,6 +98,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 atomic ordering, ABA/rollover safety, segment reclamation, and Stage-0 compatibility; clean.",
     "H241 matched blaze-own allocation and plant APIs, blaze-spin waits and blaze-check atomics, cells and threads.",
-    "H278 source review, 5 files. Allocation, spin waits and model atomics match. No Stage-0 changes needed."
+    "H278 source review, 5 files. Allocation, spin waits and model atomics match. No Stage-0 changes needed.",
+    "H317 source-only sign-off for all six safe-by-default rules in production code. Remaining allocation and capacity guards protect the queue contracts."
   ]
 }

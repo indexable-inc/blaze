@@ -71,7 +71,7 @@ pub unsafe trait RadixKey: Copy {
     #[inline(always)]
     fn byte(&self, at: usize) -> u8 {
         if at < Self::BYTES && at < 16 {
-            (self.image() >> (8 * at)) as u8
+            self.image().to_le_bytes()[at]
         } else {
             0
         }
@@ -214,6 +214,7 @@ unsafe impl<T: RadixKey, const N: usize> RadixKey for [T; N] {
         if T::BYTES == 0 || at >= Self::BYTES {
             return 0;
         }
+        // With a nonzero width, at < N * T::BYTES implies at / T::BYTES < N.
         self[N - 1 - at / T::BYTES].byte(at % T::BYTES)
     }
 

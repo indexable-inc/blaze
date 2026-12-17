@@ -377,12 +377,10 @@ fn main_with(it: &Args) {
             let worker = std::thread::Builder::new().spawn_scoped(scope, || {
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= rows.len() {
-                        break;
-                    }
-                    let row = &rows[idx];
+                    let Some(row) = rows.get(idx) else { break };
+                    let command = commands.get(idx).unwrap_or_else(|| fail(SCRIPT, "missing gate command"));
                     let start = Instant::now();
-                    let ran = run_within(&["bash", "-euo", "pipefail", "-c", &commands[idx]], &root, Duration::from_secs(row.seconds));
+                    let ran = run_within(&["bash", "-euo", "pipefail", "-c", command], &root, Duration::from_secs(row.seconds));
                     let took = start.elapsed().as_secs_f64();
                     let why = match ran {
                         Ok(Some(ran)) if ran.status == 0 => None,
@@ -392,13 +390,13 @@ fn main_with(it: &Args) {
                     };
                     {
                         let mut guard = state.lock().unwrap_or_else(|e| fail(SCRIPT, &format!("gate results: {e}")));
-                        guard.1[idx] = Some(Outcome { took, why });
-                        while guard.0 < rows.len() {
+                        let slot = guard.1.get_mut(idx).unwrap_or_else(|| fail(SCRIPT, "missing gate result slot"));
+                        *slot = Some(Outcome { took, why });
+                        while let Some(r) = rows.get(guard.0) {
                             let cur = guard.0;
-                            let Some(done) = guard.1[cur].as_ref() else {
+                            let Some(done) = guard.1.get(cur).and_then(Option::as_ref) else {
                                 break;
                             };
-                            let r = &rows[cur];
                             match &done.why {
                                 None => println!("ok    {:<28} {:6.1} s", r.name, done.took),
                                 Some((what, output)) => {
@@ -443,7 +441,8 @@ fn selftest() {
     // The list: a row of each kind, and each refusal.
     let list = "# a comment\n\nrustc sites | 300 | - | \"$BLAZE_SCRIPTS/rustcsites\"\nstops | 300 | base | \"$BLAZE_SCRIPTS/stops\" '{\"command\": \"check\"}'\n";
     let rows = parse_list(list).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    expect(rows.len() == 2 && rows[1].base && rows[1].line == 4 && rows[0].seconds == 300, "two rows read, with their lines");
+    let [first, second] = rows.as_slice() else { fail(SCRIPT, "expected two gate rows") };
+    expect(second.base && second.line == 4 && first.seconds == 300, "two rows read, with their lines");
     expect(matches!(parse_list("a | 1 | -\n"), Err(GateError::Row { line: 1, .. })), "three columns are refused");
     expect(matches!(parse_list("a | 0 | - | x\n"), Err(GateError::Row { .. })), "no timeout is refused");
     expect(matches!(parse_list("a | 3601 | - | x\n"), Err(GateError::Row { .. })), "a timeout past an hour is refused");
@@ -452,10 +451,10 @@ fn selftest() {
     expect(matches!(parse_list("a | 1 | - | x\na | 1 | - | y\n"), Err(GateError::TwoRows { line: 2, .. })), "two rows of one name are refused");
     expect(parse_list("# only\n") == Err(GateError::Empty), "an empty list is refused");
     // A command as run: the base in the JSON, the directory quoted.
-    let run = command_of(&rows[1], "/t/it's", Some("abc1234")).unwrap_or_default();
+    let run = command_of(second, "/t/it's", Some("abc1234")).unwrap_or_default();
     expect(run == "BLAZE_SCRIPTS='/t/it'\\''s'; export BLAZE_SCRIPTS; \"$BLAZE_SCRIPTS/stops\" '{\"command\": \"check\", \"base\": \"abc1234\"}'", "the base is added and the directory quoted");
-    expect(command_of(&rows[0], "d", Some("abc1234")).is_ok_and(|it| it.ends_with("\"$BLAZE_SCRIPTS/rustcsites\"")), "a row of no base takes none");
-    expect(matches!(command_of(&rows[1], "d", Some("main; rm -rf /")), Err(GateError::Base { .. })), "a base that is no hex name is refused");
+    expect(command_of(first, "d", Some("abc1234")).is_ok_and(|it| it.ends_with("\"$BLAZE_SCRIPTS/rustcsites\"")), "a row of no base takes none");
+    expect(matches!(command_of(second, "d", Some("main; rm -rf /")), Err(GateError::Base { .. })), "a base that is no hex name is refused");
     // The workflow: the `ci` job's one gate step plus non-check setup steps hold; any unlisted check is refused.
     let flow = "jobs:\n  ci:\n    name: ci\n    steps:\n      - uses: actions/checkout@v7\n      - name: scope\n        run: echo ok\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n";
     expect(check_workflow(flow).is_ok(), "the gate step, uses steps, and setup steps hold");

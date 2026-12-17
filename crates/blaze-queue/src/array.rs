@@ -358,11 +358,14 @@ impl<T, A: Allocator> Drop for ArrayQueue<T, A> {
         }
         let head = self.head.index.load(Ordering::Relaxed);
         let first = head & (self.one_lap - 1);
-        let mut remaining = 0..self.len();
+        let live = self.len();
+        // The head advances only to the next slot or back to zero at cap.
+        // Thus first < cap == buffer.len(), including on counter rollover.
+        let (before, after) = self.buffer.split_at_mut(first);
+        let mut remaining = after.iter_mut().chain(before.iter_mut()).take(live);
         crate::drain_on_unwind(|| {
-            for at in remaining.by_ref() {
-                let index = if first + at < self.cap { first + at } else { first + at - self.cap };
-                let value = self.buffer[index].value.get_mut();
+            for slot in remaining.by_ref() {
+                let value = slot.value.get_mut();
                 sync::read(value);
                 // SAFETY: The ring is exclusive and each live slot occurs once. The iterator
                 // advances before drop, so a panic cannot revisit this slot.

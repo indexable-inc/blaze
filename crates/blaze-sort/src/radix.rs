@@ -38,11 +38,16 @@ macro_rules! word {
             const ONES: $t = <$t>::MAX;
             #[inline(always)]
             fn of(image: u128) -> $t {
+                // Dispatch selects a word at least as wide as the entire RadixKey image.
                 image as $t
             }
             #[inline(always)]
             fn digit(self, at: usize) -> usize {
-                usize::from((self >> (8 * at)) as u8)
+                // Zero-extend beyond the word, as RadixKey::byte does.
+                match self.to_le_bytes().get(at) {
+                    Some(&byte) => usize::from(byte),
+                    None => 0,
+                }
             }
         }
     )*};
@@ -65,6 +70,7 @@ pub(crate) struct Digits {
 
 impl Digits {
     pub(crate) fn as_slice(&self) -> &[u8] {
+        // varying appends at most once per byte of a word (at most 16).
         &self.at[..self.len]
     }
 }
@@ -83,9 +89,10 @@ pub(crate) fn varying<E, W: Word>(v: &[E], key: impl Fn(&E) -> W) -> Digits {
     }
     let differ = or ^ and;
     let mut digits = Digits { at: [0; 16], len: 0 };
-    for at in 0..W::BYTES {
-        if differ.digit(at) != 0 {
-            digits.at[digits.len] = at as u8;
+    // The supported words have 4, 8 or 16 bytes. Before each append len <= at.
+    for at in (0u8..16).take(W::BYTES) {
+        if differ.digit(usize::from(at)) != 0 {
+            digits.at[digits.len] = at;
             digits.len += 1;
         }
     }
@@ -112,8 +119,9 @@ pub(crate) enum Run {
 #[inline]
 pub(crate) fn run<E, W: Word>(v: &[E], key: impl Fn(&E) -> W) -> Run {
     let (mut up, mut down) = (true, true);
-    let mut last = key(&v[0]);
-    for e in &v[1..] {
+    let Some((first, rest)) = v.split_first() else { return Run::Ascending };
+    let mut last = key(first);
+    for e in rest {
         let k = key(e);
         up &= last <= k;
         down &= last >= k;
@@ -128,6 +136,7 @@ pub(crate) fn run<E, W: Word>(v: &[E], key: impl Fn(&E) -> W) -> Run {
 /// Insertion sort by `key`, for a few keys: stable, no allocation, moves by copy.
 #[inline]
 pub(crate) fn insertion<E: Copy, W: Word>(v: &mut [E], key: impl Fn(&E) -> W) {
+    // j only decreases from i while positive, so j..i and its shifted copy fit.
     for i in 1..v.len() {
         let x = v[i];
         let k = key(&x);
@@ -349,6 +358,8 @@ fn partition<T: Copy, W: Word>(
         for (end, (&head, &count)) in ends.iter_mut().zip(heads.iter().zip(&counts)) {
             *end = head + count;
         }
+        // Every digit is a byte. The prefix sums end at n, and a displaced
+        // key for d means at least one slot remains in that digit's run.
         for b in 0..256 {
             while heads[b] < ends[b] {
                 // Keep the displaced element in the slice across key calls,
@@ -377,6 +388,10 @@ pub(crate) fn msd<T: Copy, W: Word, const LEVELS: usize>(
 ) {
     let mut msb = [0u8; 16];
     let levels = digits.len();
+    if levels == 0 {
+        return;
+    }
+    assert!(levels <= msb.len() && levels <= LEVELS, "radix digits exceed MSD stack depth");
     for (to, &at) in msb.iter_mut().zip(digits.iter().rev()) {
         *to = at;
     }
@@ -393,6 +408,8 @@ pub(crate) fn msd<T: Copy, W: Word, const LEVELS: usize>(
             depth -= 1;
             continue;
         }
+        // next starts at zero and is popped at 256. Partition ends are monotone
+        // and bounded by the parent range, so both offsets lie inside v.
         let b = top.next;
         top.next += 1;
         let lo = top.start + if b == 0 { 0 } else { top.ends[b - 1] };

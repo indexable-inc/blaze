@@ -504,7 +504,8 @@ fn selftest() {
     let changed = Base { name: "base".to_owned(), consts: was, rows: Some(rows.clone()) };
     let said = problems(&head, &rows, Some(&changed));
     expect(
-        said.len() == 1 && said[0].contains("MAGIC changed from `*b\"BLZD1\"` to `*b\"BLZD2\"`") && said[0].contains("persisted-state-round-trips"),
+        matches!(said.as_slice(), [msg] if msg.contains("MAGIC changed from `*b\"BLZD1\"` to `*b\"BLZD2\"`")
+            && msg.contains("persisted-state-round-trips")),
         &format!("a changed magic with no previous-layout test is refused, naming both values: {said:?}"),
     );
     // A changed constant whose row names its test holds; one not persisted holds.
@@ -517,7 +518,7 @@ fn selftest() {
     let mut dodged = rows.clone();
     dodged.insert(key("crates/a/src/disk.rs", "LAYOUT"), Verdict::NotPersisted("said so".to_owned()));
     let said = problems(&head, &dodged, Some(&tested));
-    expect(said.len() == 1 && said[0].contains("turned `not persisted`"), &format!("a row turned not persisted to pass: {said:?}"));
+    expect(matches!(said.as_slice(), [msg] if msg.contains("turned `not persisted`")), &format!("a row turned not persisted to pass: {said:?}"));
     // Planted: a constant with no row, a row with no constant, a test the crate lacks, a test
     // whose name says nothing of a layout.
     let mut missing = rows.clone();
@@ -535,7 +536,7 @@ fn selftest() {
     let mut vague = rows.clone();
     vague.insert(key("crates/a/src/disk.rs", "LAYOUT"), Verdict::Test("it_round_trips".to_owned()));
     let said = problems(&head, &vague, None);
-    expect(said.len() == 1 && said[0].contains("says no earlier layout"), &format!("a test that is not of a previous layout: {said:?}"));
+    expect(matches!(said.as_slice(), [msg] if msg.contains("says no earlier layout")), &format!("a test that is not of a previous layout: {said:?}"));
     expect(
         parse_rows("a\tB\n").is_err() && parse_rows("a\tB\tmaybe\n").is_err() && parse_rows("a\tB\tnot persisted\n").is_err()
             && parse_rows("a\tB\ttest \n").is_err() && parse_rows("a\tB\tnone\na\tB\tnone\n").is_err(),

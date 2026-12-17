@@ -28,13 +28,13 @@ enum ENode {
     Lit(u64),
     AllOnes,
     ConstFold(ConstFoldOp, u8, u8),
-    Op(SliceOp, Vec<u32>),
+    Op(SliceOp, Vec<usize>),
 }
 
 struct MiniEGraph {
-    parent: Vec<u32>,
+    parent: Vec<usize>,
     classes: Vec<Vec<ENode>>,
-    hashcons: BTreeMap<ENode, u32>,
+    hashcons: BTreeMap<ENode, usize>,
     node_count: usize,
     max_nodes: usize,
 }
@@ -50,38 +50,41 @@ impl MiniEGraph {
         }
     }
 
-    fn find(&mut self, mut x: u32) -> u32 {
-        while self.parent[x as usize] != x {
-            let p = self.parent[x as usize];
-            self.parent[x as usize] = self.parent[p as usize];
-            x = self.parent[x as usize];
+    fn find(&mut self, mut x: usize) -> Option<usize> {
+        loop {
+            let p = *self.parent.get(x)?;
+            if p == x {
+                return Some(x);
+            }
+            let grandparent = *self.parent.get(p)?;
+            *self.parent.get_mut(x)? = grandparent;
+            x = grandparent;
         }
-        x
     }
 
-    fn canonicalize_node(&mut self, node: ENode) -> ENode {
+    fn canonicalize_node(&mut self, node: ENode) -> Option<ENode> {
         match node {
             ENode::Op(op, args) => {
-                let mut cargs: Vec<u32> = args.into_iter().map(|a| self.find(a)).collect();
-                if op.is_commutative() && cargs.len() == 2 && cargs[0] > cargs[1] {
-                    cargs.swap(0, 1);
+                let mut cargs: Vec<usize> = args.into_iter().map(|a| self.find(a)).collect::<Option<_>>()?;
+                if op.is_commutative() && cargs.len() == 2 {
+                    cargs.sort_unstable();
                 }
-                ENode::Op(op, cargs)
+                Some(ENode::Op(op, cargs))
             }
             ENode::Var(_) | ENode::ConstSlot(_) | ENode::Lit(_) | ENode::AllOnes
-            | ENode::ConstFold(..) => node,
+            | ENode::ConstFold(..) => Some(node),
         }
     }
 
-    fn add(&mut self, node: ENode) -> Option<u32> {
-        let canon = self.canonicalize_node(node);
+    fn add(&mut self, node: ENode) -> Option<usize> {
+        let canon = self.canonicalize_node(node)?;
         if let Some(&id) = self.hashcons.get(&canon) {
-            return Some(self.find(id));
+            return self.find(id);
         }
         if self.node_count >= self.max_nodes {
             return None;
         }
-        let id = self.parent.len() as u32;
+        let id = self.parent.len();
         self.parent.push(id);
         self.classes.push(vec![canon.clone()]);
         self.hashcons.insert(canon, id);
@@ -89,52 +92,54 @@ impl MiniEGraph {
         Some(id)
     }
 
-    fn union(&mut self, a: u32, b: u32) -> bool {
-        let ra = self.find(a);
-        let rb = self.find(b);
+    fn union(&mut self, a: usize, b: usize) -> Option<bool> {
+        let ra = self.find(a)?;
+        let rb = self.find(b)?;
         if ra == rb {
-            return false;
+            return Some(false);
         }
         let (keep, merge) = if ra < rb { (ra, rb) } else { (rb, ra) };
-        self.parent[merge as usize] = keep;
-        let moved = std::mem::take(&mut self.classes[merge as usize]);
+        *self.parent.get_mut(merge)? = keep;
+        let moved = std::mem::take(self.classes.get_mut(merge)?);
+        let kept = self.classes.get_mut(keep)?;
         for n in moved {
-            if !self.classes[keep as usize].contains(&n) {
-                self.classes[keep as usize].push(n);
+            if !kept.contains(&n) {
+                kept.push(n);
             }
         }
-        true
+        Some(true)
     }
 
-    fn rebuild(&mut self) {
+    fn rebuild(&mut self) -> Option<()> {
         let mut pairs = Vec::new();
         let mut new_hc = BTreeMap::new();
         for c_idx in 0..self.classes.len() {
-            if self.find(c_idx as u32) != c_idx as u32 {
+            if self.find(c_idx)? != c_idx {
                 continue;
             }
-            let nodes = std::mem::take(&mut self.classes[c_idx]);
-            let mut deduped = Vec::with_capacity(nodes.len());
+            let nodes = std::mem::take(self.classes.get_mut(c_idx)?);
+            let mut deduped = Vec::new();
             for n in nodes {
-                let cn = self.canonicalize_node(n);
+                let cn = self.canonicalize_node(n)?;
                 if let Some(&prev) = new_hc.get(&cn) {
-                    pairs.push((prev, c_idx as u32));
+                    pairs.push((prev, c_idx));
                 } else {
-                    new_hc.insert(cn.clone(), c_idx as u32);
+                    new_hc.insert(cn.clone(), c_idx);
                 }
                 if !deduped.contains(&cn) {
                     deduped.push(cn);
                 }
             }
-            self.classes[c_idx] = deduped;
+            *self.classes.get_mut(c_idx)? = deduped;
         }
         self.hashcons = new_hc;
         for (a, b) in pairs {
-            self.union(a, b);
+            self.union(a, b)?;
         }
+        Some(())
     }
 
-    fn add_pat(&mut self, pat: &PatExpr) -> Option<u32> {
+    fn add_pat(&mut self, pat: &PatExpr) -> Option<usize> {
         match pat {
             PatExpr::Var(v) => self.add(ENode::Var(*v)),
             PatExpr::Const { slot, .. } => self.add(ENode::ConstSlot(*slot)),
@@ -144,7 +149,7 @@ impl MiniEGraph {
                 self.add(ENode::ConstFold(*op, *lhs_slot, *rhs_slot))
             }
             PatExpr::Op { op, args } => {
-                let mut ids = Vec::with_capacity(args.len());
+                let mut ids = Vec::new();
                 for a in args {
                     ids.push(self.add_pat(a)?);
                 }
@@ -157,67 +162,74 @@ impl MiniEGraph {
     fn match_pat(
         &mut self,
         pat: &PatExpr,
-        class_id: u32,
-        var_binds: &mut [Option<u32>; 8],
-        const_binds: &mut [Option<u32>; 8],
-        out: &mut Vec<([Option<u32>; 8], [Option<u32>; 8])>,
+        class_id: usize,
+        var_binds: &mut [Option<usize>; 8],
+        const_binds: &mut [Option<usize>; 8],
+        out: &mut Vec<([Option<usize>; 8], [Option<usize>; 8])>,
     ) {
         if out.len() >= 16 {
             return;
         }
-        let cid = self.find(class_id);
+        let Some(cid) = self.find(class_id) else { return };
+        let Some(class) = self.classes.get(cid) else { return };
         match pat {
             PatExpr::Var(v) => {
                 let slot = usize::from(*v);
-                if let Some(prev) = var_binds[slot] {
-                    if self.find(prev) == cid {
+                let mut vb = *var_binds;
+                let Some(binding) = vb.get_mut(slot) else { return };
+                if let Some(prev) = *binding {
+                    if self.find(prev) == Some(cid) {
                         out.push((*var_binds, *const_binds));
                     }
                 } else {
-                    let mut vb = *var_binds;
-                    vb[slot] = Some(cid);
+                    *binding = Some(cid);
                     out.push((vb, *const_binds));
                 }
             }
             PatExpr::Const { slot, .. } => {
                 let s = usize::from(*slot);
-                let is_const_class = self.classes[cid as usize].iter().any(|n| {
+                let is_const_class = class.iter().any(|n| {
                     matches!(n, ENode::ConstSlot(_) | ENode::Lit(_) | ENode::AllOnes | ENode::ConstFold(..))
                 });
                 if !is_const_class {
                     return;
                 }
-                if let Some(prev) = const_binds[s] {
-                    if self.find(prev) == cid {
+                let mut cb = *const_binds;
+                let Some(binding) = cb.get_mut(s) else { return };
+                if let Some(prev) = *binding {
+                    if self.find(prev) == Some(cid) {
                         out.push((*var_binds, *const_binds));
                     }
                 } else {
-                    let mut cb = *const_binds;
-                    cb[s] = Some(cid);
+                    *binding = Some(cid);
                     out.push((*var_binds, cb));
                 }
             }
             PatExpr::Lit(v) => {
-                if self.classes[cid as usize].iter().any(|n| n == &ENode::Lit(*v)) {
+                if class.iter().any(|n| n == &ENode::Lit(*v)) {
                     out.push((*var_binds, *const_binds));
                 }
             }
             PatExpr::LitAllOnes => {
-                if self.classes[cid as usize].iter().any(|n| n == &ENode::AllOnes) {
+                if class.iter().any(|n| n == &ENode::AllOnes) {
                     out.push((*var_binds, *const_binds));
                 }
             }
             PatExpr::ConstFold { .. } => {}
             PatExpr::Op { op, args } => {
-                let nodes = self.classes[cid as usize].clone();
+                let nodes = class.clone();
                 for node in nodes {
                     if let ENode::Op(nop, nargs) = node {
                         if nop != *op || nargs.len() != args.len() {
                             continue;
                         }
                         let mut orders = vec![nargs.clone()];
-                        if op.is_commutative() && nargs.len() == 2 && nargs[0] != nargs[1] {
-                            orders.push(vec![nargs[1], nargs[0]]);
+                        if op.is_commutative() {
+                            if let [a, b] = nargs.as_slice() {
+                                if a != b {
+                                    orders.push(vec![*b, *a]);
+                                }
+                            }
                         }
                         for ord in orders {
                             let mut states = vec![(*var_binds, *const_binds)];
@@ -246,48 +258,50 @@ impl MiniEGraph {
     fn instantiate_pat(
         &mut self,
         pat: &PatExpr,
-        vb: &[Option<u32>; 8],
-        cb: &[Option<u32>; 8],
-    ) -> Option<u32> {
+        vb: &[Option<usize>; 8],
+        cb: &[Option<usize>; 8],
+    ) -> Option<usize> {
         match pat {
-            PatExpr::Var(v) => vb[usize::from(*v)].map(|c| self.find(c)),
-            PatExpr::Const { slot, .. } => cb[usize::from(*slot)].map(|c| self.find(c)),
+            PatExpr::Var(v) => self.find((*vb.get(usize::from(*v))?)?),
+            PatExpr::Const { slot, .. } => self.find((*cb.get(usize::from(*slot))?)?),
             PatExpr::Lit(v) => self.add(ENode::Lit(*v)),
             PatExpr::LitAllOnes => self.add(ENode::AllOnes),
             PatExpr::ConstFold { op, lhs_slot, rhs_slot } => {
                 // Resolve actual bound e-classes (never leak the rule's local slot index!).
-                let la = cb[usize::from(*lhs_slot)].map(|c| self.find(c))?;
-                let lit_a = self.classes[la as usize].iter().find_map(|n| {
+                let la = self.find((*cb.get(usize::from(*lhs_slot))?)?)?;
+                let lit_a = self.classes.get(la)?.iter().find_map(|n| {
                     if let ENode::Lit(v) = *n { Some(u128::from(v)) } else { None }
                 });
                 if op.is_unary() {
                     if let Some(va) = lit_a {
                         let folded = op.eval(va, 0, 64);
-                        return self.add(ENode::Lit(folded as u64));
+                        let Ok(literal) = u64::try_from(folded) else { return None };
+                        return self.add(ENode::Lit(literal));
                     }
-                    let slot_a = self.classes[la as usize].iter().find_map(|n| {
+                    let slot_a = self.classes.get(la)?.iter().find_map(|n| {
                         if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                     })?;
                     return self.add(ENode::ConstFold(*op, slot_a, 0));
                 }
-                let lb = cb[usize::from(*rhs_slot)].map(|c| self.find(c))?;
-                let lit_b = self.classes[lb as usize].iter().find_map(|n| {
+                let lb = self.find((*cb.get(usize::from(*rhs_slot))?)?)?;
+                let lit_b = self.classes.get(lb)?.iter().find_map(|n| {
                     if let ENode::Lit(v) = *n { Some(u128::from(v)) } else { None }
                 });
                 if let (Some(va), Some(vb_val)) = (lit_a, lit_b) {
                     let folded = op.eval(va, vb_val, 64);
-                    return self.add(ENode::Lit(folded as u64));
+                    let Ok(literal) = u64::try_from(folded) else { return None };
+                    return self.add(ENode::Lit(literal));
                 }
-                let slot_a = self.classes[la as usize].iter().find_map(|n| {
+                let slot_a = self.classes.get(la)?.iter().find_map(|n| {
                     if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                 })?;
-                let slot_b = self.classes[lb as usize].iter().find_map(|n| {
+                let slot_b = self.classes.get(lb)?.iter().find_map(|n| {
                     if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                 })?;
                 self.add(ENode::ConstFold(*op, slot_a, slot_b))
             }
             PatExpr::Op { op, args } => {
-                let mut ids = Vec::with_capacity(args.len());
+                let mut ids = Vec::new();
                 for a in args {
                     ids.push(self.instantiate_pat(a, vb, cb)?);
                 }
@@ -298,25 +312,25 @@ impl MiniEGraph {
 
     /// Applies Blaze's built-in LIR algebraic rules (so we never duplicate built-ins
     /// in `rules.blzrules`!).
-    fn apply_builtin_lir_rules(&mut self) -> bool {
+    fn apply_builtin_lir_rules(&mut self) -> Option<bool> {
         let mut changed = false;
         let n_classes = self.classes.len();
-        let mut unions: Vec<(u32, u32)> = Vec::new();
+        let mut unions: Vec<(usize, usize)> = Vec::new();
         for c in 0..n_classes {
-            if self.find(c as u32) != c as u32 {
+            if self.find(c)? != c {
                 continue;
             }
-            let nodes = self.classes[c].clone();
+            let nodes = self.classes.get(c)?.clone();
             for node in nodes {
                 if let ENode::Op(op, args) = node {
-                    if args.len() == 2 {
-                        let a = self.find(args[0]);
-                        let b = self.find(args[1]);
-                        let is_lit = |eg: &MiniEGraph, id: u32, v: u64| {
-                            eg.classes[id as usize].iter().any(|n| n == &ENode::Lit(v))
+                    if let &[left, right] = args.as_slice() {
+                        let a = self.find(left)?;
+                        let b = self.find(right)?;
+                        let is_lit = |eg: &MiniEGraph, id: usize, v: u64| {
+                            eg.classes.get(id).is_some_and(|nodes| nodes.contains(&ENode::Lit(v)))
                         };
-                        let is_allones = |eg: &MiniEGraph, id: u32| {
-                            eg.classes[id as usize].iter().any(|n| n == &ENode::AllOnes)
+                        let is_allones = |eg: &MiniEGraph, id: usize| {
+                            eg.classes.get(id).is_some_and(|nodes| nodes.contains(&ENode::AllOnes))
                         };
                         // `x op 0` / `x op 1` / `x op -1`
                         if is_lit(self, b, 0) {
@@ -327,10 +341,10 @@ impl MiniEGraph {
                                 | SliceOp::Xor
                                 | SliceOp::Shl
                                 | SliceOp::Lshr
-                                | SliceOp::Ashr => unions.push((c as u32, a)),
+                                | SliceOp::Ashr => unions.push((c, a)),
                                 SliceOp::Mul | SliceOp::And => {
                                     if let Some(z) = self.add(ENode::Lit(0)) {
-                                        unions.push((c as u32, z));
+                                        unions.push((c, z));
                                     }
                                 }
                                 SliceOp::Udiv | SliceOp::Sdiv | SliceOp::Urem | SliceOp::Srem
@@ -342,19 +356,19 @@ impl MiniEGraph {
                         }
                         if is_lit(self, b, 1) {
                             if matches!(op, SliceOp::Mul | SliceOp::Udiv) {
-                                unions.push((c as u32, a));
+                                unions.push((c, a));
                             } else if op == SliceOp::Urem {
                                 if let Some(z) = self.add(ENode::Lit(0)) {
-                                    unions.push((c as u32, z));
+                                    unions.push((c, z));
                                 }
                             }
                         }
                         if is_allones(self, b) {
                             if op == SliceOp::And {
-                                unions.push((c as u32, a));
+                                unions.push((c, a));
                             } else if op == SliceOp::Or {
                                 if let Some(ao) = self.add(ENode::AllOnes) {
-                                    unions.push((c as u32, ao));
+                                    unions.push((c, ao));
                                 }
                             }
                         }
@@ -363,7 +377,7 @@ impl MiniEGraph {
                             match op {
                                 SliceOp::Sub | SliceOp::Xor => {
                                     if let Some(z) = self.add(ENode::Lit(0)) {
-                                        unions.push((c as u32, z));
+                                        unions.push((c, z));
                                     }
                                 }
                                 SliceOp::And
@@ -371,7 +385,7 @@ impl MiniEGraph {
                                 | SliceOp::Umin
                                 | SliceOp::Umax
                                 | SliceOp::Smin
-                                | SliceOp::Smax => unions.push((c as u32, a)),
+                                | SliceOp::Smax => unions.push((c, a)),
                                 SliceOp::Add | SliceOp::Mul | SliceOp::Udiv | SliceOp::Sdiv
                                 | SliceOp::Urem | SliceOp::Srem | SliceOp::Shl | SliceOp::Lshr
                                 | SliceOp::Ashr | SliceOp::Rotl | SliceOp::Rotr | SliceOp::Neg
@@ -395,23 +409,26 @@ impl MiniEGraph {
                             | SliceOp::Bitrev | SliceOp::Select => None,
                         };
                         if let Some(fop) = fold {
-                            let c2_slot = self.classes[b as usize].iter().find_map(|n| {
+                            let c2_slot = self.classes.get(b)?.iter().find_map(|n| {
                                 if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                             });
                             if let Some(s2) = c2_slot {
-                                let inner_nodes = self.classes[a as usize].clone();
+                                let inner_nodes = self.classes.get(a)?.clone();
                                 for inner in inner_nodes {
                                     if let ENode::Op(iop, iargs) = inner {
-                                        if iop == op && iargs.len() == 2 {
-                                            let ix = self.find(iargs[0]);
-                                            let ic = self.find(iargs[1]);
-                                            let c1_slot = self.classes[ic as usize].iter().find_map(|n| {
+                                        if iop != op {
+                                            continue;
+                                        }
+                                        if let &[x, constant] = iargs.as_slice() {
+                                            let ix = self.find(x)?;
+                                            let ic = self.find(constant)?;
+                                            let c1_slot = self.classes.get(ic)?.iter().find_map(|n| {
                                                 if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                                             });
                                             if let Some(s1) = c1_slot {
                                                 if let Some(cf) = self.add(ENode::ConstFold(fop, s1, s2)) {
                                                     if let Some(rewritten) = self.add(ENode::Op(op, vec![ix, cf])) {
-                                                        unions.push((c as u32, rewritten));
+                                                        unions.push((c, rewritten));
                                                     }
                                                 }
                                             }
@@ -420,20 +437,20 @@ impl MiniEGraph {
                                 }
                             }
                         }
-                    } else if args.len() == 3 && op == SliceOp::Select {
-                        let t = self.find(args[1]);
-                        let f = self.find(args[2]);
-                        if t == f {
-                            unions.push((c as u32, t));
+                    } else if let &[_, then_id, else_id] = args.as_slice() {
+                        let t = self.find(then_id)?;
+                        let f = self.find(else_id)?;
+                        if op == SliceOp::Select && t == f {
+                            unions.push((c, t));
                         }
                     }
                 }
             }
         }
         for (a, b) in unions {
-            changed |= self.union(a, b);
+            changed |= self.union(a, b)?;
         }
-        changed
+        Some(changed)
     }
 }
 
@@ -451,14 +468,14 @@ pub(crate) fn is_redundant_under_egraph(
     let Some(rhs_id) = eg.add_pat(candidate_rhs) else {
         return false;
     };
-    if eg.find(lhs_id) == eg.find(rhs_id) {
+    if eg.find(lhs_id).is_some_and(|lhs| eg.find(rhs_id) == Some(lhs)) {
         return true;
     }
 
     for _round in 0..EGRAPH_PRUNE_ROUNDS {
-        let mut changed = eg.apply_builtin_lir_rules();
+        let Some(mut changed) = eg.apply_builtin_lir_rules() else { return false };
         let n_classes = eg.classes.len();
-        let mut pending: Vec<(u32, u32)> = Vec::new();
+        let mut pending: Vec<(usize, usize)> = Vec::new();
 
         for rule in existing_rules {
             // Soundness: never let a side-condition-guarded or const-predicate-guarded rule
@@ -467,25 +484,28 @@ pub(crate) fn is_redundant_under_egraph(
                 continue;
             }
             for cid in 0..n_classes {
-                if eg.find(cid as u32) != cid as u32 {
+                if eg.find(cid) != Some(cid) {
                     continue;
                 }
                 let mut vb = [None; 8];
                 let mut cb = [None; 8];
                 let mut matches = Vec::new();
-                eg.match_pat(&rule.lhs, cid as u32, &mut vb, &mut cb, &mut matches);
+                eg.match_pat(&rule.lhs, cid, &mut vb, &mut cb, &mut matches);
                 for (m_vb, m_cb) in matches {
                     if let Some(new_id) = eg.instantiate_pat(&rule.rhs, &m_vb, &m_cb) {
-                        pending.push((cid as u32, new_id));
+                        pending.push((cid, new_id));
                     }
                 }
             }
         }
         for (a, b) in pending {
-            changed |= eg.union(a, b);
+            let Some(merged) = eg.union(a, b) else { return false };
+            changed |= merged;
         }
-        eg.rebuild();
-        if eg.find(lhs_id) == eg.find(rhs_id) {
+        if eg.rebuild().is_none() {
+            return false;
+        }
+        if eg.find(lhs_id).is_some_and(|lhs| eg.find(rhs_id) == Some(lhs)) {
             return true;
         }
         if !changed {
@@ -493,7 +513,7 @@ pub(crate) fn is_redundant_under_egraph(
         }
     }
 
-    eg.find(lhs_id) == eg.find(rhs_id)
+    eg.find(lhs_id).is_some_and(|lhs| eg.find(rhs_id) == Some(lhs))
 }
 
 fn rule_has_unconstrained_consts(pat: &PatExpr) -> bool {
@@ -680,7 +700,7 @@ pub(crate) fn build_structural_proposals(
 }
 
 pub(crate) fn proposals_to_json(proposals: &[StructuralPassProposal]) -> Value {
-    let mut items = Vec::with_capacity(proposals.len());
+    let mut items = Vec::new();
     for p in proposals {
         let mut obj = json::map();
         obj.put("id", json::text(&p.id));

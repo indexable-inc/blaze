@@ -72,13 +72,13 @@ mod verify;
 const SCRIPT: &str = "superopt";
 const DEFAULT_RULES_PATH: &str = "crates/blaze-lir/src/simplify/rules/rules.blzrules";
 const DEFAULT_LEAN_PATH: &str = "lean/BlazeLir/BlazeAirRules.lean";
-const DEFAULT_FUEL: u64 = 2_000;
+const DEFAULT_FUEL: u32 = 2_000;
 const DEFAULT_SEED: u64 = 0xB1A2_E000_0000_0042;
-const DEFAULT_SAT_CONFLICTS: u64 = 4_096;
-const DEFAULT_SAT_PROPS: u64 = 250_000;
-const DEFAULT_SMT_RLIMIT: u64 = 500_000;
-const DEFAULT_MAX_HEARTBEATS: u64 = 200_000;
-const DEFAULT_MAX_FILES: usize = 256;
+const DEFAULT_SAT_CONFLICTS: u32 = 4_096;
+const DEFAULT_SAT_PROPS: u32 = 250_000;
+const DEFAULT_SMT_RLIMIT: u32 = 500_000;
+const DEFAULT_MAX_HEARTBEATS: u32 = 200_000;
+const DEFAULT_MAX_FILES: u16 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
@@ -135,13 +135,13 @@ impl Default for Args {
             pgo: None,
             seed_bank: false,
             target: ir::TargetIsa::Aarch64,
-            fuel: DEFAULT_FUEL,
+            fuel: u64::from(DEFAULT_FUEL),
             seed: DEFAULT_SEED,
-            sat_conflicts: DEFAULT_SAT_CONFLICTS,
-            sat_props: DEFAULT_SAT_PROPS,
+            sat_conflicts: u64::from(DEFAULT_SAT_CONFLICTS),
+            sat_props: u64::from(DEFAULT_SAT_PROPS),
             smt_cmd: None,
-            smt_rlimit: DEFAULT_SMT_RLIMIT,
-            max_heartbeats: DEFAULT_MAX_HEARTBEATS,
+            smt_rlimit: u64::from(DEFAULT_SMT_RLIMIT),
+            max_heartbeats: u64::from(DEFAULT_MAX_HEARTBEATS),
             rules_path: PathBuf::from(DEFAULT_RULES_PATH),
             lean_path: PathBuf::from(DEFAULT_LEAN_PATH),
             lean_out: None,
@@ -152,7 +152,7 @@ impl Default for Args {
             nnue_weights: None,
             epochs: 25,
             out: None,
-            max_files: DEFAULT_MAX_FILES,
+            max_files: usize::from(DEFAULT_MAX_FILES),
         }
     }
 }
@@ -195,23 +195,23 @@ impl Input for Args {
         let target_str = f.one_of("target", &["aarch64", "x86_64", "riscv64", "any"], Some("aarch64"))?;
         let target = ir::TargetIsa::parse(&target_str)
             .ok_or_else(|| InputError(format!("unknown target `{target_str}`")))?;
-        let fuel = u64::try_from(f.int("fuel", Some(DEFAULT_FUEL as i64))?)
+        let fuel = u64::try_from(f.int("fuel", Some(i64::from(DEFAULT_FUEL)))?)
             .map_err(|_| InputError("fuel must be non-negative".to_owned()))?;
         let seed = match f.get("seed") {
             Some(value) => value.as_u64().ok_or_else(|| InputError("seed must be a u64".to_owned()))?,
             None => DEFAULT_SEED,
         };
-        let sat_conflicts = u64::try_from(f.int("sat_conflicts", Some(DEFAULT_SAT_CONFLICTS as i64))?)
+        let sat_conflicts = u64::try_from(f.int("sat_conflicts", Some(i64::from(DEFAULT_SAT_CONFLICTS)))?)
             .map_err(|_| InputError("sat_conflicts must be non-negative".to_owned()))?;
-        let sat_props = u64::try_from(f.int("sat_props", Some(DEFAULT_SAT_PROPS as i64))?)
+        let sat_props = u64::try_from(f.int("sat_props", Some(i64::from(DEFAULT_SAT_PROPS)))?)
             .map_err(|_| InputError("sat_props must be non-negative".to_owned()))?;
-        let smt_rlimit = u64::try_from(f.int("smt_rlimit", Some(DEFAULT_SMT_RLIMIT as i64))?)
+        let smt_rlimit = u64::try_from(f.int("smt_rlimit", Some(i64::from(DEFAULT_SMT_RLIMIT)))?)
             .map_err(|_| InputError("smt_rlimit must be non-negative".to_owned()))?;
-        let max_heartbeats = u64::try_from(f.int("max_heartbeats", Some(DEFAULT_MAX_HEARTBEATS as i64))?)
+        let max_heartbeats = u64::try_from(f.int("max_heartbeats", Some(i64::from(DEFAULT_MAX_HEARTBEATS)))?)
             .map_err(|_| InputError("max_heartbeats must be non-negative".to_owned()))?;
         let epochs = usize::try_from(f.int("epochs", Some(25))?)
             .map_err(|_| InputError("epochs must be non-negative".to_owned()))?;
-        let max_files = usize::try_from(f.int("max_files", Some(DEFAULT_MAX_FILES as i64))?)
+        let max_files = usize::try_from(f.int("max_files", Some(i64::from(DEFAULT_MAX_FILES)))?)
             .map_err(|_| InputError("max_files must be non-negative".to_owned()))?;
 
         Ok(Self {
@@ -363,8 +363,8 @@ fn run_closed_loop<C: cost::CostModel>(
     let mut synthesized_count = 0usize;
     let work_dir = std::env::current_dir().map_err(|e| format!("resolve verification directory: {e}"))?;
 
-    for (idx, slice) in harvest.slices.iter().enumerate() {
-        let slice_seed = args.seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for (idx, slice) in (0u64..).zip(&harvest.slices) {
+        let slice_seed = args.seed ^ idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let sbudget = synth::SynthBudget::from_total_fuel(args.fuel, slice_seed);
         let Some(cand) = synth::synthesize_for_slice(slice, args.target, cost_model, sbudget) else {
             continue;
@@ -427,17 +427,17 @@ fn run_closed_loop<C: cost::CostModel>(
     root.put("cost_model", json::text(cost_model.name()));
     root.put("fuel", json::of(&args.fuel));
     root.put("seed", json::of(&args.seed));
-    root.put("harvested_unique_slices", json::of(&(harvest.slices.len() as i64)));
-    root.put("synthesized_candidates", json::of(&(synthesized_count as i64)));
-    root.put("shipped_zero_tcb_rules", json::of(&(admission.merged_rules.len() as i64)));
-    root.put("newly_admitted_zero_tcb", json::of(&(admission.newly_admitted_zero_tcb.len() as i64)));
+    root.put("harvested_unique_slices", json::of(&harvest.slices.len()));
+    root.put("synthesized_candidates", json::of(&synthesized_count));
+    root.put("shipped_zero_tcb_rules", json::of(&admission.merged_rules.len()));
+    root.put("newly_admitted_zero_tcb", json::of(&admission.newly_admitted_zero_tcb.len()));
     root.put(
         "pending_lean_certification",
-        json::of(&(admission.pending_lean_certification.len() as i64)),
+        json::of(&admission.pending_lean_certification.len()),
     );
-    root.put("pruned_redundant", json::of(&(admission.pruned_redundant.len() as i64)));
-    root.put("rejected_unsound", json::of(&(admission.rejected_unsound.len() as i64)));
-    root.put("unproven_candidates", json::of(&(admission.unproven_candidates.len() as i64)));
+    root.put("pruned_redundant", json::of(&admission.pruned_redundant.len()));
+    root.put("rejected_unsound", json::of(&admission.rejected_unsound.len()));
+    root.put("unproven_candidates", json::of(&admission.unproven_candidates.len()));
     root.put("structural_pass_proposals", admit::proposals_to_json(&proposals));
     let json_report = json::to_string_pretty(&Value::Map(root));
 
@@ -511,8 +511,8 @@ fn cmd_verify_table(args: &Args) -> Result<(), String> {
 
     let mut obj = json::map();
     obj.put("status", json::text("ok"));
-    obj.put("rules_verified", json::of(&(verified_count as i64)));
-    obj.put("lean_theorems_checked", json::of(&(lean_checked as i64)));
+    obj.put("rules_verified", json::of(&verified_count));
+    obj.put("lean_theorems_checked", json::of(&lean_checked));
     obj.put("rules_path", json::text(&args.rules_path.to_string_lossy()));
     println!("{}", json::to_string_pretty(&Value::Map(obj)));
     Ok(())
@@ -545,10 +545,10 @@ fn cmd_train_cost(args: &Args) -> Result<(), String> {
     let mut obj = json::map();
     obj.put("status", json::text("ok"));
     obj.put("target", json::text(args.target.as_str()));
-    obj.put("samples_used", json::of(&(report.samples_used as i64)));
+    obj.put("samples_used", json::of(&report.samples_used));
     obj.put("epochs", json::of(&report.epochs));
-    obj.put("initial_mae_milli", json::of(&(report.initial_mae_milli as i64)));
-    obj.put("final_mae_milli", json::of(&(report.final_mae_milli as i64)));
+    obj.put("initial_mae_milli", json::of(&report.initial_mae_milli));
+    obj.put("final_mae_milli", json::of(&report.final_mae_milli));
     obj.put("weight_blake3", json::text(&report.weight_hash_hex));
     println!("{}", json::to_string_pretty(&Value::Map(obj)));
     Ok(())
@@ -716,7 +716,7 @@ fn run_selftest() -> Result<(), String> {
         return Err("NNUE round-trip serialization mismatch".to_owned());
     }
     let mut corrupted = bytes;
-    corrupted[10] ^= 0xFF;
+    *corrupted.get_mut(10).ok_or("NNUE encoding too short to corrupt")? ^= 0xFF;
     if cost::TinyNnueCost::from_bytes(&corrupted).is_ok() {
         return Err("corrupted NNUE checksum was not rejected".to_owned());
     }

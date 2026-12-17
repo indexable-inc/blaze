@@ -79,13 +79,11 @@ impl Rgb {
     /// Nearest xterm-256 palette index (16..=255) by squared RGB distance across the 6×6×6 cube
     /// and 24-step grayscale ramp. Pure `const fn`, zero lookup tables.
     pub const fn to_ansi256(self) -> u8 {
-        const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
-
-        let ri = nearest_cube_idx(self.r);
-        let gi = nearest_cube_idx(self.g);
-        let bi = nearest_cube_idx(self.b);
-        let cube_rgb = Rgb::new(CUBE[ri], CUBE[gi], CUBE[bi]);
-        let cube_idx = 16 + ri.to_le_bytes()[0] * 36 + gi.to_le_bytes()[0] * 6 + bi.to_le_bytes()[0];
+        let (ri, r) = nearest_cube_channel(self.r);
+        let (gi, g) = nearest_cube_channel(self.g);
+        let (bi, b) = nearest_cube_channel(self.b);
+        let cube_rgb = Rgb::new(r, g, b);
+        let cube_idx = 16 + ri * 36 + gi * 6 + bi;
         let cube_dist = dist_sq(self, cube_rgb);
 
         // Grayscale ramp: indices 232..=255 represent gray levels 8, 18, ..., 238.
@@ -97,7 +95,7 @@ impl Rgb {
         } else {
             (avg - 8 + 5) / 10
         };
-        let gray_step = if gray_step > 23 { 23 } else { gray_step.to_le_bytes()[0] };
+        let [gray_step, _] = gray_step.to_le_bytes();
         let gray_val = 8 + gray_step * 10;
         let gray_rgb = Rgb::new(gray_val, gray_val, gray_val);
         let gray_idx = 232 + gray_step;
@@ -148,18 +146,20 @@ const fn lerp_channel(a: u8, b: u8, num: u16, den: u16) -> u8 {
     } else if out > 255 {
         255
     } else {
-        out.to_le_bytes()[0]
+        let [channel, ..] = out.to_le_bytes();
+        channel
     }
 }
 
-const fn nearest_cube_idx(c: u8) -> usize {
-    if c < 48 {
-        0
-    } else if c < 115 {
-        1
-    } else {
-        let idx = (crate::u16_to_usize(widen_channel(c)) - 35) / 40;
-        if idx > 5 { 5 } else { idx }
+// Return the cube coordinate and its intensity together, rounding midpoint ties up.
+const fn nearest_cube_channel(c: u8) -> (u8, u8) {
+    match c {
+        0..=47 => (0, 0),
+        48..=114 => (1, 95),
+        115..=154 => (2, 135),
+        155..=194 => (3, 175),
+        195..=234 => (4, 215),
+        235..=255 => (5, 255),
     }
 }
 
@@ -661,7 +661,8 @@ fn strip_toml_comment(line: &str) -> &str {
             Some(q) if b == q => quote = None,
             Some(_) => {}
             None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'#' => return &line[..idx],
+            // An ASCII '#' always starts at a UTF-8 boundary.
+            None if b == b'#' => return line.get(..idx).unwrap_or(line),
             None => {}
         }
     }

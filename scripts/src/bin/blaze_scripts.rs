@@ -201,20 +201,18 @@ const LEDGERS: &[(&str, &str, u32)] = &[
 /// Weighted LPT (heaviest-first into least-loaded shard) partition of `LEDGERS` across `total`
 /// shards so each shard gets balanced load with zero intra-process JIT stub-binding contention.
 fn ledger_shard(shard: usize, total: usize) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..LEDGERS.len()).collect();
-    order.sort_by(|&a, &b| LEDGERS[b].2.cmp(&LEDGERS[a].2).then_with(|| a.cmp(&b)));
+    let mut order: Vec<_> = LEDGERS.iter().enumerate().collect();
+    // Stable sorting keeps equal weights in declaration order.
+    order.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.2));
     // Extra shards cannot receive work. Never allocate by an untrusted shard count.
     let total = total.min(LEDGERS.len());
     let mut loads = vec![0u64; total];
     let mut picked = Vec::new();
-    for idx in order {
-        let mut best = 0usize;
-        for s in 1..total {
-            if loads[s] < loads[best] {
-                best = s;
-            }
-        }
-        loads[best] += u64::from(LEDGERS[idx].2);
+    for (idx, &(_, _, weight)) in order {
+        let Some((best, load)) = loads.iter_mut().enumerate().min_by_key(|(_, load)| **load) else {
+            blaze_script::fail("blaze_scripts", "cannot distribute ledgers across zero shards");
+        };
+        *load += u64::from(weight);
         if best == shard {
             picked.push(idx);
         }
@@ -227,7 +225,9 @@ fn run_ledgers(args: &[String]) {
     let start = Instant::now();
     let picked = ledger_shard(shard, total);
     for &idx in &picked {
-        let (name, arg, _) = LEDGERS[idx];
+        let Some(&(name, arg, _)) = LEDGERS.get(idx) else {
+            blaze_script::fail("blaze_scripts", &format!("invalid ledger index {idx}"));
+        };
         let t0 = Instant::now();
         batch_entry(name)(&[arg.to_owned()]);
         println!("ledgers: {name} ok ({:.2} s)", t0.elapsed().as_secs_f64());
@@ -472,7 +472,13 @@ fn argv0_name(argv0: &str) -> &str {
 
 /// Looks up a script entry point by exact name.
 fn lookup(name: &str) -> Option<Entry> {
-    SCRIPTS.binary_search_by_key(&name, |(k, _)| *k).ok().map(|idx| SCRIPTS[idx].1)
+    let Ok(idx) = SCRIPTS.binary_search_by_key(&name, |(k, _)| *k) else {
+        return None;
+    };
+    let Some(&(_, entry)) = SCRIPTS.get(idx) else {
+        blaze_script::fail("blaze_scripts", &format!("invalid script index {idx} for {name:?}"));
+    };
+    Some(entry)
 }
 
 fn batch_entry(name: &str) -> Entry {

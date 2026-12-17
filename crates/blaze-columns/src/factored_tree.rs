@@ -108,7 +108,9 @@ fn encode<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize>(
         inline for field in payload {
             field.encode_scalar(tree, &mut shape);
         }
-        tree.shapes[usize::from(tag)] = shape;
+        // Every u8 tag has a slot in the 256-entry table.
+        let Some(entry) = tree.shapes.get_mut(usize::from(tag)) else { return };
+        *entry = shape;
         if shape.children != 0 {
             for (total, count) in tree.branch_scalars.iter_mut().zip(shape.scalars) {
                 *total = total.saturating_add(count);
@@ -167,7 +169,11 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
         };
         // reserve_skip allocated this slot before any children were appended.
         match narrow() {
-            Ok(record) => self.skips[branch] = record,
+            Ok(record) => {
+                if let Some(slot) = self.skips.get_mut(branch) {
+                    *slot = record;
+                }
+            }
             Err(_) => self.wide_skips.push((branch, skip)),
         }
     }
@@ -176,7 +182,9 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
     pub fn encode_reflected(&mut self, value: &E) {
         let start = self.wide_skips.len();
         encode(value, self);
-        self.wide_skips[start..].sort_unstable_by_key(|entry| entry.0);
+        if let Some(appended) = self.wide_skips.get_mut(start..) {
+            appended.sort_unstable_by_key(|entry| entry.0);
+        }
     }
 
     /// Add a scalar to its typed column while recording the variant's direct payload.
@@ -186,11 +194,13 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
     {
         let slot = C::SLOT;
         assert!(slot < N, "column slot out of bounds");
-        assert!(self.positions[slot] < u32::MAX, "column exceeds u32 entries");
-        assert!(shape.scalars[slot] < u32::MAX, "variant exceeds u32 entries");
+        let Some(position) = self.positions.get_mut(slot) else { return };
+        let Some(count) = shape.scalars.get_mut(slot) else { return };
+        assert!(*position < u32::MAX, "column exceeds u32 entries");
+        assert!(*count < u32::MAX, "variant exceeds u32 entries");
         self.columns.column_mut().push(value);
-        self.positions[slot] += 1;
-        shape.scalars[slot] += 1;
+        *position += 1;
+        *count += 1;
     }
 
     pub fn tags(&self) -> &[u8] {
@@ -229,9 +239,10 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
         self.columns.shrink_to_fit();
     }
 
-    #[expect(blaze::as_cast, reason = "report byte counts to floating-point precision")]
     pub fn bytes_per_node(&self) -> f64 {
-        self.heap_bytes() as f64 / self.node_count() as f64
+        use blaze_int::Int;
+        crate::rounded_f64(self.heap_bytes().widen_to::<u64>())
+            / crate::rounded_f64(self.node_count().widen_to::<u64>())
     }
 
     #[inline]
@@ -272,8 +283,9 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
             if out.len() == 0 || values.is_empty() {
                 break;
             }
-            let shape = &self.shapes[usize::from(tag)];
-            let count = idx(shape.scalars[C::SLOT]);
+            let Some(shape) = self.shapes.get(usize::from(tag)) else { return };
+            let Some(&count) = shape.scalars.get(C::SLOT) else { return };
+            let count = idx(count);
             if count > values.len() {
                 return;
             }
@@ -296,16 +308,10 @@ impl<E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredTree<E, 
     #[inline(always)]
     pub fn fold_preorder<R>(
         &self,
-        mut init: R,
-        mut fold: impl FnMut(R, u8) -> R,
+        init: R,
+        fold: impl FnMut(R, u8) -> R,
     ) -> R {
-        let tags = self.tags();
-        let mut index = 0;
-        while index < tags.len() {
-            init = fold(init, tags[index]);
-            index += 1;
-        }
-        init
+        self.iter_tags().fold(init, fold)
     }
 }
 
@@ -338,40 +344,39 @@ impl<'a, E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredCurs
     {
         let Some(tag) = self.peek_tag() else { return &[] };
         let Some(&start) = self.scalars.get(C::SLOT) else { return &[] };
-        let count = self.tree.shapes[usize::from(tag)].scalars[C::SLOT];
+        let Some(shape) = self.tree.shapes.get(usize::from(tag)) else { return &[] };
+        let Some(&count) = shape.scalars.get(C::SLOT) else { return &[] };
         let Some(end) = start.checked_add(count) else { return &[] };
         self.tree.values::<T>().get(idx(start)..idx(end)).unwrap_or(&[])
     }
 
     pub fn child_count(&self) -> Option<u32> {
-        Some(self.tree.shapes[usize::from(self.peek_tag()?)].children)
+        Some(self.tree.shapes.get(usize::from(self.peek_tag()?))?.children)
     }
 
     pub fn step_leaf(&mut self) -> bool {
         let Some(tag) = self.peek_tag() else { return false };
-        let shape = self.tree.shapes[usize::from(tag)];
+        let Some(shape) = self.tree.shapes.get(usize::from(tag)) else { return false };
         if shape.children != 0 { return false }
-        self.advance(tag);
+        self.advance(shape);
         true
     }
 
     pub fn step_branch(&mut self) -> Option<u32> {
         let tag = self.peek_tag()?;
-        let children = self.tree.shapes[usize::from(tag)].children;
+        let shape = self.tree.shapes.get(usize::from(tag))?;
+        let children = shape.children;
         if children == 0 { return None }
-        self.advance(tag);
+        self.advance(shape);
         Some(children)
     }
 
     #[inline]
-    fn advance(&mut self, tag: u8) {
-        let shape = &self.tree.shapes[usize::from(tag)];
+    fn advance(&mut self, shape: &Shape<N>) {
         self.node += 1;
         self.branch += usize::from(shape.children != 0);
-        let mut slot = 0;
-        while slot < N {
-            self.scalars[slot] = self.scalars[slot].saturating_add(shape.scalars[slot]);
-            slot += 1;
+        for (position, &count) in self.scalars.iter_mut().zip(&shape.scalars) {
+            *position = position.saturating_add(count);
         }
     }
 
@@ -385,7 +390,8 @@ impl<'a, E, C: FactoredColumns<A, N>, A: Allocator, const N: usize> FactoredCurs
         let skip = if narrow.nodes == 0 {
             let wide = &self.tree.wide_skips;
             let Ok(index) = wide.binary_search_by_key(&self.branch, |entry| entry.0) else { return };
-            wide[index].1
+            let Some(&(_, record)) = wide.get(index) else { return };
+            record
         } else {
             Skip {
                 nodes: usize::from(narrow.nodes),

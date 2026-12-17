@@ -86,7 +86,10 @@ impl<'a, const W: usize> IdView<'a, W> {
         } else {
             return Err(EncError::Corrupt { what: "multiple distinct zero-width ids", at: 2 });
         };
-        let codes = IntView::open(&bytes[table_end..]).map_err(|e| match e {
+        let encoded = bytes.get(table_end..).ok_or(EncError::Corrupt {
+            what: "missing id codes", at: table_end,
+        })?;
+        let codes = IntView::open(encoded).map_err(|e| match e {
             EncError::Corrupt { what, at } => EncError::Corrupt { what, at: at.saturating_add(table_end) },
             other @ (EncError::Alloc(_) | EncError::TooLong { .. } | EncError::Buffer { .. }) => other,
         })?;
@@ -94,7 +97,7 @@ impl<'a, const W: usize> IdView<'a, W> {
         let mut block = [0u64; super::bits::BLOCK];
         for b in 0..codes.blocks() {
             let n = codes.decode_block(b, &mut block);
-            if block[..n].iter().any(|&code| code >= distinct.widen_to::<u64>()) {
+            if block.iter().take(n).any(|&code| code >= distinct.widen_to::<u64>()) {
                 return Err(EncError::Corrupt { what: "a code past the id table", at: table_end });
             }
         }

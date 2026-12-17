@@ -415,7 +415,8 @@ fn graph(root: &Path) -> Result<Graph, ReadError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     line: usize,
-    fields: Vec<String>,
+    first: String,
+    second: String,
 }
 
 /// What a list is: its path, its fields' names, and how many lead fields are its key.
@@ -483,7 +484,10 @@ fn read_rows(shape: &Shape, text: &str, paths: &[usize]) -> (Vec<Row>, Vec<ListP
         }
         seen.entry(key.clone()).or_insert(at + 1);
         last = Some(key);
-        out.push(Row { line: at + 1, fields });
+        let [first, second, ..] = fields.as_slice() else {
+            fail(SCRIPT, &format!("{}:{}: list shape needs two fields", shape.list, at + 1));
+        };
+        out.push(Row { line: at + 1, first: first.clone(), second: second.clone() });
     }
     (out, problems)
 }
@@ -532,19 +536,19 @@ impl fmt::Display for OrphanProblem {
 /// directory holds a Cargo.toml.
 fn orphan_problems(graph: &Graph, rows: &[Row], exists: &dyn Fn(&str) -> bool) -> Vec<OrphanProblem> {
     let mut out = Vec::new();
-    let listed: BTreeSet<&str> = rows.iter().map(|it| it.fields[0].as_str()).collect();
+    let listed: BTreeSet<&str> = rows.iter().map(|it| it.first.as_str()).collect();
     for (dir, description) in graph.orphans() {
         if !listed.contains(dir.as_str()) {
             out.push(OrphanProblem::Unlisted { dir, description });
         }
     }
     for row in rows {
-        let dir = row.fields[0].clone();
+        let dir = row.first.clone();
         if !exists(&dir) {
             out.push(OrphanProblem::Gone { line: row.line, dir });
         } else if let Some(used) = graph.used(&dir) {
             out.push(OrphanProblem::NotOrphan { line: row.line, dir, used });
-        } else if row.fields[1] == NO_REASON {
+        } else if row.second == NO_REASON {
             out.push(OrphanProblem::NoReason { line: row.line, dir });
         }
     }
@@ -554,7 +558,7 @@ fn orphan_problems(graph: &Graph, rows: &[Row], exists: &dyn Fn(&str) -> bool) -
 /// The list as `orphans-write` writes it: each orphan, with its reason from `rows` or
 /// [`NO_REASON`].
 fn render_orphans(graph: &Graph, rows: &[Row]) -> String {
-    let reasons: BTreeMap<&str, &str> = rows.iter().map(|it| (it.fields[0].as_str(), it.fields[1].as_str())).collect();
+    let reasons: BTreeMap<&str, &str> = rows.iter().map(|it| (it.first.as_str(), it.second.as_str())).collect();
     let mut out = ORPHANS_HEADER.to_owned();
     for dir in graph.orphans().keys() {
         let why = reasons.get(dir.as_str()).copied().unwrap_or(NO_REASON);
@@ -672,7 +676,7 @@ impl fmt::Display for SwitchProblem {
 
 /// The switches of `rows`, each with its line.
 fn switches_of(rows: &[Row]) -> Vec<(usize, Switch)> {
-    rows.iter().map(|it| (it.line, Switch { old: it.fields[0].clone(), new: it.fields[1].clone() })).collect()
+    rows.iter().map(|it| (it.line, Switch { old: it.first.clone(), new: it.second.clone() })).collect()
 }
 
 /// The problems of the ledger's `switches`; `exists` says whether a path is in the tree, `base`
@@ -764,7 +768,7 @@ impl fmt::Display for NoCrate {
 /// The rows of tools/homes.txt whose crate is not there; `exists` says whether a directory
 /// holds a Cargo.toml.
 fn home_problems(rows: &[Row], exists: &dyn Fn(&str) -> bool) -> Vec<NoCrate> {
-    rows.iter().filter(|it| !exists(&it.fields[1])).map(|it| NoCrate { line: it.line, concept: it.fields[0].clone(), dir: it.fields[1].clone() }).collect()
+    rows.iter().filter(|it| !exists(&it.second)).map(|it| NoCrate { line: it.line, concept: it.first.clone(), dir: it.second.clone() }).collect()
 }
 
 /// The one canonical home of `.blaze/` checkout and home-shelf paths (`tools/homes.txt`, rule 30).
@@ -844,8 +848,7 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
     let len = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
-    while i < len {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b == b'\n' {
             line += 1;
             i += 1;
@@ -854,7 +857,7 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
         // Line comment (`//`, `///`, `//!`).
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&b| b != b'\n') {
                 i += 1;
             }
             continue;
@@ -863,14 +866,14 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let mut depth = 1usize;
             i += 2;
-            while i < len && depth > 0 {
-                if bytes[i] == b'\n' {
+            while let Some(&byte) = bytes.get(i).filter(|_| depth > 0) {
+                if byte == b'\n' {
                     line += 1;
                     i += 1;
-                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
                     depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                } else if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
                     depth -= 1;
                     i += 2;
                 } else {
@@ -884,8 +887,8 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
             if bytes.get(i + 1) == Some(&b'\\') {
                 // Skip both `\` and the escaped byte (`'\''`, `'\\'`, `'\"'`, `'\n'`, `'\x7f'`, `'\u{..}'`).
                 let mut j = i + 3;
-                while j < len && j < i + 16 && bytes[j] != b'\n' {
-                    if bytes[j] == b'\'' {
+                while j < i + 16 && bytes.get(j).is_some_and(|&b| b != b'\n') {
+                    if bytes.get(j) == Some(&b'\'') {
                         i = j + 1;
                         break;
                     }
@@ -917,7 +920,7 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
             None
         };
         if let Some(r_pos) = raw_r_pos {
-            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_is_ident = i.checked_sub(1).and_then(|prev| bytes.get(prev)).is_some_and(|&b| is_rust_ident_byte(b));
             if !prev_is_ident {
                 let mut j = r_pos + 1;
                 while bytes.get(j) == Some(&b'#') {
@@ -929,13 +932,13 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
                     let content_start = j + 1;
                     i = content_start;
                     let mut end = len;
-                    while i < len {
-                        if bytes[i] == b'\n' {
+                    while let Some(&byte) = bytes.get(i) {
+                        if byte == b'\n' {
                             line += 1;
                             i += 1;
                             continue;
                         }
-                        if bytes[i] == b'"'
+                        if byte == b'"'
                             && bytes.get(i + 1..).and_then(|tail| tail.get(..hashes))
                                 .is_some_and(|suffix| suffix.iter().all(|&h| h == b'#'))
                         {
@@ -945,7 +948,7 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
                         }
                         i += 1;
                     }
-                    visit(start_line, &text[content_start..end]);
+                    visit(start_line, text.get(content_start..end).unwrap_or_else(|| fail(SCRIPT, "invalid literal boundaries")));
                     continue;
                 }
             }
@@ -956,25 +959,25 @@ fn visit_rust_string_literals(text: &str, mut visit: impl FnMut(usize, &str)) {
             let content_start = i + 1;
             i = content_start;
             let mut end = len;
-            while i < len {
-                if bytes[i] == b'\\' {
+            while let Some(&byte) = bytes.get(i) {
+                if byte == b'\\' {
                     if bytes.get(i + 1) == Some(&b'\n') {
                         line += 1;
                     }
                     i = (i + 2).min(len);
                     continue;
                 }
-                if bytes[i] == b'"' {
+                if byte == b'"' {
                     end = i;
                     i += 1;
                     break;
                 }
-                if bytes[i] == b'\n' {
+                if byte == b'\n' {
                     line += 1;
                 }
                 i += 1;
             }
-            visit(start_line, &text[content_start..end]);
+            visit(start_line, text.get(content_start..end).unwrap_or_else(|| fail(SCRIPT, "invalid literal boundaries")));
             continue;
         }
         i += 1;
@@ -987,17 +990,12 @@ fn path_literal_problems_in_source(rel_path: &str, text: &str) -> Vec<PathLitera
     let root_slash = format!("{}/", blaze_paths::ROOT);
     let mut out = Vec::new();
     visit_rust_string_literals(text, |start_line, lit| {
-        let mut search_from = 0usize;
-        while let Some(rel_idx) = lit[search_from..].find(&root_slash) {
-            let at = search_from + rel_idx;
-            search_from = at + root_slash.len();
-            if at > 0 {
-                let prev = lit.as_bytes()[at - 1];
-                if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' {
-                    continue;
-                }
+        for (at, matched) in lit.match_indices(root_slash.as_str()) {
+            let before = lit.get(..at).unwrap_or_else(|| fail(SCRIPT, "invalid path start"));
+            if before.bytes().next_back().is_some_and(|b| is_rust_ident_byte(b) || b == b'.') {
+                continue;
             }
-            let after = &lit[at + root_slash.len()..];
+            let after = lit.get(at + matched.len()..).unwrap_or_else(|| fail(SCRIPT, "invalid path end"));
             let seg_end = after
                 .find(|c: char| {
                     matches!(
@@ -1006,8 +1004,8 @@ fn path_literal_problems_in_source(rel_path: &str, text: &str) -> Vec<PathLitera
                     )
                 })
                 .unwrap_or(after.len());
-            let seg = &after[..seg_end];
-            let line = start_line + lit[..at].bytes().filter(|&b| b == b'\n').count();
+            let seg = after.get(..seg_end).unwrap_or_else(|| fail(SCRIPT, "invalid path segment"));
+            let line = start_line + before.bytes().filter(|&b| b == b'\n').count();
             if seg == "v2" {
                 out.push(PathLiteralProblem::LegacyV2 { file: rel_path.to_owned(), line });
                 continue;
@@ -1020,8 +1018,7 @@ fn path_literal_problems_in_source(rel_path: &str, text: &str) -> Vec<PathLitera
             }
             // Skip inline backtick code spans (e.g. `` `.blaze/profile.txt` `` in prose) and
             // help/usage placeholder strings (`<home>/.blaze/...`, `$HOME/.blaze/...`).
-            let line_start = lit[..at].rfind('\n').map_or(0, |pos| pos + 1);
-            let before_on_line = &lit[line_start..at];
+            let before_on_line = before.rsplit_once('\n').map_or(before, |(_, line)| line);
             let in_backticks = before_on_line.bytes().filter(|&b| b == b'`').count() % 2 == 1;
             let has_prose_prefix = PROSE_PREFIXES.iter().any(|prefix| before_on_line.ends_with(prefix));
             if in_backticks || has_prose_prefix {
@@ -1124,13 +1121,12 @@ fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
 
     let flush = |seg_start: &mut usize, seg_line: usize, end: usize, visit: &mut dyn FnMut(usize, &str)| {
         if *seg_start < end {
-            visit(seg_line, &text[*seg_start..end]);
+            visit(seg_line, text.get(*seg_start..end).unwrap_or_else(|| fail(SCRIPT, "invalid code boundaries")));
         }
         *seg_start = end;
     };
 
-    while i < len {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b == b'\n' {
             line += 1;
             i += 1;
@@ -1140,7 +1136,7 @@ fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             flush(&mut seg_start, seg_line, i, &mut visit);
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&b| b != b'\n') {
                 i += 1;
             }
             seg_start = i;
@@ -1152,14 +1148,14 @@ fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
             flush(&mut seg_start, seg_line, i, &mut visit);
             let mut depth = 1usize;
             i += 2;
-            while i < len && depth > 0 {
-                if bytes[i] == b'\n' {
+            while let Some(&byte) = bytes.get(i).filter(|_| depth > 0) {
+                if byte == b'\n' {
                     line += 1;
                     i += 1;
-                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                } else if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
                     depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                } else if byte == b'*' && bytes.get(i + 1) == Some(&b'/') {
                     depth -= 1;
                     i += 2;
                 } else {
@@ -1175,8 +1171,8 @@ fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
             if bytes.get(i + 1) == Some(&b'\\') {
                 flush(&mut seg_start, seg_line, i, &mut visit);
                 let mut j = i + 3;
-                while j < len && j < i + 16 && bytes[j] != b'\n' {
-                    if bytes[j] == b'\'' {
+                while j < i + 16 && bytes.get(j).is_some_and(|&b| b != b'\n') {
+                    if bytes.get(j) == Some(&b'\'') {
                         i = j + 1;
                         break;
                     }
@@ -1213,7 +1209,7 @@ fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
             None
         };
         if let Some(r_pos) = raw_r_pos {
-            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_is_ident = i.checked_sub(1).and_then(|prev| bytes.get(prev)).is_some_and(|&b| is_rust_ident_byte(b));
             if !prev_is_ident {
                 let mut j = r_pos + 1;
                 while bytes.get(j) == Some(&b'#') {
@@ -1223,13 +1219,13 @@ fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
                     let hashes = j - (r_pos + 1);
                     flush(&mut seg_start, seg_line, i, &mut visit);
                     i = j + 1;
-                    while i < len {
-                        if bytes[i] == b'\n' {
+                    while let Some(&byte) = bytes.get(i) {
+                        if byte == b'\n' {
                             line += 1;
                             i += 1;
                             continue;
                         }
-                        if bytes[i] == b'"'
+                        if byte == b'"'
                             && bytes.get(i + 1..).and_then(|tail| tail.get(..hashes))
                                 .is_some_and(|suffix| suffix.iter().all(|&h| h == b'#'))
                         {
@@ -1248,19 +1244,19 @@ fn visit_rust_code_segments(text: &str, mut visit: impl FnMut(usize, &str)) {
         if b == b'"' {
             flush(&mut seg_start, seg_line, i, &mut visit);
             i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
+            while let Some(&byte) = bytes.get(i) {
+                if byte == b'\\' {
                     if bytes.get(i + 1) == Some(&b'\n') {
                         line += 1;
                     }
                     i = (i + 2).min(len);
                     continue;
                 }
-                if bytes[i] == b'"' {
+                if byte == b'"' {
                     i += 1;
                     break;
                 }
-                if bytes[i] == b'\n' {
+                if byte == b'\n' {
                     line += 1;
                 }
                 i += 1;
@@ -1293,17 +1289,15 @@ fn maker_site_problems_in_source(rel_path: &str, text: &str) -> Vec<MakerSitePro
             if rel_path == CODE_POOL_WORKER_HOME && ctor.ends_with("_with_world") {
                 continue;
             }
-            let mut from = 0usize;
-            while let Some(rel_idx) = seg[from..].find(ctor) {
-                let at = from + rel_idx;
+            for (at, _) in seg.match_indices(ctor) {
                 let end = at + ctor.len();
-                from = end;
-                let prev_ident = at > 0 && is_rust_ident_byte(seg.as_bytes()[at - 1]);
+                let before = seg.get(..at).unwrap_or_else(|| fail(SCRIPT, "invalid constructor start"));
+                let prev_ident = before.bytes().next_back().is_some_and(is_rust_ident_byte);
                 let next_ident = seg.as_bytes().get(end).is_some_and(|&b| is_rust_ident_byte(b));
                 if prev_ident || next_ident {
                     continue;
                 }
-                let line = start_line + seg[..at].bytes().filter(|&b| b == b'\n').count();
+                let line = start_line + before.bytes().filter(|&b| b == b'\n').count();
                 hits.push((line, ctor));
             }
         }
@@ -1444,10 +1438,11 @@ fn selftest() {
     expect(tree.used("crates/f") == Some(Used::By(vec!["vendor/v".to_owned()])), "a vendored fork the workspace reaches is a dependent");
     expect(tree.used("crates/tool") == Some(Used::Binary) && tree.used("crates/out") == Some(Used::NotMember), "a binary and an excluded crate");
     // Planted: the cause removed, its effect goes: without `a`'s dependency, `b` is an orphan.
-    put("crates/a/Cargo.toml", &FIXTURE[1].1.replace("b.workspace = true\n", ""));
+    let fixture_a = FIXTURE.get(1).unwrap_or_else(|| fail(SCRIPT, "missing crate a fixture"));
+    put("crates/a/Cargo.toml", &fixture_a.1.replace("b.workspace = true\n", ""));
     let cut = read();
     expect(cut.orphans().contains_key("crates/b"), "`b` with its one dependent's entry removed is an orphan");
-    put("crates/a/Cargo.toml", FIXTURE[1].1);
+    put("crates/a/Cargo.toml", fixture_a.1);
 
     // The list: the pass case, then one planted violation per refusal.
     let check = |text: &str| -> (Vec<ListProblem>, Vec<OrphanProblem>) {
@@ -1620,7 +1615,7 @@ fn selftest() {
         line: 1,
         segment: blaze_paths::checkout::names::PROFILE.to_owned(),
     };
-    expect(walked.len() == 2 && walked[0] == want_walked, &format!("tree walk catches violations: {walked:?}"));
+    expect(walked.len() == 2 && walked.first() == Some(&want_walked), &format!("tree walk catches violations: {walked:?}"));
 
     // 1-site Maker::of_start / Maker::of_roots gate: ignores comments/strings, permits 1 site in
     // CODE_POOL_WORKER_HOME, refuses extra sites in home and any site outside home.
@@ -1680,12 +1675,11 @@ fn selftest() {
         .unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
     expect(
         walked_makers.len() == 2
-            && walked_makers[0]
-                == MakerSiteProblem::OutsideHome {
+            && walked_makers.first() == Some(&MakerSiteProblem::OutsideHome {
                     file: "crates/blaze-cli/src/rogue.rs".to_owned(),
                     line: 1,
                     ctor: "Maker::of_start",
-                },
+                }),
         &format!("tree walk catches rogue Maker constructors: {walked_makers:?}"),
     );
 

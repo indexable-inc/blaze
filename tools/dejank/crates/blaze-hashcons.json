@@ -53,6 +53,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited hashcons worst-case probes, edge cases, and Stage-0 compatibility; clean within crate scope.",
     "H241 matched MapOpts, Entry, content hashing and allocator APIs against origin/main. Static review found no listed Stage-0 traps.",
-    "H278 source review, 2 files. Entry, allocator and content ID interfaces match. No Stage-0 changes needed. The placement issue remains open."
+    "H278 source review, 2 files. Entry, allocator and content ID interfaces match. No Stage-0 changes needed. The placement issue remains open.",
+    "H317 source-only sign-off across all six rules. No fixes needed. Debug sorts by content ID using fallible scratch sized to live entries. The documented collision assertion protects the Consed equality contract."
   ]
 }

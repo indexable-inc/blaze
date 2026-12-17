@@ -116,11 +116,11 @@ impl Effect {
 
 /// The effect the word at bytes `at..end` of `text` names, read from the path around it.
 pub(super) fn effect_of(text: &str, at: usize, end: usize) -> Option<Effect> {
-    let word = &text[at..end];
-    let prev = text[..at].trim_end().strip_suffix("::").map(trailing_word).filter(|it| !it.is_empty());
-    let next = text[end..].trim_start().strip_prefix("::").map(|rest| {
+    let word = text.get(at..end)?;
+    let prev = text.get(..at)?.trim_end().strip_suffix("::").map(trailing_word).filter(|it| !it.is_empty());
+    let next = text.get(end..)?.trim_start().strip_prefix("::").and_then(|rest| {
         let rest = rest.trim_start();
-        &rest[..ident_len(rest.as_bytes())]
+        rest.get(..ident_len(rest.as_bytes()))
     });
     // The word leads a path: `rand::thread_rng`, `use tempfile::TempDir`.
     let leads = path_head(text, at).is_none() && next.is_some();
@@ -181,7 +181,7 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
         }
         // The directories between the crate's and the file.
         let depth = 1 + krate.split('/').count();
-        let inner: &[String] = parts.get(depth..parts.len().saturating_sub(1)).unwrap_or(&[][..]);
+        let inner: &[String] = parts.get(depth..parts.len().saturating_sub(1)).unwrap_or(&[]);
         let target = match inner {
             [dir] => TEST_DIRS.contains(&dir.as_str()),
             [dir, _] => TEST_DIRS.contains(&dir.as_str()) && parts.last().is_some_and(|it| it == "main.rs"),
@@ -196,7 +196,7 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
     }
     // Bounded: a file enters `counted` once, and only a file that entered is taken again.
     while let Some(at) = todo.pop() {
-        let (parts, found) = &walked.scanned[at];
+        let (parts, found) = walked.scanned.get(at).ok_or_else(|| TreeError::ScanWorker { why: format!("invalid test file index {at}") })?;
         let next: Vec<String> = if beside.contains(&at) {
             let Some((_, dirs)) = parts.split_last() else {
                 return Err(TreeError::Unreadable { path: parts.join("/"), why: "empty test target path".to_owned() });
@@ -215,7 +215,8 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
         };
         for file in next {
             let Some(&child) = index.get(&file) else { continue };
-            if !fixture(&krates[child]) && counted.insert(child) {
+            let krate = krates.get(child).ok_or_else(|| TreeError::ScanWorker { why: format!("missing crate for {file}") })?;
+            if !fixture(krate) && counted.insert(child) {
                 todo.push(child);
             }
         }
@@ -246,11 +247,20 @@ fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec
     Ok(out)
 }
 
+impl TestSite {
+    fn count_in(&self, row: &mut TestRow) {
+        let slot = row.get_mut(self.column).unwrap_or_else(|| {
+            fail(SCRIPT, &format!("{}:{}: invalid test column {}", self.path, self.line, self.column))
+        });
+        *slot += 1;
+    }
+}
+
 /// The counts of `sites`, by column.
 fn tally_tests(sites: &[TestSite]) -> TestRow {
     let mut row = [0; WIDTH];
     for it in sites {
-        row[it.column] += 1;
+        it.count_in(&mut row);
     }
     row
 }
@@ -388,23 +398,22 @@ fn tests_problems(
     let mut out = Verdict::default();
     let crates: BTreeSet<&String> = counts.keys().chain(list.rows.keys()).collect();
     for krate in crates {
-        let sites = counts.get(krate).map_or(&[][..], Vec::as_slice);
+        let sites = counts.get(krate).map(Vec::as_slice).unwrap_or_default();
         let now = tally_tests(sites);
         let held = list.rows.get(krate).copied().unwrap_or([0; WIDTH]);
         let reason = list.exceptions.get(krate);
         let (mut over, mut excused, mut under) = (Vec::new(), Vec::new(), Vec::new());
-        for column in 0..WIDTH {
-            let (n, h) = (now[column], held[column]);
+        for (column, ((name, n), h)) in COLUMNS.iter().zip(now).zip(held).enumerate() {
             if n > h && reason.is_some() && column >= FIRST_EFFECT {
-                excused.push(format!("`{}` {n} over {h}", COLUMNS[column]));
+                excused.push(format!("`{}` {n} over {h}", name));
             } else if n > h {
-                over.push(column);
+                over.push((column, format!("`{name}` {n} over {h}")));
             } else if n < h {
-                under.push(format!("`{}` {n} under {h}", COLUMNS[column]));
+                under.push(format!("`{}` {n} under {h}", name));
             }
         }
         if !over.is_empty() {
-            let of_over: Vec<&TestSite> = sites.iter().filter(|it| over.contains(&it.column)).collect();
+            let of_over: Vec<&TestSite> = sites.iter().filter(|it| over.iter().any(|(column, _)| *column == it.column)).collect();
             let fresh: Vec<&TestSite> = match added {
                 Some(added) => of_over
                     .iter()
@@ -417,7 +426,7 @@ fn tests_problems(
             let mut at: Vec<String> = from.iter().map(|it| format!("{}:{}", it.path, it.line)).collect();
             at.dedup();
             at.truncate(3);
-            let columns: Vec<String> = over.iter().map(|c| format!("`{}` {} over {}", COLUMNS[*c], now[*c], held[*c])).collect();
+            let columns: Vec<String> = over.into_iter().map(|(_, message)| message).collect();
             let shown = if list.rows.contains_key(krate) { "its row" } else { "0, as a crate with no row is held" };
             out.wrong.push(format!(
                 "`{krate}`'s tests are over {shown} in {TESTS_LIST}: {} (first {which}: {}): {TESTS_RULE}",
@@ -440,8 +449,8 @@ fn tests_problems(
         for krate in &crates {
             let n = list.rows.get(krate).copied().unwrap_or([0; WIDTH]);
             let was = base.get(krate).copied().unwrap_or([0; WIDTH]);
-            for column in 0..WIDTH {
-                out.wrong.extend(moves.rise(TESTS_LIST, krate, column, Some(COLUMNS[column]), n[column], was[column], TESTS_RULE));
+            for (column, ((&name, now), then)) in COLUMNS.iter().zip(n).zip(was).enumerate() {
+                out.wrong.extend(moves.rise(TESTS_LIST, krate, column, Some(name), now, then, TESTS_RULE));
             }
         }
         out.wrong.extend(moves.grown(TESTS_LIST, &COLUMNS, TESTS_RULE));
@@ -453,7 +462,7 @@ fn tests_problems(
 fn test_files(counts: &BTreeMap<String, Vec<TestSite>>) -> ratchet::FileCounts<WIDTH> {
     let mut out: ratchet::FileCounts<WIDTH> = BTreeMap::new();
     for it in counts.values().flatten() {
-        out.entry(it.path.clone()).or_insert([0; WIDTH])[it.column] += 1;
+        it.count_in(out.entry(it.path.clone()).or_insert([0; WIDTH]));
     }
     out
 }
@@ -731,7 +740,7 @@ pub(super) fn selftest() {
     list.rows.insert("a".to_owned(), [3, 0, 0, 1, 0, 1, 1, 0, 0, 1]);
     let said = tests_problems(&counts, &list, None, None, &Moves::none());
     expect(
-        said.wrong.len() == 1 && said.wrong[0].contains("`fs` 1 over 0") && said.wrong[0].contains("crates/a/src/lib.rs:6"),
+        one_message(&said.wrong, &["`fs` 1 over 0", "crates/a/src/lib.rs:6"]),
         &format!("an `fs` over its row: {:?}", said.wrong),
     );
     list.exceptions.insert("a".to_owned(), "its subject is the machine".to_owned());
@@ -744,7 +753,7 @@ pub(super) fn selftest() {
     let sites = |path: &str, n: usize| -> Vec<TestSite> { (1..=n).map(|line| TestSite { path: path.to_owned(), line, column: fs }).collect() };
     let fs_row = |n: usize| -> TestRow {
         let mut it = [0; WIDTH];
-        it[fs] = n;
+        *it.get_mut(fs).unwrap_or_else(|| fail(SCRIPT, "invalid fs column")) = n;
         it
     };
     let base = BTreeMap::from([("x".to_owned(), fs_row(2))]);

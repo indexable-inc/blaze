@@ -555,23 +555,26 @@ impl TestTuiSnapshot {
     }
 
     pub fn suites(&self) -> &[SuiteRow] {
-        let len = usize::from(self.suite_count).min(MAX_SUITES);
-        &self.suites[..len]
+        self.suites.get(..usize::from(self.suite_count)).unwrap_or(&self.suites)
+    }
+
+    fn suite_mut(&mut self, suite_idx: u8) -> Option<&mut SuiteRow> {
+        if suite_idx >= self.suite_count {
+            return None;
+        }
+        self.suites.get_mut(usize::from(suite_idx))
     }
 
     pub fn executing(&self) -> &[RunningTestSlot] {
-        let len = usize::from(self.executing_count).min(MAX_RUNNING_TESTS);
-        &self.executing[..len]
+        self.executing.get(..usize::from(self.executing_count)).unwrap_or(&self.executing)
     }
 
     pub fn failures(&self) -> &[FailedPreview] {
-        let len = usize::from(self.failure_count).min(MAX_FAILED_PREVIEW);
-        &self.failures[..len]
+        self.failures.get(..usize::from(self.failure_count)).unwrap_or(&self.failures)
     }
 
     pub fn recent(&self) -> &[RecentTestRow] {
-        let len = usize::from(self.recent_count).min(MAX_RECENT_COMPLETED);
-        &self.recent[..len]
+        self.recent.get(..usize::from(self.recent_count)).unwrap_or(&self.recent)
     }
 }
 
@@ -727,9 +730,7 @@ impl TestTui {
     pub fn seed_suite_counts(&mut self, suite_idx: u8, reused: u32, ignored: u32) {
         self.snapshot.reused = self.snapshot.reused.saturating_add(reused);
         self.snapshot.ignored = self.snapshot.ignored.saturating_add(ignored);
-        let idx = usize::from(suite_idx);
-        if idx < usize::from(self.snapshot.suite_count).min(MAX_SUITES) {
-            let suite = &mut self.snapshot.suites[idx];
+        if let Some(suite) = self.snapshot.suite_mut(suite_idx) {
             suite.reused = suite.reused.saturating_add(reused);
             suite.ignored = suite.ignored.saturating_add(ignored);
             suite.refresh_state(0, 0);
@@ -741,14 +742,13 @@ impl TestTui {
     pub fn test_started(&mut self, now_ms: u64, suite_idx: u8, test_name: &str) {
         self.advance_clock(now_ms);
         let mut suite_name = FixedStr::EMPTY;
-        let idx = usize::from(suite_idx);
-        if idx < usize::from(self.snapshot.suite_count).min(MAX_SUITES) {
-            let suite = &mut self.snapshot.suites[idx];
+        let (made, found) = (self.snapshot.jit_made, self.snapshot.jit_found);
+        if let Some(suite) = self.snapshot.suite_mut(suite_idx) {
             if suite.started_at_ms.is_none() {
                 suite.started_at_ms = Some(self.now_ms);
             }
             suite.running = suite.running.saturating_add(1);
-            suite.refresh_state(self.snapshot.jit_made, self.snapshot.jit_found);
+            suite.refresh_state(made, found);
             suite_name = suite.name;
         }
         self.snapshot.running_count = self.snapshot.running_count.saturating_add(1);
@@ -762,7 +762,9 @@ impl TestTui {
         };
         let index = usize::from(self.snapshot.executing_count);
         if self.snapshot.push_executing(slot) {
-            self.name_tails[index] = name_tail_key(test_name, &slot.name);
+            if let Some(key) = self.name_tails.get_mut(index) {
+                *key = name_tail_key(test_name, &slot.name);
+            }
         }
         self.changed = true;
     }
@@ -782,9 +784,8 @@ impl TestTui {
             self.snapshot.running_count = self.snapshot.running_count.saturating_sub(1);
         }
         let mut suite_name = FixedStr::EMPTY;
-        let idx = usize::from(suite_idx);
-        if idx < usize::from(self.snapshot.suite_count).min(MAX_SUITES) {
-            let suite = &mut self.snapshot.suites[idx];
+        let (made, found) = (self.snapshot.jit_made, self.snapshot.jit_found);
+        if let Some(suite) = self.snapshot.suite_mut(suite_idx) {
             suite_name = suite.name;
             if was_running {
                 suite.running = suite.running.saturating_sub(1);
@@ -799,7 +800,7 @@ impl TestTui {
                 TestOutcome::Ignored => suite.ignored = suite.ignored.saturating_add(1),
                 TestOutcome::NotRun { .. } => suite.not_run = suite.not_run.saturating_add(1),
             }
-            suite.refresh_state(self.snapshot.jit_made, self.snapshot.jit_found);
+            suite.refresh_state(made, found);
         }
         let (kind, duration_ms, failure) = match outcome {
             TestOutcome::Pass { duration_ms, not_cached } => {
@@ -870,12 +871,12 @@ impl TestTui {
     pub fn advance_clock(&mut self, now_ms: u64) {
         self.now_ms = self.now_ms.max(now_ms);
         self.snapshot.elapsed_ms = self.now_ms;
-        let exec_len = usize::from(self.snapshot.executing_count).min(MAX_RUNNING_TESTS);
-        for slot in &mut self.snapshot.executing[..exec_len] {
+        let exec_len = usize::from(self.snapshot.executing_count);
+        for slot in self.snapshot.executing.iter_mut().take(exec_len) {
             slot.elapsed_ms = self.now_ms.saturating_sub(slot.started_at_ms);
         }
-        let suite_len = usize::from(self.snapshot.suite_count).min(MAX_SUITES);
-        for suite in &mut self.snapshot.suites[..suite_len] {
+        let suite_len = usize::from(self.snapshot.suite_count);
+        for suite in self.snapshot.suites.iter_mut().take(suite_len) {
             if suite.running > 0 {
                 if let Some(started) = suite.started_at_ms {
                     suite.elapsed_ms = self.now_ms.saturating_sub(started);
@@ -996,10 +997,10 @@ impl TestTui {
     }
 
     fn remove_executing(&mut self, suite_idx: u8, test_name: &str) -> Option<u64> {
-        let len = usize::from(self.snapshot.executing_count).min(MAX_RUNNING_TESTS);
+        let executing = self.snapshot.executing();
         let preview = FixedStr::<TEST_NAME_BYTES>::new(test_name);
         let tail = name_tail_key(test_name, &preview);
-        let idx = self.snapshot.executing[..len]
+        let idx = executing
             .iter()
             .zip(&self.name_tails)
             .position(|(slot, &key)| {
@@ -1008,16 +1009,18 @@ impl TestTui {
                     && slot.name == preview
                     && key == tail
             })?;
-        let elapsed = self.snapshot.executing[idx].elapsed_ms;
-        // Shift left to preserve deterministic start order.
-        for i in idx + 1..len {
-            self.snapshot.executing[i - 1] = self.snapshot.executing[i];
-            self.name_tails[i - 1] = self.name_tails[i];
+        // Shift both columns left in start order, clearing the vacated last row.
+        let len = executing.len();
+        let slots = self.snapshot.executing.get_mut(idx..len)?;
+        let keys = self.name_tails.get_mut(idx..len)?;
+        let mut removed = RunningTestSlot::EMPTY;
+        let mut removed_key = 0;
+        for (slot, key) in slots.iter_mut().zip(keys).rev() {
+            core::mem::swap(slot, &mut removed);
+            core::mem::swap(key, &mut removed_key);
         }
-        self.snapshot.executing[len - 1] = RunningTestSlot::EMPTY;
-        self.name_tails[len - 1] = 0;
         self.snapshot.executing_count -= 1;
-        Some(elapsed)
+        Some(removed.elapsed_ms)
     }
 }
 

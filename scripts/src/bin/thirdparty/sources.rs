@@ -24,7 +24,9 @@ pub(crate) fn read(root: &Path, max_files: usize) -> Result<BTreeMap<String, Str
                 pending.push(entry.path());
             }
             // Reverse sibling order for a lexicographic depth-first pop, even at the limit.
-            pending[start..].sort_by(|a, b| b.cmp(a));
+            pending.get_mut(start..)
+                .ok_or_else(|| format!("source queue shrank while reading {}", path.display()))?
+                .sort_by(|a, b| b.cmp(a));
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
             let rel = if path == root {
                 path.file_name().map(Path::new)

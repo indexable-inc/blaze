@@ -16,6 +16,7 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use blaze_script::json::{self, Value};
+use super::MAX_QUADRATIC_SAMPLES;
 
 const Z_975: f64 = 1.959_963_984_540_054;
 const BOOTSTRAP_RESAMPLES: usize = 2_000;
@@ -69,7 +70,7 @@ impl SplitMix64 {
 /// 2-pair blocks so linear thermal drift cancels exactly across every pair of blocks.
 pub(super) fn interleaved_schedule(max_pairs: usize, seed: u64) -> Vec<bool> {
     let mut rng = SplitMix64::new(seed);
-    let mut out = Vec::with_capacity(max_pairs);
+    let mut out = Vec::with_capacity(max_pairs.min(MAX_QUADRATIC_SAMPLES));
     let mut idx = 0;
     while idx < max_pairs {
         let first_ab = (rng.next_u64() & 1) == 0;
@@ -119,7 +120,7 @@ impl SampleSummary {
 pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
     let sorted = sorted_finite(xs);
     let n = sorted.len();
-    if n == 0 {
+    let Some(&min) = sorted.first() else {
         return SampleSummary {
             n: 0,
             min: 0.0,
@@ -131,8 +132,7 @@ pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
             p95_over_p50: 1.0,
             bimodal_or_noisy: false,
         };
-    }
-    let min = sorted[0];
+    };
     let p50 = percentile_sorted(&sorted, 0.50);
     let p95 = percentile_sorted(&sorted, 0.95);
     let p99 = percentile_sorted(&sorted, 0.99);
@@ -170,20 +170,34 @@ fn sorted_finite(xs: &[f64]) -> Vec<f64> {
     out
 }
 
+/// Convert a rank only after rounding and bounding it to an existing sample index.
+/// The upper bound is a slice index or an exact-test count (at most 400).
+fn bounded_rank(rank: f64, max: usize) -> usize {
+    if rank.is_nan() || rank <= 0.0 {
+        return 0;
+    }
+    if rank >= max as f64 {
+        return max;
+    }
+    rank.floor() as usize
+}
+
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     let n = sorted.len();
     if n == 0 {
         return 0.0;
     }
-    if n == 1 {
-        return sorted[0];
+    if let &[only] = sorted {
+        return only;
     }
     let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
     let lo_f = pos.floor();
-    let lo = (lo_f as usize).min(n - 1);
+    let lo = bounded_rank(lo_f, n - 1);
     let hi = (lo + 1).min(n - 1);
     let frac = pos - lo_f;
-    let (a, b) = (sorted[lo], sorted[hi]);
+    let (Some(&a), Some(&b)) = (sorted.get(lo), sorted.get(hi)) else {
+        return f64::NAN;
+    };
     if a < 0.0 && b > 0.0 {
         // Opposite signs can overflow b - a.
         a * (1.0 - frac) + b * frac
@@ -346,7 +360,7 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     if points.len() < 3 {
         return Err(format!("fit_scaling requires at least 3 measurements, got {}", points.len()));
     }
-    let mut pts: Vec<ScalingPoint> = Vec::with_capacity(points.len());
+    let mut pts: Vec<ScalingPoint> = Vec::with_capacity(points.len().min(MAX_QUADRATIC_SAMPLES));
     for (idx, pt) in points.iter().enumerate() {
         if !pt.n.is_finite() || pt.n <= 1.0 {
             return Err(format!("fit_scaling point {idx}: n must be finite and > 1, got {}", pt.n));
@@ -369,10 +383,11 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     // 1. Theil-Sen robust median slope on (log2 N, log2 T(N)) + tie-adjusted Sen 95% CI.
     let log2_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.n.log2(), p.wall_ms.log2())).collect();
     let mut slopes: Vec<f64> = Vec::new();
-    for (i, &(x_i, y_i)) in log2_pts.iter().enumerate() {
-        let tail = &log2_pts[(i + 1)..];
+    let mut remaining = log2_pts.iter();
+    while let Some(&(x_i, y_i)) = remaining.next() {
+        let tail = remaining.as_slice();
         let tied = tail.partition_point(|&(x, _)| x - x_i <= 1e-12);
-        let distinct = &tail[tied..];
+        let distinct = tail.get(tied..).ok_or("fit_scaling: invalid tie boundary")?;
         slopes.try_reserve(distinct.len())
             .map_err(|err| format!("fit_scaling: cannot allocate slope pairs: {err}"))?;
         for &(x_j, y_j) in distinct {
@@ -398,11 +413,10 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
         .max(0.0);
     let c_alpha = Z_975 * var_s.sqrt();
     let m = slopes.len();
-    let offset = (((m as f64) - c_alpha) * 0.5).floor().max(0.0) as usize;
-    let lo_idx = offset.min((m - 1) / 2);
+    let lo_idx = bounded_rank(((m as f64) - c_alpha) * 0.5, (m - 1) / 2);
     let hi_idx = (m - 1).saturating_sub(lo_idx);
-    let alpha_ci_low = slopes[lo_idx];
-    let alpha_ci_high = slopes[hi_idx];
+    let &alpha_ci_low = slopes.get(lo_idx).ok_or("fit_scaling: invalid lower rank")?;
+    let &alpha_ci_high = slopes.get(hi_idx).ok_or("fit_scaling: invalid upper rank")?;
 
     // 2. Robust residual MAD outlier filter so 10% GC/OS spikes do not poison AICc/BIC.
     let mut intercepts: Vec<f64> = log2_pts
@@ -424,7 +438,7 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     let mad_res = 1.4826 * median_sorted(&abs_dev);
     let outlier_thr = (3.5 * mad_res).max(0.35);
 
-    let mut inliers: Vec<ScalingPoint> = Vec::with_capacity(pts.len());
+    let mut inliers: Vec<ScalingPoint> = Vec::with_capacity(pts.len().min(MAX_QUADRATIC_SAMPLES));
     for (pt, &res) in pts.iter().zip(&residuals) {
         if (res - med_res).abs() <= outlier_thr {
             inliers.push(*pt);
@@ -523,20 +537,18 @@ fn tie_variance_correction<T>(sorted: &[T], key: impl Fn(&T) -> f64) -> (f64, f6
     let mut corr = 0.0;
     let mut pairs = 0.0;
     let mut triples = 0.0;
-    let mut i = 0;
-    while i < sorted.len() {
-        let v = key(&sorted[i]);
-        let mut j = i + 1;
-        while j < sorted.len() && (key(&sorted[j]) - v).abs() <= 1e-12 {
-            j += 1;
+    let mut items = sorted.iter().peekable();
+    while let Some(first) = items.next() {
+        let v = key(first);
+        let mut t = 1.0_f64;
+        while items.next_if(|x| (key(x) - v).abs() <= 1e-12).is_some() {
+            t += 1.0;
         }
-        let t = (j - i) as f64;
         if t > 1.0 {
             corr += t * (t - 1.0) * (2.0 * t + 5.0);
             pairs += t * (t - 1.0);
             triples += t * (t - 1.0) * (t - 2.0);
         }
-        i = j;
     }
     (corr, pairs, triples)
 }
@@ -789,7 +801,7 @@ pub(super) fn fit_amdahl(points: &[CorePoint]) -> Result<AmdahlReport, String> {
     if points.len() < 2 {
         return Err(format!("fit_amdahl requires at least 2 measurements, got {}", points.len()));
     }
-    let mut pts: Vec<CorePoint> = Vec::with_capacity(points.len());
+    let mut pts: Vec<CorePoint> = Vec::with_capacity(points.len().min(MAX_QUADRATIC_SAMPLES));
     for (idx, pt) in points.iter().enumerate() {
         if pt.cores == 0 {
             return Err(format!("fit_amdahl point {idx}: cores must be >= 1"));
@@ -973,9 +985,9 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
     if pairs.is_empty() {
         return Err("compare_ab requires at least 1 pair".to_owned());
     }
-    let mut a_vals = Vec::with_capacity(pairs.len());
-    let mut b_vals = Vec::with_capacity(pairs.len());
-    let mut deltas = Vec::with_capacity(pairs.len());
+    let mut a_vals = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
+    let mut b_vals = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
+    let mut deltas = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
     for (idx, p) in pairs.iter().enumerate() {
         if !p.baseline_ms.is_finite() || p.baseline_ms <= 0.0 {
             return Err(format!("compare_ab pair {idx}: invalid baseline_ms {}", p.baseline_ms));
@@ -999,7 +1011,7 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
         .map_err(|err| format!("compare_ab: cannot allocate Walsh averages: {err}"))?;
     let hl_delta = walsh_median(&deltas, &mut walsh);
     let speedup_hl = hl_delta.exp();
-    let (ci_lo_delta, ci_hi_delta) = bca_bootstrap_ci(&deltas, hl_delta, seed, &mut walsh);
+    let (ci_lo_delta, ci_hi_delta) = bca_bootstrap_ci(&deltas, hl_delta, seed, &mut walsh)?;
     let speedup_ci_low = ci_lo_delta.exp();
     let speedup_ci_high = ci_hi_delta.exp();
     if [speedup_hl, speedup_ci_low, speedup_ci_high]
@@ -1048,7 +1060,7 @@ fn walsh_median(xs: &[f64], walsh: &mut Vec<f64>) -> f64 {
         return 0.0;
     }
     for (i, &xi) in xs.iter().enumerate() {
-        for &xj in &xs[i..] {
+        for &xj in xs.iter().skip(i) {
             walsh.push(0.5 * (xi + xj));
         }
     }
@@ -1068,26 +1080,25 @@ fn bca_bootstrap_ci(
     theta_hat: f64,
     seed: u64,
     walsh: &mut Vec<f64>,
-) -> (f64, f64) {
+) -> Result<(f64, f64), String> {
     let n = deltas.len();
     if n <= 1 {
-        return (theta_hat, theta_hat);
+        return Ok((theta_hat, theta_hat));
     }
     let mut rng = SplitMix64::new(seed ^ 0xa5a5_5a5a_d3c3_b4a4);
     let mut sample = vec![0.0_f64; n];
     let mut boot = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
     for _ in 0..BOOTSTRAP_RESAMPLES {
         for slot in &mut sample {
-            *slot = deltas[rng.next_usize(n)];
+            *slot = *deltas.get(rng.next_usize(n)).ok_or("compare_ab: invalid bootstrap index")?;
         }
         boot.push(walsh_median(&sample, walsh));
     }
     boot.sort_by(f64::total_cmp);
 
-    let first = boot[0];
-    let last = boot[boot.len() - 1];
+    let (&first, &last) = boot.first().zip(boot.last()).ok_or("compare_ab: no resamples")?;
     if (last - first).abs() <= 1e-12 || n < 4 {
-        return (percentile_sorted(&boot, 0.025), percentile_sorted(&boot, 0.975));
+        return Ok((percentile_sorted(&boot, 0.025), percentile_sorted(&boot, 0.975)));
     }
 
     let less = boot.iter().filter(|&&b| b < theta_hat - 1e-12).count();
@@ -1097,8 +1108,8 @@ fn bca_bootstrap_ci(
     let z0 = normal_inv_cdf(prop_clamped);
 
     // Jackknife leave-one-out acceleration.
-    let mut loo = Vec::with_capacity(n);
-    let mut sub = Vec::with_capacity(n - 1);
+    let mut loo = Vec::with_capacity(n.min(MAX_QUADRATIC_SAMPLES));
+    let mut sub = Vec::with_capacity((n - 1).min(MAX_QUADRATIC_SAMPLES));
     for skip in 0..n {
         sub.clear();
         for (idx, &v) in deltas.iter().enumerate() {
@@ -1132,7 +1143,29 @@ fn bca_bootstrap_ci(
     let a_lo = bca_alpha(-Z_975, 0.025);
     let a_hi = bca_alpha(Z_975, 0.975);
     let (p_lo, p_hi) = if a_lo <= a_hi { (a_lo, a_hi) } else { (0.025, 0.975) };
-    (percentile_sorted(&boot, p_lo), percentile_sorted(&boot, p_hi))
+    Ok((percentile_sorted(&boot, p_lo), percentile_sorted(&boot, p_hi)))
+}
+
+/// Sum ranks for marked samples, averaging each group tied with its first value.
+fn rank_sum(sorted: &[(f64, bool)]) -> (f64, f64, bool) {
+    let mut sum = 0.0;
+    let mut tie_term = 0.0;
+    let mut items = sorted.iter().enumerate().peekable();
+    while let Some((i, &(value, marked))) = items.next() {
+        let mut count = 1_usize;
+        let mut selected = usize::from(marked);
+        while let Some((_, &(_, marked))) =
+            items.next_if(|(_, item)| (item.0 - value).abs() <= 1e-12)
+        {
+            count += 1;
+            selected += usize::from(marked);
+        }
+        let t = count as f64;
+        tie_term += t * t * t - t;
+        let avg_rank = i as f64 + 0.5 * (1.0 + t);
+        sum += selected as f64 * avg_rank;
+    }
+    (sum, tie_term, tie_term > 0.0)
 }
 
 /// Two-sided Mann-Whitney U p-value: exact DP when `n1 * n2 <= 400` without ties,
@@ -1144,7 +1177,7 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
         return 1.0;
     }
     let total_n = n1 + n2;
-    let mut combined: Vec<(f64, bool)> = Vec::with_capacity(total_n);
+    let mut combined: Vec<(f64, bool)> = Vec::with_capacity(total_n.min(MAX_QUADRATIC_SAMPLES));
     for &x in a {
         combined.push((x, true));
     }
@@ -1153,30 +1186,7 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
     }
     combined.sort_by(|x, y| x.0.total_cmp(&y.0));
 
-    let mut r1 = 0.0;
-    let mut tie_term = 0.0;
-    let mut has_ties = false;
-    let mut i = 0;
-    while i < combined.len() {
-        let val = combined[i].0;
-        let mut j = i + 1;
-        while j < combined.len() && (combined[j].0 - val).abs() <= 1e-12 {
-            j += 1;
-        }
-        let cnt = j - i;
-        if cnt > 1 {
-            has_ties = true;
-            let t = cnt as f64;
-            tie_term += t * t * t - t;
-        }
-        let avg_rank = 0.5 * ((i + 1 + j) as f64);
-        for item in &combined[i..j] {
-            if item.1 {
-                r1 += avg_rank;
-            }
-        }
-        i = j;
-    }
+    let (r1, tie_term, has_ties) = rank_sum(&combined);
 
     let n1_f = n1 as f64;
     let n2_f = n2 as f64;
@@ -1185,7 +1195,7 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
     let u_min = u1.min(u2).max(0.0);
 
     if !has_ties && n1.saturating_mul(n2) <= 400 {
-        let u_int = u_min.round() as usize;
+        let u_int = bounded_rank(u_min.round(), n1 * n2);
         return mann_whitney_exact_two_sided(n1, n2, u_int);
     }
 
@@ -1203,23 +1213,21 @@ fn mann_whitney_u_p_value(a: &[f64], b: &[f64]) -> f64 {
 fn mann_whitney_exact_two_sided(n1: usize, n2: usize, u_obs: usize) -> f64 {
     let max_u = n1 * n2;
     let limit = u_obs.min(max_u);
-    let mut dp = vec![vec![0.0_f64; limit + 1]; n2 + 1];
-    for row in &mut dp {
-        row[0] = 1.0;
-    }
-    for _i in 1..=n1 {
-        let mut next = vec![vec![0.0_f64; limit + 1]; n2 + 1];
-        next[0][0] = 1.0;
-        for j in 1..=n2 {
-            for u in 0..=limit {
-                let from_b = next[j - 1][u];
-                let from_a = if u >= j { dp[j][u - j] } else { 0.0 };
-                next[j][u] = from_a + from_b;
+    let base: Vec<f64> = (0..=limit).map(|u| if u == 0 { 1.0 } else { 0.0 }).collect();
+    let mut scratch = base.clone();
+    let mut dp = vec![base.clone(); n2];
+    for _ in 1..=n1 {
+        let mut previous = &base;
+        for (j, row) in (1..=n2).zip(&mut dp) {
+            scratch.copy_from_slice(previous);
+            for (cell, &from_a) in scratch.iter_mut().skip(j).zip(row.iter()) {
+                *cell += from_a;
             }
+            std::mem::swap(row, &mut scratch);
+            previous = row;
         }
-        dp = next;
     }
-    let tail_ways: f64 = dp[n2].iter().sum();
+    let tail_ways: f64 = dp.last().unwrap_or(&base).iter().sum();
     let total_ways = binomial_f64(n1 + n2, n1);
     if total_ways <= 0.0 {
         return 1.0;
@@ -1251,41 +1259,19 @@ fn wilcoxon_signed_rank_p_value(deltas: &[f64]) -> f64 {
     }
     non_zero.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut w_plus = 0.0;
-    let mut tie_term = 0.0;
-    let mut has_ties = false;
-    let mut i = 0;
-    while i < m {
-        let val = non_zero[i].0;
-        let mut j = i + 1;
-        while j < m && (non_zero[j].0 - val).abs() <= 1e-12 {
-            j += 1;
-        }
-        let cnt = j - i;
-        if cnt > 1 {
-            has_ties = true;
-            let t = cnt as f64;
-            tie_term += t * t * t - t;
-        }
-        let avg_rank = 0.5 * ((i + 1 + j) as f64);
-        for item in &non_zero[i..j] {
-            if item.1 {
-                w_plus += avg_rank;
-            }
-        }
-        i = j;
-    }
+    let (w_plus, tie_term, has_ties) = rank_sum(&non_zero);
     let m_f = m as f64;
     let w_total = 0.5 * m_f * (m_f + 1.0);
     let w_min = w_plus.min(w_total - w_plus).max(0.0);
 
     if !has_ties && m <= 20 {
-        let limit = (w_min.round() as usize).min(m * (m + 1) / 2);
-        let mut ways = vec![0.0_f64; limit + 1];
-        ways[0] = 1.0;
+        let limit = bounded_rank(w_min.round(), m * (m + 1) / 2);
+        let mut ways: Vec<f64> = (0..=limit).map(|s| if s == 0 { 1.0 } else { 0.0 }).collect();
+        let mut prior = ways.clone();
         for rank in 1..=m {
-            for s in (rank..=limit).rev() {
-                ways[s] += ways[s - rank];
+            prior.copy_from_slice(&ways);
+            for (cell, &add) in ways.iter_mut().skip(rank).zip(&prior) {
+                *cell += add;
             }
         }
         let tail: f64 = ways.iter().sum();
@@ -1416,22 +1402,26 @@ fn normal_inv_cdf(p: f64) -> f64 {
         3.754_408_661_907_416e0,
     ];
 
+    let [a0, a1, a2, a3, a4, a5] = A;
+    let [b0, b1, b2, b3, b4] = B;
+    let [c0, c1, c2, c3, c4, c5] = C;
+    let [d0, d1, d2, d3] = D;
     let p = p.clamp(1e-12, 1.0 - 1e-12);
     let p_low = 0.024_25;
     let p_high = 1.0 - p_low;
     if p < p_low {
         let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+        (((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5)
+            / ((((d0 * q + d1) * q + d2) * q + d3) * q + 1.0)
     } else if p <= p_high {
         let q = p - 0.5;
         let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+        (((((a0 * r + a1) * r + a2) * r + a3) * r + a4) * r + a5) * q
+            / (((((b0 * r + b1) * r + b2) * r + b3) * r + b4) * r + 1.0)
     } else {
         let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+        -(((((c0 * q + c1) * q + c2) * q + c3) * q + c4) * q + c5)
+            / ((((d0 * q + d1) * q + d2) * q + d3) * q + 1.0)
     }
 }
 

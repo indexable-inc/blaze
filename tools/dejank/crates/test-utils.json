@@ -48,6 +48,19 @@
         "crates/test-utils/src/diff.rs",
         "crates/test-utils/src/expect.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Remove unchecked diff and snapshot indexing and implicit fixture assumptions.",
+      "mechanism": "Propagate checked ranges through Myers search and UTF-8 chunk construction, iterate snapshot edits and indentation safely, diagnose malformed fixtures at their callers and embed the parser benchmark input.",
+      "files": [
+        "crates/test-utils/src/bench_fixture.rs",
+        "crates/test-utils/src/diff.rs",
+        "crates/test-utils/src/expect.rs",
+        "crates/test-utils/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -61,6 +74,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 atomic ordering, diff/patch complexity, and Stage-0 compatibility.",
     "H241 reviewed all four source files against workspace APIs without compiling or running tests. No signature changes were needed.",
-    "H278 source review, 4 files. Text ranges, paths, lock re-exports and simulation APIs match. No Stage-0 changes needed."
+    "H278 source review, 4 files. Text ranges, paths, lock re-exports and simulation APIs match. No Stage-0 changes needed.",
+    "H317 source-only sign-off for all six safe-by-default rules across four production files. Test assertions, invalid fixtures and failed snapshot updates still fail the calling test by design. Public signatures are unchanged."
   ]
 }

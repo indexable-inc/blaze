@@ -902,7 +902,9 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        let chunk = buffer.get(..read)
+            .ok_or_else(|| format!("{}: read reported {read} bytes for a {HASH_CHUNK}-byte buffer", path.display()))?;
+        hasher.update(chunk);
     }
     Ok(hasher.finish())
 }

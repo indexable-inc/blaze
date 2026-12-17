@@ -777,14 +777,15 @@ impl CidrV4 {
 
 impl Show for CidrV4 {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let [a, b, c, d] = self.addr;
         let _ = out
-            .int(self.addr[0])
+            .int(a)
             .byte(b'.')
-            .int(self.addr[1])
+            .int(b)
             .byte(b'.')
-            .int(self.addr[2])
+            .int(c)
             .byte(b'.')
-            .int(self.addr[3])
+            .int(d)
             .byte(b'/')
             .int(self.prefix_len);
     }
@@ -851,7 +852,7 @@ impl HostPattern {
         match self {
             Self::ExactHost(h) => ipv4_endpoint(h.as_str()) == Some(ip),
             Self::CidrV4(cidr) => cidr.contains(ip),
-            Self::LoopbackOnly => ip[0] == 127,
+            Self::LoopbackOnly => matches!(ip, [127, ..]),
             Self::SuffixDomain(_) => false,
         }
     }
@@ -1028,9 +1029,10 @@ pub fn host_matches_suffix(host: &str, suffix: &str) -> bool {
 /// Parses a strict dotted-decimal IPv4 address (`a.b.c.d`, no leading zeros except `"0"`).
 pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let mut octets = [0u8; 4];
-    let mut count: usize = 0;
-    for part in s.split('.') {
-        if count >= 4 || part.is_empty() || part.len() > 3 {
+    let mut parts = s.split('.');
+    for octet in &mut octets {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 {
             return None;
         }
         if part.len() > 1 && part.starts_with('0') {
@@ -1043,11 +1045,9 @@ pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
             }
             val = val * 10 + u16::from(b - b'0');
         }
-        let byte = u8::try_from(val).ok()?;
-        octets[count] = byte;
-        count += 1;
+        *octet = u8::try_from(val).ok()?;
     }
-    if count == 4 { Some(octets) } else { None }
+    if parts.next().is_none() { Some(octets) } else { None }
 }
 
 /// Parses a standard IPv6 literal (with optional `[...]` brackets) into 8 big-endian 16-bit groups.
@@ -1077,7 +1077,7 @@ pub fn is_loopback_host(host: &str) -> bool {
         return true;
     }
     if let Some(ip) = parse_ipv4(host) {
-        return ip[0] == 127;
+        return matches!(ip, [127, ..]);
     }
     if let Some(v6) = parse_ipv6(host) {
         return v6 == [0, 0, 0, 0, 0, 0, 0, 1];

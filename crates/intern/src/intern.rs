@@ -83,7 +83,7 @@ impl<T: Internable> Eq for Interned<T> {}
 impl<T: Internable> Hash for Interned<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        ptr::from_ref(self.ptr).hash(state)
+        ptr::hash(self.ptr, state)
     }
 }
 
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn handles_stay_valid() {
         let early: Vec<_> = (0..256).map(|n| Interned::new(Text(format!("early {n}")))).collect();
-        let addresses: Vec<_> = early.iter().map(|it| ptr::from_ref(&**it)).collect();
+        let addresses: Vec<_> = early.iter().map(|it| &**it as *const Text).collect();
         for n in 0..200_000 {
             Interned::new(Text(format!("later {n}")));
         }
@@ -397,7 +397,7 @@ mod tests {
             let bytes: Vec<u8> = (0..len).map(|_| b"ab\0"[rng.index(3)]).collect();
             let handle = Interned::new(Keyed(bytes.clone()));
             assert_eq!(handle.0, bytes);
-            let first = *model.entry(bytes).or_insert(ptr::from_ref(&*handle));
+            let first = *model.entry(bytes).or_insert(&*handle);
             assert!(ptr::eq(first, &*handle), "one handle a value");
         }
         let mut addresses: Vec<_> = model.values().map(|&at| at as usize).collect();

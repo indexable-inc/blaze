@@ -294,29 +294,20 @@ fn excise_spans(source: &str, spans: &[(usize, usize)]) -> String {
     }
     let mut sorted = spans.to_vec();
     sorted.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
     for (s, e) in sorted {
         if s >= e || source.get(s..e).is_none() {
             continue;
         }
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
+        // Sorted spans can overlap. Emit only the gap before the next deletion.
+        if let Some(gap) = source.get(cursor..s) {
+            out.push_str(gap);
         }
-        merged.push((s, e));
+        cursor = cursor.max(e);
     }
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0usize;
-    for (s, e) in merged {
-        if s > cursor {
-            out.push_str(&source[cursor..s]);
-        }
-        cursor = e;
-    }
-    if cursor < source.len() {
-        out.push_str(&source[cursor..]);
+    if let Some(tail) = source.get(cursor..) {
+        out.push_str(tail);
     }
     out
 }
@@ -355,9 +346,8 @@ where
         let mut reduced = false;
         for start in (0..active.len()).step_by(chunk_size) {
             let end = start.saturating_add(chunk_size).min(active.len());
-            let mut complement = Vec::with_capacity(active.len() - (end - start));
-            complement.extend_from_slice(&active[..start]);
-            complement.extend_from_slice(&active[end..]);
+            let complement: Vec<_> =
+                active.iter().take(start).chain(active.iter().skip(end)).copied().collect();
             if complement.len() < active.len() && test_keep(&complement) {
                 active = complement;
                 n = (n - 1).max(2);
@@ -617,41 +607,36 @@ fn pass1_prune_files_and_deps<F>(
     let non_entry: Vec<String> =
         cur_files.keys().filter(|k| k.as_str() != entry_file).cloned().collect();
     if !non_entry.is_empty() {
-        let kept = ddmin_indices(non_entry.len(), |keep_idx| {
+        let select_files = |keep_idx: &[usize]| {
             let mut cand = BTreeMap::new();
             if let Some(entry_src) = cur_files.get(entry_file) {
                 cand.insert(entry_file.to_owned(), entry_src.clone());
             }
             for &idx in keep_idx {
-                let key = &non_entry[idx];
-                if let Some(val) = cur_files.get(key) {
-                    cand.insert(key.clone(), val.clone());
-                }
+                let key = non_entry.get(idx)?;
+                cand.insert(key.clone(), cur_files.get(key)?.clone());
             }
-            try_crate(&cand, cur_deps, false)
+            Some(cand)
+        };
+        let kept = ddmin_indices(non_entry.len(), |keep_idx| {
+            select_files(keep_idx).is_some_and(|cand| try_crate(&cand, cur_deps, false))
         });
-        let mut next_files = BTreeMap::new();
-        if let Some(entry_src) = cur_files.get(entry_file) {
-            next_files.insert(entry_file.to_owned(), entry_src.clone());
+        if let Some(next_files) = select_files(&kept) {
+            *cur_files = next_files;
         }
-        for idx in kept {
-            let key = &non_entry[idx];
-            if let Some(val) = cur_files.get(key) {
-                next_files.insert(key.clone(), val.clone());
-            }
-        }
-        *cur_files = next_files;
     }
 
     // 1b. Binary-search active dependencies.
     if !cur_deps.is_empty() {
-        let orig_deps = cur_deps.clone();
-        let kept = ddmin_indices(orig_deps.len(), |keep_idx| {
-            let cand_deps: Vec<String> =
-                keep_idx.iter().map(|&idx| orig_deps[idx].clone()).collect();
-            try_crate(cur_files, &cand_deps, false)
+        let select_deps = |keep_idx: &[usize]| {
+            keep_idx.iter().map(|&idx| cur_deps.get(idx).cloned()).collect::<Option<Vec<_>>>()
+        };
+        let kept = ddmin_indices(cur_deps.len(), |keep_idx| {
+            select_deps(keep_idx).is_some_and(|deps| try_crate(cur_files, &deps, false))
         });
-        *cur_deps = kept.into_iter().map(|idx| orig_deps[idx].clone()).collect();
+        if let Some(deps) = select_deps(&kept) {
+            *cur_deps = deps;
+        }
     }
 
     // 1c. Inline surviving local `mod foo;` files into `mod foo { ... }` inside entry_file.
@@ -1018,7 +1003,7 @@ where
 }
 
 fn complement_spans(spans: &[(usize, usize)], keep_idx: &[usize]) -> Vec<(usize, usize)> {
-    let mut drop_spans = Vec::with_capacity(spans.len().saturating_sub(keep_idx.len()));
+    let mut drop_spans = Vec::new();
     let mut k = 0usize;
     for (i, &span) in spans.iter().enumerate() {
         if keep_idx.get(k) == Some(&i) {
@@ -1042,6 +1027,10 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
     }
     let inner_start = body_start + 1;
     let inner_end = body_end - 1;
+    // Keep absolute source offsets, but exclude the closing brace from lookahead.
+    let Some(bytes) = bytes.get(..inner_end) else {
+        return Vec::new();
+    };
     let mut spans = Vec::new();
     let mut i = inner_start;
     let mut stmt_start = inner_start;
@@ -1049,25 +1038,25 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
     let mut bracket_depth = 0usize;
     let mut brace_depth = 0usize;
 
-    while i < inner_end {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         // Line comment.
-        if b == b'/' && i + 1 < inner_end && bytes[i + 1] == b'/' {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < inner_end && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&byte| byte != b'\n') {
                 i += 1;
             }
             continue;
         }
         // Block comment (nested).
-        if b == b'/' && i + 1 < inner_end && bytes[i + 1] == b'*' {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             let mut comment_depth = 1usize;
-            while i + 1 < inner_end && comment_depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            while comment_depth > 0 {
+                let Some(pair) = bytes.get(i..i + 2) else { break };
+                if pair == b"/*" {
                     comment_depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                } else if pair == b"*/" {
                     comment_depth -= 1;
                     i += 2;
                 } else {
@@ -1079,10 +1068,10 @@ fn split_block_statements(source: &str, body_start: usize, body_end: usize) -> V
         // String literal.
         if b == b'"' {
             i += 1;
-            while i < inner_end {
-                if bytes[i] == b'\\' {
+            while let Some(&byte) = bytes.get(i) {
+                if byte == b'\\' {
                     i = (i + 2).min(inner_end);
-                } else if bytes[i] == b'"' {
+                } else if byte == b'"' {
                     i += 1;
                     break;
                 } else {

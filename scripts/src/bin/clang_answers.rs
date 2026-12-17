@@ -325,8 +325,10 @@ fn main() {
                 kept += 1;
                 continue;
             }
-            Some(value) if value.as_str() == Some("PENDING") => {}
-            Some(_) | None => fail(SCRIPT, &format!("rows[{at}].answer must be an object or PENDING")),
+            Some(Value::Text(text)) if text.as_str() == "PENDING" => {}
+            Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::Text(_) | Value::Bytes(_) | Value::List(_))
+            | None => fail(SCRIPT, &format!("rows[{at}].answer must be an object or PENDING")),
         }
         let answer = answer(&given, &sources, row, at);
         row.put("answer", answer);

@@ -110,6 +110,20 @@
         "crates/intern/src/space.rs",
         "crates/intern/src/typed.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Remove Stage-0 pointer helpers and guard interner table accesses and integer conversions.",
+      "mechanism": "Hash references by pointer identity and publish through NonNull. Check probe, shard, slot and static-text bounds, mask hashes before conversion, and traverse known-name members by slice pattern. Bound generated list prefixes at compile time.",
+      "files": [
+        "crates/intern/src/arena.rs",
+        "crates/intern/src/intern.rs",
+        "crates/intern/src/space.rs",
+        "crates/intern/src/symbol.rs",
+        "crates/intern/src/symbol/symbols.rs"
+      ]
     }
   ],
   "open": [],
@@ -125,6 +139,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 weak-memory ordering, rehash degeneracy, and Stage-0 compatibility.",
     "H241 reviewed workspace signatures and found no API drift.",
-    "H278 source review, 13 files. No workspace API mismatch. Removed 18 raw pointer addr calls and two calls to the local address helper."
+    "H278 source review, 13 files. No workspace API mismatch. Removed 18 raw pointer addr calls and two calls to the local address helper.",
+    "H317 source-only sign-off across all six rules. Infallible allocation limits, invalid held IDs, stale hashes and internal invariant failures retain fail-fast contracts. Const index conversions are range guarded and declared-symbol array positions are bounded by the generated enum."
   ]
 }

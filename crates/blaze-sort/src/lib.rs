@@ -84,7 +84,7 @@
 )]
 #![expect(
     blaze::as_cast,
-    reason = "a key's image is truncated to the word it is sorted in and a digit to a byte, and a `u32` index widened; each cast is that truncation or widening"
+    reason = "key images fit the selected word, signed images preserve their bits, and compact indices are bounded by a checked slice length"
 )]
 
 #[cfg(test)]

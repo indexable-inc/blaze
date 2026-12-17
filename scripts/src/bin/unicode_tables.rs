@@ -80,6 +80,10 @@ impl fmt::Display for TableError {
 
 const MAX: u32 = 0x11_0000;
 
+fn point_index(cp: u32) -> usize {
+    usize::try_from(cp).unwrap_or_else(|_| fail(SCRIPT, &format!("code point index {cp:#x} exceeds address space")))
+}
+
 fn is_scalar(cp: u32) -> bool {
     cp < MAX && !(0xd800..=0xdfff).contains(&cp)
 }
@@ -178,19 +182,19 @@ struct Points(Vec<bool>);
 
 impl Default for Points {
     fn default() -> Points {
-        Points(vec![false; MAX as usize])
+        Points(vec![false; point_index(MAX)])
     }
 }
 
 impl Points {
     fn add(&mut self, first: u32, last: u32) {
-        for cp in first..=last {
-            self.0[cp as usize] = true;
-        }
+        self.0.get_mut(point_index(first)..=point_index(last))
+            .unwrap_or_else(|| fail(SCRIPT, &format!("invalid code point range {first:#x}..={last:#x}")))
+            .fill(true);
     }
 
     fn has(&self, cp: u32) -> bool {
-        self.0[cp as usize]
+        *self.0.get(point_index(cp)).unwrap_or_else(|| fail(SCRIPT, &format!("invalid property index {cp:#x}")))
     }
 }
 
@@ -303,14 +307,14 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
     // has no `<tag>`). A `First>`/`Last>` range has class 0 and no decomposition.
     let name = "UnicodeData.txt";
     let text = ucd.text(name)?;
-    let mut class = vec![0u8; MAX as usize];
+    let mut class = vec![0u8; point_index(MAX)];
     let mut canonical: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (at, line) in text.lines().enumerate() {
         let fields: Vec<&str> = line.split(';').collect();
         let bad = || TableError::Line { path: name.to_owned(), line: at + 1, text: line.to_owned() };
         let [code, _, _, ccc, _, decomposition, ..] = fields.as_slice() else { return Err(bad()) };
         let cp = u32::from_str_radix(code, 16).map_err(|_| bad())?;
-        *class.get_mut(cp as usize).ok_or_else(bad)? = ccc.parse().map_err(|_| bad())?;
+        *class.get_mut(usize::try_from(cp).map_err(|_| bad())?).ok_or_else(bad)? = ccc.parse().map_err(|_| bad())?;
         if !decomposition.is_empty() && !decomposition.starts_with('<') {
             let parts = decomposition.split_whitespace()
                 .map(|it| u32::from_str_radix(it, 16))
@@ -433,7 +437,7 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
         "Grapheme_Cluster_Break (Hangul syllables computed) and Extended_Pictographic, default Any (auxiliary/GraphemeBreakProperty.txt, emoji/emoji-data.txt)",
         &valued_ranges(grapheme_value, 0),
     );
-    e.valued("COMBINING_CLASS", "Canonical_Combining_Class, default 0 (UnicodeData.txt)", &valued_ranges(|cp| class[cp as usize], 0));
+    e.valued("COMBINING_CLASS", "Canonical_Combining_Class, default 0 (UnicodeData.txt)", &valued_ranges(|cp| *class.get(point_index(cp)).unwrap_or_else(|| fail(SCRIPT, &format!("invalid combining class index {cp:#x}"))), 0));
 
     let (mut nfd, mut chars) = (Vec::new(), Vec::new());
     for cp in canonical.keys() {

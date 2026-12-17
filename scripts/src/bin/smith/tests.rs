@@ -208,7 +208,7 @@ pub struct UnrelatedNoise {
         include_tests: false,
     };
     let leaves = extract_slices_from_crate(&files, &leaf_cfg, alloc);
-    if leaves.len() != 1 || leaves[0].target_fn != "pure_leaf" || leaves[0].depth != 0 {
+    if !matches!(leaves.as_slice(), [leaf] if leaf.target_fn == "pure_leaf" && leaf.depth == 0) {
         return Err(format!("expected 1 leaf slice `pure_leaf`, got {leaves:?}"));
     }
 

@@ -99,6 +99,27 @@
         "crates/blaze-columns/src/enc/mod.rs",
         "crates/blaze-columns/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H317",
+      "severity": "P2",
+      "summary": "Bound speculative column allocations and guard codec and tree access.",
+      "mechanism": "Cap speculative iterator reservations while preserving explicit text capacities and exact slice reservations, convert integer columns to doubles using exact halves, iterate tree slots and packed inputs, and propagate errors from header patches, dictionary ranges, offsets and output buffers.",
+      "files": [
+        "crates/blaze-columns/src/elias_fano.rs",
+        "crates/blaze-columns/src/enc/bits.rs",
+        "crates/blaze-columns/src/enc/block.rs",
+        "crates/blaze-columns/src/enc/ef.rs",
+        "crates/blaze-columns/src/enc/front.rs",
+        "crates/blaze-columns/src/enc/fsst.rs",
+        "crates/blaze-columns/src/enc/ids.rs",
+        "crates/blaze-columns/src/enc/ints.rs",
+        "crates/blaze-columns/src/enc/mod.rs",
+        "crates/blaze-columns/src/enc/strs.rs",
+        "crates/blaze-columns/src/factored_tree.rs",
+        "crates/blaze-columns/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -114,6 +135,7 @@
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited worst-case complexity, overflow/edge cases, and Stage-0 compatibility.",
     "H241 found no workspace signature mismatch in static review. The blaze-kit probing changes preserve the Dict API used by all three dictionary encoders.",
-    "H278 source review, 16 files. Allocator, dictionary, LEB128 and deflate interfaces match. No Stage-0 changes needed."
+    "H278 source review, 16 files. Allocator, dictionary, LEB128 and deflate interfaces match. No Stage-0 changes needed.",
+    "H317 source-only sign-off across all six rules. Fixed-array and validated ranges retain their bounds proofs. Infallible batch access, tree construction and text insertion retain their index, size and allocation preconditions."
   ]
 }

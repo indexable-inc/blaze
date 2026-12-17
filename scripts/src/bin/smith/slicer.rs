@@ -236,8 +236,7 @@ fn collect_zir_tokens(
     raw_tokens: &[u32],
     token_ranges: &[blaze_zir::RangeU32],
 ) -> Vec<ZirToken> {
-    let count = raw_tokens.len().min(token_ranges.len());
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
     for (&raw, range) in raw_tokens.iter().zip(token_ranges) {
         let span = range.as_range();
         let (start, end) = (span.start, span.end);
@@ -257,6 +256,11 @@ fn tokens_in_range(tokens: &[ZirToken], start: usize, end: usize) -> &[ZirToken]
     let lo = tokens.partition_point(|t| t.start < start);
     let hi = tokens.partition_point(|t| t.end <= end);
     tokens.get(lo..hi).unwrap_or_default()
+}
+
+fn token_span(tokens: &[ZirToken], range: std::ops::Range<usize>) -> Option<(usize, usize)> {
+    let span = tokens.get(range)?;
+    Some((span.first()?.start, span.last()?.end))
 }
 
 fn is_colon2(tokens: &[ZirToken], idx: usize) -> bool {
@@ -304,12 +308,10 @@ fn is_followed_by_adjacent(tokens: &[ZirToken], idx: usize, kind: SyntaxKind) ->
 /// (e.g., `impl<T> MyTrait for MyStruct<T>` -> `["MyTrait", "MyStruct"]`).
 fn extract_impl_header_targets(source: &str, sig_tokens: &[ZirToken]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut i = 0usize;
     let mut angle_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut seen_impl = false;
-    while i < sig_tokens.len() {
-        let tok = sig_tokens[i];
+    for (i, tok) in sig_tokens.iter().enumerate() {
         if tok.kind == SyntaxKind::IMPL_KW {
             seen_impl = true;
         } else if matches!(tok.kind, SyntaxKind::WHERE_KW | SyntaxKind::L_CURLY) {
@@ -324,7 +326,7 @@ fn extract_impl_header_targets(source: &str, sig_tokens: &[ZirToken]) -> Vec<Str
         } else if tok.kind == SyntaxKind::R_PAREN {
             paren_depth = paren_depth.saturating_sub(1);
         } else if tok.kind == SyntaxKind::IDENT && seen_impl && angle_depth == 0 && paren_depth == 0 {
-            let name = &source[tok.start..tok.end];
+            let Some(name) = source.get(tok.start..tok.end) else { continue };
             if !is_colon2(sig_tokens, i + 1)
                 && !is_builtin_ident(name)
                 && !out.iter().any(|s| s == name)
@@ -332,7 +334,6 @@ fn extract_impl_header_targets(source: &str, sig_tokens: &[ZirToken]) -> Vec<Str
                 out.push(name.to_owned());
             }
         }
-        i += 1;
     }
     out
 }
@@ -351,8 +352,7 @@ fn is_std_core_use_tokens(source: &str, tokens: &[ZirToken]) -> bool {
             continue;
         }
         if tok.kind == SyntaxKind::IDENT {
-            let root = &source[tok.start..tok.end];
-            return matches!(root, "core" | "std" | "alloc");
+            return matches!(source.get(tok.start..tok.end), Some("core" | "std" | "alloc"));
         }
         break;
     }
@@ -368,40 +368,40 @@ fn collect_item_ident_refs(
     kind: SliceItemKind,
 ) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
-    let mut locals = BTreeSet::new();
+    let mut locals: BTreeSet<&str> = BTreeSet::new();
 
     if kind == SliceItemKind::Fn {
         // Capture `fn` parameter binding names (`fn foo(mut a: T, b: U)`) before the body `{`.
         if let Some(fn_pos) = item_tokens.iter().position(|t| t.kind == SyntaxKind::FN_KW) {
             let mut paren_depth = 0usize;
             let mut in_params = false;
-            for k in (fn_pos + 1)..item_tokens.len() {
-                if item_tokens[k].kind == SyntaxKind::L_PAREN {
+            for (k, tok) in item_tokens.iter().enumerate().skip(fn_pos + 1) {
+                if tok.kind == SyntaxKind::L_PAREN {
                     paren_depth += 1;
                     if paren_depth == 1 {
                         in_params = true;
                     }
-                } else if item_tokens[k].kind == SyntaxKind::R_PAREN {
+                } else if tok.kind == SyntaxKind::R_PAREN {
                     paren_depth = paren_depth.saturating_sub(1);
                     if in_params && paren_depth == 0 {
                         break;
                     }
-                } else if item_tokens[k].kind == SyntaxKind::L_CURLY && paren_depth == 0 {
+                } else if tok.kind == SyntaxKind::L_CURLY && paren_depth == 0 {
                     break;
-                } else if item_tokens[k].kind == SyntaxKind::IDENT && in_params
+                } else if tok.kind == SyntaxKind::IDENT && in_params
                             && paren_depth == 1
                             && item_tokens
                                 .get(k + 1)
                                 .is_some_and(|n| n.kind == SyntaxKind::COLON)
                             && !is_colon2(item_tokens, k + 1) {
-                    locals.insert(&source[item_tokens[k].start..item_tokens[k].end]);
+                    locals.extend(source.get(tok.start..tok.end));
                 }
             }
         }
 
         // Capture `let [mut] <ident>` local bindings.
-        for i in 0..item_tokens.len() {
-            if item_tokens[i].kind == SyntaxKind::LET_KW {
+        for (i, tok) in item_tokens.iter().enumerate() {
+            if tok.kind == SyntaxKind::LET_KW {
                 let Some(next) = item_tokens.get(i + 1) else { break };
                 let binding_tok = if next.kind == SyntaxKind::MUT_KW {
                     item_tokens.get(i + 2)
@@ -410,22 +410,22 @@ fn collect_item_ident_refs(
                 };
                 if let Some(bt) = binding_tok.filter(|t| t.kind == SyntaxKind::IDENT)
                 {
-                    locals.insert(&source[bt.start..bt.end]);
+                    locals.extend(source.get(bt.start..bt.end));
                 }
             }
         }
     }
 
-    for i in 0..item_tokens.len() {
-        let tok = item_tokens[i];
+    for (i, tok) in item_tokens.iter().enumerate() {
         if tok.kind != SyntaxKind::IDENT {
             continue;
         }
-        let ident = &source[tok.start..tok.end];
+        let Some(ident) = source.get(tok.start..tok.end) else { continue };
         if is_builtin_ident(ident) || self_name == Some(ident) {
             continue;
         }
-        if i > 0 && item_tokens[i - 1].kind == SyntaxKind::DOT {
+        let prev = i.checked_sub(1).and_then(|j| item_tokens.get(j)).map(|t| t.kind);
+        if prev == Some(SyntaxKind::DOT) {
             continue;
         }
         let next_is_call_or_path = item_tokens.get(i + 1).is_some_and(|n| {
@@ -437,10 +437,9 @@ fn collect_item_ident_refs(
         if !is_pascal_case(ident)
             && item_tokens.get(i + 1).is_some_and(|n| n.kind == SyntaxKind::COLON)
             && !is_colon2(item_tokens, i + 1)
-            && i > 0
             && matches!(
-                item_tokens[i - 1].kind,
-                SyntaxKind::COMMA | SyntaxKind::L_CURLY | SyntaxKind::L_PAREN
+                prev,
+                Some(SyntaxKind::COMMA | SyntaxKind::L_CURLY | SyntaxKind::L_PAREN)
             )
         {
             continue;
@@ -554,8 +553,8 @@ pub(crate) fn extract_1hop_candidate_sources(
     }
 
     let mut out = Vec::new();
-    for root_idx in root_indices {
-        let root = &index.items[root_idx];
+    'roots: for root_idx in root_indices {
+        let Some(root) = index.items.get(root_idx) else { continue };
         let Some(fn_name) = root.name.clone() else {
             continue;
         };
@@ -589,7 +588,8 @@ pub(crate) fn extract_1hop_candidate_sources(
             candidate.push('\n');
         }
         for &idx in &keep {
-            candidate.push_str(index.items[idx].text.trim());
+            let Some(item) = index.items.get(idx) else { continue 'roots };
+            candidate.push_str(item.text.trim());
             candidate.push_str("\n\n");
         }
         if candidate.len() < source.len() {
@@ -641,29 +641,29 @@ pub(crate) fn match_arm_spans(
     let mut arms = Vec::new();
     let mut i = 0usize;
 
-    while i < body_toks.len() {
-        if body_toks[i].kind != SyntaxKind::MATCH_KW {
+    while let Some(token) = body_toks.get(i) {
+        if token.kind != SyntaxKind::MATCH_KW {
             i += 1;
             continue;
         }
         let mut j = i + 1;
         let mut paren = 0usize;
         let mut brack = 0usize;
-        while j < body_toks.len() {
-            if body_toks[j].kind == SyntaxKind::L_PAREN {
+        while let Some(next) = body_toks.get(j) {
+            if next.kind == SyntaxKind::L_PAREN {
                 paren += 1;
-            } else if body_toks[j].kind == SyntaxKind::R_PAREN {
+            } else if next.kind == SyntaxKind::R_PAREN {
                 paren = paren.saturating_sub(1);
-            } else if body_toks[j].kind == SyntaxKind::L_BRACK {
+            } else if next.kind == SyntaxKind::L_BRACK {
                 brack += 1;
-            } else if body_toks[j].kind == SyntaxKind::R_BRACK {
+            } else if next.kind == SyntaxKind::R_BRACK {
                 brack = brack.saturating_sub(1);
-            } else if body_toks[j].kind == SyntaxKind::L_CURLY && paren == 0 && brack == 0 {
+            } else if next.kind == SyntaxKind::L_CURLY && paren == 0 && brack == 0 {
                 break;
             }
             j += 1;
         }
-        if j >= body_toks.len() || body_toks[j].kind != SyntaxKind::L_CURLY {
+        if j == body_toks.len() {
             i += 1;
             continue;
         }
@@ -674,14 +674,12 @@ pub(crate) fn match_arm_spans(
         let mut seen_arrow = false;
         let mut depth = 0usize;
 
-        while k < body_toks.len() {
-            let tk = body_toks[k];
+        while let Some(tk) = body_toks.get(k) {
             if matches!(tk.kind, SyntaxKind::L_CURLY | SyntaxKind::L_PAREN | SyntaxKind::L_BRACK) {
                 depth = (depth + 1).min(MAX_DELIM_DEPTH);
             } else if tk.kind == SyntaxKind::R_CURLY && depth == 0 {
                 if seen_arrow && arm_start_idx < k {
-                    let s = body_toks[arm_start_idx].start;
-                    let e = body_toks[k - 1].end;
+                    let Some((s, e)) = token_span(body_toks, arm_start_idx..k) else { break };
                     if valid_span(source, s, e) {
                         block_arms.push((s, e));
                     }
@@ -693,16 +691,16 @@ pub(crate) fn match_arm_spans(
                     matches!(n.kind, SyntaxKind::ELSE_KW | SyntaxKind::DOT | SyntaxKind::QUESTION)
                 });
                 if depth == 0 && seen_arrow && !continues_expr {
-                    let end_tok = if body_toks
+                    let end_tok = if let Some(comma) = body_toks
                         .get(k + 1)
-                        .is_some_and(|n| n.kind == SyntaxKind::COMMA)
+                        .filter(|n| n.kind == SyntaxKind::COMMA)
                     {
                         k += 1;
-                        body_toks[k].end
+                        comma.end
                     } else {
                         tk.end
                     };
-                    let s = body_toks[arm_start_idx].start;
+                    let Some(s) = body_toks.get(arm_start_idx).map(|t| t.start) else { break };
                     if valid_span(source, s, end_tok) {
                         block_arms.push((s, end_tok));
                     }
@@ -715,7 +713,7 @@ pub(crate) fn match_arm_spans(
                 seen_arrow = true;
                 k += 1;
             } else if tk.kind == SyntaxKind::COMMA && depth == 0 && seen_arrow {
-                let s = body_toks[arm_start_idx].start;
+                let Some(s) = body_toks.get(arm_start_idx).map(|t| t.start) else { break };
                 let e = tk.end;
                 if valid_span(source, s, e) {
                     block_arms.push((s, e));
@@ -749,17 +747,16 @@ pub(crate) fn rhs_expr_spans(
     let mut spans = Vec::new();
     let mut i = 0usize;
 
-    while i < body_toks.len() {
-        if body_toks[i].kind != SyntaxKind::LET_KW {
+    while let Some(token) = body_toks.get(i) {
+        if token.kind != SyntaxKind::LET_KW {
             i += 1;
             continue;
         }
         // Skip `if let`, `while let`, and `&& let` chain conditions.
-        if i > 0
-            && matches!(
-                body_toks[i - 1].kind,
-                SyntaxKind::IF_KW | SyntaxKind::WHILE_KW | SyntaxKind::AMP
-            )
+        if matches!(
+            i.checked_sub(1).and_then(|j| body_toks.get(j)).map(|t| t.kind),
+            Some(SyntaxKind::IF_KW | SyntaxKind::WHILE_KW | SyntaxKind::AMP)
+        )
         {
             i += 1;
             continue;
@@ -768,12 +765,12 @@ pub(crate) fn rhs_expr_spans(
         let mut depth = 0usize;
         let mut eq_idx = None;
         let mut semi_idx = None;
-        while j < body_toks.len() {
-            if matches!(body_toks[j].kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
+        while let Some(next) = body_toks.get(j) {
+            if matches!(next.kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
                 depth = (depth + 1).min(MAX_DELIM_DEPTH);
-            } else if matches!(body_toks[j].kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY) {
+            } else if matches!(next.kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY) {
                 depth = depth.saturating_sub(1);
-            } else if body_toks[j].kind == SyntaxKind::EQ && depth == 0
+            } else if next.kind == SyntaxKind::EQ && depth == 0
                         && eq_idx.is_none()
                         && !is_preceded_by_adjacent(body_toks, j, SyntaxKind::EQ)
                         && !is_preceded_by_adjacent(body_toks, j, SyntaxKind::BANG)
@@ -782,21 +779,17 @@ pub(crate) fn rhs_expr_spans(
                         && !is_followed_by_adjacent(body_toks, j, SyntaxKind::EQ)
                         && !is_followed_by_adjacent(body_toks, j, SyntaxKind::R_ANGLE) {
                 eq_idx = Some(j);
-            } else if body_toks[j].kind == SyntaxKind::SEMICOLON && depth == 0 {
+            } else if next.kind == SyntaxKind::SEMICOLON && depth == 0 {
                 semi_idx = Some(j);
                 break;
             }
             j += 1;
         }
         if let (Some(eq), Some(semi)) = (eq_idx, semi_idx) {
-            if eq + 1 >= semi {
-                i = j + 1;
-                continue;
-            }
-            let s = body_toks[eq + 1].start;
-            let e = body_toks[semi - 1].end;
-            if valid_span(source, s, e) && e.saturating_sub(s) > 4 {
-                spans.push((s, e));
+            if let Some((s, e)) = token_span(body_toks, eq + 1..semi) {
+                if valid_span(source, s, e) && e.saturating_sub(s) > 4 {
+                    spans.push((s, e));
+                }
             }
         }
         i = j + 1;
@@ -822,10 +815,8 @@ pub(crate) fn struct_field_spans(
     let mut fields = Vec::new();
     let mut field_start = open_idx + 1;
     let mut depth = 0usize;
-    let mut k = open_idx + 1;
 
-    while k < item_toks.len() {
-        let tk = item_toks[k];
+    for (k, tk) in item_toks.iter().enumerate().skip(open_idx + 1) {
         if matches!(tk.kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
             depth = (depth + 1).min(MAX_DELIM_DEPTH);
         } else if tk.kind == SyntaxKind::L_ANGLE && !is_preceded_by_adjacent(item_toks, k, SyntaxKind::L_ANGLE)
@@ -841,9 +832,7 @@ pub(crate) fn struct_field_spans(
                     && !is_followed_by_adjacent(item_toks, k, SyntaxKind::EQ) {
             depth = depth.saturating_sub(1);
         } else if tk.kind == SyntaxKind::R_CURLY && depth == 0 {
-            if field_start < k {
-                let s = item_toks[field_start].start;
-                let e = item_toks[k - 1].end;
+            if let Some((s, e)) = token_span(item_toks, field_start..k) {
                 if valid_span(source, s, e) {
                     fields.push((s, e));
                 }
@@ -852,16 +841,13 @@ pub(crate) fn struct_field_spans(
         } else if tk.kind == SyntaxKind::R_CURLY {
             depth = depth.saturating_sub(1);
         } else if tk.kind == SyntaxKind::COMMA && depth == 0 {
-            if field_start < k {
-                let s = item_toks[field_start].start;
-                let e = tk.end;
+            if let Some((s, e)) = token_span(item_toks, field_start..k + 1).filter(|_| field_start < k) {
                 if valid_span(source, s, e) {
                     fields.push((s, e));
                 }
             }
             field_start = k + 1;
         }
-        k += 1;
     }
     fields
 }
@@ -923,9 +909,7 @@ pub(crate) fn generic_param_spans(
                     && !is_followed_by_adjacent(sig_toks, k, SyntaxKind::R_ANGLE)
                     && !is_followed_by_adjacent(sig_toks, k, SyntaxKind::EQ) {
             if depth == 0 {
-                if param_start < k {
-                    let s = sig_toks[param_start].start;
-                    let e = sig_toks[k - 1].end;
+                if let Some((s, e)) = token_span(sig_toks, param_start..k) {
                     if valid_span(source, s, e) {
                         params.push((s, e));
                     }
@@ -936,7 +920,7 @@ pub(crate) fn generic_param_spans(
             depth = depth.saturating_sub(1);
         } else if tok.kind == SyntaxKind::COMMA && depth == 0 {
             if param_start < k {
-                let s = sig_toks[param_start].start;
+                let s = sig_toks.get(param_start)?.start;
                 let e = tok.end;
                 if valid_span(source, s, e) {
                     params.push((s, e));
@@ -947,7 +931,7 @@ pub(crate) fn generic_param_spans(
     }
 
     let end_byte = close_byte?;
-    let start_byte = sig_toks[open].start;
+    let start_byte = sig_toks.get(open)?.start;
     if params.is_empty() || !valid_span(source, start_byte, end_byte) {
         return None;
     }
