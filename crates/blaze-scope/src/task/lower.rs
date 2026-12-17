@@ -3060,6 +3060,10 @@ pub struct MacroUseImport<'t, 'a> {
 #[derive(Debug)]
 pub struct Lowered<'t, 'a, 's> {
     pub decls: Guarded<'a, DeclsBuilder<'a, &'t str>>,
+    /// A false file-level cfg excludes implicit children even when the root still exists.
+    pub(crate) cfg_disabled: bool,
+    /// Written modules omitted from `decls.mods` still block implicit directory children.
+    pub(crate) reserved_mod_names: GuardedVec<'s, &'t str>,
     pub macros: GuardedVec<'s, (ItemKey, MacroSrc<'t>)>,
     pub calls: GuardedVec<'s, (ItemKey, CallSrc<'t>)>,
     pub enums: GuardedVec<'s, (ItemKey, GuardedVec<'a, Variant<&'t str>>)>,
@@ -3238,7 +3242,7 @@ pub fn lower<'p: 't, 't, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<'_, 'p, W>, fra
     lower_in_out(cx, fragment, bump.alloc(), bump.alloc(), bump)
 }
 
-/// Lowers `fragment`'s items under `cx`, keeping ephemeral lowering scratch AND the 12 transient
+/// Lowers `fragment`'s items under `cx`, keeping ephemeral lowering scratch and the transient
 /// outer output lists of [`Lowered`] in `scratch` (while long-lived `decls`, `use_locs`,
 /// `prelude`, `macro_use`, and moved member/enum lists stay in `bump`) so dropping `Lowered` after
 /// `Tables::add` leaves zero dead vectors in the crate frame (rule 11).
@@ -3307,6 +3311,8 @@ pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
         checks_sent: 0,
         out: Lowered {
             decls: guard(DeclsBuilder::new(), alloc),
+            cfg_disabled: false,
+            reserved_mod_names: GuardedVec::new_in(out_alloc),
             macros: GuardedVec::new_in(out_alloc),
             calls: GuardedVec::new_in(out_alloc),
             enums: GuardedVec::new_in(out_alloc),
@@ -3346,6 +3352,7 @@ pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
             low.note(LowerNoteKind::UnstableCfgVersion, 0, "cfg(version(..))");
         }
         if !fattrs.cfg_ok {
+            low.out.cfg_disabled = true;
             return low.out;
         }
     }
@@ -3391,8 +3398,16 @@ pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
             }
             run.0 = item.end.at();
             let idx = ItemIndex(index);
+            let mods_before = low.out.decls.0.mods.len();
             if low.item(idx, item) {
                 runs.0.push(children_run(outline, Some(idx)));
+            }
+            // A missing #[path] target, cfg or an attribute macro can suppress the row.
+            // Keep just those names, so ordinary walked modules need no second list.
+            if matches!(item.detail, ItemDetail::Mod { .. }) && low.out.decls.0.mods.len() == mods_before {
+                if let Some(range) = item.name {
+                    low.out.reserved_mod_names.push(unraw(item.text(fragment.text, range)));
+                }
             }
         }
     }
@@ -4692,7 +4707,9 @@ mod tests {
     #[test]
     fn use_path_skips_only_closed_nested_comments() {
         let alloc = blaze_own::testing::heap().alloc();
-        let leaves = use_leaves("a::/* outer /* inner */ still */X", alloc).expect("valid use path");
+        let Some(leaves) = use_leaves("a::/* outer /* inner */ still */X", alloc) else {
+            panic!("valid use path");
+        };
         assert_eq!(leaves.len(), 1);
         assert_eq!(leaves[0].segments.as_slice(), &["a", "X"]);
 

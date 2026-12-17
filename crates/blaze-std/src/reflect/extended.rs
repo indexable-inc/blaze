@@ -3,12 +3,15 @@
 //! Rustc cannot parse `inline for` or `where const { ... }`; this submodule is gated on
 //! `#[cfg(blaze)]` per `docs/plan/design/std.md` ("Two builders").
 
+use core::fmt;
+
 use super::{
     Enum, EnumMeta, FieldDesc, FromKebabStr, FromLowercaseStr, FromScreamingStr, FromSnakeStr,
-    FromVariantStr, UnitEnum, fields_of, has_unique_kebab_variants,
+    FromVariantStr, UnitEnum, has_unique_kebab_variants,
     has_unique_lowercase_variants, has_unique_screaming_variants, has_unique_snake_variants,
     variant_count,
 };
+use crate::secret::Secret;
 
 #[rustc_intrinsic]
 pub(super) const fn blaze_is_enum<T: ?Sized>() -> bool;
@@ -143,9 +146,9 @@ where
 /// proc macros.
 pub fn reflect_fields_in<T, A: core::alloc::Allocator + Copy>(
     alloc: A,
-) -> Result<crate::vec::Vec<FieldDesc, A>, crate::mem::AllocFailure> {
+) -> Result<crate::vec::Vec<FieldDesc, A>, blaze_own::AllocFailure> {
     let mut out = crate::vec::Vec::new_in(alloc);
-    inline for f in fields_of::<T>() {
+    inline for f in crate::reflect::fields_of::<T>() {
         out.try_push(FieldDesc::from_raw(
             f.name,
             f.index,
@@ -158,6 +161,66 @@ pub fn reflect_fields_in<T, A: core::alloc::Allocator + Copy>(
         .map_err(|r| r.why)?;
     }
     Ok(out)
+}
+
+/// How a field is displayed by [`reflect_fmt`]. Ordinary values use `Debug`, including
+/// [`crate::secret::SecretBytes`] whose own implementation is already redacted.
+pub trait ReflectValue {
+    /// Write the field value without its name or surrounding separators.
+    fn fmt_value(&self, out: &mut dyn fmt::Write) -> fmt::Result;
+}
+
+impl<T: fmt::Debug + ?Sized> ReflectValue for T {
+    fn fmt_value(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        write!(out, "{self:?}")
+    }
+}
+
+impl<T> ReflectValue for Secret<T> {
+    fn fmt_value(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        out.write_str("[REDACTED]")
+    }
+}
+
+// Each unrolled field has its own concrete type. Method lookup first tries the
+// by-value leaf implementation, then borrows the wrapper for a reflected record.
+// The two receiver types are disjoint even when a record implements Debug.
+struct Field<'a, T>(&'a T);
+
+trait WriteField {
+    fn write_value(self, out: &mut dyn fmt::Write) -> fmt::Result;
+}
+
+impl<T: ReflectValue> WriteField for Field<'_, T> {
+    fn write_value(self, out: &mut dyn fmt::Write) -> fmt::Result {
+        self.0.fmt_value(out)
+    }
+}
+
+impl<T> WriteField for &Field<'_, T> {
+    fn write_value(self, out: &mut dyn fmt::Write) -> fmt::Result {
+        out.write_str("{")?;
+        reflect_fmt(self.0, out)?;
+        out.write_str("}")
+    }
+}
+
+/// Write `name=value, name=value` in declaration order, stopping on the first writer error.
+/// Fields use [`ReflectValue`] when available. Other reflected records are written
+/// recursively as `{name=value, ...}`. An empty top-level record writes nothing.
+#[inline]
+pub fn reflect_fmt<T>(this: &T, out: &mut dyn fmt::Write) -> fmt::Result {
+    let mut first = true;
+    inline for (name, val) in this {
+        if !first {
+            out.write_str(", ")?;
+        }
+        first = false;
+        out.write_str(name)?;
+        out.write_str("=")?;
+        Field(val).write_value(out)?;
+    }
+    Ok(())
 }
 
 /// Structural `core::fmt::Debug::fmt` for Blaze-edition all-`pub` structs, owned by `bstd` via
@@ -236,4 +299,164 @@ pub fn auto_clone<T: core::clone::Clone>(this: &T) -> T {
 #[inline]
 pub const fn auto_copy<T: core::marker::Copy>(this: T) -> T {
     this
+}
+
+#[cfg(test)]
+mod tests {
+    use core::fmt;
+    use core::hash::{Hash, Hasher};
+
+    use blaze_own::FixedString;
+
+    use crate::hash::FixedHasher;
+    use crate::reflect::{reflect_eq, reflect_fmt, reflect_hash};
+    use crate::secret::{Secret, SecretBytes};
+
+    #[blaze::reflect]
+    struct Empty {}
+
+    #[test]
+    fn empty_records_compare_equal_and_write_nothing() {
+        let empty = Empty {};
+        assert!(reflect_eq(&empty, &Empty {}));
+        let mut state = FixedHasher::default();
+        let before = state.finish();
+        reflect_hash(&empty, &mut state);
+        assert_eq!(state.finish(), before);
+        let mut out = FixedString::<1>::new();
+        assert_eq!(reflect_fmt(&empty, &mut out), Ok(()));
+        assert!(out.is_empty());
+    }
+
+    #[blaze::reflect]
+    struct Pair {
+        first: u32,
+        second: u32,
+    }
+
+    fn digest(pair: &Pair) -> u64 {
+        let mut state = FixedHasher::default();
+        reflect_hash(pair, &mut state);
+        state.finish()
+    }
+
+    #[test]
+    fn equality_and_hash_visit_both_fields_in_order() {
+        let pair = Pair { first: 2, second: 5 };
+        let same = Pair { first: 2, second: 5 };
+        assert!(reflect_eq(&pair, &same));
+        assert_eq!(digest(&pair), digest(&same));
+        let mut expected = FixedHasher::default();
+        pair.first.hash(&mut expected);
+        pair.second.hash(&mut expected);
+        assert_eq!(digest(&pair), expected.finish());
+
+        for other in [
+            Pair { first: 1, second: 5 },
+            Pair { first: 2, second: 6 },
+            Pair { first: 5, second: 2 },
+        ] {
+            assert!(!reflect_eq(&pair, &other));
+            assert_ne!(digest(&pair), digest(&other));
+        }
+    }
+
+    #[blaze::reflect]
+    struct Login {
+        user: &'static str,
+        token: Secret<u64>,
+        key: SecretBytes<4>,
+        active: bool,
+    }
+
+    fn login() -> Login {
+        Login {
+            user: "Zoë",
+            token: Secret::new(987654),
+            key: SecretBytes::new(*b"hide"),
+            active: true,
+        }
+    }
+
+    #[test]
+    fn formatting_redacts_both_secret_types_and_preserves_field_order() {
+        let mut out = FixedString::<96>::new();
+        assert_eq!(reflect_fmt(&login(), &mut out), Ok(()));
+        assert_eq!(out.as_str(), "user=\"Zoë\", token=[REDACTED], key=[REDACTED], active=true");
+    }
+
+    #[blaze::reflect]
+    struct Session {
+        login: Login,
+        id: u32,
+    }
+
+    #[test]
+    fn nested_records_redact_secrets_without_debug() {
+        let session = Session { login: login(), id: 42 };
+        let mut out = FixedString::<96>::new();
+        assert_eq!(reflect_fmt(&session, &mut out), Ok(()));
+        assert_eq!(
+            out.as_str(),
+            "login={user=\"Zoë\", token=[REDACTED], key=[REDACTED], active=true}, id=42"
+        );
+
+        let mut short = FixedString::<12>::new();
+        assert_eq!(reflect_fmt(&session, &mut short), Err(fmt::Error));
+        assert_eq!(short.as_str(), "login={user=");
+    }
+
+    #[test]
+    fn formatting_propagates_value_write_failure() {
+        let mut out = FixedString::<6>::new();
+        assert_eq!(reflect_fmt(&Pair { first: 2, second: 5 }, &mut out), Err(fmt::Error));
+        assert_eq!(out.as_str(), "first=");
+    }
+
+    #[test]
+    fn type_struct_from_synthesizes_partial_and_soa_columns_via_bstd_reflect() {
+        use blaze_own::DropWith;
+
+        use crate::reflect::{
+            ComptimeTypeArena, FieldVis, PrimType, StructDesc, StructFieldDesc, StructRepr, Type,
+            TypeExprKind, TypeKey,
+        };
+        use crate::test::expect_ok;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut arena = ComptimeTypeArena::new();
+            let f32_ty = expect_ok(arena.prim(PrimType::F32));
+            let u64_ty = expect_ok(arena.prim(PrimType::U64));
+            let opt_u64 = expect_ok(Type::option_of(&mut arena, u64_ty));
+            let vec_f32 = expect_ok(Type::vec_of(&mut arena, f32_ty));
+
+            let synth = expect_ok(Type::struct_from(
+                &mut arena,
+                TypeKey::of_named("demo::CustomPatch"),
+                &[],
+                StructDesc {
+                    fields: &[
+                        StructFieldDesc { name: "id", ty: opt_u64, vis: FieldVis::Pub },
+                        StructFieldDesc { name: "xs", ty: vec_f32, vis: FieldVis::Pub },
+                    ],
+                    repr: StructRepr::C,
+                },
+            ));
+
+            let Some(entry) = arena.get_synthesized_by_ty(synth) else {
+                panic!("missing synthesized struct");
+            };
+            assert_eq!(entry.repr, StructRepr::C);
+            let [id, xs] = arena.synthesized_fields(entry) else {
+                panic!("expected two synthesized fields");
+            };
+            assert_eq!(arena.str_at(id.name), "id");
+            assert_eq!(arena.kind_of(id.ty), Some(TypeExprKind::OptionOf(u64_ty)));
+            assert_eq!(arena.str_at(xs.name), "xs");
+            assert_eq!(arena.kind_of(xs.ty), Some(TypeExprKind::VecOf(f32_ty)));
+
+            arena.drop_with(alloc);
+        }
+    }
 }

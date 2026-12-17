@@ -1,23 +1,147 @@
-//! Exact-length lockstep slice iterators (`bstd::iter`):
+//! [Generator steps](from_step), [associative reduction](reduce_assoc), and exact-length
+//! lockstep iterators.
 //!
+//! - [`try_zip_exact_iter`] reports the first unmatched item in a stream via [`ZipExactIterError`]
 //! - [`try_zip_exact`] / [`zip_exact`] -> [`ZipExact`] over `(&'a [A], &'b [B])`
 //! - [`try_zip_exact_mut`] / [`zip_exact_mut`] -> [`ZipExactMut`] over `(&'a mut [A], &'b mut [B])`
 //! - [`try_zip_exact_mut_left`] / [`zip_exact_mut_left`] -> [`ZipExactMutLeft`] over
 //!   `(&'a mut [A], &'b [B])`
 //! - [`LengthMismatch`] typed error naming both `left` and `right` lengths
 //!
-//! Unlike `core::iter::Iterator::zip` (which silently truncates to `min(a.len(), b.len())`) and
-//! unlike manual indexed loops (`for i in 0..a.len() { .. a[i] .. b[i] .. }`, which pay
-//! per-element bounds checks and inhibit auto-vectorization), every constructor here checks
-//! `left.len() == right.len()` **once upfront** and then advances both slices in lockstep via
-//! `split_first` / `split_last` with zero `unsafe`, zero heap allocation, and zero per-element
-//! bounds checks.
+//! Slice constructors check lengths before yielding any pairs. Use [`try_zip_exact`] for
+//! a recoverable [`ZipExactError`]. Existing callers that require equal lengths as an
+//! invariant can keep using [`zip_exact`], which panics on mismatch.
 
 #![forbid(unsafe_code)]
+#![deny(blaze::std_use)]
 #![blaze::sans_io]
 
 use core::fmt;
 use core::iter::FusedIterator;
+
+/// One synchronous generator step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenStep<T> {
+    /// Produce a value and suspend until the next call.
+    Yield(T),
+    /// End the sequence permanently.
+    Done,
+}
+
+/// A fused iterator over the steps of a generator. See [`from_step`].
+#[must_use = "generators only advance when iterated"]
+pub struct GenIter<F> {
+    step: Option<F>,
+}
+
+impl<F> fmt::Debug for GenIter<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenIter").field("done", &self.step.is_none()).finish()
+    }
+}
+
+/// Adapt a state machine's step closure to an iterator. The closure owns or borrows
+/// the machine and is dropped on the first [`GenStep::Done`].
+#[inline]
+pub fn from_step<T, F: FnMut() -> GenStep<T>>(step: F) -> GenIter<F> {
+    GenIter { step: Some(step) }
+}
+
+impl<T, F: FnMut() -> GenStep<T>> Iterator for GenIter<F> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let step = self.step.as_mut()?;
+        match step() {
+            GenStep::Yield(item) => Some(item),
+            GenStep::Done => {
+                self.step = None;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, if self.step.is_none() { Some(0) } else { None })
+    }
+}
+
+impl<T, F: FnMut() -> GenStep<T>> FusedIterator for GenIter<F> {}
+
+/// Reduce in input order, returning `None` for empty input and a singleton unchanged.
+/// The caller supplies an associative operation so grouping may change without
+/// changing the result. Commutativity is unnecessary.
+#[inline]
+pub fn reduce_assoc<I, F>(items: I, combine: F) -> Option<I::Item>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item, I::Item) -> I::Item,
+{
+    items.into_iter().reduce(combine)
+}
+
+/// The first side to end while the other still had an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZipExactIterError {
+    /// The right iterator yielded an unmatched item.
+    LeftExhausted,
+    /// The left iterator yielded an unmatched item.
+    RightExhausted,
+}
+
+impl fmt::Display for ZipExactIterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::LeftExhausted => "left iterator ended before right",
+            Self::RightExhausted => "right iterator ended before left",
+        })
+    }
+}
+
+impl core::error::Error for ZipExactIterError {}
+
+/// A streaming exact zip. See [`try_zip_exact_iter`].
+#[derive(Debug)]
+#[must_use = "length mismatches are only detected during iteration"]
+pub struct ZipExactIter<I, J> {
+    inputs: Option<(I, J)>,
+}
+
+/// Pair streams of unknown length, including [`GenIter`]s, without buffering.
+/// Each step polls both inputs once. The first unmatched item is consumed and
+/// discarded, yielding one terminal error without draining the longer stream.
+/// Consume the iterator to completion to verify equal lengths.
+#[inline]
+pub fn try_zip_exact_iter<I: IntoIterator, J: IntoIterator>(
+    left: I,
+    right: J,
+) -> ZipExactIter<I::IntoIter, J::IntoIter> {
+    ZipExactIter { inputs: Some((left.into_iter(), right.into_iter())) }
+}
+
+impl<I: Iterator, J: Iterator> Iterator for ZipExactIter<I, J> {
+    type Item = Result<(I::Item, J::Item), ZipExactIterError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (left, right) = self.inputs.as_mut()?;
+        let end = match (left.next(), right.next()) {
+            (Some(a), Some(b)) => return Some(Ok((a, b))),
+            (Some(_), None) => Some(Err(ZipExactIterError::RightExhausted)),
+            (None, Some(_)) => Some(Err(ZipExactIterError::LeftExhausted)),
+            (None, None) => None,
+        };
+        self.inputs = None;
+        end
+    }
+}
+
+impl<I: Iterator, J: Iterator> FusedIterator for ZipExactIter<I, J> {}
+
+/// Error shared by all fallible exact slice zip constructors.
+pub use self::LengthMismatch as ZipExactError;
 
 /// Typed error returned by [`try_zip_exact`], [`try_zip_exact_mut`], and
 /// [`try_zip_exact_mut_left`] when the two slices do not have the same length.
@@ -92,7 +216,7 @@ impl<'a, 'b, A, B> ZipExact<'a, 'b, A, B> {
 pub const fn try_zip_exact<'a, 'b, A, B>(
     left: &'a [A],
     right: &'b [B],
-) -> Result<ZipExact<'a, 'b, A, B>, LengthMismatch> {
+) -> Result<ZipExact<'a, 'b, A, B>, ZipExactError> {
     if left.len() != right.len() {
         return Err(LengthMismatch { left: left.len(), right: right.len() });
     }
@@ -436,17 +560,91 @@ impl<A, B> FusedIterator for ZipExactMutLeft<'_, '_, A, B> {}
 
 #[cfg(test)]
 mod tests {
+    use core::fmt::Write;
+
+    use crate::test::expect_err;
+    use crate::text::FixedString;
+
     use super::{
-        LengthMismatch, try_zip_exact, try_zip_exact_mut, try_zip_exact_mut_left, zip_exact,
+        GenStep, LengthMismatch, ZipExactError, ZipExactIterError, from_step, reduce_assoc,
+        try_zip_exact, try_zip_exact_iter, try_zip_exact_mut, try_zip_exact_mut_left, zip_exact,
         zip_exact_mut, zip_exact_mut_left,
     };
 
     #[test]
-    fn zip_exact_equal_lengths_forward_exact_size_and_fused() {
+    fn generator_is_lazy_and_never_steps_past_done() {
+        let calls = core::cell::Cell::new(0u8);
+        let mut iter = from_step(|| {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 2 { GenStep::Done } else { GenStep::Yield(n) }
+        });
+        let _: &dyn core::iter::FusedIterator<Item = u8> = &iter;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(iter.next(), Some(0));
+        assert_eq!(iter.next(), Some(1));
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn empty_generator_stays_empty() {
+        let mut iter = from_step(|| GenStep::<u8>::Done);
+        let _: &dyn core::fmt::Debug = &iter;
+        assert_eq!(iter.next(), None);
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
+    fn streaming_zip_stops_after_one_unmatched_item() {
+        let calls = core::cell::Cell::new(0u8);
+        let left = from_step(|| {
+            calls.set(calls.get() + 1);
+            GenStep::Yield(calls.get())
+        });
+        let mut item = Some(9u8);
+        let right = from_step(|| item.take().map_or(GenStep::Done, GenStep::Yield));
+        let mut pairs = try_zip_exact_iter(left, right);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(pairs.next(), Some(Ok((1, 9))));
+        assert_eq!(pairs.next(), Some(Err(ZipExactIterError::RightExhausted)));
+        assert_eq!(pairs.next(), None);
+        assert_eq!(pairs.next(), None);
+        assert_eq!(calls.get(), 2);
+
+        let mut short = try_zip_exact_iter([0u8; 0], [1u8]);
+        assert_eq!(short.next(), Some(Err(ZipExactIterError::LeftExhausted)));
+        assert_eq!(short.next(), None);
+    }
+
+    #[test]
+    fn streaming_zip_ends_cleanly_for_equal_lengths() {
+        let mut pairs = try_zip_exact_iter([1u8], [2u8]);
+        let _: &dyn core::iter::FusedIterator<Item = Result<(u8, u8), ZipExactIterError>> = &pairs;
+        assert_eq!(pairs.next(), Some(Ok((1, 2))));
+        assert_eq!(pairs.next(), None);
+        assert_eq!(pairs.next(), None);
+    }
+
+    #[test]
+    fn associative_reduction_handles_empty_singleton_and_grouped_inputs() {
+        assert_eq!(reduce_assoc([], u32::wrapping_add), None);
+        assert_eq!(reduce_assoc([7u32], |_, _| panic!("singleton combined")), Some(7));
+        let sum = reduce_assoc([1, 2, 3, 4, 5], u32::wrapping_add);
+        assert_eq!(sum, Some(15));
+        assert_eq!(sum, reduce_assoc([3, 7, 5], u32::wrapping_add));
+        // Left projection is associative and sensitive to input order.
+        assert_eq!(reduce_assoc([1, 2, 3], |first, _| first), Some(1));
+    }
+
+    #[test]
+    fn zip_exact_equal_lengths_forward_exact_size_and_fused() -> Result<(), ZipExactError> {
         let a = [10u32, 20, 30, 40];
         let b = [b'a', b'b', b'c', b'd'];
 
-        let mut it = try_zip_exact(&a, &b).expect("equal lengths succeed");
+        let mut it = try_zip_exact(&a, &b)?;
         assert_eq!(ExactSizeIterator::len(&it), 4);
         assert_eq!(it.size_hint(), (4, Some(4)));
         assert!(!it.is_empty());
@@ -467,18 +665,20 @@ mod tests {
         // Fused: repeated calls stay None.
         assert_eq!(it.next(), None);
         assert_eq!(it.next_back(), None);
+        Ok(())
     }
 
     #[test]
-    fn zip_exact_empty_slices() {
+    fn zip_exact_empty_slices() -> Result<(), ZipExactError> {
         let a: [u32; 0] = [];
         let b: [&str; 0] = [];
-        let mut it = try_zip_exact(&a, &b).expect("both empty succeed");
+        let mut it = try_zip_exact(&a, &b)?;
         assert_eq!(ExactSizeIterator::len(&it), 0);
         assert_eq!(it.size_hint(), (0, Some(0)));
         assert!(it.is_empty());
         assert_eq!(it.next(), None);
         assert_eq!(it.next_back(), None);
+        Ok(())
     }
 
     #[test]
@@ -486,16 +686,18 @@ mod tests {
         let short = [1u8, 2];
         let long = [10u16, 20, 30, 40];
 
-        let err_lt = try_zip_exact(&short, &long).expect_err("2 != 4");
-        assert_eq!(err_lt, LengthMismatch { left: 2, right: 4 });
+        let err_lt = expect_err(try_zip_exact(&short, &long));
+        assert_eq!(err_lt, ZipExactError { left: 2, right: 4 });
 
-        let err_gt = try_zip_exact(&long, &short).expect_err("4 != 2");
-        assert_eq!(err_gt, LengthMismatch { left: 4, right: 2 });
+        let err_gt = expect_err(try_zip_exact(&long, &short));
+        assert_eq!(err_gt, ZipExactError { left: 4, right: 2 });
 
-        let alloc = blaze_own::testing::heap().alloc();
-        let rendered = crate::mem::format_in!(alloc, "{err_lt}");
-        assert!(rendered.as_str().contains("left has 2 elements"));
-        assert!(rendered.as_str().contains("right has 4 elements"));
+        let mut rendered = FixedString::<96>::new();
+        assert_eq!(write!(&mut rendered, "{err_lt}"), Ok(()));
+        assert_eq!(
+            rendered.as_str(),
+            "slice length mismatch in zip_exact: left has 2 elements, right has 4 elements"
+        );
 
         // Verify `core::error::Error` impl is usable as a trait object.
         let _: &dyn core::error::Error = &err_lt;
@@ -565,12 +767,12 @@ mod tests {
     }
 
     #[test]
-    fn zip_exact_mut_forward_back_and_mismatch() {
+    fn zip_exact_mut_forward_back_and_mismatch() -> Result<(), LengthMismatch> {
         let mut a = [1u32, 2, 3, 4];
         let mut b = [10u32, 20, 30, 40];
 
         {
-            let mut it = try_zip_exact_mut(&mut a, &mut b).expect("equal lengths");
+            let mut it = try_zip_exact_mut(&mut a, &mut b)?;
             assert_eq!(ExactSizeIterator::len(&it), 4);
             assert_eq!(it.size_hint(), (4, Some(4)));
             if let Some((x, y)) = it.next() {
@@ -590,8 +792,9 @@ mod tests {
         assert_eq!(b, [1, 21, 31, 0]);
 
         let mut short = [1u32];
-        let err = try_zip_exact_mut(&mut short, &mut b).expect_err("1 != 4");
+        let err = expect_err(try_zip_exact_mut(&mut short, &mut b));
         assert_eq!(err, LengthMismatch { left: 1, right: 4 });
+        Ok(())
     }
 
     #[test]
@@ -603,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn zip_exact_mut_left_forward_back_nth_and_mismatch() {
+    fn zip_exact_mut_left_forward_back_nth_and_mismatch() -> Result<(), LengthMismatch> {
         let mut dst = [0u32; 4];
         let src = [3u32, 5, 7, 11];
 
@@ -613,7 +816,7 @@ mod tests {
         assert_eq!(dst, [9, 25, 49, 121]);
 
         {
-            let mut it = try_zip_exact_mut_left(&mut dst, &src).expect("equal lengths");
+            let mut it = try_zip_exact_mut_left(&mut dst, &src)?;
             assert_eq!(ExactSizeIterator::len(&it), 4);
             if let Some((d, &s)) = it.nth(1) {
                 *d += s;
@@ -626,8 +829,9 @@ mod tests {
         }
         assert_eq!(dst, [9, 30, 49, 110]);
 
-        let err = try_zip_exact_mut_left(&mut dst[..2], &src).expect_err("2 != 4");
+        let err = expect_err(try_zip_exact_mut_left(&mut dst[..2], &src));
         assert_eq!(err, LengthMismatch { left: 2, right: 4 });
+        Ok(())
     }
 
     #[test]
