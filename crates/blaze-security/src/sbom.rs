@@ -259,6 +259,9 @@ impl VerifiedSbom {
 /// Errors refused when building/encoding a canonical SBOM.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SbomBuildError {
+    PackageCountOverflow { count: usize, cause: core::num::TryFromIntError },
+    FunctionCountOverflow { count: usize, cause: core::num::TryFromIntError },
+    StringLengthOverflow { len: usize, cause: core::num::TryFromIntError },
     TooManyPackages { count: usize },
     TooManyFunctions { count: usize },
     InvalidCallerIndex { fn_index: u32, caller_idx: u32, fn_count: u32 },
@@ -276,12 +279,82 @@ pub enum SbomVerifyError {
     InvalidMagic,
     UnsupportedVersion { version: u8 },
     Truncated,
-    InvalidUtf8,
+    InvalidUtf8(core::str::Utf8Error),
     TooManyPackages { count: u32 },
     TooManyFunctions { count: u32 },
     InvalidCallerIndex { fn_index: u32, caller_idx: u32, fn_count: u32 },
     CallerCycle { fn_index: u32 },
     TrailingBytes { remaining: usize },
+}
+
+impl fmt::Display for SbomBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PackageCountOverflow { count, cause } => {
+                write!(f, "SBOM package count {count} does not fit u32: {cause}")
+            }
+            Self::FunctionCountOverflow { count, cause } => {
+                write!(f, "SBOM function count {count} does not fit u32: {cause}")
+            }
+            Self::StringLengthOverflow { len, cause } => {
+                write!(f, "SBOM string length {len} does not fit u32: {cause}")
+            }
+            Self::TooManyPackages { count } => write!(f, "too many SBOM packages ({count})"),
+            Self::TooManyFunctions { count } => write!(f, "too many SBOM functions ({count})"),
+            Self::InvalidCallerIndex { fn_index, caller_idx, fn_count } => write!(
+                f, "SBOM function {fn_index} has caller {caller_idx} outside 0..{fn_count}"
+            ),
+            Self::CallerCycle { fn_index } => write!(f, "SBOM caller cycle from function {fn_index}"),
+            Self::PayloadTooLarge { len, max } => write!(f, "SBOM too large ({len} > {max} bytes)"),
+        }
+    }
+}
+
+impl core::error::Error for SbomBuildError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::PackageCountOverflow { cause, .. } | Self::FunctionCountOverflow { cause, .. }
+            | Self::StringLengthOverflow { cause, .. } => Some(cause),
+            Self::TooManyPackages { .. } | Self::TooManyFunctions { .. }
+            | Self::InvalidCallerIndex { .. } | Self::CallerCycle { .. }
+            | Self::PayloadTooLarge { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for SbomVerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge { len, max } => write!(f, "SBOM too large ({len} > {max} bytes)"),
+            Self::PublicKeyMismatch => f.write_str("SBOM public key mismatch"),
+            Self::DigestMismatch => f.write_str("SBOM digest mismatch"),
+            Self::InvalidSignature(reason) => write!(f, "invalid SBOM signature: {reason}"),
+            Self::InvalidMagic => f.write_str("invalid SBOM magic"),
+            Self::UnsupportedVersion { version } => write!(f, "unsupported SBOM version {version}"),
+            Self::Truncated => f.write_str("truncated SBOM"),
+            Self::InvalidUtf8(cause) => write!(f, "invalid UTF-8 in SBOM: {cause}"),
+            Self::TooManyPackages { count } => write!(f, "too many SBOM packages ({count})"),
+            Self::TooManyFunctions { count } => write!(f, "too many SBOM functions ({count})"),
+            Self::InvalidCallerIndex { fn_index, caller_idx, fn_count } => write!(
+                f, "SBOM function {fn_index} has caller {caller_idx} outside 0..{fn_count}"
+            ),
+            Self::CallerCycle { fn_index } => write!(f, "SBOM caller cycle from function {fn_index}"),
+            Self::TrailingBytes { remaining } => write!(f, "{remaining} trailing bytes after SBOM"),
+        }
+    }
+}
+
+impl core::error::Error for SbomVerifyError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidUtf8(cause) => Some(cause),
+            Self::PayloadTooLarge { .. } | Self::PublicKeyMismatch | Self::DigestMismatch
+            | Self::InvalidSignature(..) | Self::InvalidMagic | Self::UnsupportedVersion { .. }
+            | Self::Truncated | Self::TooManyPackages { .. } | Self::TooManyFunctions { .. }
+            | Self::InvalidCallerIndex { .. } | Self::CallerCycle { .. }
+            | Self::TrailingBytes { .. } => None,
+        }
+    }
 }
 
 /// Mathematical reachability verdict for a CVE query against a [`VerifiedSbom`].
@@ -398,7 +471,8 @@ fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), SbomBuildError> using allo
     if end > MAX_SBOM_BYTES {
         return Err(too_large);
     }
-    let len = u32::try_from(s.len()).map_err(|_| too_large)?;
+    let len = u32::try_from(s.len())
+        .map_err(|cause| SbomBuildError::StringLengthOverflow { len: s.len(), cause })?;
     push_u32(out, len);
     out.extend_from_slice(s.as_bytes());
     Ok(())
@@ -412,13 +486,16 @@ pub fn encode_canonical_sbom(input: &BuildSbomInput) -> Result<Vec<u8>, SbomBuil
 using alloc: Alloc<'_>
 {
     let cap = alloc;
-    let too_many_pkgs = SbomBuildError::TooManyPackages { count: input.packages.len() };
-    let pkg_count = u32::try_from(input.packages.len()).map_err(|_| too_many_pkgs)?;
+    let count = input.packages.len();
+    let pkg_count = u32::try_from(count)
+        .map_err(|cause| SbomBuildError::PackageCountOverflow { count, cause })?;
     if pkg_count > MAX_SBOM_PACKAGES {
-        return Err(too_many_pkgs);
+        return Err(SbomBuildError::TooManyPackages { count });
     }
-    let too_many_fns = SbomBuildError::TooManyFunctions { count: input.reachable_fns.len() };
-    let fn_count = u32::try_from(input.reachable_fns.len()).map_err(|_| too_many_fns)?;
+    let count = input.reachable_fns.len();
+    let too_many_fns = SbomBuildError::TooManyFunctions { count };
+    let fn_count = u32::try_from(count)
+        .map_err(|cause| SbomBuildError::FunctionCountOverflow { count, cause })?;
     if fn_count > MAX_SBOM_FNS {
         return Err(too_many_fns);
     }

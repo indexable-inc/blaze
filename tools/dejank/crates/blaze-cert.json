@@ -165,6 +165,19 @@
         "crates/blaze-cert/src/tv.rs",
         "crates/blaze-cert/src/type_borrow_cert.rs"
       ]
+    },
+    {
+      "lane": "H384",
+      "severity": "P1",
+      "summary": "Preserve certificate conversion failures and check walk depth directly",
+      "mechanism": "Retain integer parse kinds, UTF-8 errors and narrowing causes at seven sites. Check depth against u32::MAX before conversion to preserve SolveError::Limit(Limit::Walk).",
+      "files": [
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/lean_kernel.rs"
+      ]
     }
   ],
   "open": [],
@@ -191,6 +204,7 @@
     "H277 Both text formats match on version, kind or k, five effect bits, spec/impl/cert/envelope hex digests, byte-counted item and proof blocks and exact END trailers. BLAKE3 domains blaze.pcc.cert.v1, blaze.pcc.envelope.v1, blaze.kind.cert.v1 and blaze.kind.envelope.v1 end in NUL. Hash inputs use LE u32 versions/depths and LE u64 lengths. Verification checks digests, required effects and LRAT or Lean theorem replay. No digital signature or independent source-byte comparison is part of wire verification. No API or format drift found.",
     "H304 static audit of all 23 production files found no remaining violations of the six safe-by-default rules. Public APIs, wire formats and constant-time digest comparisons are unchanged. No compilation or tests ran.",
     "H350 static review found no production as casts. Certificate columns use blaze_own::cap::Vec. Builder and Checker now share RowEncoder logic. Each encoder reuses its own blaze_own::Vec because blaze_solve::canon::Canon::pred and term require that concrete output type. Structural unification only needs an empty local solver vector. Solver environment and read export APIs also require concrete vectors in fixtures. Higher-ranked teardown callbacks use typed coercions. The casts in format_rust are generated text. No compilation or tests ran.",
-    "H357 static review of 25 source files found no allow attributes, ignored results, production as casts or legacy containers. Improved LRAT and PCC diagnostics and proof limit handling. Kept 8 conversions to existing domain errors. Removed 2 macros and kept proof_kind! to generate trait implementations. No compilation or tests ran."
+    "H357 static review of 25 source files found no allow attributes, ignored results, production as casts or legacy containers. Improved LRAT and PCC diagnostics and proof limit handling. Kept 8 conversions to existing domain errors. Removed 2 macros and kept proof_kind! to generate trait implementations. No compilation or tests ran.",
+    "H384 static review found zero remaining cause-discarding map_err closures across the eight sites. No builds or tests ran."
   ]
 }

@@ -71,7 +71,28 @@ pub enum NotCertifiable {
     Build(BuildError),
     Stop(Stop),
     TooMany { rows: usize },
+    RowOverflow(blaze_int::Narrowed),
     TooDeep { depth: usize },
+}
+
+impl core::fmt::Display for NotCertifiable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "blaze-cert: cannot certify goal: {self:?}")
+    }
+}
+
+impl core::error::Error for NotCertifiable {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::RowOverflow(cause) => Some(cause),
+            Self::Refused(cause) => Some(cause),
+            Self::Build(cause) => Some(cause),
+            Self::Stop(Stop::Error(cause)) => Some(cause),
+            Self::Unsupported { .. } | Self::Goal { .. } | Self::Inference { .. }
+            | Self::NoChoice { .. } | Self::Unconstrained { .. } | Self::Stop(Stop::Need(_))
+            | Self::TooMany { .. } | Self::TooDeep { .. } => None,
+        }
+    }
 }
 
 impl NotCertifiable {
@@ -88,7 +109,7 @@ impl NotCertifiable {
             NotCertifiable::Refused(_) => 5,
             NotCertifiable::Build(_) => 6,
             NotCertifiable::Stop(_) => 7,
-            NotCertifiable::TooMany { .. } => 8,
+            NotCertifiable::TooMany { .. } | NotCertifiable::RowOverflow(_) => 8,
             NotCertifiable::TooDeep { .. } => 9,
         }
     }
@@ -369,7 +390,7 @@ impl<'a> Emitter<'a> {
         goal: Pred,
         row: usize,
     ) -> Result<(), NotCertifiable> {
-        let step = StepId(len32(row).map_err(|_| NotCertifiable::TooMany { rows: row })?);
+        let step = StepId(len32(row).map_err(NotCertifiable::RowOverflow)?);
         let rule = self.rule_of(solver, tys, ask, mode, env, goal)?;
         let args_lo = self.args.0.len();
         match rule {

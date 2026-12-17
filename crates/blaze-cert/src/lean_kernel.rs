@@ -282,7 +282,7 @@ impl StoredDecl {
 /// Specific `.export` parsing error category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportParseKind {
-    InvalidInteger,
+    InvalidInteger(core::num::IntErrorKind),
     InvalidHeader,
     InvalidName,
     DuplicateIndex(u32),
@@ -294,6 +294,23 @@ pub enum ExportParseKind {
     UnknownExprIndex(u32),
     InvalidBinderInfo,
     InvalidHexString,
+    InvalidHexByte(core::num::IntErrorKind),
+    InvalidUtf8(core::str::Utf8Error),
+}
+
+impl fmt::Display for ExportParseKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl core::error::Error for ExportParseKind {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::InvalidUtf8(cause) = self {
+            return Some(cause);
+        }
+        None
+    }
 }
 
 /// Typed error returned by the Lean 4 kernel checker.
@@ -332,6 +349,10 @@ pub enum KernelError {
     FuelExhausted,
     /// Recursion depth guard exceeded.
     DepthExceeded,
+    /// Kernel index cannot fit the 32-bit table format.
+    IndexOverflow { index: usize, cause: core::num::TryFromIntError },
+    /// Signed literal outside the supported range for natural numbers.
+    NatLiteralOutOfRange { value: i128, cause: core::num::TryFromIntError },
     /// Malformed line in a Lean 4 `.export` certificate.
     ExportParseError { line: u32, kind: ExportParseKind },
 }
@@ -342,12 +363,35 @@ impl fmt::Display for KernelError {
     }
 }
 
-impl core::error::Error for KernelError {}
+impl core::error::Error for KernelError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::IndexOverflow { cause, .. } | Self::NatLiteralOutOfRange { cause, .. } => Some(cause),
+            Self::ExportParseError { kind, .. } => Some(kind),
+            Self::TypeMismatch { .. }
+            | Self::DisallowedAxiom { .. }
+            | Self::NotAProp { .. }
+            | Self::NotAFunction { .. }
+            | Self::NotASort { .. }
+            | Self::UnknownConst(_)
+            | Self::DuplicateDecl(_)
+            | Self::DuplicateLevelParam(_)
+            | Self::UnknownLevelParam(_)
+            | Self::LevelParamCountMismatch { .. }
+            | Self::LooseBVar(_)
+            | Self::InvalidProjection { .. }
+            | Self::InvalidInductive(_)
+            | Self::NotATheorem(_)
+            | Self::FuelExhausted
+            | Self::DepthExceeded => None,
+        }
+    }
+}
 
 /// Kernel tables, proof nodes and export line numbers share a 32-bit limit.
 /// Running out of indices is a resource limit, never evidence of an unsolvable goal.
 pub(super) fn kernel_index(index: usize) -> Result<u32, KernelError> {
-    u32::try_from(index).map_err(|_| KernelError::DepthExceeded)
+    u32::try_from(index).map_err(|cause| KernelError::IndexOverflow { index, cause })
 }
 
 /// Proof verification summary returned by [`KernelEnv::verify_theorem`].
@@ -3588,7 +3632,10 @@ impl<'a> KernelEnv<'a> {
                     let check = self.infer_sort_impl(expected, false, 0, &mut budget)
                         .and_then(|_| self.is_def_eq_impl(actual, expected, 0, &mut budget));
                     if !check.map_err(|cause| {
-                        if matches!(cause, KernelError::DepthExceeded | KernelError::FuelExhausted) {
+                        if matches!(
+                            cause,
+                            KernelError::DepthExceeded | KernelError::FuelExhausted | KernelError::IndexOverflow { .. }
+                        ) {
                             cause
                         } else {
                             error
@@ -4153,23 +4200,22 @@ impl<'a> KernelEnv<'a> {
                         summary.exprs += 1;
                     }
                     "#ELS" => {
-                        let invalid_hex = KernelError::ExportParseError {
-                            line: line_no,
-                            kind: ExportParseKind::InvalidHexString,
-                        };
+                        let invalid = |kind| KernelError::ExportParseError { line: line_no, kind };
                         let bytes = with alloc = self.alloc {
                             let mut bytes = guard(Vec::new(), alloc);
                             for hex_tok in &mut tokens {
                                 // from_str_radix accepts a leading plus, but #ELS requires two digits.
                                 if hex_tok.len() != 2 || hex_tok.starts_with('+') {
-                                    return Err(invalid_hex);
+                                    return Err(invalid(ExportParseKind::InvalidHexString));
                                 }
-                                let b = u8::from_str_radix(hex_tok, 16).map_err(|_| invalid_hex)?;
+                                let b = u8::from_str_radix(hex_tok, 16)
+                                    .map_err(|cause| invalid(ExportParseKind::InvalidHexByte(*cause.kind())))?;
                                 bytes.0.push(b);
                             }
                             bytes
                         };
-                        let text = core::str::from_utf8(bytes.0.as_slice()).map_err(|_| invalid_hex)?;
+                        let text = core::str::from_utf8(bytes.0.as_slice())
+                            .map_err(|cause| invalid(ExportParseKind::InvalidUtf8(cause)))?;
                         let s_id = self.intern_name(text);
                         if s_id.0 == u32::MAX {
                             return Err(KernelError::DepthExceeded);
@@ -4799,11 +4845,11 @@ fn parse_export_uint<T: core::str::FromStr<Err = core::num::ParseIntError>>(
     s: &str,
     line: u32,
 ) -> Result<T, KernelError> {
-    let invalid = KernelError::ExportParseError { line, kind: ExportParseKind::InvalidInteger };
+    let invalid = |kind| KernelError::ExportParseError { line, kind: ExportParseKind::InvalidInteger(kind) };
     if s.starts_with('+') {
-        return Err(invalid);
+        return Err(invalid(core::num::IntErrorKind::InvalidDigit));
     }
-    s.parse::<T>().map_err(|_| invalid)
+    s.parse::<T>().map_err(|cause| invalid(*cause.kind()))
 }
 
 fn parse_u32_tok<'s>(

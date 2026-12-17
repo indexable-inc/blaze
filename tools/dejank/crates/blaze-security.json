@@ -59,6 +59,20 @@
         "crates/blaze-security/src/signing.rs",
         "crates/blaze-security/src/tlog.rs"
       ]
+    },
+    {
+      "lane": "H384",
+      "severity": "P1",
+      "summary": "Preserve codec errors and use bstd secrets for Ed25519 signing",
+      "mechanism": "Expose UTF-8 and integer conversion failures through Error::source in the hop chain, capability lock and SBOM codecs. Replace manual scrubbing with bstd secrets for seven production byte buffers and three limb arrays.",
+      "files": [
+        "crates/blaze-security/src/cap_lock.rs",
+        "crates/blaze-security/src/hop_chain.rs",
+        "crates/blaze-security/src/lib.rs",
+        "crates/blaze-security/src/sbom.rs",
+        "crates/blaze-security/src/signing.rs",
+        "crates/blaze-security/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -78,6 +92,7 @@
     "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. Retained the supported is_some_and guard around ct_eq_32. Unconditional forbid(unsafe_code), constant-time comparisons and SecretScalar and Ed25519SigningKey cleanup are unchanged.",
     "H304 static review of all six production safety rules found no remaining violations. Capacity requests are bounded. Constant-time comparisons and secret cleanup remain in place. No compilation or tests run.",
     "H350 static review found no production as casts. All vectors already use bstd::cap::Vec, re-exported from blaze-own. Digest comparisons, signing cleanup and forbid(unsafe_code) are unchanged. No compilation or tests ran.",
-    "H357 static review of 9 source files found no allow attributes, ignored results, production as casts or legacy containers. Consolidated 3 decoding cursors around WireSlice. Kept 9 conversions to existing domain errors. No compilation or tests ran."
+    "H357 static review of 9 source files found no allow attributes, ignored results, production as casts or legacy containers. Consolidated 3 decoding cursors around WireSlice. Kept 9 conversions to existing domain errors. No compilation or tests ran.",
+    "H384 static review found all nine lossy map_err sites resolved. The public signing methods, no_std and forbid(unsafe_code) remain intact. No builds or tests ran, including RFC 8032 vectors."
   ]
 }

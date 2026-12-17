@@ -116,10 +116,12 @@ impl<'a, E: Copy> Cursor<'a, E> {
         self.wire.take_u32_le().ok_or(self.truncated)
     }
 
-    fn take_str(&mut self, invalid_utf8: E) -> Result<String, E> using alloc: Alloc<'_> {
+    fn take_str(&mut self, invalid_utf8: fn(core::str::Utf8Error) -> E) -> Result<String, E>
+    using alloc: Alloc<'_>
+    {
         let len = bstd::int::idx(self.take_u32()?);
         let bytes = self.wire.take_bytes(len).ok_or(self.truncated)?;
-        let text = core::str::from_utf8(bytes).map_err(|_| invalid_utf8)?;
+        let text = core::str::from_utf8(bytes).map_err(invalid_utf8)?;
         Ok(String::from_str(text))
     }
 }

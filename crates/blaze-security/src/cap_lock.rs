@@ -503,7 +503,11 @@ pub enum CapLockCodecError {
     /// Stream ended before the expected field completed.
     Truncated,
     /// String field was not valid UTF-8.
-    InvalidUtf8,
+    InvalidUtf8(core::str::Utf8Error),
+    /// Entry count could not be encoded in the u32 header.
+    EntryCountOverflow { count: usize, cause: core::num::TryFromIntError },
+    /// String length could not be encoded in the u32 length prefix.
+    StringLengthOverflow { len: usize, cause: core::num::TryFromIntError },
     /// `granted_caps` carried unknown reserved bits.
     InvalidCapMask { entry_index: u32, raw_bits: u16 },
     /// `has_unsafe_digest` tag byte was neither `0` nor `1`.
@@ -530,7 +534,13 @@ impl fmt::Display for CapLockCodecError {
                 write!(f, "unsupported capability lockfile version {version}")
             }
             CapLockCodecError::Truncated => f.write_str("truncated capability lockfile"),
-            CapLockCodecError::InvalidUtf8 => f.write_str("invalid UTF-8 in capability lockfile"),
+            Self::InvalidUtf8(cause) => write!(f, "invalid UTF-8 in capability lockfile: {cause}"),
+            Self::EntryCountOverflow { count, cause } => {
+                write!(f, "capability lockfile entry count {count} does not fit u32: {cause}")
+            }
+            Self::StringLengthOverflow { len, cause } => {
+                write!(f, "capability lockfile string length {len} does not fit u32: {cause}")
+            }
             CapLockCodecError::InvalidCapMask { entry_index, raw_bits } => write!(
                 f,
                 "invalid capability mask 0x{raw_bits:04x} at lock entry {entry_index}"
@@ -547,6 +557,20 @@ impl fmt::Display for CapLockCodecError {
             CapLockCodecError::TrailingBytes { remaining } => {
                 write!(f, "{remaining} trailing bytes in capability lockfile")
             }
+        }
+    }
+}
+
+impl core::error::Error for CapLockCodecError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidUtf8(cause) => Some(cause),
+            Self::EntryCountOverflow { cause, .. }
+            | Self::StringLengthOverflow { cause, .. } => Some(cause),
+            Self::TooManyEntries { .. } | Self::PayloadTooLarge { .. } | Self::InvalidMagic
+            | Self::UnsupportedVersion { .. } | Self::Truncated | Self::InvalidCapMask { .. }
+            | Self::InvalidUnsafeTag { .. } | Self::DuplicateCrate { .. }
+            | Self::NonCanonicalOrder { .. } | Self::TrailingBytes { .. } => None,
         }
     }
 }
@@ -843,10 +867,8 @@ using alloc: Alloc<'_>
 fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), CapLockCodecError>
 using alloc: Alloc<'_>
 {
-    let len = u32::try_from(s.len()).map_err(|_| CapLockCodecError::PayloadTooLarge {
-        len: s.len(),
-        max: MAX_CAP_LOCK_BYTES,
-    })?;
+    let len = u32::try_from(s.len())
+        .map_err(|cause| CapLockCodecError::StringLengthOverflow { len: s.len(), cause })?;
     push_u32(out, len);
     out.extend_from_slice(s.as_bytes());
     Ok(())
@@ -859,7 +881,8 @@ using alloc: Alloc<'_>
 {
     let cap = alloc;
     let count = entries.len();
-    let count_u32 = u32::try_from(count).map_err(|_| CapLockCodecError::TooManyEntries { count })?;
+    let count_u32 = u32::try_from(count)
+        .map_err(|cause| CapLockCodecError::EntryCountOverflow { count, cause })?;
     if count_u32 > MAX_CAP_LOCK_ENTRIES {
         return Err(CapLockCodecError::TooManyEntries { count });
     }
