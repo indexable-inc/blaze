@@ -308,6 +308,100 @@ fn count(func: &Func<TestHeap>, op: Op) -> usize {
     (0..view.len()).filter(|&at| view.op(at) == op).count()
 }
 
+#[test]
+fn a_saved_poll_argument_survives_suspend() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let [entry, resume, cancel] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let _state = b.param(Ty::PTR);
+    let cx = b.param(Ty::I64);
+    let saved = b.slot(8, 3, SlotKind::Named);
+    let ptr = b.slot_addr(saved);
+    b.store(Flags::NONE, cx, ptr, 0, MemAttrs::default());
+    b.suspend(0, resume, cancel, &[cx]);
+    b.begin(resume);
+    let old = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
+    b.ret(&[old]);
+    b.begin(cancel);
+    b.cancelled();
+    let func = b.finish_checked().expect("valid coroutine");
+    let out = scalar_replace(func.view(), TestHeap).expect("preserve the saved context");
+    assert_eq!(out.view(), func.view());
+}
+
+#[test]
+fn split_accesses_preserve_unspecified_bytes_until_freeze_or_overwrite() {
+    for freeze in [false, true] {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let slot = b.slot(8, 3, SlotKind::Named);
+        let ptr = b.slot_addr(slot);
+        let word = b.iconst(Ty::I32, 17);
+        if !freeze {
+            let empty = b.uninit(Ty::I64);
+            b.store(Flags::NONE, empty, ptr, 0, MemAttrs::default());
+            b.store(Flags::NONE, word, ptr, 4, MemAttrs::default());
+        }
+        b.store(Flags::NONE, word, ptr, 0, MemAttrs::default());
+        let wide = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
+        let result = if freeze { b.unary(Op::Freeze, Flags::NONE, wide) } else { wide };
+        b.ret(&[result]);
+        let func = b.finish_checked().expect("valid mixed-width slot");
+        let out = scalar_replace(func.view(), TestHeap).expect("preserve unspecified bytes");
+        assert_eq!(out.view(), func.view());
+    }
+}
+
+#[test]
+fn split_stores_reject_unspecified_arguments_selects_and_block_parameters() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[super::defined_param(Ty::I1), Param::of(Ty::I64)], &[]);
+    b.set_signature(sig);
+    let [entry, join] = [(); 2].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let flag = b.param(Ty::I1);
+    let arg = b.param(Ty::I64);
+    let empty = b.uninit(Ty::I64);
+    let zero = b.iconst(Ty::I64, 0);
+    let selected = b.select(Flags::NONE, flag, empty, zero);
+    b.br(Flags::NONE, flag, (join, &[empty]), (join, &[zero]));
+    b.begin(join);
+    let forwarded = b.param(Ty::I64);
+    let word = b.iconst(Ty::I32, 17);
+    for value in [arg, selected, forwarded] {
+        let slot = b.slot(8, 3, SlotKind::Named);
+        let ptr = b.slot_addr(slot);
+        b.store(Flags::NONE, value, ptr, 0, MemAttrs::default());
+        for offset in [0, 4] {
+            b.store(Flags::NONE, word, ptr, offset, MemAttrs::default());
+        }
+    }
+    b.ret(&[]);
+    let func = b.finish_checked().expect("valid forwarded stores");
+    let out = scalar_replace(func.view(), TestHeap).expect("avoid observing unspecified bytes");
+    assert_eq!(out.view(), func.view());
+}
+
+#[test]
+fn scalar_replace_rejects_bad_value_even_without_slots() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    signature(&mut b);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let _y = b.param(Ty::I64);
+    b.ret(&[x]);
+    let func = b.finish_checked().expect("valid return");
+    let mut bad = func.view();
+    bad.extra = &[1, u32::MAX];
+    assert!(matches!(scalar_replace(bad, TestHeap), Err(super::SimplifyError::Verify(_))));
+}
+
 /// `f(a, b)`: two cells of one slot written with `a` and `b`, read back, subtracted. The slot
 /// and every memory instruction go; `f(7, 3)` still returns 4. Prints "test
 /// simplify::sroa_tests::a_slot_only_loaded_and_stored_becomes_values ... ok".
@@ -398,7 +492,8 @@ fn check_split(b: Builder<TestHeap, Full>, cases: &[[u128; 2]]) -> Func<TestHeap
 fn both_halves_kill_the_incoming_word_unless_read_between_stores() {
     for early in [false, true] {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        signature(&mut b);
+        let sig = b.sig(Conv::C, Variadic::No, &[super::defined_param(Ty::I64); 2], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
         let [entry, left, right, join] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
         let (x, y) = (b.param(Ty::I64), b.param(Ty::I64));
@@ -520,7 +615,7 @@ fn external_point_copy_splits_only_for_a_plain_single_use_outside_loops() {
 fn overlapping_equal_width_constants_and_offset_four_enum_payload_promote() {
     for constants in [true, false] {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 2], &[Param::of(Ty::I64); 3]);
+        let sig = b.sig(Conv::C, Variadic::No, &[super::defined_param(Ty::I64); 2], &[Param::of(Ty::I64); 3]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
@@ -637,8 +732,8 @@ fn observe_sum(func: &Func<TestHeap>) -> Func<TestHeap> {
     b.ret(&[sum]);
     let reader = Reader(b.finish_checked().expect("reader builds"));
     let out = inline_trivial(func.view(), BodyId([0; 32]), &reader, TRIVIAL, TestHeap).expect("reader inlines");
-    assert_eq!(count(&out.func, Op::Call), 0);
-    out.func
+    assert_eq!(count(out.func(), Op::Call), 0);
+    out.into_func()
 }
 
 fn accumulator(escape: Escape) -> (Func<TestHeap>, Block) {

@@ -64,6 +64,53 @@ fn a_sub_of_constants_folds_to_the_evaluators_value() {
     assert_eq!(returned_int(&ran), 254);
 }
 
+#[test]
+fn propagation_rejects_missing_arguments_even_on_an_untaken_edge() {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let merge = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let on = b.iconst(Ty::I1, 1);
+    let value = b.iconst(Ty::I32, 42);
+    b.br(Flags::NONE, on, (merge, &[value]), (merge, &[]));
+    b.begin(merge);
+    let param = b.param(Ty::I32);
+    b.ret(&[param]);
+    let invalid = b.finish_unverified().unwrap();
+    assert!(matches!(propagate(invalid.view(), TestHeap), Err(super::SimplifyError::Verify(_))));
+}
+
+#[test]
+fn propagation_preserves_i64_traps_and_masked_shifts() {
+    let min = 1u128 << 63;
+    let minus_one = u128::from(u64::MAX);
+    for (op, rhs, expected) in [
+        (Op::Sdiv, minus_one, None),
+        (Op::Srem, minus_one, Some(0)),
+        (Op::Shl, 64, Some(min)),
+        (Op::Lshr, minus_one, Some(1)),
+        (Op::Ashr, minus_one, Some(minus_one)),
+        (Op::Neg, 0, Some(min)),
+    ] {
+        let func = one_block(Ty::I64, |b| {
+            let x = b.iconst(Ty::I64, min);
+            if op == Op::Neg {
+                return b.unary(op, Flags::NONE, x);
+            }
+            let y = b.iconst(Ty::I64, rhs);
+            b.binary(op, Flags::NONE, x, y)
+        });
+        let out = propagate(func.view(), TestHeap).unwrap();
+        let ran = run_in(out.view(), &[], FUEL, TestHeap).unwrap();
+        match expected {
+            Some(value) => assert_eq!(returned_int(&ran), value),
+            None => assert_eq!(ran, Outcome::<TestHeap>::Trapped(Trap::DivOverflow)),
+        }
+    }
+}
+
 /// "Division by zero traps" (lib.rs, Semantics): `7 / 0` is not folded, and still traps.
 /// Expected: `test simplify::prop_tests::a_division_by_zero_stays_and_traps ... ok`.
 #[test]

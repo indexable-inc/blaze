@@ -71,17 +71,21 @@ pub fn scalar_replace_planted<A: Allocator + Copy>(
     plant: Plant,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     // Reaching definitions span entire dominance subtrees, and pointer-phi
     // promotion can move a read onto predecessor edges. Neither models an
-    // ordering cut, even for a barrier without a slot operand.
+    // ordering cut, even for a barrier without a slot operand. A suspend
+    // also refreshes entry parameters: forwarding a stored parameter into
+    // the resume block would read the next poll's value. Wait for splitting.
     if view.slots.is_empty() || (0..view.len()).any(|at| {
         use crate::flags::FlagClass;
-        matches!(view.op(at).info().flags, FlagClass::Atomic | FlagClass::Cmpxchg | FlagClass::Fence)
+        view.op(at) == Op::Suspend
+            // Splitting a frozen load or moving it through an edge can turn
+            // unspecified bytes into ordinary operands before the freeze.
+            || (view.op(at) == Op::Freeze && super::dce::frozen_load(&view, at).is_some())
+            || matches!(view.op(at).info().flags, FlagClass::Atomic | FlagClass::Cmpxchg | FlagClass::Fence)
             || view.flags(at).contains(Flags::VOLATILE)
     }) {
-        if cfg!(debug_assertions) {
-            verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
-        }
         return Ok(view.to_func_in(alloc));
     }
     let promoted = promote_slot_addr_phis(view, alloc)?;
@@ -1918,6 +1922,35 @@ fn split_accesses<A: Allocator + Copy>(
             }
         }
     }
+    // Offset-four enum payloads and crossing words warrant arithmetic.
+    // Leave isolated narrow projections of aligned variable words alone.
+    let split_variable = |a: &Access, layout: &Cuts| {
+        (a.ty == Ty::I64 && a.offset % 8 == 4) || interior(a, layout.store_or_word) != 0
+    };
+    // Storing unspecified bytes is legal. Splitting that store would observe
+    // them with shifts and truncations, even if overwritten before any read.
+    // Reject the whole layout before planning any of its narrower accesses.
+    let mut defined = None;
+    for a in scan.accesses.iter() {
+        let value = match a.kind {
+            Kind::Store { value, .. } => value,
+            Kind::Load | Kind::Reset | Kind::Copy { .. } | Kind::ZeroSet { .. } => continue,
+        };
+        let layout = cuts.get_mut(to_idx(a.slot)).ok_or_else(|| layout_error(0))?;
+        if layout.skip || layout.floats != 0 || interior(a, layout.boundaries) == 0
+            || constant(&view, value).is_some()
+        {
+            continue;
+        }
+        if split_variable(a, layout) {
+            let facts = defined.get_or_insert_with(|| {
+                super::stream_fusion::known_defined(&view, |b| !cfg.preds_of(to_u32(b)).is_empty(), wave_alloc)
+            });
+            if facts.get(to_idx(value)) != Some(&true) {
+                layout.skip = true;
+            }
+        }
+    }
     let n = view.len();
     let mut plan = super::scratch_filled(n, Split::Keep, wave_alloc);
     let mut uses: GuardedVec<'_, u8> = super::scratch_vec(0, wave_alloc);
@@ -1991,11 +2024,7 @@ fn split_accesses<A: Allocator + Copy>(
             let mut o = view.operands(at);
             if view.op(at) == Op::Store {
                 let value = o.value().0;
-                // An offset-four enum payload can have only narrower readers. Also
-                // split aligned words at crossing wide reads, but leave an isolated
-                // narrow projection of a variable aligned word alone.
-                let payload = a.ty == Ty::I64 && a.offset % 8 == 4;
-                if !payload && interior(a, layout.store_or_word) == 0 && constant(&view, value).is_none() {
+                if !split_variable(a, &layout) && constant(&view, value).is_none() {
                     continue;
                 }
             }

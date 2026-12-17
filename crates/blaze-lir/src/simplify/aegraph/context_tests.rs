@@ -3,9 +3,9 @@ use blaze_own::Alloc;
 use super::{AegraphOpts, AegraphOutput, aegraph_optimize};
 use crate::{
     Block, Flags, IntCond, Op, Ty, View,
-    builder::{Builder, Full, Param, Variadic},
+    builder::{Builder, Full, MemAttrs, Param, Variadic},
     eval::{self, Outcome, Val},
-    func::{BlockKind, Conv},
+    func::{BlockKind, Conv, MemAttrsRec},
     verify::verify_in,
 };
 
@@ -30,6 +30,35 @@ fn equivalent(before: View<'_>, after: View<'_>, args: &[Val], alloc: Alloc<'_>)
     let a = eval::run_in(before, args, 10_000, alloc).expect("evaluate input");
     let b = eval::run_in(after, args, 10_000, alloc).expect("evaluate output");
     assert_eq!(a, b, "input {args:?}");
+}
+
+#[test]
+fn frozen_read_does_not_acquire_a_conditional_initialization_requirement() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    for bits in [0, MemAttrsRec::NOUNDEF] {
+        let mut b = builder(alloc, &[Param::of(Ty::PTR), Param::of(Ty::I1)]);
+        let entry = b.create_block(BlockKind::Normal);
+        let initialized = b.create_block(BlockKind::Normal);
+        let unspecified = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let cond = b.param(Ty::I1);
+        let attrs = MemAttrs { bits, ..MemAttrs::default() };
+        let bytes = b.load(Ty::I64, Flags::NONE, ptr, 0, attrs);
+        let frozen = b.unary(Op::Freeze, Flags::NONE, bytes);
+        b.br(Flags::NONE, cond, (initialized, &[]), (unspecified, &[]));
+        b.begin(initialized);
+        let ordinary = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default());
+        b.ret(&[ordinary]);
+        b.begin(unspecified);
+        b.ret(&[frozen]);
+        let func = b.finish_verified().expect("conditional ordinary load");
+        let out = optimize(func.view(), alloc);
+        let v = out.func.view();
+        assert_eq!(count(v, Op::Load), if bits == 0 { 2 } else { 1 });
+        assert_eq!(count(v, Op::Freeze), 1);
+    }
 }
 
 #[test]

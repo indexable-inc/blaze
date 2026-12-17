@@ -437,6 +437,10 @@ pub fn eliminate_partial_redundancies_with_opts<A: Allocator + Copy>(
     opts: PreOpts,
     alloc: A,
 ) -> Result<(Func<A>, PreStats), SimplifyError> {
+    // An omitted edge changes the intersection over predecessors. Validate all
+    // targets, lists and SSA uses before building the CFG, even on no-op paths
+    // where no transformed output will be checked.
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     if view.blocks() < 3 || (opts.max_blocks > 0 && view.blocks() > to_idx(opts.max_blocks)) {
         return Ok((view.to_func_in(alloc), PreStats::default()));
     }
@@ -1101,6 +1105,8 @@ fn pre_round<A: Allocator + Copy>(
     let mut comp = guard_filled(total_words, 0u64, grant);
     let mut antloc = guard_filled(total_words, 0u64, grant);
     let mut transp = guard_filled(total_words, 0u64, grant);
+    let mut through_body = guard_filled(num_nodes, true, grant);
+    let mut through_term = guard_filled(num_nodes, true, grant);
 
     // Real blocks `0..blocks`.
     for b in 0..blocks {
@@ -1108,12 +1114,21 @@ fn pre_round<A: Allocator + Copy>(
         if !cfg.is_reachable(b_u32) {
             continue;
         }
+        // A strict use can observe Uninit forwarded by a parameter or select.
+        // On a path that traps or diverges first, moving that use earlier
+        // introduces UB. Keep availability separate: a result already computed
+        // remains available even across a barrier.
+        let block = Block(b_u32);
+        let term = view.terminator(block);
+        let barrier = (view.params(block).end..term)
+            .find(|&i| !crate::simplify::dce::removable(view.op(i)));
+        set_at(&mut through_body, b, barrier.is_none());
+        set_at(&mut through_term, b, matches!(view.op(term), Op::Jump | Op::Br | Op::Switch));
         for e in 0..num_exprs {
             let root = at(&expr_dom_root, e, 0);
             let sdom = root != b_u32 && cfg.strictly_dominates(root, b_u32);
             let dom = cfg.dominates(root, b_u32);
-            let has_comp = at(&first_in_block, b.saturating_mul(num_exprs).saturating_add(e), NONE)
-                != NONE;
+            let first = at(&first_in_block, b.saturating_mul(num_exprs).saturating_add(e), NONE);
             if sdom {
                 bit_set(&mut in_ok, wpn, b, e);
                 bit_set(&mut transp, wpn, b, e);
@@ -1121,9 +1136,9 @@ fn pre_round<A: Allocator + Copy>(
             if dom {
                 bit_set(&mut out_ok, wpn, b, e);
             }
-            if has_comp {
+            if first != NONE {
                 bit_set(&mut comp, wpn, b, e);
-                if sdom {
+                if sdom && to_idx(first) <= barrier.unwrap_or(term) {
                     bit_set(&mut antloc, wpn, b, e);
                 }
             }
@@ -1165,18 +1180,8 @@ fn pre_round<A: Allocator + Copy>(
     // 6a. ANTICIPATED (`ant_in`, `ant_out`) — backward intersection.
     let mut ant_in = guard_filled(total_words, 0u64, grant);
     let mut ant_out = guard_filled(total_words, 0u64, grant);
-    // Initialize to `in_ok` / `out_ok` (top of the intersection lattice within valid SSA scope).
-    for &n in fwd_order.iter() {
-        let base = n.saturating_mul(wpn);
-        for w in 0..wpn {
-            let mask = if w + 1 == wpn { last_word_mask } else { u64::MAX };
-            let i = base.saturating_add(w);
-            set_at(&mut ant_in, i, at(&in_ok, i, 0) & mask);
-            if !node_succs(n).is_empty() {
-                set_at(&mut ant_out, i, at(&out_ok, i, 0) & mask);
-            }
-        }
-    }
+    // Least fixed point: a cycle that can run forever without computing
+    // the expression is not proof that executing it on entry is safe.
 
     for _ in 0..max_fixpoint_iters {
         let mut changed = false;
@@ -1185,7 +1190,7 @@ fn pre_round<A: Allocator + Copy>(
             let base = n.saturating_mul(wpn);
             for w in 0..wpn {
                 let idx = base.saturating_add(w);
-                let new_out = if succs.is_empty() {
+                let new_out = if succs.is_empty() || !at(&through_term, n, false) {
                     0u64
                 } else {
                     let mut acc = at(&out_ok, idx, 0);
@@ -1195,7 +1200,8 @@ fn pre_round<A: Allocator + Copy>(
                     }
                     acc
                 };
-                let new_in = at(&antloc, idx, 0) | (at(&transp, idx, 0) & new_out);
+                let carried = if at(&through_body, n, false) { new_out } else { 0 };
+                let new_in = at(&antloc, idx, 0) | (at(&transp, idx, 0) & carried);
                 if new_out != at(&ant_out, idx, 0) || new_in != at(&ant_in, idx, 0) {
                     set_at(&mut ant_out, idx, new_out);
                     set_at(&mut ant_in, idx, new_in);
@@ -1382,7 +1388,7 @@ fn pre_round<A: Allocator + Copy>(
         let base = n.saturating_mul(wpn);
         for w in 0..wpn {
             let idx = base.saturating_add(w);
-            let ins = at(&latest_out, idx, 0) & at(&used_out, idx, 0);
+            let ins = at(&latest_out, idx, 0) & at(&used_out, idx, 0) & at(&ant_out, idx, 0);
             let rep = at(&comp, idx, 0) & !at(&latest_in, idx, 0) & at(&avail_in, idx, 0);
             set_at(&mut insert_out, idx, ins);
             set_at(&mut replace_blk, idx, rep);
@@ -2234,6 +2240,41 @@ mod tests {
     }
 
     #[test]
+    fn pre_rejects_invalid_edges_and_uses_before_no_op_returns() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let mid = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        b.jump((mid, &[]));
+        b.begin(mid);
+        b.jump((exit, &[]));
+        b.begin(exit);
+        b.ret(&[x]);
+        let orig = b.finish_checked().unwrap();
+        // Two jumps (target, arity), then a return (arity, value).
+        assert_eq!(orig.view().extra, &[1, 0, 2, 0, 1, 0]);
+        for extra in [
+            [1, 0, 3, 0, 1, 0],        // missing target
+            [1, 0, 2, 0, 1, u32::MAX], // missing value
+            [1, 0, 2, 0, 1, 1],        // jump has no value
+            [1, 0, 2, 0, u32::MAX, 0], // truncated return list
+        ] {
+            let bad = View { extra: &extra, ..orig.view() };
+            for max_blocks in [2, 3] {
+                let opts = PreOpts { max_blocks, verify_output: false, ..PreOpts::default() };
+                assert!(matches!(
+                    eliminate_partial_redundancies_with_opts(bad, opts, TestHeap),
+                    Err(SimplifyError::Verify(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn trivial_phi_chain_through_pass_through_and_self_edge() {
         // Phi i needs phi i+1 to disappear first. The last phi aliases
         // its predecessor, turning that predecessor's other input into self.
@@ -2577,6 +2618,83 @@ mod tests {
                     assert_eq!(before, after);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pre_does_not_observe_uninit_before_a_trap() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let left = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let one = b.iconst(Ty::I64, 1);
+        let zero = b.iconst(Ty::I64, 0);
+        let unknown = b.uninit(Ty::I64);
+        let x = b.select(Flags::NONE, cond, one, unknown);
+        b.br(Flags::NONE, cond, (left, &[]), (merge, &[zero]));
+        b.begin(left);
+        let first = b.binary(Op::Mul, Flags::NONE, x, x);
+        b.jump((merge, &[first]));
+        b.begin(merge);
+        let divisor = b.param(Ty::I64);
+        let q = b.binary(Op::Udiv, Flags::NONE, one, divisor);
+        let second = b.binary(Op::Mul, Flags::NONE, x, x);
+        let sum = b.binary(Op::Add, Flags::NONE, q, second);
+        b.ret(&[sum]);
+        let orig = b.finish_checked().unwrap();
+        let (opt, _) = eliminate_partial_redundancies(orig.view(), TestHeap).unwrap();
+        for view in [orig.view(), opt.view()] {
+            assert_eq!(
+                eval::run_in(view, &[Val::Int(0)], FUEL, TestHeap).unwrap(),
+                Outcome::<TestHeap>::Trapped(Trap::DivByZero)
+            );
+            assert_eq!(
+                eval::run_in(view, &[Val::Int(1)], FUEL, TestHeap).unwrap(),
+                Outcome::<TestHeap>::Returned([Val::Int(2)].to_vec_in(TestHeap))
+            );
+        }
+    }
+
+    #[test]
+    fn pre_does_not_observe_uninit_before_a_nonterminating_loop() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let left = b.create_block(BlockKind::Normal);
+        let header = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let one = b.iconst(Ty::I64, 1);
+        let unknown = b.uninit(Ty::I64);
+        let x = b.select(Flags::NONE, cond, one, unknown);
+        b.br(Flags::NONE, cond, (left, &[]), (header, &[one]));
+        b.begin(left);
+        let first = b.binary(Op::Mul, Flags::NONE, x, x);
+        b.jump((header, &[first]));
+        b.begin(header);
+        let carried = b.param(Ty::I64);
+        b.br(Flags::NONE, cond, (exit, &[]), (header, &[carried]));
+        b.begin(exit);
+        let second = b.binary(Op::Mul, Flags::NONE, x, x);
+        let sum = b.binary(Op::Add, Flags::NONE, carried, second);
+        b.ret(&[sum]);
+        let orig = b.finish_checked().unwrap();
+        let (opt, _) = eliminate_partial_redundancies(orig.view(), TestHeap).unwrap();
+        for view in [orig.view(), opt.view()] {
+            assert_eq!(
+                eval::run_in(view, &[Val::Int(0)], 64, TestHeap).unwrap(),
+                Outcome::<TestHeap>::OutOfFuel
+            );
+            assert_eq!(
+                eval::run_in(view, &[Val::Int(1)], 64, TestHeap).unwrap(),
+                Outcome::<TestHeap>::Returned([Val::Int(2)].to_vec_in(TestHeap))
+            );
         }
     }
 

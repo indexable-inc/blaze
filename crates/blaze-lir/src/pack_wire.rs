@@ -5,7 +5,7 @@
 //! The digest detects damage, it does not replace validation of untrusted input.
 //!
 //! A record admits at most 64 MiB of decoded columns. Decoding checks
-//! structural validity, operation tags and literal widths without allocating verifier
+//! block shape, value references, operation tags and literal widths without allocating verifier
 //! scratch. Call [`crate::verify_in`] for type and dominance proofs.
 //! The packed bytes can start at any address. Word alignment is relative
 //! to the start of the record.
@@ -1491,13 +1491,16 @@ mod codec_tests {
 
     // Recompute the digest to exercise individual checks on untrusted data.
     fn tamper(column: usize, index: usize, value: u8) -> Error {
-        let mut bytes = sample();
-        let at = start(&bytes, column) + index;
+        tamper_record(&mut sample(), column, index, value)
+    }
+
+    fn tamper_record(bytes: &mut [u8], column: usize, index: usize, value: u8) -> Error {
+        let at = start(bytes, column) + index;
         bytes[at] = value;
         let end = bytes.len() - DIGEST;
         let hash = blaze_blake3::hash(&bytes[..end]);
         bytes[end..].copy_from_slice(&hash[..DIGEST]);
-        reject(&bytes)
+        reject(bytes)
     }
 
     #[test]
@@ -1580,6 +1583,45 @@ mod codec_tests {
         assert_eq!(tamper(2, 7, 0x11), Error::BadPaletteIndex);
         assert_eq!(tamper(3, 0, 255), Error::CorruptStream);
         assert!(matches!(tamper(8, 0, 255), Error::InvalidData(_)));
+    }
+
+    #[test]
+    fn packed_blocks_reject_bad_boundaries_entry_edges_and_void_uses() {
+        let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.iconst(Ty::I32, 0);
+        b.jump((exit, &[]));
+        b.begin(exit);
+        b.iconst(Ty::I32, 0);
+        b.binary(Op::Add, Flags::NONE, x, x);
+        b.trap(0);
+        let mut f = b.finish_checked().unwrap();
+        let packed = pack_sample(&f.view()).unwrap();
+        assert_eq!(unpack_lir_in(&packed, TestHeap).unwrap().view(), f.view());
+
+        // The first pair token is Iconst + Add. Substitute Param + Add
+        // without adding a corresponding argument to the incoming jump.
+        let param_add = PAIR_TOKEN[token_index(Op::Param.to_byte())][token_index(Op::Add.to_byte())];
+        // Block starts and extra each have one tag and one-byte lanes.
+        // The former use zigzag deltas, the latter owner index minus value.
+        for (column, offset, encoded, rule) in [
+            (0, 2, param_add, "arguments that are not their block's parameters"),
+            (7, 2, 2, "a block whose last instruction is not a terminator"),
+            (7, 2, 6, "a terminator before its block's end"),
+            (4, 1, 1, "an edge to the entry block, which has no predecessors"),
+            (4, 3, 2, "a use of an instruction that makes no value"),
+        ] {
+            let mut bytes = pack_sample(&f.view()).unwrap();
+            let error = tamper_record(&mut bytes, column, offset, encoded);
+            assert!(matches!(error, Error::InvalidData(e) if e.rule == rule));
+        }
+        f.extra[2] = 1;
+        assert!(matches!(pack_sample(&f.view()), Err(Error::InvalidData(e))
+            if e.rule == "a use of an instruction that makes no value"));
     }
 
     #[test]

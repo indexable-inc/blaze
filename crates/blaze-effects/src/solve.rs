@@ -208,7 +208,7 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
         // Normalize ties before taking the first witness of each strongest mode.
         let via = match &mut *known {
             Known::Scan(s) => {
-                s.calls.sort_unstable_by_key(|c| (c.at.lo, c.at.hi, c.target, c.allocator));
+                s.normalize_calls();
                 s.bound_args.sort_unstable_by_key(|a| (a.at.lo, a.at.hi, a.arg, a.bound, a.value));
                 &mut s.via
             }
@@ -364,12 +364,6 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                     let _grew = add_via(&mut self.via_slot, n, &mut summary, v)?;
                 }
             }
-            // A scan appends each substitution once. Check the complete expansion
-            // before visiting any range so overlapping ranges from a custom source
-            // cannot multiply the work or make the result depend on call order.
-            let valid_ranges = scan.calls.iter().try_fold(scan.subs.len(), |left, call| {
-                left.checked_sub(scan.subs_of(call)?.len())
-            }).is_some();
             for (site, call) in scan.calls.iter().enumerate() {
                 let callee = self.find(call.target)?;
                 if self.nodes.get(usize_of(callee))?.mark.is_some() && !mask.contains(EffectSet::DIVERGE) {
@@ -380,21 +374,12 @@ impl<I: Copy + Ord + core::fmt::Debug> Solver<I> {
                     return None;
                 }
                 if !call.allocator && !mask.contains(EffectSet::STATE) {
-                    match scan.subs_of(call).filter(|_| valid_ranges) {
-                        Some(subs) => {
-                            if edges.try_reserve(subs.len()).is_err() {
-                                return None;
-                            }
-                            for &sub in subs {
-                                edges.push(Dependency { callee, caller: n, site, sub: Some(sub) });
-                            }
-                        }
-                        None => {
-                            // A malformed source lost the argument roots. Charge global
-                            // state rather than assuming the caller owns that memory.
-                            let cause = Cause::Call { callee: call.target, via: None };
-                            let _grew = summary.word(EffectSet::STATE, Witness { at: call.at, cause });
-                        }
+                    let subs = scan.subs_of(call)?;
+                    if edges.try_reserve(subs.len()).is_err() {
+                        return None;
+                    }
+                    for &sub in subs {
+                        edges.push(Dependency { callee, caller: n, site, sub: Some(sub) });
                     }
                 }
             }

@@ -16,7 +16,7 @@ use crate::{
         Conv, FnAttrs, Inline, NONE, ParamKind, ParamRec, RefId, RefKind, RefRec, SigId,
         SigRec, SlotKind, SlotRec,
     },
-    inline::ImportedRef,
+    inline::{ImportedRef, local_data_stays_private},
     lto::{ModuleLto, OptimizedBody},
     simplify::{
         SimplifyError,
@@ -951,6 +951,10 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
     if view.ops.contains(&Op::Suspend.to_byte()) || view.ops.contains(&Op::Cancelled.to_byte()) {
         return Ok(None);
     }
+    // The two halves would own distinct copies of each local allocation.
+    if !local_data_stays_private(view) {
+        return Ok(None);
+    }
     let cfg = CfgAnalysis::build(&view, alloc);
     if !cfg.dom_settled {
         return Err(SimplifyError::Refused { inst: 0, what: "incomplete fast path dominator analysis" });
@@ -986,6 +990,7 @@ fn slow_identity<A: Allocator + Copy>(
 
 /// Outline once, in input order. Existing reference numbers stay local to
 /// their parent, so the copy forwards their origins through ImportedRef.
+/// On error no bodies or imports are published. Reserved capacity may grow.
 pub fn split_leaf_fastpaths<A: Allocator + Copy>(
     module: &mut ModuleLto<A>, opts: FastpathOpts, alloc: A,
 ) -> Result<FastpathModuleResult<A>, SimplifyError> {
@@ -993,12 +998,16 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
     let arena = Erased::new(&alloc);
     let scratch = arena.handle();
     let orig_len = bodies.len();
-    let mut ids = Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(orig_len) });
+    let mut ids = Set::try_new(SetOpts { hasher: FixedState, alloc, capacity: Some(orig_len) })
+        .map_err(|failure| SimplifyError::Refused { inst: 0, what: failure.what() })?;
     for body in bodies.iter() {
         if !ids.insert(body.id) {
             return Err(SimplifyError::Refused { inst: 0, what: "duplicate LTO body identity" });
         }
     }
+    // A later malformed body or refused allocation must not leave a tail call
+    // behind without the corresponding split record. Stage only actual splits.
+    let mut pending = guard_vec(cap::Vec::new(), scratch);
     let mut splits = guard_vec(cap::Vec::new(), scratch);
     let mut stats = FastpathStats::default();
     for i in 0..orig_len {
@@ -1012,7 +1021,12 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         }
         if sym == NONE {
             // Sparse symbol numbers may already include u32::MAX.
-            let mut used = guard_filled(v.refs.len().checked_add(1).ok_or(INVALID_LAYOUT)?, false, scratch);
+            let len = v.refs.len().checked_add(1).ok_or(INVALID_LAYOUT)?;
+            let mut used = guard_vec(
+                (with alloc = scratch { cap::Vec::try_from_elem(false, len) })
+                    .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.what() })?,
+                scratch,
+            );
             for rec in v.refs {
                 if let Some(bit) = used.get_mut(crate::index(rec.place)) {
                     *bit = true;
@@ -1024,9 +1038,13 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         }
         let Some(split) = split_leaf_fastpath(v, sym, opts, alloc)? else { continue };
         let parent_id = parent.id;
+        ids.try_reserve(1)
+            .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.what() })?;
         let slow_id = slow_identity(parent_id, &mut ids);
         let slow_ref = split.slow_ref;
-        let mut imported_refs = Vec::with_capacity_in(v.refs.len(), alloc);
+        let mut imported_refs = Vec::new_in(alloc);
+        imported_refs.try_reserve_exact(v.refs.len())
+            .map_err(|_| SimplifyError::Refused { inst: i, what: "slow path reference allocation" })?;
         for (j, &rec) in v.refs.iter().enumerate() {
             if rec.kind != RefKind::Data.to_word() {
                 let caller_ref = RefId(column_index(j)?);
@@ -1037,12 +1055,16 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         }
         let summary = FnSummary::try_compute(split.slow.view(), &alloc)?;
         let fast_summary = FnSummary::try_compute(split.fast.view(), &alloc)?;
+        let mut read = Vec::new_in(alloc);
+        read.try_reserve_exact(parent.read.len())
+            .map_err(|_| SimplifyError::Refused { inst: i, what: "slow path dependency allocation" })?;
+        read.extend_from_slice(&parent.read);
         let slow = OptimizedBody {
             id: slow_id,
             func: split.slow,
             prev_summary: summary,
             summary,
-            read: parent.read.as_slice().to_vec_in(alloc),
+            read,
             imported_refs,
             summary_changed: false,
         };
@@ -1051,19 +1073,31 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
         })?;
         splits.try_push(FastpathSplitRecord { parent_id, slow_id, slow_ref })
             .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.why.what() })?;
-        parent.func = split.fast;
-        parent.imported_refs.push(ImportedRef {
+        parent.imported_refs.try_reserve(1)
+            .map_err(|_| SimplifyError::Refused { inst: i, what: "fast path reference allocation" })?;
+        let import = ImportedRef {
             caller_ref: slow_ref, source_body: slow_id, source_ref: ImportedRef::DIRECT_BODY_REF,
             rec,
-        });
-        parent.summary = fast_summary;
-        parent.summary_changed = parent.summary.summary_hash != parent.prev_summary.summary_hash;
-        bodies.push(slow);
+        };
+        pending.try_push((i, split.fast, import, fast_summary, slow))
+            .map_err(|failure| SimplifyError::Refused { inst: i, what: failure.why.what() })?;
         stats.splits += 1;
         stats.targets += split.stats.targets;
         stats.shared_insts += split.stats.shared_insts;
         stats.kept_insts += split.stats.kept_insts;
         stats.cold_targets += split.stats.cold_targets;
+    }
+    bodies.try_reserve_exact(pending.len())
+        .map_err(|failure| SimplifyError::Refused { inst: 0, what: failure.what() })?;
+    // Indices came from the unchanged original prefix. Append in record order.
+    pending.as_mut_slice().reverse();
+    while let Some((i, fast, import, summary, slow)) = pending.pop() {
+        let parent = bodies.get_mut(i).ok_or(INVALID_LAYOUT)?;
+        parent.func = fast;
+        parent.imported_refs.push(import);
+        parent.summary = summary;
+        parent.summary_changed = summary.summary_hash != parent.prev_summary.summary_hash;
+        bodies.push(slow);
     }
     Ok(FastpathModuleResult { splits: splits.into_inner(), arena: Erased::new(alloc), stats })
 }
@@ -1176,6 +1210,103 @@ mod tests {
             assert!(matches!(&before, Outcome::Returned(v) if v[..] == [Val::Int(expected)]));
             assert_eq!(before, after, "tag {tag}");
         }
+    }
+
+    #[test]
+    fn later_invalid_body_does_not_publish_an_earlier_split() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let original = tagged::<1, _>(alloc);
+        let summary = super::FnSummary::compute(original.view(), &alloc);
+        let mut bodies = blaze_own::Vec::new_in(alloc);
+        for id in [ROOT, DOUBLE] {
+            let mut func = original.view().to_func_in(alloc);
+            if id == DOUBLE {
+                func.flags.clear();
+            }
+            bodies.push(super::OptimizedBody {
+                id, func, prev_summary: summary, summary,
+                read: super::Vec::new_in(alloc),
+                imported_refs: super::Vec::new_in(alloc),
+                summary_changed: false,
+            });
+        }
+        let mut module = super::ModuleLto {
+            bodies, fastpath: None, scc_count: 2, total_inlined_bodies: 0,
+            simplify_stats: crate::lto::LtoSimplifyStats::default(),
+        };
+        assert!(matches!(
+            super::split_leaf_fastpaths(&mut module, FastpathOpts::default(), alloc),
+            Err(super::SimplifyError::Verify(_))
+        ));
+        assert_eq!(module.bodies.len(), 2);
+        let first = module.bodies.first().unwrap();
+        assert_eq!(first.func.view(), original.view());
+        assert!(first.imported_refs.is_empty());
+    }
+
+    #[test]
+    fn refused_slow_body_append_preserves_parent_and_allows_retry() {
+        use blaze_own::testing::{FailAt, TestHeap};
+
+        // Only the module vector uses this allocator, so the refusal targets
+        // the final reservation independently of scratch allocation order.
+        let storage = FailAt::never(TestHeap);
+        let work = FailAt::never(TestHeap);
+        let alloc = &work;
+        let original = tagged::<1, _>(alloc);
+        let summary = super::FnSummary::compute(original.view(), &alloc);
+        let mut bodies = blaze_own::Vec::with_capacity_in(1, &storage);
+        bodies.push(super::OptimizedBody {
+            id: ROOT,
+            func: original.view().to_func_in(alloc),
+            prev_summary: summary,
+            summary,
+            read: super::Vec::new_in(alloc),
+            imported_refs: super::Vec::new_in(alloc),
+            summary_changed: false,
+        });
+        let mut module = super::ModuleLto {
+            bodies, fastpath: None, scc_count: 1, total_inlined_bodies: 0,
+            simplify_stats: crate::lto::LtoSimplifyStats::default(),
+        };
+        storage.fail_at(storage.seen());
+        assert!(matches!(
+            super::split_leaf_fastpaths(&mut module, FastpathOpts::default(), alloc),
+            Err(super::SimplifyError::Refused { .. })
+        ));
+        assert_eq!(module.bodies.len(), 1);
+        let first = module.bodies.first().unwrap();
+        assert_eq!(first.func.view(), original.view());
+        assert!(first.imported_refs.is_empty());
+        assert_eq!(first.summary.summary_hash, summary.summary_hash);
+        let result = super::split_leaf_fastpaths(&mut module, FastpathOpts::default(), alloc).unwrap();
+        assert_eq!(result.splits().len(), 1);
+        assert_eq!(module.bodies.len(), 2);
+    }
+
+    #[test]
+    fn both_exits_must_return_the_same_local_address() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let hook_sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        let hook = b.reference(RefKind::Func, 0);
+        let data = b.data(b"local", 0, &[]);
+        let [entry, hit, miss] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        b.br(Flags::NONE, cond, (hit, &[]), (miss, &[]));
+        b.begin(hit);
+        let fast = b.data_addr(data);
+        b.ret(&[fast]);
+        b.begin(miss);
+        let _call = b.call(Flags::NONE, hook, hook_sig, &[]);
+        let slow = b.data_addr(data);
+        b.ret(&[slow]);
+        let body = b.finish_checked().expect("local data return builds");
+        let opts = FastpathOpts { target_shrink_wrap: false, ..FastpathOpts::default() };
+        assert!(split_leaf_fastpath(body.view(), 1, opts, alloc).unwrap().is_none());
     }
 
     #[test]

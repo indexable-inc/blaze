@@ -132,6 +132,21 @@ fn division_and_subtraction_are_barriers() {
 }
 
 #[test]
+fn unreachable_self_reference_is_not_a_tree() {
+    let (mut b, [x, y, _, _]) = entry();
+    let orphan = b.create_block(BlockKind::Normal);
+    b.ret(&[x]);
+    b.begin(orphan);
+    let inner = b.binary(Op::Add, Flags::NONE, x, y);
+    let this = Value(inner.0 + 1);
+    let root = b.binary(Op::Add, Flags::NONE, inner, this);
+    assert_eq!(root, this);
+    b.ret(&[root]);
+    let before = b.finish_checked().unwrap();
+    assert!(super::reassoc::try_reassociate(before.view(), TestHeap).unwrap().is_none());
+}
+
+#[test]
 fn integer_promises_prevent_reassociation() {
     // eval::promises refuses these flags. Require the pass to decline the tree
     // entirely, including any change to which intermediate carries the promise.

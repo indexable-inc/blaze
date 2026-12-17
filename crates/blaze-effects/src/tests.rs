@@ -44,6 +44,7 @@ const SLOT_PTR: AirTy = AirTy(17);
 const WRITER: AirTy = AirTy(18);
 const WRITER_REF: AirTy = AirTy(19);
 const WRITER_PTR: AirTy = AirTy(20);
+const MEMO_FN: AirTy = AirTy(21);
 const SUB_ROOTS: u32 = 1024;
 
 const KEYS: &[u128] = &[
@@ -67,7 +68,7 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
     let mut tys = PortableTys::new();
     for ty in [
         PortableTy::Unit,
-        if inst == 0x83 { PortableTy::I32 } else { PortableTy::U32 },
+        if matches!(inst, 0x83 | 0x8e | 0x8f) { PortableTy::I32 } else { PortableTy::U32 },
         PortableTy::Adt { item: item(0x03), args: Range::EMPTY },
         PortableTy::SharedRef(CELL),
         PortableTy::RawConst(CELL),
@@ -87,6 +88,7 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
         PortableTy::Adt { item: item(0x05), args: Range::EMPTY },
         PortableTy::MutRef(WRITER),
         PortableTy::RawMut(WRITER),
+        PortableTy::FnDef { item: item(0x40), args: Range::EMPTY },
     ] {
         tys.push(ty);
     }
@@ -187,7 +189,7 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             let seven = f.constant(WORD, ConstKind::Scalar { bits: 7 });
             f.assign(ret, Value::Use(seven), (0, 1));
         }
-        0x32 | 0x33 | 0x82 => {
+        0x32 | 0x33 | 0x82 | 0x90 => {
             let (ty, owner, captures) = if inst != 0x33 {
                 let cell = f.local(SHARED_CELL, LocalKind::Param(0));
                 (CAPTURING, 0x30, f.operands(&[Operand::Copy(cell)]))
@@ -197,7 +199,15 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             let dest = f.local(ty, LocalKind::Temp(0));
             let callee = f.callee(owner);
             f.stmt(StmtKind::MakeClosure { dest, callee, captures, kind: ClosureKind::Fn }, (0, 4));
-            if inst == 0x82 {
+            if inst == 0x90 {
+                let local = f.local(MEMO_FN, LocalKind::Temp(1));
+                let value = f.constant(MEMO_FN, ConstKind::FnItem { item: item(0x40), args: Range::EMPTY });
+                f.assign(local, Value::Use(value), (4, 5));
+                let id = CalleeId(u32::try_from(f.body.callees.len()).expect("fixture callee"));
+                f.body.callees.push(Callee::Value(Operand::Copy(local)));
+                let args = f.operands(&[Operand::Move(dest)]);
+                f.stmt(StmtKind::TailCall { callee: id, args }, (5, 25));
+            } else if inst == 0x82 {
                 let id = CalleeId(u32::try_from(f.body.callees.len()).expect("fixture callee"));
                 f.body.callees.push(Callee::Value(Operand::Move(dest)));
                 f.stmt(StmtKind::TailCall { callee: id, args: Range::EMPTY }, (5, 25));
@@ -463,9 +473,25 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
                 f.stmt(StmtKind::Goto(Block(0)), (3, 4));
             }
         }
+        0x8e | 0x8f => {
+            let lhs = f.constant(WORD, ConstKind::Scalar { bits: 0x8000_0000 });
+            let rhs = f.constant(WORD, ConstKind::Scalar { bits: 0xffff_ffff });
+            let op = if inst == 0x8e { BinOp::Div } else { BinOp::Rem };
+            let result = f.local(WORD, LocalKind::Temp(0));
+            f.assign(result, Value::Binary { op, lhs, rhs }, (0, 1));
+            // Neither overflowing operation can prove that the default edge is dead.
+            let value = if inst == 0x8e { 0x8000_0000 } else { 0 };
+            f.body.cases.push(SwitchCase { value, target: Block(2) });
+            let cases = Range { start: 0, end: 1 };
+            f.stmt(
+                StmtKind::SwitchInt { on: Operand::Copy(result), cases, otherwise: Block(1) },
+                (1, 2),
+            );
+            f.call(0x50, &[], (2, 3));
+        }
         _ => panic!("no body k{inst:x}"),
     }
-    if !matches!(inst, 0x75 | 0x82 | 0x8c) {
+    if !matches!(inst, 0x75 | 0x82 | 0x8c | 0x90) {
         f.stmt(StmtKind::Return, (0, 0));
     }
     let Fixture { body, .. } = f;
@@ -658,6 +684,8 @@ impl EffectFacts for Facts<'_> {
         let ty = self.body.tys.get(ty).expect("fixture type");
         let target = if let PortableTy::Closure { item, .. } = ty {
             Target::Body(self.body.refs[item.index()].fingerprint().0)
+        } else if let PortableTy::FnDef { item, args } = ty {
+            return self.callee(Callee::FnItem { item, args });
         } else {
             Target::Unseen(Unseen::FnPtr)
         };
@@ -899,6 +927,19 @@ fn a_pure_fn_writing_a_cell_two_levels_down() {
 fn a_pure_fn_reading_a_static_atomic() {
     let v = pure(0x15).unwrap_err();
     assert_eq!(v.witness.map(|w| w.cause), Some(Cause::Op(Op::InteriorStatic(Fingerprint(0x20)))));
+}
+
+#[test]
+fn function_item_local_keeps_the_pure_callback_bound() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[0x30, 0x90]), alloc);
+        let bad = check_bound_args(solver.bound_args(0x90), |i| solver.summary(i))
+            .expect("callback settled");
+        let bad = guard(bad, alloc);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad.first().map(|v| v.extra), Some(EffectSet::STATE));
+    }
 }
 
 #[test]
@@ -1388,6 +1429,38 @@ fn recursive_summaries_propagate_across_long_cycles_and_wide_substitutions() {
 }
 
 #[test]
+fn overlapping_substitutions_cannot_hide_a_missing_root() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut source = Ring { bodies: 1, width: 2, subs_end: 1, asks: 0 };
+        let known = match source.ask(0).expect("ring scan") {
+            Answer::Have(known) => known,
+            Answer::Need(_) => panic!("pending ring"),
+        };
+        let mut known = guard(known, alloc);
+        let scan = match &mut *known {
+            Known::Scan(scan) => scan,
+            Known::Summary(_) => panic!("expected scan"),
+        };
+        let call = *scan.calls.first().expect("self call");
+        scan.calls.push(call);
+        // A full range and an empty range inside it form a valid partition.
+        scan.calls.first_mut().expect("first call").subs_end = 2;
+        scan.calls.last_mut().expect("last call").subs_start = 1;
+        scan.normalize_calls();
+        assert_eq!(scan.row, EffectSet::PURE);
+        assert_eq!(scan.subs.len(), 2);
+        for site in scan.calls.iter_mut() {
+            *site = call;
+        }
+        scan.normalize_calls();
+        assert!(scan.row.contains(EffectSet::STATE));
+        assert_eq!(scan.calls.len(), 2);
+        assert!(scan.subs.is_empty());
+    }
+}
+
+#[test]
 fn malformed_substitution_range_charges_unconditional_state() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
@@ -1449,6 +1522,24 @@ fn repeated_bound_arguments_share_one_judgment_and_keep_each_violation() {
 #[test]
 fn indirect_closure_calls_substitute_the_captured_shared_cell() {
     assert_chain(0x82, STATE, &[0x82, 0x30, 0x10]);
+}
+
+#[test]
+fn signed_division_and_remainder_overflow_cannot_prune_effects() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        for inst in [0x8e, 0x8f] {
+            let body = guard(fixture(inst), alloc);
+            let verified = body.verify().expect("signed overflow");
+            let facts = Facts { body: verified.view(), width: Some(32) };
+            let result = match scan(verified, &facts).expect("scan overflow") {
+                Answer::Have(result) => result,
+                Answer::Need(_) => panic!("pending overflow scan"),
+            };
+            let result = guard(result, alloc);
+            assert!(result.row.contains(EffectSet::ALLOC));
+        }
+    }
 }
 
 #[test]

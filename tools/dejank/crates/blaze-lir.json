@@ -2,7 +2,7 @@
   "crate": "blaze-lir",
   "status": "dirty",
   "wave": 4,
-  "last_pr": 4268,
+  "last_pr": 4301,
   "fixed": [
     {
       "pr": 3865,
@@ -567,7 +567,10 @@
     "H377 canonical 0-byte cap::Vec and no-macros sweep across blaze-lir (108 source files): migrated 793 internal stored-allocator Vec constructor sites (460 simplify + 333 core, plus 478 legacy filled/owners helpers) to guarded 0-byte cap::Vec/GuardedVec, replaced all 26 trivial/pattern-grouping macro_rules! with exhaustive 159-variant Op classifiers and plain helpers (leaving only structural syntax macros and test vals!), eliminated 825 production numeric/pointer as casts (588 core + 237 simplify), replaced all 289 lossy map_err(|_|) closures with explicit error handling, and resolved 26 ignored fallible Results while preserving #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], and 100% public API. Static review only.",
     "H435 migrated seven CfgAnalysis columns (succ_off, succ_data, pred_off, pred_data, idom, dom_child_off, dom_child_data), CoroFramePlan, inline::Inlined and the stage read list, FastpathModuleResult, tier-up candidates, packed encoding, fallible section writers, TenantCert and SuperoptCache encoding, validator reports and deferred fixups. Removed redundant cold flags. Opportunistic inlining uses a visitor and parameter proofs use an iterator. AffineExpr::param returns a typed dimension error.",
     "H435 static review of #4268 fixed the SROA test's u128 cell passed to i32::from_ne_bytes, misclassified allocation errors in coroutine and tenant proof DFS, and lost reserve and record_at causes in pack_wire. Incomplete incoming CSR data cannot justify eliminating parameters. The cache encoder rejects invalid rewrite records.",
-    "H435 removed all 12 local macro_rules! definitions. Static search found no remaining numeric as casts. Imported record!, soa! and blaze_sim macros remain, along with externally consumed legacy APIs in open. No builds, compiler checks or tests ran."
+    "H435 removed all 12 local macro_rules! definitions. Static search found no remaining numeric as casts. Imported record!, soa! and blaze_sim macros remain, along with externally consumed legacy APIs in open. No builds, compiler checks or tests ran.",
+    "H471 reviewed #4301 and ported the stale SROA test access to Inlined.func through func() and into_func(). Fastpath splits are staged before publication, section descriptors validated before writing, and failed operand remaps roll back appended words. Incoming edges and aegraph emission reject missing mappings or refused allocations.",
+    "H471 tightened packed block, operand and edge validation. Optimizer passes reject malformed inputs before analysis. Reassociation skips cyclic local trees. Inlining rechecks frame restrictions and protects escaping data addresses. Rebased memory accesses drop unproven INBOUNDS.",
+    "H471 protected frozen loads and uninitialized stores, coroutine state across suspension, shared branch decisions in stream fusion and zero-trip bounds guards. PRE requires anticipation before traps or possible nontermination. Added targeted regression tests including integer and IEEE floating-point boundaries. Static review only. No builds, compiler checks or tests ran."
   ],
   "edition_2026_11_ready": false
 }

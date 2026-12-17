@@ -405,6 +405,23 @@ impl<'a, const N: usize> SectionTableView<'a, N> {
     /// Opens and strictly verifies all `N` section descriptors, 16-byte alignment, zero padding,
     /// and exact buffer length in O(N) with zero heap allocations.
     pub fn open(bytes: &'a [u8], magic: &[u8; 8]) -> Result<Self, SectionTableError> {
+        Self::open_with(bytes, magic, |_, desc| {
+            let (offset, length) = desc.split_at(8);
+            if let (Ok(offset), Ok(length)) = (offset.try_into(), length.try_into()) {
+                Some((u64::from_le_bytes(offset), u64::from_le_bytes(length)))
+            } else {
+                None
+            }
+        })
+    }
+
+    // The writer checks its proposed descriptors against the unmodified
+    // header and payload using exactly the same rules as a reader.
+    fn open_with(
+        bytes: &'a [u8],
+        magic: &[u8; 8],
+        descriptor: impl Fn(usize, &[u8]) -> Option<(u64, u64)>,
+    ) -> Result<Self, SectionTableError> {
         let hdr_len = section_header_len(N);
         if bytes.len() < 8 {
             return Err(SectionTableError::Short { at: 0, len: bytes.len() });
@@ -427,11 +444,7 @@ impl<'a, const N: usize> SectionTableView<'a, N> {
         let mut ranges = [(0usize, 0usize); N];
         let mut prev_end = crate::size64(hdr_len);
         for (i, (slot, desc)) in ranges.iter_mut().zip(table.chunks_exact(16)).enumerate() {
-            let (offset, length) = desc.split_at(8);
-            let Ok(offset) = offset.try_into() else { return Err(short) };
-            let off = u64::from_le_bytes(offset);
-            let Ok(length) = length.try_into() else { return Err(short) };
-            let len = u64::from_le_bytes(length);
+            let (off, len) = descriptor(i, desc).ok_or(short)?;
             let expected = prev_end.next_multiple_of(crate::size64(SECTION_ALIGN));
             if off != expected {
                 return Err(SectionTableError::Misaligned { index: i, offset: off, expected });
@@ -655,13 +668,14 @@ impl<const N: usize> SectionTableWriter<N> {
         }
         // begin reserved the entire header and every subsequent end is at least that large.
         let container = out.get_mut(self.base..).ok_or(SectionWriteError::Overflow)?;
+        SectionTableView::<N>::open_with(container, &self.magic, |i, _| self.ranges.get(i).copied())
+            .map_err(SectionWriteError::InvalidFrame)?;
         let table = container.get_mut(16..section_header_len(N)).ok_or(SectionWriteError::Overflow)?;
         for (desc, (off, len)) in table.chunks_exact_mut(16).zip(self.ranges) {
             let (offset, length) = desc.split_at_mut(8);
             offset.copy_from_slice(&off.to_le_bytes());
             length.copy_from_slice(&len.to_le_bytes());
         }
-        SectionTableView::<N>::open(container, &self.magic).map_err(SectionWriteError::InvalidFrame)?;
         Ok(())
     }
 }
@@ -694,6 +708,24 @@ mod tests {
         assert_eq!(view.try_section(0), Some(&[42u8][..]));
         assert_eq!(view.try_section(1), Some(&[][..]));
         assert_eq!(view.try_section(2), None);
+    }
+
+    #[test]
+    fn failed_section_finish_leaves_descriptors_unmodified() {
+        let arena = blaze_own::testing::heap().alloc();
+        let mut bytes = crate::scratch_vec(0, arena);
+        let mut writer = SectionTableWriter::<2>::try_begin(&mut bytes, b"sections", arena).unwrap();
+        writer.try_start_section(&mut bytes, 0, arena).unwrap();
+        bytes.push(42);
+        writer.try_end_section(&bytes, 0).unwrap();
+        writer.try_start_section(&mut bytes, 1, arena).unwrap();
+        writer.try_end_section(&bytes, 1).unwrap();
+        *bytes.as_mut_slice().last_mut().unwrap() = 1;
+        assert!(matches!(
+            writer.try_finish(&mut bytes),
+            Err(SectionWriteError::InvalidFrame(SectionTableError::Misaligned { index: 1, .. }))
+        ));
+        assert_eq!(bytes.get(16..section_header_len(2)), Some(&[0u8; 32][..]));
     }
 
     #[test]

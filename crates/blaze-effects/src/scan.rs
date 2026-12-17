@@ -188,6 +188,37 @@ impl<I> DropWith<Alloc<'_>> for Scan<I> {
 }
 
 impl<I: Copy> Scan<I> {
+    /// A custom source may reorder sites. Each substitution must still
+    /// belong to exactly one call. A duplicate slice can hide a lost root
+    /// even when the sum of all lengths matches the table size.
+    pub(crate) fn normalize_calls(&mut self)
+    where
+        I: Ord,
+    {
+        self.calls.sort_unstable_by_key(|c| (c.subs_start, c.subs_end));
+        let covered = self.calls.iter().try_fold(0, |end, c| {
+            // An empty range owns no rows, even inside another call's slice.
+            if c.subs_start == c.subs_end {
+                return (idx(c.subs_end) <= self.subs.len()).then_some(end);
+            }
+            (c.subs_start == end && c.subs_end > end).then_some(c.subs_end)
+        });
+        self.calls.sort_unstable_by_key(|c| (c.at.lo, c.at.hi, c.target, c.allocator));
+        if covered.map(idx) != Some(self.subs.len()) {
+            // Preserve row dependencies and recursion. With the mapping
+            // lost, any non-allocator call may reach global state.
+            if let Some(call) = self.calls.iter().copied().find(|c| !c.allocator) {
+                let cause = Cause::Call { callee: call.target, via: None };
+                self.word(EffectSet::STATE, Witness { at: call.at, cause });
+            }
+            self.subs.clear();
+            for call in self.calls.iter_mut() {
+                call.subs_start = 0;
+                call.subs_end = 0;
+            }
+        }
+    }
+
     /// The substitutions of `call`, or `None` for an invalid range.
     pub fn subs_of(&self, call: &Call<I>) -> Option<&[Sub]> {
         self.subs.get(idx(call.subs_start)..idx(call.subs_end))
@@ -1131,8 +1162,14 @@ fn call_events<F: EffectFacts>(
     // contiguous group per parameter for push_sub.
     let needs_subs = matches!(target, Target::Body(_) | Target::Allocator(_));
     let mut offsets = 0..=0;
+    let mut bound_callee = callee;
     if let Callee::Value(op) = callee {
         let ty = w.body.tys.get(operand_ty(w.body, op).ok_or(Exit::LIMIT)?);
+        // A function item keeps its identity when called through a local.
+        // The driver's parameter bounds are keyed by that item.
+        if let Some(PortableTy::FnDef { item, args }) = ty {
+            bound_callee = Callee::FnItem { item, args };
+        }
         if needs_subs && !matches!(ty, Some(PortableTy::FnDef { .. } | PortableTy::FnPtr { .. })) {
             let first = u32::from(matches!(ty, Some(PortableTy::Closure { .. })));
             offsets = first..=1;
@@ -1153,11 +1190,9 @@ fn call_events<F: EffectFacts>(
             }
         }
         if let Some(arg) = explicit_arg {
-            if !matches!(callee, Callee::Value(_)) {
-                if let Some(bound) = need_or(w.facts.bound(callee, arg))? {
-                    let value = need_or(w.facts.callable(operand_ty(w.body, op).ok_or(Exit::LIMIT)?))?;
-                    append(&mut out.bound_args, BoundArg { at, arg, bound, value })?;
-                }
+            if let Some(bound) = need_or(w.facts.bound(bound_callee, arg))? {
+                let value = need_or(w.facts.callable(operand_ty(w.body, op).ok_or(Exit::LIMIT)?))?;
+                append(&mut out.bound_args, BoundArg { at, arg, bound, value })?;
             }
         }
     }
@@ -1903,6 +1938,11 @@ fn eval_const_scalar<F: EffectFacts>(
                             if signed {
                                 let sa = sign_extend(a, bits);
                                 let sb = sign_extend(b, bits);
+                                // The i128 carrier can represent a narrow MIN / -1,
+                                // but the source operation (including %) overflows.
+                                if sb == -1 && a & mask == 1u128 << (bits - 1) {
+                                    return None;
+                                }
                                 let out = if matches!(bop, BinOp::Div) {
                                     sa.checked_div(sb)?
                                 } else {
